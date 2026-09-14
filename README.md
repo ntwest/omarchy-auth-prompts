@@ -8,16 +8,46 @@ time. A touch of this machine's YubiKey should stand in for the password.
 
 ## Current state
 
-- `pam-u2f` and `libfido2` are installed. Nothing uses them: no `pam_u2f.so` line is in any PAM
-  file, `/etc/pam.d/polkit-1` does not exist, and there is no key registration.
+- `pam-u2f` and `libfido2` are installed. Nothing uses them for login yet: no `pam_u2f.so` line is
+  in any PAM file, `/etc/pam.d/polkit-1` does not exist, and there is no PAM key registration.
+- `yubikey-manager` (`ykman`) and `ccid` were installed on 2026-09-14, and `pcscd.socket` was
+  enabled by hand. `install-packages.sh` installs both packages but does not enable the socket.
+  Yubico Authenticator is not installed; it is only in the AUR.
 - `install-yubikey-auth.sh` in this directory ran once on 2026-09-14 and was rolled back with
   `--uninstall`. It is superseded by the plan below and should be deleted (see to-dos).
 - There are two keys. Both get registered everywhere a key is used, so either can stand in for the
-  other:
-  - **`1050:0407`, YubiKey OTP+FIDO+CCID:** this machine's key.
-  - **`1050:0406`, YubiKey FIDO+CCID:** the laptop's key, and this machine's backup. GitHub and a
-    few web logins already require it.
-- `fido2-token -L` and `lsusb -d 1050:` show which keys are plugged in.
+  other. `lsusb -d 1050:` shows which one is plugged in; `ykman info` and `ykman fido info` show
+  the rest.
+
+| | `1050:0407` | `1050:0406` |
+|---|---|---|
+| Role | This machine's key | The laptop's key, and this machine's backup. GitHub and a few web logins require it. |
+| Model | YubiKey 5 NFC, USB-A keychain, serial REDACTED-NFC-A | YubiKey 5C Nano, USB-C, serial REDACTED-NANO-C |
+| Firmware | 5.7.4 | 5.7.4 |
+| Applications | All enabled over USB and NFC except PIV | All enabled over USB except Yubico OTP and PIV; no NFC |
+| FIDO2 PIN | Set 2026-09-14 | Set |
+| Discoverable credentials | None (100 free) | 6, including `ssh:tower` (94 free) |
+
+Read on 2026-09-14 with `ykman`.
+
+More on `0407`, read on 2026-09-14 with `ykman --device REDACTED-NFC-A`:
+
+- USB-A keychain with NFC on. No configuration lock reported.
+- Yubico OTP: slot 1 is programmed, slot 2 is empty. Yubico programs slot 1 at the factory.
+- OATH: no password.
+- PIV: turned off on 2026-09-14, and empty. Its PIN and PUK are still the defaults.
+- OpenPGP 3.4: 3 PIN and 3 Admin PIN tries left, no reset code, KDF off. There's no way to see
+  whether the PINs are still the defaults without trying them.
+- YubiHSM Auth 5.7.4 is present.
+
+More on `0406`, read on 2026-09-14 with `ykman --device REDACTED-NANO-C`:
+
+- USB-C Nano, meant to stay in the laptop. It has no NFC.
+- Yubico OTP is disabled, so its slots can't be read.
+- OATH: no password.
+- PIV: turned off on 2026-09-14, and empty. Its PIN and PUK are still the defaults.
+- OpenPGP 3.4: 3 PIN and 3 Admin PIN tries left, no reset code, KDF off.
+- YubiHSM Auth 5.7.4 is present.
 
 ## What went wrong on the first attempt
 
@@ -51,12 +81,30 @@ time. A touch of this machine's YubiKey should stand in for the password.
 - **Harden in two stages.** First the key or the password (`sufficient`). Later, once both keys
   are registered and tested, require the touch for `sudo` and polkit so a phished password alone
   cannot get root.
+- **PIV stays off until signed email is wanted** (decided 2026-09-14). FIDO2 covers logins,
+  passkeys, SSH, `pam-u2f`, disk unlock and git commit signing. It can't sign email: that needs
+  S/MIME through PIV, or the OpenPGP app, plus a mail client with IMAP/SMTP such as Thunderbird.
 - **Undecided:** the shared sudo timestamp (`Defaults timestamp_type=global`, 15 minutes). With it,
   one `sudo -v` lets Claude Code run `sudo -n` silently, and this machine runs Claude Code with
   `bypassPermissions`, so the agent gets root with no prompt for that window. Try touch-only
   prompts first and add the cache only if they are still too many.
 
 ## To-dos
+
+### 0. Prepare the keys
+
+Do each step with only the key it names plugged in. Steps that don't name a key are for `0407`.
+
+- [x] Set a FIDO2 PIN: `ykman fido access change-pin`. The resident SSH key (to-do 7) needs it.
+      Done 2026-09-14.
+- [ ] Turn off Yubico OTP, so a stray touch cannot type an OTP string into a focused field. Slot 1
+      holds the factory-programmed credential; check that no service uses it, then run
+      `ykman config usb --disable OTP` and `ykman config nfc --disable OTP`. `--enable OTP` turns
+      it back on.
+- [x] Turn off PIV on both keys, because nothing uses it. Done 2026-09-14: USB and NFC on `0407`,
+      USB on `0406`. To turn it back on, run `ykman --device <serial> config usb --enable PIV`
+      (and `nfc` for `0407`). Then change the defaults straight away with
+      `ykman piv access change-pin`, `change-puk` and `change-management-key --generate --protect`.
 
 ### 1. Develop the dialog patch
 
@@ -122,8 +170,6 @@ time. A touch of this machine's YubiKey should stand in for the password.
       lives.
 - [ ] Switch `sudo` and `polkit-1` to require the touch. Recovery if both keys are lost: boot a
       Limine snapshot or a live USB.
-- [ ] Optionally disable the OTP interface on `0407` (`ykman config usb --disable OTP`, needs
-      `yubikey-manager`) so a stray touch cannot type an OTP string into a focused field.
 - [ ] Decide on the shared sudo timestamp (see Decisions).
 - [ ] Offer the dialog change upstream to omacom/omarchy, together with the bare `polkit-1` stack
       in `omarchy-setup-security-fido2`. If it lands, drop the patch and hook.
@@ -141,12 +187,25 @@ stay plugged in. For `pamu2fcfg` and `ssh-keygen`, plug in one key at a time.
 - [ ] GitHub: sign in with `0406`, then add `0407` under Settings › Password and authentication.
       Keep the recovery codes somewhere safe.
 - [ ] Every other web login that uses `0406`: add `0407` as a second security key.
-- [ ] SSH from the laptop to the tower, once `sshd` is enabled (Phase 3 of the Tower to Omarchy
-      plan): make one resident key per YubiKey with
-      `ssh-keygen -t ed25519-sk -O resident -C "<key> to tower"`, and add both public keys to the
-      tower's `~/.ssh/authorized_keys`. A resident key needs a FIDO2 PIN set on the YubiKey.
-      `ssh-keygen -K` loads a resident key onto any machine, so `0407`'s key can be made on the
-      tower and used from the laptop later.
+- [ ] SSH from the laptop to the tower. Each YubiKey gets a resident key that asks for its PIN on
+      every login. Make it on the tower with only that key plugged in:
+
+      ```bash
+      ssh-keygen -t ed25519-sk -O resident -O verify-required -O application=ssh:tower \
+        -C "<key> to tower" -f ~/.ssh/tower_<key>
+      printf 'verify-required %s\n' "$(cat ~/.ssh/tower_<key>.pub)" >> ~/.ssh/authorized_keys
+      rm ~/.ssh/tower_<key>
+      ```
+
+      Leave the passphrase empty. It would only protect the key-handle file, which the tower
+      deletes, and the PIN already guards the key. The `verify-required` prefix makes `sshd` refuse
+      a login made without the PIN. Making the key again with the same `application` replaces the
+      old one on the YubiKey, after a prompt. On the laptop, `ssh-keygen -K` fetches the handles
+      from the YubiKey.
+  - [x] `0406`, 2026-09-14: `SHA256:ukHldJmJsLl6fKbDlHa5F6G5+GLuV9sSqJziwSpjtxk`.
+  - [ ] `0407`. Its PIN is set, so the key can be made now.
+  - [ ] Enable `sshd` for key-only login, and allow port 22 on `tailscale0` in `ufw` (Phase 3 of the
+        Tower to Omarchy plan). Then run `ssh-keygen -K` and `ssh tower` on the laptop.
 
 ## Rollback
 
