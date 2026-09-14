@@ -204,8 +204,9 @@ stay plugged in. For `pamu2fcfg` and `ssh-keygen`, plug in one key at a time.
       from the YubiKey.
   - [x] `0406`, 2026-09-14: `SHA256:ukHldJmJsLl6fKbDlHa5F6G5+GLuV9sSqJziwSpjtxk`.
   - [ ] `0407`. Its PIN is set, so the key can be made now.
-  - [ ] Enable `sshd` for key-only login, and allow port 22 on `tailscale0` in `ufw` (Phase 3 of the
-        Tower to Omarchy plan). Then run `ssh-keygen -K` and `ssh tower` on the laptop.
+  - [x] Enable `sshd` for key-only login, and allow port 22 on `tailscale0` in `ufw`. Done
+        2026-09-14; see `../ssh/README.md`.
+  - [ ] On the laptop: `ssh-keygen -K`, a `Host tower` entry, then `ssh tower` over Tailscale.
 
 ## Rollback
 
