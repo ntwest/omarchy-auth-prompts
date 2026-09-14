@@ -207,7 +207,10 @@ stay plugged in. For `pamu2fcfg` and `ssh-keygen`, plug in one key at a time.
         `localhost` with it worked.
   - [x] Enable `sshd` for key-only login, and allow port 22 on `tailscale0` in `ufw`. Done
         2026-09-14; see `../ssh/README.md`.
-  - [ ] On the laptop: `ssh-keygen -K`, a `Host tower` entry, then `ssh tower` over Tailscale.
+  - [x] On the laptop: `ssh-keygen -K`, a `Host tower` entry, then `ssh tower` over Tailscale.
+        Done 2026-09-14 with `0406`. The laptop repo's `ssh/` installs the entry. It needs
+        `IdentityAgent none`, because gnome-keyring on Mint loads the key handle but cannot sign
+        with it.
 
 ## Rollback
 
