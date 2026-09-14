@@ -12,13 +12,18 @@ time. A touch of this machine's YubiKey should stand in for the password.
   file, `/etc/pam.d/polkit-1` does not exist, and there is no key registration.
 - `install-yubikey-auth.sh` in this directory ran once on 2026-09-14 and was rolled back with
   `--uninstall`. It is superseded by the plan below and should be deleted (see to-dos).
-- This machine's key is the **YubiKey OTP+FIDO+CCID, USB ID `1050:0407`**. The other key,
-  FIDO+CCID `1050:0406`, is the intended backup. `fido2-token -L` lists both when plugged in.
+- There are two keys. Both get registered everywhere a key is used, so either can stand in for the
+  other:
+  - **`1050:0407`, YubiKey OTP+FIDO+CCID:** this machine's key.
+  - **`1050:0406`, YubiKey FIDO+CCID:** the laptop's key, and this machine's backup. GitHub and a
+    few web logins already require it.
+- `fido2-token -L` and `lsusb -d 1050:` show which keys are plugged in.
 
 ## What went wrong on the first attempt
 
 1. **Wrong key registered.** `pamu2fcfg` (pam-u2f 1.4.0) cannot choose a device; its `-d` is
-   debug output. With both keys plugged in it registered `0406`.
+   debug output. With both keys plugged in it registered `0406`, the laptop's key, instead of
+   `0407`. Register one key at a time, with only that key plugged in, `0407` first.
 2. **The Omarchy polkit dialog cannot do security keys.** In omarchy 4.0.3,
    `/usr/share/omarchy/shell/plugins/polkit/PolkitAgent.qml` has only a fingerprint mode and a
    password mode. While `pam_u2f` waits for a touch, PAM asks for no input, yet the dialog shows
@@ -112,8 +117,9 @@ time. A touch of this machine's YubiKey should stand in for the password.
 
 ### 5. Later hardening
 
-- [ ] Register `0406` as a backup: append `pamu2fcfg -n` output to the user's line in
-      `/etc/fido2/fido2`. Test it, then store it away from the machine.
+- [ ] Register `0406` as the backup: with only `0406` plugged in, append `pamu2fcfg -n` output to
+      the user's line in `/etc/fido2/fido2`. Test it, then take it back to the laptop, where it
+      lives.
 - [ ] Switch `sudo` and `polkit-1` to require the touch. Recovery if both keys are lost: boot a
       Limine snapshot or a live USB.
 - [ ] Optionally disable the OTP interface on `0407` (`ykman config usb --disable OTP`, needs
@@ -125,6 +131,22 @@ time. A touch of this machine's YubiKey should stand in for the password.
 ### 6. Clean up this repo
 
 - [ ] Delete `install-yubikey-auth.sh` and `tests/test-install-yubikey-auth.bash`.
+
+### 7. Register both keys everywhere else
+
+These don't depend on the steps above. Do them whenever both keys are at hand; the tower is the
+easiest place. In a browser the key you touch is the one that gets registered, so both keys can
+stay plugged in. For `pamu2fcfg` and `ssh-keygen`, plug in one key at a time.
+
+- [ ] GitHub: sign in with `0406`, then add `0407` under Settings › Password and authentication.
+      Keep the recovery codes somewhere safe.
+- [ ] Every other web login that uses `0406`: add `0407` as a second security key.
+- [ ] SSH from the laptop to the tower, once `sshd` is enabled (Phase 3 of the Tower to Omarchy
+      plan): make one resident key per YubiKey with
+      `ssh-keygen -t ed25519-sk -O resident -C "<key> to tower"`, and add both public keys to the
+      tower's `~/.ssh/authorized_keys`. A resident key needs a FIDO2 PIN set on the YubiKey.
+      `ssh-keygen -K` loads a resident key onto any machine, so `0407`'s key can be made on the
+      tower and used from the laptop later.
 
 ## Rollback
 
