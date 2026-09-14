@@ -16,15 +16,17 @@ time. A touch of this machine's YubiKey should stand in for the password.
 - `install-yubikey-auth.sh` in this directory ran once on 2026-09-14 and was rolled back with
   `--uninstall`. It is superseded by the plan below and should be deleted (see to-dos).
 - There are two keys. Both get registered everywhere a key is used, so either can stand in for the
-  other. `lsusb -d 1050:` shows which one is plugged in; `ykman info` and `ykman fido info` show
-  the rest.
+  other. `ykman list --serials` shows which are plugged in; `ykman info` and `ykman fido info` show
+  the rest. The names `0407` and `0406` are the keys' original USB product IDs. Since Yubico OTP
+  was turned off on `0407` (2026-09-14), both keys report `1050:0406`, so `lsusb` can no longer
+  tell them apart. Use the serial.
 
-| | `1050:0407` | `1050:0406` |
+| | `0407`, serial REDACTED-NFC-A | `0406`, serial REDACTED-NANO-C |
 |---|---|---|
 | Role | This machine's key | The laptop's key, and this machine's backup. GitHub and a few web logins require it. |
 | Model | YubiKey 5 NFC, USB-A keychain, serial REDACTED-NFC-A | YubiKey 5C Nano, USB-C, serial REDACTED-NANO-C |
 | Firmware | 5.7.4 | 5.7.4 |
-| Applications | All enabled over USB and NFC except PIV | All enabled over USB except Yubico OTP and PIV; no NFC |
+| Applications | All enabled over USB and NFC except Yubico OTP and PIV | All enabled over USB except Yubico OTP and PIV; no NFC |
 | FIDO2 PIN | Set 2026-09-14 | Set |
 | Discoverable credentials | 1, `ssh:tower` (added 2026-09-14) | 6, including `ssh:tower` (94 free) |
 
@@ -33,7 +35,8 @@ Read on 2026-09-14 with `ykman`, before `0407`'s `ssh:tower` key was made.
 More on `0407`, read on 2026-09-14 with `ykman --device REDACTED-NFC-A`:
 
 - USB-A keychain with NFC on. No configuration lock reported.
-- Yubico OTP: slot 1 is programmed, slot 2 is empty. Yubico programs slot 1 at the factory.
+- Yubico OTP: turned off over USB and NFC on 2026-09-14. Slot 1 still holds the credential Yubico
+  programs at the factory; slot 2 is empty.
 - OATH: no password.
 - PIV: turned off on 2026-09-14, and empty. Its PIN and PUK are still the defaults.
 - OpenPGP 3.4: 3 PIN and 3 Admin PIN tries left, no reset code, KDF off. There's no way to see
@@ -97,10 +100,11 @@ Do each step with only the key it names plugged in. Steps that don't name a key 
 
 - [x] Set a FIDO2 PIN: `ykman fido access change-pin`. The resident SSH key (to-do 7) needs it.
       Done 2026-09-14.
-- [ ] Turn off Yubico OTP, so a stray touch cannot type an OTP string into a focused field. Slot 1
-      holds the factory-programmed credential; check that no service uses it, then run
-      `ykman config usb --disable OTP` and `ykman config nfc --disable OTP`. `--enable OTP` turns
-      it back on.
+- [x] Turn off Yubico OTP, so a stray touch cannot type an OTP string into a focused field. Done
+      2026-09-14 over USB and NFC, after a stray touch typed a code into a chat. Nothing used it.
+      The factory credential stays in slot 1, and
+      `ykman --device REDACTED-NFC-A config usb --enable OTP` (and `nfc`) turns it back on. With OTP off
+      the key's USB product ID is `1050:0406`, the same as the Nano's.
 - [x] Turn off PIV on both keys, because nothing uses it. Done 2026-09-14: USB and NFC on `0407`,
       USB on `0406`. To turn it back on, run `ykman --device <serial> config usb --enable PIV`
       (and `nfc` for `0407`). Then change the defaults straight away with
@@ -144,7 +148,8 @@ Do each step with only the key it names plugged in. Steps that don't name a key 
 
 ### 3. Enable the key
 
-- [ ] Unplug `0406`. Only `1050:0407` in `fido2-token -L`.
+- [ ] Unplug `0406`. `ykman list --serials` shows only REDACTED-NFC-A, and `fido2-token -L` lists one
+      device.
 - [ ] `cp /usr/lib/pam.d/polkit-1 /etc/pam.d/polkit-1` first. Without it, Omarchy's setup writes a
       bare `pam_unix` stack that drops `system-auth` and its faillock.
 - [ ] Run Setup > Security > Fido2. Batch the root steps into one pkexec prompt.
