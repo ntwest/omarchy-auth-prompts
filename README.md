@@ -26,9 +26,9 @@ time. A touch of this machine's YubiKey should stand in for the password.
 | Firmware | 5.7.4 | 5.7.4 |
 | Applications | All enabled over USB and NFC except PIV | All enabled over USB except Yubico OTP and PIV; no NFC |
 | FIDO2 PIN | Set 2026-09-14 | Set |
-| Discoverable credentials | None (100 free) | 6, including `ssh:tower` (94 free) |
+| Discoverable credentials | 1, `ssh:tower` (added 2026-09-14) | 6, including `ssh:tower` (94 free) |
 
-Read on 2026-09-14 with `ykman`.
+Read on 2026-09-14 with `ykman`, before `0407`'s `ssh:tower` key was made.
 
 More on `0407`, read on 2026-09-14 with `ykman --device REDACTED-NFC-A`:
 
@@ -203,7 +203,8 @@ stay plugged in. For `pamu2fcfg` and `ssh-keygen`, plug in one key at a time.
       old one on the YubiKey, after a prompt. On the laptop, `ssh-keygen -K` fetches the handles
       from the YubiKey.
   - [x] `0406`, 2026-09-14: `SHA256:ukHldJmJsLl6fKbDlHa5F6G5+GLuV9sSqJziwSpjtxk`.
-  - [ ] `0407`. Its PIN is set, so the key can be made now.
+  - [x] `0407`, 2026-09-14: `SHA256:8Us2nhMh+3aU3rm+ZXHlKkkcjYdwIFqV/jMgw+T/HKg`. A login to
+        `localhost` with it worked.
   - [x] Enable `sshd` for key-only login, and allow port 22 on `tailscale0` in `ufw`. Done
         2026-09-14; see `../ssh/README.md`.
   - [ ] On the laptop: `ssh-keygen -K`, a `Host tower` entry, then `ssh tower` over Tailscale.
