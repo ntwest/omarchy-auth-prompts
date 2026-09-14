@@ -21,7 +21,9 @@ root step goes through `pkexec` instead, which opens an Omarchy password dialog 
   `sudo -v` in any terminal, `sudo -n` works from Claude Code's shell with no dialog. Anything
   else running as the user gets the same window.
 
-The key the script was written for is a YubiKey FIDO+CCID, USB ID `1050:0406`.
+This machine's key is the YubiKey OTP+FIDO+CCID, USB ID `1050:0407`. `pamu2fcfg` registers
+whichever FIDO key it finds first, so unplug any other key, such as the FIDO+CCID `1050:0406`,
+before running the installer.
 
 ## Usage
 
