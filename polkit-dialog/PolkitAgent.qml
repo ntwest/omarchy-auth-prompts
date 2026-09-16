@@ -128,12 +128,22 @@ Item {
     closing = false
     submitted = false
     pinSubmitted = false
+    // A queued request can start while the previous one was flashing "Wrong",
+    // and the previous request's device count must not drive the hint or pulse.
+    errorTimer.stop()
+    errorFlash = false
+    securityKeyDeviceCount = 0
     passwordInput.text = ""
     refreshLidState()
     refreshSecurityKeyDevices()
     syncFromFlow()
     Qt.callLater(refocus)
   }
+
+  // Switching between the waiting icon and the field hides the item that had
+  // focus (e.g. "Wrong" clears back to the key icon while PAM waits again), so
+  // move focus explicitly or Escape stops reaching keyCatcher.
+  onWaitingModeChanged: Qt.callLater(refocus)
 
   function refocus() {
     if (!dialogVisible) return

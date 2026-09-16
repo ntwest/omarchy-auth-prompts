@@ -53,8 +53,8 @@ not registered ones; the "blinking key" wording is right either way.
 
 ## Still to do
 
-- [ ] Live test through a plugin clone: touch; no key (password at once); no touch (password
-      after timeout, measure it); Escape; wrong password; both keys plugged in.
+- [ ] Live test through a plugin clone: procedure, red-team findings and recovery in
+      [dialog-live-test.md](dialog-live-test.md).
 - [ ] PIN tests (needs `pinverification=1` in `/etc/pam.d/polkit-1`): right PIN; wrong PIN falls
       through; two keys with PIN.
 - [ ] Decide on "PIN for your next key" for a second PIN prompt.
