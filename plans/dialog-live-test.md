@@ -5,6 +5,9 @@ read-only reviews (lockout and rollback, plugin mechanics, dialog logic, coverag
 findings are folded in; source references are Omarchy 4.0.4, Quickshell 0.3.1
 (`src/services/polkit/flow.cpp`, `agentimpl.cpp`), polkit 127 and pam-u2f 1.4.0.
 
+Tooling for every step below: [`../polkit-dialog/live-test/`](../polkit-dialog/live-test/README.md)
+(`swap-in.sh`, `watch.sh`, `case.sh`, `rollback.sh`).
+
 ## Blockers (clear before starting)
 
 1. **Other session's pkexec work.** Its requests queue in the same dialog, so a touch could approve

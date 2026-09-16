@@ -1,0 +1,111 @@
+#!/bin/bash
+# Swap the security key polkit dialog into the running Omarchy shell as the plugin clone ntw.polkit,
+# with temporary state logging, for the M1 live test (../../plans/dialog-live-test.md). No root.
+#
+#   swap-in.sh --dry-run                 check preconditions and print the steps, change nothing
+#   swap-in.sh [--allow-stuck-helpers]   do it
+#
+# Between the clone and the shell restart no polkit agent is registered, so those steps run back to
+# back. If anything fails after the clone, run rollback.sh.
+set -euo pipefail
+# shellcheck source=SCRIPTDIR/common.sh
+source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
+
+dry_run=0
+allow_helpers=0
+for arg in "$@"; do
+  case $arg in
+    --dry-run) dry_run=1 ;;
+    --allow-stuck-helpers) allow_helpers=1 ;;
+    *) fail "unknown option: $arg" ;;
+  esac
+done
+
+run() {
+  if (( dry_run )); then
+    printf '   would run:'; printf ' %q' "$@"; echo
+  else
+    "$@"
+  fi
+}
+
+say "Preconditions"
+pids=$(pending_pkexec)
+[[ -z $pids ]] || fail "pkexec is running (PID $pids): a request is pending. Pause the other session."
+stuck=$(activating_helpers)
+if [[ -n $stuck ]]; then
+  (( allow_helpers )) || fail "polkit helper stuck activating: $stuck (stop it, or pass --allow-stuck-helpers)"
+  echo "   allowed stuck helper: $stuck"
+fi
+if omarchy-hyprland-session-locked; then fail "the session is locked"; fi
+[[ ! -e $clone_dir ]] || fail "$clone_dir already exists"
+[[ ! -e $user_toml ]] || fail "$user_toml already exists; the test writes its own"
+plugins=$(list_plugins) || fail "the Omarchy shell is not answering"
+jq -e '.[] | select(.id == "omarchy.polkit" and .enabled == true)' <<<"$plugins" >/dev/null ||
+  fail "the built-in omarchy.polkit is not enabled"
+if jq -e 'any(.[]; .id == "ntw.polkit")' <<<"$plugins" >/dev/null; then fail "the shell already knows ntw.polkit"; fi
+for f in PolkitAgent.qml PolkitModel.js test-model.js; do
+  [[ -f $dialog_dir/$f ]] || fail "missing $dialog_dir/$f"
+done
+(cd "$dialog_dir" && node test-model.js)
+echo "   ok"
+
+stamp=$(date +%Y%m%dT%H%M%S)
+baseline="$state_root/$stamp"
+say "Baseline: $baseline"
+if (( dry_run )); then
+  echo "   would save shell.json, the plugin list, helper units and idle status"
+else
+  mkdir -p "$baseline"
+  cp "$shell_json" "$baseline/shell.json"
+  printf '%s\n' "$plugins" >"$baseline/listPlugins.json"
+  systemctl list-units 'polkit-agent-helper@*' --all --no-legend --plain >"$baseline/helpers.txt" || true
+  omarchy toggle idle status >"$baseline/idle-status.json"
+  ln -sfn "$baseline" "$state_root/latest"
+fi
+
+say "Keep the screen awake during the test"
+run omarchy toggle idle stay-awake
+
+say "Write $user_toml (security-key-hint = none)"
+if (( dry_run )); then
+  echo "   would write [polkit] security-key-hint = none"
+else
+  printf '[polkit]\nsecurity-key-hint = none\n' >"$user_toml"
+  sha256sum "$user_toml" | cut -d' ' -f1 >"$baseline/shell.toml.sha256"
+fi
+
+say "Clone, overlay, instrument, restart the shell (back to back)"
+(( dry_run )) || trap 'echo "swap-in.sh failed after the clone: run $here/rollback.sh" >&2' ERR
+run omarchy plugin clone omarchy.polkit
+run cp "$dialog_dir/PolkitAgent.qml" "$dialog_dir/PolkitModel.js" "$clone_dir/"
+run python3 "$here/instrument.py" "$clone_dir/PolkitAgent.qml"
+run omarchy restart shell
+
+if (( dry_run )); then
+  say "Dry run done; nothing changed"
+  exit 0
+fi
+
+say "Verify"
+plugins=$(list_plugins)
+jq -e '.[] | select(.id == "ntw.polkit" and .enabled == true and .clonedFrom == "omarchy.polkit")' <<<"$plugins" >/dev/null ||
+  fail "ntw.polkit is not enabled as a clone of omarchy.polkit; run rollback.sh"
+jq -e '.[] | select(.id == "omarchy.polkit" and .enabled == false)' <<<"$plugins" >/dev/null ||
+  fail "the built-in omarchy.polkit is still enabled; run rollback.sh"
+pid=$(shell_pid)
+[[ -n $pid ]] || fail "no Omarchy shell process found; run rollback.sh --shell-down"
+echo "$pid" >"$baseline/shell.pid"
+registered=0
+for _ in $(seq 1 50); do
+  log=$(qs log --no-color --pid "$pid" 2>/dev/null || true)
+  if grep -q 'service plugin load failed' <<<"$log"; then
+    grep 'service plugin load failed' <<<"$log" >&2
+    fail "the dialog failed to load; run rollback.sh"
+  fi
+  if grep -q 'omarchy polkit agent registered' <<<"$log"; then registered=1; break; fi
+  sleep 0.1
+done
+(( registered )) || fail "no 'omarchy polkit agent registered' line from shell PID $pid; run rollback.sh"
+trap - ERR
+say "Swapped in: ntw.polkit is the polkit agent (shell PID $pid). Start watch.sh next."
