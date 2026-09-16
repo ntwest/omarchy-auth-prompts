@@ -1,6 +1,8 @@
 # YubiKey login for pkexec and sudo
 
-Status as of 2026-09-14: **planned, not enabled.** This file is the plan and the to-do list.
+Status 2026-09-16: **enabled with Omarchy's built-in FIDO2 setup** for `sudo` and polkit, both keys
+registered (touch only). The current plan is [`plans/README.md`](plans/README.md); the rest of this
+file is the 2026-09-14 plan and history, to be trimmed.
 
 The goal is fewer password prompts. Claude Code's shell has no terminal, so `sudo` cannot prompt
 there, and every root step goes through `pkexec`, which opens the Omarchy password dialog each
