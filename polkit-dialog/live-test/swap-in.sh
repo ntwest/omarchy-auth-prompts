@@ -4,6 +4,10 @@
 #
 #   swap-in.sh --dry-run                 check preconditions and print the steps, change nothing
 #   swap-in.sh [--allow-stuck-helpers]   do it
+#   swap-in.sh --update                  clone already swapped in: copy the current dialog files over
+#                                        it again, re-instrument, restart the shell, verify
+#   swap-in.sh --update --no-instrument  the same without the [fido-test] logging, to keep the dialog
+#                                        in daily use after testing
 #
 # Between the clone and the shell restart no polkit agent is registered, so those steps run back to
 # back. If anything fails after the clone, run rollback.sh.
@@ -13,9 +17,13 @@ source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
 
 dry_run=0
 allow_helpers=0
+update=0
+instrument=1
 for arg in "$@"; do
   case $arg in
     --dry-run) dry_run=1 ;;
+    --update) update=1 ;;
+    --no-instrument) instrument=0 ;;
     --allow-stuck-helpers) allow_helpers=1 ;;
     *) fail "unknown option: $arg" ;;
   esac
@@ -38,13 +46,28 @@ if [[ -n $stuck ]]; then
   echo "   allowed stuck helper: $stuck"
 fi
 if omarchy-hyprland-session-locked; then fail "the session is locked"; fi
+
+if (( update )); then
+  [[ -d $clone_dir ]] || fail "$clone_dir does not exist; run swap-in.sh without --update"
+  list_plugins | jq -e '.[] | select(.id == "ntw.polkit" and .enabled == true)' >/dev/null ||
+    fail "ntw.polkit is not enabled"
+  (cd "$dialog_dir" && node test-model.js)
+  say "Update the clone and restart the shell"
+  run cp "$dialog_dir/PolkitAgent.qml" "$dialog_dir/PolkitModel.js" "$dialog_dir/security-key-status.py" "$clone_dir/"
+  if (( instrument )); then run python3 "$here/instrument.py" "$clone_dir/PolkitAgent.qml"; fi
+  run omarchy restart shell
+  (( dry_run )) && { say "Dry run done; nothing changed"; exit 0; }
+  skip_to_verify=1
+fi
+
+if (( ! ${skip_to_verify:-0} )); then
 [[ ! -e $clone_dir ]] || fail "$clone_dir already exists"
 [[ ! -e $user_toml ]] || fail "$user_toml already exists; the test writes its own"
 plugins=$(list_plugins) || fail "the Omarchy shell is not answering"
 jq -e '.[] | select(.id == "omarchy.polkit" and .enabled == true)' <<<"$plugins" >/dev/null ||
   fail "the built-in omarchy.polkit is not enabled"
 if jq -e 'any(.[]; .id == "ntw.polkit")' <<<"$plugins" >/dev/null; then fail "the shell already knows ntw.polkit"; fi
-for f in PolkitAgent.qml PolkitModel.js test-model.js; do
+for f in PolkitAgent.qml PolkitModel.js security-key-status.py test-model.js; do
   [[ -f $dialog_dir/$f ]] || fail "missing $dialog_dir/$f"
 done
 (cd "$dialog_dir" && node test-model.js)
@@ -78,7 +101,7 @@ fi
 say "Clone, overlay, instrument, restart the shell (back to back)"
 (( dry_run )) || trap 'echo "swap-in.sh failed after the clone: run $here/rollback.sh" >&2' ERR
 run omarchy plugin clone omarchy.polkit
-run cp "$dialog_dir/PolkitAgent.qml" "$dialog_dir/PolkitModel.js" "$clone_dir/"
+run cp "$dialog_dir/PolkitAgent.qml" "$dialog_dir/PolkitModel.js" "$dialog_dir/security-key-status.py" "$clone_dir/"
 run python3 "$here/instrument.py" "$clone_dir/PolkitAgent.qml"
 run omarchy restart shell
 
@@ -86,15 +109,24 @@ if (( dry_run )); then
   say "Dry run done; nothing changed"
   exit 0
 fi
+fi
 
 say "Verify"
-plugins=$(list_plugins)
-jq -e '.[] | select(.id == "ntw.polkit" and .enabled == true and .clonedFrom == "omarchy.polkit")' <<<"$plugins" >/dev/null ||
-  fail "ntw.polkit is not enabled as a clone of omarchy.polkit; run rollback.sh"
-jq -e '.[] | select(.id == "omarchy.polkit" and .enabled == false)' <<<"$plugins" >/dev/null ||
-  fail "the built-in omarchy.polkit is still enabled; run rollback.sh"
+# The restarted shell answers IPC before its plugin registry has loaded, so poll.
+clone_ok=0
+for _ in $(seq 1 50); do
+  plugins=$(list_plugins 2>/dev/null || true)
+  if jq -e '(.[] | select(.id == "ntw.polkit" and .enabled == true and .clonedFrom == "omarchy.polkit")) and
+            (.[] | select(.id == "omarchy.polkit" and .enabled == false))' <<<"$plugins" >/dev/null 2>&1; then
+    clone_ok=1
+    break
+  fi
+  sleep 0.1
+done
+(( clone_ok )) || fail "ntw.polkit is not the enabled clone, or the built-in is still enabled; run rollback.sh"
 pid=$(shell_pid)
 [[ -n $pid ]] || fail "no Omarchy shell process found; run rollback.sh --shell-down"
+baseline=${baseline:-$(readlink -f "$state_root/latest")}
 echo "$pid" >"$baseline/shell.pid"
 registered=0
 for _ in $(seq 1 50); do

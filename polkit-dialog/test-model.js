@@ -20,6 +20,17 @@ if (fs.existsSync("/usr/lib/pam.d/polkit-1")) {
   check(m.securityKeyConfiguredFromPamConfig(fs.readFileSync("/usr/lib/pam.d/polkit-1", "utf8")), false, "Arch stock polkit-1")
 }
 
+// cue option on the pam_u2f line
+check(m.securityKeyCueConfiguredFromPamConfig("auth sufficient pam_u2f.so cue authfile=/etc/fido2/fido2"), true, "cue")
+check(m.securityKeyCueConfiguredFromPamConfig("auth sufficient pam_u2f.so authfile=/etc/fido2/fido2"), false, "no cue")
+check(m.securityKeyCueConfiguredFromPamConfig("auth sufficient pam_u2f.so [cue_prompt=Tap it] authfile=/x"), false, "cue_prompt alone is not cue")
+check(m.securityKeyCueConfiguredFromPamConfig("auth sufficient pam_u2f.so cue [cue_prompt=Tap it]"), true, "cue with cue_prompt")
+check(m.securityKeyCueConfiguredFromPamConfig("#auth sufficient pam_u2f.so cue"), false, "commented out")
+check(m.securityKeyCueConfiguredFromPamConfig("auth sufficient pam_fprintd.so cue"), false, "cue on another module")
+if (fs.existsSync("/etc/pam.d/polkit-1")) {
+  check(m.securityKeyCueConfiguredFromPamConfig(fs.readFileSync("/etc/pam.d/polkit-1", "utf8")), true, "tower polkit-1 has cue")
+}
+
 // Prompts and messages (pam_u2f 1.4.0 strings)
 check(m.promptLooksSecurityKeyPin("Please enter the PIN: "), true, "pam_u2f PIN prompt")
 check(m.promptLooksSecurityKeyPin("Password: "), false, "password prompt")
@@ -29,11 +40,16 @@ check(m.messageLooksSecurityKey("Place your finger on the reader"), false, "fing
 
 // security-key-icon
 check(m.glyphFromSetting("U+F43D"), String.fromCodePoint(0xF43D), "code point")
-check(m.glyphFromSetting("u+f43d"), "u+f43d", "lowercase u+ taken literally")
+check(m.glyphFromSetting("u+f43d", "U+F43D"), String.fromCodePoint(0xF43D), "lowercase u+ is not a code point: fallback")
 check(m.glyphFromSetting("", "U+F0306"), String.fromCodePoint(0xF0306), "empty uses fallback")
 check(m.glyphFromSetting(undefined, "U+F43D"), String.fromCodePoint(0xF43D), "missing uses fallback")
 check(m.glyphFromSetting("\u{F084}", "U+F43D"), "\u{F084}", "pasted glyph")
-check(m.glyphFromSetting("U+110000", "U+F43D"), "", "out of range")
+check(m.glyphFromSetting("U+110000", "U+F43D"), String.fromCodePoint(0xF43D), "out of range: fallback")
+check(m.glyphFromSetting("U+ZZZZ", "U+F43D"), String.fromCodePoint(0xF43D), "not hex: fallback (drew text across the card in S4b)")
+check(m.glyphFromSetting("key", "U+F43D"), String.fromCodePoint(0xF43D), "a word: fallback")
+check(m.glyphFromSetting("U+D800", "U+F43D"), String.fromCodePoint(0xF43D), "surrogate: fallback")
+check(m.glyphFromSetting("\u{1F511}", "U+F43D"), "\u{1F511}", "one astral character pasted")
+check(m.glyphFromSetting("U+ZZZZ"), "", "no fallback given")
 
 // fido2-token -L parsing
 const two = "/dev/hidraw1: vendor=0x1050, product=0x0406 (Yubico YubiKey FIDO+CCID)\n/dev/hidraw6: vendor=0x1050, product=0x0406 (Yubico YubiKey FIDO+CCID)\n"
@@ -56,5 +72,61 @@ check(m.securityKeyBlink("Always", 1), true, "always, any case")
 check(m.securityKeyBlink("never", 3), false, "never")
 check(m.securityKeyBlink("none", 3), false, "none")
 check(m.securityKeyBlink("bogus", 2), true, "unknown value uses default")
+
+// security-key-status.py
+const st = m.securityKeyStatusFromJson('{"holders":[{"pid":1,"comm":"polkit-agent-he","hidraw":"/dev/hidraw1","ageMs":31000}],"waiters":[{"pid":2,"comm":"polkit-agent-he","hidraw":"/dev/hidraw1","ageMs":400}]}')
+check(st.holders.length, 1, "holders parsed")
+check(st.waiters.length, 1, "waiters parsed")
+check(m.securityKeyStatusFromJson("not json").holders.length, 0, "bad JSON")
+check(m.securityKeyStatusFromJson('{"error":"x"}').waiters.length, 0, "missing lists")
+check(m.securityKeyOrphaned(st, 500, 300), true, "holder 31 s old, request 0.5 s old: orphan")
+check(m.securityKeyOrphaned({holders: [{comm: "polkit-agent-he", ageMs: 620}]}, 500, 300), false, "holder about as old as the request: its own helper")
+check(m.securityKeyOrphaned({holders: [{comm: "ssh", ageMs: 31000}]}, 500, 300), false, "old holder that is not polkit is not an orphan")
+check(m.securityKeyOtherHolder({holders: [{comm: "ssh", ageMs: 5000}]}), "ssh", "other holder named")
+check(m.securityKeyOtherHolder(st), "", "polkit holder is not other")
+check(m.securityKeyOtherHolder({holders: [{comm: null}]}), "", "unknown process name")
+check(m.securityKeyOrphaned({holders: [{comm: "polkit-agent-he", ageMs: null}]}, 500, 300), false, "unknown age")
+check(m.securityKeyOrphaned({holders: []}, 500, 300), false, "no holders")
+check(m.securityKeyStatusText({keyMode: true, hint: "Touch your security key"}), "Touch your security key", "key mode shows hint")
+check(m.securityKeyStatusText({keyMode: true, hint: ""}), "", "key mode, hint off")
+check(m.securityKeyStatusText({pending: true, orphaned: true, revealed: false}), "Key busy: touch it to clear", "orphan shows at once")
+check(m.securityKeyStatusText({pending: true, otherHolder: "ssh", revealed: false}), "Key in use by ssh", "other holder shows at once")
+check(m.securityKeyStatusText({pending: true, otherHolder: "ssh", orphaned: true}), "Key in use by ssh", "never suggest a touch while another program holds the key")
+check(m.securityKeyStatusText({pending: true, revealed: false, deviceCount: 1}), "", "pending, not revealed")
+check(m.securityKeyStatusText({pending: true, revealed: true, deviceCount: 1}), "Waiting for security key", "revealed with a key")
+check(m.securityKeyStatusText({pending: true, revealed: true, deviceCount: 0}), "Waiting for authentication", "revealed without a key")
+check(m.securityKeyStatusText({pending: false}), "", "password field")
+
+// Other programs using the key
+const brave = m.securityKeyStatusFromJson('{"holders":[],"waiters":[],"openers":[{"pid":54838,"comm":"brave","hidraw":"/dev/hidraw1"}]}')
+check(brave.openers.length, 1, "openers parsed")
+check(m.securityKeyStatusFromJson('{"holders":[]}').openers.length, 0, "missing openers")
+check(m.securityKeyInUseBy(brave), "brave", "opener named")
+check(m.securityKeyInUseBy({holders: [{comm: "ssh"}], openers: [{comm: "brave"}]}), "ssh", "lock holder wins over opener")
+check(m.securityKeyInUseBy({openers: [{comm: "fido2-token"}]}), "", "dialog's own device count ignored")
+check(m.securityKeyInUseBy({holders: [{comm: "polkit-agent-he"}], openers: []}), "", "polkit helper is not another program")
+check(m.securityKeyPasswordNote({passwordPrompt: true, cueSeen: false, inUseBy: "brave"}), "Security key in use by brave", "password note")
+check(m.securityKeyPasswordNote({passwordPrompt: true, cueSeen: true, inUseBy: "brave"}), "", "key was reached: no note")
+check(m.securityKeyPasswordNote({passwordPrompt: false, cueSeen: false, inUseBy: "brave"}), "", "not a password prompt")
+check(m.securityKeyPasswordNote({passwordPrompt: true, cueSeen: false, inUseBy: ""}), "", "nobody else")
+
+// Requests while the screen is locked
+check(m.sessionLockState(0), "locked", "exit 0 locked")
+check(m.sessionLockState(1), "unlocked", "exit 1 unlocked")
+check(m.sessionLockState(2), "unknown", "exit 2 unknown")
+check(m.sessionLockState(undefined), "unknown", "no exit code")
+check(m.blockedWhileLockedText([]), "", "nothing blocked")
+check(m.blockedWhileLockedText(["Authorize running '/usr/bin/true T8c'"]), "Blocked while the screen was locked: Authorize running '/usr/bin/true T8c'. Run it again if it was yours.", "one blocked")
+check(m.blockedWhileLockedText(["a", "b", "c"]), "Blocked while the screen was locked: c (and 2 more). Run it again if it was yours.", "several blocked")
+
+// security-key-orphan-notify
+check(m.securityKeyOrphanNotify(undefined), false, "default off")
+check(m.securityKeyOrphanNotify("on"), true, "on")
+check(m.securityKeyOrphanNotify("True"), true, "true, any case")
+check(m.securityKeyOrphanNotify("off"), false, "off")
+check(m.securityKeyOrphanNotify("bogus"), false, "unknown value is off")
+check(m.securityKeyOrphanAfterCancel({holders: [{comm: "polkit-agent-he"}]}), true, "polkit holder after cancel")
+check(m.securityKeyOrphanAfterCancel({holders: [{comm: "ssh"}]}), false, "other holder is not ours")
+check(m.securityKeyOrphanAfterCancel({holders: []}), false, "nothing held")
 
 console.log(passed + " model tests pass")

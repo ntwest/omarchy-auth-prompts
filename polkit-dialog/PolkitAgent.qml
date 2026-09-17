@@ -39,6 +39,15 @@ Item {
   property bool laptopClosed: false
   // pam_u2f appears in the polkit PAM stack (a FIDO2 security key is set up).
   property bool securityKeyConfigured: false
+  // `cue` is on the pam_u2f line, so pam_u2f announces a found key.
+  property bool securityKeyCueConfigured: false
+  // Evidence this request involves a registered, plugged-in key: pam_u2f's
+  // touch message or PIN prompt arrived. Reset per request, not per PAM
+  // round: Quickshell keeps the last info message across rounds, so a repeat
+  // of the same message after a wrong password raises no change signal.
+  property bool securityKeyCueSeen: false
+  // fido2-token -L has answered for this request (0 devices is a real answer).
+  property bool securityKeyDevicesCounted: false
   // The response just submitted answered a security key PIN prompt. PAM then
   // waits on the touch without asking for input, so the key stays on screen
   // instead of "Checking...".
@@ -55,8 +64,43 @@ Item {
   // without asking for input, show the key. pam_u2f fails straight away when
   // no registered key is plugged in, and after its timeout when nobody touches
   // it; the next module's password prompt then brings the field back.
-  readonly property bool securityKeyMode: securityKeyConfigured && dialogVisible && !responseRequired && !errorFlash && (!submitted || pinSubmitted)
-  readonly property bool waitingMode: fingerprintMode || securityKeyMode
+  //
+  // The key only shows once a key is known to be in play: with `cue`, after
+  // pam_u2f's message or PIN prompt (it sends neither when no registered key
+  // is plugged in); without `cue`, once fido2-token counted a device. Until
+  // then securityKeyPending shows an empty card, so a request with no key goes
+  // straight to the password field without flashing the key.
+  readonly property bool securityKeyEvidence: securityKeyCueConfigured ? securityKeyCueSeen : (securityKeyDevicesCounted && securityKeyDeviceCount > 0)
+  readonly property bool securityKeyMode: securityKeyConfigured && securityKeyEvidence && dialogVisible && !responseRequired && !errorFlash && (!submitted || pinSubmitted)
+  readonly property bool securityKeyPending: securityKeyConfigured && !securityKeyEvidence && !fingerprintMode && dialogVisible && !responseRequired && !errorFlash && !submitted
+  readonly property bool waitingMode: fingerprintMode || securityKeyMode || securityKeyPending
+  // While a key is unconfirmed the card stays transparent: the dimmed screen,
+  // the "Authorize running" label and the keyboard grab are already there, and
+  // the card appears once there is something to show (usually within 100 ms).
+  // If PAM stays silent, the empty card appears after pendingRevealTimer so a
+  // stuck request is still visible. Transparent rather than hidden, so the key
+  // catcher keeps focus and Escape works throughout.
+  property bool pendingRevealed: false
+  // Cancelling a request does not stop pam_u2f waiting for a touch: polkit's helper keeps the key's
+  // device lock until the key times out (~30 s) or is touched (polkit then refuses the late result),
+  // and a new request's helper waits behind it in silence. security-key-status.py (read-only) lists
+  // helpers holding a key's lock; one older than this request is such an orphan, and the card says
+  // so at once instead of waiting silently.
+  property real requestStartedMs: 0
+  // Requests are cancelled while the session is locked: PAM starts as soon as a request arrives, so
+  // a touch on a security key (or a finger on a reader) at the lock screen would approve a request
+  // nobody can see (confirmed 2026-09-16: /usr/bin/true ran as root 7.5 s before unlock). Labels of
+  // blocked requests are shown in one notification after unlock.
+  property var blockedWhileLocked: []
+  property bool securityKeyOrphanSeen: false
+  // Name of another program holding the key (ssh, a fido2 tool): the card names it and suggests no
+  // touch, since a touch would approve that program's request.
+  property string securityKeyOtherHolder: ""
+  // Another program using the key (lock holder, or a process with the device open such as Brave).
+  property string securityKeyInUseBy: ""
+  readonly property bool cardShown: !securityKeyPending || pendingRevealed || securityKeyOrphanSeen || securityKeyOtherHolder !== ""
+  // The dimmed key while a plugged-in key is not confirmed yet: held by something else, or slow.
+  readonly property bool securityKeyWaitingGlyph: securityKeyPending && securityKeyDeviceCount > 0 && (securityKeyOrphanSeen || securityKeyOtherHolder !== "" || pendingRevealed)
   readonly property bool showSecurityKeyGlyph: securityKeyMode && (!fingerprintMode || PolkitModel.messageLooksSecurityKey(currentSupplementary))
   // Icon and hint come from [polkit] in shell.toml, like the dialog's colours:
   // security-key-icon = "U+F43D" (or the glyph), security-key-hint = "text" or none.
@@ -65,16 +109,33 @@ Item {
   // FIDO devices plugged in, refreshed per request, to word the default hint.
   property int securityKeyDeviceCount: 0
   readonly property string securityKeyHint: PolkitModel.securityKeyHint(Color.shellValues["polkit.security-key-hint"], securityKeyDeviceCount)
-  readonly property bool showSecurityKeyHint: showSecurityKeyGlyph && securityKeyHint.length > 0
+  // One line under the key: the touch hint in key mode (if enabled), or a status while pending.
+  readonly property string statusText: PolkitModel.securityKeyStatusText({
+    keyMode: showSecurityKeyGlyph,
+    hint: securityKeyHint,
+    pending: securityKeyPending,
+    orphaned: securityKeyOrphanSeen,
+    otherHolder: securityKeyOtherHolder,
+    revealed: pendingRevealed,
+    deviceCount: securityKeyDeviceCount
+  })
+  readonly property bool showStatusText: waitingMode && statusText.length > 0
+  // Under the password field: why PAM skipped a plugged-in key without asking for a touch.
+  readonly property string passwordNote: PolkitModel.securityKeyPasswordNote({
+    passwordPrompt: responseRequired && !pinRequested && securityKeyConfigured,
+    cueSeen: securityKeyCueSeen,
+    inUseBy: securityKeyInUseBy
+  })
+  readonly property bool showPasswordNote: !waitingMode && passwordNote.length > 0
   // security-key-icon-blink = always | multiple | never (default multiple).
   readonly property bool blinkSecurityKeyIcon: showSecurityKeyGlyph && PolkitModel.securityKeyBlink(Color.shellValues["polkit.security-key-icon-blink"], securityKeyDeviceCount)
-  readonly property int hintHeight: showSecurityKeyHint ? Style.space(26) : 0
+  readonly property int hintHeight: (showStatusText || showPasswordNote) ? Style.space(26) : 0
   // pam_u2f asks for the key's PIN before the touch when PIN verification is on.
   readonly property bool pinRequested: responseRequired && PolkitModel.promptLooksSecurityKeyPin(currentPrompt)
   readonly property int cardHeight: panel.height > 0 ? Math.min(fieldHeight + contentMargin * 2 + hintHeight, panel.height - Style.gapsOut * 2) : fieldHeight + contentMargin * 2 + hintHeight
   // Password mode is a wide field; fingerprint mode collapses to a square that
   // just frames the centered sensor icon.
-  readonly property int cardWidth: waitingMode ? (showSecurityKeyHint ? Math.max(cardHeight - hintHeight, Math.ceil(hintMetrics.advanceWidth) + contentMargin * 2) : cardHeight) : Math.min(Style.space(312), Math.max(Style.space(260), panel.width - Style.gapsOut * 2))
+  readonly property int cardWidth: waitingMode ? (showStatusText ? Math.max(cardHeight - hintHeight, Math.ceil(hintMetrics.advanceWidth) + contentMargin * 2) : cardHeight) : Math.min(Style.space(312), Math.max(Style.space(260), panel.width - Style.gapsOut * 2))
 
   function authorizationLabel(message) {
     return PolkitModel.authorizationLabel(message)
@@ -83,10 +144,15 @@ Item {
   function loadPamConfig(raw) {
     fingerprintConfigured = PolkitModel.fingerprintConfiguredFromPamConfig(raw)
     securityKeyConfigured = PolkitModel.securityKeyConfiguredFromPamConfig(raw)
+    securityKeyCueConfigured = PolkitModel.securityKeyCueConfiguredFromPamConfig(raw)
   }
 
   function refreshLidState() {
     if (!laptopClosedProc.running) laptopClosedProc.running = true
+  }
+
+  function refreshSecurityKeyStatus() {
+    if (securityKeyConfigured && dialogVisible && !securityKeyStatusProc.running) securityKeyStatusProc.running = true
   }
 
   function refreshSecurityKeyDevices() {
@@ -103,6 +169,15 @@ Item {
     errorFlash = false
     submitted = false
     pinSubmitted = false
+    // Key evidence belongs to one request; clear it so the next dialog's first
+    // frame cannot show the key from the request before.
+    securityKeyCueSeen = false
+    securityKeyDevicesCounted = false
+    securityKeyDeviceCount = 0
+    pendingRevealed = false
+    securityKeyOrphanSeen = false
+    securityKeyOtherHolder = ""
+    securityKeyInUseBy = ""
     passwordInput.text = ""
   }
 
@@ -120,6 +195,20 @@ Item {
     if (responseRequired) {
       submitted = false
       pinSubmitted = false
+      // A password prompt before pam_u2f reached a plugged-in key: find out who has the key, so the
+      // field can say why (a browser request makes pam_u2f fail within ~0.1 s).
+      if (securityKeyConfigured && !securityKeyCueSeen && !PolkitModel.promptLooksSecurityKeyPin(currentPrompt))
+        refreshSecurityKeyStatus()
+    }
+
+    // pam_u2f sends its touch message or PIN prompt only for a registered key
+    // that is plugged in.
+    if (securityKeyConfigured && ((currentSupplementary && !PolkitModel.promptLooksFingerprint(currentSupplementary)) || PolkitModel.promptLooksSecurityKeyPin(currentPrompt))) {
+      securityKeyCueSeen = true
+      // pam_u2f has reached the key, so whatever held it before is gone.
+      securityKeyOrphanSeen = false
+      securityKeyOtherHolder = ""
+    securityKeyInUseBy = ""
     }
   }
 
@@ -133,8 +222,15 @@ Item {
     errorTimer.stop()
     errorFlash = false
     securityKeyDeviceCount = 0
+    securityKeyDevicesCounted = false
+    securityKeyCueSeen = false
+    pendingRevealed = false
+    securityKeyOrphanSeen = false
+    securityKeyOtherHolder = ""
+    securityKeyInUseBy = ""
     passwordInput.text = ""
     refreshLidState()
+    requestStartedMs = Date.now()
     refreshSecurityKeyDevices()
     syncFromFlow()
     Qt.callLater(refocus)
@@ -164,7 +260,25 @@ Item {
     keyCatcher.forceActiveFocus()
   }
 
-  function cancelRequest() {
+  // Optional notice when a cancelled request leaves pam_u2f waiting on a key (setting
+  // security-key-orphan-notify = on). Checked shortly after the cancel, only for cancels that were
+  // not already reported as blocked while locked.
+  function checkOrphanAfterCancel() {
+    if (!securityKeyConfigured || !PolkitModel.securityKeyOrphanNotify(Color.shellValues["polkit.security-key-orphan-notify"])) return
+    if (!(securityKeyCueSeen || securityKeyDeviceCount > 0)) return
+    orphanCheckTimer.restart()
+  }
+
+  function blockWhileLocked() {
+    if (closing || !dialogVisible) return
+    var label = authorizationLabel(currentMessage)
+    console.log("omarchy polkit: request cancelled while the session is locked: " + label)
+    blockedWhileLocked = blockedWhileLocked.concat([label])
+    cancelRequest(true)
+  }
+
+  function cancelRequest(lockedCancel) {
+    if (!lockedCancel) checkOrphanAfterCancel()
     var flow = polkitAgent.flow
     passwordInput.text = ""
     submitted = false
@@ -174,9 +288,11 @@ Item {
   }
 
   function triggerFailureFeedback() {
+    // Set errorFlash first: with submitted cleared first, securityKeyPending is
+    // briefly true and the card is marked hidden in between.
+    errorFlash = true
     submitted = false
     pinSubmitted = false
-    errorFlash = true
     passwordInput.text = ""
     errorTimer.restart()
     shakeAnimation.restart()
@@ -192,6 +308,18 @@ Item {
       resetSnapshot()
     }
   }
+
+  // With a FIDO device plugged in, pam_u2f needs ~0.6 s before its touch
+  // message (helper start, device listing, ~170 ms silent check per credential
+  // per key; measured 2026-09-16), so wait longer before showing the empty card.
+  Timer {
+    id: pendingRevealTimer
+    interval: root.securityKeyDevicesCounted && root.securityKeyDeviceCount > 0 ? 1500 : 400
+    repeat: false
+    running: root.securityKeyPending && !root.pendingRevealed
+    onTriggered: root.pendingRevealed = true
+  }
+  onSecurityKeyDevicesCountedChanged: if (pendingRevealTimer.running) pendingRevealTimer.restart()
 
   Timer {
     id: errorTimer
@@ -214,8 +342,140 @@ Item {
     onLoadFailed: {
       root.fingerprintConfigured = false
       root.securityKeyConfigured = false
+      root.securityKeyCueConfigured = false
     }
     onFileChanged: reload()
+  }
+
+  // Lock state while a dialog is open: at once when it opens, then every 500 ms, so a request
+  // arriving while locked is cancelled before pam_u2f reaches a key (~300 ms), and one left open when
+  // the screen locks is cancelled within half a second.
+  Process {
+    id: sessionLockProc
+    command: ["omarchy-hyprland-session-locked"]
+    onExited: function(exitCode) {
+      var state = PolkitModel.sessionLockState(exitCode)
+      if (state === "locked") root.blockWhileLocked()
+      else if (state === "unknown") console.warn("omarchy polkit: session lock state unknown, request allowed")
+    }
+  }
+
+  Timer {
+    id: sessionLockTimer
+    interval: 500
+    repeat: true
+    triggeredOnStart: true
+    running: root.dialogVisible && !root.closing
+    onTriggered: if (!sessionLockProc.running) sessionLockProc.running = true
+  }
+
+  // After unlock, tell the user what was blocked.
+  Process {
+    id: unlockCheckProc
+    command: ["omarchy-hyprland-session-locked"]
+    onExited: function(exitCode) {
+      if (PolkitModel.sessionLockState(exitCode) === "locked") return
+      if (root.blockedWhileLocked.length === 0 || blockedKeyCheckProc.running) return
+      root.blockedLabels = root.blockedWhileLocked
+      root.blockedWhileLocked = []
+      blockedKeyCheckProc.running = true
+    }
+  }
+
+  Timer {
+    interval: 1000
+    repeat: true
+    running: root.blockedWhileLocked.length > 0
+    onTriggered: if (!unlockCheckProc.running) unlockCheckProc.running = true
+  }
+
+  // At unlock: one notice for what was blocked (it stays), and, if the cancelled request is still
+  // waiting on a key, the separate "Security key still waiting" notice that goes away on release.
+  property var blockedLabels: []
+
+  Process {
+    id: blockedKeyCheckProc
+    command: ["python3", decodeURIComponent(String(Qt.resolvedUrl("security-key-status.py")).replace(/^file:\/\//, ""))]
+    stdout: StdioCollector { id: blockedKeyCheckOut; waitForEnd: true }
+    onExited: {
+      blockedNoticeProc.command = ["omarchy-notification-send", "-u", "normal", "Privileged request blocked", PolkitModel.blockedWhileLockedText(root.blockedLabels)]
+      blockedNoticeProc.running = true
+      if (PolkitModel.securityKeyOrphanAfterCancel(PolkitModel.securityKeyStatusFromJson(blockedKeyCheckOut.text)) && !orphanNoticeProc.running)
+        orphanNoticeProc.running = true
+    }
+  }
+
+  Process {
+    id: blockedNoticeProc
+  }
+
+  Timer {
+    id: orphanCheckTimer
+    interval: 600
+    repeat: false
+    onTriggered: if (!orphanCheckProc.running) orphanCheckProc.running = true
+  }
+
+  Process {
+    id: orphanCheckProc
+    command: ["python3", decodeURIComponent(String(Qt.resolvedUrl("security-key-status.py")).replace(/^file:\/\//, ""))]
+    stdout: StdioCollector { id: orphanCheckOut; waitForEnd: true }
+    onExited: {
+      if (!PolkitModel.securityKeyOrphanAfterCancel(PolkitModel.securityKeyStatusFromJson(orphanCheckOut.text))) return
+      console.log("omarchy polkit: cancelled request left a security key waiting")
+      orphanNoticeProc.running = true
+    }
+  }
+
+  // The notice is taken off the screen once the key is released (a press or the key's timeout).
+  // Omarchy's notification service keeps a toast on screen when the sender calls the freedesktop
+  // CloseNotification (it only drops its reference), so the notice is dismissed through the
+  // service's own IPC, by its summary.
+  readonly property string orphanNoticeSummary: "Security key still waiting"
+  property bool orphanNoticeActive: false
+  property real orphanNoticeAt: 0
+  function watchOrphanNotice() {
+    orphanNoticeAt = Date.now()
+    orphanNoticeActive = true
+  }
+
+  Process {
+    id: orphanNoticeProc
+    command: ["omarchy-notification-send", "-u", "low", "-t", "30000", root.orphanNoticeSummary, "Clear the key with a press if you need it right away. Nothing will be approved; it stops on its own within about 30 s per key."]
+    onExited: root.watchOrphanNotice()
+  }
+
+  Timer {
+    interval: 500
+    repeat: true
+    running: root.orphanNoticeActive
+    onTriggered: {
+      // pam_u2f moves on to the next registered key after each ~29 s timeout, so with several keys
+      // plugged in the wait can pass a minute; stop watching after two.
+      if (Date.now() - root.orphanNoticeAt > 120000) {
+        root.orphanNoticeActive = false
+        return
+      }
+      if (!orphanWatchProc.running) orphanWatchProc.running = true
+    }
+  }
+
+  Process {
+    id: orphanWatchProc
+    command: ["python3", decodeURIComponent(String(Qt.resolvedUrl("security-key-status.py")).replace(/^file:\/\//, ""))]
+    stdout: StdioCollector { id: orphanWatchOut; waitForEnd: true }
+    onExited: {
+      if (!root.orphanNoticeActive) return
+      if (PolkitModel.securityKeyOrphanAfterCancel(PolkitModel.securityKeyStatusFromJson(orphanWatchOut.text))) return
+      root.orphanNoticeActive = false
+      dismissOrphanNoticeProc.running = true
+      console.log("omarchy polkit: security key released, dismissing notice")
+    }
+  }
+
+  Process {
+    id: dismissOrphanNoticeProc
+    command: ["omarchy-shell", "notifications", "dismiss", root.orphanNoticeSummary]
   }
 
   Process {
@@ -229,14 +489,41 @@ Item {
     id: securityKeyDevicesProc
     command: ["fido2-token", "-L"]
     stdout: StdioCollector { id: securityKeyDevicesOut; waitForEnd: true }
-    onExited: root.securityKeyDeviceCount = PolkitModel.fidoDeviceCount(securityKeyDevicesOut.text)
+    onExited: {
+      root.securityKeyDeviceCount = PolkitModel.fidoDeviceCount(securityKeyDevicesOut.text)
+      root.securityKeyDevicesCounted = true
+    }
+  }
+
+  Process {
+    id: securityKeyStatusProc
+    command: ["python3", decodeURIComponent(String(Qt.resolvedUrl("security-key-status.py")).replace(/^file:\/\//, ""))]
+    stdout: StdioCollector { id: securityKeyStatusOut; waitForEnd: true }
+    onExited: {
+      if (!root.dialogVisible || root.securityKeyCueSeen) return
+      var status = PolkitModel.securityKeyStatusFromJson(securityKeyStatusOut.text)
+      root.securityKeyInUseBy = PolkitModel.securityKeyInUseBy(status)
+      if (!root.securityKeyPending) return
+      root.securityKeyOrphanSeen = PolkitModel.securityKeyOrphaned(status, Date.now() - root.requestStartedMs, 300)
+      root.securityKeyOtherHolder = PolkitModel.securityKeyOtherHolder(status)
+    }
+  }
+
+  // Check once a key is counted, then every second while pam_u2f has not reached it.
+  Timer {
+    id: securityKeyStatusTimer
+    interval: 1000
+    repeat: true
+    triggeredOnStart: true
+    running: root.securityKeyPending && root.securityKeyDevicesCounted && root.securityKeyDeviceCount > 0
+    onTriggered: root.refreshSecurityKeyStatus()
   }
 
   TextMetrics {
     id: hintMetrics
     font.family: root.fontFamily
     font.pixelSize: Style.font.body
-    text: root.securityKeyHint
+    text: root.statusText
   }
 
   PolkitAgent {
@@ -279,6 +566,7 @@ Item {
     }
 
     function onAuthenticationRequestCancelled() {
+      root.checkOrphanAfterCancel()
       root.closing = true
       closeTimer.restart()
     }
@@ -308,6 +596,7 @@ Item {
       id: card
       width: root.cardWidth
       height: root.cardHeight
+      opacity: root.cardShown ? 1 : 0
       radius: root.cornerRadius
       anchors.centerIn: parent
       anchors.horizontalCenterOffset: root.shakeOffset
@@ -341,9 +630,10 @@ Item {
         anchors.centerIn: parent
         width: Math.round(root.fieldHeight * 0.7)
         height: width
-        visible: root.waitingMode
+        // Bright in key mode; dimmed while a plugged-in key is busy or slow to be reached.
+        visible: root.fingerprintMode || root.securityKeyMode || root.securityKeyWaitingGlyph
         // The configured security key glyph, or nf-md-fingerprint.
-        text: root.showSecurityKeyGlyph ? root.securityKeyGlyph : "\udb80\ude37"
+        text: (root.showSecurityKeyGlyph || root.securityKeyWaitingGlyph) ? root.securityKeyGlyph : "\udb80\ude37"
 
         // Pulse the icon to echo the key's own blinking, so with several keys
         // plugged in the eye goes to the one that is flashing.
@@ -354,21 +644,38 @@ Item {
           NumberAnimation { target: waitingGlyph; property: "opacity"; to: 0.25; duration: 450; easing.type: Easing.InOutSine }
           NumberAnimation { target: waitingGlyph; property: "opacity"; to: 1; duration: 450; easing.type: Easing.InOutSine }
         }
-        anchors.verticalCenterOffset: root.showSecurityKeyHint ? -root.hintHeight / 2 : 0
+        anchors.verticalCenterOffset: root.showStatusText ? -root.hintHeight / 2 : 0
         fontFamily: root.fontFamily
         fontSize: Math.round(root.fieldHeight * 0.7)
-        color: root.errorFlash ? Color.polkit.textError : root.accent
+        color: root.errorFlash ? Color.polkit.textError : (root.securityKeyWaitingGlyph ? Util.alpha(root.accent, 0.4) : root.accent)
       }
 
       Text {
-        visible: root.showSecurityKeyHint
+        visible: root.showStatusText
         textFormat: Text.PlainText
         anchors.horizontalCenter: parent.horizontalCenter
         anchors.bottom: parent.bottom
         anchors.bottomMargin: root.contentMargin
-        text: root.securityKeyHint
+        text: root.statusText
         color: root.foreground
         opacity: 0.66
+        font.family: root.fontFamily
+        font.pixelSize: Style.font.body
+      }
+
+      Text {
+        visible: root.showPasswordNote
+        textFormat: Text.PlainText
+        anchors.left: parent.left
+        anchors.leftMargin: card.contentLeftInset + Style.space(40)
+        anchors.right: parent.right
+        anchors.rightMargin: card.contentRightInset
+        anchors.bottom: parent.bottom
+        anchors.bottomMargin: root.contentMargin
+        text: root.passwordNote
+        color: root.foreground
+        opacity: 0.66
+        elide: Text.ElideRight
         font.family: root.fontFamily
         font.pixelSize: Style.font.body
       }
@@ -379,7 +686,7 @@ Item {
         anchors.fill: parent
         anchors.topMargin: card.contentTopInset
         anchors.rightMargin: card.contentRightInset
-        anchors.bottomMargin: card.contentBottomInset
+        anchors.bottomMargin: card.contentBottomInset + (root.showPasswordNote ? root.hintHeight : 0)
         anchors.leftMargin: card.contentLeftInset
         spacing: Style.space(14)
 

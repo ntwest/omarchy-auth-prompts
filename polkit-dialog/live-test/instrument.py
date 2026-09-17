@@ -34,12 +34,27 @@ LOG_FUNCTION = '''
       closing: closing,
       dialogVisible: dialogVisible,
       keyConfigured: securityKeyConfigured,
+      cueConfigured: securityKeyCueConfigured,
+      cueSeen: securityKeyCueSeen,
+      devicesCounted: securityKeyDevicesCounted,
+      evidence: securityKeyEvidence,
+      pending: securityKeyPending,
+      cardShown: cardShown,
+      pendingRevealed: pendingRevealed,
+      revealInterval: pendingRevealTimer.interval,
       keyMode: securityKeyMode,
       fingerprintMode: fingerprintMode,
       waitingMode: waitingMode,
       pinRequested: pinRequested,
       hint: securityKeyHint,
-      showHint: showSecurityKeyHint,
+      statusText: statusText,
+      showStatusText: showStatusText,
+      orphanSeen: securityKeyOrphanSeen,
+      otherHolder: securityKeyOtherHolder,
+      inUseBy: securityKeyInUseBy,
+      passwordNote: passwordNote,
+      blockedWhileLocked: blockedWhileLocked.length,
+      waitingGlyph: securityKeyWaitingGlyph,
       blink: blinkSecurityKeyIcon,
       deviceCount: securityKeyDeviceCount,
       focus: keyCatcher.activeFocus ? "keyCatcher" : (passwordInput.activeFocus ? "passwordInput" : "other"),
@@ -61,9 +76,17 @@ LOG_FUNCTION = '''
   onSubmittedChanged: fidoTestLog("submitted")
   onErrorFlashChanged: fidoTestLog("errorFlash")
   onSecurityKeyModeChanged: fidoTestLog("keyMode")
+  onSecurityKeyPendingChanged: fidoTestLog("pending")
+  onCardShownChanged: fidoTestLog("cardShown")
+  onSecurityKeyCueSeenChanged: fidoTestLog("cueSeen")
   onSecurityKeyConfiguredChanged: fidoTestLog("keyConfigured")
   onSecurityKeyDeviceCountChanged: fidoTestLog("deviceCount")
-  onShowSecurityKeyHintChanged: fidoTestLog("showHint")
+  onStatusTextChanged: fidoTestLog("statusText")
+  onSecurityKeyOrphanSeenChanged: fidoTestLog("orphanSeen")
+  onSecurityKeyOtherHolderChanged: fidoTestLog("otherHolder")
+  onSecurityKeyInUseByChanged: fidoTestLog("inUseBy")
+  onPasswordNoteChanged: fidoTestLog("passwordNote")
+  onBlockedWhileLockedChanged: fidoTestLog("blockedWhileLocked")
   onBlinkSecurityKeyIconChanged: fidoTestLog("blink")
 '''
 
@@ -76,10 +99,16 @@ EDITS = [
      "    Qt.callLater(function() { fidoTestLog(\"focusAfterModeChange\") })\n"
      "  }\n",
      "replace"),
+    ("  onSecurityKeyDevicesCountedChanged: if (pendingRevealTimer.running) pendingRevealTimer.restart()\n",
+     "  onSecurityKeyDevicesCountedChanged: {\n"
+     "    if (pendingRevealTimer.running) pendingRevealTimer.restart()\n"
+     "    fidoTestLog(\"devicesCounted\")\n"
+     "  }\n",
+     "replace"),
     ("  function refocus() {\n", LOG_FUNCTION + "\n", "before"),
     ("  function beginFlow() {\n", "    fidoTestLog(\"beginFlow\")\n", "after"),
     ("  function submitResponse() {\n", "    fidoTestLog(\"submitResponse\")\n", "after"),
-    ("  function cancelRequest() {\n", "    fidoTestLog(\"cancelRequest\")\n", "after"),
+    ("  function cancelRequest(lockedCancel) {\n", "    fidoTestLog(\"cancelRequest\")\n", "after"),
     ("  function triggerFailureFeedback() {\n", "    fidoTestLog(\"failureFeedback\")\n", "after"),
     ("    function onAuthenticationSucceeded() {\n", "      root.fidoTestLog(\"authenticationSucceeded\")\n", "after"),
     ("    function onAuthenticationRequestCancelled() {\n", "      root.fidoTestLog(\"authenticationRequestCancelled\")\n", "after"),

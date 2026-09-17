@@ -7,11 +7,15 @@ None needs root. State (baseline copies, `watch.log`, `cases.log`) goes to
 
 | Script | Does |
 |---|---|
-| `swap-in.sh` | Checks preconditions, saves a baseline, keeps the screen awake, writes `~/.config/omarchy/shell.toml` (`security-key-hint = none`), clones `omarchy.polkit` to `ntw.polkit`, copies in the modified dialog, adds logging, restarts the shell, and verifies that the clone is the registered agent. `--dry-run` changes nothing. `--allow-stuck-helpers` goes on past a helper stuck activating. |
+| `swap-in.sh` | `--update` reinstalls the current dialog files over the clone (with logging); `--update --no-instrument` does the same without it, for daily use. Checks preconditions, saves a baseline, keeps the screen awake, writes `~/.config/omarchy/shell.toml` (`security-key-hint = none`), clones `omarchy.polkit` to `ntw.polkit`, copies in the modified dialog, adds logging, restarts the shell, and verifies that the clone is the registered agent. `--dry-run` changes nothing. `--allow-stuck-helpers` goes on past a helper stuck activating. |
 | `instrument.py` | Adds `[fido-test]` state logging to the clone's `PolkitAgent.qml`. Refuses the repository copy and a second run. Never logs typed text; a logging error is caught so it cannot break the dialog. |
 | `watch.sh` | Follows the `[fido-test]` lines, the dialog layer opening and closing, and polkit/pkexec/pam_u2f journal lines, with timestamps, across shell restarts. Stop with Ctrl+C or TERM. |
+| `summarise.py [FIELDS]` | Reads `[fido-test]` lines (a watch log or a journal export) from stdin and prints one line per event with the chosen state fields. |
 | `case.sh LABEL` | Starts `pkexec /usr/bin/true LABEL` after 3 s and records the exit code and any new stuck helper in `cases.log`. `--pkcheck` makes a request not made by pkexec; `--locked-ok` allows starting while locked (T8). Refuses while another pkexec is pending. |
 | `rollback.sh` | Restart, enable the built-in, remove the clone, restart, remove the test's `shell.toml`, restore idle, verify `shell.json` against the baseline. `--shell-down` moves the clone out and restores `shell.json` when the shell is not answering. `--dry-run` changes nothing. |
+
+The record of the 2026-09-16 run (journal export, watch log, cases, screenshots) is in
+[`../../plans/live-test-2026-09-16/`](../../plans/live-test-2026-09-16/README.md).
 
 ## Order
 

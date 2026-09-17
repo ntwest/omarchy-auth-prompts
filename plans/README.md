@@ -15,7 +15,9 @@ two-factor login, and later disk unlock. Work starts on the tower, then goes ups
 - Both keys are registered, touch only, no PIN: credential 1 is `0407` (5 NFC, serial REDACTED-NFC-A),
   credential 2 is `0406` (5C Nano, serial REDACTED-NANO-C). Verified 2026-09-16 with a silent assertion
   per key (`fido2-assert -G -t up=false`).
-- The polkit dialog is still stock: it shows "Enter password" while waiting for a touch.
+- The new polkit dialog runs as the plugin clone `ntw.polkit` (user-writable) since 2026-09-16,
+  with `security-key-hint = none` and `security-key-orphan-notify = on` in
+  `~/.config/omarchy/shell.toml`. Root-owned patch and pacman hook still to build.
 
 ## The setups people want
 
@@ -34,10 +36,11 @@ snapshot or a live USB.
 
 | | Work | Plan | Status |
 |---|---|---|---|
-| M1 | Polkit dialog understands security keys | [dialog.md](dialog.md) | built and previewed, not live |
-| M2 | Key manager: add, name, remove, order, test keys; pick a setup | [key-manager.md](key-manager.md) | stub |
+| M1 | Polkit dialog understands security keys | [dialog.md](dialog.md), [dialog-live-test.md](dialog-live-test.md) | live test complete; in daily use as a user-writable plugin clone; root-owned patch next |
+| M2 | Key manager: add, name, remove, order, test keys; pick a setup; failed key checks without a password fallback | [key-manager.md](key-manager.md), [key-only-failures.md](key-only-failures.md) | stub |
 | M3 | Ship it: plugin for others, Omarchy PRs, pam-u2f `--device` | [key-manager.md](key-manager.md), [pam-u2f.md](pam-u2f.md) | stub |
 | M4 | Disk unlock (LUKS) with the same keys | [luks.md](luks.md) | stub; blocked on Omarchy's initramfs |
+| Security | Touch at the lock screen approves hidden requests; SSH requests and the tower's keys | [security-locked-and-remote.md](security-locked-and-remote.md) | mitigated in the dialog; upstream and Omarchy report drafted, not sent; SSH plan not built |
 
 ## Where each piece belongs
 
@@ -55,10 +58,17 @@ snapshot or a live USB.
 - The dialog follows what PAM asks for (PIN prompt, password prompt, waiting) rather than guessing
   the setup from config files, so one dialog covers all four setups.
 - Two-factor setups require at least two registered and tested keys.
+- The dialog never touches hardware to cancel a key's wait. It detects orphaned requests and other
+  programs holding the key (read-only, `/proc/locks`) and tells the user; touching the key is the
+  safe way to end an orphaned polkit wait, and is only suggested for that case (2026-09-16).
 
 ## Open
+
+- Report the lock-screen finding to Omarchy (draft in security-locked-and-remote.md): the user
+  decides, privately through a GitHub security advisory.
+- Skip pam_u2f for remote (SSH) sessions: plan in security-locked-and-remote.md.
 
 - Restore `system-auth` in `/etc/pam.d/polkit-1`: explained, not yet approved.
 - Which setup the tower ends on, and PIN on or off.
 - Second PIN prompt placeholder "PIN for your next key": proposed, not yet approved.
-- The key's touch timeout (how long before the password fallback): not measured.
+- The key's touch timeout: about 29 s on the NFC key (T4, 2026-09-16); T3 measures it directly.

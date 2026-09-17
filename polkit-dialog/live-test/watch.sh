@@ -1,7 +1,11 @@
 #!/bin/bash
 # Follow the live test with timestamps until stopped: the dialog's [fido-test] state lines, the
-# dialog layer opening and closing, and polkit/pkexec/pam_u2f lines from the journal.
-# Written to stdout and to <baseline>/watch.log. Follows the shell across restarts.
+# dialog layer opening and closing, and polkit/pkexec/pam_u2f lines, all from the journal (the shell
+# logs there as omarchy-shell, so shell restarts need no special handling).
+# Written to stdout and to <baseline>/watch.log.
+#
+# An earlier version followed `qs log --follow`, which aborted (SIGABRT) after about an hour on
+# 2026-09-16 and raised a "Process crashed: quickshell" notification.
 set -uo pipefail
 # shellcheck source=SCRIPTDIR/common.sh
 source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
@@ -9,18 +13,6 @@ source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
 baseline=$(readlink -f "$state_root/latest" 2>/dev/null || true)
 [[ -n $baseline && -d $baseline ]] || fail "no baseline; run swap-in.sh first"
 out="$baseline/watch.log"
-
-follow_shell_log() {
-  while :; do
-    pid=$(shell_pid)
-    if [[ -z $pid ]]; then sleep 0.2; continue; fi
-    echo "[watch] $(now) following shell PID $pid"
-    qs log --no-color --pid "$pid" --tail 1 --follow 2>/dev/null |
-      grep --line-buffered -E '\[fido-test\]|polkit|plugin load failed'
-    echo "[watch] $(now) shell PID $pid log ended"
-    sleep 0.2
-  done
-}
 
 follow_layer() {
   local prev="" cur
@@ -37,7 +29,7 @@ follow_layer() {
 
 follow_journal() {
   journalctl -f -n 0 -o short-iso-precise 2>/dev/null |
-    grep --line-buffered -E 'polkit|pkexec|pam_u2f'
+    grep --line-buffered -E '\[fido-test\]|polkit|pkexec|pam_u2f|plugin load failed'
 }
 
 # Reset the trap before signalling the group: `kill 0` also reaches this shell, and a trap that
@@ -49,7 +41,6 @@ cleanup() {
 }
 trap cleanup INT TERM EXIT
 {
-  follow_shell_log &
   follow_layer &
   follow_journal &
   wait

@@ -32,6 +32,25 @@ function securityKeyConfiguredFromPamConfig(raw) {
   return false
 }
 
+// `cue` on the pam_u2f auth line: pam_u2f then sends its touch message
+// ("Please touch the FIDO authenticator.", or cue_prompt) only after it has
+// found a plugged-in key holding a registered credential, right before the
+// key starts blinking. That message is the dialog's proof a key is in play.
+function securityKeyCueConfiguredFromPamConfig(raw) {
+  var lines = String(raw || "").split("\n")
+  for (var i = 0; i < lines.length; i++) {
+    var line = lines[i].replace(/^\s+|\s+$/g, "")
+    if (!line || line.charAt(0) === "#") continue
+    if (!line.match(/^-?auth\s+/)) continue
+    if (line.indexOf("pam_u2f.so") === -1) continue
+    var tokens = line.split(/\s+/)
+    for (var j = 0; j < tokens.length; j++) {
+      if (tokens[j] === "cue") return true
+    }
+  }
+  return false
+}
+
 // pam_u2f asks "Please enter the PIN: " before the touch when PIN verification
 // is on. A PIN goes to the key, which blocks itself after 8 wrong tries, so the
 // field must never look like the account password field.
@@ -46,15 +65,20 @@ function messageLooksSecurityKey(text) {
   return s.indexOf("fido") !== -1 || s.indexOf("security key") !== -1 || s.indexOf("security token") !== -1
 }
 
-// [polkit] security-key-icon in shell.toml: a code point such as "U+F43D"
-// (the parser keeps it a plain string) or the glyph itself pasted in.
+// [polkit] security-key-icon in shell.toml: a code point such as "U+F43D" (the parser keeps it a
+// plain string) or one pasted character. Anything else (a word, "U+ZZZZ", an out-of-range or
+// surrogate code point) falls back, so a typo cannot draw text across the card.
 function glyphFromSetting(value, fallback) {
   var s = String(value || "").replace(/^\s+|\s+$/g, "")
-  if (!s) return fallback === undefined ? "" : glyphFromSetting(fallback)
+  var useFallback = function() { return fallback === undefined ? "" : glyphFromSetting(fallback) }
+  if (!s) return useFallback()
   var match = s.match(/^U\+([0-9A-Fa-f]{4,6})$/)
-  if (!match) return s
-  var codePoint = parseInt(match[1], 16)
-  return codePoint <= 0x10FFFF ? String.fromCodePoint(codePoint) : ""
+  if (match) {
+    var codePoint = parseInt(match[1], 16)
+    if (codePoint <= 0x10FFFF && !(codePoint >= 0xD800 && codePoint <= 0xDFFF)) return String.fromCodePoint(codePoint)
+    return useFallback()
+  }
+  return Array.from(s).length === 1 ? s : useFallback()
 }
 
 // `fido2-token -L` prints one "<path>: vendor=..., product=... (<name>)" line
@@ -89,6 +113,113 @@ function securityKeyBlink(setting, deviceCount) {
   return deviceCount > 1
 }
 
+// security-key-status.py output: polkit helpers holding or waiting for a key's device lock.
+function securityKeyStatusFromJson(text) {
+  try {
+    var status = JSON.parse(String(text || ""))
+    return {
+      holders: Array.isArray(status.holders) ? status.holders : [],
+      waiters: Array.isArray(status.waiters) ? status.waiters : [],
+      openers: Array.isArray(status.openers) ? status.openers : []
+    }
+  } catch (e) {
+    return { holders: [], waiters: [], openers: [] }
+  }
+}
+
+var POLKIT_HELPER_COMM = "polkit-agent-he"  // polkit-agent-helper-1, as the kernel truncates it
+
+// A polkit helper holding the lock that is older than the current request belongs to a cancelled
+// one: pam_u2f keeps waiting for a touch after polkit cancels, and a touch then only ends that wait
+// (polkit refuses the late result). requestAgeMs is how long ago this request began; toleranceMs
+// covers the 10 ms tick of process start times and the delay before this request's helper starts.
+function securityKeyOrphaned(status, requestAgeMs, toleranceMs) {
+  var holders = (status && status.holders) || []
+  for (var i = 0; i < holders.length; i++) {
+    var age = holders[i].ageMs
+    if (holders[i].comm === POLKIT_HELPER_COMM && typeof age === "number" && age > requestAgeMs + toleranceMs) return true
+  }
+  return false
+}
+
+// A program other than polkit holding the key (ssh, systemd-cryptenroll, a fido2 tool) is waiting
+// for its own touch; touching would approve that, so the dialog names it and suggests nothing.
+function securityKeyOtherHolder(status) {
+  var holders = (status && status.holders) || []
+  for (var i = 0; i < holders.length; i++) {
+    if (holders[i].comm && holders[i].comm !== POLKIT_HELPER_COMM) return String(holders[i].comm)
+  }
+  return ""
+}
+
+// Who else is using the key: a lock holder that is not polkit (ssh, fido2 tools), otherwise a
+// same-user process with the device open (Brave keeps it open while its security-key window shows).
+// fido2-token is the dialog's own device count.
+function securityKeyInUseBy(status) {
+  var holder = securityKeyOtherHolder(status)
+  if (holder) return holder
+  var list = (status && status.openers) || []
+  for (var i = 0; i < list.length; i++) {
+    var comm = list[i].comm
+    if (comm && comm !== POLKIT_HELPER_COMM && comm !== "fido2-token") return String(comm)
+  }
+  return ""
+}
+
+// The line under the password field when PAM moved on from a plugged-in key without asking for a
+// touch, and another program has the key: explains the drop, never suggests a touch.
+function securityKeyPasswordNote(state) {
+  if (!state.passwordPrompt || state.cueSeen || !state.inUseBy) return ""
+  return "Security key in use by " + state.inUseBy
+}
+
+// The line under the key: the touch hint while pam_u2f waits, otherwise a status while the key is
+// not yet confirmed. Status lines show even when the hint is turned off.
+function securityKeyStatusText(state) {
+  if (state.keyMode) return state.hint || ""
+  if (!state.pending) return ""
+  // Checked first: never suggest a touch while another program could receive it.
+  if (state.otherHolder) return "Key in use by " + state.otherHolder
+  if (state.orphaned) return "Key busy: touch it to clear"
+  if (!state.revealed) return ""
+  return state.deviceCount > 0 ? "Waiting for security key" : "Waiting for authentication"
+}
+
+// omarchy-hyprland-session-locked exit status: 0 locked, 1 unlocked, anything else unknown. Unknown
+// lets the request through, so a broken check cannot make every request fail.
+function sessionLockState(exitCode) {
+  if (exitCode === 0) return "locked"
+  if (exitCode === 1) return "unlocked"
+  return "unknown"
+}
+
+// Notification after unlock for requests cancelled while the screen was locked (a touch on a
+// security key or fingerprint reader at the lock screen would otherwise approve them unseen).
+function blockedWhileLockedText(labels) {
+  var list = labels || []
+  if (list.length === 0) return ""
+  var last = list[list.length - 1]
+  var more = list.length > 1 ? " (and " + (list.length - 1) + " more)" : ""
+  return "Blocked while the screen was locked: " + last + more + ". Run it again if it was yours."
+}
+
+// [polkit] security-key-orphan-notify in shell.toml: on | off (default off). After a request is
+// cancelled, pam_u2f keeps waiting on the key until touched or timed out (~30 s); with this on the
+// user gets a notification explaining the blinking key.
+function securityKeyOrphanNotify(setting) {
+  var s = String(setting || "").replace(/^\s+|\s+$/g, "").toLowerCase()
+  return s === "on" || s === "true" || s === "yes"
+}
+
+// A polkit helper holding a key after the request ended is an orphaned wait.
+function securityKeyOrphanAfterCancel(status) {
+  var holders = (status && status.holders) || []
+  for (var i = 0; i < holders.length; i++) {
+    if (holders[i].comm === POLKIT_HELPER_COMM) return true
+  }
+  return false
+}
+
 function authorizationLabel(message) {
   var text = String(message || "")
   var match = text.match(/^Authentication is (?:needed|required) to run [`']([^`']+)[`'] as /i)
@@ -100,12 +231,23 @@ if (typeof module !== "undefined") {
     promptLooksFingerprint: promptLooksFingerprint,
     fingerprintConfiguredFromPamConfig: fingerprintConfiguredFromPamConfig,
     securityKeyConfiguredFromPamConfig: securityKeyConfiguredFromPamConfig,
+    securityKeyCueConfiguredFromPamConfig: securityKeyCueConfiguredFromPamConfig,
     promptLooksSecurityKeyPin: promptLooksSecurityKeyPin,
     messageLooksSecurityKey: messageLooksSecurityKey,
     glyphFromSetting: glyphFromSetting,
     fidoDeviceCount: fidoDeviceCount,
     securityKeyHint: securityKeyHint,
     securityKeyBlink: securityKeyBlink,
+    securityKeyStatusFromJson: securityKeyStatusFromJson,
+    securityKeyOrphaned: securityKeyOrphaned,
+    securityKeyOtherHolder: securityKeyOtherHolder,
+    securityKeyInUseBy: securityKeyInUseBy,
+    securityKeyPasswordNote: securityKeyPasswordNote,
+    sessionLockState: sessionLockState,
+    blockedWhileLockedText: blockedWhileLockedText,
+    securityKeyOrphanNotify: securityKeyOrphanNotify,
+    securityKeyOrphanAfterCancel: securityKeyOrphanAfterCancel,
+    securityKeyStatusText: securityKeyStatusText,
     authorizationLabel: authorizationLabel
   }
 }
