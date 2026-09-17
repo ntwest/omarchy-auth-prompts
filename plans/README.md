@@ -40,7 +40,7 @@ snapshot or a live USB.
 | M2 | Key manager: add, name, remove, order, test keys; pick a setup; failed key checks without a password fallback | [key-manager.md](key-manager.md), [key-only-failures.md](key-only-failures.md) | stub |
 | M3 | Ship it: plugin for others, Omarchy PRs, pam-u2f `--device` | [key-manager.md](key-manager.md), [pam-u2f.md](pam-u2f.md) | stub |
 | M4 | Disk unlock (LUKS) with the same keys | [luks.md](luks.md) | stub; blocked on Omarchy's initramfs |
-| Security | Touch at the lock screen approves hidden requests; SSH requests and the tower's keys | [security-locked-and-remote.md](security-locked-and-remote.md) | mitigated in the dialog; upstream and Omarchy report drafted, not sent; SSH plan not built |
+| Security | Touch at the lock screen approves hidden requests; SSH requests and the tower's keys | [security-locked-and-remote.md](security-locked-and-remote.md), [remote-ssh-auth.md](remote-ssh-auth.md) | mitigated in the dialog; upstream and Omarchy report drafted, not sent; SSH options researched, on hold |
 
 ## Where each piece belongs
 
@@ -64,9 +64,13 @@ snapshot or a live USB.
 
 ## Open
 
-- Report the lock-screen finding to Omarchy (draft in security-locked-and-remote.md): the user
-  decides, privately through a GitHub security advisory.
-- Skip pam_u2f for remote (SSH) sessions: plan in security-locked-and-remote.md.
+- Report the lock-screen finding to Omarchy: the user decides. It goes by private email to
+  security@omarchy.org (Omarchy's policy), with GitHub private vulnerability reporting as the
+  fallback. The draft and the checklist for before sending (reproduce on the stock dialog first) are
+  in security-locked-and-remote.md, section 3. Not sent.
+- Skip pam_u2f for remote (SSH) sessions: plan in security-locked-and-remote.md. What should replace it
+  (pam_u2f manual mode, agent forwarding with pam_rssh, TOTP with touch) and five questions for the
+  user: [remote-ssh-auth.md](remote-ssh-auth.md). On hold since 2026-09-16.
 
 - Restore `system-auth` in `/etc/pam.d/polkit-1`: explained, not yet approved.
 - Which setup the tower ends on, and PIN on or off.
