@@ -12,6 +12,7 @@ None needs root. State (baseline copies, `watch.log`, `cases.log`) goes to
 | `watch.sh` | Follows the `[fido-test]` lines, the dialog layer opening and closing, and polkit/pkexec/pam_u2f journal lines, with timestamps, across shell restarts. Stop with Ctrl+C or TERM. |
 | `summarise.py [FIELDS]` | Reads `[fido-test]` lines (a watch log or a journal export) from stdin and prints one line per event with the chosen state fields. |
 | `case.sh LABEL` | Starts `pkexec /usr/bin/true LABEL` after 3 s and records the exit code and any new stuck helper in `cases.log`. `--pkcheck` makes a request not made by pkexec; `--locked-ok` allows starting while locked (T8). Refuses while another pkexec is pending. |
+| `stock-lock-test.sh` | Repeats T8b on the stock `omarchy.polkit` dialog in one run: switches off the clone, locks the screen, starts `pkexec /usr/bin/true stockT8b`, records the lock times and journal, then switches back to `ntw.polkit` and verifies it (also on error or Ctrl+C). Cues the user by notification. Needs exactly one key plugged in. `--dry-run` checks preconditions only. Run 2026-09-16: the stock dialog is affected. |
 | `rollback.sh` | Restart, enable the built-in, remove the clone, restart, remove the test's `shell.toml`, restore idle, verify `shell.json` against the baseline. `--shell-down` moves the clone out and restores `shell.json` when the shell is not answering. `--dry-run` changes nothing. |
 
 The record of the 2026-09-16 run (journal export, watch log, cases, screenshots) is in
