@@ -1,6 +1,7 @@
 #!/bin/bash
 # Swap the security key polkit dialog into the running Omarchy shell as the plugin clone ntw.polkit,
-# with temporary state logging, for the M1 live test (../../plans/dialog-live-test.md). No root.
+# with temporary state logging, for the M1 live test (../../plans/dialog-live-test.md). Rootless,
+# except for the optional pam_u2f diagnosis step at the end, which is a separate pkexec.
 #
 #   swap-in.sh --dry-run                 check preconditions and print the steps, change nothing
 #   swap-in.sh [--allow-stuck-helpers]   do it
@@ -162,8 +163,11 @@ if (( pam_logging )); then
     say "pam_u2f diagnosis is not installed"
     echo "   Without it, a silent key failure cannot be diagnosed after the fact."
     echo "   It needs root, so it is a separate step. A password dialog will appear."
-    read -rp "   Install it now? [Y/n] " reply
-    if [[ ${reply:-y} =~ ^[Yy]?$ ]]; then
+    # `read` returns 1 on EOF, and under `set -e` that would exit the script -- after a fully
+    # successful swap-in, making a caller think it failed. A pipe that never closes would block
+    # for ever. So only prompt on a terminal, and treat anything else as "no".
+    if [[ -t 0 ]] && read -rp "   Install it now? [Y/n] " reply; then :; else reply=n; fi
+    if [[ ${reply:-y} =~ ^[Yy]([Ee][Ss])?$ ]]; then
       pkexec bash "$dialog_dir/install-pam-u2f-logging.sh"
     else
       echo "   Skipped. Later:"

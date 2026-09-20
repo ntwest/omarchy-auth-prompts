@@ -27,15 +27,19 @@ interesting ones. Exit status is 1 if any such attempt is found, so it can gate 
 """
 
 import argparse
+import datetime
+import json
 import re
 import subprocess
 import sys
 from collections import OrderedDict
 
-LINE = re.compile(
-    r"^(?P<ts>\w{3} \d{2} [\d:]{8}) \S+ (?P<unit>polkit-agent-helper-1|sudo)\[(?P<pid>\d+)\]: "
-    r"debug\(pam_u2f\): \S+ \(\w+\): (?P<msg>.*)$"
-)
+# Rendered text is spoofable: any local user can `logger -t polkit-agent-helper-1 '...'` and
+# manufacture an attempt, flipping the exit status this tool's docstring says can gate a test.
+# So read JSON, scope to the helper unit, and require the record to come from root.
+BODY = re.compile(r"^debug\(pam_u2f\): \S+ \(\w+\): (?P<msg>.*)$")
+# Always the first line of an attempt, so it also marks where one attempt ends and the next begins.
+FIRST = re.compile(r"Using authentication file")
 
 # Survives the journald filter, and is all a verdict needs.
 MARKERS = [
@@ -47,41 +51,83 @@ MARKERS = [
 ]
 
 
+def stamp(rec):
+    us = rec.get("__REALTIME_TIMESTAMP")
+    if not us:
+        return "?"
+    return datetime.datetime.fromtimestamp(int(us) / 1e6).strftime("%Y-%m-%d %H:%M:%S")
+
+
 def collect(since):
-    out = subprocess.run(
-        ["journalctl", "--no-pager", "-o", "short", "--since", since],
-        capture_output=True, text=True).stdout
+    cmd = ["journalctl", "--no-pager", "-o", "json", "--since", since,
+           "-u", "polkit-agent-helper@*"]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True)
+    except FileNotFoundError:
+        print("journalctl not found", file=sys.stderr)
+        sys.exit(2)
+    if proc.returncode:
+        print(proc.stderr.strip() or f"journalctl exited {proc.returncode}", file=sys.stderr)
+        sys.exit(2)
+
     attempts = OrderedDict()
-    for raw in out.splitlines():
-        m = LINE.match(raw)
+    order = []
+    for raw in proc.stdout.splitlines():
+        try:
+            rec = json.loads(raw)
+        except json.JSONDecodeError:
+            continue
+        # Only records the kernel attributes to a root process in this unit.
+        if rec.get("_UID") != "0":
+            continue
+        msg = rec.get("MESSAGE")
+        if not isinstance(msg, str):
+            continue
+        m = BODY.match(msg)
         if not m:
             continue
-        a = attempts.setdefault(m.group("pid"), {
-            "unit": m.group("unit"), "pid": m.group("pid"),
-            "first": m.group("ts"), "last": m.group("ts"),
-            "authfile": None, "devices": None, "hidraw": None,
-            "found_key": None, "result": None, "notes": [],
-        })
-        a["last"] = m.group("ts")
-        msg = m.group("msg")
-        for key, pat in MARKERS:
-            hit = pat.search(msg)
+        body = m.group("msg")
+        # PIDs are reused across boots, and the journal here is persistent across several, so a
+        # --since window spanning a reboot would otherwise merge unrelated attempts into one.
+        key = (rec.get("_BOOT_ID", "?"), rec.get("_PID", "?"))
+        a = attempts.get(key)
+        # A second "Using authentication file" under the same key is a new attempt.
+        if a is None or (FIRST.search(body) and a["authfile"] is not None):
+            if a is not None:
+                attempts[key] = None  # retire; the finished one stays in `order`
+            a = {"pid": rec.get("_PID", "?"), "boot": rec.get("_BOOT_ID", "?")[:8],
+                 "first": stamp(rec), "last": stamp(rec), "authfile": None, "devices": None,
+                 "hidraw": None, "found_key": None, "result": None, "notes": []}
+            attempts[key] = a
+            order.append(a)
+        a["last"] = stamp(rec)
+        for name, pat in MARKERS:
+            hit = pat.search(body)
             if hit:
-                a[key] = hit.group(1)
-        low = msg.lower()
-        if "unable to" in low or "error" in low or "failed" in low:
-            a["notes"].append(msg)
-    return list(attempts.values())
+                a[name] = hit.group(1)
+        low = body.lower()
+        if ("unable to" in low or "error" in low or "failed" in low) \
+                and "authentication started" not in low:
+            a["notes"].append(body)
+    return order
 
 
 def verdict(a):
     if a["result"] is None:
-        return "KEY_OK" if a["found_key"] else "INCOMPLETE", \
-               "pam_u2f did not finish -- cancelled, or still running"
-    if a["found_key"] is not None and a["result"] == "Success":
+        # Never KEY_OK: without `done. [...]` the attempt did not finish, whatever it reached.
+        if a["found_key"] is not None:
+            return "INCOMPLETE", "key found, but pam_u2f did not finish -- cancelled, or running"
+        return "INCOMPLETE", "pam_u2f did not finish before it opened a device"
+    if a["result"] == "Success":
+        # A window that cut off the head of an attempt would otherwise diagnose a success as
+        # NO_DEVICE, contradicting its own result line.
+        if a["authfile"] is None:
+            return "KEY_OK", "touched and accepted (partial record: window began mid-attempt)"
         return "KEY_OK", "touched and accepted"
     if a["found_key"] is not None:
         return "KEY_SEEN", f"key found, result [{a['result']}] -- timeout or refusal"
+    if a["authfile"] is None:
+        return "PARTIAL", "record begins mid-attempt; re-run with a wider --since"
     if a["devices"] == "0":
         return "NO_CREDS", "the authfile lists no credentials for this user"
     if a["hidraw"] is None:
@@ -124,7 +170,7 @@ def main():
         bad += interesting
         if not interesting and not args.all:
             continue
-        print(f"{a['first']}  {a['unit']}[{a['pid']}]  {state}")
+        print(f"{a['first']}  helper[{a['pid']}] boot {a['boot']}  {state}")
         print(f"    {why}")
         line = summary(a)
         if line:
@@ -133,7 +179,7 @@ def main():
             print(f"    note: {n}")
         print()
 
-    print(f"{len(attempts)} attempt(s) since {args.since}; {bad} never reached a touch.")
+    print(f"{len(attempts)} attempt(s) since {args.since}; {bad} did not end in an accepted touch.")
     if not args.all and bad == 0:
         print("All of them used the key. Re-run with --all to list them.")
     return 1 if bad else 0

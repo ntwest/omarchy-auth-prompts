@@ -72,8 +72,16 @@ travels with the dialog:
 ~/.config/omarchy/plugins/ntw.polkit/pam-u2f-trace.py --all
 ```
 
-The installer backs up the PAM file first. `/etc/pam.d/sudo` is **not** changed, so it stays the
-untouched way back if the polkit stack ever breaks.
+The installer backs up the PAM file first, but **only when `debug` is not already on** — otherwise
+each run would snapshot the already-debugged file, and the backup chain could never reach a clean
+original again. For the same reason `--uninstall` does **not** restore a backup: it strips the
+debug options deterministically with an anchored `sed`. Restoring "the newest backup" would have
+reinstated `debug` with the filter removed, which is the worst state of the three.
+
+**`/etc/pam.d/sudo` is not changed by this**, but it is not pristine either: it has carried
+`auth sufficient pam_u2f.so cue authfile=/etc/fido2/fido2` since 2026-09-16, without `debug`. It
+remains the way back if the polkit stack breaks — `sufficient` falls through to `system-auth` and
+a password — but it is not the *independent* path earlier drafts of this file implied.
 
 ### Why not `debug_file=`, and how the volume is controlled
 
@@ -86,7 +94,8 @@ rotation. **It does not work here**, and the failure is silent:
 > that unit sends to the journal (`StandardError=journal`) — so the output appears in the journal
 > exactly as if `debug_file` had never been set, and the target file stays empty.
 
-Tried on 2026-09-20: the file stayed 0 bytes while 213 lines went to the journal. Relaxing the
+Tried on 2026-09-20: the file stayed 0 bytes while 311 lines went to the journal. And it would not
+have helped anyway — libfido2's output is 98% of the volume and bypasses `debug_file=` entirely. Relaxing the
 helper's sandbox with a `ReadWritePaths=` drop-in would work — Arch already ships a drop-in on
 that unit relaxing `PrivateDevices` for hidraw — but weakening an authentication helper's sandbox
 to hold a diagnostic log is the wrong trade.
@@ -95,13 +104,43 @@ to hold a diagnostic log is the wrong trade.
 (systemd ≥ 253; this tower runs 261). The drop-in is
 `/etc/systemd/system/polkit-agent-helper@.service.d/pam-u2f-log-filter.conf`.
 
-**Deny-list, not allow-list, deliberately.** An allow-list would also drop `pam_unix`
-authentication failures logged by that same unit, which are worth keeping. The deny patterns cover
+**Allow-list, after a deny-list failed.** The deny-list was the wrong shape: the threat is "a
+message nobody anticipated contains a secret", and a deny-list fails open on exactly that class.
+The objection to an allow-list — that it would drop `pam_unix` failures from the same unit — is
+answered by allowing them explicitly. (The pkexec audit line turned out not to need it: `pkexec`
+logs `Executing command` and the session `pam_unix` record from `user@1000.service`, a unit this
+filter cannot reach.)
+
+**A filter typo cannot break authentication.** Verified 2026-09-20 against unclosed groups, bad
+character classes and stray quantifiers: systemd warns per pattern, drops only the bad ones, keeps
+the rest, and loads the unit — it fails **open**. The unit refusing to load would break every
+polkit authentication on the machine, including the one needed to repair it, so this was the main
+risk and it does not materialise. The deny patterns cover
 the five credential lines, the `cfg_init` configuration dump, and the start-up chatter; anything
 not matched still reaches the journal, so unexpected messages survive.
 
-Measured 2026-09-20: **32 lines → 6, and 0 lines of credential material.** What survives is
-exactly what a verdict needs:
+**The first attempt at this filter was wrong, and the error is worth keeping.** It measured
+"32 lines → 6, zero credential material" by counting only lines matching `debug(pam_u2f)` and
+grepping for the strings `KeyHandle|publicKey`. Both checks were too narrow:
+
+> `pam_u2f`'s `debug` **also sets `FIDO_DEBUG`**, so libfido2 dumps every USB HID frame to and
+> from the key. One authentication produced **264 lines from `polkit-agent-helper@.service`, 191
+> of them hex dumps** — and those frames carry the credential ID in hex, byte-for-byte the same
+> secret the base64 `KeyHandle` lines carry. Filtering only the readable lines left the secret in
+> the journal in a different encoding.
+
+Caught by an adversarial review the same day. The lesson generalises: **a filter must be verified
+against everything the unit logs, not against the lines you were thinking about.** The check to
+use is total line count for the unit, plus a grep for the secret *in every encoding it appears in*:
+
+```bash
+journalctl -u 'polkit-agent-helper@*' --since '-2 min' | wc -l
+journalctl -u 'polkit-agent-helper@*' --since '-2 min' | grep -cE 'KeyHandle|publicKey|^[0-9]{4}: '
+```
+
+The corrected filter inverts to an allow-list. **Measured after: 264 lines → 6, and the credential
+bytes absent in every encoding** — checked by searching for the raw bytes, not the label. What
+survives is what a verdict needs:
 
 ```
 Using authentication file /etc/fido2/fido2
@@ -122,11 +161,11 @@ reached:
 
 | Verdict | Meaning |
 |---|---|
-| `KEY OK` | touched and accepted |
-| `KEY SEEN` | credential found on the device, but the round failed — timeout or refusal |
-| `NO DEVICE` | pam_u2f never opened a device: nothing plugged in, or another libfido2 user held it |
-| `NO MATCH` | opened a device, found no registered credential on it |
-| `NO CREDS` | the authfile lists nothing for this user |
+| `KEY_OK` | touched and accepted |
+| `KEY_SEEN` | credential found on the device, but the round failed — timeout or refusal |
+| `NO_DEVICE` | pam_u2f never opened a device: nothing plugged in, or another libfido2 user held it |
+| `NO_MATCH` | opened a device, found no registered credential on it |
+| `NO_CREDS` | the authfile lists nothing for this user |
 | `INCOMPLETE` | cancelled, or still running |
 
 It prints only the attempts that did not reach a touch, and exits non-zero if there are any, so it
@@ -175,12 +214,18 @@ Two polkit requests (10:02:12 and 10:02:50) showed no key and went straight to t
 with roughly a dozen either side of them working normally on the same key, plugin and stack, with
 no restart in between.
 
-- **10:02:50** has a likely cause: `ykman list --serials` ran about five seconds earlier in the
-  same shell command — a libfido2-class tool opening the key, the "held by another program" row
-  above. Self-inflicted by the agent doing the diagnosis, for a serial number it did not need,
-  since both keys are registered.
-- **10:02:12** is **unexplained**. Nothing had touched the key, Brave had no request open, `pcscd`
-  was not running, and a same-shape `pkexec sh -c` tested afterwards showed the key normally.
+- **10:02:50**: `ykman list --serials` ran in the same shell command, and the journal shows the
+  polkit helper starting in the *same second* `ykman` woke `pcscd` — they overlapped. `ykman` takes
+  no `flock` (it uses python-fido2, not libfido2), so the mechanism is concurrent CTAPHID/CCID use,
+  not a lock left behind. Self-inflicted, for a serial number that was not needed since both keys
+  are registered.
+- **10:02:12**: at the time, unexplained. **A likelier answer arrived at 13:11**, when the key's
+  FIDO applet wedged — `ykman fido info` reported `CTAP2: Not supported` and "channel busy" while
+  `ykman info` showed FIDO2 *enabled*, and four authentications in a row failed `NO_MATCH` with
+  `Key not found in authenticator 0`. Nothing held the device. The applet recovered without a
+  replug. A wedged applet produces exactly the 10:02 symptom, and the user replugged the key at
+  10:03:08 — which would have cleared it. Not proven for 10:02, since there was no logging then;
+  that is the whole reason the logging now stays on.
 
 Ruled out: the `sh -c` command shape (tested, both shapes show the key); `security-key-hint = none`
 (that setting only suppresses the touch text, not the status lines or the glyph); the plugin or its
