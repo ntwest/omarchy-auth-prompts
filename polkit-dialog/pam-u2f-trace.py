@@ -1,23 +1,29 @@
 #!/usr/bin/env python3
-"""Show what pam_u2f decided for each recent polkit request. Read-only.
+"""What pam_u2f decided for each polkit authentication attempt. Read-only.
 
 The dialog only draws the key once pam_u2f speaks: with `cue`, after its touch message or PIN
-prompt. When pam_u2f returns before saying anything -- no registered key plugged in, the device
-busy, an authfile it cannot use -- the dialog has nothing to show and drops straight to the
-password field. That is correct behaviour and it is indistinguishable, from the outside, from a
-bug. Nothing recorded why, so a silent failure could not be diagnosed after the fact.
+prompt. When pam_u2f returns before saying anything -- nothing plugged in, the device held by
+another libfido2 user, an authfile it cannot use -- the dialog has nothing to show and drops to
+the password field. That is correct behaviour and, from outside, indistinguishable from a bug.
+Without `debug` nothing records which it was.
 
-This reads the journal instead, and needs `debug debug_file=syslog` on the pam_u2f line in
-/etc/pam.d/polkit-1 (and /etc/pam.d/sudo, for sudo requests):
+Needs `debug` on the pam_u2f line in /etc/pam.d/polkit-1:
 
-    auth      sufficient pam_u2f.so cue debug debug_file=syslog authfile=/etc/fido2/fido2
+    auth      sufficient pam_u2f.so cue debug authfile=/etc/fido2/fido2
 
-Each polkit-agent-helper-1 process is one authentication attempt, so its PID groups the lines.
+The journal is the only workable sink. `debug_file=` cannot be used here: polkit-agent-helper@
+.service runs ProtectSystem=strict with no ReadWritePaths, so pam_u2f cannot create or write a log
+file and silently falls back to its default stderr, which that unit sends to the journal anyway.
+Volume and credential material are controlled instead by LogFilterPatterns on the helper unit --
+see install-pam-u2f-logging.sh, which cuts ~32 lines per attempt to about six and drops the key
+handles and public keys.
+
+Each polkit-agent-helper-1 process is one attempt, so its PID groups the lines.
 
     pam-u2f-trace.py [--since "-2 h"] [--all]
 
---all lists every attempt; the default lists only the ones that did not reach a touch, which are
-the interesting ones. Exit status is 1 if any such attempt is found, so it can gate a test.
+--all lists every attempt; the default lists only those that never reached a touch, which are the
+interesting ones. Exit status is 1 if any such attempt is found, so it can gate a test.
 """
 
 import argparse
@@ -28,10 +34,10 @@ from collections import OrderedDict
 
 LINE = re.compile(
     r"^(?P<ts>\w{3} \d{2} [\d:]{8}) \S+ (?P<unit>polkit-agent-helper-1|sudo)\[(?P<pid>\d+)\]: "
-    r"debug\(pam_u2f\): \S+ \((?P<func>\w+)\): (?P<msg>.*)$"
+    r"debug\(pam_u2f\): \S+ \(\w+\): (?P<msg>.*)$"
 )
 
-# What each attempt tells us, in the order pam_u2f emits it.
+# Survives the journald filter, and is all a verdict needs.
 MARKERS = [
     ("authfile", re.compile(r"Using authentication file (\S+)")),
     ("devices", re.compile(r"Found (\d+) device\(s\) for user")),
@@ -41,100 +47,93 @@ MARKERS = [
 ]
 
 
-def journal(since):
-    cmd = ["journalctl", "--no-pager", "-o", "short", "--since", since]
-    out = subprocess.run(cmd, capture_output=True, text=True).stdout
-    return out.splitlines()
-
-
-def collect(lines):
+def collect(since):
+    out = subprocess.run(
+        ["journalctl", "--no-pager", "-o", "short", "--since", since],
+        capture_output=True, text=True).stdout
     attempts = OrderedDict()
-    for raw in lines:
+    for raw in out.splitlines():
         m = LINE.match(raw)
         if not m:
             continue
-        pid = m.group("pid")
-        a = attempts.setdefault(
-            pid,
-            {"pid": pid, "unit": m.group("unit"), "first": m.group("ts"), "last": m.group("ts"),
-             "authfile": None, "devices": None, "hidraw": None, "found_key": None,
-             "result": None, "notes": []},
-        )
+        a = attempts.setdefault(m.group("pid"), {
+            "unit": m.group("unit"), "pid": m.group("pid"),
+            "first": m.group("ts"), "last": m.group("ts"),
+            "authfile": None, "devices": None, "hidraw": None,
+            "found_key": None, "result": None, "notes": [],
+        })
         a["last"] = m.group("ts")
         msg = m.group("msg")
         for key, pat in MARKERS:
             hit = pat.search(msg)
             if hit:
                 a[key] = hit.group(1)
-        if "Unable to" in msg or "error" in msg.lower() or "failed" in msg.lower():
+        low = msg.lower()
+        if "unable to" in low or "error" in low or "failed" in low:
             a["notes"].append(msg)
     return list(attempts.values())
 
 
 def verdict(a):
-    """Did this attempt get far enough for the dialog to show a key?"""
     if a["result"] is None:
-        return "INCOMPLETE", "pam_u2f did not finish -- request cancelled, or it is still running"
+        return "KEY_OK" if a["found_key"] else "INCOMPLETE", \
+               "pam_u2f did not finish -- cancelled, or still running"
     if a["found_key"] is not None and a["result"] == "Success":
-        return "KEY OK", "touched and accepted"
+        return "KEY_OK", "touched and accepted"
     if a["found_key"] is not None:
-        return "KEY SEEN", f"key found, but result was [{a['result']}] -- timeout or refusal"
+        return "KEY_SEEN", f"key found, result [{a['result']}] -- timeout or refusal"
     if a["devices"] == "0":
-        return "NO CREDS", "the authfile lists no credentials for this user"
+        return "NO_CREDS", "the authfile lists no credentials for this user"
     if a["hidraw"] is None:
-        return "NO DEVICE", (
-            "pam_u2f never opened a device: no key plugged in, or another libfido2 user "
-            "(ssh, ssh-keygen, systemd-cryptenroll, ykman, fido2-*) held it. "
-            "The dialog correctly shows no key and falls through to the password."
-        )
-    return "NO MATCH", (
-        f"opened {a['hidraw']} but found no registered credential on it -- "
-        "an unregistered key, or the wrong one"
-    )
+        return "NO_DEVICE", ("pam_u2f never opened a device: nothing plugged in, or another "
+                             "libfido2 user (ssh, ssh-keygen, systemd-cryptenroll, ykman, "
+                             "fido2-*) held it. The dialog correctly shows no key and falls "
+                             "through to the password field.")
+    return "NO_MATCH", f"opened {a['hidraw']} but found no registered credential on it"
+
+
+def summary(a):
+    bits = []
+    if a["devices"] is not None:
+        bits.append(f"creds={a['devices']}")
+    if a["hidraw"]:
+        bits.append(f"device={a['hidraw']}")
+    if a["result"]:
+        bits.append(f"result=[{a['result']}]")
+    if a["first"] != a["last"]:
+        bits.append(f"{a['first']} -> {a['last']}")
+    return ", ".join(bits)
 
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--since", default="-2 h")
-    ap.add_argument("--all", action="store_true", help="include attempts that reached a touch")
+    ap.add_argument("--all", action="store_true", help="include attempts that ended in a touch")
     args = ap.parse_args()
 
-    lines = journal(args.since)
-    attempts = collect(lines)
-
+    attempts = collect(args.since)
     if not attempts:
-        print("No pam_u2f debug lines found.")
-        print("Is `debug debug_file=syslog` on the pam_u2f line in /etc/pam.d/polkit-1?")
-        print("  grep pam_u2f /etc/pam.d/polkit-1 /etc/pam.d/sudo")
+        print(f"No pam_u2f debug lines in the journal since {args.since}.")
+        print("Is `debug` on the pam_u2f line?  grep pam_u2f /etc/pam.d/polkit-1")
         return 0
 
     bad = 0
     for a in attempts:
         state, why = verdict(a)
-        interesting = state not in ("KEY OK",)
-        if interesting:
-            bad += 1
+        interesting = state != "KEY_OK"
+        bad += interesting
         if not interesting and not args.all:
             continue
         print(f"{a['first']}  {a['unit']}[{a['pid']}]  {state}")
         print(f"    {why}")
-        bits = []
-        if a["devices"] is not None:
-            bits.append(f"credentials in authfile: {a['devices']}")
-        if a["hidraw"]:
-            bits.append(f"device: {a['hidraw']}")
-        if a["result"]:
-            bits.append(f"result: [{a['result']}]")
-        if a["first"] != a["last"]:
-            bits.append(f"{a['first']} -> {a['last']}")
-        if bits:
-            print("    " + ", ".join(bits))
+        line = summary(a)
+        if line:
+            print(f"    {line}")
         for n in a["notes"]:
             print(f"    note: {n}")
         print()
 
-    total = len(attempts)
-    print(f"{total} attempt(s) since {args.since}; {bad} did not complete with a touch.")
+    print(f"{len(attempts)} attempt(s) since {args.since}; {bad} never reached a touch.")
     if not args.all and bad == 0:
         print("All of them used the key. Re-run with --all to list them.")
     return 1 if bad else 0

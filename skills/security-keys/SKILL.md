@@ -49,7 +49,7 @@ Every `pkexec` is a dialog and a touch. The user has said the goal is fewer prom
 
 | Piece | What |
 |---|---|
-| PAM | `auth sufficient pam_u2f.so cue authfile=/etc/fido2/fido2` first in `/etc/pam.d/polkit-1` and `/etc/pam.d/sudo`, then `pam_unix` |
+| PAM | `auth sufficient pam_u2f.so cue debug authfile=/etc/fido2/fido2` first in `/etc/pam.d/polkit-1`, and the same without `debug` in `/etc/pam.d/sudo`, then `pam_unix` |
 | Authfile | `/etc/fido2/fido2`, two credentials for `ntw`, both `es256` and `+presence` (touch only, no PIN) |
 | Keys | `0407` serial REDACTED-NFC-A (this machine's) and `0406` serial REDACTED-NANO-C (the laptop's, also registered here). Both report USB `1050:0406` |
 | Device | `/dev/hidraw0` when nothing else is plugged in — confirm by the FIDO usage page `06 d0 f1` in `report_descriptor`, not by number |
@@ -84,25 +84,31 @@ Causes, in rough order of likelihood:
 
 ## Diagnosing a silent failure
 
-`pam_u2f` debug logging to the journal is available on the polkit stack:
-
-```
-auth      sufficient pam_u2f.so cue debug debug_file=syslog authfile=/etc/fido2/fido2
-```
-
-Then read it with the trace tool, which groups the debug lines by helper PID — one PID is one
-attempt — and says what each one reached:
+`pam_u2f` `debug` is on in the polkit stack, and **stays on** — it costs six journal lines per
+authentication and logs no credential material. It installs with the dialog (`swap-in.sh` checks
+for it), and the reader ships in the plugin directory:
 
 ```bash
-~/machine-configuration-omarchy-tower/yubikey/polkit-dialog/pam-u2f-trace.py --since "-2 h"
+~/.config/omarchy/plugins/ntw.polkit/pam-u2f-trace.py --since "-2 h"
 ```
 
-Verdicts: `KEY OK`, `KEY SEEN` (found but timed out or refused), `NO DEVICE` (never opened one —
-the "held by another program" case), `NO MATCH`, `NO CREDS`, `INCOMPLETE`. It prints only the
+It groups the debug lines by helper PID — one PID is one attempt — and says what each one reached.
+
+**Do not use `debug_file=`.** It looks like the right way to keep the journal clean and it fails
+silently: `polkit-agent-helper@.service` runs `ProtectSystem=strict` with no `ReadWritePaths`, so
+`pam_u2f` cannot write any file and falls back to `stderr`, which that unit sends to the journal
+anyway. The target file just stays empty. Volume is cut with `LogFilterPatterns` on the helper unit
+instead (32 lines → 6), via `install-pam-u2f-logging.sh`. That filter is a **deny**-list on
+purpose: an allow-list would also drop `pam_unix` authentication failures from the same unit.
+
+Verdicts: `KEY_OK`, `KEY_SEEN` (found but timed out or refused), `NO_DEVICE` (never opened one —
+the "held by another program" case), `NO_MATCH`, `NO_CREDS`, `INCOMPLETE`. It prints only the
 attempts that did not reach a touch and exits non-zero if there are any; `--all` lists everything.
 
-**Turn debug back off once it has caught something.** It is verbose and it logs credential handles
-and public keys. Restore the backup beside the file, or drop `debug debug_file=syslog`.
+**Leave debug on.** With the filter it is cheap and carries nothing sensitive, and the failure it
+exists to catch is intermittent — turning it off between occurrences is exactly how the 2026-09-20
+pair went undiagnosed. To remove it anyway:
+`pkexec bash yubikey/polkit-dialog/install-pam-u2f-logging.sh --uninstall`.
 
 Also useful, and read-only: `~/.config/omarchy/plugins/ntw.polkit/security-key-status.py` prints
 which processes hold, wait for, or have open a FIDO device right now.

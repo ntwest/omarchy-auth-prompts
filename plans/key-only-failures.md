@@ -55,13 +55,66 @@ exactly that, twice, and it could not be diagnosed afterwards — the state is t
 no trace. So the polkit stack now logs pam_u2f's own reasoning:
 
 ```
-auth      sufficient pam_u2f.so cue debug debug_file=syslog authfile=/etc/fido2/fido2
+auth      sufficient pam_u2f.so cue debug authfile=/etc/fido2/fido2
 ```
 
-`syslog` rather than a file: it lands in the journal, needs no file created, rotates itself, and
-leaves no root-owned authentication log lying around. `/etc/pam.d/sudo` is **not** changed, so it
-stays the untouched way back if the polkit stack ever breaks. A backup of the original sits beside
-it as `/etc/pam.d/polkit-1.bak-20260920-102640`.
+**Installed as part of the dialog**, not as a separate chore: `live-test/swap-in.sh` checks for it
+on every install and update and offers to run
+[`../polkit-dialog/install-pam-u2f-logging.sh`](../polkit-dialog/install-pam-u2f-logging.sh)
+(`--no-pam-logging` skips the check). The dialog and the diagnosis belong together — the dialog is
+what goes quiet, and this is what explains it. The installer is the only step needing root, so it
+stays a separate `pkexec` that can be declined, keeping `swap-in.sh` itself rootless.
+
+`pam-u2f-trace.py` is deployed into the plugin directory alongside `security-key-status.py`, so it
+travels with the dialog:
+
+```
+~/.config/omarchy/plugins/ntw.polkit/pam-u2f-trace.py --all
+```
+
+The installer backs up the PAM file first. `/etc/pam.d/sudo` is **not** changed, so it stays the
+untouched way back if the polkit stack ever breaks.
+
+### Why not `debug_file=`, and how the volume is controlled
+
+`debug` has no verbosity levels: it is all or nothing, **32 lines per attempt**, five of which
+carry credential handles and public keys. The obvious fix is `debug_file=/var/log/...` plus
+rotation. **It does not work here**, and the failure is silent:
+
+> `polkit-agent-helper@.service` runs `ProtectSystem=strict` with no `ReadWritePaths`, so
+> `pam_u2f` cannot create or write any file. It falls back to its default sink, `stderr`, which
+> that unit sends to the journal (`StandardError=journal`) — so the output appears in the journal
+> exactly as if `debug_file` had never been set, and the target file stays empty.
+
+Tried on 2026-09-20: the file stayed 0 bytes while 213 lines went to the journal. Relaxing the
+helper's sandbox with a `ReadWritePaths=` drop-in would work — Arch already ships a drop-in on
+that unit relaxing `PrivateDevices` for hidraw — but weakening an authentication helper's sandbox
+to hold a diagnostic log is the wrong trade.
+
+**So the volume is cut at journald instead**, with `LogFilterPatterns` on the helper unit
+(systemd ≥ 253; this tower runs 261). The drop-in is
+`/etc/systemd/system/polkit-agent-helper@.service.d/pam-u2f-log-filter.conf`.
+
+**Deny-list, not allow-list, deliberately.** An allow-list would also drop `pam_unix`
+authentication failures logged by that same unit, which are worth keeping. The deny patterns cover
+the five credential lines, the `cfg_init` configuration dump, and the start-up chatter; anything
+not matched still reaches the journal, so unexpected messages survive.
+
+Measured 2026-09-20: **32 lines → 6, and 0 lines of credential material.** What survives is
+exactly what a verdict needs:
+
+```
+Using authentication file /etc/fido2/fido2
+Found 2 device(s) for user ntw
+Unable to emit 'authentication started' notification: ...
+Authenticator path: /dev/hidraw0
+Found key in authenticator 0
+done. [Success]
+```
+
+At six short lines per authentication this is cheap enough to leave on indefinitely, which is the
+point: the failure it exists to catch is intermittent, and turning it off between occurrences is
+how the 2026-09-20 pair went undiagnosed.
 
 Read it with [`../polkit-dialog/pam-u2f-trace.py`](../polkit-dialog/pam-u2f-trace.py), which groups
 the debug lines by helper PID — one PID is one authentication attempt — and says what each attempt
@@ -79,10 +132,22 @@ reached:
 It prints only the attempts that did not reach a touch, and exits non-zero if there are any, so it
 can gate a test. `--all` lists everything.
 
-**This is a diagnostic, not a fix**, and it should come back off once it has caught something: it
-is verbose, and it logs credential handles and public keys (not secrets, but not noise anyone needs
-in the journal either). Turn it off by restoring the backup, or by removing `debug
-debug_file=syslog` from the line.
+**Leave it on.** With the filter it costs six lines per authentication and logs no credential
+material, so there is no reason to turn it off between occurrences — which is what would let the
+next intermittent failure go undiagnosed again. To remove it anyway:
+`pkexec bash yubikey/polkit-dialog/install-pam-u2f-logging.sh --uninstall`.
+
+**On the credential material itself** (checked 2026-09-20): key handles and public keys are not
+secrets. `/etc/fido2/fido2` is `0644` and holds the same values, so the journal — `root:systemd-
+journal 0640`, ACL for `wheel` and `adm` — was always the *narrower* audience. The handle is the
+wrapped credential, unusable without the physical key and a touch (`+presence` on both). No PIN or
+password is ever logged; the only line matching those words is the config flag
+`pinverification=-1`. `/var/log` is in no restic set, so none of it reaches B2. The filter removes
+it regardless, on the principle that auth internals should not accumulate.
+
+Worth doing separately: `/etc/fido2/fido2` is `0644` by Yubico's default. In this stack `pam_u2f`
+only runs as root, so `0600` would work and be tighter — but a lock-screen stack running as the
+user would then need read access. A key-manager decision, not a drive-by change.
 
 **Verified working 2026-09-20** on a successful request: two credentials read from the authfile,
 both `es256` and `+presence`, key found in authenticator 0 on `/dev/hidraw0`, `done. [Success]`

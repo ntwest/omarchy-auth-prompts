@@ -8,6 +8,12 @@
 #                                        it again, re-instrument, restart the shell, verify
 #   swap-in.sh --update --no-instrument  the same without the [fido-test] logging, to keep the dialog
 #                                        in daily use after testing
+#   swap-in.sh ... --no-pam-logging      skip the pam_u2f diagnosis check (see below)
+#
+# The dialog can only show a key once pam_u2f speaks, so when it silently falls through to the
+# password field nothing records why -- unless pam_u2f `debug` is on. That belongs with the dialog,
+# so this script checks it and offers to install it; it is the only step needing root, and it is
+# a separate pkexec the user can decline.
 #
 # Between the clone and the shell restart no polkit agent is registered, so those steps run back to
 # back. If anything fails after the clone, run rollback.sh.
@@ -17,6 +23,7 @@ source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
 
 dry_run=0
 allow_helpers=0
+pam_logging=1
 update=0
 instrument=1
 for arg in "$@"; do
@@ -25,6 +32,7 @@ for arg in "$@"; do
     --update) update=1 ;;
     --no-instrument) instrument=0 ;;
     --allow-stuck-helpers) allow_helpers=1 ;;
+    --no-pam-logging) pam_logging=0 ;;
     *) fail "unknown option: $arg" ;;
   esac
 done
@@ -53,7 +61,7 @@ if (( update )); then
     fail "ntw.polkit is not enabled"
   (cd "$dialog_dir" && node test-model.js)
   say "Update the clone and restart the shell"
-  run cp "$dialog_dir/PolkitAgent.qml" "$dialog_dir/PolkitModel.js" "$dialog_dir/security-key-status.py" "$clone_dir/"
+  run cp "$dialog_dir/PolkitAgent.qml" "$dialog_dir/PolkitModel.js" "$dialog_dir/security-key-status.py" "$dialog_dir/pam-u2f-trace.py" "$clone_dir/"
   if (( instrument )); then run python3 "$here/instrument.py" "$clone_dir/PolkitAgent.qml"; fi
   run omarchy restart shell
   (( dry_run )) && { say "Dry run done; nothing changed"; exit 0; }
@@ -101,7 +109,7 @@ fi
 say "Clone, overlay, instrument, restart the shell (back to back)"
 (( dry_run )) || trap 'echo "swap-in.sh failed after the clone: run $here/rollback.sh" >&2' ERR
 run omarchy plugin clone omarchy.polkit
-run cp "$dialog_dir/PolkitAgent.qml" "$dialog_dir/PolkitModel.js" "$dialog_dir/security-key-status.py" "$clone_dir/"
+run cp "$dialog_dir/PolkitAgent.qml" "$dialog_dir/PolkitModel.js" "$dialog_dir/security-key-status.py" "$dialog_dir/pam-u2f-trace.py" "$clone_dir/"
 run python3 "$here/instrument.py" "$clone_dir/PolkitAgent.qml"
 run omarchy restart shell
 
@@ -141,3 +149,26 @@ done
 (( registered )) || fail "no 'omarchy polkit agent registered' line from shell PID $pid; run rollback.sh"
 trap - ERR
 say "Swapped in: ntw.polkit is the polkit agent (shell PID $pid). Start watch.sh next."
+
+# --- pam_u2f diagnosis ------------------------------------------------------
+# Without `debug` on the pam_u2f line, a key check that fails before it asks for a touch leaves no
+# trace at all: the dialog shows the password field and nothing anywhere says why. Six journal
+# lines per authentication, with credential material filtered out, is cheap enough to leave on.
+if (( pam_logging )); then
+  if grep -q 'pam_u2f.*\bdebug\b' /etc/pam.d/polkit-1 2>/dev/null \
+     && [[ -f /etc/systemd/system/polkit-agent-helper@.service.d/pam-u2f-log-filter.conf ]]; then
+    say "pam_u2f diagnosis already installed"
+  else
+    say "pam_u2f diagnosis is not installed"
+    echo "   Without it, a silent key failure cannot be diagnosed after the fact."
+    echo "   It needs root, so it is a separate step. A password dialog will appear."
+    read -rp "   Install it now? [Y/n] " reply
+    if [[ ${reply:-y} =~ ^[Yy]?$ ]]; then
+      pkexec bash "$dialog_dir/install-pam-u2f-logging.sh"
+    else
+      echo "   Skipped. Later:"
+      echo "     pkexec bash $dialog_dir/install-pam-u2f-logging.sh"
+    fi
+  fi
+  echo "   Read it with: $clone_dir/pam-u2f-trace.py --all"
+fi
