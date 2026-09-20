@@ -15,6 +15,9 @@ two-factor login, and later disk unlock. Work starts on the tower, then goes ups
 - Both keys are registered, touch only, no PIN: credential 1 is `0407` (5 NFC, serial REDACTED-NFC-A),
   credential 2 is `0406` (5C Nano, serial REDACTED-NANO-C). Verified 2026-09-16 with a silent assertion
   per key (`fido2-assert -G -t up=false`).
+- **Two programs reaching for the key at once wedges it** (2026-09-20, reproduced in 10 s). libfido2
+  takes an exclusive `flock`; python-fido2 takes none, so `ykman` interleaves with a caller that
+  thinks it is protected. See [device-contention.md](device-contention.md).
 - The new polkit dialog runs as the plugin clone `ntw.polkit` (user-writable) since 2026-09-16,
   with `security-key-hint = none` and `security-key-orphan-notify = on` in
   `~/.config/omarchy/shell.toml`. Root-owned patch and pacman hook still to build.
@@ -41,6 +44,7 @@ snapshot or a live USB.
 | M3 | Ship it: plugin for others, Omarchy PRs, pam-u2f `--device` | [key-manager.md](key-manager.md), [pam-u2f.md](pam-u2f.md) | stub |
 | M4 | Disk unlock (LUKS) with the same keys | [luks.md](luks.md) | stub; blocked on Omarchy's initramfs |
 | Security | Touch at the lock screen approves hidden requests; SSH requests and the tower's keys | [security-locked-and-remote.md](security-locked-and-remote.md), [remote-ssh-auth.md](remote-ssh-auth.md) | mitigated in the dialog; upstream and Omarchy report drafted, not sent; SSH options researched, on hold |
+| Contention | Two programs on the key at once wedges its FIDO applet for ~30 s | [device-contention.md](device-contention.md) | **mechanism reproduced 2026-09-20**; the dialog already names a holder, but cannot tell safe contention from dangerous; classification, event-driven watching and an upstream report are open |
 
 ## Where each piece belongs
 

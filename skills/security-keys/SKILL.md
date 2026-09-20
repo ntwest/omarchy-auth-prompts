@@ -243,3 +243,4 @@ which processes hold, wait for, or have open a FIDO device right now.
 | Dialog source (canonical) | `yubikey/polkit-dialog/` |
 | Keys, history, the 2026-09-14 rollback | `yubikey/README.md` |
 | LUKS unlock plan | `yubikey/plans/luks.md` |
+| Device contention: the wedge mechanism, what the dialog can say about it, and what is still open | `yubikey/plans/device-contention.md` |
