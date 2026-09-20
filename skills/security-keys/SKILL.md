@@ -88,6 +88,8 @@ Causes, in rough order of likelihood:
    T11b). Once Brave's request is actually on the key, the check fails in ~0.1 s.
 3. An orphaned helper from a cancelled request still holds the lock, for up to ~30 s.
 4. No registered key plugged in.
+5. **The key's FIDO applet is wedged** — see below. Distinctive, and the only one of these that a
+   replug fixes.
 
 **Not causes** (all tested and eliminated 2026-09-20):
 
@@ -96,6 +98,53 @@ Causes, in rough order of likelihood:
 - `security-key-hint = none` in `~/.config/omarchy/shell.toml`. That setting only suppresses the
   "Touch your security key" *text*; the status lines and the glyph still show.
 - `pcscd` starting. It claims the key's CCID interface; FIDO runs over the separate HID interface.
+
+## A wedged FIDO applet
+
+Seen 2026-09-20, twice in one day. The key is present, opens fine, and answers **immediately** —
+with "I don't have that credential":
+
+```
+Authenticator path: /dev/hidraw0
+Key not found in authenticator 0
+Device for this keyhandle is not present
+```
+
+`pam-u2f-trace.py` calls this **`NO_MATCH`**. Repeated `NO_MATCH` on a key you know is registered
+is the signature.
+
+**Telling wedged apart from wrong-key.** This is the one time running `ykman` is justified — do it
+with no `pkexec` in flight:
+
+```bash
+ykman info        # does it list FIDO2 as Enabled over USB?
+ykman fido info   # does the applet actually answer?
+```
+
+| `ykman info` | `ykman fido info` | Meaning |
+|---|---|---|
+| FIDO2 **Enabled** | `CTAP2: Not supported`, "CTAP channel busy" | **Wedged.** Replug the key |
+| FIDO2 **Disabled** | — | Turned off: `ykman config usb --enable FIDO2` |
+| FIDO2 Enabled | answers normally (AAGUID, PIN count) | Applet is fine — a different key, or the credential really is not registered |
+
+**Remedy: unplug and replug.** That power-cycles the applet. It also cleared on its own once,
+after about 25 minutes, so a recovered key does not mean it was never wedged.
+
+**It is not a flaky USB port, and the journal can prove it.** A bad port produces `USB disconnect`
+/ re-enumeration / `error -110` / `device descriptor read`, all of which the kernel logs. On
+2026-09-20 there were **none**: the key stayed enumerated as the same device number across the
+whole wedge. Check before blaming hardware:
+
+```bash
+journalctl -k -b | grep -E "usb 1-[0-9]+"          # any disconnect during the failure window?
+journalctl -k -b | grep -icE "error -[0-9]+|device descriptor read|not responding"
+```
+
+**The dialog cannot currently detect this**, because it only sees PAM messages and a `NO_MATCH`
+looks to it like any other fall-through to the password field. The orphan machinery does not fire
+either, and correctly so: nothing is holding the key, so `security-key-status.py` reports empty.
+A proposal for M1/M2 is to count consecutive password fall-throughs while a FIDO device is present
+and suggest a replug on the second — recorded in `yubikey/plans/key-only-failures.md`, not built.
 
 ## Diagnosing a silent failure
 

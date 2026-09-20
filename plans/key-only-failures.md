@@ -43,6 +43,7 @@ the holder to finish (about 29 s if nobody touches it). Not tested with a key-on
 | Plugged-in key not registered for this user | devices counted, no cue, round failed within ~1 s |
 | Touch timed out | cue seen, round failed ~29 s later |
 | Wrong PIN | PIN submitted, round failed without a cue |
+| **Wedged FIDO applet** | **Nothing the dialog has today.** Device counted and not held, pam_u2f opens it and gets "Key not found in authenticator" in ~1 s — indistinguishable to the dialog from an unregistered key. Only `pam-u2f-trace.py` sees it, as repeated `NO_MATCH` |
 
 These are inferences, not messages from PAM; the plan is to verify each one live before relying on
 it.
@@ -232,7 +233,50 @@ Ruled out: the `sh -c` command shape (tested, both shapes show the key); `securi
 config changing (files untouched since 2026-09-16, shell running since boot); an unregistered key
 (the authfile holds both).
 
-The trace tool exists so the next occurrence is not another dead end.
+The trace tool exists so the next occurrence is not another dead end. **It earned that on the same
+day** — see below.
+
+## A fifth failure mode: the FIDO applet wedges, 2026-09-20
+
+At 13:11 four polkit authentications failed in a row, each in about a second:
+
+```
+Authenticator path: /dev/hidraw0
+Key not found in authenticator 0
+Device for this keyhandle is not present
+```
+
+`NO_MATCH` — the key opened and denied holding either registered credential. The authfile was
+unchanged (mtime 2026-09-16), the plugged key was the right one (serial REDACTED-NFC-A, `0407`), and
+`security-key-status.py` reported nothing holding the device. `ykman fido info` reported
+**`CTAP2: Not supported`** with "CTAP channel busy", while `ykman info` showed FIDO U2F and FIDO2
+both **Enabled** over USB. That combination is the signature: the applet was wedged, not disabled
+and not the wrong key.
+
+It recovered without a replug, roughly 25 minutes later. The key was subsequently moved from port
+`1-10` to `1-9` and enumerated cleanly.
+
+**Not a flaky port.** The kernel logged no USB errors at all this boot, and the key stayed
+enumerated as device number 20 continuously from 10:03:09 to 13:42:40 — straight through the
+wedge. A bad port produces a disconnect and re-enumeration, which is always logged. The USB link
+was stable while the applet stopped serving credentials.
+
+**This retro-explains 10:02:12**, the failure recorded above as unexplained: a wedged applet
+produces exactly that symptom, and the user replugged at 10:03:08, which would have cleared it.
+Not proven — there was no logging then, which is the argument for leaving it on.
+
+### What the dialog could do about it, and does not
+
+The orphan machinery does not fire, correctly: nothing holds the key, so the status script reports
+`holders: []`, and the dialog falls through to the password field as it should. The dialog only
+sees PAM messages, so a `NO_MATCH` is indistinguishable from any other fall-through.
+
+**Proposal, not built:** count consecutive password fall-throughs while `fido2-token -L` still
+counts a device, and on the second offer "Your key is not answering — unplug and replug it." The
+count is cheap and already available; the risk is a false positive against a genuinely
+unregistered key, which looks identical from inside the dialog. That is an argument for wording it
+as a suggestion rather than a diagnosis. Belongs with M2's failure-reason work
+([key-manager.md](key-manager.md)) since both need the same "what went wrong" plumbing.
 
 ## Options
 
