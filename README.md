@@ -10,8 +10,14 @@ time. A touch of this machine's YubiKey should stand in for the password.
 
 ## Current state
 
-- `pam-u2f` and `libfido2` are installed. Nothing uses them for login yet: no `pam_u2f.so` line is
-  in any PAM file, `/etc/pam.d/polkit-1` does not exist, and there is no PAM key registration.
+- ~~`pam-u2f` and `libfido2` are installed. Nothing uses them for login yet: no `pam_u2f.so` line
+  is in any PAM file, `/etc/pam.d/polkit-1` does not exist, and there is no PAM key
+  registration.~~ **Superseded 2026-09-16** — Omarchy's built-in FIDO2 setup is live for `sudo` and
+  polkit, both keys registered. This section describes the 2026-09-14 state and is kept as history;
+  [`plans/README.md`](plans/README.md) is current. Since 2026-09-20 the polkit line also carries
+  `debug debug_file=syslog` for diagnosis — see
+  [`plans/key-only-failures.md`](plans/key-only-failures.md), and turn it off once it has caught
+  something.
 - `yubikey-manager` (`ykman`) and `ccid` were installed on 2026-09-14, and `pcscd.socket` was
   enabled by hand. `install-packages.sh` installs both packages but does not enable the socket.
   Yubico Authenticator is not installed; it is only in the AUR.

@@ -1,7 +1,9 @@
 # M2: failed key checks when the password is not a fallback
 
-Status: **stub**, 2026-09-16. Nothing built. Applies to setups 2a (key + PIN, no password) and a
-key-only variant of setup 1 (touch, no password); see [README.md](README.md).
+Status: **stub**, 2026-09-16, plus diagnosis tooling added 2026-09-20. Applies to setups 2a (key +
+PIN, no password) and a key-only variant of setup 1 (touch, no password); see
+[README.md](README.md). The retry-gating work is still unbuilt; what exists now is ground truth
+about *why* a key check failed — see [Ground truth](#ground-truth-pam_u2f-debug-is-on-2026-09-20).
 
 ## Problem
 
@@ -44,6 +46,83 @@ the holder to finish (about 29 s if nobody touches it). Not tested with a key-on
 
 These are inferences, not messages from PAM; the plan is to verify each one live before relying on
 it.
+
+## Ground truth: pam_u2f debug is on, 2026-09-20
+
+The row above that says "no cue, round failed within ~1 s" was the whole problem in practice: the
+dialog drops to the password field and nothing anywhere records *why*. On 2026-09-20 a request did
+exactly that, twice, and it could not be diagnosed afterwards — the state is transient and leaves
+no trace. So the polkit stack now logs pam_u2f's own reasoning:
+
+```
+auth      sufficient pam_u2f.so cue debug debug_file=syslog authfile=/etc/fido2/fido2
+```
+
+`syslog` rather than a file: it lands in the journal, needs no file created, rotates itself, and
+leaves no root-owned authentication log lying around. `/etc/pam.d/sudo` is **not** changed, so it
+stays the untouched way back if the polkit stack ever breaks. A backup of the original sits beside
+it as `/etc/pam.d/polkit-1.bak-20260920-102640`.
+
+Read it with [`../polkit-dialog/pam-u2f-trace.py`](../polkit-dialog/pam-u2f-trace.py), which groups
+the debug lines by helper PID — one PID is one authentication attempt — and says what each attempt
+reached:
+
+| Verdict | Meaning |
+|---|---|
+| `KEY OK` | touched and accepted |
+| `KEY SEEN` | credential found on the device, but the round failed — timeout or refusal |
+| `NO DEVICE` | pam_u2f never opened a device: nothing plugged in, or another libfido2 user held it |
+| `NO MATCH` | opened a device, found no registered credential on it |
+| `NO CREDS` | the authfile lists nothing for this user |
+| `INCOMPLETE` | cancelled, or still running |
+
+It prints only the attempts that did not reach a touch, and exits non-zero if there are any, so it
+can gate a test. `--all` lists everything.
+
+**This is a diagnostic, not a fix**, and it should come back off once it has caught something: it
+is verbose, and it logs credential handles and public keys (not secrets, but not noise anyone needs
+in the journal either). Turn it off by restoring the backup, or by removing `debug
+debug_file=syslog` from the line.
+
+**Verified working 2026-09-20** on a successful request: two credentials read from the authfile,
+both `es256` and `+presence`, key found in authenticator 0 on `/dev/hidraw0`, `done. [Success]`
+after a two-second touch.
+
+### A separate finding from the same trace
+
+pam_u2f tries to announce the touch through its own channel and cannot:
+
+```
+Touch request notifications will be emitted via '/var/run/user/0/pam-u2f-authpending'
+Unable to emit 'authentication started' notification: No such file or directory
+```
+
+That is pam-u2f's `authpending_file`: a FIFO it writes to when it starts waiting for a touch. The
+dialog currently infers the same moment by parsing the `cue` message. A FIFO the dialog creates and
+watches would be a direct signal rather than an inference, and it would fire even in setups where
+no cue is configured — worth weighing for M1. Note the default path is under **root's**
+`/var/run/user/0`, because the helper runs as root, so the dialog would need an agreed path both
+can reach. Not today's bug; the cue path works.
+
+### The 2026-09-20 incident, unresolved
+
+Two polkit requests (10:02:12 and 10:02:50) showed no key and went straight to the password field,
+with roughly a dozen either side of them working normally on the same key, plugin and stack, with
+no restart in between.
+
+- **10:02:50** has a likely cause: `ykman list --serials` ran about five seconds earlier in the
+  same shell command — a libfido2-class tool opening the key, the "held by another program" row
+  above. Self-inflicted by the agent doing the diagnosis, for a serial number it did not need,
+  since both keys are registered.
+- **10:02:12** is **unexplained**. Nothing had touched the key, Brave had no request open, `pcscd`
+  was not running, and a same-shape `pkexec sh -c` tested afterwards showed the key normally.
+
+Ruled out: the `sh -c` command shape (tested, both shapes show the key); `security-key-hint = none`
+(that setting only suppresses the touch text, not the status lines or the glyph); the plugin or its
+config changing (files untouched since 2026-09-16, shell running since boot); an unregistered key
+(the authfile holds both).
+
+The trace tool exists so the next occurrence is not another dead end.
 
 ## Options
 
