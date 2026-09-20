@@ -32,6 +32,12 @@ Two different mechanisms, both fatal to an authentication in flight:
 
 Either way the dialog shows no key icon and drops to the password field.
 
+**Worse: concurrent access wedges the applet outright.** Reproduced 2026-09-20 — one `ykman` loop
+and one `fido2-assert` loop together wedged the key in **ten seconds**, and it took thirty to clear
+itself. Sequential access is harmless (400 probes and 200 assertions did nothing); *overlap* is the
+problem, and it is possible only because **python-fido2 takes no lock**, so `ykman` interleaves
+CTAPHID conversations with a libfido2 caller that thinks its `flock` is protecting it.
+
 This happened on 2026-09-20: `ykman list --serials` ran in the same shell command as a `pkexec`,
 and the journal shows the polkit helper starting in the *same second* that `ykman` woke `pcscd` —
 they overlapped. It broke the thing being measured, to read a serial number that was not needed.

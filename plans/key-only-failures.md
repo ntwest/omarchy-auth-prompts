@@ -312,16 +312,52 @@ What that rules out:
 - **Volume of ordinary opens is not the cause.** 200 real CTAPHID info exchanges, far more than a
   heavy day of authentication, changed nothing.
 
-What remains, in order of promise:
+#### Reproduced, 2026-09-20: concurrent access, in ten seconds
 
-1. **Assertions specifically.** `pam_u2f` calls `fido_dev_get_assert()` with an allow-list, a
-   different code path from `-I`, and that is what actually failed. Testable silently with
-   `fido2-assert -G -t up=false` against the real credential — the method already used on
-   2026-09-16 to verify both keys. Costs one `pkexec` up front to read the now-0600 authfile,
-   then runs with no privileged call in flight.
-2. **Concurrency rather than volume.** Two callers at once, which is exactly the 10:02:50 shape
-   (`ykman` and `pam_u2f` overlapping in the same second).
-3. **NFC.** This is a YubiKey 5 NFC with NFC enabled on the FIDO applications. USB and NFC share
+**Two callers at once wedges the applet.** One loop running `ykman list` (python-fido2) and one
+running `fido2-assert -G -t up=false` against the real credential (libfido2), concurrently:
+
+```
+13:52:14  two concurrent loops running
+13:52:51  *** WEDGED after ~10 s of concurrent access ***
+13:53:22  RECOVERED after 30 s, untouched
+```
+
+That matches every observation — no USB error, the device stays enumerated, it clears itself in
+about half a minute, and it recurs. It also explains 10:02:50 precisely: `ykman` and `pam_u2f`
+reaching for the key in the same second.
+
+**The reason concurrency is even possible is the lock asymmetry.** libfido2 takes an exclusive
+`flock` on the hidraw node, so two libfido2 callers serialise safely — which is why 400 sequential
+probes and 200 sequential assertions changed nothing. **python-fido2 takes no lock at all**, so
+`ykman` walks past a held one and interleaves CTAPHID conversations with whatever else is mid-
+transaction. Volume is harmless; overlap is not.
+
+This is the mechanism behind the `security-keys` skill's headline rule, which until now rested on
+an assumption. The rule is right and the reason is now measured: **never run a FIDO tool while an
+authentication could be in flight** — and `ykman` is the dangerous one precisely because it does
+not take the lock that would otherwise protect it.
+
+#### Detecting it, rather than reasoning about it
+
+`security-key-status.py` samples: the dialog polls it once a second while pending, and a brief
+`ykman`-style open slips between samples. Event-driven detection is a small change —
+`inotifywait -m -e open` on the FIDO hidraw node fires on **every** open, and the existing
+`/proc/*/fd` scan then supplies the PID and process name, which inotify itself does not report.
+
+Worth having because the interferers are already installed and running: Brave (WebAuthn, holds
+the device without a lock and needs no cooperation from the user), gnome-keyring, pcscd, plus
+`ykman`, `fido2-token`, `fido2-assert`, `fido2-cred`, `ssh-keygen` and `systemd-cryptenroll` on
+`$PATH`.
+
+#### Remaining candidates, now much weaker
+
+
+
+1. ~~**Assertions specifically.**~~ **Tested and refuted**: 200 sequential assertions against the
+   real credential (`rc=0`, the key returned assertions), applet healthy throughout.
+2. ~~**Concurrency rather than volume.**~~ **Reproduced — see above. This is the cause.**
+3. ~~**NFC.**~~ Ruled out by the user. This is a YubiKey 5 NFC with NFC enabled on the FIDO applications. USB and NFC share
    the applet; a stray field from a phone or card reader on the desk is a candidate that has
    nothing to do with software load, and would explain wedges with no correlated activity.
 4. Nothing to do with usage at all — in which case only the logging will tell us, on the next
