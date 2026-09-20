@@ -49,10 +49,9 @@ Every `pkexec` is a dialog and a touch. The user has said the goal is fewer prom
 
 - **One `pkexec` per phase**, not per command. Write a script to the scratchpad and run
   `pkexec bash /path/script.sh`. A twelve-minute burn-in suite should be one dialog.
-- **This may be a reliability measure, not just a courtesy.** Each request costs a
-  `fido2-token -L` from the dialog plus one `pam_u2f` device open *per registered credential*.
-  The leading hypothesis for the wedged applet below is CTAPHID channel exhaustion from that
-  churn — unconfirmed, but ~20 dialogs in one session on 2026-09-20 preceded two wedges.
+- Batching is for the user's sake, not the key's. A hypothesis that dialog volume wedges the key
+  was tested on 2026-09-20 and **refuted**: 400 probes, including 200 full CTAPHID opens, left the
+  applet healthy. Don't re-derive it.
 - Put only the privileged part inside. Reads that don't need root stay outside.
 - `pkexec sh -c '...'` inline works and does *not* affect the key (tested 2026-09-20 — the command
   shape is irrelevant to PAM), but a script file is easier to read, review and re-run.

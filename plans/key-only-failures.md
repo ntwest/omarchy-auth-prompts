@@ -265,7 +265,7 @@ was stable while the applet stopped serving credentials.
 produces exactly that symptom, and the user replugged at 10:03:08, which would have cleared it.
 Not proven — there was no logging then, which is the argument for leaving it on.
 
-### Leading hypothesis: CTAPHID channel exhaustion
+### Hypothesis tested and largely refuted: CTAPHID channel exhaustion
 
 **Unconfirmed, and cheap to test now.** Every CTAPHID conversation allocates a channel ID on the
 key, and abandoned channels expire on a firmware timeout rather than being released. Each polkit
@@ -296,17 +296,49 @@ pam-u2f-trace.py --since "-6 h" --all | grep -c KEY_OK   # attempts before the w
 
 A wedge after a dense burst supports the hypothesis; one after an idle period refutes it.
 
-**Consequence for the pkexec batching rule.** Batching root work into one dialog per phase was
-adopted for the user's sake — every dialog is a touch. If this hypothesis holds it has a second
-justification: fewer dialogs is less CTAPHID churn, and therefore less chance of wedging the key.
-That makes batching a reliability measure, not just a courtesy.
+#### Result, 2026-09-20: not reproduced
 
-**Note the dialog is itself a libfido2 caller.** `fido2-token -L` per request is exactly the class
-of tool the `security-keys` skill tells everyone else to keep away from an authentication. It is
-not a contradiction — the dialog runs it before `pam_u2f` reaches the key, not concurrently — but
-if channel exhaustion is real, replacing it with a device count that does not open the key (the
-hidraw FIDO usage-page scan `security-key-status.py` already does) would remove one allocation per
-request for free.
+Tested directly rather than waiting. 200 iterations of `fido2-token -L` (the dialog's own call),
+then 200 of `fido2-token -I /dev/hidraw0` (a full device open and CTAPHID conversation), health-
+checked every 25 with `ykman fido info` — the tool that showed the original signature. **The applet
+stayed healthy through all 400.** Probes verified real, not silently failing: `rc=0`, returning
+`caps: 0x05 (wink, cbor, msg)` and `version strings: U2F_V2, FIDO_2_0, FIDO_2_1_PRE, FIDO_2_1`.
+
+What that rules out:
+
+- **The dialog's `fido2-token -L` is exonerated.** 200 iterations in 16 s with no effect — and it
+  is a hidraw descriptor scan, not a CTAPHID conversation, so it allocates no channel at all.
+  Replacing it would buy nothing.
+- **Volume of ordinary opens is not the cause.** 200 real CTAPHID info exchanges, far more than a
+  heavy day of authentication, changed nothing.
+
+What remains, in order of promise:
+
+1. **Assertions specifically.** `pam_u2f` calls `fido_dev_get_assert()` with an allow-list, a
+   different code path from `-I`, and that is what actually failed. Testable silently with
+   `fido2-assert -G -t up=false` against the real credential — the method already used on
+   2026-09-16 to verify both keys. Costs one `pkexec` up front to read the now-0600 authfile,
+   then runs with no privileged call in flight.
+2. **Concurrency rather than volume.** Two callers at once, which is exactly the 10:02:50 shape
+   (`ykman` and `pam_u2f` overlapping in the same second).
+3. **NFC.** This is a YubiKey 5 NFC with NFC enabled on the FIDO applications. USB and NFC share
+   the applet; a stray field from a phone or card reader on the desk is a candidate that has
+   nothing to do with software load, and would explain wedges with no correlated activity.
+4. Nothing to do with usage at all — in which case only the logging will tell us, on the next
+   natural occurrence.
+
+**The negative result is itself useful**: it means the fix is not "make the dialog poke the key
+less", which was the obvious remedy and would have been wasted work.
+
+**Consequence for the pkexec batching rule: none, as it turns out.** The second justification
+proposed here — that fewer dialogs means less CTAPHID churn — did not survive the test above.
+Batching stands on its original ground: every dialog is a touch the user has to get up for.
+
+**Note the dialog is itself a libfido2 caller.** `fido2-token -L` per request is the class of tool
+the `security-keys` skill tells everyone else to keep away from an authentication. It is not a
+contradiction — it runs before `pam_u2f` reaches the key, not concurrently — and the test above
+shows it is harmless: 200 iterations changed nothing, because `-L` scans hidraw descriptors
+without opening a CTAPHID channel. No change needed.
 
 ### What the dialog could do about it, and does not
 
