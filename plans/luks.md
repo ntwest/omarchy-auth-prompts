@@ -4,7 +4,8 @@ Status: **stub, blocked** on Omarchy's initramfs. Nothing changed.
 
 ## Why it matters here
 
-The tower's root is LUKS2 on `nvme0n1p2`, and SDDM logs `ntw` in automatically
+The tower's root is LUKS2 on `nvme1n1p2` (it was `nvme0n1p2` until the second NVMe was fitted
+on 2026-09-20 — address it by UUID), and SDDM logs `ntw` in automatically
 (`/etc/sddm.conf.d/autologin.conf`). The disk passphrase at boot is effectively the login, so the
 boot unlock should use the same setup as `sudo` and polkit.
 
