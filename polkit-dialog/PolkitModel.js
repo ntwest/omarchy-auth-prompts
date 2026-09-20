@@ -165,7 +165,7 @@ function securityKeyRiskyOpener(status) {
   var list = (status && status.openers) || []
   for (var i = 0; i < list.length; i++) {
     var entry = list[i]
-    if (!entry || entry.locked) continue
+    if (!entry || entry.locked !== false) continue
     if (!entry.comm || entry.comm === POLKIT_HELPER_COMM) continue
     return String(entry.comm)
   }
@@ -187,7 +187,7 @@ function securityKeyInUseBy(status) {
   var list = (status && status.openers) || []
   for (var i = 0; i < list.length; i++) {
     var comm = list[i].comm
-    if (comm && comm !== POLKIT_HELPER_COMM && comm !== "fido2-token") return String(comm)
+    if (comm && comm !== POLKIT_HELPER_COMM) return String(comm)
   }
   return ""
 }
@@ -207,7 +207,10 @@ function securityKeyStatusText(state) {
   if (state.keyMode) return state.hint || ""
   if (!state.pending) return ""
   // Checked first: never suggest a touch while another program could receive it.
-  if (state.riskyOpener) return securityKeyRiskyText(state.riskyOpener)
+  if (state.riskyOpener) {
+    return securityKeyRiskyText(state.riskyOpener)
+      + (state.orphaned ? " \u2014 touch it to clear" : "")
+  }
   if (state.otherHolder) return "Key in use by " + state.otherHolder + " \u2014 waiting"
   if (state.orphaned) return "Key busy: touch it to clear"
   if (!state.revealed) return ""

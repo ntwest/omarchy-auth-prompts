@@ -8,139 +8,165 @@ by the flock, not the library: libfido2's open path takes an exclusive one, so t
 serialise safely, while `ykman` (python-fido2), `fido2-token -L` and browsers open the device
 without one and interleave CTAPHID conversations with a caller that believes it is protected.
 
-**Detection is event-counted, not sampled.** A `fido2-token -L` open lasts microseconds; polling
-/proc misses it entirely -- 40 consecutive scans during a tight -L loop saw nothing. So the depth
-of concurrent opens is tracked from inotify OPEN and CLOSE events, which cannot be missed. The
-/proc scan is used only to put names to them, and is explicitly best-effort: a process that has
-already exited is reported as unknown rather than skipped, because the overlap still happened.
+DETECTION USES TWO SOURCES, BECAUSE NEITHER IS SUFFICIENT ALONE.
 
-Run as root to see every process. As an ordinary user the /proc fd links of other users are
-unreadable, so opens by the polkit helper (pam_u2f, running as root) cannot be attributed -- and
-an overlap *with pam_u2f* is the failure condition worth catching.
+An earlier version counted inotify OPEN and CLOSE events and claimed they "cannot be missed". That
+was wrong, and an adversarial review reproduced both failure modes: the kernel coalesces an event
+with the one ahead of it in the queue when wd, mask, cookie and name match, so
+
+  * two opens back-to-back arrive as ONE event -- exactly the tight race this tool exists to catch,
+    silently missed; and
+  * two closes back-to-back also arrive as one, so the counter never returns to zero and every
+    later single open is reported as an overlap, for ever.
+
+So the /proc scan is authoritative where it can see, the counter is a hint that catches opens too
+brief for a scan, and an overlap is reported when EITHER says so. The counter is resynchronised
+from the scan on every event, so coalescing drift cannot accumulate, and it is seeded from a scan
+at startup so a process already holding the key -- a browser with its security-key window up, the
+motivating case -- is not invisible until it happens to reopen.
+
+RUN AS ROOT, WITH CAPABILITIES. Reading another user's /proc/<pid>/fd needs CAP_DAC_READ_SEARCH,
+and readlink there additionally needs PTRACE_MODE_READ, i.e. CAP_SYS_PTRACE. Root with an empty
+CapabilityBoundingSet cannot do either, so every opener owned by the desktop user -- Brave, ykman,
+fido2-token, precisely the dangerous lockless class -- silently reads as absent. The unit grants
+both, and `unreadable` below reports when the view is incomplete rather than implying the key is
+free.
 
 Output is one line per event on stdout, for the journal. Nothing is written to disk.
 
-    fido-contention-watch.py [--quiet-opens]
+    fido-contention-watch.py [--quiet-opens] [--resync-sec N]
 
 --quiet-opens logs only overlaps, not every open.
 """
 
 import argparse
-import glob
-import json
 import os
 import subprocess
 import sys
 import time
 
-FIDO_USAGE_PAGE = bytes([0x06, 0xD0, 0xF1])
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import fido_locks
 
 
-def fido_nodes():
-    found = []
-    for path in sorted(glob.glob("/dev/hidraw*")):
-        name = os.path.basename(path)
-        try:
-            with open(f"/sys/class/hidraw/{name}/device/report_descriptor", "rb") as fh:
-                if FIDO_USAGE_PAGE in fh.read():
-                    found.append(path)
-        except OSError:
-            continue
-    return found
+def scan(nodes):
+    """{path: [(comm, pid, locked)]}, plus how many processes could not be read."""
+    locking = {(pid, path) for pid, path, _ in fido_locks.parse_locks(nodes)}
+    found, unreadable = fido_locks.openers(nodes, {os.getpid()}, locking)
+    by_node = {}
+    for entry in found:
+        by_node.setdefault(entry["hidraw"], []).append(
+            (entry["comm"], entry["pid"], entry["locked"]))
+    return by_node, unreadable
 
 
-def holders_and_openers(node):
-    """Best-effort attribution. Returns (list of (pid, comm, locked)), possibly empty."""
-    out = []
-    locking = set()
+def describe(who, unreadable):
+    if not who:
+        return ("(open too brief to attribute)" if not unreadable
+                else f"(unattributable: {unreadable} process(es) unreadable -- missing capabilities?)")
+    return ", ".join(f"{comm}[{pid}]{'' if locked else ' NOLOCK'}" for comm, pid, locked in who)
+
+
+def severity(who, unreadable):
+    """Lockless openers are the ones that wedge the applet. Unknown is treated as dangerous:
+    under-reporting a wedge is worse than over-reporting one."""
+    if any(not locked for _, _, locked in who):
+        return "DANGEROUS"
+    if not who or unreadable:
+        return "UNKNOWN"
+    return "serialising"  # every opener holds an flock; they will queue
+
+
+def watch(nodes, args):
+    paths = sorted(nodes.values())
+    by_node, unreadable = scan(nodes)
+    depth = {p: len(by_node.get(p, [])) for p in paths}
+    print(f"watching {' '.join(paths)} (uid {os.geteuid()}, "
+          f"starting depth {dict(depth)}, {unreadable} unreadable)", flush=True)
+    for path, who in by_node.items():
+        if len(who) > 1:
+            print(f"{time.strftime('%H:%M:%S')} OVERLAP {path} depth={len(who)} "
+                  f"{severity(who, unreadable)} (present at startup): {describe(who, unreadable)}",
+                  flush=True)
+
+    cmd = ["inotifywait", "-m", "-e", "open", "-e", "close", "--format", "%e %w", *paths]
     try:
-        with open("/proc/locks") as fh:
-            lock_lines = fh.readlines()
-        st = os.stat(node)
-        tag = f"{st.st_dev >> 8:02x}:{st.st_dev & 0xff:02x}:{st.st_ino}"
-        for line in lock_lines:
-            parts = line.split()
-            if len(parts) >= 6 and parts[-3].endswith(tag.split(":")[-1]):
-                try:
-                    locking.add(int(parts[4]))
-                except (ValueError, IndexError):
-                    pass
-    except OSError:
-        pass
-    for fd_dir in glob.glob("/proc/[0-9]*/fd"):
-        try:
-            pid = int(fd_dir.split("/")[2])
-            links = {os.readlink(os.path.join(fd_dir, fd)) for fd in os.listdir(fd_dir)}
-        except (OSError, ValueError):
+        # stderr is NOT discarded: it carries the reason inotifywait failed, and inotify's
+        # queue-overflow warning -- the one signal that the counter may have drifted.
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    except FileNotFoundError:
+        print("inotifywait not found (pacman -S inotify-tools)", file=sys.stderr)
+        return 2
+
+    last_resync = time.monotonic()
+    for line in proc.stdout:
+        parts = line.split()
+        if len(parts) < 2 or parts[1] not in depth:
+            if line.strip() and not line.startswith("Setting up"):
+                print(f"inotifywait: {line.strip()}", flush=True)
             continue
-        if node in links:
-            try:
-                comm = open(f"/proc/{pid}/comm").read().strip()
-            except OSError:
-                comm = "?"
-            out.append((pid, comm, pid in locking))
-    return out
+        events, path = parts[0], parts[1]
+        now = time.strftime("%H:%M:%S")
+
+        if "OPEN" in events:
+            depth[path] += 1
+            who, unreadable = scan(nodes)
+            here = who.get(path, [])
+            # The scan is authoritative where it can see; the counter catches what it cannot.
+            observed = max(len(here), depth[path])
+            depth[path] = max(len(here), depth[path])
+            if observed > 1:
+                print(f"{now} OVERLAP {path} depth={observed} {severity(here, unreadable)}: "
+                      f"{describe(here, unreadable)}", flush=True)
+            elif not args.quiet_opens:
+                print(f"{now} open {path} {describe(here, unreadable)}", flush=True)
+        if "CLOSE" in events:
+            depth[path] = max(0, depth[path] - 1)
+
+        # Periodic resync, because a coalesced CLOSE leaves the counter high and no OPEN may
+        # follow for a long time.
+        if time.monotonic() - last_resync > args.resync_sec:
+            fresh, _ = scan(nodes)
+            depth = {p: len(fresh.get(p, [])) for p in paths}
+            last_resync = time.monotonic()
+
+    proc.wait()
+    return 0
 
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--quiet-opens", action="store_true", help="log only overlaps")
+    ap.add_argument("--resync-sec", type=float, default=30.0,
+                    help="how often to resynchronise the counter from a /proc scan")
     args = ap.parse_args()
 
-    # Outer loop: the key is removable. Unplugging it makes the node vanish and inotifywait exit,
-    # and replugging may hand out a different hidraw number, so rediscover rather than die.
+    # The key is removable, and a replug can hand out a different hidraw number. Rediscover rather
+    # than die -- and notice a SECOND key appearing, which a one-shot discovery never would.
+    known = None
+    backoff = 2.0
     while True:
-        nodes = fido_nodes()
+        nodes, _ = fido_locks.fido_nodes()
         if not nodes:
+            known = None
             time.sleep(5)
             continue
+        started = time.monotonic()
+        if set(nodes.values()) != known:
+            known = set(nodes.values())
         rc = watch(nodes, args)
         if rc:
             return rc
-        time.sleep(2)
-
-
-def watch(nodes, args):
-    print(f"watching {' '.join(nodes)} (uid {os.geteuid()})", flush=True)
-
-    cmd = ["inotifywait", "-m", "-e", "open", "-e", "close", "--format", "%e %w", *nodes]
-    try:
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
-    except FileNotFoundError:
-        print("inotifywait not found (pacman -S inotify-tools)", file=sys.stderr)
-        return 2
-
-    depth = {node: 0 for node in nodes}
-    peak = {node: 0 for node in nodes}
-    for line in proc.stdout:
-        parts = line.split()
-        if len(parts) < 2:
-            continue
-        events, node = parts[0], parts[1]
-        if node not in depth:
-            continue
-        now = time.strftime("%H:%M:%S")
-        if "OPEN" in events:
-            depth[node] += 1
-            if depth[node] > 1:
-                # The overlap is established by the counter; naming is a bonus.
-                who = holders_and_openers(node)
-                named = ", ".join(
-                    f"{comm}[{pid}]{'' if locked else ' NOLOCK'}" for pid, comm, locked in who
-                ) or "(processes already gone -- overlap still occurred)"
-                lockless = [w for w in who if not w[2]]
-                sev = "DANGEROUS" if lockless or not who else "serialising"
-                peak[node] = max(peak[node], depth[node])
-                print(f"{now} OVERLAP {node} depth={depth[node]} {sev}: {named}", flush=True)
-            elif not args.quiet_opens:
-                who = holders_and_openers(node)
-                named = ", ".join(f"{comm}[{pid}]" for pid, comm, _ in who) or "(gone)"
-                print(f"{now} open {node} {named}", flush=True)
-        if "CLOSE" in events:
-            depth[node] = max(0, depth[node] - 1)
-    proc.wait()
-    print("watch ended (key unplugged?); rediscovering", flush=True)
-    return 0
+        elapsed = time.monotonic() - started
+        if elapsed < 5:
+            # inotifywait is failing fast (bad permissions, watch limit). Back off rather than
+            # fill the journal at ~86k lines a day.
+            backoff = min(backoff * 2, 300.0)
+            print(f"watch ended after {elapsed:.1f}s; backing off {backoff:.0f}s", flush=True)
+        else:
+            backoff = 2.0
+            print("watch ended (key unplugged?); rediscovering", flush=True)
+        time.sleep(backoff)
 
 
 if __name__ == "__main__":

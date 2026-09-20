@@ -90,8 +90,8 @@ check(m.securityKeyOrphaned({holders: []}, 500, 300), false, "no holders")
 check(m.securityKeyStatusText({keyMode: true, hint: "Touch your security key"}), "Touch your security key", "key mode shows hint")
 check(m.securityKeyStatusText({keyMode: true, hint: ""}), "", "key mode, hint off")
 check(m.securityKeyStatusText({pending: true, orphaned: true, revealed: false}), "Key busy: touch it to clear", "orphan shows at once")
-check(m.securityKeyStatusText({pending: true, otherHolder: "ssh", revealed: false}), "Key in use by ssh", "other holder shows at once")
-check(m.securityKeyStatusText({pending: true, otherHolder: "ssh", orphaned: true}), "Key in use by ssh", "never suggest a touch while another program holds the key")
+check(m.securityKeyStatusText({pending: true, otherHolder: "ssh", revealed: false}), "Key in use by ssh \u2014 waiting", "other holder shows at once")
+check(m.securityKeyStatusText({pending: true, otherHolder: "ssh", orphaned: true}), "Key in use by ssh \u2014 waiting", "never suggest a touch while another program holds the key")
 check(m.securityKeyStatusText({pending: true, revealed: false, deviceCount: 1}), "", "pending, not revealed")
 check(m.securityKeyStatusText({pending: true, revealed: true, deviceCount: 1}), "Waiting for security key", "revealed with a key")
 check(m.securityKeyStatusText({pending: true, revealed: true, deviceCount: 0}), "Waiting for authentication", "revealed without a key")
@@ -103,7 +103,9 @@ check(brave.openers.length, 1, "openers parsed")
 check(m.securityKeyStatusFromJson('{"holders":[]}').openers.length, 0, "missing openers")
 check(m.securityKeyInUseBy(brave), "brave", "opener named")
 check(m.securityKeyInUseBy({holders: [{comm: "ssh"}], openers: [{comm: "brave"}]}), "ssh", "lock holder wins over opener")
-check(m.securityKeyInUseBy({openers: [{comm: "fido2-token"}]}), "", "dialog's own device count ignored")
+// Changed 2026-09-20: the dialog no longer runs `fido2-token -L` (it opened the key and wedged
+// the applet), so a fido2-token on the device is now a genuine third party and must be named.
+check(m.securityKeyInUseBy({openers: [{comm: "fido2-token"}]}), "fido2-token", "a user-run fido2-token is a third party")
 check(m.securityKeyInUseBy({holders: [{comm: "polkit-agent-he"}], openers: []}), "", "polkit helper is not another program")
 check(m.securityKeyPasswordNote({passwordPrompt: true, cueSeen: false, inUseBy: "brave"}), "Security key in use by brave", "password note")
 check(m.securityKeyPasswordNote({passwordPrompt: true, cueSeen: true, inUseBy: "brave"}), "", "key was reached: no note")
@@ -128,5 +130,38 @@ check(m.securityKeyOrphanNotify("bogus"), false, "unknown value is off")
 check(m.securityKeyOrphanAfterCancel({holders: [{comm: "polkit-agent-he"}]}), true, "polkit holder after cancel")
 check(m.securityKeyOrphanAfterCancel({holders: [{comm: "ssh"}]}), false, "other holder is not ours")
 check(m.securityKeyOrphanAfterCancel({holders: []}), false, "nothing held")
+
+
+// --- 2026-09-20: lockless-opener classification -------------------------------------------------
+// The library is not the discriminator; the flock is. A missing `locked` must NOT read as lockless,
+// or pairing this file with an older security-key-status.py brands every safe holder as dangerous.
+const RISKY = "brave is using your key \u2014 this can leave it unresponsive for about 30 s"
+check(m.securityKeyRiskyOpener({openers: [{comm: "brave", locked: false}]}), "brave", "lockless opener picked")
+check(m.securityKeyRiskyOpener({openers: [{comm: "ssh", locked: true}]}), "", "lock holder is not risky")
+check(m.securityKeyRiskyOpener({openers: [{comm: "ssh"}]}), "", "missing locked field is not risky")
+check(m.securityKeyRiskyOpener({openers: [{comm: "polkit-agent-he", locked: false}]}), "", "polkit helper excluded")
+check(m.securityKeyRiskyOpener({}), "", "no openers key")
+check(m.securityKeyRiskyOpener(undefined), "", "undefined status")
+check(m.securityKeyRiskyOpener({openers: [{comm: "ssh", locked: true}, {comm: "ykman", locked: false}]}), "ykman", "first lockless one wins")
+
+check(m.securityKeyRiskyText("brave"), RISKY, "risky text names the consequence")
+check(m.securityKeyRiskyText(""), "", "no opener, no text")
+
+check(m.securityKeyStatusText({pending: true, revealed: true, deviceCount: 1, otherHolder: "ssh", riskyOpener: "brave"}),
+  RISKY, "risky opener outranks a lock holder")
+check(m.securityKeyStatusText({pending: true, revealed: true, deviceCount: 1, orphaned: true, riskyOpener: "brave"}),
+  RISKY + " \u2014 touch it to clear", "orphan instruction survives alongside the risky text")
+check(m.securityKeyPasswordNote({passwordPrompt: true, cueSeen: false, riskyOpener: "brave"}),
+  RISKY, "password note speaks for a risky opener with no inUseBy")
+check(m.securityKeyPasswordNote({passwordPrompt: true, cueSeen: true, riskyOpener: "brave"}),
+  "", "still silent once the key was reached")
+
+// --- 2026-09-20: the device count comes from a sysfs scan, not fido2-token -L -------------------
+check(m.fidoDeviceCount("2\n"), 2, "bare integer")
+check(m.fidoDeviceCount(" 3 "), 3, "padded integer")
+check(m.fidoDeviceCount("0"), 0, "zero")
+check(m.fidoDeviceCount("/dev/hidraw0: vendor=0x1050, product=0x0406\n"), 1, "old fido2-token format still parses")
+check(m.fidoDeviceCount("Traceback (most recent call last):"), 0, "a traceback counts as zero, not NaN")
+check(m.fidoDeviceCount(""), 0, "empty counts as zero")
 
 console.log(passed + " model tests pass")

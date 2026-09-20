@@ -55,6 +55,10 @@ import os
 import sys
 import time
 
+import sys as _sys, os as _os
+_sys.path.insert(0, _os.path.dirname(_os.path.abspath(__file__)))
+import fido_locks
+
 
 
 FIDO_USAGE_PAGE = bytes([0x06, 0xD0, 0xF1])  # HID item: Usage Page (vendor-defined 0xF1D0, FIDO)
@@ -163,8 +167,14 @@ def main():
     args = parser.parse_args()
 
     if args.count:
-        # Opens nothing: is_fido() reads the report descriptor out of sysfs.
-        print(len(hidraw_nodes()))
+        # Opens nothing: the report descriptor is read out of sysfs.
+        nodes, unreadable = fido_locks.fido_nodes()
+        print(len(nodes))
+        if unreadable:
+            # Exit non-zero so the caller can tell a degraded count from a real zero. The count is
+            # still printed, so a caller that ignores the status is no worse off than before.
+            print(f"{unreadable} hidraw node(s) could not be read", file=sys.stderr)
+            return 1
         return 0
 
     result = {"holders": [], "waiters": [], "openers": []}
@@ -177,13 +187,23 @@ def main():
         print(json.dumps(result))
         return 1
 
-    nodes = hidraw_nodes()
-    for pid, path, waiting in parse_locks(lines, nodes):
+    nodes, _ = fido_locks.fido_nodes()
+    locking = set()
+    for pid, path, waiting in fido_locks.parse_locks(nodes, lines):
         now_ms = time.clock_gettime_ns(time.CLOCK_BOOTTIME) // 1_000_000
-        entry = {"pid": pid, "comm": process_name(pid), "hidraw": path, "ageMs": process_age_ms(pid, now_ms, ticks)}
+        entry = {"pid": pid, "comm": fido_locks.process_name(pid), "hidraw": path,
+                 "ageMs": process_age_ms(pid, now_ms, ticks)}
         result["waiters" if waiting else "holders"].append(entry)
-    locking = {entry["pid"] for entry in result["holders"] + result["waiters"]}
-    result["openers"] = openers(nodes.values(), {os.getpid()}, locking)
+        # Keyed by (pid, node): a process may flock one key and hold a second open without a lock,
+        # and the unlocked one is still dangerous.
+        locking.add((pid, path))
+    found, unreadable = fido_locks.openers(nodes, {os.getpid()}, locking)
+    result["openers"] = found
+    if unreadable and os.geteuid() == 0:
+        # Running as root, an unreadable /proc/<pid>/fd means missing CAP_DAC_READ_SEARCH or
+        # CAP_SYS_PTRACE, and the opener list is silently incomplete. Run unprivileged it is just
+        # every other user's processes -- expected, constant, and not worth reporting.
+        result["unreadable"] = unreadable
     print(json.dumps(result))
     return 0
 

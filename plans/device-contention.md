@@ -1,6 +1,7 @@
 # Device contention: detect it, name it, avoid it
 
-Status: **P0–P4 done, P5 drafted (2026-09-20).** The dialog was wedging the key itself and no
+Status: **P0–P4 done and reviewed, P5 drafted (2026-09-20).** Three adversarial reviews found 25
+issues; the material ones are fixed and recorded under "What review found" below. The dialog was wedging the key itself and no
 longer does; openers are classified by lock, the dialog says which kind of contention it is, a root
 watcher logs overlaps, and a bounded `pam_exec` waiter holds `pam_u2f` back while a lockless opener
 is present. The upstream report is written and unsent. The reproduction and the measurements are in
@@ -270,3 +271,92 @@ Related and already noted in [pam-u2f.md](pam-u2f.md): a `--device` option for `
   batching stands on its own ground (every dialog is a touch).
 - **Do not blame the USB port.** A wedge produces no USB event at all — the device stays enumerated
   throughout. `journalctl -k -b | grep "usb 1-"` distinguishes the two in one command.
+
+## What review found, 2026-09-20
+
+Three read-only reviews — auth path, tools, dialog. **No lockout path was found**: `auth optional`
+cannot fail the stack, the `SIGALRM` backstop genuinely fires (exit 142 proven), `alarm` survives
+the seccomp filter, and the installer cannot truncate `/etc/pam.d/polkit-1`. What they did find was
+that several pieces silently did not work.
+
+### The root cause: one parser, written three times
+
+`security-key-status.py` had a correct `/proc/locks` parser. I reimplemented it in
+`fido-wait-free.py` and again in `fido-contention-watch.py`, and both copies were wrong:
+
+| Defect | Effect |
+|---|---|
+| Blocked waiters print as `-> FLOCK …`, shifting the fields; the `ValueError` was swallowed | A second libfido2 caller *blocked on the flock* — the safe, serialising case — was reported lockless and flagged `DANGEROUS` |
+| Locks matched by inode **suffix**, ignoring the device | A process holding any lock on any file with a colliding inode was exempted from the risky set — reopening the collision the check exists to prevent. Hidraw inodes here are 770–1556; live `/proc/locks` routinely has 69, 70, 111, 143 on other devices |
+| No lock-type filter | `POSIX` and `OFDLCK` entries exempted pids; OFD entries report pid `-1` |
+
+Fixed by extracting [`fido_locks.py`](../polkit-dialog/fido_locks.py) and importing it everywhere.
+Verified against all six cases: holder kept, waiter kept, inode decoy rejected, wrong device
+rejected, POSIX and OFD rejected.
+
+### The watcher's central claim was false
+
+It documented that inotify events "cannot be missed". **The kernel coalesces an event with the one
+ahead of it in the queue** when wd, mask, cookie and name match, so two opens back-to-back arrive
+as one — exactly the tight race the tool exists to catch — and two closes back-to-back leave the
+counter permanently high, reporting every later single open as an overlap for ever.
+
+Now the `/proc` scan is authoritative where it can see, the counter is a hint for opens too brief
+to scan, an overlap is reported when **either** says so, and the counter resynchronises from the
+scan on every event and every 30 s. It is also **seeded from a scan at startup**, so a browser
+already holding the key — the motivating case — is no longer invisible until it happens to reopen.
+
+### The watcher could not see the processes it exists to name
+
+`CapabilityBoundingSet=` was empty. Root without `CAP_DAC_READ_SEARCH` cannot read another user's
+`/proc/<pid>/fd`, and `readlink` there needs `PTRACE_MODE_READ` (`CAP_SYS_PTRACE`). So every
+opener owned by the desktop user — Brave, ykman, fido2-token, the entire dangerous class — read as
+absent, and the log said "processes already gone" when they were alive and merely unreadable.
+With both capabilities granted it now reports **0 unreadable** where it previously could read none.
+
+### My own log filter was swallowing the waiter
+
+`LogFilterPatterns` on the helper unit is an allow-list, and `fido-wait-free` matched none of its
+patterns — **zero occurrences in seven days**. Every defect above would have failed silently for
+ever. Added as an allowed pattern.
+
+### Everything else
+
+- `--max-ms` was unclamped: a value in the 4.3e6–4.3e9 band scaled the backstop with it and would
+  have hung every polkit request for days. Clamped to 10 s, with the alarm derived from the real
+  worst case rather than the bound.
+- The wait overshot its stated bound by a poll interval plus a scan; it now never sleeps past the
+  deadline.
+- `--uninstall` edited the live PAM file with a blind `sed -i`, no backup, no post-condition. On a
+  file containing only that line it leaves 0 bytes — and an empty `polkit-1` falls back to
+  `/etc/pam.d/other`, which is `pam_deny`. Now backs up, writes to a temp file and refuses unless
+  the result still contains `pam_unix`.
+- The installer's `awk` was unanchored and matched `pam_u2f.so` inside a **comment**, inserting the
+  wait line after `pam_unix` where it does nothing while reporting success. Anchored to a live
+  `auth` line.
+- `beginFlow()` never reset `securityKeyRiskyOpener`, so a queued request inherited the previous
+  one's attribution and could name a process that had exited. **This had to be fixed before**
+  revealing the card early, or the stale name would have appeared instantly instead of being
+  hidden behind a 1500 ms timer — the bug and the fix for it were masking each other.
+- `if (entry.locked)` treated a *missing* field as lockless, so pairing the dialog with an older
+  status script would brand every well-behaved lock holder as dangerous. Now `!== false`.
+- A failed device count was indistinguishable from "no key", and silently disabled the entire
+  security-key UI for that request (the 1 Hz poll is gated on `deviceCount > 0`). The count is now
+  only accepted on exit 0 with numeric output.
+- `locking` was keyed by pid alone, so a process holding an flock on one key and a second key open
+  *without* one was marked safe on both. Now keyed by `(pid, node)`.
+- The `fido2-token` exclusion in `securityKeyInUseBy` outlived its reason — it existed only
+  because the dialog itself ran `fido2-token -L`. A user-run one is a genuine third party and is
+  now named.
+- The risky-opener line suppressed "touch it to clear", the only status line that tells the user
+  what to *do*. Now appended when both apply.
+- `stderr` from `inotifywait` went to `/dev/null`, hiding both the reason for a failure and
+  inotify's queue-overflow warning — the one signal that the counter has drifted. Now journalled,
+  with exponential backoff so a fast-failing watch cannot fill the journal.
+- A key plugged in *after* startup was never watched; rediscovery now notices a changed node set.
+
+### The test suite had been red since the wording change
+
+`test-model.js` aborted on the first changed expectation, so 18 later assertions never ran. Fixed,
+and extended from 91 to **110** — covering the lockless classification, the missing-`locked` case,
+branch ordering, the orphan-text combination, and every `fidoDeviceCount` input shape.

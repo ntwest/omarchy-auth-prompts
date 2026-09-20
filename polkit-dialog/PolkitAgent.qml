@@ -100,9 +100,9 @@ Item {
   property string securityKeyInUseBy: ""
   // A lockless opener: the kind that can wedge the applet, not merely delay the authentication.
   property string securityKeyRiskyOpener: ""
-  readonly property bool cardShown: !securityKeyPending || pendingRevealed || securityKeyOrphanSeen || securityKeyOtherHolder !== ""
+  readonly property bool cardShown: !securityKeyPending || pendingRevealed || securityKeyOrphanSeen || securityKeyOtherHolder !== "" || securityKeyRiskyOpener !== ""
   // The dimmed key while a plugged-in key is not confirmed yet: held by something else, or slow.
-  readonly property bool securityKeyWaitingGlyph: securityKeyPending && securityKeyDeviceCount > 0 && (securityKeyOrphanSeen || securityKeyOtherHolder !== "" || pendingRevealed)
+  readonly property bool securityKeyWaitingGlyph: securityKeyPending && securityKeyDeviceCount > 0 && (securityKeyOrphanSeen || securityKeyOtherHolder !== "" || securityKeyRiskyOpener !== "" || pendingRevealed)
   readonly property bool showSecurityKeyGlyph: securityKeyMode && (!fingerprintMode || PolkitModel.messageLooksSecurityKey(currentSupplementary))
   // Icon and hint come from [polkit] in shell.toml, like the dialog's colours:
   // security-key-icon = "U+F43D" (or the glyph), security-key-hint = "text" or none.
@@ -233,6 +233,11 @@ Item {
     securityKeyOrphanSeen = false
     securityKeyOtherHolder = ""
     securityKeyInUseBy = ""
+    // Without this, a queued request (or any arriving within closeTimer's 300 ms) inherits the
+    // previous request's attribution and names a process that may have exited. With the key
+    // unplugged in between, securityKeyStatusTimer is gated on deviceCount > 0 and never runs,
+    // so nothing corrects it until PAM's password prompt.
+    securityKeyRiskyOpener = ""
     passwordInput.text = ""
     refreshLidState()
     requestStartedMs = Date.now()
@@ -498,8 +503,15 @@ Item {
     // sysfs report-descriptor scan counts the same devices and opens nothing.
     command: ["python3", decodeURIComponent(String(Qt.resolvedUrl("security-key-status.py")).replace(/^file:\/\//, "")), "--count"]
     stdout: StdioCollector { id: securityKeyDevicesOut; waitForEnd: true }
-    onExited: {
-      root.securityKeyDeviceCount = PolkitModel.fidoDeviceCount(securityKeyDevicesOut.text)
+    onExited: (exitCode, exitStatus) => {
+      var text = String(securityKeyDevicesOut.text || "").trim()
+      if (exitCode !== 0 || !/^[0-9]+$/.test(text)) {
+        // Counted=false keeps pendingRevealTimer on its longer interval and leaves the count
+        // unknown rather than asserting zero keys.
+        console.warn("omarchy polkit: security key count failed (exit " + exitCode + ")")
+        return
+      }
+      root.securityKeyDeviceCount = PolkitModel.fidoDeviceCount(text)
       root.securityKeyDevicesCounted = true
     }
   }

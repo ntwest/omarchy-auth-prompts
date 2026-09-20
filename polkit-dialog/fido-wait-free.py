@@ -27,76 +27,30 @@ counting keys from sysfs instead of running `fido2-token -L`.
 """
 
 import argparse
-import glob
+
 import os
 import signal
 import sys
 import time
 
-FIDO_USAGE_PAGE = bytes([0x06, 0xD0, 0xF1])
-
-
-def fido_nodes():
-    found = []
-    for path in glob.glob("/dev/hidraw*"):
-        name = os.path.basename(path)
-        try:
-            with open(f"/sys/class/hidraw/{name}/device/report_descriptor", "rb") as fh:
-                if FIDO_USAGE_PAGE in fh.read():
-                    found.append(path)
-        except OSError:
-            continue
-    return found
-
-
-def locking_pids(nodes):
-    """pids holding or waiting on an flock for any of these nodes."""
-    pids = set()
-    inodes = set()
-    for node in nodes:
-        try:
-            inodes.add(str(os.stat(node).st_ino))
-        except OSError:
-            continue
-    try:
-        with open("/proc/locks") as fh:
-            for line in fh:
-                parts = line.split()
-                if len(parts) < 6:
-                    continue
-                if parts[-3].split(":")[-1] in inodes:
-                    try:
-                        pids.add(int(parts[4]))
-                    except ValueError:
-                        pass
-    except OSError:
-        pass
-    return pids
+import sys as _sys, os as _os
+_sys.path.insert(0, _os.path.dirname(_os.path.abspath(__file__)))
+import fido_locks
 
 
 def risky_openers(nodes, me):
-    """Processes with a node open and no lock on it. Best effort; unreadable pids are skipped."""
-    wanted = set(nodes)
-    locking = locking_pids(nodes)
-    found = []
-    for fd_dir in glob.glob("/proc/[0-9]*/fd"):
-        try:
-            pid = int(fd_dir.split("/")[2])
-        except ValueError:
-            continue
-        if pid == me or pid in locking:
-            continue
-        try:
-            links = {os.readlink(os.path.join(fd_dir, fd)) for fd in os.listdir(fd_dir)}
-        except OSError:
-            continue
-        if links & wanted:
-            try:
-                comm = open(f"/proc/{pid}/comm").read().strip()
-            except OSError:
-                comm = "?"
-            found.append(f"{comm}[{pid}]")
-    return found
+    """Processes with a node open and no flock on it.
+
+    Parsing lives in fido_locks: the local copy this replaced dropped blocked waiters (labelling
+    the safe serialising case as risky) and matched locks by inode suffix regardless of device
+    (exempting unrelated processes, which reopened the collision this exists to prevent).
+    """
+    locking = {(pid, path) for pid, path, _ in fido_locks.parse_locks(nodes)}
+    found, unreadable = fido_locks.openers(nodes, {me}, locking)
+    names = [f"{e['comm']}[{e['pid']}]" for e in found if not e["locked"]]
+    if unreadable and not names:
+        log(f"{unreadable} process(es) unreadable; cannot tell whether the key is free")
+    return names
 
 
 def log(message):
@@ -116,11 +70,17 @@ def main():
     ap.add_argument("--poll-ms", type=int, default=100)
     args = ap.parse_args()
 
+    # Clamp before anything derives from these. Unclamped, a --max-ms in the 4.3e6..4.3e9 band
+    # scaled the backstop with it, hanging every polkit request for days.
+    max_ms = min(max(0, args.max_ms), 10_000)
+    poll_ms = min(max(10, args.poll_ms), 1_000)
+
     # Hard backstop: if anything below hangs, die rather than hold the authentication open.
     # SIGALRM's default action terminates, pam_exec sees a failure, and `optional` ignores it.
-    signal.alarm(max(1, args.max_ms // 1000) + 2)
+    # Derived from the real worst case -- bound plus one poll plus one scan -- not the bound alone.
+    signal.alarm((max_ms + poll_ms + 2_000) // 1000 + 1)
 
-    nodes = fido_nodes()
+    nodes, _ = fido_locks.fido_nodes()
     if not nodes:
         return 0
 
@@ -129,14 +89,18 @@ def main():
     if not busy:
         return 0  # the common case, and it must stay fast
 
-    deadline = time.monotonic() + args.max_ms / 1000.0
-    while time.monotonic() < deadline:
-        time.sleep(args.poll_ms / 1000.0)
-        still = risky_openers(nodes, me)
-        if not still:
+    deadline = time.monotonic() + max_ms / 1000.0
+    while True:
+        # Never sleep past the deadline: checking only at the top of the loop overshot the stated
+        # bound by a whole poll interval plus a scan.
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        time.sleep(min(poll_ms / 1000.0, remaining))
+        if not risky_openers(nodes, me):
             log(f"key was busy ({', '.join(busy)}); free now, proceeding")
             return 0
-    log(f"key still busy after {args.max_ms} ms ({', '.join(busy)}); proceeding anyway")
+    log(f"key still busy after {max_ms} ms ({', '.join(busy)}); proceeding anyway")
     return 0
 
 
