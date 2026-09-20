@@ -35,6 +35,13 @@ links (readable for the user's own processes), the report descriptors in /sys, a
 /dev/hidraw*.
 
   security-key-status.py [--locks FILE]
+  security-key-status.py --count      print how many FIDO devices are present, and nothing else
+
+--count exists so the polkit dialog can count keys without opening one. `fido2-token -L` was used
+for this until 2026-09-20, when it was shown to wedge the key's FIDO applet if it lands alongside
+pam_u2f's assertion -- five seconds of overlap was enough, and the dialog ran it concurrently with
+every authentication. This reads the HID report descriptor out of sysfs instead: no open, no
+flock, no CTAPHID traffic, so it cannot collide with anything.
 
 --locks reads another locks file, for testing.
 """
@@ -139,8 +146,15 @@ def parse_locks(lines, nodes):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--count", action="store_true",
+                        help="print the number of FIDO devices present, then exit")
     parser.add_argument("--locks", default="/proc/locks")
     args = parser.parse_args()
+
+    if args.count:
+        # Opens nothing: is_fido() reads the report descriptor out of sysfs.
+        print(len(hidraw_nodes()))
+        return 0
 
     result = {"holders": [], "waiters": [], "openers": []}
     try:

@@ -42,12 +42,45 @@ So the dialog can already say *someone else has your key*. Four gaps remain.
 3. **Reactive, not preventive — and structurally so.** The dialog explains the drop after
    `pam_u2f` has already collided, and *cannot* do otherwise: it is notified that the request
    started, it does not start it. See P4.
-4. **The dialog cannot see its own contribution.** `fido2-token` is filtered out of `inUseBy` as
-   "the dialog's own device count", which is right for display and means the dialog cannot notice
-   if its own probe ever overlaps `pam_u2f`. (Measured harmless: `-L` is a descriptor scan and
-   opens no CTAPHID channel.)
+4. ~~**The dialog cannot see its own contribution.**~~ **Fixed 2026-09-20 — and it was the cause.**
+   See below.
 
 ## Phases
+
+### P0 — DONE: the dialog was wedging the key itself
+
+**The call the dialog made on every authentication was the dangerous one.**
+
+`fido2-token -L` takes no `flock` — measured, 0 sightings on the hidraw inode across 400 runs,
+while `fido2-token -I` does take one. And `beginFlow()` fires from `onAuthenticationRequestStarted`,
+i.e. *after* PAM has begun, so the probe ran **concurrently with `pam_u2f`'s assertion on every
+single request**.
+
+Tested directly, same harness as the `ykman` reproduction but with the dialog's own call:
+
+```
+14:06:56  two concurrent loops (fido2-token -L / fido2-assert)
+14:07:16  *** WEDGED after ~5 s ***
+14:07:46  RECOVERED after 30 s
+```
+
+**Five seconds — faster than `ykman`'s ten.** A single request's overlap window is narrow, so it
+usually survives; across enough requests the race lands. That is exactly the observed pattern:
+intermittent, correlated with heavy use, self-clearing. It explains the 10:02:12 wedge with no
+external tool in the story at all.
+
+**Earlier claims in this repo that this probe was harmless were wrong**, and wrong because the
+test was sequential: 200 iterations of `-L` on its own changed nothing, because the danger is
+overlap, not volume. A sequential test can never find this class of bug.
+
+**The fix**: count devices without opening one. `security-key-status.py` already identifies FIDO
+devices by reading the HID report descriptor out of **sysfs** (`is_fido()`), so a `--count` mode
+was added and the dialog now calls that. No open, no lock, no CTAPHID traffic — it cannot collide
+with anything. `fidoDeviceCount()` accepts both a bare integer and the old `fido2-token -L` format,
+so a rolled-back dialog still works.
+
+Verified after the change: authentication succeeds, the key icon still appears, the device count is
+correct, and `fido2-token` is not invoked at all.
 
 ### P1 — Classify: does this opener hold the lock?
 
@@ -162,9 +195,9 @@ Related and already noted in [pam-u2f.md](pam-u2f.md): a `--device` option for `
 
 ## What not to do
 
-- **Do not add a lock to the dialog's own probing as a fix.** Measured 2026-09-20: `fido2-token -L`
-  is a hidraw descriptor scan that opens no CTAPHID channel, and 200 iterations changed nothing.
-  It is not a contributor.
+- **Do not reintroduce `fido2-token -L` in the dialog.** It was the cause (P0). An earlier note
+  here called it harmless on the strength of a sequential test; the danger is overlap, and the
+  dialog overlapped it with `pam_u2f` on every request.
 - **Do not treat this as a reason to batch `pkexec`.** That hypothesis was tested and refuted;
   batching stands on its own ground (every dialog is a touch).
 - **Do not blame the USB port.** A wedge produces no USB event at all — the device stays enumerated

@@ -83,8 +83,13 @@ function glyphFromSetting(value, fallback) {
 
 // `fido2-token -L` prints one "<path>: vendor=..., product=... (<name>)" line
 // per FIDO device.
+// security-key-status.py --count prints a bare integer. The older `fido2-token -L` format is still
+// accepted so a rolled-back dialog keeps working: that call was dropped on 2026-09-20 because it
+// opens the key, and doing so alongside pam_u2f's assertion wedges the FIDO applet.
 function fidoDeviceCount(listOutput) {
-  var lines = String(listOutput || "").split("\n")
+  var text = String(listOutput || "").trim()
+  if (/^[0-9]+$/.test(text)) return parseInt(text, 10)
+  var lines = text.split("\n")
   var count = 0
   for (var i = 0; i < lines.length; i++) {
     if (lines[i].indexOf(": vendor=") !== -1) count++

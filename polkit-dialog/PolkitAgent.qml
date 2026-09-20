@@ -487,7 +487,11 @@ Item {
 
   Process {
     id: securityKeyDevicesProc
-    command: ["fido2-token", "-L"]
+    // NOT fido2-token -L. That opens the key, and this runs concurrently with pam_u2f on every
+    // request (beginFlow fires from onAuthenticationRequestStarted, after PAM has begun). Five
+    // seconds of that overlap wedges the FIDO applet for ~30 s -- reproduced 2026-09-20. The
+    // sysfs report-descriptor scan counts the same devices and opens nothing.
+    command: ["python3", decodeURIComponent(String(Qt.resolvedUrl("security-key-status.py")).replace(/^file:\/\//, "")), "--count"]
     stdout: StdioCollector { id: securityKeyDevicesOut; waitForEnd: true }
     onExited: {
       root.securityKeyDeviceCount = PolkitModel.fidoDeviceCount(securityKeyDevicesOut.text)

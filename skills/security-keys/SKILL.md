@@ -32,11 +32,18 @@ Two different mechanisms, both fatal to an authentication in flight:
 
 Either way the dialog shows no key icon and drops to the password field.
 
-**Worse: concurrent access wedges the applet outright.** Reproduced 2026-09-20 — one `ykman` loop
-and one `fido2-assert` loop together wedged the key in **ten seconds**, and it took thirty to clear
-itself. Sequential access is harmless (400 probes and 200 assertions did nothing); *overlap* is the
-problem, and it is possible only because **python-fido2 takes no lock**, so `ykman` interleaves
-CTAPHID conversations with a libfido2 caller that thinks its `flock` is protecting it.
+**Worse: concurrent access wedges the applet outright.** Reproduced 2026-09-20 — `ykman` against
+`fido2-assert` wedged the key in **ten seconds**; the polkit dialog's own `fido2-token -L` against
+an assertion did it in **five**. It clears itself in about thirty. Sequential access is harmless
+(400 probes and 200 assertions did nothing): **overlap is the problem, not volume**, so any test
+for it must run callers concurrently.
+
+Which caller is dangerous is decided by the `flock`, not the library: `ykman` (python-fido2) and
+`fido2-token -L` both take none, while `fido2-token -I`, `fido2-assert` and `pam_u2f` do. Lockless
+callers interleave CTAPHID conversations with one that believes it is protected.
+
+**The dialog was doing this to itself on every authentication** until 2026-09-20 and now counts
+devices from sysfs instead — see `yubikey/plans/device-contention.md`.
 
 This happened on 2026-09-20: `ykman list --serials` ran in the same shell command as a `pkexec`,
 and the journal shows the polkit helper starting in the *same second* that `ykman` woke `pcscd` —
