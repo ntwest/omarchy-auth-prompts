@@ -1,9 +1,9 @@
 # Device contention: detect it, name it, avoid it
 
-Status: **P0 fixed, P1 and P3 done, P2 and P4 open (2026-09-20).** The dialog was wedging the key
-itself and no longer does; opener classification and a root contention watcher are installed. What
-remains is the dialog wording (P2) and the bounded gate (P4), the latter after a week of watcher
-data. The reproduction and the measurements are in
+Status: **P0–P4 done, P5 drafted (2026-09-20).** The dialog was wedging the key itself and no
+longer does; openers are classified by lock, the dialog says which kind of contention it is, a root
+watcher logs overlaps, and a bounded `pam_exec` waiter holds `pam_u2f` back while a lockless opener
+is present. The upstream report is written and unsent. The reproduction and the measurements are in
 [key-only-failures.md](key-only-failures.md#reproduced-2026-09-20-concurrent-access-in-ten-seconds);
 this plan is what to do about it.
 
@@ -94,9 +94,19 @@ The library is not the discriminator and must not be used as one: `fido2-token -
 lockless, `fido2-token -I`, `fido2-assert` and `pam_u2f` are not, and two of those are the same
 binary.
 
-### P2 — Say which kind it is
+### P2 — DONE: say which kind it is
 
-With P1, the dialog can distinguish:
+`securityKeyRiskyOpener()` picks the first opener with `locked: false`, and
+`securityKeyRiskyText()` words it. It outranks the plain holder branch in both
+`securityKeyStatusText()` (the line under the key) and `securityKeyPasswordNote()` (the line under
+the password field), because the advice differs. Verified live with a lockless opener present:
+
+> *"brave is using your key — this can leave it unresponsive for about 30 s"*
+
+**Names the consequence, not the program.** "Unsafe process" was rejected: the user may have
+started that program deliberately, and the dialog is not in a position to pass that verdict.
+
+With P1, the dialog distinguishes:
 
 | Situation | Wording |
 |---|---|
@@ -152,7 +162,7 @@ remove). Read: `journalctl -u fido-contention-watch -f`. The unit is locked down
 =strict`, empty `CapabilityBoundingSet`, no write paths — except that `ProtectProc` and
 `PrivateUsers` are deliberately **not** set, since full `/proc` visibility is the entire point.
 
-### P4 — Prevention: hold the key check back until the device is free
+### P4 — DONE: a bounded wait in front of pam_u2f
 
 The obvious design, and the one to want: notice the device is busy, **don't let `pam_u2f` touch
 it**, fall through to the password. The fall-through half already works — `pam_u2f` is
@@ -188,8 +198,31 @@ then proceed regardless. A hold with no timeout turns a self-clearing thirty-sec
 delay, which makes this much safer than it first looked — that bound is what answers the earlier
 objection to building it.
 
-**Still gather P3 data first**, to learn how often unlocked openers actually appear around real
-authentications. A gate that fires constantly is a gate nobody will keep.
+#### Built 2026-09-20: `fido-wait-free`, via `auth optional pam_exec.so`
+
+```
+auth      optional   pam_exec.so quiet /usr/local/bin/fido-wait-free
+auth      sufficient pam_u2f.so cue debug authfile=/etc/fido2/fido2
+auth      required   pam_unix.so
+```
+
+Three properties, all measured rather than asserted:
+
+| Property | Evidence |
+|---|---|
+| **Fails open** | Binary deliberately removed, then authenticated: **authorised**. `optional` ignores the result, and the script exits 0 on every path including a `SIGALRM` backstop |
+| **Bounded** | Sustained opener → returns at **2.08 s** and proceeds anyway. A wedge self-clears in ~30 s, so blocking longer than the problem lasts would be worse than the problem |
+| **Cheap** | Fast path **49 ms**, which is the common case and imperceptible against a touch |
+| **Never opens the key** | 20 runs produced **0** inotify `OPEN` events. Opening the device to check whether the device is busy would cause the collision it prevents |
+
+It also returns early — 0.73 s — when the opener clears mid-wait.
+
+**What it cannot do.** A lockless open lasting microseconds is invisible to a `/proc` scan, so this
+catches a *sustained* holder (a browser with its security-key window up) and not a brief one. That
+is the right trade: the brief ones came from the dialog itself and were fixed at source in P0.
+
+`/etc/pam.d/sudo` is untouched, so a terminal `sudo` remains the way back. The installer refuses to
+write unless the resulting file has exactly one more line than the original.
 
 #### Correction to an earlier claim in this repo
 
@@ -205,13 +238,17 @@ takes no lock. That is the same mechanism from the other side, and it is worth s
 because "our probe is safe because it runs first" is a belief that would break silently the moment
 the probe were replaced with a python-fido2 one.
 
-### P5 — Upstream
+### P5 — Upstream: drafted, not sent
 
-python-fido2 taking no `flock` where libfido2 takes one is arguably a bug, not a design choice:
-the two libraries ship from the same vendor and are routinely used against the same device, and the
-asymmetry silently corrupts the applet state. Worth a report to Yubico with the reproduction —
-ten seconds, two loops, a self-clearing wedge. This is the highest-leverage item here, because it
-fixes the problem for everyone rather than teaching one machine to avoid it.
+Full report in [upstream-lock-asymmetry.md](upstream-lock-asymmetry.md), with both reproductions,
+the source references on each side, and a checklist to work through before sending.
+
+The asymmetry turns out to exist **within libfido2 as well**, not only between the two libraries:
+`fido2-token -L` opens the device without taking the lock that `fido2-token -I` takes. So the
+report asks for two fixes, not one.
+
+Still local: everything above is a compensating control for a defect in the libraries. This is the
+only item that helps anyone else.
 
 Related and already noted in [pam-u2f.md](pam-u2f.md): a `--device` option for `pamu2fcfg`.
 

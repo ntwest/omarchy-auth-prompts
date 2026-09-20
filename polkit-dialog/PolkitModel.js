@@ -157,9 +157,30 @@ function securityKeyOtherHolder(status) {
   return ""
 }
 
+// A process with the device open and NO flock: ykman, a browser, fido2-token -L. This is the
+// dangerous class -- it interleaves CTAPHID conversations with a caller that believes its lock
+// protects it, and five seconds of that wedges the key's FIDO applet for about 30 s. A lock
+// holder, by contrast, only makes the authentication slow. See yubikey/plans/device-contention.md.
+function securityKeyRiskyOpener(status) {
+  var list = (status && status.openers) || []
+  for (var i = 0; i < list.length; i++) {
+    var entry = list[i]
+    if (!entry || entry.locked) continue
+    if (!entry.comm || entry.comm === POLKIT_HELPER_COMM) continue
+    return String(entry.comm)
+  }
+  return ""
+}
+
+// Names the consequence, not the program. The user may have started it on purpose, and "unsafe
+// process" reads as an accusation the dialog is not in a position to make.
+function securityKeyRiskyText(comm) {
+  if (!comm) return ""
+  return comm + " is using your key \u2014 this can leave it unresponsive for about 30 s"
+}
+
 // Who else is using the key: a lock holder that is not polkit (ssh, fido2 tools), otherwise a
 // same-user process with the device open (Brave keeps it open while its security-key window shows).
-// fido2-token is the dialog's own device count.
 function securityKeyInUseBy(status) {
   var holder = securityKeyOtherHolder(status)
   if (holder) return holder
@@ -174,7 +195,9 @@ function securityKeyInUseBy(status) {
 // The line under the password field when PAM moved on from a plugged-in key without asking for a
 // touch, and another program has the key: explains the drop, never suggests a touch.
 function securityKeyPasswordNote(state) {
-  if (!state.passwordPrompt || state.cueSeen || !state.inUseBy) return ""
+  if (!state.passwordPrompt || state.cueSeen) return ""
+  if (state.riskyOpener) return securityKeyRiskyText(state.riskyOpener)
+  if (!state.inUseBy) return ""
   return "Security key in use by " + state.inUseBy
 }
 
@@ -184,7 +207,8 @@ function securityKeyStatusText(state) {
   if (state.keyMode) return state.hint || ""
   if (!state.pending) return ""
   // Checked first: never suggest a touch while another program could receive it.
-  if (state.otherHolder) return "Key in use by " + state.otherHolder
+  if (state.riskyOpener) return securityKeyRiskyText(state.riskyOpener)
+  if (state.otherHolder) return "Key in use by " + state.otherHolder + " \u2014 waiting"
   if (state.orphaned) return "Key busy: touch it to clear"
   if (!state.revealed) return ""
   return state.deviceCount > 0 ? "Waiting for security key" : "Waiting for authentication"
@@ -252,6 +276,8 @@ if (typeof module !== "undefined") {
     blockedWhileLockedText: blockedWhileLockedText,
     securityKeyOrphanNotify: securityKeyOrphanNotify,
     securityKeyOrphanAfterCancel: securityKeyOrphanAfterCancel,
+    securityKeyRiskyOpener: securityKeyRiskyOpener,
+    securityKeyRiskyText: securityKeyRiskyText,
     securityKeyStatusText: securityKeyStatusText,
     authorizationLabel: authorizationLabel
   }

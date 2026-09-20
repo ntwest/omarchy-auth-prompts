@@ -98,6 +98,8 @@ Item {
   property string securityKeyOtherHolder: ""
   // Another program using the key (lock holder, or a process with the device open such as Brave).
   property string securityKeyInUseBy: ""
+  // A lockless opener: the kind that can wedge the applet, not merely delay the authentication.
+  property string securityKeyRiskyOpener: ""
   readonly property bool cardShown: !securityKeyPending || pendingRevealed || securityKeyOrphanSeen || securityKeyOtherHolder !== ""
   // The dimmed key while a plugged-in key is not confirmed yet: held by something else, or slow.
   readonly property bool securityKeyWaitingGlyph: securityKeyPending && securityKeyDeviceCount > 0 && (securityKeyOrphanSeen || securityKeyOtherHolder !== "" || pendingRevealed)
@@ -115,6 +117,7 @@ Item {
     hint: securityKeyHint,
     pending: securityKeyPending,
     orphaned: securityKeyOrphanSeen,
+    riskyOpener: securityKeyRiskyOpener,
     otherHolder: securityKeyOtherHolder,
     revealed: pendingRevealed,
     deviceCount: securityKeyDeviceCount
@@ -123,6 +126,7 @@ Item {
   // Under the password field: why PAM skipped a plugged-in key without asking for a touch.
   readonly property string passwordNote: PolkitModel.securityKeyPasswordNote({
     passwordPrompt: responseRequired && !pinRequested && securityKeyConfigured,
+    riskyOpener: securityKeyRiskyOpener,
     cueSeen: securityKeyCueSeen,
     inUseBy: securityKeyInUseBy
   })
@@ -178,6 +182,7 @@ Item {
     securityKeyOrphanSeen = false
     securityKeyOtherHolder = ""
     securityKeyInUseBy = ""
+    securityKeyRiskyOpener = ""
     passwordInput.text = ""
   }
 
@@ -507,6 +512,7 @@ Item {
       if (!root.dialogVisible || root.securityKeyCueSeen) return
       var status = PolkitModel.securityKeyStatusFromJson(securityKeyStatusOut.text)
       root.securityKeyInUseBy = PolkitModel.securityKeyInUseBy(status)
+      root.securityKeyRiskyOpener = PolkitModel.securityKeyRiskyOpener(status)
       if (!root.securityKeyPending) return
       root.securityKeyOrphanSeen = PolkitModel.securityKeyOrphaned(status, Date.now() - root.requestStartedMs, 300)
       root.securityKeyOtherHolder = PolkitModel.securityKeyOtherHolder(status)
