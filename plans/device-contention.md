@@ -39,8 +39,9 @@ So the dialog can already say *someone else has your key*. Four gaps remain.
 2. **Sampling.** The status script runs on a 1 s timer while the dialog is pending. Ten seconds of
    overlap is needed to wedge the key, so sustained contention is caught; a single brief `ykman`
    run between samples is not.
-3. **Reactive, not preventive.** The dialog explains the drop after `pam_u2f` has already collided.
-   Nothing holds `pam_u2f` back while the device is busy.
+3. **Reactive, not preventive — and structurally so.** The dialog explains the drop after
+   `pam_u2f` has already collided, and *cannot* do otherwise: it is notified that the request
+   started, it does not start it. See P4.
 4. **The dialog cannot see its own contribution.** `fido2-token` is filtered out of `inUseBy` as
    "the dialog's own device count", which is right for display and means the dialog cannot notice
    if its own probe ever overlaps `pam_u2f`. (Measured harmless: `-L` is a descriptor scan and
@@ -63,7 +64,7 @@ With P1, the dialog can distinguish:
 | Situation | Wording |
 |---|---|
 | libfido2 holder (`ssh`, `fido2-*`, `systemd-cryptenroll`) | "Key in use by `ssh` — waiting" — it will serialise |
-| **no-lock opener** (`ykman`, `brave`) | **"`brave` is using your key unsafely — this can leave it unresponsive for about 30 s"** |
+| **no-lock opener** (`ykman`, `brave`) | **"`brave` is using your key — this can leave it unresponsive for about 30 s"** |
 | Orphan polkit helper | existing "Key busy: touch it to clear" |
 
 Only the wording and one branch change; the plumbing is P1. Worth doing together.
@@ -87,14 +88,58 @@ useful — at the cost of another privileged service on a machine that already h
 Recommendation: **root, logging only**, with the same tidy-up discipline as
 `install-pam-u2f-logging.sh`, and reviewed after a week of data.
 
-### P4 — Prevention (do not build yet)
+### P4 — Prevention: hold the key check back until the device is free
 
-The dialog could hold `pam_u2f` back while an unlocked opener is present, or warn and let the user
-proceed. This is real behaviour change in the authentication path, and the failure mode of a wrong
-detection is *cannot authenticate at all*, which is worse than the thing it prevents — the wedge
-is self-clearing in thirty seconds. **Do not build this until P3 has produced a week of data**
-showing how often unlocked openers actually appear, and whether they cluster around real
-authentications or are background noise.
+The obvious design, and the one to want: notice the device is busy, **don't let `pam_u2f` touch
+it**, fall through to the password. The fall-through half already works — `pam_u2f` is
+`sufficient`, so any failure lands on `pam_unix` and the password field, automatically. The
+missing half is holding it back.
+
+**The dialog cannot do this.** Checked 2026-09-20 in `PolkitAgent.qml`:
+
+```qml
+PolkitAgent {
+  onAuthenticationRequestStarted: root.beginFlow()
+}
+```
+
+`beginFlow()` is a **notification, not a gate**. Quickshell's `PolkitAgent` owns the PAM
+conversation and starts it; by the time the dialog's code runs, `polkit-agent-helper` is already
+executing the stack and `pam_u2f` is already opening the key. There is no `beginFlow` return value
+that defers anything, and no API on the flow to say "not yet". Anything the dialog does about
+contention is therefore **reporting, not prevention** — it is downstream of the collision it would
+be trying to avoid.
+
+So the gate has to live somewhere that runs *before* `pam_u2f`, which leaves three options:
+
+| Where | How | Cost |
+|---|---|---|
+| **PAM stack** | a module before `pam_u2f` that waits for the hidraw node to be free — `pam_exec` calling a small waiter, or `pam_u2f` gaining the option upstream | A script in the auth path of every polkit request. Must be bounded and must fail open |
+| **Upstream Quickshell** | an API to defer `setupSession()` until the agent says go | Correct place architecturally; depends on upstream accepting it. Related: the retry-gating request in [key-only-failures.md](key-only-failures.md) needs the same hook |
+| **Upstream pam-u2f** | `pam_u2f` itself waits for the lock rather than racing | Best for everyone; slowest path |
+
+**Whichever it is, the wait must be bounded and must fail open.** Hold for a couple of seconds,
+then proceed regardless. A hold with no timeout turns a self-clearing thirty-second wedge into
+"cannot authenticate at all", which is strictly worse. With a bound the worst case is a short
+delay, which makes this much safer than it first looked — that bound is what answers the earlier
+objection to building it.
+
+**Still gather P3 data first**, to learn how often unlocked openers actually appear around real
+authentications. A gate that fires constantly is a gate nobody will keep.
+
+#### Correction to an earlier claim in this repo
+
+This file and `key-only-failures.md` previously said the dialog's own `fido2-token -L` "runs
+before `pam_u2f` reaches the key, not concurrently". **That is wrong.** `beginFlow()` — which
+calls `refreshSecurityKeyDevices()` — is triggered by `onAuthenticationRequestStarted`, i.e. after
+the PAM conversation has begun. The dialog's probe therefore runs *concurrently* with `pam_u2f`'s
+device access on every single request.
+
+It is still harmless, but for a different reason than stated: **both are libfido2**, so they
+serialise on the exclusive `flock` instead of interleaving. The danger is only ever a caller that
+takes no lock. That is the same mechanism from the other side, and it is worth stating precisely,
+because "our probe is safe because it runs first" is a belief that would break silently the moment
+the probe were replaced with a python-fido2 one.
 
 ### P5 — Upstream
 
@@ -112,6 +157,8 @@ Related and already noted in [pam-u2f.md](pam-u2f.md): a `--device` option for `
 - [ ] Wording for P2: name the consequence, or name the process as unsafe?
 - [ ] Is P5 worth the time to write up properly for upstream? The reproduction is already in hand.
 - [ ] Does any of this block M1's root-owned patch, or ride along with it?
+- [ ] P4's gate: PAM-level waiter (works now, script in the auth path), or hold out for an upstream
+      hook in Quickshell (cleaner, and the retry-gating work needs the same one)?
 
 ## What not to do
 

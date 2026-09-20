@@ -370,11 +370,18 @@ less", which was the obvious remedy and would have been wasted work.
 proposed here — that fewer dialogs means less CTAPHID churn — did not survive the test above.
 Batching stands on its original ground: every dialog is a touch the user has to get up for.
 
-**Note the dialog is itself a libfido2 caller.** `fido2-token -L` per request is the class of tool
-the `security-keys` skill tells everyone else to keep away from an authentication. It is not a
-contradiction — it runs before `pam_u2f` reaches the key, not concurrently — and the test above
-shows it is harmless: 200 iterations changed nothing, because `-L` scans hidraw descriptors
-without opening a CTAPHID channel. No change needed.
+**Note the dialog is itself a libfido2 caller.** `fido2-token -L` runs on every request, which is
+the class of tool the `security-keys` skill tells everyone else to keep away from an
+authentication.
+
+**Corrected 2026-09-20:** an earlier draft said this was fine because the probe "runs before
+`pam_u2f` reaches the key". It does not. `beginFlow()` is triggered by
+`onAuthenticationRequestStarted`, so it fires *after* the PAM conversation has begun — the probe
+and `pam_u2f` overlap on every request. It is harmless for a different reason: **both are
+libfido2**, so they serialise on the exclusive `flock` rather than interleaving, and `-L` is a
+descriptor scan that opens no CTAPHID channel anyway (200 iterations changed nothing). No change
+needed — but the reason matters, because "it runs first" would break silently if the probe were
+ever replaced with a python-fido2 one.
 
 ### What the dialog could do about it, and does not
 
