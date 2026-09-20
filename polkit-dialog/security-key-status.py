@@ -22,7 +22,9 @@ Prints one JSON line:
 
   {"holders": [{"pid": 1, "comm": "polkit-agent-he", "hidraw": "/dev/hidraw1", "ageMs": 31250}],
    "waiters": [{"pid": 2, "comm": "polkit-agent-he", "hidraw": "/dev/hidraw1", "ageMs": 480}],
-   "openers": [{"pid": 3, "comm": "brave", "hidraw": "/dev/hidraw1"}]}
+   "openers": [{"pid": 3, "comm": "brave", "hidraw": "/dev/hidraw1", "locked": false}]}
+
+`"locked": false` is the dangerous class: device open, no flock. See openers() for why.
 
 comm is the process name as the kernel keeps it (15 characters; polkit-agent-helper-1 is
 "polkit-agent-he").
@@ -81,8 +83,16 @@ def hidraw_nodes():
     return nodes
 
 
-def openers(paths, exclude):
-    """Same-user processes with a FIDO hidraw node open; other users' fd links are unreadable."""
+def openers(paths, exclude, locking=frozenset()):
+    """Same-user processes with a FIDO hidraw node open; other users' fd links are unreadable.
+
+    `locked` says whether that pid also holds or waits on the node's flock. It is the distinction
+    that matters: libfido2 takes an exclusive flock, so two locking callers serialise safely and
+    the authentication is merely slow. A caller with the device open and NO lock -- ykman
+    (python-fido2), `fido2-token -L`, a browser -- interleaves CTAPHID conversations with one that
+    believes it is protected, and that wedges the key's FIDO applet for about 30 s. Five seconds of
+    overlap was enough to reproduce it on 2026-09-20.
+    """
     found = []
     wanted = set(paths)
     for fd_dir in glob.glob("/proc/[0-9]*/fd"):
@@ -94,7 +104,8 @@ def openers(paths, exclude):
         except OSError:
             continue
         for path in sorted(links & wanted):
-            found.append({"pid": pid, "comm": process_name(pid), "hidraw": path})
+            found.append({"pid": pid, "comm": process_name(pid), "hidraw": path,
+                          "locked": pid in locking})
     return found
 
 
@@ -172,7 +183,7 @@ def main():
         entry = {"pid": pid, "comm": process_name(pid), "hidraw": path, "ageMs": process_age_ms(pid, now_ms, ticks)}
         result["waiters" if waiting else "holders"].append(entry)
     locking = {entry["pid"] for entry in result["holders"] + result["waiters"]}
-    result["openers"] = openers(nodes.values(), locking | {os.getpid()})
+    result["openers"] = openers(nodes.values(), {os.getpid()}, locking)
     print(json.dumps(result))
     return 0
 

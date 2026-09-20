@@ -1,7 +1,9 @@
 # Device contention: detect it, name it, avoid it
 
-Status: **mechanism reproduced 2026-09-20; detection partly built; classification, event-driven
-watching and prevention not built.** The reproduction and the measurements are in
+Status: **P0 fixed, P1 and P3 done, P2 and P4 open (2026-09-20).** The dialog was wedging the key
+itself and no longer does; opener classification and a root contention watcher are installed. What
+remains is the dialog wording (P2) and the bounded gate (P4), the latter after a week of watcher
+data. The reproduction and the measurements are in
 [key-only-failures.md](key-only-failures.md#reproduced-2026-09-20-concurrent-access-in-ten-seconds);
 this plan is what to do about it.
 
@@ -82,13 +84,15 @@ so a rolled-back dialog still works.
 Verified after the change: authentication succeeds, the key icon still appears, the device count is
 correct, and `fido2-token` is not invoked at all.
 
-### P1 — Classify: does this opener hold the lock?
+### P1 — DONE: classify by lock, not by library
 
-`security-key-status.py` already reads `/proc/locks` for holders and `/proc/<pid>/fd` for openers.
-Add a `locked` boolean to each opener entry: true if that pid also appears in `/proc/locks` for the
-node. An opener **without** a lock is the dangerous class.
+`security-key-status.py` openers now carry `"locked": true|false` — true if that pid also holds or
+waits on the node's `flock`. False is the dangerous class. Verified live: a `fido2-token -I` loop
+reports as a **holder**, and the field is what P2's wording will branch on.
 
-Small, read-only, no new dependency, and it is the input everything below needs.
+The library is not the discriminator and must not be used as one: `fido2-token -L` and `ykman` are
+lockless, `fido2-token -I`, `fido2-assert` and `pam_u2f` are not, and two of those are the same
+binary.
 
 ### P2 — Say which kind it is
 
@@ -120,6 +124,33 @@ useful — at the cost of another privileged service on a machine that already h
 
 Recommendation: **root, logging only**, with the same tidy-up discipline as
 `install-pam-u2f-logging.sh`, and reviewed after a week of data.
+
+#### DONE 2026-09-20 — `fido-contention-watch.py`, installed as a root service
+
+**Detection is event-counted, not sampled**, and that is the whole design. A `fido2-token -L` open
+lasts microseconds: 40 consecutive `/proc` scans during a tight `-L` loop saw *nothing*. So the
+depth of concurrent opens is tracked from inotify `OPEN`/`CLOSE`, which cannot be missed, and the
+`/proc` scan is used only to put names to them — best-effort, reporting "processes already gone"
+rather than dropping the event, because the overlap happened either way.
+
+Verified:
+
+- **Catches what polling cannot.** One long-lived opener plus 20 brief probes → **20 overlaps, all
+  flagged `DANGEROUS`**, with the long-lived one named and the microsecond ones correctly reported
+  as gone.
+- **Root attribution works.** During a real authentication it named `polkit-agent-he[…]` — i.e.
+  `pam_u2f` itself. That is the capability root buys, and the reason a user-level watcher would
+  have been half-blind: an overlap *with pam_u2f* is the failure condition.
+- **Zero overlaps during a normal authentication** now that the dialog no longer opens the key —
+  the P0 fix confirmed from the other side.
+
+Survives unplugging: the node vanishes, `inotifywait` exits, and the outer loop rediscovers,
+because a replug can hand out a different hidraw number.
+
+Install: `pkexec bash yubikey/polkit-dialog/install-fido-contention-watch.sh` (`--uninstall` to
+remove). Read: `journalctl -u fido-contention-watch -f`. The unit is locked down — `ProtectSystem
+=strict`, empty `CapabilityBoundingSet`, no write paths — except that `ProtectProc` and
+`PrivateUsers` are deliberately **not** set, since full `/proc` visibility is the entire point.
 
 ### P4 — Prevention: hold the key check back until the device is free
 

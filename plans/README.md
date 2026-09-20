@@ -44,7 +44,7 @@ snapshot or a live USB.
 | M3 | Ship it: plugin for others, Omarchy PRs, pam-u2f `--device` | [key-manager.md](key-manager.md), [pam-u2f.md](pam-u2f.md) | stub |
 | M4 | Disk unlock (LUKS) with the same keys | [luks.md](luks.md) | stub; blocked on Omarchy's initramfs |
 | Security | Touch at the lock screen approves hidden requests; SSH requests and the tower's keys | [security-locked-and-remote.md](security-locked-and-remote.md), [remote-ssh-auth.md](remote-ssh-auth.md) | mitigated in the dialog; upstream and Omarchy report drafted, not sent; SSH options researched, on hold |
-| Contention | Two programs on the key at once wedges its FIDO applet for ~30 s | [device-contention.md](device-contention.md) | **mechanism reproduced 2026-09-20**; the dialog already names a holder, but cannot tell safe contention from dangerous; classification, event-driven watching and an upstream report are open |
+| Contention | Two programs on the key at once wedges its FIDO applet for ~30 s | [device-contention.md](device-contention.md) | **The dialog was the cause and is fixed** (2026-09-20). Opener classification and a root contention watcher are installed; dialog wording and a bounded gate before `pam_u2f` remain, plus an upstream report |
 
 ## Where each piece belongs
 

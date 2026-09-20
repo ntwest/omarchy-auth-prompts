@@ -211,7 +211,13 @@ pair went undiagnosed. To remove it anyway:
 `pkexec bash yubikey/polkit-dialog/install-pam-u2f-logging.sh --uninstall`.
 
 Also useful, and read-only: `~/.config/omarchy/plugins/ntw.polkit/security-key-status.py` prints
-which processes hold, wait for, or have open a FIDO device right now.
+which processes hold, wait for, or have open a FIDO device right now — openers carry
+`"locked": false` when they are the dangerous lockless kind. `--count` counts keys from sysfs
+without opening one.
+
+**`fido-contention-watch` runs as a root service** and logs every time two things hold the key at
+once: `journalctl -u fido-contention-watch -f`. Sampling cannot catch this (a `fido2-token -L`
+open lasts microseconds), so it counts inotify events and only names processes best-effort.
 
 ## Editing PAM safely
 
