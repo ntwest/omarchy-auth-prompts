@@ -265,6 +265,49 @@ was stable while the applet stopped serving credentials.
 produces exactly that symptom, and the user replugged at 10:03:08, which would have cleared it.
 Not proven — there was no logging then, which is the argument for leaving it on.
 
+### Leading hypothesis: CTAPHID channel exhaustion
+
+**Unconfirmed, and cheap to test now.** Every CTAPHID conversation allocates a channel ID on the
+key, and abandoned channels expire on a firmware timeout rather than being released. Each polkit
+request costs:
+
+- one `fido2-token -L` from the dialog itself (`PolkitAgent.qml`, `securityKeyDevicesProc`, run
+  once per request), and
+- `pam_u2f` opening the key **once per registered credential** — two here, and on a failure it
+  tries both before giving up.
+
+Churn that faster than the expiry and new allocations start failing, which presents as
+`CTAP channel busy` → `CTAP2: Not supported` → recovery minutes later, untouched. That matches
+every observation: no USB errors, the device stays enumerated, it clears on its own, and it
+recurs.
+
+It also fits the day it was noticed. **About twenty authentications went through that key on
+2026-09-20** — a burn-in, several commits, the FIDO diagnosis itself and repeated install attempts
+— far above a normal day, and it wedged twice. The user reports having seen the same self-clearing
+wedge before.
+
+**How to test it, with what is already installed.** `debug` is on and `pam-u2f-trace.py` groups
+attempts, so the next wedge can be correlated against the count and spacing of the attempts before
+it:
+
+```bash
+pam-u2f-trace.py --since "-6 h" --all | grep -c KEY_OK   # attempts before the wedge
+```
+
+A wedge after a dense burst supports the hypothesis; one after an idle period refutes it.
+
+**Consequence for the pkexec batching rule.** Batching root work into one dialog per phase was
+adopted for the user's sake — every dialog is a touch. If this hypothesis holds it has a second
+justification: fewer dialogs is less CTAPHID churn, and therefore less chance of wedging the key.
+That makes batching a reliability measure, not just a courtesy.
+
+**Note the dialog is itself a libfido2 caller.** `fido2-token -L` per request is exactly the class
+of tool the `security-keys` skill tells everyone else to keep away from an authentication. It is
+not a contradiction — the dialog runs it before `pam_u2f` reaches the key, not concurrently — but
+if channel exhaustion is real, replacing it with a device count that does not open the key (the
+hidraw FIDO usage-page scan `security-key-status.py` already does) would remove one allocation per
+request for free.
+
 ### What the dialog could do about it, and does not
 
 The orphan machinery does not fire, correctly: nothing holds the key, so the status script reports
