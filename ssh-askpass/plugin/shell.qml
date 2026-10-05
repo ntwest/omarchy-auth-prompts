@@ -81,7 +81,7 @@ Item {
   readonly property bool pinNoteShown: pinInfo.level !== "none"
   // Only a host-key question may be shown in clear; every other answer (PIN, server password,
   // key passphrase) is masked, since the payload carries no echo flag.
-  readonly property bool clearText: mode === "text" && prompt.indexOf("(yes/no") !== -1
+  readonly property bool clearText: mode === "text" && !serverPrompt && prompt.indexOf("(yes/no") !== -1
   // Same glyph and hint as the polkit dialog: [polkit] security-key-icon / -hint in shell.toml.
   readonly property string securityKeyGlyph: glyphFromSetting(Color.shellValues["polkit.security-key-icon"], "U+F43D")
   // Always shown (unlike polkit's optional hint): say what the touch is for.
