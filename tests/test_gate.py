@@ -113,10 +113,15 @@ def test_find_ssh_accepts_nested_shells(fake: FakeSystem) -> None:
 def test_stop_ssh_checks_the_start_time(fake: FakeSystem, monkeypatch: pytest.MonkeyPatch) -> None:
     fake.process(902, "ssh", ppid=1, start_ticks=778)   # the pid was reused: another process
     killed: list[tuple[int, int]] = []
-    monkeypatch.setattr(os, "kill", lambda pid, sig: killed.append((pid, sig)))
-    gate._stop_ssh(902, 777)
+
+    def kill(pid: int, sig: int) -> None:
+        killed.append((pid, sig))
+
+    monkeypatch.setattr(os, "kill", kill)
+    stop = getattr(gate, "_stop_ssh")  # noqa: B009
+    stop(902, 777)
     assert killed == []
-    gate._stop_ssh(902, 778)
+    stop(902, 778)
     assert [pid for pid, _ in killed] == [902]
 
 
