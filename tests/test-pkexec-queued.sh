@@ -118,4 +118,15 @@ check "runtime dir mode" "$(stat -c %a "$OMARCHY_AUTH_PROMPTS_RUNTIME")" 700
 check "lock in the runtime dir" "$(test -e "$OMARCHY_AUTH_PROMPTS_RUNTIME/pkexec.lock" && echo yes)" yes
 check "queue in the runtime dir" "$(test -d "$OMARCHY_AUTH_PROMPTS_RUNTIME/turns" && echo yes)" yes
 
+# 12. auth-turn mark fails: the entry is released (it would block every prompt while the command
+#     runs), and pkexec still runs.
+: > "$tmp/log"
+mkdir "$tmp/nomark"; cp "$tool" "$tmp/nomark/pkexec-queued"
+printf '#!/bin/sh\necho "$*" >> %s\ncase $1 in register) echo 5 ;; mark) exit 1 ;; esac\nexit 0\n' "$tmp/nomark/calls" > "$tmp/nomark/auth-turn"
+chmod +x "$tmp/nomark/auth-turn"
+"$tmp/nomark/pkexec-queued" unmarked 2>/dev/null; rc=$?
+check "mark failure still runs pkexec" "$rc" 0
+grep -q "^start unmarked" "$tmp/log"; check "pkexec ran after the mark failure" "$?" 0
+grep -qx "release 5" "$tmp/nomark/calls"; check "mark failure releases the entry" "$?" 0
+
 echo; [[ $fails == 0 ]] && echo "all passed" || { echo "$fails failed"; exit 1; }

@@ -62,6 +62,10 @@ if ! flock -n 9; then
   fi
 fi
 # Locked: the entry now lives while pkexec.lock is held; fd 9 is inherited by pkexec and closed by
-# its close-on-exec sweep when the command starts.
-[[ -n $seq ]] && "$at" mark "$seq" --state locked 2>/dev/null
+# its close-on-exec sweep when the command starts. If the mark fails, the entry (keyed to $$, which
+# becomes the command) would block every prompt while the command runs: release it, the lock alone
+# serialises.
+if [[ -n $seq ]]; then
+  "$at" mark "$seq" --state locked 2>/dev/null || "$at" release "$seq" 2>/dev/null
+fi
 exec "$pkexec_bin" "$@"
