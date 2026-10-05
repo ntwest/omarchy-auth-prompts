@@ -266,6 +266,13 @@ def launcher_text(lay: Layout, program: str) -> str:
             f"exec '{lay.releases}/'\"$v\"'/{program}' \"$@\"\n")
 
 
+def _is_our_launcher(path: Path) -> bool:
+    try:
+        return path.is_file() and not path.is_symlink() and f"# {NAME} launcher, written by install.py" in path.read_text()[:300]
+    except (OSError, ValueError):
+        return False
+
+
 class Installer:
     def __init__(self, lay: Layout, m: Manifest, out: Callable[[str], None]) -> None:
         self.lay: Layout = lay
@@ -294,6 +301,8 @@ class Installer:
         key = str(target)
         if not exists(target):
             return
+        if key not in self.m["files"] and _is_our_launcher(target):
+            return      # written by an earlier run that stopped before its manifest was saved
         if key in self.m["files"]:
             if target.is_file() and not target.is_symlink() and sha256(target) == self.m["files"][key]:
                 return
@@ -306,12 +315,69 @@ class Installer:
         saved.parent.mkdir(parents=True, exist_ok=True)
         target.rename(saved)
         self.m["backups"].setdefault(key, str(saved))
+        save_manifest(self.lay, self.m)         # journal: the backup is recorded before anything else is written
         self.out(f"  backed up {target} -> {saved}")
 
     def write_file(self, target: Path, data: bytes, mode: int) -> None:
         self.take(target)
         write_atomic(target, data, mode)
         self.m["files"][str(target)] = hashlib.sha256(data).hexdigest()
+        save_manifest(self.lay, self.m)
+
+    def keep_unmanaged(self, target: Path) -> None:
+        """Copy what a plugin dir holds beyond what was installed (hand edits, added files) to the backups."""
+        for path in sorted(target.rglob("*")):
+            if path.is_dir() and not path.is_symlink():
+                continue
+            key = str(path)
+            if key in self.m["files"] and path.is_file() and not path.is_symlink() \
+                    and sha256(path) == self.m["files"][key]:
+                continue
+            if "__pycache__" in path.parts:
+                continue
+            saved = self._backup_path(path, "drift")
+            saved.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(path, saved, follow_symlinks=False)
+            what = "changed by hand" if key in self.m["files"] else "not part of the plugin"
+            self.out(f"  {path} was {what}; kept a copy as {saved}")
+
+    def retire(self, spec: ReleaseSpec) -> None:
+        """Remove what an earlier release installed and this one does not, and put back what it replaced."""
+        lay = self.lay
+        wanted = {str(lay.bin / n) for n in spec.launchers}
+        wanted |= {str(lay.home / t) for t in spec.home_templates}
+        wanted.add(str(lay.home / ENV_FILE))
+        wanted_dirs = {str(lay.plugins / p) for p in spec.plugins}
+        for d in [d for d in self.m["dirs"] if d not in wanted_dirs]:
+            path = Path(d)
+            if path.is_dir() and not path.is_symlink():
+                self.keep_unmanaged(path)
+                shutil.rmtree(path)
+            for f in [f for f in self.m["files"] if Path(f).parent == path]:
+                del self.m["files"][f]
+            self.m["dirs"].remove(d)
+            self._restore(d)
+        for f in [f for f in self.m["files"] if f not in wanted and str(Path(f).parent) not in wanted_dirs]:
+            path = Path(f)
+            if exists(path):
+                if path.is_file() and not path.is_symlink() and sha256(path) == self.m["files"][f]:
+                    path.unlink()
+                else:
+                    self.out(f"  kept {f}: changed since it was installed")
+            del self.m["files"][f]
+            self._restore(f)
+        save_manifest(self.lay, self.m)
+
+    def _restore(self, key: str) -> None:
+        saved = self.m["backups"].get(key)
+        if saved is None:
+            return
+        target, src = Path(key), Path(saved)
+        if exists(src) and not exists(target):
+            target.parent.mkdir(parents=True, exist_ok=True)
+            src.rename(target)
+            self.out(f"  restored {key}")
+            del self.m["backups"][key]
 
     def install_plugin(self, plugin: str, release: Path, spec: ReleaseSpec) -> None:
         rel_dir, names = spec.plugins[plugin]
@@ -323,6 +389,7 @@ class Installer:
             saved.parent.mkdir(parents=True, exist_ok=True)
             target.rename(saved)
             self.m["backups"].setdefault(key, str(saved))
+            save_manifest(self.lay, self.m)
             self.out(f"  backed up {target} -> {saved}")
         tmp = self.lay.plugins / f".{plugin}.tmp-{os.getpid()}"
         shutil.rmtree(tmp, ignore_errors=True)
@@ -334,14 +401,9 @@ class Installer:
             (tmp / n).write_bytes(data)
             (tmp / n).chmod(0o755 if n.endswith(".py") else 0o644)
         if ours:
+            self.keep_unmanaged(target)
             for f in list(self.m["files"]):
                 if Path(f).parent == target:
-                    path = Path(f)
-                    if exists(path) and (not path.is_file() or sha256(path) != self.m["files"][f]):
-                        saved = self._backup_path(path, "drift")
-                        saved.parent.mkdir(parents=True, exist_ok=True)
-                        shutil.copy2(path, saved)
-                        self.out(f"  {path} was changed by hand; kept a copy as {saved}")
                     del self.m["files"][f]
             old = self.lay.plugins / f".{plugin}.old-{os.getpid()}"
             target.rename(old)
@@ -353,14 +415,14 @@ class Installer:
             self.m["files"][str(target / n)] = hashlib.sha256(data).hexdigest()
         if key not in self.m["dirs"]:
             self.m["dirs"].append(key)
+        save_manifest(self.lay, self.m)
 
     def activate(self, version: str) -> None:
         release = self.lay.releases / version
         spec = ReleaseSpec.load(release)
-        write_atomic(self.lay.current, (version + "\n").encode())
-        self.m["current"] = version
         if version not in self.m["releases"]:
             self.m["releases"].append(version)
+        self.retire(spec)
         for name, program in spec.launchers.items():
             self.write_file(self.lay.bin / name, launcher_text(self.lay, program).encode(), 0o755)
         for plugin in spec.plugins:
@@ -368,6 +430,8 @@ class Installer:
         for target, template in spec.home_templates.items():
             text = (release / template).read_text().replace("@BIN@", str(self.lay.bin))
             self.write_file(self.lay.home / target, text.encode(), 0o600)
+        write_atomic(self.lay.current, (version + "\n").encode())
+        self.m["current"] = version
         save_manifest(self.lay, self.m)
 
     def session_env(self) -> None:

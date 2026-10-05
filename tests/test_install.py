@@ -101,13 +101,38 @@ def test_launcher_runs_the_current_release(home: Path) -> None:
     assert done.stdout == "t1 a b c\n"
 
 
-def test_python_launchers_print_the_release_version(home: Path) -> None:
-    install.install("t1", home=home, out=Out())
+def python_source(tmp_path: Path, printed: str | None) -> Path:
+    """A one-program source tree whose Python launcher prints VERSION (or `printed`)."""
+    src = tmp_path / "src"
+    (src / "tools").mkdir(parents=True)
+    body = (f"print({printed!r})" if printed else
+            "import os\nprint(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "
+            "'..', 'VERSION')).read().strip())")
+    (src / "tools/prog").write_text(f"#!/usr/bin/python3 -I\n{body}\n")
+    (src / "tools/prog").chmod(0o755)
+    return src
+
+
+def test_python_launchers_print_the_release_version(home: Path, tmp_path: Path,
+                                                    monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(install, "RELEASE_FILES", ["tools/prog"])
+    monkeypatch.setattr(install, "LAUNCHERS", {"prog": "tools/prog"})
+    monkeypatch.setattr(install, "PLUGINS", {})
+    install.install("t1", home=home, source=python_source(tmp_path, None), out=Out())
     lay = install.Layout(home)
-    for name, program in install.LAUNCHERS.items():
-        if install.is_python(lay.releases / "t1" / program):
-            done = subprocess.run([str(lay.bin / name), "--version"], capture_output=True, text=True, check=True)
-            assert done.stdout == "t1\n"
+    assert install.is_python(lay.releases / "t1/tools/prog")
+    done = subprocess.run([str(lay.bin / "prog"), "--version"], capture_output=True, text=True, check=True)
+    assert done.stdout == "t1\n"
+
+
+def test_a_python_launcher_with_the_wrong_version_fails_verify(home: Path, tmp_path: Path,
+                                                              monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(install, "RELEASE_FILES", ["tools/prog"])
+    monkeypatch.setattr(install, "LAUNCHERS", {"prog": "tools/prog"})
+    monkeypatch.setattr(install, "PLUGINS", {})
+    with pytest.raises(install.InstallError):
+        install.install("t1", home=home, source=python_source(tmp_path, "other"), out=Out())
+    assert not install.Layout(home).bin.exists()
 
 
 def test_reinstall_is_idempotent(home: Path) -> None:
@@ -149,6 +174,76 @@ def test_rollback_installs_what_the_older_release_had(home: Path, monkeypatch: p
     install.rollback(home=home, out=Out())
     assert not (polkit / "test-model.js").exists()
     assert install.status(home=home)["drift"] == []
+
+
+def test_rollback_removes_a_launcher_only_the_newer_release_had(home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    bindir = home / ".local/bin"
+    bindir.mkdir(parents=True)
+    (bindir / "newtool").write_text("#!/bin/sh\n# the user's newtool\n")
+    install.install("t1", home=home, out=Out())
+    monkeypatch.setattr(install, "LAUNCHERS", {**install.LAUNCHERS, "newtool": "bin/pkexec-queued"})
+    install.install("t2", home=home, out=Out())
+    assert "omarchy-auth-prompts launcher" in (bindir / "newtool").read_text()
+    install.rollback(home=home, out=Out())
+    assert (bindir / "newtool").read_text() == "#!/bin/sh\n# the user's newtool\n"
+    assert install.status(home=home)["drift"] == []
+    install.uninstall(home=home, out=Out())
+    assert (bindir / "newtool").read_text() == "#!/bin/sh\n# the user's newtool\n"
+
+
+def test_upgrade_keeps_files_added_to_a_plugin_dir(home: Path) -> None:
+    install.install("t1", home=home, out=Out())
+    lay = install.Layout(home)
+    polkit = lay.plugins / "ntw.polkit"
+    (polkit / "notes.txt").write_text("mine\n")
+    (polkit / "sub").mkdir()
+    (polkit / "sub/deep.txt").write_text("deeper\n")
+    out = Out()
+    install.install("t2", home=home, out=out)
+    saved = {p.name: p.read_text() for p in (lay.share / "backups").rglob("*.txt")}
+    assert saved == {"notes.txt": "mine\n", "deep.txt": "deeper\n"}
+    assert sum("not part of the plugin" in line for line in out.lines) == 2
+    assert not (polkit / "notes.txt").exists()
+
+
+def test_a_failed_install_keeps_the_users_file_and_uninstall_restores_it(
+        home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    bindir = home / ".local/bin"
+    bindir.mkdir(parents=True)
+    original = "#!/bin/bash\n# the user's own yk-ssh\n"
+    (bindir / "yk-ssh").write_text(original)
+
+    def boom(self: object, *args: object) -> None:
+        raise OSError("disk full")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(install.Installer, "install_plugin", boom)
+        with pytest.raises(OSError, match="disk full"):
+            install.install("t1", home=home, out=Out())
+    lay = install.Layout(home)
+    assert not lay.current.exists()
+    assert install.load_manifest(lay) is not None       # a failed first install can still be undone
+    install.install("t1", home=home, out=Out())
+    install.uninstall(home=home, out=Out())
+    assert (bindir / "yk-ssh").read_text() == original
+
+
+def test_a_failed_first_install_can_be_uninstalled(home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    bindir = home / ".local/bin"
+    bindir.mkdir(parents=True)
+    (bindir / "yk-ssh").write_text("mine\n")
+
+    def boom(self: object, *args: object) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(install.Installer, "install_plugin", boom)
+    with pytest.raises(OSError, match="disk full"):
+        install.install("t1", home=home, out=Out())
+    out = Out()
+    install.uninstall(home=home, out=out)
+    assert "Nothing installed." not in out.lines
+    assert (bindir / "yk-ssh").read_text() == "mine\n"
+    assert not (home / ".local/share/omarchy-auth-prompts").exists()
 
 
 def test_uninstall_restores_everything(home: Path, tmp_path: Path) -> None:
