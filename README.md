@@ -1,0 +1,45 @@
+# omarchy-auth-prompts
+
+The YubiKey and authentication-prompt work for the user's two Omarchy towers: the custom polkit
+dialog, the SSH askpass dialog, the guards that keep two programs off the key at once, and the
+notes on how all of it fits together. **Single source for both machines** since 2026-10-05; each
+machine's config repo records only what is installed there and points here.
+
+| Machine | Role | Notes |
+|---|---|---|
+| `omarchy-main` | New main desktop | [`machines/omarchy-main.md`](machines/omarchy-main.md) |
+| `office-tower-omarchy` | Basement server (Jellyfin, Immich) | [`machines/office-tower-omarchy.md`](machines/office-tower-omarchy.md) |
+
+## What is here
+
+| Path | What |
+|---|---|
+| [`polkit-dialog/`](polkit-dialog/) | `ntw.polkit`, a clone of Omarchy's `omarchy.polkit` shell plugin: YubiKey touch/PIN states, orphan and contention detection, optional reversed label. Plus the helpers it ships with (`security-key-status.py`, `fido_locks.py`, `pam-u2f-trace.py`) and the root-side guards (`fido-wait-free`, `fido-contention-watch`) |
+| [`ssh-askpass/`](ssh-askpass/) | `ntw.ssh-askpass` shell plugin, `omarchy-ssh-askpass` and `yk-ssh`: YubiKey PIN and touch prompts for ssh in a polkit-style dialog, so a session without a terminal can open a YubiKey login |
+| [`plans/`](plans/) | Design notes and investigations (device contention, the dialog, remote SSH auth, LUKS, ...) |
+| [`skills/security-keys/`](skills/security-keys/) | The agent skill: rules for working near a pending authentication |
+| [`install-yubikey-auth.sh`](install-yubikey-auth.sh) | pam_u2f setup for polkit and sudo |
+
+History before 2026-10-05 is the old tower's `yubikey/` and `skills/security-keys/`, carried over
+from `ntwest/machine-configuration-omarchy-tower` with `git filter-repo`.
+
+## In progress: one turn for every prompt
+
+Two prompts must never be live at once: a PIN typed into the wrong one costs a YubiKey PIN retry
+(3 in a row block the key until replugged, 8 permanently) or an account password attempt, a touch
+can approve the wrong request, and concurrent access wedges the FIDO applet for ~30 s.
+
+- **Polkit vs polkit** is already serial: Quickshell's agent queues requests and starts the next
+  PAM conversation only when the previous one ends.
+- **Polkit vs SSH** is not. The plan: a shared turn list in `$XDG_RUNTIME_DIR/auth-turn/`; the
+  SSH askpass waits for its turn before asking for the PIN, and a `pam_exec` waiter before
+  `pam_u2f` (`fido-wait-free`, extended) holds a polkit request's key check until its turn. The
+  dialogs only display: the active prompt, "Waiting: finish *X* first" for the rest, a count.
+  Dialog code cannot do the holding back: Quickshell starts PAM before telling the QML.
+- **Requests cancelled while the screen is locked** (deliberate: a touch at the lock screen would
+  approve an unseen request) should be impossible to miss afterwards.
+
+## Rules
+
+Read [`skills/security-keys/SKILL.md`](skills/security-keys/SKILL.md) before running any
+libfido2 tool, editing `/etc/pam.d/*`, or restarting the shell while a `pkexec` may be waiting.
