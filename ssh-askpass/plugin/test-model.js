@@ -27,7 +27,7 @@ check(m.queueEntries('{"entries": 5}'), [], "wrong shape")
 check(m.labelText("root@h", true), "Authorize SSH: root@h", "verified label")
 check(m.labelText("root@h", false), "Authorize SSH: unverified host", "unverified label")
 
-check(m.placeholder("pin", "Enter PIN for ED25519-SK key k: ", false), "YubiKey PIN", "pin placeholder")
+check(m.placeholder("pin", "Enter PIN for ED25519-SK key k: ", false), "Security key PIN", "pin placeholder")
 check(m.placeholder("text", "(root@h) Password: ", true), "Server asks: (root@h) Password:", "server prompt")
 check(m.placeholder("text", "  ", false), "Answer", "empty prompt")
 const hostKey = "The authenticity of host 'h (1.2.3.4)' can't be established.\nED25519 key fingerprint is SHA256:abc.\nAre you sure you want to continue connecting (yes/no/[fingerprint])?"

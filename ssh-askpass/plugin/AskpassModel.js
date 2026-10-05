@@ -40,7 +40,7 @@ function promptLines(prompt) {
 }
 
 function placeholder(mode, prompt, serverPrompt) {
-  if (mode === "pin") return "YubiKey PIN"
+  if (mode === "pin") return "Security key PIN"
   var lines = promptLines(prompt)
   return (serverPrompt ? "Server asks: " : "") + (lines.length ? lines[lines.length - 1] : "Answer")
 }

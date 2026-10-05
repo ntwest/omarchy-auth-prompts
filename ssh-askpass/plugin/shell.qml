@@ -86,7 +86,7 @@ Item {
   // Same glyph and hint as the polkit dialog: [polkit] security-key-icon / -hint in shell.toml.
   readonly property string securityKeyGlyph: glyphFromSetting(Color.shellValues["polkit.security-key-icon"], "U+F43D")
   // Always shown (unlike polkit's optional hint): say what the touch is for.
-  readonly property string touchHint: keyCount > 1 ? "Touch the blinking key to log in" : "Touch your YubiKey to log in"
+  readonly property string touchHint: keyCount > 1 ? "Touch the blinking key to log in" : "Touch your security key to log in"
   readonly property bool showStatusText: touchMode && touchHint.length > 0
   readonly property int hintHeight: (showStatusText || pinNoteShown) ? Style.space(26) : 0
   readonly property int cardHeight: fieldHeight + contentMargin * 2 + hintHeight
