@@ -1,0 +1,37 @@
+"""Recognise ssh invocations that never authenticate: -G, -O, -V, -Q (OpenSSH option letters).
+
+ssh parses options before the destination and, once more, after it (`ssh host -G` prints the
+config); the first word after that is the remote command, whose own options are not ssh's.
+"""
+
+from __future__ import annotations
+
+# Options that take a value: the rest of the word (or the next word) is that value.
+VALUE_OPTS = frozenset("BbcDEeFIiJLlmOoPpQRSWw")
+STOP = frozenset("GOVQ")
+
+
+def short_circuit(argv: list[str]) -> bool:
+    args = argv[1:]
+    i = 0
+    destination_seen = False
+    while i < len(args):
+        arg = args[i]
+        if arg == "--":
+            return False  # what follows is the destination and the command: no more options
+        if not arg.startswith("-") or arg == "-":
+            if destination_seen:
+                return False  # the remote command
+            destination_seen = True
+            i += 1
+            continue
+        letters = arg[1:]
+        for j, ch in enumerate(letters):
+            if ch in STOP:
+                return True
+            if ch in VALUE_OPTS:
+                if j == len(letters) - 1:
+                    i += 1  # the value is the next word
+                break
+        i += 1
+    return False
