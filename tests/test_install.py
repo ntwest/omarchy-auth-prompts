@@ -672,3 +672,12 @@ def test_installer_program_install_then_uninstall(home: Path) -> None:
     done = _installer("uninstall", "--no-restart")
     assert done.returncode == 0, done.stderr
     assert not (home / ".local/share/omarchy-auth-prompts").exists()
+
+
+@pytest.mark.parametrize("bad", ["%", "'", '"', "\\", " ", "\t", "\x01"])
+def test_unsafe_install_paths_are_refused_before_anything_is_written(tmp_path: Path, bad: str) -> None:
+    odd = tmp_path / f"h{bad}me"
+    odd.mkdir()
+    with pytest.raises(install.InstallError, match="unsafe character"):
+        install.install("t1", home=odd, out=Out())
+    assert list(odd.iterdir()) == []

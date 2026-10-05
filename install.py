@@ -176,6 +176,15 @@ def guard_home(home: Path) -> None:
             raise InstallError(f"test mode: refusing to install into the real home {real}")
 
 
+def check_safe_paths(lay: Layout) -> None:
+    """The rendered ssh `Match ... exec` line quotes these paths: refuse any that would break it."""
+    for path in (lay.bin, lay.home / ".ssh/omarchy-auth-prompts.conf"):
+        for ch in str(path):
+            if ch in "%'\"\\" or ch.isspace() or ord(ch) < 32 or ord(ch) == 127:
+                raise InstallError(f"unsafe character {ch!r} in {path}: it would break the ssh Match "
+                                   "line (and so every ssh)")
+
+
 def source_version(source: Path) -> tuple[str, bool]:
     done = subprocess.run(["git", "-C", str(source), "describe", "--dirty", "--always"],
                           capture_output=True, text=True, check=False)
@@ -674,6 +683,7 @@ def install(version: str, *, home: Path | None = None, source: Path = REPO,
             out: Callable[[str], None] = print) -> None:
     lay = Layout(home or Path.home())
     guard_home(lay.home)
+    check_safe_paths(lay)
     if not _VERSION_OK.match(version):
         raise InstallError(f"bad version {version!r}")
     inst = Installer(lay, load_manifest(lay) or new_manifest(), out)
