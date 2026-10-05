@@ -46,7 +46,7 @@ class Lab:
     def popen(self, *args: str, env: dict[str, str] | None = None) -> subprocess.Popen[str]:
         return subprocess.Popen(["/usr/bin/ssh", "-F", str(self.config), *args], text=True,
                                 env=env or self.env, stdin=subprocess.DEVNULL,
-                                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
     def registrations(self) -> list[str]:
         log = self.dir / "gate.log"
