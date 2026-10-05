@@ -41,21 +41,19 @@ exit code.
 After the test (20:36) the clone was reinstalled without the logging
 (`swap-in.sh --update --no-instrument`) and kept in daily use.
 
-## Files
+## Raw evidence
 
-| File | What it is |
-|---|---|
-| `journal-2026-09-16-1600-2040.log.xz` | The complete record: every `[fido-test]` line plus polkitd, pkexec, polkit-agent-helper, pam_u2f, lock-service and shell restart lines from the journal, 16:00–20:40 (1,557 lines, 41 requests). Includes two requests from another Claude session on the tower (`zero-500GBHDD.sh`, `zero-tail-verify.sh`), part of the incident noted in the results. |
-| `watch.log.xz` | What `watch.sh` wrote during the run (layer open/close timestamps are only here) |
-| `state/cases.log` | One line per request: label, start, end, pkexec exit code, new stuck helpers |
-| `state/cases-before-swap.log` | T0, run on the stock dialog before the swap |
-| `state/shell.json`, `state/listPlugins.json`, `state/helpers.txt`, `state/idle-status.json`, `state/shell.toml.sha256` | Baseline saved by `swap-in.sh` at 16:09, used by `rollback.sh` |
-| `screenshots/` | Cropped dialog screenshots taken during the tests (600×160 around the card; stacked pairs are 600×320 or taller). Named by test: `T0`, `T1`, `T2r`/`T2h` (T2 re-runs), `T4b`, `T5`, `T6`, `T7`, `T8`, `T10`, `T11`/`T11b`, `S0`–`S4b` (settings), `S-all` (settings stacked) |
-| `previews/` | Offscreen Quickshell renders from before the live test: early states (`polkit-states*.png`), icon candidates (`polkit-icons.png`), the icon pulse (`polkit-blink.gif`, `polkit-blink-frames.png`) |
+The journal extract (16:00–20:40, 1,557 lines, 41 requests), `watch.sh`'s log, the per-request
+`state/cases.log`, the baseline `swap-in.sh` saved, and the cropped dialog screenshots and offscreen
+previews are **not in this repo**. They were left out when the work moved to
+`omarchy-auth-prompts` (2026-10-05): the results above are the record, and the raw files are
+evidence nobody reads. They are kept in the old tower's repo,
+`ntwest/machine-configuration-omarchy-tower`, under `yubikey/plans/live-test-2026-09-16/`
+(added in commit `4cf7917`, 2026-09-16). The journal includes two requests from another Claude
+session on the tower (`zero-500GBHDD.sh`, `zero-tail-verify.sh`), part of the incident noted in
+the results.
 
-Screenshots of full screens and of other windows were not kept.
-
-## Reading the logs
+To read the journal from there:
 
 ```bash
 cd ~/machine-configuration-omarchy-tower/yubikey
@@ -63,8 +61,9 @@ xz -dc plans/live-test-2026-09-16/journal-2026-09-16-1600-2040.log.xz |
   polkit-dialog/live-test/summarise.py prompt,cueSeen,keyMode,statusText,focus
 ```
 
-`summarise.py` prints one line per event with the chosen state fields. To find one test, search for
-its label in the `message` field (for example `true T8b`), or use the times in `state/cases.log`.
+`summarise.py` (here, in `polkit-dialog/live-test/`) prints one line per event with the chosen
+state fields. To find one test, search for its label in the `message` field (for example
+`true T8b`).
 
 ## Running with logging again
 
