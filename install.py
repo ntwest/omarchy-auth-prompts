@@ -49,6 +49,7 @@ RELEASE_FILES: list[str] = [
     "polkit-dialog/PolkitModel.js",
     "polkit-dialog/manifest.json",
     "bin/pkexec-queued",
+    "bin/yk-has-cred",
     "ssh-askpass/omarchy-ssh-askpass",
     "ssh-askpass/yk-ssh",
     "ssh-askpass/plugin/shell.qml",
@@ -57,6 +58,7 @@ RELEASE_FILES: list[str] = [
 # ~/.local/bin/<name> -> the release program it runs.
 LAUNCHERS: dict[str, str] = {
     "pkexec-queued": "bin/pkexec-queued",
+    "yk-has-cred": "bin/yk-has-cred",
     "omarchy-ssh-askpass": "ssh-askpass/omarchy-ssh-askpass",
     "yk-ssh": "ssh-askpass/yk-ssh",
 }

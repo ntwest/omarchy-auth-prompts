@@ -20,6 +20,8 @@ testpaths = ["tests"]
 # ---- strict gate: adopts the writing-python plugin's strict-config.toml ----
 [tool.ruff]
 target-version = "py314"
+# The Python entry points in bin/ have no .py suffix; they are thin, the logic is in lib/.
+extend-include = ["bin/yk-has-cred"]
 extend-exclude = [
     # Not in the gate, each for a reason (see README "Python and the gate"):
     "polkit-dialog/fido-wait-free.py",        # replaced by the PAM turn waiter in project C
