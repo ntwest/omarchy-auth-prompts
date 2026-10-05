@@ -642,3 +642,33 @@ def test_restart_guard_sees_live_prompt_processes(home: Path, tmp_path: Path,
     finally:
         child.kill()
         child.wait()
+
+
+def _installer(*args: str) -> subprocess.CompletedProcess[str]:
+    """install.py as the Makefile runs it: /usr/bin/python3 -I, in this test's HOME and test mode."""
+    return subprocess.run(["/usr/bin/python3", "-I", str(install.REPO / "install.py"), *args],
+                          capture_output=True, text=True, timeout=120, check=False,
+                          stdin=subprocess.DEVNULL)
+
+
+def test_installer_runs_as_a_program(home: Path) -> None:
+    done = _installer("--help")
+    assert done.returncode == 0, done.stderr
+    assert "install" in done.stdout
+    done = _installer("status")
+    assert done.returncode == 0, done.stderr
+    assert '"installed": false' in done.stdout
+
+
+def test_installer_program_install_then_uninstall(home: Path) -> None:
+    done = _installer("install", "--allow-dirty", "--no-restart")
+    assert done.returncode == 0, done.stderr
+    lay = install.Layout(home)
+    for name in install.LAUNCHERS:
+        assert os.access(lay.bin / name, os.X_OK)
+    done = _installer("status")
+    assert done.returncode == 0, done.stderr
+    assert '"installed": true' in done.stdout
+    done = _installer("uninstall", "--no-restart")
+    assert done.returncode == 0, done.stderr
+    assert not (home / ".local/share/omarchy-auth-prompts").exists()
