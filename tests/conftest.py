@@ -1,4 +1,4 @@
-"""Shared fixtures: a fake /sys, /dev and /proc tree, and loaders for the hyphenated scripts."""
+"""Shared fixtures: test mode for every test, a fake /sys, /dev and /proc tree, script loaders."""
 
 from __future__ import annotations
 
@@ -15,13 +15,40 @@ if TYPE_CHECKING:
     from types import ModuleType
 
 HERE = Path(__file__).resolve().parent
-DIALOG = HERE.parent / "polkit-dialog"
-sys.path.insert(0, str(DIALOG))
+REPO = HERE.parent
+DIALOG = REPO / "polkit-dialog"
+LIB = REPO / "lib"
+sys.path[:0] = [str(LIB), str(DIALOG), str(REPO)]
 
 import fido_locks  # noqa: E402
+import procs  # noqa: E402
 
 FIDO_DESCRIPTOR = bytes([0x06, 0xD0, 0xF1, 0x09, 0x01])
 KEYBOARD_DESCRIPTOR = bytes([0x05, 0x01, 0x09, 0x06])
+
+# Every variable settings.py reads in test mode; cleared before each test so a stub or a timing
+# from the developer's shell never leaks in.
+TEST_VARS = (
+    "OMARCHY_AUTH_PROMPTS_FIDO2_TOKEN", "OMARCHY_AUTH_PROMPTS_NOTIFY", "OMARCHY_AUTH_PROMPTS_SHELL",
+    "OMARCHY_AUTH_PROMPTS_RESTART_SHELL", "OMARCHY_AUTH_TURN_LOG", "OMARCHY_AUTH_TURN_GRACE",
+    "OMARCHY_AUTH_TURN_IDLE", "OMARCHY_AUTH_TURN_CAP", "OMARCHY_AUTH_TURN_KILL_CAP",
+    "OMARCHY_AUTH_TURN_TIMEOUT", "OMARCHY_AUTH_TURN_LOCK_WAIT", "OMARCHY_AUTH_TURN_POLL",
+    "OMARCHY_AUTH_TURN_WAITER_POLL", "SSH_ASKPASS", "SSH_ASKPASS_REQUIRE", "NOTIFY_SOCKET",
+)
+
+
+@pytest.fixture(autouse=True)
+def isolated_test_mode(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Test mode with a private runtime, state dir and HOME: no real key, desktop or queue."""
+    for name in TEST_VARS:
+        monkeypatch.delenv(name, raising=False)
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("OMARCHY_AUTH_PROMPTS_TEST", "1")
+    monkeypatch.setenv("OMARCHY_AUTH_PROMPTS_RUNTIME", str(tmp_path / "rt"))
+    monkeypatch.setenv("OMARCHY_AUTH_PROMPTS_STATE", str(tmp_path / "state"))
+    return tmp_path
 
 
 def load_script(name: str) -> ModuleType:
@@ -51,11 +78,16 @@ class FakeSystem:
     def proc(self) -> Path:
         return self.root / "proc"
 
-    def hidraw(self, name: str, descriptor: bytes) -> Path:
-        """A /dev/hidrawN stand-in (a regular file) and its sysfs report descriptor."""
+    def hidraw(self, name: str, descriptor: bytes, usb: tuple[int, int] | None = None) -> Path:
+        """A /dev/hidrawN stand-in (a regular file) and its sysfs report descriptor.
+
+        `usb` = (busnum, devnum) of the USB device above it; devnum changes on a replug."""
         desc = self.sys_hidraw / name / "device/report_descriptor"
         desc.parent.mkdir(parents=True, exist_ok=True)
         desc.write_bytes(descriptor)
+        if usb is not None:
+            (self.sys_hidraw / name / "busnum").write_text(f"{usb[0]}\n")
+            (self.sys_hidraw / name / "devnum").write_text(f"{usb[1]}\n")
         node = self.dev / name
         node.parent.mkdir(parents=True, exist_ok=True)
         node.touch()
@@ -67,13 +99,20 @@ class FakeSystem:
         return f"{os.major(st.st_dev):02x}:{os.minor(st.st_dev):02x}:{st.st_ino}"
 
     def process(self, pid: int, comm: str, fds: dict[str, Path | str] | None = None,
-                start_ticks: int = 100) -> None:
+                start_ticks: int = 100, ppid: int = 1, state: str = "S", uid: int = 1000,
+                cgroup: str = "0::/user.slice", wchan: str = "0",
+                argv: list[str] | None = None, env: dict[str, str] | None = None) -> None:
         d = self.proc / str(pid)
         (d / "fd").mkdir(parents=True, exist_ok=True)
-        (d / "comm").write_text(comm + "\n")
+        (d / "comm").write_text(comm[:15] + "\n")
         # Field 22 (starttime) is index 19 after the ")" that ends the command name.
-        rest = ["S"] + ["0"] * 18 + [str(start_ticks)] + ["0"] * 10
-        (d / "stat").write_text(f"{pid} ({comm}) " + " ".join(rest) + "\n")
+        rest = [state, str(ppid)] + ["0"] * 17 + [str(start_ticks)] + ["0"] * 10
+        (d / "stat").write_text(f"{pid} ({comm[:15]}) " + " ".join(rest) + "\n")
+        (d / "status").write_text(f"Name:\t{comm[:15]}\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\n")
+        (d / "cgroup").write_text(cgroup + "\n")
+        (d / "wchan").write_text(wchan)
+        (d / "cmdline").write_bytes(b"\0".join(a.encode() for a in (argv or [comm])) + b"\0")
+        (d / "environ").write_bytes(b"".join(f"{k}={v}".encode() + b"\0" for k, v in (env or {}).items()))
         for fd, target in (fds or {}).items():
             (d / "fd" / fd).symlink_to(target)
 
@@ -87,4 +126,5 @@ def fake(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> FakeSystem:
     monkeypatch.setattr(fido_locks, "SYSFS_HIDRAW", str(system.sys_hidraw))
     monkeypatch.setattr(fido_locks, "DEV_DIR", str(system.dev))
     monkeypatch.setattr(fido_locks, "PROC", str(system.proc))
+    monkeypatch.setattr(procs, "PROC", str(system.proc))
     return system

@@ -1,16 +1,29 @@
 .DEFAULT_GOAL := help
 
-.PHONY: help gate test
+.PHONY: help gate test test-py test-js test-shell test-serial
 
 help: ## Show this help
-	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | sort | awk 'BEGIN{FS=":.*?## "}{printf "  %-10s %s\n",$$1,$$2}'
+	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | sort | awk 'BEGIN{FS=":.*?## "}{printf "  %-12s %s\n",$$1,$$2}'
 
 gate: ## Lint + typecheck (strict)
 	uv sync --quiet
 	uvx ruff check
 	uvx basedpyright
 
-test: ## Run all tests (pytest, the dialog model, pkexec-queued)
-	uv run pytest -q
+test: export OMARCHY_AUTH_PROMPTS_TEST := 1
+test: test-py test-js test-shell ## All tests in test mode, pytest on all cores (`make -j test`: all three at once)
+
+test-py: export OMARCHY_AUTH_PROMPTS_TEST := 1
+test-py: ## pytest in parallel (pytest-xdist; the timing tests share one worker)
+	uv run pytest -q -n auto --dist loadgroup
+
+test-js: ## The dialogs' JS model tests
 	cd polkit-dialog && node test-model.js
+
+test-shell: export OMARCHY_AUTH_PROMPTS_TEST := 1
+test-shell: ## pkexec-queued against a fake pkexec
 	tests/test-pkexec-queued.sh
+
+test-serial: export OMARCHY_AUTH_PROMPTS_TEST := 1
+test-serial: test-js test-shell ## Like test, but pytest in one process (for debugging)
+	uv run pytest -q
