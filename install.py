@@ -1,9 +1,10 @@
 #!/usr/bin/python3 -I
 """Install omarchy-auth-prompts for this user, as a release: nothing installed points into the repo.
 
-  install.py install [--allow-dirty] [--session-env]
-  install.py uninstall
-  install.py rollback
+  install.py install [--allow-dirty] [--session-env] [--ssh-config] [--compare-yk-has-cred]
+                     [--no-restart]
+  install.py uninstall [--ssh-config] [--no-restart]
+  install.py rollback [--no-restart]
   install.py status
 
 A release is a copy of the runtime files in ~/.local/share/omarchy-auth-prompts/releases/<version>/
@@ -13,6 +14,12 @@ renamed into place. ~/.local/share/omarchy-auth-prompts/current names the active
 are real copies. manifest.json records every file written (with its hash) and every file replaced
 (with its backup), so `uninstall` removes only what is still as installed and puts back what was
 there before; `rollback` re-activates the previous release.
+
+Opt-in steps: --session-env (SSH_ASKPASS for the session), --ssh-config (the Include line at the
+top of ~/.ssh/config, only after a dry run of the gate against the user's own config passes;
+`uninstall --ssh-config` takes it out again and changes nothing else), --compare-yk-has-cred
+(old and new yk-has-cred side by side, with the user present, before the release is activated).
+The shell is restarted only when no authentication prompt is live.
 """
 
 from __future__ import annotations
@@ -28,14 +35,19 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, TypedDict, cast
+from typing import TYPE_CHECKING, NotRequired, TypedDict, cast
+
+REPO = Path(__file__).resolve().parent
+sys.path.insert(0, str(REPO / "lib"))
+
+import procs  # noqa: E402
+import settings  # noqa: E402
 
 if TYPE_CHECKING:
     from collections.abc import Callable
-
-REPO = Path(__file__).resolve().parent
 NAME = "omarchy-auth-prompts"
 PYTHON = "/usr/bin/python3"
 
@@ -95,6 +107,14 @@ class InstallError(Exception):
     pass
 
 
+class SshConfigRecord(TypedDict):
+    path: str     # the file written (a symlinked ~/.ssh/config is followed)
+    line: str
+    hash: str     # the file right after the Include was added
+    backup: str   # "" when there was no file
+    mode: int
+
+
 class Manifest(TypedDict):
     v: int
     current: str
@@ -104,6 +124,7 @@ class Manifest(TypedDict):
     backups: dict[str, str]
     created_dirs: list[str]
     session_env: bool
+    ssh_config: NotRequired[SshConfigRecord]
 
 
 @dataclass
@@ -456,8 +477,193 @@ class Installer:
         self.out(f"  wrote {self.lay.home / ENV_FILE} (takes effect at the next login)")
 
 
+INCLUDE_COMMENT = "# omarchy-auth-prompts (install.py): ssh logins take turns; Tag no-auth-turn above opts out"
+
+
+def include_line(lay: Layout) -> str:
+    return f"Include {lay.home}/.ssh/omarchy-auth-prompts.conf"
+
+
+def config_hosts(text: str, limit: int = 5) -> list[str]:
+    """Concrete host names from `Host` lines (no patterns, no negations), for the dry run."""
+    found: list[str] = []
+    for line in text.splitlines():
+        words = line.split()
+        if len(words) < 2 or words[0].lower() != "host":
+            continue
+        for w in words[1:]:
+            if not any(c in w for c in "*?!") and w not in found:
+                found.append(w)
+    return found[:limit]
+
+
+def _ssh(args: list[str]) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(["/usr/bin/ssh", *args], capture_output=True, text=True, timeout=20,
+                          check=False, stdin=subprocess.DEVNULL)
+
+
+def gate_dry_run(lay: Layout, out: Callable[[str], None]) -> bool:
+    """With the Include on top of the user's real config: ssh -G must work and resolve exactly the
+    same settings as without it (the block never matches), and ssh -O check must finish. Neither
+    touches a key: the gate and yk-has-cred return at once for -G and -O."""
+    gate_conf = lay.home / ".ssh/omarchy-auth-prompts.conf"
+    user_cfg = lay.home / ".ssh/config"
+    if not gate_conf.is_file():
+        out(f"  dry run: {gate_conf} is missing")
+        return False
+    with tempfile.TemporaryDirectory() as d:
+        trial = Path(d) / "config"
+        includes = [f"Include {gate_conf}"] + ([f"Include {user_cfg}"] if user_cfg.exists() else [])
+        trial.write_text("\n".join(includes) + "\n")
+        plain = str(user_cfg) if user_cfg.exists() else "/dev/null"
+        hosts = config_hosts(user_cfg.read_text()) if user_cfg.exists() else []
+        ok = True
+        for host in hosts or ["localhost"]:
+            try:
+                with_gate = _ssh(["-F", str(trial), "-G", host])
+                without = _ssh(["-F", plain, "-G", host])
+                check = _ssh(["-F", str(trial), "-O", "check", host])
+            except subprocess.TimeoutExpired:
+                out(f"  dry run: {host}: ssh did not finish")
+                ok = False
+                continue
+            if with_gate.returncode != 0:
+                out(f"  dry run: {host}: ssh -G failed with the Include: {with_gate.stderr.strip()}")
+                ok = False
+            elif with_gate.stdout != without.stdout:
+                out(f"  dry run: {host}: the Include changes the resolved settings")
+                ok = False
+            else:
+                conf: dict[str, str] = {}
+                for row in with_gate.stdout.splitlines():
+                    key, _, value = row.partition(" ")
+                    conf.setdefault(key, value)
+                master = "a master is running" if check.returncode == 0 else "no master"
+                out(f"  dry run: {host}: label {conf.get('user')}@{conf.get('hostname')}, settings "
+                    f"unchanged, ssh -O check: {master}")
+    return ok
+
+
+def add_include(inst: Installer) -> None:
+    lay, m = inst.lay, inst.m
+    link = lay.home / ".ssh/config"
+    target = link.resolve() if exists(link) else link
+    line = include_line(lay)
+    original = target.read_bytes() if target.exists() else b""
+    if line in original.decode(errors="replace").splitlines():
+        inst.out(f"  {target} already has the Include line")
+        return
+    mode = target.stat().st_mode & 0o777 if target.exists() else 0o600
+    backup = ""
+    if target.exists():
+        saved = inst.backup_dir / "ssh-config"
+        saved.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(target, saved)
+        backup = str(saved)
+    data = f"{INCLUDE_COMMENT}\n{line}\n\n".encode() + original
+    write_atomic(target, data, mode)
+    m["ssh_config"] = {"path": str(target), "line": line, "hash": hashlib.sha256(data).hexdigest(),
+                       "backup": backup, "mode": mode}
+    save_manifest(lay, m)
+    inst.out(f"  added the Include line at the top of {target}" + (f" (backup {backup})" if backup else ""))
+
+
+def remove_include(lay: Layout, m: Manifest, out: Callable[[str], None]) -> None:
+    """Take the Include out again: the original file if nothing else changed, else just our lines."""
+    rec = m.get("ssh_config")
+    if rec is None:
+        return
+    target = Path(rec["path"])
+    if target.is_file():
+        data = target.read_bytes()
+        if hashlib.sha256(data).hexdigest() == rec["hash"]:
+            if rec["backup"]:
+                write_atomic(target, Path(rec["backup"]).read_bytes(), rec["mode"])
+                Path(rec["backup"]).unlink()
+            else:
+                target.unlink()
+            out(f"  restored {target} as it was before the Include")
+        else:
+            lines = data.decode(errors="replace").splitlines(keepends=True)
+            keep = [x for x in lines if x.rstrip("\n") not in (rec["line"], INCLUDE_COMMENT)]
+            write_atomic(target, "".join(keep).encode(), target.stat().st_mode & 0o777)
+            out(f"  removed the Include line from {target}; your other edits are kept")
+    del m["ssh_config"]
+    save_manifest(lay, m)
+
+
+def _yes(question: str) -> bool:
+    try:
+        return input(f"{question} [y/N] ").strip().lower() in ("y", "yes")
+    except EOFError:
+        return False
+
+
+def compare_yk_has_cred(lay: Layout, m: Manifest, release: Path, out: Callable[[str], None]) -> None:
+    """Run the old and the new yk-has-cred for every key file in ~/.ssh/yubikey-aaguids.
+
+    Each run reads the plugged-in keys with a locking fido2-token -I: the user must be present."""
+    current = lay.bin / "yk-has-cred"
+    old = Path(m["backups"].get(str(current), "")) if str(current) in m["files"] else current
+    new = release / "bin/yk-has-cred"
+    try:
+        lines = (lay.home / ".ssh/yubikey-aaguids").read_text().splitlines()
+    except OSError:
+        out("  no ~/.ssh/yubikey-aaguids: nothing to compare")
+        return
+    keyfiles = [w[1] for w in (x.split() for x in lines) if len(w) == 2 and not w[0].startswith("#")]
+    out(f"  {'key file':<40} {'old':<10} new")
+    for keyfile in keyfiles:
+        path = str(lay.home / keyfile[2:]) if keyfile.startswith("~/") else keyfile
+        results: list[str] = []
+        for program in (old, new):
+            if not program.is_file():
+                results.append("missing")
+                continue
+            done = subprocess.run([str(program), path], capture_output=True, timeout=30, check=False,
+                                  stdin=subprocess.DEVNULL)
+            results.append("offered" if done.returncode == 0 else "skipped")
+        mark = "" if results[0] == results[1] else "   <- differs"
+        out(f"  {keyfile:<40} {results[0]:<10} {results[1]}{mark}")
+
+
+def shell_busy() -> list[str]:
+    """Live authentication prompts a shell restart would break (in test mode: only the test's)."""
+    found: list[str] = []
+    table = procs.scan()
+    for p in table.procs.values():
+        if p.state == "Z":
+            continue
+        asking = p.comm in ("pkexec", "polkit-agent-he") or any(
+            a.endswith("/omarchy-ssh-askpass") for a in procs.cmdline(p.pid)[:3])
+        if not asking:
+            continue
+        if settings.test_mode() and procs.environ_value(p.pid, settings.RUNTIME_VAR) != str(settings.runtime_dir()):
+            continue
+        found.append(f"{p.comm} (pid {p.pid})")
+    if list((settings.runtime_dir() / "ssh-askpass").glob("r.*")):
+        found.append("an SSH askpass card")
+    return found
+
+
+def restart_shell(out: Callable[[str], None]) -> None:
+    busy = shell_busy()
+    if busy:
+        out(f"Restart the shell later to load the plugins (live now: {', '.join(busy)}).")
+        return
+    tool = settings.tool("restart-shell")
+    if tool is None:
+        out("Shell restart skipped (test mode).")
+        return
+    subprocess.Popen([tool], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                     stderr=subprocess.DEVNULL, start_new_session=True)
+    out("Restarting the shell.")
+
+
 def install(version: str, *, home: Path | None = None, source: Path = REPO,
-            session_env: bool = False, out: Callable[[str], None] = print) -> None:
+            session_env: bool = False, ssh_config: bool = False, compare: bool = False,
+            ask: Callable[[str], bool] = _yes, restart: bool = False,
+            out: Callable[[str], None] = print) -> None:
     lay = Layout(home or Path.home())
     guard_home(lay.home)
     if not _VERSION_OK.match(version):
@@ -467,14 +673,25 @@ def install(version: str, *, home: Path | None = None, source: Path = REPO,
                         *(lay.home / t for t in HOME_TEMPLATES),
                         *([(lay.home / ENV_FILE).parent] if session_env else [])])
     out(f"Building release {version} in {lay.releases}")
-    build_release(lay, version, source)
+    release = build_release(lay, version, source)
+    if compare:
+        compare_yk_has_cred(lay, inst.m, release, out)
+        if not ask(f"Activate release {version}?"):
+            raise InstallError(f"release {version} built but not activated")
     inst.activate(version)
     out(f"Active release: {version}")
     if session_env:
         inst.session_env()
+    if restart:
+        restart_shell(out)
+    if ssh_config:
+        if not gate_dry_run(lay, out):
+            raise InstallError("--ssh-config refused: the dry run failed; ~/.ssh/config is unchanged")
+        add_include(inst)
 
 
-def rollback(*, home: Path | None = None, out: Callable[[str], None] = print) -> None:
+def rollback(*, home: Path | None = None, restart: bool = False,
+             out: Callable[[str], None] = print) -> None:
     lay = Layout(home or Path.home())
     guard_home(lay.home)
     m = load_manifest(lay)
@@ -488,6 +705,8 @@ def rollback(*, home: Path | None = None, out: Callable[[str], None] = print) ->
         raise InstallError(f"release {previous} is gone")
     Installer(lay, m, out).activate(previous)
     out(f"Active release: {previous} (was {m['releases'][i]})")
+    if restart:
+        restart_shell(out)
 
 
 def _remove_empty_dirs(top: Path) -> None:
@@ -500,13 +719,19 @@ def _remove_empty_dirs(top: Path) -> None:
         top.rmdir()
 
 
-def uninstall(*, home: Path | None = None, out: Callable[[str], None] = print) -> list[str]:
-    """Remove what is still as installed, restore every backup; returns the paths kept."""
+def uninstall(*, home: Path | None = None, ssh_config_only: bool = False, restart: bool = False,
+              out: Callable[[str], None] = print) -> list[str]:
+    """Remove what is still as installed, restore every backup; returns the paths kept.
+
+    `ssh_config_only`: take out the Include line and nothing else."""
     lay = Layout(home or Path.home())
     guard_home(lay.home)
     m = load_manifest(lay)
     if m is None:
         out("Nothing installed.")
+        return []
+    remove_include(lay, m, out)
+    if ssh_config_only:
         return []
     kept: list[str] = []
     for f, digest in m["files"].items():
@@ -547,6 +772,8 @@ def uninstall(*, home: Path | None = None, out: Callable[[str], None] = print) -
         with contextlib.suppress(OSError):
             Path(d).rmdir()
     out("Uninstalled." if not kept else f"Uninstalled; kept {len(kept)} changed path(s).")
+    if restart:
+        restart_shell(out)
     return kept
 
 
@@ -558,8 +785,10 @@ def status(*, home: Path | None = None) -> dict[str, object]:
     drift = [f for f, digest in m["files"].items()
              if not exists(Path(f)) or Path(f).is_symlink() or not Path(f).is_file()
              or sha256(Path(f)) != digest]
+    rec = m.get("ssh_config")
     return {"installed": True, "current": m["current"], "releases": m["releases"], "drift": drift,
-            "backups": m["backups"], "session_env": m["session_env"]}
+            "backups": m["backups"], "session_env": m["session_env"],
+            "ssh_config": rec["path"] if rec else None}
 
 
 def main(argv: list[str]) -> int:
@@ -568,8 +797,14 @@ def main(argv: list[str]) -> int:
     i = sub.add_parser("install")
     i.add_argument("--allow-dirty", action="store_true")
     i.add_argument("--session-env", action="store_true")
-    sub.add_parser("uninstall")
-    sub.add_parser("rollback")
+    i.add_argument("--ssh-config", action="store_true")
+    i.add_argument("--compare-yk-has-cred", action="store_true")
+    i.add_argument("--no-restart", action="store_true")
+    u = sub.add_parser("uninstall")
+    u.add_argument("--ssh-config", action="store_true", help="only take the Include line out")
+    u.add_argument("--no-restart", action="store_true")
+    r = sub.add_parser("rollback")
+    r.add_argument("--no-restart", action="store_true")
     sub.add_parser("status")
     args = p.parse_args(argv)
     try:
@@ -578,11 +813,12 @@ def main(argv: list[str]) -> int:
             if dirty and not args.allow_dirty:
                 raise InstallError(f"the working tree has uncommitted changes ({version}); "
                                    "commit them or pass --allow-dirty")
-            install(version, session_env=args.session_env)
+            install(version, session_env=args.session_env, ssh_config=args.ssh_config,
+                    compare=args.compare_yk_has_cred, restart=not args.no_restart)
         elif args.cmd == "uninstall":
-            uninstall()
+            uninstall(ssh_config_only=args.ssh_config, restart=not args.no_restart and not args.ssh_config)
         elif args.cmd == "rollback":
-            rollback()
+            rollback(restart=not args.no_restart)
         else:
             print(json.dumps(status(), indent=1))
     except InstallError as e:

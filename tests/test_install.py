@@ -378,3 +378,141 @@ def test_askpass_plugin_calls_the_installed_auth_turn(home: Path) -> None:
     assert paths.read_text() == f'// Written by install.py: the installed launchers.\nvar authTurn = "{home}/.local/bin/auth-turn"\n'
     shell_qml = (home / ".config/omarchy/plugins/ntw.ssh-askpass/shell.qml").read_text()
     assert 'import "InstallPaths.js" as InstallPaths' in shell_qml
+
+
+
+USER_CONFIG = "Host lab jump\n  HostName 127.0.0.9\n  User root\n\nHost *.example\n  User nobody\n"
+
+
+def test_ssh_config_dry_run_then_include(home: Path) -> None:
+    cfg = home / ".ssh/config"
+    cfg.parent.mkdir(mode=0o700)
+    cfg.write_text(USER_CONFIG)
+    cfg.chmod(0o640)
+    out = Out()
+    install.install("t1", home=home, out=out, ssh_config=True)
+    lines = cfg.read_text().splitlines()
+    assert lines[:2] == [install.INCLUDE_COMMENT, f"Include {home}/.ssh/omarchy-auth-prompts.conf"]
+    assert cfg.read_text().endswith(USER_CONFIG)
+    assert oct(cfg.stat().st_mode & 0o777) == "0o640"
+    assert any("dry run: lab: label root@127.0.0.9, settings unchanged" in line for line in out.lines)
+    assert any("dry run: jump:" in line for line in out.lines)
+    assert install.status(home=home)["ssh_config"] == str(cfg)
+    install.install("t1", home=home, out=Out(), ssh_config=True)      # idempotent
+    assert cfg.read_text().count("Include ") == 1
+    install.uninstall(home=home, ssh_config_only=True, out=Out())
+    assert cfg.read_text() == USER_CONFIG
+    assert oct(cfg.stat().st_mode & 0o777) == "0o640"
+    assert (home / ".local/bin/auth-turn").exists()                    # nothing else removed
+
+
+def test_ssh_config_follows_a_symlink(home: Path, tmp_path: Path) -> None:
+    real = tmp_path / "dotfiles/ssh_config"
+    real.parent.mkdir()
+    real.write_text(USER_CONFIG)
+    link = home / ".ssh/config"
+    link.parent.mkdir(mode=0o700)
+    link.symlink_to(real)
+    install.install("t1", home=home, out=Out(), ssh_config=True)
+    assert link.is_symlink()
+    assert real.read_text().startswith(install.INCLUDE_COMMENT)
+    install.uninstall(home=home, out=Out())
+    assert link.is_symlink()
+    assert real.read_text() == USER_CONFIG
+
+
+def test_ssh_config_refused_when_the_dry_run_fails(home: Path) -> None:
+    cfg = home / ".ssh/config"
+    cfg.parent.mkdir(mode=0o700)
+    cfg.write_text("Host lab\n  NoSuchOption yes\n")
+    out = Out()
+    with pytest.raises(install.InstallError, match="refused"):
+        install.install("t1", home=home, out=out, ssh_config=True)
+    assert cfg.read_text() == "Host lab\n  NoSuchOption yes\n"
+    assert any("ssh -G failed with the Include" in line for line in out.lines)
+    assert "ssh_config" not in (install.load_manifest(install.Layout(home)) or {})
+
+
+def test_removing_the_include_keeps_later_edits(home: Path) -> None:
+    cfg = home / ".ssh/config"
+    cfg.parent.mkdir(mode=0o700)
+    cfg.write_text(USER_CONFIG)
+    install.install("t1", home=home, out=Out(), ssh_config=True)
+    cfg.write_text(cfg.read_text() + "Host added\n  User me\n")
+    install.uninstall(home=home, out=Out())
+    assert cfg.read_text() == "\n" + USER_CONFIG + "Host added\n  User me\n"
+
+
+def test_include_into_a_new_config_file(home: Path) -> None:
+    install.install("t1", home=home, out=Out(), ssh_config=True)
+    cfg = home / ".ssh/config"
+    assert oct(cfg.stat().st_mode & 0o777) == "0o600"
+    install.uninstall(home=home, out=Out())
+    assert not cfg.exists()
+
+
+def test_compare_yk_has_cred_before_activation(home: Path) -> None:
+    bindir = home / ".local/bin"
+    bindir.mkdir(parents=True)
+    old = bindir / "yk-has-cred"
+    old.write_text('#!/bin/sh\ncase $1 in *yk2) exit 0 ;; esac\nexit 1\n')
+    old.chmod(0o755)
+    amap = home / ".ssh/yubikey-aaguids"
+    amap.parent.mkdir(mode=0o700)
+    amap.write_text("# map\nff4dac45ede84ec2acedcf66103f4335 ~/.ssh/id_ed25519_sk_yk1\n"
+                    "d7781e5de35346aaafe23ca49f13332a ~/.ssh/id_ed25519_sk_yk2\n")
+    questions: list[str] = []
+
+    def no(question: str) -> bool:
+        questions.append(question)
+        return False
+
+    out = Out()
+    with pytest.raises(install.InstallError, match="not activated"):
+        install.install("t1", home=home, out=out, compare=True, ask=no)
+    assert questions == ["Activate release t1?"]
+    assert not install.Layout(home).current.exists()
+    assert old.read_text().startswith("#!/bin/sh\ncase")                  # untouched
+    rows = [line for line in out.lines if "id_ed25519_sk_yk" in line]
+    assert len(rows) == 2
+    assert rows[1].split()[1] == "offered"                               # the old one, for yk2
+
+    def yes(question: str) -> bool:
+        return True
+
+    install.install("t1", home=home, out=Out(), compare=True, ask=yes)
+    assert install.Layout(home).current.read_text() == "t1\n"
+
+
+def test_shell_restart_only_when_no_prompt_is_live(home: Path, tmp_path: Path,
+                                                   monkeypatch: pytest.MonkeyPatch) -> None:
+    calls = tmp_path / "restarts"
+    stub = tmp_path / "restart-shell"
+    stub.write_text(f"#!/bin/sh\necho restart >> {calls}\n")
+    stub.chmod(0o755)
+    card = tmp_path / "rt/ssh-askpass/r.0a1b2c3d4e5f"
+    card.parent.mkdir(parents=True)
+    card.touch()
+    out = Out()
+    install.install("t1", home=home, out=out, restart=True)
+    assert any("Restart the shell later" in line and "SSH askpass card" in line for line in out.lines)
+    card.unlink()
+    out = Out()
+    install.install("t1", home=home, out=out, restart=True)
+    assert "Shell restart skipped (test mode)." in out.lines            # no stub: nothing runs
+    monkeypatch.setenv("OMARCHY_AUTH_PROMPTS_RESTART_SHELL", str(stub))
+    install.install("t1", home=home, out=Out(), restart=True)
+    for _ in range(50):
+        if calls.exists():
+            break
+        subprocess.run(["sleep", "0.05"], check=True)
+    assert calls.read_text() == "restart\n"
+
+
+def test_cli_uninstall_ssh_config_only(home: Path) -> None:
+    install.install("t1", home=home, out=Out(), ssh_config=True)
+    assert install.main(["uninstall", "--ssh-config"]) == 0
+    assert not (home / ".ssh/config").exists()
+    assert (home / ".local/bin/auth-turn").exists()
+    assert install.main(["uninstall", "--no-restart"]) == 0
+    assert not (home / ".local/bin/auth-turn").exists()
