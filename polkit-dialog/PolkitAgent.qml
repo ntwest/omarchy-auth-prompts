@@ -19,6 +19,12 @@ Item {
   property color borderError: Color.polkit.borderError
   property var borderSpec: Border.surfaceSpec("polkit", errorFlash ? "border-error" : "border", errorFlash ? borderError : border, Math.max(1, Style.space(2)), "border-alpha")
   property color scrim: Color.polkit.scrim
+  // [polkit] label-style = "reverse" in shell.toml: the "Authorize running ..." label as a solid
+  // accent box with dark or light bold text, whichever reads better on the accent (added
+  // 2026-10-05, from ntw.ssh-askpass). Default "plain" is the stock look.
+  readonly property bool labelReversed: Color.pick("polkit.label-style", "plain") === "reverse"
+  readonly property real accentLuminance: 0.2126 * linear(accent.r) + 0.7152 * linear(accent.g) + 0.0722 * linear(accent.b)
+  readonly property color reversedLabelText: accentLuminance > 0.18 ? "#141414" : "#ffffff"
   readonly property int cornerRadius: Style.cornerRadius
   property int contentMargin: Style.spacing.panelPadding
   property int fieldHeight: Math.max(Style.space(42), Style.spacing.controlHeight)
@@ -140,6 +146,10 @@ Item {
   // Password mode is a wide field; fingerprint mode collapses to a square that
   // just frames the centered sensor icon.
   readonly property int cardWidth: waitingMode ? (showStatusText ? Math.max(cardHeight - hintHeight, Math.ceil(hintMetrics.advanceWidth) + contentMargin * 2) : cardHeight) : Math.min(Style.space(312), Math.max(Style.space(260), panel.width - Style.gapsOut * 2))
+
+  function linear(c) {
+    return c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4)
+  }
 
   function authorizationLabel(message) {
     return PolkitModel.authorizationLabel(message)
@@ -793,7 +803,7 @@ Item {
       anchors.bottom: card.top
       anchors.bottomMargin: Style.space(10)
       radius: root.cornerRadius
-      color: root.background
+      color: root.labelReversed ? root.accent : root.background
 
       Text {
         id: justificationText
@@ -802,7 +812,8 @@ Item {
         anchors.leftMargin: Style.space(12)
         anchors.rightMargin: Style.space(12)
         text: root.authorizationLabel(root.currentMessage)
-        color: root.foreground
+        color: root.labelReversed ? root.reversedLabelText : root.foreground
+        font.bold: root.labelReversed
         font.family: root.fontFamily
         font.pixelSize: Style.font.bodySmall
         horizontalAlignment: Text.AlignHCenter
