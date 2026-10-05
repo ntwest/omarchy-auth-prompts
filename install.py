@@ -20,6 +20,9 @@ top of ~/.ssh/config, only after a dry run of the gate against the user's own co
 `uninstall --ssh-config` takes it out again and changes nothing else), --compare-yk-has-cred
 (old and new yk-has-cred side by side, with the user present, before the release is activated).
 The shell is restarted only when no authentication prompt is live.
+
+The release holds a copy of this file and ~/.local/bin/omarchy-auth-prompts runs it, so status,
+uninstall and rollback work without the checkout; `install` runs only from a checkout.
 """
 
 from __future__ import annotations
@@ -55,6 +58,7 @@ PYTHON = "/usr/bin/python3"
 
 # Release contents, as globs relative to the repo. Later tasks add their files here.
 RELEASE_FILES: list[str] = [
+    "install.py",
     "lib/*.py",
     "polkit-dialog/fido_locks.py",
     "polkit-dialog/security-key-status.py",
@@ -79,6 +83,7 @@ LAUNCHERS: dict[str, str] = {
     "auth-turn": "bin/auth-turn",
     "omarchy-ssh-askpass": "bin/omarchy-ssh-askpass",
     "yk-ssh": "ssh-askpass/yk-ssh",
+    "omarchy-auth-prompts": "install.py",
 }
 # ~/.config/omarchy/plugins/<id> -> (release directory, files copied from it).
 PLUGINS: dict[str, tuple[str, list[str]]] = {
@@ -811,6 +816,9 @@ def status(*, home: Path | None = None) -> dict[str, object]:
 
 
 def main(argv: list[str]) -> int:
+    if argv == ["--version"]:
+        print(settings.release_version())
+        return 0
     p = argparse.ArgumentParser(prog="install.py", description=__doc__.splitlines()[0] if __doc__ else None)
     sub = p.add_subparsers(dest="cmd", required=True)
     i = sub.add_parser("install")
@@ -828,6 +836,8 @@ def main(argv: list[str]) -> int:
     args = p.parse_args(argv)
     try:
         if args.cmd == "install":
+            if (REPO / "VERSION").exists():
+                raise InstallError("install from a checkout: this copy is an installed release")
             version, dirty = source_version(REPO)
             if dirty and not args.allow_dirty:
                 raise InstallError(f"the working tree has uncommitted changes ({version}); "

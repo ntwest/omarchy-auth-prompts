@@ -710,3 +710,25 @@ def test_a_fifo_held_by_a_child_process_is_busy_and_an_orphan_is_not(tmp_path: P
         child.kill()
         child.wait()
     assert install.shell_busy() == []
+
+
+def test_the_installed_launcher_runs_status_and_uninstall_without_a_checkout(home: Path) -> None:
+    before = snapshot(home)
+    install.install("t1", home=home, out=Out())
+    lay = install.Layout(home)
+    launcher = lay.bin / "omarchy-auth-prompts"
+    assert os.access(launcher, os.X_OK)
+    assert (lay.releases / "t1/install.py").is_file()
+    assert str(install.REPO) not in launcher.read_text()
+    done = subprocess.run([str(launcher), "status"], capture_output=True, text=True, cwd="/",
+                          timeout=60, check=False, stdin=subprocess.DEVNULL)
+    assert done.returncode == 0, done.stderr
+    assert '"current": "t1"' in done.stdout
+    done = subprocess.run([str(launcher), "install"], capture_output=True, text=True, cwd="/",
+                          timeout=60, check=False, stdin=subprocess.DEVNULL)
+    assert done.returncode == 1
+    assert "install from a checkout" in done.stderr
+    done = subprocess.run([str(launcher), "uninstall", "--no-restart"], capture_output=True, text=True,
+                          cwd="/", timeout=60, check=False, stdin=subprocess.DEVNULL)
+    assert done.returncode == 0, done.stderr
+    assert snapshot(home) == before
