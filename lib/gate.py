@@ -27,16 +27,19 @@ from turns import Entry, TurnList, wait_turn
 SSH = "/usr/bin/ssh"
 PYTHON = "/usr/bin/python3"
 ENTRY = Path(__file__).resolve().parent.parent / "bin/auth-turn"
-SHELLS = frozenset({"sh", "bash", "dash", "zsh", "fish", "nu", "auth-turn", "python3"})
+SHELLS = frozenset({"sh", "bash", "dash", "zsh", "fish", "nu", "auth-turn", "python3", "ksh", "mksh",
+                    "ash", "csh", "tcsh", "xonsh", "elvish", "pwsh"})
 
 
 def find_ssh(pid: int) -> procs.Proc | None:
     """The ssh this gate runs for: the nearest ancestor (not `pid` itself) named ssh, when only
     shells sit between the gate and it (ssh runs Match exec through `sh -c`); else None."""
+    # ssh runs Match exec through $SHELL -c, so the user's own shell may sit in between
+    users = Path(os.environ.get("SHELL", "")).name[:15]
     for p in procs.ancestors(pid)[1:]:
         if p.comm == "ssh":
             return p
-        if p.comm not in SHELLS:
+        if p.comm not in SHELLS and not (users and p.comm == users):
             return None
     return None
 

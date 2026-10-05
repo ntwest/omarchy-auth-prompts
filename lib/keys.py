@@ -63,7 +63,7 @@ def parse_aaguid(info: str) -> str | None:
 def _boot_id() -> str:
     try:
         return (Path(procs.PROC) / "sys/kernel/random/boot_id").read_text().strip()
-    except OSError:
+    except (OSError, ValueError):
         return ""
 
 

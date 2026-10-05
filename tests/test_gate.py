@@ -110,6 +110,25 @@ def test_find_ssh_accepts_nested_shells(fake: FakeSystem) -> None:
     assert found.pid == 902
 
 
+def test_user_shells_between_gate_and_ssh_are_accepted(fake: FakeSystem, monkeypatch: pytest.MonkeyPatch) -> None:
+    chain(fake, ["ssh", "old-tower"])
+    fake.process(903, "sh", ppid=904)
+    fake.process(904, "tcsh", ppid=902)
+    fake.process(os.getpid(), "auth-turn", ppid=903)
+    found = gate.find_ssh(os.getpid())
+    assert found is not None
+    assert found.pid == 902
+    fake.process(904, "weirdsh", ppid=902)
+    assert gate.find_ssh(os.getpid()) is None
+    monkeypatch.setenv("SHELL", "/usr/bin/weirdsh")
+    found = gate.find_ssh(os.getpid())
+    assert found is not None
+    assert found.pid == 902
+    monkeypatch.setenv("SHELL", "/usr/bin/a-very-long-shell-name")   # comm is cut to 15 characters
+    fake.process(904, "a-very-long-shell-name", ppid=902)
+    assert gate.find_ssh(os.getpid()) is not None
+
+
 def test_stop_ssh_checks_the_start_time(fake: FakeSystem, monkeypatch: pytest.MonkeyPatch) -> None:
     fake.process(902, "ssh", ppid=1, start_ticks=778)   # the pid was reused: another process
     killed: list[tuple[int, int]] = []

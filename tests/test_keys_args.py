@@ -120,3 +120,16 @@ def test_replug_memory_does_not_cross_a_reboot(fake: FakeSystem) -> None:
     assert not turn(7, "boot-a")
     assert turn(5, "boot-a")        # same plug-in: blocked
     assert not turn(5, "boot-b")    # same path and busnum:devnum after a reboot: a new plug-in
+
+
+def test_unreadable_boot_id_is_empty(fake: FakeSystem) -> None:
+    fake.hidraw("hidraw2", FIDO, usb=(3, 7))
+    identity = keys.plug_identity(str(fake.dev / "hidraw2"))
+    assert identity is not None
+    assert identity[1] == ":3:7"                                   # no boot_id file
+    boot = fake.proc / "sys/kernel/random/boot_id"
+    boot.parent.mkdir(parents=True)
+    boot.write_bytes(b"\xff\xfe\n")                                # not UTF-8
+    identity = keys.plug_identity(str(fake.dev / "hidraw2"))
+    assert identity is not None
+    assert identity[1] == ":3:7"
