@@ -118,6 +118,8 @@ def test_python_launchers_print_the_release_version(home: Path, tmp_path: Path,
     monkeypatch.setattr(install, "RELEASE_FILES", ["tools/prog"])
     monkeypatch.setattr(install, "LAUNCHERS", {"prog": "tools/prog"})
     monkeypatch.setattr(install, "PLUGINS", {})
+    monkeypatch.setattr(install, "VERIFY", [])
+    monkeypatch.setattr(install, "HOME_TEMPLATES", {})
     install.install("t1", home=home, source=python_source(tmp_path, None), out=Out())
     lay = install.Layout(home)
     assert install.is_python(lay.releases / "t1/tools/prog")
@@ -130,6 +132,8 @@ def test_a_python_launcher_with_the_wrong_version_fails_verify(home: Path, tmp_p
     monkeypatch.setattr(install, "RELEASE_FILES", ["tools/prog"])
     monkeypatch.setattr(install, "LAUNCHERS", {"prog": "tools/prog"})
     monkeypatch.setattr(install, "PLUGINS", {})
+    monkeypatch.setattr(install, "VERIFY", [])
+    monkeypatch.setattr(install, "HOME_TEMPLATES", {})
     with pytest.raises(install.InstallError):
         install.install("t1", home=home, source=python_source(tmp_path, "other"), out=Out())
     assert not install.Layout(home).bin.exists()
@@ -350,3 +354,19 @@ def test_cli_status_and_uninstall(home: Path, capsys: pytest.CaptureFixture[str]
     assert '"current": "t1"' in capsys.readouterr().out
     assert run(["uninstall"]) == 0
     assert not (home / ".local/share/omarchy-auth-prompts").exists()
+
+
+def test_ssh_conf_runs_the_installed_gate(home: Path, tmp_path: Path) -> None:
+    install.install("t1", home=home, out=Out())
+    conf = home / ".ssh/omarchy-auth-prompts.conf"
+    text = conf.read_text()
+    assert f"'{home}/.local/bin/auth-turn'" in text
+    assert "@BIN@" not in text
+    assert oct(conf.stat().st_mode & 0o777) == "0o600"
+    assert oct((home / ".ssh").stat().st_mode & 0o777) == "0o700"
+    cfg = tmp_path / "ssh_config"
+    cfg.write_text(f"Include {conf}\nHost lab\n  HostName 127.0.0.9\n  User root\n")
+    done = subprocess.run(["/usr/bin/ssh", "-F", str(cfg), "-G", "lab"], capture_output=True,
+                          text=True, timeout=30, check=False, stdin=subprocess.DEVNULL)
+    assert done.returncode == 0, done.stderr
+    assert "hostname 127.0.0.9" in done.stdout.splitlines()

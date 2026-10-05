@@ -1,0 +1,7 @@
+# omarchy-auth-prompts: security-key ssh logins take turns with other authentication prompts.
+# Written by install.py from ssh/omarchy-auth-prompts.conf.in; do not edit.
+# The block never matches, so it sets nothing: it only runs the gate while ssh reads its config,
+# before any key is touched. Opt a host out with "Tag no-auth-turn" in a Host block placed BEFORE
+# the Include line in ~/.ssh/config, or with `ssh -P no-auth-turn`. /bin/sh runs the gate whatever
+# the login shell is; without an executable auth-turn the test fails and nothing happens.
+Match !tagged no-auth-turn exec "/bin/sh -c 'test -x \"$0\" && exec \"$0\" ssh-gate \"$1\" \"$2\" \"$3\"; exit 1' '@BIN@/auth-turn' '%r@%h' '%n' '%p'"

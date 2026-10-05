@@ -50,6 +50,8 @@ RELEASE_FILES: list[str] = [
     "polkit-dialog/manifest.json",
     "bin/pkexec-queued",
     "bin/yk-has-cred",
+    "bin/auth-turn",
+    "ssh/omarchy-auth-prompts.conf.in",
     "ssh-askpass/omarchy-ssh-askpass",
     "ssh-askpass/yk-ssh",
     "ssh-askpass/plugin/shell.qml",
@@ -59,6 +61,7 @@ RELEASE_FILES: list[str] = [
 LAUNCHERS: dict[str, str] = {
     "pkexec-queued": "bin/pkexec-queued",
     "yk-has-cred": "bin/yk-has-cred",
+    "auth-turn": "bin/auth-turn",
     "omarchy-ssh-askpass": "ssh-askpass/omarchy-ssh-askpass",
     "yk-ssh": "ssh-askpass/yk-ssh",
 }
@@ -71,9 +74,13 @@ PLUGINS: dict[str, tuple[str, list[str]]] = {
 # Plugin files generated at install, "{bin}" replaced by ~/.local/bin: plugin id -> name -> text.
 PLUGIN_GENERATED: dict[str, dict[str, str]] = {}
 # Files under HOME rendered from a release template, "@BIN@" replaced by ~/.local/bin.
-HOME_TEMPLATES: dict[str, str] = {}
+HOME_TEMPLATES: dict[str, str] = {
+    ".ssh/omarchy-auth-prompts.conf": "ssh/omarchy-auth-prompts.conf.in",
+}
 # Extra checks run against the staged release (first word: a release-relative program).
-VERIFY: list[list[str]] = []
+VERIFY: list[list[str]] = [
+    ["bin/auth-turn", "self-test"],
+]
 
 ENV_FILE = ".config/uwsm/env.d/50-omarchy-auth-prompts"
 _VERSION_OK = re.compile(r"^[A-Za-z0-9._+-]{1,64}$")
