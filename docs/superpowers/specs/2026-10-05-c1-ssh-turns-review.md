@@ -84,3 +84,76 @@ experiments. The design was rewritten in response (same file, next commit).
 ## Process note
 
 One reviewer ran `ssh -V` (prints the version, no connection, no key) despite its read-only rules.
+
+---
+
+# Red-team review of the C1 plan (2026-10-05, plan at `182744f`, spec v2)
+
+Three reviews: code correctness (ran every task's code in a temp copy; 84 tests pass after the
+fixes below), spec fidelity and live-machine safety, and real OpenSSH 10.5 behaviour (a throwaway
+localhost sshd, ordinary keys, `ssh -F`, `HOME` in a temp dir). The code reviewer's first run of
+`test_cli` sent **one real desktop notification** before it stubbed the notifier. Spec v3 answers
+the design items; the plan revision answers the rest.
+
+## Design (spec v3)
+
+- **Blocker: the watchdog released the turn mid-PIN.** ssh signs once without a PIN (helper #1),
+  asks for the PIN with no helper running, then signs again (helper #2); the 2 s idle rule
+  ignored prompts, and the terminal-read pause missed the dialog (askpass wait is
+  `anon_pipe_read`; tty host-key question `wait_woken`; running session `poll_schedule_timeout`).
+  Fix: an open prompt (an askpass child of ssh, or a terminal read) pauses idle and grace.
+- **Blocker: `make test` read the real YubiKey** (`fido2-token -I` through the real gate) and sent
+  real notifications; the pkexec shell test wrote the real events log. Fix: test mode.
+- Turns could be held forever at an abandoned terminal question (grace paused, no helper):
+  absolute cap; kill cap from the first helper.
+- The replug notice could never fire (one PIN try per login): compare across turns per plug-in.
+- `ssh -O check -l -p host` dropped `-F`/`-o ControlPath`/`-S` and read the default config;
+  Task 12's own ControlMaster test failed (2 registrations). Fix: connect to `-G`'s `controlpath`.
+- Env variables steered production (runtime/state dirs, timings, log file): honour only in test
+  mode.
+- Card text not plain text (QML `AutoText`); `clean()` left bidi/zero-width; prompt never
+  cleaned.
+- ssh re-parses options after the destination (`ssh host -G` printed the config): short-circuit
+  must look past it.
+- `Match exec` runs under `$SHELL -c`: wrap in `/bin/sh -c`.
+- Live tools symlinked into the working tree (Tasks 9–11 would change or break `pkexec-queued`,
+  the askpass and the plugin mid-plan): worktree development, a real installer.
+
+## Plan code and execution (plan revision)
+
+- Task 12's log snippet used `seq` before assignment (NameError swallowed by fail-open; test
+  `assert 0 == 1`).
+- Task 10's test read `args[2]`/`args[4]` instead of `args[1]`/`args[3]`: blocked 120 s.
+- Task 3: `@contextmanager … -> Iterator[None]` deprecated under the gate → `Generator[None]`;
+  `flock_held` counted waiters → holders only.
+- Tasks 7/8: a crash after `register` or a dead watchdog left the entry for the ssh's lifetime →
+  remove on exception, `finally` in the watchdog.
+- Task 9: any `auth-turn wait` failure became exit 75 → only 75 means timeout; else fall back.
+- Task 13 installer: a symlinked `~/.ssh/config` was truncated (reproduced); `--uninstall` failed
+  under `set -e` when the Include was the only line; uninstall did not restore the polkit copy or
+  the bash `yk-has-cred` (old-tower logins would lose their key). Replaced by `install.py`.
+- Task 1's polkit symlink switch: unnecessary in C1, risky (live polkit agent from a tree being
+  edited), weak pre-check and restart guard, no rollback. Moved into the installer.
+- Task 12: tmp ControlPath too long for a Unix socket; tests saw the real machine's helpers and
+  `~/.ssh/config` (no `HOME` override); thin timing margin in the pkexec test.
+- Lock taken blocking during ssh's config parse: deadline, fail open.
+- Performance: `busy.for_ssh` + `descendants` 27 ms per call on 723 processes; one scan per
+  poll, waiters at 250 ms.
+- Gate errors: ~35 basedpyright errors from monkeypatch lambdas in tests, `list` iterating a
+  `bool`, RUF100/SIM105, PTH111 in `yk_has_cred`, PTH123 in a test, Task 11 count 14 not 15,
+  Task 11 edit instructions would delete `replyPath`/`labelStyleOverride`, `events.event`'s
+  `wait=` missing from Interfaces, `bin/*` not covered by ruff/basedpyright.
+- Task 11 showed a realistic root PIN card on screen without the user: do it with the user,
+  labelled TEST.
+- Gate catches `Exception` only: catch `KeyboardInterrupt` too (a signal-killed exec makes ssh
+  `fatal`).
+
+## Confirmed by measurement
+
+`Match exec` runs once per connection (twice with canonicalisation or `Match final`); the gate's
+parent is ssh; ssh waits on it with no timeout; first-pass `%r`/`%p` are not final; `Tag` works
+only above the Include, `ssh -P` works; ProxyJump's inner ssh is a direct child and runs its gate
+after the outer gate returned; ControlPersist keeps the original pid and start time, with
+authentication before the fork; no `ssh-sk-helper` with ordinary keys; `ssh-sk-helper` is started
+once per signature (`client_converse`), not for loading key files; for keys in `ssh-agent` the
+helper is the agent's child. The Python `yk-has-cred` matches the bash semantics.

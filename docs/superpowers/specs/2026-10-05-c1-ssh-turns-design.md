@@ -1,25 +1,27 @@
 # C1: a shared turn list, gated from ssh's own config
 
-Status: **design v2, awaiting the user's review** (2026-10-05). v1 (commit `2b475fc`, a `yk-ssh`
-wrapper and a TOML config) was red-teamed; findings and what changed are in
-[`2026-10-05-c1-ssh-turns-review.md`](2026-10-05-c1-ssh-turns-review.md). Earlier context:
+Status: **design v3, awaiting the user's review** (2026-10-05). History: v1 (`2b475fc`, wrapper +
+TOML) red-teamed → [`2026-10-05-c1-ssh-turns-review.md`](2026-10-05-c1-ssh-turns-review.md); v2
+(`29275e9`, config gate) planned (`182744f`) and the plan red-teamed (three reviews, summarised in
+"What v3 changes" below). Earlier context:
 [`2026-10-05-auth-prompt-queue-review.md`](2026-10-05-auth-prompt-queue-review.md).
 
-Project C: **C1** (this, user-level only, no PAM), **C2** (polkit side: read-only PAM waiter and
-the polkit dialog's queue states), **C3** (optional PIN for polkit).
+Project C: **C1** (this, user-level only, no PAM), **C2** (polkit side: read-only PAM waiter, the
+polkit dialog's queue states, and the installer's `--system` mode), **C3** (optional polkit PIN).
 
 ## Goal
 
 1. Security-key SSH logins (from **any** ssh-based tool) and `pkexec-queued` requests take
    **one turn at a time**, in arrival order; never two live prompts; nothing silently lost.
-2. **Works with however the user has set up ssh**: any route (Tailscale, WireGuard, other VPNs,
-   ProxyJump, ProxyCommand, LAN), any key layout (per-pair, one key everywhere, certificates),
-   PIN optional or required, agents, enterprise brokers. Footprint in `~/.ssh/config`: **one
-   `Include` line**; nothing in it overrides a user setting.
-3. PIN tries on the SSH PIN card; a replug notice when the key's PIN is blocked until replug.
+2. **Works with however the user has set up ssh** (any route, key layout, PIN optional or
+   required, agents, enterprise brokers). Footprint in `~/.ssh/config`: **one `Include` line**;
+   nothing in it overrides a user setting.
+3. PIN tries on the SSH PIN card; a notice when the key's PIN needs a replug.
+4. **Installed as a release, never run from the working tree**; uninstall restores exactly what
+   was there before.
 
 Out of C1: polkit requests that bypass `pkexec-queued` (C2), the polkit dialog (C2), a polkit PIN
-(C3), installing `authorized_keys`/CAs on servers (`plans/ssh-login-keys.md`).
+(C3), `authorized_keys`/CAs on servers (`plans/ssh-login-keys.md`).
 
 ## Decisions carried in
 
@@ -29,191 +31,265 @@ Out of C1: polkit requests that bypass `pkexec-queued` (C2), the polkit dialog (
 | Escape | Cancels the live prompt only, no notification |
 | Notifications | Timeouts and system cancels only, naming the action and who asked |
 | SSH waiting for a turn | Up to 2 min, then the login is stopped with a notification |
-| Names | Runtime `/run/user/<uid>/omarchy-auth-prompts/`, persistent `~/.local/state/omarchy-auth-prompts/` |
+| Names | Runtime `/run/user/<uid>/omarchy-auth-prompts/`, state `~/.local/state/omarchy-auth-prompts/`, install `~/.local/share/omarchy-auth-prompts/` |
 | Language | Stdlib Python at `/usr/bin/python3 -I`; QML dialogs; strict gate; bash only for thin wrappers |
+
+## What v3 changes (from the plan's red team)
+
+1. **A prompt pauses the watchdog.** ssh signs once without a PIN (`ssh-sk-helper` #1), asks for
+   the PIN with **no helper running**, then signs again (#2). v2's 2 s idle rule released the turn
+   mid-PIN, and its terminal-read pause missed the dialog (ssh waits in `anon_pipe_read` on the
+   askpass child, not `wait_woken`). Measured: tty host-key question `wait_woken`; askpass
+   question `anon_pipe_read`; running session `poll_schedule_timeout`.
+2. **An absolute cap** so an abandoned question cannot hold the turn forever; the kill cap is
+   measured from the first key use, so a slow human does not eat it.
+3. **Test mode**: tests never read the real key, never notify the desktop, never write the real
+   state log; override variables work **only** in test mode.
+4. **The replug notice compares across turns** (ssh tries a PIN once per login, so the count never
+   drops by 3 inside one turn).
+5. **ControlMaster check by the resolved socket**, not `ssh -O check` (which dropped the user's
+   `-F`/`-o`/`-S` and failed its own integration test).
+6. **Plain text on cards**, Unicode format characters stripped, prompts cleaned.
+7. **A real installer** with a manifest, backups, rollback and a staged ssh-config step;
+   development happens in a git worktree, and live tools only change through the installer.
+8. Smaller: options after the destination (`ssh host -G`) short-circuit; the Match line runs
+   under `/bin/sh` (not the user's `$SHELL`); Ctrl-C in the gate is caught; the lock is taken
+   with a deadline (fail open); one `/proc` scan per poll, waiters poll at 250 ms; a crash after
+   registering removes the entry; `pkexec-queued` gives up (75) only on a real timeout.
 
 ## How ssh is gated
 
-`install` adds one line near the top of `~/.ssh/config`:
+The installer adds one line near the top of `~/.ssh/config` (staged, see Installer):
 
 ```
 Include ~/.ssh/omarchy-auth-prompts.conf
 ```
 
-which contains one block that **never matches**, so it applies no settings; it exists to run the
-gate during config parse, which happens before ssh touches any key:
+which contains one block that **never matches**, so it applies no settings:
 
 ```
-Match !tagged no-auth-turn exec "test -x ~/.local/bin/auth-turn && exec ~/.local/bin/auth-turn ssh-gate '%r@%h' '%n' '%p'; exit 1"
+Match !tagged no-auth-turn exec "/bin/sh -c 'test -x \"$0\" && exec \"$0\" ssh-gate \"$1\" \"$2\" \"$3\"; exit 1' <AUTH_TURN> '%r@%h' '%n' '%p'"
 ```
 
+(`<AUTH_TURN>` is the installed launcher's absolute path. ssh runs `exec` lines with `$SHELL -c`;
+the explicit `/bin/sh -c` keeps fish/nu users working.)
+
+- Measured on OpenSSH 10.5: it runs **once per connection** (twice with `CanonicalizeHostname`
+  or `Match final`), the gate's parent is ssh itself, and ssh **waits** for it (no timeout).
 - **Uninstalled tool**: the `test` fails, the block does not match, ssh behaves as without it.
-- **Opting a host out** (Tailscale SSH, Teleport, cloud brokers, anything that never uses the
-  key): `Tag no-auth-turn` in that host's block, or `ssh -P no-auth-turn`. Not needed for
-  correctness: a host whose ssh never starts `ssh-sk-helper` releases its turn after a short grace.
-- **Existing setups are untouched**: key selection (`Match exec yk-has-cred`, `IdentityFile`),
-  ControlMaster, ProxyJump, agents, certificates, `LocalCommand`.
+- **Opting a host out**: `Tag no-auth-turn` in a `Host` block **placed before** the `Include`
+  (a `Tag` set later in the file is not seen by this first-pass block — measured), or
+  `ssh -P no-auth-turn`. Not needed for correctness.
+- **Existing setups untouched**: key selection (`Match exec yk-has-cred`), ControlMaster,
+  ProxyJump, agents, certificates, `LocalCommand`.
 
-### `auth-turn ssh-gate` (always exits 1: "no match")
+### `auth-turn ssh-gate` (always exits 1)
 
-1. **Find its ssh**: walk parents to the nearest `ssh` process (Match exec runs under `sh -c`).
-2. **Short-circuit and exit** when that ssh's `/proc/<pid>/cmdline` has `-G`, `-O`, `-V` or `-Q`;
-   when an entry for this ssh pid already exists (config parsed twice: `final`, canonicalisation);
-   or when an **ancestor** ssh holds a live turn (ProxyJump's inner `ssh -W` shares the outer
-   turn).
-3. **ControlMaster**: if ssh's `-O check` succeeds for the same destination (run as
-   `ssh -O check -l <%r> -p <%p> <%n>`, recursion-safe because the inner gate exits at step 2),
-   a mux client will not authenticate: exit without a turn.
-4. **Register** a `kind: ssh` entry (pid = that ssh, its start time; label `%r@%h`; requester =
-   ssh's parent chain) and **wait** for its turn: until no earlier live entry, no live polkit
-   helper of this user (matched by `cmdline` `polkit-agent-helper-1` and its user argument), and
-   no live `ssh-sk-helper` of this user outside this ssh's process tree. Poll every 100 ms
-   without holding the lock. **2 min** → remove the entry, notify (action + requester), `SIGTERM`
-   the ssh with a message on its stderr, exit.
-5. **Inside the turn**: count FIDO devices from sysfs; with exactly one, read
-   `fido2-token -I` (`pin retries:`) into the entry. Never `fido2-token -L`.
-6. **Start the watchdog** (double-fork, `setsid`, stdio to `/dev/null`) and exit 1.
+1. **Find its ssh**: nearest ancestor whose comm is `ssh` (normally the direct parent).
+2. **Short-circuit** (exit at once) when that ssh never authenticates: `-G`, `-O`, `-V`, `-Q`
+   anywhere in its options — including options **after the destination**, which ssh re-parses;
+   when an entry for this ssh pid already exists (second parse); or when an **ancestor** ssh holds
+   a live turn (ProxyJump's inner `ssh -W` shares it; measured: inner ssh is a direct child).
+3. **Resolve** with `ssh -G <the ssh's own argv>` (safe: the gate and `yk-has-cred` short-circuit
+   on `-G`). First-pass `%r`/`%p` are not final (measured: `ntw@lab`, port 22 vs real 22931), so
+   the label is `user@hostname` from `-G`, falling back to `%r@%h`.
+4. **ControlMaster**: if `-G` gives a `controlpath` and that Unix socket accepts a connection,
+   the ssh will be a mux client and never authenticate: exit without a turn.
+5. **Register** a `kind: ssh` entry (pid and start time of that ssh; label; requester = ssh's
+   parent chain) and **wait** (poll 250 ms, lock not held while sleeping) until no earlier live
+   entry, no live polkit helper of this user, and no live `ssh-sk-helper` of this user outside
+   this ssh's tree. **2 min** → remove the entry, notify, `SIGTERM` the ssh with a stderr message.
+6. Inside the turn: with exactly one FIDO device (sysfs count), read `pin retries` with one
+   locking `fido2-token -I` into the entry, and compare with the last count recorded for that
+   device's current plug-in (see Replug notice).
+7. Start the watchdog (detached, own session, stdio to `/dev/null`), exit 1.
 
-### Watchdog: releasing the turn
+Any exception after step 5's register removes the entry before exiting; any exception at all
+exits 1. `KeyboardInterrupt` is caught too.
 
-Watches the ssh pid and its `ssh-sk-helper` children (`/proc`, every 100 ms). Removes the entry
-when the first of these happens:
+### Watchdog
 
-- an `ssh-sk-helper` of this ssh existed and none has run for **2 s** (key use is over, whether
-  authentication succeeded or not; ssh starts a new helper for each key operation);
-- **10 s** pass after the turn started without any `ssh-sk-helper` (a host that does not use a
-  security key, or a mux client that slipped past step 3). The grace pauses while ssh is blocked
-  reading its terminal (`/proc/<pid>/wchan` in a tty read: a host-key or password question), so a
-  slow human answer does not release the turn just before the key is used. Hosts known never to
-  use the key (GitHub with an agent key, brokers) can be tagged `no-auth-turn` to skip even this;
-- the ssh exits;
-- the **hard cap**: 3 min after the turn started while a helper is still running (an untouched
-  key, a stuck server). Then it kills that ssh's `ssh-sk-helper`s and the ssh, releases, and
-  notifies.
+Observes, every 100 ms, from **one `/proc` scan**: whether the ssh lives; its live
+`ssh-sk-helper` descendants; whether a **prompt is open** — the ssh has a live child that is
+neither `ssh-sk-helper` nor `ssh` (the askpass), or ssh's `wchan` is a terminal read
+(`n_tty_read`, `wait_woken`).
 
-With one FIDO device and a known count before the turn, a drop of 3 or more in `pin retries`
-(read again after release) triggers the replug notice: "Unplug and replug the key before trying
-again".
+Releases the turn (removes the entry) at the first of:
+
+- ssh exits;
+- **key use is over**: a helper was seen, none runs now, no prompt is open, for **2 s**;
+- **grace**: no helper ever seen, no prompt open, for **10 s** of accumulated time (a host that
+  never uses a security key, a mux client that slipped past step 4);
+- **absolute cap**: **10 min** since the turn started, whatever the state (an abandoned question).
+
+Kills (helpers, then ssh; SIGTERM then SIGKILL) and notifies when a helper has been running
+for more than **3 min** since the **first** helper appeared (an untouched key, a stuck server).
+Timers do not run while a prompt is open, except the absolute cap.
+
+The watchdog's own failure (crash, kill) removes the entry in a `finally`; at worst the entry
+dies with the ssh.
+
+### Replug notice
+
+Three wrong PINs in a row block the key's PIN until it is unplugged (CTAP2 `PIN_AUTH_BLOCKED`),
+but ssh tries one PIN per login and reports the block only as a generic error. So the gate keeps
+the last `pin retries` per device in `~/.local/state/omarchy-auth-prompts/pin-retries.json`, keyed
+by the device's sysfs path **and** its plug-in identity (USB devpath + the device's sysfs `busnum`/
+`devnum`, which change on replug). When a turn reads a count 3 or more below the recorded one for
+the same plug-in, it notifies: "Unplug and replug the security key". Counts are only read inside a
+turn, only with exactly one FIDO device.
 
 ## The turn list
 
 `/run/user/<uid>/omarchy-auth-prompts/turns/` (`0700`).
 
-- **Lock and order**: an exclusive `flock` on `turns/.lock` around every register, state change
-  and delete. Order is a counter in `.seq` (temp + rename; recovered as max entry seq + 1 if
-  missing or corrupt). Never sleep while holding the lock. Display-only readers do not lock.
-- **Entry** `turns/<seq>.json` (temp `.tmp-<pid>` + rename):
-
-  ```json
-  {"v": 1, "seq": 42, "kind": "ssh|pkexec", "state": "waiting|active|locked",
-   "label": "root@office-tower-omarchy", "requester": "claude (pid 4711) in kitty",
-   "pid": 5123, "pid_start": 98765, "pin_retries": 8}
-  ```
-
-- **Liveness**: `/proc/<pid>/stat` exists, start time (field 22, parsed after the last `)`)
-  equals `pid_start`, state not `Z`. A `pkexec` entry in `locked` state is live only while some
-  FLOCK on the inode of `pkexec.lock` exists (any pid: `flock(1)` holds it from a child).
-  Otherwise stale: re-checked under the lock, then removed. Stale `.tmp-<pid>` files removed too.
-- **Safe reads**: `O_RDONLY|O_NOFOLLOW|O_NONBLOCK`, regular file only, at most 4 KiB, parse
-  errors ignored.
-- **Text hygiene**: labels and requesters are stripped of control characters, markup-escaped,
-  capped at 120 characters wherever shown.
+- **Lock and order**: `flock` on `turns/.lock` taken **non-blocking with retries up to 2 s**,
+  then fail open (gate: no turn; pkexec-queued: plain flock). Order: counter in `.seq` (temp +
+  rename; recovered as max entry seq + 1). Never sleep while holding the lock.
+- **Entry** `turns/<seq>.json` (temp `.tmp-<pid>` + rename): `v, seq, kind (ssh|pkexec), state
+  (waiting|active|locked), label, requester, pid, pid_start, pin_retries?`.
+- **Liveness**: process alive with the same start time and not a zombie. A `pkexec` entry in
+  `locked` state lives while a **holder** (not a waiter) FLOCK on `pkexec.lock`'s inode exists.
+- **Safe reads**: `O_NOFOLLOW|O_NONBLOCK`, regular file, ≤ 4 KiB, parse errors ignored.
+- **Text hygiene** everywhere text is stored or shown: control characters and Unicode format
+  characters (category `Cf`: bidi, zero-width) removed, whitespace collapsed, ≤ 120 characters;
+  markup-escaped for notifications; QML always `Text.PlainText`.
 
 ## `pkexec-queued`
 
-Registers `kind: pkexec` (`pid` = its own bash `$$`, which becomes pkexec; label = the command;
-requester = its parent chain) via `auth-turn register`, waits via `auth-turn wait`, takes
-`pkexec.lock` with `flock`, marks the entry `locked`, then `exec pkexec`. The entry dies when
-pkexec's close-on-exec sweep drops the lock. If `auth-turn` is missing or fails, it falls back to
-today's plain `flock`. Timeout unchanged (exit 75).
+Registers `kind: pkexec` (pid `$$`, label the command), waits via `auth-turn wait`, takes
+`pkexec.lock`, marks `locked`, `exec pkexec`. **Exit 75 only when `wait` returns 75** (a real
+timeout); any other failure of `auth-turn` (missing, traceback, bad arguments) releases the entry
+if any and falls back to today's plain `flock`. The lock lives in the same runtime dir as the turn
+list.
 
 ## Askpass and the SSH dialog
 
-- `SSH_ASKPASS` points at `omarchy-ssh-askpass` (Python) **in the session environment**
-  (`install` offers to add it to Omarchy's uwsm env); `SSH_ASKPASS_REQUIRE` stays unset, so ssh
-  in a terminal still asks in the terminal and only tty-less ssh uses the dialog. Other programs
-  that use `SSH_ASKPASS` (`ssh-add`, git without a terminal) get the text mode.
-- The askpass is display-only. It finds **its parent ssh's turn entry** (pid and start time
-  match) for the label, the root warning and PIN tries; without a matching entry it shows the
-  prompt with "unverified" in place of the label and no tries line.
-- **PIN mode only** for `^Enter PIN for (ED25519|ECDSA)-SK key .+: $`; any other prompt is shown
-  as text, prefixed "Server asks:" when it carries ssh's `(user@host) ` server-prompt prefix.
-- PIN tries line (from the agreed preview): 4+ `8 PIN tries left` (muted), 2–3
-  `Only 3 PIN tries left` (error colour), 1 `Last try: wrong PIN erases key's logins` (error,
-  bold), unknown or 2+ keys plugged in → no line.
-- Queue line: the plugin runs `auth-turn list --json` on a 1 s timer only while its card is open.
-- FIFO moves under `…/omarchy-auth-prompts/ssh-askpass/`; the plugin's reply-path check follows.
+- Session `SSH_ASKPASS` (installer, optional; `SSH_ASKPASS_REQUIRE` unset): terminals still
+  prompt in the terminal; tty-less ssh uses the dialog; other programs' askpass prompts get text
+  mode.
+- Display only. Label, root warning and PIN tries come from **its parent ssh's turn entry**; with
+  no matching entry: "unverified host", the warning box reads "UNVERIFIED SSH PROMPT", no tries.
+  (A ProxyJump hop's inner ssh has no entry of its own: its prompts show as unverified — accepted,
+  documented.)
+- **PIN mode only** for `^Enter PIN for (ED25519|ECDSA)-SK key .+: $`; any `(user@host) …`
+  server prompt is text prefixed "Server asks:"; every prompt is cleaned before display.
+- PIN tries line: 4+ `8 PIN tries left` (muted), 2–3 `Only 3 PIN tries left` (error colour), 1
+  `Last try: wrong PIN erases key's logins` (error, bold); unknown or 2+ keys → none.
+- Queue line: `auth-turn list --json` every 1 s while the card is open.
+- FIFO under `…/omarchy-auth-prompts/ssh-askpass/`; the plugin accepts only that directory and
+  the askpass's own name pattern.
 
-## Code layout
+## Test mode
 
-Flat stdlib modules in `lib/` (`turns.py`, `procs.py`, `requester.py`, `events.py`, `keys.py`,
-plus `fido_locks.py` moved there with `polkit-dialog/fido_locks.py` left as a re-export);
-entry points in `bin/` (`auth-turn`, `omarchy-ssh-askpass`, `pkexec-queued`, `yk-has-cred`
-brought into the repo and switched to the sysfs count) that put their own `lib/` on `sys.path`.
-`make install-user` symlinks `bin/*` into `~/.local/bin`, symlinks both plugins (replacing the
-`ntw.polkit` copy, which `PluginRegistry` accepts), writes `~/.ssh/omarchy-auth-prompts.conf`,
-and **asks** before adding the `Include` line and the session `SSH_ASKPASS`. `make
-uninstall-user` reverses each step. No root; the `src/` package and root-owned install come with
-C2.
+Active only when `OMARCHY_AUTH_PROMPTS_TEST=1` **and** `OMARCHY_AUTH_PROMPTS_RUNTIME` points
+outside `/run/user/`. Then and only then are honoured: the runtime and state directory overrides,
+the timing overrides, the gate's registration log, and stub paths for `fido2-token`, the
+notifier and `omarchy-shell`. In test mode, if no stubs are given, key reads return "unknown" and
+notifications are skipped. Outside test mode all of these are ignored, so a leaked variable cannot
+split the queue, change timings or write to arbitrary files. `make test` sets test mode; the
+integration test also sets `HOME` to a temp dir and a short ControlPath directory under `/tmp`.
+
+## Installer (`install.py`)
+
+Stdlib Python in the repo; `make install`, `make uninstall`; subcommands `install`, `uninstall`,
+`rollback`, `status`, plus opt-in steps.
+
+- **Release copy**: `~/.local/share/omarchy-auth-prompts/releases/<version>/` (`git describe
+  --dirty --always`; a dirty tree is refused unless `--allow-dirty`), containing `lib/`, the
+  helpers from `polkit-dialog/`, entry scripts, and the ssh conf template. Byte-compiled at
+  install (`compileall`). `~/.local/share/omarchy-auth-prompts/current` names the active release
+  (a file, not a link).
+- **Launchers** in `~/.local/bin` (`auth-turn`, `omarchy-ssh-askpass`, `pkexec-queued`,
+  `yk-has-cred`, `yk-ssh`): small generated scripts that exec the current release's entry point.
+  **Plugins**: real copies of `polkit-dialog/` (QML, JS, helper scripts, manifest) and
+  `ssh-askpass/plugin/` into `~/.config/omarchy/plugins/ntw.polkit` and `ntw.ssh-askpass`, whose
+  helper scripts call the installed launchers by absolute path. No path points into the repo.
+- **Staged and atomic**: build the release in a temp dir beside the target, verify (byte-compile,
+  run each launcher's `--version`, run `auth-turn self-test` against a temp runtime dir), then
+  rename into place, then swap launchers and plugin copies (each written to a temp name and
+  renamed).
+- **Manifest** `~/.local/share/omarchy-auth-prompts/manifest.json`: every file installed with its
+  hash, and every file it **replaced** with a backup in
+  `~/.local/share/omarchy-auth-prompts/backups/<timestamp>/`. `uninstall` restores the backups
+  (the bash `yk-has-cred`, the previous plugin copies, the previous `pkexec-queued`, ssh config
+  and env file) and removes only files whose hash still matches what it installed (a hand-edited
+  file is kept and reported). `rollback` re-activates the previous release. `status` reports the
+  release, drift and the opt-in steps' state.
+- **Opt-in steps**, each separate, each refusable:
+  - `--ssh-config`: refused unless the **gate dry run** passes: a temp config with the `Include`
+    plus the user's real config included **after** it, used with `ssh -G` and with an `ssh -O
+    check` to a configured host (neither touches a key), showing the gate short-circuits and
+    resolves labels. Then writes the `Include` line at the top: follows a symlinked
+    `~/.ssh/config` to its target, writes a temp file and renames, keeps a backup, keeps mode
+    `0600`. Removing it is a separate step (`uninstall --ssh-config`) that restores nothing else.
+  - `--session-env`: writes `~/.config/uwsm/env.d/50-omarchy-auth-prompts` (needs a re-login).
+  - `--compare-yk-has-cred`: runs the old and new `yk-has-cred` for every key file in
+    `~/.ssh/yubikey-aaguids`, with the user present (each run is a locking `fido2-token -I`), and
+    shows the results side by side before the new one is activated.
+- **Shell restart**: only when no `pkexec`, no `polkit-agent-helper-1`, and no `ntw.ssh-askpass`
+  card is live; otherwise it prints "restart the shell later".
+- **C2 later**: the same installer gains `--system` for the root-owned PAM pieces, run through
+  `pkexec-queued`.
+
+## Development and execution
+
+All C1 work happens in a **git worktree** of this repo. The live machine changes only through
+`install.py` in the final task, with the user present. Today's development symlinks
+(`~/.local/bin/pkexec-queued`, `omarchy-ssh-askpass`, `yk-ssh`, the `ntw.ssh-askpass` plugin)
+stay as they are until the installer replaces them (and records them as replaced, so uninstall
+restores them).
 
 ## Events and notifications
 
 Writers append to `~/.local/state/omarchy-auth-prompts/events.log` and send the notification
-themselves (`omarchy-notification-send`, detached, absolute path). Kinds: `ssh-turn-timeout`,
-`ssh-hard-cap`, `ssh-pin-blocked`, `pkexec-turn-timeout`. Each names the action and requester.
-None for Escape.
+themselves (`omarchy-notification-send` by absolute path, detached). Kinds: `ssh-turn-timeout`,
+`ssh-hard-cap`, `ssh-pin-blocked`, `pkexec-turn-timeout`. None for Escape.
 
 ## Failure handling
 
 | Failure | Behaviour |
 |---|---|
-| Tool uninstalled / `auth-turn` broken | The Match block does not match (or the gate exits 1 on any exception): ssh as today |
-| Runtime dir unusable | Gate and `pkexec-queued` behave as today (no queue); one warning per hour in the log |
-| Watchdog dies | The entry dies with the ssh pid at the latest; the hard cap is lost for that login |
-| Stale entries, temp files | Removed under the lock |
+| Tool uninstalled / `auth-turn` broken | The Match block does not match (or the gate exits 1): ssh as today; `pkexec-queued` falls back to plain `flock` |
+| Turn lock busy > 2 s | Fail open (no turn) |
+| Runtime dir unusable | As today, no queue |
+| Gate or watchdog crash | Entry removed; at worst it dies with the ssh |
+| Prompt abandoned | Released at the 10 min absolute cap |
 | Two FIDO devices | Queue as normal; no tries line; no replug inference |
 | `fido2-token` missing | No tries line |
+| sk key held in `ssh-agent` | The helper runs under the agent, not ssh: the turn ends on grace; documented |
+| 12+ long non-key ssh sessions at once | Each releases after grace; none waits 2 min |
 
 ## Testing
 
-Automated (`make test`), no security key:
+Automated (`make test`, test mode only, no real key, no desktop notifications):
 
-- `turns`: concurrent registration from many processes keeps arrival order; staleness (dead,
-  reused pid, zombie, `locked` without a FLOCK); safe reads (FIFO, symlink, oversize); `.seq`
-  recovery; no sleeping under the lock.
-- Gate and watchdog against fake processes in a fake `/proc` and real child processes named
-  `ssh-sk-helper` (an executable copy under that name): release after helper idle, grace with no
-  helper, hard cap kills the right processes, ancestor sharing, short-circuit flags.
-- **Integration against a throwaway localhost `sshd`** (user-run, high port, ordinary ed25519
-  key, temp config with the `Include`): the gate runs once per connection despite double parse;
-  `-G`/`-O` short-circuit; ControlMaster second connection takes no turn; ProxyJump through a
-  second localhost sshd shares the turn; turn released by grace; `pkexec-queued` (fake pkexec)
-  waits behind a held SSH turn.
-- Askpass: PIN-prompt regex (including a server prompt containing "PIN"), entry lookup by parent
-  pid, text hygiene; plugin queue and tries text as pure JS functions.
+- `turns`: concurrent registration order, staleness (dead, reused pid, zombie, `locked` with only
+  a waiter), safe reads, `.seq` recovery, lock deadline.
+- Watchdog `decide()`: helper → prompt → helper keeps the turn (terminal and askpass); grace and
+  idle paused while a prompt is open; absolute cap; kill cap from first helper; a real-process
+  test of the kill.
+- Gate: short-circuits (incl. options after the destination), second parse, ancestor sharing,
+  ControlMaster by socket, label from `-G`, timeout stops the login, crash after register removes
+  the entry.
+- Integration against a localhost `sshd` (ordinary key, `HOME` and runtime in temp dirs, short
+  ControlPath dir under `/tmp`, stubbed `fido2-token` and notifier): one turn per connection,
+  `-G`/`-O`, ProxyJump sharing, ControlMaster takes no turn, `pkexec-queued` waits behind a held
+  turn, prompt-in-askpass keeps the turn (a stub askpass that sleeps).
+- `pkexec-queued`: as today plus waits behind ssh, falls back when `auth-turn` is missing or
+  crashes, 75 only on timeout.
+- Askpass and card: prompt classification, entry lookup, hygiene; JS model tests.
+- Installer in a temp `HOME`: install, re-install, upgrade, rollback, uninstall restoring every
+  backup, symlinked `~/.ssh/config`, refused `--ssh-config` when the dry run fails, drift report.
 - `make gate` clean.
 
-Live, with the user: (1) `ssh old-tower` from a terminal (prompts in the terminal, turn taken and
-released); (2) tty-less `ssh` (dialog with PIN tries); (3) SSH live, then `pkexec-queued`
-(waits, `Next:` line, then goes live); (4) `pkexec-queued` live, then `ssh` (waits); (5) a tagged
-`no-auth-turn` host; (6) git over ssh to a security-key host; (7) existing ControlMaster takes no
-turn.
-
-## Rollout
-
-1. `lib/` + `fido_locks` move + shims; `yk-has-cred` into the repo with the sysfs count; gate
-   green.
-2. `turns`, `procs`, `requester`, `events`, `auth-turn` (`register`, `wait`, `list`, `ssh-gate`,
-   watchdog) with tests, incl. the localhost-sshd integration.
-3. `pkexec-queued` joins.
-4. Python askpass and plugin changes; `make install-user`.
-5. User runs the install (Include line, session `SSH_ASKPASS`); live tests 1–7.
-6. Docs: README (setups, opting out, VPN/enterprise guidance, the `external`-login caveat),
-   `machines/omarchy-main.md`, skills.
+Live, with the user present, after `install.py install` (each prompt announced): slow PIN in the
+terminal and in the dialog (turn held throughout); host-key question in the dialog; SSH live then
+`pkexec-queued` (waits, `Next:` line); `pkexec-queued` live then ssh; a tagged host; git over ssh;
+existing ControlMaster takes no turn; `--compare-yk-has-cred`; then `--ssh-config` and
+`--session-env`; finally `uninstall` and `install` again to prove the round trip.
 
 ## Open questions
 
-- Grace and idle timings (10 s, 2 s) against real logins over the tailnet: measure in live
-  tests, adjust.
-- Whether Omarchy's session picks up `SSH_ASKPASS` from uwsm env for apps started before the
-  change (a re-login may be needed).
+- Grace and idle timings on real tailnet logins: measured in the live tests.
+- Exact `wchan` names on this kernel for a PIN prompt in a terminal (expected `wait_woken`).
