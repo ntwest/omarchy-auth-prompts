@@ -43,8 +43,10 @@ from typing import TYPE_CHECKING, NotRequired, TypedDict, cast
 REPO = Path(__file__).resolve().parent
 sys.path.insert(0, str(REPO / "lib"))
 
+import busy  # noqa: E402
 import procs  # noqa: E402
 import settings  # noqa: E402
+from turns import TurnList  # noqa: E402
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -516,7 +518,7 @@ def gate_dry_run(lay: Layout, out: Callable[[str], None]) -> bool:
         includes = [f"Include {gate_conf}"] + ([f"Include {user_cfg}"] if user_cfg.exists() else [])
         trial.write_text("\n".join(includes) + "\n")
         plain = str(user_cfg) if user_cfg.exists() else "/dev/null"
-        hosts = config_hosts(user_cfg.read_text()) if user_cfg.exists() else []
+        hosts = config_hosts(user_cfg.read_text(errors="replace")) if user_cfg.exists() else []
         ok = True
         for host in hosts or ["localhost"]:
             try:
@@ -584,9 +586,9 @@ def remove_include(lay: Layout, m: Manifest, out: Callable[[str], None]) -> None
                 target.unlink()
             out(f"  restored {target} as it was before the Include")
         else:
-            lines = data.decode(errors="replace").splitlines(keepends=True)
-            keep = [x for x in lines if x.rstrip("\n") not in (rec["line"], INCLUDE_COMMENT)]
-            write_atomic(target, "".join(keep).encode(), target.stat().st_mode & 0o777)
+            ours = (rec["line"].encode(), INCLUDE_COMMENT.encode())
+            keep = [x for x in data.splitlines(keepends=True) if x.rstrip(b"\r\n") not in ours]
+            write_atomic(target, b"".join(keep), target.stat().st_mode & 0o777)
             out(f"  removed the Include line from {target}; your other edits are kept")
     del m["ssh_config"]
     save_manifest(lay, m)
@@ -606,12 +608,18 @@ def compare_yk_has_cred(lay: Layout, m: Manifest, release: Path, out: Callable[[
     current = lay.bin / "yk-has-cred"
     old = Path(m["backups"].get(str(current), "")) if str(current) in m["files"] else current
     new = release / "bin/yk-has-cred"
+    pending = shell_busy()
+    pending += [f"{e['kind']} turn {e['seq']} ({e['label']})" for e in TurnList().live()]
+    pending += [f"ssh-sk-helper (pid {p.pid})" for p in busy.sk_helpers(procs.scan(), os.getuid(), set())]
+    if pending:
+        raise InstallError(f"finish the open authentication prompt first: {', '.join(pending)}")
     try:
         lines = (lay.home / ".ssh/yubikey-aaguids").read_text().splitlines()
     except OSError:
         out("  no ~/.ssh/yubikey-aaguids: nothing to compare")
         return
     keyfiles = [w[1] for w in (x.split() for x in lines) if len(w) == 2 and not w[0].startswith("#")]
+    out("Reading the security keys now (old and new yk-has-cred)...")
     out(f"  {'key file':<40} {'old':<10} new")
     for keyfile in keyfiles:
         path = str(lay.home / keyfile[2:]) if keyfile.startswith("~/") else keyfile

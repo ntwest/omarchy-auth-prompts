@@ -516,3 +516,129 @@ def test_cli_uninstall_ssh_config_only(home: Path) -> None:
     assert (home / ".local/bin/auth-turn").exists()
     assert install.main(["uninstall", "--no-restart"]) == 0
     assert not (home / ".local/bin/auth-turn").exists()
+
+
+def _compare_setup(home: Path) -> Path:
+    bindir = home / ".local/bin"
+    bindir.mkdir(parents=True)
+    log = home / "old-calls"
+    old = bindir / "yk-has-cred"
+    old.write_text(f"#!/bin/sh\necho \"$1\" >> {log}\nexit 0\n")
+    old.chmod(0o755)
+    amap = home / ".ssh/yubikey-aaguids"
+    amap.parent.mkdir(mode=0o700)
+    amap.write_text("ff4dac45ede84ec2acedcf66103f4335 ~/.ssh/id_ed25519_sk_yk1\n")
+    return log
+
+
+def _named_sleeper(tmp_path: Path, name: str) -> subprocess.Popen[bytes]:
+    d = tmp_path / f"bin-{name}"
+    d.mkdir()
+    prog = d / name
+    prog.write_bytes(Path("/usr/bin/sleep").read_bytes())
+    prog.chmod(0o755)
+    return subprocess.Popen([str(prog), "60"])
+
+
+def _fake_askpass(tmp_path: Path) -> subprocess.Popen[bytes]:
+    d = tmp_path / "bin-askpass"
+    d.mkdir()
+    prog = d / "omarchy-ssh-askpass"
+    prog.write_text("#!/bin/sh\nwhile true; do sleep 0.1; done\n")
+    prog.chmod(0o755)
+    return subprocess.Popen([str(prog)])
+
+
+def _wait_for(pid: int, comm: str | None = None) -> None:
+    for _ in range(100):
+        try:
+            data = Path(f"/proc/{pid}/comm").read_text().strip()
+        except OSError:
+            data = ""
+        if data and (comm is None or data == comm[:15]):
+            return
+        subprocess.run(["sleep", "0.05"], check=True)
+
+
+@pytest.mark.parametrize("busy_kind", ["pkexec", "askpass-process", "card", "turn", "sk-helper"])
+def test_compare_refuses_while_an_authentication_is_pending(
+        home: Path, tmp_path: Path, busy_kind: str) -> None:
+    log = _compare_setup(home)
+    child: subprocess.Popen[bytes] | None = None
+    try:
+        if busy_kind == "pkexec":
+            child = _named_sleeper(tmp_path, "pkexec")
+            _wait_for(child.pid, "pkexec")
+        elif busy_kind == "askpass-process":
+            child = _fake_askpass(tmp_path)
+            _wait_for(child.pid)
+        elif busy_kind == "card":
+            card = tmp_path / "rt/ssh-askpass/r.0a1b2c3d4e5f"
+            card.parent.mkdir(parents=True)
+            card.touch()
+        elif busy_kind == "turn":
+            import turns
+            turns.TurnList().register("ssh", os.getpid(), "lab", "me")
+        else:
+            child = _named_sleeper(tmp_path, "ssh-sk-helper")
+            _wait_for(child.pid, "ssh-sk-helper")
+        out = Out()
+        with pytest.raises(install.InstallError, match="finish the open authentication prompt first"):
+            install.install("t1", home=home, out=out, compare=True, ask=lambda q: True)
+        assert not log.exists()
+        assert not any("Reading the security keys" in x for x in out.lines)
+        assert not install.Layout(home).current.exists()
+    finally:
+        if child is not None:
+            child.kill()
+            child.wait()
+
+
+def test_compare_runs_both_when_nothing_is_pending(home: Path) -> None:
+    log = _compare_setup(home)
+    out = Out()
+    install.install("t1", home=home, out=out, compare=True, ask=lambda q: True)
+    assert "Reading the security keys now (old and new yk-has-cred)..." in out.lines
+    assert log.read_text().strip() == f"{home}/.ssh/id_ed25519_sk_yk1"
+    assert any("id_ed25519_sk_yk1" in x and "offered" in x for x in out.lines)
+
+
+def test_removing_the_include_is_byte_exact_with_latin1_and_crlf(home: Path) -> None:
+    cfg = home / ".ssh/config"
+    cfg.parent.mkdir(mode=0o700)
+    cfg.write_bytes(b"Host lab\r\n  HostName 127.0.0.9\r\n  # caf\xe9\r\n")
+    install.install("t1", home=home, out=Out(), ssh_config=True)
+    edited = cfg.read_bytes()
+    assert edited.startswith(install.INCLUDE_COMMENT.encode())
+    # an editor converted our two lines to CRLF and added a Latin-1 line
+    crlf = edited.replace(b"\n", b"\r\n").replace(b"\r\r\n", b"\r\n") + b"Host \xfc\r\n  User me\r\n"
+    cfg.write_bytes(crlf)
+    install.uninstall(home=home, out=Out())
+    ours = (install.INCLUDE_COMMENT.encode() + b"\r\n", install.include_line(install.Layout(home)).encode() + b"\r\n")
+    expected = crlf.replace(ours[0], b"", 1).replace(ours[1], b"", 1)
+    assert cfg.read_bytes() == expected
+    assert b"caf\xe9" in expected
+    assert b"Include" not in expected
+
+
+@pytest.mark.parametrize("who", ["pkexec", "polkit-agent-helper-1", "askpass"])
+def test_restart_guard_sees_live_prompt_processes(home: Path, tmp_path: Path,
+                                                  monkeypatch: pytest.MonkeyPatch, who: str) -> None:
+    calls = tmp_path / "restarts"
+    stub = tmp_path / "restart-shell"
+    stub.write_text(f"#!/bin/sh\necho restart >> {calls}\n")
+    stub.chmod(0o755)
+    monkeypatch.setenv("OMARCHY_AUTH_PROMPTS_RESTART_SHELL", str(stub))
+    child = _fake_askpass(tmp_path) if who == "askpass" else _named_sleeper(tmp_path, who)
+    try:
+        _wait_for(child.pid, None if who == "askpass" else who)
+        out = Out()
+        install.install("t1", home=home, out=out, restart=True)
+        line = next(x for x in out.lines if "Restart the shell later" in x)
+        assert f"pid {child.pid}" in line
+        assert ("omarchy-ssh-ask" if who == "askpass" else who[:15]) in line
+        subprocess.run(["sleep", "0.3"], check=True)
+        assert not calls.exists()
+    finally:
+        child.kill()
+        child.wait()
