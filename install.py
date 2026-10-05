@@ -658,7 +658,8 @@ def shell_busy() -> list[str]:
         if settings.test_mode() and procs.environ_value(p.pid, settings.RUNTIME_VAR) != str(settings.runtime_dir()):
             continue
         found.append(f"{p.comm} (pid {p.pid})")
-    if list((settings.runtime_dir() / "ssh-askpass").glob("r.*")):
+    # A FIFO nobody has open is left over from a killed askpass, not a live prompt.
+    if any(procs.holds_open(f) for f in (settings.runtime_dir() / "ssh-askpass").glob("r.*")):
         found.append("an SSH askpass card")
     return found
 

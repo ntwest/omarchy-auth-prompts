@@ -102,6 +102,26 @@ def connecting(pid: int) -> bool:
     return False
 
 
+def holds_open(path: Path) -> bool:
+    """True if a live process (one whose fd links we may read: our own) has `path` open."""
+    want = str(path)
+    try:
+        names = [p.name for p in Path(PROC).iterdir() if p.name.isdigit()]
+    except OSError:
+        return False
+    for name in names:
+        try:
+            for link in (Path(PROC) / name / "fd").iterdir():
+                try:
+                    if str(link.readlink()) == want:
+                        return True
+                except OSError:
+                    continue
+        except OSError:
+            continue
+    return False
+
+
 def environ_value(pid: int, name: str) -> str | None:
     """One variable of a process's starting environment (own processes only; else None)."""
     try:

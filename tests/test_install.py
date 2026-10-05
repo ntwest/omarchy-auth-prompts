@@ -492,10 +492,17 @@ def test_shell_restart_only_when_no_prompt_is_live(home: Path, tmp_path: Path,
     stub.chmod(0o755)
     card = tmp_path / "rt/ssh-askpass/r.0a1b2c3d4e5f"
     card.parent.mkdir(parents=True)
-    card.touch()
+    os.mkfifo(card)
     out = Out()
     install.install("t1", home=home, out=out, restart=True)
-    assert any("Restart the shell later" in line and "SSH askpass card" in line for line in out.lines)
+    assert "Shell restart skipped (test mode)." in out.lines            # an orphaned FIFO is not a prompt
+    fd = os.open(card, os.O_RDWR)                                        # held open: a live prompt
+    try:
+        out = Out()
+        install.install("t1", home=home, out=out, restart=True)
+        assert any("Restart the shell later" in line and "SSH askpass card" in line for line in out.lines)
+    finally:
+        os.close(fd)
     card.unlink()
     out = Out()
     install.install("t1", home=home, out=out, restart=True)
@@ -565,6 +572,7 @@ def test_compare_refuses_while_an_authentication_is_pending(
         home: Path, tmp_path: Path, busy_kind: str) -> None:
     log = _compare_setup(home)
     child: subprocess.Popen[bytes] | None = None
+    card_fd = -1
     try:
         if busy_kind == "pkexec":
             child = _named_sleeper(tmp_path, "pkexec")
@@ -575,7 +583,8 @@ def test_compare_refuses_while_an_authentication_is_pending(
         elif busy_kind == "card":
             card = tmp_path / "rt/ssh-askpass/r.0a1b2c3d4e5f"
             card.parent.mkdir(parents=True)
-            card.touch()
+            os.mkfifo(card)
+            card_fd = os.open(card, os.O_RDWR)
         elif busy_kind == "turn":
             import turns
             turns.TurnList().register("ssh", os.getpid(), "lab", "me")
@@ -589,6 +598,8 @@ def test_compare_refuses_while_an_authentication_is_pending(
         assert not any("Reading the security keys" in x for x in out.lines)
         assert not install.Layout(home).current.exists()
     finally:
+        if card_fd >= 0:
+            os.close(card_fd)
         if child is not None:
             child.kill()
             child.wait()
@@ -681,3 +692,21 @@ def test_unsafe_install_paths_are_refused_before_anything_is_written(tmp_path: P
     with pytest.raises(install.InstallError, match="unsafe character"):
         install.install("t1", home=odd, out=Out())
     assert list(odd.iterdir()) == []
+
+
+def test_a_fifo_held_by_a_child_process_is_busy_and_an_orphan_is_not(tmp_path: Path) -> None:
+    fifo = tmp_path / "rt/ssh-askpass/r.0a1b2c3d4e5f"
+    fifo.parent.mkdir(parents=True)
+    os.mkfifo(fifo)
+    assert install.shell_busy() == []
+    child = subprocess.Popen(["/usr/bin/python3", "-c", "import os,sys,time\n"
+                              "fd=os.open(sys.argv[1], os.O_RDWR); print('x', flush=True); time.sleep(30)",
+                              str(fifo)], stdout=subprocess.PIPE, text=True)
+    try:
+        assert child.stdout is not None
+        child.stdout.readline()
+        assert install.shell_busy() == ["an SSH askpass card"]
+    finally:
+        child.kill()
+        child.wait()
+    assert install.shell_busy() == []
