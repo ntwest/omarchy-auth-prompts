@@ -56,6 +56,7 @@ RELEASE_FILES: list[str] = [
     "ssh-askpass/yk-ssh",
     "ssh-askpass/plugin/shell.qml",
     "ssh-askpass/plugin/manifest.json",
+    "ssh-askpass/plugin/AskpassModel.js",
 ]
 # ~/.local/bin/<name> -> the release program it runs.
 LAUNCHERS: dict[str, str] = {
@@ -69,10 +70,14 @@ LAUNCHERS: dict[str, str] = {
 PLUGINS: dict[str, tuple[str, list[str]]] = {
     "ntw.polkit": ("polkit-dialog", ["PolkitAgent.qml", "PolkitModel.js", "fido_locks.py",
                                      "security-key-status.py", "pam-u2f-trace.py", "manifest.json"]),
-    "ntw.ssh-askpass": ("ssh-askpass/plugin", ["shell.qml", "manifest.json"]),
+    "ntw.ssh-askpass": ("ssh-askpass/plugin", ["shell.qml", "manifest.json", "AskpassModel.js"]),
 }
 # Plugin files generated at install, "{bin}" replaced by ~/.local/bin: plugin id -> name -> text.
-PLUGIN_GENERATED: dict[str, dict[str, str]] = {}
+PLUGIN_GENERATED: dict[str, dict[str, str]] = {
+    "ntw.ssh-askpass": {
+        "InstallPaths.js": "// Written by install.py: the installed launchers.\nvar authTurn = \"{bin}/auth-turn\"\n",
+    },
+}
 # Files under HOME rendered from a release template, "@BIN@" replaced by ~/.local/bin.
 HOME_TEMPLATES: dict[str, str] = {
     ".ssh/omarchy-auth-prompts.conf": "ssh/omarchy-auth-prompts.conf.in",

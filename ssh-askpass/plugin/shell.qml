@@ -2,7 +2,10 @@
 //
 // omarchy-ssh-askpass (OpenSSH's SSH_ASKPASS) summons this panel with a JSON
 // payload; nothing secret travels in it:
-//   {"mode":"pin"|"text"|"touch", "prompt":"...", "label":"...", "reply":"<fifo>"}
+//   {"mode":"pin"|"text"|"touch", "prompt":"...", "label":"...", "verified":bool,
+//    "serverPrompt":bool, "pinRetries":int, "keyCount":int, "labelStyle":"...", "reply":"<fifo>"}
+// The label is trusted only when "verified" (it came from the ssh's turn entry). All text is
+// shown as plain text.
 // For pin/text the typed answer goes back through the reply FIFO (a 0600 pipe in
 // a 0700 directory under $XDG_RUNTIME_DIR) on a child process's stdin, as
 // "OK:<answer>" or "CANCEL". Touch mode only shows the key; ssh ends it by
@@ -14,6 +17,8 @@ import Quickshell.Io
 import Quickshell.Wayland
 import qs.Commons
 import qs.Ui
+import "AskpassModel.js" as AskpassModel
+import "InstallPaths.js" as InstallPaths
 
 Item {
   id: root
@@ -46,6 +51,13 @@ Item {
   property string mode: "pin"
   property string prompt: ""
   property string label: ""
+  // The label came from the ssh's turn entry; false: "unverified host" and the warning box.
+  property bool verified: false
+  // A prompt the server sent (keyboard-interactive): shown as text, never in PIN mode.
+  property bool serverPrompt: false
+  property int pinRetries: -1
+  // "Next: ..." from `auth-turn list --json`, polled while the card is open.
+  property string queueText: ""
   property string replyPath: ""
   property bool submitted: false
   // "reverse" (accent fill, dark text) or "plain" (card background, accent text): [ssh-askpass]
@@ -61,23 +73,26 @@ Item {
     return keyCount > 1
   }
   readonly property bool labelReversed: (labelStyleOverride || Color.pick("ssh-askpass.label-style", "reverse")) !== "plain"
-  // The key file named by the PIN prompt, kept for the touch notice that follows it.
-  property string keyName: ""
-
   readonly property bool touchMode: mode === "touch"
-  // A login as root gets a warning under the card, in the theme's urgent colour.
-  readonly property bool rootLogin: /^root@/.test(label)
+  // A login as root gets a warning under the card, in the theme's urgent colour; so does a prompt
+  // with no matching turn entry, which could be anything.
+  readonly property bool rootLogin: !verified || /^root@/.test(label)
+  readonly property var pinInfo: AskpassModel.pinNote(mode === "pin" ? pinRetries : -1, keyCount)
+  readonly property bool pinNoteShown: pinInfo.level !== "none"
+  // Only a host-key question may be shown in clear; every other answer (PIN, server password,
+  // key passphrase) is masked, since the payload carries no echo flag.
+  readonly property bool clearText: mode === "text" && prompt.indexOf("(yes/no") !== -1
   // Same glyph and hint as the polkit dialog: [polkit] security-key-icon / -hint in shell.toml.
   readonly property string securityKeyGlyph: glyphFromSetting(Color.shellValues["polkit.security-key-icon"], "U+F43D")
   // Always shown (unlike polkit's optional hint): say what the touch is for.
   readonly property string touchHint: keyCount > 1 ? "Touch the blinking key to log in" : "Touch your YubiKey to log in"
   readonly property bool showStatusText: touchMode && touchHint.length > 0
-  readonly property int hintHeight: showStatusText ? Style.space(26) : 0
+  readonly property int hintHeight: (showStatusText || pinNoteShown) ? Style.space(26) : 0
   readonly property int cardHeight: fieldHeight + contentMargin * 2 + hintHeight
   readonly property int cardWidth: touchMode
     ? (showStatusText ? Math.max(cardHeight - hintHeight, Math.ceil(hintMetrics.advanceWidth) + contentMargin * 2) : cardHeight)
     : Math.min(Style.space(312), Math.max(Style.space(260), panel.width - Style.gapsOut * 2))
-  readonly property string placeholder: mode === "pin" ? "YubiKey PIN" : (prompt.trim() || "Answer")
+  readonly property string placeholder: AskpassModel.placeholder(mode, prompt, serverPrompt)
 
   function glyphFromSetting(value, fallback) {
     var s = String(value || "").trim()
@@ -96,11 +111,9 @@ Item {
   }
 
   // The label pill above the card, worded like polkit's "Authorize running ...":
-  // "Authorize SSH: root@office-tower-omarchy (key yk2)".
+  // "Authorize SSH: root@office-tower-omarchy", or "Authorize SSH: unverified host".
   function labelText() {
-    var text = "Authorize SSH: " + (label || "login")
-    if (keyName) text += " (key " + keyName + ")"
-    return text
+    return AskpassModel.labelText(label, verified)
   }
 
   function open(payloadJson) {
@@ -111,17 +124,16 @@ Item {
     var m = String(p.mode || "pin")
     mode = ["pin", "text", "touch"].indexOf(m) === -1 ? "pin" : m
     prompt = bounded(p.prompt, 300)
-    var nextLabel = bounded(p.label, 120)
-    // "Enter PIN for ED25519-SK key /home/ntw/.ssh/id_ed25519_sk_yk2: " names the key file.
-    var km = prompt.match(/key (\/\S+?):?\s*$/)
-    if (km) keyName = km[1].replace(/^.*\//, "").replace(/^id_[a-z0-9]+_sk_/, "")
-    else if (mode !== "touch" || nextLabel !== label) keyName = ""
-    label = nextLabel
+    label = bounded(p.label, 120)
+    verified = p.verified === true
+    serverPrompt = p.serverPrompt === true
     var n = Math.round(Number(p.keyCount))
     keyCount = isFinite(n) && n >= 0 && n < 100 ? n : 0
+    var r = Math.round(Number(p.pinRetries))
+    pinRetries = isFinite(r) && r >= 0 && r < 100 ? r : -1
     labelStyleOverride = ["reverse", "plain"].indexOf(String(p.labelStyle || "")) === -1 ? "" : String(p.labelStyle)
     replyPath = mode === "touch" ? "" : String(p.reply || "")
-    if (mode !== "touch" && !/^\/run\/user\/\d+\/ssh-askpass\/r\.[A-Za-z0-9]+$/.test(replyPath)) {
+    if (mode !== "touch" && !AskpassModel.replyPathOk(replyPath)) {
       console.warn("ntw.ssh-askpass: refusing reply path", replyPath)
       replyPath = ""
       return
@@ -136,6 +148,7 @@ Item {
   function close() {
     if (replyPath && !submitted) reply("CANCEL")
     opened = false
+    queueText = ""
     answerInput.text = ""
   }
 
@@ -150,7 +163,7 @@ Item {
     replyProc.message = message + "\n"
     // Only into an existing FIFO: if the askpass is gone, a plain redirect would create a regular
     // file holding the answer. The timeout covers a FIFO whose reader has already exited.
-    replyProc.command = ["timeout", "5", "sh", "-c", "[ -p \"$1\" ] && [ -O \"$1\" ] && cat > \"$1\"", "sh", replyPath]
+    replyProc.command = ["timeout", "5", "sh", "-c", "[ -p \"$1\" ] && [ -O \"$1\" ] && dd of=\"$1\" conv=nocreat status=none", "sh", replyPath]
     replyPath = ""
     replyProc.running = true
   }
@@ -180,6 +193,22 @@ Item {
       stdinEnabled = false
     }
     onExited: stdinEnabled = true
+  }
+
+  // The queue line: who waits behind this prompt, from the installed auth-turn (none from the repo).
+  Process {
+    id: queueProc
+    command: [InstallPaths.authTurn, "list", "--json"]
+    stdout: StdioCollector { id: queueOut; waitForEnd: true }
+    onExited: root.queueText = root.opened ? AskpassModel.nextLine(AskpassModel.queueEntries(queueOut.text)) : ""
+  }
+
+  Timer {
+    interval: 1000
+    repeat: true
+    triggeredOnStart: true
+    running: root.opened && InstallPaths.authTurn !== ""
+    onTriggered: if (!queueProc.running) queueProc.running = true
   }
 
   TextMetrics {
@@ -272,17 +301,32 @@ Item {
         font.pixelSize: Style.font.body
       }
 
+      Text {
+        visible: root.pinNoteShown
+        textFormat: Text.PlainText
+        anchors.horizontalCenter: parent.horizontalCenter
+        anchors.bottom: parent.bottom
+        anchors.bottomMargin: root.contentMargin
+        text: root.pinInfo.text
+        color: root.pinInfo.level === "muted" ? root.foreground : Color.polkit.textError
+        opacity: root.pinInfo.level === "muted" ? 0.66 : 1
+        font.bold: root.pinInfo.level === "critical"
+        font.family: root.fontFamily
+        font.pixelSize: Style.font.body
+      }
+
       Row {
         visible: !root.touchMode
         anchors.fill: parent
         anchors.topMargin: card.contentTopInset
         anchors.rightMargin: card.contentRightInset
-        anchors.bottomMargin: card.contentBottomInset
+        anchors.bottomMargin: card.contentBottomInset + (root.pinNoteShown ? root.hintHeight : 0)
         anchors.leftMargin: card.contentLeftInset
         spacing: Style.space(14)
 
         Text {
           // The key for a security key PIN, the padlock for anything else ssh asks.
+          textFormat: Text.PlainText
           text: root.mode === "pin" ? root.securityKeyGlyph : ""
           color: root.accent
           font.family: root.fontFamily
@@ -307,7 +351,7 @@ Item {
             selectedTextColor: root.foreground
             font.family: root.fontFamily
             font.pixelSize: Style.font.iconLarge
-            echoMode: root.mode === "pin" ? TextInput.Password : TextInput.Normal
+            echoMode: root.clearText ? TextInput.Normal : TextInput.Password
             passwordCharacter: "•"
             color: root.foreground
             cursorVisible: activeFocus && !root.submitted
@@ -382,6 +426,21 @@ Item {
       }
     }
 
+    Text {
+      visible: root.queueText.length > 0
+      textFormat: Text.PlainText
+      width: Math.min(implicitWidth, panel.width - Style.gapsOut * 2)
+      anchors.horizontalCenter: card.horizontalCenter
+      anchors.top: card.bottom
+      anchors.topMargin: Style.space(10)
+      text: root.queueText
+      color: root.foreground
+      opacity: 0.8
+      elide: Text.ElideRight
+      font.family: root.fontFamily
+      font.pixelSize: Style.font.bodySmall
+    }
+
     // Between the "Authorize SSH" pill and the card.
     Rectangle {
       id: rootWarningBox
@@ -402,7 +461,7 @@ Item {
         anchors.fill: parent
         anchors.leftMargin: Style.space(12)
         anchors.rightMargin: Style.space(12)
-        text: "!! SSH ROOT ACCESS REQUESTED !!"
+        text: root.verified ? "!! SSH ROOT ACCESS REQUESTED !!" : "!! UNVERIFIED SSH PROMPT !!"
         color: Color.pick("ssh-askpass.root-warning-text", "#ffffff")
         font.family: root.fontFamily
         font.pixelSize: Style.font.body

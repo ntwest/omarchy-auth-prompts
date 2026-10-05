@@ -370,3 +370,11 @@ def test_ssh_conf_runs_the_installed_gate(home: Path, tmp_path: Path) -> None:
                           text=True, timeout=30, check=False, stdin=subprocess.DEVNULL)
     assert done.returncode == 0, done.stderr
     assert "hostname 127.0.0.9" in done.stdout.splitlines()
+
+
+def test_askpass_plugin_calls_the_installed_auth_turn(home: Path) -> None:
+    install.install("t1", home=home, out=Out())
+    paths = home / ".config/omarchy/plugins/ntw.ssh-askpass/InstallPaths.js"
+    assert paths.read_text() == f'// Written by install.py: the installed launchers.\nvar authTurn = "{home}/.local/bin/auth-turn"\n'
+    shell_qml = (home / ".config/omarchy/plugins/ntw.ssh-askpass/shell.qml").read_text()
+    assert 'import "InstallPaths.js" as InstallPaths' in shell_qml

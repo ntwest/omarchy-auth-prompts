@@ -1,0 +1,55 @@
+// Text rules for the SSH askpass card. Pure functions, shared by shell.qml and test-model.js.
+
+// The PIN tries line: shown only for a PIN prompt with exactly one key plugged in.
+function pinNote(retries, keyCount) {
+  var n = Number(retries)
+  if (!isFinite(n) || n < 0 || keyCount !== 1) return {text: "", level: "none"}
+  if (n <= 1) return {text: "Last try: wrong PIN erases key's logins", level: "critical"}
+  if (n <= 3) return {text: "Only " + n + " PIN tries left", level: "warn"}
+  return {text: n + " PIN tries left", level: "muted"}
+}
+
+// `auth-turn list --json` output -> its entries (an empty list for anything unexpected).
+function queueEntries(text) {
+  try {
+    var data = JSON.parse(String(text || ""))
+    return data && Array.isArray(data.entries) ? data.entries : []
+  } catch (e) {
+    return []
+  }
+}
+
+// Who is waiting behind the live prompt: "Next: <label> (<requester>) · +N more".
+function nextLine(entries) {
+  var waiting = (entries || []).filter(function(e) { return e && e.state === "waiting" })
+  if (waiting.length === 0) return ""
+  var first = waiting[0]
+  var text = "Next: " + String(first.label || "") + " (" + String(first.requester || "") + ")"
+  if (waiting.length > 1) text += " · +" + (waiting.length - 1) + " more"
+  return text
+}
+
+function labelText(label, verified) {
+  return "Authorize SSH: " + (verified && label ? label : "unverified host")
+}
+
+function placeholder(mode, prompt, serverPrompt) {
+  if (mode === "pin") return "YubiKey PIN"
+  return (serverPrompt ? "Server asks: " : "") + (String(prompt || "").trim() || "Answer")
+}
+
+// Only the askpass's own FIFOs: /run/user/<uid>/omarchy-auth-prompts/ssh-askpass/r.<12 hex>.
+function replyPathOk(path) {
+  return /^\/run\/user\/\d+\/omarchy-auth-prompts\/ssh-askpass\/r\.[0-9a-f]{12}$/.test(String(path || ""))
+}
+
+if (typeof module !== "undefined" && module.exports) {
+  module.exports = {
+    pinNote: pinNote,
+    queueEntries: queueEntries,
+    nextLine: nextLine,
+    labelText: labelText,
+    placeholder: placeholder,
+    replyPathOk: replyPathOk
+  }
+}
