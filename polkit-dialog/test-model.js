@@ -89,7 +89,8 @@ check(m.securityKeyOrphaned({holders: [{comm: "polkit-agent-he", ageMs: null}]},
 check(m.securityKeyOrphaned({holders: []}, 500, 300), false, "no holders")
 check(m.securityKeyStatusText({keyMode: true, hint: "Touch your security key"}), "Touch your security key", "key mode shows hint")
 check(m.securityKeyStatusText({keyMode: true, hint: ""}), "", "key mode, hint off")
-check(m.securityKeyStatusText({pending: true, orphaned: true, revealed: false}), "Key busy: touch it to clear", "orphan shows at once")
+check(m.securityKeyStatusText({pending: true, orphaned: true, revealed: false}),
+  "Key held by a cancelled request\nTouch to release it (it will not run), or wait ~30 s", "orphan shows at once")
 check(m.securityKeyStatusText({pending: true, otherHolder: "ssh", revealed: false}), "Key in use by ssh \u2014 waiting", "other holder shows at once")
 check(m.securityKeyStatusText({pending: true, otherHolder: "ssh", orphaned: true}), "Key in use by ssh \u2014 waiting", "never suggest a touch while another program holds the key")
 check(m.securityKeyStatusText({pending: true, revealed: false, deviceCount: 1}), "", "pending, not revealed")
@@ -163,5 +164,24 @@ check(m.fidoDeviceCount("0"), 0, "zero")
 check(m.fidoDeviceCount("/dev/hidraw0: vendor=0x1050, product=0x0406\n"), 1, "old fido2-token format still parses")
 check(m.fidoDeviceCount("Traceback (most recent call last):"), 0, "a traceback counts as zero, not NaN")
 check(m.fidoDeviceCount(""), 0, "empty counts as zero")
+
+// --- 2026-10-05: the orphan card says what the notification said, and which request -------------
+const RELEASE = "\nTouch to release it (it will not run), or wait ~30 s"
+check(m.securityKeyOrphanText("Authorize running '/usr/bin/true demo-A'"),
+  "Key held by the cancelled request '/usr/bin/true demo-A'" + RELEASE, "names the cancelled command")
+check(m.securityKeyOrphanText(""), "Key held by a cancelled request" + RELEASE, "unknown label")
+check(m.securityKeyOrphanText("Mount a filesystem"),
+  "Key held by the cancelled request 'Mount a filesystem'" + RELEASE, "non-pkexec action text is used as is")
+const longCmd = "Authorize running '/usr/bin/bash /tmp/claude-1000/-home-ntw-machine-configuration-omarchy-main/09a85a46/scratchpad/root-docker.sh'"
+const longLine = m.securityKeyOrphanText(longCmd).split("\n")[0]
+check(longLine.length <= 90, true, "long command is shortened")
+check(longLine.indexOf("\u2026") > 0 && longLine.endsWith("root-docker.sh'"), true, "shortened in the middle, keeps the end")
+check(m.securityKeyStatusText({pending: true, orphaned: true, cancelledLabel: "Authorize running '/usr/bin/true x'"}),
+  "Key held by the cancelled request '/usr/bin/true x'" + RELEASE, "status text carries the cancelled label")
+check(m.securityKeyStatusText({pending: true, revealed: true, deviceCount: 1, orphaned: true, riskyOpener: "brave"}).indexOf("\n"), -1,
+  "risky-opener text stays one line")
+check(m.longestLine("ab\nabcd\nc"), "abcd", "longest line")
+check(m.lineCount("a\nb"), 2, "two lines")
+check(m.lineCount(""), 1, "empty is one line")
 
 console.log(passed + " model tests pass")

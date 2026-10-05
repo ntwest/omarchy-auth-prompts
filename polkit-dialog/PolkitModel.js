@@ -212,9 +212,38 @@ function securityKeyStatusText(state) {
       + (state.orphaned ? " \u2014 touch it to clear" : "")
   }
   if (state.otherHolder) return "Key in use by " + state.otherHolder + " \u2014 waiting"
-  if (state.orphaned) return "Key busy: touch it to clear"
+  if (state.orphaned) return securityKeyOrphanText(state.cancelledLabel)
   if (!state.revealed) return ""
   return state.deviceCount > 0 ? "Waiting for security key" : "Waiting for authentication"
+}
+
+// The card's two lines while a cancelled request's pam_u2f still holds the key: what the "Security
+// key still waiting" notification says, plus which request. The touch goes to the cancelled
+// request, which polkit refuses ("No session for cookie"), so it never runs.
+function securityKeyOrphanText(cancelledLabel) {
+  var label = String(cancelledLabel || "")
+  var match = label.match(/^Authorize running '(.*)'$/)
+  var what = match ? match[1] : label
+  var first = what ? "Key held by the cancelled request '" + shortenMiddle(what, 48) + "'"
+                   : "Key held by a cancelled request"
+  return first + "\nTouch to release it (it will not run), or wait ~30 s"
+}
+
+// Keep the start and the end, which carry the program and the script or argument that matter.
+function shortenMiddle(text, max) {
+  var s = String(text || "")
+  if (s.length <= max) return s
+  var keepEnd = Math.ceil((max - 1) * 0.6)
+  var keepStart = max - 1 - keepEnd
+  return s.slice(0, keepStart) + "\u2026" + s.slice(s.length - keepEnd)
+}
+
+function lineCount(text) {
+  return String(text || "").split("\n").length
+}
+
+function longestLine(text) {
+  return String(text || "").split("\n").reduce(function(a, b) { return b.length > a.length ? b : a }, "")
 }
 
 // omarchy-hyprland-session-locked exit status: 0 locked, 1 unlocked, anything else unknown. Unknown
@@ -282,6 +311,10 @@ if (typeof module !== "undefined") {
     securityKeyRiskyOpener: securityKeyRiskyOpener,
     securityKeyRiskyText: securityKeyRiskyText,
     securityKeyStatusText: securityKeyStatusText,
+    securityKeyOrphanText: securityKeyOrphanText,
+    shortenMiddle: shortenMiddle,
+    lineCount: lineCount,
+    longestLine: longestLine,
     authorizationLabel: authorizationLabel
   }
 }

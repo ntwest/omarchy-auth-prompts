@@ -126,7 +126,8 @@ Item {
     riskyOpener: securityKeyRiskyOpener,
     otherHolder: securityKeyOtherHolder,
     revealed: pendingRevealed,
-    deviceCount: securityKeyDeviceCount
+    deviceCount: securityKeyDeviceCount,
+    cancelledLabel: cancelledLabel
   })
   readonly property bool showStatusText: waitingMode && statusText.length > 0
   // Under the password field: why PAM skipped a plugged-in key without asking for a touch.
@@ -139,7 +140,8 @@ Item {
   readonly property bool showPasswordNote: !waitingMode && passwordNote.length > 0
   // security-key-icon-blink = always | multiple | never (default multiple).
   readonly property bool blinkSecurityKeyIcon: showSecurityKeyGlyph && PolkitModel.securityKeyBlink(Color.shellValues["polkit.security-key-icon-blink"], securityKeyDeviceCount)
-  readonly property int hintHeight: (showStatusText || showPasswordNote) ? Style.space(26) : 0
+  // Two lines for the cancelled-request instruction, one otherwise.
+  readonly property int hintHeight: showStatusText ? Style.space(26) * PolkitModel.lineCount(statusText) : (showPasswordNote ? Style.space(26) : 0)
   // pam_u2f asks for the key's PIN before the touch when PIN verification is on.
   readonly property bool pinRequested: responseRequired && PolkitModel.promptLooksSecurityKeyPin(currentPrompt)
   readonly property int cardHeight: panel.height > 0 ? Math.min(fieldHeight + contentMargin * 2 + hintHeight, panel.height - Style.gapsOut * 2) : fieldHeight + contentMargin * 2 + hintHeight
@@ -297,8 +299,29 @@ Item {
     cancelRequest(true)
   }
 
+  // What the user last cancelled, so a following request's card can say whose leftover wait holds
+  // the key. Kept two minutes (pam_u2f can wait ~30 s per registered key).
+  property string cancelledLabel: ""
+  Timer {
+    id: cancelledLabelTimer
+    interval: 120000
+    onTriggered: root.cancelledLabel = ""
+  }
+
+  // The card now explains a held key itself, so take the notification down when one shows.
+  onSecurityKeyOrphanSeenChanged: {
+    if (!securityKeyOrphanSeen || !orphanNoticeActive) return
+    orphanNoticeActive = false
+    dismissOrphanNoticeProc.running = true
+    console.log("omarchy polkit: card explains the held key, dismissing notice")
+  }
+
   function cancelRequest(lockedCancel) {
-    if (!lockedCancel) checkOrphanAfterCancel()
+    if (!lockedCancel) {
+      cancelledLabel = authorizationLabel(currentMessage)
+      cancelledLabelTimer.restart()
+      checkOrphanAfterCancel()
+    }
     var flow = polkitAgent.flow
     passwordInput.text = ""
     submitted = false
@@ -442,6 +465,12 @@ Item {
     stdout: StdioCollector { id: orphanCheckOut; waitForEnd: true }
     onExited: {
       if (!PolkitModel.securityKeyOrphanAfterCancel(PolkitModel.securityKeyStatusFromJson(orphanCheckOut.text))) return
+      // A dialog on screen says the same thing on its card; notify only when nothing explains the
+      // blinking key.
+      if (root.dialogVisible && !root.closing) {
+        console.log("omarchy polkit: cancelled request left a security key waiting; the open dialog explains it")
+        return
+      }
       console.log("omarchy polkit: cancelled request left a security key waiting")
       orphanNoticeProc.running = true
     }
@@ -555,7 +584,7 @@ Item {
     id: hintMetrics
     font.family: root.fontFamily
     font.pixelSize: Style.font.body
-    text: root.statusText
+    text: PolkitModel.longestLine(root.statusText)
   }
 
   PolkitAgent {
@@ -689,6 +718,7 @@ Item {
         anchors.bottom: parent.bottom
         anchors.bottomMargin: root.contentMargin
         text: root.statusText
+        horizontalAlignment: Text.AlignHCenter
         color: root.foreground
         opacity: 0.66
         font.family: root.fontFamily
