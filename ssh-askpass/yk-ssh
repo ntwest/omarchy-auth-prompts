@@ -1,11 +1,8 @@
 #!/bin/bash
-# ssh with security key prompts in the Omarchy-styled dialog instead of a terminal, so a
-# session without a tty (an agent, a script) can open a YubiKey login: the user enters the
-# PIN and touches the key in the dialog. Usual use: yk-ssh -fN old-tower-root
+# ssh with security-key prompts in the Omarchy-styled dialog instead of a terminal, so a session
+# without a tty (an agent, a script) can open a YubiKey login: the user enters the PIN and touches
+# the key in the dialog. The gate in ~/.ssh/omarchy-auth-prompts.conf takes the turn and the
+# dialog reads its label from the turn entry; this only forces the askpass.
+# Usual use: yk-ssh -fN old-tower-root
 export SSH_ASKPASS="$HOME/.local/bin/omarchy-ssh-askpass" SSH_ASKPASS_REQUIRE=force
-# The pill names the account and machine: user@hostname as ssh itself resolves them.
-if [[ -z ${SSH_ASKPASS_LABEL:-} ]]; then
-  SSH_ASKPASS_LABEL=$(ssh -G "$@" 2>/dev/null | awk '$1=="user"{u=$2} $1=="hostname"{h=$2} END{if (u && h) print u "@" h}')
-fi
-export SSH_ASKPASS_LABEL
 exec ssh "$@" </dev/null

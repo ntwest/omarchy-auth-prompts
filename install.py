@@ -51,8 +51,8 @@ RELEASE_FILES: list[str] = [
     "bin/pkexec-queued",
     "bin/yk-has-cred",
     "bin/auth-turn",
+    "bin/omarchy-ssh-askpass",
     "ssh/omarchy-auth-prompts.conf.in",
-    "ssh-askpass/omarchy-ssh-askpass",
     "ssh-askpass/yk-ssh",
     "ssh-askpass/plugin/shell.qml",
     "ssh-askpass/plugin/manifest.json",
@@ -62,7 +62,7 @@ LAUNCHERS: dict[str, str] = {
     "pkexec-queued": "bin/pkexec-queued",
     "yk-has-cred": "bin/yk-has-cred",
     "auth-turn": "bin/auth-turn",
-    "omarchy-ssh-askpass": "ssh-askpass/omarchy-ssh-askpass",
+    "omarchy-ssh-askpass": "bin/omarchy-ssh-askpass",
     "yk-ssh": "ssh-askpass/yk-ssh",
 }
 # ~/.config/omarchy/plugins/<id> -> (release directory, files copied from it).
