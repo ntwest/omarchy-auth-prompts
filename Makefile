@@ -1,6 +1,6 @@
 .DEFAULT_GOAL := help
 
-.PHONY: help gate test test-py test-js test-shell test-serial
+.PHONY: help gate test test-py test-js test-shell test-serial install uninstall
 
 help: ## Show this help
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | sort | awk 'BEGIN{FS=":.*?## "}{printf "  %-12s %s\n",$$1,$$2}'
@@ -27,3 +27,9 @@ test-shell: ## pkexec-queued against a fake pkexec
 test-serial: export OMARCHY_AUTH_PROMPTS_TEST := 1
 test-serial: test-js test-shell ## Like test, but pytest in one process (for debugging)
 	uv run pytest -q
+
+install: ## Install the committed tree as a release (ARGS="--session-env" etc.)
+	/usr/bin/python3 -I install.py install $(ARGS)
+
+uninstall: ## Remove the installed release and restore what it replaced
+	/usr/bin/python3 -I install.py uninstall

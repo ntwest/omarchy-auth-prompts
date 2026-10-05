@@ -52,6 +52,7 @@ failOnWarnings = true
 pythonVersion = "3.14"
 include = [
     "lib",
+    "install.py",
     "polkit-dialog/fido_locks.py",
     "polkit-dialog/security-key-status.py",
     "polkit-dialog/pam-u2f-trace.py",
