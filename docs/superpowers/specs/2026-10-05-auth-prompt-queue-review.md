@@ -81,3 +81,15 @@ Makefile, strict gate); **C** the SSH/polkit queue, re-specified.
 - `ntw.polkit` is a copied plugin whose `security-key-status.py` imports its sibling
   `fido_locks.py`; symlinking the plugin works (`PluginRegistry.entryPointUrl` checks a string
   prefix).
+
+## Added requirements for C (from the user, after the review)
+
+- **PIN retries on the SSH card and in SSH notifications.** `yk-ssh` captures the key's remaining
+  PIN tries from the `fido2-token -I` read that `yk-has-cred` already does (no PIN, no touch), only
+  inside SSH's turn, and passes it to the askpass: "8 PIN tries left", a warning at 3 or fewer.
+  Verify the `-I` field name on the key itself before relying on it.
+- **`yk-has-cred` lists devices with `fido2-token -L`, a lockless open** (the risky kind, per
+  `skills/security-keys`). Replace it with the sysfs scan `security-key-status.py --count` uses.
+- **No unchecked `ssh old-tower` from agents.** On 2026-10-05 an agent's `ssh old-tower` after the
+  8 h ControlMaster expired started a fresh security-key login with no askpass (empty PIN, failed).
+  Agents check `ssh -O check old-tower` first and use `yk-ssh` for a new login.
