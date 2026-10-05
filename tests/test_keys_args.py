@@ -44,7 +44,12 @@ def test_single_device_reading(fake: FakeSystem, tmp_path: Path, monkeypatch: py
     fake.hidraw("hidraw2", FIDO, usb=(3, 7))
     reading = keys.single_device_reading()
     assert reading is not None
-    assert (reading.device, reading.retries, reading.plug) == (str(fake.dev / "hidraw2"), 8, "3:7")
+    assert (reading.device, reading.retries, reading.plug) == (str(fake.dev / "hidraw2"), 8, ":3:7")  # no boot id
+    (fake.proc / "sys/kernel/random").mkdir(parents=True)
+    (fake.proc / "sys/kernel/random/boot_id").write_text("abc\n")
+    reading = keys.single_device_reading()
+    assert reading is not None
+    assert reading.plug == "abc:3:7"
     assert reading.usb.endswith("hidraw2")
     fake.hidraw("hidraw3", FIDO)
     assert keys.single_device_reading() is None          # two keys: ambiguous
@@ -98,3 +103,20 @@ def test_short_circuit_flags() -> None:
     assert not sc(["ssh", "host", "ls", "-G"])                    # the remote command's option
     assert not sc(["ssh", "--", "host", "-G"])
     assert not sc(["ssh", "-W", "h:22", "jump"])
+
+
+def test_replug_memory_does_not_cross_a_reboot(fake: FakeSystem) -> None:
+    fake.hidraw("hidraw2", FIDO, usb=(3, 7))
+    boot = fake.proc / "sys/kernel/random/boot_id"
+    boot.parent.mkdir(parents=True)
+
+    def turn(retries: int, boot_id: str) -> bool:
+        boot.write_text(boot_id + "\n")
+        identity = keys.plug_identity(str(fake.dev / "hidraw2"))
+        assert identity is not None
+        return keys.check_replug(keys.Reading("/dev/hidraw2", retries, *identity))
+
+    assert not turn(8, "boot-a")
+    assert not turn(7, "boot-a")
+    assert turn(5, "boot-a")        # same plug-in: blocked
+    assert not turn(5, "boot-b")    # same path and busnum:devnum after a reboot: a new plug-in

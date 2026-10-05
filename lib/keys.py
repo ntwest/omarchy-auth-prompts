@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import cast
 
 import fido_locks
+import procs
 import settings
 
 _PIN = re.compile(r"^pin retries: (\d+)$", re.M)
@@ -29,7 +30,7 @@ class Reading:
     device: str
     retries: int
     usb: str   # sysfs path of the USB device: the same key in the same port
-    plug: str  # busnum:devnum: changes on every replug
+    plug: str  # boot id + busnum:devnum: changes on every replug and every reboot
 
 
 def devices() -> list[str]:
@@ -59,8 +60,17 @@ def parse_aaguid(info: str) -> str | None:
     return m.group(1) if m else None
 
 
+def _boot_id() -> str:
+    try:
+        return (Path(procs.PROC) / "sys/kernel/random/boot_id").read_text().strip()
+    except OSError:
+        return ""
+
+
 def plug_identity(device: str) -> tuple[str, str] | None:
-    """(sysfs path of the USB device above this hidraw node, "busnum:devnum"), or None."""
+    """(sysfs path of the USB device above this hidraw node, "bootid:busnum:devnum"), or None.
+
+    The boot id is part of the plug-in: a record from a previous boot is never the same plug-in."""
     current = (Path(fido_locks.SYSFS_HIDRAW) / Path(device).name / "device").resolve()
     for _ in range(8):
         try:
@@ -71,7 +81,7 @@ def plug_identity(device: str) -> tuple[str, str] | None:
                 return None
             current = current.parent
             continue
-        return str(current), f"{bus}:{dev}"
+        return str(current), f"{_boot_id()}:{bus}:{dev}"
     return None
 
 
