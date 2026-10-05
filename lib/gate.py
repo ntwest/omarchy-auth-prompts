@@ -133,6 +133,9 @@ def _gate(fallback_label: str, tl: TurnList, turn_timeout: float) -> None:
         outcome = wait_turn(tl, seq, timeout=turn_timeout, busy=other_key_use, on_wait=waiting)
         if outcome == "gone":
             return
+        if outcome == "turn" and control_master_alive(resolved):
+            tl.remove(seq)  # a master came up while we queued: this ssh is a mux client, no auth
+            return
         if outcome == "timeout":
             tl.remove(seq)
             events.event("ssh-turn-timeout", "SSH login stopped", f"SSH {label}", who,

@@ -165,6 +165,30 @@ def test_stale_control_socket_takes_a_turn(fake: FakeSystem, calls: Calls, tmp_p
     assert len(tl.snapshot()) == 1
 
 
+def test_control_master_created_while_queued_takes_no_turn(fake: FakeSystem, calls: Calls, tmp_path: Path,
+                                                           monkeypatch: pytest.MonkeyPatch) -> None:
+    chain(fake, ["ssh", "old-tower"])
+    sock_path = tmp_path / "cm"
+    calls.resolved = {**RESOLVED, "controlpath": str(sock_path), "controlmaster": "auto"}
+    server = socket.socket(socket.AF_UNIX)
+    real_wait = gate.wait_turn
+
+    def wait_then_master_appears(*args: object, **kwargs: object) -> str:
+        outcome = real_wait(*args, **kwargs)  # type: ignore[arg-type]
+        server.bind(str(sock_path))           # another login's master came up while this one was queued
+        server.listen(1)
+        return outcome
+
+    monkeypatch.setattr(gate, "wait_turn", wait_then_master_appears)
+    try:
+        tl = turns.TurnList()
+        assert run_gate(tl) == 1
+    finally:
+        server.close()
+    assert tl.snapshot() == []
+    assert not any(line.startswith("watchdog") for line in calls.log)
+
+
 def test_timeout_stops_the_login(fake: FakeSystem, calls: Calls, monkeypatch: pytest.MonkeyPatch,
                                  tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     chain(fake, ["ssh", "old-tower"])
