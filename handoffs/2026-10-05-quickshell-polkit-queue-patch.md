@@ -73,7 +73,7 @@ polkitd. Our `pkexec-queued` relies on the flow being finished by the time `pkex
 
 Two `pkexec-queued` requests, both cancelled with Escape (A, then B 2 s later), no deliberate touch.
 Helpers from the shell's agent (pid 11593): #6 = A (08:39:13.9, ended 08:39:24 after A's cancel),
-#7 = B (08:39:22.7; took the key when #6 let go; reported **success** at 08:39:35.5 → polkitd
+#7 = B (08:39:22.7; took the key when #6 let go; reported **success** at 08:39:35.5 (the user thinks they touched the key then) → polkitd
 `No session for cookie`; exit 1), then **#8**: a third `polkit-agent-helper@8-…-11593_…`
 instance with no visible dialog, holding the key ~08:39:36–08:40:06 and ending in `pam_unix
 conversation failed`. `AuthFlow::cancelAuthenticationRequest` sets `bIsCancelled` before
