@@ -29,8 +29,9 @@ Two prompts must never be live at once: a PIN typed into the wrong one costs a Y
 (3 in a row block the key until replugged, 8 permanently) or an account password attempt, a touch
 can approve the wrong request, and concurrent access wedges the FIDO applet for ~30 s.
 
-- **Polkit vs polkit** is already serial: Quickshell's agent queues requests and starts the next
-  PAM conversation only when the previous one ends.
+- **Polkit vs polkit is NOT serial.** Quickshell 0.3.1 activates a second request at once,
+  replacing the live one, and deleting it when the first finishes: its `pkexec` hangs. That is
+  the "lost request". See `docs/superpowers/specs/2026-10-05-auth-prompt-queue-review.md`.
 - **Polkit vs SSH** is not. The plan: a shared turn list in `$XDG_RUNTIME_DIR/auth-turn/`; the
   SSH askpass waits for its turn before asking for the PIN, and a `pam_exec` waiter before
   `pam_u2f` (`fido-wait-free`, extended) holds a polkit request's key check until its turn. The

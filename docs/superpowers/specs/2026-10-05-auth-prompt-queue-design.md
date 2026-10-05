@@ -1,7 +1,9 @@
 # Auth prompt queue: one live prompt at a time
 
-Status: **design, awaiting review** (2026-10-05). Brainstormed with the user in the omarchy-main
-session; nothing built yet.
+Status: **superseded** (2026-10-05) by the review in
+[`2026-10-05-auth-prompt-queue-review.md`](2026-10-05-auth-prompt-queue-review.md): several
+foundations below are false (Quickshell does not serialise polkit; the waiter cannot write
+`/run/user`). Kept for the decisions table. Project C gets a new spec.
 
 ## Goal
 
