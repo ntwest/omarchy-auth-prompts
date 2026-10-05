@@ -39,6 +39,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, NotRequired, TypedDict, cast
@@ -46,6 +47,7 @@ from typing import TYPE_CHECKING, NotRequired, TypedDict, cast
 REPO = Path(__file__).resolve().parent
 sys.path[:0] = [str(REPO / "lib"), str(REPO / "polkit-dialog")]
 
+import askpass  # noqa: E402
 import busy  # noqa: E402
 import procs  # noqa: E402
 import settings  # noqa: E402
@@ -185,7 +187,7 @@ def check_safe_paths(lay: Layout) -> None:
     """The rendered ssh `Match ... exec` line quotes these paths: refuse any that would break it."""
     for path in (lay.bin, lay.home / ".ssh/omarchy-auth-prompts.conf"):
         for ch in str(path):
-            if ch in "%'\"\\" or ch.isspace() or ord(ch) < 32 or ord(ch) == 127:
+            if ch in "%'\"\\*?[" or ch.isspace() or ord(ch) < 32 or 127 <= ord(ch) <= 159:
                 raise InstallError(f"unsafe character {ch!r} in {path}: it would break the ssh Match "
                                    "line (and so every ssh)")
 
@@ -393,7 +395,10 @@ class Installer:
             self.out(f"  {path} was {what}; kept a copy as {saved}")
 
     def retire(self, spec: ReleaseSpec) -> None:
-        """Remove what an earlier release installed and this one does not, and put back what it replaced."""
+        """Remove what an earlier release installed and this one does not, and put back what it replaced.
+
+        Rolling back to a release older than the `omarchy-auth-prompts` launcher removes that launcher
+        (its INSTALL.json does not list it): use the checkout afterwards."""
         lay = self.lay
         wanted = {str(lay.bin / n) for n in spec.launchers}
         wanted |= {str(lay.home / t) for t in spec.home_templates}
@@ -649,6 +654,14 @@ def compare_yk_has_cred(lay: Layout, m: Manifest, release: Path, out: Callable[[
         out(f"  {keyfile:<40} {results[0]:<10} {results[1]}{mark}")
 
 
+def _fifo_live(fifo: Path, grace: float) -> bool:
+    try:
+        fresh = time.time() - fifo.stat().st_mtime < grace
+    except OSError:
+        return False
+    return fresh or procs.holds_open(fifo)
+
+
 def shell_busy() -> list[str]:
     """Live authentication prompts a shell restart would break (in test mode: only the test's)."""
     found: list[str] = []
@@ -663,8 +676,10 @@ def shell_busy() -> list[str]:
         if settings.test_mode() and procs.environ_value(p.pid, settings.RUNTIME_VAR) != str(settings.runtime_dir()):
             continue
         found.append(f"{p.comm} (pid {p.pid})")
-    # A FIFO nobody has open is left over from a killed askpass, not a live prompt.
-    if any(procs.holds_open(f) for f in (settings.runtime_dir() / "ssh-askpass").glob("r.*")):
+    # A FIFO nobody has open is left over from a killed askpass, not a live prompt, unless it is
+    # fresh: the askpass opens it only after its summon returns (at most IPC_TIMEOUT seconds).
+    grace = askpass.IPC_TIMEOUT + 5
+    if any(_fifo_live(f, grace) for f in (settings.runtime_dir() / "ssh-askpass").glob("r.*")):
         found.append("an SSH askpass card")
     return found
 

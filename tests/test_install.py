@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import pwd
 import subprocess
+import time
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -495,7 +496,18 @@ def test_shell_restart_only_when_no_prompt_is_live(home: Path, tmp_path: Path,
     os.mkfifo(card)
     out = Out()
     install.install("t1", home=home, out=out, restart=True)
-    assert "Shell restart skipped (test mode)." in out.lines            # an orphaned FIFO is not a prompt
+    assert any("SSH askpass card" in line for line in out.lines)         # fresh: its askpass may not have opened it yet
+    old = time.time() - 60
+    os.utime(card, (old, old))
+    monkeypatch.setenv("OMARCHY_AUTH_PROMPTS_RESTART_SHELL", str(stub))
+    install.install("t1", home=home, out=Out(), restart=True)            # old orphan: the restart proceeds
+    for _ in range(50):
+        if calls.exists():
+            break
+        subprocess.run(["sleep", "0.05"], check=True)
+    assert calls.read_text() == "restart\n"
+    calls.unlink()
+    monkeypatch.delenv("OMARCHY_AUTH_PROMPTS_RESTART_SHELL")
     fd = os.open(card, os.O_RDWR)                                        # held open: a live prompt
     try:
         out = Out()
@@ -685,7 +697,7 @@ def test_installer_program_install_then_uninstall(home: Path) -> None:
     assert not (home / ".local/share/omarchy-auth-prompts").exists()
 
 
-@pytest.mark.parametrize("bad", ["%", "'", '"', "\\", " ", "\t", "\x01"])
+@pytest.mark.parametrize("bad", ["%", "'", '"', "\\", " ", "\t", "\x01", "*", "?", "[", "\x85"])
 def test_unsafe_install_paths_are_refused_before_anything_is_written(tmp_path: Path, bad: str) -> None:
     odd = tmp_path / f"h{bad}me"
     odd.mkdir()
@@ -698,6 +710,8 @@ def test_a_fifo_held_by_a_child_process_is_busy_and_an_orphan_is_not(tmp_path: P
     fifo = tmp_path / "rt/ssh-askpass/r.0a1b2c3d4e5f"
     fifo.parent.mkdir(parents=True)
     os.mkfifo(fifo)
+    assert install.shell_busy() == ["an SSH askpass card"]               # fresh orphan
+    os.utime(fifo, (time.time() - 60, time.time() - 60))
     assert install.shell_busy() == []
     child = subprocess.Popen(["/usr/bin/python3", "-c", "import os,sys,time\n"
                               "fd=os.open(sys.argv[1], os.O_RDWR); print('x', flush=True); time.sleep(30)",

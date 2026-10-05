@@ -29,6 +29,7 @@ PLUGIN = "ntw.ssh-askpass"
 PIN_PROMPT = re.compile(r"^Enter PIN for (ED25519|ECDSA)-SK key .+: $")
 GIT_USERNAME = re.compile(r"^Username for '[^']*': $")
 SERVER_PREFIX = re.compile(r"^\([^)\s]+@[^)\s]+\) ")
+IPC_TIMEOUT = 10  # seconds a shell call (summon, hide) may take
 SLICE = 0.1  # how often a waiting askpass looks for a caught signal
 
 type Mode = Literal["touch", "confirm", "pin", "server", "text"]
@@ -86,7 +87,7 @@ def _ipc(args: list[str]) -> str:
     if tool is None:
         return ""
     try:
-        return subprocess.run([tool, *args], capture_output=True, text=True, timeout=10,
+        return subprocess.run([tool, *args], capture_output=True, text=True, timeout=IPC_TIMEOUT,
                               check=False, stdin=subprocess.DEVNULL).stdout.strip()
     except (OSError, subprocess.TimeoutExpired):
         return ""
