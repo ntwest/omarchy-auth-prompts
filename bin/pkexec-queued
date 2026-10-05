@@ -1,0 +1,28 @@
+#!/bin/bash
+# pkexec-queued: pkexec, but one at a time. Callers that use it wait for each other before polkit
+# sees them, which avoids Quickshell 0.3.1's overlapping-request bug (a second polkit request
+# replaces the live one and is then deleted, leaving its pkexec hanging). See
+# docs/superpowers/specs/2026-10-05-auth-prompt-queue-review.md.
+#
+# The lock is held for exactly the authentication: pkexec inherits it, checks authorization, then
+# marks every fd >= 3 close-on-exec just before execv (polkit 127 pkexec.c: check at ~904,
+# fdwalk_close_on_exec(3) at ~1024, execv at ~1109). So the next caller starts as soon as the
+# previous command begins, not when it ends; a refused or cancelled request releases it at exit.
+# Waits PKEXEC_QUEUED_WAIT seconds (default 600), then gives up with exit 75 without running
+# anything. PKEXEC overrides the pkexec binary (tests).
+set -u
+dir=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/omarchy-auth-prompts
+mkdir -p -m 700 "$dir" && chmod 700 "$dir" || exit 1
+lock=$dir/pkexec.lock
+wait_s=${PKEXEC_QUEUED_WAIT:-600}
+
+exec 9>>"$lock" || exit 1
+if ! flock -n 9; then
+  echo "pkexec-queued: waiting for another pkexec to finish..." >&2
+  if ! flock -w "$wait_s" 9; then
+    echo "pkexec-queued: gave up after ${wait_s}s; another pkexec still holds $lock" >&2
+    exit 75
+  fi
+fi
+# fd 9 is inherited by pkexec and closed by its close-on-exec sweep when the command starts.
+exec "${PKEXEC:-pkexec}" "$@"

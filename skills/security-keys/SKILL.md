@@ -56,6 +56,18 @@ and tell the user why.
 (`SerialNumber=0`), so `lsusb` and sysfs cannot tell the two keys apart, and `ykman` costs a device
 open. It also does not matter: both keys are registered in the authfile, so either works.
 
+## One pkexec at a time: `pkexec-queued`
+
+**Run root commands as `pkexec-queued <command>`**, not bare `pkexec`. Quickshell 0.3.1's polkit
+agent does not queue: a second request that arrives while one is open replaces it, and when the
+first finishes the second is deleted and its `pkexec` hangs (the "lost request"; see
+`docs/superpowers/specs/2026-10-05-auth-prompt-queue-review.md`). `pkexec-queued` (`bin/` here,
+symlinked into `~/.local/bin`) takes a lock in `$XDG_RUNTIME_DIR/omarchy-auth-prompts/` for the
+authentication only (pkexec's close-on-exec sweep releases it when the command starts). It prints
+a waiting line when another request is open, and exits 75 after 10 min without running anything.
+It covers our own callers; D-Bus polkit clients (udisks, systemctl) can still overlap until
+Quickshell is fixed.
+
 ## Batch root work
 
 Every `pkexec` is a dialog and a touch. The user has said the goal is fewer prompts.

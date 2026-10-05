@@ -19,6 +19,8 @@ machine's config repo records only what is installed there and points here.
 | [`plans/`](plans/) | Design notes and investigations (device contention, the dialog, remote SSH auth, LUKS, ...) |
 | [`skills/security-keys/`](skills/security-keys/) | The agent skill: rules for working near a pending authentication |
 | [`install-yubikey-auth.sh`](install-yubikey-auth.sh) | pam_u2f setup for polkit and sudo |
+| [`bin/pkexec-queued`](bin/pkexec-queued) | `pkexec`, one at a time (lock held for the authentication only); works around Quickshell 0.3.1 dropping overlapping polkit requests. Tests: `tests/test-pkexec-queued.sh` |
+| [`handoffs/`](handoffs/) | Tasks for other agents, e.g. the local Quickshell patch (nothing sent upstream) |
 
 History before 2026-10-05 is the old tower's `yubikey/` and `skills/security-keys/`, carried over
 from `ntwest/machine-configuration-omarchy-tower` with `git filter-repo`.
