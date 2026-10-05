@@ -18,40 +18,63 @@ and dangerous directions. An adversarial review on 2026-09-20 found:
 None of that is hypothetical; each was reproduced. One correct implementation, imported everywhere.
 """
 
-import glob
+from __future__ import annotations
+
 import os
+from pathlib import Path
+from typing import TYPE_CHECKING, TypedDict
+
+if TYPE_CHECKING:
+    from collections.abc import Iterable, Set
 
 FIDO_USAGE_PAGE = bytes([0x06, 0xD0, 0xF1])  # HID item: Usage Page (vendor-defined 0xF1D0, FIDO)
 LOCKS_PATH = "/proc/locks"
+# Roots of the trees read below; tests point them at a fake tree.
+SYSFS_HIDRAW = "/sys/class/hidraw"
+DEV_DIR = "/dev"
+PROC = "/proc"
+
+type NodeKey = tuple[int, int, int]
+"""(major, minor, inode) of a device file, as /proc/locks identifies it."""
+type Nodes = dict[NodeKey, str]
 
 
-def is_fido(path):
+class Opener(TypedDict):
+    pid: int
+    comm: str
+    hidraw: str
+    locked: bool
+
+
+def _descriptor(name: str) -> bytes:
+    return (Path(SYSFS_HIDRAW) / name / "device/report_descriptor").read_bytes()
+
+
+def is_fido(path: str) -> bool:
     """True if this hidraw node's HID report descriptor declares the FIDO usage page.
 
     Read from sysfs, so it opens no device: the descriptor is kernel-cached and world-readable,
     while /dev/hidrawN is not. Opening the device to find out what the device is would risk the
     concurrent-access wedge this whole area exists to avoid.
     """
-    name = os.path.basename(path)
     try:
-        with open(f"/sys/class/hidraw/{name}/device/report_descriptor", "rb") as fh:
-            return FIDO_USAGE_PAGE in fh.read()
+        return FIDO_USAGE_PAGE in _descriptor(Path(path).name)
     except OSError:
         return False
 
 
-def fido_nodes():
-    """{(major, minor, inode): path} for every FIDO hidraw node. Keyed so a device reachable
-    under two names is counted once, and so locks can be matched exactly."""
-    nodes = {}
+def fido_nodes() -> tuple[Nodes, int]:
+    """{(major, minor, inode): path} for every FIDO hidraw node, and how many nodes could not be
+    read. Keyed so a device reachable under two names is counted once, and so locks can be matched
+    exactly."""
+    nodes: Nodes = {}
     unreadable = 0
-    for path in sorted(glob.glob("/dev/hidraw*")):
-        name = os.path.basename(path)
+    for node in sorted(Path(DEV_DIR).glob("hidraw*")):
+        path = str(node)
         try:
-            with open(f"/sys/class/hidraw/{name}/device/report_descriptor", "rb") as fh:
-                if FIDO_USAGE_PAGE not in fh.read():
-                    continue
-            st = os.stat(path)
+            if FIDO_USAGE_PAGE not in _descriptor(Path(path).name):
+                continue
+            st = Path(path).stat()
         except OSError:
             unreadable += 1
             continue
@@ -59,7 +82,7 @@ def fido_nodes():
     return nodes, unreadable
 
 
-def parse_locks(nodes, lines=None):
+def parse_locks(nodes: Nodes, lines: Iterable[str] | None = None) -> list[tuple[int, str, bool]]:
     """[(pid, path, waiting)] for flock holders and waiters on any of these nodes.
 
     Tokens are read from the front after stripping the ordinal and an optional "->", never by a
@@ -67,11 +90,10 @@ def parse_locks(nodes, lines=None):
     """
     if lines is None:
         try:
-            with open(LOCKS_PATH) as fh:
-                lines = fh.readlines()
+            lines = Path(LOCKS_PATH).read_text().splitlines()
         except OSError:
             return []
-    found = []
+    found: list[tuple[int, str, bool]] = []
     for line in lines:
         tokens = line.split()
         if not tokens:
@@ -89,7 +111,7 @@ def parse_locks(nodes, lines=None):
             pid = int(tokens[3])
             major, minor, inode = tokens[4].split(":")
             key = (int(major, 16), int(minor, 16), int(inode))
-        except (ValueError, IndexError):
+        except ValueError:
             continue
         if pid <= 0:                          # OFD locks report -1; no owning pid to blame
             continue
@@ -98,15 +120,15 @@ def parse_locks(nodes, lines=None):
     return found
 
 
-def process_name(pid):
+def process_name(pid: int) -> str:
     try:
-        with open(f"/proc/{pid}/comm") as fh:
-            return fh.read().strip()
+        return (Path(PROC) / str(pid) / "comm").read_text().strip()
     except OSError:
         return "?"
 
 
-def openers(nodes, exclude=frozenset(), locking=frozenset()):
+def openers(nodes: Nodes, exclude: Set[int] = frozenset(),
+            locking: Set[tuple[int, str]] = frozenset()) -> tuple[list[Opener], int]:
     """Processes with a FIDO node open, each tagged with whether they also lock *that* node.
 
     `locking` is a set of (pid, path): a process may hold an flock on one key while having a
@@ -117,21 +139,20 @@ def openers(nodes, exclude=frozenset(), locking=frozenset()):
     CAP_SYS_PTRACE. Those are not absences, and must not be reported as "nothing there".
     """
     wanted = set(nodes.values())
-    found = []
+    found: list[Opener] = []
     unreadable = 0
-    for fd_dir in glob.glob("/proc/[0-9]*/fd"):
+    for fd_dir in Path(PROC).glob("[0-9]*/fd"):
         try:
-            pid = int(fd_dir.split("/")[2])
+            pid = int(fd_dir.parent.name)
         except ValueError:
             continue
         if pid in exclude:
             continue
         try:
-            links = {os.readlink(os.path.join(fd_dir, fd)) for fd in os.listdir(fd_dir)}
+            links = {str(fd.readlink()) for fd in fd_dir.iterdir()}
         except OSError:
             unreadable += 1
             continue
-        for path in sorted(links & wanted):
-            found.append({"pid": pid, "comm": process_name(pid), "hidraw": path,
-                          "locked": (pid, path) in locking})
+        found.extend({"pid": pid, "comm": process_name(pid), "hidraw": path,
+                      "locked": (pid, path) in locking} for path in sorted(links & wanted))
     return found, unreadable

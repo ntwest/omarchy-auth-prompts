@@ -26,13 +26,18 @@ Each polkit-agent-helper-1 process is one attempt, so its PID groups the lines.
 interesting ones. Exit status is 1 if any such attempt is found, so it can gate a test.
 """
 
+from __future__ import annotations
+
 import argparse
 import datetime
 import json
 import re
 import subprocess
 import sys
-from collections import OrderedDict
+from typing import TYPE_CHECKING, Literal, TypedDict, cast
+
+if TYPE_CHECKING:
+    from collections.abc import Iterable
 
 # Rendered text is spoofable: any local user can `logger -t polkit-agent-helper-1 '...'` and
 # manufacture an attempt, flipping the exit status this tool's docstring says can gate a test.
@@ -41,8 +46,9 @@ BODY = re.compile(r"^debug\(pam_u2f\): \S+ \(\w+\): (?P<msg>.*)$")
 # Always the first line of an attempt, so it also marks where one attempt ends and the next begins.
 FIRST = re.compile(r"Using authentication file")
 
+type MarkerName = Literal["authfile", "devices", "hidraw", "found_key", "result"]
 # Survives the journald filter, and is all a verdict needs.
-MARKERS = [
+MARKERS: list[tuple[MarkerName, re.Pattern[str]]] = [
     ("authfile", re.compile(r"Using authentication file (\S+)")),
     ("devices", re.compile(r"Found (\d+) device\(s\) for user")),
     ("hidraw", re.compile(r"Authenticator path: (\S+)")),
@@ -51,32 +57,57 @@ MARKERS = [
 ]
 
 
-def stamp(rec):
+class Attempt(TypedDict):
+    pid: str
+    boot: str
+    first: str
+    last: str
+    authfile: str | None
+    devices: str | None
+    hidraw: str | None
+    found_key: str | None
+    result: str | None
+    notes: list[str]
+
+
+def stamp(rec: dict[str, object]) -> str:
     us = rec.get("__REALTIME_TIMESTAMP")
-    if not us:
+    if not isinstance(us, str) or not us:
         return "?"
     return datetime.datetime.fromtimestamp(int(us) / 1e6).strftime("%Y-%m-%d %H:%M:%S")
 
 
-def collect(since):
-    cmd = ["journalctl", "--no-pager", "-o", "json", "--since", since,
-           "-u", "polkit-agent-helper@*"]
-    try:
-        proc = subprocess.run(cmd, capture_output=True, text=True)
-    except FileNotFoundError:
-        print("journalctl not found", file=sys.stderr)
-        sys.exit(2)
-    if proc.returncode:
-        print(proc.stderr.strip() or f"journalctl exited {proc.returncode}", file=sys.stderr)
-        sys.exit(2)
+def _field(rec: dict[str, object], name: str) -> str:
+    value = rec.get(name, "?")
+    return value if isinstance(value, str) else "?"
 
-    attempts = OrderedDict()
-    order = []
-    for raw in proc.stdout.splitlines():
+
+def _set_marker(a: Attempt, name: MarkerName, value: str) -> None:
+    match name:
+        case "authfile":
+            a["authfile"] = value
+        case "devices":
+            a["devices"] = value
+        case "hidraw":
+            a["hidraw"] = value
+        case "found_key":
+            a["found_key"] = value
+        case _:
+            a["result"] = value
+
+
+def parse(lines: Iterable[str]) -> list[Attempt]:
+    """Group `journalctl -o json` lines from the helper unit into attempts, in order."""
+    attempts: dict[tuple[str, str], Attempt] = {}
+    order: list[Attempt] = []
+    for raw in lines:
         try:
-            rec = json.loads(raw)
+            loaded: object = json.loads(raw)
         except json.JSONDecodeError:
             continue
+        if not isinstance(loaded, dict):
+            continue
+        rec = cast("dict[str, object]", loaded)
         # Only records the kernel attributes to a root process in this unit.
         if rec.get("_UID") != "0":
             continue
@@ -89,22 +120,21 @@ def collect(since):
         body = m.group("msg")
         # PIDs are reused across boots, and the journal here is persistent across several, so a
         # --since window spanning a reboot would otherwise merge unrelated attempts into one.
-        key = (rec.get("_BOOT_ID", "?"), rec.get("_PID", "?"))
-        a = attempts.get(key)
-        # A second "Using authentication file" under the same key is a new attempt.
+        key = (_field(rec, "_BOOT_ID"), _field(rec, "_PID"))
+        a: Attempt | None = attempts.get(key)
+        # A second "Using authentication file" under the same key is a new attempt; the finished
+        # one stays in `order`.
         if a is None or (FIRST.search(body) and a["authfile"] is not None):
-            if a is not None:
-                attempts[key] = None  # retire; the finished one stays in `order`
-            a = {"pid": rec.get("_PID", "?"), "boot": rec.get("_BOOT_ID", "?")[:8],
-                 "first": stamp(rec), "last": stamp(rec), "authfile": None, "devices": None,
-                 "hidraw": None, "found_key": None, "result": None, "notes": []}
+            a = Attempt(pid=_field(rec, "_PID"), boot=_field(rec, "_BOOT_ID")[:8],
+                        first=stamp(rec), last=stamp(rec), authfile=None, devices=None,
+                        hidraw=None, found_key=None, result=None, notes=[])
             attempts[key] = a
             order.append(a)
         a["last"] = stamp(rec)
         for name, pat in MARKERS:
             hit = pat.search(body)
             if hit:
-                a[name] = hit.group(1)
+                _set_marker(a, name, hit.group(1))
         low = body.lower()
         if ("unable to" in low or "error" in low or "failed" in low) \
                 and "authentication started" not in low:
@@ -112,7 +142,21 @@ def collect(since):
     return order
 
 
-def verdict(a):
+def collect(since: str) -> list[Attempt]:
+    cmd = ["journalctl", "--no-pager", "-o", "json", "--since", since,
+           "-u", "polkit-agent-helper@*"]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    except FileNotFoundError:
+        print("journalctl not found", file=sys.stderr)
+        sys.exit(2)
+    if proc.returncode:
+        print(proc.stderr.strip() or f"journalctl exited {proc.returncode}", file=sys.stderr)
+        sys.exit(2)
+    return parse(proc.stdout.splitlines())
+
+
+def verdict(a: Attempt) -> tuple[str, str]:
     if a["result"] is None:
         # Never KEY_OK: without `done. [...]` the attempt did not finish, whatever it reached.
         if a["found_key"] is not None:
@@ -138,8 +182,8 @@ def verdict(a):
     return "NO_MATCH", f"opened {a['hidraw']} but found no registered credential on it"
 
 
-def summary(a):
-    bits = []
+def summary(a: Attempt) -> str:
+    bits: list[str] = []
     if a["devices"] is not None:
         bits.append(f"creds={a['devices']}")
     if a["hidraw"]:
@@ -151,15 +195,17 @@ def summary(a):
     return ", ".join(bits)
 
 
-def main():
+def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--since", default="-2 h")
     ap.add_argument("--all", action="store_true", help="include attempts that ended in a touch")
     args = ap.parse_args()
+    since: str = args.since
+    show_all: bool = args.all
 
-    attempts = collect(args.since)
+    attempts = collect(since)
     if not attempts:
-        print(f"No pam_u2f debug lines in the journal since {args.since}.")
+        print(f"No pam_u2f debug lines in the journal since {since}.")
         print("Is `debug` on the pam_u2f line?  grep pam_u2f /etc/pam.d/polkit-1")
         return 0
 
@@ -168,7 +214,7 @@ def main():
         state, why = verdict(a)
         interesting = state != "KEY_OK"
         bad += interesting
-        if not interesting and not args.all:
+        if not interesting and not show_all:
             continue
         print(f"{a['first']}  helper[{a['pid']}] boot {a['boot']}  {state}")
         print(f"    {why}")
@@ -179,8 +225,8 @@ def main():
             print(f"    note: {n}")
         print()
 
-    print(f"{len(attempts)} attempt(s) since {args.since}; {bad} did not end in an accepted touch.")
-    if not args.all and bad == 0:
+    print(f"{len(attempts)} attempt(s) since {since}; {bad} did not end in an accepted touch.")
+    if not show_all and bad == 0:
         print("All of them used the key. Re-run with --all to list them.")
     return 1 if bad else 0
 

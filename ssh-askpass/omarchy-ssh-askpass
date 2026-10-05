@@ -12,7 +12,7 @@ plugin=ntw.ssh-askpass
 
 # FIDO keys plugged in, from the polkit dialog's sysfs scan: it opens no device, so it is safe
 # while ssh talks to the key. Drives the pulse (2+ keys) as in the polkit dialog.
-key_count() { python3 ~/.config/omarchy/plugins/ntw.polkit/security-key-status.py --count 2>/dev/null || echo 0; }
+key_count() { /usr/bin/python3 ~/.config/omarchy/plugins/ntw.polkit/security-key-status.py --count 2>/dev/null || echo 0; }
 
 payload() { jq -nc --arg m "$1" --arg p "$prompt" --arg l "$label" --arg r "${2:-}" \
   --arg s "${SSH_ASKPASS_LABEL_STYLE:-}" --argjson n "${3:-0}" \

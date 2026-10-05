@@ -1,0 +1,59 @@
+[project]
+name = "omarchy-auth-prompts"
+version = "0.1.0"
+description = "YubiKey and authentication prompts (polkit, SSH askpass) for Omarchy desktops"
+readme = "README.md"
+# Runtime is the system /usr/bin/python3 with the standard library only (Arch's rolling python;
+# the PAM path cannot use a virtualenv). This is a minimum, not a pin.
+requires-python = ">=3.14"
+dependencies = []
+
+[dependency-groups]
+dev = ["pytest>=8"]
+
+[tool.uv]
+package = false
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+# ---- strict gate: adopts the writing-python plugin's strict-config.toml ----
+[tool.ruff]
+target-version = "py314"
+extend-exclude = [
+    # Not in the gate, each for a reason (see README "Python and the gate"):
+    "polkit-dialog/fido-wait-free.py",        # replaced by the PAM turn waiter in project C
+    "polkit-dialog/fido-contention-watch.py", # root service, not ported; undecided
+    "polkit-dialog/research",                 # one-off investigation tools
+    "polkit-dialog/live-test",                # one-off live-test harness (2026-09-16)
+]
+
+[tool.ruff.lint]
+# Base + only the "almost-always-right" families. T20/TRY/ERA/ISC/PLR/PLW/S are opt-in
+# per project because they fire on legitimate code and would force `# noqa`.
+select = [
+    "E", "W", "F", "I", "B", "UP", "SIM", "C4", "PERF", "RET", "PT", "RUF",
+    "FA", "PTH", "TC", "PIE", "PLE",
+]
+ignore = [
+    "E501",    # line length off (house convention)
+    "COM812",  # trailing comma — conflicts with the formatter
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**/*.py" = ["PT011"]   # raises-without-match is fine in tests
+
+[tool.basedpyright]
+typeCheckingMode = "strict"                 # the real hard bar
+reportUnnecessaryTypeIgnoreComment = true   # enforces the no-suppression discipline
+reportImplicitOverride = true               # require @override
+reportUnannotatedClassAttribute = true
+failOnWarnings = true
+pythonVersion = "3.14"
+include = [
+    "polkit-dialog/fido_locks.py",
+    "polkit-dialog/security-key-status.py",
+    "polkit-dialog/pam-u2f-trace.py",
+    "tests",
+]
+extraPaths = ["polkit-dialog"]

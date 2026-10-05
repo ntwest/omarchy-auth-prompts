@@ -438,7 +438,7 @@ Item {
 
   Process {
     id: blockedKeyCheckProc
-    command: ["python3", decodeURIComponent(String(Qt.resolvedUrl("security-key-status.py")).replace(/^file:\/\//, ""))]
+    command: ["/usr/bin/python3", decodeURIComponent(String(Qt.resolvedUrl("security-key-status.py")).replace(/^file:\/\//, ""))]
     stdout: StdioCollector { id: blockedKeyCheckOut; waitForEnd: true }
     onExited: {
       blockedNoticeProc.command = ["omarchy-notification-send", "-u", "normal", "Privileged request blocked", PolkitModel.blockedWhileLockedText(root.blockedLabels)]
@@ -461,7 +461,7 @@ Item {
 
   Process {
     id: orphanCheckProc
-    command: ["python3", decodeURIComponent(String(Qt.resolvedUrl("security-key-status.py")).replace(/^file:\/\//, ""))]
+    command: ["/usr/bin/python3", decodeURIComponent(String(Qt.resolvedUrl("security-key-status.py")).replace(/^file:\/\//, ""))]
     stdout: StdioCollector { id: orphanCheckOut; waitForEnd: true }
     onExited: {
       if (!PolkitModel.securityKeyOrphanAfterCancel(PolkitModel.securityKeyStatusFromJson(orphanCheckOut.text))) return
@@ -511,7 +511,7 @@ Item {
 
   Process {
     id: orphanWatchProc
-    command: ["python3", decodeURIComponent(String(Qt.resolvedUrl("security-key-status.py")).replace(/^file:\/\//, ""))]
+    command: ["/usr/bin/python3", decodeURIComponent(String(Qt.resolvedUrl("security-key-status.py")).replace(/^file:\/\//, ""))]
     stdout: StdioCollector { id: orphanWatchOut; waitForEnd: true }
     onExited: {
       if (!root.orphanNoticeActive) return
@@ -540,7 +540,7 @@ Item {
     // request (beginFlow fires from onAuthenticationRequestStarted, after PAM has begun). Five
     // seconds of that overlap wedges the FIDO applet for ~30 s -- reproduced 2026-09-20. The
     // sysfs report-descriptor scan counts the same devices and opens nothing.
-    command: ["python3", decodeURIComponent(String(Qt.resolvedUrl("security-key-status.py")).replace(/^file:\/\//, "")), "--count"]
+    command: ["/usr/bin/python3", decodeURIComponent(String(Qt.resolvedUrl("security-key-status.py")).replace(/^file:\/\//, "")), "--count"]
     stdout: StdioCollector { id: securityKeyDevicesOut; waitForEnd: true }
     onExited: (exitCode, exitStatus) => {
       var text = String(securityKeyDevicesOut.text || "").trim()
@@ -557,7 +557,7 @@ Item {
 
   Process {
     id: securityKeyStatusProc
-    command: ["python3", decodeURIComponent(String(Qt.resolvedUrl("security-key-status.py")).replace(/^file:\/\//, ""))]
+    command: ["/usr/bin/python3", decodeURIComponent(String(Qt.resolvedUrl("security-key-status.py")).replace(/^file:\/\//, ""))]
     stdout: StdioCollector { id: securityKeyStatusOut; waitForEnd: true }
     onExited: {
       if (!root.dialogVisible || root.securityKeyCueSeen) return

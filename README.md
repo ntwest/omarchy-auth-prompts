@@ -25,6 +25,23 @@ machine's config repo records only what is installed there and points here.
 History before 2026-10-05 is the old tower's `yubikey/` and `skills/security-keys/`, carried over
 from `ntwest/machine-configuration-omarchy-tower` with `git filter-repo`.
 
+## Python and the gate
+
+Runtime code uses the system `/usr/bin/python3` and the standard library only (Arch's rolling
+`python`, 3.14 now; `requires-python = ">=3.14"` is a minimum). The dialogs call their helpers by
+that absolute path, not through `PATH`, where mise's Python comes first.
+
+```bash
+make gate   # ruff + basedpyright, both strict (the writing-python baseline)
+make test   # pytest, polkit-dialog/test-model.js, tests/test-pkexec-queued.sh
+```
+
+In the gate: `polkit-dialog/fido_locks.py`, `security-key-status.py`, `pam-u2f-trace.py`, `tests/`.
+Left out on purpose: `fido-wait-free.py` (replaced by the PAM turn waiter in project C; the old
+tower's installed copy keeps working), `fido-contention-watch.py` (root service, not ported),
+`research/` and `live-test/` (one-off tools). The pytest suite runs the helpers against a fake
+`/sys`, `/dev` and `/proc` tree (`tests/conftest.py`); nothing opens a security key.
+
 ## In progress: one turn for every prompt
 
 Two prompts must never be live at once: a PIN typed into the wrong one costs a YubiKey PIN retry
