@@ -36,4 +36,10 @@ check(m.replyPathOk("/run/user/1000/ssh-askpass/r.0a1b2c3d4e5f"), false, "old pa
 check(m.replyPathOk("/run/user/1000/omarchy-auth-prompts/ssh-askpass/../x"), false, "traversal refused")
 check(m.replyPathOk("/run/user/1000/omarchy-auth-prompts/ssh-askpass/r.0a1b2c3d4e5f\n"), false, "newline refused")
 
+check(m.showClear("text", false, "Username for 'https://github.com': ", true), true, "git username in clear")
+check(m.showClear("text", false, "Password for 'https://u@github.com': ", false), false, "git password masked")
+check(m.showClear("text", false, "Are you sure (yes/no)? ", false), true, "host key in clear")
+check(m.showClear("text", true, "(root@h) Username: ", true), false, "server prompt never in clear")
+check(m.showClear("pin", false, "Enter PIN", true), false, "pin never in clear")
+
 console.log(passed + " askpass model tests pass")

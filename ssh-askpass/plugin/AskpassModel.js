@@ -38,6 +38,13 @@ function placeholder(mode, prompt, serverPrompt) {
   return (serverPrompt ? "Server asks: " : "") + (String(prompt || "").trim() || "Answer")
 }
 
+// Whether the answer is shown in clear: a host-key question, or a prompt the askpass marked clear.
+// Never for a server's prompt.
+function showClear(mode, serverPrompt, prompt, clear) {
+  if (mode !== "text" || serverPrompt) return false
+  return clear === true || String(prompt || "").indexOf("(yes/no") !== -1
+}
+
 // Only the askpass's own FIFOs: /run/user/<uid>/omarchy-auth-prompts/ssh-askpass/r.<12 hex>.
 function replyPathOk(path) {
   return /^\/run\/user\/\d+\/omarchy-auth-prompts\/ssh-askpass\/r\.[0-9a-f]{12}$/.test(String(path || ""))
@@ -50,6 +57,7 @@ if (typeof module !== "undefined" && module.exports) {
     nextLine: nextLine,
     labelText: labelText,
     placeholder: placeholder,
+    showClear: showClear,
     replyPathOk: replyPathOk
   }
 }

@@ -3,7 +3,7 @@
 // omarchy-ssh-askpass (OpenSSH's SSH_ASKPASS) summons this panel with a JSON
 // payload; nothing secret travels in it:
 //   {"mode":"pin"|"text"|"touch", "prompt":"...", "label":"...", "verified":bool,
-//    "serverPrompt":bool, "pinRetries":int, "keyCount":int, "labelStyle":"...", "reply":"<fifo>"}
+//    "serverPrompt":bool, "clear":bool, "pinRetries":int, "keyCount":int, "labelStyle":"...", "reply":"<fifo>"}
 // The label is trusted only when "verified" (it came from the ssh's turn entry). All text is
 // shown as plain text.
 // For pin/text the typed answer goes back through the reply FIFO (a 0600 pipe in
@@ -55,6 +55,7 @@ Item {
   property bool verified: false
   // A prompt the server sent (keyboard-interactive): shown as text, never in PIN mode.
   property bool serverPrompt: false
+  property bool clearPrompt: false
   property int pinRetries: -1
   // "Next: ..." from `auth-turn list --json`, polled while the card is open.
   property string queueText: ""
@@ -79,9 +80,9 @@ Item {
   readonly property bool rootLogin: !verified || /^root@/.test(label)
   readonly property var pinInfo: AskpassModel.pinNote(mode === "pin" ? pinRetries : -1, keyCount)
   readonly property bool pinNoteShown: pinInfo.level !== "none"
-  // Only a host-key question may be shown in clear; every other answer (PIN, server password,
-  // key passphrase) is masked, since the payload carries no echo flag.
-  readonly property bool clearText: mode === "text" && !serverPrompt && prompt.indexOf("(yes/no") !== -1
+  // Shown in clear: a host-key question, or what the askpass marked "clear" (a git username);
+  // every other answer (PIN, server password, key passphrase) is masked.
+  readonly property bool clearText: AskpassModel.showClear(mode, serverPrompt, prompt, clearPrompt)
   // Same glyph and hint as the polkit dialog: [polkit] security-key-icon / -hint in shell.toml.
   readonly property string securityKeyGlyph: glyphFromSetting(Color.shellValues["polkit.security-key-icon"], "U+F43D")
   // Always shown (unlike polkit's optional hint): say what the touch is for.
@@ -127,6 +128,7 @@ Item {
     label = bounded(p.label, 120)
     verified = p.verified === true
     serverPrompt = p.serverPrompt === true
+    clearPrompt = p.clear === true
     var n = Math.round(Number(p.keyCount))
     keyCount = isFinite(n) && n >= 0 && n < 100 ? n : 0
     var r = Math.round(Number(p.pinRetries))

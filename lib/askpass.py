@@ -27,6 +27,7 @@ from turns import TurnList
 
 PLUGIN = "ntw.ssh-askpass"
 PIN_PROMPT = re.compile(r"^Enter PIN for (ED25519|ECDSA)-SK key .+: $")
+GIT_USERNAME = re.compile(r"^Username for '[^']*': $")
 SERVER_PREFIX = re.compile(r"^\([^)\s]+@[^)\s]+\) ")
 SLICE = 0.1  # how often a waiting askpass looks for a caught signal
 
@@ -63,10 +64,19 @@ def context() -> Context:
             "pinRetries": entry.get("pin_retries", -1) if count == 1 else -1, "keyCount": count}
 
 
-def payload(mode: Mode, prompt: str, ctx: Context, reply: str = "") -> str:
+def clear_echo(prompt: str, mode: Mode) -> bool:
+    """A git HTTPS username (git, not ssh, is the parent) is shown in clear; every password stays masked."""
+    if mode != "text" or not GIT_USERNAME.match(prompt):
+        return False
+    me = procs.stat(os.getpid())
+    parent = procs.stat(me.ppid) if me is not None else None
+    return parent is not None and parent.comm != "ssh"
+
+
+def payload(mode: Mode, prompt: str, ctx: Context, reply: str = "", clear: bool = False) -> str:
     shown: str = "text" if mode == "server" else mode
     return json.dumps({"mode": shown, "prompt": clean(prompt, 300), "label": clean(ctx["label"]),
-                       "verified": ctx["verified"], "serverPrompt": mode == "server",
+                       "verified": ctx["verified"], "serverPrompt": mode == "server", "clear": clear,
                        "pinRetries": ctx["pinRetries"], "keyCount": ctx["keyCount"],
                        "labelStyle": os.environ.get("SSH_ASKPASS_LABEL_STYLE", ""), "reply": reply})
 
@@ -142,7 +152,7 @@ def main(argv: list[str]) -> int:
     os.mkfifo(fifo, 0o600)
     line: str | None = None
     try:
-        if _ipc(["shell", "summon", PLUGIN, payload(mode, prompt, ctx, str(fifo))]) == "ok" and not _caught:
+        if _ipc(["shell", "summon", PLUGIN, payload(mode, prompt, ctx, str(fifo), clear_echo(prompt, mode))]) == "ok" and not _caught:
             fd = os.open(fifo, os.O_RDWR)  # read-write: does not block waiting for the writer
             try:
                 line = _read_answer(fd)

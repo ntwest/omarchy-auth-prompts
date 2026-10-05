@@ -105,6 +105,24 @@ def test_payload_cleans_and_marks_server_prompts() -> None:
     assert json.loads(askpass.payload("pin", "Enter PIN for ED25519-SK key k: ", CTX))["pinRetries"] == 8
 
 
+GIT_USER = "Username for 'https://github.com': "
+
+
+@pytest.mark.parametrize(("parent", "prompt", "clear"), [
+    ("git-remote-http", GIT_USER, True),
+    ("git-remote-http", "Password for 'https://u@github.com': ", False),
+    ("git-remote-http", "Username for 'a' x: ", False),
+    ("ssh", GIT_USER, False),
+])
+def test_payload_clear_only_for_a_git_username_prompt(fake: FakeSystem, parent: str, prompt: str,
+                                                       clear: bool) -> None:
+    fake.process(700, parent)
+    fake.process(os.getpid(), "omarchy-ssh-ask", ppid=700)
+    mode = askpass.classify(prompt, "")
+    data = json.loads(askpass.payload(mode, prompt, CTX, "/r", clear=askpass.clear_echo(prompt, mode)))
+    assert data["clear"] is clear
+
+
 def test_round_trip_through_the_fifo(shell_stub: Path, monkeypatch: pytest.MonkeyPatch,
                                      tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     monkeypatch.setenv("ANSWER", "OK:1234")
