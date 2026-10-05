@@ -38,6 +38,7 @@ TIMINGS: dict[str, tuple[float, str]] = {
     "turn_timeout": (120.0, "OMARCHY_AUTH_TURN_TIMEOUT"),  # ssh waiting for a turn: stop it
     "lock_wait": (2.0, "OMARCHY_AUTH_TURN_LOCK_WAIT"),   # turns/.lock busy: fail open
     "askpass_reply": (120.0, "OMARCHY_AUTH_ASKPASS_REPLY"),  # askpass waiting for the dialog's answer
+    "touch_delay": (1.0, "OMARCHY_AUTH_ASKPASS_TOUCH_DELAY"),  # touch card held back: no flash for a doomed try
     "poll": (0.1, "OMARCHY_AUTH_TURN_POLL"),             # watchdog
     "waiter_poll": (0.25, "OMARCHY_AUTH_TURN_WAITER_POLL"),  # gate and pkexec-queued waiting
 }

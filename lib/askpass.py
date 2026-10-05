@@ -124,6 +124,13 @@ def _install_handlers() -> None:
 
 def _touch(prompt: str, ctx: Context) -> int:
     _install_handlers()
+    # With a PIN key ssh first signs without the PIN, which fails at once and stops this notice:
+    # hold the card back briefly so that doomed try never flashes it.
+    deadline = time.monotonic() + settings.seconds("touch_delay")
+    while not _caught and time.monotonic() < deadline:
+        time.sleep(SLICE)
+    if _caught:
+        return 0
     ok = _ipc(["shell", "summon", PLUGIN, payload("touch", prompt, ctx)]) == "ok"
     while ok and not _caught:  # ssh kills us when the key was touched or it gave up
         time.sleep(SLICE)

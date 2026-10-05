@@ -222,8 +222,19 @@ def test_sigterm_during_a_slow_summon_hides_after_it(shell_stub: Path) -> None:
     assert names == ["summon", "done", "hide"]
 
 
+def test_touch_notice_stopped_within_the_delay_shows_no_card(shell_stub: Path) -> None:
+    # ssh's first signature (no PIN) fails at once on a PIN key and stops its touch notice: no flash
+    proc = spawn("Confirm user presence", SSH_ASKPASS_PROMPT="none", STUB_LOG=str(shell_stub),
+                 OMARCHY_AUTH_ASKPASS_TOUCH_DELAY="5")
+    time.sleep(0.5)
+    proc.send_signal(signal.SIGTERM)
+    assert proc.wait(timeout=10) == 0
+    assert calls(shell_stub) == []
+
+
 def test_sigterm_in_touch_mode_hides_and_exits_zero(shell_stub: Path) -> None:
-    proc = spawn("Confirm user presence", SSH_ASKPASS_PROMPT="none", STUB_LOG=str(shell_stub), SUMMON_DELAY="1")
+    proc = spawn("Confirm user presence", SSH_ASKPASS_PROMPT="none", STUB_LOG=str(shell_stub), SUMMON_DELAY="1",
+                 OMARCHY_AUTH_ASKPASS_TOUCH_DELAY="0.2")
     wait_for(lambda: len(calls(shell_stub)) >= 1, "summon started")
     proc.send_signal(signal.SIGTERM)
     assert proc.wait(timeout=10) == 0
