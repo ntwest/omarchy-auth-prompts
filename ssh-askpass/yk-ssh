@@ -5,4 +5,6 @@
 # dialog reads its label from the turn entry; this only forces the askpass.
 # Usual use: yk-ssh -fN old-tower-root
 export SSH_ASKPASS="$HOME/.local/bin/omarchy-ssh-askpass" SSH_ASKPASS_REQUIRE=force
-exec ssh "$@" </dev/null
+# ssh prints the touch notice ("Confirm user presence...") on stderr when stderr is a terminal and
+# uses the askpass only otherwise: pass stderr through a pipe so the touch shows in the card too.
+exec ssh "$@" </dev/null 2> >(cat >&2)
