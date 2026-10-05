@@ -68,8 +68,8 @@ def _valid(data: object) -> Entry | None:
     return cast("Entry", d)
 
 
-def read_entry(path: Path) -> Entry | None:
-    """Read one entry without following links, blocking on FIFOs, or reading large files."""
+def _read_small(path: Path, maxlen: int = MAX_ENTRY_BYTES) -> bytes | None:
+    """Read a small file safely: no symlinks, FIFOs, or blocking, with a size cap."""
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except OSError:
@@ -77,12 +77,20 @@ def read_entry(path: Path) -> Entry | None:
     try:
         if not stat_mod.S_ISREG(os.fstat(fd).st_mode):
             return None
-        data = os.read(fd, MAX_ENTRY_BYTES + 1)
+        data = os.read(fd, maxlen + 1)
     except OSError:
         return None
     finally:
         os.close(fd)
-    if len(data) > MAX_ENTRY_BYTES:
+    if len(data) > maxlen:
+        return None
+    return data
+
+
+def read_entry(path: Path) -> Entry | None:
+    """Read one entry without following links, blocking on FIFOs, or reading large files."""
+    data = _read_small(path, MAX_ENTRY_BYTES)
+    if data is None:
         return None
     try:
         return _valid(json.loads(data))
@@ -139,7 +147,8 @@ class TurnList:
 
     def _write(self, path: Path, text: str) -> None:
         tmp = self.dir / f".tmp-{os.getpid()}"
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+        tmp.unlink(missing_ok=True)
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
         with os.fdopen(fd, "w") as fh:
             fh.write(text)
         tmp.replace(path)
@@ -154,8 +163,9 @@ class TurnList:
 
     def _next_seq(self) -> int:
         try:
-            current = int((self.dir / ".seq").read_text().strip())
-        except (OSError, ValueError):
+            data = _read_small(self.dir / ".seq", 20)
+            current = int(data.decode().strip()) if data else 0
+        except (ValueError, UnicodeDecodeError, OSError):
             current = 0
         current = max([current, *(e["seq"] for e in self._all())])
         self._write(self.dir / ".seq", str(current + 1))
@@ -173,16 +183,17 @@ class TurnList:
             self._write(self._path(seq), json.dumps(entry))
         return entry
 
-    def update(self, seq: int, *, state: State | None = None, pin_retries: int | None = None) -> None:
+    def update(self, seq: int, *, state: State | None = None, pin_retries: int | None = None) -> bool:
         with self.locked():
             entry = read_entry(self._path(seq))
             if entry is None:
-                return
+                return False
             if state is not None:
                 entry["state"] = state
             if pin_retries is not None:
                 entry["pin_retries"] = pin_retries
             self._write(self._path(seq), json.dumps(entry))
+            return True
 
     def remove(self, seq: int) -> None:
         with self.locked():
@@ -237,7 +248,8 @@ def wait_turn(tl: TurnList, seq: int, *, timeout: float, busy: Callable[[], bool
         if not any(e["seq"] == seq for e in entries):
             return "gone"
         if entries[0]["seq"] == seq and not busy():
-            tl.update(seq, state="active")
+            if not tl.update(seq, state="active"):
+                return "gone"
             return "turn"
         if not announced and on_wait is not None:
             on_wait(entries[0] if entries[0]["seq"] != seq else None)

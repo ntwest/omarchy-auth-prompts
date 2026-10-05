@@ -198,3 +198,35 @@ def test_wait_turn_gone_when_entry_removed(tmp_path: Path) -> None:
     a = tl.register("ssh", me(), "a", "y")
     tl.remove(a["seq"])
     assert turns.wait_turn(tl, a["seq"], timeout=1, busy=never_busy) == "gone"
+
+
+def test_wait_turn_gone_when_busy_removes_entry(tmp_path: Path) -> None:
+    tl = turns.TurnList(tmp_path / "q")
+    seq = tl.register("ssh", me(), "a", "y")["seq"]
+
+    def remove_on_busy() -> bool:
+        tl.remove(seq)
+        return False
+
+    assert turns.wait_turn(tl, seq, timeout=1, busy=remove_on_busy) == "gone"
+
+
+def test_register_tolerates_fifo_at_seq(tmp_path: Path) -> None:
+    tl = turns.TurnList(tmp_path / "q")
+    tl.ensure()
+    os.mkfifo(tl.dir / ".seq")
+    # Should succeed promptly despite FIFO blocking os.open normally
+    e = tl.register("ssh", me(), "test", "y")
+    assert e["seq"] >= 1
+
+
+def test_register_tolerates_fifo_at_tmp(tmp_path: Path) -> None:
+    tl = turns.TurnList(tmp_path / "q")
+    tl.ensure()
+    tmp_path_obj = tl.dir / f".tmp-{os.getpid()}"
+    os.mkfifo(tmp_path_obj)
+    # Should succeed promptly: _write() unlinks the FIFO first, then opens with O_EXCL
+    e = tl.register("ssh", me(), "test", "y")
+    assert e["seq"] >= 1
+    # tmp was moved to the entry file via replace()
+    assert (tl.dir / f"{e['seq']}.json").exists()
