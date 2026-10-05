@@ -94,6 +94,8 @@ Item {
     ? (showStatusText ? Math.max(cardHeight - hintHeight, Math.ceil(hintMetrics.advanceWidth) + contentMargin * 2) : cardHeight)
     : Math.min(Style.space(312), Math.max(Style.space(260), panel.width - Style.gapsOut * 2))
   readonly property string placeholder: AskpassModel.placeholder(mode, prompt, serverPrompt)
+  // The lines above the question (host, fingerprint), shown in full under the card.
+  readonly property string promptDetail: AskpassModel.promptDetail(mode, prompt)
 
   function glyphFromSetting(value, fallback) {
     var s = String(value || "").trim()
@@ -105,6 +107,11 @@ Item {
       return s
     }
     return fallback ? glyphFromSetting(fallback) : ""
+  }
+
+  // Keeps line breaks (a host-key question's lines); drops carriage returns.
+  function boundedLines(value, maximum) {
+    return String(value === undefined || value === null ? "" : value).replace(/\r/g, "").substring(0, maximum)
   }
 
   function bounded(value, maximum) {
@@ -124,7 +131,7 @@ Item {
     if (opened && replyPath && !submitted) reply("CANCEL")
     var m = String(p.mode || "pin")
     mode = ["pin", "text", "touch"].indexOf(m) === -1 ? "pin" : m
-    prompt = bounded(p.prompt, 300)
+    prompt = boundedLines(p.prompt, 1700)
     label = bounded(p.label, 120)
     verified = p.verified === true
     serverPrompt = p.serverPrompt === true
@@ -429,11 +436,26 @@ Item {
     }
 
     Text {
+      id: promptDetailText
+      visible: root.promptDetail.length > 0 && !root.touchMode
+      textFormat: Text.PlainText
+      width: card.width
+      anchors.horizontalCenter: card.horizontalCenter
+      anchors.top: card.bottom
+      anchors.topMargin: Style.space(10)
+      text: root.promptDetail
+      color: root.foreground
+      wrapMode: Text.WrapAtWordBoundaryOrAnywhere
+      font.family: root.fontFamily
+      font.pixelSize: Style.font.bodySmall
+    }
+
+    Text {
       visible: root.queueText.length > 0
       textFormat: Text.PlainText
       width: Math.min(implicitWidth, panel.width - Style.gapsOut * 2)
       anchors.horizontalCenter: card.horizontalCenter
-      anchors.top: card.bottom
+      anchors.top: promptDetailText.visible ? promptDetailText.bottom : card.bottom
       anchors.topMargin: Style.space(10)
       text: root.queueText
       color: root.foreground

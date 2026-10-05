@@ -29,6 +29,8 @@ PLUGIN = "ntw.ssh-askpass"
 PIN_PROMPT = re.compile(r"^Enter PIN for (ED25519|ECDSA)-SK key .+: $")
 GIT_USERNAME = re.compile(r"^Username for '[^']*': $")
 SERVER_PREFIX = re.compile(r"^\([^)\s]+@[^)\s]+\) ")
+PROMPT_LINES = 8  # lines of a prompt the card shows (a host-key question has four)
+PROMPT_LINE = 200  # characters per prompt line
 IPC_TIMEOUT = 10  # seconds a shell call (summon, hide) may take
 SLICE = 0.1  # how often a waiting askpass looks for a caught signal
 
@@ -74,9 +76,18 @@ def clear_echo(prompt: str, mode: Mode) -> bool:
     return parent is not None and parent.comm != "ssh"
 
 
+def prompt_lines(prompt: str) -> str:
+    """The prompt cleaned line by line, blank lines dropped, joined by newlines: the card shows the
+    last line (the question) in the field and the lines above it (host, fingerprint) as text."""
+    lines = [shown for line in prompt.splitlines() if (shown := clean(line, PROMPT_LINE))]
+    if len(lines) > PROMPT_LINES:
+        lines = [*lines[: PROMPT_LINES - 1], lines[-1]]
+    return "\n".join(lines)
+
+
 def payload(mode: Mode, prompt: str, ctx: Context, reply: str = "", clear: bool = False) -> str:
     shown: str = "text" if mode == "server" else mode
-    return json.dumps({"mode": shown, "prompt": clean(prompt, 300), "label": clean(ctx["label"]),
+    return json.dumps({"mode": shown, "prompt": prompt_lines(prompt), "label": clean(ctx["label"]),
                        "verified": ctx["verified"], "serverPrompt": mode == "server", "clear": clear,
                        "pinRetries": ctx["pinRetries"], "keyCount": ctx["keyCount"],
                        "labelStyle": os.environ.get("SSH_ASKPASS_LABEL_STYLE", ""), "reply": reply})

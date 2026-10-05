@@ -33,9 +33,21 @@ function labelText(label, verified) {
   return "Authorize SSH: " + (verified && label ? label : "unverified host")
 }
 
+// A prompt's lines: the last is the question (shown in the field), the ones above it the detail
+// (a host-key question's host and fingerprint), shown as text under the card.
+function promptLines(prompt) {
+  return String(prompt || "").split("\n").map(function(l) { return l.trim() }).filter(function(l) { return l.length > 0 })
+}
+
 function placeholder(mode, prompt, serverPrompt) {
   if (mode === "pin") return "YubiKey PIN"
-  return (serverPrompt ? "Server asks: " : "") + (String(prompt || "").trim() || "Answer")
+  var lines = promptLines(prompt)
+  return (serverPrompt ? "Server asks: " : "") + (lines.length ? lines[lines.length - 1] : "Answer")
+}
+
+function promptDetail(mode, prompt) {
+  if (mode === "pin") return ""
+  return promptLines(prompt).slice(0, -1).join("\n")
 }
 
 // Whether the answer is shown in clear: a host-key question, or a prompt the askpass marked clear.
@@ -57,6 +69,7 @@ if (typeof module !== "undefined" && module.exports) {
     nextLine: nextLine,
     labelText: labelText,
     placeholder: placeholder,
+    promptDetail: promptDetail,
     showClear: showClear,
     replyPathOk: replyPathOk
   }

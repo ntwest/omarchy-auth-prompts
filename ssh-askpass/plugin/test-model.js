@@ -30,6 +30,13 @@ check(m.labelText("root@h", false), "Authorize SSH: unverified host", "unverifie
 check(m.placeholder("pin", "Enter PIN for ED25519-SK key k: ", false), "YubiKey PIN", "pin placeholder")
 check(m.placeholder("text", "(root@h) Password: ", true), "Server asks: (root@h) Password:", "server prompt")
 check(m.placeholder("text", "  ", false), "Answer", "empty prompt")
+const hostKey = "The authenticity of host 'h (1.2.3.4)' can't be established.\nED25519 key fingerprint is SHA256:abc.\nAre you sure you want to continue connecting (yes/no/[fingerprint])?"
+check(m.placeholder("text", hostKey, false), "Are you sure you want to continue connecting (yes/no/[fingerprint])?", "question line only")
+check(m.promptDetail("text", hostKey), "The authenticity of host 'h (1.2.3.4)' can't be established.\nED25519 key fingerprint is SHA256:abc.", "detail lines")
+check(m.promptDetail("text", "Password: "), "", "one line: no detail")
+check(m.promptDetail("pin", "a\nEnter PIN for ED25519-SK key k: "), "", "pin: no detail")
+check(m.placeholder("text", "Banner\n(root@h) Password: ", true), "Server asks: (root@h) Password:", "server question line")
+check(m.showClear("text", false, hostKey, false), true, "host key question still clear")
 
 check(m.replyPathOk("/run/user/1000/omarchy-auth-prompts/ssh-askpass/r.0a1b2c3d4e5f"), true, "new path")
 check(m.replyPathOk("/run/user/1000/ssh-askpass/r.0a1b2c3d4e5f"), false, "old path refused")

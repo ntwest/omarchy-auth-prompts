@@ -101,8 +101,30 @@ def test_context_trusts_only_the_parent_ssh_entry(fake: FakeSystem, monkeypatch:
 def test_payload_cleans_and_marks_server_prompts() -> None:
     data = json.loads(askpass.payload("server", "(root@h) PIN:\n\N{RIGHT-TO-LEFT OVERRIDE}x", CTX, "/r"))
     assert (data["mode"], data["serverPrompt"], data["reply"]) == ("text", True, "/r")
-    assert data["prompt"] == "(root@h) PIN: x"
+    assert data["prompt"] == "(root@h) PIN:\nx"
     assert json.loads(askpass.payload("pin", "Enter PIN for ED25519-SK key k: ", CTX))["pinRetries"] == 8
+
+
+HOST_KEY = ("The authenticity of host 'office-tower-omarchy (100.64.0.7)' can't be established.\r\n"
+            "ED25519 key fingerprint is SHA256:Xq3yN0m0eL3lF6vQwJ1c5p8Tg2kR7sD9aB4hU0iZ1oE.\n"
+            "This key is not known by any other names.\n\n"
+            "Are you sure you want to continue connecting (yes/no/[fingerprint])? ")
+
+
+def test_payload_keeps_the_lines_of_a_host_key_question() -> None:
+    lines = json.loads(askpass.payload("text", HOST_KEY, CTX, "/r"))["prompt"].split("\n")
+    assert len(lines) == 4
+    assert lines[1] == "ED25519 key fingerprint is SHA256:Xq3yN0m0eL3lF6vQwJ1c5p8Tg2kR7sD9aB4hU0iZ1oE."
+    assert lines[3] == "Are you sure you want to continue connecting (yes/no/[fingerprint])?"
+
+
+def test_payload_bounds_lines_and_total_length() -> None:
+    prompt = "\n".join(f"line {i} " + "x" * 400 for i in range(20))
+    shown = json.loads(askpass.payload("text", prompt, CTX))["prompt"]
+    lines = shown.split("\n")
+    assert len(lines) <= askpass.PROMPT_LINES
+    assert all(len(line) <= askpass.PROMPT_LINE for line in lines)
+    assert lines[-1].startswith("line 19 ")  # the question (last line) is kept
 
 
 GIT_USER = "Username for 'https://github.com': "
