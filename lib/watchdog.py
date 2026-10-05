@@ -31,7 +31,9 @@ if TYPE_CHECKING:
 
 type Action = Literal["wait", "release", "kill"]
 SK_HELPER = "ssh-sk-helper"
-TTY_WCHANS = frozenset({"n_tty_read", "wait_woken"})
+TTY_WCHANS = frozenset({"n_tty_read"})
+# wait_woken is a terminal read, but also a blocking connect(): checked against SYN_SENT sockets.
+WOKEN_WCHAN = "wait_woken"
 PIPE_WCHANS = frozenset({"anon_pipe_read", "pipe_read"})
 UNKNOWN_WCHANS = frozenset({"", "0"})
 
@@ -100,12 +102,17 @@ def prompt_open(table: procs.Table, ssh_pid: int) -> bool:
     w = procs.wchan(ssh_pid)
     if w in TTY_WCHANS:
         return True
+    if w == WOKEN_WCHAN:
+        return not procs.connecting(ssh_pid)
     asker = False
     for c in table.children.get(ssh_pid, []):
         p = table.live(c)
         if p is not None and p.comm not in ("ssh", SK_HELPER):
             asker = True
-    return asker and (w in PIPE_WCHANS or w in UNKNOWN_WCHANS)
+    # "0" means hidden, or running (state R): only a sleeping ssh with a hidden wchan is trusted.
+    me = table.procs.get(ssh_pid)
+    hidden = w in UNKNOWN_WCHANS and me is not None and me.state in ("S", "D")
+    return asker and (w in PIPE_WCHANS or hidden)
 
 
 def observe(table: procs.Table, ssh_pid: int, ssh_start: int) -> Observation:

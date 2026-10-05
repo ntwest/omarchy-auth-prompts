@@ -167,3 +167,35 @@ def test_run_removes_the_entry_when_it_crashes(monkeypatch: pytest.MonkeyPatch) 
     with pytest.raises(RuntimeError):
         watchdog.run(tl, entry["seq"], os.getpid(), me.start, T)
     assert tl.live() == []
+
+
+def _tcp(fake: FakeSystem, st: str, inode: int) -> None:
+    net = fake.proc / "net"
+    net.mkdir(exist_ok=True)
+    row = f"   0: 0100007F:9C40 0200007F:0016 {st} 00000000:00000000 00:00000000 00000000  1000        0 {inode} 1 0 0 10 0"
+    (net / "tcp").write_text("  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n" + row + "\n")
+    (net / "tcp6").write_text("header\n")
+
+
+def test_connect_in_wait_woken_is_not_a_prompt(fake: FakeSystem) -> None:
+    _tcp(fake, "02", 4242)                                               # SYN_SENT
+    fake.process(520, "ssh", start_ticks=7, wchan="wait_woken", fds={"3": "socket:[4242]"})
+    assert watchdog.observe(procs.scan(), 520, 7) == Observation(True, (), False)
+    s = WatchState(started=0)
+    action, at = drive(s, [(30, obs())])
+    assert (action, at) == ("release", pytest.approx(10.0))
+
+
+def test_terminal_read_with_an_established_socket_is_a_prompt(fake: FakeSystem) -> None:
+    _tcp(fake, "01", 4242)                                               # ESTABLISHED
+    fake.process(521, "ssh", start_ticks=7, wchan="wait_woken", fds={"3": "socket:[4242]"})
+    assert watchdog.observe(procs.scan(), 521, 7).prompt_open
+
+
+def test_running_ssh_with_a_proxy_child_is_not_a_prompt(fake: FakeSystem) -> None:
+    fake.process(530, "ssh", start_ticks=7, state="R", wchan="0")
+    fake.process(531, "socat", ppid=530)
+    assert not watchdog.observe(procs.scan(), 530, 7).prompt_open
+    fake.process(530, "ssh", start_ticks=7, state="S", wchan="0")
+    fake.process(532, "omarchy-ssh-askpass", ppid=530)
+    assert watchdog.observe(procs.scan(), 530, 7).prompt_open

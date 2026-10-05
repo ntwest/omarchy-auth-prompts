@@ -75,6 +75,33 @@ def wchan(pid: int) -> str:
     return (_read(pid, "wchan") or "").strip().split(".", 1)[0]
 
 
+def connecting(pid: int) -> bool:
+    """True while one of the process's TCP sockets is still in SYN_SENT (a blocking connect)."""
+    inodes: set[str] = set()
+    try:
+        for link in (Path(PROC) / str(pid) / "fd").iterdir():
+            try:
+                target = str(link.readlink())
+            except OSError:
+                continue
+            if target.startswith("socket:[") and target.endswith("]"):
+                inodes.add(target[8:-1])
+    except OSError:
+        return False
+    if not inodes:
+        return False
+    for name in ("tcp", "tcp6"):
+        try:
+            lines = (Path(PROC) / "net" / name).read_text(errors="replace").splitlines()[1:]
+        except OSError:
+            continue
+        for line in lines:
+            cols = line.split()
+            if len(cols) > 9 and cols[3] == "02" and cols[9] in inodes:
+                return True
+    return False
+
+
 def environ_value(pid: int, name: str) -> str | None:
     """One variable of a process's starting environment (own processes only; else None)."""
     try:
