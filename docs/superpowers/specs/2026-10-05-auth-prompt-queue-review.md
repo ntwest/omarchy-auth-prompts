@@ -93,3 +93,23 @@ Makefile, strict gate); **C** the SSH/polkit queue, re-specified.
 - **No unchecked `ssh old-tower` from agents.** On 2026-10-05 an agent's `ssh old-tower` after the
   8 h ControlMaster expired started a fresh security-key login with no askpass (empty PIN, failed).
   Agents check `ssh -O check old-tower` first and use `yk-ssh` for a new login.
+
+### PIN tries line (agreed 2026-10-05 from a rendered preview)
+
+Both dialogs, whenever a security-key PIN is asked for (SSH always for verify-required keys; polkit
+only if `pam_u2f` gets `pinverification=1`). One line under the PIN field, sized to fit the card
+without eliding:
+
+| Remaining tries | Text | Style |
+|---|---|---|
+| 4 or more | `8 PIN tries left` | foreground, 0.66 opacity |
+| 2–3 | `Only 3 PIN tries left` | `Color.polkit.textError` |
+| 1 | `Last try: wrong PIN erases key's logins` (shorten to fit if needed) | error colour, bold |
+| key reports `PIN_AUTH_BLOCKED` (3 wrong in a row) | `Unplug and replug the key, then try again` | error colour |
+
+Facts behind it: 3 consecutive wrong PINs block further attempts until the key is power-cycled
+(CTAP2 `PIN_AUTH_BLOCKED`, nothing lost); the total of 8 only resets on a correct PIN, and at 0 the
+PIN is blocked (`PIN_BLOCKED`) until a FIDO reset, which erases resident credentials (the SSH
+keys) and passkeys. Open for C: where the polkit side reads the count (`pam_u2f` does not report
+it) without colliding with `pam_u2f`'s own device access; SSH reads it in `yk-ssh`'s existing
+`fido2-token -I` check, inside its turn.
