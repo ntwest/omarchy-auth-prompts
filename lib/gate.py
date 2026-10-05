@@ -27,11 +27,18 @@ from turns import Entry, TurnList, wait_turn
 SSH = "/usr/bin/ssh"
 PYTHON = "/usr/bin/python3"
 ENTRY = Path(__file__).resolve().parent.parent / "bin/auth-turn"
+SHELLS = frozenset({"sh", "bash", "dash", "zsh", "fish", "nu", "auth-turn", "python3"})
 
 
 def find_ssh(pid: int) -> procs.Proc | None:
-    """The ssh this gate runs for: the nearest ancestor (not `pid` itself) named ssh."""
-    return next((p for p in procs.ancestors(pid)[1:] if p.comm == "ssh"), None)
+    """The ssh this gate runs for: the nearest ancestor (not `pid` itself) named ssh, when only
+    shells sit between the gate and it (ssh runs Match exec through `sh -c`); else None."""
+    for p in procs.ancestors(pid)[1:]:
+        if p.comm == "ssh":
+            return p
+        if p.comm not in SHELLS:
+            return None
+    return None
 
 
 def resolve(argv: list[str]) -> dict[str, str]:
@@ -85,8 +92,9 @@ def _spawn_watchdog(seq: int, ssh: procs.Proc) -> None:
                      start_new_session=True, close_fds=True)
 
 
-def _stop_ssh(pid: int) -> None:
-    os.kill(pid, signal.SIGTERM)
+def _stop_ssh(pid: int, start: int) -> None:
+    if procs.alive(pid, start):  # the pid may have been reused while we waited
+        os.kill(pid, signal.SIGTERM)
 
 
 def _log(seq: int, ssh: procs.Proc, label: str) -> None:
@@ -130,7 +138,7 @@ def _gate(fallback_label: str, tl: TurnList, turn_timeout: float) -> None:
             events.event("ssh-turn-timeout", "SSH login stopped", f"SSH {label}", who,
                          detail=f"Another authentication prompt was open for {int(turn_timeout)} s.")
             print(f"auth-turn: gave up after {int(turn_timeout)} s; stopping ssh {label}", file=sys.stderr)
-            _stop_ssh(ssh.pid)
+            _stop_ssh(ssh.pid, ssh.start)
             return
         reading = keys.single_device_reading()
         if reading is not None:

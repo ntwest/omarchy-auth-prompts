@@ -35,7 +35,8 @@ class Calls:
     def spawn_watchdog(self, seq: int, ssh: object) -> None:
         self.log.append(f"watchdog {seq}")
 
-    def stop_ssh(self, pid: int) -> None:
+    def stop_ssh(self, pid: int, start: int) -> None:
+        assert start == 777
         self.stopped.append(pid)
 
 
@@ -88,6 +89,35 @@ def test_registers_waits_and_spawns_the_watchdog(fake: FakeSystem, calls: Calls,
     assert entry["label"] == "root@office-tower-omarchy"          # from ssh -G, not first-pass %r@%h
     assert entry["requester"] == "kitty (pid 900)"
     assert calls.log == ["resolve ssh -F /x/cfg old-tower", f"watchdog {entry['seq']}"]
+
+
+def test_a_non_shell_between_gate_and_ssh_means_no_turn(fake: FakeSystem, calls: Calls) -> None:
+    chain(fake, ["ssh", "old-tower"])
+    fake.process(903, "libssh-client", ppid=902)   # not a shell: this gate does not belong to ssh's Match exec
+    tl = turns.TurnList()
+    assert run_gate(tl) == 1
+    assert tl.snapshot() == []
+    assert calls.log == []
+
+
+def test_find_ssh_accepts_nested_shells(fake: FakeSystem) -> None:
+    chain(fake, ["ssh", "old-tower"])
+    fake.process(903, "sh", ppid=904)
+    fake.process(904, "bash", ppid=902)
+    fake.process(os.getpid(), "auth-turn", ppid=903)
+    found = gate.find_ssh(os.getpid())
+    assert found is not None
+    assert found.pid == 902
+
+
+def test_stop_ssh_checks_the_start_time(fake: FakeSystem, monkeypatch: pytest.MonkeyPatch) -> None:
+    fake.process(902, "ssh", ppid=1, start_ticks=778)   # the pid was reused: another process
+    killed: list[tuple[int, int]] = []
+    monkeypatch.setattr(os, "kill", lambda pid, sig: killed.append((pid, sig)))
+    gate._stop_ssh(902, 777)
+    assert killed == []
+    gate._stop_ssh(902, 778)
+    assert [pid for pid, _ in killed] == [902]
 
 
 def test_label_falls_back_to_first_pass_values() -> None:
