@@ -36,6 +36,8 @@ def _socket_alive(path: str) -> bool:
     s.settimeout(1)
     try:
         s.connect(path)
+    except TimeoutError:
+        return True  # a busy master (full backlog) is still a master: do not read the key
     except OSError:
         return False
     finally:

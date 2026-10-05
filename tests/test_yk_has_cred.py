@@ -79,3 +79,31 @@ def test_short_circuits_for_dash_G(fake: FakeSystem, tmp_path: Path, monkeypatch
 def test_entry_point_version() -> None:
     done = subprocess.run([str(BIN), "--version"], capture_output=True, text=True, check=True)
     assert done.stdout == "dev\n"
+
+
+def test_busy_control_master_counts_as_alive(fake: FakeSystem, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A connect that times out is a busy master, not a dead one: the key is not read."""
+    calls = setup(fake, tmp_path, monkeypatch, YK2)
+    sock_path = tmp_path / "cm.sock"
+    server = socket.socket(socket.AF_UNIX)
+    server.bind(str(sock_path))
+
+    class Busy:
+        def __init__(self, *args: object) -> None:
+            pass
+
+        def settimeout(self, value: float) -> None:
+            pass
+
+        def connect(self, path: str) -> None:
+            raise TimeoutError
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(yk_has_cred.socket, "socket", Busy)
+    try:
+        assert yk_has_cred.main([key("id_ed25519_sk_yk2"), str(sock_path)]) == 1
+    finally:
+        server.close()
+    assert not calls.exists()
