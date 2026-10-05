@@ -1,0 +1,15 @@
+{
+  "schemaVersion": 1,
+  "id": "ntw.ssh-askpass",
+  "name": "SSH askpass",
+  "version": "1.0.0",
+  "author": "ntw",
+  "description": "Security key PIN and touch prompts for ssh, styled like the polkit dialog.",
+  "kinds": [
+    "panel"
+  ],
+  "keepLoaded": true,
+  "entryPoints": {
+    "panel": "shell.qml"
+  }
+}

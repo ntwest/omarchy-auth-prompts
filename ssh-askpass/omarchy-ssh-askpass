@@ -1,0 +1,53 @@
+#!/bin/bash
+# OpenSSH SSH_ASKPASS that asks through the ntw.ssh-askpass shell plugin, so a security key
+# PIN prompt and the touch notice look like the polkit dialog. Use it via yk-ssh, or set
+# SSH_ASKPASS to this file and SSH_ASKPASS_REQUIRE=force. SSH_ASKPASS_LABEL sets the pill text.
+#
+# The answer comes back on a FIFO (0600, in a 0700 directory under $XDG_RUNTIME_DIR) as
+# "OK:<answer>" or "CANCEL"; it is never passed on a command line or through shell IPC.
+set -u
+prompt=${1:-}
+label=${SSH_ASKPASS_LABEL:-}
+plugin=ntw.ssh-askpass
+
+# FIDO keys plugged in, from the polkit dialog's sysfs scan: it opens no device, so it is safe
+# while ssh talks to the key. Drives the pulse (2+ keys) as in the polkit dialog.
+key_count() { python3 ~/.config/omarchy/plugins/ntw.polkit/security-key-status.py --count 2>/dev/null || echo 0; }
+
+payload() { jq -nc --arg m "$1" --arg p "$prompt" --arg l "$label" --arg r "${2:-}" \
+  --arg s "${SSH_ASKPASS_LABEL_STYLE:-}" --argjson n "${3:-0}" \
+  '{mode:$m, prompt:$p, label:$l, reply:$r, labelStyle:$s, keyCount:$n}'; }
+
+case ${SSH_ASKPASS_PROMPT:-} in
+  none)
+    # "Confirm user presence": show the key until ssh kills us (touched, or timed out).
+    trap 'omarchy-shell shell hide "$plugin" >/dev/null 2>&1; exit 0' TERM INT HUP
+    omarchy-shell shell summon "$plugin" "$(payload touch "" "$(key_count)")" >/dev/null || exit 1
+    sleep infinity & wait
+    exit 0 ;;
+  confirm)
+    exit 1 ;;   # agent confirmations are not used here; refuse rather than guess
+esac
+
+mode=text
+[[ $prompt == *PIN* ]] && mode=pin
+
+dir=${XDG_RUNTIME_DIR:?}/ssh-askpass
+mkdir -p -m 700 "$dir" && chmod 700 "$dir"
+fifo=$(mktemp -u "$dir/r.XXXXXXXXXX") || exit 1
+mkfifo -m 600 "$fifo" || exit 1
+trap 'rm -f "$fifo"' EXIT
+trap 'omarchy-shell shell hide "$plugin" >/dev/null 2>&1; exit 1' TERM INT HUP
+
+[[ $(omarchy-shell shell summon "$plugin" "$(payload "$mode" "$fifo")") == ok ]] || exit 1
+
+exec 3<>"$fifo"   # read-write open: does not block waiting for the writer
+if ! IFS= read -r -t 120 line <&3; then
+  omarchy-shell shell hide "$plugin" >/dev/null 2>&1
+  exit 1
+fi
+exec 3<&-
+case $line in
+  OK:*) printf '%s\n' "${line#OK:}" ;;
+  *) exit 1 ;;
+esac
