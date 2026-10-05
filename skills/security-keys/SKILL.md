@@ -68,6 +68,11 @@ a waiting line when another request is open, and exits 75 after 10 min without r
 It covers our own callers; D-Bus polkit clients (udisks, systemctl) can still overlap until
 Quickshell is fixed.
 
+A caller waiting for the lock has no dialog and has not reached polkit: cancel it by stopping the
+process (Ctrl-C, or kill the command); it exits and runs nothing, and the queue carries on. Or let
+its dialog come up and press Escape. Nothing on screen shows waiting callers yet (project C's
+queue line will).
+
 ## Batch root work
 
 Every `pkexec` is a dialog and a touch. The user has said the goal is fewer prompts.

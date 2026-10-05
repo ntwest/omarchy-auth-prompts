@@ -48,7 +48,21 @@ check "timeout exit code" "$rc" 75
 grep -q "^start late" "$tmp/log"; check "timed-out call never ran" "$?" 1
 grep -q "gave up" "$tmp/err4"; check "timeout message" "$?" 0
 
-# 5. Lock file lives in the project runtime dir, which is private.
+# 5. Cancelling a waiting caller: it exits, never runs pkexec, and the queue still works.
+: > "$tmp/log"
+FAKE_SLEEP=2 "$tool" holder 2>/dev/null & p1=$!
+sleep 0.2
+"$tool" cancelled 2>/dev/null & p2=$!
+sleep 0.3
+kill -TERM $p2; wait $p2; rc=$?
+check "killed waiter exits non-zero" "$((rc != 0))" 1
+"$tool" after 2>/dev/null & p3=$!
+wait $p1 $p3
+grep -q "^start cancelled" "$tmp/log"; check "killed waiter never ran pkexec" "$?" 1
+order=$(awk '{print $1"-"$2}' "$tmp/log" | tr '\n' ' ')
+check "next caller still runs after the holder" "$order" "start-holder end-holder start-after end-after "
+
+# 6. Lock file lives in the project runtime dir, which is private.
 check "runtime dir mode" "$(stat -c %a "$XDG_RUNTIME_DIR/omarchy-auth-prompts")" 700
 
 echo; [[ $fails == 0 ]] && echo "all passed" || { echo "$fails failed"; exit 1; }
