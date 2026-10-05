@@ -5,8 +5,10 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import signal
 import subprocess
 import time
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 import procs
@@ -16,8 +18,6 @@ import watchdog
 from watchdog import Observation, Timings, WatchState, decide
 
 if TYPE_CHECKING:
-    from pathlib import Path
-
     from conftest import FakeSystem
 
 T = Timings(grace=10, idle=2, cap=600, kill_cap=180, poll=0.1)
@@ -199,3 +199,50 @@ def test_running_ssh_with_a_proxy_child_is_not_a_prompt(fake: FakeSystem) -> Non
     fake.process(530, "ssh", start_ticks=7, state="S", wchan="0")
     fake.process(532, "omarchy-ssh-askpass", ppid=530)
     assert watchdog.observe(procs.scan(), 530, 7).prompt_open
+
+
+def test_proxyjump_inner_ssh_prompt_holds_the_turn(fake: FakeSystem) -> None:
+    # ssh -J: the jump host's PIN is asked by the inner `ssh -W`, through its own askpass child.
+    fake.process(600, "ssh", start_ticks=7, wchan="poll_schedule_timeout.constprop.0")
+    fake.process(601, "ssh", ppid=600, wchan="anon_pipe_read")
+    fake.process(602, "omarchy-ssh-askpass", ppid=601)
+    o = watchdog.observe(procs.scan(), 600, 7)
+    assert o == Observation(True, (), True)
+    s = WatchState(started=0)
+    action, _ = drive(s, [(1, obs(helper=True)), (30, o)])              # helper #1 ended, PIN typed
+    assert action == "wait"
+    fake.process(601, "ssh", ppid=600, wchan="n_tty_read")              # or in the inner's terminal
+    (fake.proc / "602").rename(fake.proc / "gone-602")
+    assert watchdog.observe(procs.scan(), 600, 7).prompt_open
+
+
+def test_proxycommand_descendants_are_not_prompts(fake: FakeSystem) -> None:
+    fake.process(610, "ssh", start_ticks=7, wchan="poll_schedule_timeout.constprop.0")
+    fake.process(611, "sh", ppid=610, wchan="anon_pipe_read")            # ProxyCommand shell
+    fake.process(612, "socat", ppid=611)
+    assert not watchdog.observe(procs.scan(), 610, 7).prompt_open
+
+
+@pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGHUP])
+def test_a_signalled_watchdog_removes_the_entry(monkeypatch: pytest.MonkeyPatch, sig: signal.Signals) -> None:
+    monkeypatch.setenv("OMARCHY_AUTH_TURN_GRACE", "60")
+    ssh = subprocess.Popen(["sleep", "60"])
+    wd: subprocess.Popen[bytes] | None = None
+    try:
+        me = procs.stat(ssh.pid)
+        assert me is not None
+        tl = turns.TurnList()
+        entry = tl.register("ssh", ssh.pid, "root@h", "test")
+        wd = subprocess.Popen(["/usr/bin/python3", "-I", str(Path(__file__).resolve().parent.parent / "bin/auth-turn"),
+                               "watchdog", str(entry["seq"]), str(ssh.pid), str(me.start)])
+        time.sleep(0.5)                                  # into its poll loop
+        assert wd.poll() is None
+        assert [e["seq"] for e in tl.live()] == [entry["seq"]]
+        wd.send_signal(sig)
+        assert wd.wait(timeout=5) != 0
+        assert tl.live() == []
+    finally:
+        for p in (wd, ssh):
+            if p is not None and p.poll() is None:
+                p.kill()
+                p.wait()

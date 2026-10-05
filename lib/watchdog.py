@@ -5,7 +5,8 @@ no helper running: helper #1 (no PIN) fails, ssh asks, helper #2 signs. So a tur
 a helper was seen, none runs, and no prompt is open, for `idle` seconds. A prompt is open when ssh
 reads its terminal (wchan n_tty_read or wait_woken), or has a child that is neither ssh nor
 ssh-sk-helper (the askpass) while blocked reading a pipe from it (anon_pipe_read; a ProxyCommand
-child leaves ssh in poll, so it is not a prompt). A login that never uses the key is released
+child leaves ssh in poll, so it is not a prompt). Every ssh below it counts too: a ProxyJump's
+inner `ssh -W` asks the jump host's PIN itself. A login that never uses the key is released
 after `grace` seconds of no prompt. Timers stop while a prompt is open, except the absolute `cap`.
 A helper still running `kill_cap` seconds of key time after the first one appeared is an
 untouched key or a stuck server: the helpers and ssh are killed and the user is told.
@@ -26,10 +27,13 @@ import settings
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from types import FrameType
 
     from turns import TurnList
 
 type Action = Literal["wait", "release", "kill"]
+# What signal.signal returns and accepts back.
+type _Handler = Callable[[int, FrameType | None], object] | int | signal.Handlers | None
 SK_HELPER = "ssh-sk-helper"
 TTY_WCHANS = frozenset({"n_tty_read"})
 # wait_woken is a terminal read, but also a blocking connect(): checked against SYN_SENT sockets.
@@ -98,7 +102,8 @@ def decide(state: WatchState, obs: Observation, now: float, t: Timings) -> Actio
     return "wait"
 
 
-def prompt_open(table: procs.Table, ssh_pid: int) -> bool:
+def _asks(table: procs.Table, ssh_pid: int) -> bool:
+    """One ssh process is reading a terminal or blocked on a pipe from its askpass child."""
     w = procs.wchan(ssh_pid)
     if w in TTY_WCHANS:
         return True
@@ -113,6 +118,13 @@ def prompt_open(table: procs.Table, ssh_pid: int) -> bool:
     me = table.procs.get(ssh_pid)
     hidden = w in UNKNOWN_WCHANS and me is not None and me.state in ("S", "D")
     return asker and (w in PIPE_WCHANS or hidden)
+
+
+def prompt_open(table: procs.Table, ssh_pid: int) -> bool:
+    """The ssh, or any ssh below it (a ProxyJump's inner `ssh -W` asks the jump host's PIN), asks."""
+    inner = sorted(pid for pid in table.descendants(ssh_pid)
+                   if (p := table.live(pid)) is not None and p.comm == "ssh")
+    return any(_asks(table, pid) for pid in [ssh_pid, *inner])
 
 
 def observe(table: procs.Table, ssh_pid: int, ssh_start: int) -> Observation:
@@ -134,10 +146,24 @@ def _kill(table: procs.Table, pids: list[int], sleep: Callable[[float], None]) -
         sleep(1.0)
 
 
+def _exit_on_signals() -> dict[signal.Signals, _Handler]:
+    """SIGTERM and SIGHUP raise SystemExit, so run()'s finally removes the entry."""
+
+    def leave(signum: int, frame: FrameType | None) -> None:
+        raise SystemExit(128 + signum)
+
+    previous: dict[signal.Signals, _Handler] = {}
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        with contextlib.suppress(ValueError):             # not the main thread: keep the default
+            previous[sig] = signal.signal(sig, leave)
+    return previous
+
+
 def run(tl: TurnList, seq: int, ssh_pid: int, ssh_start: int, t: Timings,
         clock: Callable[[], float] = time.monotonic,
         sleep: Callable[[float], None] = time.sleep) -> Action:
-    """Watch until release or kill; the entry is removed however this ends."""
+    """Watch until release or kill; the entry is removed however this ends (SIGTERM, SIGHUP too)."""
+    previous = _exit_on_signals()
     try:
         entry = next((e for e in tl.snapshot() if e["seq"] == seq), None)
         label = entry["label"] if entry else "ssh"
@@ -158,3 +184,6 @@ def run(tl: TurnList, seq: int, ssh_pid: int, ssh_start: int, t: Timings,
     finally:
         with contextlib.suppress(Exception):
             tl.remove(seq)
+        for sig, handler in previous.items():
+            with contextlib.suppress(ValueError, TypeError):
+                signal.signal(sig, handler)
