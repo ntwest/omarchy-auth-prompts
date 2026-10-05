@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import json
 import os
+import signal
+import stat
 import subprocess
+import time
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -18,20 +21,35 @@ if TYPE_CHECKING:
 BIN = Path(__file__).resolve().parent.parent / "bin/omarchy-ssh-askpass"
 CTX: askpass.Context = {"label": "root@h", "verified": True, "pinRetries": 8, "keyCount": 1}
 
-# A stand-in for omarchy-shell: logs every call; on "summon" with a reply FIFO, answers $ANSWER.
+# A stand-in for omarchy-shell: logs every call; on "summon" with a reply FIFO, answers $ANSWER
+# (nothing when unset; $ANSWER_TAIL splits the answer in two writes; $SUMMON_DELAY slows the
+# summon; $SUMMON_FAIL makes it fail). A ["done"] line marks the summon returning.
 SHELL_STUB = """#!/usr/bin/python3 -I
-import json, os, sys, threading, time
-with open(os.environ["STUB_LOG"], "a") as fh:
-    fh.write(json.dumps(sys.argv[1:]) + "\\n")
+import json, os, sys, time
+def log(entry):
+    with open(os.environ["STUB_LOG"], "a") as fh:
+        fh.write(json.dumps(entry) + "\\n")
+log(sys.argv[1:])
 if sys.argv[2] == "summon":
     reply = json.loads(sys.argv[4]).get("reply", "")
-    if reply and os.fork() == 0:
+    time.sleep(float(os.environ.get("SUMMON_DELAY", "0")))
+    log(["done"])
+    if os.environ.get("SUMMON_FAIL"):
+        sys.exit(0)
+    if reply and os.environ.get("ANSWER") and os.fork() == 0:
         null = os.open(os.devnull, os.O_RDWR)
         os.dup2(null, 1)
         os.dup2(null, 2)  # let the caller see the summon return at once, as the real shell does
         time.sleep(0.2)
         with open(reply, "w") as fifo:
-            fifo.write(os.environ["ANSWER"] + "\\n")
+            tail = os.environ.get("ANSWER_TAIL")
+            if tail is None:
+                fifo.write(os.environ["ANSWER"] + "\\n")
+            else:
+                fifo.write(os.environ["ANSWER"])
+                fifo.flush()
+                time.sleep(0.5)
+                fifo.write(tail)
         os._exit(0)
 print("ok")
 """
@@ -94,7 +112,7 @@ def test_round_trip_through_the_fifo(shell_stub: Path, monkeypatch: pytest.Monke
     assert askpass.main(["Enter PIN for ED25519-SK key k: "]) == 0
     assert capsys.readouterr().out == "1234\n"
     assert list((tmp_path / "rt/ssh-askpass").iterdir()) == []      # the FIFO is gone
-    [call] = [json.loads(line) for line in shell_stub.read_text().splitlines()]
+    [call] = [c for c in calls(shell_stub) if c != ["done"]]
     assert call[:3] == ["shell", "summon", "ntw.ssh-askpass"]
     assert json.loads(call[3])["reply"].startswith(str(tmp_path / "rt/ssh-askpass/r."))
 
@@ -119,3 +137,81 @@ def test_confirm_is_refused() -> None:
 
 def test_entry_point_version() -> None:
     assert subprocess.run([str(BIN), "--version"], capture_output=True, text=True, check=True).stdout == "dev\n"
+
+
+def calls(log: Path) -> list[list[str]]:
+    return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+
+
+def spawn(*args: str, **env: str) -> subprocess.Popen[str]:
+    return subprocess.Popen([str(BIN), *args], stdout=subprocess.PIPE, text=True,
+                            env={**os.environ, "OMARCHY_AUTH_ASKPASS_REPLY": "1.5", **env})
+
+
+def wait_for(cond: object, what: str) -> None:
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        if callable(cond) and cond():
+            return
+        time.sleep(0.02)
+    raise AssertionError(what)
+
+
+PIN = "Enter PIN for ED25519-SK key k: "
+
+
+def test_sigterm_in_pin_mode_hides_and_removes_the_fifo(shell_stub: Path, tmp_path: Path) -> None:
+    proc = spawn(PIN, STUB_LOG=str(shell_stub))
+    d = tmp_path / "rt/ssh-askpass"
+    wait_for(lambda: ["done"] in calls(shell_stub), "summon returned")
+    assert stat.S_IMODE(d.stat().st_mode) == 0o700
+    [fifo] = list(d.iterdir())
+    assert stat.S_IMODE(fifo.stat().st_mode) == 0o600
+    proc.send_signal(signal.SIGTERM)
+    assert proc.wait(timeout=10) == 1
+    assert list(d.iterdir()) == []
+    assert calls(shell_stub)[-1][:3] == ["shell", "hide", "ntw.ssh-askpass"]
+
+
+def test_sigterm_during_a_slow_summon_hides_after_it(shell_stub: Path) -> None:
+    proc = spawn(PIN, STUB_LOG=str(shell_stub), SUMMON_DELAY="1")
+    wait_for(lambda: len(calls(shell_stub)) >= 1, "summon started")
+    proc.send_signal(signal.SIGTERM)
+    assert proc.wait(timeout=10) == 1
+    names = [c[1] if len(c) > 1 else c[0] for c in calls(shell_stub)]
+    assert names == ["summon", "done", "hide"]
+
+
+def test_sigterm_in_touch_mode_hides_and_exits_zero(shell_stub: Path) -> None:
+    proc = spawn("Confirm user presence", SSH_ASKPASS_PROMPT="none", STUB_LOG=str(shell_stub), SUMMON_DELAY="1")
+    wait_for(lambda: len(calls(shell_stub)) >= 1, "summon started")
+    proc.send_signal(signal.SIGTERM)
+    assert proc.wait(timeout=10) == 0
+    names = [c[1] if len(c) > 1 else c[0] for c in calls(shell_stub)]
+    assert names == ["summon", "done", "hide"]
+
+
+def test_reply_timeout_hides_and_removes_the_fifo(shell_stub: Path, tmp_path: Path) -> None:
+    proc = spawn(PIN, STUB_LOG=str(shell_stub), OMARCHY_AUTH_ASKPASS_REPLY="0.5")
+    assert proc.wait(timeout=10) == 1
+    assert list((tmp_path / "rt/ssh-askpass").iterdir()) == []
+    assert calls(shell_stub)[-1][:2] == ["shell", "hide"]
+
+
+def test_a_split_answer_is_read_whole(shell_stub: Path) -> None:
+    proc = spawn(PIN, STUB_LOG=str(shell_stub), ANSWER="OK:12", ANSWER_TAIL="34\n")
+    assert proc.communicate(timeout=10)[0] == "1234\n"
+    assert proc.returncode == 0
+
+
+def test_an_answer_without_a_newline_is_a_cancel(shell_stub: Path) -> None:
+    proc = spawn(PIN, STUB_LOG=str(shell_stub), ANSWER="OK:12", ANSWER_TAIL="", OMARCHY_AUTH_ASKPASS_REPLY="1")
+    assert proc.communicate(timeout=10)[0] == ""
+    assert proc.returncode == 1
+
+
+def test_failed_summon_hides(shell_stub: Path, tmp_path: Path) -> None:
+    proc = spawn(PIN, STUB_LOG=str(shell_stub), SUMMON_FAIL="1")
+    assert proc.wait(timeout=10) == 1
+    assert [c[1] for c in calls(shell_stub) if len(c) > 1] == ["summon", "hide"]
+    assert list((tmp_path / "rt/ssh-askpass").iterdir()) == []

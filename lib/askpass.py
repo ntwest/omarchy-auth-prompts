@@ -16,8 +16,8 @@ import re
 import select
 import signal
 import subprocess
-import sys
-from typing import Literal, NoReturn, TypedDict
+import time
+from typing import Literal, TypedDict
 
 import keys
 import procs
@@ -28,7 +28,7 @@ from turns import TurnList
 PLUGIN = "ntw.ssh-askpass"
 PIN_PROMPT = re.compile(r"^Enter PIN for (ED25519|ECDSA)-SK key .+: $")
 SERVER_PREFIX = re.compile(r"^\([^)\s]+@[^)\s]+\) ")
-REPLY_TIMEOUT = 120.0
+SLICE = 0.1  # how often a waiting askpass looks for a caught signal
 
 type Mode = Literal["touch", "confirm", "pin", "server", "text"]
 
@@ -86,17 +86,41 @@ def _hide() -> None:
     _ipc(["shell", "hide", PLUGIN])
 
 
-def _touch(prompt: str, ctx: Context) -> int:
-    def stop(_sig: int, _frame: object) -> NoReturn:
-        _hide()
-        sys.exit(0)
+_caught: list[int] = []
 
+
+def _note(sig: int, _frame: object) -> None:
+    """Signal handlers only note the signal: acting on it mid-summon would hide before the card shows."""
+    _caught.append(sig)
+
+
+def _install_handlers() -> None:
+    _caught.clear()
     for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
-        signal.signal(sig, stop)
-    if _ipc(["shell", "summon", PLUGIN, payload("touch", prompt, ctx)]) != "ok":
-        return 1
-    while True:  # ssh kills us when the key was touched or it gave up
-        signal.pause()
+        signal.signal(sig, _note)
+
+
+def _touch(prompt: str, ctx: Context) -> int:
+    _install_handlers()
+    ok = _ipc(["shell", "summon", PLUGIN, payload("touch", prompt, ctx)]) == "ok"
+    while ok and not _caught:  # ssh kills us when the key was touched or it gave up
+        time.sleep(SLICE)
+    _hide()  # also after a failed summon: a slow shell may still have shown the card
+    return 0 if _caught else 1
+
+
+def _read_answer(fd: int) -> str | None:
+    """One full line from the FIFO, or None at the deadline or on a caught signal."""
+    deadline = time.monotonic() + settings.seconds("askpass_reply")
+    buf = b""
+    while b"\n" not in buf:
+        left = deadline - time.monotonic()
+        if _caught or left <= 0:
+            return None
+        ready, _, _ = select.select([fd], [], [], min(SLICE, left))
+        if ready:
+            buf += os.read(fd, 4096)
+    return buf.split(b"\n", 1)[0].decode(errors="replace")
 
 
 def main(argv: list[str]) -> int:
@@ -110,33 +134,25 @@ def main(argv: list[str]) -> int:
     ctx = context()
     if mode == "touch":
         return _touch(prompt, ctx)
+    _install_handlers()
     d = settings.runtime_dir() / "ssh-askpass"
     d.mkdir(mode=0o700, parents=True, exist_ok=True)
     d.chmod(0o700)
     fifo = d / f"r.{os.urandom(6).hex()}"
     os.mkfifo(fifo, 0o600)
+    line: str | None = None
     try:
-        def cancel(_sig: int, _frame: object) -> NoReturn:
-            _hide()
-            fifo.unlink(missing_ok=True)
-            sys.exit(1)
-
-        for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
-            signal.signal(sig, cancel)
-        if _ipc(["shell", "summon", PLUGIN, payload(mode, prompt, ctx, str(fifo))]) != "ok":
-            return 1
-        fd = os.open(fifo, os.O_RDWR)  # read-write: does not block waiting for the writer
-        try:
-            ready, _, _ = select.select([fd], [], [], REPLY_TIMEOUT)
-            if not ready:
-                _hide()
-                return 1
-            line = os.read(fd, 4096).decode(errors="replace").split("\n", 1)[0]
-        finally:
-            os.close(fd)
+        if _ipc(["shell", "summon", PLUGIN, payload(mode, prompt, ctx, str(fifo))]) == "ok" and not _caught:
+            fd = os.open(fifo, os.O_RDWR)  # read-write: does not block waiting for the writer
+            try:
+                line = _read_answer(fd)
+            finally:
+                os.close(fd)
+        if line is None or not line.startswith("OK:"):
+            _hide()  # failed summon, timeout or signal: never leave the card up
     finally:
         fifo.unlink(missing_ok=True)
-    if not line.startswith("OK:"):
+    if line is None or not line.startswith("OK:"):
         return 1
     print(line.removeprefix("OK:"))
     return 0
