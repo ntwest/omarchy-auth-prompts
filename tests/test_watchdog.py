@@ -1,0 +1,169 @@
+"""watchdog: hold the turn through key use and prompts, release after, kill a stuck login."""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import time
+from typing import TYPE_CHECKING
+
+import procs
+import pytest
+import turns
+import watchdog
+from watchdog import Observation, Timings, WatchState, decide
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+    from conftest import FakeSystem
+
+T = Timings(grace=10, idle=2, cap=600, kill_cap=180, poll=0.1)
+
+
+def obs(alive: bool = True, helper: bool = False, prompt: bool = False) -> Observation:
+    return Observation(ssh_alive=alive, helpers=(9,) if helper else (), prompt_open=prompt)
+
+
+def drive(s: WatchState, phases: list[tuple[float, Observation]], step: float = 0.1) -> tuple[str, float]:
+    """Feed observations every `step` seconds; each phase lasts until its end time."""
+    now = s.last_tick if s.last_tick is not None else s.started
+    for end, o in phases:
+        while now < end - 1e-9:
+            now = round(now + step, 6)
+            action = decide(s, o, now, T)
+            if action != "wait":
+                return action, now
+    return "wait", now
+
+
+def test_release_when_ssh_exits() -> None:
+    assert decide(WatchState(started=0), obs(alive=False), 0.1, T) == "release"
+
+
+def test_release_two_seconds_after_the_last_helper() -> None:
+    action, at = drive(WatchState(started=0), [(1, obs(helper=True)), (10, obs())])
+    assert action == "release"
+    assert at == pytest.approx(3.0)
+
+
+def test_grace_without_a_helper() -> None:
+    action, at = drive(WatchState(started=0), [(30, obs())])
+    assert action == "release"
+    assert at == pytest.approx(10.0)
+
+
+def test_helper_prompt_helper_keeps_the_turn() -> None:
+    # Signature without PIN fails (helper #1), the PIN is typed slowly in the dialog or the
+    # terminal (no helper), the signature with PIN (helper #2), then the session.
+    s = WatchState(started=0)
+    action, _ = drive(s, [(1, obs(helper=True)), (60, obs(prompt=True)), (61, obs(helper=True))])
+    assert action == "wait"
+    action, at = drive(s, [(100, obs())])
+    assert action == "release"
+    assert at == pytest.approx(63.0)
+
+
+def test_grace_paused_while_a_prompt_is_open() -> None:
+    s = WatchState(started=0)                    # a host-key question answered after 5 minutes
+    action, _ = drive(s, [(5, obs()), (305, obs(prompt=True))])
+    assert action == "wait"
+    action, at = drive(s, [(400, obs())])
+    assert action == "release"
+    assert at == pytest.approx(310.0)            # 5 s of grace before, 5 s after
+
+
+def test_absolute_cap_releases_an_abandoned_question() -> None:
+    action, at = drive(WatchState(started=0), [(700, obs(prompt=True))], step=1)
+    assert action == "release"
+    assert at == pytest.approx(600.0)
+
+
+def test_kill_cap_counts_from_the_first_helper() -> None:
+    action, at = drive(WatchState(started=0), [(50, obs(prompt=True)), (400, obs(helper=True))], step=1)
+    assert action == "kill"
+    assert at == pytest.approx(231.0)            # the slow host-key answer does not count
+
+
+def test_kill_cap_paused_while_the_pin_is_typed() -> None:
+    s = WatchState(started=0)
+    action, _ = drive(s, [(1, obs(helper=True)), (200, obs(prompt=True)), (370, obs(helper=True))], step=1)
+    assert action == "wait"                      # 170 s of key time
+    action, at = drive(s, [(400, obs(helper=True))], step=1)
+    assert action == "kill"
+    assert at == pytest.approx(380.0)
+
+
+def test_timings_from_test_mode(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("OMARCHY_AUTH_TURN_GRACE", "1.5")
+    monkeypatch.setenv("OMARCHY_AUTH_TURN_KILL_CAP", "garbage")
+    t = Timings.current()
+    assert t.grace == 1.5
+    assert t.kill_cap == 180
+
+
+def test_observe_terminal_and_askpass_prompts(fake: FakeSystem) -> None:
+    fake.process(500, "ssh", start_ticks=7, wchan="wait_woken")
+    assert watchdog.observe(procs.scan(), 500, 7) == Observation(True, (), True)
+    fake.process(500, "ssh", start_ticks=7, wchan="anon_pipe_read")
+    fake.process(501, "omarchy-ssh-askpass", ppid=500)
+    assert watchdog.observe(procs.scan(), 500, 7) == Observation(True, (), True)
+    assert watchdog.observe(procs.scan(), 500, 8).ssh_alive is False    # pid reused
+
+
+def test_observe_proxycommand_child_is_not_a_prompt(fake: FakeSystem) -> None:
+    fake.process(510, "ssh", start_ticks=7, wchan="poll_schedule_timeout.constprop.0")
+    fake.process(511, "socat", ppid=510)                                 # ProxyCommand
+    fake.process(512, "ssh", ppid=510)                                   # ProxyJump's inner ssh
+    fake.process(513, "ssh-sk-helper", ppid=512)
+    fake.process(514, "ssh-sk-helper", ppid=510, state="Z")
+    assert watchdog.observe(procs.scan(), 510, 7) == Observation(True, (513,), False)
+    fake.process(510, "ssh", start_ticks=7, wchan="0")                   # wchan hidden: trust the child
+    assert watchdog.observe(procs.scan(), 510, 7).prompt_open
+
+
+@pytest.mark.xdist_group("timing")
+def test_run_kills_a_stuck_login(tmp_path: Path) -> None:
+    # A real "ssh" whose real child is named ssh-sk-helper (a copy of sleep under that name).
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    shutil.copy("/usr/bin/sleep", bindir / "ssh-sk-helper")
+    shutil.copy("/usr/bin/bash", bindir / "ssh")
+    ssh = subprocess.Popen([str(bindir / "ssh"), "-c", f"{bindir}/ssh-sk-helper 60; sleep 60"])
+    try:
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            table = procs.scan()
+            if any(p.comm == "ssh-sk-helper" for c in table.descendants(ssh.pid) if (p := table.live(c))):
+                break
+            time.sleep(0.02)
+        me = procs.stat(ssh.pid)
+        assert me is not None
+        tl = turns.TurnList()
+        entry = tl.register("ssh", ssh.pid, "root@h", "test (pid 1)")
+        t = Timings(grace=10, idle=2, cap=600, kill_cap=0.3, poll=0.05)
+        assert watchdog.run(tl, entry["seq"], ssh.pid, me.start, t) == "kill"
+        assert ssh.wait(timeout=5) != 0
+        assert tl.live() == []
+        logged = json.loads((tmp_path / "state/events.log").read_text().splitlines()[-1])
+        assert logged["kind"] == "ssh-hard-cap"
+    finally:
+        if ssh.poll() is None:
+            os.kill(ssh.pid, 9)
+
+
+def test_run_removes_the_entry_when_it_crashes(monkeypatch: pytest.MonkeyPatch) -> None:
+    tl = turns.TurnList()
+    entry = tl.register("ssh", os.getpid(), "root@h", "test")
+    me = procs.stat(os.getpid())
+    assert me is not None
+
+    def broken(table: procs.Table, pid: int, start: int) -> Observation:
+        raise RuntimeError("broken")
+
+    monkeypatch.setattr(watchdog, "observe", broken)
+    with pytest.raises(RuntimeError):
+        watchdog.run(tl, entry["seq"], os.getpid(), me.start, T)
+    assert tl.live() == []
