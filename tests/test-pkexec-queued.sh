@@ -1,11 +1,16 @@
 #!/bin/bash
-# Tests for bin/pkexec-queued with a fake pkexec: never touches polkit or a security key.
+# Tests for bin/pkexec-queued in test mode with a fake pkexec: never touches polkit, a security
+# key, the real runtime dir or the real events log.
 # Run: tests/test-pkexec-queued.sh
 set -u
 here=$(cd "$(dirname "$0")/.." && pwd)
 tool=$here/bin/pkexec-queued
+at=$here/bin/auth-turn
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
-export XDG_RUNTIME_DIR=$tmp/run; mkdir -m 700 "$XDG_RUNTIME_DIR"
+export HOME=$tmp/home; mkdir "$HOME"
+export OMARCHY_AUTH_PROMPTS_TEST=1 OMARCHY_AUTH_PROMPTS_RUNTIME=$tmp/run/omarchy-auth-prompts
+export OMARCHY_AUTH_PROMPTS_STATE=$tmp/state
+unset OMARCHY_AUTH_PROMPTS_NOTIFY OMARCHY_AUTH_PROMPTS_FIDO2_TOKEN OMARCHY_AUTH_TURN_LOG
 fails=0
 check() { if [[ $2 == "$3" ]]; then echo "ok   $1"; else echo "FAIL $1: expected '$3', got '$2'"; fails=$((fails+1)); fi; }
 
@@ -28,30 +33,31 @@ check "arguments pass through" "$(head -1 "$tmp/log" | cut -d' ' -f2-5)" "/usr/b
 # 2. Two concurrent calls run one after the other, not overlapping.
 : > "$tmp/log"
 FAKE_SLEEP=1 "$tool" first 2>/dev/null & p1=$!
-sleep 0.2
+sleep 0.3
 FAKE_SLEEP=0 "$tool" second 2>"$tmp/err2" & p2=$!
 wait $p1 $p2
 order=$(awk '{print $1"-"$2}' "$tmp/log" | tr '\n' ' ')
 check "second waits for first" "$order" "start-first end-first start-second end-second "
-grep -q "waiting for another pkexec" "$tmp/err2"; check "waiting message shown" "$?" 0
+grep -q "waiting for another authentication to finish" "$tmp/err2"; check "waiting message shown" "$?" 0
 
 # 3. No message when nothing is waiting.
 "$tool" solo 2>"$tmp/err3"; check "silent when free" "$(cat "$tmp/err3")" ""
 
-# 4. Timeout: gives up with exit 75 and does not run pkexec.
+# 4. Timeout: gives up with exit 75, does not run pkexec, logs in the test state dir.
 : > "$tmp/log"
 FAKE_SLEEP=3 "$tool" holder 2>/dev/null & p1=$!
-sleep 0.2
+sleep 0.3
 PKEXEC_QUEUED_WAIT=1 "$tool" late 2>"$tmp/err4"; rc=$?
 wait $p1
 check "timeout exit code" "$rc" 75
 grep -q "^start late" "$tmp/log"; check "timed-out call never ran" "$?" 1
 grep -q "gave up" "$tmp/err4"; check "timeout message" "$?" 0
+grep -q '"kind": "pkexec-turn-timeout"' "$tmp/state/events.log"; check "timeout logged in the test state dir" "$?" 0
 
 # 5. Cancelling a waiting caller: it exits, never runs pkexec, and the queue still works.
 : > "$tmp/log"
 FAKE_SLEEP=2 "$tool" holder 2>/dev/null & p1=$!
-sleep 0.2
+sleep 0.3
 "$tool" cancelled 2>/dev/null & p2=$!
 sleep 0.3
 kill -TERM $p2; wait $p2; rc=$?
@@ -62,7 +68,54 @@ grep -q "^start cancelled" "$tmp/log"; check "killed waiter never ran pkexec" "$
 order=$(awk '{print $1"-"$2}' "$tmp/log" | tr '\n' ' ')
 check "next caller still runs after the holder" "$order" "start-holder end-holder start-after end-after "
 
-# 6. Lock file lives in the project runtime dir, which is private.
-check "runtime dir mode" "$(stat -c %a "$XDG_RUNTIME_DIR/omarchy-auth-prompts")" 700
+# 6. A held SSH turn makes pkexec-queued wait, and the waiting line names it.
+: > "$tmp/log"
+sleep 2 & holder=$!
+"$at" register --kind ssh --pid $holder --label "root@h" >/dev/null
+"$tool" after-ssh 2>"$tmp/err6" & p=$!
+sleep 0.7
+grep -q "^start after-ssh" "$tmp/log"; check "pkexec waits behind an ssh turn" "$?" 1
+wait $holder; wait $p
+grep -q "^start after-ssh" "$tmp/log"; check "pkexec runs after the ssh turn" "$?" 0
+grep -q "root@h" "$tmp/err6"; check "waiting line names the ssh login" "$?" 0
+
+# 7. auth-turn missing: the plain flock still serialises.
+: > "$tmp/log"
+mkdir "$tmp/solo"; cp "$tool" "$tmp/solo/pkexec-queued"
+FAKE_SLEEP=1 "$tmp/solo/pkexec-queued" fb-first 2>/dev/null & p1=$!
+sleep 0.3
+"$tmp/solo/pkexec-queued" fb-second 2>/dev/null & p2=$!
+wait $p1 $p2
+order=$(awk '{print $1"-"$2}' "$tmp/log" | tr '\n' ' ')
+check "fallback when auth-turn is missing" "$order" "start-fb-first end-fb-first start-fb-second end-fb-second "
+
+# 8. auth-turn crashes (a traceback, exit 1): falls back and still runs; 75 only on a timeout.
+: > "$tmp/log"
+mkdir "$tmp/broken"; cp "$tool" "$tmp/broken/pkexec-queued"
+printf '#!/bin/sh\ncase $1 in register) echo 5 ;; wait) echo Traceback >&2; exit 1 ;; esac\nexit 0\n' > "$tmp/broken/auth-turn"
+chmod +x "$tmp/broken/auth-turn"
+"$tmp/broken/pkexec-queued" crashed 2>/dev/null; rc=$?
+check "auth-turn crash falls back" "$rc" 0
+grep -q "^start crashed" "$tmp/log"; check "pkexec ran after the crash" "$?" 0
+
+# 9. auth-turn wait says timeout (75): exit 75, pkexec never runs.
+: > "$tmp/log"
+mkdir "$tmp/late"; cp "$tool" "$tmp/late/pkexec-queued"
+printf '#!/bin/sh\ncase $1 in register) echo 5 ;; wait) exit 75 ;; esac\nexit 0\n' > "$tmp/late/auth-turn"
+chmod +x "$tmp/late/auth-turn"
+"$tmp/late/pkexec-queued" timed-out 2>/dev/null; rc=$?
+check "75 from wait is a timeout" "$rc" 75
+grep -q "^start timed-out" "$tmp/log"; check "timed-out call never ran" "$?" 1
+
+# 10. Test flag with a runtime under /run/user: refuses, runs nothing.
+: > "$tmp/log"
+OMARCHY_AUTH_PROMPTS_RUNTIME=/run/user/$(id -u)/omarchy-auth-prompts "$tool" refused 2>/dev/null; rc=$?
+check "test flag without a test runtime refuses" "$rc" 1
+grep -q "^start refused" "$tmp/log"; check "refused call never ran" "$?" 1
+
+# 11. The lock and the queue live in the (test) runtime dir, which is private.
+check "runtime dir mode" "$(stat -c %a "$OMARCHY_AUTH_PROMPTS_RUNTIME")" 700
+check "lock in the runtime dir" "$(test -e "$OMARCHY_AUTH_PROMPTS_RUNTIME/pkexec.lock" && echo yes)" yes
+check "queue in the runtime dir" "$(test -d "$OMARCHY_AUTH_PROMPTS_RUNTIME/turns" && echo yes)" yes
 
 echo; [[ $fails == 0 ]] && echo "all passed" || { echo "$fails failed"; exit 1; }
