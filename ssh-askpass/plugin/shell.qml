@@ -79,6 +79,8 @@ Item {
   }
   readonly property bool labelReversed: (labelStyleOverride || Color.pick("ssh-askpass.label-style", "reverse")) !== "plain"
   readonly property bool touchMode: mode === "touch"
+  // The key view: a touch, or holding for ssh's next prompt (dimmed key, no field, like polkit's).
+  readonly property bool keyView: touchMode || waiting
   // A login as root gets a warning under the card, in the theme's urgent colour; so does a prompt
   // with no matching turn entry, which could be anything.
   readonly property bool rootLogin: !verified || /^root@/.test(label)
@@ -90,14 +92,14 @@ Item {
   // Same glyph and hint as the polkit dialog: [polkit] security-key-icon / -hint in shell.toml.
   readonly property string securityKeyGlyph: glyphFromSetting(Color.shellValues["polkit.security-key-icon"], "U+F43D")
   // Always shown (unlike polkit's optional hint): say what the touch is for.
-  readonly property string touchHint: keyCount > 1 ? "Touch the blinking key to log in" : "Touch your security key to log in"
-  readonly property bool showStatusText: touchMode && touchHint.length > 0
+  readonly property string touchHint: AskpassModel.keyHint(waiting, keyCount)
+  readonly property bool showStatusText: keyView && touchHint.length > 0
   readonly property int hintHeight: (showStatusText || pinNoteShown) ? Style.space(26) : 0
   readonly property int cardHeight: fieldHeight + contentMargin * 2 + hintHeight
-  readonly property int cardWidth: touchMode
+  readonly property int cardWidth: keyView
     ? (showStatusText ? Math.max(cardHeight - hintHeight, Math.ceil(hintMetrics.advanceWidth) + contentMargin * 2) : cardHeight)
     : Math.min(Style.space(312), Math.max(Style.space(260), panel.width - Style.gapsOut * 2))
-  readonly property string placeholder: AskpassModel.placeholder(mode, prompt, serverPrompt, waiting)
+  readonly property string placeholder: AskpassModel.placeholder(mode, prompt, serverPrompt)
   // The lines above the question (host, fingerprint), shown in full under the card.
   readonly property string promptDetail: AskpassModel.promptDetail(mode, prompt)
 
@@ -213,7 +215,7 @@ Item {
 
   function refocus() {
     if (!opened) return
-    if (touchMode) keyCatcher.forceActiveFocus()
+    if (keyView) keyCatcher.forceActiveFocus()
     else answerInput.forceActiveFocus()
   }
 
@@ -308,11 +310,11 @@ Item {
         anchors.verticalCenterOffset: root.showStatusText ? -root.hintHeight / 2 : 0
         width: Math.round(root.fieldHeight * 0.7)
         height: width
-        visible: root.touchMode
+        visible: root.keyView
         text: root.securityKeyGlyph
         fontFamily: root.fontFamily
         fontSize: Math.round(root.fieldHeight * 0.7)
-        color: root.accent
+        color: root.waiting ? Qt.rgba(root.accent.r, root.accent.g, root.accent.b, 0.4) : root.accent
 
         SequentialAnimation {
           running: root.touchMode && root.opened && root.blinkKey
@@ -351,7 +353,7 @@ Item {
       }
 
       Row {
-        visible: !root.touchMode
+        visible: !root.keyView
         anchors.fill: parent
         anchors.topMargin: card.contentTopInset
         anchors.rightMargin: card.contentRightInset
@@ -463,7 +465,7 @@ Item {
 
     Text {
       id: promptDetailText
-      visible: root.promptDetail.length > 0 && !root.touchMode
+      visible: root.promptDetail.length > 0 && !root.keyView
       textFormat: Text.PlainText
       width: card.width
       anchors.horizontalCenter: card.horizontalCenter

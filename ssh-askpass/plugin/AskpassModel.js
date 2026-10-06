@@ -39,8 +39,7 @@ function promptLines(prompt) {
   return String(prompt || "").split("\n").map(function(l) { return l.trim() }).filter(function(l) { return l.length > 0 })
 }
 
-function placeholder(mode, prompt, serverPrompt, waiting) {
-  if (waiting) return "Waiting for security key…"
+function placeholder(mode, prompt, serverPrompt) {
   if (mode === "pin") return "Security key PIN"
   var lines = promptLines(prompt)
   return (serverPrompt ? "Server asks: " : "") + (lines.length ? lines[lines.length - 1] : "Answer")
@@ -70,6 +69,13 @@ function afterSubmit(mode, next) {
   return {view: "close", ms: 0}
 }
 
+// The line under the key: the touch request, or, while the card holds for ssh's next prompt, the
+// polkit card's waiting text (the key dimmed and still, no field).
+function keyHint(waiting, keyCount) {
+  if (waiting) return "Waiting for security key"
+  return keyCount > 1 ? "Touch the blinking key to log in" : "Touch your security key to log in"
+}
+
 // Only the askpass's own FIFOs: /run/user/<uid>/omarchy-auth-prompts/ssh-askpass/r.<12 hex>.
 function replyPathOk(path) {
   return /^\/run\/user\/\d+\/omarchy-auth-prompts\/ssh-askpass\/r\.[0-9a-f]{12}$/.test(String(path || ""))
@@ -84,6 +90,7 @@ if (typeof module !== "undefined" && module.exports) {
     placeholder: placeholder,
     promptDetail: promptDetail,
     afterSubmit: afterSubmit,
+    keyHint: keyHint,
     showClear: showClear,
     replyPathOk: replyPathOk
   }
