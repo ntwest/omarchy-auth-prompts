@@ -103,9 +103,12 @@ Item {
   readonly property int cardWidth: keyView
     ? (showStatusText ? Math.max(cardHeight - hintHeight, Math.ceil(hintMetrics.advanceWidth) + contentMargin * 2) : cardHeight)
     : Math.min(Style.space(312), Math.max(Style.space(260), panel.width - Style.gapsOut * 2))
-  readonly property string placeholder: AskpassModel.placeholder(mode, prompt, serverPrompt)
+  // Whether the question fits the field, measured with the field's font against its width (the
+  // card's width less its margins and the padlock column).
+  readonly property bool questionFits: questionMetrics.advanceWidth <= cardWidth - contentMargin * 2 - Style.space(40)
+  readonly property string placeholder: AskpassModel.placeholder(mode, prompt, serverPrompt, questionFits)
   // The lines above the question (host, fingerprint), shown in full under the card.
-  readonly property string promptDetail: AskpassModel.promptDetail(mode, prompt, serverPrompt)
+  readonly property string promptDetail: AskpassModel.promptDetail(mode, prompt, serverPrompt, questionFits)
 
   function glyphFromSetting(value, fallback) {
     var s = String(value || "").trim()
@@ -253,6 +256,13 @@ Item {
     triggeredOnStart: true
     running: root.opened && !root.preview && InstallPaths.authTurn !== ""
     onTriggered: if (!queueProc.running) queueProc.running = true
+  }
+
+  TextMetrics {
+    id: questionMetrics
+    font.family: root.fontFamily
+    font.pixelSize: Style.font.body
+    text: AskpassModel.question(root.prompt, root.serverPrompt)
   }
 
   TextMetrics {

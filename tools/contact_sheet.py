@@ -107,10 +107,10 @@ def _run(*args: str) -> str:
 
 
 def _live_prompt() -> bool:
-    if subprocess.run(["pgrep", "-x", "pkexec"], capture_output=True, check=False).returncode == 0:
-        return True
-    helpers = subprocess.run(["pgrep", "-f", "polkit-agent-helper"], capture_output=True, check=False)
-    return helpers.returncode == 0 or bool(_run("pgrep", "-af", "omarchy-ssh-askpass").strip())
+    """A pkexec, a polkit helper or an ssh askpass running: a real prompt may be on screen."""
+    # Process names (comm, 15 chars), not command lines: -f would match any shell mentioning them.
+    names = "^(pkexec|polkit-agent-he|omarchy-ssh-ask)$"
+    return subprocess.run(["pgrep", names], capture_output=True, check=False).returncode == 0
 
 
 def _show(card: Card, data: str) -> None:
@@ -154,7 +154,7 @@ def main(argv: list[str]) -> int:
         tiles += ["-label", card.title, str(tile)]
         print(f"  {i:2d}/{len(CARDS)} {card.title}")
     sheet = out / "contact-sheet.png"
-    _run("magick", "montage", *tiles, "-tile", "4x", "-geometry", "+12+12", "-background", "#1a1a1a",
+    _run("magick", "montage", *tiles, "-tile", "4x", "-geometry", "+12+12", "-background", "#1a1a1a", "-font", "Adwaita-Mono",
          "-fill", "#dddddd", "-pointsize", "18", str(sheet))
     print(sheet)
     return 0

@@ -47,6 +47,13 @@ check(m.placeholder("text", longServer, true), "Server asks: answer below", "lon
 check(m.promptDetail("text", longServer, true), "Server asks: " + longServer, "long server question: still marked as the server's")
 check(m.placeholder("text", "Some quite long local question that will not fit?", false), "Answer", "long other question")
 check(m.placeholder("text", "Banner\n(root@h) Password: ", true), "Server asks: (root@h) Password:", "server question line")
+const gitUser = "Username for 'https://github.com': "
+check(m.placeholder("text", gitUser, false, false), "Username", "measured too wide: git's username gets a short label")
+check(m.promptDetail("text", gitUser, false, false), "Username for 'https://github.com':", "and the question goes under the card")
+check(m.placeholder("text", gitUser, false, true), "Username for 'https://github.com':", "measured to fit: stays in the field")
+check(m.promptDetail("text", gitUser, false, true), "", "fits: nothing under the card")
+check(m.placeholder("text", "Password for 'https://u@github.com': ", false, false), "Password", "git's password label")
+check(m.placeholder("text", "(root@h) Password: ", true, false), "Server asks: answer below", "measured too wide beats the count")
 check(m.showClear("text", false, hostKey, false), true, "host key question still clear")
 check(m.afterSubmit("pin", "touch"), {view: "touch", ms: 3000}, "PIN then touch: switch to the key in place")
 check(m.afterSubmit("pin", "maybe"), {view: "wait", ms: 1500}, "PIN, touch unknown: wait briefly for ssh's touch notice")
