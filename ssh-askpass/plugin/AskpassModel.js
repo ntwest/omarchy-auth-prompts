@@ -57,14 +57,16 @@ function showClear(mode, serverPrompt, prompt, clear) {
   return clear === true || String(prompt || "").indexOf("(yes/no") !== -1
 }
 
-// After an answer: a PIN is always followed by ssh's touch notice, so the card stays up showing
-// the key ("touch") until that summon updates it in place, or HANDOFF_MS passes (a wrong PIN, a
-// key that needs no touch); any other answer closes it. HANDOFF_MS outlasts the askpass's 1 s
-// touch delay plus the helper's start.
+// After an answer, when the askpass predicted another prompt ("next", from the key file): a PIN is
+// followed by the touch, so the card switches to the key; a security key's passphrase by its PIN or
+// touch, so the card holds ("wait"). The next summon updates it in place; with none within
+// HANDOFF_MS (a wrong PIN, an unreadable flag) it closes. Without a prediction it closes at once.
+// HANDOFF_MS outlasts the askpass's 1 s touch delay plus the helper's start.
 var HANDOFF_MS = 3000
 
-function afterSubmit(mode) {
-  return mode === "pin" ? "touch" : "close"
+function afterSubmit(mode, next) {
+  if (next !== true) return "close"
+  return mode === "pin" ? "touch" : "wait"
 }
 
 // Only the askpass's own FIFOs: /run/user/<uid>/omarchy-auth-prompts/ssh-askpass/r.<12 hex>.

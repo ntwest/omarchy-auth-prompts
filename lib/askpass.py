@@ -17,16 +17,19 @@ import select
 import signal
 import subprocess
 import time
+from pathlib import Path
 from typing import Literal, TypedDict
 
 import keys
 import procs
 import settings
+import sshkey
 from textutil import clean
 from turns import TurnList
 
 PLUGIN = "ntw.ssh-askpass"
-PIN_PROMPT = re.compile(r"^Enter PIN for (ED25519|ECDSA)-SK key .+: $")
+PIN_PROMPT = re.compile(r"^Enter PIN for (ED25519|ECDSA)-SK key (?P<key>.+): $")
+PASSPHRASE_PROMPT = re.compile(r"^Enter passphrase for key '(?P<key>.+)': $")
 GIT_USERNAME = re.compile(r"^Username for '[^']*': $")
 SERVER_PREFIX = re.compile(r"^\([^)\s]+@[^)\s]+\) ")
 PROMPT_LINES = 8  # lines of a prompt the card shows (a host-key question has four)
@@ -85,10 +88,24 @@ def prompt_lines(prompt: str) -> str:
     return "\n".join(lines)
 
 
+def next_step(prompt: str) -> bool:
+    """Whether ssh will ask again right after this answer, so the card can stay up: a PIN is
+    followed by the touch unless the key file says no touch is needed; a security key's passphrase
+    by its PIN or touch. Unknown (an unreadable or encrypted file) after a PIN: a touch."""
+    if m := PIN_PROMPT.match(prompt):
+        info = sshkey.read(Path(m["key"]))
+        return info is None or info.touch is not False
+    if m := PASSPHRASE_PROMPT.match(prompt):
+        info = sshkey.read(Path(m["key"]))
+        return info is not None and info.type in sshkey.SK_TYPES
+    return False
+
+
 def payload(mode: Mode, prompt: str, ctx: Context, reply: str = "", clear: bool = False) -> str:
     shown: str = "text" if mode == "server" else mode
     return json.dumps({"mode": shown, "prompt": prompt_lines(prompt), "label": clean(ctx["label"]),
                        "verified": ctx["verified"], "serverPrompt": mode == "server", "clear": clear,
+                       "next": mode in ("pin", "text") and next_step(prompt),
                        "pinRetries": ctx["pinRetries"], "keyCount": ctx["keyCount"],
                        "labelStyle": os.environ.get("SSH_ASKPASS_LABEL_STYLE", ""), "reply": reply})
 

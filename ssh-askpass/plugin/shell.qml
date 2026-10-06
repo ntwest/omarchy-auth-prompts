@@ -56,6 +56,8 @@ Item {
   // A prompt the server sent (keyboard-interactive): shown as text, never in PIN mode.
   property bool serverPrompt: false
   property bool clearPrompt: false
+  // The askpass predicts another prompt right after this one (see AskpassModel.afterSubmit).
+  property bool nextPrompt: false
   property int pinRetries: -1
   // "Next: ..." from `auth-turn list --json`, polled while the card is open.
   property string queueText: ""
@@ -136,6 +138,7 @@ Item {
     verified = p.verified === true
     serverPrompt = p.serverPrompt === true
     clearPrompt = p.clear === true
+    nextPrompt = p.next === true
     var n = Math.round(Number(p.keyCount))
     keyCount = isFinite(n) && n >= 0 && n < 100 ? n : 0
     var r = Math.round(Number(p.pinRetries))
@@ -184,17 +187,18 @@ Item {
     submitted = true
     reply("OK:" + answerInput.text)
     answerInput.text = ""
-    if (AskpassModel.afterSubmit(mode) === "touch") {
-      // Straight to the key, no close and reopen: the touch summon then updates the card in place.
-      mode = "touch"
-      Qt.callLater(refocus)
-      handoffTimer.restart()
-    } else {
+    var then = AskpassModel.afterSubmit(mode, nextPrompt)
+    if (then === "close") {
       dismiss()
+      return
     }
+    // No close and reopen: the next summon updates the card in place.
+    if (then === "touch") mode = "touch"
+    Qt.callLater(refocus)
+    handoffTimer.restart()
   }
 
-  // A PIN with no touch summon after it (a wrong PIN, a key needing no touch): close.
+  // A predicted prompt that never came (a wrong PIN, an unreadable flag): close.
   Timer {
     id: handoffTimer
     interval: AskpassModel.HANDOFF_MS

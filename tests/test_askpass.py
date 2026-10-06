@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING
 import askpass
 import pytest
 import turns
+from test_sshkey import ED25519_SK, write_sk
 
 if TYPE_CHECKING:
     from conftest import FakeSystem
@@ -125,6 +126,29 @@ def test_payload_bounds_lines_and_total_length() -> None:
     assert len(lines) <= askpass.PROMPT_LINES
     assert all(len(line) <= askpass.PROMPT_LINE for line in lines)
     assert lines[-1].startswith("line 19 ")  # the question (last line) is kept
+
+
+def test_next_step_after_a_pin_follows_the_key_files_touch_flag(tmp_path: Path) -> None:
+    touch = write_sk(tmp_path / "touch", ED25519_SK, 0x05)
+    no_touch = write_sk(tmp_path / "pin_only", ED25519_SK, 0x04)
+    assert askpass.next_step(f"Enter PIN for ED25519-SK key {touch}: ") is True
+    assert askpass.next_step(f"Enter PIN for ED25519-SK key {no_touch}: ") is False
+    assert askpass.next_step(f"Enter PIN for ECDSA-SK key {tmp_path / 'absent'}: ") is True  # unknown: a touch
+
+
+def test_next_step_after_a_passphrase_follows_the_key_type(tmp_path: Path) -> None:
+    sk = write_sk(tmp_path / "sk", ED25519_SK, 0x05, cipher="aes256-ctr")
+    subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "pw", "-C", "", "-f", str(tmp_path / "plain")],
+                   check=True, stdin=subprocess.DEVNULL)
+    assert askpass.next_step(f"Enter passphrase for key '{sk}': ") is True
+    assert askpass.next_step(f"Enter passphrase for key '{tmp_path / 'plain'}': ") is False
+    assert askpass.next_step(f"Enter passphrase for key '{tmp_path / 'absent'}': ") is False
+
+
+def test_next_step_is_false_for_other_prompts() -> None:
+    assert askpass.next_step(HOST_KEY) is False
+    assert askpass.next_step("(root@h) Password: ") is False
+    assert json.loads(askpass.payload("text", "Password: ", CTX))["next"] is False
 
 
 GIT_USER = "Username for 'https://github.com': "
