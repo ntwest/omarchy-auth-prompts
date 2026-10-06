@@ -313,3 +313,28 @@ the periodic scan.
 
 C3 (an optional polkit PIN), the old tower and laptop (they adopt this through the same installer
 once they have the patched Quickshell), sending anything upstream, `sudo`.
+
+## Amendments v2.1 (from the plan's red team, 2026-10-06; the plan already follows them)
+
+- A companion killed by SIGKILL or SIGTERM, or failing internally, leaves **no tombstone**: it
+  reports `turn` (when it can) and its waiter falls back (exit 1). Only a request that really ended
+  is tombstoned.
+- The helper unit instance is `polkit-agent-helper@<n>-<socket cookie>-<peer pid>_<pidfd id>-<uid>.service`;
+  helpers are ordered by (start time, `<n>`).
+- A tombstoned request's helper that still holds the libfido2 lock blocks everyone, named "a
+  cancelled authorization".
+- libfido2 1.17 closes and reopens the device after winning the lock; a polite waiter across that
+  reopen is still `waiting`.
+- Do Not Disturb is bypassed by the notification app name `omarchy-action`, not by the urgency.
+  Notifications are never replaced by id across shell restarts: a change is dismiss-by-token, then
+  repost.
+- The card is shown until the companion has claimed its helper **and** seen its waiter running; it
+  may therefore show briefly and then hide (measured in the plan's survey task).
+- `ready()` has a single head and cannot cycle; a `pkexec` entry is never eligible, and a locked
+  one never blocks, while a polkit request is live.
+- `pkexec-queued` exits 130 when cancelled from its waiting notification (without running pkexec).
+- Ways back without polkit: `install.py rollback` (user side; the waiter then falls back), and as
+  the emergency path `sudo /usr/bin/python3 -I /usr/local/lib/omarchy-auth-prompts/lib/system_apply.py uninstall`
+  (a root-owned copy).
+- A security key held in `ssh-agent` would make our own login's `ssh-sk-helper` look external; not
+  used on this machine, documented as a limit.
