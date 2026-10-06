@@ -57,7 +57,9 @@ Item {
   property bool serverPrompt: false
   property bool clearPrompt: false
   // The askpass predicts another prompt right after this one (see AskpassModel.afterSubmit).
-  property bool nextPrompt: false
+  property string nextPrompt: "none"
+  // Answered, holding the card for the predicted next prompt.
+  property bool waiting: false
   property int pinRetries: -1
   // "Next: ..." from `auth-turn list --json`, polled while the card is open.
   property string queueText: ""
@@ -81,7 +83,7 @@ Item {
   // with no matching turn entry, which could be anything.
   readonly property bool rootLogin: !verified || /^root@/.test(label)
   readonly property var pinInfo: AskpassModel.pinNote(mode === "pin" ? pinRetries : -1, keyCount)
-  readonly property bool pinNoteShown: pinInfo.level !== "none"
+  readonly property bool pinNoteShown: pinInfo.level !== "none" && !waiting
   // Shown in clear: a host-key question, or what the askpass marked "clear" (a git username);
   // every other answer (PIN, server password, key passphrase) is masked.
   readonly property bool clearText: AskpassModel.showClear(mode, serverPrompt, prompt, clearPrompt)
@@ -95,7 +97,7 @@ Item {
   readonly property int cardWidth: touchMode
     ? (showStatusText ? Math.max(cardHeight - hintHeight, Math.ceil(hintMetrics.advanceWidth) + contentMargin * 2) : cardHeight)
     : Math.min(Style.space(312), Math.max(Style.space(260), panel.width - Style.gapsOut * 2))
-  readonly property string placeholder: AskpassModel.placeholder(mode, prompt, serverPrompt)
+  readonly property string placeholder: AskpassModel.placeholder(mode, prompt, serverPrompt, waiting)
   // The lines above the question (host, fingerprint), shown in full under the card.
   readonly property string promptDetail: AskpassModel.promptDetail(mode, prompt)
 
@@ -138,7 +140,7 @@ Item {
     verified = p.verified === true
     serverPrompt = p.serverPrompt === true
     clearPrompt = p.clear === true
-    nextPrompt = p.next === true
+    nextPrompt = String(p.next || "none")
     var n = Math.round(Number(p.keyCount))
     keyCount = isFinite(n) && n >= 0 && n < 100 ? n : 0
     var r = Math.round(Number(p.pinRetries))
@@ -151,6 +153,7 @@ Item {
       return
     }
     handoffTimer.stop()
+    waiting = false
     submitted = false
     answerInput.text = ""
     opened = true
@@ -160,6 +163,7 @@ Item {
   // Called by the shell's hide (the askpass calls it when ssh is done with a touch).
   function close() {
     handoffTimer.stop()
+    waiting = false
     if (replyPath && !submitted) reply("CANCEL")
     opened = false
     queueText = ""
@@ -188,20 +192,22 @@ Item {
     reply("OK:" + answerInput.text)
     answerInput.text = ""
     var then = AskpassModel.afterSubmit(mode, nextPrompt)
-    if (then === "close") {
+    if (then.view === "close") {
       dismiss()
       return
     }
     // No close and reopen: the next summon updates the card in place.
-    if (then === "touch") mode = "touch"
+    if (then.view === "touch") mode = "touch"
+    else waiting = true
     Qt.callLater(refocus)
+    handoffTimer.interval = then.ms
     handoffTimer.restart()
   }
 
   // A predicted prompt that never came (a wrong PIN, an unreadable flag): close.
   Timer {
     id: handoffTimer
-    interval: AskpassModel.HANDOFF_MS
+    interval: 3000
     onTriggered: root.dismiss()
   }
 

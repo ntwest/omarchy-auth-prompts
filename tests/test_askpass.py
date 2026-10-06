@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 import askpass
+import procs
 import pytest
 import turns
 from test_sshkey import ED25519_SK, write_sk
@@ -131,24 +132,80 @@ def test_payload_bounds_lines_and_total_length() -> None:
 def test_next_step_after_a_pin_follows_the_key_files_touch_flag(tmp_path: Path) -> None:
     touch = write_sk(tmp_path / "touch", ED25519_SK, 0x05)
     no_touch = write_sk(tmp_path / "pin_only", ED25519_SK, 0x04)
-    assert askpass.next_step(f"Enter PIN for ED25519-SK key {touch}: ") is True
-    assert askpass.next_step(f"Enter PIN for ED25519-SK key {no_touch}: ") is False
-    assert askpass.next_step(f"Enter PIN for ECDSA-SK key {tmp_path / 'absent'}: ") is True  # unknown: a touch
+    locked = write_sk(tmp_path / "locked", ED25519_SK, 0x04, cipher="aes256-ctr")
+    assert askpass.next_step(f"Enter PIN for ED25519-SK key {touch}: ") == "touch"
+    assert askpass.next_step(f"Enter PIN for ED25519-SK key {no_touch}: ") == "none"
+    # flag unreadable (encrypted file, missing file): ssh's own touch notice decides
+    assert askpass.next_step(f"Enter PIN for ED25519-SK key {locked}: ") == "maybe"
+    assert askpass.next_step(f"Enter PIN for ECDSA-SK key {tmp_path / 'absent'}: ") == "maybe"
 
 
 def test_next_step_after_a_passphrase_follows_the_key_type(tmp_path: Path) -> None:
     sk = write_sk(tmp_path / "sk", ED25519_SK, 0x05, cipher="aes256-ctr")
     subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "pw", "-C", "", "-f", str(tmp_path / "plain")],
                    check=True, stdin=subprocess.DEVNULL)
-    assert askpass.next_step(f"Enter passphrase for key '{sk}': ") is True
-    assert askpass.next_step(f"Enter passphrase for key '{tmp_path / 'plain'}': ") is False
-    assert askpass.next_step(f"Enter passphrase for key '{tmp_path / 'absent'}': ") is False
+    assert askpass.next_step(f"Enter passphrase for key '{sk}': ") == "wait"
+    assert askpass.next_step(f"Enter passphrase for key '{tmp_path / 'plain'}': ") == "none"
+    assert askpass.next_step(f"Enter passphrase for key '{tmp_path / 'absent'}': ") == "none"
 
 
-def test_next_step_is_false_for_other_prompts() -> None:
-    assert askpass.next_step(HOST_KEY) is False
-    assert askpass.next_step("(root@h) Password: ") is False
-    assert json.loads(askpass.payload("text", "Password: ", CTX))["next"] is False
+def test_next_step_is_none_for_other_prompts() -> None:
+    assert askpass.next_step(HOST_KEY) == "none"
+    assert askpass.next_step("(root@h) Password: ") == "none"
+    assert json.loads(askpass.payload("text", "Password: ", CTX))["next"] == "none"
+    assert json.loads(askpass.payload("server", "(root@h) Enter PIN for ED25519-SK key k: ", CTX))["next"] == "none"
+
+
+def _my_marker() -> Path:
+    me = procs.stat(os.getpid())
+    assert me is not None
+    return askpass.pin_marker(me.pid, me.start)
+
+
+def test_a_pin_answer_leaves_a_marker_for_its_ssh(shell_stub: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("ANSWER", "OK:1234")
+    proc = spawn(PIN, STUB_LOG=str(shell_stub))
+    assert proc.communicate(timeout=10)[0] == "1234\n"
+    assert _my_marker().exists()
+
+
+def test_a_pin_answer_clears_stale_markers(shell_stub: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    stale = askpass.pin_marker(1, 1)
+    stale.parent.mkdir(parents=True, exist_ok=True)
+    stale.touch()
+    old = time.time() - 60
+    os.utime(stale, (old, old))
+    monkeypatch.setenv("ANSWER", "OK:1234")
+    proc = spawn(PIN, STUB_LOG=str(shell_stub))
+    assert proc.communicate(timeout=10)[0] == "1234\n"
+    assert not stale.exists()
+    assert _my_marker().exists()
+
+
+def test_the_touch_right_after_a_pin_shows_without_the_delay(shell_stub: Path) -> None:
+    marker = _my_marker()
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    marker.touch()
+    proc = spawn("Confirm user presence", SSH_ASKPASS_PROMPT="none", STUB_LOG=str(shell_stub),
+                 OMARCHY_AUTH_ASKPASS_TOUCH_DELAY="5")
+    wait_for(lambda: len(calls(shell_stub)) >= 1, "summon without the delay", timeout=2)
+    proc.send_signal(signal.SIGTERM)
+    assert proc.wait(timeout=10) == 0
+    assert not marker.exists()
+
+
+def test_a_stale_marker_keeps_the_delay(shell_stub: Path) -> None:
+    marker = _my_marker()
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    marker.touch()
+    old = time.time() - 60
+    os.utime(marker, (old, old))
+    proc = spawn("Confirm user presence", SSH_ASKPASS_PROMPT="none", STUB_LOG=str(shell_stub),
+                 OMARCHY_AUTH_ASKPASS_TOUCH_DELAY="5")
+    time.sleep(1)
+    proc.send_signal(signal.SIGTERM)
+    assert proc.wait(timeout=10) == 0
+    assert calls(shell_stub) == []
 
 
 GIT_USER = "Username for 'https://github.com': "
@@ -175,7 +232,7 @@ def test_round_trip_through_the_fifo(shell_stub: Path, monkeypatch: pytest.Monke
     monkeypatch.setattr(askpass, "context", unverified)
     assert askpass.main(["Enter PIN for ED25519-SK key k: "]) == 0
     assert capsys.readouterr().out == "1234\n"
-    assert list((tmp_path / "rt/ssh-askpass").iterdir()) == []      # the FIFO is gone
+    assert list((tmp_path / "rt/ssh-askpass").glob("r.*")) == []      # the FIFO is gone
     [call] = [c for c in calls(shell_stub) if c != ["done"]]
     assert call[:3] == ["shell", "summon", "ntw.ssh-askpass"]
     assert json.loads(call[3])["reply"].startswith(str(tmp_path / "rt/ssh-askpass/r."))
@@ -212,8 +269,8 @@ def spawn(*args: str, **env: str) -> subprocess.Popen[str]:
                             env={**os.environ, "OMARCHY_AUTH_ASKPASS_REPLY": "1.5", **env})
 
 
-def wait_for(cond: object, what: str) -> None:
-    deadline = time.monotonic() + 10
+def wait_for(cond: object, what: str, timeout: float = 10) -> None:
+    deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if callable(cond) and cond():
             return

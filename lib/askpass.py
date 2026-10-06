@@ -10,6 +10,7 @@ through a FIFO (0600, in a 0700 dir under the runtime dir) as "OK:<answer>" or "
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
@@ -35,6 +36,7 @@ SERVER_PREFIX = re.compile(r"^\([^)\s]+@[^)\s]+\) ")
 PROMPT_LINES = 8  # lines of a prompt the card shows (a host-key question has four)
 PROMPT_LINE = 200  # characters per prompt line
 IPC_TIMEOUT = 10  # seconds a shell call (summon, hide) may take
+MARKER_FRESH = 10  # seconds a PIN answer's marker counts for the touch notice after it
 SLICE = 0.1  # how often a waiting askpass looks for a caught signal
 
 type Mode = Literal["touch", "confirm", "pin", "server", "text"]
@@ -88,24 +90,41 @@ def prompt_lines(prompt: str) -> str:
     return "\n".join(lines)
 
 
-def next_step(prompt: str) -> bool:
-    """Whether ssh will ask again right after this answer, so the card can stay up: a PIN is
-    followed by the touch unless the key file says no touch is needed; a security key's passphrase
-    by its PIN or touch. Unknown (an unreadable or encrypted file) after a PIN: a touch."""
+type Next = Literal["touch", "wait", "maybe", "none"]
+
+
+def next_step(prompt: str) -> Next:
+    """What ssh asks right after this answer, from the key file named in the prompt, so the card
+    can stay up: "touch" (a PIN, then the touch), "wait" (a security key's passphrase, then its
+    PIN or touch), "maybe" (a PIN whose key file is unreadable or encrypted: ssh's own touch
+    notice decides), "none" (nothing follows)."""
     if m := PIN_PROMPT.match(prompt):
         info = sshkey.read(Path(m["key"]))
-        return info is None or info.touch is not False
+        if info is None or info.touch is None:
+            return "maybe"
+        return "touch" if info.touch else "none"
     if m := PASSPHRASE_PROMPT.match(prompt):
         info = sshkey.read(Path(m["key"]))
-        return info is not None and info.type in sshkey.SK_TYPES
-    return False
+        return "wait" if info is not None and info.type in sshkey.SK_TYPES else "none"
+    return "none"
+
+
+def pin_marker(ssh_pid: int, ssh_start: int) -> Path:
+    """Left by a PIN answer for its ssh: the touch notice that follows is the real one, shown at once."""
+    return settings.runtime_dir() / "ssh-askpass" / f"pin.{ssh_pid}.{ssh_start}"
+
+
+def _parent_marker() -> Path | None:
+    me = procs.stat(os.getpid())
+    parent = procs.stat(me.ppid) if me is not None else None
+    return pin_marker(parent.pid, parent.start) if parent is not None else None
 
 
 def payload(mode: Mode, prompt: str, ctx: Context, reply: str = "", clear: bool = False) -> str:
     shown: str = "text" if mode == "server" else mode
     return json.dumps({"mode": shown, "prompt": prompt_lines(prompt), "label": clean(ctx["label"]),
                        "verified": ctx["verified"], "serverPrompt": mode == "server", "clear": clear,
-                       "next": mode in ("pin", "text") and next_step(prompt),
+                       "next": next_step(prompt) if mode in ("pin", "text") else "none",
                        "pinRetries": ctx["pinRetries"], "keyCount": ctx["keyCount"],
                        "labelStyle": os.environ.get("SSH_ASKPASS_LABEL_STYLE", ""), "reply": reply})
 
@@ -142,8 +161,18 @@ def _install_handlers() -> None:
 def _touch(prompt: str, ctx: Context) -> int:
     _install_handlers()
     # With a PIN key ssh first signs without the PIN, which fails at once and stops this notice:
-    # hold the card back briefly so that doomed try never flashes it.
-    deadline = time.monotonic() + settings.seconds("touch_delay")
+    # hold the card back briefly so that doomed try never flashes it. Right after a PIN answer the
+    # notice is the real one: show it at once.
+    marker = _parent_marker()
+    delay = settings.seconds("touch_delay")
+    try:
+        if marker is not None and time.time() - marker.stat().st_mtime < MARKER_FRESH:
+            delay = 0
+        if marker is not None:
+            marker.unlink(missing_ok=True)
+    except OSError:
+        pass  # no marker: keep the delay
+    deadline = time.monotonic() + delay
     while not _caught and time.monotonic() < deadline:
         time.sleep(SLICE)
     if _caught:
@@ -200,5 +229,11 @@ def main(argv: list[str]) -> int:
         fifo.unlink(missing_ok=True)
     if line is None or not line.startswith("OK:"):
         return 1
+    if mode == "pin" and (marker := _parent_marker()) is not None:
+        with contextlib.suppress(OSError):  # only a hint for the touch card's timing
+            for old in marker.parent.glob("pin.*"):  # left when no touch followed
+                if time.time() - old.stat().st_mtime >= MARKER_FRESH:
+                    old.unlink(missing_ok=True)
+            marker.touch()
     print(line.removeprefix("OK:"))
     return 0

@@ -39,7 +39,8 @@ function promptLines(prompt) {
   return String(prompt || "").split("\n").map(function(l) { return l.trim() }).filter(function(l) { return l.length > 0 })
 }
 
-function placeholder(mode, prompt, serverPrompt) {
+function placeholder(mode, prompt, serverPrompt, waiting) {
+  if (waiting) return "Waiting for security key…"
   if (mode === "pin") return "Security key PIN"
   var lines = promptLines(prompt)
   return (serverPrompt ? "Server asks: " : "") + (lines.length ? lines[lines.length - 1] : "Answer")
@@ -57,16 +58,16 @@ function showClear(mode, serverPrompt, prompt, clear) {
   return clear === true || String(prompt || "").indexOf("(yes/no") !== -1
 }
 
-// After an answer, when the askpass predicted another prompt ("next", from the key file): a PIN is
-// followed by the touch, so the card switches to the key; a security key's passphrase by its PIN or
-// touch, so the card holds ("wait"). The next summon updates it in place; with none within
-// HANDOFF_MS (a wrong PIN, an unreadable flag) it closes. Without a prediction it closes at once.
-// HANDOFF_MS outlasts the askpass's 1 s touch delay plus the helper's start.
-var HANDOFF_MS = 3000
-
+// After an answer, from the askpass's prediction ("next", read from the key file): a PIN then a
+// touch switches the card to the key; a security key's passphrase holds it ("wait") for the PIN
+// or touch; a PIN whose touch flag is unknown waits briefly for ssh's own touch notice, which
+// comes at once when a touch is needed. The next summon updates the card in place; with none
+// within `ms` (a wrong PIN, no touch needed) it closes. Anything else closes at once.
 function afterSubmit(mode, next) {
-  if (next !== true) return "close"
-  return mode === "pin" ? "touch" : "wait"
+  if (mode === "pin" && next === "touch") return {view: "touch", ms: 3000}
+  if (mode === "pin" && next === "maybe") return {view: "wait", ms: 1500}
+  if (mode !== "pin" && next === "wait") return {view: "wait", ms: 3000}
+  return {view: "close", ms: 0}
 }
 
 // Only the askpass's own FIFOs: /run/user/<uid>/omarchy-auth-prompts/ssh-askpass/r.<12 hex>.
@@ -83,7 +84,6 @@ if (typeof module !== "undefined" && module.exports) {
     placeholder: placeholder,
     promptDetail: promptDetail,
     afterSubmit: afterSubmit,
-    HANDOFF_MS: HANDOFF_MS,
     showClear: showClear,
     replyPathOk: replyPathOk
   }
