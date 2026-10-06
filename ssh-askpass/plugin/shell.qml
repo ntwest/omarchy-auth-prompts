@@ -147,6 +147,7 @@ Item {
       replyPath = ""
       return
     }
+    handoffTimer.stop()
     submitted = false
     answerInput.text = ""
     opened = true
@@ -155,6 +156,7 @@ Item {
 
   // Called by the shell's hide (the askpass calls it when ssh is done with a touch).
   function close() {
+    handoffTimer.stop()
     if (replyPath && !submitted) reply("CANCEL")
     opened = false
     queueText = ""
@@ -182,7 +184,21 @@ Item {
     submitted = true
     reply("OK:" + answerInput.text)
     answerInput.text = ""
-    dismiss()
+    if (AskpassModel.afterSubmit(mode) === "touch") {
+      // Straight to the key, no close and reopen: the touch summon then updates the card in place.
+      mode = "touch"
+      Qt.callLater(refocus)
+      handoffTimer.restart()
+    } else {
+      dismiss()
+    }
+  }
+
+  // A PIN with no touch summon after it (a wrong PIN, a key needing no touch): close.
+  Timer {
+    id: handoffTimer
+    interval: AskpassModel.HANDOFF_MS
+    onTriggered: root.dismiss()
   }
 
   function refocus() {
