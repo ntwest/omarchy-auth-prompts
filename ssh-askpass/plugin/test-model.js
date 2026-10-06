@@ -26,6 +26,11 @@ check(m.queueEntries('{"entries": 5}'), [], "wrong shape")
 
 check(m.labelText("root@h", true), "Authorize SSH: root@h", "verified label")
 check(m.labelText("root@h", false), "Authorize SSH: unverified host", "unverified label")
+check(m.labelText("github.com", false, "git"), "Authorize git: github.com", "git's prompt names the site")
+check(m.labelText("", false, "git"), "Authorize git: unknown site", "git with no site")
+check(m.warnUnverified(false, "ssh"), true, "an unverified ssh prompt is flagged")
+check(m.warnUnverified(false, "git"), false, "git's own prompt is not an SSH prompt")
+check(m.warnUnverified(true, "ssh"), false, "verified")
 
 check(m.placeholder("pin", "Enter PIN for ED25519-SK key k: ", false), "Security key PIN", "pin placeholder")
 check(m.placeholder("text", "(root@h) Password: ", true), "Server asks: (root@h) Password:", "server prompt")
@@ -86,4 +91,12 @@ check(m.previewOptions({backdrop: true, border: "url(x)", borderWidth: -1}), {ta
 check(m.previewQueue([{seq: 1, kind: "ssh", state: "active", label: "a", requester: "r"}, {seq: 2, kind: "pkexec", state: "waiting", label: "pkexec /usr/bin/true", requester: "bash (pid 9)"}]),
       "Next: pkexec /usr/bin/true (bash (pid 9))", "preview queue line from given entries")
 check(m.previewQueue("nope"), "", "no entries: no line")
+// Messages: everything besides the field or icon, in one box under the card, in this order
+check(m.cardMessages({keyView: true, hint: "Touch your security key to log in", queue: "Next: x"}),
+      [{text: "Touch your security key to log in", level: "muted"}, {text: "Next: x", level: "muted"}], "icon card")
+check(m.cardMessages({keyView: false, hint: "Touch", pin: {text: "Only 3 PIN tries left", level: "warn"}, detail: "Key file: 'k'"}),
+      [{text: "Only 3 PIN tries left", level: "warn"}, {text: "Key file: 'k'", level: "text"}], "input card: tries, then detail")
+check(m.cardMessages({pin: {text: "Last try: wrong PIN erases key's logins", level: "critical"}}),
+      [{text: "Last try: wrong PIN erases key's logins", level: "error"}], "last try is an error")
+check(m.cardMessages({pin: {text: "", level: "none"}, detail: "", queue: ""}), [], "nothing to say")
 console.log(passed + " askpass model tests pass")

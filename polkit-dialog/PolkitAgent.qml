@@ -145,14 +145,16 @@ Item {
   readonly property bool showPasswordNote: !waitingMode && passwordNote.length > 0
   // security-key-icon-blink = always | multiple | never (default multiple).
   readonly property bool blinkSecurityKeyIcon: showSecurityKeyGlyph && PolkitModel.securityKeyBlink(Color.shellValues["polkit.security-key-icon-blink"], securityKeyDeviceCount)
-  // Two lines for the cancelled-request instruction, one otherwise.
-  readonly property int hintHeight: showStatusText ? Style.space(26) * PolkitModel.lineCount(statusText) : (showPasswordNote ? Style.space(26) : 0)
   // pam_u2f asks for the key's PIN before the touch when PIN verification is on.
   readonly property bool pinRequested: responseRequired && PolkitModel.promptLooksSecurityKeyPin(currentPrompt)
-  readonly property int cardHeight: panel.height > 0 ? Math.min(fieldHeight + contentMargin * 2 + hintHeight, panel.height - Style.gapsOut * 2) : fieldHeight + contentMargin * 2 + hintHeight
-  // Password mode is a wide field; fingerprint mode collapses to a square that
-  // just frames the centered sensor icon.
-  readonly property int cardWidth: waitingMode ? (showStatusText ? Math.max(cardHeight - hintHeight, Math.ceil(hintMetrics.advanceWidth) + contentMargin * 2) : cardHeight) : Math.min(Style.space(312), Math.max(Style.space(260), panel.width - Style.gapsOut * 2))
+  // Two card sizes only: a square that frames the key or fingerprint icon, and a wide input card
+  // (room for a long passphrase; longer input scrolls). Everything else the card says goes in the
+  // message box under it.
+  readonly property int cardHeight: fieldHeight + contentMargin * 2
+  readonly property int inputCardWidth: Math.min(Style.space(460), panel.width - Style.gapsOut * 2)
+  readonly property int cardWidth: waitingMode ? cardHeight : inputCardWidth
+  readonly property var messages: PolkitModel.cardMessages({status: statusText, showStatus: showStatusText,
+                                                            note: passwordNote, showNote: showPasswordNote})
 
   function linear(c) {
     return c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4)
@@ -644,13 +646,6 @@ Item {
     onTriggered: root.refreshSecurityKeyStatus()
   }
 
-  TextMetrics {
-    id: hintMetrics
-    font.family: root.fontFamily
-    font.pixelSize: Style.font.body
-    text: PolkitModel.longestLine(root.statusText)
-  }
-
   PolkitAgent {
     id: polkitAgent
     path: "/org/omarchy/PolkitAgent"
@@ -781,41 +776,9 @@ Item {
           NumberAnimation { target: waitingGlyph; property: "opacity"; to: 0.25; duration: 450; easing.type: Easing.InOutSine }
           NumberAnimation { target: waitingGlyph; property: "opacity"; to: 1; duration: 450; easing.type: Easing.InOutSine }
         }
-        anchors.verticalCenterOffset: root.showStatusText ? -root.hintHeight / 2 : 0
         fontFamily: root.fontFamily
         fontSize: Math.round(root.fieldHeight * 0.7)
         color: root.errorFlash ? Color.polkit.textError : (root.securityKeyWaitingGlyph ? Util.alpha(root.accent, 0.4) : root.accent)
-      }
-
-      Text {
-        visible: root.showStatusText
-        textFormat: Text.PlainText
-        anchors.horizontalCenter: parent.horizontalCenter
-        anchors.bottom: parent.bottom
-        anchors.bottomMargin: root.contentMargin
-        text: root.statusText
-        horizontalAlignment: Text.AlignHCenter
-        color: root.foreground
-        opacity: 0.66
-        font.family: root.fontFamily
-        font.pixelSize: Style.font.body
-      }
-
-      Text {
-        visible: root.showPasswordNote
-        textFormat: Text.PlainText
-        anchors.left: parent.left
-        anchors.leftMargin: card.contentLeftInset + Style.space(40)
-        anchors.right: parent.right
-        anchors.rightMargin: card.contentRightInset
-        anchors.bottom: parent.bottom
-        anchors.bottomMargin: root.contentMargin
-        text: root.passwordNote
-        color: root.foreground
-        opacity: 0.66
-        elide: Text.ElideRight
-        font.family: root.fontFamily
-        font.pixelSize: Style.font.body
       }
 
       Row {
@@ -824,7 +787,7 @@ Item {
         anchors.fill: parent
         anchors.topMargin: card.contentTopInset
         anchors.rightMargin: card.contentRightInset
-        anchors.bottomMargin: card.contentBottomInset + (root.showPasswordNote ? root.hintHeight : 0)
+        anchors.bottomMargin: card.contentBottomInset
         anchors.leftMargin: card.contentLeftInset
         spacing: Style.space(14)
 
@@ -897,6 +860,43 @@ Item {
             acceptedButtons: Qt.LeftButton
             enabled: passwordInput.visible
             onClicked: passwordInput.forceActiveFocus()
+          }
+        }
+      }
+    }
+
+    // Messages under the card, on their own background: status, notes, the cancelled-request text.
+    Rectangle {
+      visible: root.messages.length > 0
+      opacity: card.opacity
+      width: root.inputCardWidth
+      height: messageColumn.implicitHeight + Style.space(10) * 2
+      anchors.horizontalCenter: card.horizontalCenter
+      anchors.top: card.bottom
+      anchors.topMargin: Style.space(8)
+      radius: root.cornerRadius
+      color: root.background
+
+      Column {
+        id: messageColumn
+        anchors.fill: parent
+        anchors.margins: Style.space(10)
+        spacing: Style.space(4)
+
+        Repeater {
+          model: root.messages
+          delegate: Text {
+            required property var modelData
+            width: messageColumn.width
+            textFormat: Text.PlainText
+            text: modelData.text
+            horizontalAlignment: Text.AlignHCenter
+            wrapMode: Text.WrapAtWordBoundaryOrAnywhere
+            color: modelData.level === "error" || modelData.level === "warn" ? Color.polkit.textError : root.foreground
+            opacity: modelData.level === "muted" ? 0.66 : 1
+            font.bold: modelData.level === "error"
+            font.family: root.fontFamily
+            font.pixelSize: Style.font.body
           }
         }
       }

@@ -216,6 +216,7 @@ GIT_USER = "Username for 'https://github.com': "
     ("git-remote-http", "Password for 'https://u@github.com': ", False),
     ("git-remote-http", "Username for 'a' x: ", False),
     ("ssh", GIT_USER, False),
+    ("bash", GIT_USER, False),
 ])
 def test_payload_clear_only_for_a_git_username_prompt(fake: FakeSystem, parent: str, prompt: str,
                                                        clear: bool) -> None:
@@ -224,6 +225,23 @@ def test_payload_clear_only_for_a_git_username_prompt(fake: FakeSystem, parent: 
     mode = askpass.classify(prompt, "")
     data = json.loads(askpass.payload(mode, prompt, CTX, "/r", clear=askpass.clear_echo(prompt, mode)))
     assert data["clear"] is clear
+
+
+@pytest.mark.parametrize(("parent", "prompt", "kind", "label"), [
+    ("git-remote-http", GIT_USER, "git", "github.com"),
+    ("git-remote-http", "Password for 'https://ntw@github.com': ", "git", "ntw@github.com"),
+    ("git-remote-http", "Enter PIN for ED25519-SK key k: ", "ssh", "unverified"),
+    ("bash", GIT_USER, "ssh", "unverified"),
+    ("ssh", GIT_USER, "ssh", "unverified"),
+])
+def test_payload_names_git_only_for_gits_own_prompt(fake: FakeSystem, parent: str, prompt: str, kind: str,
+                                                     label: str) -> None:
+    fake.process(700, parent)
+    fake.process(os.getpid(), "omarchy-ssh-ask", ppid=700)
+    data = json.loads(askpass.payload(askpass.classify(prompt, ""), prompt, unverified(), "/r"))
+    assert data["kind"] == kind
+    assert (data["label"] if kind == "git" else "unverified") == label
+    assert data["verified"] is False
 
 
 def test_round_trip_through_the_fifo(shell_stub: Path, monkeypatch: pytest.MonkeyPatch,

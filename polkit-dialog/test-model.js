@@ -210,4 +210,12 @@ check(m.previewState({mode: "bogus"}).prompt, "Password: ", "unknown mode: passw
 check(m.previewState({mode: "key", inUseBy: "x", otherHolder: "y"}).inUseBy + m.previewState({mode: "key", otherHolder: "y"}).otherHolder, "", "notes only where they belong")
 check(m.previewState({message: "a\nb"}).message, "a b", "message one line")
 
+// Messages: everything said besides the field or icon, in one box under the card
+checkDeep(m.cardMessages({status: "Touch your security key", showStatus: true, note: "", showNote: false}),
+          [{text: "Touch your security key", level: "muted"}], "status under the icon card")
+checkDeep(m.cardMessages({status: "x", showStatus: false, note: "Security key in use by brave", showNote: true}),
+          [{text: "Security key in use by brave", level: "muted"}], "note under the input card")
+checkDeep(m.cardMessages({status: "", showStatus: true, note: "", showNote: true}), [], "nothing to say")
+checkDeep(m.cardMessages({}), [], "no input")
+
 console.log(passed + " model tests pass")

@@ -29,8 +29,15 @@ function nextLine(entries) {
   return text
 }
 
-function labelText(label, verified) {
+function labelText(label, verified, kind) {
+  if (kind === "git") return "Authorize git: " + (label || "unknown site")
   return "Authorize SSH: " + (verified && label ? label : "unverified host")
+}
+
+// The red "unverified SSH prompt" box: an ssh prompt with no matching turn entry. git's own HTTPS
+// prompt (its transport is the askpass's parent) is not an SSH prompt.
+function warnUnverified(verified, kind) {
+  return !verified && kind !== "git"
 }
 
 // A prompt's lines: the last is the question (shown in the field), the ones above it the detail
@@ -133,6 +140,21 @@ function previewQueue(entries) {
   return Array.isArray(entries) ? nextLine(entries) : ""
 }
 
+// What the card says besides its field or icon, in one box under the card (the card itself keeps
+// two fixed sizes, the icon square and the input field): the touch or waiting line on the icon
+// card, the PIN tries, the prompt's detail (host, fingerprint, key file, a long question), and
+// the queue line. Each: {text, level} with level muted | text | warn | error.
+function cardMessages(o) {
+  o = o || {}
+  var out = []
+  if (o.keyView && o.hint) out.push({text: String(o.hint), level: "muted"})
+  if (!o.keyView && o.pin && o.pin.level !== "none" && o.pin.text)
+    out.push({text: String(o.pin.text), level: o.pin.level === "critical" ? "error" : o.pin.level})
+  if (!o.keyView && o.detail) out.push({text: String(o.detail), level: "text"})
+  if (o.queue) out.push({text: String(o.queue), level: "muted"})
+  return out
+}
+
 // Only the askpass's own FIFOs: /run/user/<uid>/omarchy-auth-prompts/ssh-askpass/r.<12 hex>.
 function replyPathOk(path) {
   return /^\/run\/user\/\d+\/omarchy-auth-prompts\/ssh-askpass\/r\.[0-9a-f]{12}$/.test(String(path || ""))
@@ -144,10 +166,12 @@ if (typeof module !== "undefined" && module.exports) {
     queueEntries: queueEntries,
     nextLine: nextLine,
     labelText: labelText,
+    warnUnverified: warnUnverified,
     placeholder: placeholder,
     question: question,
     promptDetail: promptDetail,
     afterSubmit: afterSubmit,
+    cardMessages: cardMessages,
     keyHint: keyHint,
     longestLine: longestLine,
     previewOptions: previewOptions,

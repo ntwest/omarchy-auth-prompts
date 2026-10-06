@@ -335,6 +335,16 @@ function previewState(p) {
   }
 }
 
+// What the card says besides its field or icon, shown in one box under the card (the card itself
+// keeps two fixed sizes: the icon square and the input field). Each: {text, level}.
+function cardMessages(o) {
+  o = o || {}
+  var out = []
+  if (o.showStatus && String(o.status || "").length > 0) out.push({text: String(o.status), level: "muted"})
+  if (o.showNote && String(o.note || "").length > 0) out.push({text: String(o.note), level: "muted"})
+  return out
+}
+
 if (typeof module !== "undefined") {
   module.exports = {
     promptLooksFingerprint: promptLooksFingerprint,
@@ -364,6 +374,7 @@ if (typeof module !== "undefined") {
     lineCount: lineCount,
     longestLine: longestLine,
     authorizationLabel: authorizationLabel,
+    cardMessages: cardMessages,
     previewOptions: previewOptions,
     previewState: previewState,
     PREVIEW_BACKDROP: PREVIEW_BACKDROP

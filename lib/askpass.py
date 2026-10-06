@@ -32,6 +32,8 @@ PLUGIN = "ntw.ssh-askpass"
 PIN_PROMPT = re.compile(r"^Enter PIN for (ED25519|ECDSA)-SK key (?P<key>.+): $")
 PASSPHRASE_PROMPT = re.compile(r"^Enter passphrase for key '(?P<key>.+)': $")
 GIT_USERNAME = re.compile(r"^Username for '[^']*': $")
+GIT_PROMPT = re.compile(r"^(?:Username|Password) for '(?:https?://)?(?P<site>[^'/]+)[^']*': $")
+GIT_HELPER = "git-remote-http"  # comm of git's HTTP(S) transport (git-remote-https is cut to 15 chars)
 SERVER_PREFIX = re.compile(r"^\([^)\s]+@[^)\s]+\) ")
 PROMPT_LINES = 8  # lines of a prompt the card shows (a host-key question has four)
 PROMPT_LINE = 200  # characters per prompt line
@@ -72,13 +74,20 @@ def context() -> Context:
             "pinRetries": entry.get("pin_retries", -1) if count == 1 else -1, "keyCount": count}
 
 
-def clear_echo(prompt: str, mode: Mode) -> bool:
-    """A git HTTPS username (git, not ssh, is the parent) is shown in clear; every password stays masked."""
-    if mode != "text" or not GIT_USERNAME.match(prompt):
-        return False
+def git_site(prompt: str, mode: Mode) -> str | None:
+    """The site of git's own HTTPS username or password prompt ("github.com", "ntw@github.com"),
+    when git's HTTP transport is the parent (git uses SSH_ASKPASS too); else None."""
+    m = GIT_PROMPT.match(prompt) if mode == "text" else None
+    if m is None:
+        return None
     me = procs.stat(os.getpid())
     parent = procs.stat(me.ppid) if me is not None else None
-    return parent is not None and parent.comm != "ssh"
+    return clean(m["site"]) if parent is not None and parent.comm == GIT_HELPER else None
+
+
+def clear_echo(prompt: str, mode: Mode) -> bool:
+    """git's HTTPS username is shown in clear; every password stays masked."""
+    return bool(GIT_USERNAME.match(prompt)) and git_site(prompt, mode) is not None
 
 
 def prompt_lines(prompt: str) -> str:
@@ -122,7 +131,9 @@ def _parent_marker() -> Path | None:
 
 def payload(mode: Mode, prompt: str, ctx: Context, reply: str = "", clear: bool = False) -> str:
     shown: str = "text" if mode == "server" else mode
-    return json.dumps({"mode": shown, "prompt": prompt_lines(prompt), "label": clean(ctx["label"]),
+    site = git_site(prompt, mode)
+    return json.dumps({"mode": shown, "prompt": prompt_lines(prompt), "kind": "git" if site else "ssh",
+                       "label": site or clean(ctx["label"]),
                        "verified": ctx["verified"], "serverPrompt": mode == "server", "clear": clear,
                        "next": next_step(prompt) if mode in ("pin", "text") else "none",
                        "pinRetries": ctx["pinRetries"], "keyCount": ctx["keyCount"],

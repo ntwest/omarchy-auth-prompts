@@ -61,6 +61,8 @@ Item {
   // A preview ("preview": true in the payload): drawn from the payload, writes no reply, takes no
   // input; Escape closes it. See AskpassModel.previewOptions.
   property bool preview: false
+  // "git" for git's own HTTPS prompt (the askpass checked its parent), else "ssh".
+  property string kind: "ssh"
   property var previewOpts: AskpassModel.previewOptions({})
   // Answered, holding the card for the predicted next prompt.
   property bool waiting: false
@@ -87,7 +89,7 @@ Item {
   readonly property bool keyView: touchMode || waiting
   // A login as root gets a warning under the card, in the theme's urgent colour; so does a prompt
   // with no matching turn entry, which could be anything.
-  readonly property bool rootLogin: !verified || /^root@/.test(label)
+  readonly property bool rootLogin: AskpassModel.warnUnverified(verified, kind) || (kind !== "git" && /^root@/.test(label))
   readonly property var pinInfo: AskpassModel.pinNote(mode === "pin" ? pinRetries : -1, keyCount)
   readonly property bool pinNoteShown: pinInfo.level !== "none" && !waiting
   // Shown in clear: a host-key question, or what the askpass marked "clear" (a git username);
@@ -97,18 +99,21 @@ Item {
   readonly property string securityKeyGlyph: glyphFromSetting(Color.shellValues["polkit.security-key-icon"], "U+F43D")
   // Always shown (unlike polkit's optional hint): say what the touch is for.
   readonly property string touchHint: AskpassModel.keyHint(waiting, keyCount)
-  readonly property bool showStatusText: keyView && touchHint.length > 0
-  readonly property int hintHeight: (showStatusText || pinNoteShown) ? Style.space(26) : 0
-  readonly property int cardHeight: fieldHeight + contentMargin * 2 + hintHeight
-  readonly property int cardWidth: keyView
-    ? (showStatusText ? Math.max(cardHeight - hintHeight, Math.ceil(hintMetrics.advanceWidth) + contentMargin * 2) : cardHeight)
-    : Math.min(Style.space(312), Math.max(Style.space(260), panel.width - Style.gapsOut * 2))
+  // Two card sizes only, as in the polkit dialog: a square that frames the key, and a wide input
+  // card (room for a long passphrase; longer input scrolls). Everything else the card says goes
+  // in the message box under it.
+  readonly property int cardHeight: fieldHeight + contentMargin * 2
+  readonly property int inputCardWidth: Math.min(Style.space(460), panel.width - Style.gapsOut * 2)
+  readonly property int cardWidth: keyView ? cardHeight : inputCardWidth
   // Whether the question fits the field, measured with the field's font against its width (the
-  // card's width less its margins and the padlock column).
-  readonly property bool questionFits: questionMetrics.advanceWidth <= cardWidth - contentMargin * 2 - Style.space(40)
+  // input card's width less its margins and the padlock column).
+  readonly property bool questionFits: questionMetrics.advanceWidth <= inputCardWidth - contentMargin * 2 - Style.space(40)
   readonly property string placeholder: AskpassModel.placeholder(mode, prompt, serverPrompt, questionFits)
   // The lines above the question (host, fingerprint), shown in full under the card.
   readonly property string promptDetail: AskpassModel.promptDetail(mode, prompt, serverPrompt, questionFits)
+  readonly property var messages: AskpassModel.cardMessages({keyView: keyView, hint: touchHint,
+                                                              pin: pinNoteShown ? pinInfo : null,
+                                                              detail: promptDetail, queue: queueText})
 
   function glyphFromSetting(value, fallback) {
     var s = String(value || "").trim()
@@ -134,7 +139,7 @@ Item {
   // The label pill above the card, worded like polkit's "Authorize running ...":
   // "Authorize SSH: root@office-tower-omarchy", or "Authorize SSH: unverified host".
   function labelText() {
-    return AskpassModel.labelText(label, verified)
+    return AskpassModel.labelText(label, verified, kind)
   }
 
   function open(payloadJson) {
@@ -147,6 +152,7 @@ Item {
     prompt = boundedLines(p.prompt, 1700)
     label = bounded(p.label, 120)
     verified = p.verified === true
+    kind = p.kind === "git" ? "git" : "ssh"
     serverPrompt = p.serverPrompt === true
     clearPrompt = p.clear === true
     nextPrompt = String(p.next || "none")
@@ -265,13 +271,6 @@ Item {
     text: AskpassModel.question(root.prompt, root.serverPrompt)
   }
 
-  TextMetrics {
-    id: hintMetrics
-    font.family: root.fontFamily
-    font.pixelSize: Style.font.body
-    text: root.touchHint
-  }
-
   PanelWindow {
     id: panel
     visible: root.opened
@@ -336,7 +335,6 @@ Item {
       OpticalGlyph {
         id: waitingGlyph
         anchors.centerIn: parent
-        anchors.verticalCenterOffset: root.showStatusText ? -root.hintHeight / 2 : 0
         width: Math.round(root.fieldHeight * 0.7)
         height: width
         visible: root.keyView
@@ -354,39 +352,12 @@ Item {
         }
       }
 
-      Text {
-        visible: root.showStatusText
-        textFormat: Text.PlainText
-        anchors.horizontalCenter: parent.horizontalCenter
-        anchors.bottom: parent.bottom
-        anchors.bottomMargin: root.contentMargin
-        text: root.touchHint
-        color: root.foreground
-        opacity: 0.66
-        font.family: root.fontFamily
-        font.pixelSize: Style.font.body
-      }
-
-      Text {
-        visible: root.pinNoteShown
-        textFormat: Text.PlainText
-        anchors.horizontalCenter: parent.horizontalCenter
-        anchors.bottom: parent.bottom
-        anchors.bottomMargin: root.contentMargin
-        text: root.pinInfo.text
-        color: root.pinInfo.level === "muted" ? root.foreground : Color.polkit.textError
-        opacity: root.pinInfo.level === "muted" ? 0.66 : 1
-        font.bold: root.pinInfo.level === "critical"
-        font.family: root.fontFamily
-        font.pixelSize: Style.font.body
-      }
-
       Row {
         visible: !root.keyView
         anchors.fill: parent
         anchors.topMargin: card.contentTopInset
         anchors.rightMargin: card.contentRightInset
-        anchors.bottomMargin: card.contentBottomInset + (root.pinNoteShown ? root.hintHeight : 0)
+        anchors.bottomMargin: card.contentBottomInset
         anchors.leftMargin: card.contentLeftInset
         spacing: Style.space(14)
 
@@ -492,65 +463,40 @@ Item {
       }
     }
 
-    // The lines above the question (host, fingerprint, key file), on the card's background so the
-    // windows behind never show through.
+    // Messages under the card, on their own background: the touch or waiting line, PIN tries, the
+    // prompt's detail (host, fingerprint, key file, a long question) and the queue line.
     Rectangle {
-      id: promptDetailBox
-      visible: root.promptDetail.length > 0 && !root.keyView
-      // As wide as the longest line needs, from the card's width up to twice it (and the screen).
-      width: Math.max(card.width, Math.min(Math.ceil(detailMetrics.advanceWidth) + Style.space(10) * 2,
-                                           card.width * 2, panel.width - Style.gapsOut * 2))
-      height: promptDetailText.implicitHeight + Style.space(10) * 2
-
-      TextMetrics {
-        id: detailMetrics
-        font.family: root.fontFamily
-        font.pixelSize: Style.font.bodySmall
-        text: AskpassModel.longestLine(root.promptDetail)
-      }
+      visible: root.messages.length > 0
+      width: root.inputCardWidth
+      height: messageColumn.implicitHeight + Style.space(10) * 2
       anchors.horizontalCenter: card.horizontalCenter
       anchors.top: card.bottom
       anchors.topMargin: Style.space(8)
       radius: root.cornerRadius
       color: root.background
 
-      Text {
-        id: promptDetailText
-        textFormat: Text.PlainText
+      Column {
+        id: messageColumn
         anchors.fill: parent
         anchors.margins: Style.space(10)
-        text: root.promptDetail
-        color: root.foreground
-        wrapMode: Text.WrapAtWordBoundaryOrAnywhere
-        font.family: root.fontFamily
-        font.pixelSize: Style.font.bodySmall
-      }
-    }
+        spacing: Style.space(4)
 
-    // The queue line: who waits behind this prompt.
-    Rectangle {
-      visible: root.queueText.length > 0
-      width: Math.min(queueLine.implicitWidth + Style.space(12) * 2, panel.width - Style.gapsOut * 2)
-      height: queueLine.implicitHeight + Style.space(6) * 2
-      anchors.horizontalCenter: card.horizontalCenter
-      anchors.top: promptDetailBox.visible ? promptDetailBox.bottom : card.bottom
-      anchors.topMargin: Style.space(8)
-      radius: root.cornerRadius
-      color: root.background
-
-      Text {
-        id: queueLine
-        textFormat: Text.PlainText
-        anchors.fill: parent
-        anchors.leftMargin: Style.space(12)
-        anchors.rightMargin: Style.space(12)
-        verticalAlignment: Text.AlignVCenter
-        text: root.queueText
-        color: root.foreground
-        opacity: 0.8
-        elide: Text.ElideRight
-        font.family: root.fontFamily
-        font.pixelSize: Style.font.bodySmall
+        Repeater {
+          model: root.messages
+          delegate: Text {
+            required property var modelData
+            width: messageColumn.width
+            textFormat: Text.PlainText
+            text: modelData.text
+            horizontalAlignment: modelData.level === "text" ? Text.AlignLeft : Text.AlignHCenter
+            wrapMode: Text.WrapAtWordBoundaryOrAnywhere
+            color: modelData.level === "error" || modelData.level === "warn" ? Color.polkit.textError : root.foreground
+            opacity: modelData.level === "muted" ? 0.66 : 1
+            font.bold: modelData.level === "error"
+            font.family: root.fontFamily
+            font.pixelSize: modelData.level === "text" ? Style.font.bodySmall : Style.font.body
+          }
+        }
       }
     }
 
