@@ -468,8 +468,17 @@ Item {
     Rectangle {
       id: promptDetailBox
       visible: root.promptDetail.length > 0 && !root.keyView
-      width: card.width
+      // As wide as the longest line needs, from the card's width up to twice it (and the screen).
+      width: Math.max(card.width, Math.min(Math.ceil(detailMetrics.advanceWidth) + Style.space(10) * 2,
+                                           card.width * 2, panel.width - Style.gapsOut * 2))
       height: promptDetailText.implicitHeight + Style.space(10) * 2
+
+      TextMetrics {
+        id: detailMetrics
+        font.family: root.fontFamily
+        font.pixelSize: Style.font.bodySmall
+        text: AskpassModel.longestLine(root.promptDetail)
+      }
       anchors.horizontalCenter: card.horizontalCenter
       anchors.top: card.bottom
       anchors.topMargin: Style.space(8)

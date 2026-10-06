@@ -56,6 +56,8 @@ check(m.afterSubmit("text", "none"), {view: "close", ms: 0}, "anything else: clo
 check(m.afterSubmit("pin", true), {view: "close", ms: 0}, "unknown value: close")
 check(m.keyHint(false, 1), "Touch your security key to log in", "touch, one key")
 check(m.keyHint(false, 2), "Touch the blinking key to log in", "touch, two keys")
+check(m.longestLine("ab\nabcd\nabc"), "abcd", "longest line")
+check(m.longestLine(""), "", "no text")
 check(m.keyHint(true, 1), "Waiting for security key", "waiting, like the polkit card")
 
 check(m.replyPathOk("/run/user/1000/omarchy-auth-prompts/ssh-askpass/r.0a1b2c3d4e5f"), true, "new path")

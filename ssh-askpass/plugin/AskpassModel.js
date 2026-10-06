@@ -97,6 +97,11 @@ function keyHint(waiting, keyCount) {
   return keyCount > 1 ? "Touch the blinking key to log in" : "Touch your security key to log in"
 }
 
+// The longest line of a multi-line text (the detail box sizes itself to it).
+function longestLine(text) {
+  return String(text || "").split("\n").reduce(function(a, b) { return b.length > a.length ? b : a }, "")
+}
+
 // Only the askpass's own FIFOs: /run/user/<uid>/omarchy-auth-prompts/ssh-askpass/r.<12 hex>.
 function replyPathOk(path) {
   return /^\/run\/user\/\d+\/omarchy-auth-prompts\/ssh-askpass\/r\.[0-9a-f]{12}$/.test(String(path || ""))
@@ -112,6 +117,7 @@ if (typeof module !== "undefined" && module.exports) {
     promptDetail: promptDetail,
     afterSubmit: afterSubmit,
     keyHint: keyHint,
+    longestLine: longestLine,
     showClear: showClear,
     replyPathOk: replyPathOk
   }
