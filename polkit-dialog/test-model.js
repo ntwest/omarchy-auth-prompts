@@ -218,4 +218,13 @@ checkDeep(m.cardMessages({status: "x", showStatus: false, note: "Security key in
 checkDeep(m.cardMessages({status: "", showStatus: true, note: "", showNote: true}), [], "nothing to say")
 checkDeep(m.cardMessages({}), [], "no input")
 
+// Begin a request once per flow object, whichever of flowChanged and authenticationRequestStarted
+// comes first (a queued request's start can arrive while flow still names the previous one)
+const first = {cookie: "1"}, second = {cookie: "2"}
+check(m.shouldBegin(null, first), true, "a new flow begins")
+check(m.shouldBegin(first, first), false, "the same flow does not begin twice")
+check(m.shouldBegin(first, second), true, "the next flow begins")
+check(m.shouldBegin(first, null), false, "no flow: nothing to begin")
+check(m.shouldBegin(null, undefined), false, "undefined flow: nothing to begin")
+
 console.log(passed + " model tests pass")

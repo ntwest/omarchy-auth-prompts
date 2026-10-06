@@ -288,7 +288,13 @@ Item {
     function endPreview(): string { return root.endPreview() }
   }
 
+  // The flow beginFlow last ran for: the header must name the request a touch approves, whatever
+  // order Quickshell signals a queued request in (handoffs/2026-10-06-polkit-dialog-flow-change-guard.md).
+  property var begunFlow: null
+
   function beginFlow() {
+    if (!PolkitModel.shouldBegin(begunFlow, polkitAgent.flow)) return
+    begunFlow = polkitAgent.flow
     if (previewing) endPreview()  // a real request always wins
     closeTimer.stop()
     closing = false
@@ -651,9 +657,13 @@ Item {
     path: "/org/omarchy/PolkitAgent"
 
     onAuthenticationRequestStarted: root.beginFlow()
+    onFlowChanged: root.beginFlow()
     onIsActiveChanged: {
       if (isActive) root.syncFromFlow()
-      else if (!root.closing) root.resetSnapshot()
+      else {
+        root.begunFlow = null
+        if (!root.closing) root.resetSnapshot()
+      }
     }
     onIsRegisteredChanged: {
       if (isRegistered) console.log("omarchy polkit agent registered")

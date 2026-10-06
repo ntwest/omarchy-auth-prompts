@@ -335,6 +335,12 @@ function previewState(p) {
   }
 }
 
+// Whether a flow still needs beginFlow: once per flow object. Quickshell can signal a queued
+// request's start while `flow` still names the previous request, with flowChanged a moment later.
+function shouldBegin(begun, flow) {
+  return flow !== null && flow !== undefined && flow !== begun
+}
+
 // What the card says besides its field or icon, shown in one box under the card (the card itself
 // keeps two fixed sizes: the icon square and the input field). Each: {text, level}.
 function cardMessages(o) {
@@ -375,6 +381,7 @@ if (typeof module !== "undefined") {
     longestLine: longestLine,
     authorizationLabel: authorizationLabel,
     cardMessages: cardMessages,
+    shouldBegin: shouldBegin,
     previewOptions: previewOptions,
     previewState: previewState,
     PREVIEW_BACKDROP: PREVIEW_BACKDROP
