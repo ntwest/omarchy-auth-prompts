@@ -463,34 +463,57 @@ Item {
       }
     }
 
-    Text {
-      id: promptDetailText
+    // The lines above the question (host, fingerprint, key file), on the card's background so the
+    // windows behind never show through.
+    Rectangle {
+      id: promptDetailBox
       visible: root.promptDetail.length > 0 && !root.keyView
-      textFormat: Text.PlainText
       width: card.width
+      height: promptDetailText.implicitHeight + Style.space(10) * 2
       anchors.horizontalCenter: card.horizontalCenter
       anchors.top: card.bottom
-      anchors.topMargin: Style.space(10)
-      text: root.promptDetail
-      color: root.foreground
-      wrapMode: Text.WrapAtWordBoundaryOrAnywhere
-      font.family: root.fontFamily
-      font.pixelSize: Style.font.bodySmall
+      anchors.topMargin: Style.space(8)
+      radius: root.cornerRadius
+      color: root.background
+
+      Text {
+        id: promptDetailText
+        textFormat: Text.PlainText
+        anchors.fill: parent
+        anchors.margins: Style.space(10)
+        text: root.promptDetail
+        color: root.foreground
+        wrapMode: Text.WrapAtWordBoundaryOrAnywhere
+        font.family: root.fontFamily
+        font.pixelSize: Style.font.bodySmall
+      }
     }
 
-    Text {
+    // The queue line: who waits behind this prompt.
+    Rectangle {
       visible: root.queueText.length > 0
-      textFormat: Text.PlainText
-      width: Math.min(implicitWidth, panel.width - Style.gapsOut * 2)
+      width: Math.min(queueLine.implicitWidth + Style.space(12) * 2, panel.width - Style.gapsOut * 2)
+      height: queueLine.implicitHeight + Style.space(6) * 2
       anchors.horizontalCenter: card.horizontalCenter
-      anchors.top: promptDetailText.visible ? promptDetailText.bottom : card.bottom
-      anchors.topMargin: Style.space(10)
-      text: root.queueText
-      color: root.foreground
-      opacity: 0.8
-      elide: Text.ElideRight
-      font.family: root.fontFamily
-      font.pixelSize: Style.font.bodySmall
+      anchors.top: promptDetailBox.visible ? promptDetailBox.bottom : card.bottom
+      anchors.topMargin: Style.space(8)
+      radius: root.cornerRadius
+      color: root.background
+
+      Text {
+        id: queueLine
+        textFormat: Text.PlainText
+        anchors.fill: parent
+        anchors.leftMargin: Style.space(12)
+        anchors.rightMargin: Style.space(12)
+        verticalAlignment: Text.AlignVCenter
+        text: root.queueText
+        color: root.foreground
+        opacity: 0.8
+        elide: Text.ElideRight
+        font.family: root.fontFamily
+        font.pixelSize: Style.font.bodySmall
+      }
     }
 
     // Between the "Authorize SSH" pill and the card.
