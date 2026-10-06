@@ -26,7 +26,7 @@ ssh PIN is reported with the tries left.
 | Architecture | A read-only root PAM waiter that **obeys** the polkit entry's state (▲ one decider); the polkit card plugin, through a companion process, owns entries, state, visibility, notifications and cancel |
 | A program takes the key mid-request | Cancel our request, close the card, notify; no automatic retry. ▲ Only while our request is actually using the key, and ▲ only for programs that really use it (a libfido2 program politely waiting for the lock is "waiting", not "using") |
 | Which programs count | Any process using the key; detection is generic, names are display only |
-| Quickshell's overlapping-request bug | ▲ The local queue patch (handoff `2026-10-05-quickshell-polkit-queue-patch.md`) is a **prerequisite**: `install.py --system` refuses on an unpatched Quickshell. Nothing goes upstream |
+| Quickshell's overlapping-request bug | ▲ The local queue patch (handoff `2026-10-05-quickshell-polkit-queue-patch.md`; built as `quickshell 0.3.1-1.1`, 2026-10-06) is a **prerequisite**: `install.py --system` refuses on an unpatched Quickshell, and `--check` warns when an official update replaced the patched build (cards then stop hiding). Nothing goes upstream |
 
 ## Facts this design rests on (verified by the reviews)
 
@@ -160,9 +160,11 @@ Installed root-owned in `/usr/local/lib/omarchy-auth-prompts/` with its own smal
 and tells the companion (`pam\n` on stdin) so its state becomes `turn`. PAM only speaks after the
 waiter has released or skipped `pam_u2f`, so the key can never prompt behind a hidden card.
 
-Per request, on `authenticationRequestStarted` (and, ▲ at plugin load, for a flow already active),
-`ntw.polkit` starts one companion **per cookie**, tied to that flow object, never ended by
-`flowChanged`: `auth-turn polkit-session` with the cookie and label as its first stdin line (▲ not
+Per request, from `beginFlow` (which since `723039a` runs once per flow object, on `flowChanged`
+or `authenticationRequestStarted`, whichever comes first; see
+`handoffs/2026-10-06-polkit-dialog-flow-change-guard.md`), and, ▲ at plugin load, for a flow already
+active, `ntw.polkit` starts one companion **per cookie**: only if no companion is running for that
+cookie, tied to that flow object, never ended by `flowChanged`: `auth-turn polkit-session` with the cookie and label as its first stdin line (▲ not
 argv). The companion:
 
 - registers the entry; claims helpers by unit instance name (peer pid = our Quickshell, uid ours,
