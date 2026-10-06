@@ -22,7 +22,7 @@ Item {
   // [polkit] label-style = "reverse" in shell.toml: the "Authorize running ..." label as a solid
   // accent box with dark or light bold text, whichever reads better on the accent (added
   // 2026-10-05, from ntw.ssh-askpass). Default "plain" is the stock look.
-  readonly property bool labelReversed: Color.pick("polkit.label-style", "plain") === "reverse"
+  readonly property bool labelReversed: (previewing && previewOpts.labelStyle ? previewOpts.labelStyle : Color.pick("polkit.label-style", "plain")) === "reverse"
   readonly property real accentLuminance: 0.2126 * linear(accent.r) + 0.7152 * linear(accent.g) + 0.0722 * linear(accent.b)
   readonly property color reversedLabelText: accentLuminance > 0.18 ? "#141414" : "#ffffff"
   readonly property int cornerRadius: Style.cornerRadius
@@ -60,7 +60,12 @@ Item {
   property bool pinSubmitted: false
   property int shakeOffset: 0
 
-  readonly property bool dialogVisible: polkitAgent.isActive || closing
+  // Preview: the card drawn from a described state (`omarchy-shell ntw.polkit preview '<json>'`),
+  // never while a real request is active; it takes no input and Escape only ends it.
+  property bool previewing: false
+  property var previewOpts: PolkitModel.previewOptions({})
+  property var previewSaved: ({})
+  readonly property bool dialogVisible: polkitAgent.isActive || closing || previewing
   // We show one method at a time. Fingerprint owns the dialog while PAM is
   // waiting on the reader (lid open, sensor enrolled); the moment PAM asks for
   // a password — including immediately when the lid is shut and the clamshell
@@ -229,7 +234,60 @@ Item {
     }
   }
 
+  function preview(payloadJson) {
+    if (polkitAgent.isActive) return "busy"
+    var p = ({})
+    try { p = JSON.parse(payloadJson || "{}") || ({}) } catch (e) { return "bad json" }
+    var st = PolkitModel.previewState(p)
+    if (!previewing) {
+      previewSaved = {fingerprint: fingerprintConfigured, securityKey: securityKeyConfigured,
+                      cue: securityKeyCueConfigured, cancelledLabel: cancelledLabel}
+    }
+    closeTimer.stop()
+    closing = false
+    resetSnapshot()
+    previewOpts = PolkitModel.previewOptions(p)
+    fingerprintConfigured = st.fingerprint
+    laptopClosed = false
+    securityKeyConfigured = st.securityKey
+    securityKeyCueConfigured = true
+    currentMessage = st.message
+    currentPrompt = st.prompt
+    responseRequired = st.responseRequired
+    securityKeyCueSeen = st.cueSeen
+    securityKeyDeviceCount = st.deviceCount
+    securityKeyDevicesCounted = true
+    pendingRevealed = st.mode === "waiting"
+    securityKeyOtherHolder = st.otherHolder
+    securityKeyInUseBy = st.inUseBy
+    securityKeyOrphanSeen = st.orphanLabel !== ""
+    cancelledLabel = st.orphanLabel
+    errorFlash = st.failed
+    previewing = true
+    Qt.callLater(refocus)
+    return "ok"
+  }
+
+  function endPreview() {
+    if (!previewing) return "ok"
+    previewing = false
+    resetSnapshot()
+    fingerprintConfigured = previewSaved.fingerprint === true
+    securityKeyConfigured = previewSaved.securityKey === true
+    securityKeyCueConfigured = previewSaved.cue === true
+    cancelledLabel = String(previewSaved.cancelledLabel || "")
+    previewOpts = PolkitModel.previewOptions({})
+    return "ok"
+  }
+
+  IpcHandler {
+    target: "ntw.polkit"
+    function preview(payload: string): string { return root.preview(payload) }
+    function endPreview(): string { return root.endPreview() }
+  }
+
   function beginFlow() {
+    if (previewing) endPreview()  // a real request always wins
     closeTimer.stop()
     closing = false
     submitted = false
@@ -272,6 +330,7 @@ Item {
   }
 
   function submitResponse() {
+    if (previewing) return
     var flow = polkitAgent.flow
     if (!flow || !flow.isResponseRequired) return
     pinSubmitted = pinRequested
@@ -292,7 +351,7 @@ Item {
   }
 
   function blockWhileLocked() {
-    if (closing || !dialogVisible) return
+    if (previewing || closing || !dialogVisible) return
     var label = authorizationLabel(currentMessage)
     console.log("omarchy polkit: request cancelled while the session is locked: " + label)
     blockedWhileLocked = blockedWhileLocked.concat([label])
@@ -317,6 +376,10 @@ Item {
   }
 
   function cancelRequest(lockedCancel) {
+    if (previewing) {
+      endPreview()
+      return
+    }
     if (!lockedCancel) {
       cancelledLabel = authorizationLabel(currentMessage)
       cancelledLabelTimer.restart()
@@ -408,7 +471,7 @@ Item {
     interval: 500
     repeat: true
     triggeredOnStart: true
-    running: root.dialogVisible && !root.closing
+    running: root.dialogVisible && !root.closing && !root.previewing
     onTriggered: if (!sessionLockProc.running) sessionLockProc.running = true
   }
 
@@ -543,6 +606,7 @@ Item {
     command: ["/usr/bin/python3", decodeURIComponent(String(Qt.resolvedUrl("security-key-status.py")).replace(/^file:\/\//, "")), "--count"]
     stdout: StdioCollector { id: securityKeyDevicesOut; waitForEnd: true }
     onExited: (exitCode, exitStatus) => {
+      if (root.previewing) return
       var text = String(securityKeyDevicesOut.text || "").trim()
       if (exitCode !== 0 || !/^[0-9]+$/.test(text)) {
         // Counted=false keeps pendingRevealTimer on its longer interval and leaves the count
@@ -560,7 +624,7 @@ Item {
     command: ["/usr/bin/python3", decodeURIComponent(String(Qt.resolvedUrl("security-key-status.py")).replace(/^file:\/\//, ""))]
     stdout: StdioCollector { id: securityKeyStatusOut; waitForEnd: true }
     onExited: {
-      if (!root.dialogVisible || root.securityKeyCueSeen) return
+      if (root.previewing || !root.dialogVisible || root.securityKeyCueSeen) return
       var status = PolkitModel.securityKeyStatusFromJson(securityKeyStatusOut.text)
       root.securityKeyInUseBy = PolkitModel.securityKeyInUseBy(status)
       root.securityKeyRiskyOpener = PolkitModel.securityKeyRiskyOpener(status)
@@ -576,7 +640,7 @@ Item {
     interval: 1000
     repeat: true
     triggeredOnStart: true
-    running: root.securityKeyPending && root.securityKeyDevicesCounted && root.securityKeyDeviceCount > 0
+    running: root.securityKeyPending && root.securityKeyDevicesCounted && root.securityKeyDeviceCount > 0 && !root.previewing
     onTriggered: root.refreshSecurityKeyStatus()
   }
 
@@ -646,6 +710,18 @@ Item {
     Rectangle {
       anchors.fill: parent
       color: root.scrim
+    }
+
+    // Preview backdrop: an empty theme-coloured window with the theme's window border, so a
+    // screenshot shows the card alone.
+    Rectangle {
+      visible: root.previewing && root.previewOpts.backdrop
+      width: PolkitModel.PREVIEW_BACKDROP.width
+      height: PolkitModel.PREVIEW_BACKDROP.height
+      anchors.centerIn: parent
+      color: root.background
+      border.color: root.previewOpts.border || root.accent
+      border.width: root.previewOpts.borderWidth
     }
 
     MouseArea {
@@ -849,6 +925,30 @@ Item {
         horizontalAlignment: Text.AlignHCenter
         verticalAlignment: Text.AlignVCenter
         elide: Text.ElideMiddle
+      }
+    }
+
+    // A preview is marked on screen, so it can never pass for a real request.
+    Rectangle {
+      visible: root.previewing && root.previewOpts.tag
+      width: previewTagText.implicitWidth + Style.space(8) * 2
+      height: previewTagText.implicitHeight + Style.space(3) * 2
+      anchors.right: card.right
+      anchors.top: card.top
+      anchors.margins: Style.space(4)
+      radius: Style.space(3)
+      color: root.foreground
+      opacity: 0.85
+
+      Text {
+        id: previewTagText
+        anchors.centerIn: parent
+        textFormat: Text.PlainText
+        text: "PREVIEW"
+        color: root.background
+        font.bold: true
+        font.family: root.fontFamily
+        font.pixelSize: Math.round(Style.font.bodySmall * 0.75)
       }
     }
   }

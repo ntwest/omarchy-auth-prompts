@@ -18,7 +18,7 @@ HERE = Path(__file__).resolve().parent
 REPO = HERE.parent
 DIALOG = REPO / "polkit-dialog"
 LIB = REPO / "lib"
-sys.path[:0] = [str(LIB), str(DIALOG), str(REPO)]
+sys.path[:0] = [str(LIB), str(DIALOG), str(REPO), str(REPO / "tools")]
 
 import fido_locks  # noqa: E402
 import procs  # noqa: E402

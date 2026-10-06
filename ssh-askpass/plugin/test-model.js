@@ -71,4 +71,12 @@ check(m.showClear("text", false, "Are you sure (yes/no)? ", false), true, "host 
 check(m.showClear("text", true, "(root@h) Username: ", true), false, "server prompt never in clear")
 check(m.showClear("pin", false, "Enter PIN", true), false, "pin never in clear")
 
+// Preview: never a real prompt, takes no input; the tag can be dropped only on the backdrop
+check(m.previewOptions({}), {tag: true, backdrop: false, border: "", borderWidth: 2}, "preview defaults")
+check(m.previewOptions({tag: false}), {tag: true, backdrop: false, border: "", borderWidth: 2}, "tag stays without the backdrop")
+check(m.previewOptions({backdrop: true, tag: false, border: "#e68e0d", borderWidth: 2}), {tag: false, backdrop: true, border: "#e68e0d", borderWidth: 2}, "screenshot options")
+check(m.previewOptions({backdrop: true, border: "url(x)", borderWidth: -1}), {tag: true, backdrop: true, border: "", borderWidth: 2}, "bad values fall back")
+check(m.previewQueue([{seq: 1, kind: "ssh", state: "active", label: "a", requester: "r"}, {seq: 2, kind: "pkexec", state: "waiting", label: "pkexec /usr/bin/true", requester: "bash (pid 9)"}]),
+      "Next: pkexec /usr/bin/true (bash (pid 9))", "preview queue line from given entries")
+check(m.previewQueue("nope"), "", "no entries: no line")
 console.log(passed + " askpass model tests pass")

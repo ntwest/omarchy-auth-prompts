@@ -102,6 +102,30 @@ function longestLine(text) {
   return String(text || "").split("\n").reduce(function(a, b) { return b.length > a.length ? b : a }, "")
 }
 
+// Preview (contact sheets, design checks): the card drawn from a summon with "preview": true. It
+// writes no reply and takes no input. The PREVIEW tag can be left off only on the plain backdrop,
+// which exists for screenshots: a theme-coloured window of PREVIEW_BACKDROP size with the
+// theme's window border (passed in: Hyprland owns it). Same rules as the polkit card's preview.
+var PREVIEW_BACKDROP = {width: 760, height: 520}
+
+function previewOptions(p) {
+  p = p || {}
+  var backdrop = p.backdrop === true
+  var border = /^#[0-9a-fA-F]{6}([0-9a-fA-F]{2})?$/.test(String(p.border || "")) ? String(p.border) : ""
+  var w = Math.round(Number(p.borderWidth))
+  return {
+    tag: !(backdrop && p.tag === false),
+    backdrop: backdrop,
+    border: border,
+    borderWidth: p.borderWidth !== undefined && isFinite(w) && w >= 0 && w <= 8 ? w : 2
+  }
+}
+
+// A preview's queue line, from entries given in the payload instead of the live queue.
+function previewQueue(entries) {
+  return Array.isArray(entries) ? nextLine(entries) : ""
+}
+
 // Only the askpass's own FIFOs: /run/user/<uid>/omarchy-auth-prompts/ssh-askpass/r.<12 hex>.
 function replyPathOk(path) {
   return /^\/run\/user\/\d+\/omarchy-auth-prompts\/ssh-askpass\/r\.[0-9a-f]{12}$/.test(String(path || ""))
@@ -118,6 +142,9 @@ if (typeof module !== "undefined" && module.exports) {
     afterSubmit: afterSubmit,
     keyHint: keyHint,
     longestLine: longestLine,
+    previewOptions: previewOptions,
+    previewQueue: previewQueue,
+    PREVIEW_BACKDROP: PREVIEW_BACKDROP,
     showClear: showClear,
     replyPathOk: replyPathOk
   }

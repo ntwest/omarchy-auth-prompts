@@ -287,6 +287,54 @@ function authorizationLabel(message) {
   return match ? "Authorize running '" + match[1] + "'" : text
 }
 
+// Preview (contact sheets, design checks): the card drawn from a described state, never from a
+// real request, and it takes no input. The PREVIEW tag can be left off only on the plain
+// backdrop, which exists for screenshots. The backdrop is a theme-coloured window of
+// PREVIEW_BACKDROP size with the theme's window border (passed in: Hyprland owns it).
+var PREVIEW_BACKDROP = {width: 760, height: 520}
+
+function previewOptions(p) {
+  p = p || {}
+  var backdrop = p.backdrop === true
+  var border = /^#[0-9a-fA-F]{6}([0-9a-fA-F]{2})?$/.test(String(p.border || "")) ? String(p.border) : ""
+  var w = Math.round(Number(p.borderWidth))
+  var style = String(p.labelStyle || "")
+  return {
+    tag: !(backdrop && p.tag === false),
+    backdrop: backdrop,
+    border: border,
+    borderWidth: p.borderWidth !== undefined && isFinite(w) && w >= 0 && w <= 8 ? w : 2,
+    labelStyle: ["reverse", "plain"].indexOf(style) === -1 ? "" : style
+  }
+}
+
+var PREVIEW_MODES = ["password", "pin", "key", "waiting", "fingerprint"]
+
+function previewText(value, maximum) {
+  return String(value === undefined || value === null ? "" : value).replace(/[\r\n]+/g, " ").substring(0, maximum)
+}
+
+function previewState(p) {
+  p = p || {}
+  var mode = PREVIEW_MODES.indexOf(String(p.mode)) === -1 ? "password" : String(p.mode)
+  var n = Math.round(Number(p.deviceCount))
+  var asks = mode === "password" || mode === "pin"
+  return {
+    mode: mode,
+    message: previewText(p.message, 300) || "Authentication is needed to run `/usr/bin/true' as the super user",
+    prompt: mode === "pin" ? "Please enter the PIN: " : (mode === "password" ? "Password: " : ""),
+    responseRequired: asks,
+    failed: asks && p.failed === true,
+    securityKey: mode !== "fingerprint" && p.securityKey !== false,
+    fingerprint: mode === "fingerprint",
+    cueSeen: mode === "key" || mode === "pin",
+    deviceCount: isFinite(n) && n >= 0 && n < 10 ? n : 1,
+    otherHolder: mode === "waiting" ? previewText(p.otherHolder, 60) : "",
+    inUseBy: mode === "password" ? previewText(p.inUseBy, 60) : "",
+    orphanLabel: mode === "waiting" ? previewText(p.orphanLabel, 120) : ""
+  }
+}
+
 if (typeof module !== "undefined") {
   module.exports = {
     promptLooksFingerprint: promptLooksFingerprint,
@@ -315,6 +363,9 @@ if (typeof module !== "undefined") {
     shortenMiddle: shortenMiddle,
     lineCount: lineCount,
     longestLine: longestLine,
-    authorizationLabel: authorizationLabel
+    authorizationLabel: authorizationLabel,
+    previewOptions: previewOptions,
+    previewState: previewState,
+    PREVIEW_BACKDROP: PREVIEW_BACKDROP
   }
 }

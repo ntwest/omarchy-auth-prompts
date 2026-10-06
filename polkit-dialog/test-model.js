@@ -184,4 +184,30 @@ check(m.longestLine("ab\nabcd\nc"), "abcd", "longest line")
 check(m.lineCount("a\nb"), 2, "two lines")
 check(m.lineCount(""), 1, "empty is one line")
 
+// Preview: a card drawn from a described state, never a real request
+function checkDeep(actual, expected, name) { assert.deepStrictEqual(actual, expected, name); passed++ }
+checkDeep(m.previewOptions({}), {tag: true, backdrop: false, border: "", borderWidth: 2, labelStyle: ""}, "preview defaults")
+checkDeep(m.previewOptions({tag: false}), {tag: true, backdrop: false, border: "", borderWidth: 2, labelStyle: ""}, "the tag stays without the backdrop")
+checkDeep(m.previewOptions({backdrop: true, tag: false, border: "#e68e0d", borderWidth: 3, labelStyle: "plain"}),
+          {tag: false, backdrop: true, border: "#e68e0d", borderWidth: 3, labelStyle: "plain"}, "screenshot options")
+checkDeep(m.previewOptions({backdrop: true, border: "red; x", borderWidth: 99, labelStyle: "loud"}),
+          {tag: true, backdrop: true, border: "", borderWidth: 2, labelStyle: ""}, "bad values fall back")
+const pw = m.previewState({mode: "password", inUseBy: "brave", failed: true})
+check(pw.responseRequired, true, "password asks for input")
+check(pw.prompt, "Password: ", "password prompt")
+check(pw.failed, true, "a failed try")
+check(pw.inUseBy, "brave", "password note names the program")
+check(m.previewState({mode: "pin"}).prompt.indexOf("PIN") !== -1, true, "pin prompt looks like a PIN")
+check(m.previewState({mode: "key", deviceCount: 2}).deviceCount, 2, "two keys")
+check(m.previewState({mode: "key"}).cueSeen, true, "key mode has key evidence")
+const w = m.previewState({mode: "waiting", orphanLabel: "Authorize running '/usr/bin/true'", otherHolder: "ssh"})
+check(w.cueSeen, false, "waiting has no evidence yet")
+check(w.orphanLabel, "Authorize running '/usr/bin/true'", "orphan label")
+check(w.otherHolder, "ssh", "other holder")
+check(m.previewState({mode: "fingerprint"}).fingerprint, true, "fingerprint")
+check(m.previewState({mode: "fingerprint"}).securityKey, false, "fingerprint alone")
+check(m.previewState({mode: "bogus"}).prompt, "Password: ", "unknown mode: password")
+check(m.previewState({mode: "key", inUseBy: "x", otherHolder: "y"}).inUseBy + m.previewState({mode: "key", otherHolder: "y"}).otherHolder, "", "notes only where they belong")
+check(m.previewState({message: "a\nb"}).message, "a b", "message one line")
+
 console.log(passed + " model tests pass")

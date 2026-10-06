@@ -58,6 +58,10 @@ Item {
   property bool clearPrompt: false
   // The askpass predicts another prompt right after this one (see AskpassModel.afterSubmit).
   property string nextPrompt: "none"
+  // A preview ("preview": true in the payload): drawn from the payload, writes no reply, takes no
+  // input; Escape closes it. See AskpassModel.previewOptions.
+  property bool preview: false
+  property var previewOpts: AskpassModel.previewOptions({})
   // Answered, holding the card for the predicted next prompt.
   property bool waiting: false
   property int pinRetries: -1
@@ -148,16 +152,19 @@ Item {
     var r = Math.round(Number(p.pinRetries))
     pinRetries = isFinite(r) && r >= 0 && r < 100 ? r : -1
     labelStyleOverride = ["reverse", "plain"].indexOf(String(p.labelStyle || "")) === -1 ? "" : String(p.labelStyle)
-    replyPath = mode === "touch" ? "" : String(p.reply || "")
-    if (mode !== "touch" && !AskpassModel.replyPathOk(replyPath)) {
+    preview = p.preview === true
+    previewOpts = AskpassModel.previewOptions(preview ? p : {})
+    replyPath = mode === "touch" || preview ? "" : String(p.reply || "")
+    if (mode !== "touch" && !preview && !AskpassModel.replyPathOk(replyPath)) {
       console.warn("ntw.ssh-askpass: refusing reply path", replyPath)
       replyPath = ""
       return
     }
     handoffTimer.stop()
-    waiting = false
+    waiting = preview && p.waiting === true
     submitted = false
     answerInput.text = ""
+    queueText = preview ? AskpassModel.previewQueue(p.queue) : ""
     opened = true
     Qt.callLater(refocus)
   }
@@ -189,7 +196,7 @@ Item {
   }
 
   function submitResponse() {
-    if (touchMode || submitted) return
+    if (touchMode || submitted || preview) return
     submitted = true
     reply("OK:" + answerInput.text)
     answerInput.text = ""
@@ -244,7 +251,7 @@ Item {
     interval: 1000
     repeat: true
     triggeredOnStart: true
-    running: root.opened && InstallPaths.authTurn !== ""
+    running: root.opened && !root.preview && InstallPaths.authTurn !== ""
     onTriggered: if (!queueProc.running) queueProc.running = true
   }
 
@@ -268,6 +275,18 @@ Item {
     Rectangle {
       anchors.fill: parent
       color: root.scrim
+    }
+
+    // Preview backdrop: an empty theme-coloured window with the theme's window border, so a
+    // screenshot shows the card alone.
+    Rectangle {
+      visible: root.preview && root.previewOpts.backdrop
+      width: AskpassModel.PREVIEW_BACKDROP.width
+      height: AskpassModel.PREVIEW_BACKDROP.height
+      anchors.centerIn: parent
+      color: root.background
+      border.color: root.previewOpts.border || root.accent
+      border.width: root.previewOpts.borderWidth
     }
 
     MouseArea {
@@ -392,7 +411,7 @@ Item {
             passwordCharacter: "•"
             color: root.foreground
             cursorVisible: activeFocus && !root.submitted
-            readOnly: root.submitted
+            readOnly: root.submitted || root.preview
             enabled: root.opened
             onAccepted: root.submitResponse()
             Keys.onPressed: function(event) {
@@ -552,6 +571,30 @@ Item {
         font.bold: true
         horizontalAlignment: Text.AlignHCenter
         verticalAlignment: Text.AlignVCenter
+      }
+    }
+
+    // A preview is marked on screen, so it can never pass for a real prompt.
+    Rectangle {
+      visible: root.preview && root.previewOpts.tag
+      width: previewTagText.implicitWidth + Style.space(8) * 2
+      height: previewTagText.implicitHeight + Style.space(3) * 2
+      anchors.right: card.right
+      anchors.top: card.top
+      anchors.margins: Style.space(4)
+      radius: Style.space(3)
+      color: root.foreground
+      opacity: 0.85
+
+      Text {
+        id: previewTagText
+        anchors.centerIn: parent
+        textFormat: Text.PlainText
+        text: "PREVIEW"
+        color: root.background
+        font.bold: true
+        font.family: root.fontFamily
+        font.pixelSize: Math.round(Style.font.bodySmall * 0.75)
       }
     }
   }

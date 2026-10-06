@@ -59,5 +59,6 @@ include = [
     "polkit-dialog/security-key-status.py",
     "polkit-dialog/pam-u2f-trace.py",
     "tests",
+    "tools",
 ]
-extraPaths = ["lib", "polkit-dialog", "."]
+extraPaths = ["lib", "polkit-dialog", "tools", "."]
