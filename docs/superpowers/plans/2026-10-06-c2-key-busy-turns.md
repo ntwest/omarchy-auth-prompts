@@ -1,18 +1,18 @@
-# C2: polkit takes turns, and nothing prompts while another program has the key — Implementation Plan
+# C2: polkit takes turns, and nothing prompts while another program has the key — Implementation Plan (v2)
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** A polkit request or an ssh security-key login shows no card and takes no keyboard grab until it is its turn and no other program is using the security key; while it waits, a critical notification says what waits and who has the key (a click cancels it), programs outside the queue that use the key appear in `auth-turn list`, a program that takes the key while our request uses it cancels that request, and a wrong ssh PIN is reported with the tries left.
+**Goal:** A polkit request or an ssh security-key login shows no card and takes no keyboard grab while it waits for its turn and for no other program to be using the security key (a polkit card may show for a moment until its helper is claimed and the root waiter is seen holding the key back); while it waits, a critical notification says what waits and who has the key (a click cancels it), programs outside the queue that use the key appear in `auth-turn list`, a program that takes the key while our request uses it cancels that request, and a wrong ssh PIN is reported with the tries left.
 
 **Architecture:** The C1 turn list gains version-2 `polkit` entries (one per request, written by a per-cookie companion process, `auth-turn polkit-session`, that the polkit card starts from `beginFlow`), tombstones, links to `pkexec-queued` entries, and one `ready()` rule every reader uses. A read-only key scan (`keyuse`: `/proc/locks`, fd links, sysfs; an inotify watch on the FIDO nodes triggers it) turns outside key users into `lock`/`open`/`waiting` externals and decides ownership by process tree. A small root PAM waiter (`auth-turn-pam`, `pam_exec` directly above `pam_u2f` in `/etc/pam.d/polkit-1`) only obeys the companion's `state`; any PAM conversation event shows the card at once, so the key can never prompt behind a hidden card. The ssh gate, the watchdog and `pkexec-queued` use the same rule, the same notifier and the same names; `install.py install --system` installs the waiter through one `pkexec-queued`.
 
 **Tech Stack:** Python 3.14 standard library only (ctypes for inotify), run as `/usr/bin/python3 -I`; bash (`pkexec-queued`); QML/JS (Quickshell 0.3.1-1.1, the Omarchy shell plugin `ntw.polkit`); pytest + pytest-xdist; ruff and basedpyright strict; linux-pam 1.7.2 `pam_exec`; polkit 127 (socket-activated helper); systemd 261.
 
-**Spec:** `/mnt/workspace/workspaces/omarchy-auth-prompts/docs/superpowers/specs/2026-10-06-c2-key-busy-turns-design.md` (v2, binding). Review summary: `2026-10-06-c2-key-busy-turns-review.md` in the same folder; full review reports (verified facts, source line references): `/mnt/workspace/workspaces/omarchy-auth-prompts/.superpowers/c2-review/{security,races,feasibility}.md`. C1 plan (format and conventions this plan follows): `docs/superpowers/plans/2026-10-05-c1-ssh-turns.md`.
+**Spec:** `/mnt/workspace/workspaces/omarchy-auth-prompts/docs/superpowers/specs/2026-10-06-c2-key-busy-turns-design.md` (v2, binding; the controller's rulings on the plan review, listed under "Changes in v2", override it where they differ). Review summary: `2026-10-06-c2-key-busy-turns-review.md` in the same folder; full review reports (verified facts, source line references): `/mnt/workspace/workspaces/omarchy-auth-prompts/.superpowers/c2-review/{security,races,feasibility}.md`. C1 plan (format and conventions this plan follows): `docs/superpowers/plans/2026-10-05-c1-ssh-turns.md`. Plan v1 was red-teamed by three reviews: `/mnt/workspace/workspaces/omarchy-auth-prompts/.superpowers/c2-plan-review/{code,fidelity,system}.md`; v2 answers every Major and Minor (table under "Changes in v2").
 
 **Where this runs:** a NEW git worktree, `/mnt/workspace/workspaces/omarchy-auth-prompts-c2`, branch `c2-key-busy-turns`, branched from `c1-ssh-turns` at `723039a` (Task 0). Every command below runs in that worktree's root unless a step says otherwise. The C1 worktree (`omarchy-auth-prompts-c1`) and the main checkout stay untouched.
 
-**How the code in this plan was checked:** every task's code was written and replayed in order in a scratch copy of `723039a`; after each task `make gate` and `make test` passed with the counts given in its last step. The QML was checked with `qmlformat` (syntax) only: it can run only in the live shell (Tasks 17 and 18).
+**How the code in this plan was checked:** every task's code (v2) was written, then replayed in order on a fresh scratch copy of `723039a` by applying exactly the blocks in this file; after each task `make gate` and `make test` passed with the counts given in its last step (ending at 503 pytest, 182 + 77 model tests, shell all passed), and each task's new tests were run against the previous task's tree to confirm the failures its Step 2 states. The QML was checked with `qmlformat` (syntax) and by the static wiring tests of Task 11; it runs for real only in the live shell (Tasks 17 and 18).
 
 ## Global Constraints
 
@@ -23,37 +23,43 @@
 - `make gate` (ruff + basedpyright strict, `failOnWarnings`, no `# type: ignore`/`# pyright: ignore`) and `make test` (pytest `-n auto --dist loadgroup`, `node test-model.js` for both cards, `tests/test-pkexec-queued.sh`) pass before every commit. QML changes also pass `/usr/lib/qt6/bin/qmlformat polkit-dialog/PolkitAgent.qml >/dev/null` (a syntax check). QML shows text only as `Text.PlainText`.
 - **Values chosen by this plan** (spec values verbatim where the spec gives them):
   - polkit limit 60 s (`polkit_limit`), ssh limit 120 s (C1's `turn_timeout`), both **total waiting time**; `pkexec-queued` keeps C1's 600 s (`PKEXEC_QUEUED_WAIT`).
-  - waiting notification after 1.5 s (`notice_grace`); critical, `omarchy-notification-send -p -u critical [-r ID] "<summary>" "<body>" --exec <release>/bin/auth-turn cancel --seq N --start <pid_start>`; summary `"<Authorization|SSH login> waiting · <next in line|2nd in line|…> · auth-xxxx"` (the token `auth-` + 4 hex digits is fixed per entry and is what `omarchy-shell notifications dismiss <token>` matches); results (limit, taken, wrong PIN) through `events.event` at normal urgency.
+  - waiting notification after 1.5 s (`notice_grace`): `omarchy-notification-send --app-name omarchy-action -p -u critical "<summary>" "<body>" --exec <release>/bin/auth-turn cancel --seq N --start <pid_start>` (the app name is what Omarchy shows in Do Not Disturb; critical only keeps it from expiring; **no `-r`**: a changed text is dismissed by token and posted again); summary `"<Authorization|SSH login> waiting · <next in line|2nd in line|…> · auth-xxxx"` (the token `auth-` + 4 hex digits is fixed per entry and is what `omarchy-shell notifications dismiss <token>` matches, also after a shell restart); a dismiss is retried until the shell answers, and a marker in `<runtime>/notices/` lets the next waiter's `sweep` finish it; `OMARCHY_PATH` and `XDG_RUNTIME_DIR` are set for the Omarchy tools; results (limit, taken, wrong PIN) through `events.event` at normal urgency, also as `omarchy-action`.
   - key scan every 0.25 s while waiting or in a turn (`key_scan`), at once on an inotify `IN_OPEN|IN_CLOSE_*` of a FIDO node; the watchdog keeps C1's 0.1 s process poll.
-  - helper claim: the companion shows the card if nothing is claimed within 2 s (`claim_wait`); the waiter falls back (runs `pam_u2f`) if no entry lists its helper within 2 s (`Config.claim_wait`, the same number, a constant in the root module).
+  - helper claim: the card is shown until the request's current helper is claimed and its root waiter is seen running; with nothing claimed within 2 s (`claim_wait`) the turn is for good; the waiter falls back (runs `pam_u2f`) if no entry lists its helper within 2 s (`Config.claim_wait`, the same number, a constant in the root module). Claims: only helpers of our agent and uid, unlisted, above the high-water mark, started after the agent's newest tombstone ended; the first claim takes the newest only; "newest" is `(start ticks, counter)` for companion and waiter alike.
   - tombstones live until their helpers are dead, at most 30 s (`tombstone_max`); a companion that asked the card to cancel writes `cancelled: true` when the flow ends (stdin EOF), at the latest after 1 s (`cancel_ack`).
   - waiter: poll 0.1 s; safety check at most 2 s; `alarm(deadline - now + 15)` (at least 1, at most 600 s; 90 s before an entry is known); at most 256 names and 4096 bytes per entry.
-  - card: hidden while the companion says `waiting`; while it has said nothing yet, hidden for at most 2.5 s (`COMPANION_START_MS`); input guard 400 ms (`INPUT_GUARD_MS`) when the card appears after more than 1 s hidden.
-  - patched Quickshell = pacman version in `PATCHED_QUICKSHELL = {"0.3.1-1.1"}`.
+  - card: shown at once; hidden only while the companion says `waiting` (so it may show for a moment and then hide); input guard 400 ms (`INPUT_GUARD_MS`) when the card appears after more than 1 s hidden.
+  - patched Quickshell = pacman version in `PATCHED_QUICKSHELL = {"0.3.1-1.1"}` **and** the running agent started after that package's `%INSTALLDATE%` **and** `/proc/<agent>/exe` not `… (deleted)`; otherwise cards never hide.
+  - helper sandbox the waiter needs (`systemctl show polkit-agent-helper@0-0-0-0.service`): `ProtectHome` read-only or no (pam-u2f's drop-in), `ProtectControlGroups` yes or no, `ProtectProc` default; otherwise cards never hide and `install --system` refuses.
   - waiter: `/usr/local/lib/omarchy-auth-prompts/bin/auth-turn-pam`, PAM line `auth      [success=1 default=ignore]  pam_exec.so quiet quiet_log /usr/local/lib/omarchy-auth-prompts/bin/auth-turn-pam` directly above the one `pam_u2f` line.
   - `events.log` kinds added: `polkit-limit`, `polkit-taken`, `ssh-taken`, `ssh-wrong-pin`, `notify-failed`; `ssh-turn-timeout` keeps its name (its summary is now the C2 limit text).
-- **Executors never run** `pkexec`, `pkexec-queued` against the real `pkexec`, `sudo`, `systemd-run`, `pamtester`, `ykman`, `fido2-*` against a real device, `ssh` to a real host or with the real `~/.ssh/config`, `omarchy-restart-shell`, `omarchy-shell` (any call), `omarchy-notification-send`, `notify-send`, `install.py` against the real `HOME`, or anything that opens `/dev/hidraw*` — except in Tasks 3, 17 and 18, **with the user present**, each command announced with the prompt it shows, after checking `pgrep -x pkexec` is empty. Root commands use `pkexec-queued`, never `sudo`.
+  - PAM file writes: temp file, fsync, rename, fsync of `/etc/pam.d`; backups in `/var/lib/omarchy-auth-prompts/backups/`.
+  - ways back: `install.py rollback` (no polkit needed); `install.py uninstall --system` (one polkit card); only when polkit itself fails, the user types `sudo /usr/bin/python3 -I /usr/local/lib/omarchy-auth-prompts/lib/system_apply.py uninstall` (the user's global rule allows asking for sudo only when pkexec fails).
+- **Executors never run** `pkexec`, `pkexec-queued` against the real `pkexec`, `sudo`, `systemd-run`, `pamtester`, `ykman`, `fido2-*` against a real device, `fwupdmgr`, `ssh` to a real host or with the real `~/.ssh/config`, `omarchy-restart-shell`, `omarchy-shell` (any call), `omarchy-notification-send`, `notify-send`, `install.py` against the real `HOME`, or anything that opens `/dev/hidraw*` — except in Tasks 3 (read-only), 17 and 18, **with the user present**, each command announced with the prompt it shows, after checking `pgrep -x pkexec` (and, before anything that touches the key, `pgrep -f polkit-agent-helper-1`) is empty, **before each step**. Root commands use `pkexec-queued`, never `sudo` (the only `sudo` is the emergency line the user types, if pkexec itself fails). Live safety: no browser uses the key while a request of ours waits for a touch; the FIDO node is found from sysfs (`keys.devices()`), never by number; the user is never asked to type into a terminal while a card holds the keyboard; commands the user must answer run in the user's own terminal (`!` prefix); every live command gets a timeout of at least its limit plus 60 s. Nothing is pushed without asking the user.
 - Commits end with `Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>` (the controller names the model per dispatch; this is the default). Stage files explicitly; never `git add -A`.
 
 ## Resolved in this plan (where the spec leaves a choice)
 
+0. **One head at a time** (ruling 3): `ready()` lets only the first eligible entry (in place order) go, everyone else waits for it, a holder blocks all; a pkexec entry is never eligible, and a locked one never holds, while a polkit request is live. So no request can wait, directly or through others, for one that waits for it; links only order.
 1. **Debounce cancels, never starts.** "Opens shorter than one scan are ignored unless they persist to the next scan" applies to cancelling (`Look.taken()`, mid-request); waiting uses what the scan sees now (`Look.busy()`), so a first sighting holds a request back for one more poll instead of letting it start on a busy key.
 2. **A tombstone's helper that still holds the flock** (cancelled after `pam_u2f` started) is not "ours": it is a `lock` external named "a cancelled authorization", because the key really is busy. Otherwise listed helpers of live requests and tombstones are ours.
-3. **A companion killed without a tombstone** (SIGKILL): readers do not rewrite its entry; it is not live, its helpers are not represented (an unlisted helper for gates, an external if it holds the lock), and its waiter falls back (exit 1), as the spec's Failures table says. Readers prune it once its helpers are gone; the next companion dismisses its toast.
+3. **A companion that ends without the flow ending** (SIGKILL, SIGTERM, an internal error): it leaves no tombstone (ruling 4); readers do not rewrite its entry; it is not live, its helpers are not represented (an unlisted helper for gates, "an earlier authorization" if it holds the lock), and its waiter falls back (exit 1), as the spec's Failures table says. On an error it first tells the card `turn`. Readers prune it once its helpers are gone; the next waiter sweeps its toast. Only stdin EOF (the flow really ended) leaves a tombstone.
 4. The waiter reads `pid`/`pid_start` of a polkit entry too (besides `helpers`, `state`, `cancelled`, `deadline`), to see a dead companion; it ignores every other field.
 5. "No companion process of our agent alive after 2 s" is implemented as "no entry lists this helper within 2 s" (the entry is how the companion shows it is alive); "an entry seen and then missing" re-reads once: a readable tombstone skips, anything else runs `pam_u2f`.
-6. **When the card may hide:** the companion says `waiting` only if our line sits directly above `pam_u2f`, the `pam_u2f` line has `cue` (so PAM speaks before the key blinks and the card shows), Quickshell is the patched build, and one of the request's helpers is claimed. `install.py --system` refuses a `pam_u2f` line without `cue`.
-7. **Helper claiming:** a candidate is a live `polkit-agent-he` of this uid whose unit name (`polkit-agent-helper@<n>-<cookie>-<peer pid>_<pidfd id>-<uid>.service`, systemd 261's form; the short `<n>-<pid>-<uid>` form also parses) names our Quickshell as peer; it is claimed when no entry lists it and `(start ticks, counter)` is above the high-water mark in `turns/.helpers`. Comparing start ticks first survives a restart of the helper socket (its counter starts over).
-8. Before its first claim the companion prints nothing (the card waits up to 2.5 s); it prints `turn` at once when the request is ready, claimed or not. If one of its own helpers holds the flock while it says `waiting` (a waiter fallback), it switches to `turn`.
+6. **When the card may hide** (ruling 2): the companion says `waiting` only if our line sits directly above `pam_u2f`, the `pam_u2f` line has `cue` (so PAM speaks before the key blinks and the card shows), no module that talks to the user runs first, the running Quickshell is the patched build, the helper's sandbox lets the waiter see the list, the request's current helper is claimed **and its root waiter is seen running under it**. Until then it says `turn` (the card shows); so a card can show for a moment and then hide. `install.py --system` refuses a `pam_u2f` line without `cue`.
+7. **Helper claiming** (ruling 5): a candidate is a live `polkit-agent-he` of this uid whose unit name (`polkit-agent-helper@<n>-<cookie>-<peer pid>_<pidfd id>-<uid>.service`, systemd 261's form; the short `<n>-<pid>-<uid>` form also parses) names our Quickshell as peer; it is claimed when no entry lists it, `(start ticks, counter)` is above the high-water mark in `turns/.helpers`, and it started after the agent's newest tombstone ended; the first claim takes the newest only. The companion claims before its turn, and in its turn only for 2 s after a `restart` (wrong password); never after a cancel or EOF; stdin is read before each tick.
+8. If one of its own helpers holds the flock while it says `waiting` (a waiter fallback), the companion switches to `turn`; a waiter that stops running while hidden does too.
 9. **"While our request uses the key"** (polkit mid-request rule) = while one of its helpers holds the flock: the user cannot see a root helper's open fds, only its `/proc/locks` line. For ssh it is the whole watch, from the turn to the release, as the spec says.
 10. **Wrong PIN:** "after a PIN answer" = the ssh asked something after its first `ssh-sk-helper` (the PIN between helper #1 and #2); the check needs the gate's `pin_retries` and `pin_plug` and the same plug-in; the notification is normal urgency, and the replug reminder is added when C1's replug memory says three wrong PINs in a row since the plug-in.
-11. **`pkexec-queued` waits notify too** (it may run with no terminal, from an agent): the same critical notification after 1.5 s; a click cancels the wait (exit 130, `pkexec` never runs).
+11. **`pkexec-queued` waits notify too** (it may run with no terminal, from an agent): the same critical notification after 1.5 s; a click cancels the wait (exit 130, `pkexec` never runs; documented in the repo, and Task 19 proposes the one line for the user's `~/.claude/CLAUDE.md`).
 12. Limit text when the blocker is a queued request: `"<Authorization|SSH login> cancelled: <its action> kept its turn for 60 s"`; with an outside program it is the spec's `"… cancelled: Brave had your security key for 60 s"`.
 13. A polkit request that continues no `pkexec-queued` entry has an empty requester (its label says what it is); links match by the program's base name (`pkexec true` ↔ `Authorize running '/usr/bin/true'`).
 14. `auth-turn list --json` keeps `entries` (now by place, v1 and v2), adds `externals`, and `polkit_busy` now means "an unlisted polkit helper".
 15. The polkit card gets its own generated `InstallPaths.js` (the companion command and the queue line); the repo copy is empty, so a card loaded from the repo behaves as today.
 16. The watchdog writes its terminal line by opening `/proc/<ssh>/fd/2` for that one write (it never holds the terminal or a pipe open).
-17. **pamtester trial:** `pamtester` is in the AUR; the user installs it (or the trial is skipped). It runs as root in a transient unit `auth-turn-trial@1-0-0-<uid>.service` against a throwaway PAM service `/etc/pam.d/auth-turn-trial` (polkit-1 plus our line); the waiter accepts that unit name only for that allowlisted service, so the trial exercises the same uid-from-cgroup path as polkit.
+17. **pamtester trial:** `pamtester` is in the AUR; the user installs it (or the trial is skipped). It runs as root in a transient unit `auth-turn-trial@1-0-0-<uid>.service` with the real helper unit's sandbox (from `systemctl cat`, plus the pty and `RuntimeMaxSec=90`), against a throwaway PAM service `/etc/pam.d/auth-turn-trial` (polkit-1 plus our line); the waiter accepts that unit name only for that allowlisted service, so the trial exercises the same uid-from-cgroup path and sandbox as polkit. The user runs it in their own terminal.
+18. **Notifications** (ruling 6): no `-r` ids; dismiss by token, retried until confirmed, with markers swept by the next waiter; `--app-name omarchy-action`; `OMARCHY_PATH` set.
+19. **Install guards** (rulings 7, 10): every install (user side too) refuses while an `auth-turn` gate, watchdog or wait runs; `--system` also needs the running Quickshell to be the patched build and the helper sandbox the waiter relies on.
 
 ## Review Focus
 
@@ -64,6 +70,32 @@ The five input classes or conditions the spec implies but does not spell out, mo
 3. **Hostile text in a polkit message** (newlines, bidi controls, markup) — cleaned before it is stored, escaped before it is notified. Task 4: `test_hostile_polkit_text_is_cleaned`; Task 7: `test_send_passes_critical_replace_and_click`.
 4. **A D-Bus client giving up while its request waits hidden** (`systemctl` after 25 s) — an end, not a limit: the toast goes, nothing is logged or notified. Task 10: `test_a_client_giving_up_while_waiting_ends_silently`.
 5. **The wall clock jumping while a request waits** (set back, or forward past the deadline) — no crash, no early cancel when set back, the limit when forward. Task 10: `test_a_clock_jump_never_breaks_the_wait`.
+
+## Changes in v2 (answers to the plan reviews and the controller's rulings)
+
+| Finding (review) / ruling | Change | Where |
+|---|---|---|
+| Ruling 1; fidelity F-1 | Two tested ways back without polkit: `install.py rollback`; the emergency `sudo … system_apply.py uninstall` from a root-owned copy; rehearsed right after `install --system` | Tasks 15, 18 (Step 3) |
+| Ruling 2; fidelity F-3 | No hidden period before the claim: shown (`turn`) until the helper is claimed and its waiter runs; show-then-hide noted, estimated in Task 3, recorded in Task 18 | Tasks 9, 10, 11, 3, 18 |
+| Ruling 3; code F1, F2 | One-head `ready()`; polkit never behind pkexec; option-aware `program_of`; sequence tests (waiting pkexec → ssh → D-Bus polkit, `--user`, translated/custom messages) and a randomized progress test | Task 4 |
+| Ruling 4; code F3, F4, F5; system m1, m9 | stdin remainder kept and read before each tick; error/SIGTERM leave no tombstone (waiter fallback); `checking` written at the first PIN, while the ssh runs; check also when the ssh moves on | Tasks 10, 11, 13 |
+| Ruling 5; code F8, F9; fidelity F-2, F-9; system m7 | One `current_key` (start, counter) for companion and waiter; claim floor at the agent's last tombstone; first claim newest only; no claim after cancel/EOF, in the turn only after `restart` | Tasks 5, 9, 10, 11 |
+| Ruling 6; code F6; system m2, m3, m4 | `omarchy-action`, no `-r`, confirmed dismiss with retries, markers and `sweep`, `OMARCHY_PATH` | Tasks 7, 10, 12, 14 |
+| Ruling 7; system M2; fidelity F-14 | Running agent must be the patched build (install date, exe not deleted) | Tasks 8, 10, 15 |
+| Ruling 8; code F10; system M1, m5; fidelity F-5, F-7 | Trial unit gets the helper's sandbox, the pty, a run limit; user's terminal; cleanup step; `--system`/`--check`/`may_hide` verify the sandbox (pam-u2f drop-in) | Tasks 8, 15, 17 |
+| Ruling 9; fidelity F-6, F-8, F-17 | Task 3 read-only with one Brave step; `pgrep` before each step; no `fwupdmgr`; Task 18 has no browser on the key while we wait for a touch; mid-request live via `fido2-token -I` in an ssh gap from a timer; node from sysfs; timeouts | Tasks 3, 18 |
+| Ruling 10; fidelity F-11, F-12, F-15; code F11 | fsync'd PAM writes, backups in `/var/lib`, atomic restore; C1-process check on every install; exit 130 documented, CLAUDE.md line proposed; no push without asking | Tasks 15, 19 |
+| Code F7 | inotify re-watched after a replug at the same name | Task 2 |
+| Code F11 (rest) | no working-tree fallback for uninstall; missing PAM file guarded; `--check` dirs and stray files; re-setup message; real fingerprint fixture | Tasks 8, 15 |
+| Code: trivial test; test reading `/etc` | removed; the entry-point test uses the trial service name | Tasks 4, 5 |
+| Fidelity F-4 | `pamSpoke` (JS-tested) and static wiring tests for every PAM signal handler; live check with a paused companion | Tasks 11, 18 (Step 4) |
+| Fidelity F-16, F-18 | alarm bounds tested (relative timer); unreadable scan = free; `sudo` never touched; waiter alarm | Tasks 5, 6, 15 |
+| Fidelity F-19 | optional: install C1's head alone first | Task 17 (Step 6) |
+| System m6 | a talking module (`pam_fprintd`) first: never hide, `--check` warns | Tasks 8, 15 |
+| System m8 | polite waiter across a libfido2 1.17 close/reopen never cancels (test) | Task 10 |
+| System m10, code F12 (connect behind ProxyCommand) | documented limits | Task 19 |
+
+**Spec text to amend** (for the spec owner; the plan already follows these): a SIGKILLed or SIGTERMed companion leaves no tombstone and its waiter falls back; the unit name is `<n>-<socket cookie>-<peer pid>_<pidfd id>-<uid>`; a tombstoned helper that still holds the flock blocks as "a cancelled authorization"; libfido2 1.17 closes and reopens after winning the lock; Do Not Disturb follows the app name `omarchy-action`, not the urgency; the card shows until the helper is claimed and its waiter runs (it may show, then hide); `pkexec-queued` exit 130; an `ssh-agent`-held security key would make our own login's helper look external (not used on this machine).
 
 ## File Structure
 
@@ -76,12 +108,12 @@ The five input classes or conditions the spec implies but does not spell out, mo
 | `lib/keywatch.py` | inotify (ctypes) on FIDO nodes: wake a scan at once | 2 |
 | `lib/keys.py` | + `watch_paths()` | 2 |
 | `tools/key_survey.py` | Read-only survey of key openers and scan cost (Task 3) | 2 |
-| `lib/turns.py` | v1 + v2 entries, tombstones, links, owners/checking, `ready()`, `wait_turn()` with a verdict, cancel requests, helper claiming | 4, 9 |
+| `lib/turns.py` | v1 + v2 entries, tombstones, links, owners/checking, the one-head `ready()`, `wait_turn()` with a verdict, cancel requests, helper claiming | 4, 9 |
 | `lib/pam_waiter.py`, `bin/auth-turn-pam` | The root PAM waiter (installed root-owned) | 5 |
 | `lib/keyuse.py` | Key users (`lock`/`open`/`waiting`), ownership by process tree, externals, unlisted helpers, debounce, helper processes | 6, 9 |
 | `lib/busy.py` | `counts()` public; C1's `for_ssh`/`for_pkexec` go | 6, 14 |
 | `lib/events.py` | + `record()`, `send()` (id, critical, replace, click), `dismiss()` (by token) | 7 |
-| `lib/notices.py` | Wording (waiting, limit, taken, wrong PIN, terminal lines) and `WaitingNotice` | 7 |
+| `lib/notices.py` | Wording (waiting, limit, taken, wrong PIN, terminal lines), `WaitingNotice`, `sweep` | 7 |
 | `lib/pam_edit.py` | `/etc/pam.d/polkit-1` as text: preconditions, insert, remove, post-conditions | 8 |
 | `lib/system_checks.py` | Patched Quickshell, helper socket/setuid, `may_hide()` | 8 |
 | `lib/polkit_session.py` | The companion (`auth-turn polkit-session`) | 10 |
@@ -90,10 +122,11 @@ The five input classes or conditions the spec implies but does not spell out, mo
 | `lib/watchdog.py` | Owners, mid-request cancel, connect pauses the grace, wrong-PIN check inside the turn | 13 |
 | `lib/auth_turn_cli.py` | `cancel`, `polkit-session`, `wait` (ready rule, notification, 130), `list` (places, externals) | 4, 7, 10, 14 |
 | `bin/pkexec-queued` | 130 = cancelled from the notification | 14 |
-| `lib/system_apply.py` | The root half of `install --system` (files, PAM edit, trial service) | 15 |
+| `lib/system_apply.py` | The root half of `install --system` (files, fsync'd PAM edit, trial service); also installed root-owned as the way out | 15 |
 | `install.py` | `install --system [--dry-run|--check|--trial]`, `uninstall --system [--trial]`, polkit `InstallPaths.js` | 11, 15 |
 | `tools/contact_sheet.py` | + polkit queue card, C2 notification and terminal text tiles | 16 |
-| `tools/pam_trial.py` | The pamtester trial's user half (Task 17) | 17 |
+| `tools/pam_trial.py` | The pamtester trial: the sandboxed command, cleanup, the companion stand-in, `force-turn` | 17 |
+| `tests/test_polkit_card_wiring.py` | Static checks of the card's safety wiring | 11 |
 | `tests/…` | One test file per new module; existing files extended | each |
 
 ---
@@ -653,6 +686,10 @@ locked, the polkit helpers' unit names, and the cost of one scan. The `fake` fix
 points `fido_locks.LOCKS_PATH` at an (empty) fake `/proc/locks`, so key scans in tests read the
 fake tree only.
 
+v2: `ensure()` also compares each node's (device, inode): unplugging removes the node and its watch,
+and a replug usually brings back the same name with a new inode, which is then watched again
+(plan review F7).
+
 **Files:**
 - Modify: `lib/keys.py`
 - Create: `lib/keywatch.py`
@@ -665,10 +702,10 @@ fake tree only.
 **Interfaces:**
 - Consumes: `fido_locks.fido_nodes/parse_locks/openers`, `procs.scan/cgroup`, `settings.test_flag`.
 - Produces:
-  - `keywatch.KeyWatch(paths: Iterable[str] = ())` with `.ensure(paths)`, `.wait(timeout: float) -> bool` (True at once on an open or close), `.close()`, attributes `.fd: int` (-1 without inotify), `.paths: tuple[str, ...]`, `.watched: int`; a context manager.
+  - `keywatch.KeyWatch(paths: Iterable[str] = ())` with `.ensure(paths)`, `.wait(timeout: float) -> bool` (True at once on an open or close), `.close()`, attributes `.fd: int` (-1 without inotify), `.paths: tuple[str, ...]`, `.nodes: tuple[tuple[int, int], ...]`, `.watched: int`; a context manager.
   - `keys.watch_paths() -> list[str]` (the FIDO nodes to watch; `[]` while the test flag is set and `fido_locks.DEV_DIR` is the real `/dev`).
   - `tools/key_survey.py`: `look() -> Look`, `Tally`, `survey(minutes)`, `probe(runs)`, CLI `[--minutes N] | --probe [--runs N]`.
-  - `tests/conftest.py` `fake` fixture: `fido_locks.LOCKS_PATH = <fake>/proc/locks` (created empty).
+  - `tests/conftest.py`: the `fake` fixture points `fido_locks.LOCKS_PATH` at `<fake>/proc/locks` (created empty); `HELPER_UNIT_CAT` (the helper unit and pam-u2f's drop-in as `systemctl cat` prints them) and `systemctl_stub(tmp_path, monkeypatch, *, active=True, protect_home="read-only") -> Path` (answers `is-active`, `show`, `cat`), used from Task 8 on.
 
 - [ ] **Step 1: Write the failing tests**
 
@@ -676,10 +713,10 @@ Modify `tests/conftest.py` (a unified diff against the previous task's tree; `gi
 
 ```diff
 diff --git a/tests/conftest.py b/tests/conftest.py
-index e738031..81a87b8 100644
+index e738031..482eb86 100644
 --- a/tests/conftest.py
 +++ b/tests/conftest.py
-@@ -132,5 +132,7 @@ def fake(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> FakeSystem:
+@@ -132,5 +132,62 @@ def fake(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> FakeSystem:
      monkeypatch.setattr(fido_locks, "SYSFS_HIDRAW", str(system.sys_hidraw))
      monkeypatch.setattr(fido_locks, "DEV_DIR", str(system.dev))
      monkeypatch.setattr(fido_locks, "PROC", str(system.proc))
@@ -687,6 +724,61 @@ index e738031..81a87b8 100644
 +    (system.proc / "locks").write_text("")
      monkeypatch.setattr(procs, "PROC", str(system.proc))
      return system
++
++
++HELPER_UNIT_CAT = """# /usr/lib/systemd/system/polkit-agent-helper@.service
++[Unit]
++Description=Authorization Manager Agent Helper
++
++[Service]
++Type=oneshot
++DeviceAllow=/dev/null rw
++DevicePolicy=strict
++ExecStart=/usr/lib/polkit-1/polkit-agent-helper-1 --socket-activated
++SuccessExitStatus=2
++StandardInput=socket
++StandardOutput=socket
++StandardError=journal
++LimitMEMLOCK=0
++MemoryDenyWriteExecute=yes
++NoNewPrivileges=yes
++PrivateDevices=yes
++PrivateNetwork=yes
++PrivateTmp=yes
++ProtectControlGroups=yes
++ProtectHome=yes
++ProtectSystem=strict
++RestrictAddressFamilies=AF_UNIX
++SystemCallFilter=@system-service
++UMask=0077
++
++# /usr/lib/systemd/system/polkit-agent-helper@.service.d/pam-u2f.conf
++# Relax polkit-agent sandbox permissions for accessing hardware keys
++[Service]
++ProtectHome=read-only
++PrivateDevices=no
++DeviceAllow=/dev/urandom r
++DeviceAllow=char-hidraw rw
++"""
++
++
++def systemctl_stub(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, active: bool = True,
++                   protect_home: str = "read-only") -> Path:
++    """A systemctl for tests: is-active for the helper socket, show for the helper's sandbox,
++    cat for its unit and drop-ins. Never the real one."""
++    cat = tmp_path / "systemctl-cat.txt"
++    cat.write_text(HELPER_UNIT_CAT)
++    script = tmp_path / "systemctl"
++    script.write_text(
++        "#!/bin/sh\n"
++        'case "$1" in\n'
++        f'  is-active) echo {"active" if active else "inactive"} ;;\n'
++        f'  show) printf "ProtectControlGroups=yes\\nProtectHome={protect_home}\\nProtectProc=default\\n" ;;\n'
++        f'  cat) cat {cat} ;;\n'
++        "esac\n")
++    script.chmod(0o755)
++    monkeypatch.setenv("OMARCHY_AUTH_PROMPTS_SYSTEMCTL", str(script))
++    return script
 ```
 
 Create `tests/test_key_survey.py`:
@@ -821,6 +913,21 @@ def test_ensure_follows_the_node_set(tmp_path: Path) -> None:
     assert watch.watched == 2
     watch.close()
     assert watch.fd == -1
+
+
+def test_a_replug_at_the_same_name_is_watched_again(tmp_path: Path) -> None:
+    """Plan review F7: unplugging removes the node (and its watch); the replug brings the same name."""
+    node = tmp_path / "hidraw2"
+    node.touch()
+    watch = keywatch.KeyWatch([str(node)])
+    node.unlink()
+    node.touch()                                                 # a new inode, same name
+    watch.ensure([str(node)])
+    assert watch.watched == 1
+    with node.open("rb"):
+        pass
+    assert watch.wait(1.0)
+    watch.close()
 ```
 
 - [ ] **Step 2: Run them to see them fail**
@@ -876,6 +983,7 @@ import ctypes
 import os
 import select
 import time
+from pathlib import Path
 from typing import TYPE_CHECKING, Self
 
 if TYPE_CHECKING:
@@ -892,16 +1000,32 @@ class KeyWatch:
     def __init__(self, paths: Iterable[str] = ()) -> None:
         self.fd: int = -1
         self.paths: tuple[str, ...] = ()
+        self.nodes: tuple[tuple[int, int], ...] = ()
         self.watched: int = 0
         self.ensure(paths)
 
+    @staticmethod
+    def _identity(paths: tuple[str, ...]) -> tuple[tuple[int, int], ...]:
+        found: list[tuple[int, int]] = []
+        for path in paths:
+            try:
+                st = Path(path).stat()
+            except OSError:
+                found.append((0, 0))
+                continue
+            found.append((st.st_dev, st.st_ino))
+        return tuple(found)
+
     def ensure(self, paths: Iterable[str]) -> None:
-        """Watch exactly these nodes (a key plugged in or out changes the set)."""
+        """Watch exactly these nodes. A key plugged in or out changes the set; a replug at the same
+        name is a new inode (the old watch died with the old node), so it is watched again."""
         wanted = tuple(sorted(paths))
-        if wanted == self.paths and self.fd >= 0:
+        nodes = self._identity(wanted)
+        if wanted == self.paths and nodes == self.nodes and self.fd >= 0:
             return
         self.close()
         self.paths = wanted
+        self.nodes = nodes
         if not wanted:
             return
         try:
@@ -1106,7 +1230,7 @@ make gate
 make test
 ```
 
-Expected: `make gate` clean; `make test`: `268 passed`, `153 model tests pass`, `77 askpass model tests pass`, `all passed`.
+Expected: `make gate` clean; `make test`: `269 passed`, `153 model tests pass`, `77 askpass model tests pass`, `all passed`.
 
 - [ ] **Step 5: Commit**
 
@@ -1119,84 +1243,88 @@ Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>"
 
 ---
 
-### Task 3: measure the openers and the scan cost — LIVE, with the user present (read-only, no key use)
+### Task 3: measure the openers and the scan cost — LIVE, with the user present (read-only survey; one step asks the user to open a WebAuthn page in Brave while nothing of ours is waiting)
 
 **Files:**
 - Modify: `machines/omarchy-main.md` (a "C2 measurements" section)
-- Possibly modify (only if Step 6 says so): `lib/settings.py` and `tests/test_settings.py`; the same decision is then applied in Task 5 (`lib/pam_waiter.py`) and Task 11 (`polkit-dialog/PolkitModel.js`), whose files do not exist in that form yet.
+- Possibly modify (only if Step 6 says so): `lib/settings.py` and `tests/test_settings.py`; the same decision is then applied in Task 5 (`lib/pam_waiter.py`), whose file does not exist in that form yet.
 
 **Interfaces:**
 - Consumes: `tools/key_survey.py` (Task 2).
-- Produces: the measured answers to the spec's "To measure while planning" 1–3, and a decision on `claim_wait` / `COMPANION_START_MS` that Tasks 5, 10 and 11 apply.
+- Produces: the measured answers to the spec's "To measure while planning" 1–3, an estimate of the show-then-hide flash (controller ruling 2), and a decision on `claim_wait` that Tasks 5 and 10 apply.
 
-Everything here is read-only: the survey reads `/proc`, `/proc/locks` and sysfs and puts an inotify watch on the FIDO node; it opens no device. The user does the browser steps; nothing touches the key (no touch, no PIN). Run it from the worktree, with the user present. Before starting, `pgrep -x pkexec` must print nothing; tell the user that no polkit or ssh prompt will appear in this task.
+Everything here is read-only for the executor: the survey reads `/proc`, `/proc/locks` and sysfs and puts an inotify watch on the FIDO node; it opens no device, and nothing here touches PAM or polkit. Only Step 4 has the user make a browser talk to the key (no touch, no PIN), at a moment when nothing of ours waits. **Before each step**, run `pgrep -x pkexec; pgrep -f polkit-agent-helper-1` (both must print nothing) and tell the user that no polkit or ssh prompt will appear. `fwupdmgr` is never run (fwupd is only observed if it opens the key by itself).
 
 - [ ] **Step 1: The scan's cost, idle and under load**
 
 ```bash
 mkdir -p /tmp/claude-1000/c2-measure
-pgrep -x pkexec; echo "pkexec running: $?"          # 1 = none: go on
+pgrep -x pkexec; pgrep -f polkit-agent-helper-1        # both empty: go on
 tools/key_survey.py --probe --runs 50 | tee /tmp/claude-1000/c2-measure/probe-idle.json
-( make -j test >/dev/null 2>&1 & ) ; sleep 2           # load: the whole test suite on every core
+```
+
+Then start the load with the Bash tool's `run_in_background` (`make test`: pytest already uses every core), and while it runs (check with the tool's status, never a foreground `sleep`):
+
+```bash
 tools/key_survey.py --probe --runs 50 | tee /tmp/claude-1000/c2-measure/probe-load.json
 time /usr/bin/python3 -I tools/key_survey.py --probe --runs 1
 ```
 
-Expected: one JSON line each, `{"runs": 50, "min_ms": …, "median_ms": …, "max_ms": …}`, and the `time` of one cold start plus one scan. A companion claims its helper on its first poll, so (Quickshell spawning the companion) + (Python start) + (one scan) is the helper's start-to-claim time (spec measurement 3). Record the numbers.
+Expected: one JSON line each, `{"runs": 50, "min_ms": …, "median_ms": …, "max_ms": …}`, and the `time` of one cold start plus one scan. A companion claims its helper on its first tick, so (Quickshell spawning the companion) + (Python start) + (one scan) is the helper's start-to-claim time (spec measurement 3), and also how long a card that must wait shows before it hides (the card shows at once; ruling 2). Record the numbers.
 
 - [ ] **Step 2: The inotify watch works on this machine's key**
 
-Say: "the survey starts; it opens nothing". Then:
+`pgrep -x pkexec; pgrep -f polkit-agent-helper-1` empty, then:
 
 ```bash
 timeout 5 tools/key_survey.py --minutes 0.05 | head -2
 ```
 
-Expected: a first line `{"watching": ["/dev/hidraw2"], "watched": 1}` (the FIDO node of the plugged-in key) and one look. `watched: 0` means the user has no read access on the node (no ACL): record it; the periodic 0.25 s scan then works alone (no code change).
+Expected: a first line `{"watching": ["/dev/hidrawN"], "watched": 1}` (the FIDO node of the plugged-in key, whatever its number) and one look. `watched: 0` means the user has no read access on the node (no ACL): record it; the periodic 0.25 s scan then works alone (no code change).
 
-- [ ] **Step 3: The day-to-day survey (spec measurement 2), with the user**
+- [ ] **Step 3: Start the survey**
 
-Start it in a terminal the user can see, for about 20 minutes:
+Ask the user to keep other agent sessions from running `pkexec`, `sudo` or `ssh` to the old tower for the next 20 minutes. Start the survey with the Bash tool's `run_in_background` (20 minutes):
 
 ```bash
-tools/key_survey.py --minutes 20 | tee /tmp/claude-1000/c2-measure/survey.jsonl
+tools/key_survey.py --minutes 20 > /tmp/claude-1000/c2-measure/survey.jsonl
 ```
 
-While it runs, ask the user to do, one at a time, telling you when each starts and ends (note the times):
-1. A **WebAuthn prompt in Brave** without touching: open a site's "sign in with a security key" (for example https://webauthn.io, "Authenticate"), leave the browser's security-key window up for ~10 s, then cancel it. Expected: a `brave` opener (`"locked": false`) appears with `"woke": true` and goes away at the cancel.
-2. **Conditional WebAuthn (passkey autofill), spec measurement 1:** open a page with passkey autofill (a login page with `autocomplete="webauthn"`, e.g. https://passkeys.io) in Chrome or Brave, click into the user name field, and leave the tab open for 2 minutes without signing in. Then the same in Firefox. Expected (to confirm): no opener while only the tab is open.
-3. Bitwarden desktop open and unlocked (master password, no key); Steam running if installed; `fwupdmgr get-devices` once (it asks the fwupd daemon, root, which may probe devices).
-4. Nothing for a few minutes (the background).
+During the first minutes nothing is asked of the user (the background: Bitwarden, Steam or anything else they normally run, observed only).
 
-Stop with Ctrl-C if it has not ended; the last line is `{"summary": {...}, "unattributed_opens": N}`.
+- [ ] **Step 4: The one browser step (spec measurement 1), with the user**
 
-- [ ] **Step 4: Read the results**
+`pgrep -x pkexec; pgrep -f polkit-agent-helper-1` must be empty (nothing of ours waits). Then ask the user, one at a time, telling you when each starts and ends:
+1. In Brave, open a site's "sign in with a security key" (for example https://webauthn.io, "Authenticate"), leave the browser's security-key window up for ~10 s **without touching the key**, then cancel it. Expected: a `brave` opener (`"locked": false`) appears with `"woke": true` and goes away at the cancel.
+2. In Brave, open a page with passkey autofill (a login page with `autocomplete="webauthn"`, e.g. https://passkeys.io), click into the user-name field, and leave the tab open for 2 minutes without signing in. Expected (to confirm): no opener while only the tab is open.
+
+- [ ] **Step 5: Read and record the results**
+
+When the background survey has ended (the tool reports it):
 
 ```bash
 grep -c '"woke": true' /tmp/claude-1000/c2-measure/survey.jsonl
 tail -1 /tmp/claude-1000/c2-measure/survey.jsonl
 ```
 
-For each program in `summary`: how often it was seen and its longest stretch. `unattributed_opens` counts inotify wake-ups with no readable user (root's or another uid's openers, e.g. fwupd): those are what the root waiter's safety check (Task 5) exists for.
-
-- [ ] **Step 5: Record them**
-
-Add to `machines/omarchy-main.md` a section:
+For each program in `summary`: how often it was seen and its longest stretch. `unattributed_opens` counts inotify wake-ups with no readable user (root's or another uid's openers): those are what the root waiter's safety check (Task 5) exists for. Add to `machines/omarchy-main.md` a section:
 
 ```markdown
 ## C2 measurements (2026-10-06, read-only)
 
-- Scan cost (`tools/key_survey.py --probe`, 50 runs): idle median <x> ms (max <y>), under `make -j test` median <x> ms (max <y>); one cold start + scan <t> s. Helper start-to-claim ≈ <sum> against the 2 s claim wait.
+- Scan cost (`tools/key_survey.py --probe`, 50 runs): idle median <x> ms (max <y>), under `make test` median <x> ms (max <y>); one cold start + scan <t> s. Helper start-to-claim, and the show-then-hide flash of a card that must wait, ≈ <sum>.
 - inotify on the FIDO node: watched <1|0>.
 - Brave's WebAuthn window: opener `brave`, unlocked, for exactly the window's lifetime (<n> s).
-- Passkey autofill: Chrome/Brave <held the key open | did not>, Firefox <held | did not>.
-- Bitwarden, Steam, fwupdmgr: <what was seen>; unattributed opens: <N> in <M> min.
+- Passkey autofill in Brave: <held the key open | did not>.
+- Background (observed only): <programs seen>; unattributed opens: <N> in <M> min.
 ```
+
+The file is pushed later only if the user agrees (Task 19); it names programs the user runs.
 
 - [ ] **Step 6: Decide (apply in the later tasks, record here)**
 
-- **A browser holds the key open while only a page is open** (passkey autofill) for more than ~10 s: stop and report to the controller before Task 4. Such a browser would hold back every login and polkit request (its open is `open`, which blocks); the spec has to decide (for example a browser-only grace), this plan does not.
-- **Start-to-claim under load** (Step 1: the cold start plus scan time under load) above 1.0 s: raise the claim wait to 3.0 s everywhere it is pinned — `TIMINGS["claim_wait"]` in `lib/settings.py` and its assertion in `tests/test_settings.py::test_new_tools_and_timings_have_defaults` (Task 1), `Config.claim_wait` in `lib/pam_waiter.py` (Task 5), and `COMPANION_START_MS` to 3500 in `polkit-dialog/PolkitModel.js` (Task 11, its `test-model.js` uses the constant). Below 1.0 s: keep 2.0 s / 2500 ms.
+- **A browser holds the key open while only a page is open** (passkey autofill) for more than ~10 s: stop and report to the controller before Task 4. Such a browser would hold back every login and polkit request (its open is `open`, which blocks); the spec has to decide, this plan does not.
+- **Start-to-claim under load** (Step 1's cold start plus scan time under load) above 1.0 s: raise the claim wait to 3.0 s everywhere it is pinned — `TIMINGS["claim_wait"]` in `lib/settings.py` and its assertion in `tests/test_settings.py::test_new_tools_and_timings_have_defaults` (now), and `Config.claim_wait` in `lib/pam_waiter.py` (Task 5). Below 1.0 s: keep 2.0 s. Either way, record the expected flash; if it is above about 0.5 s, tell the controller (the ruling keeps show-then-hide only for a claim that really arrives after the first show).
 - **Unattributed opens** more than about one an hour: note it (each delays a turn by at most the 2 s safety check); no change.
 - `watched: 0`: note it; no change.
 
@@ -1209,7 +1337,7 @@ git commit -q -m "C2 measurements: key openers on a normal day, scan cost, inoti
 Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>"
 ```
 
-If Step 6 changed a constant, the change is made and committed in the task that creates that file (Task 1's `settings.py` is already committed: change it here with its test and commit both with this step).
+If Step 6 changed `claim_wait`, add `lib/settings.py` and `tests/test_settings.py` to this commit.
 
 ---
 
@@ -1223,13 +1351,22 @@ never blocks anyone and stays until its helpers are dead (at most `tombstone_max
 whose ssh has ended stays alive while `checking` and an owner lives (the wrong-PIN check inside
 the turn, Task 13).
 
-`ready()` is the one rule (review B1): a polkit entry takes its link's place; it never waits for a
-`pkexec` entry; a `pkexec` entry never takes its turn while a polkit entry lives; any live entry
-holding its turn (`active`, `locked`, `turn`) blocks the others whatever its place; otherwise the
-first in place goes when no outside program holds or opens the key (`busy`) and, for ssh and
-pkexec, no unlisted polkit helper runs (`helpers`). `wait_turn()` takes that rule as a `verdict`
-callback and reports every poll to `on_wait(verdict, waited)`; it returns `"cancelled"` when
-`auth-turn cancel` marked the entry.
+`ready()` is the one rule, built so that it **cannot cycle** (controller ruling 3; plan review F1,
+F2): there is only ever one head. An entry that holds its turn (`active`, `locked`, `turn`) blocks
+everyone else — except a locked `pkexec` entry while a polkit request is live (its key use happens
+only through that request's flow, or one queued behind it). Otherwise the head is the first
+*eligible* entry in place order (a linked polkit request takes its pkexec entry's place, then the
+ticket); a `pkexec` entry is not eligible while a polkit request is live. Everyone else waits for
+the head; the head goes when no outside program holds or opens the key and, for ssh and pkexec, no
+unlisted polkit helper runs. Since every wait points at the single head (or at a holder, who waits
+for nothing in the queue), no request can wait, directly or through others, for one that waits for
+it, and a polkit request never waits behind a pkexec-queued entry, linked or not. Links still order
+(review B1(a)) and carry the requester, but nothing depends on them matching:
+`pkexec --user root …`, translated or custom messages simply do not link. A randomized test checks
+progress, mutual exclusion and acyclicity over 3000 random queues.
+
+`wait_turn()` takes that rule as a `verdict` callback and reports every poll to
+`on_wait(verdict, waited)`; it returns `"cancelled"` when `auth-turn cancel` marked the entry.
 
 This task also adapts the two C1 callers of `wait_turn` (the gate and `auth-turn wait`) to the new
 signature, keeping C1's busy checks for now (`busy.for_ssh`/`busy.for_pkexec` passed as
@@ -1246,7 +1383,7 @@ signature, keeping C1's busy checks for now (`busy.for_ssh`/`busy.for_pkexec` pa
 - Consumes: C1 `turns` (lock, counter, safe reads), `procs.alive/stat`, `settings.seconds("tombstone_max")`, `textutil.clean`.
 - Produces (all in `turns`):
   - Types: `Kind`, `State`, `PolkitState = Literal["waiting", "turn", "done"]`, `Outcome = Literal["turn", "timeout", "gone", "cancelled"]`; `Entry` (v1, NotRequired `pin_retries`, `pin_plug: str`, `owners: list[list[int]]`, `checking: bool`, `token: str`, `cancel_requested: bool`); `PolkitEntry` (`v`=2, `seq`, `kind`="polkit", `state`, `label`, `requester`, `pid`, `pid_start`, `agent: list[int]`, `links: int | None`, `helpers: list[list[int]]` as `[pid, start, counter]`, `since: float`, `deadline: float`, `cancelled: bool`, `token: str`, NotRequired `ended: float`, `cancel_requested: bool`); `AnyEntry = Entry | PolkitEntry`; `KeyBusy(name: str, long_name: str, browser: bool = False)`; `Verdict(ready: bool, place: int, ahead: AnyEntry | None = None, busy: KeyBusy | None = None)`.
-  - Functions: `read_entry(path) -> AnyEntry | None`, `is_tombstone(e: PolkitEntry) -> bool`, `has_turn(e) -> bool`, `place_key(e) -> tuple[int, int]`, `program_of(label: str) -> str | None`, `ready(me, live, busy=(), helpers=()) -> Verdict`, `wait_turn(tl, seq, *, timeout, verdict=ready, poll=None, clock=time.monotonic, sleep=time.sleep, on_wait: Callable[[Verdict, float], None] | None = None) -> Outcome`.
+  - Functions: `read_entry(path) -> AnyEntry | None`, `is_tombstone(e: PolkitEntry) -> bool`, `has_turn(e) -> bool`, `place_key(e) -> tuple[int, int]`, `program_of(label: str) -> str | None` (skips pkexec's own options), `holds(e, polkit_live: bool) -> bool`, `eligible(e, polkit_live: bool) -> bool`, `ready(me, live, busy=(), helpers=()) -> Verdict`, `wait_turn(tl, seq, *, timeout, verdict=ready, poll=None, clock=time.monotonic, sleep=time.sleep, on_wait: Callable[[Verdict, float], None] | None = None) -> Outcome`.
   - `TurnList`: `register(kind, pid, label, requester) -> Entry`; `register_polkit(pid, label, requester, *, agent: tuple[int, int], token: str, limit: float, now: float | None = None) -> PolkitEntry`; `update(seq, *, state=None, pin_retries=None, pin_plug=None, checking=None, token=None, add_owner: tuple[int, int] | None = None) -> bool`; `update_polkit(seq, *, state=None, cancelled=None, ended=None) -> PolkitEntry | None`; `request_cancel(seq: int, start: int) -> bool`; `get(seq) -> AnyEntry | None`; `remove(seq)`; `is_alive(e) -> bool`; `live() -> list[AnyEntry]` (prunes); `entries() -> list[AnyEntry]` (all readable, tombstones too); `snapshot() -> list[AnyEntry]`; `find_pid(pid, start)`.
 
 - [ ] **Step 1: Write the failing tests**
@@ -1370,6 +1507,7 @@ from __future__ import annotations
 
 import json
 import os
+import random
 import subprocess
 import time
 from typing import TYPE_CHECKING, cast
@@ -1617,7 +1755,7 @@ def test_pkexec_then_ssh_then_polkit_does_not_deadlock() -> None:
     live = [p, s, u]
     vu = turns.ready(u, live)
     assert (vu.ready, vu.place) == (True, 1)                      # never waits for pkexec
-    assert ahead_label(turns.ready(s, live)) == "pkexec p5"
+    assert ahead_label(turns.ready(s, live)) == "polkit7"         # the head, not the pkexec it continues
     p_done = [s, pk(7, "turn", links=5)]                          # pkexec's command started
     assert ahead_label(turns.ready(s, p_done)) == "polkit7"
     assert turns.ready(s, [s]).ready                              # polkit request over
@@ -1643,10 +1781,86 @@ def test_ssh_between_link_and_polkit_waits_behind_the_polkit() -> None:
     assert (v.ready, v.place, ahead_label(v)) == (False, 2, "polkit7")
 
 
-def test_waiting_externals_are_not_passed_in_and_never_block() -> None:
-    """Callers pass only `lock`/`open` users as busy: polite libfido2 waiters queue on the lock."""
-    a = ssh(1)
-    assert turns.ready(a, [a], busy=[]).ready
+def test_waiting_pkexec_then_ssh_then_dbus_polkit_does_not_deadlock() -> None:
+    """Plan review F1: pkexec-queued P waits (ticket 5), an ssh S (6), a D-Bus request U (7)."""
+    p, s, u = pkexec(5), ssh(6), pk(7)
+    live = [p, s, u]
+    assert turns.ready(s, live).ready                             # P cannot start while U lives
+    assert ahead_label(turns.ready(u, live)) == "ssh6"
+    assert ahead_label(turns.ready(p, live)) == "polkit7"
+    assert turns.ready(u, [p, u]).ready                           # S done
+    assert turns.ready(p, [p]).ready                              # U done
+
+
+@pytest.mark.parametrize("label", ["pkexec --user root true", "pkexec --keep-cwd /usr/bin/true",
+                                   "pkexec --disable-internal-agent true"])
+def test_pkexec_options_do_not_hide_the_program(label: str) -> None:
+    assert turns.program_of(label) == "true"
+
+
+@pytest.mark.parametrize("message", ["Authentifizierung ist erforderlich, um »/usr/bin/true« auszuführen",
+                                     "Custom message from an exec.path annotation", "pkexec --user"])
+def test_an_unlinked_pkexec_request_never_deadlocks(message: str) -> None:
+    """Plan review F2: the flow's message does not name the program (`--user`, a translated or a
+    custom message), so U links nothing. P is locked (its pkexec runs U), an ssh S queued between."""
+    p, s = pkexec(5, "locked"), ssh(6)
+    u: turns.PolkitEntry = {**pk(7), "label": message}
+    live = [p, s, u]
+    assert turns.ready(s, live).ready                             # P does not hold while U lives
+    assert ahead_label(turns.ready(u, live)) == "ssh6"
+    assert turns.ready(u, [p, u]).ready
+
+
+def test_without_a_polkit_request_a_locked_pkexec_holds() -> None:
+    p, s = pkexec(5, "locked"), ssh(6)
+    assert ahead_label(turns.ready(s, [p, s])) == "pkexec p5"
+
+
+def wait_edges(live: list[turns.AnyEntry]) -> dict[int, int]:
+    edges: dict[int, int] = {}
+    for e in live:
+        if turns.has_turn(e):
+            continue
+        v = turns.ready(e, live)
+        if v.ahead is not None:
+            edges[e["seq"]] = v.ahead["seq"]
+    return edges
+
+
+def test_random_interleavings_always_progress() -> None:
+    """Any mix of entries: the wait-for graph has no cycle, at most one waiting entry is ready, none
+    while an entry holds its turn, and with no holder (and a free key) someone is ready."""
+    rng = random.Random(20261006)
+    for _ in range(3000):
+        live: list[turns.AnyEntry] = []
+        pkexec_seqs: list[int] = []
+        for seq in range(1, rng.randint(1, 7) + 1):
+            kind = rng.choice(["ssh", "pkexec", "polkit"])
+            if kind == "ssh":
+                live.append(ssh(seq, rng.choice(["waiting", "waiting", "active"])))
+            elif kind == "pkexec":
+                live.append(pkexec(seq, rng.choice(["waiting", "locked"])))
+                pkexec_seqs.append(seq)
+            else:
+                link = rng.choice([None, *pkexec_seqs]) if pkexec_seqs else None
+                live.append(pk(seq, rng.choice(["waiting", "waiting", "turn"]), links=link))
+        polkit_live = any(e["kind"] == "polkit" for e in live)
+        holders = [e for e in live if turns.holds(e, polkit_live)]
+        edges = wait_edges(live)
+        for start in edges:
+            seen = {start}
+            node = edges.get(start)
+            while node is not None:
+                assert node not in seen, f"cycle through {node} in {live}"
+                seen.add(node)
+                node = edges.get(node)
+        waiting = [e for e in live if not turns.has_turn(e)]
+        ready = [e for e in waiting if turns.ready(e, live).ready]
+        assert len(ready) <= 1
+        if holders:
+            assert ready == []
+        elif waiting:
+            assert len(ready) == 1, live
 
 
 def test_many_concurrent_registrations_with_polkit(tmp_path: Path) -> None:
@@ -1844,7 +2058,6 @@ type Outcome = Literal["turn", "timeout", "gone", "cancelled"]
 VERSION = 1
 POLKIT_VERSION = 2
 MAX_ENTRY_BYTES = 4096
-_PKEXEC_LABEL = re.compile(r"^pkexec\s+(\S+)")
 _POLKIT_LABEL = re.compile(r"^Authorize running '([^'\s]+)")
 
 
@@ -2033,11 +2246,35 @@ def place_key(entry: AnyEntry) -> tuple[int, int]:
     return entry["seq"], entry["seq"]
 
 
+# pkexec's own options before the program (polkit 127 pkexec.c): `--user NAME`, `--keep-cwd`,
+# `--disable-internal-agent`, `--version`, `--help`.
+_PKEXEC_VALUE_OPTS = frozenset({"--user", "-u"})
+
+
 def program_of(label: str) -> str | None:
-    """The program a pkexec entry ("pkexec /usr/bin/true a") or a polkit request ("Authorize
-    running '/usr/bin/true a'") runs, as a base name; None for anything else."""
-    m = _PKEXEC_LABEL.match(label) or _POLKIT_LABEL.match(label)
+    """The program a pkexec entry ("pkexec [--user root] /usr/bin/true a") or a polkit request
+    ("Authorize running '/usr/bin/true a'") runs, as a base name; None for anything else."""
+    words = label.split()
+    if words[:1] == ["pkexec"]:
+        i = 1
+        while i < len(words) and words[i].startswith("-"):
+            i += 2 if words[i] in _PKEXEC_VALUE_OPTS else 1
+        return Path(words[i]).name if i < len(words) else None
+    m = _POLKIT_LABEL.match(label)
     return Path(m.group(1)).name if m else None
+
+
+def holds(entry: AnyEntry, polkit_live: bool) -> bool:
+    """The entry holds the key's turn for everyone else. A locked pkexec entry does not while a
+    polkit request is live: its key use happens only through a polkit flow, and that flow is (or,
+    Quickshell running one flow at a time, waits behind) the live polkit request."""
+    return has_turn(entry) and not (entry["kind"] == "pkexec" and polkit_live)
+
+
+def eligible(entry: AnyEntry, polkit_live: bool) -> bool:
+    """The entry may become the head of the queue: it does not hold a turn yet, and it is not a
+    pkexec entry while a polkit request is live (that pkexec's request could never start)."""
+    return not has_turn(entry) and not (entry["kind"] == "pkexec" and polkit_live)
 
 
 def ready(me: AnyEntry, live: Sequence[AnyEntry], busy: Sequence[KeyBusy] = (),
@@ -2046,26 +2283,31 @@ def ready(me: AnyEntry, live: Sequence[AnyEntry], busy: Sequence[KeyBusy] = (),
 
     `live`: the live entries (`me` may be among them). `busy`: key users outside the list that
     hold the lock or have the key open. `helpers`: polkit helpers of this user that no entry lists
-    (they hold back ssh and pkexec only). A polkit request never waits for a pkexec entry (a pkexec
-    reaches the key only through a polkit flow, and Quickshell runs one flow at a time); a pkexec
-    entry never takes its turn while a polkit request is live."""
-    others = [e for e in live if e["seq"] != me["seq"]]
+    (they hold back ssh and pkexec only).
 
-    def blocks(e: AnyEntry) -> bool:
-        return not (me["kind"] == "polkit" and e["kind"] == "pkexec")
-
-    mine = place_key(me)
-    ahead = sorted((e for e in others if place_key(e) < mine and blocks(e)), key=place_key)
-    place = 1 + len(ahead)
-    if me["kind"] == "pkexec":
-        polkit = next((e for e in others if e["kind"] == "polkit"), None)
-        if polkit is not None:
-            return Verdict(ready=False, place=place, ahead=polkit)
-    holder = next((e for e in others if has_turn(e) and blocks(e)), None)
-    if holder is not None:
-        return Verdict(ready=False, place=place, ahead=holder)
-    if ahead:
-        return Verdict(ready=False, place=place, ahead=ahead[0])
+    One head at a time, so no request can wait, directly or through others, for one that waits
+    for it: an entry holding its turn (`holds`) blocks everyone; otherwise the head is the first
+    eligible entry in place order (`place_key`: a linked polkit request takes its pkexec entry's
+    place, then the ticket), and everyone else waits for that head. A pkexec entry is never the
+    head while a polkit request is live, and a locked pkexec never blocks then, so a polkit
+    request never waits behind a pkexec-queued entry, linked or not."""
+    everyone = [*(e for e in live if e["seq"] != me["seq"]), me]
+    polkit_live = any(e["kind"] == "polkit" for e in everyone)
+    holders = [e for e in everyone if e["seq"] != me["seq"] and holds(e, polkit_live)]
+    queue = sorted((e for e in everyone if eligible(e, polkit_live)), key=place_key)
+    if eligible(me, polkit_live):
+        place = 1 + len(holders) + next(i for i, e in enumerate(queue) if e["seq"] == me["seq"])
+    else:
+        place = 1 + len(holders) + len(queue)
+    if holders:
+        return Verdict(ready=False, place=place, ahead=holders[0])
+    if not eligible(me, polkit_live):
+        if has_turn(me):
+            return Verdict(ready=True, place=place)
+        polkit = next(e for e in everyone if e["kind"] == "polkit")
+        return Verdict(ready=False, place=place, ahead=polkit)
+    if queue[0]["seq"] != me["seq"]:
+        return Verdict(ready=False, place=place, ahead=queue[0])
     if busy:
         return Verdict(ready=False, place=place, busy=busy[0])
     if me["kind"] != "polkit" and helpers:
@@ -2328,7 +2570,7 @@ make gate
 make test
 ```
 
-Expected: `make gate` clean; `make test`: `305 passed`, `153 model tests pass`, `77 askpass model tests pass`, `all passed`.
+Expected: `make gate` clean; `make test`: `314 passed`, `153 model tests pass`, `77 askpass model tests pass`, `all passed`.
 
 - [ ] **Step 5: Commit**
 
@@ -2361,6 +2603,12 @@ must still have `pam_u2f` right after our line; `alarm(deadline - now + 15)`; be
 turn, a bounded safety check for lock-free openers only root can see (another uid's). It imports
 only the standard library and `fido_locks`; tests drive it through a `Config` in a child process.
 
+v2: the current helper is the newest by `(start ticks, counter)` — `current_key()`, the same rule
+the companion's claiming uses (plan review F8: a helper-socket restart sets the counter back to 0).
+The alarm's bounds are a tested pure function, `alarm_seconds()` (alarm() counts relative time, so
+a later wall-clock jump does not move it). The entry-point test reads no real stack: it runs with
+the trial service name, whose file does not exist.
+
 **Files:**
 - Create: `bin/auth-turn-pam`
 - Create: `lib/pam_waiter.py`
@@ -2369,7 +2617,7 @@ only the standard library and `fido_locks`; tests drive it through a `Config` in
 
 **Interfaces:**
 - Consumes: `fido_locks` (module-level paths, set from the `Config`).
-- Produces (`pam_waiter`): `WAITER`, `WAITER_LINE`, `SERVICES`, `MAX_ENTRIES = 256`, `MAX_BYTES = 4096`; `Refused`; `Config(proc, run_user, pam_dir, service, sys_hidraw, dev, parent, poll=0.1, claim_wait=2.0, safety_max=2.0, first_alarm=90, max_alarm=600, log=True)` and `Config.real()`; `HelperUnit(nr: int, peer: int, uid: int)`; `Seen`; `parse_helper_unit(cgroup_text: str, prefix: str = "polkit-agent-helper") -> HelperUnit | None`; `pam_fields(line) -> tuple[str, str, str, list[str]] | None`; `is_waiter_line(line) -> bool`; `is_u2f_line(line) -> bool`; `waiter_before_u2f(text) -> bool`; `open_turns(cfg, uid) -> int | None`; `read_entries(turns_fd, uid) -> list[Seen]`; `judge(entries, me, proc) -> tuple[Literal["none","wait","turn","skip","release"], Seen | None]`; `safety_check(cfg, uid, skip)`; `decide(cfg) -> bool`; `main(cfg=None) -> NoReturn`. Entry point `bin/auth-turn-pam`.
+- Produces (`pam_waiter`): `WAITER`, `WAITER_LINE`, `SERVICES`, `MAX_ENTRIES = 256`, `MAX_BYTES = 4096`; `Refused`; `Config(proc, run_user, pam_dir, service, sys_hidraw, dev, parent, poll=0.1, claim_wait=2.0, safety_max=2.0, first_alarm=90, max_alarm=600, log=True)` and `Config.real()`; `HelperUnit(nr: int, peer: int, uid: int)`; `Seen`; `parse_helper_unit(cgroup_text: str, prefix: str = "polkit-agent-helper") -> HelperUnit | None`; `pam_fields(line) -> tuple[str, str, str, list[str]] | None`; `is_waiter_line(line) -> bool`; `is_u2f_line(line) -> bool`; `waiter_before_u2f(text) -> bool`; `open_turns(cfg, uid) -> int | None`; `read_entries(turns_fd, uid) -> list[Seen]`; `current_key(helper: tuple[int, int, int]) -> tuple[int, int]`; `alarm_seconds(cfg, deadline, now) -> int`; `judge(entries, me, proc) -> tuple[Literal["none","wait","turn","skip","release"], Seen | None]`; `safety_check(cfg, uid, skip)`; `decide(cfg) -> bool`; `main(cfg=None) -> NoReturn`. Entry point `bin/auth-turn-pam`.
 
 - [ ] **Step 1: Write the failing tests**
 
@@ -2507,6 +2755,21 @@ def test_orphan_helper_exits_zero(fake: FakeSystem, tmp_path: Path) -> None:
     cfg = setup(fake, tmp_path)
     entry(cfg, state="turn", helpers=[[HELPER, HELPER_START, 41], [7001, 5100, 42]])
     assert run_waiter(cfg) == 0
+
+
+def test_the_current_helper_is_newest_by_start_then_counter(fake: FakeSystem, tmp_path: Path) -> None:
+    """A helper-socket restart sets the counter back to 0: the newer helper is still the current one."""
+    cfg = setup(fake, tmp_path)
+    entry(cfg, state="turn", helpers=[[7001, HELPER_START - 100, 41], [HELPER, HELPER_START, 0]])
+    assert run_waiter(cfg) == 1                                 # current, not an orphan
+    assert w.current_key((1, 5, 0)) > w.current_key((2, 4, 99))
+
+
+def test_alarm_follows_the_deadline_within_its_bounds() -> None:
+    cfg = w.Config()
+    assert w.alarm_seconds(cfg, 1060.0, 1000.0) == 75
+    assert w.alarm_seconds(cfg, 900.0, 1000.0) == 1
+    assert w.alarm_seconds(cfg, 99999.0, 1000.0) == 600
 
 
 def test_two_entries_listing_this_helper_run_pam_u2f(fake: FakeSystem, tmp_path: Path) -> None:
@@ -2659,8 +2922,9 @@ def test_exit_zero_is_one_line() -> None:
 
 
 def test_the_entry_point_outside_a_helper_exits_one() -> None:
+    # The trial service's file does not exist outside the live trial: nothing in /etc is read as a stack.
     done = subprocess.run([str(REPO / "bin/auth-turn-pam")], capture_output=True, timeout=10, check=False,
-                          env={"PATH": "/usr/bin", "PAM_SERVICE": "polkit-1"})
+                          env={"PATH": "/usr/bin", "PAM_SERVICE": "auth-turn-trial"})
     assert done.returncode == 1
 
 
@@ -2984,6 +3248,13 @@ def read_entries(turns_fd: int, uid: int) -> list[Seen]:
     return found
 
 
+def current_key(helper: tuple[int, int, int]) -> tuple[int, int]:
+    """The one rule for "the request's current helper", shared with the companion's claiming
+    (turns.TurnList.claim_helpers): the newest by (start ticks, connection counter), so a restart
+    of the helper socket (its counter back to 0) does not make the current helper an orphan."""
+    return helper[1], helper[2]
+
+
 def judge(entries: Sequence[Seen], me: tuple[int, int], proc: str) -> tuple[Verdict, Seen | None]:
     mine = [e for e in entries if any((pid, start) == me for pid, start, _ in e.helpers)]
     if not mine:
@@ -2993,7 +3264,7 @@ def judge(entries: Sequence[Seen], me: tuple[int, int], proc: str) -> tuple[Verd
     e = mine[0]
     if e.cancelled or e.state == "done":
         return "skip", e
-    newest = max(e.helpers, key=lambda h: h[2])
+    newest = max(e.helpers, key=current_key)
     if (newest[0], newest[1]) != me:
         return "skip", e                  # an orphan: a wrong password or identity switch left it
     if _start(proc, e.pid) != e.pid_start:
@@ -3003,9 +3274,15 @@ def judge(entries: Sequence[Seen], me: tuple[int, int], proc: str) -> tuple[Verd
     return "wait", e
 
 
+def alarm_seconds(cfg: Config, deadline: float, now: float) -> int:
+    """alarm(deadline - now + 15), at least 1 s and at most `max_alarm`. alarm() counts relative
+    time, so a later wall-clock jump does not move it; it is armed again only when the entry's
+    deadline changes."""
+    return min(cfg.max_alarm, max(1, math.ceil(deadline - now + 15)))
+
+
 def _set_alarm(cfg: Config, deadline: float) -> None:
-    seconds = math.ceil(deadline - time.time() + 15)
-    signal.alarm(min(cfg.max_alarm, max(1, seconds)))
+    signal.alarm(alarm_seconds(cfg, deadline, time.time()))
 
 
 def safety_check(cfg: Config, uid: int, skip: set[int]) -> None:
@@ -3130,7 +3407,7 @@ make gate
 make test
 ```
 
-Expected: `make gate` clean; `make test`: `347 passed`, `153 model tests pass`, `77 askpass model tests pass`, `all passed`.
+Expected: `make gate` clean; `make test`: `358 passed`, `153 model tests pass`, `77 askpass model tests pass`, `all passed`.
 
 - [ ] **Step 5: Commit**
 
@@ -3158,6 +3435,12 @@ holds the lock: "a cancelled authorization"). Another uid's polkit helper is alw
 `Look.busy()` (lock/open now) decides waiting; `Look.taken()` (lock/open that passed the debounce:
 still there at the next scan) decides cancelling. `busy._counts` becomes public `busy.counts`.
 
+v2: an unlisted helper of our own agent that holds the lock (a request without a companion, or one
+cancelled while `pam_u2f` ran) is named "an earlier authorization" (system review m7). A process
+whose fds cannot be read counts as free (spec Failures; the root waiter's safety check covers
+it), now pinned by a test. `WAITER_COMM = "auth-turn-pam"` is used in Task 9 to see that a
+helper's root waiter runs.
+
 **Files:**
 - Modify: `lib/busy.py`
 - Create: `lib/keyuse.py`
@@ -3165,7 +3448,7 @@ still there at the next scan) decides cancelling. `busy._counts` becomes public 
 
 **Interfaces:**
 - Consumes: `turns.KeyBusy`, `turns.is_tombstone`, `turns.AnyEntry`; `pam_waiter.HelperUnit`, `pam_waiter.parse_helper_unit`; `names.*`; `ssh_args.destination`; `busy.polkit_helpers`; `fido_locks`; `procs.Table`.
-- Produces (`keyuse`): `Use = Literal["lock", "open", "waiting"]`; `KeyUser(pid, start, comm, use, helper: HelperUnit | None = None)`; `External(pid, start, comm, use, name, long_name, browser=False)` with `.key_busy() -> KeyBusy` and `.as_json() -> dict[str, object]` (`{"kind": "external", "use", "pid", "comm", "name"}`); `CANCELLED_REQUEST`; `key_users(table, exclude=frozenset()) -> list[KeyUser]`; `listed_helpers(table, entries) -> set[tuple[int, int]]`; `tombstone_helpers(entries)`; `ours(table, entries) -> frozenset[int]`; `externals(table, users, entries, uid) -> list[External]`; `unlisted_helpers(table, entries, uid) -> list[KeyBusy]`; `Debounce()` (callable on a list of `External`); `Look(table, users, externals, steady, unlisted)` with `.busy() -> list[KeyBusy]` and `.taken() -> list[KeyBusy]`; `look(entries, uid, *, debounce=None, exclude=frozenset()) -> Look`. `busy.counts(pid) -> bool`.
+- Produces (`keyuse`): `Use = Literal["lock", "open", "waiting"]`; `KeyUser(pid, start, comm, use, helper: HelperUnit | None = None)`; `External(pid, start, comm, use, name, long_name, browser=False)` with `.key_busy() -> KeyBusy` and `.as_json() -> dict[str, object]` (`{"kind": "external", "use", "pid", "comm", "name"}`); `CANCELLED_REQUEST`, `EARLIER_REQUEST`, `WAITER_COMM`; `key_users(table, exclude=frozenset()) -> list[KeyUser]`; `listed_helpers(table, entries) -> set[tuple[int, int]]`; `tombstone_helpers(entries)`; `ours(table, entries) -> frozenset[int]`; `externals(table, users, entries, uid) -> list[External]`; `unlisted_helpers(table, entries, uid) -> list[KeyBusy]`; `Debounce()` (callable on a list of `External`); `Look(table, users, externals, steady, unlisted)` with `.busy() -> list[KeyBusy]` and `.taken() -> list[KeyBusy]`; `look(entries, uid, *, debounce=None, exclude=frozenset()) -> Look`. `busy.counts(pid) -> bool`.
 
 - [ ] **Step 1: Write the failing tests**
 
@@ -3285,7 +3568,7 @@ def test_polkit_helpers_by_entry_and_uid(world: World) -> None:
     world.proc(os.getpid(), "auth-turn", start=50)                # the companion
     world.proc(70, "polkit-agent-helper-1", uid=0, start=60, cgroup=UNIT.format(nr=41, uid=UID))
     world.lock(70)
-    assert world.externals() == {70: ("lock", "polkit")}
+    assert world.externals() == {70: ("lock", "an earlier authorization")}   # ours, but no request lists it
     assert world.externals([polkit_entry([[70, 60, 41]])]) == {}  # listed by a live request: ours
     world.proc(71, "polkit-agent-helper-1", uid=0, start=61, cgroup=UNIT.format(nr=42, uid=1001))
     world.lock(71)
@@ -3304,7 +3587,7 @@ def test_a_dead_companions_helper_is_not_represented(world: World) -> None:
     world.proc(70, "polkit-agent-helper-1", uid=0, start=60, cgroup=UNIT.format(nr=41, uid=UID))
     world.lock(70)
     orphaned = polkit_entry([[70, 60, 41]], companion=4242)       # no such companion
-    assert world.externals([orphaned]) == {70: ("lock", "polkit")}
+    assert world.externals([orphaned]) == {70: ("lock", "an earlier authorization")}
     table = procs.scan()
     assert [b.name for b in keyuse.unlisted_helpers(table, [orphaned], UID)] == ["a polkit request"]
 
@@ -3357,6 +3640,17 @@ def test_every_fido_node_counts_and_a_keyboard_never_does(world: World, fake: Fa
     fake.process(20, "brave", fds={"5": second}, env=world.env)
     fake.process(21, "ykman", fds={"5": keyboard}, env=world.env)
     assert world.externals() == {20: ("open", "Brave")}
+
+
+def test_an_unreadable_process_counts_as_free(world: World, fake: FakeSystem) -> None:
+    """Spec Failures: what the user-side scan cannot read is treated as free (the root waiter's
+    safety check covers root-only openers)."""
+    world.proc(60, "fwupd", uid=0, open_key=True)
+    (fake.proc / "60" / "fd").chmod(0)
+    try:
+        assert world.externals() == {}
+    finally:
+        (fake.proc / "60" / "fd").chmod(0o755)
 ```
 
 - [ ] **Step 2: Run them to see them fail**
@@ -3452,6 +3746,8 @@ if TYPE_CHECKING:
 
 type Use = Literal["lock", "open", "waiting"]
 CANCELLED_REQUEST = "a cancelled authorization"
+EARLIER_REQUEST = "an earlier authorization"
+WAITER_COMM = "auth-turn-pam"    # the root PAM waiter, a child of its helper while it waits
 
 
 @dataclass(frozen=True)
@@ -3570,6 +3866,10 @@ def externals(table: procs.Table, users: Sequence[KeyUser], entries: Sequence[An
             use = "waiting"
         if cancelled:
             short, long = CANCELLED_REQUEST, f"{CANCELLED_REQUEST} ({u.comm}, pid {u.pid})"
+        elif u.helper is not None and helper_uid == uid and u.use == "lock":
+            # Our agent's helper on the key that no live request lists: a request without a companion,
+            # or one cancelled while pam_u2f ran (it keeps the key until the touch times out).
+            short, long = EARLIER_REQUEST, f"{EARLIER_REQUEST} ({u.comm}, pid {u.pid})"
         else:
             serves = _serves(table, u.pid) if u.comm == names.SK_HELPER else ""
             short = names.short(u.comm, u.pid, helper_uid=helper_uid, own_uid=uid, serves=serves)
@@ -3639,7 +3939,7 @@ make gate
 make test
 ```
 
-Expected: `make gate` clean; `make test`: `360 passed`, `153 model tests pass`, `77 askpass model tests pass`, `all passed`.
+Expected: `make gate` clean; `make test`: `372 passed`, `153 model tests pass`, `77 askpass model tests pass`, `all passed`.
 
 - [ ] **Step 5: Commit**
 
@@ -3656,13 +3956,23 @@ Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>"
 
 Omarchy draws no notification buttons: a left click runs the `--exec` argv, a right click
 dismisses, non-critical toasts expire within 30 s, and only the shell's IPC removes a toast. So a
-waiting notification is critical, carries a fixed token in its summary (dismissed with
-`omarchy-shell notifications dismiss <token>`), updates in place (`-r <id>`, the id from `-p`),
-and a click runs `auth-turn cancel --seq N --start <pid_start>`, which only marks a still-waiting
-entry of that very process (`TurnList.request_cancel`); the entry's owner (gate, companion,
-`auth-turn wait`) does the cancelling. `events` stays the one notifier: `record()` (log only),
-`event()` (C1: log and notify), and the new low-level `send()` and `dismiss()`. All wording lives
-in `notices`, including the terminal lines the gate and `pkexec-queued` print.
+waiting notification is critical (it never expires), is posted as `omarchy-action` (that app name,
+not the urgency, is what Omarchy shows during Do Not Disturb: `NotificationLogic.js:118-122`; a test
+pins the flag), carries a fixed token in its summary (dismissed with `omarchy-shell notifications
+dismiss <token>`), and a click runs `auth-turn cancel --seq N --start <pid_start>`, which only marks
+a still-waiting entry of that very process (`TurnList.request_cancel`); the entry's owner (gate,
+companion, `auth-turn wait`) does the cancelling.
+
+v2 (controller ruling 6; reviews F6, m3, m4): no `-r` ids at all — Omarchy's ids start over with
+every shell, so a kept id could replace another program's toast; a changed text is taken down by
+token and posted again. A dismiss is retried (3 attempts) until the shell answers `ok`/`none`; each
+posted token leaves a marker (`<runtime>/notices/<token>`, the owner's pid and start time) until its
+dismiss is confirmed, and `notices.sweep()` (run by every companion, gate and `auth-turn wait` at
+start) dismisses the toasts of owners that died — critical toasts survive a shell restart. The
+Omarchy tools get `OMARCHY_PATH` and `XDG_RUNTIME_DIR` even from a scrubbed environment. A toast
+posted once is always dismissed, whatever later sends did. `events` stays the one notifier:
+`record()` (log only), `event()` (log and notify, also as `omarchy-action`), `send()`, `dismiss()`.
+All wording lives in `notices`, including the terminal lines the gate and `pkexec-queued` print.
 
 **Files:**
 - Modify: `lib/auth_turn_cli.py`
@@ -3671,10 +3981,10 @@ in `notices`, including the terminal lines the gate and `pkexec-queued` print.
 - Test (create): `tests/test_notices.py`
 
 **Interfaces:**
-- Consumes: `settings.tool("notify"|"omarchy-shell")`, `settings.seconds("notice_grace")`, `textutil`, `turns` types, `TurnList.request_cancel`.
+- Consumes: `settings.tool("notify"|"omarchy-shell")`, `settings.seconds("notice_grace")`, `settings.runtime_dir()`, `textutil`, `procs.stat/alive`, `turns` types, `TurnList.request_cancel`.
 - Produces:
-  - `events.record(kind, action, requester, detail="") -> dict[str, str]`; `events.send(summary, body, *, urgency="normal", replace: int | None = None, click: Sequence[str] = ()) -> int | None`; `events.dismiss(token: str) -> None`.
-  - `notices`: `WORD`, `REPLUG`, `new_token() -> str`, `ordinal(place) -> str`, `span(seconds) -> str`, `action(entry) -> str`, `describe(entry) -> str`, `blocker(v: Verdict) -> str`, `gate_line(label, v) -> str`, `pkexec_line(v) -> str`, `waiting_summary(entry, place) -> str`, `waiting_body(entry, v) -> str`, `limit_summary(entry, v, waited) -> str`, `taken_summary(entry, name) -> str`, `wrong_pin_summary(retries) -> str`, `WaitingNotice(token, click, *, grace=None, send=events.send, dismiss=events.dismiss)` with `.update(waited, summary, body)` and `.close()`.
+  - `events.APP_NAME = "omarchy-action"`; `events.record(kind, action, requester, detail="") -> dict[str, str]`; `events.send(summary, body, *, urgency="normal", click: Sequence[str] = ()) -> int | None`; `events.dismiss(token: str) -> bool` (True when the shell answered).
+  - `notices`: `WORD`, `REPLUG`, `new_token() -> str`, `ordinal(place) -> str`, `span(seconds) -> str`, `action(entry) -> str`, `describe(entry) -> str`, `blocker(v: Verdict) -> str`, `gate_line(label, v) -> str`, `pkexec_line(v) -> str`, `waiting_summary(entry, place) -> str`, `waiting_body(entry, v) -> str`, `limit_summary(entry, v, waited) -> str`, `taken_summary(entry, name) -> str`, `wrong_pin_summary(retries) -> str`, `sweep(alive=procs.alive)`, `WaitingNotice(token, click, *, grace=None, send=events.send, dismiss=events.dismiss, sleep=time.sleep)` with `.update(waited, summary, body)` and `.close()`.
   - CLI: `auth-turn cancel --seq N --start S` (0: cancel requested; 1: it has its turn, has ended, or is another process's).
 
 - [ ] **Step 1: Write the failing tests**
@@ -3694,6 +4004,7 @@ from typing import TYPE_CHECKING
 
 import events
 import notices
+import procs
 import pytest
 import turns
 
@@ -3762,70 +4073,117 @@ def test_token_is_short_and_unique() -> None:
 
 class Toasts:
     def __init__(self) -> None:
-        self.sent: list[tuple[str, str, str, int | None, list[str]]] = []
+        self.sent: list[tuple[str, str, str, list[str]]] = []
         self.dismissed: list[str] = []
-        self.ok: bool = True
+        self.ok: list[bool] = []          # send results to play back (default: all succeed)
+        self.confirm: list[bool] = []     # dismiss answers to play back (default: confirmed)
 
-    def send(self, summary: str, body: str, *, urgency: str = "normal", replace: int | None = None,
-             click: Sequence[str] = ()) -> int | None:
-        self.sent.append((summary, body, urgency, replace, list(click)))
-        return 42 if self.ok else None
+    def send(self, summary: str, body: str, *, urgency: str = "normal", click: Sequence[str] = ()) -> int | None:
+        self.sent.append((summary, body, urgency, list(click)))
+        return 42 if (self.ok.pop(0) if self.ok else True) else None
 
-    def dismiss(self, token: str) -> None:
+    def dismiss(self, token: str) -> bool:
         self.dismissed.append(token)
+        return self.confirm.pop(0) if self.confirm else True
 
 
-def test_waiting_notice_grace_update_and_close() -> None:
+def no_sleep(_: float) -> None:
+    pass
+
+
+def notice(t: Toasts, token: str = "auth-7f3a", grace: float = 1.5) -> notices.WaitingNotice:
+    return notices.WaitingNotice(token, ["auth-turn", "cancel", "--seq", "4", "--start", "1"], grace=grace,
+                                 send=t.send, dismiss=t.dismiss, sleep=no_sleep)
+
+
+def test_waiting_notice_grace_replace_and_close(tmp_path: Path) -> None:
     t = Toasts()
-    n = notices.WaitingNotice("auth-7f3a", ["auth-turn", "cancel", "--seq", "4", "--start", "1"], grace=1.5,
-                              send=t.send, dismiss=t.dismiss)
+    n = notice(t)
     n.update(1.0, "s1", "b1")
     assert t.sent == []                                           # within the grace
     n.update(1.6, "s1", "b1")
+    assert (tmp_path / "rt/notices/auth-7f3a").read_text().split()[0] == str(os.getpid())   # a marker
     n.update(1.9, "s1", "b1")                                     # unchanged: not re-sent
-    n.update(2.5, "s2", "b1")                                     # place changed: in place
-    assert [(s, u, r) for s, _, u, r, _ in t.sent] == [("s1", "critical", None), ("s2", "critical", 42)]
-    assert t.sent[0][4] == ["auth-turn", "cancel", "--seq", "4", "--start", "1"]
-    n.close()
+    n.update(2.5, "s2", "b1")                                     # place changed: taken down, posted again
+    assert [(s, u) for s, _, u, _ in t.sent] == [("s1", "critical"), ("s2", "critical")]
+    assert t.sent[0][3] == ["auth-turn", "cancel", "--seq", "4", "--start", "1"]
     assert t.dismissed == ["auth-7f3a"]
     n.close()
-    assert t.dismissed == ["auth-7f3a"]                           # once
+    assert t.dismissed == ["auth-7f3a", "auth-7f3a"]
+    assert not (tmp_path / "rt/notices/auth-7f3a").exists()       # confirmed: marker gone
+    n.close()
+    assert len(t.dismissed) == 2                                   # once
 
 
 def test_a_turn_within_the_grace_never_posts_or_dismisses() -> None:
     t = Toasts()
-    n = notices.WaitingNotice("auth-1", [], grace=1.5, send=t.send, dismiss=t.dismiss)
+    n = notice(t, "auth-1")
     n.update(0.5, "s", "b")
     n.close()
     assert (t.sent, t.dismissed) == ([], [])
 
 
-def test_a_failed_send_is_logged_once(tmp_path: Path) -> None:
+def test_a_failed_send_is_logged_once_and_a_posted_toast_still_goes(tmp_path: Path) -> None:
+    """Plan review F6: posted, then a send failed, then posted again: the toast is dismissed."""
     t = Toasts()
-    t.ok = False
-    n = notices.WaitingNotice("auth-1", [], grace=0, send=t.send, dismiss=t.dismiss)
+    t.ok = [True, False, True]
+    n = notice(t, "auth-1", grace=0)
     n.update(0, "s", "b")
     n.update(1, "s2", "b")
+    n.update(2, "s3", "b")
     lines = (tmp_path / "state/events.log").read_text().splitlines()
     assert [json.loads(x)["kind"] for x in lines] == ["notify-failed"]
+    t.dismissed.clear()
     n.close()
-    assert t.dismissed == []
+    assert t.dismissed == ["auth-1"]
+
+
+def test_a_dismiss_is_retried_until_confirmed_then_left_to_the_sweep(tmp_path: Path) -> None:
+    t = Toasts()
+    n = notice(t, "auth-2", grace=0)
+    n.update(0, "s", "b")
+    t.confirm = [False, True]
+    n.close()
+    assert t.dismissed == ["auth-2", "auth-2"]
+    assert not (tmp_path / "rt/notices/auth-2").exists()
+    n2 = notice(t, "auth-3", grace=0)
+    n2.update(0, "s", "b")
+    t.confirm = [False, False, False]
+    n2.close()
+    assert (tmp_path / "rt/notices/auth-3").exists()              # unconfirmed: the marker stays
+
+
+def test_sweep_dismisses_the_toasts_of_dead_waiters(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    log = stub(tmp_path, "shell", "ok")
+    monkeypatch.setenv("OMARCHY_AUTH_PROMPTS_SHELL", str(tmp_path / "shell"))
+    markers = tmp_path / "rt/notices"
+    markers.mkdir(parents=True)
+    (markers / "auth-dead").write_text("4242 1")
+    me = procs.stat(os.getpid())
+    assert me is not None
+    (markers / "auth-live").write_text(f"{os.getpid()} {me.start}")
+    notices.sweep()
+    assert log.read_text().splitlines() == ["notifications", "dismiss", "auth-dead"]
+    assert sorted(m.name for m in markers.iterdir()) == ["auth-live"]
 
 
 def stub(tmp_path: Path, name: str, out: str) -> Path:
     log = tmp_path / f"{name}.log"
     script = tmp_path / name
-    script.write_text(f'#!/bin/sh\nprintf "%s\\n" "$@" >> {log}\nprintf "{out}"\n')
+    script.write_text(f'#!/bin/sh\nprintf "%s\\n" "$@" >> {log}\nenv >> {log}.env\nprintf "{out}"\n')
     script.chmod(0o755)
     return log
 
 
-def test_send_passes_critical_replace_and_click(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_send_as_omarchy_action_critical_with_a_click_and_no_replace_id(tmp_path: Path,
+                                                                       monkeypatch: pytest.MonkeyPatch) -> None:
     log = stub(tmp_path, "notify", "17\\n")
     monkeypatch.setenv("OMARCHY_AUTH_PROMPTS_NOTIFY", str(tmp_path / "notify"))
-    assert events.send("S <b>", "B\x07", urgency="critical", replace=9, click=["auth-turn", "cancel"]) == 17
-    assert log.read_text().splitlines() == ["-p", "-u", "critical", "-r", "9", "S <b>", "B", "--exec",
-                                            "auth-turn", "cancel"]
+    assert events.send("S <b>", "B\x07", urgency="critical", click=["auth-turn", "cancel"]) == 17
+    args = log.read_text().splitlines()
+    assert args == ["--app-name", "omarchy-action", "-p", "-u", "critical", "S <b>", "B", "--exec",
+                    "auth-turn", "cancel"]
+    assert "-r" not in args
 
 
 def test_send_without_a_stub_or_with_garbage_returns_none(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -3835,12 +4193,16 @@ def test_send_without_a_stub_or_with_garbage_returns_none(tmp_path: Path, monkey
     assert events.send("s", "b") is None
 
 
-def test_dismiss_by_token(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_dismiss_by_token_with_omarchy_path_and_its_answer(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     log = stub(tmp_path, "shell", "ok")
     monkeypatch.setenv("OMARCHY_AUTH_PROMPTS_SHELL", str(tmp_path / "shell"))
-    events.dismiss("auth-7f3a")
-    events.dismiss("")
+    monkeypatch.delenv("OMARCHY_PATH", raising=False)
+    assert events.dismiss("auth-7f3a") is True
+    assert events.dismiss("") is True
     assert log.read_text().splitlines() == ["notifications", "dismiss", "auth-7f3a"]
+    assert "OMARCHY_PATH=/usr/share/omarchy" in (tmp_path / "shell.log.env").read_text().splitlines()
+    stub(tmp_path, "shell", "Traceback")
+    assert events.dismiss("auth-7f3a") is False                   # not confirmed: retry later
 
 
 def run(*args: str) -> subprocess.CompletedProcess[str]:
@@ -3931,9 +4293,9 @@ shell's IPC (`omarchy-shell notifications dismiss <summary substring>`) takes on
 
 from __future__ import annotations
 
-import contextlib
 import datetime
 import json
+import os
 import subprocess
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -3943,6 +4305,18 @@ from textutil import clean, markup_escape
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
+
+
+APP_NAME = "omarchy-action"   # Omarchy shows this app's toasts in Do Not Disturb (NotificationLogic.js)
+
+
+def _session_env() -> dict[str, str]:
+    """The environment the Omarchy tools need, even from a scrubbed one (an agent's pkexec-queued):
+    omarchy-shell refuses to run without OMARCHY_PATH, busctl --user needs XDG_RUNTIME_DIR."""
+    env = dict(os.environ)
+    env.setdefault("OMARCHY_PATH", "/usr/share/omarchy")
+    env.setdefault("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
+    return env
 
 
 def record(kind: str, action: str, requester: str, detail: str = "") -> dict[str, str]:
@@ -3971,46 +4345,49 @@ def event(kind: str, summary: str, action: str, requester: str, detail: str = ""
     if line["detail"]:
         body += f" {line['detail']}"
     try:
-        proc = subprocess.Popen([notify, "-u", urgency, clean(summary, 80), markup_escape(body)],
-                                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                stderr=subprocess.DEVNULL, start_new_session=True)
+        proc = subprocess.Popen([notify, "--app-name", APP_NAME, "-u", urgency, clean(summary, 80),
+                                 markup_escape(body)], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL, start_new_session=True, env=_session_env())
         if wait:
             proc.wait(timeout=5)
     except (OSError, subprocess.TimeoutExpired):
         pass
 
 
-def send(summary: str, body: str, *, urgency: str = "normal", replace: int | None = None,
-         click: Sequence[str] = ()) -> int | None:
-    """Post one notification, or update toast `replace` in place; its id, or None if it could not
-    be sent. `click` is the command a left click runs (as separate words, never a shell string)."""
+def send(summary: str, body: str, *, urgency: str = "normal", click: Sequence[str] = ()) -> int | None:
+    """Post one notification; its id, or None if it could not be sent. Always as `omarchy-action`
+    (that app name, not the urgency, is what Omarchy shows during Do Not Disturb); critical
+    urgency only keeps it from expiring. No `-r`: ids start over with every shell, so a kept id
+    could replace another program's toast. `click` is the command a left click runs (separate
+    words, never a shell string)."""
     notify = settings.tool("notify")
     if notify is None or not Path(notify).exists():
         return None
-    argv = [notify, "-p", "-u", urgency]
-    if replace is not None:
-        argv += ["-r", str(replace)]
-    argv += [clean(summary, 120), markup_escape(clean(body, 400))]
+    argv = [notify, "--app-name", APP_NAME, "-p", "-u", urgency, clean(summary, 120), markup_escape(clean(body, 400))]
     if click:
         argv += ["--exec", *click]
     try:
         done = subprocess.run(argv, capture_output=True, text=True, timeout=5, check=False,
-                              stdin=subprocess.DEVNULL)
+                              stdin=subprocess.DEVNULL, env=_session_env())
     except (OSError, subprocess.TimeoutExpired):
         return None
     out = done.stdout.strip()
     return int(out) if done.returncode == 0 and out.isdigit() else None
 
 
-def dismiss(token: str) -> None:
+def dismiss(token: str) -> bool:
     """Take down every toast whose summary contains `token` (the shell's IPC; a sender's
-    CloseNotification leaves Omarchy's toast on screen)."""
+    CloseNotification leaves Omarchy's toast on screen). True when the shell answered (`ok`, or
+    `none` when no such toast is up); False when it could not be asked (retry later)."""
     shell = settings.tool("omarchy-shell")
     if shell is None or not token or not Path(shell).exists():
-        return
-    with contextlib.suppress(OSError, subprocess.TimeoutExpired):
-        subprocess.run([shell, "notifications", "dismiss", token], capture_output=True, timeout=5,
-                       check=False, stdin=subprocess.DEVNULL)
+        return True
+    try:
+        done = subprocess.run([shell, "notifications", "dismiss", token], capture_output=True, text=True,
+                              timeout=5, check=False, stdin=subprocess.DEVNULL, env=_session_env())
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return done.returncode == 0 and done.stdout.strip() in ("ok", "none")
 ```
 
 Create `lib/notices.py`:
@@ -4018,24 +4395,30 @@ Create `lib/notices.py`:
 ```python
 """Waiting notifications: their wording, and one toast per waiting request.
 
-A toast appears after `notice_grace` seconds of waiting, is critical (no expiry, shown in Do Not
-Disturb), carries the entry's fixed token in its summary (so `omarchy-shell notifications dismiss
-<token>` finds it whatever the place in line says), updates in place (-r id) when the place or the
-blocker changes, and is dismissed at the turn, at the end and at a cancel. A left click runs
+A toast appears after `notice_grace` seconds of waiting, is critical (it never expires; the app
+name `omarchy-action` is what shows it in Do Not Disturb), carries the entry's fixed token in its
+summary (so `omarchy-shell notifications dismiss <token>` finds it whatever the place in line says,
+also after a shell restart), is replaced when the place or the blocker changes, and is dismissed at
+the turn, at the end and at a cancel. A left click runs
 `auth-turn cancel --seq N --start <pid_start>`, which cancels only while the entry still waits.
 Results (limit, mid-request, wrong PIN) go through events.event at normal urgency.
 """
 
 from __future__ import annotations
 
+import contextlib
+import os
 import secrets
+import time
 from typing import TYPE_CHECKING
 
 import events
+import procs
 import settings
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
+    from pathlib import Path
 
     from turns import AnyEntry, Verdict
 
@@ -4123,40 +4506,90 @@ def wrong_pin_summary(retries: int) -> str:
     return f"Wrong PIN for your security key: {retries} {'try' if retries == 1 else 'tries'} left"
 
 
+def _markers() -> Path:
+    return settings.runtime_dir() / "notices"
+
+
+def sweep(alive: Callable[[int, int], bool] = procs.alive) -> None:
+    """Dismiss the toasts of waiters that died without taking theirs down (a companion SIGKILLed by
+    a plugin reload, a killed gate): each posted token leaves a marker naming its process until
+    its dismiss was confirmed. Critical toasts survive a shell restart, so this is their only way
+    out besides a right click."""
+    try:
+        markers = list(_markers().iterdir())
+    except OSError:
+        return
+    for marker in markers:
+        try:
+            pid, start = (int(x) for x in marker.read_text().split())
+        except (OSError, ValueError):
+            pid, start = 0, 0
+        if (pid and alive(pid, start)) or not marker.name.startswith("auth-"):
+            continue
+        if events.dismiss(marker.name):
+            marker.unlink(missing_ok=True)
+
+
 class WaitingNotice:
-    """One request's waiting toast."""
+    """One request's waiting toast: posted after the grace, replaced (dismissed by its token, then
+    posted again) when its text changes, dismissed at the turn, the end or a cancel. A dismiss is
+    retried until the shell confirms it; until then a marker lets a later `sweep` finish it."""
 
     def __init__(self, token: str, click: Sequence[str], *, grace: float | None = None,
                  send: Callable[..., int | None] = events.send,
-                 dismiss: Callable[[str], None] = events.dismiss) -> None:
+                 dismiss: Callable[[str], bool] = events.dismiss,
+                 sleep: Callable[[float], None] = time.sleep) -> None:
         self.token: str = token
         self.click: list[str] = list(click)
         self.grace: float = settings.seconds("notice_grace") if grace is None else grace
         self.send: Callable[..., int | None] = send
-        self.dismiss: Callable[[str], None] = dismiss
-        self.id: int | None = None
+        self.dismiss: Callable[[str], bool] = dismiss
+        self.sleep: Callable[[float], None] = sleep
         self.shown: tuple[str, str] | None = None
-        self.failed: bool = False
+        self.posted: bool = False       # some send returned an id: a toast may be up
+        self.failed: bool = False       # a send failed (logged once)
+
+    def _mark(self) -> None:
+        me = procs.stat(os.getpid())
+        with contextlib.suppress(OSError):
+            _markers().mkdir(mode=0o700, parents=True, exist_ok=True)
+            (_markers() / self.token).write_text(f"{os.getpid()} {me.start if me else 0}")
+
+    def _take_down(self) -> bool:
+        for attempt in range(3):
+            if self.dismiss(self.token):
+                with contextlib.suppress(OSError):
+                    (_markers() / self.token).unlink(missing_ok=True)
+                return True
+            if attempt < 2:
+                self.sleep(0.2)
+        return False
 
     def update(self, waited: float, summary: str, body: str) -> None:
         """Called on every poll while waiting; posts once the grace is over, then only on change."""
         if waited < self.grace or (summary, body) == self.shown:
             return
-        new = self.send(summary, body, urgency="critical", replace=self.id, click=self.click)
+        if self.posted:
+            self._take_down()
         self.shown = (summary, body)
-        if new is None:
+        if not self.posted:
+            self._mark()
+        if self.send(summary, body, urgency="critical", click=self.click) is None:
             if not self.failed:
                 events.record("notify-failed", summary, "", "the waiting notification could not be sent")
             self.failed = True
             return
-        self.id = new
+        self.posted = True
 
     def close(self) -> None:
-        """At the turn, the end or a cancel: take the toast down (only if one was posted)."""
-        if self.shown is not None and not self.failed:
-            self.dismiss(self.token)
+        """At the turn, the end or a cancel: take the toast down if one was ever posted."""
+        if self.posted:
+            self._take_down()
+        elif self.shown is not None:
+            with contextlib.suppress(OSError):
+                (_markers() / self.token).unlink(missing_ok=True)
         self.shown = None
-        self.id = None
+        self.posted = False
 ```
 
 - [ ] **Step 4: Run the tests and the gate**
@@ -4167,7 +4600,7 @@ make gate
 make test
 ```
 
-Expected: `make gate` clean; `make test`: `377 passed`, `153 model tests pass`, `77 askpass model tests pass`, `all passed`.
+Expected: `make gate` clean; `make test`: `391 passed`, `153 model tests pass`, `77 askpass model tests pass`, `all passed`.
 
 - [ ] **Step 5: Commit**
 
@@ -4182,15 +4615,20 @@ Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>"
 
 ### Task 8: the PAM file as text (`pam_edit`) and the machine checks (`system_checks`)
 
-Pure functions the companion and the installer share. `pam_edit` checks the preconditions (exactly
-one `pam_u2f` auth line, with `cue`; a `pam_unix` auth line; our line absent or exactly ours and
-directly above `pam_u2f`), inserts our line directly above `pam_u2f`, removes exactly our line
-(never a backup restore, which would undo Omarchy's later `sed` edits), and checks the
-post-conditions (not empty, `pam_unix` present, our line adjacent, or gone). `system_checks` reads
-the installed Quickshell version from pacman's local database (no subprocess), the helper's setuid
-bit, the helper socket's state, and decides `may_hide()`: the card may stay hidden only when the
-waiter is installed right above `pam_u2f`, `pam_u2f` has `cue`, and Quickshell is the patched build
-(otherwise an official update has replaced the queue fix and cards stop hiding).
+Pure functions and read-only checks the companion and the installer share. `pam_edit` checks the
+preconditions (exactly one `pam_u2f` auth line, with `cue`; a `pam_unix` auth line; our line absent
+or exactly ours and directly above `pam_u2f`), inserts our line directly above `pam_u2f`, removes
+exactly our line (never a backup restore, which would undo Omarchy's later `sed` edits), checks the
+post-conditions, and notes a module that talks to the user before the key (`pam_fprintd`, which
+Omarchy's fingerprint setup puts on top: the card then always shows; system review m6).
+
+`system_checks.may_hide(text, local, agent)` decides whether a card may stay hidden at all: the
+waiter installed right above `pam_u2f` with `cue`, no talking module first, **the running
+Quickshell is the patched build** (controller ruling 7; reviews M2, F-14: the package version is on
+the allowlist, the agent started after that package's `%INSTALLDATE%`, and `/proc/<agent>/exe` is
+not `… (deleted)`), and the helper unit's sandbox still lets the waiter see the turn list
+(`systemctl show polkit-agent-helper@0-0-0-0.service`: `ProtectHome` read-only or no — pam-u2f's
+drop-in — `ProtectControlGroups` yes or no, `ProtectProc` default; reviews F10, m5).
 
 **Files:**
 - Create: `lib/pam_edit.py`
@@ -4198,10 +4636,10 @@ waiter is installed right above `pam_u2f`, `pam_u2f` has `cue`, and Quickshell i
 - Test (create): `tests/test_pam_edit.py`
 
 **Interfaces:**
-- Consumes: `pam_waiter.WAITER_LINE/is_u2f_line/is_waiter_line/pam_fields/waiter_before_u2f`; `settings.file`, `settings.tool("systemctl")`.
+- Consumes: `pam_waiter.WAITER_LINE/is_u2f_line/is_waiter_line/pam_fields/waiter_before_u2f`; `settings.file`, `settings.tool("systemctl")`; `procs.stat/scan/uid/PROC`; `busy.counts`.
 - Produces:
-  - `pam_edit`: `MARK`, `PamState(u2f: int, cue: bool, unix: bool, ours: int, foreign: int, adjacent: bool)`, `analyse(text) -> PamState`, `install_problems(state) -> list[str]`, `insert(text) -> str`, `remove(text) -> str`, `after_install_problems(text) -> list[str]`, `after_remove_problems(text) -> list[str]`.
-  - `system_checks`: `PATCHED_QUICKSHELL = frozenset({"0.3.1-1.1"})`, `quickshell_version(local=None) -> str | None`, `quickshell_patched(local=None) -> bool`, `pam_text() -> str`, `helper_setuid() -> bool | None`, `helper_socket_active() -> bool`, `may_hide(text=None, local=None) -> tuple[bool, str]`.
+  - `pam_edit`: `MARK`, `TALKERS`, `PamState(u2f: int, cue: bool, unix: bool, ours: int, foreign: int, adjacent: bool, talker_first: bool = False)`, `analyse(text) -> PamState`, `install_problems(state) -> list[str]`, `insert(text) -> str`, `remove(text) -> str`, `after_install_problems(text) -> list[str]`, `after_remove_problems(text) -> list[str]`.
+  - `system_checks`: `PATCHED_QUICKSHELL = frozenset({"0.3.1-1.1"})`, `quickshell_version(local=None)`, `quickshell_patched(local=None)`, `quickshell_install_time(local=None) -> int | None`, `process_start_time(pid) -> float | None`, `agent_problem(agent, local=None) -> str`, `quickshell_agents() -> list[int]`, `SANDBOX_WANTED`, `helper_sandbox_problems() -> list[str]`, `pam_text()`, `helper_setuid() -> bool | None`, `helper_socket_active() -> bool`, `may_hide(text=None, local=None, agent=None) -> tuple[bool, str]`.
 
 - [ ] **Step 1: Write the failing tests**
 
@@ -4212,19 +4650,24 @@ Create `tests/test_pam_edit.py`:
 
 from __future__ import annotations
 
+import os
 from typing import TYPE_CHECKING
 
 import pam_edit
 import pytest
 import system_checks
+from conftest import systemctl_stub
 from pam_waiter import WAITER_LINE
 
 if TYPE_CHECKING:
     from pathlib import Path
 
+    from conftest import FakeSystem
+
 TOWER = ("auth      sufficient pam_u2f.so cue authfile=/etc/fido2/fido2\nauth      required pam_unix.so\n\n"
          "account   required pam_unix.so\npassword  required pam_unix.so\nsession   required pam_unix.so\n")
-FINGERPRINT = ("auth      [success=1 default=ignore] pam_exec.so quiet /usr/local/bin/omarchy-hw-clamshell\n"
+# What omarchy-setup-security-fingerprint puts on top (the clamshell gate, then pam_fprintd).
+FINGERPRINT = ("auth      [success=1 default=ignore] pam_exec.so quiet /usr/bin/omarchy-hw-laptop-closed\n"
                "auth      sufficient pam_fprintd.so\n" + TOWER)
 
 
@@ -4267,17 +4710,32 @@ def test_post_conditions() -> None:
     assert pam_edit.after_remove_problems(pam_edit.insert(TOWER)) == ["a line of ours is still there"]
 
 
-def pacman(tmp_path: Path, version: str) -> Path:
+def pacman(tmp_path: Path, version: str, installed: int = 1_000) -> Path:
     local = tmp_path / "local"
+    for d in local.glob("quickshell-*"):
+        for f in d.iterdir():
+            f.unlink()
+        d.rmdir()
     (local / f"quickshell-{version}").mkdir(parents=True)
-    (local / f"quickshell-{version}" / "desc").write_text("%NAME%\nquickshell\n")
-    (local / "quickshell-git-r1-1").mkdir()                     # another package's name
+    (local / f"quickshell-{version}" / "desc").write_text(f"%NAME%\nquickshell\n\n%INSTALLDATE%\n{installed}\n")
+    (local / "quickshell-git-r1-1").mkdir(exist_ok=True)       # another package's name
     return local
+
+
+def agent(fake: FakeSystem, *, started_ticks: int, deleted: bool = False, btime: int = 0) -> int:
+    """A running Quickshell in the fake /proc: boot time `btime`, started `started_ticks` after boot."""
+    (fake.proc / "stat").write_text(f"cpu  1 2 3\nbtime {btime}\n")
+    fake.process(1171075, "quickshell", start_ticks=started_ticks)
+    exe = fake.proc / "1171075" / "exe"
+    exe.unlink(missing_ok=True)
+    exe.symlink_to("/usr/bin/quickshell (deleted)" if deleted else "/usr/bin/quickshell")
+    return 1171075
 
 
 def test_quickshell_version_from_the_pacman_database(tmp_path: Path) -> None:
     assert system_checks.quickshell_version(pacman(tmp_path, "0.3.1-1.1")) == "0.3.1-1.1"
     assert system_checks.quickshell_patched(tmp_path / "local")
+    assert system_checks.quickshell_install_time(tmp_path / "local") == 1_000
     assert system_checks.quickshell_version(tmp_path / "nothing") is None
 
 
@@ -4285,25 +4743,60 @@ def test_quickshell_update_is_not_patched(tmp_path: Path) -> None:
     assert not system_checks.quickshell_patched(pacman(tmp_path, "0.3.2-1"))
 
 
-def test_may_hide(tmp_path: Path) -> None:
+def test_the_running_agent_must_be_the_patched_build(fake: FakeSystem, tmp_path: Path) -> None:
+    """Plan review M2/F-14: the package on disk is not the shell that runs."""
+    hz = os.sysconf("SC_CLK_TCK")
+    local = pacman(tmp_path, "0.3.1-1.1", installed=1_000)
+    pid = agent(fake, started_ticks=1_100 * hz)                  # started after the install
+    assert system_checks.agent_problem(pid, local) == ""
+    pid = agent(fake, started_ticks=900 * hz)                    # still the old binary
+    assert "started before the patched build" in system_checks.agent_problem(pid, local)
+    pid = agent(fake, started_ticks=1_100 * hz, deleted=True)    # replaced on disk since
+    assert "replaced" in system_checks.agent_problem(pid, local)
+    pacman(tmp_path, "0.3.2-1", installed=2_000)
+    assert "not the patched build" in system_checks.agent_problem(pid, local)
+
+
+def test_may_hide(fake: FakeSystem, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    systemctl_stub(tmp_path, monkeypatch)
     local = pacman(tmp_path, "0.3.1-1.1")
+    pid = agent(fake, started_ticks=1_100 * os.sysconf("SC_CLK_TCK"))
     installed = pam_edit.insert(TOWER)
-    assert system_checks.may_hide(installed, local) == (True, "")
-    assert system_checks.may_hide(TOWER, local) == (False, "the PAM waiter is not installed")
-    assert system_checks.may_hide(installed.replace(" cue", ""), local) == (False, "pam_u2f has no cue")
-    other = tmp_path / "other"
-    (other / "quickshell-0.3.2-1").mkdir(parents=True)
-    (other / "quickshell-0.3.2-1" / "desc").touch()
-    assert system_checks.may_hide(installed, other) == (False, "Quickshell 0.3.2-1 is not the patched build")
+    assert system_checks.may_hide(installed, local, pid) == (True, "")
+    assert system_checks.may_hide(TOWER, local, pid) == (False, "the PAM waiter is not installed")
+    assert system_checks.may_hide(installed.replace(" cue", ""), local, pid) == (False, "pam_u2f has no cue")
+    assert system_checks.may_hide(pam_edit.insert(FINGERPRINT), local, pid)[1].startswith("a module that talks")
+    pacman(tmp_path, "0.3.2-1")
+    assert system_checks.may_hide(installed, local, pid) == (False, "Quickshell 0.3.2-1 is not the patched build")
+
+
+def test_may_hide_needs_the_helper_sandbox_the_waiter_relies_on(fake: FakeSystem, tmp_path: Path,
+                                                                monkeypatch: pytest.MonkeyPatch) -> None:
+    """Plan review F10/m5: without pam-u2f's drop-in (ProtectHome=yes) the waiter cannot see /run/user."""
+    systemctl_stub(tmp_path, monkeypatch, protect_home="yes")
+    local = pacman(tmp_path, "0.3.1-1.1")
+    pid = agent(fake, started_ticks=1_100 * os.sysconf("SC_CLK_TCK"))
+    hide, why = system_checks.may_hide(pam_edit.insert(TOWER), local, pid)
+    assert not hide
+    assert why.startswith("polkit helper unit: ProtectHome=yes")
+    assert system_checks.helper_sandbox_problems()[0].startswith("polkit helper unit: ProtectHome=yes")
 
 
 def test_may_hide_reads_the_test_files(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     assert system_checks.may_hide()[0] is False                  # test mode: no system file is read
+    systemctl_stub(tmp_path, monkeypatch)
     pam = tmp_path / "polkit-1"
     pam.write_text(pam_edit.insert(TOWER))
     monkeypatch.setenv("OMARCHY_AUTH_PROMPTS_PAM_FILE", str(pam))
     monkeypatch.setenv("OMARCHY_AUTH_PROMPTS_PACMAN_LOCAL", str(pacman(tmp_path, "0.3.1-1.1")))
     assert system_checks.may_hide() == (True, "")
+
+
+def test_talking_modules_before_the_key() -> None:
+    assert pam_edit.analyse(pam_edit.insert(FINGERPRINT)).talker_first
+    assert not pam_edit.analyse(pam_edit.insert(TOWER)).talker_first
+    after = pam_edit.insert(TOWER).replace("auth      required pam_unix.so", "auth sufficient pam_fprintd.so\nauth      required pam_unix.so")
+    assert not pam_edit.analyse(after).talker_first             # after the key: it does not matter
 
 
 def test_helper_checks(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -4315,11 +4808,10 @@ def test_helper_checks(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     helper.chmod(0o4755)
     assert system_checks.helper_setuid() is True
     assert system_checks.helper_socket_active() is False         # no systemctl stub
-    ctl = tmp_path / "systemctl"
-    ctl.write_text('#!/bin/sh\n[ "$1 $2" = "is-active polkit-agent-helper.socket" ] && echo active\n')
-    ctl.chmod(0o755)
-    monkeypatch.setenv("OMARCHY_AUTH_PROMPTS_SYSTEMCTL", str(ctl))
+    assert system_checks.helper_sandbox_problems() == ["cannot read the polkit helper unit (no systemctl)"]
+    systemctl_stub(tmp_path, monkeypatch)
     assert system_checks.helper_socket_active() is True
+    assert system_checks.helper_sandbox_problems() == []
 ```
 
 - [ ] **Step 2: Run them to see them fail**
@@ -4356,6 +4848,10 @@ from pam_waiter import (
 )
 
 MARK = "auth-turn-pam"
+# Modules that talk to the user (the card shows at once) before the key is reached: with one of
+# them above our line a request never waits hidden (Omarchy's fingerprint setup puts pam_fprintd
+# at the top of the file).
+TALKERS = frozenset({"pam_fprintd.so"})
 
 
 @dataclass(frozen=True)
@@ -4366,12 +4862,20 @@ class PamState:
     ours: int           # lines that are exactly ours
     foreign: int        # other active lines naming auth-turn-pam (an edited copy of ours)
     adjacent: bool      # ours directly followed by pam_u2f
+    talker_first: bool = False   # a module that talks to the user runs before pam_u2f (and ours)
 
 
 def analyse(text: str) -> PamState:
     u2f = [f for line in text.splitlines() if is_u2f_line(line) and (f := pam_fields(line)) is not None]
     active = [line for line in text.splitlines() if pam_fields(line) is not None]
+    before_key: list[str] = []
+    for line in active:
+        if is_u2f_line(line) or is_waiter_line(line):
+            break
+        before_key.append(line)
     return PamState(
+        talker_first=any((f := pam_fields(line)) is not None and f[0] in ("auth", "-auth")
+                         and f[2].rsplit("/", 1)[-1] in TALKERS for line in before_key),
         u2f=len(u2f),
         cue=len(u2f) == 1 and "cue" in u2f[0][3],
         unix=any((f := pam_fields(line)) is not None and f[0] == "auth" and f[2].endswith("pam_unix.so")
@@ -4393,7 +4897,8 @@ def install_problems(state: PamState) -> list[str]:
     if state.foreign:
         found.append("a line naming auth-turn-pam that is not exactly ours")
     if state.ours > 1 or (state.ours == 1 and not state.adjacent):
-        found.append("our line is there but not directly above pam_u2f")
+        found.append("our line is there but not directly above pam_u2f (pam_u2f set up again? run "
+                     "install.py uninstall --system, then install --system)")
     return found
 
 
@@ -4439,21 +4944,22 @@ Create `lib/system_checks.py`:
 
 ```python
 """Read-only facts about the machine that decide whether a polkit card may hide, and whether
-install.py --system may install: the patched Quickshell, the socket-activated helper, the PAM file.
+install.py --system may install: the patched Quickshell (installed AND running), the socket-
+activated helper and its sandbox (the waiter must see /run/user and its own cgroup), the PAM file.
 """
 
 from __future__ import annotations
 
+import os
 import re
 import stat as stat_mod
 import subprocess
-from typing import TYPE_CHECKING
+from pathlib import Path
 
+import busy
 import pam_edit
+import procs
 import settings
-
-if TYPE_CHECKING:
-    from pathlib import Path
 
 # Quickshell builds carrying the local polkit queue fix (handoffs/2026-10-05-quickshell-polkit-
 # queue-patch.md). The next official release replaces it on a normal update: cards then stop hiding.
@@ -4476,6 +4982,84 @@ def quickshell_version(local: Path | None = None) -> str | None:
 
 def quickshell_patched(local: Path | None = None) -> bool:
     return quickshell_version(local) in PATCHED_QUICKSHELL
+
+
+def quickshell_install_time(local: Path | None = None) -> int | None:
+    """%INSTALLDATE% (epoch seconds) of the installed quickshell package."""
+    root = local if local is not None else settings.file("pacman-local")
+    version = quickshell_version(local)
+    if version is None:
+        return None
+    try:
+        lines = (root / f"quickshell-{version}" / "desc").read_text().splitlines()
+        return int(lines[lines.index("%INSTALLDATE%") + 1])
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def process_start_time(pid: int) -> float | None:
+    """When a process started, in epoch seconds (boot time plus its start ticks)."""
+    p = procs.stat(pid)
+    try:
+        btime = next(int(line.split()[1]) for line in (Path(procs.PROC) / "stat").read_text().splitlines()
+                     if line.startswith("btime "))
+    except (OSError, StopIteration, ValueError, IndexError):
+        return None
+    return None if p is None else btime + p.start / os.sysconf("SC_CLK_TCK")
+
+
+def agent_problem(agent: int, local: Path | None = None) -> str:
+    """Why the running Quickshell `agent` may not be the patched build ("" when it is): the
+    installed package must be on the allowlist, the agent started after that package was
+    installed, and its binary not replaced since (/proc/<pid>/exe "… (deleted)")."""
+    if not quickshell_patched(local):
+        return f"Quickshell {quickshell_version(local) or '?'} is not the patched build"
+    installed = quickshell_install_time(local)
+    started = process_start_time(agent)
+    if installed is None or started is None or started < installed:
+        return "the running Quickshell started before the patched build was installed: restart the shell"
+    try:
+        exe = str((Path(procs.PROC) / str(agent) / "exe").readlink())
+    except OSError:
+        return "cannot read the running Quickshell's binary"
+    if exe.endswith(" (deleted)"):
+        return "the running Quickshell's binary was replaced: restart the shell"
+    return ""
+
+
+def quickshell_agents() -> list[int]:
+    """This user's running Quickshell processes (the polkit agent is one of them)."""
+    me = os.getuid()
+    return sorted(p.pid for p in procs.scan().procs.values()
+                  if p.comm == "quickshell" and p.state != "Z" and procs.uid(p.pid) == me and busy.counts(p.pid))
+
+
+SANDBOX_WANTED: dict[str, frozenset[str]] = {
+    "ProtectHome": frozenset({"read-only", "no"}),       # /run/user readable (pam-u2f's drop-in)
+    "ProtectControlGroups": frozenset({"yes", "no"}),    # no cgroup namespace: the unit name shows
+    "ProtectProc": frozenset({"default"}),               # every /proc/<pid> visible to root
+}
+
+
+def helper_sandbox_problems() -> list[str]:
+    """What in the polkit helper unit's effective sandbox would blind the root waiter (it then falls
+    back on every request: safe, but the queue silently stops working)."""
+    tool = settings.tool("systemctl")
+    if tool is None:
+        return ["cannot read the polkit helper unit (no systemctl)"]
+    try:
+        done = subprocess.run([tool, "show", "polkit-agent-helper@0-0-0-0.service",
+                               *(f"-p{k}" for k in SANDBOX_WANTED)],
+                              capture_output=True, text=True, timeout=10, check=False, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.TimeoutExpired):
+        return ["cannot read the polkit helper unit"]
+    values: dict[str, str] = {}
+    for line in done.stdout.splitlines():
+        key, _, value = line.partition("=")
+        values[key] = value
+    return [f"polkit helper unit: {k}={values.get(k, '?')} (needs {' or '.join(sorted(v))}; "
+            "pam-u2f's drop-in polkit-agent-helper@.service.d/pam-u2f.conf sets ProtectHome=read-only)"
+            for k, v in SANDBOX_WANTED.items() if values.get(k) not in v]
 
 
 def pam_text() -> str:
@@ -4506,17 +5090,26 @@ def helper_socket_active() -> bool:
     return done.stdout.strip() == "active"
 
 
-def may_hide(text: str | None = None, local: Path | None = None) -> tuple[bool, str]:
+def may_hide(text: str | None = None, local: Path | None = None, agent: int | None = None) -> tuple[bool, str]:
     """Whether a polkit card may stay hidden while its request waits: the waiter is installed
-    right above pam_u2f, pam_u2f has `cue` (so PAM speaks before the key blinks, and the card
-    shows), and Quickshell is the patched build (one flow at a time). The reason when not."""
+    right above pam_u2f, pam_u2f has `cue` (PAM speaks before the key blinks, and the card shows),
+    no module that talks to the user runs first, Quickshell is the patched build and the running
+    agent is that build, and the helper's sandbox lets the waiter see the turn list. The reason
+    when not. (The companion also needs its helper claimed and its waiter running.)"""
     state = pam_edit.analyse(pam_text() if text is None else text)
     if not state.adjacent:
         return False, "the PAM waiter is not installed"
     if not state.cue:
         return False, "pam_u2f has no cue"
-    if not quickshell_patched(local):
-        return False, f"Quickshell {quickshell_version(local) or '?'} is not the patched build"
+    if state.talker_first:
+        return False, "a module that talks to the user (pam_fprintd) runs before the key"
+    problem = agent_problem(agent, local) if agent is not None else (
+        "" if quickshell_patched(local) else f"Quickshell {quickshell_version(local) or '?'} is not the patched build")
+    if problem:
+        return False, problem
+    sandbox = helper_sandbox_problems()
+    if sandbox:
+        return False, sandbox[0]
     return True, ""
 ```
 
@@ -4528,7 +5121,7 @@ make gate
 make test
 ```
 
-Expected: `make gate` clean; `make test`: `391 passed`, `153 model tests pass`, `77 askpass model tests pass`, `all passed`.
+Expected: `make gate` clean; `make test`: `408 passed`, `153 model tests pass`, `77 askpass model tests pass`, `all passed`.
 
 - [ ] **Step 5: Commit**
 
@@ -4547,11 +5140,21 @@ A user process cannot see which request a root helper serves: the cookie travels
 socket. What it can read is the helper's unit name in `/proc/<pid>/cgroup`:
 `polkit-agent-helper@<n>-<socket cookie>-<peer pid>_<pidfd id>-<uid>.service` (systemd 261), with
 `<n>` the socket's connection counter and the peer our Quickshell. A request's companion claims the
-helpers of its own agent and uid that no entry lists and that are newer than a high-water mark kept
-in `turns/.helpers` and advanced under `turns/.lock`. The mark compares `(start ticks, counter)`, so
-a helper-socket restart (counter back to 0) does not freeze claiming, and an orphan of an earlier
-request (older than the mark) is never adopted (review M1). The newest claimed helper is the
-current one; the waiter of an older one skips `pam_u2f` (Task 5).
+helpers of its own agent and uid under `turns/.lock` (controller ruling 5; reviews F9, F-2, m7):
+
+- never one another entry lists, never one at or below the high-water mark (`turns/.helpers`),
+  never one that started before the newest tombstone of the same agent ended (a lingering helper of
+  an earlier request, with or without a companion, is not adopted);
+- the first claim takes only the newest candidate; later claims (a wrong password restarts PAM on
+  the same request) only helpers newer than the request's current one;
+- "newest" is `(start ticks, counter)` everywhere — the waiter's `current_key` — so a helper-socket
+  restart (counter back to 0) changes nothing;
+- a tombstone never claims, and `state` can be set in the same write, so a waiter never sees its
+  helper listed under a stale state. (Task 10 adds: no claiming after a cancel or the end, and in
+  the turn only right after a PAM restart.)
+
+`keyuse.helper_procs` also says whether the helper's root waiter (`auth-turn-pam`, a child of the
+helper; a root process's `stat` is world-readable) runs right now: a card hides only then.
 
 **Files:**
 - Modify: `lib/keyuse.py`
@@ -4561,7 +5164,7 @@ current one; the waiter of an older one skips `pam_u2f` (Task 5).
 
 **Interfaces:**
 - Consumes: `turns` (Task 4), `keyuse` (Task 6), `pam_waiter.HelperUnit/parse_helper_unit`, `busy.polkit_helpers`.
-- Produces: `TurnList.claim_helpers(seq: int, candidates: Sequence[tuple[int, int, int]]) -> PolkitEntry | None` (candidates are `(pid, start, counter)`; `None` when the entry is gone or a tombstone); `keyuse.HelperProc(pid, start, unit: HelperUnit)`; `keyuse.helper_procs(table, uid) -> list[HelperProc]`.
+- Produces: `turns.ended_ticks(ended: float) -> int`; `TurnList.claim_helpers(seq: int, candidates: Sequence[tuple[int, int, int]], *, state: PolkitState | None = None) -> PolkitEntry | None` (candidates are `(pid, start, counter)`); `keyuse.HelperProc(pid, start, unit: HelperUnit, waiter: bool = False)`; `keyuse.helper_procs(table, uid) -> list[HelperProc]`.
 
 - [ ] **Step 1: Write the failing tests**
 
@@ -4569,10 +5172,10 @@ Modify `tests/test_keyuse.py` (a unified diff against the previous task's tree; 
 
 ```diff
 diff --git a/tests/test_keyuse.py b/tests/test_keyuse.py
-index bbbc8c6..97822e5 100644
+index c142176..6b0b1e1 100644
 --- a/tests/test_keyuse.py
 +++ b/tests/test_keyuse.py
-@@ -177,6 +177,14 @@ def test_no_fido_node_no_scan(fake: FakeSystem, tmp_path: Path) -> None:
+@@ -177,6 +177,17 @@ def test_no_fido_node_no_scan(fake: FakeSystem, tmp_path: Path) -> None:
      assert keyuse.look([], UID).users == ()
  
  
@@ -4581,7 +5184,10 @@ index bbbc8c6..97822e5 100644
 +    world.proc(71, "polkit-agent-helper-1", uid=0, start=61, cgroup=UNIT.format(nr=42, uid=1001))
 +    world.proc(72, "polkit-agent-helper-1", uid=0, start=62, cgroup="0::/odd")   # counted busy, not claimable
 +    [h] = keyuse.helper_procs(procs.scan(), UID)
-+    assert (h.pid, h.start, h.unit.nr, h.unit.peer) == (70, 60, 41, 1139633)
++    assert (h.pid, h.start, h.unit.nr, h.unit.peer, h.waiter) == (70, 60, 41, 1139633, False)
++    world.proc(75, "auth-turn-pam", ppid=70, uid=0)                       # its root waiter runs
++    [h] = keyuse.helper_procs(procs.scan(), UID)
++    assert h.waiter
 +
 +
  def test_every_fido_node_counts_and_a_keyboard_never_does(world: World, fake: FakeSystem) -> None:
@@ -4593,10 +5199,10 @@ Modify `tests/test_turns_v2.py` (a unified diff against the previous task's tree
 
 ```diff
 diff --git a/tests/test_turns_v2.py b/tests/test_turns_v2.py
-index 4527705..8bddc55 100644
+index 280d0c7..60a41d9 100644
 --- a/tests/test_turns_v2.py
 +++ b/tests/test_turns_v2.py
-@@ -295,6 +295,46 @@ def test_many_concurrent_registrations_with_polkit(tmp_path: Path) -> None:
+@@ -372,6 +372,72 @@ def test_many_concurrent_registrations_with_polkit(tmp_path: Path) -> None:
      assert seqs == list(range(seqs[0], seqs[0] + 5))
  
  
@@ -4605,9 +5211,9 @@ index 4527705..8bddc55 100644
 +def test_claim_helpers_by_counter_and_high_water_mark(tmp_path: Path) -> None:
 +    tl = turns.TurnList(tmp_path / "q")
 +    a = polkit(tl)
-+    claimed = tl.claim_helpers(a["seq"], [(70, 500, 41)])
++    claimed = tl.claim_helpers(a["seq"], [(69, 400, 40), (70, 500, 41)])
 +    assert claimed is not None
-+    assert claimed["helpers"] == [[70, 500, 41]]
++    assert claimed["helpers"] == [[70, 500, 41]]                  # the first claim: the newest only
 +    assert (tl.dir / ".helpers").read_text() == "500 41"
 +    again = tl.claim_helpers(a["seq"], [(70, 500, 41), (71, 600, 42)])   # a wrong-password restart
 +    assert again is not None
@@ -4621,15 +5227,41 @@ index 4527705..8bddc55 100644
 +    assert reset["helpers"] == [[80, 900, 0]]
 +
 +
++def test_claim_sets_the_state_in_the_same_write(tmp_path: Path) -> None:
++    tl = turns.TurnList(tmp_path / "q")
++    a = polkit(tl)
++    claimed = tl.claim_helpers(a["seq"], [(70, 500, 41)], state="turn")
++    assert claimed is not None
++    assert (claimed["state"], claimed["helpers"]) == ("turn", [[70, 500, 41]])
++
++
++def test_a_helper_older_than_the_last_tombstone_of_the_agent_is_not_adopted(tmp_path: Path) -> None:
++    """System review m7: request A (no companion, or cancelled in pam_u2f) leaves its helper alive;
++    request B's companion must not claim it as its own."""
++    tl = turns.TurnList(tmp_path / "q")
++    a = polkit(tl)
++    tl.update_polkit(a["seq"], state="done", ended=time.time())
++    now_ticks = turns.ended_ticks(time.time())
++    b = polkit(tl)
++    claimed = tl.claim_helpers(b["seq"], [(70, now_ticks - 500, 41)])
++    assert claimed is not None
++    assert claimed["helpers"] == []
++    claimed = tl.claim_helpers(b["seq"], [(71, now_ticks + 5, 42)])
++    assert claimed is not None
++    assert claimed["helpers"] == [[71, now_ticks + 5, 42]]
++
++
 +def test_claim_in_connection_order_and_not_for_tombstones(tmp_path: Path) -> None:
 +    tl = turns.TurnList(tmp_path / "q")
 +    a = polkit(tl)
-+    claimed = tl.claim_helpers(a["seq"], [(72, 600, 43), (71, 600, 42)])   # same tick: counter decides
++    claimed = tl.claim_helpers(a["seq"], [(71, 600, 42)])
 +    assert claimed is not None
-+    assert claimed["helpers"] == [[71, 600, 42], [72, 600, 43]]
++    claimed = tl.claim_helpers(a["seq"], [(72, 600, 43), (73, 600, 44)])   # same tick: counter decides
++    assert claimed is not None
++    assert claimed["helpers"] == [[71, 600, 42], [72, 600, 43], [73, 600, 44]]
 +    tl.update_polkit(a["seq"], cancelled=True)
-+    assert tl.claim_helpers(a["seq"], [(73, 700, 44)]) is None
-+    assert tl.claim_helpers(999, [(73, 700, 44)]) is None
++    assert tl.claim_helpers(a["seq"], [(74, 700, 45)]) is None
++    assert tl.claim_helpers(999, [(74, 700, 45)]) is None
 +
 +
 +def test_corrupt_mark_reads_as_zero(tmp_path: Path) -> None:
@@ -4651,7 +5283,7 @@ index 4527705..8bddc55 100644
 OMARCHY_AUTH_PROMPTS_TEST=1 uv run pytest -q tests/test_turns_v2.py tests/test_keyuse.py
 ```
 
-Expected: FAIL — `AttributeError: 'TurnList' object has no attribute 'claim_helpers'`; `AttributeError: module 'keyuse' has no attribute 'helper_procs'`.
+Expected: FAIL — 6 failed: the claim tests (`AttributeError: 'TurnList' object has no attribute 'claim_helpers'`) and `test_helper_procs_carry_their_agent` (`AttributeError: module 'keyuse' has no attribute 'helper_procs'`).
 
 - [ ] **Step 3: Implement**
 
@@ -4659,10 +5291,10 @@ Modify `lib/keyuse.py` (a unified diff against the previous task's tree; `git ap
 
 ```diff
 diff --git a/lib/keyuse.py b/lib/keyuse.py
-index 48b26c4..23222e1 100644
+index 1a31d79..86b8a09 100644
 --- a/lib/keyuse.py
 +++ b/lib/keyuse.py
-@@ -177,6 +177,23 @@ def unlisted_helpers(table: procs.Table, entries: Sequence[AnyEntry], uid: int)
+@@ -183,6 +183,27 @@ def unlisted_helpers(table: procs.Table, entries: Sequence[AnyEntry], uid: int)
              for p in busy.polkit_helpers(table, uid) if (p.pid, p.start) not in listed]
  
  
@@ -4671,15 +5303,19 @@ index 48b26c4..23222e1 100644
 +    pid: int
 +    start: int
 +    unit: HelperUnit
++    waiter: bool = False     # its root PAM waiter (auth-turn-pam) runs under it right now
 +
 +
 +def helper_procs(table: procs.Table, uid: int) -> list[HelperProc]:
-+    """This user's live polkit helpers with a readable unit name (the agent pid is in it)."""
++    """This user's live polkit helpers with a readable unit name (the agent pid is in it), and
++    whether the root waiter runs under each (a root process's stat and comm are world-readable)."""
 +    found: list[HelperProc] = []
 +    for p in busy.polkit_helpers(table, uid):
 +        unit = parse_helper_unit(procs.cgroup(p.pid))
 +        if unit is not None and unit.uid == uid:
-+            found.append(HelperProc(pid=p.pid, start=p.start, unit=unit))
++            waiter = any((c := table.live(child)) is not None and c.comm == WAITER_COMM
++                         for child in table.children.get(p.pid, []))
++            found.append(HelperProc(pid=p.pid, start=p.start, unit=unit, waiter=waiter))
 +    return found
 +
 +
@@ -4692,10 +5328,26 @@ Modify `lib/turns.py` (a unified diff against the previous task's tree; `git app
 
 ```diff
 diff --git a/lib/turns.py b/lib/turns.py
-index fa6fe2b..1af646d 100644
+index 181c652..2693fb3 100644
 --- a/lib/turns.py
 +++ b/lib/turns.py
-@@ -430,6 +430,36 @@ class TurnList:
+@@ -217,6 +217,15 @@ def flock_held(path: Path) -> bool:
+     return any(not waiting for _pid, _path, waiting in fido_locks.parse_locks({key: str(path)}, lines))
+ 
+ 
++def ended_ticks(ended: float) -> int:
++    """A wall-clock time as process start ticks (field 22 of /proc/<pid>/stat: clock ticks after
++    boot), to compare with helpers' start times; 0 for 0."""
++    if ended <= 0:
++        return 0
++    boot = time.clock_gettime(time.CLOCK_BOOTTIME) - (time.time() - ended)
++    return max(0, int(boot * os.sysconf("SC_CLK_TCK")))
++
++
+ def is_tombstone(entry: PolkitEntry) -> bool:
+     return entry["state"] == "done" or entry["cancelled"]
+ 
+@@ -458,6 +467,54 @@ class TurnList:
              self._write(self._path(seq), json.dumps(entry))
              return True
  
@@ -4709,24 +5361,42 @@ index fa6fe2b..1af646d 100644
 +            return 0, 0
 +        return start, nr
 +
-+    def claim_helpers(self, seq: int, candidates: Sequence[tuple[int, int, int]]) -> PolkitEntry | None:
-+        """Add to request `seq` each candidate helper (pid, start, counter) that no entry lists and
-+        that is newer than the high-water mark, in connection order; advance the mark. The caller
-+        passes only helpers of its own agent and uid. So each helper is claimed by exactly one
-+        request, and an orphan of an earlier request is never adopted. None if `seq` is gone."""
++    def claim_helpers(self, seq: int, candidates: Sequence[tuple[int, int, int]], *,
++                      state: PolkitState | None = None) -> PolkitEntry | None:
++        """Add to request `seq` the candidate helpers (pid, start, counter) that are its own; set
++        `state` in the same write (so its waiter never sees the helper listed with a stale state).
++
++        The caller passes only helpers of its own agent and uid. A candidate is taken when no entry
++        lists it, it is newer than the high-water mark, and it started after the newest tombstone
++        of the same agent ended (a lingering helper of an earlier request is never adopted). The
++        first claim takes only the newest candidate; later ones (a wrong password restarts the PAM
++        session on the same request) only candidates newer than the request's current helper.
++        Order and "newest" are by (start ticks, counter), the waiter's `current_key`. The mark
++        advances. None if `seq` is gone or a tombstone (a tombstone never claims)."""
 +        with self.locked():
 +            entry = read_entry(self._path(seq))
 +            if entry is None or entry["kind"] != "polkit" or is_tombstone(entry):
 +                return None
-+            listed = {(h[0], h[1]) for e in self._all() if e["kind"] == "polkit" for h in e["helpers"]}
++            everything = self._all()
++            listed = {(h[0], h[1]) for e in everything if e["kind"] == "polkit" for h in e["helpers"]}
++            floor = max((ended_ticks(e.get("ended", 0.0)) for e in everything
++                         if e["kind"] == "polkit" and is_tombstone(e) and e["agent"][0] == entry["agent"][0]),
++                        default=0)
 +            mark = self._mark()
-+            new = sorted((c for c in candidates if (c[0], c[1]) not in listed and (c[1], c[2]) > mark),
-+                         key=lambda c: (c[1], c[2]))
-+            if not new:
-+                return entry
-+            entry["helpers"] = [*entry["helpers"], *([pid, start, nr] for pid, start, nr in new)]
-+            self._write(self.dir / ".helpers", f"{new[-1][1]} {new[-1][2]}")
-+            self._write(self._path(seq), json.dumps(entry))
++            new = sorted((c for c in candidates if (c[0], c[1]) not in listed and (c[1], c[2]) > mark
++                          and c[1] >= floor), key=lambda c: (c[1], c[2]))
++            if entry["helpers"]:
++                newest = max((h[1], h[2]) for h in entry["helpers"])
++                new = [c for c in new if (c[1], c[2]) > newest]
++            else:
++                new = new[-1:]
++            if new:
++                entry["helpers"] = [*entry["helpers"], *([pid, start, nr] for pid, start, nr in new)]
++                self._write(self.dir / ".helpers", f"{new[-1][1]} {new[-1][2]}")
++            if new or state is not None:
++                if state is not None:
++                    entry["state"] = state
++                self._write(self._path(seq), json.dumps(entry))
 +            return entry
 +
      def get(self, seq: int) -> AnyEntry | None:
@@ -4742,7 +5412,7 @@ make gate
 make test
 ```
 
-Expected: `make gate` clean; `make test`: `395 passed`, `153 model tests pass`, `77 askpass model tests pass`, `all passed`.
+Expected: `make gate` clean; `make test`: `414 passed`, `153 model tests pass`, `77 askpass model tests pass`, `all passed`.
 
 - [ ] **Step 5: Commit**
 
@@ -4759,13 +5429,28 @@ Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>"
 
 One per polkit request, started by the card with the cookie and label on its first stdin line
 (never argv: every user can read `/proc/<pid>/cmdline`). It registers the request, claims its
-helpers, decides `waiting`/`turn` with `ready()`, prints one JSON line per change, posts and updates
-the waiting notification, cancels at the deadline, applies the narrowed mid-request rule, and ends
-on stdin EOF or SIGTERM by leaving a tombstone. The `Session` class holds every decision and is
-tested in-process against a fake world; `run()` is the stdin/stdout loop (tested as a program):
-it wakes on stdin, on an inotify open of a FIDO node, or every `key_scan` seconds. Any failure
-before or while waiting says `turn` (the card shows): a companion never keeps a card hidden by
-failing.
+helpers, decides with `ready()`, prints one JSON line per change, posts the waiting notification,
+cancels at the deadline, applies the narrowed mid-request rule, and ends on stdin EOF by leaving a
+tombstone. The `Session` class holds every decision and is tested in-process against a fake world;
+`run()` is the stdin/stdout loop (tested as a program).
+
+v2 (controller rulings 2, 4, 5; reviews F3/F-3, F4, F5, F9/F-2, m1):
+
+- **Hiding follows the spec.** The card is shown (`turn`) until this request's current helper is
+  claimed **and** its root waiter is seen running under it, and only then, if `may_hide`, does it
+  say `waiting` (hide). No hidden period before the claim. So a card can show for a moment and then
+  hide (the claim arrives after the first show; Task 3 estimates and Task 18 records how long).
+  With nothing claimed after `claim_wait`, or a waiter that stops running while hidden, the turn is
+  for good.
+- **stdin is buffered properly:** words written right after the start line in the same read (a
+  `pam`, a `cancel`) are kept; stdin is read before every tick, so an EOF is seen before any helper
+  is looked at.
+- **Only EOF ends the flow.** An internal error shows the card (`turn`, reason `error: …`) and exits
+  leaving the entry as it is (not a tombstone); SIGTERM exits the same way, silently. The waiter
+  then sees a dead companion and runs `pam_u2f` (exit 1).
+- **Claiming:** only before the turn, or in it for `claim_wait` after a `restart` line (the card
+  sends it on `authenticationFailed`); never after a cancel. A finishing companion therefore never
+  takes the next request's helper.
 
 **Files:**
 - Modify: `lib/auth_turn_cli.py`
@@ -4773,9 +5458,9 @@ failing.
 - Test (create): `tests/test_polkit_session.py`
 
 **Interfaces:**
-- Consumes: `turns` (`register_polkit`, `claim_helpers`, `update_polkit`, `live`, `ready`, `is_tombstone`), `keyuse` (`look`, `helper_procs`, `Debounce`, `Look.busy/taken`, `KeyUser`), `notices` (`WaitingNotice`, wording, `new_token`), `events.event`, `system_checks.may_hide`, `keywatch.KeyWatch`, `keys.watch_paths`, `settings.seconds("claim_wait"|"cancel_ack"|"polkit_limit"|"key_scan")`.
-- Produces (`polkit_session`): `ENTRY`; `World(helpers: tuple[HelperProc, ...], look: Look)`; `read_world(tl, uid, debounce) -> World`; `Session(tl, entry, *, may_hide: tuple[bool, str], notice, emit: Callable[[dict[str, object]], None], now=time.time, claim_wait=None, cancel_ack=None)` with `.tick(world)`, `.line(text)`, `.end()`, `.go(reason)`, `.cancel(reason, v=None, taker="")`, `.state`, `.finished`, `.seq`; `prune_stale(tl)`; `read_first_line(fd, timeout) -> dict[str, str] | None`; `split_lines(data: bytes) -> tuple[list[str], bytes]`; `run(stdin=0, stdout=1) -> int`. CLI `auth-turn polkit-session`.
-- Protocol: stdin `{"cookie", "label", "actionId"}` then `pam` / `cancel` / EOF; stdout `{"state": "waiting"|"turn"|"cancelled"|"done", "place", "blockedBy", "waitedMs", "reason"}` (reasons: `ready`, `pam`, `no helper claimed`, `the key is in use by this request`, a `may_hide` reason, `entry gone`, `limit`, `taken`, `user`, `error: …`, `no start line`, `no entry: …`).
+- Consumes: `turns` (`register_polkit`, `claim_helpers(state=)`, `update_polkit`, `get`, `live`, `ready`, `is_tombstone`), `pam_waiter.current_key`, `keyuse` (`look`, `helper_procs` with `.waiter`, `Debounce`, `Look.busy/taken`, `KeyUser`), `notices` (`WaitingNotice`, `sweep`, wording, `new_token`), `events.event/dismiss`, `system_checks.may_hide(agent=)`, `keywatch.KeyWatch`, `keys.watch_paths`, `settings.seconds("claim_wait"|"cancel_ack"|"polkit_limit"|"key_scan")`.
+- Produces (`polkit_session`): `ENTRY`; `World(helpers: tuple[HelperProc, ...], look: Look)`; `read_world(tl, uid, debounce) -> World`; `Session(tl, entry, *, may_hide: tuple[bool, str], notice, emit: Callable[[dict[str, object]], None], now=time.time, claim_wait=None, cancel_ack=None)` with `.tick(world)`, `.line(text)`, `.end()` (EOF only), `.fail(reason)` (error/SIGTERM: no tombstone), `.go(reason)`, `.show(reason)`, `.cancel(reason, v=None, taker="")`, `.state` (`starting`/`waiting`/`turn`/`cancelled`), `.finished`, `.seq`; `prune_stale(tl)`; `read_first_line(fd, timeout) -> tuple[dict[str, str] | None, bytes]`; `split_lines(data: bytes) -> tuple[list[str], bytes]`; `Terminated`; `run(stdin=0, stdout=1) -> int`. CLI `auth-turn polkit-session`.
+- Protocol: stdin `{"cookie", "label", "actionId"}` then `pam` / `restart` / `cancel` / EOF; stdout `{"state": "waiting"|"turn"|"cancelled"|"done", "place", "blockedBy", "waitedMs", "reason"}` (reasons include `no helper with a running waiter claimed yet` for the provisional show, `ready`, `pam`, `no helper claimed`, `the PAM waiter is not running`, `the key is in use by this request`, a `may_hide` reason, `entry gone`, `limit`, `taken`, `user`, `error: …`, `no start line`, `no entry: …`).
 
 - [ ] **Step 1: Write the failing tests**
 
@@ -4828,14 +5513,14 @@ class Toasts:
         self.sent: list[tuple[str, str, list[str]]] = []
         self.dismissed: list[str] = []
 
-    def send(self, summary: str, body: str, *, urgency: str = "normal", replace: int | None = None,
-             click: Sequence[str] = ()) -> int | None:
+    def send(self, summary: str, body: str, *, urgency: str = "normal", click: Sequence[str] = ()) -> int | None:
         assert urgency == "critical"
         self.sent.append((summary, body, list(click)))
         return 5
 
-    def dismiss(self, token: str) -> None:
+    def dismiss(self, token: str) -> bool:
         self.dismissed.append(token)
+        return True
 
 
 class Harness:
@@ -4853,17 +5538,19 @@ class Harness:
                                               cancel_ack=1.0)
 
     def world(self, *, helpers: Sequence[tuple[int, int, int, int]] = (), busy: Sequence[keyuse.External] = (),
-              locked: Sequence[tuple[int, int]] = ()) -> ps.World:
-        procs_ = tuple(keyuse.HelperProc(pid=p, start=s, unit=pam_waiter.HelperUnit(nr=n, peer=peer, uid=1000))
+              locked: Sequence[tuple[int, int]] = (), no_waiter: Sequence[int] = ()) -> ps.World:
+        procs_ = tuple(keyuse.HelperProc(pid=p, start=s, unit=pam_waiter.HelperUnit(nr=n, peer=peer, uid=1000),
+                                         waiter=p not in no_waiter)
                        for p, s, n, peer in helpers)
         users = tuple(keyuse.KeyUser(pid=p, start=s, comm="polkit-agent-he", use="lock") for p, s in locked)
         return ps.World(helpers=procs_, look=keyuse.Look(table=procs.Table(), users=users,
                                                          externals=tuple(busy), steady=tuple(busy), unlisted=()))
 
     def tick(self, after: float = 0.0, *, helpers: Sequence[tuple[int, int, int, int]] = (),
-             busy: Sequence[keyuse.External] = (), locked: Sequence[tuple[int, int]] = ()) -> None:
+             busy: Sequence[keyuse.External] = (), locked: Sequence[tuple[int, int]] = (),
+             no_waiter: Sequence[int] = ()) -> None:
         self.clock.t += after
-        self.session.tick(self.world(helpers=helpers, busy=busy, locked=locked))
+        self.session.tick(self.world(helpers=helpers, busy=busy, locked=locked, no_waiter=no_waiter))
 
     def states(self) -> list[tuple[object, object]]:
         return [(m["state"], m["reason"]) for m in self.out]
@@ -4891,16 +5578,73 @@ def test_helpers_of_another_agent_are_not_claimed(tmp_path: Path) -> None:
     h = Harness(tmp_path)
     h.tick(helpers=[(7001, 5001, 42, 999)], busy=[BRAVE])
     assert h.entry()["helpers"] == []
-    assert h.out == []                                        # nothing said yet: the card waits a moment
+    assert h.states() == [("turn", SHOWN)]                    # shown until its own helper is claimed
 
 
-def test_waiting_needs_a_claimed_helper_else_the_turn_after_the_claim_wait(tmp_path: Path) -> None:
+SHOWN = "no helper with a running waiter claimed yet"
+
+
+def test_shown_until_claimed_then_the_turn_for_good_after_the_claim_wait(tmp_path: Path) -> None:
+    """Controller ruling 2: no hidden period before the claim; the card is shown (turn)."""
     h = Harness(tmp_path)
     h.tick(busy=[BRAVE])
     h.tick(1.0, busy=[BRAVE])
-    assert h.out == []
+    assert h.states() == [("turn", SHOWN)]
     h.tick(1.1, busy=[BRAVE])
-    assert h.states() == [("turn", "no helper claimed")]
+    assert h.states() == [("turn", SHOWN), ("turn", "no helper claimed")]
+    h.tick(0.5, helpers=[MINE], busy=[BRAVE])                 # a claim now never hides it again
+    assert h.states()[-1] == ("turn", "no helper claimed")
+
+
+def test_shown_then_hidden_once_the_helper_and_its_waiter_are_seen(tmp_path: Path) -> None:
+    """The brief show-then-hide: the card shows at once, the claim (and the waiter) arrive later."""
+    h = Harness(tmp_path)
+    h.tick(busy=[BRAVE])
+    h.tick(0.1, helpers=[MINE], busy=[BRAVE], no_waiter=[7000])   # claimed; pam_exec not started yet
+    assert h.states() == [("turn", SHOWN)]
+    assert h.entry()["helpers"] == [[7000, 5000, 41]]
+    h.tick(0.1, helpers=[MINE], busy=[BRAVE])
+    assert [m["state"] for m in h.out] == ["turn", "waiting"]
+
+
+def test_a_waiter_that_stops_running_shows_the_card_for_good(tmp_path: Path) -> None:
+    h = Harness(tmp_path)
+    h.tick(helpers=[MINE], busy=[BRAVE])
+    assert h.states() == [("waiting", "")]
+    h.tick(2.5, helpers=[MINE], busy=[BRAVE], no_waiter=[7000])   # it crashed, or its alarm fired
+    assert h.states()[-1] == ("turn", "the PAM waiter is not running")
+
+
+def test_no_claim_in_the_turn_without_a_restart(tmp_path: Path) -> None:
+    """Plan review F9/F-2: a finishing companion must not take the next request's helper."""
+    h = Harness(tmp_path)
+    h.tick(helpers=[MINE])
+    assert h.states() == [("turn", "ready")]
+    nxt = (7100, 6000, 42, AGENT)                             # the next request's helper, EOF not read yet
+    h.tick(0.2, helpers=[MINE, nxt])
+    assert h.entry()["helpers"] == [[7000, 5000, 41]]
+
+
+def test_a_restart_lets_the_turn_claim_its_new_helper(tmp_path: Path) -> None:
+    h = Harness(tmp_path)
+    h.tick(helpers=[MINE])
+    h.session.line("restart")                                 # a wrong password: PAM starts over
+    again = (7100, 6000, 42, AGENT)
+    h.tick(0.2, helpers=[MINE, again])
+    assert h.entry()["helpers"] == [[7000, 5000, 41], [7100, 6000, 42]]
+    h.tick(3.0, helpers=[MINE, again, (7200, 7000, 43, AGENT)])   # long after: not any more
+    assert len(h.entry()["helpers"]) == 2
+
+
+def test_a_failure_shows_the_card_and_leaves_the_entry_for_the_fallback(tmp_path: Path) -> None:
+    """Controller ruling 4: an internal error or SIGTERM is not the end of the flow."""
+    h = Harness(tmp_path)
+    h.tick(helpers=[MINE], busy=[BRAVE])
+    h.session.fail("error: LockTimeout")
+    assert h.states()[-1] == ("turn", "error: LockTimeout")
+    e = h.entry()
+    assert not turns.is_tombstone(e)
+    assert e["state"] == "waiting"                             # the waiter falls back once we are gone
 
 
 def test_never_hides_without_the_waiter(tmp_path: Path) -> None:
@@ -5066,7 +5810,7 @@ def test_program_says_turn_and_tombstones_at_eof(tmp_path: Path) -> None:
     assert turns.TurnList().live() == []
 
 
-def test_program_sigterm_leaves_a_tombstone(tmp_path: Path) -> None:
+def test_program_sigterm_leaves_the_entry_for_the_waiters_fallback(tmp_path: Path) -> None:
     child = start()
     assert child.stdin is not None
     child.stdin.write(json.dumps({"cookie": "c1", "label": LABEL}).encode() + b"\n")
@@ -5076,7 +5820,21 @@ def test_program_sigterm_leaves_a_tombstone(tmp_path: Path) -> None:
     child.send_signal(signal.SIGTERM)
     assert child.wait(timeout=10) == 0
     e = turns.TurnList().get(seq)
-    assert e is None or (e["kind"] == "polkit" and turns.is_tombstone(e))
+    assert e is not None
+    assert e["kind"] == "polkit"
+    assert not turns.is_tombstone(e)                          # SIGTERM is not the end of the flow
+    assert turns.TurnList().live() == []                      # its companion is gone: not live
+
+
+def test_program_hears_words_sent_with_the_start_line(tmp_path: Path) -> None:
+    """Plan review F4/m1: the start line and `cancel` arrive in one read."""
+    child = start()
+    assert child.stdin is not None
+    child.stdin.write(json.dumps({"cookie": "c1", "label": LABEL}).encode() + b"\ncancel\n")
+    child.stdin.flush()
+    assert read_line(child)["state"] == "cancelled"
+    child.stdin.close()
+    assert child.wait(timeout=10) == 0
 
 
 def test_program_bad_first_line_shows_the_card(tmp_path: Path) -> None:
@@ -5111,9 +5869,31 @@ def test_program_dismisses_toasts_of_killed_companions(tmp_path: Path, monkeypat
     assert tl.get(stale["seq"]) is None
 
 
+def test_read_first_line_keeps_what_follows(tmp_path: Path) -> None:
+    r, w = os.pipe()
+    os.write(w, b'{"cookie": "c", "label": "L"}\npam\ncan')
+    first, rest = ps.read_first_line(r, 1.0)
+    os.close(r)
+    os.close(w)
+    assert first == {"cookie": "c", "label": "L"}
+    assert ps.split_lines(rest) == (["pam"], b"can")
+
+
 def test_split_lines() -> None:
     assert ps.split_lines(b"pam\ncan") == (["pam"], b"can")
     assert ps.split_lines(b"") == ([], b"")
+
+
+def test_a_polite_libfido2_waiter_never_cancels_across_a_close_and_reopen(tmp_path: Path) -> None:
+    """System review m8: libfido2 1.17 closes and reopens after winning the lock; a waiter queued
+    behind our helper shows as `waiting`, gone for a scan, then `waiting` again: no cancel."""
+    polite = keyuse.External(pid=77, start=1, comm="fido2-token", use="waiting", name="fido2-token",
+                             long_name="fido2-token (fido2-token, pid 77)")
+    h = Harness(tmp_path)
+    h.tick(helpers=[MINE])
+    for seen in ([polite], [], [polite]):
+        h.tick(0.25, helpers=[MINE], busy=seen, locked=[(7000, 5000)])
+    assert h.states() == [("turn", "ready")]
 ```
 
 - [ ] **Step 2: Run them to see them fail**
@@ -5175,31 +5955,36 @@ Create `lib/polkit_session.py`:
 
 The card starts one per request cookie, from beginFlow, and it lives until the request ends. It
 registers the request's entry, claims its helpers by unit instance name (agent pid = our
-Quickshell, uid ours, newer than the high-water mark), decides `waiting` / `turn` with the one
-ready rule, and tells the card. The root waiter only obeys what it writes.
+Quickshell, uid ours, newer than the high-water mark and than the agent's last tombstone),
+decides `waiting` / `turn` with the one ready rule, and tells the card. The root waiter only
+obeys what it writes.
 
 stdin (from the card):  first line  {"cookie": "...", "label": "Authorize running '...'", "actionId": "..."}
                         pam         a PAM conversation event: the card is shown, so this is the turn
+                        restart     PAM restarted on this request (a wrong password): a new helper
                         cancel      the card cancelled the flow (Escape, the lock screen)
-                        EOF         the request is over
+                        EOF         the flow ended
 stdout (to the card), one JSON line per change:
                         {"state": "waiting"|"turn"|"cancelled"|"done", "place": 2,
                          "blockedBy": "Brave (brave, pid 4120)", "waitedMs": 1800, "reason": "..."}
 
 Rules:
-- it never hides the card (says "waiting") unless the waiter is installed right above pam_u2f,
-  pam_u2f has `cue`, Quickshell is the patched build, and one of the request's helpers is claimed;
-  otherwise it says "turn" at once. Before the first claim it says nothing (the card waits a moment);
-  with nothing claimed after `claim_wait` it says "turn";
-- while waiting: after `notice_grace` a critical notification, updated in place, dismissed at the
-  turn, the end or a cancel; a click (auth-turn cancel) cancels;
+- the card is shown (`turn`) until this request's current helper is claimed and its root waiter
+  (auth-turn-pam) is seen running under it, and only then may it hide (`waiting`), and only if
+  `system_checks.may_hide` holds (the waiter installed right above pam_u2f with `cue`, no talking
+  module first, the running Quickshell is the patched build, the helper sandbox lets the waiter
+  see the list). So a card can show for a moment and then hide; with nothing claimed after
+  `claim_wait`, or a waiter that stops running, the turn is for good;
+- while waiting: after `notice_grace` a critical notification, replaced on change, dismissed at
+  the turn, the end or a cancel; a click (auth-turn cancel) cancels;
 - at the deadline (`polkit_limit` of total waiting): cancel, notify, log;
 - in its turn, while one of its helpers holds the key's flock, an outside program taking the key
-  (`lock` or `open`) cancels it; once pam_u2f is over, nothing outside cancels it any more;
+  (`lock` or `open`, debounced) cancels it; once pam_u2f is over, nothing outside cancels it;
 - a cancel is asked of the card first ("cancelled" on stdout); `cancelled: true` is written when
   the flow has ended (stdin EOF), or after `cancel_ack` at the latest;
-- EOF or SIGTERM: the entry becomes a tombstone (readers prune it once its helpers are gone) and
-  the toast goes away. At start, toasts of companions that were killed are dismissed.
+- only stdin EOF (the flow really ended) leaves a tombstone. An internal error, or SIGTERM, shows
+  the card and exits leaving the entry as it is: the waiter sees the companion gone and runs
+  pam_u2f. At start, toasts of companions and waiters that were killed are dismissed.
 """
 
 from __future__ import annotations
@@ -5223,7 +6008,8 @@ import procs
 import settings
 import system_checks
 from keywatch import KeyWatch
-from turns import PolkitEntry, TurnList, Verdict, is_tombstone, ready
+from pam_waiter import current_key
+from turns import PolkitEntry, PolkitState, TurnList, Verdict, is_tombstone, ready
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -5247,6 +6033,9 @@ def read_world(tl: TurnList, uid: int, debounce: keyuse.Debounce) -> World:
 
 
 class Session:
+    """One request's decisions. States: "starting" (shown, not claimed yet: it may still hide),
+    "waiting" (hidden), "turn" (shown for good), "cancelled" (asked the card to cancel), "done"."""
+
     def __init__(self, tl: TurnList, entry: PolkitEntry, *, may_hide: tuple[bool, str],
                  notice: notices.WaitingNotice, emit: Callable[[dict[str, object]], None],
                  now: Callable[[], float] = time.time, claim_wait: float | None = None,
@@ -5260,8 +6049,9 @@ class Session:
         self.claim_wait: float = settings.seconds("claim_wait") if claim_wait is None else claim_wait
         self.cancel_ack: float = settings.seconds("cancel_ack") if cancel_ack is None else cancel_ack
         self.state: str = "starting"
-        self.shown: tuple[str, int, str] | None = None
+        self.shown: tuple[str, int, str, str] | None = None
         self.cancel_at: float | None = None
+        self.restart_at: float | None = None
         self.marked: bool = False
         self.finished: bool = False
 
@@ -5273,6 +6063,9 @@ class Session:
         return max(0.0, self.now() - self.entry["since"])
 
     def _say(self, state: str, *, place: int = 0, blocked_by: str = "", reason: str = "") -> None:
+        if self.shown == (state, place, blocked_by, reason):
+            return
+        self.shown = (state, place, blocked_by, reason)
         self.emit({"state": state, "place": place, "blockedBy": blocked_by,
                    "waitedMs": round(self._waited() * 1000), "reason": reason})
 
@@ -5280,10 +6073,32 @@ class Session:
         mine = {(pid, start) for pid, start, _ in self.entry["helpers"]}
         return any(u.use == "lock" and (u.pid, u.start) in mine for u in world.look.users)
 
+    def _current_waiter_runs(self, world: World) -> bool:
+        """The request's current helper (newest by pam_waiter.current_key) is alive and its root
+        waiter runs under it: only then can a hidden card be sure the key does not prompt."""
+        if not self.entry["helpers"]:
+            return False
+        pid, start, nr = max(self.entry["helpers"], key=lambda h: current_key((h[0], h[1], h[2])))
+        return any(h.pid == pid and h.start == start and h.unit.nr == nr and h.waiter for h in world.helpers)
+
+    def _may_claim(self) -> bool:
+        """Only while this request can still have new helpers of its own: before the turn, or in it
+        for `claim_wait` after a PAM restart (a wrong password). Never after a cancel or the end, so
+        a finishing companion cannot take the next request's helper."""
+        if self.state in ("starting", "waiting"):
+            return True
+        return self.state == "turn" and self.restart_at is not None and self.now() - self.restart_at < self.claim_wait
+
     def go(self, reason: str) -> None:
-        """The turn: the card shows (the waiter sees state "turn" and runs pam_u2f)."""
+        """The turn for good: the card shows (the waiter sees state "turn" and runs pam_u2f)."""
         self.state = "turn"
         self.tl.update_polkit(self.seq, state="turn")
+        self.notice.close()
+        self._say("turn", reason=reason)
+
+    def show(self, reason: str) -> None:
+        """Shown for now (not claimed yet, or its waiter not seen yet); it may still hide."""
+        self.state = "starting"
         self.notice.close()
         self._say("turn", reason=reason)
 
@@ -5306,22 +6121,28 @@ class Session:
             self.marked = True
             self.tl.update_polkit(self.seq, cancelled=True, ended=self.now())
 
-    def tick(self, world: World) -> None:
-        if self.finished:
+    def _claim(self, world: World, state: PolkitState | None = None) -> None:
+        if not self._may_claim():
             return
         agent = self.entry["agent"][0]
         found = self.tl.claim_helpers(self.seq, [(h.pid, h.start, h.unit.nr) for h in world.helpers
-                                                 if h.unit.peer == agent])
+                                                 if h.unit.peer == agent], state=state)
         if found is not None:
             self.entry = found
+
+    def tick(self, world: World) -> None:
+        if self.finished:
+            return
         if self.state == "cancelled":
             if self.cancel_at is not None and self.now() - self.cancel_at >= self.cancel_ack:
                 self._mark_cancelled()
             return
-        if self.entry.get("cancel_requested", False):
+        current = self.tl.get(self.seq)
+        if current is not None and current["kind"] == "polkit" and current.get("cancel_requested", False):
             self.cancel("user")
             return
         if self.state == "turn":
+            self._claim(world)
             taken = world.look.taken()
             if taken and self._ours_hold_the_lock(world):
                 self.cancel("taken", taker=taken[0].name)
@@ -5333,25 +6154,27 @@ class Session:
             return
         v = ready(me, live, busy=world.look.busy())
         if v.ready:
+            self._claim(world, state="turn")
             self.go("ready")
-        elif self._ours_hold_the_lock(world):
+            return
+        self._claim(world)
+        if self._ours_hold_the_lock(world):
             self.go("the key is in use by this request")
         elif not self.may_hide[0]:
             self.go(self.may_hide[1])
-        elif not self.entry["helpers"]:
-            if self._waited() >= self.claim_wait:
-                self.go("no helper claimed")
+        elif not self._current_waiter_runs(world):
+            if self._waited() < self.claim_wait:
+                self.show("no helper with a running waiter claimed yet")
+            else:
+                self.go("no helper claimed" if not self.entry["helpers"] else "the PAM waiter is not running")
         elif self.now() >= self.entry["deadline"]:
             self.cancel("limit", v)
         else:
             self._wait(v)
 
     def _wait(self, v: Verdict) -> None:
-        blocked = notices.blocker(v)
-        if self.shown != ("waiting", v.place, blocked):
-            self.state = "waiting"
-            self.shown = ("waiting", v.place, blocked)
-            self._say("waiting", place=v.place, blocked_by=blocked)
+        self.state = "waiting"
+        self._say("waiting", place=v.place, blocked_by=notices.blocker(v))
         self.notice.update(self._waited(), notices.waiting_summary(self.entry, v.place),
                            notices.waiting_body(self.entry, v))
 
@@ -5359,11 +6182,13 @@ class Session:
         word = text.strip()
         if word == "pam" and self.state in ("starting", "waiting"):
             self.go("pam")
+        elif word == "restart":
+            self.restart_at = self.now()
         elif word == "cancel":
             self.cancel("user")
 
     def end(self) -> None:
-        """stdin EOF or SIGTERM: a tombstone, the toast gone. Idempotent."""
+        """stdin EOF: the flow really ended. A tombstone, the toast gone. Idempotent."""
         if self.finished:
             return
         self.finished = True
@@ -5373,37 +6198,54 @@ class Session:
         else:
             self.tl.update_polkit(self.seq, state="done", ended=self.now())
 
+    def fail(self, reason: str) -> None:
+        """An internal error, or SIGTERM, while the flow may still be live: show the card and stop,
+        leaving the entry as it is (not a tombstone). The companion then exits; its waiter sees a
+        dead companion and runs pam_u2f (exit 1); readers prune the entry once its helpers are gone."""
+        if self.finished:
+            return
+        self.finished = True
+        with contextlib.suppress(Exception):
+            self.notice.close()
+        if reason:
+            self._say("turn", reason=reason)
+
 
 def prune_stale(tl: TurnList) -> None:
-    """Toasts of companions that died without cleaning up (a plugin reload SIGKILLs them)."""
+    """Toasts of companions that died without cleaning up (a plugin reload SIGKILLs them), and any
+    other waiter's leftover toast (notices.sweep)."""
     for e in tl.entries():
         if e["kind"] == "polkit" and not is_tombstone(e) and not procs.alive(e["pid"], e["pid_start"]):
             events.dismiss(e["token"])
+    notices.sweep()
     tl.live()
 
 
-def read_first_line(fd: int, timeout: float) -> dict[str, str] | None:
+def read_first_line(fd: int, timeout: float) -> tuple[dict[str, str] | None, bytes]:
+    """The start line, and whatever followed it in the same reads (the card may write `pam` or
+    `cancel` right after it)."""
     deadline = time.monotonic() + timeout
     buf = b""
     while b"\n" not in buf and len(buf) < 8192:
         left = deadline - time.monotonic()
         if left <= 0:
-            return None
+            return None, b""
         ready_fds, _, _ = select.select([fd], [], [], left)
         if not ready_fds:
-            return None
+            return None, b""
         chunk = os.read(fd, 8192)
         if not chunk:
             break
         buf += chunk
+    first, _, rest = buf.partition(b"\n")
     try:
-        data: object = json.loads(buf.split(b"\n", 1)[0])
+        data: object = json.loads(first)
     except ValueError:
-        return None
+        return None, b""
     if not isinstance(data, dict):
-        return None
+        return None, b""
     fields = {str(k): str(v) for k, v in cast("dict[object, object]", data).items()}
-    return fields if fields.get("cookie") and fields.get("label") else None
+    return (fields if fields.get("cookie") and fields.get("label") else None), rest
 
 
 def split_lines(data: bytes) -> tuple[list[str], bytes]:
@@ -5419,13 +6261,17 @@ def _emitter(out: int) -> Callable[[dict[str, object]], None]:
     return emit
 
 
+class Terminated(BaseException):
+    """SIGTERM (the shell or the plugin going away): not the end of the flow."""
+
+
 def _term(signum: int, frame: FrameType | None) -> None:
-    raise SystemExit(0)
+    raise Terminated
 
 
 def run(stdin: int = 0, stdout: int = 1) -> int:
     emit = _emitter(stdout)
-    first = read_first_line(stdin, FIRST_LINE_WAIT)
+    first, pending = read_first_line(stdin, FIRST_LINE_WAIT)
     if first is None:
         emit({"state": "turn", "place": 0, "blockedBy": "", "waitedMs": 0, "reason": "no start line"})
         return 2
@@ -5445,34 +6291,41 @@ def run(stdin: int = 0, stdout: int = 1) -> int:
         emit({"state": "turn", "place": 0, "blockedBy": "", "waitedMs": 0, "reason": f"no entry: {e}"})
         return 1
     click = [str(ENTRY), "cancel", "--seq", str(entry["seq"]), "--start", str(entry["pid_start"])]
-    session = Session(tl, entry, may_hide=system_checks.may_hide(),
+    session = Session(tl, entry, may_hide=system_checks.may_hide(agent=agent.pid),
                       notice=notices.WaitingNotice(token, click), emit=emit)
     uid = os.getuid()
     debounce = keyuse.Debounce()
     watch = KeyWatch()
-    pending: bytes = b""
+    eof = False
     try:
+        lines, pending = split_lines(pending)
+        for text in lines:
+            session.line(text)
         while not session.finished:
+            # stdin first: an EOF (the flow ended) must be seen before any helper is looked at, so
+            # a finishing companion never claims the next request's helper.
+            if select.select([stdin], [], [], 0)[0]:
+                chunk = os.read(stdin, 4096)
+                if not chunk:
+                    eof = True
+                    break
+                lines, pending = split_lines(pending + chunk)
+                for text in lines:
+                    session.line(text)
             session.tick(read_world(tl, uid, debounce))
             watch.ensure(keys.watch_paths())
             fds = [stdin] + ([watch.fd] if watch.fd >= 0 else [])
             readable: list[int] = select.select(fds, [], [], settings.seconds("key_scan"))[0]
             if watch.fd in readable:
                 watch.wait(0)
-            if stdin in readable:
-                chunk = os.read(stdin, 4096)
-                if not chunk:
-                    break
-                lines, pending = split_lines(pending + chunk)
-                for text in lines:
-                    session.line(text)
-    except Exception as e:  # show the card rather than leave it hidden
-        if session.state in ("starting", "waiting"):
-            with contextlib.suppress(Exception):
-                session.go(f"error: {e}")
+    except Terminated:
+        session.fail("")
+    except Exception as e:  # show the card; leave the entry for the waiter's fallback
+        session.fail(f"error: {e}")
     finally:
-        with contextlib.suppress(Exception):
-            session.end()
+        if eof:
+            with contextlib.suppress(Exception):
+                session.end()
         watch.close()
     return 0
 
@@ -5496,7 +6349,7 @@ make gate
 make test
 ```
 
-Expected: `make gate` clean; `make test`: `415 passed`, `153 model tests pass`, `77 askpass model tests pass`, `all passed`.
+Expected: `make gate` clean; `make test`: `442 passed`, `153 model tests pass`, `77 askpass model tests pass`, `all passed`.
 
 - [ ] **Step 5: Commit**
 
@@ -5515,20 +6368,24 @@ Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>"
 `authenticationRequestStarted`, whichever comes first) starts one companion per cookie, tied to
 that flow object and never ended by `flowChanged`: it ends when its own flow completes (stdin EOF),
 or when the flow object goes away. At plugin load, a flow that is already active is begun too.
-While the companion says `waiting`, `dialogVisible` is false: the `PanelWindow` is unmapped (no
-layer, scrim, focus or keyboard grab). **Any PAM conversation event** (`isResponseRequired`,
-`inputPrompt`, `supplementaryMessage`, `supplementaryIsError`, `responseVisible`, `failed`,
-`authenticationFailed`, or content already there when the flow begins) shows the card at once and
-tells the companion (`pam`). A card that appears after more than 1 s hidden ignores keys for
-400 ms, then clears its field. The lock-screen check runs while `polkitAgent.isActive`, hidden or
-not. A cancel from the companion (limit, mid-request, a notification click) cancels the flow and
-closes without flashing a card that was hidden. In its turn the card shows a queue line from
-`auth-turn list --json`. Without `InstallPaths.authTurn` (a card loaded from the repo) or with a
-companion that dies, the card behaves as today.
+The card shows at once; while the companion says `waiting` (claimed helper, running waiter),
+`dialogVisible` is false: the `PanelWindow` is unmapped (no layer, scrim, focus or keyboard grab).
+**Any PAM conversation event** (`isResponseRequired`, `inputPrompt`, `supplementaryMessage`,
+`supplementaryIsError`, `responseVisible`, `failed`, `authenticationFailed`, or content already
+there when the flow begins: `PolkitModel.pamSpoke`) shows the card at once and tells the companion
+(`pam`). A wrong password also sends `restart`. A card that appears after more than 1 s hidden
+ignores keys for 400 ms, then clears its field. The lock-screen check runs while
+`polkitAgent.isActive`, hidden or not. A cancel from the companion closes without flashing a card
+that was hidden. In its turn the card shows a queue line from `auth-turn list --json`. Without
+`InstallPaths.authTurn`, or with a companion that dies, the card behaves as today.
 
-The visibility, start line, message parsing, guard and queue rules are pure functions in
-`PolkitModel.js`, tested with `node`; the QML only wires them. Check the QML's syntax with
-`qmlformat`; it runs for real only in Tasks 17 and 18.
+v2: no hidden start window (`COMPANION_START_MS` is gone: controller ruling 2). The start line is
+written as soon as the process object exists (`Process.write` is dropped until then) and always
+before any other word (`startWritten`; system review m1). The safety wiring, which QML alone can
+only syntax-check, is pinned by `tests/test_polkit_card_wiring.py`: every PAM signal handler calls
+`root.pamEvent()`, `beginFlow` checks `pamSpoke`, one companion per cookie, the cookie on stdin,
+no window while hidden, the lock check while active, the input guard on keys and submit
+(fidelity F-4). It runs for real only in Tasks 17 and 18.
 
 **Files:**
 - Modify: `install.py`
@@ -5537,10 +6394,11 @@ The visibility, start line, message parsing, guard and queue rules are pure func
 - Modify: `polkit-dialog/PolkitModel.js`
 - Test (modify): `polkit-dialog/test-model.js`
 - Test (modify): `tests/test_install.py`
+- Test (create): `tests/test_polkit_card_wiring.py`
 
 **Interfaces:**
-- Consumes: `auth-turn polkit-session` (Task 10 protocol), `auth-turn list --json`, Quickshell `AuthFlow` (`cookie`, `message`, `actionId`, `isCompleted`, change signals), `PolkitModel.authorizationLabel`.
-- Produces: `PolkitModel.js` `COMPANION_START_MS = 2500`, `INPUT_GUARD_MS = 400`, `companionStartLine(cookie, message, actionId) -> string`, `companionMessage(line) -> object | null`, `cardVisible({previewing, closing, shownBeforeClose, active, pamSeen, companion, startExpired}) -> bool`, `inputGuardMs(hiddenMs) -> number`, `queueEntries(text)`, `nextLine(entries)`, `previewState(p).queue`, `cardMessages({..., queue})`; `polkit-dialog/InstallPaths.js` (`var authTurn = ""`); `install.PLUGIN_GENERATED["ntw.polkit"]["InstallPaths.js"]`. QML: properties `companionState`, `pamSeen`, `companionStartExpired`, `hiddenSinceMs`, `inputGuard`, `shownBeforeClose`, `companions`, `queueText`; functions `startCompanion(flow)`, `currentCompanion()`, `companionSaid(cookie, line)`, `companionExited(cookie)`, `pamEvent()`, `cancelFromCompanion(reason)`, `startClosing()`; component `companionComponent` (`send(word)`, `finish()`, property `said`).
+- Consumes: `auth-turn polkit-session` (Task 10 protocol), `auth-turn list --json`, Quickshell `AuthFlow` (`cookie`, `message`, `actionId`, `isCompleted`, change signals), Quickshell `Process` (`write`, `stdinEnabled`, `running`, `started`), `PolkitModel.authorizationLabel`.
+- Produces: `PolkitModel.js` `INPUT_GUARD_MS = 400`, `companionStartLine(cookie, message, actionId) -> string`, `companionMessage(line) -> object | null`, `cardVisible({previewing, closing, shownBeforeClose, active, pamSeen, companion}) -> bool`, `pamSpoke(flow) -> bool`, `inputGuardMs(hiddenMs) -> number`, `queueEntries(text)`, `nextLine(entries)`, `previewState(p).queue`, `cardMessages({..., queue})`; `polkit-dialog/InstallPaths.js` (`var authTurn = ""`); `install.PLUGIN_GENERATED["ntw.polkit"]["InstallPaths.js"]`. QML: properties `companionState`, `pamSeen`, `hiddenSinceMs`, `inputGuard`, `shownBeforeClose`, `companions`, `queueText`; functions `startCompanion(flow)`, `currentCompanion()`, `companionSaid(cookie, line)`, `companionExited(cookie)`, `pamEvent()`, `cancelFromCompanion(reason)`, `startClosing()`; component `companionComponent` (`writeStart()`, `send(word)`, `finish()`, properties `said`, `startWritten`).
 
 - [ ] **Step 1: Write the failing tests**
 
@@ -5548,10 +6406,10 @@ Modify `polkit-dialog/test-model.js` (a unified diff against the previous task's
 
 ```diff
 diff --git a/polkit-dialog/test-model.js b/polkit-dialog/test-model.js
-index 6da1c73..60c31ac 100644
+index 6da1c73..f004452 100644
 --- a/polkit-dialog/test-model.js
 +++ b/polkit-dialog/test-model.js
-@@ -234,4 +234,33 @@ check(m.friendlyName("fido2-token", 9), "fido2-token", "fido2 tool by its own na
+@@ -234,4 +234,39 @@ check(m.friendlyName("fido2-token", 9), "fido2-token", "fido2 tool by its own na
  check(m.friendlyName("bitwarden", 9), "bitwarden (pid 9)", "unknown: name and pid")
  check(m.friendlyName("bitwarden"), "bitwarden", "unknown without a pid")
  
@@ -5564,9 +6422,8 @@ index 6da1c73..60c31ac 100644
 +check(m.companionMessage('{"state":"bogus"}'), null, "unknown state ignored")
 +check(m.companionMessage("not json"), null, "garbage ignored")
 +const vis = (o) => m.cardVisible(Object.assign({previewing: false, closing: false, shownBeforeClose: false,
-+  active: true, pamSeen: false, companion: "", startExpired: false}, o))
-+check(vis({}), false, "starting: hidden for a moment")
-+check(vis({startExpired: true}), true, "a silent companion: shown")
++  active: true, pamSeen: false, companion: ""}, o))
++check(vis({}), true, "nothing said yet: shown (no hidden period before the claim)")
 +check(vis({companion: "waiting"}), false, "waiting: no window")
 +check(vis({companion: "waiting", pamSeen: true}), true, "a PAM message while waiting shows the card")
 +check(vis({companion: "turn"}), true, "turn: shown")
@@ -5576,6 +6433,13 @@ index 6da1c73..60c31ac 100644
 +check(vis({closing: true, shownBeforeClose: false}), false, "closing a hidden request: no flash")
 +check(vis({closing: true, shownBeforeClose: true, active: false}), true, "closing a shown card: fades as today")
 +check(vis({previewing: true, active: false}), true, "preview")
++check(vis({companion: "turn"}) && !vis({companion: "waiting"}), true, "show, then hide once claimed")
++check(m.pamSpoke(null), false, "no flow")
++check(m.pamSpoke({isResponseRequired: false, inputPrompt: "", supplementaryMessage: "", failed: false}), false, "silent flow")
++check(m.pamSpoke({isResponseRequired: true}), true, "a prompt")
++check(m.pamSpoke({inputPrompt: "Password: "}), true, "a prompt text")
++check(m.pamSpoke({supplementaryMessage: "Please touch the FIDO authenticator."}), true, "the cue")
++check(m.pamSpoke({failed: true}), true, "a failure")
 +check(m.inputGuardMs(1500), 400, "guard after a long hidden wait")
 +check(m.inputGuardMs(200), 0, "no guard for a card shown at once")
 +const queue = '{"entries":[{"seq":1,"kind":"polkit","state":"turn","label":"a","requester":"r"},{"seq":2,"kind":"ssh","state":"waiting","label":"root@h","requester":"claude (pid 1)"},{"seq":3,"kind":"pkexec","state":"waiting","label":"pkexec x","requester":""}]}'
@@ -5612,14 +6476,81 @@ index 3ac3373..7e7c512 100644
  
 ```
 
+Create `tests/test_polkit_card_wiring.py`:
+
+```python
+"""The polkit card's QML wiring that the safety rules rest on (plan review F-4): QML runs only in
+the live shell, so these read PolkitAgent.qml and pin what each handler must call."""
+
+from __future__ import annotations
+
+import re
+from pathlib import Path
+
+import pytest
+
+QML = (Path(__file__).resolve().parent.parent / "polkit-dialog/PolkitAgent.qml").read_text()
+
+
+def body(name: str) -> str:
+    """The text of a QML/JS function or handler, up to the next one."""
+    m = re.search(rf"function {name}\(|{name}:\s*\{{", QML)
+    assert m is not None, name
+    rest = QML[m.end():]
+    nxt = re.search(r"\n\s*(function \w+\(|on\w+:\s*[\{\w])", rest)
+    return rest[: nxt.start()] if nxt else rest
+
+
+@pytest.mark.parametrize("handler", ["onIsResponseRequiredChanged", "onInputPromptChanged",
+                                     "onResponseVisibleChanged", "onSupplementaryMessageChanged",
+                                     "onSupplementaryIsErrorChanged", "onFailedChanged", "onAuthenticationFailed"])
+def test_every_pam_conversation_signal_shows_the_card(handler: str) -> None:
+    assert "root.pamEvent()" in body(handler)
+
+
+def test_a_flow_that_already_spoke_shows_the_card_when_it_begins() -> None:
+    begin = body("beginFlow")
+    assert "PolkitModel.pamSpoke(polkitAgent.flow)" in begin
+    assert begin.index("startCompanion(") < begin.index("PolkitModel.pamSpoke(")
+
+
+def test_one_companion_per_cookie_and_flows_active_at_load() -> None:
+    start = body("startCompanion")
+    assert "if (companions[cookie]) return companions[cookie]" in start
+    assert "Component.onCompleted: if (polkitAgent.isActive && polkitAgent.flow) beginFlow()" in QML
+
+
+def test_the_cookie_travels_on_stdin_and_the_start_line_goes_first() -> None:
+    assert 'command: [InstallPaths.authTurn, "polkit-session"]' in QML
+    write_start = body("writeStart")
+    assert write_start.index("proc.write(startLine)") < write_start.index("pending[i]")
+    assert "if (startWritten) proc.write(word" in body("send")
+
+
+def test_hidden_means_no_window_and_the_lock_check_runs_while_active() -> None:
+    assert "visible: root.dialogVisible" in QML
+    assert "running: polkitAgent.isActive && !root.closing && !root.previewing" in QML
+    assert "if (previewing || closing || !polkitAgent.isActive) return" in body("blockWhileLocked")
+
+
+def test_the_input_guard_blocks_keys_and_submit() -> None:
+    assert "if (previewing || inputGuard) return" in body("submitResponse")
+    assert QML.count("if (root.inputGuard) {") == 2
+    assert "readOnly: root.submitted || root.errorFlash || root.inputGuard" in QML
+
+
+def test_a_wrong_password_tells_the_companion() -> None:
+    assert 'c.send("restart")' in body("onAuthenticationFailed")
+```
+
 - [ ] **Step 2: Run them to see them fail**
 
 ```bash
 (cd polkit-dialog && node test-model.js)
-OMARCHY_AUTH_PROMPTS_TEST=1 uv run pytest -q tests/test_install.py
+OMARCHY_AUTH_PROMPTS_TEST=1 uv run pytest -q tests/test_install.py tests/test_polkit_card_wiring.py
 ```
 
-Expected: FAIL — `TypeError: m.companionStartLine is not a function`; `test_polkit_plugin_starts_the_installed_companion` fails (no `InstallPaths.js` in the installed `ntw.polkit`).
+Expected: FAIL — `TypeError: m.companionStartLine is not a function`; 14 failed: `test_polkit_plugin_starts_the_installed_companion` (no `InstallPaths.js` in the installed `ntw.polkit`) and the wiring tests (no `pamEvent`, `startCompanion`, `writeStart` in the C1 card).
 
 - [ ] **Step 3: Implement**
 
@@ -5655,7 +6586,7 @@ Modify `polkit-dialog/PolkitAgent.qml` (a unified diff against the previous task
 
 ```diff
 diff --git a/polkit-dialog/PolkitAgent.qml b/polkit-dialog/PolkitAgent.qml
-index 86d3210..a5f1c20 100644
+index 86d3210..cf19fd5 100644
 --- a/polkit-dialog/PolkitAgent.qml
 +++ b/polkit-dialog/PolkitAgent.qml
 @@ -6,6 +6,7 @@ import Quickshell.Wayland
@@ -5672,12 +6603,12 @@ index 86d3210..a5f1c20 100644
    property var previewSaved: ({})
 -  readonly property bool dialogVisible: polkitAgent.isActive || closing || previewing
 +  // C2: each request has a companion (auth-turn polkit-session, one per cookie) that decides whether
-+  // its card is up. While it says "waiting" there is no window at all: no layer, scrim, focus or
-+  // keyboard grab. Any PAM conversation event shows the card at once, whatever the companion says
++  // its card is up. The card shows at once; it hides only while the companion says "waiting" (its
++  // helper claimed and the root waiter seen running): no layer, scrim, focus or keyboard grab then.
++  // Any PAM conversation event shows the card at once, whatever the companion says
 +  // (PolkitModel.cardVisible): PAM speaks only after the root waiter let pam_u2f run or skipped it.
 +  property string companionState: ""
 +  property bool pamSeen: false
-+  property bool companionStartExpired: false
 +  property real hiddenSinceMs: 0
 +  property bool inputGuard: false
 +  property bool shownBeforeClose: false
@@ -5685,7 +6616,7 @@ index 86d3210..a5f1c20 100644
 +  property string queueText: ""
 +  readonly property bool dialogVisible: PolkitModel.cardVisible({previewing: previewing, closing: closing,
 +    shownBeforeClose: shownBeforeClose, active: polkitAgent.isActive, pamSeen: pamSeen,
-+    companion: companionState, startExpired: companionStartExpired})
++    companion: companionState})
    // We show one method at a time. Fingerprint owns the dialog while PAM is
    // waiting on the reader (lid open, sensor enrolled); the moment PAM asks for
    // a password — including immediately when the lid is shut and the clamshell
@@ -5715,21 +6646,19 @@ index 86d3210..a5f1c20 100644
      previewing = true
      Qt.callLater(refocus)
      return "ok"
-@@ -319,11 +337,184 @@ Item {
+@@ -319,11 +337,189 @@ Item {
      passwordInput.text = ""
      refreshLidState()
      requestStartedMs = Date.now()
 +    pamSeen = false
 +    inputGuard = false
-+    companionStartExpired = false
 +    hiddenSinceMs = Date.now()
 +    var companion = startCompanion(polkitAgent.flow)
 +    companionState = companion ? companion.said : "none"
-+    companionStartTimer.restart()
      refreshSecurityKeyDevices()
      syncFromFlow()
 +    // Quickshell starts PAM before QML hears of the request: it may have spoken already.
-+    if (currentSupplementary !== "" || currentPrompt !== "" || responseRequired) pamEvent()
++    if (PolkitModel.pamSpoke(polkitAgent.flow)) pamEvent()
      Qt.callLater(refocus)
    }
  
@@ -5810,7 +6739,11 @@ index 86d3210..a5f1c20 100644
 +  // A card that appears after a hidden wait ignores keys for a moment, then clears its field, so
 +  // typing meant for another window never lands in it.
 +  onDialogVisibleChanged: {
-+    if (!dialogVisible || previewing || closing || !polkitAgent.isActive) return
++    if (!dialogVisible) {
++      if (polkitAgent.isActive && !closing) hiddenSinceMs = Date.now()
++      return
++    }
++    if (previewing || closing || !polkitAgent.isActive) return
 +    var guard = PolkitModel.inputGuardMs(Date.now() - hiddenSinceMs)
 +    if (guard > 0) {
 +      inputGuard = true
@@ -5830,13 +6763,6 @@ index 86d3210..a5f1c20 100644
 +    }
 +  }
 +
-+  Timer {
-+    id: companionStartTimer
-+    interval: PolkitModel.COMPANION_START_MS
-+    repeat: false
-+    onTriggered: root.companionStartExpired = true
-+  }
-+
 +  Component {
 +    id: companionComponent
 +
@@ -5847,18 +6773,30 @@ index 86d3210..a5f1c20 100644
 +      property string startLine: ""
 +      property string said: ""   // the last state it said (an Item's own `state` is taken)
 +      property bool ended: false
++      property bool startWritten: false
 +      property var pending: []
++
++      // The start line goes first, then any word sent before it (a PAM event or a cancel can come
++      // before the process has started): Process.write is dropped until the process exists.
++      function writeStart() {
++        if (startWritten || !proc.running) return
++        startWritten = true
++        proc.write(startLine)
++        for (var i = 0; i < pending.length; i++) proc.write(pending[i] + "\n")
++        pending = []
++        if (ended) proc.stdinEnabled = false
++      }
 +
 +      function send(word) {
 +        if (ended) return
-+        if (proc.running) proc.write(word + "\n")
++        if (startWritten) proc.write(word + "\n")
 +        else pending = pending.concat([word])
 +      }
 +
 +      function finish() {
 +        if (ended) return
 +        ended = true
-+        proc.stdinEnabled = false   // EOF: the request is over
++        if (startWritten) proc.stdinEnabled = false   // EOF: the request is over
 +      }
 +
 +      Process {
@@ -5868,12 +6806,7 @@ index 86d3210..a5f1c20 100644
 +        stdout: SplitParser {
 +          onRead: function(data) { root.companionSaid(companion.cookie, data) }
 +        }
-+        onStarted: {
-+          write(companion.startLine)
-+          for (var i = 0; i < companion.pending.length; i++) write(companion.pending[i] + "\n")
-+          companion.pending = []
-+          if (companion.ended) stdinEnabled = false
-+        }
++        onStarted: companion.writeStart()
 +        onExited: root.companionExited(companion.cookie)
 +      }
 +
@@ -5893,14 +6826,17 @@ index 86d3210..a5f1c20 100644
 +        onTriggered: if (!companion.flowObj || companion.flowObj.isCompleted) companion.finish()
 +      }
 +
-+      Component.onCompleted: proc.running = true
++      Component.onCompleted: {
++        proc.running = true
++        writeStart()   // the process object exists at once unless the shell is still reloading
++      }
 +    }
 +  }
 +
    // Switching between the waiting icon and the field hides the item that had
    // focus (e.g. "Wrong" clears back to the key icon while PAM waits again), so
    // move focus explicitly or Escape stops reaching keyCatcher.
-@@ -338,7 +529,7 @@ Item {
+@@ -338,7 +534,7 @@ Item {
    }
  
    function submitResponse() {
@@ -5909,7 +6845,7 @@ index 86d3210..a5f1c20 100644
      var flow = polkitAgent.flow
      if (!flow || !flow.isResponseRequired) return
      pinSubmitted = pinRequested
-@@ -359,7 +550,7 @@ Item {
+@@ -359,7 +555,7 @@ Item {
    }
  
    function blockWhileLocked() {
@@ -5918,7 +6854,7 @@ index 86d3210..a5f1c20 100644
      var label = authorizationLabel(currentMessage)
      console.log("omarchy polkit: request cancelled while the session is locked: " + label)
      blockedWhileLocked = blockedWhileLocked.concat([label])
-@@ -396,9 +587,10 @@ Item {
+@@ -396,9 +592,10 @@ Item {
      var flow = polkitAgent.flow
      passwordInput.text = ""
      submitted = false
@@ -5931,7 +6867,7 @@ index 86d3210..a5f1c20 100644
    }
  
    function triggerFailureFeedback() {
-@@ -461,9 +653,10 @@ Item {
+@@ -461,9 +658,10 @@ Item {
      onFileChanged: reload()
    }
  
@@ -5945,7 +6881,7 @@ index 86d3210..a5f1c20 100644
    Process {
      id: sessionLockProc
      command: ["omarchy-hyprland-session-locked"]
-@@ -479,7 +672,7 @@ Item {
+@@ -479,7 +677,7 @@ Item {
      interval: 500
      repeat: true
      triggeredOnStart: true
@@ -5954,7 +6890,7 @@ index 86d3210..a5f1c20 100644
      onTriggered: if (!sessionLockProc.running) sessionLockProc.running = true
    }
  
-@@ -652,6 +845,26 @@ Item {
+@@ -652,6 +850,26 @@ Item {
      onTriggered: root.refreshSecurityKeyStatus()
    }
  
@@ -5981,7 +6917,7 @@ index 86d3210..a5f1c20 100644
    PolkitAgent {
      id: polkitAgent
      path: "/org/omarchy/PolkitAgent"
-@@ -675,30 +888,33 @@ Item {
+@@ -675,30 +893,36 @@ Item {
      target: polkitAgent.flow
  
      function onIsResponseRequiredChanged() {
@@ -6003,6 +6939,9 @@ index 86d3210..a5f1c20 100644
  
      function onAuthenticationFailed() {
 +      root.pamEvent()
++      // A wrong password: PAM starts again on the same request, with a new helper to claim.
++      var c = root.currentCompanion()
++      if (c) c.send("restart")
        root.syncFromFlow()
        root.triggerFailureFeedback()
      }
@@ -6023,7 +6962,7 @@ index 86d3210..a5f1c20 100644
      }
    }
  
-@@ -755,6 +971,10 @@ Item {
+@@ -755,6 +979,10 @@ Item {
  
          Keys.priority: Keys.BeforeItem
          Keys.onPressed: function(event) {
@@ -6034,7 +6973,7 @@ index 86d3210..a5f1c20 100644
            if (event.key === Qt.Key_Escape) {
              root.cancelRequest()
              event.accepted = true
-@@ -831,10 +1051,14 @@ Item {
+@@ -831,10 +1059,14 @@ Item {
              passwordCharacter: "\u2022"
              color: root.errorFlash ? Color.polkit.textError : root.foreground
              cursorVisible: activeFocus && !root.submitted && !root.errorFlash
@@ -6056,7 +6995,7 @@ Modify `polkit-dialog/PolkitModel.js` (a unified diff against the previous task'
 
 ```diff
 diff --git a/polkit-dialog/PolkitModel.js b/polkit-dialog/PolkitModel.js
-index 8639b4d..7d9c744 100644
+index 8639b4d..36ca7a6 100644
 --- a/polkit-dialog/PolkitModel.js
 +++ b/polkit-dialog/PolkitModel.js
 @@ -331,7 +331,8 @@ function previewState(p) {
@@ -6069,7 +7008,7 @@ index 8639b4d..7d9c744 100644
    }
  }
  
-@@ -348,9 +349,73 @@ function cardMessages(o) {
+@@ -348,9 +349,80 @@ function cardMessages(o) {
    var out = []
    if (o.showStatus && String(o.status || "").length > 0) out.push({text: String(o.status), level: "muted"})
    if (o.showNote && String(o.note || "").length > 0) out.push({text: String(o.note), level: "muted"})
@@ -6082,7 +7021,6 @@ index 8639b4d..7d9c744 100644
 +// says "waiting". Any PAM conversation event shows it at once, whatever the companion says: PAM
 +// speaks only after the root waiter has let pam_u2f run (or skipped it), so the key can never ask
 +// for a touch behind a hidden card.
-+var COMPANION_START_MS = 2500     // silent companion: show the card after this long
 +var INPUT_GUARD_AFTER_MS = 1000   // a card shown after a longer hidden wait ...
 +var INPUT_GUARD_MS = 400          // ... ignores keys this long, then clears the field
 +var COMPANION_STATES = ["waiting", "turn", "cancelled", "done"]
@@ -6103,15 +7041,23 @@ index 8639b4d..7d9c744 100644
 +}
 +
 +// Whether the card (its window) is up. companion: "" (started, nothing said yet), "none" (no
-+// companion: not installed, failed), or the last state it said.
++// companion: not installed, failed), or the last state it said. Shown unless the companion says
++// "waiting" (it says so only with its helper claimed and the root waiter running) or is cancelling.
 +function cardVisible(o) {
 +  if (o.previewing) return true
 +  if (o.closing) return !!o.shownBeforeClose
 +  if (!o.active) return false
 +  if (o.pamSeen) return true
-+  if (o.companion === "none" || o.companion === "turn" || o.companion === "done") return true
-+  if (o.companion === "") return !!o.startExpired
-+  return false   // waiting; cancelled (the card is cancelling the flow)
++  return o.companion !== "waiting" && o.companion !== "cancelled"
++}
++
++// PAM has spoken on this flow: a prompt, an info or error message, a failure. The card wires every
++// flow change signal to this check (and runs it when a flow begins, since Quickshell starts PAM
++// before QML hears of the request).
++function pamSpoke(flow) {
++  if (!flow) return false
++  return !!flow.isResponseRequired || String(flow.inputPrompt || "") !== "" ||
++         String(flow.supplementaryMessage || "") !== "" || !!flow.failed
 +}
 +
 +// Keys to ignore when the card appears after a hidden wait, so typing meant for another window
@@ -6143,11 +7089,11 @@ index 8639b4d..7d9c744 100644
  // Display names for programs that use the security key, by the kernel's comm (cut to 15
  // characters). Twin of lib/names.py FRIENDLY (tests/test_names.py keeps them equal).
  var FRIENDLY_NAMES = {
-@@ -378,6 +443,14 @@ function friendlyName(comm, pid) {
+@@ -378,6 +450,14 @@ function friendlyName(comm, pid) {
  
  if (typeof module !== "undefined") {
    module.exports = {
-+    COMPANION_START_MS: COMPANION_START_MS,
++    pamSpoke: pamSpoke,
 +    INPUT_GUARD_MS: INPUT_GUARD_MS,
 +    companionStartLine: companionStartLine,
 +    companionMessage: companionMessage,
@@ -6163,19 +7109,19 @@ index 8639b4d..7d9c744 100644
 - [ ] **Step 4: Run the tests and the gate**
 
 ```bash
-OMARCHY_AUTH_PROMPTS_TEST=1 uv run pytest -q tests/test_install.py
+OMARCHY_AUTH_PROMPTS_TEST=1 uv run pytest -q tests/test_install.py tests/test_polkit_card_wiring.py
 make gate
 make test
 ```
 
 Also run `/usr/lib/qt6/bin/qmlformat polkit-dialog/PolkitAgent.qml >/dev/null && echo syntax-ok` (expect `syntax-ok`).
 
-Expected: `make gate` clean; `make test`: `416 passed`, `176 model tests pass`, `77 askpass model tests pass`, `all passed`.
+Expected: `make gate` clean; `make test`: `456 passed`, `182 model tests pass`, `77 askpass model tests pass`, `all passed`.
 
 - [ ] **Step 5: Commit**
 
 ```bash
-git add install.py polkit-dialog/InstallPaths.js polkit-dialog/PolkitAgent.qml polkit-dialog/PolkitModel.js polkit-dialog/test-model.js tests/test_install.py
+git add install.py polkit-dialog/InstallPaths.js polkit-dialog/PolkitAgent.qml polkit-dialog/PolkitModel.js polkit-dialog/test-model.js tests/test_install.py tests/test_polkit_card_wiring.py
 git commit -q -m "C2 task 11: polkit card: companion per cookie, hidden while waiting, PAM events show it, input guard
 
 Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>"
@@ -6191,7 +7137,7 @@ in its entry's `owners` (so its own `fido2-token -I` is ours) and a token; print
 once per change; posts the critical notification after 1.5 s (a click stops the ssh with
 `auth-turn: cancelled`); at the limit (120 s of total waiting) stops the ssh with the C2 limit text
 (`SSH login cancelled: Brave had your security key for 2 min`); and stores `pin_plug` with
-`pin_retries` for the wrong-PIN check. An inotify open of a FIDO node ends a poll's sleep early.
+`pin_retries` for the wrong-PIN check. An inotify open of a FIDO node ends a poll's sleep early. At start it sweeps toasts left by dead waiters (`notices.sweep`).
 
 **Files:**
 - Modify: `lib/gate.py`
@@ -6207,7 +7153,7 @@ Modify `tests/test_gate.py` (a unified diff against the previous task's tree; `g
 
 ```diff
 diff --git a/tests/test_gate.py b/tests/test_gate.py
-index 97b4c2d..5d0eeb1 100644
+index 97b4c2d..adfa866 100644
 --- a/tests/test_gate.py
 +++ b/tests/test_gate.py
 @@ -5,6 +5,7 @@ from __future__ import annotations
@@ -6306,13 +7252,13 @@ index 97b4c2d..5d0eeb1 100644
 +    monkeypatch.setenv("OMARCHY_AUTH_TURN_NOTICE_GRACE", "0.1")
 +    run_gate(turns.TurnList(), timeout=0.5)
 +    args = sent.read_text().splitlines()
-+    assert args[:3] == ["-p", "-u", "critical"]
-+    summary = args[3]
++    assert args[:5] == ["--app-name", "omarchy-action", "-p", "-u", "critical"]
++    summary = args[5]
 +    assert summary.startswith("SSH login waiting · next in line · auth-")
 +    token = summary.rsplit(" · ", 1)[1]
-+    assert args[4].startswith("SSH login to root@office-tower-omarchy — your security key is in use by Brave.")
-+    assert args[5:7] == ["--exec", str(gate.ENTRY)]
-+    assert args[7:] == ["cancel", "--seq", args[9], "--start", "777"]
++    assert args[6].startswith("SSH login to root@office-tower-omarchy — your security key is in use by Brave.")
++    assert args[7:9] == ["--exec", str(gate.ENTRY)]
++    assert args[9:] == ["cancel", "--seq", args[11], "--start", "777"]
 +    assert f"notifications dismiss {token}" in shell.read_text()       # taken down at the limit
 +
 +
@@ -6365,7 +7311,7 @@ index 97b4c2d..5d0eeb1 100644
 OMARCHY_AUTH_PROMPTS_TEST=1 uv run pytest -q tests/test_gate.py
 ```
 
-Expected: FAIL — `test_timeout_stops_the_login_and_names_the_program` (no `waits: security key in use by Brave` line: C1's gate does not scan the key), `test_records_owner_token_and_plug` (no `owners`), and the notification and click tests.
+Expected: FAIL — 5 failed: `test_timeout_stops_the_login_and_names_the_program` (C1's gate does not scan the key), the click and notification tests, `test_records_owner_token_and_plug` (no `owners`), `test_an_unlisted_polkit_helper_holds_the_login_back` (the C1 line).
 
 - [ ] **Step 3: Implement**
 
@@ -6373,7 +7319,7 @@ Modify `lib/gate.py` (a unified diff against the previous task's tree; `git appl
 
 ```diff
 diff --git a/lib/gate.py b/lib/gate.py
-index bf7de5c..2c3b063 100644
+index bf7de5c..1748195 100644
 --- a/lib/gate.py
 +++ b/lib/gate.py
 @@ -3,6 +3,13 @@
@@ -6415,7 +7361,7 @@ index bf7de5c..2c3b063 100644
  SHELLS = frozenset({"sh", "bash", "dash", "zsh", "fish", "nu", "auth-turn", "python3", "ksh", "mksh",
                      "ash", "csh", "tcsh", "xonsh", "elvish", "pwsh"})
  
-@@ -109,6 +116,43 @@ def _log(seq: int, ssh: procs.Proc, label: str) -> None:
+@@ -109,6 +116,44 @@ def _log(seq: int, ssh: procs.Proc, label: str) -> None:
              fh.write(f"register {seq} {ssh.pid} {label}\n")
  
  
@@ -6423,6 +7369,7 @@ index bf7de5c..2c3b063 100644
 +          turn_timeout: float) -> tuple[str, Verdict | None]:
 +    """Wait for the turn; the terminal line, the notification, and the last verdict for the limit."""
 +    uid = os.getuid()
++    notices.sweep()
 +    debounce = keyuse.Debounce()
 +    click = [str(ENTRY), "cancel", "--seq", str(seq), "--start", str(ssh.start)]
 +    notice = notices.WaitingNotice(token, click)
@@ -6459,7 +7406,7 @@ index bf7de5c..2c3b063 100644
  def _gate(fallback_label: str, tl: TurnList, turn_timeout: float) -> None:
      ssh = find_ssh(os.getpid())
      if ssh is None:
-@@ -126,36 +170,32 @@ def _gate(fallback_label: str, tl: TurnList, turn_timeout: float) -> None:
+@@ -126,36 +171,32 @@ def _gate(fallback_label: str, tl: TurnList, turn_timeout: float) -> None:
      seq = tl.register("ssh", ssh.pid, label, who)["seq"]
      try:
          _log(seq, ssh, label)
@@ -6521,7 +7468,7 @@ make gate
 make test
 ```
 
-Expected: `make gate` clean; `make test`: `421 passed`, `176 model tests pass`, `77 askpass model tests pass`, `all passed`.
+Expected: `make gate` clean; `make test`: `461 passed`, `182 model tests pass`, `77 askpass model tests pass`, `all passed`.
 
 - [ ] **Step 5: Commit**
 
@@ -6541,11 +7488,16 @@ inotify open) and, when an outside program takes the key (`Look.taken()`: lock o
 at the next scan), stops the ssh and its helpers, writes `auth-turn: cancelled: security key taken
 by <name>` on the ssh's own stderr (opened through `/proc/<ssh>/fd/2` for that one write), and
 notifies. A blocking connect pauses the grace (and idle) timer like an open prompt, within the cap,
-so a slow tailnet wake-up does not release the turn before the key is used (review m4). When the
-ssh ends after a prompt that followed its first helper (the PIN), the entry stays alive with
-`checking: true` while the watchdog reads the tries again; for the same plug-in as the gate's
-reading, a drop is reported (`Wrong PIN for your security key: 7 tries left`, plus the replug
-reminder after three wrong PINs in a row). Then the entry is removed as before.
+so a slow tailnet wake-up does not release the turn before the key is used (review m4; a
+`ProxyCommand`'s connect is not seen, as before).
+
+The wrong-PIN check (controller ruling 4; plan review F3, system m9): as soon as a prompt follows the
+first helper (the PIN), the watchdog writes `checking: true` **while the ssh still runs**, so the
+entry outlives the ssh for every reader. When the turn ends — the ssh ended, or it moved on to
+another key or a password — the watchdog reads the tries again inside the turn; `wrong_pin_check`
+stops if the entry is gone (it never reads the key outside the turn). For the same plug-in as the
+gate's reading, a drop is reported (`Wrong PIN for your security key: 7 tries left`, plus the
+replug reminder after three wrong PINs in a row).
 
 **Files:**
 - Modify: `lib/watchdog.py`
@@ -6561,7 +7513,7 @@ Modify `tests/test_watchdog.py` (a unified diff against the previous task's tree
 
 ```diff
 diff --git a/tests/test_watchdog.py b/tests/test_watchdog.py
-index 894a216..143cbe8 100644
+index 894a216..052b8b6 100644
 --- a/tests/test_watchdog.py
 +++ b/tests/test_watchdog.py
 @@ -11,6 +11,7 @@ import time
@@ -6604,7 +7556,7 @@ index 894a216..143cbe8 100644
  
  
  def test_terminal_read_with_an_established_socket_is_a_prompt(fake: FakeSystem) -> None:
-@@ -246,3 +254,136 @@ def test_a_signalled_watchdog_removes_the_entry(monkeypatch: pytest.MonkeyPatch,
+@@ -246,3 +254,185 @@ def test_a_signalled_watchdog_removes_the_entry(monkeypatch: pytest.MonkeyPatch,
              if p is not None and p.poll() is None:
                  p.kill()
                  p.wait()
@@ -6741,6 +7693,55 @@ index 894a216..143cbe8 100644
 +        e = tl.register("ssh", os.getpid(), "root@h", "test") if not expected else entry
 +        assert watchdog.run(tl, e["seq"], os.getpid(), 1, T, sleep=no_sleep, taken=none) == "release"
 +        assert checked == expected
++
++
++def test_checking_is_set_while_the_ssh_still_runs_so_readers_keep_the_entry(fake: FakeSystem,
++                                                                          monkeypatch: pytest.MonkeyPatch) -> None:
++    """Plan review F3: between the ssh's end and the check, another reader must not prune the entry."""
++    fake.process(902, "ssh", start_ticks=777)
++    fake.process(os.getpid(), "auth-turn", start_ticks=800)
++    tl = turns.TurnList()
++    entry = tl.register("ssh", 902, "root@h", "claude (pid 1)")
++    tl.update(entry["seq"], state="active", pin_retries=8, pin_plug="boot:1:7")
++    seen: list[bool] = []
++    script = iter([obs(helper=True), obs(prompt=True), obs(alive=False)])
++
++    def observe(table: procs.Table, pid: int, start: int) -> Observation:
++        o = next(script)
++        if not o.ssh_alive:
++            (fake.proc / "902" / "stat").unlink()               # the ssh is gone ...
++            seen.append(any(e["seq"] == entry["seq"] for e in tl.live()))   # ... a gate reads the list
++        return o
++
++    def reading() -> keys.Reading:
++        return keys.Reading("/dev/hidraw2", 8, "/sys/usb1/1-4", "boot:1:7")
++
++    def none() -> list[turns.KeyBusy]:
++        return []
++
++    def no_sleep(_: float) -> None:
++        pass
++
++    monkeypatch.setattr(watchdog, "observe", observe)
++    monkeypatch.setattr(keys, "single_device_reading", reading)
++    assert watchdog.run(tl, entry["seq"], 902, 777, T, sleep=no_sleep, taken=none) == "release"
++    assert seen == [True]                                        # it survived that read
++
++
++def test_wrong_pin_check_never_reads_without_the_entry(monkeypatch: pytest.MonkeyPatch) -> None:
++    tl = turns.TurnList()
++    entry = tl.register("ssh", os.getpid(), "root@h", "x")
++    tl.update(entry["seq"], pin_retries=8, pin_plug="p")
++    tl.remove(entry["seq"])
++    reads: list[int] = []
++
++    def reading() -> keys.Reading:
++        reads.append(1)
++        return keys.Reading("/dev/hidraw2", 7, "/sys/usb1/1-4", "p")
++
++    monkeypatch.setattr(keys, "single_device_reading", reading)
++    watchdog.wrong_pin_check(tl, entry["seq"], "root@h", "x")
++    assert reads == []
 ```
 
 - [ ] **Step 2: Run them to see them fail**
@@ -6749,7 +7750,7 @@ index 894a216..143cbe8 100644
 OMARCHY_AUTH_PROMPTS_TEST=1 uv run pytest -q tests/test_watchdog.py
 ```
 
-Expected: FAIL — `TypeError: Observation.__init__() got an unexpected keyword argument 'connecting'`, `AttributeError: module 'watchdog' has no attribute 'tell'` / `wrong_pin_check`, `TypeError: run() got an unexpected keyword argument 'taken'`.
+Expected: FAIL — 9 failed: `TypeError: Observation.__init__() got an unexpected keyword argument 'connecting'`, `AttributeError: module 'watchdog' has no attribute 'tell'` / `wrong_pin_check`, `TypeError: run() got an unexpected keyword argument 'taken'`.
 
 - [ ] **Step 3: Implement**
 
@@ -6757,10 +7758,10 @@ Modify `lib/watchdog.py` (a unified diff against the previous task's tree; `git 
 
 ```diff
 diff --git a/lib/watchdog.py b/lib/watchdog.py
-index 0504471..892788b 100644
+index 0504471..0311be4 100644
 --- a/lib/watchdog.py
 +++ b/lib/watchdog.py
-@@ -7,9 +7,21 @@ reads its terminal (wchan n_tty_read or wait_woken), or has a child that is neit
+@@ -7,9 +7,22 @@ reads its terminal (wchan n_tty_read or wait_woken), or has a child that is neit
  ssh-sk-helper (the askpass) while blocked reading a pipe from it (anon_pipe_read; a ProxyCommand
  child leaves ssh in poll, so it is not a prompt). Every ssh below it counts too: a ProxyJump's
  inner `ssh -W` asks the jump host's PIN itself. A login that never uses the key is released
@@ -6778,14 +7779,15 @@ index 0504471..892788b 100644
 +  be there at the next scan) while our ssh holds the turn stops the ssh and its helpers; the
 +  terminal says `auth-turn: cancelled: security key taken by <name>` and a notification names it.
 +  An inotify open on a FIDO node scans at once;
-+- when the ssh ends after a PIN was asked (a prompt after the first helper), the entry stays
-+  alive with `checking` while the watchdog reads the tries again (fido2-token -I); only for the
-+  same plug-in as the gate's reading, a drop is reported with the tries left (and the replug
-+  reminder after three wrong PINs in a row). Then the turn is released.
++- once a prompt follows its first helper (the PIN), the entry gets `checking` at once, while the
++  ssh still runs, so it outlives the ssh for every reader; when the turn ends (the ssh ended, or
++  moved on), the watchdog reads the tries again (fido2-token -I); only for the same plug-in as the
++  gate's reading, a drop is reported with the tries left (and the replug reminder after three
++  wrong PINs in a row). Then the turn is released.
  """
  
  from __future__ import annotations
-@@ -22,16 +34,20 @@ from dataclasses import dataclass
+@@ -22,16 +35,20 @@ from dataclasses import dataclass
  from typing import TYPE_CHECKING, Literal
  
  import events
@@ -6808,7 +7810,7 @@ index 0504471..892788b 100644
  # What signal.signal returns and accepts back.
  type _Handler = Callable[[int, FrameType | None], object] | int | signal.Handlers | None
  SK_HELPER = "ssh-sk-helper"
-@@ -62,6 +78,7 @@ class Observation:
+@@ -62,6 +79,7 @@ class Observation:
      ssh_alive: bool
      helpers: tuple[int, ...]
      prompt_open: bool
@@ -6816,7 +7818,7 @@ index 0504471..892788b 100644
  
  
  @dataclass
-@@ -72,6 +89,7 @@ class WatchState:
+@@ -72,6 +90,7 @@ class WatchState:
      idle_run: float = 0.0
      key_time: float = 0.0
      helper_seen: bool = False
@@ -6824,7 +7826,7 @@ index 0504471..892788b 100644
  
  
  def decide(state: WatchState, obs: Observation, now: float, t: Timings) -> Action:
-@@ -86,8 +104,10 @@ def decide(state: WatchState, obs: Observation, now: float, t: Timings) -> Actio
+@@ -86,8 +105,10 @@ def decide(state: WatchState, obs: Observation, now: float, t: Timings) -> Actio
          state.idle_run = 0.0
          if state.key_time >= t.kill_cap:
              return "kill"
@@ -6837,7 +7839,7 @@ index 0504471..892788b 100644
      elif state.helper_seen:
          state.key_time += dt
          state.idle_run += dt
-@@ -133,7 +153,9 @@ def observe(table: procs.Table, ssh_pid: int, ssh_start: int) -> Observation:
+@@ -133,7 +154,9 @@ def observe(table: procs.Table, ssh_pid: int, ssh_start: int) -> Observation:
          return Observation(ssh_alive=False, helpers=(), prompt_open=False)
      helpers = tuple(sorted(pid for pid in table.descendants(ssh_pid)
                             if (q := table.live(pid)) is not None and q.comm == SK_HELPER))
@@ -6848,7 +7850,7 @@ index 0504471..892788b 100644
  
  
  def _kill(table: procs.Table, pids: list[int], sleep: Callable[[float], None]) -> None:
-@@ -146,6 +168,36 @@ def _kill(table: procs.Table, pids: list[int], sleep: Callable[[float], None]) -
+@@ -146,6 +169,37 @@ def _kill(table: procs.Table, pids: list[int], sleep: Callable[[float], None]) -
          sleep(1.0)
  
  
@@ -6868,7 +7870,8 @@ index 0504471..892788b 100644
 +    entry = tl.get(seq)
 +    if entry is None or entry["kind"] != "ssh" or "pin_retries" not in entry or "pin_plug" not in entry:
 +        return
-+    tl.update(seq, checking=True)
++    if not tl.update(seq, checking=True):
++        return                                  # the entry is gone: no read outside the turn
 +    reading = keys.single_device_reading()
 +    if reading is None or reading.plug != entry["pin_plug"]:
 +        return
@@ -6885,7 +7888,7 @@ index 0504471..892788b 100644
  def _exit_on_signals() -> dict[signal.Signals, _Handler]:
      """SIGTERM and SIGHUP raise SystemExit, so run()'s finally removes the entry."""
  
-@@ -161,27 +213,58 @@ def _exit_on_signals() -> dict[signal.Signals, _Handler]:
+@@ -161,27 +215,65 @@ def _exit_on_signals() -> dict[signal.Signals, _Handler]:
  
  def run(tl: TurnList, seq: int, ssh_pid: int, ssh_start: int, t: Timings,
          clock: Callable[[], float] = time.monotonic,
@@ -6911,10 +7914,15 @@ index 0504471..892788b 100644
 +        key_every = settings.seconds("key_scan")
 +        last_scan = float("-inf")
 +        woke = False
++        checking = False
          while True:
              table = procs.scan()
              obs = observe(table, ssh_pid, ssh_start)
              action = decide(state, obs, clock(), t)
++            if state.asked_after_helper and not checking:
++                # The PIN was asked: from now the entry outlives the ssh (with this watchdog in its
++                # owners), so the check after it ends still holds the turn whoever reads the list.
++                checking = tl.update(seq, checking=True)
              if action == "wait":
 -                sleep(t.poll)
 +                now = clock()
@@ -6939,7 +7947,9 @@ index 0504471..892788b 100644
                  _kill(table, [*obs.helpers, ssh_pid], sleep)
                  events.event("ssh-hard-cap", "SSH login stopped", f"SSH {label}", requester,
                               detail=f"The security key was in use for more than {int(t.kill_cap)} s.")
-+            elif not obs.ssh_alive and state.asked_after_helper:
++            elif state.asked_after_helper:
++                # The ssh ended after the PIN, or the turn ends with it still alive (it moved on to
++                # another key or a password): read the tries now, inside the turn.
 +                wrong_pin_check(tl, seq, label, requester)
              return action
      finally:
@@ -6957,7 +7967,7 @@ make gate
 make test
 ```
 
-Expected: `make gate` clean; `make test`: `427 passed`, `176 model tests pass`, `77 askpass model tests pass`, `all passed`.
+Expected: `make gate` clean; `make test`: `469 passed`, `182 model tests pass`, `77 askpass model tests pass`, `all passed`.
 
 - [ ] **Step 5: Commit**
 
@@ -6980,7 +7990,9 @@ a click cancels with exit 130, which `pkexec-queued` passes on without running `
 `auth-turn list` prints the spec's view: outside key users first (`  key    Brave (brave, pid 4120)
 — has the key open, not queued`), then the entries by place (`1 ssh    active   SSH login to
 ntw@office-tower-omarchy — claude (pid 4711) in foot`); `--json` adds `externals`. C1's
-`busy.for_ssh`/`for_pkexec` go: nothing uses them any more.
+`busy.for_ssh`/`for_pkexec` go: nothing uses them any more. The wait sweeps toasts left by dead waiters first (`notices.sweep`). Exit 130 is documented in the
+repo (Task 19), and Task 19 proposes the one-line addition to the user's global
+`~/.claude/CLAUDE.md` for the user to approve (the plan never edits that file).
 
 **Files:**
 - Modify: `bin/pkexec-queued`
@@ -7164,8 +8176,8 @@ def test_wait_notifies_and_a_click_cancels(tmp_path: Path, monkeypatch: pytest.M
     while not sent.exists() and time.monotonic() < deadline:
         time.sleep(0.05)
     args = sent.read_text().splitlines()
-    assert args[:4] == ["-p", "-u", "critical", args[3]]
-    assert args[3].startswith("Authorization waiting · 2nd in line · auth-")
+    assert args[:5] == ["--app-name", "omarchy-action", "-p", "-u", "critical"]
+    assert args[5].startswith("Authorization waiting · 2nd in line · auth-")
     start = args[args.index("--start") + 1]
     assert run("cancel", "--seq", seq, "--start", start).returncode == 0
     assert waiter.wait(timeout=10) == 130
@@ -7180,7 +8192,7 @@ OMARCHY_AUTH_PROMPTS_TEST=1 uv run pytest -q tests/test_cli.py tests/test_busy_e
 OMARCHY_AUTH_PROMPTS_TEST=1 tests/test-pkexec-queued.sh
 ```
 
-Expected: FAIL — `KeyError: 'externals'`, the list format test, `test_wait_names_the_polkit_request_it_waits_for` (C1's wait ignores polkit entries), `test_wait_notifies_and_a_click_cancels`; the shell test fails `pkexec waits while a polkit request is live` and `a cancelled wait exits 130`.
+Expected: FAIL — 3 failed: `KeyError: 'externals'`, the list format test, `test_wait_notifies_and_a_click_cancels` (no notification from C1's wait); the shell test fails `a cancelled wait exits 130` (C1's wait times out with 75).
 
 - [ ] **Step 3: Implement**
 
@@ -7217,7 +8229,7 @@ Modify `lib/auth_turn_cli.py` (a unified diff against the previous task's tree; 
 
 ```diff
 diff --git a/lib/auth_turn_cli.py b/lib/auth_turn_cli.py
-index f910fad..94a37a7 100644
+index f910fad..68e4a8d 100644
 --- a/lib/auth_turn_cli.py
 +++ b/lib/auth_turn_cli.py
 @@ -1,10 +1,10 @@
@@ -7256,7 +8268,7 @@ index f910fad..94a37a7 100644
  
  
  def _parser() -> argparse.ArgumentParser:
-@@ -84,25 +84,44 @@ def self_test() -> int:
+@@ -84,25 +84,45 @@ def self_test() -> int:
  
  
  def _wait(tl: TurnList, seq: int, timeout: float) -> int:
@@ -7265,6 +8277,7 @@ index f910fad..94a37a7 100644
 +    `notice_grace` a critical notification does too (pkexec-queued may run without a terminal),
 +    and a click on it cancels: 130, and pkexec never runs."""
      uid = os.getuid()
++    notices.sweep()
 +    entry = tl.get(seq)
 +    token = notices.new_token()
 +    tl.update(seq, token=token)
@@ -7309,7 +8322,7 @@ index f910fad..94a37a7 100644
      entry = next((e for e in tl.snapshot() if e["seq"] == seq), None)
      tl.remove(seq)
      if entry is not None:
-@@ -111,6 +130,24 @@ def _wait(tl: TurnList, seq: int, timeout: float) -> int:
+@@ -111,6 +131,24 @@ def _wait(tl: TurnList, seq: int, timeout: float) -> int:
      return 75
  
  
@@ -7334,7 +8347,7 @@ index f910fad..94a37a7 100644
  def main(argv: list[str]) -> int:
      args = _parser().parse_args(argv)
      if args.version:
-@@ -145,13 +182,6 @@ def main(argv: list[str]) -> int:
+@@ -145,13 +183,6 @@ def main(argv: list[str]) -> int:
          print("auth-turn: nothing to cancel (it has its turn, or has ended)", file=sys.stderr)
          return 1
      if cmd == "list":
@@ -7398,7 +8411,7 @@ make gate
 make test
 ```
 
-Expected: `make gate` clean; `make test`: `430 passed`, `176 model tests pass`, `77 askpass model tests pass`, `all passed` (the shell test prints `ok` for 6b and 6c).
+Expected: `make gate` clean; `make test`: `472 passed`, `182 model tests pass`, `77 askpass model tests pass`, `all passed`. The shell test prints `ok` for cases 6b and 6c.
 
 - [ ] **Step 5: Commit**
 
@@ -7415,18 +8428,36 @@ Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>"
 
 One `pkexec-queued` runs the release's `lib/system_apply.py` as root (never a working tree's file):
 the waiter files root-owned under `/usr/local/lib/omarchy-auth-prompts/` (`bin/auth-turn-pam`,
-`lib/pam_waiter.py`, `lib/fido_locks.py`, byte-compiled), then our line directly above `pam_u2f`
-after re-checking the preconditions as root, a backup, a check of the new text before writing it
-and a check of the written file (put the backup back if wrong). Before that, as the user,
-`install.py` refuses unless: the active release has the companion and the waiter, the helper socket
-is active and the helper not setuid, Quickshell is the patched build, the PAM file passes
-`install_problems`, and no `auth-turn` gate, watchdog or wait runs (a C1 one would ignore polkit
-entries); it prints the dry run (the PAM diff and the files). `--check` reports drift (files
-against the release, root-owned and not writable by others; the PAM line with `cue`; Quickshell).
-`uninstall --system` removes exactly our line, then the files. `--trial` installs the files and the
-throwaway service `/etc/pam.d/auth-turn-trial` for Task 17; `uninstall --system --trial` removes it
-(and the files, unless `polkit-1` uses them). Tests run the root step through a `pkexec-queued` stub
-under a fake root (`--root`, refused when run as root).
+`lib/pam_waiter.py`, `lib/fido_locks.py`, and — new in v2 — `lib/pam_edit.py` and
+`lib/system_apply.py` themselves, byte-compiled), then our line directly above `pam_u2f` after
+re-checking the preconditions as root, a backup, a check of the new text before writing it and a
+check of the written file (put the backup back if wrong).
+
+v2 (controller rulings 1, 7, 8, 10; reviews F11, F13, F15, F-1, F-11):
+
+- **Ways back without polkit:** `install.py rollback` (user side only, back to the previous release:
+  the C1 card has no companion, so the waiter finds no entry and runs `pam_u2f` after 2 s), and,
+  only when polkit itself is broken, one line the user types:
+  `sudo /usr/bin/python3 -I /usr/local/lib/omarchy-auth-prompts/lib/system_apply.py uninstall`
+  (it runs the root-owned copy). Both are tested; the dry run prints them. `uninstall --system` runs
+  the root-owned copy too (else the active release's; never a working tree's).
+- Every PAM write: temp file, fsync, rename, fsync of the directory; backups under
+  `/var/lib/omarchy-auth-prompts/backups/` (not `/etc/pam.d`, where any file is a PAM service); a
+  failed post-condition restores the same way; a missing `polkit-1` changes nothing.
+- Preconditions, as the user: the active release has the companion and the waiter; the helper
+  socket is active and the helper not setuid; **the helper's sandbox lets the waiter see the list**
+  (pam-u2f's drop-in); Quickshell is the patched build **and every running Quickshell is that
+  build**; the PAM file passes `install_problems`; no `auth-turn` gate, watchdog or wait runs. The
+  user-side `install` refuses while those run too.
+- `--check` also reports directory modes, stray files under the target, the sandbox, a talking
+  module before the key, and a running Quickshell that is not the patched build; a re-run of
+  `omarchy-setup-security-fido2` (our line no longer right above `pam_u2f`) says to uninstall and
+  install again.
+- `--trial` installs the files and the throwaway service `/etc/pam.d/auth-turn-trial` for Task 17;
+  `uninstall --system --trial` removes it (and the files, unless `polkit-1` uses them).
+
+Tests run the root step through a `pkexec-queued` stub under a fake root (`--root`, refused when
+run as root), with a stub `systemctl` and a running fake `quickshell` (a copy of `sleep`).
 
 **Files:**
 - Modify: `install.py`
@@ -7434,8 +8465,8 @@ under a fake root (`--root`, refused when run as root).
 - Test (create): `tests/test_install_system.py`
 
 **Interfaces:**
-- Consumes: `pam_edit`, `system_checks`, `settings.tool("pkexec-queued"|"systemctl")`, `settings.file("system-root"|"pam-polkit"|...)`, `busy.counts`, `procs`, `install.Layout/load_manifest`.
-- Produces: `lib/system_apply.py` (`TARGET`, `PAM`, `TRIAL`, `FILES`, `install_files(release, root, as_root)`, `edit_pam(root, change, problems, out) -> bool`, `main(argv) -> int` with actions `install --release DIR`, `uninstall`, `trial --release DIR`, `trial-remove`, `--root DIR` for tests); `install.py`: `SYSTEM_TARGET`, `SYSTEM_FILES`, `auth_turn_processes() -> list[str]`, `active_release(lay) -> Path | None`, `system_problems(lay) -> list[str]`, `system_trial(*, home=None, out=print)`, `system_install(*, home=None, dry_run=False, out=print)`, `system_uninstall(*, home=None, trial=False, out=print)`, `system_check(*, home=None, out=print) -> int`; CLI `install --system [--dry-run | --check | --trial]`, `uninstall --system [--trial]`; `bin/auth-turn-pam` in `RELEASE_FILES`.
+- Consumes: `pam_edit`, `system_checks` (`helper_sandbox_problems`, `quickshell_agents`, `agent_problem`, …), `settings.tool("pkexec-queued"|"systemctl")`, `settings.file("system-root"|"pam-polkit"|...)`, `busy.counts`, `procs`, `install.Layout/load_manifest/rollback`; tests use `conftest.systemctl_stub`.
+- Produces: `lib/system_apply.py` (`TARGET`, `PAM`, `TRIAL`, `BACKUPS`, `FILES`, `install_files(release, root, as_root)`, `write_synced(path, text, like=None, mode=0o644)`, `edit_pam(root, change, problems, out) -> bool`, `main(argv) -> int` with actions `install --release DIR`, `uninstall`, `trial --release DIR`, `trial-remove`, `--root DIR` for tests); `install.py`: `SYSTEM_TARGET`, `SYSTEM_FILES`, `EMERGENCY`, `auth_turn_processes() -> list[str]`, `refuse_while_auth_turn_runs()`, `active_release(lay) -> Path | None`, `agent_problems() -> list[str]`, `system_problems(lay) -> list[str]`, `system_trial(*, home=None, out=print)`, `system_install(*, home=None, dry_run=False, out=print)`, `system_uninstall(*, home=None, trial=False, out=print)`, `system_check(*, home=None, out=print) -> int`; CLI `install --system [--dry-run | --check | --trial]`, `uninstall --system [--trial]`; `bin/auth-turn-pam` in `RELEASE_FILES`.
 
 - [ ] **Step 1: Write the failing tests**
 
@@ -7450,19 +8481,23 @@ The root step runs through a pkexec-queued stub that just runs the command (as t
 
 from __future__ import annotations
 
+import contextlib
 import os
+import shutil
 import subprocess
+import time
 from typing import TYPE_CHECKING
 
 import pam_edit
 import pytest
 import system_apply
+from conftest import systemctl_stub
 from pam_waiter import WAITER_LINE
 
 import install
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Generator, Iterator
     from pathlib import Path
 
 TOWER = ("auth      sufficient pam_u2f.so cue authfile=/etc/fido2/fido2\nauth      required pam_unix.so\n\n"
@@ -7482,6 +8517,8 @@ class Out:
 
 class Sys:
     def __init__(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.tmp: Path = tmp_path
+        self.monkeypatch: pytest.MonkeyPatch = monkeypatch
         self.root: Path = tmp_path / "sysroot"
         self.pam: Path = self.root / "etc/pam.d/polkit-1"
         self.pam.parent.mkdir(parents=True)
@@ -7491,28 +8528,30 @@ class Sys:
         self.helper: Path = tmp_path / "polkit-agent-helper-1"
         self.helper.write_text("")
         self.helper.chmod(0o755)
-        ctl = tmp_path / "systemctl"
-        self.socket: Path = tmp_path / "socket-state"
-        self.socket.write_text("active\n")
-        ctl.write_text(f"#!/bin/sh\ncat {self.socket}\n")
-        ctl.chmod(0o755)
+        systemctl_stub(tmp_path, monkeypatch)
+        self.pkexec_log: Path = tmp_path / "pkexec-queued.log"
         pq = tmp_path / "pkexec-queued"
-        pq.write_text('#!/bin/sh\nexec "$@"\n')
+        pq.write_text(f'#!/bin/sh\necho "$*" >> {self.pkexec_log}\nexec "$@"\n')
         pq.chmod(0o755)
         for var, value in (("OMARCHY_AUTH_PROMPTS_PAM_FILE", self.pam), ("OMARCHY_AUTH_PROMPTS_SYSTEM_ROOT", self.root),
                            ("OMARCHY_AUTH_PROMPTS_PACMAN_LOCAL", self.pacman),
                            ("OMARCHY_AUTH_PROMPTS_POLKIT_HELPER", self.helper),
-                           ("OMARCHY_AUTH_PROMPTS_SYSTEMCTL", ctl), ("OMARCHY_AUTH_PROMPTS_PKEXEC_QUEUED", pq)):
+                           ("OMARCHY_AUTH_PROMPTS_PKEXEC_QUEUED", pq)):
             monkeypatch.setenv(var, str(value))
         self.home: Path = tmp_path / "home"
+        # A running "quickshell" of this test (a copy of sleep under that name): the polkit agent.
+        agent = tmp_path / "bin/quickshell"
+        agent.parent.mkdir()
+        shutil.copy("/usr/bin/sleep", agent)
+        self.agent: subprocess.Popen[bytes] = subprocess.Popen([str(agent), "60"])
 
-    def quickshell(self, version: str) -> None:
+    def quickshell(self, version: str, installed: int = 1_000) -> None:
         for d in self.pacman.glob("quickshell-*"):
             for f in d.iterdir():
                 f.unlink()
             d.rmdir()
         (self.pacman / f"quickshell-{version}").mkdir(parents=True)
-        (self.pacman / f"quickshell-{version}" / "desc").write_text("%NAME%\nquickshell\n")
+        (self.pacman / f"quickshell-{version}" / "desc").write_text(f"%NAME%\nquickshell\n\n%INSTALLDATE%\n{installed}\n")
 
     @property
     def target(self) -> Path:
@@ -7520,8 +8559,13 @@ class Sys:
 
 
 @pytest.fixture
-def system(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Sys:
-    return Sys(tmp_path, monkeypatch)
+def system(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Sys]:
+    s = Sys(tmp_path, monkeypatch)
+    try:
+        yield s
+    finally:
+        s.agent.kill()
+        s.agent.wait()
 
 
 @pytest.fixture
@@ -7537,6 +8581,8 @@ def test_refuses_without_the_user_side(system: Sys) -> None:
 
 @pytest.mark.parametrize(("damage", "message"), [
     ("quickshell", "is not the patched build"),
+    ("old-shell", "started before the patched build was installed"),
+    ("sandbox", "polkit helper unit: ProtectHome=yes"),
     ("setuid", "the polkit helper is setuid"),
     ("socket", "polkit-agent-helper.socket is not active"),
     ("two-u2f", "expected exactly one pam_u2f auth line, found 2"),
@@ -7545,10 +8591,14 @@ def test_refuses_without_the_user_side(system: Sys) -> None:
 def test_preconditions(user_side: Sys, damage: str, message: str) -> None:
     if damage == "quickshell":
         user_side.quickshell("0.3.2-1")
+    elif damage == "old-shell":
+        user_side.quickshell("0.3.1-1.1", installed=int(time.time()) + 3600)   # installed after the shell started
+    elif damage == "sandbox":
+        systemctl_stub(user_side.tmp, user_side.monkeypatch, protect_home="yes")
     elif damage == "setuid":
         user_side.helper.chmod(0o4755)
     elif damage == "socket":
-        user_side.socket.write_text("inactive\n")
+        systemctl_stub(user_side.tmp, user_side.monkeypatch, active=False)
     elif damage == "two-u2f":
         user_side.pam.write_text("auth sufficient pam_u2f.so cue\n" + TOWER)
     else:
@@ -7558,8 +8608,9 @@ def test_preconditions(user_side: Sys, damage: str, message: str) -> None:
     assert not user_side.target.exists()
 
 
-@pytest.fixture
-def c1_gate(tmp_path: Path) -> Iterator[None]:
+@contextlib.contextmanager
+def c1_wait(tmp_path: Path) -> Generator[None]:
+    """A running `auth-turn wait` (a C1 one would ignore polkit entries)."""
     fake = tmp_path / "old/bin/auth-turn"
     fake.parent.mkdir(parents=True)
     fake.write_text("#!/bin/sh\nsleep 30\n")
@@ -7572,10 +8623,15 @@ def c1_gate(tmp_path: Path) -> Iterator[None]:
         child.wait()
 
 
-@pytest.mark.usefixtures("c1_gate")
 def test_refuses_while_an_auth_turn_wait_runs(user_side: Sys) -> None:
-    with pytest.raises(install.InstallError, match="finish these first"):
+    with c1_wait(user_side.tmp), pytest.raises(install.InstallError, match="finish these first"):
         install.system_install(home=user_side.home, out=Out())
+
+
+def test_the_user_side_install_refuses_too(system: Sys) -> None:
+    """Plan review F-11: v2 entries start with the user side, so it checks as well."""
+    with c1_wait(system.tmp), pytest.raises(install.InstallError, match="finish these first"):
+        install.install("t1", home=system.home, out=Out())
 
 
 def test_dry_run_changes_nothing(user_side: Sys) -> None:
@@ -7591,7 +8647,8 @@ def test_install_check_reinstall_and_uninstall(user_side: Sys) -> None:
     install.system_install(home=user_side.home, out=out)
     text = user_side.pam.read_text()
     assert text == pam_edit.insert(TOWER)
-    assert list(user_side.pam.parent.glob("polkit-1.bak-omarchy-auth-prompts-*"))
+    assert sorted(p.name for p in user_side.pam.parent.iterdir()) == ["polkit-1"]   # no backup in pam.d
+    assert list((user_side.root / "var/lib/omarchy-auth-prompts/backups").glob("polkit-1.*"))
     waiter = user_side.target / "bin/auth-turn-pam"
     assert oct(waiter.stat().st_mode & 0o777) == "0o755"
     assert oct((user_side.target / "lib/pam_waiter.py").stat().st_mode & 0o777) == "0o644"
@@ -7677,6 +8734,63 @@ def test_trial_removal_keeps_files_polkit_uses(user_side: Sys) -> None:
     install.system_uninstall(home=user_side.home, trial=True, out=Out())
     assert (user_side.target / "bin/auth-turn-pam").is_file()
     assert WAITER_LINE in user_side.pam.read_text()
+
+
+def test_the_way_back_without_polkit_is_a_rollback(user_side: Sys) -> None:
+    """Controller ruling 1: `install.py rollback` needs no polkit prompt; the waiter then finds no
+    companion and runs pam_u2f (tests/test_pam_waiter.py::test_not_listed_falls_back_after_the_claim_wait)."""
+    install.install("t2", home=user_side.home, out=Out())
+    install.system_install(home=user_side.home, out=Out())
+    calls = user_side.pkexec_log.read_text()
+    install.rollback(home=user_side.home, out=Out())
+    assert install.load_manifest(install.Layout(user_side.home)) is not None
+    assert (install.Layout(user_side.home).current.read_text().strip()) == "t1"
+    assert user_side.pkexec_log.read_text() == calls             # no root step, no polkit card
+
+
+def test_the_emergency_line_uninstalls_from_the_root_owned_copy(user_side: Sys) -> None:
+    """Controller ruling 1: when polkit itself is broken the user types one sudo line; it runs the
+    root-owned copy installed with the waiter (here without sudo, under the test root)."""
+    install.system_install(home=user_side.home, out=Out())
+    copy = user_side.target / "lib/system_apply.py"
+    assert install.EMERGENCY == "sudo /usr/bin/python3 -I /usr/local/lib/omarchy-auth-prompts/lib/system_apply.py uninstall"
+    done = subprocess.run(["/usr/bin/python3", "-I", str(copy), "uninstall", "--root", str(user_side.root)],
+                          capture_output=True, text=True, timeout=60, check=False)
+    assert done.returncode == 0, done.stderr
+    assert user_side.pam.read_text() == TOWER
+    assert not user_side.target.exists()
+
+
+def test_uninstall_runs_the_root_owned_copy_not_a_working_tree(user_side: Sys) -> None:
+    install.system_install(home=user_side.home, out=Out())
+    install.system_uninstall(home=user_side.home, out=Out())
+    assert f"{user_side.target}/lib/system_apply.py uninstall" in user_side.pkexec_log.read_text().splitlines()[-1]
+
+
+def test_check_reports_stray_files_and_open_directories(user_side: Sys) -> None:
+    install.system_install(home=user_side.home, out=Out())
+    (user_side.target / "polkit-dialog").mkdir()
+    (user_side.target / "polkit-dialog/fido_locks.py").write_text("# planted\n")
+    (user_side.target / "lib").chmod(0o777)
+    out = Out()
+    assert install.system_check(home=user_side.home, out=out) == 1
+    assert "polkit-dialog/fido_locks.py: not installed by install.py --system" in out.text()
+    assert f"FAIL {user_side.target}/lib: not root-owned or writable by others" in out.text()
+    (user_side.target / "lib").chmod(0o755)
+
+
+def test_a_missing_pam_file_changes_nothing(user_side: Sys) -> None:
+    user_side.pam.unlink()
+    assert system_apply.main(["uninstall", "--root", str(user_side.root)]) == 1
+
+
+def test_sudo_is_never_touched(user_side: Sys) -> None:
+    sudo = user_side.root / "etc/pam.d/sudo"
+    sudo.write_text("auth sufficient pam_u2f.so cue\nauth include system-auth\n")
+    before = sudo.read_bytes(), sudo.stat().st_mtime_ns
+    install.system_install(home=user_side.home, out=Out())
+    install.system_uninstall(home=user_side.home, out=Out())
+    assert (sudo.read_bytes(), sudo.stat().st_mtime_ns) == before
 ```
 
 - [ ] **Step 2: Run them to see them fail**
@@ -7693,7 +8807,7 @@ Modify `install.py` (a unified diff against the previous task's tree; `git apply
 
 ```diff
 diff --git a/install.py b/install.py
-index 0a4378f..4f8219f 100755
+index 0a4378f..993337a 100755
 --- a/install.py
 +++ b/install.py
 @@ -3,7 +3,9 @@
@@ -7751,7 +8865,15 @@ index 0a4378f..4f8219f 100755
      "ssh/omarchy-auth-prompts.conf.in",
      "ssh-askpass/yk-ssh",
      "ssh-askpass/plugin/shell.qml",
-@@ -833,6 +850,149 @@ def status(*, home: Path | None = None) -> dict[str, object]:
+@@ -710,6 +727,7 @@ def install(version: str, *, home: Path | None = None, source: Path = REPO,
+     check_safe_paths(lay)
+     if not _VERSION_OK.match(version):
+         raise InstallError(f"bad version {version!r}")
++    refuse_while_auth_turn_runs()
+     inst = Installer(lay, load_manifest(lay) or new_manifest(), out)
+     inst.note_new_dirs([lay.releases, lay.bin, lay.plugins,
+                         *(lay.home / t for t in HOME_TEMPLATES),
+@@ -833,6 +851,200 @@ def status(*, home: Path | None = None) -> dict[str, object]:
              "ssh_config": rec["path"] if rec else None}
  
  
@@ -7760,13 +8882,15 @@ index 0a4378f..4f8219f 100755
 +SYSTEM_TARGET = "usr/local/lib/omarchy-auth-prompts"
 +# installed path under SYSTEM_TARGET -> release path (system_apply.FILES says the same)
 +SYSTEM_FILES = {"bin/auth-turn-pam": "bin/auth-turn-pam", "lib/pam_waiter.py": "lib/pam_waiter.py",
-+                "lib/fido_locks.py": "polkit-dialog/fido_locks.py"}
++                "lib/fido_locks.py": "polkit-dialog/fido_locks.py", "lib/pam_edit.py": "lib/pam_edit.py",
++                "lib/system_apply.py": "lib/system_apply.py"}
++EMERGENCY = f"sudo /usr/bin/python3 -I /{SYSTEM_TARGET}/lib/system_apply.py uninstall"
 +C1_SUBCOMMANDS = frozenset({"ssh-gate", "watchdog", "wait"})
 +
 +
 +def auth_turn_processes() -> list[str]:
-+    """Running auth-turn gates, watchdogs and waits: a C1 one ignores polkit entries (in test mode
-+    only the test's own processes count)."""
++    """Running auth-turn gates, watchdogs and waits: a C1 one ignores polkit entries, and any of
++    them may hold an entry across the change (in test mode only the test's own processes count)."""
 +    found: list[str] = []
 +    for p in procs.scan().procs.values():
 +        argv = procs.cmdline(p.pid)
@@ -7778,12 +8902,25 @@ index 0a4378f..4f8219f 100755
 +    return found
 +
 +
++def refuse_while_auth_turn_runs() -> None:
++    running = auth_turn_processes()
++    if running:
++        raise InstallError(f"finish these first (an older auth-turn ignores polkit requests): {', '.join(running)}")
++
++
 +def active_release(lay: Layout) -> Path | None:
 +    m = load_manifest(lay)
 +    if m is None or not m["current"]:
 +        return None
 +    release = lay.releases / m["current"]
 +    return release if release.is_dir() else None
++
++
++def agent_problems() -> list[str]:
++    agents = system_checks.quickshell_agents()
++    if not agents:
++        return ["no running Quickshell (the polkit agent) found"]
++    return [f"Quickshell pid {a}: {why}" for a in agents if (why := system_checks.agent_problem(a))]
 +
 +
 +def system_problems(lay: Layout) -> list[str]:
@@ -7796,9 +8933,12 @@ index 0a4378f..4f8219f 100755
 +        found.append("polkit-agent-helper.socket is not active: polkit runs its helper setuid here")
 +    if system_checks.helper_setuid() is not False:
 +        found.append("the polkit helper is setuid (or missing): the waiter needs the socket-activated helper")
++    found += system_checks.helper_sandbox_problems()
 +    if not system_checks.quickshell_patched():
 +        found.append(f"Quickshell {system_checks.quickshell_version() or '?'} is not the patched build "
 +                     f"({', '.join(sorted(system_checks.PATCHED_QUICKSHELL))})")
++    else:
++        found += agent_problems()
 +    found += [f"/etc/pam.d/polkit-1: {p}" for p in pam_edit.install_problems(pam_edit.analyse(system_checks.pam_text()))]
 +    running = auth_turn_processes()
 +    if running:
@@ -7806,15 +8946,14 @@ index 0a4378f..4f8219f 100755
 +    return found
 +
 +
-+def _root_step(release: Path, args: list[str], out: Callable[[str], None]) -> None:
-+    """Run the release's system_apply.py as root (one pkexec-queued), never a working tree's."""
++def _root_step(applier: Path, args: list[str], out: Callable[[str], None]) -> None:
++    """Run `applier` (a release's or the root-owned system_apply.py) as root, one pkexec-queued."""
 +    tool = settings.tool("pkexec-queued")
 +    if tool is None:
 +        raise InstallError("test mode needs a pkexec-queued stub")
 +    root = settings.file("system-root")
 +    extra = [] if root == Path("/") else ["--root", str(root)]
-+    applier = release / "lib/system_apply.py"
-+    out("A polkit prompt for pkexec appears now (/usr/bin/python3 ... system_apply.py): approve it "
++    out(f"A polkit card for pkexec appears now ({PYTHON} -I {applier} {' '.join(args)}): approve it "
 +        "to change /etc/pam.d/polkit-1.")
 +    done = subprocess.run([tool, PYTHON, "-I", str(applier), *args, *extra], check=False)
 +    if done.returncode != 0:
@@ -7828,7 +8967,7 @@ index 0a4378f..4f8219f 100755
 +        raise InstallError("--trial refused:\n  " + "\n  ".join(found))
 +    release = active_release(lay)
 +    assert release is not None
-+    _root_step(release, ["trial", "--release", str(release)], out)
++    _root_step(release / "lib/system_apply.py", ["trial", "--release", str(release)], out)
 +
 +
 +def system_install(*, home: Path | None = None, dry_run: bool = False,
@@ -7847,28 +8986,54 @@ index 0a4378f..4f8219f 100755
 +        out("  " + line.rstrip("\n"))
 +    out(f"and {', '.join(SYSTEM_FILES)} would be installed root-owned under /{SYSTEM_TARGET}/ "
 +        f"from {release}.")
++    out(f"Ways back: `install.py rollback` (no polkit needed: the waiter then finds no companion and "
++        f"runs pam_u2f after 2 s), `install.py uninstall --system`, and if polkit itself fails: {EMERGENCY}")
 +    if dry_run:
 +        return
-+    _root_step(release, ["install", "--release", str(release)], out)
++    _root_step(release / "lib/system_apply.py", ["install", "--release", str(release)], out)
 +    if system_check(home=home, out=out) != 0:
 +        raise InstallError("installed, but the check found problems (above)")
 +
 +
 +def system_uninstall(*, home: Path | None = None, trial: bool = False,
 +                     out: Callable[[str], None] = print) -> None:
++    """Prefer the root-owned copy installed with the waiter; else the active release's. Never a
++    working tree's file."""
++    installed = settings.file("system-root") / SYSTEM_TARGET / "lib/system_apply.py"
 +    release = active_release(Layout(home or Path.home()))
-+    _root_step(release if release is not None and (release / "lib/system_apply.py").is_file() else REPO,
-+               ["trial-remove" if trial else "uninstall"], out)
++    if installed.is_file():
++        applier = Path("/") / SYSTEM_TARGET / "lib/system_apply.py" if settings.file("system-root") == Path("/") else installed
++    elif release is not None and (release / "lib/system_apply.py").is_file():
++        applier = release / "lib/system_apply.py"
++    else:
++        raise InstallError("no installed system_apply.py (nothing installed?); the release is gone too")
++    _root_step(applier, ["trial-remove" if trial else "uninstall"], out)
 +
 +
 +def system_check(*, home: Path | None = None, out: Callable[[str], None] = print) -> int:
-+    """Report drift: the waiter files against the active release, the PAM line, Quickshell."""
++    """Report drift: the waiter files and directories against the active release, the helper's
++    sandbox, the PAM line, the installed and the running Quickshell."""
 +    lay = Layout(home or Path.home())
 +    bad = 0
 +    root = settings.file("system-root")
++    target = root / SYSTEM_TARGET
 +    release = active_release(lay)
++    expected = {target / rel for rel in SYSTEM_FILES} | {target / "VERSION"}
++    for d in (target, target / "bin", target / "lib"):
++        try:
++            st = d.stat()
++        except OSError:
++            continue
++        if (st.st_uid != 0 and not settings.test_mode()) or st.st_mode & 0o022:
++            out(f"FAIL {d}: not root-owned or writable by others")
++            bad += 1
++    if target.is_dir():
++        for path in sorted(target.rglob("*")):
++            if path.is_file() and path not in expected and "__pycache__" not in path.parts:
++                out(f"FAIL {path}: not installed by install.py --system")
++                bad += 1
 +    for rel, src in SYSTEM_FILES.items():
-+        path = root / SYSTEM_TARGET / rel
++        path = target / rel
 +        try:
 +            st = path.stat()
 +            same = release is not None and path.read_bytes() == (release / src).read_bytes()
@@ -7883,15 +9048,23 @@ index 0a4378f..4f8219f 100755
 +            bad += 1
 +        else:
 +            out(f"ok   {path}")
++    for problem in system_checks.helper_sandbox_problems():
++        out(f"FAIL {problem}")
++        bad += 1
 +    state = pam_edit.analyse(system_checks.pam_text())
 +    if state.ours == 1 and state.adjacent and state.cue:
 +        out("ok   /etc/pam.d/polkit-1: our line is directly above pam_u2f (with cue)")
 +    else:
 +        out("FAIL /etc/pam.d/polkit-1: our line is missing or not directly above pam_u2f with cue "
-+            "(after omarchy-remove-security-fido2, run install.py uninstall --system)")
++            "(after omarchy-remove-security-fido2, or a new omarchy-setup-security-fido2: run "
++            "install.py uninstall --system, then install --system)")
 +        bad += 1
++    if state.talker_first:
++        out("warn /etc/pam.d/polkit-1: pam_fprintd runs before the key: polkit cards never hide")
 +    if system_checks.quickshell_patched():
 +        out(f"ok   Quickshell {system_checks.quickshell_version()} (patched)")
++        for problem in agent_problems():
++            out(f"warn {problem}: polkit cards do not hide until the shell runs the patched build")
 +    else:
 +        out(f"warn Quickshell {system_checks.quickshell_version() or '?'} is not the patched build: "
 +            "polkit cards no longer hide while they wait")
@@ -7901,7 +9074,7 @@ index 0a4378f..4f8219f 100755
  def main(argv: list[str]) -> int:
      if argv == ["--version"]:
          print(settings.release_version())
-@@ -845,15 +1005,30 @@ def main(argv: list[str]) -> int:
+@@ -845,15 +1057,30 @@ def main(argv: list[str]) -> int:
      i.add_argument("--ssh-config", action="store_true")
      i.add_argument("--compare-yk-has-cred", action="store_true")
      i.add_argument("--no-restart", action="store_true")
@@ -7941,7 +9114,8 @@ Create `lib/system_apply.py`:
 #!/usr/bin/python3 -I
 """The root half of `install.py install --system` and `install.py uninstall --system`.
 
-Run through pkexec-queued, from the installed release (never from a working tree):
+Run through pkexec-queued from the installed release (never from a working tree), or, for
+uninstall, from the root-owned copy this script installs next to the waiter:
 
   system_apply.py install --release DIR   the waiter files, then our line above pam_u2f
   system_apply.py uninstall               our line out of the PAM file, then the waiter files
@@ -7951,11 +9125,19 @@ Run through pkexec-queued, from the installed release (never from a working tree
   system_apply.py trial-remove            the trial service, and the files unless polkit-1 uses them
 
 The PAM file is re-checked here, as root, against the same rules install.py checked; it is backed
-up, the new text is checked before it is written (the dry run) and the file after (post-
-conditions: not empty, pam_unix present, our line directly above pam_u2f, or gone). A failed
-post-condition puts the backup back. Uninstall removes only our line (a backup restore would
-undo Omarchy's later edits). `--root` (tests only, refused as root) puts /etc and /usr/local
-under another directory.
+up under /var/lib/omarchy-auth-prompts/backups/ (not in /etc/pam.d, where every file is a PAM
+service), the new text is checked before it is written (the dry run) and the file after (post-
+conditions: not empty, pam_unix present, our line directly above pam_u2f, or gone). Every write
+goes through a temp file that is fsynced, then renamed, then the directory fsynced: a power loss
+never leaves an empty polkit-1 (PAM would fall back to `other`, which denies). A failed
+post-condition puts the backup back the same way. Uninstall removes only our line (a backup
+restore would undo Omarchy's later edits).
+
+The emergency way out when polkit itself no longer works (the user types it; sudo is untouched):
+
+  sudo /usr/bin/python3 -I /usr/local/lib/omarchy-auth-prompts/lib/system_apply.py uninstall
+
+`--root` (tests only, refused as root) puts /etc, /usr/local and /var/lib under another directory.
 """
 
 from __future__ import annotations
@@ -7964,6 +9146,7 @@ import argparse
 import datetime
 import os
 import shutil
+import stat
 import subprocess
 import sys
 from pathlib import Path
@@ -7980,11 +9163,15 @@ if TYPE_CHECKING:
 TARGET = "usr/local/lib/omarchy-auth-prompts"
 PAM = "etc/pam.d/polkit-1"
 TRIAL = "etc/pam.d/auth-turn-trial"
-# installed path -> (release path, mode)
+BACKUPS = "var/lib/omarchy-auth-prompts/backups"
+# installed path -> (release path, mode). system_apply.py and pam_edit.py are there so the way out
+# runs a root-owned file.
 FILES: dict[str, tuple[str, int]] = {
     "bin/auth-turn-pam": ("bin/auth-turn-pam", 0o755),
     "lib/pam_waiter.py": ("lib/pam_waiter.py", 0o644),
     "lib/fido_locks.py": ("polkit-dialog/fido_locks.py", 0o644),
+    "lib/pam_edit.py": ("lib/pam_edit.py", 0o644),
+    "lib/system_apply.py": ("lib/system_apply.py", 0o644),
 }
 
 
@@ -8012,11 +9199,36 @@ def install_files(release: Path, root: Path, as_root: bool) -> None:
     shutil.rmtree(old, ignore_errors=True)
 
 
+def write_synced(path: Path, text: str, like: os.stat_result | None = None, mode: int = 0o644) -> None:
+    """Replace `path` with `text`: temp file, fsync, owner and mode (of `like`), rename, fsync dir."""
+    tmp = path.with_name(f".{path.name}.new")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+    try:
+        os.write(fd, text.encode())
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    tmp.chmod(stat.S_IMODE(like.st_mode) if like is not None else mode)
+    if like is not None and os.geteuid() == 0:
+        os.chown(tmp, like.st_uid, like.st_gid)
+    tmp.replace(path)
+    dfd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(dfd)
+    finally:
+        os.close(dfd)
+
+
 def edit_pam(root: Path, change: Callable[[str], str], problems: Callable[[str], list[str]],
              out: Callable[[str], None]) -> bool:
     """Back up, check the new text, write it in place of the old, check again; undo on failure."""
     pam = root / PAM
-    text = pam.read_text()
+    try:
+        text = pam.read_text()
+        st = pam.stat()
+    except OSError as e:
+        out(f"{pam}: cannot read it ({e}); nothing changed")
+        return False
     new = change(text)
     if new == text:
         out(f"{pam}: unchanged")
@@ -8025,19 +9237,14 @@ def edit_pam(root: Path, change: Callable[[str], str], problems: Callable[[str],
     if found:
         out(f"{pam}: refusing, the result would be wrong: {'; '.join(found)}")
         return False
-    stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
-    backup = pam.with_name(f"{pam.name}.bak-omarchy-auth-prompts-{stamp}")
-    shutil.copy2(pam, backup)
-    tmp = pam.with_name(f".{pam.name}.new")
-    tmp.write_text(new)
-    shutil.copymode(pam, tmp)
-    st = pam.stat()
-    if os.geteuid() == 0:
-        os.chown(tmp, st.st_uid, st.st_gid)
-    tmp.replace(pam)
+    backups = root / BACKUPS
+    backups.mkdir(parents=True, exist_ok=True, mode=0o700)
+    backup = backups / f"polkit-1.{datetime.datetime.now().strftime('%Y%m%d-%H%M%S')}"
+    write_synced(backup, text, mode=0o600)
+    write_synced(pam, new, like=st)
     found = problems(pam.read_text())
     if found:
-        shutil.copy2(backup, pam)
+        write_synced(pam, text, like=st)
         out(f"{pam}: put the backup back, the written file was wrong: {'; '.join(found)}")
         return False
     out(f"{pam}: changed (backup {backup})")
@@ -8055,9 +9262,14 @@ def main(argv: list[str]) -> int:
     if as_root and root != Path("/"):
         print("system_apply.py: --root is for tests only", file=sys.stderr)
         return 2
+    try:
+        polkit = (root / PAM).read_text()
+    except OSError as e:
+        print(f"system_apply.py: cannot read {root / PAM} ({e}); nothing changed", file=sys.stderr)
+        return 1
     if args.action == "trial-remove":
         (root / TRIAL).unlink(missing_ok=True)
-        if not pam_edit.analyse((root / PAM).read_text()).ours:
+        if not pam_edit.analyse(polkit).ours:
             shutil.rmtree(root / TARGET, ignore_errors=True)
         print(f"{root / TRIAL}: removed")
         return 0
@@ -8066,22 +9278,20 @@ def main(argv: list[str]) -> int:
         if release is None or not (release / "lib/pam_waiter.py").is_file():
             print("system_apply.py: --release must name an installed release", file=sys.stderr)
             return 2
-        found = pam_edit.install_problems(pam_edit.analyse((root / PAM).read_text()))
+        found = pam_edit.install_problems(pam_edit.analyse(polkit))
         if found:
             print(f"system_apply.py: refusing: {'; '.join(found)}", file=sys.stderr)
             return 1
         install_files(release, root, as_root)
         print(f"{root / TARGET}: installed")
         if args.action == "trial":
-            trial = root / TRIAL
-            text = pam_edit.insert((root / PAM).read_text())
+            text = pam_edit.insert(polkit)
             found = pam_edit.after_install_problems(text)
             if found:
                 print(f"system_apply.py: the trial service would be wrong: {'; '.join(found)}", file=sys.stderr)
                 return 1
-            trial.write_text(text)
-            trial.chmod(0o644)
-            print(f"{trial}: written (a copy of polkit-1 with our line)")
+            write_synced(root / TRIAL, text)
+            print(f"{root / TRIAL}: written (a copy of polkit-1 with our line)")
             return 0
         return 0 if edit_pam(root, pam_edit.insert, pam_edit.after_install_problems, print) else 1
     if not edit_pam(root, pam_edit.remove, pam_edit.after_remove_problems, print):
@@ -8103,7 +9313,7 @@ make gate
 make test
 ```
 
-Expected: `make gate` clean; `make test`: `446 passed`, `176 model tests pass`, `77 askpass model tests pass`, `all passed`.
+Expected: `make gate` clean; `make test`: `497 passed`, `182 model tests pass`, `77 askpass model tests pass`, `all passed`.
 
 - [ ] **Step 5: Commit**
 
@@ -8278,7 +9488,7 @@ make gate
 make test
 ```
 
-Expected: `make gate` clean; `make test`: `448 passed`, `176 model tests pass`, `77 askpass model tests pass`, `all passed`.
+Expected: `make gate` clean; `make test`: `499 passed`, `182 model tests pass`, `77 askpass model tests pass`, `all passed`.
 
 - [ ] **Step 5: Commit**
 
@@ -8296,18 +9506,25 @@ Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>"
 Before the real PAM file changes, the waiter runs against a throwaway PAM service
 (`/etc/pam.d/auth-turn-trial`, `install.py install --system --trial`) under `pamtester`, as root in
 a transient unit named like a helper (`auth-turn-trial@1-0-0-<uid>.service`), so it takes the uid
-from its cgroup exactly as it does for polkit. `tools/pam_trial.py` stands in for a companion: it
-waits for that pamtester, lists it in a polkit entry (cancelled, in its turn, or waiting then in its
-turn) and removes the entry when pamtester ends. Steps 1–5 add and test it; Steps 6 onwards are live,
-install the C2 user side for the first time, and record the results in `machines/omarchy-main.md`.
+from its cgroup exactly as it does for polkit. v2 (controller ruling 8; reviews M1, F10, F-5, F-7):
+the unit gets **the real helper unit's sandbox** — its `[Service]` settings and drop-ins from
+`systemctl cat polkit-agent-helper@.service` (later settings win, `DeviceAllow` accumulates,
+nothing about how the helper is started) — plus `DeviceAllow=char-pts rw` for the pty and
+`RuntimeMaxSec=90`, so a seccomp kill, an unreadable `/run/user` or a refused `/dev/log` shows up
+here, and a unit left behind ends by itself. The user runs the trial command in their own terminal
+(`!` prefix), with a timeout, and a cleanup step stops any leftover unit. `tools/pam_trial.py`
+also stands in for a companion (it lists that pamtester in a polkit entry: cancelled, in its turn,
+or waiting then in its turn) and has `force-turn` for Task 18's check that a PAM message shows a
+hidden card. Steps 1–5 add and test it; Steps 6 onwards are live, install the C2 user side for the
+first time, and record the results in `machines/omarchy-main.md`.
 
 **Files:**
 - Create: `tools/pam_trial.py`
 - Test (create): `tests/test_pam_trial.py`
 
 **Interfaces:**
-- Consumes: `pam_waiter.parse_helper_unit(..., "auth-turn-trial")`, `turns.TurnList.register_polkit/claim_helpers/update_polkit/remove`, `procs`; `install.py install --system --trial`, `uninstall --system --trial` (Task 15).
-- Produces: `tools/pam_trial.py` (`LABEL`, `find_trial(table, uid) -> tuple[int, int, int, int] | None`, `stage(tl, helper, mode) -> PolkitEntry`, CLI `cancelled | turn | wait-then-turn [-s N]`); the live results recorded in `machines/omarchy-main.md`.
+- Consumes: `pam_waiter.parse_helper_unit(..., "auth-turn-trial")`, `turns.TurnList.register_polkit/claim_helpers/update_polkit/remove/live`, `turns.is_tombstone`, `procs`, `settings.tool("systemctl"|"pkexec-queued")`; `install.py install --system --trial`, `uninstall --system --trial` (Task 15); tests use `conftest.HELPER_UNIT_CAT`.
+- Produces: `tools/pam_trial.py` (`LABEL`, `NOT_SANDBOX`, `ACCUMULATE`, `unit_name(uid)`, `sandbox_properties(cat_text) -> list[str]`, `trial_command(user, uid, cat_text, pkexec_queued) -> list[str]`, `helper_unit_text()`, `force_turn(tl) -> PolkitEntry | None`, `find_trial(table, uid)`, `stage(tl, helper, mode)`, CLI `command | run | cleanup | cancelled | turn | wait-then-turn [-s N] | force-turn`); the live results recorded in `machines/omarchy-main.md`.
 
 - [ ] **Step 1: Write the failing tests**
 
@@ -8324,8 +9541,11 @@ from typing import TYPE_CHECKING
 import pam_trial
 import procs
 import turns
+from conftest import HELPER_UNIT_CAT
 
 if TYPE_CHECKING:
+    from pathlib import Path
+
     from conftest import FakeSystem
 
 UNIT = "0::/system.slice/auth-turn-trial@1-0-4242-{uid}.service"
@@ -8351,6 +9571,35 @@ def test_stage_lists_the_pamtester_in_each_mode() -> None:
         assert (read["state"], read["cancelled"]) == (state, cancelled)
         assert read["helpers"] == [[os.getpid(), 10_000 + i, 1]]
         tl.remove(entry["seq"])
+
+
+def test_the_trial_unit_gets_the_helpers_sandbox_the_pty_and_a_run_limit() -> None:
+    """Controller ruling 8 / plan review M1: the drop-in's ProtectHome=read-only wins, DeviceAllow
+    accumulates, nothing about how the helper is started comes along."""
+    argv = pam_trial.trial_command("ntw", 1000, HELPER_UNIT_CAT, "/x/pkexec-queued")
+    assert argv[:7] == ["/x/pkexec-queued", "/usr/bin/systemd-run", "--pty", "--wait", "--quiet", "--collect",
+                        "--unit=auth-turn-trial@1-0-0-1000.service"]
+    props = [argv[i + 1] for i, a in enumerate(argv) if a == "-p"]
+    assert "ProtectHome=read-only" in props
+    assert "ProtectHome=yes" not in props
+    assert "PrivateDevices=no" in props
+    assert [x for x in props if x.startswith("DeviceAllow=")] == [
+        "DeviceAllow=/dev/null rw", "DeviceAllow=/dev/urandom r", "DeviceAllow=char-hidraw rw", "DeviceAllow=char-pts rw"]
+    for wanted in ("MemoryDenyWriteExecute=yes", "SystemCallFilter=@system-service", "RestrictAddressFamilies=AF_UNIX",
+                   "ProtectSystem=strict", "PrivateNetwork=yes", "RuntimeMaxSec=90"):
+        assert wanted in props
+    assert not any(x.startswith(("ExecStart=", "StandardInput=", "Type=")) for x in props)
+    assert argv[-4:] == ["/usr/bin/pamtester", "auth-turn-trial", "ntw", "authenticate"]
+
+
+def test_force_turn_marks_the_newest_live_request(tmp_path: Path) -> None:
+    tl = turns.TurnList()
+    assert pam_trial.force_turn(tl) is None
+    tl.register_polkit(os.getpid(), "x", "", agent=(1, 1), token="auth-1", limit=60)
+    b = tl.register_polkit(os.getpid(), "y", "", agent=(1, 1), token="auth-2", limit=60)
+    done = pam_trial.force_turn(tl)
+    assert done is not None
+    assert (done["seq"], done["state"]) == (b["seq"], "turn")
 ```
 
 - [ ] **Step 2: Run them to see them fail**
@@ -8371,20 +9620,31 @@ Create `tools/pam_trial.py`:
 
 The root waiter is first tried on a throwaway PAM service, /etc/pam.d/auth-turn-trial (install.py
 install --system --trial), with pamtester run as root in a transient unit named like a polkit
-helper (auth-turn-trial@<n>-<peer>-<uid>.service), so the waiter takes the uid from its cgroup as
-it does for polkit. This script waits for that pamtester, writes a polkit entry that lists it, in
-MODE, and removes the entry when pamtester ends. It writes to the real turn list: run it only
-while nothing else authenticates.
+helper (auth-turn-trial@1-0-0-<uid>.service) and given the real helper unit's sandbox (its
+[Service] settings and drop-ins from `systemctl cat`, plus the pty and a 90 s run limit), so the
+waiter takes the uid from its cgroup, reads /run/user and logs exactly as it does for polkit.
 
-    tools/pam_trial.py cancelled              the waiter skips pam_u2f at once: password prompt
-    tools/pam_trial.py turn                   the waiter lets pam_u2f run at once
-    tools/pam_trial.py wait-then-turn [-s N]  waiting for N seconds (default 3), then the turn
+    tools/pam_trial.py command                print the pkexec-queued systemd-run ... pamtester line
+    tools/pam_trial.py run                    run that line (the user does, in their own terminal)
+    tools/pam_trial.py cleanup                stop a trial unit left behind (one polkit card)
+    tools/pam_trial.py cancelled              stand in: the waiter skips pam_u2f at once
+    tools/pam_trial.py turn                   stand in: the waiter lets pam_u2f run at once
+    tools/pam_trial.py wait-then-turn [-s N]  stand in: waiting for N seconds (default 3), then the turn
+    tools/pam_trial.py force-turn             mark the newest live polkit request "turn" (Task 18's
+                                              check that a PAM message shows a hidden card)
+
+The stand-in modes wait for that pamtester, write a polkit entry that lists it, and remove the entry
+when pamtester ends. They write to the real turn list: run them only while nothing else
+authenticates.
 """
 
 from __future__ import annotations
 
 import argparse
 import os
+import pwd
+import shlex
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -8392,10 +9652,68 @@ from pathlib import Path
 sys.path[:0] = [str(Path(__file__).resolve().parent.parent / d) for d in ("lib", "polkit-dialog")]
 
 import procs  # noqa: E402
+import settings  # noqa: E402
 from pam_waiter import parse_helper_unit  # noqa: E402
-from turns import PolkitEntry, TurnList  # noqa: E402
+from turns import PolkitEntry, TurnList, is_tombstone  # noqa: E402
 
 LABEL = "Authorize running 'pamtester trial'"
+# Settings of the helper unit that concern how it is started, not its sandbox.
+NOT_SANDBOX = frozenset({"ExecStart", "Type", "StandardInput", "StandardOutput", "StandardError",
+                         "SuccessExitStatus"})
+ACCUMULATE = frozenset({"DeviceAllow"})     # every line adds; an empty one resets
+
+
+def unit_name(uid: int) -> str:
+    return f"auth-turn-trial@1-0-0-{uid}.service"
+
+
+def sandbox_properties(cat_text: str) -> list[str]:
+    """The helper unit's effective [Service] sandbox, from `systemctl cat` (the unit, then its
+    drop-ins in order: later settings win; DeviceAllow accumulates), as systemd-run -p values."""
+    single: dict[str, str] = {}
+    multi: dict[str, list[str]] = {}
+    section = ""
+    for raw in cat_text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith(("#", ";")):
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            section = line
+            continue
+        key, sep, value = line.partition("=")
+        if section != "[Service]" or not sep or key in NOT_SANDBOX:
+            continue
+        if key in ACCUMULATE:
+            multi[key] = [] if value == "" else [*multi.get(key, []), value]
+        else:
+            single[key] = value
+    return [f"{k}={v}" for k, v in single.items()] + [f"{k}={v}" for k, vs in multi.items() for v in vs]
+
+
+def trial_command(user: str, uid: int, cat_text: str, pkexec_queued: str) -> list[str]:
+    props = [*sandbox_properties(cat_text), "DeviceAllow=char-pts rw", "RuntimeMaxSec=90"]
+    return [pkexec_queued, "/usr/bin/systemd-run", "--pty", "--wait", "--quiet", "--collect",
+            f"--unit={unit_name(uid)}", *(x for prop in props for x in ("-p", prop)),
+            "/usr/bin/pamtester", "auth-turn-trial", user, "authenticate"]
+
+
+def helper_unit_text() -> str:
+    tool = settings.tool("systemctl")
+    if tool is None:
+        raise SystemExit("pam_trial.py: no systemctl")
+    done = subprocess.run([tool, "cat", "polkit-agent-helper@.service"], capture_output=True, text=True,
+                          timeout=10, check=False, stdin=subprocess.DEVNULL)
+    if done.returncode != 0 or "[Service]" not in done.stdout:
+        raise SystemExit("pam_trial.py: cannot read polkit-agent-helper@.service")
+    return done.stdout
+
+
+def force_turn(tl: TurnList) -> PolkitEntry | None:
+    """The newest live polkit request, marked "turn" (its waiter then runs pam_u2f)."""
+    live = [e for e in tl.live() if e["kind"] == "polkit" and not is_tombstone(e)]
+    if not live:
+        return None
+    return tl.update_polkit(live[-1]["seq"], state="turn")
 
 
 def find_trial(table: procs.Table, uid: int) -> tuple[int, int, int, int] | None:
@@ -8426,11 +9744,34 @@ def stage(tl: TurnList, helper: tuple[int, int, int, int], mode: str) -> PolkitE
 
 def main(argv: list[str]) -> int:
     p = argparse.ArgumentParser(prog="pam_trial.py")
-    p.add_argument("mode", choices=["cancelled", "turn", "wait-then-turn"])
+    p.add_argument("mode", choices=["command", "run", "cleanup", "cancelled", "turn", "wait-then-turn",
+                                    "force-turn"])
     p.add_argument("-s", "--seconds", type=float, default=3.0)
     args = p.parse_args(argv)
-    tl = TurnList()
     uid = os.getuid()
+    pq = settings.tool("pkexec-queued")
+    if args.mode in ("command", "run"):
+        if pq is None:
+            raise SystemExit("pam_trial.py: no pkexec-queued")
+        argv_ = trial_command(pwd.getpwuid(uid).pw_name, uid, helper_unit_text(), pq)
+        if args.mode == "command":
+            print(shlex.join(argv_))
+            return 0
+        os.execv(argv_[0], argv_)
+    if args.mode == "cleanup":
+        ctl = settings.tool("systemctl")
+        if ctl is None or pq is None:
+            raise SystemExit("pam_trial.py: no systemctl or pkexec-queued")
+        state = subprocess.run([ctl, "is-active", unit_name(uid)], capture_output=True, text=True, check=False)
+        if state.stdout.strip() not in ("active", "activating"):
+            print(f"pam_trial.py: no {unit_name(uid)} running")
+            return 0
+        return subprocess.run([pq, ctl, "stop", unit_name(uid)], check=False).returncode
+    tl = TurnList()
+    if args.mode == "force-turn":
+        done = force_turn(tl)
+        print(f"pam_trial.py: {'request ' + str(done['seq']) + ' set to turn' if done else 'no live polkit request'}")
+        return 0 if done else 1
     print("pam_trial.py: start pamtester now (60 s)", flush=True)
     end = time.monotonic() + 60
     helper = None
@@ -8471,7 +9812,7 @@ make gate
 make test
 ```
 
-Expected: `make gate` clean; `make test`: `450 passed`, `176 model tests pass`, `77 askpass model tests pass`, `all passed`.
+Expected: `make gate` clean; `make test`: `503 passed`, `182 model tests pass`, `77 askpass model tests pass`, `all passed`.
 
 - [ ] **Step 5: Commit**
 
@@ -8482,9 +9823,11 @@ git commit -q -m "C2 task 17: tools/pam_trial.py, the pamtester trial's user hal
 Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>"
 ```
 
-From here on the user is present for every step. **Before every command that can show a prompt, say which prompt appears and what to do with it**, and check `pgrep -x pkexec` prints nothing. Root commands go through `pkexec-queued` (each shows the polkit card: the user approves it with the key). If anything goes wrong: `/usr/bin/python3 -I install.py uninstall --system --trial` removes the trial, `/usr/bin/python3 -I install.py rollback` re-activates the C1 release.
+From here on the user is present for every step. **Before every command that can show a prompt, say which prompt appears and what to do with it**, and check `pgrep -x pkexec` prints nothing (before each step). Root commands go through `pkexec-queued` (each shows the polkit card: the user approves it with the key). Commands the user must answer run in the user's own terminal with the `!` prefix. Ways back at any point: `/usr/bin/python3 -I install.py uninstall --system --trial` removes the trial; `/usr/bin/python3 -I install.py rollback` re-activates the previous (C1) release, with no polkit prompt.
 
 - [ ] **Step 6: Install the user side (no system change) and restart the shell**
+
+Optional first (fidelity F-19, so a problem can be told apart from C2's): the installed release is `a00e89d`, before C1's flow-change guard. With the user's OK, install C1's head alone, from the C1 worktree (clean, `723039a`): `cd /mnt/workspace/workspaces/omarchy-auth-prompts-c1 && /usr/bin/python3 -I install.py install --no-restart`, the guarded restart below, and one `pkexec-queued /usr/bin/true` (say: "a polkit card; approve it with your key"). Then back to the C2 worktree.
 
 ```bash
 git status --short                       # clean: install refuses a dirty tree
@@ -8494,13 +9837,13 @@ pgrep -x pkexec; auth-turn list           # nothing pending
 /usr/bin/python3 -I install.py status     # "drift": []
 ```
 
-Expected: `Active release: <version>`. Tell the user: the C2 user side is active (the companion, the ssh gate on the key scan, the queue line); `/etc` is untouched and polkit requests still run `pam_u2f` at once (no waiter yet, so every companion says `turn`).
+Expected: `Active release: <version>` (it refuses while an `auth-turn` gate, watchdog or wait runs: let those finish). Tell the user: the C2 user side is active (the companion, the ssh gate on the key scan, the queue line); `/etc` is untouched and polkit requests still run `pam_u2f` at once (no waiter yet, so every companion says `turn`).
 
 Then the guarded restart: run `pgrep -x pkexec; pgrep -f polkit-agent-helper-1; ls /run/user/$(id -u)/omarchy-auth-prompts/ssh-askpass/ 2>/dev/null`; with all three empty say "the shell restarts now (the bar blinks)" and run `setsid omarchy-restart-shell >/dev/null 2>&1 </dev/null &`, then `journalctl --user --since "-30 s" -o cat | grep "polkit agent registered"`.
 
 - [ ] **Step 7: Smoke test of the new card**
 
-Say: "a polkit card appears at once; approve it with your key". In a second terminal run `watch -n 0.3 auth-turn list` first, then:
+Say: "a polkit card appears at once; approve it with your key". In a second terminal run `watch -n 0.3 auth-turn list` first, then (timeout 120 s):
 
 ```bash
 pgrep -x pkexec; pkexec-queued /usr/bin/true; echo "exit $?"
@@ -8519,7 +9862,7 @@ If it is missing, ask the user whether they want to install it themselves from t
 
 - [ ] **Step 9: The trial service**
 
-Say: "one polkit card for pkexec appears (approve it); it installs the waiter under /usr/local/lib/omarchy-auth-prompts and writes /etc/pam.d/auth-turn-trial; /etc/pam.d/polkit-1 is not touched".
+Say: "one polkit card for pkexec appears (approve it); it installs the waiter under /usr/local/lib/omarchy-auth-prompts and writes /etc/pam.d/auth-turn-trial; /etc/pam.d/polkit-1 is not touched". Timeout 180 s.
 
 ```bash
 mkdir -p /tmp/claude-1000/c2-measure && cp /etc/pam.d/polkit-1 /tmp/claude-1000/c2-measure/polkit-1.before
@@ -8527,38 +9870,37 @@ pgrep -x pkexec; /usr/bin/python3 -I install.py install --system --trial
 cat /etc/pam.d/auth-turn-trial
 cmp /etc/pam.d/polkit-1 /tmp/claude-1000/c2-measure/polkit-1.before && echo polkit-1-unchanged
 ls -l /usr/local/lib/omarchy-auth-prompts/bin /usr/local/lib/omarchy-auth-prompts/lib
+tools/pam_trial.py command
 ```
 
-Expected: `/etc/pam.d/auth-turn-trial: written (a copy of polkit-1 with our line)`; the trial file is polkit-1 with `auth      [success=1 default=ignore]  pam_exec.so quiet quiet_log /usr/local/lib/omarchy-auth-prompts/bin/auth-turn-pam` directly above `pam_u2f`; `polkit-1-unchanged`; the files are `root root`, `-rwxr-xr-x` / `-rw-r--r--`.
+Expected: `/etc/pam.d/auth-turn-trial: written (a copy of polkit-1 with our line)`; the trial file is polkit-1 with `auth      [success=1 default=ignore]  pam_exec.so quiet quiet_log /usr/local/lib/omarchy-auth-prompts/bin/auth-turn-pam` directly above `pam_u2f`; `polkit-1-unchanged`; the files are `root root`, `-rwxr-xr-x` / `-rw-r--r--`; `command` prints `pkexec-queued /usr/bin/systemd-run --pty --wait --quiet --collect --unit=auth-turn-trial@1-0-0-<uid>.service -p ProtectSystem=strict … -p ProtectHome=read-only … -p DeviceAllow=char-pts rw -p RuntimeMaxSec=90 /usr/bin/pamtester auth-turn-trial <user> authenticate`. Show it to the user.
 
 - [ ] **Step 10: Trial A — nothing lists the helper (the fallback)**
 
-Say: "first a polkit card for pkexec (approve it); then, in this terminal, pamtester asks for a touch about 2 s after it starts (touch the key)".
+Say: "in your terminal, run `! timeout 150 tools/pam_trial.py run` from the worktree: first a polkit card for pkexec (approve it); then, in that terminal, pamtester asks for a touch about 2 s after it starts (touch the key)". After it ends:
 
 ```bash
-pgrep -x pkexec
-pkexec-queued systemd-run --pty --wait --quiet --collect --unit=auth-turn-trial@1-0-0-$(id -u) \
-  /usr/bin/pamtester auth-turn-trial "$USER" authenticate
-journalctl -t auth-turn-pam --since "-2 min" -o cat
+tools/pam_trial.py cleanup                # no unit left: "no auth-turn-trial@… running"
+journalctl -t auth-turn-pam --since "-3 min" -o cat
 ```
 
-Expected: a pause of about 2 s, `Please touch the FIDO authenticator.`, then `pamtester: successfully authenticated`; the journal says `no entry lists this helper: running pam_u2f`.
+Expected: a pause of about 2 s, `Please touch the FIDO authenticator.`, then `pamtester: successfully authenticated`; the journal says `no entry lists this helper: running pam_u2f` — the waiter ran **under the helper's sandbox** (a seccomp kill or a hidden `/run/user` would show as no line, or as `runtime directory refused`). If `cleanup` finds the unit still running, it stops it (one polkit card: say so first).
 
 - [ ] **Step 11: Trial B — cancelled: the skip ends promptly**
 
-In a second terminal the user can see: `tools/pam_trial.py cancelled` (it prints `start pamtester now`). Say: "a polkit card for pkexec (approve it); then pamtester shows `Password:` at once, with no touch prompt: just press Enter (an empty password fails)". Then, in the first terminal, the same command as in Step 10.
+Start the stand-in with the Bash tool's `run_in_background`: `tools/pam_trial.py cancelled` (it waits up to 60 s for the pamtester). Say: "in your terminal, run `! timeout 150 tools/pam_trial.py run`: a polkit card for pkexec (approve it); then pamtester shows `Password:` at once, with no touch prompt: just press Enter (an empty password fails)".
 
-Expected: no touch prompt; `Password:` within about half a second of pamtester starting; after Enter `pamtester: Authentication failure`; the second terminal prints `pamtester <pid> listed as cancelled` and `pamtester ended after <t> s`; the journal says `request cancelled or superseded: skipping pam_u2f`. Record the time to `Password:`.
+Expected: no touch prompt; `Password:` within about half a second of pamtester starting; after Enter `pamtester: Authentication failure`; the stand-in prints `pamtester <pid> listed as cancelled` and `pamtester ended after <t> s`; the journal says `request cancelled or superseded: skipping pam_u2f`. Record the time to `Password:`. Run `tools/pam_trial.py cleanup`.
 
 - [ ] **Step 12: Trials C and D — the turn, at once and after a wait**
 
-Second terminal: `tools/pam_trial.py turn`; first terminal: the Step 10 command (say: "a polkit card, then a touch prompt at once: touch the key"). Expected: the touch prompt with no 2 s pause, `successfully authenticated`.
+Stand-in `tools/pam_trial.py turn` (background), then the user's `! timeout 150 tools/pam_trial.py run` (say: "a polkit card, then a touch prompt at once: touch the key"). Expected: the touch prompt with no 2 s pause, `successfully authenticated`.
 
-Second terminal: `tools/pam_trial.py wait-then-turn -s 3`; first terminal: the Step 10 command (say: "a polkit card, then about 3 s of nothing, then a touch prompt"). Expected: the touch prompt about 3 s after pamtester starts (`turn after 3.0 s` in the second terminal).
+Stand-in `tools/pam_trial.py wait-then-turn -s 3` (background), then the same (say: "a polkit card, then about 3 s of nothing, then a touch prompt"). Expected: the touch prompt about 3 s after pamtester starts (`turn after 3.0 s` from the stand-in). Run `tools/pam_trial.py cleanup` after each.
 
 - [ ] **Step 13: Remove the trial and record**
 
-Say: "one polkit card for pkexec (approve it)".
+Say: "one polkit card for pkexec (approve it)". Timeout 180 s.
 
 ```bash
 pgrep -x pkexec; /usr/bin/python3 -I install.py uninstall --system --trial
@@ -8571,7 +9913,7 @@ Add to `machines/omarchy-main.md` under "C2 measurements" the four trial results
 
 ```bash
 git add machines/omarchy-main.md
-git commit -q -m "C2 pamtester trial: fallback, skip, turn and wait-then-turn on a throwaway PAM service
+git commit -q -m "C2 pamtester trial in the helper's sandbox: fallback, skip, turn and wait-then-turn
 
 Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>"
 ```
@@ -8584,10 +9926,12 @@ Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>"
 - Modify: `machines/omarchy-main.md` (installed state and live results)
 
 **Interfaces:**
-- Consumes: everything above, installed: the user side (Task 17 Step 6) and now `install.py install --system` (Task 15).
+- Consumes: everything above, installed: the user side (Task 17 Step 6) and now `install.py install --system` (Task 15); `tools/pam_trial.py force-turn` (Task 17).
 - Produces: `/usr/local/lib/omarchy-auth-prompts/` and our line in `/etc/pam.d/polkit-1`; the live results.
 
-The user is present for all of it. **Before every command that can show a prompt, say which prompt appears and what to do**; check `pgrep -x pkexec` is empty before each. Root commands go through `pkexec-queued`. The polkit requests that must wait hidden (Steps 4–7) come from D-Bus clients (`systemctl`, `busctl`), not from `pkexec`: `pkexec-queued` would wait on the key itself (Step 3 shows that path). `systemd-timesyncd` is restarted only because restarting it is harmless. Way back at any point: `/usr/bin/python3 -I install.py uninstall --system` (one polkit card) removes our line and the files; `sudo` stays untouched.
+The user is present for all of it. **Before every step**: `pgrep -x pkexec; pgrep -f polkit-agent-helper-1` empty; say which prompt appears and what to do. Root commands go through `pkexec-queued`. Rules for this task (controller ruling 9): **no browser uses the key while a request of ours waits for a touch** (Brave's window is open only while our request waits for its *turn*, hidden, or before it starts); the FIDO node is found from sysfs, never by number: `node=$(/usr/bin/python3 -I -c 'import sys; sys.path[:0] = ["lib", "polkit-dialog"]; import keys; print(*keys.devices())')`; the user is never asked to type into a terminal while a card holds the keyboard; commands the user answers run in the user's terminal with `!`; every command gets a timeout of at least its limit plus 60 s. The polkit requests that must wait hidden come from D-Bus clients (`systemctl`, `busctl`), not from `pkexec` (`pkexec-queued` waits on the key itself, Step 5). `systemd-timesyncd` is restarted only because that is harmless.
+
+**Ways back**, in this order: close whatever holds the key (`auth-turn list` names it); `/usr/bin/python3 -I install.py rollback` and the guarded shell restart (no polkit needed: the waiter then finds no companion and runs `pam_u2f` after 2 s, rehearsed in Step 3); `/usr/bin/python3 -I install.py uninstall --system` (one polkit card); and only if polkit itself no longer works, ask the user to type `sudo /usr/bin/python3 -I /usr/local/lib/omarchy-auth-prompts/lib/system_apply.py uninstall` (tested in Task 15; `sudo` is untouched by all of this).
 
 "Brave's security-key window" below means: in Brave, a site's "sign in with a security key" (e.g. https://webauthn.io, "Authenticate") left open, never touched; the user closes it with its Cancel button when asked.
 
@@ -8597,91 +9941,94 @@ The user is present for all of it. **Before every command that can show a prompt
 pgrep -x pkexec; /usr/bin/python3 -I install.py install --system --dry-run
 ```
 
-Expected: no refusal; the diff adds exactly `+auth      [success=1 default=ignore]  pam_exec.so quiet quiet_log /usr/local/lib/omarchy-auth-prompts/bin/auth-turn-pam` above the `pam_u2f` line, and the three files. Show it to the user; go on only with their OK.
+Expected: no refusal; the diff adds exactly `+auth      [success=1 default=ignore]  pam_exec.so quiet quiet_log /usr/local/lib/omarchy-auth-prompts/bin/auth-turn-pam` above the `pam_u2f` line; the five files; the three ways back. Show it to the user; go on only with their OK.
 
 - [ ] **Step 2: Install**
 
-Say: "one polkit card for pkexec (approve it with your key); from then on every polkit request goes through the waiter".
+Say: "one polkit card for pkexec (approve it with your key); from then on every polkit request goes through the waiter". Timeout 180 s.
 
 ```bash
 pgrep -x pkexec; /usr/bin/python3 -I install.py install --system
 cat /etc/pam.d/polkit-1
 ```
 
-Expected: `/etc/pam.d/polkit-1: changed (backup /etc/pam.d/polkit-1.bak-omarchy-auth-prompts-<stamp>)`, then only `ok` lines from the check, including `ok   Quickshell 0.3.1-1.1 (patched)`.
+Expected: `/etc/pam.d/polkit-1: changed (backup /var/lib/omarchy-auth-prompts/backups/polkit-1.<stamp>)`, then only `ok` lines from the check, including `ok   Quickshell 0.3.1-1.1 (patched)` and no `warn` about the running Quickshell.
 
-- [ ] **Step 3: Nothing busy, then `pkexec-queued` waiting on Brave**
+- [ ] **Step 3: Rehearse the way back without polkit, then come back** (controller ruling 1)
 
-Say: "a polkit card appears at once; approve it". `time pkexec-queued /usr/bin/true` — expected: the card within ~0.5 s, `exit 0`; `journalctl -t auth-turn-pam --since "-1 min" -o cat` prints nothing (a normal turn is not logged; in particular no `no entry lists this helper`).
-
-Then ask the user to open Brave's security-key window. `auth-turn list` — expected: `  key    Brave (brave, pid <n>) — has the key open, not queued`. Say: "no card yet; the terminal and, after 1.5 s, a notification say the key is in use by Brave; then close Brave's window: the card appears; approve it". Run `pkexec-queued /usr/bin/true`. Expected: `pkexec-queued: waiting: security key in use by Brave (Ctrl-C to cancel)`; a critical toast `Authorization waiting · next in line · auth-xxxx` with the body `pkexec /usr/bin/true — your security key is in use by Brave. Finish or close Brave's security-key window. Click to cancel.`; after the user closes Brave's window, the toast goes and the card appears; `exit 0`.
-
-- [ ] **Step 4: A D-Bus request waits hidden, then shows with the input guard**
-
-Brave's window open again. Say: "no card will appear and the keyboard stays yours; after 1.5 s a notification; keep typing in another window for a few seconds, then close Brave's window: the card appears and ignores keys for a moment; approve it with your key".
+While polkit still works, before any scenario:
 
 ```bash
-pgrep -x pkexec; systemctl restart systemd-timesyncd; echo "exit $?"
+/usr/bin/python3 -I install.py rollback --no-restart
 ```
 
-While it waits (another terminal): `auth-turn list` shows the key line and `1 polkit waiting Authentication is required to restart 'systemd-timesyncd.service'.` (systemd's message, as the card's label shows it); `hyprctl layers | grep -c omarchy-polkit` prints 0 (no layer). Expected after the close: the card at once; letters typed at that moment do not land in it; touch; `exit 0`; toast gone.
+Then the guarded restart (`pgrep -x pkexec; pgrep -f polkit-agent-helper-1; ls /run/user/$(id -u)/omarchy-auth-prompts/ssh-askpass/` all empty; say "the shell restarts now"; `setsid omarchy-restart-shell >/dev/null 2>&1 </dev/null &`). Say: "a polkit card appears; the touch prompt comes about 2 s later than usual; approve it". `time pkexec-queued /usr/bin/true` (timeout 120 s) — expected: the (C1) card, the touch about 2 s later, `exit 0`; `journalctl -t auth-turn-pam --since "-2 min" -o cat` says `no entry lists this helper: running pam_u2f`. Then come back: `/usr/bin/python3 -I install.py install --no-restart`, the guarded restart again, and `time pkexec-queued /usr/bin/true` (say: "the card at once; approve it") — expected: the card within ~0.5 s, `exit 0`, no new journal line (a normal turn is not logged).
 
-- [ ] **Step 5: A click on the waiting notification cancels; a client that gives up is a quiet end**
+- [ ] **Step 4: A PAM message shows a hidden card** (spec B1 invariant; fidelity F-4)
 
-Brave's window open. Say: "no card; click the notification when it appears". `systemctl restart systemd-timesyncd; echo "exit $?"` — expected: after the click the toast goes, `systemctl` fails (authorization dismissed), `auth-turn list` shows no polkit line within ~1 s, and `journalctl -t auth-turn-pam --since "-1 min" -o cat` says `request cancelled or superseded: skipping pam_u2f`.
+Hold the key's lock with a program that opens the node and never talks to the key (`flock`), so a request waits hidden; then pause its companion and let the waiter run `pam_u2f` behind its back: the card must appear when PAM speaks, though the companion still says `waiting`.
 
-Again, with Brave's window open, and this time no click (say: "do nothing for 30 s"): `systemctl restart systemd-timesyncd` fails by itself after 25 s (systemctl's D-Bus timeout); expected: the toast goes with it, no "cancelled" notification, and `tail -3 ~/.local/state/omarchy-auth-prompts/events.log` has no `polkit-limit` line.
+1. Say: "nothing will ask you anything for a moment". Start with the Bash tool's `run_in_background`: `flock "$node" sleep 90` (the node from sysfs, above). `auth-turn list` shows `  key    flock (pid N) — holds the key`.
+2. Say: "in your terminal run `! timeout 150 busctl call --timeout=120 --allow-interactive-authorization=yes org.freedesktop.systemd1 /org/freedesktop/systemd1 org.freedesktop.systemd1.Manager RestartUnit ss systemd-timesyncd.service replace`: no card stays up (it may show for a moment and hide); after 1.5 s a notification says the key is in use by flock". Record whether a short flash was seen and how long it seemed (the show-then-hide of ruling 2; Task 3's estimate).
+3. When the notification is up: `pkill -STOP -f 'auth-turn polkit-session'` (the companion can no longer speak), then stop the `flock` (kill its pid: the key is free), then `tools/pam_trial.py force-turn` (the waiter sees `turn` and runs `pam_u2f`).
+4. Say: "the card appears with the touch prompt: approve it". Expected: the card within about a second, the touch prompt, `busctl` succeeds. Then `pkill -CONT -f 'auth-turn polkit-session'`.
 
-- [ ] **Step 6: The 60 s limit**
+- [ ] **Step 5: `pkexec-queued` waiting on Brave**
 
-Brave's window open. Say: "no card; wait a minute: a notification says the authorization was cancelled because Brave had the key". `busctl` allows a longer wait than `systemctl`:
+Ask the user to open Brave's security-key window. `auth-turn list` — expected: `  key    Brave (brave, pid <n>) — has the key open, not queued`. Say: "no card yet; the terminal and, after 1.5 s, a notification say the key is in use by Brave; then close Brave's window: the card appears; approve it". Run `timeout 120 pkexec-queued /usr/bin/true`. Expected: `pkexec-queued: waiting: security key in use by Brave (Ctrl-C to cancel)`; a critical toast `Authorization waiting · next in line · auth-xxxx` with the body `pkexec /usr/bin/true — your security key is in use by Brave. Finish or close Brave's security-key window. Click to cancel.`; after the close, the toast goes and the card appears; `exit 0`.
 
-```bash
-pgrep -x pkexec
-busctl call --timeout=90 --allow-interactive-authorization=yes org.freedesktop.systemd1 /org/freedesktop/systemd1 \
-  org.freedesktop.systemd1.Manager RestartUnit ss systemd-timesyncd.service replace; echo "exit $?"
-tail -1 ~/.local/state/omarchy-auth-prompts/events.log
-```
+- [ ] **Step 6: A D-Bus request waits hidden, then shows with the input guard**
 
-Expected: at 60 s the waiting toast is replaced by `Authorization cancelled: Brave had your security key for 60 s` (body: the label); `busctl` fails; the log's last line has `"kind": "polkit-limit"`. The user closes Brave's window.
+Brave's window open again. Say: "run `! timeout 90 systemctl restart systemd-timesyncd` in your terminal; no card stays up and the keyboard stays yours; after 1.5 s a notification; then click into a text editor window (not a terminal) and keep typing for a few seconds, and close Brave's window with the mouse: the card appears and ignores keys for a moment; approve it with your key".
 
-- [ ] **Step 7: The lock screen while a request waits hidden**
+While it waits: `auth-turn list` shows the key line and `1 polkit waiting Authentication is required to restart 'systemd-timesyncd.service'.` (systemd's message); `hyprctl layers | grep -c omarchy-polkit` prints 0 (no layer). Expected after the close: the card at once; letters typed at that moment do not land in it; touch; the command succeeds; toast gone.
 
-Brave's window open. Say: "no card; lock the screen (Super+Ctrl+L), wait 2 s, unlock". `systemctl restart systemd-timesyncd` — expected: the request is cancelled while locked (`systemctl` fails), and after unlock the notice `Privileged request blocked` names it. The user closes Brave's window.
+- [ ] **Step 7: A click on the waiting notification cancels; a client that gives up is a quiet end**
 
-- [ ] **Step 8: Mid-request: Brave takes the key while the polkit card asks for a touch**
+Brave's window open. Say: "run `! timeout 90 systemctl restart systemd-timesyncd`; no card; click the notification when it appears". Expected: the toast goes, `systemctl` fails (authorization dismissed), `auth-turn list` shows no polkit line within ~1 s, and `journalctl -t auth-turn-pam --since "-1 min" -o cat` says `request cancelled or superseded: skipping pam_u2f`.
 
-Say: "a polkit card asks for a touch: do NOT touch; instead open Brave's security-key window: the card closes and a notification says Brave opened your key". `pkexec-queued /usr/bin/true; echo "exit $?"` — expected: the card closes within ~0.5 s of Brave's window, toast `Authorization cancelled: Brave opened your security key — run it again when Brave is done`, non-zero exit, `"kind": "polkit-taken"` in `events.log`. Two programs talked to the key at once here (the case this rule reacts to): the key may not answer for about 30 s; the user closes Brave's window and waits that long before Step 9.
+Again, with Brave's window open and no click (say: "do nothing for 30 s"): `systemctl` fails by itself after 25 s (its D-Bus timeout); expected: the toast goes with it, no "cancelled" notification, and `tail -3 ~/.local/state/omarchy-auth-prompts/events.log` has no `polkit-limit` line.
 
-- [ ] **Step 9: ssh — waiting on Brave, and fido2-token taking the key mid-login**
+- [ ] **Step 8: The 60 s limit**
 
-Only with the user's agreement to a fresh security-key login (`ssh -o ControlPath=none` bypasses the master). With Brave's window open, the user runs in their terminal `ssh -o ControlPath=none old-tower true` (say: "it waits; a notification `SSH login waiting`; close Brave's window, then enter the PIN and touch as usual"). Expected: `auth-turn: ssh ntw@office-tower-omarchy waits: security key in use by Brave`, the toast, then the normal login after the close.
+Brave's window open. Say: "run `! timeout 150 busctl call --timeout=120 --allow-interactive-authorization=yes org.freedesktop.systemd1 /org/freedesktop/systemd1 org.freedesktop.systemd1.Manager RestartUnit ss systemd-timesyncd.service replace`; no card; wait a minute: a notification says the authorization was cancelled because Brave had the key". Expected: at 60 s the waiting toast is replaced by `Authorization cancelled: Brave had your security key for 60 s` (body: the label); `busctl` fails; `tail -1 ~/.local/state/omarchy-auth-prompts/events.log` has `"kind": "polkit-limit"`. The user closes Brave's window.
 
-Then the user starts it again and, **at the PIN prompt** (no helper on the key then), says "now"; you run `fido2-token -I /dev/hidraw2` (a locking read of the key's info, no PIN, no touch; say so first). Expected: the user's terminal shows `auth-turn: cancelled: security key taken by fido2-token`, ssh ends, toast `SSH login cancelled: fido2-token opened your security key — run it again when fido2-token is done`, `"kind": "ssh-taken"` in the log.
+- [ ] **Step 9: The lock screen while a request waits hidden**
 
-- [ ] **Step 10: Wrong PIN (only if the user agrees to spend one PIN try)**
+Brave's window open. Say: "run `! timeout 90 systemctl restart systemd-timesyncd`; no card; lock the screen (Super+Ctrl+L), wait 2 s, unlock". Expected: the request is cancelled while locked (`systemctl` fails), and after unlock the notice `Privileged request blocked` names it. The user closes Brave's window.
 
-The user runs `ssh -o ControlPath=none old-tower true` and types a wrong PIN once. Expected: the login fails, then `Wrong PIN for your security key: <n> tries left` (one fewer than the queue line showed), `"kind": "ssh-wrong-pin"` in the log. A correct PIN on the next login resets the key's count; tell the user.
+- [ ] **Step 10: ssh waits on Brave**
 
-- [ ] **Step 11: The contact sheet**
+Only with the user's agreement to a fresh security-key login. Brave's window open. Say: "run `! timeout 300 ssh -o ControlPath=none old-tower true`: it waits, the terminal and a notification `SSH login waiting` say why; close Brave's window, then enter the PIN and touch as usual". Expected: `auth-turn: ssh ntw@office-tower-omarchy waits: security key in use by Brave`, the toast, then the normal login after the close.
 
-Say: "about 30 cards flash on the focused monitor; nothing is a real request". `pgrep -x pkexec; tools/contact_sheet.py /tmp/claude-1000/c2-contact` — show `/tmp/claude-1000/c2-contact/contact-sheet.png` to the user (the polkit queue card and the ten C2 text tiles at the end) and note any wording they want changed (a follow-up commit in `lib/notices.py` and its tests).
+- [ ] **Step 11: Mid-request: fido2-token takes the key in an ssh gap**
 
-- [ ] **Step 12: Final checks and record**
+(The polkit mid-request rule is covered by Task 10's tests; live it is checked for ssh only, the spec's case, with no browser on the key.) Say: "when I say go, run `! timeout 120 ssh -o ControlPath=none old-tower true` and leave the PIN prompt unanswered: about 20 s later a read of the key's info takes it, and the ssh stops by itself". Start, with the Bash tool's `run_in_background`, `sleep 20; pgrep -x pkexec >/dev/null || pgrep -f polkit-agent-helper-1 >/dev/null || fido2-token -I "$node"` (a locking read of the key's info: no PIN, no touch), then say "go". Expected: at ~20 s the user's terminal shows `auth-turn: cancelled: security key taken by fido2-token` and ssh ends; toast `SSH login cancelled: fido2-token opened your security key — run it again when fido2-token is done`; `"kind": "ssh-taken"` in the log.
+
+- [ ] **Step 12: Wrong PIN (only if the user agrees to spend one PIN try)**
+
+The user runs `! timeout 300 ssh -o ControlPath=none old-tower true` and types a wrong PIN once. Expected: the login fails, then `Wrong PIN for your security key: <n> tries left` (one fewer than the queue line showed), `"kind": "ssh-wrong-pin"` in the log. A correct PIN on the next login resets the key's count; tell the user.
+
+- [ ] **Step 13: The contact sheet**
+
+Say: "about 30 cards flash on the focused monitor; nothing is a real request". `pgrep -x pkexec; timeout 300 tools/contact_sheet.py /tmp/claude-1000/c2-contact` — show `/tmp/claude-1000/c2-contact/contact-sheet.png` to the user (the polkit queue card and the ten C2 text tiles at the end) and note any wording they want changed (a follow-up commit in `lib/notices.py` and its tests).
+
+- [ ] **Step 14: Final checks and record**
 
 ```bash
 /usr/bin/python3 -I install.py install --system --check
 journalctl -t auth-turn-pam --since today -o cat | sort | uniq -c
 auth-turn list
+ls /run/user/$(id -u)/omarchy-auth-prompts/notices/ 2>/dev/null
 ```
 
-Expected: all `ok`; the journal shows only the lines the steps above explain (`skipping pam_u2f` for Steps 5–8's cancels; never `no entry lists this helper` during a normal request: if it appears, the claim took longer than 2 s — record it, and raise `claim_wait` as in Task 3 Step 6); the list is empty.
+Expected: all `ok`; the journal shows only the lines the steps above explain (Step 3's fallback, the skips of Steps 7–9; never `no entry lists this helper` during a normal C2 request: if it appears, the claim took longer than 2 s — record it, and raise `claim_wait` as in Task 3 Step 6); the list is empty; no notice markers left.
 
-Write in `machines/omarchy-main.md`: what is installed (`/usr/local/lib/omarchy-auth-prompts/`, the PAM line and its backup, the release version), and Steps 3–10's results with times. Then:
+Write in `machines/omarchy-main.md`: what is installed (`/usr/local/lib/omarchy-auth-prompts/`, the PAM line and its backup, the release version), the ways back, and Steps 3–12's results with times (including the show-then-hide flash). Then:
 
 ```bash
 git add machines/omarchy-main.md
-git commit -q -m "C2 installed on omarchy-main: root waiter, live results
+git commit -q -m "C2 installed on omarchy-main: root waiter, ways back rehearsed, live results
 
 Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>"
 ```
@@ -8691,7 +10038,7 @@ Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>"
 ### Task 19: docs
 
 **Files:**
-- Modify: `README.md`, `CLAUDE.md`, `skills/security-keys/SKILL.md`, `machines/omarchy-main.md` (if anything is still missing)
+- Modify: `README.md`, `CLAUDE.md`, `skills/security-keys/SKILL.md`, `machines/omarchy-main.md` (if anything is still missing), `docs/superpowers/specs/2026-10-06-c2-key-busy-turns-design.md` (only with the spec owner's OK: the "Spec text to amend" list in this plan's header)
 - Modify (in `~/machine-configuration-omarchy-main`): `yubikey/README.md`, `skills/omarchy-main/SKILL.md`
 
 **Interfaces:**
@@ -8700,7 +10047,7 @@ Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>"
 
 - [ ] **Step 1: README.md**
 
-Replace the section "In progress: one turn for every prompt" with "One turn for every prompt (C1 + C2)" covering: a request shows no card until its turn and a free key; the waiting notification (critical, click to cancel) and the limits (polkit 60 s, ssh 2 min, total waiting); `auth-turn list` (outside programs first, `lock`/`open`/`waiting`); a program taking the key mid-request cancels ours (polkit only while `pam_u2f` is on the key); the wrong-PIN notification; the root waiter (`install.py install --system`, `--check`, `uninstall --system`; it obeys the companion; exit 0 only skips `pam_u2f`, never grants); the prerequisites (the patched Quickshell `0.3.1-1.1`, the socket-activated helper, `cue` on the `pam_u2f` line); that `beginFlow` may run from `flowChanged` and starts one companion per cookie (handoff `2026-10-06-polkit-dialog-flow-change-guard.md`). In "What is here" add `lib/` modules `keyuse`, `polkit_session`, `pam_waiter`, `notices`, `system_apply` and `tools/key_survey.py`, `tools/pam_trial.py`.
+Replace the section "In progress: one turn for every prompt" with "One turn for every prompt (C1 + C2)" covering: a request shows no card until its turn and a free key; the waiting notification (critical, click to cancel) and the limits (polkit 60 s, ssh 2 min, total waiting); `auth-turn list` (outside programs first, `lock`/`open`/`waiting`); a program taking the key mid-request cancels ours (polkit only while `pam_u2f` is on the key); the wrong-PIN notification; the root waiter (`install.py install --system`, `--check`, `uninstall --system`; it obeys the companion; exit 0 only skips `pam_u2f`, never grants); the prerequisites (the patched Quickshell `0.3.1-1.1`, running, the socket-activated helper with pam-u2f's sandbox drop-in, `cue` on the `pam_u2f` line); the ways back (`install.py rollback`; `install.py uninstall --system`; the emergency `sudo /usr/bin/python3 -I /usr/local/lib/omarchy-auth-prompts/lib/system_apply.py uninstall` only when pkexec fails); `pkexec-queued` exit codes 75 and 130; that `beginFlow` may run from `flowChanged` and starts one companion per cookie (handoff `2026-10-06-polkit-dialog-flow-change-guard.md`). In "What is here" add `lib/` modules `keyuse`, `polkit_session`, `pam_waiter`, `notices`, `system_apply` and `tools/key_survey.py`, `tools/pam_trial.py`.
 
 - [ ] **Step 2: CLAUDE.md**
 
@@ -8708,17 +10055,26 @@ Add: "`/etc/pam.d/polkit-1` carries the root PAM waiter's line directly above `p
 
 - [ ] **Step 3: skills/security-keys/SKILL.md**
 
-Add to the rules: a request may wait with no card (the notification and `auth-turn list` say why); never open the key from a tool (`fido2-token`, `ykman`, a browser's WebAuthn) while an ssh login or a polkit touch prompt is on it: it now cancels that request ("security key taken by …"); `pkexec-queued` may print `waiting: security key in use by …` and exits 130 when the user cancels from the notification; the waiter is root-owned under `/usr/local/lib/omarchy-auth-prompts/`.
+Add to the rules: a request may wait with no card (the notification and `auth-turn list` say why); a card may show for a moment and then hide; never open the key from a tool (`fido2-token`, `ykman`, a browser's WebAuthn) while an ssh login or a polkit touch prompt is on it: it now cancels that request ("security key taken by …"); `pkexec-queued` may print `waiting: security key in use by …` and exits 130 when the user cancels from the notification; the waiter is root-owned under `/usr/local/lib/omarchy-auth-prompts/`; the ways back (`install.py rollback`, `install.py uninstall --system`, the emergency `sudo` line for the user to type only when pkexec fails); known limits: a connect behind a `ProxyCommand` does not pause the watchdog's grace, and a security key used through `ssh-agent` would look like an outside program.
 
-- [ ] **Step 4: In `~/machine-configuration-omarchy-main`**
+- [ ] **Step 4: Propose (do not apply) the line for the user's global instructions**
+
+Show the user this addition for `/home/ntw/.claude/CLAUDE.md`, under "Root commands", and apply it only if they say so (it is their file):
+
+```markdown
+- `pkexec-queued` exits 130 when the user cancels its wait from the "Authorization waiting"
+  notification (nothing ran); 75 still means it gave up waiting.
+```
+
+- [ ] **Step 5: In `~/machine-configuration-omarchy-main`**
 
 `yubikey/README.md`: the install table gains `/usr/local/lib/omarchy-auth-prompts/` and the line in `/etc/pam.d/polkit-1` (with `install.py install --system` / `uninstall --system`). `skills/omarchy-main/SKILL.md`, "pkexec with a YubiKey touch": the card may stay hidden while another program has the key; the notification says which; a click cancels.
 
-- [ ] **Step 5: Gate, tests, commit**
+- [ ] **Step 6: Gate, tests, commit**
 
 ```bash
 make gate && make test
-git add README.md CLAUDE.md skills/security-keys/SKILL.md machines/omarchy-main.md
+git add README.md CLAUDE.md skills/security-keys/SKILL.md machines/omarchy-main.md   # + the spec, if its owner agreed
 git commit -q -m "C2 docs: hidden cards while the key is busy, notifications, the root waiter
 
 Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>"
@@ -8729,7 +10085,7 @@ Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>"
 
 If Task 0 Step 2 was skipped, also `git checkout main -- docs/superpowers/specs/2026-10-06-c2-key-busy-turns-design.md docs/superpowers/specs/2026-10-06-c2-key-busy-turns-review.md docs/superpowers/plans/2026-10-06-c2-key-busy-turns.md` and include them in this commit.
 
-Then finish the branch with superpowers:finishing-a-development-branch (merge `c2-key-busy-turns` into `main` after `c1-ssh-turns`, push, remove the worktree); after the merge, re-run `/usr/bin/python3 -I install.py install` from the main checkout so the installed release is the merged commit, and `install.py install --system` (one polkit card) so the root files match it (`--check` says so if not).
+Then finish the branch with superpowers:finishing-a-development-branch: merge `c2-key-busy-turns` into `main` after `c1-ssh-turns` (stage explicitly; the main checkout's uncommitted handoff files stay as they are), remove the worktree, and **ask the user before any push** (both repos; `machines/omarchy-main.md` now lists programs seen using the key). After the merge, re-run `/usr/bin/python3 -I install.py install` from the main checkout so the installed release is the merged commit, and `install.py install --system` (one polkit card) so the root files match it (`--check` says so if not).
 
 ---
 
@@ -8745,9 +10101,9 @@ Then finish the branch with superpowers:finishing-a-development-branch (merge `c
 | Decisions: limits as total waiting time (60 s / 2 min), 1.5 s grace, one toast per request with its place, click to cancel, friendly names, one decider, mid-request narrowed, generic detection, patched Quickshell prerequisite | Tasks 1, 4, 6, 7, 8, 10, 12, 13, 15; Global Constraints |
 | Turn list: v1 stays, v2 polkit, `owners`, `checking`, tombstones (≤ 30 s), links (one per pkexec entry, same program), liveness | Task 4; claiming Task 9 |
 | External entries `lock`/`open`/`waiting`, short opens ignored, ownership by process tree, other-uid helpers, unlisted helpers | Task 6 (Resolved 1–3) |
-| Ready: link's place, polkit never waits for pkexec, pkexec never while polkit lives, externals, count of queued only | Task 4 (`ready`, tests for the B1 sequences) |
+| Ready: link's place, polkit never waits for pkexec, pkexec never while polkit lives, externals, count of queued only; no cycle (ruling 3) | Task 4 (one-head `ready`, the B1 and plan-review F1/F2 sequences, the randomized progress test) |
 | PAM waiter: exits, loop, dirfd reads and caps, cgroup uid, obey, safety check, fallbacks, PAM adjacency, alarm, root-owned, `-I` | Task 5; installed in 15; tried in 17; live in 18 |
-| polkit side: visibility follows PAM, companion per cookie from `beginFlow` and at load, stdin start line, claiming, decide, output lines, notification, cancel order, deadline, mid-request, D-Bus cancel = end, SIGTERM, pruning | Tasks 9, 10, 11 |
+| polkit side: visibility follows PAM, companion per cookie from `beginFlow` and at load, stdin start line, claiming, decide (never hide unless the waiter is installed and running: ruling 2), output lines, notification, cancel order, deadline, mid-request, D-Bus cancel = end, SIGTERM (no tombstone: ruling 4), pruning | Tasks 9, 10, 11 (+ static wiring tests), 18 Step 4 |
 | Card: waiting = no window, lock check while active, input guard, no companion = today | Task 11 |
 | Gate: terminal line, notification, click cancel by pid and start, limit text | Task 12 |
 | `pkexec-queued` terminal line; no turn while a polkit entry lives | Task 14 |
@@ -8756,11 +10112,11 @@ Then finish the branch with superpowers:finishing-a-development-branch (merge `c
 | Notifications and names: `-p -u critical -r`, `--exec auth-turn cancel --seq --start`, token, dismiss through the shell, wording, one notifier, `events.log`, one name table with JS twins on truncated comms | Tasks 1, 7 |
 | Failures table (waiter missing, shell down, companion dies, PAM message while waiting, unreadable scan, notification fails, wrong runtime dir, PAM file edited) | Tasks 5 (fallbacks), 10 (`prune_stale`, errors say `turn`), 11 (companion exit shows the card), 7 (`notify-failed`), 8/15 (`--check`) |
 | Upgrade from C1: v1 stays, install refuses while C1 processes run, the waiter reads a stable subset | Tasks 4 (C1 validator test), 15 (`auth_turn_processes`), 5 |
-| Install: preconditions (socket, setuid, patched Quickshell, one `pam_u2f`, `pam_unix`, our line), root files, dry run, backup, insert, post-conditions, line-removal uninstall, `--check`, `sudo` untouched | Tasks 8, 15 |
-| Testing: automated list | Tasks 4–16 (each item has a named test); contact sheet Task 16; live pamtester Task 17; live end-to-end Task 18 |
+| Install: preconditions (socket, setuid, patched Quickshell installed and running, helper sandbox, one `pam_u2f`, `pam_unix`, our line), root files, dry run, backup (fsync'd), insert, post-conditions, line-removal uninstall, `--check`, `sudo` untouched; ways back without polkit (ruling 1) | Tasks 8, 15, 18 Step 3 |
+| Testing: automated list | Tasks 4–17 (each item has a named test); contact sheet Task 16; live pamtester in the helper's sandbox Task 17; live end-to-end Task 18 |
 | To measure while planning (passkey autofill, daily openers, start-to-claim) | Task 3 (with decision rules), re-checked in Task 18 Step 12 |
 | Out of scope (C3, old tower, upstream, `sudo`) | not touched |
 
-Placeholder scan: every step that changes code carries the code (new files in full, changes as unified diffs against the previous task's tree, produced from a replay where each task passed `make gate` and `make test`); the `<…>` fields left are only in the live tasks' records (`machines/omarchy-main.md`), where the measured values go.
+Placeholder scan: every step that changes code carries the code (new files in full, changes as unified diffs against the previous task's tree, produced from a replay on a fresh copy of `723039a` where each task passed `make gate` and `make test`, and applied back from this file to check it); the `<…>` fields left are only in the live tasks' records (`machines/omarchy-main.md`), where the measured values go.
 
-Type consistency: names and signatures in each task's Interfaces block were checked against the replayed code (`KeyBusy`, `Verdict`, `ready`, `wait_turn(verdict=, on_wait=(Verdict, float))`, `register_polkit(agent=, token=, limit=)`, `claim_helpers`, `Look.busy()/taken()`, `HelperUnit`, `parse_helper_unit(text, prefix)`, `WaitingNotice.update(waited, summary, body)`, `Session.tick/line/end`, `system_install/system_trial/system_uninstall/system_check`).
+Type consistency: names and signatures in each task's Interfaces block were checked against the replayed code (`KeyBusy`, `Verdict`, `ready`/`holds`/`eligible`, `wait_turn(verdict=, on_wait=(Verdict, float))`, `register_polkit(agent=, token=, limit=)`, `claim_helpers(state=)`, `current_key`, `Look.busy()/taken()`, `HelperUnit`, `HelperProc.waiter`, `parse_helper_unit(text, prefix)`, `WaitingNotice.update(waited, summary, body)`, `events.dismiss -> bool`, `notices.sweep`, `Session.tick/line/end/fail`, `read_first_line -> (fields, rest)`, `may_hide(text, local, agent)`, `system_install/system_trial/system_uninstall/system_check`, `EMERGENCY`).
