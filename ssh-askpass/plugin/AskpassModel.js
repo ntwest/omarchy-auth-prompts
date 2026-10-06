@@ -39,15 +39,36 @@ function promptLines(prompt) {
   return String(prompt || "").split("\n").map(function(l) { return l.trim() }).filter(function(l) { return l.length > 0 })
 }
 
-function placeholder(mode, prompt, serverPrompt) {
-  if (mode === "pin") return "Security key PIN"
+// The field shows the question when it fits (FIELD_CHARS); a longer one gets a short label in the
+// field and moves, in full, under the card. ssh's own passphrase prompt always shows as
+// "SSH passphrase" with the key file under the card.
+var FIELD_CHARS = 34
+var PASSPHRASE = /^Enter passphrase for key '(.+)':$/
+
+function question(prompt, serverPrompt) {
   var lines = promptLines(prompt)
-  return (serverPrompt ? "Server asks: " : "") + (lines.length ? lines[lines.length - 1] : "Answer")
+  return (serverPrompt ? "Server asks: " : "") + (lines.length ? lines[lines.length - 1] : "")
 }
 
-function promptDetail(mode, prompt) {
+function placeholder(mode, prompt, serverPrompt) {
+  if (mode === "pin") return "Security key PIN"
+  var q = question(prompt, serverPrompt)
+  if (!serverPrompt && PASSPHRASE.test(q)) return "SSH passphrase"
+  if (q.length === 0) return "Answer"
+  if (q.length <= FIELD_CHARS) return q
+  if (serverPrompt) return "Server asks: answer below"
+  if (q.indexOf("(yes/no") !== -1) return "yes / no / fingerprint"
+  return "Answer"
+}
+
+function promptDetail(mode, prompt, serverPrompt) {
   if (mode === "pin") return ""
-  return promptLines(prompt).slice(0, -1).join("\n")
+  var lines = promptLines(prompt).slice(0, -1)
+  var q = question(prompt, serverPrompt)
+  var key = serverPrompt ? null : q.match(PASSPHRASE)
+  if (key) lines.push("Key file: '" + key[1] + "'")
+  else if (q.length > FIELD_CHARS) lines.push(q)
+  return lines.join("\n")
 }
 
 // Whether the answer is shown in clear: a host-key question, or a prompt the askpass marked clear.

@@ -101,7 +101,7 @@ Item {
     : Math.min(Style.space(312), Math.max(Style.space(260), panel.width - Style.gapsOut * 2))
   readonly property string placeholder: AskpassModel.placeholder(mode, prompt, serverPrompt)
   // The lines above the question (host, fingerprint), shown in full under the card.
-  readonly property string promptDetail: AskpassModel.promptDetail(mode, prompt)
+  readonly property string promptDetail: AskpassModel.promptDetail(mode, prompt, serverPrompt)
 
   function glyphFromSetting(value, fallback) {
     var s = String(value || "").trim()
