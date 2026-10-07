@@ -3,7 +3,9 @@
 
   install.py install [--allow-dirty] [--session-env] [--ssh-config] [--compare-yk-has-cred]
                      [--no-restart]
+  install.py install --system [--dry-run | --check | --trial]
   install.py uninstall [--ssh-config] [--no-restart]
+  install.py uninstall --system [--trial]
   install.py rollback [--no-restart]
   install.py status
 
@@ -23,6 +25,17 @@ The shell is restarted only when no authentication prompt is live.
 
 The release holds a copy of this file and ~/.local/bin/omarchy-auth-prompts runs it, so status,
 uninstall and rollback work without the checkout; `install` runs only from a checkout.
+
+`--system` (C2) installs the root PAM waiter from the active release, through one pkexec-queued:
+root-owned files under /usr/local/lib/omarchy-auth-prompts/ and one line directly above pam_u2f
+in /etc/pam.d/polkit-1. It refuses unless the polkit helper is socket-activated and not setuid,
+Quickshell is the locally patched build, the PAM file has exactly one pam_u2f line (with `cue`)
+and a pam_unix line and our line is absent or exactly ours, the active release has the companion,
+and no auth-turn gate, watchdog or wait (a C1 process, which ignores polkit entries) is running.
+`--dry-run` shows the change and stops; `--check` reports drift. `uninstall --system` removes our
+line (not a backup restore) and the root files. `--trial` installs the files and a throwaway PAM
+service, /etc/pam.d/auth-turn-trial (polkit-1 with our line), for the pamtester check before the
+real file changes; `uninstall --system --trial` removes it again.
 """
 
 from __future__ import annotations
@@ -30,6 +43,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import datetime
+import difflib
 import hashlib
 import json
 import os
@@ -49,8 +63,11 @@ sys.path[:0] = [str(REPO / "lib"), str(REPO / "polkit-dialog")]
 
 import askpass  # noqa: E402
 import busy  # noqa: E402
+import pam_edit  # noqa: E402
 import procs  # noqa: E402
 import settings  # noqa: E402
+import system_apply  # noqa: E402
+import system_checks  # noqa: E402
 from turns import TurnList  # noqa: E402
 
 if TYPE_CHECKING:
@@ -72,6 +89,7 @@ RELEASE_FILES: list[str] = [
     "bin/yk-has-cred",
     "bin/auth-turn",
     "bin/omarchy-ssh-askpass",
+    "bin/auth-turn-pam",
     "ssh/omarchy-auth-prompts.conf.in",
     "ssh-askpass/yk-ssh",
     "ssh-askpass/plugin/shell.qml",
@@ -715,6 +733,7 @@ def install(version: str, *, home: Path | None = None, source: Path = REPO,
     check_safe_paths(lay)
     if not _VERSION_OK.match(version):
         raise InstallError(f"bad version {version!r}")
+    refuse_while_auth_turn_runs()
     inst = Installer(lay, load_manifest(lay) or new_manifest(), out)
     inst.note_new_dirs([lay.releases, lay.bin, lay.plugins,
                         *(lay.home / t for t in HOME_TEMPLATES),
@@ -838,6 +857,196 @@ def status(*, home: Path | None = None) -> dict[str, object]:
             "ssh_config": rec["path"] if rec else None}
 
 
+# ---- C2: the root PAM waiter (--system) ------------------------------------------------------
+
+SYSTEM_TARGET = system_apply.TARGET     # the one list of system files is system_apply.FILES (F14)
+EMERGENCY = f"sudo /usr/bin/python3 -I /{SYSTEM_TARGET}/lib/system_apply.py uninstall"
+C1_SUBCOMMANDS = frozenset({"ssh-gate", "watchdog", "wait"})
+
+
+def auth_turn_processes() -> list[str]:
+    """Running auth-turn gates, watchdogs and waits: a C1 one ignores polkit entries, and any of
+    them may hold an entry across the change (in test mode only the test's own processes count)."""
+    found: list[str] = []
+    for p in procs.scan().procs.values():
+        argv = procs.cmdline(p.pid)
+        at = next((i for i, a in enumerate(argv[:3]) if a.endswith("/auth-turn")), None)
+        if at is None or p.state == "Z" or not busy.counts(p.pid):
+            continue
+        if at + 1 < len(argv) and argv[at + 1] in C1_SUBCOMMANDS:
+            found.append(f"auth-turn {argv[at + 1]} (pid {p.pid})")
+    return found
+
+
+def refuse_while_auth_turn_runs() -> None:
+    running = auth_turn_processes()
+    if running:
+        raise InstallError(f"finish these first (an older auth-turn ignores polkit requests): {', '.join(running)}")
+
+
+def active_release(lay: Layout) -> Path | None:
+    m = load_manifest(lay)
+    if m is None or not m["current"]:
+        return None
+    release = lay.releases / m["current"]
+    return release if release.is_dir() else None
+
+
+def agent_problems() -> list[str]:
+    agents = system_checks.quickshell_agents()
+    if not agents:
+        return ["no running Quickshell (the polkit agent) found"]
+    return [f"Quickshell pid {a}: {why}" for a in agents if (why := system_checks.agent_problem(a))]
+
+
+def system_problems(lay: Layout) -> list[str]:
+    found: list[str] = []
+    release = active_release(lay)
+    if release is None or not (release / "lib/polkit_session.py").is_file() \
+            or not (release / "bin/auth-turn-pam").is_file():
+        found.append("install the user side first (install.py install), then restart the shell")
+    if not system_checks.helper_socket_active():
+        found.append("polkit-agent-helper.socket is not active: polkit runs its helper setuid here")
+    if system_checks.helper_setuid() is not False:
+        found.append("the polkit helper is setuid (or missing): the waiter needs the socket-activated helper")
+    found += system_checks.helper_sandbox_problems()
+    if not system_checks.quickshell_patched():
+        found.append(f"Quickshell {system_checks.quickshell_version() or '?'} is not the patched build "
+                     f"({', '.join(sorted(system_checks.PATCHED_QUICKSHELL))})")
+    else:
+        found += agent_problems()
+    found += [f"/etc/pam.d/polkit-1: {p}" for p in pam_edit.install_problems(pam_edit.analyse(system_checks.pam_text()))]
+    running = auth_turn_processes()
+    if running:
+        found.append(f"finish these first (an older auth-turn ignores polkit requests): {', '.join(running)}")
+    return found
+
+
+def _root_step(applier: Path, args: list[str], out: Callable[[str], None]) -> None:
+    """Run `applier` (a release's or the root-owned system_apply.py) as root, one pkexec-queued."""
+    tool = settings.tool("pkexec-queued")
+    if tool is None:
+        raise InstallError("test mode needs a pkexec-queued stub")
+    root = settings.file("system-root")
+    extra = [] if root == Path("/") else ["--root", str(root)]
+    out(f"A polkit card for pkexec appears now ({PYTHON} -I {applier} {' '.join(args)}): approve it "
+        "to change /etc/pam.d/polkit-1.")
+    done = subprocess.run([tool, PYTHON, "-I", str(applier), *args, *extra], check=False)
+    if done.returncode != 0:
+        raise InstallError(f"the root step failed (exit {done.returncode}); see its lines above")
+
+
+def system_trial(*, home: Path | None = None, out: Callable[[str], None] = print) -> None:
+    lay = Layout(home or Path.home())
+    found = system_problems(lay)
+    if found:
+        raise InstallError("--trial refused:\n  " + "\n  ".join(found))
+    release = active_release(lay)
+    assert release is not None
+    _root_step(release / "lib/system_apply.py", ["trial", "--release", str(release)], out)
+
+
+def system_install(*, home: Path | None = None, dry_run: bool = False,
+                   out: Callable[[str], None] = print) -> None:
+    lay = Layout(home or Path.home())
+    found = system_problems(lay)
+    if found:
+        raise InstallError("--system refused:\n  " + "\n  ".join(found))
+    release = active_release(lay)
+    assert release is not None
+    text = system_checks.pam_text()
+    diff = difflib.unified_diff(text.splitlines(keepends=True), pam_edit.insert(text).splitlines(keepends=True),
+                                "/etc/pam.d/polkit-1", "/etc/pam.d/polkit-1 (new)")
+    out("Dry run: /etc/pam.d/polkit-1 would change like this:")
+    for line in diff:
+        out("  " + line.rstrip("\n"))
+    out(f"and {', '.join(system_apply.FILES)} would be installed root-owned under /{SYSTEM_TARGET}/ "
+        f"from {release}.")
+    out(f"Ways back: `install.py rollback` (no polkit needed: the waiter then finds no companion and "
+        f"runs pam_u2f after 2 s), `install.py uninstall --system`, and if polkit itself fails: {EMERGENCY}")
+    if dry_run:
+        return
+    _root_step(release / "lib/system_apply.py", ["install", "--release", str(release)], out)
+    if system_check(home=home, out=out) != 0:
+        raise InstallError("installed, but the check found problems (above)")
+
+
+def system_uninstall(*, home: Path | None = None, trial: bool = False,
+                     out: Callable[[str], None] = print) -> None:
+    """Prefer the root-owned copy installed with the waiter; else the active release's. Never a
+    working tree's file."""
+    installed = settings.file("system-root") / SYSTEM_TARGET / "lib/system_apply.py"
+    release = active_release(Layout(home or Path.home()))
+    if installed.is_file():
+        applier = Path("/") / SYSTEM_TARGET / "lib/system_apply.py" if settings.file("system-root") == Path("/") else installed
+    elif release is not None and (release / "lib/system_apply.py").is_file():
+        applier = release / "lib/system_apply.py"
+    else:
+        raise InstallError("no installed system_apply.py (nothing installed?); the release is gone too")
+    _root_step(applier, ["trial-remove" if trial else "uninstall"], out)
+
+
+def system_check(*, home: Path | None = None, out: Callable[[str], None] = print) -> int:
+    """Report drift: the waiter files and directories against the active release, the helper's
+    sandbox, the PAM line, the installed and the running Quickshell."""
+    lay = Layout(home or Path.home())
+    bad = 0
+    root = settings.file("system-root")
+    target = root / SYSTEM_TARGET
+    release = active_release(lay)
+    expected = {target / rel for rel in system_apply.FILES} | {target / "VERSION"}
+    for d in (target, target / "bin", target / "lib"):
+        try:
+            st = d.stat()
+        except OSError:
+            continue
+        if (st.st_uid != 0 and not settings.test_mode()) or st.st_mode & 0o022:
+            out(f"FAIL {d}: not root-owned or writable by others")
+            bad += 1
+    if target.is_dir():
+        for path in sorted(target.rglob("*")):
+            if path.is_file() and path not in expected and "__pycache__" not in path.parts:
+                out(f"FAIL {path}: not installed by install.py --system")
+                bad += 1
+    for rel, (src, _mode) in system_apply.FILES.items():
+        path = target / rel
+        try:
+            st = path.stat()
+            same = release is not None and path.read_bytes() == (release / src).read_bytes()
+        except OSError:
+            out(f"FAIL {path}: missing")
+            bad += 1
+            continue
+        owner_ok = st.st_uid == 0 or settings.test_mode()
+        writable = bool(st.st_mode & 0o022)
+        if not same or not owner_ok or writable:
+            out(f"FAIL {path}: {'differs from the active release' if not same else 'not root-owned or writable by others'}")
+            bad += 1
+        else:
+            out(f"ok   {path}")
+    for problem in system_checks.helper_sandbox_problems():
+        out(f"FAIL {problem}")
+        bad += 1
+    state = pam_edit.analyse(system_checks.pam_text())
+    if state.ours == 1 and state.adjacent and state.cue:
+        out("ok   /etc/pam.d/polkit-1: our line is directly above pam_u2f (with cue)")
+    else:
+        out("FAIL /etc/pam.d/polkit-1: our line is missing or not directly above pam_u2f with cue "
+            "(after omarchy-remove-security-fido2, or a new omarchy-setup-security-fido2: run "
+            "install.py uninstall --system, then install --system)")
+        bad += 1
+    if state.talker_first:
+        out("warn /etc/pam.d/polkit-1: pam_fprintd runs before the key: polkit cards never hide")
+    if system_checks.quickshell_patched():
+        out(f"ok   Quickshell {system_checks.quickshell_version()} (patched)")
+        for problem in agent_problems():
+            out(f"warn {problem}: polkit cards do not hide until the shell runs the patched build")
+    else:
+        out(f"warn Quickshell {system_checks.quickshell_version() or '?'} is not the patched build: "
+            "polkit cards no longer hide while they wait")
+    return 1 if bad else 0
+
+
 def main(argv: list[str]) -> int:
     if argv == ["--version"]:
         print(settings.release_version())
@@ -850,15 +1059,30 @@ def main(argv: list[str]) -> int:
     i.add_argument("--ssh-config", action="store_true")
     i.add_argument("--compare-yk-has-cred", action="store_true")
     i.add_argument("--no-restart", action="store_true")
+    i.add_argument("--system", action="store_true", help="the root PAM waiter (through pkexec-queued)")
+    i.add_argument("--dry-run", action="store_true", help="with --system: show the change, change nothing")
+    i.add_argument("--check", action="store_true", help="with --system: report drift, change nothing")
+    i.add_argument("--trial", action="store_true", help="with --system: the pamtester trial service only")
     u = sub.add_parser("uninstall")
     u.add_argument("--ssh-config", action="store_true", help="only take the Include line out")
     u.add_argument("--no-restart", action="store_true")
+    u.add_argument("--system", action="store_true", help="remove our PAM line and the root files")
+    u.add_argument("--trial", action="store_true", help="with --system: remove the trial service only")
     r = sub.add_parser("rollback")
     r.add_argument("--no-restart", action="store_true")
     sub.add_parser("status")
     args = p.parse_args(argv)
     try:
-        if args.cmd == "install":
+        if args.cmd == "install" and args.system:
+            if args.check:
+                return system_check()
+            if args.trial:
+                system_trial()
+            else:
+                system_install(dry_run=args.dry_run)
+        elif args.cmd == "uninstall" and args.system:
+            system_uninstall(trial=args.trial)
+        elif args.cmd == "install":
             if (REPO / "VERSION").exists():
                 raise InstallError("install from a checkout: this copy is an installed release")
             version, dirty = source_version(REPO)

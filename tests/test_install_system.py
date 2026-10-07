@@ -1,0 +1,348 @@
+"""install.py --system in a fake root: preconditions, dry run, the root step, check, uninstall.
+
+The root step runs through a pkexec-queued stub that just runs the command (as the user), with
+`--root` pointing /etc and /usr/local into the test's directory. Nothing touches the real PAM file.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import os
+import shutil
+import subprocess
+import time
+from typing import TYPE_CHECKING
+
+import pam_edit
+import pytest
+import system_apply
+from conftest import systemctl_stub
+from pam_waiter import WAITER_LINE
+
+import install
+
+if TYPE_CHECKING:
+    from collections.abc import Generator, Iterator
+    from pathlib import Path
+
+TOWER = ("auth      sufficient pam_u2f.so cue authfile=/etc/fido2/fido2\nauth      required pam_unix.so\n\n"
+         "account   required pam_unix.so\npassword  required pam_unix.so\nsession   required pam_unix.so\n")
+
+
+class Out:
+    def __init__(self) -> None:
+        self.lines: list[str] = []
+
+    def __call__(self, line: str) -> None:
+        self.lines.append(line)
+
+    def text(self) -> str:
+        return "\n".join(self.lines)
+
+
+class Sys:
+    def __init__(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.tmp: Path = tmp_path
+        self.monkeypatch: pytest.MonkeyPatch = monkeypatch
+        self.root: Path = tmp_path / "sysroot"
+        self.pam: Path = self.root / "etc/pam.d/polkit-1"
+        self.pam.parent.mkdir(parents=True)
+        self.pam.write_text(TOWER)
+        self.pacman: Path = tmp_path / "pacman"
+        self.quickshell("0.3.1-1.1")
+        self.helper: Path = tmp_path / "polkit-agent-helper-1"
+        self.helper.write_text("")
+        self.helper.chmod(0o755)
+        systemctl_stub(tmp_path, monkeypatch)
+        self.pkexec_log: Path = tmp_path / "pkexec-queued.log"
+        pq = tmp_path / "pkexec-queued"
+        pq.write_text(f'#!/bin/sh\necho "$*" >> {self.pkexec_log}\nexec "$@"\n')
+        pq.chmod(0o755)
+        for var, value in (("OMARCHY_AUTH_PROMPTS_PAM_FILE", self.pam), ("OMARCHY_AUTH_PROMPTS_SYSTEM_ROOT", self.root),
+                           ("OMARCHY_AUTH_PROMPTS_PACMAN_LOCAL", self.pacman),
+                           ("OMARCHY_AUTH_PROMPTS_POLKIT_HELPER", self.helper),
+                           ("OMARCHY_AUTH_PROMPTS_PKEXEC_QUEUED", pq)):
+            monkeypatch.setenv(var, str(value))
+        self.home: Path = tmp_path / "home"
+        # A running "quickshell" of this test (a copy of sleep under that name): the polkit agent.
+        agent = tmp_path / "bin/quickshell"
+        agent.parent.mkdir()
+        shutil.copy("/usr/bin/sleep", agent)
+        self.agent: subprocess.Popen[bytes] = subprocess.Popen([str(agent), "60"])
+
+    def quickshell(self, version: str, installed: int = 1_000) -> None:
+        for d in self.pacman.glob("quickshell-*"):
+            for f in d.iterdir():
+                f.unlink()
+            d.rmdir()
+        (self.pacman / f"quickshell-{version}").mkdir(parents=True)
+        (self.pacman / f"quickshell-{version}" / "desc").write_text(f"%NAME%\nquickshell\n\n%INSTALLDATE%\n{installed}\n")
+
+    @property
+    def target(self) -> Path:
+        return self.root / "usr/local/lib/omarchy-auth-prompts"
+
+
+@pytest.fixture
+def system(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Sys]:
+    s = Sys(tmp_path, monkeypatch)
+    try:
+        yield s
+    finally:
+        s.agent.kill()
+        s.agent.wait()
+
+
+@pytest.fixture
+def user_side(system: Sys) -> Sys:
+    install.install("t1", home=system.home, out=Out())
+    return system
+
+
+def test_refuses_without_the_user_side(system: Sys) -> None:
+    with pytest.raises(install.InstallError, match="install the user side first"):
+        install.system_install(home=system.home, out=Out())
+
+
+@pytest.mark.parametrize(("damage", "message"), [
+    ("quickshell", "is not the patched build"),
+    ("old-shell", "started before the patched build was installed"),
+    ("sandbox", "polkit helper unit: ProtectHome=yes"),
+    ("setuid", "the polkit helper is setuid"),
+    ("socket", "polkit-agent-helper.socket is not active"),
+    ("two-u2f", "expected exactly one pam_u2f auth line, found 2"),
+    ("no-cue", "has no `cue`"),
+])
+def test_preconditions(user_side: Sys, damage: str, message: str) -> None:
+    if damage == "quickshell":
+        user_side.quickshell("0.3.2-1")
+    elif damage == "old-shell":
+        user_side.quickshell("0.3.1-1.1", installed=int(time.time()) + 3600)   # installed after the shell started
+    elif damage == "sandbox":
+        systemctl_stub(user_side.tmp, user_side.monkeypatch, protect_home="yes")
+    elif damage == "setuid":
+        user_side.helper.chmod(0o4755)
+    elif damage == "socket":
+        systemctl_stub(user_side.tmp, user_side.monkeypatch, active=False)
+    elif damage == "two-u2f":
+        user_side.pam.write_text("auth sufficient pam_u2f.so cue\n" + TOWER)
+    else:
+        user_side.pam.write_text(TOWER.replace(" cue", ""))
+    with pytest.raises(install.InstallError, match=message):
+        install.system_install(home=user_side.home, out=Out())
+    assert not user_side.target.exists()
+
+
+@contextlib.contextmanager
+def c1_wait(tmp_path: Path) -> Generator[None]:
+    """A running `auth-turn wait` (a C1 one would ignore polkit entries)."""
+    fake = tmp_path / "old/bin/auth-turn"
+    fake.parent.mkdir(parents=True)
+    fake.write_text("#!/bin/sh\nsleep 30\n")
+    fake.chmod(0o755)
+    child = subprocess.Popen([str(fake), "wait", "5"])
+    try:
+        yield
+    finally:
+        child.kill()
+        child.wait()
+
+
+def test_refuses_while_an_auth_turn_wait_runs(user_side: Sys) -> None:
+    with c1_wait(user_side.tmp), pytest.raises(install.InstallError, match="finish these first"):
+        install.system_install(home=user_side.home, out=Out())
+
+
+def test_the_user_side_install_refuses_too(system: Sys) -> None:
+    """Plan review F-11: v2 entries start with the user side, so it checks as well."""
+    with c1_wait(system.tmp), pytest.raises(install.InstallError, match="finish these first"):
+        install.install("t1", home=system.home, out=Out())
+
+
+def test_dry_run_changes_nothing(user_side: Sys) -> None:
+    out = Out()
+    install.system_install(home=user_side.home, dry_run=True, out=out)
+    assert f"  +{WAITER_LINE}" in out.lines
+    assert user_side.pam.read_text() == TOWER
+    assert not user_side.target.exists()
+
+
+def test_install_check_reinstall_and_uninstall(user_side: Sys) -> None:
+    out = Out()
+    install.system_install(home=user_side.home, out=out)
+    text = user_side.pam.read_text()
+    assert text == pam_edit.insert(TOWER)
+    assert sorted(p.name for p in user_side.pam.parent.iterdir()) == ["polkit-1"]   # no backup in pam.d
+    assert list((user_side.root / "var/lib/omarchy-auth-prompts/backups").glob("polkit-1.*"))
+    waiter = user_side.target / "bin/auth-turn-pam"
+    assert oct(waiter.stat().st_mode & 0o777) == "0o755"
+    assert oct((user_side.target / "lib/pam_waiter.py").stat().st_mode & 0o777) == "0o644"
+    assert (user_side.target / "lib/fido_locks.py").is_file()
+    assert "ok   /etc/pam.d/polkit-1: our line is directly above pam_u2f (with cue)" in out.lines
+    install.system_install(home=user_side.home, out=Out())       # again: one line, not two
+    assert user_side.pam.read_text().count(WAITER_LINE) == 1
+    omarchy = "auth      sufficient pam_fprintd.so\n" + user_side.pam.read_text()   # a later Omarchy edit
+    user_side.pam.write_text(omarchy)
+    install.system_uninstall(home=user_side.home, out=Out())
+    assert user_side.pam.read_text() == "auth      sufficient pam_fprintd.so\n" + TOWER
+    assert not user_side.target.exists()
+
+
+def test_the_installed_waiter_runs_and_falls_back_outside_a_helper(user_side: Sys) -> None:
+    install.system_install(home=user_side.home, out=Out())
+    done = subprocess.run([str(user_side.target / "bin/auth-turn-pam")], capture_output=True, timeout=10,
+                          check=False, env={"PATH": "/usr/bin", "PAM_SERVICE": "auth-turn-trial"})   # F13: never the real /etc/pam.d
+    assert done.returncode == 1
+
+
+def test_check_reports_drift(user_side: Sys) -> None:
+    install.system_install(home=user_side.home, out=Out())
+    assert install.system_check(home=user_side.home, out=Out()) == 0
+    (user_side.target / "lib/pam_waiter.py").write_text("# edited\n")
+    out = Out()
+    assert install.system_check(home=user_side.home, out=out) == 1
+    assert "differs from the active release" in out.text()
+    user_side.pam.write_text(user_side.pam.read_text().replace(
+        "auth      sufficient pam_u2f.so cue authfile=/etc/fido2/fido2\n", ""))   # omarchy-remove-security-fido2
+    user_side.quickshell("0.3.2-1")
+    out = Out()
+    install.system_check(home=user_side.home, out=out)
+    assert "FAIL /etc/pam.d/polkit-1" in out.text()
+    assert "warn Quickshell 0.3.2-1 is not the patched build" in out.text()
+
+
+def test_the_root_step_rechecks_the_pam_file(user_side: Sys) -> None:
+    release = install.active_release(install.Layout(user_side.home))
+    assert release is not None
+    user_side.pam.write_text("auth required pam_unix.so\n")      # changed since the dry run
+    assert system_apply.main(["install", "--release", str(release), "--root", str(user_side.root)]) == 1
+    assert not user_side.target.exists()
+
+
+def test_edit_pam_refuses_bad_text_and_undoes_a_bad_write(tmp_path: Path) -> None:
+    pam = tmp_path / "etc/pam.d/polkit-1"
+    pam.parent.mkdir(parents=True)
+    pam.write_text(TOWER)
+    out = Out()
+    assert not system_apply.edit_pam(tmp_path, lambda text: "", pam_edit.after_install_problems, out)
+    assert pam.read_text() == TOWER                              # refused before writing
+    calls: list[str] = []
+
+    def fails_after_writing(text: str) -> list[str]:
+        calls.append(text)
+        return [] if len(calls) == 1 else ["simulated"]
+
+    assert not system_apply.edit_pam(tmp_path, pam_edit.insert, fails_after_writing, out)
+    assert pam.read_text() == TOWER                              # the backup is back
+    assert "put the backup back" in out.text()
+
+
+def test_root_option_is_for_tests_only(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.setattr(os, "geteuid", lambda: 0)
+    assert system_apply.main(["uninstall", "--root", str(tmp_path)]) == 2
+
+
+def test_trial_service_then_removal(user_side: Sys) -> None:
+    install.system_trial(home=user_side.home, out=Out())
+    trial = user_side.root / "etc/pam.d/auth-turn-trial"
+    assert trial.read_text() == pam_edit.insert(TOWER)
+    assert user_side.pam.read_text() == TOWER                    # the real file is untouched
+    assert (user_side.target / "bin/auth-turn-pam").is_file()
+    install.system_uninstall(home=user_side.home, trial=True, out=Out())
+    assert not trial.exists()
+    assert not user_side.target.exists()                         # polkit-1 does not use them
+
+
+def test_trial_removal_keeps_files_polkit_uses(user_side: Sys) -> None:
+    install.system_install(home=user_side.home, out=Out())
+    install.system_trial(home=user_side.home, out=Out())
+    install.system_uninstall(home=user_side.home, trial=True, out=Out())
+    assert (user_side.target / "bin/auth-turn-pam").is_file()
+    assert WAITER_LINE in user_side.pam.read_text()
+
+
+def test_the_way_back_without_polkit_is_a_rollback(user_side: Sys) -> None:
+    """Controller ruling 1: `install.py rollback` needs no polkit prompt; the waiter then finds no
+    companion and runs pam_u2f (tests/test_pam_waiter.py::test_not_listed_falls_back_after_the_claim_wait)."""
+    install.install("t2", home=user_side.home, out=Out())
+    install.system_install(home=user_side.home, out=Out())
+    calls = user_side.pkexec_log.read_text()
+    install.rollback(home=user_side.home, out=Out())
+    assert install.load_manifest(install.Layout(user_side.home)) is not None
+    assert (install.Layout(user_side.home).current.read_text().strip()) == "t1"
+    assert user_side.pkexec_log.read_text() == calls             # no root step, no polkit card
+
+
+def test_the_emergency_line_uninstalls_from_the_root_owned_copy(user_side: Sys) -> None:
+    """Controller ruling 1: when polkit itself is broken the user types one sudo line; it runs the
+    root-owned copy installed with the waiter (here without sudo, under the test root)."""
+    install.system_install(home=user_side.home, out=Out())
+    copy = user_side.target / "lib/system_apply.py"
+    assert install.EMERGENCY == "sudo /usr/bin/python3 -I /usr/local/lib/omarchy-auth-prompts/lib/system_apply.py uninstall"
+    done = subprocess.run(["/usr/bin/python3", "-I", str(copy), "uninstall", "--root", str(user_side.root)],
+                          capture_output=True, text=True, timeout=60, check=False)
+    assert done.returncode == 0, done.stderr
+    assert user_side.pam.read_text() == TOWER
+    assert not user_side.target.exists()
+
+
+def test_uninstall_runs_the_root_owned_copy_not_a_working_tree(user_side: Sys) -> None:
+    install.system_install(home=user_side.home, out=Out())
+    install.system_uninstall(home=user_side.home, out=Out())
+    assert f"{user_side.target}/lib/system_apply.py uninstall" in user_side.pkexec_log.read_text().splitlines()[-1]
+
+
+def test_check_reports_stray_files_and_open_directories(user_side: Sys) -> None:
+    install.system_install(home=user_side.home, out=Out())
+    (user_side.target / "polkit-dialog").mkdir()
+    (user_side.target / "polkit-dialog/fido_locks.py").write_text("# planted\n")
+    (user_side.target / "lib").chmod(0o777)
+    out = Out()
+    assert install.system_check(home=user_side.home, out=out) == 1
+    assert "polkit-dialog/fido_locks.py: not installed by install.py --system" in out.text()
+    assert f"FAIL {user_side.target}/lib: not root-owned or writable by others" in out.text()
+    (user_side.target / "lib").chmod(0o755)
+
+
+def test_a_missing_pam_file_changes_nothing(user_side: Sys) -> None:
+    user_side.pam.unlink()
+    assert system_apply.main(["uninstall", "--root", str(user_side.root)]) == 1
+
+
+def test_sudo_is_never_touched(user_side: Sys) -> None:
+    sudo = user_side.root / "etc/pam.d/sudo"
+    sudo.write_text("auth sufficient pam_u2f.so cue\nauth include system-auth\n")
+    before = sudo.read_bytes(), sudo.stat().st_mtime_ns
+    install.system_install(home=user_side.home, out=Out())
+    install.system_uninstall(home=user_side.home, out=Out())
+    assert (sudo.read_bytes(), sudo.stat().st_mtime_ns) == before
+
+
+def test_the_root_owned_copy_answers_help_without_root(user_side: Sys) -> None:
+    """Rereview 3: Task 18 checks the real copy the same way (stat, then `--help`, no root needed)."""
+    install.system_install(home=user_side.home, out=Out())
+    done = subprocess.run(["/usr/bin/python3", "-I", str(user_side.target / "lib/system_apply.py"), "--help"],
+                          capture_output=True, text=True, timeout=60, check=False)
+    assert done.returncode == 0, done.stderr
+    assert "install,uninstall,trial,trial-remove" in done.stdout
+
+
+def test_a_failed_removal_is_reported_and_exits_non_zero(user_side: Sys, capfd: pytest.CaptureFixture[str]) -> None:
+    """Ruling F22: no rmtree(ignore_errors=True) followed by "removed"."""
+    install.system_install(home=user_side.home, out=Out())
+    lib = user_side.target / "lib"
+    lib.chmod(0o555)                                             # its files cannot be unlinked
+    try:
+        assert system_apply.main(["uninstall", "--root", str(user_side.root)]) == 1
+        err = capfd.readouterr()
+        assert "FAILED" in err.err
+        assert "lib/pam_waiter.py" in err.err or "lib" in err.err
+        assert f"{user_side.target}: removed" not in err.out
+    finally:
+        lib.chmod(0o755)
+
+
+def test_there_is_one_list_of_system_files() -> None:
+    """Ruling F14: install.py reads system_apply.FILES and keeps no copy."""
+    assert not hasattr(install, "SYSTEM_FILES")
+    assert "bin/auth-turn-pam" in system_apply.FILES
