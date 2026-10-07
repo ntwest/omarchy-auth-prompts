@@ -165,7 +165,8 @@ def _gate(fallback_label: str, tl: TurnList, turn_timeout: float) -> None:
             return
         reading = keys.single_device_reading()
         if reading is not None:
-            tl.update(seq, pin_retries=reading.retries, pin_plug=reading.plug)
+            tl.update(seq, pin_retries=reading.retries, pin_plug=reading.plug, bio=reading.bio,
+                      uv_retries=reading.uv_retries)
             if keys.check_replug(reading):
                 events.event("ssh-pin-blocked", "Unplug and replug the security key", f"SSH {label}",
                              who, detail="Three wrong PINs in a row: the key refuses PINs until it is "

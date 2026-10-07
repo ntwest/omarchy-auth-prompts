@@ -64,6 +64,7 @@ class Harness:
         self.tl: turns.TurnList = turns.TurnList()
         self.toasts: Toasts = Toasts()
         self.out: list[dict[str, object]] = []
+        self.bio: bool = False                            # keys.plugged_bio, as the world says
         entry = self.tl.register_polkit(os.getpid(), LABEL, "", agent=(AGENT, 1), token="auth-0b1c",
                                         limit=60.0, now=self.clock())
         notice = notices.WaitingNotice("auth-0b1c", ["auth-turn", "cancel"], grace=1.5,
@@ -71,7 +72,7 @@ class Harness:
         self.session: ps.Session = ps.Session(self.tl, entry, may_hide=may_hide, notice=notice,
                                               emit=self.out.append, now=self.clock, mono=self.mono,
                                               claim_wait=2.0,
-                                              cancel_ack=1.0)
+                                              cancel_ack=1.0, bio=lambda: self.bio)
 
     def world(self, *, helpers: Sequence[tuple[int, int, int, int]] = (), busy: Sequence[keyuse.External] = (),
               locked: Sequence[tuple[int, int]] = (), no_waiter: Sequence[int] = ()) -> ps.World:
@@ -110,6 +111,18 @@ def test_ready_at_once_is_the_turn(tmp_path: Path) -> None:
     assert h.entry()["state"] == "turn"
     assert h.entry()["helpers"] == [[7000, 5000, 41]]
     assert h.toasts.sent == []
+
+
+def test_every_message_says_bio_and_a_change_is_said_again(tmp_path: Path) -> None:
+    """Spec v2.2: the card hears the plugged-in key's latest reading with each state."""
+    h = Harness(tmp_path)
+    h.tick(helpers=[MINE], busy=[BRAVE])
+    assert (h.out[-1]["state"], h.out[-1]["bio"]) == ("waiting", False)
+    h.bio = True                                          # an ssh login read a key with a sensor
+    h.tick(0.1, helpers=[MINE], busy=[BRAVE])
+    assert [(m["state"], m["bio"]) for m in h.out] == [("waiting", False), ("waiting", True)]
+    h.tick(0.1, helpers=[MINE])
+    assert (h.out[-1]["state"], h.out[-1]["bio"]) == ("turn", True)
 
 
 def test_helpers_of_another_agent_are_not_claimed(tmp_path: Path) -> None:
@@ -195,7 +208,7 @@ def test_waiting_then_notification_then_turn(tmp_path: Path) -> None:
     h = Harness(tmp_path)
     h.tick(helpers=[MINE], busy=[BRAVE])
     assert h.out == [{"state": "waiting", "place": 1, "blockedBy": "Brave (brave, pid 4120)", "waitedMs": 0,
-                      "reason": ""}]
+                      "reason": "", "bio": False}]
     h.tick(1.0, helpers=[MINE], busy=[BRAVE])
     assert h.toasts.sent == []                                # within the 1.5 s grace
     assert len(h.out) == 1                                    # nothing changed: nothing said
@@ -684,6 +697,25 @@ def test_run_always_passes_the_running_agents_pid_to_may_hide(
         for fd in (r, out_r, out_w):
             os.close(fd)
     assert seen == [{"args": (), "kwargs": {"agent": os.getppid()}}]
+
+
+def test_run_reads_bio_from_the_plug_record(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(ps.keys, "plugged_bio", lambda: True)
+    r, w = os.pipe()
+    out_r, out_w = os.pipe()
+    os.write(w, json.dumps({"cookie": "c", "label": LABEL}).encode() + b"\n")
+    os.close(w)
+    old = signal.getsignal(signal.SIGTERM)
+    try:
+        assert ps.run(r, out_w) == 0
+        os.close(out_w)
+        lines = os.read(out_r, 4096).decode().splitlines()
+    finally:
+        signal.signal(signal.SIGTERM, old)
+        for fd in (r, out_r):
+            os.close(fd)
+    assert [json.loads(line)["bio"] for line in lines] == [True] * len(lines)
+    assert json.loads(lines[-1])["state"] == "done"
 
 
 def test_program_says_done_at_eof(tmp_path: Path) -> None:

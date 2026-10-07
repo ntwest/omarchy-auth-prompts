@@ -63,6 +63,11 @@ check(m.securityKeyHint(undefined, 2), "Touch the blinking key", "default, two d
 check(m.securityKeyHint("none", 2), "", "off")
 check(m.securityKeyHint("None", 1), "", "off, any case")
 check(m.securityKeyHint("Tap the YubiKey", 2), "Tap the YubiKey", "custom text wins")
+check(m.securityKeyHint(undefined, 1, true), "Scan your finger on the key", "a key with a fingerprint sensor")
+check(m.securityKeyHint(undefined, 2, true), "Touch the blinking key", "two keys: no finger hint")
+check(m.securityKeyHint(undefined, 1, false), "Touch your security key", "no reading: generic")
+check(m.securityKeyHint("Tap the YubiKey", 1, true), "Tap the YubiKey", "custom text still wins")
+check(m.securityKeyHint("none", 1, true), "", "off stays off")
 
 // security-key-icon-blink
 check(m.securityKeyBlink(undefined, 1), false, "default, one device")
@@ -233,6 +238,11 @@ check(start.label, "Authorize running '/usr/bin/true'", "start line carries the 
 check(m.companionStartLine("c", "x", "a").slice(-1), "\n", "one line")
 check(m.companionMessage('{"state":"waiting","place":2,"blockedBy":"Brave (brave, pid 4120)","waitedMs":1800}').place, 2, "waiting parsed")
 check(m.companionMessage('{"state":"bogus"}'), null, "unknown state ignored")
+check(m.companionMessage('{"state":"turn","bio":true}').bio, true, "bio parsed")
+check(m.companionMessage('{"state":"turn","bio":"yes"}').bio, false, "bio only when true")
+check(m.companionMessage('{"state":"turn"}').bio, false, "no bio: false")
+check(m.previewState({mode: "key", deviceCount: 1, bio: true}).bio, true, "preview of a fingerprint key")
+check(m.previewState({mode: "password", bio: true}).bio, false, "bio only on the key view")
 check(m.companionMessage("not json"), null, "garbage ignored")
 const vis = (o) => m.cardVisible(Object.assign({previewing: false, closing: false, shownBeforeClose: false,
   active: true, pamSeen: false, companion: ""}, o))

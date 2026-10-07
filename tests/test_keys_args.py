@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from typing import TYPE_CHECKING
 
 import fido_locks
@@ -22,11 +23,20 @@ options: rk, up, noplat, clientPin
 pin retries: {n}
 uv retries: undefined
 """
+# A key with a fingerprint sensor and fingers enrolled (a YubiKey Bio), as libfido2 1.17's
+# fido2-token -I prints it: false options carry a "no" prefix.
+BIO_INFO = """proto: 0x02
+major: 0x05
+aaguid: d8522d9f575b486688a9ba99fa02f35b
+options: rk, up, uv, noplat, alwaysUv, credMgmt, authnrCfg, bioEnroll, clientPin, largeBlobs, pinUvAuthToken, setMinPINLength, makeCredUvNotRqd, credentialMgmtPreview, userVerificationMgmtPreview
+pin retries: {n}
+uv retries: 3
+"""
 
 
-def stub_token(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, retries: int) -> Path:
+def stub_token(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, retries: int, info: str = INFO) -> Path:
     tool = tmp_path / "fido2-token"
-    tool.write_text(f"#!/bin/sh\ncat <<'EOF'\n{INFO.format(n=retries)}EOF\n")
+    tool.write_text(f"#!/bin/sh\ncat <<'EOF'\n{info.format(n=retries)}EOF\n")
     tool.chmod(0o755)
     monkeypatch.setenv("OMARCHY_AUTH_PROMPTS_FIDO2_TOKEN", str(tool))
     return tool
@@ -39,6 +49,52 @@ def test_parse_info() -> None:
     assert keys.parse_aaguid("nothing") is None
 
 
+def test_parse_the_fingerprint_facts() -> None:
+    assert (keys.parse_bio(BIO_INFO), keys.parse_uv_retries(BIO_INFO)) == (True, 3)
+    assert (keys.parse_bio(INFO), keys.parse_uv_retries(INFO)) == (False, None)      # "uv retries: undefined"
+    no_finger = BIO_INFO.replace("bioEnroll", "nobioEnroll")                          # a sensor, nothing enrolled
+    assert keys.parse_bio(no_finger) is False
+    assert keys.parse_bio("options: rk, up, userVerificationMgmtPreview\n") is False
+    assert keys.parse_bio("nothing\nbioEnroll\n") is False                          # only on the options line
+
+
+def test_single_device_reading_of_a_key_with_a_fingerprint_sensor(fake: FakeSystem, tmp_path: Path,
+                                                                   monkeypatch: pytest.MonkeyPatch) -> None:
+    stub_token(tmp_path, monkeypatch, 8, BIO_INFO)
+    fake.hidraw("hidraw2", FIDO, usb=(3, 7))
+    reading = keys.single_device_reading()
+    assert reading is not None
+    assert (reading.retries, reading.bio, reading.uv_retries) == (8, True, 3)
+
+
+def test_the_plug_record_keeps_bio_for_the_companion(fake: FakeSystem, tmp_path: Path) -> None:
+    """Spec v2.2: the companion never opens the key; it reads the gate's latest reading for the one
+    plugged-in key, during this plug-in."""
+    boot = fake.proc / "sys/kernel/random/boot_id"
+    boot.parent.mkdir(parents=True)
+    boot.write_text("boot-a\n")
+    node = fake.hidraw("hidraw2", FIDO, usb=(3, 7))
+    assert keys.plugged_bio() is False                          # no reading yet
+    identity = keys.plug_identity(str(node))
+    assert identity is not None
+    assert not keys.check_replug(keys.Reading(str(node), 8, *identity, bio=True, uv_retries=3))
+    record = json.loads((tmp_path / "state/pin-retries.json").read_text())["devices"][identity[0]]
+    assert record == {"plug": "boot-a:3:7", "baseline": 8, "bio": True, "uv_retries": 3}
+    assert keys.plugged_bio() is True
+    fake.hidraw("hidraw3", FIDO)
+    assert keys.plugged_bio() is False                          # two keys: whose reading?
+    (fake.sys_hidraw / "hidraw3").rename(fake.sys_hidraw / "gone")
+    assert keys.plugged_bio() is True
+    (fake.sys_hidraw / "hidraw2" / "devnum").write_text("8\n")  # replugged: not this plug-in's reading
+    assert keys.plugged_bio() is False
+    identity = keys.plug_identity(str(node))
+    assert identity is not None
+    keys.check_replug(keys.Reading(str(node), 8, *identity))   # a key without a sensor in that port
+    assert keys.plugged_bio() is False
+    (tmp_path / "state/pin-retries.json").write_text("not json")
+    assert keys.plugged_bio() is False
+
+
 def test_single_device_reading(fake: FakeSystem, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     stub_token(tmp_path, monkeypatch, 8)
     assert keys.single_device_reading() is None          # no device
@@ -46,6 +102,7 @@ def test_single_device_reading(fake: FakeSystem, tmp_path: Path, monkeypatch: py
     reading = keys.single_device_reading()
     assert reading is not None
     assert (reading.device, reading.retries, reading.plug) == (str(fake.dev / "hidraw2"), 8, ":3:7")  # no boot id
+    assert (reading.bio, reading.uv_retries) == (False, None)
     (fake.proc / "sys/kernel/random").mkdir(parents=True)
     (fake.proc / "sys/kernel/random/boot_id").write_text("abc\n")
     reading = keys.single_device_reading()
@@ -141,3 +198,16 @@ def test_watch_paths_never_the_real_dev_in_tests(fake: FakeSystem, monkeypatch: 
     assert keys.watch_paths() == [str(node)]                  # the fake tree
     monkeypatch.setattr(fido_locks, "DEV_DIR", "/dev")
     assert keys.watch_paths() == []
+
+
+def test_the_test_flag_never_sees_the_real_sysfs(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Review m6: with the test flag set and the real /sys/class/hidraw, no device is listed (the
+    companion's `bio`, the askpass's key count and the plug record never read the real key's sysfs)."""
+    monkeypatch.setattr(fido_locks, "SYSFS_HIDRAW", keys.REAL_SYSFS_HIDRAW)
+
+    def never() -> object:
+        raise AssertionError("sysfs read")
+
+    monkeypatch.setattr(fido_locks, "fido_nodes", never)
+    assert keys.devices() == []
+    assert keys.plugged_bio() is False

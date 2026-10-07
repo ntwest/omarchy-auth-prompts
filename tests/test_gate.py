@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any
 import gate
 import keys
 import pytest
+import settings
 import turns
 
 if TYPE_CHECKING:
@@ -295,6 +296,39 @@ def test_waiting_notification_is_critical_with_a_token_and_a_click(fake: FakeSys
     assert args[7:9] == ["--exec", str(gate.ENTRY)]
     assert args[9:] == ["cancel", "--seq", args[11], "--start", "777"]
     assert f"notifications dismiss {token}" in shell.read_text()       # taken down at the limit
+
+
+def test_records_the_fingerprint_facts_of_the_reading(fake: FakeSystem, calls: Calls,
+                                                     monkeypatch: pytest.MonkeyPatch) -> None:
+    """Spec v2.2: bio and uv_retries go into the turn entry (the SSH card's wording and tries line)
+    and the plug record (the polkit companion's `bio`)."""
+    chain(fake, ["ssh", "old-tower"])
+
+    def reading() -> keys.Reading:
+        return keys.Reading("/dev/hidraw2", 8, "/sys/usb1/1-4", "boot:1:7", bio=True, uv_retries=2)
+
+    monkeypatch.setattr(keys, "single_device_reading", reading)
+    tl = turns.TurnList()
+    run_gate(tl)
+    [entry] = tl.snapshot()
+    assert (entry.get("bio"), entry.get("uv_retries"), entry.get("pin_retries")) == (True, 2, 8)
+    stored = json.loads((settings.state_dir() / "pin-retries.json").read_text())["devices"]["/sys/usb1/1-4"]
+    assert (stored["bio"], stored["uv_retries"]) == (True, 2)
+
+
+def test_a_key_without_a_sensor_records_bio_false(fake: FakeSystem, calls: Calls,
+                                                  monkeypatch: pytest.MonkeyPatch) -> None:
+    chain(fake, ["ssh", "old-tower"])
+
+    def reading() -> keys.Reading:
+        return keys.Reading("/dev/hidraw2", 8, "/sys/usb1/1-4", "boot:1:7")
+
+    monkeypatch.setattr(keys, "single_device_reading", reading)
+    tl = turns.TurnList()
+    run_gate(tl)
+    [entry] = tl.snapshot()
+    assert entry.get("bio") is False
+    assert "uv_retries" not in entry
 
 
 def test_records_owner_token_and_plug(fake: FakeSystem, calls: Calls, monkeypatch: pytest.MonkeyPatch) -> None:

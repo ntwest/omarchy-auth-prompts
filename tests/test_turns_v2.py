@@ -52,12 +52,22 @@ def test_v1_entries_with_new_fields_stay_readable_by_c1(tmp_path: Path) -> None:
     tl = turns.TurnList(tmp_path / "q")
     e = tl.register("ssh", me(), "root@h", "x")
     assert tl.update(e["seq"], pin_retries=8, pin_plug="boot:1:7", checking=False, token="auth-a1b2",
-                     add_owner=(me(), 5))
+                     add_owner=(me(), 5), bio=True, uv_retries=3)
     data = json.loads((tl.dir / f"{e['seq']}.json").read_text())
     assert c1_valid(data)
+    assert (data["bio"], data["uv_retries"]) == (True, 3)
     assert data["owners"] == [[me(), 5]]
     tl.update(e["seq"], add_owner=(me(), 5))                    # owners are a set
     assert json.loads((tl.dir / f"{e['seq']}.json").read_text())["owners"] == [[me(), 5]]
+
+
+@pytest.mark.parametrize(("key", "value"), [("bio", "yes"), ("bio", 1), ("uv_retries", "3"), ("uv_retries", True)])
+def test_fingerprint_facts_of_the_wrong_type_are_not_an_entry(tmp_path: Path, key: str, value: object) -> None:
+    tl = turns.TurnList(tmp_path / "q")
+    e = tl.register("ssh", me(), "root@h", "x")
+    path = tl.dir / f"{e['seq']}.json"
+    path.write_text(json.dumps({**json.loads(path.read_text()), key: value}))
+    assert turns.read_entry(path) is None
 
 
 def test_polkit_entries_are_v2_and_invisible_to_c1(tmp_path: Path) -> None:

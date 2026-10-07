@@ -3,7 +3,8 @@
 // omarchy-ssh-askpass (OpenSSH's SSH_ASKPASS) summons this panel with a JSON
 // payload; nothing secret travels in it:
 //   {"mode":"pin"|"text"|"touch", "prompt":"...", "label":"...", "verified":bool,
-//    "serverPrompt":bool, "clear":bool, "pinRetries":int, "keyCount":int, "labelStyle":"...", "reply":"<fifo>"}
+//    "serverPrompt":bool, "clear":bool, "pinRetries":int, "keyCount":int, "bio":bool, "uvRetries":int,
+//    "labelStyle":"...", "reply":"<fifo>"}
 // The label is trusted only when "verified" (it came from the ssh's turn entry). All text is
 // shown as plain text.
 // For pin/text the typed answer goes back through the reply FIFO (a 0600 pipe in
@@ -67,6 +68,10 @@ Item {
   // Answered, holding the card for the predicted next prompt.
   property bool waiting: false
   property int pinRetries: -1
+  // The gate's reading of the one plugged-in key (spec v2.2): a fingerprint sensor with fingers
+  // enrolled, and its fingerprint tries. The touch view then asks for a finger and counts those.
+  property bool bio: false
+  property int uvRetries: -1
   // "Next: ..." from `auth-turn list --json`, polled while the card is open.
   property string queueText: ""
   property string replyPath: ""
@@ -92,13 +97,15 @@ Item {
   readonly property bool rootLogin: AskpassModel.warnUnverified(verified, kind) || (kind !== "git" && /^root@/.test(label))
   readonly property var pinInfo: AskpassModel.pinNote(mode === "pin" ? pinRetries : -1, keyCount)
   readonly property bool pinNoteShown: pinInfo.level !== "none" && !waiting
+  readonly property var fingerInfo: AskpassModel.fingerNote(bio && touchMode ? uvRetries : -1, keyCount)
+  readonly property bool fingerNoteShown: fingerInfo.level !== "none" && !waiting
   // Shown in clear: a host-key question, or what the askpass marked "clear" (a git username);
   // every other answer (PIN, server password, key passphrase) is masked.
   readonly property bool clearText: AskpassModel.showClear(mode, serverPrompt, prompt, clearPrompt)
   // Same glyph and hint as the polkit dialog: [polkit] security-key-icon / -hint in shell.toml.
   readonly property string securityKeyGlyph: glyphFromSetting(Color.shellValues["polkit.security-key-icon"], "U+F43D")
   // Always shown (unlike polkit's optional hint): say what the touch is for.
-  readonly property string touchHint: AskpassModel.keyHint(waiting, keyCount)
+  readonly property string touchHint: AskpassModel.keyHint(waiting, keyCount, bio)
   // Two card sizes only, as in the polkit dialog: a square that frames the key, and a wide input
   // card (room for a long passphrase; longer input scrolls). Everything else the card says goes
   // in the message box under it.
@@ -112,6 +119,7 @@ Item {
   // The lines above the question (host, fingerprint), shown in full under the card.
   readonly property string promptDetail: AskpassModel.promptDetail(mode, prompt, serverPrompt, questionFits)
   readonly property var messages: AskpassModel.cardMessages({keyView: keyView, hint: touchHint,
+                                                              finger: fingerNoteShown ? fingerInfo : null,
                                                               pin: pinNoteShown ? pinInfo : null,
                                                               detail: promptDetail, queue: queueText})
 
@@ -160,6 +168,9 @@ Item {
     keyCount = isFinite(n) && n >= 0 && n < 100 ? n : 0
     var r = Math.round(Number(p.pinRetries))
     pinRetries = isFinite(r) && r >= 0 && r < 100 ? r : -1
+    bio = p.bio === true
+    var u = Math.round(Number(p.uvRetries))
+    uvRetries = isFinite(u) && u >= 0 && u < 100 ? u : -1
     labelStyleOverride = ["reverse", "plain"].indexOf(String(p.labelStyle || "")) === -1 ? "" : String(p.labelStyle)
     preview = p.preview === true
     previewOpts = AskpassModel.previewOptions(preview ? p : {})

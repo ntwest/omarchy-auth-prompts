@@ -5,8 +5,8 @@ turns/.lock. The lock is taken non-blocking with retries up to a deadline (LockT
 callers fail open) and is never held while sleeping.
 
 Two formats live side by side. ssh and pkexec entries stay version 1, so a C1 process still
-running reads them (C1's validator accepts extra keys: owners, checking, pin_plug, token,
-cancel_requested). An ssh/pkexec entry lives while its process lives (pid and start time, not a
+running reads them (C1's validator accepts extra keys: owners, checking, pin_plug, bio, uv_retries,
+token, cancel_requested). An ssh/pkexec entry lives while its process lives (pid and start time, not a
 zombie); a pkexec entry in state "locked" lives while a process *holds* (not waits for) an FLOCK
 on pkexec.lock; an ssh entry whose ssh has ended stays alive while `checking` (the wrong-PIN check
 inside the turn) and one of its `owners` lives. polkit entries are version 2 (a C1 process ignores
@@ -67,6 +67,8 @@ class Entry(TypedDict):
     pid_start: int
     pin_retries: NotRequired[int]
     pin_plug: NotRequired[str]              # keys.Reading.plug at the gate's reading
+    bio: NotRequired[bool]                  # keys.Reading.bio: the key has fingers enrolled
+    uv_retries: NotRequired[int]            # keys.Reading.uv_retries: its fingerprint tries
     owners: NotRequired[list[list[int]]]    # [pid, start] of our own processes on this entry
     checking: NotRequired[bool]             # the wrong-PIN check runs inside the turn
     token: NotRequired[str]                 # the waiting notification's fixed summary token
@@ -127,12 +129,13 @@ def _valid_v1(d: dict[str, object]) -> Entry | None:
         return None
     if not isinstance(d.get("label"), str) or not isinstance(d.get("requester"), str):
         return None
-    if "pin_retries" in d and type(d["pin_retries"]) is not int:
-        return None
+    for key in ("pin_retries", "uv_retries"):
+        if key in d and type(d[key]) is not int:
+            return None
     for key in ("pin_plug", "token"):
         if key in d and not isinstance(d[key], str):
             return None
-    for key in ("checking", "cancel_requested"):
+    for key in ("checking", "cancel_requested", "bio"):
         if key in d and type(d[key]) is not bool:
             return None
     if "owners" in d:
@@ -433,7 +436,8 @@ class TurnList:
         return entry
 
     def update(self, seq: int, *, state: State | None = None, pin_retries: int | None = None,
-               pin_plug: str | None = None, checking: bool | None = None, token: str | None = None,
+               pin_plug: str | None = None, bio: bool | None = None, uv_retries: int | None = None,
+               checking: bool | None = None, token: str | None = None,
                add_owner: tuple[int, int] | None = None) -> bool:
         """Change an ssh or pkexec entry; False if it is gone (or is not one)."""
         with self.locked():
@@ -446,6 +450,10 @@ class TurnList:
                 entry["pin_retries"] = pin_retries
             if pin_plug is not None:
                 entry["pin_plug"] = pin_plug
+            if bio is not None:
+                entry["bio"] = bio
+            if uv_retries is not None:
+                entry["uv_retries"] = uv_retries
             if checking is not None:
                 entry["checking"] = checking
             if token is not None:

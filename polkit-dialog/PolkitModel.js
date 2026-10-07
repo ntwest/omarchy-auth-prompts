@@ -100,11 +100,14 @@ function fidoDeviceCount(listOutput) {
 // [polkit] security-key-hint in shell.toml: custom text, or `none` for the
 // icon alone. PAM never says which device it is waiting on, and pam_u2f asks
 // plugged-in keys one at a time, so with several keys only the blinking one
-// is the right one to touch.
-function securityKeyHint(setting, deviceCount) {
+// is the right one to touch. `bio` (from the companion: the one plugged-in
+// key's latest reading says it has a fingerprint sensor with fingers enrolled)
+// asks for a finger instead, as the SSH card does.
+function securityKeyHint(setting, deviceCount, bio) {
   var s = String(setting || "").replace(/^\s+|\s+$/g, "")
   if (s.toLowerCase() === "none") return ""
   if (s) return s
+  if (bio === true && deviceCount === 1) return "Scan your finger on the key"
   return deviceCount > 1 ? "Touch the blinking key" : "Touch your security key"
 }
 
@@ -329,6 +332,7 @@ function previewState(p) {
     fingerprint: mode === "fingerprint",
     cueSeen: mode === "key" || mode === "pin",
     deviceCount: isFinite(n) && n >= 0 && n < 10 ? n : 1,
+    bio: mode === "key" && p.bio === true,
     otherHolder: mode === "waiting" ? previewText(p.otherHolder, 60) : "",
     inUseBy: mode === "password" ? previewText(p.inUseBy, 60) : "",
     orphanLabel: mode === "waiting" ? previewText(p.orphanLabel, 120) : "",
@@ -367,13 +371,13 @@ function companionStartLine(cookie, message, actionId) {
                          actionId: String(actionId || "")}) + "\n"
 }
 
-// One stdout line -> {state, place, blockedBy, waitedMs, reason}, or null for anything else.
+// One stdout line -> {state, place, blockedBy, waitedMs, reason, bio}, or null for anything else.
 function companionMessage(line) {
   var m
   try { m = JSON.parse(String(line || "")) } catch (e) { return null }
   if (!m || COMPANION_STATES.indexOf(m.state) === -1) return null
   return {state: m.state, place: Number(m.place) || 0, blockedBy: String(m.blockedBy || ""),
-          waitedMs: Number(m.waitedMs) || 0, reason: String(m.reason || "")}
+          waitedMs: Number(m.waitedMs) || 0, reason: String(m.reason || ""), bio: m.bio === true}
 }
 
 // Whether the card (its window) is up. companion: "" (started, nothing said yet), "none" (no

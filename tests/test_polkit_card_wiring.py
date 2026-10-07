@@ -33,6 +33,18 @@ def test_a_flow_that_already_spoke_shows_the_card_when_it_begins() -> None:
     assert begin.index("startCompanion(") < begin.index("PolkitModel.pamSpoke(")
 
 
+def test_the_companions_bio_words_the_key_hint() -> None:
+    """Spec v2.2: `bio` from the companion (never from the key) picks the hint; a new request or a
+    preview starts without it."""
+    said = body("companionSaid")
+    assert "companionBio = msg.bio" in said
+    assert said.index("String(flow.cookie || \"\") !== cookie) return") < said.index("companionBio = msg.bio")
+    assert "companionBio = false" in body("resetSnapshot")
+    assert "companionBio = st.bio" in body("preview")
+    assert ('PolkitModel.securityKeyHint(Color.shellValues["polkit.security-key-hint"], securityKeyDeviceCount, '
+            'companionBio)') in QML
+
+
 def test_one_companion_per_cookie_and_flows_active_at_load() -> None:
     start = body("startCompanion")
     assert "if (companions[cookie]) return companions[cookie]" in start

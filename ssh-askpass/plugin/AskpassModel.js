@@ -9,6 +9,15 @@ function pinNote(retries, keyCount) {
   return {text: n + " PIN tries left", level: "muted"}
 }
 
+// The tries line of a key with a fingerprint sensor (spec v2.2), on the touch view: fingerprint tries
+// (when they run out the key asks for its PIN instead). Only with exactly one key plugged in.
+function fingerNote(retries, keyCount) {
+  var n = Number(retries)
+  if (!isFinite(n) || n < 0 || keyCount !== 1) return {text: "", level: "none"}
+  if (n === 1) return {text: "1 fingerprint try left", level: "warn"}
+  return {text: n + " fingerprint tries left", level: n === 0 ? "warn" : "muted"}
+}
+
 // `auth-turn list --json` output -> its entries (an empty list for anything unexpected).
 function queueEntries(text) {
   try {
@@ -104,10 +113,12 @@ function afterSubmit(mode, next) {
   return {view: "close", ms: 0}
 }
 
-// The line under the key: the touch request, or, while the card holds for ssh's next prompt, the
-// polkit card's waiting text (the key dimmed and still, no field).
-function keyHint(waiting, keyCount) {
+// The line under the key: the touch request (a finger on a key with a fingerprint sensor, `bio`,
+// with one key plugged in), or, while the card holds for ssh's next prompt, the polkit card's
+// waiting text (the key dimmed and still, no field).
+function keyHint(waiting, keyCount, bio) {
   if (waiting) return "Waiting for security key"
+  if (bio === true && keyCount === 1) return "Scan your finger on the key"
   return keyCount > 1 ? "Touch the blinking key to log in" : "Touch your security key to log in"
 }
 
@@ -142,12 +153,15 @@ function previewQueue(entries) {
 
 // What the card says besides its field or icon, in one box under the card (the card itself keeps
 // two fixed sizes, the icon square and the input field): the touch or waiting line on the icon
-// card, the PIN tries, the prompt's detail (host, fingerprint, key file, a long question), and
-// the queue line. Each: {text, level} with level muted | text | warn | error.
+// card and a fingerprint key's tries under it, the PIN tries, the prompt's detail (host,
+// fingerprint, key file, a long question), and the queue line. Each: {text, level} with level
+// muted | text | warn | error.
 function cardMessages(o) {
   o = o || {}
   var out = []
   if (o.keyView && o.hint) out.push({text: String(o.hint), level: "muted"})
+  if (o.keyView && o.finger && o.finger.level !== "none" && o.finger.text)
+    out.push({text: String(o.finger.text), level: o.finger.level})
   if (!o.keyView && o.pin && o.pin.level !== "none" && o.pin.text)
     out.push({text: String(o.pin.text), level: o.pin.level === "critical" ? "error" : o.pin.level})
   if (!o.keyView && o.detail) out.push({text: String(o.detail), level: "text"})
@@ -163,6 +177,7 @@ function replyPathOk(path) {
 if (typeof module !== "undefined" && module.exports) {
   module.exports = {
     pinNote: pinNote,
+    fingerNote: fingerNote,
     queueEntries: queueEntries,
     nextLine: nextLine,
     labelText: labelText,

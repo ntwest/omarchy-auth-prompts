@@ -72,6 +72,9 @@ Item {
   // Any PAM conversation event shows the card at once, whatever the companion says
   // (PolkitModel.cardVisible): PAM speaks only after the root waiter let pam_u2f run or skipped it.
   property string companionState: ""
+  // The companion's `bio` (spec v2.2): the plugged-in key has a fingerprint sensor, so the hint asks
+  // for a finger. It never opens the key; false without a reading.
+  property bool companionBio: false
   property bool pamSeen: false
   property bool inputGuard: false
   property bool shownBeforeClose: false
@@ -135,7 +138,7 @@ Item {
   readonly property string securityKeyGlyph: PolkitModel.glyphFromSetting(Color.shellValues["polkit.security-key-icon"], "U+F43D")
   // FIDO devices plugged in, refreshed per request, to word the default hint.
   property int securityKeyDeviceCount: 0
-  readonly property string securityKeyHint: PolkitModel.securityKeyHint(Color.shellValues["polkit.security-key-hint"], securityKeyDeviceCount)
+  readonly property string securityKeyHint: PolkitModel.securityKeyHint(Color.shellValues["polkit.security-key-hint"], securityKeyDeviceCount, companionBio)
   // One line under the key: the touch hint in key mode (if enabled), or a status while pending.
   readonly property string statusText: PolkitModel.securityKeyStatusText({
     keyMode: showSecurityKeyGlyph,
@@ -199,6 +202,7 @@ Item {
 
   function resetSnapshot() {
     companionState = ""
+    companionBio = false
     pamSeen = false
     currentMessage = ""
     currentPrompt = ""
@@ -276,6 +280,7 @@ Item {
     responseRequired = st.responseRequired
     securityKeyCueSeen = st.cueSeen
     securityKeyDeviceCount = st.deviceCount
+    companionBio = st.bio
     securityKeyDevicesCounted = true
     pendingRevealed = st.mode === "waiting"
     securityKeyOtherHolder = st.otherHolder
@@ -377,6 +382,7 @@ Item {
     c.said = msg.state
     var flow = polkitAgent.flow
     if (!flow || String(flow.cookie || "") !== cookie) return
+    companionBio = msg.bio
     if (msg.state === "cancelled") cancelFromCompanion(msg.reason)
     else companionState = msg.state
   }

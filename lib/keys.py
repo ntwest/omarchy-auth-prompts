@@ -5,6 +5,11 @@ Three wrong PINs in a row block a key's PIN until it is unplugged, but ssh tries
 login, so the drop shows only across turns: pin-retries.json keeps, per USB device (its sysfs
 path), the plug-in identity (busnum:devnum, new on every replug) and the highest count seen during
 that plug-in. A count 3 or more below it means the key wants a replug.
+
+The same record keeps the latest reading's fingerprint facts (spec v2.2): `bio` (the key reports
+`bioEnroll`: a fingerprint sensor with fingers enrolled, e.g. a YubiKey Bio) and `uv_retries` (its
+fingerprint tries). The polkit companion, which never opens the key, reads `bio` back for the one
+plugged-in key (plugged_bio).
 """
 
 from __future__ import annotations
@@ -22,6 +27,8 @@ import procs
 import settings
 
 _PIN = re.compile(r"^pin retries: (\d+)$", re.M)
+_UV = re.compile(r"^uv retries: (\d+)$", re.M)
+_OPTIONS = re.compile(r"^options: (.*)$", re.M)
 _AAGUID = re.compile(r"^aaguid: ([0-9a-f]{32})$", re.M)
 
 
@@ -31,9 +38,18 @@ class Reading:
     retries: int
     usb: str   # sysfs path of the USB device: the same key in the same port
     plug: str  # boot id + busnum:devnum: changes on every replug and every reboot
+    bio: bool = False                # `bioEnroll` among the options: fingers enrolled on the key
+    uv_retries: int | None = None    # fingerprint tries left ("uv retries: N"); None: undefined
+
+
+REAL_SYSFS_HIDRAW = "/sys/class/hidraw"
 
 
 def devices() -> list[str]:
+    """The FIDO nodes (from sysfs). None while the test flag is set and sysfs is the real one, so a
+    test never sees, reads the identity of, or counts the real key."""
+    if settings.test_flag() and fido_locks.SYSFS_HIDRAW == REAL_SYSFS_HIDRAW:
+        return []
     nodes, _ = fido_locks.fido_nodes()
     return sorted(nodes.values())
 
@@ -61,6 +77,18 @@ def token_info(device: str) -> str | None:
 def parse_pin_retries(info: str) -> int | None:
     m = _PIN.search(info)
     return int(m.group(1)) if m else None
+
+
+def parse_uv_retries(info: str) -> int | None:
+    m = _UV.search(info)
+    return int(m.group(1)) if m else None
+
+
+def parse_bio(info: str) -> bool:
+    """`bioEnroll` among the options (fido2-token prints a false option as `no<name>`: `nobioEnroll`
+    is a sensor with no finger enrolled, which cannot verify the user)."""
+    m = _OPTIONS.search(info)
+    return m is not None and "bioEnroll" in (o.strip() for o in m.group(1).split(","))
 
 
 def parse_aaguid(info: str) -> str | None:
@@ -94,21 +122,51 @@ def plug_identity(device: str) -> tuple[str, str] | None:
 
 
 def single_device_reading() -> Reading | None:
-    """PIN tries of the only FIDO device; None with no device, two or more, or no answer."""
+    """PIN tries (and the fingerprint facts) of the only FIDO device; None with no device, two or
+    more, or no answer."""
     found = devices()
     if len(found) != 1:
         return None
     info = token_info(found[0])
     retries = parse_pin_retries(info) if info else None
     identity = plug_identity(found[0])
-    if retries is None:
+    if info is None or retries is None:
         return None
     usb, plug = identity if identity is not None else ("", "")
-    return Reading(device=found[0], retries=retries, usb=usb, plug=plug)
+    return Reading(device=found[0], retries=retries, usb=usb, plug=plug, bio=parse_bio(info),
+                   uv_retries=parse_uv_retries(info))
 
 
 def _store() -> Path:
     return settings.state_dir() / "pin-retries.json"
+
+
+def _records() -> dict[str, object]:
+    """pin-retries.json's per-device records ({} when it is missing or not ours)."""
+    try:
+        data: object = json.loads(_store().read_text())
+    except (OSError, ValueError):
+        return {}
+    if isinstance(data, dict):
+        found = cast("dict[str, object]", data).get("devices")
+        if isinstance(found, dict):
+            return cast("dict[str, object]", found)
+    return {}
+
+
+def plugged_bio() -> bool:
+    """Whether the one plugged-in FIDO device's latest gate reading, during this plug-in, said `bio`.
+    Opens no device (sysfs and the state file). False with no device or two or more (the tries
+    line's single-key rule), no reading for this plug-in, or anything unreadable."""
+    found = devices()
+    identity = plug_identity(found[0]) if len(found) == 1 else None
+    if identity is None:
+        return False
+    rec = _records().get(identity[0])
+    if not isinstance(rec, dict):
+        return False
+    fields = cast("dict[str, object]", rec)
+    return fields.get("plug") == identity[1] and fields.get("bio") is True
 
 
 def check_replug(reading: Reading) -> bool:
@@ -116,15 +174,7 @@ def check_replug(reading: Reading) -> bool:
     if not reading.usb:
         return False
     path = _store()
-    records: dict[str, object] = {}
-    try:
-        data: object = json.loads(path.read_text())
-        if isinstance(data, dict):
-            found = cast("dict[str, object]", data).get("devices")
-            if isinstance(found, dict):
-                records = cast("dict[str, object]", found)
-    except (OSError, ValueError):
-        pass
+    records = _records()
     rec = records.get(reading.usb)
     baseline = reading.retries
     if isinstance(rec, dict):
@@ -132,7 +182,10 @@ def check_replug(reading: Reading) -> bool:
         old = fields.get("baseline")
         if fields.get("plug") == reading.plug and type(old) is int and old > reading.retries:
             baseline = old
-    records[reading.usb] = {"plug": reading.plug, "baseline": baseline}
+    record: dict[str, object] = {"plug": reading.plug, "baseline": baseline, "bio": reading.bio}
+    if reading.uv_retries is not None:
+        record["uv_retries"] = reading.uv_retries
+    records[reading.usb] = record
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_name(f".pin-retries.{os.getpid()}")

@@ -32,6 +32,10 @@ Rules:
 - only stdin EOF (the flow really ended) leaves a tombstone. An internal error, or SIGTERM, shows
   the card and exits leaving the entry as it is: the waiter sees the companion gone and runs
   pam_u2f. At start, toasts of companions and waiters that were killed are dismissed.
+
+Every stdout line also carries `"bio": true|false` (spec v2.2): the one plugged-in key's latest gate
+reading (keys.plugged_bio, read from the state file: the companion never opens the key) says it has
+a fingerprint sensor with fingers enrolled; the card then asks for a finger.
 """
 
 from __future__ import annotations
@@ -88,8 +92,9 @@ class Session:
                  notice: notices.WaitingNotice, emit: Callable[[dict[str, object]], None],
                  now: Callable[[], float] = time.time, claim_wait: float | None = None,
                  cancel_ack: float | None = None, quiet: Callable[[], bool] | None = None,
-                 mono: Callable[[], float] = time.monotonic) -> None:
+                 mono: Callable[[], float] = time.monotonic, bio: Callable[[], bool] | None = None) -> None:
         self.tl: TurnList = tl
+        self.bio: Callable[[], bool] = bio or keys.plugged_bio
         # stdin has nothing unread: checked after the scan, right before a claim. Quickshell ends a
         # flow (our EOF) before it starts the next one, so a helper seen in a scan taken while
         # stdin was still quiet cannot be the next request's.
@@ -106,7 +111,7 @@ class Session:
         self.claim_wait: float = settings.seconds("claim_wait") if claim_wait is None else claim_wait
         self.cancel_ack: float = settings.seconds("cancel_ack") if cancel_ack is None else cancel_ack
         self.state: str = "starting"
-        self.shown: tuple[str, int, str, str] | None = None
+        self.shown: tuple[str, int, str, str, bool] | None = None
         self.cancel_at: float | None = None
         self.restart_at: float | None = None
         self.marked: bool = False
@@ -123,11 +128,12 @@ class Session:
         return max(0.0, self.now() - self.entry["since"])
 
     def _say(self, state: str, *, place: int = 0, blocked_by: str = "", reason: str = "") -> None:
-        if self.shown == (state, place, blocked_by, reason):
+        bio = self.bio()
+        if self.shown == (state, place, blocked_by, reason, bio):
             return
-        self.shown = (state, place, blocked_by, reason)
+        self.shown = (state, place, blocked_by, reason, bio)
         self.emit({"state": state, "place": place, "blockedBy": blocked_by,
-                   "waitedMs": round(self._waited() * 1000), "reason": reason})
+                   "waitedMs": round(self._waited() * 1000), "reason": reason, "bio": bio})
 
     def _ours_use_the_key(self, world: World) -> bool:
         """The scan classifies any key use for one of this request's listed helpers (F07): its flock,
@@ -377,7 +383,8 @@ def run(stdin: int = 0, stdout: int = 1) -> int:
             return not select.select([stdin], [], [], 0)[0]
 
         session = Session(tl, entry, may_hide=system_checks.may_hide(agent=agent.pid),
-                          notice=notices.WaitingNotice(token, click), emit=emit, quiet=quiet)
+                          notice=notices.WaitingNotice(token, click), emit=emit, quiet=quiet,
+                          bio=keys.plugged_bio)
         uid = os.getuid()
         debounce = keyuse.Debounce()
         watch = KeyWatch()
