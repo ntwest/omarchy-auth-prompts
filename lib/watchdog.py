@@ -7,9 +7,22 @@ reads its terminal (wchan n_tty_read or wait_woken), or has a child that is neit
 ssh-sk-helper (the askpass) while blocked reading a pipe from it (anon_pipe_read; a ProxyCommand
 child leaves ssh in poll, so it is not a prompt). Every ssh below it counts too: a ProxyJump's
 inner `ssh -W` asks the jump host's PIN itself. A login that never uses the key is released
-after `grace` seconds of no prompt. Timers stop while a prompt is open, except the absolute `cap`.
-A helper still running `kill_cap` seconds of key time after the first one appeared is an
-untouched key or a stuck server: the helpers and ssh are killed and the user is told.
+after `grace` seconds of no prompt. Timers stop while a prompt is open or ssh is still in a
+blocking connect (a slow tailnet wake-up), except the absolute `cap`. A helper still running
+`kill_cap` seconds of key time after the first one appeared is an untouched key or a stuck
+server: the helpers and ssh are killed and the user is told.
+
+C2, during the turn:
+- the watchdog records itself in the entry's `owners`, so its own fido2-token read is ours;
+- an outside program that holds the key's lock or has it open (keyuse, debounced: it must still
+  be there at the next scan) while our ssh holds the turn stops the ssh and its helpers; the
+  terminal says `auth-turn: cancelled: security key taken by <name>` and a notification names it.
+  An inotify open on a FIDO node scans at once;
+- once a prompt follows its first helper (the PIN), the entry gets `checking` at once, while the
+  ssh still runs, so it outlives the ssh for every reader; when the turn ends (the ssh ended, or
+  moved on), the watchdog reads the tries again (fido2-token -I); only for the same plug-in as the
+  gate's reading, a drop is reported with the tries left (and the replug reminder when 3 or fewer
+  tries are left). Then the turn is released.
 """
 
 from __future__ import annotations
@@ -19,22 +32,35 @@ import os
 import signal
 import time
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Literal, Protocol
 
 import events
+import keys
+import keyuse
+import notices
 import procs
 import settings
+from keywatch import KeyWatch
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Iterable
     from types import FrameType
 
-    from turns import TurnList
+    from turns import KeyBusy, TurnList
 
-type Action = Literal["wait", "release", "kill"]
+class Waiter(Protocol):
+    """What run() sleeps on between polls: True from wait() means a FIDO node was opened or closed."""
+
+    def ensure(self, paths: Iterable[str]) -> None: ...
+    def wait(self, timeout: float) -> bool: ...
+    def close(self) -> None: ...
+
+
+type Action = Literal["wait", "release", "kill", "taken"]
 # What signal.signal returns and accepts back.
 type _Handler = Callable[[int, FrameType | None], object] | int | signal.Handlers | None
 SK_HELPER = "ssh-sk-helper"
+REPLUG_AT = 3
 TTY_WCHANS = frozenset({"n_tty_read"})
 # wait_woken is a terminal read, but also a blocking connect(): checked against SYN_SENT sockets.
 WOKEN_WCHAN = "wait_woken"
@@ -62,6 +88,7 @@ class Observation:
     ssh_alive: bool
     helpers: tuple[int, ...]
     prompt_open: bool
+    connecting: bool = False
 
 
 @dataclass
@@ -72,6 +99,7 @@ class WatchState:
     idle_run: float = 0.0
     key_time: float = 0.0
     helper_seen: bool = False
+    asked_after_helper: bool = False   # a prompt after the first helper: a PIN
 
 
 def decide(state: WatchState, obs: Observation, now: float, t: Timings) -> Action:
@@ -86,8 +114,10 @@ def decide(state: WatchState, obs: Observation, now: float, t: Timings) -> Actio
         state.idle_run = 0.0
         if state.key_time >= t.kill_cap:
             return "kill"
-    elif obs.prompt_open:
-        state.idle_run = 0.0          # a question pauses every timer but the cap
+    elif obs.prompt_open or obs.connecting:
+        state.idle_run = 0.0          # a question (or a slow connect) pauses every timer but the cap
+        if obs.prompt_open and state.helper_seen:
+            state.asked_after_helper = True
     elif state.helper_seen:
         state.key_time += dt
         state.idle_run += dt
@@ -133,7 +163,9 @@ def observe(table: procs.Table, ssh_pid: int, ssh_start: int) -> Observation:
         return Observation(ssh_alive=False, helpers=(), prompt_open=False)
     helpers = tuple(sorted(pid for pid in table.descendants(ssh_pid)
                            if (q := table.live(pid)) is not None and q.comm == SK_HELPER))
-    return Observation(ssh_alive=True, helpers=helpers, prompt_open=prompt_open(table, ssh_pid))
+    asks = prompt_open(table, ssh_pid)
+    connecting = not helpers and not asks and procs.connecting(ssh_pid)
+    return Observation(ssh_alive=True, helpers=helpers, prompt_open=asks, connecting=connecting)
 
 
 def _kill(table: procs.Table, pids: list[int], sleep: Callable[[float], None]) -> None:
@@ -144,6 +176,37 @@ def _kill(table: procs.Table, pids: list[int], sleep: Callable[[float], None]) -
                 with contextlib.suppress(ProcessLookupError):
                     os.kill(pid, sig)
         sleep(1.0)
+
+
+def tell(ssh_pid: int, text: str) -> None:
+    """One line on the ssh's own stderr (its terminal), opened through /proc only for this write,
+    so the detached watchdog never holds the terminal or a pipe open."""
+    with contextlib.suppress(OSError):
+        fd = os.open(f"{procs.PROC}/{ssh_pid}/fd/2", os.O_WRONLY | os.O_NONBLOCK | os.O_NOCTTY | os.O_APPEND)
+        try:
+            os.write(fd, (text + "\n").encode())
+        finally:
+            os.close(fd)
+
+
+def wrong_pin_check(tl: TurnList, seq: int, label: str, requester: str) -> None:
+    """Inside the turn: read the tries again after a PIN; report a drop for the same plug-in."""
+    entry = tl.get(seq)
+    if entry is None or entry["kind"] != "ssh" or "pin_retries" not in entry or "pin_plug" not in entry:
+        return
+    if not tl.update(seq, checking=True):
+        return                                  # the entry is gone: no read outside the turn
+    reading = keys.single_device_reading()
+    if reading is None or reading.plug != entry["pin_plug"]:
+        return
+    if reading.retries < entry["pin_retries"]:
+        replug = reading.retries <= REPLUG_AT          # spec: the reminder at 3 tries left or fewer
+        events.event("ssh-wrong-pin", notices.wrong_pin_summary(reading.retries), f"SSH login to {label}",
+                     requester, detail=notices.REPLUG if replug else "")
+
+
+def _key_taken(tl: TurnList, debounce: keyuse.Debounce) -> list[KeyBusy]:
+    return keyuse.look(tl.entries(), os.getuid(), debounce=debounce).taken()
 
 
 def _exit_on_signals() -> dict[signal.Signals, _Handler]:
@@ -161,27 +224,64 @@ def _exit_on_signals() -> dict[signal.Signals, _Handler]:
 
 def run(tl: TurnList, seq: int, ssh_pid: int, ssh_start: int, t: Timings,
         clock: Callable[[], float] = time.monotonic,
-        sleep: Callable[[float], None] = time.sleep) -> Action:
-    """Watch until release or kill; the entry is removed however this ends (SIGTERM, SIGHUP too)."""
+        sleep: Callable[[float], None] = time.sleep,
+        taken: Callable[[], list[KeyBusy]] | None = None,
+        watch: Waiter | None = None) -> Action:
+    """Watch until release or kill; the entry is removed however this ends (SIGTERM, SIGHUP too).
+
+    `taken` (tests) stands in for the key scan: outside programs that took the key. `watch` is the
+    waiter between polls (default: the inotify KeyWatch, which sleeps when it cannot watch)."""
     previous = _exit_on_signals()
+    watch = watch or KeyWatch()
     try:
+        me = procs.stat(os.getpid())
+        if me is not None:
+            tl.update(seq, add_owner=(me.pid, me.start))
         entry = next((e for e in tl.snapshot() if e["seq"] == seq), None)
         label = entry["label"] if entry else "ssh"
         requester = entry["requester"] if entry else "unknown"
         state = WatchState(started=clock())
+        debounce = keyuse.Debounce()
+        scan_taken = taken or (lambda: _key_taken(tl, debounce))
+        key_every = settings.seconds("key_scan")
+        last_scan = float("-inf")
+        woke = False
+        checking = False
         while True:
             table = procs.scan()
             obs = observe(table, ssh_pid, ssh_start)
             action = decide(state, obs, clock(), t)
+            if state.asked_after_helper and not checking:
+                # The PIN was asked: from now the entry outlives the ssh (with this watchdog in its
+                # owners), so the check after it ends still holds the turn whoever reads the list.
+                checking = tl.update(seq, checking=True)
             if action == "wait":
-                sleep(t.poll)
+                now = clock()
+                if woke or now - last_scan >= key_every:
+                    last_scan = now
+                    takers = scan_taken()
+                    if takers:
+                        name = takers[0].name
+                        tell(ssh_pid, f"auth-turn: cancelled: security key taken by {name}")
+                        _kill(table, [*obs.helpers, ssh_pid], sleep)
+                        if entry is not None:
+                            events.event("ssh-taken", notices.taken_summary(entry, name),
+                                         f"SSH login to {label}", requester)
+                        return "taken"
+                watch.ensure(keys.watch_paths())
+                woke = watch.wait(t.poll)
                 continue
             if action == "kill":
                 _kill(table, [*obs.helpers, ssh_pid], sleep)
                 events.event("ssh-hard-cap", "SSH login stopped", f"SSH {label}", requester,
                              detail=f"The security key was in use for more than {int(t.kill_cap)} s.")
+            elif state.asked_after_helper:
+                # The ssh ended after the PIN, or the turn ends with it still alive (it moved on to
+                # another key or a password): read the tries now, inside the turn.
+                wrong_pin_check(tl, seq, label, requester)
             return action
     finally:
+        watch.close()
         with contextlib.suppress(Exception):
             tl.remove(seq)
         for sig, handler in previous.items():
