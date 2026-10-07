@@ -9,7 +9,9 @@ import os
 import re
 import stat as stat_mod
 import subprocess
+import tomllib
 from pathlib import Path
+from typing import cast
 
 import busy
 import pam_edit
@@ -123,6 +125,18 @@ def helper_sandbox_problems() -> list[str]:
     return [f"polkit helper unit: {k}={values.get(k, '?')} (needs {' or '.join(sorted(v))}; "
             "pam-u2f's drop-in polkit-agent-helper@.service.d/pam-u2f.conf sets ProtectHome=read-only)"
             for k, v in SANDBOX_WANTED.items() if values.get(k) not in v]
+
+
+def auth_order_setting() -> str:
+    """[polkit] auth-order in ~/.config/omarchy/shell.toml (spec v2.4): "key-first", "finger-first",
+    or "" (unset or anything else: the file's order is left as it is)."""
+    try:
+        data = tomllib.loads((Path.home() / ".config/omarchy/shell.toml").read_text())
+    except (OSError, ValueError):
+        return ""
+    polkit: object = data.get("polkit")
+    value = cast("dict[str, object]", polkit).get("auth-order") if isinstance(polkit, dict) else None
+    return value if isinstance(value, str) and value in ("key-first", "finger-first") else ""
 
 
 def pam_text() -> str:

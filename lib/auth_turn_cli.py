@@ -7,6 +7,8 @@
   list [--json]              entries by place, and the programs outside the list using the key
   cancel --seq N --start S   a waiting notification's click: cancel N if it still waits
   polkit-session             the polkit card's companion for one request (stdin/stdout protocol)
+  pam-settings               JSON: /etc/pam.d/polkit-1's order, and whether the apply helper would
+                             change it (its own checks, its polkit action installed) (spec v2.4, v2.6)
   ssh-gate LABEL HOST PORT   the Match exec gate (always exits 1)
   watchdog SEQ PID START     started by the gate, detached
   self-test                  exercise the list in a temporary directory (the installer runs it)
@@ -24,8 +26,11 @@ from pathlib import Path
 import events
 import keyuse
 import notices
+import pam_edit
 import polkit_session
 import settings
+import system_apply
+import system_checks
 import waiting
 import watchdog
 from gate import ENTRY, ssh_gate
@@ -65,6 +70,7 @@ def _parser() -> argparse.ArgumentParser:
     c.add_argument("--seq", type=int, required=True)
     c.add_argument("--start", type=int, required=True)
     sub.add_parser("polkit-session")
+    sub.add_parser("pam-settings")
     sub.add_parser("self-test")
     return p
 
@@ -129,6 +135,18 @@ def list_turns(tl: TurnList, *, as_json: bool) -> int:
     return 0
 
 
+def pam_settings() -> dict[str, object]:
+    """What the polkit plugin needs before it runs a root helper (as the user: polkit-1 and the
+    policy files are world-readable): the file's order, and whether the helper would apply an order
+    (its own refusals: pam_edit.order_problems) with its action installed. The plugin never starts
+    pkexec otherwise, so no unexpected admin card can appear."""
+    text = system_checks.pam_text()
+    root = settings.file("system-root")
+    apply_ready = system_apply.action_ready(root, system_apply.APPLY_ACTION)
+    return {"order": pam_edit.order_of(text),
+            "orderReady": apply_ready and pam_edit.order_of(text) is not None and not pam_edit.order_problems(text)}
+
+
 def main(argv: list[str]) -> int:
     args = _parser().parse_args(argv)
     if args.version:
@@ -144,6 +162,9 @@ def main(argv: list[str]) -> int:
         return self_test()
     if cmd == "polkit-session":
         return polkit_session.run()
+    if cmd == "pam-settings":
+        print(json.dumps(pam_settings()))
+        return 0
     tl = TurnList()
     if cmd == "register":
         print(tl.register(args.kind, args.pid, args.label, describe(args.pid))["seq"])

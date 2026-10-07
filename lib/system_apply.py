@@ -11,6 +11,15 @@ uninstall, from the root-owned copy this script installs next to the waiter:
                                           before the real file changes)
   system_apply.py trial-remove            the trial service, and the files unless polkit-1 uses them
 
+Install also writes the polkit action of each root helper while it has something to do in polkit-1
+(spec v2.4, v2.6; ACTIONS, wanted_actions): /usr/share/polkit-1/actions/<id>.policy, exec.path = that
+helper. org.ntw.auth-prompts.apply (auth-prompts-apply: the order, and turning the PIN on) is
+allow_active yes. Uninstall removes them (and leaves the file's settings as they are).
+
+Every change to polkit-1 holds an exclusive flock on /var/lib/omarchy-auth-prompts/apply.lock (the
+helpers may run in parallel, without a password), writes through a temp file of its own, and keeps
+the newest BACKUPS_KEPT backups.
+
 The PAM file is re-checked here, as root, against the same rules install.py checked; it is backed
 up under /var/lib/omarchy-auth-prompts/backups/ (not in /etc/pam.d, where every file is a PAM
 service), the new text is checked before it is written (the dry run) and the file after (post-
@@ -35,12 +44,15 @@ O_NOFOLLOW and must be a regular file; anything else is refused.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import datetime
+import fcntl
 import os
 import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -51,7 +63,7 @@ sys.path[:0] = [str(HERE), *(str(d) for d in [HERE.parent / "polkit-dialog"] if 
 import pam_edit  # noqa: E402
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Generator
 
 TARGET = "usr/local/lib/omarchy-auth-prompts"
 PAM = "etc/pam.d/polkit-1"
@@ -65,7 +77,83 @@ FILES: dict[str, tuple[str, int]] = {
     "lib/fido_locks.py": ("polkit-dialog/fido_locks.py", 0o644),
     "lib/pam_edit.py": ("lib/pam_edit.py", 0o644),
     "lib/system_apply.py": ("lib/system_apply.py", 0o644),
+    "bin/auth-prompts-apply": ("bin/auth-prompts-apply", 0o755),
+    "lib/auth_apply.py": ("lib/auth_apply.py", 0o644),
 }
+# The polkit actions of the root helpers (spec v2.6: split by security direction). One action per
+# helper program: pkexec matches `exec.path` against the realpath of the program it runs, so which
+# action authorised a run is which program runs, never anything the caller passes.
+APPLY_ACTION = "org.ntw.auth-prompts.apply"     # the order, and (v2.5) turning the PIN on: no password
+APPLY_HELPER = f"/{TARGET}/bin/auth-prompts-apply"
+ACTIONS: dict[str, tuple[str, str, str]] = {    # id -> (helper, allow_active, description)
+    APPLY_ACTION: (APPLY_HELPER, "yes",
+                   "Put the security key or the fingerprint reader first, or require the security key PIN, for polkit"),
+}
+ACTIONS_DIR = "usr/share/polkit-1/actions"
+
+
+def policy_path(action: str) -> str:
+    return f"{ACTIONS_DIR}/{action}.policy"
+
+
+def policy_text(action: str) -> str:
+    helper, active, description = ACTIONS[action]
+    return f"""<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<policyconfig>
+  <vendor>omarchy-auth-prompts</vendor>
+  <action id="{action}">
+    <description>{description}</description>
+    <message>Authentication is required to change how polkit asks for the security key and the fingerprint reader</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>{active}</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">{helper}</annotate>
+  </action>
+</policyconfig>
+"""
+
+
+def wanted_actions(polkit: str) -> set[str]:
+    """The actions whose helper has something to do in this polkit-1."""
+    return {APPLY_ACTION} if pam_edit.needs_apply_action(polkit) else set()
+
+
+def write_policies(root: Path, polkit: str) -> None:
+    """Each helper's polkit action while it has something to do in polkit-1; the others removed."""
+    wanted = wanted_actions(polkit)
+    for action in ACTIONS:
+        path = root / policy_path(action)
+        if action not in wanted:
+            if path.exists() or path.is_symlink():
+                unlink_synced(path)
+                print(f"{path}: removed (nothing for its helper to change)")
+            continue
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o755)
+        write_synced(path, policy_text(action), mode=0o644)
+        print(f"{path}: written (polkit action {action})")
+
+
+def remove_policies(root: Path) -> None:
+    for action in ACTIONS:
+        path = root / policy_path(action)
+        if path.exists() or path.is_symlink():
+            unlink_synced(path)
+            print(f"{path}: removed (the file's settings stay as they are)")
+
+
+def action_ready(root: Path, action: str) -> bool:
+    """The action's policy file is installed as this release writes it and its helper is there (read
+    as the user: both are world-readable). The plugin runs a helper only then."""
+    helper = ACTIONS[action][0]
+    try:
+        written = (root / policy_path(action)).read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return False
+    return written == policy_text(action) and (root / helper.lstrip("/")).is_file()
 
 
 def remove_tree(path: Path) -> None:
@@ -137,34 +225,64 @@ def install_files(release: Path, root: Path, as_root: bool) -> None:
     remove_tree(old)
 
 
-def write_synced(path: Path, text: str, like: os.stat_result | None = None, mode: int = 0o644) -> None:
-    """Replace `path` with `text`: temp file, fsync, owner and mode (of `like`), rename, fsync dir."""
-    tmp = path.with_name(f".{path.name}.new")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+LOCK = "var/lib/omarchy-auth-prompts/apply.lock"
+BACKUPS_KEPT = 10
+
+
+@contextlib.contextmanager
+def locked(root: Path) -> Generator[None]:
+    """One writer of polkit-1 at a time (the helpers can run without a password, in parallel): an
+    exclusive flock on a root-only lock file around read, check, write and re-check."""
+    lock = root / LOCK
+    lock.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    fd = os.open(lock, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
     try:
-        os.write(fd, text.encode())
-        os.fsync(fd)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
     finally:
         os.close(fd)
-    tmp.chmod(stat.S_IMODE(like.st_mode) if like is not None else mode)
-    if like is not None and os.geteuid() == 0:
-        os.chown(tmp, like.st_uid, like.st_gid)
-    tmp.replace(path)
+
+
+def write_synced(path: Path, text: str, like: os.stat_result | None = None, mode: int = 0o644) -> None:
+    """Replace `path` with `text`: a temp file of its own (mkstemp: never shared with another run),
+    fsync, owner and mode (of `like`), rename, fsync dir."""
+    fd, name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
+    tmp = Path(name)
+    try:
+        try:
+            os.write(fd, text.encode("utf-8"))
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        tmp.chmod(stat.S_IMODE(like.st_mode) if like is not None else mode)
+        if like is not None and os.geteuid() == 0:
+            os.chown(tmp, like.st_uid, like.st_gid)
+        tmp.replace(path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
     fsync_dir(path.parent)
+
+
+def prune_backups(backups: Path, keep: int = BACKUPS_KEPT) -> None:
+    """The newest `keep` backups stay (the names sort by time)."""
+    for old in sorted(backups.glob("polkit-1.*"))[:-keep]:
+        old.unlink(missing_ok=True)
 
 
 def edit_pam(root: Path, change: Callable[[str], str], problems: Callable[[str], list[str]],
              out: Callable[[str], None]) -> bool:
-    """Back up, check the new text, write it in place of the old, check again; undo on failure."""
+    """Back up, check the new text, write it in place of the old, check again; undo on failure.
+    The caller holds `locked(root)`."""
     pam = root / PAM
     problem = pam_file_problem(pam)
     if problem:
         out(f"{pam}: {problem}; nothing changed")
         return False
     try:
-        text = pam.read_text()
+        text = pam.read_text(encoding="utf-8")
         st = pam.stat()
-    except OSError as e:
+    except (OSError, UnicodeDecodeError) as e:
         out(f"{pam}: cannot read it ({e}); nothing changed")
         return False
     new = change(text)
@@ -184,13 +302,19 @@ def edit_pam(root: Path, change: Callable[[str], str], problems: Callable[[str],
         n += 1
         backup = backups / f"polkit-1.{stamp}-{n}"
     write_synced(backup, text, mode=0o600)
+    prune_backups(backups)
     try:
         write_synced(pam, new, like=st)
-        found = problems(pam.read_text())
-    except OSError as e:
+        found = problems(pam.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError) as e:
         found = [f"writing failed: {e}"]
     if found:
-        write_synced(pam, text, like=st)
+        try:
+            write_synced(pam, text, like=st)
+        except OSError as e:
+            out(f"{pam}: the written file was wrong ({'; '.join(found)}) and putting the backup back failed "
+                f"({e}): restore {backup} by hand")
+            return False
         out(f"{pam}: put the backup back, the written file was wrong: {'; '.join(found)}")
         return False
     out(f"{pam}: changed (backup {backup})")
@@ -213,12 +337,13 @@ def main(argv: list[str]) -> int:
         print(f"system_apply.py: {root / PAM}: {problem}; nothing changed", file=sys.stderr)
         return 1
     try:
-        polkit = (root / PAM).read_text()
+        polkit = (root / PAM).read_text(encoding="utf-8")
     except OSError as e:
         print(f"system_apply.py: cannot read {root / PAM} ({e}); nothing changed", file=sys.stderr)
         return 1
     try:
-        return run(args, root, polkit, as_root)
+        with locked(root):
+            return run(args, root, polkit, as_root)
     except (OSError, subprocess.CalledProcessError) as e:
         print(f"system_apply.py: FAILED: {e}", file=sys.stderr)
         return 1
@@ -252,9 +377,13 @@ def run(args: argparse.Namespace, root: Path, polkit: str, as_root: bool) -> int
             write_synced(root / TRIAL, text)
             print(f"{root / TRIAL}: written (a copy of polkit-1 with our line)")
             return 0
-        return 0 if edit_pam(root, pam_edit.insert, pam_edit.after_install_problems, print) else 1
+        if not edit_pam(root, pam_edit.insert, pam_edit.after_install_problems, print):
+            return 1
+        write_policies(root, (root / PAM).read_text(encoding="utf-8"))
+        return 0
     if not edit_pam(root, pam_edit.remove, pam_edit.after_remove_problems, print):
         return 1
+    remove_policies(root)
     remove_tree(root / TARGET)
     print(f"{root / TARGET}: removed")
     unlink_synced(root / TRIAL)

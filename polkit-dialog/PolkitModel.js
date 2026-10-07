@@ -486,3 +486,63 @@ if (typeof module !== "undefined") {
     PREVIEW_BACKDROP: PREVIEW_BACKDROP
   }
 }
+
+// ---- spec v2.4/v2.6: [polkit] settings applied by a root helper ---------------------------------
+// The settings come from the user's own shell.toml only (Color.userShellValues), never from a theme.
+// The plugin runs a helper only when `auth-turn pam-settings` (as the user, with the helper's own
+// rules) says it would succeed with its polkit action installed, one step at a time, each setting on
+// its own, once per value; never while a polkit request is active.
+var APPLY_HELPER = "/usr/local/lib/omarchy-auth-prompts/bin/auth-prompts-apply"
+var PKEXEC = "/usr/bin/pkexec"
+var NOTIFY = "/usr/bin/omarchy-notification-send"
+var AUTH_ORDERS = ["key-first", "finger-first"]
+
+// The setting: "key-first", "finger-first", or "" (unset or anything else: leave the file alone).
+function authOrderSetting(value) {
+  var s = String(value || "").replace(/^\s+|\s+$/g, "").toLowerCase()
+  return AUTH_ORDERS.indexOf(s) === -1 ? "" : s
+}
+
+// `auth-turn pam-settings` output -> {order, orderReady} ("" / false for anything unexpected).
+function authProbe(text) {
+  var d = {}
+  try { d = JSON.parse(String(text || "")) || {} } catch (e) { d = {} }
+  return {order: AUTH_ORDERS.indexOf(d.order) === -1 ? "" : d.order, orderReady: d.orderReady === true}
+}
+
+// The next thing to do, or {kind: ""}: {kind: "run", key, value, command} or {kind: "notify", key,
+// value, notice}. `attempted` holds the value each key was last acted on; the runner records it, so
+// nothing repeats (no retry loop) and each setting is decided on its own.
+function nextAuthStep(o) {
+  o = o || {}
+  var p = o.probe || authProbe("")
+  var done = o.attempted || {}
+  if (o.active) return {kind: ""}
+  var order = authOrderSetting((o.settings || {}).order)
+  if (order !== "" && p.order !== "" && order !== p.order && p.orderReady && done.order !== order)
+    return {kind: "run", key: "order", value: order, command: [PKEXEC, APPLY_HELPER, "--order", order]}
+  return {kind: ""}
+}
+
+// The result notification of one helper run (exit -1: it could not be started).
+function authStepNotice(step, exitCode) {
+  var command = (step.command || []).slice(1).join(" ")
+  if (exitCode === 0 && step.key === "order")
+    return {urgency: "normal", summary: (step.value === "key-first" ? "Security key" : "Fingerprint") + " first for polkit",
+            body: "The order in /etc/pam.d/polkit-1 now follows [polkit] auth-order."}
+  return {urgency: "critical", summary: "Could not change the polkit sign-in settings",
+          body: command + (exitCode < 0 ? " could not be started" : " exited " + exitCode) +
+                ". It is not tried again until the setting changes; install.py install --system --check says why."}
+}
+
+if (typeof module !== "undefined") {
+  Object.assign(module.exports, {
+    APPLY_HELPER: APPLY_HELPER,
+    PKEXEC: PKEXEC,
+    NOTIFY: NOTIFY,
+    authOrderSetting: authOrderSetting,
+    authProbe: authProbe,
+    nextAuthStep: nextAuthStep,
+    authStepNotice: authStepNotice
+  })
+}

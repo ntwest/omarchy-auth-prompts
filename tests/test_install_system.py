@@ -647,3 +647,78 @@ def test_cli_uninstall_and_rollback_print_the_commands_and_take_force(user_side:
     assert install.main(["rollback", "--no-restart", "--force"]) == 0
     assert install.main(["uninstall", "--no-restart", "--force"]) == 0
     assert install.load_manifest(install.Layout(user_side.home)) is None
+
+
+# ---- spec v2.4/v2.6: the apply helper's polkit action ------------------------------------
+
+def policy(s: Sys, action: str = system_apply.APPLY_ACTION) -> Path:
+    return s.root / system_apply.policy_path(action)
+
+
+def test_install_writes_the_apply_action_only_with_something_to_apply(user_side: Sys) -> None:
+    import auth_apply
+
+    user_side.pam.write_text(FINGERPRINT_AND_FIDO2)
+    out = Out()
+    install.system_install(home=user_side.home, out=out)
+    assert policy(user_side).read_text() == system_apply.policy_text(system_apply.APPLY_ACTION)
+    assert oct(policy(user_side).stat().st_mode & 0o777) == "0o644"
+    assert (user_side.target / "bin/auth-prompts-apply").is_file()
+    assert system_apply.action_ready(user_side.root, system_apply.APPLY_ACTION)
+    assert f"ok   {policy(user_side)} (order now: finger-first)" in out.lines
+    # the helper, as installed, puts the key first (run in-process: tests are not root)
+    assert auth_apply.apply("key-first", user_side.root, owner=os.getuid(), out=lambda _: None) == 0
+    assert user_side.pam.read_text() == f"{waiter_line(3)}\n{FIDO2_AFTER_FINGERPRINT}"
+    out = Out()
+    assert install.system_check(home=user_side.home, out=out) == 0
+    assert f"ok   {policy(user_side)} (order now: key-first)" in out.lines
+    install.system_uninstall(home=user_side.home, out=Out())
+    assert not policy(user_side).exists()
+    assert user_side.pam.read_text() == FIDO2_AFTER_FINGERPRINT   # uninstall leaves the chosen order
+
+
+def test_no_apply_action_with_one_method(user_side: Sys) -> None:
+    install.system_install(home=user_side.home, out=Out())
+    assert not policy(user_side).exists()
+    policy(user_side).parent.mkdir(parents=True)
+    policy(user_side).write_text(system_apply.policy_text(system_apply.APPLY_ACTION))
+    out = Out()
+    install.system_check(home=user_side.home, out=out)
+    assert f"warn {policy(user_side)}: present, but its helper has nothing to change in polkit-1" in out.lines
+
+
+def test_check_reports_a_missing_action_and_an_order_mismatch(user_side: Sys) -> None:
+    user_side.pam.write_text(FINGERPRINT_AND_FIDO2)
+    install.system_install(home=user_side.home, out=Out())
+    config = user_side.home / ".config/omarchy/shell.toml"
+    config.parent.mkdir(parents=True, exist_ok=True)
+    config.write_text('[polkit]\nauth-order = "key-first"\n')
+    out = Out()
+    install.system_check(home=user_side.home, out=out)
+    assert ("warn [polkit] auth-order is key-first but /etc/pam.d/polkit-1 is finger-first (the polkit plugin "
+            "applies it when no request is active)") in out.lines
+    policy(user_side).unlink()
+    out = Out()
+    assert install.system_check(home=user_side.home, out=out) == 1
+    assert (f"FAIL {policy(user_side)}: missing (install.py install --system writes it; until then the polkit "
+            "plugin ignores the [polkit] settings)") in out.lines
+
+
+def test_install_and_uninstall_hold_the_apply_lock(user_side: Sys, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Review m1: the root step takes the same lock as the helpers."""
+    held: list[str] = []
+    real = system_apply.locked
+
+    @contextlib.contextmanager
+    def spy(root: Path) -> Generator[None]:
+        with real(root):
+            held.append("in")
+            yield
+            held.append("out")
+
+    monkeypatch.setattr(system_apply, "locked", spy)
+    release = install.active_release(install.Layout(user_side.home))
+    assert release is not None
+    assert system_apply.main(["install", "--release", str(release), "--root", str(user_side.root)]) == 0
+    assert system_apply.main(["uninstall", "--root", str(user_side.root)]) == 0
+    assert held == ["in", "out", "in", "out"]

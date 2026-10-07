@@ -11,7 +11,7 @@ line (a backup restore would undo Omarchy's later edits).
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 from pam_waiter import (
     MARK,
@@ -19,6 +19,8 @@ from pam_waiter import (
     asks_user,
     has_continuation,
     has_jump,
+    is_fprintd_line,
+    is_gate_line,
     is_u2f_line,
     is_unix_line,
     is_waiter_line,
@@ -33,6 +35,8 @@ from pam_waiter import (
 
 if TYPE_CHECKING:
     from pam_waiter import Shape
+
+type Order = Literal["key-first", "finger-first"]
 
 # Modules that talk to the user or use the key: above our line, one runs before the waiter can hold
 # it back, so a request never waits hidden.
@@ -173,6 +177,75 @@ def after_install_problems(text: str) -> list[str]:
         found.append("pam_unix is missing")
     if not (s.ours == 1 and s.shape is not None and s.shape == s.planned):
         found.append("our line is not directly above a known shape")
+    return found
+
+
+# Spec v2.4: with both a key and a reader the file has one of two orders ([polkit] auth-order).
+ORDERS: dict[Order, Shape] = {"key-first": "fido2+fingerprint", "finger-first": "fingerprint+fido2"}
+_ORDER_LINES: dict[Order, tuple[str, ...]] = {"key-first": ("u2f", "gate", "fprintd"),
+                                              "finger-first": ("gate", "fprintd", "u2f")}
+
+
+def order_of(text: str) -> Order | None:
+    """The file's key / fingerprint order, from the shape where our line goes (our line itself is not
+    needed); None without both a key and a reader in a known shape."""
+    planned = analyse(text).planned
+    return next((order for order, shape in ORDERS.items() if shape == planned), None)
+
+
+def needs_apply_action(text: str) -> bool:
+    """Whether the apply helper has anything it could do to this file (its polkit action is installed
+    only then): a key / fingerprint order to choose."""
+    return order_of(text) is not None
+
+
+def order_problems(text: str) -> list[str]:
+    """Why the file's order cannot be changed (an empty list: it can): the installer's own checks,
+    and both a key and a reader."""
+    state = analyse(text)
+    found = install_problems(state)
+    if state.planned is not None and state.planned not in ORDERS.values():
+        found.append(f"only a file with both pam_u2f and the fingerprint reader has an order (this one: {state.planned})")
+    return found
+
+
+def _kind(line: str) -> str:
+    if is_waiter_line(line):
+        return "ours"
+    if is_u2f_line(line):
+        return "u2f"
+    if is_gate_line(line):
+        return "gate"
+    return "fprintd" if is_fprintd_line(line) else ""
+
+
+def reorder(text: str, order: Order) -> str:
+    """The key / fingerprint lines in `order`, our line (when there) directly above them with the new
+    shape's N; every other line, and comments or blanks between them, unchanged and in place.
+    Unchanged when order_problems finds anything."""
+    if order_problems(text):
+        return text
+    lines = text.splitlines(keepends=True)
+    at = [i for i, line in enumerate(lines) if _kind(line)]
+    block = lines[at[0] : at[-1] + 1]
+    known = {_kind(line): line for line in block if _kind(line)}
+    new = [waiter_line(len(SHAPES[ORDERS[order]])) + "\n"] if "ours" in known else []
+    new += [known[k] for k in _ORDER_LINES[order]]
+    return "".join([*lines[: at[0]], *new, *(line for line in block if not _kind(line)), *lines[at[-1] + 1 :]])
+
+
+def after_order_problems(before: str, after: str, order: Order) -> list[str]:
+    """Post-conditions of a reorder: the order asked for, our line still right (or still absent),
+    and no other line changed (only moved)."""
+    found = after_install_problems(after) if analyse(before).ours else after_remove_problems(after)
+    if order_of(after) != order:
+        found.append(f"the order is not {order}")
+
+    def others(text: str) -> list[str]:
+        return sorted(line.strip() for line in text.splitlines() if not is_waiter_line(line))
+
+    if others(before) != others(after):
+        found.append("a line other than ours changed")
     return found
 
 

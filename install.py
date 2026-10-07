@@ -91,6 +91,7 @@ RELEASE_FILES: list[str] = [
     "bin/auth-turn",
     "bin/omarchy-ssh-askpass",
     "bin/auth-turn-pam",
+    "bin/auth-prompts-apply",
     "ssh/omarchy-auth-prompts.conf.in",
     "ssh-askpass/yk-ssh",
     "ssh-askpass/plugin/shell.qml",
@@ -1103,6 +1104,7 @@ def system_check(*, home: Path | None = None, out: Callable[[str], None] = print
     if state.talker_first:
         out("warn /etc/pam.d/polkit-1: a module that talks to the user, the clamshell gate or an included "
             "stack runs before our line: polkit cards never hide")
+    bad += _check_apply(root, system_checks.pam_text(), out)
     if system_checks.quickshell_patched():
         out(f"ok   Quickshell {system_checks.quickshell_version()} (patched)")
         for problem in agent_problems():
@@ -1111,6 +1113,34 @@ def system_check(*, home: Path | None = None, out: Callable[[str], None] = print
         out(f"warn Quickshell {system_checks.quickshell_version() or '?'} is not the patched build: "
             "polkit cards no longer hide while they wait")
     return 1 if bad else 0
+
+
+def _check_apply(root: Path, text: str, out: Callable[[str], None]) -> int:
+    """Spec v2.4, v2.6: each root helper's polkit action (present exactly while its helper has
+    something to do in polkit-1) and the [polkit] settings against the file. The number of failures."""
+    bad = 0
+    wanted = system_apply.wanted_actions(text)
+    order = pam_edit.order_of(text)
+    for action in system_apply.ACTIONS:
+        policy = root / system_apply.policy_path(action)
+        try:
+            written = policy.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            written = None
+        if action not in wanted:
+            if written is not None:
+                out(f"warn {policy}: present, but its helper has nothing to change in polkit-1")
+        elif written == system_apply.policy_text(action):
+            out(f"ok   {policy} (order now: {order or 'n/a'})")
+        else:
+            out(f"FAIL {policy}: {'missing' if written is None else 'differs'} (install.py install --system "
+                "writes it; until then the polkit plugin ignores the [polkit] settings)")
+            bad += 1
+    setting = system_checks.auth_order_setting()
+    if setting and order is not None and setting != order:
+        out(f"warn [polkit] auth-order is {setting} but /etc/pam.d/polkit-1 is {order} (the polkit plugin "
+            "applies it when no request is active)")
+    return bad
 
 
 def main(argv: list[str]) -> int:

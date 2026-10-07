@@ -235,3 +235,45 @@ def test_no_type_checker_suppressions() -> None:
              for n, line in enumerate(p.read_text(errors="replace").splitlines(), 1)
              if any(m in line for m in marks)]
     assert found == []
+
+
+def test_pam_settings_says_what_the_apply_helper_would_do(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                                          capsys: pytest.CaptureFixture[str]) -> None:
+    """Spec v2.4/v2.6 (review M3): the order, and whether the helper would apply one (its own rules,
+    its action installed). The plugin never starts pkexec otherwise."""
+    import pam_edit
+    import system_apply
+    from conftest import (
+        FIDO2_AFTER_FINGERPRINT,
+        FIDO2_ONLY,
+        FINGERPRINT_AND_FIDO2,
+        FINGERPRINT_ONLY,
+        omarchy_setup_fido2,
+    )
+
+    pam, root = tmp_path / "polkit-1", tmp_path / "root"
+    monkeypatch.setenv("OMARCHY_AUTH_PROMPTS_PAM_FILE", str(pam))
+    monkeypatch.setenv("OMARCHY_AUTH_PROMPTS_SYSTEM_ROOT", str(root))
+
+    def said(text: str) -> dict[str, object]:
+        pam.write_text(text)
+        assert auth_turn_cli.main(["pam-settings"]) == 0
+        data: dict[str, object] = json.loads(capsys.readouterr().out)
+        return data
+
+    installed = pam_edit.insert(FINGERPRINT_AND_FIDO2)
+    assert said(installed) == {"order": "finger-first", "orderReady": False}    # no action installed
+    policy = root / system_apply.policy_path(system_apply.APPLY_ACTION)
+    policy.parent.mkdir(parents=True)
+    policy.write_text(system_apply.policy_text(system_apply.APPLY_ACTION))
+    helper = root / system_apply.APPLY_HELPER.lstrip("/")
+    helper.parent.mkdir(parents=True)
+    helper.write_text("")
+    assert said(installed) == {"order": "finger-first", "orderReady": True}
+    assert said(pam_edit.insert(FIDO2_AFTER_FINGERPRINT)) == {"order": "key-first", "orderReady": True}
+    assert said(FIDO2_ONLY) == {"order": None, "orderReady": False}
+    # the review's case: FIDO2 set up over a fingerprint-only install: an order, but the helper would refuse
+    assert said(omarchy_setup_fido2(pam_edit.insert(FINGERPRINT_ONLY))) == {"order": "key-first", "orderReady": False}
+    pam.unlink()
+    assert auth_turn_cli.main(["pam-settings"]) == 0
+    assert json.loads(capsys.readouterr().out) == {"order": None, "orderReady": False}

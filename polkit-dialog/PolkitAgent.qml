@@ -897,6 +897,80 @@ Item {
   // fire again: begin it (and start its companion) here.
   Component.onCompleted: if (polkitAgent.isActive && polkitAgent.flow) beginFlow()
 
+  // Spec v2.4/v2.6: the [polkit] settings in the user's own ~/.config/omarchy/shell.toml (never a
+  // theme's: Color.userShellValues), applied by a root helper. Checked shortly after the plugin
+  // loads, when a setting changes and when a request ends: one probe (`auth-turn pam-settings`, as
+  // the user), then the next step (PolkitModel.nextAuthStep), then a new probe, until nothing is
+  // left. Never while a polkit request is active; each value once; results are notifications.
+  readonly property string authOrderSetting: PolkitModel.authOrderSetting(Color.userShellValues["polkit.auth-order"])
+  property var authAttempted: ({})
+  property var authStep: ({})
+  property bool authStepStarted: false
+  onAuthOrderSettingChanged: checkAuthSettings()
+
+  function authSettings() {
+    return {order: authOrderSetting}
+  }
+
+  function checkAuthSettings() {
+    if (InstallPaths.authTurn === "" || polkitAgent.isActive) return
+    if (authProbe.running || authStepProc.running) return
+    authProbe.running = true
+  }
+
+  function postAuthNotice(n) {
+    Quickshell.execDetached([PolkitModel.NOTIFY, "-u", n.urgency, n.summary, n.body])
+  }
+
+  function runAuthStep(step) {
+    if (!step.kind) return
+    var done = Object.assign({}, authAttempted)
+    done[step.key] = step.value
+    authAttempted = done
+    authStep = step
+    if (step.kind === "notify") {
+      postAuthNotice(step.notice)
+      Qt.callLater(checkAuthSettings)
+      return
+    }
+    authStepStarted = false
+    authStepProc.command = step.command
+    authStepProc.running = true
+  }
+
+  Timer {
+    interval: 3000
+    running: true
+    repeat: false
+    onTriggered: root.checkAuthSettings()
+  }
+
+  Process {
+    id: authProbe
+    command: [InstallPaths.authTurn, "pam-settings"]
+    stdout: StdioCollector { id: authProbeOut; waitForEnd: true }
+    onExited: {
+      var state = {settings: root.authSettings(), probe: PolkitModel.authProbe(authProbeOut.text),
+                   active: polkitAgent.isActive, attempted: root.authAttempted}
+      root.runAuthStep(PolkitModel.nextAuthStep(state))
+    }
+  }
+
+  Process {
+    id: authStepProc
+    onStarted: root.authStepStarted = true
+    onExited: (exitCode, exitStatus) => {
+      console.log("omarchy polkit: " + root.authStep.command.join(" ") + ": exit " + exitCode)
+      root.postAuthNotice(PolkitModel.authStepNotice(root.authStep, exitCode))
+      Qt.callLater(root.checkAuthSettings)
+    }
+    // A program that cannot be started emits no exited: say so, and go on with the next step.
+    onRunningChanged: if (!running && !root.authStepStarted) {
+      root.postAuthNotice(PolkitModel.authStepNotice(root.authStep, -1))
+      Qt.callLater(root.checkAuthSettings)
+    }
+  }
+
   PolkitAgent {
     id: polkitAgent
     path: "/org/omarchy/PolkitAgent"
@@ -908,6 +982,7 @@ Item {
       else {
         root.begunFlow = null
         if (!root.closing) root.resetSnapshot()
+        root.checkAuthSettings()
       }
     }
     onIsRegisteredChanged: {
