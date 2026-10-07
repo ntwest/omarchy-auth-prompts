@@ -20,6 +20,7 @@ const entries = [
 check(m.nextLine(entries), "Next: pkexec /usr/bin/true (bash (pid 9)) · +1 more", "next with more")
 check(m.nextLine(entries.slice(0, 2)), "Next: pkexec /usr/bin/true (bash (pid 9))", "next alone")
 check(m.nextLine(entries.slice(0, 1)), "", "nothing queued")
+check(m.nextLine([{state: "waiting", label: "Authorize running '/usr/bin/true'", requester: ""}]), "Next: Authorize running '/usr/bin/true'", "empty requester: no ()")
 check(m.queueEntries(JSON.stringify({entries: entries, polkit_busy: false})).length, 3, "parse")
 check(m.queueEntries("Traceback (most recent call last)"), [], "garbage")
 check(m.queueEntries('{"entries": 5}'), [], "wrong shape")

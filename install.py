@@ -98,6 +98,9 @@ PLUGIN_GENERATED: dict[str, dict[str, str]] = {
     "ntw.ssh-askpass": {
         "InstallPaths.js": "// Written by install.py: the installed launchers.\nvar authTurn = \"{bin}/auth-turn\"\n",
     },
+    "ntw.polkit": {
+        "InstallPaths.js": "// Written by install.py: the installed launchers.\nvar authTurn = \"{bin}/auth-turn\"\n",
+    },
 }
 # Files under HOME rendered from a release template, "@BIN@" replaced by ~/.local/bin.
 HOME_TEMPLATES: dict[str, str] = {

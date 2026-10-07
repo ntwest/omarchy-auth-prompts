@@ -331,7 +331,8 @@ function previewState(p) {
     deviceCount: isFinite(n) && n >= 0 && n < 10 ? n : 1,
     otherHolder: mode === "waiting" ? previewText(p.otherHolder, 60) : "",
     inUseBy: mode === "password" ? previewText(p.inUseBy, 60) : "",
-    orphanLabel: mode === "waiting" ? previewText(p.orphanLabel, 120) : ""
+    orphanLabel: mode === "waiting" ? previewText(p.orphanLabel, 120) : "",
+    queue: Array.isArray(p.queue) ? previewText(nextLine(p.queue), 200) : ""
   }
 }
 
@@ -348,11 +349,90 @@ function cardMessages(o) {
   var out = []
   if (o.showStatus && String(o.status || "").length > 0) out.push({text: String(o.status), level: "muted"})
   if (o.showNote && String(o.note || "").length > 0) out.push({text: String(o.note), level: "muted"})
+  if (String(o.queue || "").length > 0) out.push({text: String(o.queue), level: "muted"})
   return out
+}
+
+// ---- C2: the companion (auth-turn polkit-session), one per request cookie ---------------------
+// The card stays without a window (no layer, scrim, focus or keyboard grab) while the companion
+// says "waiting". Any PAM conversation event shows it at once, whatever the companion says: PAM
+// speaks only after the root waiter has let pam_u2f run (or skipped it), so the key can never ask
+// for a touch behind a hidden card.
+var INPUT_GUARD_MS = 400          // every time a request's card appears: keys ignored, then field cleared
+var COMPANION_STATES = ["waiting", "turn", "cancelled", "done"]
+
+// The first stdin line: the cookie and the label (never argv, which every user can read).
+function companionStartLine(cookie, message, actionId) {
+  return JSON.stringify({cookie: String(cookie || ""), label: authorizationLabel(message),
+                         actionId: String(actionId || "")}) + "\n"
+}
+
+// One stdout line -> {state, place, blockedBy, waitedMs, reason}, or null for anything else.
+function companionMessage(line) {
+  var m
+  try { m = JSON.parse(String(line || "")) } catch (e) { return null }
+  if (!m || COMPANION_STATES.indexOf(m.state) === -1) return null
+  return {state: m.state, place: Number(m.place) || 0, blockedBy: String(m.blockedBy || ""),
+          waitedMs: Number(m.waitedMs) || 0, reason: String(m.reason || "")}
+}
+
+// Whether the card (its window) is up. companion: "" (started, nothing said yet), "none" (no
+// companion: not installed, failed), or the last state it said. Shown unless the companion says
+// "waiting" (it says so only with its helper claimed and the root waiter running) or is cancelling.
+function cardVisible(o) {
+  if (o.previewing) return true
+  if (o.closing) return !!o.shownBeforeClose
+  if (!o.active) return false
+  if (o.pamSeen) return true
+  return o.companion !== "waiting" && o.companion !== "cancelled"
+}
+
+// PAM has spoken on this flow: a prompt, an info or error message, a failure. The card wires every
+// flow change signal to this check (and runs it when a flow begins, since Quickshell starts PAM
+// before QML hears of the request).
+function pamSpoke(flow) {
+  if (!flow) return false
+  return !!flow.isResponseRequired || String(flow.inputPrompt || "") !== "" ||
+         String(flow.supplementaryMessage || "") !== "" || !!flow.failed
+}
+
+// Keys to ignore each time a request's card appears (its first show, the brief show before it
+// hides, a show after a hidden wait): a card that takes the keyboard while the user types
+// elsewhere must not take an Escape (it would cancel the request) or a password's first letters.
+function inputGuardMs() {
+  return INPUT_GUARD_MS
+}
+
+// Who waits behind this request: "Next: <label> (<requester>) · +N more" (twin of
+// AskpassModel.nextLine), from `auth-turn list --json`.
+function queueEntries(text) {
+  try {
+    var data = JSON.parse(String(text || ""))
+    return data && Array.isArray(data.entries) ? data.entries : []
+  } catch (e) {
+    return []
+  }
+}
+
+function nextLine(entries) {
+  var waiting = (entries || []).filter(function(e) { return e && e.state === "waiting" })
+  if (waiting.length === 0) return ""
+  var first = waiting[0]
+  var text = "Next: " + String(first.label || "") + (first.requester ? " (" + String(first.requester) + ")" : "")
+  if (waiting.length > 1) text += " · +" + (waiting.length - 1) + " more"
+  return text
 }
 
 if (typeof module !== "undefined") {
   module.exports = {
+    pamSpoke: pamSpoke,
+    INPUT_GUARD_MS: INPUT_GUARD_MS,
+    companionStartLine: companionStartLine,
+    companionMessage: companionMessage,
+    cardVisible: cardVisible,
+    inputGuardMs: inputGuardMs,
+    queueEntries: queueEntries,
+    nextLine: nextLine,
     promptLooksFingerprint: promptLooksFingerprint,
     fingerprintConfiguredFromPamConfig: fingerprintConfiguredFromPamConfig,
     securityKeyConfiguredFromPamConfig: securityKeyConfiguredFromPamConfig,

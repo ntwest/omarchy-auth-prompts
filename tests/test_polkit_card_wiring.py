@@ -1,0 +1,69 @@
+"""The polkit card's QML wiring that the safety rules rest on (plan review F-4): QML runs only in
+the live shell, so these read PolkitAgent.qml and pin what each handler must call."""
+
+from __future__ import annotations
+
+import re
+from pathlib import Path
+
+import pytest
+
+QML = (Path(__file__).resolve().parent.parent / "polkit-dialog/PolkitAgent.qml").read_text()
+
+
+def body(name: str) -> str:
+    """The text of a QML/JS function or handler, up to the next one."""
+    m = re.search(rf"function {name}\(|{name}:\s*\{{", QML)
+    assert m is not None, name
+    rest = QML[m.end():]
+    nxt = re.search(r"\n\s*(function \w+\(|on\w+:\s*[\{\w])", rest)
+    return rest[: nxt.start()] if nxt else rest
+
+
+@pytest.mark.parametrize("handler", ["onIsResponseRequiredChanged", "onInputPromptChanged",
+                                     "onResponseVisibleChanged", "onSupplementaryMessageChanged",
+                                     "onSupplementaryIsErrorChanged", "onFailedChanged", "onAuthenticationFailed"])
+def test_every_pam_conversation_signal_shows_the_card(handler: str) -> None:
+    assert "root.pamEvent()" in body(handler)
+
+
+def test_a_flow_that_already_spoke_shows_the_card_when_it_begins() -> None:
+    begin = body("beginFlow")
+    assert "PolkitModel.pamSpoke(polkitAgent.flow)" in begin
+    assert begin.index("startCompanion(") < begin.index("PolkitModel.pamSpoke(")
+
+
+def test_one_companion_per_cookie_and_flows_active_at_load() -> None:
+    start = body("startCompanion")
+    assert "if (companions[cookie]) return companions[cookie]" in start
+    assert "Component.onCompleted: if (polkitAgent.isActive && polkitAgent.flow) beginFlow()" in QML
+
+
+def test_the_cookie_travels_on_stdin_and_the_start_line_goes_first() -> None:
+    assert 'command: [InstallPaths.authTurn, "polkit-session"]' in QML
+    write_start = body("writeStart")
+    assert write_start.index("proc.write(startLine)") < write_start.index("pending[i]")
+    assert "if (startWritten) proc.write(word" in body("send")
+
+
+def test_hidden_means_no_window_and_the_lock_check_runs_while_active() -> None:
+    assert "visible: root.dialogVisible" in QML
+    assert "running: polkitAgent.isActive && !root.closing && !root.previewing" in QML
+    assert "if (previewing || closing || !polkitAgent.isActive) return" in body("blockWhileLocked")
+
+
+def test_the_input_guard_blocks_keys_and_submit() -> None:
+    assert "if (previewing || inputGuard) return" in body("submitResponse")
+    assert QML.count("if (root.inputGuard) {") == 2
+    assert "readOnly: root.submitted || root.errorFlash || root.inputGuard" in QML
+
+
+def test_a_wrong_password_tells_the_companion() -> None:
+    assert 'c.send("restart")' in body("onAuthenticationFailed")
+
+
+def test_every_appearance_of_a_requests_card_is_guarded() -> None:
+    """Rereview N3: the first show (and the brief show before a hide) takes the keyboard too."""
+    assert "armInputGuard()" in body("beginFlow")
+    assert "armInputGuard()" in body("onDialogVisibleChanged")
+    assert "Keys.priority: Keys.BeforeItem" in QML

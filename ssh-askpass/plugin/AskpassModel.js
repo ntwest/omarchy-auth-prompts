@@ -24,7 +24,7 @@ function nextLine(entries) {
   var waiting = (entries || []).filter(function(e) { return e && e.state === "waiting" })
   if (waiting.length === 0) return ""
   var first = waiting[0]
-  var text = "Next: " + String(first.label || "") + " (" + String(first.requester || "") + ")"
+  var text = "Next: " + String(first.label || "") + (first.requester ? " (" + String(first.requester) + ")" : "")
   if (waiting.length > 1) text += " · +" + (waiting.length - 1) + " more"
   return text
 }
