@@ -1,0 +1,875 @@
+#!/usr/bin/python3 -I
+"""Install omarchy-auth-prompts for this user, as a release: nothing installed points into the repo.
+
+  install.py install [--allow-dirty] [--session-env] [--ssh-config] [--compare-yk-has-cred]
+                     [--no-restart]
+  install.py uninstall [--ssh-config] [--no-restart]
+  install.py rollback [--no-restart]
+  install.py status
+
+A release is a copy of the runtime files in ~/.local/share/omarchy-auth-prompts/releases/<version>/
+(`git describe --dirty --always`), byte-compiled and verified in a staging directory before it is
+renamed into place. ~/.local/share/omarchy-auth-prompts/current names the active one. Launchers in
+~/.local/bin are small generated scripts that run the current release's program; the shell plugins
+are real copies. manifest.json records every file written (with its hash) and every file replaced
+(with its backup), so `uninstall` removes only what is still as installed and puts back what was
+there before; `rollback` re-activates the previous release.
+
+Opt-in steps: --session-env (SSH_ASKPASS for the session), --ssh-config (the Include line at the
+top of ~/.ssh/config, only after a dry run of the gate against the user's own config passes;
+`uninstall --ssh-config` takes it out again and changes nothing else), --compare-yk-has-cred
+(old and new yk-has-cred side by side, with the user present, before the release is activated).
+The shell is restarted only when no authentication prompt is live.
+
+The release holds a copy of this file and ~/.local/bin/omarchy-auth-prompts runs it, so status,
+uninstall and rollback work without the checkout; `install` runs only from a checkout.
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import datetime
+import hashlib
+import json
+import os
+import pwd
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import TYPE_CHECKING, NotRequired, TypedDict, cast
+
+REPO = Path(__file__).resolve().parent
+sys.path[:0] = [str(REPO / "lib"), str(REPO / "polkit-dialog")]
+
+import askpass  # noqa: E402
+import busy  # noqa: E402
+import procs  # noqa: E402
+import settings  # noqa: E402
+from turns import TurnList  # noqa: E402
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+NAME = "omarchy-auth-prompts"
+PYTHON = "/usr/bin/python3"
+
+# Release contents, as globs relative to the repo. Later tasks add their files here.
+RELEASE_FILES: list[str] = [
+    "install.py",
+    "lib/*.py",
+    "polkit-dialog/fido_locks.py",
+    "polkit-dialog/security-key-status.py",
+    "polkit-dialog/pam-u2f-trace.py",
+    "polkit-dialog/PolkitAgent.qml",
+    "polkit-dialog/PolkitModel.js",
+    "polkit-dialog/manifest.json",
+    "bin/pkexec-queued",
+    "bin/yk-has-cred",
+    "bin/auth-turn",
+    "bin/omarchy-ssh-askpass",
+    "ssh/omarchy-auth-prompts.conf.in",
+    "ssh-askpass/yk-ssh",
+    "ssh-askpass/plugin/shell.qml",
+    "ssh-askpass/plugin/manifest.json",
+    "ssh-askpass/plugin/AskpassModel.js",
+]
+# ~/.local/bin/<name> -> the release program it runs.
+LAUNCHERS: dict[str, str] = {
+    "pkexec-queued": "bin/pkexec-queued",
+    "yk-has-cred": "bin/yk-has-cred",
+    "auth-turn": "bin/auth-turn",
+    "omarchy-ssh-askpass": "bin/omarchy-ssh-askpass",
+    "yk-ssh": "ssh-askpass/yk-ssh",
+    "omarchy-auth-prompts": "install.py",
+}
+# ~/.config/omarchy/plugins/<id> -> (release directory, files copied from it).
+PLUGINS: dict[str, tuple[str, list[str]]] = {
+    "ntw.polkit": ("polkit-dialog", ["PolkitAgent.qml", "PolkitModel.js", "fido_locks.py",
+                                     "security-key-status.py", "pam-u2f-trace.py", "manifest.json"]),
+    "ntw.ssh-askpass": ("ssh-askpass/plugin", ["shell.qml", "manifest.json", "AskpassModel.js"]),
+}
+# Plugin files generated at install, "{bin}" replaced by ~/.local/bin: plugin id -> name -> text.
+PLUGIN_GENERATED: dict[str, dict[str, str]] = {
+    "ntw.ssh-askpass": {
+        "InstallPaths.js": "// Written by install.py: the installed launchers.\nvar authTurn = \"{bin}/auth-turn\"\n",
+    },
+}
+# Files under HOME rendered from a release template, "@BIN@" replaced by ~/.local/bin.
+HOME_TEMPLATES: dict[str, str] = {
+    ".ssh/omarchy-auth-prompts.conf": "ssh/omarchy-auth-prompts.conf.in",
+}
+# Extra checks run against the staged release (first word: a release-relative program).
+VERIFY: list[list[str]] = [
+    ["bin/auth-turn", "self-test"],
+]
+
+ENV_FILE = ".config/uwsm/env.d/50-omarchy-auth-prompts"
+_VERSION_OK = re.compile(r"^[A-Za-z0-9._+-]{1,64}$")
+
+
+class InstallError(Exception):
+    pass
+
+
+class SshConfigRecord(TypedDict):
+    path: str     # the file written (a symlinked ~/.ssh/config is followed)
+    line: str
+    hash: str     # the file right after the Include was added
+    backup: str   # "" when there was no file
+    mode: int
+
+
+class Manifest(TypedDict):
+    v: int
+    current: str
+    releases: list[str]
+    files: dict[str, str]
+    dirs: list[str]
+    backups: dict[str, str]
+    created_dirs: list[str]
+    session_env: bool
+    ssh_config: NotRequired[SshConfigRecord]
+
+
+@dataclass
+class Layout:
+    home: Path
+    share: Path = field(init=False)
+    releases: Path = field(init=False)
+    bin: Path = field(init=False)
+    plugins: Path = field(init=False)
+
+    def __post_init__(self) -> None:
+        self.share = self.home / ".local/share" / NAME
+        self.releases = self.share / "releases"
+        self.bin = self.home / ".local/bin"
+        self.plugins = self.home / ".config/omarchy/plugins"
+
+    @property
+    def current(self) -> Path:
+        return self.share / "current"
+
+    @property
+    def manifest(self) -> Path:
+        return self.share / "manifest.json"
+
+
+def sha256(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def write_atomic(path: Path, data: bytes, mode: int = 0o644) -> None:
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.tmp-{os.getpid()}")
+    tmp.write_bytes(data)
+    tmp.chmod(mode)
+    tmp.replace(path)
+
+
+def exists(path: Path) -> bool:
+    return path.exists() or path.is_symlink()
+
+
+def guard_home(home: Path) -> None:
+    """Tests run with OMARCHY_AUTH_PROMPTS_TEST=1: never let one touch the real home."""
+    if os.environ.get("OMARCHY_AUTH_PROMPTS_TEST") == "1":
+        real = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve()
+        if home.resolve() == real:
+            raise InstallError(f"test mode: refusing to install into the real home {real}")
+
+
+def check_safe_paths(lay: Layout) -> None:
+    """The rendered ssh `Match ... exec` line quotes these paths: refuse any that would break it."""
+    for path in (lay.bin, lay.home / ".ssh/omarchy-auth-prompts.conf"):
+        for ch in str(path):
+            if ch in "%'\"\\*?[" or ch.isspace() or ord(ch) < 32 or 127 <= ord(ch) <= 159:
+                raise InstallError(f"unsafe character {ch!r} in {path}: it would break the ssh Match "
+                                   "line (and so every ssh)")
+
+
+def source_version(source: Path) -> tuple[str, bool]:
+    done = subprocess.run(["git", "-C", str(source), "describe", "--dirty", "--always"],
+                          capture_output=True, text=True, check=False)
+    if done.returncode != 0:
+        raise InstallError(f"not a git checkout: {source}")
+    version = done.stdout.strip()
+    return version, version.endswith("-dirty")
+
+
+def load_manifest(lay: Layout) -> Manifest | None:
+    try:
+        data = json.loads(lay.manifest.read_text())
+    except (OSError, ValueError):
+        return None
+    return cast("Manifest", data) if isinstance(data, dict) else None
+
+
+def save_manifest(lay: Layout, m: Manifest) -> None:
+    write_atomic(lay.manifest, (json.dumps(m, indent=1, sort_keys=True) + "\n").encode(), 0o600)
+
+
+def new_manifest() -> Manifest:
+    return {"v": 1, "current": "", "releases": [], "files": {}, "dirs": [], "backups": {},
+            "created_dirs": [], "session_env": False}
+
+
+@dataclass
+class ReleaseSpec:
+    """What a release installs, stored in it (INSTALL.json), so a rollback re-installs exactly that."""
+
+    launchers: dict[str, str]
+    plugins: dict[str, tuple[str, list[str]]]
+    plugin_generated: dict[str, dict[str, str]]
+    home_templates: dict[str, str]
+
+    @classmethod
+    def current(cls) -> ReleaseSpec:
+        return cls(dict(LAUNCHERS), dict(PLUGINS), dict(PLUGIN_GENERATED), dict(HOME_TEMPLATES))
+
+    def dump(self) -> str:
+        return json.dumps({"launchers": self.launchers, "plugins": self.plugins,
+                           "plugin_generated": self.plugin_generated,
+                           "home_templates": self.home_templates}, indent=1) + "\n"
+
+    @classmethod
+    def load(cls, release: Path) -> ReleaseSpec:
+        try:
+            data = cast("dict[str, dict[str, object]]", json.loads((release / "INSTALL.json").read_text()))
+        except (OSError, ValueError) as e:
+            raise InstallError(f"{release}: unreadable INSTALL.json") from e
+        plugins = cast("dict[str, list[object]]", data["plugins"])
+        return cls(launchers=cast("dict[str, str]", data["launchers"]),
+                   plugins={k: (cast("str", v[0]), cast("list[str]", v[1])) for k, v in plugins.items()},
+                   plugin_generated=cast("dict[str, dict[str, str]]", data["plugin_generated"]),
+                   home_templates=cast("dict[str, str]", data["home_templates"]))
+
+
+def is_python(program: Path) -> bool:
+    with program.open("rb") as fh:
+        return b"python3" in fh.readline()
+
+
+def build_release(lay: Layout, version: str, source: Path) -> Path:
+    """Copy, byte-compile and verify the release in a staging dir, then rename it into place."""
+    lay.releases.mkdir(parents=True, exist_ok=True)
+    stage = lay.releases / f".stage-{version}-{os.getpid()}"
+    if exists(stage):
+        shutil.rmtree(stage)
+    try:
+        for pattern in RELEASE_FILES:
+            matches = sorted(source.glob(pattern))
+            if not matches:
+                raise InstallError(f"missing from the source: {pattern}")
+            for src in matches:
+                dst = stage / src.relative_to(source)
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src, dst)
+        (stage / "VERSION").write_text(version + "\n")
+        (stage / "INSTALL.json").write_text(ReleaseSpec.current().dump())
+        done = subprocess.run([PYTHON, "-I", "-m", "compileall", "-q", str(stage)],
+                              capture_output=True, text=True, check=False)
+        if done.returncode != 0:
+            raise InstallError(f"byte-compile failed: {done.stdout}{done.stderr}")
+        verify(stage, version)
+    except BaseException:
+        shutil.rmtree(stage, ignore_errors=True)
+        raise
+    final = lay.releases / version
+    old = lay.releases / f".old-{version}-{os.getpid()}"
+    if exists(final):
+        final.rename(old)
+    stage.rename(final)
+    shutil.rmtree(old, ignore_errors=True)
+    return final
+
+
+def verify(stage: Path, version: str) -> None:
+    for name, rel in LAUNCHERS.items():
+        program = stage / rel
+        if is_python(program):
+            cmd = [str(program), "--version"]
+            done = subprocess.run(cmd, capture_output=True, text=True, timeout=30, check=False,
+                                  stdin=subprocess.DEVNULL)
+            if done.returncode != 0 or done.stdout.strip() != version:
+                raise InstallError(f"{name} --version failed: {done.stdout}{done.stderr}")
+        else:
+            done = subprocess.run(["bash", "-n", str(program)], capture_output=True, text=True,
+                                  check=False)
+            if done.returncode != 0:
+                raise InstallError(f"{name}: syntax check failed: {done.stderr}")
+    for check in VERIFY:
+        done = subprocess.run([str(stage / check[0]), *check[1:]], capture_output=True, text=True,
+                              timeout=60, check=False, stdin=subprocess.DEVNULL)
+        if done.returncode != 0:
+            raise InstallError(f"{' '.join(check)} failed: {done.stdout}{done.stderr}")
+
+
+def launcher_text(lay: Layout, program: str) -> str:
+    for p in (lay.current, lay.releases):
+        if "'" in str(p):
+            raise InstallError(f"path contains a single quote: {p}")
+    return ("#!/bin/sh\n"
+            f"# {NAME} launcher, written by install.py: runs the current release's {program}.\n"
+            f"IFS= read -r v < '{lay.current}' || exit 127\n"
+            f"exec '{lay.releases}/'\"$v\"'/{program}' \"$@\"\n")
+
+
+def _is_our_launcher(path: Path) -> bool:
+    try:
+        return path.is_file() and not path.is_symlink() and f"# {NAME} launcher, written by install.py" in path.read_text()[:300]
+    except (OSError, ValueError):
+        return False
+
+
+class Installer:
+    def __init__(self, lay: Layout, m: Manifest, out: Callable[[str], None]) -> None:
+        self.lay: Layout = lay
+        self.m: Manifest = m
+        self.out: Callable[[str], None] = out
+        self.stamp: str = datetime.datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+
+    def note_new_dirs(self, targets: list[Path]) -> None:
+        """Remember the directories these writes will create, so uninstall can remove them."""
+        for target in targets:
+            for d in [target, *target.parents]:
+                if d == self.lay.home or not d.is_relative_to(self.lay.home):
+                    break
+                if not exists(d) and str(d) not in self.m["created_dirs"]:
+                    self.m["created_dirs"].append(str(d))
+
+    @property
+    def backup_dir(self) -> Path:
+        return self.lay.share / "backups" / self.stamp
+
+    def _backup_path(self, target: Path, kind: str) -> Path:
+        return self.backup_dir / kind / target.relative_to(self.lay.home)
+
+    def take(self, target: Path) -> None:
+        """Before writing `target`: back up what is there unless it is ours and unchanged."""
+        key = str(target)
+        if not exists(target):
+            return
+        if key not in self.m["files"] and _is_our_launcher(target):
+            return      # written by an earlier run that stopped before its manifest was saved
+        if key in self.m["files"]:
+            if target.is_file() and not target.is_symlink() and sha256(target) == self.m["files"][key]:
+                return
+            saved = self._backup_path(target, "drift")
+            saved.parent.mkdir(parents=True, exist_ok=True)
+            target.rename(saved)
+            self.out(f"  {target} was changed by hand; kept it as {saved}")
+            return
+        saved = self._backup_path(target, "original")
+        saved.parent.mkdir(parents=True, exist_ok=True)
+        target.rename(saved)
+        self.m["backups"].setdefault(key, str(saved))
+        save_manifest(self.lay, self.m)         # journal: the backup is recorded before anything else is written
+        self.out(f"  backed up {target} -> {saved}")
+
+    def write_file(self, target: Path, data: bytes, mode: int) -> None:
+        self.take(target)
+        write_atomic(target, data, mode)
+        self.m["files"][str(target)] = hashlib.sha256(data).hexdigest()
+        save_manifest(self.lay, self.m)
+
+    def keep_unmanaged(self, target: Path) -> None:
+        """Copy what a plugin dir holds beyond what was installed (hand edits, added files) to the backups."""
+        for path in sorted(target.rglob("*")):
+            if path.is_dir() and not path.is_symlink():
+                continue
+            key = str(path)
+            if key in self.m["files"] and path.is_file() and not path.is_symlink() \
+                    and sha256(path) == self.m["files"][key]:
+                continue
+            if "__pycache__" in path.parts:
+                continue
+            saved = self._backup_path(path, "drift")
+            saved.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(path, saved, follow_symlinks=False)
+            what = "changed by hand" if key in self.m["files"] else "not part of the plugin"
+            self.out(f"  {path} was {what}; kept a copy as {saved}")
+
+    def retire(self, spec: ReleaseSpec) -> None:
+        """Remove what an earlier release installed and this one does not, and put back what it replaced.
+
+        Rolling back to a release older than the `omarchy-auth-prompts` launcher removes that launcher
+        (its INSTALL.json does not list it): use the checkout afterwards."""
+        lay = self.lay
+        wanted = {str(lay.bin / n) for n in spec.launchers}
+        wanted |= {str(lay.home / t) for t in spec.home_templates}
+        wanted.add(str(lay.home / ENV_FILE))
+        wanted_dirs = {str(lay.plugins / p) for p in spec.plugins}
+        for d in [d for d in self.m["dirs"] if d not in wanted_dirs]:
+            path = Path(d)
+            if path.is_dir() and not path.is_symlink():
+                self.keep_unmanaged(path)
+                shutil.rmtree(path)
+            for f in [f for f in self.m["files"] if Path(f).parent == path]:
+                del self.m["files"][f]
+            self.m["dirs"].remove(d)
+            self._restore(d)
+        for f in [f for f in self.m["files"] if f not in wanted and str(Path(f).parent) not in wanted_dirs]:
+            path = Path(f)
+            if exists(path):
+                if path.is_file() and not path.is_symlink() and sha256(path) == self.m["files"][f]:
+                    path.unlink()
+                else:
+                    self.out(f"  kept {f}: changed since it was installed")
+            del self.m["files"][f]
+            self._restore(f)
+        save_manifest(self.lay, self.m)
+
+    def _restore(self, key: str) -> None:
+        saved = self.m["backups"].get(key)
+        if saved is None:
+            return
+        target, src = Path(key), Path(saved)
+        if exists(src) and not exists(target):
+            target.parent.mkdir(parents=True, exist_ok=True)
+            src.rename(target)
+            self.out(f"  restored {key}")
+            del self.m["backups"][key]
+
+    def install_plugin(self, plugin: str, release: Path, spec: ReleaseSpec) -> None:
+        rel_dir, names = spec.plugins[plugin]
+        target = self.lay.plugins / plugin
+        key = str(target)
+        ours = key in self.m["dirs"] and target.is_dir() and not target.is_symlink()
+        if exists(target) and not ours:
+            saved = self._backup_path(target, "original")
+            saved.parent.mkdir(parents=True, exist_ok=True)
+            target.rename(saved)
+            self.m["backups"].setdefault(key, str(saved))
+            save_manifest(self.lay, self.m)
+            self.out(f"  backed up {target} -> {saved}")
+        tmp = self.lay.plugins / f".{plugin}.tmp-{os.getpid()}"
+        shutil.rmtree(tmp, ignore_errors=True)
+        tmp.mkdir(parents=True)
+        files: dict[str, bytes] = {n: (release / rel_dir / n).read_bytes() for n in names}
+        for n, text in spec.plugin_generated.get(plugin, {}).items():
+            files[n] = text.format(bin=self.lay.bin).encode()
+        for n, data in files.items():
+            (tmp / n).write_bytes(data)
+            (tmp / n).chmod(0o755 if n.endswith(".py") else 0o644)
+        if ours:
+            self.keep_unmanaged(target)
+            for f in list(self.m["files"]):
+                if Path(f).parent == target:
+                    del self.m["files"][f]
+            old = self.lay.plugins / f".{plugin}.old-{os.getpid()}"
+            target.rename(old)
+            tmp.rename(target)
+            shutil.rmtree(old, ignore_errors=True)
+        else:
+            tmp.rename(target)
+        for n, data in files.items():
+            self.m["files"][str(target / n)] = hashlib.sha256(data).hexdigest()
+        if key not in self.m["dirs"]:
+            self.m["dirs"].append(key)
+        save_manifest(self.lay, self.m)
+
+    def activate(self, version: str) -> None:
+        release = self.lay.releases / version
+        spec = ReleaseSpec.load(release)
+        if version not in self.m["releases"]:
+            self.m["releases"].append(version)
+        self.retire(spec)
+        for name, program in spec.launchers.items():
+            self.write_file(self.lay.bin / name, launcher_text(self.lay, program).encode(), 0o755)
+        for plugin in spec.plugins:
+            self.install_plugin(plugin, release, spec)
+        for target, template in spec.home_templates.items():
+            text = (release / template).read_text().replace("@BIN@", str(self.lay.bin))
+            self.write_file(self.lay.home / target, text.encode(), 0o600)
+        write_atomic(self.lay.current, (version + "\n").encode())
+        self.m["current"] = version
+        save_manifest(self.lay, self.m)
+
+    def session_env(self) -> None:
+        text = f"export SSH_ASKPASS={self.lay.bin}/omarchy-ssh-askpass\n"
+        self.write_file(self.lay.home / ENV_FILE, text.encode(), 0o644)
+        self.m["session_env"] = True
+        save_manifest(self.lay, self.m)
+        self.out(f"  wrote {self.lay.home / ENV_FILE} (takes effect at the next login)")
+
+
+INCLUDE_COMMENT = "# omarchy-auth-prompts (install.py): ssh logins take turns; Tag no-auth-turn above opts out"
+
+
+def include_line(lay: Layout) -> str:
+    return f"Include {lay.home}/.ssh/omarchy-auth-prompts.conf"
+
+
+def config_hosts(text: str, limit: int = 5) -> list[str]:
+    """Concrete host names from `Host` lines (no patterns, no negations), for the dry run."""
+    found: list[str] = []
+    for line in text.splitlines():
+        words = line.split()
+        if len(words) < 2 or words[0].lower() != "host":
+            continue
+        for w in words[1:]:
+            if not any(c in w for c in "*?!") and w not in found:
+                found.append(w)
+    return found[:limit]
+
+
+def _ssh(args: list[str]) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(["/usr/bin/ssh", *args], capture_output=True, text=True, timeout=20,
+                          check=False, stdin=subprocess.DEVNULL)
+
+
+def gate_dry_run(lay: Layout, out: Callable[[str], None]) -> bool:
+    """With the Include on top of the user's real config: ssh -G must work and resolve exactly the
+    same settings as without it (the block never matches), and ssh -O check must finish. Neither
+    touches a key: the gate and yk-has-cred return at once for -G and -O."""
+    gate_conf = lay.home / ".ssh/omarchy-auth-prompts.conf"
+    user_cfg = lay.home / ".ssh/config"
+    if not gate_conf.is_file():
+        out(f"  dry run: {gate_conf} is missing")
+        return False
+    with tempfile.TemporaryDirectory() as d:
+        trial = Path(d) / "config"
+        includes = [f"Include {gate_conf}"] + ([f"Include {user_cfg}"] if user_cfg.exists() else [])
+        trial.write_text("\n".join(includes) + "\n")
+        plain = str(user_cfg) if user_cfg.exists() else "/dev/null"
+        hosts = config_hosts(user_cfg.read_text(errors="replace")) if user_cfg.exists() else []
+        ok = True
+        for host in hosts or ["localhost"]:
+            try:
+                with_gate = _ssh(["-F", str(trial), "-G", host])
+                without = _ssh(["-F", plain, "-G", host])
+                check = _ssh(["-F", str(trial), "-O", "check", host])
+            except subprocess.TimeoutExpired:
+                out(f"  dry run: {host}: ssh did not finish")
+                ok = False
+                continue
+            if with_gate.returncode != 0:
+                out(f"  dry run: {host}: ssh -G failed with the Include: {with_gate.stderr.strip()}")
+                ok = False
+            elif with_gate.stdout != without.stdout:
+                out(f"  dry run: {host}: the Include changes the resolved settings")
+                ok = False
+            else:
+                conf: dict[str, str] = {}
+                for row in with_gate.stdout.splitlines():
+                    key, _, value = row.partition(" ")
+                    conf.setdefault(key, value)
+                master = "a master is running" if check.returncode == 0 else "no master"
+                out(f"  dry run: {host}: label {conf.get('user')}@{conf.get('hostname')}, settings "
+                    f"unchanged, ssh -O check: {master}")
+    return ok
+
+
+def add_include(inst: Installer) -> None:
+    lay, m = inst.lay, inst.m
+    link = lay.home / ".ssh/config"
+    target = link.resolve() if exists(link) else link
+    line = include_line(lay)
+    original = target.read_bytes() if target.exists() else b""
+    if line in original.decode(errors="replace").splitlines():
+        inst.out(f"  {target} already has the Include line")
+        return
+    mode = target.stat().st_mode & 0o777 if target.exists() else 0o600
+    backup = ""
+    if target.exists():
+        saved = inst.backup_dir / "ssh-config"
+        saved.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(target, saved)
+        backup = str(saved)
+    data = f"{INCLUDE_COMMENT}\n{line}\n\n".encode() + original
+    write_atomic(target, data, mode)
+    m["ssh_config"] = {"path": str(target), "line": line, "hash": hashlib.sha256(data).hexdigest(),
+                       "backup": backup, "mode": mode}
+    save_manifest(lay, m)
+    inst.out(f"  added the Include line at the top of {target}" + (f" (backup {backup})" if backup else ""))
+
+
+def remove_include(lay: Layout, m: Manifest, out: Callable[[str], None]) -> None:
+    """Take the Include out again: the original file if nothing else changed, else just our lines."""
+    rec = m.get("ssh_config")
+    if rec is None:
+        return
+    target = Path(rec["path"])
+    if target.is_file():
+        data = target.read_bytes()
+        if hashlib.sha256(data).hexdigest() == rec["hash"]:
+            if rec["backup"]:
+                write_atomic(target, Path(rec["backup"]).read_bytes(), rec["mode"])
+                Path(rec["backup"]).unlink()
+            else:
+                target.unlink()
+            out(f"  restored {target} as it was before the Include")
+        else:
+            ours = (rec["line"].encode(), INCLUDE_COMMENT.encode())
+            keep = [x for x in data.splitlines(keepends=True) if x.rstrip(b"\r\n") not in ours]
+            write_atomic(target, b"".join(keep), target.stat().st_mode & 0o777)
+            out(f"  removed the Include line from {target}; your other edits are kept")
+    del m["ssh_config"]
+    save_manifest(lay, m)
+
+
+def _yes(question: str) -> bool:
+    try:
+        return input(f"{question} [y/N] ").strip().lower() in ("y", "yes")
+    except EOFError:
+        return False
+
+
+def compare_yk_has_cred(lay: Layout, m: Manifest, release: Path, out: Callable[[str], None]) -> None:
+    """Run the old and the new yk-has-cred for every key file in ~/.ssh/yubikey-aaguids.
+
+    Each run reads the plugged-in keys with a locking fido2-token -I: the user must be present."""
+    current = lay.bin / "yk-has-cred"
+    old = Path(m["backups"].get(str(current), "")) if str(current) in m["files"] else current
+    new = release / "bin/yk-has-cred"
+    pending = shell_busy()
+    pending += [f"{e['kind']} turn {e['seq']} ({e['label']})" for e in TurnList().live()]
+    pending += [f"ssh-sk-helper (pid {p.pid})" for p in busy.sk_helpers(procs.scan(), os.getuid(), set())]
+    if pending:
+        raise InstallError(f"finish the open authentication prompt first: {', '.join(pending)}")
+    try:
+        lines = (lay.home / ".ssh/yubikey-aaguids").read_text().splitlines()
+    except OSError:
+        out("  no ~/.ssh/yubikey-aaguids: nothing to compare")
+        return
+    keyfiles = [w[1] for w in (x.split() for x in lines) if len(w) == 2 and not w[0].startswith("#")]
+    out("Reading the security keys now (old and new yk-has-cred)...")
+    out(f"  {'key file':<40} {'old':<10} new")
+    for keyfile in keyfiles:
+        path = str(lay.home / keyfile[2:]) if keyfile.startswith("~/") else keyfile
+        results: list[str] = []
+        for program in (old, new):
+            if not program.is_file():
+                results.append("missing")
+                continue
+            done = subprocess.run([str(program), path], capture_output=True, timeout=30, check=False,
+                                  stdin=subprocess.DEVNULL)
+            results.append("offered" if done.returncode == 0 else "skipped")
+        mark = "" if results[0] == results[1] else "   <- differs"
+        out(f"  {keyfile:<40} {results[0]:<10} {results[1]}{mark}")
+
+
+def _fifo_live(fifo: Path, grace: float) -> bool:
+    try:
+        fresh = time.time() - fifo.stat().st_mtime < grace
+    except OSError:
+        return False
+    return fresh or procs.holds_open(fifo)
+
+
+def shell_busy() -> list[str]:
+    """Live authentication prompts a shell restart would break (in test mode: only the test's)."""
+    found: list[str] = []
+    table = procs.scan()
+    for p in table.procs.values():
+        if p.state == "Z":
+            continue
+        asking = p.comm in ("pkexec", "polkit-agent-he") or any(
+            a.endswith("/omarchy-ssh-askpass") for a in procs.cmdline(p.pid)[:3])
+        if not asking:
+            continue
+        if settings.test_mode() and procs.environ_value(p.pid, settings.RUNTIME_VAR) != str(settings.runtime_dir()):
+            continue
+        found.append(f"{p.comm} (pid {p.pid})")
+    # A FIFO nobody has open is left over from a killed askpass, not a live prompt, unless it is
+    # fresh: the askpass opens it only after its summon returns (at most IPC_TIMEOUT seconds).
+    grace = askpass.IPC_TIMEOUT + 5
+    if any(_fifo_live(f, grace) for f in (settings.runtime_dir() / "ssh-askpass").glob("r.*")):
+        found.append("an SSH askpass card")
+    return found
+
+
+def restart_shell(out: Callable[[str], None]) -> None:
+    busy = shell_busy()
+    if busy:
+        out(f"Restart the shell later to load the plugins (live now: {', '.join(busy)}).")
+        return
+    tool = settings.tool("restart-shell")
+    if tool is None:
+        out("Shell restart skipped (test mode).")
+        return
+    subprocess.Popen([tool], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                     stderr=subprocess.DEVNULL, start_new_session=True)
+    out("Restarting the shell.")
+
+
+def install(version: str, *, home: Path | None = None, source: Path = REPO,
+            session_env: bool = False, ssh_config: bool = False, compare: bool = False,
+            ask: Callable[[str], bool] = _yes, restart: bool = False,
+            out: Callable[[str], None] = print) -> None:
+    lay = Layout(home or Path.home())
+    guard_home(lay.home)
+    check_safe_paths(lay)
+    if not _VERSION_OK.match(version):
+        raise InstallError(f"bad version {version!r}")
+    inst = Installer(lay, load_manifest(lay) or new_manifest(), out)
+    inst.note_new_dirs([lay.releases, lay.bin, lay.plugins,
+                        *(lay.home / t for t in HOME_TEMPLATES),
+                        *([(lay.home / ENV_FILE).parent] if session_env else [])])
+    out(f"Building release {version} in {lay.releases}")
+    release = build_release(lay, version, source)
+    if compare:
+        compare_yk_has_cred(lay, inst.m, release, out)
+        if not ask(f"Activate release {version}?"):
+            raise InstallError(f"release {version} built but not activated")
+    inst.activate(version)
+    out(f"Active release: {version}")
+    if session_env:
+        inst.session_env()
+    if restart:
+        restart_shell(out)
+    if ssh_config:
+        if not gate_dry_run(lay, out):
+            raise InstallError("--ssh-config refused: the dry run failed; ~/.ssh/config is unchanged")
+        add_include(inst)
+
+
+def rollback(*, home: Path | None = None, restart: bool = False,
+             out: Callable[[str], None] = print) -> None:
+    lay = Layout(home or Path.home())
+    guard_home(lay.home)
+    m = load_manifest(lay)
+    if m is None or m["current"] not in m["releases"]:
+        raise InstallError("nothing installed")
+    i = m["releases"].index(m["current"])
+    if i == 0:
+        raise InstallError(f"no release before {m['current']}")
+    previous = m["releases"][i - 1]
+    if not (lay.releases / previous).is_dir():
+        raise InstallError(f"release {previous} is gone")
+    Installer(lay, m, out).activate(previous)
+    out(f"Active release: {previous} (was {m['releases'][i]})")
+    if restart:
+        restart_shell(out)
+
+
+def _remove_empty_dirs(top: Path) -> None:
+    if not top.is_dir() or top.is_symlink():
+        return
+    for d in sorted((p for p in top.rglob("*") if p.is_dir() and not p.is_symlink()), reverse=True):
+        with contextlib.suppress(OSError):
+            d.rmdir()
+    with contextlib.suppress(OSError):
+        top.rmdir()
+
+
+def uninstall(*, home: Path | None = None, ssh_config_only: bool = False, restart: bool = False,
+              out: Callable[[str], None] = print) -> list[str]:
+    """Remove what is still as installed, restore every backup; returns the paths kept.
+
+    `ssh_config_only`: take out the Include line and nothing else."""
+    lay = Layout(home or Path.home())
+    guard_home(lay.home)
+    m = load_manifest(lay)
+    if m is None:
+        out("Nothing installed.")
+        return []
+    remove_include(lay, m, out)
+    if ssh_config_only:
+        return []
+    kept: list[str] = []
+    for f, digest in m["files"].items():
+        path = Path(f)
+        if not exists(path):
+            continue
+        if path.is_file() and not path.is_symlink() and sha256(path) == digest:
+            path.unlink()
+        else:
+            kept.append(f)
+            out(f"  kept {f}: changed since it was installed")
+    for d in m["dirs"]:
+        path = Path(d)
+        shutil.rmtree(path / "__pycache__", ignore_errors=True)
+        try:
+            path.rmdir()
+        except FileNotFoundError:
+            pass
+        except OSError:
+            kept.append(d)
+            out(f"  kept {d}: it has files that were not installed")
+    for target, saved in m["backups"].items():
+        t, s = Path(target), Path(saved)
+        if not exists(s):
+            out(f"  backup of {target} is missing ({saved})")
+        elif exists(t):
+            out(f"  {target} exists; its backup stays at {saved}")
+        else:
+            t.parent.mkdir(parents=True, exist_ok=True)
+            s.rename(t)
+            out(f"  restored {target}")
+    shutil.rmtree(lay.releases, ignore_errors=True)
+    lay.current.unlink(missing_ok=True)
+    lay.manifest.unlink(missing_ok=True)
+    _remove_empty_dirs(lay.share / "backups")
+    _remove_empty_dirs(lay.share)
+    for d in sorted(m.get("created_dirs", []), key=lambda s: s.count("/"), reverse=True):
+        with contextlib.suppress(OSError):
+            Path(d).rmdir()
+    out("Uninstalled." if not kept else f"Uninstalled; kept {len(kept)} changed path(s).")
+    if restart:
+        restart_shell(out)
+    return kept
+
+
+def status(*, home: Path | None = None) -> dict[str, object]:
+    lay = Layout(home or Path.home())
+    m = load_manifest(lay)
+    if m is None:
+        return {"installed": False}
+    drift = [f for f, digest in m["files"].items()
+             if not exists(Path(f)) or Path(f).is_symlink() or not Path(f).is_file()
+             or sha256(Path(f)) != digest]
+    rec = m.get("ssh_config")
+    return {"installed": True, "current": m["current"], "releases": m["releases"], "drift": drift,
+            "backups": m["backups"], "session_env": m["session_env"],
+            "ssh_config": rec["path"] if rec else None}
+
+
+def main(argv: list[str]) -> int:
+    if argv == ["--version"]:
+        print(settings.release_version())
+        return 0
+    p = argparse.ArgumentParser(prog="install.py", description=__doc__.splitlines()[0] if __doc__ else None)
+    sub = p.add_subparsers(dest="cmd", required=True)
+    i = sub.add_parser("install")
+    i.add_argument("--allow-dirty", action="store_true")
+    i.add_argument("--session-env", action="store_true")
+    i.add_argument("--ssh-config", action="store_true")
+    i.add_argument("--compare-yk-has-cred", action="store_true")
+    i.add_argument("--no-restart", action="store_true")
+    u = sub.add_parser("uninstall")
+    u.add_argument("--ssh-config", action="store_true", help="only take the Include line out")
+    u.add_argument("--no-restart", action="store_true")
+    r = sub.add_parser("rollback")
+    r.add_argument("--no-restart", action="store_true")
+    sub.add_parser("status")
+    args = p.parse_args(argv)
+    try:
+        if args.cmd == "install":
+            if (REPO / "VERSION").exists():
+                raise InstallError("install from a checkout: this copy is an installed release")
+            version, dirty = source_version(REPO)
+            if dirty and not args.allow_dirty:
+                raise InstallError(f"the working tree has uncommitted changes ({version}); "
+                                   "commit them or pass --allow-dirty")
+            install(version, session_env=args.session_env, ssh_config=args.ssh_config,
+                    compare=args.compare_yk_has_cred, restart=not args.no_restart)
+        elif args.cmd == "uninstall":
+            uninstall(ssh_config_only=args.ssh_config, restart=not args.no_restart and not args.ssh_config)
+        elif args.cmd == "rollback":
+            rollback(restart=not args.no_restart)
+        else:
+            print(json.dumps(status(), indent=1))
+    except InstallError as e:
+        print(f"install.py: {e}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

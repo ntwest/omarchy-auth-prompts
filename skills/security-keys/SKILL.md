@@ -62,16 +62,39 @@ open. It also does not matter: both keys are registered in the authfile, so eith
 agent does not queue: a second request that arrives while one is open replaces it, and when the
 first finishes the second is deleted and its `pkexec` hangs (the "lost request"; see
 `docs/superpowers/specs/2026-10-05-auth-prompt-queue-review.md`). `pkexec-queued` (`bin/` here,
-symlinked into `~/.local/bin`) takes a lock in `$XDG_RUNTIME_DIR/omarchy-auth-prompts/` for the
+installed as `~/.local/bin/pkexec-queued`) takes a turn in the shared turn list for the
 authentication only (pkexec's close-on-exec sweep releases it when the command starts). It prints
-a waiting line when another request is open, and exits 75 after 10 min without running anything.
+a waiting line when another request or an ssh login is open, and exits 75 after 10 min without
+running anything.
 It covers our own callers; D-Bus polkit clients (udisks, systemctl) can still overlap until
 Quickshell is fixed.
 
 A caller waiting for the lock has no dialog and has not reached polkit: cancel it by stopping the
 process (Ctrl-C, or kill the command); it exits and runs nothing, and the queue carries on. Or let
-its dialog come up and press Escape. Nothing on screen shows waiting callers yet (project C's
-queue line will).
+its dialog come up and press Escape. The ssh dialog shows a "Next: ..." line for waiting callers;
+the polkit dialog does not yet (C2).
+
+## ssh logins take turns (C1)
+
+`auth-turn list` shows the queue: one active entry (`ssh` or `pkexec`), the rest waiting. Every ssh
+that may use a security key registers a turn from the `Include` in `~/.ssh/config` before it touches
+the key, and waits (up to 2 min, then it is stopped with a notification) while another prompt is
+live. A login over an existing ControlMaster takes no turn.
+
+- Still run `ssh -O check old-tower` before any `ssh old-tower`, and never start a security-key
+  login (`yk-ssh -fN old-tower`) without telling the user a dialog is coming, or while a `pkexec`
+  may be waiting. `ssh -G` and `ssh -O check` never touch the key.
+- Check `auth-turn list` (and `pgrep -x pkexec`) before restarting the shell or running a libfido2
+  tool; an `ssh` entry means a login is using or about to use the key.
+- To test a fresh login, `ssh -O exit old-tower` first: `-o ControlPath=none` does not bypass
+  `yk-has-cred`.
+- The PIN card wants the YubiKey PIN, not the account password; a wrong one costs a PIN try (three
+  in a row need a replug).
+- Installed tools change only through `install.py` (`make install`, `make uninstall`). Never edit
+  `~/.local/bin/*` or the plugin copies in `~/.config/omarchy/plugins/` by hand: the next install
+  overwrites them and `install.py status` reports the drift.
+- Not yet (C2): the wrong-PIN notification, polkit waiting behind an ssh login's key use, the root
+  PAM waiter.
 
 ## Batch root work
 

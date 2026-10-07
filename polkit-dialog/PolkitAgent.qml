@@ -22,7 +22,7 @@ Item {
   // [polkit] label-style = "reverse" in shell.toml: the "Authorize running ..." label as a solid
   // accent box with dark or light bold text, whichever reads better on the accent (added
   // 2026-10-05, from ntw.ssh-askpass). Default "plain" is the stock look.
-  readonly property bool labelReversed: Color.pick("polkit.label-style", "plain") === "reverse"
+  readonly property bool labelReversed: (previewing && previewOpts.labelStyle ? previewOpts.labelStyle : Color.pick("polkit.label-style", "plain")) === "reverse"
   readonly property real accentLuminance: 0.2126 * linear(accent.r) + 0.7152 * linear(accent.g) + 0.0722 * linear(accent.b)
   readonly property color reversedLabelText: accentLuminance > 0.18 ? "#141414" : "#ffffff"
   readonly property int cornerRadius: Style.cornerRadius
@@ -60,7 +60,12 @@ Item {
   property bool pinSubmitted: false
   property int shakeOffset: 0
 
-  readonly property bool dialogVisible: polkitAgent.isActive || closing
+  // Preview: the card drawn from a described state (`omarchy-shell ntw.polkit preview '<json>'`),
+  // never while a real request is active; it takes no input and Escape only ends it.
+  property bool previewing: false
+  property var previewOpts: PolkitModel.previewOptions({})
+  property var previewSaved: ({})
+  readonly property bool dialogVisible: polkitAgent.isActive || closing || previewing
   // We show one method at a time. Fingerprint owns the dialog while PAM is
   // waiting on the reader (lid open, sensor enrolled); the moment PAM asks for
   // a password — including immediately when the lid is shut and the clamshell
@@ -140,14 +145,16 @@ Item {
   readonly property bool showPasswordNote: !waitingMode && passwordNote.length > 0
   // security-key-icon-blink = always | multiple | never (default multiple).
   readonly property bool blinkSecurityKeyIcon: showSecurityKeyGlyph && PolkitModel.securityKeyBlink(Color.shellValues["polkit.security-key-icon-blink"], securityKeyDeviceCount)
-  // Two lines for the cancelled-request instruction, one otherwise.
-  readonly property int hintHeight: showStatusText ? Style.space(26) * PolkitModel.lineCount(statusText) : (showPasswordNote ? Style.space(26) : 0)
   // pam_u2f asks for the key's PIN before the touch when PIN verification is on.
   readonly property bool pinRequested: responseRequired && PolkitModel.promptLooksSecurityKeyPin(currentPrompt)
-  readonly property int cardHeight: panel.height > 0 ? Math.min(fieldHeight + contentMargin * 2 + hintHeight, panel.height - Style.gapsOut * 2) : fieldHeight + contentMargin * 2 + hintHeight
-  // Password mode is a wide field; fingerprint mode collapses to a square that
-  // just frames the centered sensor icon.
-  readonly property int cardWidth: waitingMode ? (showStatusText ? Math.max(cardHeight - hintHeight, Math.ceil(hintMetrics.advanceWidth) + contentMargin * 2) : cardHeight) : Math.min(Style.space(312), Math.max(Style.space(260), panel.width - Style.gapsOut * 2))
+  // Two card sizes only: a square that frames the key or fingerprint icon, and a wide input card
+  // (room for a long passphrase; longer input scrolls). Everything else the card says goes in the
+  // message box under it.
+  readonly property int cardHeight: fieldHeight + contentMargin * 2
+  readonly property int inputCardWidth: Math.min(Style.space(460), panel.width - Style.gapsOut * 2)
+  readonly property int cardWidth: waitingMode ? cardHeight : inputCardWidth
+  readonly property var messages: PolkitModel.cardMessages({status: statusText, showStatus: showStatusText,
+                                                            note: passwordNote, showNote: showPasswordNote})
 
   function linear(c) {
     return c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4)
@@ -229,7 +236,66 @@ Item {
     }
   }
 
+  function preview(payloadJson) {
+    if (polkitAgent.isActive) return "busy"
+    var p = ({})
+    try { p = JSON.parse(payloadJson || "{}") || ({}) } catch (e) { return "bad json" }
+    var st = PolkitModel.previewState(p)
+    if (!previewing) {
+      previewSaved = {fingerprint: fingerprintConfigured, securityKey: securityKeyConfigured,
+                      cue: securityKeyCueConfigured, cancelledLabel: cancelledLabel}
+    }
+    closeTimer.stop()
+    closing = false
+    resetSnapshot()
+    previewOpts = PolkitModel.previewOptions(p)
+    fingerprintConfigured = st.fingerprint
+    laptopClosed = false
+    securityKeyConfigured = st.securityKey
+    securityKeyCueConfigured = true
+    currentMessage = st.message
+    currentPrompt = st.prompt
+    responseRequired = st.responseRequired
+    securityKeyCueSeen = st.cueSeen
+    securityKeyDeviceCount = st.deviceCount
+    securityKeyDevicesCounted = true
+    pendingRevealed = st.mode === "waiting"
+    securityKeyOtherHolder = st.otherHolder
+    securityKeyInUseBy = st.inUseBy
+    securityKeyOrphanSeen = st.orphanLabel !== ""
+    cancelledLabel = st.orphanLabel
+    errorFlash = st.failed
+    previewing = true
+    Qt.callLater(refocus)
+    return "ok"
+  }
+
+  function endPreview() {
+    if (!previewing) return "ok"
+    previewing = false
+    resetSnapshot()
+    fingerprintConfigured = previewSaved.fingerprint === true
+    securityKeyConfigured = previewSaved.securityKey === true
+    securityKeyCueConfigured = previewSaved.cue === true
+    cancelledLabel = String(previewSaved.cancelledLabel || "")
+    previewOpts = PolkitModel.previewOptions({})
+    return "ok"
+  }
+
+  IpcHandler {
+    target: "ntw.polkit"
+    function preview(payload: string): string { return root.preview(payload) }
+    function endPreview(): string { return root.endPreview() }
+  }
+
+  // The flow beginFlow last ran for: the header must name the request a touch approves, whatever
+  // order Quickshell signals a queued request in (handoffs/2026-10-06-polkit-dialog-flow-change-guard.md).
+  property var begunFlow: null
+
   function beginFlow() {
+    if (!PolkitModel.shouldBegin(begunFlow, polkitAgent.flow)) return
+    begunFlow = polkitAgent.flow
+    if (previewing) endPreview()  // a real request always wins
     closeTimer.stop()
     closing = false
     submitted = false
@@ -272,6 +338,7 @@ Item {
   }
 
   function submitResponse() {
+    if (previewing) return
     var flow = polkitAgent.flow
     if (!flow || !flow.isResponseRequired) return
     pinSubmitted = pinRequested
@@ -292,7 +359,7 @@ Item {
   }
 
   function blockWhileLocked() {
-    if (closing || !dialogVisible) return
+    if (previewing || closing || !dialogVisible) return
     var label = authorizationLabel(currentMessage)
     console.log("omarchy polkit: request cancelled while the session is locked: " + label)
     blockedWhileLocked = blockedWhileLocked.concat([label])
@@ -317,6 +384,10 @@ Item {
   }
 
   function cancelRequest(lockedCancel) {
+    if (previewing) {
+      endPreview()
+      return
+    }
     if (!lockedCancel) {
       cancelledLabel = authorizationLabel(currentMessage)
       cancelledLabelTimer.restart()
@@ -408,7 +479,7 @@ Item {
     interval: 500
     repeat: true
     triggeredOnStart: true
-    running: root.dialogVisible && !root.closing
+    running: root.dialogVisible && !root.closing && !root.previewing
     onTriggered: if (!sessionLockProc.running) sessionLockProc.running = true
   }
 
@@ -543,6 +614,7 @@ Item {
     command: ["/usr/bin/python3", decodeURIComponent(String(Qt.resolvedUrl("security-key-status.py")).replace(/^file:\/\//, "")), "--count"]
     stdout: StdioCollector { id: securityKeyDevicesOut; waitForEnd: true }
     onExited: (exitCode, exitStatus) => {
+      if (root.previewing) return
       var text = String(securityKeyDevicesOut.text || "").trim()
       if (exitCode !== 0 || !/^[0-9]+$/.test(text)) {
         // Counted=false keeps pendingRevealTimer on its longer interval and leaves the count
@@ -560,7 +632,7 @@ Item {
     command: ["/usr/bin/python3", decodeURIComponent(String(Qt.resolvedUrl("security-key-status.py")).replace(/^file:\/\//, ""))]
     stdout: StdioCollector { id: securityKeyStatusOut; waitForEnd: true }
     onExited: {
-      if (!root.dialogVisible || root.securityKeyCueSeen) return
+      if (root.previewing || !root.dialogVisible || root.securityKeyCueSeen) return
       var status = PolkitModel.securityKeyStatusFromJson(securityKeyStatusOut.text)
       root.securityKeyInUseBy = PolkitModel.securityKeyInUseBy(status)
       root.securityKeyRiskyOpener = PolkitModel.securityKeyRiskyOpener(status)
@@ -576,15 +648,8 @@ Item {
     interval: 1000
     repeat: true
     triggeredOnStart: true
-    running: root.securityKeyPending && root.securityKeyDevicesCounted && root.securityKeyDeviceCount > 0
+    running: root.securityKeyPending && root.securityKeyDevicesCounted && root.securityKeyDeviceCount > 0 && !root.previewing
     onTriggered: root.refreshSecurityKeyStatus()
-  }
-
-  TextMetrics {
-    id: hintMetrics
-    font.family: root.fontFamily
-    font.pixelSize: Style.font.body
-    text: PolkitModel.longestLine(root.statusText)
   }
 
   PolkitAgent {
@@ -592,9 +657,13 @@ Item {
     path: "/org/omarchy/PolkitAgent"
 
     onAuthenticationRequestStarted: root.beginFlow()
+    onFlowChanged: root.beginFlow()
     onIsActiveChanged: {
       if (isActive) root.syncFromFlow()
-      else if (!root.closing) root.resetSnapshot()
+      else {
+        root.begunFlow = null
+        if (!root.closing) root.resetSnapshot()
+      }
     }
     onIsRegisteredChanged: {
       if (isRegistered) console.log("omarchy polkit agent registered")
@@ -646,6 +715,18 @@ Item {
     Rectangle {
       anchors.fill: parent
       color: root.scrim
+    }
+
+    // Preview backdrop: an empty theme-coloured window with the theme's window border, so a
+    // screenshot shows the card alone.
+    Rectangle {
+      visible: root.previewing && root.previewOpts.backdrop
+      width: PolkitModel.PREVIEW_BACKDROP.width
+      height: PolkitModel.PREVIEW_BACKDROP.height
+      anchors.centerIn: parent
+      color: root.background
+      border.color: root.previewOpts.border || root.accent
+      border.width: root.previewOpts.borderWidth
     }
 
     MouseArea {
@@ -705,41 +786,9 @@ Item {
           NumberAnimation { target: waitingGlyph; property: "opacity"; to: 0.25; duration: 450; easing.type: Easing.InOutSine }
           NumberAnimation { target: waitingGlyph; property: "opacity"; to: 1; duration: 450; easing.type: Easing.InOutSine }
         }
-        anchors.verticalCenterOffset: root.showStatusText ? -root.hintHeight / 2 : 0
         fontFamily: root.fontFamily
         fontSize: Math.round(root.fieldHeight * 0.7)
         color: root.errorFlash ? Color.polkit.textError : (root.securityKeyWaitingGlyph ? Util.alpha(root.accent, 0.4) : root.accent)
-      }
-
-      Text {
-        visible: root.showStatusText
-        textFormat: Text.PlainText
-        anchors.horizontalCenter: parent.horizontalCenter
-        anchors.bottom: parent.bottom
-        anchors.bottomMargin: root.contentMargin
-        text: root.statusText
-        horizontalAlignment: Text.AlignHCenter
-        color: root.foreground
-        opacity: 0.66
-        font.family: root.fontFamily
-        font.pixelSize: Style.font.body
-      }
-
-      Text {
-        visible: root.showPasswordNote
-        textFormat: Text.PlainText
-        anchors.left: parent.left
-        anchors.leftMargin: card.contentLeftInset + Style.space(40)
-        anchors.right: parent.right
-        anchors.rightMargin: card.contentRightInset
-        anchors.bottom: parent.bottom
-        anchors.bottomMargin: root.contentMargin
-        text: root.passwordNote
-        color: root.foreground
-        opacity: 0.66
-        elide: Text.ElideRight
-        font.family: root.fontFamily
-        font.pixelSize: Style.font.body
       }
 
       Row {
@@ -748,7 +797,7 @@ Item {
         anchors.fill: parent
         anchors.topMargin: card.contentTopInset
         anchors.rightMargin: card.contentRightInset
-        anchors.bottomMargin: card.contentBottomInset + (root.showPasswordNote ? root.hintHeight : 0)
+        anchors.bottomMargin: card.contentBottomInset
         anchors.leftMargin: card.contentLeftInset
         spacing: Style.space(14)
 
@@ -826,6 +875,43 @@ Item {
       }
     }
 
+    // Messages under the card, on their own background: status, notes, the cancelled-request text.
+    Rectangle {
+      visible: root.messages.length > 0
+      opacity: card.opacity
+      width: root.inputCardWidth
+      height: messageColumn.implicitHeight + Style.space(10) * 2
+      anchors.horizontalCenter: card.horizontalCenter
+      anchors.top: card.bottom
+      anchors.topMargin: Style.space(8)
+      radius: root.cornerRadius
+      color: root.background
+
+      Column {
+        id: messageColumn
+        anchors.fill: parent
+        anchors.margins: Style.space(10)
+        spacing: Style.space(4)
+
+        Repeater {
+          model: root.messages
+          delegate: Text {
+            required property var modelData
+            width: messageColumn.width
+            textFormat: Text.PlainText
+            text: modelData.text
+            horizontalAlignment: Text.AlignHCenter
+            wrapMode: Text.WrapAtWordBoundaryOrAnywhere
+            color: modelData.level === "error" || modelData.level === "warn" ? Color.polkit.textError : root.foreground
+            opacity: modelData.level === "muted" ? 0.66 : 1
+            font.bold: modelData.level === "error"
+            font.family: root.fontFamily
+            font.pixelSize: Style.font.body
+          }
+        }
+      }
+    }
+
     Rectangle {
       width: Math.min(justificationText.implicitWidth + Style.space(24), panel.width - Style.gapsOut * 2)
       height: Style.space(28)
@@ -849,6 +935,30 @@ Item {
         horizontalAlignment: Text.AlignHCenter
         verticalAlignment: Text.AlignVCenter
         elide: Text.ElideMiddle
+      }
+    }
+
+    // A preview is marked on screen, so it can never pass for a real request.
+    Rectangle {
+      visible: root.previewing && root.previewOpts.tag
+      width: previewTagText.implicitWidth + Style.space(8) * 2
+      height: previewTagText.implicitHeight + Style.space(3) * 2
+      anchors.right: card.right
+      anchors.top: card.top
+      anchors.margins: Style.space(4)
+      radius: Style.space(3)
+      color: root.foreground
+      opacity: 0.85
+
+      Text {
+        id: previewTagText
+        anchors.centerIn: parent
+        textFormat: Text.PlainText
+        text: "PREVIEW"
+        color: root.background
+        font.bold: true
+        font.family: root.fontFamily
+        font.pixelSize: Math.round(Style.font.bodySmall * 0.75)
       }
     }
   }

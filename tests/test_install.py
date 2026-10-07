@@ -1,0 +1,748 @@
+"""install.py in a temp HOME: install, re-install, upgrade, rollback, uninstall, drift, guards."""
+
+from __future__ import annotations
+
+import os
+import pwd
+import subprocess
+import time
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+import pytest
+
+import install
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+
+class Out:
+    def __init__(self) -> None:
+        self.lines: list[str] = []
+
+    def __call__(self, line: str) -> None:
+        self.lines.append(line)
+
+
+@pytest.fixture
+def home(tmp_path: Path) -> Path:
+    h = tmp_path / "home"
+    assert h != Path(pwd.getpwuid(os.getuid()).pw_dir)
+    assert os.environ["HOME"] == str(h)
+    return h
+
+
+def snapshot(root: Path) -> dict[str, str]:
+    """Every path under root: a symlink's target, a file's bytes, or "dir"."""
+    found: dict[str, str] = {}
+    for p in sorted(root.rglob("*")):
+        rel = str(p.relative_to(root))
+        if p.is_symlink():
+            found[rel] = f"-> {p.readlink()}"
+        elif p.is_dir():
+            found[rel] = "dir"
+        else:
+            found[rel] = p.read_bytes().decode(errors="replace")
+    return found
+
+
+def pre_existing(home: Path, tmp_path: Path) -> None:
+    """What a machine has before the first install: dev links, a copied plugin, a bash script."""
+    dev = tmp_path / "dev-checkout"
+    (dev / "plugin").mkdir(parents=True)
+    (dev / "plugin/shell.qml").write_text("// dev\n")
+    bindir = home / ".local/bin"
+    bindir.mkdir(parents=True)
+    for name in install.LAUNCHERS:
+        (bindir / name).symlink_to(dev / name)
+    (bindir / "yk-has-cred").unlink(missing_ok=True)
+    (bindir / "yk-has-cred").write_text("#!/usr/bin/env bash\n# the old bash yk-has-cred\n")
+    (bindir / "yk-has-cred").chmod(0o755)
+    (bindir / "unrelated").write_text("not ours\n")
+    plugins = home / ".config/omarchy/plugins"
+    (plugins / "ntw.polkit").mkdir(parents=True)
+    (plugins / "ntw.polkit/PolkitAgent.qml").write_text("// an older copy\n")
+    (plugins / "ntw.ssh-askpass").symlink_to(dev / "plugin")
+    (plugins / "someone.else").mkdir()
+
+
+def test_install_builds_a_release_launchers_and_plugin_copies(home: Path) -> None:
+    out = Out()
+    install.install("t1", home=home, out=out)
+    lay = install.Layout(home)
+    assert (lay.current).read_text() == "t1\n"
+    release = lay.releases / "t1"
+    assert (release / "VERSION").read_text() == "t1\n"
+    assert (release / "lib/__pycache__").is_dir()            # byte-compiled
+    for name, program in install.LAUNCHERS.items():
+        launcher = lay.bin / name
+        assert os.access(launcher, os.X_OK)
+        assert f"/{program}'" in launcher.read_text()
+        assert str(install.REPO) not in launcher.read_text()
+    for plugin, (_, names) in install.PLUGINS.items():
+        d = lay.plugins / plugin
+        assert d.is_dir()
+        assert not d.is_symlink()
+        assert sorted(p.name for p in d.iterdir()) == sorted([*names, *install.PLUGIN_GENERATED.get(plugin, {})])
+    m = install.load_manifest(lay)
+    assert m is not None
+    assert m["current"] == "t1"
+    assert m["backups"] == {}
+    assert not list(lay.releases.glob(".stage-*"))
+
+
+def test_launcher_runs_the_current_release(home: Path) -> None:
+    install.install("t1", home=home, out=Out())
+    lay = install.Layout(home)
+    name, program = next(iter(install.LAUNCHERS.items()))
+    fake = lay.releases / "t1" / program
+    fake.write_text('#!/bin/sh\necho "t1 $*"\n')       # a harmless stand-in for the real program
+    done = subprocess.run([str(lay.bin / name), "a b", "c"], capture_output=True, text=True, check=True)
+    assert done.stdout == "t1 a b c\n"
+
+
+def python_source(tmp_path: Path, printed: str | None) -> Path:
+    """A one-program source tree whose Python launcher prints VERSION (or `printed`)."""
+    src = tmp_path / "src"
+    (src / "tools").mkdir(parents=True)
+    body = (f"print({printed!r})" if printed else
+            "import os\nprint(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "
+            "'..', 'VERSION')).read().strip())")
+    (src / "tools/prog").write_text(f"#!/usr/bin/python3 -I\n{body}\n")
+    (src / "tools/prog").chmod(0o755)
+    return src
+
+
+def test_python_launchers_print_the_release_version(home: Path, tmp_path: Path,
+                                                    monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(install, "RELEASE_FILES", ["tools/prog"])
+    monkeypatch.setattr(install, "LAUNCHERS", {"prog": "tools/prog"})
+    monkeypatch.setattr(install, "PLUGINS", {})
+    monkeypatch.setattr(install, "VERIFY", [])
+    monkeypatch.setattr(install, "HOME_TEMPLATES", {})
+    install.install("t1", home=home, source=python_source(tmp_path, None), out=Out())
+    lay = install.Layout(home)
+    assert install.is_python(lay.releases / "t1/tools/prog")
+    done = subprocess.run([str(lay.bin / "prog"), "--version"], capture_output=True, text=True, check=True)
+    assert done.stdout == "t1\n"
+
+
+def test_a_python_launcher_with_the_wrong_version_fails_verify(home: Path, tmp_path: Path,
+                                                              monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(install, "RELEASE_FILES", ["tools/prog"])
+    monkeypatch.setattr(install, "LAUNCHERS", {"prog": "tools/prog"})
+    monkeypatch.setattr(install, "PLUGINS", {})
+    monkeypatch.setattr(install, "VERIFY", [])
+    monkeypatch.setattr(install, "HOME_TEMPLATES", {})
+    with pytest.raises(install.InstallError):
+        install.install("t1", home=home, source=python_source(tmp_path, "other"), out=Out())
+    assert not install.Layout(home).bin.exists()
+
+
+def test_reinstall_is_idempotent(home: Path) -> None:
+    install.install("t1", home=home, out=Out())
+    lay = install.Layout(home)
+    first = install.load_manifest(lay)
+    out = Out()
+    install.install("t1", home=home, out=out)
+    assert install.load_manifest(lay) == first
+    assert not any("backed up" in line for line in out.lines)
+    assert not (lay.share / "backups").exists()
+
+
+def test_upgrade_then_rollback(home: Path) -> None:
+    install.install("t1", home=home, out=Out())
+    install.install("t2", home=home, out=Out())
+    lay = install.Layout(home)
+    assert lay.current.read_text() == "t2\n"
+    assert sorted(p.name for p in lay.releases.iterdir()) == ["t1", "t2"]
+    marker = lay.releases / "t1/polkit-dialog/PolkitAgent.qml"
+    marker.write_text(marker.read_text() + "// t1 marker\n")
+    install.rollback(home=home, out=Out())
+    assert lay.current.read_text() == "t1\n"
+    assert (lay.plugins / "ntw.polkit/PolkitAgent.qml").read_text().endswith("// t1 marker\n")
+    assert install.status(home=home)["drift"] == []
+    with pytest.raises(install.InstallError):
+        install.rollback(home=home, out=Out())
+
+
+def test_rollback_installs_what_the_older_release_had(home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    install.install("t1", home=home, out=Out())
+    monkeypatch.setattr(install, "RELEASE_FILES", [*install.RELEASE_FILES, "polkit-dialog/test-model.js"])
+    plugins = dict(install.PLUGINS)
+    plugins["ntw.polkit"] = (plugins["ntw.polkit"][0], [*plugins["ntw.polkit"][1], "test-model.js"])
+    monkeypatch.setattr(install, "PLUGINS", plugins)
+    install.install("t2", home=home, out=Out())
+    polkit = install.Layout(home).plugins / "ntw.polkit"
+    assert (polkit / "test-model.js").exists()
+    install.rollback(home=home, out=Out())
+    assert not (polkit / "test-model.js").exists()
+    assert install.status(home=home)["drift"] == []
+
+
+def test_rollback_removes_a_launcher_only_the_newer_release_had(home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    bindir = home / ".local/bin"
+    bindir.mkdir(parents=True)
+    (bindir / "newtool").write_text("#!/bin/sh\n# the user's newtool\n")
+    install.install("t1", home=home, out=Out())
+    monkeypatch.setattr(install, "LAUNCHERS", {**install.LAUNCHERS, "newtool": "bin/pkexec-queued"})
+    install.install("t2", home=home, out=Out())
+    assert "omarchy-auth-prompts launcher" in (bindir / "newtool").read_text()
+    install.rollback(home=home, out=Out())
+    assert (bindir / "newtool").read_text() == "#!/bin/sh\n# the user's newtool\n"
+    assert install.status(home=home)["drift"] == []
+    install.uninstall(home=home, out=Out())
+    assert (bindir / "newtool").read_text() == "#!/bin/sh\n# the user's newtool\n"
+
+
+def test_upgrade_keeps_files_added_to_a_plugin_dir(home: Path) -> None:
+    install.install("t1", home=home, out=Out())
+    lay = install.Layout(home)
+    polkit = lay.plugins / "ntw.polkit"
+    (polkit / "notes.txt").write_text("mine\n")
+    (polkit / "sub").mkdir()
+    (polkit / "sub/deep.txt").write_text("deeper\n")
+    out = Out()
+    install.install("t2", home=home, out=out)
+    saved = {p.name: p.read_text() for p in (lay.share / "backups").rglob("*.txt")}
+    assert saved == {"notes.txt": "mine\n", "deep.txt": "deeper\n"}
+    assert sum("not part of the plugin" in line for line in out.lines) == 2
+    assert not (polkit / "notes.txt").exists()
+
+
+def test_a_failed_install_keeps_the_users_file_and_uninstall_restores_it(
+        home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    bindir = home / ".local/bin"
+    bindir.mkdir(parents=True)
+    original = "#!/bin/bash\n# the user's own yk-ssh\n"
+    (bindir / "yk-ssh").write_text(original)
+
+    def boom(self: object, *args: object) -> None:
+        raise OSError("disk full")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(install.Installer, "install_plugin", boom)
+        with pytest.raises(OSError, match="disk full"):
+            install.install("t1", home=home, out=Out())
+    lay = install.Layout(home)
+    assert not lay.current.exists()
+    assert install.load_manifest(lay) is not None       # a failed first install can still be undone
+    install.install("t1", home=home, out=Out())
+    install.uninstall(home=home, out=Out())
+    assert (bindir / "yk-ssh").read_text() == original
+
+
+def test_a_failed_first_install_can_be_uninstalled(home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    bindir = home / ".local/bin"
+    bindir.mkdir(parents=True)
+    (bindir / "yk-ssh").write_text("mine\n")
+
+    def boom(self: object, *args: object) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(install.Installer, "install_plugin", boom)
+    with pytest.raises(OSError, match="disk full"):
+        install.install("t1", home=home, out=Out())
+    out = Out()
+    install.uninstall(home=home, out=out)
+    assert "Nothing installed." not in out.lines
+    assert (bindir / "yk-ssh").read_text() == "mine\n"
+    assert not (home / ".local/share/omarchy-auth-prompts").exists()
+
+
+def test_uninstall_restores_everything(home: Path, tmp_path: Path) -> None:
+    pre_existing(home, tmp_path)
+    before = snapshot(home)
+    out = Out()
+    install.install("t1", home=home, out=out, session_env=True)
+    install.install("t2", home=home, out=Out())
+    lay = install.Layout(home)
+    assert (lay.plugins / "ntw.ssh-askpass").is_dir()
+    assert not (lay.plugins / "ntw.ssh-askpass").is_symlink()
+    assert (home / install.ENV_FILE).exists()
+    assert sum("backed up" in line for line in out.lines) == len(install.LAUNCHERS) + 2
+    assert install.uninstall(home=home, out=Out()) == []
+    assert snapshot(home) == before
+
+
+def test_uninstall_restores_a_pre_existing_env_file(home: Path) -> None:
+    env = home / install.ENV_FILE
+    env.parent.mkdir(parents=True)
+    env.write_text("export SSH_ASKPASS=/old\n")
+    install.install("t1", home=home, out=Out(), session_env=True)
+    assert "omarchy-ssh-askpass" in env.read_text()
+    install.uninstall(home=home, out=Out())
+    assert env.read_text() == "export SSH_ASKPASS=/old\n"
+
+
+def test_hand_edited_files_are_kept_and_reported(home: Path, tmp_path: Path) -> None:
+    pre_existing(home, tmp_path)
+    install.install("t1", home=home, out=Out())
+    lay = install.Layout(home)
+    name = next(iter(install.LAUNCHERS))
+    edited = lay.bin / name
+    edited.write_text("#!/bin/sh\n# my edit\n")
+    extra = lay.plugins / "ntw.polkit/notes.txt"
+    extra.write_text("mine\n")
+    assert install.status(home=home)["drift"] == [str(edited)]
+    out = Out()
+    kept = install.uninstall(home=home, out=out)
+    assert kept == [str(edited), str(lay.plugins / "ntw.polkit")]
+    assert edited.read_text() == "#!/bin/sh\n# my edit\n"
+    assert extra.read_text() == "mine\n"
+    assert any(f"{edited} exists; its backup stays" in line for line in out.lines)
+
+
+def test_reinstall_keeps_a_copy_of_a_hand_edited_file(home: Path) -> None:
+    install.install("t1", home=home, out=Out())
+    lay = install.Layout(home)
+    name = next(iter(install.LAUNCHERS))
+    (lay.bin / name).write_text("#!/bin/sh\n# my edit\n")
+    out = Out()
+    install.install("t1", home=home, out=out)
+    assert install.status(home=home)["drift"] == []
+    [saved] = (lay.share / "backups").rglob(name)
+    assert saved.read_text() == "#!/bin/sh\n# my edit\n"
+    assert any("changed by hand" in line for line in out.lines)
+
+
+def test_failed_verify_leaves_nothing_behind(home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(install, "VERIFY", [["/bin/false"]])
+    monkeypatch.setattr(install, "RELEASE_FILES", [*install.RELEASE_FILES])
+
+    def fails(stage: Path, version: str) -> None:
+        raise install.InstallError(f"verify {version} in {stage.name}")
+
+    monkeypatch.setattr(install, "verify", fails)
+    with pytest.raises(install.InstallError):
+        install.install("t1", home=home, out=Out())
+    lay = install.Layout(home)
+    assert list(lay.releases.iterdir()) == []
+    assert not lay.current.exists()
+    assert not lay.bin.exists()
+
+
+def test_guard_refuses_the_real_home_in_test_mode() -> None:
+    real = Path(pwd.getpwuid(os.getuid()).pw_dir)
+    with pytest.raises(install.InstallError):
+        install.guard_home(real)                    # checks only; touches nothing
+
+
+def test_cli_refuses_a_dirty_tree(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    def dirty(source: Path) -> tuple[str, bool]:
+        return "abc1234-dirty", True
+
+    calls: list[str] = []
+
+    def record(version: str, **kwargs: object) -> None:
+        calls.append(version)
+
+    monkeypatch.setattr(install, "source_version", dirty)
+    monkeypatch.setattr(install, "install", record)
+    assert install.main(["install"]) == 1
+    assert "uncommitted changes" in capsys.readouterr().err
+    assert install.main(["install", "--allow-dirty"]) == 0
+    assert calls == ["abc1234-dirty"]
+
+
+def test_cli_status_and_uninstall(home: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    run: Callable[[list[str]], int] = install.main
+    assert run(["status"]) == 0
+    assert '"installed": false' in capsys.readouterr().out
+    install.install("t1", home=home, out=Out())
+    assert run(["status"]) == 0
+    assert '"current": "t1"' in capsys.readouterr().out
+    assert run(["uninstall"]) == 0
+    assert not (home / ".local/share/omarchy-auth-prompts").exists()
+
+
+def test_ssh_conf_runs_the_installed_gate(home: Path, tmp_path: Path) -> None:
+    install.install("t1", home=home, out=Out())
+    conf = home / ".ssh/omarchy-auth-prompts.conf"
+    text = conf.read_text()
+    assert f"'{home}/.local/bin/auth-turn'" in text
+    assert "@BIN@" not in text
+    assert oct(conf.stat().st_mode & 0o777) == "0o600"
+    assert oct((home / ".ssh").stat().st_mode & 0o777) == "0o700"
+    cfg = tmp_path / "ssh_config"
+    cfg.write_text(f"Include {conf}\nHost lab\n  HostName 127.0.0.9\n  User root\n")
+    done = subprocess.run(["/usr/bin/ssh", "-F", str(cfg), "-G", "lab"], capture_output=True,
+                          text=True, timeout=30, check=False, stdin=subprocess.DEVNULL)
+    assert done.returncode == 0, done.stderr
+    assert "hostname 127.0.0.9" in done.stdout.splitlines()
+
+
+def test_askpass_plugin_calls_the_installed_auth_turn(home: Path) -> None:
+    install.install("t1", home=home, out=Out())
+    paths = home / ".config/omarchy/plugins/ntw.ssh-askpass/InstallPaths.js"
+    assert paths.read_text() == f'// Written by install.py: the installed launchers.\nvar authTurn = "{home}/.local/bin/auth-turn"\n'
+    shell_qml = (home / ".config/omarchy/plugins/ntw.ssh-askpass/shell.qml").read_text()
+    assert 'import "InstallPaths.js" as InstallPaths' in shell_qml
+
+
+
+USER_CONFIG = "Host lab jump\n  HostName 127.0.0.9\n  User root\n\nHost *.example\n  User nobody\n"
+
+
+def test_ssh_config_dry_run_then_include(home: Path) -> None:
+    cfg = home / ".ssh/config"
+    cfg.parent.mkdir(mode=0o700)
+    cfg.write_text(USER_CONFIG)
+    cfg.chmod(0o640)
+    out = Out()
+    install.install("t1", home=home, out=out, ssh_config=True)
+    lines = cfg.read_text().splitlines()
+    assert lines[:2] == [install.INCLUDE_COMMENT, f"Include {home}/.ssh/omarchy-auth-prompts.conf"]
+    assert cfg.read_text().endswith(USER_CONFIG)
+    assert oct(cfg.stat().st_mode & 0o777) == "0o640"
+    assert any("dry run: lab: label root@127.0.0.9, settings unchanged" in line for line in out.lines)
+    assert any("dry run: jump:" in line for line in out.lines)
+    assert install.status(home=home)["ssh_config"] == str(cfg)
+    install.install("t1", home=home, out=Out(), ssh_config=True)      # idempotent
+    assert cfg.read_text().count("Include ") == 1
+    install.uninstall(home=home, ssh_config_only=True, out=Out())
+    assert cfg.read_text() == USER_CONFIG
+    assert oct(cfg.stat().st_mode & 0o777) == "0o640"
+    assert (home / ".local/bin/auth-turn").exists()                    # nothing else removed
+
+
+def test_ssh_config_follows_a_symlink(home: Path, tmp_path: Path) -> None:
+    real = tmp_path / "dotfiles/ssh_config"
+    real.parent.mkdir()
+    real.write_text(USER_CONFIG)
+    link = home / ".ssh/config"
+    link.parent.mkdir(mode=0o700)
+    link.symlink_to(real)
+    install.install("t1", home=home, out=Out(), ssh_config=True)
+    assert link.is_symlink()
+    assert real.read_text().startswith(install.INCLUDE_COMMENT)
+    install.uninstall(home=home, out=Out())
+    assert link.is_symlink()
+    assert real.read_text() == USER_CONFIG
+
+
+def test_ssh_config_refused_when_the_dry_run_fails(home: Path) -> None:
+    cfg = home / ".ssh/config"
+    cfg.parent.mkdir(mode=0o700)
+    cfg.write_text("Host lab\n  NoSuchOption yes\n")
+    out = Out()
+    with pytest.raises(install.InstallError, match="refused"):
+        install.install("t1", home=home, out=out, ssh_config=True)
+    assert cfg.read_text() == "Host lab\n  NoSuchOption yes\n"
+    assert any("ssh -G failed with the Include" in line for line in out.lines)
+    assert "ssh_config" not in (install.load_manifest(install.Layout(home)) or {})
+
+
+def test_removing_the_include_keeps_later_edits(home: Path) -> None:
+    cfg = home / ".ssh/config"
+    cfg.parent.mkdir(mode=0o700)
+    cfg.write_text(USER_CONFIG)
+    install.install("t1", home=home, out=Out(), ssh_config=True)
+    cfg.write_text(cfg.read_text() + "Host added\n  User me\n")
+    install.uninstall(home=home, out=Out())
+    assert cfg.read_text() == "\n" + USER_CONFIG + "Host added\n  User me\n"
+
+
+def test_include_into_a_new_config_file(home: Path) -> None:
+    install.install("t1", home=home, out=Out(), ssh_config=True)
+    cfg = home / ".ssh/config"
+    assert oct(cfg.stat().st_mode & 0o777) == "0o600"
+    install.uninstall(home=home, out=Out())
+    assert not cfg.exists()
+
+
+def test_compare_yk_has_cred_before_activation(home: Path) -> None:
+    bindir = home / ".local/bin"
+    bindir.mkdir(parents=True)
+    old = bindir / "yk-has-cred"
+    old.write_text('#!/bin/sh\ncase $1 in *yk2) exit 0 ;; esac\nexit 1\n')
+    old.chmod(0o755)
+    amap = home / ".ssh/yubikey-aaguids"
+    amap.parent.mkdir(mode=0o700)
+    amap.write_text("# map\nff4dac45ede84ec2acedcf66103f4335 ~/.ssh/id_ed25519_sk_yk1\n"
+                    "d7781e5de35346aaafe23ca49f13332a ~/.ssh/id_ed25519_sk_yk2\n")
+    questions: list[str] = []
+
+    def no(question: str) -> bool:
+        questions.append(question)
+        return False
+
+    out = Out()
+    with pytest.raises(install.InstallError, match="not activated"):
+        install.install("t1", home=home, out=out, compare=True, ask=no)
+    assert questions == ["Activate release t1?"]
+    assert not install.Layout(home).current.exists()
+    assert old.read_text().startswith("#!/bin/sh\ncase")                  # untouched
+    rows = [line for line in out.lines if "id_ed25519_sk_yk" in line]
+    assert len(rows) == 2
+    assert rows[1].split()[1] == "offered"                               # the old one, for yk2
+
+    def yes(question: str) -> bool:
+        return True
+
+    install.install("t1", home=home, out=Out(), compare=True, ask=yes)
+    assert install.Layout(home).current.read_text() == "t1\n"
+
+
+def test_shell_restart_only_when_no_prompt_is_live(home: Path, tmp_path: Path,
+                                                   monkeypatch: pytest.MonkeyPatch) -> None:
+    calls = tmp_path / "restarts"
+    stub = tmp_path / "restart-shell"
+    stub.write_text(f"#!/bin/sh\necho restart >> {calls}\n")
+    stub.chmod(0o755)
+    card = tmp_path / "rt/ssh-askpass/r.0a1b2c3d4e5f"
+    card.parent.mkdir(parents=True)
+    os.mkfifo(card)
+    out = Out()
+    install.install("t1", home=home, out=out, restart=True)
+    assert any("SSH askpass card" in line for line in out.lines)         # fresh: its askpass may not have opened it yet
+    old = time.time() - 60
+    os.utime(card, (old, old))
+    monkeypatch.setenv("OMARCHY_AUTH_PROMPTS_RESTART_SHELL", str(stub))
+    install.install("t1", home=home, out=Out(), restart=True)            # old orphan: the restart proceeds
+    for _ in range(50):
+        if calls.exists():
+            break
+        subprocess.run(["sleep", "0.05"], check=True)
+    assert calls.read_text() == "restart\n"
+    calls.unlink()
+    monkeypatch.delenv("OMARCHY_AUTH_PROMPTS_RESTART_SHELL")
+    fd = os.open(card, os.O_RDWR)                                        # held open: a live prompt
+    try:
+        out = Out()
+        install.install("t1", home=home, out=out, restart=True)
+        assert any("Restart the shell later" in line and "SSH askpass card" in line for line in out.lines)
+    finally:
+        os.close(fd)
+    card.unlink()
+    out = Out()
+    install.install("t1", home=home, out=out, restart=True)
+    assert "Shell restart skipped (test mode)." in out.lines            # no stub: nothing runs
+    monkeypatch.setenv("OMARCHY_AUTH_PROMPTS_RESTART_SHELL", str(stub))
+    install.install("t1", home=home, out=Out(), restart=True)
+    for _ in range(50):
+        if calls.exists():
+            break
+        subprocess.run(["sleep", "0.05"], check=True)
+    assert calls.read_text() == "restart\n"
+
+
+def test_cli_uninstall_ssh_config_only(home: Path) -> None:
+    install.install("t1", home=home, out=Out(), ssh_config=True)
+    assert install.main(["uninstall", "--ssh-config"]) == 0
+    assert not (home / ".ssh/config").exists()
+    assert (home / ".local/bin/auth-turn").exists()
+    assert install.main(["uninstall", "--no-restart"]) == 0
+    assert not (home / ".local/bin/auth-turn").exists()
+
+
+def _compare_setup(home: Path) -> Path:
+    bindir = home / ".local/bin"
+    bindir.mkdir(parents=True)
+    log = home / "old-calls"
+    old = bindir / "yk-has-cred"
+    old.write_text(f"#!/bin/sh\necho \"$1\" >> {log}\nexit 0\n")
+    old.chmod(0o755)
+    amap = home / ".ssh/yubikey-aaguids"
+    amap.parent.mkdir(mode=0o700)
+    amap.write_text("ff4dac45ede84ec2acedcf66103f4335 ~/.ssh/id_ed25519_sk_yk1\n")
+    return log
+
+
+def _named_sleeper(tmp_path: Path, name: str) -> subprocess.Popen[bytes]:
+    d = tmp_path / f"bin-{name}"
+    d.mkdir()
+    prog = d / name
+    prog.write_bytes(Path("/usr/bin/sleep").read_bytes())
+    prog.chmod(0o755)
+    return subprocess.Popen([str(prog), "60"])
+
+
+def _fake_askpass(tmp_path: Path) -> subprocess.Popen[bytes]:
+    d = tmp_path / "bin-askpass"
+    d.mkdir()
+    prog = d / "omarchy-ssh-askpass"
+    prog.write_text("#!/bin/sh\nwhile true; do sleep 0.1; done\n")
+    prog.chmod(0o755)
+    return subprocess.Popen([str(prog)])
+
+
+def _wait_for(pid: int, comm: str | None = None) -> None:
+    for _ in range(100):
+        try:
+            data = Path(f"/proc/{pid}/comm").read_text().strip()
+        except OSError:
+            data = ""
+        if data and (comm is None or data == comm[:15]):
+            return
+        subprocess.run(["sleep", "0.05"], check=True)
+
+
+@pytest.mark.parametrize("busy_kind", ["pkexec", "askpass-process", "card", "turn", "sk-helper"])
+def test_compare_refuses_while_an_authentication_is_pending(
+        home: Path, tmp_path: Path, busy_kind: str) -> None:
+    log = _compare_setup(home)
+    child: subprocess.Popen[bytes] | None = None
+    card_fd = -1
+    try:
+        if busy_kind == "pkexec":
+            child = _named_sleeper(tmp_path, "pkexec")
+            _wait_for(child.pid, "pkexec")
+        elif busy_kind == "askpass-process":
+            child = _fake_askpass(tmp_path)
+            _wait_for(child.pid)
+        elif busy_kind == "card":
+            card = tmp_path / "rt/ssh-askpass/r.0a1b2c3d4e5f"
+            card.parent.mkdir(parents=True)
+            os.mkfifo(card)
+            card_fd = os.open(card, os.O_RDWR)
+        elif busy_kind == "turn":
+            import turns
+            turns.TurnList().register("ssh", os.getpid(), "lab", "me")
+        else:
+            child = _named_sleeper(tmp_path, "ssh-sk-helper")
+            _wait_for(child.pid, "ssh-sk-helper")
+        out = Out()
+        with pytest.raises(install.InstallError, match="finish the open authentication prompt first"):
+            install.install("t1", home=home, out=out, compare=True, ask=lambda q: True)
+        assert not log.exists()
+        assert not any("Reading the security keys" in x for x in out.lines)
+        assert not install.Layout(home).current.exists()
+    finally:
+        if card_fd >= 0:
+            os.close(card_fd)
+        if child is not None:
+            child.kill()
+            child.wait()
+
+
+def test_compare_runs_both_when_nothing_is_pending(home: Path) -> None:
+    log = _compare_setup(home)
+    out = Out()
+    install.install("t1", home=home, out=out, compare=True, ask=lambda q: True)
+    assert "Reading the security keys now (old and new yk-has-cred)..." in out.lines
+    assert log.read_text().strip() == f"{home}/.ssh/id_ed25519_sk_yk1"
+    assert any("id_ed25519_sk_yk1" in x and "offered" in x for x in out.lines)
+
+
+def test_removing_the_include_is_byte_exact_with_latin1_and_crlf(home: Path) -> None:
+    cfg = home / ".ssh/config"
+    cfg.parent.mkdir(mode=0o700)
+    cfg.write_bytes(b"Host lab\r\n  HostName 127.0.0.9\r\n  # caf\xe9\r\n")
+    install.install("t1", home=home, out=Out(), ssh_config=True)
+    edited = cfg.read_bytes()
+    assert edited.startswith(install.INCLUDE_COMMENT.encode())
+    # an editor converted our two lines to CRLF and added a Latin-1 line
+    crlf = edited.replace(b"\n", b"\r\n").replace(b"\r\r\n", b"\r\n") + b"Host \xfc\r\n  User me\r\n"
+    cfg.write_bytes(crlf)
+    install.uninstall(home=home, out=Out())
+    ours = (install.INCLUDE_COMMENT.encode() + b"\r\n", install.include_line(install.Layout(home)).encode() + b"\r\n")
+    expected = crlf.replace(ours[0], b"", 1).replace(ours[1], b"", 1)
+    assert cfg.read_bytes() == expected
+    assert b"caf\xe9" in expected
+    assert b"Include" not in expected
+
+
+@pytest.mark.parametrize("who", ["pkexec", "polkit-agent-helper-1", "askpass"])
+def test_restart_guard_sees_live_prompt_processes(home: Path, tmp_path: Path,
+                                                  monkeypatch: pytest.MonkeyPatch, who: str) -> None:
+    calls = tmp_path / "restarts"
+    stub = tmp_path / "restart-shell"
+    stub.write_text(f"#!/bin/sh\necho restart >> {calls}\n")
+    stub.chmod(0o755)
+    monkeypatch.setenv("OMARCHY_AUTH_PROMPTS_RESTART_SHELL", str(stub))
+    child = _fake_askpass(tmp_path) if who == "askpass" else _named_sleeper(tmp_path, who)
+    try:
+        _wait_for(child.pid, None if who == "askpass" else who)
+        out = Out()
+        install.install("t1", home=home, out=out, restart=True)
+        line = next(x for x in out.lines if "Restart the shell later" in x)
+        assert f"pid {child.pid}" in line
+        assert ("omarchy-ssh-ask" if who == "askpass" else who[:15]) in line
+        subprocess.run(["sleep", "0.3"], check=True)
+        assert not calls.exists()
+    finally:
+        child.kill()
+        child.wait()
+
+
+def _installer(*args: str) -> subprocess.CompletedProcess[str]:
+    """install.py as the Makefile runs it: /usr/bin/python3 -I, in this test's HOME and test mode."""
+    return subprocess.run(["/usr/bin/python3", "-I", str(install.REPO / "install.py"), *args],
+                          capture_output=True, text=True, timeout=120, check=False,
+                          stdin=subprocess.DEVNULL)
+
+
+def test_installer_runs_as_a_program(home: Path) -> None:
+    done = _installer("--help")
+    assert done.returncode == 0, done.stderr
+    assert "install" in done.stdout
+    done = _installer("status")
+    assert done.returncode == 0, done.stderr
+    assert '"installed": false' in done.stdout
+
+
+def test_installer_program_install_then_uninstall(home: Path) -> None:
+    done = _installer("install", "--allow-dirty", "--no-restart")
+    assert done.returncode == 0, done.stderr
+    lay = install.Layout(home)
+    for name in install.LAUNCHERS:
+        assert os.access(lay.bin / name, os.X_OK)
+    done = _installer("status")
+    assert done.returncode == 0, done.stderr
+    assert '"installed": true' in done.stdout
+    done = _installer("uninstall", "--no-restart")
+    assert done.returncode == 0, done.stderr
+    assert not (home / ".local/share/omarchy-auth-prompts").exists()
+
+
+@pytest.mark.parametrize("bad", ["%", "'", '"', "\\", " ", "\t", "\x01", "*", "?", "[", "\x85"])
+def test_unsafe_install_paths_are_refused_before_anything_is_written(tmp_path: Path, bad: str) -> None:
+    odd = tmp_path / f"h{bad}me"
+    odd.mkdir()
+    with pytest.raises(install.InstallError, match="unsafe character"):
+        install.install("t1", home=odd, out=Out())
+    assert list(odd.iterdir()) == []
+
+
+def test_a_fifo_held_by_a_child_process_is_busy_and_an_orphan_is_not(tmp_path: Path) -> None:
+    fifo = tmp_path / "rt/ssh-askpass/r.0a1b2c3d4e5f"
+    fifo.parent.mkdir(parents=True)
+    os.mkfifo(fifo)
+    assert install.shell_busy() == ["an SSH askpass card"]               # fresh orphan
+    os.utime(fifo, (time.time() - 60, time.time() - 60))
+    assert install.shell_busy() == []
+    child = subprocess.Popen(["/usr/bin/python3", "-c", "import os,sys,time\n"
+                              "fd=os.open(sys.argv[1], os.O_RDWR); print('x', flush=True); time.sleep(30)",
+                              str(fifo)], stdout=subprocess.PIPE, text=True)
+    try:
+        assert child.stdout is not None
+        child.stdout.readline()
+        assert install.shell_busy() == ["an SSH askpass card"]
+    finally:
+        child.kill()
+        child.wait()
+    assert install.shell_busy() == []
+
+
+def test_the_installed_launcher_runs_status_and_uninstall_without_a_checkout(home: Path) -> None:
+    before = snapshot(home)
+    install.install("t1", home=home, out=Out())
+    lay = install.Layout(home)
+    launcher = lay.bin / "omarchy-auth-prompts"
+    assert os.access(launcher, os.X_OK)
+    assert (lay.releases / "t1/install.py").is_file()
+    assert str(install.REPO) not in launcher.read_text()
+    done = subprocess.run([str(launcher), "status"], capture_output=True, text=True, cwd="/",
+                          timeout=60, check=False, stdin=subprocess.DEVNULL)
+    assert done.returncode == 0, done.stderr
+    assert '"current": "t1"' in done.stdout
+    done = subprocess.run([str(launcher), "install"], capture_output=True, text=True, cwd="/",
+                          timeout=60, check=False, stdin=subprocess.DEVNULL)
+    assert done.returncode == 1
+    assert "install from a checkout" in done.stderr
+    done = subprocess.run([str(launcher), "uninstall", "--no-restart"], capture_output=True, text=True,
+                          cwd="/", timeout=60, check=False, stdin=subprocess.DEVNULL)
+    assert done.returncode == 0, done.stderr
+    assert snapshot(home) == before

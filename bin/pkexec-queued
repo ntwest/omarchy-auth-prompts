@@ -1,28 +1,71 @@
 #!/bin/bash
-# pkexec-queued: pkexec, but one at a time. Callers that use it wait for each other before polkit
-# sees them, which avoids Quickshell 0.3.1's overlapping-request bug (a second polkit request
-# replaces the live one and is then deleted, leaving its pkexec hanging). See
-# docs/superpowers/specs/2026-10-05-auth-prompt-queue-review.md.
+# pkexec-queued: pkexec, but one at a time, in the same queue as security-key ssh logins.
+# Callers wait for each other before polkit sees them, which avoids Quickshell 0.3.1's
+# overlapping-request bug (a second polkit request replaces the live one and is then deleted,
+# leaving its pkexec hanging). See docs/superpowers/specs/2026-10-05-auth-prompt-queue-review.md
+# and docs/superpowers/specs/2026-10-05-c1-ssh-turns-design.md.
 #
-# The lock is held for exactly the authentication: pkexec inherits it, checks authorization, then
-# marks every fd >= 3 close-on-exec just before execv (polkit 127 pkexec.c: check at ~904,
-# fdwalk_close_on_exec(3) at ~1024, execv at ~1109). So the next caller starts as soon as the
-# previous command begins, not when it ends; a refused or cancelled request releases it at exit.
+# The turn: `auth-turn register` + `auth-turn wait` (the shared turn list), then pkexec.lock, then
+# the entry is marked "locked" and lives exactly while that lock is held. pkexec inherits the lock,
+# checks authorization, then marks every fd >= 3 close-on-exec just before execv (polkit 127
+# pkexec.c: check at ~904, fdwalk_close_on_exec(3) at ~1024, execv at ~1109). So the next caller
+# starts as soon as the previous command begins, not when it ends; a refused or cancelled request
+# releases it at exit.
+#
 # Waits PKEXEC_QUEUED_WAIT seconds (default 600), then gives up with exit 75 without running
-# anything. PKEXEC overrides the pkexec binary (tests).
+# anything; 75 means a real timeout only. If auth-turn is missing or fails in any other way, the
+# plain lock alone serialises callers, as before the turn list existed.
+#
+# Test mode (lib/settings.py): OMARCHY_AUTH_PROMPTS_TEST=1 with OMARCHY_AUTH_PROMPTS_RUNTIME
+# outside /run/user/ moves the runtime dir there and runs $PKEXEC (a stub) instead of pkexec.
 set -u
-dir=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/omarchy-auth-prompts
+dir=/run/user/$(id -u)/omarchy-auth-prompts
+pkexec_bin=pkexec
+if [[ ${OMARCHY_AUTH_PROMPTS_TEST:-} == 1 ]]; then
+  rt=${OMARCHY_AUTH_PROMPTS_RUNTIME:-}
+  real=$(realpath -m -- "${rt:-/run/user}")
+  if [[ $rt != /* || $real == /run/user || $real == /run/user/* ]]; then
+    echo "pkexec-queued: test mode needs OMARCHY_AUTH_PROMPTS_RUNTIME outside /run/user/" >&2
+    exit 1
+  fi
+  dir=$rt
+  pkexec_bin=${PKEXEC:?pkexec-queued: test mode needs PKEXEC (a stub)}
+fi
 mkdir -p -m 700 "$dir" && chmod 700 "$dir" || exit 1
 lock=$dir/pkexec.lock
 wait_s=${PKEXEC_QUEUED_WAIT:-600}
+
+# Take a turn in the shared queue (security-key ssh logins and other pkexec-queued callers).
+at=$(dirname "$(readlink -f "$0")")/auth-turn
+seq=""
+if [[ -x $at ]]; then
+  seq=$("$at" register --kind pkexec --pid $$ --label "pkexec $*" 2>/dev/null) || seq=""
+  [[ $seq =~ ^[0-9]+$ ]] || seq=""
+fi
+if [[ -n $seq ]]; then
+  "$at" wait "$seq" --timeout "$wait_s"; rc=$?
+  case $rc in
+    0) ;;
+    75) echo "pkexec-queued: gave up after ${wait_s}s waiting for the authentication queue" >&2
+        exit 75 ;;
+    *) "$at" release "$seq" 2>/dev/null; seq="" ;;   # auth-turn broken: the plain lock below
+  esac
+fi
 
 exec 9>>"$lock" || exit 1
 if ! flock -n 9; then
   echo "pkexec-queued: waiting for another pkexec to finish..." >&2
   if ! flock -w "$wait_s" 9; then
+    [[ -n $seq ]] && "$at" release "$seq" 2>/dev/null
     echo "pkexec-queued: gave up after ${wait_s}s; another pkexec still holds $lock" >&2
     exit 75
   fi
 fi
-# fd 9 is inherited by pkexec and closed by its close-on-exec sweep when the command starts.
-exec "${PKEXEC:-pkexec}" "$@"
+# Locked: the entry now lives while pkexec.lock is held; fd 9 is inherited by pkexec and closed by
+# its close-on-exec sweep when the command starts. If the mark fails, the entry (keyed to $$, which
+# becomes the command) would block every prompt while the command runs: release it, the lock alone
+# serialises.
+if [[ -n $seq ]]; then
+  "$at" mark "$seq" --state locked 2>/dev/null || "$at" release "$seq" 2>/dev/null
+fi
+exec "$pkexec_bin" "$@"

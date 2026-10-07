@@ -1,0 +1,183 @@
+// Text rules for the SSH askpass card. Pure functions, shared by shell.qml and test-model.js.
+
+// The PIN tries line: shown only for a PIN prompt with exactly one key plugged in.
+function pinNote(retries, keyCount) {
+  var n = Number(retries)
+  if (!isFinite(n) || n < 0 || keyCount !== 1) return {text: "", level: "none"}
+  if (n <= 1) return {text: "Last try: wrong PIN erases key's logins", level: "critical"}
+  if (n <= 3) return {text: "Only " + n + " PIN tries left", level: "warn"}
+  return {text: n + " PIN tries left", level: "muted"}
+}
+
+// `auth-turn list --json` output -> its entries (an empty list for anything unexpected).
+function queueEntries(text) {
+  try {
+    var data = JSON.parse(String(text || ""))
+    return data && Array.isArray(data.entries) ? data.entries : []
+  } catch (e) {
+    return []
+  }
+}
+
+// Who is waiting behind the live prompt: "Next: <label> (<requester>) · +N more".
+function nextLine(entries) {
+  var waiting = (entries || []).filter(function(e) { return e && e.state === "waiting" })
+  if (waiting.length === 0) return ""
+  var first = waiting[0]
+  var text = "Next: " + String(first.label || "") + " (" + String(first.requester || "") + ")"
+  if (waiting.length > 1) text += " · +" + (waiting.length - 1) + " more"
+  return text
+}
+
+function labelText(label, verified, kind) {
+  if (kind === "git") return "Authorize git: " + (label || "unknown site")
+  return "Authorize SSH: " + (verified && label ? label : "unverified host")
+}
+
+// The red "unverified SSH prompt" box: an ssh prompt with no matching turn entry. git's own HTTPS
+// prompt (its transport is the askpass's parent) is not an SSH prompt.
+function warnUnverified(verified, kind) {
+  return !verified && kind !== "git"
+}
+
+// A prompt's lines: the last is the question (shown in the field), the ones above it the detail
+// (a host-key question's host and fingerprint), shown as text under the card.
+function promptLines(prompt) {
+  return String(prompt || "").split("\n").map(function(l) { return l.trim() }).filter(function(l) { return l.length > 0 })
+}
+
+// The field shows the question when it fits: `fits` is measured by the card against the real field
+// width and font; without it, FIELD_CHARS is the estimate. A question that does not fit gets a
+// short label in the field and appears, in full, under the card. ssh's own passphrase prompt
+// always shows as "SSH passphrase" with the key file under the card.
+var FIELD_CHARS = 34
+var PASSPHRASE = /^Enter passphrase for key '(.+)':$/
+
+function question(prompt, serverPrompt) {
+  var lines = promptLines(prompt)
+  return (serverPrompt ? "Server asks: " : "") + (lines.length ? lines[lines.length - 1] : "")
+}
+
+function questionFits(q, fits) {
+  return fits === undefined ? q.length <= FIELD_CHARS : fits === true
+}
+
+function placeholder(mode, prompt, serverPrompt, fits) {
+  if (mode === "pin") return "Security key PIN"
+  var q = question(prompt, serverPrompt)
+  if (!serverPrompt && PASSPHRASE.test(q)) return "SSH passphrase"
+  if (q.length === 0) return "Answer"
+  if (questionFits(q, fits)) return q
+  if (serverPrompt) return "Server asks: answer below"
+  if (q.indexOf("(yes/no") !== -1) return "yes / no / fingerprint"
+  if (/^Username for /.test(q)) return "Username"
+  if (/^Password for /.test(q)) return "Password"
+  return "Answer"
+}
+
+function promptDetail(mode, prompt, serverPrompt, fits) {
+  if (mode === "pin") return ""
+  var lines = promptLines(prompt).slice(0, -1)
+  var q = question(prompt, serverPrompt)
+  var key = serverPrompt ? null : q.match(PASSPHRASE)
+  if (key) lines.push("Key file: '" + key[1] + "'")
+  else if (q.length > 0 && !questionFits(q, fits)) lines.push(q)
+  return lines.join("\n")
+}
+
+// Whether the answer is shown in clear: a host-key question, or a prompt the askpass marked clear.
+// Never for a server's prompt.
+function showClear(mode, serverPrompt, prompt, clear) {
+  if (mode !== "text" || serverPrompt) return false
+  return clear === true || String(prompt || "").indexOf("(yes/no") !== -1
+}
+
+// After an answer, from the askpass's prediction ("next", read from the key file): a PIN then a
+// touch switches the card to the key; a security key's passphrase holds it ("wait") for the PIN
+// or touch; a PIN whose touch flag is unknown waits briefly for ssh's own touch notice, which
+// comes at once when a touch is needed. The next summon updates the card in place; with none
+// within `ms` (a wrong PIN, no touch needed) it closes. Anything else closes at once.
+function afterSubmit(mode, next) {
+  if (mode === "pin" && next === "touch") return {view: "touch", ms: 3000}
+  if (mode === "pin" && next === "maybe") return {view: "wait", ms: 1500}
+  if (mode !== "pin" && next === "wait") return {view: "wait", ms: 3000}
+  return {view: "close", ms: 0}
+}
+
+// The line under the key: the touch request, or, while the card holds for ssh's next prompt, the
+// polkit card's waiting text (the key dimmed and still, no field).
+function keyHint(waiting, keyCount) {
+  if (waiting) return "Waiting for security key"
+  return keyCount > 1 ? "Touch the blinking key to log in" : "Touch your security key to log in"
+}
+
+// The longest line of a multi-line text (the detail box sizes itself to it).
+function longestLine(text) {
+  return String(text || "").split("\n").reduce(function(a, b) { return b.length > a.length ? b : a }, "")
+}
+
+// Preview (contact sheets, design checks): the card drawn from a summon with "preview": true. It
+// writes no reply and takes no input. The PREVIEW tag can be left off only on the plain backdrop,
+// which exists for screenshots: a theme-coloured window of PREVIEW_BACKDROP size with the
+// theme's window border (passed in: Hyprland owns it). Same rules as the polkit card's preview.
+var PREVIEW_BACKDROP = {width: 760, height: 520}
+
+function previewOptions(p) {
+  p = p || {}
+  var backdrop = p.backdrop === true
+  var border = /^#[0-9a-fA-F]{6}([0-9a-fA-F]{2})?$/.test(String(p.border || "")) ? String(p.border) : ""
+  var w = Math.round(Number(p.borderWidth))
+  return {
+    tag: !(backdrop && p.tag === false),
+    backdrop: backdrop,
+    border: border,
+    borderWidth: p.borderWidth !== undefined && isFinite(w) && w >= 0 && w <= 8 ? w : 2
+  }
+}
+
+// A preview's queue line, from entries given in the payload instead of the live queue.
+function previewQueue(entries) {
+  return Array.isArray(entries) ? nextLine(entries) : ""
+}
+
+// What the card says besides its field or icon, in one box under the card (the card itself keeps
+// two fixed sizes, the icon square and the input field): the touch or waiting line on the icon
+// card, the PIN tries, the prompt's detail (host, fingerprint, key file, a long question), and
+// the queue line. Each: {text, level} with level muted | text | warn | error.
+function cardMessages(o) {
+  o = o || {}
+  var out = []
+  if (o.keyView && o.hint) out.push({text: String(o.hint), level: "muted"})
+  if (!o.keyView && o.pin && o.pin.level !== "none" && o.pin.text)
+    out.push({text: String(o.pin.text), level: o.pin.level === "critical" ? "error" : o.pin.level})
+  if (!o.keyView && o.detail) out.push({text: String(o.detail), level: "text"})
+  if (o.queue) out.push({text: String(o.queue), level: "muted"})
+  return out
+}
+
+// Only the askpass's own FIFOs: /run/user/<uid>/omarchy-auth-prompts/ssh-askpass/r.<12 hex>.
+function replyPathOk(path) {
+  return /^\/run\/user\/\d+\/omarchy-auth-prompts\/ssh-askpass\/r\.[0-9a-f]{12}$/.test(String(path || ""))
+}
+
+if (typeof module !== "undefined" && module.exports) {
+  module.exports = {
+    pinNote: pinNote,
+    queueEntries: queueEntries,
+    nextLine: nextLine,
+    labelText: labelText,
+    warnUnverified: warnUnverified,
+    placeholder: placeholder,
+    question: question,
+    promptDetail: promptDetail,
+    afterSubmit: afterSubmit,
+    cardMessages: cardMessages,
+    keyHint: keyHint,
+    longestLine: longestLine,
+    previewOptions: previewOptions,
+    previewQueue: previewQueue,
+    PREVIEW_BACKDROP: PREVIEW_BACKDROP,
+    showClear: showClear,
+    replyPathOk: replyPathOk
+  }
+}

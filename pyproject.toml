@@ -9,7 +9,7 @@ requires-python = ">=3.14"
 dependencies = []
 
 [dependency-groups]
-dev = ["pytest>=8"]
+dev = ["pytest>=8", "pytest-xdist>=3"]
 
 [tool.uv]
 package = false
@@ -20,6 +20,8 @@ testpaths = ["tests"]
 # ---- strict gate: adopts the writing-python plugin's strict-config.toml ----
 [tool.ruff]
 target-version = "py314"
+# The Python entry points in bin/ have no .py suffix; they are thin, the logic is in lib/.
+extend-include = ["bin/yk-has-cred", "bin/auth-turn", "bin/omarchy-ssh-askpass"]
 extend-exclude = [
     # Not in the gate, each for a reason (see README "Python and the gate"):
     "polkit-dialog/fido-wait-free.py",        # replaced by the PAM turn waiter in project C
@@ -51,9 +53,12 @@ reportUnannotatedClassAttribute = true
 failOnWarnings = true
 pythonVersion = "3.14"
 include = [
+    "lib",
+    "install.py",
     "polkit-dialog/fido_locks.py",
     "polkit-dialog/security-key-status.py",
     "polkit-dialog/pam-u2f-trace.py",
     "tests",
+    "tools",
 ]
-extraPaths = ["polkit-dialog"]
+extraPaths = ["lib", "polkit-dialog", "tools", "."]

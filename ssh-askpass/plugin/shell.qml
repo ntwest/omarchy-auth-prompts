@@ -2,7 +2,10 @@
 //
 // omarchy-ssh-askpass (OpenSSH's SSH_ASKPASS) summons this panel with a JSON
 // payload; nothing secret travels in it:
-//   {"mode":"pin"|"text"|"touch", "prompt":"...", "label":"...", "reply":"<fifo>"}
+//   {"mode":"pin"|"text"|"touch", "prompt":"...", "label":"...", "verified":bool,
+//    "serverPrompt":bool, "clear":bool, "pinRetries":int, "keyCount":int, "labelStyle":"...", "reply":"<fifo>"}
+// The label is trusted only when "verified" (it came from the ssh's turn entry). All text is
+// shown as plain text.
 // For pin/text the typed answer goes back through the reply FIFO (a 0600 pipe in
 // a 0700 directory under $XDG_RUNTIME_DIR) on a child process's stdin, as
 // "OK:<answer>" or "CANCEL". Touch mode only shows the key; ssh ends it by
@@ -14,6 +17,8 @@ import Quickshell.Io
 import Quickshell.Wayland
 import qs.Commons
 import qs.Ui
+import "AskpassModel.js" as AskpassModel
+import "InstallPaths.js" as InstallPaths
 
 Item {
   id: root
@@ -46,6 +51,24 @@ Item {
   property string mode: "pin"
   property string prompt: ""
   property string label: ""
+  // The label came from the ssh's turn entry; false: "unverified host" and the warning box.
+  property bool verified: false
+  // A prompt the server sent (keyboard-interactive): shown as text, never in PIN mode.
+  property bool serverPrompt: false
+  property bool clearPrompt: false
+  // The askpass predicts another prompt right after this one (see AskpassModel.afterSubmit).
+  property string nextPrompt: "none"
+  // A preview ("preview": true in the payload): drawn from the payload, writes no reply, takes no
+  // input; Escape closes it. See AskpassModel.previewOptions.
+  property bool preview: false
+  // "git" for git's own HTTPS prompt (the askpass checked its parent), else "ssh".
+  property string kind: "ssh"
+  property var previewOpts: AskpassModel.previewOptions({})
+  // Answered, holding the card for the predicted next prompt.
+  property bool waiting: false
+  property int pinRetries: -1
+  // "Next: ..." from `auth-turn list --json`, polled while the card is open.
+  property string queueText: ""
   property string replyPath: ""
   property bool submitted: false
   // "reverse" (accent fill, dark text) or "plain" (card background, accent text): [ssh-askpass]
@@ -61,23 +84,36 @@ Item {
     return keyCount > 1
   }
   readonly property bool labelReversed: (labelStyleOverride || Color.pick("ssh-askpass.label-style", "reverse")) !== "plain"
-  // The key file named by the PIN prompt, kept for the touch notice that follows it.
-  property string keyName: ""
-
   readonly property bool touchMode: mode === "touch"
-  // A login as root gets a warning under the card, in the theme's urgent colour.
-  readonly property bool rootLogin: /^root@/.test(label)
+  // The key view: a touch, or holding for ssh's next prompt (dimmed key, no field, like polkit's).
+  readonly property bool keyView: touchMode || waiting
+  // A login as root gets a warning under the card, in the theme's urgent colour; so does a prompt
+  // with no matching turn entry, which could be anything.
+  readonly property bool rootLogin: AskpassModel.warnUnverified(verified, kind) || (kind !== "git" && /^root@/.test(label))
+  readonly property var pinInfo: AskpassModel.pinNote(mode === "pin" ? pinRetries : -1, keyCount)
+  readonly property bool pinNoteShown: pinInfo.level !== "none" && !waiting
+  // Shown in clear: a host-key question, or what the askpass marked "clear" (a git username);
+  // every other answer (PIN, server password, key passphrase) is masked.
+  readonly property bool clearText: AskpassModel.showClear(mode, serverPrompt, prompt, clearPrompt)
   // Same glyph and hint as the polkit dialog: [polkit] security-key-icon / -hint in shell.toml.
   readonly property string securityKeyGlyph: glyphFromSetting(Color.shellValues["polkit.security-key-icon"], "U+F43D")
   // Always shown (unlike polkit's optional hint): say what the touch is for.
-  readonly property string touchHint: keyCount > 1 ? "Touch the blinking key to log in" : "Touch your YubiKey to log in"
-  readonly property bool showStatusText: touchMode && touchHint.length > 0
-  readonly property int hintHeight: showStatusText ? Style.space(26) : 0
-  readonly property int cardHeight: fieldHeight + contentMargin * 2 + hintHeight
-  readonly property int cardWidth: touchMode
-    ? (showStatusText ? Math.max(cardHeight - hintHeight, Math.ceil(hintMetrics.advanceWidth) + contentMargin * 2) : cardHeight)
-    : Math.min(Style.space(312), Math.max(Style.space(260), panel.width - Style.gapsOut * 2))
-  readonly property string placeholder: mode === "pin" ? "YubiKey PIN" : (prompt.trim() || "Answer")
+  readonly property string touchHint: AskpassModel.keyHint(waiting, keyCount)
+  // Two card sizes only, as in the polkit dialog: a square that frames the key, and a wide input
+  // card (room for a long passphrase; longer input scrolls). Everything else the card says goes
+  // in the message box under it.
+  readonly property int cardHeight: fieldHeight + contentMargin * 2
+  readonly property int inputCardWidth: Math.min(Style.space(460), panel.width - Style.gapsOut * 2)
+  readonly property int cardWidth: keyView ? cardHeight : inputCardWidth
+  // Whether the question fits the field, measured with the field's font against its width (the
+  // input card's width less its margins and the padlock column).
+  readonly property bool questionFits: questionMetrics.advanceWidth <= inputCardWidth - contentMargin * 2 - Style.space(40)
+  readonly property string placeholder: AskpassModel.placeholder(mode, prompt, serverPrompt, questionFits)
+  // The lines above the question (host, fingerprint), shown in full under the card.
+  readonly property string promptDetail: AskpassModel.promptDetail(mode, prompt, serverPrompt, questionFits)
+  readonly property var messages: AskpassModel.cardMessages({keyView: keyView, hint: touchHint,
+                                                              pin: pinNoteShown ? pinInfo : null,
+                                                              detail: promptDetail, queue: queueText})
 
   function glyphFromSetting(value, fallback) {
     var s = String(value || "").trim()
@@ -91,16 +127,19 @@ Item {
     return fallback ? glyphFromSetting(fallback) : ""
   }
 
+  // Keeps line breaks (a host-key question's lines); drops carriage returns.
+  function boundedLines(value, maximum) {
+    return String(value === undefined || value === null ? "" : value).replace(/\r/g, "").substring(0, maximum)
+  }
+
   function bounded(value, maximum) {
     return String(value === undefined || value === null ? "" : value).replace(/[\r\n]+/g, " ").substring(0, maximum)
   }
 
   // The label pill above the card, worded like polkit's "Authorize running ...":
-  // "Authorize SSH: root@office-tower-omarchy (key yk2)".
+  // "Authorize SSH: root@office-tower-omarchy", or "Authorize SSH: unverified host".
   function labelText() {
-    var text = "Authorize SSH: " + (label || "login")
-    if (keyName) text += " (key " + keyName + ")"
-    return text
+    return AskpassModel.labelText(label, verified, kind)
   }
 
   function open(payloadJson) {
@@ -110,32 +149,42 @@ Item {
     if (opened && replyPath && !submitted) reply("CANCEL")
     var m = String(p.mode || "pin")
     mode = ["pin", "text", "touch"].indexOf(m) === -1 ? "pin" : m
-    prompt = bounded(p.prompt, 300)
-    var nextLabel = bounded(p.label, 120)
-    // "Enter PIN for ED25519-SK key /home/ntw/.ssh/id_ed25519_sk_yk2: " names the key file.
-    var km = prompt.match(/key (\/\S+?):?\s*$/)
-    if (km) keyName = km[1].replace(/^.*\//, "").replace(/^id_[a-z0-9]+_sk_/, "")
-    else if (mode !== "touch" || nextLabel !== label) keyName = ""
-    label = nextLabel
+    prompt = boundedLines(p.prompt, 1700)
+    label = bounded(p.label, 120)
+    verified = p.verified === true
+    kind = p.kind === "git" ? "git" : "ssh"
+    serverPrompt = p.serverPrompt === true
+    clearPrompt = p.clear === true
+    nextPrompt = String(p.next || "none")
     var n = Math.round(Number(p.keyCount))
     keyCount = isFinite(n) && n >= 0 && n < 100 ? n : 0
+    var r = Math.round(Number(p.pinRetries))
+    pinRetries = isFinite(r) && r >= 0 && r < 100 ? r : -1
     labelStyleOverride = ["reverse", "plain"].indexOf(String(p.labelStyle || "")) === -1 ? "" : String(p.labelStyle)
-    replyPath = mode === "touch" ? "" : String(p.reply || "")
-    if (mode !== "touch" && !/^\/run\/user\/\d+\/ssh-askpass\/r\.[A-Za-z0-9]+$/.test(replyPath)) {
+    preview = p.preview === true
+    previewOpts = AskpassModel.previewOptions(preview ? p : {})
+    replyPath = mode === "touch" || preview ? "" : String(p.reply || "")
+    if (mode !== "touch" && !preview && !AskpassModel.replyPathOk(replyPath)) {
       console.warn("ntw.ssh-askpass: refusing reply path", replyPath)
       replyPath = ""
       return
     }
+    handoffTimer.stop()
+    waiting = preview && p.waiting === true
     submitted = false
     answerInput.text = ""
+    queueText = preview ? AskpassModel.previewQueue(p.queue) : ""
     opened = true
     Qt.callLater(refocus)
   }
 
   // Called by the shell's hide (the askpass calls it when ssh is done with a touch).
   function close() {
+    handoffTimer.stop()
+    waiting = false
     if (replyPath && !submitted) reply("CANCEL")
     opened = false
+    queueText = ""
     answerInput.text = ""
   }
 
@@ -150,22 +199,39 @@ Item {
     replyProc.message = message + "\n"
     // Only into an existing FIFO: if the askpass is gone, a plain redirect would create a regular
     // file holding the answer. The timeout covers a FIFO whose reader has already exited.
-    replyProc.command = ["timeout", "5", "sh", "-c", "[ -p \"$1\" ] && [ -O \"$1\" ] && cat > \"$1\"", "sh", replyPath]
+    replyProc.command = ["timeout", "5", "sh", "-c", "[ -p \"$1\" ] && [ -O \"$1\" ] && dd of=\"$1\" conv=nocreat status=none", "sh", replyPath]
     replyPath = ""
     replyProc.running = true
   }
 
   function submitResponse() {
-    if (touchMode || submitted) return
+    if (touchMode || submitted || preview) return
     submitted = true
     reply("OK:" + answerInput.text)
     answerInput.text = ""
-    dismiss()
+    var then = AskpassModel.afterSubmit(mode, nextPrompt)
+    if (then.view === "close") {
+      dismiss()
+      return
+    }
+    // No close and reopen: the next summon updates the card in place.
+    if (then.view === "touch") mode = "touch"
+    else waiting = true
+    Qt.callLater(refocus)
+    handoffTimer.interval = then.ms
+    handoffTimer.restart()
+  }
+
+  // A predicted prompt that never came (a wrong PIN, an unreadable flag): close.
+  Timer {
+    id: handoffTimer
+    interval: 3000
+    onTriggered: root.dismiss()
   }
 
   function refocus() {
     if (!opened) return
-    if (touchMode) keyCatcher.forceActiveFocus()
+    if (keyView) keyCatcher.forceActiveFocus()
     else answerInput.forceActiveFocus()
   }
 
@@ -182,11 +248,27 @@ Item {
     onExited: stdinEnabled = true
   }
 
+  // The queue line: who waits behind this prompt, from the installed auth-turn (none from the repo).
+  Process {
+    id: queueProc
+    command: [InstallPaths.authTurn, "list", "--json"]
+    stdout: StdioCollector { id: queueOut; waitForEnd: true }
+    onExited: root.queueText = root.opened ? AskpassModel.nextLine(AskpassModel.queueEntries(queueOut.text)) : ""
+  }
+
+  Timer {
+    interval: 1000
+    repeat: true
+    triggeredOnStart: true
+    running: root.opened && !root.preview && InstallPaths.authTurn !== ""
+    onTriggered: if (!queueProc.running) queueProc.running = true
+  }
+
   TextMetrics {
-    id: hintMetrics
+    id: questionMetrics
     font.family: root.fontFamily
     font.pixelSize: Style.font.body
-    text: root.touchHint
+    text: AskpassModel.question(root.prompt, root.serverPrompt)
   }
 
   PanelWindow {
@@ -202,6 +284,18 @@ Item {
     Rectangle {
       anchors.fill: parent
       color: root.scrim
+    }
+
+    // Preview backdrop: an empty theme-coloured window with the theme's window border, so a
+    // screenshot shows the card alone.
+    Rectangle {
+      visible: root.preview && root.previewOpts.backdrop
+      width: AskpassModel.PREVIEW_BACKDROP.width
+      height: AskpassModel.PREVIEW_BACKDROP.height
+      anchors.centerIn: parent
+      color: root.background
+      border.color: root.previewOpts.border || root.accent
+      border.width: root.previewOpts.borderWidth
     }
 
     MouseArea {
@@ -241,14 +335,13 @@ Item {
       OpticalGlyph {
         id: waitingGlyph
         anchors.centerIn: parent
-        anchors.verticalCenterOffset: root.showStatusText ? -root.hintHeight / 2 : 0
         width: Math.round(root.fieldHeight * 0.7)
         height: width
-        visible: root.touchMode
+        visible: root.keyView
         text: root.securityKeyGlyph
         fontFamily: root.fontFamily
         fontSize: Math.round(root.fieldHeight * 0.7)
-        color: root.accent
+        color: root.waiting ? Qt.rgba(root.accent.r, root.accent.g, root.accent.b, 0.4) : root.accent
 
         SequentialAnimation {
           running: root.touchMode && root.opened && root.blinkKey
@@ -259,21 +352,8 @@ Item {
         }
       }
 
-      Text {
-        visible: root.showStatusText
-        textFormat: Text.PlainText
-        anchors.horizontalCenter: parent.horizontalCenter
-        anchors.bottom: parent.bottom
-        anchors.bottomMargin: root.contentMargin
-        text: root.touchHint
-        color: root.foreground
-        opacity: 0.66
-        font.family: root.fontFamily
-        font.pixelSize: Style.font.body
-      }
-
       Row {
-        visible: !root.touchMode
+        visible: !root.keyView
         anchors.fill: parent
         anchors.topMargin: card.contentTopInset
         anchors.rightMargin: card.contentRightInset
@@ -283,6 +363,7 @@ Item {
 
         Text {
           // The key for a security key PIN, the padlock for anything else ssh asks.
+          textFormat: Text.PlainText
           text: root.mode === "pin" ? root.securityKeyGlyph : ""
           color: root.accent
           font.family: root.fontFamily
@@ -307,11 +388,11 @@ Item {
             selectedTextColor: root.foreground
             font.family: root.fontFamily
             font.pixelSize: Style.font.iconLarge
-            echoMode: root.mode === "pin" ? TextInput.Password : TextInput.Normal
+            echoMode: root.clearText ? TextInput.Normal : TextInput.Password
             passwordCharacter: "•"
             color: root.foreground
             cursorVisible: activeFocus && !root.submitted
-            readOnly: root.submitted
+            readOnly: root.submitted || root.preview
             enabled: root.opened
             onAccepted: root.submitResponse()
             Keys.onPressed: function(event) {
@@ -382,6 +463,43 @@ Item {
       }
     }
 
+    // Messages under the card, on their own background: the touch or waiting line, PIN tries, the
+    // prompt's detail (host, fingerprint, key file, a long question) and the queue line.
+    Rectangle {
+      visible: root.messages.length > 0
+      width: root.inputCardWidth
+      height: messageColumn.implicitHeight + Style.space(10) * 2
+      anchors.horizontalCenter: card.horizontalCenter
+      anchors.top: card.bottom
+      anchors.topMargin: Style.space(8)
+      radius: root.cornerRadius
+      color: root.background
+
+      Column {
+        id: messageColumn
+        anchors.fill: parent
+        anchors.margins: Style.space(10)
+        spacing: Style.space(4)
+
+        Repeater {
+          model: root.messages
+          delegate: Text {
+            required property var modelData
+            width: messageColumn.width
+            textFormat: Text.PlainText
+            text: modelData.text
+            horizontalAlignment: modelData.level === "text" ? Text.AlignLeft : Text.AlignHCenter
+            wrapMode: Text.WrapAtWordBoundaryOrAnywhere
+            color: modelData.level === "error" || modelData.level === "warn" ? Color.polkit.textError : root.foreground
+            opacity: modelData.level === "muted" ? 0.66 : 1
+            font.bold: modelData.level === "error"
+            font.family: root.fontFamily
+            font.pixelSize: modelData.level === "text" ? Style.font.bodySmall : Style.font.body
+          }
+        }
+      }
+    }
+
     // Between the "Authorize SSH" pill and the card.
     Rectangle {
       id: rootWarningBox
@@ -402,13 +520,37 @@ Item {
         anchors.fill: parent
         anchors.leftMargin: Style.space(12)
         anchors.rightMargin: Style.space(12)
-        text: "!! SSH ROOT ACCESS REQUESTED !!"
+        text: root.verified ? "!! SSH ROOT ACCESS REQUESTED !!" : "!! UNVERIFIED SSH PROMPT !!"
         color: Color.pick("ssh-askpass.root-warning-text", "#ffffff")
         font.family: root.fontFamily
         font.pixelSize: Style.font.body
         font.bold: true
         horizontalAlignment: Text.AlignHCenter
         verticalAlignment: Text.AlignVCenter
+      }
+    }
+
+    // A preview is marked on screen, so it can never pass for a real prompt.
+    Rectangle {
+      visible: root.preview && root.previewOpts.tag
+      width: previewTagText.implicitWidth + Style.space(8) * 2
+      height: previewTagText.implicitHeight + Style.space(3) * 2
+      anchors.right: card.right
+      anchors.top: card.top
+      anchors.margins: Style.space(4)
+      radius: Style.space(3)
+      color: root.foreground
+      opacity: 0.85
+
+      Text {
+        id: previewTagText
+        anchors.centerIn: parent
+        textFormat: Text.PlainText
+        text: "PREVIEW"
+        color: root.background
+        font.bold: true
+        font.family: root.fontFamily
+        font.pixelSize: Math.round(Style.font.bodySmall * 0.75)
       }
     }
   }

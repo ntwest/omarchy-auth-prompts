@@ -19,7 +19,11 @@ machine's config repo records only what is installed there and points here.
 | [`plans/`](plans/) | Design notes and investigations (device contention, the dialog, remote SSH auth, LUKS, ...) |
 | [`skills/security-keys/`](skills/security-keys/) | The agent skill: rules for working near a pending authentication |
 | [`install-yubikey-auth.sh`](install-yubikey-auth.sh) | pam_u2f setup for polkit and sudo |
-| [`bin/pkexec-queued`](bin/pkexec-queued) | `pkexec`, one at a time (lock held for the authentication only); works around Quickshell 0.3.1 dropping overlapping polkit requests. Tests: `tests/test-pkexec-queued.sh` |
+| [`install.py`](install.py) | Release install for this user: `make install` / `make uninstall`. Nothing installed points into the repo; `uninstall` restores what it replaced |
+| [`lib/`](lib/) | The turn list (`turns.py`), the ssh gate (`gate.py`), the watchdog that holds and releases an ssh's turn, and the Python askpass (`askpass.py`), with their helpers |
+| [`ssh/`](ssh/) | `omarchy-auth-prompts.conf.in`, the `Match exec` block installed as `~/.ssh/omarchy-auth-prompts.conf` |
+| [`bin/`](bin/) | Entry points: `auth-turn`, `omarchy-ssh-askpass`, `yk-has-cred`, and `pkexec-queued` (`pkexec` through the turn list; works around Quickshell 0.3.1 dropping overlapping polkit requests). Tests: `tests/test-pkexec-queued.sh` |
+| [`tools/`](tools/) | `contact_sheet.py`: every dialog state rendered on a plain backdrop (see below) |
 | [`handoffs/`](handoffs/) | Tasks for other agents, e.g. the local Quickshell patch (nothing sent upstream) |
 
 History before 2026-10-05 is the old tower's `yubikey/` and `skills/security-keys/`, carried over
@@ -36,28 +40,87 @@ make gate   # ruff + basedpyright, both strict (the writing-python baseline)
 make test   # pytest, polkit-dialog/test-model.js, tests/test-pkexec-queued.sh
 ```
 
-In the gate: `polkit-dialog/fido_locks.py`, `security-key-status.py`, `pam-u2f-trace.py`, `tests/`.
+In the gate: `lib/`, `install.py`, the `bin/*` entry points (`auth-turn`, `omarchy-ssh-askpass`,
+`yk-has-cred`), `tools/`, `polkit-dialog/fido_locks.py`, `security-key-status.py`,
+`pam-u2f-trace.py`, `tests/`.
 Left out on purpose: `fido-wait-free.py` (replaced by the PAM turn waiter in project C; the old
 tower's installed copy keeps working), `fido-contention-watch.py` (root service, not ported),
 `research/` and `live-test/` (one-off tools). The pytest suite runs the helpers against a fake
 `/sys`, `/dev` and `/proc` tree (`tests/conftest.py`); nothing opens a security key.
 
-## In progress: one turn for every prompt
+## One turn for every prompt
 
 Two prompts must never be live at once: a PIN typed into the wrong one costs a YubiKey PIN retry
 (3 in a row block the key until replugged, 8 permanently) or an account password attempt, a touch
 can approve the wrong request, and concurrent access wedges the FIDO applet for ~30 s.
 
-- **Polkit vs polkit is NOT serial.** Quickshell 0.3.1 activates a second request at once,
-  replacing the live one, and deleting it when the first finishes: its `pkexec` hangs. That is
-  the "lost request". See `docs/superpowers/specs/2026-10-05-auth-prompt-queue-review.md`.
-- **Polkit vs SSH** is not. The plan: a shared turn list in `$XDG_RUNTIME_DIR/auth-turn/`; the
-  SSH askpass waits for its turn before asking for the PIN, and a `pam_exec` waiter before
-  `pam_u2f` (`fido-wait-free`, extended) holds a polkit request's key check until its turn. The
-  dialogs only display: the active prompt, "Waiting: finish *X* first" for the rest, a count.
-  Dialog code cannot do the holding back: Quickshell starts PAM before telling the QML.
+- **The turn list** is a queue in `$XDG_RUNTIME_DIR/auth-turn/`; `auth-turn list` shows it. One
+  entry is active; the others wait. `pkexec-queued` takes a turn for a polkit request and holds it
+  while the dialog is open (a waiting caller prints `waiting for another authentication to finish:
+  <what>`).
+- **ssh logins queue too.** `install.py install --ssh-config` adds one line at the top of
+  `~/.ssh/config`: `Include ~/.ssh/omarchy-auth-prompts.conf`. That file holds a `Match ... exec`
+  block that never matches; ssh runs `auth-turn ssh-gate` while it reads its config, before any key
+  is touched. The gate registers a turn, waits for it (up to 2 min, then the login is stopped with
+  a notification) and starts a watchdog that releases the turn once the login is done. A login
+  that uses an existing ControlMaster socket takes no turn. Each gated ssh pays ~0.25 s for
+  `ssh -G` (the label); a multiplexed `ssh old-tower true` takes ~0.2 s in all. The gate always
+  exits 1, so a broken gate leaves ssh as it was.
+- **Include position.** An earlier `Host` block wins over later ones, so keep the `Include` below
+  any block whose `User` or `HostName` the gate must see (the old tower's `old-tower-root` block:
+  the card shows the red root warning only if the gate sees `root@`). A reinstall puts the line
+  back at the top; move it down again.
+- **Opting out.** `Tag no-auth-turn` in a `Host` block above the `Include`, or `ssh -P no-auth-turn`
+  for one call.
+- **VPN and enterprise logins.** The route to the host (tailnet, VPN, jump host) is ssh's business;
+  the gate only sees the host and the key. Tailscale SSH, Teleport, AWS SSM and Cloudflare Access
+  logins are only as strong as their own sign-in and do not use the key, so they take no turn;
+  logins that use a security-key certificate still queue.
+- **The askpass** (`omarchy-ssh-askpass`, `lib/askpass.py`) only displays: the turn is the gate's.
+  It takes the label, root warning and PIN tries from the turn entry, and says "unverified host"
+  when there is none. See [`ssh-askpass/README.md`](ssh-askpass/README.md).
+- **Session `SSH_ASKPASS`.** `--session-env` writes `~/.config/uwsm/env.d/50-omarchy-auth-prompts`
+  (`export SSH_ASKPASS=~/.local/bin/omarchy-ssh-askpass`), taking effect at the next login, so ssh
+  started without a terminal asks in the dialog.
+- **Testing a fresh login.** `-o ControlPath=none` does not bypass `yk-has-cred`'s socket check
+  (it reads the socket path itself); stop the master with `ssh -O exit old-tower` instead.
+- **Typing into the PIN card.** It wants the YubiKey PIN, not the account password: a wrong one
+  costs a PIN try (three in a row need a replug). ssh asks once per key per login, and a wrong PIN
+  fails the login. The card shows the tries left.
+- **Not yet (C2):** the wrong-PIN notification, polkit waiting behind an ssh login's key use, and
+  the root PAM waiter in front of `pam_u2f` come with project C2 and are not installed.
 - **Requests cancelled while the screen is locked** (deliberate: a touch at the lock screen would
   approve an unseen request) should be impossible to miss afterwards.
+- **Polkit vs polkit is NOT serial in Quickshell 0.3.1.** It activates a second request at once,
+  replacing the live one, and deleting it when the first finishes: its `pkexec` hangs (the "lost
+  request"). `pkexec-queued` covers our own callers. See
+  `docs/superpowers/specs/2026-10-05-auth-prompt-queue-review.md`.
+
+### Install, test mode, uninstall
+
+```bash
+make install ARGS="--ssh-config --session-env"   # = /usr/bin/python3 -I install.py install ...
+/usr/bin/python3 -I install.py status      # drift check
+make uninstall               # puts back the symlinks, scripts and plugin copies it replaced
+```
+
+`install` needs a clean tree (`--allow-dirty` overrides), builds a release under
+`~/.local/share/omarchy-auth-prompts/`, backs up what it replaces, and restarts the shell only
+when no prompt is live. `--compare-yk-has-cred` prints the old and new `yk-has-cred` side by side
+first. Rolling back to a release older than the `omarchy-auth-prompts` launcher removes that
+launcher; use the checkout then.
+
+Tests run in test mode (`OMARCHY_AUTH_PROMPTS_TEST=1` plus a runtime override): temporary
+directories, a fake `pkexec`, no notifier, no shell. `make test` sets it. Outside test mode the
+variables change nothing.
+
+### Previewing the dialogs
+
+Both plugins have preview hooks that draw a card from a described state, with no reply, no input
+and no real request: `omarchy-shell shell summon ntw.ssh-askpass '{"preview": true, ...}'` and
+`omarchy-shell ntw.polkit preview '<json>'`. `tools/contact_sheet.py [OUT_DIR]` runs every state
+through them and assembles a labelled sheet (needs `grim` and ImageMagick; it refuses while a real
+prompt may be live, and the cards flash on the focused monitor).
 
 ## Rules
 
