@@ -142,9 +142,21 @@ def test_the_card_dismisses_its_requests_waiting_notice_when_it_appears() -> Non
     assert "PolkitModel.dismissNoticeOnShow(" in fn
     assert "previewing: previewing" in fn
     assert 'command: ["omarchy-shell", "notifications", "dismiss", root.dismissedToken]' in QML
-    reset = body("resetSnapshot")
-    assert 'companionToken = ""' in reset
-    assert 'dismissedToken = ""' in reset
+    for fn_name in ("resetSnapshot", "beginFlow"):
+        assert 'companionToken = ""' in body(fn_name)
+        assert 'dismissedToken = ""' in body(fn_name)
+    # a dismiss asked for while one still runs is retried when it exits, not dropped
+    assert "dismissWaitingNoticeProc.running" in fn
+    assert "dismissAgain = true" in fn
+
+
+def test_the_card_tells_its_companion_when_it_is_up() -> None:
+    """Live fix 1, round 1: `shown` on stdin, at every show point, so the companion posts no toast
+    after the card is up (the card's own dismiss stays as the backstop)."""
+    assert 'c.send("shown")' in body("tellCompanionShown")
+    assert "tellCompanionShown()" in body("onDialogVisibleChanged")
+    begin = body("beginFlow")
+    assert begin.index("if (dialogVisible) {") < begin.index("tellCompanionShown()")
 
 
 def test_the_hold_back_starts_when_a_request_becomes_active_and_ends_with_it() -> None:

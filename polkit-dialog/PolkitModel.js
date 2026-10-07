@@ -410,9 +410,8 @@ function companionStateAfter(current, said, appeared) {
 
 // Whether the card (its window) is up. companion: "" (started, nothing said yet), "none" (no
 // companion: not installed, failed), or the last state it said. `holding`: the request began less
-// than HOLD_BACK_MS ago (spec v2.3). `appeared`: this request's card has been up; it then stays up
-// until the request is answered or cancelled (closing), whatever the companion says later (a
-// "waiting" that comes after the hold-back never hides it again). A PAM event or "turn" shows the
+// than HOLD_BACK_MS ago (spec v2.3). A card that has appeared stays up until the request is
+// answered or cancelled (closing): the card ignores a later "waiting" (companionStateAfter). A PAM event or "turn" shows the
 // card at once; "waiting" (said only with the helper claimed and the root waiter running) and a
 // cancel keep a card that never appeared hidden; while the companion has not confirmed ("" or
 // "starting") the window is held back, then shown.
@@ -420,7 +419,7 @@ function cardVisible(o) {
   if (o.previewing) return true
   if (o.closing) return !!o.shownBeforeClose
   if (!o.active) return false
-  if (o.pamSeen || o.appeared) return true
+  if (o.pamSeen) return true
   if (o.companion === "waiting" || o.companion === "cancelled") return false
   if (o.companion === "" || o.companion === "starting") return !o.holding
   return true

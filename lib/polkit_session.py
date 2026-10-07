@@ -10,6 +10,9 @@ stdin (from the card):  first line  {"cookie": "...", "label": "Authorize runnin
                         pam         a PAM conversation event: the card is shown, so this is the turn
                         restart     PAM restarted on this request (a wrong password): a new helper
                         pin-failed  PAM moved on after a PIN answer (spec v2.5): re-read the tries
+                        shown       the card is up for this request: the waiting toast is dismissed now
+                                    and none is posted afterwards (the queue logic is unchanged; ending
+                                    notices, such as the limit, still go out)
                         cancel      the card cancelled the flow (Escape, the lock screen)
                         EOF         the flow ended
 stdout (to the card), one JSON line per change ("done" once, at EOF, when the flow really ended):
@@ -17,8 +20,9 @@ stdout (to the card), one JSON line per change ("done" once, at EOF, when the fl
                          "blockedBy": "Brave (brave, pid 4120)", "waitedMs": 1800, "reason": "...",
                          "token": "auth-0b1c"}
                         "token" is the request's waiting-notice token (`auth-` + 4 hex digits) on every
-                        line once the request is registered; the card dismisses that toast when it
-                        appears (`omarchy-shell notifications dismiss <token>`).
+                        line a Session says (not on the failure lines before a notice can exist); the
+                        card also dismisses that toast when it appears
+                        (`omarchy-shell notifications dismiss <token>`), the backstop for a stuck companion.
 
 Rules:
 - until this request's current helper is claimed and its root waiter (auth-turn-pam) is seen
@@ -138,6 +142,7 @@ class Session:
         self.cancel_at: float | None = None
         self.restart_at: float | None = None
         self.marked: bool = False
+        self.muted: bool = False                  # the card is up: no waiting toast any more
         self.finished: bool = False
 
     @property
@@ -287,8 +292,9 @@ class Session:
     def _wait(self, v: Verdict) -> None:
         self.state = "waiting"
         self._say("waiting", place=v.place, blocked_by=notices.blocker(v))
-        self.notice.update(self._waited(), notices.waiting_summary(self.entry, v.place),
-                           notices.waiting_body(self.entry, v))
+        if not self.muted:
+            self.notice.update(self._waited(), notices.waiting_summary(self.entry, v.place),
+                               notices.waiting_body(self.entry, v))
 
     def _read_tries(self) -> None:
         """Spec v2.5: the one plugged-in key's tries, read at the turn before pam_u2f runs (never
@@ -321,6 +327,9 @@ class Session:
         word = text.strip()
         if word == "pam" and self.state in ("starting", "waiting"):
             self.go("pam")
+        elif word == "shown":
+            self.muted = True
+            self.notice.close(wait=False)
         elif word == "restart":
             self.restart_at = self._age()
         elif word == "cancel":
@@ -441,8 +450,7 @@ def run(stdin: int = 0, stdout: int = 1) -> int:
             entry = tl.register_polkit(os.getpid(), first["label"], "", agent=(agent.pid, agent.start),
                                        token=token, limit=settings.seconds("polkit_limit"))
         except Exception as e:  # a companion that cannot register shows the card
-            emit({"state": "turn", "place": 0, "blockedBy": "", "waitedMs": 0, "reason": f"no entry: {e}",
-                  "token": token})
+            emit({"state": "turn", "place": 0, "blockedBy": "", "waitedMs": 0, "reason": f"no entry: {e}"})
             return 1
         click = [str(ENTRY), "cancel", "--seq", str(entry["seq"]), "--start", str(entry["pid_start"])]
 

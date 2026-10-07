@@ -77,6 +77,8 @@ Item {
   // and the token whose toast this card already dismissed.
   property string companionToken: ""
   property string dismissedToken: ""
+  property bool dismissAgain: false
+  property bool shownTold: false
   // The companion's `bio` (spec v2.2): the plugged-in key has a fingerprint sensor, so the hint asks
   // for a finger. It never opens the key; false without a reading.
   property bool companionBio: false
@@ -212,6 +214,8 @@ Item {
     companionState = ""
     companionToken = ""
     dismissedToken = ""
+    dismissAgain = false
+    shownTold = false
     companionBio = false
     companionPinRetries = -1
     pamSeen = false
@@ -369,12 +373,17 @@ Item {
     armInputGuard()
     var companion = startCompanion(polkitAgent.flow)
     companionState = companion ? companion.said : "none"
+    companionToken = ""
+    dismissedToken = ""
+    dismissAgain = false
+    shownTold = false
     refreshSecurityKeyDevices()
     syncFromFlow()
     // Quickshell starts PAM before QML hears of the request: it may have spoken already.
     if (PolkitModel.pamSpoke(polkitAgent.flow)) pamEvent()
     if (dialogVisible) {    // up at once (PAM spoke, no companion): no change signal
       cardAppeared = true
+      tellCompanionShown()
       dismissWaitingNotice()
     }
     Qt.callLater(refocus)
@@ -423,8 +432,21 @@ Item {
   function dismissWaitingNotice() {
     if (!PolkitModel.dismissNoticeOnShow({token: companionToken, active: polkitAgent.isActive,
         previewing: previewing, closing: closing, dismissed: dismissedToken})) return
+    if (dismissWaitingNoticeProc.running) {   // one at a time: retried when it exits
+      dismissAgain = true
+      return
+    }
     dismissedToken = companionToken
     dismissWaitingNoticeProc.running = true
+  }
+
+  // The card is up: the companion posts no waiting toast from now on (once per request).
+  function tellCompanionShown() {
+    if (shownTold || previewing || closing || !polkitAgent.isActive) return
+    var c = currentCompanion()
+    if (!c) return
+    shownTold = true
+    c.send("shown")
   }
 
   function companionExited(cookie) {
@@ -496,6 +518,7 @@ Item {
   onDialogVisibleChanged: {
     if (!dialogVisible || previewing || closing || !polkitAgent.isActive) return
     cardAppeared = true
+    tellCompanionShown()
     dismissWaitingNotice()
     armInputGuard()
     Qt.callLater(refocus)
@@ -864,6 +887,11 @@ Item {
     id: dismissWaitingNoticeProc
     // Only a token the model validated (auth- + 4 hex digits) is ever set: dismissWaitingNotice.
     command: ["omarchy-shell", "notifications", "dismiss", root.dismissedToken]
+    onExited: {
+      if (!root.dismissAgain) return
+      root.dismissAgain = false
+      root.dismissWaitingNotice()
+    }
   }
 
   Process {

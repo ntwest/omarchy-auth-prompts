@@ -144,14 +144,17 @@ def test_a_failed_send_is_logged_once_and_a_posted_toast_still_goes(tmp_path: Pa
     assert t.dismissed == ["auth-1"]
 
 
-def test_close_after_the_card_took_the_toast_down_is_done(tmp_path: Path) -> None:
-    """The shell answers `none` for a toast already dismissed: one try, marker removed."""
+def test_close_after_the_card_took_the_toast_down_is_done(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The real events.dismiss against a shell that answers `none` (no such toast): one try, marker removed."""
+    log = stub(tmp_path, "shell", "none")
+    monkeypatch.setenv("OMARCHY_AUTH_PROMPTS_SHELL", str(tmp_path / "shell"))
     t = Toasts()
-    n = notice(t, "auth-6", grace=0)
+    n = notices.WaitingNotice("auth-6", ["auth-turn", "cancel"], grace=0, send=t.send, dismiss=events.dismiss,
+                              sleep=no_sleep)
     n.update(0, "s", "b")
-    t.confirm = [True]                                            # `none` counts as confirmed (events.dismiss)
+    assert (tmp_path / "rt/notices/auth-6").exists()
     n.close()
-    assert t.dismissed == ["auth-6"]
+    assert log.read_text().splitlines() == ["notifications", "dismiss", "auth-6"]   # one try
     assert not (tmp_path / "rt/notices/auth-6").exists()
 
 

@@ -31,6 +31,8 @@ BIN = Path(__file__).resolve().parent.parent / "bin" / "auth-turn"
 AGENT = 1139633
 BRAVE = keyuse.External(pid=4120, start=1, comm="brave", use="open", name="Brave",
                         long_name="Brave (brave, pid 4120)", browser=True)
+OTHER = keyuse.External(pid=4121, start=1, comm="fido2-token", use="open", name="fido2-token",
+                       long_name="fido2-token (fido2-token, pid 4121)", browser=False)
 FIDO = bytes([0x06, 0xD0, 0xF1, 0x09, 0x01])
 LABEL = "Authorize running '/usr/bin/true'"
 
@@ -907,3 +909,40 @@ def test_every_state_line_carries_the_notice_token(tmp_path: Path) -> None:
     h.session.end()
     assert len(h.out) >= 3
     assert all(m["token"] == "auth-0b1c" for m in h.out)
+
+
+def test_after_shown_a_wait_past_the_grace_posts_nothing_and_the_posted_toast_goes(tmp_path: Path) -> None:
+    h = Harness(tmp_path)
+    h.tick(helpers=[MINE], busy=[BRAVE])
+    h.tick(2.0, helpers=[MINE], busy=[BRAVE])                 # past the grace: the toast is up
+    assert len(h.toasts.sent) == 1
+    h.session.line("shown\n")
+    h.session.notice.join()
+    assert h.toasts.dismissed == ["auth-0b1c"]                # taken down now
+    h.tick(2.0, helpers=[MINE], busy=[BRAVE, OTHER])     # the blocker changed: no re-post
+    h.tick(5.0, helpers=[MINE], busy=[BRAVE])
+    assert len(h.toasts.sent) == 1
+    assert h.out[-1]["state"] == "waiting"                    # the queue logic goes on
+    h.tick(1.0, helpers=[MINE])
+    assert h.states()[-1] == ("turn", "ready")
+
+
+def test_shown_before_the_grace_means_no_toast_at_all(tmp_path: Path) -> None:
+    h = Harness(tmp_path)
+    h.tick(helpers=[MINE], busy=[BRAVE])
+    h.session.line("shown\n")
+    h.tick(3.0, helpers=[MINE], busy=[BRAVE])
+    assert (h.toasts.sent, h.toasts.dismissed) == ([], [])
+
+
+def test_the_limit_still_cancels_and_notifies_after_shown(tmp_path: Path) -> None:
+    h = Harness(tmp_path)
+    h.tick(helpers=[MINE], busy=[BRAVE])
+    h.session.line("shown\n")
+    h.tick(61.0, helpers=[MINE], busy=[BRAVE])
+    assert h.out[-1]["state"] == "cancelled"
+
+
+def test_a_failed_registration_line_has_no_token_because_no_notice_can_exist() -> None:
+    src = Path(ps.__file__).read_text()
+    assert '"reason": f"no entry: {e}"}' in src
