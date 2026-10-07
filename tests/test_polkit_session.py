@@ -210,7 +210,7 @@ def test_waiting_then_notification_then_turn(tmp_path: Path) -> None:
     h = Harness(tmp_path)
     h.tick(helpers=[MINE], busy=[BRAVE])
     assert h.out == [{"state": "waiting", "place": 1, "blockedBy": "Brave (brave, pid 4120)", "waitedMs": 0,
-                      "reason": "", "bio": False, "pinRetries": -1}]
+                      "reason": "", "bio": False, "pinRetries": -1, "token": "auth-0b1c"}]
     h.tick(1.0, helpers=[MINE], busy=[BRAVE])
     assert h.toasts.sent == []                                # within the 1.5 s grace
     assert len(h.out) == 1                                    # nothing changed: nothing said
@@ -898,3 +898,12 @@ def test_a_failed_read_leaves_the_tries_unknown(tmp_path: Path) -> None:
     h.tick(0.1, helpers=[MINE])
     assert (h.out[-1]["state"], h.out[-1]["pinRetries"]) == ("turn", -1)
     assert "polkit-pin-read-failed" in (tmp_path / "state/events.log").read_text()
+
+
+def test_every_state_line_carries_the_notice_token(tmp_path: Path) -> None:
+    h = Harness(tmp_path)
+    h.tick(helpers=[MINE], busy=[BRAVE])
+    h.tick(2.0, helpers=[MINE])
+    h.session.end()
+    assert len(h.out) >= 3
+    assert all(m["token"] == "auth-0b1c" for m in h.out)

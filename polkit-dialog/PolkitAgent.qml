@@ -73,6 +73,10 @@ Item {
   // Any PAM conversation event shows the card at once, whatever the companion says
   // (PolkitModel.cardVisible): PAM speaks only after the root waiter let pam_u2f run or skipped it.
   property string companionState: ""
+  // The companion's waiting-notice token for this request (validated by the model; "" without one),
+  // and the token whose toast this card already dismissed.
+  property string companionToken: ""
+  property string dismissedToken: ""
   // The companion's `bio` (spec v2.2): the plugged-in key has a fingerprint sensor, so the hint asks
   // for a finger. It never opens the key; false without a reading.
   property bool companionBio: false
@@ -85,7 +89,7 @@ Item {
   property string queueText: ""
   readonly property bool dialogVisible: PolkitModel.cardVisible({previewing: previewing, closing: closing,
     shownBeforeClose: shownBeforeClose, active: polkitAgent.isActive, pamSeen: pamSeen,
-    companion: companionState, holding: holdingBack, appeared: cardAppeared})
+    companion: companionState, holding: holdingBack})
   // We show one method at a time. Fingerprint owns the dialog while PAM is
   // waiting on the reader (lid open, sensor enrolled); the moment PAM asks for
   // a password — including immediately when the lid is shut and the clamshell
@@ -206,6 +210,8 @@ Item {
 
   function resetSnapshot() {
     companionState = ""
+    companionToken = ""
+    dismissedToken = ""
     companionBio = false
     companionPinRetries = -1
     pamSeen = false
@@ -367,7 +373,10 @@ Item {
     syncFromFlow()
     // Quickshell starts PAM before QML hears of the request: it may have spoken already.
     if (PolkitModel.pamSpoke(polkitAgent.flow)) pamEvent()
-    if (dialogVisible) cardAppeared = true    // up at once (PAM spoke, no companion): no change signal
+    if (dialogVisible) {    // up at once (PAM spoke, no companion): no change signal
+      cardAppeared = true
+      dismissWaitingNotice()
+    }
     Qt.callLater(refocus)
   }
 
@@ -402,7 +411,20 @@ Item {
     companionBio = msg.bio
     companionPinRetries = msg.pinRetries
     if (msg.state === "cancelled") cancelFromCompanion(msg.reason)
-    else companionState = msg.state
+    else companionState = PolkitModel.companionStateAfter(companionState, msg.state, cardAppeared)
+    if (msg.token !== "") {
+      companionToken = msg.token
+      if (dialogVisible) dismissWaitingNotice()   // the card was up before the companion's token
+    }
+  }
+
+  // The card is up for the active request: its "waiting" toast has no more to say. The companion
+  // dismisses it later too and gets `none`, which counts as done.
+  function dismissWaitingNotice() {
+    if (!PolkitModel.dismissNoticeOnShow({token: companionToken, active: polkitAgent.isActive,
+        previewing: previewing, closing: closing, dismissed: dismissedToken})) return
+    dismissedToken = companionToken
+    dismissWaitingNoticeProc.running = true
   }
 
   function companionExited(cookie) {
@@ -474,6 +496,7 @@ Item {
   onDialogVisibleChanged: {
     if (!dialogVisible || previewing || closing || !polkitAgent.isActive) return
     cardAppeared = true
+    dismissWaitingNotice()
     armInputGuard()
     Qt.callLater(refocus)
   }
@@ -835,6 +858,12 @@ Item {
   Process {
     id: dismissOrphanNoticeProc
     command: ["omarchy-shell", "notifications", "dismiss", root.orphanNoticeSummary]
+  }
+
+  Process {
+    id: dismissWaitingNoticeProc
+    // Only a token the model validated (auth- + 4 hex digits) is ever set: dismissWaitingNotice.
+    command: ["omarchy-shell", "notifications", "dismiss", root.dismissedToken]
   }
 
   Process {

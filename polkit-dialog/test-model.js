@@ -394,4 +394,28 @@ checkDeep(m.notifyCommand("low", "S", "B", ["-t", "30000"]),
   ["/usr/share/omarchy/bin/omarchy-notification-send", "--app-name", "omarchy-action", "-u", "low", "-t", "30000", "S", "B"],
   "extra options go before the text")
 check(m.NOTIFY, "/usr/share/omarchy/bin/omarchy-notification-send", "the Python side's notifier (settings.TOOLS)")
+
+// Live fix 1: the card takes down its request's waiting notice when it appears.
+check(m.companionMessage('{"state":"waiting","token":"auth-0b1c"}').token, "auth-0b1c", "token parsed")
+check(m.companionMessage('{"state":"waiting"}').token, "", "no token: empty")
+for (const bad of ["auth-0B1C", "auth-0b1", "auth-0b1c5", "auth-0b1;", "xauth-0b1c", "auth-0b1c\n", "-auth-0b1c", "auth-", 7, null, ["auth-0b1c"]])
+  check(m.companionMessage(JSON.stringify({state: "turn", token: bad})).token, "", "bad token ignored: " + JSON.stringify(bad))
+check(m.validNoticeToken("auth-09af"), true, "valid token")
+check(m.validNoticeToken("auth-09ag"), false, "alphabet is hex")
+const dis = (o) => m.dismissNoticeOnShow(Object.assign({token: "auth-0b1c", active: true, previewing: false, closing: false,
+  dismissed: ""}, o))
+check(dis({}), true, "token + active + not previewing: dismiss")
+check(dis({token: ""}), false, "empty token: no")
+check(dis({token: "auth-zzzz"}), false, "invalid token: no")
+check(dis({previewing: true}), false, "preview: no")
+check(dis({active: false}), false, "no active request: no")
+check(dis({closing: true}), false, "closing: no")
+check(dis({dismissed: "auth-0b1c"}), false, "already dismissed for this token: no")
+// The binding loop: a card that has appeared ignores a later "waiting" instead of reading a latch
+// inside dialogVisible.
+check(m.companionStateAfter("turn", "waiting", true), "turn", "appeared: waiting ignored")
+check(m.companionStateAfter("starting", "waiting", true), "starting", "appeared via hold-back: stays shown (starting, not holding)")
+check(m.companionStateAfter("starting", "waiting", false), "waiting", "not appeared: waiting hides")
+check(m.companionStateAfter("waiting", "turn", true), "turn", "appeared: turn accepted")
+check(vis({holding: false, companion: m.companionStateAfter("starting", "waiting", true)}), true, "never vanishes once appeared")
 console.log(passed + " model tests pass")

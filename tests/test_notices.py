@@ -144,6 +144,17 @@ def test_a_failed_send_is_logged_once_and_a_posted_toast_still_goes(tmp_path: Pa
     assert t.dismissed == ["auth-1"]
 
 
+def test_close_after_the_card_took_the_toast_down_is_done(tmp_path: Path) -> None:
+    """The shell answers `none` for a toast already dismissed: one try, marker removed."""
+    t = Toasts()
+    n = notice(t, "auth-6", grace=0)
+    n.update(0, "s", "b")
+    t.confirm = [True]                                            # `none` counts as confirmed (events.dismiss)
+    n.close()
+    assert t.dismissed == ["auth-6"]
+    assert not (tmp_path / "rt/notices/auth-6").exists()
+
+
 def test_a_dismiss_is_retried_until_confirmed_then_left_to_the_sweep(tmp_path: Path) -> None:
     t = Toasts()
     n = notice(t, "auth-2", grace=0)
@@ -227,6 +238,8 @@ def test_dismiss_by_token_with_omarchy_path_and_its_answer(tmp_path: Path, monke
     assert events.dismiss("") is True
     assert log.read_text().splitlines() == ["notifications", "dismiss", "auth-7f3a"]
     assert "OMARCHY_PATH=/usr/share/omarchy" in (tmp_path / "shell.log.env").read_text().splitlines()
+    stub(tmp_path, "shell", "none")
+    assert events.dismiss("auth-7f3a") is True                    # no such toast (the card took it down)
     stub(tmp_path, "shell", "Traceback")
     assert events.dismiss("auth-7f3a") is False                   # not confirmed: retry later
 

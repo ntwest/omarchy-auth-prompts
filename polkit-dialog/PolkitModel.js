@@ -379,9 +379,33 @@ function companionMessage(line) {
   var m
   try { m = JSON.parse(String(line || "")) } catch (e) { return null }
   if (!m || COMPANION_STATES.indexOf(m.state) === -1) return null
-  return {state: m.state, place: Number(m.place) || 0, blockedBy: String(m.blockedBy || ""),
+  return {token: validNoticeToken(m.token) ? m.token : "", state: m.state, place: Number(m.place) || 0, blockedBy: String(m.blockedBy || ""),
           waitedMs: Number(m.waitedMs) || 0, reason: String(m.reason || ""), bio: m.bio === true,
           pinRetries: Number.isInteger(m.pinRetries) && m.pinRetries >= 0 && m.pinRetries < 100 ? m.pinRetries : -1}
+}
+
+// The companion's waiting-notice token: exactly notices.new_token's form (`auth-` + 4 lowercase
+// hex digits), because it becomes an argv element of `omarchy-shell notifications dismiss`.
+function validNoticeToken(t) {
+  return typeof t === "string" && /^auth-[0-9a-f]{4}$/.test(t)
+}
+
+// Whether the card, now visible for the active request, takes down its waiting toast: it has a
+// valid token, a real request is active (not closing, not a preview), and this token was not
+// dismissed already.
+function dismissNoticeOnShow(o) {
+  if (o.previewing || o.closing || !o.active) return false
+  return validNoticeToken(o.token) && o.dismissed !== o.token
+}
+
+// The companion state to keep when it says `said`. A card that has appeared stays until the
+// request ends, so a later "waiting" is not taken (dialogVisible then needs no "appeared" latch,
+// which was a binding loop: the latch was set from dialogVisible's own change signal). Safe
+// without the latch: an appeared card was shown by pamSeen (sticky), or by a state other than
+// "waiting"/"cancelled" or by the hold-back ending (holding never turns true again in a request).
+function companionStateAfter(current, said, appeared) {
+  if (appeared && said === "waiting") return current === "waiting" ? "turn" : current
+  return said
 }
 
 // Whether the card (its window) is up. companion: "" (started, nothing said yet), "none" (no
@@ -452,6 +476,9 @@ if (typeof module !== "undefined") {
     companionStartLine: companionStartLine,
     companionMessage: companionMessage,
     cardVisible: cardVisible,
+    validNoticeToken: validNoticeToken,
+    dismissNoticeOnShow: dismissNoticeOnShow,
+    companionStateAfter: companionStateAfter,
     inputGuardMs: inputGuardMs,
     queueEntries: queueEntries,
     nextLine: nextLine,

@@ -14,7 +14,11 @@ stdin (from the card):  first line  {"cookie": "...", "label": "Authorize runnin
                         EOF         the flow ended
 stdout (to the card), one JSON line per change ("done" once, at EOF, when the flow really ended):
                         {"state": "starting"|"waiting"|"turn"|"cancelled"|"done", "place": 2,
-                         "blockedBy": "Brave (brave, pid 4120)", "waitedMs": 1800, "reason": "..."}
+                         "blockedBy": "Brave (brave, pid 4120)", "waitedMs": 1800, "reason": "...",
+                         "token": "auth-0b1c"}
+                        "token" is the request's waiting-notice token (`auth-` + 4 hex digits) on every
+                        line once the request is registered; the card dismisses that toast when it
+                        appears (`omarchy-shell notifications dismiss <token>`).
 
 Rules:
 - until this request's current helper is claimed and its root waiter (auth-turn-pam) is seen
@@ -161,7 +165,8 @@ class Session:
             return
         self.shown = (state, place, blocked_by, reason, bio, tries)
         self.emit({"state": state, "place": place, "blockedBy": blocked_by,
-                   "waitedMs": round(self._waited() * 1000), "reason": reason, "bio": bio, "pinRetries": tries})
+                   "waitedMs": round(self._waited() * 1000), "reason": reason, "bio": bio, "pinRetries": tries,
+                   "token": self.notice.token})
 
     def _ours_use_the_key(self, world: World) -> bool:
         """The scan classifies any key use for one of this request's listed helpers (F07): its flock,
@@ -436,7 +441,8 @@ def run(stdin: int = 0, stdout: int = 1) -> int:
             entry = tl.register_polkit(os.getpid(), first["label"], "", agent=(agent.pid, agent.start),
                                        token=token, limit=settings.seconds("polkit_limit"))
         except Exception as e:  # a companion that cannot register shows the card
-            emit({"state": "turn", "place": 0, "blockedBy": "", "waitedMs": 0, "reason": f"no entry: {e}"})
+            emit({"state": "turn", "place": 0, "blockedBy": "", "waitedMs": 0, "reason": f"no entry: {e}",
+                  "token": token})
             return 1
         click = [str(ENTRY), "cancel", "--seq", str(entry["seq"]), "--start", str(entry["pid_start"])]
 

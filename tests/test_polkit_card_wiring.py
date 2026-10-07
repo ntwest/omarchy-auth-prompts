@@ -103,7 +103,7 @@ def test_a_new_request_holds_its_window_back_while_the_companion_confirms() -> N
     assert "holdingBack = true" in begin
     assert "holdBackTimer.restart()" in begin
     assert begin.index("holdingBack = true") < begin.index("startCompanion(")
-    assert "companion: companionState, holding: holdingBack," in QML
+    assert "companion: companionState, holding: holdingBack})" in QML
     assert "interval: PolkitModel.holdBackMs()" in QML
     assert "onTriggered: root.holdingBack = false" in QML
     assert "armInputGuard()" in body("onDialogVisibleChanged")
@@ -117,14 +117,34 @@ def test_a_card_that_appeared_stays_until_the_request_ends() -> None:
     """Controller ruling on v2.3: a companion's "waiting" after the card appeared never hides it; the
     flag is set whenever the window appears, reset only when a new request begins, and never by
     what the companion says."""
-    assert "appeared: cardAppeared})" in QML
+    # No binding loop: dialogVisible does not read the latch that its own change signal sets.
+    binding = QML[QML.index("readonly property bool dialogVisible"):QML.index("// We show one method at a time")]
+    assert "cardAppeared" not in binding
     shown = body("onDialogVisibleChanged")
     assert shown.index("cardAppeared = true") < shown.index("armInputGuard()")
     begin = body("beginFlow")
     assert begin.index("cardAppeared = false") < begin.index("startCompanion(")
-    assert begin.index("if (dialogVisible) cardAppeared = true") > begin.index("pamEvent()")
-    assert "cardAppeared" not in body("companionSaid")
+    assert begin.index("if (dialogVisible) {") > begin.index("pamEvent()")
+    said = body("companionSaid")
+    assert "PolkitModel.companionStateAfter(companionState, msg.state, cardAppeared)" in said
+    assert "cardAppeared =" not in said
     assert "cardAppeared" not in body("cancelFromCompanion")
+
+
+def test_the_card_dismisses_its_requests_waiting_notice_when_it_appears() -> None:
+    """Live fix 1: any show of the card for the active request takes the companion's toast down
+    (by its validated token, never in a preview); the companion's own later dismiss gets `none`."""
+    assert "dismissWaitingNotice()" in body("onDialogVisibleChanged")
+    begin = body("beginFlow")
+    assert begin.index("if (dialogVisible) {") < begin.index("dismissWaitingNotice()")
+    assert "dismissWaitingNotice()" in body("companionSaid")        # a token learned after the show
+    fn = body("dismissWaitingNotice")
+    assert "PolkitModel.dismissNoticeOnShow(" in fn
+    assert "previewing: previewing" in fn
+    assert 'command: ["omarchy-shell", "notifications", "dismiss", root.dismissedToken]' in QML
+    reset = body("resetSnapshot")
+    assert 'companionToken = ""' in reset
+    assert 'dismissedToken = ""' in reset
 
 
 def test_the_hold_back_starts_when_a_request_becomes_active_and_ends_with_it() -> None:
