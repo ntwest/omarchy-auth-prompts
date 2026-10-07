@@ -479,6 +479,54 @@ class TurnList:
             self._write(self._path(seq), json.dumps(entry))
             return True
 
+    def _mark(self) -> tuple[int, int]:
+        """The helper high-water mark: (start ticks, connection counter) of the newest helper any
+        request has claimed."""
+        data = _read_small(self.dir / ".helpers", 64)
+        try:
+            start, nr = (int(x) for x in (data or b"").decode().split())
+        except ValueError:
+            return 0, 0
+        return start, nr
+
+    def claim_helpers(self, seq: int, candidates: Sequence[tuple[int, int, int]], *,
+                      state: PolkitState | None = None) -> PolkitEntry | None:
+        """Add to request `seq` the candidate helpers (pid, start, counter) that are its own; set
+        `state` in the same write (so its waiter never sees the helper listed with a stale state).
+
+        The caller passes only helpers of its own agent and uid. A candidate is taken when no entry
+        lists it, it is newer than the high-water mark, and newer than every helper a tombstone of
+        the same agent lists (a lingering helper of an earlier request is never adopted, and the
+        next request's own helper, which starts before that tombstone is written, still is). The
+        first claim takes only the newest candidate; later ones (a wrong password restarts the PAM
+        session on the same request) only candidates newer than the request's current helper.
+        Order and "newest" are by (start ticks, counter), the waiter's `current_key`. The mark
+        advances. None if `seq` is gone or a tombstone (a tombstone never claims)."""
+        with self.locked():
+            entry = read_entry(self._path(seq))
+            if entry is None or entry["kind"] != "polkit" or is_tombstone(entry):
+                return None
+            everything = self._all()
+            listed = {(h[0], h[1]) for e in everything if e["kind"] == "polkit" for h in e["helpers"]}
+            floor = max(((h[1], h[2]) for e in everything if e["kind"] == "polkit" and is_tombstone(e)
+                         and e["agent"][0] == entry["agent"][0] for h in e["helpers"]), default=(0, 0))
+            mark = max(self._mark(), floor)
+            new = sorted((c for c in candidates if (c[0], c[1]) not in listed and (c[1], c[2]) > mark),
+                         key=lambda c: (c[1], c[2]))
+            if entry["helpers"]:
+                newest = max((h[1], h[2]) for h in entry["helpers"])
+                new = [c for c in new if (c[1], c[2]) > newest]
+            else:
+                new = new[-1:]
+            if new:
+                entry["helpers"] = [*entry["helpers"], *([pid, start, nr] for pid, start, nr in new)]
+                self._write(self.dir / ".helpers", f"{new[-1][1]} {new[-1][2]}")
+            if new or state is not None:
+                if state is not None:
+                    entry["state"] = state
+                self._write(self._path(seq), json.dumps(entry))
+            return entry
+
     def get(self, seq: int) -> AnyEntry | None:
         return read_entry(self._path(seq))
 

@@ -177,6 +177,17 @@ def test_no_fido_node_no_scan(fake: FakeSystem, tmp_path: Path) -> None:
     assert keyuse.look([], UID).users == ()
 
 
+def test_helper_procs_carry_their_agent(world: World) -> None:
+    world.proc(70, "polkit-agent-helper-1", uid=0, start=60, cgroup=UNIT.format(nr=41, uid=UID))
+    world.proc(71, "polkit-agent-helper-1", uid=0, start=61, cgroup=UNIT.format(nr=42, uid=1001))
+    world.proc(72, "polkit-agent-helper-1", uid=0, start=62, cgroup="0::/odd")   # counted busy, not claimable
+    [h] = keyuse.helper_procs(procs.scan(), UID)
+    assert (h.pid, h.start, h.unit.nr, h.unit.peer, h.waiter) == (70, 60, 41, 1139633, False)
+    world.proc(75, "auth-turn-pam", ppid=70, uid=0)                       # its root waiter runs
+    [h] = keyuse.helper_procs(procs.scan(), UID)
+    assert h.waiter
+
+
 def test_every_fido_node_counts_and_a_keyboard_never_does(world: World, fake: FakeSystem) -> None:
     second = fake.hidraw("hidraw5", FIDO)                      # a second key plugged in while waiting
     keyboard = fake.hidraw("hidraw0", bytes([0x05, 0x01, 0x09, 0x06]))

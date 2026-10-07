@@ -184,6 +184,27 @@ def unlisted_helpers(table: procs.Table, entries: Sequence[AnyEntry], uid: int) 
             for p in busy.polkit_helpers(table, uid) if (p.pid, p.start) not in listed]
 
 
+@dataclass(frozen=True)
+class HelperProc:
+    pid: int
+    start: int
+    unit: HelperUnit
+    waiter: bool = False     # its root PAM waiter (auth-turn-pam) runs under it right now
+
+
+def helper_procs(table: procs.Table, uid: int) -> list[HelperProc]:
+    """This user's live polkit helpers with a readable unit name (the agent pid is in it), and
+    whether the root waiter runs under each (a root process's stat and comm are world-readable)."""
+    found: list[HelperProc] = []
+    for p in busy.polkit_helpers(table, uid):
+        unit = parse_helper_unit(procs.cgroup(p.pid))
+        if unit is not None and unit.uid == uid:
+            waiter = any((c := table.live(child)) is not None and c.comm == WAITER_COMM
+                         for child in table.children.get(p.pid, []))
+            found.append(HelperProc(pid=p.pid, start=p.start, unit=unit, waiter=waiter))
+    return found
+
+
 @dataclass
 class Debounce:
     """For cancelling only: an open shorter than one scan is ignored unless it is still there at

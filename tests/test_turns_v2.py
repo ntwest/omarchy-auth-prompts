@@ -387,6 +387,84 @@ def test_many_concurrent_registrations_with_polkit(tmp_path: Path) -> None:
     assert seqs == list(range(seqs[0], seqs[0] + 5))
 
 
+# ---- helper claiming ------------------------------------------------------------------------
+
+def test_claim_helpers_by_counter_and_high_water_mark(tmp_path: Path) -> None:
+    tl = turns.TurnList(tmp_path / "q")
+    a = polkit(tl)
+    claimed = tl.claim_helpers(a["seq"], [(69, 400, 40), (70, 500, 41)])
+    assert claimed is not None
+    assert claimed["helpers"] == [[70, 500, 41]]                  # the first claim: the newest only
+    assert (tl.dir / ".helpers").read_text() == "500 41"
+    again = tl.claim_helpers(a["seq"], [(70, 500, 41), (71, 600, 42)])   # a wrong-password restart
+    assert again is not None
+    assert again["helpers"] == [[70, 500, 41], [71, 600, 42]]
+    b = polkit(tl)
+    late = tl.claim_helpers(b["seq"], [(70, 500, 41), (71, 600, 42), (69, 400, 40)])
+    assert late is not None
+    assert late["helpers"] == []                  # listed elsewhere, or older than the mark: an orphan
+    reset = tl.claim_helpers(b["seq"], [(80, 900, 0)])   # the helper socket restarted: counter at 0
+    assert reset is not None
+    assert reset["helpers"] == [[80, 900, 0]]
+
+
+def test_claim_sets_the_state_in_the_same_write(tmp_path: Path) -> None:
+    tl = turns.TurnList(tmp_path / "q")
+    a = polkit(tl)
+    claimed = tl.claim_helpers(a["seq"], [(70, 500, 41)], state="turn")
+    assert claimed is not None
+    assert (claimed["state"], claimed["helpers"]) == ("turn", [[70, 500, 41]])
+
+
+def test_a_helper_older_than_the_last_tombstones_helpers_is_not_adopted(tmp_path: Path) -> None:
+    """System review m7: request A (cancelled while pam_u2f ran) leaves its helper alive; request
+    B's companion must not claim an even older lingering helper as its own."""
+    tl = turns.TurnList(tmp_path / "q")
+    a = polkit(tl)
+    tl.claim_helpers(a["seq"], [(70, 500, 41)])
+    tl.update_polkit(a["seq"], cancelled=True, ended=time.time())
+    (tl.dir / ".helpers").write_text("0 0")                       # whatever the mark says
+    b = polkit(tl)
+    claimed = tl.claim_helpers(b["seq"], [(69, 450, 40)])
+    assert claimed is not None
+    assert claimed["helpers"] == []
+
+
+def test_the_next_requests_helper_is_claimed_though_it_started_before_the_tombstone(tmp_path: Path) -> None:
+    """Rereview N4: Quickshell starts B's helper as A's flow completes, before A's companion reads
+    its EOF and writes the tombstone; B must still claim it."""
+    tl = turns.TurnList(tmp_path / "q")
+    a = polkit(tl)
+    tl.claim_helpers(a["seq"], [(70, 500, 41)])
+    b_helper = (71, 520, 42)                                      # started 200 ms before A's end
+    tl.update_polkit(a["seq"], cancelled=True, ended=time.time())
+    b = polkit(tl)
+    claimed = tl.claim_helpers(b["seq"], [b_helper])
+    assert claimed is not None
+    assert claimed["helpers"] == [[71, 520, 42]]
+
+
+def test_claim_in_connection_order_and_not_for_tombstones(tmp_path: Path) -> None:
+    tl = turns.TurnList(tmp_path / "q")
+    a = polkit(tl)
+    claimed = tl.claim_helpers(a["seq"], [(71, 600, 42)])
+    assert claimed is not None
+    claimed = tl.claim_helpers(a["seq"], [(72, 600, 43), (73, 600, 44)])   # same tick: counter decides
+    assert claimed is not None
+    assert claimed["helpers"] == [[71, 600, 42], [72, 600, 43], [73, 600, 44]]
+    tl.update_polkit(a["seq"], cancelled=True)
+    assert tl.claim_helpers(a["seq"], [(74, 700, 45)]) is None
+    assert tl.claim_helpers(999, [(74, 700, 45)]) is None
+
+
+def test_corrupt_mark_reads_as_zero(tmp_path: Path) -> None:
+    tl = turns.TurnList(tmp_path / "q")
+    a = polkit(tl)
+    (tl.dir / ".helpers").write_text("garbage")
+    claimed = tl.claim_helpers(a["seq"], [(70, 5, 1)])
+    assert claimed is not None
+    assert claimed["helpers"] == [[70, 5, 1]]
+
 
 def test_hostile_polkit_text_is_cleaned(tmp_path: Path) -> None:
     tl = turns.TurnList(tmp_path / "q")
