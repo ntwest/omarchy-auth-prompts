@@ -305,14 +305,18 @@ def test_the_lock_is_held_around_read_check_and_write(tmp_path: Path, monkeypatc
     assert oct((root / system_apply.LOCK).stat().st_mode & 0o777) == "0o600"
 
 
-def test_backups_keep_the_newest_ten(tmp_path: Path) -> None:
-    root = pam_root(tmp_path, installed(FINGER_FIRST))
+def test_backups_keep_the_first_and_the_newest_ten(tmp_path: Path) -> None:
+    """Final review 2 M-5: the first backup (install's copy of the original file) is never pruned."""
+    original = FINGER_FIRST + "# the original, before install\n"
+    root = pam_root(tmp_path, original)
+    assert system_apply.edit_pam(root, pam_edit.insert, pam_edit.after_install_problems, lambda _: None)
     for i in range(14):
         order: Order = "key-first" if i % 2 == 0 else "finger-first"
         assert auth_apply.apply(order, root, owner=os.getuid(), out=lambda _: None) == 0
     kept = backups(root)
-    assert len(kept) == system_apply.BACKUPS_KEPT == 10
-    assert kept[-1].read_text() == installed(KEY_FIRST)               # the newest: the file before the last run
+    assert len(kept) == system_apply.BACKUPS_KEPT + 1 == 11
+    assert kept[0].read_text() == original                            # the pre-install file
+    assert kept[-1].read_text() == installed(KEY_FIRST + "# the original, before install\n")   # before the last run
 
 
 def test_a_failed_restore_says_so_and_never_raises(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

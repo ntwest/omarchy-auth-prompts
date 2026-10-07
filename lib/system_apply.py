@@ -18,7 +18,7 @@ allow_active yes; org.ntw.auth-prompts.pin-off (auth-prompts-pin-off) is auth_ad
 
 Every change to polkit-1 holds an exclusive flock on /var/lib/omarchy-auth-prompts/apply.lock (the
 helpers may run in parallel, without a password), writes through a temp file of its own, and keeps
-the newest BACKUPS_KEPT backups.
+the first backup (the original file) and the newest BACKUPS_KEPT backups.
 
 The PAM file is re-checked here, as root, against the same rules install.py checked; it is backed
 up under /var/lib/omarchy-auth-prompts/backups/ (not in /etc/pam.d, where every file is a PAM
@@ -302,8 +302,9 @@ def write_synced(path: Path, text: str, like: os.stat_result | None = None, mode
 
 
 def prune_backups(backups: Path, keep: int = BACKUPS_KEPT) -> None:
-    """The newest `keep` backups stay (the names sort by time)."""
-    for old in sorted(backups.glob("polkit-1.*"))[:-keep]:
+    """The first backup (the file as it was before the first install) and the newest `keep` stay (the
+    names sort by time)."""
+    for old in sorted(backups.glob("polkit-1.*"))[1:-keep]:
         old.unlink(missing_ok=True)
 
 
