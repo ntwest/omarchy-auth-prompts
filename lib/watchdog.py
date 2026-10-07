@@ -181,10 +181,10 @@ def _kill(table: procs.Table, pids: list[int], sleep: Callable[[float], None]) -
 def tell(ssh_pid: int, text: str) -> None:
     """One line on the ssh's own stderr (its terminal), opened through /proc only for this write,
     so the detached watchdog never holds the terminal or a pipe open."""
-    with contextlib.suppress(OSError):
+    with contextlib.suppress(OSError, ValueError):
         fd = os.open(f"{procs.PROC}/{ssh_pid}/fd/2", os.O_WRONLY | os.O_NONBLOCK | os.O_NOCTTY | os.O_APPEND)
         try:
-            os.write(fd, (text + "\n").encode())
+            os.write(fd, (text + "\n").encode(errors="replace"))
         finally:
             os.close(fd)
 
@@ -202,7 +202,7 @@ def wrong_pin_check(tl: TurnList, seq: int, label: str, requester: str) -> None:
     if reading.retries < entry["pin_retries"]:
         replug = reading.retries <= REPLUG_AT          # spec: the reminder at 3 tries left or fewer
         events.event("ssh-wrong-pin", notices.wrong_pin_summary(reading.retries), f"SSH login to {label}",
-                     requester, detail=notices.REPLUG if replug else "")
+                     requester, detail=notices.replug_reminder(reading.retries) if replug else "")
 
 
 def _key_taken(tl: TurnList, debounce: keyuse.Debounce) -> list[KeyBusy]:
@@ -232,8 +232,9 @@ def run(tl: TurnList, seq: int, ssh_pid: int, ssh_start: int, t: Timings,
     `taken` (tests) stands in for the key scan: outside programs that took the key. `watch` is the
     waiter between polls (default: the inotify KeyWatch, which sleeps when it cannot watch)."""
     previous = _exit_on_signals()
-    watch = watch or KeyWatch()
+    waiter = watch
     try:
+        waiter = waiter or KeyWatch()
         me = procs.stat(os.getpid())
         if me is not None:
             tl.update(seq, add_owner=(me.pid, me.start))
@@ -268,8 +269,8 @@ def run(tl: TurnList, seq: int, ssh_pid: int, ssh_start: int, t: Timings,
                             events.event("ssh-taken", notices.taken_summary(entry, name),
                                          f"SSH login to {label}", requester)
                         return "taken"
-                watch.ensure(keys.watch_paths())
-                woke = watch.wait(t.poll)
+                waiter.ensure(keys.watch_paths())
+                woke = waiter.wait(t.poll)
                 continue
             if action == "kill":
                 _kill(table, [*obs.helpers, ssh_pid], sleep)
@@ -278,10 +279,16 @@ def run(tl: TurnList, seq: int, ssh_pid: int, ssh_start: int, t: Timings,
             elif state.asked_after_helper:
                 # The ssh ended after the PIN, or the turn ends with it still alive (it moved on to
                 # another key or a password): read the tries now, inside the turn.
-                wrong_pin_check(tl, seq, label, requester)
+                try:
+                    wrong_pin_check(tl, seq, label, requester)
+                except Exception as exc:
+                    events.record("ssh-wrong-pin-error", f"SSH login to {label}", requester,
+                                  f"wrong-PIN check failed: {type(exc).__name__}: {exc}")
             return action
     finally:
-        watch.close()
+        if waiter is not None:
+            with contextlib.suppress(Exception):
+                waiter.close()
         with contextlib.suppress(Exception):
             tl.remove(seq)
         for sig, handler in previous.items():

@@ -279,7 +279,7 @@ class FakeWatch:
 def test_an_inotify_open_scans_at_once(monkeypatch: pytest.MonkeyPatch) -> None:
     """F21: the wake-up comes from the injected waiter; with a 1000 s scan period only it can trigger the second scan."""
     monkeypatch.setenv("OMARCHY_AUTH_TURN_KEY_SCAN", "1000")
-    ssh = subprocess.Popen(["sleep", "60"])
+    ssh = subprocess.Popen(["sleep", "60"], stderr=subprocess.DEVNULL)
     try:
         me = procs.stat(ssh.pid)
         assert me is not None
@@ -510,4 +510,94 @@ def test_replug_reminder_at_three_tries_left(fake: FakeSystem, tmp_path: Path, m
         text = sent.read_text()
         assert f"{left} tries left" in text
         assert ("replug" in text.lower()) == (left <= 3)
+        if left <= 3:
+            assert f"Only {left} tries left: after three wrong PINs in a row" in text
+            assert "Three wrong PINs in a row:" not in text
         sent.unlink()
+
+
+def test_tell_survives_a_non_utf8_name(fake: FakeSystem, tmp_path: Path) -> None:
+    tty = tmp_path / "tty"
+    tty.write_text("")
+    fake.process(700, "ssh", fds={"2": tty})
+    watchdog.tell(700, "auth-turn: cancelled: security key taken by bad\udcffname")
+    assert tty.read_bytes().startswith(b"auth-turn: cancelled: security key taken by bad")
+
+
+def test_a_failing_pin_check_is_recorded_and_the_turn_is_still_released(
+        monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    tl = turns.TurnList()
+    entry = tl.register("ssh", os.getpid(), "root@h", "test")
+
+    def broken(tl_: turns.TurnList, seq: int, label: str, requester: str) -> None:
+        raise RuntimeError("boom")
+
+    def none() -> list[turns.KeyBusy]:
+        return []
+
+    script = iter([obs(helper=True), obs(prompt=True), obs(alive=False)])
+
+    def observe(table: procs.Table, pid: int, start: int) -> Observation:
+        return next(script)
+
+    monkeypatch.setattr(watchdog, "observe", observe)
+    monkeypatch.setattr(watchdog, "wrong_pin_check", broken)
+    assert watchdog.run(tl, entry["seq"], os.getpid(), 1, T, sleep=lambda _: None, taken=none,
+                        watch=FakeWatch()) == "release"
+    assert tl.live() == []
+    logged = json.loads((tmp_path / "state/events.log").read_text().splitlines()[-1])
+    assert logged["kind"] == "ssh-wrong-pin-error"
+    assert "boom" in logged["detail"]
+
+
+FIDO_DESCRIPTOR = bytes([0x06, 0xD0, 0xF1, 0x09, 0x01])
+
+
+def _scan_world(fake: FakeSystem, tmp_path: Path) -> tuple[subprocess.Popen[bytes], turns.TurnList, int, Path]:
+    """A real `sleep` standing in as the ssh, with fake /proc entries; the real key scan (no `taken`)."""
+    node = fake.hidraw("hidraw2", FIDO_DESCRIPTOR)
+    ssh = subprocess.Popen(["sleep", "60"], stderr=subprocess.DEVNULL)
+    env = {"OMARCHY_AUTH_PROMPTS_RUNTIME": str(tmp_path / "rt")}
+    fake.process(ssh.pid, "ssh", start_ticks=777, uid=os.getuid(), env=env, wchan="poll_schedule_timeout")
+    fake.process(os.getpid(), "auth-turn", start_ticks=800, uid=os.getuid(), env=env)
+    tl = turns.TurnList()
+    entry = tl.register("ssh", ssh.pid, "root@h", "test")
+    return ssh, tl, entry["seq"], node
+
+
+@pytest.mark.parametrize("who", ["helper", "own child"])
+def test_our_own_processes_holding_the_key_never_cancel(fake: FakeSystem, tmp_path: Path,
+                                                        monkeypatch: pytest.MonkeyPatch, who: str) -> None:
+    monkeypatch.setenv("OMARCHY_AUTH_TURN_KEY_SCAN", "0")
+    ssh, tl, seq, node = _scan_world(fake, tmp_path)
+    try:
+        env = {"OMARCHY_AUTH_PROMPTS_RUNTIME": str(tmp_path / "rt")}
+        parent = ssh.pid if who == "helper" else os.getpid()
+        fake.process(4000, "fido2-token", ppid=parent, uid=os.getuid(), fds={"5": node}, env=env)
+        t = Timings(grace=0.4, idle=2, cap=600, kill_cap=180, poll=0.05)
+        assert watchdog.run(tl, seq, ssh.pid, 777, t, taken=None, watch=FakeWatch()) == "release"
+    finally:
+        ssh.kill()
+        ssh.wait()
+
+
+@pytest.mark.xdist_group("timing")
+def test_an_outside_program_holding_the_key_across_two_scans_cancels(fake: FakeSystem, tmp_path: Path,
+                                                                    monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("OMARCHY_AUTH_TURN_KEY_SCAN", "0")
+    ssh, tl, seq, node = _scan_world(fake, tmp_path)
+    try:
+        env = {"OMARCHY_AUTH_PROMPTS_RUNTIME": str(tmp_path / "rt")}
+        fake.process(4120, "brave", uid=os.getuid(), fds={"5": node}, env=env)
+        tty = tmp_path / "tty"
+        tty.write_text("")
+        (fake.proc / str(ssh.pid) / "fd" / "2").symlink_to(tty)
+        t = Timings(grace=30, idle=2, cap=600, kill_cap=180, poll=0.05)
+        assert watchdog.run(tl, seq, ssh.pid, 777, t, taken=None, watch=FakeWatch()) == "taken"
+        logged = json.loads((tmp_path / "state/events.log").read_text().splitlines()[-1])
+        assert logged["kind"] == "ssh-taken"
+        assert "security key taken by Brave\n" in tty.read_text()
+    finally:
+        if ssh.poll() is None:
+            ssh.kill()
+        ssh.wait()

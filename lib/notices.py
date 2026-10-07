@@ -29,7 +29,6 @@ if TYPE_CHECKING:
     from turns import AnyEntry, Verdict
 
 WORD = {"polkit": "Authorization", "pkexec": "Authorization", "ssh": "SSH login"}
-REPLUG = "Three wrong PINs in a row: unplug and replug the key before the next try."
 
 
 def new_token() -> str:
@@ -112,6 +111,12 @@ def taken_summary(entry: AnyEntry, name: str) -> str:
 
 def wrong_pin_summary(retries: int) -> str:
     return f"Wrong PIN for your security key: {retries} {'try' if retries == 1 else 'tries'} left"
+
+
+def replug_reminder(retries: int) -> str:
+    """Shown with a wrong-PIN notice once 3 or fewer tries are left."""
+    return (f"Only {retries} {'try' if retries == 1 else 'tries'} left: after three wrong PINs in a row "
+            "the key needs unplugging and replugging before the next try.")
 
 
 def _markers() -> Path:
