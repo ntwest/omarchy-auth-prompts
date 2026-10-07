@@ -844,9 +844,18 @@ def test_the_tries_are_read_at_the_turn_before_pam_u2f_runs_and_said(tmp_path: P
     assert h.out[0]["pinRetries"] == -1
 
 
-def test_no_read_without_the_pin_or_without_a_waiter_holding_pam_u2f(tmp_path: Path) -> None:
+def test_a_request_ready_at_once_reads_the_tries_before_turn(tmp_path: Path) -> None:
+    """The installed waiter holds pam_u2f back until the entry says `turn`, claimed or not."""
     h, key = pin_harness(tmp_path)
-    h.tick(helpers=[MINE])                                       # ready at once: nothing holds pam_u2f yet
+    h.tick()                                                     # ready at once, no helper claimed yet
+    assert key.read_while == ["waiting"]                         # read before `turn` was written
+    assert (h.out[-1]["state"], h.out[-1]["pinRetries"]) == ("turn", 3)
+
+
+def test_no_read_without_the_pin_or_without_the_waiter(tmp_path: Path) -> None:
+    h, key = pin_harness(tmp_path)
+    h.session.may_hide = (False, "the PAM waiter is not installed")
+    h.tick(helpers=[MINE])                                       # no waiter: nothing holds pam_u2f back
     assert key.read_while == []
     assert h.out[-1]["pinRetries"] == -1
     h, key = pin_harness(tmp_path / "b")
@@ -872,6 +881,7 @@ def test_a_wrong_pin_rereads_inside_the_turn_with_the_shared_rule(tmp_path: Path
 def test_pin_failed_without_a_turn_reading_does_nothing(tmp_path: Path) -> None:
     h, key = pin_harness(tmp_path)
     h.session.line("pin-failed")                                 # not the turn
+    h.session.read_key = lambda: None                            # no single key to read
     h.tick(helpers=[MINE])                                       # the turn, but no reading
     h.session.line("pin-failed")
     assert key.rereads == []

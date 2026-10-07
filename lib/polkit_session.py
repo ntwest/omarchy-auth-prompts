@@ -257,8 +257,10 @@ class Session:
             return
         v = ready(me, live, busy=world.look.busy())
         if v.ready:
-            if self.pin and self._current_waiter_runs(world):
-                self._read_tries()       # the waiter still holds pam_u2f back: the key is ours alone
+            if self.pin and (self.may_hide[0] or self._current_waiter_runs(world)):
+                # The installed waiter holds pam_u2f back until this entry says `turn` (and waits for
+                # its claim), even for a request ready at once: the key is ours alone.
+                self._read_tries()
             self._claim(world, state="turn")
             self.go("ready")
             return

@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import os
 from typing import TYPE_CHECKING
 
 import events
@@ -61,8 +62,7 @@ def test_no_drop_or_another_plug_says_nothing(monkeypatch: pytest.MonkeyPatch, p
     assert posted == []
 
 
-def test_the_watchdog_uses_the_shared_rule(monkeypatch: pytest.MonkeyPatch, tmp_path: object) -> None:
-    del tmp_path
+def test_the_watchdog_uses_the_shared_rule(monkeypatch: pytest.MonkeyPatch) -> None:
     seen: list[tuple[object, ...]] = []
 
     def reread(*args: object) -> None:
@@ -70,8 +70,6 @@ def test_the_watchdog_uses_the_shared_rule(monkeypatch: pytest.MonkeyPatch, tmp_
 
     monkeypatch.setattr(wrong_pin, "reread", reread)
     tl = turns.TurnList()
-    import os
-
     e = tl.register("ssh", os.getpid(), "root@h", "claude (pid 1)")
     tl.update(e["seq"], state="active", pin_retries=8, pin_plug="boot:1:7")
     watchdog.wrong_pin_check(tl, e["seq"], "root@h", "claude (pid 1)")

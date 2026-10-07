@@ -508,3 +508,16 @@ BOTH_ACTIONS = ["org.ntw.auth-prompts.apply", "org.ntw.auth-prompts.pin-off"]
 ])
 def test_the_actions_installed_for_each_file(text: str, wanted: list[str]) -> None:
     assert sorted(system_apply.wanted_actions(text)) == wanted
+
+
+@pytest.mark.parametrize(("data", "needs"), [
+    ("ntw:k,p,es256,+presence+pin\n", True),
+    ("ntw:k,p,es256,+presence\n", False),
+    ("ntw:k,p,es256,+presence:k2,p2,es256,+pin\n", True),     # a second credential
+    ("ntw:k,p,es256,+presence+pinning\n", False),             # an option that only contains "pin"
+    ("ntw:pin,pin,es256,+presence\n", False),                 # "pin" in a handle or key is not an option
+    ("ntw:k,p,es256\n", False),                               # no options field
+    ("# +pin\n", False),
+])
+def test_pin_off_reads_each_credentials_options_exactly(data: str, needs: bool) -> None:
+    assert auth_apply.needs_pin(data) is needs

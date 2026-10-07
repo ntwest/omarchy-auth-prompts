@@ -630,6 +630,15 @@ function nextPinStep(o) {
   return {kind: ""}
 }
 
+// The PIN setting changed: what was applied or attempted for the old value no longer counts (no false
+// drift alarm after off -> required). Returns a copy without the PIN's keys.
+function forgetPin(map) {
+  var out = Object.assign({}, map || {})
+  delete out.pin
+  delete out.pinDrift
+  return out
+}
+
 // A refusal is waiting for the key's reading to change: the plugin keeps checking.
 function pinRefusalPending(o) {
   var p = (o || {}).probe || authProbe("")
@@ -643,6 +652,7 @@ if (typeof module !== "undefined") {
     pinAnswerFailed: pinAnswerFailed,
     pinSetting: pinSetting,
     nextPinStep: nextPinStep,
-    pinRefusalPending: pinRefusalPending
+    pinRefusalPending: pinRefusalPending,
+    forgetPin: forgetPin
   })
 }

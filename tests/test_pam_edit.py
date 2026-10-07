@@ -428,3 +428,11 @@ def test_an_include_before_our_line_never_hides(above: str, fake: FakeSystem, tm
 
 def test_an_include_after_pam_u2f_does_not_matter() -> None:
     assert not pam_edit.analyse(pam_edit.insert(TOWER) + "auth include system-auth\n@include x\n").talker_first
+
+
+def test_a_bracketed_pam_u2f_argument_refuses_the_pin() -> None:
+    """The PIN edit only understands plain options: a `[` among the arguments is left alone."""
+    text = FIDO2_ONLY.replace("cue", "cue [foo=bar]")
+    assert pam_edit.pin_of(text) is None
+    assert pam_edit.pin_problems(text)
+    assert pam_edit.set_pin(text, "required") == text

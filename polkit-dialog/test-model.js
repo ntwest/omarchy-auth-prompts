@@ -375,4 +375,10 @@ check(m.nextAuthStep(Object.assign({attempted: {}}, both, {probe: probe({order: 
 check(m.nextAuthStep(Object.assign({attempted: {}}, both, {probe: probe({order: "finger-first", orderReady: false})})).key, "pin", "an order the helper would refuse never blocks the PIN")
 check(m.nextAuthStep(Object.assign({attempted: {}}, both, {settings: {order: "key-first", pin: "off"}, probe: probe({order: "finger-first", orderReady: true, pin: "required"})})).key, "order", "the PIN never blocks the order")
 check(m.authStepNotice(pin({}), 0).summary, "Security key PIN on for polkit", "success")
+// the PIN setting changed: no false drift alarm after off -> required
+check(JSON.stringify(m.forgetPin({pin: "required", pinDrift: "notified", order: "key-first", pinRefused: "x"})),
+      JSON.stringify({order: "key-first", pinRefused: "x"}), "forgetPin drops only pin and pinDrift")
+check(m.forgetPin(null) !== null, true, "forgetPin of nothing")
+check(pin({applied: m.forgetPin({pin: "required"})}).kind, "run", "after off -> required: applied again, no drift")
+check(pin({applied: m.forgetPin({pin: "required"}), attempted: m.forgetPin({pin: "required", pinDrift: "notified"})}).kind, "run", "attempts forgotten too")
 console.log(passed + " model tests pass")

@@ -441,7 +441,7 @@ Replaces the v2.4/v2.5 single helper and action.
   Its `--pin off` exits 2. `org.ntw.auth-prompts.pin-off` (`auth_admin` for any, inactive and active) runs a
   separate program, `auth-prompts-pin-off` (no arguments), the only way to turn the PIN off. The program
   pkexec ran (its realpath matched the action's `exec.path`) fixes what a run may do. No argument or
-  environment is trusted. Each action's policy file is installed only while its helper has something to do.
+  environment is trusted. Each action's policy file is installed only while its helper could change something: `apply` needs an order to choose or a PIN to turn on, and `pin-off` is installed whenever the file has a single `sufficient` `pam_u2f` in a known shape (whether or not the PIN is on now, so an administrator can always turn it off).
 - **The plugin never weakens anything.** It never runs `auth-prompts-pin-off`: with `security-key-pin = "off"`
   and the file requiring the PIN, it posts the admin command. Drift, meaning a PIN this shell turned on that is
   off again, gets a critical notification and is not re-applied silently (a shell restart applies the setting

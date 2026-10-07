@@ -46,7 +46,10 @@ def test_the_pin_setting_runs_through_the_same_steps() -> None:
     """Spec v2.5/v2.6: what this shell applied is remembered (a later drift is noticed, never silently
     re-applied), and a refusal keeps the plugin checking until the key's reading changes."""
     assert "return {order: authOrderSetting, pin: authPinSetting}" in body("authSettings")
-    assert "onAuthPinSettingChanged: checkAuthSettings()" in QML
+    changed = QML[QML.index("onAuthPinSettingChanged: {"):QML.index("function authSettings")]
+    assert "authApplied = PolkitModel.forgetPin(authApplied)" in changed       # no false drift after off -> required
+    assert "authAttempted = PolkitModel.forgetPin(authAttempted)" in changed
+    assert "checkAuthSettings()" in changed
     probe = QML[QML.index("id: authProbe"):QML.index("id: authStepProc")]
     assert "applied: root.authApplied" in probe
     assert "root.authRefusalPending = PolkitModel.pinRefusalPending(state)" in probe

@@ -1,4 +1,3 @@
-
 """The wrong-PIN check after a PIN answer, inside the turn: shared by the ssh watchdog and the
 polkit companion (spec v2.5: "as the SSH watchdog does"; one copy of the rule)."""
 

@@ -219,6 +219,8 @@ def pin_of(text: str) -> Pin | None:
     if state.planned is None or not _COUNTS[state.planned][2] or state.u2f != 1:
         return None
     fields = next(f for line in text.splitlines() if is_u2f_line(line) and (f := pam_fields(line)) is not None)
+    if any("[" in a for a in fields[3]):
+        return None                  # a bracketed argument is not a shape this edit understands
     options = [a for a in fields[3] if a.startswith("pinverification=")]
     if not options:
         return "off"
@@ -242,7 +244,7 @@ def pin_problems(text: str) -> list[str]:
     if state.planned is not None and not _COUNTS[state.planned][2]:
         found.append(f"no pam_u2f line to set a PIN on (this file: {state.planned})")
     elif not found and pin_of(text) is None:
-        found.append("the pam_u2f line has a pinverification value other than 1: change it by hand")
+        found.append("the pam_u2f line has a pinverification value other than 1, or a `[` argument: change it by hand")
     return found
 
 

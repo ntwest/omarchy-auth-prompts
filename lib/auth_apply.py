@@ -72,9 +72,21 @@ def apply(order: Order | None, root: Path = Path("/"), owner: int = 0, out: Call
     return 0
 
 
+def needs_pin(data: str) -> bool:
+    """Whether any credential of the authfile (`user:keyHandle,publicKey,coseType,options[:...]`, the
+    options a `+`-separated list such as `+presence+pin`) was registered with the `pin` option."""
+    for line in data.splitlines():
+        for credential in line.split(":")[1:]:
+            fields = credential.split(",")
+            if len(fields) > 3 and "pin" in fields[3].split("+"):
+                return True
+    return False
+
+
 def pin_off_problems(text: str, root: Path, owner: int) -> list[str]:
     """pin_problems, and the authfile: a credential registered with `+pin` needs the PIN whatever the
-    line says, so turning it off would only claim to. The authfile is read as root (it is 0600)."""
+    line says, so turning it off would only claim to. The authfile is read as root (it is 0600). Per-user
+    u2f_keys files (a line without `authfile=`) are not checked."""
     found = pam_edit.pin_problems(text)
     path = pam_edit.authfile_of(text)
     if found or path is None:
@@ -87,7 +99,7 @@ def pin_off_problems(text: str, root: Path, owner: int) -> list[str]:
         return [f"cannot read the authfile {path} ({e})"]
     if st.st_uid != owner:
         return [f"the authfile {path} is not owned by uid {owner}"]
-    if "+pin" in data:
+    if needs_pin(data):
         return [f"a credential in {path} was registered with +pin (pamu2fcfg -N): pam_u2f asks for its PIN "
                 "whatever the line says; register it again without -N first"]
     return []

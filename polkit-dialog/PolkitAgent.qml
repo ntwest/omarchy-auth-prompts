@@ -923,7 +923,11 @@ Item {
   property var authStep: ({})
   property bool authStepStarted: false
   onAuthOrderSettingChanged: checkAuthSettings()
-  onAuthPinSettingChanged: checkAuthSettings()
+  onAuthPinSettingChanged: {
+    authApplied = PolkitModel.forgetPin(authApplied)
+    authAttempted = PolkitModel.forgetPin(authAttempted)
+    checkAuthSettings()
+  }
 
   function authSettings() {
     return {order: authOrderSetting, pin: authPinSetting}

@@ -127,28 +127,26 @@ def helper_sandbox_problems() -> list[str]:
             for k, v in SANDBOX_WANTED.items() if values.get(k) not in v]
 
 
-def auth_order_setting() -> str:
-    """[polkit] auth-order in ~/.config/omarchy/shell.toml (spec v2.4): "key-first", "finger-first",
-    or "" (unset or anything else: the file's order is left as it is)."""
+def _polkit_setting(key: str, allowed: tuple[str, ...]) -> str:
+    """[polkit] `key` in the user's own ~/.config/omarchy/shell.toml: one of `allowed`, or "" (unset
+    or anything else: the file is left as it is)."""
     try:
         data = tomllib.loads((Path.home() / ".config/omarchy/shell.toml").read_text())
     except (OSError, ValueError):
         return ""
     polkit: object = data.get("polkit")
-    value = cast("dict[str, object]", polkit).get("auth-order") if isinstance(polkit, dict) else None
-    return value if isinstance(value, str) and value in ("key-first", "finger-first") else ""
+    value = cast("dict[str, object]", polkit).get(key) if isinstance(polkit, dict) else None
+    return value if isinstance(value, str) and value in allowed else ""
+
+
+def auth_order_setting() -> str:
+    """[polkit] auth-order (spec v2.4): "key-first", "finger-first", or ""."""
+    return _polkit_setting("auth-order", ("key-first", "finger-first"))
 
 
 def security_key_pin_setting() -> str:
-    """[polkit] security-key-pin (spec v2.5): "required", "off", or "" (unset or anything else:
-    the file is left as it is)."""
-    try:
-        data = tomllib.loads((Path.home() / ".config/omarchy/shell.toml").read_text())
-    except (OSError, ValueError):
-        return ""
-    polkit: object = data.get("polkit")
-    value = cast("dict[str, object]", polkit).get("security-key-pin") if isinstance(polkit, dict) else None
-    return value if isinstance(value, str) and value in ("required", "off") else ""
+    """[polkit] security-key-pin (spec v2.5): "required", "off", or ""."""
+    return _polkit_setting("security-key-pin", ("required", "off"))
 
 
 def pam_text() -> str:
