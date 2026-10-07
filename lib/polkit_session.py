@@ -87,7 +87,8 @@ class Session:
     def __init__(self, tl: TurnList, entry: PolkitEntry, *, may_hide: tuple[bool, str],
                  notice: notices.WaitingNotice, emit: Callable[[dict[str, object]], None],
                  now: Callable[[], float] = time.time, claim_wait: float | None = None,
-                 cancel_ack: float | None = None, quiet: Callable[[], bool] | None = None) -> None:
+                 cancel_ack: float | None = None, quiet: Callable[[], bool] | None = None,
+                 mono: Callable[[], float] = time.monotonic) -> None:
         self.tl: TurnList = tl
         # stdin has nothing unread: checked after the scan, right before a claim. Quickshell ends a
         # flow (our EOF) before it starts the next one, so a helper seen in a scan taken while
@@ -97,7 +98,11 @@ class Session:
         self.may_hide: tuple[bool, str] = may_hide
         self.notice: notices.WaitingNotice = notice
         self.emit: Callable[[dict[str, object]], None] = emit
-        self.now: Callable[[], float] = now
+        self.now: Callable[[], float] = now           # wall time: the entry's since/deadline, reports
+        # claim_wait and cancel_ack are timed on a monotonic clock from construction, so a wall-clock
+        # step cannot keep claims open or hold a cancel back.
+        self.mono: Callable[[], float] = mono
+        self.born: float = mono()
         self.claim_wait: float = settings.seconds("claim_wait") if claim_wait is None else claim_wait
         self.cancel_ack: float = settings.seconds("cancel_ack") if cancel_ack is None else cancel_ack
         self.state: str = "starting"
@@ -111,6 +116,9 @@ class Session:
     def seq(self) -> int:
         return self.entry["seq"]
 
+    def _age(self) -> float:
+        return self.mono() - self.born
+
     def _waited(self) -> float:
         return max(0.0, self.now() - self.entry["since"])
 
@@ -122,9 +130,11 @@ class Session:
                    "waitedMs": round(self._waited() * 1000), "reason": reason})
 
     def _ours_use_the_key(self, world: World) -> bool:
-        """One of this request's helpers holds the key's flock or has a FIDO node open (F07)."""
+        """The scan classifies any key use for one of this request's listed helpers (F07): its flock,
+        a queued flock, or an open node, whatever the label (a root helper's fds are not readable;
+        keyuse labels a polkit helper `waiting` as a libfido2 program)."""
         mine = {(pid, start) for pid, start, _ in self.entry["helpers"]}
-        return any(u.use in ("lock", "open") and (u.pid, u.start) in mine for u in world.look.users)
+        return any((u.pid, u.start) in mine for u in world.look.users)
 
     def _current_waiter_runs(self, world: World) -> bool:
         """The request's current helper (newest by pam_waiter.current_key) is alive and its root
@@ -135,12 +145,17 @@ class Session:
         return any(h.pid == pid and h.start == start and h.unit.nr == nr and h.waiter for h in world.helpers)
 
     def _may_claim(self) -> bool:
-        """Only while this request can still have new helpers of its own: before the turn, or in it
-        for `claim_wait` after a PAM restart (a wrong password). Never after a cancel or the end, so
-        a finishing companion cannot take the next request's helper."""
+        """Only while this request can still have new helpers of its own: before the turn; in the
+        turn while no helper is listed yet and `claim_wait` has not passed (a turn reached before its
+        helper existed); or in it for `claim_wait` after a PAM restart (a wrong password). Never after
+        a cancel or the end, so a finishing companion cannot take the next request's helper."""
         if self.state in ("starting", "waiting"):
             return True
-        return self.state == "turn" and self.restart_at is not None and self.now() - self.restart_at < self.claim_wait
+        if self.state != "turn":
+            return False
+        if not self.entry["helpers"] and self._age() < self.claim_wait:
+            return True
+        return self.restart_at is not None and self._age() - self.restart_at < self.claim_wait
 
     def go(self, reason: str) -> None:
         """The turn for good: the card shows (the waiter sees state "turn" and runs pam_u2f)."""
@@ -160,13 +175,13 @@ class Session:
         if self.state in ("cancelled", "done"):
             return
         self.state = "cancelled"
-        self.cancel_at = self.now()
+        self.cancel_at = self._age()
         label, requester = self.entry["label"], self.entry["requester"]
+        self._say("cancelled", blocked_by=notices.blocker(v) if v is not None else taker, reason=reason)
         if reason == "limit" and v is not None:
             events.event("polkit-limit", notices.limit_summary(self.entry, v, self._waited()), label, requester)
         elif reason == "taken":
             events.event("polkit-taken", notices.taken_summary(self.entry, taker), label, requester)
-        self._say("cancelled", blocked_by=notices.blocker(v) if v is not None else taker, reason=reason)
         self.notice.close(wait=False)
 
     def _mark_cancelled(self) -> None:
@@ -187,7 +202,7 @@ class Session:
         if self.finished:
             return
         if self.state == "cancelled":
-            if self.cancel_at is not None and self.now() - self.cancel_at >= self.cancel_ack:
+            if self.cancel_at is not None and self._age() - self.cancel_at >= self.cancel_ack:
                 self._mark_cancelled()
             return
         current = self.tl.get(self.seq)
@@ -216,7 +231,7 @@ class Session:
         elif not self.may_hide[0]:
             self.go(self.may_hide[1])
         elif not self._current_waiter_runs(world):
-            if self._waited() < self.claim_wait:
+            if self.state != "waiting" and self._age() < self.claim_wait:
                 self.show("no helper with a running waiter claimed yet")
             else:
                 self.go("no helper claimed" if not self.entry["helpers"] else "the PAM waiter is not running")
@@ -236,7 +251,7 @@ class Session:
         if word == "pam" and self.state in ("starting", "waiting"):
             self.go("pam")
         elif word == "restart":
-            self.restart_at = self.now()
+            self.restart_at = self._age()
         elif word == "cancel":
             self.cancel("user")
 
@@ -338,31 +353,34 @@ def run(stdin: int = 0, stdout: int = 1) -> int:
         emit({"state": "turn", "place": 0, "blockedBy": "", "waitedMs": 0, "reason": "no start line"})
         return 2
     signal.signal(signal.SIGTERM, _term)
-    tl = TurnList()
-    me = procs.stat(os.getpid())
-    agent = procs.stat(os.getppid())
-    if me is None or agent is None:
-        emit({"state": "turn", "place": 0, "blockedBy": "", "waitedMs": 0, "reason": "no process"})
-        return 1
-    try:
-        prune_stale(tl)
-        token = notices.new_token()
-        entry = tl.register_polkit(os.getpid(), first["label"], "", agent=(agent.pid, agent.start),
-                                   token=token, limit=settings.seconds("polkit_limit"))
-    except Exception as e:  # a companion that cannot register shows the card
-        emit({"state": "turn", "place": 0, "blockedBy": "", "waitedMs": 0, "reason": f"no entry: {e}"})
-        return 1
-    click = [str(ENTRY), "cancel", "--seq", str(entry["seq"]), "--start", str(entry["pid_start"])]
-    def quiet() -> bool:
-        return not select.select([stdin], [], [], 0)[0]
-
-    session = Session(tl, entry, may_hide=system_checks.may_hide(agent=agent.pid),
-                      notice=notices.WaitingNotice(token, click), emit=emit, quiet=quiet)
-    uid = os.getuid()
-    debounce = keyuse.Debounce()
-    watch = KeyWatch()
+    session: Session | None = None
+    watch: KeyWatch | None = None
     eof = False
     try:
+        tl = TurnList()
+        agent = procs.stat(os.getppid())
+        if agent is None:
+            emit({"state": "turn", "place": 0, "blockedBy": "", "waitedMs": 0, "reason": "no process"})
+            return 1
+        prune_stale(tl)
+        token = notices.new_token()
+        try:
+            entry = tl.register_polkit(os.getpid(), first["label"], "", agent=(agent.pid, agent.start),
+                                       token=token, limit=settings.seconds("polkit_limit"))
+        except Exception as e:  # a companion that cannot register shows the card
+            emit({"state": "turn", "place": 0, "blockedBy": "", "waitedMs": 0, "reason": f"no entry: {e}"})
+            return 1
+        click = [str(ENTRY), "cancel", "--seq", str(entry["seq"]), "--start", str(entry["pid_start"])]
+
+        def quiet() -> bool:
+            # Only the pipe is checked: a partial line in `pending` is ignored (the card writes whole lines).
+            return not select.select([stdin], [], [], 0)[0]
+
+        session = Session(tl, entry, may_hide=system_checks.may_hide(agent=agent.pid),
+                          notice=notices.WaitingNotice(token, click), emit=emit, quiet=quiet)
+        uid = os.getuid()
+        debounce = keyuse.Debounce()
+        watch = KeyWatch()
         lines, pending = split_lines(pending)
         for text in lines:
             session.line(text)
@@ -384,14 +402,22 @@ def run(stdin: int = 0, stdout: int = 1) -> int:
             if watch.fd in readable:
                 watch.wait(0)
     except Terminated:
-        session.fail("")
+        _failed(session, emit, "")
     except Exception as e:  # show the card; leave the entry for the waiter's fallback
-        session.fail(f"error: {e}")
+        _failed(session, emit, f"error: {e}")
     finally:
-        if eof:
+        if eof and session is not None:
             session.end()
-        watch.close()
+        if watch is not None:
+            watch.close()
     return 0
+
+
+def _failed(session: Session | None, emit: Callable[[dict[str, object]], None], reason: str) -> None:
+    if session is not None:
+        session.fail(reason)
+    elif reason:
+        emit({"state": "turn", "place": 0, "blockedBy": "", "waitedMs": 0, "reason": reason})
 
 
 def main() -> int:

@@ -125,20 +125,19 @@ def survey(minutes: float) -> int:
     return 0
 
 
+def _stats(times: list[float]) -> dict[str, float]:
+    return {"min_ms": round(min(times), 1), "median_ms": round(statistics.median(times), 1),
+            "max_ms": round(max(times), 1)}
+
+
 def probe(runs: int) -> int:
     times: list[float] = []
     for _ in range(runs):
         start = time.perf_counter()
         look()
         times.append((time.perf_counter() - start) * 1000)
-    print(json.dumps({"runs": runs, "min_ms": round(min(times), 1),
-                      "median_ms": round(statistics.median(times), 1), "max_ms": round(max(times), 1)}))
+    print(json.dumps({"runs": runs, **_stats(times)}))
     return 0
-
-
-def _stats(times: list[float]) -> dict[str, float]:
-    return {"min_ms": round(min(times), 1), "median_ms": round(statistics.median(times), 1),
-            "max_ms": round(max(times), 1)}
 
 
 def probe_companion(runs: int) -> int:

@@ -59,7 +59,8 @@ class Toasts:
 
 class Harness:
     def __init__(self, tmp_path: Path, *, may_hide: tuple[bool, str] = (True, "")) -> None:
-        self.clock: Clock = Clock()
+        self.clock: Clock = Clock()                       # wall time
+        self.mono: Clock = Clock()                        # monotonic time: never steps
         self.tl: turns.TurnList = turns.TurnList()
         self.toasts: Toasts = Toasts()
         self.out: list[dict[str, object]] = []
@@ -68,26 +69,26 @@ class Harness:
         notice = notices.WaitingNotice("auth-0b1c", ["auth-turn", "cancel"], grace=1.5,
                                        send=self.toasts.send, dismiss=self.toasts.dismiss)
         self.session: ps.Session = ps.Session(self.tl, entry, may_hide=may_hide, notice=notice,
-                                              emit=self.out.append, now=self.clock, claim_wait=2.0,
+                                              emit=self.out.append, now=self.clock, mono=self.mono,
+                                              claim_wait=2.0,
                                               cancel_ack=1.0)
 
     def world(self, *, helpers: Sequence[tuple[int, int, int, int]] = (), busy: Sequence[keyuse.External] = (),
-              locked: Sequence[tuple[int, int]] = (), no_waiter: Sequence[int] = (),
-              opened: Sequence[tuple[int, int]] = ()) -> ps.World:
+              locked: Sequence[tuple[int, int]] = (), no_waiter: Sequence[int] = ()) -> ps.World:
         procs_ = tuple(keyuse.HelperProc(pid=p, start=s, unit=pam_waiter.HelperUnit(nr=n, peer=peer, uid=1000),
                                          waiter=p not in no_waiter)
                        for p, s, n, peer in helpers)
-        users = tuple(keyuse.KeyUser(pid=p, start=s, comm="polkit-agent-he", use="lock") for p, s in locked) + tuple(
-            keyuse.KeyUser(pid=p, start=s, comm="polkit-agent-he", use="open") for p, s in opened)
+        users = tuple(keyuse.KeyUser(pid=p, start=s, comm="polkit-agent-he", use="lock") for p, s in locked)
         return ps.World(helpers=procs_, look=keyuse.Look(table=procs.Table(), users=users,
                                                          externals=tuple(busy), steady=tuple(busy), unlisted=()))
 
-    def tick(self, after: float = 0.0, *, helpers: Sequence[tuple[int, int, int, int]] = (),
+    def tick(self, after: float = 0.0, *, jump: float = 0.0, helpers: Sequence[tuple[int, int, int, int]] = (),
              busy: Sequence[keyuse.External] = (), locked: Sequence[tuple[int, int]] = (),
-             no_waiter: Sequence[int] = (), opened: Sequence[tuple[int, int]] = ()) -> None:
-        self.clock.t += after
-        self.session.tick(self.world(helpers=helpers, busy=busy, locked=locked, no_waiter=no_waiter,
-                                     opened=opened))
+             no_waiter: Sequence[int] = ()) -> None:
+        """`after` seconds pass on both clocks; `jump` steps only the wall clock."""
+        self.clock.t += after + jump
+        self.mono.t += after
+        self.session.tick(self.world(helpers=helpers, busy=busy, locked=locked, no_waiter=no_waiter))
 
     def states(self) -> list[tuple[object, object]]:
         return [(m["state"], m["reason"]) for m in self.out]
@@ -304,10 +305,10 @@ def test_a_client_giving_up_while_waiting_ends_silently(tmp_path: Path) -> None:
 def test_a_clock_jump_never_breaks_the_wait(tmp_path: Path) -> None:
     h = Harness(tmp_path)
     h.tick(helpers=[MINE], busy=[BRAVE])
-    h.tick(-3600.0, helpers=[MINE], busy=[BRAVE])             # the wall clock was set back an hour
+    h.tick(jump=-3600.0, helpers=[MINE], busy=[BRAVE])             # the wall clock was set back an hour
     assert h.states() == [("waiting", "")]
     assert h.toasts.sent == []
-    h.tick(3600.0 + 61.0, helpers=[MINE], busy=[BRAVE])       # and forward again, past the deadline
+    h.tick(61.0, jump=3600.0, helpers=[MINE], busy=[BRAVE])       # and forward again, past the deadline
     assert h.states()[-1] == ("cancelled", "limit")
 
 
@@ -452,19 +453,53 @@ def test_a_polite_libfido2_waiter_never_cancels_across_a_close_and_reopen(
     assert h.states() == [("turn", "ready")]
 
 
-def test_our_helper_opening_the_key_is_mid_request_too(tmp_path: Path) -> None:
-    """F07: mid-request = our helper holds the flock OR has a FIDO node open."""
-    h = Harness(tmp_path)
-    h.tick(helpers=[MINE])
-    h.tick(0.3, helpers=[MINE], busy=[BRAVE], opened=[(7000, 5000)])
-    assert h.states()[-1] == ("cancelled", "taken")
+class KeyWorld:
+    """A fake /proc with our helper (pid 7000, entry's agent), the key's node and processes that count."""
+
+    def __init__(self, tmp_path: Path, fake: FakeSystem) -> None:
+        self.fake: FakeSystem = fake
+        self.node: Path = fake.hidraw("hidraw2", FIDO)
+        self.env: dict[str, str] = {"OMARCHY_AUTH_PROMPTS_RUNTIME": str(tmp_path / "rt")}
+        fake.process(os.getpid(), "pytest", env=self.env)
+        self.cg: str = f"0::/system.slice/x/polkit-agent-helper@41-81921-{AGENT}_1113947-1000.service"
+        fake.process(7000, "polkit-agent-he", start_ticks=5000, uid=1000, env=self.env, cgroup=self.cg,
+                     fds={"5": self.node})
+        self.h: Harness = Harness(tmp_path)
+        self.debounce: keyuse.Debounce = keyuse.Debounce()
+
+    def locks(self, *lines: str) -> None:
+        key = self.fake.lock_key(self.node)
+        (self.fake.proc / "locks").write_text("".join(f"{i}: {x.format(key=key)}\n" for i, x in enumerate(lines, 1)))
+
+    def scan(self, after: float = 0.25) -> ps.World:
+        self.h.clock.t += after
+        self.h.mono.t += after
+        world = ps.read_world(self.h.tl, 1000, self.debounce)
+        self.h.session.tick(world)
+        return world
 
 
-def test_our_helper_opening_the_key_alone_cancels_nothing(tmp_path: Path) -> None:
-    h = Harness(tmp_path)
-    h.tick(helpers=[MINE])
-    h.tick(0.3, helpers=[MINE], opened=[(7000, 5000)])            # nobody else on the key
-    assert h.states() == [("turn", "ready")]
+def test_our_helper_blocked_on_the_flock_while_brave_holds_it_is_mid_request(tmp_path: Path, fake: FakeSystem) -> None:
+    """F07, through keyuse on a fake /proc: our root helper's fds are unreadable in life; the scan
+    sees it as a queued flock (`->`, use `waiting`) behind Brave's lock. Any classified use counts."""
+    w = KeyWorld(tmp_path, fake)
+    w.scan()
+    assert w.h.states() == [("turn", "ready")]
+    fake.process(4120, "brave", env=w.env, fds={"6": w.node})
+    w.locks("FLOCK ADVISORY WRITE 4120 {key} 0 EOF", "-> FLOCK ADVISORY WRITE 7000 {key} 0 EOF")
+    world = w.scan()
+    assert [u.use for u in world.look.users if u.pid == 7000] == ["waiting"]
+    assert w.h.states()[-1] == ("cancelled", "taken")
+    assert w.h.out[-1]["blockedBy"] == "Brave"
+
+
+def test_our_helper_alone_on_the_key_cancels_nothing(tmp_path: Path, fake: FakeSystem) -> None:
+    w = KeyWorld(tmp_path, fake)
+    w.scan()
+    w.locks("-> FLOCK ADVISORY WRITE 7000 {key} 0 EOF")
+    w.scan()
+    w.scan()
+    assert w.h.states() == [("turn", "ready")]
 
 
 def test_end_says_done(tmp_path: Path) -> None:
@@ -537,12 +572,94 @@ def test_no_claim_in_the_turn_after_a_restart_while_stdin_has_unread_words(tmp_p
     assert h.entry()["helpers"] == [[7000, 5000, 41], [7100, 6000, 42]]
 
 
-def test_a_pam_word_does_not_open_the_claim_window(tmp_path: Path) -> None:
+def test_a_pam_word_does_not_open_the_claim_window_once_a_helper_is_listed(tmp_path: Path) -> None:
+    h = Harness(tmp_path)
+    h.tick(helpers=[MINE], busy=[BRAVE])
+    h.session.line("pam")
+    h.tick(0.1, helpers=[MINE, (7100, 6000, 42, AGENT)], busy=[BRAVE])
+    assert h.entry()["helpers"] == [[7000, 5000, 41]]
+
+
+def test_a_pam_word_does_not_open_the_claim_window_after_claim_wait(tmp_path: Path) -> None:
     h = Harness(tmp_path)
     h.tick(busy=[BRAVE])
     h.session.line("pam")
-    h.tick(0.1, helpers=[MINE], busy=[BRAVE])
+    h.tick(2.5, helpers=[MINE], busy=[BRAVE])
     assert h.entry()["helpers"] == []
+
+
+def test_a_turn_reached_before_the_helper_exists_claims_it_within_claim_wait(tmp_path: Path) -> None:
+    h = Harness(tmp_path)
+    h.tick()                                                  # ready on the first tick, no helper yet
+    assert h.states() == [("turn", "ready")]
+    h.tick(0.5, helpers=[MINE])
+    assert h.entry()["helpers"] == [[7000, 5000, 41]]
+    h.tick(0.2, helpers=[MINE, (7100, 6000, 42, AGENT)])      # but only the one helper
+    assert len(h.entry()["helpers"]) == 1
+
+
+def test_that_early_claim_keeps_the_quiet_check_and_ends_after_claim_wait(tmp_path: Path) -> None:
+    h = Harness(tmp_path)
+    h.tick()
+    h.session.quiet = lambda: False
+    h.tick(0.5, helpers=[MINE])
+    assert h.entry()["helpers"] == []
+    h.session.quiet = lambda: True
+    h.tick(2.0, helpers=[MINE])
+    assert h.entry()["helpers"] == []
+
+
+def test_a_waiter_that_stops_at_half_a_second_makes_the_turn_final_at_once(tmp_path: Path) -> None:
+    h = Harness(tmp_path)
+    h.tick(helpers=[MINE], busy=[BRAVE])
+    assert h.states() == [("waiting", "")]
+    h.tick(0.5, helpers=[MINE], busy=[BRAVE], no_waiter=[7000])
+    assert h.states()[-1] == ("turn", "the PAM waiter is not running")
+    assert h.entry()["state"] == "turn"
+
+
+def test_a_wall_clock_step_back_does_not_keep_claims_open(tmp_path: Path) -> None:
+    h = Harness(tmp_path)
+    h.tick()
+    h.tick(jump=-3600.0)                                      # wall clock set back an hour
+    h.tick(2.5, helpers=[MINE])                               # monotonic: claim_wait is over
+    assert h.entry()["helpers"] == []
+
+
+def test_cancel_is_said_to_the_card_before_the_event_is_posted(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    h = Harness(tmp_path)
+    h.tick(helpers=[MINE], busy=[BRAVE])
+    said: list[int] = []
+    def note(*_a: object, **_k: object) -> None:
+        said.append(len(h.out))
+
+    monkeypatch.setattr(ps.events, "event", note)
+    h.tick(61.0, helpers=[MINE], busy=[BRAVE])
+    assert h.states()[-1] == ("cancelled", "limit")
+    assert said == [2]                                        # waiting, cancelled: both already on stdout
+
+
+def test_run_reports_a_failure_while_building_the_session(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def boom(*_a: object, **_k: object) -> tuple[bool, str]:
+        raise OSError("no pacman")
+
+    monkeypatch.setattr(ps.system_checks, "may_hide", boom)
+    r, w = os.pipe()
+    out_r, out_w = os.pipe()
+    os.write(w, json.dumps({"cookie": "c", "label": LABEL}).encode() + b"\n")
+    old = signal.getsignal(signal.SIGTERM)
+    try:
+        assert ps.run(r, out_w) == 0
+        os.close(out_w)
+        lines = os.read(out_r, 4096).decode().splitlines()
+    finally:
+        signal.signal(signal.SIGTERM, old)
+        for fd in (r, w, out_r):
+            os.close(fd)
+    assert json.loads(lines[-1])["reason"] == "error: no pacman"
+    [entry] = turns.TurnList().entries()
+    assert entry["kind"] == "polkit"
+    assert not turns.is_tombstone(entry)
 
 
 def test_run_always_passes_the_running_agents_pid_to_may_hide(
