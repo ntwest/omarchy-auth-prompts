@@ -381,3 +381,14 @@ auth  required                    pam_unix.so
   latest gate reading (same single-key rule as the tries line) and passes `bio` to the card; no reading →
   generic "Touch your security key".
 - Not testable live on this machine (no bio key): covered by stub key readings and card model tests.
+
+## Amendment v2.3: no show-then-hide flash (approved by the user, 2026-10-07)
+
+Replaces the v2.1 line "the card is shown until the companion has claimed its helper and seen its waiter running; it
+may therefore show briefly and then hide". The card now stays hidden (no window, no keyboard grab) for up to
+**0.3 s** after a request starts while the companion confirms; then:
+- confirmed waiting (measured ≈ 0.1 s) → it never appears;
+- any PAM conversation event first → shown at once (the invariant is unchanged);
+- no confirmation within 0.3 s (companion slow, missing, or the waiter not seen running) → shown, as before.
+This is safe because the installer requires `pam_u2f … cue` (a key that wants a touch always sends a PAM message,
+which shows the card) and pam_fprintd prompts through PAM too.
