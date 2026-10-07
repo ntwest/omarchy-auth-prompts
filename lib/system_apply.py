@@ -24,6 +24,11 @@ The emergency way out when polkit itself no longer works (the user types it; sud
 
   sudo /usr/bin/python3 -I /usr/local/lib/omarchy-auth-prompts/lib/system_apply.py uninstall
 
+A first install trusts the user's release: the files come from the release the user installed (it
+runs as root once). A reinstall or upgrade runs the root-owned copy already under /usr/local with
+--release, so what runs as root is that earlier root-owned file. Every source is opened with
+O_NOFOLLOW and must be a regular file; anything else is refused.
+
 `--root` (tests only, refused as root) puts /etc, /usr/local and /var/lib under another directory.
 """
 
@@ -40,7 +45,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 HERE = Path(__file__).resolve().parent
-sys.path[:0] = [str(HERE), str(HERE.parent / "polkit-dialog")]
+# The release has polkit-dialog/ beside lib/; the installed layout (fido_locks.py in lib/) does not.
+sys.path[:0] = [str(HERE), *(str(d) for d in [HERE.parent / "polkit-dialog"] if d.is_dir())]
 
 import pam_edit  # noqa: E402
 
@@ -70,6 +76,39 @@ def remove_tree(path: Path) -> None:
         shutil.rmtree(path)
 
 
+def read_regular(path: Path) -> bytes:
+    """Read a regular file without following a symlink or blocking on a fifo; else refuse."""
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError(f"{path}: not a regular file")
+        with os.fdopen(os.dup(fd), "rb") as f:
+            return f.read()
+    finally:
+        os.close(fd)
+
+
+def fsync_dir(path: Path) -> None:
+    dfd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(dfd)
+    finally:
+        os.close(dfd)
+
+
+def unlink_synced(path: Path) -> None:
+    path.unlink(missing_ok=True)
+    fsync_dir(path.parent)
+
+
+def pam_file_problem(path: Path) -> str | None:
+    try:
+        mode = path.lstat().st_mode
+    except OSError as e:
+        return f"cannot read it ({e})"
+    return None if stat.S_ISREG(mode) else "not a regular file (a symlink or something else): refusing to edit it"
+
+
 def install_files(release: Path, root: Path, as_root: bool) -> None:
     target = root / TARGET
     stage = target.with_name(target.name + ".new")
@@ -77,9 +116,13 @@ def install_files(release: Path, root: Path, as_root: bool) -> None:
     for rel, (src, mode) in FILES.items():
         dst = stage / rel
         dst.parent.mkdir(parents=True, exist_ok=True, mode=0o755)
-        dst.write_bytes((release / src).read_bytes())
+        dst.write_bytes(read_regular(release / src))
         dst.chmod(mode)
-    (stage / "VERSION").write_text((release / "VERSION").read_text() if (release / "VERSION").exists() else "dev\n")
+    try:
+        version = read_regular(release / "VERSION")
+    except FileNotFoundError:
+        version = b"dev\n"
+    (stage / "VERSION").write_bytes(version)
     subprocess.run(["/usr/bin/python3", "-I", "-m", "compileall", "-q", str(stage)], check=True)
     for path in [stage, *stage.rglob("*")]:
         if as_root:
@@ -107,17 +150,17 @@ def write_synced(path: Path, text: str, like: os.stat_result | None = None, mode
     if like is not None and os.geteuid() == 0:
         os.chown(tmp, like.st_uid, like.st_gid)
     tmp.replace(path)
-    dfd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
-    try:
-        os.fsync(dfd)
-    finally:
-        os.close(dfd)
+    fsync_dir(path.parent)
 
 
 def edit_pam(root: Path, change: Callable[[str], str], problems: Callable[[str], list[str]],
              out: Callable[[str], None]) -> bool:
     """Back up, check the new text, write it in place of the old, check again; undo on failure."""
     pam = root / PAM
+    problem = pam_file_problem(pam)
+    if problem:
+        out(f"{pam}: {problem}; nothing changed")
+        return False
     try:
         text = pam.read_text()
         st = pam.stat()
@@ -134,10 +177,18 @@ def edit_pam(root: Path, change: Callable[[str], str], problems: Callable[[str],
         return False
     backups = root / BACKUPS
     backups.mkdir(parents=True, exist_ok=True, mode=0o700)
-    backup = backups / f"polkit-1.{datetime.datetime.now().strftime('%Y%m%d-%H%M%S')}"
+    stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S.%f")
+    backup = backups / f"polkit-1.{stamp}"
+    n = 0
+    while backup.exists():
+        n += 1
+        backup = backups / f"polkit-1.{stamp}-{n}"
     write_synced(backup, text, mode=0o600)
-    write_synced(pam, new, like=st)
-    found = problems(pam.read_text())
+    try:
+        write_synced(pam, new, like=st)
+        found = problems(pam.read_text())
+    except OSError as e:
+        found = [f"writing failed: {e}"]
     if found:
         write_synced(pam, text, like=st)
         out(f"{pam}: put the backup back, the written file was wrong: {'; '.join(found)}")
@@ -157,6 +208,10 @@ def main(argv: list[str]) -> int:
     if as_root and root != Path("/"):
         print("system_apply.py: --root is for tests only", file=sys.stderr)
         return 2
+    problem = pam_file_problem(root / PAM)
+    if problem:
+        print(f"system_apply.py: {root / PAM}: {problem}; nothing changed", file=sys.stderr)
+        return 1
     try:
         polkit = (root / PAM).read_text()
     except OSError as e:
@@ -171,7 +226,7 @@ def main(argv: list[str]) -> int:
 
 def run(args: argparse.Namespace, root: Path, polkit: str, as_root: bool) -> int:
     if args.action == "trial-remove":
-        (root / TRIAL).unlink(missing_ok=True)
+        unlink_synced(root / TRIAL)
         print(f"{root / TRIAL}: removed")
         if not pam_edit.analyse(polkit).ours:
             remove_tree(root / TARGET)
@@ -202,6 +257,8 @@ def run(args: argparse.Namespace, root: Path, polkit: str, as_root: bool) -> int
         return 1
     remove_tree(root / TARGET)
     print(f"{root / TARGET}: removed")
+    unlink_synced(root / TRIAL)
+    print(f"{root / TRIAL}: removed (if there was one)")
     return 0
 
 

@@ -11,7 +11,7 @@ import os
 import shutil
 import subprocess
 import time
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, override
 
 import pam_edit
 import pytest
@@ -22,7 +22,7 @@ from pam_waiter import WAITER_LINE
 import install
 
 if TYPE_CHECKING:
-    from collections.abc import Generator, Iterator
+    from collections.abc import Callable, Generator, Iterator
     from pathlib import Path
 
 TOWER = ("auth      sufficient pam_u2f.so cue authfile=/etc/fido2/fido2\nauth      required pam_unix.so\n\n"
@@ -128,9 +128,12 @@ def test_preconditions(user_side: Sys, damage: str, message: str) -> None:
         user_side.pam.write_text("auth sufficient pam_u2f.so cue\n" + TOWER)
     else:
         user_side.pam.write_text(TOWER.replace(" cue", ""))
+    before = user_side.pam.read_text()
     with pytest.raises(install.InstallError, match=message):
         install.system_install(home=user_side.home, out=Out())
     assert not user_side.target.exists()
+    assert user_side.pam.read_text() == before
+    assert not user_side.pkexec_log.exists()                     # the root step never started
 
 
 @contextlib.contextmanager
@@ -336,7 +339,7 @@ def test_a_failed_removal_is_reported_and_exits_non_zero(user_side: Sys, capfd: 
         assert system_apply.main(["uninstall", "--root", str(user_side.root)]) == 1
         err = capfd.readouterr()
         assert "FAILED" in err.err
-        assert "lib/pam_waiter.py" in err.err or "lib" in err.err
+        assert f"{lib}/" in err.err or str(lib) in err.err
         assert f"{user_side.target}: removed" not in err.out
     finally:
         lib.chmod(0o755)
@@ -346,3 +349,178 @@ def test_there_is_one_list_of_system_files() -> None:
     """Ruling F14: install.py reads system_apply.FILES and keeps no copy."""
     assert not hasattr(install, "SYSTEM_FILES")
     assert "bin/auth-turn-pam" in system_apply.FILES
+
+
+def spy_fsync_dir(monkeypatch: pytest.MonkeyPatch) -> list[Path]:
+    synced: list[Path] = []
+    real = system_apply.fsync_dir
+
+    def spy(path: Path) -> None:
+        synced.append(path)
+        real(path)
+
+    monkeypatch.setattr(system_apply, "fsync_dir", spy)
+    return synced
+
+
+def test_exactly_one_pkexec_queued_call_per_install(user_side: Sys) -> None:
+    install.system_install(home=user_side.home, out=Out())
+    assert len(user_side.pkexec_log.read_text().splitlines()) == 1
+
+
+def recorder(ran: list[str], name: str) -> Callable[..., int]:
+    def record(*_a: object, **_k: object) -> int:
+        ran.append(name)
+        return 0
+    return record
+
+
+@pytest.mark.parametrize("argv", [
+    ["install", "--dry-run"], ["install", "--check"], ["install", "--trial"], ["uninstall", "--trial"],
+    ["install", "--system", "--trial", "--dry-run"], ["install", "--system", "--check", "--dry-run"],
+    ["install", "--system", "--check", "--trial"],
+])
+def test_system_flags_need_system_and_exclude_each_other(user_side: Sys, monkeypatch: pytest.MonkeyPatch,
+                                                         argv: list[str]) -> None:
+    ran: list[str] = []
+    monkeypatch.setenv("HOME", str(user_side.home))
+    for name in ("install", "uninstall", "system_install", "system_trial", "system_uninstall", "system_check",
+                 "rollback"):
+        monkeypatch.setattr(install, name, recorder(ran, name))
+    with pytest.raises(SystemExit) as e:
+        install.main(argv)
+    assert e.value.code == 2
+    assert not ran
+    assert not user_side.pkexec_log.exists()
+
+
+def test_a_symlinked_source_in_the_release_is_refused(user_side: Sys) -> None:
+    release = install.active_release(install.Layout(user_side.home))
+    assert release is not None
+    other = user_side.tmp / "other.py"
+    other.write_text("# not the waiter\n")
+    for rel in ("lib/pam_waiter.py", "VERSION"):
+        victim = release / rel
+        saved = victim.read_bytes() if victim.exists() else None
+        victim.unlink(missing_ok=True)
+        victim.symlink_to(other)
+        assert system_apply.main(["install", "--release", str(release), "--root", str(user_side.root)]) == 1
+        assert user_side.pam.read_text() == TOWER
+        victim.unlink()
+        if saved is not None:
+            victim.write_bytes(saved)
+
+
+def test_a_reinstall_runs_the_root_owned_copy(user_side: Sys) -> None:
+    install.system_install(home=user_side.home, out=Out())
+    install.system_install(home=user_side.home, out=Out())
+    first, second = user_side.pkexec_log.read_text().splitlines()
+    assert f"{user_side.target}/lib/system_apply.py" not in first
+    assert f"{user_side.target}/lib/system_apply.py install --release" in second
+    install.system_trial(home=user_side.home, out=Out())
+    assert f"{user_side.target}/lib/system_apply.py trial --release" in user_side.pkexec_log.read_text().splitlines()[-1]
+
+
+def test_full_uninstall_removes_the_trial_service_and_check_reports_it(user_side: Sys,
+                                                                       monkeypatch: pytest.MonkeyPatch) -> None:
+    install.system_install(home=user_side.home, out=Out())
+    install.system_trial(home=user_side.home, out=Out())
+    trial = user_side.root / "etc/pam.d/auth-turn-trial"
+    out = Out()
+    install.system_check(home=user_side.home, out=out)
+    assert f"{trial}: the trial service is present" in out.text()
+    synced = spy_fsync_dir(monkeypatch)       # in this process: the root step is system_apply.main itself
+    assert system_apply.main(["uninstall", "--root", str(user_side.root)]) == 0
+    assert not trial.exists()
+    assert trial.parent in synced
+
+
+def test_trial_remove_syncs_the_directory(user_side: Sys, monkeypatch: pytest.MonkeyPatch) -> None:
+    install.system_trial(home=user_side.home, out=Out())
+    synced = spy_fsync_dir(monkeypatch)
+    assert system_apply.main(["trial-remove", "--root", str(user_side.root)]) == 0
+    assert (user_side.root / "etc/pam.d") in synced
+
+
+def test_dry_run_and_real_run_word_the_change_differently(user_side: Sys) -> None:
+    dry, real = Out(), Out()
+    install.system_install(home=user_side.home, dry_run=True, out=dry)
+    install.system_install(home=user_side.home, out=real)
+    assert "Dry run: /etc/pam.d/polkit-1 would change like this:" in dry.lines
+    assert "Planned change to /etc/pam.d/polkit-1:" in real.lines
+    assert not any(line.startswith("Dry run") for line in real.lines)
+
+
+def test_backups_do_not_collide_within_a_second(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import datetime as dt
+
+    class Frozen(dt.datetime):
+        @override
+        @classmethod
+        def now(cls, tz: dt.tzinfo | None = None) -> Frozen:
+            return cls(2026, 10, 6, 12, 0, 0, 0)
+
+    monkeypatch.setattr(system_apply.datetime, "datetime", Frozen)
+    pam = tmp_path / "etc/pam.d/polkit-1"
+    pam.parent.mkdir(parents=True)
+    pam.write_text(TOWER)
+    assert system_apply.edit_pam(tmp_path, pam_edit.insert, pam_edit.after_install_problems, Out())
+    assert system_apply.edit_pam(tmp_path, pam_edit.remove, pam_edit.after_remove_problems, Out())
+    backups = sorted((tmp_path / system_apply.BACKUPS).glob("polkit-1.*"))
+    assert len(backups) == 2
+    assert {b.read_text() for b in backups} == {TOWER, pam_edit.insert(TOWER)}
+
+
+def test_an_error_after_the_rename_still_puts_the_backup_back(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    pam = tmp_path / "etc/pam.d/polkit-1"
+    pam.parent.mkdir(parents=True)
+    pam.write_text(TOWER)
+    real = system_apply.write_synced
+    state = {"failed": False}
+
+    def flaky(path: Path, text: str, like: os.stat_result | None = None, mode: int = 0o644) -> None:
+        real(path, text, like, mode)
+        if path == pam and text != TOWER and not state["failed"]:
+            state["failed"] = True
+            raise OSError("simulated: the directory fsync failed")
+
+    monkeypatch.setattr(system_apply, "write_synced", flaky)
+    out = Out()
+    assert not system_apply.edit_pam(tmp_path, pam_edit.insert, pam_edit.after_install_problems, out)
+    assert pam.read_text() == TOWER
+    assert "put the backup back" in out.text()
+
+
+def test_check_reports_unexpected_directories_and_pycache_files(user_side: Sys) -> None:
+    install.system_install(home=user_side.home, out=Out())
+    assert install.system_check(home=user_side.home, out=Out()) == 0   # the compiled files are expected
+    (user_side.target / "lib/extra").mkdir()
+    (user_side.target / "lib/__pycache__/evil.cpython-314.pyc").write_bytes(b"x")
+    out = Out()
+    assert install.system_check(home=user_side.home, out=out) == 1
+    assert f"{user_side.target}/lib/extra: unexpected directory" in out.text()
+    assert "evil.cpython-314.pyc: not installed by install.py --system" in out.text()
+
+
+def test_the_installed_copy_does_not_put_polkit_dialog_on_the_path(user_side: Sys) -> None:
+    install.system_install(home=user_side.home, out=Out())
+    code = ("import runpy, sys; runpy.run_path(sys.argv[1], run_name='x'); print('\\n'.join(sys.path))")
+    done = subprocess.run(["/usr/bin/python3", "-I", "-c", code, str(user_side.target / "lib/system_apply.py")],
+                          capture_output=True, text=True, timeout=60, check=False)
+    assert done.returncode == 0, done.stderr
+    assert not any(line.endswith("polkit-dialog") for line in done.stdout.splitlines())
+
+
+def test_a_symlinked_pam_file_is_refused(user_side: Sys) -> None:
+    real = user_side.tmp / "real-polkit-1"
+    real.write_text(TOWER)
+    user_side.pam.unlink()
+    user_side.pam.symlink_to(real)
+    with pytest.raises(install.InstallError, match="not a regular file"):
+        install.system_install(home=user_side.home, out=Out())
+    release = install.active_release(install.Layout(user_side.home))
+    assert release is not None
+    assert system_apply.main(["install", "--release", str(release), "--root", str(user_side.root)]) == 1
+    assert system_apply.main(["uninstall", "--root", str(user_side.root)]) == 1
+    assert real.read_text() == TOWER
+    assert not user_side.target.exists()

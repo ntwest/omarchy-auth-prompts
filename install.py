@@ -915,6 +915,8 @@ def system_problems(lay: Layout) -> list[str]:
                      f"({', '.join(sorted(system_checks.PATCHED_QUICKSHELL))})")
     else:
         found += agent_problems()
+    if (why := system_apply.pam_file_problem(settings.file("pam-polkit"))) is not None:
+        found.append(f"/etc/pam.d/polkit-1: {why}")
     found += [f"/etc/pam.d/polkit-1: {p}" for p in pam_edit.install_problems(pam_edit.analyse(system_checks.pam_text()))]
     running = auth_turn_processes()
     if running:
@@ -936,6 +938,16 @@ def _root_step(applier: Path, args: list[str], out: Callable[[str], None]) -> No
         raise InstallError(f"the root step failed (exit {done.returncode}); see its lines above")
 
 
+def _applier(lay: Layout, release: Path) -> Path:
+    """The root-owned copy when one is installed (a reinstall runs what root already trusts), else the
+    release's (a first install trusts the user's release)."""
+    root = settings.file("system-root")
+    if (root / SYSTEM_TARGET / "lib/system_apply.py").is_file():
+        return Path("/") / SYSTEM_TARGET / "lib/system_apply.py" if root == Path("/") \
+            else root / SYSTEM_TARGET / "lib/system_apply.py"
+    return release / "lib/system_apply.py"
+
+
 def system_trial(*, home: Path | None = None, out: Callable[[str], None] = print) -> None:
     lay = Layout(home or Path.home())
     found = system_problems(lay)
@@ -943,7 +955,7 @@ def system_trial(*, home: Path | None = None, out: Callable[[str], None] = print
         raise InstallError("--trial refused:\n  " + "\n  ".join(found))
     release = active_release(lay)
     assert release is not None
-    _root_step(release / "lib/system_apply.py", ["trial", "--release", str(release)], out)
+    _root_step(_applier(lay, release), ["trial", "--release", str(release)], out)
 
 
 def system_install(*, home: Path | None = None, dry_run: bool = False,
@@ -957,7 +969,8 @@ def system_install(*, home: Path | None = None, dry_run: bool = False,
     text = system_checks.pam_text()
     diff = difflib.unified_diff(text.splitlines(keepends=True), pam_edit.insert(text).splitlines(keepends=True),
                                 "/etc/pam.d/polkit-1", "/etc/pam.d/polkit-1 (new)")
-    out("Dry run: /etc/pam.d/polkit-1 would change like this:")
+    out("Dry run: /etc/pam.d/polkit-1 would change like this:" if dry_run
+        else "Planned change to /etc/pam.d/polkit-1:")
     for line in diff:
         out("  " + line.rstrip("\n"))
     out(f"and {', '.join(system_apply.FILES)} would be installed root-owned under /{SYSTEM_TARGET}/ "
@@ -966,7 +979,7 @@ def system_install(*, home: Path | None = None, dry_run: bool = False,
         f"runs pam_u2f after 2 s), `install.py uninstall --system`, and if polkit itself fails: {EMERGENCY}")
     if dry_run:
         return
-    _root_step(release / "lib/system_apply.py", ["install", "--release", str(release)], out)
+    _root_step(_applier(lay, release), ["install", "--release", str(release)], out)
     if system_check(home=home, out=out) != 0:
         raise InstallError("installed, but the check found problems (above)")
 
@@ -1004,10 +1017,27 @@ def system_check(*, home: Path | None = None, out: Callable[[str], None] = print
             out(f"FAIL {d}: not root-owned or writable by others")
             bad += 1
     if target.is_dir():
+        known_dirs = {target, target / "bin", target / "lib", target / "bin/__pycache__", target / "lib/__pycache__"}
+        stems = {Path(rel).stem for rel in system_apply.FILES if rel.endswith(".py")}
         for path in sorted(target.rglob("*")):
-            if path.is_file() and path not in expected and "__pycache__" not in path.parts:
+            if path.is_symlink() or not (path.is_file() or path.is_dir()):
                 out(f"FAIL {path}: not installed by install.py --system")
                 bad += 1
+            elif path.is_dir():
+                if path not in known_dirs:
+                    out(f"FAIL {path}: unexpected directory")
+                    bad += 1
+            elif path.parent.name == "__pycache__":
+                stem = path.name.split(".cpython-", 1)[0]
+                if not (path.name.endswith(".pyc") and ".cpython-" in path.name and stem in stems):
+                    out(f"FAIL {path}: not installed by install.py --system")
+                    bad += 1
+            elif path not in expected:
+                out(f"FAIL {path}: not installed by install.py --system")
+                bad += 1
+    if (root / system_apply.TRIAL).exists():
+        out(f"warn {root / system_apply.TRIAL}: the trial service is present "
+            "(install.py uninstall --system --trial, or a full uninstall, removes it)")
     for rel, (src, _mode) in system_apply.FILES.items():
         path = target / rel
         try:
@@ -1060,9 +1090,10 @@ def main(argv: list[str]) -> int:
     i.add_argument("--compare-yk-has-cred", action="store_true")
     i.add_argument("--no-restart", action="store_true")
     i.add_argument("--system", action="store_true", help="the root PAM waiter (through pkexec-queued)")
-    i.add_argument("--dry-run", action="store_true", help="with --system: show the change, change nothing")
-    i.add_argument("--check", action="store_true", help="with --system: report drift, change nothing")
-    i.add_argument("--trial", action="store_true", help="with --system: the pamtester trial service only")
+    mode = i.add_mutually_exclusive_group()
+    mode.add_argument("--dry-run", action="store_true", help="with --system: show the change, change nothing")
+    mode.add_argument("--check", action="store_true", help="with --system: report drift, change nothing")
+    mode.add_argument("--trial", action="store_true", help="with --system: the pamtester trial service only")
     u = sub.add_parser("uninstall")
     u.add_argument("--ssh-config", action="store_true", help="only take the Include line out")
     u.add_argument("--no-restart", action="store_true")
@@ -1072,6 +1103,9 @@ def main(argv: list[str]) -> int:
     r.add_argument("--no-restart", action="store_true")
     sub.add_parser("status")
     args = p.parse_args(argv)
+    for flag in ("dry_run", "check", "trial"):
+        if getattr(args, flag, False) and not args.system:
+            p.error(f"--{flag.replace('_', '-')} needs --system")
     try:
         if args.cmd == "install" and args.system:
             if args.check:
