@@ -60,7 +60,6 @@ type Action = Literal["wait", "release", "kill", "taken"]
 # What signal.signal returns and accepts back.
 type _Handler = Callable[[int, FrameType | None], object] | int | signal.Handlers | None
 SK_HELPER = "ssh-sk-helper"
-REPLUG_AT = 3
 TTY_WCHANS = frozenset({"n_tty_read"})
 # wait_woken is a terminal read, but also a blocking connect(): checked against SYN_SENT sockets.
 WOKEN_WCHAN = "wait_woken"
@@ -200,9 +199,8 @@ def wrong_pin_check(tl: TurnList, seq: int, label: str, requester: str) -> None:
     if reading is None or reading.plug != entry["pin_plug"]:
         return
     if reading.retries < entry["pin_retries"]:
-        replug = reading.retries <= REPLUG_AT          # spec: the reminder at 3 tries left or fewer
         events.event("ssh-wrong-pin", notices.wrong_pin_summary(reading.retries), f"SSH login to {label}",
-                     requester, detail=notices.replug_reminder(reading.retries) if replug else "")
+                     requester, detail=notices.replug_detail(reading.retries))
 
 
 def _key_taken(tl: TurnList, debounce: keyuse.Debounce) -> list[KeyBusy]:
@@ -263,7 +261,7 @@ def run(tl: TurnList, seq: int, ssh_pid: int, ssh_start: int, t: Timings,
                     takers = scan_taken()
                     if takers:
                         name = takers[0].name
-                        tell(ssh_pid, f"auth-turn: cancelled: security key taken by {name}")
+                        tell(ssh_pid, notices.taken_line(name))
                         _kill(table, [*obs.helpers, ssh_pid], sleep)
                         if entry is not None:
                             events.event("ssh-taken", notices.taken_summary(entry, name),

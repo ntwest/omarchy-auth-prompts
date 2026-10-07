@@ -160,7 +160,7 @@ def _gate(fallback_label: str, tl: TurnList, turn_timeout: float) -> None:
             if entry is not None:
                 summary = notices.limit_summary(entry, last or Verdict(ready=False, place=1), turn_timeout)
                 events.event("ssh-turn-timeout", summary, f"SSH login to {label}", who)
-            print(f"auth-turn: gave up after {notices.span(turn_timeout)}; stopping ssh {label}", file=sys.stderr)
+            print(notices.gave_up_line(label, turn_timeout), file=sys.stderr)
             _stop_ssh(ssh.pid, ssh.start)
             return
         reading = keys.single_device_reading()

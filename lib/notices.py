@@ -28,6 +28,7 @@ if TYPE_CHECKING:
 
     from turns import AnyEntry, Verdict
 
+REPLUG_AT = 3   # spec: the replug reminder at 3 tries left or fewer
 WORD = {"polkit": "Authorization", "pkexec": "Authorization", "ssh": "SSH login"}
 
 
@@ -111,6 +112,21 @@ def taken_summary(entry: AnyEntry, name: str) -> str:
 
 def wrong_pin_summary(retries: int) -> str:
     return f"Wrong PIN for your security key: {retries} {'try' if retries == 1 else 'tries'} left"
+
+
+def taken_line(name: str) -> str:
+    """The ssh terminal's line when an outside program takes the key mid-request."""
+    return f"auth-turn: cancelled: security key taken by {name}"
+
+
+def gave_up_line(label: str, waited: float) -> str:
+    """The ssh terminal's line when the gate's waiting limit ends."""
+    return f"auth-turn: gave up after {span(waited)}; stopping ssh {label}"
+
+
+def replug_detail(retries: int) -> str:
+    """The wrong-PIN notice's detail: the replug reminder at REPLUG_AT tries left or fewer, else none."""
+    return replug_reminder(retries) if retries <= REPLUG_AT else ""
 
 
 def replug_reminder(retries: int) -> str:

@@ -55,6 +55,12 @@ def record(kind: str, action: str, requester: str, detail: str = "") -> dict[str
     return line
 
 
+def body_text(action: str, requester: str, detail: str = "") -> str:
+    """The notification body: "<action>, requested by <requester>." and the detail after it."""
+    text = f"{action}, requested by {requester}." if requester else f"{action}."
+    return f"{text} {detail}" if detail else text
+
+
 def event(kind: str, summary: str, action: str, requester: str, detail: str = "",
           urgency: str = "normal", *, wait: bool = False) -> None:
     """Log and notify. `wait` waits for the notifier (tests); normally it runs detached."""
@@ -62,9 +68,7 @@ def event(kind: str, summary: str, action: str, requester: str, detail: str = ""
     notify = settings.tool("notify")
     if notify is None or not Path(notify).exists():
         return
-    body = f"{line['action']}, requested by {line['requester']}." if line["requester"] else f"{line['action']}."
-    if line["detail"]:
-        body += f" {line['detail']}"
+    body = body_text(line["action"], line["requester"], line["detail"])
     try:
         proc = subprocess.Popen(_argv(notify, summary, body, urgency, sum_max=80, body_max=400), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                 stderr=subprocess.DEVNULL, start_new_session=True, env=_session_env())

@@ -20,8 +20,9 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
-sys.path[:0] = [str(Path(__file__).resolve().parent.parent / d) for d in ("lib", "polkit-dialog")]
+sys.path[:0] = [str(Path(__file__).resolve().parent.parent / d) for d in ("lib",)]
 
+import events  # noqa: E402
 import notices  # noqa: E402
 from turns import Entry, KeyBusy, PolkitEntry, Verdict  # noqa: E402
 
@@ -93,6 +94,15 @@ CARDS: list[Card] = [
 ]
 
 
+POLKIT_LIMIT, SSH_LIMIT = 60, 120   # seconds; settings' polkit_limit and turn_timeout defaults
+POLKIT_ENTRY: PolkitEntry = {"v": 2, "seq": 9, "kind": "polkit", "state": "waiting",
+                             "label": "Authorize running '/usr/bin/true'", "requester": "bash (pid 9120) in foot",
+                             "pid": 1, "pid_start": 1, "agent": [1, 1], "links": None, "helpers": [], "since": 0.0,
+                             "deadline": 60.0, "cancelled": False, "token": "auth-7f3a"}
+SSH_ENTRY: Entry = {"v": 1, "seq": 4, "kind": "ssh", "state": "waiting", "label": SSH_HOST,
+                    "requester": "claude (pid 4711) in foot", "pid": 1, "pid_start": 1, "token": "auth-0b1c"}
+
+
 @dataclass(frozen=True)
 class Notice:
     title: str
@@ -100,20 +110,15 @@ class Notice:
     body: str
 
 
-def _wrong_pin(retries: int) -> Notice:
-    what = f"SSH login to {SSH_HOST}, requested by claude (pid 4711) in foot."
-    body = what if retries > 3 else f"{what} {notices.replug_reminder(retries)}"
-    return Notice("wrong PIN" if retries > 3 else "wrong PIN, replug", notices.wrong_pin_summary(retries), body)
+def _body(entry: PolkitEntry | Entry, detail: str = "", terminal: str = "") -> str:
+    """The notification body the code writes, then (ssh) the terminal line the user sees beside it."""
+    text = events.body_text(notices.action(entry), entry["requester"], detail)
+    return f"{text}\n{terminal}" if terminal else text
 
 
 def notice_tiles() -> list[Notice]:
-    """Every C2 notification and terminal text, from the code that writes them (lib/notices.py)."""
-    pk: PolkitEntry = {"v": 2, "seq": 9, "kind": "polkit", "state": "waiting",
-                       "label": "Authorize running '/usr/bin/true'", "requester": "bash (pid 9120) in foot",
-                       "pid": 1, "pid_start": 1, "agent": [1, 1], "links": None, "helpers": [], "since": 0.0,
-                       "deadline": 60.0, "cancelled": False, "token": "auth-7f3a"}
-    ssh: Entry = {"v": 1, "seq": 4, "kind": "ssh", "state": "waiting", "label": SSH_HOST,
-                  "requester": "claude (pid 4711) in foot", "pid": 1, "pid_start": 1, "token": "auth-0b1c"}
+    """Every C2 notification and terminal text, from the code that writes them (lib/notices.py, lib/events.py)."""
+    pk, ssh = POLKIT_ENTRY, SSH_ENTRY
     brave = Verdict(ready=False, place=1, busy=KeyBusy("Brave", "Brave (brave, pid 4120)", browser=True))
     tool = Verdict(ready=False, place=1, busy=KeyBusy("fido2-token", "fido2-token (fido2-token, pid 77)"))
     behind = Verdict(ready=False, place=2, ahead=ssh)
@@ -121,15 +126,15 @@ def notice_tiles() -> list[Notice]:
         Notice("polkit waiting: Brave", notices.waiting_summary(pk, 1), notices.waiting_body(pk, brave)),
         Notice("polkit waiting: 2nd in line", notices.waiting_summary(pk, 2), notices.waiting_body(pk, behind)),
         Notice("ssh waiting: fido2-token", notices.waiting_summary(ssh, 1), notices.waiting_body(ssh, tool)),
-        Notice("polkit limit", notices.limit_summary(pk, brave, 60), f"{pk['label']}, requested by {pk['requester']}."),
-        Notice("ssh limit", notices.limit_summary(ssh, brave, 120),
-               f"SSH login to {ssh['label']}, requested by {ssh['requester']}."),
-        Notice("polkit interrupted", notices.taken_summary(pk, "Brave"),
-               f"{pk['label']}, requested by {pk['requester']}."),
+        Notice("polkit limit", notices.limit_summary(pk, brave, POLKIT_LIMIT), _body(pk)),
+        Notice("ssh limit", notices.limit_summary(ssh, brave, SSH_LIMIT),
+               _body(ssh, terminal=notices.gave_up_line(ssh["label"], SSH_LIMIT))),
+        Notice("polkit interrupted", notices.taken_summary(pk, "Brave"), _body(pk)),
         Notice("ssh interrupted", notices.taken_summary(ssh, "Brave"),
-               "terminal: auth-turn: cancelled: security key taken by Brave"),
-        _wrong_pin(7),
-        _wrong_pin(3),
+               _body(ssh, terminal=notices.taken_line("Brave"))),
+        Notice("wrong PIN", notices.wrong_pin_summary(7), _body(ssh, notices.replug_detail(7))),
+        Notice("wrong PIN, replug", notices.wrong_pin_summary(notices.REPLUG_AT),
+               _body(ssh, notices.replug_detail(notices.REPLUG_AT))),
         Notice("terminals while waiting", notices.gate_line(ssh["label"], brave), notices.pkexec_line(brave)),
     ]
 

@@ -295,3 +295,15 @@ def test_sweep_drops_old_markers_and_caps_its_work(tmp_path: Path, monkeypatch: 
     assert not old.exists()                                       # a day old: dropped, not dismissed
     assert len(log.read_text().splitlines()) == 3 * notices.SWEEP_MAX   # "notifications dismiss <t>" each
     assert len(list(markers.iterdir())) == notices.SWEEP_MAX + 5  # unconfirmed: kept for later
+
+
+def test_shared_texts_for_the_watchdog_gate_and_contact_sheet() -> None:
+    import events
+
+    assert notices.taken_line("Brave") == "auth-turn: cancelled: security key taken by Brave"
+    assert notices.gave_up_line("ntw@host", 120) == "auth-turn: gave up after 2 min; stopping ssh ntw@host"
+    assert notices.replug_detail(4) == ""
+    assert notices.replug_detail(3) == notices.replug_reminder(3)
+    assert notices.REPLUG_AT == 3
+    assert events.body_text("SSH login to h", "foot", "more") == "SSH login to h, requested by foot. more"
+    assert events.body_text("act", "", "") == "act."
