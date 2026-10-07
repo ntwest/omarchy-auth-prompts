@@ -410,3 +410,24 @@ which shows the card) and pam_fprintd prompts through PAM too.
 - Uninstall removes our line, the helper and the policy file; it leaves the chosen order.
 - The upstream idea (Omarchy owning the PAM files and rendering them from a profile, like authselect) is documented
   in `docs/proposals/omarchy-pam-profiles.md`, not built here.
+
+## Amendment v2.5: C3 folded in — optional polkit PIN (approved by the user, 2026-10-07)
+
+- Setting: `~/.config/omarchy/shell.toml`, `[polkit] security-key-pin = "required" | "off"`. Unset: the file is left
+  as it is. "required" = `pinverification=1` on the `pam_u2f` line; the line stays `sufficient`, so the password
+  stays the fallback (two-factor and key-only modes are out of scope).
+- Applying it: the v2.4 helper becomes `auth-prompts-apply --order key-first|finger-first --pin required|off`
+  (either option alone allowed; nothing else), behind the same polkit action (`allow_active` yes). It adds or
+  removes exactly the `pinverification=1` option on the `pam_u2f` line and changes nothing else on it; same safety
+  as v2.4. The plugin applies a mismatch between `shell.toml` and the file once, never while a polkit request is
+  active, and notifies the result.
+- Refusal: turning the PIN on is refused (notification, no change) when the plugged-in key reports no PIN set
+  (`clientPin` false in the key reading); the check uses the gate's or companion's latest reading of that plug.
+- polkit card with a PIN: its existing PIN mode (key glyph, "Security key PIN"). At the request's turn, with exactly
+  one FIDO key plugged in, the companion reads the key's tries (`fido2-token -I`, no PIN, no touch; safe because the
+  request holds the turn) before reporting `turn`, and the card shows the tries line under the field, worded like the
+  SSH card (warn at 3, critical at 1).
+- Wrong PIN on polkit: when the flow fails after a PIN answer, the companion keeps the turn, re-reads the tries
+  (same plug identity, else skip) and posts `Wrong PIN for your security key: N tries left` (+ the replug reminder at
+  N <= 3), as the SSH watchdog does.
+- Uninstall removes the helper and the policy; it leaves the file's PIN setting as it is.
