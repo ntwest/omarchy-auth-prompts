@@ -11,7 +11,7 @@ import os
 import shutil
 import subprocess
 import time
-from typing import TYPE_CHECKING, override
+from typing import TYPE_CHECKING, Any, override
 
 import pam_edit
 import pytest
@@ -438,9 +438,17 @@ def test_full_uninstall_removes_the_trial_service_and_check_reports_it(user_side
     install.system_check(home=user_side.home, out=out)
     assert f"{trial}: the trial service is present" in out.text()
     synced = spy_fsync_dir(monkeypatch)       # in this process: the root step is system_apply.main itself
+    real_edit = system_apply.edit_pam
+
+    def edit_then_forget(*args: Any, **kwargs: Any) -> bool:
+        done = real_edit(*args, **kwargs)
+        synced.clear()                        # edit_pam syncs /etc/pam.d too: count only what follows
+        return done
+
+    monkeypatch.setattr(system_apply, "edit_pam", edit_then_forget)
     assert system_apply.main(["uninstall", "--root", str(user_side.root)]) == 0
     assert not trial.exists()
-    assert trial.parent in synced
+    assert synced == [trial.parent]           # the trial unlink's own directory fsync
 
 
 def test_trial_remove_syncs_the_directory(user_side: Sys, monkeypatch: pytest.MonkeyPatch) -> None:
