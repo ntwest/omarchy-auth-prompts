@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+import fido_locks
 import keys
 import ssh_args
 
@@ -133,3 +134,10 @@ def test_unreadable_boot_id_is_empty(fake: FakeSystem) -> None:
     identity = keys.plug_identity(str(fake.dev / "hidraw2"))
     assert identity is not None
     assert identity[1] == ":3:7"
+
+
+def test_watch_paths_never_the_real_dev_in_tests(fake: FakeSystem, monkeypatch: pytest.MonkeyPatch) -> None:
+    node = fake.hidraw("hidraw2", FIDO)
+    assert keys.watch_paths() == [str(node)]                  # the fake tree
+    monkeypatch.setattr(fido_locks, "DEV_DIR", "/dev")
+    assert keys.watch_paths() == []

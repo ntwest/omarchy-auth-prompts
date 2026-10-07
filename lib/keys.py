@@ -38,6 +38,14 @@ def devices() -> list[str]:
     return sorted(nodes.values())
 
 
+def watch_paths() -> list[str]:
+    """The FIDO nodes to watch with inotify (keywatch); none while the test flag is set and the
+    nodes are the real /dev ones, so a test never watches the real key."""
+    if settings.test_flag() and fido_locks.DEV_DIR == "/dev":
+        return []
+    return devices()
+
+
 def token_info(device: str) -> str | None:
     tool = settings.tool("fido2-token")
     if tool is None:

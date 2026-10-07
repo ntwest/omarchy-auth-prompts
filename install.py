@@ -662,6 +662,9 @@ def _fifo_live(fifo: Path, grace: float) -> bool:
     return fresh or procs.holds_open(fifo)
 
 
+IN_FLIGHT_COMMS = frozenset({"pkexec", "polkit-agent-he", "omarchy-ssh-ask"})
+
+
 def shell_busy() -> list[str]:
     """Live authentication prompts a shell restart would break (in test mode: only the test's)."""
     found: list[str] = []
@@ -669,8 +672,9 @@ def shell_busy() -> list[str]:
     for p in table.procs.values():
         if p.state == "Z":
             continue
-        asking = p.comm in ("pkexec", "polkit-agent-he") or any(
-            a.endswith("/omarchy-ssh-askpass") for a in procs.cmdline(p.pid)[:3])
+        # By process name (comm, 15 characters), never by a pattern on a command line, which would
+        # also match a shell that merely mentions these names (an agent's `bash -c '...'`).
+        asking = p.comm in IN_FLIGHT_COMMS
         if not asking:
             continue
         if settings.test_mode() and procs.environ_value(p.pid, settings.RUNTIME_VAR) != str(settings.runtime_dir()):

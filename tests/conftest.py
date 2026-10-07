@@ -132,5 +132,62 @@ def fake(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> FakeSystem:
     monkeypatch.setattr(fido_locks, "SYSFS_HIDRAW", str(system.sys_hidraw))
     monkeypatch.setattr(fido_locks, "DEV_DIR", str(system.dev))
     monkeypatch.setattr(fido_locks, "PROC", str(system.proc))
+    monkeypatch.setattr(fido_locks, "LOCKS_PATH", str(system.proc / "locks"))
+    (system.proc / "locks").write_text("")
     monkeypatch.setattr(procs, "PROC", str(system.proc))
     return system
+
+
+HELPER_UNIT_CAT = """# /usr/lib/systemd/system/polkit-agent-helper@.service
+[Unit]
+Description=Authorization Manager Agent Helper
+
+[Service]
+Type=oneshot
+DeviceAllow=/dev/null rw
+DevicePolicy=strict
+ExecStart=/usr/lib/polkit-1/polkit-agent-helper-1 --socket-activated
+SuccessExitStatus=2
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+LimitMEMLOCK=0
+MemoryDenyWriteExecute=yes
+NoNewPrivileges=yes
+PrivateDevices=yes
+PrivateNetwork=yes
+PrivateTmp=yes
+ProtectControlGroups=yes
+ProtectHome=yes
+ProtectSystem=strict
+RestrictAddressFamilies=AF_UNIX
+SystemCallFilter=@system-service
+UMask=0077
+
+# /usr/lib/systemd/system/polkit-agent-helper@.service.d/pam-u2f.conf
+# Relax polkit-agent sandbox permissions for accessing hardware keys
+[Service]
+ProtectHome=read-only
+PrivateDevices=no
+DeviceAllow=/dev/urandom r
+DeviceAllow=char-hidraw rw
+"""
+
+
+def systemctl_stub(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, active: bool = True,
+                   protect_home: str = "read-only") -> Path:
+    """A systemctl for tests: is-active for the helper socket, show for the helper's sandbox,
+    cat for its unit and drop-ins. Never the real one."""
+    cat = tmp_path / "systemctl-cat.txt"
+    cat.write_text(HELPER_UNIT_CAT)
+    script = tmp_path / "systemctl"
+    script.write_text(
+        "#!/bin/sh\n"
+        'case "$1" in\n'
+        f'  is-active) echo {"active" if active else "inactive"} ;;\n'
+        f'  show) printf "ProtectControlGroups=yes\\nProtectHome={protect_home}\\nProtectProc=default\\n" ;;\n'
+        f'  cat) cat {cat} ;;\n'
+        "esac\n")
+    script.chmod(0o755)
+    monkeypatch.setenv("OMARCHY_AUTH_PROMPTS_SYSTEMCTL", str(script))
+    return script
