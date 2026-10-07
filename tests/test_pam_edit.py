@@ -92,6 +92,18 @@ def test_quickshell_version_from_the_pacman_database(tmp_path: Path) -> None:
     assert system_checks.quickshell_version(tmp_path / "nothing") is None
 
 
+def test_both_patched_builds_pass_and_the_ones_between_do_not(fake: FakeSystem, tmp_path: Path) -> None:
+    hz = os.sysconf("SC_CLK_TCK")
+    local = pacman(tmp_path, "0.3.1-1.4", installed=1_000)
+    pid = agent(fake, started_ticks=1_100 * hz)                  # started after the install
+    assert system_checks.quickshell_patched(local)
+    assert system_checks.agent_problem(pid, local) == ""
+    for version in ("0.3.1-1.2", "0.3.1-1.3"):
+        pacman(tmp_path, version, installed=1_000)
+        assert not system_checks.quickshell_patched(local)
+        assert "not the patched build" in system_checks.agent_problem(pid, local)
+
+
 def test_quickshell_update_is_not_patched(tmp_path: Path) -> None:
     assert not system_checks.quickshell_patched(pacman(tmp_path, "0.3.2-1"))
 

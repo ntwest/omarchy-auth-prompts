@@ -18,7 +18,10 @@ import settings
 
 # Quickshell builds carrying the local polkit queue fix (handoffs/2026-10-05-quickshell-polkit-
 # queue-patch.md). The next official release replaces it on a normal update: cards then stop hiding.
-PATCHED_QUICKSHELL = frozenset({"0.3.1-1.1"})
+# 0.3.1-1.1: v0.3.1 + the queue patch.
+# 0.3.1-1.4: upstream master 11ca60b + the queue and flow-order patch (0001) + the cancellation-
+#            handler patch (0002).
+PATCHED_QUICKSHELL = frozenset({"0.3.1-1.1", "0.3.1-1.4"})
 _QS_DIR = re.compile(r"^quickshell-(\d[^/]*)$")
 
 
