@@ -147,8 +147,12 @@ def main(argv: list[str]) -> int:
         ctl = settings.tool("systemctl")
         if ctl is None or pq is None:
             raise SystemExit("pam_trial.py: no systemctl or pkexec-queued")
-        state = subprocess.run([ctl, "is-active", unit_name(uid)], capture_output=True, text=True, check=False)
-        if state.stdout.strip() not in ("active", "activating"):
+        try:
+            state = subprocess.run([ctl, "is-active", unit_name(uid)], capture_output=True, text=True,
+                                   check=False, timeout=10, stdin=subprocess.DEVNULL).stdout.strip()
+        except subprocess.TimeoutExpired:
+            state = ""                    # unknown: stop it to be sure
+        if state in ("inactive", "failed"):
             print(f"pam_trial.py: no {unit_name(uid)} running")
             return 0
         return subprocess.run([pq, ctl, "stop", unit_name(uid)], check=False, timeout=720).returncode

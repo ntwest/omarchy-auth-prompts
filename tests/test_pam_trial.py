@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import os
-from typing import TYPE_CHECKING
+import subprocess
+from typing import TYPE_CHECKING, Any, cast
 
 import pam_trial
 import procs
+import pytest
 import turns
 from conftest import HELPER_UNIT_CAT
 
@@ -78,3 +80,32 @@ def test_list_settings_accumulate_across_drop_ins() -> None:
     assert "RestrictAddressFamilies=AF_NETLINK" in props
     reset = pam_trial.sandbox_properties(HELPER_UNIT_CAT + "\n[Service]\nDeviceAllow=\n")
     assert not any(p.startswith("DeviceAllow=") for p in reset)
+
+
+@pytest.mark.parametrize(("state", "stops"), [
+    ("inactive", False), ("failed", False), ("active", True), ("activating", True), ("deactivating", True),
+    ("reloading", True), ("", True)])
+def test_cleanup_stops_the_trial_unit_unless_it_is_inactive_or_failed(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, state: str, stops: bool) -> None:
+    log = tmp_path / "calls.log"
+    ctl = tmp_path / "systemctl"
+    ctl.write_text(f'#!/bin/sh\necho "systemctl $*" >> {log}\n[ "$1" = is-active ] && echo "{state}"\nexit 0\n')
+    ctl.chmod(0o755)
+    pq = tmp_path / "pkexec-queued"
+    pq.write_text(f'#!/bin/sh\necho "pkexec-queued $*" >> {log}\n')
+    pq.chmod(0o755)
+    monkeypatch.setenv("OMARCHY_AUTH_PROMPTS_SYSTEMCTL", str(ctl))
+    monkeypatch.setenv("OMARCHY_AUTH_PROMPTS_PKEXEC_QUEUED", str(pq))
+    seen: list[dict[str, object]] = []
+    real_run = subprocess.run
+
+    def spy(*args: Any, **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        seen.append(kwargs)
+        return cast("subprocess.CompletedProcess[str]", real_run(*args, **kwargs))
+
+    monkeypatch.setattr(pam_trial.subprocess, "run", spy)
+    assert pam_trial.main(["cleanup"]) == 0
+    stopped = any(line.startswith("pkexec-queued") and " stop " in line for line in log.read_text().splitlines())
+    assert stopped is stops
+    assert seen[0]["timeout"] == 10
+    assert seen[0]["stdin"] is subprocess.DEVNULL
