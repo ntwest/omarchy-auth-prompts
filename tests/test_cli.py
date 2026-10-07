@@ -193,19 +193,21 @@ def test_list_shows_externals_and_unlisted_helper(
 
 
 def test_wait_holds_for_an_outside_key_user_and_an_unlisted_helper(
-    fake: FakeSystem, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    fake: FakeSystem,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    notify = tmp_path / "notify"  # a stub: the waiting notification never reaches the desktop
+    notify.write_text(f'#!/bin/sh\nprintf "%s\\n" "$@" >> {tmp_path / "notify.log"}\necho 12\n')
+    notify.chmod(0o755)
+    monkeypatch.setenv("OMARCHY_AUTH_PROMPTS_NOTIFY", str(notify))
     world = World(fake, tmp_path)
     world.proc(os.getpid(), "auth-turn", start=50)
     world.proc(20, "brave", open_key=True)
     tl = turns.TurnList()
     seq = tl.register("pkexec", os.getpid(), "pkexec x", "")["seq"]
-    assert (
-        auth_turn_cli._wait(  # pyright: ignore[reportPrivateUsage]
-            tl, seq, 0.3
-        )
-        == 75
-    )
+    assert auth_turn_cli.main(["wait", str(seq), "--timeout", "0.3"]) == 75
     assert (
         "pkexec-queued: waiting: security key in use by Brave (Ctrl-C to cancel)"
         in capsys.readouterr().err
@@ -219,10 +221,17 @@ def test_wait_holds_for_an_outside_key_user_and_an_unlisted_helper(
         cgroup=UNIT.format(nr=41, uid=1000),
     )
     seq = tl.register("pkexec", os.getpid(), "pkexec y", "")["seq"]
-    assert (
-        auth_turn_cli._wait(  # pyright: ignore[reportPrivateUsage]
-            tl, seq, 0.3
-        )
-        == 75
-    )
+    assert auth_turn_cli.main(["wait", str(seq), "--timeout", "0.3"]) == 75
     assert "a polkit request" in capsys.readouterr().err
+
+
+def test_no_type_checker_suppressions() -> None:
+    """Global constraint: no type-checker suppression comment (type or pyright ignore) anywhere."""
+    repo = BIN.parent.parent
+    sources = [*repo.glob("*.py"), *(p for d in ("lib", "tests", "tools", "polkit-dialog", "ssh-askpass")
+                                     for p in (repo / d).rglob("*.py")), *(repo / "bin").iterdir()]
+    marks = ("type" + ": ignore", "pyright" + ": ignore")
+    found = [f"{p.relative_to(repo)}:{n}" for p in sources if p.is_file()
+             for n, line in enumerate(p.read_text(errors="replace").splitlines(), 1)
+             if any(m in line for m in marks)]
+    assert found == []

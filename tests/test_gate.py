@@ -6,7 +6,7 @@ import json
 import os
 import socket
 import time
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import gate
 import keys
@@ -199,8 +199,8 @@ def test_control_master_created_while_queued_takes_no_turn(fake: FakeSystem, cal
     server = socket.socket(socket.AF_UNIX)
     real_wait = gate.wait_turn
 
-    def wait_then_master_appears(*args: object, **kwargs: object) -> str:
-        outcome = real_wait(*args, **kwargs)  # type: ignore[arg-type]
+    def wait_then_master_appears(*args: Any, **kwargs: Any) -> str:
+        outcome = real_wait(*args, **kwargs)
         server.bind(str(sock_path))           # another login's master came up while this one was queued
         server.listen(1)
         return outcome
