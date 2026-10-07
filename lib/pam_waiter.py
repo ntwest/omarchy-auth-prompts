@@ -193,8 +193,9 @@ def has_jump(line: str) -> bool:
 
 def has_continuation(text: str) -> bool:
     """Whether an active line ends in a backslash: Linux-PAM joins it with the next one, which no
-    line-by-line rule here models."""
-    return any(line.rstrip().endswith("\\") for line in stack_lines(text))
+    line-by-line rule here models. As Linux-PAM does, the `#` comment is cut off first: `x \\ # y`
+    continues, `x # y \\` does not."""
+    return any(line.split("#", 1)[0].rstrip().endswith("\\") for line in stack_lines(text))
 
 
 def is_u2f_line(line: str) -> bool:

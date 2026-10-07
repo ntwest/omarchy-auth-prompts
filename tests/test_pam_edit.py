@@ -436,3 +436,17 @@ def test_a_bracketed_pam_u2f_argument_refuses_the_pin() -> None:
     assert pam_edit.pin_of(text) is None
     assert pam_edit.pin_problems(text)
     assert pam_edit.set_pin(text, "required") == text
+
+
+@pytest.mark.parametrize(("text", "continued"), [
+    ("auth      sufficient pam_u2f.so cue # note \\\n", False),     # the backslash is in the comment
+    ("auth      sufficient pam_u2f.so cue \\\n", True),
+    ("auth      sufficient pam_u2f.so cue \\  # note\n", True),     # Linux-PAM strips the comment first
+    ("auth      sufficient pam_u2f.so cue\\\t\n", True),
+    ("# a comment \\\n", False),
+    ("auth      sufficient pam_u2f.so cue\n", False),
+])
+def test_a_continuation_is_judged_after_the_comment_is_stripped(text: str, continued: bool) -> None:
+    """Final review 2 M-4: Linux-PAM (_pam_line_assemble) cuts the line at `#`, then looks for a
+    trailing backslash."""
+    assert pam_waiter.has_continuation(text) is continued
