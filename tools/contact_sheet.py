@@ -1,6 +1,7 @@
 #!/usr/bin/python3 -I
 """Contact sheet of every auth card: each SSH and polkit state previewed on a plain backdrop,
-screenshotted, cropped and assembled into one labelled sheet.
+screenshotted, cropped and assembled into one labelled sheet, followed by the C2 notification and
+terminal texts (waiting, limit, taken mid-request, wrong PIN) rendered as text tiles.
 
 Uses the plugins' preview hooks (ntw.ssh-askpass `"preview": true`, `omarchy-shell ntw.polkit
 preview`): no reply, no input, no real request. Refuses while a real prompt may be live. Needs the
@@ -18,6 +19,11 @@ import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
+
+sys.path[:0] = [str(Path(__file__).resolve().parent.parent / d) for d in ("lib", "polkit-dialog")]
+
+import notices  # noqa: E402
+from turns import Entry, KeyBusy, PolkitEntry, Verdict  # noqa: E402
 
 BACKDROP = (760, 520)  # logical px; PREVIEW_BACKDROP in both plugins' models
 SETTLE = 1.0  # seconds a card gets to draw before the screenshot
@@ -82,7 +88,56 @@ CARDS: list[Card] = [
             orphanLabel="Authorize running '/usr/bin/true'"),
     _polkit("polkit: fingerprint", mode="fingerprint"),
     _polkit("polkit: plain label", mode="password", labelStyle="plain"),
+    _polkit("polkit: password, someone queued", mode="password",
+            queue=[{"state": "waiting", "label": SSH_HOST, "requester": "claude (pid 4711) in foot"}]),
 ]
+
+
+@dataclass(frozen=True)
+class Notice:
+    title: str
+    summary: str
+    body: str
+
+
+def _wrong_pin(retries: int) -> Notice:
+    what = f"SSH login to {SSH_HOST}, requested by claude (pid 4711) in foot."
+    body = what if retries > 3 else f"{what} {notices.replug_reminder(retries)}"
+    return Notice("wrong PIN" if retries > 3 else "wrong PIN, replug", notices.wrong_pin_summary(retries), body)
+
+
+def notice_tiles() -> list[Notice]:
+    """Every C2 notification and terminal text, from the code that writes them (lib/notices.py)."""
+    pk: PolkitEntry = {"v": 2, "seq": 9, "kind": "polkit", "state": "waiting",
+                       "label": "Authorize running '/usr/bin/true'", "requester": "bash (pid 9120) in foot",
+                       "pid": 1, "pid_start": 1, "agent": [1, 1], "links": None, "helpers": [], "since": 0.0,
+                       "deadline": 60.0, "cancelled": False, "token": "auth-7f3a"}
+    ssh: Entry = {"v": 1, "seq": 4, "kind": "ssh", "state": "waiting", "label": SSH_HOST,
+                  "requester": "claude (pid 4711) in foot", "pid": 1, "pid_start": 1, "token": "auth-0b1c"}
+    brave = Verdict(ready=False, place=1, busy=KeyBusy("Brave", "Brave (brave, pid 4120)", browser=True))
+    tool = Verdict(ready=False, place=1, busy=KeyBusy("fido2-token", "fido2-token (fido2-token, pid 77)"))
+    behind = Verdict(ready=False, place=2, ahead=ssh)
+    return [
+        Notice("polkit waiting: Brave", notices.waiting_summary(pk, 1), notices.waiting_body(pk, brave)),
+        Notice("polkit waiting: 2nd in line", notices.waiting_summary(pk, 2), notices.waiting_body(pk, behind)),
+        Notice("ssh waiting: fido2-token", notices.waiting_summary(ssh, 1), notices.waiting_body(ssh, tool)),
+        Notice("polkit limit", notices.limit_summary(pk, brave, 60), f"{pk['label']}, requested by {pk['requester']}."),
+        Notice("ssh limit", notices.limit_summary(ssh, brave, 120),
+               f"SSH login to {ssh['label']}, requested by {ssh['requester']}."),
+        Notice("polkit interrupted", notices.taken_summary(pk, "Brave"),
+               f"{pk['label']}, requested by {pk['requester']}."),
+        Notice("ssh interrupted", notices.taken_summary(ssh, "Brave"),
+               "terminal: auth-turn: cancelled: security key taken by Brave"),
+        _wrong_pin(7),
+        _wrong_pin(3),
+        Notice("terminals while waiting", notices.gate_line(ssh["label"], brave), notices.pkexec_line(brave)),
+    ]
+
+
+def render_notice(n: Notice, path: Path) -> None:
+    text = f"{n.summary}\n\n{n.body}".lstrip("@")   # caption: reads a file for a leading @
+    _run("magick", "-size", f"{BACKDROP[0]}x220", "-background", "#262626", "-fill", "#eeeeee",
+         "-font", "Adwaita-Sans", "-pointsize", "20", f"caption:{text}", str(path))
 
 
 def window_border(gradient: str) -> str:
@@ -155,6 +210,10 @@ def main(argv: list[str]) -> int:
             time.sleep(0.3)
         tiles += ["-label", card.title, str(tile)]
         print(f"  {i:2d}/{len(CARDS)} {card.title}")
+    for i, n in enumerate(notice_tiles(), len(CARDS) + 1):
+        tile = out / f"{i:02d}-notice.png"
+        render_notice(n, tile)
+        tiles += ["-label", n.title, str(tile)]
     sheet = out / "contact-sheet.png"
     _run("magick", "montage", *tiles, "-tile", "4x", "-geometry", "+12+12", "-background", "#1a1a1a", "-font", "Adwaita-Mono",
          "-fill", "#dddddd", "-pointsize", "18", str(sheet))
