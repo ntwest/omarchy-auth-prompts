@@ -6,6 +6,7 @@ import os
 from typing import TYPE_CHECKING
 
 import pam_edit
+import pam_waiter
 import pytest
 import system_checks
 from conftest import systemctl_stub
@@ -180,3 +181,33 @@ def test_a_line_pam_cannot_parse_between_ours_and_pam_u2f_breaks_adjacency(betwe
     # comments and blank lines between them are still fine
     quiet = TOWER.replace("auth      sufficient", f"{WAITER_LINE}\n# note\n\nauth      sufficient")
     assert pam_edit.analyse(quiet).adjacent
+
+
+SHAPES = [
+    TOWER,
+    pam_edit.insert(TOWER),
+    pam_edit.insert(FINGERPRINT),
+    pam_edit.insert(TOWER).replace("auth      sufficient pam_u2f", "# c\n\nauth      sufficient pam_u2f"),
+    pam_edit.insert(TOWER).replace("auth      sufficient pam_u2f", "@include x\nauth      sufficient pam_u2f"),
+    pam_edit.insert(TOWER).replace("auth      sufficient pam_u2f", "auth include\nauth      sufficient pam_u2f"),
+    f"{WAITER_LINE}\n" + pam_edit.insert(TOWER),
+    pam_edit.insert(TOWER) + WAITER_LINE + "\n",
+    pam_edit.insert(TOWER) + WAITER_LINE.replace("quiet_log ", "") + "\n",
+]
+
+
+@pytest.mark.parametrize("text", SHAPES)
+def test_one_adjacency_rule_for_the_installer_and_the_waiter(text: str) -> None:
+    """The final review's I2: the root waiter (installed copy) and the installer use one function."""
+    assert pam_edit.analyse(text).adjacent is pam_waiter.waiter_before_u2f(text)
+
+
+def test_two_copies_of_our_line_are_not_adjacent_and_never_hide(fake: FakeSystem, tmp_path: Path,
+                                                                 monkeypatch: pytest.MonkeyPatch) -> None:
+    systemctl_stub(tmp_path, monkeypatch)
+    local = pacman(tmp_path, "0.3.1-1.1")
+    pid = agent(fake, started_ticks=1_100 * os.sysconf("SC_CLK_TCK"))
+    twice = f"{WAITER_LINE}\n" + pam_edit.insert(TOWER)
+    assert not pam_edit.analyse(twice).adjacent
+    assert system_checks.may_hide(twice, local, pid) == (False, "the PAM waiter is not installed")
+    assert pam_edit.after_install_problems(twice) == ["our line is not directly above pam_u2f"]

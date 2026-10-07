@@ -16,7 +16,7 @@ and the line is `auth [success=1 default=ignore] pam_exec.so quiet quiet_log <wa
 Skipping pam_u2f can only lead to a password prompt; it never grants anything.
 
 It reads: /proc/self/cgroup (the agent's uid from the helper's unit name, which systemd sets from
-the socket peer, not PAM_USER), the PAM file (our line must be followed directly by pam_u2f),
+the socket peer, not PAM_USER), the PAM file (exactly one line of ours, followed directly by pam_u2f: waiter_before_u2f),
 /proc/<pid>/stat, the user's runtime directory through directory fds (owner and mode 0700
 checked, no symlinks; entries must be regular single-link files of the user, at most 4 KiB, at
 most 256 names), and for the safety check /proc/locks, /proc/*/fd and sysfs. It writes nothing,
@@ -44,6 +44,7 @@ if TYPE_CHECKING:
 
 WAITER = "/usr/local/lib/omarchy-auth-prompts/bin/auth-turn-pam"
 WAITER_LINE = f"auth      [success=1 default=ignore]  pam_exec.so quiet quiet_log {WAITER}"
+MARK = "auth-turn-pam"     # any line naming it that is not exactly WAITER_LINE is an edited copy
 # auth-turn-trial: the live pamtester check (a root-made PAM service and transient unit only).
 SERVICES = frozenset({"polkit-1", "auth-turn-trial"})
 MAX_ENTRIES = 256
@@ -141,11 +142,22 @@ def is_u2f_line(line: str) -> bool:
     return f is not None and f[0] in ("auth", "-auth") and f[2].rsplit("/", 1)[-1] == "pam_u2f.so"
 
 
+def stack_lines(text: str) -> list[str]:
+    """Every line PAM may act on: only blanks and comments are dropped. A line pam_fields cannot
+    parse (`@include x`, a truncated rule) stays: Linux-PAM includes it or makes it a failing rule."""
+    return [line for line in text.splitlines() if line.split("#", 1)[0].strip()]
+
+
 def waiter_before_u2f(text: str) -> bool:
-    """Our line is present and the next PAM line is pam_u2f (success=1 skips exactly that line)."""
-    lines = [line for line in text.splitlines() if pam_fields(line) is not None]
-    return any(is_waiter_line(line) and i + 1 < len(lines) and is_u2f_line(lines[i + 1])
-               for i, line in enumerate(lines))
+    """THE adjacency rule, shared by this waiter, the installer (pam_edit.analyse) and may_hide:
+    exactly one line is ours, no other line names auth-turn-pam, and the next line PAM may act on is
+    pam_u2f, so `success=1` skips exactly pam_u2f. A second copy of our line would make the first
+    copy's exit 0 skip the second copy instead."""
+    lines = stack_lines(text)
+    ours = [i for i, line in enumerate(lines) if is_waiter_line(line)]
+    if len(ours) != 1 or any(MARK in line and not is_waiter_line(line) for line in lines):
+        return False
+    return ours[0] + 1 < len(lines) and is_u2f_line(lines[ours[0] + 1])
 
 
 def _read_text(path: str, limit: int = 65536) -> str | None:

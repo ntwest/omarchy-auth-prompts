@@ -88,9 +88,31 @@ def test_parse_helper_unit(text: str, unit: w.HelperUnit | None) -> None:
     (PAM_OK.replace(w.WAITER_LINE, w.WAITER_LINE + "\nauth optional pam_exec.so /x"), False),  # a line between
     ("auth sufficient pam_u2f.so cue\nauth required pam_unix.so\n", False),           # not installed
     (PAM_OK.replace("quiet_log ", ""), False),                                         # not exactly ours
+    # the final review's I2: one rule with pam_edit (PAM acts on lines pam_fields cannot parse)
+    (PAM_OK.replace("auth      sufficient pam_u2f.so", "\n  # c\n\nauth      sufficient pam_u2f.so"), True),
+    (PAM_OK.replace(w.WAITER_LINE, w.WAITER_LINE + "\n@include common-auth"), False),   # @include between
+    (PAM_OK.replace(w.WAITER_LINE, w.WAITER_LINE + "\n@include"), False),               # a bare @include
+    (PAM_OK.replace(w.WAITER_LINE, w.WAITER_LINE + "\nauth include"), False),           # a truncated rule
+    (f"{w.WAITER_LINE}\n{PAM_OK}", False),                                               # two copies of ours
+    (PAM_OK + w.WAITER_LINE + "\n", False),                                              # a second copy elsewhere
+    (PAM_OK + w.WAITER_LINE.replace("quiet_log ", "") + "\n", False),                    # an edited copy elsewhere
 ])
 def test_waiter_before_u2f(pam: str, ok: bool) -> None:
     assert w.waiter_before_u2f(pam) is ok
+
+
+@pytest.mark.parametrize("between", ["@include common-auth", "auth include"])
+def test_an_unparseable_line_between_ours_and_pam_u2f_runs_pam_u2f(fake: FakeSystem, tmp_path: Path,
+                                                                   between: str) -> None:
+    cfg = setup(fake, tmp_path, pam=PAM_OK.replace(w.WAITER_LINE, f"{w.WAITER_LINE}\n{between}"))
+    entry(cfg, cancelled=True)                                  # would skip: success=1 would skip `between`
+    assert run_waiter(cfg) == 1
+
+
+def test_two_copies_of_our_line_run_pam_u2f(fake: FakeSystem, tmp_path: Path) -> None:
+    cfg = setup(fake, tmp_path, pam=f"{w.WAITER_LINE}\n{PAM_OK}")
+    entry(cfg, cancelled=True)                                  # the first copy's skip would skip the second
+    assert run_waiter(cfg) == 1
 
 
 def test_pam_fields_with_a_bracketed_control() -> None:

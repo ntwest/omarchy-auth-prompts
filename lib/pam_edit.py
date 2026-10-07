@@ -11,13 +11,14 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from pam_waiter import (
+    MARK,
     WAITER_LINE,
     is_u2f_line,
     is_waiter_line,
     pam_fields,
+    waiter_before_u2f,
 )
 
-MARK = "auth-turn-pam"
 # Modules that talk to the user (the card shows at once) before the key is reached: with one of
 # them above our line a request never waits hidden (Omarchy's fingerprint setup puts pam_fprintd
 # at the top of the file).
@@ -31,17 +32,8 @@ class PamState:
     unix: bool          # an active pam_unix auth line
     ours: int           # lines that are exactly ours
     foreign: int        # other active lines naming auth-turn-pam (an edited copy of ours)
-    adjacent: bool      # ours directly followed by pam_u2f
+    adjacent: bool      # pam_waiter.waiter_before_u2f: exactly one line of ours, directly above pam_u2f
     talker_first: bool = False   # a module that talks to the user runs before pam_u2f (and ours)
-
-
-def _adjacent(text: str) -> bool:
-    """Our line is directly followed by pam_u2f. Comments and blanks are skipped; any other line
-    pam_fields cannot parse (a bare `@include`, a truncated rule) is something PAM may act on, so it
-    sits between the two and breaks the adjacency."""
-    lines = [line for line in text.splitlines() if line.split("#", 1)[0].strip()]
-    return any(is_waiter_line(line) and i + 1 < len(lines) and is_u2f_line(lines[i + 1])
-               for i, line in enumerate(lines))
 
 
 def analyse(text: str) -> PamState:
@@ -61,7 +53,7 @@ def analyse(text: str) -> PamState:
                  for line in active),
         ours=sum(is_waiter_line(line) for line in active),
         foreign=sum(MARK in line and not is_waiter_line(line) for line in active),
-        adjacent=_adjacent(text))
+        adjacent=waiter_before_u2f(text))
 
 
 def install_problems(state: PamState) -> list[str]:
@@ -75,7 +67,7 @@ def install_problems(state: PamState) -> list[str]:
         found.append("no pam_unix auth line")
     if state.foreign:
         found.append("a line naming auth-turn-pam that is not exactly ours")
-    if state.ours > 1 or (state.ours == 1 and not state.adjacent):
+    if state.ours > 1 or (state.ours == 1 and not state.adjacent and not state.foreign):
         found.append("our line is there but not directly above pam_u2f (pam_u2f set up again? run "
                      "install.py uninstall --system, then install --system)")
     return found
