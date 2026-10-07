@@ -33,6 +33,7 @@ class KeyWatch:
         self.paths: tuple[str, ...] = ()
         self.nodes: tuple[tuple[int, int], ...] = ()
         self.watched: int = 0
+        self._settled: bool = False        # this (paths, nodes) was set up, usable or not
         self.ensure(paths)
 
     @staticmethod
@@ -52,11 +53,12 @@ class KeyWatch:
         name is a new inode (the old watch died with the old node), so it is watched again."""
         wanted = tuple(sorted(paths))
         nodes = self._identity(wanted)
-        if wanted == self.paths and nodes == self.nodes and self.fd >= 0:
+        if self._settled and wanted == self.paths and nodes == self.nodes:
             return
         self.close()
         self.paths = wanted
         self.nodes = nodes
+        self._settled = True
         if not wanted:
             return
         try:
@@ -72,6 +74,8 @@ class KeyWatch:
         for path in wanted:
             if int(add(fd, os.fsencode(path), MASK)) >= 0:
                 self.watched += 1
+        if self.watched == 0:
+            self.close()
 
     def wait(self, timeout: float) -> bool:
         """Sleep up to `timeout` seconds; True at once when a watched node was opened or closed."""

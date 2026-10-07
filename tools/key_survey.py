@@ -102,8 +102,9 @@ def survey(minutes: float) -> int:
             seen = look()
             if woke and not seen.users() and not seen.helpers:
                 unattributed += 1
-            if seen.nodes != watch.paths:
-                watch.ensure(seen.nodes)
+            before = (watch.paths, watch.nodes)
+            watch.ensure(seen.nodes)                      # a no-op unless the set or an inode changed
+            if (watch.paths, watch.nodes) != before:
                 print(json.dumps({"watching": list(watch.paths), "watched": watch.watched}), flush=True)
             tally.update(seen, time.monotonic())
             if seen != last:
