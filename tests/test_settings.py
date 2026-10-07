@@ -58,3 +58,25 @@ def test_leaked_overrides_are_ignored_outside_test_mode(monkeypatch: pytest.Monk
 
 def test_release_version_from_a_checkout() -> None:
     assert settings.release_version() == "dev"
+
+
+def test_new_tools_and_timings_have_defaults() -> None:
+    assert settings.seconds("notice_grace") == 1.5
+    assert settings.seconds("polkit_limit") == 60.0
+    assert settings.seconds("claim_wait") == 2.0
+    assert settings.seconds("tombstone_max") == 30.0
+    assert settings.seconds("cancel_ack") == 1.0
+    assert settings.seconds("key_scan") == 0.25
+    assert settings.tool("systemctl") is None
+    assert settings.tool("pkexec-queued") is None
+
+
+def test_system_files_only_through_test_overrides(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in settings.FILES:
+        assert settings.file(name) == tmp_path / "rt" / f"no-such-{name}"
+    monkeypatch.setenv("OMARCHY_AUTH_PROMPTS_PAM_FILE", str(tmp_path / "polkit-1"))
+    assert settings.file("pam-polkit") == tmp_path / "polkit-1"
+    monkeypatch.delenv("OMARCHY_AUTH_PROMPTS_TEST")
+    assert settings.file("pam-polkit") == Path("/etc/pam.d/polkit-1")
+    assert settings.file("system-root") == Path("/")
+    assert settings.tool("pkexec-queued") == str(Path(settings.__file__).resolve().parent.parent / "bin/pkexec-queued")

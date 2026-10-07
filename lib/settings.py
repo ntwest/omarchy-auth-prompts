@@ -2,13 +2,16 @@
 
 Test mode is on only when OMARCHY_AUTH_PROMPTS_TEST=1 **and** OMARCHY_AUTH_PROMPTS_RUNTIME is an
 absolute path outside /run/user/. Only then are the overrides honoured: the runtime and state
-directories, the timings, the gate's registration log, and stub paths for fido2-token, the
-notifier, omarchy-shell and the shell restart. Outside test mode a leaked variable changes nothing,
-so it cannot split the queue, change timings or write to arbitrary files.
+directories, the timings, the gate's registration log, the system files read (the polkit PAM file,
+pacman's database, the polkit helper, the root `install --system` writes under), and stub paths for
+fido2-token, the notifier, omarchy-shell, the shell restart, systemctl and pkexec-queued. Outside
+test mode a leaked variable changes nothing, so it cannot split the queue, change timings or write
+to arbitrary files.
 
 Whenever OMARCHY_AUTH_PROMPTS_TEST=1 is set at all (even with a bad runtime override), the outside
 tools are used only through a stub a test names: with none, key reads return "unknown",
-notifications and shell calls are skipped. A test can never reach the real key or desktop.
+notifications and shell calls are skipped; system files then name a path that does not exist. A
+test can never reach the real key, desktop or system files.
 """
 
 from __future__ import annotations
@@ -27,6 +30,9 @@ TOOLS: dict[str, tuple[str, str]] = {
     "notify": ("/usr/share/omarchy/bin/omarchy-notification-send", "OMARCHY_AUTH_PROMPTS_NOTIFY"),
     "omarchy-shell": ("/usr/share/omarchy/bin/omarchy-shell", "OMARCHY_AUTH_PROMPTS_SHELL"),
     "restart-shell": ("/usr/share/omarchy/bin/omarchy-restart-shell", "OMARCHY_AUTH_PROMPTS_RESTART_SHELL"),
+    "systemctl": ("/usr/bin/systemctl", "OMARCHY_AUTH_PROMPTS_SYSTEMCTL"),
+    "pkexec-queued": (str(Path(__file__).resolve().parent.parent / "bin/pkexec-queued"),
+                      "OMARCHY_AUTH_PROMPTS_PKEXEC_QUEUED"),
 }
 
 # name: (production seconds, test-mode override variable)
@@ -41,6 +47,21 @@ TIMINGS: dict[str, tuple[float, str]] = {
     "touch_delay": (1.0, "OMARCHY_AUTH_ASKPASS_TOUCH_DELAY"),  # touch card held back: no flash for a doomed try
     "poll": (0.1, "OMARCHY_AUTH_TURN_POLL"),             # watchdog
     "waiter_poll": (0.25, "OMARCHY_AUTH_TURN_WAITER_POLL"),  # gate and pkexec-queued waiting
+    "key_scan": (0.25, "OMARCHY_AUTH_TURN_KEY_SCAN"),    # periodic key scan (an inotify open scans at once)
+    "notice_grace": (1.5, "OMARCHY_AUTH_TURN_NOTICE_GRACE"),  # waiting this long: notification
+    "polkit_limit": (60.0, "OMARCHY_AUTH_TURN_POLKIT_LIMIT"),  # polkit total waiting time: cancel
+    "claim_wait": (2.0, "OMARCHY_AUTH_TURN_CLAIM_WAIT"),  # companion: no helper claimed: show the card
+    "tombstone_max": (30.0, "OMARCHY_AUTH_TURN_TOMBSTONE_MAX"),  # a tombstone outlives its helpers at most this
+    "cancel_ack": (1.0, "OMARCHY_AUTH_TURN_CANCEL_ACK"),  # companion: wait for the flow to end after a cancel
+}
+
+# name: (production path, test-mode override variable). In test mode without an override the path
+# is a file in the test runtime that does not exist, so no test depends on the machine.
+FILES: dict[str, tuple[str, str]] = {
+    "pam-polkit": ("/etc/pam.d/polkit-1", "OMARCHY_AUTH_PROMPTS_PAM_FILE"),
+    "pacman-local": ("/var/lib/pacman/local", "OMARCHY_AUTH_PROMPTS_PACMAN_LOCAL"),
+    "polkit-helper": ("/usr/lib/polkit-1/polkit-agent-helper-1", "OMARCHY_AUTH_PROMPTS_POLKIT_HELPER"),
+    "system-root": ("/", "OMARCHY_AUTH_PROMPTS_SYSTEM_ROOT"),
 }
 
 
@@ -96,6 +117,17 @@ def tool(name: str) -> str | None:
         return production
     stub = os.environ.get(var, "") if test_mode() else ""
     return stub if stub.startswith("/") else None
+
+
+def file(name: str) -> Path:
+    """A system file or directory this code reads (and, for system-root, install --system writes under)."""
+    production, var = FILES[name]
+    if not test_flag():
+        return Path(production)
+    value = os.environ.get(var, "") if test_mode() else ""
+    if value.startswith("/"):
+        return Path(value)
+    return runtime_dir() / f"no-such-{name}"
 
 
 def gate_log() -> Path | None:
