@@ -100,7 +100,7 @@ def test_nothing_to_reorder_is_refused(text: str) -> None:
 def test_post_conditions_catch_a_lost_line_or_the_wrong_order() -> None:
     assert pam_edit.after_order_problems(FINGER_FIRST, FINGER_FIRST, "key-first") == ["the order is not key-first"]
     lost = KEY_FIRST.replace("session   required pam_unix.so\n", "")
-    assert "a line other than ours changed" in pam_edit.after_order_problems(FINGER_FIRST, lost, "key-first")
+    assert "a line other than ours changed or moved" in pam_edit.after_order_problems(FINGER_FIRST, lost, "key-first")
     dropped = installed(KEY_FIRST).replace(waiter_line(3) + "\n", "")
     assert "our line is not directly above a known shape" in pam_edit.after_order_problems(
         installed(FINGER_FIRST), dropped, "key-first")
@@ -574,3 +574,38 @@ def test_a_file_replaced_before_the_write_is_refused(tmp_path: Path, monkeypatch
     assert auth_apply.apply("key-first", root, owner=os.getuid(), out=said.append) == 1
     assert pam.read_text() == installed(FINGER_FIRST)
     assert any("changed while it was being edited" in s for s in said)
+
+
+def test_the_order_post_condition_keeps_every_other_line_in_place() -> None:
+    """Final review 2 M-3: a sorted multiset let a reorder that moves an unrelated line pass. Lines
+    outside the known block stay identical and in place; comments or blanks inside it keep their order."""
+    before = installed("#%PAM-1.0\n" + FINGER_FIRST.replace(OMARCHY_FPRINTD, f"{OMARCHY_FPRINTD}\n# between"))
+    good = pam_edit.reorder(before, "key-first")
+    assert pam_edit.after_order_problems(before, good, "key-first") == []
+    account, password = "account   required pam_unix.so\n", "password  required pam_unix.so\n"
+    swapped = good.replace(account + password, password + account)
+    assert swapped != good
+    assert "a line other than ours changed or moved" in pam_edit.after_order_problems(before, swapped, "key-first")
+    raised = good.replace("#%PAM-1.0\n", "").replace(f"{OMARCHY_FPRINTD}\n", f"{OMARCHY_FPRINTD}\n#%PAM-1.0\n")
+    assert "a line other than ours changed or moved" in pam_edit.after_order_problems(before, raised, "key-first")
+    two_comments = before.replace("# between\n", "# between\n# second\n")
+    flipped = pam_edit.reorder(two_comments, "key-first").replace("# between\n# second\n", "# second\n# between\n")
+    assert "a line other than ours changed or moved" in pam_edit.after_order_problems(two_comments, flipped, "key-first")
+
+
+def test_a_reorder_that_moves_an_unrelated_line_is_never_written(tmp_path: Path,
+                                                                 monkeypatch: pytest.MonkeyPatch) -> None:
+    root = pam_root(tmp_path, installed(FINGER_FIRST))
+    real_reorder = pam_edit.reorder
+
+    def moves_account(text: str, order: Order) -> str:
+        new = real_reorder(text, order)
+        account = "account   required pam_unix.so\n"
+        return new.replace(account, "").replace("session   required pam_unix.so\n",
+                                                 "session   required pam_unix.so\n" + account)
+
+    monkeypatch.setattr(pam_edit, "reorder", moves_account)
+    said: list[str] = []
+    assert auth_apply.apply("key-first", root, owner=os.getuid(), out=said.append) == 1
+    assert (root / system_apply.PAM).read_text() == installed(FINGER_FIRST)
+    assert any("a line other than ours changed or moved" in s for s in said)

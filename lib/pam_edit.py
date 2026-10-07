@@ -308,8 +308,8 @@ def _kind(line: str) -> str:
 
 def reorder(text: str, order: Order) -> str:
     """The key / fingerprint lines in `order`, our line (when there) directly above them with the new
-    shape's N; every other line, and comments or blanks between them, unchanged and in place.
-    Unchanged when order_problems finds anything."""
+    shape's N. Every line outside that block stays unchanged and in place; comments or blanks between
+    the known lines keep their order and go below them. Unchanged when order_problems finds anything."""
     if order_problems(text):
         return text
     lines = text.splitlines(keepends=True)
@@ -322,18 +322,35 @@ def reorder(text: str, order: Order) -> str:
 
 
 def after_order_problems(before: str, after: str, order: Order) -> list[str]:
-    """Post-conditions of a reorder: the order asked for, our line still right (or still absent),
-    and no other line changed (only moved)."""
+    """Post-conditions of a reorder: the order asked for, our line still right (or still absent), the
+    known lines verbatim (only moved), every line outside their block identical and in place, and the
+    comments or blanks inside it in their order (reorder puts them below the known lines)."""
     found = after_install_problems(after) if analyse(before).ours else after_remove_problems(after)
     if order_of(after) != order:
         found.append(f"the order is not {order}")
-
-    def others(text: str) -> list[str]:
-        return sorted(line.strip() for line in text.splitlines() if not is_waiter_line(line))
-
-    if others(before) != others(after):
-        found.append("a line other than ours changed")
+    if _others_moved(before.splitlines(), after.splitlines()):
+        found.append("a line other than ours changed or moved")
     return found
+
+
+def _others_moved(before: list[str], after: list[str]) -> bool:
+    """Whether `after` differs from `before` in anything but the order of the known lines (our line
+    aside): the same lines above and below the block, the same known lines, the same in-block others."""
+    at, bt = [i for i, x in enumerate(before) if _kind(x)], [i for i, x in enumerate(after) if _kind(x)]
+    if not at or not bt:
+        return before != after
+    head, tail = before[: at[0]], before[at[-1] + 1 :]
+    if after[: bt[0]] != head or len(after) < bt[0] + len(tail) or after[len(after) - len(tail) :] != tail:
+        return True
+    block, new = before[at[0] : at[-1] + 1], after[bt[0] : len(after) - len(tail)]
+
+    def known(lines: list[str]) -> list[str]:
+        return sorted(x for x in lines if _kind(x) and _kind(x) != "ours")
+
+    def others(lines: list[str]) -> list[str]:
+        return [x for x in lines if not _kind(x)]
+
+    return known(block) != known(new) or others(block) != others(new)
 
 
 def after_remove_problems(text: str) -> list[str]:
