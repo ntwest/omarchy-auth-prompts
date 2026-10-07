@@ -751,7 +751,7 @@ Item {
     command: ["/usr/bin/python3", decodeURIComponent(String(Qt.resolvedUrl("security-key-status.py")).replace(/^file:\/\//, ""))]
     stdout: StdioCollector { id: blockedKeyCheckOut; waitForEnd: true }
     onExited: {
-      blockedNoticeProc.command = ["omarchy-notification-send", "-u", "normal", "Privileged request blocked", PolkitModel.blockedWhileLockedText(root.blockedLabels)]
+      blockedNoticeProc.command = PolkitModel.notifyCommand("normal", "Privileged request blocked", PolkitModel.blockedWhileLockedText(root.blockedLabels))
       blockedNoticeProc.running = true
       if (PolkitModel.securityKeyOrphanAfterCancel(PolkitModel.securityKeyStatusFromJson(blockedKeyCheckOut.text)) && !orphanNoticeProc.running)
         orphanNoticeProc.running = true
@@ -800,7 +800,7 @@ Item {
 
   Process {
     id: orphanNoticeProc
-    command: ["omarchy-notification-send", "-u", "low", "-t", "30000", root.orphanNoticeSummary, "Clear the key with a press if you need it right away. Nothing will be approved; it stops on its own within about 30 s per key."]
+    command: PolkitModel.notifyCommand("low", root.orphanNoticeSummary, "Clear the key with a press if you need it right away. Nothing will be approved; it stops on its own within about 30 s per key.", ["-t", "30000"])
     onExited: root.watchOrphanNotice()
   }
 
@@ -941,7 +941,7 @@ Item {
   }
 
   function postAuthNotice(n) {
-    Quickshell.execDetached([PolkitModel.NOTIFY, "-u", n.urgency, n.summary, n.body])
+    Quickshell.execDetached(PolkitModel.notifyCommand(n.urgency, n.summary, n.body))
   }
 
   function runAuthStep(step) {

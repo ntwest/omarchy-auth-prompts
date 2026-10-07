@@ -497,7 +497,11 @@ if (typeof module !== "undefined") {
 // its own, once per value; never while a polkit request is active.
 var APPLY_HELPER = "/usr/local/lib/omarchy-auth-prompts/bin/auth-prompts-apply"
 var PKEXEC = "/usr/bin/pkexec"
-var NOTIFY = "/usr/bin/omarchy-notification-send"
+// The notifier the Python side runs (lib/settings.py TOOLS["notify"]), by absolute path, and the app
+// name Omarchy shows in Do Not Disturb (lib/events.py APP_NAME): critical drift and refusal notices
+// must not be hidden there. Every notice of the plugin goes through notifyCommand.
+var NOTIFY = "/usr/share/omarchy/bin/omarchy-notification-send"
+var NOTIFY_APP = "omarchy-action"
 var AUTH_ORDERS = ["key-first", "finger-first"]
 
 // The setting: "key-first", "finger-first", or "" (unset or anything else: leave the file alone).
@@ -533,6 +537,11 @@ function nextAuthStep(o) {
   return nextPinStep(o)
 }
 
+// The notifier's argv for one notice; `options` (such as ["-t", "30000"]) go before the text.
+function notifyCommand(urgency, summary, body, options) {
+  return [NOTIFY, "--app-name", NOTIFY_APP, "-u", String(urgency)].concat(options || [], [String(summary), String(body)])
+}
+
 // The result notification of one helper run (exit -1: it could not be started).
 function authStepNotice(step, exitCode) {
   var command = (step.command || []).slice(1).join(" ")
@@ -552,6 +561,7 @@ if (typeof module !== "undefined") {
     APPLY_HELPER: APPLY_HELPER,
     PKEXEC: PKEXEC,
     NOTIFY: NOTIFY,
+    notifyCommand: notifyCommand,
     authOrderSetting: authOrderSetting,
     authProbe: authProbe,
     nextAuthStep: nextAuthStep,

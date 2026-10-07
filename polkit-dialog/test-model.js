@@ -386,4 +386,12 @@ check(JSON.stringify(m.forgetPin({pin: "required", pinDrift: "notified", order: 
 check(m.forgetPin(null) !== null, true, "forgetPin of nothing")
 check(pin({applied: m.forgetPin({pin: "required"})}).kind, "run", "after off -> required: applied again, no drift")
 check(pin({applied: m.forgetPin({pin: "required"}), attempted: m.forgetPin({pin: "required", pinDrift: "notified"})}).kind, "run", "attempts forgotten too")
+// Final review 2 M-6: every plugin notice is an omarchy-action (shown in Do Not Disturb), from one path.
+checkDeep(m.notifyCommand("critical", "S", "B"),
+  ["/usr/share/omarchy/bin/omarchy-notification-send", "--app-name", "omarchy-action", "-u", "critical", "S", "B"],
+  "a notice: the notifier by absolute path, as omarchy-action, urgency, summary, body")
+checkDeep(m.notifyCommand("low", "S", "B", ["-t", "30000"]),
+  ["/usr/share/omarchy/bin/omarchy-notification-send", "--app-name", "omarchy-action", "-u", "low", "-t", "30000", "S", "B"],
+  "extra options go before the text")
+check(m.NOTIFY, "/usr/share/omarchy/bin/omarchy-notification-send", "the Python side's notifier (settings.TOOLS)")
 console.log(passed + " model tests pass")
