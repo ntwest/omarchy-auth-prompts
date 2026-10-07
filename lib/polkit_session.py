@@ -95,6 +95,8 @@ class Session:
                  mono: Callable[[], float] = time.monotonic, bio: Callable[[], bool] | None = None) -> None:
         self.tl: TurnList = tl
         self.bio: Callable[[], bool] = bio or keys.plugged_bio
+        self.bio_seen: bool = False
+        self.bio_at: float | None = None
         # stdin has nothing unread: checked after the scan, right before a claim. Quickshell ends a
         # flow (our EOF) before it starts the next one, so a helper seen in a scan taken while
         # stdin was still quiet cannot be the next request's.
@@ -127,8 +129,16 @@ class Session:
     def _waited(self) -> float:
         return max(0.0, self.now() - self.entry["since"])
 
+    def _bio(self, state: str) -> bool:
+        """The plug record's `bio`, read on a state change or at most once a second (not per tick)."""
+        at = self.mono()
+        if self.bio_at is None or (self.shown is not None and self.shown[0] != state) or at - self.bio_at >= 1.0:
+            self.bio_seen = self.bio()
+            self.bio_at = at
+        return self.bio_seen
+
     def _say(self, state: str, *, place: int = 0, blocked_by: str = "", reason: str = "") -> None:
-        bio = self.bio()
+        bio = self._bio(state)
         if self.shown == (state, place, blocked_by, reason, bio):
             return
         self.shown = (state, place, blocked_by, reason, bio)
@@ -340,7 +350,7 @@ def split_lines(data: bytes) -> tuple[list[str], bytes]:
 def _emitter(out: int) -> Callable[[dict[str, object]], None]:
     def emit(message: dict[str, object]) -> None:
         with contextlib.suppress(OSError):
-            os.write(out, (json.dumps(message) + "\n").encode())
+            os.write(out, (json.dumps({**message, "bio": message.get("bio") is True}) + "\n").encode())
     return emit
 
 

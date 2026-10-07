@@ -119,7 +119,7 @@ def test_every_message_says_bio_and_a_change_is_said_again(tmp_path: Path) -> No
     h.tick(helpers=[MINE], busy=[BRAVE])
     assert (h.out[-1]["state"], h.out[-1]["bio"]) == ("waiting", False)
     h.bio = True                                          # an ssh login read a key with a sensor
-    h.tick(0.1, helpers=[MINE], busy=[BRAVE])
+    h.tick(1.0, helpers=[MINE], busy=[BRAVE])
     assert [(m["state"], m["bio"]) for m in h.out] == [("waiting", False), ("waiting", True)]
     h.tick(0.1, helpers=[MINE])
     assert (h.out[-1]["state"], h.out[-1]["bio"]) == ("turn", True)
@@ -670,6 +670,7 @@ def test_run_reports_a_failure_while_building_the_session(tmp_path: Path, monkey
         for fd in (r, w, out_r):
             os.close(fd)
     assert json.loads(lines[-1])["reason"] == "error: no pacman"
+    assert [json.loads(line)["bio"] for line in lines] == [False] * len(lines)     # even with no session
     [entry] = turns.TurnList().entries()
     assert entry["kind"] == "polkit"
     assert not turns.is_tombstone(entry)
@@ -697,6 +698,58 @@ def test_run_always_passes_the_running_agents_pid_to_may_hide(
         for fd in (r, out_r, out_w):
             os.close(fd)
     assert seen == [{"args": (), "kwargs": {"agent": os.getppid()}}]
+
+
+def test_every_fallback_line_says_bio_too(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The card reads `bio` from every line: the no-start-line and no-entry fallbacks carry it as well."""
+    def say(feed: bytes | None) -> list[dict[str, object]]:
+        r, w = os.pipe()
+        out_r, out_w = os.pipe()
+        if feed is not None:
+            os.write(w, feed)
+        os.close(w)
+        old = signal.getsignal(signal.SIGTERM)
+        try:
+            ps.run(r, out_w)
+            os.close(out_w)
+            return [json.loads(line) for line in os.read(out_r, 4096).decode().splitlines()]
+        finally:
+            signal.signal(signal.SIGTERM, old)
+            for fd in (r, out_r):
+                os.close(fd)
+
+    monkeypatch.setattr(ps, "FIRST_LINE_WAIT", 0.05)
+    [no_start] = say(None)
+    assert (no_start["reason"], no_start["bio"]) == ("no start line", False)
+
+    def refuse(*_a: object, **_k: object) -> turns.PolkitEntry:
+        raise OSError("full")
+
+    monkeypatch.setattr(turns.TurnList, "register_polkit", refuse)
+    [no_entry] = say(json.dumps({"cookie": "c", "label": LABEL}).encode() + b"\n")
+    assert (no_entry["reason"], no_entry["bio"]) == ("no entry: full", False)
+
+
+def test_bio_is_read_on_a_state_change_or_once_a_second(tmp_path: Path) -> None:
+    h = Harness(tmp_path)
+    reads: list[int] = []
+
+    def bio() -> bool:
+        reads.append(1)
+        return h.bio
+
+    h.session.bio = bio
+    h.tick(helpers=[MINE], busy=[BRAVE])
+    n = len(reads)
+    for _ in range(5):
+        h.tick(0.1, helpers=[MINE], busy=[BRAVE])           # same state, within a second: no new read
+    assert len(reads) == n
+    h.bio = True
+    h.tick(1.0, helpers=[MINE], busy=[BRAVE])               # a second on: read, and said again
+    assert h.out[-1]["bio"] is True
+    h.tick(0.1, helpers=[MINE])                             # a state change reads at once
+    assert len(reads) > n + 1
+    assert h.out[-1]["state"] == "turn"
 
 
 def test_run_reads_bio_from_the_plug_record(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

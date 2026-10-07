@@ -46,7 +46,7 @@ REAL_SYSFS_HIDRAW = "/sys/class/hidraw"
 
 
 def devices() -> list[str]:
-    """The FIDO nodes (from sysfs). None while the test flag is set and sysfs is the real one, so a
+    """The FIDO nodes (from sysfs). [] while the test flag is set and sysfs is the real one, so a
     test never sees, reads the identity of, or counts the real key."""
     if settings.test_flag() and fido_locks.SYSFS_HIDRAW == REAL_SYSFS_HIDRAW:
         return []
