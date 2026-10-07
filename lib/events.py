@@ -33,6 +33,13 @@ def _session_env() -> dict[str, str]:
     return env
 
 
+def _argv(notify: str, summary: str, body: str, urgency: str, *flags: str, sum_max: int, body_max: int) -> list[str]:
+    """The notifier's command line. Omarchy draws the SUMMARY as plain text and the BODY as rich
+    text (NotificationCard.qml), so the summary is only cleaned and the body is also escaped."""
+    return [notify, "--app-name", APP_NAME, *flags, "-u", urgency, clean(summary, sum_max),
+            markup_escape(clean(body, body_max))]
+
+
 def record(kind: str, action: str, requester: str, detail: str = "") -> dict[str, str]:
     """One line in events.log (no notification)."""
     line = {"time": datetime.datetime.now().astimezone().isoformat(timespec="seconds"),
@@ -59,8 +66,7 @@ def event(kind: str, summary: str, action: str, requester: str, detail: str = ""
     if line["detail"]:
         body += f" {line['detail']}"
     try:
-        proc = subprocess.Popen([notify, "--app-name", APP_NAME, "-u", urgency, markup_escape(clean(summary, 80)),
-                                 markup_escape(body)], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+        proc = subprocess.Popen(_argv(notify, summary, body, urgency, sum_max=80, body_max=400), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                 stderr=subprocess.DEVNULL, start_new_session=True, env=_session_env())
         if wait:
             proc.wait(timeout=5)
@@ -77,8 +83,7 @@ def send(summary: str, body: str, *, urgency: str = "normal", click: Sequence[st
     notify = settings.tool("notify")
     if notify is None or not Path(notify).exists():
         return None
-    argv = [notify, "--app-name", APP_NAME, "-p", "-u", urgency, markup_escape(clean(summary, 120)),
-            markup_escape(clean(body, 400))]
+    argv = _argv(notify, summary, body, urgency, "-p", sum_max=120, body_max=400)
     if click:
         argv += ["--exec", *click]
     try:

@@ -81,7 +81,9 @@ def pkexec_line(v: Verdict) -> str:
 
 
 def waiting_summary(entry: AnyEntry, place: int) -> str:
-    return f"{WORD[entry['kind']]} waiting · {ordinal(place)} · {entry.get('token', '')}".rstrip(" ·")
+    head = f"{WORD[entry['kind']]} waiting · {ordinal(place)}"
+    token = entry.get("token", "")
+    return f"{head} · {token}" if token else head
 
 
 def waiting_body(entry: AnyEntry, v: Verdict) -> str:

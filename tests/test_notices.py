@@ -187,23 +187,27 @@ def test_send_as_omarchy_action_critical_with_a_click_and_no_replace_id(tmp_path
     monkeypatch.setenv("OMARCHY_AUTH_PROMPTS_NOTIFY", str(tmp_path / "notify"))
     assert events.send("S <b>", "B\x07", urgency="critical", click=["auth-turn", "cancel"]) == 17
     args = log.read_text().splitlines()
-    assert args == ["--app-name", "omarchy-action", "-p", "-u", "critical", "S &lt;b&gt;", "B", "--exec",
+    assert args == ["--app-name", "omarchy-action", "-p", "-u", "critical", "S <b>", "B", "--exec",
                     "auth-turn", "cancel"]
     assert "-r" not in args
 
 
-def test_hostile_markup_is_escaped_in_every_summary_and_body(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Review Focus 3: labels come from other programs; Omarchy renders notifications as rich text."""
+def test_hostile_markup_is_escaped_in_every_body_but_not_the_summary(tmp_path: Path,
+                                                                   monkeypatch: pytest.MonkeyPatch) -> None:
+    """Review Focus 3: labels come from other programs. Omarchy draws the notification SUMMARY as
+    plain text (NotificationCard.qml Text.PlainText) and the BODY as StyledText (rich text): the
+    summary keeps `<` and `&` as typed (control characters stripped), the body is escaped."""
     log = stub(tmp_path, "notify", "5\\n")
     monkeypatch.setenv("OMARCHY_AUTH_PROMPTS_NOTIFY", str(tmp_path / "notify"))
-    evil = "<img src=x> & <b>hi</b>"
+    evil = "<img src=x> & <b>hi</b>\x07"
+    raw = "<img src=x> & <b>hi</b>"
     escaped = "&lt;img src=x&gt; &amp; &lt;b&gt;hi&lt;/b&gt;"
     assert events.send(evil, evil, urgency="critical") == 5
-    assert log.read_text().splitlines()[5:7] == [escaped, escaped]
+    assert log.read_text().splitlines()[5:7] == [raw, escaped]
     log.unlink()
     events.event("polkit-limit", evil, evil, evil, wait=True)
     lines = log.read_text().splitlines()
-    assert lines[4] == escaped
+    assert lines[4] == raw
     assert "<" not in lines[5]
     assert escaped in lines[5]
 
