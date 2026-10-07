@@ -16,6 +16,7 @@ from pam_waiter import (
     is_u2f_line,
     is_waiter_line,
     pam_fields,
+    stack_lines,
     waiter_before_u2f,
 )
 
@@ -33,20 +34,31 @@ class PamState:
     ours: int           # lines that are exactly ours
     foreign: int        # other active lines naming auth-turn-pam (an edited copy of ours)
     adjacent: bool      # pam_waiter.waiter_before_u2f: exactly one line of ours, directly above pam_u2f
-    talker_first: bool = False   # a module that talks to the user runs before pam_u2f (and ours)
+    talker_first: bool = False   # a talker or an included stack runs before pam_u2f (and ours)
+
+
+def _runs_first_unseen(line: str) -> bool:
+    """A line above ours that may talk to the user or use the key before our waiter runs: a talker
+    module, or an included stack (`auth include|substack`, `@include`), which may run anything,
+    a pam_u2f without `cue` included."""
+    if line.split("#", 1)[0].strip().startswith("@include"):
+        return True
+    f = pam_fields(line)
+    if f is None or f[0] not in ("auth", "-auth"):
+        return False
+    return f[1] in ("include", "substack") or f[2].rsplit("/", 1)[-1] in TALKERS
 
 
 def analyse(text: str) -> PamState:
     u2f = [f for line in text.splitlines() if is_u2f_line(line) and (f := pam_fields(line)) is not None]
     active = [line for line in text.splitlines() if pam_fields(line) is not None]
     before_key: list[str] = []
-    for line in active:
+    for line in stack_lines(text):
         if is_u2f_line(line) or is_waiter_line(line):
             break
         before_key.append(line)
     return PamState(
-        talker_first=any((f := pam_fields(line)) is not None and f[0] in ("auth", "-auth")
-                         and f[2].rsplit("/", 1)[-1] in TALKERS for line in before_key),
+        talker_first=any(_runs_first_unseen(line) for line in before_key),
         u2f=len(u2f),
         cue=len(u2f) == 1 and "cue" in u2f[0][3],
         unix=any((f := pam_fields(line)) is not None and f[0] == "auth" and f[2].endswith("pam_unix.so")

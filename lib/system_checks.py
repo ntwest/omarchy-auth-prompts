@@ -153,7 +153,7 @@ def helper_socket_active() -> bool:
 def may_hide(text: str | None = None, local: Path | None = None, agent: int | None = None) -> tuple[bool, str]:
     """Whether a polkit card may stay hidden while its request waits: the waiter is installed
     right above pam_u2f, pam_u2f has `cue` (PAM speaks before the key blinks, and the card shows),
-    no module that talks to the user runs first, Quickshell is the patched build and the running
+    no module that talks to the user (nor an included stack) runs first, Quickshell is the patched build and the running
     agent is that build, and the helper's sandbox lets the waiter see the turn list. The reason
     when not. (The companion also needs its helper claimed and its waiter running.)"""
     state = pam_edit.analyse(pam_text() if text is None else text)
@@ -162,7 +162,7 @@ def may_hide(text: str | None = None, local: Path | None = None, agent: int | No
     if not state.cue:
         return False, "pam_u2f has no cue"
     if state.talker_first:
-        return False, "a module that talks to the user (pam_fprintd) runs before the key"
+        return False, "a module that talks to the user (pam_fprintd) or an included stack runs before the key"
     problem = agent_problem(agent, local) if agent is not None else (
         "" if quickshell_patched(local) else f"Quickshell {quickshell_version(local) or '?'} is not the patched build")
     if problem:

@@ -211,3 +211,22 @@ def test_two_copies_of_our_line_are_not_adjacent_and_never_hide(fake: FakeSystem
     assert not pam_edit.analyse(twice).adjacent
     assert system_checks.may_hide(twice, local, pid) == (False, "the PAM waiter is not installed")
     assert pam_edit.after_install_problems(twice) == ["our line is not directly above pam_u2f"]
+
+
+@pytest.mark.parametrize("above", ["auth      include   system-auth", "auth      substack  system-auth",
+                                   "-auth     include   system-auth", "@include common-auth"])
+def test_an_include_before_our_line_never_hides(above: str, fake: FakeSystem, tmp_path: Path,
+                                                monkeypatch: pytest.MonkeyPatch) -> None:
+    """The final review's M6: an included stack may run a key user (pam_u2f without cue) before ours."""
+    text = pam_edit.insert(f"{above}\n{TOWER}")
+    assert pam_edit.analyse(text).talker_first
+    systemctl_stub(tmp_path, monkeypatch)
+    local = pacman(tmp_path, "0.3.1-1.1")
+    pid = agent(fake, started_ticks=1_100 * os.sysconf("SC_CLK_TCK"))
+    hide, why = system_checks.may_hide(text, local, pid)
+    assert not hide
+    assert "include" in why
+
+
+def test_an_include_after_pam_u2f_does_not_matter() -> None:
+    assert not pam_edit.analyse(pam_edit.insert(TOWER) + "auth include system-auth\n@include x\n").talker_first
