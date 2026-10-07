@@ -338,3 +338,46 @@ once they have the patched Quickshell), sending anything upstream, `sudo`.
   (a root-owned copy).
 - A security key held in `ssh-agent` would make our own login's `ssh-sk-helper` look external; not
   used on this machine, documented as a limit.
+
+## Amendment v2.2: fingerprint (approved by the user, 2026-10-07)
+
+### A fingerprint reader for polkit (`pam_fprintd`)
+
+Omarchy's fingerprint setup (`omarchy-setup-security-fingerprint`, migration `1784818437.sh`) puts a clamshell
+gate and `pam_fprintd` at the top of `/etc/pam.d/polkit-1`:
+
+```
+auth  [success=1 default=ignore]  pam_exec.so quiet /usr/bin/omarchy-hw-laptop-closed
+auth  sufficient                  pam_fprintd.so
+auth  sufficient                  pam_u2f.so cue authfile=/etc/fido2/fido2      (when FIDO2 is set up too)
+auth  required                    pam_unix.so
+```
+
+- With a reader set up, our waiter line goes **first**, above the clamshell gate, so a fingerprint request
+  also waits its turn and is held back while another prompt or program has its turn.
+- A cancelled request must skip every module that asks the user: our line becomes
+  `[success=N default=ignore]` with N the number of lines from the gate through the last of `pam_fprintd` /
+  `pam_u2f` (3 with gate + fprintd + u2f, 2 with gate + fprintd, 1 with u2f alone). The installer computes N.
+- The shared PAM rule (`waiter_before_u2f`, renamed to fit) accepts exactly these known sequences after our
+  line: `[gate, fprintd, u2f]`, `[gate, fprintd]`, `[u2f]`, with N matching; comments and blank lines skipped;
+  anything else (another module in between, a second copy of our line, an include, a different N) → the
+  waiter falls back (exit 1) and cards never hide. `talker_first` no longer refuses `pam_fprintd` when it is
+  part of a known sequence below our line; it still refuses any talker above our line.
+- The installer's preconditions, dry run, backup, post-conditions and line-only uninstall apply unchanged;
+  `pam_edit` recognises the three shapes and refuses others. Test samples: Omarchy's real fingerprint-only,
+  FIDO2-only and fingerprint+FIDO2 files (built from its setup scripts).
+- The card: waiting → no window; turn → the polkit card's existing fingerprint mode. Mid-request rules apply
+  to the security key only (a reader is not a FIDO device); key scans ignore the reader.
+- `install --system --check` reports which shape is installed.
+
+### Security keys with a fingerprint sensor (e.g. YubiKey Bio)
+
+- `fido2-token -I` reports `bioEnroll` in `options` and a number for `uv retries` on such keys. The gate's
+  existing key reading records `bio: true` and `uv_retries` in the turn entry and in the per-plug state file
+  (`pin-retries.json`, same plug identity rules).
+- SSH card: when the reading says bio, the touch view says "Scan your finger on the key" (one key) and the tries
+  line counts fingerprint tries ("N fingerprint tries left"); without bio, today's wording.
+- polkit card: it never opens the key; the companion reads the per-plug state file for the plugged-in key's
+  latest gate reading (same single-key rule as the tries line) and passes `bio` to the card; no reading →
+  generic "Touch your security key".
+- Not testable live on this machine (no bio key): covered by stub key readings and card model tests.
