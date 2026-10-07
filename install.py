@@ -756,8 +756,10 @@ def install(version: str, *, home: Path | None = None, source: Path = REPO,
         add_include(inst)
 
 
-def rollback(*, home: Path | None = None, restart: bool = False,
+def rollback(*, home: Path | None = None, restart: bool = False, force: bool = False,
              out: Callable[[str], None] = print) -> None:
+    """The previous release. One without the polkit companion while the root waiter is installed is
+    refused unless `force` (every polkit authorization would wait claim_wait before the key)."""
     lay = Layout(home or Path.home())
     guard_home(lay.home)
     m = load_manifest(lay)
@@ -769,6 +771,11 @@ def rollback(*, home: Path | None = None, restart: bool = False,
     previous = m["releases"][i - 1]
     if not (lay.releases / previous).is_dir():
         raise InstallError(f"release {previous} is gone")
+    if system_half_installed() and not has_companion(lay.releases / previous):
+        if not force:
+            raise InstallError(f"rollback to {previous} refused: it has no polkit companion and "
+                               f"{system_half_text()}\n  or pass --force to roll back anyway")
+        out(f"warning: rolling back to {previous}, which has no polkit companion; {system_half_text()}")
     Installer(lay, m, out).activate(previous)
     out(f"Active release: {previous} (was {m['releases'][i]})")
     if restart:
@@ -786,16 +793,23 @@ def _remove_empty_dirs(top: Path) -> None:
 
 
 def uninstall(*, home: Path | None = None, ssh_config_only: bool = False, restart: bool = False,
-              out: Callable[[str], None] = print) -> list[str]:
+              force: bool = False, out: Callable[[str], None] = print) -> list[str]:
     """Remove what is still as installed, restore every backup; returns the paths kept.
 
-    `ssh_config_only`: take out the Include line and nothing else."""
+    `ssh_config_only`: take out the Include line and nothing else. A full uninstall while the root
+    waiter is installed is refused unless `force`: afterwards install.py --system is gone with the
+    releases, and every polkit authorization waits claim_wait before the key."""
     lay = Layout(home or Path.home())
     guard_home(lay.home)
     m = load_manifest(lay)
     if m is None:
         out("Nothing installed.")
         return []
+    if not ssh_config_only and system_half_installed():
+        if not force:
+            raise InstallError(f"uninstall refused: {system_half_text()}\n  or pass --force to remove "
+                               "the user side anyway")
+        out(f"warning: removing the user side only; {system_half_text()}")
     remove_include(lay, m, out)
     if ssh_config_only:
         return []
@@ -862,6 +876,23 @@ def status(*, home: Path | None = None) -> dict[str, object]:
 SYSTEM_TARGET = system_apply.TARGET     # the one list of system files is system_apply.FILES (F14)
 EMERGENCY = f"sudo /usr/bin/python3 -I /{SYSTEM_TARGET}/lib/system_apply.py uninstall"
 C1_SUBCOMMANDS = frozenset({"ssh-gate", "watchdog", "wait"})
+
+
+def system_half_installed() -> bool:
+    """The root half (install.py --system) is installed: its root-owned directory exists."""
+    target = settings.file("system-root") / SYSTEM_TARGET
+    return target.exists() or target.is_symlink()
+
+
+def has_companion(release: Path) -> bool:
+    """A release with C2's polkit companion and waiter (what the root half talks to)."""
+    return (release / "lib/polkit_session.py").is_file() and (release / "bin/auth-turn-pam").is_file()
+
+
+def system_half_text() -> str:
+    return (f"the root PAM waiter is installed (/{SYSTEM_TARGET} and a line in /etc/pam.d/polkit-1); "
+            "remove it first with:\n    install.py uninstall --system\n  and if polkit itself fails:\n"
+            f"    {EMERGENCY}")
 
 
 def auth_turn_processes() -> list[str]:
@@ -975,8 +1006,9 @@ def system_install(*, home: Path | None = None, dry_run: bool = False,
         out("  " + line.rstrip("\n"))
     out(f"and {', '.join(system_apply.FILES)} would be installed root-owned under /{SYSTEM_TARGET}/ "
         f"from {release}.")
-    out(f"Ways back: `install.py rollback` (no polkit needed: the waiter then finds no companion and "
-        f"runs pam_u2f after 2 s), `install.py uninstall --system`, and if polkit itself fails: {EMERGENCY}")
+    out(f"Ways back: `install.py rollback` (no polkit needed; `--force` to a release without the companion: "
+        f"the waiter then finds no companion and runs pam_u2f after 2 s), `install.py uninstall --system`, "
+        f"and if polkit itself fails: {EMERGENCY}")
     if dry_run:
         return
     _root_step(_applier(lay, release), ["install", "--release", str(release)], out)
@@ -1099,8 +1131,11 @@ def main(argv: list[str]) -> int:
     u.add_argument("--no-restart", action="store_true")
     u.add_argument("--system", action="store_true", help="remove our PAM line and the root files")
     u.add_argument("--trial", action="store_true", help="with --system: remove the trial service only")
+    u.add_argument("--force", action="store_true", help="remove the user side even while --system is installed")
     r = sub.add_parser("rollback")
     r.add_argument("--no-restart", action="store_true")
+    r.add_argument("--force", action="store_true",
+                   help="roll back to a release without the polkit companion while --system is installed")
     sub.add_parser("status")
     args = p.parse_args(argv)
     for flag in ("dry_run", "check", "trial"):
@@ -1126,9 +1161,10 @@ def main(argv: list[str]) -> int:
             install(version, session_env=args.session_env, ssh_config=args.ssh_config,
                     compare=args.compare_yk_has_cred, restart=not args.no_restart)
         elif args.cmd == "uninstall":
-            uninstall(ssh_config_only=args.ssh_config, restart=not args.no_restart and not args.ssh_config)
+            uninstall(ssh_config_only=args.ssh_config, restart=not args.no_restart and not args.ssh_config,
+                      force=args.force)
         elif args.cmd == "rollback":
-            rollback(restart=not args.no_restart)
+            rollback(restart=not args.no_restart, force=args.force)
         else:
             print(json.dumps(status(), indent=1))
     except InstallError as e:

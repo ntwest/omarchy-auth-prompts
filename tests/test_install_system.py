@@ -532,3 +532,59 @@ def test_a_symlinked_pam_file_is_refused(user_side: Sys) -> None:
     assert system_apply.main(["uninstall", "--root", str(user_side.root)]) == 1
     assert real.read_text() == TOWER
     assert not user_side.target.exists()
+
+
+# ---- the final review's I4: the user side never leaves the root half behind silently ------------
+
+def test_user_uninstall_refuses_while_the_root_half_is_installed(user_side: Sys) -> None:
+    install.system_install(home=user_side.home, out=Out())
+    with pytest.raises(install.InstallError) as e:
+        install.uninstall(home=user_side.home, out=Out())
+    assert "install.py uninstall --system" in str(e.value)
+    assert install.EMERGENCY in str(e.value)
+    assert install.load_manifest(install.Layout(user_side.home)) is not None     # nothing removed
+    install.uninstall(home=user_side.home, ssh_config_only=True, out=Out())     # the Include line only: fine
+    out = Out()
+    install.uninstall(home=user_side.home, force=True, out=out)
+    assert install.load_manifest(install.Layout(user_side.home)) is None
+    assert "install.py uninstall --system" in out.text()                       # still told how
+    assert user_side.target.exists()
+
+
+def test_user_uninstall_after_the_root_half_is_gone(user_side: Sys) -> None:
+    install.system_install(home=user_side.home, out=Out())
+    install.system_uninstall(home=user_side.home, out=Out())
+    install.uninstall(home=user_side.home, out=Out())
+    assert install.load_manifest(install.Layout(user_side.home)) is None
+
+
+def test_rollback_to_a_release_without_the_companion_refuses_while_the_root_half_is_installed(
+        user_side: Sys) -> None:
+    install.install("t2", home=user_side.home, out=Out())
+    install.system_install(home=user_side.home, out=Out())
+    (install.Layout(user_side.home).releases / "t1" / "lib/polkit_session.py").unlink()   # a pre-C2 release
+    with pytest.raises(install.InstallError) as e:
+        install.rollback(home=user_side.home, out=Out())
+    assert "install.py uninstall --system" in str(e.value)
+    assert install.EMERGENCY in str(e.value)
+    assert install.Layout(user_side.home).current.read_text().strip() == "t2"
+    out = Out()
+    install.rollback(home=user_side.home, force=True, out=out)
+    assert install.Layout(user_side.home).current.read_text().strip() == "t1"
+    assert "install.py uninstall --system" in out.text()
+
+
+def test_cli_uninstall_and_rollback_print_the_commands_and_take_force(user_side: Sys,
+                                                                      capsys: pytest.CaptureFixture[str]) -> None:
+    install.install("t2", home=user_side.home, out=Out())
+    install.system_install(home=user_side.home, out=Out())
+    (install.Layout(user_side.home).releases / "t1" / "lib/polkit_session.py").unlink()
+    capsys.readouterr()
+    for argv in (["rollback", "--no-restart"], ["uninstall", "--no-restart"]):
+        assert install.main(argv) == 1
+        err = capsys.readouterr().err
+        assert "install.py uninstall --system" in err
+        assert install.EMERGENCY in err
+    assert install.main(["rollback", "--no-restart", "--force"]) == 0
+    assert install.main(["uninstall", "--no-restart", "--force"]) == 0
+    assert install.load_manifest(install.Layout(user_side.home)) is None
