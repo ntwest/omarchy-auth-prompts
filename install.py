@@ -992,6 +992,14 @@ def system_trial(*, home: Path | None = None, out: Callable[[str], None] = print
     _root_step(_applier(lay, release), ["trial", "--release", str(release)], out)
 
 
+# What each polkit action allows, in the plan the user approves (final review 2 M-7).
+ACTION_PLAN: dict[str, str] = {
+    system_apply.APPLY_ACTION: ("lets any program of yours in the active session run {helper} as root without a "
+                                "password (it can only change the order or turn the PIN on)"),
+    system_apply.PIN_OFF_ACTION: "{helper} as root, only with an administrator's approval (turning the PIN off)",
+}
+
+
 def system_install(*, home: Path | None = None, dry_run: bool = False,
                    out: Callable[[str], None] = print) -> None:
     lay = Layout(home or Path.home())
@@ -1009,6 +1017,12 @@ def system_install(*, home: Path | None = None, dry_run: bool = False,
         out("  " + line.rstrip("\n"))
     out(f"and {', '.join(system_apply.FILES)} would be installed root-owned under /{SYSTEM_TARGET}/ "
         f"from {release}.")
+    wanted = system_apply.wanted_actions(pam_edit.insert(text))
+    if wanted:
+        out("and these polkit actions (/usr/share/polkit-1/actions):")
+    for action, (helper, active, _) in system_apply.ACTIONS.items():
+        if action in wanted:
+            out(f"  /{system_apply.policy_path(action)} (allow_active {active}): {ACTION_PLAN[action].format(helper=helper)}")
     out(f"Ways back: `install.py rollback` (no polkit needed; `--force` to a release without the companion: "
         f"the waiter then finds no companion and runs pam_u2f after 2 s), `install.py uninstall --system`, "
         f"and if polkit itself fails: {EMERGENCY}")
@@ -1147,7 +1161,7 @@ def _check_apply(root: Path, text: str, out: Callable[[str], None]) -> int:
             "applies it when no request is active)")
     elif pin == "off" and file_pin == "required":
         out(f"warn [polkit] security-key-pin is off but the pam_u2f line requires the PIN: turning it off needs "
-            f"an administrator: pkexec {system_apply.PIN_OFF_HELPER}")
+            f"an administrator: pkexec-queued {system_apply.PIN_OFF_HELPER}")
     return bad
 
 

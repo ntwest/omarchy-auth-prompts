@@ -368,7 +368,7 @@ check(drift.notice.summary, "The polkit PIN was turned off outside your settings
 check(pin({applied: {pin: "required"}, attempted: {pinDrift: "notified"}}).kind, "", "said once, never re-applied silently")
 const off = pin({settings: {pin: "off"}, probe: probe({pin: "required"})})
 check(off.kind, "notify", "ruling 1: off weakens: the plugin never runs it")
-check(off.notice.body.indexOf("pkexec /usr/local/lib/omarchy-auth-prompts/bin/auth-prompts-pin-off") !== -1, true, "it says how an administrator does")
+check(off.notice.body.indexOf("pkexec-queued /usr/local/lib/omarchy-auth-prompts/bin/auth-prompts-pin-off") !== -1, true, "it says how an administrator does (the user's pkexec-queued rule)")
 check(JSON.stringify(off).indexOf("--pin") === -1 && JSON.stringify(off).indexOf("command") === -1, true, "no command at all")
 check(pin({settings: {pin: "off"}, probe: probe({pin: "required"}), attempted: {pinOff: "notified"}}).kind, "", "said once")
 check(pin({settings: {pin: "off"}, probe: probe({pin: "required", pinOffReady: false})}).notice.body.indexOf("install.py install --system") !== -1, true, "no helper: say so")

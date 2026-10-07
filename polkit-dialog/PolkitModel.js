@@ -619,7 +619,7 @@ function nextPinStep(o) {
     if (done.pinOff === "notified") return {kind: ""}
     return {kind: "notify", key: "pinOff", value: "notified", notice: {urgency: "normal",
       summary: "Turning the polkit PIN off needs an administrator",
-      body: p.pinOffReady ? "[polkit] security-key-pin is off, but polkit still asks for the security key PIN. Run: pkexec " + PIN_OFF_HELPER
+      body: p.pinOffReady ? "[polkit] security-key-pin is off, but polkit still asks for the security key PIN. Run: pkexec-queued " + PIN_OFF_HELPER
                           : "[polkit] security-key-pin is off, but polkit still asks for the security key PIN, and the helper is not installed: install.py install --system"}}
   }
   if (applied.pin === "required") {

@@ -724,6 +724,7 @@ def test_check_reports_a_missing_action_and_an_order_mismatch(user_side: Sys) ->
     install.system_check(home=user_side.home, out=out)
     assert any(line.startswith("warn [polkit] security-key-pin is off but the pam_u2f line requires the PIN: "
                                "turning it off needs an administrator") for line in out.lines)
+    assert any(line.endswith(f": pkexec-queued {system_apply.PIN_OFF_HELPER}") for line in out.lines)   # review M-7
     policy(user_side).unlink()
     out = Out()
     assert install.system_check(home=user_side.home, out=out) == 1
@@ -780,3 +781,21 @@ def test_the_root_step_takes_the_lock_before_it_reads_the_pam_file(user_side: Sy
     assert system_apply.main(["install", "--release", str(release), "--root", str(user_side.root)]) == 0
     assert held
     assert all(held)
+
+
+@pytest.mark.parametrize("dry_run", [True, False])
+def test_the_plan_says_which_polkit_actions_it_installs(user_side: Sys, dry_run: bool) -> None:
+    """Final review 2 M-7: the user approves the root step, so the plan names each polkit action it
+    writes, with its policy file and what it allows: the apply action runs a root helper without a
+    password in the active session; the pin-off action needs an administrator."""
+    out = Out()
+    install.system_install(home=user_side.home, dry_run=dry_run, out=out)
+    text = out.text()
+    apply_policy = f"/{system_apply.policy_path(system_apply.APPLY_ACTION)}"
+    pin_off_policy = f"/{system_apply.policy_path(system_apply.PIN_OFF_ACTION)}"
+    assert (f"  {apply_policy} (allow_active yes): lets any program of yours in the active session run "
+            f"{system_apply.APPLY_HELPER} as root without a password (it can only change the order or turn the "
+            "PIN on)") in out.lines
+    assert (f"  {pin_off_policy} (allow_active auth_admin): {system_apply.PIN_OFF_HELPER} as root, only with an "
+            "administrator's approval (turning the PIN off)") in out.lines
+    assert text.index("polkit actions") < text.index("Ways back")
