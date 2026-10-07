@@ -392,3 +392,21 @@ may therefore show briefly and then hide". The card now stays hidden (no window,
 - no confirmation within 0.3 s (companion slow, missing, or the waiter not seen running) → shown, as before.
 This is safe because the installer requires `pam_u2f … cue` (a key that wants a touch always sends a PAM message,
 which shows the card) and pam_fprintd prompts through PAM too.
+
+## Amendment v2.4: configurable key / fingerprint order (approved by the user, 2026-10-07)
+
+- Setting: `~/.config/omarchy/shell.toml`, `[polkit] auth-order = "key-first" | "finger-first"`. Unset: the order
+  in `/etc/pam.d/polkit-1` is left as it is.
+- Applying it needs no password per change: `install --system` (when both a key and a reader are set up) installs a
+  root-owned helper `/usr/local/lib/omarchy-auth-prompts/bin/auth-prompts-apply-order` and a polkit action
+  `org.ntw.auth-prompts.apply-order` (policy file in `/usr/share/polkit-1/actions/`, `exec.path` = the helper,
+  `allow_active` = yes, `allow_inactive`/`allow_any` = auth_admin). The helper takes exactly one argument,
+  `key-first` or `finger-first`; it reorders only the known lines (the `pam_u2f` line against the clamshell gate +
+  `pam_fprintd` pair), rewrites our line's N, and keeps the installer's safety: refuse unknown shapes, temp + fsync +
+  rename + dir fsync, a backup, post-conditions with restore. Any other argument or shape: exit non-zero, no change.
+- Trigger: when the polkit plugin sees `auth-order` differ from the file's current order (`auth-turn pam-order`
+  reads the world-readable file), it runs `pkexec <helper> <order>` once (no card: allow_active) and notifies the
+  result; a failure is a notification, never a retry loop. `install --system --check` reports a mismatch.
+- Uninstall removes our line, the helper and the policy file; it leaves the chosen order.
+- The upstream idea (Omarchy owning the PAM files and rendering them from a profile, like authselect) is documented
+  in `docs/proposals/omarchy-pam-profiles.md`, not built here.
