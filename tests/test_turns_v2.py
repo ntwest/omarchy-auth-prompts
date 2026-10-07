@@ -9,6 +9,7 @@ import subprocess
 import time
 from typing import TYPE_CHECKING, cast
 
+import pam_waiter
 import pytest
 import turns
 
@@ -472,3 +473,18 @@ def test_hostile_polkit_text_is_cleaned(tmp_path: Path) -> None:
                            token="auth-1", limit=60)
     assert p["label"] == "Authorize running '/usr/bin/x FAKE'<b>"
     assert p["requester"] == "a b"
+
+
+def test_claim_helpers_orders_by_the_waiters_current_key(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The final review's M5: one rule for "the request's current helper", pam_waiter.current_key.
+    With that key swapped for (counter, start) the first claim takes the other candidate."""
+    assert turns.current_key is pam_waiter.current_key
+    tl = turns.TurnList(tmp_path / "q")
+    a = polkit(tl)
+    def counter_first(h: tuple[int, int, int]) -> tuple[int, int]:
+        return h[2], h[1]
+
+    monkeypatch.setattr(turns, "current_key", counter_first)
+    claimed = tl.claim_helpers(a["seq"], [(70, 500, 41), (71, 400, 99)])
+    assert claimed is not None
+    assert claimed["helpers"] == [[71, 400, 99]]

@@ -33,6 +33,7 @@ from typing import TYPE_CHECKING, Literal, NotRequired, TypedDict, cast
 import fido_locks
 import procs
 import settings
+from pam_waiter import current_key
 from textutil import clean
 
 if TYPE_CHECKING:
@@ -324,6 +325,12 @@ def ready(me: AnyEntry, live: Sequence[AnyEntry], busy: Sequence[KeyBusy] = (),
     return Verdict(ready=True, place=place)
 
 
+def _helper_key(h: Sequence[int]) -> tuple[int, int]:
+    """pam_waiter.current_key of a listed (pid, start, counter) helper: the one order for "newest"
+    shared by the companion's claims and the root waiter."""
+    return current_key((h[0], h[1], h[2]))
+
+
 class TurnList:
     def __init__(self, root: Path | None = None, lock_wait: float | None = None) -> None:
         self.root: Path = root or settings.runtime_dir()
@@ -508,14 +515,14 @@ class TurnList:
                 return None
             everything = self._all()
             listed = {(h[0], h[1]) for e in everything if e["kind"] == "polkit" for h in e["helpers"]}
-            floor = max(((h[1], h[2]) for e in everything if e["kind"] == "polkit" and is_tombstone(e)
+            floor = max((_helper_key(h) for e in everything if e["kind"] == "polkit" and is_tombstone(e)
                          and e["agent"][0] == entry["agent"][0] for h in e["helpers"]), default=(0, 0))
             mark = max(self._mark(), floor)
-            new = sorted((c for c in candidates if (c[0], c[1]) not in listed and (c[1], c[2]) > mark),
-                         key=lambda c: (c[1], c[2]))
+            new = sorted((c for c in candidates if (c[0], c[1]) not in listed and _helper_key(c) > mark),
+                         key=_helper_key)
             if entry["helpers"]:
-                newest = max((h[1], h[2]) for h in entry["helpers"])
-                new = [c for c in new if (c[1], c[2]) > newest]
+                newest = max(_helper_key(h) for h in entry["helpers"])
+                new = [c for c in new if _helper_key(c) > newest]
             else:
                 new = new[-1:]
             if new:
