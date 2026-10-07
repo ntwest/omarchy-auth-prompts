@@ -1,10 +1,10 @@
 """auth-turn: the turn list's command line.
 
   register --kind {ssh,pkexec} --pid N --label L   print the new entry's seq
-  wait SEQ [--timeout S]     0 when it is SEQ's turn, 75 on timeout, 1 if the entry is gone
+  wait SEQ [--timeout S]     0 when it is SEQ's turn, 75 on timeout, 130 if cancelled, 1 if gone
   mark SEQ --state S         waiting | active | locked
   release SEQ
-  list [--json]              entries in order (and whether a polkit helper is live)
+  list [--json]              entries by place, and the programs outside the list using the key
   cancel --seq N --start S   a waiting notification's click: cancel N if it still waits
   polkit-session             the polkit card's companion for one request (stdin/stdout protocol)
   ssh-gate LABEL HOST PORT   the Match exec gate (always exits 1)
@@ -21,17 +21,18 @@ import sys
 import tempfile
 from pathlib import Path
 
-import busy
 import events
+import keyuse
+import notices
 import polkit_session
-import procs
 import settings
+import waiting
 import watchdog
-from gate import ssh_gate
+from gate import ENTRY, ssh_gate
 from requester import describe
-from turns import AnyEntry, KeyBusy, TurnList, Verdict, ready, wait_turn
+from turns import TurnList, places, ready, wait_turn
 
-KEY_LOGIN = KeyBusy("a security-key login", "a security-key login")
+USE_TEXT = {"lock": "holds the key", "open": "has the key open, not queued", "waiting": "waiting for the key"}
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -84,31 +85,48 @@ def self_test() -> int:
 
 
 def _wait(tl: TurnList, seq: int, timeout: float) -> int:
-    uid = os.getuid()
-
-    def verdict(me: AnyEntry, live: list[AnyEntry]) -> Verdict:
-        return ready(me, live, helpers=[KEY_LOGIN] if busy.for_pkexec(uid) else [])
-
-    announced: list[str] = []
-
-    def announce(v: Verdict, waited: float) -> None:
-        if announced:
-            return
-        what = v.ahead["label"] if v.ahead else (v.busy.long_name if v.busy else KEY_LOGIN.long_name)
-        announced.append(what)
-        print(f"pkexec-queued: waiting for another authentication to finish: {what}", file=sys.stderr)
-
-    outcome = wait_turn(tl, seq, timeout=timeout, verdict=verdict, on_wait=announce)
+    """pkexec-queued's turn, by the shared wait (never while a polkit request is live, nor while an
+    outside program has the key). A click on the notification cancels: 130, pkexec never runs."""
+    entry = tl.get(seq)
+    token = notices.new_token()
+    tl.update(seq, token=token)
+    click = [str(ENTRY), "cancel", "--seq", str(seq), "--start", str(entry["pid_start"] if entry else 0)]
+    outcome, _last = waiting.wait_for_turn(tl, seq, token=token, click=click, timeout=timeout,
+                                           line=notices.pkexec_line, ready=ready, wait_turn=wait_turn)
     if outcome == "turn":
         return 0
     if outcome == "gone":
         return 1
+    if outcome == "cancelled":
+        tl.remove(seq)
+        print("pkexec-queued: cancelled", file=sys.stderr)
+        return 130
     entry = next((e for e in tl.snapshot() if e["seq"] == seq), None)
     tl.remove(seq)
     if entry is not None:
         events.event("pkexec-turn-timeout", "Privileged request not started", entry["label"],
                      entry["requester"], detail=f"Another authentication prompt stayed open for {int(timeout)} s.")
     return 75
+
+
+def list_turns(tl: TurnList, *, as_json: bool) -> int:
+    """The queue by place, and the programs outside it that use the key (computed now, never stored)."""
+    live = tl.snapshot()
+    key = places(live)
+    entries = sorted(live, key=lambda e: key[e["seq"]])
+    look = keyuse.look(tl.entries(), os.getuid())
+    if as_json:
+        print(json.dumps({"entries": entries, "externals": [e.as_json() for e in look.externals],
+                          "polkit_busy": bool(look.unlisted)}))
+        return 0
+    for e in look.externals:
+        print(f"  key    {e.long_name} — {USE_TEXT[e.use]}")
+    for place, e in enumerate(entries, 1):
+        who = f" — {e['requester']}" if e["requester"] else ""
+        print(f"{place} {e['kind']:<6} {e['state']:<8} {notices.action(e)}{who}")
+    for b in look.unlisted:
+        print(f"  key    {b.long_name} — not queued (its card has no companion)")
+    return 0
 
 
 def main(argv: list[str]) -> int:
@@ -145,13 +163,6 @@ def main(argv: list[str]) -> int:
         print("auth-turn: nothing to cancel (it has its turn, or has ended)", file=sys.stderr)
         return 1
     if cmd == "list":
-        entries = tl.snapshot()
-        if args.json:
-            print(json.dumps({"entries": entries,
-                              "polkit_busy": bool(busy.polkit_helpers(procs.scan(), os.getuid()))}))
-        else:
-            for e in entries:
-                print(f"{e['seq']} {e['kind']} {e['state']} {e['label']} ({e['requester']})")
-        return 0
+        return list_turns(tl, as_json=args.json)
     action = watchdog.run(tl, args.seq, args.pid, args.start, watchdog.Timings.current())
     return 0 if action == "release" else 1

@@ -41,12 +41,3 @@ def sk_helpers(table: procs.Table, uid: int, exclude: set[int]) -> list[procs.Pr
             if p.comm == SK_HELPER_COMM and p.state != "Z" and p.pid not in exclude
             and procs.uid(p.pid) == uid and counts(p.pid)]
 
-
-def for_ssh(uid: int, ssh_pid: int) -> bool:
-    """Something else is on the key: a polkit helper, or an ssh-sk-helper outside this ssh."""
-    table = procs.scan()
-    return bool(polkit_helpers(table, uid)) or bool(sk_helpers(table, uid, table.descendants(ssh_pid)))
-
-
-def for_pkexec(uid: int) -> bool:
-    return bool(sk_helpers(procs.scan(), uid, set()))

@@ -39,16 +39,14 @@ def test_sk_helpers_exclude_own_tree_and_other_users(fake: FakeSystem, tmp_path:
     fake.process(81, "ssh-sk-helper", uid=1000, env=env, ppid=79)
     fake.process(82, "ssh-sk-helper", uid=1001, env=env)
     assert [p.pid for p in busy.sk_helpers(procs.scan(), 1000, {81})] == [80]
-    assert busy.for_pkexec(1000)
-    assert busy.for_ssh(1000, 79)                # 80 is someone else's key use
     fake.process(80, "ssh-sk-helper", uid=1000, env=env, state="Z")
-    assert not busy.for_ssh(1000, 79)            # only its own helper (81) is left
+    assert [p.pid for p in busy.sk_helpers(procs.scan(), 1000, {81})] == []
 
 
 def test_outside_test_mode_every_helper_counts(fake: FakeSystem, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("OMARCHY_AUTH_PROMPTS_TEST")
     fake.process(90, "ssh-sk-helper", uid=1000)
-    assert busy.for_pkexec(1000)
+    assert [p.pid for p in busy.sk_helpers(procs.scan(), 1000, set())] == [90]
 
 
 def make_notifier(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:

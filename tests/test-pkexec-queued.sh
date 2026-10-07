@@ -79,6 +79,33 @@ wait $holder; wait $p
 grep -q "^start after-ssh" "$tmp/log"; check "pkexec runs after the ssh turn" "$?" 0
 grep -q "root@h" "$tmp/err6"; check "waiting line names the ssh login" "$?" 0
 
+# 6b. A live polkit request (a D-Bus client's, say) makes pkexec-queued wait, whatever its ticket:
+#     Quickshell runs one flow at a time.
+: > "$tmp/log"
+sleep 2 & companion=$!
+/usr/bin/python3 -I -c 'import sys; sys.path[:0] = [sys.argv[1] + "/lib", sys.argv[1] + "/polkit-dialog"]
+import turns; turns.TurnList().register_polkit(int(sys.argv[2]), "Authentication is needed to mount", "", agent=(1, 1), token="auth-1", limit=60)' "$here" $companion
+"$tool" after-polkit 2>"$tmp/err6b" & p=$!
+sleep 0.7
+grep -q "^start after-polkit" "$tmp/log"; check "pkexec waits while a polkit request is live" "$?" 1
+wait $companion; wait $p
+grep -q "^start after-polkit" "$tmp/log"; check "pkexec runs once the polkit request is over" "$?" 0
+grep -q "Authentication is needed to mount" "$tmp/err6b"; check "waiting line names the polkit request" "$?" 0
+
+# 6c. A click on the waiting notification (auth-turn cancel) ends the wait: 130, no pkexec.
+: > "$tmp/log"
+sleep 3 & holder=$!
+"$at" register --kind ssh --pid $holder --label "root@h" >/dev/null
+"$tool" clicked 2>/dev/null & p=$!
+sleep 0.7
+seq=$("$at" list --json | /usr/bin/python3 -c 'import json,sys; print([e for e in json.load(sys.stdin)["entries"] if e["kind"] == "pkexec"][0]["seq"])')
+start=$("$at" list --json | /usr/bin/python3 -c 'import json,sys; print([e for e in json.load(sys.stdin)["entries"] if e["kind"] == "pkexec"][0]["pid_start"])')
+"$at" cancel --seq "$seq" --start "$start" >/dev/null
+wait $p; rc=$?
+check "a cancelled wait exits 130" "$rc" 130
+grep -q "^start clicked" "$tmp/log"; check "a cancelled wait never runs pkexec" "$?" 1
+kill $holder 2>/dev/null; wait $holder 2>/dev/null
+
 # 7. auth-turn missing: the plain flock still serialises.
 : > "$tmp/log"
 mkdir "$tmp/solo"; cp "$tool" "$tmp/solo/pkexec-queued"
