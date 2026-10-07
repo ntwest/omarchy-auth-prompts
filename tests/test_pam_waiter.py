@@ -1,0 +1,325 @@
+"""pam_waiter (root): exit codes, obeying the entry, dirfd-relative reads, refusals, cgroup uid.
+
+The waiter runs in a child process (`run_waiter`), so its os._exit codes and signal deaths are
+observed exactly as pam_exec sees them. It never reads the environment for paths: every path comes
+from a Config, pointed at the fake tree here.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import signal
+import subprocess
+import time
+from dataclasses import asdict, replace
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+import pam_waiter as w
+import pytest
+
+if TYPE_CHECKING:
+    from conftest import FakeSystem
+
+REPO = Path(__file__).resolve().parent.parent
+UID = os.getuid()
+PAM_OK = f"{w.WAITER_LINE}\nauth      sufficient pam_u2f.so cue authfile=/etc/fido2/fido2\nauth      required pam_unix.so\n"
+CGROUP = f"0::/system.slice/system-polkit\\x2dagent\\x2dhelper.slice/polkit-agent-helper@41-81921-1139633_1113947-{UID}.service\n"
+HELPER, HELPER_START, COMPANION, COMPANION_START = 7000, 5000, 7100, 4900
+
+
+def setup(fake: FakeSystem, tmp_path: Path, *, pam: str = PAM_OK, cgroup: str = CGROUP) -> w.Config:
+    (tmp_path / "pam.d").mkdir(exist_ok=True)
+    (tmp_path / "pam.d" / "polkit-1").write_text(pam)
+    (fake.proc / "self").mkdir(exist_ok=True)
+    (fake.proc / "self" / "cgroup").write_text(cgroup)
+    fake.process(HELPER, "polkit-agent-he", start_ticks=HELPER_START, uid=0)
+    fake.process(COMPANION, "python3", start_ticks=COMPANION_START)
+    turns = tmp_path / "ru" / str(UID) / "omarchy-auth-prompts" / "turns"
+    turns.mkdir(parents=True, mode=0o700, exist_ok=True)
+    turns.parent.chmod(0o700)
+    return w.Config(proc=str(fake.proc), run_user=str(tmp_path / "ru"), pam_dir=str(tmp_path / "pam.d"),
+                    sys_hidraw=str(fake.sys_hidraw), dev=str(fake.dev), parent=HELPER, poll=0.02,
+                    claim_wait=0.3, safety_max=0.3, log=False)
+
+
+def turns_dir(cfg: w.Config) -> Path:
+    return Path(cfg.run_user) / str(UID) / "omarchy-auth-prompts" / "turns"
+
+
+def entry(cfg: w.Config, seq: int = 9, *, state: str = "waiting", cancelled: bool = False,
+          helpers: list[list[int]] | None = None, deadline: float | None = None, **extra: object) -> Path:
+    data: dict[str, object] = {
+        "v": 2, "seq": seq, "kind": "polkit", "state": state, "label": "x", "requester": "y",
+        "pid": COMPANION, "pid_start": COMPANION_START, "agent": [1139633, 1], "links": None,
+        "helpers": [[HELPER, HELPER_START, 41]] if helpers is None else helpers,
+        "since": time.time(), "deadline": time.time() + 60 if deadline is None else deadline,
+        "cancelled": cancelled, "token": "auth-0001", **extra}
+    path = turns_dir(cfg) / f"{seq}.json"
+    path.write_text(json.dumps(data))
+    return path
+
+
+CODE = ("import json, sys; sys.path[:0] = sys.argv[1:3]; import pam_waiter as w;"
+        "w.main(w.Config(**json.loads(sys.argv[3])))")
+
+
+def run_waiter(cfg: w.Config, timeout: float = 10) -> int:
+    """The waiter's exit status as pam_exec sees it: the exit code, or -signal."""
+    done = subprocess.run(["/usr/bin/python3", "-I", "-c", CODE, str(REPO / "lib"), str(REPO / "polkit-dialog"),
+                           json.dumps(asdict(cfg))], capture_output=True, timeout=timeout, check=False)
+    return done.returncode
+
+
+# ---- pure parts ----------------------------------------------------------------------------
+
+@pytest.mark.parametrize(("text", "unit"), [
+    (CGROUP, w.HelperUnit(nr=41, peer=1139633, uid=UID)),
+    ("0::/system.slice/polkit-agent-helper@2-8193-1000.service\n", w.HelperUnit(nr=2, peer=8193, uid=1000)),
+    ("0::/user.slice/user-1000.slice/session-2.scope\n", None),
+    ("0::/system.slice/polkit-agent-helper@x-1-1000.service\n", None),
+    ("", None),
+])
+def test_parse_helper_unit(text: str, unit: w.HelperUnit | None) -> None:
+    assert w.parse_helper_unit(text) == unit
+
+
+@pytest.mark.parametrize(("pam", "ok"), [
+    (PAM_OK, True),
+    (PAM_OK.replace("auth      sufficient pam_u2f.so", "# a comment\nauth      sufficient pam_u2f.so"), True),
+    (PAM_OK.replace("sufficient pam_u2f.so", "sufficient pam_fprintd.so"), False),    # fido2 removed
+    (PAM_OK.replace(w.WAITER_LINE, w.WAITER_LINE + "\nauth optional pam_exec.so /x"), False),  # a line between
+    ("auth sufficient pam_u2f.so cue\nauth required pam_unix.so\n", False),           # not installed
+    (PAM_OK.replace("quiet_log ", ""), False),                                         # not exactly ours
+])
+def test_waiter_before_u2f(pam: str, ok: bool) -> None:
+    assert w.waiter_before_u2f(pam) is ok
+
+
+def test_pam_fields_with_a_bracketed_control() -> None:
+    assert w.pam_fields(w.WAITER_LINE) == ("auth", "[success=1 default=ignore]", "pam_exec.so",
+                                           ["quiet", "quiet_log", w.WAITER])
+    assert w.pam_fields("   # nothing") is None
+
+
+# ---- exits ---------------------------------------------------------------------------------
+
+def test_turn_exits_one(fake: FakeSystem, tmp_path: Path) -> None:
+    cfg = setup(fake, tmp_path)
+    entry(cfg, state="turn")
+    assert run_waiter(cfg) == 1
+
+
+def test_cancelled_exits_zero_and_promptly(fake: FakeSystem, tmp_path: Path) -> None:
+    cfg = setup(fake, tmp_path)
+    entry(cfg, cancelled=True)
+    started = time.monotonic()
+    assert run_waiter(cfg) == 0
+    assert time.monotonic() - started < 3
+
+
+def test_done_tombstone_exits_zero(fake: FakeSystem, tmp_path: Path) -> None:
+    cfg = setup(fake, tmp_path)
+    entry(cfg, state="done")
+    assert run_waiter(cfg) == 0
+
+
+def test_orphan_helper_exits_zero(fake: FakeSystem, tmp_path: Path) -> None:
+    cfg = setup(fake, tmp_path)
+    entry(cfg, state="turn", helpers=[[HELPER, HELPER_START, 41], [7001, 5100, 42]])
+    assert run_waiter(cfg) == 0
+
+
+def test_the_current_helper_is_newest_by_start_then_counter(fake: FakeSystem, tmp_path: Path) -> None:
+    """A helper-socket restart sets the counter back to 0: the newer helper is still the current one."""
+    cfg = setup(fake, tmp_path)
+    entry(cfg, state="turn", helpers=[[7001, HELPER_START - 100, 41], [HELPER, HELPER_START, 0]])
+    assert run_waiter(cfg) == 1                                 # current, not an orphan
+    assert w.current_key((1, 5, 0)) > w.current_key((2, 4, 99))
+
+
+def test_alarm_follows_the_deadline_within_its_bounds() -> None:
+    cfg = w.Config()
+    assert w.alarm_seconds(cfg, 1060.0, 1000.0) == 75
+    assert w.alarm_seconds(cfg, 900.0, 1000.0) == 1
+    assert w.alarm_seconds(cfg, 99999.0, 1000.0) == 600
+
+
+def test_two_entries_listing_this_helper_run_pam_u2f(fake: FakeSystem, tmp_path: Path) -> None:
+    cfg = setup(fake, tmp_path)
+    entry(cfg, 9, cancelled=True)
+    entry(cfg, 10, cancelled=True)
+    assert run_waiter(cfg) == 1
+
+
+def test_waits_while_waiting_then_obeys_turn(fake: FakeSystem, tmp_path: Path) -> None:
+    cfg = setup(fake, tmp_path)
+    path = entry(cfg)
+    child = subprocess.Popen(["/usr/bin/python3", "-I", "-c", CODE, str(REPO / "lib"), str(REPO / "polkit-dialog"),
+                              json.dumps(asdict(cfg))])
+    time.sleep(0.5)
+    assert child.poll() is None                                 # still waiting
+    data = json.loads(path.read_text())
+    data["state"] = "turn"
+    path.write_text(json.dumps(data))
+    assert child.wait(timeout=5) == 1
+
+
+def test_not_listed_falls_back_after_the_claim_wait(fake: FakeSystem, tmp_path: Path) -> None:
+    cfg = setup(fake, tmp_path)
+    entry(cfg, helpers=[])
+    started = time.monotonic()
+    assert run_waiter(cfg) == 1
+    assert 0.25 <= time.monotonic() - started < 3
+
+
+def test_dead_companion_falls_back(fake: FakeSystem, tmp_path: Path) -> None:
+    cfg = setup(fake, tmp_path)
+    entry(cfg)
+    (fake.proc / str(COMPANION) / "stat").unlink()
+    assert run_waiter(cfg) == 1
+
+
+def test_vanished_entry_falls_back(fake: FakeSystem, tmp_path: Path) -> None:
+    cfg = setup(fake, tmp_path)
+    path = entry(cfg)
+    child = subprocess.Popen(["/usr/bin/python3", "-I", "-c", CODE, str(REPO / "lib"), str(REPO / "polkit-dialog"),
+                              json.dumps(asdict(cfg))])
+    time.sleep(0.3)
+    path.unlink()
+    assert child.wait(timeout=5) == 1
+
+
+@pytest.mark.parametrize("pam", ["", "auth sufficient pam_u2f.so cue\nauth required pam_unix.so\n"])
+def test_pam_file_without_our_line_right_before_u2f_exits_one_at_once(fake: FakeSystem, tmp_path: Path,
+                                                                      pam: str) -> None:
+    cfg = setup(fake, tmp_path, pam=pam)
+    entry(cfg, cancelled=True)                                  # would skip: ignored
+    assert run_waiter(cfg) == 1
+
+
+def test_the_trial_service_needs_the_trial_unit_and_only_it(fake: FakeSystem, tmp_path: Path) -> None:
+    trial = CGROUP.replace("polkit-agent-helper@", "auth-turn-trial@")
+    cfg = setup(fake, tmp_path, cgroup=trial)
+    (tmp_path / "pam.d" / "auth-turn-trial").write_text(PAM_OK)
+    entry(cfg, cancelled=True)
+    assert run_waiter(cfg) == 1                                 # polkit-1 never takes the trial unit
+    assert run_waiter(replace(cfg, service="auth-turn-trial")) == 0
+    cfg = setup(fake, tmp_path)                                 # and the trial never takes a helper
+    assert run_waiter(replace(cfg, service="auth-turn-trial")) == 1
+
+
+def test_uid_comes_from_the_cgroup_not_pam_user(fake: FakeSystem, tmp_path: Path) -> None:
+    cfg = setup(fake, tmp_path, cgroup=CGROUP.replace(f"-{UID}.service", "-4242.service"))
+    entry(cfg, cancelled=True)                                  # the user's list, but uid 4242's is read
+    assert run_waiter(cfg) == 1
+    cfg = setup(fake, tmp_path, cgroup="0::/user.slice/user-1000.slice/session-2.scope\n")
+    assert run_waiter(cfg) == 1                                 # not a helper at all
+
+
+@pytest.mark.parametrize("damage", ["symlink-dir", "mode", "symlink-entry", "fifo", "big", "links", "many"])
+def test_refusals_fall_back(fake: FakeSystem, tmp_path: Path, damage: str) -> None:
+    cfg = setup(fake, tmp_path)
+    turns = turns_dir(cfg)
+    path = entry(cfg, cancelled=True)
+    if damage == "symlink-dir":
+        real = turns.parent.parent / "elsewhere"
+        turns.parent.rename(real)
+        turns.parent.symlink_to(real)
+    elif damage == "mode":
+        turns.chmod(0o755)
+    elif damage == "symlink-entry":
+        target = tmp_path / "t.json"
+        path.rename(target)
+        path.symlink_to(target)
+    elif damage == "fifo":
+        os.mkfifo(turns / "10.json")
+    elif damage == "big":
+        path.write_text(json.dumps({**json.loads(path.read_text()), "pad": "x" * 5000}))
+    elif damage == "links":
+        os.link(path, tmp_path / "hardlink")
+    else:
+        for i in range(w.MAX_ENTRIES + 1):
+            (turns / f".junk-{i}").touch()
+    assert run_waiter(cfg) == 1
+
+
+def test_unrelated_names_and_other_versions_are_ignored(fake: FakeSystem, tmp_path: Path) -> None:
+    cfg = setup(fake, tmp_path)
+    (turns_dir(cfg) / ".seq").write_text("9")
+    (turns_dir(cfg) / "3.json").write_text(json.dumps({"v": 1, "seq": 3, "kind": "ssh"}))
+    entry(cfg, cancelled=True)
+    assert run_waiter(cfg) == 0
+
+
+# ---- every other path is non-zero -----------------------------------------------------------
+
+def test_sigalrm_keeps_its_default_action(fake: FakeSystem, tmp_path: Path) -> None:
+    cfg = setup(fake, tmp_path)
+    entry(cfg, deadline=time.time() - 14.5)                     # alarm(deadline - now + 15) = 1 s
+    assert run_waiter(cfg) == -signal.SIGALRM
+
+
+def test_sigterm_and_sigkill_are_non_zero(fake: FakeSystem, tmp_path: Path) -> None:
+    cfg = setup(fake, tmp_path)
+    entry(cfg)
+    # SIGKILL and SIGTERM cannot be caught: the status is the signal's death. SIGINT raises
+    # KeyboardInterrupt in Python, which main() turns into exit 1. A waiter that exited 0 on any of
+    # them fails these exact assertions (F24).
+    expected = {signal.SIGTERM: -signal.SIGTERM, signal.SIGKILL: -signal.SIGKILL, signal.SIGINT: 1}
+    for sig, status in expected.items():
+        child = subprocess.Popen(["/usr/bin/python3", "-I", "-c", CODE, str(REPO / "lib"),
+                                  str(REPO / "polkit-dialog"), json.dumps(asdict(cfg))])
+        time.sleep(0.4)
+        assert child.poll() is None                             # still waiting: not an early exit
+        child.send_signal(sig)
+        assert child.wait(timeout=5) == status
+        assert status != 0
+
+
+@pytest.mark.parametrize("bad", ["{", "[]", '{"v": 2, "kind": "polkit"}'])
+def test_garbage_entries_never_exit_zero(fake: FakeSystem, tmp_path: Path, bad: str) -> None:
+    cfg = setup(fake, tmp_path)
+    (turns_dir(cfg) / "9.json").write_text(bad)
+    assert run_waiter(cfg) == 1
+
+
+def test_an_exception_inside_decide_exits_one(fake: FakeSystem, tmp_path: Path) -> None:
+    cfg = setup(fake, tmp_path)
+    entry(cfg, cancelled=True)
+    code = CODE.replace("w.main(", "w.judge = None; w.main(")   # judge() now raises TypeError
+    done = subprocess.run(["/usr/bin/python3", "-I", "-c", code, str(REPO / "lib"), str(REPO / "polkit-dialog"),
+                           json.dumps(asdict(cfg))], capture_output=True, timeout=10, check=False)
+    assert done.returncode == 1
+
+
+def test_exit_zero_is_one_line() -> None:
+    source = (REPO / "lib/pam_waiter.py").read_text()
+    assert source.count("os._exit(0)") == 1
+    assert "sys.exit" not in source
+    assert "signal.signal(" not in source                      # no handler: SIGALRM kills
+
+
+def test_the_entry_point_outside_a_helper_exits_one() -> None:
+    # The trial service's file does not exist outside the live trial: nothing in /etc is read as a stack.
+    done = subprocess.run([str(REPO / "bin/auth-turn-pam")], capture_output=True, timeout=10, check=False,
+                          env={"PATH": "/usr/bin", "PAM_SERVICE": "auth-turn-trial"})
+    assert done.returncode == 1
+
+
+# ---- the safety check ----------------------------------------------------------------------
+
+def test_a_lock_free_opener_of_another_uid_delays_the_release(fake: FakeSystem, tmp_path: Path) -> None:
+    cfg = setup(fake, tmp_path)
+    node = fake.hidraw("hidraw2", bytes([0x06, 0xD0, 0xF1]))
+    fake.process(8000, "fwupd", uid=0, fds={"9": node})
+    entry(cfg, state="turn")
+    started = time.monotonic()
+    assert run_waiter(cfg) == 1
+    assert time.monotonic() - started >= 0.3                    # held back up to safety_max
+    (fake.proc / "8000" / "fd" / "9").unlink()
+    fake.process(8001, "fwupd", uid=UID, fds={"9": node})       # the user's own: the companion saw it
+    started = time.monotonic()
+    assert run_waiter(cfg) == 1
+    assert time.monotonic() - started < 0.3 + 0.25

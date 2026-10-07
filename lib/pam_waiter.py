@@ -1,0 +1,403 @@
+"""The root PAM waiter: run by pam_exec just before pam_u2f in /etc/pam.d/polkit-1, it holds the key
+check back while the polkit request's companion says "waiting", and obeys it. It decides nothing.
+
+RUNS AS ROOT IN EVERY POLKIT AUTHENTICATION. pam_exec returns PAM_SUCCESS only for a clean exit 0,
+and the line is `auth [success=1 default=ignore] pam_exec.so quiet quiet_log <waiter>`, so:
+
+  exit 0  skip pam_u2f; the stack goes on to pam_unix, which fails at once on the cancelled
+          request's closed socket. Reached from ONE line in main(), and only after
+          decide() has seen the same answer twice: this helper's entry is cancelled or a tombstone,
+          or this helper is not the newest one of its entry (an orphan), and exactly one entry
+          lists it.
+  exit 1  pam_u2f runs as it would without us: the entry says "turn", or any fallback, and every
+          exception or return path. Missing, crashing or killed (SIGALRM keeps its default action,
+          no handler) ends as PAM_SYSTEM_ERR, which `default=ignore` also treats as "run pam_u2f".
+
+Skipping pam_u2f can only lead to a password prompt; it never grants anything.
+
+It reads: /proc/self/cgroup (the agent's uid from the helper's unit name, which systemd sets from
+the socket peer, not PAM_USER), the PAM file (our line must be followed directly by pam_u2f),
+/proc/<pid>/stat, the user's runtime directory through directory fds (owner and mode 0700
+checked, no symlinks; entries must be regular single-link files of the user, at most 4 KiB, at
+most 256 names), and for the safety check /proc/locks, /proc/*/fd and sysfs. It writes nothing,
+signals nothing and opens no device. It imports only the standard library and fido_locks, and is
+installed root-owned with them under /usr/local/lib/omarchy-auth-prompts/ (install.py --system).
+"""
+
+from __future__ import annotations
+
+import contextlib
+import json
+import math
+import os
+import re
+import signal
+import stat as stat_mod
+import time
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Literal, NoReturn, cast
+
+import fido_locks
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
+
+WAITER = "/usr/local/lib/omarchy-auth-prompts/bin/auth-turn-pam"
+WAITER_LINE = f"auth      [success=1 default=ignore]  pam_exec.so quiet quiet_log {WAITER}"
+# auth-turn-trial: the live pamtester check (a root-made PAM service and transient unit only).
+SERVICES = frozenset({"polkit-1", "auth-turn-trial"})
+MAX_ENTRIES = 256
+MAX_BYTES = 4096
+_ENTRY_NAME = re.compile(r"^[0-9]{1,12}\.json$")
+_UNIT = re.compile(r"^(?P<prefix>polkit-agent-helper|auth-turn-trial)@(?P<nr>\d+)-(?:\d+-)?(?P<peer>\d+)(?:_\d+)?-"
+                   r"(?P<uid>\d+)\.service$")
+
+type Verdict = Literal["none", "wait", "turn", "skip", "release"]
+
+
+class Refused(Exception):
+    """The runtime directory or an entry is not what a companion writes: fall back."""
+
+
+@dataclass(frozen=True)
+class Config:
+    proc: str = "/proc"
+    run_user: str = "/run/user"
+    pam_dir: str = "/etc/pam.d"
+    service: str = "polkit-1"
+    sys_hidraw: str = "/sys/class/hidraw"
+    dev: str = "/dev"
+    parent: int = 0               # 0: os.getppid(), the polkit helper
+    poll: float = 0.1
+    claim_wait: float = 2.0       # not listed by then: run pam_u2f
+    safety_max: float = 2.0       # a root-only lock-free opener delays the release this long at most
+    first_alarm: int = 90         # before the entry's deadline is known
+    max_alarm: int = 600
+    log: bool = True
+
+    @classmethod
+    def real(cls) -> Config:
+        service = os.environ.get("PAM_SERVICE", "polkit-1")
+        return cls(service=service if service in SERVICES else "polkit-1")
+
+
+@dataclass(frozen=True)
+class HelperUnit:
+    nr: int      # the helper socket's connection counter
+    peer: int    # the agent (our Quickshell)
+    uid: int     # the agent's uid
+
+
+@dataclass(frozen=True)
+class Seen:
+    """The part of a polkit entry the waiter reads (unknown fields are ignored)."""
+
+    pid: int
+    pid_start: int
+    state: str
+    cancelled: bool
+    deadline: float
+    helpers: tuple[tuple[int, int, int], ...]
+
+
+def parse_helper_unit(cgroup_text: str, prefix: str = "polkit-agent-helper") -> HelperUnit | None:
+    """polkit-agent-helper@<n>-[<socket cookie>-]<peer pid>[_<pidfd id>]-<uid>.service from a
+    /proc/<pid>/cgroup text (systemd 261 writes the long form, older ones the short one). The
+    pamtester trial runs in a transient auth-turn-trial@... unit named the same way."""
+    for line in cgroup_text.splitlines():
+        leaf = line.rsplit("/", 1)[-1].strip()
+        m = _UNIT.match(leaf)
+        if m and m["prefix"] == prefix:
+            return HelperUnit(nr=int(m["nr"]), peer=int(m["peer"]), uid=int(m["uid"]))
+    return None
+
+
+def pam_fields(line: str) -> tuple[str, str, str, list[str]] | None:
+    """(type, control, module, arguments) of one PAM line; None for blanks and comments."""
+    text = line.split("#", 1)[0].strip()
+    if not text:
+        return None
+    tokens = text.split()
+    if len(tokens) < 3:
+        return None
+    if tokens[1].startswith("["):
+        end = next((i for i in range(1, len(tokens)) if tokens[i].endswith("]")), None)
+        if end is None or end + 1 >= len(tokens):
+            return None
+        control = " ".join(tokens[1 : end + 1])
+        rest = tokens[end + 1 :]
+    else:
+        control = tokens[1]
+        rest = tokens[2:]
+    return tokens[0], control, rest[0], rest[1:]
+
+
+def is_waiter_line(line: str) -> bool:
+    return pam_fields(line) == pam_fields(WAITER_LINE)
+
+
+def is_u2f_line(line: str) -> bool:
+    f = pam_fields(line)
+    return f is not None and f[0] in ("auth", "-auth") and f[2].rsplit("/", 1)[-1] == "pam_u2f.so"
+
+
+def waiter_before_u2f(text: str) -> bool:
+    """Our line is present and the next PAM line is pam_u2f (success=1 skips exactly that line)."""
+    lines = [line for line in text.splitlines() if pam_fields(line) is not None]
+    return any(is_waiter_line(line) and i + 1 < len(lines) and is_u2f_line(lines[i + 1])
+               for i, line in enumerate(lines))
+
+
+def _read_text(path: str, limit: int = 65536) -> str | None:
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
+    except OSError:
+        return None
+    try:
+        return os.read(fd, limit).decode(errors="replace")
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+
+
+def _start(proc: str, pid: int) -> int | None:
+    """Start time (clock ticks) of a live, non-zombie process."""
+    raw = _read_text(f"{proc}/{pid}/stat")
+    if raw is None or ")" not in raw:
+        return None
+    fields = raw[raw.rindex(")") + 2 :].split()
+    try:
+        return None if fields[0] == "Z" else int(fields[19])
+    except (IndexError, ValueError):
+        return None
+
+
+def _uid(proc: str, pid: int) -> int | None:
+    for line in (_read_text(f"{proc}/{pid}/status") or "").splitlines():
+        if line.startswith("Uid:"):
+            with contextlib.suppress(IndexError, ValueError):
+                return int(line.split()[1])
+    return None
+
+
+def _entry(data: bytes) -> Seen | None:
+    try:
+        d: object = json.loads(data)
+    except ValueError:
+        return None
+    if not isinstance(d, dict):
+        return None
+    e = cast("dict[str, object]", d)
+    if e.get("v") != 2 or e.get("kind") != "polkit":
+        return None
+    pid, start, state, cancelled, deadline, helpers = (
+        e.get("pid"), e.get("pid_start"), e.get("state"), e.get("cancelled"), e.get("deadline"), e.get("helpers"))
+    if type(pid) is not int or type(start) is not int or not isinstance(state, str) or type(cancelled) is not bool:
+        return None
+    if type(deadline) not in (int, float) or not isinstance(helpers, list):
+        return None
+    found: list[tuple[int, int, int]] = []
+    for h in cast("list[object]", helpers):
+        if not isinstance(h, list):
+            return None
+        items = cast("list[object]", h)
+        if len(items) != 3 or not all(type(x) is int for x in items):
+            return None
+        found.append((cast("int", items[0]), cast("int", items[1]), cast("int", items[2])))
+    return Seen(pid=pid, pid_start=start, state=state, cancelled=cancelled,
+                deadline=float(cast("float", deadline)), helpers=tuple(found))
+
+
+def open_turns(cfg: Config, uid: int) -> int | None:
+    """An fd on <run_user>/<uid>/omarchy-auth-prompts/turns, both levels owned by `uid`, mode 0700,
+    no symlinks. None while it does not exist yet; Refused when it is wrong."""
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    try:
+        user = os.open(f"{cfg.run_user}/{uid}", flags)
+    except OSError:
+        return None
+    try:
+        fd = user
+        for name in ("omarchy-auth-prompts", "turns"):
+            try:
+                nxt = os.open(name, flags, dir_fd=fd)
+            except FileNotFoundError:
+                return None
+            except OSError as e:
+                raise Refused(name) from e
+            if fd != user:
+                os.close(fd)
+            fd = nxt
+            st = os.fstat(fd)
+            if not stat_mod.S_ISDIR(st.st_mode) or st.st_uid != uid or stat_mod.S_IMODE(st.st_mode) != 0o700:
+                os.close(fd)
+                raise Refused(name)
+        return fd
+    finally:
+        os.close(user)
+
+
+def read_entries(turns_fd: int, uid: int) -> list[Seen]:
+    """The polkit entries in the turns directory, read relative to its fd."""
+    with os.scandir(turns_fd) as it:
+        names = [d.name for d in it]
+    if len(names) > MAX_ENTRIES:
+        raise Refused("too many names")
+    found: list[Seen] = []
+    for name in names:
+        if not _ENTRY_NAME.match(name):
+            continue
+        try:
+            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=turns_fd)
+        except FileNotFoundError:
+            continue                      # replaced or removed between the listing and the open
+        except OSError as e:
+            raise Refused(name) from e
+        try:
+            st = os.fstat(fd)
+            if (not stat_mod.S_ISREG(st.st_mode) or st.st_uid != uid or st.st_nlink != 1
+                    or st.st_size > MAX_BYTES):
+                raise Refused(name)
+            data = os.read(fd, MAX_BYTES + 1)
+        finally:
+            os.close(fd)
+        if len(data) > MAX_BYTES:
+            raise Refused(name)
+        entry = _entry(data)
+        if entry is not None:
+            found.append(entry)
+    return found
+
+
+def current_key(helper: tuple[int, int, int]) -> tuple[int, int]:
+    """The one rule for "the request's current helper", shared with the companion's claiming
+    (turns.TurnList.claim_helpers): the newest by (start ticks, connection counter), so a restart
+    of the helper socket (its counter back to 0) does not make the current helper an orphan."""
+    return helper[1], helper[2]
+
+
+def judge(entries: Sequence[Seen], me: tuple[int, int], proc: str) -> tuple[Verdict, Seen | None]:
+    mine = [e for e in entries if any((pid, start) == me for pid, start, _ in e.helpers)]
+    if not mine:
+        return "none", None
+    if len(mine) > 1:
+        return "release", None
+    e = mine[0]
+    if e.cancelled or e.state == "done":
+        return "skip", e
+    newest = max(e.helpers, key=current_key)
+    if (newest[0], newest[1]) != me:
+        return "skip", e                  # an orphan: a wrong password or identity switch left it
+    if _start(proc, e.pid) != e.pid_start:
+        return "release", e               # the companion died without a tombstone
+    if e.state == "turn":
+        return "turn", e
+    return "wait", e
+
+
+def alarm_seconds(cfg: Config, deadline: float, now: float) -> int:
+    """alarm(deadline - now + 15), at least 1 s and at most `max_alarm`. alarm() counts relative
+    time, so a later wall-clock jump does not move it; it is armed again only when the entry's
+    deadline changes."""
+    return min(cfg.max_alarm, max(1, math.ceil(deadline - now + 15)))
+
+
+def _set_alarm(cfg: Config, deadline: float) -> None:
+    signal.alarm(alarm_seconds(cfg, deadline, time.time()))
+
+
+def safety_check(cfg: Config, uid: int, skip: set[int]) -> None:
+    """Root sees every process; the user's companion sees only the user's. A lock-free opener of
+    the key that the user cannot see (another uid) delays the release by at most safety_max."""
+    end = time.monotonic() + cfg.safety_max
+    while time.monotonic() < end:
+        nodes, _ = fido_locks.fido_nodes()
+        if not nodes:
+            return
+        locking = {(pid, path) for pid, path, _ in fido_locks.parse_locks(nodes)}
+        found, _ = fido_locks.openers(nodes, skip, locking)
+        if not [o for o in found if not o["locked"] and _uid(cfg.proc, o["pid"]) != uid]:
+            return
+        time.sleep(cfg.poll)
+
+
+def _log(cfg: Config, message: str) -> None:
+    if not cfg.log:
+        return
+    with contextlib.suppress(Exception):
+        import syslog
+
+        syslog.openlog("auth-turn-pam", 0, syslog.LOG_AUTHPRIV)
+        syslog.syslog(syslog.LOG_INFO, message)
+        syslog.closelog()
+
+
+def decide(cfg: Config) -> bool:
+    """True only when pam_u2f must be skipped (seen twice); False runs pam_u2f."""
+    signal.alarm(cfg.first_alarm)
+    fido_locks.PROC, fido_locks.LOCKS_PATH = cfg.proc, f"{cfg.proc}/locks"
+    fido_locks.SYSFS_HIDRAW, fido_locks.DEV_DIR = cfg.sys_hidraw, cfg.dev
+    if not waiter_before_u2f(_read_text(f"{cfg.pam_dir}/{cfg.service}") or ""):
+        _log(cfg, "pam_u2f is not right after our line: not waiting")
+        return False
+    prefix = "auth-turn-trial" if cfg.service == "auth-turn-trial" else "polkit-agent-helper"
+    unit = parse_helper_unit(_read_text(f"{cfg.proc}/self/cgroup") or "", prefix)
+    if unit is None:
+        _log(cfg, "not in a polkit helper unit: not waiting")
+        return False
+    parent = cfg.parent or os.getppid()
+    start = _start(cfg.proc, parent)
+    if start is None:
+        return False
+    me = (parent, start)
+    began = time.monotonic()
+    turns_fd: int | None = None
+    seen = False
+    armed_for: float | None = None
+    try:
+        while True:
+            if turns_fd is None:
+                turns_fd = open_turns(cfg, unit.uid)
+            entries = read_entries(turns_fd, unit.uid) if turns_fd is not None else []
+            verdict, entry = judge(entries, me, cfg.proc)
+            if verdict == "none" and seen and turns_fd is not None:
+                verdict, entry = judge(read_entries(turns_fd, unit.uid), me, cfg.proc)
+                if verdict == "none":
+                    _log(cfg, "entry vanished: running pam_u2f")
+                    return False
+            if entry is not None:
+                seen = True
+                if entry.deadline != armed_for:
+                    armed_for = entry.deadline
+                    _set_alarm(cfg, entry.deadline)
+            if verdict == "skip" and turns_fd is not None:
+                again, _ = judge(read_entries(turns_fd, unit.uid), me, cfg.proc)
+                if again == "skip":
+                    _log(cfg, "request cancelled or superseded: skipping pam_u2f")
+                    return True
+            elif verdict == "turn":
+                safety_check(cfg, unit.uid, {os.getpid(), parent})
+                return False
+            elif verdict == "release":
+                _log(cfg, "ambiguous entry or companion gone: running pam_u2f")
+                return False
+            elif verdict == "none" and time.monotonic() - began >= cfg.claim_wait:
+                _log(cfg, "no entry lists this helper: running pam_u2f")
+                return False
+            time.sleep(cfg.poll)
+    except Refused as e:
+        _log(cfg, f"runtime directory refused ({e}): running pam_u2f")
+        return False
+    finally:
+        if turns_fd is not None:
+            os.close(turns_fd)
+
+
+def main(cfg: Config | None = None) -> NoReturn:
+    try:
+        if decide(cfg or Config.real()):
+            os._exit(0)   # the only exit 0: skip pam_u2f
+    except BaseException:  # every failure, signal exception or exit request runs pam_u2f
+        pass
+    os._exit(1)
