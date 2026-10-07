@@ -749,3 +749,34 @@ def test_install_and_uninstall_hold_the_apply_lock(user_side: Sys, monkeypatch: 
     assert system_apply.main(["install", "--release", str(release), "--root", str(user_side.root)]) == 0
     assert system_apply.main(["uninstall", "--root", str(user_side.root)]) == 0
     assert held == ["in", "out", "in", "out"]
+
+
+def test_the_root_step_takes_the_lock_before_it_reads_the_pam_file(user_side: Sys,
+                                                                  monkeypatch: pytest.MonkeyPatch) -> None:
+    """Final review 2 M-2: the installer's read and checks of polkit-1 are under the helpers' lock."""
+    import fcntl
+
+    release = install.active_release(install.Layout(user_side.home))
+    assert release is not None
+    held: list[bool] = []
+    real_problem = system_apply.pam_file_problem
+
+    def problem(path: Path) -> str | None:
+        lock = user_side.root / system_apply.LOCK
+        if not lock.exists():
+            held.append(False)
+        else:
+            fd = os.open(lock, os.O_RDWR)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                held.append(False)
+            except BlockingIOError:
+                held.append(True)
+            finally:
+                os.close(fd)
+        return real_problem(path)
+
+    monkeypatch.setattr(system_apply, "pam_file_problem", problem)
+    assert system_apply.main(["install", "--release", str(release), "--root", str(user_side.root)]) == 0
+    assert held
+    assert all(held)

@@ -3,6 +3,7 @@ auth-prompts-apply (strict argv, root only, the installer's safety), and its pol
 
 from __future__ import annotations
 
+import contextlib
 import os
 import re
 import subprocess
@@ -29,7 +30,7 @@ from conftest import (
 from pam_waiter import waiter_line
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Generator
 
     from pam_edit import Order, Pin
 
@@ -286,7 +287,7 @@ def test_the_lock_is_held_around_read_check_and_write(tmp_path: Path, monkeypatc
     real_edit = system_apply.edit_pam
 
     def edit(root_: Path, change: Callable[[str], str], problems: Callable[[str], list[str]],
-             out: Callable[[str], None]) -> bool:
+             out: Callable[[str], None], owner: int | None = None) -> bool:
         fd = os.open(root / system_apply.LOCK, os.O_RDWR)
         try:
             try:
@@ -296,7 +297,7 @@ def test_the_lock_is_held_around_read_check_and_write(tmp_path: Path, monkeypatc
                 seen.append(True)                                      # held by the run itself
         finally:
             os.close(fd)
-        return real_edit(root_, change, problems, out)
+        return real_edit(root_, change, problems, out, owner)
 
     monkeypatch.setattr(system_apply, "edit_pam", edit)
     assert auth_apply.apply("key-first", root, owner=os.getuid(), out=lambda _: None) == 0
@@ -521,3 +522,51 @@ def test_the_actions_installed_for_each_file(text: str, wanted: list[str]) -> No
 ])
 def test_pin_off_reads_each_credentials_options_exactly(data: str, needs: bool) -> None:
     assert auth_apply.needs_pin(data) is needs
+
+
+# ---- final review 2 M-2/M-3: checks on what was read under the lock ------------------------------
+
+def _lock_then(monkeypatch: pytest.MonkeyPatch, then: Callable[[], None]) -> None:
+    """system_apply.locked, running `then` once the lock is taken (another writer's change between a
+    check outside the lock and the lock)."""
+    real_locked = system_apply.locked
+
+    @contextlib.contextmanager
+    def locked(root: Path) -> Generator[None]:
+        with real_locked(root):
+            then()
+            yield
+
+    monkeypatch.setattr(system_apply, "locked", locked)
+
+
+def test_owner_and_mode_are_checked_on_the_file_read_under_the_lock(tmp_path: Path,
+                                                                     monkeypatch: pytest.MonkeyPatch) -> None:
+    root = pam_root(tmp_path, installed(FINGER_FIRST))
+    pam = root / system_apply.PAM
+    _lock_then(monkeypatch, lambda: pam.chmod(0o664))                 # group-writable once the lock is held
+    said: list[str] = []
+    assert auth_apply.apply("key-first", root, owner=os.getuid(), out=said.append) == 1
+    assert pam.read_text() == installed(FINGER_FIRST)
+    assert not (root / system_apply.BACKUPS).exists()
+
+
+def test_a_file_replaced_before_the_write_is_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The file read and checked is the one replaced: another inode at the path (renamed over it by
+    someone else meanwhile) is left as it is."""
+    root = pam_root(tmp_path, installed(FINGER_FIRST))
+    pam = root / system_apply.PAM
+    real_reorder = pam_edit.reorder
+
+    def reorder_while_replaced(text: str, order: Order) -> str:
+        other = pam.with_name("other")
+        other.write_text(text)
+        other.chmod(0o644)
+        other.replace(pam)                                             # a new inode at the path
+        return real_reorder(text, order)
+
+    monkeypatch.setattr(pam_edit, "reorder", reorder_while_replaced)
+    said: list[str] = []
+    assert auth_apply.apply("key-first", root, owner=os.getuid(), out=said.append) == 1
+    assert pam.read_text() == installed(FINGER_FIRST)
+    assert any("changed while it was being edited" in s for s in said)

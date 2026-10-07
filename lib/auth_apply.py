@@ -52,20 +52,16 @@ def apply(order: Order | None, root: Path = Path("/"), owner: int = 0, out: Call
     step could not be done (that step and any after it changed nothing). `root` and `owner` are for
     tests; main() passes / and 0."""
     pam = root / system_apply.PAM
-    problem = system_apply.pam_file_problem(pam)
-    if problem:
-        out(f"{pam}: {problem}; nothing changed")
-        return 1
-    st = pam.lstat()
-    if st.st_uid != owner or st.st_mode & 0o022:
-        out(f"{pam}: not owned by uid {owner} or writable by group/others; nothing changed")
-        return 1
     with system_apply.locked(root):            # one writer at a time: read, check, write, re-check
-        if order is not None and _step(pam, root, out, pam_edit.order_problems,
+        problem = system_apply.pam_file_problem(pam)
+        if problem:
+            out(f"{pam}: {problem}; nothing changed")
+            return 1
+        if order is not None and _step(pam, root, owner, out, pam_edit.order_problems,
                                        lambda t: pam_edit.reorder(t, order),
                                        lambda before, new: pam_edit.after_order_problems(before, new, order)) != 0:
             return 1
-        if pin is not None and _step(pam, root, out, lambda t: pin_off_problems(t, root, owner) if pin == "off"
+        if pin is not None and _step(pam, root, owner, out, lambda t: pin_off_problems(t, root, owner) if pin == "off"
                                      else pam_edit.pin_problems(t), lambda t: pam_edit.set_pin(t, pin),
                                      lambda before, new: pam_edit.after_pin_problems(before, new, pin)) != 0:
             return 1
@@ -105,18 +101,24 @@ def pin_off_problems(text: str, root: Path, owner: int) -> list[str]:
     return []
 
 
-def _step(pam: Path, root: Path, out: Callable[[str], None], problems: Callable[[str], list[str]],
+def _step(pam: Path, root: Path, owner: int, out: Callable[[str], None], problems: Callable[[str], list[str]],
           change: Callable[[str], str], after: Callable[[str, str], list[str]]) -> int:
+    """One change, under the caller's lock: the owner and mode are those of the file read (its fstat),
+    and edit_pam checks them again on its own read and refuses a file replaced before its write."""
     try:
-        text = system_apply.read_regular(pam).decode("utf-8")
+        text, st = system_apply.read_pam(pam)
     except (OSError, UnicodeDecodeError) as e:
         out(f"{pam}: cannot read it ({e}); nothing changed")
+        return 1
+    problem = system_apply.owner_problem(st, owner)
+    if problem:
+        out(f"{pam}: {problem}; nothing changed")
         return 1
     found = problems(text)
     if found:
         out(f"{pam}: refusing: {'; '.join(found)}")
         return 1
-    return 0 if system_apply.edit_pam(root, change, lambda new: after(text, new), out) else 1
+    return 0 if system_apply.edit_pam(root, change, lambda new: after(text, new), out, owner=owner) else 1
 
 
 def parse(argv: list[str], mode: Mode = "apply") -> tuple[Order | None, Pin | None] | None:

@@ -175,14 +175,42 @@ def remove_tree(path: Path) -> None:
 
 def read_regular(path: Path) -> bytes:
     """Read a regular file without following a symlink or blocking on a fifo; else refuse."""
+    return read_regular_stat(path)[0]
+
+
+def read_regular_stat(path: Path) -> tuple[bytes, os.stat_result]:
+    """read_regular, and the fstat of the very file read (its owner, mode and inode)."""
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
     try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
             raise OSError(f"{path}: not a regular file")
         with os.fdopen(os.dup(fd), "rb") as f:
-            return f.read()
+            return f.read(), st
     finally:
         os.close(fd)
+
+
+def read_pam(path: Path) -> tuple[str, os.stat_result]:
+    """The PAM file's text (UTF-8) and the fstat of the file read. Raises OSError, UnicodeDecodeError."""
+    data, st = read_regular_stat(path)
+    return data.decode("utf-8"), st
+
+
+def owner_problem(st: os.stat_result, owner: int) -> str | None:
+    """The file read must be owned by `owner` and not writable by group or others."""
+    if st.st_uid != owner or st.st_mode & 0o022:
+        return f"not owned by uid {owner} or writable by group/others"
+    return None
+
+
+def same_file(path: Path, st: os.stat_result) -> bool:
+    """`path` is still the file whose fstat is `st` (nothing renamed over it since it was read)."""
+    try:
+        now = path.lstat()
+    except OSError:
+        return False
+    return (now.st_dev, now.st_ino) == (st.st_dev, st.st_ino)
 
 
 def fsync_dir(path: Path) -> None:
@@ -280,19 +308,24 @@ def prune_backups(backups: Path, keep: int = BACKUPS_KEPT) -> None:
 
 
 def edit_pam(root: Path, change: Callable[[str], str], problems: Callable[[str], list[str]],
-             out: Callable[[str], None]) -> bool:
+             out: Callable[[str], None], owner: int | None = None) -> bool:
     """Back up, check the new text, write it in place of the old, check again; undo on failure.
-    The caller holds `locked(root)`."""
+    The caller holds `locked(root)`. With `owner`, the file read (its fstat, not its path) must be
+    owned by that uid and not writable by group or others; and the file at the path must still be
+    the one read when the new text is written."""
     pam = root / PAM
     problem = pam_file_problem(pam)
     if problem:
         out(f"{pam}: {problem}; nothing changed")
         return False
     try:
-        text = pam.read_text(encoding="utf-8")
-        st = pam.stat()
+        text, st = read_pam(pam)
     except (OSError, UnicodeDecodeError) as e:
         out(f"{pam}: cannot read it ({e}); nothing changed")
+        return False
+    problem = owner_problem(st, owner) if owner is not None else None
+    if problem:
+        out(f"{pam}: {problem}; nothing changed")
         return False
     new = change(text)
     if new == text:
@@ -312,6 +345,9 @@ def edit_pam(root: Path, change: Callable[[str], str], problems: Callable[[str],
         backup = backups / f"polkit-1.{stamp}-{n}"
     write_synced(backup, text, mode=0o600)
     prune_backups(backups)
+    if not same_file(pam, st):
+        out(f"{pam}: changed while it was being edited (another file is at its path now); nothing changed")
+        return False
     try:
         write_synced(pam, new, like=st)
         found = problems(pam.read_text(encoding="utf-8"))
@@ -341,17 +377,17 @@ def main(argv: list[str]) -> int:
     if as_root and root != Path("/"):
         print("system_apply.py: --root is for tests only", file=sys.stderr)
         return 2
-    problem = pam_file_problem(root / PAM)
-    if problem:
-        print(f"system_apply.py: {root / PAM}: {problem}; nothing changed", file=sys.stderr)
-        return 1
     try:
-        polkit = (root / PAM).read_text(encoding="utf-8")
-    except OSError as e:
-        print(f"system_apply.py: cannot read {root / PAM} ({e}); nothing changed", file=sys.stderr)
-        return 1
-    try:
-        with locked(root):
+        with locked(root):                     # read, check and write under the helpers' lock (M-2)
+            problem = pam_file_problem(root / PAM)
+            if problem:
+                print(f"system_apply.py: {root / PAM}: {problem}; nothing changed", file=sys.stderr)
+                return 1
+            try:
+                polkit = read_pam(root / PAM)[0]
+            except (OSError, UnicodeDecodeError) as e:
+                print(f"system_apply.py: cannot read {root / PAM} ({e}); nothing changed", file=sys.stderr)
+                return 1
             return run(args, root, polkit, as_root)
     except (OSError, subprocess.CalledProcessError) as e:
         print(f"system_apply.py: FAILED: {e}", file=sys.stderr)
