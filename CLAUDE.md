@@ -9,8 +9,9 @@ way back.
 - No dev container: this is QML, shell and Python run on the host. `make gate` (strict ruff +
   basedpyright) and `make test` must pass before committing. Runtime Python is `/usr/bin/python3`,
   stdlib only; never call helpers through a bare `python3` (mise shims come first on `PATH`).
-- After changing anything in `polkit-dialog/`, copy it to `~/.config/omarchy/plugins/ntw.polkit/`
-  (a copy, not a symlink) and restart the shell with no `pkexec` in flight.
+- Work in a git worktree; the live machine changes only through `install.py install` (a release
+  under `~/.local/share/omarchy-auth-prompts/`; `install.py uninstall` restores what it replaced).
+  Tests run in test mode (`make test`).
 - Both towers install from here. Changes to a `keepLoaded` shell plugin need
   `omarchy-restart-shell`, with no `pkexec` in flight (the polkit agent restarts too).
 - Machine-specific state (what is installed where, PAM files as installed) goes in
