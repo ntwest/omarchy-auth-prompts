@@ -356,15 +356,16 @@ auth  required                    pam_unix.so
 - With a reader set up, our waiter line goes **first**, above the clamshell gate, so a fingerprint request
   also waits its turn and is held back while another prompt or program has its turn.
 - A cancelled request must skip every module that asks the user: our line becomes
-  `[success=N default=ignore]` with N the number of lines from the gate through the last of `pam_fprintd` /
-  `pam_u2f` (3 with gate + fprintd + u2f, 2 with gate + fprintd, 1 with u2f alone). The installer computes N.
+  `[success=N default=ignore]` with N the number of lines of the shape below it (3 with gate + fprintd + u2f or
+  u2f + gate + fprintd, 2 with gate + fprintd, 1 with u2f alone). The installer computes N.
 - The shared PAM rule (`waiter_before_u2f`, renamed to fit) accepts exactly these known sequences after our
-  line: `[gate, fprintd, u2f]`, `[gate, fprintd]`, `[u2f]`, with N matching; comments and blank lines skipped;
+  line: `[gate, fprintd, u2f]`, `[u2f, gate, fprintd]` (FIDO2 set up after the reader, or the v2.4 key-first
+  order), `[gate, fprintd]`, `[u2f]`, with N matching; comments and blank lines skipped;
   anything else (another module in between, a second copy of our line, an include, a different N) → the
   waiter falls back (exit 1) and cards never hide. `talker_first` no longer refuses `pam_fprintd` when it is
   part of a known sequence below our line; it still refuses any talker above our line.
 - The installer's preconditions, dry run, backup, post-conditions and line-only uninstall apply unchanged;
-  `pam_edit` recognises the three shapes and refuses others. Test samples: Omarchy's real fingerprint-only,
+  `pam_edit` recognises the four shapes and refuses others. Test samples: Omarchy's real fingerprint-only,
   FIDO2-only and fingerprint+FIDO2 files (built from its setup scripts).
 - The card: waiting → no window; turn → the polkit card's existing fingerprint mode. Mid-request rules apply
   to the security key only (a reader is not a FIDO device); key scans ignore the reader.
@@ -398,14 +399,14 @@ which shows the card) and pam_fprintd prompts through PAM too.
 - Setting: `~/.config/omarchy/shell.toml`, `[polkit] auth-order = "key-first" | "finger-first"`. Unset: the order
   in `/etc/pam.d/polkit-1` is left as it is.
 - Applying it needs no password per change: `install --system` (when both a key and a reader are set up) installs a
-  root-owned helper `/usr/local/lib/omarchy-auth-prompts/bin/auth-prompts-apply-order` and a polkit action
-  `org.ntw.auth-prompts.apply-order` (policy file in `/usr/share/polkit-1/actions/`, `exec.path` = the helper,
-  `allow_active` = yes, `allow_inactive`/`allow_any` = auth_admin). The helper takes exactly one argument,
-  `key-first` or `finger-first`; it reorders only the known lines (the `pam_u2f` line against the clamshell gate +
+  root-owned helper `/usr/local/lib/omarchy-auth-prompts/bin/auth-prompts-apply` and a polkit action
+  `org.ntw.auth-prompts.apply` (policy file in `/usr/share/polkit-1/actions/`, `exec.path` = the helper,
+  `allow_active` = yes, `allow_inactive`/`allow_any` = auth_admin); v2.6 adds `auth-prompts-pin-off` behind
+  `org.ntw.auth-prompts.pin-off`. For the order the helper takes exactly `--order key-first|finger-first`; it reorders only the known lines (the `pam_u2f` line against the clamshell gate +
   `pam_fprintd` pair), rewrites our line's N, and keeps the installer's safety: refuse unknown shapes, temp + fsync +
   rename + dir fsync, a backup, post-conditions with restore. Any other argument or shape: exit non-zero, no change.
 - Trigger: when the polkit plugin sees `auth-order` differ from the file's current order (`auth-turn pam-order`
-  reads the world-readable file), it runs `pkexec <helper> <order>` once (no card: allow_active) and notifies the
+  reads the world-readable file; v2.6: `auth-turn pam-settings`), it runs `pkexec <helper> --order <order>` once (no card: allow_active) and notifies the
   result; a failure is a notification, never a retry loop. `install --system --check` reports a mismatch.
 - Uninstall removes our line, the helper and the policy file; it leaves the chosen order.
 - The upstream idea (Omarchy owning the PAM files and rendering them from a profile, like authselect) is documented
@@ -417,7 +418,9 @@ which shows the card) and pam_fprintd prompts through PAM too.
   as it is. "required" = `pinverification=1` on the `pam_u2f` line; the line stays `sufficient`, so the password
   stays the fallback (two-factor and key-only modes are out of scope).
 - Applying it: the v2.4 helper becomes `auth-prompts-apply --order key-first|finger-first --pin required|off`
-  (either option alone allowed; nothing else), behind the same polkit action (`allow_active` yes). It adds or
+  (either option alone allowed; nothing else), behind the same polkit action (`allow_active` yes). v2.6 moves
+  turning it off to `auth-prompts-pin-off` (`org.ntw.auth-prompts.pin-off`, auth_admin); `auth-prompts-apply`
+  takes only `--pin required`. It adds or
   removes exactly the `pinverification=1` option on the `pam_u2f` line and changes nothing else on it; same safety
   as v2.4. The plugin applies a mismatch between `shell.toml` and the file once, never while a polkit request is
   active, and notifies the result.
