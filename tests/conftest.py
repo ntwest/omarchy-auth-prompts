@@ -235,8 +235,10 @@ def waiter_child_argv(cfg: object, *, paths: list[Path] | None = None, launcher:
 
 
 def run_waiter_child(cfg: object, *, paths: list[Path] | None = None, launcher: Path | None = None,
-                     extra: str = "", timeout: float = 10) -> int:
-    """The waiter's exit status as pam_exec sees it: the exit code, or -signal."""
+                     extra: str = "", env: dict[str, str] | None = None, timeout: float = 10) -> int:
+    """The waiter's exit status as pam_exec sees it: the exit code, or -signal. `env` is added to
+    the child's environment (pam_exec sets PAM_USER, PAM_SERVICE, ...)."""
     done = subprocess.run(waiter_child_argv(cfg, paths=paths, launcher=launcher, extra=extra),
-                          capture_output=True, timeout=timeout, check=False)
+                          capture_output=True, timeout=timeout, check=False,
+                          env=None if env is None else {**os.environ, **env})
     return done.returncode

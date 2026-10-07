@@ -27,6 +27,7 @@ installed root-owned with them under /usr/local/lib/omarchy-auth-prompts/ (insta
 from __future__ import annotations
 
 import contextlib
+import itertools
 import json
 import math
 import os
@@ -229,8 +230,8 @@ def open_turns(cfg: Config, uid: int) -> int | None:
         user = os.open(f"{cfg.run_user}/{uid}", flags)
     except OSError:
         return None
+    fd = user
     try:
-        fd = user
         for name in ("omarchy-auth-prompts", "turns"):
             try:
                 nxt = os.open(name, flags, dir_fd=fd)
@@ -243,17 +244,19 @@ def open_turns(cfg: Config, uid: int) -> int | None:
             fd = nxt
             st = os.fstat(fd)
             if not stat_mod.S_ISDIR(st.st_mode) or st.st_uid != uid or stat_mod.S_IMODE(st.st_mode) != 0o700:
-                os.close(fd)
                 raise Refused(name)
-        return fd
+        turns, fd = fd, user              # handed to the caller: not closed below
+        return turns
     finally:
+        if fd != user:                    # every path but the return: the intermediate level too
+            os.close(fd)
         os.close(user)
 
 
 def read_entries(turns_fd: int, uid: int) -> list[Seen]:
     """The polkit entries in the turns directory, read relative to its fd."""
     with os.scandir(turns_fd) as it:
-        names = [d.name for d in it]
+        names = [d.name for d in itertools.islice(it, MAX_ENTRIES + 1)]   # never the whole listing
     if len(names) > MAX_ENTRIES:
         raise Refused("too many names")
     found: list[Seen] = []

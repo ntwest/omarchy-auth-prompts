@@ -7,8 +7,10 @@ from a Config, pointed at the fake tree here.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
+import pwd
 import signal
 import subprocess
 import time
@@ -21,6 +23,8 @@ import pytest
 from conftest import SYSLOG_TRAP_EXIT, run_waiter_child, waiter_child_argv
 
 if TYPE_CHECKING:
+    from collections.abc import Generator, Iterator
+
     from conftest import FakeSystem
 
 REPO = Path(__file__).resolve().parent.parent
@@ -227,9 +231,13 @@ def test_the_trial_service_needs_the_trial_unit_and_only_it(fake: FakeSystem, tm
 
 
 def test_uid_comes_from_the_cgroup_not_pam_user(fake: FakeSystem, tmp_path: Path) -> None:
+    me = pwd.getpwuid(UID).pw_name
+    other = next(p.pw_name for p in pwd.getpwall() if p.pw_uid != UID)
     cfg = setup(fake, tmp_path, cgroup=CGROUP.replace(f"-{UID}.service", "-4242.service"))
     entry(cfg, cancelled=True)                                  # the user's list, but uid 4242's is read
-    assert run_waiter(cfg) == 1
+    assert run_waiter_child(cfg, env={"PAM_USER": me}) == 1     # PAM_USER names the list's owner: ignored
+    cfg = setup(fake, tmp_path)
+    assert run_waiter_child(cfg, env={"PAM_USER": other}) == 0  # PAM_USER names someone else: ignored
     cfg = setup(fake, tmp_path, cgroup="0::/user.slice/user-1000.slice/session-2.scope\n")
     assert run_waiter(cfg) == 1                                 # not a helper at all
 
@@ -385,3 +393,55 @@ def test_every_test_config_has_logging_off(fake: FakeSystem, tmp_path: Path) -> 
     assert setup(fake, tmp_path).log is False
     with pytest.raises(AssertionError, match=r"real /etc/pam\.d"):
         waiter_child_argv(replace(setup(fake, tmp_path), pam_dir="/etc/pam.d"))
+
+
+# ---- descriptors and listing bounds ---------------------------------------------------------
+
+def open_fds() -> set[str]:
+    return {p.name for p in Path("/proc/self/fd").iterdir()}
+
+
+@pytest.mark.parametrize("damage", ["missing", "symlink"])
+def test_open_turns_closes_every_fd_when_turns_is_missing_or_refused(fake: FakeSystem, tmp_path: Path,
+                                                                     damage: str) -> None:
+    cfg = setup(fake, tmp_path)
+    turns = turns_dir(cfg)
+    turns.rmdir()
+    if damage == "symlink":
+        (tmp_path / "elsewhere").mkdir(mode=0o700)
+        turns.symlink_to(tmp_path / "elsewhere")
+    before = open_fds()
+    for _ in range(20):                                          # the poll loop retries every 0.1 s
+        if damage == "missing":
+            assert w.open_turns(cfg, UID) is None
+        else:
+            with pytest.raises(w.Refused):
+                w.open_turns(cfg, UID)
+    assert open_fds() == before
+
+
+def test_listing_stops_after_max_entries_plus_one(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    turns = tmp_path / "turns"
+    turns.mkdir()
+    for i in range(w.MAX_ENTRIES * 4):
+        (turns / f".junk-{i}").touch()
+    pulled: list[str] = []
+    real = os.scandir
+
+    @contextlib.contextmanager
+    def counting(fd: int) -> Generator[Iterator[os.DirEntry[str]]]:
+        with real(fd) as it:
+            def each() -> Iterator[os.DirEntry[str]]:
+                for d in it:
+                    pulled.append(d.name)
+                    yield d
+            yield each()
+
+    monkeypatch.setattr(w.os, "scandir", counting)
+    fd = os.open(turns, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        with pytest.raises(w.Refused, match="too many names"):
+            w.read_entries(fd, UID)
+    finally:
+        os.close(fd)
+    assert len(pulled) == w.MAX_ENTRIES + 1
