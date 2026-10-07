@@ -26,7 +26,9 @@ import settings
 import watchdog
 from gate import ssh_gate
 from requester import describe
-from turns import Entry, TurnList, wait_turn
+from turns import AnyEntry, KeyBusy, TurnList, Verdict, ready, wait_turn
+
+KEY_LOGIN = KeyBusy("a security-key login", "a security-key login")
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -59,17 +61,13 @@ def _parser() -> argparse.ArgumentParser:
     return p
 
 
-def _never_busy() -> bool:
-    return False
-
-
 def self_test() -> int:
     with tempfile.TemporaryDirectory() as d:
         tl = TurnList(Path(d))
         entry = tl.register("pkexec", os.getpid(), "self-test", "auth-turn")
         if [e["seq"] for e in tl.live()] != [entry["seq"]]:
             return 1
-        if wait_turn(tl, entry["seq"], timeout=1, busy=_never_busy) != "turn":
+        if wait_turn(tl, entry["seq"], timeout=1) != "turn":
             return 1
         tl.remove(entry["seq"])
         if tl.live():
@@ -81,14 +79,19 @@ def self_test() -> int:
 def _wait(tl: TurnList, seq: int, timeout: float) -> int:
     uid = os.getuid()
 
-    def key_in_use() -> bool:
-        return busy.for_pkexec(uid)
+    def verdict(me: AnyEntry, live: list[AnyEntry]) -> Verdict:
+        return ready(me, live, helpers=[KEY_LOGIN] if busy.for_pkexec(uid) else [])
 
-    def announce(ahead: Entry | None) -> None:
-        what = ahead["label"] if ahead else "a security-key login"
+    announced: list[str] = []
+
+    def announce(v: Verdict, waited: float) -> None:
+        if announced:
+            return
+        what = v.ahead["label"] if v.ahead else (v.busy.long_name if v.busy else KEY_LOGIN.long_name)
+        announced.append(what)
         print(f"pkexec-queued: waiting for another authentication to finish: {what}", file=sys.stderr)
 
-    outcome = wait_turn(tl, seq, timeout=timeout, busy=key_in_use, on_wait=announce)
+    outcome = wait_turn(tl, seq, timeout=timeout, verdict=verdict, on_wait=announce)
     if outcome == "turn":
         return 0
     if outcome == "gone":

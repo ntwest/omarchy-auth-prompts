@@ -22,11 +22,13 @@ import procs
 import settings
 import ssh_args
 from requester import describe
-from turns import Entry, TurnList, wait_turn
+from turns import AnyEntry, KeyBusy, TurnList, Verdict, ready, wait_turn
 
 SSH = "/usr/bin/ssh"
 PYTHON = "/usr/bin/python3"
 ENTRY = Path(__file__).resolve().parent.parent / "bin/auth-turn"
+OTHER_KEY_USE = KeyBusy("a polkit prompt or another security-key login",
+                        "a polkit prompt or another security-key login")
 SHELLS = frozenset({"sh", "bash", "dash", "zsh", "fish", "nu", "auth-turn", "python3", "ksh", "mksh",
                     "ash", "csh", "tcsh", "xonsh", "elvish", "pwsh"})
 
@@ -126,14 +128,19 @@ def _gate(fallback_label: str, tl: TurnList, turn_timeout: float) -> None:
         _log(seq, ssh, label)
         uid = os.getuid()
 
-        def other_key_use() -> bool:
-            return busy.for_ssh(uid, ssh.pid)
+        def verdict(me: AnyEntry, live: list[AnyEntry]) -> Verdict:
+            return ready(me, live, helpers=[OTHER_KEY_USE] if busy.for_ssh(uid, ssh.pid) else [])
 
-        def waiting(ahead: Entry | None) -> None:
-            what = ahead["label"] if ahead else "a polkit prompt or another security-key login"
+        announced: list[str] = []
+
+        def waiting(v: Verdict, waited: float) -> None:
+            if announced:
+                return
+            what = v.ahead["label"] if v.ahead else (v.busy.long_name if v.busy else OTHER_KEY_USE.long_name)
+            announced.append(what)
             print(f"auth-turn: ssh {label} waits for {what}", file=sys.stderr)
 
-        outcome = wait_turn(tl, seq, timeout=turn_timeout, busy=other_key_use, on_wait=waiting)
+        outcome = wait_turn(tl, seq, timeout=turn_timeout, verdict=verdict, on_wait=waiting)
         if outcome == "gone":
             return
         if outcome == "turn" and control_master_alive(resolved):

@@ -24,12 +24,7 @@ def me() -> int:
     return os.getpid()
 
 
-def never_busy() -> bool:
-    return False
-
-
-def always_busy() -> bool:
-    return True
+BRAVE = turns.KeyBusy("Brave", "Brave (brave, pid 4120)", browser=True)
 
 
 def test_default_root_is_the_test_runtime(tmp_path: Path) -> None:
@@ -157,6 +152,10 @@ def test_concurrent_registration_keeps_unique_increasing_seqs(tmp_path: Path) ->
     assert seqs == list(range(seqs[0], seqs[0] + 20))
 
 
+def busy_verdict(me: turns.AnyEntry, live: list[turns.AnyEntry]) -> turns.Verdict:
+    return turns.ready(me, live, busy=[BRAVE])
+
+
 def test_wait_turn_goes_when_first_and_not_busy(tmp_path: Path) -> None:
     tl = turns.TurnList(tmp_path / "q")
     a = tl.register("ssh", me(), "a", "y")
@@ -166,19 +165,19 @@ def test_wait_turn_goes_when_first_and_not_busy(tmp_path: Path) -> None:
     def sleep(_: float) -> None:
         tl.remove(a["seq"])
 
-    def on_wait(ahead: turns.Entry | None) -> None:
-        seen.append(ahead["label"] if ahead else "busy")
+    def on_wait(v: turns.Verdict, waited: float) -> None:
+        seen.append(v.ahead["label"] if v.ahead else "busy")
 
-    assert turns.wait_turn(tl, b["seq"], timeout=5, busy=never_busy, sleep=sleep, on_wait=on_wait) == "turn"
+    assert turns.wait_turn(tl, b["seq"], timeout=5, sleep=sleep, on_wait=on_wait) == "turn"
     assert seen == ["a"]
     assert tl.live()[0]["state"] == "active"
 
 
-def test_wait_turn_times_out_and_respects_busy(tmp_path: Path) -> None:
+def test_wait_turn_times_out_and_names_what_is_busy(tmp_path: Path) -> None:
     tl = turns.TurnList(tmp_path / "q")
     a = tl.register("ssh", me(), "a", "y")
     t = [0.0]
-    seen: list[turns.Entry | None] = []
+    seen: list[tuple[str, float]] = []
 
     def clock() -> float:
         return t[0]
@@ -186,10 +185,13 @@ def test_wait_turn_times_out_and_respects_busy(tmp_path: Path) -> None:
     def sleep(dt: float) -> None:
         t[0] += dt
 
-    outcome = turns.wait_turn(tl, a["seq"], timeout=1, busy=always_busy, clock=clock, sleep=sleep,
-                              poll=0.25, on_wait=seen.append)
+    def on_wait(v: turns.Verdict, waited: float) -> None:
+        seen.append((v.busy.name if v.busy else "?", waited))
+
+    outcome = turns.wait_turn(tl, a["seq"], timeout=1, verdict=busy_verdict, clock=clock, sleep=sleep,
+                              poll=0.25, on_wait=on_wait)
     assert outcome == "timeout"
-    assert seen == [None]                        # busy without an entry ahead
+    assert seen == [("Brave", 0.0), ("Brave", 0.25), ("Brave", 0.5), ("Brave", 0.75), ("Brave", 1.0)]
     assert t[0] == 1.0
 
 
@@ -197,18 +199,28 @@ def test_wait_turn_gone_when_entry_removed(tmp_path: Path) -> None:
     tl = turns.TurnList(tmp_path / "q")
     a = tl.register("ssh", me(), "a", "y")
     tl.remove(a["seq"])
-    assert turns.wait_turn(tl, a["seq"], timeout=1, busy=never_busy) == "gone"
+    assert turns.wait_turn(tl, a["seq"], timeout=1) == "gone"
 
 
-def test_wait_turn_gone_when_busy_removes_entry(tmp_path: Path) -> None:
+def test_wait_turn_gone_when_the_verdict_removes_the_entry(tmp_path: Path) -> None:
     tl = turns.TurnList(tmp_path / "q")
     seq = tl.register("ssh", me(), "a", "y")["seq"]
 
-    def remove_on_busy() -> bool:
+    def remove_then_ready(me_: turns.AnyEntry, live: list[turns.AnyEntry]) -> turns.Verdict:
         tl.remove(seq)
-        return False
+        return turns.ready(me_, live)
 
-    assert turns.wait_turn(tl, seq, timeout=1, busy=remove_on_busy) == "gone"
+    assert turns.wait_turn(tl, seq, timeout=1, verdict=remove_then_ready) == "gone"
+
+
+def test_wait_turn_cancelled_by_request(tmp_path: Path) -> None:
+    tl = turns.TurnList(tmp_path / "q")
+    a = tl.register("ssh", me(), "a", "y")
+
+    def sleep(_: float) -> None:
+        assert tl.request_cancel(a["seq"], a["pid_start"])
+
+    assert turns.wait_turn(tl, a["seq"], timeout=5, verdict=busy_verdict, sleep=sleep) == "cancelled"
 
 
 def test_register_tolerates_fifo_at_seq(tmp_path: Path) -> None:
