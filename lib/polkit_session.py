@@ -1,0 +1,405 @@
+"""auth-turn polkit-session: the companion of one polkit request, started by the polkit card.
+
+The card starts one per request cookie, from beginFlow, and it lives until the request ends. It
+registers the request's entry, claims its helpers by unit instance name (agent pid = our
+Quickshell, uid ours, newer than the high-water mark and than the agent's last tombstone),
+decides `waiting` / `turn` with the one ready rule, and tells the card. The root waiter only
+obeys what it writes.
+
+stdin (from the card):  first line  {"cookie": "...", "label": "Authorize running '...'", "actionId": "..."}
+                        pam         a PAM conversation event: the card is shown, so this is the turn
+                        restart     PAM restarted on this request (a wrong password): a new helper
+                        cancel      the card cancelled the flow (Escape, the lock screen)
+                        EOF         the flow ended
+stdout (to the card), one JSON line per change ("done" once, at EOF, when the flow really ended):
+                        {"state": "waiting"|"turn"|"cancelled"|"done", "place": 2,
+                         "blockedBy": "Brave (brave, pid 4120)", "waitedMs": 1800, "reason": "..."}
+
+Rules:
+- the card is shown (`turn`) until this request's current helper is claimed and its root waiter
+  (auth-turn-pam) is seen running under it, and only then may it hide (`waiting`), and only if
+  `system_checks.may_hide` holds (the waiter installed right above pam_u2f with `cue`, no talking
+  module first, the running Quickshell is the patched build, the helper sandbox lets the waiter
+  see the list). So a card can show for a moment and then hide; with nothing claimed after
+  `claim_wait`, or a waiter that stops running, the turn is for good;
+- while waiting: after `notice_grace` a critical notification, replaced on change, dismissed at
+  the turn, the end or a cancel; a click (auth-turn cancel) cancels;
+- at the deadline (`polkit_limit` of total waiting): cancel, notify, log;
+- in its turn, while one of its helpers holds the key's flock, an outside program taking the key
+  (`lock` or `open`, debounced) cancels it; once pam_u2f is over, nothing outside cancels it;
+- a cancel is asked of the card first ("cancelled" on stdout); `cancelled: true` is written when
+  the flow has ended (stdin EOF), or after `cancel_ack` at the latest;
+- only stdin EOF (the flow really ended) leaves a tombstone. An internal error, or SIGTERM, shows
+  the card and exits leaving the entry as it is: the waiter sees the companion gone and runs
+  pam_u2f. At start, toasts of companions and waiters that were killed are dismissed.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import json
+import os
+import select
+import signal
+import sys
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import TYPE_CHECKING, cast
+
+import events
+import keys
+import keyuse
+import notices
+import procs
+import settings
+import system_checks
+from keywatch import KeyWatch
+from pam_waiter import current_key
+from turns import PolkitEntry, PolkitState, TurnList, Verdict, is_tombstone, ready
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+    from types import FrameType
+
+ENTRY = Path(__file__).resolve().parent.parent / "bin/auth-turn"
+FIRST_LINE_WAIT = 2.0
+
+
+@dataclass(frozen=True)
+class World:
+    """One poll's view of the helpers and the key."""
+
+    helpers: tuple[keyuse.HelperProc, ...]
+    look: keyuse.Look
+
+
+def read_world(tl: TurnList, uid: int, debounce: keyuse.Debounce) -> World:
+    look = keyuse.look(tl.entries(), uid, debounce=debounce)
+    return World(helpers=tuple(keyuse.helper_procs(look.table, uid)), look=look)
+
+
+class Session:
+    """One request's decisions. States: "starting" (shown, not claimed yet: it may still hide),
+    "waiting" (hidden), "turn" (shown for good), "cancelled" (asked the card to cancel); `done` is
+    only said at EOF."""
+
+    def __init__(self, tl: TurnList, entry: PolkitEntry, *, may_hide: tuple[bool, str],
+                 notice: notices.WaitingNotice, emit: Callable[[dict[str, object]], None],
+                 now: Callable[[], float] = time.time, claim_wait: float | None = None,
+                 cancel_ack: float | None = None, quiet: Callable[[], bool] | None = None) -> None:
+        self.tl: TurnList = tl
+        # stdin has nothing unread: checked after the scan, right before a claim. Quickshell ends a
+        # flow (our EOF) before it starts the next one, so a helper seen in a scan taken while
+        # stdin was still quiet cannot be the next request's.
+        self.quiet: Callable[[], bool] = quiet or (lambda: True)
+        self.entry: PolkitEntry = entry
+        self.may_hide: tuple[bool, str] = may_hide
+        self.notice: notices.WaitingNotice = notice
+        self.emit: Callable[[dict[str, object]], None] = emit
+        self.now: Callable[[], float] = now
+        self.claim_wait: float = settings.seconds("claim_wait") if claim_wait is None else claim_wait
+        self.cancel_ack: float = settings.seconds("cancel_ack") if cancel_ack is None else cancel_ack
+        self.state: str = "starting"
+        self.shown: tuple[str, int, str, str] | None = None
+        self.cancel_at: float | None = None
+        self.restart_at: float | None = None
+        self.marked: bool = False
+        self.finished: bool = False
+
+    @property
+    def seq(self) -> int:
+        return self.entry["seq"]
+
+    def _waited(self) -> float:
+        return max(0.0, self.now() - self.entry["since"])
+
+    def _say(self, state: str, *, place: int = 0, blocked_by: str = "", reason: str = "") -> None:
+        if self.shown == (state, place, blocked_by, reason):
+            return
+        self.shown = (state, place, blocked_by, reason)
+        self.emit({"state": state, "place": place, "blockedBy": blocked_by,
+                   "waitedMs": round(self._waited() * 1000), "reason": reason})
+
+    def _ours_use_the_key(self, world: World) -> bool:
+        """One of this request's helpers holds the key's flock or has a FIDO node open (F07)."""
+        mine = {(pid, start) for pid, start, _ in self.entry["helpers"]}
+        return any(u.use in ("lock", "open") and (u.pid, u.start) in mine for u in world.look.users)
+
+    def _current_waiter_runs(self, world: World) -> bool:
+        """The request's current helper (newest by pam_waiter.current_key) is alive and its root
+        waiter runs under it: only then can a hidden card be sure the key does not prompt."""
+        if not self.entry["helpers"]:
+            return False
+        pid, start, nr = max(self.entry["helpers"], key=lambda h: current_key((h[0], h[1], h[2])))
+        return any(h.pid == pid and h.start == start and h.unit.nr == nr and h.waiter for h in world.helpers)
+
+    def _may_claim(self) -> bool:
+        """Only while this request can still have new helpers of its own: before the turn, or in it
+        for `claim_wait` after a PAM restart (a wrong password). Never after a cancel or the end, so
+        a finishing companion cannot take the next request's helper."""
+        if self.state in ("starting", "waiting"):
+            return True
+        return self.state == "turn" and self.restart_at is not None and self.now() - self.restart_at < self.claim_wait
+
+    def go(self, reason: str) -> None:
+        """The turn for good: the card shows (the waiter sees state "turn" and runs pam_u2f)."""
+        self.state = "turn"
+        self.tl.update_polkit(self.seq, state="turn")
+        self._say("turn", reason=reason)
+        self.notice.close(wait=False)
+
+    def show(self, reason: str) -> None:
+        """Shown for now (not claimed yet, or its waiter not seen yet); it may still hide."""
+        self.state = "starting"
+        self._say("turn", reason=reason)
+        self.notice.close(wait=False)
+
+    def cancel(self, reason: str, v: Verdict | None = None, taker: str = "") -> None:
+        """Ask the card to cancel the flow; `cancelled: true` follows when the flow has ended."""
+        if self.state in ("cancelled", "done"):
+            return
+        self.state = "cancelled"
+        self.cancel_at = self.now()
+        label, requester = self.entry["label"], self.entry["requester"]
+        if reason == "limit" and v is not None:
+            events.event("polkit-limit", notices.limit_summary(self.entry, v, self._waited()), label, requester)
+        elif reason == "taken":
+            events.event("polkit-taken", notices.taken_summary(self.entry, taker), label, requester)
+        self._say("cancelled", blocked_by=notices.blocker(v) if v is not None else taker, reason=reason)
+        self.notice.close(wait=False)
+
+    def _mark_cancelled(self) -> None:
+        if not self.marked:
+            self.marked = True
+            self.tl.update_polkit(self.seq, cancelled=True, ended=self.now())
+
+    def _claim(self, world: World, state: PolkitState | None = None) -> None:
+        if not self._may_claim() or not self.quiet():
+            return
+        agent = self.entry["agent"][0]
+        found = self.tl.claim_helpers(self.seq, [(h.pid, h.start, h.unit.nr) for h in world.helpers
+                                                 if h.unit.peer == agent], state=state)
+        if found is not None:
+            self.entry = found
+
+    def tick(self, world: World) -> None:
+        if self.finished:
+            return
+        if self.state == "cancelled":
+            if self.cancel_at is not None and self.now() - self.cancel_at >= self.cancel_ack:
+                self._mark_cancelled()
+            return
+        current = self.tl.get(self.seq)
+        if current is not None and current["kind"] == "polkit" and current.get("cancel_requested", False):
+            self.cancel("user")
+            return
+        if self.state == "turn":
+            self._claim(world)
+            taken = world.look.taken()
+            if taken and self._ours_use_the_key(world):
+                self.cancel("taken", taker=taken[0].name)
+            return
+        live = self.tl.live()
+        me = next((e for e in live if e["seq"] == self.seq), None)
+        if me is None or me["kind"] != "polkit" or is_tombstone(me):
+            self.go("entry gone")
+            return
+        v = ready(me, live, busy=world.look.busy())
+        if v.ready:
+            self._claim(world, state="turn")
+            self.go("ready")
+            return
+        self._claim(world)
+        if self._ours_use_the_key(world):
+            self.go("the key is in use by this request")
+        elif not self.may_hide[0]:
+            self.go(self.may_hide[1])
+        elif not self._current_waiter_runs(world):
+            if self._waited() < self.claim_wait:
+                self.show("no helper with a running waiter claimed yet")
+            else:
+                self.go("no helper claimed" if not self.entry["helpers"] else "the PAM waiter is not running")
+        elif self.now() >= self.entry["deadline"]:
+            self.cancel("limit", v)
+        else:
+            self._wait(v)
+
+    def _wait(self, v: Verdict) -> None:
+        self.state = "waiting"
+        self._say("waiting", place=v.place, blocked_by=notices.blocker(v))
+        self.notice.update(self._waited(), notices.waiting_summary(self.entry, v.place),
+                           notices.waiting_body(self.entry, v))
+
+    def line(self, text: str) -> None:
+        word = text.strip()
+        if word == "pam" and self.state in ("starting", "waiting"):
+            self.go("pam")
+        elif word == "restart":
+            self.restart_at = self.now()
+        elif word == "cancel":
+            self.cancel("user")
+
+    def end(self) -> None:
+        """stdin EOF: the flow really ended. A tombstone, the toast gone, `done` to the card.
+        Idempotent. An error is logged and leaves the entry as it is (the waiter's fallback)."""
+        if self.finished:
+            return
+        self.finished = True
+        try:
+            self.notice.close()
+            self.notice.join()
+            if self.state == "cancelled":
+                self._mark_cancelled()
+            else:
+                self.tl.update_polkit(self.seq, state="done", ended=self.now())
+        except Exception as e:  # never silent: the entry stays as it is, the waiter falls back
+            events.record("polkit-end-failed", self.entry["label"], self.entry["requester"],
+                          f"{type(e).__name__}: {e}")
+            return
+        self._say("done")
+
+    def fail(self, reason: str) -> None:
+        """An internal error, or SIGTERM, while the flow may still be live: show the card and stop,
+        leaving the entry as it is (not a tombstone). The companion then exits; its waiter sees a
+        dead companion and runs pam_u2f (exit 1); readers prune the entry once its helpers are gone."""
+        if self.finished:
+            return
+        self.finished = True
+        if reason:
+            self._say("turn", reason=reason)
+        with contextlib.suppress(Exception):
+            self.notice.close()
+            self.notice.join()
+
+
+def prune_stale(tl: TurnList) -> None:
+    """Toasts of companions that died without cleaning up (a plugin reload SIGKILLs them), and any
+    other waiter's leftover toast (notices.sweep)."""
+    for e in tl.entries():
+        if e["kind"] == "polkit" and not is_tombstone(e) and not procs.alive(e["pid"], e["pid_start"]):
+            events.dismiss(e["token"])
+    notices.sweep()
+    tl.live()
+
+
+def read_first_line(fd: int, timeout: float) -> tuple[dict[str, str] | None, bytes]:
+    """The start line, and whatever followed it in the same reads (the card may write `pam` or
+    `cancel` right after it)."""
+    deadline = time.monotonic() + timeout
+    buf = b""
+    while b"\n" not in buf and len(buf) < 8192:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            return None, b""
+        ready_fds, _, _ = select.select([fd], [], [], left)
+        if not ready_fds:
+            return None, b""
+        chunk = os.read(fd, 8192)
+        if not chunk:
+            break
+        buf += chunk
+    first, _, rest = buf.partition(b"\n")
+    try:
+        data: object = json.loads(first)
+    except ValueError:
+        return None, b""
+    if not isinstance(data, dict):
+        return None, b""
+    fields = {str(k): str(v) for k, v in cast("dict[object, object]", data).items()}
+    return (fields if fields.get("cookie") and fields.get("label") else None), rest
+
+
+def split_lines(data: bytes) -> tuple[list[str], bytes]:
+    """Complete lines, and what is left of an unfinished one."""
+    *complete, rest = data.split(b"\n")
+    return [c.decode(errors="replace") for c in complete], rest
+
+
+def _emitter(out: int) -> Callable[[dict[str, object]], None]:
+    def emit(message: dict[str, object]) -> None:
+        with contextlib.suppress(OSError):
+            os.write(out, (json.dumps(message) + "\n").encode())
+    return emit
+
+
+class Terminated(BaseException):
+    """SIGTERM (the shell or the plugin going away): not the end of the flow."""
+
+
+def _term(signum: int, frame: FrameType | None) -> None:
+    raise Terminated
+
+
+def run(stdin: int = 0, stdout: int = 1) -> int:
+    emit = _emitter(stdout)
+    first, pending = read_first_line(stdin, FIRST_LINE_WAIT)
+    if first is None:
+        emit({"state": "turn", "place": 0, "blockedBy": "", "waitedMs": 0, "reason": "no start line"})
+        return 2
+    signal.signal(signal.SIGTERM, _term)
+    tl = TurnList()
+    me = procs.stat(os.getpid())
+    agent = procs.stat(os.getppid())
+    if me is None or agent is None:
+        emit({"state": "turn", "place": 0, "blockedBy": "", "waitedMs": 0, "reason": "no process"})
+        return 1
+    try:
+        prune_stale(tl)
+        token = notices.new_token()
+        entry = tl.register_polkit(os.getpid(), first["label"], "", agent=(agent.pid, agent.start),
+                                   token=token, limit=settings.seconds("polkit_limit"))
+    except Exception as e:  # a companion that cannot register shows the card
+        emit({"state": "turn", "place": 0, "blockedBy": "", "waitedMs": 0, "reason": f"no entry: {e}"})
+        return 1
+    click = [str(ENTRY), "cancel", "--seq", str(entry["seq"]), "--start", str(entry["pid_start"])]
+    def quiet() -> bool:
+        return not select.select([stdin], [], [], 0)[0]
+
+    session = Session(tl, entry, may_hide=system_checks.may_hide(agent=agent.pid),
+                      notice=notices.WaitingNotice(token, click), emit=emit, quiet=quiet)
+    uid = os.getuid()
+    debounce = keyuse.Debounce()
+    watch = KeyWatch()
+    eof = False
+    try:
+        lines, pending = split_lines(pending)
+        for text in lines:
+            session.line(text)
+        while not session.finished:
+            # stdin first: an EOF (the flow ended) must be seen before any helper is looked at, so
+            # a finishing companion never claims the next request's helper.
+            if select.select([stdin], [], [], 0)[0]:
+                chunk = os.read(stdin, 4096)
+                if not chunk:
+                    eof = True
+                    break
+                lines, pending = split_lines(pending + chunk)
+                for text in lines:
+                    session.line(text)
+            session.tick(read_world(tl, uid, debounce))
+            watch.ensure(keys.watch_paths())
+            fds = [stdin] + ([watch.fd] if watch.fd >= 0 else [])
+            readable: list[int] = select.select(fds, [], [], settings.seconds("key_scan"))[0]
+            if watch.fd in readable:
+                watch.wait(0)
+    except Terminated:
+        session.fail("")
+    except Exception as e:  # show the card; leave the entry for the waiter's fallback
+        session.fail(f"error: {e}")
+    finally:
+        if eof:
+            session.end()
+        watch.close()
+    return 0
+
+
+def main() -> int:
+    try:
+        return run()
+    except KeyboardInterrupt:
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main())

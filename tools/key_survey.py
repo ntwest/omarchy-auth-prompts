@@ -6,16 +6,22 @@ once a second, reads /proc/locks, the fd links of this user's processes and the 
 unit names. Prints one JSON line whenever what it sees changes, and a summary per program at the
 end (Ctrl-C or --minutes). Nothing touches the key, PAM or polkit.
 
-    tools/key_survey.py [--minutes N]      the survey
-    tools/key_survey.py --probe [--runs N]  time a full key scan (the companion does one per poll)
+    tools/key_survey.py [--minutes N]          the survey
+    tools/key_survey.py --probe [--runs N]      time a full key scan (the companion does one per poll)
+    tools/key_survey.py --companion [--runs N]  time this tree's companion from its start to its first
+                                                line (test mode, a temporary runtime: nothing real is
+                                                registered), the brief show of a card that must wait
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import os
 import statistics
+import subprocess
 import sys
+import tempfile
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -130,14 +136,45 @@ def probe(runs: int) -> int:
     return 0
 
 
+def _stats(times: list[float]) -> dict[str, float]:
+    return {"min_ms": round(min(times), 1), "median_ms": round(statistics.median(times), 1),
+            "max_ms": round(max(times), 1)}
+
+
+def probe_companion(runs: int) -> int:
+    """Start `auth-turn polkit-session` the way the card does and time its first stdout line."""
+    entry = Path(__file__).resolve().parent.parent / "bin/auth-turn"
+    times: list[float] = []
+    with tempfile.TemporaryDirectory(prefix="c2-companion-probe-") as d:
+        env = {**os.environ, "OMARCHY_AUTH_PROMPTS_TEST": "1", "OMARCHY_AUTH_PROMPTS_RUNTIME": f"{d}/rt",
+               "OMARCHY_AUTH_PROMPTS_STATE": f"{d}/state"}
+        for _ in range(runs):
+            began = time.perf_counter()
+            child = subprocess.Popen([str(entry), "polkit-session"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                     stderr=subprocess.DEVNULL, env=env)
+            assert child.stdin is not None
+            assert child.stdout is not None
+            child.stdin.write(b'{"cookie": "probe", "label": "probe"}\n')
+            child.stdin.flush()
+            child.stdout.readline()
+            times.append((time.perf_counter() - began) * 1000)
+            child.stdin.close()
+            child.wait(timeout=30)
+    print(json.dumps({"companion_runs": runs, **_stats(times)}))
+    return 0
+
+
 def main(argv: list[str]) -> int:
     p = argparse.ArgumentParser(prog="key_survey.py")
     p.add_argument("--minutes", type=float, default=0.0)
     p.add_argument("--probe", action="store_true")
+    p.add_argument("--companion", action="store_true")
     p.add_argument("--runs", type=int, default=20)
     args = p.parse_args(argv)
     if args.probe:
         return probe(max(1, int(args.runs)))
+    if args.companion:
+        return probe_companion(max(1, int(args.runs)))
     return survey(float(args.minutes))
 
 

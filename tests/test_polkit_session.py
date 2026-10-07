@@ -1,0 +1,592 @@
+"""The polkit companion: claiming, the waiting/turn decision, notifications, limits, cancels, the
+mid-request rule, tombstones (in-process with a fake world), and the stdin/stdout protocol (as a
+program)."""
+
+from __future__ import annotations
+
+import json
+import os
+import select
+import shutil
+import signal
+import subprocess
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+import keyuse
+import notices
+import pam_waiter
+import polkit_session as ps
+import procs
+import turns
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
+
+    import pytest
+    from conftest import FakeSystem
+
+BIN = Path(__file__).resolve().parent.parent / "bin" / "auth-turn"
+AGENT = 1139633
+BRAVE = keyuse.External(pid=4120, start=1, comm="brave", use="open", name="Brave",
+                        long_name="Brave (brave, pid 4120)", browser=True)
+FIDO = bytes([0x06, 0xD0, 0xF1, 0x09, 0x01])
+LABEL = "Authorize running '/usr/bin/true'"
+
+
+class Clock:
+    def __init__(self) -> None:
+        self.t: float = 1_000_000.0
+
+    def __call__(self) -> float:
+        return self.t
+
+
+class Toasts:
+    def __init__(self) -> None:
+        self.sent: list[tuple[str, str, list[str]]] = []
+        self.dismissed: list[str] = []
+
+    def send(self, summary: str, body: str, *, urgency: str = "normal", click: Sequence[str] = ()) -> int | None:
+        assert urgency == "critical"
+        self.sent.append((summary, body, list(click)))
+        return 5
+
+    def dismiss(self, token: str) -> bool:
+        self.dismissed.append(token)
+        return True
+
+
+class Harness:
+    def __init__(self, tmp_path: Path, *, may_hide: tuple[bool, str] = (True, "")) -> None:
+        self.clock: Clock = Clock()
+        self.tl: turns.TurnList = turns.TurnList()
+        self.toasts: Toasts = Toasts()
+        self.out: list[dict[str, object]] = []
+        entry = self.tl.register_polkit(os.getpid(), LABEL, "", agent=(AGENT, 1), token="auth-0b1c",
+                                        limit=60.0, now=self.clock())
+        notice = notices.WaitingNotice("auth-0b1c", ["auth-turn", "cancel"], grace=1.5,
+                                       send=self.toasts.send, dismiss=self.toasts.dismiss)
+        self.session: ps.Session = ps.Session(self.tl, entry, may_hide=may_hide, notice=notice,
+                                              emit=self.out.append, now=self.clock, claim_wait=2.0,
+                                              cancel_ack=1.0)
+
+    def world(self, *, helpers: Sequence[tuple[int, int, int, int]] = (), busy: Sequence[keyuse.External] = (),
+              locked: Sequence[tuple[int, int]] = (), no_waiter: Sequence[int] = (),
+              opened: Sequence[tuple[int, int]] = ()) -> ps.World:
+        procs_ = tuple(keyuse.HelperProc(pid=p, start=s, unit=pam_waiter.HelperUnit(nr=n, peer=peer, uid=1000),
+                                         waiter=p not in no_waiter)
+                       for p, s, n, peer in helpers)
+        users = tuple(keyuse.KeyUser(pid=p, start=s, comm="polkit-agent-he", use="lock") for p, s in locked) + tuple(
+            keyuse.KeyUser(pid=p, start=s, comm="polkit-agent-he", use="open") for p, s in opened)
+        return ps.World(helpers=procs_, look=keyuse.Look(table=procs.Table(), users=users,
+                                                         externals=tuple(busy), steady=tuple(busy), unlisted=()))
+
+    def tick(self, after: float = 0.0, *, helpers: Sequence[tuple[int, int, int, int]] = (),
+             busy: Sequence[keyuse.External] = (), locked: Sequence[tuple[int, int]] = (),
+             no_waiter: Sequence[int] = (), opened: Sequence[tuple[int, int]] = ()) -> None:
+        self.clock.t += after
+        self.session.tick(self.world(helpers=helpers, busy=busy, locked=locked, no_waiter=no_waiter,
+                                     opened=opened))
+
+    def states(self) -> list[tuple[object, object]]:
+        return [(m["state"], m["reason"]) for m in self.out]
+
+    def entry(self) -> turns.PolkitEntry:
+        e = self.tl.get(self.session.seq)
+        assert e is not None
+        assert e["kind"] == "polkit"
+        return e
+
+
+MINE = (7000, 5000, 41, AGENT)          # pid, start, counter, agent pid
+
+
+def test_ready_at_once_is_the_turn(tmp_path: Path) -> None:
+    h = Harness(tmp_path)
+    h.tick(helpers=[MINE])
+    assert h.states() == [("turn", "ready")]
+    assert h.entry()["state"] == "turn"
+    assert h.entry()["helpers"] == [[7000, 5000, 41]]
+    assert h.toasts.sent == []
+
+
+def test_helpers_of_another_agent_are_not_claimed(tmp_path: Path) -> None:
+    h = Harness(tmp_path)
+    h.tick(helpers=[(7001, 5001, 42, 999)], busy=[BRAVE])
+    assert h.entry()["helpers"] == []
+    assert h.states() == [("turn", SHOWN)]                    # shown until its own helper is claimed
+
+
+SHOWN = "no helper with a running waiter claimed yet"
+
+
+def test_shown_until_claimed_then_the_turn_for_good_after_the_claim_wait(tmp_path: Path) -> None:
+    """Controller ruling 2: no hidden period before the claim; the card is shown (turn)."""
+    h = Harness(tmp_path)
+    h.tick(busy=[BRAVE])
+    h.tick(1.0, busy=[BRAVE])
+    assert h.states() == [("turn", SHOWN)]
+    h.tick(1.1, busy=[BRAVE])
+    assert h.states() == [("turn", SHOWN), ("turn", "no helper claimed")]
+    h.tick(0.5, helpers=[MINE], busy=[BRAVE])                 # a claim now never hides it again
+    assert h.states()[-1] == ("turn", "no helper claimed")
+
+
+def test_shown_then_hidden_once_the_helper_and_its_waiter_are_seen(tmp_path: Path) -> None:
+    """The brief show-then-hide: the card shows at once, the claim (and the waiter) arrive later."""
+    h = Harness(tmp_path)
+    h.tick(busy=[BRAVE])
+    h.tick(0.1, helpers=[MINE], busy=[BRAVE], no_waiter=[7000])   # claimed; pam_exec not started yet
+    assert h.states() == [("turn", SHOWN)]
+    assert h.entry()["helpers"] == [[7000, 5000, 41]]
+    h.tick(0.1, helpers=[MINE], busy=[BRAVE])
+    assert [m["state"] for m in h.out] == ["turn", "waiting"]
+
+
+def test_a_waiter_that_stops_running_shows_the_card_for_good(tmp_path: Path) -> None:
+    h = Harness(tmp_path)
+    h.tick(helpers=[MINE], busy=[BRAVE])
+    assert h.states() == [("waiting", "")]
+    h.tick(2.5, helpers=[MINE], busy=[BRAVE], no_waiter=[7000])   # it crashed, or its alarm fired
+    assert h.states()[-1] == ("turn", "the PAM waiter is not running")
+
+
+def test_no_claim_in_the_turn_without_a_restart(tmp_path: Path) -> None:
+    """Plan review F9/F-2: a finishing companion must not take the next request's helper."""
+    h = Harness(tmp_path)
+    h.tick(helpers=[MINE])
+    assert h.states() == [("turn", "ready")]
+    nxt = (7100, 6000, 42, AGENT)                             # the next request's helper, EOF not read yet
+    h.tick(0.2, helpers=[MINE, nxt])
+    assert h.entry()["helpers"] == [[7000, 5000, 41]]
+
+
+def test_a_restart_lets_the_turn_claim_its_new_helper(tmp_path: Path) -> None:
+    h = Harness(tmp_path)
+    h.tick(helpers=[MINE])
+    h.session.line("restart")                                 # a wrong password: PAM starts over
+    again = (7100, 6000, 42, AGENT)
+    h.tick(0.2, helpers=[MINE, again])
+    assert h.entry()["helpers"] == [[7000, 5000, 41], [7100, 6000, 42]]
+    h.tick(3.0, helpers=[MINE, again, (7200, 7000, 43, AGENT)])   # long after: not any more
+    assert len(h.entry()["helpers"]) == 2
+
+
+def test_a_failure_shows_the_card_and_leaves_the_entry_for_the_fallback(tmp_path: Path) -> None:
+    """Controller ruling 4: an internal error or SIGTERM is not the end of the flow."""
+    h = Harness(tmp_path)
+    h.tick(helpers=[MINE], busy=[BRAVE])
+    h.session.fail("error: LockTimeout")
+    assert h.states()[-1] == ("turn", "error: LockTimeout")
+    e = h.entry()
+    assert not turns.is_tombstone(e)
+    assert e["state"] == "waiting"                             # the waiter falls back once we are gone
+
+
+def test_never_hides_without_the_waiter(tmp_path: Path) -> None:
+    h = Harness(tmp_path, may_hide=(False, "the PAM waiter is not installed"))
+    h.tick(helpers=[MINE], busy=[BRAVE])
+    assert h.states() == [("turn", "the PAM waiter is not installed")]
+
+
+def test_waiting_then_notification_then_turn(tmp_path: Path) -> None:
+    h = Harness(tmp_path)
+    h.tick(helpers=[MINE], busy=[BRAVE])
+    assert h.out == [{"state": "waiting", "place": 1, "blockedBy": "Brave (brave, pid 4120)", "waitedMs": 0,
+                      "reason": ""}]
+    h.tick(1.0, helpers=[MINE], busy=[BRAVE])
+    assert h.toasts.sent == []                                # within the 1.5 s grace
+    assert len(h.out) == 1                                    # nothing changed: nothing said
+    h.tick(0.6, helpers=[MINE], busy=[BRAVE])
+    [(summary, body, click)] = h.toasts.sent
+    assert summary == "Authorization waiting · next in line · auth-0b1c"
+    assert body.startswith(f"{LABEL} — your security key is in use by Brave.")
+    assert click == ["auth-turn", "cancel"]
+    h.tick(1.0, helpers=[MINE])                               # Brave closed its window
+    assert h.states()[-1] == ("turn", "ready")
+    h.session.notice.join()                                   # the dismiss runs in the background
+    assert h.toasts.dismissed == ["auth-0b1c"]
+
+
+def test_a_pam_message_while_waiting_is_the_turn(tmp_path: Path) -> None:
+    h = Harness(tmp_path)
+    h.tick(helpers=[MINE], busy=[BRAVE])
+    h.session.line("pam\n")
+    assert h.states() == [("waiting", ""), ("turn", "pam")]
+    assert h.entry()["state"] == "turn"
+
+
+def test_our_helper_holding_the_lock_while_waiting_is_the_turn(tmp_path: Path) -> None:
+    h = Harness(tmp_path)
+    h.tick(helpers=[MINE], busy=[BRAVE])
+    h.tick(0.2, helpers=[MINE], busy=[BRAVE], locked=[(7000, 5000)])
+    assert h.states()[-1] == ("turn", "the key is in use by this request")
+
+
+def test_the_limit_cancels_the_card_first_then_marks_the_entry(tmp_path: Path) -> None:
+    h = Harness(tmp_path)
+    h.tick(helpers=[MINE], busy=[BRAVE])
+    h.tick(2.0, helpers=[MINE], busy=[BRAVE])
+    assert len(h.toasts.sent) == 1
+    h.tick(58.0, helpers=[MINE], busy=[BRAVE])
+    assert h.states()[-1] == ("cancelled", "limit")
+    assert h.entry()["cancelled"] is False                    # the card cancels the flow first
+    log = [json.loads(x) for x in (tmp_path / "state/events.log").read_text().splitlines()]
+    assert (log[-1]["kind"], log[-1]["action"]) == ("polkit-limit", LABEL)
+    h.session.notice.join()                                   # the dismiss runs in the background
+    assert h.toasts.dismissed == ["auth-0b1c"]
+    h.tick(0.5, helpers=[MINE], busy=[BRAVE])
+    assert h.entry()["cancelled"] is False
+    h.tick(0.6, helpers=[MINE], busy=[BRAVE])                 # cancel_ack: the card never ended it
+    assert h.entry()["cancelled"] is True
+    h.session.end()
+    assert turns.is_tombstone(h.entry())
+
+
+def test_the_flow_ending_after_a_cancel_marks_the_tombstone_cancelled(tmp_path: Path) -> None:
+    h = Harness(tmp_path)
+    h.tick(helpers=[MINE], busy=[BRAVE])
+    h.session.line("cancel")                                  # Escape is impossible while hidden; the lock screen
+    assert h.states()[-1] == ("cancelled", "user")
+    h.session.end()                                           # stdin EOF
+    e = h.entry()
+    assert (e["cancelled"], e["state"]) == (True, "waiting")
+    assert "ended" in e
+
+
+def test_a_notification_click_cancels(tmp_path: Path) -> None:
+    h = Harness(tmp_path)
+    h.tick(helpers=[MINE], busy=[BRAVE])
+    assert h.tl.request_cancel(h.session.seq, h.entry()["pid_start"])
+    h.tick(0.1, helpers=[MINE], busy=[BRAVE])
+    assert h.states()[-1] == ("cancelled", "user")
+    assert not (tmp_path / "state/events.log").exists()       # the user's own cancel is not logged
+
+
+def test_mid_request_only_while_our_helper_holds_the_key(tmp_path: Path) -> None:
+    h = Harness(tmp_path)
+    h.tick(helpers=[MINE])
+    h.tick(0.3, helpers=[MINE], busy=[BRAVE])                 # pam_u2f not on the key (password prompt)
+    assert h.states() == [("turn", "ready")]
+    h.tick(0.3, helpers=[MINE], busy=[BRAVE], locked=[(7000, 5000)])
+    assert h.states()[-1] == ("cancelled", "taken")
+    assert h.out[-1]["blockedBy"] == "Brave"
+    log = json.loads((tmp_path / "state/events.log").read_text().splitlines()[-1])
+    assert log["kind"] == "polkit-taken"
+
+
+def test_end_without_a_cancel_is_a_done_tombstone(tmp_path: Path) -> None:
+    h = Harness(tmp_path)
+    h.tick(helpers=[MINE])
+    h.session.end()
+    h.session.end()
+    e = h.entry()
+    assert (e["state"], e["cancelled"]) == ("done", False)
+    assert h.tl.live() == []
+
+
+def test_a_client_giving_up_while_waiting_ends_silently(tmp_path: Path) -> None:
+    """systemctl's D-Bus call times out after 25 s: polkit cancels the request, the card's flow
+    ends, stdin closes. An end, not a limit: the toast goes, nothing is logged or notified."""
+    h = Harness(tmp_path)
+    h.tick(helpers=[MINE], busy=[BRAVE])
+    h.tick(25.0, helpers=[MINE], busy=[BRAVE])
+    assert len(h.toasts.sent) == 1
+    h.session.end()
+    h.session.notice.join()                                   # the dismiss runs in the background
+    assert h.toasts.dismissed == ["auth-0b1c"]
+    assert (h.entry()["state"], h.entry()["cancelled"]) == ("done", False)
+    assert not (tmp_path / "state/events.log").exists()
+    assert [m["state"] for m in h.out] == ["waiting", "done"]  # F20: the flow really ended: done
+
+
+def test_a_clock_jump_never_breaks_the_wait(tmp_path: Path) -> None:
+    h = Harness(tmp_path)
+    h.tick(helpers=[MINE], busy=[BRAVE])
+    h.tick(-3600.0, helpers=[MINE], busy=[BRAVE])             # the wall clock was set back an hour
+    assert h.states() == [("waiting", "")]
+    assert h.toasts.sent == []
+    h.tick(3600.0 + 61.0, helpers=[MINE], busy=[BRAVE])       # and forward again, past the deadline
+    assert h.states()[-1] == ("cancelled", "limit")
+
+
+def test_waits_behind_an_earlier_ssh_and_says_so(tmp_path: Path) -> None:
+    h = Harness(tmp_path)
+    tl = h.tl
+    s = tl.register("ssh", os.getpid(), "root@old-tower", "claude (pid 1)")
+    tl.update(s["seq"], state="active")
+    h.tick(helpers=[MINE])
+    assert h.out[-1]["state"] == "waiting"
+    assert h.out[-1]["blockedBy"] == "SSH login to root@old-tower (claude (pid 1))"
+
+
+# ---- the program --------------------------------------------------------------------------
+
+def start() -> subprocess.Popen[bytes]:
+    return subprocess.Popen([str(BIN), "polkit-session"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE)
+
+
+def read_line(child: subprocess.Popen[bytes], timeout: float = 10) -> dict[str, object]:
+    assert child.stdout is not None
+    ready_fds, _, _ = select.select([child.stdout], [], [], timeout)
+    assert ready_fds, "no output"
+    data: dict[str, object] = json.loads(child.stdout.readline())
+    return data
+
+
+def test_program_says_turn_and_tombstones_at_eof(tmp_path: Path) -> None:
+    child = start()
+    assert child.stdin is not None
+    child.stdin.write(json.dumps({"cookie": "c1", "label": LABEL, "actionId": "org.x"}).encode() + b"\n")
+    child.stdin.flush()
+    assert read_line(child)["state"] == "turn"                # the key is free
+    [entry] = turns.TurnList().entries()
+    assert entry["kind"] == "polkit"
+    assert entry["label"] == LABEL
+    child.stdin.close()
+    assert child.wait(timeout=10) == 0
+    assert turns.TurnList().live() == []
+
+
+def test_program_sigterm_leaves_the_entry_for_the_waiters_fallback(tmp_path: Path) -> None:
+    child = start()
+    assert child.stdin is not None
+    child.stdin.write(json.dumps({"cookie": "c1", "label": LABEL}).encode() + b"\n")
+    child.stdin.flush()
+    read_line(child)
+    seq = turns.TurnList().entries()[0]["seq"]
+    child.send_signal(signal.SIGTERM)
+    assert child.wait(timeout=10) == 0
+    e = turns.TurnList().get(seq)
+    assert e is not None
+    assert e["kind"] == "polkit"
+    assert not turns.is_tombstone(e)                          # SIGTERM is not the end of the flow
+    assert turns.TurnList().live() == []                      # its companion is gone: not live
+
+
+def test_program_hears_words_sent_with_the_start_line(tmp_path: Path) -> None:
+    """Plan review F4/m1: the start line and `cancel` arrive in one read."""
+    child = start()
+    assert child.stdin is not None
+    child.stdin.write(json.dumps({"cookie": "c1", "label": LABEL}).encode() + b"\ncancel\n")
+    child.stdin.flush()
+    assert read_line(child)["state"] == "cancelled"
+    child.stdin.close()
+    assert child.wait(timeout=10) == 0
+
+
+def test_program_bad_first_line_shows_the_card(tmp_path: Path) -> None:
+    child = start()
+    assert child.stdin is not None
+    child.stdin.write(b"not json\n")
+    child.stdin.close()
+    assert read_line(child)["state"] == "turn"
+    assert child.wait(timeout=10) == 2
+    assert turns.TurnList().entries() == []
+
+
+def test_program_dismisses_toasts_of_killed_companions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    shell = tmp_path / "shell"
+    log = tmp_path / "shell.log"
+    shell.write_text(f'#!/bin/sh\necho "$@" >> {log}\n')
+    shell.chmod(0o755)
+    monkeypatch.setenv("OMARCHY_AUTH_PROMPTS_SHELL", str(shell))
+    tl = turns.TurnList()
+    dead = subprocess.Popen(["/usr/bin/sleep", "30"])
+    stale = tl.register_polkit(dead.pid, "x", "", agent=(1, 1), token="auth-dead", limit=60)
+    dead.kill()
+    dead.wait()
+    child = start()
+    assert child.stdin is not None
+    child.stdin.write(json.dumps({"cookie": "c2", "label": LABEL}).encode() + b"\n")
+    child.stdin.flush()
+    read_line(child)
+    child.stdin.close()
+    child.wait(timeout=10)
+    assert "notifications dismiss auth-dead" in log.read_text()
+    assert tl.get(stale["seq"]) is None
+
+
+def test_read_first_line_keeps_what_follows(tmp_path: Path) -> None:
+    r, w = os.pipe()
+    os.write(w, b'{"cookie": "c", "label": "L"}\npam\ncan')
+    first, rest = ps.read_first_line(r, 1.0)
+    os.close(r)
+    os.close(w)
+    assert first == {"cookie": "c", "label": "L"}
+    assert ps.split_lines(rest) == (["pam"], b"can")
+
+
+def test_split_lines() -> None:
+    assert ps.split_lines(b"pam\ncan") == (["pam"], b"can")
+    assert ps.split_lines(b"") == ([], b"")
+
+
+def test_a_polite_libfido2_waiter_never_cancels_across_a_close_and_reopen(
+        tmp_path: Path, fake: FakeSystem) -> None:
+    """System review m8 + F25: libfido2 1.17 closes and reopens after winning the lock; a waiter
+    queued behind our helper is `waiting`, gone for a scan, then `waiting` again: no cancel. The
+    scans go through keyuse classification on a fake /proc (open fd, no lock, fido2-token comm)."""
+    node = fake.hidraw("hidraw2", FIDO)
+    env = {"OMARCHY_AUTH_PROMPTS_RUNTIME": str(tmp_path / "rt")}
+    fake.process(os.getpid(), "pytest", env=env)
+    fake.process(7000, "polkit-agent-he", start_ticks=5000, uid=1000, env=env,
+                 cgroup=f"0::/system.slice/x/polkit-agent-helper@41-81921-{AGENT}_1113947-1000.service")
+    h = Harness(tmp_path)
+    debounce = keyuse.Debounce()
+    h.session.tick(ps.read_world(h.tl, 1000, debounce))
+    assert h.states() == [("turn", "ready")]
+    assert h.entry()["helpers"] == [[7000, 5000, 41]]
+    (fake.proc / "locks").write_text(f"1: FLOCK ADVISORY WRITE 7000 {fake.lock_key(node)} 0 EOF\n")
+    for polite_there in (True, False, True, True):
+        shutil.rmtree(fake.proc / "77", ignore_errors=True)
+        if polite_there:
+            fake.process(77, "fido2-token", fds={"5": node}, env=env)
+        h.clock.t += 0.25
+        world = ps.read_world(h.tl, 1000, debounce)
+        assert [u.use for u in world.look.users if u.pid == 7000] == ["lock"]
+        assert [e.use for e in world.look.externals] == (["waiting"] if polite_there else [])
+        h.session.tick(world)
+    assert h.states() == [("turn", "ready")]
+
+
+def test_our_helper_opening_the_key_is_mid_request_too(tmp_path: Path) -> None:
+    """F07: mid-request = our helper holds the flock OR has a FIDO node open."""
+    h = Harness(tmp_path)
+    h.tick(helpers=[MINE])
+    h.tick(0.3, helpers=[MINE], busy=[BRAVE], opened=[(7000, 5000)])
+    assert h.states()[-1] == ("cancelled", "taken")
+
+
+def test_our_helper_opening_the_key_alone_cancels_nothing(tmp_path: Path) -> None:
+    h = Harness(tmp_path)
+    h.tick(helpers=[MINE])
+    h.tick(0.3, helpers=[MINE], opened=[(7000, 5000)])            # nobody else on the key
+    assert h.states() == [("turn", "ready")]
+
+
+def test_end_says_done(tmp_path: Path) -> None:
+    h = Harness(tmp_path)
+    h.tick(helpers=[MINE])
+    h.session.end()
+    assert h.out[-1]["state"] == "done"
+
+
+def test_end_after_a_cancel_says_cancelled_then_done(tmp_path: Path) -> None:
+    h = Harness(tmp_path)
+    h.tick(helpers=[MINE], busy=[BRAVE])
+    h.session.line("cancel")
+    h.session.end()
+    assert [m["state"] for m in h.out] == ["waiting", "cancelled", "done"]
+
+
+def test_an_error_in_end_is_logged_and_leaves_the_entry_in_fallback_state(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """F23: never swallowed silently."""
+    h = Harness(tmp_path)
+    h.tick(helpers=[MINE], busy=[BRAVE])
+
+    def boom(*_a: object, **_k: object) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(h.tl, "update_polkit", boom)
+    h.session.end()
+    log = [json.loads(x) for x in (tmp_path / "state/events.log").read_text().splitlines()]
+    assert log[-1]["kind"] == "polkit-end-failed"
+    assert "disk full" in log[-1]["detail"]
+    assert not turns.is_tombstone(h.entry())
+    assert [m["state"] for m in h.out] == ["waiting"]             # no "done" for an end that did not happen
+
+
+def test_no_claim_after_a_cancel_is_requested_or_asked(tmp_path: Path) -> None:
+    h = Harness(tmp_path)
+    h.tick(busy=[BRAVE])
+    assert h.tl.request_cancel(h.session.seq, h.entry()["pid_start"])
+    h.tick(0.1, helpers=[MINE], busy=[BRAVE])                     # the click, and our helper appears
+    assert h.states()[-1] == ("cancelled", "user")
+    assert h.entry()["helpers"] == []
+    h.tick(0.1, helpers=[MINE], busy=[BRAVE])
+    assert h.entry()["helpers"] == []
+    h2 = Harness(tmp_path)
+    h2.tick(busy=[BRAVE])
+    h2.session.line("cancel")
+    h2.tick(0.1, helpers=[MINE], busy=[BRAVE])
+    assert h2.entry()["helpers"] == []
+
+
+def test_no_claim_after_eof(tmp_path: Path) -> None:
+    h = Harness(tmp_path)
+    h.tick(busy=[BRAVE])
+    h.session.end()
+    h.tick(0.1, helpers=[MINE], busy=[BRAVE])
+    assert h.entry()["helpers"] == []
+
+
+def test_no_claim_in_the_turn_after_a_restart_while_stdin_has_unread_words(tmp_path: Path) -> None:
+    h = Harness(tmp_path)
+    h.tick(helpers=[MINE])
+    h.session.line("restart")
+    h.session.quiet = lambda: False
+    again = (7100, 6000, 42, AGENT)
+    h.tick(0.2, helpers=[MINE, again])
+    assert h.entry()["helpers"] == [[7000, 5000, 41]]
+    h.session.quiet = lambda: True
+    h.tick(0.2, helpers=[MINE, again])
+    assert h.entry()["helpers"] == [[7000, 5000, 41], [7100, 6000, 42]]
+
+
+def test_a_pam_word_does_not_open_the_claim_window(tmp_path: Path) -> None:
+    h = Harness(tmp_path)
+    h.tick(busy=[BRAVE])
+    h.session.line("pam")
+    h.tick(0.1, helpers=[MINE], busy=[BRAVE])
+    assert h.entry()["helpers"] == []
+
+
+def test_run_always_passes_the_running_agents_pid_to_may_hide(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The version-only check (agent=None) must never be what the companion uses."""
+    seen: list[dict[str, object]] = []
+
+    def fake_may_hide(*args: object, **kwargs: object) -> tuple[bool, str]:
+        seen.append({"args": args, "kwargs": kwargs})
+        return False, "test"
+
+    monkeypatch.setattr(ps.system_checks, "may_hide", fake_may_hide)
+    r, w = os.pipe()
+    out_r, out_w = os.pipe()
+    os.write(w, json.dumps({"cookie": "c", "label": LABEL}).encode() + b"\n")
+    os.close(w)
+    old = signal.getsignal(signal.SIGTERM)
+    try:
+        assert ps.run(r, out_w) == 0
+    finally:
+        signal.signal(signal.SIGTERM, old)
+        for fd in (r, out_r, out_w):
+            os.close(fd)
+    assert seen == [{"args": (), "kwargs": {"agent": os.getppid()}}]
+
+
+def test_program_says_done_at_eof(tmp_path: Path) -> None:
+    child = start()
+    assert child.stdin is not None
+    child.stdin.write(json.dumps({"cookie": "c1", "label": LABEL}).encode() + b"\n")
+    child.stdin.flush()
+    assert read_line(child)["state"] == "turn"
+    child.stdin.close()
+    assert read_line(child)["state"] == "done"
+    assert child.wait(timeout=10) == 0
+
+
+def test_no_claim_while_stdin_has_unread_words(tmp_path: Path) -> None:
+    """Rereview R2: an EOF (or `end`) may be waiting in the pipe: the next request's helper, seen in
+    the same scan, must not be claimed before it is read."""
+    h = Harness(tmp_path)
+    h.session.quiet = lambda: False
+    h.tick(helpers=[MINE], busy=[BRAVE])
+    assert h.entry()["helpers"] == []
+    h.session.quiet = lambda: True
+    h.tick(0.1, helpers=[MINE], busy=[BRAVE])
+    assert h.entry()["helpers"] == [[7000, 5000, 41]]

@@ -6,6 +6,7 @@
   release SEQ
   list [--json]              entries in order (and whether a polkit helper is live)
   cancel --seq N --start S   a waiting notification's click: cancel N if it still waits
+  polkit-session             the polkit card's companion for one request (stdin/stdout protocol)
   ssh-gate LABEL HOST PORT   the Match exec gate (always exits 1)
   watchdog SEQ PID START     started by the gate, detached
   self-test                  exercise the list in a temporary directory (the installer runs it)
@@ -22,6 +23,7 @@ from pathlib import Path
 
 import busy
 import events
+import polkit_session
 import procs
 import settings
 import watchdog
@@ -61,6 +63,7 @@ def _parser() -> argparse.ArgumentParser:
     c = sub.add_parser("cancel")
     c.add_argument("--seq", type=int, required=True)
     c.add_argument("--start", type=int, required=True)
+    sub.add_parser("polkit-session")
     sub.add_parser("self-test")
     return p
 
@@ -121,6 +124,8 @@ def main(argv: list[str]) -> int:
         return ssh_gate(args.label, args.original_host, args.port)
     if cmd == "self-test":
         return self_test()
+    if cmd == "polkit-session":
+        return polkit_session.run()
     tl = TurnList()
     if cmd == "register":
         print(tl.register(args.kind, args.pid, args.label, describe(args.pid))["seq"])

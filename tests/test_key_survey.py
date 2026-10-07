@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import json
 from typing import TYPE_CHECKING
 
 import key_survey as ks
 
 if TYPE_CHECKING:
+    import pytest
     from conftest import FakeSystem
 
 FIDO = bytes([0x06, 0xD0, 0xF1, 0x09, 0x01])
@@ -36,3 +38,10 @@ def test_tally_counts_sightings_and_the_longest_stretch(fake: FakeSystem) -> Non
     (fake.proc / "71" / "fd" / "40").unlink()
     tally.update(ks.look(), 5.0)
     assert tally.summary(6.0) == {"brave": {"seen": 1.0, "longest_s": 5.0}}
+
+
+def test_the_companion_probe_times_a_test_mode_start(capsys: pytest.CaptureFixture[str]) -> None:
+    assert ks.probe_companion(1) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["companion_runs"] == 1
+    assert 0 < out["min_ms"] < 30_000
