@@ -275,6 +275,11 @@ check(vis({appeared: true, companion: "cancelled"}), true, "cancelled: the card 
 check(vis({appeared: true, closing: true, shownBeforeClose: true}), true, "answered or cancelled: it fades as today")
 check(vis({appeared: true, active: false}), false, "no request: nothing")
 check(vis({appeared: false, companion: "waiting"}), false, "never appeared and waiting: hidden")
+// Final review 2 M-1: isActiveChanged may come before flowChanged (beginFlow). The state a request's
+// end leaves (holding, appeared cleared, companion reset) keeps the next request's window down then.
+check(vis({holding: true, appeared: false, companion: ""}), false, "a new request before beginFlow, after a request ended: held back")
+check(vis({holding: false, appeared: true, companion: ""}), true, "why the end resets them: a stale appeared would show it")
+check(vis({holding: false, appeared: false, companion: ""}), true, "why the end resets them: a lapsed hold-back would show it")
 check(m.pamSpoke(null), false, "no flow")
 check(m.pamSpoke({isResponseRequired: false, inputPrompt: "", supplementaryMessage: "", failed: false}), false, "silent flow")
 check(m.pamSpoke({isResponseRequired: true}), true, "a prompt")

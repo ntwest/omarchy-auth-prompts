@@ -449,10 +449,11 @@ Item {
   }
 
   // Spec v2.3: true for the first 0.3 s of a request, while its companion confirms "waiting"; the
-  // window is held back meanwhile (PolkitModel.cardVisible), never past it.
-  property bool holdingBack: false
+  // window is held back meanwhile (PolkitModel.cardVisible), never past it. True between requests:
+  // only holdBackTimer, started when a request becomes active or begins, clears it.
+  property bool holdingBack: true
   // This request's card has been up: it stays until the request is answered or cancelled (a later
-  // "waiting" from the companion never hides it again). Reset in beginFlow.
+  // "waiting" from the companion never hides it again). Reset in beginFlow and when a request ends.
   property bool cardAppeared: false
 
   Timer {
@@ -1012,9 +1013,17 @@ Item {
 
     onAuthenticationRequestStarted: root.beginFlow()
     onFlowChanged: root.beginFlow()
+    // Quickshell may signal this before flowChanged (final review 2 M-1): the hold-back starts here
+    // too, and a request's end clears its cardAppeared and sets the next one's hold-back, so
+    // dialogVisible never shows a new request from the previous one's state before beginFlow runs.
     onIsActiveChanged: {
-      if (isActive) root.syncFromFlow()
-      else {
+      if (isActive) {
+        root.holdingBack = true
+        holdBackTimer.restart()
+        root.syncFromFlow()
+      } else {
+        root.cardAppeared = false
+        root.holdingBack = true
         root.begunFlow = null
         if (!root.closing) root.resetSnapshot()
         root.checkAuthSettings()

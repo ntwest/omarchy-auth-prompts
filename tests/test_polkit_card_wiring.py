@@ -125,3 +125,17 @@ def test_a_card_that_appeared_stays_until_the_request_ends() -> None:
     assert begin.index("if (dialogVisible) cardAppeared = true") > begin.index("pamEvent()")
     assert "cardAppeared" not in body("companionSaid")
     assert "cardAppeared" not in body("cancelFromCompanion")
+
+
+def test_the_hold_back_starts_when_a_request_becomes_active_and_ends_with_it() -> None:
+    """Final review 2 M-1: Quickshell may signal isActiveChanged before flowChanged, so dialogVisible is
+    judged before beginFlow runs. The hold-back is set when a request ends and again (with its timer)
+    when one becomes active, and cardAppeared is cleared at the end, so the new request's window is
+    never up from the previous request's state."""
+    assert "property bool holdingBack: true" in QML
+    active = body("onIsActiveChanged")
+    on, off = active.split("else", 1)
+    assert on.index("root.holdingBack = true") < on.index("holdBackTimer.restart()")
+    assert on.index("holdBackTimer.restart()") < on.index("root.syncFromFlow()")
+    assert "root.cardAppeared = false" in off
+    assert "root.holdingBack = true" in off
