@@ -12,12 +12,13 @@ import os
 import signal
 import subprocess
 import time
-from dataclasses import asdict, replace
+from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 import pam_waiter as w
 import pytest
+from conftest import SYSLOG_TRAP_EXIT, run_waiter_child, waiter_child_argv
 
 if TYPE_CHECKING:
     from conftest import FakeSystem
@@ -61,15 +62,10 @@ def entry(cfg: w.Config, seq: int = 9, *, state: str = "waiting", cancelled: boo
     return path
 
 
-CODE = ("import json, sys; sys.path[:0] = sys.argv[1:3]; import pam_waiter as w;"
-        "w.main(w.Config(**json.loads(sys.argv[3])))")
-
-
 def run_waiter(cfg: w.Config, timeout: float = 10) -> int:
-    """The waiter's exit status as pam_exec sees it: the exit code, or -signal."""
-    done = subprocess.run(["/usr/bin/python3", "-I", "-c", CODE, str(REPO / "lib"), str(REPO / "polkit-dialog"),
-                           json.dumps(asdict(cfg))], capture_output=True, timeout=timeout, check=False)
-    return done.returncode
+    """The waiter's exit status as pam_exec sees it: the exit code, or -signal (conftest's harness:
+    a test Config, syslog trapped)."""
+    return run_waiter_child(cfg, timeout=timeout)
 
 
 # ---- pure parts ----------------------------------------------------------------------------
@@ -156,8 +152,7 @@ def test_two_entries_listing_this_helper_run_pam_u2f(fake: FakeSystem, tmp_path:
 def test_waits_while_waiting_then_obeys_turn(fake: FakeSystem, tmp_path: Path) -> None:
     cfg = setup(fake, tmp_path)
     path = entry(cfg)
-    child = subprocess.Popen(["/usr/bin/python3", "-I", "-c", CODE, str(REPO / "lib"), str(REPO / "polkit-dialog"),
-                              json.dumps(asdict(cfg))])
+    child = subprocess.Popen(waiter_child_argv(cfg))
     time.sleep(0.5)
     assert child.poll() is None                                 # still waiting
     data = json.loads(path.read_text())
@@ -184,8 +179,7 @@ def test_dead_companion_falls_back(fake: FakeSystem, tmp_path: Path) -> None:
 def test_vanished_entry_falls_back(fake: FakeSystem, tmp_path: Path) -> None:
     cfg = setup(fake, tmp_path)
     path = entry(cfg)
-    child = subprocess.Popen(["/usr/bin/python3", "-I", "-c", CODE, str(REPO / "lib"), str(REPO / "polkit-dialog"),
-                              json.dumps(asdict(cfg))])
+    child = subprocess.Popen(waiter_child_argv(cfg))
     time.sleep(0.3)
     path.unlink()
     assert child.wait(timeout=5) == 1
@@ -269,8 +263,7 @@ def test_sigterm_and_sigkill_are_non_zero(fake: FakeSystem, tmp_path: Path) -> N
     # them fails these exact assertions (F24).
     expected = {signal.SIGTERM: -signal.SIGTERM, signal.SIGKILL: -signal.SIGKILL, signal.SIGINT: 1}
     for sig, status in expected.items():
-        child = subprocess.Popen(["/usr/bin/python3", "-I", "-c", CODE, str(REPO / "lib"),
-                                  str(REPO / "polkit-dialog"), json.dumps(asdict(cfg))])
+        child = subprocess.Popen(waiter_child_argv(cfg))
         time.sleep(0.4)
         assert child.poll() is None                             # still waiting: not an early exit
         child.send_signal(sig)
@@ -288,10 +281,7 @@ def test_garbage_entries_never_exit_zero(fake: FakeSystem, tmp_path: Path, bad: 
 def test_an_exception_inside_decide_exits_one(fake: FakeSystem, tmp_path: Path) -> None:
     cfg = setup(fake, tmp_path)
     entry(cfg, cancelled=True)
-    code = CODE.replace("w.main(", "w.judge = None; w.main(")   # judge() now raises TypeError
-    done = subprocess.run(["/usr/bin/python3", "-I", "-c", code, str(REPO / "lib"), str(REPO / "polkit-dialog"),
-                           json.dumps(asdict(cfg))], capture_output=True, timeout=10, check=False)
-    assert done.returncode == 1
+    assert run_waiter_child(cfg, extra="w.judge = None") == 1   # judge() now raises TypeError
 
 
 def test_exit_zero_is_one_line() -> None:
@@ -301,11 +291,26 @@ def test_exit_zero_is_one_line() -> None:
     assert "signal.signal(" not in source                      # no handler: SIGALRM kills
 
 
-def test_the_entry_point_outside_a_helper_exits_one() -> None:
-    # The trial service's file does not exist outside the live trial: nothing in /etc is read as a stack.
-    done = subprocess.run([str(REPO / "bin/auth-turn-pam")], capture_output=True, timeout=10, check=False,
-                          env={"PATH": "/usr/bin", "PAM_SERVICE": "auth-turn-trial"})
-    assert done.returncode == 1
+def test_the_entry_point_runs_main_and_falls_back_outside_a_helper(fake: FakeSystem, tmp_path: Path) -> None:
+    """bin/auth-turn-pam's path setup and import, with main() bound to a test Config (never
+    Config.real(): that would read the real /etc/pam.d and log to the real journal)."""
+    launcher = REPO / "bin/auth-turn-pam"
+    cfg = setup(fake, tmp_path)
+    entry(cfg, cancelled=True)
+    assert run_waiter_child(cfg, launcher=launcher) == 0         # the launcher really runs main(cfg)
+    cfg = setup(fake, tmp_path, cgroup="0::/user.slice/user-1000.slice/session-2.scope\n")
+    assert run_waiter_child(cfg, launcher=launcher) == 1         # not in a helper unit
+
+
+@pytest.mark.parametrize(("service", "expected"), [
+    ("polkit-1", "polkit-1"), ("auth-turn-trial", "auth-turn-trial"), ("sshd", "polkit-1"), (None, "polkit-1")])
+def test_config_real_reads_only_an_allowlisted_pam_service(monkeypatch: pytest.MonkeyPatch, service: str | None,
+                                                          expected: str) -> None:
+    if service is None:
+        monkeypatch.delenv("PAM_SERVICE", raising=False)
+    else:
+        monkeypatch.setenv("PAM_SERVICE", service)
+    assert w.Config.real() == w.Config(service=expected)
 
 
 # ---- the safety check ----------------------------------------------------------------------
@@ -323,3 +328,38 @@ def test_a_lock_free_opener_of_another_uid_delays_the_release(fake: FakeSystem, 
     started = time.monotonic()
     assert run_waiter(cfg) == 1
     assert time.monotonic() - started < 0.3 + 0.25
+
+
+# ---- isolation: no test run of the waiter reaches the real journal or /etc/pam.d -------------
+
+RUNNERS = frozenset({"run", "Popen", "call", "check_call", "check_output", "execv", "execve", "spawnv"})
+
+
+def test_no_test_executes_the_waiter_entry_point_directly() -> None:
+    """bin/auth-turn-pam runs Config.real(): syslog to the real journal and the real /etc/pam.d. A test
+    runs the waiter only through conftest.run_waiter_child (a test Config, syslog trapped)."""
+    import ast
+
+    found: list[str] = []
+    for path in sorted((REPO / "tests").glob("*.py")):
+        source = path.read_text()
+        found.extend(f"{path.name}:{node.lineno}" for node in ast.walk(ast.parse(source))
+                     if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                     and node.func.attr in RUNNERS and node.args
+                     and "auth-turn-pam" in (ast.get_source_segment(source, node.args[0]) or ""))
+    found += [f"{p.name}:{n}" for p in sorted((REPO / "tests").glob("*.sh"))
+              for n, line in enumerate(p.read_text().splitlines(), 1) if "auth-turn-pam" in line]
+    assert found == []
+
+
+def test_a_waiter_run_that_would_log_fails_the_test(fake: FakeSystem, tmp_path: Path) -> None:
+    """The harness's syslog trap: a run with logging on that reaches _log exits 99, never 0 or 1."""
+    cfg = setup(fake, tmp_path, pam="")                          # "pam_u2f is not right after our line"
+    assert run_waiter(replace(cfg, log=True)) == SYSLOG_TRAP_EXIT
+    assert run_waiter(cfg) == 1                                  # the same run with logging off
+
+
+def test_every_test_config_has_logging_off(fake: FakeSystem, tmp_path: Path) -> None:
+    assert setup(fake, tmp_path).log is False
+    with pytest.raises(AssertionError, match=r"real /etc/pam\.d"):
+        waiter_child_argv(replace(setup(fake, tmp_path), pam_dir="/etc/pam.d"))

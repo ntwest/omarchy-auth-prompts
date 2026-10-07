@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 import os
+import subprocess
 import sys
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass, is_dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -191,3 +193,50 @@ def systemctl_stub(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, active: b
     script.chmod(0o755)
     monkeypatch.setenv("OMARCHY_AUTH_PROMPTS_SYSTEMCTL", str(script))
     return script
+
+
+# ---- the root PAM waiter, run in a child exactly as pam_exec sees it ------------------------------
+# Every test run of the waiter goes through run_waiter_child: the waiter reads no environment for
+# paths, so its Config comes from the test, and syslog is a trap (exit 99) so a run that would log
+# to the real journal fails the test that made it. Executing bin/auth-turn-pam directly would run
+# Config.real(): the real /etc/pam.d and the real journal (tests/test_pam_waiter.py guards this).
+SYSLOG_TRAP_EXIT = 99
+WAITER_CHILD = (
+    "import json, os, runpy, sys, syslog\n"
+    "def _trap(*_a, **_k):\n"
+    f"    os._exit({SYSLOG_TRAP_EXIT})\n"
+    "syslog.openlog = syslog.syslog = _trap\n"
+    "sys.path[:0] = json.loads(sys.argv[1])\n"
+    "import pam_waiter as w\n"
+    "_cfg = w.Config(**json.loads(sys.argv[2]))\n"
+    "_launcher = sys.argv[3]\n"
+    "{extra}\n"
+    "if _launcher:\n"
+    "    _real = w.main\n"
+    "    w.main = lambda cfg=None: _real(_cfg)\n"
+    "    runpy.run_path(_launcher, run_name='__main__')\n"
+    "else:\n"
+    "    w.main(_cfg)\n"
+)
+
+
+def waiter_child_argv(cfg: object, *, paths: list[Path] | None = None, launcher: Path | None = None,
+                      extra: str = "") -> list[str]:
+    """The argv of a waiter child: `cfg` is a pam_waiter.Config (asdict-able), `paths` go in front
+    of sys.path (the repo's lib and polkit-dialog by default, or an installed copy's lib), and
+    `launcher` (a bin/auth-turn-pam) is run with its main() bound to `cfg`."""
+    assert is_dataclass(cfg)
+    assert not isinstance(cfg, type)
+    fields = asdict(cfg)
+    assert not str(fields["pam_dir"]).startswith("/etc"), "a test waiter never reads the real /etc/pam.d"
+    dirs = [str(p) for p in (paths if paths is not None else [LIB, DIALOG])]
+    return ["/usr/bin/python3", "-I", "-c", WAITER_CHILD.replace("{extra}", extra), json.dumps(dirs),
+            json.dumps(fields), str(launcher or "")]
+
+
+def run_waiter_child(cfg: object, *, paths: list[Path] | None = None, launcher: Path | None = None,
+                     extra: str = "", timeout: float = 10) -> int:
+    """The waiter's exit status as pam_exec sees it: the exit code, or -signal."""
+    done = subprocess.run(waiter_child_argv(cfg, paths=paths, launcher=launcher, extra=extra),
+                          capture_output=True, timeout=timeout, check=False)
+    return done.returncode

@@ -16,8 +16,8 @@ from typing import TYPE_CHECKING, override
 import pam_edit
 import pytest
 import system_apply
-from conftest import systemctl_stub
-from pam_waiter import WAITER_LINE
+from conftest import run_waiter_child, systemctl_stub
+from pam_waiter import WAITER_LINE, Config
 
 import install
 
@@ -192,10 +192,18 @@ def test_install_check_reinstall_and_uninstall(user_side: Sys) -> None:
 
 
 def test_the_installed_waiter_runs_and_falls_back_outside_a_helper(user_side: Sys) -> None:
+    """The installed copy imports from its own lib (pam_waiter, fido_locks) and its entry point runs;
+    main() is bound to a test Config (F13 and the final review's I1: never the real /etc/pam.d, never
+    the real journal)."""
     install.system_install(home=user_side.home, out=Out())
-    done = subprocess.run([str(user_side.target / "bin/auth-turn-pam")], capture_output=True, timeout=10,
-                          check=False, env={"PATH": "/usr/bin", "PAM_SERVICE": "auth-turn-trial"})   # F13: never the real /etc/pam.d
-    assert done.returncode == 1
+    pam_dir, proc = user_side.tmp / "waiter-pam.d", user_side.tmp / "waiter-proc"
+    pam_dir.mkdir()
+    (pam_dir / "polkit-1").write_text(pam_edit.insert(TOWER))
+    (proc / "self").mkdir(parents=True)
+    (proc / "self" / "cgroup").write_text("0::/user.slice/user-1000.slice/session-2.scope\n")
+    cfg = Config(proc=str(proc), run_user=str(user_side.tmp / "ru"), pam_dir=str(pam_dir),
+                 sys_hidraw=str(user_side.tmp / "no-sys"), dev=str(user_side.tmp / "no-dev"), log=False)
+    assert run_waiter_child(cfg, paths=[user_side.target / "lib"], launcher=user_side.target / "bin/auth-turn-pam") == 1
 
 
 def test_check_reports_drift(user_side: Sys) -> None:
