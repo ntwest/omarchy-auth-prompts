@@ -431,3 +431,36 @@ which shows the card) and pam_fprintd prompts through PAM too.
   (same plug identity, else skip) and posts `Wrong PIN for your security key: N tries left` (+ the replug reminder at
   N <= 3), as the SSH watchdog does.
 - Uninstall removes the helper and the policy; it leaves the file's PIN setting as it is.
+
+## Amendment v2.6: helper authorization (controller rulings on the addendum's red-team review, 2026-10-07)
+
+Replaces the v2.4/v2.5 single helper and action.
+
+- **Split by security direction.** `org.ntw.auth-prompts.apply` (`allow_active` yes) runs `auth-prompts-apply`,
+  which may only apply the order (`--order key-first|finger-first`) and turn the PIN **on** (`--pin required`).
+  Its `--pin off` exits 2. `org.ntw.auth-prompts.pin-off` (`auth_admin` for any, inactive and active) runs a
+  separate program, `auth-prompts-pin-off` (no arguments), the only way to turn the PIN off. The program
+  pkexec ran (its realpath matched the action's `exec.path`) fixes what a run may do. No argument or
+  environment is trusted. Each action's policy file is installed only while its helper has something to do.
+- **The plugin never weakens anything.** It never runs `auth-prompts-pin-off`: with `security-key-pin = "off"`
+  and the file requiring the PIN, it posts the admin command. Drift, meaning a PIN this shell turned on that is
+  off again, gets a critical notification and is not re-applied silently (a shell restart applies the setting
+  again).
+- **Settings** are read from the user's own `~/.config/omarchy/shell.toml` only (`Color.userShellValues`),
+  never from the theme-merged values.
+- **Order and PIN are checked and applied independently.** Neither blocks the other. The PIN applies on a
+  FIDO2-only file, which has no order.
+- **No surprise admin card.** The plugin first asks `auth-turn pam-settings` (as the user: the world-readable
+  PAM file, the helper's own refusals, and its policy and program installed). It runs `/usr/bin/pkexec` only
+  when the helper would succeed. `auth-turn pam-settings` replaces `pam-order`.
+- **A PIN refusal** (the key reports no PIN) is said once per plug and reading. It is re-checked while pending
+  and at every request end, so a PIN set later is applied.
+- **Helper safety:**
+  - A root-only lock (`/var/lib/omarchy-auth-prompts/apply.lock`) covers read, check, write and re-check, in the
+    helpers and the installer.
+  - Temp files are unique, the restore failure is reported, and the newest 10 backups are kept.
+  - Reads and writes are UTF-8.
+  - The shapes require `pam_u2f` to be `auth sufficient`.
+  - `auth-prompts-pin-off` refuses while a credential in the authfile carries `+pin`.
+- **Wrong PIN, key first with a reader:** the fingerprint reader's message after a PIN answer also counts as
+  "PAM moved on", so the companion re-reads the tries at once.

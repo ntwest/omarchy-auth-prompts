@@ -1,8 +1,8 @@
-# C2 addendum: fingerprint reader in the polkit stack, keys with a fingerprint sensor, no show-then-hide, the key / fingerprint order, the optional polkit PIN — Tasks 16A to 16E
+# C2 addendum: fingerprint reader in the polkit stack, keys with a fingerprint sensor, no show-then-hide, the key / fingerprint order, the optional polkit PIN — Tasks 16A to 16E (revised after the red-team review)
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Spec amendment v2.2. With Omarchy's fingerprint reader set up, the root waiter's line goes first, above the clamshell gate, so a fingerprint request also waits its turn. A cancelled request then skips every module that asks the user, through `[success=N default=ignore]`, where N is the length of one of four known shapes. Anything else falls back. A security key with a fingerprint sensor (`bioEnroll`) makes the SSH card ask for a finger and count fingerprint tries; the polkit card hears `bio` from its companion. Spec amendment v2.3: a new polkit card holds its window back for up to 0.3 s while the companion confirms, so a request that waits never flashes a card, and a card that has appeared stays until its request ends. Spec amendment v2.4: with both a key and a reader, `[polkit] auth-order` picks which one polkit tries first, applied by a root helper through its own polkit action. Spec amendment v2.5 (C3 folded in): the same helper adds or removes `pinverification=1` (`[polkit] security-key-pin`); the companion reads the key's tries at the turn for the card's PIN mode, and a wrong polkit PIN gets the ssh watchdog's notice.
+**Goal:** Spec amendment v2.2. With Omarchy's fingerprint reader set up, the root waiter's line goes first, above the clamshell gate, so a fingerprint request also waits its turn. A cancelled request then skips every module that asks the user, through `[success=N default=ignore]`, where N is the length of one of four known shapes. Anything else falls back. A security key with a fingerprint sensor (`bioEnroll`) makes the SSH card ask for a finger and count fingerprint tries; the polkit card hears `bio` from its companion. Spec amendment v2.3: a new polkit card holds its window back for up to 0.3 s while the companion confirms, so a request that waits never flashes a card, and a card that has appeared stays until its request ends. Spec amendment v2.4: with both a key and a reader, `[polkit] auth-order` picks which one polkit tries first, applied by a root helper through its own polkit action. Spec amendment v2.5 (C3 folded in): `[polkit] security-key-pin` turns `pinverification=1` on the `pam_u2f` line on or off; the companion reads the key's tries at the turn for the card's PIN mode, and a wrong polkit PIN gets the ssh watchdog's notice. Spec amendment v2.6 (helper authorization, after the red-team review): the root helpers are split by security direction. The passwordless one (`org.ntw.auth-prompts.apply`) can only apply the order or turn the PIN on. Turning the PIN off has its own program and action (`org.ntw.auth-prompts.pin-off`, `auth_admin`), which the plugin never runs. The settings come from the user's own `shell.toml` only, each setting is applied on its own, and the plugin runs a helper only when the helper would succeed.
 
 **Architecture:** One function, `pam_waiter.waiter_shape` (it replaces `waiter_before_u2f`), is still the only PAM rule. The root waiter, `pam_edit.analyse` (installer, post-conditions, `--check`) and `system_checks.may_hide` all use it. It accepts exactly `[gate, fprintd, u2f]`, `[u2f, gate, fprintd]` (controller ruling: FIDO2 set up after the reader), `[gate, fprintd]` and `[u2f]` directly below our one line, followed directly by `pam_unix`, with our N equal to the shape's length. The ssh gate's existing key reading (`keys.single_device_reading`) also parses `bioEnroll` and `uv retries`. It writes them into the turn entry, which feeds the SSH card through the askpass context, and into `pin-retries.json` under the same plug identity. The polkit companion reads that record back for the one plugged-in key, so it never opens the key, and adds `bio` to every stdout message. Before it has confirmed anything, the companion now says `starting` instead of a provisional `turn`. The card's `PolkitModel.cardVisible` holds a request's window back while it is `""` or `starting` and less than `HOLD_BACK_MS` (300) has passed since `beginFlow`. A PAM event, `turn` or no companion shows the card at once.
 
@@ -10,9 +10,9 @@
 
 **Main plan:** `/mnt/workspace/workspaces/omarchy-auth-prompts/docs/superpowers/plans/2026-10-06-c2-key-busy-turns.md` (v3). Its Global Constraints, Review Focus and conventions apply unchanged. These five tasks go **after Task 16 and before Task 17**. Task 17's automated Steps 1–5 are already on the branch, so in practice they run now, before Task 17's live steps. **16A, 16B and 16C are independent**, 16D needs 16A only, and 16E needs all four and runs last. Each touches its own lines, and the diffs apply with plain `git apply` in any order that keeps 16A before 16D and 16E last. All 12 such orders were checked and give the same tree. Each task's Step 4 gives its count *delta*, with totals.
 
-**Spec:** `docs/superpowers/specs/2026-10-06-c2-key-busy-turns-design.md` in the C2 worktree, sections "Amendment v2.2: fingerprint", "Amendment v2.3: no show-then-hide flash" , "Amendment v2.4: configurable key / fingerprint order" and "Amendment v2.5: C3 folded in — optional polkit PIN" (binding), and the controller's rulings on this addendum (the fourth shape; a card that appeared stays; `pam_u2f` with any options). SDD ledger rulings: `/mnt/workspace/workspaces/omarchy-auth-prompts/.superpowers/sdd/2026-10-06-c2-key-busy-turns/progress.md`. In particular, the waiter does not require "exactly one pam_u2f", and RED evidence may be a collection error (F04).
+**Spec:** `docs/superpowers/specs/2026-10-06-c2-key-busy-turns-design.md` in the C2 worktree, sections "Amendment v2.2: fingerprint", "Amendment v2.3: no show-then-hide flash", "Amendment v2.4: configurable key / fingerprint order", "Amendment v2.5: C3 folded in — optional polkit PIN" and "Amendment v2.6: helper authorization" (binding), and the controller's rulings on this addendum: the fourth shape; a card that appeared stays; `pam_u2f` with any options; the rulings on the red-team review (`.superpowers/c2-plan-review/addendum.md`, answered under "Review answers" below). SDD ledger rulings: `/mnt/workspace/workspaces/omarchy-auth-prompts/.superpowers/sdd/2026-10-06-c2-key-busy-turns/progress.md`. In particular, the waiter does not require "exactly one pam_u2f", and RED evidence may be a collection error (F04).
 
-**Where this runs:** the C2 worktree `/mnt/workspace/workspaces/omarchy-auth-prompts-c2`, branch `c2-key-busy-turns`, on top of `337c7b7` (spec v2.5). Its code is identical to `a55b9a3`: the commits since change only `machines/omarchy-main.md` and the spec. The diffs below are written against `a55b9a3` and apply to `337c7b7` as they are. Every command runs in that worktree's root.
+**Where this runs:** the C2 worktree `/mnt/workspace/workspaces/omarchy-auth-prompts-c2`, branch `c2-key-busy-turns`, on top of the commit that adds spec v2.6 and this revision (after `397c5fc`). Its code is identical to `a55b9a3`: the commits since change only `machines/omarchy-main.md` and the spec. The diffs below are written against `a55b9a3` and apply to that commit as they are. Every command runs in that worktree's root.
 
 **Omarchy samples:** the tests build `/etc/pam.d/polkit-1` the way Omarchy does (`tests/conftest.py`, Task 16A). They use the heredocs of `/usr/share/omarchy/bin/omarchy-setup-security-fido2` and `omarchy-setup-security-fingerprint` when there is no file yet, and otherwise the scripts' `sed -i '1i …'` edits and the gate inserted before `pam_fprintd`, as migration `1784818437.sh` does. The resulting files:
 
@@ -26,23 +26,23 @@
 
 **How the code in this addendum was checked:**
 - All five tasks were written on a scratch clone of the C2 worktree. Baseline at `a55b9a3`/`f021bc5`: `make gate` clean; `make test` 618 pytest, 176 + 76 model tests, shell all passed.
-- 16A, 16B and 16C were each replayed alone on `f021bc5`, 16D on 16A, and 16E on 16A–16D, and `make gate` and `make test` passed with the counts in its Step 4.
+- 16A, 16B and 16C were each replayed alone on `f021bc5`, 16D on 16A, and 16E on 16A–16D, and `make gate` and `make test` passed with the counts in its Step 4. (This revision replayed them again after the review's changes.)
 - Each task's tests (Step 1) were applied alone to the tree without that task, which gave the failures its Step 2 states.
-- The five tasks were applied with `git apply` on `f021bc5` in all 12 orders with 16A before 16D and 16E last. Every order gave the same tree, where `make gate` is clean and `make test` passes with 835 pytest, 280 + 86 model tests and the shell tests.
+- The five tasks were applied with `git apply` on `f021bc5` in all 12 orders with 16A before 16D and 16E last. Every order gave the same tree, where `make gate` is clean and `make test` passes with 865 pytest, 295 + 86 model tests and the shell tests.
 - Counts per task (the totals depend only on which tasks are in):
 
   | Task | pytest | polkit model | askpass model |
   |---|---|---|---|
   | baseline | 618 | 176 | 76 |
-  | 16A | +69 | +0 | +0 |
-  | 16B | +14 | +10 | +10 |
+  | 16A | +74 | +0 | +0 |
+  | 16B | +15 | +10 | +10 |
   | 16C | +4 | +18 | +0 |
-  | 16D (needs 16A) | +74 | +20 | +0 |
-  | 16E (needs 16A–16D) | +56 | +56 | +0 |
-  | all five | 835 | 280 | 86 |
+  | 16D (needs 16A) | +83 | +22 | +0 |
+  | 16E (needs 16A–16D) | +71 | +69 | +0 |
+  | all five | 865 | 295 | 86 |
 
-- The combined suite failed once in a few runs on `tests/test_gate.py::test_waiting_notification_is_critical_with_a_token_and_a_click`, an existing test. Its cause is a detached limit notice racing the test's read of a shared stub log; 16E makes it deterministic (details in 16E).
-- Every block below was then applied in order (diffs with `git apply`, whole files written out) to a fresh clone at `337c7b7`. The result was identical to that tree, plus the spec commits.
+- The combined suite failed once in a few runs on `tests/test_gate.py::test_waiting_notification_is_critical_with_a_token_and_a_click`, an existing test. Its cause is a detached limit notice racing the test's read of a shared stub log; 16E makes it deterministic (details in 16E). With 16E in, 5 more full runs passed.
+- Every block below was then applied in order (diffs with `git apply`, whole files written out) to a fresh clone at `f021bc5`. The result was identical to that tree.
 - `qmlformat` accepts both QML files. Nothing live was run.
 
 ## Resolved in this addendum (where the spec leaves a choice)
@@ -52,7 +52,7 @@
 3. **How strictly each part is matched:**
    - The gate must be Omarchy's line field for field (`auth [success=1 default=ignore] pam_exec.so quiet /usr/bin/omarchy-hw-laptop-closed`).
    - `pam_fprintd` must be `auth sufficient`, with any arguments.
-   - `pam_u2f` keeps today's test (`auth`/`-auth`, any control).
+   - `pam_u2f` must be `auth sufficient` in a shape (review m3: a `required` or `requisite` pam_u2f is a factor the waiter's skip must never jump over, and turning its PIN on could lock polkit out). Counting `pam_u2f` lines still takes any control.
    - Our line is ours with any N from 1 to 9 (`waiter_skip`). `remove()` takes out every such line, so a line-only uninstall works whatever N it carries. A line that names auth-turn-pam with any other control is still foreign.
 4. **Lines outside the shape:** the waiter rule does not count them. This follows the ledger's ruling on the "exactly one pam_u2f" residual. The installer and `may_hide` do count them: the file's gate, `pam_fprintd` and `pam_u2f` lines must be exactly the shape's (`pam_edit.shape_problems`), so nothing asks the user outside what our N skips. `cue` is required only when the shape contains `pam_u2f`.
 5. **`talker_first` looks above our line** (or above where the line would go, when it is not installed). It counts `pam_fprintd`, `pam_u2f`, the clamshell gate (a jump above our line could skip it) and includes. The shape's own lines below our line never count.
@@ -84,47 +84,69 @@
     - 16C changes no line that 16B's hunks use as context.
 
 17. **`pam_u2f` options (controller requirement):** the `pam_u2f` line is recognised with any other options in any order (C3's `pinverification=1`, `debug`, a full module path); only `cue` is required. Tests cover every shape with `pam_u2f` and three such lines, and the order helper moves the line verbatim.
-18. **The apply helper (16D, 16E):**
-    - It is `auth-prompts-apply` from the start (16D takes `--order` only; 16E adds `--pin`), so 16D needs no later rename. The polkit action keeps the spec's id, `org.ntw.auth-prompts.apply-order`, for both.
+18. **The root helpers (16D, 16E; spec v2.6):**
+    - `auth-prompts-apply` is named for v2.5 from the start (16D takes `--order` only; 16E adds `--pin required`), so 16D needs no later rename. Its action is `org.ntw.auth-prompts.apply` (`allow_active` yes).
+    - Turning the PIN off is a separate program, `auth-prompts-pin-off` (16E), with no arguments and its own action, `org.ntw.auth-prompts.pin-off` (`auth_admin` everywhere). Its launcher fixes the mode: pkexec matches `exec.path` against the realpath of the program it runs, so which action authorised a run is which program runs. No argument or environment is trusted, and `auth-prompts-apply --pin off` exits 2.
+    - Each run holds an exclusive `flock` on the root-only `/var/lib/omarchy-auth-prompts/apply.lock` around read, check, write and re-check. The installer's root step takes the same lock. Every write goes through a temp file of its own (`mkstemp`), a failed restore is reported instead of raised, and only the newest 10 backups are kept. The file is read and written as UTF-8 whatever the locale.
     - `--order` refuses unless the file is one of the two orders: FIDO2-only, fingerprint-only, unknown shapes, our line misplaced or with a wrong N, and a second `pam_u2f` all exit 1 with nothing changed.
     - The file must be a regular file of uid 0, not writable by group or others. Tests pass their own uid through `apply(owner=)`, while `main()` always uses 0 and `/`.
     - Comments and blank lines inside the block stay right after the moved lines.
     - It takes no `--root` option: tests call `apply()` in-process, and the launcher's tests run it as a non-root user, which exits 1 before reading anything.
-19. **The policy file (16D):**
-    - It is written as a constant from `system_apply` (no file in the release), only while the helper has something to do (`pam_edit.needs_apply_action`: both methods in 16D; also a single `pam_u2f` for the PIN in 16E). It is removed otherwise, and on uninstall.
-    - `--check` reports it as `ok` with the current order (and PIN, 16E), `FAIL` when it is missing or different, and `warn` when it is there with nothing for the helper to do. It also warns on a mismatch with each setting.
-    - The helper itself is always installed with the waiter files, since it is harmless without its action.
-20. **The plugin (16D):**
-    - It checks 3 s after loading, when the setting changes, and when a request ends.
-    - It tries once per setting value: a failure is a critical notification, and the same value is not tried again until the setting changes or the shell restarts.
-    - It uses plain `pkexec`, as the spec says, not `pkexec-queued`. With `allow_active` yes no agent is involved, so it never queues behind or shows a card.
+19. **The policy files (16D, 16E):**
+    - One file per action (`/usr/share/polkit-1/actions/<id>.policy`), written from constants in `system_apply`, only while its helper has something to do (`system_apply.wanted_actions`). `apply` needs an order to choose or a PIN to turn on. `pin-off` needs a single `sufficient` `pam_u2f` in a known shape. They are removed otherwise, and on uninstall.
+    - `--check` reports each as `ok` with the current order and PIN, `FAIL` when it is missing or different ("until then the polkit plugin ignores the [polkit] settings"), and `warn` when it is there with nothing to do. It also warns on a mismatch with each setting. For the PIN wanted off, it gives the admin command.
+    - The helpers themselves are always installed with the waiter files, since they are harmless without their actions.
+20. **The plugin (16D, 16E; spec v2.6):**
+    - The settings come from `Color.userShellValues` (the user's own `~/.config/omarchy/shell.toml`), never `Color.shellValues`, which merges in the theme's (review M1).
+    - It checks 3 s after loading, when a setting changes, and when a request ends. Each check is one probe, `auth-turn pam-settings` (JSON, as the user). That is followed by one step from the pure `PolkitModel.nextAuthStep`, then a new probe, until nothing is left. Each setting is decided on its own: the order first, then the PIN, and neither waits for or blocks the other (review M2).
+    - The probe says whether the helper would succeed: its own refusals (`order_problems`, `pin_problems`) on the world-readable file, and its action installed as this release writes it with the helper present. The plugin starts `pkexec` only then, so no unexpected admin card can appear (review M3).
+    - It acts once per value (`attempted`): a failure is a critical notification, and the same value is not tried again until the setting changes or the shell restarts.
+    - It runs `/usr/bin/pkexec` (with `allow_active` yes no agent is involved) and posts notices with `Quickshell.execDetached(["/usr/bin/omarchy-notification-send", …])`, never through the user's `PATH`. A helper that cannot be started is reported (`onRunningChanged` without `started`). The failure notice names the real command (review m8).
     - It needs the installed launcher (`InstallPaths.authTurn`), so a card loaded from the repo does nothing.
 21. **Proposal location:** `docs/proposals/omarchy-pam-profiles.md` in this project (Task 16D Step 4), as the spec names it.
 
-22. **The PIN (16E):**
-    - `required` is exactly the `pinverification=1` option. A different `pinverification=` value makes `pin_of` None, so the helper refuses ("change it by hand").
-    - Turning the PIN off is never refused.
-    - Turning it on is refused only when the plugged-in key's latest reading of this plug says `noclientPin`. With no reading, or with two keys, the plugin applies it: pam_u2f then fails on a key without a PIN and PAM falls back to the password.
-    - The refusal notification says how to set a PIN.
+22. **The PIN (16E; spec v2.6):**
+    - `required` is exactly the `pinverification=1` option on a `sufficient` `pam_u2f`. A different `pinverification=` value makes `pin_of` None, so the helpers refuse ("change it by hand").
+    - **Turning it on** goes through `auth-prompts-apply --pin required`. It is refused, with a notice and no `pkexec`, when the plugged-in key's latest reading of this plug says `noclientPin`. The refusal is said once per plug and reading. It is not recorded as an attempt, and the plugin re-checks every 60 s while it is pending (and at every request end), so a PIN set later is applied (review m4). With no reading, or with two keys, the plugin applies it: pam_u2f then fails on a key without a PIN and PAM falls back to the password.
+    - **Turning it off** weakens authentication, so the plugin never does it. A notice gives the admin command, `pkexec /usr/local/lib/omarchy-auth-prompts/bin/auth-prompts-pin-off`. That helper also refuses while a credential in the line's authfile was registered with `+pin` (`pamu2fcfg -N`), because pam_u2f then asks for the PIN whatever the line says. It reads the authfile as root (it is 0600 here); the plugin cannot see it, so the helper's refusal is the check (review m7).
+    - **Drift:** a PIN that this shell turned on and that is off again (changed by hand, or by any process the user runs) gets a critical notice and is not turned back on silently. The user restarts the shell to apply the setting again (review B1).
 23. **Tries at the turn (16E):**
     - The companion reads them only while its claimed helper's waiter is still holding `pam_u2f` back, and before it writes `turn`, so `fido2-token -I` never meets `pam_u2f` on the key. A turn reached before any helper was claimed has no tries line.
     - It reads only when the file has the PIN on (`pin_of(...) == "required"` when the companion starts), and only with one key (`single_device_reading`).
     - The reading also goes into the plug record, so the companion's reading counts as "the latest reading" for the refusal.
     - A failed read never fails the request: the tries are unknown and the failure is logged.
 24. **Wrong PIN on polkit (16E):**
-    - The card sends `pin-failed` when, after a PIN answer, PAM fails or asks for something that is not a PIN (`pam_u2f` gave up and `pam_unix` asks for the password).
+    - The card sends `pin-failed` when, after a PIN answer, PAM fails or asks for something that is not a PIN (`pam_u2f` gave up and `pam_unix` asks for the password). It also sends it when PAM shows the fingerprint reader's message: key first with a reader, pam_fprintd runs next. That message comes at once, so the notice is not lost when the finger then succeeds (review m5). pam_u2f's own touch request after a right PIN is not counted.
     - The companion re-reads the tries only in its turn and only with a turn reading as the baseline. A notice follows only for a drop on the same plug.
     - A correct PIN with no touch looks the same to the card, but gives no drop and no notice.
     - The new tries are said again, so the card's line follows.
-25. **One helper at a time (16E):** the plugin never runs the order and the PIN helpers at once. Each checks that the other's processes are idle, and each one's end starts the other's check, so both settings are applied in turn without a loop.
+25. **One helper at a time (16D, 16E):** the plugin runs one probe or one helper at a time (`authProbe`/`authStepProc`). After each step it probes again, so both settings are applied in turn without a loop.
+26. **Tests never see the real key's sysfs (16B, review m6):** `keys.devices()` returns nothing while the test flag is set and sysfs is the real `/sys/class/hidraw`, as `watch_paths()` already did for `/dev`. This also covers two older tests that read it.
+
+## Review answers (red-team review of this addendum, `.superpowers/c2-plan-review/addendum.md`; controller rulings binding)
+
+| Finding | Ruling / answer | Where |
+|---|---|---|
+| **B1** passwordless `--pin off` | Split by security direction (spec v2.6): `org.ntw.auth-prompts.apply` (`allow_active` yes) applies the order and turns the PIN **on** only. `--pin off` exits 2 there. `org.ntw.auth-prompts.pin-off` (`auth_admin` everywhere) is a separate program, `auth-prompts-pin-off`, whose launcher fixes the mode: an exec path per action, no argv or environment trusted. The plugin never runs it, and a notice gives the admin command. Drift (a PIN this shell turned on that is off again) gets a critical notice and is never re-applied silently. | 16D `ACTIONS`, `policy_text`; 16E `auth_apply.parse(mode)`, `bin/auth-prompts-pin-off`, `nextPinStep` |
+| **M1** settings from the theme | `Color.userShellValues` only; a wiring test asserts no `Color.shellValues["polkit.auth-order"/"security-key-pin"]` | 16D, 16E QML; `test_the_settings_come_from_the_users_own_file_never_a_theme` |
+| **M2** the PIN blocked behind the order | One probe, then the pure `nextAuthStep` (order, then PIN, each on its own), then a new probe after every step, notices included. Model tests cover the FIDO2-only path (the PIN with no order), an order already right, and an order the helper would refuse. | 16D runner; 16E `nextPinStep`; model tests "review ruling 3", "review M2" |
+| **M3** unexpected admin card | `auth-turn pam-settings` (as the user) reports `orderReady`/`pinOnReady`/`pinOffReady`: the helper's own refusals on the world-readable file, plus its action installed as this release writes it and its program present. The plugin starts `pkexec` only on "ready". `--check` says the settings are ignored until `install --system`. | 16D `auth_turn_cli.pam_settings`, `system_apply.action_ready`; 16E fields |
+| **m1** concurrent runs | `system_apply.locked` (root-only lock) around read, check, write and re-check, in the helpers and the installer's root step; `mkstemp` temp files; the restore inside its own `try` | 16D; `test_parallel_runs…`, `test_the_lock_is_held…`, `test_install_and_uninstall_hold_the_apply_lock`, `test_a_failed_restore_says_so…` |
+| **m2** unbounded backups | The newest 10 are kept (`BACKUPS_KEPT`) | 16D `prune_backups`; `test_backups_keep_the_newest_ten` |
+| **m3** `pam_u2f` with any control | A shape needs `auth sufficient pam_u2f`; `required`, `requisite` and bracketed controls are unknown shapes | 16A `is_u2f_shape_line`; unknown-shape and waiter tests |
+| **m4** a sticky refusal | Not recorded as an attempt; said once per plug and reading; the plugin re-checks every 60 s while it is pending and at every request end | 16E `nextPinStep`, `pinRefusalPending`, QML timer |
+| **m5** key first with a reader | `pin-failed` also on the fingerprint reader's message after a PIN answer | 16E `pinAnswerFailed`; model test "review m5" |
+| **m6** real sysfs in tests | `keys.devices()` lists nothing under the test flag with the real sysfs | 16B; `test_the_test_flag_never_sees_the_real_sysfs` |
+| **m7** `+pin` in the authfile | `auth-prompts-pin-off` reads the line's `authfile=` as root and refuses on `+pin`; documented that the user cannot see it (0600) | 16E `pin_off_problems`; `test_pin_off_refuses_while_a_credential_needs_the_pin_by_itself` |
+| **m8** plugin hygiene | `/usr/bin/pkexec`; notices through `Quickshell.execDetached` with `/usr/bin/omarchy-notification-send`; a failed start reported; the notice names `--order …`; UTF-8 explicitly | 16D model and wiring tests; `test_the_file_is_read_and_written_as_utf8…` |
 
 ## Effects on the main plan's later tasks
 
 - **Tasks 17 and 18 (live):** nothing changes on this machine. It is FIDO2-only, so our line is still `[success=1 default=ignore]` above `pam_u2f`, byte for byte as before. The `--check` ok line now reads `ok   /etc/pam.d/polkit-1: shape fido2: our line is directly above pam_u2f and skips 1 line to pam_unix`.
 - **Task 18 (live), with 16C:** a request that waits must show no card at all. Without 16C, the card shows for a moment and then hides. Expect a card about 0.3 s after a request that does not wait, and a card that has appeared never to vanish before its request ends.
-- **Task 18 (live), with 16D:** this machine has no reader, so no policy file is written and `pam-order` prints `n/a`. The helper and its action can only be exercised live where both methods are set up.
-- **Task 18 (live), with 16E:** this machine is FIDO2-only, so `install --system` now writes the polkit action, for the PIN. A live check of `security-key-pin = "required"` needs the user and a key with a PIN set; the wrong-PIN notice on polkit costs a PIN try.
-- **Task 19 (docs):** in the README and CLAUDE.md wording, replace "directly above `pam_u2f`" and "exit 0 only skips `pam_u2f`" with "directly above the lines that ask the user (pam_u2f, or the clamshell gate and pam_fprintd with or without pam_u2f); exit 0 skips exactly those". Before `omarchy-remove-security-*` or `omarchy-setup-security-*`, run `install.py uninstall --system`, then `install --system` again. Mention bio keys ("Scan your finger on the key", fingerprint tries). Replace "a card may show for a moment until its helper is claimed" with "a card waits up to 0.3 s before it appears, so a request that waits shows none". Document `[polkit] auth-order` and `security-key-pin`, `auth-turn pam-order`/`pam-pin`, the helper and its action, and link the proposal.
+- **Task 18 (live), with 16D:** this machine has no reader, so `pam-settings` says `"order": null`. The order part can only be exercised live where both methods are set up.
+- **Task 18 (live), with 16E:** this machine is FIDO2-only, so `install --system` now writes both actions, `apply` (PIN on) and `pin-off`. A live check of `security-key-pin = "required"` needs the user and a key with a PIN set; the wrong-PIN notice on polkit costs a PIN try. Turning it off again shows an admin card (`auth_admin`).
+- **Task 19 (docs):** in the README and CLAUDE.md wording, replace "directly above `pam_u2f`" and "exit 0 only skips `pam_u2f`" with "directly above the lines that ask the user (pam_u2f, or the clamshell gate and pam_fprintd with or without pam_u2f); exit 0 skips exactly those". Before `omarchy-remove-security-*` or `omarchy-setup-security-*`, run `install.py uninstall --system`, then `install --system` again. Mention bio keys ("Scan your finger on the key", fingerprint tries). Replace "a card may show for a moment until its helper is claimed" with "a card waits up to 0.3 s before it appears, so a request that waits shows none". Document `[polkit] auth-order` and `security-key-pin` (read from the user's own `shell.toml` only), `auth-turn pam-settings`, the two helpers and their actions (the PIN off needs an administrator), and link the proposal.
 
 ---
 
@@ -133,7 +155,7 @@
 `waiter_before_u2f` becomes `waiter_shape`. It is still the one rule for the waiter, the installer and `may_hide`, and it now accepts the four known shapes, each followed directly by `pam_unix`, with our N equal to the shape's length. `pam_edit` inserts `waiter_line(N)` above the first line of the planned shape and refuses every other shape. It also counts the lines that ask the user outside the shape, treats any talker, the gate or an include above our line as `talker_first`, and names the shape in `--check`. The tests use Omarchy's real files, simulate the PAM jump to show that a cancel lands exactly on `pam_unix`, and run the waiter on known and unknown shapes.
 
 **Files:**
-- Modify: `lib/pam_waiter.py` (`waiter_line`, `waiter_skip`, `GATE`/`GATE_LINE`, `is_gate_line`, `is_fprintd_line`, `is_unix_line`, `SHAPES`, `shape_at`, `waiter_shape`; `decide()` uses it)
+- Modify: `lib/pam_waiter.py` (`waiter_line`, `waiter_skip`, `GATE`/`GATE_LINE`, `is_u2f_shape_line` (`auth sufficient` only, review m3), `is_gate_line`, `is_fprintd_line`, `is_unix_line`, `SHAPES`, `shape_at`, `waiter_shape`; `decide()` uses it)
 - Replace: `lib/pam_edit.py` (whole file below)
 - Modify: `lib/system_checks.py` (`may_hide`), `install.py` (`system_check`, docstring), `lib/system_apply.py` (docstring)
 - Test (modify): `tests/conftest.py` (Omarchy samples, `U2F_WITH_OPTIONS`, `pam_lands_on`), `tests/test_pam_edit.py`, `tests/test_pam_waiter.py`, `tests/test_install_system.py`
@@ -234,7 +256,7 @@ index 43682ee..c43a2ed 100644
 
 ```diff
 diff --git a/tests/test_pam_edit.py b/tests/test_pam_edit.py
-index 694f025..d886f27 100644
+index 694f025..2fd191b 100644
 --- a/tests/test_pam_edit.py
 +++ b/tests/test_pam_edit.py
 @@ -1,4 +1,4 @@
@@ -243,7 +265,7 @@ index 694f025..d886f27 100644
  
  from __future__ import annotations
  
-@@ -9,32 +9,127 @@ import pam_edit
+@@ -9,32 +9,130 @@ import pam_edit
  import pam_waiter
  import pytest
  import system_checks
@@ -362,6 +384,9 @@ index 694f025..d886f27 100644
 +    "pam_fprintd required, not sufficient": FINGERPRINT_ONLY.replace("sufficient pam_fprintd", "required pam_fprintd"),
 +    "an edited gate": FINGERPRINT_ONLY.replace("quiet /usr/bin/omarchy", "/usr/bin/omarchy"),
 +    "no pam_unix after pam_u2f": "auth      sufficient pam_u2f.so cue\nauth      required pam_deny.so\n",
++    "pam_u2f required (a factor the skip must not jump)": FIDO2_ONLY.replace("sufficient pam_u2f", "required pam_u2f"),
++    "pam_u2f requisite, with the reader": FINGERPRINT_AND_FIDO2.replace("sufficient pam_u2f", "requisite pam_u2f"),
++    "pam_u2f [success=done default=die]": FIDO2_AFTER_FINGERPRINT.replace("sufficient pam_u2f", "[success=done default=die] pam_u2f"),
 +    "two pam_u2f lines in a row": f"auth      sufficient pam_u2f.so cue\n{FIDO2_ONLY}",
 +}
 +
@@ -389,7 +414,7 @@ index 694f025..d886f27 100644
  
  
  def test_removal_keeps_later_omarchy_edits() -> None:
-@@ -44,10 +139,15 @@ def test_removal_keeps_later_omarchy_edits() -> None:
+@@ -44,10 +142,15 @@ def test_removal_keeps_later_omarchy_edits() -> None:
  
  
  @pytest.mark.parametrize(("text", "problem"), [
@@ -407,7 +432,7 @@ index 694f025..d886f27 100644
      ("auth sufficient pam_u2f.so cue\n", "no pam_unix auth line"),
      (TOWER.replace("auth      sufficient", f"{WAITER_LINE.replace('quiet_log ', '')}\nauth      sufficient"),
       "a line naming auth-turn-pam that is not exactly ours"),
-@@ -59,7 +159,7 @@ def test_install_preconditions(text: str, problem: str) -> None:
+@@ -59,7 +162,7 @@ def test_install_preconditions(text: str, problem: str) -> None:
  
  def test_post_conditions() -> None:
      assert pam_edit.after_install_problems("") == ["the file is empty", "pam_unix is missing",
@@ -416,7 +441,7 @@ index 694f025..d886f27 100644
      assert pam_edit.after_remove_problems(pam_edit.insert(TOWER)) == ["a line of ours is still there"]
  
  
-@@ -131,8 +231,13 @@ def test_may_hide(fake: FakeSystem, tmp_path: Path, monkeypatch: pytest.MonkeyPa
+@@ -131,8 +234,13 @@ def test_may_hide(fake: FakeSystem, tmp_path: Path, monkeypatch: pytest.MonkeyPa
      installed = pam_edit.insert(TOWER)
      assert system_checks.may_hide(installed, local, pid) == (True, "")
      assert system_checks.may_hide(TOWER, local, pid) == (False, "the PAM waiter is not installed")
@@ -432,7 +457,7 @@ index 694f025..d886f27 100644
      pacman(tmp_path, "0.3.2-1")
      assert system_checks.may_hide(installed, local, pid) == (False, "Quickshell 0.3.2-1 is not the patched build")
  
-@@ -159,11 +264,41 @@ def test_may_hide_reads_the_test_files(tmp_path: Path, monkeypatch: pytest.Monke
+@@ -159,11 +267,41 @@ def test_may_hide_reads_the_test_files(tmp_path: Path, monkeypatch: pytest.Monke
      assert system_checks.may_hide() == (True, "")
  
  
@@ -477,7 +502,7 @@ index 694f025..d886f27 100644
  
  
  def test_helper_checks(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-@@ -187,18 +322,23 @@ def test_a_line_pam_cannot_parse_between_ours_and_pam_u2f_breaks_adjacency(betwe
+@@ -187,18 +325,23 @@ def test_a_line_pam_cannot_parse_between_ours_and_pam_u2f_breaks_adjacency(betwe
      either; it must not be skipped as if it were not there."""
      text = TOWER.replace("auth      sufficient", f"{WAITER_LINE}\n{between}\nauth      sufficient")
      state = pam_edit.analyse(text)
@@ -505,7 +530,7 @@ index 694f025..d886f27 100644
      pam_edit.insert(TOWER).replace("auth      sufficient pam_u2f", "# c\n\nauth      sufficient pam_u2f"),
      pam_edit.insert(TOWER).replace("auth      sufficient pam_u2f", "@include x\nauth      sufficient pam_u2f"),
      pam_edit.insert(TOWER).replace("auth      sufficient pam_u2f", "auth include\nauth      sufficient pam_u2f"),
-@@ -208,10 +348,10 @@ SHAPES = [
+@@ -208,10 +351,10 @@ SHAPES = [
  ]
  
  
@@ -519,7 +544,7 @@ index 694f025..d886f27 100644
  
  
  def test_two_copies_of_our_line_are_not_adjacent_and_never_hide(fake: FakeSystem, tmp_path: Path,
-@@ -220,9 +360,9 @@ def test_two_copies_of_our_line_are_not_adjacent_and_never_hide(fake: FakeSystem
+@@ -220,9 +363,9 @@ def test_two_copies_of_our_line_are_not_adjacent_and_never_hide(fake: FakeSystem
      local = pacman(tmp_path, "0.3.1-1.1")
      pid = agent(fake, started_ticks=1_100 * os.sysconf("SC_CLK_TCK"))
      twice = f"{WAITER_LINE}\n" + pam_edit.insert(TOWER)
@@ -535,7 +560,7 @@ index 694f025..d886f27 100644
 
 ```diff
 diff --git a/tests/test_pam_waiter.py b/tests/test_pam_waiter.py
-index ad9a11a..fe34c4e 100644
+index ad9a11a..77fd1f6 100644
 --- a/tests/test_pam_waiter.py
 +++ b/tests/test_pam_waiter.py
 @@ -20,7 +20,17 @@ from typing import TYPE_CHECKING
@@ -557,7 +582,7 @@ index ad9a11a..fe34c4e 100644
  
  if TYPE_CHECKING:
      from collections.abc import Generator, Iterator
-@@ -85,24 +95,59 @@ def test_parse_helper_unit(text: str, unit: w.HelperUnit | None) -> None:
+@@ -85,24 +95,61 @@ def test_parse_helper_unit(text: str, unit: w.HelperUnit | None) -> None:
      assert w.parse_helper_unit(text) == unit
  
  
@@ -601,6 +626,8 @@ index ad9a11a..fe34c4e 100644
 +    (f"{w.waiter_line(2)}\n{FIDO2_AFTER_FINGERPRINT}", None),                            # would land on pam_fprintd
 +    (f"{w.waiter_line(2)}\n{FINGERPRINT_BEFORE_GATE}", None),                            # no gate
 +    (PAM_OK.replace("auth      required pam_unix.so", "auth      required pam_deny.so"), None),   # no pam_unix after
++    (PAM_OK.replace("sufficient pam_u2f", "required pam_u2f"), None),                  # a required factor
++    (f"{w.waiter_line(3)}\n{FINGERPRINT_AND_FIDO2.replace('sufficient pam_u2f', 'requisite pam_u2f')}", None),
  ])
 -def test_waiter_before_u2f(pam: str, ok: bool) -> None:
 -    assert w.waiter_before_u2f(pam) is ok
@@ -633,7 +660,7 @@ index ad9a11a..fe34c4e 100644
  
  
  @pytest.mark.parametrize("between", ["@include common-auth", "auth include"])
-@@ -384,7 +429,7 @@ def test_no_test_executes_the_waiter_entry_point_directly() -> None:
+@@ -384,7 +431,7 @@ def test_no_test_executes_the_waiter_entry_point_directly() -> None:
  
  def test_a_waiter_run_that_would_log_fails_the_test(fake: FakeSystem, tmp_path: Path) -> None:
      """The harness's syslog trap: a run with logging on that reaches _log exits 99, never 0 or 1."""
@@ -760,7 +787,7 @@ Expected: 3 collection errors. `tests/test_pam_edit.py` and `tests/test_install_
 
 ```diff
 diff --git a/lib/pam_waiter.py b/lib/pam_waiter.py
-index cdf9993..80363b5 100644
+index cdf9993..037d285 100644
 --- a/lib/pam_waiter.py
 +++ b/lib/pam_waiter.py
 @@ -1,22 +1,28 @@
@@ -837,7 +864,7 @@ index cdf9993..80363b5 100644
      safety_max: float = 2.0       # a root-only lock-free opener delays the release this long at most
      first_alarm: int = 90         # before the entry's deadline is known
      max_alarm: int = 600
-@@ -134,13 +145,61 @@ def pam_fields(line: str) -> tuple[str, str, str, list[str]] | None:
+@@ -134,13 +145,68 @@ def pam_fields(line: str) -> tuple[str, str, str, list[str]] | None:
      return tokens[0], control, rest[0], rest[1:]
  
  
@@ -874,13 +901,20 @@ index cdf9993..80363b5 100644
 +    return _module(line) == "pam_u2f.so"
 +
 +
++def is_u2f_shape_line(line: str) -> bool:
++    """pam_u2f as a shape line: `auth sufficient` only (Omarchy's control). A `required` or
++    `requisite` pam_u2f is a factor the waiter's skip must never jump over: no known shape."""
+     f = pam_fields(line)
+-    return f is not None and f[0] in ("auth", "-auth") and f[2].rsplit("/", 1)[-1] == "pam_u2f.so"
++    return f is not None and f[:2] == ("auth", "sufficient") and is_u2f_line(line)
++
++
 +def is_gate_line(line: str) -> bool:
 +    return pam_fields(line) == pam_fields(GATE_LINE)
 +
 +
 +def is_fprintd_line(line: str) -> bool:
-     f = pam_fields(line)
--    return f is not None and f[0] in ("auth", "-auth") and f[2].rsplit("/", 1)[-1] == "pam_u2f.so"
++    f = pam_fields(line)
 +    return f is not None and f[:2] == ("auth", "sufficient") and _module(line) == "pam_fprintd.so"
 +
 +
@@ -893,15 +927,15 @@ index cdf9993..80363b5 100644
 +# "fido2+fingerprint" is what Omarchy's scripts write when FIDO2 is set up after the reader (its
 +# `sed 1i` puts pam_u2f on top); the gate's own jump then still skips only pam_fprintd.
 +SHAPES: dict[Shape, tuple[Callable[[str], bool], ...]] = {
-+    "fingerprint+fido2": (is_gate_line, is_fprintd_line, is_u2f_line),
-+    "fido2+fingerprint": (is_u2f_line, is_gate_line, is_fprintd_line),
++    "fingerprint+fido2": (is_gate_line, is_fprintd_line, is_u2f_shape_line),
++    "fido2+fingerprint": (is_u2f_shape_line, is_gate_line, is_fprintd_line),
 +    "fingerprint": (is_gate_line, is_fprintd_line),
-+    "fido2": (is_u2f_line,),
++    "fido2": (is_u2f_shape_line,),
 +}
  
  
  def stack_lines(text: str) -> list[str]:
-@@ -149,16 +208,28 @@ def stack_lines(text: str) -> list[str]:
+@@ -149,16 +215,28 @@ def stack_lines(text: str) -> list[str]:
      return [line for line in text.splitlines() if line.split("#", 1)[0].strip()]
  
  
@@ -937,7 +971,7 @@ index cdf9993..80363b5 100644
  
  
  def _read_text(path: str, limit: int = 65536) -> str | None:
-@@ -349,12 +420,12 @@ def _log(cfg: Config, message: str) -> None:
+@@ -349,12 +427,12 @@ def _log(cfg: Config, message: str) -> None:
  
  
  def decide(cfg: Config) -> bool:
@@ -953,7 +987,7 @@ index cdf9993..80363b5 100644
          return False
      prefix = "auth-turn-trial" if cfg.service == "auth-turn-trial" else "polkit-agent-helper"
      unit = parse_helper_unit(_read_text(f"{cfg.proc}/self/cgroup") or "", prefix)
-@@ -379,7 +450,7 @@ def decide(cfg: Config) -> bool:
+@@ -379,7 +457,7 @@ def decide(cfg: Config) -> bool:
              if verdict == "none" and seen and turns_fd is not None:
                  verdict, entry = judge(read_entries(turns_fd, unit.uid), me, cfg.proc)
                  if verdict == "none":
@@ -962,7 +996,7 @@ index cdf9993..80363b5 100644
                      return False
              if entry is not None:
                  seen = True
-@@ -389,20 +460,20 @@ def decide(cfg: Config) -> bool:
+@@ -389,20 +467,20 @@ def decide(cfg: Config) -> bool:
              if verdict == "skip" and turns_fd is not None:
                  again, _ = judge(read_entries(turns_fd, unit.uid), me, cfg.proc)
                  if again == "skip":
@@ -987,7 +1021,7 @@ index cdf9993..80363b5 100644
          return False
      finally:
          if turns_fd is not None:
-@@ -412,7 +483,7 @@ def decide(cfg: Config) -> bool:
+@@ -412,7 +490,7 @@ def decide(cfg: Config) -> bool:
  def main(cfg: Config | None = None) -> NoReturn:
      try:
          if decide(cfg or Config.real()):
@@ -1051,7 +1085,7 @@ _COUNTS: dict[Shape, tuple[int, int, int]] = {
     "fido2": (0, 0, 1),
 }
 KNOWN = ("pam_u2f alone, or the clamshell gate and pam_fprintd with or without pam_u2f right after or right "
-         "before them, followed directly by pam_unix")
+         "before them, followed directly by pam_unix; pam_u2f and pam_fprintd `auth sufficient`")
 
 
 @dataclass(frozen=True)
@@ -1310,7 +1344,7 @@ make gate
 make test
 ```
 
-Expected: `make gate` clean; `make test` passes with **+69 pytest** and the model counts unchanged: `687 passed`, `176 model tests pass`, `76 askpass model tests pass`, `all passed` when it runs first on `f021bc5`.
+Expected: `make gate` clean; `make test` passes with **+74 pytest** and the model counts unchanged: `692 passed`, `176 model tests pass`, `76 askpass model tests pass`, `all passed` when it runs first on `f021bc5`.
 
 - [ ] **Step 5: Commit**
 
@@ -1330,7 +1364,7 @@ Claude-Session: https://claude.ai/code/session_01FXZUZBQoWgpbf6kY7bDzZm"
 The gate's one key reading (inside the turn, `fido2-token -I`) also parses `bioEnroll` and `uv retries`. The gate writes them into the ssh entry (`bio`, `uv_retries`) and into the plug record in `pin-retries.json`, which uses the same plug identity rules. The askpass passes them to the SSH card. On the touch view of a bio key with one key plugged in, the card says "Scan your finger on the key" and counts fingerprint tries. The polkit companion never opens the key: `keys.plugged_bio()` reads the plug record of the one plugged-in key for this plug-in, and the companion adds `bio` to every message. The polkit card then words its hint the same way; with no reading it keeps the generic "Touch your security key".
 
 **Files:**
-- Modify: `lib/keys.py` (`Reading.bio`, `Reading.uv_retries`, `parse_bio`, `parse_uv_retries`, `_records`, `plugged_bio`, `check_replug` record)
+- Modify: `lib/keys.py` (`Reading.bio`, `Reading.uv_retries`, `parse_bio`, `parse_uv_retries`, `_records`, `plugged_bio`, `check_replug` record; `devices()` lists nothing under the test flag with the real sysfs, review m6)
 - Modify: `lib/turns.py` (`Entry.bio`, `Entry.uv_retries`, validation, `update(bio=, uv_retries=)`), `lib/gate.py`
 - Modify: `lib/askpass.py` (`Context.bio`, `Context.uvRetries`, payload), `ssh-askpass/plugin/AskpassModel.js` (`keyHint(waiting, keyCount, bio)`, `fingerNote`, `cardMessages` `finger`), `ssh-askpass/plugin/shell.qml`
 - Modify: `lib/polkit_session.py` (`Session(bio=)`, `bio` in every message), `polkit-dialog/PolkitModel.js` (`securityKeyHint(setting, deviceCount, bio)`, `companionMessage().bio`, `previewState().bio`), `polkit-dialog/PolkitAgent.qml` (`companionBio`)
@@ -1363,7 +1397,7 @@ Modify the test files and both JS model tests. Each block is a unified diff; `gi
 
 ```diff
 diff --git a/tests/test_keys_args.py b/tests/test_keys_args.py
-index c7ecac2..4166dd6 100644
+index c7ecac2..9602b3e 100644
 --- a/tests/test_keys_args.py
 +++ b/tests/test_keys_args.py
 @@ -2,6 +2,7 @@
@@ -1458,6 +1492,23 @@ index c7ecac2..4166dd6 100644
      (fake.proc / "sys/kernel/random").mkdir(parents=True)
      (fake.proc / "sys/kernel/random/boot_id").write_text("abc\n")
      reading = keys.single_device_reading()
+@@ -141,3 +198,16 @@ def test_watch_paths_never_the_real_dev_in_tests(fake: FakeSystem, monkeypatch:
+     assert keys.watch_paths() == [str(node)]                  # the fake tree
+     monkeypatch.setattr(fido_locks, "DEV_DIR", "/dev")
+     assert keys.watch_paths() == []
++
++
++def test_the_test_flag_never_sees_the_real_sysfs(monkeypatch: pytest.MonkeyPatch) -> None:
++    """Review m6: with the test flag set and the real /sys/class/hidraw, no device is listed (the
++    companion's `bio`, the askpass's key count and the plug record never read the real key's sysfs)."""
++    monkeypatch.setattr(fido_locks, "SYSFS_HIDRAW", keys.REAL_SYSFS_HIDRAW)
++
++    def never() -> object:
++        raise AssertionError("sysfs read")
++
++    monkeypatch.setattr(fido_locks, "fido_nodes", never)
++    assert keys.devices() == []
++    assert keys.plugged_bio() is False
 ```
 
 ```diff
@@ -1782,8 +1833,8 @@ OMARCHY_AUTH_PROMPTS_TEST=1 uv run pytest -q tests/test_keys_args.py tests/test_
 (cd polkit-dialog && node test-model.js); (cd ssh-askpass/plugin && node test-model.js)
 ```
 
-Expected: `54 failed, 147 passed` (with 16C already in: `55 failed, 150 passed`, because its extra Harness test fails the same way):
-- `AttributeError: module 'keys' has no attribute 'parse_bio'` (and `Reading.__init__() got an unexpected keyword argument 'bio'`) in `test_keys_args.py`
+Expected: `55 failed, 147 passed` on `f021bc5` (with 16C already in, its extra Harness test fails the same way):
+- `AttributeError: module 'keys' has no attribute 'parse_bio'` (and `REAL_SYSFS_HIDRAW`) (and `Reading.__init__() got an unexpected keyword argument 'bio'`) in `test_keys_args.py`
 - `TypeError: TurnList.update() got an unexpected keyword argument 'bio'` and wrong-type entries still read in `test_turns_v2.py`
 - `ValueError: not enough values to unpack` (the stub reading's `bio=` fails inside the gate, which then leaves no entry) and `assert None is False` (no `bio` in the entry) in `test_gate.py`
 - `KeyError: 'bio'` and the context dicts in `test_askpass.py`
@@ -1857,7 +1908,7 @@ index be0c208..9a83bb5 100644
                  events.event("ssh-pin-blocked", "Unplug and replug the security key", f"SSH {label}",
                               who, detail="Three wrong PINs in a row: the key refuses PINs until it is "
 diff --git a/lib/keys.py b/lib/keys.py
-index 7632a51..d139abf 100644
+index 7632a51..fd0945f 100644
 --- a/lib/keys.py
 +++ b/lib/keys.py
 @@ -5,6 +5,11 @@ Three wrong PINs in a row block a key's PIN until it is unplugged, but ssh tries
@@ -1881,16 +1932,26 @@ index 7632a51..d139abf 100644
  _AAGUID = re.compile(r"^aaguid: ([0-9a-f]{32})$", re.M)
  
  
-@@ -31,6 +38,8 @@ class Reading:
+@@ -31,9 +38,18 @@ class Reading:
      retries: int
      usb: str   # sysfs path of the USB device: the same key in the same port
      plug: str  # boot id + busnum:devnum: changes on every replug and every reboot
 +    bio: bool = False                # `bioEnroll` among the options: fingers enrolled on the key
 +    uv_retries: int | None = None    # fingerprint tries left ("uv retries: N"); None: undefined
++
++
++REAL_SYSFS_HIDRAW = "/sys/class/hidraw"
  
  
  def devices() -> list[str]:
-@@ -63,6 +72,18 @@ def parse_pin_retries(info: str) -> int | None:
++    """The FIDO nodes (from sysfs). None while the test flag is set and sysfs is the real one, so a
++    test never sees, reads the identity of, or counts the real key."""
++    if settings.test_flag() and fido_locks.SYSFS_HIDRAW == REAL_SYSFS_HIDRAW:
++        return []
+     nodes, _ = fido_locks.fido_nodes()
+     return sorted(nodes.values())
+ 
+@@ -63,6 +79,18 @@ def parse_pin_retries(info: str) -> int | None:
      return int(m.group(1)) if m else None
  
  
@@ -1909,7 +1970,7 @@ index 7632a51..d139abf 100644
  def parse_aaguid(info: str) -> str | None:
      m = _AAGUID.search(info)
      return m.group(1) if m else None
-@@ -94,37 +115,59 @@ def plug_identity(device: str) -> tuple[str, str] | None:
+@@ -94,37 +122,59 @@ def plug_identity(device: str) -> tuple[str, str] | None:
  
  
  def single_device_reading() -> Reading | None:
@@ -1981,7 +2042,7 @@ index 7632a51..d139abf 100644
      rec = records.get(reading.usb)
      baseline = reading.retries
      if isinstance(rec, dict):
-@@ -132,7 +175,10 @@ def check_replug(reading: Reading) -> bool:
+@@ -132,7 +182,10 @@ def check_replug(reading: Reading) -> bool:
          old = fields.get("baseline")
          if fields.get("plug") == reading.plug and type(old) is int and old > reading.retries:
              baseline = old
@@ -2381,7 +2442,7 @@ make gate
 make test
 ```
 
-Expected: both `qmlformat` runs silent with exit 0; `make gate` clean; `make test` passes with **+14 pytest, +10 polkit model tests, +10 askpass model tests**: `701 passed`, `186 model tests pass`, `86 askpass model tests pass`, `all passed` after 16A (`632`/`186`/`86` on `f021bc5` alone).
+Expected: both `qmlformat` runs silent with exit 0; `make gate` clean; `make test` passes with **+15 pytest, +10 polkit model tests, +10 askpass model tests**: `707 passed`, `186 model tests pass`, `86 askpass model tests pass`, `all passed` after 16A (`633`/`186`/`86` on `f021bc5` alone).
 
 - [ ] **Step 5: Commit**
 
@@ -2805,7 +2866,7 @@ make gate
 make test
 ```
 
-Expected: `qmlformat` silent with exit 0; `make gate` clean; `make test` passes with **+4 pytest and +18 polkit model tests**: `705 passed`, `204 model tests pass`, `86 askpass model tests pass`, `all passed` after 16A and 16B (`622`/`194`/`76` on `f021bc5` alone).
+Expected: `qmlformat` silent with exit 0; `make gate` clean; `make test` passes with **+4 pytest and +18 polkit model tests**: `711 passed`, `204 model tests pass`, `86 askpass model tests pass`, `all passed` after 16A and 16B (`622`/`194`/`76` on `f021bc5` alone).
 
 - [ ] **Step 5: Commit**
 
@@ -2820,38 +2881,56 @@ Claude-Session: https://claude.ai/code/session_01FXZUZBQoWgpbf6kY7bDzZm"
 
 ---
 
-### Task 16D: the key / fingerprint order: the root apply helper (`--order`), its polkit action, `auth-turn pam-order`, the plugin setting
+### Task 16D: the key / fingerprint order: the root apply helper (`--order`), its polkit action, `auth-turn pam-settings`, the plugin setting
 
-Spec v2.4. With both a security key and a fingerprint reader, `[polkit] auth-order = "key-first" | "finger-first"` in `~/.config/omarchy/shell.toml` picks which one polkit tries first.
+Spec v2.4, v2.6. With both a security key and a fingerprint reader, `[polkit] auth-order = "key-first" | "finger-first"` in the user's own `~/.config/omarchy/shell.toml` picks which one polkit tries first.
 
-- **The helper.** A root-owned helper, `/usr/local/lib/omarchy-auth-prompts/bin/auth-prompts-apply --order key-first|finger-first`, reorders only the known lines (`pam_u2f` against the clamshell gate + `pam_fprintd` pair). It rewrites our line's N, moves each line verbatim (options included), and keeps the installer's safety: shape checks, backup, temp + fsync + rename + directory fsync, post-conditions with restore. Its argv is strict, it runs only as root, and it never takes a path from the caller or the environment. It is named for spec v2.5 from the start (`auth-prompts-apply`); 16E adds `--pin`, and 16D is complete without it.
-- **The polkit action.** `org.ntw.auth-prompts.apply-order` (`exec.path` = the helper, `allow_active` yes, others `auth_admin`) is written by `install --system` while the helper has something to do (`pam_edit.needs_apply_action`: here, both a key and a reader; 16E adds a FIDO2-only file), removed by `uninstall --system` (the order stays), and reported by `--check`. `--check` also reports a mismatch with the setting.
-- **The plugin.** `auth-turn pam-order` prints the file's order or `n/a`. The polkit plugin compares it with the setting and runs `pkexec <helper> <order>` once per setting value: never while a polkit request is active, and with a result notification, never a retry loop.
+- **The helper.** `/usr/local/lib/omarchy-auth-prompts/bin/auth-prompts-apply --order key-first|finger-first`, root-owned, reorders only the known lines (`pam_u2f` against the clamshell gate + `pam_fprintd` pair). It moves each line verbatim (options included) and rewrites our line's N. It keeps the installer's safety: shape checks, backup, temp + fsync + rename + directory fsync, post-conditions with restore.
+  - Its argv is strict, it runs only as root, and it never takes a path from the caller or the environment.
+  - It is named for v2.5 from the start; 16E adds `--pin required` and the separate `auth-prompts-pin-off`.
+- **Hardening for passwordless runs** (review m1, m2, m8): every change to `polkit-1` holds an exclusive `flock` on the root-only `/var/lib/omarchy-auth-prompts/apply.lock`, in the helper and in the installer's root step. Temp files come from `mkstemp`, a failed restore is reported, the newest 10 backups are kept, and reads and writes are UTF-8.
+- **The polkit action.** `org.ntw.auth-prompts.apply` (`exec.path` = the helper, `allow_active` yes, others `auth_admin`), one policy file per action:
+  - written by `install --system` while the helper has something to do (`system_apply.wanted_actions`);
+  - removed by `uninstall --system` (the order stays);
+  - reported by `--check`, which also reports a mismatch with the setting.
+- **The probe.** `auth-turn pam-settings` prints JSON, read as the user: the file's order, and `orderReady`. `orderReady` means the helper's own rules accept the file and its action is installed as this release writes it, with the helper present (review M3).
+- **The plugin.**
+  - It reads `Color.userShellValues["polkit.auth-order"]`, never the theme-merged values (review M1).
+  - It probes, takes one step from the pure `PolkitModel.nextAuthStep`, and probes again until nothing is left, each setting on its own (review M2). It starts `/usr/bin/pkexec <helper> --order <order>` only when the probe says ready.
+  - It acts once per value, never while a polkit request is active. Results are notifications posted without a shell or `PATH` lookup, and a helper that cannot be started is reported.
 - **The proposal.** The upstream idea, Omarchy rendering its PAM files from a profile, is written up in `docs/proposals/omarchy-pam-profiles.md`.
 
 **Depends on 16A** (the `fido2+fingerprint` shape, `pam_edit.analyse().planned`, the conftest samples). It is independent of 16B and 16C.
 
 **Files:**
 - Create: `lib/auth_apply.py`, `bin/auth-prompts-apply` (launcher, mode 0755), `tests/test_auth_apply.py`, `tests/test_polkit_auth_order_wiring.py`, `docs/proposals/omarchy-pam-profiles.md`
-- Modify: `lib/pam_edit.py` (`Order`, `ORDERS`, `order_of`, `needs_apply_action`, `order_problems`, `reorder`, `after_order_problems`), `lib/system_apply.py` (`FILES` + the helper, `APPLY_ACTION`, `APPLY_HELPER`, `POLICY_PATH`, `POLICY`, `write_policy`, uninstall), `lib/system_checks.py` (`auth_order_setting`), `install.py` (`RELEASE_FILES`, `_check_apply` in `--check`), `lib/auth_turn_cli.py` (`pam-order`), `pyproject.toml` (ruff `extend-include`), `polkit-dialog/PolkitModel.js` (the order functions, at the end of the file), `polkit-dialog/PolkitAgent.qml` (`checkAuthOrder`, the probe, apply and notice processes)
+- Modify:
+  - `lib/pam_edit.py` (`Order`, `ORDERS`, `order_of`, `needs_apply_action`, `order_problems`, `reorder`, `after_order_problems`)
+  - `lib/system_apply.py` (`FILES` + the helper; `APPLY_ACTION`, `APPLY_HELPER`, `ACTIONS`, `policy_path`, `policy_text`, `wanted_actions`, `write_policies`, `remove_policies`, `action_ready`; `LOCK`, `locked`, `write_synced` with `mkstemp`, `BACKUPS_KEPT`, `prune_backups`, the restore in its own `try`, UTF-8; `main` holds the lock)
+  - `lib/system_checks.py` (`auth_order_setting`)
+  - `install.py` (`RELEASE_FILES`, `_check_apply` in `--check`)
+  - `lib/auth_turn_cli.py` (`pam-settings`, `pam_settings()`)
+  - `pyproject.toml` (ruff `extend-include`)
+  - `polkit-dialog/PolkitModel.js` (`APPLY_HELPER`, `PKEXEC`, `NOTIFY`, `authOrderSetting`, `authProbe`, `nextAuthStep`, `authStepNotice`, at the end of the file)
+  - `polkit-dialog/PolkitAgent.qml` (`checkAuthSettings`, `runAuthStep`, `postAuthNotice`, the probe and step processes)
 - Test (modify): `tests/test_install_system.py`, `tests/test_cli.py`, `polkit-dialog/test-model.js`
 
 **Interfaces:**
 - Consumes:
   - `pam_edit.analyse().planned`, `install_problems`, `after_install_problems`, `after_remove_problems`, `SHAPES` (16A)
-  - `system_apply.edit_pam`, `read_regular`, `pam_file_problem`, `write_synced`, `unlink_synced`, `PAM`, `TARGET`
-  - `system_checks.pam_text`
-  - the plugin's `InstallPaths.authTurn` and `Color.shellValues`
+  - `system_apply.edit_pam`, `read_regular`, `pam_file_problem`, `fsync_dir`, `unlink_synced`, `PAM`, `TARGET`
+  - `system_checks.pam_text`, `settings.file("system-root")`
+  - the plugin's `InstallPaths.authTurn`, `Color.userShellValues`, `Quickshell.execDetached`
 - Produces:
   - `pam_edit.Order = Literal["key-first", "finger-first"]`, `ORDERS = {"key-first": "fido2+fingerprint", "finger-first": "fingerprint+fido2"}`
-  - `pam_edit.order_of(text) -> Order | None`, `order_problems(text) -> list[str]`, `reorder(text, order) -> str`, `after_order_problems(before, after, order) -> list[str]`
-  - `pam_edit.needs_apply_action(text) -> bool` (16D: an order to choose)
-  - `auth_apply.apply(order, root=Path("/"), owner=0, out=print) -> int` (0 done or already so, 1 refused, nothing changed)
-  - `auth_apply.main(argv) -> int` (2 for any argv but `["--order", "key-first"]` or `["--order", "finger-first"]`, before anything is read; 1 when not root)
-  - `system_apply.APPLY_ACTION` (`org.ntw.auth-prompts.apply-order`), `APPLY_HELPER`, `POLICY_PATH`, `POLICY` (the XML), `write_policy(root, polkit_text)`
+  - `pam_edit.order_of(text) -> Order | None`, `needs_apply_action(text) -> bool`, `order_problems(text) -> list[str]`, `reorder(text, order) -> str`, `after_order_problems(before, after, order) -> list[str]`
+  - `auth_apply.apply(order, root=Path("/"), owner=0, out=print) -> int` (0 done or already so, 1 refused and nothing changed; holds `system_apply.locked`)
+  - `auth_apply.main(argv) -> int` (2 for any argv but `["--order", "key-first"|"finger-first"]`, before anything is read; 1 when not root)
+  - `system_apply.APPLY_ACTION = "org.ntw.auth-prompts.apply"`, `APPLY_HELPER`, `ACTIONS: dict[id, (helper, allow_active, description)]`, `policy_path(id)`, `policy_text(id)`, `wanted_actions(text) -> set[str]`, `write_policies(root, text)`, `remove_policies(root)`, `action_ready(root, id) -> bool`
+  - `system_apply.locked(root)` (context manager), `LOCK`, `BACKUPS_KEPT = 10`, `prune_backups(dir, keep)`
   - `system_checks.auth_order_setting() -> "key-first" | "finger-first" | ""`
-  - CLI `auth-turn pam-order` prints `key-first`, `finger-first` or `n/a`, exit 0
-  - JS: `PolkitModel.APPLY_HELPER`, `authOrderSetting(value)`, `pamOrder(text)`, `authOrderApply({setting, current, active, attempted}) -> bool`, `authOrderCommand(order)` (`["pkexec", APPLY_HELPER, "--order", order]`), `authOrderNotice(order, exitCode) -> {urgency, summary, body}`
+  - CLI `auth-turn pam-settings` prints `{"order": "key-first"|"finger-first"|null, "orderReady": bool}` (16E adds the PIN fields)
+  - JS: `PolkitModel.authOrderSetting(value)`, `authProbe(text) -> {order, orderReady}`, `nextAuthStep({settings, probe, active, attempted}) -> {kind: ""|"run"|"notify", key, value, command|notice}`, `authStepNotice(step, exitCode) -> {urgency, summary, body}`
 
 - [ ] **Step 1: Write the failing tests**
 
@@ -2888,6 +2967,8 @@ from conftest import (
 from pam_waiter import waiter_line
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from pam_edit import Order
 
 HELPER = Path(__file__).resolve().parent.parent / "bin/auth-prompts-apply"
@@ -3081,10 +3162,11 @@ def test_the_launcher_runs_main_with_strict_argv() -> None:
 
 # ---- the polkit action ---------------------------------------------------------------------
 
-def test_the_policy_allows_exactly_the_helper_in_the_active_session() -> None:
-    root = ET.fromstring(system_apply.POLICY.encode())          # well-formed, the DOCTYPE as polkit expects
+def test_the_apply_action_allows_exactly_its_helper_in_the_active_session() -> None:
+    action_id = "org.ntw.auth-prompts.apply"
+    root = ET.fromstring(system_apply.policy_text(action_id).encode())   # well-formed, with polkit's DOCTYPE
     [action] = root.findall("action")
-    assert action.get("id") == "org.ntw.auth-prompts.apply-order"
+    assert action.get("id") == action_id == system_apply.APPLY_ACTION
     defaults = action.find("defaults")
     assert defaults is not None
     assert {d.tag: d.text for d in defaults} == {"allow_any": "auth_admin", "allow_inactive": "auth_admin",
@@ -3092,65 +3174,190 @@ def test_the_policy_allows_exactly_the_helper_in_the_active_session() -> None:
     [exec_path] = [a.text for a in action.findall("annotate") if a.get("key") == "org.freedesktop.policykit.exec.path"]
     assert exec_path == system_apply.APPLY_HELPER == "/usr/local/lib/omarchy-auth-prompts/bin/auth-prompts-apply"
     assert system_apply.FILES["bin/auth-prompts-apply"] == ("bin/auth-prompts-apply", 0o755)
-    assert system_apply.POLICY_PATH == "usr/share/polkit-1/actions/org.ntw.auth-prompts.apply-order.policy"
+    assert system_apply.policy_path(action_id) == "usr/share/polkit-1/actions/org.ntw.auth-prompts.apply.policy"
+
+
+def test_action_ready_needs_the_exact_policy_and_the_helper(tmp_path: Path) -> None:
+    action = system_apply.APPLY_ACTION
+    assert not system_apply.action_ready(tmp_path, action)
+    policy = tmp_path / system_apply.policy_path(action)
+    policy.parent.mkdir(parents=True)
+    policy.write_text(system_apply.policy_text(action))
+    assert not system_apply.action_ready(tmp_path, action)              # no helper
+    helper = tmp_path / system_apply.APPLY_HELPER.lstrip("/")
+    helper.parent.mkdir(parents=True)
+    helper.write_text("")
+    assert system_apply.action_ready(tmp_path, action)
+    policy.write_text(system_apply.policy_text(action).replace("yes", "no"))
+    assert not system_apply.action_ready(tmp_path, action)              # not the policy this release writes
+
+
+# ---- review m1/m2/m8: concurrent runs, backups, encoding ----------------------------------------
+
+def test_parallel_runs_never_share_a_temp_file_or_restore_a_stale_backup(tmp_path: Path) -> None:
+    """Review m1: the helpers can run in parallel without a password. The lock serialises them and
+    every run's temp file is its own, so each run succeeds and the file is always a valid result."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    root = pam_root(tmp_path, installed(FINGER_FIRST))
+    orders: list[Order] = ["key-first", "finger-first"] * 10
+    with ThreadPoolExecutor(4) as pool:                 # flock is per open file: threads contend as processes do
+        codes = list(pool.map(_run_apply, [str(root)] * len(orders), orders))
+    assert codes == [0] * 20
+    assert (root / system_apply.PAM).read_text() in (installed(KEY_FIRST), installed(FINGER_FIRST))
+    assert sorted(p.name for p in (root / system_apply.PAM).parent.iterdir()) == ["polkit-1"]   # no temp left
+
+
+def _run_apply(root: str, order: Order) -> int:
+    return auth_apply.apply(order, Path(root), owner=os.getuid(), out=lambda _: None)
+
+
+def test_the_lock_is_held_around_read_check_and_write(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import fcntl
+
+    root = pam_root(tmp_path, installed(FINGER_FIRST))
+    seen: list[bool] = []
+    real_edit = system_apply.edit_pam
+
+    def edit(root_: Path, change: Callable[[str], str], problems: Callable[[str], list[str]],
+             out: Callable[[str], None]) -> bool:
+        fd = os.open(root / system_apply.LOCK, os.O_RDWR)
+        try:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                seen.append(False)
+            except BlockingIOError:
+                seen.append(True)                                      # held by the run itself
+        finally:
+            os.close(fd)
+        return real_edit(root_, change, problems, out)
+
+    monkeypatch.setattr(system_apply, "edit_pam", edit)
+    assert auth_apply.apply("key-first", root, owner=os.getuid(), out=lambda _: None) == 0
+    assert seen == [True]
+    assert oct((root / system_apply.LOCK).stat().st_mode & 0o777) == "0o600"
+
+
+def test_backups_keep_the_newest_ten(tmp_path: Path) -> None:
+    root = pam_root(tmp_path, installed(FINGER_FIRST))
+    for i in range(14):
+        order: Order = "key-first" if i % 2 == 0 else "finger-first"
+        assert auth_apply.apply(order, root, owner=os.getuid(), out=lambda _: None) == 0
+    kept = backups(root)
+    assert len(kept) == system_apply.BACKUPS_KEPT == 10
+    assert kept[-1].read_text() == installed(KEY_FIRST)               # the newest: the file before the last run
+
+
+def test_a_failed_restore_says_so_and_never_raises(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    root = pam_root(tmp_path, installed(FINGER_FIRST))
+    real_write = system_apply.write_synced
+    calls: list[Path] = []
+
+    def write(path: Path, text: str, like: os.stat_result | None = None, mode: int = 0o644) -> None:
+        calls.append(path)
+        if path.name == "polkit-1" and len([c for c in calls if c.name == "polkit-1"]) == 2:
+            raise OSError("disk full")                                 # the restore
+        real_write(path, text, like, mode)
+
+    checks: list[str] = []
+
+    def after(before: str, new: str, order: Order) -> list[str]:
+        del before, new, order
+        checks.append("check")
+        return [] if len(checks) == 1 else ["forced"]                   # the dry check passes, the re-check fails
+
+    monkeypatch.setattr(system_apply, "write_synced", write)
+    monkeypatch.setattr(pam_edit, "after_order_problems", after)
+    said: list[str] = []
+    assert auth_apply.apply("key-first", root, owner=os.getuid(), out=said.append) == 1
+    assert any("putting the backup back failed (disk full): restore" in line for line in said)
+
+
+def test_the_file_is_read_and_written_as_utf8_whatever_the_locale(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Review m8: pkexec keeps LANG/LC_*; a comment with a non-ASCII character must survive."""
+    text = installed(FINGER_FIRST) + "# Schlüssel zuerst\n"
+    root = pam_root(tmp_path, text)
+    monkeypatch.setenv("LC_ALL", "C")
+    monkeypatch.setenv("PYTHONIOENCODING", "ascii")
+    assert auth_apply.apply("key-first", root, owner=os.getuid(), out=lambda _: None) == 0
+    assert (root / system_apply.PAM).read_bytes().decode("utf-8").endswith("# Schlüssel zuerst\n")
 ```
 
 Create `tests/test_polkit_auth_order_wiring.py`:
 
 ```python
-"""The polkit card's wiring for [polkit] auth-order (spec v2.4): QML runs only in the live shell, so
-these read PolkitAgent.qml and pin what the handlers call."""
+"""The polkit card's wiring for the [polkit] settings (spec v2.4, v2.6): QML runs only in the live
+shell, so these read PolkitAgent.qml and pin what the handlers call."""
 
 from __future__ import annotations
+
+import re
 
 from test_polkit_card_wiring import QML, body
 
 
-def test_the_auth_order_runs_the_helper_once_and_never_during_a_request() -> None:
-    """Spec v2.4: no retry loop, never while a polkit request is active, a notification for the result."""
-    check = body("checkAuthOrder")
-    assert 'authOrderSetting === "" || InstallPaths.authTurn === "" || polkitAgent.isActive' in check
-    assert "authOrderAttempted === authOrderSetting" in check
-    assert "command: [InstallPaths.authTurn, \"pam-order\"]" in QML
-    probe = QML[QML.index("id: authOrderProbe"):QML.index("id: authOrderApplyProc")]
-    assert "active: polkitAgent.isActive" in probe
-    assert probe.index("root.authOrderAttempted = order") < probe.index("authOrderApplyProc.running = true")
-    assert "PolkitModel.authOrderCommand(order)" in probe
-    applied = QML[QML.index("id: authOrderApplyProc"):QML.index("id: authOrderNoticeProc")]
-    assert "PolkitModel.authOrderNotice(root.authOrderPending, exitCode)" in applied
-    assert "authOrderProbe.running = true" not in applied            # the result never re-runs it
-    assert "root.checkAuthOrder()" in body("onIsActiveChanged")
-    assert "onAuthOrderSettingChanged: checkAuthOrder()" in QML
+def test_the_settings_come_from_the_users_own_file_never_a_theme() -> None:
+    """Review M1: Color.shellValues merges the theme's shell.toml; only userShellValues is the user's."""
+    assert 'Color.userShellValues["polkit.auth-order"]' in QML
+    assert not re.search(r'Color\.shellValues\["polkit\.(auth-order|security-key-pin)"\]', QML)
+
+
+def test_one_probe_then_one_step_then_a_new_probe() -> None:
+    """Spec v2.6: each setting on its own, never while a request is active, no retry loop."""
+    check = body("checkAuthSettings")
+    assert 'InstallPaths.authTurn === "" || polkitAgent.isActive' in check
+    assert "authProbe.running || authStepProc.running" in check            # one helper at a time
+    assert "command: [InstallPaths.authTurn, \"pam-settings\"]" in QML
+    probe = QML[QML.index("id: authProbe"):QML.index("id: authStepProc")]
+    assert "var state = {settings: root.authSettings(), probe: PolkitModel.authProbe(authProbeOut.text)," in probe
+    assert "active: polkitAgent.isActive, attempted: root.authAttempted" in probe
+    assert "root.runAuthStep(PolkitModel.nextAuthStep(state))" in probe
+    run = body("runAuthStep")
+    assert run.index("done[step.key] = step.value") < run.index("authStepProc.running = true")
+    assert "Qt.callLater(checkAuthSettings)" in run                         # a notice-only step goes on too
+    step = QML[QML.index("id: authStepProc"):QML.index("PolkitAgent {")]
+    assert "PolkitModel.authStepNotice(root.authStep, exitCode)" in step
+    assert step.count("Qt.callLater(root.checkAuthSettings)") == 2         # after an exit, and a failed start
+    assert "if (!running && !root.authStepStarted)" in step
+    assert "root.checkAuthSettings()" in body("onIsActiveChanged")
+    assert "onAuthOrderSettingChanged: checkAuthSettings()" in QML
+
+
+def test_programs_by_absolute_path_and_notices_without_a_shell() -> None:
+    """Review m8: pkexec and the notifier are not looked up on the user's PATH."""
+    assert "Quickshell.execDetached([PolkitModel.NOTIFY," in body("postAuthNotice")
+    assert '"pkexec"' not in QML.split("Spec v2.4/v2.6", 1)[1]
 ```
 
 Modify `tests/test_install_system.py`, `tests/test_cli.py` and `polkit-dialog/test-model.js`. Each block is a unified diff against 16A's tree; `git apply` takes it as is, with or without 16B and 16C:
 
 ```diff
 diff --git a/tests/test_install_system.py b/tests/test_install_system.py
-index e156f9d..5fb43b7 100644
+index e156f9d..3bc9c65 100644
 --- a/tests/test_install_system.py
 +++ b/tests/test_install_system.py
-@@ -648,3 +648,56 @@ def test_cli_uninstall_and_rollback_print_the_commands_and_take_force(user_side:
+@@ -648,3 +648,78 @@ def test_cli_uninstall_and_rollback_print_the_commands_and_take_force(user_side:
      assert install.main(["rollback", "--no-restart", "--force"]) == 0
      assert install.main(["uninstall", "--no-restart", "--force"]) == 0
      assert install.load_manifest(install.Layout(user_side.home)) is None
 +
 +
-+# ---- spec v2.4: the order helper's polkit action ------------------------------------------
++# ---- spec v2.4/v2.6: the apply helper's polkit action ------------------------------------
 +
-+def policy(s: Sys) -> Path:
-+    return s.root / system_apply.POLICY_PATH
++def policy(s: Sys, action: str = system_apply.APPLY_ACTION) -> Path:
++    return s.root / system_apply.policy_path(action)
 +
 +
-+def test_install_writes_the_order_action_only_with_a_key_and_a_reader(user_side: Sys) -> None:
++def test_install_writes_the_apply_action_only_with_something_to_apply(user_side: Sys) -> None:
 +    import auth_apply
 +
 +    user_side.pam.write_text(FINGERPRINT_AND_FIDO2)
 +    out = Out()
 +    install.system_install(home=user_side.home, out=out)
-+    assert policy(user_side).read_text() == system_apply.POLICY
++    assert policy(user_side).read_text() == system_apply.policy_text(system_apply.APPLY_ACTION)
 +    assert oct(policy(user_side).stat().st_mode & 0o777) == "0o644"
 +    assert (user_side.target / "bin/auth-prompts-apply").is_file()
++    assert system_apply.action_ready(user_side.root, system_apply.APPLY_ACTION)
 +    assert f"ok   {policy(user_side)} (order now: finger-first)" in out.lines
 +    # the helper, as installed, puts the key first (run in-process: tests are not root)
 +    assert auth_apply.apply("key-first", user_side.root, owner=os.getuid(), out=lambda _: None) == 0
@@ -3163,14 +3370,14 @@ index e156f9d..5fb43b7 100644
 +    assert user_side.pam.read_text() == FIDO2_AFTER_FINGERPRINT   # uninstall leaves the chosen order
 +
 +
-+def test_no_order_action_with_fido2_alone(user_side: Sys) -> None:
++def test_no_apply_action_with_one_method(user_side: Sys) -> None:
 +    install.system_install(home=user_side.home, out=Out())
 +    assert not policy(user_side).exists()
 +    policy(user_side).parent.mkdir(parents=True)
-+    policy(user_side).write_text(system_apply.POLICY)
++    policy(user_side).write_text(system_apply.policy_text(system_apply.APPLY_ACTION))
 +    out = Out()
 +    install.system_check(home=user_side.home, out=out)
-+    assert f"warn {policy(user_side)}: present, but the apply helper has nothing to change in polkit-1" in out.lines
++    assert f"warn {policy(user_side)}: present, but its helper has nothing to change in polkit-1" in out.lines
 +
 +
 +def test_check_reports_a_missing_action_and_an_order_mismatch(user_side: Sys) -> None:
@@ -3186,79 +3393,130 @@ index e156f9d..5fb43b7 100644
 +    policy(user_side).unlink()
 +    out = Out()
 +    assert install.system_check(home=user_side.home, out=out) == 1
-+    assert f"FAIL {policy(user_side)}: missing (install.py install --system writes it)" in out.lines
++    assert (f"FAIL {policy(user_side)}: missing (install.py install --system writes it; until then the polkit "
++            "plugin ignores the [polkit] settings)") in out.lines
++
++
++def test_install_and_uninstall_hold_the_apply_lock(user_side: Sys, monkeypatch: pytest.MonkeyPatch) -> None:
++    """Review m1: the root step takes the same lock as the helpers."""
++    held: list[str] = []
++    real = system_apply.locked
++
++    @contextlib.contextmanager
++    def spy(root: Path) -> Generator[None]:
++        with real(root):
++            held.append("in")
++            yield
++            held.append("out")
++
++    monkeypatch.setattr(system_apply, "locked", spy)
++    release = install.active_release(install.Layout(user_side.home))
++    assert release is not None
++    assert system_apply.main(["install", "--release", str(release), "--root", str(user_side.root)]) == 0
++    assert system_apply.main(["uninstall", "--root", str(user_side.root)]) == 0
++    assert held == ["in", "out", "in", "out"]
 ```
 
 ```diff
 diff --git a/polkit-dialog/test-model.js b/polkit-dialog/test-model.js
-index 5e6be31..88474a6 100644
+index 5e6be31..675d5e9 100644
 --- a/polkit-dialog/test-model.js
 +++ b/polkit-dialog/test-model.js
-@@ -260,4 +260,26 @@ check(m.nextLine(m.queueEntries("garbage")), "", "no queue line")
+@@ -260,4 +260,31 @@ check(m.nextLine(m.queueEntries("garbage")), "", "no queue line")
  check(m.previewState({mode: "password", queue: [{state: "waiting", label: "root@h", requester: "x"}]}).queue, "Next: root@h (x)", "preview queue line")
  checkDeep(m.cardMessages({queue: "Next: root@h (x)"}), [{text: "Next: root@h (x)", level: "muted"}], "queue line under the card")
  
-+// spec v2.4: [polkit] auth-order
++// spec v2.4/v2.6: [polkit] auth-order
 +check(m.authOrderSetting(" Key-First "), "key-first", "setting, trimmed, any case")
 +check(m.authOrderSetting("finger-first"), "finger-first", "finger first")
 +check(m.authOrderSetting("fingerprint-first"), "", "anything else: leave the file alone")
 +check(m.authOrderSetting(undefined), "", "unset")
-+check(m.pamOrder("key-first\n"), "key-first", "pam-order output")
-+check(m.pamOrder("n/a\n"), "", "no key and reader pair")
-+check(m.pamOrder("Traceback"), "", "a failure")
-+const ord = (o) => m.authOrderApply(Object.assign({setting: "key-first", current: "finger-first\n", active: false, attempted: ""}, o))
-+check(ord({}), true, "a mismatch, nothing active, not tried: apply")
-+check(ord({current: "key-first"}), false, "already in that order")
-+check(ord({current: "n/a"}), false, "no pair: nothing to order")
-+check(ord({setting: ""}), false, "unset: nothing")
-+check(ord({active: true}), false, "never while a polkit request is active")
-+check(ord({attempted: "key-first"}), false, "once per setting: no retry loop")
-+check(ord({attempted: "finger-first"}), true, "a changed setting is tried again")
-+check(JSON.stringify(m.authOrderCommand("finger-first")), JSON.stringify(["pkexec", "/usr/local/lib/omarchy-auth-prompts/bin/auth-prompts-apply", "--order", "finger-first"]), "the helper, --order and one word")
-+check(JSON.stringify(m.authOrderCommand("rm -rf")), JSON.stringify(["pkexec", m.APPLY_HELPER, "--order", ""]), "never anything but the two words")
-+check(m.authOrderNotice("key-first", 0).summary, "Security key first for polkit", "success")
-+check(m.authOrderNotice("finger-first", 0).urgency, "normal", "success is normal")
-+check(m.authOrderNotice("finger-first", 126).urgency, "critical", "a failure is critical")
-+check(m.authOrderNotice("finger-first", 126).body.indexOf("exited 126") !== -1, true, "a failure says the exit")
++const pr = (t) => { const p = m.authProbe(t); return p.order + "/" + p.orderReady }
++check(pr('{"order": "key-first", "orderReady": true}'), "key-first/true", "probe")
++check(pr('{"order": null, "orderReady": false}'), "/false", "no pair")
++check(pr("Traceback"), "/false", "a failure: nothing to do")
++const ready = m.authProbe('{"order": "finger-first", "orderReady": true}')
++const step = (o) => m.nextAuthStep(Object.assign({settings: {order: "key-first"}, probe: ready, active: false, attempted: {}}, o))
++check(step({}).kind, "run", "a mismatch the helper would apply: run it")
++check(JSON.stringify(step({}).command), JSON.stringify(["/usr/bin/pkexec", "/usr/local/lib/omarchy-auth-prompts/bin/auth-prompts-apply", "--order", "key-first"]), "absolute paths, one word")
++check(step({}).key + "=" + step({}).value, "order=key-first", "the attempt it records")
++check(step({probe: m.authProbe('{"order": "key-first", "orderReady": true}')}).kind, "", "already in that order")
++check(step({probe: m.authProbe('{"order": "finger-first", "orderReady": false}')}).kind, "", "the helper would refuse, or no action: never pkexec")
++check(step({settings: {order: ""}}).kind, "", "unset: nothing")
++check(step({active: true}).kind, "", "never while a polkit request is active")
++check(step({attempted: {order: "key-first"}}).kind, "", "once per value: no retry loop")
++check(step({attempted: {order: "finger-first"}}).kind, "run", "a changed setting is tried again")
++check(JSON.stringify(step({settings: {order: "rm -rf"}})), JSON.stringify({kind: ""}), "never anything but the two words")
++const run = step({})
++check(m.authStepNotice(run, 0).summary, "Security key first for polkit", "success")
++check(m.authStepNotice(run, 0).urgency, "normal", "success is normal")
++check(m.authStepNotice(run, 126).urgency, "critical", "a failure is critical")
++check(m.authStepNotice(run, 126).body.indexOf("/usr/local/lib/omarchy-auth-prompts/bin/auth-prompts-apply --order key-first exited 126") === 0, true, "a failure names the real command")
++check(m.authStepNotice(run, -1).body.indexOf("could not be started") !== -1, true, "a failed start")
  console.log(passed + " model tests pass")
 diff --git a/tests/test_cli.py b/tests/test_cli.py
-index 290c047..4ae4d95 100644
+index 290c047..6f18eee 100644
 --- a/tests/test_cli.py
 +++ b/tests/test_cli.py
-@@ -235,3 +235,20 @@ def test_no_type_checker_suppressions() -> None:
+@@ -235,3 +235,45 @@ def test_no_type_checker_suppressions() -> None:
               for n, line in enumerate(p.read_text(errors="replace").splitlines(), 1)
               if any(m in line for m in marks)]
      assert found == []
 +
 +
-+def test_pam_order_reads_the_polkit_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-+                                         capsys: pytest.CaptureFixture[str]) -> None:
-+    """Spec v2.4: what the polkit plugin compares [polkit] auth-order with."""
-+    from conftest import FIDO2_AFTER_FINGERPRINT, FIDO2_ONLY, FINGERPRINT_AND_FIDO2
++def test_pam_settings_says_what_the_apply_helper_would_do(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
++                                                          capsys: pytest.CaptureFixture[str]) -> None:
++    """Spec v2.4/v2.6 (review M3): the order, and whether the helper would apply one (its own rules,
++    its action installed). The plugin never starts pkexec otherwise."""
++    import pam_edit
++    import system_apply
++    from conftest import (
++        FIDO2_AFTER_FINGERPRINT,
++        FIDO2_ONLY,
++        FINGERPRINT_AND_FIDO2,
++        FINGERPRINT_ONLY,
++        omarchy_setup_fido2,
++    )
 +
-+    pam = tmp_path / "polkit-1"
++    pam, root = tmp_path / "polkit-1", tmp_path / "root"
 +    monkeypatch.setenv("OMARCHY_AUTH_PROMPTS_PAM_FILE", str(pam))
-+    for text, said in ((FIDO2_AFTER_FINGERPRINT, "key-first"), (FINGERPRINT_AND_FIDO2, "finger-first"),
-+                       (FIDO2_ONLY, "n/a")):
++    monkeypatch.setenv("OMARCHY_AUTH_PROMPTS_SYSTEM_ROOT", str(root))
++
++    def said(text: str) -> dict[str, object]:
 +        pam.write_text(text)
-+        assert auth_turn_cli.main(["pam-order"]) == 0
-+        assert capsys.readouterr().out == f"{said}\n"
++        assert auth_turn_cli.main(["pam-settings"]) == 0
++        data: dict[str, object] = json.loads(capsys.readouterr().out)
++        return data
++
++    installed = pam_edit.insert(FINGERPRINT_AND_FIDO2)
++    assert said(installed) == {"order": "finger-first", "orderReady": False}    # no action installed
++    policy = root / system_apply.policy_path(system_apply.APPLY_ACTION)
++    policy.parent.mkdir(parents=True)
++    policy.write_text(system_apply.policy_text(system_apply.APPLY_ACTION))
++    helper = root / system_apply.APPLY_HELPER.lstrip("/")
++    helper.parent.mkdir(parents=True)
++    helper.write_text("")
++    assert said(installed) == {"order": "finger-first", "orderReady": True}
++    assert said(pam_edit.insert(FIDO2_AFTER_FINGERPRINT)) == {"order": "key-first", "orderReady": True}
++    assert said(FIDO2_ONLY) == {"order": None, "orderReady": False}
++    # the review's case: FIDO2 set up over a fingerprint-only install: an order, but the helper would refuse
++    assert said(omarchy_setup_fido2(pam_edit.insert(FINGERPRINT_ONLY))) == {"order": "key-first", "orderReady": False}
 +    pam.unlink()
-+    assert auth_turn_cli.main(["pam-order"]) == 0
-+    assert capsys.readouterr().out == "n/a\n"
++    assert auth_turn_cli.main(["pam-settings"]) == 0
++    assert json.loads(capsys.readouterr().out) == {"order": None, "orderReady": False}
 ```
 
 - [ ] **Step 2: Run them to see them fail**
 
 ```bash
 OMARCHY_AUTH_PROMPTS_TEST=1 uv run pytest -q tests/test_auth_apply.py
-OMARCHY_AUTH_PROMPTS_TEST=1 uv run pytest -q tests/test_install_system.py tests/test_cli.py tests/test_polkit_auth_order_wiring.py
+OMARCHY_AUTH_PROMPTS_TEST=1 uv run pytest -q -n auto tests/test_install_system.py tests/test_cli.py tests/test_polkit_auth_order_wiring.py
 (cd polkit-dialog && node test-model.js)
 ```
 
 Expected:
 - the first run: 1 collection error, `ModuleNotFoundError: No module named 'auth_apply'`;
-- the second run: `5 failed, 65 passed`. The failures are the three new install tests, `test_pam_order_reads_the_polkit_file` and the wiring test;
+- the second run: `4 failed, 20 passed, 28 errors`. The errors are collection errors, `AttributeError: module 'system_apply' has no attribute 'APPLY_ACTION'`. The failures are `pam-settings` (an argparse error) and the wiring tests (no `checkAuthSettings`, no `userShellValues`);
 - the JS run: `TypeError: m.authOrderSetting is not a function`.
 
 - [ ] **Step 3: Implement**
@@ -3267,7 +3525,7 @@ Expected:
 
 ```diff
 diff --git a/install.py b/install.py
-index 6f344e4..a52c874 100755
+index 6f344e4..fe48a64 100755
 --- a/install.py
 +++ b/install.py
 @@ -91,6 +91,7 @@ RELEASE_FILES: list[str] = [
@@ -3286,31 +3544,34 @@ index 6f344e4..a52c874 100755
      if system_checks.quickshell_patched():
          out(f"ok   Quickshell {system_checks.quickshell_version()} (patched)")
          for problem in agent_problems():
-@@ -1113,6 +1115,31 @@ def system_check(*, home: Path | None = None, out: Callable[[str], None] = print
+@@ -1113,6 +1115,34 @@ def system_check(*, home: Path | None = None, out: Callable[[str], None] = print
      return 1 if bad else 0
  
  
 +def _check_apply(root: Path, text: str, out: Callable[[str], None]) -> int:
-+    """Spec v2.4: the apply helper's polkit action (present exactly while the helper has something to
-+    do in polkit-1) and the [polkit] settings against the file. The number of failures."""
-+    policy = root / system_apply.POLICY_PATH
-+    try:
-+        written = policy.read_text()
-+    except OSError:
-+        written = None
++    """Spec v2.4, v2.6: each root helper's polkit action (present exactly while its helper has
++    something to do in polkit-1) and the [polkit] settings against the file. The number of failures."""
 +    bad = 0
++    wanted = system_apply.wanted_actions(text)
 +    order = pam_edit.order_of(text)
-+    if not pam_edit.needs_apply_action(text):
-+        if written is not None:
-+            out(f"warn {policy}: present, but the apply helper has nothing to change in polkit-1")
-+    elif written == system_apply.POLICY:
-+        out(f"ok   {policy} (order now: {order or 'n/a'})")
-+    else:
-+        out(f"FAIL {policy}: {'missing' if written is None else 'differs'} (install.py install --system writes it)")
-+        bad += 1
-+    wanted = system_checks.auth_order_setting()
-+    if wanted and order is not None and wanted != order:
-+        out(f"warn [polkit] auth-order is {wanted} but /etc/pam.d/polkit-1 is {order} (the polkit plugin "
++    for action in system_apply.ACTIONS:
++        policy = root / system_apply.policy_path(action)
++        try:
++            written = policy.read_text(encoding="utf-8")
++        except (OSError, UnicodeDecodeError):
++            written = None
++        if action not in wanted:
++            if written is not None:
++                out(f"warn {policy}: present, but its helper has nothing to change in polkit-1")
++        elif written == system_apply.policy_text(action):
++            out(f"ok   {policy} (order now: {order or 'n/a'})")
++        else:
++            out(f"FAIL {policy}: {'missing' if written is None else 'differs'} (install.py install --system "
++                "writes it; until then the polkit plugin ignores the [polkit] settings)")
++            bad += 1
++    setting = system_checks.auth_order_setting()
++    if setting and order is not None and setting != order:
++        out(f"warn [polkit] auth-order is {setting} but /etc/pam.d/polkit-1 is {order} (the polkit plugin "
 +            "applies it when no request is active)")
 +    return bad
 +
@@ -3319,48 +3580,69 @@ index 6f344e4..a52c874 100755
      if argv == ["--version"]:
          print(settings.release_version())
 diff --git a/lib/auth_turn_cli.py b/lib/auth_turn_cli.py
-index 05901b2..32285e2 100644
+index 05901b2..2007101 100644
 --- a/lib/auth_turn_cli.py
 +++ b/lib/auth_turn_cli.py
-@@ -7,6 +7,7 @@
+@@ -7,6 +7,8 @@
    list [--json]              entries by place, and the programs outside the list using the key
    cancel --seq N --start S   a waiting notification's click: cancel N if it still waits
    polkit-session             the polkit card's companion for one request (stdin/stdout protocol)
-+  pam-order                  key-first | finger-first | n/a: /etc/pam.d/polkit-1's order (spec v2.4)
++  pam-settings               JSON: /etc/pam.d/polkit-1's order, and whether the apply helper would
++                             change it (its own checks, its polkit action installed) (spec v2.4, v2.6)
    ssh-gate LABEL HOST PORT   the Match exec gate (always exits 1)
    watchdog SEQ PID START     started by the gate, detached
    self-test                  exercise the list in a temporary directory (the installer runs it)
-@@ -24,8 +25,10 @@ from pathlib import Path
+@@ -24,8 +26,11 @@ from pathlib import Path
  import events
  import keyuse
  import notices
 +import pam_edit
  import polkit_session
  import settings
++import system_apply
 +import system_checks
  import waiting
  import watchdog
  from gate import ENTRY, ssh_gate
-@@ -65,6 +68,7 @@ def _parser() -> argparse.ArgumentParser:
+@@ -65,6 +70,7 @@ def _parser() -> argparse.ArgumentParser:
      c.add_argument("--seq", type=int, required=True)
      c.add_argument("--start", type=int, required=True)
      sub.add_parser("polkit-session")
-+    sub.add_parser("pam-order")
++    sub.add_parser("pam-settings")
      sub.add_parser("self-test")
      return p
  
-@@ -144,6 +148,9 @@ def main(argv: list[str]) -> int:
+@@ -129,6 +135,18 @@ def list_turns(tl: TurnList, *, as_json: bool) -> int:
+     return 0
+ 
+ 
++def pam_settings() -> dict[str, object]:
++    """What the polkit plugin needs before it runs a root helper (as the user: polkit-1 and the
++    policy files are world-readable): the file's order, and whether the helper would apply an order
++    (its own refusals: pam_edit.order_problems) with its action installed. The plugin never starts
++    pkexec otherwise, so no unexpected admin card can appear."""
++    text = system_checks.pam_text()
++    root = settings.file("system-root")
++    apply_ready = system_apply.action_ready(root, system_apply.APPLY_ACTION)
++    return {"order": pam_edit.order_of(text),
++            "orderReady": apply_ready and pam_edit.order_of(text) is not None and not pam_edit.order_problems(text)}
++
++
+ def main(argv: list[str]) -> int:
+     args = _parser().parse_args(argv)
+     if args.version:
+@@ -144,6 +162,9 @@ def main(argv: list[str]) -> int:
          return self_test()
      if cmd == "polkit-session":
          return polkit_session.run()
-+    if cmd == "pam-order":
-+        print(pam_edit.order_of(system_checks.pam_text()) or "n/a")
++    if cmd == "pam-settings":
++        print(json.dumps(pam_settings()))
 +        return 0
      tl = TurnList()
      if cmd == "register":
          print(tl.register(args.kind, args.pid, args.label, describe(args.pid))["seq"])
 diff --git a/lib/pam_edit.py b/lib/pam_edit.py
-index adf930c..6ea0b98 100644
+index 6694d0b..acd87a2 100644
 --- a/lib/pam_edit.py
 +++ b/lib/pam_edit.py
 @@ -11,12 +11,14 @@ line (a backup restore would undo Omarchy's later edits).
@@ -3465,78 +3747,263 @@ index adf930c..6ea0b98 100644
      s = analyse(text)
      found = [] if text.strip() else ["the file is empty"]
 diff --git a/lib/system_apply.py b/lib/system_apply.py
-index 91f8e37..ace615c 100755
+index 91f8e37..28270c7 100755
 --- a/lib/system_apply.py
 +++ b/lib/system_apply.py
-@@ -11,6 +11,11 @@ uninstall, from the root-owned copy this script installs next to the waiter:
+@@ -11,6 +11,15 @@ uninstall, from the root-owned copy this script installs next to the waiter:
                                            before the real file changes)
    system_apply.py trial-remove            the trial service, and the files unless polkit-1 uses them
  
-+With both a security key and a fingerprint reader in polkit-1, install also writes the polkit action
-+for the apply helper (spec v2.4): POLICY at /usr/share/polkit-1/actions/<APPLY_ACTION>.policy,
-+exec.path = APPLY_HELPER, allow_active yes, others auth_admin, written while the helper has something
-+to do (pam_edit.needs_apply_action). Uninstall removes it (and leaves the file's settings as they are).
++Install also writes the polkit action of each root helper while it has something to do in polkit-1
++(spec v2.4, v2.6; ACTIONS, wanted_actions): /usr/share/polkit-1/actions/<id>.policy, exec.path = that
++helper. org.ntw.auth-prompts.apply (auth-prompts-apply: the order, and turning the PIN on) is
++allow_active yes. Uninstall removes them (and leaves the file's settings as they are).
++
++Every change to polkit-1 holds an exclusive flock on /var/lib/omarchy-auth-prompts/apply.lock (the
++helpers may run in parallel, without a password), writes through a temp file of its own, and keeps
++the newest BACKUPS_KEPT backups.
 +
  The PAM file is re-checked here, as root, against the same rules install.py checked; it is backed
  up under /var/lib/omarchy-auth-prompts/backups/ (not in /etc/pam.d, where every file is a PAM
  service), the new text is checked before it is written (the dry run) and the file after (post-
-@@ -65,7 +70,42 @@ FILES: dict[str, tuple[str, int]] = {
+@@ -35,12 +44,15 @@ O_NOFOLLOW and must be a regular file; anything else is refused.
+ from __future__ import annotations
+ 
+ import argparse
++import contextlib
+ import datetime
++import fcntl
+ import os
+ import shutil
+ import stat
+ import subprocess
+ import sys
++import tempfile
+ from pathlib import Path
+ from typing import TYPE_CHECKING
+ 
+@@ -51,7 +63,7 @@ sys.path[:0] = [str(HERE), *(str(d) for d in [HERE.parent / "polkit-dialog"] if
+ import pam_edit  # noqa: E402
+ 
+ if TYPE_CHECKING:
+-    from collections.abc import Callable
++    from collections.abc import Callable, Generator
+ 
+ TARGET = "usr/local/lib/omarchy-auth-prompts"
+ PAM = "etc/pam.d/polkit-1"
+@@ -65,7 +77,83 @@ FILES: dict[str, tuple[str, int]] = {
      "lib/fido_locks.py": ("polkit-dialog/fido_locks.py", 0o644),
      "lib/pam_edit.py": ("lib/pam_edit.py", 0o644),
      "lib/system_apply.py": ("lib/system_apply.py", 0o644),
 +    "bin/auth-prompts-apply": ("bin/auth-prompts-apply", 0o755),
 +    "lib/auth_apply.py": ("lib/auth_apply.py", 0o644),
  }
-+APPLY_ACTION = "org.ntw.auth-prompts.apply-order"   # the spec's name (v2.4), kept for the PIN (v2.5)
++# The polkit actions of the root helpers (spec v2.6: split by security direction). One action per
++# helper program: pkexec matches `exec.path` against the realpath of the program it runs, so which
++# action authorised a run is which program runs, never anything the caller passes.
++APPLY_ACTION = "org.ntw.auth-prompts.apply"     # the order, and (v2.5) turning the PIN on: no password
 +APPLY_HELPER = f"/{TARGET}/bin/auth-prompts-apply"
-+POLICY_PATH = f"usr/share/polkit-1/actions/{APPLY_ACTION}.policy"
-+POLICY = f"""<?xml version="1.0" encoding="UTF-8"?>
++ACTIONS: dict[str, tuple[str, str, str]] = {    # id -> (helper, allow_active, description)
++    APPLY_ACTION: (APPLY_HELPER, "yes",
++                   "Put the security key or the fingerprint reader first, or require the security key PIN, for polkit"),
++}
++ACTIONS_DIR = "usr/share/polkit-1/actions"
++
++
++def policy_path(action: str) -> str:
++    return f"{ACTIONS_DIR}/{action}.policy"
++
++
++def policy_text(action: str) -> str:
++    helper, active, description = ACTIONS[action]
++    return f"""<?xml version="1.0" encoding="UTF-8"?>
 +<!DOCTYPE policyconfig PUBLIC "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
 + "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
 +<policyconfig>
 +  <vendor>omarchy-auth-prompts</vendor>
-+  <action id="{APPLY_ACTION}">
-+    <description>Change how polkit asks for the security key and the fingerprint reader</description>
++  <action id="{action}">
++    <description>{description}</description>
 +    <message>Authentication is required to change how polkit asks for the security key and the fingerprint reader</message>
 +    <defaults>
 +      <allow_any>auth_admin</allow_any>
 +      <allow_inactive>auth_admin</allow_inactive>
-+      <allow_active>yes</allow_active>
++      <allow_active>{active}</allow_active>
 +    </defaults>
-+    <annotate key="org.freedesktop.policykit.exec.path">{APPLY_HELPER}</annotate>
++    <annotate key="org.freedesktop.policykit.exec.path">{helper}</annotate>
 +  </action>
 +</policyconfig>
 +"""
 +
 +
-+def write_policy(root: Path, polkit: str) -> None:
-+    """The apply helper's polkit action while it has something to do in polkit-1; otherwise none."""
-+    path = root / POLICY_PATH
-+    if not pam_edit.needs_apply_action(polkit):
++def wanted_actions(polkit: str) -> set[str]:
++    """The actions whose helper has something to do in this polkit-1."""
++    return {APPLY_ACTION} if pam_edit.needs_apply_action(polkit) else set()
++
++
++def write_policies(root: Path, polkit: str) -> None:
++    """Each helper's polkit action while it has something to do in polkit-1; the others removed."""
++    wanted = wanted_actions(polkit)
++    for action in ACTIONS:
++        path = root / policy_path(action)
++        if action not in wanted:
++            if path.exists() or path.is_symlink():
++                unlink_synced(path)
++                print(f"{path}: removed (nothing for its helper to change)")
++            continue
++        path.parent.mkdir(parents=True, exist_ok=True, mode=0o755)
++        write_synced(path, policy_text(action), mode=0o644)
++        print(f"{path}: written (polkit action {action})")
++
++
++def remove_policies(root: Path) -> None:
++    for action in ACTIONS:
++        path = root / policy_path(action)
 +        if path.exists() or path.is_symlink():
 +            unlink_synced(path)
-+            print(f"{path}: removed (nothing for the apply helper to change)")
-+        return
-+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o755)
-+    write_synced(path, POLICY, mode=0o644)
-+    print(f"{path}: written (the apply helper's polkit action)")
++            print(f"{path}: removed (the file's settings stay as they are)")
++
++
++def action_ready(root: Path, action: str) -> bool:
++    """The action's policy file is installed as this release writes it and its helper is there (read
++    as the user: both are world-readable). The plugin runs a helper only then."""
++    helper = ACTIONS[action][0]
++    try:
++        written = (root / policy_path(action)).read_text(encoding="utf-8")
++    except (OSError, UnicodeDecodeError):
++        return False
++    return written == policy_text(action) and (root / helper.lstrip("/")).is_file()
  
  
  def remove_tree(path: Path) -> None:
-@@ -252,9 +292,15 @@ def run(args: argparse.Namespace, root: Path, polkit: str, as_root: bool) -> int
+@@ -137,34 +225,64 @@ def install_files(release: Path, root: Path, as_root: bool) -> None:
+     remove_tree(old)
+ 
+ 
+-def write_synced(path: Path, text: str, like: os.stat_result | None = None, mode: int = 0o644) -> None:
+-    """Replace `path` with `text`: temp file, fsync, owner and mode (of `like`), rename, fsync dir."""
+-    tmp = path.with_name(f".{path.name}.new")
+-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
++LOCK = "var/lib/omarchy-auth-prompts/apply.lock"
++BACKUPS_KEPT = 10
++
++
++@contextlib.contextmanager
++def locked(root: Path) -> Generator[None]:
++    """One writer of polkit-1 at a time (the helpers can run without a password, in parallel): an
++    exclusive flock on a root-only lock file around read, check, write and re-check."""
++    lock = root / LOCK
++    lock.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
++    fd = os.open(lock, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+     try:
+-        os.write(fd, text.encode())
+-        os.fsync(fd)
++        fcntl.flock(fd, fcntl.LOCK_EX)
++        yield
+     finally:
+         os.close(fd)
+-    tmp.chmod(stat.S_IMODE(like.st_mode) if like is not None else mode)
+-    if like is not None and os.geteuid() == 0:
+-        os.chown(tmp, like.st_uid, like.st_gid)
+-    tmp.replace(path)
++
++
++def write_synced(path: Path, text: str, like: os.stat_result | None = None, mode: int = 0o644) -> None:
++    """Replace `path` with `text`: a temp file of its own (mkstemp: never shared with another run),
++    fsync, owner and mode (of `like`), rename, fsync dir."""
++    fd, name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
++    tmp = Path(name)
++    try:
++        try:
++            os.write(fd, text.encode("utf-8"))
++            os.fsync(fd)
++        finally:
++            os.close(fd)
++        tmp.chmod(stat.S_IMODE(like.st_mode) if like is not None else mode)
++        if like is not None and os.geteuid() == 0:
++            os.chown(tmp, like.st_uid, like.st_gid)
++        tmp.replace(path)
++    except BaseException:
++        tmp.unlink(missing_ok=True)
++        raise
+     fsync_dir(path.parent)
+ 
+ 
++def prune_backups(backups: Path, keep: int = BACKUPS_KEPT) -> None:
++    """The newest `keep` backups stay (the names sort by time)."""
++    for old in sorted(backups.glob("polkit-1.*"))[:-keep]:
++        old.unlink(missing_ok=True)
++
++
+ def edit_pam(root: Path, change: Callable[[str], str], problems: Callable[[str], list[str]],
+              out: Callable[[str], None]) -> bool:
+-    """Back up, check the new text, write it in place of the old, check again; undo on failure."""
++    """Back up, check the new text, write it in place of the old, check again; undo on failure.
++    The caller holds `locked(root)`."""
+     pam = root / PAM
+     problem = pam_file_problem(pam)
+     if problem:
+         out(f"{pam}: {problem}; nothing changed")
+         return False
+     try:
+-        text = pam.read_text()
++        text = pam.read_text(encoding="utf-8")
+         st = pam.stat()
+-    except OSError as e:
++    except (OSError, UnicodeDecodeError) as e:
+         out(f"{pam}: cannot read it ({e}); nothing changed")
+         return False
+     new = change(text)
+@@ -184,13 +302,19 @@ def edit_pam(root: Path, change: Callable[[str], str], problems: Callable[[str],
+         n += 1
+         backup = backups / f"polkit-1.{stamp}-{n}"
+     write_synced(backup, text, mode=0o600)
++    prune_backups(backups)
+     try:
+         write_synced(pam, new, like=st)
+-        found = problems(pam.read_text())
+-    except OSError as e:
++        found = problems(pam.read_text(encoding="utf-8"))
++    except (OSError, UnicodeDecodeError) as e:
+         found = [f"writing failed: {e}"]
+     if found:
+-        write_synced(pam, text, like=st)
++        try:
++            write_synced(pam, text, like=st)
++        except OSError as e:
++            out(f"{pam}: the written file was wrong ({'; '.join(found)}) and putting the backup back failed "
++                f"({e}): restore {backup} by hand")
++            return False
+         out(f"{pam}: put the backup back, the written file was wrong: {'; '.join(found)}")
+         return False
+     out(f"{pam}: changed (backup {backup})")
+@@ -213,12 +337,13 @@ def main(argv: list[str]) -> int:
+         print(f"system_apply.py: {root / PAM}: {problem}; nothing changed", file=sys.stderr)
+         return 1
+     try:
+-        polkit = (root / PAM).read_text()
++        polkit = (root / PAM).read_text(encoding="utf-8")
+     except OSError as e:
+         print(f"system_apply.py: cannot read {root / PAM} ({e}); nothing changed", file=sys.stderr)
+         return 1
+     try:
+-        return run(args, root, polkit, as_root)
++        with locked(root):
++            return run(args, root, polkit, as_root)
+     except (OSError, subprocess.CalledProcessError) as e:
+         print(f"system_apply.py: FAILED: {e}", file=sys.stderr)
+         return 1
+@@ -252,9 +377,13 @@ def run(args: argparse.Namespace, root: Path, polkit: str, as_root: bool) -> int
              write_synced(root / TRIAL, text)
              print(f"{root / TRIAL}: written (a copy of polkit-1 with our line)")
              return 0
 -        return 0 if edit_pam(root, pam_edit.insert, pam_edit.after_install_problems, print) else 1
 +        if not edit_pam(root, pam_edit.insert, pam_edit.after_install_problems, print):
 +            return 1
-+        write_policy(root, (root / PAM).read_text())
++        write_policies(root, (root / PAM).read_text(encoding="utf-8"))
 +        return 0
      if not edit_pam(root, pam_edit.remove, pam_edit.after_remove_problems, print):
          return 1
-+    if (root / POLICY_PATH).exists() or (root / POLICY_PATH).is_symlink():
-+        unlink_synced(root / POLICY_PATH)
-+        print(f"{root / POLICY_PATH}: removed (the file's settings stay as they are)")
++    remove_policies(root)
      remove_tree(root / TARGET)
      print(f"{root / TARGET}: removed")
      unlink_synced(root / TRIAL)
@@ -3595,14 +4062,14 @@ Create `lib/auth_apply.py` (the helper's logic; it runs as root and imports only
 """auth-prompts-apply: change how /etc/pam.d/polkit-1 asks for the security key and the fingerprint
 reader, from the user's [polkit] settings (spec v2.4: auth-order). Installed root-owned with the
 waiter (install.py --system) and run through pkexec: the polkit action
-org.ntw.auth-prompts.apply-order (exec.path = this helper, allow_active yes) needs no password in
-the active session.
+org.ntw.auth-prompts.apply (exec.path = this helper, allow_active yes) needs no password in the
+active session, so it only ever makes changes that do not weaken authentication (spec v2.6).
 
   auth-prompts-apply --order key-first|finger-first
 
 Exactly that argv; anything else exits 2 before anything is read. Not root: exit 1. It reads and
 writes only /etc/pam.d/polkit-1 (a regular root-owned file, not writable by group or others) and
-the backup directory, with the installer's own safety (system_apply.edit_pam): the file must be a
+the backup directory, under the installer's lock and with its own safety (system_apply.edit_pam): the file must be a
 known shape with both pam_u2f and the clamshell gate + pam_fprintd pair (pam_edit.order_problems),
 the new text is checked before it is written, a backup is taken, temp + fsync + rename + directory
 fsync, and a failed post-condition puts the backup back. Only the known lines move, verbatim, and
@@ -3640,17 +4107,18 @@ def apply(order: Order, root: Path = Path("/"), owner: int = 0, out: Callable[[s
     if st.st_uid != owner or st.st_mode & 0o022:
         out(f"{pam}: not owned by uid {owner} or writable by group/others; nothing changed")
         return 1
-    try:
-        text = system_apply.read_regular(pam).decode()
-    except (OSError, UnicodeDecodeError) as e:
-        out(f"{pam}: cannot read it ({e}); nothing changed")
-        return 1
-    found = pam_edit.order_problems(text)
-    if found:
-        out(f"{pam}: refusing: {'; '.join(found)}")
-        return 1
-    ok = system_apply.edit_pam(root, lambda t: pam_edit.reorder(t, order),
-                               lambda new: pam_edit.after_order_problems(text, new, order), out)
+    with system_apply.locked(root):            # one writer at a time: read, check, write, re-check
+        try:
+            text = system_apply.read_regular(pam).decode("utf-8")
+        except (OSError, UnicodeDecodeError) as e:
+            out(f"{pam}: cannot read it ({e}); nothing changed")
+            return 1
+        found = pam_edit.order_problems(text)
+        if found:
+            out(f"{pam}: refusing: {'; '.join(found)}")
+            return 1
+        ok = system_apply.edit_pam(root, lambda t: pam_edit.reorder(t, order),
+                                   lambda new: pam_edit.after_order_problems(text, new, order), out)
     return 0 if ok else 1
 
 
@@ -3692,85 +4160,115 @@ The plugin, `polkit-dialog/PolkitModel.js` and `polkit-dialog/PolkitAgent.qml` (
 
 ```diff
 diff --git a/polkit-dialog/PolkitAgent.qml b/polkit-dialog/PolkitAgent.qml
-index 0310f7e..793a8d6 100644
+index 0310f7e..40e54da 100644
 --- a/polkit-dialog/PolkitAgent.qml
 +++ b/polkit-dialog/PolkitAgent.qml
-@@ -870,6 +870,56 @@ Item {
+@@ -870,6 +870,80 @@ Item {
    // fire again: begin it (and start its companion) here.
    Component.onCompleted: if (polkitAgent.isActive && polkitAgent.flow) beginFlow()
  
-+  // Spec v2.4: [polkit] auth-order in shell.toml. Checked shortly after the plugin loads, when the
-+  // setting changes and when a request ends; the helper runs once per setting value (no retry
-+  // loop), never while a polkit request is active, and its result is a notification.
-+  readonly property string authOrderSetting: PolkitModel.authOrderSetting(Color.shellValues["polkit.auth-order"])
-+  property string authOrderAttempted: ""
-+  property string authOrderPending: ""
-+  onAuthOrderSettingChanged: checkAuthOrder()
++  // Spec v2.4/v2.6: the [polkit] settings in the user's own ~/.config/omarchy/shell.toml (never a
++  // theme's: Color.userShellValues), applied by a root helper. Checked shortly after the plugin
++  // loads, when a setting changes and when a request ends: one probe (`auth-turn pam-settings`, as
++  // the user), then the next step (PolkitModel.nextAuthStep), then a new probe, until nothing is
++  // left. Never while a polkit request is active; each value once; results are notifications.
++  readonly property string authOrderSetting: PolkitModel.authOrderSetting(Color.userShellValues["polkit.auth-order"])
++  property var authAttempted: ({})
++  property var authStep: ({})
++  property bool authStepStarted: false
++  onAuthOrderSettingChanged: checkAuthSettings()
 +
-+  function checkAuthOrder() {
-+    if (authOrderSetting === "" || InstallPaths.authTurn === "" || polkitAgent.isActive) return
-+    if (authOrderAttempted === authOrderSetting || authOrderProbe.running || authOrderApplyProc.running) return
-+    authOrderProbe.running = true
++  function authSettings() {
++    return {order: authOrderSetting}
++  }
++
++  function checkAuthSettings() {
++    if (InstallPaths.authTurn === "" || polkitAgent.isActive) return
++    if (authProbe.running || authStepProc.running) return
++    authProbe.running = true
++  }
++
++  function postAuthNotice(n) {
++    Quickshell.execDetached([PolkitModel.NOTIFY, "-u", n.urgency, n.summary, n.body])
++  }
++
++  function runAuthStep(step) {
++    if (!step.kind) return
++    var done = Object.assign({}, authAttempted)
++    done[step.key] = step.value
++    authAttempted = done
++    authStep = step
++    if (step.kind === "notify") {
++      postAuthNotice(step.notice)
++      Qt.callLater(checkAuthSettings)
++      return
++    }
++    authStepStarted = false
++    authStepProc.command = step.command
++    authStepProc.running = true
 +  }
 +
 +  Timer {
 +    interval: 3000
 +    running: true
 +    repeat: false
-+    onTriggered: root.checkAuthOrder()
++    onTriggered: root.checkAuthSettings()
 +  }
 +
 +  Process {
-+    id: authOrderProbe
-+    command: [InstallPaths.authTurn, "pam-order"]
-+    stdout: StdioCollector { id: authOrderProbeOut; waitForEnd: true }
++    id: authProbe
++    command: [InstallPaths.authTurn, "pam-settings"]
++    stdout: StdioCollector { id: authProbeOut; waitForEnd: true }
 +    onExited: {
-+      var order = root.authOrderSetting
-+      if (!PolkitModel.authOrderApply({setting: order, current: authOrderProbeOut.text,
-+                                       active: polkitAgent.isActive, attempted: root.authOrderAttempted})) return
-+      root.authOrderAttempted = order
-+      root.authOrderPending = order
-+      authOrderApplyProc.command = PolkitModel.authOrderCommand(order)
-+      authOrderApplyProc.running = true
++      var state = {settings: root.authSettings(), probe: PolkitModel.authProbe(authProbeOut.text),
++                   active: polkitAgent.isActive, attempted: root.authAttempted}
++      root.runAuthStep(PolkitModel.nextAuthStep(state))
 +    }
 +  }
 +
 +  Process {
-+    id: authOrderApplyProc
++    id: authStepProc
++    onStarted: root.authStepStarted = true
 +    onExited: (exitCode, exitStatus) => {
-+      var n = PolkitModel.authOrderNotice(root.authOrderPending, exitCode)
-+      console.log("omarchy polkit: auth-order " + root.authOrderPending + ": exit " + exitCode)
-+      authOrderNoticeProc.command = ["omarchy-notification-send", "-u", n.urgency, n.summary, n.body]
-+      authOrderNoticeProc.running = true
++      console.log("omarchy polkit: " + root.authStep.command.join(" ") + ": exit " + exitCode)
++      root.postAuthNotice(PolkitModel.authStepNotice(root.authStep, exitCode))
++      Qt.callLater(root.checkAuthSettings)
 +    }
-+  }
-+
-+  Process {
-+    id: authOrderNoticeProc
++    // A program that cannot be started emits no exited: say so, and go on with the next step.
++    onRunningChanged: if (!running && !root.authStepStarted) {
++      root.postAuthNotice(PolkitModel.authStepNotice(root.authStep, -1))
++      Qt.callLater(root.checkAuthSettings)
++    }
 +  }
 +
    PolkitAgent {
      id: polkitAgent
      path: "/org/omarchy/PolkitAgent"
-@@ -881,6 +931,7 @@ Item {
+@@ -881,6 +955,7 @@ Item {
        else {
          root.begunFlow = null
          if (!root.closing) root.resetSnapshot()
-+        root.checkAuthOrder()
++        root.checkAuthSettings()
        }
      }
      onIsRegisteredChanged: {
 diff --git a/polkit-dialog/PolkitModel.js b/polkit-dialog/PolkitModel.js
-index dd382e8..d2b1196 100644
+index dd382e8..fc1a265 100644
 --- a/polkit-dialog/PolkitModel.js
 +++ b/polkit-dialog/PolkitModel.js
-@@ -467,3 +467,54 @@ if (typeof module !== "undefined") {
+@@ -467,3 +467,63 @@ if (typeof module !== "undefined") {
      PREVIEW_BACKDROP: PREVIEW_BACKDROP
    }
  }
 +
-+// ---- spec v2.4: the key / fingerprint order ([polkit] auth-order in shell.toml) ----------------
++// ---- spec v2.4/v2.6: [polkit] settings applied by a root helper ---------------------------------
++// The settings come from the user's own shell.toml only (Color.userShellValues), never from a theme.
++// The plugin runs a helper only when `auth-turn pam-settings` (as the user, with the helper's own
++// rules) says it would succeed with its polkit action installed, one step at a time, each setting on
++// its own, once per value; never while a polkit request is active.
 +var APPLY_HELPER = "/usr/local/lib/omarchy-auth-prompts/bin/auth-prompts-apply"
++var PKEXEC = "/usr/bin/pkexec"
++var NOTIFY = "/usr/bin/omarchy-notification-send"
 +var AUTH_ORDERS = ["key-first", "finger-first"]
 +
 +// The setting: "key-first", "finger-first", or "" (unset or anything else: leave the file alone).
@@ -3779,44 +4277,47 @@ index dd382e8..d2b1196 100644
 +  return AUTH_ORDERS.indexOf(s) === -1 ? "" : s
 +}
 +
-+// `auth-turn pam-order` output: the file's order, or "" ("n/a": no key and reader pair; a failure).
-+function pamOrder(text) {
-+  var s = String(text || "").replace(/^\s+|\s+$/g, "")
-+  return AUTH_ORDERS.indexOf(s) === -1 ? "" : s
++// `auth-turn pam-settings` output -> {order, orderReady} ("" / false for anything unexpected).
++function authProbe(text) {
++  var d = {}
++  try { d = JSON.parse(String(text || "")) || {} } catch (e) { d = {} }
++  return {order: AUTH_ORDERS.indexOf(d.order) === -1 ? "" : d.order, orderReady: d.orderReady === true}
 +}
 +
-+// Run the helper now? A setting, a file with both a key and a reader in the other order, no polkit
-+// request active, and this setting not tried yet (once per setting value: never a retry loop).
-+function authOrderApply(o) {
++// The next thing to do, or {kind: ""}: {kind: "run", key, value, command} or {kind: "notify", key,
++// value, notice}. `attempted` holds the value each key was last acted on; the runner records it, so
++// nothing repeats (no retry loop) and each setting is decided on its own.
++function nextAuthStep(o) {
 +  o = o || {}
-+  var want = authOrderSetting(o.setting)
-+  var have = pamOrder(o.current)
-+  return want !== "" && have !== "" && want !== have && !o.active && o.attempted !== want
++  var p = o.probe || authProbe("")
++  var done = o.attempted || {}
++  if (o.active) return {kind: ""}
++  var order = authOrderSetting((o.settings || {}).order)
++  if (order !== "" && p.order !== "" && order !== p.order && p.orderReady && done.order !== order)
++    return {kind: "run", key: "order", value: order, command: [PKEXEC, APPLY_HELPER, "--order", order]}
++  return {kind: ""}
 +}
 +
-+function authOrderCommand(order) {
-+  return ["pkexec", APPLY_HELPER, "--order", authOrderSetting(order)]
-+}
-+
-+// The result notification of one helper run.
-+function authOrderNotice(order, exitCode) {
-+  var first = order === "key-first" ? "Security key" : "Fingerprint"
-+  if (exitCode === 0)
-+    return {urgency: "normal", summary: first + " first for polkit",
++// The result notification of one helper run (exit -1: it could not be started).
++function authStepNotice(step, exitCode) {
++  var command = (step.command || []).slice(1).join(" ")
++  if (exitCode === 0 && step.key === "order")
++    return {urgency: "normal", summary: (step.value === "key-first" ? "Security key" : "Fingerprint") + " first for polkit",
 +            body: "The order in /etc/pam.d/polkit-1 now follows [polkit] auth-order."}
-+  return {urgency: "critical", summary: "Could not change the polkit sign-in order",
-+          body: "auth-prompts-apply " + order + " exited " + exitCode +
++  return {urgency: "critical", summary: "Could not change the polkit sign-in settings",
++          body: command + (exitCode < 0 ? " could not be started" : " exited " + exitCode) +
 +                ". It is not tried again until the setting changes; install.py install --system --check says why."}
 +}
 +
 +if (typeof module !== "undefined") {
 +  Object.assign(module.exports, {
 +    APPLY_HELPER: APPLY_HELPER,
++    PKEXEC: PKEXEC,
++    NOTIFY: NOTIFY,
 +    authOrderSetting: authOrderSetting,
-+    pamOrder: pamOrder,
-+    authOrderApply: authOrderApply,
-+    authOrderCommand: authOrderCommand,
-+    authOrderNotice: authOrderNotice
++    authProbe: authProbe,
++    nextAuthStep: nextAuthStep,
++    authStepNotice: authStepNotice
 +  })
 +}
 ```
@@ -3936,7 +4437,7 @@ Because rendering is deterministic, a later `omarchy-auth check` catches any `se
 ## How this project would plug in
 
 - **The queue waiter** (`auth-turn-pam`) would stop editing `polkit-1`. `install.py install --system` would run `omarchy-auth extension set polkit_queue /usr/local/lib/omarchy-auth-prompts/bin/auth-turn-pam`, and `uninstall --system` would run `extension unset`. The renderer places the line in the `before-methods` slot and computes N. The waiter's own runtime check (`pam_waiter.waiter_shape`) stays as defence in depth, but it would only ever see rendered shapes.
-- **The apply helper** (`auth-prompts-apply --order …`, and `--pin …` with C3, behind the polkit action `org.ntw.auth-prompts.apply-order`) would be replaced by Omarchy's own `omarchy-auth set order` / `set fido2-pin`, with a polkit action such as `org.omarchy.auth.set` (`allow_active` yes) for the settings menu and the polkit plugin's `[polkit] auth-order` and `security-key-pin`. The plugin would call `pkexec omarchy-auth set …`. This project would drop its helper, its policy file and the shape-recognition code in `pam_edit.reorder`.
+- **The root helpers** (`auth-prompts-apply --order … | --pin required` behind `org.ntw.auth-prompts.apply`, `allow_active` yes, and `auth-prompts-pin-off` behind `org.ntw.auth-prompts.pin-off`, `auth_admin`) would be replaced by Omarchy's own `omarchy-auth set order` / `set fido2-pin`. Its polkit actions would be split the same way, by security direction: changes that keep or strengthen authentication need no password in the active session, and any change that weakens it (the PIN off, a method removed) needs an administrator. The settings menu and the polkit plugin's `[polkit] auth-order` and `security-key-pin` would call `pkexec omarchy-auth set …`. This project would drop its helper, its policy file and the shape-recognition code in `pam_edit.reorder`.
 - **C3's optional PIN** (`[polkit] security-key-pin`) would be `omarchy-auth set fido2-pin on|off`, instead of this project's helper adding or removing `pinverification=1` on the `pam_u2f` line.
 - **`install --system --check`** would ask `omarchy-auth check` and `omarchy-auth show`, instead of parsing the file.
 
@@ -3948,13 +4449,13 @@ Everything else it refuses.
 - [ ] **Step 5: Run the tests and the gate**
 
 ```bash
-OMARCHY_AUTH_PROMPTS_TEST=1 uv run pytest -q tests/test_auth_apply.py tests/test_install_system.py tests/test_cli.py tests/test_polkit_auth_order_wiring.py
+OMARCHY_AUTH_PROMPTS_TEST=1 uv run pytest -q -n auto tests/test_auth_apply.py tests/test_install_system.py tests/test_cli.py tests/test_polkit_auth_order_wiring.py
 /usr/lib/qt6/bin/qmlformat polkit-dialog/PolkitAgent.qml >/dev/null
 make gate
 make test
 ```
 
-Expected: `qmlformat` silent with exit 0; `make gate` clean; `make test` passes with **+74 pytest and +20 polkit model tests**: `761 passed`, `196 model tests pass`, `76 askpass model tests pass`, `all passed` on 16A alone, and `779`/`224`/`86` with 16A to 16D all in.
+Expected: `qmlformat` silent with exit 0; `make gate` clean; `make test` passes with **+83 pytest and +22 polkit model tests**: `775 passed`, `198 model tests pass`, `76 askpass model tests pass`, `all passed` on 16A alone, and `794`/`226`/`86` with 16A to 16D all in.
 
 - [ ] **Step 6: Commit**
 
@@ -3963,7 +4464,7 @@ git add lib/auth_apply.py bin/auth-prompts-apply lib/pam_edit.py lib/system_appl
         install.py lib/auth_turn_cli.py pyproject.toml polkit-dialog/PolkitModel.js polkit-dialog/PolkitAgent.qml \
         polkit-dialog/test-model.js tests/test_auth_apply.py tests/test_polkit_auth_order_wiring.py \
         tests/test_install_system.py tests/test_cli.py docs/proposals/omarchy-pam-profiles.md
-git commit -q -m "C2 task 16D: the key / fingerprint order: the root apply helper (--order), its polkit action, auth-turn pam-order, the plugin setting
+git commit -q -m "C2 task 16D: the key / fingerprint order: the root apply helper (--order), its polkit action, auth-turn pam-settings, the plugin setting
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 Claude-Session: https://claude.ai/code/session_01FXZUZBQoWgpbf6kY7bDzZm"
@@ -3971,56 +4472,62 @@ Claude-Session: https://claude.ai/code/session_01FXZUZBQoWgpbf6kY7bDzZm"
 
 ---
 
-### Task 16E: the optional polkit PIN (C3 folded in): the apply helper's `--pin`, the setting, the tries at the turn, the wrong-PIN notice
+### Task 16E: the optional polkit PIN (C3 folded in): on through the apply helper, off only through `auth-prompts-pin-off` (admin), the tries at the turn, the wrong-PIN notice
 
-Spec v2.5. `[polkit] security-key-pin = "required" | "off"` in `~/.config/omarchy/shell.toml` puts `pinverification=1` on the `pam_u2f` line, or takes it off. The line stays `sufficient`, so the password stays the fallback.
+Spec v2.5, v2.6. `[polkit] security-key-pin = "required" | "off"` in the user's own `~/.config/omarchy/shell.toml` puts `pinverification=1` on the `sufficient` `pam_u2f` line, or takes it off. The password stays the fallback.
 
-- **The helper.** `auth-prompts-apply` gains `--pin required|off`. The accepted argvs are exactly `--order X`, `--pin Y`, or both in either order. It adds or removes exactly `pinverification=1` (at the end of the options, before a trailing comment), and nothing else on the line or in the file changes. Same safety as `--order`: refusals, backup, post-conditions with restore. With both options, the order goes first and then the PIN.
-- **FIDO2-only files.** The PIN works on them too: the polkit action is now written for any file with a single `pam_u2f` in a known shape, while the order part still needs both methods.
-- **The plugin.**
-  - It reads the setting and `auth-turn pam-pin` (`<required|off|n/a> <set|unset|unknown>`).
-  - It applies a mismatch once per setting value, never while a polkit request is active and never while the order helper runs, and notifies the result.
-  - It refuses to turn the PIN on, with a notification and no change, when the plugged-in key's latest reading (the gate's or the companion's, same plug) says `noclientPin`.
+- **Split by security direction (spec v2.6, review B1).**
+  - `auth-prompts-apply` gains `--pin required` only. It adds exactly `pinverification=1` (at the end of the options, before a trailing comment) and nothing else changes. Its argvs are exactly `--order X`, `--pin required`, or both in either order. `--pin off` exits 2.
+  - Turning the PIN off is a separate root program, `auth-prompts-pin-off` (no arguments), behind its own action `org.ntw.auth-prompts.pin-off` (`auth_admin` everywhere). Its launcher fixes the mode, so which action authorised a run is which program pkexec ran.
+  - It removes exactly the option, and refuses while a credential in the line's authfile was registered with `+pin` (review m7).
+  - Both keep the same safety (refusals, lock, backup, post-conditions with restore).
+- **FIDO2-only files.** The PIN works on them: both actions are written for any file with a single `sufficient` `pam_u2f` in a known shape. The order part still needs both methods.
+- **The plugin** reads `Color.userShellValues["polkit.security-key-pin"]`. `auth-turn pam-settings` gains `pin`, `pinOnReady`, `pinOffReady`, `keyPin` and `keyPlug`. `PolkitModel.nextAuthStep` decides the PIN after the order, each on its own:
+  - **PIN wanted on, file off:** run `pkexec auth-prompts-apply --pin required` once, when ready.
+  - **The key has no PIN:** when its latest reading of this plug says `noclientPin`, refuse with a notice and no `pkexec`. The notice is said once per plug and reading, and the plugin re-checks every 60 s while the refusal is pending (review m4).
+  - **Drift:** a PIN this shell turned on that is off again gets a critical notice, never a silent re-apply.
+  - **PIN wanted off, file on:** never run. A notice gives the admin command.
 - **The companion.**
   - At the turn of a request whose root waiter is still holding `pam_u2f` back, it reads the one plugged-in key's tries before it lets `pam_u2f` run.
   - It records the reading in the plug record and says the tries as `pinRetries`. The card's PIN mode shows them under the field in the SSH card's wording (a twin, compared in the model test).
-  - After a PIN answer that PAM moved on from (`pin-failed` from the card), it re-reads the tries inside its turn. It uses the watchdog's rule, now one shared function (`wrong_pin.reread`): same plug-in, `Wrong PIN for your security key: N tries left`, and the replug reminder at 3 or fewer.
+  - After a PIN answer that PAM moved on from (`pin-failed` from the card), it re-reads the tries inside its turn. "Moved on" includes the fingerprint reader's message, key first with a reader (review m5). It uses the watchdog's rule, now one shared function (`wrong_pin.reread`): same plug-in, `Wrong PIN for your security key: N tries left`, and the replug reminder at 3 or fewer.
 - **The flaky gate test.** `tests/test_gate.py::test_waiting_notification_is_critical_with_a_token_and_a_click` is made deterministic (see below).
 
-**Depends on 16A–16D** (the apply helper and its action from 16D, the `bio`/plug record code of 16B in `keys.py` and the companion's `_say`, 16C's companion and card). It runs last.
+**Depends on 16A–16D** (the apply helper, its action and the plugin's runner from 16D, the `bio`/plug record code of 16B in `keys.py` and the companion's `_say`, 16C's companion and card). It runs last.
 
 **Why the gate test flaked:** at the 0.5 s limit the gate posts the "ssh-turn-timeout" notice through `events.event`, which runs the notifier **detached** (`Popen`, not waited for). The test's notifier stub appended every call to one log file. When the detached call finished before the test read the log (rare, under load), its arguments followed the waiting toast's, and `args[9:]` held extra items: `['cancel', …, '--app-name', …]`. That is reproduced deterministically by sleeping 1 s before the read. The fix: the stub writes one file per call (`$$`), and the test takes the one call with `--exec`, the waiting toast, which is sent synchronously before the gate returns.
 
 **Files:**
-- Create: `lib/wrong_pin.py`, `tests/test_wrong_pin.py`
+- Create: `lib/wrong_pin.py`, `bin/auth-prompts-pin-off` (launcher, mode 0755), `tests/test_wrong_pin.py`
 - Modify:
-  - `lib/keys.py` (`Reading.client_pin`, `parse_client_pin`, `_plugged_record`, `plugged_pin_set`, the record)
+  - `lib/keys.py` (`Reading.client_pin`, `parse_client_pin`, `_plugged_record`, `plugged_reading`, `plugged_pin_set`, the record)
   - `lib/watchdog.py` (`wrong_pin_check` calls `wrong_pin.reread`)
-  - `lib/pam_edit.py` (`Pin`, `PIN_OPTION`, `pin_of`, `pin_problems`, `set_pin`, `after_pin_problems`, `needs_apply_action`)
-  - `lib/auth_apply.py` (`parse`, `apply(..., pin=)`, `_step`), `bin/auth-prompts-apply` (docstring)
-  - `lib/system_checks.py` (`security_key_pin_setting`), `install.py` (`_check_apply`: PIN, mismatch), `lib/auth_turn_cli.py` (`pam-pin`)
+  - `lib/pam_edit.py` (`Pin`, `PIN_OPTION`, `pin_of`, `authfile_of`, `pin_problems`, `set_pin`, `after_pin_problems`; `needs_apply_action` also for a PIN to turn on)
+  - `lib/auth_apply.py` (`Mode`, `parse(argv, mode)`, `apply(..., pin=)`, `pin_off_problems`, `_step`, `main(argv, mode)`), `bin/auth-prompts-apply` (docstring)
+  - `lib/system_apply.py` (`FILES` + `auth-prompts-pin-off`, `PIN_OFF_ACTION`, `PIN_OFF_HELPER`, `ACTIONS`, `wanted_actions`)
+  - `lib/system_checks.py` (`security_key_pin_setting`), `install.py` (`RELEASE_FILES`, `_check_apply`: PIN, mismatch, admin command), `lib/auth_turn_cli.py` (`pam_settings`: the PIN fields), `pyproject.toml`
   - `lib/polkit_session.py` (`Session(pin=, read_key=, reread=)`, `_read_tries`, `_pin_failed`, `pinRetries`, the `pin-failed` word)
-  - `polkit-dialog/PolkitModel.js` (`pinTriesNote`, `pinAnswerFailed`, `pinSetting`, `pamPin`, `authPinAction`, `authPinCommand`, `authPinNotice`, `authPinRefusedNotice`, `cardMessages` `pin`, `companionMessage().pinRetries`)
-  - `polkit-dialog/PolkitAgent.qml` (`companionPinRetries`, the tries line, `pin-failed`, the PIN setting chain, one helper at a time)
+  - `polkit-dialog/PolkitModel.js` (`authProbe` PIN fields, `nextAuthStep` → `nextPinStep`, `pinRefusalPending`, `pinTriesNote`, `pinAnswerFailed`, `pinSetting`, `PIN_OFF_HELPER`, `cardMessages` `pin`, `companionMessage().pinRetries`, `authStepNotice` for the PIN)
+  - `polkit-dialog/PolkitAgent.qml` (`authPinSetting`, `authApplied`, `authRefusalPending` and its timer, `companionPinRetries`, the tries line, `pin-failed`)
 - Test (modify): `tests/test_keys_args.py`, `tests/test_auth_apply.py`, `tests/test_install_system.py`, `tests/test_cli.py`, `tests/test_polkit_session.py`, `tests/test_polkit_auth_order_wiring.py`, `tests/test_gate.py`, `polkit-dialog/test-model.js`
 
 **Interfaces:**
 - Consumes:
   - `keys.single_device_reading`, `keys.check_replug`, `_records` (16B)
   - `notices.wrong_pin_summary`, `replug_detail`
-  - `auth_apply`/`system_apply.POLICY`/`write_policy`/`_check_apply` (16D)
+  - `auth_apply`, `system_apply.ACTIONS`/`wanted_actions`/`action_ready`/`locked`, `_check_apply`, `pam_settings`, `nextAuthStep`, the QML runner (16D)
   - `Session._current_waiter_runs`, `_say` (16B/16C)
   - the card's `pinSubmitted`, `pinRequested`, `syncFromFlow`
 - Produces:
-  - `keys.Reading.client_pin: bool | None`, `keys.parse_client_pin(info) -> bool | None`, `keys.plugged_pin_set() -> bool | None`
+  - `keys.Reading.client_pin: bool | None`, `keys.parse_client_pin(info) -> bool | None`, `keys.plugged_reading() -> (plug, client_pin) | None`, `keys.plugged_pin_set() -> bool | None`
   - `wrong_pin.reread(retries, plug, event, action, requester) -> keys.Reading | None` (the one wrong-PIN rule; the watchdog and the companion call it)
-  - `pam_edit.Pin = Literal["required", "off"]`, `pin_of(text) -> Pin | None`, `pin_problems(text)`, `set_pin(text, pin)`, `after_pin_problems(before, after, pin)`
-  - `pam_edit.needs_apply_action` also true for a single `pam_u2f` (FIDO2 alone)
-  - `auth_apply.parse(argv) -> (order | None, pin | None) | None`, `auth_apply.apply(order, root, owner, out, pin=None)`
-  - CLI `auth-turn pam-pin` prints `"<required|off|n/a> <set|unset|unknown>"`
+  - `pam_edit.Pin = Literal["required", "off"]`, `pin_of(text) -> Pin | None`, `authfile_of(text) -> str | None`, `pin_problems(text)`, `set_pin(text, pin)`, `after_pin_problems(before, after, pin)`
+  - `auth_apply.parse(argv, mode="apply"|"pin-off") -> (order | None, pin | None) | None`, `auth_apply.apply(order, root, owner, out, pin=None)`, `auth_apply.pin_off_problems(text, root, owner)`
+  - `system_apply.PIN_OFF_ACTION = "org.ntw.auth-prompts.pin-off"`, `PIN_OFF_HELPER`
+  - CLI `auth-turn pam-settings` adds `"pin": "required"|"off"|null, "pinOnReady", "pinOffReady", "keyPin": "set"|"unset"|"unknown", "keyPlug": str`
   - `system_checks.security_key_pin_setting()`
   - companion stdin word `pin-failed`; stdout `"pinRetries": int` (-1 unknown) on every line
-  - JS as listed under Files
+  - JS: `nextPinStep(o)`, `pinRefusalPending(o)`, `pinTriesNote`, `pinAnswerFailed({pinSubmitted, responseRequired, prompt, failed, message})`, `pinSetting`, `PIN_OFF_HELPER`
 
 - [ ] **Step 1: Write the failing tests**
 
@@ -4111,7 +4618,7 @@ Modify the other test files and the polkit model test (a unified diff against th
 
 ```diff
 diff --git a/tests/test_auth_apply.py b/tests/test_auth_apply.py
-index 446b959..620a485 100644
+index 66517b2..084ca93 100644
 --- a/tests/test_auth_apply.py
 +++ b/tests/test_auth_apply.py
 @@ -4,6 +4,7 @@ auth-prompts-apply (strict argv, root only, the installer's safety), and its pol
@@ -4122,53 +4629,78 @@ index 446b959..620a485 100644
  import subprocess
  import xml.etree.ElementTree as ET
  from pathlib import Path
-@@ -28,7 +29,7 @@ from conftest import (
- from pam_waiter import waiter_line
- 
+@@ -30,7 +31,7 @@ from pam_waiter import waiter_line
  if TYPE_CHECKING:
+     from collections.abc import Callable
+ 
 -    from pam_edit import Order
 +    from pam_edit import Order, Pin
  
  HELPER = Path(__file__).resolve().parent.parent / "bin/auth-prompts-apply"
  KEY_FIRST, FINGER_FIRST = FIDO2_AFTER_FINGERPRINT, FINGERPRINT_AND_FIDO2
-@@ -186,7 +187,10 @@ def test_a_wrong_result_is_never_written(tmp_path: Path, monkeypatch: pytest.Mon
+@@ -188,7 +189,11 @@ def test_a_wrong_result_is_never_written(tmp_path: Path, monkeypatch: pytest.Mon
                                    ["--order", "key-first", "--order", "finger-first"], ["key-first", "--order"],
                                    ["--order", "key-first", "--root", "/tmp"], ["--root", "/tmp", "--order", "key-first"],
                                    ["-h"], ["--help"], ["--order", ""], ["--order", "key-first\n"],
 -                                  ["--order", "/etc/pam.d/polkit-1"], ["--ORDER", "key-first"]])
 +                                  ["--order", "/etc/pam.d/polkit-1"], ["--ORDER", "key-first"],
 +                                  ["--pin"], ["--pin", "on"], ["--pin", "Required"], ["--pin", "required", "x"],
-+                                  ["--pin", "required", "--pin", "off"], ["--order", "key-first", "--pin"],
-+                                  ["--pin", "off", "--order"], ["--pin=off"], ["--pin", "off", "--root", "/tmp"]])
++                                  ["--pin", "required", "--pin", "required"], ["--order", "key-first", "--pin"],
++                                  ["--pin", "off"], ["--order", "key-first", "--pin", "off"],    # spec v2.6
++                                  ["--pin", "off", "--order"], ["--pin=required"], ["--pin", "required", "--root", "/tmp"]])
  def test_every_other_argv_exits_2_before_reading_anything(argv: list[str], monkeypatch: pytest.MonkeyPatch,
                                                            capsys: pytest.CaptureFixture[str]) -> None:
      def never(*_a: object, **_k: object) -> int:
-@@ -233,3 +237,91 @@ def test_the_policy_allows_exactly_the_helper_in_the_active_session() -> None:
-     assert exec_path == system_apply.APPLY_HELPER == "/usr/local/lib/omarchy-auth-prompts/bin/auth-prompts-apply"
-     assert system_apply.FILES["bin/auth-prompts-apply"] == ("bin/auth-prompts-apply", 0o755)
-     assert system_apply.POLICY_PATH == "usr/share/polkit-1/actions/org.ntw.auth-prompts.apply-order.policy"
+@@ -342,3 +347,164 @@ def test_the_file_is_read_and_written_as_utf8_whatever_the_locale(tmp_path: Path
+     monkeypatch.setenv("PYTHONIOENCODING", "ascii")
+     assert auth_apply.apply("key-first", root, owner=os.getuid(), out=lambda _: None) == 0
+     assert (root / system_apply.PAM).read_bytes().decode("utf-8").endswith("# Schlüssel zuerst\n")
 +
 +
-+# ---- spec v2.5: --pin --------------------------------------------------------------------------
++# ---- spec v2.5/v2.6: the PIN, split by security direction ---------------------------------------
 +
 +@pytest.mark.parametrize(("argv", "parsed"), [
 +    (["--order", "key-first"], ("key-first", None)),
 +    (["--pin", "required"], (None, "required")),
-+    (["--pin", "off"], (None, "off")),
-+    (["--order", "finger-first", "--pin", "off"], ("finger-first", "off")),
++    (["--order", "finger-first", "--pin", "required"], ("finger-first", "required")),
 +    (["--pin", "required", "--order", "key-first"], ("key-first", "required")),
 +])
-+def test_the_accepted_argvs(argv: list[str], parsed: tuple[str | None, str | None]) -> None:
++def test_the_apply_helpers_argvs(argv: list[str], parsed: tuple[str | None, str | None]) -> None:
 +    assert auth_apply.parse(argv) == parsed
 +
 +
-+PIN_LINE = "auth      sufficient pam_u2f.so cue pinverification=1 authfile=/etc/fido2/fido2"
++@pytest.mark.parametrize("argv", [[], ["--pin", "off"], ["off"], ["--order", "key-first"], ["-h"], [""]])
++def test_the_pin_off_helper_takes_no_argument(argv: list[str]) -> None:
++    """auth-prompts-pin-off: the only way to turn the PIN off; its mode comes from the program pkexec
++    ran (its launcher), so the passwordless helper can never be asked to weaken anything."""
++    assert auth_apply.parse(argv, "pin-off") == ((None, "off") if argv == [] else None)
++    assert auth_apply.parse(["--pin", "off"], "apply") is None
++
++
++@pytest.mark.skipif(os.geteuid() == 0, reason="the not-root refusal")
++def test_the_launchers_fix_the_mode() -> None:
++    def run(program: str, *args: str) -> int:
++        return subprocess.run([str(HELPER.parent / program), *args], capture_output=True, timeout=30, check=False,
++                              stdin=subprocess.DEVNULL).returncode
++
++    assert run("auth-prompts-apply", "--pin", "off") == 2            # never through the passwordless helper
++    assert run("auth-prompts-pin-off", "--pin", "off") == 2
++    assert run("auth-prompts-pin-off") == 1                          # not root: refused before any read
++    assert run("auth-prompts-apply", "--pin", "required") == 1
++
++
++def authfile(root: Path, data: str = "ntw:key,pub,es256,+presence\n") -> Path:
++    path = root / "etc/fido2/fido2"
++    path.parent.mkdir(parents=True, exist_ok=True)
++    path.write_text(data)
++    path.chmod(0o600)
++    return path
 +
 +
 +@pytest.mark.parametrize("original", [FIDO2_ONLY, FINGER_FIRST, KEY_FIRST])
 +@pytest.mark.parametrize("ours", [False, True])
 +def test_pin_on_and_off_changes_exactly_the_option(tmp_path: Path, original: str, ours: bool) -> None:
-+    """The PIN part works for FIDO2-only files too; only `pinverification=1` changes."""
++    """The PIN works for FIDO2-only files too; only `pinverification=1` changes."""
 +    off = installed(original) if ours else original
 +    on = off.replace(OMARCHY_U2F, OMARCHY_U2F + " pinverification=1")
 +    assert pam_edit.pin_of(off) == "off"
@@ -4176,11 +4708,27 @@ index 446b959..620a485 100644
 +    assert pam_edit.set_pin(on, "off") == off
 +    assert pam_edit.after_pin_problems(off, on, "required") == []
 +    root = pam_root(tmp_path, off)
++    authfile(root)
 +    assert auth_apply.apply(None, root, owner=os.getuid(), out=lambda _: None, pin="required") == 0
 +    assert (root / system_apply.PAM).read_text() == on
 +    assert auth_apply.apply(None, root, owner=os.getuid(), out=lambda _: None, pin="off") == 0
 +    assert (root / system_apply.PAM).read_text() == off
 +    assert len(backups(root)) == 2
++
++
++def test_pin_off_refuses_while_a_credential_needs_the_pin_by_itself(tmp_path: Path) -> None:
++    """Review m7: pam_u2f asks for the PIN of a credential registered with +pin (pamu2fcfg -N) whatever
++    the line says; turning the line's PIN off would only claim to."""
++    on = FIDO2_ONLY.replace(OMARCHY_U2F, OMARCHY_U2F + " pinverification=1")
++    root = pam_root(tmp_path, on)
++    authfile(root, "ntw:key,pub,es256,+presence+pin\n")
++    said: list[str] = []
++    assert auth_apply.apply(None, root, owner=os.getuid(), out=said.append, pin="off") == 1
++    assert "registered with +pin" in said[0]
++    assert (root / system_apply.PAM).read_text() == on
++    (root / "etc/fido2/fido2").unlink()
++    assert auth_apply.apply(None, root, owner=os.getuid(), out=said.append, pin="off") == 1    # unreadable: refuse
++    assert "cannot read the authfile /etc/fido2/fido2" in said[-1]
 +
 +
 +@pytest.mark.parametrize("u2f", U2F_WITH_OPTIONS)
@@ -4211,12 +4759,15 @@ index 446b959..620a485 100644
 +
 +@pytest.mark.parametrize("text", [FINGERPRINT_ONLY, installed(FINGERPRINT_ONLY), FINGERPRINT_BEFORE_GATE,
 +                                  "auth required pam_unix.so\n", FIDO2_ONLY.replace("cue", "cue pinverification=0"),
-+                                  FIDO2_ONLY + f"{OMARCHY_U2F}\n", f"{waiter_line(3)}\n{FIDO2_ONLY}"])
++                                  FIDO2_ONLY + f"{OMARCHY_U2F}\n", f"{waiter_line(3)}\n{FIDO2_ONLY}",
++                                  FIDO2_ONLY.replace("sufficient pam_u2f", "required pam_u2f")])   # review m3
 +@pytest.mark.parametrize("pin", ["required", "off"])
-+def test_pin_refuses_every_file_without_one_pam_u2f_in_a_known_shape(tmp_path: Path, text: str, pin: Pin) -> None:
++def test_pin_refuses_every_file_without_one_sufficient_pam_u2f_in_a_known_shape(tmp_path: Path, text: str,
++                                                                               pin: Pin) -> None:
 +    assert pam_edit.pin_problems(text)
 +    assert pam_edit.set_pin(text, pin) == text
 +    root = pam_root(tmp_path, text)
++    authfile(root)
 +    assert auth_apply.apply(None, root, owner=os.getuid(), out=lambda _: None, pin=pin) == 1
 +    assert (root / system_apply.PAM).read_text() == text
 +    assert not (root / system_apply.BACKUPS).exists()
@@ -4235,59 +4786,144 @@ index 446b959..620a485 100644
 +    assert "a line changed beyond the PIN option" in pam_edit.after_pin_problems(FIDO2_ONLY, moved, "required")
 +    lost = on.replace("session   required pam_unix.so\n", "")
 +    assert "a line changed beyond the PIN option" in pam_edit.after_pin_problems(FIDO2_ONLY, lost, "required")
++
++
++def test_the_pin_off_action_needs_an_administrator_everywhere() -> None:
++    """Spec v2.6 (review B1): turning the PIN off weakens authentication: auth_admin, its own program."""
++    action_id = "org.ntw.auth-prompts.pin-off"
++    root = ET.fromstring(system_apply.policy_text(action_id).encode())
++    [action] = root.findall("action")
++    assert action.get("id") == action_id == system_apply.PIN_OFF_ACTION
++    defaults = action.find("defaults")
++    assert defaults is not None
++    assert {d.tag: d.text for d in defaults} == {"allow_any": "auth_admin", "allow_inactive": "auth_admin",
++                                                 "allow_active": "auth_admin"}
++    [exec_path] = [a.text for a in action.findall("annotate") if a.get("key") == "org.freedesktop.policykit.exec.path"]
++    assert exec_path == system_apply.PIN_OFF_HELPER == "/usr/local/lib/omarchy-auth-prompts/bin/auth-prompts-pin-off"
++    assert system_apply.FILES["bin/auth-prompts-pin-off"] == ("bin/auth-prompts-pin-off", 0o755)
++    helpers = [system_apply.ACTIONS[a][0] for a in system_apply.ACTIONS]
++    assert len(set(helpers)) == len(helpers)                       # one program per action: no argv matching
++
++
++BOTH_ACTIONS = ["org.ntw.auth-prompts.apply", "org.ntw.auth-prompts.pin-off"]
++
++
++@pytest.mark.parametrize(("text", "wanted"), [
++    (FIDO2_ONLY, BOTH_ACTIONS),                                    # the PIN, no order
++    (FINGER_FIRST, BOTH_ACTIONS),
++    (FINGERPRINT_ONLY, []),
++    (FIDO2_ONLY.replace("cue", "cue pinverification=0"), []),
++])
++def test_the_actions_installed_for_each_file(text: str, wanted: list[str]) -> None:
++    assert sorted(system_apply.wanted_actions(text)) == wanted
 diff --git a/tests/test_cli.py b/tests/test_cli.py
-index 4ae4d95..a3e1a73 100644
+index 6f18eee..e7ac510 100644
 --- a/tests/test_cli.py
 +++ b/tests/test_cli.py
-@@ -252,3 +252,30 @@ def test_pam_order_reads_the_polkit_file(tmp_path: Path, monkeypatch: pytest.Mon
-     pam.unlink()
-     assert auth_turn_cli.main(["pam-order"]) == 0
-     assert capsys.readouterr().out == "n/a\n"
-+
-+
-+def test_pam_pin_reads_the_line_and_the_keys_latest_reading(fake: FakeSystem, tmp_path: Path,
-+                                                            monkeypatch: pytest.MonkeyPatch,
-+                                                            capsys: pytest.CaptureFixture[str]) -> None:
-+    """Spec v2.5: the PIN on the pam_u2f line, and whether the plugged-in key has a PIN."""
+@@ -237,10 +237,12 @@ def test_no_type_checker_suppressions() -> None:
+     assert found == []
+ 
+ 
+-def test_pam_settings_says_what_the_apply_helper_would_do(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+-                                                          capsys: pytest.CaptureFixture[str]) -> None:
+-    """Spec v2.4/v2.6 (review M3): the order, and whether the helper would apply one (its own rules,
+-    its action installed). The plugin never starts pkexec otherwise."""
++def test_pam_settings_says_what_the_helpers_would_do(fake: FakeSystem, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
++                                                     capsys: pytest.CaptureFixture[str]) -> None:
++    """Spec v2.4-v2.6 (review M3): the order and the PIN, whether each helper would change them (its
++    own rules, its action installed), and the plugged-in key's PIN. The plugin never starts pkexec
++    otherwise."""
 +    import keys
-+    from conftest import FIDO2_ONLY, FINGERPRINT_ONLY, OMARCHY_U2F
+     import pam_edit
+     import system_apply
+     from conftest import (
+@@ -248,12 +250,14 @@ def test_pam_settings_says_what_the_apply_helper_would_do(tmp_path: Path, monkey
+         FIDO2_ONLY,
+         FINGERPRINT_AND_FIDO2,
+         FINGERPRINT_ONLY,
++        OMARCHY_U2F,
+         omarchy_setup_fido2,
+     )
+ 
+     pam, root = tmp_path / "polkit-1", tmp_path / "root"
+     monkeypatch.setenv("OMARCHY_AUTH_PROMPTS_PAM_FILE", str(pam))
+     monkeypatch.setenv("OMARCHY_AUTH_PROMPTS_SYSTEM_ROOT", str(root))
++    nothing = {"keyPin": "unknown", "keyPlug": ""}
+ 
+     def said(text: str) -> dict[str, object]:
+         pam.write_text(text)
+@@ -261,19 +265,36 @@ def test_pam_settings_says_what_the_apply_helper_would_do(tmp_path: Path, monkey
+         data: dict[str, object] = json.loads(capsys.readouterr().out)
+         return data
+ 
+-    installed = pam_edit.insert(FINGERPRINT_AND_FIDO2)
+-    assert said(installed) == {"order": "finger-first", "orderReady": False}    # no action installed
+-    policy = root / system_apply.policy_path(system_apply.APPLY_ACTION)
+-    policy.parent.mkdir(parents=True)
+-    policy.write_text(system_apply.policy_text(system_apply.APPLY_ACTION))
+-    helper = root / system_apply.APPLY_HELPER.lstrip("/")
+-    helper.parent.mkdir(parents=True)
+-    helper.write_text("")
+-    assert said(installed) == {"order": "finger-first", "orderReady": True}
+-    assert said(pam_edit.insert(FIDO2_AFTER_FINGERPRINT)) == {"order": "key-first", "orderReady": True}
+-    assert said(FIDO2_ONLY) == {"order": None, "orderReady": False}
+-    # the review's case: FIDO2 set up over a fingerprint-only install: an order, but the helper would refuse
+-    assert said(omarchy_setup_fido2(pam_edit.insert(FINGERPRINT_ONLY))) == {"order": "key-first", "orderReady": False}
+-    pam.unlink()
+-    assert auth_turn_cli.main(["pam-settings"]) == 0
+-    assert json.loads(capsys.readouterr().out) == {"order": None, "orderReady": False}
++    def install_action(action: str) -> None:
++        policy = root / system_apply.policy_path(action)
++        policy.parent.mkdir(parents=True, exist_ok=True)
++        policy.write_text(system_apply.policy_text(action))
++        helper = root / system_apply.ACTIONS[action][0].lstrip("/")
++        helper.parent.mkdir(parents=True, exist_ok=True)
++        helper.write_text("")
 +
-+    pam = tmp_path / "polkit-1"
-+    monkeypatch.setenv("OMARCHY_AUTH_PROMPTS_PAM_FILE", str(pam))
-+
-+    def said(text: str) -> str:
-+        pam.write_text(text)
-+        assert auth_turn_cli.main(["pam-pin"]) == 0
-+        return capsys.readouterr().out
-+
-+    assert said(FIDO2_ONLY) == "off unknown\n"
-+    assert said(FIDO2_ONLY.replace(OMARCHY_U2F, OMARCHY_U2F + " pinverification=1")) == "required unknown\n"
-+    assert said(FINGERPRINT_ONLY) == "n/a unknown\n"
++    both = pam_edit.insert(FINGERPRINT_AND_FIDO2)
++    assert said(both) == {"order": "finger-first", "orderReady": False, "pin": "off", "pinOnReady": False,
++                          "pinOffReady": False, **nothing}                      # no action installed
++    install_action(system_apply.APPLY_ACTION)
++    assert said(both) == {"order": "finger-first", "orderReady": True, "pin": "off", "pinOnReady": True,
++                          "pinOffReady": False, **nothing}
++    assert said(pam_edit.insert(FIDO2_AFTER_FINGERPRINT))["order"] == "key-first"
++    fido2 = pam_edit.insert(FIDO2_ONLY)                                       # the PIN without an order
++    assert said(fido2) == {"order": None, "orderReady": False, "pin": "off", "pinOnReady": True,
++                           "pinOffReady": False, **nothing}
++    install_action(system_apply.PIN_OFF_ACTION)
++    on = fido2.replace(OMARCHY_U2F, OMARCHY_U2F + " pinverification=1")
++    assert said(on) == {"order": None, "orderReady": False, "pin": "required", "pinOnReady": False,
++                        "pinOffReady": True, **nothing}
++    assert said(FINGERPRINT_ONLY)["pin"] is None
++    # the review's case: FIDO2 set up over a fingerprint-only install: the helper would refuse both
++    late = said(omarchy_setup_fido2(pam_edit.insert(FINGERPRINT_ONLY)))
++    assert (late["order"], late["orderReady"], late["pinOnReady"]) == ("key-first", False, False)
 +    node = fake.hidraw("hidraw2", bytes([0x06, 0xD0, 0xF1]), usb=(3, 7))
 +    identity = keys.plug_identity(str(node))
 +    assert identity is not None
 +    keys.check_replug(keys.Reading(str(node), 8, *identity, client_pin=False))
-+    assert said(FIDO2_ONLY) == "off unset\n"
++    assert (said(fido2)["keyPin"], said(fido2)["keyPlug"]) == ("unset", identity[1])
 +    keys.check_replug(keys.Reading(str(node), 8, *identity, client_pin=True))
-+    assert said(FIDO2_ONLY) == "off set\n"
++    assert said(fido2)["keyPin"] == "set"
 diff --git a/tests/test_install_system.py b/tests/test_install_system.py
-index 5fb43b7..d6a42f8 100644
+index 3bc9c65..ce9242f 100644
 --- a/tests/test_install_system.py
 +++ b/tests/test_install_system.py
-@@ -500,7 +500,8 @@ def test_full_uninstall_removes_the_trial_service_and_check_reports_it(user_side
+@@ -500,7 +500,9 @@ def test_full_uninstall_removes_the_trial_service_and_check_reports_it(user_side
      monkeypatch.setattr(system_apply, "edit_pam", edit_then_forget)
      assert system_apply.main(["uninstall", "--root", str(user_side.root)]) == 0
      assert not trial.exists()
 -    assert synced == [trial.parent]           # the trial unlink's own directory fsync
-+    # the policy file's unlink (FIDO2 alone has the PIN action, spec v2.5), then the trial unlink's
-+    assert synced == [user_side.root / "usr/share/polkit-1/actions", trial.parent]
++    # the two polkit actions' unlinks (FIDO2 alone has the PIN's, spec v2.5/v2.6), then the trial unlink's
++    actions = user_side.root / system_apply.ACTIONS_DIR
++    assert synced == [actions, actions, trial.parent]
  
  
  def test_trial_remove_syncs_the_directory(user_side: Sys, monkeypatch: pytest.MonkeyPatch) -> None:
-@@ -665,22 +666,30 @@ def test_install_writes_the_order_action_only_with_a_key_and_a_reader(user_side:
-     assert policy(user_side).read_text() == system_apply.POLICY
+@@ -666,22 +668,36 @@ def test_install_writes_the_apply_action_only_with_something_to_apply(user_side:
      assert oct(policy(user_side).stat().st_mode & 0o777) == "0o644"
      assert (user_side.target / "bin/auth-prompts-apply").is_file()
+     assert system_apply.action_ready(user_side.root, system_apply.APPLY_ACTION)
 -    assert f"ok   {policy(user_side)} (order now: finger-first)" in out.lines
 +    assert f"ok   {policy(user_side)} (order now: finger-first, PIN: off)" in out.lines
      # the helper, as installed, puts the key first (run in-process: tests are not root)
@@ -4302,25 +4938,31 @@ index 5fb43b7..d6a42f8 100644
      assert user_side.pam.read_text() == FIDO2_AFTER_FINGERPRINT   # uninstall leaves the chosen order
  
  
--def test_no_order_action_with_fido2_alone(user_side: Sys) -> None:
+-def test_no_apply_action_with_one_method(user_side: Sys) -> None:
 -    install.system_install(home=user_side.home, out=Out())
-+def test_the_action_with_fido2_alone_is_for_the_pin_and_none_with_the_reader_alone(user_side: Sys) -> None:
-+    """Spec v2.5: the PIN part works for FIDO2-only files; the order part still needs both methods."""
++def test_fido2_alone_gets_both_pin_actions_and_the_reader_alone_none(user_side: Sys) -> None:
++    """Spec v2.5/v2.6: the PIN works for FIDO2-only files (on: apply; off: pin-off); the order part
++    still needs both methods."""
 +    out = Out()
 +    install.system_install(home=user_side.home, out=out)          # FIDO2 alone
-+    assert policy(user_side).read_text() == system_apply.POLICY
++    pin_off = policy(user_side, system_apply.PIN_OFF_ACTION)
++    assert policy(user_side).read_text() == system_apply.policy_text(system_apply.APPLY_ACTION)
++    assert pin_off.read_text() == system_apply.policy_text(system_apply.PIN_OFF_ACTION)
 +    assert f"ok   {policy(user_side)} (order now: n/a, PIN: off)" in out.lines
++    assert (user_side.target / "bin/auth-prompts-pin-off").is_file()
 +    install.system_uninstall(home=user_side.home, out=Out())
      assert not policy(user_side).exists()
 -    policy(user_side).parent.mkdir(parents=True)
++    assert not pin_off.exists()
 +    user_side.pam.write_text(FINGERPRINT_ONLY)
 +    install.system_install(home=user_side.home, out=Out())
-+    assert not policy(user_side).exists()                        # nothing for the helper to change
++    assert not policy(user_side).exists()                        # nothing for the helpers to change
++    assert not pin_off.exists()
 +    policy(user_side).parent.mkdir(parents=True, exist_ok=True)
-     policy(user_side).write_text(system_apply.POLICY)
+     policy(user_side).write_text(system_apply.policy_text(system_apply.APPLY_ACTION))
      out = Out()
      install.system_check(home=user_side.home, out=out)
-@@ -697,6 +706,11 @@ def test_check_reports_a_missing_action_and_an_order_mismatch(user_side: Sys) ->
+@@ -698,6 +714,17 @@ def test_check_reports_a_missing_action_and_an_order_mismatch(user_side: Sys) ->
      install.system_check(home=user_side.home, out=out)
      assert ("warn [polkit] auth-order is key-first but /etc/pam.d/polkit-1 is finger-first (the polkit plugin "
              "applies it when no request is active)") in out.lines
@@ -4329,11 +4971,17 @@ index 5fb43b7..d6a42f8 100644
 +    install.system_check(home=user_side.home, out=out)
 +    assert ("warn [polkit] security-key-pin is required but the pam_u2f line is off (the polkit plugin "
 +            "applies it when no request is active)") in out.lines
++    user_side.pam.write_text(user_side.pam.read_text().replace("pam_u2f.so cue", "pam_u2f.so cue pinverification=1"))
++    config.write_text('[polkit]\nsecurity-key-pin = "off"\n')
++    out = Out()
++    install.system_check(home=user_side.home, out=out)
++    assert any(line.startswith("warn [polkit] security-key-pin is off but the pam_u2f line requires the PIN: "
++                               "turning it off needs an administrator") for line in out.lines)
      policy(user_side).unlink()
      out = Out()
      assert install.system_check(home=user_side.home, out=out) == 1
 diff --git a/tests/test_keys_args.py b/tests/test_keys_args.py
-index 4166dd6..6bc5a7f 100644
+index 9602b3e..8082894 100644
 --- a/tests/test_keys_args.py
 +++ b/tests/test_keys_args.py
 @@ -58,13 +58,39 @@ def test_parse_the_fingerprint_facts() -> None:
@@ -4409,45 +5057,45 @@ index 1177060..dc78fc4 100644
      summary = args[5]
      assert summary.startswith("SSH login waiting · next in line · auth-")
 diff --git a/tests/test_polkit_auth_order_wiring.py b/tests/test_polkit_auth_order_wiring.py
-index 4d54276..029d615 100644
+index 258e712..f05dbfd 100644
 --- a/tests/test_polkit_auth_order_wiring.py
 +++ b/tests/test_polkit_auth_order_wiring.py
-@@ -19,5 +19,34 @@ def test_the_auth_order_runs_the_helper_once_and_never_during_a_request() -> Non
-     applied = QML[QML.index("id: authOrderApplyProc"):QML.index("id: authOrderNoticeProc")]
-     assert "PolkitModel.authOrderNotice(root.authOrderPending, exitCode)" in applied
-     assert "authOrderProbe.running = true" not in applied            # the result never re-runs it
--    assert "root.checkAuthOrder()" in body("onIsActiveChanged")
-+    assert "root.checkAuthSettings()" in body("onIsActiveChanged")      # 16E: the order and the PIN
-     assert "onAuthOrderSettingChanged: checkAuthOrder()" in QML
+@@ -11,6 +11,7 @@ from test_polkit_card_wiring import QML, body
+ def test_the_settings_come_from_the_users_own_file_never_a_theme() -> None:
+     """Review M1: Color.shellValues merges the theme's shell.toml; only userShellValues is the user's."""
+     assert 'Color.userShellValues["polkit.auth-order"]' in QML
++    assert 'Color.userShellValues["polkit.security-key-pin"]' in QML
+     assert not re.search(r'Color\.shellValues\["polkit\.(auth-order|security-key-pin)"\]', QML)
+ 
+ 
+@@ -39,3 +40,27 @@ def test_programs_by_absolute_path_and_notices_without_a_shell() -> None:
+     """Review m8: pkexec and the notifier are not looked up on the user's PATH."""
+     assert "Quickshell.execDetached([PolkitModel.NOTIFY," in body("postAuthNotice")
+     assert '"pkexec"' not in QML.split("Spec v2.4/v2.6", 1)[1]
 +
 +
-+def test_the_pin_setting_is_applied_once_never_during_a_request_and_refused_without_a_key_pin() -> None:
-+    """Spec v2.5."""
-+    check = body("checkAuthPin")
-+    assert 'authPinSetting === "" || InstallPaths.authTurn === "" || polkitAgent.isActive' in check
-+    assert "authPinAttempted === authPinSetting" in check
-+    assert "authOrderProbe.running || authOrderApplyProc.running" in check   # one helper at a time
-+    assert "authPinProbe.running || authPinApplyProc.running" in body("checkAuthOrder")
-+    probe = QML[QML.index("id: authPinProbe"):QML.index("id: authPinApplyProc")]
-+    assert "command: [InstallPaths.authTurn, \"pam-pin\"]" in probe
-+    assert "active: polkitAgent.isActive" in probe
-+    refuse = probe[probe.index('if (action === "refuse")'):probe.index("root.authPinPending = pin")]
-+    assert "PolkitModel.authPinRefusedNotice()" in refuse
-+    assert "authPinApplyProc" not in refuse                          # refused: the helper never runs
-+    assert probe.index("root.authPinAttempted = pin") < probe.index('if (action === "refuse")')
-+    applied = QML[QML.index("id: authPinApplyProc"):QML.index("id: authPinNoticeProc")]
-+    assert "PolkitModel.authPinNotice(root.authPinPending, exitCode)" in applied
-+    assert "root.checkAuthSettings()" in body("onIsActiveChanged")
-+    assert "onAuthPinSettingChanged: checkAuthPin()" in QML
++def test_the_pin_setting_runs_through_the_same_steps() -> None:
++    """Spec v2.5/v2.6: what this shell applied is remembered (a later drift is noticed, never silently
++    re-applied), and a refusal keeps the plugin checking until the key's reading changes."""
++    assert "return {order: authOrderSetting, pin: authPinSetting}" in body("authSettings")
++    assert "onAuthPinSettingChanged: checkAuthSettings()" in QML
++    probe = QML[QML.index("id: authProbe"):QML.index("id: authStepProc")]
++    assert "applied: root.authApplied" in probe
++    assert "root.authRefusalPending = PolkitModel.pinRefusalPending(state)" in probe
++    step = QML[QML.index("id: authStepProc"):QML.index("PolkitAgent {")]
++    assert step.index("if (exitCode === 0) {") < step.index("ok[root.authStep.key] = root.authStep.value")
++    assert "running: root.authRefusalPending" in QML
++    assert "auth-prompts-pin-off" not in QML                               # the plugin never runs it
 +
 +
 +def test_the_pin_tries_line_and_the_wrong_pin_word() -> None:
 +    assert "companionPinRetries = msg.pinRetries" in body("companionSaid")
 +    assert "companionPinRetries = -1" in body("resetSnapshot")
-+    assert "pin: pinRequested && !errorFlash ? PolkitModel.pinTriesNote(companionPinRetries, securityKeyDeviceCount) : null" in QML
++    assert ("pin: pinRequested && !errorFlash ? PolkitModel.pinTriesNote(companionPinRetries, "
++            "securityKeyDeviceCount) : null") in QML
 +    sync = body("syncFromFlow")
 +    assert sync.index('pc.send("pin-failed")') < sync.index("if (responseRequired) {")   # before pinSubmitted resets
-+    assert "PolkitModel.pinAnswerFailed({pinSubmitted: pinSubmitted" in sync
++    assert "prompt: currentPrompt, failed: failed, message: currentSupplementary" in sync
 diff --git a/tests/test_polkit_session.py b/tests/test_polkit_session.py
 index 26e7ff1..36d0c0b 100644
 --- a/tests/test_polkit_session.py
@@ -4561,14 +5209,14 @@ index 26e7ff1..36d0c0b 100644
 
 ```diff
 diff --git a/polkit-dialog/test-model.js b/polkit-dialog/test-model.js
-index b80c281..597f34a 100644
+index 1b14c14..1581e29 100644
 --- a/polkit-dialog/test-model.js
 +++ b/polkit-dialog/test-model.js
-@@ -310,4 +310,42 @@ check(m.authOrderNotice("key-first", 0).summary, "Security key first for polkit"
- check(m.authOrderNotice("finger-first", 0).urgency, "normal", "success is normal")
- check(m.authOrderNotice("finger-first", 126).urgency, "critical", "a failure is critical")
- check(m.authOrderNotice("finger-first", 126).body.indexOf("exited 126") !== -1, true, "a failure says the exit")
-+// spec v2.5: the polkit PIN
+@@ -315,4 +315,64 @@ check(m.authStepNotice(run, 0).urgency, "normal", "success is normal")
+ check(m.authStepNotice(run, 126).urgency, "critical", "a failure is critical")
+ check(m.authStepNotice(run, 126).body.indexOf("/usr/local/lib/omarchy-auth-prompts/bin/auth-prompts-apply --order key-first exited 126") === 0, true, "a failure names the real command")
+ check(m.authStepNotice(run, -1).body.indexOf("could not be started") !== -1, true, "a failed start")
++// spec v2.5/v2.6: the polkit PIN
 +const askpass = require("../ssh-askpass/plugin/AskpassModel.js")
 +for (const n of [-1, 0, 1, 2, 3, 4, 8, 99]) for (const k of [0, 1, 2])
 +  check(JSON.stringify(m.pinTriesNote(n, k)), JSON.stringify(askpass.pinNote(n, k)), "the SSH card's wording: " + n + "/" + k)
@@ -4583,29 +5231,51 @@ index b80c281..597f34a 100644
 +check(m.cardMessages({pin: {text: "", level: "none"}}).length, 0, "no tries: no line")
 +check(m.pinAnswerFailed({pinSubmitted: true, responseRequired: true, prompt: "Password: "}), true, "PIN, then the password prompt")
 +check(m.pinAnswerFailed({pinSubmitted: true, failed: true}), true, "PIN, then a failure")
++check(m.pinAnswerFailed({pinSubmitted: true, message: "Place your finger on the fingerprint reader"}), true, "review m5: key first, then the reader")
++check(m.pinAnswerFailed({pinSubmitted: true, message: "Please touch the FIDO authenticator."}), false, "the touch after a right PIN")
 +check(m.pinAnswerFailed({pinSubmitted: true, responseRequired: true, prompt: "Please enter the PIN: "}), false, "another PIN prompt")
-+check(m.pinAnswerFailed({pinSubmitted: true, responseRequired: false}), false, "the touch request")
 +check(m.pinAnswerFailed({pinSubmitted: false, failed: true}), false, "no PIN answer")
 +check(m.pinSetting(" Required "), "required", "pin setting")
 +check(m.pinSetting("on"), "", "anything else: leave the file alone")
-+check(JSON.stringify(m.pamPin("off unset\n")), JSON.stringify({file: "off", key: "unset"}), "pam-pin output")
-+check(JSON.stringify(m.pamPin("n/a unknown")), JSON.stringify({file: "", key: "unknown"}), "no pam_u2f")
-+check(JSON.stringify(m.pamPin("Traceback")), JSON.stringify({file: "", key: "unknown"}), "a failure")
-+const pin = (o) => m.authPinAction(Object.assign({setting: "required", current: "off set", active: false, attempted: ""}, o))
-+check(pin({}), "apply", "a mismatch, a key with a PIN: apply")
-+check(pin({current: "off unknown"}), "apply", "no reading of the key: apply (PAM still falls back to the password)")
-+check(pin({current: "off unset"}), "refuse", "the plugged-in key has no PIN: refuse")
-+check(pin({setting: "off", current: "required unset"}), "apply", "turning it off is never refused")
-+check(pin({current: "required set"}), "", "already so")
-+check(pin({current: "n/a set"}), "", "no pam_u2f line")
-+check(pin({active: true}), "", "never while a polkit request is active")
-+check(pin({attempted: "required"}), "", "once per setting value")
-+check(pin({attempted: "required", current: "off unset"}), "", "a refusal is said once too")
-+check(JSON.stringify(m.authPinCommand("off")), JSON.stringify(["pkexec", m.APPLY_HELPER, "--pin", "off"]), "the helper, --pin")
-+check(JSON.stringify(m.authPinCommand("x; rm")), JSON.stringify(["pkexec", m.APPLY_HELPER, "--pin", ""]), "never anything else")
-+check(m.authPinNotice("required", 0).summary, "Security key PIN on for polkit", "success")
-+check(m.authPinNotice("required", 1).urgency, "critical", "a failure")
-+check(m.authPinRefusedNotice().summary, "Polkit PIN not turned on: your security key has no PIN", "the refusal")
++const probe = (o) => m.authProbe(JSON.stringify(Object.assign({order: null, orderReady: false, pin: "off", pinOnReady: true,
++  pinOffReady: true, keyPin: "set", keyPlug: "boot:3:7"}, o)))
++check(JSON.stringify(m.authProbe("Traceback")), JSON.stringify({order: "", orderReady: false, pin: "", pinOnReady: false,
++  pinOffReady: false, keyPin: "unknown", keyPlug: ""}), "a failed probe: nothing to do")
++const pin = (o) => m.nextAuthStep(Object.assign({settings: {pin: "required"}, probe: probe({}), active: false, attempted: {}, applied: {}}, o))
++check(pin({}).kind + " " + pin({}).command.join(" "), "run /usr/bin/pkexec /usr/local/lib/omarchy-auth-prompts/bin/auth-prompts-apply --pin required",
++      "review ruling 3: a FIDO2-only file (no order): the PIN applies on its own")
++check(pin({probe: probe({keyPin: "unknown"})}).kind, "run", "no reading of the key: apply (PAM still falls back to the password)")
++check(pin({probe: probe({pinOnReady: false})}).kind, "", "the helper would refuse, or no action: never pkexec")
++check(pin({active: true}).kind, "", "never while a polkit request is active")
++check(pin({attempted: {pin: "required"}}).kind, "", "once per value: no retry loop")
++check(pin({probe: probe({pin: "required"})}).kind, "", "already so")
++check(pin({probe: probe({pin: ""})}).kind, "", "no pam_u2f line")
++const refused = pin({probe: probe({keyPin: "unset"})})
++check(refused.kind + " " + refused.key + " " + refused.value, "notify pinRefused boot:3:7|unset", "the key has no PIN: refuse, say why")
++check(refused.notice.summary, "Polkit PIN not turned on: your security key has no PIN", "the refusal")
++check(pin({probe: probe({keyPin: "unset"}), attempted: {pinRefused: "boot:3:7|unset"}}).kind, "", "said once per plug and reading")
++check(pin({probe: probe({keyPin: "unset", keyPlug: "boot:3:8"}), attempted: {pinRefused: "boot:3:7|unset"}}).kind, "notify", "review m4: another plug: said again")
++check(pin({probe: probe({keyPin: "set"}), attempted: {pinRefused: "boot:3:7|unset"}}).kind, "run", "review m4: a PIN set since: applied")
++check(m.pinRefusalPending({settings: {pin: "required"}, probe: probe({keyPin: "unset"})}), true, "a refusal keeps the plugin checking")
++check(m.pinRefusalPending({settings: {pin: "required"}, probe: probe({})}), false, "nothing pending")
++const drift = pin({applied: {pin: "required"}})
++check(drift.kind + " " + drift.notice.urgency, "notify critical", "review B1: turned off since this shell turned it on: a critical notice")
++check(drift.notice.summary, "The polkit PIN was turned off outside your settings", "the drift notice")
++check(pin({applied: {pin: "required"}, attempted: {pinDrift: "notified"}}).kind, "", "said once, never re-applied silently")
++const off = pin({settings: {pin: "off"}, probe: probe({pin: "required"})})
++check(off.kind, "notify", "ruling 1: off weakens: the plugin never runs it")
++check(off.notice.body.indexOf("pkexec /usr/local/lib/omarchy-auth-prompts/bin/auth-prompts-pin-off") !== -1, true, "it says how an administrator does")
++check(JSON.stringify(off).indexOf("--pin") === -1 && JSON.stringify(off).indexOf("command") === -1, true, "no command at all")
++check(pin({settings: {pin: "off"}, probe: probe({pin: "required"}), attempted: {pinOff: "notified"}}).kind, "", "said once")
++check(pin({settings: {pin: "off"}, probe: probe({pin: "required", pinOffReady: false})}).notice.body.indexOf("install.py install --system") !== -1, true, "no helper: say so")
++// ruling 3: each setting on its own
++const both = {settings: {order: "key-first", pin: "required"}, probe: probe({order: "finger-first", orderReady: true}), active: false, applied: {}}
++check(m.nextAuthStep(Object.assign({attempted: {}}, both)).key, "order", "the order first")
++check(m.nextAuthStep(Object.assign({attempted: {order: "key-first"}}, both)).key, "pin", "then the PIN, without waiting for anything")
++check(m.nextAuthStep(Object.assign({attempted: {}}, both, {probe: probe({order: "key-first", orderReady: true})})).key, "pin", "an order already right never blocks the PIN (review M2)")
++check(m.nextAuthStep(Object.assign({attempted: {}}, both, {probe: probe({order: "finger-first", orderReady: false})})).key, "pin", "an order the helper would refuse never blocks the PIN")
++check(m.nextAuthStep(Object.assign({attempted: {}}, both, {settings: {order: "key-first", pin: "off"}, probe: probe({order: "finger-first", orderReady: true, pin: "required"})})).key, "order", "the PIN never blocks the order")
++check(m.authStepNotice(pin({}), 0).summary, "Security key PIN on for polkit", "success")
  console.log(passed + " model tests pass")
 ```
 
@@ -4621,8 +5291,13 @@ OMARCHY_AUTH_PROMPTS_TEST=1 uv run pytest -q -n auto tests/test_keys_args.py tes
 
 Expected:
 - `tests/test_wrong_pin.py`: 1 collection error (`ModuleNotFoundError: No module named 'wrong_pin'`).
-- `tests/test_auth_apply.py`: `32 failed, 78 passed`. These are the `--pin` argvs, which still parse as an order, `AttributeError: module 'auth_apply' has no attribute 'parse'`, and `apply() got an unexpected keyword argument 'pin'`.
-- The third run: `16 failed, 156 passed`. These are `parse_client_pin`/`plugged_pin_set`/`client_pin`, the FIDO2-only action and the `PIN:` part of `--check`, `pam-pin`, `pinRetries` and the PIN Harness tests, and the PIN wiring. The rewritten gate test already passes, because it is the test that was flaky.
+- `tests/test_auth_apply.py`: `44 failed, 88 passed`. The failures are:
+  - the `--pin` argvs, which still parse as an order;
+  - `parse()` with a mode;
+  - `apply() got an unexpected keyword argument 'pin'`;
+  - `PIN_OFF_ACTION`;
+  - the missing `auth-prompts-pin-off` launcher.
+- The third run: `16 failed, 159 passed`. These are `parse_client_pin`/`plugged_pin_set`/`client_pin`, the FIDO2-only actions and the PIN parts of `--check`, the `pam-settings` PIN fields, `pinRetries` and the PIN Harness tests, and the PIN wiring. The rewritten gate test already passes, because it is the test that was flaky.
 - The JS run stops at `TypeError: m.pinTriesNote is not a function`.
 
 - [ ] **Step 3: Implement**
@@ -4654,11 +5329,29 @@ def reread(retries: int, plug: str, event: str, action: str, requester: str) -> 
     return reading
 ```
 
+Create `bin/auth-prompts-pin-off` and make it executable (`chmod 0755 bin/auth-prompts-pin-off`):
+
+```python
+#!/usr/bin/python3 -I
+"""auth-prompts-pin-off: the root helper that turns the polkit PIN off. Its own program, so polkit
+can ask for an administrator (org.ntw.auth-prompts.pin-off, auth_admin) while auth-prompts-apply,
+which only keeps or strengthens authentication, needs no password. The logic is in lib/auth_apply.py."""
+
+import sys
+from pathlib import Path
+
+sys.path[:0] = [str(Path(__file__).resolve().parent.parent / d) for d in ("lib", "polkit-dialog")]
+
+from auth_apply import main  # noqa: E402
+
+sys.exit(main(sys.argv[1:], mode="pin-off"))
+```
+
 `lib/keys.py`, `lib/watchdog.py` and `lib/pam_edit.py` (a unified diff; `git apply` takes it as is):
 
 ```diff
 diff --git a/lib/keys.py b/lib/keys.py
-index d139abf..ae22d5c 100644
+index fd0945f..0095793 100644
 --- a/lib/keys.py
 +++ b/lib/keys.py
 @@ -10,6 +10,9 @@ The same record keeps the latest reading's fingerprint facts (spec v2.2): `bio`
@@ -4678,8 +5371,8 @@ index d139abf..ae22d5c 100644
 +    client_pin: bool | None = None   # `clientPin` (a PIN is set) / `noclientPin` (none); None: no PIN support
  
  
- def devices() -> list[str]:
-@@ -84,6 +88,16 @@ def parse_bio(info: str) -> bool:
+ REAL_SYSFS_HIDRAW = "/sys/class/hidraw"
+@@ -91,6 +95,16 @@ def parse_bio(info: str) -> bool:
      return m is not None and "bioEnroll" in (o.strip() for o in m.group(1).split(","))
  
  
@@ -4696,7 +5389,7 @@ index d139abf..ae22d5c 100644
  def parse_aaguid(info: str) -> str | None:
      m = _AAGUID.search(info)
      return m.group(1) if m else None
-@@ -127,7 +141,7 @@ def single_device_reading() -> Reading | None:
+@@ -134,7 +148,7 @@ def single_device_reading() -> Reading | None:
          return None
      usb, plug = identity if identity is not None else ("", "")
      return Reading(device=found[0], retries=retries, usb=usb, plug=plug, bio=parse_bio(info),
@@ -4705,7 +5398,7 @@ index d139abf..ae22d5c 100644
  
  
  def _store() -> Path:
-@@ -147,19 +161,34 @@ def _records() -> dict[str, object]:
+@@ -154,19 +168,44 @@ def _records() -> dict[str, object]:
      return {}
  
  
@@ -4737,6 +5430,16 @@ index d139abf..ae22d5c 100644
 +    return rec is not None and rec.get("bio") is True
 +
 +
++def plugged_reading() -> tuple[str, bool | None] | None:
++    """(this plug-in's identity, its latest reading's PIN state) of the one plugged-in FIDO device,
++    or None (no reading for this plug-in, two keys or none)."""
++    rec = _plugged_record()
++    if rec is None:
++        return None
++    plug, value = rec.get("plug"), rec.get("client_pin")
++    return (plug if isinstance(plug, str) else "", value if isinstance(value, bool) else None)
++
++
 +def plugged_pin_set() -> bool | None:
 +    """Whether the one plugged-in FIDO device's latest reading (the gate's or the polkit companion's),
 +    during this plug-in, said a PIN is set: True, False (`noclientPin`), or None (no reading, no PIN
@@ -4747,7 +5450,7 @@ index d139abf..ae22d5c 100644
  
  
  def check_replug(reading: Reading) -> bool:
-@@ -178,6 +207,8 @@ def check_replug(reading: Reading) -> bool:
+@@ -185,6 +224,8 @@ def check_replug(reading: Reading) -> bool:
      record: dict[str, object] = {"plug": reading.plug, "baseline": baseline, "bio": reading.bio}
      if reading.uv_retries is not None:
          record["uv_retries"] = reading.uv_retries
@@ -4757,7 +5460,7 @@ index d139abf..ae22d5c 100644
      try:
          path.parent.mkdir(parents=True, exist_ok=True)
 diff --git a/lib/pam_edit.py b/lib/pam_edit.py
-index 6ea0b98..6a510fc 100644
+index acd87a2..b67c37e 100644
 --- a/lib/pam_edit.py
 +++ b/lib/pam_edit.py
 @@ -10,6 +10,7 @@ line (a backup restore would undo Omarchy's later edits).
@@ -4776,13 +5479,13 @@ index 6ea0b98..6a510fc 100644
  
  # Modules that talk to the user or use the key: above our line, one runs before the waiter can hold
  # it back, so a request never waits hidden.
-@@ -200,8 +202,81 @@ def order_of(text: str) -> Order | None:
+@@ -200,8 +202,91 @@ def order_of(text: str) -> Order | None:
  
  def needs_apply_action(text: str) -> bool:
      """Whether the apply helper has anything it could do to this file (its polkit action is installed
 -    only then): a key / fingerprint order to choose."""
 -    return order_of(text) is not None
-+    only then): a key / fingerprint order to choose, or a pam_u2f whose PIN can be turned on or off."""
++    only then): a key / fingerprint order to choose, or a pam_u2f whose PIN can be turned on."""
 +    return order_of(text) is not None or pin_of(text) is not None
 +
 +
@@ -4808,6 +5511,16 @@ index 6ea0b98..6a510fc 100644
 +    if not options:
 +        return "off"
 +    return "required" if options == [PIN_OPTION] else None
++
++
++def authfile_of(text: str) -> str | None:
++    """The `authfile=` of the pam_u2f line (an absolute path), when there is one."""
++    for line in text.splitlines():
++        f = pam_fields(line) if is_u2f_line(line) else None
++        for arg in f[3] if f is not None else []:
++            if arg.startswith("authfile=") and arg[len("authfile="):].startswith("/"):
++                return arg[len("authfile="):]
++    return None
 +
 +
 +def pin_problems(text: str) -> list[str]:
@@ -4888,52 +5601,75 @@ index 3a71fb7..5221ddc 100644
  def _key_taken(tl: TurnList, debounce: keyuse.Debounce) -> list[KeyBusy]:
 ```
 
-The helper, `lib/auth_apply.py` and `bin/auth-prompts-apply` (a unified diff; `git apply` takes it as is):
+The helpers, `lib/auth_apply.py`, `bin/auth-prompts-apply`, `lib/system_apply.py` and `pyproject.toml` (a unified diff; `git apply` takes it as is):
 
 ```diff
 diff --git a/bin/auth-prompts-apply b/bin/auth-prompts-apply
-index 5fa01fe..5d8b185 100755
+index 5fa01fe..724ca2a 100755
 --- a/bin/auth-prompts-apply
 +++ b/bin/auth-prompts-apply
 @@ -1,5 +1,5 @@
  #!/usr/bin/python3 -I
 -"""auth-prompts-apply: the root helper behind [polkit] auth-order; the logic is in lib/auth_apply.py."""
-+"""auth-prompts-apply: the root helper behind [polkit] auth-order and security-key-pin; the logic is in lib/auth_apply.py."""
++"""auth-prompts-apply: the root helper behind [polkit] auth-order and turning the security-key PIN on; the logic is in lib/auth_apply.py."""
  
  import sys
  from pathlib import Path
 diff --git a/lib/auth_apply.py b/lib/auth_apply.py
-index 3f802c3..bc1ea5d 100644
+index 702e24a..9aa51f8 100644
 --- a/lib/auth_apply.py
 +++ b/lib/auth_apply.py
-@@ -1,18 +1,23 @@
- """auth-prompts-apply: change how /etc/pam.d/polkit-1 asks for the security key and the fingerprint
+@@ -1,19 +1,26 @@
+-"""auth-prompts-apply: change how /etc/pam.d/polkit-1 asks for the security key and the fingerprint
 -reader, from the user's [polkit] settings (spec v2.4: auth-order). Installed root-owned with the
-+reader, from the user's [polkit] settings (spec v2.4: auth-order; v2.5: security-key-pin). Installed root-owned with the
- waiter (install.py --system) and run through pkexec: the polkit action
- org.ntw.auth-prompts.apply-order (exec.path = this helper, allow_active yes) needs no password in
- the active session.
+-waiter (install.py --system) and run through pkexec: the polkit action
+-org.ntw.auth-prompts.apply (exec.path = this helper, allow_active yes) needs no password in the
+-active session, so it only ever makes changes that do not weaken authentication (spec v2.6).
++"""The root helpers behind the [polkit] settings (spec v2.4 auth-order, v2.5 security-key-pin, v2.6
++helper authorization). Installed root-owned with the waiter (install.py --system), run through
++pkexec. Two programs, one polkit action each, split by security direction; which one runs is the
++program pkexec ran (its realpath matched the action's exec.path), never an argument or the
++environment:
  
-   auth-prompts-apply --order key-first|finger-first
-+  auth-prompts-apply --pin required|off
-+  auth-prompts-apply --order key-first|finger-first --pin required|off   (either order of the two)
+-  auth-prompts-apply --order key-first|finger-first
++  auth-prompts-apply --order key-first|finger-first          org.ntw.auth-prompts.apply
++  auth-prompts-apply --pin required                          (allow_active yes: changes that keep
++  auth-prompts-apply --order key-first|finger-first --pin required    or strengthen authentication)
++  auth-prompts-pin-off                                       org.ntw.auth-prompts.pin-off
++                                                             (auth_admin: the PIN off weakens it)
  
 -Exactly that argv; anything else exits 2 before anything is read. Not root: exit 1. It reads and
-+Exactly those argvs; anything else exits 2 before anything is read. Not root: exit 1. It reads and
- writes only /etc/pam.d/polkit-1 (a regular root-owned file, not writable by group or others) and
- the backup directory, with the installer's own safety (system_apply.edit_pam): the file must be a
- known shape with both pam_u2f and the clamshell gate + pam_fprintd pair (pam_edit.order_problems),
- the new text is checked before it is written, a backup is taken, temp + fsync + rename + directory
- fsync, and a failed post-condition puts the backup back. Only the known lines move, verbatim, and
+-writes only /etc/pam.d/polkit-1 (a regular root-owned file, not writable by group or others) and
+-the backup directory, under the installer's lock and with its own safety (system_apply.edit_pam): the file must be a
+-known shape with both pam_u2f and the clamshell gate + pam_fprintd pair (pam_edit.order_problems),
+-the new text is checked before it is written, a backup is taken, temp + fsync + rename + directory
+-fsync, and a failed post-condition puts the backup back. Only the known lines move, verbatim, and
 -our line's N is rewritten; nothing else in the file changes. No path comes from the caller or the
-+our line's N is rewritten; nothing else in the file changes. `--pin` needs a single pam_u2f line in a
-+known shape (FIDO2 alone is enough; pam_edit.pin_problems) and adds or removes exactly
-+`pinverification=1` on it; with both options the order is applied first, then the PIN, each a
-+checked edit of its own. No path comes from the caller or the
- environment.
+-environment.
++Exactly those argvs (the two options of the first in either order); anything else, `--pin off`
++included, exits 2 before anything is read. Not root: exit 1. They read and write only
++/etc/pam.d/polkit-1 (a regular root-owned file, not writable by group or others), the backup
++directory and the lock, under the installer's lock and with its safety (system_apply.edit_pam): the
++file must be a known shape the step fits (pam_edit.order_problems: both pam_u2f and the clamshell gate
+++ pam_fprintd pair; pam_edit.pin_problems: one `sufficient` pam_u2f), the new text is checked before
++it is written, a backup is taken, temp + fsync + rename + directory fsync, and a failed post-
++condition puts the backup back. Only the known lines move, verbatim, our line's N is rewritten, and
++exactly `pinverification=1` is added or removed. auth-prompts-pin-off also refuses while a
++credential in the line's authfile requires a PIN by itself (`+pin`, pamu2fcfg -N: pam_u2f asks for the
++PIN whatever the line says). No path comes from the caller or the environment.
  """
  
-@@ -29,14 +34,20 @@ import system_apply
+ from __future__ import annotations
+@@ -21,7 +28,7 @@ from __future__ import annotations
+ import os
+ import sys
+ from pathlib import Path
+-from typing import TYPE_CHECKING
++from typing import TYPE_CHECKING, Literal
+ 
+ import pam_edit
+ import system_apply
+@@ -29,14 +36,21 @@ import system_apply
  if TYPE_CHECKING:
      from collections.abc import Callable
  
@@ -4942,10 +5678,11 @@ index 3f802c3..bc1ea5d 100644
  
 -USAGE = "usage: auth-prompts-apply --order key-first|finger-first"
 +USAGE = ("usage: auth-prompts-apply --order key-first|finger-first\n"
-+         "       auth-prompts-apply --pin required|off\n"
-+         "       auth-prompts-apply --order key-first|finger-first --pin required|off")
++         "       auth-prompts-apply --pin required\n"
++         "       auth-prompts-apply --order key-first|finger-first --pin required\n"
++         "       auth-prompts-pin-off   (turning the PIN off needs an administrator)")
 +ORDERS: dict[str, Order] = {"key-first": "key-first", "finger-first": "finger-first"}
-+PINS: dict[str, Pin] = {"required": "required", "off": "off"}
++type Mode = Literal["apply", "pin-off"]
  
  
 -def apply(order: Order, root: Path = Path("/"), owner: int = 0, out: Callable[[str], None] = print) -> int:
@@ -4959,113 +5696,225 @@ index 3f802c3..bc1ea5d 100644
      pam = root / system_apply.PAM
      problem = system_apply.pam_file_problem(pam)
      if problem:
-@@ -46,33 +57,53 @@ def apply(order: Order, root: Path = Path("/"), owner: int = 0, out: Callable[[s
-     if st.st_uid != owner or st.st_mode & 0o022:
+@@ -47,33 +61,81 @@ def apply(order: Order, root: Path = Path("/"), owner: int = 0, out: Callable[[s
          out(f"{pam}: not owned by uid {owner} or writable by group/others; nothing changed")
          return 1
-+    if order is not None and _step(pam, root, out, pam_edit.order_problems,
-+                                   lambda t: pam_edit.reorder(t, order),
-+                                   lambda before, new: pam_edit.after_order_problems(before, new, order)) != 0:
-+        return 1
-+    if pin is not None and _step(pam, root, out, pam_edit.pin_problems, lambda t: pam_edit.set_pin(t, pin),
-+                                 lambda before, new: pam_edit.after_pin_problems(before, new, pin)) != 0:
-+        return 1
+     with system_apply.locked(root):            # one writer at a time: read, check, write, re-check
+-        try:
+-            text = system_apply.read_regular(pam).decode("utf-8")
+-        except (OSError, UnicodeDecodeError) as e:
+-            out(f"{pam}: cannot read it ({e}); nothing changed")
++        if order is not None and _step(pam, root, out, pam_edit.order_problems,
++                                       lambda t: pam_edit.reorder(t, order),
++                                       lambda before, new: pam_edit.after_order_problems(before, new, order)) != 0:
+             return 1
+-        found = pam_edit.order_problems(text)
+-        if found:
+-            out(f"{pam}: refusing: {'; '.join(found)}")
++        if pin is not None and _step(pam, root, out, lambda t: pin_off_problems(t, root, owner) if pin == "off"
++                                     else pam_edit.pin_problems(t), lambda t: pam_edit.set_pin(t, pin),
++                                     lambda before, new: pam_edit.after_pin_problems(before, new, pin)) != 0:
+             return 1
+-        ok = system_apply.edit_pam(root, lambda t: pam_edit.reorder(t, order),
+-                                   lambda new: pam_edit.after_order_problems(text, new, order), out)
+-    return 0 if ok else 1
 +    return 0
+ 
+ 
+-def main(argv: list[str]) -> int:
+-    if argv == ["--order", "key-first"]:
+-        order: Order = "key-first"
+-    elif argv == ["--order", "finger-first"]:
+-        order = "finger-first"
+-    else:
++def pin_off_problems(text: str, root: Path, owner: int) -> list[str]:
++    """pin_problems, and the authfile: a credential registered with `+pin` needs the PIN whatever the
++    line says, so turning it off would only claim to. The authfile is read as root (it is 0600)."""
++    found = pam_edit.pin_problems(text)
++    path = pam_edit.authfile_of(text)
++    if found or path is None:
++        return found
++    authfile = root / path.lstrip("/")
++    try:
++        st = authfile.lstat()
++        data = system_apply.read_regular(authfile).decode("utf-8", errors="replace")
++    except OSError as e:
++        return [f"cannot read the authfile {path} ({e})"]
++    if st.st_uid != owner:
++        return [f"the authfile {path} is not owned by uid {owner}"]
++    if "+pin" in data:
++        return [f"a credential in {path} was registered with +pin (pamu2fcfg -N): pam_u2f asks for its PIN "
++                "whatever the line says; register it again without -N first"]
++    return []
 +
 +
 +def _step(pam: Path, root: Path, out: Callable[[str], None], problems: Callable[[str], list[str]],
 +          change: Callable[[str], str], after: Callable[[str, str], list[str]]) -> int:
-     try:
-         text = system_apply.read_regular(pam).decode()
-     except (OSError, UnicodeDecodeError) as e:
-         out(f"{pam}: cannot read it ({e}); nothing changed")
-         return 1
--    found = pam_edit.order_problems(text)
++    try:
++        text = system_apply.read_regular(pam).decode("utf-8")
++    except (OSError, UnicodeDecodeError) as e:
++        out(f"{pam}: cannot read it ({e}); nothing changed")
++        return 1
 +    found = problems(text)
-     if found:
-         out(f"{pam}: refusing: {'; '.join(found)}")
-         return 1
--    ok = system_apply.edit_pam(root, lambda t: pam_edit.reorder(t, order),
--                               lambda new: pam_edit.after_order_problems(text, new, order), out)
--    return 0 if ok else 1
++    if found:
++        out(f"{pam}: refusing: {'; '.join(found)}")
++        return 1
 +    return 0 if system_apply.edit_pam(root, change, lambda new: after(text, new), out) else 1
 +
 +
-+def parse(argv: list[str]) -> tuple[Order | None, Pin | None] | None:
-+    """(order, pin) from exactly `--order X`, `--pin Y`, or both in either order; None for anything else."""
++def parse(argv: list[str], mode: Mode = "apply") -> tuple[Order | None, Pin | None] | None:
++    """(order, pin) for this program: auth-prompts-apply takes exactly `--order X`, `--pin required`,
++    or both in either order (never `--pin off`); auth-prompts-pin-off takes no argument. None for
++    anything else."""
++    if mode == "pin-off":
++        return (None, "off") if argv == [] else None
 +    if len(argv) not in (2, 4):
 +        return None
 +    pairs = dict(zip(argv[::2], argv[1::2], strict=True))
 +    if len(pairs) != len(argv) // 2 or not set(pairs) <= {"--order", "--pin"}:
 +        return None
 +    order, pin = pairs.get("--order"), pairs.get("--pin")
-+    if (order is not None and order not in ORDERS) or (pin is not None and pin not in PINS):
++    if (order is not None and order not in ORDERS) or (pin is not None and pin != "required"):
 +        return None
-+    return (ORDERS[order] if order is not None else None), (PINS[pin] if pin is not None else None)
- 
- 
- def main(argv: list[str]) -> int:
--    if argv == ["--order", "key-first"]:
--        order: Order = "key-first"
--    elif argv == ["--order", "finger-first"]:
--        order = "finger-first"
--    else:
-+    parsed = parse(argv)
++    return (ORDERS[order] if order is not None else None), ("required" if pin is not None else None)
++
++
++def main(argv: list[str], mode: Mode = "apply") -> int:
++    """`mode` is fixed by the launcher pkexec ran (bin/auth-prompts-apply or bin/auth-prompts-pin-off)."""
++    parsed = parse(argv, mode)
 +    if parsed is None:
          print(USAGE, file=sys.stderr)
          return 2
++    name = "auth-prompts-apply" if mode == "apply" else "auth-prompts-pin-off"
      if os.geteuid() != 0:
-         print("auth-prompts-apply: run it as root (through pkexec); nothing changed", file=sys.stderr)
+-        print("auth-prompts-apply: run it as root (through pkexec); nothing changed", file=sys.stderr)
++        print(f"{name}: run it as root (through pkexec); nothing changed", file=sys.stderr)
          return 1
      try:
 -        return apply(order)
 +        return apply(parsed[0], pin=parsed[1])
      except (OSError, ValueError) as e:
-         print(f"auth-prompts-apply: FAILED: {e}", file=sys.stderr)
+-        print(f"auth-prompts-apply: FAILED: {e}", file=sys.stderr)
++        print(f"{name}: FAILED: {e}", file=sys.stderr)
          return 1
+diff --git a/lib/system_apply.py b/lib/system_apply.py
+index 28270c7..af35223 100755
+--- a/lib/system_apply.py
++++ b/lib/system_apply.py
+@@ -14,7 +14,7 @@ uninstall, from the root-owned copy this script installs next to the waiter:
+ Install also writes the polkit action of each root helper while it has something to do in polkit-1
+ (spec v2.4, v2.6; ACTIONS, wanted_actions): /usr/share/polkit-1/actions/<id>.policy, exec.path = that
+ helper. org.ntw.auth-prompts.apply (auth-prompts-apply: the order, and turning the PIN on) is
+-allow_active yes. Uninstall removes them (and leaves the file's settings as they are).
++allow_active yes; org.ntw.auth-prompts.pin-off (auth-prompts-pin-off) is auth_admin everywhere. Uninstall removes them (and leaves the file's settings as they are).
+ 
+ Every change to polkit-1 holds an exclusive flock on /var/lib/omarchy-auth-prompts/apply.lock (the
+ helpers may run in parallel, without a password), writes through a temp file of its own, and keeps
+@@ -79,15 +79,19 @@ FILES: dict[str, tuple[str, int]] = {
+     "lib/system_apply.py": ("lib/system_apply.py", 0o644),
+     "bin/auth-prompts-apply": ("bin/auth-prompts-apply", 0o755),
+     "lib/auth_apply.py": ("lib/auth_apply.py", 0o644),
++    "bin/auth-prompts-pin-off": ("bin/auth-prompts-pin-off", 0o755),
+ }
+ # The polkit actions of the root helpers (spec v2.6: split by security direction). One action per
+ # helper program: pkexec matches `exec.path` against the realpath of the program it runs, so which
+ # action authorised a run is which program runs, never anything the caller passes.
+ APPLY_ACTION = "org.ntw.auth-prompts.apply"     # the order, and (v2.5) turning the PIN on: no password
+ APPLY_HELPER = f"/{TARGET}/bin/auth-prompts-apply"
++PIN_OFF_ACTION = "org.ntw.auth-prompts.pin-off"  # turning the PIN off: it weakens authentication
++PIN_OFF_HELPER = f"/{TARGET}/bin/auth-prompts-pin-off"
+ ACTIONS: dict[str, tuple[str, str, str]] = {    # id -> (helper, allow_active, description)
+     APPLY_ACTION: (APPLY_HELPER, "yes",
+                    "Put the security key or the fingerprint reader first, or require the security key PIN, for polkit"),
++    PIN_OFF_ACTION: (PIN_OFF_HELPER, "auth_admin", "Stop requiring the security key PIN for polkit"),
+ }
+ ACTIONS_DIR = "usr/share/polkit-1/actions"
+ 
+@@ -119,7 +123,12 @@ def policy_text(action: str) -> str:
+ 
+ def wanted_actions(polkit: str) -> set[str]:
+     """The actions whose helper has something to do in this polkit-1."""
+-    return {APPLY_ACTION} if pam_edit.needs_apply_action(polkit) else set()
++    wanted: set[str] = set()
++    if pam_edit.needs_apply_action(polkit):
++        wanted.add(APPLY_ACTION)
++    if pam_edit.pin_of(polkit) is not None:
++        wanted.add(PIN_OFF_ACTION)
++    return wanted
+ 
+ 
+ def write_policies(root: Path, polkit: str) -> None:
+diff --git a/pyproject.toml b/pyproject.toml
+index b579c2b..d9b18c2 100644
+--- a/pyproject.toml
++++ b/pyproject.toml
+@@ -22,7 +22,8 @@ testpaths = ["tests"]
+ target-version = "py314"
+ # The Python entry points in bin/ have no .py suffix; they are thin, the logic is in lib/.
+ extend-include = ["bin/yk-has-cred", "bin/auth-turn", "bin/omarchy-ssh-askpass", "bin/auth-turn-pam",
+-                  "bin/auth-prompts-apply"]
++                  "bin/auth-prompts-apply",
++                  "bin/auth-prompts-pin-off"]
+ extend-exclude = [
+     # Not in the gate, each for a reason (see README "Python and the gate"):
+     "polkit-dialog/fido-wait-free.py",        # replaced by the PAM turn waiter in project C
 ```
 
 `lib/system_checks.py`, `install.py`, `lib/auth_turn_cli.py` and the companion, `lib/polkit_session.py` (a unified diff; `git apply` takes it as is):
 
 ```diff
 diff --git a/install.py b/install.py
-index a52c874..7a67693 100755
+index fe48a64..df171a9 100755
 --- a/install.py
 +++ b/install.py
-@@ -1129,7 +1129,7 @@ def _check_apply(root: Path, text: str, out: Callable[[str], None]) -> int:
-         if written is not None:
-             out(f"warn {policy}: present, but the apply helper has nothing to change in polkit-1")
-     elif written == system_apply.POLICY:
--        out(f"ok   {policy} (order now: {order or 'n/a'})")
-+        out(f"ok   {policy} (order now: {order or 'n/a'}, PIN: {pam_edit.pin_of(text) or 'n/a'})")
-     else:
-         out(f"FAIL {policy}: {'missing' if written is None else 'differs'} (install.py install --system writes it)")
-         bad += 1
-@@ -1137,6 +1137,10 @@ def _check_apply(root: Path, text: str, out: Callable[[str], None]) -> int:
-     if wanted and order is not None and wanted != order:
-         out(f"warn [polkit] auth-order is {wanted} but /etc/pam.d/polkit-1 is {order} (the polkit plugin "
+@@ -92,6 +92,7 @@ RELEASE_FILES: list[str] = [
+     "bin/omarchy-ssh-askpass",
+     "bin/auth-turn-pam",
+     "bin/auth-prompts-apply",
++    "bin/auth-prompts-pin-off",
+     "ssh/omarchy-auth-prompts.conf.in",
+     "ssh-askpass/yk-ssh",
+     "ssh-askpass/plugin/shell.qml",
+@@ -1131,7 +1132,7 @@ def _check_apply(root: Path, text: str, out: Callable[[str], None]) -> int:
+             if written is not None:
+                 out(f"warn {policy}: present, but its helper has nothing to change in polkit-1")
+         elif written == system_apply.policy_text(action):
+-            out(f"ok   {policy} (order now: {order or 'n/a'})")
++            out(f"ok   {policy} (order now: {order or 'n/a'}, PIN: {pam_edit.pin_of(text) or 'n/a'})")
+         else:
+             out(f"FAIL {policy}: {'missing' if written is None else 'differs'} (install.py install --system "
+                 "writes it; until then the polkit plugin ignores the [polkit] settings)")
+@@ -1140,6 +1141,13 @@ def _check_apply(root: Path, text: str, out: Callable[[str], None]) -> int:
+     if setting and order is not None and setting != order:
+         out(f"warn [polkit] auth-order is {setting} but /etc/pam.d/polkit-1 is {order} (the polkit plugin "
              "applies it when no request is active)")
 +    pin, file_pin = system_checks.security_key_pin_setting(), pam_edit.pin_of(text)
-+    if pin and file_pin is not None and pin != file_pin:
-+        out(f"warn [polkit] security-key-pin is {pin} but the pam_u2f line is {file_pin} (the polkit plugin "
++    if pin == "required" and file_pin == "off":
++        out("warn [polkit] security-key-pin is required but the pam_u2f line is off (the polkit plugin "
 +            "applies it when no request is active)")
++    elif pin == "off" and file_pin == "required":
++        out(f"warn [polkit] security-key-pin is off but the pam_u2f line requires the PIN: turning it off needs "
++            f"an administrator: pkexec {system_apply.PIN_OFF_HELPER}")
      return bad
  
  
 diff --git a/lib/auth_turn_cli.py b/lib/auth_turn_cli.py
-index 32285e2..67e49bf 100644
+index 2007101..3c49c4a 100644
 --- a/lib/auth_turn_cli.py
 +++ b/lib/auth_turn_cli.py
-@@ -8,6 +8,8 @@
+@@ -7,8 +7,9 @@
+   list [--json]              entries by place, and the programs outside the list using the key
    cancel --seq N --start S   a waiting notification's click: cancel N if it still waits
    polkit-session             the polkit card's companion for one request (stdin/stdout protocol)
-   pam-order                  key-first | finger-first | n/a: /etc/pam.d/polkit-1's order (spec v2.4)
-+  pam-pin                    "<required|off|n/a> <set|unset|unknown>": the pam_u2f line's PIN, and
-+                             whether the plugged-in key has a PIN (its latest reading; spec v2.5)
+-  pam-settings               JSON: /etc/pam.d/polkit-1's order, and whether the apply helper would
+-                             change it (its own checks, its polkit action installed) (spec v2.4, v2.6)
++  pam-settings               JSON: /etc/pam.d/polkit-1's order and PIN, whether each helper would
++                             change them (its own checks, its polkit action installed), and whether
++                             the plugged-in key has a PIN (its latest reading) (spec v2.4-v2.6)
    ssh-gate LABEL HOST PORT   the Match exec gate (always exits 1)
    watchdog SEQ PID START     started by the gate, detached
    self-test                  exercise the list in a temporary directory (the installer runs it)
-@@ -23,6 +25,7 @@ import tempfile
+@@ -24,6 +25,7 @@ import tempfile
  from pathlib import Path
  
  import events
@@ -5073,25 +5922,30 @@ index 32285e2..67e49bf 100644
  import keyuse
  import notices
  import pam_edit
-@@ -69,6 +72,7 @@ def _parser() -> argparse.ArgumentParser:
-     c.add_argument("--start", type=int, required=True)
-     sub.add_parser("polkit-session")
-     sub.add_parser("pam-order")
-+    sub.add_parser("pam-pin")
-     sub.add_parser("self-test")
-     return p
+@@ -139,12 +141,21 @@ def pam_settings() -> dict[str, object]:
+     """What the polkit plugin needs before it runs a root helper (as the user: polkit-1 and the
+     policy files are world-readable): the file's order, and whether the helper would apply an order
+     (its own refusals: pam_edit.order_problems) with its action installed. The plugin never starts
+-    pkexec otherwise, so no unexpected admin card can appear."""
++    pkexec otherwise, so no unexpected admin card can appear. The PIN (spec v2.5): the line's
++    setting, whether turning it on would succeed, whether the pin-off helper is installed, and the
++    plugged-in key's PIN state and plug (the refusal is re-checked when either changes)."""
+     text = system_checks.pam_text()
+     root = settings.file("system-root")
+     apply_ready = system_apply.action_ready(root, system_apply.APPLY_ACTION)
++    pin = pam_edit.pin_of(text)
++    reading = keys.plugged_reading()
+     return {"order": pam_edit.order_of(text),
+-            "orderReady": apply_ready and pam_edit.order_of(text) is not None and not pam_edit.order_problems(text)}
++            "orderReady": apply_ready and pam_edit.order_of(text) is not None and not pam_edit.order_problems(text),
++            "pin": pin,
++            "pinOnReady": apply_ready and pin == "off" and not pam_edit.pin_problems(text),
++            "pinOffReady": system_apply.action_ready(root, system_apply.PIN_OFF_ACTION) and pin == "required",
++            "keyPin": {True: "set", False: "unset", None: "unknown"}[reading[1] if reading else None],
++            "keyPlug": reading[0] if reading else ""}
  
-@@ -151,6 +155,10 @@ def main(argv: list[str]) -> int:
-     if cmd == "pam-order":
-         print(pam_edit.order_of(system_checks.pam_text()) or "n/a")
-         return 0
-+    if cmd == "pam-pin":
-+        key = {True: "set", False: "unset", None: "unknown"}[keys.plugged_pin_set()]
-+        print(f"{pam_edit.pin_of(system_checks.pam_text()) or 'n/a'} {key}")
-+        return 0
-     tl = TurnList()
-     if cmd == "register":
-         print(tl.register(args.kind, args.pid, args.label, describe(args.pid))["seq"])
+ 
+ def main(argv: list[str]) -> int:
 diff --git a/lib/polkit_session.py b/lib/polkit_session.py
 index 890e9f4..97bcb09 100644
 --- a/lib/polkit_session.py
@@ -5262,7 +6116,7 @@ The card, `polkit-dialog/PolkitModel.js` and `polkit-dialog/PolkitAgent.qml` (a 
 
 ```diff
 diff --git a/polkit-dialog/PolkitAgent.qml b/polkit-dialog/PolkitAgent.qml
-index 341f552..9d76836 100644
+index 7b3599e..e28e158 100644
 --- a/polkit-dialog/PolkitAgent.qml
 +++ b/polkit-dialog/PolkitAgent.qml
 @@ -76,6 +76,8 @@ Item {
@@ -5296,7 +6150,7 @@ index 341f552..9d76836 100644
  
 +    // Spec v2.5: PAM moved on after a PIN answer: the companion re-reads the tries (wrong-PIN notice).
 +    if (PolkitModel.pinAnswerFailed({pinSubmitted: pinSubmitted, responseRequired: responseRequired,
-+                                     prompt: currentPrompt, failed: failed})) {
++                                     prompt: currentPrompt, failed: failed, message: currentSupplementary})) {
 +      pinSubmitted = false
 +      var pc = currentCompanion()
 +      if (pc) pc.send("pin-failed")
@@ -5313,99 +6167,63 @@ index 341f552..9d76836 100644
      if (msg.state === "cancelled") cancelFromCompanion(msg.reason)
      else companionState = msg.state
    }
-@@ -908,14 +921,72 @@ Item {
-   function checkAuthOrder() {
-     if (authOrderSetting === "" || InstallPaths.authTurn === "" || polkitAgent.isActive) return
-     if (authOrderAttempted === authOrderSetting || authOrderProbe.running || authOrderApplyProc.running) return
-+    if (authPinProbe.running || authPinApplyProc.running) return     // one helper at a time on the file
-     authOrderProbe.running = true
+@@ -903,13 +916,17 @@ Item {
+   // the user), then the next step (PolkitModel.nextAuthStep), then a new probe, until nothing is
+   // left. Never while a polkit request is active; each value once; results are notifications.
+   readonly property string authOrderSetting: PolkitModel.authOrderSetting(Color.userShellValues["polkit.auth-order"])
++  readonly property string authPinSetting: PolkitModel.pinSetting(Color.userShellValues["polkit.security-key-pin"])
++  property var authApplied: ({})
++  property bool authRefusalPending: false
+   property var authAttempted: ({})
+   property var authStep: ({})
+   property bool authStepStarted: false
+   onAuthOrderSettingChanged: checkAuthSettings()
++  onAuthPinSettingChanged: checkAuthSettings()
+ 
+   function authSettings() {
+-    return {order: authOrderSetting}
++    return {order: authOrderSetting, pin: authPinSetting}
    }
  
-+  // Spec v2.5: [polkit] security-key-pin, the same way: once per setting value, never while a
-+  // request is active, never while the order helper runs; refused when the key has no PIN.
-+  readonly property string authPinSetting: PolkitModel.pinSetting(Color.shellValues["polkit.security-key-pin"])
-+  property string authPinAttempted: ""
-+  property string authPinPending: ""
-+  onAuthPinSettingChanged: checkAuthPin()
-+
-+  function checkAuthSettings() {
-+    checkAuthOrder()
-+    checkAuthPin()
-+  }
-+
-+  function checkAuthPin() {
-+    if (authPinSetting === "" || InstallPaths.authTurn === "" || polkitAgent.isActive) return
-+    if (authPinAttempted === authPinSetting || authPinProbe.running || authPinApplyProc.running) return
-+    if (authOrderProbe.running || authOrderApplyProc.running) return
-+    authPinProbe.running = true
-+  }
-+
-+  Process {
-+    id: authPinProbe
-+    command: [InstallPaths.authTurn, "pam-pin"]
-+    stdout: StdioCollector { id: authPinProbeOut; waitForEnd: true }
-+    onExited: {
-+      var pin = root.authPinSetting
-+      var action = PolkitModel.authPinAction({setting: pin, current: authPinProbeOut.text,
-+                                              active: polkitAgent.isActive, attempted: root.authPinAttempted})
-+      if (action === "") return
-+      root.authPinAttempted = pin
-+      if (action === "refuse") {
-+        var r = PolkitModel.authPinRefusedNotice()
-+        console.log("omarchy polkit: security-key-pin required refused: the key has no PIN")
-+        authPinNoticeProc.command = ["omarchy-notification-send", "-u", r.urgency, r.summary, r.body]
-+        authPinNoticeProc.running = true
-+        return
-+      }
-+      root.authPinPending = pin
-+      authPinApplyProc.command = PolkitModel.authPinCommand(pin)
-+      authPinApplyProc.running = true
-+    }
-+  }
-+
-+  Process {
-+    id: authPinApplyProc
-+    onExited: (exitCode, exitStatus) => {
-+      var n = PolkitModel.authPinNotice(root.authPinPending, exitCode)
-+      console.log("omarchy polkit: security-key-pin " + root.authPinPending + ": exit " + exitCode)
-+      authPinNoticeProc.command = ["omarchy-notification-send", "-u", n.urgency, n.summary, n.body]
-+      authPinNoticeProc.running = true
-+      root.checkAuthOrder()
-+    }
-+  }
-+
-+  Process {
-+    id: authPinNoticeProc
-+  }
-+
-   Timer {
-     interval: 3000
-     running: true
-     repeat: false
--    onTriggered: root.checkAuthOrder()
+   function checkAuthSettings() {
+@@ -945,13 +962,22 @@ Item {
+     onTriggered: root.checkAuthSettings()
+   }
+ 
++  // A PIN refusal waits for the key's reading to change (a PIN set, then an ssh login reads it).
++  Timer {
++    interval: 60000
++    running: root.authRefusalPending
++    repeat: true
 +    onTriggered: root.checkAuthSettings()
-   }
- 
++  }
++
    Process {
-@@ -940,6 +1011,7 @@ Item {
-       console.log("omarchy polkit: auth-order " + root.authOrderPending + ": exit " + exitCode)
-       authOrderNoticeProc.command = ["omarchy-notification-send", "-u", n.urgency, n.summary, n.body]
-       authOrderNoticeProc.running = true
-+      root.checkAuthPin()
+     id: authProbe
+     command: [InstallPaths.authTurn, "pam-settings"]
+     stdout: StdioCollector { id: authProbeOut; waitForEnd: true }
+     onExited: {
+       var state = {settings: root.authSettings(), probe: PolkitModel.authProbe(authProbeOut.text),
+-                   active: polkitAgent.isActive, attempted: root.authAttempted}
++                   active: polkitAgent.isActive, attempted: root.authAttempted, applied: root.authApplied}
++      root.authRefusalPending = PolkitModel.pinRefusalPending(state)
+       root.runAuthStep(PolkitModel.nextAuthStep(state))
      }
    }
- 
-@@ -958,7 +1030,7 @@ Item {
-       else {
-         root.begunFlow = null
-         if (!root.closing) root.resetSnapshot()
--        root.checkAuthOrder()
-+        root.checkAuthSettings()
-       }
+@@ -961,6 +987,11 @@ Item {
+     onStarted: root.authStepStarted = true
+     onExited: (exitCode, exitStatus) => {
+       console.log("omarchy polkit: " + root.authStep.command.join(" ") + ": exit " + exitCode)
++      if (exitCode === 0) {
++        var ok = Object.assign({}, root.authApplied)
++        ok[root.authStep.key] = root.authStep.value
++        root.authApplied = ok
++      }
+       root.postAuthNotice(PolkitModel.authStepNotice(root.authStep, exitCode))
+       Qt.callLater(root.checkAuthSettings)
      }
-     onIsRegisteredChanged: {
 diff --git a/polkit-dialog/PolkitModel.js b/polkit-dialog/PolkitModel.js
-index 1e98128..cbef187 100644
+index 4b7f9fe..8e0131b 100644
 --- a/polkit-dialog/PolkitModel.js
 +++ b/polkit-dialog/PolkitModel.js
 @@ -353,6 +353,8 @@ function cardMessages(o) {
@@ -5427,12 +6245,58 @@ index 1e98128..cbef187 100644
  }
  
  // Whether the card (its window) is up. companion: "" (started, nothing said yet), "none" (no
-@@ -537,3 +540,82 @@ if (typeof module !== "undefined") {
-     authOrderNotice: authOrderNotice
+@@ -503,16 +506,22 @@ function authOrderSetting(value) {
+   return AUTH_ORDERS.indexOf(s) === -1 ? "" : s
+ }
+ 
+-// `auth-turn pam-settings` output -> {order, orderReady} ("" / false for anything unexpected).
++// `auth-turn pam-settings` output -> {order, orderReady, pin, pinOnReady, pinOffReady, keyPin, keyPlug}
++// ("" / false / "unknown" for anything unexpected).
+ function authProbe(text) {
+   var d = {}
+   try { d = JSON.parse(String(text || "")) || {} } catch (e) { d = {} }
+-  return {order: AUTH_ORDERS.indexOf(d.order) === -1 ? "" : d.order, orderReady: d.orderReady === true}
++  return {order: AUTH_ORDERS.indexOf(d.order) === -1 ? "" : d.order, orderReady: d.orderReady === true,
++          pin: ["required", "off"].indexOf(d.pin) === -1 ? "" : d.pin, pinOnReady: d.pinOnReady === true,
++          pinOffReady: d.pinOffReady === true,
++          keyPin: ["set", "unset"].indexOf(d.keyPin) === -1 ? "unknown" : d.keyPin,
++          keyPlug: typeof d.keyPlug === "string" ? d.keyPlug.substring(0, 200) : ""}
+ }
+ 
+ // The next thing to do, or {kind: ""}: {kind: "run", key, value, command} or {kind: "notify", key,
+-// value, notice}. `attempted` holds the value each key was last acted on; the runner records it, so
+-// nothing repeats (no retry loop) and each setting is decided on its own.
++// value, notice}. `attempted` holds the value each key was last acted on, `applied` what this shell
++// applied successfully; the runner records both, so nothing repeats (no retry loop) and each
++// setting is decided on its own (the order first, then the PIN: neither waits for the other).
+ function nextAuthStep(o) {
+   o = o || {}
+   var p = o.probe || authProbe("")
+@@ -521,7 +530,7 @@ function nextAuthStep(o) {
+   var order = authOrderSetting((o.settings || {}).order)
+   if (order !== "" && p.order !== "" && order !== p.order && p.orderReady && done.order !== order)
+     return {kind: "run", key: "order", value: order, command: [PKEXEC, APPLY_HELPER, "--order", order]}
+-  return {kind: ""}
++  return nextPinStep(o)
+ }
+ 
+ // The result notification of one helper run (exit -1: it could not be started).
+@@ -530,6 +539,9 @@ function authStepNotice(step, exitCode) {
+   if (exitCode === 0 && step.key === "order")
+     return {urgency: "normal", summary: (step.value === "key-first" ? "Security key" : "Fingerprint") + " first for polkit",
+             body: "The order in /etc/pam.d/polkit-1 now follows [polkit] auth-order."}
++  if (exitCode === 0 && step.key === "pin")
++    return {urgency: "normal", summary: "Security key PIN on for polkit",
++            body: "The pam_u2f line in /etc/pam.d/polkit-1 now asks for the PIN ([polkit] security-key-pin)."}
+   return {urgency: "critical", summary: "Could not change the polkit sign-in settings",
+           body: command + (exitCode < 0 ? " could not be started" : " exited " + exitCode) +
+                 ". It is not tried again until the setting changes; install.py install --system --check says why."}
+@@ -546,3 +558,91 @@ if (typeof module !== "undefined") {
+     authStepNotice: authStepNotice
    })
  }
 +
-+// ---- spec v2.5: the polkit PIN ([polkit] security-key-pin in shell.toml) -----------------------
++// ---- spec v2.5/v2.6: the polkit PIN ([polkit] security-key-pin in the user's shell.toml) --------
 +// The tries line under the PIN field: the SSH card's wording (AskpassModel.pinNote, a twin the model
 +// test compares), only with exactly one key plugged in.
 +function pinTriesNote(retries, keyCount) {
@@ -5443,15 +6307,20 @@ index 1e98128..cbef187 100644
 +  return {text: n + " PIN tries left", level: "muted"}
 +}
 +
-+// PAM moved on after a PIN answer: a failure, or a prompt that is not a PIN (pam_u2f gave up and
-+// pam_unix asks for the password). The companion then re-reads the tries ("pin-failed").
++// PAM moved on after a PIN answer: a failure, a prompt that is not a PIN (pam_u2f gave up and
++// pam_unix asks for the password), or the fingerprint reader's message (key first with a reader:
++// pam_fprintd runs next and only says "Place your finger..."). pam_u2f's own touch request after
++// a right PIN is none of these. The companion then re-reads the tries ("pin-failed").
 +function pinAnswerFailed(o) {
 +  o = o || {}
 +  if (!o.pinSubmitted) return false
-+  return !!o.failed || (!!o.responseRequired && !promptLooksSecurityKeyPin(o.prompt))
++  if (o.failed) return true
++  if (o.responseRequired && !promptLooksSecurityKeyPin(o.prompt)) return true
++  return String(o.message || "") !== "" && promptLooksFingerprint(o.message)
 +}
 +
 +var PIN_SETTINGS = ["required", "off"]
++var PIN_OFF_HELPER = "/usr/local/lib/omarchy-auth-prompts/bin/auth-prompts-pin-off"
 +
 +// The setting: "required", "off", or "" (unset or anything else: leave the file alone).
 +function pinSetting(value) {
@@ -5459,55 +6328,59 @@ index 1e98128..cbef187 100644
 +  return PIN_SETTINGS.indexOf(s) === -1 ? "" : s
 +}
 +
-+// `auth-turn pam-pin` output, "<required|off|n/a> <set|unset|unknown>": the pam_u2f line's PIN ("" for
-+// n/a or a failure) and whether the plugged-in key has a PIN set.
-+function pamPin(text) {
-+  var words = String(text || "").replace(/^\s+|\s+$/g, "").split(/\s+/)
-+  var file = PIN_SETTINGS.indexOf(words[0]) === -1 ? "" : words[0]
-+  var key = ["set", "unset", "unknown"].indexOf(words[1]) === -1 ? "unknown" : words[1]
-+  return {file: file, key: key}
++// The PIN's next step (nextAuthStep's second half; the order is decided on its own before it).
++// - "required" wanted, the file off:
++//   - turned off since this shell turned it on: a drift notice, never a silent re-apply;
++//   - the plugged-in key has no PIN (its latest reading, this plug): a refusal notice, once per plug
++//     and reading, and the plugin keeps checking, so a PIN set later is applied;
++//   - otherwise, when the passwordless helper would succeed: run it, once per value.
++// - "off" wanted, the file requiring it: that weakens authentication, so the plugin never runs it:
++//   a notice says how an administrator turns it off (auth-prompts-pin-off), once.
++function nextPinStep(o) {
++  var p = o.probe || authProbe("")
++  var done = o.attempted || {}
++  var applied = o.applied || {}
++  var want = pinSetting((o.settings || {}).pin)
++  if (want === "" || p.pin === "" || want === p.pin) return {kind: ""}
++  if (want === "off") {
++    if (done.pinOff === "notified") return {kind: ""}
++    return {kind: "notify", key: "pinOff", value: "notified", notice: {urgency: "normal",
++      summary: "Turning the polkit PIN off needs an administrator",
++      body: p.pinOffReady ? "[polkit] security-key-pin is off, but polkit still asks for the security key PIN. Run: pkexec " + PIN_OFF_HELPER
++                          : "[polkit] security-key-pin is off, but polkit still asks for the security key PIN, and the helper is not installed: install.py install --system"}}
++  }
++  if (applied.pin === "required") {
++    if (done.pinDrift === "notified") return {kind: ""}
++    return {kind: "notify", key: "pinDrift", value: "notified", notice: {urgency: "critical",
++      summary: "The polkit PIN was turned off outside your settings",
++      body: "/etc/pam.d/polkit-1 no longer asks for the security key PIN although [polkit] security-key-pin is required. It is not turned back on silently: find out who changed it, then restart the shell to apply the setting again."}}
++  }
++  if (p.keyPin === "unset") {
++    var refusal = p.keyPlug + "|unset"
++    if (done.pinRefused === refusal) return {kind: ""}
++    return {kind: "notify", key: "pinRefused", value: refusal, notice: {urgency: "critical",
++      summary: "Polkit PIN not turned on: your security key has no PIN",
++      body: "Set a PIN on the key (ykman fido access change-pin), then use the key once (an ssh login). The setting is applied as soon as its reading shows a PIN."}}
++  }
++  if (p.pinOnReady && done.pin !== "required")
++    return {kind: "run", key: "pin", value: "required", command: [PKEXEC, APPLY_HELPER, "--pin", "required"]}
++  return {kind: ""}
 +}
 +
-+// What to do now: "apply" (run the helper once), "refuse" (the setting wants a PIN but the plugged-in
-+// key has none: notify, change nothing), or "" (nothing). Never while a polkit request is active, and
-+// once per setting value (no retry loop).
-+function authPinAction(o) {
-+  o = o || {}
-+  var want = pinSetting(o.setting)
-+  var have = pamPin(o.current)
-+  if (want === "" || have.file === "" || want === have.file || o.active || o.attempted === want) return ""
-+  if (want === "required" && have.key === "unset") return "refuse"
-+  return "apply"
-+}
-+
-+function authPinCommand(pin) {
-+  return ["pkexec", APPLY_HELPER, "--pin", pinSetting(pin)]
-+}
-+
-+function authPinNotice(pin, exitCode) {
-+  if (exitCode === 0)
-+    return {urgency: "normal", summary: pin === "required" ? "Security key PIN on for polkit" : "Security key PIN off for polkit",
-+            body: "The pam_u2f line in /etc/pam.d/polkit-1 now follows [polkit] security-key-pin."}
-+  return {urgency: "critical", summary: "Could not change the polkit security key PIN",
-+          body: "auth-prompts-apply --pin " + pin + " exited " + exitCode +
-+                ". It is not tried again until the setting changes; install.py install --system --check says why."}
-+}
-+
-+function authPinRefusedNotice() {
-+  return {urgency: "critical", summary: "Polkit PIN not turned on: your security key has no PIN",
-+          body: "Set a PIN on the key first (ykman fido access change-pin), then plug it in again and use it once with ssh, or change [polkit] security-key-pin."}
++// A refusal is waiting for the key's reading to change: the plugin keeps checking.
++function pinRefusalPending(o) {
++  var p = (o || {}).probe || authProbe("")
++  return pinSetting(((o || {}).settings || {}).pin) === "required" && p.pin === "off" && p.keyPin === "unset"
 +}
 +
 +if (typeof module !== "undefined") {
 +  Object.assign(module.exports, {
++    PIN_OFF_HELPER: PIN_OFF_HELPER,
 +    pinTriesNote: pinTriesNote,
 +    pinAnswerFailed: pinAnswerFailed,
 +    pinSetting: pinSetting,
-+    pamPin: pamPin,
-+    authPinAction: authPinAction,
-+    authPinCommand: authPinCommand,
-+    authPinNotice: authPinNotice,
-+    authPinRefusedNotice: authPinRefusedNotice
++    nextPinStep: nextPinStep,
++    pinRefusalPending: pinRefusalPending
 +  })
 +}
 ```
@@ -5523,17 +6396,17 @@ make gate
 make test
 ```
 
-Expected: `qmlformat` silent with exit 0; `make gate` clean; `make test` passes with **+56 pytest and +56 polkit model tests**: `835 passed`, `280 model tests pass`, `86 askpass model tests pass`, `all passed`.
+Expected: `qmlformat` silent with exit 0; `make gate` clean; `make test` passes with **+71 pytest and +69 polkit model tests**: `865 passed`, `295 model tests pass`, `86 askpass model tests pass`, `all passed`.
 
 - [ ] **Step 5: Commit**
 
 ```bash
-git add lib/wrong_pin.py lib/keys.py lib/watchdog.py lib/pam_edit.py lib/auth_apply.py bin/auth-prompts-apply \
-        lib/system_checks.py install.py lib/auth_turn_cli.py lib/polkit_session.py \
-        polkit-dialog/PolkitModel.js polkit-dialog/PolkitAgent.qml polkit-dialog/test-model.js \
+git add lib/wrong_pin.py bin/auth-prompts-pin-off lib/keys.py lib/watchdog.py lib/pam_edit.py lib/auth_apply.py \
+        bin/auth-prompts-apply lib/system_apply.py pyproject.toml lib/system_checks.py install.py lib/auth_turn_cli.py \
+        lib/polkit_session.py polkit-dialog/PolkitModel.js polkit-dialog/PolkitAgent.qml polkit-dialog/test-model.js \
         tests/test_wrong_pin.py tests/test_keys_args.py tests/test_auth_apply.py tests/test_install_system.py \
         tests/test_cli.py tests/test_polkit_session.py tests/test_polkit_auth_order_wiring.py tests/test_gate.py
-git commit -q -m "C2 task 16E: the optional polkit PIN: the apply helper's --pin, the setting, the tries at the turn, the wrong-PIN notice
+git commit -q -m "C2 task 16E: the optional polkit PIN: on through the apply helper, off only through auth-prompts-pin-off (admin), the tries at the turn, the wrong-PIN notice
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 Claude-Session: https://claude.ai/code/session_01FXZUZBQoWgpbf6kY7bDzZm"
@@ -5541,7 +6414,7 @@ Claude-Session: https://claude.ai/code/session_01FXZUZBQoWgpbf6kY7bDzZm"
 
 ---
 
-## Self-review: spec v2.2 to v2.5 coverage
+## Self-review: spec v2.2 to v2.6 coverage
 
 | Spec v2.2 item | Where |
 |---|---|
@@ -5562,17 +6435,22 @@ Claude-Session: https://claude.ai/code/session_01FXZUZBQoWgpbf6kY7bDzZm"
 | Ruling: once appeared, the card stays until answered/cancelled | 16C `cardVisible` (`appeared`), `cardAppeared`; model tests "a waiting after the card appeared never hides it" etc.; `test_a_card_that_appeared_stays_until_the_request_ends` |
 | v2.3: a constant for 0.3 s; input guard on first show kept | `HOLD_BACK_MS`/`holdBackMs()` (test: 300, and shorter than the 400 ms guard); wiring test: `armInputGuard()` in `beginFlow` and `onDialogVisibleChanged` |
 | v2.4: setting `[polkit] auth-order`; unset leaves the file alone | 16D `authOrderSetting` (JS) and `system_checks.auth_order_setting`; model tests "anything else: leave the file alone", "unset" |
-| v2.4: root-owned helper, strict argv (`--order X`), reorders only the known lines, rewrites N, the installer's safety, anything else exits non-zero with no change | 16D `auth_apply` and `pam_edit.reorder`; `test_every_other_argv_exits_2_before_reading_anything` (18 argvs in 16D), `test_not_root_exits_1…`, `test_the_launcher_runs_main_with_strict_argv`, `test_apply_refuses_every_other_shape_and_changes_nothing` (8 files × 2 orders, FIDO2-only and fingerprint-only included), `test_apply_refuses_a_file_it_should_not_trust`, `test_a_wrong_result_is_never_written`, `test_apply_changes_the_order_with_a_backup`, `test_reorder_moves_the_pam_u2f_line_with_its_options_verbatim` |
-| v2.4: the polkit action (id, exec.path, allow_active yes, others auth_admin), installed by `--system` with both methods, removed by uninstall (the order stays), reported by `--check` | 16D `system_apply.POLICY`/`write_policy`; `test_the_policy_allows_exactly_the_helper…`, `test_install_writes_the_order_action_only_with_a_key_and_a_reader`, `test_no_order_action_with_fido2_alone`, `test_check_reports_a_missing_action_and_an_order_mismatch` |
-| v2.4: `auth-turn pam-order`; the plugin runs `pkexec <helper> <order>` once on a mismatch, notifies the result, no retry loop | 16D CLI test; `authOrderApply`/`authOrderCommand`/`authOrderNotice` model tests; `test_the_auth_order_runs_the_helper_once_and_never_during_a_request` |
+| v2.4: root-owned helper, strict argv (`--order X`), reorders only the known lines, rewrites N, the installer's safety, anything else exits non-zero with no change | 16D `auth_apply` and `pam_edit.reorder`; `test_every_other_argv_exits_2_before_reading_anything`, `test_not_root_exits_1…`, `test_the_launcher_runs_main_with_strict_argv`, `test_apply_refuses_every_other_shape_and_changes_nothing`, `test_apply_refuses_a_file_it_should_not_trust`, `test_a_wrong_result_is_never_written`, `test_apply_changes_the_order_with_a_backup`, `test_reorder_moves_the_pam_u2f_line_with_its_options_verbatim` |
+| v2.4/v2.6: the polkit action (`org.ntw.auth-prompts.apply`, exec.path, allow_active yes, others auth_admin), installed by `--system` while its helper has something to do, removed by uninstall (the order stays), reported by `--check` | 16D `system_apply.ACTIONS`/`policy_text`/`write_policies`/`action_ready`; `test_the_apply_action_allows_exactly_its_helper…`, `test_action_ready_needs_the_exact_policy_and_the_helper`, `test_install_writes_the_apply_action_only_with_something_to_apply`, `test_no_apply_action_with_one_method`, `test_check_reports_a_missing_action_and_an_order_mismatch` |
+| v2.4/v2.6: the plugin compares the file with the setting (`auth-turn pam-settings`, readiness included), runs `/usr/bin/pkexec <helper> --order <order>` once on a mismatch, notifies the result, no retry loop | 16D CLI test `test_pam_settings_says_what_the_apply_helper_would_do`; `nextAuthStep`/`authStepNotice` model tests; `test_one_probe_then_one_step_then_a_new_probe`, `test_programs_by_absolute_path_and_notices_without_a_shell` |
 | v2.4: the upstream idea documented | 16D Step 4 `docs/proposals/omarchy-pam-profiles.md` |
 | Requirement: `pam_u2f` with more options (`pinverification=1`, any order); only `cue` required | 16A `test_pam_u2f_with_more_options_in_any_order_is_the_same_shape` (3 shapes with pam_u2f × 3 option lines), the waiter run on the PIN line; 16D verbatim move |
 | v2.5: `[polkit] security-key-pin`; unset leaves the file alone; the line stays `sufficient` | 16E `pinSetting`, `security_key_pin_setting`; `set_pin` touches only the option (`test_pin_on_and_off_changes_exactly_the_option`) |
-| v2.5: `auth-prompts-apply --order … --pin …`, either alone, strict argv, exactly `pinverification=1`, same safety | 16E `auth_apply.parse` (`test_the_accepted_argvs`, 27 rejected argvs), `set_pin`/`after_pin_problems`, `test_pin_off_takes_out_only_the_option…`, `test_pin_goes_before_a_trailing_comment`, `test_order_and_pin_together`, `test_pin_refuses_every_file_without_one_pam_u2f…` (7 files × 2), `test_a_refused_order_applies_no_pin`, `test_pin_post_conditions_catch_any_other_change` |
-| v2.5: the PIN works for FIDO2-only files; the order needs both methods | 16E `needs_apply_action`; `test_the_action_with_fido2_alone_is_for_the_pin_and_none_with_the_reader_alone`, `test_pin_on_and_off_changes_exactly_the_option[FIDO2_ONLY]`, `test_a_refused_order_applies_no_pin` |
-| v2.5: the plugin applies a mismatch once, never during a request, notifies | 16E `authPinAction` model tests, `test_the_pin_setting_is_applied_once_never_during_a_request…` |
-| v2.5: refused when the plugged-in key has no PIN (latest reading of that plug) | 16E `parse_client_pin`, `plugged_pin_set` (`test_plugged_pin_set_reads_the_latest_reading_of_this_plug`), `pam-pin` (`test_pam_pin_reads_the_line_and_the_keys_latest_reading`), "the plugged-in key has no PIN: refuse" |
+| v2.5/v2.6: `auth-prompts-apply --order … --pin required` (either alone, strict argv) and `auth-prompts-pin-off` (no argument), exactly `pinverification=1`, same safety | 16E `auth_apply.parse(argv, mode)` (`test_the_apply_helpers_argvs`, `test_the_pin_off_helper_takes_no_argument`, `test_the_launchers_fix_the_mode`, 29 rejected argvs), `set_pin`/`after_pin_problems`, `test_pin_off_takes_out_only_the_option…`, `test_pin_goes_before_a_trailing_comment`, `test_order_and_pin_together`, `test_pin_refuses_every_file_without_one_sufficient_pam_u2f…` (8 files × 2), `test_a_refused_order_applies_no_pin`, `test_pin_post_conditions_catch_any_other_change` |
+| v2.5: the PIN works for FIDO2-only files; the order needs both methods | 16E `needs_apply_action`, `wanted_actions`; `test_fido2_alone_gets_both_pin_actions_and_the_reader_alone_none`, `test_the_actions_installed_for_each_file`, `test_pin_on_and_off_changes_exactly_the_option[FIDO2_ONLY]`, `test_a_refused_order_applies_no_pin`; model test "a FIDO2-only file (no order)" |
+| v2.5: the plugin applies a mismatch once, never during a request, notifies | 16E `nextPinStep` model tests, `test_the_pin_setting_runs_through_the_same_steps` |
+| v2.5: refused when the plugged-in key has no PIN (latest reading of that plug), re-checked when the reading changes | 16E `parse_client_pin`, `plugged_reading`/`plugged_pin_set` (`test_plugged_pin_set_reads_the_latest_reading_of_this_plug`), `pam-settings` `keyPin`/`keyPlug`, model tests "the key has no PIN: refuse", "review m4", `pinRefusalPending` |
 | v2.5: the companion reads the tries at the turn (one key, no PIN, no touch) before reporting turn; the card's PIN mode shows them like the SSH card | 16E `_read_tries` before the turn is written (`test_the_tries_are_read_at_the_turn_before_pam_u2f_runs_and_said`, `test_no_read_without_the_pin_or_without_a_waiter_holding_pam_u2f`, `test_a_failed_read_leaves_the_tries_unknown`), `pinTriesNote` twin test against `AskpassModel.pinNote` |
 | v2.5: wrong PIN on polkit: keep the turn, re-read (same plug), the notice + replug reminder at ≤ 3, as the watchdog does | 16E `wrong_pin.reread` shared (`test_the_watchdog_uses_the_shared_rule`, `test_a_drop_on_the_same_plug…`), `test_a_wrong_pin_rereads_inside_the_turn_with_the_shared_rule`, `pinAnswerFailed` model tests and the `pin-failed` wiring |
-| v2.5: uninstall removes the helper and the policy, leaves the file's PIN | 16D/16E `system_apply` uninstall (policy unlinked; `test_full_uninstall…` counts its directory fsync) |
+| v2.5: uninstall removes the helpers and the policies, leaves the file's PIN | 16D/16E `system_apply.remove_policies` (`test_full_uninstall…` counts both policies' directory fsyncs) |
 | Flaky `test_waiting_notification_is_critical_with_a_token_and_a_click` | 16E Step 1 (one file per notifier call; cause in 16E) |
+| v2.6: the passwordless action only applies the order or turns the PIN on; the PIN off has its own program and `auth_admin` action, never run by the plugin; drift is notified | 16E `test_the_pin_off_action_needs_an_administrator_everywhere`, `test_the_launchers_fix_the_mode`, model tests "review B1", "ruling 1" |
+| v2.6: settings from the user's own shell.toml only | 16D/16E `Color.userShellValues`; `test_the_settings_come_from_the_users_own_file_never_a_theme` |
+| v2.6: order and PIN each on their own | 16E model tests "review ruling 3", "review M2", "the PIN never blocks the order" |
+| v2.6: no pkexec unless the helper would succeed | 16D/16E `pam_settings` readiness; model tests "never pkexec" |
+| Review minors m1–m8 | see "Review answers" above |
