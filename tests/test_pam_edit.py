@@ -135,6 +135,49 @@ def test_a_different_n_is_not_our_shape(shape: str, original: str, n: int) -> No
         assert pam_edit.remove(text) == original                 # uninstall takes out any N of ours
 
 
+@pytest.mark.parametrize(("shape", "original", "n"), [o[:3] for o in OMARCHY])
+def test_one_skip_too_many_does_not_land_on_auth_pam_unix(shape: str, original: str, n: int) -> None:
+    """Review I1: the simulated jump counts auth entries only; N+1 runs past pam_unix (and never
+    "lands" on the account line below it)."""
+    assert pam_lands_on(f"{waiter_line(n + 1)}\n{original}", waiter_line(n + 1), 0) != "pam_unix.so"
+    assert pam_lands_on(f"{waiter_line(n + 1)}\n{original}", waiter_line(n + 1), 0) == "bad jump"
+    assert pam_lands_on(f"{waiter_line(n)}\n{original}", waiter_line(n), 0) == "pam_unix.so"
+
+
+@pytest.mark.parametrize(("shape", "original", "n"), [o[:3] for o in OMARCHY])
+def test_a_backslash_continuation_is_refused(shape: str, original: str, n: int) -> None:
+    """Review m3: Linux-PAM joins a line ending in a backslash with the next; no shape rule survives that."""
+    glued = original.replace("account   required pam_unix.so", "account   required pam_unix.so \\\n", 1)
+    assert glued != original
+    assert pam_edit.install_problems(pam_edit.analyse(glued))
+    assert pam_edit.insert(glued) == glued
+    assert pam_waiter.waiter_shape(f"{waiter_line(n)}\n{glued}") is None
+    assert pam_waiter.waiter_shape(f"{waiter_line(n)}\n{original}") == shape
+
+
+def test_a_gate_reader_or_u2f_line_outside_the_matched_shape_is_refused() -> None:
+    """Review m4: [ours N=2][gate][fprintd][unix] ... [u2f] asks the user again after the shape."""
+    text = f"{waiter_line(2)}\n{FINGERPRINT_ONLY}auth      sufficient pam_u2f.so cue\n"
+    assert pam_waiter.waiter_shape(f"{waiter_line(2)}\n{FINGERPRINT_ONLY}") == "fingerprint"
+    assert pam_waiter.waiter_shape(text) is None
+    assert "our line is not directly above a known shape" in pam_edit.after_install_problems(text)
+    gate_again = f"{waiter_line(1)}\n{FIDO2_ONLY}{OMARCHY_GATE}\n"
+    assert pam_waiter.waiter_shape(gate_again) is None
+
+
+@pytest.mark.parametrize("jump", ["[success=1 default=ignore]", "[success=done default=die]", "[default=2 ok=1]",
+                                  "[ok=done]"])
+@pytest.mark.parametrize(("shape", "original", "n"), [o[:3] for o in OMARCHY])
+def test_a_jump_control_above_our_line_counts_as_running_first(shape: str, original: str, n: int,
+                                                              jump: str) -> None:
+    """Review m5: a jump above may skip our line (or the shape): the card must not hide."""
+    text = f"auth      {jump} pam_succeed_if.so uid = 0\n{original}"
+    assert pam_edit.analyse(text).talker_first
+    assert pam_edit.analyse(pam_edit.insert(text)).talker_first
+    assert not pam_edit.analyse(original).talker_first
+    assert not pam_edit.analyse(f"auth      requisite pam_succeed_if.so uid = 0\n{original}").talker_first
+
+
 def test_removal_keeps_later_omarchy_edits() -> None:
     installed = pam_edit.insert(TOWER)
     edited = "auth      sufficient pam_fprintd.so\n" + installed       # omarchy-setup-security-fingerprint
@@ -240,7 +283,7 @@ def test_may_hide(fake: FakeSystem, tmp_path: Path, monkeypatch: pytest.MonkeyPa
     assert system_checks.may_hide(pam_edit.insert(FINGERPRINT_AND_FIDO2), local, pid) == (True, "")
     assert system_checks.may_hide(pam_edit.insert(FIDO2_AFTER_FINGERPRINT), local, pid) == (True, "")
     extra = pam_edit.insert(FINGERPRINT_ONLY) + "auth sufficient pam_u2f.so cue\n"   # asks outside our skip
-    assert system_checks.may_hide(extra, local, pid) == (False, "expected no pam_u2f auth line, found 1")
+    assert system_checks.may_hide(extra, local, pid) == (False, "the PAM waiter is not installed")
     pacman(tmp_path, "0.3.2-1")
     assert system_checks.may_hide(installed, local, pid) == (False, "Quickshell 0.3.2-1 is not the patched build")
 
@@ -281,7 +324,7 @@ def test_fido2_set_up_after_install_system_on_the_reader() -> None:
     N=2 line. Refused until uninstall + install puts N=3 above pam_u2f."""
     later = omarchy_setup_fido2(pam_edit.insert(FINGERPRINT_ONLY))
     state = pam_edit.analyse(later)
-    assert (state.shape, state.planned, state.talker_first) == ("fingerprint", "fido2+fingerprint", True)
+    assert (state.shape, state.planned, state.talker_first) == (None, "fido2+fingerprint", True)
     assert any(p.startswith("our line is there but not directly above pam_u2f, the clamshell gate and pam_fprintd")
                for p in pam_edit.install_problems(state))
     assert pam_edit.insert(pam_edit.remove(later)) == f"{waiter_line(3)}\n{FIDO2_AFTER_FINGERPRINT}"
@@ -289,11 +332,11 @@ def test_fido2_set_up_after_install_system_on_the_reader() -> None:
 
 def test_the_reader_set_up_after_install_system(fake: FakeSystem, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """omarchy-setup-security-fingerprint after our install: the gate and pam_fprintd land above our
-    line. The waiter still skips pam_u2f alone (its shape), but the reader runs first: the card never
-    hides, the installer and --check say to install again, and uninstall + install puts ours on top."""
+    line. The reader is outside the shape under our line, so the waiter's rule says no (it falls back):
+    the card never hides, the installer and --check say to install again, and uninstall + install puts ours on top."""
     later = omarchy_setup_fingerprint(pam_edit.insert(FIDO2_ONLY))
     state = pam_edit.analyse(later)
-    assert (state.shape, state.planned, state.talker_first) == ("fido2", "fingerprint+fido2", True)
+    assert (state.shape, state.planned, state.talker_first) == (None, "fingerprint+fido2", True)
     assert any(p.startswith("our line is there but not directly above the clamshell gate, pam_fprintd and pam_u2f")
                for p in pam_edit.install_problems(state))
     assert pam_edit.after_install_problems(later) == ["our line is not directly above a known shape"]

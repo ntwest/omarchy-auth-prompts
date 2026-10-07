@@ -167,14 +167,38 @@ def is_waiter_line(line: str) -> bool:
     return waiter_skip(line) is not None
 
 
-def _module(line: str) -> str:
+def module(line: str) -> str:
     """The module of an auth line ("pam_u2f.so"), "" for anything else."""
     f = pam_fields(line)
     return f[2].rsplit("/", 1)[-1] if f is not None and f[0] in ("auth", "-auth") else ""
 
 
+def names_gate(line: str) -> bool:
+    return GATE in line.split("#", 1)[0]
+
+
+def asks_user(line: str) -> bool:
+    """A line that asks the user or uses the key: the clamshell gate, pam_fprintd or pam_u2f, any control."""
+    return names_gate(line) or module(line) in ("pam_fprintd.so", "pam_u2f.so")
+
+
+def has_jump(line: str) -> bool:
+    """An auth line whose bracket control jumps (`success=N`, `default=done`, ...): PAM may skip lines."""
+    f = pam_fields(line)
+    if f is None or f[0] not in ("auth", "-auth") or not f[1].startswith("["):
+        return False
+    values = [t.partition("=")[2] for t in f[1].strip("[]").split()]
+    return any(v.isdigit() or v == "done" for v in values)
+
+
+def has_continuation(text: str) -> bool:
+    """Whether an active line ends in a backslash: Linux-PAM joins it with the next one, which no
+    line-by-line rule here models."""
+    return any(line.rstrip().endswith("\\") for line in stack_lines(text))
+
+
 def is_u2f_line(line: str) -> bool:
-    return _module(line) == "pam_u2f.so"
+    return module(line) == "pam_u2f.so"
 
 
 def is_u2f_shape_line(line: str) -> bool:
@@ -190,12 +214,12 @@ def is_gate_line(line: str) -> bool:
 
 def is_fprintd_line(line: str) -> bool:
     f = pam_fields(line)
-    return f is not None and f[:2] == ("auth", "sufficient") and _module(line) == "pam_fprintd.so"
+    return f is not None and f[:2] == ("auth", "sufficient") and module(line) == "pam_fprintd.so"
 
 
 def is_unix_line(line: str) -> bool:
     f = pam_fields(line)
-    return f is not None and f[0] == "auth" and _module(line) == "pam_unix.so"
+    return f is not None and f[0] == "auth" and module(line) == "pam_unix.so"
 
 
 # The known shapes of the lines that ask the user, longest first. Our line's N is the shape's length.
@@ -233,10 +257,14 @@ def waiter_shape(text: str) -> Shape | None:
     module in between, a second copy, an include, a different N): the waiter then falls back."""
     lines = stack_lines(text)
     ours = [i for i, line in enumerate(lines) if is_waiter_line(line)]
-    if len(ours) != 1 or any(MARK in line and not is_waiter_line(line) for line in lines):
+    if len(ours) != 1 or any(MARK in line and not is_waiter_line(line) for line in lines) \
+            or has_continuation(text):
         return None
     shape = shape_at(lines, ours[0] + 1)
-    return shape if shape is not None and waiter_skip(lines[ours[0]]) == len(SHAPES[shape]) else None
+    if shape is None or waiter_skip(lines[ours[0]]) != len(SHAPES[shape]):
+        return None
+    # Every line that asks the user is inside the matched shape: none above, none below.
+    return shape if sum(asks_user(line) for line in lines) == len(SHAPES[shape]) else None
 
 
 def _read_text(path: str, limit: int = 65536) -> str | None:

@@ -14,12 +14,16 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from pam_waiter import (
-    GATE,
     MARK,
     SHAPES,
+    asks_user,
+    has_continuation,
+    has_jump,
     is_u2f_line,
     is_unix_line,
     is_waiter_line,
+    module,
+    names_gate,
     pam_fields,
     shape_at,
     stack_lines,
@@ -61,39 +65,27 @@ class PamState:
     planned: Shape | None   # the known shape starting at the first line that asks the user, ours left out
     fprintd: int = 0    # active pam_fprintd auth lines
     gate: int = 0       # active lines naming the clamshell gate
-    talker_first: bool = False   # a talker, the gate or an included stack runs before our line
-
-
-def _names_gate(line: str) -> bool:
-    return GATE in line.split("#", 1)[0]
-
-
-def _module(line: str) -> str:
-    f = pam_fields(line)
-    return f[2].rsplit("/", 1)[-1] if f is not None and f[0] in ("auth", "-auth") else ""
-
-
-def _asks(line: str) -> bool:
-    """A line of the shapes: the clamshell gate, pam_fprintd or pam_u2f (any control)."""
-    return _names_gate(line) or _module(line) in ("pam_fprintd.so", "pam_u2f.so")
+    talker_first: bool = False   # a talker, the gate, a jump or an included stack runs before our line
+    continued: bool = False      # an active line ends in a backslash (PAM joins it with the next)
 
 
 def _runs_first_unseen(line: str) -> bool:
     """A line above ours that may talk to the user, use the key, or jump over our line before our
-    waiter runs: a talker module, the clamshell gate, or an included stack (`auth include|substack`,
-    `@include`), which may run anything, a pam_u2f without `cue` included."""
-    if line.split("#", 1)[0].strip().startswith("@include") or _names_gate(line):
+    waiter runs: a talker module, the clamshell gate, a jump control (`[success=N ...]`, `=done`), or an
+    included stack (`auth include|substack`, `@include`), which may run anything, a pam_u2f without `cue`
+    included."""
+    if line.split("#", 1)[0].strip().startswith("@include") or names_gate(line) or has_jump(line):
         return True
     f = pam_fields(line)
     if f is None or f[0] not in ("auth", "-auth"):
         return False
-    return f[1] in ("include", "substack") or _module(line) in TALKERS
+    return f[1] in ("include", "substack") or module(line) in TALKERS
 
 
 def analyse(text: str) -> PamState:
     stack = stack_lines(text)
     bare = [line for line in stack if not is_waiter_line(line)]
-    first = next((i for i, line in enumerate(bare) if _asks(line)), None)
+    first = next((i for i, line in enumerate(bare) if asks_user(line)), None)
     ours_at = next((i for i, line in enumerate(stack) if is_waiter_line(line)), None)
     # Above our line when it is there; else above where it would go (nothing there asks, by construction).
     above = stack[:ours_at] if ours_at is not None else bare[:first] if first is not None else bare
@@ -106,9 +98,10 @@ def analyse(text: str) -> PamState:
         foreign=sum(MARK in line and not is_waiter_line(line) for line in stack),
         shape=waiter_shape(text),
         planned=shape_at(bare, first) if first is not None else None,
-        fprintd=sum(_module(line) == "pam_fprintd.so" for line in stack),
-        gate=sum(_names_gate(line) for line in stack),
-        talker_first=any(_runs_first_unseen(line) for line in above))
+        fprintd=sum(module(line) == "pam_fprintd.so" for line in stack),
+        gate=sum(names_gate(line) for line in stack),
+        talker_first=any(_runs_first_unseen(line) for line in above),
+        continued=has_continuation(text))
 
 
 def shape_problems(state: PamState, shape: Shape) -> list[str]:
@@ -138,6 +131,8 @@ def install_problems(state: PamState) -> list[str]:
                      f"{state.fprintd} pam_fprintd and {state.gate} clamshell gate lines; known: {KNOWN})")
     else:
         found += shape_problems(state, state.planned)
+    if state.continued:
+        found.append("a line ends in a backslash (PAM joins it with the next line)")
     if not state.unix:
         found.append("no pam_unix auth line")
     if state.foreign:
@@ -154,12 +149,12 @@ def insert(text: str) -> str:
     is already there, when a line of ours is anywhere, or with no known shape (install_problems
     refuses those first)."""
     state = analyse(text)
-    if state.ours or state.planned is None:
+    if state.ours or state.planned is None or state.continued:
         return text
     out: list[str] = []
     placed = False
     for line in text.splitlines(keepends=True):
-        if not placed and _asks(line):
+        if not placed and asks_user(line):
             out.append(waiter_line(len(SHAPES[state.planned])) + "\n")
             placed = True
         out.append(line)

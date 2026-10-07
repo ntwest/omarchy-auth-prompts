@@ -36,8 +36,7 @@ if TYPE_CHECKING:
 
     from pam_waiter import Shape
 
-TOWER = ("auth      sufficient pam_u2f.so cue authfile=/etc/fido2/fido2\nauth      required pam_unix.so\n\n"
-         "account   required pam_unix.so\npassword  required pam_unix.so\nsession   required pam_unix.so\n")
+TOWER = FIDO2_ONLY                       # this machine's file (the Omarchy sample)
 
 
 class Out:

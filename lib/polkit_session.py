@@ -18,7 +18,7 @@ stdout (to the card), one JSON line per change ("done" once, at EOF, when the fl
 Rules:
 - the card is shown (`turn`) until this request's current helper is claimed and its root waiter
   (auth-turn-pam) is seen running under it, and only then may it hide (`waiting`), and only if
-  `system_checks.may_hide` holds (the waiter installed right above pam_u2f with `cue`, no talking
+  `system_checks.may_hide` holds (the waiter installed right above a known shape, with `cue` on a pam_u2f, no talking
   module first, the running Quickshell is the patched build, the helper sandbox lets the waiter
   see the list). So a card can show for a moment and then hide; with nothing claimed after
   `claim_wait`, or a waiter that stops running, the turn is for good;

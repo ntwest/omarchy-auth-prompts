@@ -291,19 +291,24 @@ FINGERPRINT_BEFORE_GATE = f"{OMARCHY_FPRINTD}\n{FIDO2_ONLY}"
 
 
 def pam_lands_on(text: str, line: str, status: int) -> str:
-    """Linux-PAM's next stack entry after `line` (blank and comment lines are not entries): its
-    `[success=N default=ignore]` jumps over the next N entries when the module returns PAM_SUCCESS
-    (pam_exec: exit 0), and `default=ignore` goes on to the next one for anything else. The module
-    of the entry it lands on."""
+    """Linux-PAM's next entry of the auth stack after `line` (only `auth`/`-auth` lines are entries of
+    it; blanks and comments are not): its `[success=N default=ignore]` jumps over the next N entries
+    when the module returns PAM_SUCCESS (pam_exec: exit 0), and `default=ignore` goes on to the next
+    one for anything else. The module of the entry it lands on, or "bad jump" when the jump runs past
+    the end of the auth stack (PAM would fail the stack)."""
     import re
 
     import pam_waiter
 
-    lines = pam_waiter.stack_lines(text)
+    entries = [x for x in pam_waiter.stack_lines(text)
+               if (f := pam_waiter.pam_fields(x)) is not None and f[0] in ("auth", "-auth")]
     fields = pam_waiter.pam_fields(line)
     assert fields is not None
     jump = re.fullmatch(r"\[success=(\d+) default=ignore\]", fields[1])
     assert jump is not None
-    landing = pam_waiter.pam_fields(lines[lines.index(line) + 1 + (int(jump[1]) if status == 0 else 0)])
+    at = entries.index(line) + 1 + (int(jump[1]) if status == 0 else 0)
+    if at >= len(entries):
+        return "bad jump"
+    landing = pam_waiter.pam_fields(entries[at])
     assert landing is not None
-    return landing[2]
+    return landing[2].rsplit("/", 1)[-1]
