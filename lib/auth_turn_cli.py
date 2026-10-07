@@ -5,6 +5,7 @@
   mark SEQ --state S         waiting | active | locked
   release SEQ
   list [--json]              entries in order (and whether a polkit helper is live)
+  cancel --seq N --start S   a waiting notification's click: cancel N if it still waits
   ssh-gate LABEL HOST PORT   the Match exec gate (always exits 1)
   watchdog SEQ PID START     started by the gate, detached
   self-test                  exercise the list in a temporary directory (the installer runs it)
@@ -57,6 +58,9 @@ def _parser() -> argparse.ArgumentParser:
     wd.add_argument("seq", type=int)
     wd.add_argument("pid", type=int)
     wd.add_argument("start", type=int)
+    c = sub.add_parser("cancel")
+    c.add_argument("--seq", type=int, required=True)
+    c.add_argument("--start", type=int, required=True)
     sub.add_parser("self-test")
     return p
 
@@ -129,6 +133,12 @@ def main(argv: list[str]) -> int:
     if cmd == "release":
         tl.remove(args.seq)
         return 0
+    if cmd == "cancel":
+        if tl.request_cancel(args.seq, args.start):
+            print("auth-turn: cancel requested")
+            return 0
+        print("auth-turn: nothing to cancel (it has its turn, or has ended)", file=sys.stderr)
+        return 1
     if cmd == "list":
         entries = tl.snapshot()
         if args.json:
