@@ -379,6 +379,50 @@ def test_the_entry_point_runs_main_and_falls_back_outside_a_helper(fake: FakeSys
     assert run_waiter_child(cfg, launcher=launcher) == 1         # not in a helper unit
 
 
+# The launcher alone: the harness above puts lib/ on sys.path and imports pam_waiter before it runs
+# bin/auth-turn-pam, so the launcher's own sys.path line is never what found the module there.
+LAUNCHER_CHILD = (
+    "import importlib.abc, importlib.machinery, os, runpy, sys, syslog\n"
+    "def _trap(*_a, **_k):\n"
+    f"    os._exit({SYSLOG_TRAP_EXIT})\n"
+    "syslog.openlog = syslog.syslog = _trap\n"
+    "assert 'pam_waiter' not in sys.modules\n"
+    "sys.path[:0] = [sys.argv[1]]\n"                    # a decoy pam_waiter first, no lib/ anywhere
+    "class _Main(importlib.abc.MetaPathFinder):\n"
+    "    def find_spec(self, name, path=None, target=None):\n"
+    "        if name != 'pam_waiter':\n"
+    "            return None\n"
+    "        spec = importlib.machinery.PathFinder.find_spec(name, path)\n"
+    "        run = spec.loader.exec_module\n"
+    "        def exec_module(module):\n"
+    "            run(module)\n"
+    "            def main(cfg=None):\n"                    # never Config.real(): report and stop
+    "                sys.stdout.write(sys.modules['pam_waiter'].__file__)\n"
+    "                sys.stdout.flush()\n"
+    "                os._exit(0)\n"
+    "            module.main = main\n"
+    "        spec.loader.exec_module = exec_module\n"
+    "        return spec\n"
+    "sys.meta_path.insert(0, _Main())\n"
+    "runpy.run_path(sys.argv[2], run_name='__main__')\n"
+    "os._exit(4)\n"
+)
+
+
+def test_the_launcher_finds_its_own_lib_first(tmp_path: Path) -> None:
+    """Final review 2: bin/auth-turn-pam puts its own ../lib in front of sys.path. In a child without
+    lib/ on sys.path and with a decoy pam_waiter first, the module it runs is the launcher's (its
+    main() replaced on import: no real config, syslog trapped)."""
+    decoy = tmp_path / "decoy"
+    decoy.mkdir()
+    (decoy / "pam_waiter.py").write_text("import os\nos._exit(3)\n")
+    launcher = REPO / "bin/auth-turn-pam"
+    argv = ["/usr/bin/python3", "-I", "-c", LAUNCHER_CHILD, str(decoy), str(launcher)]
+    done = subprocess.run(argv, capture_output=True, text=True, timeout=10, check=False, cwd=tmp_path)
+    assert done.returncode == 0, done.stderr
+    assert Path(done.stdout).resolve() == (launcher.resolve().parent.parent / "lib/pam_waiter.py").resolve()
+
+
 @pytest.mark.parametrize(("service", "expected"), [
     ("polkit-1", "polkit-1"), ("auth-turn-trial", "auth-turn-trial"), ("sshd", "polkit-1"), (None, "polkit-1")])
 def test_config_real_reads_only_an_allowlisted_pam_service(monkeypatch: pytest.MonkeyPatch, service: str | None,
