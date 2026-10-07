@@ -242,3 +242,68 @@ def run_waiter_child(cfg: object, *, paths: list[Path] | None = None, launcher: 
                           capture_output=True, timeout=timeout, check=False,
                           env=None if env is None else {**os.environ, **env})
     return done.returncode
+
+
+# ---- /etc/pam.d/polkit-1 as Omarchy writes it (spec v2.2) ------------------------------------
+# Built the way /usr/share/omarchy/bin/omarchy-setup-security-fido2 and -fingerprint (and migration
+# 1784818437.sh) build it: a fresh file from the script's heredoc when there is none, else its sed
+# edits on the file that is there, in the order the user ran them.
+OMARCHY_GATE = "auth      [success=1 default=ignore] pam_exec.so quiet /usr/bin/omarchy-hw-laptop-closed"
+OMARCHY_FPRINTD = "auth      sufficient pam_fprintd.so"
+OMARCHY_U2F = "auth      sufficient pam_u2f.so cue authfile=/etc/fido2/fido2"
+# C3's optional polkit PIN, and the same options in other orders and spacing: only `cue` is required.
+U2F_WITH_OPTIONS = (
+    "auth      sufficient pam_u2f.so cue pinverification=1 authfile=/etc/fido2/fido2",
+    "auth sufficient pam_u2f.so authfile=/etc/fido2/fido2 pinverification=1 cue",
+    "auth\tsufficient\t/usr/lib/security/pam_u2f.so  debug cue  pinverification=1  authfile=/etc/fido2/fido2",
+)
+OMARCHY_REST = ("auth      required pam_unix.so\n\naccount   required pam_unix.so\npassword  required pam_unix.so\n"
+                "session   required pam_unix.so\n")
+
+
+def omarchy_setup_fido2(text: str | None) -> str:
+    """setup_pam_config of omarchy-setup-security-fido2 (polkit part): `sed -i '1i <u2f>'`."""
+    if text is None:
+        return f"{OMARCHY_U2F}\n{OMARCHY_REST}"
+    return text if "pam_u2f.so" in text else f"{OMARCHY_U2F}\n{text}"
+
+
+def omarchy_setup_fingerprint(text: str | None) -> str:
+    """setup_pam_config of omarchy-setup-security-fingerprint (polkit part): `sed -i '1i <fprintd>'`,
+    then the gate inserted before every pam_fprintd line (as the migration does for old setups)."""
+    if text is None:
+        return f"{OMARCHY_GATE}\n{OMARCHY_FPRINTD}\n{OMARCHY_REST}"
+    if "pam_fprintd.so" not in text:
+        text = f"{OMARCHY_FPRINTD}\n{text}"
+    if "omarchy-hw-laptop-closed" not in text:
+        text = "".join(f"{OMARCHY_GATE}\n{line}" if "pam_fprintd.so" in line else line
+                       for line in text.splitlines(keepends=True))
+    return text
+
+
+FIDO2_ONLY = omarchy_setup_fido2(None)
+FINGERPRINT_ONLY = omarchy_setup_fingerprint(None)
+FINGERPRINT_AND_FIDO2 = omarchy_setup_fingerprint(FIDO2_ONLY)          # FIDO2 first, then the reader
+# The other order puts pam_u2f above the gate: a known shape of its own ("fido2+fingerprint").
+FIDO2_AFTER_FINGERPRINT = omarchy_setup_fido2(FINGERPRINT_ONLY)
+# A fingerprint setup from before the migration added the gate: pam_fprintd alone on top.
+FINGERPRINT_BEFORE_GATE = f"{OMARCHY_FPRINTD}\n{FIDO2_ONLY}"
+
+
+def pam_lands_on(text: str, line: str, status: int) -> str:
+    """Linux-PAM's next stack entry after `line` (blank and comment lines are not entries): its
+    `[success=N default=ignore]` jumps over the next N entries when the module returns PAM_SUCCESS
+    (pam_exec: exit 0), and `default=ignore` goes on to the next one for anything else. The module
+    of the entry it lands on."""
+    import re
+
+    import pam_waiter
+
+    lines = pam_waiter.stack_lines(text)
+    fields = pam_waiter.pam_fields(line)
+    assert fields is not None
+    jump = re.fullmatch(r"\[success=(\d+) default=ignore\]", fields[1])
+    assert jump is not None
+    landing = pam_waiter.pam_fields(lines[lines.index(line) + 1 + (int(jump[1]) if status == 0 else 0)])
+    assert landing is not None
+    return landing[2]

@@ -4,7 +4,7 @@
 Run through pkexec-queued from the installed release (never from a working tree), or, for
 uninstall, from the root-owned copy this script installs next to the waiter:
 
-  system_apply.py install --release DIR   the waiter files, then our line above pam_u2f
+  system_apply.py install --release DIR   the waiter files, then our line above the known shape
   system_apply.py uninstall               our line out of the PAM file, then the waiter files
   system_apply.py trial --release DIR     the waiter files, and /etc/pam.d/auth-turn-trial: a
                                           copy of polkit-1 with our line (the pamtester check,
@@ -14,7 +14,7 @@ uninstall, from the root-owned copy this script installs next to the waiter:
 The PAM file is re-checked here, as root, against the same rules install.py checked; it is backed
 up under /var/lib/omarchy-auth-prompts/backups/ (not in /etc/pam.d, where every file is a PAM
 service), the new text is checked before it is written (the dry run) and the file after (post-
-conditions: not empty, pam_unix present, our line directly above pam_u2f, or gone). Every write
+conditions: not empty, pam_unix present, our line directly above a known shape, or gone). Every write
 goes through a temp file that is fsynced, then renamed, then the directory fsynced: a power loss
 never leaves an empty polkit-1 (PAM would fall back to `other`, which denies). A failed
 post-condition puts the backup back the same way. Uninstall removes only our line (a backup

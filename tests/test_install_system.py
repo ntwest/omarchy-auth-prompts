@@ -16,14 +16,25 @@ from typing import TYPE_CHECKING, Any, override
 import pam_edit
 import pytest
 import system_apply
-from conftest import run_waiter_child, systemctl_stub
-from pam_waiter import WAITER_LINE, Config
+from conftest import (
+    FIDO2_AFTER_FINGERPRINT,
+    FIDO2_ONLY,
+    FINGERPRINT_AND_FIDO2,
+    FINGERPRINT_BEFORE_GATE,
+    FINGERPRINT_ONLY,
+    omarchy_setup_fingerprint,
+    run_waiter_child,
+    systemctl_stub,
+)
+from pam_waiter import WAITER_LINE, Config, waiter_line
 
 import install
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator, Iterator
     from pathlib import Path
+
+    from pam_waiter import Shape
 
 TOWER = ("auth      sufficient pam_u2f.so cue authfile=/etc/fido2/fido2\nauth      required pam_unix.so\n\n"
          "account   required pam_unix.so\npassword  required pam_unix.so\nsession   required pam_unix.so\n")
@@ -110,7 +121,7 @@ def test_refuses_without_the_user_side(system: Sys) -> None:
     ("sandbox", "polkit helper unit: ProtectHome=yes"),
     ("setuid", "the polkit helper is setuid"),
     ("socket", "polkit-agent-helper.socket is not active"),
-    ("two-u2f", "expected exactly one pam_u2f auth line, found 2"),
+    ("two-u2f", "not a known shape \\(found 2 pam_u2f"),
     ("no-cue", "has no `cue`"),
 ])
 def test_preconditions(user_side: Sys, damage: str, message: str) -> None:
@@ -181,7 +192,7 @@ def test_install_check_reinstall_and_uninstall(user_side: Sys) -> None:
     assert oct(waiter.stat().st_mode & 0o777) == "0o755"
     assert oct((user_side.target / "lib/pam_waiter.py").stat().st_mode & 0o777) == "0o644"
     assert (user_side.target / "lib/fido_locks.py").is_file()
-    assert "ok   /etc/pam.d/polkit-1: our line is directly above pam_u2f (with cue)" in out.lines
+    assert "ok   /etc/pam.d/polkit-1: shape fido2: our line is directly above pam_u2f and skips 1 line to pam_unix" in out.lines
     install.system_install(home=user_side.home, out=Out())       # again: one line, not two
     assert user_side.pam.read_text().count(WAITER_LINE) == 1
     omarchy = "auth      sufficient pam_fprintd.so\n" + user_side.pam.read_text()   # a later Omarchy edit
@@ -189,6 +200,47 @@ def test_install_check_reinstall_and_uninstall(user_side: Sys) -> None:
     install.system_uninstall(home=user_side.home, out=Out())
     assert user_side.pam.read_text() == "auth      sufficient pam_fprintd.so\n" + TOWER
     assert not user_side.target.exists()
+
+
+@pytest.mark.parametrize(("original", "shape", "n"), [(FINGERPRINT_ONLY, "fingerprint", 2),
+                                                     (FINGERPRINT_AND_FIDO2, "fingerprint+fido2", 3),
+                                                     (FIDO2_AFTER_FINGERPRINT, "fido2+fingerprint", 3)])
+def test_install_check_and_uninstall_with_the_fingerprint_reader(user_side: Sys, original: str, shape: Shape,
+                                                                 n: int) -> None:
+    """Spec v2.2: Omarchy's fingerprint files; our line goes first, above the gate or pam_u2f."""
+    user_side.pam.write_text(original)
+    out = Out()
+    install.system_install(home=user_side.home, dry_run=True, out=out)
+    assert f"  +{waiter_line(n)}" in out.lines
+    assert user_side.pam.read_text() == original
+    out = Out()
+    install.system_install(home=user_side.home, out=out)
+    assert user_side.pam.read_text() == f"{waiter_line(n)}\n{original}"
+    assert f"ok   /etc/pam.d/polkit-1: {pam_edit.describe(shape)}" in out.lines   # --check names the shape
+    install.system_uninstall(home=user_side.home, out=Out())
+    assert user_side.pam.read_text() == original
+    assert not user_side.target.exists()
+
+
+def test_refuses_an_unknown_shape_here_and_in_the_root_step(user_side: Sys) -> None:
+    user_side.pam.write_text(FINGERPRINT_BEFORE_GATE)            # pam_fprintd without its gate
+    with pytest.raises(install.InstallError, match="not a known shape"):
+        install.system_install(home=user_side.home, out=Out())
+    release = install.active_release(install.Layout(user_side.home))
+    assert release is not None
+    assert system_apply.main(["install", "--release", str(release), "--root", str(user_side.root)]) == 1
+    assert user_side.pam.read_text() == FINGERPRINT_BEFORE_GATE
+    assert not user_side.target.exists()
+
+
+def test_check_after_the_reader_was_set_up_over_our_line(user_side: Sys) -> None:
+    user_side.pam.write_text(FIDO2_ONLY)
+    install.system_install(home=user_side.home, out=Out())
+    user_side.pam.write_text(omarchy_setup_fingerprint(user_side.pam.read_text()))
+    out = Out()
+    assert install.system_check(home=user_side.home, out=out) == 1
+    assert "FAIL /etc/pam.d/polkit-1: our line is missing or not directly above a known shape" in out.text()
+    assert "warn /etc/pam.d/polkit-1: a module that talks to the user" in out.text()
 
 
 def test_the_installed_waiter_runs_and_falls_back_outside_a_helper(user_side: Sys) -> None:

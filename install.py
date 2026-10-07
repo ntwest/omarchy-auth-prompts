@@ -27,10 +27,11 @@ The release holds a copy of this file and ~/.local/bin/omarchy-auth-prompts runs
 uninstall and rollback work without the checkout; `install` runs only from a checkout.
 
 `--system` (C2) installs the root PAM waiter from the active release, through one pkexec-queued:
-root-owned files under /usr/local/lib/omarchy-auth-prompts/ and one line directly above pam_u2f
-in /etc/pam.d/polkit-1. It refuses unless the polkit helper is socket-activated and not setuid,
-Quickshell is the locally patched build, the PAM file has exactly one pam_u2f line (with `cue`)
-and a pam_unix line and our line is absent or exactly ours, the active release has the companion,
+root-owned files under /usr/local/lib/omarchy-auth-prompts/ and one line in /etc/pam.d/polkit-1,
+directly above the lines that ask the user (pam_u2f, or Omarchy's clamshell gate and pam_fprintd with
+or without pam_u2f before or after them: pam_edit's known shapes). It refuses unless the polkit helper is socket-activated
+and not setuid, Quickshell is the locally patched build, the PAM file is one known shape (a pam_u2f
+with `cue`) with pam_unix right after it and our line is absent or exactly ours, the active release has the companion,
 and no auth-turn gate, watchdog or wait (a C1 process, which ignores polkit entries) is running.
 `--dry-run` shows the change and stops; `--check` reports drift. `uninstall --system` removes our
 line (not a backup restore) and the root files. `--trial` installs the files and a throwaway PAM
@@ -1090,15 +1091,18 @@ def system_check(*, home: Path | None = None, out: Callable[[str], None] = print
         out(f"FAIL {problem}")
         bad += 1
     state = pam_edit.analyse(system_checks.pam_text())
-    if state.ours == 1 and state.adjacent and state.cue:
-        out("ok   /etc/pam.d/polkit-1: our line is directly above pam_u2f (with cue)")
+    problems = pam_edit.shape_problems(state, state.shape) if state.shape is not None else []
+    if state.shape is not None and state.shape == state.planned and not problems:
+        out(f"ok   /etc/pam.d/polkit-1: {pam_edit.describe(state.shape)}")
     else:
-        out("FAIL /etc/pam.d/polkit-1: our line is missing or not directly above pam_u2f with cue "
-            "(after omarchy-remove-security-fido2, or a new omarchy-setup-security-fido2: run "
-            "install.py uninstall --system, then install --system)")
+        out("FAIL /etc/pam.d/polkit-1: our line is missing or not directly above a known shape "
+            f"({pam_edit.KNOWN}){': ' + '; '.join(problems) if problems else ''} (after an "
+            "omarchy-remove-security-* or a new omarchy-setup-security-*: run install.py uninstall --system, "
+            "then install --system)")
         bad += 1
     if state.talker_first:
-        out("warn /etc/pam.d/polkit-1: pam_fprintd runs before the key: polkit cards never hide")
+        out("warn /etc/pam.d/polkit-1: a module that talks to the user, the clamshell gate or an included "
+            "stack runs before our line: polkit cards never hide")
     if system_checks.quickshell_patched():
         out(f"ok   Quickshell {system_checks.quickshell_version()} (patched)")
         for problem in agent_problems():

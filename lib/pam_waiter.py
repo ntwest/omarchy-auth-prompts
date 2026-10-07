@@ -1,22 +1,28 @@
-"""The root PAM waiter: run by pam_exec just before pam_u2f in /etc/pam.d/polkit-1, it holds the key
-check back while the polkit request's companion says "waiting", and obeys it. It decides nothing.
+"""The root PAM waiter: run by pam_exec just before the modules that ask the user in
+/etc/pam.d/polkit-1 (pam_u2f, or Omarchy's clamshell gate and pam_fprintd, with or without pam_u2f
+before or after them),
+it holds them back while the polkit request's companion says "waiting", and obeys it. It decides
+nothing.
 
 RUNS AS ROOT IN EVERY POLKIT AUTHENTICATION. pam_exec returns PAM_SUCCESS only for a clean exit 0,
-and the line is `auth [success=1 default=ignore] pam_exec.so quiet quiet_log <waiter>`, so:
+and the line is `auth [success=N default=ignore] pam_exec.so quiet quiet_log <waiter>`, N the
+number of lines of the known shape below it (SHAPES), so:
 
-  exit 0  skip pam_u2f; the stack goes on to pam_unix, which fails at once on the cancelled
-          request's closed socket. Reached from ONE line in main(), and only after
+  exit 0  skip those N lines (every module that asks the user); the stack goes on to pam_unix,
+          which fails at once on the cancelled request's closed socket. Reached from ONE line in
+          main(), and only after
           decide() has seen the same answer twice: this helper's entry is cancelled or a tombstone,
           or this helper is not the newest one of its entry (an orphan), and exactly one entry
           lists it.
-  exit 1  pam_u2f runs as it would without us: the entry says "turn", or any fallback, and every
+  exit 1  the stack runs as it would without us: the entry says "turn", or any fallback, and every
           exception or return path. Missing, crashing or killed (SIGALRM keeps its default action,
-          no handler) ends as PAM_SYSTEM_ERR, which `default=ignore` also treats as "run pam_u2f".
+          no handler) ends as PAM_SYSTEM_ERR, which `default=ignore` also treats as "go on".
 
-Skipping pam_u2f can only lead to a password prompt; it never grants anything.
+Skipping those lines can only lead to a password prompt; it never grants anything.
 
 It reads: /proc/self/cgroup (the agent's uid from the helper's unit name, which systemd sets from
-the socket peer, not PAM_USER), the PAM file (exactly one line of ours, followed directly by pam_u2f: waiter_before_u2f),
+the socket peer, not PAM_USER), the PAM file (exactly one line of ours, followed directly by a known
+shape and pam_unix: waiter_shape),
 /proc/<pid>/stat, the user's runtime directory through directory fds (owner and mode 0700
 checked, no symlinks; entries must be regular single-link files of the user, at most 4 KiB, at
 most 256 names), and for the safety check /proc/locks, /proc/*/fd and sysfs. It writes nothing,
@@ -41,11 +47,15 @@ from typing import TYPE_CHECKING, Literal, NoReturn, cast
 import fido_locks
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Callable, Sequence
 
 WAITER = "/usr/local/lib/omarchy-auth-prompts/bin/auth-turn-pam"
-WAITER_LINE = f"auth      [success=1 default=ignore]  pam_exec.so quiet quiet_log {WAITER}"
-MARK = "auth-turn-pam"     # any line naming it that is not exactly WAITER_LINE is an edited copy
+MARK = "auth-turn-pam"     # any line naming it that is not exactly one of our lines is an edited copy
+# Omarchy's clamshell gate (omarchy-setup-security-fingerprint, migration 1784818437): directly above
+# pam_fprintd, it skips the reader while the lid is shut.
+GATE = "/usr/bin/omarchy-hw-laptop-closed"
+GATE_LINE = f"auth      [success=1 default=ignore] pam_exec.so quiet {GATE}"
+_SKIP = re.compile(r"^\[success=([1-9]) default=ignore\]$")
 # auth-turn-trial: the live pamtester check (a root-made PAM service and transient unit only).
 SERVICES = frozenset({"polkit-1", "auth-turn-trial"})
 MAX_ENTRIES = 256
@@ -55,6 +65,7 @@ _UNIT = re.compile(r"^(?P<prefix>polkit-agent-helper|auth-turn-trial)@(?P<nr>\d+
                    r"(?P<uid>\d+)\.service$")
 
 type Verdict = Literal["none", "wait", "turn", "skip", "release"]
+type Shape = Literal["fingerprint+fido2", "fido2+fingerprint", "fingerprint", "fido2"]
 
 
 class Refused(Exception):
@@ -71,7 +82,7 @@ class Config:
     dev: str = "/dev"
     parent: int = 0               # 0: os.getppid(), the polkit helper
     poll: float = 0.1
-    claim_wait: float = 2.0       # not listed by then: run pam_u2f
+    claim_wait: float = 2.0       # not listed by then: go on
     safety_max: float = 2.0       # a root-only lock-free opener delays the release this long at most
     first_alarm: int = 90         # before the entry's deadline is known
     max_alarm: int = 600
@@ -134,13 +145,68 @@ def pam_fields(line: str) -> tuple[str, str, str, list[str]] | None:
     return tokens[0], control, rest[0], rest[1:]
 
 
+def waiter_line(skip: int) -> str:
+    """Our line: on exit 0 PAM skips the next `skip` lines."""
+    return f"auth      [success={skip} default=ignore]  pam_exec.so quiet quiet_log {WAITER}"
+
+
+WAITER_LINE = waiter_line(1)        # the FIDO2-only shape
+
+
+def waiter_skip(line: str) -> int | None:
+    """N of one of our lines (`[success=N default=ignore]`, otherwise exactly WAITER_LINE); None for
+    any other line."""
+    f = pam_fields(line)
+    if f is None or (f[0], f[2], f[3]) != ("auth", "pam_exec.so", ["quiet", "quiet_log", WAITER]):
+        return None
+    m = _SKIP.match(f[1])
+    return int(m[1]) if m else None
+
+
 def is_waiter_line(line: str) -> bool:
-    return pam_fields(line) == pam_fields(WAITER_LINE)
+    return waiter_skip(line) is not None
+
+
+def _module(line: str) -> str:
+    """The module of an auth line ("pam_u2f.so"), "" for anything else."""
+    f = pam_fields(line)
+    return f[2].rsplit("/", 1)[-1] if f is not None and f[0] in ("auth", "-auth") else ""
 
 
 def is_u2f_line(line: str) -> bool:
+    return _module(line) == "pam_u2f.so"
+
+
+def is_u2f_shape_line(line: str) -> bool:
+    """pam_u2f as a shape line: `auth sufficient` only (Omarchy's control). A `required` or
+    `requisite` pam_u2f is a factor the waiter's skip must never jump over: no known shape."""
     f = pam_fields(line)
-    return f is not None and f[0] in ("auth", "-auth") and f[2].rsplit("/", 1)[-1] == "pam_u2f.so"
+    return f is not None and f[:2] == ("auth", "sufficient") and is_u2f_line(line)
+
+
+def is_gate_line(line: str) -> bool:
+    return pam_fields(line) == pam_fields(GATE_LINE)
+
+
+def is_fprintd_line(line: str) -> bool:
+    f = pam_fields(line)
+    return f is not None and f[:2] == ("auth", "sufficient") and _module(line) == "pam_fprintd.so"
+
+
+def is_unix_line(line: str) -> bool:
+    f = pam_fields(line)
+    return f is not None and f[0] == "auth" and _module(line) == "pam_unix.so"
+
+
+# The known shapes of the lines that ask the user, longest first. Our line's N is the shape's length.
+# "fido2+fingerprint" is what Omarchy's scripts write when FIDO2 is set up after the reader (its
+# `sed 1i` puts pam_u2f on top); the gate's own jump then still skips only pam_fprintd.
+SHAPES: dict[Shape, tuple[Callable[[str], bool], ...]] = {
+    "fingerprint+fido2": (is_gate_line, is_fprintd_line, is_u2f_shape_line),
+    "fido2+fingerprint": (is_u2f_shape_line, is_gate_line, is_fprintd_line),
+    "fingerprint": (is_gate_line, is_fprintd_line),
+    "fido2": (is_u2f_shape_line,),
+}
 
 
 def stack_lines(text: str) -> list[str]:
@@ -149,16 +215,28 @@ def stack_lines(text: str) -> list[str]:
     return [line for line in text.splitlines() if line.split("#", 1)[0].strip()]
 
 
-def waiter_before_u2f(text: str) -> bool:
-    """THE adjacency rule, shared by this waiter, the installer (pam_edit.analyse) and may_hide:
-    exactly one line is ours, no other line names auth-turn-pam, and the next line PAM may act on is
-    pam_u2f, so `success=1` skips exactly pam_u2f. A second copy of our line would make the first
-    copy's exit 0 skip the second copy instead."""
+def shape_at(lines: Sequence[str], start: int) -> Shape | None:
+    """The known shape whose lines are lines[start:], followed directly by an auth pam_unix line."""
+    for name, parts in SHAPES.items():
+        end = start + len(parts)
+        if end < len(lines) and all(match(lines[start + i]) for i, match in enumerate(parts)) \
+                and is_unix_line(lines[end]):
+            return name
+    return None
+
+
+def waiter_shape(text: str) -> Shape | None:
+    """THE PAM rule, shared by this waiter, the installer (pam_edit.analyse) and may_hide: exactly one
+    line is ours, no other line names auth-turn-pam, the lines PAM may act on right below ours are a
+    known shape followed directly by pam_unix, and our N is that shape's length. So exit 0 skips
+    exactly the modules that ask the user and lands on pam_unix. None for anything else (another
+    module in between, a second copy, an include, a different N): the waiter then falls back."""
     lines = stack_lines(text)
     ours = [i for i, line in enumerate(lines) if is_waiter_line(line)]
     if len(ours) != 1 or any(MARK in line and not is_waiter_line(line) for line in lines):
-        return False
-    return ours[0] + 1 < len(lines) and is_u2f_line(lines[ours[0] + 1])
+        return None
+    shape = shape_at(lines, ours[0] + 1)
+    return shape if shape is not None and waiter_skip(lines[ours[0]]) == len(SHAPES[shape]) else None
 
 
 def _read_text(path: str, limit: int = 65536) -> str | None:
@@ -349,12 +427,12 @@ def _log(cfg: Config, message: str) -> None:
 
 
 def decide(cfg: Config) -> bool:
-    """True only when pam_u2f must be skipped (seen twice); False runs pam_u2f."""
+    """True only when the lines that ask the user must be skipped (seen twice); False goes on."""
     signal.alarm(cfg.first_alarm)
     fido_locks.PROC, fido_locks.LOCKS_PATH = cfg.proc, f"{cfg.proc}/locks"
     fido_locks.SYSFS_HIDRAW, fido_locks.DEV_DIR = cfg.sys_hidraw, cfg.dev
-    if not waiter_before_u2f(_read_text(f"{cfg.pam_dir}/{cfg.service}") or ""):
-        _log(cfg, "pam_u2f is not right after our line: not waiting")
+    if waiter_shape(_read_text(f"{cfg.pam_dir}/{cfg.service}") or "") is None:
+        _log(cfg, "the lines below ours are not a known shape: not waiting")
         return False
     prefix = "auth-turn-trial" if cfg.service == "auth-turn-trial" else "polkit-agent-helper"
     unit = parse_helper_unit(_read_text(f"{cfg.proc}/self/cgroup") or "", prefix)
@@ -379,7 +457,7 @@ def decide(cfg: Config) -> bool:
             if verdict == "none" and seen and turns_fd is not None:
                 verdict, entry = judge(read_entries(turns_fd, unit.uid), me, cfg.proc)
                 if verdict == "none":
-                    _log(cfg, "entry vanished: running pam_u2f")
+                    _log(cfg, "entry vanished: not skipping")
                     return False
             if entry is not None:
                 seen = True
@@ -389,20 +467,20 @@ def decide(cfg: Config) -> bool:
             if verdict == "skip" and turns_fd is not None:
                 again, _ = judge(read_entries(turns_fd, unit.uid), me, cfg.proc)
                 if again == "skip":
-                    _log(cfg, "request cancelled or superseded: skipping pam_u2f")
+                    _log(cfg, "request cancelled or superseded: skipping the modules that ask the user")
                     return True
             elif verdict == "turn":
                 safety_check(cfg, unit.uid, {os.getpid(), parent})
                 return False
             elif verdict == "release":
-                _log(cfg, "ambiguous entry or companion gone: running pam_u2f")
+                _log(cfg, "ambiguous entry or companion gone: not skipping")
                 return False
             elif verdict == "none" and time.monotonic() - began >= cfg.claim_wait:
-                _log(cfg, "no entry lists this helper: running pam_u2f")
+                _log(cfg, "no entry lists this helper: not skipping")
                 return False
             time.sleep(cfg.poll)
     except Refused as e:
-        _log(cfg, f"runtime directory refused ({e}): running pam_u2f")
+        _log(cfg, f"runtime directory refused ({e}): not skipping")
         return False
     finally:
         if turns_fd is not None:
@@ -412,7 +490,7 @@ def decide(cfg: Config) -> bool:
 def main(cfg: Config | None = None) -> NoReturn:
     try:
         if decide(cfg or Config.real()):
-            os._exit(0)   # the only exit 0: skip pam_u2f
-    except BaseException:  # every failure, signal exception or exit request runs pam_u2f
+            os._exit(0)   # the only exit 0: skip the modules that ask the user
+    except BaseException:  # every failure, signal exception or exit request goes on
         pass
     os._exit(1)

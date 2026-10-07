@@ -20,7 +20,17 @@ from typing import TYPE_CHECKING
 
 import pam_waiter as w
 import pytest
-from conftest import SYSLOG_TRAP_EXIT, run_waiter_child, waiter_child_argv
+from conftest import (
+    FIDO2_AFTER_FINGERPRINT,
+    FINGERPRINT_AND_FIDO2,
+    FINGERPRINT_BEFORE_GATE,
+    FINGERPRINT_ONLY,
+    OMARCHY_U2F,
+    SYSLOG_TRAP_EXIT,
+    U2F_WITH_OPTIONS,
+    run_waiter_child,
+    waiter_child_argv,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Generator, Iterator
@@ -85,24 +95,61 @@ def test_parse_helper_unit(text: str, unit: w.HelperUnit | None) -> None:
     assert w.parse_helper_unit(text) == unit
 
 
-@pytest.mark.parametrize(("pam", "ok"), [
-    (PAM_OK, True),
-    (PAM_OK.replace("auth      sufficient pam_u2f.so", "# a comment\nauth      sufficient pam_u2f.so"), True),
-    (PAM_OK.replace("sufficient pam_u2f.so", "sufficient pam_fprintd.so"), False),    # fido2 removed
-    (PAM_OK.replace(w.WAITER_LINE, w.WAITER_LINE + "\nauth optional pam_exec.so /x"), False),  # a line between
-    ("auth sufficient pam_u2f.so cue\nauth required pam_unix.so\n", False),           # not installed
-    (PAM_OK.replace("quiet_log ", ""), False),                                         # not exactly ours
+@pytest.mark.parametrize(("pam", "shape"), [
+    (PAM_OK, "fido2"),
+    (PAM_OK.replace("auth      sufficient pam_u2f.so", "# a comment\nauth      sufficient pam_u2f.so"), "fido2"),
+    (PAM_OK.replace("sufficient pam_u2f.so", "sufficient pam_fprintd.so"), None),     # fido2 removed
+    (PAM_OK.replace(w.WAITER_LINE, w.WAITER_LINE + "\nauth optional pam_exec.so /x"), None),  # a line between
+    ("auth sufficient pam_u2f.so cue\nauth required pam_unix.so\n", None),            # not installed
+    (PAM_OK.replace("quiet_log ", ""), None),                                          # not exactly ours
     # the final review's I2: one rule with pam_edit (PAM acts on lines pam_fields cannot parse)
-    (PAM_OK.replace("auth      sufficient pam_u2f.so", "\n  # c\n\nauth      sufficient pam_u2f.so"), True),
-    (PAM_OK.replace(w.WAITER_LINE, w.WAITER_LINE + "\n@include common-auth"), False),   # @include between
-    (PAM_OK.replace(w.WAITER_LINE, w.WAITER_LINE + "\n@include"), False),               # a bare @include
-    (PAM_OK.replace(w.WAITER_LINE, w.WAITER_LINE + "\nauth include"), False),           # a truncated rule
-    (f"{w.WAITER_LINE}\n{PAM_OK}", False),                                               # two copies of ours
-    (PAM_OK + w.WAITER_LINE + "\n", False),                                              # a second copy elsewhere
-    (PAM_OK + w.WAITER_LINE.replace("quiet_log ", "") + "\n", False),                    # an edited copy elsewhere
+    (PAM_OK.replace("auth      sufficient pam_u2f.so", "\n  # c\n\nauth      sufficient pam_u2f.so"), "fido2"),
+    (PAM_OK.replace(w.WAITER_LINE, w.WAITER_LINE + "\n@include common-auth"), None),    # @include between
+    (PAM_OK.replace(w.WAITER_LINE, w.WAITER_LINE + "\n@include"), None),                # a bare @include
+    (PAM_OK.replace(w.WAITER_LINE, w.WAITER_LINE + "\nauth include"), None),            # a truncated rule
+    (f"{w.WAITER_LINE}\n{PAM_OK}", None),                                                # two copies of ours
+    (PAM_OK + w.WAITER_LINE + "\n", None),                                               # a second copy elsewhere
+    (PAM_OK + w.WAITER_LINE.replace("quiet_log ", "") + "\n", None),                     # an edited copy elsewhere
+    # spec v2.2: the fingerprint shapes, N = the shape's length, pam_unix right after
+    (f"{w.waiter_line(2)}\n{FINGERPRINT_ONLY}", "fingerprint"),
+    (f"{w.waiter_line(3)}\n{FINGERPRINT_AND_FIDO2}", "fingerprint+fido2"),
+    (f"{w.waiter_line(1)}\n{FINGERPRINT_ONLY}", None),                                   # N too small
+    (f"{w.waiter_line(2)}\n{FINGERPRINT_AND_FIDO2}", None),                              # would land on pam_u2f
+    (f"{w.waiter_line(3)}\n{FINGERPRINT_ONLY}", None),                                   # would skip pam_unix
+    (f"{w.waiter_line(3)}\n{FIDO2_AFTER_FINGERPRINT}", "fido2+fingerprint"),             # FIDO2 after the reader
+    (f"{w.waiter_line(1)}\n{FIDO2_AFTER_FINGERPRINT}", None),                            # would land on the gate
+    (f"{w.waiter_line(2)}\n{FIDO2_AFTER_FINGERPRINT}", None),                            # would land on pam_fprintd
+    (f"{w.waiter_line(2)}\n{FINGERPRINT_BEFORE_GATE}", None),                            # no gate
+    (PAM_OK.replace("auth      required pam_unix.so", "auth      required pam_deny.so"), None),   # no pam_unix after
+    (PAM_OK.replace("sufficient pam_u2f", "required pam_u2f"), None),                  # a required factor
+    (f"{w.waiter_line(3)}\n{FINGERPRINT_AND_FIDO2.replace('sufficient pam_u2f', 'requisite pam_u2f')}", None),
 ])
-def test_waiter_before_u2f(pam: str, ok: bool) -> None:
-    assert w.waiter_before_u2f(pam) is ok
+def test_waiter_shape(pam: str, shape: str | None) -> None:
+    assert w.waiter_shape(pam) == shape
+
+
+def test_our_line_and_its_n() -> None:
+    assert w.waiter_line(1) == w.WAITER_LINE
+    assert [w.waiter_skip(w.waiter_line(n)) for n in (1, 2, 3)] == [1, 2, 3]
+    assert w.waiter_skip(w.waiter_line(1).replace("quiet_log ", "")) is None
+    assert w.waiter_skip(w.waiter_line(2).replace("default=ignore", "default=die")) is None
+    assert w.waiter_skip("auth sufficient pam_u2f.so cue") is None
+
+
+@pytest.mark.parametrize(("pam", "status"), [
+    (f"{w.waiter_line(2)}\n{FINGERPRINT_ONLY}", 0),                 # a known shape: the cancel skips it
+    (f"{w.waiter_line(3)}\n{FINGERPRINT_AND_FIDO2}", 0),
+    (f"{w.waiter_line(3)}\n{FINGERPRINT_AND_FIDO2.replace(OMARCHY_U2F, U2F_WITH_OPTIONS[0])}", 0),   # C3's PIN
+    (f"{w.waiter_line(3)}\n{FIDO2_AFTER_FINGERPRINT.replace(OMARCHY_U2F, U2F_WITH_OPTIONS[1])}", 0),
+    (f"{w.waiter_line(3)}\n{FIDO2_AFTER_FINGERPRINT}", 0),
+    (f"{w.waiter_line(2)}\n{FINGERPRINT_BEFORE_GATE}", 1),          # unknown: the stack runs as without us
+    (f"{w.waiter_line(1)}\n{FIDO2_AFTER_FINGERPRINT}", 1),
+    (f"{w.waiter_line(2)}\n{FINGERPRINT_AND_FIDO2}", 1),            # a different N
+])
+def test_a_cancelled_request_skips_only_a_known_shape(fake: FakeSystem, tmp_path: Path, pam: str, status: int) -> None:
+    cfg = setup(fake, tmp_path, pam=pam)
+    entry(cfg, cancelled=True)
+    assert run_waiter(cfg) == status
 
 
 @pytest.mark.parametrize("between", ["@include common-auth", "auth include"])
@@ -384,7 +431,7 @@ def test_no_test_executes_the_waiter_entry_point_directly() -> None:
 
 def test_a_waiter_run_that_would_log_fails_the_test(fake: FakeSystem, tmp_path: Path) -> None:
     """The harness's syslog trap: a run with logging on that reaches _log exits 99, never 0 or 1."""
-    cfg = setup(fake, tmp_path, pam="")                          # "pam_u2f is not right after our line"
+    cfg = setup(fake, tmp_path, pam="")                          # "the lines below ours are not a known shape"
     assert run_waiter(replace(cfg, log=True)) == SYSLOG_TRAP_EXIT
     assert run_waiter(cfg) == 1                                  # the same run with logging off
 
