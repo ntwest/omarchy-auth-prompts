@@ -4,6 +4,7 @@ auth-prompts-apply (strict argv, root only, the installer's safety), and its pol
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -30,7 +31,7 @@ from pam_waiter import waiter_line
 if TYPE_CHECKING:
     from collections.abc import Callable
 
-    from pam_edit import Order
+    from pam_edit import Order, Pin
 
 HELPER = Path(__file__).resolve().parent.parent / "bin/auth-prompts-apply"
 KEY_FIRST, FINGER_FIRST = FIDO2_AFTER_FINGERPRINT, FINGERPRINT_AND_FIDO2
@@ -188,7 +189,11 @@ def test_a_wrong_result_is_never_written(tmp_path: Path, monkeypatch: pytest.Mon
                                   ["--order", "key-first", "--order", "finger-first"], ["key-first", "--order"],
                                   ["--order", "key-first", "--root", "/tmp"], ["--root", "/tmp", "--order", "key-first"],
                                   ["-h"], ["--help"], ["--order", ""], ["--order", "key-first\n"],
-                                  ["--order", "/etc/pam.d/polkit-1"], ["--ORDER", "key-first"]])
+                                  ["--order", "/etc/pam.d/polkit-1"], ["--ORDER", "key-first"],
+                                  ["--pin"], ["--pin", "on"], ["--pin", "Required"], ["--pin", "required", "x"],
+                                  ["--pin", "required", "--pin", "required"], ["--order", "key-first", "--pin"],
+                                  ["--pin", "off"], ["--order", "key-first", "--pin", "off"],    # spec v2.6
+                                  ["--pin", "off", "--order"], ["--pin=required"], ["--pin", "required", "--root", "/tmp"]])
 def test_every_other_argv_exits_2_before_reading_anything(argv: list[str], monkeypatch: pytest.MonkeyPatch,
                                                           capsys: pytest.CaptureFixture[str]) -> None:
     def never(*_a: object, **_k: object) -> int:
@@ -342,3 +347,164 @@ def test_the_file_is_read_and_written_as_utf8_whatever_the_locale(tmp_path: Path
     monkeypatch.setenv("PYTHONIOENCODING", "ascii")
     assert auth_apply.apply("key-first", root, owner=os.getuid(), out=lambda _: None) == 0
     assert (root / system_apply.PAM).read_bytes().decode("utf-8").endswith("# Schlüssel zuerst\n")
+
+
+# ---- spec v2.5/v2.6: the PIN, split by security direction ---------------------------------------
+
+@pytest.mark.parametrize(("argv", "parsed"), [
+    (["--order", "key-first"], ("key-first", None)),
+    (["--pin", "required"], (None, "required")),
+    (["--order", "finger-first", "--pin", "required"], ("finger-first", "required")),
+    (["--pin", "required", "--order", "key-first"], ("key-first", "required")),
+])
+def test_the_apply_helpers_argvs(argv: list[str], parsed: tuple[str | None, str | None]) -> None:
+    assert auth_apply.parse(argv) == parsed
+
+
+@pytest.mark.parametrize("argv", [[], ["--pin", "off"], ["off"], ["--order", "key-first"], ["-h"], [""]])
+def test_the_pin_off_helper_takes_no_argument(argv: list[str]) -> None:
+    """auth-prompts-pin-off: the only way to turn the PIN off; its mode comes from the program pkexec
+    ran (its launcher), so the passwordless helper can never be asked to weaken anything."""
+    assert auth_apply.parse(argv, "pin-off") == ((None, "off") if argv == [] else None)
+    assert auth_apply.parse(["--pin", "off"], "apply") is None
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="the not-root refusal")
+def test_the_launchers_fix_the_mode() -> None:
+    def run(program: str, *args: str) -> int:
+        return subprocess.run([str(HELPER.parent / program), *args], capture_output=True, timeout=30, check=False,
+                              stdin=subprocess.DEVNULL).returncode
+
+    assert run("auth-prompts-apply", "--pin", "off") == 2            # never through the passwordless helper
+    assert run("auth-prompts-pin-off", "--pin", "off") == 2
+    assert run("auth-prompts-pin-off") == 1                          # not root: refused before any read
+    assert run("auth-prompts-apply", "--pin", "required") == 1
+
+
+def authfile(root: Path, data: str = "ntw:key,pub,es256,+presence\n") -> Path:
+    path = root / "etc/fido2/fido2"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(data)
+    path.chmod(0o600)
+    return path
+
+
+@pytest.mark.parametrize("original", [FIDO2_ONLY, FINGER_FIRST, KEY_FIRST])
+@pytest.mark.parametrize("ours", [False, True])
+def test_pin_on_and_off_changes_exactly_the_option(tmp_path: Path, original: str, ours: bool) -> None:
+    """The PIN works for FIDO2-only files too; only `pinverification=1` changes."""
+    off = installed(original) if ours else original
+    on = off.replace(OMARCHY_U2F, OMARCHY_U2F + " pinverification=1")
+    assert pam_edit.pin_of(off) == "off"
+    assert pam_edit.set_pin(off, "required") == on
+    assert pam_edit.set_pin(on, "off") == off
+    assert pam_edit.after_pin_problems(off, on, "required") == []
+    root = pam_root(tmp_path, off)
+    authfile(root)
+    assert auth_apply.apply(None, root, owner=os.getuid(), out=lambda _: None, pin="required") == 0
+    assert (root / system_apply.PAM).read_text() == on
+    assert auth_apply.apply(None, root, owner=os.getuid(), out=lambda _: None, pin="off") == 0
+    assert (root / system_apply.PAM).read_text() == off
+    assert len(backups(root)) == 2
+
+
+def test_pin_off_refuses_while_a_credential_needs_the_pin_by_itself(tmp_path: Path) -> None:
+    """Review m7: pam_u2f asks for the PIN of a credential registered with +pin (pamu2fcfg -N) whatever
+    the line says; turning the line's PIN off would only claim to."""
+    on = FIDO2_ONLY.replace(OMARCHY_U2F, OMARCHY_U2F + " pinverification=1")
+    root = pam_root(tmp_path, on)
+    authfile(root, "ntw:key,pub,es256,+presence+pin\n")
+    said: list[str] = []
+    assert auth_apply.apply(None, root, owner=os.getuid(), out=said.append, pin="off") == 1
+    assert "registered with +pin" in said[0]
+    assert (root / system_apply.PAM).read_text() == on
+    (root / "etc/fido2/fido2").unlink()
+    assert auth_apply.apply(None, root, owner=os.getuid(), out=said.append, pin="off") == 1    # unreadable: refuse
+    assert "cannot read the authfile /etc/fido2/fido2" in said[-1]
+
+
+@pytest.mark.parametrize("u2f", U2F_WITH_OPTIONS)
+def test_pin_off_takes_out_only_the_option_and_keeps_the_rest_verbatim(u2f: str) -> None:
+    text = installed(FINGER_FIRST.replace(OMARCHY_U2F, u2f))
+    assert pam_edit.pin_of(text) == "required"
+    off = pam_edit.set_pin(text, "off")
+    [line] = [x for x in off.splitlines() if "pam_u2f" in x]
+    assert line == re.sub(r"[ \t]+pinverification=1", "", u2f, count=1)   # the option and the space before it
+    assert off.replace(line, u2f) == text                                   # nothing else changed
+    again = pam_edit.set_pin(off, "required")                               # back on: at the end of the options
+    assert [x for x in again.splitlines() if "pam_u2f" in x] == [f"{line} pinverification=1"]
+
+
+def test_pin_goes_before_a_trailing_comment() -> None:
+    text = FIDO2_ONLY.replace(OMARCHY_U2F, OMARCHY_U2F + "   # the key")
+    on = pam_edit.set_pin(text, "required")
+    assert OMARCHY_U2F + " pinverification=1   # the key\n" in on
+    assert pam_edit.set_pin(on, "off") == text
+
+
+def test_order_and_pin_together(tmp_path: Path) -> None:
+    root = pam_root(tmp_path, installed(FINGER_FIRST))
+    assert auth_apply.apply("key-first", root, owner=os.getuid(), out=lambda _: None, pin="required") == 0
+    assert (root / system_apply.PAM).read_text() == installed(KEY_FIRST).replace(
+        OMARCHY_U2F, OMARCHY_U2F + " pinverification=1")
+
+
+@pytest.mark.parametrize("text", [FINGERPRINT_ONLY, installed(FINGERPRINT_ONLY), FINGERPRINT_BEFORE_GATE,
+                                  "auth required pam_unix.so\n", FIDO2_ONLY.replace("cue", "cue pinverification=0"),
+                                  FIDO2_ONLY + f"{OMARCHY_U2F}\n", f"{waiter_line(3)}\n{FIDO2_ONLY}",
+                                  FIDO2_ONLY.replace("sufficient pam_u2f", "required pam_u2f")])   # review m3
+@pytest.mark.parametrize("pin", ["required", "off"])
+def test_pin_refuses_every_file_without_one_sufficient_pam_u2f_in_a_known_shape(tmp_path: Path, text: str,
+                                                                               pin: Pin) -> None:
+    assert pam_edit.pin_problems(text)
+    assert pam_edit.set_pin(text, pin) == text
+    root = pam_root(tmp_path, text)
+    authfile(root)
+    assert auth_apply.apply(None, root, owner=os.getuid(), out=lambda _: None, pin=pin) == 1
+    assert (root / system_apply.PAM).read_text() == text
+    assert not (root / system_apply.BACKUPS).exists()
+
+
+def test_a_refused_order_applies_no_pin(tmp_path: Path) -> None:
+    root = pam_root(tmp_path, FIDO2_ONLY)                         # no order to choose
+    assert auth_apply.apply("key-first", root, owner=os.getuid(), out=lambda _: None, pin="required") == 1
+    assert (root / system_apply.PAM).read_text() == FIDO2_ONLY
+
+
+def test_pin_post_conditions_catch_any_other_change() -> None:
+    on = FIDO2_ONLY.replace(OMARCHY_U2F, OMARCHY_U2F + " pinverification=1")
+    assert pam_edit.after_pin_problems(FIDO2_ONLY, FIDO2_ONLY, "required") == ["the PIN is not required"]
+    moved = on.replace("cue authfile", "authfile").replace("pinverification=1", "pinverification=1 cue")
+    assert "a line changed beyond the PIN option" in pam_edit.after_pin_problems(FIDO2_ONLY, moved, "required")
+    lost = on.replace("session   required pam_unix.so\n", "")
+    assert "a line changed beyond the PIN option" in pam_edit.after_pin_problems(FIDO2_ONLY, lost, "required")
+
+
+def test_the_pin_off_action_needs_an_administrator_everywhere() -> None:
+    """Spec v2.6 (review B1): turning the PIN off weakens authentication: auth_admin, its own program."""
+    action_id = "org.ntw.auth-prompts.pin-off"
+    root = ET.fromstring(system_apply.policy_text(action_id).encode())
+    [action] = root.findall("action")
+    assert action.get("id") == action_id == system_apply.PIN_OFF_ACTION
+    defaults = action.find("defaults")
+    assert defaults is not None
+    assert {d.tag: d.text for d in defaults} == {"allow_any": "auth_admin", "allow_inactive": "auth_admin",
+                                                 "allow_active": "auth_admin"}
+    [exec_path] = [a.text for a in action.findall("annotate") if a.get("key") == "org.freedesktop.policykit.exec.path"]
+    assert exec_path == system_apply.PIN_OFF_HELPER == "/usr/local/lib/omarchy-auth-prompts/bin/auth-prompts-pin-off"
+    assert system_apply.FILES["bin/auth-prompts-pin-off"] == ("bin/auth-prompts-pin-off", 0o755)
+    helpers = [system_apply.ACTIONS[a][0] for a in system_apply.ACTIONS]
+    assert len(set(helpers)) == len(helpers)                       # one program per action: no argv matching
+
+
+BOTH_ACTIONS = ["org.ntw.auth-prompts.apply", "org.ntw.auth-prompts.pin-off"]
+
+
+@pytest.mark.parametrize(("text", "wanted"), [
+    (FIDO2_ONLY, BOTH_ACTIONS),                                    # the PIN, no order
+    (FINGER_FIRST, BOTH_ACTIONS),
+    (FINGERPRINT_ONLY, []),
+    (FIDO2_ONLY.replace("cue", "cue pinverification=0"), []),
+])
+def test_the_actions_installed_for_each_file(text: str, wanted: list[str]) -> None:
+    assert sorted(system_apply.wanted_actions(text)) == wanted

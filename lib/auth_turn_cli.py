@@ -7,8 +7,9 @@
   list [--json]              entries by place, and the programs outside the list using the key
   cancel --seq N --start S   a waiting notification's click: cancel N if it still waits
   polkit-session             the polkit card's companion for one request (stdin/stdout protocol)
-  pam-settings               JSON: /etc/pam.d/polkit-1's order, and whether the apply helper would
-                             change it (its own checks, its polkit action installed) (spec v2.4, v2.6)
+  pam-settings               JSON: /etc/pam.d/polkit-1's order and PIN, whether each helper would
+                             change them (its own checks, its polkit action installed), and whether
+                             the plugged-in key has a PIN (its latest reading) (spec v2.4-v2.6)
   ssh-gate LABEL HOST PORT   the Match exec gate (always exits 1)
   watchdog SEQ PID START     started by the gate, detached
   self-test                  exercise the list in a temporary directory (the installer runs it)
@@ -24,6 +25,7 @@ import tempfile
 from pathlib import Path
 
 import events
+import keys
 import keyuse
 import notices
 import pam_edit
@@ -139,12 +141,21 @@ def pam_settings() -> dict[str, object]:
     """What the polkit plugin needs before it runs a root helper (as the user: polkit-1 and the
     policy files are world-readable): the file's order, and whether the helper would apply an order
     (its own refusals: pam_edit.order_problems) with its action installed. The plugin never starts
-    pkexec otherwise, so no unexpected admin card can appear."""
+    pkexec otherwise, so no unexpected admin card can appear. The PIN (spec v2.5): the line's
+    setting, whether turning it on would succeed, whether the pin-off helper is installed, and the
+    plugged-in key's PIN state and plug (the refusal is re-checked when either changes)."""
     text = system_checks.pam_text()
     root = settings.file("system-root")
     apply_ready = system_apply.action_ready(root, system_apply.APPLY_ACTION)
+    pin = pam_edit.pin_of(text)
+    reading = keys.plugged_reading()
     return {"order": pam_edit.order_of(text),
-            "orderReady": apply_ready and pam_edit.order_of(text) is not None and not pam_edit.order_problems(text)}
+            "orderReady": apply_ready and pam_edit.order_of(text) is not None and not pam_edit.order_problems(text),
+            "pin": pin,
+            "pinOnReady": apply_ready and pin == "off" and not pam_edit.pin_problems(text),
+            "pinOffReady": system_apply.action_ready(root, system_apply.PIN_OFF_ACTION) and pin == "required",
+            "keyPin": {True: "set", False: "unset", None: "unknown"}[reading[1] if reading else None],
+            "keyPlug": reading[0] if reading else ""}
 
 
 def main(argv: list[str]) -> int:

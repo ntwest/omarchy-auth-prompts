@@ -11,6 +11,7 @@ from test_polkit_card_wiring import QML, body
 def test_the_settings_come_from_the_users_own_file_never_a_theme() -> None:
     """Review M1: Color.shellValues merges the theme's shell.toml; only userShellValues is the user's."""
     assert 'Color.userShellValues["polkit.auth-order"]' in QML
+    assert 'Color.userShellValues["polkit.security-key-pin"]' in QML
     assert not re.search(r'Color\.shellValues\["polkit\.(auth-order|security-key-pin)"\]', QML)
 
 
@@ -39,3 +40,27 @@ def test_programs_by_absolute_path_and_notices_without_a_shell() -> None:
     """Review m8: pkexec and the notifier are not looked up on the user's PATH."""
     assert "Quickshell.execDetached([PolkitModel.NOTIFY," in body("postAuthNotice")
     assert '"pkexec"' not in QML.split("Spec v2.4/v2.6", 1)[1]
+
+
+def test_the_pin_setting_runs_through_the_same_steps() -> None:
+    """Spec v2.5/v2.6: what this shell applied is remembered (a later drift is noticed, never silently
+    re-applied), and a refusal keeps the plugin checking until the key's reading changes."""
+    assert "return {order: authOrderSetting, pin: authPinSetting}" in body("authSettings")
+    assert "onAuthPinSettingChanged: checkAuthSettings()" in QML
+    probe = QML[QML.index("id: authProbe"):QML.index("id: authStepProc")]
+    assert "applied: root.authApplied" in probe
+    assert "root.authRefusalPending = PolkitModel.pinRefusalPending(state)" in probe
+    step = QML[QML.index("id: authStepProc"):QML.index("PolkitAgent {")]
+    assert step.index("if (exitCode === 0) {") < step.index("ok[root.authStep.key] = root.authStep.value")
+    assert "running: root.authRefusalPending" in QML
+    assert "auth-prompts-pin-off" not in QML                               # the plugin never runs it
+
+
+def test_the_pin_tries_line_and_the_wrong_pin_word() -> None:
+    assert "companionPinRetries = msg.pinRetries" in body("companionSaid")
+    assert "companionPinRetries = -1" in body("resetSnapshot")
+    assert ("pin: pinRequested && !errorFlash ? PolkitModel.pinTriesNote(companionPinRetries, "
+            "securityKeyDeviceCount) : null") in QML
+    sync = body("syncFromFlow")
+    assert sync.index('pc.send("pin-failed")') < sync.index("if (responseRequired) {")   # before pinSubmitted resets
+    assert "prompt: currentPrompt, failed: failed, message: currentSupplementary" in sync

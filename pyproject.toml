@@ -22,7 +22,8 @@ testpaths = ["tests"]
 target-version = "py314"
 # The Python entry points in bin/ have no .py suffix; they are thin, the logic is in lib/.
 extend-include = ["bin/yk-has-cred", "bin/auth-turn", "bin/omarchy-ssh-askpass", "bin/auth-turn-pam",
-                  "bin/auth-prompts-apply"]
+                  "bin/auth-prompts-apply",
+                  "bin/auth-prompts-pin-off"]
 extend-exclude = [
     # Not in the gate, each for a reason (see README "Python and the gate"):
     "polkit-dialog/fido-wait-free.py",        # replaced by the PAM turn waiter in project C

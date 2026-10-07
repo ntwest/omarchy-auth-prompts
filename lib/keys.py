@@ -10,6 +10,9 @@ The same record keeps the latest reading's fingerprint facts (spec v2.2): `bio` 
 `bioEnroll`: a fingerprint sensor with fingers enrolled, e.g. a YubiKey Bio) and `uv_retries` (its
 fingerprint tries). The polkit companion, which never opens the key, reads `bio` back for the one
 plugged-in key (plugged_bio).
+
+And whether the key has a PIN set (`client_pin`, the `clientPin` option, spec v2.5): turning the
+polkit PIN on is refused for a plugged-in key whose latest reading says it has none (plugged_pin_set).
 """
 
 from __future__ import annotations
@@ -40,6 +43,7 @@ class Reading:
     plug: str  # boot id + busnum:devnum: changes on every replug and every reboot
     bio: bool = False                # `bioEnroll` among the options: fingers enrolled on the key
     uv_retries: int | None = None    # fingerprint tries left ("uv retries: N"); None: undefined
+    client_pin: bool | None = None   # `clientPin` (a PIN is set) / `noclientPin` (none); None: no PIN support
 
 
 REAL_SYSFS_HIDRAW = "/sys/class/hidraw"
@@ -91,6 +95,16 @@ def parse_bio(info: str) -> bool:
     return m is not None and "bioEnroll" in (o.strip() for o in m.group(1).split(","))
 
 
+def parse_client_pin(info: str) -> bool | None:
+    """`clientPin` among the options: a PIN is set; `noclientPin`: the key can take one but has none;
+    None when the key has no PIN support (or no options line)."""
+    m = _OPTIONS.search(info)
+    options = [o.strip() for o in m.group(1).split(",")] if m else []
+    if "clientPin" in options:
+        return True
+    return False if "noclientPin" in options else None
+
+
 def parse_aaguid(info: str) -> str | None:
     m = _AAGUID.search(info)
     return m.group(1) if m else None
@@ -134,7 +148,7 @@ def single_device_reading() -> Reading | None:
         return None
     usb, plug = identity if identity is not None else ("", "")
     return Reading(device=found[0], retries=retries, usb=usb, plug=plug, bio=parse_bio(info),
-                   uv_retries=parse_uv_retries(info))
+                   uv_retries=parse_uv_retries(info), client_pin=parse_client_pin(info))
 
 
 def _store() -> Path:
@@ -154,19 +168,44 @@ def _records() -> dict[str, object]:
     return {}
 
 
-def plugged_bio() -> bool:
-    """Whether the one plugged-in FIDO device's latest gate reading, during this plug-in, said `bio`.
-    Opens no device (sysfs and the state file). False with no device or two or more (the tries
-    line's single-key rule), no reading for this plug-in, or anything unreadable."""
+def _plugged_record() -> dict[str, object] | None:
+    """The plug record of the one plugged-in FIDO device, when it is from this plug-in. Opens no
+    device (sysfs and the state file). None with no device or two or more (the tries line's
+    single-key rule), no reading for this plug-in, or anything unreadable."""
     found = devices()
     identity = plug_identity(found[0]) if len(found) == 1 else None
     if identity is None:
-        return False
+        return None
     rec = _records().get(identity[0])
     if not isinstance(rec, dict):
-        return False
+        return None
     fields = cast("dict[str, object]", rec)
-    return fields.get("plug") == identity[1] and fields.get("bio") is True
+    return fields if fields.get("plug") == identity[1] else None
+
+
+def plugged_bio() -> bool:
+    """Whether the one plugged-in FIDO device's latest reading, during this plug-in, said `bio`."""
+    rec = _plugged_record()
+    return rec is not None and rec.get("bio") is True
+
+
+def plugged_reading() -> tuple[str, bool | None] | None:
+    """(this plug-in's identity, its latest reading's PIN state) of the one plugged-in FIDO device,
+    or None (no reading for this plug-in, two keys or none)."""
+    rec = _plugged_record()
+    if rec is None:
+        return None
+    plug, value = rec.get("plug"), rec.get("client_pin")
+    return (plug if isinstance(plug, str) else "", value if isinstance(value, bool) else None)
+
+
+def plugged_pin_set() -> bool | None:
+    """Whether the one plugged-in FIDO device's latest reading (the gate's or the polkit companion's),
+    during this plug-in, said a PIN is set: True, False (`noclientPin`), or None (no reading, no PIN
+    support, two keys or none)."""
+    rec = _plugged_record()
+    value = rec.get("client_pin") if rec is not None else None
+    return value if isinstance(value, bool) else None
 
 
 def check_replug(reading: Reading) -> bool:
@@ -185,6 +224,8 @@ def check_replug(reading: Reading) -> bool:
     record: dict[str, object] = {"plug": reading.plug, "baseline": baseline, "bio": reading.bio}
     if reading.uv_retries is not None:
         record["uv_retries"] = reading.uv_retries
+    if reading.client_pin is not None:
+        record["client_pin"] = reading.client_pin
     records[reading.usb] = record
     try:
         path.parent.mkdir(parents=True, exist_ok=True)

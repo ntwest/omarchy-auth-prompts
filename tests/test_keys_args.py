@@ -58,13 +58,39 @@ def test_parse_the_fingerprint_facts() -> None:
     assert keys.parse_bio("nothing\nbioEnroll\n") is False                          # only on the options line
 
 
+def test_parse_client_pin() -> None:
+    assert keys.parse_client_pin(INFO) is True                          # "clientPin": a PIN is set
+    assert keys.parse_client_pin(INFO.replace("clientPin", "noclientPin")) is False
+    assert keys.parse_client_pin("options: rk, up\n") is None            # no PIN support
+    assert keys.parse_client_pin("nothing\n") is None
+
+
+def test_plugged_pin_set_reads_the_latest_reading_of_this_plug(fake: FakeSystem, tmp_path: Path) -> None:
+    """Spec v2.5: the polkit PIN setting is refused for a plugged-in key whose latest reading (the
+    gate's or the companion's) says it has no PIN."""
+    del tmp_path
+    node = fake.hidraw("hidraw2", FIDO, usb=(3, 7))
+    identity = keys.plug_identity(str(node))
+    assert identity is not None
+    assert keys.plugged_pin_set() is None                               # no reading yet
+    keys.check_replug(keys.Reading(str(node), 8, *identity, client_pin=False))
+    assert keys.plugged_pin_set() is False
+    keys.check_replug(keys.Reading(str(node), 8, *identity, client_pin=True))
+    assert keys.plugged_pin_set() is True
+    fake.hidraw("hidraw3", FIDO)
+    assert keys.plugged_pin_set() is None                               # two keys
+    (fake.sys_hidraw / "hidraw3").rename(fake.sys_hidraw / "gone")
+    (fake.sys_hidraw / "hidraw2" / "devnum").write_text("8\n")          # replugged: not this plug-in
+    assert keys.plugged_pin_set() is None
+
+
 def test_single_device_reading_of_a_key_with_a_fingerprint_sensor(fake: FakeSystem, tmp_path: Path,
                                                                    monkeypatch: pytest.MonkeyPatch) -> None:
     stub_token(tmp_path, monkeypatch, 8, BIO_INFO)
     fake.hidraw("hidraw2", FIDO, usb=(3, 7))
     reading = keys.single_device_reading()
     assert reading is not None
-    assert (reading.retries, reading.bio, reading.uv_retries) == (8, True, 3)
+    assert (reading.retries, reading.bio, reading.uv_retries, reading.client_pin) == (8, True, 3, True)
 
 
 def test_the_plug_record_keeps_bio_for_the_companion(fake: FakeSystem, tmp_path: Path) -> None:

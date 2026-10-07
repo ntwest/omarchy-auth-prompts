@@ -278,8 +278,11 @@ def test_waiting_notification_is_critical_with_a_token_and_a_click(fake: FakeSys
                                                                     monkeypatch: pytest.MonkeyPatch) -> None:
     chain(fake, ["ssh", "old-tower"])
     key_user(fake, tmp_path, 4120, "brave")
-    sent, shell = tmp_path / "notify.log", tmp_path / "shell.log"
-    (tmp_path / "notify").write_text(f'#!/bin/sh\nprintf "%s\\n" "$@" >> {sent}\necho 31\n')
+    # One file per notifier call: the limit notice at the timeout (events.event) runs detached and
+    # may land before or after this test reads, so it must never mix into the waiting toast's call.
+    calls_dir, shell = tmp_path / "notify-calls", tmp_path / "shell.log"
+    calls_dir.mkdir()
+    (tmp_path / "notify").write_text(f'#!/bin/sh\nprintf "%s\\n" "$@" > {calls_dir}/$$\necho 31\n')
     (tmp_path / "shell").write_text(f'#!/bin/sh\necho "$@" >> {shell}\n')
     for stub in ("notify", "shell"):
         (tmp_path / stub).chmod(0o755)
@@ -287,7 +290,8 @@ def test_waiting_notification_is_critical_with_a_token_and_a_click(fake: FakeSys
     monkeypatch.setenv("OMARCHY_AUTH_PROMPTS_SHELL", str(tmp_path / "shell"))
     monkeypatch.setenv("OMARCHY_AUTH_TURN_NOTICE_GRACE", "0.1")
     run_gate(turns.TurnList(), timeout=0.5)
-    args = sent.read_text().splitlines()
+    # the waiting toast is the one posted with -p and a click (sent synchronously, before the gate returns)
+    [args] = [lines for f in calls_dir.iterdir() if "--exec" in (lines := f.read_text().splitlines())]
     assert args[:5] == ["--app-name", "omarchy-action", "-p", "-u", "critical"]
     summary = args[5]
     assert summary.startswith("SSH login waiting · next in line · auth-")

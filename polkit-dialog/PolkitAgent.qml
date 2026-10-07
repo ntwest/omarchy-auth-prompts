@@ -76,6 +76,8 @@ Item {
   // The companion's `bio` (spec v2.2): the plugged-in key has a fingerprint sensor, so the hint asks
   // for a finger. It never opens the key; false without a reading.
   property bool companionBio: false
+  // The companion's `pinRetries` (spec v2.5): the key's tries, read at the turn; -1 unknown.
+  property int companionPinRetries: -1
   property bool pamSeen: false
   property bool inputGuard: false
   property bool shownBeforeClose: false
@@ -173,6 +175,7 @@ Item {
   readonly property int cardWidth: waitingMode ? cardHeight : inputCardWidth
   readonly property var messages: PolkitModel.cardMessages({status: statusText, showStatus: showStatusText,
                                                             note: passwordNote, showNote: showPasswordNote,
+                                                            pin: pinRequested && !errorFlash ? PolkitModel.pinTriesNote(companionPinRetries, securityKeyDeviceCount) : null,
                                                             queue: queueText})
 
   function linear(c) {
@@ -204,6 +207,7 @@ Item {
   function resetSnapshot() {
     companionState = ""
     companionBio = false
+    companionPinRetries = -1
     pamSeen = false
     currentMessage = ""
     currentPrompt = ""
@@ -238,6 +242,14 @@ Item {
     responseRequired = !!flow.isResponseRequired
     responseVisible = !!flow.responseVisible
     failed = !!flow.failed
+
+    // Spec v2.5: PAM moved on after a PIN answer: the companion re-reads the tries (wrong-PIN notice).
+    if (PolkitModel.pinAnswerFailed({pinSubmitted: pinSubmitted, responseRequired: responseRequired,
+                                     prompt: currentPrompt, failed: failed, message: currentSupplementary})) {
+      pinSubmitted = false
+      var pc = currentCompanion()
+      if (pc) pc.send("pin-failed")
+    }
 
     if (responseRequired) {
       submitted = false
@@ -388,6 +400,7 @@ Item {
     var flow = polkitAgent.flow
     if (!flow || String(flow.cookie || "") !== cookie) return
     companionBio = msg.bio
+    companionPinRetries = msg.pinRetries
     if (msg.state === "cancelled") cancelFromCompanion(msg.reason)
     else companionState = msg.state
   }
@@ -903,13 +916,17 @@ Item {
   // the user), then the next step (PolkitModel.nextAuthStep), then a new probe, until nothing is
   // left. Never while a polkit request is active; each value once; results are notifications.
   readonly property string authOrderSetting: PolkitModel.authOrderSetting(Color.userShellValues["polkit.auth-order"])
+  readonly property string authPinSetting: PolkitModel.pinSetting(Color.userShellValues["polkit.security-key-pin"])
+  property var authApplied: ({})
+  property bool authRefusalPending: false
   property var authAttempted: ({})
   property var authStep: ({})
   property bool authStepStarted: false
   onAuthOrderSettingChanged: checkAuthSettings()
+  onAuthPinSettingChanged: checkAuthSettings()
 
   function authSettings() {
-    return {order: authOrderSetting}
+    return {order: authOrderSetting, pin: authPinSetting}
   }
 
   function checkAuthSettings() {
@@ -945,13 +962,22 @@ Item {
     onTriggered: root.checkAuthSettings()
   }
 
+  // A PIN refusal waits for the key's reading to change (a PIN set, then an ssh login reads it).
+  Timer {
+    interval: 60000
+    running: root.authRefusalPending
+    repeat: true
+    onTriggered: root.checkAuthSettings()
+  }
+
   Process {
     id: authProbe
     command: [InstallPaths.authTurn, "pam-settings"]
     stdout: StdioCollector { id: authProbeOut; waitForEnd: true }
     onExited: {
       var state = {settings: root.authSettings(), probe: PolkitModel.authProbe(authProbeOut.text),
-                   active: polkitAgent.isActive, attempted: root.authAttempted}
+                   active: polkitAgent.isActive, attempted: root.authAttempted, applied: root.authApplied}
+      root.authRefusalPending = PolkitModel.pinRefusalPending(state)
       root.runAuthStep(PolkitModel.nextAuthStep(state))
     }
   }
@@ -961,6 +987,11 @@ Item {
     onStarted: root.authStepStarted = true
     onExited: (exitCode, exitStatus) => {
       console.log("omarchy polkit: " + root.authStep.command.join(" ") + ": exit " + exitCode)
+      if (exitCode === 0) {
+        var ok = Object.assign({}, root.authApplied)
+        ok[root.authStep.key] = root.authStep.value
+        root.authApplied = ok
+      }
       root.postAuthNotice(PolkitModel.authStepNotice(root.authStep, exitCode))
       Qt.callLater(root.checkAuthSettings)
     }

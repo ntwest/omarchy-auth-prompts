@@ -92,6 +92,7 @@ RELEASE_FILES: list[str] = [
     "bin/omarchy-ssh-askpass",
     "bin/auth-turn-pam",
     "bin/auth-prompts-apply",
+    "bin/auth-prompts-pin-off",
     "ssh/omarchy-auth-prompts.conf.in",
     "ssh-askpass/yk-ssh",
     "ssh-askpass/plugin/shell.qml",
@@ -1131,7 +1132,7 @@ def _check_apply(root: Path, text: str, out: Callable[[str], None]) -> int:
             if written is not None:
                 out(f"warn {policy}: present, but its helper has nothing to change in polkit-1")
         elif written == system_apply.policy_text(action):
-            out(f"ok   {policy} (order now: {order or 'n/a'})")
+            out(f"ok   {policy} (order now: {order or 'n/a'}, PIN: {pam_edit.pin_of(text) or 'n/a'})")
         else:
             out(f"FAIL {policy}: {'missing' if written is None else 'differs'} (install.py install --system "
                 "writes it; until then the polkit plugin ignores the [polkit] settings)")
@@ -1140,6 +1141,13 @@ def _check_apply(root: Path, text: str, out: Callable[[str], None]) -> int:
     if setting and order is not None and setting != order:
         out(f"warn [polkit] auth-order is {setting} but /etc/pam.d/polkit-1 is {order} (the polkit plugin "
             "applies it when no request is active)")
+    pin, file_pin = system_checks.security_key_pin_setting(), pam_edit.pin_of(text)
+    if pin == "required" and file_pin == "off":
+        out("warn [polkit] security-key-pin is required but the pam_u2f line is off (the polkit plugin "
+            "applies it when no request is active)")
+    elif pin == "off" and file_pin == "required":
+        out(f"warn [polkit] security-key-pin is off but the pam_u2f line requires the PIN: turning it off needs "
+            f"an administrator: pkexec {system_apply.PIN_OFF_HELPER}")
     return bad
 
 

@@ -14,7 +14,7 @@ uninstall, from the root-owned copy this script installs next to the waiter:
 Install also writes the polkit action of each root helper while it has something to do in polkit-1
 (spec v2.4, v2.6; ACTIONS, wanted_actions): /usr/share/polkit-1/actions/<id>.policy, exec.path = that
 helper. org.ntw.auth-prompts.apply (auth-prompts-apply: the order, and turning the PIN on) is
-allow_active yes. Uninstall removes them (and leaves the file's settings as they are).
+allow_active yes; org.ntw.auth-prompts.pin-off (auth-prompts-pin-off) is auth_admin everywhere. Uninstall removes them (and leaves the file's settings as they are).
 
 Every change to polkit-1 holds an exclusive flock on /var/lib/omarchy-auth-prompts/apply.lock (the
 helpers may run in parallel, without a password), writes through a temp file of its own, and keeps
@@ -79,15 +79,19 @@ FILES: dict[str, tuple[str, int]] = {
     "lib/system_apply.py": ("lib/system_apply.py", 0o644),
     "bin/auth-prompts-apply": ("bin/auth-prompts-apply", 0o755),
     "lib/auth_apply.py": ("lib/auth_apply.py", 0o644),
+    "bin/auth-prompts-pin-off": ("bin/auth-prompts-pin-off", 0o755),
 }
 # The polkit actions of the root helpers (spec v2.6: split by security direction). One action per
 # helper program: pkexec matches `exec.path` against the realpath of the program it runs, so which
 # action authorised a run is which program runs, never anything the caller passes.
 APPLY_ACTION = "org.ntw.auth-prompts.apply"     # the order, and (v2.5) turning the PIN on: no password
 APPLY_HELPER = f"/{TARGET}/bin/auth-prompts-apply"
+PIN_OFF_ACTION = "org.ntw.auth-prompts.pin-off"  # turning the PIN off: it weakens authentication
+PIN_OFF_HELPER = f"/{TARGET}/bin/auth-prompts-pin-off"
 ACTIONS: dict[str, tuple[str, str, str]] = {    # id -> (helper, allow_active, description)
     APPLY_ACTION: (APPLY_HELPER, "yes",
                    "Put the security key or the fingerprint reader first, or require the security key PIN, for polkit"),
+    PIN_OFF_ACTION: (PIN_OFF_HELPER, "auth_admin", "Stop requiring the security key PIN for polkit"),
 }
 ACTIONS_DIR = "usr/share/polkit-1/actions"
 
@@ -119,7 +123,12 @@ def policy_text(action: str) -> str:
 
 def wanted_actions(polkit: str) -> set[str]:
     """The actions whose helper has something to do in this polkit-1."""
-    return {APPLY_ACTION} if pam_edit.needs_apply_action(polkit) else set()
+    wanted: set[str] = set()
+    if pam_edit.needs_apply_action(polkit):
+        wanted.add(APPLY_ACTION)
+    if pam_edit.pin_of(polkit) is not None:
+        wanted.add(PIN_OFF_ACTION)
+    return wanted
 
 
 def write_policies(root: Path, polkit: str) -> None:

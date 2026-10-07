@@ -499,7 +499,9 @@ def test_full_uninstall_removes_the_trial_service_and_check_reports_it(user_side
     monkeypatch.setattr(system_apply, "edit_pam", edit_then_forget)
     assert system_apply.main(["uninstall", "--root", str(user_side.root)]) == 0
     assert not trial.exists()
-    assert synced == [trial.parent]           # the trial unlink's own directory fsync
+    # the two polkit actions' unlinks (FIDO2 alone has the PIN's, spec v2.5/v2.6), then the trial unlink's
+    actions = user_side.root / system_apply.ACTIONS_DIR
+    assert synced == [actions, actions, trial.parent]
 
 
 def test_trial_remove_syncs_the_directory(user_side: Sys, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -665,22 +667,36 @@ def test_install_writes_the_apply_action_only_with_something_to_apply(user_side:
     assert oct(policy(user_side).stat().st_mode & 0o777) == "0o644"
     assert (user_side.target / "bin/auth-prompts-apply").is_file()
     assert system_apply.action_ready(user_side.root, system_apply.APPLY_ACTION)
-    assert f"ok   {policy(user_side)} (order now: finger-first)" in out.lines
+    assert f"ok   {policy(user_side)} (order now: finger-first, PIN: off)" in out.lines
     # the helper, as installed, puts the key first (run in-process: tests are not root)
     assert auth_apply.apply("key-first", user_side.root, owner=os.getuid(), out=lambda _: None) == 0
     assert user_side.pam.read_text() == f"{waiter_line(3)}\n{FIDO2_AFTER_FINGERPRINT}"
     out = Out()
     assert install.system_check(home=user_side.home, out=out) == 0
-    assert f"ok   {policy(user_side)} (order now: key-first)" in out.lines
+    assert f"ok   {policy(user_side)} (order now: key-first, PIN: off)" in out.lines
     install.system_uninstall(home=user_side.home, out=Out())
     assert not policy(user_side).exists()
     assert user_side.pam.read_text() == FIDO2_AFTER_FINGERPRINT   # uninstall leaves the chosen order
 
 
-def test_no_apply_action_with_one_method(user_side: Sys) -> None:
-    install.system_install(home=user_side.home, out=Out())
+def test_fido2_alone_gets_both_pin_actions_and_the_reader_alone_none(user_side: Sys) -> None:
+    """Spec v2.5/v2.6: the PIN works for FIDO2-only files (on: apply; off: pin-off); the order part
+    still needs both methods."""
+    out = Out()
+    install.system_install(home=user_side.home, out=out)          # FIDO2 alone
+    pin_off = policy(user_side, system_apply.PIN_OFF_ACTION)
+    assert policy(user_side).read_text() == system_apply.policy_text(system_apply.APPLY_ACTION)
+    assert pin_off.read_text() == system_apply.policy_text(system_apply.PIN_OFF_ACTION)
+    assert f"ok   {policy(user_side)} (order now: n/a, PIN: off)" in out.lines
+    assert (user_side.target / "bin/auth-prompts-pin-off").is_file()
+    install.system_uninstall(home=user_side.home, out=Out())
     assert not policy(user_side).exists()
-    policy(user_side).parent.mkdir(parents=True)
+    assert not pin_off.exists()
+    user_side.pam.write_text(FINGERPRINT_ONLY)
+    install.system_install(home=user_side.home, out=Out())
+    assert not policy(user_side).exists()                        # nothing for the helpers to change
+    assert not pin_off.exists()
+    policy(user_side).parent.mkdir(parents=True, exist_ok=True)
     policy(user_side).write_text(system_apply.policy_text(system_apply.APPLY_ACTION))
     out = Out()
     install.system_check(home=user_side.home, out=out)
@@ -697,6 +713,17 @@ def test_check_reports_a_missing_action_and_an_order_mismatch(user_side: Sys) ->
     install.system_check(home=user_side.home, out=out)
     assert ("warn [polkit] auth-order is key-first but /etc/pam.d/polkit-1 is finger-first (the polkit plugin "
             "applies it when no request is active)") in out.lines
+    config.write_text('[polkit]\nsecurity-key-pin = "required"\n')
+    out = Out()
+    install.system_check(home=user_side.home, out=out)
+    assert ("warn [polkit] security-key-pin is required but the pam_u2f line is off (the polkit plugin "
+            "applies it when no request is active)") in out.lines
+    user_side.pam.write_text(user_side.pam.read_text().replace("pam_u2f.so cue", "pam_u2f.so cue pinverification=1"))
+    config.write_text('[polkit]\nsecurity-key-pin = "off"\n')
+    out = Out()
+    install.system_check(home=user_side.home, out=out)
+    assert any(line.startswith("warn [polkit] security-key-pin is off but the pam_u2f line requires the PIN: "
+                               "turning it off needs an administrator") for line in out.lines)
     policy(user_side).unlink()
     out = Out()
     assert install.system_check(home=user_side.home, out=out) == 1

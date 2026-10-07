@@ -139,6 +139,18 @@ def auth_order_setting() -> str:
     return value if isinstance(value, str) and value in ("key-first", "finger-first") else ""
 
 
+def security_key_pin_setting() -> str:
+    """[polkit] security-key-pin (spec v2.5): "required", "off", or "" (unset or anything else:
+    the file is left as it is)."""
+    try:
+        data = tomllib.loads((Path.home() / ".config/omarchy/shell.toml").read_text())
+    except (OSError, ValueError):
+        return ""
+    polkit: object = data.get("polkit")
+    value = cast("dict[str, object]", polkit).get("security-key-pin") if isinstance(polkit, dict) else None
+    return value if isinstance(value, str) and value in ("required", "off") else ""
+
+
 def pam_text() -> str:
     try:
         return settings.file("pam-polkit").read_text(errors="replace")

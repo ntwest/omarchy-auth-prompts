@@ -237,10 +237,12 @@ def test_no_type_checker_suppressions() -> None:
     assert found == []
 
 
-def test_pam_settings_says_what_the_apply_helper_would_do(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-                                                          capsys: pytest.CaptureFixture[str]) -> None:
-    """Spec v2.4/v2.6 (review M3): the order, and whether the helper would apply one (its own rules,
-    its action installed). The plugin never starts pkexec otherwise."""
+def test_pam_settings_says_what_the_helpers_would_do(fake: FakeSystem, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                                     capsys: pytest.CaptureFixture[str]) -> None:
+    """Spec v2.4-v2.6 (review M3): the order and the PIN, whether each helper would change them (its
+    own rules, its action installed), and the plugged-in key's PIN. The plugin never starts pkexec
+    otherwise."""
+    import keys
     import pam_edit
     import system_apply
     from conftest import (
@@ -248,12 +250,14 @@ def test_pam_settings_says_what_the_apply_helper_would_do(tmp_path: Path, monkey
         FIDO2_ONLY,
         FINGERPRINT_AND_FIDO2,
         FINGERPRINT_ONLY,
+        OMARCHY_U2F,
         omarchy_setup_fido2,
     )
 
     pam, root = tmp_path / "polkit-1", tmp_path / "root"
     monkeypatch.setenv("OMARCHY_AUTH_PROMPTS_PAM_FILE", str(pam))
     monkeypatch.setenv("OMARCHY_AUTH_PROMPTS_SYSTEM_ROOT", str(root))
+    nothing = {"keyPin": "unknown", "keyPlug": ""}
 
     def said(text: str) -> dict[str, object]:
         pam.write_text(text)
@@ -261,19 +265,36 @@ def test_pam_settings_says_what_the_apply_helper_would_do(tmp_path: Path, monkey
         data: dict[str, object] = json.loads(capsys.readouterr().out)
         return data
 
-    installed = pam_edit.insert(FINGERPRINT_AND_FIDO2)
-    assert said(installed) == {"order": "finger-first", "orderReady": False}    # no action installed
-    policy = root / system_apply.policy_path(system_apply.APPLY_ACTION)
-    policy.parent.mkdir(parents=True)
-    policy.write_text(system_apply.policy_text(system_apply.APPLY_ACTION))
-    helper = root / system_apply.APPLY_HELPER.lstrip("/")
-    helper.parent.mkdir(parents=True)
-    helper.write_text("")
-    assert said(installed) == {"order": "finger-first", "orderReady": True}
-    assert said(pam_edit.insert(FIDO2_AFTER_FINGERPRINT)) == {"order": "key-first", "orderReady": True}
-    assert said(FIDO2_ONLY) == {"order": None, "orderReady": False}
-    # the review's case: FIDO2 set up over a fingerprint-only install: an order, but the helper would refuse
-    assert said(omarchy_setup_fido2(pam_edit.insert(FINGERPRINT_ONLY))) == {"order": "key-first", "orderReady": False}
-    pam.unlink()
-    assert auth_turn_cli.main(["pam-settings"]) == 0
-    assert json.loads(capsys.readouterr().out) == {"order": None, "orderReady": False}
+    def install_action(action: str) -> None:
+        policy = root / system_apply.policy_path(action)
+        policy.parent.mkdir(parents=True, exist_ok=True)
+        policy.write_text(system_apply.policy_text(action))
+        helper = root / system_apply.ACTIONS[action][0].lstrip("/")
+        helper.parent.mkdir(parents=True, exist_ok=True)
+        helper.write_text("")
+
+    both = pam_edit.insert(FINGERPRINT_AND_FIDO2)
+    assert said(both) == {"order": "finger-first", "orderReady": False, "pin": "off", "pinOnReady": False,
+                          "pinOffReady": False, **nothing}                      # no action installed
+    install_action(system_apply.APPLY_ACTION)
+    assert said(both) == {"order": "finger-first", "orderReady": True, "pin": "off", "pinOnReady": True,
+                          "pinOffReady": False, **nothing}
+    assert said(pam_edit.insert(FIDO2_AFTER_FINGERPRINT))["order"] == "key-first"
+    fido2 = pam_edit.insert(FIDO2_ONLY)                                       # the PIN without an order
+    assert said(fido2) == {"order": None, "orderReady": False, "pin": "off", "pinOnReady": True,
+                           "pinOffReady": False, **nothing}
+    install_action(system_apply.PIN_OFF_ACTION)
+    on = fido2.replace(OMARCHY_U2F, OMARCHY_U2F + " pinverification=1")
+    assert said(on) == {"order": None, "orderReady": False, "pin": "required", "pinOnReady": False,
+                        "pinOffReady": True, **nothing}
+    assert said(FINGERPRINT_ONLY)["pin"] is None
+    # the review's case: FIDO2 set up over a fingerprint-only install: the helper would refuse both
+    late = said(omarchy_setup_fido2(pam_edit.insert(FINGERPRINT_ONLY)))
+    assert (late["order"], late["orderReady"], late["pinOnReady"]) == ("key-first", False, False)
+    node = fake.hidraw("hidraw2", bytes([0x06, 0xD0, 0xF1]), usb=(3, 7))
+    identity = keys.plug_identity(str(node))
+    assert identity is not None
+    keys.check_replug(keys.Reading(str(node), 8, *identity, client_pin=False))
+    assert (said(fido2)["keyPin"], said(fido2)["keyPlug"]) == ("unset", identity[1])
+    keys.check_replug(keys.Reading(str(node), 8, *identity, client_pin=True))
+    assert said(fido2)["keyPin"] == "set"

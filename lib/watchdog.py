@@ -40,6 +40,7 @@ import keyuse
 import notices
 import procs
 import settings
+import wrong_pin
 from keywatch import KeyWatch
 
 if TYPE_CHECKING:
@@ -195,12 +196,7 @@ def wrong_pin_check(tl: TurnList, seq: int, label: str, requester: str) -> None:
         return
     if not tl.update(seq, checking=True):
         return                                  # the entry is gone: no read outside the turn
-    reading = keys.single_device_reading()
-    if reading is None or reading.plug != entry["pin_plug"]:
-        return
-    if reading.retries < entry["pin_retries"]:
-        events.event("ssh-wrong-pin", notices.wrong_pin_summary(reading.retries), f"SSH login to {label}",
-                     requester, detail=notices.replug_detail(reading.retries))
+    wrong_pin.reread(entry["pin_retries"], entry["pin_plug"], "ssh-wrong-pin", f"SSH login to {label}", requester)
 
 
 def _key_taken(tl: TurnList, debounce: keyuse.Debounce) -> list[KeyBusy]:

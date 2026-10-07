@@ -353,6 +353,8 @@ function cardMessages(o) {
   var out = []
   if (o.showStatus && String(o.status || "").length > 0) out.push({text: String(o.status), level: "muted"})
   if (o.showNote && String(o.note || "").length > 0) out.push({text: String(o.note), level: "muted"})
+  if (o.pin && o.pin.level !== "none" && o.pin.text)
+    out.push({text: String(o.pin.text), level: o.pin.level === "critical" ? "error" : o.pin.level})
   if (String(o.queue || "").length > 0) out.push({text: String(o.queue), level: "muted"})
   return out
 }
@@ -378,7 +380,8 @@ function companionMessage(line) {
   try { m = JSON.parse(String(line || "")) } catch (e) { return null }
   if (!m || COMPANION_STATES.indexOf(m.state) === -1) return null
   return {state: m.state, place: Number(m.place) || 0, blockedBy: String(m.blockedBy || ""),
-          waitedMs: Number(m.waitedMs) || 0, reason: String(m.reason || ""), bio: m.bio === true}
+          waitedMs: Number(m.waitedMs) || 0, reason: String(m.reason || ""), bio: m.bio === true,
+          pinRetries: Number.isInteger(m.pinRetries) && m.pinRetries >= 0 && m.pinRetries < 100 ? m.pinRetries : -1}
 }
 
 // Whether the card (its window) is up. companion: "" (started, nothing said yet), "none" (no
@@ -503,16 +506,22 @@ function authOrderSetting(value) {
   return AUTH_ORDERS.indexOf(s) === -1 ? "" : s
 }
 
-// `auth-turn pam-settings` output -> {order, orderReady} ("" / false for anything unexpected).
+// `auth-turn pam-settings` output -> {order, orderReady, pin, pinOnReady, pinOffReady, keyPin, keyPlug}
+// ("" / false / "unknown" for anything unexpected).
 function authProbe(text) {
   var d = {}
   try { d = JSON.parse(String(text || "")) || {} } catch (e) { d = {} }
-  return {order: AUTH_ORDERS.indexOf(d.order) === -1 ? "" : d.order, orderReady: d.orderReady === true}
+  return {order: AUTH_ORDERS.indexOf(d.order) === -1 ? "" : d.order, orderReady: d.orderReady === true,
+          pin: ["required", "off"].indexOf(d.pin) === -1 ? "" : d.pin, pinOnReady: d.pinOnReady === true,
+          pinOffReady: d.pinOffReady === true,
+          keyPin: ["set", "unset"].indexOf(d.keyPin) === -1 ? "unknown" : d.keyPin,
+          keyPlug: typeof d.keyPlug === "string" ? d.keyPlug.substring(0, 200) : ""}
 }
 
 // The next thing to do, or {kind: ""}: {kind: "run", key, value, command} or {kind: "notify", key,
-// value, notice}. `attempted` holds the value each key was last acted on; the runner records it, so
-// nothing repeats (no retry loop) and each setting is decided on its own.
+// value, notice}. `attempted` holds the value each key was last acted on, `applied` what this shell
+// applied successfully; the runner records both, so nothing repeats (no retry loop) and each
+// setting is decided on its own (the order first, then the PIN: neither waits for the other).
 function nextAuthStep(o) {
   o = o || {}
   var p = o.probe || authProbe("")
@@ -521,7 +530,7 @@ function nextAuthStep(o) {
   var order = authOrderSetting((o.settings || {}).order)
   if (order !== "" && p.order !== "" && order !== p.order && p.orderReady && done.order !== order)
     return {kind: "run", key: "order", value: order, command: [PKEXEC, APPLY_HELPER, "--order", order]}
-  return {kind: ""}
+  return nextPinStep(o)
 }
 
 // The result notification of one helper run (exit -1: it could not be started).
@@ -530,6 +539,9 @@ function authStepNotice(step, exitCode) {
   if (exitCode === 0 && step.key === "order")
     return {urgency: "normal", summary: (step.value === "key-first" ? "Security key" : "Fingerprint") + " first for polkit",
             body: "The order in /etc/pam.d/polkit-1 now follows [polkit] auth-order."}
+  if (exitCode === 0 && step.key === "pin")
+    return {urgency: "normal", summary: "Security key PIN on for polkit",
+            body: "The pam_u2f line in /etc/pam.d/polkit-1 now asks for the PIN ([polkit] security-key-pin)."}
   return {urgency: "critical", summary: "Could not change the polkit sign-in settings",
           body: command + (exitCode < 0 ? " could not be started" : " exited " + exitCode) +
                 ". It is not tried again until the setting changes; install.py install --system --check says why."}
@@ -544,5 +556,93 @@ if (typeof module !== "undefined") {
     authProbe: authProbe,
     nextAuthStep: nextAuthStep,
     authStepNotice: authStepNotice
+  })
+}
+
+// ---- spec v2.5/v2.6: the polkit PIN ([polkit] security-key-pin in the user's shell.toml) --------
+// The tries line under the PIN field: the SSH card's wording (AskpassModel.pinNote, a twin the model
+// test compares), only with exactly one key plugged in.
+function pinTriesNote(retries, keyCount) {
+  var n = Number(retries)
+  if (!isFinite(n) || n < 0 || keyCount !== 1) return {text: "", level: "none"}
+  if (n <= 1) return {text: "Last try: wrong PIN erases key's logins", level: "critical"}
+  if (n <= 3) return {text: "Only " + n + " PIN tries left", level: "warn"}
+  return {text: n + " PIN tries left", level: "muted"}
+}
+
+// PAM moved on after a PIN answer: a failure, a prompt that is not a PIN (pam_u2f gave up and
+// pam_unix asks for the password), or the fingerprint reader's message (key first with a reader:
+// pam_fprintd runs next and only says "Place your finger..."). pam_u2f's own touch request after
+// a right PIN is none of these. The companion then re-reads the tries ("pin-failed").
+function pinAnswerFailed(o) {
+  o = o || {}
+  if (!o.pinSubmitted) return false
+  if (o.failed) return true
+  if (o.responseRequired && !promptLooksSecurityKeyPin(o.prompt)) return true
+  return String(o.message || "") !== "" && promptLooksFingerprint(o.message)
+}
+
+var PIN_SETTINGS = ["required", "off"]
+var PIN_OFF_HELPER = "/usr/local/lib/omarchy-auth-prompts/bin/auth-prompts-pin-off"
+
+// The setting: "required", "off", or "" (unset or anything else: leave the file alone).
+function pinSetting(value) {
+  var s = String(value || "").replace(/^\s+|\s+$/g, "").toLowerCase()
+  return PIN_SETTINGS.indexOf(s) === -1 ? "" : s
+}
+
+// The PIN's next step (nextAuthStep's second half; the order is decided on its own before it).
+// - "required" wanted, the file off:
+//   - turned off since this shell turned it on: a drift notice, never a silent re-apply;
+//   - the plugged-in key has no PIN (its latest reading, this plug): a refusal notice, once per plug
+//     and reading, and the plugin keeps checking, so a PIN set later is applied;
+//   - otherwise, when the passwordless helper would succeed: run it, once per value.
+// - "off" wanted, the file requiring it: that weakens authentication, so the plugin never runs it:
+//   a notice says how an administrator turns it off (auth-prompts-pin-off), once.
+function nextPinStep(o) {
+  var p = o.probe || authProbe("")
+  var done = o.attempted || {}
+  var applied = o.applied || {}
+  var want = pinSetting((o.settings || {}).pin)
+  if (want === "" || p.pin === "" || want === p.pin) return {kind: ""}
+  if (want === "off") {
+    if (done.pinOff === "notified") return {kind: ""}
+    return {kind: "notify", key: "pinOff", value: "notified", notice: {urgency: "normal",
+      summary: "Turning the polkit PIN off needs an administrator",
+      body: p.pinOffReady ? "[polkit] security-key-pin is off, but polkit still asks for the security key PIN. Run: pkexec " + PIN_OFF_HELPER
+                          : "[polkit] security-key-pin is off, but polkit still asks for the security key PIN, and the helper is not installed: install.py install --system"}}
+  }
+  if (applied.pin === "required") {
+    if (done.pinDrift === "notified") return {kind: ""}
+    return {kind: "notify", key: "pinDrift", value: "notified", notice: {urgency: "critical",
+      summary: "The polkit PIN was turned off outside your settings",
+      body: "/etc/pam.d/polkit-1 no longer asks for the security key PIN although [polkit] security-key-pin is required. It is not turned back on silently: find out who changed it, then restart the shell to apply the setting again."}}
+  }
+  if (p.keyPin === "unset") {
+    var refusal = p.keyPlug + "|unset"
+    if (done.pinRefused === refusal) return {kind: ""}
+    return {kind: "notify", key: "pinRefused", value: refusal, notice: {urgency: "critical",
+      summary: "Polkit PIN not turned on: your security key has no PIN",
+      body: "Set a PIN on the key (ykman fido access change-pin), then use the key once (an ssh login). The setting is applied as soon as its reading shows a PIN."}}
+  }
+  if (p.pinOnReady && done.pin !== "required")
+    return {kind: "run", key: "pin", value: "required", command: [PKEXEC, APPLY_HELPER, "--pin", "required"]}
+  return {kind: ""}
+}
+
+// A refusal is waiting for the key's reading to change: the plugin keeps checking.
+function pinRefusalPending(o) {
+  var p = (o || {}).probe || authProbe("")
+  return pinSetting(((o || {}).settings || {}).pin) === "required" && p.pin === "off" && p.keyPin === "unset"
+}
+
+if (typeof module !== "undefined") {
+  Object.assign(module.exports, {
+    PIN_OFF_HELPER: PIN_OFF_HELPER,
+    pinTriesNote: pinTriesNote,
+    pinAnswerFailed: pinAnswerFailed,
+    pinSetting: pinSetting,
+    nextPinStep: nextPinStep,
+    pinRefusalPending: pinRefusalPending
   })
 }

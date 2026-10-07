@@ -9,6 +9,7 @@ obeys what it writes.
 stdin (from the card):  first line  {"cookie": "...", "label": "Authorize running '...'", "actionId": "..."}
                         pam         a PAM conversation event: the card is shown, so this is the turn
                         restart     PAM restarted on this request (a wrong password): a new helper
+                        pin-failed  PAM moved on after a PIN answer (spec v2.5): re-read the tries
                         cancel      the card cancelled the flow (Escape, the lock screen)
                         EOF         the flow ended
 stdout (to the card), one JSON line per change ("done" once, at EOF, when the flow really ended):
@@ -34,6 +35,13 @@ Rules:
   the card and exits leaving the entry as it is: the waiter sees the companion gone and runs
   pam_u2f. At start, toasts of companions and waiters that were killed are dismissed.
 
+Spec v2.5 (the polkit PIN): with `pinverification=1` on the pam_u2f line (`pin`), at the turn of a
+request whose waiter holds pam_u2f back, the companion reads the one plugged-in key's tries
+(fido2-token -I, no PIN, no touch) before it lets pam_u2f run, records the reading (keys.check_replug:
+the plug record, whose `client_pin` the plugin's PIN setting checks), and says them as `pinRetries`
+(-1: unknown). After `pin-failed` it re-reads them, still inside its turn, with the watchdog's rule
+(wrong_pin.reread: same plug-in, the wrong-PIN notification, the replug reminder at 3 or fewer).
+
 Every stdout line also carries `"bio": true|false` (spec v2.2): the one plugged-in key's latest gate
 reading (keys.plugged_bio, read from the state file: the companion never opens the key) says it has
 a fingerprint sensor with fingers enrolled; the card then asks for a finger.
@@ -56,9 +64,11 @@ import events
 import keys
 import keyuse
 import notices
+import pam_edit
 import procs
 import settings
 import system_checks
+import wrong_pin
 from keywatch import KeyWatch
 from pam_waiter import current_key
 from turns import PolkitEntry, PolkitState, TurnList, Verdict, is_tombstone, ready
@@ -93,9 +103,15 @@ class Session:
                  notice: notices.WaitingNotice, emit: Callable[[dict[str, object]], None],
                  now: Callable[[], float] = time.time, claim_wait: float | None = None,
                  cancel_ack: float | None = None, quiet: Callable[[], bool] | None = None,
-                 mono: Callable[[], float] = time.monotonic, bio: Callable[[], bool] | None = None) -> None:
+                 mono: Callable[[], float] = time.monotonic, bio: Callable[[], bool] | None = None,
+                 pin: bool = False, read_key: Callable[[], keys.Reading | None] | None = None,
+                 reread: Callable[..., keys.Reading | None] = wrong_pin.reread) -> None:
         self.tl: TurnList = tl
         self.bio: Callable[[], bool] = bio or keys.plugged_bio
+        self.pin: bool = pin                      # the pam_u2f line has pinverification=1
+        self.read_key: Callable[[], keys.Reading | None] = read_key or keys.single_device_reading
+        self.reread: Callable[..., keys.Reading | None] = reread
+        self.reading: keys.Reading | None = None  # the turn's reading: the tries line and the wrong-PIN baseline
         self.bio_seen: bool = False
         self.bio_at: float | None = None
         # stdin has nothing unread: checked after the scan, right before a claim. Quickshell ends a
@@ -114,7 +130,7 @@ class Session:
         self.claim_wait: float = settings.seconds("claim_wait") if claim_wait is None else claim_wait
         self.cancel_ack: float = settings.seconds("cancel_ack") if cancel_ack is None else cancel_ack
         self.state: str = "starting"
-        self.shown: tuple[str, int, str, str, bool] | None = None
+        self.shown: tuple[str, int, str, str, bool, int] | None = None
         self.cancel_at: float | None = None
         self.restart_at: float | None = None
         self.marked: bool = False
@@ -140,11 +156,12 @@ class Session:
 
     def _say(self, state: str, *, place: int = 0, blocked_by: str = "", reason: str = "") -> None:
         bio = self._bio(state)
-        if self.shown == (state, place, blocked_by, reason, bio):
+        tries = self.reading.retries if self.reading is not None else -1
+        if self.shown == (state, place, blocked_by, reason, bio, tries):
             return
-        self.shown = (state, place, blocked_by, reason, bio)
+        self.shown = (state, place, blocked_by, reason, bio, tries)
         self.emit({"state": state, "place": place, "blockedBy": blocked_by,
-                   "waitedMs": round(self._waited() * 1000), "reason": reason, "bio": bio})
+                   "waitedMs": round(self._waited() * 1000), "reason": reason, "bio": bio, "pinRetries": tries})
 
     def _ours_use_the_key(self, world: World) -> bool:
         """The scan classifies any key use for one of this request's listed helpers (F07): its flock,
@@ -240,6 +257,8 @@ class Session:
             return
         v = ready(me, live, busy=world.look.busy())
         if v.ready:
+            if self.pin and self._current_waiter_runs(world):
+                self._read_tries()       # the waiter still holds pam_u2f back: the key is ours alone
             self._claim(world, state="turn")
             self.go("ready")
             return
@@ -264,6 +283,33 @@ class Session:
         self.notice.update(self._waited(), notices.waiting_summary(self.entry, v.place),
                            notices.waiting_body(self.entry, v))
 
+    def _read_tries(self) -> None:
+        """Spec v2.5: the one plugged-in key's tries, read at the turn before pam_u2f runs (never
+        fails the request: an error leaves the tries unknown)."""
+        try:
+            self.reading = self.read_key()
+            if self.reading is not None:
+                keys.check_replug(self.reading)
+        except Exception as e:
+            self.reading = None
+            events.record("polkit-pin-read-failed", self.entry["label"], self.entry["requester"],
+                          f"{type(e).__name__}: {e}")
+
+    def _pin_failed(self) -> None:
+        """PAM moved on after a PIN answer: re-read the tries inside the turn (the watchdog's rule)."""
+        if self.state != "turn" or self.reading is None:
+            return
+        try:
+            new = self.reread(self.reading.retries, self.reading.plug, "polkit-wrong-pin",
+                              self.entry["label"], self.entry["requester"])
+        except Exception as e:
+            events.record("polkit-wrong-pin-error", self.entry["label"], self.entry["requester"],
+                          f"wrong-PIN check failed: {type(e).__name__}: {e}")
+            return
+        if new is not None:
+            self.reading = new
+            self._say("turn", reason="pin-failed")
+
     def line(self, text: str) -> None:
         word = text.strip()
         if word == "pam" and self.state in ("starting", "waiting"):
@@ -272,6 +318,8 @@ class Session:
             self.restart_at = self._age()
         elif word == "cancel":
             self.cancel("user")
+        elif word == "pin-failed":
+            self._pin_failed()
 
     def end(self) -> None:
         """stdin EOF: the flow really ended. A tombstone, the toast gone, `done` to the card.
@@ -396,7 +444,7 @@ def run(stdin: int = 0, stdout: int = 1) -> int:
 
         session = Session(tl, entry, may_hide=system_checks.may_hide(agent=agent.pid),
                           notice=notices.WaitingNotice(token, click), emit=emit, quiet=quiet,
-                          bio=keys.plugged_bio)
+                          bio=keys.plugged_bio, pin=pam_edit.pin_of(system_checks.pam_text()) == "required")
         uid = os.getuid()
         debounce = keyuse.Debounce()
         watch = KeyWatch()

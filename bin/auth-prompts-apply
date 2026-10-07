@@ -1,5 +1,5 @@
 #!/usr/bin/python3 -I
-"""auth-prompts-apply: the root helper behind [polkit] auth-order; the logic is in lib/auth_apply.py."""
+"""auth-prompts-apply: the root helper behind [polkit] auth-order and turning the security-key PIN on; the logic is in lib/auth_apply.py."""
 
 import sys
 from pathlib import Path

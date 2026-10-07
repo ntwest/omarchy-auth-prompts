@@ -10,6 +10,7 @@ line (a backup restore would undo Omarchy's later edits).
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 
@@ -37,6 +38,7 @@ if TYPE_CHECKING:
     from pam_waiter import Shape
 
 type Order = Literal["key-first", "finger-first"]
+type Pin = Literal["required", "off"]
 
 # Modules that talk to the user or use the key: above our line, one runs before the waiter can hold
 # it back, so a request never waits hidden.
@@ -195,8 +197,91 @@ def order_of(text: str) -> Order | None:
 
 def needs_apply_action(text: str) -> bool:
     """Whether the apply helper has anything it could do to this file (its polkit action is installed
-    only then): a key / fingerprint order to choose."""
-    return order_of(text) is not None
+    only then): a key / fingerprint order to choose, or a pam_u2f whose PIN can be turned on."""
+    return order_of(text) is not None or pin_of(text) is not None
+
+
+# Spec v2.5: [polkit] security-key-pin. "required" is exactly this option on the pam_u2f line (which
+# stays `sufficient`: the password stays the fallback).
+PIN_OPTION = "pinverification=1"
+_PIN_TOKEN = re.compile(r"[ \t]+pinverification=1(?=[ \t#]|$)")
+
+
+def _u2f_index(lines: list[str]) -> int | None:
+    found = [i for i, line in enumerate(lines) if is_u2f_line(line)]
+    return found[0] if len(found) == 1 else None
+
+
+def pin_of(text: str) -> Pin | None:
+    """The pam_u2f line's PIN: "required" (`pinverification=1`), "off" (no pinverification option),
+    or None (no single pam_u2f in a known shape, or another pinverification value)."""
+    state = analyse(text)
+    if state.planned is None or not _COUNTS[state.planned][2] or state.u2f != 1:
+        return None
+    fields = next(f for line in text.splitlines() if is_u2f_line(line) and (f := pam_fields(line)) is not None)
+    options = [a for a in fields[3] if a.startswith("pinverification=")]
+    if not options:
+        return "off"
+    return "required" if options == [PIN_OPTION] else None
+
+
+def authfile_of(text: str) -> str | None:
+    """The `authfile=` of the pam_u2f line (an absolute path), when there is one."""
+    for line in text.splitlines():
+        f = pam_fields(line) if is_u2f_line(line) else None
+        for arg in f[3] if f is not None else []:
+            if arg.startswith("authfile=") and arg[len("authfile="):].startswith("/"):
+                return arg[len("authfile="):]
+    return None
+
+
+def pin_problems(text: str) -> list[str]:
+    """Why the PIN option cannot be changed (an empty list: it can)."""
+    state = analyse(text)
+    found = install_problems(state)
+    if state.planned is not None and not _COUNTS[state.planned][2]:
+        found.append(f"no pam_u2f line to set a PIN on (this file: {state.planned})")
+    elif not found and pin_of(text) is None:
+        found.append("the pam_u2f line has a pinverification value other than 1: change it by hand")
+    return found
+
+
+def set_pin(text: str, pin: Pin) -> str:
+    """Exactly `pinverification=1` added at the end of the pam_u2f line's options (before a trailing
+    comment) or taken out; nothing else on that line or in the file changes. Unchanged when it is
+    already so, or when pin_problems finds anything."""
+    if pin_problems(text) or pin_of(text) == pin:
+        return text
+    lines = text.splitlines(keepends=True)
+    i = _u2f_index(lines)
+    assert i is not None
+    line = lines[i]
+    if pin == "off":
+        lines[i] = _PIN_TOKEN.sub("", line, count=1)
+    else:
+        body, newline = (line[:-1], "\n") if line.endswith("\n") else (line, "")
+        code, hash_, comment = body.partition("#")
+        stripped = code.rstrip()
+        lines[i] = f"{stripped} {PIN_OPTION}{code[len(stripped):]}{hash_}{comment}{newline}"
+    return "".join(lines)
+
+
+def after_pin_problems(before: str, after: str, pin: Pin) -> list[str]:
+    """Post-conditions of a PIN change: the PIN asked for, our line still right (or still absent),
+    the shape unchanged, and nothing else changed: every other line identical, the pam_u2f line
+    identical once the option is taken out."""
+    found = after_install_problems(after) if analyse(before).ours else after_remove_problems(after)
+    if pin_of(after) != pin:
+        found.append(f"the PIN is not {pin}")
+    if analyse(after).planned != analyse(before).planned:
+        found.append("the shape changed")
+
+    def bare(text: str) -> list[str]:
+        return [_PIN_TOKEN.sub("", line, count=1) if is_u2f_line(line) else line for line in text.splitlines()]
+
+    if bare(before) != bare(after):
+        found.append("a line changed beyond the PIN option")
+    return found
 
 
 def order_problems(text: str) -> list[str]:

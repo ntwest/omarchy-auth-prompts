@@ -13,6 +13,7 @@ import subprocess
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+import keys
 import keyuse
 import notices
 import pam_waiter
@@ -209,7 +210,7 @@ def test_waiting_then_notification_then_turn(tmp_path: Path) -> None:
     h = Harness(tmp_path)
     h.tick(helpers=[MINE], busy=[BRAVE])
     assert h.out == [{"state": "waiting", "place": 1, "blockedBy": "Brave (brave, pid 4120)", "waitedMs": 0,
-                      "reason": "", "bio": False}]
+                      "reason": "", "bio": False, "pinRetries": -1}]
     h.tick(1.0, helpers=[MINE], busy=[BRAVE])
     assert h.toasts.sent == []                                # within the 1.5 s grace
     assert len(h.out) == 1                                    # nothing changed: nothing said
@@ -803,3 +804,87 @@ def test_starting_is_only_said_before_anything_is_confirmed(tmp_path: Path) -> N
     h.tick(0.1, helpers=[MINE], busy=[BRAVE], no_waiter=[7000])   # its waiter gone: the turn for good
     h.tick(0.1, busy=[BRAVE])
     assert [m["state"] for m in h.out] == ["waiting", "turn"]
+
+
+# ---- spec v2.5: the polkit PIN -------------------------------------------------------------------
+
+class Key:
+    """A stand-in for the key reading (and the shared wrong-PIN re-read); records when it was read."""
+
+    def __init__(self, h: Harness, retries: int) -> None:
+        self.h: Harness = h
+        self.retries: int = retries
+        self.read_while: list[str] = []
+        self.rereads: list[tuple[object, ...]] = []
+
+    def read(self) -> keys.Reading:
+        self.read_while.append(self.h.entry()["state"])
+        return keys.Reading("/dev/hidraw2", self.retries, "/sys/usb1/1-4", "boot:1:7")
+
+    def reread(self, *args: object) -> keys.Reading:
+        self.rereads.append(args)
+        return keys.Reading("/dev/hidraw2", self.retries, "/sys/usb1/1-4", "boot:1:7")
+
+
+def pin_harness(tmp_path: Path, retries: int = 3) -> tuple[Harness, Key]:
+    h = Harness(tmp_path)
+    key = Key(h, retries)
+    h.session.pin = True
+    h.session.read_key = key.read
+    h.session.reread = key.reread
+    return h, key
+
+
+def test_the_tries_are_read_at_the_turn_before_pam_u2f_runs_and_said(tmp_path: Path) -> None:
+    h, key = pin_harness(tmp_path)
+    h.tick(helpers=[MINE], busy=[BRAVE])                         # waiting: claimed, its waiter holds pam_u2f
+    h.tick(0.1, helpers=[MINE])                                  # the turn
+    assert key.read_while == ["waiting"]                         # read before "turn" reaches the waiter
+    assert (h.out[-1]["state"], h.out[-1]["pinRetries"]) == ("turn", 3)
+    assert h.out[0]["pinRetries"] == -1
+
+
+def test_no_read_without_the_pin_or_without_a_waiter_holding_pam_u2f(tmp_path: Path) -> None:
+    h, key = pin_harness(tmp_path)
+    h.tick(helpers=[MINE])                                       # ready at once: nothing holds pam_u2f yet
+    assert key.read_while == []
+    assert h.out[-1]["pinRetries"] == -1
+    h, key = pin_harness(tmp_path / "b")
+    h.session.pin = False
+    h.tick(helpers=[MINE], busy=[BRAVE])
+    h.tick(0.1, helpers=[MINE])
+    assert key.read_while == []
+
+
+def test_a_wrong_pin_rereads_inside_the_turn_with_the_shared_rule(tmp_path: Path) -> None:
+    h, key = pin_harness(tmp_path, retries=4)
+    h.tick(helpers=[MINE], busy=[BRAVE])
+    h.tick(0.1, helpers=[MINE])
+    key.retries = 3
+    h.session.line("pin-failed")
+    assert key.rereads == [(4, "boot:1:7", "polkit-wrong-pin", LABEL, "")]
+    assert (h.out[-1]["state"], h.out[-1]["pinRetries"]) == ("turn", 3)    # the card's tries line follows
+    assert h.entry()["state"] == "turn"                                    # the turn is kept
+    h.session.line("pin-failed")
+    assert key.rereads[-1][0] == 3                                         # the new baseline
+
+
+def test_pin_failed_without_a_turn_reading_does_nothing(tmp_path: Path) -> None:
+    h, key = pin_harness(tmp_path)
+    h.session.line("pin-failed")                                 # not the turn
+    h.tick(helpers=[MINE])                                       # the turn, but no reading
+    h.session.line("pin-failed")
+    assert key.rereads == []
+
+
+def test_a_failed_read_leaves_the_tries_unknown(tmp_path: Path) -> None:
+    h, _ = pin_harness(tmp_path)
+
+    def broken() -> keys.Reading:
+        raise OSError("busy")
+
+    h.session.read_key = broken
+    h.tick(helpers=[MINE], busy=[BRAVE])
+    h.tick(0.1, helpers=[MINE])
+    assert (h.out[-1]["state"], h.out[-1]["pinRetries"]) == ("turn", -1)
+    assert "polkit-pin-read-failed" in (tmp_path / "state/events.log").read_text()
