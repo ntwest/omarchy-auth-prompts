@@ -67,3 +67,18 @@ def test_every_appearance_of_a_requests_card_is_guarded() -> None:
     assert "armInputGuard()" in body("beginFlow")
     assert "armInputGuard()" in body("onDialogVisibleChanged")
     assert "Keys.priority: Keys.BeforeItem" in QML
+
+
+def test_the_companion_hears_cancel_before_the_flow_is_cancelled() -> None:
+    """The flow can complete synchronously inside cancelAuthenticationRequest (its companion then
+    only sees EOF), so the word goes first."""
+    cancel = body("cancelRequest")
+    assert cancel.index('c.send("cancel")') < cancel.index("flow.cancelAuthenticationRequest()")
+
+
+def test_a_companion_that_never_started_is_cleaned_up_and_state_resets() -> None:
+    assert "onRunningChanged" in QML
+    assert "!running && !companion.startWritten" in QML
+    reset = body("resetSnapshot")
+    assert 'companionState = ""' in reset
+    assert "pamSeen = false" in reset

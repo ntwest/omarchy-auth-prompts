@@ -198,6 +198,8 @@ Item {
   }
 
   function resetSnapshot() {
+    companionState = ""
+    pamSeen = false
     currentMessage = ""
     currentPrompt = ""
     currentSupplementary = ""
@@ -426,7 +428,6 @@ Item {
   // another window never lands in it, and an Escape meant elsewhere never cancels the request.
   function armInputGuard() {
     inputGuard = true
-    inputGuardTimer.interval = PolkitModel.inputGuardMs()
     inputGuardTimer.restart()
   }
 
@@ -438,7 +439,7 @@ Item {
 
   Timer {
     id: inputGuardTimer
-    interval: PolkitModel.INPUT_GUARD_MS
+    interval: PolkitModel.inputGuardMs()
     repeat: false
     onTriggered: {
       root.inputGuard = false
@@ -491,6 +492,8 @@ Item {
         }
         onStarted: companion.writeStart()
         onExited: root.companionExited(companion.cookie)
+        // A process that fails to start never exits: clean it up here.
+        onRunningChanged: if (!running && !companion.startWritten) root.companionExited(companion.cookie)
       }
 
       Connections {
@@ -589,9 +592,10 @@ Item {
     passwordInput.text = ""
     submitted = false
     startClosing()
-    if (flow) flow.cancelAuthenticationRequest()
+    // The flow can complete inside cancelAuthenticationRequest (stdin closes then): say cancel first.
     var c = currentCompanion()
     if (c) c.send("cancel")
+    if (flow) flow.cancelAuthenticationRequest()
   }
 
   function triggerFailureFeedback() {

@@ -93,13 +93,14 @@ PLUGINS: dict[str, tuple[str, list[str]]] = {
                                      "security-key-status.py", "pam-u2f-trace.py", "manifest.json"]),
     "ntw.ssh-askpass": ("ssh-askpass/plugin", ["shell.qml", "manifest.json", "AskpassModel.js"]),
 }
+_INSTALL_PATHS_JS = "// Written by install.py: the installed launchers.\nvar authTurn = \"{bin}/auth-turn\"\n"
 # Plugin files generated at install, "{bin}" replaced by ~/.local/bin: plugin id -> name -> text.
 PLUGIN_GENERATED: dict[str, dict[str, str]] = {
     "ntw.ssh-askpass": {
-        "InstallPaths.js": "// Written by install.py: the installed launchers.\nvar authTurn = \"{bin}/auth-turn\"\n",
+        "InstallPaths.js": _INSTALL_PATHS_JS,
     },
     "ntw.polkit": {
-        "InstallPaths.js": "// Written by install.py: the installed launchers.\nvar authTurn = \"{bin}/auth-turn\"\n",
+        "InstallPaths.js": _INSTALL_PATHS_JS,
     },
 }
 # Files under HOME rendered from a release template, "@BIN@" replaced by ~/.local/bin.
