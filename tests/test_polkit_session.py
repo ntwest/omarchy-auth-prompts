@@ -129,33 +129,34 @@ def test_helpers_of_another_agent_are_not_claimed(tmp_path: Path) -> None:
     h = Harness(tmp_path)
     h.tick(helpers=[(7001, 5001, 42, 999)], busy=[BRAVE])
     assert h.entry()["helpers"] == []
-    assert h.states() == [("turn", SHOWN)]                    # shown until its own helper is claimed
+    assert h.states() == [("starting", SHOWN)]                # not confirmed until its own helper is claimed
 
 
 SHOWN = "no helper with a running waiter claimed yet"
 
 
 def test_shown_until_claimed_then_the_turn_for_good_after_the_claim_wait(tmp_path: Path) -> None:
-    """Controller ruling 2: no hidden period before the claim; the card is shown (turn)."""
+    """Spec v2.3: `starting` until claimed (the card holds back 0.3 s, then shows), then the turn."""
     h = Harness(tmp_path)
     h.tick(busy=[BRAVE])
     h.tick(1.0, busy=[BRAVE])
-    assert h.states() == [("turn", SHOWN)]
+    assert h.states() == [("starting", SHOWN)]
     h.tick(1.1, busy=[BRAVE])
-    assert h.states() == [("turn", SHOWN), ("turn", "no helper claimed")]
+    assert h.states() == [("starting", SHOWN), ("turn", "no helper claimed")]
     h.tick(0.5, helpers=[MINE], busy=[BRAVE])                 # a claim now never hides it again
     assert h.states()[-1] == ("turn", "no helper claimed")
 
 
 def test_shown_then_hidden_once_the_helper_and_its_waiter_are_seen(tmp_path: Path) -> None:
-    """The brief show-then-hide: the card shows at once, the claim (and the waiter) arrive later."""
+    """Spec v2.3: `starting` (the card holds its window back), then `waiting` once the claim and
+    the waiter arrive (measured ≈ 0.1 s: within the card's 0.3 s, so it never appears)."""
     h = Harness(tmp_path)
     h.tick(busy=[BRAVE])
     h.tick(0.1, helpers=[MINE], busy=[BRAVE], no_waiter=[7000])   # claimed; pam_exec not started yet
-    assert h.states() == [("turn", SHOWN)]
+    assert h.states() == [("starting", SHOWN)]
     assert h.entry()["helpers"] == [[7000, 5000, 41]]
     h.tick(0.1, helpers=[MINE], busy=[BRAVE])
-    assert [m["state"] for m in h.out] == ["turn", "waiting"]
+    assert [m["state"] for m in h.out] == ["starting", "waiting"]
 
 
 def test_a_waiter_that_stops_running_shows_the_card_for_good(tmp_path: Path) -> None:
@@ -792,3 +793,13 @@ def test_no_claim_while_stdin_has_unread_words(tmp_path: Path) -> None:
     h.session.quiet = lambda: True
     h.tick(0.1, helpers=[MINE], busy=[BRAVE])
     assert h.entry()["helpers"] == [[7000, 5000, 41]]
+
+
+def test_starting_is_only_said_before_anything_is_confirmed(tmp_path: Path) -> None:
+    """Spec v2.3: `starting` never follows `waiting` or `turn`; a definite answer is said as such
+    (`turn` shows the card at once, whatever the hold-back)."""
+    h = Harness(tmp_path)
+    h.tick(helpers=[MINE], busy=[BRAVE])                       # confirmed in the first scan: waiting
+    h.tick(0.1, helpers=[MINE], busy=[BRAVE], no_waiter=[7000])   # its waiter gone: the turn for good
+    h.tick(0.1, busy=[BRAVE])
+    assert [m["state"] for m in h.out] == ["waiting", "turn"]

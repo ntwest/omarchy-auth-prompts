@@ -67,8 +67,9 @@ Item {
   property var previewOpts: PolkitModel.previewOptions({})
   property var previewSaved: ({})
   // C2: each request has a companion (auth-turn polkit-session, one per cookie) that decides whether
-  // its card is up. The card shows at once; it hides only while the companion says "waiting" (its
-  // helper claimed and the root waiter seen running): no layer, scrim, focus or keyboard grab then.
+  // its card is up. A new request's window is held back up to 0.3 s (holdingBack, spec v2.3) while
+  // the companion confirms; it stays hidden while the companion says "waiting" (its helper claimed
+  // and the root waiter seen running): no layer, scrim, focus or keyboard grab then.
   // Any PAM conversation event shows the card at once, whatever the companion says
   // (PolkitModel.cardVisible): PAM speaks only after the root waiter let pam_u2f run or skipped it.
   property string companionState: ""
@@ -82,7 +83,7 @@ Item {
   property string queueText: ""
   readonly property bool dialogVisible: PolkitModel.cardVisible({previewing: previewing, closing: closing,
     shownBeforeClose: shownBeforeClose, active: polkitAgent.isActive, pamSeen: pamSeen,
-    companion: companionState})
+    companion: companionState, holding: holdingBack, appeared: cardAppeared})
   // We show one method at a time. Fingerprint owns the dialog while PAM is
   // waiting on the reader (lid open, sensor enrolled); the moment PAM asks for
   // a password — including immediately when the lid is shut and the clamshell
@@ -344,6 +345,9 @@ Item {
     refreshLidState()
     requestStartedMs = Date.now()
     pamSeen = false
+    cardAppeared = false
+    holdingBack = true
+    holdBackTimer.restart()
     armInputGuard()
     var companion = startCompanion(polkitAgent.flow)
     companionState = companion ? companion.said : "none"
@@ -351,6 +355,7 @@ Item {
     syncFromFlow()
     // Quickshell starts PAM before QML hears of the request: it may have spoken already.
     if (PolkitModel.pamSpoke(polkitAgent.flow)) pamEvent()
+    if (dialogVisible) cardAppeared = true    // up at once (PAM spoke, no companion): no change signal
     Qt.callLater(refocus)
   }
 
@@ -396,7 +401,8 @@ Item {
     c.destroy()
     // A companion that died while its card was hidden: show the card (today's behaviour).
     var flow = polkitAgent.flow
-    if (flow && String(flow.cookie || "") === cookie && (companionState === "" || companionState === "waiting"))
+    if (flow && String(flow.cookie || "") === cookie
+        && (companionState === "" || companionState === "starting" || companionState === "waiting"))
       companionState = "none"
   }
 
@@ -429,7 +435,21 @@ Item {
     closeTimer.restart()
   }
 
-  // Each time a request's card appears (its first show, the brief show before it hides, a show
+  // Spec v2.3: true for the first 0.3 s of a request, while its companion confirms "waiting"; the
+  // window is held back meanwhile (PolkitModel.cardVisible), never past it.
+  property bool holdingBack: false
+  // This request's card has been up: it stays until the request is answered or cancelled (a later
+  // "waiting" from the companion never hides it again). Reset in beginFlow.
+  property bool cardAppeared: false
+
+  Timer {
+    id: holdBackTimer
+    interval: PolkitModel.holdBackMs()
+    repeat: false
+    onTriggered: root.holdingBack = false
+  }
+
+  // Each time a request's card appears (its first show, after the hold-back or at once, and a show
   // after a hidden wait) it ignores keys for a moment, then clears its field: typing meant for
   // another window never lands in it, and an Escape meant elsewhere never cancels the request.
   function armInputGuard() {
@@ -439,6 +459,7 @@ Item {
 
   onDialogVisibleChanged: {
     if (!dialogVisible || previewing || closing || !polkitAgent.isActive) return
+    cardAppeared = true
     armInputGuard()
     Qt.callLater(refocus)
   }

@@ -12,15 +12,16 @@ stdin (from the card):  first line  {"cookie": "...", "label": "Authorize runnin
                         cancel      the card cancelled the flow (Escape, the lock screen)
                         EOF         the flow ended
 stdout (to the card), one JSON line per change ("done" once, at EOF, when the flow really ended):
-                        {"state": "waiting"|"turn"|"cancelled"|"done", "place": 2,
+                        {"state": "starting"|"waiting"|"turn"|"cancelled"|"done", "place": 2,
                          "blockedBy": "Brave (brave, pid 4120)", "waitedMs": 1800, "reason": "..."}
 
 Rules:
-- the card is shown (`turn`) until this request's current helper is claimed and its root waiter
-  (auth-turn-pam) is seen running under it, and only then may it hide (`waiting`), and only if
-  `system_checks.may_hide` holds (the waiter installed right above a known shape, with `cue` on a pam_u2f, no talking
-  module first, the running Quickshell is the patched build, the helper sandbox lets the waiter
-  see the list). So a card can show for a moment and then hide; with nothing claimed after
+- until this request's current helper is claimed and its root waiter (auth-turn-pam) is seen
+  running under it, the companion says `starting` (spec v2.3: the card holds its window back for
+  up to 0.3 s, then shows); only then may it say `waiting` (the card stays hidden), and only if
+  `system_checks.may_hide` holds (the waiter installed right above a known shape, with `cue` on a
+  pam_u2f, no talking module first, the running Quickshell is the patched build, the helper sandbox
+  lets the waiter see the list). `turn` shows the card at once; with nothing claimed after
   `claim_wait`, or a waiter that stops running, the turn is for good;
 - while waiting: after `notice_grace` a critical notification, replaced on change, dismissed at
   the turn, the end or a cancel; a click (auth-turn cancel) cancels;
@@ -84,9 +85,9 @@ def read_world(tl: TurnList, uid: int, debounce: keyuse.Debounce) -> World:
 
 
 class Session:
-    """One request's decisions. States: "starting" (shown, not claimed yet: it may still hide),
-    "waiting" (hidden), "turn" (shown for good), "cancelled" (asked the card to cancel); `done` is
-    only said at EOF."""
+    """One request's decisions. States: "starting" (not confirmed yet: the card holds back for up
+    to 0.3 s, then shows; it may still hide), "waiting" (hidden), "turn" (shown for good),
+    "cancelled" (asked the card to cancel); `done` is only said at EOF."""
 
     def __init__(self, tl: TurnList, entry: PolkitEntry, *, may_hide: tuple[bool, str],
                  notice: notices.WaitingNotice, emit: Callable[[dict[str, object]], None],
@@ -181,9 +182,10 @@ class Session:
         self.notice.close(wait=False)
 
     def show(self, reason: str) -> None:
-        """Shown for now (not claimed yet, or its waiter not seen yet); it may still hide."""
+        """Not confirmed yet (not claimed, or its waiter not seen yet): `starting`, which the card
+        holds back for up to 0.3 s and then shows (spec v2.3); it may still hide."""
         self.state = "starting"
-        self._say("turn", reason=reason)
+        self._say("starting", reason=reason)
         self.notice.close(wait=False)
 
     def cancel(self, reason: str, v: Verdict | None = None, taker: str = "") -> None:

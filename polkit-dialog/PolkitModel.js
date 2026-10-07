@@ -363,7 +363,8 @@ function cardMessages(o) {
 // speaks only after the root waiter has let pam_u2f run (or skipped it), so the key can never ask
 // for a touch behind a hidden card.
 var INPUT_GUARD_MS = 400          // every time a request's card appears: keys ignored, then field cleared
-var COMPANION_STATES = ["waiting", "turn", "cancelled", "done"]
+var HOLD_BACK_MS = 300            // spec v2.3: a new request's window waits this long for "waiting"
+var COMPANION_STATES = ["starting", "waiting", "turn", "cancelled", "done"]
 
 // The first stdin line: the cookie and the label (never argv, which every user can read).
 function companionStartLine(cookie, message, actionId) {
@@ -381,14 +382,26 @@ function companionMessage(line) {
 }
 
 // Whether the card (its window) is up. companion: "" (started, nothing said yet), "none" (no
-// companion: not installed, failed), or the last state it said. Shown unless the companion says
-// "waiting" (it says so only with its helper claimed and the root waiter running) or is cancelling.
+// companion: not installed, failed), or the last state it said. `holding`: the request began less
+// than HOLD_BACK_MS ago (spec v2.3). `appeared`: this request's card has been up; it then stays up
+// until the request is answered or cancelled (closing), whatever the companion says later (a
+// "waiting" that comes after the hold-back never hides it again). A PAM event or "turn" shows the
+// card at once; "waiting" (said only with the helper claimed and the root waiter running) and a
+// cancel keep a card that never appeared hidden; while the companion has not confirmed ("" or
+// "starting") the window is held back, then shown.
 function cardVisible(o) {
   if (o.previewing) return true
   if (o.closing) return !!o.shownBeforeClose
   if (!o.active) return false
-  if (o.pamSeen) return true
-  return o.companion !== "waiting" && o.companion !== "cancelled"
+  if (o.pamSeen || o.appeared) return true
+  if (o.companion === "waiting" || o.companion === "cancelled") return false
+  if (o.companion === "" || o.companion === "starting") return !o.holding
+  return true
+}
+
+// How long a new request's window is held back while its companion confirms (spec v2.3).
+function holdBackMs() {
+  return HOLD_BACK_MS
 }
 
 // PAM has spoken on this flow: a prompt, an info or error message, a failure. The card wires every
@@ -431,6 +444,8 @@ if (typeof module !== "undefined") {
   module.exports = {
     pamSpoke: pamSpoke,
     INPUT_GUARD_MS: INPUT_GUARD_MS,
+    HOLD_BACK_MS: HOLD_BACK_MS,
+    holdBackMs: holdBackMs,
     companionStartLine: companionStartLine,
     companionMessage: companionMessage,
     cardVisible: cardVisible,

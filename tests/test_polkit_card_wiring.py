@@ -94,3 +94,34 @@ def test_a_companion_that_never_started_is_cleaned_up_and_state_resets() -> None
     reset = body("resetSnapshot")
     assert 'companionState = ""' in reset
     assert "pamSeen = false" in reset
+
+
+def test_a_new_request_holds_its_window_back_while_the_companion_confirms() -> None:
+    """Spec v2.3: up to 0.3 s without a window from beginFlow; the input guard is armed there too
+    and again when the window appears (onDialogVisibleChanged)."""
+    begin = body("beginFlow")
+    assert "holdingBack = true" in begin
+    assert "holdBackTimer.restart()" in begin
+    assert begin.index("holdingBack = true") < begin.index("startCompanion(")
+    assert "companion: companionState, holding: holdingBack," in QML
+    assert "interval: PolkitModel.holdBackMs()" in QML
+    assert "onTriggered: root.holdingBack = false" in QML
+    assert "armInputGuard()" in body("onDialogVisibleChanged")
+
+
+def test_a_companion_that_exits_before_confirming_shows_the_card() -> None:
+    assert 'companionState === "starting"' in body("companionExited")
+
+
+def test_a_card_that_appeared_stays_until_the_request_ends() -> None:
+    """Controller ruling on v2.3: a companion's "waiting" after the card appeared never hides it; the
+    flag is set whenever the window appears, reset only when a new request begins, and never by
+    what the companion says."""
+    assert "appeared: cardAppeared})" in QML
+    shown = body("onDialogVisibleChanged")
+    assert shown.index("cardAppeared = true") < shown.index("armInputGuard()")
+    begin = body("beginFlow")
+    assert begin.index("cardAppeared = false") < begin.index("startCompanion(")
+    assert begin.index("if (dialogVisible) cardAppeared = true") > begin.index("pamEvent()")
+    assert "cardAppeared" not in body("companionSaid")
+    assert "cardAppeared" not in body("cancelFromCompanion")
