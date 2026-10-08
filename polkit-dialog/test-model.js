@@ -124,8 +124,23 @@ check(m.sessionLockState(1), "unlocked", "exit 1 unlocked")
 check(m.sessionLockState(2), "unknown", "exit 2 unknown")
 check(m.sessionLockState(undefined), "unknown", "no exit code")
 check(m.blockedWhileLockedText([]), "", "nothing blocked")
-check(m.blockedWhileLockedText(["Authorize running '/usr/bin/true T8c'"]), "Blocked while the screen was locked: Authorize running '/usr/bin/true T8c'. Run it again if it was yours.", "one blocked")
-check(m.blockedWhileLockedText(["a", "b", "c"]), "Blocked while the screen was locked: c (and 2 more). Run it again if it was yours.", "several blocked")
+check(m.blockedWhileLockedText(["Authorize running '/usr/bin/true T8c'"]), "Run it again if it was yours.\nAuthorize running '/usr/bin/true T8c'", "one blocked")
+check(m.blockedWhileLockedText(["a", "b", "c"]), "Run it again if it was yours.\nc (and 2 more)", "several blocked")
+check(m.blockedWhileLockedText(["Authentication is required to restart 'systemd-timesyncd.service'."]), "Run it again if it was yours.\nAuthentication is required to restart 'systemd-timesyncd.service'", "one trailing period dropped")
+check(m.blockedWhileLockedText(["x.."]), "Run it again if it was yours.\nx.", "only one period dropped")
+check(m.blockedWhileLockedText(["a", "b."]), "Run it again if it was yours.\nb (and 1 more)", "period dropped before the count")
+check(m.blockedWhileLockedText(["a\nb\rc\u2028d\te  f<b>&"]), "Run it again if it was yours.\na b c d e f<b>&", "separators flattened")
+{
+  const cmd = m.notifyCommand("normal", "Privileged request blocked", m.blockedWhileLockedText(["x", "p\nq\rr\u2028s <b>&\"'.\n"]))
+  const body = cmd[cmd.length - 1]
+  check(body.split("\n").length, 2, "exactly two body lines")
+  check(body, "Run it again if it was yours.\np q r s &lt;b&gt;&amp;&quot;&#39; (and 1 more)", "label escaped after flattening")
+}
+{
+  const cmd = m.notifyCommand("low", "S\nT <b>", "a & <b> \"q\" 'r'\nz")
+  check(cmd[cmd.length - 2], "S T <b>", "summary flattened, not escaped")
+  check(cmd[cmd.length - 1], "a &amp; &lt;b&gt; &quot;q&quot; &#39;r&#39;\nz", "body escaped, our newline kept")
+}
 
 // security-key-orphan-notify
 check(m.securityKeyOrphanNotify(undefined), false, "default off")

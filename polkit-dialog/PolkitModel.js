@@ -262,9 +262,23 @@ function sessionLockState(exitCode) {
 function blockedWhileLockedText(labels) {
   var list = labels || []
   if (list.length === 0) return ""
-  var last = list[list.length - 1]
+  var last = flattenText(list[list.length - 1]).replace(/\.$/, "")
   var more = list.length > 1 ? " (and " + (list.length - 1) + " more)" : ""
-  return "Blocked while the screen was locked: " + last + more + ". Run it again if it was yours."
+  // Our own newline is the only line break; notifyCommand escapes the text for the body's rich text.
+  return "Run it again if it was yours.\n" + last + more
+}
+
+// Every line separator and control character becomes a space (U+2028/2029, NEL and the other
+// Unicode separators included); runs of spaces collapse; trimmed.
+function flattenText(text) {
+  return String(text === undefined || text === null ? "" : text)
+    .replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029\s]/g, " ").replace(/ +/g, " ").replace(/^ | $/g, "")
+}
+
+// Omarchy draws a notification body as rich text (StyledText): & < > " ' are escaped, "\n" stays.
+function escapeStyled(text) {
+  return String(text).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;").replace(/'/g, "&#39;")
 }
 
 // [polkit] security-key-orphan-notify in shell.toml: on | off (default off). After a request is
@@ -563,9 +577,10 @@ function nextAuthStep(o) {
   return nextPinStep(o)
 }
 
-// The notifier's argv for one notice; `options` (such as ["-t", "30000"]) go before the text.
+// The notifier's argv for one notice (the summary is plain text: flattened; the body is escaped,
+// only its own "\n" breaks a line); `options` (such as ["-t", "30000"]) go before the text.
 function notifyCommand(urgency, summary, body, options) {
-  return [NOTIFY, "--app-name", NOTIFY_APP, "-u", String(urgency)].concat(options || [], [String(summary), String(body)])
+  return [NOTIFY, "--app-name", NOTIFY_APP, "-u", String(urgency)].concat(options || [], [flattenText(summary), escapeStyled(body)])
 }
 
 // The result notification of one helper run (exit -1: it could not be started).
