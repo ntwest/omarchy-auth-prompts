@@ -44,15 +44,15 @@ def test_waiting_wording() -> None:
     assert notices.waiting_summary(polkit(), 2) == "Authorization waiting · 2nd in line · auth-0b1c"
     assert notices.waiting_summary(ssh(), 1) == "SSH login waiting · next in line · auth-7f3a"
     assert notices.waiting_body(polkit(), v) == (
-        "Authorize running '/usr/bin/true' — your security key is in use by Brave. "
-        "Finish or close Brave's security-key window. Click to cancel.")
+        "Security key in use by Brave. Click to cancel.\nAuthorize running '/usr/bin/true'")
     assert notices.waiting_body(ssh(), turns.Verdict(ready=False, place=1, busy=TOKEN)) == (
-        "SSH login to ntw@office-tower-omarchy — your security key is in use by fido2-token. "
-        "Wait for fido2-token to finish, or close it. Click to cancel.")
+        "Security key in use by fido2-token. Click to cancel.\nSSH login to ntw@office-tower-omarchy")
     behind = turns.Verdict(ready=False, place=2, ahead=ssh(3, "root@old-tower"))
     assert notices.waiting_body(polkit(), behind) == (
-        "Authorize running '/usr/bin/true' — waiting for SSH login to root@old-tower "
-        "(claude (pid 4711) in foot) to finish. Click to cancel.")
+        "Waiting for SSH login to root@old-tower (claude (pid 4711) in foot) to finish. Click to cancel.\n"
+        "Authorize running '/usr/bin/true'")
+    assert notices.waiting_body(polkit(), turns.Verdict(ready=False, place=2)) == (
+        "Waiting for its turn. Click to cancel.\nAuthorize running '/usr/bin/true'")
     assert notices.blocker(behind) == "SSH login to root@old-tower (claude (pid 4711) in foot)"
     assert notices.blocker(turns.Verdict(ready=False, place=1, busy=BRAVE)) == "Brave (brave, pid 4120)"
 
@@ -224,6 +224,14 @@ def test_hostile_markup_is_escaped_in_every_body_but_not_the_summary(tmp_path: P
     assert lines[4] == raw
     assert "<" not in lines[5]
     assert escaped in lines[5]
+
+
+def test_send_keeps_a_line_break_and_escapes_each_line() -> None:
+    """Omarchy turns a body newline into <br/> (NotificationLogic.styledBody); clean() would flatten it."""
+    argv = events.notify_argv("n", "S", "Key <b> in use.\nDo\x07 it &\n\nx", "critical", sum_max=120, body_max=400, lines=True)
+    assert argv[-1] == "Key &lt;b&gt; in use.\nDo it &amp;\nx"
+    assert events.notify_argv("n", "S", "a\nb", "normal", sum_max=80, body_max=400)[-1] == "a b"
+    assert events.notify_argv("n", "S", "a" * 20 + "\nb" * 20, "normal", sum_max=80, body_max=10, lines=True)[-1].endswith("…")
 
 
 def test_send_without_a_stub_or_with_garbage_returns_none(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

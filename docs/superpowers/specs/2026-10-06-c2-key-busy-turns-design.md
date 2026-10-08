@@ -467,3 +467,5 @@ Replaces the v2.4/v2.5 single helper and action.
   - `auth-prompts-pin-off` refuses while a credential in the authfile carries `+pin`.
 - **Wrong PIN, key first with a reader:** the fingerprint reader's message after a PIN answer also counts as
   "PAM moved on", so the companion re-reads the tries at once.
+
+Wording change found live (2026-10-07, user): the waiting notification's body was too long, and Omarchy's toast cut off "Click to cancel". The body now starts with a short first line and puts the action last, after a line break: `Security key in use by Brave. Click to cancel.` / `Waiting for <blocker> to finish. Click to cancel.` / `Waiting for its turn. Click to cancel.`, then `\n` and the request's action (for example `Authorize running '/usr/bin/true'`). The browser/non-browser hint sentence (the `Finish or close Brave's security-key window.` wording quoted under Wording above) is dropped.

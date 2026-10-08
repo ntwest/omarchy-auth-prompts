@@ -33,11 +33,18 @@ def _session_env() -> dict[str, str]:
     return env
 
 
-def _argv(notify: str, summary: str, body: str, urgency: str, *flags: str, sum_max: int, body_max: int) -> list[str]:
+def notify_argv(notify: str, summary: str, body: str, urgency: str, *flags: str, sum_max: int, body_max: int,
+          lines: bool = False) -> list[str]:
     """The notifier's command line. Omarchy draws the SUMMARY as plain text and the BODY as rich
-    text (NotificationCard.qml), so the summary is only cleaned and the body is also escaped."""
-    return [notify, "--app-name", APP_NAME, *flags, "-u", urgency, clean(summary, sum_max),
-            markup_escape(clean(body, body_max))]
+    text (NotificationCard.qml), so the summary is only cleaned and the body is also escaped.
+    `lines` keeps the body's line breaks (Omarchy's styledBody turns each newline into <br/>):
+    each line is cleaned on its own, empty ones dropped, and the whole is cut at `body_max`."""
+    if lines:
+        text = "\n".join(part for part in (clean(p, body_max) for p in body.split("\n")) if part)
+        text = text if len(text) <= body_max else text[: body_max - 1] + "…"
+    else:
+        text = clean(body, body_max)
+    return [notify, "--app-name", APP_NAME, *flags, "-u", urgency, clean(summary, sum_max), markup_escape(text)]
 
 
 def record(kind: str, action: str, requester: str, detail: str = "") -> dict[str, str]:
@@ -70,7 +77,7 @@ def event(kind: str, summary: str, action: str, requester: str, detail: str = ""
         return
     body = body_text(line["action"], line["requester"], line["detail"])
     try:
-        proc = subprocess.Popen(_argv(notify, summary, body, urgency, sum_max=80, body_max=400), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+        proc = subprocess.Popen(notify_argv(notify, summary, body, urgency, sum_max=80, body_max=400), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                 stderr=subprocess.DEVNULL, start_new_session=True, env=_session_env())
         if wait:
             proc.wait(timeout=5)
@@ -87,7 +94,7 @@ def send(summary: str, body: str, *, urgency: str = "normal", click: Sequence[st
     notify = settings.tool("notify")
     if notify is None or not Path(notify).exists():
         return None
-    argv = _argv(notify, summary, body, urgency, "-p", sum_max=120, body_max=400)
+    argv = notify_argv(notify, summary, body, urgency, "-p", sum_max=120, body_max=400, lines=True)
     if click:
         argv += ["--exec", *click]
     try:

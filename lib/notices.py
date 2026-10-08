@@ -87,14 +87,14 @@ def waiting_summary(entry: AnyEntry, place: int) -> str:
 
 
 def waiting_body(entry: AnyEntry, v: Verdict) -> str:
+    """Short first line (Omarchy's toast shows only the start of a body), the action after it."""
     if v.busy is not None:
-        name = v.busy.name
-        hint = (f"Finish or close {name}'s security-key window." if v.busy.browser
-                else f"Wait for {name} to finish, or close it.")
-        return f"{action(entry)} — your security key is in use by {name}. {hint} Click to cancel."
-    if v.ahead is not None:
-        return f"{action(entry)} — waiting for {describe(v.ahead)} to finish. Click to cancel."
-    return f"{action(entry)} — waiting for its turn. Click to cancel."
+        head = f"Security key in use by {v.busy.name}. Click to cancel."
+    elif v.ahead is not None:
+        head = f"Waiting for {describe(v.ahead)} to finish. Click to cancel."
+    else:
+        head = "Waiting for its turn. Click to cancel."
+    return f"{head}\n{action(entry)}"
 
 
 def limit_summary(entry: AnyEntry, v: Verdict, waited: float) -> str:

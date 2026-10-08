@@ -219,7 +219,7 @@ def test_waiting_then_notification_then_turn(tmp_path: Path) -> None:
     h.tick(0.6, helpers=[MINE], busy=[BRAVE])
     [(summary, body, click)] = h.toasts.sent
     assert summary == "Authorization waiting · next in line · auth-0b1c"
-    assert body.startswith(f"{LABEL} — your security key is in use by Brave.")
+    assert body.startswith("Security key in use by Brave. Click to cancel.\n" + LABEL)
     assert click == ["auth-turn", "cancel"]
     h.tick(1.0, helpers=[MINE])                               # Brave closed its window
     assert h.states()[-1] == ("turn", "ready")

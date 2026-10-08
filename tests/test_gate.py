@@ -296,9 +296,10 @@ def test_waiting_notification_is_critical_with_a_token_and_a_click(fake: FakeSys
     summary = args[5]
     assert summary.startswith("SSH login waiting · next in line · auth-")
     token = summary.rsplit(" · ", 1)[1]
-    assert args[6].startswith("SSH login to root@office-tower-omarchy — your security key is in use by Brave.")
-    assert args[7:9] == ["--exec", str(gate.ENTRY)]
-    assert args[9:] == ["cancel", "--seq", args[11], "--start", "777"]
+    # the stub logs one line per line, so the body's line break shows as two entries
+    assert args[6:8] == ["Security key in use by Brave. Click to cancel.", "SSH login to root@office-tower-omarchy"]
+    assert args[8:10] == ["--exec", str(gate.ENTRY)]
+    assert args[10:] == ["cancel", "--seq", args[12], "--start", "777"]
     assert f"notifications dismiss {token}" in shell.read_text()       # taken down at the limit
 
 
