@@ -252,6 +252,13 @@ def test_both_patched_builds_pass_and_the_ones_between_do_not(fake: FakeSystem, 
 
 def test_quickshell_update_is_not_patched(tmp_path: Path) -> None:
     assert not system_checks.quickshell_patched(pacman(tmp_path, "0.3.2-1"))
+    assert not system_checks.quickshell_patched(pacman(tmp_path, "0.3.2-2"))
+
+
+def test_the_local_0_3_2_build_is_patched(tmp_path: Path) -> None:
+    """quickshell-arch a712a1d: v0.3.2 with 0001 and 0002 rebased, plus the lock patch 0003."""
+    assert system_checks.quickshell_patched(pacman(tmp_path, "0.3.2-1.1"))
+    assert not system_checks.quickshell_patched(pacman(tmp_path, "0.3.1-1.5"))
 
 
 def test_the_running_agent_must_be_the_patched_build(fake: FakeSystem, tmp_path: Path) -> None:

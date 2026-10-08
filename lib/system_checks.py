@@ -23,7 +23,8 @@ import settings
 # 0.3.1-1.1: v0.3.1 + the queue patch.
 # 0.3.1-1.4: upstream master 11ca60b + the queue and flow-order patch (0001) + the cancellation-
 #            handler patch (0002).
-PATCHED_QUICKSHELL = frozenset({"0.3.1-1.1", "0.3.1-1.4"})
+# 0.3.2-1.1: upstream v0.3.2 (4f508be) + 0001 and 0002 rebased + the session-lock patch (0003).
+PATCHED_QUICKSHELL = frozenset({"0.3.1-1.1", "0.3.1-1.4", "0.3.2-1.1"})
 _QS_DIR = re.compile(r"^quickshell-(\d[^/]*)$")
 
 
