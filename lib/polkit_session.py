@@ -39,6 +39,21 @@ Rules:
   (`lock` or `open`, debounced) cancels it; once pam_u2f is over, nothing outside cancels it;
 - a cancel is asked of the card first ("cancelled" on stdout); `cancelled: true` is written when
   the flow has ended (stdin EOF), or after `cancel_ack` at the latest;
+- live fix 3: stdin wins over the key coming free. The companion never writes `turn` for a request
+  while unread input sits on its stdin: right before every promotion (`go`, and the claim that
+  writes `turn` in the same write, `_claim(state="turn")`; the ready path also checks before the
+  PIN tries read) `Session.settle` reads what stdin holds now (zero-timeout select), hands every line to
+  `line` and an EOF to `end`, and promotes only if the request is still starting or waiting. A
+  `cancel` already sent (the lock screen) therefore leaves the entry `waiting` with
+  `cancelled: true` once marked, and an EOF leaves a `done` tombstone: the waiter skips pam_u2f.
+  The turn list refuses `turn` over a cancelled or ended entry as well (TurnList.update_polkit; a
+  tombstone never claims). What is left is the moment between that last check and the write: a
+  cancel written by the card in that window is handled as a cancel after the turn;
+- a cancel after the turn was written keeps the existing semantics: the final entry is
+  {"state": "turn", "cancelled": true, "ended": ...} (the waiter checks `cancelled` before `turn`,
+  so a waiter still holding pam_u2f back skips it; one that already let it run cannot be called
+  back, and the card cancels the flow). The `turn` lines said only to the card (`pin-failed`'s
+  re-said tries, `fail`) write nothing to the turn list;
 - only stdin EOF (the flow really ended) leaves a tombstone. An internal error, or SIGTERM, shows
   the card and exits leaving the entry as it is: the waiter sees the companion gone and runs
   pam_u2f. At start, toasts of companions and waiters that were killed are dismissed.
@@ -64,6 +79,7 @@ import select
 import signal
 import sys
 import time
+from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
@@ -113,8 +129,12 @@ class Session:
                  cancel_ack: float | None = None, quiet: Callable[[], bool] | None = None,
                  mono: Callable[[], float] = time.monotonic, bio: Callable[[], bool] | None = None,
                  pin: bool = False, read_key: Callable[[], keys.Reading | None] | None = None,
-                 reread: Callable[..., keys.Reading | None] = wrong_pin.reread) -> None:
+                 reread: Callable[..., keys.Reading | None] = wrong_pin.reread,
+                 inbox: Callable[[], tuple[list[str], bool]] | None = None) -> None:
         self.tl: TurnList = tl
+        # stdin as it is now: the complete lines that arrived, and whether it has ended (Inbox.take).
+        self.inbox: Callable[[], tuple[list[str], bool]] = inbox or (lambda: ([], False))
+        self.backlog: deque[str] = deque()
         self.bio: Callable[[], bool] = bio or keys.plugged_bio
         self.pin: bool = pin                      # the pam_u2f line has pinverification=1
         self.read_key: Callable[[], keys.Reading | None] = read_key or keys.single_device_reading
@@ -201,10 +221,27 @@ class Session:
             return True
         return self.restart_at is not None and self._age() - self.restart_at < self.claim_wait
 
+    def settle(self) -> bool:
+        """Handle whatever stdin holds now: every unread line through `line`, then an EOF through
+        `end`. True while the request may still be promoted (starting or waiting). Called by the
+        main loop before each tick and right before every write of `turn` (live fix 3)."""
+        lines, eof = self.inbox()
+        self.backlog.extend(lines)
+        while self.backlog and not self.finished:
+            self.line(self.backlog.popleft())
+        if eof:
+            self.end()
+        return not self.finished and self.state in ("starting", "waiting")
+
     def go(self, reason: str) -> None:
-        """The turn for good: the card shows (the waiter sees state "turn" and runs pam_u2f)."""
+        """The turn for good: the card shows (the waiter sees state "turn" and runs pam_u2f).
+        Not when stdin, read first, cancels or ends the request (or already made it the turn)."""
+        if not self.settle():
+            return
+        written = self.tl.update_polkit(self.seq, state="turn")
+        if written is not None and written["state"] != "turn":
+            return                        # the turn list refused: the entry is cancelled or ended
         self.state = "turn"
-        self.tl.update_polkit(self.seq, state="turn")
         self._say("turn", reason=reason)
         self.notice.close(wait=False)
 
@@ -235,7 +272,7 @@ class Session:
             self.tl.update_polkit(self.seq, cancelled=True, ended=self.now())
 
     def _claim(self, world: World, state: PolkitState | None = None) -> None:
-        if not self._may_claim() or not self.quiet():
+        if not self._may_claim() or (state == "turn" and not self.settle()) or not self.quiet():
             return
         agent = self.entry["agent"][0]
         found = self.tl.claim_helpers(self.seq, [(h.pid, h.start, h.unit.nr) for h in world.helpers
@@ -267,6 +304,8 @@ class Session:
             return
         v = ready(me, live, busy=world.look.busy())
         if v.ready:
+            if not self.settle():         # a cancel or EOF already sent wins over the free key
+                return
             if self.pin and (self.may_hide[0] or self._current_waiter_runs(world)):
                 # The installed waiter holds pam_u2f back until this entry says `turn` (and waits for
                 # its claim), even for a request ready at once: the key is ours alone.
@@ -413,6 +452,29 @@ def split_lines(data: bytes) -> tuple[list[str], bytes]:
     return [c.decode(errors="replace") for c in complete], rest
 
 
+class Inbox:
+    """The card's words on stdin, read without blocking."""
+
+    def __init__(self, fd: int, pending: bytes) -> None:
+        self.fd: int = fd
+        self.pending: bytes = pending     # what followed the start line, and any unfinished line
+        self.eof: bool = False
+
+    def take(self) -> tuple[list[str], bool]:
+        """The complete lines readable now, and whether stdin has ended."""
+        lines, self.pending = split_lines(self.pending)
+        for _ in range(64):               # the card writes a few words; never spin on a flood
+            if self.eof or not select.select([self.fd], [], [], 0)[0]:
+                break
+            chunk = os.read(self.fd, 4096)
+            if not chunk:
+                self.eof = True
+                break
+            more, self.pending = split_lines(self.pending + chunk)
+            lines += more
+        return lines, self.eof
+
+
 def _emitter(out: int) -> Callable[[dict[str, object]], None]:
     def emit(message: dict[str, object]) -> None:
         with contextlib.suppress(OSError):
@@ -437,7 +499,7 @@ def run(stdin: int = 0, stdout: int = 1) -> int:
     signal.signal(signal.SIGTERM, _term)
     session: Session | None = None
     watch: KeyWatch | None = None
-    eof = False
+    inbox = Inbox(stdin, pending)
     try:
         tl = TurnList()
         agent = procs.stat(os.getppid())
@@ -460,24 +522,18 @@ def run(stdin: int = 0, stdout: int = 1) -> int:
 
         session = Session(tl, entry, may_hide=system_checks.may_hide(agent=agent.pid),
                           notice=notices.WaitingNotice(token, click), emit=emit, quiet=quiet,
-                          bio=keys.plugged_bio, pin=pam_edit.pin_of(system_checks.pam_text()) == "required")
+                          bio=keys.plugged_bio, pin=pam_edit.pin_of(system_checks.pam_text()) == "required",
+                          inbox=inbox.take)
         uid = os.getuid()
         debounce = keyuse.Debounce()
         watch = KeyWatch()
-        lines, pending = split_lines(pending)
-        for text in lines:
-            session.line(text)
         while not session.finished:
             # stdin first: an EOF (the flow ended) must be seen before any helper is looked at, so
-            # a finishing companion never claims the next request's helper.
-            if select.select([stdin], [], [], 0)[0]:
-                chunk = os.read(stdin, 4096)
-                if not chunk:
-                    eof = True
-                    break
-                lines, pending = split_lines(pending + chunk)
-                for text in lines:
-                    session.line(text)
+            # a finishing companion never claims the next request's helper. The scan below takes
+            # time: every promotion to `turn` reads stdin again (Session.settle).
+            session.settle()
+            if session.finished:
+                break
             session.tick(read_world(tl, uid, debounce))
             watch.ensure(keys.watch_paths())
             fds = [stdin] + ([watch.fd] if watch.fd >= 0 else [])
@@ -489,7 +545,7 @@ def run(stdin: int = 0, stdout: int = 1) -> int:
     except Exception as e:  # show the card; leave the entry for the waiter's fallback
         _failed(session, emit, f"error: {e}")
     finally:
-        if eof and session is not None:
+        if inbox.eof and session is not None:
             session.end()
         if watch is not None:
             watch.close()

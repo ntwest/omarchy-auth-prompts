@@ -11,7 +11,7 @@ import shutil
 import signal
 import subprocess
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, override
 
 import keys
 import keyuse
@@ -19,12 +19,12 @@ import notices
 import pam_waiter
 import polkit_session as ps
 import procs
+import pytest
 import turns
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Callable, Sequence
 
-    import pytest
     from conftest import FakeSystem
 
 BIN = Path(__file__).resolve().parent.parent / "bin" / "auth-turn"
@@ -946,3 +946,202 @@ def test_the_limit_still_cancels_and_notifies_after_shown(tmp_path: Path) -> Non
 def test_a_failed_registration_line_has_no_token_because_no_notice_can_exist() -> None:
     src = Path(ps.__file__).read_text()
     assert '"reason": f"no entry: {e}"}' in src
+
+
+# ---- live fix 3: a cancel (or EOF) already on stdin wins over the key coming free -----------
+
+class Writes(turns.TurnList):
+    """The harness's turn list, recording the state asked for by every write the companion makes."""
+
+    def __init__(self, h: Harness) -> None:
+        super().__init__()
+        self.states: list[object] = []
+        h.tl = h.session.tl = self
+
+    @override
+    def update_polkit(self, seq: int, *, state: turns.PolkitState | None = None,
+                      cancelled: bool | None = None, ended: float | None = None) -> turns.PolkitEntry | None:
+        self.states.append(state)
+        return super().update_polkit(seq, state=state, cancelled=cancelled, ended=ended)
+
+    @override
+    def claim_helpers(self, seq: int, candidates: Sequence[tuple[int, int, int]], *,
+                      state: turns.PolkitState | None = None) -> turns.PolkitEntry | None:
+        self.states.append(state)
+        return super().claim_helpers(seq, candidates, state=state)
+
+
+def waiter_view(h: Harness) -> str:
+    """What the root waiter (pam_waiter.judge) makes of the entry, for our helper MINE."""
+    e = h.entry()
+    seen = pam_waiter.Seen(pid=e["pid"], pid_start=e["pid_start"], state=e["state"], cancelled=e["cancelled"],
+                           deadline=e["deadline"], helpers=tuple((a, b, c) for a, b, c in e["helpers"]))
+    return pam_waiter.judge([seen], (MINE[0], MINE[1]), "/proc")[0]
+
+
+def buffered(*batches: tuple[list[str], bool]) -> Callable[[], tuple[list[str], bool]]:
+    """An inbox: each call hands out the next batch of (lines, eof); then nothing more."""
+    left = list(batches)
+    eof = False
+
+    def take() -> tuple[list[str], bool]:
+        nonlocal eof
+        if left:
+            lines, eof = left.pop(0)
+            return lines, eof
+        return [], eof
+    return take
+
+
+def hidden_behind_brave(h: Harness) -> None:
+    h.tick(helpers=[MINE], busy=[BRAVE])
+    assert h.states() == [("waiting", "")]
+    assert waiter_view(h) == "wait"
+
+
+def test_a_buffered_cancel_wins_over_the_key_coming_free(tmp_path: Path) -> None:
+    """Live 2026-10-08 11:05:54: the lock screen's `cancel` sat on stdin while the scan saw the key
+    free; the companion wrote `turn` first and the waiter ran pam_u2f for a cancelled request."""
+    h = Harness(tmp_path)
+    hidden_behind_brave(h)
+    writes = Writes(h)
+    h.session.inbox = buffered((["cancel"], False))
+    h.tick(0.1, helpers=[MINE])                                  # Brave let go: ready
+    assert "turn" not in writes.states
+    assert h.entry()["state"] == "waiting"
+    assert [m["state"] for m in h.out] == ["waiting", "cancelled"]
+    assert waiter_view(h) == "wait"                              # holds pam_u2f back until marked
+    h.session.end()                                              # the flow ends (stdin EOF)
+    assert "turn" not in writes.states
+    assert (h.entry()["state"], h.entry()["cancelled"]) == ("waiting", True)
+    assert waiter_view(h) == "skip"
+
+
+def test_a_buffered_eof_wins_over_the_key_coming_free(tmp_path: Path) -> None:
+    h = Harness(tmp_path)
+    hidden_behind_brave(h)
+    writes = Writes(h)
+    h.session.inbox = buffered(([], True))
+    h.tick(0.1, helpers=[MINE])
+    assert "turn" not in writes.states
+    assert h.session.finished
+    assert (h.entry()["state"], h.entry()["cancelled"]) == ("done", False)
+    assert [m["state"] for m in h.out] == ["waiting", "done"]
+    assert waiter_view(h) == "skip"
+
+
+def test_a_buffered_pam_then_cancel_never_writes_turn(tmp_path: Path) -> None:
+    """Every unread line is handled before a promotion, also one that promotes itself (`pam`)."""
+    h = Harness(tmp_path)
+    hidden_behind_brave(h)
+    writes = Writes(h)
+    h.session.inbox = buffered((["pam", "cancel"], False))
+    h.tick(0.1, helpers=[MINE])
+    assert "turn" not in writes.states
+    assert h.out[-1]["state"] == "cancelled"
+    assert all(m["state"] != "turn" for m in h.out)
+
+
+def _set_no_waiter(h: Harness) -> None:
+    h.session.may_hide = (False, "no waiter")
+    h.tick(0.1, helpers=[MINE], busy=[BRAVE])
+
+
+PATHS: dict[str, Callable[[Harness], None]] = {
+    "pam": lambda h: h.session.line("pam"),
+    "may_hide": _set_no_waiter,
+    "ours on the key": lambda h: h.tick(0.1, helpers=[MINE], busy=[BRAVE], locked=[(7000, 5000)]),
+    "waiter stopped": lambda h: h.tick(2.5, helpers=[MINE], busy=[BRAVE], no_waiter=[7000]),
+    "entry gone": lambda h: (h.tl.remove(h.session.seq), h.tick(0.1))[0],
+}
+
+
+@pytest.mark.parametrize("path", sorted(PATHS))
+def test_a_cancel_buffered_before_any_promotion_path_never_writes_turn(tmp_path: Path, path: str) -> None:
+    """The other paths to the turn: the PAM word, the may_hide refusal, our helper on the key, the
+    waiter that stops running, and the entry gone."""
+    h = Harness(tmp_path)
+    hidden_behind_brave(h)
+    writes = Writes(h)
+    h.session.inbox = buffered((["cancel"], False))
+    PATHS[path](h)
+    assert "turn" not in writes.states
+    assert h.out[-1]["state"] == "cancelled"
+
+
+def test_a_buffered_cancel_skips_the_pin_read_and_the_claim_to_turn(tmp_path: Path) -> None:
+    h, key = pin_harness(tmp_path)
+    hidden_behind_brave(h)
+    writes = Writes(h)
+    h.session.inbox = buffered((["cancel"], False))
+    h.tick(0.1, helpers=[MINE])
+    assert key.read_while == []                                  # the key is not read for a cancelled request
+    assert "turn" not in writes.states
+
+
+def test_a_cancel_arriving_during_the_pin_read_still_wins(tmp_path: Path) -> None:
+    """The tries read takes time (fido2-token): stdin is checked again right before the write."""
+    h, key = pin_harness(tmp_path)
+    hidden_behind_brave(h)
+    writes = Writes(h)
+    h.session.inbox = buffered(([], False), (["cancel"], False))   # quiet at first, then the cancel
+    h.tick(0.1, helpers=[MINE])
+    assert key.read_while == ["waiting"]
+    assert "turn" not in writes.states
+    assert h.out[-1]["state"] == "cancelled"
+
+
+def test_the_turn_still_comes_when_stdin_is_quiet(tmp_path: Path) -> None:
+    h = Harness(tmp_path)
+    hidden_behind_brave(h)
+    writes = Writes(h)
+    h.session.inbox = buffered(([], False))
+    h.tick(0.1, helpers=[MINE])
+    assert "turn" in writes.states
+    assert h.states()[-1] == ("turn", "ready")
+    assert waiter_view(h) == "turn"
+
+
+def test_a_cancel_after_the_turn_keeps_the_turn_and_marks_cancelled(tmp_path: Path) -> None:
+    """Unchanged: a cancel after the turn was written leaves {"state": "turn", "cancelled": true}
+    (the waiter may already have let pam_u2f run; the card cancels the flow)."""
+    h = Harness(tmp_path)
+    h.tick(helpers=[MINE])
+    h.session.line("cancel")
+    h.session.end()
+    e = h.entry()
+    assert (e["state"], e["cancelled"]) == ("turn", True)
+    assert "ended" in e
+
+
+@pytest.mark.parametrize("data", [b"cancel\n", b""])
+def test_the_real_inbox_reads_a_cancel_or_eof_waiting_in_the_pipe(tmp_path: Path, data: bytes) -> None:
+    """The same race through a real pipe: the word arrives after the loop's own stdin check."""
+    h = Harness(tmp_path)
+    hidden_behind_brave(h)
+    writes = Writes(h)
+    r, w = os.pipe()
+    h.session.inbox = ps.Inbox(r, b"").take
+    if data:
+        os.write(w, data)
+    else:
+        os.close(w)
+    h.tick(0.1, helpers=[MINE])
+    assert "turn" not in writes.states
+    assert waiter_view(h) == ("wait" if data else "skip")
+    assert h.out[-1]["state"] == ("cancelled" if data else "done")
+    os.close(r)
+    if data:
+        os.close(w)
+
+
+def test_inbox_keeps_partial_lines_and_reports_eof() -> None:
+    r, w = os.pipe()
+    inbox = ps.Inbox(r, b"pam\nca")
+    assert inbox.take() == (["pam"], False)
+    os.write(w, b"ncel\nre")
+    assert inbox.take() == (["cancel"], False)
+    os.close(w)
+    assert inbox.take() == ([], True)
+    assert inbox.take() == ([], True)
+    os.close(r)

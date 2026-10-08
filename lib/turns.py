@@ -465,12 +465,15 @@ class TurnList:
 
     def update_polkit(self, seq: int, *, state: PolkitState | None = None,
                       cancelled: bool | None = None, ended: float | None = None) -> PolkitEntry | None:
-        """Change a polkit entry; None if it is gone."""
+        """Change a polkit entry; None if it is gone. `turn` is never written over a cancelled or
+        ended entry (a cancel that landed first wins; the other fields are still written). A cancel
+        after the turn keeps `state: "turn"` beside `cancelled: true` (the waiter reads `cancelled`
+        first)."""
         with self.locked():
             entry = read_entry(self._path(seq))
             if entry is None or entry["kind"] != "polkit":
                 return None
-            if state is not None:
+            if state is not None and not (state == "turn" and (is_tombstone(entry) or "ended" in entry)):
                 entry["state"] = state
             if cancelled is not None:
                 entry["cancelled"] = cancelled

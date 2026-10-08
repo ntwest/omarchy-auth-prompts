@@ -427,6 +427,28 @@ def test_claim_sets_the_state_in_the_same_write(tmp_path: Path) -> None:
     assert (claimed["state"], claimed["helpers"]) == ("turn", [[70, 500, 41]])
 
 
+def test_turn_is_never_written_over_a_cancelled_or_ended_entry(tmp_path: Path) -> None:
+    """Live fix 3: a cancelled or ended request never becomes the turn, whichever writer asks."""
+    tl = turns.TurnList(tmp_path / "q")
+    a = polkit(tl)
+    tl.update_polkit(a["seq"], cancelled=True)
+    kept = tl.update_polkit(a["seq"], state="turn")
+    assert kept is not None
+    assert (kept["state"], kept["cancelled"]) == ("waiting", True)
+    assert tl.claim_helpers(a["seq"], [(70, 500, 41)], state="turn") is None   # a tombstone never claims
+    assert tl.get(a["seq"]) == kept
+    b = polkit(tl)
+    tl.update_polkit(b["seq"], state="done", ended=time.time())
+    gone = tl.update_polkit(b["seq"], state="turn")
+    assert gone is not None
+    assert gone["state"] == "done"
+    c = polkit(tl)
+    tl.update_polkit(c["seq"], state="turn")
+    after = tl.update_polkit(c["seq"], cancelled=True, ended=time.time())   # a cancel after the turn
+    assert after is not None
+    assert (after["state"], after["cancelled"]) == ("turn", True)           # unchanged semantics
+
+
 def test_a_helper_older_than_the_last_tombstones_helpers_is_not_adopted(tmp_path: Path) -> None:
     """System review m7: request A (cancelled while pam_u2f ran) leaves its helper alive; request
     B's companion must not claim an even older lingering helper as its own."""
