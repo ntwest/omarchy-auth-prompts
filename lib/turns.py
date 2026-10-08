@@ -225,6 +225,12 @@ def is_tombstone(entry: PolkitEntry) -> bool:
     return entry["state"] == "done" or entry["cancelled"]
 
 
+def refuses_turn(entry: PolkitEntry) -> bool:
+    """`turn` may not be written over this entry: it is cancelled, ended, or a cancel is requested
+    (a notification click, or the companion's own cancel)."""
+    return is_tombstone(entry) or "ended" in entry or entry.get("cancel_requested", False)
+
+
 def has_turn(entry: AnyEntry) -> bool:
     """The entry holds its turn: an ssh login on the key, a pkexec whose polkit flow runs, a polkit
     request shown to the user."""
@@ -464,17 +470,21 @@ class TurnList:
             return True
 
     def update_polkit(self, seq: int, *, state: PolkitState | None = None,
-                      cancelled: bool | None = None, ended: float | None = None) -> PolkitEntry | None:
-        """Change a polkit entry; None if it is gone. `turn` is never written over a cancelled or
-        ended entry (a cancel that landed first wins; the other fields are still written). A cancel
-        after the turn keeps `state: "turn"` beside `cancelled: true` (the waiter reads `cancelled`
-        first)."""
+                      cancelled: bool | None = None, ended: float | None = None,
+                      cancel_requested: bool | None = None) -> PolkitEntry | None:
+        """Change a polkit entry; None if it is gone. `turn` is never written over a cancelled,
+        ended or cancel-requested entry (`refuses_turn`: a cancel that landed first wins; the other
+        fields are still written). A cancel after the turn keeps `state: "turn"` beside
+        `cancel_requested: true` (written at once by the companion; the waiter then waits) and,
+        once marked, `cancelled: true` (the waiter skips)."""
         with self.locked():
             entry = read_entry(self._path(seq))
             if entry is None or entry["kind"] != "polkit":
                 return None
-            if state is not None and not (state == "turn" and (is_tombstone(entry) or "ended" in entry)):
+            if state is not None and not (state == "turn" and refuses_turn(entry)):
                 entry["state"] = state
+            if cancel_requested is not None:
+                entry["cancel_requested"] = cancel_requested
             if cancelled is not None:
                 entry["cancelled"] = cancelled
             if ended is not None:
@@ -519,7 +529,8 @@ class TurnList:
         first claim takes only the newest candidate; later ones (a wrong password restarts the PAM
         session on the same request) only candidates newer than the request's current helper.
         Order and "newest" are by (start ticks, counter), the waiter's `current_key`. The mark
-        advances. None if `seq` is gone or a tombstone (a tombstone never claims)."""
+        advances. None if `seq` is gone or a tombstone (a tombstone never claims). A `turn` asked of
+        a cancel-requested entry is refused (`refuses_turn`); the claim itself still happens."""
         with self.locked():
             entry = read_entry(self._path(seq))
             if entry is None or entry["kind"] != "polkit" or is_tombstone(entry):
@@ -540,7 +551,7 @@ class TurnList:
                 entry["helpers"] = [*entry["helpers"], *([pid, start, nr] for pid, start, nr in new)]
                 self._write(self.dir / ".helpers", f"{new[-1][1]} {new[-1][2]}")
             if new or state is not None:
-                if state is not None:
+                if state is not None and not (state == "turn" and refuses_turn(entry)):
                     entry["state"] = state
                 self._write(self._path(seq), json.dumps(entry))
             return entry

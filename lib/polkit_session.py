@@ -39,21 +39,29 @@ Rules:
   (`lock` or `open`, debounced) cancels it; once pam_u2f is over, nothing outside cancels it;
 - a cancel is asked of the card first ("cancelled" on stdout); `cancelled: true` is written when
   the flow has ended (stdin EOF), or after `cancel_ack` at the latest;
-- live fix 3: stdin wins over the key coming free. The companion never writes `turn` for a request
-  while unread input sits on its stdin: right before every promotion (`go`, and the claim that
-  writes `turn` in the same write, `_claim(state="turn")`; the ready path also checks before the
-  PIN tries read) `Session.settle` reads what stdin holds now (zero-timeout select), hands every line to
-  `line` and an EOF to `end`, and promotes only if the request is still starting or waiting. A
-  `cancel` already sent (the lock screen) therefore leaves the entry `waiting` with
-  `cancelled: true` once marked, and an EOF leaves a `done` tombstone: the waiter skips pam_u2f.
-  The turn list refuses `turn` over a cancelled or ended entry as well (TurnList.update_polkit; a
-  tombstone never claims). What is left is the moment between that last check and the write: a
-  cancel written by the card in that window is handled as a cancel after the turn;
-- a cancel after the turn was written keeps the existing semantics: the final entry is
-  {"state": "turn", "cancelled": true, "ended": ...} (the waiter checks `cancelled` before `turn`,
-  so a waiter still holding pam_u2f back skips it; one that already let it run cannot be called
-  back, and the card cancels the flow). The `turn` lines said only to the card (`pin-failed`'s
-  re-said tries, `fail`) write nothing to the turn list;
+- live fix 3: stdin wins over the key coming free. The companion does not write `turn` while
+  input it can see sits unread on its stdin: right before every promotion (`go`, and the claim
+  that writes `turn` in the same write, `_claim(state="turn")`; the ready path also checks before
+  the PIN tries read) `Session.settle` reads what stdin holds now (zero-timeout select, up to 64
+  reads of 4 KiB: a flood the card never writes may leave some unread), hands every line to `line`
+  and an EOF to `end`, and promotes only if the request is still starting or waiting. A settle
+  nested inside a word's own promotion (`pam` -> `go`) takes only a `cancel` (and an EOF) out of
+  order; every other word is heard after the promotion, in the turn. So a `cancel` already sent
+  (the lock screen) leaves the entry `waiting` and, once marked, `cancelled: true`; an EOF leaves
+  a `done` tombstone: the waiter skips pam_u2f;
+- every cancel (the card's `cancel`, a notification click, the limit, a taker mid-request) writes
+  `cancel_requested: true` to the entry at once, before it tells the card (not a tombstone: the
+  claim floor and pruning do not change). The turn list refuses `turn` over a cancelled, ended
+  or cancel-requested entry (TurnList.update_polkit, claim_helpers: the claim still happens); a
+  refused promotion is logged (`polkit-turn-refused`) and cancels the request. The waiter treats
+  `turn` with `cancel_requested` as `wait`, and skips once `cancelled: true` is marked (at EOF, or
+  after `cancel_ack`). A cancel after the turn therefore ends as
+  {"state": "turn", "cancel_requested": true, "cancelled": true, "ended": ...};
+- what is left: a cancel processed after the waiter has read `turn` and exited (exit 1: the
+  stack, pam_u2f included, runs) cannot be called back; the same as a cancel during pam_u2f
+  (the card cancels the flow).
+  The `turn` lines said only to the card (`pin-failed`'s re-said tries, `fail`) write nothing to
+  the turn list;
 - only stdin EOF (the flow really ended) leaves a tombstone. An internal error, or SIGTERM, shows
   the card and exits leaving the entry as it is: the waiter sees the companion gone and runs
   pam_u2f. At start, toasts of companions and waiters that were killed are dismissed.
@@ -135,6 +143,8 @@ class Session:
         # stdin as it is now: the complete lines that arrived, and whether it has ended (Inbox.take).
         self.inbox: Callable[[], tuple[list[str], bool]] = inbox or (lambda: ([], False))
         self.backlog: deque[str] = deque()
+        self.eof_seen: bool = False
+        self.depth: int = 0                       # > 0 while a word from stdin is being handled
         self.bio: Callable[[], bool] = bio or keys.plugged_bio
         self.pin: bool = pin                      # the pam_u2f line has pinverification=1
         self.read_key: Callable[[], keys.Reading | None] = read_key or keys.single_device_reading
@@ -222,14 +232,27 @@ class Session:
         return self.restart_at is not None and self._age() - self.restart_at < self.claim_wait
 
     def settle(self) -> bool:
-        """Handle whatever stdin holds now: every unread line through `line`, then an EOF through
-        `end`. True while the request may still be promoted (starting or waiting). Called by the
-        main loop before each tick and right before every write of `turn` (live fix 3)."""
+        """Handle whatever stdin holds now: every unread line through `line`, in order, then an EOF
+        through `end`. Nested inside a word's own promotion (`pam` -> `go`), only a `cancel` and an
+        EOF are taken now; the other words stay queued for the outer settle, after the promotion.
+        True while the request may still be promoted (starting or waiting). Called by the main
+        loop before each tick and right before every write of `turn` (live fix 3)."""
         lines, eof = self.inbox()
         self.backlog.extend(lines)
-        while self.backlog and not self.finished:
-            self.line(self.backlog.popleft())
-        if eof:
+        self.eof_seen = self.eof_seen or eof
+        if self.depth:
+            cancel = next((w for w in self.backlog if w.strip() == "cancel"), None)
+            if cancel is not None:
+                self.backlog.remove(cancel)
+                self.line(cancel)
+        else:
+            while self.backlog and not self.finished:
+                self.depth += 1
+                try:
+                    self.line(self.backlog.popleft())
+                finally:
+                    self.depth -= 1
+        if self.eof_seen:
             self.end()
         return not self.finished and self.state in ("starting", "waiting")
 
@@ -240,7 +263,11 @@ class Session:
             return
         written = self.tl.update_polkit(self.seq, state="turn")
         if written is not None and written["state"] != "turn":
-            return                        # the turn list refused: the entry is cancelled or ended
+            # The turn list refused: a cancel (a click) or a mark landed first. Never a silent stall.
+            events.record("polkit-turn-refused", self.entry["label"], self.entry["requester"],
+                          f"turn refused ({reason}): the entry is cancelled, ended or a cancel is requested")
+            self.cancel("user")
+            return
         self.state = "turn"
         self._say("turn", reason=reason)
         self.notice.close(wait=False)
@@ -258,6 +285,11 @@ class Session:
             return
         self.state = "cancelled"
         self.cancel_at = self._age()
+        try:   # at once, before the card hears it: a waiter that reads `turn` now waits for the mark
+            self.tl.update_polkit(self.seq, cancel_requested=True)
+        except Exception as e:
+            events.record("polkit-cancel-request-failed", self.entry["label"], self.entry["requester"],
+                          f"{type(e).__name__}: {e}")
         label, requester = self.entry["label"], self.entry["requester"]
         self._say("cancelled", blocked_by=notices.blocker(v) if v is not None else taker, reason=reason)
         if reason == "limit" and v is not None:

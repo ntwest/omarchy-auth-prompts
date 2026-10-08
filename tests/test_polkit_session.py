@@ -960,9 +960,11 @@ class Writes(turns.TurnList):
 
     @override
     def update_polkit(self, seq: int, *, state: turns.PolkitState | None = None,
-                      cancelled: bool | None = None, ended: float | None = None) -> turns.PolkitEntry | None:
+                      cancelled: bool | None = None, ended: float | None = None,
+                      cancel_requested: bool | None = None) -> turns.PolkitEntry | None:
         self.states.append(state)
-        return super().update_polkit(seq, state=state, cancelled=cancelled, ended=ended)
+        return super().update_polkit(seq, state=state, cancelled=cancelled, ended=ended,
+                                     cancel_requested=cancel_requested)
 
     @override
     def claim_helpers(self, seq: int, candidates: Sequence[tuple[int, int, int]], *,
@@ -974,8 +976,8 @@ class Writes(turns.TurnList):
 def waiter_view(h: Harness) -> str:
     """What the root waiter (pam_waiter.judge) makes of the entry, for our helper MINE."""
     e = h.entry()
-    seen = pam_waiter.Seen(pid=e["pid"], pid_start=e["pid_start"], state=e["state"], cancelled=e["cancelled"],
-                           deadline=e["deadline"], helpers=tuple((a, b, c) for a, b, c in e["helpers"]))
+    seen = pam_waiter.parse_entry(json.dumps(e).encode())
+    assert seen is not None
     return pam_waiter.judge([seen], (MINE[0], MINE[1]), "/proc")[0]
 
 
@@ -1145,3 +1147,205 @@ def test_inbox_keeps_partial_lines_and_reports_eof() -> None:
     assert inbox.take() == ([], True)
     assert inbox.take() == ([], True)
     os.close(r)
+
+
+# ---- live fix 3, round 1 -------------------------------------------------------------------
+
+def test_a_cancel_just_after_the_turn_holds_the_waiter_until_the_mark(tmp_path: Path) -> None:
+    """Review I1: the swapped order (the key frees, `turn` is written, then the lock screen's cancel
+    arrives): `cancel_requested` is written at once, so the waiter waits, then skips on the mark."""
+    h = Harness(tmp_path)
+    hidden_behind_brave(h)
+    h.tick(0.1, helpers=[MINE])
+    assert waiter_view(h) == "turn"
+    h.session.line("cancel")
+    e = h.entry()
+    assert (e["state"], e.get("cancel_requested"), e["cancelled"]) == ("turn", True, False)
+    assert waiter_view(h) == "wait"
+    h.tick(1.1, helpers=[MINE])                                  # cancel_ack: the card never ended it
+    assert waiter_view(h) == "skip"
+
+
+def test_a_cancel_just_after_the_turn_then_eof_skips(tmp_path: Path) -> None:
+    h = Harness(tmp_path)
+    hidden_behind_brave(h)
+    h.tick(0.1, helpers=[MINE])
+    h.session.line("cancel")
+    assert waiter_view(h) == "wait"
+    h.session.end()
+    e = h.entry()
+    assert (e["state"], e.get("cancel_requested"), e["cancelled"]) == ("turn", True, True)
+    assert waiter_view(h) == "skip"
+
+
+@pytest.mark.parametrize("how", ["limit", "taken", "click"])
+def test_every_cancel_writes_cancel_requested_at_once(tmp_path: Path, how: str) -> None:
+    h = Harness(tmp_path)
+    if how == "taken":
+        h.tick(helpers=[MINE])
+        h.tick(0.3, helpers=[MINE], busy=[BRAVE], locked=[(7000, 5000)])
+    elif how == "limit":
+        hidden_behind_brave(h)
+        h.tick(61.0, helpers=[MINE], busy=[BRAVE])
+    else:
+        hidden_behind_brave(h)
+        assert h.tl.request_cancel(h.session.seq, h.entry()["pid_start"])
+        h.tick(0.1, helpers=[MINE], busy=[BRAVE])
+    assert h.out[-1]["state"] == "cancelled"
+    e = h.entry()
+    assert (e.get("cancel_requested"), e["cancelled"]) == (True, False)    # not a tombstone yet
+    assert not turns.is_tombstone(e)
+
+
+def test_a_click_during_the_pin_read_wins_over_the_turn(tmp_path: Path) -> None:
+    """Review I2: the notification's cancel lands while fido2-token reads the tries."""
+    h, key = pin_harness(tmp_path)
+    hidden_behind_brave(h)
+    writes = Writes(h)
+    read = key.read
+
+    def read_and_click() -> keys.Reading | None:
+        assert h.tl.request_cancel(h.session.seq, h.entry()["pid_start"])
+        return read()
+    h.session.read_key = read_and_click
+    h.tick(0.1, helpers=[MINE])
+    assert h.entry()["state"] == "waiting"
+    assert h.entry()["helpers"] == [[7000, 5000, 41]]
+    assert all(m["state"] != "turn" for m in h.out)
+    assert h.out[-1]["state"] == "cancelled"
+    assert "turn" in writes.states                               # asked, and refused by the turn list
+    assert waiter_view(h) == "wait"
+    log = [json.loads(x) for x in (tmp_path / "state/events.log").read_text().splitlines()]
+    assert log[-1]["kind"] == "polkit-turn-refused"
+
+
+def test_a_refused_promotion_is_recorded_and_ends_the_request(tmp_path: Path) -> None:
+    """Review M1: a foreign mark on the entry: no silent stall behind a refused `go`."""
+    h = Harness(tmp_path)
+    hidden_behind_brave(h)
+
+    def foreign_mark() -> tuple[list[str], bool]:   # lands between the last stdin check and the write
+        h.tl.update_polkit(h.session.seq, cancelled=True)
+        return [], False
+    h.session.inbox = foreign_mark
+    h.tick(0.1, helpers=[MINE])
+    assert h.entry()["state"] == "waiting"
+    assert h.out[-1]["state"] == "cancelled"
+    log = [json.loads(x) for x in (tmp_path / "state/events.log").read_text().splitlines()]
+    assert log[-1]["kind"] == "polkit-turn-refused"
+
+
+class Heard:
+    def __init__(self, h: Harness) -> None:
+        self.words: list[tuple[str, str]] = []
+        line = h.session.line
+
+        def hear(text: str) -> None:
+            self.words.append((text, h.session.state))
+            line(text)
+        h.session.line = hear
+
+
+def test_a_nested_settle_takes_only_a_cancel_and_leaves_other_words_for_after_the_turn(tmp_path: Path) -> None:
+    """Review M3: `pam, restart` in one batch: the restart is heard in the turn, not before it."""
+    h = Harness(tmp_path)
+    hidden_behind_brave(h)
+    heard = Heard(h)
+    h.session.inbox = buffered((["pam", "restart", "shown"], False))
+    h.session.settle()
+    assert heard.words == [("pam", "waiting"), ("restart", "turn"), ("shown", "turn")]
+    assert h.states()[-1] == ("turn", "pam")
+
+
+def test_a_nested_settle_lets_a_later_cancel_win_and_keeps_the_rest(tmp_path: Path) -> None:
+    h = Harness(tmp_path)
+    hidden_behind_brave(h)
+    writes = Writes(h)
+    heard = Heard(h)
+    h.session.inbox = buffered((["pam", "restart", "cancel", "shown"], False))
+    h.session.settle()
+    assert "turn" not in writes.states
+    assert heard.words[0] == ("pam", "waiting")
+    assert ("cancel", "waiting") in heard.words
+    assert {w for w, _ in heard.words} == {"pam", "restart", "cancel", "shown"}
+    assert h.out[-1]["state"] == "cancelled"
+
+
+def test_a_nested_settle_with_eof_ends_without_the_turn(tmp_path: Path) -> None:
+    h = Harness(tmp_path)
+    hidden_behind_brave(h)
+    writes = Writes(h)
+    h.session.inbox = buffered((["pam", "restart"], True))
+    h.session.settle()
+    assert "turn" not in writes.states
+    assert h.session.finished
+    assert h.out[-1]["state"] == "done"
+
+
+RACE_LAUNCHER = """
+import os, select, sys, time
+from pathlib import Path
+sys.path[:0] = [{lib!r}, {dialog!r}]
+import keyuse, pam_waiter, procs, system_checks
+import polkit_session as ps
+
+busy, scanning, agent = Path(sys.argv[1]), Path(sys.argv[2]), int(sys.argv[3])
+brave = keyuse.External(pid=4120, start=1, comm="brave", use="open", name="Brave",
+                        long_name="Brave (brave, pid 4120)", browser=True)
+system_checks.may_hide = lambda *a, **k: (True, "")
+
+
+def world(tl, uid, debounce):
+    helpers = (keyuse.HelperProc(pid=7000, start=5000, unit=pam_waiter.HelperUnit(nr=41, peer=agent, uid=uid),
+                                 waiter=True),)
+    if not busy.exists() and not scanning.exists():
+        # The scan that sees the key free takes time: the card's word arrives during it.
+        scanning.touch()
+        select.select([0], [], [], 5)
+    ext = (brave,) if busy.exists() else ()
+    return ps.World(helpers=helpers, look=keyuse.Look(table=procs.Table(), users=(), externals=ext,
+                                                     steady=ext, unlisted=()))
+
+
+ps.read_world = world
+sys.exit(ps.main())
+"""
+
+
+@pytest.mark.parametrize("word", [b"cancel\n", b""])
+def test_program_a_word_arriving_during_the_scan_wins_over_the_free_key(tmp_path: Path, word: bytes) -> None:
+    """Review M4: the run loop itself: the key frees, the scan that sees it is still running when the
+    lock screen's `cancel` (or the flow's end) arrives: no `turn` is ever written or said."""
+    launcher = tmp_path / "race.py"
+    root = Path(ps.__file__).resolve().parent.parent
+    launcher.write_text(RACE_LAUNCHER.format(lib=str(root / "lib"), dialog=str(root / "polkit-dialog")))
+    busy, scanning = tmp_path / "busy", tmp_path / "scanning"
+    busy.touch()
+    child = subprocess.Popen(["/usr/bin/python3", "-I", str(launcher), str(busy), str(scanning), str(os.getpid())],
+                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    assert child.stdin is not None
+    child.stdin.write(json.dumps({"cookie": "c1", "label": LABEL}).encode() + b"\n")
+    child.stdin.flush()
+    assert read_line(child)["state"] == "waiting"
+    busy.unlink()                                                # Brave lets go
+    for _ in range(100):
+        if scanning.exists():
+            break
+        subprocess.run(["/usr/bin/sleep", "0.05"], check=True)
+    assert scanning.exists()
+    if word:
+        child.stdin.write(word)
+        child.stdin.flush()
+    else:
+        child.stdin.close()
+    said = [read_line(child)["state"]]
+    if word:
+        child.stdin.close()
+    while said[-1] != "done":
+        said.append(read_line(child)["state"])
+    assert child.wait(timeout=10) == 0
+    assert "turn" not in said
+    assert said == (["cancelled", "done"] if word else ["done"])
+    [e] = turns.TurnList().entries()
+    assert e["kind"] == "polkit"
+    assert e["state"] != "turn"

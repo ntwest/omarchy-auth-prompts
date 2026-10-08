@@ -449,6 +449,25 @@ def test_turn_is_never_written_over_a_cancelled_or_ended_entry(tmp_path: Path) -
     assert (after["state"], after["cancelled"]) == ("turn", True)           # unchanged semantics
 
 
+def test_turn_is_never_written_over_a_cancel_requested(tmp_path: Path) -> None:
+    """Live fix 3, round 1 (I2): a notification click, or the companion's own cancel, wins over a
+    promotion still in flight; the claim still lists the helper, the state stays."""
+    tl = turns.TurnList(tmp_path / "q")
+    a = polkit(tl)
+    assert tl.request_cancel(a["seq"], a["pid_start"])
+    claimed = tl.claim_helpers(a["seq"], [(70, 500, 41)], state="turn")
+    assert claimed is not None
+    assert (claimed["state"], claimed["helpers"]) == ("waiting", [[70, 500, 41]])
+    kept = tl.update_polkit(a["seq"], state="turn")
+    assert kept is not None
+    assert kept["state"] == "waiting"
+    b = polkit(tl)
+    tl.update_polkit(b["seq"], state="turn")
+    marked = tl.update_polkit(b["seq"], cancel_requested=True)       # a cancel after the turn
+    assert marked is not None
+    assert (marked["state"], marked.get("cancel_requested"), turns.is_tombstone(marked)) == ("turn", True, False)
+
+
 def test_a_helper_older_than_the_last_tombstones_helpers_is_not_adopted(tmp_path: Path) -> None:
     """System review m7: request A (cancelled while pam_u2f ran) leaves its helper alive; request
     B's companion must not claim an even older lingering helper as its own."""

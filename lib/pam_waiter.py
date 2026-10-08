@@ -14,7 +14,9 @@ number of lines of the known shape below it (SHAPES), so:
           decide() has seen the same answer twice: this helper's entry is cancelled or a tombstone,
           or this helper is not the newest one of its entry (an orphan), and exactly one entry
           lists it.
-  exit 1  the stack runs as it would without us: the entry says "turn", or any fallback, and every
+  exit 1  the stack runs as it would without us: the entry says "turn" (and no `cancel_requested`:
+          a turn the companion is cancelling is waited on until the cancel is marked, then
+          skipped), or any fallback, and every
           exception or return path. Missing, crashing or killed (SIGALRM keeps its default action,
           no handler) ends as PAM_SYSTEM_ERR, which `default=ignore` also treats as "go on".
 
@@ -111,6 +113,7 @@ class Seen:
     cancelled: bool
     deadline: float
     helpers: tuple[tuple[int, int, int], ...]
+    cancel_requested: bool = False   # the companion is cancelling: `turn` is not the turn yet
 
 
 def parse_helper_unit(cgroup_text: str, prefix: str = "polkit-agent-helper") -> HelperUnit | None:
@@ -301,7 +304,7 @@ def _uid(proc: str, pid: int) -> int | None:
     return None
 
 
-def _entry(data: bytes) -> Seen | None:
+def parse_entry(data: bytes) -> Seen | None:
     try:
         d: object = json.loads(data)
     except ValueError:
@@ -317,6 +320,9 @@ def _entry(data: bytes) -> Seen | None:
         return None
     if type(deadline) not in (int, float) or not isinstance(helpers, list):
         return None
+    requested = e.get("cancel_requested", False)
+    if type(requested) is not bool:
+        return None
     found: list[tuple[int, int, int]] = []
     for h in cast("list[object]", helpers):
         if not isinstance(h, list):
@@ -326,7 +332,7 @@ def _entry(data: bytes) -> Seen | None:
             return None
         found.append((cast("int", items[0]), cast("int", items[1]), cast("int", items[2])))
     return Seen(pid=pid, pid_start=start, state=state, cancelled=cancelled,
-                deadline=float(cast("float", deadline)), helpers=tuple(found))
+                deadline=float(cast("float", deadline)), helpers=tuple(found), cancel_requested=requested)
 
 
 def open_turns(cfg: Config, uid: int) -> int | None:
@@ -386,7 +392,7 @@ def read_entries(turns_fd: int, uid: int) -> list[Seen]:
             os.close(fd)
         if len(data) > MAX_BYTES:
             raise Refused(name)
-        entry = _entry(data)
+        entry = parse_entry(data)
         if entry is not None:
             found.append(entry)
     return found
@@ -413,9 +419,9 @@ def judge(entries: Sequence[Seen], me: tuple[int, int], proc: str) -> tuple[Verd
         return "skip", e                  # an orphan: a wrong password or identity switch left it
     if _start(proc, e.pid) != e.pid_start:
         return "release", e               # the companion died without a tombstone
-    if e.state == "turn":
+    if e.state == "turn" and not e.cancel_requested:
         return "turn", e
-    return "wait", e
+    return "wait", e                      # waiting, or a turn being cancelled: the mark decides
 
 
 def alarm_seconds(cfg: Config, deadline: float, now: float) -> int:

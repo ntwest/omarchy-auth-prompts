@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 import pam_waiter as w
+import procs
 import pytest
 from conftest import (
     FIDO2_AFTER_FINGERPRINT,
@@ -232,6 +233,53 @@ def test_waits_while_waiting_then_obeys_turn(fake: FakeSystem, tmp_path: Path) -
     data["state"] = "turn"
     path.write_text(json.dumps(data))
     assert child.wait(timeout=5) == 1
+
+
+def test_turn_with_a_cancel_requested_waits_then_skips_on_the_mark(fake: FakeSystem, tmp_path: Path) -> None:
+    """Live fix 3, round 1: the companion writes `cancel_requested` at once on any cancel, also
+    after it wrote `turn`; the waiter holds pam_u2f back until the cancel is marked, then skips."""
+    cfg = setup(fake, tmp_path)
+    path = entry(cfg, state="turn", cancel_requested=True)
+    child = subprocess.Popen(waiter_child_argv(cfg))
+    time.sleep(0.5)
+    assert child.poll() is None                                 # not the turn: pam_u2f held back
+    data = json.loads(path.read_text())
+    data["cancelled"] = True
+    path.write_text(json.dumps(data))
+    assert child.wait(timeout=5) == 0                           # skip the modules that ask the user
+
+
+def test_judge_turn_with_cancel_requested_is_wait_and_the_mark_is_skip() -> None:
+    me = procs.stat(os.getpid())
+    assert me is not None
+
+    turn = w.Seen(pid=me.pid, pid_start=me.start, state="turn", cancelled=False, deadline=0.0,
+                  helpers=((HELPER, HELPER_START, 41),))
+
+    mine = (HELPER, HELPER_START)
+    assert w.judge([turn], mine, "/proc")[0] == "turn"
+    assert w.judge([replace(turn, cancel_requested=True)], mine, "/proc")[0] == "wait"
+    assert w.judge([replace(turn, cancel_requested=True, cancelled=True)], mine, "/proc")[0] == "skip"
+    assert w.judge([replace(turn, state="waiting", cancel_requested=True)], mine, "/proc")[0] == "wait"
+
+
+@pytest.mark.parametrize(("value", "valid", "requested"), [
+    (None, True, False), (True, True, True), (False, True, False), (1, False, False), ("true", False, False)])
+def test_cancel_requested_must_be_a_bool_and_absent_is_false(value: object, valid: bool, requested: bool) -> None:
+    data: dict[str, object] = {"v": 2, "kind": "polkit", "pid": 1, "pid_start": 2, "state": "turn",
+                               "cancelled": False, "deadline": 0, "helpers": []}
+    if value is not None:
+        data["cancel_requested"] = value
+    seen = w.parse_entry(json.dumps(data).encode())
+    assert (seen is not None) == valid
+    if seen is not None:
+        assert seen.cancel_requested is requested
+
+
+def test_a_malformed_cancel_requested_falls_back(fake: FakeSystem, tmp_path: Path) -> None:
+    cfg = setup(fake, tmp_path)
+    entry(cfg, state="turn", cancel_requested=1)               # not a bool: not an entry at all
+    assert run_waiter(cfg) == 1
 
 
 def test_not_listed_falls_back_after_the_claim_wait(fake: FakeSystem, tmp_path: Path) -> None:
