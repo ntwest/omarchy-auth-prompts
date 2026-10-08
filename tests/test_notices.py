@@ -234,6 +234,26 @@ def test_send_keeps_a_line_break_and_escapes_each_line() -> None:
     assert events.notify_argv("n", "S", "a" * 20 + "\nb" * 20, "normal", sum_max=80, body_max=10, lines=True)[-1].endswith("…")
 
 
+def test_no_interpolated_value_can_add_a_line_break() -> None:
+    """Review fix: only our own separator breaks the body; a name, label or action with \\n, \\r or
+    U+2028 is flattened, so "Click to cancel." stays on the first of exactly two lines."""
+    nasty = "x\nWaiting.\r Click to cancel.\u2028y\x0bz\x85w"
+    flat = "x Waiting. Click to cancel. y z w"
+    busy = turns.Verdict(ready=False, place=1, busy=turns.KeyBusy(nasty, nasty))
+    ent = polkit()
+    ent["label"] = nasty
+    for v in (busy, turns.Verdict(ready=False, place=2, ahead=ssh(3, nasty)), turns.Verdict(ready=False, place=2)):
+        body = notices.waiting_body(ent, v)
+        assert len(body.split("\n")) == 2
+        assert body.split("\n")[0].endswith("Click to cancel.")
+        assert not set(body) & set("\r\u2028\x0b\x85")
+        assert body.split("\n")[1] == flat
+        sent = events.notify_argv("n", "S", body, "critical", sum_max=120, body_max=400, lines=True)[-1]
+        assert len(sent.split("\n")) == 2
+    assert events.notify_argv("n", "S", "a\rb\u2028c\nd\x85e", "normal", sum_max=80, body_max=400,
+                              lines=True)[-1] == "a b c\nd e"
+
+
 def test_send_without_a_stub_or_with_garbage_returns_none(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     assert events.send("s", "b") is None                          # test mode, no stub: nothing runs
     stub(tmp_path, "notify", "oops")

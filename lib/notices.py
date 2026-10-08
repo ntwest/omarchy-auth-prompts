@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING
 import events
 import procs
 import settings
+from textutil import clean
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
@@ -87,14 +88,15 @@ def waiting_summary(entry: AnyEntry, place: int) -> str:
 
 
 def waiting_body(entry: AnyEntry, v: Verdict) -> str:
-    """Short first line (Omarchy's toast shows only the start of a body), the action after it."""
+    """Short first line (Omarchy's toast shows only the start of a body), the action after it.
+    Only the newline below may break a line: every interpolated value is flattened first."""
     if v.busy is not None:
-        head = f"Security key in use by {v.busy.name}. Click to cancel."
+        head = f"Security key in use by {clean(v.busy.name, 160)}. Click to cancel."
     elif v.ahead is not None:
-        head = f"Waiting for {describe(v.ahead)} to finish. Click to cancel."
+        head = f"Waiting for {clean(describe(v.ahead), 240)} to finish. Click to cancel."
     else:
         head = "Waiting for its turn. Click to cancel."
-    return f"{head}\n{action(entry)}"
+    return f"{head}\n{clean(action(entry), 240)}"
 
 
 def limit_summary(entry: AnyEntry, v: Verdict, waited: float) -> str:

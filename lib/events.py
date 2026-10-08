@@ -38,7 +38,8 @@ def notify_argv(notify: str, summary: str, body: str, urgency: str, *flags: str,
     """The notifier's command line. Omarchy draws the SUMMARY as plain text and the BODY as rich
     text (NotificationCard.qml), so the summary is only cleaned and the body is also escaped.
     `lines` keeps the body's line breaks (Omarchy's styledBody turns each newline into <br/>):
-    each line is cleaned on its own, empty ones dropped, and the whole is cut at `body_max`."""
+    only a newline splits; each line is cleaned on its own (a carriage return, U+2028 and the like
+    become spaces; callers still clean untrusted fields), empty ones dropped, and the whole is cut at `body_max`."""
     if lines:
         text = "\n".join(part for part in (clean(p, body_max) for p in body.split("\n")) if part)
         text = text if len(text) <= body_max else text[: body_max - 1] + "…"
