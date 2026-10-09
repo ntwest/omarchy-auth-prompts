@@ -30,7 +30,21 @@ The two YubiKeys must keep different AAGUIDs for `yk-has-cred` to tell them apar
 `fido2-token -I` on 2026-10-09), and `ff4dac45…` is `0406` (5C Nano, serial REDACTED-NANO-C, read the same
 way). Step 1 done 2026-10-09: `ssh/authorized_keys` here holds both keys. Names and serials: `machines/office-tower-omarchy.md`.
 
-## Rollout
+## Progress
+
+- **Step 1 done 2026-10-09:** both credentials made on omarchy-main; `ssh/authorized_keys` here.
+- **Step 2, keys added 2026-10-09:** the basement's `/home/ntw/.ssh/authorized_keys` and root's
+  list (`from="100.64.0.10"`, plus `no-agent-forwarding,no-port-forwarding,no-X11-forwarding` like
+  its existing root lines) have both `ssh:ntw` keys appended over `basement-root` (backups
+  `authorized_keys.bak-<time>` beside each). Not yet: omarchy-main's basement `Match host` lines
+  still use the old `id_ed25519_sk_yk1`/`_yk2`; no login with the new keys tried yet; the basement
+  repo's `ssh/README.md` key table not updated.
+- **Laptop (step 4), mostly done 2026-10-09:** `omarchy-legion-laptop` accepts both keys (ntw, and
+  root from omarchy-main); omarchy-main has `Host omarchy-legion-laptop`/`laptop`/`laptop-root`;
+  the laptop's `~/.ssh/config` has `main` and `basement` with `0406`'s handle (`0407`'s not fetched
+  yet). Tested: omarchy-main → laptop (both keys), laptop → itself (`yk-ssh localhost`). Not yet:
+  laptop → omarchy-main (needs step 3), laptop → basement.
+
 
 Key operations (`ssh-keygen`, `ykman`, a YubiKey login) never run while a `pkexec` may be waiting
 ([security-keys rules](../skills/security-keys/)); each one is announced and run on its own, with
