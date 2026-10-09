@@ -1,0 +1,11 @@
+#!/usr/bin/python3 -I
+"""auth-prompts-apply: the root helper behind [polkit] auth-order and turning the security-key PIN on; the logic is in lib/auth_apply.py."""
+
+import sys
+from pathlib import Path
+
+sys.path[:0] = [str(Path(__file__).resolve().parent.parent / d) for d in ("lib", "polkit-dialog")]
+
+from auth_apply import main  # noqa: E402
+
+sys.exit(main(sys.argv[1:]))

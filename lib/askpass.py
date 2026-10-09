@@ -1,6 +1,7 @@
 """SSH_ASKPASS for the ntw.ssh-askpass dialog. Display only: the turn is taken by the ssh gate.
 
-The label, root warning and PIN tries come from the turn entry of this process's parent ssh
+The label, root warning, PIN tries and the key's fingerprint facts (bio, fingerprint tries) come
+from the turn entry of this process's parent ssh
 (pid and start time must match), never from the environment, which ProxyJump's inner ssh inherits;
 with no such entry the card says "unverified host". The PIN field is used only for ssh's own
 local prompt; anything a server sends is shown as text marked "Server asks:". Every prompt is
@@ -49,6 +50,8 @@ class Context(TypedDict):
     verified: bool
     pinRetries: int
     keyCount: int
+    bio: bool          # the gate's reading: a key with fingers enrolled (one key plugged in)
+    uvRetries: int     # its fingerprint tries, -1 when unknown
 
 
 def classify(prompt: str, askpass_prompt: str) -> Mode:
@@ -69,9 +72,12 @@ def context() -> Context:
     if parent is not None and parent.comm == "ssh":
         entry = TurnList().find_pid(parent.pid, parent.start)
     if entry is None:
-        return {"label": "unverified host", "verified": False, "pinRetries": -1, "keyCount": count}
+        return {"label": "unverified host", "verified": False, "pinRetries": -1, "keyCount": count,
+                "bio": False, "uvRetries": -1}
+    one = count == 1
     return {"label": entry["label"], "verified": True,
-            "pinRetries": entry.get("pin_retries", -1) if count == 1 else -1, "keyCount": count}
+            "pinRetries": entry.get("pin_retries", -1) if one else -1, "keyCount": count,
+            "bio": one and entry.get("bio") is True, "uvRetries": entry.get("uv_retries", -1) if one else -1}
 
 
 def git_site(prompt: str, mode: Mode) -> str | None:
@@ -137,6 +143,7 @@ def payload(mode: Mode, prompt: str, ctx: Context, reply: str = "", clear: bool 
                        "verified": ctx["verified"], "serverPrompt": mode == "server", "clear": clear,
                        "next": next_step(prompt) if mode in ("pin", "text") else "none",
                        "pinRetries": ctx["pinRetries"], "keyCount": ctx["keyCount"],
+                       "bio": ctx["bio"], "uvRetries": ctx["uvRetries"],
                        "labelStyle": os.environ.get("SSH_ASKPASS_LABEL_STYLE", ""), "reply": reply})
 
 

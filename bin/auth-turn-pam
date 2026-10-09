@@ -1,0 +1,11 @@
+#!/usr/bin/python3 -I
+"""auth-turn-pam: the root PAM waiter's entry point; the logic is in lib/pam_waiter.py."""
+
+import sys
+from pathlib import Path
+
+sys.path[:0] = [str(Path(__file__).resolve().parent.parent / d) for d in ("lib", "polkit-dialog")]
+
+from pam_waiter import main  # noqa: E402
+
+main()

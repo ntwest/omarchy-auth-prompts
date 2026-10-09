@@ -35,3 +35,24 @@ def short_circuit(argv: list[str]) -> bool:
                 break
         i += 1
     return False
+
+
+def destination(argv: list[str]) -> str | None:
+    """The destination word of an ssh command line (the first word that is not an option or an
+    option's value), or None."""
+    args = argv[1:]
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if arg == "--":
+            return args[i + 1] if i + 1 < len(args) else None
+        if not arg.startswith("-") or arg == "-":
+            return arg
+        letters = arg[1:]
+        for j, ch in enumerate(letters):
+            if ch in VALUE_OPTS:
+                if j == len(letters) - 1:
+                    i += 1  # the value is the next word
+                break
+        i += 1
+    return None

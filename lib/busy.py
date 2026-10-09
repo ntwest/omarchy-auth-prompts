@@ -16,7 +16,7 @@ POLKIT_COMMS = frozenset({"polkit-agent-he", "polkit-agent-helper-1"})  # comm i
 SK_HELPER_COMM = "ssh-sk-helper"
 
 
-def _counts(pid: int) -> bool:
+def counts(pid: int) -> bool:
     if not settings.test_mode():
         return True
     return procs.environ_value(pid, settings.RUNTIME_VAR) == str(settings.runtime_dir())
@@ -25,7 +25,7 @@ def _counts(pid: int) -> bool:
 def polkit_helpers(table: procs.Table, uid: int) -> list[procs.Proc]:
     found: list[procs.Proc] = []
     for p in table.procs.values():
-        if p.comm not in POLKIT_COMMS or p.state == "Z" or not _counts(p.pid):
+        if p.comm not in POLKIT_COMMS or p.state == "Z" or not counts(p.pid):
             continue
         cg = procs.cgroup(p.pid)
         if "polkit-agent-helper@" in cg and cg.endswith(".service"):
@@ -39,14 +39,5 @@ def polkit_helpers(table: procs.Table, uid: int) -> list[procs.Proc]:
 def sk_helpers(table: procs.Table, uid: int, exclude: set[int]) -> list[procs.Proc]:
     return [p for p in table.procs.values()
             if p.comm == SK_HELPER_COMM and p.state != "Z" and p.pid not in exclude
-            and procs.uid(p.pid) == uid and _counts(p.pid)]
+            and procs.uid(p.pid) == uid and counts(p.pid)]
 
-
-def for_ssh(uid: int, ssh_pid: int) -> bool:
-    """Something else is on the key: a polkit helper, or an ssh-sk-helper outside this ssh."""
-    table = procs.scan()
-    return bool(polkit_helpers(table, uid)) or bool(sk_helpers(table, uid, table.descendants(ssh_pid)))
-
-
-def for_pkexec(uid: int) -> bool:
-    return bool(sk_helpers(procs.scan(), uid, set()))

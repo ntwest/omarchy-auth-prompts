@@ -5,14 +5,17 @@ from __future__ import annotations
 import json
 import os
 import socket
-from typing import TYPE_CHECKING
+import time
+from typing import TYPE_CHECKING, Any
 
 import gate
 import keys
 import pytest
+import settings
 import turns
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
     from pathlib import Path
 
     from conftest import FakeSystem
@@ -197,8 +200,8 @@ def test_control_master_created_while_queued_takes_no_turn(fake: FakeSystem, cal
     server = socket.socket(socket.AF_UNIX)
     real_wait = gate.wait_turn
 
-    def wait_then_master_appears(*args: object, **kwargs: object) -> str:
-        outcome = real_wait(*args, **kwargs)  # type: ignore[arg-type]
+    def wait_then_master_appears(*args: Any, **kwargs: Any) -> str:
+        outcome = real_wait(*args, **kwargs)
         server.bind(str(sock_path))           # another login's master came up while this one was queued
         server.listen(1)
         return outcome
@@ -213,17 +216,164 @@ def test_control_master_created_while_queued_takes_no_turn(fake: FakeSystem, cal
     assert not any(line.startswith("watchdog") for line in calls.log)
 
 
-def test_timeout_stops_the_login(fake: FakeSystem, calls: Calls, monkeypatch: pytest.MonkeyPatch,
-                                 tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+FIDO = bytes([0x06, 0xD0, 0xF1, 0x09, 0x01])
+
+
+def key_user(fake: FakeSystem, tmp_path: Path, pid: int, comm: str, *, lock: bool = False, ppid: int = 1) -> None:
+    """A process of this test (it counts in test mode) with the fake key open, holding its flock or not."""
+    node = fake.dev / "hidraw2"
+    if not node.exists():
+        fake.hidraw("hidraw2", FIDO)
+    fake.process(pid, comm, ppid=ppid, fds={"5": node}, env={"OMARCHY_AUTH_PROMPTS_RUNTIME": str(tmp_path / "rt")})
+    if lock:
+        locks = fake.proc / "locks"
+        locks.write_text(locks.read_text() + f"9: FLOCK ADVISORY WRITE {pid} {fake.lock_key(node)} 0 EOF\n")
+
+
+@pytest.fixture
+def fast(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("OMARCHY_AUTH_TURN_WAITER_POLL", "0.05")
+
+
+@pytest.mark.usefixtures("fast")
+def test_timeout_stops_the_login_and_names_the_program(fake: FakeSystem, calls: Calls, tmp_path: Path,
+                                                         capsys: pytest.CaptureFixture[str]) -> None:
     chain(fake, ["ssh", "old-tower"])
-    fake.process(990, "ssh-sk-helper", env={"OMARCHY_AUTH_PROMPTS_RUNTIME": str(tmp_path / "rt")})
+    key_user(fake, tmp_path, 4120, "brave")
     tl = turns.TurnList()
     assert run_gate(tl, timeout=0.3) == 1
     assert calls.stopped == [902]
     assert tl.snapshot() == []
-    assert "waits for a polkit prompt or another security-key login" in capsys.readouterr().err
+    err = capsys.readouterr().err
+    assert "auth-turn: ssh root@office-tower-omarchy waits: security key in use by Brave" in err
+    assert err.count("waits:") == 1                               # said once, not on every poll
     logged = json.loads((tmp_path / "state/events.log").read_text().splitlines()[-1])
-    assert (logged["kind"], logged["action"]) == ("ssh-turn-timeout", "SSH root@office-tower-omarchy")
+    assert (logged["kind"], logged["action"]) == ("ssh-turn-timeout", "SSH login to root@office-tower-omarchy")
+
+
+@pytest.mark.usefixtures("fast")
+def test_a_notification_click_cancels_a_waiting_login(fake: FakeSystem, calls: Calls, tmp_path: Path,
+                                                      monkeypatch: pytest.MonkeyPatch,
+                                                      capsys: pytest.CaptureFixture[str]) -> None:
+    chain(fake, ["ssh", "old-tower"])
+    key_user(fake, tmp_path, 4120, "brave")
+    tl = turns.TurnList()
+    real_ready = gate.ready
+
+    def ready_then_click(me: turns.AnyEntry, live: list[turns.AnyEntry], busy: Sequence[turns.KeyBusy] = (),
+                         helpers: Sequence[turns.KeyBusy] = ()) -> turns.Verdict:
+        tl.request_cancel(me["seq"], me["pid_start"])             # auth-turn cancel, from the toast
+        return real_ready(me, live, busy, helpers)
+
+    monkeypatch.setattr(gate, "ready", ready_then_click)
+    assert run_gate(tl, timeout=5) == 1
+    assert calls.stopped == [902]
+    assert tl.snapshot() == []
+    assert "auth-turn: cancelled" in capsys.readouterr().err
+    assert not any(line.startswith("watchdog") for line in calls.log)     # no key reading, no watchdog
+
+
+@pytest.mark.usefixtures("fast")
+def test_waiting_notification_is_critical_with_a_token_and_a_click(fake: FakeSystem, calls: Calls, tmp_path: Path,
+                                                                    monkeypatch: pytest.MonkeyPatch) -> None:
+    chain(fake, ["ssh", "old-tower"])
+    key_user(fake, tmp_path, 4120, "brave")
+    # One file per notifier call: the limit notice at the timeout (events.event) runs detached and
+    # may land before or after this test reads, so it must never mix into the waiting toast's call.
+    calls_dir, shell = tmp_path / "notify-calls", tmp_path / "shell.log"
+    calls_dir.mkdir()
+    (tmp_path / "notify").write_text(f'#!/bin/sh\nprintf "%s\\n" "$@" > {calls_dir}/$$\necho 31\n')
+    (tmp_path / "shell").write_text(f'#!/bin/sh\necho "$@" >> {shell}\n')
+    for stub in ("notify", "shell"):
+        (tmp_path / stub).chmod(0o755)
+    monkeypatch.setenv("OMARCHY_AUTH_PROMPTS_NOTIFY", str(tmp_path / "notify"))
+    monkeypatch.setenv("OMARCHY_AUTH_PROMPTS_SHELL", str(tmp_path / "shell"))
+    monkeypatch.setenv("OMARCHY_AUTH_TURN_NOTICE_GRACE", "0.1")
+    run_gate(turns.TurnList(), timeout=0.5)
+    # the waiting toast is the one posted with -p and a click (sent synchronously, before the gate returns)
+    [args] = [lines for f in calls_dir.iterdir() if "--exec" in (lines := f.read_text().splitlines())]
+    assert args[:5] == ["--app-name", "omarchy-action", "-p", "-u", "critical"]
+    summary = args[5]
+    assert summary.startswith("SSH login waiting · next in line · auth-")
+    token = summary.rsplit(" · ", 1)[1]
+    # the stub logs one line per line, so the body's line break shows as two entries
+    assert args[6:8] == ["Security key in use by Brave. Click to cancel.", "SSH login to root@office-tower-omarchy"]
+    assert args[8:10] == ["--exec", str(gate.ENTRY)]
+    assert args[10:] == ["cancel", "--seq", args[12], "--start", "777"]
+    assert f"notifications dismiss {token}" in shell.read_text()       # taken down at the limit
+
+
+def test_records_the_fingerprint_facts_of_the_reading(fake: FakeSystem, calls: Calls,
+                                                     monkeypatch: pytest.MonkeyPatch) -> None:
+    """Spec v2.2: bio and uv_retries go into the turn entry (the SSH card's wording and tries line)
+    and the plug record (the polkit companion's `bio`)."""
+    chain(fake, ["ssh", "old-tower"])
+
+    def reading() -> keys.Reading:
+        return keys.Reading("/dev/hidraw2", 8, "/sys/usb1/1-4", "boot:1:7", bio=True, uv_retries=2)
+
+    monkeypatch.setattr(keys, "single_device_reading", reading)
+    tl = turns.TurnList()
+    run_gate(tl)
+    [entry] = tl.snapshot()
+    assert (entry.get("bio"), entry.get("uv_retries"), entry.get("pin_retries")) == (True, 2, 8)
+    stored = json.loads((settings.state_dir() / "pin-retries.json").read_text())["devices"]["/sys/usb1/1-4"]
+    assert (stored["bio"], stored["uv_retries"]) == (True, 2)
+
+
+def test_a_key_without_a_sensor_records_bio_false(fake: FakeSystem, calls: Calls,
+                                                  monkeypatch: pytest.MonkeyPatch) -> None:
+    chain(fake, ["ssh", "old-tower"])
+
+    def reading() -> keys.Reading:
+        return keys.Reading("/dev/hidraw2", 8, "/sys/usb1/1-4", "boot:1:7")
+
+    monkeypatch.setattr(keys, "single_device_reading", reading)
+    tl = turns.TurnList()
+    run_gate(tl)
+    [entry] = tl.snapshot()
+    assert entry.get("bio") is False
+    assert "uv_retries" not in entry
+
+
+def test_records_owner_token_and_plug(fake: FakeSystem, calls: Calls, monkeypatch: pytest.MonkeyPatch) -> None:
+    chain(fake, ["ssh", "old-tower"])
+
+    def reading() -> keys.Reading:
+        return keys.Reading("/dev/hidraw2", 8, "/sys/usb1/1-4", "boot:1:7")
+
+    monkeypatch.setattr(keys, "single_device_reading", reading)
+    tl = turns.TurnList()
+    run_gate(tl)
+    [entry] = tl.snapshot()
+    assert entry["kind"] == "ssh"
+    assert entry.get("owners") == [[os.getpid(), 100]]
+    assert entry.get("pin_plug") == "boot:1:7"
+    assert str(entry.get("token", "")).startswith("auth-")
+
+
+@pytest.mark.usefixtures("fast")
+def test_own_and_polite_key_users_never_hold_the_login_back(fake: FakeSystem, calls: Calls, tmp_path: Path) -> None:
+    chain(fake, ["ssh", "old-tower"])
+    key_user(fake, tmp_path, 990, "fido2-token", lock=True, ppid=os.getpid())   # the gate's own read
+    key_user(fake, tmp_path, 991, "fido2-token")                                # queueing on the lock
+    tl = turns.TurnList()
+    started = time.monotonic()
+    run_gate(tl, timeout=5)
+    assert time.monotonic() - started < 2
+    assert [e["state"] for e in tl.snapshot()] == ["active"]
+
+
+@pytest.mark.usefixtures("fast")
+def test_an_unlisted_polkit_helper_holds_the_login_back(fake: FakeSystem, calls: Calls, tmp_path: Path,
+                                                        capsys: pytest.CaptureFixture[str]) -> None:
+    chain(fake, ["ssh", "old-tower"])
+    fake.process(70, "polkit-agent-helper-1", uid=0,
+                 cgroup=f"0::/system.slice/x/polkit-agent-helper@41-81921-1139633_1113947-{os.getuid()}.service",
+                 env={"OMARCHY_AUTH_PROMPTS_RUNTIME": str(tmp_path / "rt")})
+    assert run_gate(turns.TurnList(), timeout=0.3) == 1
+    assert calls.stopped == [902]
+    assert "security key in use by a polkit request" in capsys.readouterr().err
 
 
 def test_replug_notice(fake: FakeSystem, calls: Calls, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:

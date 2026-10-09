@@ -21,7 +21,9 @@ if TYPE_CHECKING:
     from conftest import FakeSystem
 
 BIN = Path(__file__).resolve().parent.parent / "bin/omarchy-ssh-askpass"
-CTX: askpass.Context = {"label": "root@h", "verified": True, "pinRetries": 8, "keyCount": 1}
+CTX: askpass.Context = {"label": "root@h", "verified": True, "pinRetries": 8, "keyCount": 1, "bio": False,
+                        "uvRetries": -1}
+SHELL_QML = (Path(__file__).resolve().parent.parent / "ssh-askpass/plugin/shell.qml").read_text()
 
 # A stand-in for omarchy-shell: logs every call; on "summon" with a reply FIFO, answers $ANSWER
 # (nothing when unset; $ANSWER_TAIL splits the answer in two writes; $SUMMON_DELAY slows the
@@ -69,7 +71,7 @@ def shell_stub(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 
 def unverified() -> askpass.Context:
-    return {"label": "h", "verified": False, "pinRetries": -1, "keyCount": 1}
+    return {"label": "h", "verified": False, "pinRetries": -1, "keyCount": 1, "bio": False, "uvRetries": -1}
 
 
 def test_classify() -> None:
@@ -89,13 +91,18 @@ def test_context_trusts_only_the_parent_ssh_entry(fake: FakeSystem, monkeypatch:
     fake.process(700, "ssh", start_ticks=42)
     fake.process(os.getpid(), "omarchy-ssh-ask", ppid=700)
     monkeypatch.setenv("SSH_ASKPASS_LABEL", "spoofed@elsewhere")
-    assert askpass.context() == {"label": "unverified host", "verified": False, "pinRetries": -1, "keyCount": 1}
+    assert askpass.context() == {"label": "unverified host", "verified": False, "pinRetries": -1, "keyCount": 1,
+                                 "bio": False, "uvRetries": -1}
     tl = turns.TurnList()
     e = tl.register("ssh", 700, "root@office-tower-omarchy", "claude (pid 1)")
     tl.update(e["seq"], pin_retries=3)
-    assert askpass.context() == {"label": "root@office-tower-omarchy", "verified": True, "pinRetries": 3, "keyCount": 1}
+    assert askpass.context() == {"label": "root@office-tower-omarchy", "verified": True, "pinRetries": 3, "keyCount": 1,
+                                 "bio": False, "uvRetries": -1}
+    tl.update(e["seq"], bio=True, uv_retries=2)
+    assert (askpass.context()["bio"], askpass.context()["uvRetries"]) == (True, 2)
     fake.hidraw("hidraw3", bytes([0x06, 0xD0, 0xF1]))
     assert askpass.context()["pinRetries"] == -1           # two keys: whose tries?
+    assert (askpass.context()["bio"], askpass.context()["uvRetries"]) == (False, -1)
     fake.process(700, "ssh", start_ticks=43)                # pid reused by another ssh
     assert askpass.context()["verified"] is False
 
@@ -105,6 +112,20 @@ def test_payload_cleans_and_marks_server_prompts() -> None:
     assert (data["mode"], data["serverPrompt"], data["reply"]) == ("text", True, "/r")
     assert data["prompt"] == "(root@h) PIN:\nx"
     assert json.loads(askpass.payload("pin", "Enter PIN for ED25519-SK key k: ", CTX))["pinRetries"] == 8
+
+
+def test_payload_carries_the_fingerprint_facts() -> None:
+    ctx: askpass.Context = {**CTX, "bio": True, "uvRetries": 2}
+    data = json.loads(askpass.payload("touch", "Confirm user presence for key ED25519-SK x", ctx))
+    assert (data["bio"], data["uvRetries"]) == (True, 2)
+
+
+def test_the_card_reads_the_fingerprint_facts_and_words_the_touch_view() -> None:
+    """QML runs only in the live shell: pin the wiring of spec v2.2's SSH card."""
+    assert "bio = p.bio === true" in SHELL_QML
+    assert "AskpassModel.keyHint(waiting, keyCount, bio)" in SHELL_QML
+    assert "AskpassModel.fingerNote(bio && touchMode ? uvRetries : -1, keyCount)" in SHELL_QML
+    assert "finger: fingerNoteShown ? fingerInfo : null" in SHELL_QML
 
 
 HOST_KEY = ("The authenticity of host 'office-tower-omarchy (100.64.0.7)' can't be established.\r\n"

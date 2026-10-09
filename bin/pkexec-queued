@@ -16,6 +16,9 @@
 # anything; 75 means a real timeout only. If auth-turn is missing or fails in any other way, the
 # plain lock alone serialises callers, as before the turn list existed.
 #
+# C2: the wait also holds back while a polkit request is live and while another program has the
+# security key (line + notification say which); a click on the notification cancels: exit 130.
+#
 # Test mode (lib/settings.py): OMARCHY_AUTH_PROMPTS_TEST=1 with OMARCHY_AUTH_PROMPTS_RUNTIME
 # outside /run/user/ moves the runtime dir there and runs $PKEXEC (a stub) instead of pkexec.
 set -u
@@ -48,6 +51,7 @@ if [[ -n $seq ]]; then
     0) ;;
     75) echo "pkexec-queued: gave up after ${wait_s}s waiting for the authentication queue" >&2
         exit 75 ;;
+    130) exit 130 ;;   # cancelled from the waiting notification: pkexec never runs
     *) "$at" release "$seq" 2>/dev/null; seq="" ;;   # auth-turn broken: the plain lock below
   esac
 fi

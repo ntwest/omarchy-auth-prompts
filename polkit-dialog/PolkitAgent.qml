@@ -6,6 +6,7 @@ import Quickshell.Wayland
 import qs.Commons
 import qs.Ui
 import "PolkitModel.js" as PolkitModel
+import "InstallPaths.js" as InstallPaths
 
 Item {
   id: root
@@ -65,7 +66,32 @@ Item {
   property bool previewing: false
   property var previewOpts: PolkitModel.previewOptions({})
   property var previewSaved: ({})
-  readonly property bool dialogVisible: polkitAgent.isActive || closing || previewing
+  // C2: each request has a companion (auth-turn polkit-session, one per cookie) that decides whether
+  // its card is up. A new request's window is held back up to 0.3 s (holdingBack, spec v2.3) while
+  // the companion confirms; it stays hidden while the companion says "waiting" (its helper claimed
+  // and the root waiter seen running): no layer, scrim, focus or keyboard grab then.
+  // Any PAM conversation event shows the card at once, whatever the companion says
+  // (PolkitModel.cardVisible): PAM speaks only after the root waiter let pam_u2f run or skipped it.
+  property string companionState: ""
+  // The companion's waiting-notice token for this request (validated by the model; "" without one),
+  // and the token whose toast this card already dismissed.
+  property string companionToken: ""
+  property string dismissedToken: ""
+  property bool dismissAgain: false
+  property bool shownTold: false
+  // The companion's `bio` (spec v2.2): the plugged-in key has a fingerprint sensor, so the hint asks
+  // for a finger. It never opens the key; false without a reading.
+  property bool companionBio: false
+  // The companion's `pinRetries` (spec v2.5): the key's tries, read at the turn; -1 unknown.
+  property int companionPinRetries: -1
+  property bool pamSeen: false
+  property bool inputGuard: false
+  property bool shownBeforeClose: false
+  property var companions: ({})
+  property string queueText: ""
+  readonly property bool dialogVisible: PolkitModel.cardVisible({previewing: previewing, closing: closing,
+    shownBeforeClose: shownBeforeClose, active: polkitAgent.isActive, pamSeen: pamSeen,
+    companion: companionState, holding: holdingBack})
   // We show one method at a time. Fingerprint owns the dialog while PAM is
   // waiting on the reader (lid open, sensor enrolled); the moment PAM asks for
   // a password — including immediately when the lid is shut and the clamshell
@@ -121,7 +147,7 @@ Item {
   readonly property string securityKeyGlyph: PolkitModel.glyphFromSetting(Color.shellValues["polkit.security-key-icon"], "U+F43D")
   // FIDO devices plugged in, refreshed per request, to word the default hint.
   property int securityKeyDeviceCount: 0
-  readonly property string securityKeyHint: PolkitModel.securityKeyHint(Color.shellValues["polkit.security-key-hint"], securityKeyDeviceCount)
+  readonly property string securityKeyHint: PolkitModel.securityKeyHint(Color.shellValues["polkit.security-key-hint"], securityKeyDeviceCount, companionBio)
   // One line under the key: the touch hint in key mode (if enabled), or a status while pending.
   readonly property string statusText: PolkitModel.securityKeyStatusText({
     keyMode: showSecurityKeyGlyph,
@@ -154,7 +180,9 @@ Item {
   readonly property int inputCardWidth: Math.min(Style.space(460), panel.width - Style.gapsOut * 2)
   readonly property int cardWidth: waitingMode ? cardHeight : inputCardWidth
   readonly property var messages: PolkitModel.cardMessages({status: statusText, showStatus: showStatusText,
-                                                            note: passwordNote, showNote: showPasswordNote})
+                                                            note: passwordNote, showNote: showPasswordNote,
+                                                            pin: pinRequested && !errorFlash ? PolkitModel.pinTriesNote(companionPinRetries, securityKeyDeviceCount) : null,
+                                                            queue: queueText})
 
   function linear(c) {
     return c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4)
@@ -183,6 +211,14 @@ Item {
   }
 
   function resetSnapshot() {
+    companionState = ""
+    companionToken = ""
+    dismissedToken = ""
+    dismissAgain = false
+    shownTold = false
+    companionBio = false
+    companionPinRetries = -1
+    pamSeen = false
     currentMessage = ""
     currentPrompt = ""
     currentSupplementary = ""
@@ -202,6 +238,7 @@ Item {
     securityKeyOtherHolder = ""
     securityKeyInUseBy = ""
     securityKeyRiskyOpener = ""
+    queueText = ""
     passwordInput.text = ""
   }
 
@@ -215,6 +252,14 @@ Item {
     responseRequired = !!flow.isResponseRequired
     responseVisible = !!flow.responseVisible
     failed = !!flow.failed
+
+    // Spec v2.5: PAM moved on after a PIN answer: the companion re-reads the tries (wrong-PIN notice).
+    if (PolkitModel.pinAnswerFailed({pinSubmitted: pinSubmitted, responseRequired: responseRequired,
+                                     prompt: currentPrompt, failed: failed, message: currentSupplementary})) {
+      pinSubmitted = false
+      var pc = currentCompanion()
+      if (pc) pc.send("pin-failed")
+    }
 
     if (responseRequired) {
       submitted = false
@@ -258,6 +303,7 @@ Item {
     responseRequired = st.responseRequired
     securityKeyCueSeen = st.cueSeen
     securityKeyDeviceCount = st.deviceCount
+    companionBio = st.bio
     securityKeyDevicesCounted = true
     pendingRevealed = st.mode === "waiting"
     securityKeyOtherHolder = st.otherHolder
@@ -265,6 +311,7 @@ Item {
     securityKeyOrphanSeen = st.orphanLabel !== ""
     cancelledLabel = st.orphanLabel
     errorFlash = st.failed
+    queueText = st.queue
     previewing = true
     Qt.callLater(refocus)
     return "ok"
@@ -319,9 +366,244 @@ Item {
     passwordInput.text = ""
     refreshLidState()
     requestStartedMs = Date.now()
+    pamSeen = false
+    cardAppeared = false
+    holdingBack = true
+    holdBackTimer.restart()
+    armInputGuard()
+    var companion = startCompanion(polkitAgent.flow)
+    companionState = companion ? companion.said : "none"
+    companionToken = ""
+    dismissedToken = ""
+    dismissAgain = false
+    shownTold = false
     refreshSecurityKeyDevices()
     syncFromFlow()
+    // Quickshell starts PAM before QML hears of the request: it may have spoken already.
+    if (PolkitModel.pamSpoke(polkitAgent.flow)) pamEvent()
+    if (dialogVisible) {    // up at once (PAM spoke, no companion): no change signal
+      cardAppeared = true
+      tellCompanionShown()
+      dismissWaitingNotice()
+    }
     Qt.callLater(refocus)
+  }
+
+  // One companion per request cookie, tied to that flow object and never ended by flowChanged: it
+  // ends when its own flow completes (stdin EOF). The cookie and label go on stdin, never argv.
+  function startCompanion(flow) {
+    if (!flow || InstallPaths.authTurn === "") return null
+    var cookie = String(flow.cookie || "")
+    if (cookie === "") return null
+    if (companions[cookie]) return companions[cookie]
+    var c = companionComponent.createObject(root, {flowObj: flow, cookie: cookie,
+      startLine: PolkitModel.companionStartLine(cookie, flow.message, flow.actionId)})
+    if (!c) return null
+    var map = companions
+    map[cookie] = c
+    companions = map
+    return c
+  }
+
+  function currentCompanion() {
+    var flow = polkitAgent.flow
+    return flow ? companions[String(flow.cookie || "")] || null : null
+  }
+
+  function companionSaid(cookie, line) {
+    var msg = PolkitModel.companionMessage(line)
+    var c = companions[cookie]
+    if (!msg || !c) return
+    c.said = msg.state
+    var flow = polkitAgent.flow
+    if (!flow || String(flow.cookie || "") !== cookie) return
+    companionBio = msg.bio
+    companionPinRetries = msg.pinRetries
+    if (msg.state === "cancelled") cancelFromCompanion(msg.reason)
+    else companionState = PolkitModel.companionStateAfter(companionState, msg.state, cardAppeared)
+    if (msg.token !== "") {
+      companionToken = msg.token
+      if (dialogVisible) dismissWaitingNotice()   // the card was up before the companion's token
+    }
+  }
+
+  // The card is up for the active request: its "waiting" toast has no more to say. The companion
+  // dismisses it later too and gets `none`, which counts as done.
+  function dismissWaitingNotice() {
+    if (!PolkitModel.dismissNoticeOnShow({token: companionToken, active: polkitAgent.isActive,
+        previewing: previewing, closing: closing, dismissed: dismissedToken})) return
+    if (dismissWaitingNoticeProc.running) {   // one at a time: retried when it exits
+      dismissAgain = true
+      return
+    }
+    dismissedToken = companionToken
+    dismissWaitingNoticeProc.running = true
+  }
+
+  // The card is up: the companion posts no waiting toast from now on (once per request).
+  function tellCompanionShown() {
+    if (shownTold || previewing || closing || !polkitAgent.isActive) return
+    var c = currentCompanion()
+    if (!c) return
+    shownTold = true
+    c.send("shown")
+  }
+
+  function companionExited(cookie) {
+    var c = companions[cookie]
+    if (!c) return
+    var map = companions
+    delete map[cookie]
+    companions = map
+    c.destroy()
+    // A companion that died while its card was hidden: show the card (today's behaviour).
+    var flow = polkitAgent.flow
+    if (flow && String(flow.cookie || "") === cookie
+        && (companionState === "" || companionState === "starting" || companionState === "waiting"))
+      companionState = "none"
+  }
+
+  // A PAM conversation event (a prompt, an info or error message, a failure): the card shows at
+  // once, and the companion hears of it so its state becomes "turn".
+  function pamEvent() {
+    if (pamSeen || !polkitAgent.isActive) return
+    pamSeen = true
+    var c = currentCompanion()
+    if (c) c.send("pam")
+  }
+
+  // The companion cancels (its limit, an outside program taking the key mid-request, a click on
+  // the waiting notification): cancel the flow; it writes `cancelled` once the flow has ended.
+  function cancelFromCompanion(reason) {
+    if (closing) return
+    console.log("omarchy polkit: request cancelled by its companion: " + reason)
+    passwordInput.text = ""
+    submitted = false
+    startClosing()
+    companionState = "cancelled"
+    var flow = polkitAgent.flow
+    if (flow) flow.cancelAuthenticationRequest()
+  }
+
+  // Closing keeps a shown card up for the fade; a hidden one never flashes.
+  function startClosing() {
+    shownBeforeClose = dialogVisible
+    closing = true
+    closeTimer.restart()
+  }
+
+  // Spec v2.3: true for the first 0.3 s of a request, while its companion confirms "waiting"; the
+  // window is held back meanwhile (PolkitModel.cardVisible), never past it. True between requests:
+  // only holdBackTimer, started when a request becomes active or begins, clears it.
+  property bool holdingBack: true
+  // This request's card has been up: it stays until the request is answered or cancelled (a later
+  // "waiting" from the companion never hides it again). Reset in beginFlow and when a request ends.
+  property bool cardAppeared: false
+
+  Timer {
+    id: holdBackTimer
+    interval: PolkitModel.holdBackMs()
+    repeat: false
+    onTriggered: root.holdingBack = false
+  }
+
+  // Each time a request's card appears (its first show, after the hold-back or at once, and a show
+  // after a hidden wait) it ignores keys for a moment, then clears its field: typing meant for
+  // another window never lands in it, and an Escape meant elsewhere never cancels the request.
+  function armInputGuard() {
+    inputGuard = true
+    inputGuardTimer.restart()
+  }
+
+  onDialogVisibleChanged: {
+    if (!dialogVisible || previewing || closing || !polkitAgent.isActive) return
+    cardAppeared = true
+    tellCompanionShown()
+    dismissWaitingNotice()
+    armInputGuard()
+    Qt.callLater(refocus)
+  }
+
+  Timer {
+    id: inputGuardTimer
+    interval: PolkitModel.inputGuardMs()
+    repeat: false
+    onTriggered: {
+      root.inputGuard = false
+      passwordInput.text = ""
+    }
+  }
+
+  Component {
+    id: companionComponent
+
+    Item {
+      id: companion
+      property var flowObj: null
+      property string cookie: ""
+      property string startLine: ""
+      property string said: ""   // the last state it said (an Item's own `state` is taken)
+      property bool ended: false
+      property bool startWritten: false
+      property var pending: []
+
+      // The start line goes first, then any word sent before it (a PAM event or a cancel can come
+      // before the process has started): Process.write is dropped until the process exists.
+      function writeStart() {
+        if (startWritten || !proc.running) return
+        startWritten = true
+        proc.write(startLine)
+        for (var i = 0; i < pending.length; i++) proc.write(pending[i] + "\n")
+        pending = []
+        if (ended) proc.stdinEnabled = false
+      }
+
+      function send(word) {
+        if (ended) return
+        if (startWritten) proc.write(word + "\n")
+        else pending = pending.concat([word])
+      }
+
+      function finish() {
+        if (ended) return
+        ended = true
+        if (startWritten) proc.stdinEnabled = false   // EOF: the request is over
+      }
+
+      Process {
+        id: proc
+        command: [InstallPaths.authTurn, "polkit-session"]
+        stdinEnabled: true
+        stdout: SplitParser {
+          onRead: function(data) { root.companionSaid(companion.cookie, data) }
+        }
+        onStarted: companion.writeStart()
+        onExited: root.companionExited(companion.cookie)
+        // A process that fails to start never exits: clean it up here.
+        onRunningChanged: if (!running && !companion.startWritten) root.companionExited(companion.cookie)
+      }
+
+      Connections {
+        target: companion.flowObj
+        ignoreUnknownSignals: true
+        function onIsCompletedChanged() {
+          if (companion.flowObj && companion.flowObj.isCompleted) companion.finish()
+        }
+      }
+
+      // The flow object can go away without a last isCompleted change reaching us.
+      Timer {
+        interval: 1000
+        repeat: true
+        running: !companion.ended
+        onTriggered: if (!companion.flowObj || companion.flowObj.isCompleted) companion.finish()
+      }
+
+      Component.onCompleted: {
+        proc.running = true
+        writeStart()   // the process object exists at once unless the shell is still reloading
+      }
+    }
   }
 
   // Switching between the waiting icon and the field hides the item that had
@@ -338,7 +620,7 @@ Item {
   }
 
   function submitResponse() {
-    if (previewing) return
+    if (previewing || inputGuard) return
     var flow = polkitAgent.flow
     if (!flow || !flow.isResponseRequired) return
     pinSubmitted = pinRequested
@@ -359,7 +641,7 @@ Item {
   }
 
   function blockWhileLocked() {
-    if (previewing || closing || !dialogVisible) return
+    if (previewing || closing || !polkitAgent.isActive) return
     var label = authorizationLabel(currentMessage)
     console.log("omarchy polkit: request cancelled while the session is locked: " + label)
     blockedWhileLocked = blockedWhileLocked.concat([label])
@@ -396,8 +678,10 @@ Item {
     var flow = polkitAgent.flow
     passwordInput.text = ""
     submitted = false
-    closing = true
-    closeTimer.restart()
+    startClosing()
+    // The flow can complete inside cancelAuthenticationRequest (stdin closes then): say cancel first.
+    var c = currentCompanion()
+    if (c) c.send("cancel")
     if (flow) flow.cancelAuthenticationRequest()
   }
 
@@ -461,9 +745,10 @@ Item {
     onFileChanged: reload()
   }
 
-  // Lock state while a dialog is open: at once when it opens, then every 500 ms, so a request
-  // arriving while locked is cancelled before pam_u2f reaches a key (~300 ms), and one left open when
-  // the screen locks is cancelled within half a second.
+  // Lock state while a request is active (hidden while it waits, too): at once when it begins, then
+  // every 500 ms, so a request arriving while locked is cancelled before pam_u2f reaches a key
+  // (~300 ms), one left open when the screen locks is cancelled within half a second, and a turn
+  // granted while locked never starts pam_u2f under the lock.
   Process {
     id: sessionLockProc
     command: ["omarchy-hyprland-session-locked"]
@@ -479,7 +764,7 @@ Item {
     interval: 500
     repeat: true
     triggeredOnStart: true
-    running: root.dialogVisible && !root.closing && !root.previewing
+    running: polkitAgent.isActive && !root.closing && !root.previewing
     onTriggered: if (!sessionLockProc.running) sessionLockProc.running = true
   }
 
@@ -512,7 +797,7 @@ Item {
     command: ["/usr/bin/python3", decodeURIComponent(String(Qt.resolvedUrl("security-key-status.py")).replace(/^file:\/\//, ""))]
     stdout: StdioCollector { id: blockedKeyCheckOut; waitForEnd: true }
     onExited: {
-      blockedNoticeProc.command = ["omarchy-notification-send", "-u", "normal", "Privileged request blocked", PolkitModel.blockedWhileLockedText(root.blockedLabels)]
+      blockedNoticeProc.command = PolkitModel.notifyCommand("normal", "Privileged request blocked", PolkitModel.blockedWhileLockedText(root.blockedLabels))
       blockedNoticeProc.running = true
       if (PolkitModel.securityKeyOrphanAfterCancel(PolkitModel.securityKeyStatusFromJson(blockedKeyCheckOut.text)) && !orphanNoticeProc.running)
         orphanNoticeProc.running = true
@@ -561,7 +846,7 @@ Item {
 
   Process {
     id: orphanNoticeProc
-    command: ["omarchy-notification-send", "-u", "low", "-t", "30000", root.orphanNoticeSummary, "Clear the key with a press if you need it right away. Nothing will be approved; it stops on its own within about 30 s per key."]
+    command: PolkitModel.notifyCommand("low", root.orphanNoticeSummary, "Clear the key with a press if you need it right away. Nothing will be approved; it stops on its own within about 30 s per key.", ["-t", "30000"])
     onExited: root.watchOrphanNotice()
   }
 
@@ -596,6 +881,17 @@ Item {
   Process {
     id: dismissOrphanNoticeProc
     command: ["omarchy-shell", "notifications", "dismiss", root.orphanNoticeSummary]
+  }
+
+  Process {
+    id: dismissWaitingNoticeProc
+    // Only a token the model validated (auth- + 4 hex digits) is ever set: dismissWaitingNotice.
+    command: ["omarchy-shell", "notifications", "dismiss", root.dismissedToken]
+    onExited: {
+      if (!root.dismissAgain) return
+      root.dismissAgain = false
+      root.dismissWaitingNotice()
+    }
   }
 
   Process {
@@ -652,17 +948,142 @@ Item {
     onTriggered: root.refreshSecurityKeyStatus()
   }
 
+  // The queue line: who waits behind this request, from the installed auth-turn (none from the repo).
+  Process {
+    id: queueProc
+    command: [InstallPaths.authTurn, "list", "--json"]
+    stdout: StdioCollector { id: queueOut; waitForEnd: true }
+    onExited: root.queueText = root.dialogVisible && !root.previewing ? PolkitModel.nextLine(PolkitModel.queueEntries(queueOut.text)) : ""
+  }
+
+  Timer {
+    interval: 1000
+    repeat: true
+    triggeredOnStart: true
+    running: root.dialogVisible && !root.previewing && !root.closing && InstallPaths.authTurn !== ""
+    onTriggered: if (!queueProc.running) queueProc.running = true
+  }
+
+  // A shell or plugin reload keeps an in-flight request, but authenticationRequestStarted does not
+  // fire again: begin it (and start its companion) here.
+  Component.onCompleted: if (polkitAgent.isActive && polkitAgent.flow) beginFlow()
+
+  // Spec v2.4/v2.6: the [polkit] settings in the user's own ~/.config/omarchy/shell.toml (never a
+  // theme's: Color.userShellValues), applied by a root helper. Checked shortly after the plugin
+  // loads, when a setting changes and when a request ends: one probe (`auth-turn pam-settings`, as
+  // the user), then the next step (PolkitModel.nextAuthStep), then a new probe, until nothing is
+  // left. Never while a polkit request is active; each value once; results are notifications.
+  readonly property string authOrderSetting: PolkitModel.authOrderSetting(Color.userShellValues["polkit.auth-order"])
+  readonly property string authPinSetting: PolkitModel.pinSetting(Color.userShellValues["polkit.security-key-pin"])
+  property var authApplied: ({})
+  property bool authRefusalPending: false
+  property var authAttempted: ({})
+  property var authStep: ({})
+  property bool authStepStarted: false
+  onAuthOrderSettingChanged: checkAuthSettings()
+  onAuthPinSettingChanged: {
+    authApplied = PolkitModel.forgetPin(authApplied)
+    authAttempted = PolkitModel.forgetPin(authAttempted)
+    checkAuthSettings()
+  }
+
+  function authSettings() {
+    return {order: authOrderSetting, pin: authPinSetting}
+  }
+
+  function checkAuthSettings() {
+    if (InstallPaths.authTurn === "" || polkitAgent.isActive) return
+    if (authProbe.running || authStepProc.running) return
+    authProbe.running = true
+  }
+
+  function postAuthNotice(n) {
+    Quickshell.execDetached(PolkitModel.notifyCommand(n.urgency, n.summary, n.body))
+  }
+
+  function runAuthStep(step) {
+    if (!step.kind) return
+    var done = Object.assign({}, authAttempted)
+    done[step.key] = step.value
+    authAttempted = done
+    authStep = step
+    if (step.kind === "notify") {
+      postAuthNotice(step.notice)
+      Qt.callLater(checkAuthSettings)
+      return
+    }
+    authStepStarted = false
+    authStepProc.command = step.command
+    authStepProc.running = true
+  }
+
+  Timer {
+    interval: 3000
+    running: true
+    repeat: false
+    onTriggered: root.checkAuthSettings()
+  }
+
+  // A PIN refusal waits for the key's reading to change (a PIN set, then an ssh login reads it).
+  Timer {
+    interval: 60000
+    running: root.authRefusalPending
+    repeat: true
+    onTriggered: root.checkAuthSettings()
+  }
+
+  Process {
+    id: authProbe
+    command: [InstallPaths.authTurn, "pam-settings"]
+    stdout: StdioCollector { id: authProbeOut; waitForEnd: true }
+    onExited: {
+      var state = {settings: root.authSettings(), probe: PolkitModel.authProbe(authProbeOut.text),
+                   active: polkitAgent.isActive, attempted: root.authAttempted, applied: root.authApplied}
+      root.authRefusalPending = PolkitModel.pinRefusalPending(state)
+      root.runAuthStep(PolkitModel.nextAuthStep(state))
+    }
+  }
+
+  Process {
+    id: authStepProc
+    onStarted: root.authStepStarted = true
+    onExited: (exitCode, exitStatus) => {
+      console.log("omarchy polkit: " + root.authStep.command.join(" ") + ": exit " + exitCode)
+      if (exitCode === 0) {
+        var ok = Object.assign({}, root.authApplied)
+        ok[root.authStep.key] = root.authStep.value
+        root.authApplied = ok
+      }
+      root.postAuthNotice(PolkitModel.authStepNotice(root.authStep, exitCode))
+      Qt.callLater(root.checkAuthSettings)
+    }
+    // A program that cannot be started emits no exited: say so, and go on with the next step.
+    onRunningChanged: if (!running && !root.authStepStarted) {
+      root.postAuthNotice(PolkitModel.authStepNotice(root.authStep, -1))
+      Qt.callLater(root.checkAuthSettings)
+    }
+  }
+
   PolkitAgent {
     id: polkitAgent
     path: "/org/omarchy/PolkitAgent"
 
     onAuthenticationRequestStarted: root.beginFlow()
     onFlowChanged: root.beginFlow()
+    // Quickshell may signal this before flowChanged (final review 2 M-1): the hold-back starts here
+    // too, and a request's end clears its cardAppeared and sets the next one's hold-back, so
+    // dialogVisible never shows a new request from the previous one's state before beginFlow runs.
     onIsActiveChanged: {
-      if (isActive) root.syncFromFlow()
-      else {
+      if (isActive) {
+        root.holdingBack = true
+        holdBackTimer.restart()
+        root.syncFromFlow()
+      } else {
+        root.cardAppeared = false
+        root.holdingBack = true
         root.begunFlow = null
         if (!root.closing) root.resetSnapshot()
+        root.checkAuthSettings()
       }
     }
     onIsRegisteredChanged: {
@@ -675,30 +1096,36 @@ Item {
     target: polkitAgent.flow
 
     function onIsResponseRequiredChanged() {
+      root.pamEvent()
       root.syncFromFlow()
       if (!polkitAgent.flow || !polkitAgent.flow.isResponseRequired) passwordInput.text = ""
       Qt.callLater(root.refocus)
     }
 
-    function onInputPromptChanged() { root.syncFromFlow() }
-    function onResponseVisibleChanged() { root.syncFromFlow() }
-    function onSupplementaryMessageChanged() { root.syncFromFlow() }
-    function onFailedChanged() { root.syncFromFlow() }
+    function onInputPromptChanged() { root.pamEvent(); root.syncFromFlow() }
+    function onResponseVisibleChanged() { root.pamEvent(); root.syncFromFlow() }
+    function onSupplementaryMessageChanged() { root.pamEvent(); root.syncFromFlow() }
+    function onSupplementaryIsErrorChanged() { root.pamEvent() }
+    function onFailedChanged() { root.pamEvent(); root.syncFromFlow() }
 
     function onAuthenticationFailed() {
+      root.pamEvent()
+      // A wrong password: PAM starts again on the same request, with a new helper to claim.
+      var c = root.currentCompanion()
+      if (c) c.send("restart")
       root.syncFromFlow()
       root.triggerFailureFeedback()
     }
 
     function onAuthenticationSucceeded() {
-      root.closing = true
-      closeTimer.restart()
+      root.startClosing()
     }
 
+    // polkit cancelled the request (its client gave up, e.g. systemctl after 25 s): an end, not a
+    // limit; the companion's toast goes when its stdin closes.
     function onAuthenticationRequestCancelled() {
       root.checkOrphanAfterCancel()
-      root.closing = true
-      closeTimer.restart()
+      root.startClosing()
     }
   }
 
@@ -755,6 +1182,10 @@ Item {
 
         Keys.priority: Keys.BeforeItem
         Keys.onPressed: function(event) {
+          if (root.inputGuard) {
+            event.accepted = true
+            return
+          }
           if (event.key === Qt.Key_Escape) {
             root.cancelRequest()
             event.accepted = true
@@ -831,10 +1262,14 @@ Item {
             passwordCharacter: "\u2022"
             color: root.errorFlash ? Color.polkit.textError : root.foreground
             cursorVisible: activeFocus && !root.submitted && !root.errorFlash
-            readOnly: root.submitted || root.errorFlash
+            readOnly: root.submitted || root.errorFlash || root.inputGuard
             enabled: root.dialogVisible
             onAccepted: root.submitResponse()
             Keys.onPressed: function(event) {
+              if (root.inputGuard) {
+                event.accepted = true
+                return
+              }
               if (event.key === Qt.Key_Escape) {
                 root.cancelRequest()
                 event.accepted = true

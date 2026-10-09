@@ -381,6 +381,15 @@ def test_askpass_plugin_calls_the_installed_auth_turn(home: Path) -> None:
     assert 'import "InstallPaths.js" as InstallPaths' in shell_qml
 
 
+def test_polkit_plugin_starts_the_installed_companion(home: Path) -> None:
+    install.install("t1", home=home, out=Out())
+    paths = home / ".config/omarchy/plugins/ntw.polkit/InstallPaths.js"
+    assert paths.read_text() == f'// Written by install.py: the installed launchers.\nvar authTurn = "{home}/.local/bin/auth-turn"\n'
+    qml = (home / ".config/omarchy/plugins/ntw.polkit/PolkitAgent.qml").read_text()
+    assert 'import "InstallPaths.js" as InstallPaths' in qml
+    assert '[InstallPaths.authTurn, "polkit-session"]' in qml
+
+
 
 USER_CONFIG = "Host lab jump\n  HostName 127.0.0.9\n  User root\n\nHost *.example\n  User nobody\n"
 

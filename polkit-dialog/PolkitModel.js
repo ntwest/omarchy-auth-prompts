@@ -100,11 +100,14 @@ function fidoDeviceCount(listOutput) {
 // [polkit] security-key-hint in shell.toml: custom text, or `none` for the
 // icon alone. PAM never says which device it is waiting on, and pam_u2f asks
 // plugged-in keys one at a time, so with several keys only the blinking one
-// is the right one to touch.
-function securityKeyHint(setting, deviceCount) {
+// is the right one to touch. `bio` (from the companion: the one plugged-in
+// key's latest reading says it has a fingerprint sensor with fingers enrolled)
+// asks for a finger instead, as the SSH card does.
+function securityKeyHint(setting, deviceCount, bio) {
   var s = String(setting || "").replace(/^\s+|\s+$/g, "")
   if (s.toLowerCase() === "none") return ""
   if (s) return s
+  if (bio === true && deviceCount === 1) return "Scan your finger on the key"
   return deviceCount > 1 ? "Touch the blinking key" : "Touch your security key"
 }
 
@@ -259,9 +262,23 @@ function sessionLockState(exitCode) {
 function blockedWhileLockedText(labels) {
   var list = labels || []
   if (list.length === 0) return ""
-  var last = list[list.length - 1]
+  var last = flattenText(list[list.length - 1]).replace(/\.$/, "")
   var more = list.length > 1 ? " (and " + (list.length - 1) + " more)" : ""
-  return "Blocked while the screen was locked: " + last + more + ". Run it again if it was yours."
+  // Our own newline is the only line break; notifyCommand escapes the text for the body's rich text.
+  return "Run it again if it was yours.\n" + last + more
+}
+
+// Every line separator and control character becomes a space (U+2028/2029, NEL and the other
+// Unicode separators included); runs of spaces collapse; trimmed.
+function flattenText(text) {
+  return String(text === undefined || text === null ? "" : text)
+    .replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029\s]/g, " ").replace(/ +/g, " ").replace(/^ | $/g, "")
+}
+
+// Omarchy draws a notification body as rich text (StyledText): & < > " ' are escaped, "\n" stays.
+function escapeStyled(text) {
+  return String(text).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;").replace(/'/g, "&#39;")
 }
 
 // [polkit] security-key-orphan-notify in shell.toml: on | off (default off). After a request is
@@ -329,9 +346,11 @@ function previewState(p) {
     fingerprint: mode === "fingerprint",
     cueSeen: mode === "key" || mode === "pin",
     deviceCount: isFinite(n) && n >= 0 && n < 10 ? n : 1,
+    bio: mode === "key" && p.bio === true,
     otherHolder: mode === "waiting" ? previewText(p.otherHolder, 60) : "",
     inUseBy: mode === "password" ? previewText(p.inUseBy, 60) : "",
-    orphanLabel: mode === "waiting" ? previewText(p.orphanLabel, 120) : ""
+    orphanLabel: mode === "waiting" ? previewText(p.orphanLabel, 120) : "",
+    queue: Array.isArray(p.queue) ? previewText(nextLine(p.queue), 200) : ""
   }
 }
 
@@ -348,11 +367,134 @@ function cardMessages(o) {
   var out = []
   if (o.showStatus && String(o.status || "").length > 0) out.push({text: String(o.status), level: "muted"})
   if (o.showNote && String(o.note || "").length > 0) out.push({text: String(o.note), level: "muted"})
+  if (o.pin && o.pin.level !== "none" && o.pin.text)
+    out.push({text: String(o.pin.text), level: o.pin.level === "critical" ? "error" : o.pin.level})
+  if (String(o.queue || "").length > 0) out.push({text: String(o.queue), level: "muted"})
   return out
+}
+
+// ---- C2: the companion (auth-turn polkit-session), one per request cookie ---------------------
+// The card stays without a window (no layer, scrim, focus or keyboard grab) while the companion
+// says "waiting". Any PAM conversation event shows it at once, whatever the companion says: PAM
+// speaks only after the root waiter has let pam_u2f run (or skipped it), so the key can never ask
+// for a touch behind a hidden card.
+var INPUT_GUARD_MS = 400          // every time a request's card appears: keys ignored, then field cleared
+var HOLD_BACK_MS = 300            // spec v2.3: a new request's window waits this long for "waiting"
+var COMPANION_STATES = ["starting", "waiting", "turn", "cancelled", "done"]
+
+// The first stdin line: the cookie and the label (never argv, which every user can read).
+function companionStartLine(cookie, message, actionId) {
+  return JSON.stringify({cookie: String(cookie || ""), label: authorizationLabel(message),
+                         actionId: String(actionId || "")}) + "\n"
+}
+
+// One stdout line -> {state, place, blockedBy, waitedMs, reason, bio}, or null for anything else.
+function companionMessage(line) {
+  var m
+  try { m = JSON.parse(String(line || "")) } catch (e) { return null }
+  if (!m || COMPANION_STATES.indexOf(m.state) === -1) return null
+  return {token: validNoticeToken(m.token) ? m.token : "", state: m.state, place: Number(m.place) || 0, blockedBy: String(m.blockedBy || ""),
+          waitedMs: Number(m.waitedMs) || 0, reason: String(m.reason || ""), bio: m.bio === true,
+          pinRetries: Number.isInteger(m.pinRetries) && m.pinRetries >= 0 && m.pinRetries < 100 ? m.pinRetries : -1}
+}
+
+// The companion's waiting-notice token: exactly notices.new_token's form (`auth-` + 4 lowercase
+// hex digits), because it becomes an argv element of `omarchy-shell notifications dismiss`.
+function validNoticeToken(t) {
+  return typeof t === "string" && /^auth-[0-9a-f]{4}$/.test(t)
+}
+
+// Whether the card, now visible for the active request, takes down its waiting toast: it has a
+// valid token, a real request is active (not closing, not a preview), and this token was not
+// dismissed already.
+function dismissNoticeOnShow(o) {
+  if (o.previewing || o.closing || !o.active) return false
+  return validNoticeToken(o.token) && o.dismissed !== o.token
+}
+
+// The companion state to keep when it says `said`. A card that has appeared stays until the
+// request ends, so a later "waiting" is not taken (dialogVisible then needs no "appeared" latch,
+// which was a binding loop: the latch was set from dialogVisible's own change signal). Safe
+// without the latch: an appeared card was shown by pamSeen (sticky), or by a state other than
+// "waiting"/"cancelled" or by the hold-back ending (holding never turns true again in a request).
+function companionStateAfter(current, said, appeared) {
+  if (appeared && said === "waiting") return current === "waiting" ? "turn" : current
+  return said
+}
+
+// Whether the card (its window) is up. companion: "" (started, nothing said yet), "none" (no
+// companion: not installed, failed), or the last state it said. `holding`: the request began less
+// than HOLD_BACK_MS ago (spec v2.3). A card that has appeared stays up until the request is
+// answered or cancelled (closing): the card ignores a later "waiting" (companionStateAfter). A PAM event or "turn" shows the
+// card at once; "waiting" (said only with the helper claimed and the root waiter running) and a
+// cancel keep a card that never appeared hidden; while the companion has not confirmed ("" or
+// "starting") the window is held back, then shown.
+function cardVisible(o) {
+  if (o.previewing) return true
+  if (o.closing) return !!o.shownBeforeClose
+  if (!o.active) return false
+  if (o.pamSeen) return true
+  if (o.companion === "waiting" || o.companion === "cancelled") return false
+  if (o.companion === "" || o.companion === "starting") return !o.holding
+  return true
+}
+
+// How long a new request's window is held back while its companion confirms (spec v2.3).
+function holdBackMs() {
+  return HOLD_BACK_MS
+}
+
+// PAM has spoken on this flow: a prompt, an info or error message, a failure. The card wires every
+// flow change signal to this check (and runs it when a flow begins, since Quickshell starts PAM
+// before QML hears of the request).
+function pamSpoke(flow) {
+  if (!flow) return false
+  return !!flow.isResponseRequired || String(flow.inputPrompt || "") !== "" ||
+         String(flow.supplementaryMessage || "") !== "" || !!flow.failed
+}
+
+// Keys to ignore each time a request's card appears (its first show, the brief show before it
+// hides, a show after a hidden wait): a card that takes the keyboard while the user types
+// elsewhere must not take an Escape (it would cancel the request) or a password's first letters.
+function inputGuardMs() {
+  return INPUT_GUARD_MS
+}
+
+// Who waits behind this request: "Next: <label> (<requester>) · +N more" (twin of
+// AskpassModel.nextLine), from `auth-turn list --json`.
+function queueEntries(text) {
+  try {
+    var data = JSON.parse(String(text || ""))
+    return data && Array.isArray(data.entries) ? data.entries : []
+  } catch (e) {
+    return []
+  }
+}
+
+function nextLine(entries) {
+  var waiting = (entries || []).filter(function(e) { return e && e.state === "waiting" })
+  if (waiting.length === 0) return ""
+  var first = waiting[0]
+  var text = "Next: " + String(first.label || "") + (first.requester ? " (" + String(first.requester) + ")" : "")
+  if (waiting.length > 1) text += " · +" + (waiting.length - 1) + " more"
+  return text
 }
 
 if (typeof module !== "undefined") {
   module.exports = {
+    pamSpoke: pamSpoke,
+    INPUT_GUARD_MS: INPUT_GUARD_MS,
+    HOLD_BACK_MS: HOLD_BACK_MS,
+    holdBackMs: holdBackMs,
+    companionStartLine: companionStartLine,
+    companionMessage: companionMessage,
+    cardVisible: cardVisible,
+    validNoticeToken: validNoticeToken,
+    dismissNoticeOnShow: dismissNoticeOnShow,
+    companionStateAfter: companionStateAfter,
+    inputGuardMs: inputGuardMs,
+    queueEntries: queueEntries,
+    nextLine: nextLine,
     promptLooksFingerprint: promptLooksFingerprint,
     fingerprintConfiguredFromPamConfig: fingerprintConfiguredFromPamConfig,
     securityKeyConfiguredFromPamConfig: securityKeyConfiguredFromPamConfig,
@@ -386,4 +528,182 @@ if (typeof module !== "undefined") {
     previewState: previewState,
     PREVIEW_BACKDROP: PREVIEW_BACKDROP
   }
+}
+
+// ---- spec v2.4/v2.6: [polkit] settings applied by a root helper ---------------------------------
+// The settings come from the user's own shell.toml only (Color.userShellValues), never from a theme.
+// The plugin runs a helper only when `auth-turn pam-settings` (as the user, with the helper's own
+// rules) says it would succeed with its polkit action installed, one step at a time, each setting on
+// its own, once per value; never while a polkit request is active.
+var APPLY_HELPER = "/usr/local/lib/omarchy-auth-prompts/bin/auth-prompts-apply"
+var PKEXEC = "/usr/bin/pkexec"
+// The notifier the Python side runs (lib/settings.py TOOLS["notify"]), by absolute path, and the app
+// name Omarchy shows in Do Not Disturb (lib/events.py APP_NAME): critical drift and refusal notices
+// must not be hidden there. Every notice of the plugin goes through notifyCommand.
+var NOTIFY = "/usr/share/omarchy/bin/omarchy-notification-send"
+var NOTIFY_APP = "omarchy-action"
+var AUTH_ORDERS = ["key-first", "finger-first"]
+
+// The setting: "key-first", "finger-first", or "" (unset or anything else: leave the file alone).
+function authOrderSetting(value) {
+  var s = String(value || "").replace(/^\s+|\s+$/g, "").toLowerCase()
+  return AUTH_ORDERS.indexOf(s) === -1 ? "" : s
+}
+
+// `auth-turn pam-settings` output -> {order, orderReady, pin, pinOnReady, pinOffReady, keyPin, keyPlug}
+// ("" / false / "unknown" for anything unexpected).
+function authProbe(text) {
+  var d = {}
+  try { d = JSON.parse(String(text || "")) || {} } catch (e) { d = {} }
+  return {order: AUTH_ORDERS.indexOf(d.order) === -1 ? "" : d.order, orderReady: d.orderReady === true,
+          pin: ["required", "off"].indexOf(d.pin) === -1 ? "" : d.pin, pinOnReady: d.pinOnReady === true,
+          pinOffReady: d.pinOffReady === true,
+          keyPin: ["set", "unset"].indexOf(d.keyPin) === -1 ? "unknown" : d.keyPin,
+          keyPlug: typeof d.keyPlug === "string" ? d.keyPlug.substring(0, 200) : ""}
+}
+
+// The next thing to do, or {kind: ""}: {kind: "run", key, value, command} or {kind: "notify", key,
+// value, notice}. `attempted` holds the value each key was last acted on, `applied` what this shell
+// applied successfully; the runner records both, so nothing repeats (no retry loop) and each
+// setting is decided on its own (the order first, then the PIN: neither waits for the other).
+function nextAuthStep(o) {
+  o = o || {}
+  var p = o.probe || authProbe("")
+  var done = o.attempted || {}
+  if (o.active) return {kind: ""}
+  var order = authOrderSetting((o.settings || {}).order)
+  if (order !== "" && p.order !== "" && order !== p.order && p.orderReady && done.order !== order)
+    return {kind: "run", key: "order", value: order, command: [PKEXEC, APPLY_HELPER, "--order", order]}
+  return nextPinStep(o)
+}
+
+// The notifier's argv for one notice (the summary is plain text: flattened; the body is escaped,
+// only its own "\n" breaks a line); `options` (such as ["-t", "30000"]) go before the text.
+function notifyCommand(urgency, summary, body, options) {
+  return [NOTIFY, "--app-name", NOTIFY_APP, "-u", String(urgency)].concat(options || [], [flattenText(summary), escapeStyled(body)])
+}
+
+// The result notification of one helper run (exit -1: it could not be started).
+function authStepNotice(step, exitCode) {
+  var command = (step.command || []).slice(1).join(" ")
+  if (exitCode === 0 && step.key === "order")
+    return {urgency: "normal", summary: (step.value === "key-first" ? "Security key" : "Fingerprint") + " first for polkit",
+            body: "The order in /etc/pam.d/polkit-1 now follows [polkit] auth-order."}
+  if (exitCode === 0 && step.key === "pin")
+    return {urgency: "normal", summary: "Security key PIN on for polkit",
+            body: "The pam_u2f line in /etc/pam.d/polkit-1 now asks for the PIN ([polkit] security-key-pin)."}
+  return {urgency: "critical", summary: "Could not change the polkit sign-in settings",
+          body: command + (exitCode < 0 ? " could not be started" : " exited " + exitCode) +
+                ". It is not tried again until the setting changes; install.py install --system --check says why."}
+}
+
+if (typeof module !== "undefined") {
+  Object.assign(module.exports, {
+    APPLY_HELPER: APPLY_HELPER,
+    PKEXEC: PKEXEC,
+    NOTIFY: NOTIFY,
+    notifyCommand: notifyCommand,
+    authOrderSetting: authOrderSetting,
+    authProbe: authProbe,
+    nextAuthStep: nextAuthStep,
+    authStepNotice: authStepNotice
+  })
+}
+
+// ---- spec v2.5/v2.6: the polkit PIN ([polkit] security-key-pin in the user's shell.toml) --------
+// The tries line under the PIN field: the SSH card's wording (AskpassModel.pinNote, a twin the model
+// test compares), only with exactly one key plugged in.
+function pinTriesNote(retries, keyCount) {
+  var n = Number(retries)
+  if (!isFinite(n) || n < 0 || keyCount !== 1) return {text: "", level: "none"}
+  if (n <= 1) return {text: "Last try: wrong PIN erases key's logins", level: "critical"}
+  if (n <= 3) return {text: "Only " + n + " PIN tries left", level: "warn"}
+  return {text: n + " PIN tries left", level: "muted"}
+}
+
+// PAM moved on after a PIN answer: a failure, a prompt that is not a PIN (pam_u2f gave up and
+// pam_unix asks for the password), or the fingerprint reader's message (key first with a reader:
+// pam_fprintd runs next and only says "Place your finger..."). pam_u2f's own touch request after
+// a right PIN is none of these. The companion then re-reads the tries ("pin-failed").
+function pinAnswerFailed(o) {
+  o = o || {}
+  if (!o.pinSubmitted) return false
+  if (o.failed) return true
+  if (o.responseRequired && !promptLooksSecurityKeyPin(o.prompt)) return true
+  return String(o.message || "") !== "" && promptLooksFingerprint(o.message)
+}
+
+var PIN_SETTINGS = ["required", "off"]
+var PIN_OFF_HELPER = "/usr/local/lib/omarchy-auth-prompts/bin/auth-prompts-pin-off"
+
+// The setting: "required", "off", or "" (unset or anything else: leave the file alone).
+function pinSetting(value) {
+  var s = String(value || "").replace(/^\s+|\s+$/g, "").toLowerCase()
+  return PIN_SETTINGS.indexOf(s) === -1 ? "" : s
+}
+
+// The PIN's next step (nextAuthStep's second half; the order is decided on its own before it).
+// - "required" wanted, the file off:
+//   - turned off since this shell turned it on: a drift notice, never a silent re-apply;
+//   - the plugged-in key has no PIN (its latest reading, this plug): a refusal notice, once per plug
+//     and reading, and the plugin keeps checking, so a PIN set later is applied;
+//   - otherwise, when the passwordless helper would succeed: run it, once per value.
+// - "off" wanted, the file requiring it: that weakens authentication, so the plugin never runs it:
+//   a notice says how an administrator turns it off (auth-prompts-pin-off), once.
+function nextPinStep(o) {
+  var p = o.probe || authProbe("")
+  var done = o.attempted || {}
+  var applied = o.applied || {}
+  var want = pinSetting((o.settings || {}).pin)
+  if (want === "" || p.pin === "" || want === p.pin) return {kind: ""}
+  if (want === "off") {
+    if (done.pinOff === "notified") return {kind: ""}
+    return {kind: "notify", key: "pinOff", value: "notified", notice: {urgency: "normal",
+      summary: "Turning the polkit PIN off needs an administrator",
+      body: p.pinOffReady ? "[polkit] security-key-pin is off, but polkit still asks for the security key PIN. Run: pkexec-queued " + PIN_OFF_HELPER
+                          : "[polkit] security-key-pin is off, but polkit still asks for the security key PIN, and the helper is not installed: install.py install --system"}}
+  }
+  if (applied.pin === "required") {
+    if (done.pinDrift === "notified") return {kind: ""}
+    return {kind: "notify", key: "pinDrift", value: "notified", notice: {urgency: "critical",
+      summary: "The polkit PIN was turned off outside your settings",
+      body: "/etc/pam.d/polkit-1 no longer asks for the security key PIN although [polkit] security-key-pin is required. It is not turned back on silently: find out who changed it, then restart the shell to apply the setting again."}}
+  }
+  if (p.keyPin === "unset") {
+    var refusal = p.keyPlug + "|unset"
+    if (done.pinRefused === refusal) return {kind: ""}
+    return {kind: "notify", key: "pinRefused", value: refusal, notice: {urgency: "critical",
+      summary: "Polkit PIN not turned on: your security key has no PIN",
+      body: "Set a PIN on the key (ykman fido access change-pin), then use the key once (an ssh login). The setting is applied as soon as its reading shows a PIN."}}
+  }
+  if (p.pinOnReady && done.pin !== "required")
+    return {kind: "run", key: "pin", value: "required", command: [PKEXEC, APPLY_HELPER, "--pin", "required"]}
+  return {kind: ""}
+}
+
+// The PIN setting changed: what was applied or attempted for the old value no longer counts (no false
+// drift alarm after off -> required). Returns a copy without the PIN's keys.
+function forgetPin(map) {
+  var out = Object.assign({}, map || {})
+  delete out.pin
+  delete out.pinDrift
+  return out
+}
+
+// A refusal is waiting for the key's reading to change: the plugin keeps checking.
+function pinRefusalPending(o) {
+  var p = (o || {}).probe || authProbe("")
+  return pinSetting(((o || {}).settings || {}).pin) === "required" && p.pin === "off" && p.keyPin === "unset"
+}
+
+if (typeof module !== "undefined") {
+  Object.assign(module.exports, {
+    PIN_OFF_HELPER: PIN_OFF_HELPER,
+    pinTriesNote: pinTriesNote,
+    pinAnswerFailed: pinAnswerFailed,
+    pinSetting: pinSetting,
+    nextPinStep: nextPinStep,
+    pinRefusalPending: pinRefusalPending,
+    forgetPin: forgetPin
+  })
 }

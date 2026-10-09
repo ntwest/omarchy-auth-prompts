@@ -338,3 +338,134 @@ once they have the patched Quickshell), sending anything upstream, `sudo`.
   (a root-owned copy).
 - A security key held in `ssh-agent` would make our own login's `ssh-sk-helper` look external; not
   used on this machine, documented as a limit.
+
+## Amendment v2.2: fingerprint (approved by the user, 2026-10-07)
+
+### A fingerprint reader for polkit (`pam_fprintd`)
+
+Omarchy's fingerprint setup (`omarchy-setup-security-fingerprint`, migration `1784818437.sh`) puts a clamshell
+gate and `pam_fprintd` at the top of `/etc/pam.d/polkit-1`:
+
+```
+auth  [success=1 default=ignore]  pam_exec.so quiet /usr/bin/omarchy-hw-laptop-closed
+auth  sufficient                  pam_fprintd.so
+auth  sufficient                  pam_u2f.so cue authfile=/etc/fido2/fido2      (when FIDO2 is set up too)
+auth  required                    pam_unix.so
+```
+
+- With a reader set up, our waiter line goes **first**, above the clamshell gate, so a fingerprint request
+  also waits its turn and is held back while another prompt or program has its turn.
+- A cancelled request must skip every module that asks the user: our line becomes
+  `[success=N default=ignore]` with N the number of lines of the shape below it (3 with gate + fprintd + u2f or
+  u2f + gate + fprintd, 2 with gate + fprintd, 1 with u2f alone). The installer computes N.
+- The shared PAM rule (`waiter_before_u2f`, renamed to fit) accepts exactly these known sequences after our
+  line: `[gate, fprintd, u2f]`, `[u2f, gate, fprintd]` (FIDO2 set up after the reader, or the v2.4 key-first
+  order), `[gate, fprintd]`, `[u2f]`, with N matching; comments and blank lines skipped;
+  anything else (another module in between, a second copy of our line, an include, a different N) → the
+  waiter falls back (exit 1) and cards never hide. `talker_first` no longer refuses `pam_fprintd` when it is
+  part of a known sequence below our line; it still refuses any talker above our line.
+- The installer's preconditions, dry run, backup, post-conditions and line-only uninstall apply unchanged;
+  `pam_edit` recognises the four shapes and refuses others. Test samples: Omarchy's real fingerprint-only,
+  FIDO2-only and fingerprint+FIDO2 files (built from its setup scripts).
+- The card: waiting → no window; turn → the polkit card's existing fingerprint mode. Mid-request rules apply
+  to the security key only (a reader is not a FIDO device); key scans ignore the reader.
+- `install --system --check` reports which shape is installed.
+
+### Security keys with a fingerprint sensor (e.g. YubiKey Bio)
+
+- `fido2-token -I` reports `bioEnroll` in `options` and a number for `uv retries` on such keys. The gate's
+  existing key reading records `bio: true` and `uv_retries` in the turn entry and in the per-plug state file
+  (`pin-retries.json`, same plug identity rules).
+- SSH card: when the reading says bio, the touch view says "Scan your finger on the key" (one key) and the tries
+  line counts fingerprint tries ("N fingerprint tries left"); without bio, today's wording.
+- polkit card: it never opens the key; the companion reads the per-plug state file for the plugged-in key's
+  latest gate reading (same single-key rule as the tries line) and passes `bio` to the card; no reading →
+  generic "Touch your security key".
+- Not testable live on this machine (no bio key): covered by stub key readings and card model tests.
+
+## Amendment v2.3: no show-then-hide flash (approved by the user, 2026-10-07)
+
+Replaces the v2.1 line "the card is shown until the companion has claimed its helper and seen its waiter running; it
+may therefore show briefly and then hide". The card now stays hidden (no window, no keyboard grab) for up to
+**0.3 s** after a request starts while the companion confirms; then:
+- confirmed waiting (measured ≈ 0.1 s) → it never appears;
+- any PAM conversation event first → shown at once (the invariant is unchanged);
+- no confirmation within 0.3 s (companion slow, missing, or the waiter not seen running) → shown, as before.
+This is safe because the installer requires `pam_u2f … cue` (a key that wants a touch always sends a PAM message,
+which shows the card) and pam_fprintd prompts through PAM too.
+
+## Amendment v2.4: configurable key / fingerprint order (approved by the user, 2026-10-07)
+
+- Setting: `~/.config/omarchy/shell.toml`, `[polkit] auth-order = "key-first" | "finger-first"`. Unset: the order
+  in `/etc/pam.d/polkit-1` is left as it is.
+- Applying it needs no password per change: `install --system` (when both a key and a reader are set up) installs a
+  root-owned helper `/usr/local/lib/omarchy-auth-prompts/bin/auth-prompts-apply` and a polkit action
+  `org.ntw.auth-prompts.apply` (policy file in `/usr/share/polkit-1/actions/`, `exec.path` = the helper,
+  `allow_active` = yes, `allow_inactive`/`allow_any` = auth_admin); v2.6 adds `auth-prompts-pin-off` behind
+  `org.ntw.auth-prompts.pin-off`. For the order the helper takes exactly `--order key-first|finger-first`; it reorders only the known lines (the `pam_u2f` line against the clamshell gate +
+  `pam_fprintd` pair), rewrites our line's N, and keeps the installer's safety: refuse unknown shapes, temp + fsync +
+  rename + dir fsync, a backup, post-conditions with restore. Any other argument or shape: exit non-zero, no change.
+- Trigger: when the polkit plugin sees `auth-order` differ from the file's current order (`auth-turn pam-order`
+  reads the world-readable file; v2.6: `auth-turn pam-settings`), it runs `pkexec <helper> --order <order>` once (no card: allow_active) and notifies the
+  result; a failure is a notification, never a retry loop. `install --system --check` reports a mismatch.
+- Uninstall removes our line, the helper and the policy file; it leaves the chosen order.
+- The upstream idea (Omarchy owning the PAM files and rendering them from a profile, like authselect) is documented
+  in `docs/proposals/omarchy-pam-profiles.md`, not built here.
+
+## Amendment v2.5: C3 folded in — optional polkit PIN (approved by the user, 2026-10-07)
+
+- Setting: `~/.config/omarchy/shell.toml`, `[polkit] security-key-pin = "required" | "off"`. Unset: the file is left
+  as it is. "required" = `pinverification=1` on the `pam_u2f` line; the line stays `sufficient`, so the password
+  stays the fallback (two-factor and key-only modes are out of scope).
+- Applying it: the v2.4 helper becomes `auth-prompts-apply --order key-first|finger-first --pin required|off`
+  (either option alone allowed; nothing else), behind the same polkit action (`allow_active` yes). v2.6 moves
+  turning it off to `auth-prompts-pin-off` (`org.ntw.auth-prompts.pin-off`, auth_admin); `auth-prompts-apply`
+  takes only `--pin required`. It adds or
+  removes exactly the `pinverification=1` option on the `pam_u2f` line and changes nothing else on it; same safety
+  as v2.4. The plugin applies a mismatch between `shell.toml` and the file once, never while a polkit request is
+  active, and notifies the result.
+- Refusal: turning the PIN on is refused (notification, no change) when the plugged-in key reports no PIN set
+  (`clientPin` false in the key reading); the check uses the gate's or companion's latest reading of that plug.
+- polkit card with a PIN: its existing PIN mode (key glyph, "Security key PIN"). At the request's turn, with exactly
+  one FIDO key plugged in, the companion reads the key's tries (`fido2-token -I`, no PIN, no touch; safe because the
+  request holds the turn) before reporting `turn`, and the card shows the tries line under the field, worded like the
+  SSH card (warn at 3, critical at 1).
+- Wrong PIN on polkit: when the flow fails after a PIN answer, the companion keeps the turn, re-reads the tries
+  (same plug identity, else skip) and posts `Wrong PIN for your security key: N tries left` (+ the replug reminder at
+  N <= 3), as the SSH watchdog does.
+- Uninstall removes the helper and the policy; it leaves the file's PIN setting as it is.
+
+## Amendment v2.6: helper authorization (controller rulings on the addendum's red-team review, 2026-10-07)
+
+Replaces the v2.4/v2.5 single helper and action.
+
+- **Split by security direction.** `org.ntw.auth-prompts.apply` (`allow_active` yes) runs `auth-prompts-apply`,
+  which may only apply the order (`--order key-first|finger-first`) and turn the PIN **on** (`--pin required`).
+  Its `--pin off` exits 2. `org.ntw.auth-prompts.pin-off` (`auth_admin` for any, inactive and active) runs a
+  separate program, `auth-prompts-pin-off` (no arguments), the only way to turn the PIN off. The program
+  pkexec ran (its realpath matched the action's `exec.path`) fixes what a run may do. No argument or
+  environment is trusted. Each action's policy file is installed only while its helper could change something: `apply` needs an order to choose or a PIN to turn on, and `pin-off` is installed whenever the file has a single `sufficient` `pam_u2f` in a known shape (whether or not the PIN is on now, so an administrator can always turn it off).
+- **The plugin never weakens anything.** It never runs `auth-prompts-pin-off`: with `security-key-pin = "off"`
+  and the file requiring the PIN, it posts the admin command. Drift, meaning a PIN this shell turned on that is
+  off again, gets a critical notification and is not re-applied silently (a shell restart applies the setting
+  again).
+- **Settings** are read from the user's own `~/.config/omarchy/shell.toml` only (`Color.userShellValues`),
+  never from the theme-merged values.
+- **Order and PIN are checked and applied independently.** Neither blocks the other. The PIN applies on a
+  FIDO2-only file, which has no order.
+- **No surprise admin card.** The plugin first asks `auth-turn pam-settings` (as the user: the world-readable
+  PAM file, the helper's own refusals, and its policy and program installed). It runs `/usr/bin/pkexec` only
+  when the helper would succeed. `auth-turn pam-settings` replaces `pam-order`.
+- **A PIN refusal** (the key reports no PIN) is said once per plug and reading. It is re-checked while pending
+  and at every request end, so a PIN set later is applied.
+- **Helper safety:**
+  - A root-only lock (`/var/lib/omarchy-auth-prompts/apply.lock`) covers read, check, write and re-check, in the
+    helpers and the installer.
+  - Temp files are unique, the restore failure is reported, and the newest 10 backups are kept.
+  - Reads and writes are UTF-8.
+  - The shapes require `pam_u2f` to be `auth sufficient`.
+  - `auth-prompts-pin-off` refuses while a credential in the authfile carries `+pin`.
+- **Wrong PIN, key first with a reader:** the fingerprint reader's message after a PIN answer also counts as
+  "PAM moved on", so the companion re-reads the tries at once.
+
+Wording change found live (2026-10-07, user): the waiting notification's body was too long, and Omarchy's toast cut off "Click to cancel". The body now starts with a short first line and puts the action last, after a line break: `Security key in use by Brave. Click to cancel.` / `Waiting for <blocker> to finish. Click to cancel.` / `Waiting for its turn. Click to cancel.`, then `\n` and the request's action (for example `Authorize running '/usr/bin/true'`). The browser/non-browser hint sentence (the `Finish or close Brave's security-key window.` wording quoted under Wording above) is dropped.

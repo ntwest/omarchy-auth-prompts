@@ -1,6 +1,7 @@
 #!/usr/bin/python3 -I
 """Contact sheet of every auth card: each SSH and polkit state previewed on a plain backdrop,
-screenshotted, cropped and assembled into one labelled sheet.
+screenshotted, cropped and assembled into one labelled sheet, followed by the C2 notification and
+terminal texts (waiting, limit, taken mid-request, wrong PIN) rendered as text tiles.
 
 Uses the plugins' preview hooks (ntw.ssh-askpass `"preview": true`, `omarchy-shell ntw.polkit
 preview`): no reply, no input, no real request. Refuses while a real prompt may be live. Needs the
@@ -18,6 +19,12 @@ import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
+
+sys.path[:0] = [str(Path(__file__).resolve().parent.parent / d) for d in ("lib",)]
+
+import events  # noqa: E402
+import notices  # noqa: E402
+from turns import Entry, KeyBusy, PolkitEntry, Verdict  # noqa: E402
 
 BACKDROP = (760, 520)  # logical px; PREVIEW_BACKDROP in both plugins' models
 SETTLE = 1.0  # seconds a card gets to draw before the screenshot
@@ -60,6 +67,10 @@ CARDS: list[Card] = [
     _ssh("SSH: PIN, plain label", labelStyle="plain"),
     _ssh("SSH: touch, one key", mode="touch", prompt="Confirm user presence for key ED25519-SK"),
     _ssh("SSH: touch, two keys", mode="touch", prompt="Confirm user presence for key ED25519-SK", keyCount=2),
+    _ssh("SSH: fingerprint key", mode="touch", prompt="Confirm user presence for key ED25519-SK", bio=True,
+         uvRetries=3),
+    _ssh("SSH: fingerprint key, last try", mode="touch", prompt="Confirm user presence for key ED25519-SK",
+         bio=True, uvRetries=1),
     _ssh("SSH: waiting for the key", waiting=True),
     _ssh("SSH: host-key question", mode="text", prompt=HOST_KEY),
     _ssh("SSH: key passphrase", mode="text", prompt=f"Enter passphrase for key '{KEY}': "),
@@ -76,13 +87,67 @@ CARDS: list[Card] = [
     _polkit("polkit: security key PIN", mode="pin"),
     _polkit("polkit: touch, one key", mode="key", deviceCount=1),
     _polkit("polkit: touch, two keys", mode="key", deviceCount=2),
+    _polkit("polkit: fingerprint key", mode="key", deviceCount=1, bio=True),
     _polkit("polkit: waiting for the key", mode="waiting"),
     _polkit("polkit: key held by ssh", mode="waiting", otherHolder="ssh"),
     _polkit("polkit: cancelled request holds the key", mode="waiting",
             orphanLabel="Authorize running '/usr/bin/true'"),
     _polkit("polkit: fingerprint", mode="fingerprint"),
     _polkit("polkit: plain label", mode="password", labelStyle="plain"),
+    _polkit("polkit: password, someone queued", mode="password",
+            queue=[{"state": "waiting", "label": SSH_HOST, "requester": "claude (pid 4711) in foot"}]),
 ]
+
+
+POLKIT_LIMIT, SSH_LIMIT = 60, 120   # seconds; settings' polkit_limit and turn_timeout defaults
+POLKIT_ENTRY: PolkitEntry = {"v": 2, "seq": 9, "kind": "polkit", "state": "waiting",
+                             "label": "Authorize running '/usr/bin/true'", "requester": "bash (pid 9120) in foot",
+                             "pid": 1, "pid_start": 1, "agent": [1, 1], "links": None, "helpers": [], "since": 0.0,
+                             "deadline": 60.0, "cancelled": False, "token": "auth-7f3a"}
+SSH_ENTRY: Entry = {"v": 1, "seq": 4, "kind": "ssh", "state": "waiting", "label": SSH_HOST,
+                    "requester": "claude (pid 4711) in foot", "pid": 1, "pid_start": 1, "token": "auth-0b1c"}
+
+
+@dataclass(frozen=True)
+class Notice:
+    title: str
+    summary: str
+    body: str
+
+
+def _body(entry: PolkitEntry | Entry, detail: str = "", terminal: str = "") -> str:
+    """The notification body the code writes, then (ssh) the terminal line the user sees beside it."""
+    text = events.body_text(notices.action(entry), entry["requester"], detail)
+    return f"{text}\n{terminal}" if terminal else text
+
+
+def notice_tiles() -> list[Notice]:
+    """Every C2 notification and terminal text, from the code that writes them (lib/notices.py, lib/events.py)."""
+    pk, ssh = POLKIT_ENTRY, SSH_ENTRY
+    brave = Verdict(ready=False, place=1, busy=KeyBusy("Brave", "Brave (brave, pid 4120)", browser=True))
+    tool = Verdict(ready=False, place=1, busy=KeyBusy("fido2-token", "fido2-token (fido2-token, pid 77)"))
+    behind = Verdict(ready=False, place=2, ahead=ssh)
+    return [
+        Notice("polkit waiting: Brave", notices.waiting_summary(pk, 1), notices.waiting_body(pk, brave)),
+        Notice("polkit waiting: 2nd in line", notices.waiting_summary(pk, 2), notices.waiting_body(pk, behind)),
+        Notice("ssh waiting: fido2-token", notices.waiting_summary(ssh, 1), notices.waiting_body(ssh, tool)),
+        Notice("polkit limit", notices.limit_summary(pk, brave, POLKIT_LIMIT), _body(pk)),
+        Notice("ssh limit", notices.limit_summary(ssh, brave, SSH_LIMIT),
+               _body(ssh, terminal=notices.gave_up_line(ssh["label"], SSH_LIMIT))),
+        Notice("polkit interrupted", notices.taken_summary(pk, "Brave"), _body(pk)),
+        Notice("ssh interrupted", notices.taken_summary(ssh, "Brave"),
+               _body(ssh, terminal=notices.taken_line("Brave"))),
+        Notice("wrong PIN", notices.wrong_pin_summary(7), _body(ssh, notices.replug_detail(7))),
+        Notice("wrong PIN, replug", notices.wrong_pin_summary(notices.REPLUG_AT),
+               _body(ssh, notices.replug_detail(notices.REPLUG_AT))),
+        Notice("terminals while waiting", notices.gate_line(ssh["label"], brave), notices.pkexec_line(brave)),
+    ]
+
+
+def render_notice(n: Notice, path: Path) -> None:
+    text = f"{n.summary}\n\n{n.body}".lstrip("@")   # caption: reads a file for a leading @
+    _run("magick", "-size", f"{BACKDROP[0]}x220", "-background", "#262626", "-fill", "#eeeeee",
+         "-font", "Adwaita-Sans", "-pointsize", "20", f"caption:{text}", str(path))
 
 
 def window_border(gradient: str) -> str:
@@ -155,6 +220,10 @@ def main(argv: list[str]) -> int:
             time.sleep(0.3)
         tiles += ["-label", card.title, str(tile)]
         print(f"  {i:2d}/{len(CARDS)} {card.title}")
+    for i, n in enumerate(notice_tiles(), len(CARDS) + 1):
+        tile = out / f"{i:02d}-notice.png"
+        render_notice(n, tile)
+        tiles += ["-label", n.title, str(tile)]
     sheet = out / "contact-sheet.png"
     _run("magick", "montage", *tiles, "-tile", "4x", "-geometry", "+12+12", "-background", "#1a1a1a", "-font", "Adwaita-Mono",
          "-fill", "#dddddd", "-pointsize", "18", str(sheet))

@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 import os
+import subprocess
 import sys
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass, is_dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -35,6 +37,11 @@ TEST_VARS = (
     "OMARCHY_AUTH_TURN_TIMEOUT", "OMARCHY_AUTH_TURN_LOCK_WAIT", "OMARCHY_AUTH_TURN_POLL",
     "OMARCHY_AUTH_TURN_WAITER_POLL", "OMARCHY_AUTH_ASKPASS_REPLY",
     "OMARCHY_AUTH_ASKPASS_TOUCH_DELAY", "SSH_ASKPASS", "SSH_ASKPASS_REQUIRE", "NOTIFY_SOCKET",
+    "OMARCHY_AUTH_PROMPTS_SYSTEMCTL", "OMARCHY_AUTH_PROMPTS_PKEXEC_QUEUED", "OMARCHY_AUTH_TURN_KEY_SCAN",
+    "OMARCHY_AUTH_TURN_NOTICE_GRACE", "OMARCHY_AUTH_TURN_POLKIT_LIMIT", "OMARCHY_AUTH_TURN_CLAIM_WAIT",
+    "OMARCHY_AUTH_TURN_TOMBSTONE_MAX", "OMARCHY_AUTH_TURN_CANCEL_ACK", "OMARCHY_AUTH_PROMPTS_PAM_FILE",
+    "OMARCHY_AUTH_PROMPTS_PACMAN_LOCAL", "OMARCHY_AUTH_PROMPTS_POLKIT_HELPER",
+    "OMARCHY_AUTH_PROMPTS_SYSTEM_ROOT",
 )
 
 
@@ -127,5 +134,181 @@ def fake(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> FakeSystem:
     monkeypatch.setattr(fido_locks, "SYSFS_HIDRAW", str(system.sys_hidraw))
     monkeypatch.setattr(fido_locks, "DEV_DIR", str(system.dev))
     monkeypatch.setattr(fido_locks, "PROC", str(system.proc))
+    monkeypatch.setattr(fido_locks, "LOCKS_PATH", str(system.proc / "locks"))
+    (system.proc / "locks").write_text("")
     monkeypatch.setattr(procs, "PROC", str(system.proc))
     return system
+
+
+HELPER_UNIT_CAT = """# /usr/lib/systemd/system/polkit-agent-helper@.service
+[Unit]
+Description=Authorization Manager Agent Helper
+
+[Service]
+Type=oneshot
+DeviceAllow=/dev/null rw
+DevicePolicy=strict
+ExecStart=/usr/lib/polkit-1/polkit-agent-helper-1 --socket-activated
+SuccessExitStatus=2
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+LimitMEMLOCK=0
+MemoryDenyWriteExecute=yes
+NoNewPrivileges=yes
+PrivateDevices=yes
+PrivateNetwork=yes
+PrivateTmp=yes
+ProtectControlGroups=yes
+ProtectHome=yes
+ProtectSystem=strict
+RestrictAddressFamilies=AF_UNIX
+SystemCallFilter=@system-service
+UMask=0077
+
+# /usr/lib/systemd/system/polkit-agent-helper@.service.d/pam-u2f.conf
+# Relax polkit-agent sandbox permissions for accessing hardware keys
+[Service]
+ProtectHome=read-only
+PrivateDevices=no
+DeviceAllow=/dev/urandom r
+DeviceAllow=char-hidraw rw
+"""
+
+
+def systemctl_stub(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, active: bool = True,
+                   protect_home: str = "read-only") -> Path:
+    """A systemctl for tests: is-active for the helper socket, show for the helper's sandbox,
+    cat for its unit and drop-ins. Never the real one."""
+    cat = tmp_path / "systemctl-cat.txt"
+    cat.write_text(HELPER_UNIT_CAT)
+    script = tmp_path / "systemctl"
+    script.write_text(
+        "#!/bin/sh\n"
+        'case "$1" in\n'
+        f'  is-active) echo {"active" if active else "inactive"} ;;\n'
+        f'  show) printf "ProtectControlGroups=yes\\nProtectHome={protect_home}\\nProtectProc=default\\n" ;;\n'
+        f'  cat) cat {cat} ;;\n'
+        "esac\n")
+    script.chmod(0o755)
+    monkeypatch.setenv("OMARCHY_AUTH_PROMPTS_SYSTEMCTL", str(script))
+    return script
+
+
+# ---- the root PAM waiter, run in a child exactly as pam_exec sees it ------------------------------
+# Every test run of the waiter goes through run_waiter_child: the waiter reads no environment for
+# paths, so its Config comes from the test, and syslog is a trap (exit 99) so a run that would log
+# to the real journal fails the test that made it. Executing bin/auth-turn-pam directly would run
+# Config.real(): the real /etc/pam.d and the real journal (tests/test_pam_waiter.py guards this).
+SYSLOG_TRAP_EXIT = 99
+WAITER_CHILD = (
+    "import json, os, runpy, sys, syslog\n"
+    "def _trap(*_a, **_k):\n"
+    f"    os._exit({SYSLOG_TRAP_EXIT})\n"
+    "syslog.openlog = syslog.syslog = _trap\n"
+    "sys.path[:0] = json.loads(sys.argv[1])\n"
+    "import pam_waiter as w\n"
+    "_cfg = w.Config(**json.loads(sys.argv[2]))\n"
+    "_launcher = sys.argv[3]\n"
+    "{extra}\n"
+    "if _launcher:\n"
+    "    _real = w.main\n"
+    "    w.main = lambda cfg=None: _real(_cfg)\n"
+    "    runpy.run_path(_launcher, run_name='__main__')\n"
+    "else:\n"
+    "    w.main(_cfg)\n"
+)
+
+
+def waiter_child_argv(cfg: object, *, paths: list[Path] | None = None, launcher: Path | None = None,
+                      extra: str = "") -> list[str]:
+    """The argv of a waiter child: `cfg` is a pam_waiter.Config (asdict-able), `paths` go in front
+    of sys.path (the repo's lib and polkit-dialog by default, or an installed copy's lib), and
+    `launcher` (a bin/auth-turn-pam) is run with its main() bound to `cfg`."""
+    assert is_dataclass(cfg)
+    assert not isinstance(cfg, type)
+    fields = asdict(cfg)
+    assert not str(fields["pam_dir"]).startswith("/etc"), "a test waiter never reads the real /etc/pam.d"
+    dirs = [str(p) for p in (paths if paths is not None else [LIB, DIALOG])]
+    return ["/usr/bin/python3", "-I", "-c", WAITER_CHILD.replace("{extra}", extra), json.dumps(dirs),
+            json.dumps(fields), str(launcher or "")]
+
+
+def run_waiter_child(cfg: object, *, paths: list[Path] | None = None, launcher: Path | None = None,
+                     extra: str = "", env: dict[str, str] | None = None, timeout: float = 10) -> int:
+    """The waiter's exit status as pam_exec sees it: the exit code, or -signal. `env` is added to
+    the child's environment (pam_exec sets PAM_USER, PAM_SERVICE, ...)."""
+    done = subprocess.run(waiter_child_argv(cfg, paths=paths, launcher=launcher, extra=extra),
+                          capture_output=True, timeout=timeout, check=False,
+                          env=None if env is None else {**os.environ, **env})
+    return done.returncode
+
+
+# ---- /etc/pam.d/polkit-1 as Omarchy writes it (spec v2.2) ------------------------------------
+# Built the way /usr/share/omarchy/bin/omarchy-setup-security-fido2 and -fingerprint (and migration
+# 1784818437.sh) build it: a fresh file from the script's heredoc when there is none, else its sed
+# edits on the file that is there, in the order the user ran them.
+OMARCHY_GATE = "auth      [success=1 default=ignore] pam_exec.so quiet /usr/bin/omarchy-hw-laptop-closed"
+OMARCHY_FPRINTD = "auth      sufficient pam_fprintd.so"
+OMARCHY_U2F = "auth      sufficient pam_u2f.so cue authfile=/etc/fido2/fido2"
+# C3's optional polkit PIN, and the same options in other orders and spacing: only `cue` is required.
+U2F_WITH_OPTIONS = (
+    "auth      sufficient pam_u2f.so cue pinverification=1 authfile=/etc/fido2/fido2",
+    "auth sufficient pam_u2f.so authfile=/etc/fido2/fido2 pinverification=1 cue",
+    "auth\tsufficient\t/usr/lib/security/pam_u2f.so  debug cue  pinverification=1  authfile=/etc/fido2/fido2",
+)
+OMARCHY_REST = ("auth      required pam_unix.so\n\naccount   required pam_unix.so\npassword  required pam_unix.so\n"
+                "session   required pam_unix.so\n")
+
+
+def omarchy_setup_fido2(text: str | None) -> str:
+    """setup_pam_config of omarchy-setup-security-fido2 (polkit part): `sed -i '1i <u2f>'`."""
+    if text is None:
+        return f"{OMARCHY_U2F}\n{OMARCHY_REST}"
+    return text if "pam_u2f.so" in text else f"{OMARCHY_U2F}\n{text}"
+
+
+def omarchy_setup_fingerprint(text: str | None) -> str:
+    """setup_pam_config of omarchy-setup-security-fingerprint (polkit part): `sed -i '1i <fprintd>'`,
+    then the gate inserted before every pam_fprintd line (as the migration does for old setups)."""
+    if text is None:
+        return f"{OMARCHY_GATE}\n{OMARCHY_FPRINTD}\n{OMARCHY_REST}"
+    if "pam_fprintd.so" not in text:
+        text = f"{OMARCHY_FPRINTD}\n{text}"
+    if "omarchy-hw-laptop-closed" not in text:
+        text = "".join(f"{OMARCHY_GATE}\n{line}" if "pam_fprintd.so" in line else line
+                       for line in text.splitlines(keepends=True))
+    return text
+
+
+FIDO2_ONLY = omarchy_setup_fido2(None)
+FINGERPRINT_ONLY = omarchy_setup_fingerprint(None)
+FINGERPRINT_AND_FIDO2 = omarchy_setup_fingerprint(FIDO2_ONLY)          # FIDO2 first, then the reader
+# The other order puts pam_u2f above the gate: a known shape of its own ("fido2+fingerprint").
+FIDO2_AFTER_FINGERPRINT = omarchy_setup_fido2(FINGERPRINT_ONLY)
+# A fingerprint setup from before the migration added the gate: pam_fprintd alone on top.
+FINGERPRINT_BEFORE_GATE = f"{OMARCHY_FPRINTD}\n{FIDO2_ONLY}"
+
+
+def pam_lands_on(text: str, line: str, status: int) -> str:
+    """Linux-PAM's next entry of the auth stack after `line` (only `auth`/`-auth` lines are entries of
+    it; blanks and comments are not): its `[success=N default=ignore]` jumps over the next N entries
+    when the module returns PAM_SUCCESS (pam_exec: exit 0), and `default=ignore` goes on to the next
+    one for anything else. The module of the entry it lands on, or "bad jump" when the jump runs past
+    the end of the auth stack (PAM would fail the stack)."""
+    import re
+
+    import pam_waiter
+
+    entries = [x for x in pam_waiter.stack_lines(text)
+               if (f := pam_waiter.pam_fields(x)) is not None and f[0] in ("auth", "-auth")]
+    fields = pam_waiter.pam_fields(line)
+    assert fields is not None
+    jump = re.fullmatch(r"\[success=(\d+) default=ignore\]", fields[1])
+    assert jump is not None
+    at = entries.index(line) + 1 + (int(jump[1]) if status == 0 else 0)
+    if at >= len(entries):
+        return "bad jump"
+    landing = pam_waiter.pam_fields(entries[at])
+    assert landing is not None
+    return landing[2].rsplit("/", 1)[-1]

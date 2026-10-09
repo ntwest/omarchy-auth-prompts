@@ -3,6 +3,13 @@
 Always returns 1 ("no match"), so the Match block never applies settings; any error, Ctrl-C
 included, also returns 1, so a broken gate leaves ssh exactly as without it. An entry registered
 before an error is removed again.
+
+It waits until the ready rule (turns.ready) lets its entry go: no live entry ahead or holding its
+turn, no outside program holding the key's lock or having it open (keyuse), no unlisted polkit
+helper. While it waits, the terminal says why, and after `notice_grace` a critical notification
+does; a click on it (auth-turn cancel) stops the ssh. At `turn_timeout` of total waiting the ssh is
+stopped and the user told who had the key. The gate records itself in the entry's `owners`, so its
+own fido2-token read is never mistaken for another program's.
 """
 
 from __future__ import annotations
@@ -15,14 +22,15 @@ import subprocess
 import sys
 from pathlib import Path
 
-import busy
 import events
 import keys
+import notices
 import procs
 import settings
 import ssh_args
+import waiting
 from requester import describe
-from turns import Entry, TurnList, wait_turn
+from turns import TurnList, Verdict, ready, wait_turn
 
 SSH = "/usr/bin/ssh"
 PYTHON = "/usr/bin/python3"
@@ -107,6 +115,14 @@ def _log(seq: int, ssh: procs.Proc, label: str) -> None:
             fh.write(f"register {seq} {ssh.pid} {label}\n")
 
 
+def _wait(tl: TurnList, seq: int, ssh: procs.Proc, label: str, token: str,
+          turn_timeout: float) -> tuple[str, Verdict | None]:
+    """Wait for the turn (the shared loop); the outcome and the last verdict for the limit."""
+    click = [str(ENTRY), "cancel", "--seq", str(seq), "--start", str(ssh.start)]
+    return waiting.wait_for_turn(tl, seq, token=token, click=click, timeout=turn_timeout,
+                                 line=lambda v: notices.gate_line(label, v), ready=ready, wait_turn=wait_turn)
+
+
 def _gate(fallback_label: str, tl: TurnList, turn_timeout: float) -> None:
     ssh = find_ssh(os.getpid())
     if ssh is None:
@@ -124,31 +140,33 @@ def _gate(fallback_label: str, tl: TurnList, turn_timeout: float) -> None:
     seq = tl.register("ssh", ssh.pid, label, who)["seq"]
     try:
         _log(seq, ssh, label)
-        uid = os.getuid()
-
-        def other_key_use() -> bool:
-            return busy.for_ssh(uid, ssh.pid)
-
-        def waiting(ahead: Entry | None) -> None:
-            what = ahead["label"] if ahead else "a polkit prompt or another security-key login"
-            print(f"auth-turn: ssh {label} waits for {what}", file=sys.stderr)
-
-        outcome = wait_turn(tl, seq, timeout=turn_timeout, busy=other_key_use, on_wait=waiting)
+        me = procs.stat(os.getpid())
+        token = notices.new_token()
+        tl.update(seq, token=token, add_owner=(me.pid, me.start) if me is not None else None)
+        outcome, last = _wait(tl, seq, ssh, label, token, turn_timeout)
         if outcome == "gone":
+            return
+        if outcome == "cancelled":
+            tl.remove(seq)
+            print("auth-turn: cancelled", file=sys.stderr)
+            _stop_ssh(ssh.pid, ssh.start)
             return
         if outcome == "turn" and control_master_alive(resolved):
             tl.remove(seq)  # a master came up while we queued: this ssh is a mux client, no auth
             return
         if outcome == "timeout":
+            entry = tl.get(seq)
             tl.remove(seq)
-            events.event("ssh-turn-timeout", "SSH login stopped", f"SSH {label}", who,
-                         detail=f"Another authentication prompt was open for {int(turn_timeout)} s.")
-            print(f"auth-turn: gave up after {int(turn_timeout)} s; stopping ssh {label}", file=sys.stderr)
+            if entry is not None:
+                summary = notices.limit_summary(entry, last or Verdict(ready=False, place=1), turn_timeout)
+                events.event("ssh-turn-timeout", summary, f"SSH login to {label}", who)
+            print(notices.gave_up_line(label, turn_timeout), file=sys.stderr)
             _stop_ssh(ssh.pid, ssh.start)
             return
         reading = keys.single_device_reading()
         if reading is not None:
-            tl.update(seq, pin_retries=reading.retries)
+            tl.update(seq, pin_retries=reading.retries, pin_plug=reading.plug, bio=reading.bio,
+                      uv_retries=reading.uv_retries)
             if keys.check_replug(reading):
                 events.event("ssh-pin-blocked", "Unplug and replug the security key", f"SSH {label}",
                              who, detail="Three wrong PINs in a row: the key refuses PINs until it is "
