@@ -26,9 +26,9 @@ omarchy-main and the laptop (`machines/omarchy-main.md`).
 | Onward hops | No agent forwarding. Logged in to A and want C: from the machine with the key, `ssh -J A C` (two PIN + touch prompts unless a ControlMaster to A is already open). Revisit if this is often in the way |
 
 The two YubiKeys must keep different AAGUIDs for `yk-has-cred` to tell them apart: today
-`ff4dac45…` (YubiKey 5 NFC) and `d7781e5d…` (5C Nano), checked 2026-10-08 against
-`lib/yk_has_cred.py` and `~/.ssh/yubikey-aaguids`. Which serial is which model is to be confirmed
-in step 1 (the omarchy-main skill says yk1's mapping is inferred).
+`d7781e5d…` is `0407` (YubiKey 5 NFC, serial REDACTED-NFC-A, read with `ykman list` and
+`fido2-token -I` on 2026-10-09), so `ff4dac45…` is `0406` (5C Nano, serial REDACTED-NANO-C; confirm
+when it is plugged in). Names and serials: `machines/office-tower-omarchy.md`.
 
 ## Rollout
 
