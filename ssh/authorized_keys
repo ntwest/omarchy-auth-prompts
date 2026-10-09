@@ -1,0 +1,4 @@
+# ssh:ntw keys, one per YubiKey (plans/ssh-mesh-design.md). Installed as authorized_keys on every machine.
+# 0407 = YubiKey 5 NFC, serial REDACTED-NFC-A; 0406 = YubiKey 5C Nano, serial REDACTED-NANO-C. Made 2026-10-09 on omarchy-main.
+verify-required sk-ssh-ed25519@openssh.com AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAAAAICOLfb8sDuYqE/H0ERmDpaRCLkGql1pgt1OEtSS/LEV9AAAAB3NzaDpudHc= ntw@yk-0407
+verify-required sk-ssh-ed25519@openssh.com AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAAAAIFeaWb7JplXw887WzS6P6buVRlvnqoYjpmlWe+eb5yLXAAAAB3NzaDpudHc= ntw@yk-0406

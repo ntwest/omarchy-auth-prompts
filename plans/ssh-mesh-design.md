@@ -27,8 +27,8 @@ omarchy-main and the laptop (`machines/omarchy-main.md`).
 
 The two YubiKeys must keep different AAGUIDs for `yk-has-cred` to tell them apart: today
 `d7781e5d…` is `0407` (YubiKey 5 NFC, serial REDACTED-NFC-A, read with `ykman list` and
-`fido2-token -I` on 2026-10-09), so `ff4dac45…` is `0406` (5C Nano, serial REDACTED-NANO-C; confirm
-when it is plugged in). Names and serials: `machines/office-tower-omarchy.md`.
+`fido2-token -I` on 2026-10-09), and `ff4dac45…` is `0406` (5C Nano, serial REDACTED-NANO-C, read the same
+way). Step 1 done 2026-10-09: `ssh/authorized_keys` here holds both keys. Names and serials: `machines/office-tower-omarchy.md`.
 
 ## Rollout
 
