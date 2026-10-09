@@ -1,6 +1,6 @@
 # SSH logins: one set of keys instead of per-machine credentials
 
-Status: **research and decision pending**, 2026-10-05. Written by the omarchy-main build session
+Status: **decided 2026-10-08: option 1**, see [ssh-mesh-design.md](ssh-mesh-design.md). Research written 2026-10-05. Written by the omarchy-main build session
 (machine-configuration-omarchy-main) for whoever picks up SSH here. Nothing below is installed on
 omarchy-main yet. Related: [remote-ssh-auth.md](remote-ssh-auth.md) (sudo/pkexec *over* SSH, a
 separate problem that none of the options below solves).
