@@ -7,7 +7,7 @@ whoever controls the Tailscale account or its policy could grant a shell on ever
 
 ## Goal
 
-From any of `omarchy-main`, `omarchy-basement` and `legion-laptop`, `ssh <other>` works, with a
+From any of `omarchy-main`, `omarchy-basement` and `omarchy-legion-laptop` (was `legion-laptop` under Mint), `ssh <other>` works, with a
 YubiKey PIN + touch. Nothing else logs in: no passwords, no plain keys, no root password login.
 
 **A YubiKey is required on the client, the basement included.** Logging in *from* the basement
@@ -53,7 +53,7 @@ Key operations (`ssh-keygen`, `ykman`, a YubiKey login) never run while a `pkexe
    (machine-configuration-omarchy-main `docs/plans/2026-10-08-laptop-omarchy-migration.md`). Before
    its first login, on omarchy-main and the basement: `ssh-keygen -R legion-laptop` (the Mint host
    key is still in `known_hosts`), then pin the new fingerprint read at the laptop's console
-   (`ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub`). Add `Host legion-laptop` + `Match host`
+   (`ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub`). Add `Host omarchy-legion-laptop` + `Match host`
    blocks on both, and the laptop's own blocks for the other two.
 5. **Retire the old keys** once all six directions and `basement-root` work:
    - every machine's `authorized_keys`, and root's on the basement, becomes exactly the list;
