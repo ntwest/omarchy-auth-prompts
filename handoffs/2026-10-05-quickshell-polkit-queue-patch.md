@@ -125,3 +125,59 @@ on a cancelled flow) can re-enter `setupSession()`.
 - Built package plus install and rollback instructions for the user.
 - Unsent upstream report draft in this repo.
 - A short note appended here: what was done, what was verified, what was not.
+
+---
+
+## Progress note (2026-10-06, current state)
+
+Note on the excerpt above: it shows master's code (with `92cb890`'s disconnect), not v0.3.1's.
+
+Done:
+- Upstream cloned to `/mnt/workspace/workspaces/quickshell`. Bug confirmed on master `11ca60b`.
+- Branch `polkit-queue-fix` (one commit on master): activation is guarded in
+  `activateAuthenticationRequest` (`queuedRequests.empty() || bActiveFlow` → return);
+  `finishAuthenticationRequest` ignores signals not from the active flow and queues the next
+  activation on the event loop (activating inside the finished flow's property update group
+  showed the next request's key prompt under the previous request's header, found live); the
+  no-identities skip moves on to the next request.
+- Branch `polkit-cancel-uaf` (one commit on master, separate for upstream): upstream issue
+  #1016, the cancellation handler's use-after-free. A `CancelConnection` member holds a ref on
+  the `GCancellable` and disconnects the handler on destroy with `g_signal_handler_disconnect`
+  (`g_cancellable_disconnect` deadlocks inside the handler, verified on GLib 2.88.3).
+- Commit messages in upstream's style; formatted with upstream's clang-format 21.1.7
+  (`mise.local.toml` in the clone, git-excluded); both compile on master without warnings;
+  clang-tidy adds nothing over master's baseline.
+- Tag `test/sync-activation`: the earlier synchronous-activation commit, for reproducing the
+  stale-header order (dialog-guard handoff).
+- Package: `/mnt/workspace/workspaces/quickshell-arch` builds pinned master `11ca60b` (git
+  source) plus both patches: `quickshell-0.3.1-1.4-x86_64.pkg.tar.zst`, **installed**. `pkgver`
+  stays `0.3.1` on purpose: Arch rebuilds Quickshell for Qt updates, and `0.3.1-2` / `0.3.2-1`
+  must replace this build (a `0.3.1.rN` version would block them and break the shell after a
+  Qt update).
+- Repro script: `handoffs/quickshell-polkit-repro/two-overlapping-pkexec.sh`.
+- Upstream notes, unsent: `handoffs/quickshell-polkit-queue-upstream-report.md` (upstream forbids
+  AI-written PR descriptions: notes for the user, not a draft). Existing upstream work: PR #800
+  (same root fix, no deferral, conflicts with master), issue #1016.
+- Reviews: both commits reviewed (correctness; security on Fable): no defects or regressions.
+- Dialog-side guard: `handoffs/2026-10-06-polkit-dialog-flow-change-guard.md` (implemented by
+  the C1 session, live test pending).
+
+Install / roll back (restart the shell with no `pkexec` waiting):
+
+```sh
+pkexec-queued pacman -U /mnt/workspace/workspaces/quickshell-arch/quickshell-0.3.1-1.4-x86_64.pkg.tar.zst
+pkexec-queued pacman -U /mnt/workspace/workspaces/quickshell-arch/rollback/quickshell-0.3.1-1-x86_64.pkg.tar.zst  # official, signature verified
+omarchy-restart-shell
+```
+
+Verified live: on 1.3 (21:31) two overlapping requests approved in turn, header changing before
+the key prompt; on 1.4 (21:47) a queued request cancelled by polkitd (removed, no hang) and an
+active one cancelled. Earlier runs (old build FAIL, fixes PASS) are in the upstream report.
+
+Not done / not verified:
+- No automated regression test (upstream has no polkit test harness).
+- The original #1016 crash was not reproduced on demand; its fix rests on code reading and the
+  GLib behaviour tests.
+- Second anomaly (third helper #8) not investigated; no patched path produces it.
+- Pre-existing, not fixed: the `GTask` is never unreffed; a request already cancelled at
+  connect runs its handler before it is queued.

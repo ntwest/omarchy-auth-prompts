@@ -1,10 +1,10 @@
 # M4: unlock the disk (LUKS) with the same keys
 
-Status: **Phase 1 planned 2026-10-09** for omarchy-main: machine-configuration-omarchy-main
-`docs/plans/2026-10-09-systemd-boot-unlock.md` (systemd image, SSH unlock, touch-only key slots,
-recovery key; blocker 2 resolved: `sd-btrfs-overlayfs` from `limine-mkinitcpio-hook`). **Phase 2**
-here: our own unlock step ("touch, or press P for the password"; PIN on/off). The boot screen must
-look exactly like the omarchy-auth-prompts dialogs; its Plymouth theme lives in this repo.
+Status: **planned 2026-10-09 as one design** for omarchy-main: machine-configuration-omarchy-main
+`docs/plans/2026-10-09-systemd-boot-unlock.md`. Our own unlock step (`auth-prompts-unlock`, built
+here with its Plymouth theme in the auth-prompts style) replaces systemd's automatic FIDO2 attempt:
+PIN slots on both keys, P for the password at any time, remote password unlock never blocked by a
+plugged-in key, recovery key. Blocker 2 below is resolved (`sd-btrfs-overlayfs`).
 
 ## Why it matters here
 
