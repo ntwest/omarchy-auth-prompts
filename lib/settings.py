@@ -48,6 +48,7 @@ TIMINGS: dict[str, tuple[float, str]] = {
     "poll": (0.1, "OMARCHY_AUTH_TURN_POLL"),             # watchdog
     "waiter_poll": (0.25, "OMARCHY_AUTH_TURN_WAITER_POLL"),  # gate and pkexec-queued waiting
     "key_scan": (0.25, "OMARCHY_AUTH_TURN_KEY_SCAN"),    # periodic key scan (an inotify open scans at once)
+    "confirm_scan": (0.025, "OMARCHY_AUTH_TURN_CONFIRM_SCAN"),  # companion, still starting: scan this often
     "notice_grace": (1.5, "OMARCHY_AUTH_TURN_NOTICE_GRACE"),  # waiting this long: notification
     "polkit_limit": (60.0, "OMARCHY_AUTH_TURN_POLKIT_LIMIT"),  # polkit total waiting time: cancel
     "claim_wait": (2.0, "OMARCHY_AUTH_TURN_CLAIM_WAIT"),  # companion: no helper claimed: show the card

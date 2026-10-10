@@ -185,6 +185,12 @@ class Session:
     def _age(self) -> float:
         return self.mono() - self.born
 
+    def scan_every(self) -> float:
+        """How long the main loop sleeps between scans: `confirm_scan` while the request is still
+        `starting` (the card holds its window back only until its hold-back ends, so the waiter must
+        be seen within milliseconds of starting, even on a loaded machine), `key_scan` after."""
+        return settings.seconds("confirm_scan" if self.state == "starting" else "key_scan")
+
     def _waited(self) -> float:
         return max(0.0, self.now() - self.entry["since"])
 
@@ -582,7 +588,7 @@ def run(stdin: int = 0, stdout: int = 1) -> int:
             session.tick(read_world(tl, uid, debounce))
             watch.ensure(keys.watch_paths())
             fds = [stdin] + ([watch.fd] if watch.fd >= 0 else [])
-            readable: list[int] = select.select(fds, [], [], settings.seconds("key_scan"))[0]
+            readable: list[int] = select.select(fds, [], [], session.scan_every())[0]
             if watch.fd in readable:
                 watch.wait(0)
     except Terminated:

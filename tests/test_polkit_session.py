@@ -1383,3 +1383,14 @@ def test_touch_cue_clears_the_silent_fallback(tmp_path: Path, monkeypatch: pytes
     h.session.line('key-fallback')
     h.session.end()
     assert reports == [True]
+
+
+def test_the_loop_scans_fast_only_while_starting(tmp_path: Path) -> None:
+    """2026-10-10: on a loaded machine the waiter appeared at 0.34 s and a 0.25 s scan saw it too late
+    for the card's hold-back. Until confirmed the loop scans every 25 ms; after, every 0.25 s."""
+    h = Harness(tmp_path)
+    assert h.session.state == "starting"
+    assert h.session.scan_every() == 0.025
+    h.tick(helpers=[MINE], busy=[BRAVE])                       # confirmed: waiting
+    assert h.session.state == "waiting"
+    assert h.session.scan_every() == 0.25

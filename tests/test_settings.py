@@ -67,6 +67,7 @@ def test_new_tools_and_timings_have_defaults() -> None:
     assert settings.seconds("tombstone_max") == 30.0
     assert settings.seconds("cancel_ack") == 1.0
     assert settings.seconds("key_scan") == 0.25
+    assert settings.seconds("confirm_scan") == 0.025
     assert settings.tool("systemctl") is None
     assert settings.tool("pkexec-queued") is None
 
