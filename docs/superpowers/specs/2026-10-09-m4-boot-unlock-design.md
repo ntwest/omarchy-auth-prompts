@@ -146,6 +146,24 @@ client both reject unknown `v`, oversize frames and unknown `t`.
 - Password path: `ssh -tt` with stdin/stdout/stderr on `/dev/tty` (inside `--proxy`) and the
   original descriptors kept for the relay.
 
+## Changes to the existing Python
+
+Only what M4 needs; the existing key reads stay as they are.
+
+- `lib/names.py`: `auth-prompts-fido2` is a libfido2 program (it takes the device lock like
+  `ssh-sk-helper`), so its kernel `comm`, truncated to 15 characters (`auth-prompts-fi`), joins
+  `LIBFIDO2` and `FRIENDLY` ("disk unlock"). Otherwise the C2 key-busy detection would show it as
+  "auth-prompts-fi (pid N)" and could cancel a waiting polkit card against it.
+- `lib/gate.py`: no change in behaviour; `remote_unlock.py` imports `resolve()` and
+  `control_master_alive()`.
+- `lib/turns.py`: `remote-unlock` is a turn holder like an SSH login (its own kind, so `auth-turn
+  list` names it).
+- **Not changed:** `keys.py`, `yk_has_cred.py`, `watchdog.py` and `polkit_session.py` keep reading
+  keys with one locking `fido2-token -I` (Yubico's tool, proven in daily use). Moving them onto
+  `auth-prompts-fido2 list`/`retries` (JSON instead of parsed text, built-in timeouts) is possible
+  later through the existing `settings.tool()` seam, once the helper has run for a while; it would
+  put a locally built binary in the `pkexec`/`sudo` path, so it's its own decision, not part of M4.
+
 ## Testing
 
 - **Rust unit tests** (`cargo test`): the state machine (every edge above, plus races as event
