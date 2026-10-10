@@ -179,7 +179,8 @@ slot). Passwords are UTF-8 JSON strings (a non-UTF-8 password can't be used remo
   `gate.resolve()` on the parent ssh).
 - **One key on the client** for the whole unlock: `auth-prompts-fido2 list` before and after each
   stage; its own `SSH_ASKPASS` wrapper re-lists at PIN hand-over (same AAGUID and path, retries >
-  3 and unchanged) or returns nothing. Per-key attempt record across all stages; refuses a stage at
+  3 and unchanged) or returns nothing. Every SSH stage it starts (jump included) gets
+  `-o IdentityAgent=none`, so an agent can't sign around the wrapper. Per-key attempt record across all stages; refuses a stage at
   ≤ 3 retries or after 2 wrong PINs.
 - **Auth turns:** `remote-unlock` holds a turn **only around its own key steps** (`list`, `probe`,
   `secret` and its PIN card) and **releases it before every child `ssh`**, whose own gate takes the
