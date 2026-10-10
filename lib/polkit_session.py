@@ -93,6 +93,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
 import events
+import key_recovery
 import keys
 import keyuse
 import notices
@@ -174,6 +175,8 @@ class Session:
         self.marked: bool = False
         self.muted: bool = False                  # the card is up: no waiting toast any more
         self.finished: bool = False
+        self.key_fallback: tuple[str, str] | None = None
+        self.key_cue: bool = False
 
     @property
     def seq(self) -> int:
@@ -405,6 +408,11 @@ class Session:
             self.restart_at = self._age()
         elif word == "cancel":
             self.cancel("user")
+        elif word == "key-fallback" and not self.key_cue:
+            self.key_fallback = key_recovery.identity()
+        elif word == "key-cue":
+            self.key_cue = True
+            self.key_fallback = key_recovery.identity()
         elif word == "pin-failed":
             self._pin_failed()
 
@@ -426,6 +434,11 @@ class Session:
                           f"{type(e).__name__}: {e}")
             return
         self._say("done")
+        if self.key_fallback is not None:
+            try:
+                key_recovery.fallback(self.key_fallback, cue=self.key_cue)
+            except Exception as error:
+                events.record("key-fallback-notice-failed", self.entry["label"], "", str(error))
 
     def fail(self, reason: str) -> None:
         """An internal error, or SIGTERM, while the flow may still be live: show the card and stop,

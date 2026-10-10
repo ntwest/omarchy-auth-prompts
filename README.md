@@ -126,3 +126,21 @@ prompt may be live, and the cards flash on the focused monitor).
 
 Read [`skills/security-keys/SKILL.md`](skills/security-keys/SKILL.md) before running any
 libfido2 tool, editing `/etc/pam.d/*`, or restarting the shell while a `pkexec` may be waiting.
+
+### Key detected, authentication falls back silently
+
+After two requests fall back to a password without a key touch/PIN prompt on
+the same plugged-in FIDO device, the polkit companion posts **Security key
+authentication failed** once the request has ended. The notice suggests a
+replug; it does not claim the applet is stuck. A touch/PIN prompt clears the
+count, a replug starts a new count, and notices are limited to one every five
+minutes. Discovery reads sysfs only, without opening or probing the key.
+
+On omarchy-main's tested VIA hub (`2109:2811`, USB3 peer `2109:8110`), port 4,
+clicking the notice runs a **manual** USB-port reset. It queues a graphical
+authentication, then checks that the original key is still plugged in, the
+companion USB3 port is empty, and no helper or program is using a FIDO device.
+Only the paired port-4 controls are cycled for two seconds; both are restored
+if cycling fails. Changed devices or unsupported ports are refused. Other
+machines get the replug advice without a reset action. Physical voltage cutoff
+and recovery of an actively stuck applet remain unverified.

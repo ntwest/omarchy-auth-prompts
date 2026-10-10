@@ -25,6 +25,7 @@ import tempfile
 from pathlib import Path
 
 import events
+import key_recovery
 import keys
 import keyuse
 import notices
@@ -71,6 +72,10 @@ def _parser() -> argparse.ArgumentParser:
     c = sub.add_parser("cancel")
     c.add_argument("--seq", type=int, required=True)
     c.add_argument("--start", type=int, required=True)
+    for name in ("reset-key-port", "reset-key-port-root"):
+        recovery = sub.add_parser(name)
+        recovery.add_argument("--usb", required=True)
+        recovery.add_argument("--plug", required=True)
     sub.add_parser("polkit-session")
     sub.add_parser("pam-settings")
     sub.add_parser("self-test")
@@ -171,6 +176,15 @@ def main(argv: list[str]) -> int:
         return ssh_gate(args.label, args.original_host, args.port)
     if cmd == "self-test":
         return self_test()
+    if cmd == "reset-key-port":
+        return key_recovery.reset(args.usb, args.plug)
+    if cmd == "reset-key-port-root":
+        try:
+            key_recovery.cycle(args.usb, args.plug)
+        except (OSError, RuntimeError, ValueError, KeyError) as error:
+            print(f"Key port reset refused: {error}", file=sys.stderr)
+            return 1
+        return 0
     if cmd == "polkit-session":
         return polkit_session.run()
     if cmd == "pam-settings":

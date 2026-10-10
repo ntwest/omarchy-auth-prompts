@@ -232,6 +232,7 @@ Item {
     // frame cannot show the key from the request before.
     securityKeyCueSeen = false
     securityKeyDevicesCounted = false
+    keyFallbackReported = false
     securityKeyDeviceCount = 0
     pendingRevealed = false
     securityKeyOrphanSeen = false
@@ -240,6 +241,16 @@ Item {
     securityKeyRiskyOpener = ""
     queueText = ""
     passwordInput.text = ""
+  }
+
+  property bool keyFallbackReported: false
+
+  function reportKeyFallback() {
+    if (previewing || keyFallbackReported || !securityKeyConfigured || securityKeyCueSeen ||
+        !responseRequired || PolkitModel.promptLooksSecurityKeyPin(currentPrompt) ||
+        PolkitModel.promptLooksFingerprint(currentPrompt) || securityKeyDeviceCount !== 1) return
+    var companion = currentCompanion()
+    if (companion) { companion.send("key-fallback"); keyFallbackReported = true }
   }
 
   function syncFromFlow() {
@@ -273,12 +284,17 @@ Item {
     // pam_u2f sends its touch message or PIN prompt only for a registered key
     // that is plugged in.
     if (securityKeyConfigured && ((currentSupplementary && !PolkitModel.promptLooksFingerprint(currentSupplementary)) || PolkitModel.promptLooksSecurityKeyPin(currentPrompt))) {
+      if (!securityKeyCueSeen) {
+        var keyCompanion = currentCompanion()
+        if (keyCompanion) keyCompanion.send("key-cue")
+      }
       securityKeyCueSeen = true
       // pam_u2f has reached the key, so whatever held it before is gone.
       securityKeyOrphanSeen = false
       securityKeyOtherHolder = ""
     securityKeyInUseBy = ""
     }
+    reportKeyFallback()
   }
 
   function preview(payloadJson) {
@@ -351,6 +367,7 @@ Item {
     // and the previous request's device count must not drive the hint or pulse.
     errorTimer.stop()
     errorFlash = false
+    keyFallbackReported = false
     securityKeyDeviceCount = 0
     securityKeyDevicesCounted = false
     securityKeyCueSeen = false
@@ -920,6 +937,7 @@ Item {
       }
       root.securityKeyDeviceCount = PolkitModel.fidoDeviceCount(text)
       root.securityKeyDevicesCounted = true
+      root.reportKeyFallback()
     }
   }
 

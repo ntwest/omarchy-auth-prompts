@@ -196,11 +196,17 @@ journalctl -k -b | grep -E "usb 1-[0-9]+"          # any disconnect during the f
 journalctl -k -b | grep -icE "error -[0-9]+|device descriptor read|not responding"
 ```
 
-**The dialog cannot currently detect this**, because it only sees PAM messages and a `NO_MATCH`
-looks to it like any other fall-through to the password field. The orphan machinery does not fire
-either, and correctly so: nothing is holding the key, so `security-key-status.py` reports empty.
-A proposal for M1/M2 is to count consecutive password fall-throughs while a FIDO device is present
-and suggest a replug on the second — recorded in `yubikey/plans/key-only-failures.md`, not built.
+The dialog now reports repeated silent password fallback after the request ends.
+Two failures on the same plugged-in FIDO device produce a replug notification,
+rate-limited to once every five minutes. It detects fallback, not a proven wedge;
+a touch/PIN prompt clears the count. No FIDO probe runs for this detection.
+
+On omarchy-main's tested hub port only, clicking the notification requests a
+manual USB-port reset through `pkexec-queued`. The root phase rechecks the exact
+plug-in identity, hub IDs, empty USB3 companion port and idle FIDO devices, holds
+the authentication queue lock, and restores both port controls in `finally`.
+Other ports get replug advice only. No automatic resets. Recovery of an actively
+wedged applet and physical voltage cutoff still need confirmation.
 
 ## Diagnosing a silent failure
 

@@ -1349,3 +1349,37 @@ def test_program_a_word_arriving_during_the_scan_wins_over_the_free_key(tmp_path
     [e] = turns.TurnList().entries()
     assert e["kind"] == "polkit"
     assert e["state"] != "turn"
+
+
+def test_key_fallback_is_reported_once_only_after_request_ends(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    plug = ('/fake/key', 'boot:1:10')
+    reports: list[tuple[tuple[str, str] | None, bool]] = []
+    monkeypatch.setattr(ps.key_recovery, 'identity', lambda: plug)
+
+    def report(plugged: tuple[str, str] | None, *, cue: bool = False) -> None:
+        reports.append((plugged, cue))
+
+    monkeypatch.setattr(ps.key_recovery, 'fallback', report)
+    h = Harness(tmp_path)
+    h.session.line('key-fallback')
+    h.session.line('key-fallback')
+    assert reports == []
+    h.session.end()
+    h.session.end()
+    assert reports == [(plug, False)]
+
+
+def test_touch_cue_clears_the_silent_fallback(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    plug = ('/fake/key', 'boot:1:10')
+    reports: list[bool] = []
+    monkeypatch.setattr(ps.key_recovery, 'identity', lambda: plug)
+
+    def report(plugged: tuple[str, str] | None, *, cue: bool = False) -> None:
+        reports.append(cue)
+
+    monkeypatch.setattr(ps.key_recovery, 'fallback', report)
+    h = Harness(tmp_path)
+    h.session.line('key-cue')
+    h.session.line('key-fallback')
+    h.session.end()
+    assert reports == [True]
