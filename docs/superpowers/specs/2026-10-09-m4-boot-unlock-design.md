@@ -95,11 +95,17 @@ Rules, all tested:
 
 ## `auth-prompts-unlock` (the coordinator)
 
-A single process. Unit: **`Type=oneshot`, `RemainAfterExit=yes`, `TimeoutSec=infinity`** (as
-systemd's own `systemd-cryptsetup@` units; a `Type=notify` unit would be killed by the initrd's
-90 s start timeout while the user is still at the prompt), **`Restart=on-failure`, `RestartSec=1`,
-`StartLimitIntervalSec=0`, `KillMode=control-group`** (a crash kills its workers and starts it
-again; it never leaves the boot with nobody asking). Status through `sd_notify STATUS=` only.
+A single process. Unit: **`Type=oneshot`, `RemainAfterExit=yes`, `TimeoutStartSec=infinity`**
+(as systemd's own `systemd-cryptsetup@` units; a `Type=notify` unit would be killed by the initrd's
+90 s start timeout while the user is still at the prompt) with a **finite `TimeoutStopSec=10`** (so
+a worker ignoring SIGTERM is SIGKILLed and the restart still happens; `TimeoutSec=infinity` would
+cover stopping too and could wait forever); **`Restart=on-failure`, `RestartMode=direct`,
+`RestartSec=1`, `StartLimitIntervalSec=0`, `KillMode=control-group`**. `RestartMode=direct` matters:
+the default mode first fails the pending jobs that depend on the unit (the root device waiting for
+the unlock), which would fail the boot even though the service comes back. A crash kills its
+workers and starts it again; it never leaves the boot with nobody asking. Tested: a coordinator
+crash before the disk opens (the boot continues to a fresh prompt), and a crash with a worker that
+ignores SIGTERM (killed after 10 s, restart follows). Status through `sd_notify STATUS=` only.
 Ordering and device drop-ins as in the plan's boot-image table. Config `/etc/auth-prompts-unlock.conf` in the image: LUKS UUID, mapping name `root`,
 `allow_discards = true`, thresholds (`pin_reserve = 3`, `pin_wrong_limit = 2`, remote idle 120 s).
 
@@ -152,8 +158,11 @@ dropbear's forced command runs `auth-prompts-unlock --remote` (no PTY for the ke
 connects to the socket and relays frames both ways. `--remote --password` (from
 `SSH_ORIGINAL_COMMAND`, PTY required, echo off) asks the password and sends it as one frame.
 
-Frames: 4-byte big-endian length, then UTF-8 JSON, max 16 KiB, read with a 30 s per-frame
-timeout. Every message has `"v": 1` and `"t"`:
+Frames: 4-byte big-endian length, then UTF-8 JSON, max 16 KiB. Two timeouts: **up to 120 s for a
+frame to begin** (the client may be asking for the PIN and waiting for a touch; the same as the
+remote idle limit), then **30 s to finish a frame once its first byte has arrived**; the 10 min
+session cap stays. Tested: a valid answer after 45 s is accepted; a stalled half frame is dropped
+after 30 s. Every message has `"v": 1` and `"t"`:
 
 | From | `t` | Fields |
 |---|---|---|
