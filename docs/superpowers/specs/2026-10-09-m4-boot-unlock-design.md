@@ -262,5 +262,3 @@ Each step: `make gate` and `make test` green, `rust-reviewer` (writing-rust) on 
 - Whether the `up=false` probe succeeds on these YubiKeys' firmware for systemd's non-resident
   credentials (systemd relies on it; checked in the laptop proof).
 - The Plymouth queue-clearing mechanism (above).
-- Does `libcryptsetup-rs` 0.16.1 build against cryptsetup 2.8.7 and expose token JSON reads? Else
-  the `cryptsetup` binary (`token export`, `open --key-file - --key-slot`).
