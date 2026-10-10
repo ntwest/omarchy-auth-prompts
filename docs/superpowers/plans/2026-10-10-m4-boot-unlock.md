@@ -121,7 +121,7 @@ tools/fido2-luks-proof             the laptop proof (bash), run by the user
 Makefile, .gitignore
 ```
 
-All Rust and the proof tool below were compiled, linted (`cargo clippy -- -D warnings` with the workspace table, and writing-rust's `--run` per crate) and tested (62 tests, fake backend only) in a scratch copy while this plan was written; the code is that copy.
+All Rust and the proof tool below were compiled, linted (`cargo clippy -- -D warnings` with the workspace table, and writing-rust's `--run` per crate) and tested (63 tests, fake backend only) in a scratch copy while this plan was written; the code is that copy.
 
 ### Phase 1A: scaffold, rules, sysfs (Tasks 1–3)
 
@@ -922,7 +922,7 @@ The fake's file (tests write it and read it back; the timing tests allow generou
 }
 ```
 
-`hang`: waits until SIGTERM (pending) or the deadline; the device's **lock is a real exclusive `flock`** on a file next to the fake, retried until the deadline like libfido2's, and `hold_ms` keeps it held while the operation "runs", so two callers genuinely contend; `stuck_open`: models `fido_dev_open` stuck in its flock retries (ignores cancel and timeout; only the binary's hard deadline ends it); wrong PIN decrements and writes back, right PIN resets to 8, `pin_retries <= 0` → `PIN_BLOCKED`; every `probe`/`secret` appends `{op, path, plan, clientdata_hash_zero}` (plan from `rules`, so recorded inputs are what the real backend sends); never records PIN or secret bytes.
+`hang`: waits until SIGTERM (pending) or the deadline; the device's **lock is a real exclusive `flock`** on a file next to the fake, retried until the deadline like libfido2's, and `hold_ms` keeps it held while the operation "runs", so two callers genuinely contend; device state is read only **after** the lock is taken, and every write (PIN counter, recorded calls) is a load-change-store under one file-wide lock, so no caller acts on or writes back stale state; `stuck_open`: models `fido_dev_open` stuck in its flock retries (ignores cancel and timeout; only the binary's hard deadline ends it); wrong PIN decrements and writes back, right PIN resets to 8, `pin_retries <= 0` → `PIN_BLOCKED`; every `probe`/`secret` appends `{op, path, plan, clientdata_hash_zero}` (plan from `rules`, so recorded inputs are what the real backend sends); never records PIN or secret bytes.
 
 - [ ] **Step 1: Failing tests.** `lib.rs` tests:
 ```rust
@@ -1120,6 +1120,42 @@ mod tests {
             backend_for(true, Some(&missing), 100, &NO_CANCEL),
             Err(KeyError::NotFound)
         ));
+    }
+
+    #[test]
+    fn concurrent_wrong_pins_are_all_counted() {
+        static NO: AtomicBool = AtomicBool::new(false);
+        let b = fake(
+            "concurrent",
+            &body(8).replace(r#""hang":false"#, r#""hang":false,"hold_ms":100"#),
+        );
+        let threads: Vec<_> = (0..3)
+            .map(|_| {
+                let file = b.file.clone();
+                std::thread::spawn(move || {
+                    FakeBackend::open(&file, 5000, &NO)
+                        .expect("open")
+                        .secret("/dev/hidraw9", &slot(), Some(b"0000"))
+                        .map(|_| ())
+                })
+            })
+            .collect();
+        for t in threads {
+            assert_eq!(
+                t.join().expect("join"),
+                Err(KeyError::Fido(libfido2_sys::FIDO_ERR_PIN_INVALID))
+            );
+        }
+        assert_eq!(
+            b.info("/dev/hidraw9").expect("info").pin_retries,
+            Some(5),
+            "8 - 3: no lost update"
+        );
+        assert_eq!(
+            b.calls().expect("calls").len(),
+            3,
+            "every secret call recorded (info records nothing)"
+        );
     }
 
     #[test]
@@ -1828,14 +1864,12 @@ impl FakeBackend {
         }
     }
 
-    fn device(&self, path: &str) -> Result<(Value, Value, std::fs::File), KeyError> {
-        let all = self.load()?;
-        let dev = all["devices"]
-            .get(path)
-            .cloned()
-            .ok_or(KeyError::NotFound)?;
+    /// The device, read **after** taking its lock, so a caller that waited never acts on (or
+    /// writes back) state from before the previous caller finished.
+    fn device(&self, path: &str) -> Result<(Value, std::fs::File), KeyError> {
         let deadline = Duration::from_millis(u64::try_from(self.timeout_ms).unwrap_or(0));
-        if dev["stuck_open"].as_bool() == Some(true) {
+        // Read-only peek: only to model an open that never gets as far as the lock.
+        if self.load()?["devices"][path]["stuck_open"].as_bool() == Some(true) {
             // Models fido_dev_open stuck in its flock retries: ignores cancel and the timeout;
             // only the binary's hard deadline ends it.
             loop {
@@ -1843,6 +1877,10 @@ impl FakeBackend {
             }
         }
         let held = self.lock(path, deadline)?;
+        let dev = self.load()?["devices"]
+            .get(path)
+            .cloned()
+            .ok_or(KeyError::NotFound)?;
         if let Some(ms) = dev["hold_ms"].as_u64() {
             // A slow operation that keeps the lock, so another caller has to wait for it.
             std::thread::sleep(Duration::from_millis(ms));
@@ -1857,7 +1895,7 @@ impl FakeBackend {
             }
             return Err(KeyError::Deadline);
         }
-        Ok((all, dev, held))
+        Ok((dev, held))
     }
 
     fn options(dev: &Value) -> Vec<(String, bool)> {
@@ -1871,18 +1909,35 @@ impl FakeBackend {
             .unwrap_or_default()
     }
 
-    fn record(&self, mut all: Value, op: &str, path: &str, plan: Plan) -> Result<Value, KeyError> {
-        if let Some(calls) = all["calls"].as_array_mut() {
-            calls.push(json!({"op": op, "path": path, "plan": plan_json(plan), "clientdata_hash_zero": true}));
-        }
+    /// Load, change and store the whole fake under one file-wide lock, so updates from callers
+    /// on different devices (or threads) never overwrite each other.
+    fn update<R>(&self, change: impl FnOnce(&mut Value) -> R) -> Result<R, KeyError> {
+        let lock = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(self.file.with_extension("state.lock"))
+            .map_err(|_| KeyError::Fido(libfido2_sys::FIDO_ERR_INTERNAL))?;
+        lock.lock()
+            .map_err(|_| KeyError::Fido(libfido2_sys::FIDO_ERR_INTERNAL))?;
+        let mut all = self.load()?;
+        let out = change(&mut all);
         self.store(&all)?;
-        Ok(all)
+        Ok(out)
+    }
+
+    fn record(&self, op: &str, path: &str, plan: Plan) -> Result<(), KeyError> {
+        self.update(|all| {
+            if let Some(calls) = all["calls"].as_array_mut() {
+                calls.push(json!({"op": op, "path": path, "plan": plan_json(plan), "clientdata_hash_zero": true}));
+            }
+        })
     }
 }
 
 impl Backend for FakeBackend {
     fn info(&self, path: &str) -> Result<Info, KeyError> {
-        let (_, dev, _held) = self.device(path)?;
+        let (dev, _held) = self.device(path)?;
         let aaguid = dev["aaguid"].as_str().unwrap_or_default();
         let bytes: Vec<u8> = (0..aaguid.len() / 2)
             .filter_map(|i| u8::from_str_radix(aaguid.get(2 * i..2 * i + 2)?, 16).ok())
@@ -1899,9 +1954,9 @@ impl Backend for FakeBackend {
     }
 
     fn probe(&self, path: &str, credential: &[u8]) -> Result<bool, KeyError> {
-        let (all, dev, _held) = self.device(path)?;
+        let (dev, _held) = self.device(path)?;
         let plan = probe_plan(DeviceOptions::from_pairs(&Self::options(&dev)));
-        self.record(all, "probe", path, plan)?;
+        self.record("probe", path, plan)?;
         Ok(dev["credentials"]
             .get(STANDARD.encode(credential))
             .is_some())
@@ -1913,9 +1968,9 @@ impl Backend for FakeBackend {
         p: &SlotParams,
         pin: Option<&[u8]>,
     ) -> Result<Zeroizing<[u8; 32]>, KeyError> {
-        let (all, dev, _held) = self.device(path)?;
+        let (dev, _held) = self.device(path)?;
         let plan = secret_plan(DeviceOptions::from_pairs(&Self::options(&dev)), p);
-        let mut all = self.record(all, "secret", path, plan)?;
+        self.record("secret", path, plan)?;
         let retries = dev["pin_retries"].as_i64().unwrap_or(FULL_RETRIES);
         if plan.send_pin {
             if retries <= 0 {
@@ -1928,8 +1983,7 @@ impl Backend for FakeBackend {
             } else {
                 retries - 1
             };
-            all["devices"][path]["pin_retries"] = json!(new);
-            self.store(&all)?;
+            self.update(|all| all["devices"][path]["pin_retries"] = json!(new))?;
             if got != want {
                 return Err(KeyError::Fido(libfido2_sys::FIDO_ERR_PIN_INVALID));
             }
@@ -2826,7 +2880,7 @@ fn main() -> ExitCode {
 }
 ```
 
-- [ ] **Step 8: Run and review** — `OMARCHY_AUTH_PROMPTS_TEST=1 cargo test --workspace` → PASS (62 tests: 40 in `keys`, 6 `cli` unit, 16 integration); also `cargo test -p auth-prompts-fido2 -- --test-threads=1` → PASS (the fd-3 edge case in `with_pin` shows up deterministically there); `make gate`; `resolve_gate.sh --run boot/bins/auth-prompts-fido2` → 0; `rust-reviewer` on `main.rs`.
+- [ ] **Step 8: Run and review** — `OMARCHY_AUTH_PROMPTS_TEST=1 cargo test --workspace` → PASS (63 tests: 41 in `keys`, 6 `cli` unit, 16 integration); also `cargo test -p auth-prompts-fido2 -- --test-threads=1` → PASS (the fd-3 edge case in `with_pin` shows up deterministically there); `make gate`; `resolve_gate.sh --run boot/bins/auth-prompts-fido2` → 0; `rust-reviewer` on `main.rs`.
 
 - [ ] **Step 9: Commit**
 ```bash
@@ -2915,6 +2969,7 @@ git commit -m "M4: names.py and settings.py know auth-prompts-fido2"
 #
 #   fido2-luks-proof            enroll a scratch slot with the plugged-in key, then open it
 #   fido2-luks-proof --other    (after swapping keys) the other key must NOT be found, no touch
+#   fido2-luks-proof --self-test  check the PIN is read exactly as typed (no key needed)
 #
 # Exit 0: PASS. Anything else: FAIL, with the failing step named.
 set -euo pipefail
@@ -2927,6 +2982,16 @@ state=${XDG_RUNTIME_DIR:?XDG_RUNTIME_DIR not set}/fido2-luks-proof
 step() { printf '\n== %s\n' "$*"; }
 fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
 pass() { printf 'PASS: %s\n' "$*"; }
+# The PIN exactly as typed: no IFS trimming of leading/trailing spaces or tabs, no backslash
+# processing, no echo. Sets $pin.
+read_pin() { IFS= read -r -s "$@" pin; }
+
+if [[ ${1:-} == --self-test ]]; then
+  got=$(printf ' 1 2\t3\\ \n' | { read_pin; printf '%s|' "$pin"; })
+  [[ $got == $' 1 2\t3\\ |' ]] || fail "self-test: PIN not preserved: [$got]"
+  pass "PIN read keeps spaces, tabs and backslashes"
+  exit 0
+fi
 
 [[ -x $helper ]] || fail "helper not found at $helper"
 [[ ${OMARCHY_AUTH_PROMPTS_TEST:-} == 1 ]] && fail "test mode is set; this tool only runs against a real key"
@@ -3006,7 +3071,7 @@ out=$("$helper" probe --device "$dev" <"$work/probe.json") || fail "probe errore
 pass "found without a touch"
 
 step "secret: type the PIN again (not shown), then touch the key"
-read -rsp "PIN: " pin
+read_pin -p "PIN: "
 echo
 set +e
 "$helper" secret --device "$dev" --pin-fd 3 3< <(printf '%s' "$pin") <"$work/slot.json" \
@@ -3023,7 +3088,7 @@ cp "$work/probe.json" "$state/probe.json"
 printf '\nALL PASS. Now unplug this key, plug in the other one, and run: %s --other\n' "$0"
 ```
 
-- [ ] **Step 2: Check without a key** — `bash -n tools/fido2-luks-proof && shellcheck tools/fido2-luks-proof`; `OMARCHY_AUTH_PROMPTS_TEST=1 tools/fido2-luks-proof` must print `FAIL: test mode is set…` and create nothing.
+- [ ] **Step 2: Check without a key** — `bash -n tools/fido2-luks-proof && shellcheck tools/fido2-luks-proof`; `tools/fido2-luks-proof --self-test` → `PASS: PIN read keeps spaces, tabs and backslashes` (it fails with a plain `read -s`, checked while writing this plan); `OMARCHY_AUTH_PROMPTS_TEST=1 tools/fido2-luks-proof` must print `FAIL: test mode is set…` and create nothing.
 
 - [ ] **Step 3: Ship to the laptop** — `make build-rust`; check `ssh -O check laptop` (reopen only with `yk-ssh -fN laptop`, nothing pending); `ssh laptop pacman -Q libfido2 cryptsetup systemd` (expect libfido2 1.17.0, cryptsetup 2.8.7, systemd 261); `ssh laptop mkdir -p m4-proof && scp bin/auth-prompts-fido2 tools/fido2-luks-proof laptop:m4-proof/`.
 
