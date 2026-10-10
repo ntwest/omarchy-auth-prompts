@@ -49,6 +49,35 @@
 5. Two helper calls on the same key at once (libfido2's flock): the second waits inside its deadline and fails cleanly, the key is not wedged. → Task 5, `test_second_caller_times_out_cleanly` (fake backend models the lock).
 
 
+## Quality: tests, static checks, reviews
+
+Every chunk is built to the user's plugins, not just to green tests:
+
+| Layer | Rust (`boot/`) | Python (`lib/`, `tests/`) | Shell (`tools/`) |
+|---|---|---|---|
+| Conventions | writing-rust skill (`…/writing-rust/skills/writing-rust/SKILL.md`) | writing-python skill (`…/writing-python/skills/writing-python/SKILL.md`) | `set -euo pipefail`, quoting |
+| Static | `cargo fmt --check`, clippy **pedantic** + `undocumented_unsafe_blocks`, `-D warnings`; writing-rust `resolve_gate.sh --run` per crate | ruff (strict set in `pyproject.toml`) + basedpyright **strict** (`make gate`) | `bash -n`, `shellcheck` |
+| Unit tests | `#[cfg(test)]` in every module with logic (`rules`, `sysfs`, `lib`, `backend`, `ffi`'s pure parts, the binary's `cli`) | pytest per touched module | the tool's test-mode refusal |
+| Property tests | `proptest` on the input parser and the assertion plan | — | — |
+| Integration | `tests/cli.rs` drives the real binary against the fake (deadlines, SIGTERM, stuck open, two callers, fd edge cases) | existing suite (`make test`) | — |
+| Review | `rust-reviewer` (writing-rust) on each Rust task; `unsafe` reviewed hardest | `python-reviewer` (writing-python) on Task 6 | — |
+| End of each chunk | **adversarial-review** skill: one fresh reviewer, read-only, lenses *correctness, races and timing, edge-case inputs, secret handling, `unsafe` soundness*; punchlist verified and fixed before the next chunk | same | same |
+
+Races here are between **processes** (libfido2's per-device `flock`, SIGTERM during a wait, a key held by `ssh-sk-helper` or the polkit helper), not threads: the helper is single-threaded. They are covered by the fake's `locked`/`hang`/`stuck_open` devices, the hard deadline, and the SIGTERM test; the laptop proof checks the real key once. Optional, if the user agrees to install them (`pacman -S cargo-audit cargo-deny`, a password dialog): `cargo audit` and `cargo deny check` on `Cargo.lock` before 1B's commit. Miri isn't used: it needs a nightly toolchain and can't run the FFI.
+
+## Coordination with `main` and the C2 session (handoff 2026-10-10)
+
+From the C2 live-test session's handoff (`…/09a85a46-…/scratchpad/handoff-to-m4.md`):
+
+- `main` is 3 commits ahead of this branch's base and of origin, **not pushed**: `82af7e3` key recovery (replug notice, guarded USB-port reset that refuses while any process holds a FIDO node, so a running helper correctly blocks it; it uses `keys.devices()` and `keys.plug_identity()`), `dc67919` (card hold-back 1 s), `6188234` (`confirm_scan` row in `lib/settings.py`). A merge into this branch is conflict-free today; it must happen before Task 6.
+- Live facts: the key wedged on 2026-10-09 ("CTAP channel busy"; fixed by a replug), which is Review Focus 1; omarchy-main often runs at load 6–11, so live timings need margin (the integration tests' margins are already generous); hold a key for tests with `flock -o /dev/hidrawN sleep N`; never `pgrep -f`/`pkill -f` in repo code (the proof tool uses `pgrep -x`).
+
+**To decide with the user (both sessions hold until then):**
+1. Push `main`, and whether `m4-boot-unlock` merges or rebases on it. Recommendation: push after the C2 session's live tests pass; **merge** `main` into `m4-boot-unlock` (the branch carries plan commits other sessions may cite by hash).
+2. The C2 session's proposed inotify "push" for the polkit waiter: touches `lib/polkit_session.py` / `lib/keywatch.py`. Recommendation: the C2 session owns those; M4 part 3 owns its changes to `lib/turns.py` / `lib/keyuse.py` and starts only after C2's work is merged.
+3. The `pam_u2f` log-filter fix (root, password dialog): the C2 session's, done by it.
+4. Ownership of `lib/keys.py`: recommendation: M4 part 4 owns only the **read** functions (`token_info`, the `parse_*` helpers, their callers); `devices()` and `plug_identity()` (sysfs, used by key recovery) stay as they are and shared.
+
 ## Chunks
 
 Executed and reviewed one at a time; each ends with a stop for the user's review.

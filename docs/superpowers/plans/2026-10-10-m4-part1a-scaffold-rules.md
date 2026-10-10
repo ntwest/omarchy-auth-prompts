@@ -85,6 +85,9 @@ serde_json.workspace = true
 base64.workspace = true
 zeroize.workspace = true
 
+[dev-dependencies]
+proptest = { version = "1", default-features = false, features = ["std"] }
+
 [lints]
 workspace = true
 ```
@@ -177,7 +180,7 @@ git commit -m "M4: boot/ Rust workspace (keys, auth-prompts-fido2) and the gate"
 **Interfaces:**
 - Produces: `RP`; `RefuseReason(pub &'static str)`; `SlotParams { credential: Vec<u8>, salt: [u8; 32], client_pin_required: bool, up_required: bool, uv_required: Option<bool> }`; `parse_slot(&str) -> Result<SlotParams, RefuseReason>`; `parse_probe(&str) -> Result<Vec<u8>, RefuseReason>`; `Opt { Omit, False, True }`; `DeviceOptions { up, uv, client_pin }` with `Default` (true, false, false) and `from_pairs(&[(String, bool)])`; `Plan { up: Opt, uv: Opt, send_pin: bool, hmac: bool }`; `secret_plan(DeviceOptions, &SlotParams) -> Plan`; `probe_plan(DeviceOptions) -> Plan`; `exit_code_for_fido(i32) -> u8`.
 
-- [ ] **Step 1: Write the failing tests** — the test module at the bottom of `rules.rs`:
+- [ ] **Step 1: Write the failing tests** — the test module at the bottom of `rules.rs`: 15 unit tests plus 3 property tests (`proptest`: parsing arbitrary input never panics and never accepts an out-of-range credential; every valid credential round-trips; no plan ever sends `uv` to a key without it):
 ```rust
 #[cfg(test)]
 mod tests {
@@ -333,6 +336,109 @@ mod tests {
         assert_eq!(exit_code_for_fido(f::FIDO_ERR_PIN_REQUIRED), 8);
         assert_eq!(exit_code_for_fido(f::FIDO_ERR_UP_REQUIRED), 8);
         assert_eq!(exit_code_for_fido(f::FIDO_ERR_RX), 1);
+    }
+
+    #[test]
+    fn refuses_unknown_fields_and_wrong_types() {
+        let extra = slot_json(r#","uv_required":null,"extra":1"#);
+        assert!(parse_slot(&extra).is_err(), "deny_unknown_fields");
+        let uv_string = slot_json(r#","uv_required":"yes""#);
+        assert!(parse_slot(&uv_string).is_err());
+        let pin_string = slot_json(r#","uv_required":null"#).replace(
+            r#""client_pin_required":true"#,
+            r#""client_pin_required":"true""#,
+        );
+        assert!(parse_slot(&pin_string).is_err());
+        assert!(parse_slot("not json").is_err());
+        assert!(parse_slot("").is_err());
+    }
+
+    #[test]
+    fn parse_probe_cases() {
+        assert_eq!(
+            parse_probe(r#"{"rp":"io.systemd.cryptsetup","credential":"AQID"}"#),
+            Ok(vec![1, 2, 3])
+        );
+        assert!(parse_probe(r#"{"rp":"evil","credential":"AQID"}"#).is_err());
+        assert!(parse_probe(r#"{"rp":"io.systemd.cryptsetup","credential":""}"#).is_err());
+        assert!(parse_probe(r#"{"rp":"io.systemd.cryptsetup"}"#).is_err());
+        assert!(
+            parse_probe(r#"{"rp":"io.systemd.cryptsetup","credential":"AQID","salt":"x"}"#)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn device_options_later_pairs_override_and_false_values_count() {
+        let d = DeviceOptions::from_pairs(&[
+            ("up".into(), false),
+            ("uv".into(), true),
+            ("clientPin".into(), false),
+        ]);
+        assert_eq!(
+            d,
+            DeviceOptions {
+                up: false,
+                uv: true,
+                client_pin: false
+            }
+        );
+    }
+
+    #[test]
+    fn secret_plan_without_pin_slot_sends_no_pin() {
+        let mut p = parse_slot(&slot_json(r#","uv_required":null"#)).expect("valid");
+        p.client_pin_required = false;
+        assert!(!secret_plan(DeviceOptions::default(), &p).send_pin);
+    }
+
+    #[test]
+    fn credential_bounds_are_inclusive() {
+        let max = base64::engine::general_purpose::STANDARD.encode(vec![7u8; 1023]);
+        assert!(parse_slot(&slot_json(r#","uv_required":null"#).replace("AQID", &max)).is_ok());
+    }
+
+    #[test]
+    fn every_listed_error_has_its_code_and_others_are_1() {
+        use libfido2_sys as f;
+        for (e, want) in [
+            (f::FIDO_OK, 1), // never passed in practice; not a success code here
+            (f::FIDO_ERR_TX, 1),
+            (f::FIDO_ERR_INVALID_ARGUMENT, 1),
+            (f::FIDO_ERR_OPERATION_DENIED, 1),
+            (0x7f, 1),
+            (-99, 1),
+        ] {
+            assert_eq!(exit_code_for_fido(e), want, "error {e}");
+        }
+    }
+
+    proptest::proptest! {
+        /// Whatever arrives on stdin, parsing never panics, and anything accepted is in range.
+        #[test]
+        fn parse_slot_never_panics(s in ".{0,400}") {
+            if let Ok(p) = parse_slot(&s) {
+                proptest::prop_assert!(!p.credential.is_empty() && p.credential.len() <= 1023);
+            }
+        }
+
+        #[test]
+        fn accepted_credentials_round_trip(bytes in proptest::collection::vec(proptest::prelude::any::<u8>(), 1..=1023)) {
+            let c = base64::engine::general_purpose::STANDARD.encode(&bytes);
+            let j = slot_json(r#","uv_required":null"#).replace("AQID", &c);
+            proptest::prop_assert_eq!(parse_slot(&j).expect("valid").credential, bytes);
+        }
+
+        #[test]
+        fn plan_never_sends_uv_to_a_key_without_uv(up in proptest::bool::ANY, req in proptest::option::of(proptest::bool::ANY), pin in proptest::bool::ANY) {
+            let mut p = parse_slot(&slot_json(r#","uv_required":null"#)).expect("valid");
+            p.uv_required = req;
+            p.client_pin_required = pin;
+            let plan = secret_plan(DeviceOptions { up, uv: false, client_pin: true }, &p);
+            proptest::prop_assert_eq!(plan.uv, Opt::Omit);
+            proptest::prop_assert_eq!(plan.send_pin, pin);
+            proptest::prop_assert_eq!(plan.up == Opt::Omit, !up);
+        }
     }
 }
 ```
@@ -589,6 +695,25 @@ mod tests {
         let found = fido_nodes(&t.join("sys"), &t.join("dev"));
         assert_eq!(found, vec![t.join("dev/hidraw3"), t.join("dev/hidraw7")]);
         assert!(!is_fido_node(&t.join("sys"), &t.join("dev/hidraw5")));
+        fs::remove_dir_all(&t).expect("cleanup");
+    }
+
+    #[test]
+    fn missing_root_and_non_hidraw_entries() {
+        let t = std::env::temp_dir().join(format!("keys-sysfs2-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&t);
+        assert_eq!(
+            fido_nodes(&t.join("nope"), &t.join("dev")),
+            Vec::<PathBuf>::new()
+        );
+        node(&t, "hidraw1", Some(&[0x06, 0xD0, 0xF1]));
+        node(&t, "uhid", Some(&[0x06, 0xD0, 0xF1])); // not a hidrawN name
+        node(&t, "hidraw2", Some(&[0x06, 0xD0])); // truncated usage page
+        assert_eq!(
+            fido_nodes(&t.join("sys"), &t.join("dev")),
+            vec![t.join("dev/hidraw1")]
+        );
+        assert!(!is_fido_node(&t.join("sys"), Path::new("/")));
         fs::remove_dir_all(&t).expect("cleanup");
     }
 }

@@ -17,6 +17,8 @@ Task 7 needs the user at the laptop with each key in turn. **If the proof fails,
 **Interfaces:**
 - Produces: `names.FRIENDLY["auth-prompts-fi"] == "security-key reader"`, `"auth-prompts-fi" in names.LIBFIDO2`; `settings.TOOLS["auth-prompts-fido2"] == (str(<repo>/bin/auth-prompts-fido2), "OMARCHY_AUTH_PROMPTS_FIDO2")`.
 
+- [ ] **Step 0: Bring in `main`, and load the Python rules.** `main` moved after this branch began (`82af7e3` key recovery, `dc67919` card hold-back 1 s, `6188234` a new `confirm_scan` row in `lib/settings.py` and one assert in `tests/test_settings.py`). Merge or rebase as **decided with the user and the C2 session** (see the index, "Coordination"); `git merge-tree --write-tree main HEAD` reported no conflicts on 2026-10-10. Then read the writing-python skill (`/mnt/workspace/workspaces/agent-plugins/marketplace/plugins/writing-python/skills/writing-python/SKILL.md`): this repo's `pyproject.toml` already adopts its strict config (ruff + basedpyright `strict`), so `make gate` is the gate.
+
 - [ ] **Step 1: Failing tests.** In `tests/test_names.py` add a row to the parametrized table:
 ```python
     ("auth-prompts-fi", "security-key reader", "security-key reader (auth-prompts-fi, pid 4120)"),
@@ -47,7 +49,8 @@ def test_fido2_helper_tool_is_stubbable(monkeypatch: pytest.MonkeyPatch, tmp_pat
 ```
 `tests/conftest.py`: add `"OMARCHY_AUTH_PROMPTS_FIDO2",` and `"OMARCHY_AUTH_PROMPTS_FIDO2_FAKE",` to `TEST_VARS`.
 
-- [ ] **Step 4: `make gate && make test` → PASS** (the existing test that iterates `settings.TOOLS` must still pass with the new entry).
+- [ ] **Step 4: `make gate && make test` → PASS** (the existing test that iterates `settings.TOOLS` must still pass with the new entry). `lib/key_recovery.py` (from `main`) needs no change: its `idle()` refuses while **any** process holds or has open a FIDO node (`fido_locks`), whatever its name, so a running `auth-prompts-fido2` blocks a port reset, which is correct; `tests/test_key_recovery.py` already covers "an opener present → not idle".
+- [ ] **Step 4b: Review** — dispatch the writing-python `python-reviewer` agent on the changed Python files with the gate output; fix what it reports, rerun the gate.
 
 - [ ] **Step 5: Commit**
 
@@ -96,7 +99,7 @@ pass() { printf 'PASS: %s\n' "$*"; }
 [[ ${OMARCHY_AUTH_PROMPTS_TEST:-} == 1 ]] && fail "test mode is set; this tool only runs against a real key"
 
 step "nothing else may be using the key"
-if pgrep -x pkexec >/dev/null || pgrep -x sudo >/dev/null || pgrep -f ssh-sk-helper >/dev/null; then
+if pgrep -x pkexec >/dev/null || pgrep -x sudo >/dev/null || pgrep -x ssh-sk-helper >/dev/null; then
   fail "a pkexec, sudo or SSH login is running; finish it first"
 fi
 devices=$("$helper" list) || fail "helper list"
@@ -108,6 +111,13 @@ $py -I -c 'import json,sys; sys.exit(any("error" in d for d in json.load(sys.std
 dev=$($py -I -c 'import json,sys; print(json.load(sys.stdin)[0]["path"])' <<<"$devices")
 aaguid=$($py -I -c 'import json,sys; print(json.load(sys.stdin)[0]["aaguid"])' <<<"$devices")
 pass "one key: $dev (aaguid $aaguid)"
+
+step "the key answers normally (a wedged key, e.g. 'CTAP channel busy', needs a replug first)"
+info=$("$helper" info --device "$dev") || fail "the key did not answer; unplug it, plug it back in, rerun"
+retries=$($py -I -c 'import json,sys; print(json.load(sys.stdin)["pin_retries"])' <<<"$info")
+[[ $retries =~ ^[0-9]+$ ]] || fail "no PIN retry count from the key ($retries); replug and rerun"
+(( retries > 3 )) || fail "only $retries PIN tries left on this key; don't spend them here"
+pass "key healthy, $retries PIN tries left"
 
 if [[ ${1:-} == --other ]]; then
   [[ -f $state/probe.json ]] || fail "run without --other first (no saved probe)"
@@ -184,7 +194,7 @@ printf '\nALL PASS. Now unplug this key, plug in the other one, and run: %s --ot
 
 - [ ] **Step 3: Ship to the laptop** — `make build-rust`; check `ssh -O check laptop` (reopen only with `yk-ssh -fN laptop`, nothing pending); `ssh laptop pacman -Q libfido2 cryptsetup systemd` (expect libfido2 1.17.0, cryptsetup 2.8.7, systemd 261); `ssh laptop mkdir -p m4-proof && scp bin/auth-prompts-fido2 tools/fido2-luks-proof laptop:m4-proof/`.
 
-- [ ] **Step 4: The user runs it at the laptop**, in their own terminal, one key plugged in, nothing pending: `~/m4-proof/fido2-luks-proof`; then swaps keys and runs `~/m4-proof/fido2-luks-proof --other`. Record the PASS/FAIL lines (no secrets) in `machines/omarchy-legion-laptop.md` under "M4 proof (date)".
+- [ ] **Step 4: The user runs it at the laptop** (the tool first checks the key answers normally and has more than 3 PIN tries; a key wedged as on 2026-10-09, "CTAP channel busy", needs a physical replug first), in their own terminal, one key plugged in, nothing pending: `~/m4-proof/fido2-luks-proof`; then swaps keys and runs `~/m4-proof/fido2-luks-proof --other`. Record the PASS/FAIL lines (no secrets) in `machines/omarchy-legion-laptop.md` under "M4 proof (date)".
 
 - [ ] **Step 5: Decide** — both PASS → part 2 may be written. Any FAIL → stop; compare the fake's recorded plan with systemd's source before changing anything. If `luksFormat` or `systemd-cryptenroll` refuses to run on a file without root, stop and decide with the user (never `sudo` from the tool).
 
