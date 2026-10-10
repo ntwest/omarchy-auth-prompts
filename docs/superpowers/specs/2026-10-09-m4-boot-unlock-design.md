@@ -149,7 +149,7 @@ client both reject unknown `v`, oversize frames and unknown `t`.
 
 ## Changes to the existing Python
 
-Only what M4 needs; the existing key reads stay as they are.
+What M4 needs, plus the key reads moving onto the helper.
 
 - `lib/names.py`: `auth-prompts-fido2` is a libfido2 program (it takes the device lock like
   `ssh-sk-helper`), so its kernel `comm`, truncated to 15 characters (`auth-prompts-fi`), joins
