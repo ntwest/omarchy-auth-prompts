@@ -139,7 +139,7 @@ SHOWN = "no helper with a running waiter claimed yet"
 
 
 def test_shown_until_claimed_then_the_turn_for_good_after_the_claim_wait(tmp_path: Path) -> None:
-    """Spec v2.3: `starting` until claimed (the card holds back 0.3 s, then shows), then the turn."""
+    """Spec v2.3: `starting` until claimed (the card holds back 1 s, then shows), then the turn."""
     h = Harness(tmp_path)
     h.tick(busy=[BRAVE])
     h.tick(1.0, busy=[BRAVE])
@@ -152,7 +152,7 @@ def test_shown_until_claimed_then_the_turn_for_good_after_the_claim_wait(tmp_pat
 
 def test_shown_then_hidden_once_the_helper_and_its_waiter_are_seen(tmp_path: Path) -> None:
     """Spec v2.3: `starting` (the card holds its window back), then `waiting` once the claim and
-    the waiter arrive (measured ≈ 0.1 s: within the card's 0.3 s, so it never appears)."""
+    the waiter arrive (measured ≈ 0.1 s: within the card's 1 s hold-back, so it never appears)."""
     h = Harness(tmp_path)
     h.tick(busy=[BRAVE])
     h.tick(0.1, helpers=[MINE], busy=[BRAVE], no_waiter=[7000])   # claimed; pam_exec not started yet

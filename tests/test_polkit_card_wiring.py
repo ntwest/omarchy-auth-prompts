@@ -97,7 +97,7 @@ def test_a_companion_that_never_started_is_cleaned_up_and_state_resets() -> None
 
 
 def test_a_new_request_holds_its_window_back_while_the_companion_confirms() -> None:
-    """Spec v2.3: up to 0.3 s without a window from beginFlow; the input guard is armed there too
+    """Spec v2.3: up to 1 s without a window from beginFlow; the input guard is armed there too
     and again when the window appears (onDialogVisibleChanged)."""
     begin = body("beginFlow")
     assert "holdingBack = true" in begin

@@ -379,7 +379,7 @@ function cardMessages(o) {
 // speaks only after the root waiter has let pam_u2f run (or skipped it), so the key can never ask
 // for a touch behind a hidden card.
 var INPUT_GUARD_MS = 400          // every time a request's card appears: keys ignored, then field cleared
-var HOLD_BACK_MS = 300            // spec v2.3: a new request's window waits this long for "waiting"
+var HOLD_BACK_MS = 1000           // spec v2.3 (1 s since 2026-10-10): a new request's window waits this long for "waiting"
 var COMPANION_STATES = ["starting", "waiting", "turn", "cancelled", "done"]
 
 // The first stdin line: the cookie and the label (never argv, which every user can read).

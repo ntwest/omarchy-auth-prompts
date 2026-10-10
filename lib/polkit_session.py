@@ -27,7 +27,7 @@ stdout (to the card), one JSON line per change ("done" once, at EOF, when the fl
 Rules:
 - until this request's current helper is claimed and its root waiter (auth-turn-pam) is seen
   running under it, the companion says `starting` (spec v2.3: the card holds its window back for
-  up to 0.3 s, then shows); only then may it say `waiting` (the card stays hidden), and only if
+  up to 1 s, then shows); only then may it say `waiting` (the card stays hidden), and only if
   `system_checks.may_hide` holds (the waiter installed right above a known shape, with `cue` on a
   pam_u2f, no talking module first, the running Quickshell is the patched build, the helper sandbox
   lets the waiter see the list). `turn` shows the card at once; with nothing claimed after
@@ -129,7 +129,7 @@ def read_world(tl: TurnList, uid: int, debounce: keyuse.Debounce) -> World:
 
 class Session:
     """One request's decisions. States: "starting" (not confirmed yet: the card holds back for up
-    to 0.3 s, then shows; it may still hide), "waiting" (hidden), "turn" (shown for good),
+    to 1 s, then shows; it may still hide), "waiting" (hidden), "turn" (shown for good),
     "cancelled" (asked the card to cancel); `done` is only said at EOF."""
 
     def __init__(self, tl: TurnList, entry: PolkitEntry, *, may_hide: tuple[bool, str],
@@ -277,7 +277,7 @@ class Session:
 
     def show(self, reason: str) -> None:
         """Not confirmed yet (not claimed, or its waiter not seen yet): `starting`, which the card
-        holds back for up to 0.3 s and then shows (spec v2.3); it may still hide."""
+        holds back for up to 1 s and then shows (spec v2.3); it may still hide."""
         self.state = "starting"
         self._say("starting", reason=reason)
         self.notice.close(wait=False)

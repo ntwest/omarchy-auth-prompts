@@ -67,7 +67,7 @@ Item {
   property var previewOpts: PolkitModel.previewOptions({})
   property var previewSaved: ({})
   // C2: each request has a companion (auth-turn polkit-session, one per cookie) that decides whether
-  // its card is up. A new request's window is held back up to 0.3 s (holdingBack, spec v2.3) while
+  // its card is up. A new request's window is held back up to 1 s (holdingBack, spec v2.3) while
   // the companion confirms; it stays hidden while the companion says "waiting" (its helper claimed
   // and the root waiter seen running): no layer, scrim, focus or keyboard grab then.
   // Any PAM conversation event shows the card at once, whatever the companion says
@@ -509,7 +509,7 @@ Item {
     closeTimer.restart()
   }
 
-  // Spec v2.3: true for the first 0.3 s of a request, while its companion confirms "waiting"; the
+  // Spec v2.3: true for the first 1 s of a request, while its companion confirms "waiting"; the
   // window is held back meanwhile (PolkitModel.cardVisible), never past it. True between requests:
   // only holdBackTimer, started when a request becomes active or begins, clears it.
   property bool holdingBack: true

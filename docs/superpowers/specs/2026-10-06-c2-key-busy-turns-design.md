@@ -394,6 +394,11 @@ may therefore show briefly and then hide". The card now stays hidden (no window,
 This is safe because the installer requires `pam_u2f … cue` (a key that wants a touch always sends a PAM message,
 which shows the card) and pam_fprintd prompts through PAM too.
 
+**2026-10-10 (approved by the user):** the hold-back is **1 s**, not 0.3 s. Live on a loaded machine (load average
+6.5) the helper started at 0.15 s and its waiter was first seen at about 0.34 s, so the card showed and stayed (a
+card that has appeared never hides). The PAM, `turn` and companion-exit events still show the card at once; 1 s is
+only the backstop for a companion that has said nothing.
+
 ## Amendment v2.4: configurable key / fingerprint order (approved by the user, 2026-10-07)
 
 - Setting: `~/.config/omarchy/shell.toml`, `[polkit] auth-order = "key-first" | "finger-first"`. Unset: the order
