@@ -42,7 +42,7 @@ Each phase ends with its gates green, its review done (see Quality), a merge int
 - Every libfido2 call ends through one rule (`keys::classify` + `Device::finish`): a cancel request (flag or pending SIGTERM) → `Cancelled`; `FIDO_ERR_TX`/`FIDO_ERR_RX` (libfido2's own receive timeout, an interrupted wait, a key that stopped answering) → `Deadline`; both send `CTAPHID_CANCEL` and exit 6. Retry counts are `None` only for a CTAP error from the key, never for a cancel or transport failure.
 - `list` lists **every** sysfs FIDO node: a key whose read fails appears as `{"path", "error", "code"}` instead of vanishing, so an "exactly one key" check can't be fooled by a second key that didn't answer.
 - The passphrase is written straight to fd 1 from its `Zeroizing<String>` (44 bytes reserved, so encoding never reallocates): no `serde_json::Value` copy and no stdout-buffer copy.
-- SIGTERM: **before** any device call (reading stdin and the PIN pipe) it ends the process at once with the exit-6 JSON; from `device_phase()` on it is blocked except during device waits (`fido_dev_set_sigmask`), its handler only sets a flag, then `fido_dev_cancel`, close, exit 6. Input reads have their own hard deadline (30 s), so a writer that never closes its end can't hang the helper. A cancel during `list` stops the walk and exits 6; it never becomes an entry.
+- SIGTERM: **before** any device call (reading stdin and the PIN pipe) it ends the process at once with the exit-6 JSON; `device_phase()` blocks it **first** and only then sets the flag (a SIGTERM before the block still exits at once; one after it stays pending), `Device::open` refuses to start when a cancel is already pending, and from then on SIGTERM is blocked except during device waits (`fido_dev_set_sigmask`), its handler only sets a flag, then `fido_dev_cancel`, close, exit 6. Input reads have their own hard deadline (30 s), so a writer that never closes its end can't hang the helper. A cancel during `list` stops the walk and exits 6; it never becomes an entry.
 - PIN and secret buffers are `Zeroizing`; nothing secret on stderr; `aaguid` 32 lowercase hex; `pin_retries`/`uv_retries` int or `null`.
 - Test mode: the fake backend only when `OMARCHY_AUTH_PROMPTS_TEST=1` **and** `OMARCHY_AUTH_PROMPTS_FIDO2_FAKE` names a file; test flag without a fake → touches no device, exit 1.
 - Python: stdlib only, `/usr/bin/python3`; `make gate` and `make test` green before every commit; work only in this worktree (`/mnt/workspace/workspaces/omarchy-auth-prompts-m4`, branch `m4-boot-unlock`).
@@ -121,7 +121,7 @@ tools/fido2-luks-proof             the laptop proof (bash), run by the user
 Makefile, .gitignore
 ```
 
-All Rust and the proof tool below were compiled, linted (`cargo clippy -- -D warnings` with the workspace table, and writing-rust's `--run` per crate) and tested (63 tests, fake backend only) in a scratch copy while this plan was written; the code is that copy.
+All Rust and the proof tool below were compiled, linted (`cargo clippy -- -D warnings` with the workspace table, and writing-rust's `--run` per crate) and tested (66 tests, fake backend only) in a scratch copy while this plan was written; the code is that copy.
 
 ### Phase 1A: scaffold, rules, sysfs (Tasks 1–3)
 
@@ -922,7 +922,7 @@ The fake's file (tests write it and read it back; the timing tests allow generou
 }
 ```
 
-`hang`: waits until SIGTERM (pending) or the deadline; the device's **lock is a real exclusive `flock`** on a file next to the fake, retried until the deadline like libfido2's, and `hold_ms` keeps it held while the operation "runs", so two callers genuinely contend; device state is read only **after** the lock is taken, and every write (PIN counter, recorded calls) is a load-change-store under one file-wide lock, so no caller acts on or writes back stale state; `stuck_open`: models `fido_dev_open` stuck in its flock retries (ignores cancel and timeout; only the binary's hard deadline ends it); wrong PIN decrements and writes back, right PIN resets to 8, `pin_retries <= 0` → `PIN_BLOCKED`; every `probe`/`secret` appends `{op, path, plan, clientdata_hash_zero}` (plan from `rules`, so recorded inputs are what the real backend sends); never records PIN or secret bytes.
+`hang`: waits until SIGTERM (pending) or the deadline; the device's **lock is a real exclusive `flock`** on a file next to the fake, retried until the deadline like libfido2's, and `hold_ms` keeps it held while the operation "runs", so two callers genuinely contend; device state is read only **after** the lock is taken, and every write (PIN counter, recorded calls) is a load-change-store under one file-wide lock, so no caller acts on or writes back stale state; every write replaces the file atomically (sibling file, then rename), so a reader that takes no lock still never sees a half-written file; `stuck_open`: models `fido_dev_open` stuck in its flock retries (ignores cancel and timeout; only the binary's hard deadline ends it); wrong PIN decrements and writes back, right PIN resets to 8, `pin_retries <= 0` → `PIN_BLOCKED`; every `probe`/`secret` appends `{op, path, plan, clientdata_hash_zero}` (plan from `rules`, so recorded inputs are what the real backend sends); never records PIN or secret bytes.
 
 - [ ] **Step 1: Failing tests.** `lib.rs` tests:
 ```rust
@@ -1159,6 +1159,50 @@ mod tests {
     }
 
     #[test]
+    fn readers_never_see_a_partial_file() {
+        let b = fake("atomic", &body(8));
+        let file = b.file.clone();
+        let writer = std::thread::spawn(move || {
+            static NO: AtomicBool = AtomicBool::new(false);
+            let w = FakeBackend::open(&file, 5000, &NO).expect("open");
+            for _ in 0..200 {
+                w.probe("/dev/hidraw9", &[1, 2, 3]).expect("probe");
+            }
+        });
+        let mut reads = 0;
+        while !writer.is_finished() {
+            let text = std::fs::read_to_string(&b.file).expect("read");
+            serde_json::from_str::<Value>(&text).expect("always complete JSON");
+            reads += 1;
+        }
+        writer.join().expect("join");
+        assert!(reads > 0);
+        assert_eq!(b.calls().expect("calls").len(), 200);
+    }
+
+    #[test]
+    fn a_cancel_before_any_device_work_does_none() {
+        static CANCELLED: AtomicBool = AtomicBool::new(true);
+        let d = std::env::temp_dir().join(format!("keys-fake-precancel-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).expect("mkdir");
+        let f = d.join("fake.json");
+        std::fs::write(&f, body(8)).expect("write");
+        let b = FakeBackend::open(&f, 5000, &CANCELLED).expect("open");
+        assert_eq!(
+            b.secret("/dev/hidraw9", &slot(), Some(b"0000")).map(|_| ()),
+            Err(KeyError::Cancelled)
+        );
+        let after: Value =
+            serde_json::from_str(&std::fs::read_to_string(&f).expect("read")).expect("json");
+        assert_eq!(
+            after["devices"]["/dev/hidraw9"]["pin_retries"], 8,
+            "no PIN try spent"
+        );
+        assert_eq!(after["calls"], json!([]), "nothing sent");
+    }
+
+    #[test]
     fn hang_ends_on_cancel_and_on_deadline() {
         static CANCELLED: AtomicBool = AtomicBool::new(true);
         let hang = body(8).replace(r#""hang":false"#, r#""hang":true"#);
@@ -1355,7 +1399,7 @@ pub fn classify(r: i32, cancelled: bool) -> Result<(), KeyError> {
 }
 ```
 
-- [ ] **Step 4: `ffi.rs`** — the only `unsafe` in the crate; every block has a `// SAFETY:` comment (clippy's `undocumented_unsafe_blocks` needs the exact `SAFETY:` prefix). Names are the bindgen ones (verified: `fido_opt_t_FIDO_OPT_*`, `fido_sigset_t = sigset_t`, `FIDO_DISABLE_U2F_FALLBACK = 2`, `FIDO_EXT_HMAC_SECRET = 1`). The PIN goes to libfido2 as a NUL-terminated `Zeroizing<Vec<u8>>` (a `CString` can't be zeroized). Timeout and sigmask are set before `fido_dev_open`. Every call ends through `finish()` (cancel or transport failure → `CTAPHID_CANCEL`, exit 6). `info()` asks both retry counts as `fido2-token -I` does. Its pure parts have unit tests at the bottom (option mapping; a NUL path refused before libfido2 is called); its device paths are exercised only by the laptop proof (Task 7). No test opens a device.
+- [ ] **Step 4: `ffi.rs`** — the only `unsafe` in the crate; every block has a `// SAFETY:` comment (clippy's `undocumented_unsafe_blocks` needs the exact `SAFETY:` prefix). Names are the bindgen ones (verified: `fido_opt_t_FIDO_OPT_*`, `fido_sigset_t = sigset_t`, `FIDO_DISABLE_U2F_FALLBACK = 2`, `FIDO_EXT_HMAC_SECRET = 1`). The PIN goes to libfido2 as a NUL-terminated `Zeroizing<Vec<u8>>` (a `CString` can't be zeroized). Timeout and sigmask are set before `fido_dev_open`. Every call ends through `finish()` (cancel or transport failure → `CTAPHID_CANCEL`, exit 6). `info()` asks both retry counts as `fido2-token -I` does. Its pure parts have unit tests at the bottom (option mapping; a NUL path refused before libfido2 is called; a pending cancel stops `open` before anything happens); its device paths are exercised only by the laptop proof (Task 7). No test opens a device.
 ```rust
 //! Safe wrapper over libfido2-sys: one open device, getInfo, retry counts, one assertion, cancel.
 //! The only `unsafe` code in the workspace.
@@ -1426,6 +1470,10 @@ impl Device {
         timeout_ms: i32,
         cancel: &'static AtomicBool,
     ) -> Result<Self, KeyError> {
+        // A cancel requested before we got here (SIGTERM pending, or the flag): don't open.
+        if cancel.load(Ordering::SeqCst) || sigterm_pending() {
+            return Err(KeyError::Cancelled);
+        }
         init();
         let c = CString::new(path).map_err(|_| KeyError::Refused("path contains NUL"))?;
         // SAFETY: fido_dev_new has no preconditions; a null result is checked right below.
@@ -1691,6 +1739,16 @@ mod tests {
     }
 
     #[test]
+    fn open_does_nothing_once_cancelled() {
+        static CANCELLED: AtomicBool = AtomicBool::new(true);
+        // A path that doesn't exist: if open went ahead it would fail differently.
+        assert!(matches!(
+            Device::open("/nonexistent/hidraw99", 10, &CANCELLED),
+            Err(KeyError::Cancelled)
+        ));
+    }
+
+    #[test]
     fn open_refuses_a_path_with_nul_before_touching_libfido2() {
         static NO: AtomicBool = AtomicBool::new(false);
         assert!(matches!(
@@ -1817,8 +1875,16 @@ impl FakeBackend {
         serde_json::from_str(&text).map_err(|_| KeyError::Refused("fake file is not JSON"))
     }
 
+    /// Replaces the file atomically (write a sibling, then rename), so a reader that doesn't
+    /// take the lock still sees either the old or the new state, never a half-written file.
     fn store(&self, v: &Value) -> Result<(), KeyError> {
-        std::fs::write(&self.file, v.to_string())
+        let tmp = self.file.with_extension(format!(
+            "tmp.{}.{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::write(&tmp, v.to_string())
+            .and_then(|()| std::fs::rename(&tmp, &self.file))
             .map_err(|_| KeyError::Fido(libfido2_sys::FIDO_ERR_INTERNAL))
     }
 
@@ -1868,6 +1934,10 @@ impl FakeBackend {
     /// writes back) state from before the previous caller finished.
     fn device(&self, path: &str) -> Result<(Value, std::fs::File), KeyError> {
         let deadline = Duration::from_millis(u64::try_from(self.timeout_ms).unwrap_or(0));
+        // As the real Device::open: a cancel already requested means no device work at all.
+        if self.cancel.load(Ordering::SeqCst) || crate::ffi::sigterm_pending() {
+            return Err(KeyError::Cancelled);
+        }
         // Read-only peek: only to model an open that never gets as far as the lock.
         if self.load()?["devices"][path]["stuck_open"].as_bool() == Some(true) {
             // Models fido_dev_open stuck in its flock retries: ignores cancel and the timeout;
@@ -2707,8 +2777,11 @@ fn setup_signals() {
 
 /// From here on SIGTERM is blocked except during device waits (`keys::ffi` unblocks it there),
 /// and only sets `CANCEL`. Called right before the first device call.
+///
+/// Order matters: SIGTERM is blocked **first**, then the flag is set. A SIGTERM before the block
+/// still exits at once (flag unset); one after it stays pending, and `Device::open` and every
+/// later step see it (`sigterm_pending`) and do no device work.
 fn device_phase() {
-    DEVICE_PHASE.store(true, Ordering::SeqCst);
     // SAFETY: sigset_t is plain data, fully initialised by sigemptyset before use.
     unsafe {
         let mut set: libc::sigset_t = std::mem::zeroed();
@@ -2716,6 +2789,7 @@ fn device_phase() {
         libc::sigaddset(&raw mut set, libc::SIGTERM);
         libc::pthread_sigmask(libc::SIG_BLOCK, &raw const set, std::ptr::null_mut());
     }
+    DEVICE_PHASE.store(true, Ordering::SeqCst);
 }
 
 /// (Re)arms the hard deadline for one device operation of `timeout_ms`.
@@ -2880,7 +2954,7 @@ fn main() -> ExitCode {
 }
 ```
 
-- [ ] **Step 8: Run and review** — `OMARCHY_AUTH_PROMPTS_TEST=1 cargo test --workspace` → PASS (63 tests: 41 in `keys`, 6 `cli` unit, 16 integration); also `cargo test -p auth-prompts-fido2 -- --test-threads=1` → PASS (the fd-3 edge case in `with_pin` shows up deterministically there); `make gate`; `resolve_gate.sh --run boot/bins/auth-prompts-fido2` → 0; `rust-reviewer` on `main.rs`.
+- [ ] **Step 8: Run and review** — `OMARCHY_AUTH_PROMPTS_TEST=1 cargo test --workspace` → PASS (66 tests: 44 in `keys`, 6 `cli` unit, 16 integration); also `cargo test -p auth-prompts-fido2 -- --test-threads=1` → PASS (the fd-3 edge case in `with_pin` shows up deterministically there); `make gate`; `resolve_gate.sh --run boot/bins/auth-prompts-fido2` → 0; `rust-reviewer` on `main.rs`.
 
 - [ ] **Step 9: Commit**
 ```bash
