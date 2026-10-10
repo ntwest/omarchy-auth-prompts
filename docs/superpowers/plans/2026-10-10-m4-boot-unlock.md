@@ -1,14 +1,902 @@
-# M4 part 1B: the libfido2 wrapper and the helper binary (Tasks 4–5)
+# M4: boot unlock with a key, the password, or from another machine — the phased plan
 
-> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking. Rust tasks follow the writing-rust skill, Python tasks the writing-python skill (paths under "Quality" below).
 
-Part of [M4 part 1](2026-10-10-m4-part1-key-helper.md) (read it first: Global Constraints and Review Focus apply to every task here). Previous: [1A](2026-10-10-m4-part1a-scaffold-rules.md). Next: [1C](2026-10-10-m4-part1c-python-proof.md).
+**Goal:** omarchy-main's root opens at boot with either YubiKey + PIN, the password or the recovery key at the keyboard, or from the laptop/basement with the key plugged in there (`remote-unlock omarchy-main`, or plain `ssh omarchy-main` offering it); the screens match `ntw.polkit`/`ntw.ssh-askpass`; and every YubiKey read on every machine goes through one tool.
 
-**Stop after this chunk** for review. The one `unsafe` module (`ffi.rs`) is here: review it hardest. Tests use the fake backend only.
+**Architecture:** Rust for everything that runs in the boot image or talks to the key directly (`boot/`: the `keys` library, `auth-prompts-fido2`, later the unlock coordinator); stdlib Python for the host glue (`remote-unlock`, the existing login code), which calls the Rust helper for every key operation.
+
+**Spec:** `docs/superpowers/specs/2026-10-09-m4-boot-unlock-design.md`. **Behaviour and rollout:** machine-configuration-omarchy-main `docs/plans/2026-10-09-systemd-boot-unlock.md` (the machine plan; it wins on behaviour).
+
+**Branch:** work on `m4-boot-unlock` (worktree `/mnt/workspace/workspaces/omarchy-auth-prompts-m4`), merged into **`master`** at the end of each phase (the default branch was renamed from `main` on 2026-10-10, here and on GitHub).
+
+## Phases
+
+Each phase ends with its gates green, its review done (see Quality), a merge into `master`, and a stop for the user. A later phase's detailed tasks are written when the phase before it has landed, because each depends on what the previous one proves.
+
+| Phase | Builds | Gate to start | Status |
+|---|---|---|---|
+| **0** | Coordination and housekeeping | — | mostly done (below) |
+| **1A** | `boot/` workspace + gate; input rules and systemd's assertion plan; sysfs discovery | 0 | tasks below |
+| **1B** | `Info`/errors, the libfido2 wrapper (`unsafe`), the fake key, the `auth-prompts-fido2` binary | 1A merged | tasks below |
+| **1C** | `names.py`/`settings.py`; **the laptop proof** (stop-gate) | 1B merged | tasks below |
+| **2** | The unlock coordinator, its Plymouth theme, the initcpio hooks, units and guard | 1C proof PASS | outline below |
+| **3** | `remote-unlock` and the locked-disk `--proxy`; `turns.py`/`keyuse.py` | 2's protocol fixed; C2's polkit work merged | outline below |
+| **4** | Key reads move onto the helper; per-machine build in `install.py`; rollout to all three machines | 3 merged | outline below |
+| **5** | The machine rollout: laptop rehearsal, then omarchy-main (machine plan steps 2–10) | 4 merged; prerequisites | outline below |
+
+**Parallel track, owned by the C2 live-test session** (branch `c2-live-fixes`, worktree `…/omarchy-auth-prompts-c2live`): its Task 18 steps 10–14 (live ssh tests, contact sheet, final checks) and Task 19 leftovers (yk-ssh → sk-ssh rename, parked minors); the proposed inotify "push" for the polkit waiter; the `pam_u2f` log-filter fix. It merges into `master` on its own; Phase 3 starts after its `polkit_session.py`/`keywatch.py` work has landed.
+
+## Global Constraints
+
+- Toolchain `rust 1.99.0`, pinned twice: `boot/mise.toml` (`[tools] rust = "1.99.0"`, so plain `cargo` in `boot/` resolves through mise's shim; run `mise trust boot/mise.toml` once) and `boot/rust-toolchain.toml`. Every cargo command below runs **in `boot/`**. `Cargo.lock` committed; the Makefile builds `--locked`.
+- `rust-version = "1.99"`, `edition = "2024"`; workspace lints = `strict-lints.toml`'s table under `[workspace.lints.clippy]` (lint names with **underscores**: cargo 1.99 deprecates the dashed spellings), `[lints] workspace = true` in every crate.
+- writing-rust's `resolve_gate.sh --run` must be pointed at **each crate directory** (`boot/crates/keys`, `boot/bins/auth-prompts-fido2`): on the virtual workspace root its `cargo fmt --check --manifest-path` fails with "Failed to find targets". Both crates pass it (checked while writing this plan).
+- **Never** call `fido_dev_info_manifest` or any libfido2 enumeration: devices come from sysfs only (`/sys/class/hidraw/*/device/report_descriptor` containing `06 D0 F1`).
+- `fido_init(FIDO_DISABLE_U2F_FALLBACK)` once per process before any device call.
+- `rp` must equal `io.systemd.cryptsetup`; salt exactly 32 bytes; credential id 1–1023 bytes; base64 = standard alphabet with padding only; in `secret` input `client_pin_required` and `up_required` must be present booleans and `uv_required` must be present, boolean or `null` (null = the token has no `fido2-uv-required`); anything else → exit 2 with nothing sent to the key.
+- Assertion exactly as systemd v261 `libfido2-util.c`: client data hash 32 zero bytes; device option defaults `up = true`, `uv = false`, `clientPin = false`, overridden by getInfo; `set_up(up_required ? TRUE : FALSE)` only if the device's `up` is true; `set_uv(uv_required ? TRUE : FALSE)` only if the device's `uv` is true and `uv_required` is not null; PIN passed iff `client_pin_required`; `FIDO_EXT_HMAC_SECRET` + `set_hmac_salt` before `allow_cred`; secret = `hmac_secret_ptr(a, 0)`, exactly 32 bytes. Deliberate difference: systemd retries on `PIN_REQUIRED`/`UP_REQUIRED` for old "if needed" tokens; we exit 8.
+- `probe` = same assertion without extension and PIN, `up` FALSE if the device's `up` is true else unset, `uv` unset: `FIDO_OK` → present, `FIDO_ERR_NO_CREDENTIALS` → absent, else error.
+- Exit codes: 0 ok; 1 other; 2 usage/refused input; 3 `PIN_INVALID`; 4 `PIN_AUTH_BLOCKED`/`UV_BLOCKED`; 5 `NO_CREDENTIALS`; 6 `ACTION_TIMEOUT`/deadline/SIGTERM; 7 `PIN_BLOCKED`; 8 `PIN_REQUIRED`/`UP_REQUIRED`. Errors: one JSON line on stderr `{"error": "<text>", "code": N}`.
+- Timeouts: `fido_dev_set_timeout` is set **before** `fido_dev_open` (the open's own CTAPHID_INIT exchange uses it): 5000 ms for `list`/`info`/`retries`/`probe`, 30000 ms for `secret`; `--timeout-ms` overrides. A **hard deadline** (`alarm`, timeout + 2 s, re-armed per device) covers what that doesn't (the flock retries inside `fido_dev_open`): its `SIGALRM` handler writes the exit-6 JSON with `write(2)` and `_exit(6)`.
+- Every libfido2 call ends through one rule (`keys::classify` + `Device::finish`): a cancel request (flag or pending SIGTERM) → `Cancelled`; `FIDO_ERR_TX`/`FIDO_ERR_RX` (libfido2's own receive timeout, an interrupted wait, a key that stopped answering) → `Deadline`; both send `CTAPHID_CANCEL` and exit 6. Retry counts are `None` only for a CTAP error from the key, never for a cancel or transport failure.
+- `list` lists **every** sysfs FIDO node: a key whose read fails appears as `{"path", "error", "code"}` instead of vanishing, so an "exactly one key" check can't be fooled by a second key that didn't answer.
+- The passphrase is written straight to fd 1 from its `Zeroizing<String>` (44 bytes reserved, so encoding never reallocates): no `serde_json::Value` copy and no stdout-buffer copy.
+- SIGTERM is blocked for the whole process except during device waits (`fido_dev_set_sigmask`); the handler only sets a flag; then `fido_dev_cancel`, close, exit 6.
+- PIN and secret buffers are `Zeroizing`; nothing secret on stderr; `aaguid` 32 lowercase hex; `pin_retries`/`uv_retries` int or `null`.
+- Test mode: the fake backend only when `OMARCHY_AUTH_PROMPTS_TEST=1` **and** `OMARCHY_AUTH_PROMPTS_FIDO2_FAKE` names a file; test flag without a fake → touches no device, exit 1.
+- Python: stdlib only, `/usr/bin/python3`; `make gate` and `make test` green before every commit; work only in this worktree (`/mnt/workspace/workspaces/omarchy-auth-prompts-m4`, branch `m4-boot-unlock`).
+- Security-keys rules (`skills/security-keys/SKILL.md`): no libfido2 tool and no real-key run while a `pkexec` may be pending; real keys are touched **only** in Task 7, by the user, in their own terminal. No unit or integration test opens a real device.
+
+## Review Focus
+
+1. A key unplugged (or wedged) in the middle of a call: the helper must exit within its deadline with a JSON error, never hang. → Task 5, `test_deadline_on_hanging_device`.
+2. Token JSON with surprising but valid encodings (base64 with padding variations, `uv_required: null`) versus garbage (url-safe alphabet, whitespace, wrong lengths): accept exactly the standard alphabet with padding, refuse the rest before touching the key. → Task 2, `rejects_noncanonical_base64` and `uv_required_null_means_omit`.
+3. A PIN with non-ASCII characters, or typed with a trailing newline: exactly one trailing `\n` stripped, every other byte passed through. → Task 5, `test_pin_fd_strips_one_newline_only`.
+4. hidraw nodes that are not FIDO, or whose descriptor can't be read: skipped and never opened. → Task 3, `skips_non_fido_and_unreadable`.
+5. Two helper calls on the same key at once (libfido2's flock): the second waits inside its deadline and fails cleanly, the key is not wedged. → Task 5, `test_second_caller_times_out_cleanly` (fake backend models the lock).
+
+## Quality: tests, static checks, reviews
+
+Every chunk is built to the user's plugins, not just to green tests:
+
+| Layer | Rust (`boot/`) | Python (`lib/`, `tests/`) | Shell (`tools/`) |
+|---|---|---|---|
+| Conventions | writing-rust skill (`…/writing-rust/skills/writing-rust/SKILL.md`) | writing-python skill (`…/writing-python/skills/writing-python/SKILL.md`) | `set -euo pipefail`, quoting |
+| Static | `cargo fmt --check`, clippy **pedantic** + `undocumented_unsafe_blocks`, `-D warnings`; writing-rust `resolve_gate.sh --run` per crate | ruff (strict set in `pyproject.toml`) + basedpyright **strict** (`make gate`) | `bash -n`, `shellcheck` |
+| Unit tests | `#[cfg(test)]` in every module with logic (`rules`, `sysfs`, `lib`, `backend`, `ffi`'s pure parts, the binary's `cli`) | pytest per touched module | the tool's test-mode refusal |
+| Property tests | `proptest` on the input parser and the assertion plan | — | — |
+| Integration | `tests/cli.rs` drives the real binary against the fake (deadlines, SIGTERM, stuck open, two callers, fd edge cases) | existing suite (`make test`) | — |
+| Review | `rust-reviewer` (writing-rust) on each Rust task; `unsafe` reviewed hardest | `python-reviewer` (writing-python) on Task 6 | — |
+| End of each chunk | **adversarial-review** skill: one fresh reviewer, read-only, lenses *correctness, races and timing, edge-case inputs, secret handling, `unsafe` soundness*; punchlist verified and fixed before the next chunk | same | same |
+
+Races here are between **processes** (libfido2's per-device `flock`, SIGTERM during a wait, a key held by `ssh-sk-helper` or the polkit helper), not threads: the helper is single-threaded. They are covered by the fake's `locked`/`hang`/`stuck_open` devices, the hard deadline, and the SIGTERM test; the laptop proof checks the real key once. Optional, if the user agrees to install them (`pacman -S cargo-audit cargo-deny`, a password dialog): `cargo audit` and `cargo deny check` on `Cargo.lock` before 1B's commit. Miri isn't used: it needs a nightly toolchain and can't run the FFI.
 
 ---
 
-### Task 4: `Info`/`KeyError`, the libfido2 wrapper, and the fake backend
+## Phase 0: coordination and housekeeping
+
+Done on 2026-10-10:
+- [x] `m4-boot-unlock` (spec, plans) merged into the default branch; `make gate` and all 974 tests green on the result; pushed.
+- [x] The C2 session's three commits (`82af7e3` key recovery, `dc67919` card hold-back 1 s, `6188234` `confirm_scan` row) are on it.
+- [x] Default branch renamed **`main` → `master`** on GitHub (`gh api …/branches/main/rename`) and locally (`git branch -m`, upstream `origin/master`, `origin/HEAD` → `master`). `c2-live-fixes` is unaffected (it is a separate branch).
+
+Still to do:
+- [ ] The other checkouts follow the rename (each needs an SSH connection with a YubiKey touch): on the laptop (`~/Work/omarchy-auth-prompts`) and, if it has one, the basement:
+  `git branch -m main master && git fetch origin --prune && git branch -u origin/master master && git remote set-head origin -a`.
+- [ ] Rebase or merge `m4-boot-unlock` onto `master` before Phase 1 (`git -C …/omarchy-auth-prompts-m4 merge master`; conflict-free today).
+- [ ] Decisions (recommendations; the user confirms):
+  1. ~~Push and merge~~ done as above.
+  2. The inotify waiter: the C2 session owns `lib/polkit_session.py`/`lib/keywatch.py`; Phase 3 owns its changes to `lib/turns.py`/`lib/keyuse.py` and starts after C2's work lands.
+  3. The log-filter fix: the C2 session's.
+  4. `lib/keys.py`: Phase 4 owns only the read functions (`token_info`, `parse_*`, their callers); `devices()` and `plug_identity()` (sysfs; used by key recovery) stay shared and unchanged.
+
+Live facts carried from the C2 handoff: the key wedged on 2026-10-09 ("CTAP channel busy"; a replug fixed it): Review Focus 1. omarchy-main often runs at load 6–11: live timings need margin. Hold a key for tests with `flock -o /dev/hidrawN sleep N`. Never `pgrep -f`/`pkill -f` in repo code. systemd D-Bus polkit clients give up at 25 s.
+
+---
+
+## Phase 1: the key helper and the laptop proof
+
+### Phase 1 file structure
+
+```
+boot/
+  mise.toml, rust-toolchain.toml   pin rust 1.99.0
+  Cargo.toml                       workspace, shared deps, workspace lints
+  Cargo.lock
+  crates/keys/
+    Cargo.toml
+    src/lib.rs                     Info, KeyError; module list
+    src/rules.rs                   pure: input validation, assertion plans, exit-code mapping
+    src/sysfs.rs                   FIDO hidraw discovery from a sysfs root (opens no device)
+    src/ffi.rs                     the only unsafe module: safe wrapper over libfido2-sys
+    src/backend.rs                 Backend trait, RealBackend (ffi), FakeBackend (JSON file)
+  bins/auth-prompts-fido2/
+    Cargo.toml
+    src/main.rs                    argument parsing, JSON IO, signals, exit codes
+    tests/cli.rs                   the CLI contract against the fake
+lib/names.py, lib/settings.py      know the helper
+tests/conftest.py, tests/test_names.py, tests/test_settings.py
+tools/fido2-luks-proof             the laptop proof (bash), run by the user
+Makefile, .gitignore
+```
+
+All Rust and the proof tool below were compiled, linted (`cargo clippy -- -D warnings` with the workspace table, and writing-rust's `--run` per crate) and tested (32 tests, fake backend only) in a scratch copy while this plan was written; the code is that copy.
+
+### Phase 1A: scaffold, rules, sysfs (Tasks 1–3)
+
+Pure code only: nothing opens a device or needs root. Ends with the adversarial review, a merge into `master`, and a stop.
+
+#### Task 1: Workspace scaffold and the gate
+
+**Files:**
+- Create: `boot/mise.toml`, `boot/rust-toolchain.toml`, `boot/Cargo.toml`, `boot/crates/keys/Cargo.toml`, `boot/crates/keys/src/lib.rs` (stub), `boot/bins/auth-prompts-fido2/Cargo.toml`, `boot/bins/auth-prompts-fido2/src/main.rs` (stub)
+- Modify: `Makefile`, `.gitignore`
+
+**Interfaces:**
+- Produces: `make gate` = ruff + basedpyright + `cargo fmt --check` + `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings`; `make test` adds `test-rust` (`cargo test --workspace --locked` in test mode); `make build-rust` builds release and installs `bin/auth-prompts-fido2`.
+
+- [ ] **Step 1: Toolchain pins**
+
+`boot/mise.toml`:
+```toml
+[tools]
+rust = "1.99.0"
+```
+
+`boot/rust-toolchain.toml`:
+```toml
+[toolchain]
+channel = "1.99.0"
+components = ["rustfmt", "clippy"]
+```
+
+Run: `mise trust boot/mise.toml && cd boot && cargo --version` → `cargo 1.99.0`.
+
+- [ ] **Step 2: Manifests**
+
+`boot/Cargo.toml`:
+```toml
+[workspace]
+resolver = "3"
+members = ["crates/keys", "bins/auth-prompts-fido2"]
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.99"
+publish = false
+
+[workspace.dependencies]
+keys = { path = "crates/keys" }
+libfido2-sys = "0.5.1"
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+base64 = "0.22"
+zeroize = { version = "1", features = ["zeroize_derive"] }
+
+# writing-rust strict-lints.toml, as a workspace table.
+[workspace.lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+# reason: fires on nearly every small, side-effect-free function; shared-devtools docs/measurements/2026-08-21-clippy-levels.md records it as corpus-wide noise
+must_use_candidate = { level = "allow", priority = 0 }
+undocumented_unsafe_blocks = { level = "warn", priority = 0 }
+
+[profile.release]
+strip = true
+lto = true
+```
+
+`boot/crates/keys/Cargo.toml`:
+```toml
+[package]
+name = "keys"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+libfido2-sys.workspace = true
+libc.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+base64.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+proptest = { version = "1", default-features = false, features = ["std"] }
+
+[lints]
+workspace = true
+```
+
+`boot/bins/auth-prompts-fido2/Cargo.toml`:
+```toml
+[package]
+name = "auth-prompts-fido2"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+keys.workspace = true
+libc.workspace = true
+serde_json.workspace = true
+zeroize.workspace = true
+base64.workspace = true
+
+[dev-dependencies]
+libc.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true
+```
+
+Stub `boot/crates/keys/src/lib.rs`:
+```rust
+//! Everything M4 knows about FIDO2 security keys.
+```
+
+Stub `boot/bins/auth-prompts-fido2/src/main.rs`:
+```rust
+//! auth-prompts-fido2: one key, one operation, JSON in and out.
+
+fn main() {
+    println!("{{\"version\": \"{}\"}}", env!("CARGO_PKG_VERSION"));
+}
+```
+
+- [ ] **Step 3: Build** — `cd boot && cargo build --workspace`. Expected: builds, `Cargo.lock` created, `libfido2-sys` links (bindgen needs `clang` and `pkg-config`, both present; it also links `libcrypto` and `libz`, which libfido2 needs anyway).
+
+- [ ] **Step 4: Makefile and .gitignore**
+
+Append to `.gitignore`:
+```
+boot/target/
+bin/auth-prompts-fido2
+```
+
+In `Makefile`: extend `.PHONY` with `test-rust build-rust`; replace `gate` and `test`, add the two targets:
+```make
+gate: ## Lint + typecheck (strict): Python and Rust
+	uv sync --quiet
+	uvx ruff check
+	uvx basedpyright
+	cd boot && cargo fmt --check
+	cd boot && cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+
+test: export OMARCHY_AUTH_PROMPTS_TEST := 1
+test: test-py test-js test-shell test-rust ## All tests in test mode
+
+test-rust: export OMARCHY_AUTH_PROMPTS_TEST := 1
+test-rust: ## cargo test for the boot/ workspace (fake backend only)
+	cd boot && cargo test --workspace --locked
+
+build-rust: ## Release build; installs auth-prompts-fido2 into bin/
+	cd boot && cargo build --workspace --locked --release
+	install -m 0755 boot/target/release/auth-prompts-fido2 bin/auth-prompts-fido2
+```
+
+- [ ] **Step 5: Gate** — `make gate && make test` → PASS.
+
+- [ ] **Step 6: Commit**
+```bash
+git add boot/mise.toml boot/rust-toolchain.toml boot/Cargo.toml boot/Cargo.lock boot/crates boot/bins Makefile .gitignore
+git commit -m "M4: boot/ Rust workspace (keys, auth-prompts-fido2) and the gate"
+```
+
+---
+
+#### Task 2: `rules.rs`: validated input, the assertion plan, exit codes (pure)
+
+**Files:**
+- Create: `boot/crates/keys/src/rules.rs`
+- Modify: `boot/crates/keys/src/lib.rs` (add `pub mod rules;`)
+
+**Interfaces:**
+- Produces: `RP`; `RefuseReason(pub &'static str)`; `SlotParams { credential: Vec<u8>, salt: [u8; 32], client_pin_required: bool, up_required: bool, uv_required: Option<bool> }`; `parse_slot(&str) -> Result<SlotParams, RefuseReason>`; `parse_probe(&str) -> Result<Vec<u8>, RefuseReason>`; `Opt { Omit, False, True }`; `DeviceOptions { up, uv, client_pin }` with `Default` (true, false, false) and `from_pairs(&[(String, bool)])`; `Plan { up: Opt, uv: Opt, send_pin: bool, hmac: bool }`; `secret_plan(DeviceOptions, &SlotParams) -> Plan`; `probe_plan(DeviceOptions) -> Plan`; `exit_code_for_fido(i32) -> u8`.
+
+- [ ] **Step 1: Write the failing tests** — the test module at the bottom of `rules.rs`: 15 unit tests plus 3 property tests (`proptest`: parsing arbitrary input never panics and never accepts an out-of-range credential; every valid credential round-trips; no plan ever sends `uv` to a key without it):
+```rust
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SALT: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="; // 32 zero bytes
+    fn slot_json(extra: &str) -> String {
+        format!(
+            r#"{{"rp":"io.systemd.cryptsetup","credential":"AQID","salt":"{SALT}","client_pin_required":true,"up_required":true{extra}}}"#
+        )
+    }
+
+    #[test]
+    fn parses_a_systemd_pin_slot() {
+        let p = parse_slot(&slot_json(r#","uv_required":false"#)).expect("valid slot");
+        assert_eq!(p.credential, vec![1, 2, 3]);
+        assert_eq!(p.salt, [0u8; 32]);
+        assert!(p.client_pin_required && p.up_required);
+        assert_eq!(p.uv_required, Some(false));
+    }
+
+    #[test]
+    fn uv_required_null_means_omit() {
+        let p = parse_slot(&slot_json(r#","uv_required":null"#)).expect("valid slot");
+        assert_eq!(p.uv_required, None);
+        let dev = DeviceOptions {
+            up: true,
+            uv: true,
+            client_pin: true,
+        };
+        assert_eq!(secret_plan(dev, &p).uv, Opt::Omit);
+    }
+
+    #[test]
+    fn refuses_missing_fields_and_wrong_rp() {
+        assert!(
+            parse_slot(&slot_json("")).is_err(),
+            "uv_required key must be present"
+        );
+        let wrong_rp =
+            slot_json(r#","uv_required":null"#).replace("io.systemd.cryptsetup", "evil.example");
+        assert!(parse_slot(&wrong_rp).is_err());
+        let no_pin = r#"{"rp":"io.systemd.cryptsetup","credential":"AQID","salt":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=","up_required":true,"uv_required":null}"#;
+        assert!(parse_slot(no_pin).is_err());
+    }
+
+    #[test]
+    fn rejects_noncanonical_base64() {
+        for bad in ["AQ-D", "AQ ID", "AQID\n", "AQI"] {
+            let j = slot_json(r#","uv_required":null"#)
+                .replace("\"AQID\"", &format!("\"{}\"", bad.escape_default()));
+            assert!(parse_slot(&j).is_err(), "{bad:?} must be refused");
+        }
+    }
+
+    #[test]
+    fn refuses_salt_not_32_bytes_and_credential_bounds() {
+        let short = base64::engine::general_purpose::STANDARD.encode([0u8; 31]);
+        assert!(parse_slot(&slot_json(r#","uv_required":null"#).replace(SALT, &short)).is_err());
+        let empty = slot_json(r#","uv_required":null"#).replace("\"AQID\"", "\"\"");
+        assert!(parse_slot(&empty).is_err());
+        let big = base64::engine::general_purpose::STANDARD.encode(vec![7u8; 1024]);
+        assert!(parse_slot(&slot_json(r#","uv_required":null"#).replace("AQID", &big)).is_err());
+    }
+
+    #[test]
+    fn device_option_defaults_follow_the_fido2_table() {
+        assert_eq!(
+            DeviceOptions::from_pairs(&[]),
+            DeviceOptions {
+                up: true,
+                uv: false,
+                client_pin: false
+            }
+        );
+        let yk = DeviceOptions::from_pairs(&[
+            ("rk".into(), true),
+            ("up".into(), true),
+            ("clientPin".into(), true),
+        ]);
+        assert_eq!(
+            yk,
+            DeviceOptions {
+                up: true,
+                uv: false,
+                client_pin: true
+            }
+        );
+    }
+
+    #[test]
+    fn secret_plan_matches_systemd() {
+        let p = parse_slot(&slot_json(r#","uv_required":true"#)).expect("valid");
+        let yk = DeviceOptions {
+            up: true,
+            uv: false,
+            client_pin: true,
+        };
+        assert_eq!(
+            secret_plan(yk, &p),
+            Plan {
+                up: Opt::True,
+                uv: Opt::Omit,
+                send_pin: true,
+                hmac: true
+            }
+        );
+        let bio = DeviceOptions {
+            up: true,
+            uv: true,
+            client_pin: true,
+        };
+        assert_eq!(secret_plan(bio, &p).uv, Opt::True);
+        let no_up = DeviceOptions {
+            up: false,
+            uv: false,
+            client_pin: true,
+        };
+        assert_eq!(secret_plan(no_up, &p).up, Opt::Omit);
+        let mut touchless = p;
+        touchless.up_required = false;
+        assert_eq!(secret_plan(yk, &touchless).up, Opt::False);
+    }
+
+    #[test]
+    fn probe_plan_is_silent() {
+        let yk = DeviceOptions {
+            up: true,
+            uv: false,
+            client_pin: true,
+        };
+        assert_eq!(
+            probe_plan(yk),
+            Plan {
+                up: Opt::False,
+                uv: Opt::Omit,
+                send_pin: false,
+                hmac: false
+            }
+        );
+        assert_eq!(probe_plan(DeviceOptions { up: false, ..yk }).up, Opt::Omit);
+    }
+
+    #[test]
+    fn exit_codes() {
+        use libfido2_sys as f;
+        assert_eq!(exit_code_for_fido(f::FIDO_ERR_PIN_INVALID), 3);
+        assert_eq!(exit_code_for_fido(f::FIDO_ERR_PIN_AUTH_BLOCKED), 4);
+        assert_eq!(exit_code_for_fido(f::FIDO_ERR_UV_BLOCKED), 4);
+        assert_eq!(exit_code_for_fido(f::FIDO_ERR_NO_CREDENTIALS), 5);
+        assert_eq!(exit_code_for_fido(f::FIDO_ERR_ACTION_TIMEOUT), 6);
+        assert_eq!(exit_code_for_fido(f::FIDO_ERR_PIN_BLOCKED), 7);
+        assert_eq!(exit_code_for_fido(f::FIDO_ERR_PIN_REQUIRED), 8);
+        assert_eq!(exit_code_for_fido(f::FIDO_ERR_UP_REQUIRED), 8);
+        assert_eq!(exit_code_for_fido(f::FIDO_ERR_RX), 1);
+    }
+
+    #[test]
+    fn refuses_unknown_fields_and_wrong_types() {
+        let extra = slot_json(r#","uv_required":null,"extra":1"#);
+        assert!(parse_slot(&extra).is_err(), "deny_unknown_fields");
+        let uv_string = slot_json(r#","uv_required":"yes""#);
+        assert!(parse_slot(&uv_string).is_err());
+        let pin_string = slot_json(r#","uv_required":null"#).replace(
+            r#""client_pin_required":true"#,
+            r#""client_pin_required":"true""#,
+        );
+        assert!(parse_slot(&pin_string).is_err());
+        assert!(parse_slot("not json").is_err());
+        assert!(parse_slot("").is_err());
+    }
+
+    #[test]
+    fn parse_probe_cases() {
+        assert_eq!(
+            parse_probe(r#"{"rp":"io.systemd.cryptsetup","credential":"AQID"}"#),
+            Ok(vec![1, 2, 3])
+        );
+        assert!(parse_probe(r#"{"rp":"evil","credential":"AQID"}"#).is_err());
+        assert!(parse_probe(r#"{"rp":"io.systemd.cryptsetup","credential":""}"#).is_err());
+        assert!(parse_probe(r#"{"rp":"io.systemd.cryptsetup"}"#).is_err());
+        assert!(
+            parse_probe(r#"{"rp":"io.systemd.cryptsetup","credential":"AQID","salt":"x"}"#)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn device_options_later_pairs_override_and_false_values_count() {
+        let d = DeviceOptions::from_pairs(&[
+            ("up".into(), false),
+            ("uv".into(), true),
+            ("clientPin".into(), false),
+        ]);
+        assert_eq!(
+            d,
+            DeviceOptions {
+                up: false,
+                uv: true,
+                client_pin: false
+            }
+        );
+    }
+
+    #[test]
+    fn secret_plan_without_pin_slot_sends_no_pin() {
+        let mut p = parse_slot(&slot_json(r#","uv_required":null"#)).expect("valid");
+        p.client_pin_required = false;
+        assert!(!secret_plan(DeviceOptions::default(), &p).send_pin);
+    }
+
+    #[test]
+    fn credential_bounds_are_inclusive() {
+        let max = base64::engine::general_purpose::STANDARD.encode(vec![7u8; 1023]);
+        assert!(parse_slot(&slot_json(r#","uv_required":null"#).replace("AQID", &max)).is_ok());
+    }
+
+    #[test]
+    fn every_listed_error_has_its_code_and_others_are_1() {
+        use libfido2_sys as f;
+        for (e, want) in [
+            (f::FIDO_OK, 1), // never passed in practice; not a success code here
+            (f::FIDO_ERR_TX, 1),
+            (f::FIDO_ERR_INVALID_ARGUMENT, 1),
+            (f::FIDO_ERR_OPERATION_DENIED, 1),
+            (0x7f, 1),
+            (-99, 1),
+        ] {
+            assert_eq!(exit_code_for_fido(e), want, "error {e}");
+        }
+    }
+
+    proptest::proptest! {
+        /// Whatever arrives on stdin, parsing never panics, and anything accepted is in range.
+        #[test]
+        fn parse_slot_never_panics(s in ".{0,400}") {
+            if let Ok(p) = parse_slot(&s) {
+                proptest::prop_assert!(!p.credential.is_empty() && p.credential.len() <= 1023);
+            }
+        }
+
+        #[test]
+        fn accepted_credentials_round_trip(bytes in proptest::collection::vec(proptest::prelude::any::<u8>(), 1..=1023)) {
+            let c = base64::engine::general_purpose::STANDARD.encode(&bytes);
+            let j = slot_json(r#","uv_required":null"#).replace("AQID", &c);
+            proptest::prop_assert_eq!(parse_slot(&j).expect("valid").credential, bytes);
+        }
+
+        #[test]
+        fn plan_never_sends_uv_to_a_key_without_uv(up in proptest::bool::ANY, req in proptest::option::of(proptest::bool::ANY), pin in proptest::bool::ANY) {
+            let mut p = parse_slot(&slot_json(r#","uv_required":null"#)).expect("valid");
+            p.uv_required = req;
+            p.client_pin_required = pin;
+            let plan = secret_plan(DeviceOptions { up, uv: false, client_pin: true }, &p);
+            proptest::prop_assert_eq!(plan.uv, Opt::Omit);
+            proptest::prop_assert_eq!(plan.send_pin, pin);
+            proptest::prop_assert_eq!(plan.up == Opt::Omit, !up);
+        }
+    }
+}
+```
+
+- [ ] **Step 2: Run** — `cd boot && cargo test -p keys rules` → compile errors (items undefined).
+
+- [ ] **Step 3: Implement** — above the tests:
+```rust
+//! Pure rules: what input is acceptable and exactly which assertion to send. No I/O.
+//!
+//! The assertion mirrors systemd v261 `src/shared/libfido2-util.c`
+//! (`fido2_use_hmac_hash_specific_token`, `fido2_is_cred_in_specific_token`).
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
+use serde::Deserialize;
+
+pub const RP: &str = "io.systemd.cryptsetup";
+const CRED_MAX: usize = 1023;
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct RefuseReason(pub &'static str);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SlotParams {
+    pub credential: Vec<u8>,
+    pub salt: [u8; 32],
+    pub client_pin_required: bool,
+    pub up_required: bool,
+    pub uv_required: Option<bool>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SlotIn {
+    rp: String,
+    credential: String,
+    salt: String,
+    client_pin_required: bool,
+    up_required: bool,
+    // Kept as a raw value so "key missing" (None, refused) differs from JSON null
+    // (Some(Null): the token has no `fido2-uv-required` field).
+    #[serde(default, deserialize_with = "present")]
+    uv_required: Option<serde_json::Value>,
+}
+
+/// Any present value, JSON null included, becomes `Some` (serde's default maps null to `None`).
+fn present<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<serde_json::Value>, D::Error> {
+    serde_json::Value::deserialize(d).map(Some)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProbeIn {
+    rp: String,
+    credential: String,
+}
+
+fn b64(s: &str) -> Result<Vec<u8>, RefuseReason> {
+    // STANDARD requires canonical padding and rejects '-', '_', whitespace and newlines.
+    STANDARD
+        .decode(s)
+        .map_err(|_| RefuseReason("not standard base64"))
+}
+
+fn credential(s: &str) -> Result<Vec<u8>, RefuseReason> {
+    let c = b64(s)?;
+    if c.is_empty() || c.len() > CRED_MAX {
+        return Err(RefuseReason("credential id length"));
+    }
+    Ok(c)
+}
+
+fn check_rp(rp: &str) -> Result<(), RefuseReason> {
+    if rp == RP {
+        Ok(())
+    } else {
+        Err(RefuseReason("rp is not io.systemd.cryptsetup"))
+    }
+}
+
+/// # Errors
+/// Any field missing, of the wrong type, unknown, or out of range.
+pub fn parse_slot(json: &str) -> Result<SlotParams, RefuseReason> {
+    let i: SlotIn = serde_json::from_str(json).map_err(|_| RefuseReason("bad slot JSON"))?;
+    check_rp(&i.rp)?;
+    let salt: [u8; 32] = b64(&i.salt)?
+        .try_into()
+        .map_err(|_| RefuseReason("salt is not 32 bytes"))?;
+    let uv_required = match i.uv_required {
+        None => return Err(RefuseReason("uv_required missing")),
+        Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::Bool(b)) => Some(b),
+        Some(_) => return Err(RefuseReason("uv_required is not a boolean or null")),
+    };
+    Ok(SlotParams {
+        credential: credential(&i.credential)?,
+        salt,
+        client_pin_required: i.client_pin_required,
+        up_required: i.up_required,
+        uv_required,
+    })
+}
+
+/// # Errors
+/// Bad JSON, wrong rp, or a credential out of range.
+pub fn parse_probe(json: &str) -> Result<Vec<u8>, RefuseReason> {
+    let i: ProbeIn = serde_json::from_str(json).map_err(|_| RefuseReason("bad probe JSON"))?;
+    check_rp(&i.rp)?;
+    credential(&i.credential)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Opt {
+    Omit,
+    False,
+    True,
+}
+
+impl Opt {
+    fn from_bool(b: bool) -> Self {
+        if b { Self::True } else { Self::False }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct DeviceOptions {
+    pub up: bool,
+    pub uv: bool,
+    pub client_pin: bool,
+}
+
+impl Default for DeviceOptions {
+    /// FIDO2 spec table 5.4 defaults, as systemd's `verify_features`.
+    fn default() -> Self {
+        Self {
+            up: true,
+            uv: false,
+            client_pin: false,
+        }
+    }
+}
+
+impl DeviceOptions {
+    #[must_use]
+    pub fn from_pairs(pairs: &[(String, bool)]) -> Self {
+        let mut d = Self::default();
+        for (name, value) in pairs {
+            match name.as_str() {
+                "up" => d.up = *value,
+                "uv" => d.uv = *value,
+                "clientPin" => d.client_pin = *value,
+                _ => {}
+            }
+        }
+        d
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Plan {
+    pub up: Opt,
+    pub uv: Opt,
+    pub send_pin: bool,
+    pub hmac: bool,
+}
+
+#[must_use]
+pub fn secret_plan(dev: DeviceOptions, p: &SlotParams) -> Plan {
+    Plan {
+        up: if dev.up {
+            Opt::from_bool(p.up_required)
+        } else {
+            Opt::Omit
+        },
+        uv: match (dev.uv, p.uv_required) {
+            (true, Some(req)) => Opt::from_bool(req),
+            _ => Opt::Omit,
+        },
+        send_pin: p.client_pin_required,
+        hmac: true,
+    }
+}
+
+#[must_use]
+pub fn probe_plan(dev: DeviceOptions) -> Plan {
+    Plan {
+        up: if dev.up { Opt::False } else { Opt::Omit },
+        uv: Opt::Omit,
+        send_pin: false,
+        hmac: false,
+    }
+}
+
+#[must_use]
+pub fn exit_code_for_fido(err: i32) -> u8 {
+    use libfido2_sys as f;
+    match err {
+        f::FIDO_ERR_PIN_INVALID => 3,
+        f::FIDO_ERR_PIN_AUTH_BLOCKED | f::FIDO_ERR_UV_BLOCKED => 4,
+        f::FIDO_ERR_NO_CREDENTIALS => 5,
+        f::FIDO_ERR_ACTION_TIMEOUT => 6,
+        f::FIDO_ERR_PIN_BLOCKED => 7,
+        f::FIDO_ERR_PIN_REQUIRED | f::FIDO_ERR_UP_REQUIRED => 8,
+        _ => 1,
+    }
+}
+```
+
+- [ ] **Step 4: Check against systemd, then run** — read `src/shared/libfido2-util.c` at systemd tag `v261` (github.com/systemd/systemd; a copy may be at `/tmp/claude-1000/-home-ntw-machine-configuration-omarchy-main/cd7a34f2-2d6b-4bae-88e4-f1e144d7acaa/scratchpad/systemd-src/`): `verify_features` (defaults, lines ~172–215), `fido2_is_cred_in_specific_token` (~320–400), `fido2_use_hmac_hash_specific_token` (~420–620). Confirm each rule. Then `cargo test -p keys rules` → PASS.
+
+- [ ] **Step 5: Gate and commit** — `make gate`;
+```bash
+git add boot/crates/keys/src/rules.rs boot/crates/keys/src/lib.rs
+git commit -m "M4 keys: input rules, systemd's assertion plan, exit codes"
+```
+
+---
+
+#### Task 3: `sysfs.rs`: which hidraw nodes are FIDO keys (no device opened)
+
+**Files:**
+- Create: `boot/crates/keys/src/sysfs.rs`
+- Modify: `boot/crates/keys/src/lib.rs` (add `pub mod sysfs;`)
+
+**Interfaces:**
+- Produces: `SYSFS_HIDRAW`, `DEV_DIR`, `is_fido_node(&Path, &Path) -> bool`, `fido_nodes(&Path, &Path) -> Vec<PathBuf>` (sorted).
+
+- [ ] **Step 1: Failing test** (bottom of `sysfs.rs`):
+```rust
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    fn node(root: &Path, name: &str, descriptor: Option<&[u8]>) {
+        let dir = root.join("sys").join(name).join("device");
+        fs::create_dir_all(&dir).expect("mkdir");
+        if let Some(d) = descriptor {
+            fs::write(dir.join("report_descriptor"), d).expect("write");
+        }
+        fs::create_dir_all(root.join("dev")).expect("mkdir");
+        fs::write(root.join("dev").join(name), b"").expect("touch");
+    }
+
+    #[test]
+    fn skips_non_fido_and_unreadable() {
+        let t = std::env::temp_dir().join(format!("keys-sysfs-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&t);
+        node(&t, "hidraw0", Some(&[0x05, 0x01, 0x09, 0x06])); // keyboard
+        node(&t, "hidraw3", Some(&[0x06, 0xD0, 0xF1, 0x09, 0x01])); // FIDO
+        node(&t, "hidraw5", None); // unreadable
+        node(&t, "hidraw7", Some(&[0x00, 0x06, 0xD0, 0xF1])); // FIDO, not first item
+        let found = fido_nodes(&t.join("sys"), &t.join("dev"));
+        assert_eq!(found, vec![t.join("dev/hidraw3"), t.join("dev/hidraw7")]);
+        assert!(!is_fido_node(&t.join("sys"), &t.join("dev/hidraw5")));
+        fs::remove_dir_all(&t).expect("cleanup");
+    }
+
+    #[test]
+    fn missing_root_and_non_hidraw_entries() {
+        let t = std::env::temp_dir().join(format!("keys-sysfs2-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&t);
+        assert_eq!(
+            fido_nodes(&t.join("nope"), &t.join("dev")),
+            Vec::<PathBuf>::new()
+        );
+        node(&t, "hidraw1", Some(&[0x06, 0xD0, 0xF1]));
+        node(&t, "uhid", Some(&[0x06, 0xD0, 0xF1])); // not a hidrawN name
+        node(&t, "hidraw2", Some(&[0x06, 0xD0])); // truncated usage page
+        assert_eq!(
+            fido_nodes(&t.join("sys"), &t.join("dev")),
+            vec![t.join("dev/hidraw1")]
+        );
+        assert!(!is_fido_node(&t.join("sys"), Path::new("/")));
+        fs::remove_dir_all(&t).expect("cleanup");
+    }
+}
+```
+
+- [ ] **Step 2: Run** — `cargo test -p keys sysfs` → compile failure.
+
+- [ ] **Step 3: Implement**:
+```rust
+//! FIDO hidraw nodes from sysfs. Reads the kernel-cached HID report descriptor, which is
+//! world-readable; never opens /dev/hidrawN (that is what wedges keys: plans/device-contention.md).
+
+use std::path::{Path, PathBuf};
+
+pub const SYSFS_HIDRAW: &str = "/sys/class/hidraw";
+pub const DEV_DIR: &str = "/dev";
+const FIDO_USAGE_PAGE: [u8; 3] = [0x06, 0xD0, 0xF1];
+
+#[must_use]
+pub fn is_fido_node(sysfs_hidraw: &Path, dev_path: &Path) -> bool {
+    let Some(name) = dev_path.file_name() else {
+        return false;
+    };
+    std::fs::read(sysfs_hidraw.join(name).join("device/report_descriptor")).is_ok_and(|d| {
+        d.windows(FIDO_USAGE_PAGE.len())
+            .any(|w| w == FIDO_USAGE_PAGE)
+    })
+}
+
+#[must_use]
+pub fn fido_nodes(sysfs_hidraw: &Path, dev_dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(sysfs_hidraw) else {
+        return Vec::new();
+    };
+    let mut nodes: Vec<PathBuf> = entries
+        .filter_map(Result::ok)
+        .map(|e| dev_dir.join(e.file_name()))
+        .filter(|p| {
+            p.file_name()
+                .is_some_and(|n| n.to_string_lossy().starts_with("hidraw"))
+        })
+        .filter(|p| is_fido_node(sysfs_hidraw, p))
+        .collect();
+    nodes.sort();
+    nodes
+}
+```
+
+- [ ] **Step 4: Run** → PASS; `make gate`.
+
+- [ ] **Step 5: Commit**
+```bash
+git add boot/crates/keys/src/sysfs.rs boot/crates/keys/src/lib.rs
+git commit -m "M4 keys: FIDO hidraw discovery from sysfs only"
+```
+
+---
+
+
+### Phase 1B: the libfido2 wrapper and the helper binary (Tasks 4–5)
+
+The one `unsafe` module (`ffi.rs`) is here: review it hardest. Tests use the fake backend only. Ends with the adversarial review, a merge, and a stop.
+
+#### Task 4: `Info`/`KeyError`, the libfido2 wrapper, and the fake backend
 
 **Files:**
 - Modify: `boot/crates/keys/src/lib.rs` (full content below)
@@ -1062,7 +1950,7 @@ git commit -m "M4 keys: Info, libfido2 safe wrapper, test-mode fake backend"
 
 ---
 
-### Task 5: The `auth-prompts-fido2` binary
+#### Task 5: The `auth-prompts-fido2` binary
 
 **Files:**
 - Create: `boot/bins/auth-prompts-fido2/src/cli.rs` (the pure parts, with unit tests)
@@ -1819,3 +2707,228 @@ git commit -m "M4: auth-prompts-fido2 (list, info, retries, probe, secret), exac
 
 ---
 
+
+### Phase 1C: Python side and the laptop proof (Tasks 6–7)
+
+Task 7 needs the user at the laptop with each key in turn. **If the proof fails, Phase 2 is not started.**
+
+#### Task 6: The Python side knows the helper
+
+**Files:**
+- Modify: `lib/names.py`, `lib/settings.py:28-37`, `tests/conftest.py:33-45`
+- Test: `tests/test_names.py`, `tests/test_settings.py`
+
+**Interfaces:**
+- Produces: `names.FRIENDLY["auth-prompts-fi"] == "security-key reader"`, `"auth-prompts-fi" in names.LIBFIDO2`; `settings.TOOLS["auth-prompts-fido2"] == (str(<repo>/bin/auth-prompts-fido2), "OMARCHY_AUTH_PROMPTS_FIDO2")`.
+
+- [ ] **Step 0: Check the branch is current, and load the Python rules.** `m4-boot-unlock` must contain `master` (Phase 0 merged the C2 session's `82af7e3` key recovery, `dc67919`, `6188234` `confirm_scan` row in `lib/settings.py`): `git merge-base --is-ancestor master HEAD`, else `git merge master`. Then read the writing-python skill (`/mnt/workspace/workspaces/agent-plugins/marketplace/plugins/writing-python/skills/writing-python/SKILL.md`): this repo's `pyproject.toml` already adopts its strict config (ruff + basedpyright `strict`), so `make gate` is the gate.
+
+- [ ] **Step 1: Failing tests.** In `tests/test_names.py` add a row to the parametrized table:
+```python
+    ("auth-prompts-fi", "security-key reader", "security-key reader (auth-prompts-fi, pid 4120)"),
+```
+and a test:
+```python
+def test_helper_is_a_libfido2_program() -> None:
+    assert names.is_libfido2("auth-prompts-fi")
+```
+In `tests/test_settings.py`:
+```python
+def test_fido2_helper_tool_is_stubbable(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    stub = tmp_path / "helper"
+    stub.write_text("#!/bin/sh\n")
+    stub.chmod(0o755)
+    monkeypatch.setenv("OMARCHY_AUTH_PROMPTS_FIDO2", str(stub))
+    assert settings.tool("auth-prompts-fido2") == str(stub)
+    assert settings.TOOLS["auth-prompts-fido2"][0].endswith("/bin/auth-prompts-fido2")
+```
+(Check the existing `test_settings.py` for how other tools are tested and copy its exact fixtures/imports.)
+
+- [ ] **Step 2: Run → fail.** `OMARCHY_AUTH_PROMPTS_TEST=1 uv run pytest -q tests/test_names.py tests/test_settings.py`
+
+- [ ] **Step 3: Implement.** `lib/names.py`: add `"auth-prompts-fi": "security-key reader",` to `FRIENDLY` and `"auth-prompts-fi"` to `LIBFIDO2`, with a comment: `# auth-prompts-fido2 (M4), truncated to 15 by the kernel; takes the libfido2 device lock`. `lib/settings.py` `TOOLS`: 
+```python
+    "auth-prompts-fido2": (str(Path(__file__).resolve().parent.parent / "bin/auth-prompts-fido2"),
+                           "OMARCHY_AUTH_PROMPTS_FIDO2"),
+```
+`tests/conftest.py`: add `"OMARCHY_AUTH_PROMPTS_FIDO2",` and `"OMARCHY_AUTH_PROMPTS_FIDO2_FAKE",` to `TEST_VARS`.
+
+- [ ] **Step 4: `make gate && make test` → PASS** (the existing test that iterates `settings.TOOLS` must still pass with the new entry). `lib/key_recovery.py` (from the C2 session) needs no change: its `idle()` refuses while **any** process holds or has open a FIDO node (`fido_locks`), whatever its name, so a running `auth-prompts-fido2` blocks a port reset, which is correct; `tests/test_key_recovery.py` already covers "an opener present → not idle".
+- [ ] **Step 4b: Review** — dispatch the writing-python `python-reviewer` agent on the changed Python files with the gate output; fix what it reports, rerun the gate.
+
+- [ ] **Step 5: Commit**
+
+```bash
+git add lib/names.py lib/settings.py tests/conftest.py tests/test_names.py tests/test_settings.py
+git commit -m "M4: names.py and settings.py know auth-prompts-fido2"
+```
+
+---
+
+#### Task 7: The laptop proof (stop-gate for everything after)
+
+**Files:**
+- Create: `tools/fido2-luks-proof` (mode 0755)
+- Modify: `machines/omarchy-legion-laptop.md`
+
+**Proves:** a LUKS2 slot made by `systemd-cryptenroll --fido2-with-client-pin=yes` opens with `auth-prompts-fido2 secret`'s passphrase; `probe` finds the credential on the enrolled key and not on the other, both without a touch.
+
+- [ ] **Step 1: The tool** (`shellcheck`-clean):
+```bash
+#!/usr/bin/env bash
+# fido2-luks-proof: does auth-prompts-fido2's secret open a LUKS2 slot that systemd-cryptenroll made?
+#
+# Run by the user, in their own terminal, with exactly ONE security key plugged in and no pkexec,
+# sudo or SSH login waiting on the key. Works only on a throwaway 64 MiB file in a fresh temporary
+# directory, with a random throwaway passphrase; never touches a disk. The PIN is read without echo
+# and handed to the helper on a pipe; the computed passphrase goes from the helper straight into
+# `cryptsetup --test-passphrase` through a pipe and is never printed or written.
+#
+#   fido2-luks-proof            enroll a scratch slot with the plugged-in key, then open it
+#   fido2-luks-proof --other    (after swapping keys) the other key must NOT be found, no touch
+#
+# Exit 0: PASS. Anything else: FAIL, with the failing step named.
+set -euo pipefail
+
+here=$(cd "$(dirname "$0")" && pwd)
+helper=${AUTH_PROMPTS_FIDO2:-$here/auth-prompts-fido2}
+py=/usr/bin/python3
+state=${XDG_RUNTIME_DIR:?XDG_RUNTIME_DIR not set}/fido2-luks-proof
+
+step() { printf '\n== %s\n' "$*"; }
+fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
+pass() { printf 'PASS: %s\n' "$*"; }
+
+[[ -x $helper ]] || fail "helper not found at $helper"
+[[ ${OMARCHY_AUTH_PROMPTS_TEST:-} == 1 ]] && fail "test mode is set; this tool only runs against a real key"
+
+step "nothing else may be using the key"
+if pgrep -x pkexec >/dev/null || pgrep -x sudo >/dev/null || pgrep -x ssh-sk-helper >/dev/null; then
+  fail "a pkexec, sudo or SSH login is running; finish it first"
+fi
+devices=$("$helper" list) || fail "helper list"
+count=$($py -I -c 'import json,sys; print(len(json.load(sys.stdin)))' <<<"$devices")
+[[ $count == 1 ]] || fail "exactly one security key must be plugged in (found $count)"
+# list keeps keys whose read failed (with an "error"): refuse rather than guess.
+$py -I -c 'import json,sys; sys.exit(any("error" in d for d in json.load(sys.stdin)))' <<<"$devices" \
+  || fail "the key did not answer cleanly: $devices"
+dev=$($py -I -c 'import json,sys; print(json.load(sys.stdin)[0]["path"])' <<<"$devices")
+aaguid=$($py -I -c 'import json,sys; print(json.load(sys.stdin)[0]["aaguid"])' <<<"$devices")
+pass "one key: $dev (aaguid $aaguid)"
+
+step "the key answers normally (a wedged key, e.g. 'CTAP channel busy', needs a replug first)"
+info=$("$helper" info --device "$dev") || fail "the key did not answer; unplug it, plug it back in, rerun"
+retries=$($py -I -c 'import json,sys; print(json.load(sys.stdin)["pin_retries"])' <<<"$info")
+[[ $retries =~ ^[0-9]+$ ]] || fail "no PIN retry count from the key ($retries); replug and rerun"
+(( retries > 3 )) || fail "only $retries PIN tries left on this key; don't spend them here"
+pass "key healthy, $retries PIN tries left"
+
+if [[ ${1:-} == --other ]]; then
+  [[ -f $state/probe.json ]] || fail "run without --other first (no saved probe)"
+  step "probe the saved credential against this key (no touch)"
+  out=$("$helper" probe --device "$dev" <"$state/probe.json") || fail "probe errored"
+  [[ $out == '{"present":false}' ]] || fail "the other key claims the credential: $out"
+  pass "the other key is told apart without a touch"
+  rm -rf "$state"
+  exit 0
+fi
+
+rm -rf "$state"
+mkdir -p "$state" && chmod 700 "$state"
+work=$(mktemp -d "$state/work.XXXXXX")
+trap 'shred -u "$work"/pass "$work"/token.json 2>/dev/null || true; rm -rf "$work"' EXIT
+
+step "scratch LUKS2 file with a random throwaway passphrase"
+truncate -s 64M "$work/img"
+head -c 32 /dev/urandom | base64 | tr -d '\n' >"$work/pass"
+cryptsetup luksFormat --type luks2 --batch-mode --key-file "$work/pass" "$work/img" \
+  || fail "luksFormat on a file (if it needs root here, stop and decide with the user)"
+pass "formatted"
+
+step "systemd-cryptenroll: PIN slot on this key (type the key's PIN, then touch it)"
+systemd-cryptenroll --fido2-device="$dev" --fido2-with-client-pin=yes \
+  --unlock-key-file="$work/pass" "$work/img" || fail "systemd-cryptenroll"
+pass "enrolled"
+
+step "read the token systemd wrote"
+cryptsetup token export --token-id 0 "$work/img" >"$work/token.json" || fail "token export"
+$py -I - "$work/token.json" "$work/slot.json" "$work/probe.json" "$work/keyslot" <<'PY' || fail "token parse"
+import json, sys
+t = json.load(open(sys.argv[1]))
+assert t["type"] == "systemd-fido2", t["type"]
+slot = {
+    "rp": t.get("fido2-rp", "io.systemd.cryptsetup"),
+    "credential": t["fido2-credential"],
+    "salt": t["fido2-salt"],
+    "client_pin_required": t["fido2-clientPin-required"],
+    "up_required": t["fido2-up-required"],
+    "uv_required": t.get("fido2-uv-required"),
+}
+json.dump(slot, open(sys.argv[2], "w"))
+json.dump({"rp": slot["rp"], "credential": slot["credential"]}, open(sys.argv[3], "w"))
+open(sys.argv[4], "w").write(t["keyslots"][0])
+print(f"keyslot {t['keyslots'][0]}, clientPin {slot['client_pin_required']}, up {slot['up_required']}, uv {slot['uv_required']}")
+PY
+pass "token read"
+
+step "probe: the credential is on this key (no touch)"
+out=$("$helper" probe --device "$dev" <"$work/probe.json") || fail "probe errored"
+[[ $out == '{"present":true}' ]] || fail "probe says $out"
+pass "found without a touch"
+
+step "secret: type the PIN again (not shown), then touch the key"
+read -rsp "PIN: " pin
+echo
+set +e
+"$helper" secret --device "$dev" --pin-fd 3 3< <(printf '%s' "$pin") <"$work/slot.json" \
+  | $py -I -c 'import json,sys; sys.stdout.write(json.load(sys.stdin)["passphrase"])' \
+  | cryptsetup open --test-passphrase --key-slot "$(cat "$work/keyslot")" --key-file - "$work/img"
+codes=("${PIPESTATUS[@]}")
+set -e
+unset pin
+[[ ${codes[0]} == 0 ]] || fail "helper secret exited ${codes[0]}"
+[[ ${codes[2]} == 0 ]] || fail "cryptsetup refused the passphrase (exit ${codes[2]})"
+pass "the helper's passphrase opens the slot systemd-cryptenroll made"
+
+cp "$work/probe.json" "$state/probe.json"
+printf '\nALL PASS. Now unplug this key, plug in the other one, and run: %s --other\n' "$0"
+```
+
+- [ ] **Step 2: Check without a key** — `bash -n tools/fido2-luks-proof && shellcheck tools/fido2-luks-proof`; `OMARCHY_AUTH_PROMPTS_TEST=1 tools/fido2-luks-proof` must print `FAIL: test mode is set…` and create nothing.
+
+- [ ] **Step 3: Ship to the laptop** — `make build-rust`; check `ssh -O check laptop` (reopen only with `yk-ssh -fN laptop`, nothing pending); `ssh laptop pacman -Q libfido2 cryptsetup systemd` (expect libfido2 1.17.0, cryptsetup 2.8.7, systemd 261); `ssh laptop mkdir -p m4-proof && scp bin/auth-prompts-fido2 tools/fido2-luks-proof laptop:m4-proof/`.
+
+- [ ] **Step 4: The user runs it at the laptop** (the tool first checks the key answers normally and has more than 3 PIN tries; a key wedged as on 2026-10-09, "CTAP channel busy", needs a physical replug first), in their own terminal, one key plugged in, nothing pending: `~/m4-proof/fido2-luks-proof`; then swaps keys and runs `~/m4-proof/fido2-luks-proof --other`. Record the PASS/FAIL lines (no secrets) in `machines/omarchy-legion-laptop.md` under "M4 proof (date)".
+
+- [ ] **Step 5: Decide** — both PASS → part 2 may be written. Any FAIL → stop; compare the fake's recorded plan with systemd's source before changing anything. If `luksFormat` or `systemd-cryptenroll` refuses to run on a file without root, stop and decide with the user (never `sudo` from the tool).
+
+- [ ] **Step 6: Commit**
+```bash
+git add tools/fido2-luks-proof machines/omarchy-legion-laptop.md
+git commit -m "M4: laptop proof tool and its result"
+```
+
+
+---
+
+## Phase 2: the boot side (outline; tasks written when 1C's proof passes)
+
+From the spec's build order, steps 1, 3, 4, 5:
+1. **Plymouth test first** (decides the design): in a window with the x11 renderer, prove Enter-for-password at the PIN prompt, `watch-keystroke` during the touch wait, and the mechanism that clears an abandoned `ask-for-password` (drop the entry; else restart `plymouthd` + `show-splash`; else console).
+2. `unlock-core` crate: the state machine (every transition and race as an event ordering), PIN accounting, the wire protocol (frames, timeouts: 120 s to begin, 30 s to finish), with unit and property tests.
+3. `luks` crate (`libcryptsetup-rs` 0.16.1; key path one slot, password paths any slot, `ALLOW_DISCARDS`, log callback) and `plymouth` crate (client calls behind a trait), each with a fake.
+4. The coordinator binary (`Type=oneshot`, `RemainAfterExit`, `TimeoutStartSec=infinity`, `TimeoutStopSec=10`, `Restart=on-failure`, `RestartMode=direct`, `KillMode=control-group`), the `--remote` relay, `open-slot`; test-mode integration against fake key/LUKS/Plymouth.
+5. The Plymouth theme (auth-prompts style), its own `plymouthd.conf` in the image.
+6. initcpio: `auth-prompts-unlock` and `sd-unlock-net` install hooks, the guard drop-in (three cases; exit 1 otherwise), units, device drop-ins (`JobTimeoutSec=infinity`, `BindsTo=` the LUKS partition), guard tests, scratch image builds checked with `lsinitcpio`.
+
+## Phase 3: `remote-unlock` (outline)
+
+`lib/remote_unlock.py` + `bin/remote-unlock` (stdlib Python, writing-python): key path over `ssh -T` with the framed protocol; password path `ssh -tt` on `/dev/tty`; `--proxy` for the locked-disk check (locked only on 2222, retries, home/away, basement only via a live ControlMaster or after asking, `ConnectTimeout 0`, stdout reserved for the banner, 60 s question timeout, `BatchMode` via `gate.resolve()`); one key on the client for the whole unlock, the askpass wrapper re-check at PIN hand-over, `IdentityAgent none`; its own auth turn only around its key steps (`turns.py` kind `unlock`, `keyuse.ours()`); fake-dropbear tests.
+
+## Phase 4: key reads on the helper, per-machine build, rollout (outline)
+
+`keys.read_info()` over `auth-prompts-fido2 info`, the callers switched, the `[keys] reader` rollback switch, equivalence tests in `make test`, `tools/compare-key-readers` for real keys (run by the user); `install.py` builds `boot/` per machine (`cargo build --locked --release`, falls back to `reader = "fido2-token"` without a toolchain), an ELF launcher kind in `verify()`; installed on omarchy-main, then the laptop, then the basement, each followed by `pkexec true`, `sudo true`, `yk-ssh`.
+
+## Phase 5: the machine rollout (outline; the machine plan's steps)
+
+Prerequisites first (machine plan): the router reservation for `.155`; `0407`'s SSH handle on the laptop; the basement's SSH mesh step and `remote-unlock` + entries + pinned unlock host key on the laptop and the basement; the Bitwarden uploads. Then the machine plan's steps: 3 (laptop rehearsal, with its own ways back and a fresh header backup after), 4 (prepare omarchy-main), 5 (ways back), 6 (switch, password only), 7 (enroll both keys with PIN, user's terminal), 8 (recovery key), 9 (every row of the test matrix), 10 (new header backup, records). Step 0 (header backup) is done.
