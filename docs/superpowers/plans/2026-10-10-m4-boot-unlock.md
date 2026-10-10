@@ -84,7 +84,7 @@ Done on 2026-10-10:
 Still to do:
 - [ ] The other checkouts follow the rename (each needs an SSH connection with a YubiKey touch): on the laptop (`~/Work/omarchy-auth-prompts`) and, if it has one, the basement:
   `git branch -m main master && git fetch origin --prune && git branch -u origin/master master && git remote set-head origin -a`.
-- [ ] Rebase or merge `m4-boot-unlock` onto `master` before Phase 1 (`git -C …/omarchy-auth-prompts-m4 merge master`; conflict-free today).
+- [x] `m4-boot-unlock` fast-forwarded to `master` (it now contains everything, the C2 session's commits included).
 - [ ] Decisions (recommendations; the user confirms):
   1. ~~Push and merge~~ done as above.
   2. The inotify waiter: the C2 session owns `lib/polkit_session.py`/`lib/keywatch.py`; Phase 3 owns its changes to `lib/turns.py`/`lib/keyuse.py` and starts after C2's work lands.
