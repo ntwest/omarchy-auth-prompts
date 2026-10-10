@@ -42,7 +42,7 @@ Each phase ends with its gates green, its review done (see Quality), a merge int
 - Every libfido2 call ends through one rule (`keys::classify` + `Device::finish`): a cancel request (flag or pending SIGTERM) → `Cancelled`; `FIDO_ERR_TX`/`FIDO_ERR_RX` (libfido2's own receive timeout, an interrupted wait, a key that stopped answering) → `Deadline`; both send `CTAPHID_CANCEL` and exit 6. Retry counts are `None` only for a CTAP error from the key, never for a cancel or transport failure.
 - `list` lists **every** sysfs FIDO node: a key whose read fails appears as `{"path", "error", "code"}` instead of vanishing, so an "exactly one key" check can't be fooled by a second key that didn't answer.
 - The passphrase is written straight to fd 1 from its `Zeroizing<String>` (44 bytes reserved, so encoding never reallocates): no `serde_json::Value` copy and no stdout-buffer copy.
-- SIGTERM is blocked for the whole process except during device waits (`fido_dev_set_sigmask`); the handler only sets a flag; then `fido_dev_cancel`, close, exit 6.
+- SIGTERM: **before** any device call (reading stdin and the PIN pipe) it ends the process at once with the exit-6 JSON; from `device_phase()` on it is blocked except during device waits (`fido_dev_set_sigmask`), its handler only sets a flag, then `fido_dev_cancel`, close, exit 6. Input reads have their own hard deadline (30 s), so a writer that never closes its end can't hang the helper. A cancel during `list` stops the walk and exits 6; it never becomes an entry.
 - PIN and secret buffers are `Zeroizing`; nothing secret on stderr; `aaguid` 32 lowercase hex; `pin_retries`/`uv_retries` int or `null`.
 - Test mode: the fake backend only when `OMARCHY_AUTH_PROMPTS_TEST=1` **and** `OMARCHY_AUTH_PROMPTS_FIDO2_FAKE` names a file; test flag without a fake → touches no device, exit 1.
 - Python: stdlib only, `/usr/bin/python3`; `make gate` and `make test` green before every commit; work only in this worktree (`/mnt/workspace/workspaces/omarchy-auth-prompts-m4`, branch `m4-boot-unlock`).
@@ -66,11 +66,11 @@ Every chunk is built to the user's plugins, not just to green tests:
 | Static | `cargo fmt --check`, clippy **pedantic** + `undocumented_unsafe_blocks`, `-D warnings`; writing-rust `resolve_gate.sh --run` per crate | ruff (strict set in `pyproject.toml`) + basedpyright **strict** (`make gate`) | `bash -n`, `shellcheck` |
 | Unit tests | `#[cfg(test)]` in every module with logic (`rules`, `sysfs`, `lib`, `backend`, `ffi`'s pure parts, the binary's `cli`) | pytest per touched module | the tool's test-mode refusal |
 | Property tests | `proptest` on the input parser and the assertion plan | — | — |
-| Integration | `tests/cli.rs` drives the real binary against the fake (deadlines, SIGTERM, stuck open, two callers, fd edge cases) | existing suite (`make test`) | — |
+| Integration | `tests/cli.rs` drives the real binary against the fake (deadlines, SIGTERM during input, a wait and `list`, stuck open, two processes on one shared lock, fd edge cases) | existing suite (`make test`) | — |
 | Review | `rust-reviewer` (writing-rust) on each Rust task; `unsafe` reviewed hardest | `python-reviewer` (writing-python) on Task 6 | — |
 | End of each chunk | **adversarial-review** skill: one fresh reviewer, read-only, lenses *correctness, races and timing, edge-case inputs, secret handling, `unsafe` soundness*; punchlist verified and fixed before the next chunk | same | same |
 
-Races here are between **processes** (libfido2's per-device `flock`, SIGTERM during a wait, a key held by `ssh-sk-helper` or the polkit helper), not threads: the helper is single-threaded. They are covered by the fake's `locked`/`hang`/`stuck_open` devices, the hard deadline, and the SIGTERM test; the laptop proof checks the real key once. Optional, if the user agrees to install them (`pacman -S cargo-audit cargo-deny`, a password dialog): `cargo audit` and `cargo deny check` on `Cargo.lock` before 1B's commit. Miri isn't used: it needs a nightly toolchain and can't run the FFI.
+Races here are between **processes** (libfido2's per-device `flock`, SIGTERM during a wait, a key held by `ssh-sk-helper` or the polkit helper), not threads: the helper is single-threaded. They are covered by the fake's real per-device `flock` with `hold_ms` (two processes contending), its `hang`/`stuck_open` devices, the input deadline, the hard deadline, and the SIGTERM test; the laptop proof checks the real key once. Optional, if the user agrees to install them (`pacman -S cargo-audit cargo-deny`, a password dialog): `cargo audit` and `cargo deny check` on `Cargo.lock` before 1B's commit. Miri isn't used: it needs a nightly toolchain and can't run the FFI.
 
 ---
 
@@ -121,7 +121,7 @@ tools/fido2-luks-proof             the laptop proof (bash), run by the user
 Makefile, .gitignore
 ```
 
-All Rust and the proof tool below were compiled, linted (`cargo clippy -- -D warnings` with the workspace table, and writing-rust's `--run` per crate) and tested (32 tests, fake backend only) in a scratch copy while this plan was written; the code is that copy.
+All Rust and the proof tool below were compiled, linted (`cargo clippy -- -D warnings` with the workspace table, and writing-rust's `--run` per crate) and tested (62 tests, fake backend only) in a scratch copy while this plan was written; the code is that copy.
 
 ### Phase 1A: scaffold, rules, sysfs (Tasks 1–3)
 
@@ -915,14 +915,14 @@ The fake's file (tests write it and read it back; the timing tests allow generou
       "options": [["rk", true], ["up", true], ["clientPin", true]],
       "pin_retries": 8, "uv_retries": null, "pin": "1234",
       "credentials": {"AQID": "<base64 of the 32-byte secret>"},
-      "hang": false, "locked": false
+      "hang": false, "hold_ms": 0
     }
   },
   "calls": []
 }
 ```
 
-`hang`: waits until SIGTERM (pending) or the deadline; `locked`: models a second caller on the flock (waits the deadline, then `Deadline`); `stuck_open`: models `fido_dev_open` stuck in its flock retries (ignores cancel and timeout; only the binary's hard deadline ends it); wrong PIN decrements and writes back, right PIN resets to 8, `pin_retries <= 0` → `PIN_BLOCKED`; every `probe`/`secret` appends `{op, path, plan, clientdata_hash_zero}` (plan from `rules`, so recorded inputs are what the real backend sends); never records PIN or secret bytes.
+`hang`: waits until SIGTERM (pending) or the deadline; the device's **lock is a real exclusive `flock`** on a file next to the fake, retried until the deadline like libfido2's, and `hold_ms` keeps it held while the operation "runs", so two callers genuinely contend; `stuck_open`: models `fido_dev_open` stuck in its flock retries (ignores cancel and timeout; only the binary's hard deadline ends it); wrong PIN decrements and writes back, right PIN resets to 8, `pin_retries <= 0` → `PIN_BLOCKED`; every `probe`/`secret` appends `{op, path, plan, clientdata_hash_zero}` (plan from `rules`, so recorded inputs are what the real backend sends); never records PIN or secret bytes.
 
 - [ ] **Step 1: Failing tests.** `lib.rs` tests:
 ```rust
@@ -1030,7 +1030,7 @@ mod tests {
         format!(
             r#"{{"devices":{{"/dev/hidraw9":{{"aaguid":"ff4dac45ede84ec2aced2c9ebf1bc0f3","fw":328707,
           "options":[["rk",true],["up",true],["clientPin",true]],"pin_retries":{retries},"uv_retries":null,
-          "pin":"1234","credentials":{{"AQID":"{SECRET}"}},"hang":false,"locked":false}}}},"calls":[]}}"#
+          "pin":"1234","credentials":{{"AQID":"{SECRET}"}},"hang":false}}}},"calls":[]}}"#
         )
     }
 
@@ -1138,12 +1138,32 @@ mod tests {
     }
 
     #[test]
-    fn locked_is_a_deadline() {
-        let b = fake(
-            "locked",
-            &body(8).replace(r#""locked":false"#, r#""locked":true"#),
+    fn a_second_caller_waits_for_the_lock_then_times_out_and_a_later_call_works() {
+        static NO: AtomicBool = AtomicBool::new(false);
+        let slow = fake(
+            "contend",
+            &body(8).replace(r#""hang":false"#, r#""hang":false,"hold_ms":600"#),
         );
-        assert_eq!(b.info("/dev/hidraw9").map(|_| ()), Err(KeyError::Deadline));
+        let file = slow.file.clone();
+        let holder = std::thread::spawn(move || {
+            FakeBackend::open(&file, 5000, &NO)
+                .expect("open")
+                .info("/dev/hidraw9")
+                .map(|_| ())
+        });
+        std::thread::sleep(Duration::from_millis(150));
+        let impatient = FakeBackend::open(&slow.file, 100, &NO).expect("open");
+        assert_eq!(
+            impatient.info("/dev/hidraw9").map(|_| ()),
+            Err(KeyError::Deadline)
+        );
+        assert_eq!(holder.join().expect("join"), Ok(()));
+        let after = FakeBackend::open(&slow.file, 2000, &NO).expect("open");
+        assert_eq!(
+            after.info("/dev/hidraw9").map(|i| i.pin_retries),
+            Ok(Some(8)),
+            "lock released after the holder finished"
+        );
     }
 
     #[test]
@@ -1778,7 +1798,37 @@ impl FakeBackend {
     }
 
     /// The device object, after modelling a hang (wait for cancel or deadline) and the lock.
-    fn device(&self, path: &str) -> Result<(Value, Value), KeyError> {
+    /// Takes the device's lock like libfido2 does (an exclusive `flock`, here on a file next to
+    /// the fake, retried until the deadline), so two callers really contend. The returned file
+    /// holds the lock until the caller drops it.
+    fn lock(&self, path: &str, deadline: Duration) -> Result<std::fs::File, KeyError> {
+        let name = path.rsplit('/').next().unwrap_or(path);
+        let lock_path = self.file.with_extension(format!("{name}.lock"));
+        let f = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(lock_path)
+            .map_err(|_| KeyError::Fido(libfido2_sys::FIDO_ERR_INTERNAL))?;
+        let start = Instant::now();
+        loop {
+            match f.try_lock() {
+                Ok(()) => return Ok(f),
+                Err(std::fs::TryLockError::WouldBlock) if start.elapsed() < deadline => {
+                    if self.cancel.load(Ordering::SeqCst) || crate::ffi::sigterm_pending() {
+                        return Err(KeyError::Cancelled);
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(std::fs::TryLockError::WouldBlock) => return Err(KeyError::Deadline),
+                Err(std::fs::TryLockError::Error(_)) => {
+                    return Err(KeyError::Fido(libfido2_sys::FIDO_ERR_INTERNAL));
+                }
+            }
+        }
+    }
+
+    fn device(&self, path: &str) -> Result<(Value, Value, std::fs::File), KeyError> {
         let all = self.load()?;
         let dev = all["devices"]
             .get(path)
@@ -1792,9 +1842,10 @@ impl FakeBackend {
                 std::thread::sleep(Duration::from_secs(1));
             }
         }
-        if dev["locked"].as_bool() == Some(true) {
-            std::thread::sleep(deadline);
-            return Err(KeyError::Deadline);
+        let held = self.lock(path, deadline)?;
+        if let Some(ms) = dev["hold_ms"].as_u64() {
+            // A slow operation that keeps the lock, so another caller has to wait for it.
+            std::thread::sleep(Duration::from_millis(ms));
         }
         if dev["hang"].as_bool() == Some(true) {
             let start = Instant::now();
@@ -1806,7 +1857,7 @@ impl FakeBackend {
             }
             return Err(KeyError::Deadline);
         }
-        Ok((all, dev))
+        Ok((all, dev, held))
     }
 
     fn options(dev: &Value) -> Vec<(String, bool)> {
@@ -1831,7 +1882,7 @@ impl FakeBackend {
 
 impl Backend for FakeBackend {
     fn info(&self, path: &str) -> Result<Info, KeyError> {
-        let (_, dev) = self.device(path)?;
+        let (_, dev, _held) = self.device(path)?;
         let aaguid = dev["aaguid"].as_str().unwrap_or_default();
         let bytes: Vec<u8> = (0..aaguid.len() / 2)
             .filter_map(|i| u8::from_str_radix(aaguid.get(2 * i..2 * i + 2)?, 16).ok())
@@ -1848,7 +1899,7 @@ impl Backend for FakeBackend {
     }
 
     fn probe(&self, path: &str, credential: &[u8]) -> Result<bool, KeyError> {
-        let (all, dev) = self.device(path)?;
+        let (all, dev, _held) = self.device(path)?;
         let plan = probe_plan(DeviceOptions::from_pairs(&Self::options(&dev)));
         self.record(all, "probe", path, plan)?;
         Ok(dev["credentials"]
@@ -1862,7 +1913,7 @@ impl Backend for FakeBackend {
         p: &SlotParams,
         pin: Option<&[u8]>,
     ) -> Result<Zeroizing<[u8; 32]>, KeyError> {
-        let (all, dev) = self.device(path)?;
+        let (all, dev, _held) = self.device(path)?;
         let plan = secret_plan(DeviceOptions::from_pairs(&Self::options(&dev)), p);
         let mut all = self.record(all, "secret", path, plan)?;
         let retries = dev["pin_retries"].as_i64().unwrap_or(FULL_RETRIES);
@@ -2179,7 +2230,7 @@ pub fn write_passphrase(w: &mut impl Write, p: &str) -> std::io::Result<()> {
 
 - [ ] **Step 4: Run** → the 6 unit tests PASS.
 
-- [ ] **Step 5: Failing integration tests** — `tests/cli.rs` (14 tests; covers Review Focus 1, 3 and 5, a key that fails during `list` (still listed), a stuck open ended by the hard deadline, and a closed `--pin-fd`, refused with exit 2, not an abort):
+- [ ] **Step 5: Failing integration tests** — `tests/cli.rs` (16 tests; covers Review Focus 1, 3 and 5, with **two real processes on one shared fake lock** for contention (the second times out with 6, a later call succeeds), a key that fails during `list` (still listed), SIGTERM during `list` (exit 6, nothing printed), SIGTERM while stdin is held open (exit 6), a stuck open ended by the hard deadline, and a closed `--pin-fd`, refused with exit 2, not an abort):
 ```rust
 //! The CLI contract, against the test-mode fake. No test opens a real device.
 
@@ -2194,7 +2245,7 @@ const BIN: &str = env!("CARGO_BIN_EXE_auth-prompts-fido2");
 const SECRET: &str = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
 const SLOT: &str = r#"{"rp":"io.systemd.cryptsetup","credential":"AQID","salt":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=","client_pin_required":true,"up_required":true,"uv_required":null}"#;
 
-fn fake(tag: &str, pin: &str, hang: bool, locked: bool) -> PathBuf {
+fn fake(tag: &str, pin: &str, hang: bool, hold_ms: u64) -> PathBuf {
     let d = std::env::temp_dir().join(format!("fido2-cli-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).expect("mkdir");
@@ -2204,7 +2255,7 @@ fn fake(tag: &str, pin: &str, hang: bool, locked: bool) -> PathBuf {
             "aaguid": "ff4dac45ede84ec2aced2c9ebf1bc0f3", "fw": 328_707,
             "options": [["rk", true], ["up", true], ["clientPin", true]],
             "pin_retries": 8, "uv_retries": null, "pin": pin,
-            "credentials": {"AQID": SECRET}, "hang": hang, "locked": locked}},
+            "credentials": {"AQID": SECRET}, "hang": hang, "hold_ms": hold_ms}},
         "calls": []
     });
     std::fs::write(&f, body.to_string()).expect("write fake");
@@ -2281,7 +2332,7 @@ fn pin_retries(fake: &Path) -> serde_json::Value {
 
 #[test]
 fn test_secret_ok_prints_44_char_passphrase() {
-    let f = fake("ok", "1234", false, false);
+    let f = fake("ok", "1234", false, 0);
     let o = secret_with_pin(&f, b"1234");
     assert_eq!(o.status.code(), Some(0));
     assert_eq!(json(&o.stdout)["passphrase"], SECRET);
@@ -2290,17 +2341,17 @@ fn test_secret_ok_prints_44_char_passphrase() {
 
 #[test]
 fn test_wrong_pin_exit_3_and_counter_drops() {
-    let f = fake("wrong", "1234", false, false);
+    let f = fake("wrong", "1234", false, 0);
     assert_eq!(secret_with_pin(&f, b"0000").status.code(), Some(3));
     assert_eq!(pin_retries(&f), 7);
 }
 
 #[test]
 fn test_pin_fd_strips_one_newline_only() {
-    let f = fake("nl", "1234", false, false);
+    let f = fake("nl", "1234", false, 0);
     assert_eq!(secret_with_pin(&f, b"1234\n").status.code(), Some(0));
     assert_eq!(secret_with_pin(&f, b"1234\n\n").status.code(), Some(3));
-    let u = fake("utf8", "pä55", false, false);
+    let u = fake("utf8", "pä55", false, 0);
     assert_eq!(
         secret_with_pin(&u, "pä55".as_bytes()).status.code(),
         Some(0)
@@ -2309,7 +2360,7 @@ fn test_pin_fd_strips_one_newline_only() {
 
 #[test]
 fn test_refused_input_exit_2_and_key_untouched() {
-    let f = fake("refuse", "1234", false, false);
+    let f = fake("refuse", "1234", false, 0);
     let mut cmd = command(&f, &["secret", "--device", "/dev/hidraw9", "--pin-fd", "3"]);
     with_pin(&mut cmd, b"1234");
     let o = run(cmd, &SLOT.replace("io.systemd.cryptsetup", "evil.example"));
@@ -2320,7 +2371,7 @@ fn test_refused_input_exit_2_and_key_untouched() {
 
 #[test]
 fn test_deadline_on_hanging_device() {
-    let f = fake("hang", "1234", true, false);
+    let f = fake("hang", "1234", true, 0);
     let start = Instant::now();
     let mut cmd = command(
         &f,
@@ -2336,7 +2387,7 @@ fn test_deadline_on_hanging_device() {
 
 #[test]
 fn test_sigterm_cancels_and_exits_6() {
-    let f = fake("term", "1234", true, false);
+    let f = fake("term", "1234", true, 0);
     let mut cmd = command(
         &f,
         &["info", "--device", "/dev/hidraw9", "--timeout-ms", "20000"],
@@ -2354,20 +2405,37 @@ fn test_sigterm_cancels_and_exits_6() {
 
 #[test]
 fn test_second_caller_times_out_cleanly() {
-    let f = fake("lock", "1234", false, true);
-    let mut cmd = command(
+    // Two real processes on one shared fake lock: the first holds it 1.5 s, the second gives up
+    // after its 300 ms timeout with exit 6, and a third call after the first finishes works.
+    let f = fake("lock", "1234", false, 1500);
+    let mut first = command(
+        &f,
+        &["info", "--device", "/dev/hidraw9", "--timeout-ms", "5000"],
+    );
+    first.stdin(Stdio::null());
+    let holder = first.spawn().expect("spawn holder");
+    std::thread::sleep(Duration::from_millis(300));
+    let mut second = command(
         &f,
         &["info", "--device", "/dev/hidraw9", "--timeout-ms", "300"],
     );
-    cmd.stdin(Stdio::null());
-    assert_eq!(cmd.output().expect("run").status.code(), Some(6));
-    let g = fake("lock2", "1234", false, false);
-    assert_eq!(pin_retries(&g), 8);
+    second.stdin(Stdio::null());
+    let start = Instant::now();
+    assert_eq!(second.output().expect("run").status.code(), Some(6));
+    assert!(start.elapsed() < Duration::from_secs(4));
+    assert_eq!(
+        holder.wait_with_output().expect("wait").status.code(),
+        Some(0)
+    );
+    let mut v = json(&std::fs::read(&f).expect("fake"));
+    v["devices"]["/dev/hidraw9"]["hold_ms"] = serde_json::json!(0);
+    std::fs::write(&f, v.to_string()).expect("write");
+    assert_eq!(pin_retries(&f), 8, "the lock is free again");
 }
 
 #[test]
 fn test_probe_present_and_absent() {
-    let f = fake("probe", "1234", false, false);
+    let f = fake("probe", "1234", false, 0);
     let present = run(
         command(&f, &["probe", "--device", "/dev/hidraw9"]),
         r#"{"rp":"io.systemd.cryptsetup","credential":"AQID"}"#,
@@ -2388,7 +2456,7 @@ fn test_probe_present_and_absent() {
 
 #[test]
 fn test_list_and_info_shapes() {
-    let f = fake("list", "1234", false, false);
+    let f = fake("list", "1234", false, 0);
     let o = run(command(&f, &["list"]), "");
     let v = json(&o.stdout);
     assert_eq!(v.as_array().map(Vec::len), Some(1));
@@ -2420,9 +2488,9 @@ fn test_list_keeps_a_failing_key() {
     let f = d.join("fake.json");
     let healthy = serde_json::json!({"aaguid": "ff4dac45ede84ec2aced2c9ebf1bc0f3", "fw": 1,
         "options": [["up", true], ["clientPin", true]], "pin_retries": 8, "uv_retries": null,
-        "pin": "1234", "credentials": {}, "hang": false, "locked": false});
+        "pin": "1234", "credentials": {}, "hang": false});
     let mut failing = healthy.clone();
-    failing["locked"] = serde_json::json!(true);
+    failing["hang"] = serde_json::json!(true);
     let body = serde_json::json!({"devices": {"/dev/hidraw9": healthy, "/dev/hidraw10": failing}, "calls": []});
     std::fs::write(&f, body.to_string()).expect("write fake");
     let o = run(command(&f, &["list", "--timeout-ms", "300"]), "");
@@ -2442,7 +2510,7 @@ fn test_list_keeps_a_failing_key() {
 
 #[test]
 fn test_hard_deadline_ends_a_stuck_open() {
-    let f = fake("stuck", "1234", false, false);
+    let f = fake("stuck", "1234", false, 0);
     let mut v = json(&std::fs::read(&f).expect("fake"));
     v["devices"]["/dev/hidraw9"]["stuck_open"] = serde_json::json!(true);
     std::fs::write(&f, v.to_string()).expect("write");
@@ -2462,8 +2530,37 @@ fn test_hard_deadline_ends_a_stuck_open() {
 }
 
 #[test]
+fn test_sigterm_while_waiting_for_stdin_exits_6() {
+    let f = fake("stdin", "1234", false, 0);
+    let mut cmd = command(&f, &["probe", "--device", "/dev/hidraw9"]);
+    let mut child = cmd.spawn().expect("spawn");
+    let _held_open = child.stdin.take(); // never written, never closed until the end
+    std::thread::sleep(Duration::from_millis(200));
+    // SAFETY: plain kill(2) on our own child's pid.
+    unsafe { libc::kill(i32::try_from(child.id()).expect("pid"), libc::SIGTERM) };
+    let start = Instant::now();
+    let o = child.wait_with_output().expect("wait");
+    assert_eq!(o.status.code(), Some(6));
+    assert!(start.elapsed() < Duration::from_secs(3));
+}
+
+#[test]
+fn test_sigterm_during_list_exits_6_not_an_entry() {
+    let f = fake("listterm", "1234", true, 0);
+    let mut cmd = command(&f, &["list", "--timeout-ms", "20000"]);
+    cmd.stdin(Stdio::null());
+    let child = cmd.spawn().expect("spawn");
+    std::thread::sleep(Duration::from_millis(200));
+    // SAFETY: plain kill(2) on our own child's pid.
+    unsafe { libc::kill(i32::try_from(child.id()).expect("pid"), libc::SIGTERM) };
+    let o = child.wait_with_output().expect("wait");
+    assert_eq!(o.status.code(), Some(6));
+    assert_eq!(o.stdout, b"", "no list printed");
+}
+
+#[test]
 fn test_closed_pin_fd_is_refused_not_aborted() {
-    let f = fake("closedfd", "1234", false, false);
+    let f = fake("closedfd", "1234", false, 0);
     let o = run(
         command(&f, &["secret", "--device", "/dev/hidraw9", "--pin-fd", "9"]),
         SLOT,
@@ -2473,7 +2570,7 @@ fn test_closed_pin_fd_is_refused_not_aborted() {
 
 #[test]
 fn test_secret_never_on_stderr() {
-    let f = fake("stderr", "1234", false, false);
+    let f = fake("stderr", "1234", false, 0);
     for pin in [&b"0000"[..], b"1234"] {
         let o = secret_with_pin(&f, pin);
         let err = String::from_utf8_lossy(&o.stderr);
@@ -2508,12 +2605,26 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use zeroize::Zeroizing;
 
 static CANCEL: AtomicBool = AtomicBool::new(false);
+/// Set once device work starts. Before that, SIGTERM ends the process at once (nothing is
+/// outstanding on a key); after it, SIGTERM is blocked and only interrupts device waits.
+static DEVICE_PHASE: AtomicBool = AtomicBool::new(false);
 const STDIN_MAX: u64 = 16 * 1024;
+/// How long stdin and the PIN pipe may take to arrive (a writer that never closes its end).
+const INPUT_DEADLINE_MS: i32 = 30_000;
 const DEADLINE_MSG: &[u8] = b"{\"code\":6,\"error\":\"timed out (hard deadline)\"}\n";
+const CANCEL_MSG: &[u8] = b"{\"code\":6,\"error\":\"cancelled\"}\n";
 
 extern "C" fn on_sigterm(_: libc::c_int) {
-    // Only an atomic store: async-signal-safe.
-    CANCEL.store(true, Ordering::SeqCst);
+    if DEVICE_PHASE.load(Ordering::SeqCst) {
+        // Only an atomic store: async-signal-safe. ffi::Device::finish sees it and cancels.
+        CANCEL.store(true, Ordering::SeqCst);
+    } else {
+        // SAFETY: write(2) and _exit(2) are async-signal-safe; the message is a static string.
+        unsafe {
+            libc::write(2, CANCEL_MSG.as_ptr().cast(), CANCEL_MSG.len());
+            libc::_exit(6);
+        }
+    }
 }
 
 extern "C" fn on_sigalrm(_: libc::c_int) {
@@ -2524,16 +2635,11 @@ extern "C" fn on_sigalrm(_: libc::c_int) {
     }
 }
 
-/// Blocks SIGTERM for the whole process (device waits unblock it, see `keys::ffi`), installs a
-/// handler that only sets `CANCEL`, and a SIGALRM handler for the hard deadline.
+/// Installs the SIGTERM and SIGALRM handlers. SIGTERM stays deliverable until `device_phase`.
 fn setup_signals() {
-    // SAFETY: sigset_t and sigaction are plain data, fully initialised by sigemptyset and the
-    // field writes below before use; both handlers are async-signal-safe.
+    // SAFETY: sigaction is plain data, fully initialised by sigemptyset and the field writes
+    // below before use; both handlers are async-signal-safe.
     unsafe {
-        let mut set: libc::sigset_t = std::mem::zeroed();
-        libc::sigemptyset(&raw mut set);
-        libc::sigaddset(&raw mut set, libc::SIGTERM);
-        libc::pthread_sigmask(libc::SIG_BLOCK, &raw const set, std::ptr::null_mut());
         let mut sa: libc::sigaction = std::mem::zeroed();
         sa.sa_sigaction = on_sigterm as *const () as usize;
         libc::sigemptyset(&raw mut sa.sa_mask);
@@ -2545,6 +2651,19 @@ fn setup_signals() {
     }
 }
 
+/// From here on SIGTERM is blocked except during device waits (`keys::ffi` unblocks it there),
+/// and only sets `CANCEL`. Called right before the first device call.
+fn device_phase() {
+    DEVICE_PHASE.store(true, Ordering::SeqCst);
+    // SAFETY: sigset_t is plain data, fully initialised by sigemptyset before use.
+    unsafe {
+        let mut set: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&raw mut set);
+        libc::sigaddset(&raw mut set, libc::SIGTERM);
+        libc::pthread_sigmask(libc::SIG_BLOCK, &raw const set, std::ptr::null_mut());
+    }
+}
+
 /// (Re)arms the hard deadline for one device operation of `timeout_ms`.
 fn arm_deadline(timeout_ms: i32) {
     // SAFETY: alarm(2) only (re)sets this process's SIGALRM timer.
@@ -2552,6 +2671,7 @@ fn arm_deadline(timeout_ms: i32) {
 }
 
 fn read_stdin() -> Result<String, KeyError> {
+    arm_deadline(INPUT_DEADLINE_MS);
     let mut s = String::new();
     std::io::stdin()
         .take(STDIN_MAX + 1)
@@ -2575,6 +2695,7 @@ fn read_pin(fd: i32) -> Result<Zeroizing<Vec<u8>>, KeyError> {
     // SAFETY: `fd` is open (checked above) and was handed to us for this use (`--pin-fd`); we take
     // ownership and it is closed once, when `f` drops. fds 0-2 are refused above.
     let f = unsafe { std::fs::File::from_raw_fd(fd) };
+    arm_deadline(INPUT_DEADLINE_MS);
     // Capacity reserved up front so reading never reallocates and leaves an unwiped copy.
     let mut pin = Zeroizing::new(Vec::with_capacity(cli::PIN_MAX + 1));
     f.take(cli::PIN_MAX as u64 + 1)
@@ -2611,17 +2732,22 @@ fn run(a: &Args) -> Result<Output, KeyError> {
                     .map(|p| p.to_string_lossy().into_owned())
                     .collect()
             };
-            // One device at a time, and every node is listed (see `cli::list_entry`).
-            let entries: Vec<Value> = paths
-                .iter()
-                .map(|p| {
-                    arm_deadline(short);
-                    list_entry(p, b.info(p))
-                })
-                .collect();
+            // One device at a time, and every node is listed (see `cli::list_entry`). A cancel
+            // stops the walk and is the command's result (exit 6), never an entry.
+            device_phase();
+            let mut entries = Vec::with_capacity(paths.len());
+            for p in &paths {
+                arm_deadline(short);
+                let r = b.info(p);
+                if matches!(r, Err(KeyError::Cancelled)) || CANCEL.load(Ordering::SeqCst) {
+                    return Err(KeyError::Cancelled);
+                }
+                entries.push(list_entry(p, r));
+            }
             Ok(Output::Json(Value::Array(entries)))
         }
         "info" => {
+            device_phase();
             arm_deadline(short);
             let i = backend_from_env(short, &CANCEL)?.info(device(a)?)?;
             serde_json::to_value(i)
@@ -2629,12 +2755,14 @@ fn run(a: &Args) -> Result<Output, KeyError> {
                 .map_err(|_| KeyError::Refused("serialise"))
         }
         "retries" => {
+            device_phase();
             arm_deadline(short);
             let i = backend_from_env(short, &CANCEL)?.info(device(a)?)?;
             Ok(Output::Json(json!({"pin_retries": i.pin_retries})))
         }
         "probe" => {
             let cred = parse_probe(&read_stdin()?).map_err(|r| KeyError::Refused(r.0))?;
+            device_phase();
             arm_deadline(short);
             let present = backend_from_env(short, &CANCEL)?.probe(device(a)?, &cred)?;
             Ok(Output::Json(json!({"present": present})))
@@ -2649,6 +2777,7 @@ fn run(a: &Args) -> Result<Output, KeyError> {
                 None => None,
             };
             let long = a.timeout_ms.unwrap_or(30_000);
+            device_phase();
             arm_deadline(long);
             let b = backend_from_env(long, &CANCEL)?;
             let secret = b.secret(device(a)?, &slot, pin.as_deref().map(Vec::as_slice))?;
@@ -2697,7 +2826,7 @@ fn main() -> ExitCode {
 }
 ```
 
-- [ ] **Step 8: Run and review** — `OMARCHY_AUTH_PROMPTS_TEST=1 cargo test --workspace` → PASS (60 tests: 40 in `keys`, 6 `cli` unit, 14 integration); also `cargo test -p auth-prompts-fido2 -- --test-threads=1` → PASS (the fd-3 edge case in `with_pin` shows up deterministically there); `make gate`; `resolve_gate.sh --run boot/bins/auth-prompts-fido2` → 0; `rust-reviewer` on `main.rs`.
+- [ ] **Step 8: Run and review** — `OMARCHY_AUTH_PROMPTS_TEST=1 cargo test --workspace` → PASS (62 tests: 40 in `keys`, 6 `cli` unit, 16 integration); also `cargo test -p auth-prompts-fido2 -- --test-threads=1` → PASS (the fd-3 edge case in `with_pin` shows up deterministically there); `make gate`; `resolve_gate.sh --run boot/bins/auth-prompts-fido2` → 0; `rust-reviewer` on `main.rs`.
 
 - [ ] **Step 9: Commit**
 ```bash
