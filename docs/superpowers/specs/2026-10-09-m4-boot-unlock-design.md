@@ -20,7 +20,7 @@ locked tower offers that unlock. The screens look like `ntw.polkit` / `ntw.ssh-a
 |---|---|
 | Language, boot side | **Rust** (user's choice, 2026-10-09). The boot image has no Python; these parts talk to libfido2 and libcryptsetup directly |
 | Language, client side | `remote-unlock` stays **stdlib Python** (repo rule, `/usr/bin/python3`), reusing `gate.py` (`ssh -G`), the turn waiter and `ntw.ssh-askpass`. It never does key work itself: every key operation goes through the Rust `auth-prompts-fido2` |
-| Existing Python | Stays Python. No port |
+| Existing Python | Stays Python (Python is on every host anyway; only the boot image lacks it). Its key reads move onto `auth-prompts-fido2` **in this project** (user, 2026-10-09), so one tool reads keys everywhere |
 | FIDO2 library | **`fido2-rs` 0.6.0** over the system **libfido2 1.17.0**: the same library systemd's own FIDO2 code uses, so hmac-secret, PIN/uv handling and errors match systemd exactly; takes libfido2's exclusive device `flock` (see `plans/device-contention.md`); `fido_dev_set_timeout` and `fido_dev_cancel` give bounded, cancellable operations. A pure-Rust CTAP crate was rejected: a second implementation of the very thing that must match systemd bit for bit |
 | LUKS library | **`libcryptsetup-rs` 0.16.1** over the system cryptsetup 2.8.7: read token JSON, open by keyslot with a passphrase held in memory, `CRYPT_ACTIVATE_ALLOW_DISCARDS`. Fallback if the crate gets in the way: the `cryptsetup` binary with the passphrase on a pipe, no newline |
 | Plymouth | Driven through the `plymouth` client (`ask-for-password`, `display-message`, `watch-keystroke`, `--ping`, `quit`), one question outstanding at a time, owned by the coordinator. No libplymouth binding |
@@ -60,7 +60,8 @@ One device per call; never enumerates-and-tries. JSON in, JSON out; secrets only
 
 | Subcommand | Input | Output | Touch? |
 |---|---|---|---|
-| `list` | — | `[{path, aaguid, fw, pin_retries, pin_set}]` (hidraw path from sysfs; AAGUID from getInfo; the two keys are told apart by AAGUID, as `yk-has-cred`) | no |
+| `list` | — | `[{path, aaguid, fw, pin_retries, uv_retries, client_pin, bio}]` (hidraw path from sysfs; AAGUID, options and retries from getInfo/getPinRetries/getUvRetries; `client_pin` true/false/null as `keys.parse_client_pin`; `bio` = `bioEnroll` true; the two keys are told apart by AAGUID, as `yk-has-cred`). One locking open per device, exactly the reads `fido2-token -I` does | no |
+| `info --device P` | — | the same object for one device (what `keys.token_info` needs) | no |
 | `retries --device P` | — | `{pin_retries}` | no |
 | `probe --device P` | stdin: `{rp, credential}` | `{present: bool}` (`up=false` assertion; `FIDO_ERR_NO_CREDENTIALS` → false) | no |
 | `secret --device P --pin-fd N` | stdin: `{rp, credential, salt, client_pin_required, up_required, uv_required}`; PIN read once from fd N | stdout: `{passphrase}` = base64 of the 32-byte hmac-secret, systemd's scheme | yes |
@@ -158,11 +159,21 @@ Only what M4 needs; the existing key reads stay as they are.
   `control_master_alive()`.
 - `lib/turns.py`: `remote-unlock` is a turn holder like an SSH login (its own kind, so `auth-turn
   list` names it).
-- **Not changed:** `keys.py`, `yk_has_cred.py`, `watchdog.py` and `polkit_session.py` keep reading
-  keys with one locking `fido2-token -I` (Yubico's tool, proven in daily use). Moving them onto
-  `auth-prompts-fido2 list`/`retries` (JSON instead of parsed text, built-in timeouts) is possible
-  later through the existing `settings.tool()` seam, once the helper has run for a while; it would
-  put a locally built binary in the `pkexec`/`sudo` path, so it's its own decision, not part of M4.
+- **Key reads move to the helper** (in this project): `keys.token_info()` and its parsers
+  (`parse_pin_retries`, `parse_uv_retries`, `parse_bio`, `parse_client_pin`, `parse_aaguid`) become
+  one `keys.read_info(device) -> Info | None` over `auth-prompts-fido2 info --device P` (JSON, its
+  own timeout, the same single locking read). Callers (`single_device_reading`, `yk_has_cred.py`,
+  `watchdog.py`, `polkit_session.py`, `gate.py`) use `Info` fields instead of parsed text; the
+  `Reading` record and `pin-retries.json` are unchanged. `settings.py` gets the tool
+  `auth-prompts-fido2` (`OMARCHY_AUTH_PROMPTS_FIDO2`, test-mode fake as for `fido2-token`).
+- **Rollback switch:** `shell.toml` `[keys] reader = "helper" | "fido2-token"` (default `helper`).
+  The `fido2-token` parsers stay, tested, behind it, so one setting puts the `pkexec`/`sudo`/SSH
+  path back on Yubico's tool without a reinstall. Removed only after the helper has run on all
+  three machines for a while (a later commit, its own decision).
+- **Equivalence test before the switch:** for each canned `fido2-token -I` output in the tests and
+  each real key (read-only, one key plugged in, nothing pending), the helper's `info` and the
+  parsed `fido2-token` text give the same `Info`. `install.py install` refuses `reader = "helper"`
+  when the helper binary is missing or fails `--version`; `--check` reports it.
 
 ## Testing
 
@@ -193,6 +204,8 @@ Only what M4 needs; the existing key reads stay as they are.
 5. initcpio hooks, units, guard; scratch image builds (plan step 4).
 6. `remote-unlock` and its proxy; fake-dropbear tests.
 7. `install.py --boot` / `--check`; `machines/*.md`.
+8. The key-read move (`keys.read_info`, rollback switch, equivalence test), installed on omarchy-main,
+   then the laptop and the basement, each with `pkexec true`, `sudo true` and `yk-ssh` checked after.
 
 Each step: `make gate` and `make test` green, `rust-reviewer` (writing-rust) on the Rust, commit.
 
