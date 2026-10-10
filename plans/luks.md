@@ -1,10 +1,20 @@
 # M4: unlock the disk (LUKS) with the same keys
 
-Status: **planned 2026-10-09 as one design** for omarchy-main: machine-configuration-omarchy-main
-`docs/plans/2026-10-09-systemd-boot-unlock.md`. Our own unlock step (`auth-prompts-unlock`, built
-here with its Plymouth theme in the auth-prompts style) replaces systemd's automatic FIDO2 attempt:
-PIN slots on both keys, P for the password at any time, remote password unlock never blocked by a
-plugged-in key, recovery key. Blocker 2 below is resolved (`sd-btrfs-overlayfs`).
+Status: **being built (2026-10-10).** The design and the build are elsewhere; **this file's
+"How FIDO2 unlock works", "Blockers" and "Plan sketch" sections below are history (2026-09), kept
+for the reasoning, and are superseded where they differ:**
+
+- Build plan: [`docs/superpowers/plans/2026-10-10-m4-boot-unlock.md`](../docs/superpowers/plans/2026-10-10-m4-boot-unlock.md)
+  (phases 0–5); spec: [`docs/superpowers/specs/2026-10-09-m4-boot-unlock-design.md`](../docs/superpowers/specs/2026-10-09-m4-boot-unlock-design.md).
+- Behaviour and rollout: machine-configuration-omarchy-main `docs/plans/2026-10-09-systemd-boot-unlock.md`.
+- Our own unlock service replaces systemd's FIDO2 attempt: PIN slots on both keys, Enter at the
+  PIN prompt (or P during the touch wait) for the password, remote unlock with the key at the
+  other machine, recovery key.
+- **Never put `rd.luks.*` on the kernel line** (it brings back `systemd-cryptsetup@root`, which
+  races our service); the "sd-encrypt with `rd.luks.*`" route below is not used.
+- **Never wipe slot 0 or the password slot**: setup 2a below (passphrase wiped) is not planned;
+  the password stays as the fallback. Wiping one numbered FIDO2 slot is only for a suspected
+  secret exposure (spec), never `--wipe-slot=fido2`.
 
 ## Why it matters here
 

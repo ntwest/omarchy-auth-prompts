@@ -42,7 +42,7 @@ snapshot or a live USB.
 | M1 | Polkit dialog understands security keys | [dialog.md](dialog.md), [dialog-live-test.md](dialog-live-test.md) | live test complete; in daily use as a user-writable plugin clone; root-owned patch next |
 | M2 | Key manager: add, name, remove, order, test keys; pick a setup; failed key checks without a password fallback | [key-manager.md](key-manager.md), [key-only-failures.md](key-only-failures.md) | stub |
 | M3 | Ship it: plugin for others, Omarchy PRs, pam-u2f `--device` | [key-manager.md](key-manager.md), [pam-u2f.md](pam-u2f.md) | stub |
-| M4 | Disk unlock (LUKS) with the same keys | [luks.md](luks.md) | stub; blocked on Omarchy's initramfs |
+| M4 | Disk unlock (LUKS) with the same keys | [luks.md](luks.md) → [build plan](../docs/superpowers/plans/2026-10-10-m4-boot-unlock.md) | being built (2026-10-10): phase 1 (key helper) next |
 | Security | Touch at the lock screen approves hidden requests; SSH requests and the tower's keys | [security-locked-and-remote.md](security-locked-and-remote.md), [remote-ssh-auth.md](remote-ssh-auth.md) | mitigated in the dialog; upstream and Omarchy report drafted, not sent; SSH options researched, on hold |
 | Contention | Two programs on the key at once wedges its FIDO applet for ~30 s | [device-contention.md](device-contention.md), [upstream-lock-asymmetry.md](upstream-lock-asymmetry.md) | **P0–P4 done 2026-09-20**: the dialog was the cause and is fixed; openers classified by lock; the dialog says which kind; a root watcher logs overlaps; a bounded `pam_exec` waiter runs before `pam_u2f`. Upstream report drafted, not sent |
 

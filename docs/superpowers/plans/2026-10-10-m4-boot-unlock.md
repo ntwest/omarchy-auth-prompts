@@ -35,10 +35,10 @@ Each phase ends with its gates green, its review done (see Quality), a merge int
 - **Never** call `fido_dev_info_manifest` or any libfido2 enumeration: devices come from sysfs only (`/sys/class/hidraw/*/device/report_descriptor` containing `06 D0 F1`).
 - `fido_init(FIDO_DISABLE_U2F_FALLBACK)` once per process before any device call.
 - `rp` must equal `io.systemd.cryptsetup`; salt exactly 32 bytes; credential id 1–1023 bytes; base64 = standard alphabet with padding only; in `secret` input `client_pin_required` and `up_required` must be present booleans and `uv_required` must be present, boolean or `null` (null = the token has no `fido2-uv-required`); anything else → exit 2 with nothing sent to the key.
-- Assertion exactly as systemd v261 `libfido2-util.c`: client data hash 32 zero bytes; device option defaults `up = true`, `uv = false`, `clientPin = false`, overridden by getInfo; `set_up(up_required ? TRUE : FALSE)` only if the device's `up` is true; `set_uv(uv_required ? TRUE : FALSE)` only if the device's `uv` is true and `uv_required` is not null; PIN passed iff `client_pin_required`; `FIDO_EXT_HMAC_SECRET` + `set_hmac_salt` before `allow_cred`; secret = `hmac_secret_ptr(a, 0)`, exactly 32 bytes. Deliberate difference: systemd retries on `PIN_REQUIRED`/`UP_REQUIRED` for old "if needed" tokens; we exit 8.
+- Assertion exactly as systemd v261 `libfido2-util.c`: client data hash 32 zero bytes (`rules::CLIENTDATA_HASH`, carried in every `Plan`, sent by `ffi` from the plan and recorded by the fake from the plan, so a test sees what would really be sent); device option defaults `up = true`, `uv = false`, `clientPin = false`, overridden by getInfo; `set_up(up_required ? TRUE : FALSE)` only if the device's `up` is true; `set_uv(uv_required ? TRUE : FALSE)` only if the device's `uv` is true and `uv_required` is not null; PIN passed iff `client_pin_required`; `FIDO_EXT_HMAC_SECRET` + `set_hmac_salt` before `allow_cred`; secret = `hmac_secret_ptr(a, 0)`, exactly 32 bytes. Deliberate difference: systemd retries on `PIN_REQUIRED`/`UP_REQUIRED` for old "if needed" tokens; we exit 8.
 - `probe` = same assertion without extension and PIN, `up` FALSE if the device's `up` is true else unset, `uv` unset: `FIDO_OK` → present, `FIDO_ERR_NO_CREDENTIALS` → absent, else error.
 - Exit codes: 0 ok; 1 other; 2 usage/refused input; 3 `PIN_INVALID`; 4 `PIN_AUTH_BLOCKED`/`UV_BLOCKED`; 5 `NO_CREDENTIALS`; 6 `ACTION_TIMEOUT`/deadline/SIGTERM; 7 `PIN_BLOCKED`; 8 `PIN_REQUIRED`/`UP_REQUIRED`. Errors: one JSON line on stderr `{"error": "<text>", "code": N}`.
-- Timeouts: `fido_dev_set_timeout` is set **before** `fido_dev_open` (the open's own CTAPHID_INIT exchange uses it): 5000 ms for `list`/`info`/`retries`/`probe`, 30000 ms for `secret`; `--timeout-ms` overrides. A **hard deadline** (`alarm`, timeout + 2 s, re-armed per device) covers what that doesn't (the flock retries inside `fido_dev_open`): its `SIGALRM` handler writes the exit-6 JSON with `write(2)` and `_exit(6)`.
+- Timeouts: `fido_dev_set_timeout` is set **before** `fido_dev_open` (no precondition; the open's own CTAPHID_INIT exchange uses it); `fido_dev_set_sigmask` only **after** a successful open (libfido2 1.17 returns `FIDO_ERR_INVALID_ARGUMENT` while the handle has no `io_handle`, `dev.c`; the fake can't catch this, the laptop proof does): 5000 ms for `list`/`info`/`retries`/`probe`, 30000 ms for `secret`; `--timeout-ms` overrides. A **hard deadline** (`alarm`, timeout + 2 s, re-armed per device) covers what that doesn't. Before device work its `SIGALRM` handler exits at once (`write(2)` + `_exit(6)`). During device work it first sets the cancel flag (an interrupted touch wait returns, `CTAPHID_CANCEL` is sent, exit 6 through the normal path) and re-arms a 1 s backstop; only if that fires too (stuck in `fido_dev_open`'s flock retries, where nothing reads the flag) does it `_exit(6)`.
 - Every libfido2 call ends through one rule (`keys::classify` + `Device::finish`): a cancel request (flag or pending SIGTERM) → `Cancelled`; `FIDO_ERR_TX`/`FIDO_ERR_RX` (libfido2's own receive timeout, an interrupted wait, a key that stopped answering) → `Deadline`; both send `CTAPHID_CANCEL` and exit 6. Retry counts are `None` only for a CTAP error from the key, never for a cancel or transport failure.
 - `list` lists **every** sysfs FIDO node: a key whose read fails appears as `{"path", "error", "code"}` instead of vanishing, so an "exactly one key" check can't be fooled by a second key that didn't answer.
 - The passphrase is written straight to fd 1 from its `Zeroizing<String>` (44 bytes reserved, so encoding never reallocates): no `serde_json::Value` copy and no stdout-buffer copy.
@@ -85,6 +85,7 @@ Still to do:
 - [ ] The other checkouts follow the rename (each needs an SSH connection with a YubiKey touch): on the laptop (`~/Work/omarchy-auth-prompts`) and, if it has one, the basement:
   `git branch -m main master && git fetch origin --prune && git branch -u origin/master master && git remote set-head origin -a`.
 - [x] `m4-boot-unlock` fast-forwarded to `master` (it now contains everything, the C2 session's commits included).
+- [x] `plans/luks.md` and `plans/README.md` point at this plan, the spec and the machine plan; luks.md's 2026-09 sections are marked history, and it now forbids `rd.luks.*` on the kernel line and any wipe of slot 0 or the password slot (its old "setup 2a" is not planned).
 - [ ] Decisions (recommendations; the user confirms):
   1. ~~Push and merge~~ done as above.
   2. The inotify waiter: the C2 session owns `lib/polkit_session.py`/`lib/keywatch.py`; Phase 3 owns its changes to `lib/turns.py`/`lib/keyuse.py` and starts after C2's work lands.
@@ -121,7 +122,7 @@ tools/fido2-luks-proof             the laptop proof (bash), run by the user
 Makefile, .gitignore
 ```
 
-All Rust and the proof tool below were compiled, linted (`cargo clippy -- -D warnings` with the workspace table, and writing-rust's `--run` per crate) and tested (66 tests, fake backend only) in a scratch copy while this plan was written; the code is that copy.
+All Rust and the proof tool below were compiled, linted (`cargo clippy -- -D warnings` with the workspace table, and writing-rust's `--run` per crate) and tested (67 tests, fake backend only) in a scratch copy while this plan was written; the code is that copy.
 
 ### Phase 1A: scaffold, rules, sysfs (Tasks 1–3)
 
@@ -401,6 +402,7 @@ mod tests {
         assert_eq!(
             secret_plan(yk, &p),
             Plan {
+                clientdata_hash: [0; 32],
                 up: Opt::True,
                 uv: Opt::Omit,
                 send_pin: true,
@@ -434,6 +436,7 @@ mod tests {
         assert_eq!(
             probe_plan(yk),
             Plan {
+                clientdata_hash: [0; 32],
                 up: Opt::False,
                 uv: Opt::Omit,
                 send_pin: false,
@@ -576,6 +579,8 @@ use base64::engine::general_purpose::STANDARD;
 use serde::Deserialize;
 
 pub const RP: &str = "io.systemd.cryptsetup";
+/// The client data hash systemd's FIDO2 code sends: 32 zero bytes.
+pub const CLIENTDATA_HASH: [u8; 32] = [0; 32];
 const CRED_MAX: usize = 1023;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -719,6 +724,9 @@ impl DeviceOptions {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Plan {
+    /// systemd sends 32 zero bytes (`libfido2-util.c`); the hmac-secret doesn't depend on it, so
+    /// only this field (recorded by the fake, asserted in tests) can catch a change.
+    pub clientdata_hash: [u8; 32],
     pub up: Opt,
     pub uv: Opt,
     pub send_pin: bool,
@@ -728,6 +736,7 @@ pub struct Plan {
 #[must_use]
 pub fn secret_plan(dev: DeviceOptions, p: &SlotParams) -> Plan {
     Plan {
+        clientdata_hash: CLIENTDATA_HASH,
         up: if dev.up {
             Opt::from_bool(p.up_required)
         } else {
@@ -745,6 +754,7 @@ pub fn secret_plan(dev: DeviceOptions, p: &SlotParams) -> Plan {
 #[must_use]
 pub fn probe_plan(dev: DeviceOptions) -> Plan {
     Plan {
+        clientdata_hash: CLIENTDATA_HASH,
         up: if dev.up { Opt::False } else { Opt::Omit },
         uv: Opt::Omit,
         send_pin: false,
@@ -922,7 +932,7 @@ The fake's file (tests write it and read it back; the timing tests allow generou
 }
 ```
 
-`hang`: waits until SIGTERM (pending) or the deadline; the device's **lock is a real exclusive `flock`** on a file next to the fake, retried until the deadline like libfido2's, and `hold_ms` keeps it held while the operation "runs", so two callers genuinely contend; device state is read only **after** the lock is taken, and every write (PIN counter, recorded calls) is a load-change-store under one file-wide lock, so no caller acts on or writes back stale state; every write replaces the file atomically (sibling file, then rename), so a reader that takes no lock still never sees a half-written file; `stuck_open`: models `fido_dev_open` stuck in its flock retries (ignores cancel and timeout; only the binary's hard deadline ends it); wrong PIN decrements and writes back, right PIN resets to 8, `pin_retries <= 0` → `PIN_BLOCKED`; every `probe`/`secret` appends `{op, path, plan, clientdata_hash_zero}` (plan from `rules`, so recorded inputs are what the real backend sends); never records PIN or secret bytes.
+`hang`: waits until SIGTERM (pending) or the deadline; `hang_forever`: ignores its timeout and waits only for a cancel (the hard deadline's first stage); the device's **lock is a real exclusive `flock`** on a file next to the fake, retried until the deadline like libfido2's, and `hold_ms` keeps it held while the operation "runs", so two callers genuinely contend; device state is read only **after** the lock is taken, and every write (PIN counter, recorded calls) is a load-change-store under one file-wide lock, so no caller acts on or writes back stale state; every write replaces the file atomically (sibling file, then rename), so a reader that takes no lock still never sees a half-written file; `stuck_open`: models `fido_dev_open` stuck in its flock retries (ignores cancel and timeout; only the binary's hard deadline ends it); wrong PIN decrements and writes back, right PIN resets to 8, `pin_retries <= 0` → `PIN_BLOCKED`; every `probe`/`secret` appends `{op, path, plan}` (the plan, client data hash included, from `rules`, so recorded inputs are what the real backend sends); never records PIN or secret bytes.
 
 - [ ] **Step 1: Failing tests.** `lib.rs` tests:
 ```rust
@@ -1082,9 +1092,10 @@ mod tests {
         let last = calls.last().expect("one call");
         assert_eq!(
             last["plan"],
-            json!({"up": "True", "uv": "Omit", "send_pin": true, "hmac": true})
+            json!({"clientdata_hash": "0000000000000000000000000000000000000000000000000000000000000000", "up": "True", "uv": "Omit", "send_pin": true, "hmac": true})
         );
-        assert_eq!(last["clientdata_hash_zero"], json!(true));
+        // What the assertion code would send, not a constant: 32 zero bytes, as systemd.
+        assert_eq!(last["plan"]["clientdata_hash"], "0".repeat(64));
     }
 
     #[test]
@@ -1096,7 +1107,7 @@ mod tests {
         let last = b.calls().expect("calls");
         assert_eq!(
             last[0]["plan"],
-            json!({"up": "False", "uv": "Omit", "send_pin": false, "hmac": false})
+            json!({"clientdata_hash": "0000000000000000000000000000000000000000000000000000000000000000", "up": "False", "uv": "Omit", "send_pin": false, "hmac": false})
         );
     }
 
@@ -1487,15 +1498,18 @@ impl Device {
             path: path.to_owned(),
             cancel,
         };
-        // Timeout and sigmask first: libfido2 stores both in the handle and uses them during the
-        // open's own CTAPHID_INIT exchange.
+        // The timeout first: libfido2 stores it in the handle (no precondition) and uses it for
+        // the open's own CTAPHID_INIT exchange.
         // SAFETY: `me.dev` is a live handle; the timeout is a plain integer in milliseconds.
         check(unsafe { f::fido_dev_set_timeout(me.dev, timeout_ms) })?;
-        me.unblock_sigterm_during_waits()?;
         // SAFETY: `me.dev` is a live handle from fido_dev_new; `c` is NUL-terminated and outlives
         // the call.
         let r = unsafe { f::fido_dev_open(me.dev, c.as_ptr()) };
         me.finish(r)?;
+        // The sigmask only **after** open: libfido2 1.17 `fido_dev_set_sigmask` returns
+        // FIDO_ERR_INVALID_ARGUMENT while the handle has no io_handle (dev.c). During the open
+        // itself SIGTERM stays blocked; a pending one is caught by `finish` above.
+        me.unblock_sigterm_during_waits()?;
         Ok(me)
     }
 
@@ -1656,16 +1670,15 @@ impl Device {
         if a.is_null() {
             return Err(KeyError::Fido(f::FIDO_ERR_INTERNAL));
         }
-        let zero_hash = [0u8; 32];
         let out = (|| {
             // SAFETY: (all calls in this block) `a` is a live assertion; every pointer passed
-            // (hash, salt, rp, credential) is valid for the length given and outlives the call;
+            // (the plan's client data hash, salt, rp, credential) is valid for the length given and outlives the call;
             // libfido2 copies what it keeps.
             unsafe {
                 check(f::fido_assert_set_clientdata_hash(
                     a,
-                    zero_hash.as_ptr(),
-                    zero_hash.len(),
+                    plan.clientdata_hash.as_ptr(),
+                    plan.clientdata_hash.len(),
                 ))?;
                 if plan.hmac {
                     let salt = salt.ok_or(KeyError::Refused("salt"))?;
@@ -1770,6 +1783,7 @@ use crate::{Info, KeyError};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use serde_json::{Value, json};
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -1848,7 +1862,16 @@ fn opt_name(o: Opt) -> &'static str {
 }
 
 fn plan_json(p: Plan) -> Value {
-    json!({"up": opt_name(p.up), "uv": opt_name(p.uv), "send_pin": p.send_pin, "hmac": p.hmac})
+    let hash = p
+        .clientdata_hash
+        .iter()
+        .fold(String::with_capacity(64), |mut s, b| {
+            let _ = write!(s, "{b:02x}");
+            s
+        });
+    json!({
+        "clientdata_hash": hash,
+        "up": opt_name(p.up), "uv": opt_name(p.uv), "send_pin": p.send_pin, "hmac": p.hmac})
 }
 
 impl FakeBackend {
@@ -1955,6 +1978,16 @@ impl FakeBackend {
             // A slow operation that keeps the lock, so another caller has to wait for it.
             std::thread::sleep(Duration::from_millis(ms));
         }
+        if dev["hang_forever"].as_bool() == Some(true) {
+            // Models a touch wait that only ends when interrupted: ignores its own timeout,
+            // returns once a cancel arrives (the binary's hard deadline sets one).
+            loop {
+                if self.cancel.load(Ordering::SeqCst) || crate::ffi::sigterm_pending() {
+                    return Err(KeyError::Cancelled);
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
         if dev["hang"].as_bool() == Some(true) {
             let start = Instant::now();
             while start.elapsed() < deadline {
@@ -1999,7 +2032,7 @@ impl FakeBackend {
     fn record(&self, op: &str, path: &str, plan: Plan) -> Result<(), KeyError> {
         self.update(|all| {
             if let Some(calls) = all["calls"].as_array_mut() {
-                calls.push(json!({"op": op, "path": path, "plan": plan_json(plan), "clientdata_hash_zero": true}));
+                calls.push(json!({"op": op, "path": path, "plan": plan_json(plan)}));
             }
         })
     }
@@ -2354,7 +2387,7 @@ pub fn write_passphrase(w: &mut impl Write, p: &str) -> std::io::Result<()> {
 
 - [ ] **Step 4: Run** → the 6 unit tests PASS.
 
-- [ ] **Step 5: Failing integration tests** — `tests/cli.rs` (16 tests; covers Review Focus 1, 3 and 5, with **two real processes on one shared fake lock** for contention (the second times out with 6, a later call succeeds), a key that fails during `list` (still listed), SIGTERM during `list` (exit 6, nothing printed), SIGTERM while stdin is held open (exit 6), a stuck open ended by the hard deadline, and a closed `--pin-fd`, refused with exit 2, not an abort):
+- [ ] **Step 5: Failing integration tests** — `tests/cli.rs` (17 tests; covers the hard deadline during a wait going through the cancel path, and Review Focus 1, 3 and 5, with **two real processes on one shared fake lock** for contention (the second times out with 6, a later call succeeds), a key that fails during `list` (still listed), SIGTERM during `list` (exit 6, nothing printed), SIGTERM while stdin is held open (exit 6), a stuck open ended by the hard deadline, and a closed `--pin-fd`, refused with exit 2, not an abort):
 ```rust
 //! The CLI contract, against the test-mode fake. No test opens a real device.
 
@@ -2683,6 +2716,26 @@ fn test_sigterm_during_list_exits_6_not_an_entry() {
 }
 
 #[test]
+fn test_hard_deadline_during_a_wait_cancels_the_key_first() {
+    // The wait ignores its own timeout; the hard deadline (timeout + 2 s) must go through the
+    // cancel path (normal "cancelled" error, after CTAPHID_CANCEL), not the immediate exit.
+    let f = fake("forever", "1234", false, 0);
+    let mut v = json(&std::fs::read(&f).expect("fake"));
+    v["devices"]["/dev/hidraw9"]["hang_forever"] = serde_json::json!(true);
+    std::fs::write(&f, v.to_string()).expect("write");
+    let start = Instant::now();
+    let mut cmd = command(
+        &f,
+        &["info", "--device", "/dev/hidraw9", "--timeout-ms", "300"],
+    );
+    cmd.stdin(Stdio::null());
+    let o = cmd.output().expect("run");
+    assert_eq!(o.status.code(), Some(6));
+    assert_eq!(json(&o.stderr)["error"], "cancelled");
+    assert!(start.elapsed() < Duration::from_secs(8));
+}
+
+#[test]
 fn test_closed_pin_fd_is_refused_not_aborted() {
     let f = fake("closedfd", "1234", false, 0);
     let o = run(
@@ -2751,7 +2804,22 @@ extern "C" fn on_sigterm(_: libc::c_int) {
     }
 }
 
+/// Set when the hard deadline has fired once.
+static DEADLINE_FIRED: AtomicBool = AtomicBool::new(false);
+/// After the first expiry, how long the normal path gets to cancel the key and exit 6 itself.
+const DEADLINE_BACKSTOP_S: u32 = 1;
+
+/// Hard deadline. Before device work: exit at once. During device work: first set `CANCEL` (an
+/// interrupted touch wait then returns, `Device::finish` sends `CTAPHID_CANCEL` and the helper
+/// exits 6 normally), and re-arm a 1 s backstop; if that fires too (e.g. stuck in
+/// `fido_dev_open`'s flock retries, where nothing checks the flag), exit at once.
 extern "C" fn on_sigalrm(_: libc::c_int) {
+    if DEVICE_PHASE.load(Ordering::SeqCst) && !DEADLINE_FIRED.swap(true, Ordering::SeqCst) {
+        CANCEL.store(true, Ordering::SeqCst);
+        // SAFETY: alarm(2) is async-signal-safe.
+        unsafe { libc::alarm(DEADLINE_BACKSTOP_S) };
+        return;
+    }
     // SAFETY: write(2) and _exit(2) are async-signal-safe; the message is a static byte string.
     unsafe {
         libc::write(2, DEADLINE_MSG.as_ptr().cast(), DEADLINE_MSG.len());
@@ -2954,7 +3022,7 @@ fn main() -> ExitCode {
 }
 ```
 
-- [ ] **Step 8: Run and review** — `OMARCHY_AUTH_PROMPTS_TEST=1 cargo test --workspace` → PASS (66 tests: 44 in `keys`, 6 `cli` unit, 16 integration); also `cargo test -p auth-prompts-fido2 -- --test-threads=1` → PASS (the fd-3 edge case in `with_pin` shows up deterministically there); `make gate`; `resolve_gate.sh --run boot/bins/auth-prompts-fido2` → 0; `rust-reviewer` on `main.rs`.
+- [ ] **Step 8: Run and review** — `OMARCHY_AUTH_PROMPTS_TEST=1 cargo test --workspace` → PASS (67 tests: 44 in `keys`, 6 `cli` unit, 17 integration); also `cargo test -p auth-prompts-fido2 -- --test-threads=1` → PASS (the fd-3 edge case in `with_pin` shows up deterministically there); `make gate`; `resolve_gate.sh --run boot/bins/auth-prompts-fido2` → 0; `rust-reviewer` on `main.rs`.
 
 - [ ] **Step 9: Commit**
 ```bash
@@ -3067,8 +3135,8 @@ if [[ ${1:-} == --self-test ]]; then
   exit 0
 fi
 
-[[ -x $helper ]] || fail "helper not found at $helper"
 [[ ${OMARCHY_AUTH_PROMPTS_TEST:-} == 1 ]] && fail "test mode is set; this tool only runs against a real key"
+[[ -x $helper ]] || fail "helper not found at $helper"
 
 step "nothing else may be using the key"
 if pgrep -x pkexec >/dev/null || pgrep -x sudo >/dev/null || pgrep -x ssh-sk-helper >/dev/null; then
@@ -3162,7 +3230,7 @@ cp "$work/probe.json" "$state/probe.json"
 printf '\nALL PASS. Now unplug this key, plug in the other one, and run: %s --other\n' "$0"
 ```
 
-- [ ] **Step 2: Check without a key** — `bash -n tools/fido2-luks-proof && shellcheck tools/fido2-luks-proof`; `tools/fido2-luks-proof --self-test` → `PASS: PIN read keeps spaces, tabs and backslashes` (it fails with a plain `read -s`, checked while writing this plan); `OMARCHY_AUTH_PROMPTS_TEST=1 tools/fido2-luks-proof` must print `FAIL: test mode is set…` and create nothing.
+- [ ] **Step 2: Check without a key** — `bash -n tools/fido2-luks-proof && shellcheck tools/fido2-luks-proof`; `tools/fido2-luks-proof --self-test` → `PASS: PIN read keeps spaces, tabs and backslashes` (it fails with a plain `read -s`, checked while writing this plan); `OMARCHY_AUTH_PROMPTS_TEST=1 tools/fido2-luks-proof` must print `FAIL: test mode is set…` (checked before the helper's existence, so it works before `make build-rust`) and create nothing.
 
 - [ ] **Step 3: Ship to the laptop** — `make build-rust`; check `ssh -O check laptop` (reopen only with `yk-ssh -fN laptop`, nothing pending); `ssh laptop pacman -Q libfido2 cryptsetup systemd` (expect libfido2 1.17.0, cryptsetup 2.8.7, systemd 261); `ssh laptop mkdir -p m4-proof && scp bin/auth-prompts-fido2 tools/fido2-luks-proof laptop:m4-proof/`.
 
@@ -3188,15 +3256,16 @@ From the spec's build order, steps 1, 3, 4, 5:
 4. The coordinator binary (`Type=oneshot`, `RemainAfterExit`, `TimeoutStartSec=infinity`, `TimeoutStopSec=10`, `Restart=on-failure`, `RestartMode=direct`, `KillMode=control-group`), the `--remote` relay, `open-slot`; test-mode integration against fake key/LUKS/Plymouth.
 5. The Plymouth theme (auth-prompts style), its own `plymouthd.conf` in the image.
 6. initcpio: `auth-prompts-unlock` and `sd-unlock-net` install hooks, the guard drop-in (three cases; exit 1 otherwise), units, device drop-ins (`JobTimeoutSec=infinity`, `BindsTo=` the LUKS partition), guard tests, scratch image builds checked with `lsinitcpio`.
+7. **`install.py install --boot` and `--check`** (root through `pkexec-queued`, like `--system`): installs the two initcpio hooks, the guard drop-in, the units and device drop-ins, the theme and its `plymouthd.conf`, `/etc/dropbear-initrd/` (generates the initrd host key if absent, writes `root_key` from `ssh/authorized_keys` with the forced command and options), `/etc/auth-prompts-unlock.conf`, and the post-build check in `/etc/boot/hooks/post.d/`; records every file it replaced for `install.py uninstall --boot`; **never rebuilds the images itself** (that is Phase 5's switch step, after the ways back exist). `--check` reports each piece, whether the built UKI contains them (`lsinitcpio`), `Theme=`, and the absence of `rd.luks` on the kernel line. Tests in test mode against a fake system root, as `--system`'s are.
 
 ## Phase 3: `remote-unlock` (outline)
 
-`lib/remote_unlock.py` + `bin/remote-unlock` (stdlib Python, writing-python): key path over `ssh -T` with the framed protocol; password path `ssh -tt` on `/dev/tty`; `--proxy` for the locked-disk check (locked only on 2222, retries, home/away, basement only via a live ControlMaster or after asking, `ConnectTimeout 0`, stdout reserved for the banner, 60 s question timeout, `BatchMode` via `gate.resolve()`); one key on the client for the whole unlock, the askpass wrapper re-check at PIN hand-over, `IdentityAgent none`; its own auth turn only around its key steps (`turns.py` kind `unlock`, `keyuse.ours()`); fake-dropbear tests.
+`lib/remote_unlock.py` + `bin/remote-unlock` (stdlib Python, writing-python): key path over `ssh -T` with the framed protocol; password path `ssh -tt` on `/dev/tty`; `--proxy` for the locked-disk check (locked only on 2222, retries, home/away, basement only via a live ControlMaster or after asking, `ConnectTimeout 0`, stdout reserved for the banner, 60 s question timeout, `BatchMode` via `gate.resolve()`); **the remote PIN budget**: before **every** SSH stage (basement login, unlock login, the key's answer, any reconnect) read the key's counter (bounded helper call) and refuse the stage when it is **3 or fewer**, or when this unlock already has **2 wrong PINs** (a per-key record across all stages, since a right PIN resets the key's own counter); one key on the client for the whole unlock (any `list` entry with an `error` refuses); the askpass wrapper re-checks at PIN hand-over that the device has the **same AAGUID and path** and its retries are **still above 3 and unchanged**, else returns nothing (no PIN sent); `IdentityAgent none`; tests with fake counters for each stage; its own auth turn only around its key steps (`turns.py` kind `unlock`, `keyuse.ours()`); fake-dropbear tests.
 
 ## Phase 4: key reads on the helper, per-machine build, rollout (outline)
 
-`keys.read_info()` over `auth-prompts-fido2 info`, the callers switched, the `[keys] reader` rollback switch, equivalence tests in `make test`, `tools/compare-key-readers` for real keys (run by the user); `install.py` builds `boot/` per machine (`cargo build --locked --release`, falls back to `reader = "fido2-token"` without a toolchain), an ELF launcher kind in `verify()`; installed on omarchy-main, then the laptop, then the basement, each followed by `pkexec true`, `sudo true`, `yk-ssh`.
+`keys.read_info()` over `auth-prompts-fido2 info`, the callers switched, the `[keys] reader` switch **defaulting to `fido2-token`**, equivalence tests in `make test`, `tools/compare-key-readers` for real keys (run by the user); `install.py` builds `boot/` per machine (`cargo build --locked --release`, falls back to `reader = "fido2-token"` without a toolchain), an ELF launcher kind in `verify()`; installed on omarchy-main, then the laptop, then the basement, still on `reader = "fido2-token"`; on each machine the user runs `tools/compare-key-readers` (one key, nothing pending) and only when it matches is that machine flipped to `helper`, followed by `pkexec true`, `sudo true`, `yk-ssh`; a mismatch leaves it on `fido2-token`.
 
 ## Phase 5: the machine rollout (outline; the machine plan's steps)
 
-Prerequisites first (machine plan): the router reservation for `.155`; `0407`'s SSH handle on the laptop; the basement's SSH mesh step and `remote-unlock` + entries + pinned unlock host key on the laptop and the basement; the Bitwarden uploads. Then the machine plan's steps: 3 (laptop rehearsal, with its own ways back and a fresh header backup after), 4 (prepare omarchy-main), 5 (ways back), 6 (switch, password only), 7 (enroll both keys with PIN, user's terminal), 8 (recovery key), 9 (every row of the test matrix), 10 (new header backup, records). Step 0 (header backup) is done.
+Prerequisites first (machine plan): the router reservation for `.155`; `0407`'s SSH handle on the laptop; the basement's SSH mesh step and `remote-unlock` + its SSH entries on the laptop and the basement; the Bitwarden uploads. Then the machine plan's steps: 3 (laptop rehearsal, with its own ways back and a fresh header backup after), 4 (prepare omarchy-main: `install.py install --boot` creates the initrd host key; its **public half is copied to the laptop and the basement over already trusted SSH and pinned there**, which gates step 6), 5 (ways back), 6 (switch, password only: rebuild the UKIs only now, after the ways back exist), 7 (enroll both keys with PIN, user's terminal), 8 (recovery key), 9 (every row of the test matrix), 10 (new header backup, records). Step 0 (header backup) is done.

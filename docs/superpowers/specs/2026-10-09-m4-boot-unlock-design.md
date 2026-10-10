@@ -223,7 +223,7 @@ What M4 needs, plus the key reads moving onto the helper.
   `watchdog.py`, `polkit_session.py`, `gate.py`) use `Info` fields instead of parsed text; the
   `Reading` record and `pin-retries.json` are unchanged. `settings.py` gets the tool
   `auth-prompts-fido2` (`OMARCHY_AUTH_PROMPTS_FIDO2`, test-mode fake as for `fido2-token`).
-- **Rollback switch:** `shell.toml` `[keys] reader = "helper" | "fido2-token"` (default `helper`).
+- **Rollback switch:** `shell.toml` `[keys] reader = "helper" | "fido2-token"`, default **`fido2-token`**; a machine flips to `helper` only after `tools/compare-key-readers` matched there (review, 2026-10-10).
   The `fido2-token` parsers stay, tested, behind it, so one setting puts the `pkexec`/`sudo`/SSH
   path back on Yubico's tool without a reinstall. Removed only after the helper has run on all
   three machines for a while (a later commit, its own decision).
