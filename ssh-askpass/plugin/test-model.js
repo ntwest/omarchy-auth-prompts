@@ -120,4 +120,12 @@ check(m.cardMessages({requestingMachine: "Main"}), [{text: "Requesting machine: 
 check(m.closeMatches("aaaaaaaaaaaa", "aaaaaaaaaaaa"), true, "close own card")
 check(m.closeMatches("bbbbbbbbbbbb", "aaaaaaaaaaaa"), false, "stale cleanup preserves next card")
 check(m.closeMatches("", ""), false, "empty cleanup cannot close ordinary card")
+check(m.afterSubmit("pin", "touch", true), {view: "touch", ms: 0}, "labelled PIN handoff persists until notifier or terminal")
+check(m.afterSubmit("pin", "touch", false), {view: "touch", ms: 3000}, "ordinary PIN prediction remains bounded")
+check(m.cancelCommand("/release/bin/auth-turn", "12", "345"), ["/release/bin/auth-turn", "cancel", "--seq", "12", "--start", "345"], "handoff cancellation uses exact turn identity")
+;["", "0", "-1", "1;bad", "01", "9007199254740992"].forEach(function(value) {
+  check(m.cancelCommand("/release/bin/auth-turn", value, "345"), [], "unsafe cancellation seq refused " + value)
+  check(m.cancelCommand("/release/bin/auth-turn", "12", value), [], "unsafe cancellation start refused " + value)
+})
+check(m.cancelCommand("relative", "12", "345"), [], "only installed absolute launcher")
 console.log(passed + " askpass model tests pass")

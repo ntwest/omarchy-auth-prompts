@@ -227,7 +227,7 @@ class SeatHooks:
 
     def interrupted(self) -> bool:
         context = self.context
-        if (self.stopped or self.external_cancel() or not seat_unlocked()
+        if (self.stopped or not seat_unlocked()
                 or (context is not None and (time.monotonic() >= context.deadline
                     or not procs.alive(context.agent_pid, context.agent_start)))):
             self.stopped = True
@@ -235,7 +235,7 @@ class SeatHooks:
             entry = self.turns.get(self.seq)
             if entry is None or entry.get("cancel_requested", False):
                 self.stopped = True
-        return self.stopped
+        return self.stopped or self.external_cancel()
 
     def phase(self, context: PromptContext, phase: str) -> bool:
         try:
@@ -770,12 +770,17 @@ class SeatSupervisor:
             buffered = bytearray()
             frame_deadline: float | None = None
             while True:
-                if self._interrupted() or time.monotonic() >= policy.deadline:
+                # Sample interruption before exit status: the remote may finish during a check.
+                interrupted = self._interrupted()
+                if (self.cancelled or time.monotonic() >= policy.deadline
+                        or (isinstance(self.hooks, SeatHooks) and self.hooks.stopped)):
                     return 124
                 if frame_deadline is not None and time.monotonic() >= frame_deadline:
                     raise RuntimeError("private seat agent callback stalled")
                 if identity.exited():
                     raise RuntimeError("private seat agent exited")
+                if _callback_lost(parent):
+                    raise RuntimeError("private seat agent callback disconnected")
                 if remote.exited():
                     result = os.waitid(
                         os.P_PID,
@@ -789,6 +794,8 @@ class SeatSupervisor:
                         if result.si_code == os.CLD_EXITED
                         else 128 + result.si_status
                     )
+                if interrupted:
+                    return 124
                 for selected, _ in selector.select(
                     min(0.05, max(0, policy.deadline - time.monotonic()))
                 ):

@@ -31,7 +31,7 @@ def unlocked(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
     status = tmp_path / "status"
     status.write_text(json.dumps(dict.fromkeys(seat_supervisor.LOCK_FLAGS, False)))
     tool = tmp_path / "shell"
-    tool.write_text(f'#!/bin/sh\nif [ "$1 $2" = "ssh-askpass-seat status" ]; then echo \'{{"version":1,"completeContext":true,"requestCleanup":true}}\'; exit; fi\n[ "$1 $2" = "lock status" ] || exit 1\ncat "{status}"\n')
+    tool.write_text(f'#!/bin/sh\nif [ "$1 $2" = "ssh-askpass-seat status" ]; then echo \'{{"version":2,"completeContext":true,"requestCleanup":true}}\'; exit; fi\n[ "$1 $2" = "lock status" ] || exit 1\ncat "{status}"\n')
     tool.chmod(0o700)
     monkeypatch.setenv("OMARCHY_AUTH_PROMPTS_SHELL", str(tool))
     return status
@@ -284,8 +284,11 @@ def test_long_context_notifications_keep_all_fields(tmp_path: Path, monkeypatch:
         assert value in log.read_text()
 
 
-@pytest.mark.parametrize("phase", ["prepare", "confirm", "touch", "pin", "finish"])
-@pytest.mark.parametrize("cause", ["lock", "cancel", "expiry", "disconnect"])
+@pytest.mark.parametrize(("phase", "cause"), [
+    (phase, cause)
+    for phase in ("prepare", "confirm", "touch", "pin", "finish")
+    for cause in ("lock", "cancel", "expiry", "disconnect")
+] + [("prepare", "remote")])
 def test_supervisor_cancels_blocking_phases(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, phase: str, cause: str) -> None:
     import threading
 
@@ -296,7 +299,7 @@ def test_supervisor_cancels_blocking_phases(tmp_path: Path, monkeypatch: pytest.
         job = replace(job, deadline=time.monotonic() + 0.6)
     status = unlocked(monkeypatch, tmp_path)
     shell = tmp_path / "shell"
-    shell.write_text(f'#!/usr/bin/python3 -I\nimport sys\nif sys.argv[1:]==["lock","status"]: print(open({str(status)!r}).read())\nelif sys.argv[1:]==["ssh-askpass-seat","status"]: print(\'{{"version":1,"completeContext":true,"requestCleanup":true}}\')\nelse: print("ok")\n')
+    shell.write_text(f'#!/usr/bin/python3 -I\nimport sys\nif sys.argv[1:]==["lock","status"]: print(open({str(status)!r}).read())\nelif sys.argv[1:]==["ssh-askpass-seat","status"]: print(\'{{"version":2,"completeContext":true,"requestCleanup":true}}\')\nelse: print("ok")\n')
     shell.chmod(0o700)
     askpass_path = Path(askpass.__file__).parent.parent / "bin/omarchy-ssh-askpass"
     monkeypatch.setenv("OMARCHY_AUTH_PROMPTS_SEAT_ASKPASS", str(askpass_path))
@@ -319,7 +322,7 @@ def test_supervisor_cancels_blocking_phases(tmp_path: Path, monkeypatch: pytest.
         + f'while not os.path.exists({str(disconnected)!r}): time.sleep(0.01)\nchannel.close();time.sleep(30)\n'
     )
     hooks = seat_supervisor.SeatHooks()
-    transport = LocalTransport(30)
+    transport = LocalTransport(0.5 if cause == "remote" else 30)
     supervisor = seat_supervisor.SeatSupervisor(transport, hooks)
     tl = turns.TurnList()
     if phase == "prepare":
@@ -398,7 +401,7 @@ def test_hung_wait_notification_cannot_extend_job_expiry(tmp_path: Path, monkeyp
     assert time.monotonic() - started < 0.9
 
 
-@pytest.mark.parametrize("response", ['{}', 'ok', '{"version":2,"completeContext":true,"requestCleanup":true}', '{"version":true,"completeContext":true,"requestCleanup":true}', '{"version":1,"completeContext":1,"requestCleanup":true}'])
+@pytest.mark.parametrize("response", ['{}', 'ok', '{"version":1,"completeContext":true,"requestCleanup":true}', '{"version":true,"completeContext":true,"requestCleanup":true}', '{"version":2,"completeContext":1,"requestCleanup":true}'])
 def test_old_or_unknown_prompt_ui_denies_before_queue(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, response: str) -> None:
     import seat_policy
     from test_seat_policy import roster
@@ -437,3 +440,42 @@ def test_old_readers_retain_dead_agent_until_supervisor_cleanup(fake: FakeSystem
     assert 701 in keyuse.ours(procs.scan(), retained)
     tl.remove(entry["seq"])
     assert not tl.live()
+
+
+@pytest.mark.parametrize("status", [0, 7])
+def test_real_hooks_preserve_remote_completion(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, status: int) -> None:
+    from test_seat_supervisor import LocalTransport, prepare_tools
+
+    policy = prepare_tools(tmp_path, monkeypatch)
+    unlocked(monkeypatch, tmp_path)
+    # Completion during the lock query must not be selected as external cancellation.
+    shell = tmp_path / "shell"
+    shell.write_text(shell.read_text().replace('cat "', 'sleep 0.12\ncat "'))
+    transport = LocalTransport(0.05, exit_code=status)
+    assert seat_supervisor.SeatSupervisor(transport, seat_supervisor.SeatHooks()).run(policy, ["true"]) == status
+    assert not turns.TurnList().live()
+    assert transport.process is not None
+    assert transport.process.returncode == status
+
+
+def test_pin_handoff_cancel_targets_only_exact_live_turn(fake: FakeSystem) -> None:
+    fake.process(701, "seat-agent", start_ticks=111)
+    fake.process(702, "seat-agent", start_ticks=222)
+    ctx = PromptContext("a" * 32, "b" * 32, 701, 111, "Main", "Laptop", "ntw", "Basement", "Owner key", "Copy files", time.monotonic() + 60, 1)
+    tl = turns.TurnList()
+    own = tl.register("ssh", 701, ctx.label(), "Laptop", seat_context="{}", expected_start=111)
+    other = tl.register("ssh", 702, "other job", "Basement", seat_context="{}", expected_start=222)
+    assert tl.update(own["seq"], state="active")
+    payload = json.loads(askpass.payload("pin", "", askpass.seat_context(ctx)))
+    assert payload["cancelSeq"] == str(own["seq"])
+    assert payload["cancelStart"] == "111"
+    assert not tl.request_cancel(own["seq"], 112)
+    assert not tl.request_cancel(other["seq"], 111)
+    assert not any(entry.get("cancel_requested") for entry in tl.live())
+    assert tl.request_cancel(own["seq"], 111)
+    remaining = tl.get(other["seq"])
+    assert remaining is not None
+    assert not remaining.get("cancel_requested")
+    tl.remove(own["seq"])
+    assert not tl.request_cancel(own["seq"], 111)
+    assert [entry["seq"] for entry in tl.live()] == [other["seq"]]

@@ -27,7 +27,7 @@ Item {
   IpcHandler {
     target: "ssh-askpass-seat"
     function status(): string {
-      return JSON.stringify({version: 1, completeContext: true, requestCleanup: true})
+      return JSON.stringify({version: 2, completeContext: true, requestCleanup: true})
     }
   }
 
@@ -62,6 +62,7 @@ Item {
   property string requestingMachine: ""
   property string seatDetails: ""
   property string requestKey: ""
+  property var cancelArgs: []
   // The label came from the ssh's turn entry; false: "unverified host" and the warning box.
   property bool verified: false
   // A prompt the server sent (keyboard-interactive): shown as text, never in PIN mode.
@@ -164,7 +165,7 @@ Item {
     var p = ({})
     try { p = JSON.parse(payloadJson || "{}") || ({}) } catch (e) { p = ({}) }
     if (p.action === "close") {
-      if (AskpassModel.closeMatches(requestKey, p.requestKey)) dismiss()
+      if (AskpassModel.closeMatches(requestKey, p.requestKey)) dismiss(false)
       return
     }
     requestKey = /^[0-9a-f]{12}$/.test(String(p.requestKey || "")) ? String(p.requestKey) : ""
@@ -176,6 +177,7 @@ Item {
     label = bounded(p.label, 120)
     requestingMachine = bounded(p.requestingMachine, 120)
     seatDetails = bounded(p.seatDetails, 1800)
+    cancelArgs = AskpassModel.cancelCommand(InstallPaths.authTurn, p.cancelSeq, p.cancelStart)
     verified = p.verified === true
     kind = p.kind === "git" ? "git" : "ssh"
     serverPrompt = p.serverPrompt === true
@@ -191,6 +193,7 @@ Item {
     labelStyleOverride = ["reverse", "plain"].indexOf(String(p.labelStyle || "")) === -1 ? "" : String(p.labelStyle)
     preview = p.preview === true
     previewOpts = AskpassModel.previewOptions(preview ? p : {})
+    if (seatDetails && !preview && cancelArgs.length === 0) return
     replyPath = preview ? "" : String(p.reply || "")
     if (!preview && (mode !== "touch" || replyPath) && !AskpassModel.replyPathOk(replyPath)) {
       console.warn("ntw.ssh-askpass: refusing reply path", replyPath)
@@ -216,7 +219,11 @@ Item {
     answerInput.text = ""
   }
 
-  function dismiss() {
+  function dismiss(cancelRequest) {
+    if (cancelRequest !== false && !preview && cancelArgs.length) {
+      var cancellation = cancelProcess.createObject(root, {command: ["timeout", "1"].concat(cancelArgs)})
+      if (cancellation) cancellation.running = true
+    }
     close()
     if (root.shell && typeof root.shell.hide === "function")
       root.shell.hide((root.manifest && root.manifest.id) || "ntw.ssh-askpass")
@@ -237,24 +244,26 @@ Item {
     submitted = true
     reply("OK:" + (mode === "confirm" ? "yes" : answerInput.text))
     answerInput.text = ""
-    var then = AskpassModel.afterSubmit(mode, nextPrompt)
+    var then = AskpassModel.afterSubmit(mode, nextPrompt, seatDetails !== "" && cancelArgs.length > 0)
     if (then.view === "close") {
-      dismiss()
+      dismiss(false)
       return
     }
     // No close and reopen: the next summon updates the card in place.
     if (then.view === "touch") mode = "touch"
     else waiting = true
     Qt.callLater(refocus)
-    handoffTimer.interval = then.ms
-    handoffTimer.restart()
+    if (then.ms > 0) {
+      handoffTimer.interval = then.ms
+      handoffTimer.restart()
+    }
   }
 
   // A predicted prompt that never came (a wrong PIN, an unreadable flag): close.
   Timer {
     id: handoffTimer
     interval: 3000
-    onTriggered: root.dismiss()
+    onTriggered: root.dismiss(false)
   }
 
   function refocus() {
@@ -274,6 +283,12 @@ Item {
       stdinEnabled = false
     }
     onExited: stdinEnabled = true
+  }
+
+  // Each request owns its cancellation command; another card need not wait for it to exit.
+  Component {
+    id: cancelProcess
+    Process { onExited: destroy() }
   }
 
   // The queue line: who waits behind this prompt, from the installed auth-turn (none from the repo).

@@ -435,3 +435,156 @@ def test_queued_prepare_expiry_never_calls_provider(tmp_path: Path) -> None:
         lab.load("sk")
         assert lab.login(key="sk").returncode != 0
         assert not (tmp_path / "sk-calls").exists()
+
+
+@pytest.mark.parametrize("cancel_during", ["handoff", "retry"])
+def test_post_pin_touch_stays_cancellable_beyond_three_seconds(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cancel_during: str) -> None:
+    import signal
+    import socket
+    import threading
+
+    import procs
+    import settings
+    from seat_agent_lab import Json
+    from seat_context import ContextStore, PromptContext
+    from seat_supervisor import SeatHooks
+    from test_seat_prompt_context import unlocked
+    from turns import TurnList
+
+    unlocked(monkeypatch, tmp_path)
+    runtime = settings.runtime_dir()
+    shell = tmp_path / "shell"
+    cards = tmp_path / "cards"
+    shell.write_text(
+        '#!/usr/bin/python3 -I\nimport os,sys,json\n'
+        'if sys.argv[1:]==["lock","status"]: print(json.dumps(dict.fromkeys(["locked","requested","pending","sessionLocked","secure"],False)))\n'
+        'elif sys.argv[1:]==["ssh-askpass-seat","status"]: print(json.dumps({"version":2,"completeContext":True,"requestCleanup":True},separators=(",",":")))\n'
+        'else:\n'
+        ' p=json.loads(sys.argv[4])\n'
+        f' with open({str(cards)!r},"a") as log: log.write(json.dumps(p)+"\\n")\n'
+        ' if p.get("mode") in ("confirm","pin") and os.fork()==0:\n'
+        '  null=os.open(os.devnull,os.O_RDWR);os.dup2(null,1);os.dup2(null,2)\n'
+        '  with open(p["reply"],"w") as fifo: fifo.write("OK:"+("yes" if p["mode"]=="confirm" else "1234")+"\\n")\n'
+        '  os._exit(0)\n'
+        ' print("ok")\n'
+    )
+    shell.chmod(0o700)
+    endpoint = tmp_path / "context"
+    listener = socket.socket(socket.AF_UNIX)
+    listener.bind(str(endpoint))
+    endpoint.chmod(0o600)
+    listener.listen()
+    listener.settimeout(0.05)
+    stop = threading.Event()
+    askpass = tmp_path / "askpass"
+    store = ContextStore(askpass)
+    hooks = SeatHooks()
+    contexts: list[PromptContext] = []
+    handoff = threading.Event()
+    cancelled = threading.Event()
+
+    def serve() -> None:
+        while not stop.is_set():
+            try:
+                connection, _ = listener.accept()
+            except TimeoutError:
+                continue
+            with connection:
+                store.serve(connection)
+
+    serving = threading.Thread(target=serve)
+    serving.start()
+    helper: procs.Proc | None = None
+    try:
+        with create_lab(tmp_path, dummy_delay=0.5) as lab:
+            def admit(message: dict[str, Json]) -> bool:
+                phase = message["phase"]
+                request = message["request"]
+                assert isinstance(phase, str)
+                assert isinstance(request, str)
+                if phase == "prepare":
+                    ctx = PromptContext("c" * 32, request, lab.agent_pid, int(lab.agent_start), "Main", "Laptop", "ntw", "Basement", "Owner key", "Copy files", lab.deadline, 1)
+                    contexts.append(ctx)
+                    store.set(ctx)
+                ctx = contexts[-1]
+                if phase in ("completed", "failed"):
+                    hooks.terminal(ctx, phase == "completed")
+                    store.clear()
+                    return True
+                if phase == "touch" and hooks.pin_seen and cancel_during == "handoff":
+                    handoff.set()
+                    assert cancelled.wait(1.5), "cancel before starting the replacement notifier"
+                return hooks.phase(ctx, phase)
+
+            lab.on_event = admit
+            askpass.write_text(
+                '#!/usr/bin/python3 -I\nimport sys,os\n'
+                f'sys.path[:0]=[{str(REPO / "lib")!r},{str(REPO / "polkit-dialog")!r}]\n'
+                f'os.environ.update(OMARCHY_AUTH_PROMPTS_TEST="1",OMARCHY_AUTH_PROMPTS_RUNTIME={str(runtime)!r},OMARCHY_AUTH_PROMPTS_SHELL={str(shell)!r},SSH_SEAT_CONTEXT={str(endpoint)!r})\n'
+                'from askpass import main\nsys.exit(main(sys.argv[1:]))\n'
+            )
+            lab.load("sk")
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                login = pool.submit(lab.login, key="sk")
+                if cancel_during == "handoff":
+                    assert handoff.wait(3)
+                    payloads: list[dict[str, object]] = [json.loads(line) for line in cards.read_text().splitlines()]
+                    pin = next(payload for payload in payloads if payload.get("mode") == "pin")
+                    seq, start = pin["cancelSeq"], pin["cancelStart"]
+                    assert isinstance(seq, str)
+                    assert isinstance(start, str)
+                    # This is the exact numeric argv used by Escape after the PIN FIFO is consumed.
+                    result = subprocess.run([str(REPO / "bin/auth-turn"), "cancel", "--seq", seq, "--start", start], capture_output=True, timeout=1, check=False)
+                    assert result.returncode == 0
+                    cancelled.set()
+                else:
+                    until = time.monotonic() + 5
+                    while time.monotonic() < until:
+                        calls = tmp_path / "sk-calls"
+                        if calls.exists() and "pin" in calls.read_text().splitlines():
+                            helper = next((p for p in procs.processes() if p.ppid == lab.agent_pid and p.comm == "ssh-sk-helper"), None)
+                            if helper is not None:
+                                os.kill(helper.pid, signal.SIGSTOP)
+                                break
+                        assert not login.done(), "PIN retry must reach the fake provider"
+                        time.sleep(0.01)
+                    assert helper is not None
+                    time.sleep(3.3)
+                    assert not login.done()
+                    payloads = [json.loads(line) for line in cards.read_text().splitlines()]
+                    pin_index = next(i for i, payload in enumerate(payloads) if payload.get("mode") == "pin")
+                    touch = next((payload for payload in payloads[pin_index + 1:] if payload.get("mode") == "touch"), None)
+                    try:
+                        assert touch is not None, "PIN submission must start a persistent touch notifier"
+                        assert touch["seatDetails"] == contexts[0].label()
+                        reply = touch["reply"]
+                        assert isinstance(reply, str)
+                        fifo = os.open(reply, os.O_WRONLY | os.O_NONBLOCK)
+                        try:
+                            os.write(fifo, b"CANCEL\n")  # Escape uses this same live reply path.
+                        finally:
+                            os.close(fifo)
+                        until = time.monotonic() + 2
+                        while time.monotonic() < until and not any(e.get("cancel_requested") for e in TurnList().live()):
+                            time.sleep(0.01)
+                        assert any(e.get("cancel_requested") for e in TurnList().live())
+                    finally:
+                        if procs.alive(helper.pid, helper.start):
+                            os.kill(helper.pid, signal.SIGCONT)
+                assert login.result(timeout=5).returncode != 0
+            assert lab.messages[-1]["phase"] == "failed"
+            assert "completed" not in [message["phase"] for message in lab.messages]
+            until = time.monotonic() + 2
+            while TurnList().live() and time.monotonic() < until:
+                time.sleep(0.01)
+            assert not TurnList().live()
+            if cancel_during == "handoff":
+                assert "pin" not in (tmp_path / "sk-calls").read_text().splitlines()
+    finally:
+        cancelled.set()
+        if helper is not None and procs.alive(helper.pid, helper.start):
+            os.kill(helper.pid, signal.SIGCONT)
+        hooks.cancel()
+        stop.set()
+        serving.join(timeout=2)
+        listener.close()

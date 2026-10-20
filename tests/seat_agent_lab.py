@@ -22,7 +22,7 @@ from typing import TYPE_CHECKING
 import pytest
 
 if TYPE_CHECKING:
-    from collections.abc import Generator
+    from collections.abc import Callable, Generator
 
 REPO = Path(__file__).resolve().parent.parent
 BUILD = REPO / ".seat-agent-build/agent"
@@ -84,6 +84,7 @@ class Lab:
     agent_start: str = ""
     agent_pid: int = 0
     thread: threading.Thread | None = None
+    on_event: Callable[[dict[str, Json]], bool] | None = None
 
     def supervise(self) -> None:
         try:
@@ -95,6 +96,7 @@ class Lab:
                 self.messages.append(message)
                 phase = message["phase"]
                 request = message["request"]
+                admitted = self.on_event(message) if self.on_event is not None else True
                 if phase in ("completed", "failed"):
                     if self.terminal_delay:
                         time.sleep(self.terminal_delay)
@@ -116,7 +118,8 @@ class Lab:
                 if phase == self.stall_phase:
                     time.sleep(2.5)
                 permitted = (
-                    phase != self.deny_phase
+                    admitted
+                    and phase != self.deny_phase
                     and time.monotonic() < self.deadline
                     and self.budget > 0
                     and message["agent_start"] == self.agent_start

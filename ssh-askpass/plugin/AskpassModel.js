@@ -106,8 +106,10 @@ function showClear(mode, serverPrompt, prompt, clear) {
 // touch switches the card to the key; a security key's passphrase holds it ("wait") for the PIN
 // or touch; a PIN whose touch flag is unknown waits briefly for ssh's own touch notice, which
 // comes at once when a touch is needed. The next summon updates the card in place; with none
-// within `ms` (a wrong PIN, no touch needed) it closes. Anything else closes at once.
-function afterSubmit(mode, next) {
+// within `ms` (a wrong PIN, no touch needed) it closes. Labelled requests with an exact
+// cancellation identity persist until their replacement notifier or terminal cleanup.
+function afterSubmit(mode, next, persistent) {
+  if (mode === "pin" && next === "touch" && persistent === true) return {view: "touch", ms: 0}
   if (mode === "pin" && next === "touch") return {view: "touch", ms: 3000}
   if (mode === "pin" && next === "maybe") return {view: "wait", ms: 1500}
   if (mode !== "pin" && next === "wait") return {view: "wait", ms: 3000}
@@ -177,12 +179,22 @@ function replyPathOk(path) {
   return /^\/run\/user\/\d+\/omarchy-auth-prompts\/ssh-askpass\/r\.[0-9a-f]{12}$/.test(String(path || ""))
 }
 
+// Only the installed launcher and exact numeric turn identity can cancel a handoff.
+function cancelCommand(tool, seq, start) {
+  var values = [String(seq || ""), String(start || "")]
+  if (String(tool || "").charAt(0) !== "/" || values.some(function(value) {
+    return !/^[1-9][0-9]{0,15}$/.test(value) || Number(value) > 9007199254740991
+  })) return []
+  return [tool, "cancel", "--seq", values[0], "--start", values[1]]
+}
+
 function closeMatches(current, requested) {
   return /^[0-9a-f]{12}$/.test(String(requested || "")) && current === requested
 }
 
 if (typeof module !== "undefined" && module.exports) {
   module.exports = {
+    cancelCommand: cancelCommand,
     closeMatches: closeMatches,
     pinNote: pinNote,
     fingerNote: fingerNote,

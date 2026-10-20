@@ -208,11 +208,16 @@ def _parent_marker() -> Path | None:
 def payload(mode: Mode, prompt: str, ctx: Context, reply: str = "", clear: bool = False) -> str:
     shown: str = "text" if mode == "server" else mode
     site = git_site(prompt, mode)
+    value = ctx.get("seatRequest")
+    identity = (value.agent_pid, value.agent_start) if value is not None else ctx.get("turnIdentity")
+    target = TurnList().find_pid(*identity) if identity is not None and ctx.get("seatDetails") else None
     return json.dumps({"mode": shown, "prompt": prompt_lines(prompt), "kind": "git" if site else "ssh",
                        "label": site or clean(ctx["label"]),
                        "requestingMachine": ctx.get("requestingMachine", ""),
                        "seatDetails": ctx.get("seatDetails", ""),
                        "requestKey": _reply_path(ctx).name.removeprefix("r.") if ctx.get("seatDetails") else "",
+                       "cancelSeq": str(target["seq"]) if target is not None else "",
+                       "cancelStart": str(target["pid_start"]) if target is not None else "",
                        "verified": ctx["verified"], "serverPrompt": mode == "server", "clear": clear,
                        "next": "touch" if mode == "pin" and "seatRequest" in ctx else next_step(prompt) if mode in ("pin", "text") else "none",
                        "pinRetries": ctx["pinRetries"], "keyCount": ctx["keyCount"],

@@ -251,8 +251,9 @@ def test_transport_unavailable_before_agent_spawn(
 
 
 class LocalTransport:
-    def __init__(self, seconds: float = 0.1) -> None:
+    def __init__(self, seconds: float = 0.1, *, exit_code: int = 0) -> None:
         self.seconds: float = seconds
+        self.exit_code: int = exit_code
         self.process: subprocess.Popen[bytes] | None = None
         self.runtime: Path | None = None
         self.env: dict[str, str] = {}
@@ -272,7 +273,7 @@ class LocalTransport:
                 "/usr/bin/python3",
                 "-I",
                 "-c",
-                f"import time; time.sleep({self.seconds})",
+                f"import time,sys; time.sleep({self.seconds}); sys.exit({self.exit_code})",
             ],
             start_new_session=True,
         )

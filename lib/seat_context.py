@@ -92,7 +92,7 @@ def prompt_ui_ready() -> bool:
     try:
         result = subprocess.run([tool, "ssh-askpass-seat", "status"],
             capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=0.2, check=False)
-        return result.returncode == 0 and result.stdout.strip() == '{"version":1,"completeContext":true,"requestCleanup":true}'
+        return result.returncode == 0 and result.stdout.strip() == '{"version":2,"completeContext":true,"requestCleanup":true}'
     except OSError, ValueError, subprocess.TimeoutExpired:
         return False
 
