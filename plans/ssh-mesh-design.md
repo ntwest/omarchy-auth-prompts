@@ -7,6 +7,10 @@ whoever controls the Tailscale account or its policy could grant a shell on ever
 
 ## Goal
 
+Approved extension: [approve remote SSH logins at the owner's seat](ssh-seat-signing-design.md).
+Its private feasibility proof is complete; production implementation and installation remain pending.
+Agent forwarding remains disabled by default.
+
 From any of `omarchy-main`, `omarchy-basement` and `omarchy-legion-laptop` (was `legion-laptop` under Mint), `ssh <other>` works, with a
 YubiKey PIN + touch. Nothing else logs in: no passwords, no plain keys, no root password login.
 
