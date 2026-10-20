@@ -111,4 +111,13 @@ check(m.cardMessages({keyView: false, hint: "Touch", pin: {text: "Only 3 PIN tri
 check(m.cardMessages({pin: {text: "Last try: wrong PIN erases key's logins", level: "critical"}}),
       [{text: "Last try: wrong PIN erases key's logins", level: "error"}], "last try is an error")
 check(m.cardMessages({pin: {text: "", level: "none"}, detail: "", queue: ""}), [], "nothing to say")
+check(m.placeholder("confirm", "", false), "Enter to approve · Escape to cancel", "explicit delegated confirmation")
+;["confirm", "pin", "touch", "retry", "wait"].forEach(function(phase) {
+  check(m.cardMessages({keyView: phase === "touch", seatDetails: "Laptop → ntw@Basement · Key: owner · Seat: Main · Job: ab · Expires: tomorrow"})[0],
+        {text: "Laptop → ntw@Basement · Key: owner · Seat: Main · Job: ab · Expires: tomorrow", level: "text"}, phase + " retains complete context")
+})
+check(m.cardMessages({requestingMachine: "Main"}), [{text: "Requesting machine: Main", level: "text"}], "ordinary outer requester")
+check(m.closeMatches("aaaaaaaaaaaa", "aaaaaaaaaaaa"), true, "close own card")
+check(m.closeMatches("bbbbbbbbbbbb", "aaaaaaaaaaaa"), false, "stale cleanup preserves next card")
+check(m.closeMatches("", ""), false, "empty cleanup cannot close ordinary card")
 console.log(passed + " askpass model tests pass")

@@ -72,6 +72,7 @@ function questionFits(q, fits) {
 }
 
 function placeholder(mode, prompt, serverPrompt, fits) {
+  if (mode === "confirm") return "Enter to approve · Escape to cancel"
   if (mode === "pin") return "Security key PIN"
   var q = question(prompt, serverPrompt)
   if (!serverPrompt && PASSPHRASE.test(q)) return "SSH passphrase"
@@ -159,6 +160,8 @@ function previewQueue(entries) {
 function cardMessages(o) {
   o = o || {}
   var out = []
+  if (o.seatDetails) out.push({text: String(o.seatDetails), level: "text"})
+  else if (o.requestingMachine) out.push({text: "Requesting machine: " + String(o.requestingMachine), level: "text"})
   if (o.keyView && o.hint) out.push({text: String(o.hint), level: "muted"})
   if (o.keyView && o.finger && o.finger.level !== "none" && o.finger.text)
     out.push({text: String(o.finger.text), level: o.finger.level})
@@ -174,8 +177,13 @@ function replyPathOk(path) {
   return /^\/run\/user\/\d+\/omarchy-auth-prompts\/ssh-askpass\/r\.[0-9a-f]{12}$/.test(String(path || ""))
 }
 
+function closeMatches(current, requested) {
+  return /^[0-9a-f]{12}$/.test(String(requested || "")) && current === requested
+}
+
 if (typeof module !== "undefined" && module.exports) {
   module.exports = {
+    closeMatches: closeMatches,
     pinNote: pinNote,
     fingerNote: fingerNote,
     queueEntries: queueEntries,

@@ -97,7 +97,7 @@ def test_context_trusts_only_the_parent_ssh_entry(fake: FakeSystem, monkeypatch:
     e = tl.register("ssh", 700, "root@office-tower-omarchy", "claude (pid 1)")
     tl.update(e["seq"], pin_retries=3)
     assert askpass.context() == {"label": "root@office-tower-omarchy", "verified": True, "pinRetries": 3, "keyCount": 1,
-                                 "bio": False, "uvRetries": -1}
+                                 "bio": False, "uvRetries": -1, "requestingMachine": "", "seatDetails": "", "outerJob": "", "turnIdentity": (700, 42)}
     tl.update(e["seq"], bio=True, uv_retries=2)
     assert (askpass.context()["bio"], askpass.context()["uvRetries"]) == (True, 2)
     fake.hidraw("hidraw3", bytes([0x06, 0xD0, 0xF1]))
@@ -286,7 +286,7 @@ def test_cancel_returns_one(shell_stub: Path, monkeypatch: pytest.MonkeyPatch, c
 
 def test_no_shell_in_test_mode_without_a_stub(tmp_path: Path) -> None:
     assert askpass.main(["Enter PIN for ED25519-SK key k: "]) == 1
-    assert list((tmp_path / "rt/ssh-askpass").iterdir()) == []
+    assert [path for path in (tmp_path / "rt/ssh-askpass").iterdir() if path.name != ".nobackup"] == []
 
 
 def test_confirm_is_refused() -> None:
@@ -325,11 +325,11 @@ def test_sigterm_in_pin_mode_hides_and_removes_the_fifo(shell_stub: Path, tmp_pa
     d = tmp_path / "rt/ssh-askpass"
     wait_for(lambda: ["done"] in calls(shell_stub), "summon returned")
     assert stat.S_IMODE(d.stat().st_mode) == 0o700
-    [fifo] = list(d.iterdir())
+    [fifo] = [path for path in d.iterdir() if path.name != ".nobackup"]
     assert stat.S_IMODE(fifo.stat().st_mode) == 0o600
     proc.send_signal(signal.SIGTERM)
     assert proc.wait(timeout=10) == 1
-    assert list(d.iterdir()) == []
+    assert [path for path in d.iterdir() if path.name != ".nobackup"] == []
     assert calls(shell_stub)[-1][:3] == ["shell", "hide", "ntw.ssh-askpass"]
 
 
@@ -365,7 +365,7 @@ def test_sigterm_in_touch_mode_hides_and_exits_zero(shell_stub: Path) -> None:
 def test_reply_timeout_hides_and_removes_the_fifo(shell_stub: Path, tmp_path: Path) -> None:
     proc = spawn(PIN, STUB_LOG=str(shell_stub), OMARCHY_AUTH_ASKPASS_REPLY="0.5")
     assert proc.wait(timeout=10) == 1
-    assert list((tmp_path / "rt/ssh-askpass").iterdir()) == []
+    assert [path for path in (tmp_path / "rt/ssh-askpass").iterdir() if path.name != ".nobackup"] == []
     assert calls(shell_stub)[-1][:2] == ["shell", "hide"]
 
 
@@ -385,4 +385,4 @@ def test_failed_summon_hides(shell_stub: Path, tmp_path: Path) -> None:
     proc = spawn(PIN, STUB_LOG=str(shell_stub), SUMMON_FAIL="1")
     assert proc.wait(timeout=10) == 1
     assert [c[1] for c in calls(shell_stub) if len(c) > 1] == ["summon", "hide"]
-    assert list((tmp_path / "rt/ssh-askpass").iterdir()) == []
+    assert [path for path in (tmp_path / "rt/ssh-askpass").iterdir() if path.name != ".nobackup"] == []

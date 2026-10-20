@@ -72,6 +72,11 @@ class Entry(TypedDict):
     owners: NotRequired[list[list[int]]]    # [pid, start] of our own processes on this entry
     checking: NotRequired[bool]             # the wrong-PIN check runs inside the turn
     token: NotRequired[str]                 # the waiting notification's fixed summary token
+    requesting_machine: NotRequired[str]   # local machine, independent of onward context
+    outer_job: NotRequired[str]            # separates repeated outer process identities
+    outer_context: NotRequired[str]        # locally registered outer connection details
+    destination: NotRequired[str]          # short user@host for labelled outer cards
+    seat_context: NotRequired[str]         # immutable delegated PromptContext JSON; v1 compatible
     cancel_requested: NotRequired[bool]     # `auth-turn cancel` (a notification click)
 
 
@@ -132,7 +137,7 @@ def _valid_v1(d: dict[str, object]) -> Entry | None:
     for key in ("pin_retries", "uv_retries"):
         if key in d and type(d[key]) is not int:
             return None
-    for key in ("pin_plug", "token"):
+    for key in ("pin_plug", "token", "requesting_machine", "seat_context", "outer_context", "outer_job", "destination"):
         if key in d and not isinstance(d[key], str):
             return None
     for key in ("checking", "cancel_requested", "bio"):
@@ -399,16 +404,38 @@ class TurnList:
         self._write(self.dir / ".seq", str(current + 1))
         return current + 1
 
-    def register(self, kind: Kind, pid: int, label: str, requester: str) -> Entry:
+    def register(self, kind: Kind, pid: int, label: str, requester: str, *,
+                 requesting_machine: str = "", seat_context: str = "",
+                 outer_context: str = "", outer_job: str = "", destination: str = "",
+                 expected_start: int | None = None,
+                 cleanup_owner: tuple[int, int] | None = None) -> Entry:
         proc = procs.stat(pid)
-        if proc is None:
+        if proc is None or (expected_start is not None and proc.start != expected_start):
             raise ProcessLookupError(pid)
         with self.locked():
             seq = self._next_seq()
             entry: Entry = {"v": VERSION, "seq": seq, "kind": kind, "state": "waiting",
                             "label": clean(label), "requester": clean(requester),
                             "pid": pid, "pid_start": proc.start}
-            self._write(self._path(seq), json.dumps(entry))
+            if cleanup_owner is not None:
+                if not procs.alive(*cleanup_owner):
+                    raise ProcessLookupError(cleanup_owner[0])
+                entry["owners"] = [list(cleanup_owner)]
+                entry["checking"] = True
+            if requesting_machine:
+                entry["requesting_machine"] = clean(requesting_machine)
+            if outer_context:
+                entry["outer_context"] = outer_context
+                entry["outer_job"] = outer_job
+                entry["destination"] = clean(destination)
+                entry["label"] = clean(label, 1800)
+            if seat_context:
+                entry["seat_context"] = seat_context
+                entry["label"] = clean(label, 1800)
+            encoded = json.dumps(entry)
+            if len(encoded.encode()) > MAX_ENTRY_BYTES - 256:
+                raise ValueError("turn context exceeds compatible queue entry limit")
+            self._write(self._path(seq), encoded)
         return entry
 
     def _claim_link(self, program: str) -> Entry | None:
@@ -493,11 +520,11 @@ class TurnList:
             return entry
 
     def request_cancel(self, seq: int, start: int) -> bool:
-        """`auth-turn cancel`: mark a still-waiting entry (pid start time checked) for its owner to
-        cancel. False when it has its turn, has ended, or is another process's."""
+        """Request cancellation with PID/start checks. Ordinary entries must still be waiting;
+        labelled seat/outer entries also accept cancellation during their active prompt."""
         with self.locked():
             entry = read_entry(self._path(seq))
-            if entry is None or entry["pid_start"] != start or entry["state"] != "waiting":
+            if entry is None or entry["pid_start"] != start or (entry["state"] != "waiting" and not (entry["kind"] == "ssh" and ("seat_context" in entry or "outer_context" in entry))):
                 return False
             if entry["kind"] == "polkit" and is_tombstone(entry):
                 return False
@@ -621,7 +648,8 @@ def wait_turn(tl: TurnList, seq: int, *, timeout: float,
               verdict: Callable[[AnyEntry, list[AnyEntry]], Verdict] = ready,
               poll: float | None = None, clock: Callable[[], float] = time.monotonic,
               sleep: Callable[[float], None] = time.sleep,
-              on_wait: Callable[[Verdict, float], None] | None = None) -> Outcome:
+              on_wait: Callable[[Verdict, float], None] | None = None,
+              cancelled: Callable[[], bool] | None = None) -> Outcome:
     """Wait until `verdict` says `seq` may go; then mark it active.
 
     "gone": the entry disappeared (its process died, or someone removed it). "cancelled": a cancel
@@ -630,6 +658,8 @@ def wait_turn(tl: TurnList, seq: int, *, timeout: float,
     interval = settings.seconds("waiter_poll") if poll is None else poll
     started = clock()
     while True:
+        if cancelled is not None and cancelled():
+            return "cancelled"
         entries = tl.live()
         me = next((e for e in entries if e["seq"] == seq), None)
         if me is None:
@@ -638,6 +668,8 @@ def wait_turn(tl: TurnList, seq: int, *, timeout: float,
             return "cancelled"
         v = verdict(me, entries)
         if v.ready:
+            if cancelled is not None and cancelled():
+                return "cancelled"
             if not tl.update(seq, state="active"):
                 return "gone"
             return "turn"

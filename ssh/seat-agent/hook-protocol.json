@@ -50,5 +50,7 @@
   "terminal": "completed or failed: one-way event after notifier and request-local PIN cleanup, same immutable identity/context, no reply; release turn on terminal event or callback EOF/agent death",
   "terminal_timeout_ms": 100,
   "terminal_deadline": "independent bounded cleanup send deadline, including after job expiry; no signature released after expiry",
-  "channel_failure": "malformed or partial callback exchanges immediately poison the channel and deny further signing; agent closes it only after notifier and request-local PIN cleanup; supervisor releases resources on EOF"
+  "channel_failure": "malformed or partial callback exchanges immediately poison the channel and deny further signing; agent closes it only after notifier and request-local PIN cleanup; supervisor releases resources on EOF",
+  "prepare_timeout_seconds": 120,
+  "prepare_timeout": "Initial queue admission only; supervisor polls cancellation and job expiry; subsequent events retain timeout_seconds"
 }

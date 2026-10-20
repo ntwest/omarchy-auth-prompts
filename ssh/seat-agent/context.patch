@@ -63,7 +63,7 @@
 +	unsigned long long millis;
 +	u_char header[4];
 +	size_t len;
-+	double deadline = monotime_double() + 2.0;
++	double deadline = monotime_double() + (strcmp(phase, "prepare") == 0 ? 120.0 : 2.0);
 +	int result = -1, valid_reply = 0;
 +	if (seat_broken || seat_fd == -1 ||
 +	    (*expires > 0 && monotime_double() >= *expires))

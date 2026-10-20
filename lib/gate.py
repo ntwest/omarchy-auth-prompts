@@ -137,7 +137,7 @@ def _gate(fallback_label: str, tl: TurnList, turn_timeout: float) -> None:
         return
     label = label_for(resolved, fallback_label)
     who = describe(ssh.ppid)
-    seq = tl.register("ssh", ssh.pid, label, who)["seq"]
+    seq = tl.register("ssh", ssh.pid, label, who, requesting_machine=socket.gethostname())["seq"]
     try:
         _log(seq, ssh, label)
         me = procs.stat(os.getpid())

@@ -220,7 +220,7 @@ class WaitingNotice:
             t.join(timeout)
         self._pending = [t for t in self._pending if t.is_alive()]
 
-    def update(self, waited: float, summary: str, body: str) -> None:
+    def update(self, waited: float, summary: str, body: str, *, body_max: int = 400) -> None:
         """Called on every poll while waiting; posts once the grace is over, then only on change."""
         if waited < self.grace or (summary, body) == self.shown:
             return
@@ -231,7 +231,8 @@ class WaitingNotice:
         if not self.attempted:
             self._mark()
         self.attempted = True
-        if self.send(summary, body, urgency="critical", click=self.click) is None:
+        limits = {} if body_max == 400 else {"body_max": body_max}
+        if self.send(summary, body, urgency="critical", click=self.click, **limits) is None:
             if not self.failed:
                 events.record("notify-failed", summary, "", "the waiting notification could not be sent")
             self.failed = True

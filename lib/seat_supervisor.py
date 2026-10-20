@@ -14,14 +14,26 @@ import subprocess
 import tempfile
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol
 
+import events
+import notices
 import procs
 import settings
-from seat_context import ContextStore, PromptContext
+import waiting
+from seat_context import (
+    ContextStore,
+    OuterContext,
+    PromptContext,
+    delegated_identity,
+    outer_identity,
+    prompt_ui_ready,
+    reply_fifo,
+)
 from seat_policy import JobPolicy, Json, quote_command
+from turns import LockTimeout, TurnList, ready, wait_turn
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
@@ -150,6 +162,196 @@ class DenyHooks:
 
     def cancel(self) -> None:
         return None
+
+
+LOCK_FLAGS = ("locked", "requested", "pending", "sessionLocked", "secure")
+
+
+def seat_unlocked() -> bool:
+    """Installed lock IPC contract: unknown state is a refusal, never an unlocked seat."""
+    tool = settings.tool("omarchy-shell")
+    if tool is None:
+        return False
+    try:
+        result = subprocess.run([tool, "lock", "status"], capture_output=True, text=True,
+                                stdin=subprocess.DEVNULL, timeout=0.2, check=False)
+        if result.returncode != 0 or len(result.stdout) > 16384:
+            return False
+        def unique(pairs: list[tuple[str, Json]]) -> dict[str, Json]:
+            fields: dict[str, Json] = {}
+            for key, item in pairs:
+                if key in fields:
+                    raise ValueError("duplicate lock status field")
+                fields[key] = item
+            return fields
+
+        value: Json = json.loads(result.stdout, object_pairs_hook=unique)
+        return isinstance(value, dict) and all(value.get(flag) is False for flag in LOCK_FLAGS)
+    except OSError, ValueError, subprocess.TimeoutExpired:
+        return False
+
+
+def _close_prompt(identity: str) -> None:
+    """Called after notifier/agent cleanup, while still holding the shared turn."""
+    fifo = reply_fifo(identity)
+    try:
+        mode = fifo.lstat()
+    except FileNotFoundError:
+        mode = None
+    if mode is not None and stat.S_ISFIFO(mode.st_mode) and mode.st_uid == os.getuid() and not mode.st_mode & 0o077:
+        fifo.unlink()
+    tool = settings.tool("omarchy-shell")
+    if tool is not None:
+        try:
+            subprocess.run([tool, "shell", "summon", "ntw.ssh-askpass", json.dumps({"action": "close", "requestKey": reply_fifo(identity).name.removeprefix("r.")})],
+                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL, timeout=0.2, check=False)
+        except OSError, subprocess.TimeoutExpired:
+            # IPC loss is already cancellation; a disconnected shell cannot acknowledge hiding.
+            return
+
+
+class SeatHooks:
+    """A v1 SSH turn whose live owner is the private agent, through terminal cleanup."""
+
+    def __init__(self) -> None:
+        self.turns: TurnList = TurnList(lock_wait=0.1)
+        self.context: PromptContext | None = None
+        self.seq: int | None = None
+        self.stopped: bool = False
+        self.external_cancel: Callable[[], bool] = lambda: False
+        self.pin_seen: bool = False
+
+    def bind(self, cancelled: Callable[[], bool]) -> None:
+        self.external_cancel = cancelled
+
+    def interrupted(self) -> bool:
+        context = self.context
+        if (self.stopped or self.external_cancel() or not seat_unlocked()
+                or (context is not None and (time.monotonic() >= context.deadline
+                    or not procs.alive(context.agent_pid, context.agent_start)))):
+            self.stopped = True
+        if self.seq is not None:
+            entry = self.turns.get(self.seq)
+            if entry is None or entry.get("cancel_requested", False):
+                self.stopped = True
+        return self.stopped
+
+    def phase(self, context: PromptContext, phase: str) -> bool:
+        try:
+            if (self.interrupted() or time.monotonic() >= context.deadline
+                    or not procs.alive(context.agent_pid, context.agent_start)):
+                return False
+            if phase != "prepare":
+                if phase == "pin":
+                    self.pin_seen = True
+                return self.context == context and self.seq is not None
+            if self.context is not None or self.seq is not None or not prompt_ui_ready():
+                return False
+            owner = procs.stat(os.getpid())
+            if owner is None:
+                return False
+            self.context = context
+            entry = self.turns.register("ssh", context.agent_pid, context.label(), context.requester,
+                                        requesting_machine=context.requester,
+                                        seat_context=json.dumps(asdict(context), separators=(",", ":")),
+                                        expected_start=context.agent_start, cleanup_owner=(owner.pid, owner.start))
+            self.seq = entry["seq"]
+            token = notices.new_token()
+            if not self.turns.update(self.seq, token=token):
+                return False
+            outcome, _ = waiting.wait_for_turn(
+                self.turns, self.seq, token=token,
+                click=[str(Path(__file__).resolve().parent.parent / "bin/auth-turn"), "cancel", "--seq", str(self.seq), "--start", str(context.agent_start)],
+                timeout=min(120.0, settings.seconds("turn_timeout"), max(0.0, context.deadline - time.monotonic())),
+                line=lambda verdict: notices.gate_line(context.label(), verdict),
+                ready=ready, wait_turn=wait_turn, cancelled=self.interrupted)
+            if outcome != "turn":
+                self.stopped = True
+            return outcome == "turn" and not self.interrupted()
+        except OSError, LockTimeout, ValueError:
+            self.stopped = True
+            return False
+
+    def terminal(self, context: PromptContext, success: bool) -> None:
+        if self.context is None and self.seq is None:
+            return
+        if self.context != context:
+            raise ValueError("terminal context does not own the turn")
+        if not success and self.pin_seen and not self.interrupted():
+            events.event("ssh-seat-failed", "SSH signing failed after PIN entry", context.label(),
+                         context.requester, detail="Retry requires a new confirmation. Check the PIN before trying again.", context_max=1800)
+        self._release()
+
+    def _release(self) -> None:
+        if self.context is not None:
+            _close_prompt(delegated_identity(self.context))
+        if self.seq is not None:
+            self.turns.remove(self.seq)
+        self.seq = None
+        self.context = None
+        self.pin_seen = False
+
+    def cancel(self) -> None:
+        self.stopped = True
+        self._release()
+
+
+class OuterTurn:
+    """Admit a blocked outer SSH process; caller releases after authenticated readiness.
+
+    Caller MUST keep the process behind its exec barrier until admit returns True, and
+    kill its owned process group before close on failure. No watchdog owns this turn.
+    """
+
+    def __init__(self, policy: JobPolicy, pid: int, start: int) -> None:
+        self.context: OuterContext = OuterContext(pid, start, policy.seat.name, "ntw",
+            policy.requester.name, policy.key.label, policy.seat.name, policy.job_id,
+            policy.deadline, policy.description)
+        self.turns: TurnList = TurnList(lock_wait=0.1)
+        self.seq: int | None = None
+        self.stopped: bool = False
+
+    def interrupted(self, cancelled: Callable[[], bool]) -> bool:
+        ctx = self.context
+        if (self.stopped or cancelled() or time.monotonic() >= ctx.deadline
+                or not procs.alive(ctx.pid, ctx.start) or not seat_unlocked()):
+            self.stopped = True
+        if self.seq is not None:
+            entry = self.turns.get(self.seq)
+            if entry is None or entry.get("cancel_requested", False):
+                self.stopped = True
+        return self.stopped
+
+    def admit(self, cancelled: Callable[[], bool]) -> bool:
+        ctx = self.context
+        try:
+            if self.seq is not None or self.interrupted(cancelled) or not prompt_ui_ready():
+                return False
+            owner = procs.stat(os.getpid())
+            if owner is None:
+                return False
+            entry = self.turns.register("ssh", ctx.pid, ctx.label(), ctx.requester,
+                requesting_machine=ctx.requester, outer_context=json.dumps(asdict(ctx), separators=(",", ":")), outer_job=ctx.job_id,
+                destination=f"{ctx.user}@{ctx.destination}", expected_start=ctx.start, cleanup_owner=(owner.pid, owner.start))
+            self.seq = entry["seq"]
+            outcome, _ = waiting.wait_for_turn(self.turns, self.seq, token=notices.new_token(),
+                click=[str(Path(__file__).resolve().parent.parent / "bin/auth-turn"), "cancel", "--seq", str(self.seq), "--start", str(ctx.start)],
+                timeout=min(120.0, max(0.0, ctx.deadline - time.monotonic())),
+                line=lambda verdict: notices.gate_line(ctx.label(), verdict), ready=ready, wait_turn=wait_turn,
+                cancelled=lambda: self.interrupted(cancelled))
+            return outcome == "turn" and not self.interrupted(cancelled)
+        except OSError, LockTimeout, ValueError:
+            self.stopped = True
+            return False
+
+    def close(self) -> None:
+        if self.seq is not None:
+            _close_prompt(outer_identity(self.context.job_id, self.context.pid, self.context.start))
+        if self.seq is not None:
+            self.turns.remove(self.seq)
+        self.seq = None
+        self.stopped = True
 
 
 class HookSession:
@@ -347,6 +549,9 @@ class SeatSupervisor:
         self.hooks: AdmissionHooks = hooks or DenyHooks()
         self.cancelled: bool = False
 
+    def _interrupted(self) -> bool:
+        return self.cancelled or (isinstance(self.hooks, SeatHooks) and self.hooks.interrupted())
+
     def cancel(self) -> None:
         self.cancelled = True
 
@@ -385,7 +590,7 @@ class SeatSupervisor:
             raise RuntimeError(
                 "isolated seat agent, key loader and askpass tools are required"
             )
-        if time.monotonic() >= policy.deadline or self.cancelled:
+        if time.monotonic() >= policy.deadline or self._interrupted():
             return 124
         handle = policy.key.validate_handle()
         root = settings.runtime_dir()
@@ -459,6 +664,7 @@ class SeatSupervisor:
         pins.chmod(0o600)
         owned: list[OwnedProcess] = []
         session: HookSession | None = None
+        remote_owner: OwnedProcess | None = None
         parent, child = socket.socketpair()
         listener = socket.socket(socket.AF_UNIX)
         selector = selectors.DefaultSelector()
@@ -487,19 +693,21 @@ class SeatSupervisor:
             identity = OwnedProcess.record(agent)
             owned.append(identity)
             child.close()
+            if isinstance(self.hooks, SeatHooks):
+                self.hooks.bind(lambda: self.cancelled or _callback_lost(parent) or identity.exited() or (remote_owner is not None and remote_owner.exited()))
             session = HookSession(
                 policy,
                 agent.pid,
                 identity.start,
                 store,
                 self.hooks,
-                lambda: self.cancelled,
+                self._interrupted,
             )
             startup_deadline = min(policy.deadline, time.monotonic() + 5)
             while not agent_socket.exists():
                 if (
                     identity.exited()
-                    or self.cancelled
+                    or self._interrupted()
                     or time.monotonic() >= startup_deadline
                 ):
                     raise RuntimeError("private seat agent failed to become ready")
@@ -536,7 +744,7 @@ class SeatSupervisor:
                         "private seat agent callback disconnected while loading key"
                     )
                 if (
-                    self.cancelled
+                    self._interrupted()
                     or time.monotonic() >= policy.deadline
                     or identity.exited()
                 ):
@@ -555,13 +763,14 @@ class SeatSupervisor:
                 transport.start(policy, command, agent_socket, runtime, env)
             )
             owned.append(remote)
+            remote_owner = remote
             selector.register(parent, selectors.EVENT_READ, "hook")
             selector.register(listener, selectors.EVENT_READ, "context")
             parent.setblocking(False)
             buffered = bytearray()
             frame_deadline: float | None = None
             while True:
-                if self.cancelled or time.monotonic() >= policy.deadline:
+                if self._interrupted() or time.monotonic() >= policy.deadline:
                     return 124
                 if frame_deadline is not None and time.monotonic() >= frame_deadline:
                     raise RuntimeError("private seat agent callback stalled")
@@ -590,7 +799,7 @@ class SeatSupervisor:
                                 connection,
                                 deadline=policy.deadline,
                                 cancelled=lambda: (
-                                    self.cancelled or _callback_lost(parent)
+                                    self._interrupted() or _callback_lost(parent)
                                 ),
                             )
                         continue
@@ -612,7 +821,10 @@ class SeatSupervisor:
                         reply = session.receive(raw)
                         if reply is not None:
                             parent.settimeout(0.2)
-                            parent.sendall(struct.pack(">I", len(reply)) + reply)
+                            try:
+                                parent.sendall(struct.pack(">I", len(reply)) + reply)
+                            except OSError as error:
+                                raise RuntimeError("private seat agent callback disconnected during reply") from error
                             parent.setblocking(False)
         finally:
             # Stop job/key loader first; kill agent and notifier descendants before releasing turn.

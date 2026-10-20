@@ -24,6 +24,13 @@ import "InstallPaths.js" as InstallPaths
 Item {
   id: root
 
+  IpcHandler {
+    target: "ssh-askpass-seat"
+    function status(): string {
+      return JSON.stringify({version: 1, completeContext: true, requestCleanup: true})
+    }
+  }
+
   // Injected by the Omarchy plugin host.
   property var shell: null
   property var manifest: null
@@ -52,6 +59,9 @@ Item {
   property string mode: "pin"
   property string prompt: ""
   property string label: ""
+  property string requestingMachine: ""
+  property string seatDetails: ""
+  property string requestKey: ""
   // The label came from the ssh's turn entry; false: "unverified host" and the warning box.
   property bool verified: false
   // A prompt the server sent (keyboard-interactive): shown as text, never in PIN mode.
@@ -121,7 +131,7 @@ Item {
   readonly property var messages: AskpassModel.cardMessages({keyView: keyView, hint: touchHint,
                                                               finger: fingerNoteShown ? fingerInfo : null,
                                                               pin: pinNoteShown ? pinInfo : null,
-                                                              detail: promptDetail, queue: queueText})
+                                                              detail: promptDetail, queue: queueText, seatDetails: seatDetails, requestingMachine: requestingMachine})
 
   function glyphFromSetting(value, fallback) {
     var s = String(value || "").trim()
@@ -153,12 +163,19 @@ Item {
   function open(payloadJson) {
     var p = ({})
     try { p = JSON.parse(payloadJson || "{}") || ({}) } catch (e) { p = ({}) }
+    if (p.action === "close") {
+      if (AskpassModel.closeMatches(requestKey, p.requestKey)) dismiss()
+      return
+    }
+    requestKey = /^[0-9a-f]{12}$/.test(String(p.requestKey || "")) ? String(p.requestKey) : ""
     // A new request replaces any unanswered one; tell its askpass it was cancelled.
     if (opened && replyPath && !submitted) reply("CANCEL")
     var m = String(p.mode || "pin")
-    mode = ["pin", "text", "touch"].indexOf(m) === -1 ? "pin" : m
+    mode = ["pin", "text", "touch", "confirm"].indexOf(m) === -1 ? "pin" : m
     prompt = boundedLines(p.prompt, 1700)
     label = bounded(p.label, 120)
+    requestingMachine = bounded(p.requestingMachine, 120)
+    seatDetails = bounded(p.seatDetails, 1800)
     verified = p.verified === true
     kind = p.kind === "git" ? "git" : "ssh"
     serverPrompt = p.serverPrompt === true
@@ -174,8 +191,8 @@ Item {
     labelStyleOverride = ["reverse", "plain"].indexOf(String(p.labelStyle || "")) === -1 ? "" : String(p.labelStyle)
     preview = p.preview === true
     previewOpts = AskpassModel.previewOptions(preview ? p : {})
-    replyPath = mode === "touch" || preview ? "" : String(p.reply || "")
-    if (mode !== "touch" && !preview && !AskpassModel.replyPathOk(replyPath)) {
+    replyPath = preview ? "" : String(p.reply || "")
+    if (!preview && (mode !== "touch" || replyPath) && !AskpassModel.replyPathOk(replyPath)) {
       console.warn("ntw.ssh-askpass: refusing reply path", replyPath)
       replyPath = ""
       return
@@ -218,7 +235,7 @@ Item {
   function submitResponse() {
     if (touchMode || submitted || preview) return
     submitted = true
-    reply("OK:" + answerInput.text)
+    reply("OK:" + (mode === "confirm" ? "yes" : answerInput.text))
     answerInput.text = ""
     var then = AskpassModel.afterSubmit(mode, nextPrompt)
     if (then.view === "close") {
@@ -403,7 +420,7 @@ Item {
             passwordCharacter: "•"
             color: root.foreground
             cursorVisible: activeFocus && !root.submitted
-            readOnly: root.submitted || root.preview
+            readOnly: root.submitted || root.preview || root.mode === "confirm"
             enabled: root.opened
             onAccepted: root.submitResponse()
             Keys.onPressed: function(event) {

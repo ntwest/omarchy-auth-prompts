@@ -92,7 +92,7 @@ def test_broken_channel_prevents_sk_call(tmp_path: Path) -> None:
 
 def test_callback_timeout_prevents_sk_call(tmp_path: Path) -> None:
     with create_lab(tmp_path) as lab:
-        lab.stall_phase = "prepare"
+        lab.stall_phase = "confirm"
         lab.load("sk")
         assert lab.login(key="sk").returncode != 0
         assert not (tmp_path / "sk-calls").exists()
@@ -415,3 +415,23 @@ def test_broken_finish_keeps_turn_through_notifier_cleanup(
         calls = (tmp_path / "sk-calls").read_text()
         assert lab.login(key="sk").returncode != 0
         assert (tmp_path / "sk-calls").read_text() == calls
+
+
+def test_initial_prepare_can_wait_longer_than_two_seconds(tmp_path: Path) -> None:
+    with create_lab(tmp_path) as lab:
+        lab.stall_phase = "prepare"
+        lab.load("sk")
+        started = time.monotonic()
+        assert lab.login(key="sk").returncode == 0
+        assert time.monotonic() - started > 2.0
+        assert (tmp_path / "sk-calls").exists()
+        assert lab.messages[-1]["phase"] == "completed"
+
+
+def test_queued_prepare_expiry_never_calls_provider(tmp_path: Path) -> None:
+    with create_lab(tmp_path) as lab:
+        lab.stall_phase = "prepare"
+        lab.lifetime = 0.1
+        lab.load("sk")
+        assert lab.login(key="sk").returncode != 0
+        assert not (tmp_path / "sk-calls").exists()
