@@ -39,7 +39,7 @@ def test_wrong_request_id_is_denied(tmp_path: Path) -> None:
         assert not (tmp_path / "sk-calls").exists()
 
 
-def test_expiry_during_signing_discards_signature(tmp_path: Path) -> None:
+def test_expiry_during_final_approval_discards_signature(tmp_path: Path) -> None:
     with create_lab(tmp_path) as lab:
         lab.load()
         lab.lifetime = 0.1
@@ -124,3 +124,28 @@ def test_mismatched_agent_pid_is_denied(tmp_path: Path) -> None:
         lab.load("sk")
         assert lab.login(key="sk").returncode != 0
         assert not (tmp_path / "sk-calls").exists()
+
+
+def test_expiry_during_dummy_signing_discards_signature(tmp_path: Path) -> None:
+    with create_lab(tmp_path, dummy_delay=0.3) as lab:
+        lab.load("sk")
+        lab.lifetime = 0.15
+        assert lab.login(key="sk").returncode != 0
+        assert "pin" in (tmp_path / "sk-calls").read_text().splitlines()
+
+
+def test_expiry_during_confirmation_prevents_sk_call(tmp_path: Path) -> None:
+    with create_lab(tmp_path, confirm_delay=0.3) as lab:
+        lab.load("sk")
+        lab.lifetime = 0.15
+        assert lab.login(key="sk").returncode != 0
+        assert not (tmp_path / "sk-calls").exists()
+
+
+def test_expiry_during_notifier_cleanup_discards_signature(tmp_path: Path) -> None:
+    with create_lab(tmp_path, dummy_no_pin=True, dummy_delay=0.05, notifier_delay=0.6) as lab:
+        lab.load("sk")
+        lab.lifetime = 0.3
+        assert lab.login(key="sk").returncode != 0
+        assert (tmp_path / "sk-calls").read_text().splitlines() == ["no-pin"]
+        assert "finish" in [message["phase"] for message in lab.messages]

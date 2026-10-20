@@ -8,7 +8,7 @@
  #include <stddef.h>
  #include <stdarg.h>
  
-@@ -486,6 +487,13 @@
+@@ -486,6 +487,18 @@
  	SHA2_CTX ctx;
  	uint8_t message[32];
  
@@ -17,8 +17,13 @@
 +		FILE *log = fopen(getenv("SEAT_DUMMY_LOG"), "a");
 +		if (log != NULL) { fputs(pin == NULL ? "no-pin\n" : "pin\n", log); fclose(log); }
 +	}
-+	if (pin == NULL || strcmp(pin, "1234") != 0)
++	if ((pin == NULL || strcmp(pin, "1234") != 0) && getenv("SEAT_DUMMY_NO_PIN") == NULL)
 +		return SSH_SK_ERR_PIN_REQUIRED;
++	if (getenv("SEAT_DUMMY_DELAY_US") != NULL) {
++		unsigned long delay = strtoul(getenv("SEAT_DUMMY_DELAY_US"), NULL, 10);
++		if (delay > 0 && delay <= 1000000)
++			usleep((useconds_t)delay);
++	}
  	if (sign_response == NULL) {
  		skdebug(__func__, "sign_response == NULL");
  		goto out;

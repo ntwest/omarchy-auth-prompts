@@ -138,7 +138,8 @@ class Lab:
 
 
 @contextlib.contextmanager
-def create_lab(path: Path) -> Generator[Lab]:
+def create_lab(path: Path, *, dummy_delay: float = 0.0, dummy_no_pin: bool = False,
+               notifier_delay: float = 0.0, confirm_delay: float = 0.0) -> Generator[Lab]:
     if os.environ.get("OMARCHY_SEAT_AGENT_LAB") != "1":
         pytest.skip("private agent integration runs with make test-seat-agent")
     assert (BUILD / "omarchy-seat-agent").is_file(), "build private agent first"
@@ -146,9 +147,13 @@ def create_lab(path: Path) -> Generator[Lab]:
     env = {"PATH": "/usr/bin:/bin", "HOME": str(path), "USER": getpass.getuser(),
            "SSH_AUTH_SOCK": str(path / "agent"), "SSH_ASKPASS_REQUIRE": "force",
            "SSH_ASKPASS": str(path / "askpass"), "SSH_SK_HELPER": str(SOURCE / "ssh-sk-helper"),
-           "SEAT_DUMMY_LOG": str(path / "sk-calls"), "SEAT_PROMPT_LOG": str(path / "prompts")}
+           "SEAT_DUMMY_LOG": str(path / "sk-calls"), "SEAT_PROMPT_LOG": str(path / "prompts"),
+           "SEAT_DUMMY_DELAY_US": str(int(dummy_delay * 1000000)),
+           "SEAT_NOTIFIER_DELAY": str(notifier_delay), "SEAT_CONFIRM_DELAY": str(confirm_delay)}
+    if dummy_no_pin:
+        env["SEAT_DUMMY_NO_PIN"] = "1"
     askpass = path / "askpass"
-    askpass.write_text('#!/bin/sh\nprintf "%s %s\\n" "$SSH_SEAT_REQUEST" "$SSH_ASKPASS_PROMPT" >> "$SEAT_PROMPT_LOG"\ncase "$SSH_ASKPASS_PROMPT" in confirm) printf "yes\\n" ;; *) printf "1234\\n" ;; esac\n')
+    askpass.write_text('#!/bin/sh\nprintf "%s %s\\n" "$SSH_SEAT_REQUEST" "$SSH_ASKPASS_PROMPT" >> "$SEAT_PROMPT_LOG"\ncase "$SSH_ASKPASS_PROMPT" in confirm) sleep "$SEAT_CONFIRM_DELAY"; printf "yes\\n" ;; none) trap "" TERM; sleep "$SEAT_NOTIFIER_DELAY" ;; *) printf "1234\\n" ;; esac\n')
     askpass.chmod(0o700)
     for name in ("host-r", "host-d", "outer", "software"):
         done = run(["/usr/bin/ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(path / name)], env)

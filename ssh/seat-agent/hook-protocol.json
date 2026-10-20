@@ -16,7 +16,7 @@
   "phases": ["prepare", "confirm", "touch", "pin", "finish"],
   "finish": "signature ready, not evidence of a successful login; requires final approval before response",
   "reply_example": {"v": 1, "request": "128-bit-hex", "decision": "allow", "deadline_ms": 12345678},
-  "reply_encoding": "canonical compact JSON in exactly the example field order; decimal monotonic deadline in milliseconds; deny or any nonmatching encoding fails closed",
+  "reply_encoding": "expected compact JSON in the example field order, with a decimal monotonic deadline in milliseconds; deny fails closed. Proof parser limitation: some noncanonical decimal forms and embedded-NUL suffixes are accepted; production must validate the complete canonical frame",
   "deadline": "first allow pins the deadline for this request; later allows must match; agent checks its own clock before releasing signature",
   "prompt_context": "SSH_SEAT_REQUEST is an opaque lookup ID inherited by the agent's private askpass, never authoritative remote display text",
   "pin": "never in this protocol; existing upstream request-local PIN handling remains unchanged",

@@ -193,7 +193,7 @@
  		if (id->key->sk_flags & SSH_SK_USER_PRESENCE_REQD) {
  			notifier = notify_start(0,
  			    "Confirm user presence for key %s %s%s%s",
-@@ -952,18 +1115,26 @@
+@@ -952,23 +1115,34 @@
  		    r == SSH_ERR_KEY_WRONG_PASSPHRASE) {
  			notify_complete(notifier, NULL);
  			notifier = NULL;
@@ -221,7 +221,15 @@
  	/* Success */
  	ok = 0;
  	debug_f("good signature");
-@@ -988,6 +1159,8 @@
+  send:
+ 	notify_complete(notifier, "User presence confirmed");
++	/* Notifier cleanup can block past the final admission deadline. */
++	if (ok == 0 && monotime_double() >= seat_expires)
++		ok = -1;
+ 
+ 	if (ok == 0) {
+ 		if ((r = sshbuf_put_u8(msg, SSH2_AGENT_SIGN_RESPONSE)) != 0 ||
+@@ -988,6 +1162,8 @@
  	free(fp);
  	free(signature);
  	free(sig_dest);
@@ -230,7 +238,7 @@
  	free(user);
  	free(prompt);
  	if (pin != NULL)
-@@ -2316,7 +2489,11 @@
+@@ -2316,7 +2492,11 @@
  			k_flag++;
  			break;
  		case 'O':
@@ -243,7 +251,7 @@
  				restrict_websafe = 0;
  			else if (strcmp(optarg, "allow-remote-pkcs11") == 0)
  				remote_add_provider = 1;
-@@ -2500,7 +2677,10 @@
+@@ -2500,7 +2680,10 @@
  		umask(prev_mask);
  	}
  
