@@ -364,3 +364,54 @@ def test_production_startup_accepts_reviewed_artifacts(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     startup_check(tmp_path, monkeypatch)
+
+
+@pytest.mark.parametrize("failure", ["malformed", "timeout"])
+def test_broken_finish_keeps_turn_through_notifier_cleanup(
+    tmp_path: Path, failure: str
+) -> None:
+    with create_lab(
+        tmp_path,
+        dummy_no_pin=True,
+        dummy_delay=0.2,
+        notifier_delay=1.0 if failure == "malformed" else 3.5,
+    ) as lab:
+        lab.load("sk")
+        if failure == "malformed":
+            lab.raw_reply = b"{}"
+            lab.raw_reply_phase = "finish"
+        else:
+            lab.drop_reply_phase = "finish"
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            login = pool.submit(lab.login, key="sk")
+            deadline = time.monotonic() + 5
+            while not any(message["phase"] == "finish" for message in lab.messages):
+                assert not login.done(), "login must reach the delayed cleanup path"
+                assert time.monotonic() < deadline, lab.messages
+                time.sleep(0.005)
+            request = lab.messages[0]["request"]
+            cleanup = tmp_path / "notifier-done"
+            assert not cleanup.exists()
+            while not cleanup.exists():
+                assert lab.turn_owner == request, (
+                    "callback EOF released the turn before notifier cleanup"
+                )
+                assert not login.done(), "login returned before notifier cleanup"
+                assert lab.processes[0].poll() is None
+                assert time.monotonic() < deadline
+                time.sleep(0.005)
+            assert login.result(timeout=5).returncode != 0
+        deadline = time.monotonic() + 1
+        while lab.turn_owner is not None and time.monotonic() < deadline:
+            time.sleep(0.005)
+        assert lab.turn_owner is None
+        assert lab.processes[0].poll() is None
+        assert [message["phase"] for message in lab.messages] == [
+            "prepare",
+            "confirm",
+            "touch",
+            "finish",
+        ]
+        calls = (tmp_path / "sk-calls").read_text()
+        assert lab.login(key="sk").returncode != 0
+        assert (tmp_path / "sk-calls").read_text() == calls

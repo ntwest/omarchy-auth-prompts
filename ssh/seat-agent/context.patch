@@ -1,11 +1,12 @@
 --- a/ssh-agent.c
 +++ b/ssh-agent.c
-@@ -837,6 +837,201 @@
+@@ -837,6 +837,205 @@
  	return 0;
  }
  
 +/* Private seat-signing hook. Upstream crypto checks stay authoritative. */
 +static int seat_fd = -1;
++static int seat_broken;
 +static char seat_job[33];
 +static unsigned long long seat_start;
 +
@@ -64,7 +65,8 @@
 +	size_t len;
 +	double deadline = monotime_double() + 2.0;
 +	int result = -1, valid_reply = 0;
-+	if (seat_fd == -1 || (*expires > 0 && monotime_double() >= *expires))
++	if (seat_broken || seat_fd == -1 ||
++	    (*expires > 0 && monotime_double() >= *expires))
 +		return -1;
 +	if (*expires > 0 && *expires < deadline)
 +		deadline = *expires;
@@ -111,11 +113,9 @@
 +	result = 0;
 + out:
 +	free(message);
-+	if (!valid_reply && seat_fd != -1) {
-+		/* A partial or malformed exchange cannot be safely reused. */
-+		close(seat_fd);
-+		seat_fd = -1;
-+	}
++	/* Poison immediately; EOF must wait until notifier/PIN cleanup. */
++	if (!valid_reply)
++		seat_broken = 1;
 +	return result;
 +}
 +
@@ -128,6 +128,10 @@
 +	size_t len;
 +	int result;
 +	double deadline = monotime_double() + 0.1;
++	if (seat_broken && seat_fd != -1) {
++		close(seat_fd);
++		seat_fd = -1;
++	}
 +	if (seat_fd == -1)
 +		return -1;
 +	xasprintf(&message, "{\"v\":1,\"job\":\"%s\",\"request\":\"%s\","
@@ -202,7 +206,7 @@
  /* ssh2 only */
  static void
  process_sign_request2(SocketEntry *e)
-@@ -846,7 +1041,10 @@
+@@ -846,7 +1045,10 @@
  	u_int compat = 0, flags;
  	int r, ok = -1, retried = 0;
  	char *fp = NULL, *pin = NULL, *prompt = NULL;
@@ -214,7 +218,7 @@
  	const char *fwd_host = NULL, *dest_host = NULL;
  	struct sshbuf *msg = NULL, *data = NULL, *sid = NULL;
  	struct sshkey *key = NULL, *hostkey = NULL;
-@@ -923,6 +1121,15 @@
+@@ -923,6 +1125,15 @@
  		xasprintf(&sig_dest, "public key authentication request for "
  		    "user \"%s\" to listed host", user);
  	}
@@ -230,7 +234,7 @@
  	if (id->confirm && confirm_key(id, sig_dest) != 0) {
  		verbose_f("user refused key");
  		goto send;
-@@ -935,6 +1142,8 @@
+@@ -935,6 +1146,8 @@
  			/* error already logged */
  			goto send;
  		}
@@ -239,7 +243,7 @@
  		if (id->key->sk_flags & SSH_SK_USER_PRESENCE_REQD) {
  			notifier = notify_start(0,
  			    "Confirm user presence for key %s %s%s%s",
-@@ -952,23 +1161,43 @@
+@@ -952,23 +1165,43 @@
  		    r == SSH_ERR_KEY_WRONG_PASSPHRASE) {
  			notify_complete(notifier, NULL);
  			notifier = NULL;
@@ -284,7 +288,7 @@
  
  	if (ok == 0) {
  		if ((r = sshbuf_put_u8(msg, SSH2_AGENT_SIGN_RESPONSE)) != 0 ||
-@@ -988,6 +1217,8 @@
+@@ -988,6 +1221,8 @@
  	free(fp);
  	free(signature);
  	free(sig_dest);
@@ -293,7 +297,7 @@
  	free(user);
  	free(prompt);
  	if (pin != NULL)
-@@ -2316,7 +2547,11 @@
+@@ -2316,7 +2551,11 @@
  			k_flag++;
  			break;
  		case 'O':
@@ -306,7 +310,7 @@
  				restrict_websafe = 0;
  			else if (strcmp(optarg, "allow-remote-pkcs11") == 0)
  				remote_add_provider = 1;
-@@ -2500,7 +2735,10 @@
+@@ -2500,7 +2739,10 @@
  		umask(prev_mask);
  	}
  

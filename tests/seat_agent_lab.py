@@ -77,6 +77,8 @@ class Lab:
     send_delay: float = 0.0
     stall_phase: str = ""
     raw_reply: bytes | None = None
+    raw_reply_phase: str = ""
+    drop_reply_phase: str = ""
     reject_login: bool = False
     deadline: float = field(default_factory=lambda: time.monotonic() + 600.0)
     agent_start: str = ""
@@ -144,7 +146,9 @@ class Lab:
                 if phase == "finish" and self.send_delay:
                     time.sleep(self.send_delay)
                 encoded = json.dumps(reply, separators=(",", ":")).encode()
-                if self.raw_reply is not None:
+                if self.raw_reply is not None and (
+                    not self.raw_reply_phase or phase == self.raw_reply_phase
+                ):
                     if self.raw_reply == b"dynamic:nul":
                         encoded += b"\0garbage"
                     elif self.raw_reply.startswith(b"dynamic:"):
@@ -161,7 +165,8 @@ class Lab:
                         )
                     else:
                         encoded = self.raw_reply
-                packet(self.parent, encoded)
+                if phase != self.drop_reply_phase:
+                    packet(self.parent, encoded)
         except EOFError, ConnectionError, OSError:
             self.turn_owner = None
             return
@@ -276,13 +281,14 @@ def create_lab(
         "SEAT_PROMPT_LOG": str(path / "prompts"),
         "SEAT_DUMMY_DELAY_US": str(int(dummy_delay * 1000000)),
         "SEAT_NOTIFIER_DELAY": str(notifier_delay),
+        "SEAT_NOTIFIER_DONE": str(path / "notifier-done"),
         "SEAT_CONFIRM_DELAY": str(confirm_delay),
     }
     if dummy_no_pin:
         env["SEAT_DUMMY_NO_PIN"] = "1"
     askpass = path / "askpass"
     askpass.write_text(
-        '#!/bin/sh\nprintf "%s %s\\n" "$SSH_SEAT_REQUEST" "$SSH_ASKPASS_PROMPT" >> "$SEAT_PROMPT_LOG"\ncase "$SSH_ASKPASS_PROMPT" in confirm) sleep "$SEAT_CONFIRM_DELAY"; printf "yes\\n" ;; none) trap "" TERM; sleep "$SEAT_NOTIFIER_DELAY" ;; *) printf "1234\\n" ;; esac\n'
+        '#!/bin/sh\nprintf "%s %s\\n" "$SSH_SEAT_REQUEST" "$SSH_ASKPASS_PROMPT" >> "$SEAT_PROMPT_LOG"\ncase "$SSH_ASKPASS_PROMPT" in confirm) sleep "$SEAT_CONFIRM_DELAY"; printf "yes\\n" ;; none) trap "" TERM; sleep "$SEAT_NOTIFIER_DELAY"; : > "$SEAT_NOTIFIER_DONE" ;; *) printf "1234\\n" ;; esac\n'
     )
     askpass.chmod(0o700)
     for name in ("host-r", "host-d", "outer", "software"):
