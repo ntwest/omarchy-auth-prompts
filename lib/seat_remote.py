@@ -121,7 +121,8 @@ def bootstrap() -> int:
         env = dict(os.environ)
         for name in ("SSH_SEAT_REQUEST", "SSH_SEAT_CONTEXT", "SSH_AGENT_PID", "SSH_SK_PROVIDER", "SSH_SK_HELPER", "SSH_ASKPASS", "DISPLAY"):
             env.pop(name, None)
-        env.update(SSH_SEAT_PROFILE=str(runtime / "profile"), SSH_ASKPASS_REQUIRE="never")
+        env.pop("RSYNC_OLD_ARGS", None)
+        env.update(SSH_SEAT_PROFILE=str(runtime / "profile"), SSH_ASKPASS_REQUIRE="never", RSYNC_PROTECT_ARGS="1")
         env["PATH"] = str(Path(__file__).resolve().parent.parent / "bin") + ":/usr/bin:/bin"
         child = subprocess.Popen(command, env=env, start_new_session=True, stdin=subprocess.DEVNULL)
         try:
@@ -262,7 +263,7 @@ class SeatTransport:
             for setup in (True, False):
                 if cancelled() or time.monotonic() >= policy.deadline:
                     raise InterruptedError("job cancelled before outer authentication")
-                argv = [ssh, "-F", str(config), "-o", "ForwardAgent=no" if setup else f"ForwardAgent={agent_socket}", policy.requester.id, quote_command([helper, "--seat-bootstrap"])]
+                argv = [ssh, "-F", str(config), "-o", "ForwardAgent=no" if setup else f"ForwardAgent={agent_socket}", "--", policy.requester.id, quote_command([helper, "--seat-bootstrap"])]
                 process = self._connection(policy, argv, outer_env, RemoteProfile.for_job(policy), command, setup=setup, cancelled=cancelled)
                 if not setup:
                     return process

@@ -40,6 +40,16 @@ if TYPE_CHECKING:
     from types import FrameType
 
 MAX_FRAME = 16384
+OUTPUT_RELAY = """import os, sys
+source = int(sys.argv[1])
+try:
+    while data := os.read(source, 65536):
+        offset = 0
+        while offset < len(data):
+            offset += os.write(1, data[offset:])
+except OSError:
+    sys.exit(1)
+"""
 PHASES = frozenset(
     ("prepare", "confirm", "touch", "pin", "finish", "completed", "failed")
 )
@@ -666,6 +676,7 @@ class SeatSupervisor:
         owned: list[OwnedProcess] = []
         session: HookSession | None = None
         remote_owner: OwnedProcess | None = None
+        output_owner: OwnedProcess | None = None
         parent, child = socket.socketpair()
         listener = socket.socket(socket.AF_UNIX)
         selector = selectors.DefaultSelector()
@@ -774,8 +785,15 @@ class SeatSupervisor:
             owned.append(remote)
             remote_owner = remote
             if remote.process.stdout is not None:
-                os.set_blocking(remote.process.stdout.fileno(), False)
-                selector.register(remote.process.stdout, selectors.EVENT_READ, "output")
+                output_fd = remote.process.stdout.fileno()
+                relay = subprocess.Popen(
+                    ["/usr/bin/python3", "-I", "-c", OUTPUT_RELAY, str(output_fd)],
+                    env=env, pass_fds=(output_fd,), start_new_session=True,
+                    stdin=subprocess.DEVNULL,
+                )
+                output_owner = OwnedProcess.record(relay)
+                owned.append(output_owner)
+                remote.process.stdout.close()
             selector.register(parent, selectors.EVENT_READ, "hook")
             selector.register(listener, selectors.EVENT_READ, "context")
             parent.setblocking(False)
@@ -793,9 +811,14 @@ class SeatSupervisor:
                     raise RuntimeError("private seat agent exited")
                 if _callback_lost(parent):
                     raise RuntimeError("private seat agent callback disconnected")
-                if remote.exited():
-                    if remote.process.stdout is not None:
-                        self._output(remote.process.stdout.fileno())
+                remote_done = remote.exited()
+                output_done = output_owner is None or output_owner.exited()
+                if output_owner is not None and output_done:
+                    output_result = os.waitid(os.P_PID, output_owner.process.pid,
+                        os.WEXITED | os.WNOHANG | os.WNOWAIT)
+                    if output_result is not None and (output_result.si_code != os.CLD_EXITED or output_result.si_status != 0):
+                        raise RuntimeError("job output relay failed")
+                if remote_done and output_done:
                     result = os.waitid(
                         os.P_PID,
                         remote.process.pid,
@@ -808,15 +831,13 @@ class SeatSupervisor:
                         if result.si_code == os.CLD_EXITED
                         else 128 + result.si_status
                     )
-                if interrupted:
+                # A completed remote interrupts pending prompt admission, but its remaining
+                # output still belongs to the job. Keep other cancellation/deadline checks live.
+                if interrupted and not remote_done:
                     return 124
                 for selected, _ in selector.select(
                     min(0.05, max(0, policy.deadline - time.monotonic()))
                 ):
-                    if selected.data == "output":
-                        if remote.process.stdout is not None and self._output(remote.process.stdout.fileno()):
-                            selector.unregister(remote.process.stdout)
-                        continue
                     if selected.data == "context":
                         connection, _ = listener.accept()
                         with connection:
@@ -867,18 +888,3 @@ class SeatSupervisor:
             parent.close()
             child.close()
             listener.close()
-
-    @staticmethod
-    def _output(fd: int) -> bool:
-        # Bound each dispatch so sustained job output cannot starve cancellation/callbacks.
-        for _ in range(4):
-            try:
-                data = os.read(fd, 65536)
-            except BlockingIOError:
-                return False
-            if not data:
-                return True
-            offset = 0
-            while offset < len(data):
-                offset += os.write(1, data[offset:])
-        return False

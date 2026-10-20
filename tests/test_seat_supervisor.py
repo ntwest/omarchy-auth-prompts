@@ -624,3 +624,108 @@ def test_blocking_transport_receives_live_cancellation(tmp_path: Path, monkeypat
         if mode == "cancel":
             timer.join()
     assert time.monotonic() - began < 1.5
+
+
+@pytest.mark.parametrize("mode", ["cancel", "expire", "lock", "callback", "agent"])
+@pytest.mark.parametrize("remote_exits", [False, True])
+def test_full_output_sink_does_not_block_owned_cleanup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str, remote_exits: bool) -> None:
+    from pathlib import Path
+
+    import settings
+    from turns import TurnList
+
+    job = prepare_tools(tmp_path, monkeypatch)
+    # The subprocess runner uses the same isolated roster and the already generated fake handle.
+    roster_path = tmp_path / "roster.json"
+    data = json.loads(roster_path.read_text())
+    data["key"] = {"handle": str(job.key.handle), "label": job.key.label, "public_key": job.key.public_key}
+    roster_path.write_text(json.dumps(data))
+    reached, output_started = tmp_path / "prepared", tmp_path / "output-started"
+    lock, closed, owners = tmp_path / "lock", tmp_path / "closed", tmp_path / "owners"
+    lock.write_text('{"locked":false,"requested":false,"pending":false,"sessionLocked":false,"secure":false}')
+    shell = tmp_path / "shell"
+    shell.write_text('#!/usr/bin/python3 -I\nimport sys\n' + f'print(open({str(lock)!r}).read() if sys.argv[1:]==["lock","status"] else \'{{"version":2,"completeContext":true,"requestCleanup":true}}\')\n' + f'if len(sys.argv)>2 and sys.argv[1:3]==["shell","summon"]: open({str(closed)!r},"w").write("closed")\n')
+    shell.chmod(0o700)
+    monkeypatch.setenv("OMARCHY_AUTH_PROMPTS_SHELL", str(shell))
+    agent = tmp_path / "agent-stub"
+    agent.write_text('#!/usr/bin/python3 -I\nimport os,socket,sys,time,json,struct,signal\n'
+        's=socket.socket(socket.AF_UNIX);s.bind(sys.argv[sys.argv.index("-a")+1]);s.listen()\n'
+        'channel=socket.socket(fileno=int(sys.argv[-1].split("=")[1]))\n'
+        'signal.signal(signal.SIGUSR1,lambda *_:channel.close())\n'
+        'start=open("/proc/self/stat").read().rsplit(")",1)[1].split()[19]\n'
+        'def exact(n):\n data=b""\n while len(data)<n: data+=channel.recv(n-len(data))\n return data\n'
+        f'context={{"user_hex":"6e7477","key":{job.key.fingerprint!r},"hosts":{[job.requester.fingerprint, job.destinations[0].host.fingerprint]!r}}}\n'
+        'for phase in ["prepare","confirm"]:\n'
+        ' raw=json.dumps({"v":1,"job":"' + 'a' * 32 + '","request":"' + 'b' * 32 + '","agent_pid":os.getpid(),"agent_start":start,"phase":phase,"context":context},separators=(",",":")).encode()\n'
+        ' channel.sendall(struct.pack(">I",len(raw))+raw);reply=json.loads(exact(struct.unpack(">I",exact(4))[0]));assert reply["decision"]=="allow"\n'
+        + f'open({str(reached)!r},"w").write(str(os.getpid()))\ntime.sleep(30)\n')
+    writer = (
+        "import os,time; "
+        + f"\nwhile not os.path.exists({str(reached)!r}): time.sleep(0.005)\n"
+        + f"open({str(output_started)!r},'w').write('started')\n"
+        + ("os.write(1,b'x')\n" if remote_exits else "os.write(1,b'x'*1048576);time.sleep(30)\n")
+    )
+    library = Path(__file__).resolve().parent.parent / "lib"
+    polkit = library.parent / "polkit-dialog"
+    runner = (
+        "import os,sys,time,threading,signal,subprocess,json\n"
+        + f"sys.path[:0]={[str(library), str(polkit)]!r}\n"
+        + "import seat_policy,seat_supervisor\n"
+        + f"job=seat_policy.make_policy(seat_policy.load_roster(__import__('pathlib').Path({str(roster_path)!r})),'laptop',['ntw@main'],label='copy',ttl='1s')\n"
+        + "original=seat_supervisor.OwnedProcess.record.__func__\n"
+        + f"def record(cls,p):\n owned=original(cls,p)\n with open({str(owners)!r},'a') as f: f.write(json.dumps([p.pid,owned.start])+'\\n')\n return owned\n"
+        + "seat_supervisor.OwnedProcess.record=classmethod(record)\n"
+        + "class Transport:\n def start(self,*args):\n"
+        + f"  return subprocess.Popen(['/usr/bin/python3','-I','-c',{writer!r}],start_new_session=True,stdout=subprocess.PIPE)\n"
+        + "supervisor=seat_supervisor.SeatSupervisor(Transport(),seat_supervisor.SeatHooks())\n"
+        + "def trigger():\n"
+        + f" while not os.path.exists({str(output_started)!r}): time.sleep(0.005)\n time.sleep(0.05)\n"
+        + {"cancel": " supervisor.cancel()\n", "expire": " return\n", "lock": f" open({str(lock)!r},'w').write('{{}}')\n", "callback": f" os.kill(int(open({str(reached)!r}).read()),signal.SIGUSR1)\n", "agent": f" os.kill(int(open({str(reached)!r}).read()),signal.SIGKILL)\n"}[mode]
+        + "threading.Thread(target=trigger,daemon=True).start()\n"
+        + "try:\n result=supervisor.run(job,['true'])\nexcept RuntimeError:\n result=3\n"
+        + "sys.exit(result)\n"
+    )
+    read_fd, write_fd = os.pipe()
+    os.set_blocking(write_fd, False)
+    try:
+        while True:
+            os.write(write_fd, b"x" * 4096)
+    except BlockingIOError:
+        os.set_blocking(write_fd, True)
+    child = subprocess.Popen(["/usr/bin/python3", "-I", "-c", runner], stdout=write_fd, stderr=subprocess.PIPE, start_new_session=True)
+    try:
+        assert child.wait(timeout=3) == (3 if mode in ("callback", "agent") else 124)
+        assert os.get_blocking(write_fd)
+        assert reached.exists()
+        assert closed.read_text() == "closed"
+        assert TurnList().entries() == []
+        records: list[list[int]] = [json.loads(line) for line in owners.read_text().splitlines()]
+        assert len(records) >= 4  # signer, loader, transport and the separately owned relay
+        for pid, start in records:
+            entry = procs.stat(pid)
+            assert entry is None or entry.start != start or entry.state == "Z"
+        assert not list(settings.runtime_dir().glob("seat-*"))
+    finally:
+        if child.poll() is None:
+            child.kill()
+            child.wait(timeout=2)
+        os.close(read_fd)
+        os.close(write_fd)
+        if owners.exists():
+            for line in owners.read_text().splitlines():
+                pid, start = json.loads(line)
+                entry = procs.stat(pid)
+                if entry is not None and entry.start == start and entry.state != "Z":
+                    os.killpg(pid, signal.SIGKILL)
+
+
+def test_output_preserves_final_bytes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]) -> None:
+    job = prepare_tools(tmp_path, monkeypatch)
+
+    class OutputTransport(LocalTransport):
+        @override
+        def start(self, policy: seat_policy.JobPolicy, command: list[str], agent_socket: Path, runtime: Path, env: Mapping[str, str], cancelled: Callable[[], bool]) -> subprocess.Popen[bytes]:
+            return subprocess.Popen(["/usr/bin/python3", "-I", "-c", "import os;os.write(1,b'abc'*100000+b'FINAL-BYTES')"], stdout=subprocess.PIPE, start_new_session=True)
+
+    assert SeatSupervisor(OutputTransport(), AllowHooks()).run(job, ["true"]) == 0
+    assert capfd.readouterr().out == "abc" * 100000 + "FINAL-BYTES"

@@ -140,11 +140,20 @@ def remote_argv(profile: RemoteProfile, runtime: Path, agent_socket: str, args: 
     matches = [host for host in profile.hosts if destination.lower() in {name.lower() for name in (host.id, host.name, *host.aliases)}]
     if len(matches) != 1:
         raise ValueError("destination is outside the job profile")
+    if command[:2] in (["rsync", "--server"], ["/usr/bin/rsync", "--server"]):
+        # The short -e flag introduces rsync's compatibility suffix; its later 's'
+        # character is not secluded mode. Filenames must arrive over rsync's protocol.
+        options = command[3:] if command[2:3] == ["--sender"] else command[2:]
+        flags = options[0] if options else ""
+        secluded = (flags.startswith("-") and not flags.startswith("--")
+                    and "s" in flags[1:].split("e", 1)[0])
+        if not secluded:
+            raise ValueError("rsync requires secluded arguments; --old-args/--no-secluded-args are unsupported")
     require_socket(agent_socket)
     ssh = settings.tool("seat-ssh")
     if ssh is None:
         raise RuntimeError("isolated SSH tool is required")
-    return [ssh, "-F", str(runtime / "config"), "-o", f"IdentityAgent={agent_socket}", matches[0].id, quote_command(command)]
+    return [ssh, "-F", str(runtime / "config"), "-o", f"IdentityAgent={agent_socket}", "--", matches[0].id, quote_command(command)]
 
 
 def require_socket(agent_socket: str) -> None:

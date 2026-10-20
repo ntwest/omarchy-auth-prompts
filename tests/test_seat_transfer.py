@@ -65,11 +65,11 @@ def test_direct_rsync_pinned_endpoints(tmp_path: Path, monkeypatch: pytest.Monke
         (sshdir / "config").write_text(f"Host *\n  ProxyCommand touch {sentinel}\n  ControlMaster auto\n  ControlPath {path / 'stale-master'}\nMatch exec \"touch {sentinel}\"\n")
         (path / "stale-master").touch()
         data = os.urandom(16384) + b"FILE-CONTENTS-MUST-NOT-TRANSIT-SEAT"
-        source, destination = path / "source.bin", path / "destination.bin"
+        source, destination = path / "source 'quoted' \\ name.bin", path / "destination 'quoted' \\ name.bin"
         source.write_bytes(data)
         endpoint = path / "requester-endpoint"
         command = script(path / "copy-job", "#!/bin/sh\nset -eu\nprintf '%s\\n' \"$SSH_CONNECTION\" > " + shlex.quote(str(endpoint)) + "\n/usr/bin/rsync --checksum -e ssh-seat-remote " + shlex.quote(str(source)) + " " + shlex.quote(f"ntw@{target}-alias:{destination}") + "\nprintf 'COPY-DONE\\n'\n")
-        env: Mapping[str, str] = {**os.environ, **lab.env, "SSH_SEAT_REQUEST": "must-not-leak", "SSH_SEAT_CONTEXT": "must-not-leak"}
+        env: Mapping[str, str] = {**os.environ, **lab.env, "SSH_SEAT_REQUEST": "must-not-leak", "SSH_SEAT_CONTEXT": "must-not-leak", "RSYNC_PROTECT_ARGS": "0", "RSYNC_OLD_ARGS": "1"}
         # Delegated callback must start after the outer turn has been released.
         def admitted(event: dict[str, seat_policy.Json]) -> bool:
             assert not any("outer_context" in entry for entry in TurnList().entries())
@@ -92,6 +92,7 @@ def test_direct_rsync_pinned_endpoints(tmp_path: Path, monkeypatch: pytest.Monke
         assert b"COPY-DONE" in output
         assert b"FILE-CONTENTS-MUST-NOT-TRANSIT-SEAT" not in output
         assert "FILE-CONTENTS-MUST-NOT-TRANSIT-SEAT" not in captured.out
+        assert [item.name for item in path.glob("destination*")] == [destination.name]
         assert hashlib.sha256(destination.read_bytes()).digest() == hashlib.sha256(data).digest()
         assert endpoint.read_text().split()[-1] == str(pins[requester].port)
         target_log = (path / f"sshd-{target}.log").read_text()

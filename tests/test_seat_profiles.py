@@ -73,3 +73,57 @@ def test_profile_rejects_duplicate_fields_and_mismatched_pins(tmp_path: Path) ->
     data["hosts"][0]["fingerprint"] = "wrong"
     with pytest.raises(ValueError):
         RemoteProfile.decode(json.dumps(data).encode())
+
+
+@pytest.mark.parametrize("command", [["-A"], ["-oUser=root"], ["-F/this-config-must-never-be-read"]])
+def test_post_destination_options_are_command_data(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command: list[str]) -> None:
+    import subprocess
+
+    from seat_profiles import RemoteProfile, remote_argv
+
+    monkeypatch.setenv("OMARCHY_AUTH_PROMPTS_SEAT_SSH", "/usr/bin/ssh")
+    profile = RemoteProfile.for_job(make_policy(roster(tmp_path), "laptop", ["ntw@main"], label="copy"))
+    profile.write(tmp_path)
+    with socket.socket(socket.AF_UNIX) as listener:
+        listener.bind(str(tmp_path / "agent"))
+        listener.listen()
+        argv = remote_argv(profile, tmp_path, str(tmp_path / "agent"), ["main", *command])
+    # -G reads only this generated profile; it cannot connect or use an authenticator.
+    result = subprocess.run([argv[0], "-G", *argv[1:]], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=2, check=False)
+    assert result.returncode == 0, result.stderr
+    effective = dict(line.split(" ", 1) for line in result.stdout.splitlines())
+    assert effective["user"] == "ntw"
+    assert effective["forwardagent"] == "no"
+    assert argv[-3] == "--"
+    assert shlex.split(argv[-1]) == command
+
+
+@pytest.mark.parametrize("flags", ["-ce.LsfxCIvu", "-vlogDtpre.iLsfxCIvu"])
+@pytest.mark.parametrize("destination", [r"target\ with\ spaces", r"-s\ with\ spaces"])
+def test_rsync_legacy_arguments_fail_before_socket_or_exec(tmp_path: Path, flags: str, destination: str) -> None:
+    from seat_profiles import RemoteProfile, remote_argv
+
+    profile = RemoteProfile.for_job(make_policy(roster(tmp_path), "laptop", ["ntw@main"], label="copy"))
+    with pytest.raises(ValueError, match="secluded"):
+        remote_argv(profile, tmp_path, str(tmp_path / "absent"), ["main", "rsync", "--server", flags, ".", destination])
+
+
+@pytest.mark.parametrize("override", ["--old-args", "--no-secluded-args"])
+def test_actual_rsync_legacy_override_is_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, override: str) -> None:
+    import os
+    import subprocess
+    from pathlib import Path
+
+    from seat_profiles import RemoteProfile
+
+    profile = RemoteProfile.for_job(make_policy(roster(tmp_path), "laptop", ["ntw@main"], label="copy"))
+    profile.write(tmp_path)
+    source = tmp_path / "source file"
+    source.write_bytes(b"private test content")
+    helper = Path(__file__).resolve().parent.parent / "bin/ssh-seat-remote"
+    monkeypatch.delenv("RSYNC_OLD_ARGS", raising=False)
+    result = subprocess.run(["/usr/bin/rsync", "-e", str(helper), override, str(source), "ntw@main:target with spaces"],
+        env={**os.environ, "RSYNC_PROTECT_ARGS": "1", "SSH_SEAT_PROFILE": str(tmp_path / "profile"), "SSH_AUTH_SOCK": str(tmp_path / "absent")},
+        stdin=subprocess.DEVNULL, capture_output=True, timeout=3, check=False)
+    assert result.returncode != 0
+    assert b"rsync requires secluded arguments" in result.stderr
