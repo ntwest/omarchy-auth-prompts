@@ -1,6 +1,6 @@
 .DEFAULT_GOAL := help
 
-.PHONY: help gate test test-py test-js test-shell test-serial install uninstall
+.PHONY: help gate test test-py test-js test-shell test-serial build install uninstall
 
 help: ## Show this help
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | sort | awk 'BEGIN{FS=":.*?## "}{printf "  %-12s %s\n",$$1,$$2}'
@@ -31,6 +31,9 @@ test-serial: test-js test-shell ## Like test, but pytest in one process (for deb
 
 install: ## Install the committed tree as a release (ARGS="--session-env" etc.)
 	/usr/bin/python3 -I install.py install $(ARGS)
+
+build: ## Stage a committed inactive release (ARGS="--seat-agent-bundle /absolute/bundle")
+	/usr/bin/python3 -I install.py build $(ARGS)
 
 uninstall: ## Remove the installed release and restore what it replaced
 	/usr/bin/python3 -I install.py uninstall

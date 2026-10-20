@@ -90,13 +90,17 @@ status: draft
 
 **Interfaces:** Release manifests include the production agent artifact, pinned-source metadata, all new launchers and modules. Building a release in a fake HOME must not activate it. Rollback removes only feature-specific installed files and restores the previous release. No default SSH forwarding config is generated.
 
-- [ ] Write and run failing tests for a missing/mismatched agent artifact, changed source pin, incompatible OpenSSH, build-only release staging, manifest hashes, rollback and unchanged ordinary forwarding defaults.
-- [ ] Implement packaging and artifact checks through the existing release installer. Keep installer activation separate. Verify rollback in fake HOME/runtime directories and preserve unrelated SSH configuration.
-- [ ] Write the live-validation runbook. Include both untested direct laptop logins, main → laptop → main/basement with 0407, laptop → main → laptop/basement with 0406, and direct transfer/checksum checks. Each physical operation must be announced, with no pending pkexec. Use isolated test profiles so existing masters cannot hide authentication and never close the owner's existing sessions.
+- [x] Write and run failing tests for a missing/mismatched agent artifact, changed source pin, incompatible OpenSSH, build-only release staging, manifest hashes, rollback and unchanged ordinary forwarding defaults.
+- [x] Implement packaging and artifact checks through the existing release installer. Keep installer activation separate. Verify rollback in fake HOME/runtime directories and preserve unrelated SSH configuration.
+- [x] Write the live-validation runbook. Include both untested direct laptop logins, main → laptop → main/basement with 0407, laptop → main → laptop/basement with 0406, and direct transfer/checksum checks. Each physical operation must be announced, with no pending pkexec. Use isolated test profiles so existing masters cannot hide authentication and never close the owner's existing sessions.
 - [ ] Include negative tests for root, extra hops, missing labels, expiry, disconnect, lock and budget exhaustion. Record exactly which PIN/touch card the owner saw for every phase. Treat any “unknown” or unverified context as a failure and stop.
 - [ ] Run `make gate`, `make test`, `make test-seat-agent`, required branch review and durable-document checks. Produce the versioned release and runbook for owner review. Do not install, activate, restart the shell, modify live SSH/sshd or run physical-key tests until the owner approves that rollout stage.
 
 ## Verification and handoff
+
+Task 5 packaging has fake-HOME tests and the [draft live-validation runbook](ssh-seat-signing-live-validation.md).
+The physical negative tests and observed-card record above remain pending. Independent branch
+review and final durable-document review are controller-owned and remain pending at this stage.
 
 Each task uses failing tests before implementation and commits only after its gates pass. Review the full branch once at the end. The final report must distinguish simulated checks from hardware tests and name every skipped or unexecuted acceptance test.
 

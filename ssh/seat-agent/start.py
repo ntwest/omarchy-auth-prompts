@@ -68,6 +68,8 @@ def main() -> None:
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         print(f"seat agent refused: {exc}", file=sys.stderr)
         sys.exit(2)
+    if sys.argv[1:] == ["--validate-only"]:
+        return
     env = {**os.environ, "SSH_SK_HELPER": str(build / "ssh-sk-helper")}
     os.execve(
         build / "omarchy-seat-agent",

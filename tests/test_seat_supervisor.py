@@ -667,11 +667,14 @@ def test_full_output_sink_does_not_block_owned_cleanup(tmp_path: Path, monkeypat
     )
     library = Path(__file__).resolve().parent.parent / "lib"
     polkit = library.parent / "polkit-dialog"
+    # Non-expiry faults are injected only after output readiness. Keep their
+    # policy lifetime outside the independent three-second cleanup bound.
+    ttl = "1s" if mode == "expire" else "30s"
     runner = (
         "import os,sys,time,threading,signal,subprocess,json\n"
         + f"sys.path[:0]={[str(library), str(polkit)]!r}\n"
         + "import seat_policy,seat_supervisor\n"
-        + f"job=seat_policy.make_policy(seat_policy.load_roster(__import__('pathlib').Path({str(roster_path)!r})),'laptop',['ntw@main'],label='copy',ttl='1s')\n"
+        + f"job=seat_policy.make_policy(seat_policy.load_roster(__import__('pathlib').Path({str(roster_path)!r})),'laptop',['ntw@main'],label='copy',ttl={ttl!r})\n"
         + "original=seat_supervisor.OwnedProcess.record.__func__\n"
         + f"def record(cls,p):\n owned=original(cls,p)\n with open({str(owners)!r},'a') as f: f.write(json.dumps([p.pid,owned.start])+'\\n')\n return owned\n"
         + "seat_supervisor.OwnedProcess.record=classmethod(record)\n"
@@ -697,6 +700,7 @@ def test_full_output_sink_does_not_block_owned_cleanup(tmp_path: Path, monkeypat
         assert child.wait(timeout=3) == (3 if mode in ("callback", "agent") else 124)
         assert os.get_blocking(write_fd)
         assert reached.exists()
+        assert output_started.exists()
         assert closed.read_text() == "closed"
         assert TurnList().entries() == []
         records: list[list[int]] = [json.loads(line) for line in owners.read_text().splitlines()]
@@ -717,6 +721,49 @@ def test_full_output_sink_does_not_block_owned_cleanup(tmp_path: Path, monkeypat
                 entry = procs.stat(pid)
                 if entry is not None and entry.start == start and entry.state != "Z":
                     os.killpg(pid, signal.SIGKILL)
+
+
+def test_agent_death_during_hook_poll_remains_explicit_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import seat_supervisor
+
+    policy = prepare_tools(tmp_path, monkeypatch)
+    hooks = seat_supervisor.SeatHooks()
+    transport = LocalTransport(30)
+    supervisor = SeatSupervisor(transport, hooks)
+    original_record = OwnedProcess.record
+    recorded: list[OwnedProcess] = []
+    def record(cls: type[OwnedProcess], process: subprocess.Popen[bytes]) -> OwnedProcess:
+        owned = original_record(process)
+        if not recorded:
+            hooks.context = PromptContext(policy.job_id, "b" * 32, process.pid, owned.start,
+                policy.seat.name, policy.requester.name, "ntw", policy.destinations[0].host.name,
+                policy.key.label, policy.description, policy.deadline, policy.signatures)
+        recorded.append(owned)
+        return owned
+    monkeypatch.setattr(OwnedProcess, "record", classmethod(record))
+    injected = False
+    def unlocked() -> bool:
+        nonlocal injected
+        if transport.process is not None and not injected:
+            injected = True
+            agent = recorded[0]
+            agent.signal(signal.SIGKILL)
+            until = time.monotonic() + 1
+            while not agent.exited() and time.monotonic() < until:
+                time.sleep(0.001)
+            assert agent.exited()
+        return True
+    monkeypatch.setattr(seat_supervisor, "seat_unlocked", unlocked)
+    with pytest.raises(RuntimeError, match="private seat agent exited"):
+        supervisor.run(policy, ["true"])
+    assert injected
+    assert hooks.stopped
+    assert transport.process is not None
+    assert transport.process.returncode is not None
+    assert transport.runtime is not None
+    assert not transport.runtime.exists()
+    for owner in recorded:
+        assert owner.process.returncode is not None
 
 
 def test_output_preserves_final_bytes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]) -> None:

@@ -624,6 +624,7 @@ def test_rollback_to_a_release_without_the_companion_refuses_while_the_root_half
     install.install("t2", home=user_side.home, out=Out())
     install.system_install(home=user_side.home, out=Out())
     (install.Layout(user_side.home).releases / "t1" / "lib/polkit_session.py").unlink()   # a pre-C2 release
+    (install.Layout(user_side.home).releases / "t1" / "RELEASE.json").unlink()  # predates release hashes too
     with pytest.raises(install.InstallError) as e:
         install.rollback(home=user_side.home, out=Out())
     assert "install.py uninstall --system" in str(e.value)
@@ -640,6 +641,7 @@ def test_cli_uninstall_and_rollback_print_the_commands_and_take_force(user_side:
     install.install("t2", home=user_side.home, out=Out())
     install.system_install(home=user_side.home, out=Out())
     (install.Layout(user_side.home).releases / "t1" / "lib/polkit_session.py").unlink()
+    (install.Layout(user_side.home).releases / "t1" / "RELEASE.json").unlink()  # deliberately model a pre-C2 release
     capsys.readouterr()
     for argv in (["rollback", "--no-restart"], ["uninstall", "--no-restart"]):
         assert install.main(argv) == 1

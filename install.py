@@ -7,6 +7,7 @@
   install.py uninstall [--ssh-config] [--no-restart]
   install.py uninstall --system [--trial]
   install.py rollback [--no-restart]
+  install.py build [--seat-agent-bundle PATH] [--allow-dirty]
   install.py status
 
 A release is a copy of the runtime files in ~/.local/share/omarchy-auth-prompts/releases/<version>/
@@ -22,6 +23,11 @@ top of ~/.ssh/config, only after a dry run of the gate against the user's own co
 `uninstall --ssh-config` takes it out again and changes nothing else), --compare-yk-has-cred
 (old and new yk-has-cred side by side, with the user present, before the release is activated).
 The shell is restarted only when no authentication prompt is live.
+
+`build` stages a release without activation, installed launchers, config changes or restart.
+Both `build` and `install` accept an optional --seat-agent-bundle PATH to package the exact
+reviewed production signer and the ssh-seat-job/ssh-seat-remote launchers. Ordinary releases
+need no agent bundle. No roster or default agent forwarding configuration is generated.
 
 The release holds a copy of this file and ~/.local/bin/omarchy-auth-prompts runs it, so status,
 uninstall and rollback work without the checkout; `install` runs only from a checkout.
@@ -108,6 +114,11 @@ LAUNCHERS: dict[str, str] = {
     "yk-ssh": "ssh-askpass/yk-ssh",
     "omarchy-auth-prompts": "install.py",
 }
+SEAT_LAUNCHERS: dict[str, str] = {"ssh-seat-job": "bin/ssh-seat-job", "ssh-seat-remote": "bin/ssh-seat-remote"}
+SEAT_MODULES = ("lib/seat_cli.py", "lib/seat_policy.py", "lib/seat_context.py",
+                "lib/seat_supervisor.py", "lib/seat_profiles.py", "lib/seat_remote.py")
+SEAT_INPUTS = ("build.sh", "upstream.lock", "start.py", "context.patch")
+SEAT_ARTIFACTS = ("omarchy-seat-agent", "ssh-sk-helper", "run-seat-agent", "manifest.json")
 # ~/.config/omarchy/plugins/<id> -> (release directory, files copied from it).
 PLUGINS: dict[str, tuple[str, list[str]]] = {
     "ntw.polkit": ("polkit-dialog", ["PolkitAgent.qml", "PolkitModel.js", "fido_locks.py",
@@ -253,8 +264,9 @@ class ReleaseSpec:
     home_templates: dict[str, str]
 
     @classmethod
-    def current(cls) -> ReleaseSpec:
-        return cls(dict(LAUNCHERS), dict(PLUGINS), dict(PLUGIN_GENERATED), dict(HOME_TEMPLATES))
+    def current(cls, *, seat: bool = False) -> ReleaseSpec:
+        launchers = {**LAUNCHERS, **(SEAT_LAUNCHERS if seat else {})}
+        return cls(launchers, dict(PLUGINS), dict(PLUGIN_GENERATED), dict(HOME_TEMPLATES))
 
     def dump(self) -> str:
         return json.dumps({"launchers": self.launchers, "plugins": self.plugins,
@@ -279,14 +291,87 @@ def is_python(program: Path) -> bool:
         return b"python3" in fh.readline()
 
 
-def build_release(lay: Layout, version: str, source: Path) -> Path:
+def validate_seat_wrapper(wrapper: Path) -> None:
+    """Metadata/version checks only: --validate-only cannot start the agent or provider."""
+    done = subprocess.run([PYTHON, "-I", str(wrapper), "--validate-only"], capture_output=True,
+                          text=True, timeout=15, check=False, stdin=subprocess.DEVNULL)
+    if done.returncode != 0:
+        raise InstallError(f"seat bundle validation failed: {done.stdout}{done.stderr}")
+
+
+def unique_json(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    data: dict[str, object] = {}
+    for name, value in pairs:
+        if name in data:
+            raise ValueError(f"duplicate JSON field: {name}")
+        data[name] = value
+    return data
+
+
+def stage_seat_bundle(stage: Path, source: Path, bundle: Path) -> None:
+    """Accept only the production builder's exact pinned recipe and artifact set."""
+    try:
+        base = source.resolve() / "ssh/seat-agent"
+        pins = dict(line.split("=", 1) for line in (base / "upstream.lock").read_text().splitlines()
+                    if line and not line.startswith("#"))
+        for name in (*SEAT_ARTIFACTS, "artifacts.sha256"):
+            path = bundle / name
+            if path.is_symlink() or not path.is_file():
+                raise InstallError(f"missing or unsafe production artifact: {name}")
+        hashes = {name: sha256(bundle / name) for name in SEAT_ARTIFACTS}
+        expected_hashes = "".join(f"{digest}  {name}\n" for name, digest in hashes.items())
+        if (bundle / "artifacts.sha256").read_text() != expected_hashes:
+            raise InstallError("production artifact digest mismatch")
+        recipe = "production\n" + "".join(f"{sha256(base / name)}  ssh/seat-agent/{name}\n" for name in SEAT_INPUTS)
+        expected = {"schema": 1, "mode": "production", "version": pins["VERSION"],
+                    "source_tree_sha256": pins["SOURCE_TREE_SHA256"], "archive_sha256": pins["ARCHIVE_SHA256"],
+                    "recipe_sha256": hashlib.sha256(recipe.encode()).hexdigest(),
+                    "patches": {"context.patch": sha256(base / "context.patch")},
+                    "artifacts": {name: hashes[name] for name in SEAT_ARTIFACTS if name != "manifest.json"}}
+        metadata: object = json.loads((bundle / "manifest.json").read_text(), object_pairs_hook=unique_json)
+        if json.dumps(metadata, sort_keys=True) != json.dumps(expected, sort_keys=True):
+            raise InstallError("incompatible production metadata, source pin or recipe")
+        if hashes["run-seat-agent"] != sha256(base / "start.py"):
+            raise InstallError("production wrapper differs from reviewed source")
+        if any(not os.access(bundle / name, os.X_OK) for name in SEAT_ARTIFACTS if name != "manifest.json"):
+            raise InstallError("production artifact is not executable")
+        target = stage / "ssh/seat-agent/production"
+        target.mkdir(parents=True)
+        for name in (*SEAT_ARTIFACTS, "artifacts.sha256"):
+            shutil.copy2(bundle / name, target / name)
+        if any(sha256(target / name) != digest for name, digest in hashes.items()):
+            raise InstallError("production artifact changed during staging")
+        for name in (*SEAT_INPUTS, "hook-protocol.json"):
+            shutil.copy2(base / name, target.parent / name)
+        validate_seat_wrapper(target / "run-seat-agent")
+    except (OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
+        raise InstallError(f"invalid production bundle: {exc}") from exc
+
+
+def release_hashes(release: Path) -> dict[str, str]:
+    hashes: dict[str, str] = {}
+    for path in sorted(release.rglob("*")):
+        if path.is_symlink():
+            raise InstallError(f"unsafe release symlink: {path}")
+        if path.is_file() and path != release / "RELEASE.json" and "__pycache__" not in path.parts:
+            hashes[str(path.relative_to(release))] = sha256(path)
+    return hashes
+
+
+def build_release(lay: Layout, version: str, source: Path, *, seat_bundle: Path | None = None) -> Path:
     """Copy, byte-compile and verify the release in a staging dir, then rename it into place."""
     lay.releases.mkdir(parents=True, exist_ok=True)
     stage = lay.releases / f".stage-{version}-{os.getpid()}"
     if exists(stage):
         shutil.rmtree(stage)
     try:
-        for pattern in RELEASE_FILES:
+        stage.mkdir()
+        (stage / ".nobackup").touch()
+        patterns = list(RELEASE_FILES)
+        if seat_bundle is not None:
+            patterns.extend(SEAT_LAUNCHERS.values())
+            patterns.extend(SEAT_MODULES)
+        for pattern in patterns:
             matches = sorted(source.glob(pattern))
             if not matches:
                 raise InstallError(f"missing from the source: {pattern}")
@@ -295,12 +380,15 @@ def build_release(lay: Layout, version: str, source: Path) -> Path:
                 dst.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(src, dst)
         (stage / "VERSION").write_text(version + "\n")
-        (stage / "INSTALL.json").write_text(ReleaseSpec.current().dump())
+        (stage / "INSTALL.json").write_text(ReleaseSpec.current(seat=seat_bundle is not None).dump())
+        if seat_bundle is not None:
+            stage_seat_bundle(stage, source, seat_bundle)
         done = subprocess.run([PYTHON, "-I", "-m", "compileall", "-q", str(stage)],
                               capture_output=True, text=True, check=False)
         if done.returncode != 0:
             raise InstallError(f"byte-compile failed: {done.stdout}{done.stderr}")
         verify(stage, version)
+        (stage / "RELEASE.json").write_text(json.dumps(release_hashes(stage), sort_keys=True, indent=1) + "\n")
     except BaseException:
         shutil.rmtree(stage, ignore_errors=True)
         raise
@@ -314,9 +402,14 @@ def build_release(lay: Layout, version: str, source: Path) -> Path:
 
 
 def verify(stage: Path, version: str) -> None:
-    for name, rel in LAUNCHERS.items():
+    for name, rel in ReleaseSpec.load(stage).launchers.items():
         program = stage / rel
         if is_python(program):
+            if name in SEAT_LAUNCHERS:
+                # These private-job entry points have no version subcommand. Compile them
+                # without invoking job admission, profiles, transport or an agent.
+                compile(program.read_bytes(), str(program), "exec")
+                continue
             cmd = [str(program), "--version"]
             done = subprocess.run(cmd, capture_output=True, text=True, timeout=30, check=False,
                                   stdin=subprocess.DEVNULL)
@@ -501,6 +594,18 @@ class Installer:
     def activate(self, version: str) -> None:
         release = self.lay.releases / version
         spec = ReleaseSpec.load(release)
+        # Older releases predate this manifest; their existing rollback interface stays supported.
+        try:
+            manifest = release / "RELEASE.json"
+            if manifest.exists():
+                if json.loads(manifest.read_text(), object_pairs_hook=unique_json) != release_hashes(release):
+                    raise InstallError("release digest mismatch; refusing activation")
+            elif any(name in spec.launchers for name in SEAT_LAUNCHERS):
+                raise InstallError("seat release digest manifest is missing")
+            if any(name in spec.launchers for name in SEAT_LAUNCHERS):
+                validate_seat_wrapper(release / "ssh/seat-agent/production/run-seat-agent")
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            raise InstallError(f"invalid release digest manifest: {exc}") from exc
         if version not in self.m["releases"]:
             self.m["releases"].append(version)
         self.retire(spec)
@@ -727,7 +832,24 @@ def restart_shell(out: Callable[[str], None]) -> None:
     out("Restarting the shell.")
 
 
+def build(version: str, *, home: Path | None = None, source: Path = REPO,
+          seat_bundle: Path | None = None, out: Callable[[str], None] = print) -> Path:
+    """Stage a release without current, installed launchers, configuration or shell changes."""
+    lay = Layout(home or Path.home())
+    guard_home(lay.home)
+    check_safe_paths(lay)
+    if not _VERSION_OK.fullmatch(version):
+        raise InstallError(f"bad version {version!r}")
+    if lay.current.exists() and lay.current.read_text().strip() == version:
+        raise InstallError("cannot rebuild the active release; choose a new version")
+    out(f"Building inactive release {version} in {lay.releases}")
+    release = build_release(lay, version, source, seat_bundle=seat_bundle)
+    out(f"Inactive release: {release}")
+    return release
+
+
 def install(version: str, *, home: Path | None = None, source: Path = REPO,
+            seat_bundle: Path | None = None,
             session_env: bool = False, ssh_config: bool = False, compare: bool = False,
             ask: Callable[[str], bool] = _yes, restart: bool = False,
             out: Callable[[str], None] = print) -> None:
@@ -742,7 +864,7 @@ def install(version: str, *, home: Path | None = None, source: Path = REPO,
                         *(lay.home / t for t in HOME_TEMPLATES),
                         *([(lay.home / ENV_FILE).parent] if session_env else [])])
     out(f"Building release {version} in {lay.releases}")
-    release = build_release(lay, version, source)
+    release = build_release(lay, version, source, seat_bundle=seat_bundle)
     if compare:
         compare_yk_has_cred(lay, inst.m, release, out)
         if not ask(f"Activate release {version}?"):
@@ -1173,6 +1295,7 @@ def main(argv: list[str]) -> int:
     sub = p.add_subparsers(dest="cmd", required=True)
     i = sub.add_parser("install")
     i.add_argument("--allow-dirty", action="store_true")
+    i.add_argument("--seat-agent-bundle", type=Path, help="explicit reviewed production bundle (optional)")
     i.add_argument("--session-env", action="store_true")
     i.add_argument("--ssh-config", action="store_true")
     i.add_argument("--compare-yk-has-cred", action="store_true")
@@ -1193,6 +1316,9 @@ def main(argv: list[str]) -> int:
     r.add_argument("--force", action="store_true",
                    help="roll back to a release without the polkit companion while --system is installed")
     sub.add_parser("status")
+    b = sub.add_parser("build", help="stage an inactive release; never install or restart")
+    b.add_argument("--allow-dirty", action="store_true")
+    b.add_argument("--seat-agent-bundle", type=Path)
     args = p.parse_args(argv)
     for flag in ("dry_run", "check", "trial"):
         if getattr(args, flag, False) and not args.system:
@@ -1207,15 +1333,19 @@ def main(argv: list[str]) -> int:
                 system_install(dry_run=args.dry_run)
         elif args.cmd == "uninstall" and args.system:
             system_uninstall(trial=args.trial)
-        elif args.cmd == "install":
+        elif args.cmd in {"install", "build"}:
             if (REPO / "VERSION").exists():
                 raise InstallError("install from a checkout: this copy is an installed release")
             version, dirty = source_version(REPO)
             if dirty and not args.allow_dirty:
                 raise InstallError(f"the working tree has uncommitted changes ({version}); "
                                    "commit them or pass --allow-dirty")
-            install(version, session_env=args.session_env, ssh_config=args.ssh_config,
-                    compare=args.compare_yk_has_cred, restart=not args.no_restart)
+            if args.cmd == "build":
+                build(version, seat_bundle=args.seat_agent_bundle)
+            else:
+                install(version, session_env=args.session_env, ssh_config=args.ssh_config,
+                        seat_bundle=args.seat_agent_bundle,
+                        compare=args.compare_yk_has_cred, restart=not args.no_restart)
         elif args.cmd == "uninstall":
             uninstall(ssh_config_only=args.ssh_config, restart=not args.no_restart and not args.ssh_config,
                       force=args.force)

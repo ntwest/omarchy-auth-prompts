@@ -802,8 +802,7 @@ class SeatSupervisor:
             while True:
                 # Sample interruption before exit status: the remote may finish during a check.
                 interrupted = self._interrupted()
-                if (self.cancelled or time.monotonic() >= policy.deadline
-                        or (isinstance(self.hooks, SeatHooks) and self.hooks.stopped)):
+                if self.cancelled or time.monotonic() >= policy.deadline:
                     return 124
                 if frame_deadline is not None and time.monotonic() >= frame_deadline:
                     raise RuntimeError("private seat agent callback stalled")
@@ -811,6 +810,10 @@ class SeatSupervisor:
                     raise RuntimeError("private seat agent exited")
                 if _callback_lost(parent):
                     raise RuntimeError("private seat agent callback disconnected")
+                # A hook poll can latch agent death as interruption. Report that loss
+                # above before treating an independent hook refusal as cancellation.
+                if isinstance(self.hooks, SeatHooks) and self.hooks.stopped:
+                    return 124
                 remote_done = remote.exited()
                 output_done = output_owner is None or output_owner.exited()
                 if output_owner is not None and output_done:

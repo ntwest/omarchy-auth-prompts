@@ -48,7 +48,12 @@ else
     artifacts+=(run-seat-agent)
 fi
 # Resume only an intact build with the same explicit mode and exact inputs.
-recipe=$({ printf '%s\n' "$mode"; sha256sum "$root/ssh/seat-agent/build.sh" "$root/ssh/seat-agent/upstream.lock" "$root/ssh/seat-agent/start.py" "${patches[@]}"; } | sha256sum)
+recipe=$({
+    cd "$root"
+    printf '%s\n' "$mode"
+    sha256sum ssh/seat-agent/build.sh ssh/seat-agent/upstream.lock ssh/seat-agent/start.py
+    for change in "${patches[@]}"; do sha256sum "${change#"$root/"}"; done
+} | sha256sum)
 if [[ -f "$output/recipe" && $(cat "$output/recipe") == "$recipe" && -x "$output/omarchy-seat-agent" ]]; then
     (cd "$output" && sha256sum --check --status artifacts.sha256) || { echo 'artifact digest mismatch' >&2; exit 2; }
     exit 0

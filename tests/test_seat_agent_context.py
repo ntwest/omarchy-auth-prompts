@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import subprocess
@@ -364,6 +365,33 @@ def test_production_startup_accepts_reviewed_artifacts(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     startup_check(tmp_path, monkeypatch)
+
+
+@pytest.mark.parametrize("invalid", [False, True])
+def test_production_validate_only_never_executes_agent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, invalid: bool
+) -> None:
+    import runpy
+    import sys
+
+    startup_check(tmp_path, monkeypatch)
+    wrapper = tmp_path / "run-seat-agent"
+    wrapper.write_bytes((REPO / "ssh/seat-agent/start.py").read_bytes())
+    if invalid:
+        (tmp_path / "manifest.json").write_text('{"schema":1,"mode":"proof"}')
+    (tmp_path / "artifacts.sha256").write_text("".join(
+        f"{hashlib.sha256((tmp_path / name).read_bytes()).hexdigest()}  {name}\n"
+        for name in ("omarchy-seat-agent", "ssh-sk-helper", "run-seat-agent", "manifest.json")))
+    def forbidden(*args: object, **kwargs: object) -> None:
+        raise AssertionError("validate-only attempted to execute an agent")
+    monkeypatch.setattr(os, "execve", forbidden)
+    monkeypatch.setattr(sys, "argv", [str(wrapper), "--validate-only"])
+    if invalid:
+        with pytest.raises(SystemExit) as exc:
+            runpy.run_path(str(wrapper), run_name="__main__")
+        assert exc.value.code == 2
+    else:
+        runpy.run_path(str(wrapper), run_name="__main__")
 
 
 @pytest.mark.parametrize("failure", ["malformed", "timeout"])

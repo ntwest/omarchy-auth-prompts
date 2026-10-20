@@ -9,6 +9,13 @@ Use a dedicated, destination-constrained signing agent at the owner's seat for e
 
 Owner approved this design on 2026-10-20, with configurable expiry. The [first implementation phase](ssh-seat-signing-implementation.md) tests whether the required OpenSSH integration stays small. Live configuration changes remain unapproved.
 
+Production implementation now includes pinned job policy, labelled prompt cleanup, direct remote
+transfers and optional inactive release packaging. Evidence remains simulated: fake keys and
+disposable localhost SSH endpoints, plus production artifact metadata checks. The
+[live-validation runbook](ssh-seat-signing-live-validation.md) keeps the direct laptop baselines,
+both physical seat matrices and desktop acceptance pending. No production installation or
+physical-key acceptance is claimed.
+
 ## Required behavior and current evidence
 
 The owner must be able to run the laptop's own SSH from omarchy-main, approving PIN and touch on main's 0407. This includes laptop → main and laptop → basement, with file contents traveling directly from laptop to basement. Sitting at the laptop must give the same behavior with 0406: direct logins to main and basement, plus main's own onward SSH. The basement can remain a destination without an unattended key plugged into it.

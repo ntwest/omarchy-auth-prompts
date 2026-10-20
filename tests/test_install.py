@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import os
 import pwd
+import shutil
 import subprocess
 import time
 from pathlib import Path
@@ -159,6 +162,8 @@ def test_upgrade_then_rollback(home: Path) -> None:
     assert sorted(p.name for p in lay.releases.iterdir()) == ["t1", "t2"]
     marker = lay.releases / "t1/polkit-dialog/PolkitAgent.qml"
     marker.write_text(marker.read_text() + "// t1 marker\n")
+    # The fixture deliberately authors a different intact prior release.
+    (lay.releases / "t1/RELEASE.json").write_text(json.dumps(install.release_hashes(lay.releases / "t1")))
     install.rollback(home=home, out=Out())
     assert lay.current.read_text() == "t1\n"
     assert (lay.plugins / "ntw.polkit/PolkitAgent.qml").read_text().endswith("// t1 marker\n")
@@ -755,3 +760,197 @@ def test_the_installed_launcher_runs_status_and_uninstall_without_a_checkout(hom
                           cwd="/", timeout=60, check=False, stdin=subprocess.DEVNULL)
     assert done.returncode == 0, done.stderr
     assert snapshot(home) == before
+
+
+@pytest.fixture
+def seat_bundle(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Fake executable artifacts; external validation is stubbed, never start an agent."""
+    bundle = tmp_path / "production"
+    bundle.mkdir()
+    for name in ("omarchy-seat-agent", "ssh-sk-helper"):
+        (bundle / name).write_text("#!/bin/sh\nexit 99\n")
+        (bundle / name).chmod(0o755)
+    shutil.copy2(install.REPO / "ssh/seat-agent/start.py", bundle / "run-seat-agent")
+    (bundle / "run-seat-agent").chmod(0o755)
+    pins = dict(line.split("=", 1) for line in (install.REPO / "ssh/seat-agent/upstream.lock").read_text().splitlines()
+                if line and not line.startswith("#"))
+    inputs = [install.REPO / "ssh/seat-agent" / name for name in
+              ("build.sh", "upstream.lock", "start.py", "context.patch")]
+    recipe = "production\n" + "".join(f"{install.sha256(path)}  ssh/seat-agent/{path.name}\n" for path in inputs)
+    metadata = {"schema": 1, "mode": "production", "version": pins["VERSION"],
+                "source_tree_sha256": pins["SOURCE_TREE_SHA256"], "archive_sha256": pins["ARCHIVE_SHA256"],
+                "recipe_sha256": hashlib.sha256(recipe.encode()).hexdigest(),
+                "patches": {"context.patch": install.sha256(inputs[-1])},
+                "artifacts": {name: install.sha256(bundle / name) for name in
+                              ("omarchy-seat-agent", "ssh-sk-helper", "run-seat-agent")}}
+    (bundle / "manifest.json").write_text(json.dumps(metadata))
+    _seat_hashes(bundle)
+    def validate_wrapper(path: Path) -> None:
+        assert path.name == "run-seat-agent"
+    monkeypatch.setattr(install, "validate_seat_wrapper", validate_wrapper)
+    return bundle
+
+
+def _seat_hashes(bundle: Path) -> None:
+    names = ("omarchy-seat-agent", "ssh-sk-helper", "run-seat-agent", "manifest.json")
+    (bundle / "artifacts.sha256").write_text("".join(
+        f"{install.sha256(bundle / name)}  {name}\n" for name in names if (bundle / name).exists()))
+
+
+@pytest.mark.parametrize("damage", ["missing", "digest", "pin", "proof", "recipe", "patch", "wrapper", "symlink", "boolean-schema", "duplicate"])
+def test_seat_build_refuses_invalid_artifacts(home: Path, seat_bundle: Path, damage: str) -> None:
+    if damage == "missing":
+        (seat_bundle / "ssh-sk-helper").unlink()
+    elif damage == "digest":
+        (seat_bundle / "omarchy-seat-agent").write_text("changed")
+    elif damage == "wrapper":
+        (seat_bundle / "run-seat-agent").write_text("#!/bin/sh\nexit 0\n")
+        _seat_hashes(seat_bundle)
+    elif damage == "symlink":
+        (seat_bundle / "ssh-sk-helper").unlink()
+        (seat_bundle / "ssh-sk-helper").symlink_to(seat_bundle / "omarchy-seat-agent")
+    else:
+        metadata = json.loads((seat_bundle / "manifest.json").read_text())
+        if damage == "pin":
+            metadata["source_tree_sha256"] = "0" * 64
+        elif damage == "proof":
+            metadata["mode"] = "proof"
+        elif damage == "recipe":
+            metadata["recipe_sha256"] = "0" * 64
+        elif damage == "patch":
+            metadata["patches"]["test-provider.patch"] = "0" * 64
+        elif damage == "boolean-schema":
+            metadata["schema"] = True
+        encoded = json.dumps(metadata)
+        if damage == "duplicate":
+            encoded = encoded.replace('"schema": 1', '"schema": 2, "schema": 1')
+        (seat_bundle / "manifest.json").write_text(encoded)
+        _seat_hashes(seat_bundle)
+    with pytest.raises(install.InstallError):
+        install.build("seat", home=home, seat_bundle=seat_bundle, out=Out())
+    assert not install.Layout(home).current.exists()
+    assert not install.Layout(home).bin.exists()
+
+
+def test_seat_build_only_hashes_all_runtime_files(home: Path, seat_bundle: Path) -> None:
+    cfg = home / ".ssh/config"
+    cfg.parent.mkdir()
+    cfg.write_text(USER_CONFIG)
+    release = install.build("seat", home=home, seat_bundle=seat_bundle, out=Out())
+    lay = install.Layout(home)
+    assert not lay.current.exists()
+    assert not lay.manifest.exists()
+    assert not lay.bin.exists()
+    assert cfg.read_text() == USER_CONFIG
+    spec = install.ReleaseSpec.load(release)
+    assert spec.launchers["ssh-seat-job"] == "bin/ssh-seat-job"
+    assert spec.launchers["ssh-seat-remote"] == "bin/ssh-seat-remote"
+    hashes = json.loads((release / "RELEASE.json").read_text())
+    for name in ("bin/ssh-seat-job", "bin/ssh-seat-remote", "lib/seat_policy.py", "lib/seat_context.py",
+                 "lib/seat_supervisor.py", "lib/seat_profiles.py", "lib/seat_remote.py",
+                 "ssh/seat-agent/production/omarchy-seat-agent", "ssh/seat-agent/upstream.lock"):
+        assert hashes[name] == install.sha256(release / name)
+    assert not any("test-provider" in name or "sk-dummy" in name for name in hashes)
+    assert "ForwardAgent" not in (release / "ssh/omarchy-auth-prompts.conf.in").read_text()
+
+
+def test_seat_bundle_validation_rejects_incompatible_openssh(home: Path, seat_bundle: Path,
+                                                           monkeypatch: pytest.MonkeyPatch) -> None:
+    def incompatible(path: Path) -> None:
+        raise install.InstallError("installed OpenSSH must match reviewed 10.6p1")
+    monkeypatch.setattr(install, "validate_seat_wrapper", incompatible)
+    with pytest.raises(install.InstallError, match="OpenSSH"):
+        install.build("seat", home=home, seat_bundle=seat_bundle, out=Out())
+    assert not install.Layout(home).current.exists()
+
+
+def test_seat_rollback_removes_feature_launchers_and_preserves_ssh(home: Path, seat_bundle: Path) -> None:
+    cfg = home / ".ssh/config"
+    cfg.parent.mkdir()
+    cfg.write_text(USER_CONFIG)
+    install.install("ordinary", home=home, out=Out())
+    assert not (install.Layout(home).bin / "ssh-seat-job").exists()
+    install.install("seat", home=home, seat_bundle=seat_bundle, out=Out())
+    assert (install.Layout(home).bin / "ssh-seat-remote").exists()
+    install.rollback(home=home, out=Out())
+    assert install.Layout(home).current.read_text() == "ordinary\n"
+    assert not (install.Layout(home).bin / "ssh-seat-job").exists()
+    assert not (install.Layout(home).bin / "ssh-seat-remote").exists()
+    assert (install.Layout(home).bin / "auth-turn").exists()
+    assert cfg.read_text() == USER_CONFIG
+
+
+@pytest.mark.parametrize("name", ["lib/seat_policy.py", "ssh/seat-agent/production/omarchy-seat-agent"])
+def test_release_tampering_refused_before_activation(home: Path, seat_bundle: Path, name: str) -> None:
+    release = install.build("seat", home=home, seat_bundle=seat_bundle, out=Out())
+    (release / name).write_text("changed\n")
+    lay = install.Layout(home)
+    with pytest.raises(install.InstallError, match="release digest"):
+        install.Installer(lay, install.new_manifest(), Out()).activate("seat")
+    assert not lay.bin.exists()
+    assert not lay.current.exists()
+
+
+def test_build_preserves_active_manifest_and_refuses_active_replacement(home: Path, seat_bundle: Path) -> None:
+    install.install("ordinary", home=home, out=Out())
+    lay = install.Layout(home)
+    manifest = lay.manifest.read_bytes()
+    current = lay.current.read_bytes()
+    install.build("candidate", home=home, seat_bundle=seat_bundle, out=Out())
+    assert lay.manifest.read_bytes() == manifest
+    assert lay.current.read_bytes() == current
+    with pytest.raises(install.InstallError, match="active release"):
+        install.build("ordinary", home=home, out=Out())
+    assert lay.manifest.read_bytes() == manifest
+
+
+def test_seat_activation_refuses_missing_hash_manifest(home: Path, seat_bundle: Path) -> None:
+    release = install.build("seat", home=home, seat_bundle=seat_bundle, out=Out())
+    (release / "RELEASE.json").unlink()
+    lay = install.Layout(home)
+    with pytest.raises(install.InstallError, match="manifest is missing"):
+        install.Installer(lay, install.new_manifest(), Out()).activate("seat")
+    assert not lay.current.exists()
+
+
+def test_cli_build_never_calls_install(home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[str] = []
+    def stage(version: str, **kwargs: object) -> Path:
+        calls.append(version)
+        return home / "candidate"
+    def forbidden(*args: object, **kwargs: object) -> None:
+        raise AssertionError("build attempted installation")
+    def clean(source: Path) -> tuple[str, bool]:
+        return "clean", False
+    monkeypatch.setattr(install, "source_version", clean)
+    monkeypatch.setattr(install, "build", stage)
+    monkeypatch.setattr(install, "install", forbidden)
+    assert install.main(["build", "--seat-agent-bundle", "/fake/bundle"]) == 0
+    assert calls == ["clean"]
+
+
+def test_seat_recipe_is_independent_of_checkout_path(tmp_path: Path, seat_bundle: Path) -> None:
+    source = tmp_path / "another-checkout"
+    base = source / "ssh/seat-agent"
+    base.mkdir(parents=True)
+    for name in (*install.SEAT_INPUTS, "hook-protocol.json"):
+        shutil.copy2(install.REPO / "ssh/seat-agent" / name, base / name)
+    stage = tmp_path / "stage"
+    stage.mkdir()
+    install.stage_seat_bundle(stage, source, seat_bundle)
+    assert (stage / "ssh/seat-agent/production/manifest.json").read_bytes() == (seat_bundle / "manifest.json").read_bytes()
+
+
+def test_seat_release_requires_every_runtime_module(home: Path, tmp_path: Path, seat_bundle: Path) -> None:
+    source = tmp_path / "incomplete-source"
+    patterns = [*install.RELEASE_FILES, *install.SEAT_LAUNCHERS.values(), "ssh/seat-agent/*"]
+    for pattern in patterns:
+        for original in install.REPO.glob(pattern):
+            if not original.is_file() or original == install.REPO / "lib/seat_policy.py":
+                continue
+            target = source / original.relative_to(install.REPO)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(original, target)
+    with pytest.raises(install.InstallError, match=r"lib/seat_policy\.py"):
+        install.build("seat", home=home, source=source, seat_bundle=seat_bundle, out=Out())
+    assert not install.Layout(home).current.exists()

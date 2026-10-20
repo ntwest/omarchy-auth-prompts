@@ -5,6 +5,20 @@ the key's PIN and shows the touch notice in an Omarchy shell dialog that looks l
 (dimmed screen, themed card, label pill, key glyph, pulsing key while waiting). Built and
 tested 2026-10-05: a fresh `verify-required` login to the old tower, PIN + touch, 8 s.
 
+Seat signing adds explicitly scoped, temporary agent jobs through `ssh-seat-job` and the matching
+`ssh-seat-remote` helper. It requires an owner-reviewed local roster, the production bundle and
+running prompt capability `{"version":2,"completeContext":true,"requestCleanup":true}`. The
+[live-validation runbook](../plans/ssh-seat-signing-live-validation.md) describes preparation and
+the still-pending physical checks. Forwarding stays off by default. Installation, shell restart
+and physical tests need separate rollout approval.
+
+Delegated confirmation, PIN, touch, retry and queue cards carry verified requester, destination,
+key, seat, job and expiry labels. The PIN stays on the existing private FIFO path. After PIN
+entry the labelled card persists until its replacement arrives; Escape cancels the exact queue
+entry through the generated absolute `InstallPaths.authTurn` launcher. The running plugin must
+be updated and loaded before the feature can admit a request. A file copy alone does not update
+the keepLoaded plugin.
+
 | Piece | Installed as | What |
 |---|---|---|
 | `plugin/` | `~/.config/omarchy/plugins/ntw.ssh-askpass` (symlink), enabled | `panel` plugin, `keepLoaded`. Surfaces, font and key glyph come from `[polkit]` in `shell.toml`, like the polkit dialog, but the accent and border are the **opposite hue of the theme's polkit accent** (lightness held in 0.58–0.72; Matte Black's orange `#e68e0d` gives `#3983ef`), so a remote login never passes for a local root prompt and it follows theme changes. Grey themes (saturation < 0.2) get a fixed `#3fa7d6`. Override with `[ssh-askpass] accent` / `border`. The pill reads `Authorize SSH: root@office-tower-omarchy (key yk2)`, in near-black bold text on a solid accent fill (fixed near-black, so light themes stay readable); `[ssh-askpass] label-style = "plain"` gives accent text on the card background instead, like the polkit label (`SSH_ASKPASS_LABEL_STYLE` previews either) and the touch card says `Touch your security key to log in` (`Touch the blinking key to log in` with 2+ keys). The key pulses only with 2+ FIDO keys plugged in, following the polkit dialog's `[polkit] security-key-icon-blink` (always | multiple | never); the askpass counts keys with `ntw.polkit`'s `security-key-status.py --count`, a sysfs scan that opens no device. A `root@` login adds a `!! SSH ROOT ACCESS REQUESTED !!` box, white on solid red `#b91c1c`, between the label and the card (override: `[ssh-askpass] root-warning`, `root-warning-text`) |
