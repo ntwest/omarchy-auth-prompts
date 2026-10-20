@@ -27,7 +27,7 @@ HOME="$candidate_home" /usr/bin/python3 -I install.py build \
 
 After rollout approval, install the same reviewed feature source and bundle through `install.py install --seat-agent-bundle /absolute/production-bundle --no-restart` on each participating machine. Do not add `--ssh-config` for this feature. Each possible R needs the matching helper at `/home/ntw/.local/bin/ssh-seat-remote`; capability checks cover its relevant module and launcher bytes. No automatic remote installation or PATH fallback exists.
 
-Installation changes plugin files, but the running keepLoaded plugin still needs a separately scheduled shell restart. Before that restart, inspect `auth-turn list` and pending authentication processes. Wait until all prompts finish. Never restart with a pending pkexec. No restart is authorized by release preparation.
+Installation changes plugin files. The running keepLoaded plugin still needs a separately scheduled shell restart. Before that restart, inspect `auth-turn list` and pending authentication processes. Wait until all prompts finish. Never restart with a pending pkexec. No restart is authorized by release preparation.
 
 After the approved restart, require this read-only query to return exactly the following object:
 
@@ -86,7 +86,7 @@ Each seat reads `$XDG_CONFIG_HOME/omarchy-auth-prompts/ssh-seats.json`, defaulti
 
 Use `seat: laptop` and laptop's existing 0406 handle/public identity when seated there. The configured seat must match the local hostname through its ID, name or aliases. Exactly three distinct host pins are required. Copying main's roster unchanged to laptop fails the hostname check.
 
-Every object rejects missing or extra fields, and duplicate JSON keys fail. Host IDs, aliases and addresses start with an ASCII letter or digit. They contain only ASCII letters, digits, underscore, dot, colon or hyphen, at most 253 characters. Display names and key labels must be clean and at most 120 characters. Names and aliases must resolve uniquely without case ambiguity. Ports are integers from 1 through 65535.
+Every object rejects missing or extra fields, and duplicate JSON keys fail. Host IDs, aliases and addresses start with an ASCII letter or digit. They contain only ASCII letters, digits, underscore, dot, colon or hyphen, and are at most 253 characters. Display names and key labels must be clean and at most 120 characters. Names and aliases must resolve uniquely without case ambiguity. Ports are integers from 1 through 65535.
 
 Public keys contain exactly a supported type and canonical base64, with no comment. Host keys support Ed25519, NIST P-256 ECDSA and RSA. SK identities support Ed25519-SK and ECDSA-SK with an `ssh:` application. Host fingerprints must be distinct. The roster is at most 65536 bytes and contains no NULs. Encrypted, software, unsupported or mismatched handles fail before loading; the admitted handle becomes a private immutable snapshot.
 
@@ -94,7 +94,7 @@ Public keys contain exactly a supported type and canonical base64, with no comme
 
 Before every operation that can use a key, announce the seat, key, requester, destination and expected PIN/touch sequence. Inspect the authentication queue and pending pkexec processes immediately beforehand. If any pkexec may be waiting, stop and let it finish. Do not run key-discovery tools to identify the plugged-in key.
 
-Use private explicit SSH profiles with pinned known-hosts files, selected existing handle, user `ntw`, `IdentitiesOnly yes`, no inherited config, no proxy and `ControlMaster no`/`ControlPath none`. Do not close any existing master or reuse it to establish acceptance. The feature transport creates its own fresh private profiles and groups.
+Use private, explicit SSH profiles with pinned known-hosts files, the selected existing handle and user `ntw`. Set `IdentitiesOnly yes`, no inherited config, no proxy and `ControlMaster no`/`ControlPath none`. Do not close any existing master or reuse it to establish acceptance. The feature transport creates its own fresh private profiles and groups.
 
 For each confirmation, PIN, touch, retry and queue phase, record the labels the owner actually saw. Include outer preflight and outer job authentication separately from onward signing. Every feature phase must name requester, `ntw` destination, key, seat, job and expiry. Treat missing, “unknown”, inherited or incorrect labels as a failure and stop before approval. Never record a PIN or credential-handle bytes. Do not intentionally enter a wrong PIN.
 

@@ -14,7 +14,7 @@ and physical tests need separate rollout approval.
 
 Delegated confirmation, PIN, touch, retry and queue cards carry verified requester, destination,
 key, seat, job and expiry labels. The PIN stays on the existing private FIFO path. After PIN
-entry the labelled card persists until its replacement arrives; Escape cancels the exact queue
+entry, the labelled card persists until its replacement arrives. Escape cancels the exact queue
 entry through the generated absolute `InstallPaths.authTurn` launcher. The running plugin must
 be updated and loaded before the feature can admit a request. A file copy alone does not update
 the keepLoaded plugin.

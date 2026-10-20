@@ -13,7 +13,7 @@ status: draft
 
 **Tech Stack:** Python 3.14 stdlib, existing auth-turn and askpass/QML, pinned OpenSSH agent patch, shell launchers, pytest and existing repo gates.
 
-**Spec:** [Approved design](ssh-seat-signing-design.md); [feasibility evidence](ssh-seat-signing-feasibility.md); `ssh/seat-agent/hook-protocol.json`. The owner authorized implementation on 2026-10-20. Authorized implementation is complete; final branch and document reviews, rollout approval and real-machine acceptance remain pending. Installation and live SSH changes remain outside this preparation phase.
+**Spec:** [Approved design](ssh-seat-signing-design.md); [feasibility evidence](ssh-seat-signing-feasibility.md); `ssh/seat-agent/hook-protocol.json`. The owner authorized implementation on 2026-10-20. Authorized implementation is complete. Whole-branch code review and substantive document review have passed. Rollout approval and real-machine acceptance remain pending. Installation and live SSH changes remain outside this preparation phase.
 
 ## Global Constraints
 
@@ -100,7 +100,8 @@ status: draft
 
 Task 5 packaging has fake-HOME tests and the [draft live-validation runbook](ssh-seat-signing-live-validation.md).
 The physical negative tests and observed-card record above remain pending. Independent branch
-review and final durable-document review are controller-owned and remain pending at this stage.
+review and substantive document review passed. The controller completes final readability and
+inactive release staging before presenting the candidate for owner review.
 
 Each task uses failing tests before implementation and commits only after its gates pass. Review the full branch once at the end. The final report must distinguish simulated checks from hardware tests and name every skipped or unexecuted acceptance test.
 
