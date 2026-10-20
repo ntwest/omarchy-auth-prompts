@@ -1,0 +1,8 @@
+# OpenSSH portable release, authenticated with RELEASE_KEY.asc from cdn.openbsd.org.
+VERSION=10.6p1
+TAG=V_10_6_P1
+COMMIT=a8c72b842423f0774f542d3c2197247c3dd28d74
+ARCHIVE_SHA256=a9dc9565dffe8640f64d863cd29a32bc4a3dbdec0566a7fc44c5d6ee767d5f39
+SOURCE_TREE_SHA256=47f321096c6163850d5b0827810b8cde8f98e2ab16f329503f8f18959e02f07e
+SIGNER=7168B983815A5EEF59A4ADFD2A3F414E736060BA
+# Build options are fixed in build.sh: --without-pam --without-libedit --without-security-key-builtin.

@@ -34,3 +34,7 @@ install: ## Install the committed tree as a release (ARGS="--session-env" etc.)
 
 uninstall: ## Remove the installed release and restore what it replaced
 	/usr/bin/python3 -I install.py uninstall
+
+.PHONY: test-seat-agent
+test-seat-agent: ## Opt-in private agent proof; requires authenticated upstream source under .seat-agent-build/upstream/
+	OMARCHY_SEAT_AGENT_LAB=1 OMARCHY_AUTH_PROMPTS_TEST=1 uv run pytest -q tests/test_seat_agent_*.py
