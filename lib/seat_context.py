@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import select
 import socket
 import struct
 import time
@@ -15,6 +16,8 @@ from typing import TYPE_CHECKING
 import procs
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from seat_policy import Json
 
 
@@ -81,19 +84,31 @@ class ContextStore:
             return None
         return context
 
-    def serve(self, connection: socket.socket) -> None:
+    def serve(
+        self,
+        connection: socket.socket,
+        *,
+        deadline: float | None = None,
+        cancelled: Callable[[], bool] | None = None,
+    ) -> None:
         """Identity comes only from kernel peer credentials; clients send a request ID only."""
-        connection.settimeout(0.2)
+        until = (
+            min(time.monotonic() + 0.2, deadline)
+            if deadline is not None
+            else time.monotonic() + 0.2
+        )
+        stopped = cancelled or (lambda: False)
+        connection.setblocking(False)
         try:
             peer_pid, peer_uid, _ = struct.unpack(
                 "3i", connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
             )
             if peer_uid != os.getuid():
                 return
-            size = struct.unpack(">I", _exact(connection, 4))[0]
+            size = struct.unpack(">I", _exact(connection, 4, until, stopped))[0]
             if not 1 <= size <= 256:
                 return
-            raw = _exact(connection, size)
+            raw = _exact(connection, size, until, stopped)
             value: Json = json.loads(raw)
             if not isinstance(value, dict) or set(value) != {"v", "request"}:
                 return
@@ -119,16 +134,57 @@ class ContextStore:
             response = json.dumps(
                 None if context is None else asdict(context), separators=(",", ":")
             ).encode()
-            connection.sendall(struct.pack(">I", len(response)) + response)
+            _send(
+                connection, struct.pack(">I", len(response)) + response, until, stopped
+            )
         except OSError, EOFError, ValueError, struct.error:
             return
 
 
-def _exact(connection: socket.socket, size: int) -> bytes:
+def _ready(
+    connection: socket.socket,
+    deadline: float,
+    cancelled: Callable[[], bool],
+    *,
+    writing: bool = False,
+) -> None:
+    while True:
+        remaining = deadline - time.monotonic()
+        if cancelled() or remaining <= 0:
+            raise TimeoutError("context request cancelled or expired")
+        readable, writable, _ = select.select(
+            [] if writing else [connection],
+            [connection] if writing else [],
+            [],
+            min(0.02, remaining),
+        )
+        if readable or writable:
+            return
+
+
+def _exact(
+    connection: socket.socket, size: int, deadline: float, cancelled: Callable[[], bool]
+) -> bytes:
     data = bytearray()
     while len(data) < size:
+        _ready(connection, deadline, cancelled)
         part = connection.recv(size - len(data))
         if not part:
             raise EOFError("context client disconnected")
         data.extend(part)
     return bytes(data)
+
+
+def _send(
+    connection: socket.socket,
+    data: bytes,
+    deadline: float,
+    cancelled: Callable[[], bool],
+) -> None:
+    sent = 0
+    while sent < len(data):
+        _ready(connection, deadline, cancelled, writing=True)
+        size = connection.send(data[sent:])
+        if not size:
+            raise EOFError("context client disconnected")
+        sent += size

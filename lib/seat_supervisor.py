@@ -124,6 +124,15 @@ def decode_event(raw: bytes) -> AgentEvent:
     return event
 
 
+def _callback_lost(channel: socket.socket) -> bool:
+    try:
+        return channel.recv(1, socket.MSG_PEEK | socket.MSG_DONTWAIT) == b""
+    except BlockingIOError:
+        return False
+    except OSError:
+        return True
+
+
 class AdmissionHooks(Protocol):
     def phase(self, context: PromptContext, phase: str) -> bool: ...
     def terminal(self, context: PromptContext, success: bool) -> None: ...
@@ -494,13 +503,10 @@ class SeatSupervisor:
                     or time.monotonic() >= startup_deadline
                 ):
                     raise RuntimeError("private seat agent failed to become ready")
-                try:
-                    if parent.recv(1, socket.MSG_PEEK | socket.MSG_DONTWAIT) == b"":
-                        raise RuntimeError(
-                            "private seat agent callback disconnected at startup"
-                        )
-                except BlockingIOError:
-                    pass
+                if _callback_lost(parent):
+                    raise RuntimeError(
+                        "private seat agent callback disconnected at startup"
+                    )
                 time.sleep(0.01)
             constraints = ["-h", policy.requester.id]
             for pin in policy.destinations:
@@ -524,13 +530,19 @@ class SeatSupervisor:
             )
             loading = OwnedProcess.record(loader)
             owned.append(loading)
-            while not loading.exited():
+            while True:
+                if _callback_lost(parent):
+                    raise RuntimeError(
+                        "private seat agent callback disconnected while loading key"
+                    )
                 if (
                     self.cancelled
                     or time.monotonic() >= policy.deadline
                     or identity.exited()
                 ):
                     return 124
+                if loading.exited():
+                    break
                 time.sleep(0.01)
             # Reap a short-lived loader only after cancelling its group.
             loading.signal(signal.SIGKILL)
@@ -574,7 +586,13 @@ class SeatSupervisor:
                     if selected.data == "context":
                         connection, _ = listener.accept()
                         with connection:
-                            store.serve(connection)
+                            store.serve(
+                                connection,
+                                deadline=policy.deadline,
+                                cancelled=lambda: (
+                                    self.cancelled or _callback_lost(parent)
+                                ),
+                            )
                         continue
                     data = parent.recv(MAX_FRAME + 4)
                     if not data:

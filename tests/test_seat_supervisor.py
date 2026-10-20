@@ -466,3 +466,121 @@ def test_kernel_peer_lookup_for_actual_live_askpass_child(tmp_path: Path) -> Non
         if agent.returncode is None:
             owned.stop()
         listener.close()
+
+
+def test_callback_loss_cancels_live_loader_before_expiry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from dataclasses import replace
+
+    job = prepare_tools(tmp_path, monkeypatch)
+    job = replace(job, deadline=time.monotonic() + 2)
+    loader_marker = tmp_path / "loader-pid"
+    agent_marker = tmp_path / "agent-pid"
+    loader = tmp_path / "loader-stub"
+    loader.write_text(
+        "#!/usr/bin/python3 -I\nimport os,time\n"
+        f'open({str(loader_marker)!r},"w").write(str(os.getpid()))\n'
+        "time.sleep(30)\n"
+    )
+    loader.chmod(0o700)
+    monkeypatch.setenv("OMARCHY_AUTH_PROMPTS_SEAT_SSH_ADD", str(loader))
+    agent = tmp_path / "agent-stub"
+    agent.write_text(
+        "#!/usr/bin/python3 -I\nimport os,socket,sys,time\n"
+        's=socket.socket(socket.AF_UNIX);s.bind(sys.argv[sys.argv.index("-a")+1]);s.listen()\n'
+        f'open({str(agent_marker)!r},"w").write(str(os.getpid()))\n'
+        f"while not os.path.exists({str(loader_marker)!r}): time.sleep(0.01)\n"
+        'os.close(int(sys.argv[-1].split("=")[1]));time.sleep(30)\n'
+    )
+    transport = LocalTransport(30)
+    hooks = AllowHooks()
+    began = time.monotonic()
+    with pytest.raises(RuntimeError, match="callback disconnected"):
+        SeatSupervisor(transport, hooks).run(job, ["true"])
+    assert time.monotonic() - began < 1
+    assert transport.process is None
+    assert hooks.released == [False]
+    for marker in (loader_marker, agent_marker):
+        entry = procs.stat(int(marker.read_text()))
+        assert entry is None or entry.state == "Z"
+
+
+@pytest.mark.parametrize("mode", ["expiry", "cancel", "eof"])
+def test_slow_context_client_cannot_delay_active_prompt_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    from dataclasses import replace
+
+    job = prepare_tools(tmp_path, monkeypatch)
+    if mode == "expiry":
+        job = replace(job, deadline=time.monotonic() + 0.4)
+    prompt_marker = tmp_path / "prompt-pid"
+    askpass = tmp_path / "slow-askpass"
+    askpass.write_text(
+        "#!/usr/bin/python3 -I\nimport json,os,socket,struct,time\n"
+        's=socket.socket(socket.AF_UNIX);s.connect(os.environ["SSH_SEAT_CONTEXT"])\n'
+        f'open({str(prompt_marker)!r},"w").write(str(os.getpid()))\n'
+        'raw=json.dumps({"v":1,"request":os.environ["SSH_SEAT_REQUEST"]},separators=(",",":")).encode()\n'
+        'for byte in struct.pack(">I",len(raw))+raw:\n s.sendall(bytes([byte]));time.sleep(0.05)\n'
+        "time.sleep(30)\n"
+    )
+    askpass.chmod(0o700)
+    monkeypatch.setenv("OMARCHY_AUTH_PROMPTS_SEAT_ASKPASS", str(askpass))
+    agent = tmp_path / "agent-stub"
+    agent.write_text(
+        "#!/usr/bin/python3 -I\nimport json,os,socket,struct,subprocess,sys,time\n"
+        's=socket.socket(socket.AF_UNIX);s.bind(sys.argv[sys.argv.index("-a")+1]);s.listen()\n'
+        'channel=socket.socket(fileno=int(sys.argv[-1].split("=")[1]))\n'
+        'start=open("/proc/self/stat").read().rsplit(")",1)[1].split()[19]\n'
+        'def exact(n):\n data=b""\n while len(data)<n: data+=channel.recv(n-len(data))\n return data\n'
+        f'context={{"user_hex":"6e7477","key":{job.key.fingerprint!r},"hosts":{[job.requester.fingerprint, job.destinations[0].host.fingerprint]!r}}}\n'
+        'for phase in ("prepare","confirm","touch"):\n'
+        ' raw=json.dumps({"v":1,"job":"'
+        + "a" * 32
+        + '","request":"'
+        + "b" * 32
+        + '","agent_pid":os.getpid(),"agent_start":start,"phase":phase,"context":context},separators=(",",":")).encode()\n'
+        ' channel.sendall(struct.pack(">I",len(raw))+raw);exact(struct.unpack(">I",exact(4))[0])\n'
+        'subprocess.Popen([os.environ["SSH_ASKPASS"]],env={**os.environ,"SSH_SEAT_REQUEST":"'
+        + "b"
+        * 32
+        + '"})\n'
+        f"while not os.path.exists({str(prompt_marker)!r}): time.sleep(0.005)\n"
+        + ("time.sleep(0.1);channel.close()\n" if mode == "eof" else "")
+        + "time.sleep(30)\n"
+    )
+    transport = LocalTransport(30)
+    hooks = AllowHooks()
+    supervisor = SeatSupervisor(transport, hooks)
+
+    def cancel_after_context_started() -> None:
+        until = time.monotonic() + 2
+        while not prompt_marker.exists() and time.monotonic() < until:
+            time.sleep(0.005)
+        time.sleep(0.1)
+        supervisor.cancel()
+
+    cancelling: threading.Thread | None = None
+    if mode == "cancel":
+        cancelling = threading.Thread(target=cancel_after_context_started)
+        cancelling.start()
+    began = time.monotonic()
+    try:
+        if mode == "eof":
+            with pytest.raises(RuntimeError, match="callback disconnected"):
+                supervisor.run(job, ["true"])
+        else:
+            assert supervisor.run(job, ["true"]) == 124
+    finally:
+        if cancelling is not None:
+            cancelling.join(timeout=3)
+    assert time.monotonic() - began < 1.2
+    assert hooks.phases == ["prepare", "confirm", "touch"]
+    assert hooks.released == [False]
+    assert transport.process is not None
+    assert transport.process.returncode is not None
+    entry = procs.stat(int(prompt_marker.read_text()))
+    assert entry is None or entry.state == "Z"
+    assert transport.runtime is not None
+    assert not transport.runtime.exists()
