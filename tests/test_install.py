@@ -954,3 +954,109 @@ def test_seat_release_requires_every_runtime_module(home: Path, tmp_path: Path, 
     with pytest.raises(install.InstallError, match=r"lib/seat_policy\.py"):
         install.build("seat", home=home, source=source, seat_bundle=seat_bundle, out=Out())
     assert not install.Layout(home).current.exists()
+
+
+def _cache_fixture(release: Path) -> Path:
+    module = release / "lib/inert_cache_probe.py"
+    module.write_text("VALUE = 'reviewed-source'\n")
+    done = subprocess.run([install.PYTHON, "-I", "-c",
+        "import importlib.util,py_compile,sys; py_compile.compile(sys.argv[1],doraise=True); "
+        "print(importlib.util.cache_from_source(sys.argv[1]))", str(module)],
+        capture_output=True, text=True, check=True, stdin=subprocess.DEVNULL)
+    (release / "RELEASE.json").write_text(json.dumps(install.release_hashes(release)))
+    return Path(done.stdout.strip())
+
+
+def test_activation_rejects_valid_header_changed_executable_cache(home: Path) -> None:
+    release = install.build("cache", home=home, out=Out())
+    cache = _cache_fixture(release)
+    done = subprocess.run([install.PYTHON, "-I", "-B", "-c",
+        "import marshal,sys; from pathlib import Path; p=Path(sys.argv[1]); raw=p.read_bytes(); "
+        "p.write_bytes(raw[:16]+marshal.dumps(compile(\"VALUE = 'untracked-cache'\\n\",sys.argv[2],'exec'))); "
+        "sys.path.insert(0,str(p.parent.parent)); import inert_cache_probe; print(inert_cache_probe.VALUE)",
+        str(cache), str(release / "lib/inert_cache_probe.py")],
+        capture_output=True, text=True, check=True, stdin=subprocess.DEVNULL)
+    assert done.stdout.strip() == "untracked-cache"
+    assert (release / "lib/inert_cache_probe.py").read_text() == "VALUE = 'reviewed-source'\n"
+    lay = install.Layout(home)
+    with pytest.raises(install.InstallError, match="release digest"):
+        install.Installer(lay, install.new_manifest(), Out()).activate("cache")
+    assert not lay.current.exists()
+    assert not lay.bin.exists()
+    assert not lay.manifest.exists()
+
+
+def test_activation_rejects_extra_runtime_created_cache(home: Path) -> None:
+    release = install.build("cache", home=home, out=Out())
+    cache = _cache_fixture(release)
+    cache.unlink()
+    (release / "RELEASE.json").write_text(json.dumps(install.release_hashes(release)))
+    done = subprocess.run([install.PYTHON, "-I", "-c",
+        "import sys; sys.path.insert(0,sys.argv[1]); import inert_cache_probe; print(inert_cache_probe.VALUE)",
+        str(release / "lib")], capture_output=True, text=True, check=True, stdin=subprocess.DEVNULL)
+    assert done.stdout.strip() == "reviewed-source"
+    assert cache.is_file()
+    lay = install.Layout(home)
+    with pytest.raises(install.InstallError, match="release digest"):
+        install.Installer(lay, install.new_manifest(), Out()).activate("cache")
+    assert not lay.current.exists()
+    assert not lay.bin.exists()
+    assert not lay.manifest.exists()
+
+
+@pytest.mark.parametrize("kind", ["symlink", "fifo"])
+def test_activation_rejects_unsafe_cache_entries(home: Path, kind: str) -> None:
+    release = install.build("cache", home=home, out=Out())
+    cache = release / "lib/__pycache__/unexpected.pyc"
+    if kind == "symlink":
+        cache.symlink_to(release / "lib/settings.py")
+    else:
+        os.mkfifo(cache)
+    lay = install.Layout(home)
+    with pytest.raises(install.InstallError, match=r"unsafe.*release"):
+        install.Installer(lay, install.new_manifest(), Out()).activate("cache")
+    assert not lay.current.exists()
+
+
+def test_staged_cache_hashes_exist_before_launcher_imports(home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    original = install.verify
+    def checked(stage: Path, version: str) -> None:
+        hashes = json.loads((stage / "RELEASE.json").read_text())
+        caches = list(stage.glob("lib/__pycache__/*.pyc"))
+        assert caches
+        assert all(hashes[str(path.relative_to(stage))] == install.sha256(path) for path in caches)
+        original(stage, version)
+    monkeypatch.setattr(install, "verify", checked)
+    install.build("cache", home=home, out=Out())
+
+
+def test_checkout_bytecode_is_never_copied(home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    source = python_source(tmp_path, None)
+    cache = source / "tools/__pycache__/poison.pyc"
+    cache.parent.mkdir()
+    cache.write_bytes(b"unreviewed bytecode")
+    monkeypatch.setattr(install, "RELEASE_FILES", ["tools/prog", "tools/__pycache__/*.pyc"])
+    monkeypatch.setattr(install, "LAUNCHERS", {"prog": "tools/prog"})
+    monkeypatch.setattr(install, "PLUGINS", {})
+    monkeypatch.setattr(install, "VERIFY", [])
+    monkeypatch.setattr(install, "HOME_TEMPLATES", {})
+    with pytest.raises(install.InstallError, match="source cache"):
+        install.build("cache", home=home, source=source, out=Out())
+
+
+def test_cache_drift_refused_before_any_staged_launcher_import(home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    original = install.verify
+    def corrupted(stage: Path, version: str) -> None:
+        cache = next(stage.glob("lib/__pycache__/settings.*.pyc"))
+        cache.write_bytes(cache.read_bytes() + b"unexpected bytes")
+        original(stage, version)
+    def forbidden(program: Path) -> bool:
+        raise AssertionError("staged launcher reached before cache verification")
+    monkeypatch.setattr(install, "verify", corrupted)
+    monkeypatch.setattr(install, "is_python", forbidden)
+    with pytest.raises(install.InstallError, match="release digest"):
+        install.build("cache", home=home, out=Out())
+    lay = install.Layout(home)
+    assert not lay.current.exists()
+    assert not lay.bin.exists()
+    assert not lay.manifest.exists()

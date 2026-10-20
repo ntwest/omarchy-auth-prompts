@@ -13,7 +13,7 @@ status: draft
 
 **Tech Stack:** Python 3.14 stdlib, existing auth-turn and askpass/QML, pinned OpenSSH agent patch, shell launchers, pytest and existing repo gates.
 
-**Spec:** [Approved design](ssh-seat-signing-design.md); [feasibility evidence](ssh-seat-signing-feasibility.md); `ssh/seat-agent/hook-protocol.json`. This plan awaits owner review before implementation. It does not authorize installing or changing live SSH configuration.
+**Spec:** [Approved design](ssh-seat-signing-design.md); [feasibility evidence](ssh-seat-signing-feasibility.md); `ssh/seat-agent/hook-protocol.json`. The owner authorized implementation on 2026-10-20. Authorized implementation is complete; final branch and document reviews, rollout approval and real-machine acceptance remain pending. Installation and live SSH changes remain outside this preparation phase.
 
 ## Global Constraints
 

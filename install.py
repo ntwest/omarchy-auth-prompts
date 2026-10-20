@@ -353,9 +353,22 @@ def release_hashes(release: Path) -> dict[str, str]:
     for path in sorted(release.rglob("*")):
         if path.is_symlink():
             raise InstallError(f"unsafe release symlink: {path}")
-        if path.is_file() and path != release / "RELEASE.json" and "__pycache__" not in path.parts:
+        if path.is_dir():
+            continue
+        if not path.is_file():
+            raise InstallError(f"unsafe nonregular release file: {path}")
+        if path != release / "RELEASE.json":
             hashes[str(path.relative_to(release))] = sha256(path)
     return hashes
+
+
+def verify_release_hashes(release: Path) -> None:
+    try:
+        recorded: object = json.loads((release / "RELEASE.json").read_text(), object_pairs_hook=unique_json)
+        if recorded != release_hashes(release):
+            raise InstallError("release digest mismatch; refusing activation")
+    except (OSError, ValueError) as exc:
+        raise InstallError(f"invalid release digest manifest: {exc}") from exc
 
 
 def build_release(lay: Layout, version: str, source: Path, *, seat_bundle: Path | None = None) -> Path:
@@ -376,6 +389,8 @@ def build_release(lay: Layout, version: str, source: Path, *, seat_bundle: Path 
             if not matches:
                 raise InstallError(f"missing from the source: {pattern}")
             for src in matches:
+                if "__pycache__" in src.parts or src.suffix in {".pyc", ".pyo"}:
+                    raise InstallError(f"refusing preexisting source cache: {src}")
                 dst = stage / src.relative_to(source)
                 dst.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(src, dst)
@@ -387,8 +402,9 @@ def build_release(lay: Layout, version: str, source: Path, *, seat_bundle: Path 
                               capture_output=True, text=True, check=False)
         if done.returncode != 0:
             raise InstallError(f"byte-compile failed: {done.stdout}{done.stderr}")
-        verify(stage, version)
         (stage / "RELEASE.json").write_text(json.dumps(release_hashes(stage), sort_keys=True, indent=1) + "\n")
+        verify(stage, version)
+        verify_release_hashes(stage)
     except BaseException:
         shutil.rmtree(stage, ignore_errors=True)
         raise
@@ -402,6 +418,8 @@ def build_release(lay: Layout, version: str, source: Path, *, seat_bundle: Path 
 
 
 def verify(stage: Path, version: str) -> None:
+    # Hashes cover the freshly compiled caches before any staged Python import.
+    verify_release_hashes(stage)
     for name, rel in ReleaseSpec.load(stage).launchers.items():
         program = stage / rel
         if is_python(program):
@@ -598,8 +616,7 @@ class Installer:
         try:
             manifest = release / "RELEASE.json"
             if manifest.exists():
-                if json.loads(manifest.read_text(), object_pairs_hook=unique_json) != release_hashes(release):
-                    raise InstallError("release digest mismatch; refusing activation")
+                verify_release_hashes(release)
             elif any(name in spec.launchers for name in SEAT_LAUNCHERS):
                 raise InstallError("seat release digest manifest is missing")
             if any(name in spec.launchers for name in SEAT_LAUNCHERS):
