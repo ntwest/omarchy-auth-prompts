@@ -11,7 +11,6 @@ import signal
 import socket
 import struct
 import subprocess
-import sys
 import tempfile
 import threading
 import time
@@ -19,6 +18,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 import settings
+from diagnostics import DiagnosticRelay, emit
 from seat_policy import Json, quote_command
 from seat_profiles import (
     RemoteProfile,
@@ -45,7 +45,7 @@ EXEC_BARRIER = "import os,sys,json; fd=int(sys.argv[1]); ok=os.read(fd,1); os.cl
 def capability() -> str:
     root = Path(__file__).resolve().parent
     digest = hashlib.sha256(PROTOCOL.encode())
-    for name in ("seat_remote.py", "seat_profiles.py", "seat_policy.py", "settings.py"):
+    for name in ("seat_remote.py", "seat_profiles.py", "seat_policy.py", "settings.py", "diagnostics.py", "seat_supervisor.py", "waiting.py"):
         digest.update(name.encode() + b"\0" + (root / name).read_bytes())
     digest.update((root.parent / "bin/ssh-seat-remote").read_bytes())
     return PROTOCOL + ":" + digest.hexdigest()
@@ -165,7 +165,7 @@ def main(args: list[str]) -> int:
         env["SSH_SK_HELPER"] = "/usr/bin/false"
         os.execve(argv[0], argv, env)
     except (OSError, EOFError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
-        print(f"ssh-seat-remote: {error}", file=sys.stderr)
+        emit(f"ssh-seat-remote: {error}")
         return 1
 
 
@@ -244,6 +244,18 @@ def _exchange(child: subprocess.Popen[bytes], outgoing: bytes, expected: bytes, 
 
 
 class SeatTransport:
+    def __init__(self) -> None:
+        self.diagnostics: DiagnosticRelay | None = None
+
+    def check(self) -> None:
+        if self.diagnostics is not None:
+            self.diagnostics.check()
+
+    def close(self) -> None:
+        if self.diagnostics is not None:
+            self.diagnostics.close()
+            self.diagnostics = None
+
     def start(self, policy: JobPolicy, command: list[str], agent_socket: Path, runtime: Path,
               env: Mapping[str, str], cancelled: Callable[[], bool]) -> subprocess.Popen[bytes]:
         ssh, helper = settings.tool("seat-ssh"), settings.tool("seat-remote")
@@ -277,18 +289,29 @@ class SeatTransport:
         process: subprocess.Popen[bytes] | None = None
         owned: OwnedProcess | None = None
         outer: OuterTurn | None = None
+        relay: DiagnosticRelay | None = None
         try:
-            process = subprocess.Popen(["/usr/bin/python3", "-I", "-c", EXEC_BARRIER, str(read_fd), json.dumps(argv)], env=env, pass_fds=(read_fd,), start_new_session=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+            process = subprocess.Popen(["/usr/bin/python3", "-I", "-c", EXEC_BARRIER, str(read_fd), json.dumps(argv)], env=env, pass_fds=(read_fd,), start_new_session=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
             owned = OwnedProcess.record(process)
+            if process.stderr is None:
+                raise RuntimeError("outer diagnostic pipe is missing")
+            relay = DiagnosticRelay(process.stderr.fileno())
+            process.stderr.close()
+            diagnostic = relay
+
+            def interrupted() -> bool:
+                diagnostic.check()
+                return cancelled()
+
             outer = OuterTurn(policy, process.pid, owned.start)
-            if not outer.admit(cancelled):
+            if not outer.admit(interrupted):
                 raise InterruptedError("outer queue admission refused")
             os.write(write_fd, b"1")
             os.close(write_fd)
             write_fd = -1
             admitted_turn = outer
             token = os.urandom(16).hex()
-            _exchange(process, bootstrap_request(profile, command, token, setup=setup), readiness(token), lambda: admitted_turn.interrupted(cancelled) or time.monotonic() >= policy.deadline)
+            _exchange(process, bootstrap_request(profile, command, token, setup=setup), readiness(token), lambda: admitted_turn.interrupted(interrupted) or time.monotonic() >= policy.deadline)
             # The remote cannot run onward work until the outer turn has been released.
             outer.close()
             outer = None
@@ -300,7 +323,7 @@ class SeatTransport:
             process.stdin.flush()
             if setup:
                 while not owned.exited():
-                    if cancelled() or time.monotonic() >= policy.deadline:
+                    if interrupted() or time.monotonic() >= policy.deadline:
                         raise InterruptedError("setup cancelled")
                     time.sleep(0.01)
                 result = owned.stop()
@@ -313,6 +336,9 @@ class SeatTransport:
             else:
                 if process.stdout is None:
                     raise RuntimeError("outer output pipe is missing")
+                relay.check()
+                self.diagnostics = relay
+                relay = None
                 owned = None  # Supervisor now owns the still-unreaped process group.
             return process
         finally:
@@ -322,8 +348,10 @@ class SeatTransport:
             if owned is not None:
                 owned.stop()
                 if process is not None:
-                    for stream in (process.stdin, process.stdout):
+                    for stream in (process.stdin, process.stdout, process.stderr):
                         if stream is not None:
                             stream.close()
+            if relay is not None:
+                relay.close()
             if outer is not None:
                 outer.close()

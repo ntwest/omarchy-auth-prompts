@@ -115,7 +115,7 @@ LAUNCHERS: dict[str, str] = {
     "omarchy-auth-prompts": "install.py",
 }
 SEAT_LAUNCHERS: dict[str, str] = {"ssh-seat-job": "bin/ssh-seat-job", "ssh-seat-remote": "bin/ssh-seat-remote"}
-SEAT_MODULES = ("lib/seat_cli.py", "lib/seat_policy.py", "lib/seat_context.py",
+SEAT_MODULES = ("lib/diagnostics.py", "lib/seat_cli.py", "lib/seat_policy.py", "lib/seat_context.py",
                 "lib/seat_supervisor.py", "lib/seat_profiles.py", "lib/seat_remote.py")
 SEAT_INPUTS = ("build.sh", "upstream.lock", "start.py", "context.patch")
 SEAT_ARTIFACTS = ("omarchy-seat-agent", "ssh-sk-helper", "run-seat-agent", "manifest.json")

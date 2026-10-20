@@ -75,7 +75,8 @@ def test_direct_rsync_pinned_endpoints(tmp_path: Path, monkeypatch: pytest.Monke
             assert not any("outer_context" in entry for entry in TurnList().entries())
             return True
         lab.on_event = admitted
-        process = SeatTransport().start(policy, [command], path / "agent", runtime, env, lambda: False)
+        transport = SeatTransport()
+        process = transport.start(policy, [command], path / "agent", runtime, env, lambda: False)
         owned = OwnedProcess.record(process)
         try:
             until = time.monotonic() + 15
@@ -88,6 +89,7 @@ def test_direct_rsync_pinned_endpoints(tmp_path: Path, monkeypatch: pytest.Monke
         finally:
             if process.returncode is None:
                 owned.stop()
+            transport.close()
         captured = capfd.readouterr()
         assert b"COPY-DONE" in output
         assert b"FILE-CONTENTS-MUST-NOT-TRANSIT-SEAT" not in output
@@ -136,3 +138,126 @@ def test_onward_refusal_never_probes_hardware(tmp_path: Path, monkeypatch: pytes
         assert not marker.exists()
         after = (path / "sk-calls").read_bytes() if (path / "sk-calls").exists() else b""
         assert after == before
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+def test_terminal_transport_labels_both_outer_pin_and_touch_attempts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cancel: bool) -> None:
+    import json
+    import pty
+
+    import procs
+    import seat_remote
+    from test_seat_prompt_context import unlocked
+
+    with create_lab(tmp_path / "lab", dummy_delay=0.3) as lab:
+        path = lab.path
+        unlocked(monkeypatch, path)
+        port = int((path / "sshd-r.conf").read_text().split("Port ")[1].splitlines()[0])
+        public, fingerprint, _ = seat_policy.public_identity(" ".join((path / "host-r.pub").read_text().split()[:2]))
+        requester = seat_policy.HostPin("r", "Laptop", (), "127.0.0.1", port, public, fingerprint)
+        seat = seat_policy.HostPin("seat", "Main", (), "127.0.0.1", 1, public, fingerprint)
+        public, fingerprint, _ = seat_policy.public_identity(" ".join((path / "sk.pub").read_text().split()[:2]), security_key=True)
+        key = seat_policy.KeyPin(path / "sk", "Fake owner key", public, fingerprint)
+        policy = seat_policy.JobPolicy("a" * 32, seat, requester, (seat_policy.DestinationPin("ntw", seat),), key, "outer prompt fixture", time.monotonic() + 15, 1)
+        runtime = path / "runtime"
+        runtime.mkdir(mode=0o700)
+        (runtime / ".nobackup").touch()
+        (runtime / "key-handle").write_bytes(key.validate_handle())
+        (runtime / "key-handle").chmod(0o600)
+        prompts = path / "outer-prompts"
+        terminal = path / "terminal-check"
+        outer = script(path / "outer-ssh", '#!/usr/bin/python3 -I\nimport os,sys\n'
+            f'with open({str(terminal)!r},"a") as f: f.write(str(os.getpid())+" "+str(os.isatty(2))+"\\n")\n'
+            'os.write(2,b"outer diagnostic delivered\\n")\n'
+            f'os.execv("/usr/bin/ssh",["/usr/bin/ssh","-o",{("SecurityKeyProvider=" + str(SOURCE / "regress/misc/sk-dummy/sk-dummy.so"))!r},*sys.argv[1:]])\n')
+        # Delay only the disposable helper so both notifiers can reach the fake UI
+        # before the dummy provider answers PIN_REQUIRED or finishes signing.
+        helper = script(path / "sk-helper", '#!/usr/bin/python3 -I\nimport os,sys,time\ntime.sleep(0.2)\n'
+            f'os.execv({str(SOURCE / "ssh-sk-helper")!r},[{str(SOURCE / "ssh-sk-helper")!r},*sys.argv[1:]])\n')
+        fake_ui = script(path / "outer-askpass", '#!/usr/bin/python3 -I\nimport os,sys,json\n'
+            f'sys.path[:0]={[str(REPO / "lib"), str(REPO / "polkit-dialog")]!r}\n'
+            'import askpass\nctx=askpass.context();mode=askpass.classify(sys.argv[1],os.environ.get("SSH_ASKPASS_PROMPT",""))\n'
+            f'fd=os.open({str(prompts)!r},os.O_CREAT|os.O_APPEND|os.O_WRONLY,0o600)\n'
+            'os.write(fd,(json.dumps({"parent":os.getppid(),"mode":mode,"context":ctx,"payload":json.loads(askpass.payload(mode,sys.argv[1],ctx))})+"\\n").encode());os.close(fd)\n'
+            'if mode=="pin": print("1234")\n')
+        monkeypatch.setenv("OMARCHY_AUTH_PROMPTS_SEAT_SSH", outer)
+        monkeypatch.setenv("OMARCHY_AUTH_PROMPTS_SEAT_REMOTE", str(REPO / "bin/ssh-seat-remote"))
+        env = {**os.environ, **lab.env, "SSH_ASKPASS": fake_ui, "SSH_SK_HELPER": helper}
+        transport = SeatTransport()
+        master, slave = pty.openpty()
+        saved = os.dup(2)
+        owned: OwnedProcess | None = None
+        owners: list[OwnedProcess] = []
+        original_record = OwnedProcess.record
+
+        def record(process: subprocess.Popen[bytes]) -> OwnedProcess:
+            owner = original_record(process)
+            owners.append(owner)
+            return owner
+
+        monkeypatch.setattr(seat_remote.OwnedProcess, "record", record)
+        relay_pids: list[int] = []
+        original_relay = seat_remote.DiagnosticRelay
+
+        def relay(source: int) -> seat_remote.DiagnosticRelay:
+            value = original_relay(source)
+            relay_pids.append(value.process.pid)
+            return value
+
+        monkeypatch.setattr(seat_remote, "DiagnosticRelay", relay)
+
+        def cancelled() -> bool:
+            if not cancel or not prompts.exists():
+                return False
+            records = [json.loads(line) for line in prompts.read_text().splitlines()]
+            pids = list(dict.fromkeys(item["parent"] for item in records))
+            return len(pids) == 2 and [item["mode"] for item in records if item["parent"] == pids[1]] == ["touch", "pin", "touch"]
+
+        try:
+            os.dup2(slave, 2)
+            if cancel:
+                with pytest.raises(InterruptedError):
+                    transport.start(policy, ["true"], path / "agent", runtime, env, cancelled)
+            else:
+                process = transport.start(policy, ["true"], path / "agent", runtime, env, cancelled)
+                owned = original_record(process)
+                until = time.monotonic() + 3
+                while not owned.exited() and time.monotonic() < until:
+                    transport.check()
+                    time.sleep(0.01)
+                assert owned.exited()
+                assert owned.stop() == 0
+        finally:
+            if owned is not None and owned.process.returncode is None:
+                owned.stop()
+            transport.close()
+            os.dup2(saved, 2)
+            os.close(saved)
+            os.close(slave)
+        try:
+            diagnostics = os.read(master, 4096)
+            assert diagnostics.count(b"outer diagnostic delivered") == 2
+        finally:
+            os.close(master)
+        records = [json.loads(line) for line in prompts.read_text().splitlines()]
+        pids = list(dict.fromkeys(item["parent"] for item in records))
+        assert len(pids) == 2
+        assert terminal.read_text().splitlines() == [f"{pid} False" for pid in pids]
+        for pid in pids:
+            own = [item for item in records if item["parent"] == pid]
+            assert [item["mode"] for item in own] == ["touch", "pin", "touch"]
+            for item in own:
+                ctx = item["context"]
+                assert ctx["verified"] is True
+                assert ctx["label"] == "ntw@Laptop"
+                assert ctx["requestingMachine"] == "Main"
+                assert ctx["turnIdentity"][0] == pid
+                for label in ("Main", "ntw@Laptop", "Fake owner key", policy.job_id, "Expires", policy.description):
+                    assert label in ctx["seatDetails"]
+                assert "ntw@Main" not in ctx["seatDetails"]
+        assert records[0]["payload"]["requestKey"] != records[-1]["payload"]["requestKey"]
+        assert len(relay_pids) == 2
+        assert all(procs.stat(pid) is None for pid in relay_pids)
+        assert all(procs.stat(owner.process.pid) is None for owner in owners)
+        assert procs.alive(lab.agent_pid, int(lab.agent_start))
+        assert TurnList().entries() == []

@@ -190,3 +190,27 @@ def test_validated_handle_is_an_immutable_loading_snapshot(tmp_path: Path) -> No
     assert snapshot == handle.read_bytes()
     handle.write_text("replaced after validation")
     assert isinstance(snapshot, bytes)
+
+
+def test_launch_explains_signature_budget_and_session_expiry(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]) -> None:
+    import seat_cli
+    from seat_supervisor import SeatSupervisor
+
+    config = roster(tmp_path)
+    monkeypatch.setattr(seat_cli, "load_roster", lambda: config)
+    def local(self: object) -> None:
+        return None
+
+    def run(self: object, policy: object, command: object) -> int:
+        return 0
+
+    monkeypatch.setattr(type(config), "validate_local_seat", local)
+    monkeypatch.setattr(SeatSupervisor, "run", run)
+    assert seat_cli.main(["--on", "laptop", "--to", "ntw@main", "--label", "copy", "--", "true"]) == 0
+    output = capfd.readouterr().err
+    assert "issued signatures" in output
+    assert "failed logins can consume" in output
+    assert "expiry stops further signing" in output
+    assert "does not revoke" in output
+    assert "authenticated sessions" in output
+    assert "managed job" in output

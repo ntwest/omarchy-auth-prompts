@@ -503,6 +503,9 @@ class HookSession:
 
 
 class Transport(Protocol):
+    def check(self) -> None: ...
+    def close(self) -> None: ...
+
     def start(
         self,
         policy: JobPolicy,
@@ -705,8 +708,12 @@ class SeatSupervisor:
             identity = OwnedProcess.record(agent)
             owned.append(identity)
             child.close()
+            def unavailable() -> bool:
+                transport.check()
+                return self.cancelled or _callback_lost(parent) or identity.exited() or (remote_owner is not None and remote_owner.exited())
+
             if isinstance(self.hooks, SeatHooks):
-                self.hooks.bind(lambda: self.cancelled or _callback_lost(parent) or identity.exited() or (remote_owner is not None and remote_owner.exited()))
+                self.hooks.bind(unavailable)
             session = HookSession(
                 policy,
                 agent.pid,
@@ -800,6 +807,7 @@ class SeatSupervisor:
             buffered = bytearray()
             frame_deadline: float | None = None
             while True:
+                transport.check()
                 # Sample interruption before exit status: the remote may finish during a check.
                 interrupted = self._interrupted()
                 if self.cancelled or time.monotonic() >= policy.deadline:
@@ -879,6 +887,7 @@ class SeatSupervisor:
             # Stop job/key loader first; kill agent and notifier descendants before releasing turn.
             for process in reversed(owned):
                 process.stop()
+            transport.close()
             if session is not None:
                 session.close()
             else:

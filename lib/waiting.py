@@ -13,6 +13,7 @@ import events
 import keys
 import keyuse
 import notices
+from diagnostics import DiagnosticRelay
 from keywatch import KeyWatch
 
 if TYPE_CHECKING:
@@ -49,12 +50,20 @@ def wait_for_turn(tl: TurnList, seq: int, *, token: str, click: list[str], timeo
         look = keyuse.look(tl.entries(), uid, debounce=debounce)
         return ready(me, live, look.busy(), look.unlisted)
 
+    relay: DiagnosticRelay | None = None
+
     def waiting(v: Verdict, waited: float) -> None:
+        nonlocal relay
         last[:] = [v]
         text = line(v)
         if not said or said[-1] != text:
             said.append(text)
-            print(text, file=sys.stderr)
+            if cancelled is None:
+                print(text, file=sys.stderr)
+            else:
+                if relay is None:
+                    relay = DiagnosticRelay()
+                relay.write(text)
         entry = tl.get(seq)
         if entry is not None:
             body = notices.waiting_body(entry, v)
@@ -64,6 +73,8 @@ def wait_for_turn(tl: TurnList, seq: int, *, token: str, click: list[str], timeo
             notice.update(waited, notices.waiting_summary(entry, v.place), body, body_max=2400 if labelled else 400)
 
     def sleep(interval: float) -> None:
+        if relay is not None:
+            relay.check()
         watch.ensure(keys.watch_paths())
         watch.wait(interval)
 
@@ -71,6 +82,8 @@ def wait_for_turn(tl: TurnList, seq: int, *, token: str, click: list[str], timeo
         options = {} if cancelled is None else {"cancelled": cancelled}
         outcome = wait_turn(tl, seq, timeout=timeout, verdict=verdict, on_wait=waiting, sleep=sleep, **options)
     finally:
+        if relay is not None:
+            relay.close()
         notice.close()
         watch.close()
     return outcome, (last[0] if last else None)

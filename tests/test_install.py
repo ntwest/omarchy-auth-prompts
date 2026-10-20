@@ -1060,3 +1060,22 @@ def test_cache_drift_refused_before_any_staged_launcher_import(home: Path, monke
     assert not lay.current.exists()
     assert not lay.bin.exists()
     assert not lay.manifest.exists()
+
+
+def test_seat_wrapper_exact_source_check_precedes_execution(home: Path, seat_bundle: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    marker = home / "wrapper-executed"
+    wrapper = seat_bundle / "run-seat-agent"
+    wrapper.write_text(f"#!/bin/sh\ntouch '{marker}'\nexit 0\n")
+    metadata = json.loads((seat_bundle / "manifest.json").read_text())
+    metadata["artifacts"]["run-seat-agent"] = install.sha256(wrapper)
+    (seat_bundle / "manifest.json").write_text(json.dumps(metadata))
+    _seat_hashes(seat_bundle)
+    validations: list[Path] = []
+    monkeypatch.setattr(install, "validate_seat_wrapper", validations.append)
+    install.Layout(home).releases.mkdir(parents=True)
+    before = snapshot(home)
+    with pytest.raises(install.InstallError, match="production wrapper differs from reviewed source"):
+        install.build("seat", home=home, seat_bundle=seat_bundle, out=Out())
+    assert validations == []
+    assert not marker.exists()
+    assert snapshot(home) == before

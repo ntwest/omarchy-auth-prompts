@@ -251,6 +251,12 @@ def test_transport_unavailable_before_agent_spawn(
 
 
 class LocalTransport:
+    def check(self) -> None:
+        return None
+
+    def close(self) -> None:
+        return None
+
     def __init__(self, seconds: float = 0.1, *, exit_code: int = 0) -> None:
         self.seconds: float = seconds
         self.exit_code: int = exit_code
@@ -678,7 +684,7 @@ def test_full_output_sink_does_not_block_owned_cleanup(tmp_path: Path, monkeypat
         + "original=seat_supervisor.OwnedProcess.record.__func__\n"
         + f"def record(cls,p):\n owned=original(cls,p)\n with open({str(owners)!r},'a') as f: f.write(json.dumps([p.pid,owned.start])+'\\n')\n return owned\n"
         + "seat_supervisor.OwnedProcess.record=classmethod(record)\n"
-        + "class Transport:\n def start(self,*args):\n"
+        + "class Transport:\n def check(self): pass\n def close(self): pass\n def start(self,*args):\n"
         + f"  return subprocess.Popen(['/usr/bin/python3','-I','-c',{writer!r}],start_new_session=True,stdout=subprocess.PIPE)\n"
         + "supervisor=seat_supervisor.SeatSupervisor(Transport(),seat_supervisor.SeatHooks())\n"
         + "def trigger():\n"
@@ -776,3 +782,50 @@ def test_output_preserves_final_bytes(tmp_path: Path, monkeypatch: pytest.Monkey
 
     assert SeatSupervisor(OutputTransport(), AllowHooks()).run(job, ["true"]) == 0
     assert capfd.readouterr().out == "abc" * 100000 + "FINAL-BYTES"
+
+
+def test_failed_diagnostic_relay_cancels_owned_job(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from diagnostics import DiagnosticRelay
+
+    job = prepare_tools(tmp_path, monkeypatch)
+
+    class RelayTransport(LocalTransport):
+        def __init__(self) -> None:
+            super().__init__(30)
+            self.relay: DiagnosticRelay | None = None
+            self.closed_after_job: bool = False
+
+        @override
+        def start(self, policy: seat_policy.JobPolicy, command: list[str], agent_socket: Path,
+                  runtime: Path, env: Mapping[str, str], cancelled: Callable[[], bool]) -> subprocess.Popen[bytes]:
+            process = super().start(policy, command, agent_socket, runtime, env, cancelled)
+            self.relay = DiagnosticRelay()
+            os.kill(self.relay.process.pid, signal.SIGKILL)
+            return process
+
+        @override
+        def check(self) -> None:
+            if self.relay is not None:
+                self.relay.check()
+
+        @override
+        def close(self) -> None:
+            assert self.process is not None
+            self.closed_after_job = self.process.returncode is not None
+            if self.relay is not None:
+                self.relay.close()
+
+    transport = RelayTransport()
+    hooks = AllowHooks()
+    began = time.monotonic()
+    with pytest.raises(OSError, match="diagnostic relay failed"):
+        SeatSupervisor(transport, hooks).run(job, ["true"])
+    assert time.monotonic() - began < 1
+    assert transport.closed_after_job
+    assert transport.relay is not None
+    assert procs.stat(transport.relay.process.pid) is None
+    assert transport.process is not None
+    assert procs.stat(transport.process.pid) is None
+    assert transport.runtime is not None
+    assert not transport.runtime.exists()
+    assert hooks.released == [False]

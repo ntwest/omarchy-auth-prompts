@@ -295,8 +295,6 @@ def test_supervisor_cancels_blocking_phases(tmp_path: Path, monkeypatch: pytest.
     from test_seat_supervisor import LocalTransport, prepare_tools
 
     job = prepare_tools(tmp_path, monkeypatch)
-    if cause == "expiry":
-        job = replace(job, deadline=time.monotonic() + 0.6)
     status = unlocked(monkeypatch, tmp_path)
     shell = tmp_path / "shell"
     shell.write_text(f'#!/usr/bin/python3 -I\nimport sys\nif sys.argv[1:]==["lock","status"]: print(open({str(status)!r}).read())\nelif sys.argv[1:]==["ssh-askpass-seat","status"]: print(\'{{"version":2,"completeContext":true,"requestCleanup":true}}\')\nelse: print("ok")\n')
@@ -350,6 +348,10 @@ def test_supervisor_cancels_blocking_phases(tmp_path: Path, monkeypatch: pytest.
     triggering = threading.Thread(target=trigger)
     triggering.start()
     began = time.monotonic()
+    if cause == "expiry":
+        # Exclude fixture construction and allow all real lock/phase callbacks to
+        # run under xdist load; retain the independent two-second cleanup bound.
+        job = replace(job, deadline=began + 1.2)
     try:
         try:
             assert supervisor.run(job, ["true"]) == 124
@@ -479,3 +481,238 @@ def test_pin_handoff_cancel_targets_only_exact_live_turn(fake: FakeSystem) -> No
     tl.remove(own["seq"])
     assert not tl.request_cancel(own["seq"], 111)
     assert [entry["seq"] for entry in tl.live()] == [other["seq"]]
+
+
+@pytest.mark.parametrize("outer", [False, True])
+@pytest.mark.parametrize("combined", [False, True])
+@pytest.mark.parametrize("cause", ["cancel", "expiry"])
+def test_full_status_sink_does_not_hold_queue(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outer: bool, combined: bool, cause: str) -> None:
+    import subprocess
+
+    from test_seat_policy import roster
+
+    unlocked(monkeypatch, tmp_path)
+    roster(tmp_path)
+    me = context()
+    queue = turns.TurnList()
+    holder = queue.register_polkit(os.getpid(), "Authorize", "Desktop", agent=(me.agent_pid, me.agent_start), token="holder", limit=20)
+    assert queue.update_polkit(holder["seq"], state="turn")
+    result = tmp_path / "result"
+    status_attempt = tmp_path / "status-attempt"
+    relay_pid = tmp_path / "relay-pid"
+    library = Path(seat_supervisor.__file__).parent
+    runner = (
+        "import os,sys,time,signal\n"
+        f"sys.path[:0]={[str(library), str(library.parent / 'polkit-dialog')]!r}\n"
+        "from pathlib import Path\nimport seat_supervisor,seat_policy,seat_context,procs,waiting\n"
+        "original=waiting.DiagnosticRelay\nclass RecordedRelay(original):\n def __init__(self):\n  super().__init__()\n"
+        f"  Path({str(relay_pid)!r}).write_text(str(self.process.pid))\n"
+        "waiting.DiagnosticRelay=RecordedRelay\nline=waiting.notices.gate_line\ndef status(*args):\n"
+        f" Path({str(status_attempt)!r}).touch()\n return line(*args)\nwaiting.notices.gate_line=status\n"
+        "cancelled=False\ndef cancel(*args):\n global cancelled\n cancelled=True\n"
+        "signal.signal(signal.SIGTERM,cancel)\n"
+        f"job=seat_policy.make_policy(seat_policy.load_roster(Path({str(tmp_path / 'roster.json')!r})),'laptop',['ntw@main'],label='blocked status',ttl={'1s' if cause == 'expiry' else '20s'!r})\n"
+        "me=procs.stat(os.getpid());assert me is not None\n"
+        + ("owner=seat_supervisor.OuterTurn(job,me.pid,me.start)\nallowed=owner.admit(lambda:cancelled)\nowner.close()\n" if outer else
+           "owner=seat_supervisor.SeatHooks();owner.bind(lambda:cancelled)\nctx=seat_context.PromptContext(job.job_id,'b'*32,me.pid,me.start,'Main','Laptop','ntw','Basement','Key','blocked status',job.deadline,1)\nallowed=owner.phase(ctx,'prepare')\nowner.cancel()\n")
+        + f"Path({str(result)!r}).write_text(str(allowed))\n"
+    )
+    read_fd, write_fd = os.pipe()
+    os.set_blocking(write_fd, False)
+    try:
+        while True:
+            os.write(write_fd, b"x" * 4096)
+    except BlockingIOError:
+        os.set_blocking(write_fd, True)
+    child = subprocess.Popen(["/usr/bin/python3", "-I", "-c", runner], stderr=write_fd, stdout=write_fd if combined else subprocess.DEVNULL, start_new_session=True)
+    try:
+        until = time.monotonic() + 1
+        while not status_attempt.exists() and time.monotonic() < until:
+            time.sleep(0.01)
+        assert status_attempt.exists()
+        assert len(queue.live()) == 2
+        if cause == "cancel":
+            child.terminate()
+        assert child.wait(timeout=2) == 0
+        assert result.read_text() == "False"
+        assert procs.stat(int(relay_pid.read_text())) is None
+        assert os.get_blocking(write_fd)
+        assert [entry["seq"] for entry in queue.live()] == [holder["seq"]]
+    finally:
+        if child.poll() is None:
+            child.kill()
+            child.wait(timeout=2)
+        os.close(read_fd)
+        os.close(write_fd)
+
+
+def test_two_live_jobs_keep_context_and_prompt_ownership_during_handoff(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import select
+    import socket
+    import subprocess
+    import threading
+
+    import notices
+    import seat_policy
+    from seat_context import ContextStore, delegated_identity, reply_fifo
+    from test_seat_policy import roster
+
+    unlocked(monkeypatch, tmp_path)
+    policy1 = seat_policy.make_policy(roster(tmp_path), "laptop", ["ntw@basement"], label="first copy")
+    policy2 = seat_policy.make_policy(roster(tmp_path), "basement", ["ntw@main"], label="second copy")
+    ask = tmp_path / "owned-askpass"
+    library = Path(seat_supervisor.__file__).parent
+    ask.write_text('#!/usr/bin/python3 -I\nimport os,sys\n'
+        f'sys.path[:0]={[str(library), str(library.parent / "polkit-dialog")]!r}\n'
+        'from seat_context import lookup_context\n'
+        'ctx=lookup_context(os.environ["SSH_SEAT_REQUEST"],sys.argv[1]);assert ctx is not None\n'
+        'print(ctx.label(),flush=True)\n')
+    ask.chmod(0o700)
+    # Each live agent starts its own direct askpass child; stores check SO_PEERCRED,
+    # parent PID/start, executable and request ID through the real lookup protocol.
+    agent_code = 'import sys,subprocess\nfor line in sys.stdin:\n subprocess.run(sys.argv[1:],check=True)\n'
+    agents: list[seat_supervisor.OwnedProcess] = []
+    listeners: list[socket.socket] = []
+    sessions: list[seat_supervisor.HookSession] = []
+    contexts: list[PromptContext] = []
+    worker: threading.Thread | None = None
+    replies: list[bytes | None] = []
+    queued = threading.Event()
+    started = threading.Barrier(2)
+    original_line = notices.gate_line
+    cards = tmp_path / "cards"
+    cards.write_text("{}")
+    shell = tmp_path / "shell"
+    shell.write_text('#!/usr/bin/python3 -I\nimport sys,json\n'
+        f'path={str(cards)!r}\n'
+        'if sys.argv[1:]==["lock","status"]: print(json.dumps(dict(locked=False,requested=False,pending=False,sessionLocked=False,secure=False)))\n'
+        'elif sys.argv[1:]==["ssh-askpass-seat","status"]: print(json.dumps(dict(version=2,completeContext=True,requestCleanup=True),separators=(",",":")))\n'
+        'else:\n payload=json.loads(sys.argv[-1]);cards=json.load(open(path));cards.pop(payload["requestKey"],None);open(path,"w").write(json.dumps(cards));print("ok")\n')
+
+    check = subprocess.run([str(shell), "lock", "status"], capture_output=True, text=True, check=False)
+    assert check.returncode == 0, check.stderr
+    assert seat_supervisor.seat_unlocked()
+
+    def queued_line(label: str, verdict: turns.Verdict) -> str:
+        if policy2.job_id in label:
+            queued.set()
+        return original_line(label, verdict)
+
+    monkeypatch.setattr(notices, "gate_line", queued_line)
+    try:
+        for index, policy in enumerate((policy1, policy2)):
+            request = ("b" if index == 0 else "c") * 32
+            listener = socket.socket(socket.AF_UNIX)
+            endpoint = tmp_path / f"context-{index}"
+            listener.bind(str(endpoint))
+            endpoint.chmod(0o600)
+            listener.listen()
+            listener.settimeout(2)
+            listeners.append(listener)
+            process = subprocess.Popen(["/usr/bin/python3", "-I", "-c", agent_code, str(ask), str(endpoint)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env={**os.environ, "SSH_SEAT_REQUEST": request}, start_new_session=True)
+            owner = seat_supervisor.OwnedProcess.record(process)
+            agents.append(owner)
+            store = ContextStore(ask)
+            hooks = seat_supervisor.SeatHooks()
+            session = seat_supervisor.HookSession(policy, process.pid, owner.start, store, hooks)
+            sessions.append(session)
+            pin = policy.destinations[0]
+            contexts.append(PromptContext(policy.job_id, request, process.pid, owner.start, policy.seat.name, policy.requester.name, pin.user, pin.host.name, policy.key.label, policy.description, policy.deadline, policy.signatures))
+
+        def event(index: int, phase: str) -> bytes:
+            ctx = contexts[index]
+            job = (policy1, policy2)[index]
+            return seat_supervisor.AgentEvent("a" * 32, ctx.request_id, ctx.agent_pid, ctx.agent_start, phase, "6e7477", job.key.fingerprint, (job.requester.fingerprint, job.destinations[0].host.fingerprint)).encode()
+
+        assert b'"allow"' in (sessions[0].receive(event(0, "prepare")) or b"")
+        assert b'"allow"' in (sessions[0].receive(event(0, "confirm")) or b"")
+        first_fifo = reply_fifo(delegated_identity(contexts[0]))
+        first_fifo.parent.mkdir(mode=0o700, exist_ok=True)
+        os.mkfifo(first_fifo, 0o600)
+
+        def prepare_second() -> None:
+            started.wait(timeout=2)
+            replies.append(sessions[1].receive(event(1, "prepare")))
+
+        worker = threading.Thread(target=prepare_second)
+        worker.start()
+        started.wait(timeout=2)
+        assert queued.wait(timeout=2), "second job must reach the live queue wait callback"
+        assert worker.is_alive()
+        assert replies == []
+        entries = turns.TurnList().live()
+        assert len(entries) == 2
+        assert turns.has_turn(entries[0])
+        assert not turns.has_turn(entries[1])
+        for entry, ctx in zip(entries, contexts, strict=True):
+            assert entry["label"] == ctx.label()
+            assert entry["pid"] == ctx.agent_pid
+            assert ctx.request_id in entry.get("seat_context", "")
+        assert contexts[0].agent_pid != contexts[1].agent_pid
+        assert contexts[0].job_id != contexts[1].job_id
+        assert contexts[0].destination != contexts[1].destination
+
+        def lookup(index: int) -> None:
+            child = agents[index].process
+            assert child.stdin is not None
+            assert child.stdout is not None
+            child.stdin.write(b"lookup\n")
+            child.stdin.flush()
+            connection, _ = listeners[index].accept()
+            with connection:
+                sessions[index].store.serve(connection)
+            # Read the exact multi-line label, including its terminating newline.
+            expected = (contexts[index].label() + "\n").encode()
+            output = bytearray()
+            deadline = time.monotonic() + 2
+            while len(output) < len(expected):
+                assert time.monotonic() < deadline, "owned askpass did not return its context"
+                if select.select([child.stdout], [], [], 0.02)[0]:
+                    chunk = os.read(child.stdout.fileno(), len(expected) - len(output))
+                    assert chunk, "owned askpass disconnected"
+                    output.extend(chunk)
+            assert output == expected
+
+        lookup(0)
+        lookup(1)
+        survivor_entry = entries[1]
+        card_ids = [reply_fifo(delegated_identity(ctx)).name.removeprefix("r.") for ctx in contexts]
+        cards.write_text(json.dumps({identity: ctx.label() for identity, ctx in zip(card_ids, contexts, strict=True)}))
+        # The first prompt's owner is stopped before releasing its queued turn.
+        agents[0].stop()
+        sessions[0].close()
+        worker.join(timeout=2)
+        assert not worker.is_alive()
+        assert len(replies) == 1
+        assert b'"allow"' in (replies[0] or b"")
+        assert not first_fifo.exists()
+        assert json.loads(cards.read_text()) == {card_ids[1]: contexts[1].label()}
+        remaining = turns.TurnList().live()
+        assert len(remaining) == 1
+        assert remaining[0]["seq"] == survivor_entry["seq"]
+        assert remaining[0]["label"] == contexts[1].label()
+        assert turns.has_turn(remaining[0])
+        assert not agents[1].exited()
+        lookup(1)
+        assert b'"allow"' in (sessions[1].receive(event(1, "confirm")) or b"")
+        second_fifo = reply_fifo(delegated_identity(contexts[1]))
+        os.mkfifo(second_fifo, 0o600)
+        sessions[0].close()
+        assert second_fifo.exists()
+        assert json.loads(cards.read_text()) == {card_ids[1]: contexts[1].label()}
+        assert turns.TurnList().get(survivor_entry["seq"]) == remaining[0]
+        lookup(1)
+    finally:
+        for owner in agents:
+            if owner.process.returncode is None:
+                owner.stop()
+            for stream in (owner.process.stdin, owner.process.stdout, owner.process.stderr):
+                if stream is not None:
+                    stream.close()
+        for session in sessions:
+            session.close()
+        if worker is not None:
+            worker.join(timeout=2)
+        for listener in listeners:
+            listener.close()
+    assert not turns.TurnList().live()

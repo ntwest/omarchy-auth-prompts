@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import argparse
-import sys
 
+from diagnostics import emit
 from seat_policy import load_roster, make_policy, quote_command
 from seat_remote import SeatTransport
 from seat_supervisor import SeatHooks, SeatSupervisor
@@ -43,11 +43,14 @@ def main(argv: list[str]) -> int:
             ttl=args.ttl,
             signatures=args.signatures,
         )
-        print(
-            f"Job {policy.job_id}: expires after {args.ttl}; signature budget {policy.signatures}",
-            file=sys.stderr,
-        )
+        if not emit(
+            f"Job {policy.job_id}: expires after {args.ttl}; signature budget {policy.signatures}"
+            "\nBudget counts issued signatures; failed logins can consume it. "
+            "Job expiry stops further signing and stops the managed job. "
+            "Signer removal or expiry does not revoke other authenticated sessions."
+        ):
+            return 1
         return SeatSupervisor(transport=SeatTransport(), hooks=SeatHooks()).run(policy, words)
     except (ValueError, OSError, RuntimeError) as exc:
-        print(f"ssh-seat-job: {exc}", file=sys.stderr)
+        emit(f"ssh-seat-job: {exc}")
         return 1
