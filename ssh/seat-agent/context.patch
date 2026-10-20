@@ -1,10 +1,10 @@
 --- a/ssh-agent.c
 +++ b/ssh-agent.c
-@@ -837,6 +837,155 @@
+@@ -837,6 +837,201 @@
  	return 0;
  }
  
-+/* Private seat-signing feasibility hook. Upstream crypto checks stay authoritative. */
++/* Private seat-signing hook. Upstream crypto checks stay authoritative. */
 +static int seat_fd = -1;
 +static char seat_job[33];
 +static unsigned long long seat_start;
@@ -58,13 +58,16 @@
 +seat_event(const char *context, const char *request, const char *phase, double *expires)
 +{
 +	char *message = NULL, expected[256], response[256], *end;
++	const char *decision = "allow";
 +	unsigned long long millis;
 +	u_char header[4];
 +	size_t len;
 +	double deadline = monotime_double() + 2.0;
++	int result = -1, valid_reply = 0;
++	if (seat_fd == -1 || (*expires > 0 && monotime_double() >= *expires))
++		return -1;
 +	if (*expires > 0 && *expires < deadline)
 +		deadline = *expires;
-+	int result = -1;
 +	xasprintf(&message, "{\"v\":1,\"job\":\"%s\",\"request\":\"%s\","
 +	    "\"agent_pid\":%ld,\"agent_start\":\"%llu\",\"phase\":\"%s\",\"context\":%s}",
 +	    seat_job, request, (long)getpid(), seat_start, phase, context);
@@ -84,11 +87,22 @@
 +		goto out;
 +	response[len] = '\0';
 +	snprintf(expected, sizeof(expected), "{\"v\":1,\"request\":\"%s\",\"decision\":\"allow\",\"deadline_ms\":", request);
-+	if (strncmp(response, expected, strlen(expected)) != 0)
++	if (strncmp(response, expected, strlen(expected)) != 0) {
++		decision = "deny";
++		snprintf(expected, sizeof(expected), "{\"v\":1,\"request\":\"%s\",\"decision\":\"deny\",\"deadline_ms\":", request);
++		if (strncmp(response, expected, strlen(expected)) != 0)
++			goto out;
++	}
++	/* Canonical positive decimal and one complete frame, including NULs. */
++	if (response[strlen(expected)] < '1' || response[strlen(expected)] > '9')
 +		goto out;
 +	errno = 0;
 +	millis = strtoull(response + strlen(expected), &end, 10);
-+	if (errno != 0 || strcmp(end, "}") != 0 || millis == 0 || millis > 9007199254740991ULL)
++	if (errno != 0 || end != response + len - 1 || *end != '}' ||
++	    millis == 0 || millis > 9007199254740991ULL)
++		goto out;
++	valid_reply = 1;
++	if (strcmp(decision, "allow") != 0)
 +		goto out;
 +	if (*expires == 0)
 +		*expires = millis / 1000.0;
@@ -97,6 +111,38 @@
 +	result = 0;
 + out:
 +	free(message);
++	if (!valid_reply && seat_fd != -1) {
++		/* A partial or malformed exchange cannot be safely reused. */
++		close(seat_fd);
++		seat_fd = -1;
++	}
++	return result;
++}
++
++/* One-way terminal event; cleanup must work even after the job expires. */
++static int
++seat_terminal(const char *context, const char *request, const char *phase)
++{
++	char *message;
++	u_char header[4];
++	size_t len;
++	int result;
++	double deadline = monotime_double() + 0.1;
++	if (seat_fd == -1)
++		return -1;
++	xasprintf(&message, "{\"v\":1,\"job\":\"%s\",\"request\":\"%s\","
++	    "\"agent_pid\":%ld,\"agent_start\":\"%llu\",\"phase\":\"%s\",\"context\":%s}",
++	    seat_job, request, (long)getpid(), seat_start, phase, context);
++	len = strlen(message);
++	header[0] = len >> 24; header[1] = len >> 16;
++	header[2] = len >> 8; header[3] = len;
++	result = len <= 16384 && seat_io(header, 4, 1, deadline) == 0 &&
++	    seat_io(message, len, 1, deadline) == 0 ? 0 : -1;
++	free(message);
++	if (result != 0) {
++		close(seat_fd);
++		seat_fd = -1;
++	}
 +	return result;
 +}
 +
@@ -107,7 +153,7 @@
 +	char *hex, *fp, *result;
 +	size_t i;
 +	/* Exactly one delegated hop and one final authentication; no root. */
-+	if (user == NULL || strcmp(user, "root") == 0 || e->nsession_ids != 2 ||
++	if (user == NULL || strcmp(user, "ntw") != 0 || e->nsession_ids != 2 ||
 +	    !e->session_ids[0].forwarded || e->session_ids[1].forwarded)
 +		return NULL;
 +	hex = xmalloc(strlen(user) * 2 + 1);
@@ -156,7 +202,7 @@
  /* ssh2 only */
  static void
  process_sign_request2(SocketEntry *e)
-@@ -846,7 +995,10 @@
+@@ -846,7 +1041,10 @@
  	u_int compat = 0, flags;
  	int r, ok = -1, retried = 0;
  	char *fp = NULL, *pin = NULL, *prompt = NULL;
@@ -168,7 +214,7 @@
  	const char *fwd_host = NULL, *dest_host = NULL;
  	struct sshbuf *msg = NULL, *data = NULL, *sid = NULL;
  	struct sshkey *key = NULL, *hostkey = NULL;
-@@ -923,6 +1075,15 @@
+@@ -923,6 +1121,15 @@
  		xasprintf(&sig_dest, "public key authentication request for "
  		    "user \"%s\" to listed host", user);
  	}
@@ -184,7 +230,7 @@
  	if (id->confirm && confirm_key(id, sig_dest) != 0) {
  		verbose_f("user refused key");
  		goto send;
-@@ -935,6 +1096,8 @@
+@@ -935,6 +1142,8 @@
  			/* error already logged */
  			goto send;
  		}
@@ -193,7 +239,7 @@
  		if (id->key->sk_flags & SSH_SK_USER_PRESENCE_REQD) {
  			notifier = notify_start(0,
  			    "Confirm user presence for key %s %s%s%s",
-@@ -952,23 +1115,34 @@
+@@ -952,23 +1161,43 @@
  		    r == SSH_ERR_KEY_WRONG_PASSPHRASE) {
  			notify_complete(notifier, NULL);
  			notifier = NULL;
@@ -226,10 +272,19 @@
 +	/* Notifier cleanup can block past the final admission deadline. */
 +	if (ok == 0 && monotime_double() >= seat_expires)
 +		ok = -1;
++	if (pin != NULL) {
++		freezero(pin, strlen(pin));
++		pin = NULL;
++	}
++	if (seat_ctx != NULL && seat_terminal(seat_ctx, seat_request,
++	    ok == 0 ? "completed" : "failed") != 0)
++		ok = -1;
++	if (ok == 0 && monotime_double() >= seat_expires)
++		ok = -1;
  
  	if (ok == 0) {
  		if ((r = sshbuf_put_u8(msg, SSH2_AGENT_SIGN_RESPONSE)) != 0 ||
-@@ -988,6 +1162,8 @@
+@@ -988,6 +1217,8 @@
  	free(fp);
  	free(signature);
  	free(sig_dest);
@@ -238,7 +293,7 @@
  	free(user);
  	free(prompt);
  	if (pin != NULL)
-@@ -2316,7 +2492,11 @@
+@@ -2316,7 +2547,11 @@
  			k_flag++;
  			break;
  		case 'O':
@@ -251,7 +306,7 @@
  				restrict_websafe = 0;
  			else if (strcmp(optarg, "allow-remote-pkcs11") == 0)
  				remote_add_provider = 1;
-@@ -2500,7 +2680,10 @@
+@@ -2500,7 +2735,10 @@
  		umask(prev_mask);
  	}
  

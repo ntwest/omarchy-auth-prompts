@@ -37,5 +37,5 @@ uninstall: ## Remove the installed release and restore what it replaced
 
 .PHONY: test-seat-agent
 test-seat-agent: ## Opt-in private agent proof; requires authenticated upstream source under .seat-agent-build/upstream/
-	ssh/seat-agent/build.sh --source "$(CURDIR)/.seat-agent-build/upstream/openssh-10.6p1" --output "$(CURDIR)/.seat-agent-build/agent"
+	ssh/seat-agent/build.sh --mode proof --source "$(CURDIR)/.seat-agent-build/upstream/openssh-10.6p1" --output "$(CURDIR)/.seat-agent-build/agent"
 	OMARCHY_SEAT_AGENT_LAB=1 OMARCHY_AUTH_PROMPTS_TEST=1 uv run pytest -q tests/test_seat_agent_*.py

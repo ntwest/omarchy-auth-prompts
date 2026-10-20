@@ -15,7 +15,7 @@ OUTPUT = REPO / ".seat-agent-build/agent"
 
 def build(source: Path, output: Path) -> subprocess.CompletedProcess[str]:
     assert BUILDER.exists(), "private builder is not implemented"
-    return subprocess.run(["/bin/bash", str(BUILDER), "--source", str(source), "--output", str(output)],
+    return subprocess.run(["/bin/bash", str(BUILDER), "--mode", "proof", "--source", str(source), "--output", str(output)],
                           capture_output=True, text=True, timeout=240,
                           env={"PATH": "/usr/bin:/bin", "HOME": str(output.parent / "unused-home")}, check=False)
 
