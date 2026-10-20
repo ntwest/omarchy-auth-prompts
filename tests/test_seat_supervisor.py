@@ -11,7 +11,7 @@ import time
 from typing import TYPE_CHECKING, override
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Callable, Mapping
     from pathlib import Path
 
     from conftest import FakeSystem
@@ -265,6 +265,7 @@ class LocalTransport:
         agent_socket: Path,
         runtime: Path,
         env: Mapping[str, str],
+        cancelled: Callable[[], bool],
     ) -> subprocess.Popen[bytes]:
         self.runtime = runtime
         self.env = dict(env)
@@ -585,3 +586,41 @@ def test_slow_context_client_cannot_delay_active_prompt_cleanup(
     assert entry is None or entry.state == "Z"
     assert transport.runtime is not None
     assert not transport.runtime.exists()
+
+
+@pytest.mark.parametrize("mode", ["cancel", "expire", "callback", "agent"])
+def test_blocking_transport_receives_live_cancellation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str) -> None:
+    from dataclasses import replace
+
+    job = prepare_tools(tmp_path, monkeypatch)
+    if mode == "expire":
+        job = replace(job, deadline=time.monotonic() + 0.2)
+    if mode in ("callback", "agent"):
+        agent = tmp_path / "agent-stub"
+        script = agent.read_text().replace("time.sleep(10)", "time.sleep(0.2)\n" + ('os.close(int(sys.argv[-1].split("=")[1]));time.sleep(10)' if mode == "callback" else "sys.exit(0)"))
+        agent.write_text(script)
+
+    class BlockingTransport(LocalTransport):
+        @override
+        def start(self, policy: seat_policy.JobPolicy, command: list[str], agent_socket: Path, runtime: Path, env: Mapping[str, str], cancelled: Callable[[], bool]) -> subprocess.Popen[bytes]:
+            until = time.monotonic() + 2
+            while not cancelled() and time.monotonic() < until:
+                time.sleep(0.01)
+            assert cancelled()
+            raise InterruptedError("blocked startup cancelled")
+
+    supervisor = SeatSupervisor(BlockingTransport(), AllowHooks())
+    timer = threading.Timer(0.2, supervisor.cancel)
+    if mode == "cancel":
+        timer.start()
+    began = time.monotonic()
+    try:
+        if mode in ("callback", "agent"):
+            with pytest.raises(RuntimeError, match=r"disconnected|exited"):
+                supervisor.run(job, ["true"])
+        else:
+            assert supervisor.run(job, ["true"]) == 124
+    finally:
+        if mode == "cancel":
+            timer.join()
+    assert time.monotonic() - began < 1.5

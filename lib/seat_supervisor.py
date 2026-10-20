@@ -500,6 +500,7 @@ class Transport(Protocol):
         agent_socket: Path,
         runtime: Path,
         env: Mapping[str, str],
+        cancelled: Callable[[], bool],
     ) -> subprocess.Popen[bytes]: ...
 
 
@@ -759,11 +760,22 @@ class SeatSupervisor:
                     "configured SK handle could not be loaded into private agent"
                 )
             owned.remove(loading)
-            remote = OwnedProcess.record(
-                transport.start(policy, command, agent_socket, runtime, env)
-            )
+            try:
+                started = transport.start(policy, command, agent_socket, runtime, env,
+                    lambda: self._interrupted() or _callback_lost(parent) or identity.exited()
+                    or time.monotonic() >= policy.deadline)
+            except InterruptedError:
+                if _callback_lost(parent):
+                    raise RuntimeError("private seat agent callback disconnected during transport startup") from None
+                if identity.exited():
+                    raise RuntimeError("private seat agent exited during transport startup") from None
+                return 124
+            remote = OwnedProcess.record(started)
             owned.append(remote)
             remote_owner = remote
+            if remote.process.stdout is not None:
+                os.set_blocking(remote.process.stdout.fileno(), False)
+                selector.register(remote.process.stdout, selectors.EVENT_READ, "output")
             selector.register(parent, selectors.EVENT_READ, "hook")
             selector.register(listener, selectors.EVENT_READ, "context")
             parent.setblocking(False)
@@ -782,6 +794,8 @@ class SeatSupervisor:
                 if _callback_lost(parent):
                     raise RuntimeError("private seat agent callback disconnected")
                 if remote.exited():
+                    if remote.process.stdout is not None:
+                        self._output(remote.process.stdout.fileno())
                     result = os.waitid(
                         os.P_PID,
                         remote.process.pid,
@@ -799,6 +813,10 @@ class SeatSupervisor:
                 for selected, _ in selector.select(
                     min(0.05, max(0, policy.deadline - time.monotonic()))
                 ):
+                    if selected.data == "output":
+                        if remote.process.stdout is not None and self._output(remote.process.stdout.fileno()):
+                            selector.unregister(remote.process.stdout)
+                        continue
                     if selected.data == "context":
                         connection, _ = listener.accept()
                         with connection:
@@ -841,7 +859,26 @@ class SeatSupervisor:
                 session.close()
             else:
                 self.hooks.cancel()
+            if remote_owner is not None:
+                for stream in (remote_owner.process.stdin, remote_owner.process.stdout):
+                    if stream is not None:
+                        stream.close()
             selector.close()
             parent.close()
             child.close()
             listener.close()
+
+    @staticmethod
+    def _output(fd: int) -> bool:
+        # Bound each dispatch so sustained job output cannot starve cancellation/callbacks.
+        for _ in range(4):
+            try:
+                data = os.read(fd, 65536)
+            except BlockingIOError:
+                return False
+            if not data:
+                return True
+            offset = 0
+            while offset < len(data):
+                offset += os.write(1, data[offset:])
+        return False

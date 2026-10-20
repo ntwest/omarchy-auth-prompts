@@ -29,6 +29,7 @@ TOOLS: dict[str, tuple[str, str]] = {
     "seat-agent": (str(Path(__file__).resolve().parent.parent / "ssh/seat-agent/production/run-seat-agent"),
                    "OMARCHY_AUTH_PROMPTS_SEAT_AGENT"),
     "seat-ssh-add": ("/usr/bin/ssh-add", "OMARCHY_AUTH_PROMPTS_SEAT_SSH_ADD"),
+    "seat-remote": ("/home/ntw/.local/bin/ssh-seat-remote", "OMARCHY_AUTH_PROMPTS_SEAT_REMOTE"),
     "seat-ssh": ("/usr/bin/ssh", "OMARCHY_AUTH_PROMPTS_SEAT_SSH"),
     "seat-askpass": (str(Path(__file__).resolve().parent.parent / "bin/omarchy-ssh-askpass"),
                      "OMARCHY_AUTH_PROMPTS_SEAT_ASKPASS"),

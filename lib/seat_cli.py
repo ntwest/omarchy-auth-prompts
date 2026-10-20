@@ -6,7 +6,8 @@ import argparse
 import sys
 
 from seat_policy import load_roster, make_policy, quote_command
-from seat_supervisor import SeatSupervisor
+from seat_remote import SeatTransport
+from seat_supervisor import SeatHooks, SeatSupervisor
 
 
 class Arguments(argparse.Namespace):
@@ -46,7 +47,7 @@ def main(argv: list[str]) -> int:
             f"Job {policy.job_id}: expires after {args.ttl}; signature budget {policy.signatures}",
             file=sys.stderr,
         )
-        return SeatSupervisor().run(policy, words)
+        return SeatSupervisor(transport=SeatTransport(), hooks=SeatHooks()).run(policy, words)
     except (ValueError, OSError, RuntimeError) as exc:
         print(f"ssh-seat-job: {exc}", file=sys.stderr)
         return 1
