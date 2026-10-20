@@ -44,6 +44,6 @@ for change in "$root/ssh/seat-agent/"*.patch; do
     [[ ! -f "$change" ]] || patch --batch --forward -p1 < "$change"
 done
 ./configure --without-pam --without-libedit --without-security-key-builtin > "$output/configure.log" 2>&1
-make -j4 ssh-agent ssh-keygen ssh-sk-helper > "$output/build.log" 2>&1
+make -j4 ssh-agent ssh-keygen ssh-sk-helper regress/misc/sk-dummy/sk-dummy.so > "$output/build.log" 2>&1
 cp ssh-agent "$output/omarchy-seat-agent"
 printf '%s\n' "$recipe" > "$output/recipe"

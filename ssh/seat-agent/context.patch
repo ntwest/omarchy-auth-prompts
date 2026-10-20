@@ -1,0 +1,257 @@
+--- a/ssh-agent.c
++++ b/ssh-agent.c
+@@ -837,6 +837,155 @@
+ 	return 0;
+ }
+ 
++/* Private seat-signing feasibility hook. Upstream crypto checks stay authoritative. */
++static int seat_fd = -1;
++static char seat_job[33];
++static unsigned long long seat_start;
++
++static void
++seat_hex(const u_char *p, size_t len, char *out)
++{
++	static const char digits[] = "0123456789abcdef";
++	size_t i;
++	for (i = 0; i < len; i++) {
++		out[i * 2] = digits[p[i] >> 4];
++		out[i * 2 + 1] = digits[p[i] & 15];
++	}
++	out[len * 2] = '\0';
++}
++
++static int
++seat_io(void *buf, size_t len, int writing, double deadline)
++{
++	u_char *p = buf;
++	ssize_t n;
++	int timeout, result;
++	struct pollfd fd;
++	while (len > 0) {
++		if (signalled_exit || monotime_double() >= deadline)
++			return -1;
++		timeout = (int)((deadline - monotime_double()) * 1000);
++		if (timeout < 0)
++			return -1;
++		fd.fd = seat_fd;
++		fd.events = writing ? POLLOUT : POLLIN;
++		fd.revents = 0;
++		result = poll(&fd, 1, timeout);
++		if (result == -1 && errno == EINTR)
++			continue;
++		if (result <= 0 || !(fd.revents & fd.events))
++			return -1;
++		n = writing ? send(seat_fd, p, len, MSG_NOSIGNAL | MSG_DONTWAIT) :
++		    recv(seat_fd, p, len, MSG_DONTWAIT);
++		if (n == -1 && (errno == EINTR || errno == EAGAIN))
++			continue;
++		if (n <= 0)
++			return -1;
++		p += n;
++		len -= (size_t)n;
++	}
++	return 0;
++}
++
++static int
++seat_event(const char *context, const char *request, const char *phase, double *expires)
++{
++	char *message = NULL, expected[256], response[256], *end;
++	unsigned long long millis;
++	u_char header[4];
++	size_t len;
++	double deadline = monotime_double() + 2.0;
++	if (*expires > 0 && *expires < deadline)
++		deadline = *expires;
++	int result = -1;
++	xasprintf(&message, "{\"v\":1,\"job\":\"%s\",\"request\":\"%s\","
++	    "\"agent_pid\":%ld,\"agent_start\":\"%llu\",\"phase\":\"%s\",\"context\":%s}",
++	    seat_job, request, (long)getpid(), seat_start, phase, context);
++	len = strlen(message);
++	if (len > 16384)
++		goto out;
++	header[0] = len >> 24; header[1] = len >> 16;
++	header[2] = len >> 8; header[3] = len;
++	if (seat_io(header, 4, 1, deadline) != 0 ||
++	    seat_io(message, len, 1, deadline) != 0 ||
++	    seat_io(header, 4, 0, deadline) != 0)
++		goto out;
++	len = ((size_t)header[0] << 24) | ((size_t)header[1] << 16) |
++	    ((size_t)header[2] << 8) | header[3];
++	if (len == 0 || len >= sizeof(response) ||
++	    seat_io(response, len, 0, deadline) != 0)
++		goto out;
++	response[len] = '\0';
++	snprintf(expected, sizeof(expected), "{\"v\":1,\"request\":\"%s\",\"decision\":\"allow\",\"deadline_ms\":", request);
++	if (strncmp(response, expected, strlen(expected)) != 0)
++		goto out;
++	errno = 0;
++	millis = strtoull(response + strlen(expected), &end, 10);
++	if (errno != 0 || strcmp(end, "}") != 0 || millis == 0 || millis > 9007199254740991ULL)
++		goto out;
++	if (*expires == 0)
++		*expires = millis / 1000.0;
++	if (*expires != millis / 1000.0 || monotime_double() >= *expires)
++		goto out;
++	result = 0;
++ out:
++	free(message);
++	return result;
++}
++
++static char *
++seat_context(SocketEntry *e, const char *user, const char *keyfp)
++{
++	struct sshbuf *b;
++	char *hex, *fp, *result;
++	size_t i;
++	/* Exactly one delegated hop and one final authentication; no root. */
++	if (user == NULL || strcmp(user, "root") == 0 || e->nsession_ids != 2 ||
++	    !e->session_ids[0].forwarded || e->session_ids[1].forwarded)
++		return NULL;
++	hex = xmalloc(strlen(user) * 2 + 1);
++	seat_hex((const u_char *)user, strlen(user), hex);
++	if ((b = sshbuf_new()) == NULL)
++		fatal_f("sshbuf_new");
++	if (sshbuf_putf(b, "{\"user_hex\":\"%s\",\"key\":\"%s\",\"hosts\":[", hex, keyfp) != 0)
++		fatal_f("context");
++	free(hex);
++	for (i = 0; i < e->nsession_ids; i++) {
++		fp = sshkey_fingerprint(e->session_ids[i].key, SSH_DIGEST_SHA256, SSH_FP_BASE64);
++		if (fp == NULL || sshbuf_putf(b, "%s\"%s\"", i ? "," : "", fp) != 0)
++			fatal_f("host fingerprint");
++		free(fp);
++	}
++	if (sshbuf_putf(b, "]}") != 0 || (result = sshbuf_dup_string(b)) == NULL)
++		fatal_f("context");
++	sshbuf_free(b);
++	return result;
++}
++
++static void
++seat_init(void)
++{
++	u_char random[16];
++	FILE *proc;
++	char line[4096], *p, *save = NULL;
++	int i;
++	if (seat_fd < 3 || fcntl(seat_fd, F_SETFD, FD_CLOEXEC) == -1)
++		fatal("private seat agent requires an inherited -O seat-fd");
++	arc4random_buf(random, sizeof(random));
++	seat_hex(random, sizeof(random), seat_job);
++	proc = fopen("/proc/self/stat", "r");
++	if (proc == NULL || fgets(line, sizeof(line), proc) == NULL)
++		fatal("cannot identify seat agent start");
++	fclose(proc);
++	if ((p = strrchr(line, ')')) == NULL)
++		fatal("invalid process stat");
++	p = strtok_r(p + 1, " ", &save);
++	for (i = 0; i < 19 && p != NULL; i++)
++		p = strtok_r(NULL, " ", &save);
++	if (p == NULL || (seat_start = strtoull(p, NULL, 10)) == 0)
++		fatal("invalid process start");
++}
++
+ /* ssh2 only */
+ static void
+ process_sign_request2(SocketEntry *e)
+@@ -846,7 +995,10 @@
+ 	u_int compat = 0, flags;
+ 	int r, ok = -1, retried = 0;
+ 	char *fp = NULL, *pin = NULL, *prompt = NULL;
+-	char *user = NULL, *sig_dest = NULL;
++	char *user = NULL, *sig_dest = NULL, *seat_ctx = NULL;
++	char seat_request[33];
++	u_char seat_random[16];
++	double seat_expires = 0;
+ 	const char *fwd_host = NULL, *dest_host = NULL;
+ 	struct sshbuf *msg = NULL, *data = NULL, *sid = NULL;
+ 	struct sshkey *key = NULL, *hostkey = NULL;
+@@ -923,6 +1075,15 @@
+ 		xasprintf(&sig_dest, "public key authentication request for "
+ 		    "user \"%s\" to listed host", user);
+ 	}
++	if (id->ndest_constraints == 0 ||
++	    (seat_ctx = seat_context(e, user, fp)) == NULL)
++		goto send;
++	arc4random_buf(seat_random, sizeof(seat_random));
++	seat_hex(seat_random, sizeof(seat_random), seat_request);
++	setenv("SSH_SEAT_REQUEST", seat_request, 1);
++	if (seat_event(seat_ctx, seat_request, "prepare", &seat_expires) != 0 ||
++	    seat_event(seat_ctx, seat_request, "confirm", &seat_expires) != 0)
++		goto send;
+ 	if (id->confirm && confirm_key(id, sig_dest) != 0) {
+ 		verbose_f("user refused key");
+ 		goto send;
+@@ -935,6 +1096,8 @@
+ 			/* error already logged */
+ 			goto send;
+ 		}
++		if (seat_event(seat_ctx, seat_request, "touch", &seat_expires) != 0)
++			goto send;
+ 		if (id->key->sk_flags & SSH_SK_USER_PRESENCE_REQD) {
+ 			notifier = notify_start(0,
+ 			    "Confirm user presence for key %s %s%s%s",
+@@ -952,18 +1115,26 @@
+ 		    r == SSH_ERR_KEY_WRONG_PASSPHRASE) {
+ 			notify_complete(notifier, NULL);
+ 			notifier = NULL;
+-			/* XXX include sig_dest */
++			if (seat_event(seat_ctx, seat_request, "pin", &seat_expires) != 0)
++				goto send;
+ 			xasprintf(&prompt, "Enter PIN%sfor %s key %s: ",
+ 			    (id->key->sk_flags & SSH_SK_USER_PRESENCE_REQD) ?
+ 			    " and confirm user presence " : " ",
+ 			    sshkey_type(id->key), fp);
+ 			pin = read_passphrase(prompt, RP_USE_ASKPASS);
++			if (seat_event(seat_ctx, seat_request, "touch", &seat_expires) != 0)
++				goto send;
+ 			retried = 1;
+ 			goto retry_pin;
+ 		}
+ 		error_fr(r, "sshkey_sign");
+ 		goto send;
+ 	}
++	/* Final admission: expiry/budget may change during PIN or signing. */
++	if (seat_event(seat_ctx, seat_request, "finish", &seat_expires) != 0)
++		goto send;
++	if (monotime_double() >= seat_expires)
++		goto send;
+ 	/* Success */
+ 	ok = 0;
+ 	debug_f("good signature");
+@@ -988,6 +1159,8 @@
+ 	free(fp);
+ 	free(signature);
+ 	free(sig_dest);
++	free(seat_ctx);
++	unsetenv("SSH_SEAT_REQUEST");
+ 	free(user);
+ 	free(prompt);
+ 	if (pin != NULL)
+@@ -2316,7 +2489,11 @@
+ 			k_flag++;
+ 			break;
+ 		case 'O':
+-			if (strcmp(optarg, "no-restrict-websafe") == 0)
++			if (strncmp(optarg, "seat-fd=", 8) == 0) {
++				seat_fd = (int)strtonum(optarg + 8, 3, INT_MAX, &errstr);
++				if (errstr != NULL)
++					fatal("invalid seat fd");
++			} else if (strcmp(optarg, "no-restrict-websafe") == 0)
+ 				restrict_websafe = 0;
+ 			else if (strcmp(optarg, "allow-remote-pkcs11") == 0)
+ 				remote_add_provider = 1;
+@@ -2500,7 +2677,10 @@
+ 		umask(prev_mask);
+ 	}
+ 
+-	closefrom(sock == -1 ? STDERR_FILENO + 1 : sock + 1);
++	if (!D_flag || seat_fd < 3)
++		fatal("private seat agent requires foreground mode and seat-fd");
++	seat_init();
++	closefrom(MAXIMUM(sock, seat_fd) + 1);
+ 
+ 	/*
+ 	 * Create socket early so it will exist before command gets run from
