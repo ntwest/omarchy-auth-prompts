@@ -1,0 +1,468 @@
+from __future__ import annotations
+
+import json
+import os
+import signal
+import socket
+import struct
+import subprocess
+import threading
+import time
+from typing import TYPE_CHECKING, override
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping
+    from pathlib import Path
+
+    from conftest import FakeSystem
+
+import procs
+import pytest
+import seat_policy
+from seat_context import ContextStore, PromptContext
+from seat_supervisor import HookSession, OwnedProcess, SeatSupervisor, decode_event
+from test_seat_policy import roster
+
+
+def event(
+    phase: str = "prepare",
+    *,
+    request: str = "b" * 32,
+    token: str = "a" * 32,
+    pid: int = 123,
+    start: str = "100",
+    key: str = "",
+    hosts: tuple[str, ...] = (),
+) -> bytes:
+    return json.dumps(
+        {
+            "v": 1,
+            "job": token,
+            "request": request,
+            "agent_pid": pid,
+            "agent_start": start,
+            "phase": phase,
+            "context": {"user_hex": "6e7477", "key": key, "hosts": list(hosts)},
+        },
+        separators=(",", ":"),
+    ).encode()
+
+
+def test_canonical_frames_reject_all_suffixes_and_decimal_forms() -> None:
+    raw = event(hosts=("one", "two"))
+    assert decode_event(raw).agent_pid == 123
+    for bad in (
+        raw + b"\0",
+        raw + b" ",
+        raw + b"{}",
+        raw.replace(b":123,", b":1.23e2,"),
+        raw.replace(b":123,", b":true,"),
+        raw.replace(b'"100"', b'"0100"'),
+        raw.replace(b'"100"', b'"+100"'),
+        raw.replace(b'"v":1', b'"v":1,"v":1'),
+    ):
+        with pytest.raises(ValueError):
+            decode_event(bad)
+
+
+def test_session_identity_context_budget_and_replay(tmp_path: Path) -> None:
+    config = roster(tmp_path)
+    job = seat_policy.make_policy(config, "laptop", ["ntw@main"], label="copy", now=100)
+    store = ContextStore()
+    session = HookSession(job, 123, 100, store)
+    hosts = (job.requester.fingerprint, job.destinations[0].host.fingerprint)
+
+    def packet(phase: str, **kwargs: object) -> bytes:
+        raw: dict[str, object] = json.loads(
+            event(phase, key=job.key.fingerprint, hosts=hosts)
+        )
+        raw.update(kwargs)
+        return json.dumps(raw, separators=(",", ":")).encode()
+
+    first = packet("prepare")
+    assert b'"decision":"deny"' in (session.receive(first, now=101) or b"")
+    assert session.active is not None
+    # A denied request still has to emit its terminal cleanup before reuse.
+    assert session.receive(packet("failed"), now=102) is None
+    for bad in (
+        packet("prepare"),
+        packet("prepare", agent_pid=124),
+        packet("prepare", agent_start="101"),
+        packet("prepare", job="c" * 32),
+    ):
+        with pytest.raises(ValueError):
+            session.receive(bad, now=103)
+
+
+def test_context_denies_missing_or_unrelated_process() -> None:
+    store = ContextStore()
+    assert store.lookup(123, 100, "b" * 32) is None
+
+
+class AllowHooks:
+    def __init__(self) -> None:
+        self.phases: list[str] = []
+        self.released: list[bool] = []
+
+    def phase(self, context: PromptContext, phase: str) -> bool:
+        self.phases.append(phase)
+        return True
+
+    def terminal(self, context: PromptContext, success: bool) -> None:
+        self.released.append(success)
+
+    def cancel(self) -> None:
+        self.released.append(False)
+
+
+def test_admitted_request_budget_lasts_through_terminal(tmp_path: Path) -> None:
+    job = seat_policy.make_policy(
+        roster(tmp_path), "laptop", ["ntw@main"], label="copy", now=100
+    )
+    hooks = AllowHooks()
+    store = ContextStore()
+    session = HookSession(job, 123, 100, store, hooks)
+
+    def packet(phase: str, request: str = "b" * 32) -> bytes:
+        return event(
+            phase,
+            request=request,
+            key=job.key.fingerprint,
+            hosts=(job.requester.fingerprint, job.destinations[0].host.fingerprint),
+        )
+
+    for phase in ("prepare", "confirm", "touch", "pin", "touch", "finish"):
+        assert b'"decision":"allow"' in (session.receive(packet(phase), now=101) or b"")
+    assert session.remaining == 0
+    assert session.active is not None
+    assert hooks.released == []
+    assert session.receive(packet("completed"), now=900) is None
+    assert session.active is None
+    assert hooks.released == [True]
+    assert b'"decision":"deny"' in (
+        session.receive(packet("prepare", "c" * 32), now=102) or b""
+    )
+    assert session.receive(packet("failed", "c" * 32), now=102) is None
+    assert hooks.phases == ["prepare", "confirm", "touch", "pin", "touch", "finish"]
+
+
+def test_identity_mutation_and_wrong_user_are_rejected(tmp_path: Path) -> None:
+    job = seat_policy.make_policy(
+        roster(tmp_path), "laptop", ["ntw@main"], label="copy", now=100
+    )
+    good = event(
+        key=job.key.fingerprint,
+        hosts=(job.requester.fingerprint, job.destinations[0].host.fingerprint),
+    )
+    for name, value in [("agent_pid", 124), ("agent_start", "101")]:
+        session = HookSession(job, 123, 100, ContextStore(), AllowHooks())
+        raw: dict[str, object] = json.loads(good)
+        raw[name] = value
+        with pytest.raises(ValueError):
+            session.receive(json.dumps(raw, separators=(",", ":")).encode(), now=101)
+    for replacement in [
+        good.replace(b"6e7477", b"726f6f74"),
+        good.replace(job.key.fingerprint.encode(), b"SHA256:wrong"),
+    ]:
+        with pytest.raises(ValueError):
+            HookSession(job, 123, 100, ContextStore(), AllowHooks()).receive(
+                replacement, now=101
+            )
+    session = HookSession(job, 123, 100, ContextStore(), AllowHooks())
+    session.receive(good, now=101)
+    for replacement in [
+        good.replace(b"prepare", b"confirm").replace(b"b" * 32, b"c" * 32),
+        good.replace(b"prepare", b"confirm").replace(b"a" * 32, b"c" * 32),
+        good,
+    ]:
+        with pytest.raises(ValueError):
+            session.receive(replacement, now=101)
+
+
+def test_context_live_ancestry_and_request(fake: FakeSystem, tmp_path: Path) -> None:
+    askpass = tmp_path / "askpass"
+    store = ContextStore(askpass)
+    context = PromptContext(
+        "a" * 32,
+        "b" * 32,
+        123,
+        100,
+        "Main",
+        "Laptop",
+        "ntw",
+        "Main",
+        "key",
+        "copy",
+        time.monotonic() + 600,
+        1,
+    )
+    store.set(context)
+    fake.process(123, "agent", start_ticks=100, uid=os.getuid())
+    fake.process(
+        124,
+        "askpass",
+        ppid=123,
+        start_ticks=101,
+        uid=os.getuid(),
+        argv=[str(askpass)],
+        env={"SSH_SEAT_REQUEST": "b" * 32},
+    )
+    assert store.lookup(124, 101, "b" * 32) == context
+    assert store.lookup(124, 102, "b" * 32) is None
+    assert store.lookup(124, 101, "c" * 32) is None
+    fake.process(
+        124, "askpass", ppid=1, start_ticks=101, uid=os.getuid(), argv=[str(askpass)]
+    )
+    assert store.lookup(124, 101, "b" * 32) is None
+
+
+def test_context_socket_uses_kernel_peer_not_client_identity(tmp_path: Path) -> None:
+    # This process is not the agent's direct askpass child. A client-supplied PID is rejected.
+    store = ContextStore()
+    for request in (
+        {"v": 1, "request": "b" * 32},
+        {"v": 1, "request": "b" * 32, "pid": os.getpid()},
+    ):
+        server, client = socket.socketpair()
+        raw = json.dumps(request, separators=(",", ":")).encode()
+        client.sendall(struct.pack(">I", len(raw)) + raw)
+        store.serve(server)
+        server.close()
+        if len(request) == 2:
+            assert client.recv(100) == struct.pack(">I", 4) + b"null"
+        else:
+            assert client.recv(100) == b""
+        client.close()
+
+
+def test_transport_unavailable_before_agent_spawn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    job = seat_policy.make_policy(
+        roster(tmp_path), "laptop", ["ntw@main"], label="copy"
+    )
+
+    def forbidden(*args: object, **kwargs: object) -> None:
+        pytest.fail("must not launch a subprocess without transport")
+
+    monkeypatch.setattr(subprocess, "Popen", forbidden)
+    with pytest.raises(RuntimeError, match="transport is unavailable"):
+        SeatSupervisor().run(job, ["echo", "secret arguments"])
+
+
+class LocalTransport:
+    def __init__(self, seconds: float = 0.1) -> None:
+        self.seconds: float = seconds
+        self.process: subprocess.Popen[bytes] | None = None
+        self.runtime: Path | None = None
+        self.env: dict[str, str] = {}
+
+    def start(
+        self,
+        policy: seat_policy.JobPolicy,
+        command: list[str],
+        agent_socket: Path,
+        runtime: Path,
+        env: Mapping[str, str],
+    ) -> subprocess.Popen[bytes]:
+        self.runtime = runtime
+        self.env = dict(env)
+        self.process = subprocess.Popen(
+            [
+                "/usr/bin/python3",
+                "-I",
+                "-c",
+                f"import time; time.sleep({self.seconds})",
+            ],
+            start_new_session=True,
+        )
+        return self.process
+
+
+def prepare_tools(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, disconnect: bool = False
+) -> seat_policy.JobPolicy:
+    from dataclasses import replace
+
+    from test_seat_policy import public
+    from test_sshkey import ED25519_SK, write_sk
+
+    job = seat_policy.make_policy(
+        roster(tmp_path), "laptop", ["ntw@main"], label="copy"
+    )
+    handle = write_sk(tmp_path / "handle", ED25519_SK, 1)
+    identity, fingerprint, _ = seat_policy.public_identity(
+        public(1, ED25519_SK), security_key=True
+    )
+    job = replace(job, key=seat_policy.KeyPin(handle, "key", identity, fingerprint))
+    agent = tmp_path / "agent-stub"
+    agent.write_text(
+        "#!/usr/bin/python3 -I\nimport os,socket,sys,time\n"
+        'p=sys.argv[sys.argv.index("-a")+1]\ns=socket.socket(socket.AF_UNIX);s.bind(p);s.listen()\n'
+        + ('os.close(int(sys.argv[-1].split("=")[1]))\n' if disconnect else "")
+        + "time.sleep(10)\n"
+    )
+    agent.chmod(0o700)
+    monkeypatch.setenv("OMARCHY_AUTH_PROMPTS_SEAT_AGENT", str(agent))
+    monkeypatch.setenv("OMARCHY_AUTH_PROMPTS_SEAT_SSH_ADD", "/usr/bin/true")
+    monkeypatch.setenv(
+        "OMARCHY_AUTH_PROMPTS_SEAT_ASKPASS", str(tmp_path / "never-invoked-askpass")
+    )
+    return job
+
+
+@pytest.mark.parametrize("mode", ["exit", "expire", "cancel", "disconnect", "signal"])
+def test_owned_process_cleanup_and_private_runtime(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    from dataclasses import replace
+
+    job = prepare_tools(tmp_path, monkeypatch, disconnect=mode == "disconnect")
+    if mode == "expire":
+        job = replace(job, deadline=time.monotonic() + 0.3)
+    transport = LocalTransport(0.1 if mode == "exit" else 10)
+    hooks = AllowHooks()
+    supervisor = SeatSupervisor(transport, hooks)
+    timer: threading.Timer | None = None
+    if mode in ("cancel", "signal"):
+        callback = (
+            supervisor.cancel
+            if mode == "cancel"
+            else lambda: os.kill(os.getpid(), signal.SIGTERM)
+        )
+        timer = threading.Timer(0.3, callback)
+        timer.start()
+    try:
+        if mode == "disconnect":
+            with pytest.raises(RuntimeError, match="disconnected"):
+                supervisor.run(job, ["echo", "secret arguments"])
+        else:
+            assert supervisor.run(job, ["echo", "secret arguments"]) == (
+                0 if mode == "exit" else 124
+            )
+    finally:
+        if timer is not None:
+            timer.join()
+    assert hooks.released == [False]
+    if transport.runtime is not None:
+        assert not transport.runtime.exists()
+    if transport.process is not None:
+        assert transport.process.returncode is not None
+        assert transport.env["SSH_AUTH_SOCK"].endswith("/agent")
+        assert transport.env["SSH_SEAT_CONTEXT"].endswith("/context")
+        assert "SSH_SK_PROVIDER" not in transport.env
+
+
+def test_cleanup_kills_descendants_when_leader_exits(tmp_path: Path) -> None:
+    marker = tmp_path / "descendant"
+    script = (
+        "import os,time,sys; pid=os.fork(); "
+        + '\nif pid == 0:\n open(sys.argv[1],"w").write(str(os.getpid())); time.sleep(30)\n'
+    )
+    process = subprocess.Popen(
+        ["/usr/bin/python3", "-I", "-c", script, str(marker)], start_new_session=True
+    )
+    owned = OwnedProcess.record(process)
+    until = time.monotonic() + 2
+    while not marker.exists() and time.monotonic() < until:
+        time.sleep(0.01)
+    assert marker.exists()
+    child = int(marker.read_text())
+    owned.stop()
+    until = time.monotonic() + 2
+    while time.monotonic() < until:
+        entry = procs.stat(child)
+        if entry is None or entry.state == "Z":
+            break
+        time.sleep(0.01)
+    entry = procs.stat(child)
+    assert entry is None or entry.state == "Z"
+
+
+def test_expiry_is_rechecked_after_admission_hook(tmp_path: Path) -> None:
+    from dataclasses import replace
+
+    class LateHooks(AllowHooks):
+        @override
+        def phase(self, context: PromptContext, phase: str) -> bool:
+            time.sleep(0.03)
+            return True
+
+    job = seat_policy.make_policy(
+        roster(tmp_path), "laptop", ["ntw@main"], label="copy"
+    )
+    job = replace(job, deadline=time.monotonic() + 0.01)
+    session = HookSession(job, 123, 100, ContextStore(), LateHooks())
+    raw = event(
+        key=job.key.fingerprint,
+        hosts=(job.requester.fingerprint, job.destinations[0].host.fingerprint),
+    )
+    assert b'"decision":"deny"' in (session.receive(raw) or b"")
+
+
+def test_kernel_peer_lookup_for_actual_live_askpass_child(tmp_path: Path) -> None:
+    listener = socket.socket(socket.AF_UNIX)
+    endpoint = tmp_path / "context-socket"
+    listener.bind(str(endpoint))
+    listener.listen()
+    listener.settimeout(2)
+    child_script = tmp_path / "askpass"
+    child_script.write_text(
+        "#!/usr/bin/python3 -I\nimport os,socket,struct,json,sys\n"
+        "s=socket.socket(socket.AF_UNIX);s.connect(sys.argv[1])\n"
+        'r=json.dumps({"v":1,"request":os.environ["SSH_SEAT_REQUEST"]},separators=(",",":")).encode()\n'
+        's.sendall(struct.pack(">I",len(r))+r)\n'
+        'd=s.recv(16384);open(sys.argv[2],"wb").write(d)\n'
+    )
+    child_script.chmod(0o700)
+    output = tmp_path / "reply"
+    agent_code = (
+        'import subprocess,sys,os; subprocess.run(sys.argv[1:],env={**os.environ,"SSH_SEAT_REQUEST":"'
+        + "b" * 32
+        + '"},check=True)'
+    )
+    agent = subprocess.Popen(
+        [
+            "/usr/bin/python3",
+            "-I",
+            "-c",
+            agent_code,
+            str(child_script),
+            str(endpoint),
+            str(output),
+        ],
+        start_new_session=True,
+    )
+    owned = OwnedProcess.record(agent)
+    store = ContextStore(child_script)
+    context = PromptContext(
+        "a" * 32,
+        "b" * 32,
+        agent.pid,
+        owned.start,
+        "Main",
+        "Laptop",
+        "ntw",
+        "Main",
+        "key",
+        "copy",
+        time.monotonic() + 600,
+        1,
+    )
+    store.set(context)
+    try:
+        connection, _ = listener.accept()
+        with connection:
+            store.serve(connection)
+        assert agent.wait(timeout=2) == 0
+        raw = output.read_bytes()
+        size = struct.unpack(">I", raw[:4])[0]
+        assert size == len(raw) - 4
+        response: dict[str, object] = json.loads(raw[4:])
+        assert response["request_id"] == context.request_id
+        assert response["seat"] == "Main"
+        assert response["destination"] == "Main"
+    finally:
+        if agent.returncode is None:
+            owned.stop()
+        listener.close()
