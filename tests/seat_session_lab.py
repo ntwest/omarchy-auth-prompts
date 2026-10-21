@@ -15,7 +15,7 @@ import struct
 import subprocess
 import threading
 import time
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, final
@@ -62,6 +62,11 @@ def _stop(process: subprocess.Popen[bytes]) -> None:
     if process.poll() is None:
         process.kill()
         process.wait(timeout=5)
+
+
+def _close_socket(sock: socket.socket) -> None:
+    with contextlib.suppress(OSError):
+        sock.close()
 
 
 def _wait_for_socket(path: Path, process: subprocess.Popen[bytes], log: Path) -> None:
@@ -122,7 +127,7 @@ def _session_binding(
     ), session
 
 
-def _sign_request(path: Path, user: str, session: bytes) -> bytes:
+def _sign_request(path: Path, user: str, session: bytes, host: Path) -> bytes:
     identity = public_blob(path / "sk.pub")
     algorithm = (path / "sk.pub").read_text().split()[0].encode()
     return (
@@ -137,7 +142,7 @@ def _sign_request(path: Path, user: str, session: bytes) -> bytes:
             + b"\x01"
             + ssh_string(algorithm)
             + ssh_string(identity)
-            + ssh_string(public_blob(path / "host-d.pub"))
+            + ssh_string(public_blob(host.with_suffix(".pub")))
         )
         + struct.pack(">I", 0)
     )
@@ -202,18 +207,32 @@ class CaptureAgent:
 class AgentRelay:
     """Replay one validated requester binding before piping each new agent connection."""
 
-    def __init__(self, path: Path, target: Path, binding: bytes | None) -> None:
+    def __init__(
+        self,
+        path: Path,
+        target: Path,
+        binding: bytes | None,
+        *,
+        fail_after_bind: bool = False,
+    ) -> None:
         self.path = path
         self.target = target
         self.binding = binding
         self._listener = socket.socket(socket.AF_UNIX)
-        self._listener.bind(str(path))
-        self._listener.listen()
-        self._listener.settimeout(0.1)
         self._closed = False
         self._threads: list[threading.Thread] = []
         self._thread = threading.Thread(target=self._serve, daemon=True)
-        self._thread.start()
+        try:
+            self._listener.bind(str(path))
+            self._listener.listen()
+            self._listener.settimeout(0.1)
+            if fail_after_bind:
+                raise RuntimeError("injected relay failure")
+            self._thread.start()
+        except BaseException:
+            self._listener.close()
+            _remove(path)
+            raise
 
     def _serve(self) -> None:
         while not self._closed:
@@ -254,6 +273,12 @@ class AgentRelay:
             thread.join(timeout=2)
         _remove(self.path)
 
+    @property
+    def stopped(self) -> bool:
+        return not self._thread.is_alive() and not any(
+            thread.is_alive() for thread in self._threads
+        )
+
 
 @dataclass
 class JobAgent:
@@ -265,8 +290,11 @@ class JobAgent:
     parent: socket.socket
     process: subprocess.Popen[bytes]
     relay: AgentRelay
+    log: BinaryIO
+    deadline_ms: int
+    remaining_budget: int
     messages: list[dict[str, Json]] = field(default_factory=list)
-    deadlines_ms: dict[str, int] = field(default_factory=dict)
+    admitted_requests: set[str] = field(default_factory=set)
     thread: threading.Thread | None = None
 
 
@@ -278,8 +306,14 @@ class SessionLab:
     capture: CaptureAgent
     master_socket: Path
     jobs: dict[str, JobAgent] = field(default_factory=dict)
+    configured_budgets: dict[str, int] = field(default_factory=dict)
     closed_jobs: set[str] = field(default_factory=set)
     closed_relay_paths: dict[str, Path] = field(default_factory=dict)
+    _job_paths: dict[str, tuple[Path, Path, Path]] = field(default_factory=dict)
+    _job_processes: dict[str, subprocess.Popen[bytes]] = field(default_factory=dict)
+    _job_threads: dict[str, threading.Thread] = field(default_factory=dict)
+    _job_relays: dict[str, AgentRelay] = field(default_factory=dict)
+    _relay_failures: set[str] = field(default_factory=set)
     concurrent_jobs: bool = False
     _lock: threading.Lock = field(default_factory=threading.Lock)
     _intervals: dict[str, tuple[float, float]] = field(default_factory=dict)
@@ -287,6 +321,52 @@ class SessionLab:
     @property
     def outer_authentications(self) -> int:
         return (self.path / "sshd-r.log").read_text().count("Accepted publickey")
+
+    @property
+    def expected_context(self) -> dict[str, Json]:
+        return {
+            "user_hex": "6e7477",
+            "key": self._fingerprint(self.path / "sk.pub"),
+            "hosts": [
+                self._fingerprint(self.path / "host-r.pub"),
+                self._fingerprint(self.path / "host-d.pub"),
+            ],
+        }
+
+    def configure_budget(self, job: str, budget: int) -> None:
+        assert budget > 0
+        assert job not in self.jobs
+        self.configured_budgets[job] = budget
+
+    def inject_relay_failure(self, job: str) -> None:
+        assert job not in self.jobs
+        self._relay_failures.add(job)
+
+    def remaining_budget(self, job: str) -> int:
+        found = self.jobs.get(job)
+        if found is not None:
+            return found.remaining_budget
+        return self.configured_budgets.get(job, 1)
+
+    def job_resources_stopped(self, job: str) -> bool:
+        paths = self._job_paths.get(job)
+        process = self._job_processes.get(job)
+        thread = self._job_threads.get(job)
+        relay = self._job_relays.get(job)
+        return (
+            paths is not None
+            and all(not path.exists() for path in paths)
+            and (process is None or process.poll() is not None)
+            and (thread is None or not thread.is_alive())
+            and (relay is None or relay.stopped)
+        )
+
+    def _fingerprint(self, path: Path) -> str:
+        result = run(["/usr/bin/ssh-keygen", "-lf", str(path)], self.env)
+        assert result.returncode == 0, result.stderr
+        fields = result.stdout.split()
+        assert len(fields) >= 2
+        return fields[1]
 
     def _job(
         self, name: str, *, binding: bytes | None = None, use_capture: bool = True
@@ -301,6 +381,7 @@ class SessionLab:
             remote_path = self.path / f"remote-{name}"
             parent, child = socket.socketpair()
             log = (self.path / f"agent-{name}.log").open("wb")
+            self._job_paths[name] = (agent_path, relay_path, remote_path)
             agent_env = {
                 **self.env,
                 "SSH_AUTH_SOCK": str(agent_path),
@@ -316,68 +397,117 @@ class SessionLab:
                 "-O",
                 f"seat-fd={child.fileno()}",
             ]
-            process = subprocess.Popen(
-                command,
-                env=agent_env,
-                pass_fds=(child.fileno(),),
-                stdout=log,
-                stderr=log,
-            )
-            child.close()
-            _wait_for_socket(agent_path, process, self.path / f"agent-{name}.log")
-            selected = self.capture.binding if use_capture else binding
-            relay = AgentRelay(relay_path, agent_path, selected)
-            job = JobAgent(
-                name,
-                agent_path,
-                relay_path,
-                remote_path,
-                Path(agent_env["SEAT_DUMMY_LOG"]),
-                parent,
-                process,
-                relay,
-            )
-            job.thread = threading.Thread(
-                target=self._supervise, args=(job,), daemon=True
-            )
-            job.thread.start()
-            self.jobs[name] = job
-            loaded = run(
-                [
-                    "/usr/bin/ssh-add",
-                    "-c",
-                    "-t",
-                    "600",
-                    "-H",
-                    str(self.path / "pins"),
-                    "-h",
-                    "r",
-                    "-h",
-                    f"r>{getpass.getuser()}@d",
-                    "-S",
-                    str(SOURCE / "regress/misc/sk-dummy/sk-dummy.so"),
-                    str(self.path / "sk"),
-                ],
-                agent_env,
-            )
-            assert loaded.returncode == 0, loaded.stderr
-            registered = run(
-                [
-                    "/usr/bin/ssh",
-                    "-F",
-                    str(self.path / "client"),
-                    "-S",
-                    str(self.master_socket),
-                    "-O",
-                    "forward",
-                    "-R",
-                    f"{remote_path}:{relay_path}",
-                    "r",
-                ],
-                self.env,
-            )
-            assert registered.returncode == 0, registered.stderr
-            return job
+            process: subprocess.Popen[bytes] | None = None
+            relay: AgentRelay | None = None
+            thread: threading.Thread | None = None
+            try:
+                process = subprocess.Popen(
+                    command,
+                    env=agent_env,
+                    pass_fds=(child.fileno(),),
+                    stdout=log,
+                    stderr=log,
+                )
+                self.processes.append(process)
+                self._job_processes[name] = process
+                _close_socket(child)
+                _wait_for_socket(agent_path, process, self.path / f"agent-{name}.log")
+                selected = self.capture.binding if use_capture else binding
+                relay = AgentRelay(
+                    relay_path,
+                    agent_path,
+                    selected,
+                    fail_after_bind=name in self._relay_failures,
+                )
+                self._job_relays[name] = relay
+                job = JobAgent(
+                    name,
+                    agent_path,
+                    relay_path,
+                    remote_path,
+                    Path(agent_env["SEAT_DUMMY_LOG"]),
+                    parent,
+                    process,
+                    relay,
+                    log,
+                    int((time.monotonic() + 60) * 1000),
+                    self.configured_budgets.get(name, 1),
+                )
+                thread = threading.Thread(
+                    target=self._supervise, args=(job,), daemon=True
+                )
+                job.thread = thread
+                self._job_threads[name] = thread
+                thread.start()
+                self.jobs[name] = job
+                loaded = run(
+                    [
+                        "/usr/bin/ssh-add",
+                        "-c",
+                        "-t",
+                        "600",
+                        "-H",
+                        str(self.path / "pins"),
+                        "-h",
+                        "r",
+                        "-h",
+                        f"r>{getpass.getuser()}@d",
+                        "-S",
+                        str(SOURCE / "regress/misc/sk-dummy/sk-dummy.so"),
+                        str(self.path / "sk"),
+                    ],
+                    agent_env,
+                )
+                assert loaded.returncode == 0, loaded.stderr
+                registered = run(
+                    [
+                        "/usr/bin/ssh",
+                        "-F",
+                        str(self.path / "client"),
+                        "-S",
+                        str(self.master_socket),
+                        "-O",
+                        "forward",
+                        "-R",
+                        f"{remote_path}:{relay_path}",
+                        "r",
+                    ],
+                    self.env,
+                )
+                assert registered.returncode == 0, registered.stderr
+                return job
+            except BaseException:
+                self.jobs.pop(name, None)
+                self._release_job_resources(
+                    name, parent, child, process, relay, thread, log
+                )
+                raise
+
+    def _release_job_resources(
+        self,
+        name: str,
+        parent: socket.socket,
+        child: socket.socket | None,
+        process: subprocess.Popen[bytes] | None,
+        relay: AgentRelay | None,
+        thread: threading.Thread | None,
+        log: BinaryIO,
+    ) -> None:
+        paths = self._job_paths[name]
+        with ExitStack() as stack:
+            stack.callback(_remove, paths[2])
+            stack.callback(_remove, paths[1])
+            stack.callback(_remove, paths[0])
+            stack.callback(log.close)
+            if thread is not None:
+                stack.callback(thread.join, 2)
+            if process is not None:
+                stack.callback(_stop, process)
+            stack.callback(_close_socket, parent)
+            if relay is not None:
+                stack.callback(relay.close)
+            if child is not None:
+                stack.callback(_close_socket, child)
 
     def _supervise(self, job: JobAgent) -> None:
         try:
@@ -390,14 +520,18 @@ class SessionLab:
                 assert isinstance(phase, str)
                 if phase in {"completed", "failed"}:
                     continue
-                deadline_ms = job.deadlines_ms.setdefault(
-                    request, int((time.monotonic() + 60) * 1000)
-                )
+                if phase == "prepare" and request not in job.admitted_requests:
+                    permitted = job.remaining_budget > 0
+                    if permitted:
+                        job.remaining_budget -= 1
+                        job.admitted_requests.add(request)
+                else:
+                    permitted = request in job.admitted_requests
                 reply: dict[str, Json] = {
                     "v": 1,
                     "request": request,
-                    "decision": "allow",
-                    "deadline_ms": deadline_ms,
+                    "decision": "allow" if permitted else "deny",
+                    "deadline_ms": job.deadline_ms,
                 }
                 _send_packet(
                     job.parent, json.dumps(reply, separators=(",", ":")).encode()
@@ -482,6 +616,7 @@ class SessionLab:
                     binding, session = _session_binding(
                         self.path / "host-r", b"wrong", forwarded=False
                     )
+                    host = self.path / "host-r"
                     _send_packet(peer, binding)
                 else:
                     binding, session = _session_binding(
@@ -489,14 +624,18 @@ class SessionLab:
                         b"destination",
                         forwarded=path == "extra-hop",
                     )
+                    host = self.path / "host-d"
                     _send_packet(peer, binding)
-                assert _read_packet(peer) == b"\x06"
+                if _read_packet(peer) != b"\x06":
+                    return b"\x05"
                 if path == "extra-hop":
                     binding, session = _session_binding(
                         self.path / "host-r", b"extra", forwarded=False
                     )
                     _send_packet(peer, binding)
-                    assert _read_packet(peer) == b"\x06"
+                    if _read_packet(peer) != b"\x06":
+                        return b"\x05"
+                    host = self.path / "host-r"
                 _send_packet(peer, b"\x0b")
                 _read_packet(peer)
                 _send_packet(
@@ -505,6 +644,7 @@ class SessionLab:
                         self.path,
                         "root" if path == "root" else getpass.getuser(),
                         session,
+                        host,
                     ),
                 )
                 return _read_packet(peer)
@@ -518,28 +658,34 @@ class SessionLab:
         if state is None:
             return
         self.closed_relay_paths[job] = state.relay_path
-        run(
-            [
-                "/usr/bin/ssh",
-                "-F",
-                str(self.path / "client"),
-                "-S",
-                str(self.master_socket),
-                "-O",
-                "cancel",
-                "-R",
-                f"{state.remote_path}:{state.relay_path}",
-                "r",
-            ],
-            self.env,
-        )
-        state.relay.close()
-        state.parent.close()
-        _stop(state.process)
-        if state.thread is not None:
-            state.thread.join(timeout=2)
-        _remove(state.socket_path)
-        _remove(state.remote_path)
+        try:
+            run(
+                [
+                    "/usr/bin/ssh",
+                    "-F",
+                    str(self.path / "client"),
+                    "-S",
+                    str(self.master_socket),
+                    "-O",
+                    "cancel",
+                    "-R",
+                    f"{state.remote_path}:{state.relay_path}",
+                    "r",
+                ],
+                self.env,
+            )
+        except subprocess.TimeoutExpired:
+            pass
+        finally:
+            self._release_job_resources(
+                job,
+                state.parent,
+                None,
+                state.process,
+                state.relay,
+                state.thread,
+                state.log,
+            )
 
 
 @contextmanager
