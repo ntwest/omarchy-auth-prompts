@@ -368,6 +368,10 @@ class SessionLab:
         assert len(fields) >= 2
         return fields[1]
 
+    def job(self, name: str) -> JobAgent:
+        """Return one isolated proof agent, creating its private relay when needed."""
+        return self._job(name)
+
     def _job(
         self, name: str, *, binding: bytes | None = None, use_capture: bool = True
     ) -> JobAgent:
