@@ -109,6 +109,8 @@ Rollout is opt-in on main and laptop only after these tests pass. Record install
 
 ## Owner decisions before implementation
 
+Proposed prompt reduction: [one PIN entry and one touch per delegated job](ssh-seat-signing-reuse-design.md). That draft changes transport reuse and combines confirmation with PIN entry. It does not change the installed release until reviewed and implemented.
+
 Approve or revise the per-job constrained-agent exception, the configurable lifetime with a ten-minute default, one successful authentication by default, explicit confirmation for every signature, and cancellation on seat lock. Confirm that command text is advisory context; enforcing an exact remote command would require a separate server-side restriction design.
 
 Once approved, arrange the laptop's two outstanding direct login tests with the owner sitting there. Implementation and later deployment are separate steps. This document does not authorize changing live SSH or sshd configuration.
