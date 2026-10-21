@@ -647,6 +647,7 @@ def test_full_output_sink_does_not_block_owned_cleanup(tmp_path: Path, monkeypat
     data["key"] = {"handle": str(job.key.handle), "label": job.key.label, "public_key": job.key.public_key}
     roster_path.write_text(json.dumps(data))
     reached, output_started = tmp_path / "prepared", tmp_path / "output-started"
+    expiry = tmp_path / "expiry"
     lock, closed, owners = tmp_path / "lock", tmp_path / "closed", tmp_path / "owners"
     lock.write_text('{"locked":false,"requested":false,"pending":false,"sessionLocked":false,"secure":false}')
     shell = tmp_path / "shell"
@@ -673,14 +674,15 @@ def test_full_output_sink_does_not_block_owned_cleanup(tmp_path: Path, monkeypat
     )
     library = Path(__file__).resolve().parent.parent / "lib"
     polkit = library.parent / "polkit-dialog"
-    # Non-expiry faults are injected only after output readiness. Keep their
-    # policy lifetime outside the independent three-second cleanup bound.
-    ttl = "1s" if mode == "expire" else "30s"
+    # Every fault starts only after output readiness. The expiry branch advances
+    # this child process's monotonic clock at that barrier, rather than allowing
+    # fixture startup to consume a one-second policy lifetime.
     runner = (
         "import os,sys,time,threading,signal,subprocess,json\n"
         + f"sys.path[:0]={[str(library), str(polkit)]!r}\n"
-        + "import seat_policy,seat_supervisor\n"
-        + f"job=seat_policy.make_policy(seat_policy.load_roster(__import__('pathlib').Path({str(roster_path)!r})),'laptop',['ntw@main'],label='copy',ttl={ttl!r})\n"
+        + "from pathlib import Path\nimport seat_policy,seat_supervisor\n"
+        + f"expiry=Path({str(expiry)!r})\nactual_monotonic=time.monotonic\ndef monotonic():\n return actual_monotonic() + (60 if expiry.exists() else 0)\ntime.monotonic=monotonic\n"
+        + f"job=seat_policy.make_policy(seat_policy.load_roster(Path({str(roster_path)!r})),'laptop',['ntw@main'],label='copy',ttl='30s')\n"
         + "original=seat_supervisor.OwnedProcess.record.__func__\n"
         + f"def record(cls,p):\n owned=original(cls,p)\n with open({str(owners)!r},'a') as f: f.write(json.dumps([p.pid,owned.start])+'\\n')\n return owned\n"
         + "seat_supervisor.OwnedProcess.record=classmethod(record)\n"
@@ -689,7 +691,7 @@ def test_full_output_sink_does_not_block_owned_cleanup(tmp_path: Path, monkeypat
         + "supervisor=seat_supervisor.SeatSupervisor(Transport(),seat_supervisor.SeatHooks())\n"
         + "def trigger():\n"
         + f" while not os.path.exists({str(output_started)!r}): time.sleep(0.005)\n time.sleep(0.05)\n"
-        + {"cancel": " supervisor.cancel()\n", "expire": " return\n", "lock": f" open({str(lock)!r},'w').write('{{}}')\n", "callback": f" os.kill(int(open({str(reached)!r}).read()),signal.SIGUSR1)\n", "agent": f" os.kill(int(open({str(reached)!r}).read()),signal.SIGKILL)\n"}[mode]
+        + {"cancel": " supervisor.cancel()\n", "expire": " expiry.touch()\n", "lock": f" open({str(lock)!r},'w').write('{{}}')\n", "callback": f" os.kill(int(open({str(reached)!r}).read()),signal.SIGUSR1)\n", "agent": f" os.kill(int(open({str(reached)!r}).read()),signal.SIGKILL)\n"}[mode]
         + "threading.Thread(target=trigger,daemon=True).start()\n"
         + "try:\n result=supervisor.run(job,['true'])\nexcept RuntimeError:\n result=3\n"
         + "sys.exit(result)\n"

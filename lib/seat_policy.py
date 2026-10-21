@@ -28,6 +28,12 @@ type Json = str | int | float | bool | list[Json] | dict[str, Json] | None
 
 MAX_INTEGER = 2**31 - 1
 MAX_DEADLINE_MS = 9007199254740991
+SK_USER_PRESENCE_REQUIRED = 0x01
+SK_USER_VERIFICATION_REQUIRED = 0x04
+SK_RESIDENT_KEY = 0x20
+SK_ALLOWED_FLAGS = (
+    SK_USER_PRESENCE_REQUIRED | SK_USER_VERIFICATION_REQUIRED | SK_RESIDENT_KEY
+)
 
 
 def duration(value: str) -> int:
@@ -185,7 +191,7 @@ class KeyPin:
             ):
                 raise ValueError("invalid private handle identity")
             flags = private.take(1)[0]
-            if not flags & 1 or flags & ~5:
+            if not flags & SK_USER_PRESENCE_REQUIRED or flags & ~SK_ALLOWED_FLAGS:
                 raise ValueError(
                     "configured handle must require touch and use supported flags"
                 )

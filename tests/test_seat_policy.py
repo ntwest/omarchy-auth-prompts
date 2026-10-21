@@ -181,6 +181,27 @@ def test_configured_handle_rejects_encryption_and_mismatch(tmp_path: Path) -> No
         policy.KeyPin(handle, "test", public(2, ED25519_SK), "").validate_handle()
 
 
+@pytest.mark.parametrize("flags", [0x01, 0x05, 0x21, 0x25])
+def test_configured_handle_accepts_touch_with_supported_flags(
+    tmp_path: Path, flags: int
+) -> None:
+    from test_sshkey import ED25519_SK, write_sk
+
+    handle = write_sk(tmp_path / "handle", ED25519_SK, flags)
+    policy.KeyPin(handle, "test", public(1, ED25519_SK), "").validate_handle()
+
+
+@pytest.mark.parametrize("flags", [0x00, 0x04, 0x20, 0x41])
+def test_configured_handle_rejects_missing_touch_or_unknown_flags(
+    tmp_path: Path, flags: int
+) -> None:
+    from test_sshkey import ED25519_SK, write_sk
+
+    handle = write_sk(tmp_path / "handle", ED25519_SK, flags)
+    with pytest.raises(ValueError, match="require touch and use supported flags"):
+        policy.KeyPin(handle, "test", public(1, ED25519_SK), "").validate_handle()
+
+
 def test_validated_handle_is_an_immutable_loading_snapshot(tmp_path: Path) -> None:
     from test_sshkey import ED25519_SK, write_sk
 

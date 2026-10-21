@@ -302,6 +302,7 @@ def test_supervisor_cancels_blocking_phases(tmp_path: Path, monkeypatch: pytest.
     askpass_path = Path(askpass.__file__).parent.parent / "bin/omarchy-ssh-askpass"
     monkeypatch.setenv("OMARCHY_AUTH_PROMPTS_SEAT_ASKPASS", str(askpass_path))
     reached = tmp_path / "reached"
+    waiting = tmp_path / "waiting"
     disconnected = tmp_path / "disconnect"
     agent = tmp_path / "agent-stub"
     phases = {"prepare": ["prepare"], "confirm": ["prepare", "confirm"], "touch": ["prepare", "confirm", "touch"], "pin": ["prepare", "confirm", "touch", "pin"], "finish": ["prepare", "confirm", "touch", "finish"]}[phase]
@@ -328,9 +329,21 @@ def test_supervisor_cancels_blocking_phases(tmp_path: Path, monkeypatch: pytest.
         first = tl.register_polkit(os.getpid(), "Authorize", "Desktop", agent=(me.agent_pid, me.agent_start), token="first", limit=20)
         tl.update_polkit(first["seq"], state="turn")
 
+    if phase == "prepare":
+        import notices
+
+        line = notices.gate_line
+
+        def record_wait(label: str, verdict: turns.Verdict) -> str:
+            waiting.touch()
+            return line(label, verdict)
+
+        monkeypatch.setattr(notices, "gate_line", record_wait)
+
     def trigger() -> None:
+        target = waiting if phase == "prepare" else reached
         until = time.monotonic() + 3
-        while not reached.exists() and time.monotonic() < until:
+        while not target.exists() and time.monotonic() < until:
             time.sleep(0.005)
         time.sleep(0.1)
         if cause == "lock":
@@ -349,8 +362,8 @@ def test_supervisor_cancels_blocking_phases(tmp_path: Path, monkeypatch: pytest.
     triggering.start()
     began = time.monotonic()
     if cause == "expiry":
-        # Exclude fixture construction and allow all real lock/phase callbacks to
-        # run under xdist load; retain the independent two-second cleanup bound.
+        # Fixture creation completes before this clock starts. The later expiry
+        # still exercises cancellation while the selected hook phase is blocked.
         job = replace(job, deadline=began + 1.2)
     try:
         try:
@@ -500,18 +513,20 @@ def test_full_status_sink_does_not_hold_queue(tmp_path: Path, monkeypatch: pytes
     result = tmp_path / "result"
     status_attempt = tmp_path / "status-attempt"
     relay_pid = tmp_path / "relay-pid"
+    expiry = tmp_path / "expiry"
     library = Path(seat_supervisor.__file__).parent
     runner = (
         "import os,sys,time,signal\n"
         f"sys.path[:0]={[str(library), str(library.parent / 'polkit-dialog')]!r}\n"
         "from pathlib import Path\nimport seat_supervisor,seat_policy,seat_context,procs,waiting\n"
+        f"expiry=Path({str(expiry)!r})\nactual_monotonic=time.monotonic\ndef monotonic():\n return actual_monotonic() + (60 if expiry.exists() else 0)\ntime.monotonic=monotonic\n"
         "original=waiting.DiagnosticRelay\nclass RecordedRelay(original):\n def __init__(self):\n  super().__init__()\n"
         f"  Path({str(relay_pid)!r}).write_text(str(self.process.pid))\n"
         "waiting.DiagnosticRelay=RecordedRelay\nline=waiting.notices.gate_line\ndef status(*args):\n"
         f" Path({str(status_attempt)!r}).touch()\n return line(*args)\nwaiting.notices.gate_line=status\n"
         "cancelled=False\ndef cancel(*args):\n global cancelled\n cancelled=True\n"
         "signal.signal(signal.SIGTERM,cancel)\n"
-        f"job=seat_policy.make_policy(seat_policy.load_roster(Path({str(tmp_path / 'roster.json')!r})),'laptop',['ntw@main'],label='blocked status',ttl={'1s' if cause == 'expiry' else '20s'!r})\n"
+        f"job=seat_policy.make_policy(seat_policy.load_roster(Path({str(tmp_path / 'roster.json')!r})),'laptop',['ntw@main'],label='blocked status',ttl='30s')\n"
         "me=procs.stat(os.getpid());assert me is not None\n"
         + ("owner=seat_supervisor.OuterTurn(job,me.pid,me.start)\nallowed=owner.admit(lambda:cancelled)\nowner.close()\n" if outer else
            "owner=seat_supervisor.SeatHooks();owner.bind(lambda:cancelled)\nctx=seat_context.PromptContext(job.job_id,'b'*32,me.pid,me.start,'Main','Laptop','ntw','Basement','Key','blocked status',job.deadline,1)\nallowed=owner.phase(ctx,'prepare')\nowner.cancel()\n")
@@ -533,6 +548,8 @@ def test_full_status_sink_does_not_hold_queue(tmp_path: Path, monkeypatch: pytes
         assert len(queue.live()) == 2
         if cause == "cancel":
             child.terminate()
+        else:
+            expiry.touch()
         assert child.wait(timeout=2) == 0
         assert result.read_text() == "False"
         assert procs.stat(int(relay_pid.read_text())) is None
@@ -592,6 +609,11 @@ def test_two_live_jobs_keep_context_and_prompt_ownership_during_handoff(tmp_path
     check = subprocess.run([str(shell), "lock", "status"], capture_output=True, text=True, check=False)
     assert check.returncode == 0, check.stderr
     assert seat_supervisor.seat_unlocked()
+    # This test verifies queue handoff and peer-credential ownership. It probes the
+    # fake IPC once above, then keeps scheduler delay from consuming the real 0.2s
+    # IPC deadline between each independent callback.
+    monkeypatch.setattr(seat_supervisor, "seat_unlocked", lambda: True)
+    monkeypatch.setattr(seat_supervisor, "prompt_ui_ready", lambda: True)
 
     def queued_line(label: str, verdict: turns.Verdict) -> str:
         if policy2.job_id in label:
