@@ -302,11 +302,15 @@ def _unverified_binding() -> seat_agent_wire.RequesterBinding:
 
 @final
 class _Target:
-    def __init__(self, path: Path, *, bind_success: bool = True) -> None:
+    def __init__(
+        self, path: Path, *, bind_success: bool = True, oversized_response: bool = False
+    ) -> None:
         self.path = path
         self.bind_success = bind_success
+        self.oversized_response = oversized_response
         self.requests: list[bytes] = []
         self.bindings: list[bytes] = []
+        self.frame_sizes: list[int] = []
         self.listener = socket.socket(socket.AF_UNIX)
         self.listener.bind(str(path))
         self.listener.listen()
@@ -335,8 +339,15 @@ class _Target:
                 if not self.bind_success:
                     return
                 while True:
-                    request = _read_packet(peer)
+                    size = struct.unpack(">I", _read_exact(peer, 4))[0]
+                    self.frame_sizes.append(size)
+                    if size > seat_agent_wire.MAX_FRAME:
+                        return
+                    request = _read_exact(peer, size)
                     self.requests.append(request)
+                    if self.oversized_response:
+                        peer.sendall(struct.pack(">I", seat_agent_wire.MAX_FRAME + 1))
+                        return
                     peer.sendall(_packet(request))
             except EOFError, OSError:
                 return
@@ -405,6 +416,109 @@ def test_relay_replays_before_each_connection_and_preserves_framing(
             time.sleep(0.01)
         assert target.bindings == [binding.packet, binding.packet]
         assert target.requests == [b"first", b"second"]
+    finally:
+        relay.close()
+        target.close()
+
+
+def test_two_relays_keep_targets_and_requests_isolated(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    binding = _verified_binding(monkeypatch, tmp_path)
+    first_target = _Target(tmp_path / "first-target")
+    second_target = _Target(tmp_path / "second-target")
+    first_relay = seat_agent_wire.JobAgentRelay(
+        tmp_path / "first-relay",
+        first_target.path,
+        binding,
+        os.getpid(),
+        _current_start(),
+        time.monotonic() + 2,
+    )
+    second_relay = seat_agent_wire.JobAgentRelay(
+        tmp_path / "second-relay",
+        second_target.path,
+        binding,
+        os.getpid(),
+        _current_start(),
+        time.monotonic() + 2,
+    )
+    try:
+        with _connect(first_relay.path) as client:
+            client.sendall(_packet(b"first"))
+            assert _read_packet(client) == b"first"
+        with _connect(second_relay.path) as client:
+            client.sendall(_packet(b"second"))
+            assert _read_packet(client) == b"second"
+        first_relay.close()
+        with _connect(second_relay.path) as client:
+            client.sendall(_packet(b"second-again"))
+            assert _read_packet(client) == b"second-again"
+        deadline = time.monotonic() + 1
+        while len(second_target.requests) != 2 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert first_target.bindings == [binding.packet]
+        assert first_target.requests == [b"first"]
+        assert second_target.bindings == [binding.packet, binding.packet]
+        assert second_target.requests == [b"second", b"second-again"]
+    finally:
+        first_relay.close()
+        second_relay.close()
+        first_target.close()
+        second_target.close()
+
+
+def test_relay_rejects_oversized_request_after_binding_replay(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    binding = _verified_binding(monkeypatch, tmp_path)
+    target = _Target(tmp_path / "target")
+    relay = seat_agent_wire.JobAgentRelay(
+        tmp_path / "relay",
+        target.path,
+        binding,
+        os.getpid(),
+        _current_start(),
+        time.monotonic() + 1,
+    )
+    try:
+        with _connect(relay.path) as client:
+            client.sendall(struct.pack(">I", seat_agent_wire.MAX_FRAME + 1))
+            with pytest.raises((ConnectionResetError, EOFError)):
+                _read_exact(client, 4)
+        deadline = time.monotonic() + 1
+        while len(target.bindings) != 1 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert target.bindings == [binding.packet]
+        assert target.frame_sizes == []
+        assert target.requests == []
+    finally:
+        relay.close()
+        target.close()
+
+
+def test_relay_rejects_oversized_response_after_binding_replay(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    binding = _verified_binding(monkeypatch, tmp_path)
+    target = _Target(tmp_path / "target", oversized_response=True)
+    relay = seat_agent_wire.JobAgentRelay(
+        tmp_path / "relay",
+        target.path,
+        binding,
+        os.getpid(),
+        _current_start(),
+        time.monotonic() + 1,
+    )
+    try:
+        with _connect(relay.path) as client:
+            client.sendall(_packet(b"request"))
+            with pytest.raises((ConnectionResetError, EOFError)):
+                _read_exact(client, 4)
+        deadline = time.monotonic() + 1
+        while target.requests != [b"request"] and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert target.requests == [b"request"]
     finally:
         relay.close()
         target.close()
@@ -503,18 +617,35 @@ def test_relay_replays_genuine_captured_binding_to_compiled_proof_agent(
         finally:
             capture.close()
 
-        job = lab.job("wire")
-        relay = seat_agent_wire.JobAgentRelay(
-            tmp_path / "relay",
-            job.socket_path,
+        first_job = lab.job("wire-first")
+        second_job = lab.job("wire-second")
+        first_relay = seat_agent_wire.JobAgentRelay(
+            tmp_path / "first-relay",
+            first_job.socket_path,
+            binding,
+            os.getpid(),
+            _current_start(),
+            time.monotonic() + 2,
+        )
+        second_relay = seat_agent_wire.JobAgentRelay(
+            tmp_path / "second-relay",
+            second_job.socket_path,
             binding,
             os.getpid(),
             _current_start(),
             time.monotonic() + 2,
         )
         try:
-            with _connect(relay.path) as client:
+            with _connect(first_relay.path) as client:
+                client.sendall(_packet(b"\x0b"))
+                assert _read_packet(client).startswith(b"\x0c")
+            with _connect(second_relay.path) as client:
+                client.sendall(_packet(b"\x0b"))
+                assert _read_packet(client).startswith(b"\x0c")
+            first_relay.close()
+            with _connect(second_relay.path) as client:
                 client.sendall(_packet(b"\x0b"))
                 assert _read_packet(client).startswith(b"\x0c")
         finally:
-            relay.close()
+            first_relay.close()
+            second_relay.close()

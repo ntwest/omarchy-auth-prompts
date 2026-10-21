@@ -522,14 +522,11 @@ class JobAgentRelay:
             while self._usable():
                 readable, _, _ = select.select((client, target), (), (), 0.02)
                 for source in readable:
-                    try:
-                        data = source.recv(65_536)
-                    except BlockingIOError:
-                        continue
-                    if not data:
-                        return
                     destination = target if source is client else client
-                    _write_all(destination, data, self._deadline, self._stopped.is_set)
+                    message = _read_frame(source, self._deadline, self._stopped.is_set)
+                    _write_frame(
+                        destination, message, self._deadline, self._stopped.is_set
+                    )
         except EOFError, OSError, TimeoutError, ValueError:
             return
         finally:
