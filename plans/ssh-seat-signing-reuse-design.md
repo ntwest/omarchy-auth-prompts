@@ -113,6 +113,8 @@ Build a new release from reviewed, tested source. Retain `33dd196` and rollback 
 
 ## Source references
 
+Build tasks: [reusable-session implementation plan](ssh-seat-signing-reuse-implementation.md).
+
 - Current transport: `lib/seat_remote.py`, `SeatTransport.start` and `_connection`.
 - Lifecycle and admission: `lib/seat_supervisor.py`, `SeatSupervisor`, `SeatHooks` and `OuterTurn`.
 - Prompt ownership and labels: `lib/seat_context.py` and `lib/askpass.py`.
