@@ -30,7 +30,9 @@ Bind the session to the seat, requester, `ntw`, full host pin, key identity, pro
 
 Keep socket paths short and random under private runtime directories. Validate their encoded lengths against Linux's 107-byte pathname limit before starting SSH. Do not derive socket names from worktree paths or display labels.
 
-Startup uses the existing outer authentication gate, direct SK handle and private empty identity agent. Its label describes opening a reusable session and shows the seat, requester, destination, key and expiry. The supervisor controls lifetime; ordinary ControlPersist does not.
+Prepare the capture listener before launching the master. Set the master's `ForwardAgent` to that exact capture socket at startup. Keep its `IdentityAgent` pointed at the separate private empty agent so outer authentication uses the direct SK handle. A later multiplexed command cannot select or change the master's capture socket.
+
+Startup uses the existing outer authentication gate. Assign a session-opening job ID and description before authentication, including when no onward job exists yet. Every opening PIN, touch, retry and queue card shows requester, destination user and host, seat, key, session-opening job ID, expiry and description. The description states that this opens a reusable session. The supervisor controls lifetime; ordinary ControlPersist does not.
 
 After authentication, the supervisor opens a persistent bootstrap command channel over the master. That channel explicitly requests forwarding to the capture endpoint and runs the matching session helper. The helper connects to its forwarded socket to trigger the master's native requester binding. A bare `-N` master is insufficient. Keep the bootstrap channel owned and monitored for the session's lifetime; its exit cancels the session.
 
@@ -78,7 +80,7 @@ Seat lock, unknown lock state, session expiry, master exit or supervisor failure
 
 Cancelling one job preserves other jobs and a valid session. Explicit session closure cancels its active jobs. Full output pipes and diagnostic sinks must not delay cleanup; retain an independent real-time watchdog.
 
-Closing a session stops its owned connection and managed jobs. It does not universally revoke unrelated authenticated SSH sessions.
+Cancellation prevents future signatures and stops the owned connection and managed processes within the supervisor's control. It cannot revoke an already authenticated onward SSH session or guarantee termination of a detached command at the destination. This limit also applies when the onward session originated from a managed job. Test owned-process cleanup separately from signature refusal; do not report one as proof of the other.
 
 ## Prove compatibility before building the session service
 
@@ -91,6 +93,8 @@ Plain shared-agent multiplexing is rejected because it merges job access. Routin
 ## Test prompt counts and deploy a separate release
 
 Count authentications and user submissions directly. Cover concurrent jobs, stale sockets, lost masters, changed capabilities, wrong destinations, budget exhaustion and both lifetimes. Check cleanup during blocked output, PIN handoff and touch. Test old-plugin refusal and handoff timeout without recording secrets.
+
+The PIN-handoff tests must cover stale, expired and cancelled requests, plus two simultaneous jobs. Attempt to consume one job's PIN from another job or provider request. Require that mismatched or inactive readers receive no PIN and consume no other request's handoff. Race cancellation and expiry against claiming, reading and completing a handoff. Neither may return a signature after terminal admission is withdrawn. Reject an already invalid request before its next device operation; cancellation cannot undo a device operation that already began. Use dummy-provider counters and nonsecret markers to prove these results without logging PINs.
 
 Physical acceptance requires every route below. For each seat, record its announced session-opening PIN and touch. Run at least two successive jobs to each destination through that session.
 
