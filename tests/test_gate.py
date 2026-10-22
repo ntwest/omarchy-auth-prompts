@@ -184,6 +184,76 @@ def test_live_control_master_takes_no_turn(fake: FakeSystem, calls: Calls, tmp_p
         server.close()
 
 
+@pytest.mark.parametrize("argv", [
+    ["ssh", "-o", "BatchMode=yes", "old-tower"],
+    ["ssh", "-oBatchMode=YES", "old-tower"],
+])
+def test_explicit_batch_mode_stops_before_turn_key_read_or_watchdog(fake: FakeSystem, calls: Calls,
+                                                                    monkeypatch: pytest.MonkeyPatch,
+                                                                    capsys: pytest.CaptureFixture[str],
+                                                                    argv: list[str]) -> None:
+    chain(fake, argv)
+
+    def key_read_must_not_happen() -> keys.Reading | None:
+        raise AssertionError("BatchMode must stop before inspecting a security key")
+
+    monkeypatch.setattr(keys, "single_device_reading", key_read_must_not_happen)
+    tl = turns.TurnList()
+    assert run_gate(tl) == 1
+    assert calls.stopped == [902]
+    assert calls.log == ["resolve " + " ".join(argv)]
+    assert tl.snapshot() == []
+    assert capsys.readouterr().err == (
+        "auth-turn: refusing a BatchMode ssh to root@office-tower-omarchy: it cannot prompt, "
+        "open the connection with plain ssh first\n"
+    )
+
+
+def test_explicit_batch_mode_with_existing_turn_stops_nested_login(fake: FakeSystem, calls: Calls,
+                                                                   capsys: pytest.CaptureFixture[str]) -> None:
+    fake.process(1, "systemd", ppid=0)
+    fake.process(902, "ssh", ppid=1, argv=["ssh", "old-tower"], start_ticks=777)
+    fake.process(950, "ssh", ppid=902, argv=["ssh", "-oBatchMode=yes", "old-tower"], start_ticks=777)
+    fake.process(951, "sh", ppid=950)
+    fake.process(os.getpid(), "auth-turn", ppid=951)
+    tl = turns.TurnList()
+    tl.register("ssh", 902, "root@office-tower-omarchy", "kitty (pid 900)", expected_start=777)
+    assert run_gate(tl) == 1
+    assert calls.stopped == [950]
+    assert len(tl.snapshot()) == 1
+    assert "refusing a BatchMode ssh" in capsys.readouterr().err
+
+
+def test_explicit_batch_mode_with_live_control_master_is_untouched(fake: FakeSystem, calls: Calls,
+                                                                    tmp_path: Path) -> None:
+    chain(fake, ["ssh", "-oBatchMode=yes", "old-tower"])
+    sock_path = tmp_path / "cm"
+    server = socket.socket(socket.AF_UNIX)
+    server.bind(str(sock_path))
+    server.listen(1)
+    calls.resolved = {**RESOLVED, "controlpath": str(sock_path), "controlmaster": "auto"}
+    try:
+        tl = turns.TurnList()
+        assert run_gate(tl) == 1
+    finally:
+        server.close()
+    assert calls.stopped == []
+    assert tl.snapshot() == []
+    assert not any(line.startswith("watchdog") for line in calls.log)
+
+
+def test_batch_mode_from_resolved_config_stops_with_fallback_label(fake: FakeSystem, calls: Calls,
+                                                                    capsys: pytest.CaptureFixture[str]) -> None:
+    chain(fake, ["ssh", "old-tower"])
+    calls.resolved = {"batchmode": "yes"}
+    assert run_gate(turns.TurnList()) == 1
+    assert calls.stopped == [902]
+    assert capsys.readouterr().err == (
+        "auth-turn: refusing a BatchMode ssh to ntw@old-tower: it cannot prompt, "
+        "open the connection with plain ssh first\n"
+    )
+
+
 def test_stale_control_socket_takes_a_turn(fake: FakeSystem, calls: Calls, tmp_path: Path) -> None:
     chain(fake, ["ssh", "old-tower"])
     calls.resolved = {**RESOLVED, "controlpath": str(tmp_path / "gone"), "controlmaster": "auto"}
