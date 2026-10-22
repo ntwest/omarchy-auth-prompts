@@ -14,13 +14,14 @@ if TYPE_CHECKING:
     from test_seat_session import Lab
 
 import pytest
+import test_seat_session as session_fixtures
 from seat_policy import make_policy
 from seat_profiles import RemoteProfile
 from seat_remote import bootstrap_request
 from test_seat_policy import roster
-from test_seat_session import lab as lab
 
 REPO = Path(__file__).resolve().parent.parent
+lab = session_fixtures.lab
 
 
 def test_job_helper_acknowledges_exact_private_socket_before_command(tmp_path: Path) -> None:
