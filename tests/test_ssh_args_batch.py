@@ -2,8 +2,13 @@
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 import pytest
 import ssh_args
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
 
 
 @pytest.mark.parametrize(
@@ -16,7 +21,7 @@ import ssh_args
     ],
 )
 def test_explicit_batch_mode_yes_recognizes_ssh_options_before_and_after_destination(
-    argv: list[str],
+    argv: Sequence[str],
 ) -> None:
     assert ssh_args.explicit_batch_mode_yes(argv)
 
@@ -31,6 +36,6 @@ def test_explicit_batch_mode_yes_recognizes_ssh_options_before_and_after_destina
     ],
 )
 def test_explicit_batch_mode_yes_ignores_no_first_remote_command_and_short_circuit(
-    argv: list[str],
+    argv: Sequence[str],
 ) -> None:
     assert not ssh_args.explicit_batch_mode_yes(argv)

@@ -21,6 +21,7 @@ import socket
 import subprocess
 import sys
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import events
 import keys
@@ -31,6 +32,9 @@ import ssh_args
 import waiting
 from requester import describe
 from turns import TurnList, Verdict, ready, wait_turn
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping
 
 SSH = "/usr/bin/ssh"
 PYTHON = "/usr/bin/python3"
@@ -70,12 +74,12 @@ def resolve(argv: list[str]) -> dict[str, str]:
     return resolved
 
 
-def label_for(resolved: dict[str, str], fallback: str) -> str:
+def label_for(resolved: Mapping[str, str], fallback: str) -> str:
     user, host = resolved.get("user"), resolved.get("hostname")
     return f"{user}@{host}" if user and host else fallback
 
 
-def control_master_alive(resolved: dict[str, str]) -> bool:
+def control_master_alive(resolved: Mapping[str, str]) -> bool:
     """True when this ssh will be a mux client of a live master: it never authenticates."""
     path = resolved.get("controlpath", "none")
     if path in ("", "none") or resolved.get("controlmaster", "false") in ("true", "ask"):
@@ -123,7 +127,7 @@ def _wait(tl: TurnList, seq: int, ssh: procs.Proc, label: str, token: str,
                                  line=lambda v: notices.gate_line(label, v), ready=ready, wait_turn=wait_turn)
 
 
-def _refuse_batch_mode(ssh: procs.Proc, resolved: dict[str, str], fallback_label: str) -> None:
+def _refuse_batch_mode(ssh: procs.Proc, resolved: Mapping[str, str], fallback_label: str) -> None:
     """Stop an SSH that cannot present its security-key prompt."""
     label = label_for(resolved, fallback_label)
     print(f"auth-turn: refusing a BatchMode ssh to {label}: it cannot prompt, "

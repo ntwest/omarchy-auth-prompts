@@ -191,8 +191,8 @@ def test_live_control_master_takes_no_turn(fake: FakeSystem, calls: Calls, tmp_p
 def test_explicit_batch_mode_stops_before_turn_key_read_or_watchdog(fake: FakeSystem, calls: Calls,
                                                                     monkeypatch: pytest.MonkeyPatch,
                                                                     capsys: pytest.CaptureFixture[str],
-                                                                    argv: list[str]) -> None:
-    chain(fake, argv)
+                                                                    argv: Sequence[str]) -> None:
+    chain(fake, list(argv))
 
     def key_read_must_not_happen() -> keys.Reading | None:
         raise AssertionError("BatchMode must stop before inspecting a security key")

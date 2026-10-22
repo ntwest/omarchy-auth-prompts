@@ -6,12 +6,17 @@ config); the first word after that is the remote command, whose own options are 
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
+
 # Options that take a value: the rest of the word (or the next word) is that value.
 VALUE_OPTS = frozenset("BbcDEeFIiJLlmOoPpQRSWw")
 STOP = frozenset("GOVQ")
 
 
-def short_circuit(argv: list[str]) -> bool:
+def short_circuit(argv: Sequence[str]) -> bool:
     args = argv[1:]
     i = 0
     destination_seen = False
@@ -37,7 +42,7 @@ def short_circuit(argv: list[str]) -> bool:
     return False
 
 
-def explicit_batch_mode_yes(argv: list[str]) -> bool:
+def explicit_batch_mode_yes(argv: Sequence[str]) -> bool:
     """Whether the first command-line BatchMode setting explicitly enables BatchMode.
 
     SSH accepts options before and after the destination, until the first remote-command word.
