@@ -46,6 +46,7 @@ if TYPE_CHECKING:
 
 
 MAX_SOCKET_PATH_BYTES = 107
+_SESSION_DIRECTORY = "seats"
 _RECORD_FIELDS = frozenset(
     (
         "v",
@@ -103,7 +104,7 @@ class SessionManager:
     """
 
     def __init__(self, root: Path | None = None) -> None:
-        self.root: Path = root if root is not None else settings.runtime_dir() / "seat-sessions"
+        self.root: Path = root if root is not None else settings.runtime_dir() / _SESSION_DIRECTORY
 
     def identity_digest(self, roster: SeatRoster, on: str) -> str:
         requester = roster.resolve(on)
@@ -121,6 +122,7 @@ class SessionManager:
         ttl: str,
         cancelled: Callable[[], bool],
     ) -> SessionLease:
+        self._validate_socket_paths()
         lifetime = duration(ttl)
         identity = self.identity_digest(roster, on)
         self._ensure_root()
@@ -302,6 +304,7 @@ class SessionManager:
         cancelled: Callable[[], bool],
     ) -> OwnedSession:
         """Daemon-only ownership; the verified binding never crosses client JSON."""
+        self._validate_socket_paths()
         requester = roster.resolve(on)
         identity = self.identity_digest(roster, on)
         session_id = secrets.token_hex(16)
@@ -503,7 +506,7 @@ class SessionManager:
             return False
 
     def _ensure_root(self) -> None:
-        if self.root == settings.runtime_dir() / "seat-sessions":
+        if self.root == settings.runtime_dir() / _SESSION_DIRECTORY:
             self._private_directory(settings.runtime_dir())
         self._private_directory(self.root)
 
@@ -580,6 +583,15 @@ class SessionManager:
             else:
                 raise PermissionError("refusing to remove unowned session entry")
         path.rmdir()
+
+    def _validate_socket_paths(self) -> None:
+        # Reserve every socket before authentication, including OpenSSH's
+        # temporary mux name (16 random characters) and the keyless validator.
+        runtime = self.root / ("0" * 32)
+        for name in ("control", "mux", "empty-agent", "capture-agent",
+                     "control." + "0" * 16, "v-" + "0" * 8 + "/agent"):
+            self._socket_path(runtime / name)
+        self._socket_path(_job_socket_path(runtime, "0" * 32))
 
     def _socket_path(self, path: Path) -> None:
         if not path.is_absolute() or len(os.fsencode(path)) > MAX_SOCKET_PATH_BYTES:
@@ -823,6 +835,12 @@ def _forward(lease: SessionLease, requester: str, remote: Path, local: Path, *, 
         raise RuntimeError("remote Unix forward failed: " + result.stderr.decode(errors="replace"))
 
 
+def _job_socket_path(runtime: Path, token: str) -> Path:
+    # Preserve all 128 bits; only the filesystem spelling differs from the RPC ID.
+    compact = base64.urlsafe_b64encode(bytes.fromhex(token)).decode("ascii").rstrip("=")
+    return runtime / ("j-" + compact)
+
+
 def _register_job(owned: OwnedSession, roster: SeatRoster, on: str,
                   data: dict[str, Json], peer_pid: int, token: str) -> OwnedJob:
     expected = {"operation", "job", "lease", "policy_id", "owner_pid", "owner_start",
@@ -848,7 +866,7 @@ def _register_job(owned: OwnedSession, roster: SeatRoster, on: str,
     if target.parent.is_symlink() or not stat.S_ISDIR(parent.st_mode) or parent.st_uid != os.getuid() or parent.st_mode & 0o077:
         raise ValueError("job agent directory must be private and owned")
     require_socket(agent)
-    path = owned.lease.control_path.parent / ("j-" + token)
+    path = _job_socket_path(owned.lease.control_path.parent, token)
     relay = JobAgentRelay(path, target, owned.lease.binding, owned.lease.master_pid,
                           owned.lease.master_start, deadline)
     return OwnedJob(token, pid, start, deadline, relay)

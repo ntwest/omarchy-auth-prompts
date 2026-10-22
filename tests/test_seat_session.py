@@ -58,7 +58,7 @@ class Lab:
         return found
 
     def manager(self) -> seat_session.SessionManager:
-        return seat_session.SessionManager(self.path / 'rt/seat-sessions')
+        return seat_session.SessionManager(Path(self.env['OMARCHY_AUTH_PROMPTS_RUNTIME']) / 'seats')
 
     def count(self, word: str) -> int:
         return (self.path / 'ssh.log').read_text().count(word)
@@ -70,6 +70,17 @@ class Lab:
         return (not procs.alive(lease.master_pid, lease.master_start)
                 and not lease.control_path.parent.exists()
                 and not self.manager().record_path(lease.identity_digest).exists())
+
+
+def runtime_length(lab: Lab, monkeypatch: pytest.MonkeyPatch, size: int) -> Path:
+    """Match production path bytes inside an owned disposable localhost fixture."""
+    runtime = lab.path / ("r" * (size - len(os.fsencode(lab.path)) - 1))
+    assert len(os.fsencode(runtime)) == size
+    runtime.mkdir(mode=0o700)
+    (runtime / ".nobackup").touch()
+    lab.env["OMARCHY_AUTH_PROMPTS_RUNTIME"] = str(runtime)
+    monkeypatch.setenv("OMARCHY_AUTH_PROMPTS_RUNTIME", str(runtime))
+    return runtime
 
 
 @pytest.fixture
@@ -159,7 +170,7 @@ sys.exit(main(sys.argv[1:]))
 root = pathlib.Path({str(path)!r})
 args = sys.argv[1:]
 if '-M' in args:
-    entries = [json.loads(p.read_text()) for p in (root / 'rt/turns').glob('*.json')]
+    entries = [json.loads(p.read_text()) for p in (pathlib.Path(os.environ['OMARCHY_AUTH_PROMPTS_RUNTIME']) / 'turns').glob('*.json')]
     assert len(entries) == 1, entries
     entry = entries[0]
     assert all(k in entry['outer_context'] for k in ('job_id','description','deadline','key','seat','requester','destination','user'))
@@ -298,7 +309,7 @@ def test_controller_death_during_opening(lab: Lab) -> None:
     opening.communicate(timeout=5)
     assert opening.returncode != 0
     assert wait_for(lambda: not procs.alive(master.pid, master.start), 3)
-    assert wait_for(lambda: not list((lab.path / 'rt/seat-sessions').glob('*/key-handle')), 3)
+    assert wait_for(lambda: not list(lab.manager().root.glob('*/key-handle')), 3)
     assert not list((lab.path / 'rt/turns').glob('*.json'))
 
 
@@ -329,17 +340,26 @@ def test_identity_covers_full_pins_and_capability(tmp_path: Path, monkeypatch: p
 
 def test_lock_wait_is_cancellable(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     config = roster(tmp_path)
-    root = tmp_path / 'sessions'
-    root.mkdir(mode=0o700)
-    lock = root / '.opening.lock'
-    with lock.open('wb') as stream:
-        lock.chmod(0o600)
-        fcntl.flock(stream, fcntl.LOCK_EX)
-        monkeypatch.setattr(seat_session, 'seat_unlocked', lambda: True)
-        started = time.monotonic()
-        with pytest.raises(InterruptedError):
-            seat_session.SessionManager(root).open(config, 'laptop', '600s', lambda: time.monotonic() - started > .1)
-    assert time.monotonic() - started < .5
+    tool_requests: list[str] = []
+
+    def unexpected_tool(name: str) -> str | None:
+        tool_requests.append(name)
+        raise AssertionError("cancelled lock wait must not reach authentication tools")
+
+    monkeypatch.setattr(seat_session.settings, "tool", unexpected_tool)
+    with tempfile.TemporaryDirectory(prefix="session-lock-") as directory:
+        root = Path(directory)
+        (root / ".nobackup").touch()
+        lock = root / '.opening.lock'
+        with lock.open('wb') as stream:
+            lock.chmod(0o600)
+            fcntl.flock(stream, fcntl.LOCK_EX)
+            monkeypatch.setattr(seat_session, 'seat_unlocked', lambda: True)
+            started = time.monotonic()
+            with pytest.raises(InterruptedError):
+                seat_session.SessionManager(root).open(config, 'laptop', '600s', lambda: time.monotonic() - started > .1)
+        assert time.monotonic() - started < .5
+        assert not tool_requests
 
 
 def test_unsafe_record_and_stale_pid(lab: Lab) -> None:
@@ -365,7 +385,7 @@ def test_record_requires_binding_and_mutual_readiness(lab: Lab) -> None:
     before_ready.touch()
     opening = lab.start('open', '--on', 'requester')
     assert wait_for(lambda: (lab.path / 'bootstrap').exists(), 4)
-    root = lab.path / 'rt/seat-sessions'
+    root = lab.manager().root
     assert not [p for p in root.glob('*.json') if not p.name.startswith('.')]
     before_binding.unlink()
     assert wait_for(lambda: (lab.path / 'accepted').exists(), 4)
@@ -403,7 +423,7 @@ def test_full_diagnostics_and_blocked_output_expiry(lab: Lab) -> None:
     (lab.path / 'blocked-output').touch()
     result = lab.cli('open', '--on', 'requester', '--ttl', '2s')
     assert result.returncode != 0
-    assert wait_for(lambda: not list((lab.path / 'rt/seat-sessions').glob('*/key-handle')), 4)
+    assert wait_for(lambda: not list(lab.manager().root.glob('*/key-handle')), 4)
 
 
 def test_cancelled_open_cleans_watchdog_owned_children(lab: Lab) -> None:
@@ -414,7 +434,7 @@ def test_cancelled_open_cleans_watchdog_owned_children(lab: Lab) -> None:
                            lambda: time.monotonic() - started > 1)
     master = lab.pid('master')
     assert wait_for(lambda: procs.stat(master) is None, 3)
-    assert wait_for(lambda: not list((lab.path / 'rt/seat-sessions').glob('*/key-handle')), 4)
+    assert wait_for(lambda: not list(lab.manager().root.glob('*/key-handle')), 4)
 
 
 @pytest.mark.parametrize('damage', ['record-symlink', 'socket-mode', 'identity', 'binding', 'path', 'nan'])
@@ -458,7 +478,7 @@ def test_failed_bootstrap_preserves_complete_diagnostics(lab: Lab) -> None:
     result = lab.cli('open', '--on', 'requester')
     assert result.returncode != 0
     assert 'failure-detail:' + 'x' * 16000 in result.stderr
-    assert wait_for(lambda: not list((lab.path / 'rt/seat-sessions').glob('*/key-handle')), 3)
+    assert wait_for(lambda: not list(lab.manager().root.glob('*/key-handle')), 3)
 
 
 def test_watchdog_exists_before_authentication_exec_barrier(lab: Lab) -> None:
@@ -472,7 +492,7 @@ def test_watchdog_exists_before_authentication_exec_barrier(lab: Lab) -> None:
     os.kill(daemon, signal.SIGKILL)
     opening.communicate(timeout=4)
     assert opening.returncode != 0
-    assert wait_for(lambda: not list((lab.path / 'rt/seat-sessions').glob('*/key-handle')), 3)
+    assert wait_for(lambda: not list(lab.manager().root.glob('*/key-handle')), 3)
     assert not (lab.path / 'master').exists()
     assert 'Accepted publickey' not in (lab.path / 'sshd.log').read_text()
 
@@ -497,13 +517,13 @@ def test_daemon_death_during_binding_validation_cleans_keyless_child(lab: Lab) -
     assert wait_for(lambda: (lab.path / 'validator').exists(), 4)
     validator = procs.stat(lab.pid('validator'))
     assert validator is not None
-    assert list((lab.path / 'rt/seat-sessions').glob('*/v-*/agent'))
+    assert list(lab.manager().root.glob('*/v-*/agent'))
     os.kill(lab.pid('daemon'), signal.SIGKILL)
     opening.communicate(timeout=4)
     assert opening.returncode != 0
     assert wait_for(lambda: not procs.alive(validator.pid, validator.start), 3)
-    assert wait_for(lambda: not list((lab.path / 'rt/seat-sessions').glob('*/key-handle')), 3)
-    assert not list((lab.path / 'rt/seat-sessions').glob('*/v-*/agent'))
+    assert wait_for(lambda: not list(lab.manager().root.glob('*/key-handle')), 3)
+    assert not list(lab.manager().root.glob('*/v-*/agent'))
 
 
 def test_past_deadline_record_cannot_replace_live_session(lab: Lab) -> None:
@@ -608,7 +628,44 @@ def test_record_publication_acknowledgement_failure_cleans_owned_state(lab: Lab)
     result = lab.cli('open', '--on', 'requester')
     assert result.returncode != 0
     assert 'publication acknowledgement failure' in result.stderr
-    assert wait_for(lambda: not list((lab.path / 'rt/seat-sessions').glob('*/key-handle')), 3)
-    assert not list((lab.path / 'rt/seat-sessions').glob('*.json'))
+    assert wait_for(lambda: not list(lab.manager().root.glob('*/key-handle')), 3)
+    assert not list(lab.manager().root.glob('*.json'))
     master = lab.pid('master')
     assert wait_for(lambda: procs.stat(master) is None, 3)
+
+
+@pytest.mark.parametrize("multibyte", [False, True])
+def test_overlong_runtime_refuses_before_daemon_or_authentication(lab: Lab, monkeypatch: pytest.MonkeyPatch, multibyte: bool) -> None:
+    if multibyte:
+        runtime = lab.path / ("é" * 12)
+        assert len(str(runtime)) < 44 < len(os.fsencode(runtime))
+        runtime.mkdir(mode=0o700)
+        (runtime / ".nobackup").touch()
+        lab.env["OMARCHY_AUTH_PROMPTS_RUNTIME"] = str(runtime)
+        monkeypatch.setenv("OMARCHY_AUTH_PROMPTS_RUNTIME", str(runtime))
+    else:
+        runtime = runtime_length(lab, monkeypatch, 44)
+    result = lab.cli("open", "--on", "requester")
+    assert result.returncode != 0
+    assert "session socket path is invalid" in result.stderr
+    assert not (lab.path / "daemon").exists()
+    assert not (lab.path / "ssh.log").exists()
+    assert not list(runtime.glob("*/*/key-handle"))
+    assert "Accepted publickey" not in (lab.path / "sshd.log").read_text()
+
+
+def test_daemon_rechecks_socket_budget_before_key_snapshot(lab: Lab, monkeypatch: pytest.MonkeyPatch) -> None:
+    from seat_policy import KeyPin
+
+    runtime_length(lab, monkeypatch, 44)
+    snapshots: list[Path] = []
+
+    def snapshot(key: KeyPin) -> bytes:
+        snapshots.append(key.handle)
+        raise AssertionError("key must not be read for an unsupported socket layout")
+
+    monkeypatch.setattr(KeyPin, "validate_handle", snapshot)
+    with pytest.raises(ValueError, match="session socket path is invalid"):
+        lab.manager().start_owner(load_roster(lab.path / "roster"), "requester", time.monotonic() + 10, lambda: False)
+    assert not snapshots
+    assert not lab.manager().root.exists()

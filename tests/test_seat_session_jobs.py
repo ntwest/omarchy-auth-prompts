@@ -1,6 +1,7 @@
 """Real local mux job ownership and remote command barriers."""
 from __future__ import annotations
 
+import base64
 import os
 import struct
 import subprocess
@@ -78,10 +79,16 @@ def test_real_session_helper_requires_empty_identity_trigger(tmp_path: Path) -> 
             child.wait()
 
 
-def test_warm_transport_runs_two_jobs_over_one_authentication(lab: Lab, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("runtime_bytes", [
+    pytest.param(len("/run/user/1000/omarchy-auth-prompts"), id="uid1000"),
+    pytest.param(len("/run/user/4294967294/omarchy-auth-prompts"), id="uid32max"),
+    pytest.param(43, id="107-byte-limit"),
+])
+def test_warm_transport_runs_two_jobs_over_one_authentication(lab: Lab, monkeypatch: pytest.MonkeyPatch, runtime_bytes: int) -> None:
     from seat_agent_wire import EmptyAgent
     from seat_policy import load_roster
     from seat_remote import SeatTransport
+    session_fixtures.runtime_length(lab, monkeypatch, runtime_bytes)
     helper = str(REPO / "bin/ssh-seat-remote")
     lab.env["OMARCHY_AUTH_PROMPTS_SEAT_REMOTE"] = helper
     monkeypatch.setenv("OMARCHY_AUTH_PROMPTS_SEAT_REMOTE", helper)
@@ -99,6 +106,13 @@ def test_warm_transport_runs_two_jobs_over_one_authentication(lab: Lab, monkeypa
         process: subprocess.Popen[bytes] | None = None
         try:
             process = transport.start(policy, ["/usr/bin/printenv", "SSH_AUTH_SOCK"], empty.path, runtime, lab.env, lambda: False)
+            relay, = lease.control_path.parent.glob("j-*")
+            assert len(os.fsencode(relay)) == runtime_bytes + 64 <= 107
+            assert relay.is_socket()
+            assert relay.stat().st_mode & 0o777 == 0o600
+            assert transport.job_id is not None
+            assert base64.urlsafe_b64decode(relay.name[2:] + "==").hex() == transport.job_id
+            assert len(transport.job_id) == len(lease.session_id) == 32
             assert process.stdout is not None
             output = process.stdout.read().decode().strip()
             assert process.wait(timeout=3) == 0
@@ -250,9 +264,11 @@ def job_cli(lab: Lab, label: str, *, command: list[str] | None = None, ttl: str 
         env=lab.env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
 
 
-def test_warm_jobs_authenticate_onward_only(signing_lab: Lab) -> None:
+@pytest.mark.parametrize("runtime_bytes", [35, 41, 43])
+def test_warm_jobs_authenticate_onward_only(signing_lab: Lab, monkeypatch: pytest.MonkeyPatch, runtime_bytes: int) -> None:
     import json
     lab = signing_lab
+    session_fixtures.runtime_length(lab, monkeypatch, runtime_bytes)
     for label in ("first", "second"):
         child = job_cli(lab, label)
         output, error = child.communicate(timeout=15)
