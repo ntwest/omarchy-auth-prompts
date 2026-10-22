@@ -48,6 +48,52 @@ tower's installed copy keeps working), `fido-contention-watch.py` (root service,
 `research/` and `live-test/` (one-off tools). The pytest suite runs the helpers against a fake
 `/sys`, `/dev` and `/proc` tree (`tests/conftest.py`); nothing opens a security key.
 
+## Optional reusable seat-signing sessions
+
+The optional seat-signing feature reuses a private SSH connection to the requesting machine.
+After its initial authentication, each onward authentication needs one labelled PIN-and-approval
+card and one touch. Every job has a separate constrained signer and forwarded socket. Only `ntw`
+is supported; basement root keeps its existing source restriction and forwarding prohibitions.
+
+Feature releases add `ssh-seat-session`, `ssh-seat-job` and `ssh-seat-remote`. Ordinary releases
+install none of these launchers. Build a feature release with `install.py build --seat-agent-bundle`
+and the exact pinned production bundle. The installer verifies all release files, including Python
+caches, and validates the bundle without starting the production signer. Local bundle and UI
+checks precede opening authentication. A remote helper mismatch can be discovered only after
+that authentication; it refuses before any onward signing.
+
+Session lifetime defaults to 600 seconds and must remain finite. Reuse never renews it. A job
+expires at the earlier of its requested deadline and the session deadline. Its default budget is
+one issued signature; even a failed login can consume that signature. Each submitted PIN belongs
+to one request, can be consumed once, and expires within five seconds if unconsumed.
+
+```text
+ssh-seat-session open --on laptop --ttl 600s
+ssh-seat-session list
+ssh-seat-job --on laptop --to ntw@basement --label "Laptop to basement" --ttl 600s -- ssh-seat-remote basement hostname
+ssh-seat-session close --on laptop
+```
+
+A job announces an additional opening authentication when no compatible session exists. A lost
+master fails without silently authenticating again. These sessions never reuse or manage ordinary
+SSH or herdr ControlMasters. Lock, unknown lock state, session expiry or master loss cancels the
+affected jobs. Cancellation prevents future signatures and stops owned processes; it cannot
+revoke an already authenticated onward connection or guarantee that a detached destination
+command stops.
+
+Release `33dd196` and its rollback data remain installed. This source build does not authorize
+installation, plugin restart or physical tests. The running prompt plugin must report exact version
+3 with `completeContext`, `requestCleanup` and `combinedApproval` true after a future approved
+rollout. Follow the [live validation runbook](plans/ssh-seat-signing-live-validation.md) for the
+four routes, two successive jobs per destination, direct laptop baselines and transfer checks.
+Physical acceptance remains pending. The [reuse design](plans/ssh-seat-signing-reuse-design.md)
+describes the connection and PIN handoff boundaries.
+
+The source also refuses ordinary `BatchMode=yes` SSH when no live ControlMaster exists, before
+queuing or prompting. Open the ordinary connection with plain SSH first; a BatchMode client can
+then use that live master. This behavior awaits rollout too. Enabling herdr integration or adding
+its requested connection-opening hotkey remains separate work.
+
 ## One turn for every prompt
 
 Two prompts must never be live at once: a PIN typed into the wrong one costs a YubiKey PIN retry

@@ -131,7 +131,7 @@ def lab(tmp_path: Path) -> Iterator[Lab]:
         f"Include {tmp_path / 'gate.conf'}\n"
         f"Host lab jump\n  HostName 127.0.0.1\n  Port {port}\n  User {getpass.getuser()}\n"
         f"  IdentityFile {tmp_path / 'user'}\n  IdentitiesOnly yes\n  StrictHostKeyChecking no\n"
-        f"  UserKnownHostsFile {tmp_path / 'known_hosts'}\n  BatchMode yes\n")
+        f"  UserKnownHostsFile {tmp_path / 'known_hosts'}\n  BatchMode no\n")
     env = {**os.environ,
            "OMARCHY_AUTH_TURN_LOG": str(tmp_path / "gate.log"), "OMARCHY_AUTH_TURN_GRACE": "3",
            "OMARCHY_AUTH_PROMPTS_FIDO2_TOKEN": stub(tmp_path / "fido2-token", "#!/bin/sh\necho 'pin retries: 8'\n"),
@@ -148,6 +148,14 @@ def test_one_turn_per_connection_released_when_ssh_exits(lab: Lab) -> None:
     assert done.returncode == 0, done.stderr
     assert len(lab.registrations()) == 1
     assert wait_for(lambda: lab.entries() == [], 3)          # ssh exited: no grace needed
+
+
+def test_batch_mode_cold_connection_refuses_without_turn(lab: Lab) -> None:
+    done = lab.ssh("-o", "BatchMode=yes", "lab", "true")
+    assert done.returncode != 0
+    assert "open the connection with plain ssh first" in done.stderr
+    assert lab.registrations() == []
+    assert lab.entries() == []
     assert not (lab.dir / "notified").exists()
 
 
@@ -169,7 +177,7 @@ def test_control_master_client_takes_no_turn(lab: Lab) -> None:
     try:
         cm = ["-o", "ControlMaster=auto", "-o", f"ControlPath={short}/%C", "-o", "ControlPersist=30"]
         assert lab.ssh(*cm, "-fN", "lab").returncode == 0
-        assert lab.ssh(*cm, "lab", "true").returncode == 0
+        assert lab.ssh(*cm, "-o", "BatchMode=yes", "lab", "true").returncode == 0
         lab.ssh(*cm, "-O", "exit", "lab")
         assert len(lab.registrations()) == 1
     finally:

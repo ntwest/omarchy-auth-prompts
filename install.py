@@ -26,7 +26,7 @@ The shell is restarted only when no authentication prompt is live.
 
 `build` stages a release without activation, installed launchers, config changes or restart.
 Both `build` and `install` accept an optional --seat-agent-bundle PATH to package the exact
-reviewed production signer and the ssh-seat-job/ssh-seat-remote launchers. Ordinary releases
+reviewed production signer and the ssh-seat-job/ssh-seat-remote/ssh-seat-session launchers. Ordinary releases
 need no agent bundle. No roster or default agent forwarding configuration is generated.
 
 The release holds a copy of this file and ~/.local/bin/omarchy-auth-prompts runs it, so status,
@@ -114,9 +114,13 @@ LAUNCHERS: dict[str, str] = {
     "yk-ssh": "ssh-askpass/yk-ssh",
     "omarchy-auth-prompts": "install.py",
 }
-SEAT_LAUNCHERS: dict[str, str] = {"ssh-seat-job": "bin/ssh-seat-job", "ssh-seat-remote": "bin/ssh-seat-remote"}
+SEAT_LAUNCHERS: dict[str, str] = {"ssh-seat-job": "bin/ssh-seat-job", "ssh-seat-remote": "bin/ssh-seat-remote",
+                                  "ssh-seat-session": "bin/ssh-seat-session"}
 SEAT_MODULES = ("lib/diagnostics.py", "lib/seat_cli.py", "lib/seat_policy.py", "lib/seat_context.py",
-                "lib/seat_supervisor.py", "lib/seat_profiles.py", "lib/seat_remote.py")
+                "lib/seat_supervisor.py", "lib/seat_profiles.py", "lib/seat_remote.py",
+                "lib/seat_agent_wire.py", "lib/seat_job_runtime.py", "lib/seat_session.py",
+                "lib/seat_session_cli.py", "lib/seat_session_protocol.py", "lib/seat_session_runtime.py",
+                "lib/seat_pin.py")
 SEAT_INPUTS = ("build.sh", "upstream.lock", "start.py", "context.patch")
 SEAT_ARTIFACTS = ("omarchy-seat-agent", "ssh-sk-helper", "run-seat-agent", "manifest.json")
 # ~/.config/omarchy/plugins/<id> -> (release directory, files copied from it).

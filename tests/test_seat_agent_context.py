@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import subprocess
+import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
 from typing import TYPE_CHECKING
@@ -238,7 +239,11 @@ def test_reply_nul_suffix_is_rejected(tmp_path: Path) -> None:
 def test_production_artifact_excludes_dummy_provider() -> None:
     if os.environ.get("OMARCHY_SEAT_AGENT_LAB") != "1":
         pytest.skip("private production compile runs with make test-seat-agent")
-    output = REPO / ".seat-agent-build/production-task1"
+    from pathlib import Path
+
+    scratch = Path(tempfile.mkdtemp(prefix="production-test-", dir=REPO / ".seat-agent-build"))
+    (scratch / ".nobackup").touch()
+    output = scratch / "production"
     result = subprocess.run(
         [
             "/bin/bash",

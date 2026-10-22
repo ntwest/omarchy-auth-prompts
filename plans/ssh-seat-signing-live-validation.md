@@ -5,7 +5,7 @@ status: draft
 
 # Validate seat signing before using it on real machines
 
-Seat signing has simulated test evidence, but physical-key and desktop acceptance remain pending. This runbook requires separate owner approval before installation, shell restart, live SSH changes or physical tests. The [approved design](ssh-seat-signing-design.md) and [production plan](ssh-seat-signing-production-implementation.md) define the requirements.
+Reusable seat signing has simulated test evidence; physical-key and desktop acceptance remain pending. Release `33dd196` and its rollback data stay installed during preparation. This runbook requires separate owner approval before installation, shell restart, live SSH changes or physical tests. The [approved design](ssh-seat-signing-design.md), [reuse design](ssh-seat-signing-reuse-design.md) and [reuse implementation plan](ssh-seat-signing-reuse-implementation.md) define the requirements.
 
 The roles are S, the owner's seat; R, the machine running the submitted command; and D, the onward destination. Only user `ntw` is supported. Do not change basement root's existing `from="100.64.0.10"` restriction or its forwarding prohibitions. Keep existing connections and the recovery path open.
 
@@ -13,19 +13,29 @@ The roles are S, the owner's seat; R, the machine running the submitted command;
 
 Ordinary releases need no seat bundle. A feature release requires the exact production bundle from the pinned builder. The installer checks source, archive, recipe, patch, wrapper and artifact hashes. Recipe identity uses relative source filenames, so matching source bytes work at different checkout paths. The installer rejects proof builds and incompatible installed OpenSSH. These are local metadata checks; they do not start an agent or touch a key.
 
-Run release preparation from a clean committed checkout. For a review candidate, set HOME to a new private directory under the ignored worktree build directory. Create its `.nobackup` marker. Never use the real HOME for the candidate.
+Run release preparation from a clean, reviewed and tested commit. Build into a new output directory; use a unique suffix if the example path already exists. This compiles the production signer without executing it. Use the already authenticated pinned source.
 
 ```bash
-candidate_home="$PWD/.seat-agent-build/owner-review-home"
+ssh/seat-agent/build.sh --mode production \
+  --source "$PWD/.seat-agent-build/upstream/openssh-10.6p1" \
+  --output "$PWD/.seat-agent-build/reuse-production"
+```
+
+For the inactive release, give only the installer child a new private HOME under the ignored build directory. Create its `.nobackup` marker. Preserve the real installed state and compare it afterward.
+
+```bash
+candidate_home="$PWD/.seat-agent-build/reuse-review-home"
 mkdir -m 700 "$candidate_home"
 touch "$candidate_home/.nobackup"
 HOME="$candidate_home" /usr/bin/python3 -I install.py build \
-  --seat-agent-bundle "$PWD/.seat-agent-build/production-task1"
+  --seat-agent-bundle "$PWD/.seat-agent-build/reuse-production"
 ```
 
 `build` writes a versioned inactive release. It does not create `current`, install launchers, change SSH configuration or restart the shell. `INSTALL.json` lists feature launchers. `RELEASE.json` hashes all other regular release files, including compiled Python caches. Fresh staging rejects checkout caches and compiles source before hashing. It checks hashes before staged launcher imports and again afterward. Activation and rollback reject extra, missing or changed files, including caches created later at runtime. These checks protect activation integrity; files are not monitored continuously after activation. Inspect the manifest and record the commit, candidate path and manifest hash before approval.
 
-After rollout approval, install the same reviewed feature source and bundle through `install.py install --seat-agent-bundle /absolute/production-bundle --no-restart` on each participating machine. Do not add `--ssh-config` for this feature. Each possible R needs the matching helper at `/home/ntw/.local/bin/ssh-seat-remote`; capability checks cover its relevant module and launcher bytes. No automatic remote installation or PATH fallback exists.
+`INSTALL.json` must include `ssh-seat-session`, `ssh-seat-job` and `ssh-seat-remote`. Confirm the release contains all session, wire, job, PIN and prompt runtime modules. Record every manifest entry and hash, the pinned production inputs and the helper capability. Report source completion, inactive-artifact completion and deployment separately.
+
+After rollout approval, install the same reviewed feature source and bundle through `install.py install --seat-agent-bundle /absolute/production-bundle --no-restart` on each participating machine. Do not add `--ssh-config` for this feature. Each possible R needs the matching helper at `/home/ntw/.local/bin/ssh-seat-remote`. Its protocol is `ssh-seat-remote/2`; the full capability also hashes the relevant module and launcher bytes. No automatic remote installation or PATH fallback exists.
 
 Installation changes plugin files. The running keepLoaded plugin still needs a separately scheduled shell restart. Before that restart, inspect `auth-turn list` and pending authentication processes. Wait until all prompts finish. Never restart with a pending pkexec. No restart is authorized by release preparation.
 
@@ -33,10 +43,10 @@ After the approved restart, require this read-only query to return exactly the f
 
 ```text
 omarchy-shell ssh-askpass-seat status
-{"version":2,"completeContext":true,"requestCleanup":true}
+{"version":3,"completeContext":true,"requestCleanup":true,"combinedApproval":true}
 ```
 
-Old or missing plugins, extra/missing fields and numeric boolean substitutes must refuse admission. The generated `InstallPaths.authTurn` must name the local absolute installed `auth-turn` launcher. Post-PIN Escape uses that launcher with the exact queue sequence and process start identity.
+Old or missing plugins, extra/missing fields and numeric boolean substitutes must refuse admission before key use. The local bundle must also pass validate-only checks before opening a new session. A remote helper mismatch may require one outer authentication to discover; it must refuse before any onward provider call. The generated `InstallPaths.authTurn` must name the local absolute installed `auth-turn` launcher. Post-PIN Escape uses that launcher with the exact queue sequence and process start identity.
 
 The lock query is `omarchy-shell lock status`, without `-q`. Its `locked`, `requested`, `pending`, `sessionLocked` and `secure` fields must all be actual JSON false values. Any true flag, absent/duplicate field, invalid JSON, command failure or timeout cancels. Never substitute an assumed desktop state.
 
@@ -94,9 +104,9 @@ Public keys contain exactly a supported type and canonical base64, with no comme
 
 Before every operation that can use a key, announce the seat, key, requester, destination and expected PIN/touch sequence. Inspect the authentication queue and pending pkexec processes immediately beforehand. If any pkexec may be waiting, stop and let it finish. Do not run key-discovery tools to identify the plugged-in key.
 
-Use private, explicit SSH profiles with pinned known-hosts files, the selected existing handle and user `ntw`. Set `IdentitiesOnly yes`, no inherited config, no proxy and `ControlMaster no`/`ControlPath none`. Do not close any existing master or reuse it to establish acceptance. The feature transport creates its own fresh private profiles and groups.
+Use private, explicit SSH profiles with pinned known-hosts files, the selected existing handle and user `ntw`. Direct baseline profiles use `IdentitiesOnly yes`, no inherited config, no proxy and `ControlMaster no`/`ControlPath none`. The reusable feature owns its separate finite master, profiles and process groups. Do not close, reuse or change an ordinary SSH or herdr master to establish acceptance.
 
-For each confirmation, PIN, touch, retry and queue phase, record the labels the owner actually saw. Include outer preflight and outer job authentication separately from onward signing. Every feature phase must name requester, `ntw` destination, key, seat, job and expiry. Treat missing, “unknown”, inherited or incorrect labels as a failure and stop before approval. Never record a PIN or credential-handle bytes. Do not intentionally enter a wrong PIN.
+For each PIN-and-approval, touch, retry and queue phase, record the labels the owner actually saw. Count the cold session-opening authentication separately from warm onward authentication. Every feature phase must name requester, `ntw` destination, key, seat, job, expiry and submitted description. Treat missing, “unknown”, inherited or incorrect labels as a failure and stop before approval. Never record a PIN or credential-handle bytes. Do not intentionally enter a wrong PIN.
 
 Use one row per observed phase; do not fill expected values into the observed column. Mark a phase that never appeared `not observed`, with its reason.
 
@@ -230,23 +240,29 @@ Record basement's queue entry, requester, reviewed address, key-file mapping, ob
 
 ## Validate both seats and return routes
 
-Run each row as a separate announced job. The initial default is a 600-second expiry and one issued signature. The launcher displays both before starting. Use a harmless owner-reviewed command such as `true` through the private helper, and record the remote exit status.
+Run at least two successive jobs per destination in every row through the same session. The session defaults to a finite 600-second lifetime; reuse never renews it. Jobs default to 600 seconds and one issued signature. The effective job expiry is the earlier of its requested deadline and the remaining session deadline. The launcher displays that expiry and budget before starting. Use a harmless owner-reviewed command such as `true` through the private helper, and record each remote exit status.
 
-| Seat/key | R | Allowed D | Onward command |
-|---|---|---|---|
-| Main / 0407 | laptop | ntw@main | `ssh-seat-remote main true` |
-| Main / 0407 | laptop | ntw@basement | `ssh-seat-remote basement true` |
-| Laptop / 0406 | main | ntw@laptop | `ssh-seat-remote laptop true` |
-| Laptop / 0406 | main | ntw@basement | `ssh-seat-remote basement true` |
+| Seat/key | R | Allowed D | Onward command | Physical result |
+|---|---|---|---|---|
+| Main / 0407 | laptop | ntw@main | `ssh-seat-remote main true` | Pending: two jobs |
+| Main / 0407 | laptop | ntw@basement | `ssh-seat-remote basement true` | Pending: two jobs |
+| Laptop / 0406 | main | ntw@laptop | `ssh-seat-remote laptop true` | Pending: two jobs |
+| Laptop / 0406 | main | ntw@basement | `ssh-seat-remote basement true` | Pending: two jobs |
 
-For example, on main after roster review:
+For example, on main after roster review and the opening announcement:
 
 ```bash
+ssh-seat-session open --on laptop --ttl 600s
+ssh-seat-session list
 ssh-seat-job --on laptop --to ntw@basement --label validation-main-basement \
   --ttl 600s --signatures 1 -- ssh-seat-remote basement true
 ```
 
-Each job makes two fresh S-to-R connections: preflight and actual job. Outer authentication uses the seat's handle directly with a private empty identity agent. Only the actual job forwards its constrained signer. Require correct outer labels for both connections, then correct R-to-D labels. Using the same key for outer and onward authentication must preserve this distinction.
+Opening a cold session performs one S-to-R authentication using the seat's handle and a private empty identity agent. The session captures the requester's signed binding without offering identities or signing. Each job then gets its own constrained signer and private Unix-socket forward over that connection. Opening a missing session through `ssh-seat-job` must announce the additional authentication.
+
+For both successive jobs, require zero new outer authentications and exactly one labelled PIN-and-approval card plus one touch for each onward authentication. There must be no separate confirmation click and no PIN reuse. Require the reverse-seat rows to prompt on laptop with 0406 while main runs its own onward SSH. Record cold opening and warm input counts separately; software counters do not prove physical labels or touches.
+
+Inspect and close only the feature session. On main, use `ssh-seat-session list` and `ssh-seat-session close --on laptop`; on laptop, use the corresponding `--on main` command. Closure cancels its active jobs. A lost master must fail without a new authentication prompt. Ordinary and herdr master settings remain outside this feature.
 
 Submitted commands are noninteractive. Their stdin is `/dev/null`; transport stdin carries framing and disconnect detection. Do not use an interactive shell as the acceptance command.
 
@@ -268,23 +284,25 @@ Run each negative as an isolated approved test. Announce it and check for pendin
 |---|---|
 | Root | CLI `--to root@D` refuses before key access. Agent-level validated bound-root regression also remains green; do not change root policy to create a live test. |
 | Extra hop or unlisted D | A private third-hop/unlisted destination attempt refuses before signature/provider use. Do not enable general forwarding to construct it. |
-| Missing or changed labels | Missing context, alias ambiguity, unknown pin or mismatched running capability refuses before key access. Ordinary unrelated prompts retain their own labels. |
+| Missing or changed labels | Missing context, alias ambiguity, unknown pin, local bundle mismatch or old UI refuses before key access. A remote capability mismatch permits at most its separately counted outer authentication, then zero onward provider calls. Ordinary unrelated prompts retain their own labels. |
 | Expiry | Use an explicit short TTL; expire while queued and during an active prompt. The card closes, owned children stop, runtime disappears and turn is released. No signature may return afterward. |
 | Disconnect | Disconnect only the owned job transport during a prompt. Require the same complete cleanup without touching existing masters. |
 | Lock | With owner present and explicit approval, lock the seat during each active prompt phase. Require cancellation; unlock does not resume the job. Invalid lock IPC also fails closed in simulated tests. |
 | Budget | A job with one issued signature cannot issue a second. A failed login can consume that one signature. Explicit larger budgets must be positive finite integers. |
-| Cancel | Escape on confirmation, PIN, post-PIN handoff and touch cancels the exact request. A stale cancel cannot dismiss the next job's card. |
+| Cancel | Escape on PIN-and-approval, post-PIN handoff and touch cancels the exact request. A stale cancel cannot dismiss the next job's card. |
 | Output backpressure | An owned remote command fills an undrained output pipe. Expiry, cancel, lock and disconnect must still clean up promptly. |
 
 If a safe live negative requires changing host authorization, adding credentials or weakening restrictions, leave it pending and use the existing simulated agent regression as limited evidence. Never silently substitute a test that does not reach the relevant validation layer.
 
-Removing a signer, reaching TTL or exhausting budget prevents future signatures. It does not revoke an authenticated SSH session. The supervisor stops its own transport/job processes; do not describe this as universal session revocation.
+An unconsumed PIN handoff expires within five seconds or the earlier job deadline. Cancellation, lock, disconnect and expiry destroy it. A consumed PIN cannot serve another request. Do not test this by entering a wrong PIN; retain the isolated dummy-provider evidence for that failure path.
+
+Removing a signer, reaching TTL or exhausting budget prevents future signatures. It does not revoke an authenticated SSH session. The supervisor stops its own transport/job processes but cannot guarantee termination of a detached destination command. Admission ends at the completed callback acknowledgement; cancellation after that point cannot revoke an issued signature.
 
 After every case inspect the queue, request-owned FIFOs, private runtime and owned process identities. Record the exact cleanup time and outcome. Stop on leaked turns, cards, groups or files. Preserve failure evidence without PINs before recovery.
 
 ## Roll back only the release feature
 
-Record the previous release before activation. After rollback approval, run the installed `omarchy-auth-prompts rollback --no-restart`. A previous ordinary release removes the seat launchers and restores its own recorded plugin/config files. It preserves unrelated SSH configuration. A release digest mismatch refuses activation; do not bypass it by editing hashes on a real installation.
+Retain `33dd196` and its rollback data through physical acceptance. Record the previous release before activation. After rollback approval, run the installed `omarchy-auth-prompts rollback --no-restart`. Rollback to the previous feature removes the new session launcher and restores that release's recorded files. Rollback to an ordinary release removes all optional seat launchers. Both preserve unrelated SSH configuration. A release digest mismatch refuses activation; do not bypass it by editing hashes on a real installation.
 
 An older release may predate `RELEASE.json`; its existing rollback interface remains supported. The root-waiter compatibility guard still applies. Schedule any needed plugin restart with no authentication pending. Do not modify root PAM or sshd as part of this runbook.
 

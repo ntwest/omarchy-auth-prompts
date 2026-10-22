@@ -131,6 +131,18 @@ class SessionManager:
                 return found
             if cancelled() or not seat_unlocked():
                 raise InterruptedError("session opening cancelled or seat is locked")
+            agent = settings.tool("seat-agent")
+            if agent is None:
+                raise RuntimeError("validated seat agent bundle is required before session opening")
+            try:
+                checked = subprocess.run([agent, "--validate-only"], stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15, check=False)
+            except subprocess.SubprocessError as exc:
+                raise RuntimeError("seat agent bundle validation failed before session opening") from exc
+            if checked.returncode != 0:
+                raise RuntimeError("seat agent bundle validation failed before session opening")
+            if cancelled() or time.monotonic() >= deadline:
+                raise InterruptedError("session opening cancelled or expired during bundle validation")
             return self._launch(roster, on, deadline, cancelled)
 
     def find(self, roster: SeatRoster, on: str) -> SessionLease | None:

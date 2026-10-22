@@ -32,6 +32,12 @@ def script(path: Path, text: str) -> str:
     return str(path)
 
 
+@pytest.fixture(autouse=True)
+def proof_bundle_validator(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    validator = script(tmp_path / "proof-validator", "#!/usr/bin/python3 -I\nimport sys\nassert sys.argv[1:]==['--validate-only']\n")
+    monkeypatch.setenv("OMARCHY_AUTH_PROMPTS_SEAT_AGENT", validator)
+
+
 @contextmanager
 def reusable(policy: seat_policy.JobPolicy, cancelled: Callable[[], bool]) -> Generator[tuple[SessionLease, SessionManager]]:
     hosts = tuple(dict.fromkeys((policy.seat, policy.requester, *(pin.host for pin in policy.destinations))))

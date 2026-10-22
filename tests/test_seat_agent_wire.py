@@ -132,12 +132,11 @@ def test_capture_only_accepts_bound_live_master(
         capture.close()
 
 
-@pytest.mark.parametrize("start", [_current_start() + 1])
 def test_capture_rejects_wrong_master_start(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, start: int
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     capture = seat_agent_wire.CaptureEndpoint(tmp_path / "capture", _requester())
-    capture.bind_master(os.getpid(), start)
+    capture.bind_master(os.getpid(), _current_start() + 1)
     monkeypatch.setattr(seat_agent_wire, "_validate_binding", _validator_success)
     try:
         with _connect(capture.path) as sock:

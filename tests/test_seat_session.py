@@ -205,7 +205,10 @@ if (root / 'flood').exists(): os.write(2, b'FULL-DIAGNOSTIC-' * (1000000 if (roo
 os.write(1, session_frame('ready', hello['token']))
 while os.read(0, 1): pass
 ''')
-        env.update(OMARCHY_AUTH_PROMPTS_SEAT_ROSTER=str(path / 'roster'),
+        validator = path / 'bundle-validator'
+        script(validator, "import sys\nassert sys.argv[1:]==['--validate-only']\n")
+        env.update(OMARCHY_AUTH_PROMPTS_SEAT_AGENT=str(validator),
+                   OMARCHY_AUTH_PROMPTS_SEAT_ROSTER=str(path / 'roster'),
                    OMARCHY_AUTH_PROMPTS_SEAT_SESSION=str(launcher),
                    OMARCHY_AUTH_PROMPTS_SEAT_SSH=str(ssh), OMARCHY_AUTH_PROMPTS_SEAT_REMOTE=str(helper),
                    OMARCHY_AUTH_PROMPTS_SHELL=str(shell))
@@ -220,6 +223,25 @@ while os.read(0, 1): pass
                 instance.manager().close(lease.session_id)
             sshd.terminate()
             sshd.wait(timeout=3)
+
+
+def test_invalid_local_bundle_refuses_before_outer_authentication(lab: Lab) -> None:
+    invalid = lab.path / "invalid-agent"
+    script(invalid, "raise SystemExit(2)\n")
+    lab.env["OMARCHY_AUTH_PROMPTS_SEAT_AGENT"] = str(invalid)
+    result = lab.cli("open", "--on", "requester")
+    assert result.returncode != 0, result.stdout
+    assert not (lab.path / "ssh.log").exists()
+    assert "Accepted publickey" not in (lab.path / "sshd.log").read_text()
+
+
+def test_version_two_ui_refuses_before_outer_authentication(lab: Lab) -> None:
+    shell = lab.path / "shell"
+    shell.write_text(shell.read_text().replace('"version":3', '"version":2'))
+    result = lab.cli("open", "--on", "requester")
+    assert result.returncode != 0
+    assert not (lab.path / "ssh.log").exists()
+    assert "Accepted publickey" not in (lab.path / "sshd.log").read_text()
 
 
 def test_concurrent_cold_open_authenticates_once(lab: Lab) -> None:

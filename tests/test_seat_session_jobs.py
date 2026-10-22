@@ -166,6 +166,7 @@ def signing_lab(lab: Lab, monkeypatch: pytest.MonkeyPatch) -> Iterator[Lab]:
     agent = lab.path / "agent-wrapper"
     script(agent, f'''import json, os, pathlib, sys
 args = sys.argv[1:]
+if args == ['--validate-only']: sys.exit(0)
 args[args.index('-P')+1] = {str(dummy)!r}
 agent = args[args.index('-a')+1]
 os.environ['SSH_SK_HELPER'] = {str(SOURCE / 'ssh-sk-helper')!r}
@@ -270,6 +271,31 @@ def test_warm_jobs_authenticate_onward_only(signing_lab: Lab) -> None:
     approvals = [card for card in cards if card.get("mode") == "approve-pin"]
     assert len({card["requestKey"] for card in approvals}) == 2
     assert all(card["verified"] and card["seatDetails"] and card["cancelSeq"] for card in approvals)
+
+
+@pytest.mark.parametrize("protocol", ["ssh-seat-remote/1", "ssh-seat-remote/2:changed"])
+def test_mixed_remote_capability_refuses_before_onward_provider(signing_lab: Lab, protocol: str) -> None:
+    from test_seat_session import script
+
+    lab = signing_lab
+    helper = lab.path / "incompatible-helper"
+    script(helper, f'''import sys
+sys.path[:0] = [{str(REPO / 'lib')!r}, {str(REPO / 'polkit-dialog')!r}]
+import seat_session_protocol
+seat_session_protocol.PROTOCOL = {protocol!r}
+from seat_remote import main
+sys.exit(main(sys.argv[1:]))
+''')
+    lab.env["OMARCHY_AUTH_PROMPTS_SEAT_REMOTE"] = str(helper)
+    child = job_cli(lab, "incompatible helper")
+    output, error = child.communicate(timeout=15)
+    assert child.returncode != 0, output + error
+    assert lab.count("master-start") == 1
+    assert (lab.path / "sshd.log").read_text().count("Accepted publickey") == 1
+    assert "Accepted publickey" not in (lab.path / "destination.log").read_text()
+    assert not (lab.path / "agents.log").exists()
+    assert not (lab.path / "remote-jobs.log").exists()
+    assert not lab.manager().list()
 
 
 def test_parallel_jobs_keep_distinct_signers(signing_lab: Lab) -> None:
@@ -576,35 +602,48 @@ def test_job_input_is_devnull_and_agent_is_exact_forward(tmp_path: Path) -> None
                 stream.close()
 
 
-def test_guardian_rechecks_pid_start_before_signalling(session: Lab, monkeypatch: pytest.MonkeyPatch) -> None:
-    from dataclasses import replace
-
+def test_guardian_rechecks_pid_start_before_signalling(session: Lab) -> None:
     import procs
-    from seat_job_runtime import run_guarded
-    from seat_policy import load_roster
+
     lab = session
     lease = lab.lease()
     sibling = subprocess.Popen(["/bin/sleep", "20"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    original_scan = procs.scan
-    injected = False
-    def stale_scan() -> procs.Table:
-        nonlocal injected
-        table = original_scan()
-        if not injected:
-            injected = True
-            # Simulate a stale descendant listing whose numeric PIDs now belong
-            # to the unrelated sibling and the shared session master.
-            for pid in (sibling.pid, lease.master_pid):
-                row = table.procs[pid]
-                table.procs[pid] = replace(row, ppid=os.getpid(), start=row.start + 1)
-                table.children.setdefault(os.getpid(), []).append(pid)
-        return table
-    monkeypatch.setattr(procs, "scan", stale_scan)
-    policy = make_policy(load_roster(lab.path / "roster"), "requester", ["ntw@seat"], label="identity race", ttl="5s")
-    def action(runtime: Path) -> int:
-        return 0
     try:
-        assert run_guarded(policy, action, lambda: True, lambda: False) == 0
+        # Production invokes the guardian in a fresh CLI process. An xdist worker
+        # has its own threads, so run the same identity race in a fresh process.
+        code = f'''import os,sys
+from pathlib import Path
+from dataclasses import replace
+sys.path[:0] = [{str(REPO / 'lib')!r}, {str(REPO / 'polkit-dialog')!r}]
+import procs
+from seat_job_runtime import run_guarded
+from seat_policy import load_roster, make_policy
+original_scan = procs.scan
+injected = False
+def stale_scan():
+    global injected
+    table = original_scan()
+    if not injected:
+        injected = True
+        for pid in ({sibling.pid}, {lease.master_pid}):
+            row = table.procs[pid]
+            table.procs[pid] = replace(row, ppid=os.getpid(), start=row.start + 1)
+            table.children.setdefault(os.getpid(), []).append(pid)
+        Path({str(lab.path / 'identity-injected')!r}).write_text('both stale identities injected')
+    return table
+procs.scan = stale_scan
+policy = make_policy(load_roster(Path({str(lab.path / 'roster')!r})), 'requester', ['ntw@seat'], label='identity race', ttl='5s')
+assert run_guarded(policy, lambda runtime: 0, lambda: True, lambda: False) == 0
+assert Path({str(lab.path / 'identity-injected')!r}).read_text() == 'both stale identities injected'
+assert procs.alive({lease.master_pid}, {lease.master_start})
+assert procs.stat({sibling.pid}) is not None
+print('guardian returned 0; injected identities survived')
+'''
+        done = subprocess.run(["/usr/bin/python3", "-I", "-c", code], env=lab.env,
+                              stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10, check=False)
+        assert done.returncode == 0, done.stdout + done.stderr
+        assert done.stdout == "guardian returned 0; injected identities survived\n"
+        assert done.stderr == ""
         assert sibling.poll() is None
         assert procs.alive(lease.master_pid, lease.master_start)
         assert lab.lease() == lease

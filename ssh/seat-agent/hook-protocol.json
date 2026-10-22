@@ -49,7 +49,7 @@
   "dummy_provider_tests": "prompt sequencing and failure paths only; no proof of physical FIDO verification",
   "terminal": "Failed is one-way after cleanup. Completed requires the normal v1 allow/deny response after notifier and PIN cleanup. Supervisor rechecks current consumed handoff and cancellation before acknowledging; agent discards signature on denial, EOF or expiry. Admission ends at this acknowledgement; later cancellation cannot revoke an issued signature.",
   "terminal_timeout_ms": 100,
-  "terminal_deadline": "independent bounded cleanup send deadline, including after job expiry; no signature released after expiry",
+  "terminal_deadline": "terminal_timeout_ms bounds only the failed one-way cleanup send, including after job expiry. Completed uses the normal timeout_seconds request/reply deadline; no signature released after expiry",
   "channel_failure": "malformed or partial callback exchanges immediately poison the channel and deny further signing; agent closes it only after notifier and request-local PIN cleanup; supervisor releases resources on EOF",
   "prepare_timeout_seconds": 120,
   "prepare_timeout": "Initial queue admission only; supervisor polls cancellation and job expiry; subsequent events retain timeout_seconds"

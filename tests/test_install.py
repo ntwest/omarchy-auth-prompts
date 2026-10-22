@@ -832,6 +832,16 @@ def test_seat_build_refuses_invalid_artifacts(home: Path, seat_bundle: Path, dam
     assert not install.Layout(home).bin.exists()
 
 
+def test_session_launcher_is_feature_only(home: Path) -> None:
+    feature_spec = install.ReleaseSpec.current(seat=True)
+    ordinary_spec = install.ReleaseSpec.current()
+    assert feature_spec.launchers["ssh-seat-session"] == "bin/ssh-seat-session"
+    assert "ssh-seat-session" not in ordinary_spec.launchers
+    release = install.build("ordinary", home=home, out=Out())
+    assert not any(name in ordinary_spec.launchers for name in install.SEAT_LAUNCHERS)
+    assert all(not (release / path).exists() for path in install.SEAT_LAUNCHERS.values())
+
+
 def test_seat_build_only_hashes_all_runtime_files(home: Path, seat_bundle: Path) -> None:
     cfg = home / ".ssh/config"
     cfg.parent.mkdir()
@@ -845,10 +855,13 @@ def test_seat_build_only_hashes_all_runtime_files(home: Path, seat_bundle: Path)
     spec = install.ReleaseSpec.load(release)
     assert spec.launchers["ssh-seat-job"] == "bin/ssh-seat-job"
     assert spec.launchers["ssh-seat-remote"] == "bin/ssh-seat-remote"
+    assert spec.launchers["ssh-seat-session"] == "bin/ssh-seat-session"
     hashes = json.loads((release / "RELEASE.json").read_text())
-    for name in ("bin/ssh-seat-job", "bin/ssh-seat-remote", "lib/seat_policy.py", "lib/seat_context.py",
-                 "lib/seat_supervisor.py", "lib/seat_profiles.py", "lib/seat_remote.py",
-                 "ssh/seat-agent/production/omarchy-seat-agent", "ssh/seat-agent/upstream.lock"):
+    assert hashes == install.release_hashes(release)
+    assert any(name.endswith(".pyc") for name in hashes)
+    for name in (*install.SEAT_LAUNCHERS.values(), *install.SEAT_MODULES,
+                 *("ssh/seat-agent/" + name for name in install.SEAT_INPUTS),
+                 *("ssh/seat-agent/production/" + name for name in install.SEAT_ARTIFACTS)):
         assert hashes[name] == install.sha256(release / name)
     assert not any("test-provider" in name or "sk-dummy" in name for name in hashes)
     assert "ForwardAgent" not in (release / "ssh/omarchy-auth-prompts.conf.in").read_text()
@@ -876,11 +889,41 @@ def test_seat_rollback_removes_feature_launchers_and_preserves_ssh(home: Path, s
     assert install.Layout(home).current.read_text() == "ordinary\n"
     assert not (install.Layout(home).bin / "ssh-seat-job").exists()
     assert not (install.Layout(home).bin / "ssh-seat-remote").exists()
+    assert not (install.Layout(home).bin / "ssh-seat-session").exists()
     assert (install.Layout(home).bin / "auth-turn").exists()
     assert cfg.read_text() == USER_CONFIG
 
 
-@pytest.mark.parametrize("name", ["lib/seat_policy.py", "ssh/seat-agent/production/omarchy-seat-agent"])
+def test_seat_rollback_restores_previous_feature_files(home: Path, seat_bundle: Path) -> None:
+    cfg = home / ".ssh/config"
+    cfg.parent.mkdir()
+    cfg.write_text(USER_CONFIG)
+    previous = install.build("previous-seat", home=home, seat_bundle=seat_bundle, out=Out())
+    spec = install.ReleaseSpec.load(previous)
+    del spec.launchers["ssh-seat-session"]
+    (previous / "INSTALL.json").write_text(spec.dump())
+    plugin = previous / "ssh-askpass/plugin/shell.qml"
+    plugin.write_text(plugin.read_text() + "\n// previous feature release\n")
+    (previous / "RELEASE.json").write_text(json.dumps(install.release_hashes(previous)))
+    lay = install.Layout(home)
+    install.Installer(lay, install.new_manifest(), Out()).activate("previous-seat")
+    previous_manifest = install.load_manifest(lay)
+    assert previous_manifest is not None
+    old_files = {path: Path(path).read_bytes() for path in previous_manifest["files"]}
+    install.install("seat", home=home, seat_bundle=seat_bundle, out=Out())
+    assert (lay.bin / "ssh-seat-session").is_file()
+    install.rollback(home=home, out=Out())
+    assert lay.current.read_text() == "previous-seat\n"
+    assert not (lay.bin / "ssh-seat-session").exists()
+    restored_manifest = install.load_manifest(lay)
+    assert restored_manifest is not None
+    assert {path: Path(path).read_bytes() for path in restored_manifest["files"]} == old_files
+    assert cfg.read_text() == USER_CONFIG
+
+
+@pytest.mark.parametrize("name", ["lib/seat_policy.py", "lib/seat_session.py", "lib/seat_job_runtime.py",
+                                  "lib/seat_pin.py", "bin/ssh-seat-session",
+                                  "ssh/seat-agent/production/omarchy-seat-agent"])
 def test_release_tampering_refused_before_activation(home: Path, seat_bundle: Path, name: str) -> None:
     release = install.build("seat", home=home, seat_bundle=seat_bundle, out=Out())
     (release / name).write_text("changed\n")
@@ -941,17 +984,20 @@ def test_seat_recipe_is_independent_of_checkout_path(tmp_path: Path, seat_bundle
     assert (stage / "ssh/seat-agent/production/manifest.json").read_bytes() == (seat_bundle / "manifest.json").read_bytes()
 
 
-def test_seat_release_requires_every_runtime_module(home: Path, tmp_path: Path, seat_bundle: Path) -> None:
+@pytest.mark.parametrize("missing", ["seat_policy", "seat_agent_wire", "seat_job_runtime", "seat_session",
+                                     "seat_session_cli", "seat_session_protocol", "seat_session_runtime", "seat_pin"])
+def test_seat_release_requires_every_runtime_module(home: Path, tmp_path: Path, seat_bundle: Path,
+                                                   missing: str) -> None:
     source = tmp_path / "incomplete-source"
     patterns = [*install.RELEASE_FILES, *install.SEAT_LAUNCHERS.values(), "ssh/seat-agent/*"]
     for pattern in patterns:
         for original in install.REPO.glob(pattern):
-            if not original.is_file() or original == install.REPO / "lib/seat_policy.py":
+            if not original.is_file() or original == install.REPO / f"lib/{missing}.py":
                 continue
             target = source / original.relative_to(install.REPO)
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(original, target)
-    with pytest.raises(install.InstallError, match=r"lib/seat_policy\.py"):
+    with pytest.raises(install.InstallError, match=f"lib/{missing}\\.py"):
         install.build("seat", home=home, source=source, seat_bundle=seat_bundle, out=Out())
     assert not install.Layout(home).current.exists()
 
