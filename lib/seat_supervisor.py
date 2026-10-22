@@ -396,8 +396,11 @@ class HookSession:
         self.seen: set[str] = set()
         self.remaining: int = policy.signatures
         self.denied: bool = False
+        self.pending_terminal: tuple[PromptContext, bool] | None = None
 
     def receive(self, raw: bytes, *, now: float | None = None) -> bytes | None:
+        if self.pending_terminal is not None:
+            raise ValueError("terminal acknowledgement is pending")
         event = decode_event(raw)
         if event.agent_pid != self.agent_pid or event.agent_start != self.agent_start:
             raise ValueError("callback process does not match spawned agent")
@@ -459,14 +462,24 @@ class HookSession:
                 context = self.context
                 if context is None:
                     raise ValueError("missing terminal context")
-                self.hooks.terminal(context, event.phase == "completed")
+                terminal_allowed = (event.phase == "completed" and not self.cancelled()
+                    and time.monotonic() < context.deadline and self.store.admission("completed")
+                    and self.hooks.phase(context, "completed")
+                    and not self.cancelled() and time.monotonic() < context.deadline
+                    and self.store.admission("completed"))
+                if event.phase == "completed":
+                    self.pending_terminal = (context, terminal_allowed)
+                    return json.dumps({"v": 1, "request": event.request,
+                        "decision": "allow" if terminal_allowed else "deny",
+                        "deadline_ms": int(context.deadline * 1000)}, separators=(",", ":")).encode()
+                self.hooks.terminal(context, False)
                 self.store.clear()
                 self.context = None
                 self.active = None
                 return None
             transitions: dict[str, set[str]] = {
                 "prepare": {"confirm"},
-                "confirm": {"touch", "finish"},
+                "confirm": {"pin", "touch", "finish"},
                 "touch": {"pin", "finish"},
                 "pin": {"touch"},
                 "finish": set(),
@@ -484,13 +497,28 @@ class HookSession:
             and self.remaining > 0
             and not self.cancelled()
         )
+        self.store.phase = event.phase
+        if allowed:
+            allowed = self.store.admission(event.phase)
         if allowed:
             allowed = self.hooks.phase(context, event.phase)
             allowed = (
                 allowed
+                and self.store.admission(event.phase)
                 and not self.cancelled()
                 and current + time.monotonic() - started < self.policy.deadline
             )
+        if allowed and event.phase == "prepare" and self.policy.key.public_key.startswith("sk-"):
+            seq = self.hooks.seq if isinstance(self.hooks, SeatHooks) else 1
+            if seq is None:
+                allowed = False
+            else:
+                self.store.begin_pin(seq)
+        if not allowed and self.store.handoff is not None:
+            self.store.handoff.cancel()
+        reply_deadline = self.policy.deadline
+        if event.phase == "pin" and self.store.handoff is not None:
+            reply_deadline = self.store.handoff.deadline
         if allowed and event.phase == "finish":
             self.remaining -= 1
         self.denied = not allowed
@@ -499,10 +527,21 @@ class HookSession:
                 "v": 1,
                 "request": event.request,
                 "decision": "allow" if allowed else "deny",
-                "deadline_ms": int(self.policy.deadline * 1000),
+                "deadline_ms": int(reply_deadline * 1000),
             },
             separators=(",", ":"),
         ).encode()
+
+    def acknowledged(self) -> None:
+        """Release the turn only after the terminal reply has reached the agent pipe."""
+        if self.pending_terminal is None:
+            return
+        context, allowed = self.pending_terminal
+        self.hooks.terminal(context, allowed)
+        self.store.clear()
+        self.context = None
+        self.active = None
+        self.pending_terminal = None
 
     def close(self) -> None:
         """Call only after agent cleanup/death, or after its post-cleanup callback EOF."""
@@ -834,6 +873,8 @@ class SeatSupervisor:
             frame_deadline: float | None = None
             while True:
                 transport.check()
+                if store.handoff is not None:
+                    store.handoff.admitted()  # Expire and wipe unconsumed bytes even without a reader.
                 # Sample interruption before exit status: the remote may finish during a check.
                 interrupted = self._interrupted()
                 if self.cancelled or time.monotonic() >= policy.deadline:
@@ -909,6 +950,7 @@ class SeatSupervisor:
                             except OSError as error:
                                 raise RuntimeError("private seat agent callback disconnected during reply") from error
                             parent.setblocking(False)
+                            session.acknowledged()
         finally:
             # Every cleanup runs even if a dead session refuses its final RPC.
             # Kill all process groups before closing cards and releasing the turn.

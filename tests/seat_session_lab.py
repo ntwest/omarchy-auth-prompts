@@ -522,7 +522,7 @@ class SessionLab:
                 assert isinstance(request, str)
                 phase = message.get("phase")
                 assert isinstance(phase, str)
-                if phase in {"completed", "failed"}:
+                if phase == "failed":
                     continue
                 if phase == "prepare" and request not in job.admitted_requests:
                     permitted = job.remaining_budget > 0
@@ -535,7 +535,7 @@ class SessionLab:
                     "v": 1,
                     "request": request,
                     "decision": "allow" if permitted else "deny",
-                    "deadline_ms": job.deadline_ms,
+                    "deadline_ms": min(job.deadline_ms, int((time.monotonic() + 5) * 1000)) if phase == "pin" else job.deadline_ms,
                 }
                 _send_packet(
                     job.parent, json.dumps(reply, separators=(",", ":")).encode()

@@ -72,7 +72,7 @@ def test_direct_rsync_pinned_endpoints(tmp_path: Path, monkeypatch: pytest.Monke
         known.write_text("".join(f"{host.id} {host.public_key}\n" for host in pins.values()))
         loaded = run(["/usr/bin/ssh-add", "-c", "-H", str(known), "-h", requester, "-h", f"{requester}>ntw@{target}", "-S", str(SOURCE / "regress/misc/sk-dummy/sk-dummy.so"), str(path / "sk")], lab.env)
         assert loaded.returncode == 0, loaded.stderr
-        shell = script(path / "shell", '#!/usr/bin/python3 -I\nimport sys\nprint(\'{"version":2,"completeContext":true,"requestCleanup":true}\' if sys.argv[1:]==["ssh-askpass-seat","status"] else \'{"locked":false,"requested":false,"pending":false,"sessionLocked":false,"secure":false}\')\n')
+        shell = script(path / "shell", '#!/usr/bin/python3 -I\nimport sys\nprint(\'{"version":3,"completeContext":true,"requestCleanup":true,"combinedApproval":true}\' if sys.argv[1:]==["ssh-askpass-seat","status"] else \'{"locked":false,"requested":false,"pending":false,"sessionLocked":false,"secure":false}\')\n')
         monkeypatch.setenv("OMARCHY_AUTH_PROMPTS_SHELL", shell)
         outer = script(path / "outer-ssh", "#!/bin/sh\nexec /usr/bin/ssh -o " + shlex.quote("SecurityKeyProvider=" + str(SOURCE / "regress/misc/sk-dummy/sk-dummy.so")) + ' "$@"\n')
         onward = script(path / "onward-ssh", "#!/bin/sh\nexec /usr/bin/ssh \"$@\"\n")

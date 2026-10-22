@@ -31,7 +31,7 @@ def unlocked(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
     status = tmp_path / "status"
     status.write_text(json.dumps(dict.fromkeys(seat_supervisor.LOCK_FLAGS, False)))
     tool = tmp_path / "shell"
-    tool.write_text(f'#!/bin/sh\nif [ "$1 $2" = "ssh-askpass-seat status" ]; then echo \'{{"version":2,"completeContext":true,"requestCleanup":true}}\'; exit; fi\n[ "$1 $2" = "lock status" ] || exit 1\ncat "{status}"\n')
+    tool.write_text(f'#!/bin/sh\nif [ "$1 $2" = "ssh-askpass-seat status" ]; then echo \'{{"version":3,"completeContext":true,"requestCleanup":true,"combinedApproval":true}}\'; exit; fi\n[ "$1 $2" = "lock status" ] || exit 1\ncat "{status}"\n')
     tool.chmod(0o700)
     monkeypatch.setenv("OMARCHY_AUTH_PROMPTS_SHELL", str(tool))
     return status
@@ -297,7 +297,7 @@ def test_supervisor_cancels_blocking_phases(tmp_path: Path, monkeypatch: pytest.
     job = prepare_tools(tmp_path, monkeypatch)
     status = unlocked(monkeypatch, tmp_path)
     shell = tmp_path / "shell"
-    shell.write_text(f'#!/usr/bin/python3 -I\nimport sys\nif sys.argv[1:]==["lock","status"]: print(open({str(status)!r}).read())\nelif sys.argv[1:]==["ssh-askpass-seat","status"]: print(\'{{"version":2,"completeContext":true,"requestCleanup":true}}\')\nelse: print("ok")\n')
+    shell.write_text(f'#!/usr/bin/python3 -I\nimport sys,os,json\nif sys.argv[1:]==["lock","status"]: print(open({str(status)!r}).read())\nelif sys.argv[1:]==["ssh-askpass-seat","status"]: print(\'{{"version":3,"completeContext":true,"requestCleanup":true,"combinedApproval":true}}\')\nelse:\n p=json.loads(sys.argv[4])\n if p.get("mode")=="approve-pin" and {phase!r}!="confirm" and os.fork()==0:\n  fd=os.open(os.devnull,os.O_RDWR);os.dup2(fd,1);os.dup2(fd,2)\n  with open(p["reply"],"w") as fifo: fifo.write("OK:1234\\n")\n  os._exit(0)\n print("ok")\n')
     shell.chmod(0o700)
     askpass_path = Path(askpass.__file__).parent.parent / "bin/omarchy-ssh-askpass"
     monkeypatch.setenv("OMARCHY_AUTH_PROMPTS_SEAT_ASKPASS", str(askpass_path))
@@ -305,7 +305,7 @@ def test_supervisor_cancels_blocking_phases(tmp_path: Path, monkeypatch: pytest.
     waiting = tmp_path / "waiting"
     disconnected = tmp_path / "disconnect"
     agent = tmp_path / "agent-stub"
-    phases = {"prepare": ["prepare"], "confirm": ["prepare", "confirm"], "touch": ["prepare", "confirm", "touch"], "pin": ["prepare", "confirm", "touch", "pin"], "finish": ["prepare", "confirm", "touch", "finish"]}[phase]
+    phases = {"prepare": ["prepare"], "confirm": ["prepare", "confirm"], "touch": ["prepare", "confirm", "pin", "touch"], "pin": ["prepare", "confirm", "pin"], "finish": ["prepare", "confirm", "pin", "touch", "finish"]}[phase]
     agent.write_text(
         '#!/usr/bin/python3 -I\nimport os,socket,sys,time,json,struct,subprocess\n'
         's=socket.socket(socket.AF_UNIX);s.bind(sys.argv[sys.argv.index("-a")+1]);s.listen()\n'
@@ -317,6 +317,7 @@ def test_supervisor_cancels_blocking_phases(tmp_path: Path, monkeypatch: pytest.
         f' if phase=={phase!r}: open({str(reached)!r},"w").write(str(os.getpid()))\n'
         ' raw=json.dumps({"v":1,"job":"' + 'a' * 32 + '","request":"' + 'b' * 32 + '","agent_pid":os.getpid(),"agent_start":start,"phase":phase,"context":context},separators=(",",":")).encode()\n'
         ' channel.sendall(struct.pack(">I",len(raw))+raw);exact(struct.unpack(">I",exact(4))[0])\n'
+        f' if phase in ("confirm","pin") and phase!={phase!r}: subprocess.run([os.environ["SSH_ASKPASS"],"Enter PIN and confirm user presence for ED25519-SK key SHA256:abc: "],env={{**os.environ,"SSH_SEAT_REQUEST":{"b" * 32!r},"SSH_ASKPASS_PROMPT":"confirm" if phase=="confirm" else ""}},stdout=subprocess.DEVNULL)\n'
         + (f'subprocess.Popen([os.environ["SSH_ASKPASS"],"Enter PIN and confirm user presence for ED25519-SK key SHA256:abc: "],env={{**os.environ,"SSH_SEAT_REQUEST":{"b" * 32!r},"SSH_ASKPASS_PROMPT":{({"confirm": "confirm", "touch": "none", "pin": ""}.get(phase, ""))!r}}})\n' if phase in ("confirm", "touch", "pin") else '')
         + f'while not os.path.exists({str(disconnected)!r}): time.sleep(0.01)\nchannel.close();time.sleep(30)\n'
     )
@@ -416,7 +417,7 @@ def test_hung_wait_notification_cannot_extend_job_expiry(tmp_path: Path, monkeyp
     assert time.monotonic() - started < 0.9
 
 
-@pytest.mark.parametrize("response", ['{}', 'ok', '{"version":1,"completeContext":true,"requestCleanup":true}', '{"version":true,"completeContext":true,"requestCleanup":true}', '{"version":2,"completeContext":1,"requestCleanup":true}'])
+@pytest.mark.parametrize("response", ['{}', 'ok', '{"version":2,"completeContext":true,"requestCleanup":true}', '{"version":1,"completeContext":true,"requestCleanup":true}', '{"version":true,"completeContext":true,"requestCleanup":true}', '{"version":2,"completeContext":1,"requestCleanup":true}'])
 def test_old_or_unknown_prompt_ui_denies_before_queue(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, response: str) -> None:
     import seat_policy
     from test_seat_policy import roster
@@ -603,7 +604,7 @@ def test_two_live_jobs_keep_context_and_prompt_ownership_during_handoff(tmp_path
     shell.write_text('#!/usr/bin/python3 -I\nimport sys,json\n'
         f'path={str(cards)!r}\n'
         'if sys.argv[1:]==["lock","status"]: print(json.dumps(dict(locked=False,requested=False,pending=False,sessionLocked=False,secure=False)))\n'
-        'elif sys.argv[1:]==["ssh-askpass-seat","status"]: print(json.dumps(dict(version=2,completeContext=True,requestCleanup=True),separators=(",",":")))\n'
+        'elif sys.argv[1:]==["ssh-askpass-seat","status"]: print(json.dumps(dict(version=3,completeContext=True,requestCleanup=True,combinedApproval=True),separators=(",",":")))\n'
         'else:\n payload=json.loads(sys.argv[-1]);cards=json.load(open(path));cards.pop(payload["requestKey"],None);open(path,"w").write(json.dumps(cards));print("ok")\n')
 
     check = subprocess.run([str(shell), "lock", "status"], capture_output=True, text=True, check=False)

@@ -73,6 +73,7 @@ function questionFits(q, fits) {
 
 function placeholder(mode, prompt, serverPrompt, fits) {
   if (mode === "confirm") return "Enter to approve · Escape to cancel"
+  if (mode === "approve-pin") return "PIN and approve SSH"
   if (mode === "pin") return "Security key PIN"
   var q = question(prompt, serverPrompt)
   if (!serverPrompt && PASSPHRASE.test(q)) return "SSH passphrase"
@@ -86,7 +87,7 @@ function placeholder(mode, prompt, serverPrompt, fits) {
 }
 
 function promptDetail(mode, prompt, serverPrompt, fits) {
-  if (mode === "pin") return ""
+  if (mode === "pin" || mode === "approve-pin") return ""
   var lines = promptLines(prompt).slice(0, -1)
   var q = question(prompt, serverPrompt)
   var key = serverPrompt ? null : q.match(PASSPHRASE)
@@ -109,7 +110,7 @@ function showClear(mode, serverPrompt, prompt, clear) {
 // within `ms` (a wrong PIN, no touch needed) it closes. Labelled requests with an exact
 // cancellation identity persist until their replacement notifier or terminal cleanup.
 function afterSubmit(mode, next, persistent) {
-  if (mode === "pin" && next === "touch" && persistent === true) return {view: "touch", ms: 0}
+  if ((mode === "pin" || mode === "approve-pin") && next === "touch" && persistent === true) return {view: "touch", ms: 0}
   if (mode === "pin" && next === "touch") return {view: "touch", ms: 3000}
   if (mode === "pin" && next === "maybe") return {view: "wait", ms: 1500}
   if (mode !== "pin" && next === "wait") return {view: "wait", ms: 3000}

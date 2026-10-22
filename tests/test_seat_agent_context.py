@@ -25,7 +25,6 @@ def test_prompt_phases_keep_one_request_context(tmp_path: Path) -> None:
         assert [message["phase"] for message in lab.messages] == [
             "prepare",
             "confirm",
-            "touch",
             "pin",
             "touch",
             "finish",
@@ -171,7 +170,7 @@ def test_expiry_during_notifier_cleanup_discards_signature(tmp_path: Path) -> No
         lab.load("sk")
         lab.lifetime = 0.3
         assert lab.login(key="sk").returncode != 0
-        assert (tmp_path / "sk-calls").read_text().splitlines() == ["no-pin"]
+        assert (tmp_path / "sk-calls").read_text().splitlines() == ["pin"]
         assert "finish" in [message["phase"] for message in lab.messages]
 
 
@@ -284,13 +283,13 @@ def test_callback_failure_cannot_resume_signing(tmp_path: Path) -> None:
         assert lab.turn_owner is None
 
 
-def test_terminal_event_does_not_wait_for_reply(tmp_path: Path) -> None:
+def test_successful_terminal_requires_acknowledgement(tmp_path: Path) -> None:
     with create_lab(tmp_path) as lab:
         lab.load()
         lab.terminal_delay = 1
         start = time.monotonic()
         assert lab.login().returncode == 0
-        assert time.monotonic() - start < 0.8
+        assert 1 <= time.monotonic() - start < 2
 
 
 def startup_check(
@@ -437,6 +436,7 @@ def test_broken_finish_keeps_turn_through_notifier_cleanup(
         assert [message["phase"] for message in lab.messages] == [
             "prepare",
             "confirm",
+            "pin",
             "touch",
             "finish",
         ]
@@ -486,13 +486,13 @@ def test_post_pin_touch_stays_cancellable_beyond_three_seconds(tmp_path: Path, m
     shell.write_text(
         '#!/usr/bin/python3 -I\nimport os,sys,json\n'
         'if sys.argv[1:]==["lock","status"]: print(json.dumps(dict.fromkeys(["locked","requested","pending","sessionLocked","secure"],False)))\n'
-        'elif sys.argv[1:]==["ssh-askpass-seat","status"]: print(json.dumps({"version":2,"completeContext":True,"requestCleanup":True},separators=(",",":")))\n'
+        'elif sys.argv[1:]==["ssh-askpass-seat","status"]: print(json.dumps({"version":3,"completeContext":True,"requestCleanup":True,"combinedApproval":True},separators=(",",":")))\n'
         'else:\n'
         ' p=json.loads(sys.argv[4])\n'
         f' with open({str(cards)!r},"a") as log: log.write(json.dumps(p)+"\\n")\n'
-        ' if p.get("mode") in ("confirm","pin") and os.fork()==0:\n'
+        ' if p.get("mode") =="approve-pin" and os.fork()==0:\n'
         '  null=os.open(os.devnull,os.O_RDWR);os.dup2(null,1);os.dup2(null,2)\n'
-        '  with open(p["reply"],"w") as fifo: fifo.write("OK:"+("yes" if p["mode"]=="confirm" else "1234")+"\\n")\n'
+        '  with open(p["reply"],"w") as fifo: fifo.write("OK:"+"1234"+"\\n")\n'
         '  os._exit(0)\n'
         ' print("ok")\n'
     )
@@ -535,6 +535,7 @@ def test_post_pin_touch_stays_cancellable_beyond_three_seconds(tmp_path: Path, m
                     contexts.append(ctx)
                     store.set(ctx)
                 ctx = contexts[-1]
+                store.phase = phase
                 if phase in ("completed", "failed"):
                     hooks.terminal(ctx, phase == "completed")
                     store.clear()
@@ -542,7 +543,11 @@ def test_post_pin_touch_stays_cancellable_beyond_three_seconds(tmp_path: Path, m
                 if phase == "touch" and hooks.pin_seen and cancel_during == "handoff":
                     handoff.set()
                     assert cancelled.wait(1.5), "cancel before starting the replacement notifier"
-                return hooks.phase(ctx, phase)
+                allowed = hooks.phase(ctx, phase)
+                if phase == "prepare" and allowed:
+                    assert hooks.seq is not None
+                    store.begin_pin(hooks.seq)
+                return allowed and store.admission(phase)
 
             lab.on_event = admit
             askpass.write_text(
@@ -557,7 +562,7 @@ def test_post_pin_touch_stays_cancellable_beyond_three_seconds(tmp_path: Path, m
                 if cancel_during == "handoff":
                     assert handoff.wait(3)
                     payloads: list[dict[str, object]] = [json.loads(line) for line in cards.read_text().splitlines()]
-                    pin = next(payload for payload in payloads if payload.get("mode") == "pin")
+                    pin = next(payload for payload in payloads if payload.get("mode") == "approve-pin")
                     seq, start = pin["cancelSeq"], pin["cancelStart"]
                     assert isinstance(seq, str)
                     assert isinstance(start, str)
@@ -580,7 +585,7 @@ def test_post_pin_touch_stays_cancellable_beyond_three_seconds(tmp_path: Path, m
                     time.sleep(3.3)
                     assert not login.done()
                     payloads = [json.loads(line) for line in cards.read_text().splitlines()]
-                    pin_index = next(i for i, payload in enumerate(payloads) if payload.get("mode") == "pin")
+                    pin_index = next(i for i, payload in enumerate(payloads) if payload.get("mode") == "approve-pin")
                     touch = next((payload for payload in payloads[pin_index + 1:] if payload.get("mode") == "touch"), None)
                     try:
                         assert touch is not None, "PIN submission must start a persistent touch notifier"
@@ -607,7 +612,7 @@ def test_post_pin_touch_stays_cancellable_beyond_three_seconds(tmp_path: Path, m
                 time.sleep(0.01)
             assert not TurnList().live()
             if cancel_during == "handoff":
-                assert "pin" not in (tmp_path / "sk-calls").read_text().splitlines()
+                assert not (tmp_path / "sk-calls").exists()
     finally:
         cancelled.set()
         if helper is not None and procs.alive(helper.pid, helper.start):
@@ -616,3 +621,124 @@ def test_post_pin_touch_stays_cancellable_beyond_three_seconds(tmp_path: Path, m
         stop.set()
         serving.join(timeout=2)
         listener.close()
+
+
+def test_combined_pin_precedes_first_provider_attempt(tmp_path: Path) -> None:
+    with create_lab(tmp_path) as lab:
+        lab.load("sk")
+        assert lab.login(key="sk").returncode == 0
+        phases = [message["phase"] for message in lab.messages]
+        assert phases == ["prepare", "confirm", "pin", "touch", "finish", "completed"]
+        assert (tmp_path / "sk-calls").read_text().splitlines() == ["pin"]
+
+
+@pytest.mark.parametrize("phase", ["pin", "touch", "completed"])
+def test_combined_invalid_admission_discards_signature(tmp_path: Path, phase: str) -> None:
+    with create_lab(tmp_path) as lab:
+        lab.deny_phase = phase
+        lab.load("sk")
+        assert lab.login(key="sk").returncode != 0
+        calls = tmp_path / "sk-calls"
+        if phase in ("pin", "touch"):
+            assert not calls.exists()
+        else:
+            assert calls.read_text().splitlines() == ["pin"]
+
+
+def test_combined_empty_pin_never_calls_provider(tmp_path: Path) -> None:
+    with create_lab(tmp_path) as lab:
+        lab.load("sk")
+        askpass = tmp_path / "askpass"
+        askpass.write_text(askpass.read_text().replace('printf "1234', 'printf "'))
+        assert lab.login(key="sk").returncode != 0
+        assert not (tmp_path / "sk-calls").exists()
+
+
+def test_native_handoff_deadline_clamps_and_restores_original_ceiling(tmp_path: Path) -> None:
+    with create_lab(tmp_path) as lab:
+        lab.load("sk")
+        assert lab.login(key="sk").returncode == 0
+        rows = [json.loads(line) for line in (tmp_path / "events").read_text().splitlines()]
+        deadlines = {row["event"]["phase"]: row["reply"]["deadline_ms"] for row in rows}
+        assert deadlines["pin"] < deadlines["prepare"]
+        assert deadlines["touch"] == deadlines["prepare"] == deadlines["completed"]
+
+
+def test_native_expired_pin_handoff_never_calls_provider(tmp_path: Path) -> None:
+    with create_lab(tmp_path) as lab:
+        lab.load("sk")
+        askpass = tmp_path / "askpass"
+        askpass.write_text(askpass.read_text().replace('*) printf', '*) sleep 5.1; printf'))
+        assert lab.login(key="sk").returncode != 0
+        assert not (tmp_path / "sk-calls").exists()
+
+
+def test_native_forbids_arbitrary_deadline_extension(tmp_path: Path) -> None:
+    from seat_agent_lab import Json
+    with create_lab(tmp_path) as lab:
+        lab.load("sk")
+        def extend(message: dict[str, Json]) -> bool:
+            if message["phase"] == "touch":
+                lab.deadline += 1
+            return True
+        lab.on_event = extend
+        assert lab.login(key="sk").returncode != 0
+        assert not (tmp_path / "sk-calls").exists()
+
+
+def test_cancel_at_terminal_barrier_discards_delivered_pin_signature(tmp_path: Path) -> None:
+    import threading
+
+    from seat_agent_lab import Json
+    with create_lab(tmp_path) as lab:
+        lab.load("sk")
+        finishing = threading.Event()
+        cancel = threading.Event()
+        def admission(message: dict[str, Json]) -> bool:
+            if message["phase"] == "completed":
+                finishing.set()
+                assert cancel.wait(2)
+                return False
+            return True
+        lab.on_event = admission
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            pending = pool.submit(lab.login, key="sk")
+            assert finishing.wait(3)
+            assert (tmp_path / "sk-calls").read_text().splitlines() == ["pin"]
+            assert not pending.done()
+            cancel.set()
+            returned_signatures = int(pending.result().returncode == 0)
+            assert returned_signatures == 0
+
+
+def test_native_expiry_after_delayed_notifier_prevents_provider(tmp_path: Path) -> None:
+    """Pause the proof agent inside notify_start after its third request-owned fork."""
+    source = tmp_path / "notifier-delay.c"
+    preload = tmp_path / "notifier-delay.so"
+    source.write_text('''#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <stdlib.h>
+#include <unistd.h>
+#include <time.h>
+#include <fcntl.h>
+pid_t fork(void) {
+    static unsigned calls;
+    pid_t (*real_fork)(void) = (pid_t (*)(void))dlsym(RTLD_NEXT, "fork");
+    pid_t child = real_fork();
+    if (child > 0 && getenv("SSH_SEAT_REQUEST") != NULL && ++calls == 3) {
+        int fd = open(getenv("SEAT_NOTIFIER_DONE"), O_WRONLY|O_CREAT, 0600);
+        if (fd >= 0) close(fd);
+        struct timespec delay = {0, 500000000};
+        nanosleep(&delay, NULL);
+    }
+    return child;
+}
+''')
+    subprocess.run(["cc", "-shared", "-fPIC", "-Wall", "-Wextra", "-Werror", "-o", str(preload), str(source), "-ldl"], check=True, capture_output=True)
+    with create_lab(tmp_path, agent_preload=preload) as lab:
+        lab.lifetime = 0.3
+        lab.load("sk")
+        assert lab.login(key="sk").returncode != 0
+        assert (tmp_path / "notifier-done").exists()
+        assert not (tmp_path / "sk-calls").exists()
+        assert [message["phase"] for message in lab.messages] == ["prepare", "confirm", "pin", "touch", "failed"]

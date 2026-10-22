@@ -27,8 +27,8 @@ def test_two_job_agents_share_one_authenticated_master(tmp_path: Path) -> None:
         assert first_result.returncode == 0, first_result.stderr
         assert second_result.returncode == 0, second_result.stderr
         assert lab.outer_authentications == 1
-        assert lab.provider_calls("first") == 2
-        assert lab.provider_calls("second") == 2
+        assert lab.provider_calls("first") == 1
+        assert lab.provider_calls("second") == 1
         first_messages = lab.messages("first")
         second_messages = lab.messages("second")
         first_request = _assert_stable_context(lab, first_messages)
@@ -95,7 +95,7 @@ def test_closed_job_socket_cannot_sign_again(tmp_path: Path) -> None:
 
         assert lab.probe("closed") == b"\x05"
         assert lab.login("live").returncode == 0
-        assert lab.provider_calls("live") == 4
+        assert lab.provider_calls("live") == 2
         assert lab.remaining_budget("live") == 0
 
 

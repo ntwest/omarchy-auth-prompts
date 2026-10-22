@@ -27,7 +27,7 @@ Item {
   IpcHandler {
     target: "ssh-askpass-seat"
     function status(): string {
-      return JSON.stringify({version: 2, completeContext: true, requestCleanup: true})
+      return JSON.stringify({version: 3, completeContext: true, requestCleanup: true, combinedApproval: true})
     }
   }
 
@@ -172,7 +172,7 @@ Item {
     // A new request replaces any unanswered one; tell its askpass it was cancelled.
     if (opened && replyPath && !submitted) reply("CANCEL")
     var m = String(p.mode || "pin")
-    mode = ["pin", "text", "touch", "confirm"].indexOf(m) === -1 ? "pin" : m
+    mode = ["pin", "text", "touch", "confirm", "approve-pin"].indexOf(m) === -1 ? "pin" : m
     prompt = boundedLines(p.prompt, 1700)
     label = bounded(p.label, 120)
     requestingMachine = bounded(p.requestingMachine, 120)
@@ -241,6 +241,7 @@ Item {
 
   function submitResponse() {
     if (touchMode || submitted || preview) return
+    if (mode === "approve-pin" && answerInput.text.length === 0) return
     submitted = true
     reply("OK:" + (mode === "confirm" ? "yes" : answerInput.text))
     answerInput.text = ""

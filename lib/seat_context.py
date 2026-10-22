@@ -19,7 +19,10 @@ from typing import TYPE_CHECKING
 
 import procs
 import settings
+from seat_pin import MAX_PIN, PinHandoff, PinState, wipe
 from textutil import clean
+
+PIN_IO_TIMEOUT = 1.0
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -92,7 +95,7 @@ def prompt_ui_ready() -> bool:
     try:
         result = subprocess.run([tool, "ssh-askpass-seat", "status"],
             capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=0.2, check=False)
-        return result.returncode == 0 and result.stdout.strip() == '{"version":2,"completeContext":true,"requestCleanup":true}'
+        return result.returncode == 0 and result.stdout.strip() == '{"version":3,"completeContext":true,"requestCleanup":true,"combinedApproval":true}'
     except OSError, ValueError, subprocess.TimeoutExpired:
         return False
 
@@ -151,11 +154,33 @@ class ContextStore:
             or Path(__file__).resolve().parent.parent / "bin/omarchy-ssh-askpass"
         )
         self._current: PromptContext | None = None
+        self.handoff: PinHandoff | None = None
+        self.phase: str = ""
 
     def set(self, context: PromptContext) -> None:
+        self.clear()
         self._current = context
 
+    def begin_pin(self, seq: int) -> None:
+        if self._current is None or self.handoff is not None:
+            raise ValueError("missing or repeated PIN request")
+        self.handoff = PinHandoff(self._current, seq)
+
+    def admission(self, phase: str) -> bool:
+        bank = self.handoff
+        if bank is None:
+            return True
+        if phase == "pin":
+            return bank.state is PinState.READY and time.monotonic() < bank.deadline
+        if phase in ("touch", "finish", "completed"):
+            return bank.admitted()
+        return bank.state is PinState.EMPTY
+
     def clear(self) -> None:
+        if self.handoff is not None:
+            self.handoff.cancel()
+        self.handoff = None
+        self.phase = ""
         self._current = None
 
     def lookup(
@@ -199,11 +224,8 @@ class ContextStore:
         cancelled: Callable[[], bool] | None = None,
     ) -> None:
         """Identity comes only from kernel peer credentials; clients send a request ID only."""
-        until = (
-            min(time.monotonic() + 0.2, deadline)
-            if deadline is not None
-            else time.monotonic() + 0.2
-        )
+        started = time.monotonic()
+        until = min(started + 0.2, deadline) if deadline is not None else started + 0.2
         stopped = cancelled or (lambda: False)
         connection.setblocking(False)
         try:
@@ -217,7 +239,15 @@ class ContextStore:
                 return
             raw = _exact(connection, size, until, stopped)
             value: Json = json.loads(raw)
-            if not isinstance(value, dict) or set(value) != {"v", "request"}:
+            if not isinstance(value, dict):
+                return
+            if set(value) == {"v", "request", "operation", "seq"}:
+                if raw != json.dumps({name: value[name] for name in ("v", "request", "operation", "seq")}, separators=(",", ":")).encode():
+                    return
+                pin_until = min(started + PIN_IO_TIMEOUT, deadline) if deadline is not None else started + PIN_IO_TIMEOUT
+                self._pin_operation(connection, value, peer_pid, pin_until, stopped)
+                return
+            if set(value) != {"v", "request"}:
                 return
             request = value.get("request")
             if (
@@ -248,6 +278,138 @@ class ContextStore:
             return
 
 
+    def _canonical_peer(self, pid: int) -> bool:
+        """Match the kernel executable and exact script invocation, never an argv substring."""
+        try:
+            executable = (Path(procs.PROC) / str(pid) / "exe").resolve(strict=True)
+            configured = self.askpass.resolve(strict=True)
+            argv = procs.cmdline(pid)
+            with configured.open("rb") as stream:
+                first = stream.readline(256)
+            if first.startswith(b"#!"):
+                interpreter = first[2:].decode("ascii").strip().split()
+                if not interpreter or not interpreter[0].startswith("/"):
+                    return False
+                expected = [*interpreter, str(self.askpass)]
+                return (executable == Path(interpreter[0]).resolve(strict=True)
+                        and argv[:len(expected)] == expected)
+            return executable == configured and bool(argv) and argv[0] == str(self.askpass)
+        except (OSError, ValueError):
+            return False
+
+    def _pin_operation(self, connection: socket.socket, value: dict[str, Json],
+                       pid: int, until: float, stopped: Callable[[], bool]) -> None:
+        request, operation, seq = value.get("request"), value.get("operation"), value.get("seq")
+        bank = self.handoff
+        peer = procs.stat(pid)
+        if (type(value.get("v")) is not int or value.get("v") != 1
+                or not isinstance(request, str) or type(seq) is not int
+                or bank is None or seq != bank.seq or peer is None
+                or self.lookup(pid, peer.start, request) is None or not self._canonical_peer(pid)):
+            return
+        # Authenticate every operation before touching the bank, including cancellation.
+        until = min(until, bank.deadline)
+        if stopped():
+            bank.cancel()
+            return
+        if operation == "offer" and self.phase == "confirm":
+            size = struct.unpack(">I", _exact(connection, 4, until, stopped))[0]
+            if not 0 < size <= MAX_PIN:
+                bank.cancel()
+                return
+            pin = _secret_exact(connection, size, until, stopped)
+            try:
+                if stopped() or self.lookup(pid, peer.start, request) is None:
+                    bank.cancel()
+                    return
+                bank.offer(pin, pid, peer.start)
+                _send(connection, b"1", until, stopped)
+            finally:
+                wipe(pin)
+        elif operation == "claim" and self.phase == "pin":
+            pin = bank.claim(pid, peer.start)
+            try:
+                until = min(until, bank.deadline)
+                _send(connection, struct.pack(">I", len(pin)), until, stopped)
+                _send(connection, pin, until, stopped)
+                if _exact(connection, 1, until, stopped) != b"1" or stopped():
+                    raise ValueError("PIN delivery cancelled")
+                bank.delivered()
+                _send(connection, b"1", until, stopped)
+            except (OSError, EOFError, ValueError):
+                bank.cancel()
+                raise
+            finally:
+                wipe(pin)
+        elif operation == "cancel":
+            bank.cancel()
+
+
+def pin_exchange(context: PromptContext, path: str, seq: int,
+                 pin: bytearray | None = None) -> bytearray | None:
+    """Raw PIN frames on the authenticated context socket; metadata contains no secret."""
+    result = bytearray()
+    until = min(context.deadline, time.monotonic() + PIN_IO_TIMEOUT)
+    try:
+        mode = Path(path).lstat()
+        agent = procs.stat(context.agent_pid)
+        if (agent is None or agent.start != context.agent_start
+                or not stat.S_ISSOCK(mode.st_mode) or mode.st_uid != os.getuid()
+                or mode.st_mode & 0o077):
+            return None
+        with socket.socket(socket.AF_UNIX) as connection:
+            connection.settimeout(PIN_IO_TIMEOUT)
+            connection.connect(path)
+            peer, uid, _ = struct.unpack("3i", connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+            if peer != agent.ppid or uid != os.getuid():
+                return None
+            connection.setblocking(False)
+            raw = json.dumps({"v": 1, "request": context.request_id,
+                "operation": "claim" if pin is None else "offer", "seq": seq}, separators=(",", ":")).encode()
+            _send(connection, struct.pack(">I", len(raw)) + raw, until, lambda: False)
+            if pin is not None:
+                if not 0 < len(pin) <= MAX_PIN or 0 in pin:
+                    return None
+                _send(connection, struct.pack(">I", len(pin)), until, lambda: False)
+                _send(connection, pin, until, lambda: False)
+            else:
+                size = struct.unpack(">I", _exact(connection, 4, until, lambda: False))[0]
+                if not 0 < size <= MAX_PIN:
+                    return None
+                result = _secret_exact(connection, size, until, lambda: False)
+                if 0 in result:
+                    wipe(result)
+                    return None
+                _send(connection, b"1", until, lambda: False)
+            if _exact(connection, 1, until, lambda: False) != b"1":
+                wipe(result)
+                return None
+            return result
+    except (OSError, EOFError, ValueError, struct.error):
+        wipe(result)
+        return None
+    finally:
+        if pin is not None:
+            wipe(pin)
+
+
+def _secret_exact(connection: socket.socket, size: int, deadline: float,
+                  cancelled: Callable[[], bool]) -> bytearray:
+    data = bytearray(size)
+    offset = 0
+    try:
+        while offset < size:
+            _ready(connection, deadline, cancelled)
+            count = connection.recv_into(memoryview(data)[offset:])
+            if not count:
+                raise EOFError("PIN peer disconnected")
+            offset += count
+        return data
+    except BaseException:
+        wipe(data)
+        raise
+
+
 def _ready(
     connection: socket.socket,
     deadline: float,
@@ -256,8 +418,10 @@ def _ready(
     writing: bool = False,
 ) -> None:
     while True:
+        if cancelled():
+            raise TimeoutError("context request cancelled or expired")
         remaining = deadline - time.monotonic()
-        if cancelled() or remaining <= 0:
+        if remaining <= 0:
             raise TimeoutError("context request cancelled or expired")
         readable, writable, _ = select.select(
             [] if writing else [connection],
@@ -266,6 +430,8 @@ def _ready(
             min(0.02, remaining),
         )
         if readable or writable:
+            if time.monotonic() >= deadline:
+                raise TimeoutError("context request expired during readiness wait")
             return
 
 
@@ -284,14 +450,14 @@ def _exact(
 
 def _send(
     connection: socket.socket,
-    data: bytes,
+    data: bytes | bytearray,
     deadline: float,
     cancelled: Callable[[], bool],
 ) -> None:
     sent = 0
     while sent < len(data):
         _ready(connection, deadline, cancelled, writing=True)
-        size = connection.send(data[sent:])
+        size = connection.send(memoryview(data)[sent:])
         if not size:
             raise EOFError("context client disconnected")
         sent += size

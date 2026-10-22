@@ -28,6 +28,7 @@ def capability() -> str:
         "seat_session_runtime.py",
         "seat_profiles.py",
         "seat_policy.py",
+        "seat_pin.py",
         "settings.py",
         "diagnostics.py",
         "seat_supervisor.py",

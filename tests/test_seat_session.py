@@ -115,7 +115,7 @@ elif sys.argv[1:3] == ['ssh-askpass-seat', 'status']:
         import time
         (root / 'admission-barrier').touch()
         time.sleep(.15)
-    print('{{"version":2,"completeContext":true,"requestCleanup":true}}')
+    print('{{"version":3,"completeContext":true,"requestCleanup":true,"combinedApproval":true}}')
 ''')
         launcher = path / 'launcher'
         script(launcher, f'''import os, pathlib, sys

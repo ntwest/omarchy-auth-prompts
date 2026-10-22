@@ -128,4 +128,9 @@ check(m.cancelCommand("/release/bin/auth-turn", "12", "345"), ["/release/bin/aut
   check(m.cancelCommand("/release/bin/auth-turn", "12", value), [], "unsafe cancellation start refused " + value)
 })
 check(m.cancelCommand("relative", "12", "345"), [], "only installed absolute launcher")
+
+check(m.placeholder("approve-pin", "", false), "PIN and approve SSH", "combined approval collects PIN")
+check(m.afterSubmit("approve-pin", "touch", true), {view: "touch", ms: 0}, "combined approval retains owned touch")
+check(m.showClear("approve-pin", false, "", true), false, "combined PIN is masked")
+
 console.log(passed + " askpass model tests pass")

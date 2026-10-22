@@ -177,12 +177,42 @@ os.execv({str(BUILD / 'omarchy-seat-agent')!r}, [{str(BUILD / 'omarchy-seat-agen
     loader = lab.path / "loader-wrapper"
     script(loader, f"import os,sys\nos.execv('/usr/bin/ssh-add',['/usr/bin/ssh-add','-S',{str(dummy)!r},*sys.argv[1:]])\n")
     askpass = lab.path / "askpass"
-    script(askpass, "import os,time\nprint('yes' if os.environ.get('SSH_ASKPASS_PROMPT') == 'confirm' else '1234')\n")
+    script(askpass, f"""import os,time,sys
+sys.path[:0]=[{str(REPO / 'lib')!r},{str(REPO / 'polkit-dialog')!r}]
+import askpass
+from askpass import main
+def record(name, outcome):
+    with open({str(lab.path / 'handoff-events')!r}, 'a') as log:
+        log.write(str(time.monotonic())+' '+str(os.getpid())+' '+name+' '+str(outcome)+'\\n')
+def observed(name):
+    old = getattr(askpass, name)
+    def call(*args, **kwargs):
+        record(name, 'begin')
+        result = old(*args, **kwargs)
+        record(name, result is not None if name in ('lookup_context','pin_exchange') else bool(result))
+        return result
+    setattr(askpass, name, call)
+for name in ('lookup_context','pin_exchange','prompt_ui_ready'):
+    observed(name)
+record('main', 'begin')
+sys.exit(main(sys.argv[1:]))
+""")
+    shell.write_text(shell.read_text() + "\nif sys.argv[1:3] == ['shell', 'summon']:\n    import os\n    payload=json.loads(sys.argv[-1])\n    if payload.get('mode')=='approve-pin' and os.fork()==0:\n        fd=os.open(os.devnull,os.O_RDWR);os.dup2(fd,1);os.dup2(fd,2)\n        with open(payload['reply'],'w') as fifo: fifo.write('OK:1234\\n')\n        os._exit(0)\n    print('ok')\n")
     job_cli = lab.path / "job-cli"
     script(job_cli, f'''import json,sys,pathlib
 sys.path[:0] = [{str(REPO / 'lib')!r}, {str(REPO / 'polkit-dialog')!r}]
 from seat_cli import main
 from seat_supervisor import SeatHooks
+from seat_context import ContextStore
+original_serve = ContextStore.serve
+def serve(self, *args, **kwargs):
+    import time
+    start = time.monotonic()
+    result = original_serve(self, *args, **kwargs)
+    with open({str(lab.path / 'handoff-events')!r}, 'a') as log:
+        log.write(str(time.monotonic())+' serve '+self.phase+' '+str(time.monotonic()-start)+' '+str(self.handoff.state if self.handoff else None)+'\\n')
+    return result
+ContextStore.serve = serve
 old = SeatHooks.phase
 def phase(self, context, phase):
     import dataclasses, os
@@ -207,6 +237,9 @@ os.execv({str(REPO / 'bin/ssh-seat-remote')!r}, [{str(REPO / 'bin/ssh-seat-remot
     finally:
         server.terminate()
         server.wait(timeout=3)
+        diagnostic = lab.path / "handoff-events"
+        if diagnostic.exists():
+            print(diagnostic.read_text())
 
 
 def job_cli(lab: Lab, label: str, *, command: list[str] | None = None, ttl: str = "15s") -> subprocess.Popen[str]:
@@ -222,7 +255,7 @@ def test_warm_jobs_authenticate_onward_only(signing_lab: Lab) -> None:
     for label in ("first", "second"):
         child = job_cli(lab, label)
         output, error = child.communicate(timeout=15)
-        assert child.returncode == 0, output + error
+        assert child.returncode == 0, (output + error, (lab.path / "contexts.log").read_text() if (lab.path / "contexts.log").exists() else "no context", (lab.path / "ui.log").read_text() if (lab.path / "ui.log").exists() else "no UI")
     assert lab.count("master-start") == 1
     assert (lab.path / "sshd.log").read_text().count("Accepted publickey") == 1
     assert (lab.path / "destination.log").read_text().count("Accepted publickey") == 2
@@ -230,6 +263,13 @@ def test_warm_jobs_authenticate_onward_only(signing_lab: Lab) -> None:
     assert len({row["socket"] for row in remote}) == 2
     assert len({row["profile"] for row in remote}) == 2
     assert all(not Path(row["socket"]).parent.exists() for row in remote)
+
+    cards = [json.loads(line) for line in (lab.path / "ui.log").read_text().splitlines()]
+    modes = [card["mode"] for card in cards if "mode" in card]
+    assert modes == ["approve-pin", "touch", "approve-pin", "touch"]
+    approvals = [card for card in cards if card.get("mode") == "approve-pin"]
+    assert len({card["requestKey"] for card in approvals}) == 2
+    assert all(card["verified"] and card["seatDetails"] and card["cancelSeq"] for card in approvals)
 
 
 def test_parallel_jobs_keep_distinct_signers(signing_lab: Lab) -> None:
@@ -283,7 +323,7 @@ def test_independent_job_cleanup_preserves_session(signing_lab: Lab, cause: str)
         # Stall the private provider after the prepare/pin callback so the prompt
         # and signing turn remain live while the controller is stopped or killed.
         text = (lab.path / "askpass").read_text()
-        (lab.path / "askpass").write_text(text.replace("print(", "if os.environ.get('SSH_ASKPASS_PROMPT') != 'confirm': time.sleep(20)\nprint("))
+        (lab.path / "askpass").write_text(text.replace("sys.exit(main", "if os.environ.get('SSH_ASKPASS_PROMPT') != 'confirm': time.sleep(20)\nsys.exit(main"))
     child = job_cli(lab, "faulted job", command=["/usr/bin/python3", "-c", "import os; os.write(1,b'x'*2000000)"], ttl="4s")
     assert wait_for(lambda: (lab.path / "contexts.log").exists() and
                     ('"phase": "pin"' in (lab.path / "contexts.log").read_text() if cause != "blocked-output" else True), 5)
@@ -572,3 +612,13 @@ def test_guardian_rechecks_pid_start_before_signalling(session: Lab, monkeypatch
         if sibling.poll() is None:
             sibling.terminate()
         sibling.wait(timeout=3)
+
+
+def test_warm_handoff_tolerates_bounded_status_latency(signing_lab: Lab) -> None:
+    """Several healthy status checks must fit one raw handoff transaction."""
+    lab = signing_lab
+    shell = lab.path / 'shell'
+    shell.write_text(shell.read_text().replace("    state = (root / 'lock').read_text()", "    import time\n    time.sleep(0.025)\n    state = (root / 'lock').read_text()"))
+    child = job_cli(lab, 'bounded status latency')
+    output, error = child.communicate(timeout=15)
+    assert child.returncode == 0, output + error
