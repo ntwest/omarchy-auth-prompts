@@ -135,6 +135,14 @@ def _refuse_batch_mode(ssh: procs.Proc, resolved: Mapping[str, str], fallback_la
     _stop_ssh(ssh.pid, ssh.start)
 
 
+def _unsafe_batch_mode(ssh: procs.Proc) -> bool:
+    """Whether this SSH could consume terminal keystrokes instead of showing its Askpass UI."""
+    if ssh.tty_nr == 0:
+        return False
+    known, askpass_require = procs.environ_value_current(ssh, "SSH_ASKPASS_REQUIRE")
+    return known and (askpass_require or "").lower() != "force"
+
+
 def _gate(fallback_label: str, tl: TurnList, turn_timeout: float) -> None:
     ssh = find_ssh(os.getpid())
     if ssh is None:
@@ -144,16 +152,20 @@ def _gate(fallback_label: str, tl: TurnList, turn_timeout: float) -> None:
         return
     if ssh_args.explicit_batch_mode_yes(argv):
         resolved = resolve(argv)
-        if not control_master_alive(resolved):
+        if control_master_alive(resolved):
+            return
+        if _unsafe_batch_mode(ssh):
             _refuse_batch_mode(ssh, resolved, fallback_label)
-        return
+            return
     if tl.find_pid(ssh.pid, ssh.start) is not None or ancestor_holds_turn(tl, ssh):
         return
     resolved = resolve(argv)
     if resolved.get("batchmode", "").lower() == "yes":
-        if not control_master_alive(resolved):
+        if control_master_alive(resolved):
+            return
+        if _unsafe_batch_mode(ssh):
             _refuse_batch_mode(ssh, resolved, fallback_label)
-        return
+            return
     if control_master_alive(resolved):
         return
     label = label_for(resolved, fallback_label)

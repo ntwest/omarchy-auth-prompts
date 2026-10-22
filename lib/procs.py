@@ -19,6 +19,7 @@ class Proc:
     state: str
     start: int  # field 22 of stat: clock ticks after boot
     comm: str
+    tty_nr: int = 0  # field 7 of stat: controlling terminal device number
 
 
 def _read(pid: int, name: str) -> str | None:
@@ -35,7 +36,8 @@ def stat(pid: int) -> Proc | None:
     try:
         comm = raw[raw.index("(") + 1 : raw.rindex(")")]
         fields = raw[raw.rindex(")") + 2 :].split()  # the name may contain spaces and ")"
-        return Proc(pid=pid, ppid=int(fields[1]), state=fields[0], start=int(fields[19]), comm=comm)
+        return Proc(pid=pid, ppid=int(fields[1]), state=fields[0], start=int(fields[19]), comm=comm,
+                    tty_nr=int(fields[4]))
     except (ValueError, IndexError):
         return None
 
@@ -122,17 +124,42 @@ def holds_open(path: Path) -> bool:
     return False
 
 
-def environ_value(pid: int, name: str) -> str | None:
-    """One variable of a process's starting environment (own processes only; else None)."""
-    try:
-        raw = (Path(PROC) / str(pid) / "environ").read_bytes()
-    except OSError:
-        return None
+def _environ_value(raw: bytes, name: str) -> str | None:
+    """One named value from a NUL-separated process environment."""
     prefix = name.encode() + b"="
     for item in raw.split(b"\0"):
         if item.startswith(prefix):
             return item[len(prefix) :].decode(errors="replace")
     return None
+
+
+def _environ(pid: int) -> bytes | None:
+    try:
+        return (Path(PROC) / str(pid) / "environ").read_bytes()
+    except OSError:
+        return None
+
+
+def environ_value(pid: int, name: str) -> str | None:
+    """One variable of a process's starting environment (own processes only; else None)."""
+    raw = _environ(pid)
+    return _environ_value(raw, name) if raw is not None else None
+
+
+def environ_value_current(proc: Proc, name: str) -> tuple[bool, str | None]:
+    """Whether `proc` still names one process, and one environment value when it does.
+
+    PID reuse or an unreadable environment leaves the caller without a value, rather than reading
+    configuration from a different process.
+    """
+    before = stat(proc.pid)
+    if before is None or before.start != proc.start:
+        return False, None
+    raw = _environ(proc.pid)
+    after = stat(proc.pid)
+    if raw is None or after is None or after.start != proc.start:
+        return False, None
+    return True, _environ_value(raw, name)
 
 
 @dataclass

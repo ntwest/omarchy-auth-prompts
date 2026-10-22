@@ -11,8 +11,8 @@ if TYPE_CHECKING:
 
 
 def test_stat_parses_a_name_with_spaces_and_parens(fake: FakeSystem) -> None:
-    fake.process(10, "a (b) c", start_ticks=250, ppid=3, state="R")
-    assert procs.stat(10) == procs.Proc(pid=10, ppid=3, state="R", start=250, comm="a (b) c")
+    fake.process(10, "a (b) c", start_ticks=250, ppid=3, state="R", tty_nr=-123)
+    assert procs.stat(10) == procs.Proc(pid=10, ppid=3, state="R", start=250, comm="a (b) c", tty_nr=-123)
     assert procs.stat(11) is None
 
 
@@ -38,6 +38,15 @@ def test_cmdline_uid_cgroup_wchan_environ(fake: FakeSystem) -> None:
     assert procs.cmdline(31) == []
     assert procs.uid(31) is None
     assert procs.environ_value(31, "A") is None
+
+
+def test_current_environment_value_rejects_pid_reuse(fake: FakeSystem) -> None:
+    fake.process(30, "ssh", start_ticks=100, env={"SSH_ASKPASS_REQUIRE": "force"})
+    before = procs.stat(30)
+    assert before is not None
+    assert procs.environ_value_current(before, "SSH_ASKPASS_REQUIRE") == (True, "force")
+    fake.process(30, "ssh", start_ticks=101)
+    assert procs.environ_value_current(before, "SSH_ASKPASS_REQUIRE") == (False, None)
 
 
 def test_tree_and_scan(fake: FakeSystem) -> None:

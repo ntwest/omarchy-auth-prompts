@@ -89,10 +89,7 @@ four routes, two successive jobs per destination, direct laptop baselines and tr
 Physical acceptance remains pending. The [reuse design](plans/ssh-seat-signing-reuse-design.md)
 describes the connection and PIN handoff boundaries.
 
-The source also refuses ordinary `BatchMode=yes` SSH when no live ControlMaster exists, before
-queuing or prompting. Open the ordinary connection with plain SSH first; a BatchMode client can
-then use that live master. This behavior awaits rollout too. Enabling herdr integration or adding
-its requested connection-opening hotkey remains separate work.
+The source refuses `BatchMode=yes` SSH without a live ControlMaster only when the SSH process owns a controlling terminal and its own `SSH_ASKPASS_REQUIRE` is not `force`. This keeps terminal keystrokes out of a PIN prompt. Detached SSH and calls that force Askpass queue normally. For terminal-owned BatchMode SSH, open the ordinary connection with plain SSH first; the BatchMode client can then use the live master. Herdr’s controlling-terminal handling remains separate owner work, and this gate never retries a connection. This behavior still awaits rollout. Enabling herdr integration or adding its requested connection-opening hotkey also remains separate work.
 
 ## One turn for every prompt
 

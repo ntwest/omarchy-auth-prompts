@@ -15,6 +15,7 @@ import os
 import shutil
 import socket
 import subprocess
+import sys
 import tempfile
 import time
 from dataclasses import dataclass
@@ -111,6 +112,41 @@ def stub(path: Path, text: str) -> str:
     return str(path)
 
 
+PTY_SSH = (
+    "import fcntl,os,sys,termios\n"
+    "fd=int(sys.argv[1])\n"
+    "os.setsid()\n"
+    "fcntl.ioctl(fd,termios.TIOCSCTTY,0)\n"
+    "os.dup2(fd,0);os.dup2(fd,1);os.dup2(fd,2)\n"
+    "os.execv(sys.argv[2],sys.argv[2:])\n"
+)
+
+
+def pty_ssh(lab: Lab, *args: str, env: dict[str, str]) -> tuple[int, str]:
+    """Run SSH in a fresh session that owns a private controlling terminal."""
+    master, slave = os.openpty()
+    command = [sys.executable, "-I", "-c", PTY_SSH, str(slave), "/usr/bin/ssh", "-F", str(lab.config), *args]
+    process = subprocess.Popen(command, env=env, pass_fds=(slave,), close_fds=True)
+    os.close(slave)
+    try:
+        returncode = process.wait(timeout=30)
+        chunks: list[bytes] = []
+        while True:
+            try:
+                chunk = os.read(master, 4096)
+            except OSError:
+                break
+            if not chunk:
+                break
+            chunks.append(chunk)
+    finally:
+        os.close(master)
+        if process.poll() is None:
+            process.kill()
+            process.wait()
+    return returncode, b"".join(chunks).decode(errors="replace")
+
+
 @pytest.fixture
 def lab(tmp_path: Path) -> Iterator[Lab]:
     if not SSHD.exists():
@@ -150,13 +186,35 @@ def test_one_turn_per_connection_released_when_ssh_exits(lab: Lab) -> None:
     assert wait_for(lambda: lab.entries() == [], 3)          # ssh exited: no grace needed
 
 
-def test_batch_mode_cold_connection_refuses_without_turn(lab: Lab) -> None:
-    done = lab.ssh("-o", "BatchMode=yes", "lab", "true")
-    assert done.returncode != 0
-    assert "open the connection with plain ssh first" in done.stderr
+def test_batch_mode_without_tty_queues_with_askpass(lab: Lab) -> None:
+    askpass = stub(lab.dir / "askpass", "#!/bin/sh\nexit 1\n")
+    done = lab.ssh("-o", "BatchMode=yes", "lab", "true", env={**lab.env, "SSH_ASKPASS": askpass})
+    assert done.returncode == 0, done.stderr
+    assert len(lab.registrations()) == 1
+    assert wait_for(lambda: lab.entries() == [], 3)
+
+
+def test_batch_mode_with_controlling_tty_refuses_without_turn(lab: Lab) -> None:
+    returncode, output = pty_ssh(lab, "-o", "BatchMode=yes", "lab", "true", env=lab.env)
+    assert returncode != 0
+    assert "open the connection with plain ssh first" in output
     assert lab.registrations() == []
     assert lab.entries() == []
-    assert not (lab.dir / "notified").exists()
+
+
+def test_batch_mode_with_controlling_tty_and_forced_askpass_queues(lab: Lab) -> None:
+    askpass = stub(lab.dir / "askpass", "#!/bin/sh\nexit 1\n")
+    returncode, output = pty_ssh(
+        lab,
+        "-o",
+        "BatchMode=yes",
+        "lab",
+        "true",
+        env={**lab.env, "SSH_ASKPASS": askpass, "SSH_ASKPASS_REQUIRE": "force"},
+    )
+    assert returncode == 0, output
+    assert len(lab.registrations()) == 1
+    assert wait_for(lambda: lab.entries() == [], 3)
 
 
 def test_dash_G_dash_O_and_options_after_the_destination_take_no_turn(lab: Lab) -> None:
@@ -178,6 +236,28 @@ def test_control_master_client_takes_no_turn(lab: Lab) -> None:
         cm = ["-o", "ControlMaster=auto", "-o", f"ControlPath={short}/%C", "-o", "ControlPersist=30"]
         assert lab.ssh(*cm, "-fN", "lab").returncode == 0
         assert lab.ssh(*cm, "-o", "BatchMode=yes", "lab", "true").returncode == 0
+        lab.ssh(*cm, "-O", "exit", "lab")
+        assert len(lab.registrations()) == 1
+    finally:
+        shutil.rmtree(short, ignore_errors=True)
+
+
+def test_control_master_client_with_tty_and_forced_askpass_takes_no_turn(lab: Lab) -> None:
+    short = tempfile.mkdtemp(dir="/tmp")
+    try:
+        cm = ["-o", "ControlMaster=auto", "-o", f"ControlPath={short}/%C", "-o", "ControlPersist=30"]
+        assert lab.ssh(*cm, "-fN", "lab").returncode == 0
+        askpass = stub(lab.dir / "askpass", "#!/bin/sh\nexit 1\n")
+        returncode, output = pty_ssh(
+            lab,
+            *cm,
+            "-o",
+            "BatchMode=yes",
+            "lab",
+            "true",
+            env={**lab.env, "SSH_ASKPASS": askpass, "SSH_ASKPASS_REQUIRE": "force"},
+        )
+        assert returncode == 0, output
         lab.ssh(*cm, "-O", "exit", "lab")
         assert len(lab.registrations()) == 1
     finally:
