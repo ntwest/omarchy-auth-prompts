@@ -117,6 +117,23 @@ check(m.placeholder("confirm", "", false), "Enter to approve · Escape to cancel
         {text: "Laptop → ntw@Basement · Key: owner · Seat: Main · Job: ab · Expires: tomorrow", level: "text"}, phase + " retains complete context")
 })
 check(m.cardMessages({requestingMachine: "Main"}), [{text: "Requesting machine: Main", level: "text"}], "ordinary outer requester")
+const seatLabel = "Main → ntw@Basement · Key: Owner 0406 · Seat: Laptop · Job: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa · Expires: 2026-10-22 12:00:00 EDT · Submitted description: hostname"
+const seatLines = [
+  {text: "Main → ntw@Basement", level: "route"},
+  {text: "Approve on Laptop · Key: Owner 0406", level: "text"},
+  {text: "Submitted description: hostname", level: "text"},
+  {text: "Expires: 2026-10-22 12:00:00 EDT\nJob: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", level: "metadata"}
+]
+;["confirm", "pin", "touch", "retry", "wait"].forEach(function(phase) {
+  check(m.cardMessages({keyView: phase === "touch", seatDetails: seatLabel}), seatLines,
+        phase + " separates complete seat context into readable lines")
+})
+check(m.cardMessages({seatDetails: seatLabel + " · Job: misleading <b>text</b>"})[2],
+      {text: "Submitted description: hostname · Job: misleading <b>text</b>", level: "text"},
+      "description separators and markup stay literal description text")
+check(m.cardMessages({seatDetails: seatLabel.replace("Owner 0406", "Owner · 0406")}),
+      [{text: seatLabel.replace("Owner 0406", "Owner · 0406"), level: "text"}],
+      "ambiguous context keeps its full original text")
 check(m.closeMatches("aaaaaaaaaaaa", "aaaaaaaaaaaa"), true, "close own card")
 check(m.closeMatches("bbbbbbbbbbbb", "aaaaaaaaaaaa"), false, "stale cleanup preserves next card")
 check(m.closeMatches("", ""), false, "empty cleanup cannot close ordinary card")

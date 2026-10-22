@@ -155,6 +155,27 @@ function previewQueue(entries) {
   return Array.isArray(entries) ? nextLine(entries) : ""
 }
 
+// Reflow the existing context for display only. Ambiguous or older labels stay intact.
+function seatMessages(details) {
+  var text = String(details)
+  var marker = " · Submitted description: "
+  var at = text.indexOf(marker)
+  var fields = at < 0 ? [] : text.substring(0, at).split(" · ")
+  if (fields.length !== 5 || !fields[0] ||
+      fields[1].indexOf("Key: ") !== 0 || fields[1].length <= 5 ||
+      fields[2].indexOf("Seat: ") !== 0 || fields[2].length <= 6 ||
+      !/^Job: [0-9a-f]{32}$/.test(fields[3]) ||
+      fields[4].indexOf("Expires: ") !== 0 || fields[4].length <= 9 ||
+      at + marker.length === text.length)
+    return [{text: text, level: "text"}]
+  return [
+    {text: fields[0], level: "route"},
+    {text: "Approve on " + fields[2].substring(6) + " · " + fields[1], level: "text"},
+    {text: "Submitted description: " + text.substring(at + marker.length), level: "text"},
+    {text: fields[4] + "\n" + fields[3], level: "metadata"}
+  ]
+}
+
 // What the card says besides its field or icon, in one box under the card (the card itself keeps
 // two fixed sizes, the icon square and the input field): the touch or waiting line on the icon
 // card and a fingerprint key's tries under it, the PIN tries, the prompt's detail (host,
@@ -163,7 +184,7 @@ function previewQueue(entries) {
 function cardMessages(o) {
   o = o || {}
   var out = []
-  if (o.seatDetails) out.push({text: String(o.seatDetails), level: "text"})
+  if (o.seatDetails) out = seatMessages(o.seatDetails)
   else if (o.requestingMachine) out.push({text: "Requesting machine: " + String(o.requestingMachine), level: "text"})
   if (o.keyView && o.hint) out.push({text: String(o.hint), level: "muted"})
   if (o.keyView && o.finger && o.finger.level !== "none" && o.finger.text)

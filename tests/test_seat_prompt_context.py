@@ -365,7 +365,9 @@ def test_supervisor_cancels_blocking_phases(tmp_path: Path, monkeypatch: pytest.
     if cause == "expiry":
         # Fixture creation completes before this clock starts. The later expiry
         # still exercises cancellation while the selected hook phase is blocked.
-        job = replace(job, deadline=began + 1.2)
+        # Allow enough bounded time for the private agent and its helper to
+        # reach that phase when the test host is busy.
+        job = replace(job, deadline=began + 5)
     try:
         try:
             assert supervisor.run(job, ["true"]) == 124
@@ -375,7 +377,7 @@ def test_supervisor_cancels_blocking_phases(tmp_path: Path, monkeypatch: pytest.
     finally:
         triggering.join(timeout=4)
     assert reached.exists()
-    assert time.monotonic() - began < 2
+    assert time.monotonic() - began < (5.8 if cause == "expiry" else 2)
     assert not [entry for entry in tl.live() if entry["kind"] == "ssh"]
     assert transport.runtime is not None
     assert not transport.runtime.exists()

@@ -532,13 +532,13 @@ Item {
             width: messageColumn.width
             textFormat: Text.PlainText
             text: modelData.text
-            horizontalAlignment: modelData.level === "text" ? Text.AlignLeft : Text.AlignHCenter
+            horizontalAlignment: ["text", "route", "metadata"].indexOf(modelData.level) !== -1 ? Text.AlignLeft : Text.AlignHCenter
             wrapMode: Text.WrapAtWordBoundaryOrAnywhere
             color: modelData.level === "error" || modelData.level === "warn" ? Color.polkit.textError : root.foreground
-            opacity: modelData.level === "muted" ? 0.66 : 1
-            font.bold: modelData.level === "error"
+            opacity: modelData.level === "muted" || modelData.level === "metadata" ? 0.66 : 1
+            font.bold: modelData.level === "error" || modelData.level === "route"
             font.family: root.fontFamily
-            font.pixelSize: modelData.level === "text" ? Style.font.bodySmall : Style.font.body
+            font.pixelSize: modelData.level === "text" || modelData.level === "metadata" ? Style.font.bodySmall : Style.font.body
           }
         }
       }
