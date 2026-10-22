@@ -227,6 +227,16 @@ def test_launch_explains_signature_budget_and_session_expiry(tmp_path: Path, mon
 
     monkeypatch.setattr(type(config), "validate_local_seat", local)
     monkeypatch.setattr(SeatSupervisor, "run", run)
+    import time
+
+    from seat_agent_wire import RequesterBinding
+    from seat_policy import SeatRoster
+    from seat_session import SessionLease, SessionManager
+    lease = SessionLease("a" * 32, tmp_path / "control", tmp_path / "mux", 1, 1,
+                         time.monotonic() + 600, "b" * 64, RequesterBinding(b"", config.resolve("laptop").fingerprint))
+    def find(self: SessionManager, current: SeatRoster, on: str) -> SessionLease:
+        return lease
+    monkeypatch.setattr(SessionManager, "find", find)
     assert seat_cli.main(["--on", "laptop", "--to", "ntw@main", "--label", "copy", "--", "true"]) == 0
     output = capfd.readouterr().err
     assert "issued signatures" in output

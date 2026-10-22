@@ -14,6 +14,7 @@ import subprocess
 import tempfile
 import threading
 import time
+from contextlib import ExitStack
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol
@@ -201,7 +202,7 @@ def seat_unlocked() -> bool:
         return False
 
 
-def _close_prompt(identity: str) -> None:
+def close_prompt(identity: str) -> None:
     """Called after notifier/agent cleanup, while still holding the shared turn."""
     fifo = reply_fifo(identity)
     try:
@@ -231,6 +232,7 @@ class SeatHooks:
         self.stopped: bool = False
         self.external_cancel: Callable[[], bool] = lambda: False
         self.pin_seen: bool = False
+        self.cleanup_runtime: Path | None = None
 
     def bind(self, cancelled: Callable[[], bool]) -> None:
         self.external_cancel = cancelled
@@ -262,6 +264,12 @@ class SeatHooks:
             if owner is None:
                 return False
             self.context = context
+            if self.cleanup_runtime is not None:
+                # Publish before admission: the independent guardian can close the
+                # exact card even if another queue reader prunes a dead owner.
+                marker = self.cleanup_runtime / ("request-" + context.request_id)
+                descriptor = os.open(marker, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+                os.close(descriptor)
             entry = self.turns.register("ssh", context.agent_pid, context.label(), context.requester,
                                         requesting_machine=context.requester,
                                         seat_context=json.dumps(asdict(context), separators=(",", ":")),
@@ -295,10 +303,12 @@ class SeatHooks:
 
     def _release(self) -> None:
         if self.context is not None:
-            _close_prompt(delegated_identity(self.context))
+            close_prompt(delegated_identity(self.context))
         if self.seq is not None:
             self.turns.remove(self.seq)
         self.seq = None
+        if self.context is not None and self.cleanup_runtime is not None:
+            (self.cleanup_runtime / ("request-" + self.context.request_id)).unlink(missing_ok=True)
         self.context = None
         self.pin_seen = False
 
@@ -357,7 +367,7 @@ class OuterTurn:
 
     def close(self) -> None:
         if self.seq is not None:
-            _close_prompt(outer_identity(self.context.job_id, self.context.pid, self.context.start))
+            close_prompt(outer_identity(self.context.job_id, self.context.pid, self.context.start))
         if self.seq is not None:
             self.turns.remove(self.seq)
         self.seq = None
@@ -570,6 +580,18 @@ class SeatSupervisor:
         self.cancelled = True
 
     def run(self, policy: JobPolicy, command: list[str]) -> int:
+        # Import locally: the transport uses OwnedProcess, while the guardian uses
+        # the prompt cleanup API. Unit-only transports keep their direct test seam.
+        from seat_job_runtime import run_guarded
+        from seat_remote import SeatTransport
+        if isinstance(self.transport, SeatTransport):
+            if threading.current_thread() is not threading.main_thread():
+                raise RuntimeError("guarded jobs must start on the main thread")
+            return run_guarded(policy, lambda runtime: self._run(policy, command, runtime),
+                               self.transport.session_alive, self._interrupted)
+        return self._run_signalled(policy, command)
+
+    def _run_signalled(self, policy: JobPolicy, command: list[str]) -> int:
         if threading.current_thread() is not threading.main_thread():
             return self._run(policy, command)
 
@@ -588,7 +610,7 @@ class SeatSupervisor:
             for sig, handler in previous.items():
                 signal.signal(sig, handler)
 
-    def _run(self, policy: JobPolicy, command: list[str]) -> int:
+    def _run(self, policy: JobPolicy, command: list[str], guarded_runtime: Path | None = None) -> int:
         quote_command(command)
         transport = self.transport
         if transport is None:
@@ -619,6 +641,9 @@ class SeatSupervisor:
                 "seat runtime directory must be private and owned by this user"
             )
         (root / ".nobackup").touch()
+        if guarded_runtime is not None:
+            return self._run_private(policy, command, transport, guarded_runtime,
+                                     agent_tool, add_tool, askpass, handle)
         with tempfile.TemporaryDirectory(prefix="seat-", dir=root) as temporary:
             runtime = Path(temporary)
             (runtime / ".nobackup").touch()
@@ -713,6 +738,7 @@ class SeatSupervisor:
                 return self.cancelled or _callback_lost(parent) or identity.exited() or (remote_owner is not None and remote_owner.exited())
 
             if isinstance(self.hooks, SeatHooks):
+                self.hooks.cleanup_runtime = runtime
                 self.hooks.bind(unavailable)
             session = HookSession(
                 policy,
@@ -884,19 +910,18 @@ class SeatSupervisor:
                                 raise RuntimeError("private seat agent callback disconnected during reply") from error
                             parent.setblocking(False)
         finally:
-            # Stop job/key loader first; kill agent and notifier descendants before releasing turn.
-            for process in reversed(owned):
-                process.stop()
-            transport.close()
-            if session is not None:
-                session.close()
-            else:
-                self.hooks.cancel()
-            if remote_owner is not None:
-                for stream in (remote_owner.process.stdin, remote_owner.process.stdout):
-                    if stream is not None:
-                        stream.close()
-            selector.close()
-            parent.close()
-            child.close()
-            listener.close()
+            # Every cleanup runs even if a dead session refuses its final RPC.
+            # Kill all process groups before closing cards and releasing the turn.
+            with ExitStack() as cleanup:
+                cleanup.callback(listener.close)
+                cleanup.callback(child.close)
+                cleanup.callback(parent.close)
+                cleanup.callback(selector.close)
+                if remote_owner is not None:
+                    for stream in (remote_owner.process.stdin, remote_owner.process.stdout):
+                        if stream is not None:
+                            cleanup.callback(stream.close)
+                cleanup.callback(session.close if session is not None else self.hooks.cancel)
+                cleanup.callback(transport.close)
+                for process in owned:
+                    cleanup.callback(process.stop)

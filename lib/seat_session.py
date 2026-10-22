@@ -8,6 +8,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import secrets
 import select
 import signal
@@ -16,7 +17,7 @@ import stat
 import struct
 import subprocess
 import time
-from contextlib import contextmanager, suppress
+from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, final
@@ -24,7 +25,7 @@ from typing import TYPE_CHECKING, final
 import procs
 import settings
 from diagnostics import DiagnosticRelay, emit
-from seat_agent_wire import CaptureEndpoint, EmptyAgent, RequesterBinding
+from seat_agent_wire import CaptureEndpoint, EmptyAgent, JobAgentRelay, RequesterBinding
 from seat_policy import (
     DestinationPin,
     HostPin,
@@ -35,7 +36,8 @@ from seat_policy import (
     duration,
     quote_command,
 )
-from seat_session_protocol import capability, session_frame
+from seat_profiles import RemoteProfile, require_socket
+from seat_session_protocol import capability, mux_argv, session_frame
 from seat_session_runtime import ProcessIdentity, SessionWatchdog
 from seat_supervisor import seat_unlocked
 
@@ -169,6 +171,59 @@ class SessionManager:
                     time.sleep(0.02)
                 return
         raise ValueError("unknown reusable session")
+
+    def register_job(self, lease: SessionLease, policy: JobPolicy, agent_socket: Path,
+                     owner_pid: int, owner_start: int) -> str:
+        token = secrets.token_hex(16)
+        request: dict[str, Json] = {
+            "operation": "register", "job": token, "policy_id": policy.job_id,
+            "owner_pid": owner_pid, "owner_start": owner_start,
+            "agent_socket": str(agent_socket), "deadline": min(policy.deadline, lease.deadline),
+            "seat": _host_spec(policy.seat), "requester": _host_spec(policy.requester),
+            "key": policy.key.public_key, "profile": RemoteProfile.for_job(policy).encode().decode(),
+            "users": [pin.user for pin in policy.destinations],
+        }
+        try:
+            self._job_rpc(lease, request)
+        except BaseException:
+            self.cancel_job(lease, token)
+            raise
+        return token
+
+    def attach_job(self, lease: SessionLease, job_id: str, pid: int, start: int) -> None:
+        self._job_rpc(lease, {"operation": "attach", "job": job_id, "pid": pid, "start": start})
+
+    def forward_job(self, lease: SessionLease, job_id: str, remote_socket: Path) -> None:
+        self._job_rpc(lease, {"operation": "forward", "job": job_id, "socket": str(remote_socket)})
+
+    def check_job(self, lease: SessionLease, job_id: str) -> None:
+        self._job_rpc(lease, {"operation": "check", "job": job_id})
+
+    def cancel_job(self, lease: SessionLease, job_id: str) -> None:
+        # If the owner has already died, its watchdog tears down the complete master.
+        # A surviving owner must acknowledge cancellation; never report success on timeout.
+        if not lease.mux_path.exists() and not procs.alive(lease.master_pid, lease.master_start):
+            return
+        self._job_rpc(lease, {"operation": "cancel", "job": job_id})
+
+    def _job_rpc(self, lease: SessionLease, fields: dict[str, Json]) -> None:
+        fields = {**fields, "lease": _lease_bytes(lease).decode()}
+        raw = b"J" + json.dumps(fields, sort_keys=True, separators=(",", ":")).encode()
+        if len(raw) > 65536:
+            raise ValueError("oversize job registration")
+        metadata = lease.mux_path.lstat()
+        if lease.mux_path.is_symlink() or not stat.S_ISSOCK(metadata.st_mode) or metadata.st_uid != os.getuid() or metadata.st_mode & 0o077:
+            raise ValueError("unsafe session owner socket")
+        with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as client:
+            client.settimeout(2)
+            client.connect(str(lease.mux_path))
+            _, uid, _ = struct.unpack("3i", client.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+            if uid != os.getuid():
+                raise ValueError("session owner UID mismatch")
+            client.sendall(raw)
+            reply = client.recv(1024)
+            if reply != b"1":
+                raise RuntimeError("session job request refused: " + reply[1:].decode(errors="replace"))
 
     def record_path(self, identity_digest: str) -> Path:
         if len(identity_digest) != 64 or any(ch not in "0123456789abcdef" for ch in identity_digest):
@@ -717,13 +772,136 @@ def _read_message(fd: int, expected: bytes, deadline: float, cancelled: Callable
         raise ValueError("session helper readiness/capability mismatch")
 
 
+@dataclass(slots=True)
+class OwnedJob:
+    token: str
+    owner_pid: int
+    owner_start: int
+    deadline: float
+    relay: JobAgentRelay
+    channel_fd: int | None = None
+    remote_socket: Path | None = None
+
+    def alive(self) -> bool:
+        return time.monotonic() < self.deadline and procs.alive(self.owner_pid, self.owner_start)
+
+    def close(self, lease: SessionLease, requester: str) -> None:
+        with ExitStack() as cleanup:
+            cleanup.callback(self.relay.close)
+            if self.channel_fd is not None:
+                cleanup.callback(os.close, self.channel_fd)
+                with suppress(ProcessLookupError):
+                    signal.pidfd_send_signal(self.channel_fd, signal.SIGTERM)
+            if self.remote_socket is not None and procs.alive(lease.master_pid, lease.master_start):
+                try:
+                    _forward(lease, requester, self.remote_socket, self.relay.path, cancel=True)
+                except (OSError, RuntimeError, subprocess.SubprocessError) as error:
+                    # Relay closure revokes signing even if the mux cancel is unavailable.
+                    emit(f"ssh-seat-session: forward cleanup: {error}")
+
+
+def _forward(lease: SessionLease, requester: str, remote: Path, local: Path, *, cancel: bool = False) -> None:
+    ssh = settings.tool("seat-ssh")
+    if ssh is None:
+        raise RuntimeError("isolated SSH unavailable")
+    result = subprocess.run([*mux_argv(ssh, lease.control_path, requester), "-o", "ExitOnForwardFailure=yes", "-o", "StreamLocalBindUnlink=no", "-O", "cancel" if cancel else "forward", "-R", f"{remote}:{local}", "--", requester],
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+        timeout=0.5, check=False)
+    if result.returncode != 0:
+        raise RuntimeError("remote Unix forward failed: " + result.stderr.decode(errors="replace"))
+
+
+def _register_job(owned: OwnedSession, roster: SeatRoster, on: str,
+                  data: dict[str, Json], peer_pid: int, token: str) -> OwnedJob:
+    expected = {"operation", "job", "lease", "policy_id", "owner_pid", "owner_start",
+                "agent_socket", "deadline", "seat", "requester", "key", "profile", "users"}
+    if set(data) != expected:
+        raise ValueError("invalid job registration fields")
+    pid, start, deadline, agent, profile_raw, policy_id = (data[name] for name in
+        ("owner_pid", "owner_start", "deadline", "agent_socket", "profile", "policy_id"))
+    if (type(pid) is not int or pid != peer_pid or type(start) is not int or not procs.alive(pid, start)
+            or not isinstance(deadline, float) or not math.isfinite(deadline)
+            or not time.monotonic() < deadline <= owned.lease.deadline
+            or not isinstance(agent, str) or not isinstance(profile_raw, str)
+            or not isinstance(policy_id, str) or re.fullmatch("[0-9a-f]{32}", policy_id) is None):
+        raise ValueError("invalid job owner or deadline")
+    profile = RemoteProfile.decode(profile_raw.encode())
+    if (data["seat"] != _host_spec(roster.seat) or data["requester"] != _host_spec(roster.resolve(on))
+            or data["key"] != roster.key.public_key or profile.public_key != roster.key.public_key
+            or data["users"] != ["ntw"] * len(profile.hosts)
+            or any(host not in roster.hosts for host in profile.hosts)):
+        raise ValueError("job pins do not match session roster")
+    target = Path(agent)
+    parent = target.parent.lstat()
+    if target.parent.is_symlink() or not stat.S_ISDIR(parent.st_mode) or parent.st_uid != os.getuid() or parent.st_mode & 0o077:
+        raise ValueError("job agent directory must be private and owned")
+    require_socket(agent)
+    path = owned.lease.control_path.parent / ("j-" + token)
+    relay = JobAgentRelay(path, target, owned.lease.binding, owned.lease.master_pid,
+                          owned.lease.master_start, deadline)
+    return OwnedJob(token, pid, start, deadline, relay)
+
+
+def _job_request(owned: OwnedSession, roster: SeatRoster, on: str, jobs: dict[str, OwnedJob],
+                 raw: bytes, peer_pid: int) -> None:
+    data = _json_object(raw)
+    if data.get("lease") != _lease_bytes(owned.lease).decode():
+        raise ValueError("job lease does not match owner")
+    token, operation = data.get("job"), data.get("operation")
+    if not isinstance(token, str) or re.fullmatch("[0-9a-f]{32}", token) is None:
+        raise ValueError("invalid registration ID")
+    if operation == "register":
+        if token in jobs:
+            raise ValueError("duplicate registration ID")
+        jobs[token] = _register_job(owned, roster, on, data, peer_pid, token)
+        return
+    job = jobs.get(token)
+    if job is None and operation == "cancel" and set(data) == {"operation", "job", "lease"}:
+        return
+    if job is None or job.owner_pid != peer_pid or not procs.alive(job.owner_pid, job.owner_start) or (operation != "cancel" and not job.alive()):
+        raise ValueError("job owner is missing or expired")
+    if operation == "attach" and set(data) == {"operation", "job", "lease", "pid", "start"}:
+        pid, start = data["pid"], data["start"]
+        if type(pid) is not int or type(start) is not int or job.channel_fd is not None:
+            raise ValueError("invalid command channel")
+        descriptor = os.pidfd_open(pid)
+        try:
+            process = procs.stat(pid)
+            if process is None or process.start != start or process.ppid != peer_pid or process.state == "Z":
+                raise ValueError("command channel does not belong to caller")
+        except BaseException:
+            os.close(descriptor)
+            raise
+        job.channel_fd = descriptor
+    elif operation == "forward" and set(data) == {"operation", "job", "lease", "socket"}:
+        path = data["socket"]
+        if not isinstance(path, str) or re.fullmatch(r"/tmp/ssh-seat-job-" + token + r"-[a-z0-9_]{8}/agent", path) is None or len(os.fsencode(path)) > MAX_SOCKET_PATH_BYTES:
+            raise ValueError("invalid remote job socket")
+        if job.channel_fd is None or job.remote_socket is not None:
+            raise ValueError("job forward already registered or channel missing")
+        # Retain the exact spec before calling SSH: timeout may follow server creation.
+        job.remote_socket = Path(path)
+        try:
+            _forward(owned.lease, roster.resolve(on).id, job.remote_socket, job.relay.path)
+        except BaseException:
+            jobs.pop(token).close(owned.lease, roster.resolve(on).id)
+            raise
+    elif operation == "cancel" and set(data) == {"operation", "job", "lease"}:
+        jobs.pop(token).close(owned.lease, roster.resolve(on).id)
+    elif operation != "check" or set(data) != {"operation", "job", "lease"}:
+        raise ValueError("unknown job operation")
+
+
 def run_daemon(spec: Path, ready_fd: int) -> int:
     """Run the owner process; only this process retains a verified binding."""
     owned: OwnedSession | None = None
     listener: socket.socket | None = None
+    jobs: dict[str, OwnedJob] = {}
+    requester = ""
     try:
         root, roster, on, deadline = _decode_spec(spec)
         manager = SessionManager(root)
+        requester = roster.resolve(on).id
         owned = manager.start_owner(roster, on, deadline, lambda: False)
         lease = owned.lease
         listener = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
@@ -739,22 +917,31 @@ def run_daemon(spec: Path, ready_fd: int) -> int:
         while (time.monotonic() < lease.deadline and owned.bootstrap.alive()
                and procs.alive(lease.master_pid, lease.master_start)):
             owned.diagnostics.check()
+            for token, job in tuple(jobs.items()):
+                if not job.alive():
+                    jobs.pop(token).close(lease, requester)
             readable, _, _ = select.select([listener], [], [], 0.05)
             if not readable:
                 continue
             client, _ = listener.accept()
             with client:
                 client.settimeout(0.1)
-                _, uid, _ = struct.unpack("3i", client.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+                peer_pid, uid, _ = struct.unpack("3i", client.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
                 if uid != os.getuid():
                     continue
                 try:
-                    request = client.recv(8194)
+                    request = client.recv(65538)
                     if request == b"S" + _lease_bytes(lease):
                         client.sendall(b"1")
                     elif request == b"C" + _lease_bytes(lease):
                         client.sendall(b"1")
                         break
+                    elif request.startswith(b"J") and len(request) <= 65536:
+                        try:
+                            _job_request(owned, roster, on, jobs, request[1:], peer_pid)
+                            client.sendall(b"1")
+                        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+                            client.sendall(b"0" + str(error).encode()[:900])
                     else:
                         client.sendall(b"0")
                 except OSError:
@@ -769,4 +956,7 @@ def run_daemon(spec: Path, ready_fd: int) -> int:
         if listener is not None:
             listener.close()
         if owned is not None:
-            owned.close()
+            with ExitStack() as cleanup:
+                cleanup.callback(owned.close)
+                for job in jobs.values():
+                    cleanup.callback(job.close, owned.lease, requester)

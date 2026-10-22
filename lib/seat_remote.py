@@ -1,4 +1,4 @@
-"""Pinned two-connection transport and the matching public-only remote job helper."""
+"""Per-job Unix forwards over one owned session and its public-only remote helpers."""
 
 from __future__ import annotations
 
@@ -7,28 +7,31 @@ import os
 import re
 import select
 import signal
+import socket
 import struct
 import subprocess
 import tempfile
 import time
+from contextlib import ExitStack
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+import procs
 import settings
 from diagnostics import DiagnosticRelay, emit
-from seat_agent_wire import EXEC_BARRIER, EmptyAgent
+from seat_agent_wire import EXEC_BARRIER
 from seat_policy import Json, quote_command
 from seat_profiles import (
     RemoteProfile,
-    config_path,
     private_file,
     remote_argv,
     require_socket,
     unique_object,
 )
-from seat_session_protocol import MAX_BOOTSTRAP
+from seat_session import SessionLease, SessionManager
+from seat_session_protocol import MAX_BOOTSTRAP, mux_argv, session_frame
 from seat_session_protocol import capability as session_capability
-from seat_supervisor import OuterTurn, OwnedProcess
+from seat_supervisor import OwnedProcess
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
@@ -50,12 +53,12 @@ def frame(payload: bytes) -> bytes:
 
 
 def readiness(token: str) -> bytes:
-    return frame(json.dumps({"v": 1, "capability": capability(), "ready": token}, separators=(",", ":")).encode())
+    return frame(json.dumps({"v": 2, "capability": capability(), "ready": token}, separators=(",", ":")).encode())
 
 
 def bootstrap_request(profile: RemoteProfile, command: list[str], token: str, *, setup: bool, expected_capability: str | None = None) -> bytes:
     quote_command(command)
-    return frame(json.dumps({"v": 1, "capability": expected_capability if expected_capability is not None else capability(), "token": token, "setup": setup, "profile": profile.encode().decode(), "command": command}, separators=(",", ":")).encode())
+    return frame(json.dumps({"v": 2, "capability": expected_capability if expected_capability is not None else capability(), "token": token, "setup": setup, "profile": profile.encode().decode(), "command": command}, separators=(",", ":")).encode())
 
 
 def _read(fd: int, size: int, deadline: float) -> bytes:
@@ -83,13 +86,49 @@ def _stop_child(child: subprocess.Popen[bytes]) -> int:
     return child.wait(timeout=2)
 
 
-def bootstrap() -> int:
+def _message(fd: int, deadline: float) -> dict[str, Json]:
+    size = struct.unpack(">I", _read(fd, 4, deadline))[0]
+    if not 0 < size <= MAX_BOOTSTRAP:
+        raise ValueError("invalid bootstrap frame size")
+    value: Json = json.loads(_read(fd, size, deadline), object_pairs_hook=unique_object)
+    if not isinstance(value, dict):
+        raise ValueError("invalid bootstrap object")
+    return value
+
+
+def session_bootstrap() -> int:
+    deadline = time.monotonic() + 10
+    hello = _message(0, deadline)
+    token = hello.get("token")
+    if not isinstance(token, str) or re.fullmatch("[0-9a-f]{32}", token) is None or hello != {"v": 1, "capability": capability(), "phase": "hello", "token": token}:
+        raise ValueError("session capability mismatch")
+    with socket.socket(socket.AF_UNIX) as agent:
+        agent.settimeout(2)
+        agent.connect(os.environ.get("SSH_AUTH_SOCK", ""))
+        agent.sendall(b"\0\0\0\1\x0b")
+        if _read(agent.fileno(), 9, deadline) != b"\0\0\0\5\x0c\0\0\0\0":
+            raise ValueError("session capture agent must return empty identities")
+    os.write(1, session_frame("ready", token))
+    if _read(0, len(session_frame("accept", token)), deadline) != session_frame("accept", token):
+        raise ValueError("session acceptance mismatch")
+    os.write(1, session_frame("ready", token))
+    while os.read(0, 1):
+        raise ValueError("unexpected persistent session input")
+    return 0
+
+
+def job_readiness(token: str, directory: Path) -> bytes:
+    return frame(json.dumps({"v": 2, "capability": capability(), "ready": token,
+                             "directory": str(directory), "socket": str(directory / "agent")}, separators=(",", ":")).encode())
+
+
+def bootstrap(*, job: bool = False) -> int:
     deadline = time.monotonic() + 10
     size = struct.unpack(">I", _read(0, 4, deadline))[0]
     if not 0 < size <= MAX_BOOTSTRAP:
         raise ValueError("invalid bootstrap frame size")
     data: Json = json.loads(_read(0, size, deadline), object_pairs_hook=unique_object)
-    if not isinstance(data, dict) or set(data) != {"v", "capability", "token", "setup", "profile", "command"} or type(data["v"]) is not int or data["v"] != 1 or data["capability"] != capability():
+    if not isinstance(data, dict) or set(data) != {"v", "capability", "token", "setup", "profile", "command"} or type(data["v"]) is not int or data["v"] != 2 or data["capability"] != capability():
         raise ValueError("remote helper capability mismatch")
     token, setup, raw_profile, words = (data[name] for name in ("token", "setup", "profile", "command"))
     if not isinstance(token, str) or re.fullmatch("[0-9a-f]{32}", token) is None or type(setup) is not bool or not isinstance(raw_profile, str) or not isinstance(words, list) or not all(isinstance(word, str) for word in words):
@@ -97,20 +136,32 @@ def bootstrap() -> int:
     command = [word for word in words if isinstance(word, str)]
     quote_command(command)
     profile = RemoteProfile.decode(raw_profile.encode())
-    with tempfile.TemporaryDirectory(prefix="ssh-seat-") as temporary:
+    with tempfile.TemporaryDirectory(prefix=f"ssh-seat-job-{token}-" if job else "ssh-seat-", dir="/tmp") as temporary:
         runtime = Path(temporary)
         runtime.chmod(0o700)
         (runtime / ".nobackup").touch()
         profile.write(runtime)
-        if not setup:
-            require_socket(os.environ.get("SSH_AUTH_SOCK", ""))
-        os.write(1, readiness(token))
+        if job:
+            if setup:
+                raise ValueError("job helper cannot perform legacy setup")
+            os.write(1, job_readiness(token, runtime))
+        else:
+            if not setup:
+                require_socket(os.environ.get("SSH_AUTH_SOCK", ""))
+            os.write(1, readiness(token))
         deadline = time.monotonic() + profile.lifetime
+        if job:
+            if _read(0, 1, deadline) != b"F":
+                raise ValueError("invalid forwarding barrier")
+            require_socket(str(runtime / "agent"))
+            os.write(1, readiness(token))
         if _read(0, 1, deadline) != b"1":
             raise ValueError("invalid command barrier")
         if setup:
             return 0
         env = dict(os.environ)
+        if job:
+            env["SSH_AUTH_SOCK"] = str(runtime / "agent")
         for name in ("SSH_SEAT_REQUEST", "SSH_SEAT_CONTEXT", "SSH_AGENT_PID", "SSH_SK_PROVIDER", "SSH_SK_HELPER", "SSH_ASKPASS", "DISPLAY"):
             env.pop(name, None)
         env.pop("RSYNC_OLD_ARGS", None)
@@ -132,7 +183,7 @@ def bootstrap() -> int:
 
 def main(args: list[str]) -> int:
     try:
-        if args == ["--seat-bootstrap"]:
+        if args in (["--seat-bootstrap"], ["--seat-job"], ["--seat-session"]):
             def disconnected(number: int, current: FrameType | None) -> None:
                 raise InterruptedError("remote job disconnected")
 
@@ -140,7 +191,7 @@ def main(args: list[str]) -> int:
             try:
                 for sig in previous:
                     signal.signal(sig, disconnected)
-                return bootstrap()
+                return session_bootstrap() if args == ["--seat-session"] else bootstrap(job=args == ["--seat-job"])
             finally:
                 for sig, handler in previous.items():
                     signal.signal(sig, handler)
@@ -189,114 +240,124 @@ def _exchange(child: subprocess.Popen[bytes], outgoing: bytes, expected: bytes, 
 
 
 class SeatTransport:
-    def __init__(self) -> None:
+    def __init__(self, lease: SessionLease | None = None, manager: SessionManager | None = None) -> None:
         self.diagnostics: DiagnosticRelay | None = None
+        self.lease: SessionLease | None = lease
+        self.manager: SessionManager = manager if manager is not None else SessionManager()
+        self.job_id: str | None = None
+
+    def session_alive(self) -> bool:
+        lease = self.lease
+        return lease is not None and time.monotonic() < lease.deadline and procs.alive(lease.master_pid, lease.master_start)
 
     def check(self) -> None:
         if self.diagnostics is not None:
             self.diagnostics.check()
+        if self.lease is not None and self.job_id is not None:
+            self.manager.check_job(self.lease, self.job_id)
 
     def close(self) -> None:
-        if self.diagnostics is not None:
-            self.diagnostics.close()
-            self.diagnostics = None
+        try:
+            if self.lease is not None and self.job_id is not None:
+                self.manager.cancel_job(self.lease, self.job_id)
+        finally:
+            self.job_id = None
+            if self.diagnostics is not None:
+                self.diagnostics.close()
+                self.diagnostics = None
 
     def start(self, policy: JobPolicy, command: list[str], agent_socket: Path, runtime: Path,
               env: Mapping[str, str], cancelled: Callable[[], bool]) -> subprocess.Popen[bytes]:
+        lease = self.lease
+        if lease is None:
+            raise RuntimeError("a ready reusable session is required before starting the job signer")
+        if policy.deadline > lease.deadline:
+            raise ValueError("job deadline must be capped to its session before starting the signer")
         ssh, helper = settings.tool("seat-ssh"), settings.tool("seat-remote")
         if ssh is None or helper is None:
             raise RuntimeError("isolated SSH and remote helper tools are required")
-        empty = EmptyAgent(runtime / "outer-empty")
+        owner = procs.stat(os.getpid())
+        if owner is None:
+            raise RuntimeError("job owner identity disappeared")
+        self.job_id = self.manager.register_job(lease, policy, agent_socket, owner.pid, owner.start)
+        token = self.job_id
+        process: subprocess.Popen[bytes] | None = None
+        owned: OwnedProcess | None = None
+        barrier_read, barrier_write = -1, -1
+        handed_off = False
         try:
-            pins = runtime / "outer-hosts"
-            pins.write_text(f"{policy.requester.id} {policy.requester.public_key}\n")
-            pins.chmod(0o600)
-            config = runtime / "outer-config"
-            config.write_text(f"Host *\n  HostName {policy.requester.address}\n  Port {policy.requester.port}\n  HostKeyAlias {policy.requester.id}\n  User ntw\n  IdentityFile {config_path(runtime / 'key-handle')}\n  IdentityAgent {config_path(empty.path)}\n  IdentitiesOnly yes\n  PreferredAuthentications publickey\n  PasswordAuthentication no\n  KbdInteractiveAuthentication no\n  ControlMaster no\n  ControlPath none\n  ControlPersist no\n  StrictHostKeyChecking yes\n  UserKnownHostsFile {config_path(pins)}\n  GlobalKnownHostsFile /dev/null\n  UpdateHostKeys no\n  VerifyHostKeyDNS no\n  RequestTTY no\n  PermitLocalCommand no\n  ProxyCommand none\n  ProxyJump none\n  ConnectTimeout 10\n")
-            config.chmod(0o600)
+            barrier_read, barrier_write = os.pipe()
+            argv = [*mux_argv(ssh, lease.control_path, policy.requester.id), "--", policy.requester.id, quote_command([helper, "--seat-job"])]
             outer_env = dict(env)
             for name in ("SSH_SEAT_REQUEST", "SSH_SEAT_CONTEXT", "SSH_AUTH_SOCK", "SSH_AGENT_PID"):
                 outer_env.pop(name, None)
-            for setup in (True, False):
-                if cancelled() or time.monotonic() >= policy.deadline:
-                    raise InterruptedError("job cancelled before outer authentication")
-                argv = [ssh, "-F", str(config), "-o", "ForwardAgent=no" if setup else f"ForwardAgent={agent_socket}", "--", policy.requester.id, quote_command([helper, "--seat-bootstrap"])]
-                process = self._connection(policy, argv, outer_env, RemoteProfile.for_job(policy), command, setup=setup, cancelled=cancelled)
-                if not setup:
-                    return process
-            raise RuntimeError("missing job transport")
-        finally:
-            empty.close()
-
-    def _connection(self, policy: JobPolicy, argv: list[str], env: Mapping[str, str], profile: RemoteProfile,
-                    command: list[str], *, setup: bool, cancelled: Callable[[], bool]) -> subprocess.Popen[bytes]:
-        read_fd, write_fd = os.pipe()
-        process: subprocess.Popen[bytes] | None = None
-        owned: OwnedProcess | None = None
-        outer: OuterTurn | None = None
-        relay: DiagnosticRelay | None = None
-        try:
-            process = subprocess.Popen(["/usr/bin/python3", "-I", "-c", EXEC_BARRIER, str(read_fd), json.dumps(argv)], env=env, pass_fds=(read_fd,), start_new_session=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            process = subprocess.Popen(["/usr/bin/python3", "-I", "-c", EXEC_BARRIER, str(barrier_read), json.dumps(argv)], env=outer_env,
+                pass_fds=(barrier_read,), start_new_session=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
             owned = OwnedProcess.record(process)
-            if process.stderr is None:
-                raise RuntimeError("outer diagnostic pipe is missing")
-            relay = DiagnosticRelay(process.stderr.fileno())
+            self.manager.attach_job(lease, token, process.pid, owned.start)
+            if process.stderr is None or process.stdin is None or process.stdout is None:
+                raise RuntimeError("job bootstrap pipes are missing")
+            self.diagnostics = DiagnosticRelay(process.stderr.fileno())
             process.stderr.close()
-            diagnostic = relay
-
+            os.write(barrier_write, b"1")
             def interrupted() -> bool:
-                diagnostic.check()
-                return cancelled()
-
-            outer = OuterTurn(policy, process.pid, owned.start)
-            if not outer.admit(interrupted):
-                raise InterruptedError("outer queue admission refused")
-            os.write(write_fd, b"1")
-            os.close(write_fd)
-            write_fd = -1
-            admitted_turn = outer
-            token = os.urandom(16).hex()
-            _exchange(process, bootstrap_request(profile, command, token, setup=setup), readiness(token), lambda: admitted_turn.interrupted(interrupted) or time.monotonic() >= policy.deadline)
-            # The remote cannot run onward work until the outer turn has been released.
-            outer.close()
-            outer = None
-            if cancelled() or time.monotonic() >= policy.deadline:
-                raise InterruptedError("job cancelled at authenticated readiness")
-            if process.stdin is None:
-                raise RuntimeError("outer command barrier is missing")
+                self.check()
+                return cancelled() or time.monotonic() >= policy.deadline
+            request = bootstrap_request(RemoteProfile.for_job(policy), command, token, setup=False)
+            _exchange(process, request, b"", interrupted)
+            response = receive_job_socket(process.stdout.fileno(), token, policy.deadline, interrupted)
+            self.manager.forward_job(lease, token, response)
+            _exchange(process, b"F", readiness(token), interrupted)
+            if interrupted():
+                raise InterruptedError("job cancelled at readiness")
             process.stdin.write(b"1")
             process.stdin.flush()
-            if setup:
-                while not owned.exited():
-                    if interrupted() or time.monotonic() >= policy.deadline:
-                        raise InterruptedError("setup cancelled")
-                    time.sleep(0.01)
-                result = owned.stop()
-                process.stdin.close()
-                if process.stdout is not None:
-                    process.stdout.close()
-                owned = None
-                if result != 0:
-                    raise RuntimeError("remote helper setup failed")
-            else:
-                if process.stdout is None:
-                    raise RuntimeError("outer output pipe is missing")
-                relay.check()
-                self.diagnostics = relay
-                relay = None
-                owned = None  # Supervisor now owns the still-unreaped process group.
+            handed_off = True  # Supervisor receives the unreaped command process group.
             return process
         finally:
-            os.close(read_fd)
-            if write_fd != -1:
-                os.close(write_fd)
-            if owned is not None:
-                owned.stop()
-                if process is not None:
-                    for stream in (process.stdin, process.stdout, process.stderr):
-                        if stream is not None:
-                            stream.close()
-            if relay is not None:
-                relay.close()
-            if outer is not None:
-                outer.close()
+            with ExitStack() as cleanup:
+                if barrier_read != -1:
+                    cleanup.callback(os.close, barrier_read)
+                if barrier_write != -1:
+                    cleanup.callback(os.close, barrier_write)
+                if not handed_off:
+                    if process is not None:
+                        for stream in (process.stdin, process.stdout, process.stderr):
+                            if stream is not None:
+                                cleanup.callback(stream.close)
+                    cleanup.callback(self.close)
+                    if owned is not None:
+                        cleanup.callback(owned.stop)
+                    elif process is not None:
+                        cleanup.callback(_stop_child, process)
+
+
+def receive_job_socket(fd: int, token: str, deadline: float, cancelled: Callable[[], bool]) -> Path:
+    """Validate the exact versioned helper acknowledgement before forwarding."""
+    data = bytearray()
+    size = 4
+    while len(data) < size:
+        if cancelled() or time.monotonic() >= deadline:
+            raise InterruptedError("job readiness cancelled")
+        if not select.select([fd], [], [], 0.02)[0]:
+            continue
+        raw = os.read(fd, size - len(data))
+        if not raw:
+            raise RuntimeError("job helper disconnected before readiness")
+        data.extend(raw)
+        if len(data) == 4 and size == 4:
+            size = struct.unpack(">I", data)[0] + 4
+            if not 4 < size <= MAX_BOOTSTRAP + 4:
+                raise ValueError("invalid job readiness size")
+    value: Json = json.loads(bytes(data[4:]), object_pairs_hook=unique_object)
+    if not isinstance(value, dict):
+        raise ValueError("invalid job readiness object")
+    directory = value.get("directory")
+    if not isinstance(directory, str):
+        raise ValueError("missing remote job directory")
+    path = Path(directory)
+    if path.parent != Path("/tmp") or re.fullmatch("ssh-seat-job-" + token + "-[a-z0-9_]{8}", path.name) is None:
+        raise ValueError("unsafe remote job directory")
+    if bytes(data) != job_readiness(token, path):
+        raise ValueError("job helper readiness/capability mismatch")
+    return path / "agent"

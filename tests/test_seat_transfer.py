@@ -6,19 +6,24 @@ import hashlib
 import os
 import shlex
 import subprocess
+import tempfile
 import time
+from contextlib import contextmanager
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 import pytest
 import seat_policy
 from seat_agent_lab import REPO, SOURCE, create_lab, run
 from seat_remote import SeatTransport
+from seat_session import SessionManager
 from seat_supervisor import OwnedProcess
 from turns import TurnList
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
-    from pathlib import Path
+    from collections.abc import Callable, Generator, Mapping
+
+    from seat_session import SessionLease
 
 
 def script(path: Path, text: str) -> str:
@@ -27,10 +32,26 @@ def script(path: Path, text: str) -> str:
     return str(path)
 
 
+@contextmanager
+def reusable(policy: seat_policy.JobPolicy, cancelled: Callable[[], bool]) -> Generator[tuple[SessionLease, SessionManager]]:
+    hosts = tuple(dict.fromkeys((policy.seat, policy.requester, *(pin.host for pin in policy.destinations))))
+    roster = seat_policy.SeatRoster(policy.seat, policy.key, hosts)
+    with tempfile.TemporaryDirectory(prefix="transfer-session-") as directory:
+        root = Path(directory)
+        (root / ".nobackup").touch()
+        manager = SessionManager(root)
+        try:
+            yield manager.open(roster, policy.requester.id, "60s", cancelled), manager
+        finally:
+            for lease in manager.list():
+                manager.close(lease.session_id)
+
+
 @pytest.mark.parametrize(("requester", "return_to_seat"), [("r", False), ("d", False), ("r", True), ("d", True)])
 def test_direct_rsync_pinned_endpoints(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str], requester: str, return_to_seat: bool) -> None:
     with create_lab(tmp_path / "lab", dummy_no_pin=True) as lab:
         path = lab.path
+        path.chmod(0o700)
         target = "d" if requester == "r" else "r"
         pins: dict[str, seat_policy.HostPin] = {}
         for role in ("r", "d"):
@@ -75,21 +96,28 @@ def test_direct_rsync_pinned_endpoints(tmp_path: Path, monkeypatch: pytest.Monke
             assert not any("outer_context" in entry for entry in TurnList().entries())
             return True
         lab.on_event = admitted
-        transport = SeatTransport()
-        process = transport.start(policy, [command], path / "agent", runtime, env, lambda: False)
-        owned = OwnedProcess.record(process)
-        try:
-            until = time.monotonic() + 15
-            while not owned.exited() and time.monotonic() < until:
-                time.sleep(0.02)
-            assert owned.exited()
-            assert process.stdout is not None
-            output = process.stdout.read()
-            assert owned.stop() == 0
-        finally:
-            if process.returncode is None:
-                owned.stop()
-            transport.close()
+        monkeypatch.setenv("HOME", str(path))
+        monkeypatch.setenv("OMARCHY_AUTH_PROMPTS_SEAT_SESSION", str(REPO / "bin/ssh-seat-session"))
+        for name, value in lab.env.items():
+            if name.startswith("SEAT_"):
+                monkeypatch.setenv(name, value)
+        monkeypatch.setenv("OMARCHY_AUTH_PROMPTS_SEAT_ASKPASS", lab.env["SSH_ASKPASS"])
+        with reusable(policy, lambda: False) as (lease, manager):
+            transport = SeatTransport(lease, manager)
+            process = transport.start(policy, [command], path / "agent", runtime, env, lambda: False)
+            owned = OwnedProcess.record(process)
+            try:
+                until = time.monotonic() + 15
+                while not owned.exited() and time.monotonic() < until:
+                    time.sleep(0.02)
+                assert owned.exited()
+                assert process.stdout is not None
+                output = process.stdout.read()
+                assert owned.stop() == 0
+            finally:
+                if process.returncode is None:
+                    owned.stop()
+                transport.close()
         captured = capfd.readouterr()
         assert b"COPY-DONE" in output
         assert b"FILE-CONTENTS-MUST-NOT-TRANSIT-SEAT" not in output
@@ -115,6 +143,7 @@ def test_onward_refusal_never_probes_hardware(tmp_path: Path, monkeypatch: pytes
 
     with create_lab(tmp_path / "lab") as lab:
         path = lab.path
+        path.chmod(0o700)
         port = int((path / "sshd-d.conf").read_text().split("Port ")[1].splitlines()[0])
         public, fingerprint, _ = seat_policy.public_identity(" ".join((path / "host-d.pub").read_text().split()[:2]))
         target = seat_policy.HostPin("d", "Destination", (), "127.0.0.1", port, public, fingerprint)
@@ -141,16 +170,16 @@ def test_onward_refusal_never_probes_hardware(tmp_path: Path, monkeypatch: pytes
 
 
 @pytest.mark.parametrize("cancel", [False, True])
-def test_terminal_transport_labels_both_outer_pin_and_touch_attempts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cancel: bool) -> None:
+def test_terminal_session_labels_one_outer_pin_and_touch_attempt(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cancel: bool) -> None:
     import json
     import pty
 
     import procs
-    import seat_remote
     from test_seat_prompt_context import unlocked
 
     with create_lab(tmp_path / "lab", dummy_delay=0.3) as lab:
         path = lab.path
+        path.chmod(0o700)
         unlocked(monkeypatch, path)
         port = int((path / "sshd-r.conf").read_text().split("Port ")[1].splitlines()[0])
         public, fingerprint, _ = seat_policy.public_identity(" ".join((path / "host-r.pub").read_text().split()[:2]))
@@ -182,82 +211,59 @@ def test_terminal_transport_labels_both_outer_pin_and_touch_attempts(tmp_path: P
             'if mode=="pin": print("1234")\n')
         monkeypatch.setenv("OMARCHY_AUTH_PROMPTS_SEAT_SSH", outer)
         monkeypatch.setenv("OMARCHY_AUTH_PROMPTS_SEAT_REMOTE", str(REPO / "bin/ssh-seat-remote"))
-        env = {**os.environ, **lab.env, "SSH_ASKPASS": fake_ui, "SSH_SK_HELPER": helper}
-        transport = SeatTransport()
+        monkeypatch.setenv("HOME", str(path))
+        monkeypatch.setenv("OMARCHY_AUTH_PROMPTS_SEAT_SESSION", str(REPO / "bin/ssh-seat-session"))
+        for name, value in lab.env.items():
+            if name.startswith("SEAT_"):
+                monkeypatch.setenv(name, value)
+        monkeypatch.setenv("OMARCHY_AUTH_PROMPTS_SEAT_ASKPASS", fake_ui)
+        # The session watchdog deliberately strips inherited provider/helper vars;
+        # this disposable SSH launcher alone opts into the compiled dummy helper.
+        outer_path = Path(outer)
+        outer_path.write_text(outer_path.read_text().replace('os.execv("/usr/bin/ssh",',
+            f'os.environ["SSH_SK_HELPER"]={helper!r}\nos.execv("/usr/bin/ssh",'))
         master, slave = pty.openpty()
         saved = os.dup(2)
-        owned: OwnedProcess | None = None
-        owners: list[OwnedProcess] = []
-        original_record = OwnedProcess.record
-
-        def record(process: subprocess.Popen[bytes]) -> OwnedProcess:
-            owner = original_record(process)
-            owners.append(owner)
-            return owner
-
-        monkeypatch.setattr(seat_remote.OwnedProcess, "record", record)
-        relay_pids: list[int] = []
-        original_relay = seat_remote.DiagnosticRelay
-
-        def relay(source: int) -> seat_remote.DiagnosticRelay:
-            value = original_relay(source)
-            relay_pids.append(value.process.pid)
-            return value
-
-        monkeypatch.setattr(seat_remote, "DiagnosticRelay", relay)
-
+        session_id = ""
+        diagnostics = b""
         def cancelled() -> bool:
             if not cancel or not prompts.exists():
                 return False
             records = [json.loads(line) for line in prompts.read_text().splitlines()]
-            pids = list(dict.fromkeys(item["parent"] for item in records))
-            return len(pids) == 2 and [item["mode"] for item in records if item["parent"] == pids[1]] == ["touch", "pin", "touch"]
-
+            return [item["mode"] for item in records] == ["touch", "pin", "touch"]
         try:
             os.dup2(slave, 2)
             if cancel:
-                with pytest.raises(InterruptedError):
-                    transport.start(policy, ["true"], path / "agent", runtime, env, cancelled)
+                with pytest.raises((InterruptedError, TimeoutError)), reusable(policy, cancelled):
+                    pytest.fail("cancelled opening unexpectedly succeeded")
             else:
-                process = transport.start(policy, ["true"], path / "agent", runtime, env, cancelled)
-                owned = original_record(process)
-                until = time.monotonic() + 3
-                while not owned.exited() and time.monotonic() < until:
-                    transport.check()
-                    time.sleep(0.01)
-                assert owned.exited()
-                assert owned.stop() == 0
+                with reusable(policy, cancelled) as (lease, _manager):
+                    session_id = lease.session_id
+                    diagnostics = (lease.control_path.parent / "diagnostics").read_bytes()
         finally:
-            if owned is not None and owned.process.returncode is None:
-                owned.stop()
-            transport.close()
             os.dup2(saved, 2)
             os.close(saved)
             os.close(slave)
-        try:
-            diagnostics = os.read(master, 4096)
-            assert diagnostics.count(b"outer diagnostic delivered") == 2
-        finally:
             os.close(master)
         records = [json.loads(line) for line in prompts.read_text().splitlines()]
         pids = list(dict.fromkeys(item["parent"] for item in records))
-        assert len(pids) == 2
-        assert terminal.read_text().splitlines() == [f"{pid} False" for pid in pids]
-        for pid in pids:
-            own = [item for item in records if item["parent"] == pid]
-            assert [item["mode"] for item in own] == ["touch", "pin", "touch"]
-            for item in own:
-                ctx = item["context"]
-                assert ctx["verified"] is True
-                assert ctx["label"] == "ntw@Laptop"
-                assert ctx["requestingMachine"] == "Main"
-                assert ctx["turnIdentity"][0] == pid
-                for label in ("Main", "ntw@Laptop", "Fake owner key", policy.job_id, "Expires", policy.description):
-                    assert label in ctx["seatDetails"]
-                assert "ntw@Main" not in ctx["seatDetails"]
-        assert records[0]["payload"]["requestKey"] != records[-1]["payload"]["requestKey"]
-        assert len(relay_pids) == 2
-        assert all(procs.stat(pid) is None for pid in relay_pids)
-        assert all(procs.stat(owner.process.pid) is None for owner in owners)
+        assert len(pids) == 1
+        assert [item["mode"] for item in records] == ["touch", "pin", "touch"]
+        for item in records:
+            ctx = item["context"]
+            assert ctx["verified"] is True
+            assert ctx["label"] == "ntw@Laptop"
+            assert ctx["requestingMachine"] == "Main"
+            assert ctx["turnIdentity"][0] == pids[0]
+            for label in ("Main", "ntw@Laptop", "Fake owner key", "Expires", "Open reusable SSH session"):
+                assert label in ctx["seatDetails"]
+            if session_id:
+                assert session_id in ctx["seatDetails"]
+            assert "ntw@Main" not in ctx["seatDetails"]
+        if not cancel:
+            assert b"outer diagnostic delivered" in diagnostics
+        assert all(line.endswith(" False") for line in terminal.read_text().splitlines())
+        from test_integration_sshd import wait_for
+        assert wait_for(lambda: all(state is None or state.state == "Z" for state in (procs.stat(pid) for pid in pids)), 4)
         assert procs.alive(lab.agent_pid, int(lab.agent_start))
-        assert TurnList().entries() == []
+        assert wait_for(lambda: TurnList().entries() == [], 4)

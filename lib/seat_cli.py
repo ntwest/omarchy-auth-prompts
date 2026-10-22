@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import argparse
+import time
+from dataclasses import replace
 
 from diagnostics import emit
 from seat_policy import load_roster, make_policy, quote_command
 from seat_remote import SeatTransport
+from seat_session import SessionManager
 from seat_supervisor import SeatHooks, SeatSupervisor
 
 
@@ -43,14 +46,21 @@ def main(argv: list[str]) -> int:
             ttl=args.ttl,
             signatures=args.signatures,
         )
+        manager = SessionManager()
+        lease = manager.find(roster, args.on)
+        if lease is None:
+            if not emit(f"Opening reusable SSH session for ntw@{policy.requester.name} before starting the job signer."):
+                return 1
+            lease = manager.open(roster, args.on, args.ttl, lambda: False)
+        policy = replace(policy, deadline=min(policy.deadline, lease.deadline))
         if not emit(
-            f"Job {policy.job_id}: expires after {args.ttl}; signature budget {policy.signatures}"
+            f"Job {policy.job_id}: expires in {max(0, policy.deadline - time.monotonic()):.1f}s; signature budget {policy.signatures}"
             "\nBudget counts issued signatures; failed logins can consume it. "
             "Job expiry stops further signing and stops the managed job. "
             "Signer removal or expiry does not revoke other authenticated sessions."
         ):
             return 1
-        return SeatSupervisor(transport=SeatTransport(), hooks=SeatHooks()).run(policy, words)
+        return SeatSupervisor(transport=SeatTransport(lease, manager), hooks=SeatHooks()).run(policy, words)
     except (ValueError, OSError, RuntimeError) as exc:
         emit(f"ssh-seat-job: {exc}")
         return 1
