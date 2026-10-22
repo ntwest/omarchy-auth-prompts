@@ -2,23 +2,21 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import re
 import select
 import signal
-import socket
 import struct
 import subprocess
 import tempfile
-import threading
 import time
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 import settings
 from diagnostics import DiagnosticRelay, emit
+from seat_agent_wire import EXEC_BARRIER, EmptyAgent
 from seat_policy import Json, quote_command
 from seat_profiles import (
     RemoteProfile,
@@ -28,6 +26,8 @@ from seat_profiles import (
     require_socket,
     unique_object,
 )
+from seat_session_protocol import MAX_BOOTSTRAP
+from seat_session_protocol import capability as session_capability
 from seat_supervisor import OuterTurn, OwnedProcess
 
 if TYPE_CHECKING:
@@ -36,19 +36,11 @@ if TYPE_CHECKING:
 
     from seat_policy import JobPolicy
 
-PROTOCOL = "ssh-seat-remote/1"
-MAX_BOOTSTRAP = 262144
-# This process becomes SSH without changing PID/start. Nothing can authenticate before admission.
-EXEC_BARRIER = "import os,sys,json; fd=int(sys.argv[1]); ok=os.read(fd,1); os.close(fd); ok == b'1' or sys.exit(125); argv=json.loads(sys.argv[2]); os.execve(argv[0],argv,os.environ)"
 
 
 def capability() -> str:
-    root = Path(__file__).resolve().parent
-    digest = hashlib.sha256(PROTOCOL.encode())
-    for name in ("seat_remote.py", "seat_profiles.py", "seat_policy.py", "settings.py", "diagnostics.py", "seat_supervisor.py", "waiting.py"):
-        digest.update(name.encode() + b"\0" + (root / name).read_bytes())
-    digest.update((root.parent / "bin/ssh-seat-remote").read_bytes())
-    return PROTOCOL + ":" + digest.hexdigest()
+    """Compatibility entry point for the shared remote protocol identity."""
+    return session_capability()
 
 
 def frame(payload: bytes) -> bytes:
@@ -167,53 +159,6 @@ def main(args: list[str]) -> int:
     except (OSError, EOFError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
         emit(f"ssh-seat-remote: {error}")
         return 1
-
-
-class EmptyAgent:
-    """A private agent endpoint that can never offer or sign an identity."""
-
-    def __init__(self, path: Path) -> None:
-        self.path: Path = path
-        self.listener: socket.socket = socket.socket(socket.AF_UNIX)
-        self.listener.bind(str(path))
-        path.chmod(0o600)
-        self.listener.listen(4)
-        self.listener.settimeout(0.05)
-        self.done: threading.Event = threading.Event()
-        self.thread: threading.Thread = threading.Thread(target=self._serve, daemon=True)
-        self.thread.start()
-
-    def _serve(self) -> None:
-        while not self.done.is_set():
-            try:
-                connection, _ = self.listener.accept()
-            except TimeoutError:
-                continue
-            except OSError:
-                return
-            with connection:
-                connection.settimeout(0.1)
-                try:
-                    while not self.done.is_set():
-                        header = connection.recv(4, socket.MSG_WAITALL)
-                        if len(header) != 4:
-                            break
-                        size = struct.unpack(">I", header)[0]
-                        if not 0 < size <= 16384:
-                            break
-                        packet = connection.recv(size, socket.MSG_WAITALL)
-                        if len(packet) != size:
-                            break
-                        reply = b"\x0c\0\0\0\0" if packet == b"\x0b" else b"\x05"
-                        connection.sendall(frame(reply))
-                except (OSError, ValueError):
-                    continue
-
-    def close(self) -> None:
-        self.done.set()
-        self.listener.close()
-        self.thread.join(timeout=0.3)
-        self.path.unlink(missing_ok=True)
 
 
 def _exchange(child: subprocess.Popen[bytes], outgoing: bytes, expected: bytes, interrupted: Callable[[], bool]) -> None:

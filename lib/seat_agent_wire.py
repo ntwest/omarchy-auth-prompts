@@ -34,6 +34,66 @@ _FAILURE = b"\x05"
 _LIST_IDENTITIES = b"\x0b"
 _EMPTY_IDENTITIES = b"\x0c\0\0\0\0"
 _SESSION_BIND = b"session-bind@openssh.com"
+EXEC_BARRIER = "import os,sys,json; fd=int(sys.argv[1]); ok=os.read(fd,1); os.close(fd); ok == b'1' or sys.exit(125); argv=json.loads(sys.argv[2]); os.execve(argv[0],argv,os.environ)"
+
+# Run in a fresh interpreter, never preexec_fn from the capture worker thread.
+# The parent check closes the fork-to-prctl race before the keyless agent exec.
+PARENT_DEATH_EXEC = """import ctypes, os, signal, sys
+libc = ctypes.CDLL(None, use_errno=True)
+if libc.prctl(1, signal.SIGKILL, 0, 0, 0) != 0 or os.getppid() != int(sys.argv[1]):
+    sys.exit(125)
+os.execv(sys.argv[2], sys.argv[2:])
+"""
+
+
+@final
+class EmptyAgent:
+    """A private SSH agent endpoint that can neither list nor sign identities."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self.listener = socket.socket(socket.AF_UNIX)
+        self.listener.bind(str(path))
+        path.chmod(0o600)
+        self.listener.listen(4)
+        self.listener.settimeout(0.05)
+        self.done = threading.Event()
+        self.thread = threading.Thread(target=self._serve, daemon=True)
+        self.thread.start()
+
+    def _serve(self) -> None:
+        while not self.done.is_set():
+            try:
+                connection, _ = self.listener.accept()
+            except TimeoutError:
+                continue
+            except OSError:
+                return
+            with connection:
+                connection.settimeout(0.1)
+                try:
+                    while not self.done.is_set():
+                        header = connection.recv(4, socket.MSG_WAITALL)
+                        if len(header) != 4:
+                            break
+                        size = struct.unpack(">I", header)[0]
+                        if not 0 < size <= 16_384:
+                            break
+                        packet = connection.recv(size, socket.MSG_WAITALL)
+                        if len(packet) != size:
+                            break
+                        reply = b"\x0c\0\0\0\0" if packet == _LIST_IDENTITIES else _FAILURE
+                        connection.sendall(struct.pack(">I", len(reply)) + reply)
+                except OSError:
+                    continue
+
+    def close(self) -> None:
+        self.done.set()
+        _close_socket(self.listener)
+        self.thread.join(timeout=0.3)
+        identity = _path_identity(self.path)
+        if identity is not None:
+            _unlink_owned(self.path, identity)
 
 
 @dataclass(frozen=True, slots=True)
@@ -253,18 +313,18 @@ def _stop_process(process: subprocess.Popen[bytes]) -> None:
 
 
 def _validate_binding(
-    packet: bytes, deadline: float, cancelled: Callable[[], bool]
+    packet: bytes, deadline: float, cancelled: Callable[[], bool], runtime: Path
 ) -> bool:
     """Ask a fresh, keyless stock agent to authenticate one session-bind packet."""
-    parent = Path(tempfile.gettempdir())
-    directory = Path(tempfile.mkdtemp(prefix="seat-agent-validator-", dir=parent))
+    directory = Path(tempfile.mkdtemp(prefix="v-", dir=runtime))
     (directory / ".nobackup").touch()
     socket_path = directory / "agent"
     process: subprocess.Popen[bytes] | None = None
     try:
         _encoded_path(socket_path)
         process = subprocess.Popen(
-            ["/usr/bin/ssh-agent", "-D", "-a", str(socket_path)],
+            ["/usr/bin/python3", "-I", "-c", PARENT_DEATH_EXEC, str(os.getpid()),
+             "/usr/bin/ssh-agent", "-D", "-a", str(socket_path)],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
@@ -411,7 +471,7 @@ class CaptureEndpoint:
             ):
                 _write_frame(connection, _FAILURE, deadline, stopped)
                 return
-            if not _validate_binding(packet, deadline, stopped):
+            if not _validate_binding(packet, deadline, stopped, self.path.parent):
                 _write_frame(connection, _FAILURE, deadline, stopped)
                 return
             binding = RequesterBinding(packet, self._requester.fingerprint)

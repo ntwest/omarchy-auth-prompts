@@ -102,16 +102,16 @@ def _capture(
 
 
 def _validator_success(
-    packet: bytes, deadline: float, cancelled: Callable[[], bool]
+    packet: bytes, deadline: float, cancelled: Callable[[], bool], runtime: Path
 ) -> bool:
-    del packet, deadline, cancelled
+    del packet, deadline, cancelled, runtime
     return True
 
 
 def _validator_failure(
-    packet: bytes, deadline: float, cancelled: Callable[[], bool]
+    packet: bytes, deadline: float, cancelled: Callable[[], bool], runtime: Path
 ) -> bool:
-    del packet, deadline, cancelled
+    del packet, deadline, cancelled, runtime
     return False
 
 
