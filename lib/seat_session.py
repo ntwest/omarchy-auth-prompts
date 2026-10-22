@@ -326,6 +326,8 @@ class SessionManager:
             return None
         if not self._rpc(lease, b"S"):
             raise RuntimeError("live session owner is unavailable; refusing fresh authentication")
+        if lease.deadline <= time.monotonic():
+            raise RuntimeError("expired session still owns live processes; wait for cleanup")
         return lease
 
     def _read_record(self, path: Path) -> SessionLease | None:
@@ -391,7 +393,8 @@ class SessionManager:
             raise ValueError("unsafe session runtime directory")
         self._socket_path(lease.control_path)
         self._socket_path(lease.mux_path)
-        if lease.deadline <= time.monotonic() or not procs.alive(lease.master_pid, lease.master_start):
+        if (not procs.alive(lease.master_pid, lease.master_start)
+                and not lease.mux_path.exists() and not lease.mux_path.is_symlink()):
             return None
         return lease
 
@@ -729,6 +732,7 @@ def run_daemon(spec: Path, ready_fd: int) -> int:
         listener.listen(4)
         listener.setblocking(False)
         manager.write_record(lease)
+        owned.watchdog.record_published()
         os.write(ready_fd, b"ready")
         os.close(ready_fd)
         ready_fd = -1

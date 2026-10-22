@@ -122,7 +122,17 @@ elif sys.argv[1:3] == ['ssh-askpass-seat', 'status']:
 sys.path[:0] = [{str(REPO / 'lib')!r}, {str(REPO / 'polkit-dialog')!r}]
 from seat_policy import KeyPin
 from seat_session_cli import main
-import seat_agent_wire, procs, time
+import seat_agent_wire, seat_session_runtime, procs, time
+if pathlib.Path({str(path / 'fail-publication')!r}).exists():
+    def publication_failure(self):
+        raise RuntimeError('injected publication acknowledgement failure')
+    seat_session_runtime.SessionWatchdog.record_published = publication_failure
+if pathlib.Path({str(path / 'fail-cleanup')!r}).exists():
+    original_remove_record = seat_session_runtime._remove_record
+    def cleanup_failure(*args):
+        original_remove_record(*args)
+        raise RuntimeError('injected cleanup failure after record removal')
+    seat_session_runtime._remove_record = cleanup_failure
 original_connect = seat_agent_wire._connect
 def connect_validator(connection, target, deadline, stopped):
     if pathlib.Path({str(path / 'pause-validator')!r}).exists() and target.parent.name.startswith('v-'):
@@ -472,3 +482,111 @@ def test_daemon_death_during_binding_validation_cleans_keyless_child(lab: Lab) -
     assert wait_for(lambda: not procs.alive(validator.pid, validator.start), 3)
     assert wait_for(lambda: not list((lab.path / 'rt/seat-sessions').glob('*/key-handle')), 3)
     assert not list((lab.path / 'rt/seat-sessions').glob('*/v-*/agent'))
+
+
+def test_past_deadline_record_cannot_replace_live_session(lab: Lab) -> None:
+    assert lab.cli('open', '--on', 'requester').returncode == 0
+    lease = lab.lease()
+    record = lab.manager().record_path(lease.identity_digest)
+    original = record.read_bytes()
+    changed: dict[str, object] = json.loads(original)
+    changed['deadline'] = time.monotonic() - 1
+    try:
+        record.write_text(json.dumps(changed))
+        result = lab.cli('open', '--on', 'requester')
+        assert result.returncode != 0
+        assert lab.count('master-start') == 1
+        assert (lab.path / 'sshd.log').read_text().count('Accepted publickey') == 1
+        assert json.loads(record.read_bytes()) == changed
+        assert procs.alive(lease.master_pid, lease.master_start)
+    finally:
+        # On RED, close any incorrectly created replacement before restoring the original.
+        for found in lab.manager().list():
+            if found.session_id != lease.session_id:
+                lab.manager().close(found.session_id)
+        record.write_bytes(original)
+        record.chmod(0o600)
+        lab.manager().close(lease.session_id)
+
+
+def test_expiry_reopen_requires_old_owner_cleanup(lab: Lab) -> None:
+    assert lab.cli('open', '--on', 'requester', '--ttl', '4s').returncode == 0
+    lease = lab.lease()
+    master = procs.stat(lease.master_pid)
+    assert master is not None
+    daemon = lab.pid('daemon')
+    watchdog = master.ppid
+    os.kill(daemon, signal.SIGSTOP)
+    os.kill(watchdog, signal.SIGSTOP)
+    try:
+        time.sleep(max(0, lease.deadline - time.monotonic()) + .03)
+        result = lab.cli('open', '--on', 'requester')
+        assert result.returncode != 0
+        assert lab.count('master-start') == 1
+        assert procs.alive(lease.master_pid, lease.master_start)
+    finally:
+        os.kill(watchdog, signal.SIGCONT)
+        os.kill(daemon, signal.SIGCONT)
+    assert wait_for(lambda: lab.stopped(lease), 4)
+    assert lab.cli('open', '--on', 'requester').returncode == 0
+    assert lab.count('master-start') == 2
+
+
+@pytest.mark.parametrize("cleanup_failure", [False, True])
+def test_malformed_record_does_not_interrupt_watchdog_cleanup(lab: Lab, cleanup_failure: bool) -> None:
+    if cleanup_failure:
+        (lab.path / "fail-cleanup").touch()
+    assert lab.cli('open', '--on', 'requester', '--ttl', '4s').returncode == 0
+    lease = lab.lease()
+    record = lab.manager().record_path(lease.identity_digest)
+    original = record.read_bytes()
+    daemon = lab.pid('daemon')
+    identities = [procs.stat(pid) for pid in {daemon, *procs.descendants(daemon)}]
+    os.kill(daemon, signal.SIGSTOP)
+    record.write_bytes(b'{broken-json')
+    try:
+        assert wait_for(lambda: all(proc is None or not procs.alive(proc.pid, proc.start)
+                                   for proc in identities), 7)
+        assert not lease.control_path.parent.exists()
+        assert not record.exists()
+    finally:
+        for proc in identities:
+            if proc is not None and procs.alive(proc.pid, proc.start):
+                os.kill(proc.pid, signal.SIGKILL)
+        # Restore a parseable stale record for fixture cleanup after the expected RED failure.
+        if record.exists():
+            record.write_bytes(original)
+
+
+@pytest.mark.parametrize('field', ['master_pid', 'master_start'])
+def test_stale_process_fields_cannot_bypass_live_owner(lab: Lab, field: str) -> None:
+    assert lab.cli('open', '--on', 'requester').returncode == 0
+    lease = lab.lease()
+    record = lab.manager().record_path(lease.identity_digest)
+    original = record.read_bytes()
+    changed: dict[str, object] = json.loads(original)
+    changed[field] = 2**31 - 1
+    try:
+        record.write_text(json.dumps(changed))
+        result = lab.cli('open', '--on', 'requester')
+        assert result.returncode != 0
+        assert lab.count('master-start') == 1
+        assert (lab.path / 'sshd.log').read_text().count('Accepted publickey') == 1
+    finally:
+        for found in lab.manager().list():
+            if found.session_id != lease.session_id:
+                lab.manager().close(found.session_id)
+        record.write_bytes(original)
+        record.chmod(0o600)
+        lab.manager().close(lease.session_id)
+
+
+def test_record_publication_acknowledgement_failure_cleans_owned_state(lab: Lab) -> None:
+    (lab.path / 'fail-publication').touch()
+    result = lab.cli('open', '--on', 'requester')
+    assert result.returncode != 0
+    assert 'publication acknowledgement failure' in result.stderr
+    assert wait_for(lambda: not list((lab.path / 'rt/seat-sessions').glob('*/key-handle')), 3)
+    assert not list((lab.path / 'rt/seat-sessions').glob('*.json'))
+    master = lab.pid('master')
+    assert wait_for(lambda: procs.stat(master) is None, 3)

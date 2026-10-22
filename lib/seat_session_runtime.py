@@ -8,9 +8,10 @@ import select
 import shutil
 import signal
 import socket
+import stat
 import subprocess
 import time
-from contextlib import suppress
+from contextlib import ExitStack, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, final
@@ -49,16 +50,19 @@ class SessionWatchdog:
             raise RuntimeError("cannot identify session controller")
         self.pid = os.fork()
         if self.pid == 0:
-            os.setsid()
-            self.channel.close()
-            # Do not retain the caller readiness pipe or unrelated inherited handles.
-            descriptors = [int(p.name) for p in Path('/proc/self/fd').iterdir()]
-            for fd in descriptors:
-                if fd > 2 and fd != child.fileno():
-                    with suppress(OSError):
-                        os.close(fd)
-            result = _watch(child, policy, runtime, record, ProcessIdentity(parent.pid, parent.start))
-            os._exit(result)
+            result = 1
+            try:
+                os.setsid()
+                self.channel.close()
+                # Do not retain the caller readiness pipe or unrelated inherited handles.
+                descriptors = [int(p.name) for p in Path('/proc/self/fd').iterdir()]
+                for fd in descriptors:
+                    if fd > 2 and fd != child.fileno():
+                        with suppress(OSError):
+                            os.close(fd)
+                result = _watch(child, policy, runtime, record, ProcessIdentity(parent.pid, parent.start))
+            finally:
+                os._exit(result)
         child.close()
         self.channel.settimeout(0.3)
         self.deadline = policy.deadline
@@ -96,6 +100,11 @@ class SessionWatchdog:
         if self.request({'action': 'authenticated'}).get('ok') is not True:
             raise InterruptedError("session bootstrap refused")
 
+    def record_published(self) -> None:
+        """Pin the record inode before the daemon announces readiness."""
+        if self.request({'action': 'record'}).get('ok') is not True:
+            raise InterruptedError("session record ownership refused")
+
     def close(self) -> None:
         if self.closed:
             return
@@ -119,6 +128,7 @@ def _watch(channel: socket.socket, policy: JobPolicy, runtime: Path, record: Pat
     runtime_identity = runtime.stat()
     controller_fd = os.pidfd_open(controller.pid)
     normal_close = False
+    record_identity: tuple[int, int] | None = None
 
     def cancelled() -> bool:
         return (not controller.alive() or time.monotonic() >= policy.deadline
@@ -187,6 +197,11 @@ def _watch(channel: socket.socket, policy: JobPolicy, runtime: Path, record: Pat
                         os.write(barrier, b'1')
                     finally:
                         os.close(barrier)
+                elif action == 'record':
+                    metadata = record.lstat()
+                    if not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != os.getuid() or metadata.st_mode & 0o077:
+                        break
+                    record_identity = (metadata.st_dev, metadata.st_ino)
                 elif action == 'authenticated':
                     if turn is None or barriers or set(roles.values()) != {'master', 'bootstrap'}:
                         break
@@ -202,24 +217,55 @@ def _watch(channel: socket.socket, policy: JobPolicy, runtime: Path, record: Pat
     except (OSError, ValueError, RuntimeError):
         return 1
     finally:
-        for fd in barriers.values():
-            os.close(fd)
-        for child in reversed(tuple(owned.values())):
-            child.stop()
-        if turn is not None:
-            turn.close()
-        with suppress(FileNotFoundError):
-            saved: Json = json.loads(record.read_bytes())
-            if isinstance(saved, dict) and saved.get('session_id') == policy.job_id:
-                record.unlink()
-        with suppress(FileNotFoundError):
-            current = runtime.lstat()
-            if (current.st_dev, current.st_ino) == (runtime_identity.st_dev, runtime_identity.st_ino):
-                shutil.rmtree(runtime)
-        channel.close()
-        if not normal_close and controller.alive():
-            with suppress(ProcessLookupError):
-                signal.pidfd_send_signal(controller_fd, signal.SIGTERM)
-                time.sleep(0.05)
-                signal.pidfd_send_signal(controller_fd, signal.SIGKILL)
-        os.close(controller_fd)
+        # ExitStack runs every independent cleanup even if an earlier callback fails.
+        # The fork boundary then exits with failure instead of unwinding into daemon code.
+        with ExitStack() as cleanup:
+            cleanup.callback(os.close, controller_fd)
+            cleanup.callback(_stop_controller, controller, controller_fd, normal_close)
+            cleanup.callback(channel.close)
+            cleanup.callback(_remove_runtime, runtime, (runtime_identity.st_dev, runtime_identity.st_ino))
+            cleanup.callback(_remove_record, record, policy.job_id, record_identity)
+            if turn is not None:
+                cleanup.callback(turn.close)
+            for child in owned.values():
+                cleanup.callback(child.stop)
+            for fd in barriers.values():
+                cleanup.callback(os.close, fd)
+
+
+def _remove_record(record: Path, session_id: str, identity: tuple[int, int] | None) -> None:
+    with suppress(FileNotFoundError):
+        metadata = record.lstat()
+        if not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != os.getuid():
+            return  # A replaced path is not an owned record.
+        current = (metadata.st_dev, metadata.st_ino)
+        if current == identity:
+            record.unlink()  # Cleanup does not depend on mutable JSON contents.
+            return
+        # A replaced/unregistered inode must still contain a valid matching session ID.
+        try:
+            with record.open('rb') as stream:
+                raw = stream.read(8193)
+            saved: Json = json.loads(raw) if len(raw) <= 8192 else None
+        except ValueError:
+            return  # Unknown ownership fails closed; later cleanup callbacks still run.
+        if isinstance(saved, dict) and saved.get('session_id') == session_id:
+            record.unlink()
+
+
+def _remove_runtime(runtime: Path, identity: tuple[int, int]) -> None:
+    with suppress(FileNotFoundError):
+        current = runtime.lstat()
+        if (current.st_dev, current.st_ino) == identity:
+            shutil.rmtree(runtime)
+
+
+def _stop_controller(controller: ProcessIdentity, descriptor: int, normal_close: bool) -> None:
+    if normal_close or not controller.alive():
+        return
+    with suppress(ProcessLookupError):
+        try:
+            signal.pidfd_send_signal(descriptor, signal.SIGTERM)
+        finally:
+            time.sleep(0.05)
+            signal.pidfd_send_signal(descriptor, signal.SIGKILL)
