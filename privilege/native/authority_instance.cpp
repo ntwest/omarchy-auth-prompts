@@ -6,6 +6,8 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <expected>
 #include <fcntl.h>
 #include <filesystem>
@@ -52,6 +54,15 @@ struct RecordedInstance final {
     std::filesystem::path authority_executable;
     std::filesystem::path snapshot_image;
 };
+
+auto report_stage(const char *const stage) -> void {
+    const char *const enabled = ::getenv("OMARCHY_PRIVILEGE_POLICY_DIAGNOSTIC");
+    if (::geteuid() == 0 && enabled != nullptr && std::string_view{enabled} == "1") {
+        (void)::fputs("authority_stage=", stderr);
+        (void)::fputs(stage, stderr);
+        (void)::fputc('\n', stderr);
+    }
+}
 
 auto secure_root_ancestors(const std::filesystem::path &path) -> bool {
     std::filesystem::path current = path.parent_path();
@@ -661,19 +672,27 @@ auto current_record() -> Result<RecordedInstance> {
 
 auto activate_profile(const ProfileManifest &manifest) -> Result<AuthorityInstance> {
     if (!valid_manifest(manifest)) {
+        report_stage("activate_manifest");
         return std::unexpected{Error::invalid_input};
     }
     auto recaptured = recapture_manifest(manifest);
-    if (!recaptured.has_value() || !matching_manifest(manifest, *recaptured)) {
+    if (!recaptured.has_value()) {
+        report_stage("activate_recapture");
+        return std::unexpected{Error::denied};
+    }
+    if (!matching_manifest(manifest, *recaptured)) {
+        report_stage("activate_manifest_binding");
         return std::unexpected{Error::denied};
     }
     auto image = measure_profile_image(recaptured->image_path);
     if (!image.has_value() || image->digest != recaptured->image_digest ||
         image->verity_digest != recaptured->verity_digest) {
+        report_stage("activate_image_measurement");
         return std::unexpected{Error::denied};
     }
     auto transition = run_transition("activate", &*recaptured);
     if (!transition.has_value()) {
+        report_stage("activate_transition");
         return std::unexpected{transition.error()};
     }
     auto record = current_record();
@@ -682,6 +701,7 @@ auto activate_profile(const ProfileManifest &manifest) -> Result<AuthorityInstan
         record->snapshot_verity_digest != recaptured->verity_digest ||
         record->snapshot_device != image->device || record->snapshot_inode != image->inode ||
         record->snapshot_image != recaptured->image_path) {
+        report_stage("activate_record");
         return std::unexpected{Error::denied};
     }
     AuthorityInstance instance{
@@ -698,6 +718,7 @@ auto activate_profile(const ProfileManifest &manifest) -> Result<AuthorityInstan
     };
     auto verified = verify_instance(instance);
     if (!verified.has_value()) {
+        report_stage("activate_verify");
         return std::unexpected{verified.error()};
     }
     return instance;
@@ -710,6 +731,7 @@ auto verify_instance(const AuthorityInstance &instance) -> Result<void> {
         instance.policy_snapshot_digest.size() != 32U ||
         instance.policy_snapshot_verity_digest.size() != 32U ||
         instance.policy_snapshot_device == 0U || instance.policy_snapshot_inode == 0U) {
+        report_stage("verify_instance_input");
         return std::unexpected{Error::invalid_input};
     }
     auto record = current_record();
@@ -727,27 +749,56 @@ auto verify_instance(const AuthorityInstance &instance) -> Result<void> {
         instance.authority_process.pid, image.has_value() ? *image : ImageMeasurement{});
     auto bus_owner = current_bus_owner();
     auto bus_pid = bus_owner_pid(instance.system_bus_owner);
-    if (!record.has_value() || !start.has_value() || !mount_namespace.has_value() ||
-        !host_mount_namespace.has_value() || !private_configuration.has_value() ||
-        !image.has_value() || !stock_identity.has_value() || !image_mounts.has_value() ||
-        !bus_owner.has_value() || !bus_pid.has_value() ||
-        record->profile.value != instance.profile.value ||
-        record->process.pid != instance.authority_process.pid ||
+    if (!record.has_value()) {
+        report_stage("verify_record");
+        return std::unexpected{Error::denied};
+    }
+    if (!start.has_value() ||
         record->process.start_identity != instance.authority_process.start_identity ||
-        *start != instance.authority_process.start_identity ||
+        *start != instance.authority_process.start_identity) {
+        report_stage("verify_start_identity");
+        return std::unexpected{Error::denied};
+    }
+    if (!mount_namespace.has_value() || !host_mount_namespace.has_value() ||
         *mount_namespace != instance.mount_namespace ||
         *host_mount_namespace == instance.mount_namespace ||
-        record->mount_namespace != instance.mount_namespace ||
-        record->bus_owner != instance.system_bus_owner || *bus_owner != instance.system_bus_owner ||
-        *bus_pid != instance.authority_process.pid ||
-        record->snapshot_digest != instance.policy_snapshot_digest ||
-        record->snapshot_verity_digest != instance.policy_snapshot_verity_digest ||
-        record->snapshot_device != instance.policy_snapshot_device ||
-        record->snapshot_inode != instance.policy_snapshot_inode ||
+        record->mount_namespace != instance.mount_namespace) {
+        report_stage("verify_mount_namespace");
+        return std::unexpected{Error::denied};
+    }
+    if (!private_configuration.has_value()) {
+        report_stage("verify_private_service");
+        return std::unexpected{Error::denied};
+    }
+    if (!image.has_value() || record->snapshot_image.empty() ||
         image->digest != instance.policy_snapshot_digest ||
         image->verity_digest != instance.policy_snapshot_verity_digest ||
         image->device != instance.policy_snapshot_device ||
-        image->inode != instance.policy_snapshot_inode || record->snapshot_image.empty()) {
+        image->inode != instance.policy_snapshot_inode) {
+        report_stage("verify_image_measurement");
+        return std::unexpected{Error::denied};
+    }
+    if (!stock_identity.has_value()) {
+        report_stage("verify_stock_polkit");
+        return std::unexpected{Error::denied};
+    }
+    if (!image_mounts.has_value()) {
+        report_stage("verify_snapshot_mounts");
+        return std::unexpected{Error::denied};
+    }
+    if (!bus_owner.has_value() || !bus_pid.has_value() ||
+        record->bus_owner != instance.system_bus_owner || *bus_owner != instance.system_bus_owner ||
+        *bus_pid != instance.authority_process.pid) {
+        report_stage("verify_bus_owner");
+        return std::unexpected{Error::denied};
+    }
+    if (record->profile.value != instance.profile.value ||
+        record->process.pid != instance.authority_process.pid ||
+        record->snapshot_digest != instance.policy_snapshot_digest ||
+        record->snapshot_verity_digest != instance.policy_snapshot_verity_digest ||
+        record->snapshot_device != instance.policy_snapshot_device ||
+        record->snapshot_inode != instance.policy_snapshot_inode) {
+        report_stage("verify_record_binding");
         return std::unexpected{Error::denied};
     }
     return {};
