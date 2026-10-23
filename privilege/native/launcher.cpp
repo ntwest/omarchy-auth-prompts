@@ -20,6 +20,7 @@
 #include <fcntl.h>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <grp.h>
 #include <limits>
 #include <linux/prctl.h>
@@ -862,7 +863,8 @@ auto Launcher::attach_authentication_turn(const OwnedJob &job, KernelPeer &sende
     return {};
 }
 
-auto Launcher::commit_job(OwnedJob &job, const ApprovalReceipt &receipt)
+auto Launcher::commit_job(OwnedJob &job, const ApprovalReceipt &receipt,
+                          const std::function<void(const HeldProcessPair &)> &observer)
     -> Result<ExecutionResult> {
     std::shared_ptr<JobRecord> record;
     {
@@ -901,6 +903,14 @@ auto Launcher::commit_job(OwnedJob &job, const ApprovalReceipt &receipt)
             const auto refused = refuse_precommit(impl_->outcomes, job.request_id, Error::denied);
             impl_->jobs.erase(found);
             return refused;
+        }
+        if (observer) {
+            observer(HeldProcessPair{
+                .parent = record->parent,
+                .child = record->child,
+                .parent_pidfd = record->parent_pidfd.get(),
+                .child_pidfd = record->child_pidfd.get(),
+            });
         }
         const AgentBinding binding{
             .authority_bus_owner = text_of(impl_->instance.system_bus_owner),

@@ -4,6 +4,7 @@
 
 #include <chrono>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <utility>
 
@@ -73,6 +74,13 @@ struct LauncherOptions final {
     std::chrono::nanoseconds pending_approval_timeout{Limits::default_approval_deadline};
 };
 
+struct HeldProcessPair final {
+    ProcessIdentity parent;
+    ProcessIdentity child;
+    int parent_pidfd{-1};
+    int child_pidfd{-1};
+};
+
 class Launcher final {
   private:
     struct Impl;
@@ -98,7 +106,9 @@ class Launcher final {
                                    const RequestId &job_request_id) -> Result<OwnedJob>;
     [[nodiscard]] auto attach_authentication_turn(const OwnedJob &job, KernelPeer &sender)
         -> Result<void>;
-    [[nodiscard]] auto commit_job(OwnedJob &job, const ApprovalReceipt &receipt)
+    // The optional root-owned observer receives borrowed pidfds before the startup barrier opens.
+    [[nodiscard]] auto commit_job(OwnedJob &job, const ApprovalReceipt &receipt,
+                                  const std::function<void(const HeldProcessPair &)> &observer = {})
         -> Result<ExecutionResult>;
     [[nodiscard]] auto cancel_job(const RequestId &request_id) -> Result<ExecutionResult>;
     [[nodiscard]] auto query_outcome(const RequestId &request_id) -> Result<ExecutionResult>;

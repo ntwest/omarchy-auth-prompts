@@ -74,6 +74,13 @@ struct DeathReport final {
 };
 static_assert(std::is_trivially_copyable_v<DeathReport>);
 
+struct DeathProcesses final {
+    privilege::RequestId job;
+    privilege::ProcessIdentity parent;
+    privilege::ProcessIdentity child;
+};
+static_assert(std::is_trivially_copyable_v<DeathProcesses>);
+
 class Descriptor final {
   public:
     explicit Descriptor(const int value = -1) noexcept : value_{value} {}
@@ -101,6 +108,12 @@ class Descriptor final {
     int value_;
 };
 
+struct PinnedDeathProcesses final {
+    DeathProcesses report;
+    Descriptor parent;
+    Descriptor child;
+};
+
 auto write_bytes(const int descriptor, const privilege::ByteView bytes) -> bool {
     std::size_t written{};
     while (written < bytes.size()) {
@@ -114,6 +127,111 @@ auto write_bytes(const int descriptor, const privilege::ByteView bytes) -> bool 
         written += static_cast<std::size_t>(count);
     }
     return true;
+}
+
+auto send_death_processes(const int socket, const privilege::RequestId &job,
+                          const privilege::HeldProcessPair &pair) -> bool {
+    DeathProcesses report{.job = job, .parent = pair.parent, .child = pair.child};
+    std::array<int, 2> descriptors{pair.parent_pidfd, pair.child_pidfd};
+    iovec payload{.iov_base = &report, .iov_len = sizeof(report)};
+    alignas(cmsghdr) std::array<char, CMSG_SPACE(sizeof(descriptors))> control{};
+    msghdr message{};
+    message.msg_iov = &payload;
+    message.msg_iovlen = 1U;
+    message.msg_control = control.data();
+    message.msg_controllen = control.size();
+    auto *const ancillary = CMSG_FIRSTHDR(&message);
+    if (ancillary == nullptr) {
+        return false;
+    }
+    ancillary->cmsg_level = SOL_SOCKET;
+    ancillary->cmsg_type = SCM_RIGHTS;
+    ancillary->cmsg_len = CMSG_LEN(sizeof(descriptors));
+    // INVARIANT: the ancillary buffer and cmsg_len both reserve exactly two descriptors.
+    std::memcpy(CMSG_DATA(ancillary), descriptors.data(), sizeof(descriptors));
+    return ::sendmsg(socket, &message, MSG_DONTWAIT | MSG_NOSIGNAL) ==
+           static_cast<ssize_t>(sizeof(report));
+}
+
+auto receive_death_processes(const int socket) -> std::optional<PinnedDeathProcesses> {
+    DeathProcesses report{};
+    iovec payload{.iov_base = &report, .iov_len = sizeof(report)};
+    alignas(cmsghdr) std::array<char, CMSG_SPACE(sizeof(std::array<int, 2>))> control{};
+    msghdr message{};
+    message.msg_iov = &payload;
+    message.msg_iovlen = 1U;
+    message.msg_control = control.data();
+    message.msg_controllen = control.size();
+    const auto count = ::recvmsg(socket, &message, MSG_CMSG_CLOEXEC | MSG_DONTWAIT);
+    if (!std::cmp_equal(count, sizeof(report)) || (static_cast<unsigned int>(message.msg_flags) &
+                                                   static_cast<unsigned int>(MSG_CTRUNC)) != 0U) {
+        return std::nullopt;
+    }
+    auto *const ancillary = CMSG_FIRSTHDR(&message);
+    if (ancillary == nullptr || CMSG_NXTHDR(&message, ancillary) != nullptr ||
+        ancillary->cmsg_level != SOL_SOCKET || ancillary->cmsg_type != SCM_RIGHTS ||
+        ancillary->cmsg_len != CMSG_LEN(sizeof(std::array<int, 2>))) {
+        return std::nullopt;
+    }
+    std::array<int, 2> descriptors{};
+    // INVARIANT: the checked SCM_RIGHTS record has exactly two int payload slots.
+    std::memcpy(descriptors.data(), CMSG_DATA(ancillary), sizeof(descriptors));
+    return PinnedDeathProcesses{
+        .report = report,
+        .parent = Descriptor{descriptors[0]},
+        .child = Descriptor{descriptors[1]},
+    };
+}
+
+auto wait_for_process_exit(const int pidfd, const std::chrono::steady_clock::time_point deadline)
+    -> bool {
+    while (std::chrono::steady_clock::now() < deadline) {
+        struct pollfd ready{.fd = pidfd, .events = POLLIN, .revents = 0};
+        const auto result = ::poll(&ready, 1U, 20);
+        if (result > 0) {
+            return (static_cast<unsigned int>(ready.revents) & static_cast<unsigned int>(POLLIN)) !=
+                   0U;
+        }
+        if (result < 0 && errno != EINTR) {
+            return false;
+        }
+    }
+    return false;
+}
+
+struct NaturalExit final {
+    bool parent;
+    bool child;
+};
+
+auto observe_natural_exits(const int parent_pidfd, const int child_pidfd,
+                           const std::chrono::steady_clock::time_point deadline) -> NaturalExit {
+    const bool parent = wait_for_process_exit(parent_pidfd, deadline);
+    const bool child = wait_for_process_exit(child_pidfd, deadline);
+    if (!parent || !child) {
+        (void)::syscall(SYS_pidfd_send_signal, child_pidfd, 9, nullptr, 0U);
+        (void)::syscall(SYS_pidfd_send_signal, parent_pidfd, 9, nullptr, 0U);
+    }
+    return {.parent = parent, .child = child};
+}
+
+auto pidfd_names_process(const int pidfd, const privilege::ProcessIdentity &identity) -> bool {
+    if (pidfd < 0 || identity.uid != 1000U || identity.pid <= 0 || identity.start_identity == 0U) {
+        return false;
+    }
+    std::ifstream details{"/proc/self/fdinfo/" + std::to_string(pidfd)};
+    std::string line;
+    while (std::getline(details, line)) {
+        if (!line.starts_with("Pid:\t")) {
+            continue;
+        }
+        privilege::ProcessId pinned{};
+        const auto value = std::string_view{line}.substr(5U);
+        const auto parsed = std::from_chars(value.data(), value.data() + value.size(), pinned);
+        return parsed.ec == std::errc{} && parsed.ptr == value.data() + value.size() &&
+               pinned == identity.pid;
+    }
+    return false;
 }
 
 auto proof_signature(const privilege::ByteView frame) -> privilege::Result<privilege::Bytes> {
@@ -234,7 +352,8 @@ auto send_turn_descriptor(const int socket, const int descriptor) -> bool {
     entry->cmsg_level = SOL_SOCKET;
     entry->cmsg_type = SCM_RIGHTS;
     entry->cmsg_len = CMSG_LEN(sizeof(int));
-    // INVARIANT: the ancillary buffer reserves one int and cmsg_len names exactly that payload.
+    // INVARIANT: the ancillary buffer reserves one int and cmsg_len names exactly
+    // that payload.
     std::memcpy(CMSG_DATA(entry), &descriptor, sizeof(descriptor));
     return ::sendmsg(socket, &message, 0) == 1;
 }
@@ -563,6 +682,58 @@ auto death_handshake_probe() -> int {
     const bool received = read_exact(report_read.get(), &report, sizeof(report));
     const auto status = wait_for_death_worker(worker);
     return received && report.scope_launcher_pid == worker && status == 73 * 256 ? 0 : 1;
+}
+
+auto death_delayed_probe() -> int {
+    std::array<int, 2> channel{};
+    if (::socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, channel.data()) != 0) {
+        return 1;
+    }
+    Descriptor const sender{channel[0]};
+    Descriptor const receiver{channel[1]};
+    const auto child = ::fork();
+    if (child == 0) {
+        (void)::poll(nullptr, 0U, 400);
+        _exit(0);
+    }
+    if (child <= 0) {
+        return 1;
+    }
+    Descriptor const pidfd{static_cast<int>(::syscall(SYS_pidfd_open, child, 0U))};
+    if (!pidfd.valid()) {
+        (void)::syscall(SYS_kill, child, 9);
+        (void)::waitpid(child, nullptr, 0);
+        return 1;
+    }
+    const privilege::RequestId job{};
+    const privilege::ProcessIdentity identity{
+        .uid = static_cast<privilege::UserId>(::getuid()),
+        .pid = child,
+        .start_identity = 1U,
+    };
+    const privilege::HeldProcessPair pair{
+        .parent = identity,
+        .child = identity,
+        .parent_pidfd = pidfd.get(),
+        .child_pidfd = pidfd.get(),
+    };
+    const bool sent = send_death_processes(sender.get(), job, pair);
+    auto received = sent ? receive_death_processes(receiver.get()) : std::nullopt;
+    if (!received.has_value() || received->report.job.value != job.value ||
+        !received->parent.valid() || !received->child.valid()) {
+        (void)::syscall(SYS_pidfd_send_signal, pidfd.get(), 9, nullptr, 0U);
+        (void)::waitpid(child, nullptr, 0);
+        return 1;
+    }
+    const auto observed =
+        observe_natural_exits(received->parent.get(), received->child.get(),
+                              std::chrono::steady_clock::now() + std::chrono::milliseconds{50});
+    int status{};
+    // Linux wait status is the terminating signal number for an uncoredumped signal exit.
+    return ::waitpid(child, &status, 0) == child && !observed.parent && !observed.child &&
+                   status == 9
+               ? 0
+               : 1;
 }
 
 auto marker_probe_child() -> int {
@@ -1122,7 +1293,7 @@ auto lifecycle_job(privilege::Launcher &launcher, const privilege::Scope &scope,
 
 auto run_agent_death(privilege::Launcher &launcher, const privilege::Route &route,
                      const privilege::Scope &scope, const privilege::ByteView public_key,
-                     const int report_descriptor) -> bool {
+                     const int report_descriptor, const int process_socket) -> bool {
     const auto output = random_id();
     auto job = lifecycle_job(launcher, scope, output);
     if (!job.has_value()) {
@@ -1155,7 +1326,13 @@ auto run_agent_death(privilege::Launcher &launcher, const privilege::Route &rout
         std::cerr << "authority lifecycle=death stage=report\n";
         return false;
     }
-    const auto committed = launcher.commit_job(*job, *receipt);
+    const auto committed = launcher.commit_job(
+        *job, *receipt,
+        [process_socket, request_id = job->request_id](const privilege::HeldProcessPair &pair) {
+            if (!send_death_processes(process_socket, request_id, pair)) {
+                std::cerr << "authority lifecycle=death stage=process_handoff\n";
+            }
+        });
     std::cerr << "authority lifecycle=death stage=unexpected_commit_return"
               << " error=" << (committed.has_value() ? -1 : static_cast<int>(committed.error()))
               << '\n';
@@ -1232,7 +1409,7 @@ auto run_selected_mode(const RunMode mode, privilege::Launcher &launcher,
                        const privilege::AuthorityInstance &instance,
                        privilege::OutcomeStore &outcomes, const privilege::Route &route,
                        const privilege::Scope &scope, const privilege::ByteView public_key,
-                       const int death_report_descriptor) -> int {
+                       const int death_report_descriptor, const int death_process_socket) -> int {
     switch (mode) {
     case RunMode::admission: {
         const auto invocation = invocation_for(random_id());
@@ -1240,7 +1417,10 @@ auto run_selected_mode(const RunMode mode, privilege::Launcher &launcher,
                                                                                              : 1;
     }
     case RunMode::agent_death:
-        return run_agent_death(launcher, route, scope, public_key, death_report_descriptor) ? 0 : 1;
+        return run_agent_death(launcher, route, scope, public_key, death_report_descriptor,
+                               death_process_socket)
+                   ? 0
+                   : 1;
     case RunMode::native_denial:
         return run_native_denial(launcher, route, scope, public_key) ? 0 : 1;
     case RunMode::implicit:
@@ -1275,7 +1455,7 @@ auto parse_run_mode(const std::string_view command) -> std::optional<RunMode> {
 auto run(const std::filesystem::path &image, const std::filesystem::path &enrollment,
          const std::filesystem::path &review, const std::filesystem::path &administrator_enrollment,
          const std::filesystem::path &public_key_file, const RunMode mode,
-         const int death_report_descriptor = -1) -> int {
+         const int death_report_descriptor = -1, const int death_process_socket = -1) -> int {
     std::ifstream key_input{public_key_file, std::ios::binary};
     const std::string key_text{std::istreambuf_iterator<char>{key_input},
                                std::istreambuf_iterator<char>{}};
@@ -1342,7 +1522,7 @@ auto run(const std::filesystem::path &image, const std::filesystem::path &enroll
     }
 
     return run_selected_mode(mode, **launcher, *instance, **outcomes, *route, held_scope.get(),
-                             public_key, death_report_descriptor);
+                             public_key, death_report_descriptor, death_process_socket);
 }
 
 auto wait_for_death_worker(const int worker) -> std::optional<int> {
@@ -1380,21 +1560,40 @@ auto death_outcome(const DeathReport &report) -> privilege::Result<privilege::Ex
     return (*outcomes)->query(report.job);
 }
 
+auto log_death_failure(const bool reported, const bool processes_bound, const NaturalExit processes,
+                       const bool scope_closed, const std::optional<int> status,
+                       const privilege::Result<privilege::ExecutionResult> &outcome) -> void {
+    std::cerr << "authority lifecycle=death stage=supervisor"
+              << " reported=" << (reported ? 1 : 0)
+              << " processes_bound=" << (processes_bound ? 1 : 0)
+              << " parent_exited=" << (processes.parent ? 1 : 0)
+              << " child_exited=" << (processes.child ? 1 : 0)
+              << " scope_closed=" << (scope_closed ? 1 : 0) << " status=" << status.value_or(-1)
+              << " outcome="
+              << (outcome.has_value() ? static_cast<int>(outcome->outcome.index()) : -1) << '\n';
+}
+
 auto run_death_supervised(char *const *const argv) -> int {
     std::array<int, 2> channel{};
-    if (::pipe2(channel.data(), O_CLOEXEC) != 0) {
+    std::array<int, 2> process_channel{};
+    if (::pipe2(channel.data(), O_CLOEXEC) != 0 ||
+        ::socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, process_channel.data()) != 0) {
         return 1;
     }
     Descriptor report_read{channel[0]};
     Descriptor report_write{channel[1]};
+    Descriptor process_read{process_channel[0]};
+    Descriptor process_write{process_channel[1]};
     const auto worker = ::fork();
     if (worker == 0) {
         report_read.reset();
+        process_read.reset();
         (void)::close(marker_descriptor);
         _exit(run(argv[2], argv[3], argv[4], argv[5], argv[6], RunMode::agent_death,
-                  report_write.get()));
+                  report_write.get(), process_write.get()));
     }
     report_write.reset();
+    process_write.reset();
     if (worker <= 0) {
         return 1;
     }
@@ -1402,9 +1601,22 @@ auto run_death_supervised(char *const *const argv) -> int {
     struct pollfd ready{.fd = report_read.get(), .events = POLLIN, .revents = 0};
     const bool reported =
         ::poll(&ready, 1U, 30'000) > 0 && read_exact(report_read.get(), &report, sizeof(report));
+    struct pollfd process_ready{.fd = process_read.get(), .events = POLLIN, .revents = 0};
+    auto processes = reported && ::poll(&process_ready, 1U, 15'000) > 0
+                         ? receive_death_processes(process_read.get())
+                         : std::nullopt;
+    const bool processes_bound =
+        processes.has_value() && processes->report.job.value == report.job.value &&
+        pidfd_names_process(processes->parent.get(), processes->report.parent) &&
+        pidfd_names_process(processes->child.get(), processes->report.child);
     Descriptor const scope_pidfd{
         reported ? static_cast<int>(::syscall(SYS_pidfd_open, report.scope_launcher_pid, 0U)) : -1};
     const auto status = wait_for_death_worker(worker);
+    const auto exits =
+        processes_bound
+            ? observe_natural_exits(processes->parent.get(), processes->child.get(),
+                                    std::chrono::steady_clock::now() + std::chrono::seconds{10})
+            : NaturalExit{};
     const bool scope_closed = reported && cleanup_dead_scope(report, scope_pidfd.get());
     (void)::unlink(agent_death_path);
     (void)::poll(nullptr, 0U, 1000);
@@ -1412,17 +1624,13 @@ auto run_death_supervised(char *const *const argv) -> int {
                                   : privilege::Result<privilege::ExecutionResult>{
                                         std::unexpected{privilege::Error::unavailable}};
     // Linux wait status stores a normal exit code in bits 8 through 15.
-    const bool passed = reported && scope_closed && status.has_value() && *status == 73 * 256 &&
+    const bool passed = reported && processes_bound && exits.parent && exits.child &&
+                        scope_closed && status.has_value() && *status == 73 * 256 &&
                         outcome.has_value() &&
                         !std::holds_alternative<privilege::NotStarted>(outcome->outcome) &&
                         !std::filesystem::exists(observation_path(report.output));
     if (!passed) {
-        std::cerr << "authority lifecycle=death stage=supervisor"
-                  << " reported=" << (reported ? 1 : 0)
-                  << " scope_closed=" << (scope_closed ? 1 : 0) << " status=" << status.value_or(-1)
-                  << " outcome="
-                  << (outcome.has_value() ? static_cast<int>(outcome->outcome.index()) : -1)
-                  << '\n';
+        log_death_failure(reported, processes_bound, exits, scope_closed, status, outcome);
     }
     return check(passed, "agent_death_has_no_fallback") ? 0 : 1;
 }
@@ -1432,6 +1640,9 @@ auto main(const int argc, char *const *const argv) -> int {
     if (argc == 2 && marker_probe_enabled()) {
         if (std::string_view{argv[1]} == "death-handshake-probe") {
             return death_handshake_probe();
+        }
+        if (std::string_view{argv[1]} == "death-delayed-probe") {
+            return death_delayed_probe();
         }
         if (std::string_view{argv[1]} == "marker-probe-child") {
             return marker_probe_child();
@@ -1464,10 +1675,10 @@ auto main(const int argc, char *const *const argv) -> int {
         }
         return run(argv[2], argv[3], argv[4], argv[5], argv[6], *mode);
     }
-    std::cerr
-        << "usage: privilege_authority_suite run|run-one|run-admission|"
-           "run-lifecycle-death|run-lifecycle-deny|run-lifecycle-implicit <image> <enrollment> "
-           "<review> "
-           "<administrator-enrollment> <public-key-blob-file>\n";
+    std::cerr << "usage: privilege_authority_suite run|run-one|run-admission|"
+                 "run-lifecycle-death|run-lifecycle-deny|run-lifecycle-implicit "
+                 "<image> <enrollment> "
+                 "<review> "
+                 "<administrator-enrollment> <public-key-blob-file>\n";
     return 64;
 }
