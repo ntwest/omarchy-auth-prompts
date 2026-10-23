@@ -34,3 +34,5 @@ privilege/native/gate.sh all
 privilege/crypto/build.sh --mode production --source .seat-agent-build/upstream/openssh-10.6p1 --output .privilege-build/crypto/review-production
 {"version":1,"proof_provider":false,"offline_verify":true}
 ```
+
+Compiled-artifact inspection also found neither `sshsig_signb` nor `sshkey_load_private` in `review5/privilege-verify`; both symbols are present in the separately compiled signing binaries. A production helper run with a valid canonical approval frame, `/tmp/sk-dummy.so`, and live admission/PIN descriptor bytes returned failure while both descriptor bytes remained unread. That proves production rejects the unapproved provider before credential consumption or handle loading.
