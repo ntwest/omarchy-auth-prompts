@@ -36,7 +36,7 @@ make_private_dir "$build/seed"
 make_private_dir "$build/serial"
 make_private_dir "$build/tools"
 
-for tool in gpg gpgv sha256sum xorriso qemu-system-x86_64 curl; do
+for tool in base64 bsdtar gpg gpgv sha256sum timeout xorriso qemu-system-x86_64 curl; do
     require_tool "$tool"
 done
 
@@ -44,6 +44,10 @@ filename=$(lock_value filename)
 digest=$(lock_value sha256)
 signature=$(lock_value signature)
 keyring=$(lock_value keyring)
+trust_anchor=$(lock_value trust_anchor)
+trust_anchor_sha256=$(lock_value trust_anchor_sha256)
+trust_anchor_primary=$(lock_value trust_anchor_primary)
+signing_subkey=$(lock_value signing_subkey)
 url=$(lock_value url)
 signature_url=$(lock_value signature_url)
 image="$build/images/$filename"
@@ -56,26 +60,50 @@ if [[ ! -x $qemu_img ]]; then
     printf 'missing private qemu-img at %s; stage the official qemu-img 11.1.2-1 package there, not in the host system\n' "$qemu_img" >&2
     exit 69
 fi
+if [[ -L $qemu_img ]]; then
+    printf 'private qemu-img must not be a symbolic link\n' >&2
+    exit 65
+fi
 if [[ ! -r $keyring || -L $keyring ]]; then
     printf 'trusted Arch keyring is unavailable: %s\n' "$keyring" >&2
     exit 69
 fi
+anchor_path="$lab/$trust_anchor"
+if [[ ! -r $anchor_path || -L $anchor_path ]]; then
+    printf 'approved Arch Boxes trust anchor is unavailable: %s\n' "$anchor_path" >&2
+    exit 69
+fi
+printf '%s  %s\n' "$trust_anchor_sha256" "$anchor_path" | sha256sum --check --status - || {
+    printf 'approved Arch Boxes trust anchor digest verification failed\n' >&2
+    exit 65
+}
 key_home="$build/tools/gnupg"
 make_private_dir "$key_home"
 binary_keyring="$build/tools/archlinux-binary.gpg"
 gpg --no-options --homedir "$key_home" --batch --yes --dearmor --output "$binary_keyring" "$keyring"
+image_key_home="$build/tools/arch-boxes-gnupg"
+make_private_dir "$image_key_home"
+image_keyring="$build/tools/arch-boxes-binary.gpg"
+gpg --no-options --homedir "$image_key_home" --batch --yes --dearmor --output "$image_keyring" "$anchor_path"
+anchor_primary=$(gpg --no-options --homedir "$image_key_home" --with-colons --show-keys "$anchor_path" | awk -F: '$1 == "fpr" { print $10; exit }')
+if [[ $anchor_primary != "$trust_anchor_primary" ]]; then
+    printf 'approved Arch Boxes trust anchor primary fingerprint mismatch\n' >&2
+    exit 65
+fi
 if [[ ! -r $qemu_package || ! -r $qemu_package_signature || -L $qemu_package || -L $qemu_package_signature ]]; then
     printf 'missing signed private qemu-img 11.1.2-1 package inputs\n' >&2
     exit 69
 fi
-gpgv --keyring "$binary_keyring" "$qemu_package_signature" "$qemu_package" >/dev/null || {
+gpgv --homedir "$key_home" --keyring "$binary_keyring" "$qemu_package_signature" "$qemu_package" >/dev/null || {
     printf 'qemu-img package signature verification failed against the installed Arch keyring\n' >&2
     exit 65
 }
-"$qemu_img" --version | grep -q '11.1.2' || {
-    printf 'private qemu-img does not report version 11.1.2\n' >&2
+package_qemu_hash=$(bsdtar -xOf "$qemu_package" usr/bin/qemu-img | sha256sum | awk '{print $1}')
+actual_qemu_hash=$(sha256sum "$qemu_img" | awk '{print $1}')
+if [[ $package_qemu_hash != "$actual_qemu_hash" ]]; then
+    printf 'private qemu-img does not match the verified package member\n' >&2
     exit 65
-}
+fi
 
 for source in "$filename" "$signature"; do
     staged="$build/downloads/$source"
@@ -96,19 +124,36 @@ printf '%s  %s\n' "$digest" "$image" | sha256sum --check --status - || {
     printf 'image digest verification failed\n' >&2
     exit 65
 }
-gpgv --keyring "$binary_keyring" "$image_signature" "$image" >/dev/null || {
-    printf 'image signature verification failed against the installed Arch keyring\n' >&2
+image_status=$(gpgv --homedir "$image_key_home" --status-fd 1 --keyring "$image_keyring" "$image_signature" "$image" 2>/dev/null) || {
+    printf 'image signature verification failed against the approved Arch Boxes trust anchor\n' >&2
     exit 65
 }
+if ! printf '%s\n' "$image_status" | grep -Eq "^\[GNUPG:\] VALIDSIG ${signing_subkey} "; then
+    printf 'image signature did not use the approved Arch Boxes signing subkey\n' >&2
+    exit 65
+fi
 chmod 0400 "$image" "$image_signature"
 
 overlay="$build/images/privilege-lab-overlay.qcow2"
 if [[ ! -e $overlay ]]; then
     "$qemu_img" create -f qcow2 -F qcow2 -b "$image" "$overlay" >/dev/null
 fi
+data_disk="$build/images/privilege-lab-data.raw"
+if [[ ! -e $data_disk ]]; then
+    "$qemu_img" create -f raw "$data_disk" 256M >/dev/null
+fi
 if ! "$qemu_img" info --output=json "$overlay" | grep -q 'qcow2'; then
     printf 'disposable overlay is invalid\n' >&2
     exit 65
+fi
+guest_source_sha256=$(sha256sum "$lab/guest-run.sh" | awk '{print $1}')
+if grep -q 'OMARCHY_PRIVILEGE_LAB prepare passed' "$build/serial/prepare.log" \
+    && grep -q 'OMARCHY_PRIVILEGE_LAB package_source https://archive.archlinux.org/packages/p/polkit/polkit-127-3-x86_64.pkg.tar.zst' "$build/serial/prepare.log" \
+    && grep -q 'OMARCHY_PRIVILEGE_LAB package_signature verified' "$build/serial/prepare.log" \
+    && grep -Eq 'OMARCHY_PRIVILEGE_LAB package_signer [0-9A-F]{40}' "$build/serial/prepare.log" \
+    && grep -q 'OMARCHY_PRIVILEGE_LAB offline_waits masked' "$build/serial/prepare.log" \
+    && grep -q "OMARCHY_PRIVILEGE_LAB guest_source_sha256=$guest_source_sha256" "$build/serial/prepare.log"; then
+    exit 0
 fi
 
 prepare_seed="$build/seed/prepare.iso"
@@ -116,7 +161,7 @@ script_base64=$(base64 --wrap=0 "$lab/guest-run.sh")
 seed_dir=$(mktemp --directory "$build/seed/prepare.XXXXXX")
 trap 'rm -rf -- "$seed_dir"' EXIT
 cat >"$seed_dir/meta-data" <<'EOF'
-instance-id: omarchy-privilege-lab-prepare-v1
+instance-id: omarchy-privilege-lab-prepare-v11
 local-hostname: omarchy-privilege-lab
 EOF
 cat >"$seed_dir/user-data" <<EOF
@@ -127,6 +172,9 @@ users:
     groups: wheel
     shell: /bin/bash
 write_files:
+  - path: /etc/omarchy-privilege-lab-guest
+    permissions: '0644'
+    content: omarchy-privilege-lab-v1
   - path: /usr/local/libexec/omarchy-privilege-lab-guest
     permissions: '0755'
     encoding: b64
@@ -141,8 +189,28 @@ accel=(-accel "tcg,thread=multi")
 if [[ -r /dev/kvm && -w /dev/kvm ]]; then
     accel=(-accel kvm)
 fi
-timeout --foreground 900 qemu-system-x86_64 -machine q35 "${accel[@]}" -m 4096 -smp 2 -display none -monitor none -no-reboot -usb off -serial "file:$serial" -drive "file=$overlay,format=qcow2,if=virtio" -drive "file=$prepare_seed,format=raw,media=cdrom,readonly=on" -nic user
-grep -qx 'OMARCHY_PRIVILEGE_LAB prepare passed' "$serial" || {
+timeout --foreground 900 qemu-system-x86_64 -machine q35,usb=off -smbios type=1,manufacturer=Omarchy,product=PrivilegeLab,serial=omarchy-privilege-lab-v1 "${accel[@]}" -m 4096 -smp 2 -display none -monitor none -no-reboot -serial "file:$serial" -drive "file=$overlay,format=qcow2,if=none,id=lab_root" -device virtio-blk-pci,drive=lab_root,bootindex=0 -drive "file=$data_disk,format=raw,if=none,id=lab_data" -device virtio-blk-pci,drive=lab_data,serial=omarchy-lab-data -drive "file=$prepare_seed,format=raw,media=cdrom,readonly=on" -nic user
+grep -q 'OMARCHY_PRIVILEGE_LAB prepare passed' "$serial" || {
     printf 'guest preparation did not complete; inspect %s\n' "$serial" >&2
+    exit 70
+}
+grep -q 'OMARCHY_PRIVILEGE_LAB package_source https://archive.archlinux.org/packages/p/polkit/polkit-127-3-x86_64.pkg.tar.zst' "$serial" || {
+    printf 'guest package source evidence is missing\n' >&2
+    exit 70
+}
+grep -q 'OMARCHY_PRIVILEGE_LAB package_signature verified' "$serial" || {
+    printf 'guest package signature evidence is missing\n' >&2
+    exit 70
+}
+grep -Eq 'OMARCHY_PRIVILEGE_LAB package_signer [0-9A-F]{40}' "$serial" || {
+    printf 'guest package signer evidence is missing\n' >&2
+    exit 70
+}
+grep -q 'OMARCHY_PRIVILEGE_LAB offline_waits masked' "$serial" || {
+    printf 'guest offline wait masking evidence is missing\n' >&2
+    exit 70
+}
+grep -q "OMARCHY_PRIVILEGE_LAB guest_source_sha256=$guest_source_sha256" "$serial" || {
+    printf 'guest source evidence is missing\n' >&2
     exit 70
 }

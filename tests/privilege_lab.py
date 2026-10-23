@@ -19,6 +19,25 @@ MAX_CHECKS = 64
 MAX_EVENTS = 128
 _SUITE = re.compile(r"[a-z0-9][a-z0-9-]{0,31}\Z")
 _EVENT_TEXT = re.compile(r"[A-Za-z0-9_.:-]{1,128}\Z")
+_SHA256 = re.compile(r"[0-9a-f]{64}\Z")
+_EVIDENCE_FIELDS = frozenset(
+    {
+        "image_sha256",
+        "guest_source_sha256",
+        "qemu_sha256",
+        "qemu_package_sha256",
+        "polkit_package_sha256",
+        "polkit_package_source_url",
+        "polkit_package_signature_status",
+        "polkit_package_signer",
+    }
+)
+_EVIDENCE_HASH_FIELDS = _EVIDENCE_FIELDS - {
+    "polkit_package_source_url",
+    "polkit_package_signature_status",
+    "polkit_package_signer",
+}
+_POLKIT_PACKAGE_URL = "https://archive.archlinux.org/packages/p/polkit/polkit-127-3-x86_64.pkg.tar.zst"
 
 type JsonValue = str | int | bool | list[JsonValue] | dict[str, JsonValue] | None
 
@@ -42,6 +61,10 @@ class ImageLock:
     keyring: Path
     url: str = ""
     signature_url: str = ""
+    trust_anchor: str = ""
+    trust_anchor_sha256: str = ""
+    trust_anchor_primary: str = ""
+    signing_subkey: str = ""
 
     @classmethod
     def from_file(cls, path: Path) -> ImageLock:
@@ -57,6 +80,10 @@ class ImageLock:
             "sha256",
             "signature",
             "keyring",
+            "trust_anchor",
+            "trust_anchor_sha256",
+            "trust_anchor_primary",
+            "signing_subkey",
             "url",
             "signature_url",
         }
@@ -75,6 +102,10 @@ class ImageLock:
             keyring=Path(values["keyring"]),
             url=values["url"],
             signature_url=values["signature_url"],
+            trust_anchor=values["trust_anchor"],
+            trust_anchor_sha256=values["trust_anchor_sha256"],
+            trust_anchor_primary=values["trust_anchor_primary"],
+            signing_subkey=values["signing_subkey"],
         )
 
 
@@ -103,13 +134,16 @@ def verify_image(path: Path, lock: ImageLock) -> None:
         raise ValidationError("image signature is missing")
     if not _is_regular_file(lock.keyring):
         raise ValidationError("trusted Arch keyring is unavailable")
-    result = subprocess.run(
-        ["gpgv", "--keyring", str(lock.keyring), str(signature), str(path)],
-        capture_output=True,
-        check=False,
-        text=True,
-        timeout=30,
-    )
+    try:
+        result = subprocess.run(
+            ["gpgv", "--keyring", str(lock.keyring), str(signature), str(path)],
+            capture_output=True,
+            check=False,
+            text=True,
+            timeout=30,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise ValidationError("image signature verification is unavailable") from exc
     if result.returncode != 0:
         raise ValidationError("image signature verification failed")
 
@@ -333,34 +367,42 @@ def _read_report(path: Path) -> LabReport:
         decoded, {"version", "passed", "checks", "events", "evidence"}
     )
     version = report["version"]
-    passed = report["passed"]
-    if version != 1 or type(passed) is not bool:
+    report_passed = report["passed"]
+    if type(version) is not int or version != 1 or type(report_passed) is not bool:
         raise ValidationError("guest report has an unsupported version")
     checks_value = report["checks"]
     if not isinstance(checks_value, dict) or not checks_value or len(checks_value) > MAX_CHECKS:
         raise ValidationError("guest report has invalid checks")
     checks: dict[str, bool] = {}
-    for name, passed in checks_value.items():
-        if not _EVENT_TEXT.fullmatch(name) or type(passed) is not bool:
+    for name, check_passed in checks_value.items():
+        if not _EVENT_TEXT.fullmatch(name) or type(check_passed) is not bool:
             raise ValidationError("guest report has invalid checks")
-        checks[name] = passed
+        checks[name] = check_passed
+    if report_passed is not all(checks.values()):
+        raise ValidationError("guest report has inconsistent status")
     events_value = report["events"]
     if not isinstance(events_value, list) or len(events_value) > MAX_EVENTS:
         raise ValidationError("guest report has invalid events")
     evidence_value = report["evidence"]
-    if not isinstance(evidence_value, dict) or len(evidence_value) > MAX_CHECKS:
+    if not isinstance(evidence_value, dict) or frozenset(evidence_value) != _EVIDENCE_FIELDS:
         raise ValidationError("guest report has invalid evidence")
     evidence: dict[str, str] = {}
     for name, value in evidence_value.items():
         if (
             _EVENT_TEXT.fullmatch(name) is None
             or not isinstance(value, str)
-            or len(value) > 128
+            or (
+                name in _EVIDENCE_HASH_FIELDS
+                and _SHA256.fullmatch(value) is None
+            )
+            or (name == "polkit_package_source_url" and value != _POLKIT_PACKAGE_URL)
+            or (name == "polkit_package_signature_status" and value != "verified")
+            or (name == "polkit_package_signer" and re.fullmatch(r"[0-9A-F]{40}", value) is None)
         ):
             raise ValidationError("guest report has invalid evidence")
         evidence[name] = value
     return LabReport(
-        passed=passed,
+        passed=report_passed,
         checks=checks,
         events=tuple(_event(value) for value in events_value),
         evidence=evidence,
