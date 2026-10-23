@@ -82,6 +82,7 @@ static int take_field(const u_char **at, size_t *left, const u_char **out, size_
 	if (take_u32(at, left, &raw) || raw > MAX_PAYLOAD || take_bytes(at, left, raw, out)) return -1;
 	*size = raw; return 0;
 }
+#if defined(PRIVILEGE_BINARY_SIGN) || defined(PRIVILEGE_BINARY_BROKER)
 static int field_ok(const u_char *value, size_t size, int required) {
 	return size <= MAX_PAYLOAD && (!required || size != 0) && memchr(value, '\0', size) == NULL;
 }
@@ -114,15 +115,19 @@ static int validate_display(const u_char *const *argv, const size_t *length, siz
 	}
 	return utf8_ok(display, displayed) ? 0 : -1;
 }
+#endif
+#if defined(PRIVILEGE_BINARY_VERIFY) || defined(PRIVILEGE_BINARY_BROKER)
 static int purpose_for(const char *name, uint8_t *out) {
 	if (!strcmp(name, "challenge")) *out = 1; else if (!strcmp(name, "origin")) *out = 2;
 	else if (!strcmp(name, "route")) *out = 3; else if (!strcmp(name, "approval")) *out = 4; else return -1;
 	return 0;
 }
+#endif
 static const char *namespace_for(uint8_t purpose) {
 	switch (purpose) { case 1: return "omarchy-privilege-challenge-v1"; case 2: return "omarchy-privilege-origin-v1"; case 3: return "omarchy-privilege-route-v1"; case 4: return "omarchy-privilege-approval-v1"; default: return NULL; }
 }
 
+#if defined(PRIVILEGE_BINARY_SIGN) || defined(PRIVILEGE_BINARY_BROKER)
 /* Decode every canonical challenge field before admission, PIN, or key access. */
 static int parse_challenge(const u_char *frame, size_t frame_len, uint8_t expected) {
 	const u_char *at, *field, *argv[MAX_ARGS]; size_t left, field_len, argv_len[MAX_ARGS], index, total = 0;
@@ -143,6 +148,7 @@ static int parse_challenge(const u_char *frame, size_t frame_len, uint8_t expect
 	if (take_field(&at, &left, &field, &field_len) || !field_ok(field, field_len, 1) || take_u32(&at, &left, &value) || left != 0) return -1;
 	return validate_display(argv, argv_len, argc);
 }
+#endif
 
 static int write_all(const u_char *data, size_t length) { ssize_t count; while (length != 0) { count = write(STDOUT_FILENO, data, length); if (count == -1 && errno == EINTR) continue; if (count <= 0) return -1; data += count; length -= (size_t)count; } return 0; }
 
