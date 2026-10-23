@@ -99,6 +99,7 @@ if [[ $suite == policy ]]; then
     cmp -- "$build/native/privilege_pending_auth_agent" "$seed_dir/pending-auth-agent"
     cmp -- "$lab/policy-transition" "$seed_dir/policy-transition"
     cmp -- "$lab/guest-run.sh" "$seed_dir/guest-run.sh"
+    lab_verify_staged policy "$input_manifest" "$seed_dir"
     policy_verify_inputs "$repo" "$input_manifest" && test "$input_hash" = "$(sha256sum "$input_manifest" | awk '{print $1}')" || {
         printf 'policy input changed while staging seed; refusing stale proof\n' >&2
         exit 70
@@ -118,6 +119,7 @@ if [[ $suite == scope || $suite == authority ]]; then
         cp -- "$build/native/privilege_policy_suite" "$seed_dir/policy-suite"
         cp -- "$lab/policy-transition" "$seed_dir/policy-transition"
     fi
+    lab_verify_staged "$suite" "$input_manifest" "$seed_dir"
     lab_verify_inputs "$suite" "$repo" "$input_manifest" && test "$input_hash" = "$(sha256sum "$input_manifest" | awk '{print $1}')" || {
         printf '%s input changed while staging seed; refusing stale proof\n' "$suite" >&2
         exit 70
@@ -168,9 +170,31 @@ accel=(-accel "tcg,thread=multi")
 if [[ -r /dev/kvm && -w /dev/kvm ]]; then
     accel=(-accel kvm)
 fi
+verify_proof_inputs() {
+    if [[ $suite == policy ]]; then
+        policy_verify_inputs "$repo" "$input_manifest" || return 1
+        policy_verify_seed "$seed_dir" "$seed_dir/policy-seed.sha256" || return 1
+    elif [[ $suite == scope || $suite == authority ]]; then
+        lab_verify_inputs "$suite" "$repo" "$input_manifest" || return 1
+        lab_verify_seed "$suite" "$seed_dir" "$seed_dir/$suite-seed.sha256" || return 1
+    else
+        return 0
+    fi
+    test "$input_hash" = "$(sha256sum "$input_manifest" | awk '{print $1}')" || return 1
+    lab_verify_staged "$suite" "$input_manifest" "$seed_dir" || return 1
+    test "$seed_iso_hash" = "$(sha256sum "$seed" | awk '{print $1}')" || return 1
+}
 boot_proof() {
     local serial=$1
+    if ! verify_proof_inputs; then
+        printf '%s frozen proof input changed before guest boot\n' "$suite" >&2
+        exit 70
+    fi
     timeout --foreground 600 qemu-system-x86_64 -machine q35,usb=off -smbios type=1,manufacturer=Omarchy,product=PrivilegeLab,serial=omarchy-privilege-lab-v1 "${accel[@]}" -m 4096 -smp 2 -display none -monitor none -no-reboot -serial "file:$serial" -drive "file=$build/images/privilege-lab-overlay.qcow2,format=qcow2,if=none,id=lab_root" -device virtio-blk-pci,drive=lab_root,bootindex=0 -drive "file=$build/images/privilege-lab-data.raw,format=raw,if=none,id=lab_data" -device virtio-blk-pci,drive=lab_data,serial=omarchy-lab-data -drive "file=$seed,format=raw,media=cdrom,readonly=on" -nic none
+    if ! verify_proof_inputs; then
+        printf '%s frozen proof input changed during guest boot\n' "$suite" >&2
+        exit 70
+    fi
 }
 boot_proof "$serial"
 if [[ $suite == policy ]] && grep -q 'OMARCHY_PRIVILEGE_LAB policy reboot_required' "$serial"; then
@@ -198,6 +222,7 @@ test "$source_hash" = "$(sha256sum "$lab/guest-run.sh" | awk '{print $1}')" || {
 if [[ $suite == policy ]]; then
     policy_verify_inputs "$repo" "$input_manifest" && test "$input_hash" = "$(sha256sum "$input_manifest" | awk '{print $1}')" \
         && policy_verify_seed "$seed_dir" "$seed_dir/policy-seed.sha256" \
+        && lab_verify_staged policy "$input_manifest" "$seed_dir" \
         && test "$seed_iso_hash" = "$(sha256sum "$seed" | awk '{print $1}')" || {
         printf 'policy input or seed changed during proof; report not accepted\n' >&2
         exit 70
@@ -219,6 +244,7 @@ fi
 if [[ $suite == scope || $suite == authority ]]; then
     lab_verify_inputs "$suite" "$repo" "$input_manifest" && test "$input_hash" = "$(sha256sum "$input_manifest" | awk '{print $1}')" \
         && lab_verify_seed "$suite" "$seed_dir" "$seed_dir/$suite-seed.sha256" \
+        && lab_verify_staged "$suite" "$input_manifest" "$seed_dir" \
         && test "$seed_iso_hash" = "$(sha256sum "$seed" | awk '{print $1}')" || {
         printf '%s input or seed changed during proof; report not accepted\n' "$suite" >&2
         exit 70

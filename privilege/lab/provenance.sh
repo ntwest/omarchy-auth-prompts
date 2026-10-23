@@ -89,12 +89,33 @@ authority_input_paths=(
 )
 scope_seed_paths=(guest-run.sh scope-suite outcomes-test)
 authority_seed_paths=(guest-run.sh scope-suite outcomes-test authority-suite policy-suite policy-transition)
+policy_stage_pairs=(
+    privilege/lab/guest-run.sh\|guest-run.sh
+    .privilege-build/native/privilege_policy_suite\|policy-suite
+    .privilege-build/native/privilege_pending_auth_agent\|pending-auth-agent
+    privilege/lab/policy-transition\|policy-transition
+)
+scope_stage_pairs=(
+    privilege/lab/guest-run.sh\|guest-run.sh
+    .privilege-build/native/privilege_scope_suite\|scope-suite
+    .privilege-build/native/privilege_outcomes_test\|outcomes-test
+)
+authority_stage_pairs=(
+    "${scope_stage_pairs[@]}"
+    .privilege-build/native/privilege_authority_suite\|authority-suite
+    .privilege-build/native/privilege_policy_suite\|policy-suite
+    privilege/lab/policy-transition\|policy-transition
+)
 
 lab_record_inputs() (
     set -euo pipefail
     local suite=$1 repo=$2 output=$3 path
-    [[ $suite == scope || $suite == authority ]]
-    local -n paths="${suite}_input_paths"
+    local -a paths
+    case $suite in
+        scope) paths=("${scope_input_paths[@]}") ;;
+        authority) paths=("${authority_input_paths[@]}") ;;
+        *) return 1 ;;
+    esac
     cd -- "$repo"
     for path in "${paths[@]}"; do
         test -f "$path" && test ! -L "$path"
@@ -105,8 +126,12 @@ lab_record_inputs() (
 lab_verify_inputs() (
     set -euo pipefail
     local suite=$1 repo=$2 manifest=$3 path
-    [[ $suite == scope || $suite == authority ]]
-    local -n paths="${suite}_input_paths"
+    local -a paths
+    case $suite in
+        scope) paths=("${scope_input_paths[@]}") ;;
+        authority) paths=("${authority_input_paths[@]}") ;;
+        *) return 1 ;;
+    esac
     cd -- "$repo"
     for path in "${paths[@]}"; do
         test -f "$path" && test ! -L "$path"
@@ -117,8 +142,12 @@ lab_verify_inputs() (
 lab_record_seed() (
     set -euo pipefail
     local suite=$1 directory=$2 output=$3 path
-    [[ $suite == scope || $suite == authority ]]
-    local -n paths="${suite}_seed_paths"
+    local -a paths
+    case $suite in
+        scope) paths=("${scope_seed_paths[@]}") ;;
+        authority) paths=("${authority_seed_paths[@]}") ;;
+        *) return 1 ;;
+    esac
     cd -- "$directory"
     for path in "${paths[@]}"; do
         test -f "$path" && test ! -L "$path"
@@ -129,13 +158,46 @@ lab_record_seed() (
 lab_verify_seed() (
     set -euo pipefail
     local suite=$1 directory=$2 manifest=$3 path
-    [[ $suite == scope || $suite == authority ]]
-    local -n paths="${suite}_seed_paths"
+    local -a paths
+    case $suite in
+        scope) paths=("${scope_seed_paths[@]}") ;;
+        authority) paths=("${authority_seed_paths[@]}") ;;
+        *) return 1 ;;
+    esac
     cd -- "$directory"
     for path in "${paths[@]}"; do
         test -f "$path" && test ! -L "$path"
     done
     cmp --silent -- "$manifest" <(sha256sum -- "${paths[@]}")
+)
+
+lab_verify_staged() (
+    set -euo pipefail
+    local suite=$1 frozen_manifest=$2 seed_dir=$3 pair original staged expected actual
+    local -a pairs
+    case $suite in
+        policy) pairs=("${policy_stage_pairs[@]}") ;;
+        scope) pairs=("${scope_stage_pairs[@]}") ;;
+        authority) pairs=("${authority_stage_pairs[@]}") ;;
+        *) return 1 ;;
+    esac
+    test -f "$frozen_manifest" && test ! -L "$frozen_manifest" || return 1
+    for pair in "${pairs[@]}"; do
+        original=${pair%%|*}
+        staged=${pair#*|}
+        [[ $original != "$pair" && -n $staged ]] || return 1
+        expected=$(awk -v path="$original" '
+            $2 == path { count++; hash = $1 }
+            END { if (count == 1) print hash; else exit 1 }
+        ' "$frozen_manifest") || return 1
+        [[ $expected =~ ^[0-9a-f]{64}$ ]] || return 1
+        test -f "$seed_dir/$staged" && test ! -L "$seed_dir/$staged" || return 1
+        actual=$(sha256sum -- "$seed_dir/$staged" | awk '{print $1}') || return 1
+        if [[ $actual != "$expected" ]]; then
+            printf 'staged proof input differs from frozen source: %s\n' "$staged" >&2
+            exit 1
+        fi
+    done
 )
 
 marker_count() {

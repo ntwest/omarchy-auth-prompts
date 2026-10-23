@@ -110,6 +110,76 @@ def test_serial_marker_requires_complete_line_tail(tmp_path: Path) -> None:
     assert result.stdout == "1\n"
 
 
+@pytest.mark.parametrize(
+    ("suite", "changed_seed"),
+    [
+        ("scope", "scope-suite"),
+        ("scope", "guest-run.sh"),
+        ("authority", "authority-suite"),
+        ("authority", "policy-transition"),
+        ("policy", "policy-suite"),
+        ("policy", "pending-auth-agent"),
+        ("scope", ""),
+        ("authority", ""),
+        ("policy", ""),
+    ],
+)
+def test_frozen_source_hash_matches_and_refuses_substituted_seed(
+    tmp_path: Path, suite: str, changed_seed: str
+) -> None:
+    """Matching copies pass; a self-consistent altered seed cannot hide a substitution."""
+    source_root = tmp_path / "source"
+    seed_root = tmp_path / "seed"
+    source_root.mkdir()
+    seed_root.mkdir()
+    (source_root / ".nobackup").touch()
+    (seed_root / ".nobackup").touch()
+    command = (
+        'source "$1"; suite=$2; repo=$3; seed=$4; manifest=$5; changed=$6; '
+        'case $suite in '
+        'scope) pairs=("privilege/lab/guest-run.sh|guest-run.sh" '
+        '".privilege-build/native/privilege_scope_suite|scope-suite" '
+        '".privilege-build/native/privilege_outcomes_test|outcomes-test") ;; '
+        'authority) pairs=("privilege/lab/guest-run.sh|guest-run.sh" '
+        '".privilege-build/native/privilege_scope_suite|scope-suite" '
+        '".privilege-build/native/privilege_outcomes_test|outcomes-test" '
+        '".privilege-build/native/privilege_authority_suite|authority-suite" '
+        '".privilege-build/native/privilege_policy_suite|policy-suite" '
+        '"privilege/lab/policy-transition|policy-transition") ;; '
+        'policy) pairs=("privilege/lab/guest-run.sh|guest-run.sh" '
+        '".privilege-build/native/privilege_policy_suite|policy-suite" '
+        '".privilege-build/native/privilege_pending_auth_agent|pending-auth-agent" '
+        '"privilege/lab/policy-transition|policy-transition") ;; esac; '
+        'for pair in "${pairs[@]}"; do '
+        'original=${pair%%|*}; staged=${pair#*|}; '
+        'mkdir -p "$repo/${original%/*}"; printf "%s" "$original" >"$repo/$original"; '
+        'printf "%s" "$original" >"$seed/$staged"; '
+        'done; '
+        'for pair in "${pairs[@]}"; do original=${pair%%|*}; '
+        '(cd "$repo" && sha256sum "$original") >>"$manifest"; done; '
+        'if [[ -n $changed ]]; then printf substituted >"$seed/$changed"; fi; '
+        'if [[ $suite == policy ]]; then '
+        'policy_record_seed "$seed" "$seed/seed.sha256"; '
+        'policy_verify_seed "$seed" "$seed/seed.sha256"; '
+        'else lab_record_seed "$suite" "$seed" "$seed/seed.sha256"; '
+        'lab_verify_seed "$suite" "$seed" "$seed/seed.sha256"; fi; '
+        'declare -F lab_verify_staged >/dev/null || exit 42; '
+        'if [[ -n $changed ]]; then '
+        'if lab_verify_staged "$suite" "$manifest" "$seed"; then exit 43; fi; '
+        'else lab_verify_staged "$suite" "$manifest" "$seed"; fi'
+    )
+    result = subprocess.run(
+        [
+            "bash", "-euc", command, "bash", str(PROVENANCE), suite,
+            str(source_root), str(seed_root), str(tmp_path / "inputs.sha256"), changed_seed,
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stderr
+
+
 def test_scope_report_rejects_incomplete_marker_set(tmp_path: Path) -> None:
     """A subset of kernel and durable outcome claims cannot pass."""
     report = tmp_path / "scope.json"
