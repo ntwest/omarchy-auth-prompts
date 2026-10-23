@@ -1,0 +1,122 @@
+#include "protocol.hpp"
+#include "types.hpp"
+
+#include <array>
+#include <chrono>
+#include <cstddef>
+#include <expected>
+#include <string>
+#include <string_view>
+
+namespace privilege = omarchy::privilege;
+
+namespace {
+
+auto bytes(std::string_view text) -> privilege::Bytes {
+    privilege::Bytes result;
+    result.reserve(text.size());
+    for (const auto character : text) {
+        result.push_back(static_cast<std::byte>(static_cast<unsigned char>(character)));
+    }
+    return result;
+}
+
+auto challenge() -> privilege::Challenge {
+    privilege::RequestId request_id{};
+    privilege::RouteId route_id{};
+    privilege::Nonce nonce{};
+    for (std::size_t index = 0; index < request_id.value.size(); ++index) {
+        request_id.value[index] = static_cast<std::byte>(index);
+        route_id.value[index] = static_cast<std::byte>(index + 16U);
+    }
+    for (std::size_t index = 0; index < nonce.value.size(); ++index) {
+        nonce.value[index] = static_cast<std::byte>(index);
+    }
+    return {
+        .protocol_version = 1U,
+        .purpose = privilege::SignedPurpose::challenge,
+        .request_id = request_id,
+        .nonce = nonce,
+        .broker_boot_identity = {bytes("boot-identity")},
+        .policy_generation = 7U,
+        .route_id = route_id,
+        .approval_deadline = std::chrono::seconds{120},
+        .requester = {bytes("requester-key")},
+        .target = {bytes("target-key")},
+        .seat = {bytes("seat-key")},
+        .caller =
+            {
+                .uid = 1'000U,
+                .pid = 4'242,
+                .start_identity = 123'456U,
+            },
+        .execution_uid = 0U,
+        .selected_key = {bytes("SHA256:selected")},
+        .administrator_policy = {bytes("admin-policy")},
+        .invocation =
+            {
+                .argv = {bytes("/usr/bin/id"), bytes("--user")},
+                .executable =
+                    {
+                        .path = bytes("/usr/bin/id"),
+                        .file_identity = bytes("dev:ino:mode"),
+                    },
+                .working_directory = bytes("/"),
+                .environment_policy = {bytes("stock-pkexec-v1")},
+                .stdin_policy = privilege::StdinPolicy::closed,
+                .output_recipient =
+                    {
+                        .machine = {bytes("requester-key")},
+                        .uid = 1'000U,
+                    },
+            },
+    };
+}
+
+auto hex(const privilege::Bytes &data) -> std::string {
+    constexpr std::array digits{
+        '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f',
+    };
+    std::string result;
+    result.reserve(data.size() * 2U);
+    for (const auto byte : data) {
+        const auto value = std::to_integer<unsigned int>(byte);
+        result.push_back(digits[value >> 4U]);
+        result.push_back(digits[value & 0x0FU]);
+    }
+    return result;
+}
+
+} // namespace
+
+auto main() -> int {
+    constexpr std::string_view golden =
+        "000001320000000101000102030405060708090a0b0c0d0e0f000102030405060708090a0b0c0d0e0f"
+        "101112131415161718191a1b1c1d1e1f0000000d626f6f742d6964656e746974790000000000000007"
+        "101112131415161718191a1b1c1d1e1f0000001bf08eb0000000000d7265717565737465722d6b6579"
+        "0000000a7461726765742d6b657900000008736561742d6b6579000003e800001092000000000001e240"
+        "000000000000000f5348413235363a73656c65637465640000000c61646d696e2d706f6c69637900000002"
+        "0000000b2f7573722f62696e2f6964000000062d2d757365720000000b2f7573722f62696e2f69640000"
+        "000c6465763a696e6f3a6d6f6465000000012f0000000f73746f636b2d706b657865632d7631000000000d"
+        "7265717565737465722d6b6579000003e8";
+    const auto original = challenge();
+    const auto encoded = privilege::encode_challenge(original);
+    if (!encoded.has_value() || hex(*encoded) != golden) {
+        return 1;
+    }
+    const auto decoded = privilege::decode_challenge(*encoded);
+    if (!decoded.has_value() || decoded->invocation.argv != original.invocation.argv ||
+        decoded->request_id.value != original.request_id.value ||
+        decoded->nonce.value != original.nonce.value || decoded->purpose != original.purpose ||
+        decoded->approval_deadline != original.approval_deadline) {
+        return 1;
+    }
+    auto trailing = *encoded;
+    trailing.push_back(std::byte{0});
+    if (privilege::decode_challenge(trailing).has_value()) {
+        return 1;
+    }
+    auto invalid_argument = original;
+    invalid_argument.invocation.argv.front().push_back(std::byte{0});
+    return privilege::encode_challenge(invalid_argument).has_value() ? 1 : 0;
+}

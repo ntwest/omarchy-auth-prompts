@@ -1,0 +1,16 @@
+--- a/Makefile.in
++++ b/Makefile.in
+@@ -162,3 +162,5 @@
+ SSHKEYGEN_OBJS=	ssh-keygen.o sshsig.o ssh-pkcs11.o $(SKOBJS)
+ 
++PRIVILEGE_HELPER_OBJS= privilege-approval-helper.o sshsig.o ssh-pkcs11.o $(SKOBJS)
++
+ SSHKEYSIGN_OBJS=ssh-keysign.o readconf.o uidswap.o $(P11OBJS) $(SKOBJS)
+@@ -244,4 +246,7 @@
+ ssh-keygen$(EXEEXT): $(LIBCOMPAT) libssh.a $(SSHKEYGEN_OBJS)
+ 	$(LD) -o $@ $(SSHKEYGEN_OBJS) $(LDFLAGS) -lssh -lopenbsd-compat $(LIBS) $(CHANNELLIBS)
+ 
++privilege-approval-helper$(EXEEXT): $(LIBCOMPAT) libssh.a $(PRIVILEGE_HELPER_OBJS)
++	$(LD) -o $@ $(PRIVILEGE_HELPER_OBJS) $(LDFLAGS) -lssh -lopenbsd-compat $(LIBS) $(CHANNELLIBS)
++
+ ssh-keysign$(EXEEXT): $(LIBCOMPAT) libssh.a $(SSHKEYSIGN_OBJS)
