@@ -47,6 +47,12 @@ namespace {
 constexpr std::string_view socket_path{"/run/omarchy-privilege/broker.sock"};
 constexpr std::string_view self_path{"/usr/local/libexec/privilege_scope_suite"};
 constexpr int private_broker_descriptor{198};
+constexpr int marker_descriptor{3};
+
+[[nodiscard]] auto marker_write_failed() -> bool & {
+    static bool failed{};
+    return failed;
+}
 
 [[nodiscard]] auto guest_root() -> bool {
     std::ifstream marker{"/etc/omarchy-privilege-lab-guest"};
@@ -58,8 +64,80 @@ constexpr int private_broker_descriptor{198};
            product_value == "PrivilegeLab";
 }
 
+[[nodiscard]] auto activate_marker_channel(const uid_t owner) -> bool {
+    struct stat metadata{};
+    const int access = ::fcntl(marker_descriptor, F_GETFL);
+    const int flags = ::fcntl(marker_descriptor, F_GETFD);
+    // INVARIANT: unsigned conversion preserves flag bits; negative errors are rejected
+    // before use. F_GETFD returns only FD_CLOEXEC, which fits int.
+    const auto access_bits = static_cast<unsigned int>(access);
+    const auto fd_bits = static_cast<unsigned int>(flags);
+    if (access < 0 || flags < 0 || ::fstat(marker_descriptor, &metadata) != 0 ||
+        !S_ISREG(metadata.st_mode) || metadata.st_uid != owner || metadata.st_nlink != 0 ||
+        (metadata.st_mode & 07777U) != 0600U || metadata.st_size != 0 ||
+        ((access_bits & static_cast<unsigned int>(O_ACCMODE)) !=
+             static_cast<unsigned int>(O_WRONLY) &&
+         (access_bits & static_cast<unsigned int>(O_ACCMODE)) !=
+             static_cast<unsigned int>(O_RDWR))) {
+        return false;
+    }
+    return ::fcntl(marker_descriptor, F_SETFD,
+                   static_cast<int>(fd_bits | static_cast<unsigned int>(FD_CLOEXEC))) == 0;
+}
+
 auto emit(const std::string_view name) -> void {
-    std::cout << "OMARCHY_PRIVILEGE_LAB " << name << " passed\n";
+    const std::string record = "OMARCHY_PRIVILEGE_LAB " + std::string{name} + " passed\n";
+    std::size_t written{};
+    while (written < record.size()) {
+        const auto count =
+            ::write(marker_descriptor, record.data() + written, record.size() - written);
+        if (count < 0 && errno == EINTR) {
+            continue;
+        }
+        if (count <= 0) {
+            marker_write_failed() = true;
+            std::cerr << "scope_stage marker_write failed\n";
+            return;
+        }
+        // INVARIANT: a positive write count fits the remaining record length.
+        written += static_cast<std::size_t>(count);
+    }
+}
+
+[[nodiscard]] auto marker_probe_enabled() -> bool {
+    const char *const enabled = ::getenv("OMARCHY_PRIVILEGE_MARKER_PROBE");
+    return ::geteuid() != 0 && enabled != nullptr && std::string_view{enabled} == "1";
+}
+
+[[nodiscard]] auto marker_probe() -> int {
+    if (!activate_marker_channel(::geteuid())) {
+        return EXIT_FAILURE;
+    }
+    const int flags = ::fcntl(marker_descriptor, F_GETFD);
+    // INVARIANT: nonnegative descriptor flags preserve their bits as unsigned int.
+    if (flags < 0 ||
+        (static_cast<unsigned int>(flags) & static_cast<unsigned int>(FD_CLOEXEC)) == 0U) {
+        return EXIT_FAILURE;
+    }
+    emit("native_marker");
+    if (marker_write_failed()) {
+        return EXIT_FAILURE;
+    }
+    const auto child = ::fork();
+    if (child < 0) {
+        return EXIT_FAILURE;
+    }
+    if (child == 0) {
+        (void)::close(marker_descriptor);
+        constexpr std::string_view forged{"OMARCHY_PRIVILEGE_LAB forged passed\n"};
+        const bool blocked =
+            ::write(marker_descriptor, forged.data(), forged.size()) < 0 && errno == EBADF;
+        const bool printed =
+            std::cmp_equal(::write(STDOUT_FILENO, forged.data(), forged.size()), forged.size());
+        _exit(blocked && printed ? 0 : 1);
+    }
+    int status{};
+    return ::waitpid(child, &status, 0) == child && status == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
 }
 
 [[nodiscard]] auto fail(const std::string_view stage) -> bool {
@@ -155,6 +233,7 @@ auto terminate_process(const privilege::ProcessId pid) -> void {
 }
 
 [[nodiscard]] auto sender() -> int {
+    (void)::close(marker_descriptor);
     if (::fcntl(private_broker_descriptor, F_GETFD) >= 0 || errno != EBADF) {
         std::cerr << "scope_stage sender.inherited_private_fd failed\n";
         return EXIT_FAILURE;
@@ -163,6 +242,9 @@ auto terminate_process(const privilege::ProcessId pid) -> void {
     if (grandchild < 0) {
         std::cerr << "scope_stage sender.fork failed errno=" << errno << '\n';
         return EXIT_FAILURE;
+    }
+    if (grandchild == 0) {
+        (void)::close(marker_descriptor);
     }
     return send_packet(grandchild == 0 ? 'G' : 'C');
 }
@@ -207,6 +289,7 @@ auto terminate_process(const privilege::ProcessId pid) -> void {
 }
 
 [[nodiscard]] auto sibling(const int copied_cgroup_descriptor) -> int {
+    (void)::close(marker_descriptor);
     const auto *const requester = ::getpwnam("ntw");
     if (requester == nullptr || ::initgroups(requester->pw_name, requester->pw_gid) != 0 ||
         ::setgid(requester->pw_gid) != 0 || ::setuid(requester->pw_uid) != 0) {
@@ -251,6 +334,7 @@ auto terminate_process(const privilege::ProcessId pid) -> void {
         return false;
     }
     if (child == 0) {
+        (void)::close(marker_descriptor);
         const auto *const requester = ::getpwnam("ntw");
         if (requester == nullptr || ::setgroups(0, nullptr) != 0 ||
             ::setgid(requester->pw_gid) != 0 || ::setuid(requester->pw_uid) != 0) {
@@ -370,6 +454,7 @@ auto terminate_process(const privilege::ProcessId pid) -> void {
         return fail("restart.fork");
     }
     if (holder == 0) {
+        (void)::close(marker_descriptor);
         (void)::close(channel[0]);
         privilege::Route route{};
         route.id.value.front() = std::byte{2U};
@@ -434,6 +519,7 @@ auto terminate_process(const privilege::ProcessId pid) -> void {
         return std::unexpected{privilege::Error::unavailable};
     }
     if (sibling_pid == 0) {
+        (void)::close(marker_descriptor);
         _exit(sibling(copied_cgroup));
     }
     (void)::close(copied_cgroup);
@@ -615,6 +701,7 @@ auto terminate_process(const privilege::ProcessId pid) -> void {
         return fail("release_failure.fork");
     }
     if (traced == 0) {
+        (void)::close(marker_descriptor);
         constexpr int linux_sigstop{19};
         if (::ptrace(PTRACE_TRACEME, 0, nullptr, nullptr) != 0 ||
             ::syscall(SYS_kill, ::getpid(), linux_sigstop) != 0) {
@@ -778,13 +865,19 @@ auto terminate_process(const privilege::ProcessId pid) -> void {
 } // namespace
 
 auto main(const int argc, char *const *const argv) -> int {
+    if (argc == 2 && std::string_view{argv[1]} == "marker-probe" && marker_probe_enabled()) {
+        return marker_probe();
+    }
     if (argc == 3 && std::string_view{argv[1]} == "sibling") {
+        (void)::close(marker_descriptor);
         return sibling_sender(argv[2]);
     }
     if (argc == 2 && std::string_view{argv[1]} == "sender") {
+        (void)::close(marker_descriptor);
         return sender();
     }
-    if (argc != 2 || std::string_view{argv[1]} != "run" || !guest_root() || !run()) {
+    if (argc != 2 || std::string_view{argv[1]} != "run" || !guest_root() ||
+        !activate_marker_channel(0) || !run() || marker_write_failed()) {
         std::cerr << "scope guest proof failed\n";
         return EXIT_FAILURE;
     }

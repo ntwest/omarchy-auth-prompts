@@ -107,6 +107,13 @@ add_dependencies(privilege_authority_marker_test privilege_authority_suite)
 target_compile_features(privilege_authority_marker_test PRIVATE cxx_std_23)
 set_target_properties(privilege_authority_marker_test PROPERTIES CXX_EXTENSIONS OFF)
 
+add_executable(privilege_scope_outcome_marker_test
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../tests/native/privilege/scope_outcome_marker_test.cpp"
+)
+add_dependencies(privilege_scope_outcome_marker_test privilege_scope_suite privilege_outcomes_test)
+target_compile_features(privilege_scope_outcome_marker_test PRIVATE cxx_std_23)
+set_target_properties(privilege_scope_outcome_marker_test PROPERTIES CXX_EXTENSIONS OFF)
+
 add_executable(privilege_scope_test
     "${CMAKE_CURRENT_SOURCE_DIR}/../../tests/native/privilege/scope_test.cpp"
 )
@@ -131,7 +138,8 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
                    privilege_policy_image_test privilege_policy_suite privilege_protocol_test
                    privilege_pending_auth_agent privilege_outcomes_test privilege_scope_suite
                    privilege_scope_test privilege_authority_suite
-                   privilege_launcher_test privilege_polkit_agent_test privilege_authority_marker_test)
+                   privilege_launcher_test privilege_polkit_agent_test privilege_authority_marker_test
+                   privilege_scope_outcome_marker_test)
         target_compile_options(${target} PRIVATE
             -Wall
             -Wextra
@@ -156,7 +164,8 @@ if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
                    privilege_policy_image_test privilege_policy_suite privilege_protocol_test
                    privilege_pending_auth_agent privilege_outcomes_test privilege_scope_suite
                    privilege_scope_test privilege_authority_suite
-                   privilege_launcher_test privilege_polkit_agent_test privilege_authority_marker_test)
+                   privilege_launcher_test privilege_polkit_agent_test privilege_authority_marker_test
+                   privilege_scope_outcome_marker_test)
         target_compile_options(${target} PRIVATE -Wimplicit-fallthrough)
     endforeach()
 endif()
@@ -171,4 +180,6 @@ if(BUILD_TESTING)
     add_test(NAME privilege_polkit_agent_test COMMAND privilege_polkit_agent_test)
     add_test(NAME privilege_authority_marker_test COMMAND privilege_authority_marker_test
         $<TARGET_FILE:privilege_authority_suite>)
+    add_test(NAME privilege_scope_outcome_marker_test COMMAND privilege_scope_outcome_marker_test
+        $<TARGET_FILE:privilege_scope_suite> $<TARGET_FILE:privilege_outcomes_test>)
 endif()
