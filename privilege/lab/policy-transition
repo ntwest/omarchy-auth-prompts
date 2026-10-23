@@ -1,0 +1,121 @@
+#!/bin/bash
+# Guest-only lifecycle adapter for privilege_policy_suite. Its argv is fixed by fexecve.
+set -euo pipefail
+
+exec >/run/omarchy-privilege-policy-transition.log 2>&1
+
+readonly image_root=/run/omarchy-policy-image
+readonly dropin=/etc/systemd/system/polkit.service.d/50-omarchy-policy-snapshot.conf
+readonly instance=/run/omarchy-privilege/authority-instance-v1
+readonly mode=/var/lib/omarchy-privilege/mode
+readonly profile_epoch=/var/lib/omarchy-privilege/profile-epoch
+
+authority_values() {
+    local owner pid start mount_namespace
+    owner=$(/usr/bin/busctl --system call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus GetNameOwner s org.freedesktop.PolicyKit1 | /usr/bin/awk '{print $2}' | /usr/bin/tr -d '"')
+    pid=$(/usr/bin/busctl --system call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus GetConnectionUnixProcessID s "$owner" | /usr/bin/awk '{print $2}')
+    start=$(/usr/bin/awk '{print $22}' "/proc/$pid/stat")
+    mount_namespace=$(/usr/bin/stat --dereference --format='%i' "/proc/$pid/ns/mnt")
+    [[ $owner =~ ^:[0-9]+\.[0-9]+$ && $pid =~ ^[1-9][0-9]*$ ]]
+    /usr/bin/printf '%s %s %s %s\n' "$owner" "$pid" "$start" "$mount_namespace"
+}
+
+write_snapshot_dropin() {
+    /usr/bin/install --directory --mode 0755 /etc/systemd/system/polkit.service.d
+    /usr/bin/tee "$dropin" >/dev/null <<EOF
+[Service]
+PrivateMounts=yes
+MountFlags=private
+BindReadOnlyPaths=$image_root/etc/polkit-1/actions:/etc/polkit-1/actions
+BindReadOnlyPaths=$image_root/etc/polkit-1/rules.d:/etc/polkit-1/rules.d
+BindReadOnlyPaths=$image_root/run/polkit-1/actions:/run/polkit-1/actions
+BindReadOnlyPaths=$image_root/run/polkit-1/rules.d:/run/polkit-1/rules.d
+BindReadOnlyPaths=$image_root/usr/local/share/polkit-1/actions:/usr/local/share/polkit-1/actions
+BindReadOnlyPaths=$image_root/usr/local/share/polkit-1/rules.d:/usr/local/share/polkit-1/rules.d
+BindReadOnlyPaths=$image_root/usr/share/polkit-1/actions:/usr/share/polkit-1/actions
+BindReadOnlyPaths=$image_root/usr/share/polkit-1/rules.d:/usr/share/polkit-1/rules.d
+EOF
+}
+
+activate() {
+    local image=$1 image_digest=$2 verity_digest=$3 profile=$4 owner pid start mount_namespace
+    local snapshot_device snapshot_inode
+    [[ $image == /mnt/omarchy-privilege-lab-data/policy.squashfs ]]
+    [[ $image_digest =~ ^[0-9a-f]{64}$ && $verity_digest =~ ^[0-9a-f]{64}$ && $profile =~ ^[0-9a-f]{128}$ ]]
+    /usr/bin/install --directory --mode 0700 "$image_root" /run/omarchy-privilege /var/lib/omarchy-privilege
+    /usr/bin/mountpoint -q "$image_root" || /usr/bin/mount -o ro,loop "$image" "$image_root"
+    write_snapshot_dropin
+    /usr/bin/systemctl daemon-reload
+    /usr/bin/systemctl restart polkit.service
+    read -r owner pid start mount_namespace < <(authority_values)
+    snapshot_device=$(/usr/bin/stat --format='%d' "$image")
+    snapshot_inode=$(/usr/bin/stat --format='%i' "$image")
+    [[ $snapshot_device =~ ^[1-9][0-9]*$ && $snapshot_inode =~ ^[1-9][0-9]*$ ]]
+    /usr/bin/printf 'version=1\nprofile=%s\npid=%s\nstart=%s\nmount_namespace=%s\nbus_owner=%s\nsnapshot_sha256=%s\nsnapshot_verity_sha256=%s\nsnapshot_device=%s\nsnapshot_inode=%s\npolkit_package=127-3\nauthority_executable=/usr/lib/polkit-1/polkitd\nsnapshot_image=/mnt/omarchy-privilege-lab-data/policy.squashfs\n' "$profile" "$pid" "$start" "$mount_namespace" "$owner" "$image_digest" "$verity_digest" "$snapshot_device" "$snapshot_inode" >"$instance"
+    /usr/bin/chmod 0600 "$instance"
+    /usr/bin/printf 'enabled\n' >"$mode"
+    /usr/bin/chmod 0600 "$mode"
+    /usr/bin/printf 'transition=activate pid=%s start=%s mount_namespace=%s bus_owner=%s\n' "$pid" "$start" "$mount_namespace" "$owner"
+    /usr/bin/stat --format='mode_path=%F uid=%u mode=%a' "$mode"
+    /usr/bin/stat --format='mode_parent=%F uid=%u mode=%a' /var/lib/omarchy-privilege
+    /usr/bin/stat --format='mode_var_lib=%F uid=%u mode=%a' /var/lib
+    /usr/bin/stat --format='mode_var=%F uid=%u mode=%a' /var
+    /usr/bin/cat "$mode"
+    /usr/bin/cat "$instance"
+    /usr/bin/stat --format='image_device=%d image_inode=%i' "$image"
+    /usr/bin/losetup --output BACK-FILE --noheadings /dev/loop0
+    /usr/bin/readlink "/proc/$pid/exe"
+    /usr/bin/cat "/proc/$pid/stat"
+    /usr/bin/awk '{print "authority_start_field22=" $22}' "/proc/$pid/stat"
+    /usr/bin/busctl --system call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus GetNameOwner s org.freedesktop.PolicyKit1
+    /usr/bin/busctl --system call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus GetConnectionUnixProcessID s "$owner"
+    /usr/bin/systemctl show --property=PrivateMounts --property=MountFlags --value polkit.service
+    /usr/bin/systemctl show --property=PrivateMounts --property=MountFlags polkit.service
+    /usr/bin/stat --format='host_mount_namespace=%i' "/proc/1/ns/mnt"
+    /usr/bin/grep -F ' /etc/polkit-1/actions ' "/proc/$pid/mountinfo" || true
+    /usr/bin/grep -F ' /etc/polkit-1/rules.d ' "/proc/$pid/mountinfo" || true
+    /usr/bin/grep -F ' /run/polkit-1/actions ' "/proc/$pid/mountinfo" || true
+    /usr/bin/grep -F ' /run/polkit-1/rules.d ' "/proc/$pid/mountinfo" || true
+    /usr/bin/grep -F ' /usr/local/share/polkit-1/actions ' "/proc/$pid/mountinfo" || true
+    /usr/bin/grep -F ' /usr/local/share/polkit-1/rules.d ' "/proc/$pid/mountinfo" || true
+    /usr/bin/grep -F ' /usr/share/polkit-1/actions ' "/proc/$pid/mountinfo" || true
+    /usr/bin/grep -F ' /usr/share/polkit-1/rules.d ' "/proc/$pid/mountinfo" || true
+}
+
+maintenance() {
+    local previous_epoch=0 next_epoch
+    /usr/bin/install --directory --mode 0700 /var/lib/omarchy-privilege
+    if test -e "$profile_epoch"; then
+        read -r previous_epoch <"$profile_epoch"
+    fi
+    [[ $previous_epoch =~ ^[0-9]+$ ]]
+    if ((${#previous_epoch} > 19)) || [[ ${#previous_epoch} -eq 19 && $previous_epoch > 9223372036854775806 ]]; then
+        exit 65
+    fi
+    next_epoch=$((previous_epoch + 1))
+    /usr/bin/printf '%s\n' "$next_epoch" >"$profile_epoch"
+    /usr/bin/chown root:root "$profile_epoch"
+    /usr/bin/chmod 0600 "$profile_epoch"
+    /usr/bin/stat --format='profile_epoch=%F uid=%u mode=%a' "$profile_epoch"
+    /usr/bin/cat "$profile_epoch"
+    /usr/bin/printf 'maintenance\n' >"$mode"
+    /usr/bin/chmod 0600 "$mode"
+    /usr/bin/rm -f -- "$dropin" "$instance"
+    /usr/bin/systemctl daemon-reload
+    /usr/bin/systemctl restart polkit.service
+    if /usr/bin/mountpoint -q "$image_root"; then
+        /usr/bin/umount "$image_root"
+    fi
+}
+
+case "${1:-}" in
+    activate)
+        (($# == 5)) || exit 64
+        activate "$2" "$3" "$4" "$5"
+        ;;
+    maintenance)
+        (($# == 1)) || exit 64
+        maintenance
+        ;;
+    *) exit 64 ;;
+esac

@@ -14,8 +14,9 @@ make_private_dir() {
 }
 
 write_prepare_metadata() {
+    local source_hash=$1 attempt=$2
     cat <<EOF
-instance-id: omarchy-privilege-lab-prepare-$1
+instance-id: omarchy-privilege-lab-prepare-$source_hash-$attempt
 local-hostname: omarchy-privilege-lab
 EOF
 }
@@ -167,7 +168,8 @@ prepare_seed="$build/seed/prepare.iso"
 script_base64=$(base64 --wrap=0 "$lab/guest-run.sh")
 seed_dir=$(mktemp --directory "$build/seed/prepare.XXXXXX")
 trap 'rm -rf -- "$seed_dir"' EXIT
-write_prepare_metadata "$guest_source_sha256" >"$seed_dir/meta-data"
+prepare_attempt=$(date --utc +%Y%m%dT%H%M%S%N)
+write_prepare_metadata "$guest_source_sha256" "$prepare_attempt" >"$seed_dir/meta-data"
 cat >"$seed_dir/user-data" <<EOF
 #cloud-config
 users:

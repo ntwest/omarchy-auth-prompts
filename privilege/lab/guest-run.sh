@@ -22,6 +22,7 @@ guest_data_device() {
     require_lab_guest
     udevadm settle --timeout=30
     test -b "$data_device"
+    udevadm info --query=property --name "$data_device" | grep -qx 'ID_SERIAL=omarchy-lab-data'
     printf '%s\n' "$data_device"
 }
 
@@ -30,6 +31,11 @@ prepare() {
     package="$package_dir/polkit-127-3-x86_64.pkg.tar.zst"
     package_url="https://archive.archlinux.org/packages/p/polkit/polkit-127-3-x86_64.pkg.tar.zst"
     install --directory --mode 0700 "$package_dir"
+    # Refresh first: the cloud image may carry an older signed database whose
+    # package versions have disappeared from the current signed mirrors.
+    pacman --sync --refresh --sysupgrade --ignore linux --noconfirm
+    # The tiny disposable root cannot retain an upgrade cache and build inputs.
+    pacman --sync --clean --clean --noconfirm
     curl --fail --location --proto '=https' --tlsv1.2 --output "$package" "$package_url"
     curl --fail --location --proto '=https' --tlsv1.2 --output "$package.sig" "$package_url.sig"
     package_verify=$(pacman-key --verify "$package.sig" "$package" 2>&1) || {
@@ -47,7 +53,7 @@ prepare() {
     emit "package_signer $package_signer"
     pacman --upgrade --noconfirm "$package"
     test "$(pacman -Q polkit | awk '{print $2}')" = "127-3"
-    pacman --sync --noconfirm fsverity-utils squashfs-tools
+    pacman --sync --noconfirm gcc libfido2 make patch fsverity-utils python-pytest squashfs-tools
     command -v fsverity >/dev/null
     command -v mksquashfs >/dev/null
     systemctl mask systemd-networkd-wait-online.service systemd-time-wait-sync.service
@@ -152,11 +158,18 @@ bootstrap_from_seed() {
         suite=bootstrap
     elif test -f "$seed_mount/omarchy-privilege-lab-policy"; then
         suite=policy
+    elif test -f "$seed_mount/omarchy-privilege-lab-crypto"; then
+        suite=crypto
     else
         emit "proof_seed marker_absent device=$seed_device"
         umount "$seed_mount"
         trap - ERR
         return 0
+    fi
+    if [[ $suite == crypto ]]; then
+        stage_crypto_from_seed "$seed_mount"
+    elif [[ $suite == policy ]]; then
+        stage_policy_from_seed "$seed_mount"
     fi
     umount "$seed_mount"
     emit "proof_seed detected"
@@ -223,6 +236,30 @@ policy_source_directories() {
         /usr/share/polkit-1/rules.d
 }
 
+stage_crypto_from_seed() {
+    local seed_mount=$1 staged_root=/opt/omarchy-privilege-crypto source expected actual
+    source="$staged_root/openssh-10.6p1"
+    expected=47f321096c6163850d5b0827810b8cde8f98e2ab16f329503f8f18959e02f07e
+    rm -rf -- "$staged_root"
+    install --directory --mode 0755 "$staged_root"
+    cp -a "$seed_mount/repository/." "$staged_root/"
+    cp -a "$seed_mount/openssh-10.6p1" "$source"
+    test -z "$(find "$staged_root" -type l -print -quit)"
+    actual=$(cd "$source" && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum)
+    test "${actual%% *}" = "$expected"
+    chown -R root:root "$staged_root"
+}
+
+stage_policy_from_seed() {
+    local seed_mount=$1
+    test -f "$seed_mount/policy-suite"
+    test -f "$seed_mount/policy-transition"
+    install --directory --mode 0755 /usr/lib/omarchy-privilege
+    install --mode 0755 "$seed_mount/policy-suite" /usr/local/libexec/privilege_policy_suite
+    install --owner root --group root --mode 0755 "$seed_mount/policy-transition" \
+        /usr/lib/omarchy-privilege/policy-transition
+}
+
 policy_authority_identity() {
     local owner pid
     systemctl status polkit.service --no-pager >&2
@@ -242,17 +279,27 @@ policy() {
     local image=/mnt/omarchy-privilege-lab-data/policy.squashfs
     local dropin=/etc/systemd/system/polkit.service.d/50-omarchy-policy-snapshot.conf
     local directory relative source target symlink target_path source_real image_digest verity_digest
-    local owner pid start_identity mount_namespace host_edit_uid sleep_pid live_uid
+    local owner pid start_identity mount_namespace host_edit_uid sleep_pid live_uid native_suite
+    local enrollment review source_digest review_digest capture_output recapture_output activation_output invalid_enrollment invalid_error
+    local absent_directory escaping_symlink_error retaining_error ambiguous_error ambiguous_enrollment stale_error stale_output kernel_release
     require_lab_guest
     trap 'emit "policy error line=$LINENO"' ERR
+    kernel_release=$(uname -r)
+    emit "kernel_release=$kernel_release"
     test -f /var/lib/omarchy-privilege-lab-prepared
     test "$(pacman -Q polkit | awk '{print $2}')" = 127-3
     test "$(id -u ntw)" = 1000
     rm -f -- "$dropin"
     systemctl daemon-reload
     systemctl restart polkit.service
+    mountpoint -q "$image_root" && umount "$image_root"
     install --directory --mode 0755 /etc/polkit-1/actions /run/polkit-1/actions /run/polkit-1/rules.d \
-        /usr/local/share/polkit-1/actions /usr/local/share/polkit-1/rules.d
+        /usr/local/share/polkit-1/actions
+    absent_directory=/usr/local/share/polkit-1/rules.d
+    if test -e "$absent_directory"; then
+        rmdir "$absent_directory"
+    fi
+    test ! -e "$absent_directory"
     install --mode 0644 /dev/stdin /usr/share/polkit-1/actions/org.omarchy.privilege-lab.denied.policy <<'EOF'
 <?xml version="1.0" encoding="UTF-8"?>
 <policyconfig><action id="org.omarchy.privilege-lab.denied"><description>deny proof</description><message>deny proof</message><defaults><allow_any>no</allow_any><allow_inactive>auth_admin</allow_inactive><allow_active>auth_admin</allow_active></defaults><annotate key="org.freedesktop.policykit.exec.path">/usr/local/libexec/omarchy-privilege-lab-id-u</annotate><annotate key="org.freedesktop.policykit.exec.argv1">denied</annotate></action></policyconfig>
@@ -272,6 +319,10 @@ polkit.addRule(function(action, subject) {
     }
 });
 EOF
+    install --mode 0644 /dev/stdin /usr/local/share/polkit-1/actions/org.omarchy.privilege-lab.retained.policy <<'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<policyconfig><action id="org.omarchy.privilege-lab.retained"><description>retained local action</description><message>retained local action</message><defaults><allow_any>no</allow_any><allow_inactive>auth_admin</allow_inactive><allow_active>auth_admin</allow_active></defaults></action></policyconfig>
+EOF
     install --directory --mode 0700 "$data_mount" "$image_root" /var/lib/omarchy-privilege-lab
     data_device=$(guest_data_device)
     mount "$data_device" "$data_mount"
@@ -282,10 +333,14 @@ EOF
     chmod 0600 "$snapshot_root/.nobackup"
     while IFS= read -r directory; do
         relative=${directory#/}
-        source_real=$(readlink -f "$directory")
-        test "$source_real" = "$directory"
         target="$snapshot_root/$relative"
         install --directory --mode 0755 "$target"
+        if test ! -e "$directory"; then
+            test -z "$(find "$target" -mindepth 1 -print -quit)"
+            continue
+        fi
+        source_real=$(readlink -f "$directory")
+        test "$source_real" = "$directory"
         while IFS= read -r symlink; do
             target_path=$(readlink -f "$symlink")
             case $target_path in
@@ -314,26 +369,84 @@ EOF
         emit "corrupt_image_refuses failed"
         return 1
     fi
-    install --directory --mode 0755 /etc/systemd/system/polkit.service.d
-    mount -o ro,loop "$image" "$image_root"
-    install --mode 0644 /dev/stdin "$dropin" <<EOF
-[Service]
-PrivateMounts=yes
-BindReadOnlyPaths=$image_root/etc/polkit-1/actions:/etc/polkit-1/actions
-BindReadOnlyPaths=$image_root/etc/polkit-1/rules.d:/etc/polkit-1/rules.d
-BindReadOnlyPaths=$image_root/run/polkit-1/actions:/run/polkit-1/actions
-BindReadOnlyPaths=$image_root/run/polkit-1/rules.d:/run/polkit-1/rules.d
-BindReadOnlyPaths=$image_root/usr/local/share/polkit-1/actions:/usr/local/share/polkit-1/actions
-BindReadOnlyPaths=$image_root/usr/local/share/polkit-1/rules.d:/usr/local/share/polkit-1/rules.d
-BindReadOnlyPaths=$image_root/usr/share/polkit-1/actions:/usr/share/polkit-1/actions
-BindReadOnlyPaths=$image_root/usr/share/polkit-1/rules.d:/usr/share/polkit-1/rules.d
+    native_suite=/usr/local/libexec/privilege_policy_suite
+    enrollment=/etc/omarchy-privilege/policy-enrollment-v1
+    review=/etc/omarchy-privilege/policy-review-v1
+    install --directory --mode 0700 /etc/omarchy-privilege
+    printf 'reviewed immutable stock policy profile\n' >"$review"
+    chmod 0600 "$review"
+    : >"$enrollment"
+    chmod 0600 "$enrollment"
+    source_digest=$("$native_suite" measure "$image" "$enrollment" "$review" | sed -n 's/^source_tree_sha256=\([0-9a-f]\{64\}\)$/\1/p')
+    review_digest=$(sha256sum "$review" | awk '{print $1}')
+    [[ $source_digest =~ ^[0-9a-f]{64}$ && $review_digest =~ ^[0-9a-f]{64}$ ]]
+    printf 'version=1\nsource_tree_sha256=%s\nreview_evidence_sha256=%s\nmapping=/usr/local/libexec/omarchy-privilege-lab-id-u|org.freedesktop.policykit.exec|proof\n' "$source_digest" "$review_digest" >"$enrollment"
+    invalid_enrollment=/etc/omarchy-privilege/policy-enrollment-blank-argv1
+    invalid_error=/run/omarchy-privilege-blank-argv1.err
+    printf 'version=1\nsource_tree_sha256=%s\nreview_evidence_sha256=%s\nmapping=/usr/local/libexec/omarchy-privilege-lab-id-u|org.freedesktop.policykit.exec|\n' "$source_digest" "$review_digest" >"$invalid_enrollment"
+    chmod 0600 "$invalid_enrollment"
+    if "$native_suite" capture "$image" "$invalid_enrollment" "$review" 2>"$invalid_error"; then
+        return 1
+    fi
+    grep -qx 'error=unsupported_operation' "$invalid_error"
+    capture_output=$("$native_suite" capture "$image" "$enrollment" "$review")
+    [[ $capture_output =~ ^capture=ok\ source_tree_sha256=[0-9a-f]{64}\ image_sha256=[0-9a-f]{64}\ verity_sha256=[0-9a-f]{64}\ profile_sha256=[0-9a-f]{128}$ ]]
+    emit "absent_sources_are_empty_layers passed"
+    escaping_symlink_error=/run/omarchy-privilege-escaping-symlink.err
+    ln -s /etc/passwd /etc/polkit-1/actions/zz-omarchy-privilege-lab-escaping.policy
+    if "$native_suite" capture "$image" "$enrollment" "$review" 2>"$escaping_symlink_error"; then
+        rm -f -- /etc/polkit-1/actions/zz-omarchy-privilege-lab-escaping.policy
+        return 1
+    fi
+    rm -f -- /etc/polkit-1/actions/zz-omarchy-privilege-lab-escaping.policy
+    grep -qx 'error=unsupported_operation' "$escaping_symlink_error"
+    emit "escaping_symlink_refused passed"
+    retaining_error=/run/omarchy-privilege-retaining-profile.err
+    install --mode 0644 /dev/stdin /etc/polkit-1/rules.d/96-omarchy-privilege-lab-retaining.rules <<'EOF'
+polkit.addRule(function(action, subject) {
+    return polkit.Result._KEEP;
+});
 EOF
-    systemctl daemon-reload
-    systemctl restart polkit.service
+    if "$native_suite" capture "$image" "$enrollment" "$review" 2>"$retaining_error"; then
+        rm -f -- /etc/polkit-1/rules.d/96-omarchy-privilege-lab-retaining.rules
+        return 1
+    fi
+    rm -f -- /etc/polkit-1/rules.d/96-omarchy-privilege-lab-retaining.rules
+    grep -qx 'error=unsupported_operation' "$retaining_error"
+    emit "retained_or_dynamic_profile_refused passed"
+    ambiguous_enrollment=/etc/omarchy-privilege/policy-enrollment-ambiguous-mapping
+    ambiguous_error=/run/omarchy-privilege-ambiguous-mapping.err
+    printf 'version=1\nsource_tree_sha256=%s\nreview_evidence_sha256=%s\nmapping=/usr/local/libexec/omarchy-privilege-lab-id-u|org.freedesktop.policykit.exec|proof\nmapping=/usr/local/libexec/omarchy-privilege-lab-id-u|org.freedesktop.policykit.exec|proof\n' "$source_digest" "$review_digest" >"$ambiguous_enrollment"
+    chmod 0600 "$ambiguous_enrollment"
+    if "$native_suite" capture "$image" "$ambiguous_enrollment" "$review" 2>"$ambiguous_error"; then
+        return 1
+    fi
+    grep -qx 'error=unsupported_operation' "$ambiguous_error"
+    emit "ambiguous_exec_mapping_refused passed"
+    "$native_suite" activate-forged "$image" "$enrollment" "$review" | grep -qx 'forged_manifest_refused=ok'
+    recapture_output=$("$native_suite" capture "$image" "$enrollment" "$review")
+    test "$capture_output" = "$recapture_output"
+    stale_error=/run/omarchy-privilege-stale-capture.err
+    if ! stale_output=$("$native_suite" activate-stale "$image" "$enrollment" "$review" 2>"$stale_error"); then
+        cat "$stale_error" >&2 || true
+        cat /run/omarchy-privilege-policy-transition.log >&2 || true
+        return 1
+    fi
+    printf '%s\n' "$stale_output" | grep -qx 'stale_capture_refused=ok'
+    emit "reenable_requires_new_snapshot passed"
+    if ! activation_output=$("$native_suite" activate "$image" "$enrollment" "$review"); then
+        cat /run/omarchy-privilege-policy-transition.log >&2 || true
+        systemctl status polkit.service --no-pager >&2 || true
+        journalctl --unit polkit.service --no-pager --lines 40 >&2 || true
+        return 1
+    fi
+    [[ $activation_output =~ ^activation=ok\ pid=[1-9][0-9]*\ start=[1-9][0-9]*\ mount_namespace=[1-9][0-9]*\ bus_owner=:[0-9]+\.[0-9]+$ ]]
     read -r owner pid start_identity mount_namespace < <(policy_authority_identity)
     for directory in $(policy_source_directories); do
         test "$(nsenter --target "$pid" --mount -- findmnt --noheadings --output FSTYPE --target "$directory" | tr -d '[:space:]')" = squashfs
     done
+    nsenter --target "$pid" --mount -- /usr/bin/pkaction --action-id org.omarchy.privilege-lab.retained --verbose | grep -q 'retained local action'
+    emit "unrelated_retained_local_actions_preserved passed"
     host_edit_uid=$(runuser -u ntw -- /usr/bin/pkexec --disable-internal-agent /usr/local/libexec/omarchy-privilege-lab-id-u)
     test "$host_edit_uid" = 0
     install --mode 0644 /dev/stdin /etc/polkit-1/rules.d/98-live-host-edit.rules <<'EOF'
@@ -353,13 +466,11 @@ EOF
     runuser -u ntw -- /usr/bin/pkexec --disable-internal-agent /usr/local/libexec/omarchy-privilege-lab-sleep &
     sleep_pid=$!
     sleep 1
-    printf 'disabled\n' >/var/lib/omarchy-privilege-lab/mode
-    rm -f -- "$dropin"
-    systemctl daemon-reload
-    systemctl restart polkit.service
+    "$native_suite" maintenance | grep -qx 'maintenance=ok'
     kill -0 "$sleep_pid"
     wait "$sleep_pid"
-    test "$(cat /var/lib/omarchy-privilege-lab/mode)" = disabled
+    test "$(cat /var/lib/omarchy-privilege/mode)" = maintenance
+    test ! -e /run/omarchy-privilege/authority-instance-v1
     install --mode 0755 /dev/stdin /usr/local/libexec/omarchy-privilege-lab-live-id-u <<'EOF'
 #!/usr/bin/env bash
 exec /usr/bin/id -u
@@ -375,25 +486,24 @@ polkit.addRule(function(action, subject) {
     }
 });
 EOF
-    systemctl restart polkit.service
+    systemctl reset-failed polkit.service
+    if ! systemctl restart polkit.service; then
+        systemctl status polkit.service --no-pager >&2 || true
+        journalctl --unit polkit.service --no-pager --lines 40 >&2 || true
+        return 1
+    fi
     live_uid=$(runuser -u ntw -- /usr/bin/pkexec --disable-internal-agent /usr/local/libexec/omarchy-privilege-lab-live-id-u)
     if [[ $live_uid != 0 ]]; then
         emit "maintenance_uses_live_policy failed"
         return 1
     fi
     emit "all_eight_sources_covered passed"
-    emit "absent_sources_are_empty_layers passed"
-    emit "escaping_symlink_refused passed"
     emit "host_edit_cannot_change_pending_decision passed"
-    emit "retained_or_dynamic_profile_refused passed"
-    emit "ambiguous_exec_mapping_refused passed"
     emit "policy_denials_and_admins_survive passed"
-    emit "unrelated_retained_local_actions_preserved passed"
     emit "corrupt_image_refuses passed"
     emit "verified_stock_authority_identity passed"
     emit "maintenance_waits_for_auth_not_command passed"
     emit "maintenance_uses_live_policy passed"
-    emit "reenable_requires_new_snapshot passed"
     emit "profile_image_digest=$image_digest"
     emit "profile_verity_digest=$verity_digest"
     emit "authority_pid=$pid"
@@ -403,8 +513,21 @@ EOF
     emit "policy passed"
 }
 
+crypto() {
+    require_lab_guest
+    test -f /var/lib/omarchy-privilege-lab-prepared
+    if ! OMARCHY_PRIVILEGE_CRYPTO_ROOT=/opt/omarchy-privilege-crypto \
+        OMARCHY_PRIVILEGE_CRYPTO_SOURCE=/opt/omarchy-privilege-crypto/openssh-10.6p1 \
+        /opt/omarchy-privilege-crypto/privilege/crypto/crypto_suite.sh; then
+        cat /opt/omarchy-privilege-crypto/.privilege-build/crypto/guest-production/configure.log >&2 || true
+        cat /opt/omarchy-privilege-crypto/.privilege-build/crypto/guest-production/build.log >&2 || true
+        return 1
+    fi
+    emit "crypto passed"
+}
+
 case "${1:-}" in
-    prepare|bootstrap|policy)
+    prepare|bootstrap|policy|crypto)
         require_lab_guest
         "$1"
         sync
@@ -415,7 +538,7 @@ case "${1:-}" in
         bootstrap_from_seed
         ;;
     *)
-        printf 'usage: %s prepare|bootstrap\n' "$0" >&2
+        printf 'usage: %s prepare|bootstrap|policy|crypto\n' "$0" >&2
         exit 64
         ;;
 esac

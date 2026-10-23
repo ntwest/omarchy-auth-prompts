@@ -224,15 +224,16 @@ def test_guest_runner_refuses_host_execution() -> None:
     assert "outside the disposable privilege lab guest" in result.stderr
 
 
-def test_guest_preparation_identity_changes_with_source() -> None:
-    """An updated guest script gets a new cloud-init instance and reruns setup."""
+def test_guest_preparation_identity_changes_with_source_or_attempt() -> None:
+    """Each actual setup request gets a cloud-init identity that cannot be cached."""
     identities: list[str] = []
-    for source_hash in ("0" * 64, "1" * 64):
+    cases = (("0" * 64, "attempt-a"), ("0" * 64, "attempt-b"), ("1" * 64, "attempt-a"))
+    for source_hash, attempt in cases:
         result = subprocess.run(
             [
                 "/bin/bash", "-euc",
-                'source <(sed -n "/^write_prepare_metadata() {/,/^}/p" "$1"); write_prepare_metadata "$2"',
-                "seed-identity", str(REPO / "privilege/lab/prepare.sh"), source_hash,
+                'source <(sed -n "/^write_prepare_metadata() {/,/^}/p" "$1"); write_prepare_metadata "$2" "$3"',
+                "seed-identity", str(REPO / "privilege/lab/prepare.sh"), source_hash, attempt,
             ],
             capture_output=True,
             check=False,
@@ -241,9 +242,112 @@ def test_guest_preparation_identity_changes_with_source() -> None:
         )
         assert result.returncode == 0, result.stderr
         identity = result.stdout.splitlines()[0]
-        assert identity == f"instance-id: omarchy-privilege-lab-prepare-{source_hash}"
+        assert identity == f"instance-id: omarchy-privilege-lab-prepare-{source_hash}-{attempt}"
         identities.append(identity)
-    assert identities[0] != identities[1]
+    assert len(set(identities)) == len(identities)
+
+
+def test_guest_preparation_refreshes_signed_package_database_before_dependencies() -> None:
+    """A stale guest database must not select packages that mirrors have removed."""
+    prepare = (REPO / "privilege/lab/guest-run.sh").read_text(encoding="utf-8")
+    refresh = "pacman --sync --refresh --sysupgrade --ignore linux --noconfirm"
+    clean_cache = "pacman --sync --clean --clean --noconfirm"
+    dependencies = "pacman --sync --noconfirm gcc libfido2 make patch fsverity-utils python-pytest squashfs-tools"
+
+    assert refresh in prepare
+    assert clean_cache in prepare
+    assert dependencies in prepare
+    assert prepare.index(refresh) < prepare.index(clean_cache) < prepare.index(dependencies)
+    assert "base-devel" not in prepare
+
+
+def test_crypto_seed_staging_matches_the_iso_root_layout() -> None:
+    """The guest must copy the read-only crypto inputs from their ISO locations."""
+    guest = (REPO / "privilege/lab/guest-run.sh").read_text(encoding="utf-8")
+
+    assert 'cp -a "$seed_mount/repository/." "$staged_root/"' in guest
+    assert 'cp -a "$seed_mount/openssh-10.6p1" "$source"' in guest
+
+    runner = (REPO / "privilege/lab/run.sh").read_text(encoding="utf-8")
+    assert 'cp -- "$repo/privilege/protocol-v1.json" "$seed_dir/crypto/repository/privilege/"' in runner
+    assert 'cp -a "$repo/tests/fixtures" "$seed_dir/crypto/repository/tests/fixtures"' in runner
+
+
+def test_guest_data_device_requires_marker_dmi_and_fixed_serial() -> None:
+    """The destructive data format operation is bound to the disposable device."""
+    guest = (REPO / "privilege/lab/guest-run.sh").read_text(encoding="utf-8")
+
+    start = guest.index("guest_data_device() {")
+    end = guest.index("\n}\n", start)
+    guard = guest[start:end]
+    assert "require_lab_guest" in guard
+    assert 'ID_SERIAL=omarchy-lab-data' in guard
+
+
+def test_policy_guest_exercises_native_mapping_and_forged_manifest_refusals() -> None:
+    """The policy report must contain native negative outcomes, not inferred booleans."""
+    guest = (REPO / "privilege/lab/guest-run.sh").read_text(encoding="utf-8")
+
+    assert 'error=unsupported_operation' in guest
+    assert 'activate-forged' in guest
+    assert 'forged_manifest_refused=ok' in guest
+    assert 'recapture_output=$("$native_suite" capture "$image" "$enrollment" "$review")' in guest
+    assert 'test "$capture_output" = "$recapture_output"' in guest
+
+
+def test_policy_guest_exercises_real_profile_adversaries() -> None:
+    """Every adversarial marker must follow a native refusal or live authority result."""
+    guest = (REPO / "privilege/lab/guest-run.sh").read_text(encoding="utf-8")
+
+    assert 'escaping_symlink_error=/run/omarchy-privilege-escaping-symlink.err' in guest
+    assert 'retaining_error=/run/omarchy-privilege-retaining-profile.err' in guest
+    assert 'ambiguous_error=/run/omarchy-privilege-ambiguous-mapping.err' in guest
+    assert 'error=unsupported_operation' in guest
+    assert 'unrelated_retained_local_actions_preserved passed' in guest
+    assert 'absent_sources_are_empty_layers passed' in guest
+    assert 'activate-stale' in guest
+    assert 'stale_capture_refused=ok' in guest
+    assert 'reenable_requires_new_snapshot passed' in guest
+    assert 'systemctl reset-failed polkit.service' in guest
+    assert 'kernel_release=$(uname -r)' in guest
+    assert 'emit "kernel_release=$kernel_release"' in guest
+
+
+def test_policy_guest_unmounts_a_failed_snapshot_before_rebuilding() -> None:
+    """A stale loop mount cannot supply a later authority instance's source tree."""
+    guest = (REPO / "privilege/lab/guest-run.sh").read_text(encoding="utf-8")
+
+    assert 'mountpoint -q "$image_root" && umount "$image_root"' in guest
+
+
+def test_policy_transition_records_measured_image_identity() -> None:
+    """The helper must persist the image digest, verity digest, device, and inode."""
+    transition = (REPO / "privilege/lab/policy-transition").read_text(encoding="utf-8")
+
+    assert "snapshot_verity_sha256=%s" in transition
+    assert "snapshot_device=%s" in transition
+    assert "snapshot_inode=%s" in transition
+    assert "/usr/bin/stat --format='%d' \"$image\"" in transition
+    assert "/usr/bin/stat --format='%i' \"$image\"" in transition
+    assert "MountFlags=private" in transition
+    assert "ExecStartPre=/usr/bin/mount --make-rprivate /" not in transition
+    assert "--property=PrivateMounts --property=MountFlags --value polkit.service" in transition
+    assert '"/proc/1/ns/mnt"' in transition
+    assert "--property=PrivateMounts --property=MountFlags polkit.service" in transition
+    assert "/usr/bin/stat --dereference --format='%i' \"/proc/$pid/ns/mnt\"" in transition
+
+
+def test_policy_transition_advances_the_root_owned_profile_epoch() -> None:
+    """Maintenance invalidates captured authority state before it returns."""
+    transition = (REPO / "privilege/lab/policy-transition").read_text(encoding="utf-8")
+
+    assert "readonly profile_epoch=/var/lib/omarchy-privilege/profile-epoch" in transition
+    assert '[[ $previous_epoch =~ ^[0-9]+$ ]]' in transition
+    assert 'next_epoch=$((previous_epoch + 1))' in transition
+    assert "/usr/bin/printf '%s\\n' \"$next_epoch\" >\"$profile_epoch\"" in transition
+    assert '/usr/bin/chmod 0600 "$profile_epoch"' in transition
+    assert 'if /usr/bin/mountpoint -q "$image_root"; then' in transition
+    assert '/usr/bin/mountpoint -q "$image_root" && /usr/bin/umount "$image_root"' not in transition
 
 
 @pytest.mark.parametrize(

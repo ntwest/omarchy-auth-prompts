@@ -3,7 +3,7 @@
 set -euo pipefail
 
 suite=${1:-bootstrap}
-if [[ $suite != bootstrap && $suite != policy ]]; then
+if [[ $suite != bootstrap && $suite != policy && $suite != crypto ]]; then
     printf 'unsupported privilege lab suite: %s\n' "$suite" >&2
     exit 64
 fi
@@ -34,9 +34,40 @@ cat >"$seed_dir/user-data" <<EOF
 #cloud-config
 {}
 EOF
+if [[ $suite == crypto ]]; then
+    crypto_source="$repo/.seat-agent-build/upstream/openssh-10.6p1"
+    crypto_digest=$(cd "$crypto_source" && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum)
+    test "${crypto_digest%% *}" = 47f321096c6163850d5b0827810b8cde8f98e2ab16f329503f8f18959e02f07e
+    test -z "$(find "$crypto_source" -type l -print -quit)"
+    install --directory --mode 0700 "$seed_dir/crypto/repository/privilege" \
+        "$seed_dir/crypto/repository/tests" "$seed_dir/crypto/repository/lib"
+    cp -a "$repo/privilege/crypto" "$seed_dir/crypto/repository/privilege/crypto"
+    cp -- "$repo/privilege/protocol-v1.json" "$seed_dir/crypto/repository/privilege/"
+    cp -- "$repo/tests/test_privilege_protocol.py" "$repo/tests/test_privilege_crypto.py" \
+        "$seed_dir/crypto/repository/tests/"
+    cp -a "$repo/tests/fixtures" "$seed_dir/crypto/repository/tests/fixtures"
+    cp -- "$repo/lib/privilege_protocol.py" "$seed_dir/crypto/repository/lib/"
+    cp -a "$crypto_source" "$seed_dir/crypto/openssh-10.6p1"
+fi
+if [[ $suite == policy ]]; then
+    policy_suite="$repo/.privilege-build/native/privilege_policy_suite"
+    test -x "$policy_suite"
+    cp -- "$policy_suite" "$seed_dir/policy-suite"
+    cp -- "$lab/policy-transition" "$seed_dir/policy-transition"
+fi
 touch "$seed_dir/omarchy-privilege-lab-$suite"
 seed="$build/seed/$suite.iso"
-xorriso -as mkisofs -quiet -volid cidata -joliet -rock -output "$seed" "$seed_dir/meta-data" "$seed_dir/user-data" "$seed_dir/omarchy-privilege-lab-$suite"
+if [[ $suite == crypto ]]; then
+    xorriso -as mkisofs -quiet -volid cidata -joliet -rock -output "$seed" "$seed_dir/meta-data" \
+        "$seed_dir/user-data" "$seed_dir/crypto" "$seed_dir/omarchy-privilege-lab-$suite"
+else
+    policy_inputs=()
+    if [[ $suite == policy ]]; then
+        policy_inputs=("$seed_dir/policy-suite" "$seed_dir/policy-transition")
+    fi
+    xorriso -as mkisofs -quiet -volid cidata -joliet -rock -output "$seed" "$seed_dir/meta-data" \
+        "$seed_dir/user-data" "${policy_inputs[@]}" "$seed_dir/omarchy-privilege-lab-$suite"
+fi
 
 serial="$build/serial/$suite.log"
 : >"$serial"
@@ -68,6 +99,36 @@ if [[ $suite == bootstrap ]]; then
     printf '{"version":1,"passed":%s,"checks":{"real_setuid_transition":%s,"no_host_directory_or_usb":%s,"guest_fs_verity_capable":%s},"events":[{"phase":"bootstrap","request_id":"bootstrap-v1","outcome":"%s"}],"evidence":{"image_sha256":"%s","guest_source_sha256":"%s","qemu_sha256":"%s","qemu_package_sha256":"%s","polkit_package_sha256":"%s","polkit_package_source_url":"https://archive.archlinux.org/packages/p/polkit/polkit-127-3-x86_64.pkg.tar.zst","polkit_package_signature_status":"verified","polkit_package_signer":"%s"}}\n' "$passed" "$setuid" "$isolation" "$verity" "$outcome" "$image_hash" "$source_hash" "$qemu_hash" "$qemu_package_hash" "$package_hash" "$package_signer" >"$build/reports/bootstrap.json"
     if [[ $passed != true ]]; then
         printf 'bootstrap proof failed; inspect %s\n' "$serial" >&2
+        exit 70
+    fi
+    exit 0
+fi
+
+if [[ $suite == crypto ]]; then
+    crypto_checks=(
+        only_up_and_uv_together_accepted
+        invalid_shortened_utf8_before_pin
+        enrolled_sk_application_verified
+        modified_bound_invocation_refused
+        broker_role_and_purpose_separated
+        proof_provider_manifest_accepted
+        production_manifest_rejects_proof_provider
+        verifier_never_opens_authenticator
+    )
+    crypto_passed=true
+    crypto_json=''
+    for check in "${crypto_checks[@]}"; do
+        value=false
+        if grep -q "OMARCHY_PRIVILEGE_LAB $check passed" "$serial"; then value=true; fi
+        if [[ $value != true ]]; then crypto_passed=false; fi
+        if [[ -n $crypto_json ]]; then crypto_json+=','; fi
+        crypto_json+="\"$check\":$value"
+    done
+    crypto_outcome=failed
+    if [[ $crypto_passed == true ]]; then crypto_outcome=passed; fi
+    printf '{"version":1,"passed":%s,"checks":{%s},"events":[{"phase":"crypto","request_id":"crypto-v1","outcome":"%s"}],"evidence":{"image_sha256":"%s","guest_source_sha256":"%s","qemu_sha256":"%s","qemu_package_sha256":"%s","polkit_package_sha256":"%s","polkit_package_source_url":"https://archive.archlinux.org/packages/p/polkit/polkit-127-3-x86_64.pkg.tar.zst","polkit_package_signature_status":"verified","polkit_package_signer":"%s"}}\n' "$crypto_passed" "$crypto_json" "$crypto_outcome" "$image_hash" "$source_hash" "$qemu_hash" "$qemu_package_hash" "$package_hash" "$package_signer" >"$build/reports/crypto.json"
+    if [[ $crypto_passed != true ]]; then
+        printf 'crypto proof failed; inspect %s\n' "$serial" >&2
         exit 70
     fi
     exit 0
