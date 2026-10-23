@@ -181,6 +181,8 @@ bootstrap_from_seed() {
         suite=authority-one
     elif test -f "$seed_mount/omarchy-privilege-lab-authority-callbacks"; then
         suite=authority-callbacks
+    elif test -f "$seed_mount/omarchy-privilege-lab-authority-admission"; then
+        suite=authority-admission
     elif test -f "$seed_mount/omarchy-privilege-lab-authority"; then
         suite=authority
     else
@@ -193,7 +195,7 @@ bootstrap_from_seed() {
         stage_crypto_from_seed "$seed_mount"
     elif [[ $suite == policy ]]; then
         stage_policy_from_seed "$seed_mount"
-    elif [[ $suite == scope || $suite == authority || $suite == authority-one || $suite == authority-callbacks ]]; then
+    elif [[ $suite == scope || $suite == authority || $suite == authority-one || $suite == authority-callbacks || $suite == authority-admission ]]; then
         stage_native_from_seed "$suite" "$seed_mount"
     fi
     umount "$seed_mount"
@@ -202,13 +204,15 @@ bootstrap_from_seed() {
         authority_one
     elif [[ $suite == authority-callbacks ]]; then
         authority_callbacks
+    elif [[ $suite == authority-admission ]]; then
+        authority_admission
     else
         "$suite"
     fi
     if [[ $suite == policy ]]; then
         policy_verify_installed
         emit "policy_seed_installed_verified"
-    elif [[ $suite == scope || $suite == authority || $suite == authority-one || $suite == authority-callbacks ]]; then
+    elif [[ $suite == scope || $suite == authority || $suite == authority-one || $suite == authority-callbacks || $suite == authority-admission ]]; then
         native_verify_installed "$suite"
         emit "${suite//-/_}_seed_installed_reverified"
     fi
@@ -220,8 +224,9 @@ bootstrap_from_seed() {
 stage_native_from_seed() {
     local suite=$1 seed_mount=$2 source_manifest_hash seed_manifest_hash
     local expected_lines=3
-    [[ $suite == scope || $suite == authority || $suite == authority-one || $suite == authority-callbacks ]]
+    [[ $suite == scope || $suite == authority || $suite == authority-one || $suite == authority-callbacks || $suite == authority-admission ]]
     if [[ $suite == authority || $suite == authority-one ]]; then expected_lines=17; fi
+    if [[ $suite == authority-admission ]]; then expected_lines=5; fi
     test "$(wc -l <"$seed_mount/$suite-seed.sha256")" -eq "$expected_lines"
     (cd "$seed_mount" && sha256sum --check --status "$suite-seed.sha256")
     test "$(sha256sum "$0" | awk '{print $1}')" = "$(sha256sum "$seed_mount/guest-run.sh" | awk '{print $1}')"
@@ -232,6 +237,14 @@ stage_native_from_seed() {
     if [[ $suite == authority-callbacks ]]; then
         install --mode 0755 "$seed_mount/authority-suite" /usr/local/libexec/privilege_authority_suite
         install --mode 0755 "$seed_mount/callback-suite" /usr/local/libexec/privilege_callback_suite
+    elif [[ $suite == authority-admission ]]; then
+        install --mode 0755 "$seed_mount/authority-suite" /usr/local/libexec/privilege_authority_suite
+        install --mode 0755 "$seed_mount/policy-suite" /usr/local/libexec/privilege_policy_suite
+        install --directory --mode 0755 /usr/lib/omarchy-privilege
+        install --mode 0755 "$seed_mount/policy-transition" /usr/lib/omarchy-privilege/policy-transition
+        install --directory --mode 0700 /var/lib/omarchy-privilege-lab
+        install --owner root --group root --mode 0600 "$seed_mount/admission-public-blob" \
+            /var/lib/omarchy-privilege-lab/admission-public-blob
     else
         install --mode 0755 "$seed_mount/scope-suite" /usr/local/libexec/privilege_scope_suite
         install --mode 0755 "$seed_mount/outcomes-test" /usr/local/libexec/privilege_outcomes_test
@@ -273,6 +286,8 @@ native_verify_installed() {
     local names=(guest-run.sh scope-suite outcomes-test)
     if [[ $suite == authority-callbacks ]]; then
         names=(guest-run.sh authority-suite callback-suite)
+    elif [[ $suite == authority-admission ]]; then
+        names=(guest-run.sh authority-suite policy-suite policy-transition admission-public-blob)
     fi
     if [[ $suite == authority || $suite == authority-one ]]; then
         names+=(authority-suite policy-suite policy-transition)
@@ -289,6 +304,7 @@ native_verify_installed() {
             outcomes-test) path=/usr/local/libexec/privilege_outcomes_test ;;
             authority-suite) path=/usr/local/libexec/privilege_authority_suite ;;
             callback-suite) path=/usr/local/libexec/privilege_callback_suite ;;
+            admission-public-blob) path=/var/lib/omarchy-privilege-lab/admission-public-blob ;;
             policy-suite) path=/usr/local/libexec/privilege_policy_suite ;;
             policy-transition) path=/usr/lib/omarchy-privilege/policy-transition ;;
             production-verifier) path=/usr/libexec/omarchy-privilege/privilege-verify ;;
@@ -440,6 +456,10 @@ authority_one() {
     authority true
 }
 
+authority_admission() {
+    authority true admission
+}
+
 lab_relay_native_assertions() {
     local suite=$1 source=$2 check count
     local -a checks
@@ -464,6 +484,12 @@ lab_relay_native_assertions() {
             checks=(
                 non_root_response_sender_rejected uid_zero_response_subject_rejected
                 disallowed_identity_rejected cross_job_cookie_rejected
+            )
+            ;;
+        authority-admission)
+            checks=(
+                relative_path_refused unsupported_form_refused writable_executable_refused
+                writable_ancestor_refused invalid_permissions_refused executable_replacement_refused
             )
             ;;
         authority-one)
@@ -512,6 +538,7 @@ lab_relay_native_assertions() {
 
 authority() {
     local one_request=${1:-false}
+    local admission=${2:-false}
     local data_device data_mount=/mnt/omarchy-privilege-lab-data
     local snapshot_root=/mnt/omarchy-privilege-lab-data/authority-root
     local image=/mnt/omarchy-privilege-lab-data/policy.squashfs
@@ -519,6 +546,7 @@ authority() {
     local review=/etc/omarchy-privilege/authority-review-v1
     local administrator_enrollment=/etc/omarchy-privilege/administrator-enrollment-v1
     local directory target relative symlink target_path source_digest review_digest listener_pid native_status marker_file marker_suite
+    local public_blob=/var/lib/omarchy-privilege-lab/crypto/public-key.blob
     require_lab_guest
     test "$(id -u ntw)" = 1000
     if [[ $one_request == true ]]; then
@@ -543,7 +571,14 @@ authority() {
         install --directory --owner ntw --group ntw --mode 0700 /run/user/1000
         install --directory --owner ntw --group ntw --mode 0700 /run/user/1000/omarchy-auth-prompts
         test ! -e /run/user/1000/omarchy-auth-prompts/pkexec.lock
-        authority_fake_key authority-one
+        if [[ $admission == admission ]]; then
+            public_blob=/var/lib/omarchy-privilege-lab/admission-public-blob
+            test -s "$public_blob" && test ! -L "$public_blob"
+            test "$(stat -c '%u:%a' "$public_blob")" = 0:600
+            emit "authority_admission_public_blob_sha256=$(sha256sum "$public_blob" | awk '{print $1}')"
+        else
+            authority_fake_key authority-one
+        fi
     else
         scope
         authority_fake_key authority
@@ -647,12 +682,13 @@ PY
     if [[ $one_request == true ]]; then authority_one_phase native_started; fi
     local run_mode=run
     if [[ $one_request == true ]]; then run_mode=run-one; fi
+    if [[ $admission == admission ]]; then run_mode=run-admission; fi
     marker_file=$(mktemp /run/omarchy-privilege-lab/authority-markers.XXXXXXXX)
     test "$(stat -c '%u:%a' "$marker_file")" = 0:600
     exec 3<>"$marker_file"
     rm -f -- "$marker_file"
     if /usr/local/libexec/privilege_authority_suite "$run_mode" "$image" "$enrollment" "$review" "$administrator_enrollment" \
-        /var/lib/omarchy-privilege-lab/crypto/public-key.blob >/run/omarchy-privilege-lab/authority.log 2>&1; then
+        "$public_blob" >/run/omarchy-privilege-lab/authority.log 2>&1; then
         native_status=0
     else
         native_status=$?
@@ -667,6 +703,7 @@ PY
     fi
     marker_suite=authority
     if [[ $one_request == true ]]; then marker_suite=authority-one; fi
+    if [[ $admission == admission ]]; then marker_suite=authority-admission; fi
     if ! lab_relay_native_assertions "$marker_suite" /proc/self/fd/3; then
         exec 3>&-
         printf '%s native FD3 marker channel was incomplete or malformed\n' "$marker_suite" >&2
@@ -678,7 +715,10 @@ PY
     sed -n '1,64p' /run/omarchy-privilege-lab/authority.log
     kill "$listener_pid"
     wait "$listener_pid" || true
-    if [[ $one_request == true ]]; then
+    if [[ $admission == admission ]]; then
+        test "$(sha256sum "$public_blob" | awk '{print $1}')" = "$(awk '$2 == "admission-public-blob" { print $1 }' /run/omarchy-privilege-lab-authority-admission-seed.sha256)"
+        emit "authority-admission passed"
+    elif [[ $one_request == true ]]; then
         (cd /var/lib/omarchy-privilege-lab/crypto && sha256sum --check --status key-inputs.sha256)
         emit "authority-one passed"
     else

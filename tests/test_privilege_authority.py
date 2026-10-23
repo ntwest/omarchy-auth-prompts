@@ -501,6 +501,17 @@ class CallbackTransport:
         return self.report
 
 
+class AdmissionTransport:
+    """Return a saved admission report without starting a guest."""
+
+    def __init__(self, report: Path) -> None:
+        self.report: Path = report
+
+    def run_suite(self, name: str) -> Path:
+        assert name == "authority-admission"
+        return self.report
+
+
 def _fixture_report(path: Path, checks: dict[str, bool]) -> None:
     path.write_text(
         json.dumps(
@@ -602,6 +613,59 @@ def test_callback_report_requires_exact_four_refusals(tmp_path: Path) -> None:
     report.write_text(json.dumps(contents))
     with pytest.raises(ValidationError, match="checks"):
         PrivilegeVM(CallbackTransport(report)).run_suite("authority-callbacks")
+
+
+def test_admission_report_requires_exact_six_denials(tmp_path: Path) -> None:
+    """Path admission cannot borrow the one-request or full authority checks."""
+    report = tmp_path / "authority-admission.json"
+    checks = {
+        "relative_path_refused": True,
+        "unsupported_form_refused": True,
+        "writable_executable_refused": True,
+        "writable_ancestor_refused": True,
+        "invalid_permissions_refused": True,
+        "executable_replacement_refused": True,
+    }
+    _fixture_report(report, checks)
+    contents = json.loads(report.read_text())
+    contents["events"][0]["phase"] = "authority-admission"
+    contents["events"][0]["request_id"] = "authority-admission-v1"
+    for field in ("source_manifest_sha256", "seed_manifest_sha256", "seed_iso_sha256"):
+        contents["evidence"][f"authority_admission_{field}"] = contents["evidence"].pop(f"authority_{field}")
+    contents["evidence"]["authority_admission_public_blob_sha256"] = contents["evidence"].pop(
+        "authority_public_key_sha256"
+    )
+    report.write_text(json.dumps(contents))
+    assert PrivilegeVM(AdmissionTransport(report)).run_suite("authority-admission").passed
+    del contents["checks"]["executable_replacement_refused"]
+    report.write_text(json.dumps(contents))
+    with pytest.raises(ValidationError, match="checks"):
+        PrivilegeVM(AdmissionTransport(report)).run_suite("authority-admission")
+
+
+def test_admission_seed_is_separate_from_signature_proof() -> None:
+    """Path denials use a sealed non-secret blob without staging a signer or PIN wrapper."""
+    repository = Path(__file__).resolve().parent.parent
+    provenance = repository / "privilege/lab/provenance.sh"
+    result = subprocess.run(
+        ["bash", "-c", 'source "$1"; printf "source:%s\n" "${admission_input_paths[@]}"; '
+         'printf "seed:%s\n" "${admission_seed_paths[@]}"; '
+         'printf "pair:%s\n" "${admission_stage_pairs[@]}"',
+         "bash", str(provenance)],
+        capture_output=True,
+        check=True,
+        text=True,
+    )
+    source = {line.removeprefix("source:") for line in result.stdout.splitlines() if line.startswith("source:")}
+    seed = {line.removeprefix("seed:") for line in result.stdout.splitlines() if line.startswith("seed:")}
+    assert {"privilege/lab/admission-public-blob", ".privilege-build/native/privilege_authority_suite"} <= source
+    assert seed == {"guest-run.sh", "authority-suite", "policy-suite", "policy-transition", "admission-public-blob"}
+    assert "pair:privilege/lab/admission-public-blob|admission-public-blob" in result.stdout
+    assert "proof-signer" not in seed
+    guest = (repository / "privilege/lab/guest-run.sh").read_text()
+    admission_branch = guest.split("if [[ $admission == admission ]]; then", maxsplit=1)[1].split("else", maxsplit=1)[0]
+    assert "authority_fake_key" not in admission_branch
+    assert 'public_blob=/var/lib/omarchy-privilege-lab/admission-public-blob' in admission_branch
 
 
 @pytest.fixture(scope="module")
