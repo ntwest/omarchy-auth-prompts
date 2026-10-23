@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Guest-only setup and proof actions. This script never runs on the host.
-set -euo pipefail
+set -Eeuo pipefail
 
 emit() {
     printf 'OMARCHY_PRIVILEGE_LAB %s\n' "$1"
@@ -13,6 +13,10 @@ require_lab_guest() {
     }
     test "$(cat /sys/class/dmi/id/product_name 2>/dev/null)" = "PrivilegeLab" || {
         printf 'refusing an unexpected guest DMI identity\n' >&2
+        exit 69
+    }
+    test "$(cat /sys/class/dmi/id/product_serial 2>/dev/null)" = "omarchy-privilege-lab-v1" || {
+        printf 'refusing an unexpected guest DMI serial\n' >&2
         exit 69
     }
     test "$(id -u)" = 0 || {
@@ -124,7 +128,7 @@ bootstrap_from_seed() {
     local seed_device="" candidate label filesystem_type read_only
     local seed_mount=/run/omarchy-privilege-lab-seed
     require_lab_guest
-    trap 'emit "proof_seed error line=$LINENO"' ERR
+    trap 'emit "proof_seed error line=$LINENO"; sync; systemctl poweroff' ERR
     emit "proof_seed begin"
     lsblk --paths --output NAME,TYPE,FSTYPE,LABEL,SERIAL >&2
     blkid >&2
@@ -166,6 +170,10 @@ bootstrap_from_seed() {
         suite=policy
     elif test -f "$seed_mount/omarchy-privilege-lab-crypto"; then
         suite=crypto
+    elif test -f "$seed_mount/omarchy-privilege-lab-scope"; then
+        suite=scope
+    elif test -f "$seed_mount/omarchy-privilege-lab-authority"; then
+        suite=authority
     else
         emit "proof_seed marker_absent device=$seed_device"
         umount "$seed_mount"
@@ -176,6 +184,8 @@ bootstrap_from_seed() {
         stage_crypto_from_seed "$seed_mount"
     elif [[ $suite == policy ]]; then
         stage_policy_from_seed "$seed_mount"
+    elif [[ $suite == scope || $suite == authority ]]; then
+        stage_native_from_seed "$suite" "$seed_mount"
     fi
     umount "$seed_mount"
     emit "proof_seed detected"
@@ -183,10 +193,175 @@ bootstrap_from_seed() {
     if [[ $suite == policy ]]; then
         policy_verify_installed
         emit "policy_seed_installed_verified"
+    elif [[ $suite == scope || $suite == authority ]]; then
+        native_verify_installed "$suite"
+        emit "${suite}_seed_installed_reverified"
     fi
     sync
     systemctl poweroff
     trap - ERR
+}
+
+stage_native_from_seed() {
+    local suite=$1 seed_mount=$2 source_manifest_hash seed_manifest_hash
+    local expected_lines=3
+    [[ $suite == scope || $suite == authority ]]
+    if [[ $suite == authority ]]; then expected_lines=6; fi
+    test "$(wc -l <"$seed_mount/$suite-seed.sha256")" -eq "$expected_lines"
+    (cd "$seed_mount" && sha256sum --check --status "$suite-seed.sha256")
+    test "$(sha256sum "$0" | awk '{print $1}')" = "$(sha256sum "$seed_mount/guest-run.sh" | awk '{print $1}')"
+    source_manifest_hash=$(sha256sum "$seed_mount/$suite-source.sha256" | awk '{print $1}')
+    seed_manifest_hash=$(sha256sum "$seed_mount/$suite-seed.sha256" | awk '{print $1}')
+    install --directory --mode 0700 /var/lib/omarchy-privilege-lab
+    : >/var/lib/omarchy-privilege-lab/.nobackup
+    install --mode 0755 "$seed_mount/scope-suite" /usr/local/libexec/privilege_scope_suite
+    install --mode 0755 "$seed_mount/outcomes-test" /usr/local/libexec/privilege_outcomes_test
+    if [[ $suite == authority ]]; then
+        install --mode 0755 "$seed_mount/authority-suite" /usr/local/libexec/privilege_authority_suite
+        install --mode 0755 "$seed_mount/policy-suite" /usr/local/libexec/privilege_policy_suite
+        install --directory --mode 0755 /usr/lib/omarchy-privilege
+        install --mode 0755 "$seed_mount/policy-transition" /usr/lib/omarchy-privilege/policy-transition
+    fi
+    install --mode 0600 "$seed_mount/$suite-seed.sha256" "/run/omarchy-privilege-lab-$suite-seed.sha256"
+    native_verify_installed "$suite"
+    emit "${suite}_seed_installed_verified"
+    emit "${suite}_source_manifest_sha256=$source_manifest_hash"
+    emit "${suite}_seed_manifest_sha256=$seed_manifest_hash"
+}
+
+native_verify_installed() {
+    local suite=$1 name path expected actual
+    local manifest="/run/omarchy-privilege-lab-$suite-seed.sha256"
+    local names=(guest-run.sh scope-suite outcomes-test)
+    if [[ $suite == authority ]]; then
+        names+=(authority-suite policy-suite policy-transition)
+    fi
+    for name in "${names[@]}"; do
+        case $name in
+            guest-run.sh) path=/usr/local/libexec/omarchy-privilege-lab-guest ;;
+            scope-suite) path=/usr/local/libexec/privilege_scope_suite ;;
+            outcomes-test) path=/usr/local/libexec/privilege_outcomes_test ;;
+            authority-suite) path=/usr/local/libexec/privilege_authority_suite ;;
+            policy-suite) path=/usr/local/libexec/privilege_policy_suite ;;
+            policy-transition) path=/usr/lib/omarchy-privilege/policy-transition ;;
+        esac
+        test "$(awk -v name="$name" '$2 == name { count++ } END { print count+0 }' "$manifest")" -eq 1
+        expected=$(awk -v name="$name" '$2 == name { print $1 }' "$manifest")
+        [[ $expected =~ ^[0-9a-f]{64}$ ]]
+        actual=$(sha256sum "$path" | awk '{print $1}')
+        test "$actual" = "$expected"
+    done
+}
+
+scope() {
+    require_lab_guest
+    test -f /var/lib/omarchy-privilege-lab-prepared
+    test "$(id -u ntw)" = 1000
+    /usr/local/libexec/privilege_scope_suite run
+    /usr/local/libexec/privilege_outcomes_test --guest
+    emit "scope passed"
+}
+
+authority() {
+    local data_device data_mount=/mnt/omarchy-privilege-lab-data
+    local snapshot_root=/mnt/omarchy-privilege-lab-data/authority-root
+    local image=/mnt/omarchy-privilege-lab-data/authority.squashfs
+    local enrollment=/etc/omarchy-privilege/authority-enrollment-v1
+    local review=/etc/omarchy-privilege/authority-review-v1
+    local administrator_enrollment=/etc/omarchy-privilege/administrator-enrollment-v1
+    local directory target relative symlink target_path source_digest review_digest listener_pid
+    require_lab_guest
+    test "$(id -u ntw)" = 1000
+    scope
+    printf 'enabled\n' >/var/lib/omarchy-privilege/mode
+    chmod 0600 /var/lib/omarchy-privilege/mode
+    install --directory --mode 0700 /run/omarchy-privilege-lab
+    : >/run/omarchy-privilege-lab/.nobackup
+    install --mode 0644 /dev/stdin /usr/share/polkit-1/actions/org.omarchy.privilege-lab.authority.policy <<'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN" "http://www.freedesktop.org/standards/PolicyKit/1.0/policyconfig.dtd">
+<policyconfig><action id="org.omarchy.privilege-lab.authority"><description>Disposable authority proof</description><message>Disposable authority proof</message><defaults><allow_any>auth_admin</allow_any><allow_inactive>auth_admin</allow_inactive><allow_active>auth_admin</allow_active></defaults><annotate key="org.freedesktop.policykit.exec.path">/usr/local/libexec/privilege_authority_suite</annotate><annotate key="org.freedesktop.policykit.exec.argv1">observe-command</annotate></action></policyconfig>
+EOF
+    install --mode 0644 /dev/stdin /etc/polkit-1/rules.d/47-omarchy-privilege-lab-authority.rules <<'EOF'
+polkit.addRule(function(action, subject) {
+    if (action.id == "org.omarchy.privilege-lab.authority" && subject.user == "ntw") {
+        return polkit.Result.AUTH_ADMIN;
+    }
+});
+polkit.addAdminRule(function(action, subject) {
+    if (action.id == "org.omarchy.privilege-lab.authority") { return ["unix-user:root"]; }
+});
+EOF
+    install --directory --mode 0700 "$data_mount"
+    data_device=$(guest_data_device)
+    mount "$data_device" "$data_mount"
+    rm -rf -- "$snapshot_root"
+    rm -f -- "$image"
+    install --directory --mode 0700 "$snapshot_root"
+    : >"$snapshot_root/.nobackup"
+    while IFS= read -r directory; do
+        relative=${directory#/}
+        target="$snapshot_root/$relative"
+        install --directory --mode 0755 "$target"
+        if test ! -e "$directory"; then continue; fi
+        test "$(readlink -f "$directory")" = "$directory"
+        while IFS= read -r symlink; do
+            target_path=$(readlink -f "$symlink")
+            case $target_path in
+                "$directory"/*) ;;
+                *) return 1 ;;
+            esac
+        done < <(find "$directory" -type l -print)
+        cp -a "$directory/." "$target/"
+    done < <(policy_source_directories)
+    chmod -R a+rX "$snapshot_root/etc/polkit-1" "$snapshot_root/run/polkit-1" \
+        "$snapshot_root/usr/local/share/polkit-1" "$snapshot_root/usr/share/polkit-1"
+    mksquashfs "$snapshot_root" "$image" -noappend -all-root -quiet
+    fsverity enable --block-size=1024 "$image"
+    install --directory --mode 0700 /etc/omarchy-privilege
+    printf 'reviewed disposable authority profile\n' >"$review"
+    chmod 0600 "$review"
+    : >"$enrollment"
+    chmod 0600 "$enrollment"
+    source_digest=$(/usr/local/libexec/privilege_policy_suite measure "$image" "$enrollment" "$review" | sed -n 's/^source_tree_sha256=\([0-9a-f]\{64\}\)$/\1/p')
+    review_digest=$(sha256sum "$review" | awk '{print $1}')
+    [[ $source_digest =~ ^[0-9a-f]{64}$ && $review_digest =~ ^[0-9a-f]{64}$ ]]
+    printf 'version=1\nsource_tree_sha256=%s\nreview_evidence_sha256=%s\nmapping=/usr/local/libexec/privilege_authority_suite|org.freedesktop.policykit.exec|observe-command\n' "$source_digest" "$review_digest" >"$enrollment"
+    printf 'version=1\nuid=0\nuid=1000\n' >"$administrator_enrollment"
+    chmod 0600 "$administrator_enrollment"
+    rm -f -- /run/omarchy-privilege/broker.sock
+    /usr/bin/python3 - <<'PY' >/run/omarchy-privilege-lab/broker.log 2>&1 &
+import grp
+import os
+import socket
+
+path = "/run/omarchy-privilege/broker.sock"
+with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as listener:
+    listener.bind(path)
+    os.chown(path, 0, grp.getgrnam("wheel").gr_gid)
+    os.chmod(path, 0o660)
+    listener.listen(16)
+    while True:
+        connection, _ = listener.accept()
+        connection.close()
+PY
+    listener_pid=$!
+    for _ in {1..400}; do
+        test -S /run/omarchy-privilege/broker.sock && break
+        kill -0 "$listener_pid"
+        sleep 0.025
+    done
+    test -S /run/omarchy-privilege/broker.sock
+    if ! /usr/local/libexec/privilege_authority_suite run "$image" "$enrollment" "$review" "$administrator_enrollment" >/run/omarchy-privilege-lab/authority.log 2>&1; then
+        cat /run/omarchy-privilege-lab/authority.log
+        kill "$listener_pid" || true
+        wait "$listener_pid" || true
+        return 1
+    fi
+    cat /run/omarchy-privilege-lab/authority.log
+    kill "$listener_pid"
+    wait "$listener_pid" || true
+    emit "authority passed"
 }
 
 bootstrap() {
@@ -639,7 +814,7 @@ crypto() {
 }
 
 case "${1:-}" in
-    prepare|bootstrap|policy|crypto)
+    prepare|bootstrap|policy|crypto|scope|authority)
         require_lab_guest
         "$1"
         sync
@@ -650,7 +825,7 @@ case "${1:-}" in
         bootstrap_from_seed
         ;;
     *)
-        printf 'usage: %s prepare|bootstrap|policy|crypto\n' "$0" >&2
+        printf 'usage: %s prepare|bootstrap|policy|crypto|scope|authority\n' "$0" >&2
         exit 64
         ;;
 esac

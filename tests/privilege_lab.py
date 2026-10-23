@@ -51,6 +51,65 @@ _CRYPTO_CHECKS = frozenset(
         "verifier_never_opens_authenticator",
     }
 )
+_OUTCOME_CHECKS = frozenset(
+    {
+        "committed_result_never_becomes_not_started",
+        "crash_before_commit_is_not_started",
+        "crash_after_commit_remains_committed",
+        "exec_before_response_remains_committed",
+        "cancel_commit_race_linearized",
+        "missing_or_corrupt_outcome_is_unknown",
+    }
+)
+_SCOPE_CHECKS = frozenset(
+    {
+        "restart_record_refuses_until_closure",
+        "child_and_grandchild_remain_remote",
+        "closed_descriptors_remain_remote",
+        "copied_descriptor_does_not_enroll_sibling",
+        "uid_and_environment_forgery_refused",
+        "unauthorized_cgroup_migration_refused",
+        "missing_or_wrong_mode_refuses",
+        "reparented_descendant_remains_remote",
+        "explicit_closure_restores_local",
+        "broker_unavailable_never_falls_back",
+    }
+) | _OUTCOME_CHECKS
+_AUTHORITY_CHECKS = frozenset(
+    {
+        "root_sender_subject_uid_accepted",
+        "real_uid_and_environment",
+        "command_cwd_is_root",
+        "fd9_released_at_command_start",
+        "two_jobs_one_scope_fresh_ids",
+        "old_receipt_refused_for_new_job",
+        "second_fresh_approval_required",
+        "disallowed_identity_rejected",
+        "relative_path_refused",
+        "unsupported_form_refused",
+        "writable_executable_refused",
+        "writable_ancestor_refused",
+        "invalid_permissions_refused",
+        "executable_replacement_refused",
+        "non_root_response_sender_rejected",
+        "uid_zero_response_subject_rejected",
+        "cross_job_cookie_rejected",
+        "agent_death_has_no_fallback",
+        "native_denial_preserved",
+        "implicit_authorization_requires_approval",
+        "ptrace_attempt_refused",
+        "memory_write_attempt_refused",
+        "pid_reuse_refused",
+        "cancel_before_commit_is_not_started",
+        "seat_lock_before_commit_refuses",
+        "disconnect_before_commit_refuses",
+        "expiry_before_commit_refuses",
+        "simultaneous_reverse_routes_no_deadlock",
+        "seat_death_before_commit_closes_resources",
+        "seat_death_after_commit_closes_resources",
+        "post_commit_cancel_never_promises_nonexecution",
+    }
+) | _OUTCOME_CHECKS
 _SUITE = re.compile(r"[a-z0-9][a-z0-9-]{0,31}\Z")
 _EVENT_TEXT = re.compile(r"[A-Za-z0-9_.:-]{1,128}\Z")
 _SHA256 = re.compile(r"[0-9a-f]{64}\Z")
@@ -95,15 +154,37 @@ _POLICY_EVIDENCE_HASH_FIELDS = {
     "previous_boot_identity",
     "current_boot_identity",
 }
+_AUTHORITY_EVIDENCE_FIELDS = _EVIDENCE_FIELDS | {
+    "authority_source_manifest_sha256",
+    "authority_seed_manifest_sha256",
+    "authority_seed_iso_sha256",
+}
+_SCOPE_EVIDENCE_FIELDS = _EVIDENCE_FIELDS | {
+    "scope_source_manifest_sha256",
+    "scope_seed_manifest_sha256",
+    "scope_seed_iso_sha256",
+}
+_PROOF_EVIDENCE_HASH_FIELDS = {
+    "authority_source_manifest_sha256",
+    "authority_seed_manifest_sha256",
+    "authority_seed_iso_sha256",
+    "scope_source_manifest_sha256",
+    "scope_seed_manifest_sha256",
+    "scope_seed_iso_sha256",
+}
 _SUITE_CHECKS = {
     "bootstrap": _BOOTSTRAP_CHECKS,
     "crypto": _CRYPTO_CHECKS,
     "policy": _POLICY_CHECKS,
+    "authority": _AUTHORITY_CHECKS,
+    "scope": _SCOPE_CHECKS,
 }
 _SUITE_EVIDENCE_FIELDS = {
     "bootstrap": _EVIDENCE_FIELDS,
     "crypto": _EVIDENCE_FIELDS,
     "policy": _POLICY_EVIDENCE_FIELDS,
+    "authority": _AUTHORITY_EVIDENCE_FIELDS,
+    "scope": _SCOPE_EVIDENCE_FIELDS,
 }
 _POLKIT_PACKAGE_URL = "https://archive.archlinux.org/packages/p/polkit/polkit-127-3-x86_64.pkg.tar.zst"
 
@@ -507,7 +588,7 @@ def _read_report(path: Path, suite: str) -> LabReport:
             _EVENT_TEXT.fullmatch(name) is None
             or not isinstance(value, str)
             or (
-                name in _EVIDENCE_HASH_FIELDS | _POLICY_EVIDENCE_HASH_FIELDS
+                name in _EVIDENCE_HASH_FIELDS | _POLICY_EVIDENCE_HASH_FIELDS | _PROOF_EVIDENCE_HASH_FIELDS
                 and _SHA256.fullmatch(value) is None
             )
             or (name == "polkit_package_source_url" and value != _POLKIT_PACKAGE_URL)
