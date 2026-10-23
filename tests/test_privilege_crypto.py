@@ -11,8 +11,11 @@ from pathlib import Path
 import pytest
 from privilege_protocol import (
     BrokerPurpose,
+    Challenge,
     CryptoError,
+    Invocation,
     PublicKey,
+    encode_challenge,
     verify_broker_record,
 )
 
@@ -48,8 +51,38 @@ def _sshsig_raw(path: Path) -> bytes:
     return base64.b64decode(encoded, validate=True)
 
 
-def _frame(payload: bytes) -> bytes:
-    return len(payload).to_bytes(4, "big") + payload
+def _challenge_frame(purpose: BrokerPurpose) -> bytes:
+    """Return a complete canonical signing request for the native helper."""
+    return encode_challenge(
+        Challenge(
+            protocol_version=1,
+            purpose=purpose,
+            request_id=bytes(range(16)),
+            nonce=bytes(range(32)),
+            broker_boot_identity=b"boot",
+            policy_generation=1,
+            route_id=bytes(range(16, 32)),
+            approval_deadline_ns=1,
+            requester=b"requester",
+            target=b"target",
+            seat=b"seat",
+            caller_uid=1000,
+            caller_pid=1,
+            caller_start_identity=1,
+            execution_uid=0,
+            selected_key=b"selected",
+            administrator_policy=b"policy",
+            invocation=Invocation(
+                argv=(b"/usr/bin/id",),
+                executable_path=b"/usr/bin/id",
+                executable_identity=b"dev:ino",
+                working_directory=b"/",
+                environment_policy=b"stock-pkexec-v1",
+                output_machine=b"requester",
+                output_uid=1000,
+            ),
+        )
+    )
 
 
 def _pipe(value: bytes) -> tuple[int, int]:
@@ -185,7 +218,7 @@ def test_fake_provider_privilege_sign_consumes_admission_and_pin_before_one_sign
         env=env,
     )
     assert generated.returncode == 0, generated.stderr.decode("utf-8", errors="replace")
-    frame = _frame(b"bound invocation")
+    frame = _challenge_frame(BrokerPurpose.APPROVAL)
     admission_fd, _ = _pipe(b"A")
     pin_fd, _ = _pipe(b"1234")
     signed = subprocess.run(
@@ -226,6 +259,42 @@ def test_fake_provider_privilege_sign_consumes_admission_and_pin_before_one_sign
     assert refused.returncode != 0
 
 
+def test_invalid_utf8_display_frame_leaves_admission_and_pin_unread(tmp_path: Path) -> None:
+    """A stock-pkexec display failure must precede each credential descriptor read."""
+    proof = Path(os.environ.get("OMARCHY_PRIVILEGE_CRYPTO_PROOF", "")).resolve()
+    if not proof.is_dir():
+        pytest.skip("set OMARCHY_PRIVILEGE_CRYPTO_PROOF to run the fake-provider proof")
+    invalid = _challenge_frame(BrokerPurpose.APPROVAL).replace(
+        b"/usr/bin/id", b"\xff" * len(b"/usr/bin/id"), 1
+    )
+    admission_fd, _ = _pipe(b"A")
+    pin_fd, _ = _pipe(b"1234")
+    refused = subprocess.run(
+        [
+            str(proof / "privilege-sign"),
+            "--purpose",
+            "approval",
+            "--handle",
+            str(tmp_path / "unopened-handle"),
+            "--provider",
+            str(proof / "source/regress/misc/sk-dummy/sk-dummy.so"),
+            "--admission-fd",
+            str(admission_fd),
+            "--pin-fd",
+            str(pin_fd),
+        ],
+        input=invalid,
+        capture_output=True,
+        check=False,
+        pass_fds=(admission_fd, pin_fd),
+    )
+    assert refused.returncode != 0
+    assert os.read(admission_fd, 1) == b"A"
+    assert os.read(pin_fd, 4) == b"1234"
+    os.close(admission_fd)
+    os.close(pin_fd)
+
+
 @pytest.mark.parametrize("purpose", ["challenge", "origin", "route"])
 def test_broker_signer_binds_the_software_role_and_exact_namespace(
     tmp_path: Path, purpose: str
@@ -241,7 +310,7 @@ def test_broker_signer_binds_the_software_role_and_exact_namespace(
         check=False,
     )
     assert generated.returncode == 0, generated.stderr.decode("utf-8", errors="replace")
-    frame = _frame(b"broker-bound invocation")
+    frame = _challenge_frame(BrokerPurpose[purpose.upper()])
     signed = subprocess.run(
         [str(proof / "privilege-broker-sign"), "--purpose", purpose, "--key", str(key)],
         input=frame,

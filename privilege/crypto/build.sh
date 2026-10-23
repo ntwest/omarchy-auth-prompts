@@ -33,7 +33,17 @@ mkdir -p "$output"
 chmod 700 "$output"
 touch "$output/.nobackup"
 cp -a -- "$source_dir" "$output/source"
-cp -- "$crypto_dir/approval-helper.c" "$output/source/privilege-approval-helper.c"
+for role in sign verify broker-sign; do
+    case "$role" in
+        sign) macro=PRIVILEGE_BINARY_SIGN ;;
+        verify) macro=PRIVILEGE_BINARY_VERIFY ;;
+        broker-sign) macro=PRIVILEGE_BINARY_BROKER ;;
+    esac
+    {
+        printf '#define %s 1\n' "$macro"
+        cat "$crypto_dir/approval-helper.c"
+    } >"$output/source/privilege-$role.c"
+done
 patch --batch --forward -d "$output/source" -p1 < "$crypto_dir/approval-helper.patch"
 options=(--without-pam --without-libedit)
 proof_cppflags=()
@@ -41,11 +51,11 @@ if [[ $mode == proof ]]; then proof_cppflags=(CPPFLAGS=-DPRIVILEGE_PROOF_PROVIDE
 (
     cd "$output/source"
     env "${proof_cppflags[@]}" ./configure "${options[@]}" >"$output/configure.log" 2>&1
-    targets=(privilege-approval-helper ssh-keygen ssh-sk-helper)
+    targets=(privilege-sign privilege-verify privilege-broker-sign ssh-keygen ssh-sk-helper)
     if [[ $mode == proof ]]; then targets+=(regress/misc/sk-dummy/sk-dummy.so); fi
-    make -j4 "${targets[@]}" >"$output/build.log" 2>&1
+    make -j4 "${targets[@]}" >"$output/build.log" 2>&1 || exit $?
 )
-for name in privilege-sign privilege-verify privilege-broker-sign; do cp "$output/source/privilege-approval-helper" "$output/$name"; done
+for name in privilege-sign privilege-verify privilege-broker-sign; do cp "$output/source/$name" "$output/$name"; done
 if [[ $mode == production ]] && "$output/privilege-verify" --capabilities | grep -q '"proof_provider":true'; then printf 'production helper contains proof provider\n' >&2; exit 65; fi
 sha256sum "$output"/privilege-sign "$output"/privilege-verify "$output"/privilege-broker-sign >"$output/artifacts.sha256"
 recipe=$({ printf '%s\n' "$mode"; sha256sum "$crypto_dir/build.sh" "$crypto_dir/upstream.lock" "$crypto_dir/approval-helper.patch" "$crypto_dir/approval-helper.c"; } | sha256sum | awk '{print $1}')

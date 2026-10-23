@@ -160,7 +160,8 @@ void append_u64(Bytes &output, std::uint64_t value) {
     }
     std::size_t aggregate{0U};
     for (const auto &argument : invocation.argv) {
-        if (!nonempty_without_nul(argument) || argument.size() > Limits::maximum_argument_bytes) {
+        if (std::ranges::find(argument, std::byte{0}) != argument.end() ||
+            argument.size() > Limits::maximum_argument_bytes) {
             return false;
         }
         aggregate += argument.size();

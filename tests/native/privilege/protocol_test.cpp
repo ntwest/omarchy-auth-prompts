@@ -91,13 +91,20 @@ auto hex(const privilege::Bytes &data) -> std::string {
 
 auto main() -> int {
     constexpr std::string_view golden =
-        "000001320000000101000102030405060708090a0b0c0d0e0f000102030405060708090a0b0c0d0e0f"
-        "101112131415161718191a1b1c1d1e1f0000000d626f6f742d6964656e746974790000000000000007"
-        "101112131415161718191a1b1c1d1e1f0000001bf08eb0000000000d7265717565737465722d6b6579"
-        "0000000a7461726765742d6b657900000008736561742d6b6579000003e800001092000000000001e240"
-        "000000000000000f5348413235363a73656c65637465640000000c61646d696e2d706f6c69637900000002"
-        "0000000b2f7573722f62696e2f6964000000062d2d757365720000000b2f7573722f62696e2f69640000"
-        "000c6465763a696e6f3a6d6f6465000000012f0000000f73746f636b2d706b657865632d7631000000000d"
+        "000001320000000101000102030405060708090a0b0c0d0e0f000102030405060708090a"
+        "0b0c0d0e0f"
+        "101112131415161718191a1b1c1d1e1f0000000d626f6f742d6964656e74697479000000"
+        "0000000007"
+        "101112131415161718191a1b1c1d1e1f0000001bf08eb0000000000d7265717565737465"
+        "722d6b6579"
+        "0000000a7461726765742d6b657900000008736561742d6b6579000003e8000010920000"
+        "00000001e240"
+        "000000000000000f5348413235363a73656c65637465640000000c61646d696e2d706f6c"
+        "69637900000002"
+        "0000000b2f7573722f62696e2f6964000000062d2d757365720000000b2f7573722f6269"
+        "6e2f69640000"
+        "000c6465763a696e6f3a6d6f6465000000012f0000000f73746f636b2d706b657865632d"
+        "7631000000000d"
         "7265717565737465722d6b6579000003e8";
     const auto original = challenge();
     const auto encoded = privilege::encode_challenge(original);
@@ -105,10 +112,33 @@ auto main() -> int {
         return 1;
     }
     const auto decoded = privilege::decode_challenge(*encoded);
-    if (!decoded.has_value() || decoded->invocation.argv != original.invocation.argv ||
+    if (!decoded.has_value() || decoded->protocol_version != original.protocol_version ||
+        decoded->purpose != original.purpose ||
         decoded->request_id.value != original.request_id.value ||
-        decoded->nonce.value != original.nonce.value || decoded->purpose != original.purpose ||
-        decoded->approval_deadline != original.approval_deadline) {
+        decoded->nonce.value != original.nonce.value ||
+        decoded->broker_boot_identity.value != original.broker_boot_identity.value ||
+        decoded->policy_generation != original.policy_generation ||
+        decoded->route_id.value != original.route_id.value ||
+        decoded->approval_deadline != original.approval_deadline ||
+        decoded->requester.pinned_key != original.requester.pinned_key ||
+        decoded->target.pinned_key != original.target.pinned_key ||
+        decoded->seat.pinned_key != original.seat.pinned_key ||
+        decoded->caller.uid != original.caller.uid || decoded->caller.pid != original.caller.pid ||
+        decoded->caller.start_identity != original.caller.start_identity ||
+        decoded->execution_uid != original.execution_uid ||
+        decoded->selected_key.value != original.selected_key.value ||
+        decoded->administrator_policy.digest != original.administrator_policy.digest ||
+        decoded->invocation.argv != original.invocation.argv ||
+        decoded->invocation.executable.path != original.invocation.executable.path ||
+        decoded->invocation.executable.file_identity !=
+            original.invocation.executable.file_identity ||
+        decoded->invocation.working_directory != original.invocation.working_directory ||
+        decoded->invocation.environment_policy.digest !=
+            original.invocation.environment_policy.digest ||
+        decoded->invocation.stdin_policy != original.invocation.stdin_policy ||
+        decoded->invocation.output_recipient.machine.pinned_key !=
+            original.invocation.output_recipient.machine.pinned_key ||
+        decoded->invocation.output_recipient.uid != original.invocation.output_recipient.uid) {
         return 1;
     }
     auto trailing = *encoded;
@@ -118,5 +148,18 @@ auto main() -> int {
     }
     auto invalid_argument = original;
     invalid_argument.invocation.argv.front().push_back(std::byte{0});
-    return privilege::encode_challenge(invalid_argument).has_value() ? 1 : 0;
+    if (privilege::encode_challenge(invalid_argument).has_value()) {
+        return 1;
+    }
+    auto empty_argument = original;
+    empty_argument.invocation.argv = {bytes("/usr/bin/id"), bytes("")};
+    const auto empty_encoded = privilege::encode_challenge(empty_argument);
+    if (!empty_encoded.has_value()) {
+        return 1;
+    }
+    const auto empty_decoded = privilege::decode_challenge(*empty_encoded);
+    return !empty_decoded.has_value() ||
+                   empty_decoded->invocation.argv != empty_argument.invocation.argv
+               ? 1
+               : 0;
 }

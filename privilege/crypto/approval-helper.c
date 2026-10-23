@@ -1,4 +1,4 @@
-/* OpenSSH-linked offline verifier. It never opens an authenticator. */
+/* Role-locked OpenSSH helpers. The verifier has no provider or signing path. */
 #include "includes.h"
 
 #include <stdint.h>
@@ -6,386 +6,210 @@
 #include <string.h>
 #include <unistd.h>
 
-#include "ssh-sk.h"
 #include "authfile.h"
 #include "misc.h"
-#include "sshbuf.h"
-#include "ssherr.h"
-#include "sshkey.h"
+#include "ssh-sk.h"
 #include "sk-api.h"
+#include "sshbuf.h"
+#include "sshkey.h"
 #include "sshsig.h"
 
-#define PRIVILEGE_MAX_FRAME 65536
-#define PRIVILEGE_MAX_FIELD 65536
+#if defined(PRIVILEGE_BINARY_SIGN) + defined(PRIVILEGE_BINARY_VERIFY) + defined(PRIVILEGE_BINARY_BROKER) != 1
+#error "compile exactly one role-locked privilege helper"
+#endif
 
-struct input {
-	uint8_t purpose;
-	const u_char *key;
-	size_t key_len;
-	const u_char *record;
-	size_t record_len;
-	const u_char *signature;
-	size_t signature_len;
-};
+#define MAX_PAYLOAD 65536U
+#define MAX_WIRE (MAX_PAYLOAD + 4U)
+#define MAX_VERIFY_REQUEST (3U * MAX_PAYLOAD + 18U)
+#define MAX_ARGS 64U
+#define MAX_ARG_BYTES 4096U
+#define MAX_ARG_TOTAL 16384U
+#define MAX_RENDERED 16384U
+#define DISPLAY_LIMIT 256U
+
+struct input { uint8_t purpose; const u_char *key, *record, *signature; size_t key_len, record_len, signature_len; };
 
 static int
-read_all(u_char **out, size_t *out_len)
+read_all(u_char **out, size_t *out_len, size_t maximum)
 {
 	u_char *buffer = NULL;
 	size_t allocated = 4096, used = 0;
 	ssize_t count;
-
 	if ((buffer = calloc(1, allocated)) == NULL)
 		return -1;
 	for (;;) {
-		if (used == PRIVILEGE_MAX_FRAME) {
+		if (used == maximum) {
+			u_char extra;
+			count = read(STDIN_FILENO, &extra, 1);
+			if (count == 0)
+				break;
 			freezero(buffer, allocated);
 			return -1;
 		}
 		if (used == allocated) {
 			size_t next = allocated * 2;
 			u_char *grown;
-			if (next > PRIVILEGE_MAX_FRAME)
-				next = PRIVILEGE_MAX_FRAME;
-			if ((grown = reallocarray(buffer, next, 1)) == NULL) {
-				freezero(buffer, allocated);
-				return -1;
-			}
-			buffer = grown;
-			allocated = next;
+			if (next > maximum) next = maximum;
+			if ((grown = reallocarray(buffer, next, 1)) == NULL) { freezero(buffer, allocated); return -1; }
+			buffer = grown; allocated = next;
 		}
 		count = read(STDIN_FILENO, buffer + used, allocated - used);
-		if (count == -1 && errno == EINTR)
-			continue;
-		if (count <= 0)
-			break;
+		if (count == -1 && errno == EINTR) continue;
+		if (count <= 0) break;
 		used += (size_t)count;
 	}
-	if (used == 0) {
-		freezero(buffer, allocated);
-		return -1;
+	if (used == 0) { freezero(buffer, allocated); return -1; }
+	*out = buffer; *out_len = used;
+	return 0;
+}
+
+static int take_u32(const u_char **at, size_t *left, uint32_t *out) {
+	if (*left < 4) return -1;
+	*out = ((uint32_t)(*at)[0] << 24) | ((uint32_t)(*at)[1] << 16) | ((uint32_t)(*at)[2] << 8) | (*at)[3];
+	*at += 4; *left -= 4; return 0;
+}
+static int take_u64(const u_char **at, size_t *left, uint64_t *out) {
+	uint32_t high, low;
+	if (take_u32(at, left, &high) || take_u32(at, left, &low)) return -1;
+	*out = ((uint64_t)high << 32) | low; return 0;
+}
+static int take_bytes(const u_char **at, size_t *left, size_t size, const u_char **out) {
+	if (size > *left) return -1;
+	*out = *at; *at += size; *left -= size; return 0;
+}
+static int take_field(const u_char **at, size_t *left, const u_char **out, size_t *size) {
+	uint32_t raw;
+	if (take_u32(at, left, &raw) || raw > MAX_PAYLOAD || take_bytes(at, left, raw, out)) return -1;
+	*size = raw; return 0;
+}
+static int field_ok(const u_char *value, size_t size, int required) {
+	return size <= MAX_PAYLOAD && (!required || size != 0) && memchr(value, '\0', size) == NULL;
+}
+static int utf8_ok(const u_char *text, size_t size) {
+	size_t at = 0;
+	while (at < size) {
+		u_char lead = text[at++]; unsigned int cp; size_t trailing;
+		if (lead < 0x80) continue;
+		if (lead >= 0xc2 && lead <= 0xdf) { cp = lead & 0x1f; trailing = 1; }
+		else if (lead >= 0xe0 && lead <= 0xef) { cp = lead & 0x0f; trailing = 2; }
+		else if (lead >= 0xf0 && lead <= 0xf4) { cp = lead & 0x07; trailing = 3; }
+		else return 0;
+		if (trailing > size - at) return 0;
+		while (trailing-- != 0) { if ((text[at] & 0xc0) != 0x80) return 0; cp = (cp << 6) | (text[at++] & 0x3f); }
+		if ((cp >= 0xd800 && cp <= 0xdfff) || cp > 0x10ffff) return 0;
 	}
-	*out = buffer;
-	*out_len = used;
-	return 0;
+	return 1;
 }
-
-static int
-read_descriptor(int fd, char **out)
-{
-	char *buffer = NULL;
-	size_t allocated = 32, used = 0;
-	ssize_t count;
-	if (fd < 3 || (buffer = calloc(1, allocated)) == NULL)
-		return -1;
-	for (;;) {
-		if (used == 1024) {
-			freezero(buffer, allocated);
-			return -1;
-		}
-		if (used + 1 == allocated) {
-			char *grown;
-			allocated *= 2;
-			if ((grown = reallocarray(buffer, allocated, 1)) == NULL) {
-				freezero(buffer, allocated / 2);
-				return -1;
-			}
-			buffer = grown;
-		}
-		count = read(fd, buffer + used, allocated - used - 1);
-		if (count == -1 && errno == EINTR)
-			continue;
-		if (count <= 0)
-			break;
-		used += (size_t)count;
+static int validate_display(const u_char *const *argv, const size_t *length, size_t argc) {
+	u_char display[DISPLAY_LIMIT]; size_t index, rendered = 0, displayed = 0;
+	for (index = 0; index < argc; ++index) {
+		size_t copied;
+		if (!utf8_ok(argv[index], length[index])) return -1;
+		if (index != 0) { if (displayed < sizeof(display)) display[displayed++] = ' '; ++rendered; }
+		if (length[index] > MAX_RENDERED - rendered) return -1;
+		copied = length[index]; if (copied > sizeof(display) - displayed) copied = sizeof(display) - displayed;
+		/* INVARIANT: copied bytes fit inside the fixed display prefix. */
+		memcpy(display + displayed, argv[index], copied);
+		displayed += copied; rendered += length[index];
 	}
-	if (used == 0 || memchr(buffer, '\0', used) != NULL) {
-		freezero(buffer, allocated);
-		return -1;
-	}
-	buffer[used] = '\0';
-	*out = buffer;
+	return utf8_ok(display, displayed) ? 0 : -1;
+}
+static int purpose_for(const char *name, uint8_t *out) {
+	if (!strcmp(name, "challenge")) *out = 1; else if (!strcmp(name, "origin")) *out = 2;
+	else if (!strcmp(name, "route")) *out = 3; else if (!strcmp(name, "approval")) *out = 4; else return -1;
 	return 0;
 }
-
-static int
-consume_admission(int fd)
-{
-	u_char token[2];
-	ssize_t count;
-	if (fd < 3)
-		return -1;
-	for (;;) {
-		count = read(fd, token, sizeof(token));
-		if (count == -1 && errno == EINTR)
-			continue;
-		break;
-	}
-	return count == 1 && token[0] == 'A' ? 0 : -1;
+static const char *namespace_for(uint8_t purpose) {
+	switch (purpose) { case 1: return "omarchy-privilege-challenge-v1"; case 2: return "omarchy-privilege-origin-v1"; case 3: return "omarchy-privilege-route-v1"; case 4: return "omarchy-privilege-approval-v1"; default: return NULL; }
 }
 
-static int
-parse_fd(const char *text, int *out)
-{
-	const char *error = NULL;
-	long long value = strtonum(text, 3, INT_MAX, &error);
-	if (error != NULL)
-		return -1;
-	*out = (int)value;
-	return 0;
+/* Decode every canonical challenge field before admission, PIN, or key access. */
+static int parse_challenge(const u_char *frame, size_t frame_len, uint8_t expected) {
+	const u_char *at, *field, *argv[MAX_ARGS]; size_t left, field_len, argv_len[MAX_ARGS], index, total = 0;
+	uint32_t payload, version, value, argc; uint64_t ignored;
+	if (frame_len < 4) return -1;
+	at = frame; left = frame_len;
+	if (take_u32(&at, &left, &payload) || payload > MAX_PAYLOAD || payload != left || take_u32(&at, &left, &version) || version != 1 || left < 1 || *at++ != expected) return -1;
+	--left;
+	if (take_bytes(&at, &left, 16, &field) || take_bytes(&at, &left, 32, &field) || take_field(&at, &left, &field, &field_len) || !field_ok(field, field_len, 1) || take_u64(&at, &left, &ignored) || take_bytes(&at, &left, 16, &field) || take_u64(&at, &left, &ignored)) return -1;
+	for (index = 0; index < 3; ++index) if (take_field(&at, &left, &field, &field_len) || !field_ok(field, field_len, 1)) return -1;
+	if (take_u32(&at, &left, &value) || take_u32(&at, &left, &value) || value == 0 || value > INT_MAX || take_u64(&at, &left, &ignored) || take_u32(&at, &left, &value)) return -1;
+	for (index = 0; index < 2; ++index) if (take_field(&at, &left, &field, &field_len) || !field_ok(field, field_len, 1)) return -1;
+	if (take_u32(&at, &left, &argc) || argc == 0 || argc > MAX_ARGS) return -1;
+	for (index = 0; index < argc; ++index) { if (take_field(&at, &left, &argv[index], &argv_len[index]) || !field_ok(argv[index], argv_len[index], 0) || argv_len[index] > MAX_ARG_BYTES || argv_len[index] > MAX_ARG_TOTAL - total) return -1; total += argv_len[index]; }
+	for (index = 0; index < 4; ++index) if (take_field(&at, &left, &field, &field_len) || !field_ok(field, field_len, 1)) return -1;
+	if (left < 1 || *at++ != 0) return -1;
+	--left;
+	if (take_field(&at, &left, &field, &field_len) || !field_ok(field, field_len, 1) || take_u32(&at, &left, &value) || left != 0) return -1;
+	return validate_display(argv, argv_len, argc);
 }
 
-static int
-read_frame(u_char **out, size_t *out_len)
-{
-	uint32_t length;
-	const u_char *at;
-	if (read_all(out, out_len) != 0 || *out_len < 4)
-		return -1;
-	at = *out;
-	length = ((uint32_t)at[0] << 24) | ((uint32_t)at[1] << 16) |
-	    ((uint32_t)at[2] << 8) | (uint32_t)at[3];
-	if (length > PRIVILEGE_MAX_FRAME || length != *out_len - 4)
-		return -1;
-	return 0;
+static int write_all(const u_char *data, size_t length) { ssize_t count; while (length != 0) { count = write(STDOUT_FILENO, data, length); if (count == -1 && errno == EINTR) continue; if (count <= 0) return -1; data += count; length -= (size_t)count; } return 0; }
+
+#ifdef PRIVILEGE_BINARY_VERIFY
+static int parse_input(const u_char *raw, size_t raw_len, struct input *out) {
+	const u_char *at = raw; size_t left = raw_len;
+	if (left < 6 || memcmp(at, "PVRQ", 4) || at[4] != 1) return -1;
+	out->purpose = at[5]; at += 6; left -= 6;
+	return take_field(&at, &left, &out->key, &out->key_len) || take_field(&at, &left, &out->record, &out->record_len) || take_field(&at, &left, &out->signature, &out->signature_len) || left != 0 || out->key_len == 0 || out->record_len == 0 || out->signature_len == 0 ? -1 : 0;
 }
-
-static int
-take_u32(const u_char **at, size_t *remaining, uint32_t *out)
-{
-	if (*remaining < 4)
-		return -1;
-	*out = ((uint32_t)(*at)[0] << 24) | ((uint32_t)(*at)[1] << 16) |
-	    ((uint32_t)(*at)[2] << 8) | (uint32_t)(*at)[3];
-	*at += 4;
-	*remaining -= 4;
-	return 0;
+static int put_length(u_char output[4], size_t size) { if (size > UINT32_MAX) return -1; output[0] = size >> 24; output[1] = size >> 16; output[2] = size >> 8; output[3] = size; return 0; }
+static int verify(const char *role, const char *purpose_name) {
+	u_char *raw = NULL, length[4]; size_t raw_len = 0; struct input input; struct sshbuf *sig = NULL, *record = NULL; struct sshkey *expected = NULL, *actual = NULL; struct sshkey_sig_details *details = NULL; const char *space; uint8_t purpose; int result = -1;
+	if (purpose_for(purpose_name, &purpose) || read_all(&raw, &raw_len, MAX_VERIFY_REQUEST) || parse_input(raw, raw_len, &input) || input.purpose != purpose || (space = namespace_for(purpose)) == NULL || (sig = sshbuf_from(input.signature, input.signature_len)) == NULL || (record = sshbuf_from(input.record, input.record_len)) == NULL || sshkey_from_blob(input.key, input.key_len, &expected) || sshsig_verifyb(sig, record, space, &actual, &details) || !sshkey_equal_public(expected, actual)) goto done;
+	if ((!strcmp(role, "approval") && (purpose != 4 || !sshkey_is_sk(expected) || expected->sk_application == NULL || strcmp(expected->sk_application, "ssh:omarchy-privilege-approval-v1") || details == NULL || (details->sk_flags & (SSH_SK_USER_PRESENCE_REQD | SSH_SK_USER_VERIFICATION_REQD)) != (SSH_SK_USER_PRESENCE_REQD | SSH_SK_USER_VERIFICATION_REQD))) || (!strcmp(role, "broker") && (purpose == 4 || sshkey_is_sk(expected))) || (strcmp(role, "approval") && strcmp(role, "broker")) || put_length(length, input.key_len) || write_all((const u_char *)"PVFY\001", 5) || write_all(&purpose, 1) || write_all(length, 4) || write_all(input.key, input.key_len) || put_length(length, input.record_len) || write_all(length, 4) || write_all(input.record, input.record_len)) goto done;
+	result = 0;
+done: sshkey_sig_details_free(details); sshkey_free(actual); sshkey_free(expected); sshbuf_free(record); sshbuf_free(sig); if (raw != NULL) freezero(raw, raw_len); return result;
 }
+#endif
 
-static int
-take_field(const u_char **at, size_t *remaining, const u_char **out,
-    size_t *out_len)
-{
-	uint32_t size;
-	if (take_u32(at, remaining, &size) != 0 || size > PRIVILEGE_MAX_FIELD ||
-	    size > *remaining)
-		return -1;
-	*out = *at;
-	*out_len = size;
-	*at += size;
-	*remaining -= size;
-	return 0;
-}
-
-static int
-parse_input(const u_char *raw, size_t raw_len, struct input *out)
-{
-	const u_char *at = raw;
-	size_t remaining = raw_len;
-	if (remaining < 6 || memcmp(at, "PVRQ", 4) != 0 || at[4] != 1)
-		return -1;
-	out->purpose = at[5];
-	at += 6;
-	remaining -= 6;
-	if (take_field(&at, &remaining, &out->key, &out->key_len) != 0 ||
-	    take_field(&at, &remaining, &out->record, &out->record_len) != 0 ||
-	    take_field(&at, &remaining, &out->signature, &out->signature_len) != 0 ||
-	    remaining != 0 || out->key_len == 0 || out->record_len == 0 ||
-	    out->signature_len == 0)
-		return -1;
-	return 0;
-}
-
-static const char *
-namespace_for(uint8_t purpose)
-{
-	switch (purpose) {
-	case 1:
-		return "omarchy-privilege-challenge-v1";
-	case 2:
-		return "omarchy-privilege-origin-v1";
-	case 3:
-		return "omarchy-privilege-route-v1";
-	case 4:
-		return "omarchy-privilege-approval-v1";
-	default:
-		return NULL;
-	}
-}
-
-static const char *
-purpose_name(uint8_t purpose)
-{
-	switch (purpose) {
-	case 1:
-		return "challenge";
-	case 2:
-		return "origin";
-	case 3:
-		return "route";
-	case 4:
-		return "approval";
-	default:
-		return NULL;
-	}
-}
-
-static int
-write_all(const u_char *data, size_t len)
-{
-	ssize_t written;
-	while (len > 0) {
-		written = write(STDOUT_FILENO, data, len);
-		if (written == -1 && errno == EINTR)
-			continue;
-		if (written <= 0)
-			return -1;
-		data += written;
-		len -= (size_t)written;
-	}
-	return 0;
-}
-
-static int
-put_length(u_char output[4], size_t value)
-{
-	if (value > UINT32_MAX)
-		return -1;
-	output[0] = (u_char)(value >> 24);
-	output[1] = (u_char)(value >> 16);
-	output[2] = (u_char)(value >> 8);
-	output[3] = (u_char)value;
-	return 0;
-}
-
-static int
-write_verified(const struct input *input)
-{
-	u_char length[4];
-	if (put_length(length, input->key_len) != 0 || write_all((const u_char *)"PVFY", 4) != 0 ||
-	    write_all((const u_char *)"\001", 1) != 0 || write_all(&input->purpose, 1) != 0 ||
-	    write_all(length, sizeof(length)) != 0 || write_all(input->key, input->key_len) != 0 ||
-	    put_length(length, input->record_len) != 0 || write_all(length, sizeof(length)) != 0 ||
-	    write_all(input->record, input->record_len) != 0)
-		return -1;
-	return 0;
-}
-
-static int
-verify(const char *role, const char *requested_purpose)
-{
-	u_char *raw = NULL;
-	size_t raw_len = 0;
-	struct input input;
-	struct sshbuf *signature = NULL, *record = NULL;
-	struct sshkey *expected = NULL, *actual = NULL;
-	struct sshkey_sig_details *details = NULL;
-	const char *signature_namespace;
-	int result = -1;
-
-	if (read_all(&raw, &raw_len) != 0 || parse_input(raw, raw_len, &input) != 0 ||
-	    (signature_namespace = namespace_for(input.purpose)) == NULL ||
-	    purpose_name(input.purpose) == NULL ||
-	    strcmp(purpose_name(input.purpose), requested_purpose) != 0 ||
-	    (signature = sshbuf_from(input.signature, input.signature_len)) == NULL ||
-	    (record = sshbuf_from(input.record, input.record_len)) == NULL ||
-	    sshkey_from_blob(input.key, input.key_len, &expected) != 0 ||
-	    sshsig_verifyb(signature, record, signature_namespace, &actual, &details) != 0 ||
-	    !sshkey_equal_public(expected, actual))
-		goto done;
-	if (strcmp(role, "approval") == 0) {
-		if (input.purpose != 4 || !sshkey_is_sk(expected) ||
-		    expected->sk_application == NULL ||
-		    strcmp(expected->sk_application, "ssh:omarchy-privilege-approval-v1") != 0 ||
-		    details == NULL ||
-		    (details->sk_flags & (SSH_SK_USER_PRESENCE_REQD | SSH_SK_USER_VERIFICATION_REQD)) !=
-		    (SSH_SK_USER_PRESENCE_REQD | SSH_SK_USER_VERIFICATION_REQD))
-			goto done;
-	} else if (strcmp(role, "broker") == 0) {
-		if (input.purpose == 4 || sshkey_is_sk(expected))
-			goto done;
-	} else
-		goto done;
-	result = write_verified(&input);
-done:
-	sshkey_sig_details_free(details);
-	sshkey_free(actual);
-	sshkey_free(expected);
-	sshbuf_free(record);
-	sshbuf_free(signature);
-	if (raw != NULL)
-		freezero(raw, raw_len);
-	return result;
-}
-
-static int
-sign_frame(const char *role, const char *requested_purpose, const char *handle,
-    const char *provider, int admission_fd, int pin_fd)
-{
-	u_char *frame = NULL;
-	size_t frame_len = 0;
-	char *pin = NULL;
-	const char *signature_namespace;
-	struct sshbuf *message = NULL, *signature = NULL;
-	struct sshkey *key = NULL;
-	int result = -1;
-
-	if ((signature_namespace = namespace_for((uint8_t)(strcmp(requested_purpose, "challenge") == 0 ? 1 :
-	    strcmp(requested_purpose, "origin") == 0 ? 2 : strcmp(requested_purpose, "route") == 0 ? 3 :
-	    strcmp(requested_purpose, "approval") == 0 ? 4 : 0))) == NULL || read_frame(&frame, &frame_len) != 0)
-		goto done;
-	if (strcmp(role, "approval") == 0) {
-		if (strcmp(requested_purpose, "approval") != 0 || provider == NULL ||
-		    consume_admission(admission_fd) != 0 || read_descriptor(pin_fd, &pin) != 0)
-			goto done;
-	} else if (strcmp(role, "broker") != 0 || strcmp(requested_purpose, "approval") == 0 ||
-	    provider != NULL || admission_fd != -1 || pin_fd != -1)
-		goto done;
-	if (sshkey_load_private(handle, pin, &key, NULL) != 0)
-		goto done;
-	if (strcmp(role, "approval") == 0) {
-		if (!sshkey_is_sk(key) || key->sk_application == NULL ||
-		    strcmp(key->sk_application, "ssh:omarchy-privilege-approval-v1") != 0)
-			goto done;
-		key->sk_flags = SSH_SK_USER_PRESENCE_REQD | SSH_SK_USER_VERIFICATION_REQD;
-	} else if (sshkey_is_sk(key))
-		goto done;
-	if ((message = sshbuf_from(frame, frame_len)) == NULL ||
-	    sshsig_signb(key, NULL, provider, pin, message, signature_namespace, &signature, NULL, NULL) != 0)
-		goto done;
+#if defined(PRIVILEGE_BINARY_SIGN) || defined(PRIVILEGE_BINARY_BROKER)
+static int sign_message(const char *key_path, const char *provider, const char *pin, const u_char *frame, size_t frame_len, uint8_t purpose, int approval) {
+	struct sshkey *key = NULL; struct sshbuf *message = NULL, *signature = NULL; int result = -1;
+	if (sshkey_load_private(key_path, pin, &key, NULL)) goto done;
+	if ((approval && (!sshkey_is_sk(key) || key->sk_application == NULL || strcmp(key->sk_application, "ssh:omarchy-privilege-approval-v1"))) || (!approval && sshkey_is_sk(key))) goto done;
+	if (approval) key->sk_flags = SSH_SK_USER_PRESENCE_REQD | SSH_SK_USER_VERIFICATION_REQD;
+	if ((message = sshbuf_from(frame, frame_len)) == NULL || sshsig_signb(key, NULL, provider, pin, message, namespace_for(purpose), &signature, NULL, NULL)) goto done;
 	result = write_all(sshbuf_ptr(signature), sshbuf_len(signature));
-done:
-	sshbuf_free(signature);
-	sshbuf_free(message);
-	sshkey_free(key);
-	if (pin != NULL)
-		freezero(pin, strlen(pin));
-	if (frame != NULL)
-		freezero(frame, frame_len);
-	return result;
+done: sshbuf_free(signature); sshbuf_free(message); sshkey_free(key); return result;
 }
+#endif
+#ifdef PRIVILEGE_BINARY_SIGN
+static int parse_fd(const char *text, int *out) { const char *error = NULL; long long value = strtonum(text, 3, INT_MAX, &error); if (error != NULL) return -1; *out = (int)value; return 0; }
+static int consume_admission(int fd) { u_char value[2]; ssize_t count; if (fd < 3) return -1; do { count = read(fd, value, 2); } while (count == -1 && errno == EINTR); return count == 1 && value[0] == 'A' ? 0 : -1; }
+static int read_pin(int fd, char **out) { char *pin; ssize_t count; if (fd < 3 || (pin = calloc(1, 1026)) == NULL) return -1; do { count = read(fd, pin, 1025); } while (count == -1 && errno == EINTR); if (count <= 0 || count > 1024 || memchr(pin, '\0', (size_t)count) != NULL) { freezero(pin, 1026); return -1; } pin[count] = '\0'; *out = pin; return 0; }
+static int ends_dummy(const char *value) { const char suffix[] = "/regress/misc/sk-dummy/sk-dummy.so"; size_t len = strlen(value); return len >= sizeof(suffix) - 1 && !strcmp(value + len - (sizeof(suffix) - 1), suffix); }
+static int sign_approval(const char *name, const char *key, const char *requested, int admission, int pin_fd) { u_char *frame = NULL; size_t frame_len = 0; char *pin = NULL; const char *provider = NULL; int result = -1; if (strcmp(name, "approval") || read_all(&frame, &frame_len, MAX_WIRE) || parse_challenge(frame, frame_len, 4)) goto done;
+#ifdef PRIVILEGE_PROOF_PROVIDER
+	if (!ends_dummy(requested)) goto done;
+	provider = requested;
+#else
+	if (strcmp(requested, "builtin")) goto done;
+#endif
+	if (consume_admission(admission) || read_pin(pin_fd, &pin)) goto done;
+	result = sign_message(key, provider, pin, frame, frame_len, 4, 1);
+done: if (pin != NULL) freezero(pin, strlen(pin)); if (frame != NULL) freezero(frame, frame_len); return result; }
+#endif
+#ifdef PRIVILEGE_BINARY_BROKER
+static int sign_broker(const char *name, const char *key) { u_char *frame = NULL, purpose; size_t frame_len = 0; int result = -1; if (purpose_for(name, &purpose) || purpose == 4 || read_all(&frame, &frame_len, MAX_WIRE) || parse_challenge(frame, frame_len, purpose)) goto done; result = sign_message(key, NULL, NULL, frame, frame_len, purpose, 0); done: if (frame != NULL) freezero(frame, frame_len); return result; }
+#endif
 
-int
-main(int argc, char **argv)
-{
-	if (argc == 2 && strcmp(argv[1], "--capabilities") == 0) {
+int main(int argc, char **argv) {
+	if (argc == 2 && !strcmp(argv[1], "--capabilities")) {
 #ifdef PRIVILEGE_PROOF_PROVIDER
 		return printf("{\"version\":1,\"proof_provider\":true,\"offline_verify\":true}\n") < 0;
 #else
 		return printf("{\"version\":1,\"proof_provider\":false,\"offline_verify\":true}\n") < 0;
 #endif
 	}
-	if (argc == 5 && strcmp(argv[1], "--role") == 0 && strcmp(argv[3], "--purpose") == 0)
-		return verify(argv[2], argv[4]) == 0 ? 0 : 1;
-	if (argc == 5 && strcmp(argv[1], "--purpose") == 0 && strcmp(argv[3], "--key") == 0)
-		return sign_frame("broker", argv[2], argv[4], NULL, -1, -1) == 0 ? 0 : 1;
-	if (argc == 11 && strcmp(argv[1], "--purpose") == 0 && strcmp(argv[3], "--handle") == 0 &&
-	    strcmp(argv[5], "--provider") == 0 && strcmp(argv[7], "--admission-fd") == 0 &&
-	    strcmp(argv[9], "--pin-fd") == 0) {
-		int admission_fd, pin_fd;
-		if (parse_fd(argv[8], &admission_fd) != 0 || parse_fd(argv[10], &pin_fd) != 0)
-			return 64;
-		return sign_frame("approval", argv[2], argv[4], argv[6], admission_fd, pin_fd) == 0 ? 0 : 1;
-	}
+#ifdef PRIVILEGE_BINARY_VERIFY
+	if (argc == 5 && !strcmp(argv[1], "--role") && !strcmp(argv[3], "--purpose")) return verify(argv[2], argv[4]) ? 1 : 0;
+#endif
+#ifdef PRIVILEGE_BINARY_BROKER
+	if (argc == 5 && !strcmp(argv[1], "--purpose") && !strcmp(argv[3], "--key")) return sign_broker(argv[2], argv[4]) ? 1 : 0;
+#endif
+#ifdef PRIVILEGE_BINARY_SIGN
+	if (argc == 11 && !strcmp(argv[1], "--purpose") && !strcmp(argv[3], "--handle") && !strcmp(argv[5], "--provider") && !strcmp(argv[7], "--admission-fd") && !strcmp(argv[9], "--pin-fd")) { int admission, pin; if (parse_fd(argv[8], &admission) || parse_fd(argv[10], &pin)) return 64; return sign_approval(argv[2], argv[4], argv[6], admission, pin) ? 1 : 0; }
+#endif
 	return 64;
 }

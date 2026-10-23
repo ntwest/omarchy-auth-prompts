@@ -109,6 +109,16 @@ def test_encoder_refuses_nul_argument_before_a_signing_request() -> None:
         encode_challenge(replace(challenge, invocation=bad_invocation))
 
 
+def test_empty_non_nul_argument_round_trips() -> None:
+    """An empty argv element is a signed value, not a missing field."""
+    challenge = _challenge()
+    invocation = replace(challenge.invocation, argv=(b"/usr/bin/id", b""))
+
+    assert decode_challenge(encode_challenge(replace(challenge, invocation=invocation))) == replace(
+        challenge, invocation=invocation
+    )
+
+
 def test_numbered_argv_is_reversible_for_whitespace_and_control_bytes() -> None:
     """A display that drops byte values can make the approved command ambiguous."""
     argv = (b"/usr/bin/printf", b"a b", b"\t")

@@ -176,7 +176,7 @@ def _validate(challenge: Challenge) -> None:
         raise ProtocolError("invalid argument count")
     aggregate = 0
     for argument in invocation.argv:
-        if not argument or b"\0" in argument or len(argument) > MAX_ARGUMENT_BYTES:
+        if b"\0" in argument or len(argument) > MAX_ARGUMENT_BYTES:
             raise ProtocolError("invalid argument bytes")
         aggregate += len(argument)
     if aggregate > MAX_AGGREGATE_ARGUMENT_BYTES:
@@ -226,7 +226,7 @@ def encode_challenge(challenge: Challenge) -> bytes:
             _bytes(challenge.selected_key, "selected key"),
             _bytes(challenge.administrator_policy, "administrator policy"),
             _u32(len(invocation.argv), "argument count"),
-            *(_bytes(argument, "argument") for argument in invocation.argv),
+            *(_bytes(argument, "argument", nonempty=False) for argument in invocation.argv),
             _bytes(invocation.executable_path, "executable path"),
             _bytes(invocation.executable_identity, "executable identity"),
             _bytes(invocation.working_directory, "working directory"),
@@ -331,8 +331,8 @@ def validate_pkexec_strings(argv: Sequence[bytes], *, display_limit: int) -> Non
     if not argv:
         raise ProtocolError("pkexec requires an executable")
     for argument in argv:
-        if not argument or b"\0" in argument:
-            raise ProtocolError("pkexec argument contains NUL or is empty")
+        if b"\0" in argument:
+            raise ProtocolError("pkexec argument contains NUL")
         try:
             argument.decode("utf-8")
         except UnicodeDecodeError as exc:
