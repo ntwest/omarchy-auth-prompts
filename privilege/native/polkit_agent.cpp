@@ -243,11 +243,13 @@ auto parse_challenge(sd_bus_message *const message) -> Result<AgentChallenge> {
     }
     AgentChallenge result;
     const char *sender = sd_bus_message_get_sender(message);
-    if (sender == nullptr) {
+    const char *path = sd_bus_message_get_path(message);
+    if (sender == nullptr || path == nullptr) {
         report_lab_agent_stage("challenge_sender");
         return std::unexpected{Error::invalid_input};
     }
     result.sender = sender;
+    result.object_path = path;
     result.action = action;
     if (!parse_challenge_details(message, result)) {
         return std::unexpected{Error::invalid_input};
@@ -383,6 +385,10 @@ auto validate_agent_challenge(const AgentBinding &binding, const AgentChallenge 
     }
     if (challenge.sender != binding.authority_bus_owner) {
         report_lab_agent_stage("sender_mismatch");
+        return std::unexpected{Error::denied};
+    }
+    if (challenge.object_path != "/org/omarchy/PrivilegeAgent/" + hex_id(binding.request_id)) {
+        report_lab_agent_stage("object_path_mismatch");
         return std::unexpected{Error::denied};
     }
     if (challenge.action != binding.action) {

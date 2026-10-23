@@ -100,6 +100,11 @@ add_executable(privilege_authority_suite "${CMAKE_CURRENT_SOURCE_DIR}/../lab/aut
 target_link_libraries(privilege_authority_suite PRIVATE omarchy::privilege_launcher)
 set_target_properties(privilege_authority_suite PROPERTIES CXX_EXTENSIONS OFF)
 
+add_executable(privilege_callback_suite "${CMAKE_CURRENT_SOURCE_DIR}/../lab/callback_suite.cpp")
+target_link_libraries(privilege_callback_suite PRIVATE PkgConfig::SYSTEMD)
+target_compile_features(privilege_callback_suite PRIVATE cxx_std_23)
+set_target_properties(privilege_callback_suite PROPERTIES CXX_EXTENSIONS OFF)
+
 add_executable(privilege_authority_marker_test
     "${CMAKE_CURRENT_SOURCE_DIR}/../../tests/native/privilege/authority_marker_test.cpp"
 )
@@ -137,7 +142,7 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
                    omarchy_privilege_scope omarchy_privilege_launcher privilege_types_test
                    privilege_policy_image_test privilege_policy_suite privilege_protocol_test
                    privilege_pending_auth_agent privilege_outcomes_test privilege_scope_suite
-                   privilege_scope_test privilege_authority_suite
+                   privilege_scope_test privilege_authority_suite privilege_callback_suite
                    privilege_launcher_test privilege_polkit_agent_test privilege_authority_marker_test
                    privilege_scope_outcome_marker_test)
         target_compile_options(${target} PRIVATE
@@ -163,7 +168,7 @@ if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
                    omarchy_privilege_scope omarchy_privilege_launcher privilege_types_test
                    privilege_policy_image_test privilege_policy_suite privilege_protocol_test
                    privilege_pending_auth_agent privilege_outcomes_test privilege_scope_suite
-                   privilege_scope_test privilege_authority_suite
+                   privilege_scope_test privilege_authority_suite privilege_callback_suite
                    privilege_launcher_test privilege_polkit_agent_test privilege_authority_marker_test
                    privilege_scope_outcome_marker_test)
         target_compile_options(${target} PRIVATE -Wimplicit-fallthrough)

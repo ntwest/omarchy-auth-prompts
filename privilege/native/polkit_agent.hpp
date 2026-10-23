@@ -33,6 +33,7 @@ struct AgentBinding final {
 
 struct AgentChallenge final {
     std::string sender;
+    std::string object_path;
     std::string action;
     std::string program;
     std::string cookie;

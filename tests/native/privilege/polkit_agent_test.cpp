@@ -53,6 +53,7 @@ auto main() -> int {
     };
     privilege::AgentChallenge challenge{
         .sender = ":1.42",
+        .object_path = "/org/omarchy/PrivilegeAgent/00000000000000000000000000000000",
         .action = "org.freedesktop.policykit.exec",
         .program = "/usr/bin/id",
         .cookie = "one-cookie",
@@ -63,11 +64,25 @@ auto main() -> int {
     const auto selected = privilege::validate_agent_challenge(binding, challenge);
     valid = check(selected.has_value() && *selected == 1000U, "enrolled offered uid") && valid;
 
+    auto root_subject = binding;
+    root_subject.subject_uid = 0U;
+    valid = check(!privilege::validate_agent_challenge(root_subject, challenge).has_value(),
+                  "uid-zero subject argument refused before Response2") &&
+            valid;
+
     challenge.sender = ":1.41";
     valid = check(!privilege::validate_agent_challenge(binding, challenge).has_value(),
                   "wrong sender") &&
             valid;
     challenge.sender = ":1.42";
+
+    challenge.cookie = "other-job-cookie";
+    challenge.object_path = "/org/omarchy/PrivilegeAgent/00000000000000000000000000000001";
+    valid = check(!privilege::validate_agent_challenge(binding, challenge).has_value(),
+                  "cross-job callback path and cookie") &&
+            valid;
+    challenge.cookie = "one-cookie";
+    challenge.object_path = "/org/omarchy/PrivilegeAgent/00000000000000000000000000000000";
 
     challenge.offered_administrator_uids = {0U};
     valid = check(!privilege::validate_agent_challenge(binding, challenge).has_value(),
@@ -124,10 +139,10 @@ auto main() -> int {
     if (started < 0) {
         return 1;
     }
-    if (sd_bus_message_new_method_call(bus.get(), &raw_message, "org.freedesktop.PolicyKit1",
-                                       "/org/freedesktop/PolicyKit1/AuthenticationAgent",
-                                       "org.freedesktop.PolicyKit1.AuthenticationAgent",
-                                       "BeginAuthentication") < 0) {
+    if (sd_bus_message_new_method_call(
+            bus.get(), &raw_message, "org.freedesktop.PolicyKit1",
+            "/org/omarchy/PrivilegeAgent/00000000000000000000000000000000",
+            "org.freedesktop.PolicyKit1.AuthenticationAgent", "BeginAuthentication") < 0) {
         return 1;
     }
     const std::unique_ptr<sd_bus_message, MessageDeleter> message{raw_message};
@@ -158,6 +173,8 @@ auto main() -> int {
     }
     const auto parsed = privilege::detail::parse_agent_challenge(message.get());
     valid = check(parsed.has_value() && parsed->sender == ":1.42" &&
+                      parsed->object_path ==
+                          "/org/omarchy/PrivilegeAgent/00000000000000000000000000000000" &&
                       parsed->action == "org.freedesktop.policykit.exec" &&
                       parsed->program.empty() && parsed->cookie == "one-cookie" &&
                       parsed->caller_pid == 124 && parsed->subject_pid == 123 &&
