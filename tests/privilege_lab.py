@@ -81,6 +81,8 @@ _AUTHORITY_CHECKS = frozenset(
         "real_uid_and_environment",
         "command_cwd_is_root",
         "fd9_released_at_command_start",
+        "target_turn_blocks_then_releases_during_command",
+        "unrelated_turn_sender_rejected",
         "two_jobs_one_scope_fresh_ids",
         "old_receipt_refused_for_new_job",
         "second_fresh_approval_required",
@@ -110,6 +112,16 @@ _AUTHORITY_CHECKS = frozenset(
         "post_commit_cancel_never_promises_nonexecution",
     }
 ) | _OUTCOME_CHECKS
+_AUTHORITY_ONE_CHECKS = frozenset(
+    {
+        "root_sender_subject_uid_accepted",
+        "real_uid_and_environment",
+        "command_cwd_is_root",
+        "fd9_released_at_command_start",
+        "target_turn_blocks_then_releases_during_command",
+        "unrelated_turn_sender_rejected",
+    }
+)
 _SUITE = re.compile(r"[a-z0-9][a-z0-9-]{0,31}\Z")
 _EVENT_TEXT = re.compile(r"[A-Za-z0-9_.:-]{1,128}\Z")
 _SHA256 = re.compile(r"[0-9a-f]{64}\Z")
@@ -164,6 +176,12 @@ _SCOPE_EVIDENCE_FIELDS = _EVIDENCE_FIELDS | {
     "scope_seed_manifest_sha256",
     "scope_seed_iso_sha256",
 }
+_AUTHORITY_ONE_EVIDENCE_FIELDS = _EVIDENCE_FIELDS | {
+    "authority_one_source_manifest_sha256",
+    "authority_one_seed_manifest_sha256",
+    "authority_one_seed_iso_sha256",
+    "authority_one_public_key_sha256",
+}
 _PROOF_EVIDENCE_HASH_FIELDS = {
     "authority_source_manifest_sha256",
     "authority_seed_manifest_sha256",
@@ -171,12 +189,17 @@ _PROOF_EVIDENCE_HASH_FIELDS = {
     "scope_source_manifest_sha256",
     "scope_seed_manifest_sha256",
     "scope_seed_iso_sha256",
+    "authority_one_source_manifest_sha256",
+    "authority_one_seed_manifest_sha256",
+    "authority_one_seed_iso_sha256",
+    "authority_one_public_key_sha256",
 }
 _SUITE_CHECKS = {
     "bootstrap": _BOOTSTRAP_CHECKS,
     "crypto": _CRYPTO_CHECKS,
     "policy": _POLICY_CHECKS,
     "authority": _AUTHORITY_CHECKS,
+    "authority-one": _AUTHORITY_ONE_CHECKS,
     "scope": _SCOPE_CHECKS,
 }
 _SUITE_EVIDENCE_FIELDS = {
@@ -184,6 +207,7 @@ _SUITE_EVIDENCE_FIELDS = {
     "crypto": _EVIDENCE_FIELDS,
     "policy": _POLICY_EVIDENCE_FIELDS,
     "authority": _AUTHORITY_EVIDENCE_FIELDS,
+    "authority-one": _AUTHORITY_ONE_EVIDENCE_FIELDS,
     "scope": _SCOPE_EVIDENCE_FIELDS,
 }
 _POLKIT_PACKAGE_URL = "https://archive.archlinux.org/packages/p/polkit/polkit-127-3-x86_64.pkg.tar.zst"

@@ -87,8 +87,29 @@ authority_input_paths=(
     .privilege-build/native/privilege_authority_suite
     .privilege-build/native/privilege_policy_suite
 )
+authority_one_input_paths=(
+    "${authority_input_paths[@]}"
+    privilege/native/offline_verifier.cpp
+    privilege/lab/authority-one-sign privilege/lab/authority-one-askpass
+    privilege/crypto/upstream.lock privilege/crypto/approval-helper.patch
+    privilege/crypto/approval-helper.c privilege/crypto/build.sh
+    .privilege-build/crypto/production/privilege-verify
+    .privilege-build/crypto/production/manifest.json
+    .privilege-build/crypto/production/artifacts.sha256
+    .privilege-build/crypto/review17-proof/privilege-sign
+    .privilege-build/crypto/review17-proof/manifest.json
+    .privilege-build/crypto/review17-proof/artifacts.sha256
+    .privilege-build/crypto/review17-proof/source/ssh-keygen
+    .privilege-build/crypto/review17-proof/source/ssh-sk-helper
+    .privilege-build/crypto/review17-proof/source/regress/misc/sk-dummy/sk-dummy.so
+)
 scope_seed_paths=(guest-run.sh scope-suite outcomes-test)
 authority_seed_paths=(guest-run.sh scope-suite outcomes-test authority-suite policy-suite policy-transition)
+authority_one_seed_paths=(
+    "${authority_seed_paths[@]}" production-verifier production-manifest.json
+    production-artifacts.sha256 proof-signer proof-manifest.json proof-artifacts.sha256
+    ssh-keygen ssh-sk-helper sk-dummy.so authority-one-sign authority-one-askpass
+)
 policy_stage_pairs=(
     privilege/lab/guest-run.sh\|guest-run.sh
     .privilege-build/native/privilege_policy_suite\|policy-suite
@@ -106,6 +127,20 @@ authority_stage_pairs=(
     .privilege-build/native/privilege_policy_suite\|policy-suite
     privilege/lab/policy-transition\|policy-transition
 )
+authority_one_stage_pairs=(
+    "${authority_stage_pairs[@]}"
+    .privilege-build/crypto/production/privilege-verify\|production-verifier
+    .privilege-build/crypto/production/manifest.json\|production-manifest.json
+    .privilege-build/crypto/production/artifacts.sha256\|production-artifacts.sha256
+    .privilege-build/crypto/review17-proof/privilege-sign\|proof-signer
+    .privilege-build/crypto/review17-proof/manifest.json\|proof-manifest.json
+    .privilege-build/crypto/review17-proof/artifacts.sha256\|proof-artifacts.sha256
+    .privilege-build/crypto/review17-proof/source/ssh-keygen\|ssh-keygen
+    .privilege-build/crypto/review17-proof/source/ssh-sk-helper\|ssh-sk-helper
+    .privilege-build/crypto/review17-proof/source/regress/misc/sk-dummy/sk-dummy.so\|sk-dummy.so
+    privilege/lab/authority-one-sign\|authority-one-sign
+    privilege/lab/authority-one-askpass\|authority-one-askpass
+)
 
 lab_record_inputs() (
     set -euo pipefail
@@ -114,6 +149,7 @@ lab_record_inputs() (
     case $suite in
         scope) paths=("${scope_input_paths[@]}") ;;
         authority) paths=("${authority_input_paths[@]}") ;;
+        authority-one) paths=("${authority_one_input_paths[@]}") ;;
         *) return 1 ;;
     esac
     cd -- "$repo"
@@ -130,6 +166,7 @@ lab_verify_inputs() (
     case $suite in
         scope) paths=("${scope_input_paths[@]}") ;;
         authority) paths=("${authority_input_paths[@]}") ;;
+        authority-one) paths=("${authority_one_input_paths[@]}") ;;
         *) return 1 ;;
     esac
     cd -- "$repo"
@@ -146,6 +183,7 @@ lab_record_seed() (
     case $suite in
         scope) paths=("${scope_seed_paths[@]}") ;;
         authority) paths=("${authority_seed_paths[@]}") ;;
+        authority-one) paths=("${authority_one_seed_paths[@]}") ;;
         *) return 1 ;;
     esac
     cd -- "$directory"
@@ -162,6 +200,7 @@ lab_verify_seed() (
     case $suite in
         scope) paths=("${scope_seed_paths[@]}") ;;
         authority) paths=("${authority_seed_paths[@]}") ;;
+        authority-one) paths=("${authority_one_seed_paths[@]}") ;;
         *) return 1 ;;
     esac
     cd -- "$directory"
@@ -179,6 +218,7 @@ lab_verify_staged() (
         policy) pairs=("${policy_stage_pairs[@]}") ;;
         scope) pairs=("${scope_stage_pairs[@]}") ;;
         authority) pairs=("${authority_stage_pairs[@]}") ;;
+        authority-one) pairs=("${authority_one_stage_pairs[@]}") ;;
         *) return 1 ;;
     esac
     test -f "$frozen_manifest" && test ! -L "$frozen_manifest" || return 1

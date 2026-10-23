@@ -1,0 +1,16 @@
+#!/usr/bin/bash
+# Guest-only signer for the disposable fake SK provider.
+set -euo pipefail
+
+test "$(cat /etc/omarchy-privilege-lab-guest 2>/dev/null)" = omarchy-privilege-lab-v1
+test "$(cat /sys/class/dmi/id/product_name 2>/dev/null)" = PrivilegeLab
+test "$(id -u)" = 0
+
+root=/var/lib/omarchy-privilege-lab/crypto
+export SSH_SK_HELPER="$root/ssh-sk-helper"
+export SSH_SK_PROVIDER="$root/sk-dummy.so"
+export DISPLAY=:proof
+exec 3<<<A
+exec 4<<<1234
+exec "$root/privilege-sign" --purpose approval --handle "$root/approval-key" \
+    --provider "$SSH_SK_PROVIDER" --admission-fd 3 --pin-fd 4

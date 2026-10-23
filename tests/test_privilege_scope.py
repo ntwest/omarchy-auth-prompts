@@ -66,6 +66,31 @@ def test_authority_and_scope_source_closures_are_distinct() -> None:
     assert ".privilege-build/native/privilege_authority_suite" in authority_paths - scope_paths
 
 
+def test_one_request_source_and_seed_closure_includes_real_crypto_artifacts() -> None:
+    """The small checkpoint seals its verifier, signer, provider, and both guest wrappers."""
+    result = subprocess.run(
+        [
+            "bash", "-c",
+            'source "$1"; printf "source:%s\\n" "${authority_one_input_paths[@]}"; '
+            'printf "seed:%s\\n" "${authority_one_seed_paths[@]}"',
+            "bash", str(PROVENANCE),
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    source = {line.removeprefix("source:") for line in result.stdout.splitlines() if line.startswith("source:")}
+    seed = {line.removeprefix("seed:") for line in result.stdout.splitlines() if line.startswith("seed:")}
+    assert {
+        ".privilege-build/crypto/production/privilege-verify",
+        ".privilege-build/crypto/review17-proof/privilege-sign",
+        ".privilege-build/crypto/review17-proof/source/regress/misc/sk-dummy/sk-dummy.so",
+        "privilege/lab/authority-one-sign",
+        "privilege/lab/authority-one-askpass",
+    } <= source
+    assert {"production-verifier", "proof-signer", "sk-dummy.so", "authority-one-sign", "authority-one-askpass"} <= seed
+
+
 def test_scope_source_manifest_binds_only_its_declared_files(tmp_path: Path) -> None:
     """An authority edit does not alter scope proof; a scope edit does."""
     (tmp_path / ".nobackup").touch()
@@ -117,10 +142,16 @@ def test_serial_marker_requires_complete_line_tail(tmp_path: Path) -> None:
         ("scope", "guest-run.sh"),
         ("authority", "authority-suite"),
         ("authority", "policy-transition"),
+        ("authority-one", "production-verifier"),
+        ("authority-one", "proof-signer"),
+        ("authority-one", "sk-dummy.so"),
+        ("authority-one", "authority-one-sign"),
+        ("authority-one", "authority-one-askpass"),
         ("policy", "policy-suite"),
         ("policy", "pending-auth-agent"),
         ("scope", ""),
         ("authority", ""),
+        ("authority-one", ""),
         ("policy", ""),
     ],
 )
@@ -146,6 +177,7 @@ def test_frozen_source_hash_matches_and_refuses_substituted_seed(
         '".privilege-build/native/privilege_authority_suite|authority-suite" '
         '".privilege-build/native/privilege_policy_suite|policy-suite" '
         '"privilege/lab/policy-transition|policy-transition") ;; '
+        'authority-one) pairs=("${authority_one_stage_pairs[@]}") ;; '
         'policy) pairs=("privilege/lab/guest-run.sh|guest-run.sh" '
         '".privilege-build/native/privilege_policy_suite|policy-suite" '
         '".privilege-build/native/privilege_pending_auth_agent|pending-auth-agent" '
