@@ -512,6 +512,17 @@ class AdmissionTransport:
         return self.report
 
 
+class LifecycleTransport:
+    """Return a saved lifecycle report without starting a guest."""
+
+    def __init__(self, report: Path) -> None:
+        self.report: Path = report
+
+    def run_suite(self, name: str) -> Path:
+        assert name == "authority-lifecycle"
+        return self.report
+
+
 def _fixture_report(path: Path, checks: dict[str, bool]) -> None:
     path.write_text(
         json.dumps(
@@ -666,6 +677,31 @@ def test_admission_seed_is_separate_from_signature_proof() -> None:
     admission_branch = guest.split("if [[ $admission == admission ]]; then", maxsplit=1)[1].split("else", maxsplit=1)[0]
     assert "authority_fake_key" not in admission_branch
     assert 'public_blob=/var/lib/omarchy-privilege-lab/admission-public-blob' in admission_branch
+
+
+def test_lifecycle_report_requires_exact_three_observed_paths(tmp_path: Path) -> None:
+    """Death, stock denial, and implicit approval are a distinct guest checkpoint."""
+    report = tmp_path / "authority-lifecycle.json"
+    checks = {
+        "agent_death_has_no_fallback": True,
+        "native_denial_preserved": True,
+        "implicit_authorization_requires_approval": True,
+    }
+    _fixture_report(report, checks)
+    contents = json.loads(report.read_text())
+    contents["events"][0]["phase"] = "authority-lifecycle"
+    contents["events"][0]["request_id"] = "authority-lifecycle-v1"
+    for field in ("source_manifest_sha256", "seed_manifest_sha256", "seed_iso_sha256"):
+        contents["evidence"][f"authority_lifecycle_{field}"] = contents["evidence"].pop(f"authority_{field}")
+    contents["evidence"]["authority_lifecycle_public_key_sha256"] = contents["evidence"].pop(
+        "authority_public_key_sha256"
+    )
+    report.write_text(json.dumps(contents))
+    assert PrivilegeVM(LifecycleTransport(report)).run_suite("authority-lifecycle").passed
+    del contents["checks"]["native_denial_preserved"]
+    report.write_text(json.dumps(contents))
+    with pytest.raises(ValidationError, match="checks"):
+        PrivilegeVM(LifecycleTransport(report)).run_suite("authority-lifecycle")
 
 
 @pytest.fixture(scope="module")

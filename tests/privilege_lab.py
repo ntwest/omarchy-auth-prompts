@@ -140,6 +140,13 @@ _ADMISSION_CHECKS = frozenset(
         "executable_replacement_refused",
     }
 )
+_LIFECYCLE_CHECKS = frozenset(
+    {
+        "agent_death_has_no_fallback",
+        "native_denial_preserved",
+        "implicit_authorization_requires_approval",
+    }
+)
 _SUITE = re.compile(r"[a-z0-9][a-z0-9-]{0,31}\Z")
 _EVENT_TEXT = re.compile(r"[A-Za-z0-9_.:-]{1,128}\Z")
 _SHA256 = re.compile(r"[0-9a-f]{64}\Z")
@@ -212,6 +219,12 @@ _ADMISSION_EVIDENCE_FIELDS = _EVIDENCE_FIELDS | {
     "authority_admission_seed_iso_sha256",
     "authority_admission_public_blob_sha256",
 }
+_LIFECYCLE_EVIDENCE_FIELDS = _EVIDENCE_FIELDS | {
+    "authority_lifecycle_source_manifest_sha256",
+    "authority_lifecycle_seed_manifest_sha256",
+    "authority_lifecycle_seed_iso_sha256",
+    "authority_lifecycle_public_key_sha256",
+}
 _PROOF_EVIDENCE_HASH_FIELDS = {
     "authority_source_manifest_sha256",
     "authority_seed_manifest_sha256",
@@ -231,6 +244,10 @@ _PROOF_EVIDENCE_HASH_FIELDS = {
     "authority_admission_seed_manifest_sha256",
     "authority_admission_seed_iso_sha256",
     "authority_admission_public_blob_sha256",
+    "authority_lifecycle_source_manifest_sha256",
+    "authority_lifecycle_seed_manifest_sha256",
+    "authority_lifecycle_seed_iso_sha256",
+    "authority_lifecycle_public_key_sha256",
 }
 _SUITE_CHECKS = {
     "bootstrap": _BOOTSTRAP_CHECKS,
@@ -240,6 +257,7 @@ _SUITE_CHECKS = {
     "authority-one": _AUTHORITY_ONE_CHECKS,
     "authority-callbacks": _CALLBACK_CHECKS,
     "authority-admission": _ADMISSION_CHECKS,
+    "authority-lifecycle": _LIFECYCLE_CHECKS,
     "scope": _SCOPE_CHECKS,
 }
 _SUITE_EVIDENCE_FIELDS = {
@@ -250,6 +268,7 @@ _SUITE_EVIDENCE_FIELDS = {
     "authority-one": _AUTHORITY_ONE_EVIDENCE_FIELDS,
     "authority-callbacks": _CALLBACK_EVIDENCE_FIELDS,
     "authority-admission": _ADMISSION_EVIDENCE_FIELDS,
+    "authority-lifecycle": _LIFECYCLE_EVIDENCE_FIELDS,
     "scope": _SCOPE_EVIDENCE_FIELDS,
 }
 _POLKIT_PACKAGE_URL = "https://archive.archlinux.org/packages/p/polkit/polkit-127-3-x86_64.pkg.tar.zst"
