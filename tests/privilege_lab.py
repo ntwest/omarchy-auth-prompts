@@ -20,6 +20,35 @@ MAX_EVENTS = 128
 _BOOTSTRAP_CHECKS = frozenset(
     {"real_setuid_transition", "no_host_directory_or_usb", "guest_fs_verity_capable"}
 )
+_POLICY_CHECKS = frozenset(
+    {
+        "all_eight_sources_covered",
+        "absent_sources_are_empty_layers",
+        "escaping_symlink_refused",
+        "host_edit_cannot_change_pending_decision",
+        "retained_or_dynamic_profile_refused",
+        "ambiguous_exec_mapping_refused",
+        "policy_denials_and_admins_survive",
+        "unrelated_retained_local_actions_preserved",
+        "corrupt_image_refuses",
+        "verified_stock_authority_identity",
+        "maintenance_waits_for_auth_not_command",
+        "maintenance_uses_live_policy",
+        "reenable_requires_new_snapshot",
+    }
+)
+_CRYPTO_CHECKS = frozenset(
+    {
+        "only_up_and_uv_together_accepted",
+        "invalid_shortened_utf8_before_pin",
+        "enrolled_sk_application_verified",
+        "modified_bound_invocation_refused",
+        "broker_role_and_purpose_separated",
+        "proof_provider_manifest_accepted",
+        "production_manifest_rejects_proof_provider",
+        "verifier_never_opens_authenticator",
+    }
+)
 _SUITE = re.compile(r"[a-z0-9][a-z0-9-]{0,31}\Z")
 _EVENT_TEXT = re.compile(r"[A-Za-z0-9_.:-]{1,128}\Z")
 _SHA256 = re.compile(r"[0-9a-f]{64}\Z")
@@ -39,6 +68,30 @@ _EVIDENCE_HASH_FIELDS = _EVIDENCE_FIELDS - {
     "polkit_package_source_url",
     "polkit_package_signature_status",
     "polkit_package_signer",
+}
+_POLICY_EVIDENCE_FIELDS = _EVIDENCE_FIELDS | {
+    "profile_image_digest",
+    "profile_verity_digest",
+    "authority_pid",
+    "authority_start_identity",
+    "authority_bus_owner",
+    "authority_mount_namespace",
+}
+_POLICY_EVIDENCE_HASH_FIELDS = {
+    "profile_image_digest",
+    "profile_verity_digest",
+    "authority_start_identity",
+    "authority_mount_namespace",
+}
+_SUITE_CHECKS = {
+    "bootstrap": _BOOTSTRAP_CHECKS,
+    "crypto": _CRYPTO_CHECKS,
+    "policy": _POLICY_CHECKS,
+}
+_SUITE_EVIDENCE_FIELDS = {
+    "bootstrap": _EVIDENCE_FIELDS,
+    "crypto": _EVIDENCE_FIELDS,
+    "policy": _POLICY_EVIDENCE_FIELDS,
 }
 _POLKIT_PACKAGE_URL = "https://archive.archlinux.org/packages/p/polkit/polkit-127-3-x86_64.pkg.tar.zst"
 
@@ -398,7 +451,7 @@ def _event(value: JsonValue) -> LabEvent:
     return LabEvent(phase=phase, request_id=request_id, outcome=outcome)
 
 
-def _read_report(path: Path) -> LabReport:
+def _read_report(path: Path, suite: str) -> LabReport:
     if not _is_regular_file(path):
         raise ValidationError("guest report is missing")
     try:
@@ -419,7 +472,8 @@ def _read_report(path: Path) -> LabReport:
     if type(version) is not int or version != 1 or type(report_passed) is not bool:
         raise ValidationError("guest report has an unsupported version")
     checks_value = report["checks"]
-    if not isinstance(checks_value, dict) or frozenset(checks_value) != _BOOTSTRAP_CHECKS:
+    required_checks = _SUITE_CHECKS[suite]
+    if not isinstance(checks_value, dict) or frozenset(checks_value) != required_checks:
         raise ValidationError("guest report has invalid checks")
     checks: dict[str, bool] = {}
     for name, check_passed in checks_value.items():
@@ -432,7 +486,8 @@ def _read_report(path: Path) -> LabReport:
     if not isinstance(events_value, list) or len(events_value) > MAX_EVENTS:
         raise ValidationError("guest report has invalid events")
     evidence_value = report["evidence"]
-    if not isinstance(evidence_value, dict) or frozenset(evidence_value) != _EVIDENCE_FIELDS:
+    required_evidence = _SUITE_EVIDENCE_FIELDS[suite]
+    if not isinstance(evidence_value, dict) or frozenset(evidence_value) != required_evidence:
         raise ValidationError("guest report has invalid evidence")
     evidence: dict[str, str] = {}
     for name, value in evidence_value.items():
@@ -440,19 +495,29 @@ def _read_report(path: Path) -> LabReport:
             _EVENT_TEXT.fullmatch(name) is None
             or not isinstance(value, str)
             or (
-                name in _EVIDENCE_HASH_FIELDS
+                name in _EVIDENCE_HASH_FIELDS | _POLICY_EVIDENCE_HASH_FIELDS
                 and _SHA256.fullmatch(value) is None
             )
             or (name == "polkit_package_source_url" and value != _POLKIT_PACKAGE_URL)
             or (name == "polkit_package_signature_status" and value != "verified")
             or (name == "polkit_package_signer" and re.fullmatch(r"[0-9A-F]{40}", value) is None)
+            or (name == "authority_pid" and (not value.isdecimal() or int(value) <= 0))
+            or (name == "authority_bus_owner" and re.fullmatch(r":[0-9]+\.[0-9]+", value) is None)
         ):
             raise ValidationError("guest report has invalid evidence")
         evidence[name] = value
+    events = tuple(_event(value) for value in events_value)
+    if suite != "bootstrap" and (
+        len(events) != 1
+        or events[0].phase != suite
+        or events[0].request_id != f"{suite}-v1"
+        or events[0].outcome != ("passed" if report_passed else "failed")
+    ):
+        raise ValidationError("guest report has invalid suite event")
     return LabReport(
         passed=report_passed,
         checks=checks,
-        events=tuple(_event(value) for value in events_value),
+        events=events,
         evidence=evidence,
     )
 
@@ -466,6 +531,6 @@ class PrivilegeVM:
 
     def run_suite(self, name: str) -> LabReport:
         """Run a reviewed suite and parse only its bounded public report."""
-        if _SUITE.fullmatch(name) is None:
+        if _SUITE.fullmatch(name) is None or name not in _SUITE_CHECKS:
             raise ValidationError("guest suite name is invalid")
-        return _read_report(self._transport.run_suite(name))
+        return _read_report(self._transport.run_suite(name), name)

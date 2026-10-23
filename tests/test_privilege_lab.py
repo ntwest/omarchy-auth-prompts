@@ -9,7 +9,7 @@ import subprocess
 import tempfile
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Never
+from typing import TYPE_CHECKING
 
 import pytest
 from privilege_lab import (
@@ -22,6 +22,7 @@ from privilege_lab import (
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
+    from typing import Never
 
 
 REPO = Path(__file__).resolve().parent.parent

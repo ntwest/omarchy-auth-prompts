@@ -1,0 +1,44 @@
+{
+  "version": 1,
+  "stockPolkitPackage": "127-3",
+  "sourceDirectories": [
+    "/etc/polkit-1/actions",
+    "/etc/polkit-1/rules.d",
+    "/run/polkit-1/actions",
+    "/run/polkit-1/rules.d",
+    "/usr/local/share/polkit-1/actions",
+    "/usr/local/share/polkit-1/rules.d",
+    "/usr/share/polkit-1/actions",
+    "/usr/share/polkit-1/rules.d"
+  ],
+  "compiledPaths": {
+    "actions": "/usr/share/polkit-1/actions",
+    "rules": "/usr/share/polkit-1/rules.d",
+    "authority": "/usr/lib/polkit-1/polkitd"
+  },
+  "review": {
+    "completeDependencyReviewRequired": true,
+    "automaticJavaScriptCertification": false,
+    "retainedDecisionConversion": "only-reviewed-existing-return-point",
+    "unsupported": [
+      "ambiguous-exec-path",
+      "ambiguous-exec-argv1",
+      "helper-generated-decision",
+      "external-evaluated-code",
+      "shared-evaluator-change"
+    ]
+  },
+  "integrity": {
+    "imageFormat": "squashfs",
+    "fsVerity": "required",
+    "mounts": "private-read-only-binds",
+    "authority": "fresh-stock-process"
+  },
+  "maintenance": {
+    "disableRemoteAdmissionFirst": true,
+    "waitForAuthenticationNotCommand": true,
+    "restartIntoLivePolicy": true,
+    "reenableRequiresNewReviewedSnapshot": true,
+    "failureOrRebootStaysDisabled": true
+  }
+}

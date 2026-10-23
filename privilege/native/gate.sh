@@ -8,6 +8,11 @@ readonly repository_dir="$(cd -- "${source_dir}/../.." && pwd)"
 readonly build_dir="${repository_dir}/.privilege-build/native"
 readonly tidy_config="/home/ntw/.codex/plugins/cache/agent-plugins-local/writing-cpp/0.1.0+local.65f4a9fdaf870b4d/skills/writing-cpp/strict-tidy.yaml"
 readonly types_test="${repository_dir}/tests/native/privilege/types_test.cpp"
+readonly policy_test="${repository_dir}/tests/native/privilege/policy_image_test.cpp"
+readonly policy_image="${source_dir}/policy_image.cpp"
+readonly authority_instance="${source_dir}/authority_instance.cpp"
+readonly protocol_test="${repository_dir}/tests/native/privilege/protocol_test.cpp"
+readonly protocol="${source_dir}/protocol.cpp"
 
 mkdir -p "${build_dir}"
 chmod 700 "${build_dir}"
@@ -15,7 +20,10 @@ touch "${build_dir}/.nobackup"
 
 run_format() {
     clang-format --dry-run -Werror --style="file:${source_dir}/.clang-format" \
-        "${source_dir}/types.hpp" "${types_test}"
+        "${source_dir}/types.hpp" "${source_dir}/policy_image.hpp" \
+        "${source_dir}/authority_instance.hpp" "${policy_image}" "${authority_instance}" \
+        "${source_dir}/protocol.hpp" "${protocol}" "${types_test}" "${policy_test}" \
+        "${protocol_test}"
 }
 
 run_lint() {
@@ -23,7 +31,8 @@ run_lint() {
     cmake --preset gate
     cmake --build --preset gate
     run-clang-tidy -p "${build_dir}" -quiet -config-file "${tidy_config}" \
-        -warnings-as-errors='*' "${types_test}"
+        -warnings-as-errors='*' "${policy_image}" "${authority_instance}" "${types_test}" \
+        "${policy_test}" "${protocol}" "${protocol_test}"
 }
 
 run_tests() {

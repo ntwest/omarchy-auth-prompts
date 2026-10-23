@@ -3,7 +3,7 @@
 set -euo pipefail
 
 suite=${1:-bootstrap}
-if [[ $suite != bootstrap ]]; then
+if [[ $suite != bootstrap && $suite != policy ]]; then
     printf 'unsupported privilege lab suite: %s\n' "$suite" >&2
     exit 64
 fi
@@ -24,21 +24,21 @@ make_private_dir() {
 }
 
 make_private_dir "$build/reports"
-seed_dir=$(mktemp --directory "$build/seed/bootstrap.XXXXXX")
+seed_dir=$(mktemp --directory "$build/seed/$suite.XXXXXX")
 trap 'rm -rf -- "$seed_dir"' EXIT
 cat >"$seed_dir/meta-data" <<'EOF'
-instance-id: omarchy-privilege-lab-bootstrap-v4
+instance-id: omarchy-privilege-lab-$suite-v1
 local-hostname: omarchy-privilege-lab
 EOF
 cat >"$seed_dir/user-data" <<EOF
 #cloud-config
 {}
 EOF
-touch "$seed_dir/omarchy-privilege-lab-bootstrap"
-seed="$build/seed/bootstrap.iso"
-xorriso -as mkisofs -quiet -volid cidata -joliet -rock -output "$seed" "$seed_dir/meta-data" "$seed_dir/user-data" "$seed_dir/omarchy-privilege-lab-bootstrap"
+touch "$seed_dir/omarchy-privilege-lab-$suite"
+seed="$build/seed/$suite.iso"
+xorriso -as mkisofs -quiet -volid cidata -joliet -rock -output "$seed" "$seed_dir/meta-data" "$seed_dir/user-data" "$seed_dir/omarchy-privilege-lab-$suite"
 
-serial="$build/serial/bootstrap.log"
+serial="$build/serial/$suite.log"
 : >"$serial"
 accel=(-accel "tcg,thread=multi")
 if [[ -r /dev/kvm && -w /dev/kvm ]]; then
@@ -49,9 +49,11 @@ timeout --foreground 600 qemu-system-x86_64 -machine q35,usb=off -smbios type=1,
 setuid=false
 isolation=false
 verity=false
-if grep -q 'OMARCHY_PRIVILEGE_LAB real_setuid_transition passed' "$serial"; then setuid=true; fi
-if grep -q 'OMARCHY_PRIVILEGE_LAB no_host_directory_or_usb passed' "$serial"; then isolation=true; fi
-if grep -q 'OMARCHY_PRIVILEGE_LAB guest_fs_verity_capable passed' "$serial"; then verity=true; fi
+if [[ $suite == bootstrap ]]; then
+    if grep -q 'OMARCHY_PRIVILEGE_LAB real_setuid_transition passed' "$serial"; then setuid=true; fi
+    if grep -q 'OMARCHY_PRIVILEGE_LAB no_host_directory_or_usb passed' "$serial"; then isolation=true; fi
+    if grep -q 'OMARCHY_PRIVILEGE_LAB guest_fs_verity_capable passed' "$serial"; then verity=true; fi
+fi
 passed=false
 if [[ $setuid == true && $isolation == true && $verity == true ]]; then passed=true; fi
 image_hash=$(sha256sum "$build/images/$(awk -F ' = ' '$1 == "filename" { print substr($2, 2, length($2)-2) }' "$lab/image.lock")" | awk '{print $1}')
@@ -62,8 +64,49 @@ package_hash=$(sed -n 's/.*OMARCHY_PRIVILEGE_LAB package_sha256=\([0-9a-f]\{64\}
 package_signer=$(sed -n 's/.*OMARCHY_PRIVILEGE_LAB package_signer \([0-9A-F]\{40\}\).*/\1/p' "$build/serial/prepare.log" | head -n 1)
 outcome=failed
 if [[ $passed == true ]]; then outcome=passed; fi
-printf '{"version":1,"passed":%s,"checks":{"real_setuid_transition":%s,"no_host_directory_or_usb":%s,"guest_fs_verity_capable":%s},"events":[{"phase":"bootstrap","request_id":"bootstrap-v1","outcome":"%s"}],"evidence":{"image_sha256":"%s","guest_source_sha256":"%s","qemu_sha256":"%s","qemu_package_sha256":"%s","polkit_package_sha256":"%s","polkit_package_source_url":"https://archive.archlinux.org/packages/p/polkit/polkit-127-3-x86_64.pkg.tar.zst","polkit_package_signature_status":"verified","polkit_package_signer":"%s"}}\n' "$passed" "$setuid" "$isolation" "$verity" "$outcome" "$image_hash" "$source_hash" "$qemu_hash" "$qemu_package_hash" "$package_hash" "$package_signer" >"$build/reports/bootstrap.json"
-if [[ $passed != true ]]; then
-    printf 'bootstrap proof failed; inspect %s\n' "$serial" >&2
+if [[ $suite == bootstrap ]]; then
+    printf '{"version":1,"passed":%s,"checks":{"real_setuid_transition":%s,"no_host_directory_or_usb":%s,"guest_fs_verity_capable":%s},"events":[{"phase":"bootstrap","request_id":"bootstrap-v1","outcome":"%s"}],"evidence":{"image_sha256":"%s","guest_source_sha256":"%s","qemu_sha256":"%s","qemu_package_sha256":"%s","polkit_package_sha256":"%s","polkit_package_source_url":"https://archive.archlinux.org/packages/p/polkit/polkit-127-3-x86_64.pkg.tar.zst","polkit_package_signature_status":"verified","polkit_package_signer":"%s"}}\n' "$passed" "$setuid" "$isolation" "$verity" "$outcome" "$image_hash" "$source_hash" "$qemu_hash" "$qemu_package_hash" "$package_hash" "$package_signer" >"$build/reports/bootstrap.json"
+    if [[ $passed != true ]]; then
+        printf 'bootstrap proof failed; inspect %s\n' "$serial" >&2
+        exit 70
+    fi
+    exit 0
+fi
+
+policy_checks=(
+    all_eight_sources_covered
+    absent_sources_are_empty_layers
+    escaping_symlink_refused
+    host_edit_cannot_change_pending_decision
+    retained_or_dynamic_profile_refused
+    ambiguous_exec_mapping_refused
+    policy_denials_and_admins_survive
+    unrelated_retained_local_actions_preserved
+    corrupt_image_refuses
+    verified_stock_authority_identity
+    maintenance_waits_for_auth_not_command
+    maintenance_uses_live_policy
+    reenable_requires_new_snapshot
+)
+policy_passed=true
+policy_json=''
+for check in "${policy_checks[@]}"; do
+    value=false
+    if grep -q "OMARCHY_PRIVILEGE_LAB $check passed" "$serial"; then value=true; fi
+    if [[ $value != true ]]; then policy_passed=false; fi
+    if [[ -n $policy_json ]]; then policy_json+=','; fi
+    policy_json+="\"$check\":$value"
+done
+policy_outcome=failed
+if [[ $policy_passed == true ]]; then policy_outcome=passed; fi
+profile_image_digest=$(sed -n 's/.*profile_image_digest=\([0-9a-f]\{64\}\).*/\1/p' "$serial" | tail -n 1)
+profile_verity_digest=$(sed -n 's/.*profile_verity_digest=\([0-9a-f]\{64\}\).*/\1/p' "$serial" | tail -n 1)
+authority_pid=$(sed -n 's/.*authority_pid=\([1-9][0-9]*\).*/\1/p' "$serial" | tail -n 1)
+authority_start_identity=$(sed -n 's/.*authority_start_identity=\([0-9a-f]\{64\}\).*/\1/p' "$serial" | tail -n 1)
+authority_bus_owner=$(sed -n 's/.*authority_bus_owner=\(:[0-9]*\.[0-9]*\).*/\1/p' "$serial" | tail -n 1)
+authority_mount_namespace=$(sed -n 's/.*authority_mount_namespace=\([0-9a-f]\{64\}\).*/\1/p' "$serial" | tail -n 1)
+printf '{"version":1,"passed":%s,"checks":{%s},"events":[{"phase":"policy","request_id":"policy-v1","outcome":"%s"}],"evidence":{"image_sha256":"%s","guest_source_sha256":"%s","qemu_sha256":"%s","qemu_package_sha256":"%s","polkit_package_sha256":"%s","polkit_package_source_url":"https://archive.archlinux.org/packages/p/polkit/polkit-127-3-x86_64.pkg.tar.zst","polkit_package_signature_status":"verified","polkit_package_signer":"%s","profile_image_digest":"%s","profile_verity_digest":"%s","authority_pid":"%s","authority_start_identity":"%s","authority_bus_owner":"%s","authority_mount_namespace":"%s"}}\n' "$policy_passed" "$policy_json" "$policy_outcome" "$image_hash" "$source_hash" "$qemu_hash" "$qemu_package_hash" "$package_hash" "$package_signer" "$profile_image_digest" "$profile_verity_digest" "$authority_pid" "$authority_start_identity" "$authority_bus_owner" "$authority_mount_namespace" >"$build/reports/policy.json"
+if [[ $policy_passed != true ]]; then
+    printf 'policy proof failed; inspect %s\n' "$serial" >&2
     exit 70
 fi
