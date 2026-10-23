@@ -9,7 +9,7 @@ Add a separate, opt-in privilege approval service. A root-owned broker on the ex
 
 The owner approved this direction, all four routes, interchangeable keys and a third popup accent. This document is the proposed design for review. No implementation, new credential, service, PAM change or root authorization policy has been installed for this feature. The deployed SSH and popup release remains `7398bbd`.
 
-This extends the [SSH mesh](ssh-mesh-design.md) and [seat-signing design](ssh-seat-signing-design.md). The older [remote-auth research](remote-ssh-auth.md) supplies background and rejected alternatives, not current machine facts or this feature's policy.
+This extends the [SSH mesh](ssh-mesh-design.md) and [seat-signing design](ssh-seat-signing-design.md). The [stock-polkit policy audit](../machines/polkit-policy-audit-2026-10-23.md) records the 2026-10-23 read-only inventory and its limits. The older [remote-auth research](remote-ssh-auth.md) supplies background and rejected alternatives, not current machine facts or this feature's policy.
 
 ## Support both seats and either existing key
 
@@ -89,19 +89,51 @@ Accept callbacks only from polkitd's current system-bus owner. Before responding
 
 The registering agent and the sender of `AuthenticationAgentResponse2` run as UID 0. The method's UID argument is the registered subject's UID, `ntw`, because polkit 127 initializes the cookie's creator UID from that subject. Bind this UID to the owned parent recorded for the job; never accept it from the requester. The cookie and authenticated identity must also match that job and polkit's offered identities. Cookies from another agent or job are never interchangeable.
 
-Remote privilege approval requires a narrowly patched, pinned polkit authority. Stock polkit 127 does not include its retention decision in `BeginAuthentication` details.
+Keep the installed polkit daemon and libraries stock. The owner rejected maintaining a patched authority. Stock polkit 127 does not expose its retention decision in `BeginAuthentication`, so the agent must not infer safety from a missing callback field. Instead, remote eligibility requires a reviewed policy profile that proves all possible decisions for its supported requests are non-retaining.
 
-The patch adds `org.omarchy.privilege.challenge-version=1` and `org.omarchy.privilege.retains-authorization=true|false` to the callback's freshly constructed details. It derives both fields directly from the same `implicit_authorization` value stored in that authentication session.
+## Keep stock polkit and bind approval to a reviewed policy
 
-Both retained challenge variants produce `true`; both non-retained variants produce `false`. An unexpected challenge variant fails closed.
+Three approaches were considered. A patched authority could expose the actual pending retention decision, but the owner rejected its maintenance cost. A blanket early rule returning `AUTH_ADMIN` could override later denials and is rejected. The selected direction is stock polkit with reviewed non-retaining policy; the immutable snapshot mechanism below is the builder's proposal for enforcing that direction.
 
-The privilege agent requires the exact version marker and the explicit value `false` before calling `AuthenticationAgentResponse2`. Missing fields, unknown versions, malformed values and `true` deny the conversation. It never treats an absent retention flag as permission. A separate policy preflight cannot replace this check because policy can change between evaluations.
+Capture both `actions` and `rules.d` under `/etc/polkit-1`, `/run/polkit-1`, `/usr/local/share/polkit-1` and the installed build's data directory, normally `/usr/share/polkit-1`. Verify compiled paths and overrides. Include empty directories for absent sources.
 
-The patch exposes challenge metadata only. It does not change policy evaluation, administrator selection, authentication success or temporary-authorization creation.
+Preserve precedence, file order, administrator selection and every denial. Review executable-to-action mappings and reject unsupported or ambiguous mappings before PIN entry. An unexpected action in a callback denies that conversation.
 
-Local agents retain their existing behavior. For managed jobs, rejecting retained challenges before submitting an authentication response prevents this feature from creating a cached grant. The broker neither enumerates nor revokes other authorizations.
+For supported requests, prove that every applicable rule branch and action default returns a non-retained decision.
 
-Process isolation and broker-held pidfds do not substitute for this check. They cannot establish which process representation the authority retained after its own descriptor allocation failed.
+If a retained decision needs changing, replace it at its existing decision point: `AUTH_ADMIN_KEEP` becomes `AUTH_ADMIN`, or `AUTH_SELF_KEEP` becomes `AUTH_SELF`. Preserve its conditions and the preceding rules. Do not silently delete rules.
+
+Arbitrary helper-generated results, external evaluated code or changes to shared evaluator functions require a complete dependency review; otherwise that profile is unsupported. A search for `_KEEP` is not a proof.
+
+The audit found that all three machines already use `auth_admin` for generic pkexec defaults. Their captured JavaScript does not introduce retention for that action.
+
+Version 1 therefore admits the reviewed generic action and its unambiguous executable mappings. Annotated custom actions remain unsupported unless separately enrolled and proved non-retaining.
+
+Retaining policies for unrelated local applications need not be removed. The broker's hardware gate still runs when native policy returns an implicit authorization.
+
+Build a self-contained SquashFS snapshot of the reviewed sources. Enable fs-verity on its backing file and enroll its fs-verity digest in root-owned policy. Reject escaping symlinks and mutable external dependencies.
+
+A root-owned preparer verifies the digest and mounts the image read-only. Service-specific read-only binds cover all eight source directories in stock `polkit.service`, with private mount propagation. Preserve the daemon's existing user, capabilities and hardening.
+
+A read-only bind of live host directories is insufficient because host-side writes would remain visible. The first native milestone must prove image support, digest enforcement and the actual mounts on each supported platform. Unsupported integrity or mount behavior disables remote approval.
+
+Activation starts a fresh stock authority only after all policy binds are installed. Never adopt a previously running live-policy authority or hot-reload another profile into that instance.
+
+Bind remote eligibility to the verified image, service configuration, authority PID/start identity, mount namespace and current system-bus owner. Check that identity before every managed launch and response. An owner change, unexpected namespace, profile mismatch or missing integrity evidence disables remote approval.
+
+Reloads in an admitted authority instance can only reread the same immutable policy. Stock polkit exposes no loaded-policy digest or reload-generation token; file hashes and change notifications alone cannot replace this binding.
+
+Policy-changing updates require an explicit maintenance mode. Persistently disable remote approval, close scopes and settle all outstanding authentication before policy writes or authority replacement.
+
+Then remove the snapshot binds and restart stock polkit into normal live-policy operation through a supervised, quiet service transition. New actions remain available to local applications after the update.
+
+Remote approval stays unavailable until the complete resulting policy is reviewed, captured and activated as a new snapshot. Package hooks must enter this mode before relevant updates, and direct policy edits use the same procedure.
+
+A failed update or reboot preserves the disabled state. Do not leave local applications on a stale snapshot while claiming that new policy is active.
+
+This changes system-wide policy deployment, even though the daemon stays stock. Ordinary local decisions remain those of the captured policy while snapshot mode is active.
+
+If the owner requires unrestricted policy hot reload while remote approvals remain available, this mechanism cannot supply the retention guarantee. Stop for a revised design rather than silently weaken that guarantee. See the [polkit rule semantics](https://polkit.pages.freedesktop.org/polkit/polkit.8.html), [systemd bind mounts](https://www.freedesktop.org/software/systemd/man/latest/systemd.exec.html#BindPaths=) and [fs-verity guarantees](https://docs.kernel.org/filesystems/fsverity.html).
 
 The broker completes at most one authentication conversation for that invocation. Cancellation or expiry prevents a new agent response. A changed process, unrelated cookie, unexpected identity, registration failure or loss of polkitd rejects the affected authentication conversation. After commitment, those failures do not establish that an implicitly authorized invocation could not execute. Remote children must have no desktop-session fallback and no internal terminal agent. The isolated native integration proof below must establish this before production work proceeds.
 
@@ -233,14 +265,18 @@ The first implementation milestone is an isolated native integration proof, not 
 
 1. A root-owned agent can register for the owned `ntw` parent that stock `pkexec` authorizes, receive polkitd's challenge and complete only that process pair's allowed identity and cookie. Prove that the response sender must be root while its UID argument must match the registered `ntw` subject. Test a non-root sender, a UID 0 argument, cross-agent cookies and disallowed identities; each must be rejected.
 2. The child has no desktop-session or textual fallback. Agent death before commitment prevents launch. Death during an agent-dependent challenge refuses that challenge. After commitment, implicit authorization retains the documented possible-execution outcome. None of these failures may select a fallback agent or reach target PAM hardware. A private bus alone does not count as a real setuid/polkit integration test.
-3. A pre-existing temporary authorization or passwordless action cannot skip the broker's hardware-approval gate. Retained self and administrator challenges are rejected before `AuthenticationAgentResponse2`; their non-retained counterparts can complete. Change policy between a preliminary check and the actual challenge: the actual challenge must control the decision. Test missing, malformed and unknown metadata, an unpatched authority, mismatched installed and running builds, authority restart, descriptor exhaustion and service crashes. None may create a managed cached grant or enable fallback. Ordinary local authentication and its existing retention behavior must remain unchanged.
+3. A pre-existing temporary authorization or passwordless action cannot skip the hardware-approval gate. The enrolled profile permits no retained result for a supported managed request. Test all rule branches, unsupported and ambiguous action mappings, external dependencies, all eight source directories and sources absent during enrollment. Change host policy during a pending approval: the snapshot instance must remain unchanged. Enter maintenance mode during pending authentication: writes must wait until it settles, and new remote requests must refuse. Test image corruption, missing fs-verity support, namespace mismatch, authority replacement, descriptor exhaustion, failed updates and reboot. None may create a managed cached grant or enable fallback. Local applications must see newly activated live policy in maintenance mode; unrelated local retention remains unchanged.
 4. Caller real UID, target UID, original arguments, native policy denial, command exit status, stdio and the authentication lock's release point survive the broker-owned launch.
 5. Verified signatures with UP only, UV only, neither flag, a software key, a wrong namespace or a modified invocation are refused. Only the enrolled SK key with both required flags can approve.
 6. Simultaneous reverse requests, cancellation, expiry, process-ID reuse and broker or seat death leave no pending root authorization or hardware access.
 
-If the patched authority and stock `pkexec` integration cannot meet these conditions, stop and revise this design for owner review. Do not compensate with a passwordless rule, weakened PAM configuration, fake cookie, forwarded agent or broadened root SSH access. The explicitly enrolled hardware verifier is the intended new authentication boundary; weakening an existing authentication path is not a substitute.
+If stock polkit with the enrolled policy snapshot and stock `pkexec` cannot meet these conditions, stop and revise this design for owner review. Do not compensate with a passwordless rule, weakened PAM configuration, fake cookie, forwarded agent or broadened root SSH access. The explicitly enrolled hardware verifier is the intended new authentication boundary; weakening an existing authentication path is not a substitute.
 
-Main currently has polkit `127-3`, OpenSSH `10.6p1-2`, and Qt Core/DBus `6.12.0` development interfaces. Other targets need read-only compatibility checks; matching polkit and Qt versions are not assumed. The native service can use the installed Qt DBus interfaces, with a separately pinned OpenSSH-based crypto helper. Runtime Python remains standard-library only.
+The policy audit confirmed installed polkit package `127-3` on all three machines. Main's earlier development check recorded OpenSSH `10.6p1-2` and Qt Core/DBus `6.12.0` interfaces.
+
+Remaining compatibility checks must verify the actual running authority and backend, compiled policy paths, target OpenSSH and Qt interfaces, and SquashFS and fs-verity support. Package versions alone do not establish those properties.
+
+The native service can use Qt DBus interfaces with a separately pinned OpenSSH-based crypto helper. Runtime Python remains standard-library only.
 
 ## Package, enroll and validate without weakening recovery
 
@@ -250,11 +286,11 @@ User tools install through `install.py`. The broker, public-key policy, identity
 
 The installer must reject incompatible user, root, UI and native protocol versions.
 
-The reviewed authority patch is a required root installation artifact, with its source pin and build hashes recorded alongside the broker release.
+Package the policy-image preparer, snapshot manifest, mount configuration and maintenance hooks as explicit root installation artifacts. They require source pins and build hashes, compatible stock polkit build paths, and verified SquashFS and fs-verity support.
 
-Before starting a managed `pkexec`, the broker must verify that both the installed authority and the authority serving the current system-bus name match a supported patched build. This covers the executable and backend code containing the patch. An installed package version alone is insufficient when the running authority predates an upgrade.
+No patched polkit executable or backend library is installed. Check the actual serving authority and mount namespace, not just the installed package version.
 
-Authority owner changes invalidate pending jobs and require compatibility verification again. Unsupported, unpatched or unverifiable authority builds refuse remote privilege approval. They never select a local agent or another authentication path. Packaging and supervision must preserve this refusal through upgrades, restarts and rollback. This design installs no authority update; implementation and rollout retain their review stages.
+Authority owner changes invalidate pending jobs and require profile verification again. Unsupported or unverifiable authority/profile combinations refuse remote privilege approval. They never select a local agent or another authentication path. Root installation and every service restart remain separate supervised rollout steps; this design installs no system configuration.
 
 Enroll each target's broker identity through an already trusted administration channel and review the public pin. Broker identity keys are software keys; this feature creates no new YubiKey credential. If an existing resident handle is missing at a seat, retrieve it only as a separate announced operation under the [security-key rules](../skills/security-keys/SKILL.md).
 
@@ -294,7 +330,9 @@ Rollback first cancels pending requests and closes remote routes explicitly. The
 
 Restore the matched previous user release and remove only this feature's service and enrollment files. Do not remove local PAM, polkit policies or ordinary SSH masters. An older wrapper must not be restored while a caller still believes remote routing is active.
 
-Restore a previous authority package only after closing the feature scopes and stopping its brokers. Verify ordinary local authentication through the supervised rollback procedure. Do not leave a remote-enabled wrapper paired with an unsupported authority.
+After settling authentication, remove only this feature's policy binds, image mounts and update hooks. Restart the stock authority through its normal service configuration so local applications read live policy again.
+
+Verify ordinary local authentication through the supervised rollback procedure. Do not leave a remote-enabled wrapper paired with an unverified authority or policy profile.
 
 ## Separate build approval from rollout
 
