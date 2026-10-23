@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import fcntl
 import json
 import os
 import re
@@ -752,6 +753,47 @@ def test_lifecycle_policy_results_and_separate_fd3_records(tmp_path: Path) -> No
         )
         assert rejected.returncode != 0
         assert rejected.stdout == ""
+
+
+def test_lifecycle_queue_turn_reuse_checks_inode_owner_mode_and_lock(tmp_path: Path) -> None:
+    """Later phases reuse only the released target queue inode, while the first starts empty."""
+    repository = Path(__file__).resolve().parent.parent
+    guest = (repository / "privilege/lab/guest-run.sh").read_text()
+    definitions = tmp_path / "guest-functions.sh"
+    definitions.write_text(guest.split('\ncase "${1:-}" in\n', maxsplit=1)[0])
+    lock = tmp_path / "pkexec.lock"
+    owner = os.getuid()
+
+    def ready(phase: str, expected_uid: int = owner) -> bool:
+        result = subprocess.run(
+            ["bash", "-c", 'source "$1"; lifecycle_queue_turn_ready "$2" "$3" "$4"',
+             "bash", str(definitions), str(lock), phase, str(expected_uid)],
+            capture_output=True,
+            check=False,
+            text=True,
+        )
+        return result.returncode == 0
+
+    assert ready("lifecycle-death")
+    lock.write_text("")
+    lock.chmod(0o600)
+    assert not ready("lifecycle-death")
+    assert not ready("false")
+    assert ready("lifecycle-deny")
+    assert ready("lifecycle-implicit")
+    assert not ready("lifecycle-deny", owner + 1)
+    lock.chmod(0o644)
+    assert not ready("lifecycle-deny")
+    lock.chmod(0o600)
+    with lock.open("r+") as held:
+        fcntl.flock(held.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        assert not ready("lifecycle-deny")
+    lock.unlink()
+    lock.symlink_to(definitions)
+    assert not ready("lifecycle-deny")
+    lock.unlink()
+    lock.mkdir()
+    assert not ready("lifecycle-deny")
 
 
 def test_lifecycle_seed_closes_over_task4_without_scope_test_binaries() -> None:

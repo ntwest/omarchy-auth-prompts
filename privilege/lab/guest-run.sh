@@ -493,6 +493,34 @@ authority_policy_result() {
     esac
 }
 
+lifecycle_queue_turn_ready() {
+    local path=$1 phase=$2 expected_uid=$3
+    [[ $expected_uid =~ ^[0-9]+$ ]] || return 1
+    case $phase in
+        false|admission|lifecycle-death)
+            test ! -e "$path" && test ! -L "$path"
+            ;;
+        lifecycle-deny|lifecycle-implicit)
+            python3 - "$path" "$expected_uid" <<'PY'
+import fcntl
+import os
+import stat
+import sys
+
+try:
+    descriptor = os.open(sys.argv[1], os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    identity = os.fstat(descriptor)
+    if not stat.S_ISREG(identity.st_mode) or identity.st_uid != int(sys.argv[2]) or stat.S_IMODE(identity.st_mode) != 0o600:
+        raise ValueError("queue turn inode is not the expected target file")
+    fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+except (OSError, ValueError):
+    raise SystemExit(1)
+PY
+            ;;
+        *) return 1 ;;
+    esac
+}
+
 lab_relay_native_assertions() {
     local suite=$1 source=$2 check count
     local -a checks
@@ -608,7 +636,7 @@ authority() {
         install --directory --mode 0755 /run/user
         install --directory --owner ntw --group ntw --mode 0700 /run/user/1000
         install --directory --owner ntw --group ntw --mode 0700 /run/user/1000/omarchy-auth-prompts
-        test ! -e /run/user/1000/omarchy-auth-prompts/pkexec.lock
+        lifecycle_queue_turn_ready /run/user/1000/omarchy-auth-prompts/pkexec.lock "$lifecycle_phase" 1000
         if [[ $admission == admission ]]; then
             public_blob=/var/lib/omarchy-privilege-lab/admission-public-blob
             test -s "$public_blob" && test ! -L "$public_blob"
