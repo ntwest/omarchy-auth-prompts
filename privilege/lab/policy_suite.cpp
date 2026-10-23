@@ -5,9 +5,11 @@
 #include <array>
 #include <cstddef>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <string>
 #include <string_view>
+#include <utility>
 
 namespace privilege = omarchy::privilege;
 
@@ -61,7 +63,8 @@ auto usage(const std::string_view program) -> int {
               << " measure <image> <enrollment> <review> | capture <image> <enrollment> <review> |"
                  " activate <image> <enrollment> <review> | activate-forged <image> <enrollment> "
                  "<review> | activate-stale <image> <enrollment> <review> |"
-                 " maintenance\n";
+                 " capture-reboot <image> <enrollment> <review> |"
+                 " activate-reboot <image> <enrollment> <review> | maintenance\n";
     return 64;
 }
 
@@ -97,6 +100,55 @@ auto run_stale(const privilege::ProfileManifest &profile) -> int {
     return 0;
 }
 
+auto capture_fingerprint(const privilege::ProfileManifest &profile) -> std::string {
+    return hex(profile.id.value) + " " + hex(profile.source_tree_digest) + " " +
+           hex(profile.reviewed_non_retention_evidence);
+}
+
+auto save_reboot_capture(const privilege::ProfileManifest &profile) -> int {
+    std::ofstream saved{"/var/lib/omarchy-privilege-lab/captured-before-reboot"};
+    saved << hex(profile.capture_boot_identity.value) << ' ' << profile.capture_epoch << '\n'
+          << capture_fingerprint(profile) << '\n';
+    saved.close();
+    return saved.fail() ? 1 : 0;
+}
+
+auto run_reboot_capture(privilege::ProfileManifest &profile) -> int {
+    std::ifstream saved{"/var/lib/omarchy-privilege-lab/captured-before-reboot"};
+    std::string previous_boot;
+    privilege::PolicyGeneration previous_epoch{};
+    std::string fingerprint;
+    if (!(saved >> previous_boot >> previous_epoch) || previous_boot.size() != 64U) {
+        return 1;
+    }
+    saved.ignore();
+    std::getline(saved, fingerprint);
+    if (fingerprint != capture_fingerprint(profile) ||
+        previous_boot == hex(profile.capture_boot_identity.value) ||
+        previous_epoch != profile.capture_epoch) {
+        return 1;
+    }
+    constexpr std::string_view digits{"0123456789abcdef"};
+    privilege::Bytes boot;
+    for (std::size_t index = 0; index < previous_boot.size(); index += 2U) {
+        const auto high = digits.find(previous_boot[index]);
+        const auto low = digits.find(previous_boot[index + 1U]);
+        if (high == std::string_view::npos || low == std::string_view::npos) {
+            return 1;
+        }
+        boot.push_back(static_cast<std::byte>((high << 4U) | low));
+    }
+    std::cout << "previous_boot=" << previous_boot
+              << " current_boot=" << hex(profile.capture_boot_identity.value) << '\n';
+    profile.capture_boot_identity.value = std::move(boot);
+    const auto stale = privilege::activate_profile(profile);
+    if (stale.has_value() || stale.error() != privilege::Error::denied) {
+        return 1;
+    }
+    std::cout << "reboot_capture_refused=ok unchanged_profile=" << hex(profile.id.value) << '\n';
+    return 0;
+}
+
 } // namespace
 
 auto main(const int argument_count, char *const *const arguments) -> int {
@@ -117,7 +169,8 @@ auto main(const int argument_count, char *const *const arguments) -> int {
     }
     if (argument_count != 5 ||
         (operation != "measure" && operation != "capture" && operation != "activate" &&
-         operation != "activate-forged" && operation != "activate-stale")) {
+         operation != "activate-forged" && operation != "activate-stale" &&
+         operation != "capture-reboot" && operation != "activate-reboot")) {
         return usage(arguments[0]);
     }
     const auto profile_sources = sources(arguments[2], arguments[3], arguments[4]);
@@ -132,6 +185,12 @@ auto main(const int argument_count, char *const *const arguments) -> int {
     auto profile = privilege::capture_profile(profile_sources);
     if (!profile.has_value()) {
         return failure(profile.error());
+    }
+    if (operation == "capture-reboot") {
+        return save_reboot_capture(*profile);
+    }
+    if (operation == "activate-reboot") {
+        return run_reboot_capture(*profile);
     }
     if (operation == "capture") {
         return print_capture(*profile);
@@ -149,6 +208,16 @@ auto main(const int argument_count, char *const *const arguments) -> int {
     auto verified = privilege::verify_instance(*instance);
     if (!verified.has_value()) {
         return failure(verified.error());
+    }
+    auto stale_instance = *instance;
+    stale_instance.broker_boot_identity.value[0] ^= std::byte{0x01U};
+    if (privilege::verify_instance(stale_instance).has_value()) {
+        return 1;
+    }
+    stale_instance = *instance;
+    ++stale_instance.policy_generation;
+    if (privilege::verify_instance(stale_instance).has_value()) {
+        return 1;
     }
     std::cout << "activation=ok pid=" << instance->authority_process.pid
               << " start=" << instance->authority_process.start_identity

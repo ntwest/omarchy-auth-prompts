@@ -506,7 +506,7 @@ auto measured_image(const std::filesystem::path &image) -> Result<ImageMeasureme
         return std::unexpected{Error::denied};
     }
     Sha256 hasher;
-    std::array<unsigned char, 4096> buffer{};
+    std::array<char, 4096> buffer{};
     for (;;) {
         const auto count = ::read(descriptor, buffer.data(), buffer.size());
         if (count < 0) {
@@ -516,8 +516,7 @@ auto measured_image(const std::filesystem::path &image) -> Result<ImageMeasureme
         if (count == 0) {
             break;
         }
-        hasher.update(std::string_view{reinterpret_cast<const char *>(buffer.data()),
-                                       static_cast<std::size_t>(count)});
+        hasher.update(std::string_view{buffer.data(), static_cast<std::size_t>(count)});
     }
     alignas(fsverity_digest) std::array<unsigned char, sizeof(fsverity_digest) + 64U> measurement{};
     // INVARIANT: buffer is aligned and begins with fsverity_digest followed by flexible bytes.
@@ -580,8 +579,9 @@ auto capture_profile(const ProfileSources &sources) -> Result<ProfileManifest> {
     auto actual_source_tree = source_tree_digest(sources);
     auto actual_image = measured_image(sources.image_path);
     auto epoch = profile_epoch();
+    auto boot = current_boot_identity();
     if (!enrollment.has_value() || !actual_source_tree.has_value() || !actual_image.has_value() ||
-        !epoch.has_value()) {
+        !epoch.has_value() || !boot.has_value()) {
         return std::unexpected{Error::unsupported_operation};
     }
     Sha256 review_hasher;
@@ -606,6 +606,7 @@ auto capture_profile(const ProfileSources &sources) -> Result<ProfileManifest> {
         .reviewed_non_retention_evidence = std::move(review_digest),
         .mappings = std::move(enrollment->mappings),
         .capture_epoch = *epoch,
+        .capture_boot_identity = std::move(*boot),
     };
 }
 
@@ -621,6 +622,24 @@ auto measure_profile_image(const std::filesystem::path &image) -> Result<ImageMe
         return std::unexpected{Error::denied};
     }
     return measured_image(image);
+}
+
+auto current_boot_identity() -> Result<BootIdentity> {
+    auto contents = read_regular_file("/proc/sys/kernel/random/boot_id", false);
+    if (!contents.has_value() || contents->size() != 37U || contents->back() != std::byte{'\n'}) {
+        return std::unexpected{Error::unavailable};
+    }
+    for (std::size_t index = 0; index < 36U; ++index) {
+        const auto character =
+            static_cast<char>(std::to_integer<unsigned char>((*contents)[index]));
+        const bool separator = index == 8U || index == 13U || index == 18U || index == 23U;
+        if ((separator && character != '-') || (!separator && hex_value(character) == 0xffU)) {
+            return std::unexpected{Error::invalid_input};
+        }
+    }
+    Sha256 digest;
+    digest.update(*contents);
+    return BootIdentity{.value = digest.finish()};
 }
 
 auto current_profile_epoch() -> Result<PolicyGeneration> {

@@ -35,6 +35,8 @@ _POLICY_CHECKS = frozenset(
         "maintenance_waits_for_auth_not_command",
         "maintenance_uses_live_policy",
         "reenable_requires_new_snapshot",
+        "reboot_requires_fresh_capture",
+        "stock_authentication_pending_observed",
     }
 )
 _CRYPTO_CHECKS = frozenset(
@@ -76,12 +78,16 @@ _POLICY_EVIDENCE_FIELDS = _EVIDENCE_FIELDS | {
     "authority_start_identity",
     "authority_bus_owner",
     "authority_mount_namespace",
+    "previous_boot_identity",
+    "current_boot_identity",
 }
 _POLICY_EVIDENCE_HASH_FIELDS = {
     "profile_image_digest",
     "profile_verity_digest",
     "authority_start_identity",
     "authority_mount_namespace",
+    "previous_boot_identity",
+    "current_boot_identity",
 }
 _SUITE_CHECKS = {
     "bootstrap": _BOOTSTRAP_CHECKS,
@@ -506,6 +512,12 @@ def _read_report(path: Path, suite: str) -> LabReport:
         ):
             raise ValidationError("guest report has invalid evidence")
         evidence[name] = value
+    if (
+        suite == "policy"
+        and report_passed
+        and evidence["previous_boot_identity"] == evidence["current_boot_identity"]
+    ):
+        raise ValidationError("guest reboot evidence has identical boot identities")
     events = tuple(_event(value) for value in events_value)
     if suite != "bootstrap" and (
         len(events) != 1

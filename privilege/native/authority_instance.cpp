@@ -41,6 +41,8 @@ constexpr std::array<std::string_view, policy_source_directory_count> policy_tar
 
 struct RecordedInstance final {
     ProfileId profile;
+    BootIdentity boot;
+    PolicyGeneration generation{};
     ProcessIdentity process;
     NamespaceIdentity mount_namespace{};
     Bytes bus_owner;
@@ -299,7 +301,7 @@ auto bus_owner_pid(const Bytes &owner) -> Result<ProcessId> {
 }
 
 auto parse_instance(const std::string &contents) -> Result<RecordedInstance> {
-    std::array<std::string_view, 13> fields{};
+    std::array<std::string_view, 15> fields{};
     std::size_t line_index{};
     std::size_t cursor{};
     while (cursor < contents.size() && line_index < fields.size()) {
@@ -316,7 +318,7 @@ auto parse_instance(const std::string &contents) -> Result<RecordedInstance> {
     if (line_index != fields.size() || fields[0] != "version=1") {
         return std::unexpected{Error::invalid_input};
     }
-    constexpr std::array<std::string_view, 12> prefixes{
+    constexpr std::array<std::string_view, 14> prefixes{
         "profile=",
         "pid=",
         "start=",
@@ -329,12 +331,16 @@ auto parse_instance(const std::string &contents) -> Result<RecordedInstance> {
         "polkit_package=",
         "authority_executable=",
         "snapshot_image=",
+        "boot_sha256=",
+        "generation=",
     };
     for (std::size_t index = 0U; index < prefixes.size(); ++index) {
         if (!fields[index + 1U].starts_with(prefixes[index])) {
             return std::unexpected{Error::invalid_input};
         }
     }
+    auto boot = parse_hex(fields[13].substr(prefixes[12].size()));
+    auto generation = parse_unsigned(fields[14].substr(prefixes[13].size()));
     auto profile = parse_hex(fields[1].substr(prefixes[0].size()));
     auto pid = parse_unsigned(fields[2].substr(prefixes[1].size()));
     auto start = parse_unsigned(fields[3].substr(prefixes[2].size()));
@@ -347,7 +353,8 @@ auto parse_instance(const std::string &contents) -> Result<RecordedInstance> {
     const std::string_view package_version = fields[10].substr(prefixes[9].size());
     const std::filesystem::path authority_executable{fields[11].substr(prefixes[10].size())};
     const std::filesystem::path snapshot_image{fields[12].substr(prefixes[11].size())};
-    if (!profile.has_value() || !pid.has_value() || !start.has_value() ||
+    if (!boot.has_value() || boot->size() != 32U || !generation.has_value() ||
+        !profile.has_value() || !pid.has_value() || !start.has_value() ||
         !mount_namespace.has_value() || !snapshot.has_value() || !snapshot_verity.has_value() ||
         !snapshot_device.has_value() || !snapshot_inode.has_value() || snapshot->size() != 32U ||
         snapshot_verity->size() != 32U || *snapshot_device == 0U || *snapshot_inode == 0U ||
@@ -365,6 +372,8 @@ auto parse_instance(const std::string &contents) -> Result<RecordedInstance> {
     }
     return RecordedInstance{
         .profile = ProfileId{.value = std::move(*profile)},
+        .boot = BootIdentity{.value = std::move(*boot)},
+        .generation = *generation,
         .process =
             ProcessIdentity{
                 .uid = 0U,
@@ -564,8 +573,9 @@ auto private_service_configuration() -> Result<void> {
 }
 
 auto valid_manifest(const ProfileManifest &manifest) -> bool {
-    return manifest.id.value.size() == 64U && manifest.source_tree_digest.size() == 32U &&
-           manifest.image_digest.size() == 32U && manifest.verity_digest.size() == 32U &&
+    return manifest.capture_boot_identity.value.size() == 32U && manifest.id.value.size() == 64U &&
+           manifest.source_tree_digest.size() == 32U && manifest.image_digest.size() == 32U &&
+           manifest.verity_digest.size() == 32U &&
            manifest.reviewed_non_retention_evidence.size() == 32U && !manifest.mappings.empty();
 }
 
@@ -579,7 +589,8 @@ auto matching_manifest(const ProfileManifest &left, const ProfileManifest &right
            left.source_tree_digest == right.source_tree_digest &&
            left.image_digest == right.image_digest && left.verity_digest == right.verity_digest &&
            left.reviewed_non_retention_evidence == right.reviewed_non_retention_evidence &&
-           left.mappings == right.mappings && left.capture_epoch == right.capture_epoch;
+           left.mappings == right.mappings && left.capture_epoch == right.capture_epoch &&
+           left.capture_boot_identity.value == right.capture_boot_identity.value;
 }
 
 auto recapture_manifest(const ProfileManifest &manifest) -> Result<ProfileManifest> {
@@ -639,6 +650,8 @@ auto run_transition(const std::string_view operation, const ProfileManifest *con
     std::string image_digest;
     std::string verity_digest;
     std::string profile_digest;
+    std::string boot_digest;
+    std::string generation;
     if (operation == "activate") {
         if (manifest == nullptr || manifest->image_path.native().size() > 4096U) {
             return std::unexpected{Error::invalid_input};
@@ -647,6 +660,8 @@ auto run_transition(const std::string_view operation, const ProfileManifest *con
         image_digest = hex_encode(manifest->image_digest);
         verity_digest = hex_encode(manifest->verity_digest);
         profile_digest = hex_encode(manifest->id.value);
+        boot_digest = hex_encode(manifest->capture_boot_identity.value);
+        generation = std::to_string(manifest->capture_epoch);
     }
     auto helper = trusted_transition_helper();
     if (!helper.has_value()) {
@@ -664,8 +679,9 @@ auto run_transition(const std::string_view operation, const ProfileManifest *con
         char *const environment[] = {nullptr};
         if (operation == "activate") {
             char *const arguments[] = {
-                program_name,         activate_operation,    image_path.data(), image_digest.data(),
-                verity_digest.data(), profile_digest.data(), nullptr,
+                program_name,        activate_operation,   image_path.data(),
+                image_digest.data(), verity_digest.data(), profile_digest.data(),
+                boot_digest.data(),  generation.data(),    nullptr,
             };
             (void)::fexecve(*helper, arguments, environment);
         } else {
@@ -770,6 +786,11 @@ auto activate_profile(const ProfileManifest &manifest) -> Result<AuthorityInstan
     if (!record.has_value()) {
         return std::unexpected{Error::denied};
     }
+    if (record->boot.value != recaptured->capture_boot_identity.value ||
+        record->generation != recaptured->capture_epoch) {
+        report_stage("activate_record_boot_epoch");
+        return std::unexpected{Error::denied};
+    }
     if (record->profile.value != recaptured->id.value) {
         report_stage("activate_record_profile");
         return std::unexpected{Error::denied};
@@ -796,8 +817,8 @@ auto activate_profile(const ProfileManifest &manifest) -> Result<AuthorityInstan
     }
     AuthorityInstance instance{
         .profile = record->profile,
-        .broker_boot_identity = BootIdentity{.value = Bytes{}},
-        .policy_generation = 0U,
+        .broker_boot_identity = record->boot,
+        .policy_generation = record->generation,
         .authority_process = record->process,
         .mount_namespace = record->mount_namespace,
         .system_bus_owner = record->bus_owner,
@@ -815,16 +836,24 @@ auto activate_profile(const ProfileManifest &manifest) -> Result<AuthorityInstan
 }
 
 auto verify_instance(const AuthorityInstance &instance) -> Result<void> {
-    if (instance.profile.value.size() != 64U || instance.authority_process.uid != 0U ||
-        instance.authority_process.pid <= 0 || instance.authority_process.start_identity == 0U ||
-        instance.mount_namespace == 0U || instance.system_bus_owner.empty() ||
-        instance.policy_snapshot_digest.size() != 32U ||
+    if (instance.broker_boot_identity.value.size() != 32U || instance.profile.value.size() != 64U ||
+        instance.authority_process.uid != 0U || instance.authority_process.pid <= 0 ||
+        instance.authority_process.start_identity == 0U || instance.mount_namespace == 0U ||
+        instance.system_bus_owner.empty() || instance.policy_snapshot_digest.size() != 32U ||
         instance.policy_snapshot_verity_digest.size() != 32U ||
         instance.policy_snapshot_device == 0U || instance.policy_snapshot_inode == 0U) {
         report_stage("verify_instance_input");
         return std::unexpected{Error::invalid_input};
     }
     auto record = current_record();
+    const auto boot = current_boot_identity();
+    const auto epoch = current_profile_epoch();
+    if (!record.has_value() || !boot.has_value() || !epoch.has_value() ||
+        instance.broker_boot_identity.value != boot->value || record->boot.value != boot->value ||
+        instance.policy_generation != *epoch || record->generation != *epoch) {
+        report_stage("verify_boot_epoch");
+        return std::unexpected{Error::denied};
+    }
     auto start = observed_start_identity(instance.authority_process.pid);
     auto mount_namespace = observed_mount_namespace(instance.authority_process.pid);
     auto host_mount_namespace = observed_mount_namespace(1);

@@ -82,3 +82,76 @@ The active authority exposed every expected path as a read-only SquashFS bind wi
 - GREEN: `OMARCHY_AUTH_PROMPTS_TEST=1 uv run pytest -q tests/test_privilege_lab.py tests/test_privilege_policy_image.py` → `35 passed, 5 skipped in 0.08s`.
 
 No suppression, warning disablement, or gate override was added. The lab-specific command log and serial evidence are retained in `task-2-lab-report.md`; its guest helper and runner are owned by the lab worker. The initial result sections above remain as historical retractions, not current evidence.
+
+## Round 4: boot binding and observed pending authentication
+
+Status: implementation and guest proof are ready for independent review. This section supersedes
+round 3's claims about pending authentication and reboot safety. The earlier 13-check run did not
+exercise a pending authentication request and did not bind captures to the current boot.
+
+`ProfileManifest.capture_boot_identity` now contains SHA-256 of the validated Linux boot UUID from
+`/proc/sys/kernel/random/boot_id`, including its terminal newline. Activation compares it with a
+fresh capture. The root-owned authority record now has 15 fields: the previous 13, followed by
+`boot_sha256` and `generation`. The helper receives both values as fixed positional arguments and
+checks them against the current boot and persistent profile epoch. `AuthorityInstance` now carries
+those real values in its existing boot and generation fields. Every verification compares the
+instance, record, and current boot/epoch. The snapshot drop-in lives under `/run/systemd/system`,
+so reboot does not restore it. The image reader uses a `char` buffer, eliminating the reported cast.
+
+The guest fixture registers a native sd-bus authentication agent for its owned UID 1000 launcher.
+Stock `pkexec` requests `AUTH_ADMIN`; stock Polkit sends `BeginAuthentication` from its pinned unique
+D-Bus owner. The fixture keeps that method pending until the test releases it. The root response
+uses `AuthenticationAgentResponse2` with subject UID 1000 and the offered root identity. It does
+not use a host credential, authenticator, PAM change, or replacement Polkit binary.
+
+The maintenance contract uses `/run/omarchy-privilege/authentication.lock`, a root-owned 0600 file
+under a root-owned 0700 directory. A future broker must hold a shared lease before admission,
+verify enabled state and the authority while holding it, and retain it until authentication has
+settled. It must release it before waiting for command exit. The fixed helper writes persistent
+maintenance state and advances the epoch before taking the exclusive lease and restarting Polkit.
+The lab agent holds a real shared lease through its pending D-Bus exchange and releases it only
+after the authorized root command has started. Task 5 must integrate that same lifetime contract;
+the software fixture is guest-only and must not enter production artifacts.
+
+### Round 4 RED observations
+
+- Adding the boot test first made `cmake --build --preset gate`, from `privilege/native`, fail with
+  four errors: missing `current_boot_identity` and `ProfileManifest.capture_boot_identity`.
+- Adding the two new required checks and boot evidence first made
+  `OMARCHY_AUTH_PROMPTS_TEST=1 uv run pytest -q tests/test_privilege_policy_image.py` fail all six
+  existing tests with `guest report has invalid checks`. A new equal-boot negative test then
+  failed with `DID NOT RAISE ValidationError`; it now rejects equal and malformed boot evidence.
+- The first actual two-boot VM proved stale-capture refusal and reached a real pending
+  `BeginAuthentication`, with maintenance blocked. Its software response failed with error -5
+  because UID 0 was supplied as the cookie owner. Stock Polkit 127 binds that cookie to the
+  registered subject's UID 1000. An attempted textual correction missed a formatted line, so an
+  extra run still used 0. The corrected and rebuilt fixture uses 1000; later runs accepted it.
+  The initial diagnostic serial remains at `.privilege-build/serial/policy-round4-red-cookie.log`.
+- Strict tidy caught missing direct includes and unnecessary stream flush syntax in the new
+  fixture; those were fixed without suppressions. The added early root check initially changed
+  the existing host refusal exit code from 69 to 1; moving it after the guest identity checks
+  restored that contract. ShellCheck also caught a negated standalone reboot assertion; the
+  final version uses an explicit failing branch.
+
+### Round 4 GREEN verification
+
+- `make gate-privilege` passed format, strict build, all eight strict clang-tidy invocations, and
+  CTest: `100% tests passed, 0 tests failed out of 3`.
+- `make gate` returned Ruff `All checks passed!` and basedpyright
+  `0 errors, 0 warnings, 0 notes`.
+- `OMARCHY_AUTH_PROMPTS_TEST=1 uv run pytest -q tests/test_privilege_lab.py tests/test_privilege_policy_image.py`
+  returned `37 passed, 5 skipped`.
+- `shellcheck privilege/lab/{guest-run.sh,run.sh,policy-transition}`, `git diff --check`, and
+  `check_suppressions.sh --changed-since 983b169 .` exited 0. No suppression or warning disablement
+  was added. CMake and the existing gate include the new fixture under the same strict policy.
+- The resolver reported `config: gate=explicit tidy=shipped format=.clang-format std=23 exceptions=unknown overrides=0`.
+  The resolved steps remain `./gate.sh format`, `./gate.sh lint`, and `./gate.sh test`; there were
+  no resolver notes or applied overrides. The lint step uses the existing shipped strict-tidy file.
+- `OMARCHY_PRIVILEGE_LAB=1 privilege/lab/run.sh policy` exited 0 after two offline boots. The final
+  report has all 15 checks true and was accepted through the public `PrivilegeVM` report parser.
+  The source SHA-256 is `bf6ec8f5cb5f635597fb9fe04ac28dcd15adce4417c6dd28d2561c7721e5e792`.
+  The runner now refuses a source change during preparation or proof, preventing a report from
+  attributing observations to a later script edit.
+
+Full repository integration testing and independent review remain with the controller. This
+checkpoint does not claim those steps ran or authorize a live rollout.

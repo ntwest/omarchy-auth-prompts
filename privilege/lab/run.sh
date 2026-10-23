@@ -16,6 +16,11 @@ repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd -P)
 lab="$repo/privilege/lab"
 build="$repo/.privilege-build"
 "$lab/prepare.sh"
+source_hash=$(sha256sum "$lab/guest-run.sh" | awk '{print $1}')
+grep -q "OMARCHY_PRIVILEGE_LAB guest_source_sha256=$source_hash" "$build/serial/prepare.log" || {
+    printf 'guest source changed during preparation; refusing stale proof\n' >&2
+    exit 70
+}
 
 make_private_dir() {
     install --directory --mode 0700 "$1"
@@ -53,6 +58,7 @@ if [[ $suite == policy ]]; then
     policy_suite="$repo/.privilege-build/native/privilege_policy_suite"
     test -x "$policy_suite"
     cp -- "$policy_suite" "$seed_dir/policy-suite"
+    cp -- "$build/native/privilege_pending_auth_agent" "$seed_dir/pending-auth-agent"
     cp -- "$lab/policy-transition" "$seed_dir/policy-transition"
 fi
 touch "$seed_dir/omarchy-privilege-lab-$suite"
@@ -63,7 +69,7 @@ if [[ $suite == crypto ]]; then
 else
     policy_inputs=()
     if [[ $suite == policy ]]; then
-        policy_inputs=("$seed_dir/policy-suite" "$seed_dir/policy-transition")
+        policy_inputs=("$seed_dir/policy-suite" "$seed_dir/policy-transition" "$seed_dir/pending-auth-agent")
     fi
     xorriso -as mkisofs -quiet -volid cidata -joliet -rock -output "$seed" "$seed_dir/meta-data" \
         "$seed_dir/user-data" "${policy_inputs[@]}" "$seed_dir/omarchy-privilege-lab-$suite"
@@ -75,7 +81,17 @@ accel=(-accel "tcg,thread=multi")
 if [[ -r /dev/kvm && -w /dev/kvm ]]; then
     accel=(-accel kvm)
 fi
-timeout --foreground 600 qemu-system-x86_64 -machine q35,usb=off -smbios type=1,manufacturer=Omarchy,product=PrivilegeLab,serial=omarchy-privilege-lab-v1 "${accel[@]}" -m 4096 -smp 2 -display none -monitor none -no-reboot -serial "file:$serial" -drive "file=$build/images/privilege-lab-overlay.qcow2,format=qcow2,if=none,id=lab_root" -device virtio-blk-pci,drive=lab_root,bootindex=0 -drive "file=$build/images/privilege-lab-data.raw,format=raw,if=none,id=lab_data" -device virtio-blk-pci,drive=lab_data,serial=omarchy-lab-data -drive "file=$seed,format=raw,media=cdrom,readonly=on" -nic none
+boot_proof() {
+    local serial=$1
+    timeout --foreground 600 qemu-system-x86_64 -machine q35,usb=off -smbios type=1,manufacturer=Omarchy,product=PrivilegeLab,serial=omarchy-privilege-lab-v1 "${accel[@]}" -m 4096 -smp 2 -display none -monitor none -no-reboot -serial "file:$serial" -drive "file=$build/images/privilege-lab-overlay.qcow2,format=qcow2,if=none,id=lab_root" -device virtio-blk-pci,drive=lab_root,bootindex=0 -drive "file=$build/images/privilege-lab-data.raw,format=raw,if=none,id=lab_data" -device virtio-blk-pci,drive=lab_data,serial=omarchy-lab-data -drive "file=$seed,format=raw,media=cdrom,readonly=on" -nic none
+}
+boot_proof "$serial"
+if [[ $suite == policy ]] && grep -q 'OMARCHY_PRIVILEGE_LAB policy reboot_required' "$serial"; then
+    reboot_serial="$build/serial/policy-after-reboot.log"
+    : >"$reboot_serial"
+    boot_proof "$reboot_serial"
+    cat "$reboot_serial" >>"$serial"
+fi
 
 setuid=false
 isolation=false
@@ -88,7 +104,10 @@ fi
 passed=false
 if [[ $setuid == true && $isolation == true && $verity == true ]]; then passed=true; fi
 image_hash=$(sha256sum "$build/images/$(awk -F ' = ' '$1 == "filename" { print substr($2, 2, length($2)-2) }' "$lab/image.lock")" | awk '{print $1}')
-source_hash=$(sha256sum "$lab/guest-run.sh" | awk '{print $1}')
+test "$source_hash" = "$(sha256sum "$lab/guest-run.sh" | awk '{print $1}')" || {
+    printf 'guest source changed during proof; report not accepted\n' >&2
+    exit 70
+}
 qemu_hash=$(sha256sum "$(command -v qemu-system-x86_64)" | awk '{print $1}')
 qemu_package_hash=$(sha256sum "$build/downloads/qemu-img-11.1.2-1-x86_64.pkg.tar.zst" | awk '{print $1}')
 package_hash=$(sed -n 's/.*OMARCHY_PRIVILEGE_LAB package_sha256=\([0-9a-f]\{64\}\).*/\1/p' "$build/serial/prepare.log" | head -n 1)
@@ -148,6 +167,8 @@ policy_checks=(
     maintenance_waits_for_auth_not_command
     maintenance_uses_live_policy
     reenable_requires_new_snapshot
+    reboot_requires_fresh_capture
+    stock_authentication_pending_observed
 )
 policy_passed=true
 policy_json=''
@@ -166,7 +187,9 @@ authority_pid=$(sed -n 's/.*authority_pid=\([1-9][0-9]*\).*/\1/p' "$serial" | ta
 authority_start_identity=$(sed -n 's/.*authority_start_identity=\([0-9a-f]\{64\}\).*/\1/p' "$serial" | tail -n 1)
 authority_bus_owner=$(sed -n 's/.*authority_bus_owner=\(:[0-9]*\.[0-9]*\).*/\1/p' "$serial" | tail -n 1)
 authority_mount_namespace=$(sed -n 's/.*authority_mount_namespace=\([0-9a-f]\{64\}\).*/\1/p' "$serial" | tail -n 1)
-printf '{"version":1,"passed":%s,"checks":{%s},"events":[{"phase":"policy","request_id":"policy-v1","outcome":"%s"}],"evidence":{"image_sha256":"%s","guest_source_sha256":"%s","qemu_sha256":"%s","qemu_package_sha256":"%s","polkit_package_sha256":"%s","polkit_package_source_url":"https://archive.archlinux.org/packages/p/polkit/polkit-127-3-x86_64.pkg.tar.zst","polkit_package_signature_status":"verified","polkit_package_signer":"%s","profile_image_digest":"%s","profile_verity_digest":"%s","authority_pid":"%s","authority_start_identity":"%s","authority_bus_owner":"%s","authority_mount_namespace":"%s"}}\n' "$policy_passed" "$policy_json" "$policy_outcome" "$image_hash" "$source_hash" "$qemu_hash" "$qemu_package_hash" "$package_hash" "$package_signer" "$profile_image_digest" "$profile_verity_digest" "$authority_pid" "$authority_start_identity" "$authority_bus_owner" "$authority_mount_namespace" >"$build/reports/policy.json"
+previous_boot_identity=$(sed -n 's/.*previous_boot=\([0-9a-f]\{64\}\) current_boot=.*/\1/p' "$serial" | tail -n 1)
+current_boot_identity=$(sed -n 's/.*current_boot=\([0-9a-f]\{64\}\).*/\1/p' "$serial" | tail -n 1)
+printf '{"version":1,"passed":%s,"checks":{%s},"events":[{"phase":"policy","request_id":"policy-v1","outcome":"%s"}],"evidence":{"image_sha256":"%s","guest_source_sha256":"%s","qemu_sha256":"%s","qemu_package_sha256":"%s","polkit_package_sha256":"%s","polkit_package_source_url":"https://archive.archlinux.org/packages/p/polkit/polkit-127-3-x86_64.pkg.tar.zst","polkit_package_signature_status":"verified","polkit_package_signer":"%s","profile_image_digest":"%s","profile_verity_digest":"%s","authority_pid":"%s","authority_start_identity":"%s","authority_bus_owner":"%s","authority_mount_namespace":"%s","previous_boot_identity":"%s","current_boot_identity":"%s"}}\n' "$policy_passed" "$policy_json" "$policy_outcome" "$image_hash" "$source_hash" "$qemu_hash" "$qemu_package_hash" "$package_hash" "$package_signer" "$profile_image_digest" "$profile_verity_digest" "$authority_pid" "$authority_start_identity" "$authority_bus_owner" "$authority_mount_namespace" "$previous_boot_identity" "$current_boot_identity" >"$build/reports/policy.json"
 if [[ $policy_passed != true ]]; then
     printf 'policy proof failed; inspect %s\n' "$serial" >&2
     exit 70

@@ -6,7 +6,8 @@ import json
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from privilege_lab import PrivilegeVM
+import pytest
+from privilege_lab import PrivilegeVM, ValidationError
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -30,6 +31,8 @@ POLICY_CHECKS = frozenset(
         "maintenance_waits_for_auth_not_command",
         "maintenance_uses_live_policy",
         "reenable_requires_new_snapshot",
+        "reboot_requires_fresh_capture",
+        "stock_authentication_pending_observed",
     }
 )
 
@@ -62,6 +65,8 @@ def write_policy_report(path: Path, checks: Mapping[str, bool]) -> None:
         "authority_start_identity": "7" * 64,
         "authority_bus_owner": ":1.42",
         "authority_mount_namespace": "8" * 64,
+        "previous_boot_identity": "9" * 64,
+        "current_boot_identity": "a" * 64,
     }
     path.write_text(
         json.dumps(
@@ -124,3 +129,15 @@ def test_update_waits_for_auth_not_command_runtime(tmp_path: Path) -> None:
     policy = policy_report(tmp_path, {"maintenance_waits_for_auth_not_command": True})
 
     assert policy.checks["maintenance_waits_for_auth_not_command"]
+
+
+@pytest.mark.parametrize("old_boot", ["a" * 64, "invalid"])
+def test_reboot_evidence_requires_distinct_valid_boots(tmp_path: Path, old_boot: str) -> None:
+    """A passing reboot proof must identify two different real boot measurements."""
+    report_path = tmp_path / "policy.json"
+    write_policy_report(report_path, {})
+    report_path.write_text(
+        report_path.read_text(encoding="utf-8").replace("9" * 64, old_boot), encoding="utf-8"
+    )
+    with pytest.raises(ValidationError):
+        PrivilegeVM(transport=PolicyFixtureTransport(report_path)).run_suite("policy")

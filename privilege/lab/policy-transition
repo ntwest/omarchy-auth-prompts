@@ -2,12 +2,17 @@
 # Guest-only lifecycle adapter for privilege_policy_suite. Its argv is fixed by fexecve.
 set -euo pipefail
 
+test "$(/usr/bin/id -u)" = 0
+test "$(/usr/bin/cat /sys/class/dmi/id/product_name)" = PrivilegeLab
+test "$(/usr/bin/cat /etc/omarchy-privilege-lab-guest)" = omarchy-privilege-lab-v1
+
 exec >/run/omarchy-privilege-policy-transition.log 2>&1
 
 readonly image_root=/run/omarchy-policy-image
-readonly dropin=/etc/systemd/system/polkit.service.d/50-omarchy-policy-snapshot.conf
+readonly dropin=/run/systemd/system/polkit.service.d/50-omarchy-policy-snapshot.conf
 readonly instance=/run/omarchy-privilege/authority-instance-v1
 readonly mode=/var/lib/omarchy-privilege/mode
+readonly auth_lock=/run/omarchy-privilege/authentication.lock
 readonly profile_epoch=/var/lib/omarchy-privilege/profile-epoch
 
 authority_values() {
@@ -21,7 +26,7 @@ authority_values() {
 }
 
 write_snapshot_dropin() {
-    /usr/bin/install --directory --mode 0755 /etc/systemd/system/polkit.service.d
+    /usr/bin/install --directory --mode 0755 /run/systemd/system/polkit.service.d
     /usr/bin/tee "$dropin" >/dev/null <<EOF
 [Service]
 PrivateMounts=yes
@@ -39,10 +44,17 @@ EOF
 
 activate() {
     local image=$1 image_digest=$2 verity_digest=$3 profile=$4 owner pid start mount_namespace
-    local snapshot_device snapshot_inode
+    local snapshot_device snapshot_inode boot=$5 generation=$6 current_boot current_generation=0
+    test "$(/usr/bin/id -u)" = 0
+    current_boot=$(/usr/bin/sha256sum /proc/sys/kernel/random/boot_id)
+    current_boot=${current_boot%% *}
+    if test -e "$profile_epoch"; then read -r current_generation <"$profile_epoch"; fi
+    [[ $boot == "$current_boot" && $generation == "$current_generation" ]]
     [[ $image == /mnt/omarchy-privilege-lab-data/policy.squashfs ]]
     [[ $image_digest =~ ^[0-9a-f]{64}$ && $verity_digest =~ ^[0-9a-f]{64}$ && $profile =~ ^[0-9a-f]{128}$ ]]
     /usr/bin/install --directory --mode 0700 "$image_root" /run/omarchy-privilege /var/lib/omarchy-privilege
+    touch "$auth_lock"
+    /usr/bin/chmod 0600 "$auth_lock"
     /usr/bin/mountpoint -q "$image_root" || /usr/bin/mount -o ro,loop "$image" "$image_root"
     write_snapshot_dropin
     /usr/bin/systemctl daemon-reload
@@ -51,7 +63,7 @@ activate() {
     snapshot_device=$(/usr/bin/stat --format='%d' "$image")
     snapshot_inode=$(/usr/bin/stat --format='%i' "$image")
     [[ $snapshot_device =~ ^[1-9][0-9]*$ && $snapshot_inode =~ ^[1-9][0-9]*$ ]]
-    /usr/bin/printf 'version=1\nprofile=%s\npid=%s\nstart=%s\nmount_namespace=%s\nbus_owner=%s\nsnapshot_sha256=%s\nsnapshot_verity_sha256=%s\nsnapshot_device=%s\nsnapshot_inode=%s\npolkit_package=127-3\nauthority_executable=/usr/lib/polkit-1/polkitd\nsnapshot_image=/mnt/omarchy-privilege-lab-data/policy.squashfs\n' "$profile" "$pid" "$start" "$mount_namespace" "$owner" "$image_digest" "$verity_digest" "$snapshot_device" "$snapshot_inode" >"$instance"
+    /usr/bin/printf 'version=1\nprofile=%s\npid=%s\nstart=%s\nmount_namespace=%s\nbus_owner=%s\nsnapshot_sha256=%s\nsnapshot_verity_sha256=%s\nsnapshot_device=%s\nsnapshot_inode=%s\npolkit_package=127-3\nauthority_executable=/usr/lib/polkit-1/polkitd\nsnapshot_image=/mnt/omarchy-privilege-lab-data/policy.squashfs\nboot_sha256=%s\ngeneration=%s\n' "$profile" "$pid" "$start" "$mount_namespace" "$owner" "$image_digest" "$verity_digest" "$snapshot_device" "$snapshot_inode" "$boot" "$generation" >"$instance"
     /usr/bin/chmod 0600 "$instance"
     /usr/bin/printf 'enabled\n' >"$mode"
     /usr/bin/chmod 0600 "$mode"
@@ -83,13 +95,13 @@ activate() {
 }
 
 maintenance() {
-    local previous_epoch=0 next_epoch
+    local previous_epoch=0 next_epoch maximum_epoch=9223372036854775806
     /usr/bin/install --directory --mode 0700 /var/lib/omarchy-privilege
     if test -e "$profile_epoch"; then
         read -r previous_epoch <"$profile_epoch"
     fi
     [[ $previous_epoch =~ ^[0-9]+$ ]]
-    if ((${#previous_epoch} > 19)) || [[ ${#previous_epoch} -eq 19 && $previous_epoch > 9223372036854775806 ]]; then
+    if ((${#previous_epoch} > 19)) || [[ ${#previous_epoch} -eq 19 && ${previous_epoch}x > ${maximum_epoch}x ]]; then
         exit 65
     fi
     next_epoch=$((previous_epoch + 1))
@@ -100,6 +112,12 @@ maintenance() {
     /usr/bin/cat "$profile_epoch"
     /usr/bin/printf 'maintenance\n' >"$mode"
     /usr/bin/chmod 0600 "$mode"
+    # The broker/fixture holds a shared lease from admission through authorization.
+    # Disable admission first, then settle those leases, never the command runtime.
+    if test -e "$auth_lock"; then
+        exec 9<>"$auth_lock"
+        /usr/bin/flock --exclusive 9
+    fi
     /usr/bin/rm -f -- "$dropin" "$instance"
     /usr/bin/systemctl daemon-reload
     /usr/bin/systemctl restart polkit.service
@@ -110,8 +128,8 @@ maintenance() {
 
 case "${1:-}" in
     activate)
-        (($# == 5)) || exit 64
-        activate "$2" "$3" "$4" "$5"
+        (($# == 7)) || exit 64
+        activate "$2" "$3" "$4" "$5" "$6" "$7"
         ;;
     maintenance)
         (($# == 1)) || exit 64

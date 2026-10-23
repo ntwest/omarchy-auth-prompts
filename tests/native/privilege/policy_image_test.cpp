@@ -32,6 +32,17 @@ auto profile_sources() -> privilege::ProfileSources {
 } // namespace
 
 auto main() -> int {
+    const auto boot = privilege::current_boot_identity();
+    const auto same_boot = privilege::current_boot_identity();
+    if (!boot.has_value() || !same_boot.has_value() || boot->value.size() != 32U ||
+        boot->value != same_boot->value) {
+        return 1;
+    }
+    privilege::ProfileManifest captured{};
+    captured.capture_boot_identity = *boot;
+    if (captured.capture_boot_identity.value != boot->value) {
+        return 1;
+    }
     auto sources = profile_sources();
     if (privilege::capture_profile(sources).has_value()) {
         return 1;

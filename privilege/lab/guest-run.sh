@@ -15,11 +15,16 @@ require_lab_guest() {
         printf 'refusing an unexpected guest DMI identity\n' >&2
         exit 69
     }
+    test "$(id -u)" = 0 || {
+        printf 'refusing guest operations without root\n' >&2
+        exit 69
+    }
 }
 
 guest_data_device() {
     local data_device=/dev/disk/by-id/virtio-omarchy-lab-data
     require_lab_guest
+    test "$(id -u)" = 0
     udevadm settle --timeout=30
     test -b "$data_device"
     udevadm info --query=property --name "$data_device" | grep -qx 'ID_SERIAL=omarchy-lab-data'
@@ -64,6 +69,7 @@ prepare() {
     test "$(id -u ntw)" = "1000"
     data_device=$(guest_data_device)
     mkfs.ext4 -F -q -O verity "$data_device"
+    rm -f /var/lib/omarchy-privilege-lab/resume-policy /var/lib/omarchy-privilege-lab/captured-before-reboot
     tune2fs -l "$data_device" | grep -Eq '^Filesystem features:.*\<verity\>'
     install --directory --mode 0755 /usr/local/libexec /etc/polkit-1/rules.d
     install --mode 0755 /dev/stdin /usr/local/libexec/omarchy-privilege-lab-id-u <<'EOF'
@@ -254,6 +260,8 @@ stage_policy_from_seed() {
     local seed_mount=$1
     test -f "$seed_mount/policy-suite"
     test -f "$seed_mount/policy-transition"
+    test -f "$seed_mount/pending-auth-agent"
+    install --mode 0755 "$seed_mount/pending-auth-agent" /usr/local/libexec/privilege_pending_auth_agent
     install --directory --mode 0755 /usr/lib/omarchy-privilege
     install --mode 0755 "$seed_mount/policy-suite" /usr/local/libexec/privilege_policy_suite
     install --owner root --group root --mode 0755 "$seed_mount/policy-transition" \
@@ -279,17 +287,30 @@ policy() {
     local image=/mnt/omarchy-privilege-lab-data/policy.squashfs
     local dropin=/etc/systemd/system/polkit.service.d/50-omarchy-policy-snapshot.conf
     local directory relative source target symlink target_path source_real image_digest verity_digest
-    local owner pid start_identity mount_namespace host_edit_uid sleep_pid live_uid native_suite
+    local owner pid start_identity mount_namespace sleep_pid live_uid native_suite maintenance_pid
+    local resumed=false
     local enrollment review source_digest review_digest capture_output recapture_output activation_output invalid_enrollment invalid_error
     local absent_directory escaping_symlink_error retaining_error ambiguous_error ambiguous_enrollment stale_error stale_output kernel_release
     require_lab_guest
-    trap 'emit "policy error line=$LINENO"' ERR
+    test "$(id -u)" = 0
+    trap 'emit "policy error line=$LINENO"; cat /run/omarchy-privilege-lab-auth/agent.log /run/omarchy-privilege-policy-transition.log 2>/dev/null || true; systemctl poweroff' ERR
+    native_suite=/usr/local/libexec/privilege_policy_suite
+    enrollment=/etc/omarchy-privilege/policy-enrollment-v1
+    review=/etc/omarchy-privilege/policy-review-v1
     kernel_release=$(uname -r)
     emit "kernel_release=$kernel_release"
     test -f /var/lib/omarchy-privilege-lab-prepared
     test "$(pacman -Q polkit | awk '{print $2}')" = 127-3
     test "$(id -u ntw)" = 1000
-    rm -f -- "$dropin"
+    # Observe the reboot state before any cleanup or service restart can hide it.
+    if test -f /var/lib/omarchy-privilege-lab/resume-policy; then
+        test ! -e /run/omarchy-privilege/authority-instance-v1
+        test ! -e "$dropin"
+        test ! -e /run/systemd/system/polkit.service.d/50-omarchy-policy-snapshot.conf
+        if mountpoint -q "$image_root"; then return 1; fi
+        emit "reboot_did_not_restore_snapshot_authority"
+    fi
+    rm -f -- "$dropin" /run/systemd/system/polkit.service.d/50-omarchy-policy-snapshot.conf
     systemctl daemon-reload
     systemctl restart polkit.service
     mountpoint -q "$image_root" && umount "$image_root"
@@ -306,7 +327,10 @@ policy() {
 EOF
     install --mode 0755 /dev/stdin /usr/local/libexec/omarchy-privilege-lab-sleep <<'EOF'
 #!/usr/bin/env bash
-exec /usr/bin/sleep 5
+test "$(id -u)" = 0
+printf 'root command started\n' >/run/omarchy-privilege-lab-auth/command-started
+while ! test -f /run/omarchy-privilege-lab-auth/finish-command; do sleep 0.05; done
+printf 'root command finished\n' >/run/omarchy-privilege-lab-auth/command-finished
 EOF
     install --mode 0644 /dev/stdin /usr/share/polkit-1/actions/org.omarchy.privilege-lab.sleep.policy <<'EOF'
 <?xml version="1.0" encoding="UTF-8"?>
@@ -315,8 +339,11 @@ EOF
     install --mode 0644 /dev/stdin /etc/polkit-1/rules.d/48-omarchy-privilege-lab-sleep.rules <<'EOF'
 polkit.addRule(function(action, subject) {
     if (action.id == "org.omarchy.privilege-lab.sleep" && subject.user == "ntw") {
-        return polkit.Result.YES;
+        return polkit.Result.AUTH_ADMIN;
     }
+});
+polkit.addAdminRule(function(action, subject) {
+    if (action.id == "org.omarchy.privilege-lab.sleep") { return ["unix-user:root"]; }
 });
 EOF
     install --mode 0644 /dev/stdin /usr/local/share/polkit-1/actions/org.omarchy.privilege-lab.retained.policy <<'EOF'
@@ -326,6 +353,17 @@ EOF
     install --directory --mode 0700 "$data_mount" "$image_root" /var/lib/omarchy-privilege-lab
     data_device=$(guest_data_device)
     mount "$data_device" "$data_mount"
+    if test -f /var/lib/omarchy-privilege-lab/resume-policy; then
+        resumed=true
+        test ! -e /run/omarchy-privilege/authority-instance-v1
+        image_digest=$(sha256sum "$image" | awk '{print $1}')
+        verity_digest=$(fsverity measure "$image" | grep -Eo '[0-9a-f]{64}' | tail -n 1)
+        "$native_suite" activate-reboot "$image" "$enrollment" "$review"
+        test ! -e /run/omarchy-privilege/authority-instance-v1
+        emit "reboot_requires_fresh_capture passed"
+        rm -f /var/lib/omarchy-privilege-lab/resume-policy
+    else
+        rm -f /etc/polkit-1/rules.d/00-live-host-edit.rules /etc/polkit-1/rules.d/98-live-host-edit.rules
     rm -rf -- "$snapshot_root"
     rm -f -- "$image"
     install --directory --mode 0700 "$snapshot_root"
@@ -434,6 +472,8 @@ EOF
     fi
     printf '%s\n' "$stale_output" | grep -qx 'stale_capture_refused=ok'
     emit "reenable_requires_new_snapshot passed"
+    "$native_suite" capture-reboot "$image" "$enrollment" "$review"
+    fi
     if ! activation_output=$("$native_suite" activate "$image" "$enrollment" "$review"); then
         cat /run/omarchy-privilege-policy-transition.log >&2 || true
         systemctl status polkit.service --no-pager >&2 || true
@@ -441,36 +481,76 @@ EOF
         return 1
     fi
     [[ $activation_output =~ ^activation=ok\ pid=[1-9][0-9]*\ start=[1-9][0-9]*\ mount_namespace=[1-9][0-9]*\ bus_owner=:[0-9]+\.[0-9]+$ ]]
+    if [[ $resumed == false ]]; then
+        touch /var/lib/omarchy-privilege-lab/resume-policy
+        emit "policy reboot_required"
+        return 0
+    fi
     read -r owner pid start_identity mount_namespace < <(policy_authority_identity)
     for directory in $(policy_source_directories); do
         test "$(nsenter --target "$pid" --mount -- findmnt --noheadings --output FSTYPE --target "$directory" | tr -d '[:space:]')" = squashfs
     done
     nsenter --target "$pid" --mount -- /usr/bin/pkaction --action-id org.omarchy.privilege-lab.retained --verbose | grep -q 'retained local action'
     emit "unrelated_retained_local_actions_preserved passed"
-    host_edit_uid=$(runuser -u ntw -- /usr/bin/pkexec --disable-internal-agent /usr/local/libexec/omarchy-privilege-lab-id-u)
-    test "$host_edit_uid" = 0
-    install --mode 0644 /dev/stdin /etc/polkit-1/rules.d/98-live-host-edit.rules <<'EOF'
-polkit.addRule(function(action, subject) {
-    if (action.id == "org.omarchy.privilege-lab.id-u") {
-        return polkit.Result.NO;
-    }
-});
-EOF
-    test "$(runuser -u ntw -- /usr/bin/pkexec --disable-internal-agent /usr/local/libexec/omarchy-privilege-lab-id-u)" = 0
     if runuser -u ntw -- /usr/bin/pkexec --disable-internal-agent /usr/local/libexec/omarchy-privilege-lab-id-u denied; then
         emit "policy_denials_and_admins_survive failed"
         return 1
     fi
     pkaction --action-id org.omarchy.privilege-lab.denied --verbose >&2
     pkaction --action-id org.omarchy.privilege-lab.denied --verbose | grep -q auth_admin
-    runuser -u ntw -- /usr/bin/pkexec --disable-internal-agent /usr/local/libexec/omarchy-privilege-lab-sleep &
+    rm -rf /run/omarchy-privilege-lab-auth
+    install --directory --mode 0700 /run/omarchy-privilege-lab-auth
+    : >/run/omarchy-privilege-lab-auth/.nobackup
+    /usr/local/libexec/privilege_pending_auth_agent >/run/omarchy-privilege-lab-auth/agent.log 2>&1 &
     sleep_pid=$!
-    sleep 1
-    "$native_suite" maintenance | grep -qx 'maintenance=ok'
+    for _ in {1..400}; do
+        test -f /run/omarchy-privilege-lab-auth/pending && break
+        kill -0 "$sleep_pid"
+        sleep 0.025
+    done
+    test -f /run/omarchy-privilege-lab-auth/pending
+    test ! -e /run/omarchy-privilege-lab-auth/command-started
+    grep -q '^BeginAuthentication action=org.omarchy.privilege-lab.sleep sender=' /run/omarchy-privilege-lab-auth/agent.log
+    emit "stock_authentication_pending_observed passed"
+    install --mode 0644 /dev/stdin /etc/polkit-1/rules.d/00-live-host-edit.rules <<'EOF'
+polkit.addRule(function(action, subject) {
+    if (action.id == "org.omarchy.privilege-lab.sleep") { return polkit.Result.NO; }
+});
+EOF
+    test ! -e "/proc/$pid/root/etc/polkit-1/rules.d/00-live-host-edit.rules"
+    "$native_suite" maintenance >/run/omarchy-privilege-lab-auth/maintenance.log 2>&1 &
+    maintenance_pid=$!
+    for _ in {1..400}; do
+        test "$(cat /var/lib/omarchy-privilege/mode)" = maintenance && break
+        kill -0 "$maintenance_pid"
+        sleep 0.025
+    done
+    test "$(cat /var/lib/omarchy-privilege/mode)" = maintenance
+    sleep 0.2
+    kill -0 "$maintenance_pid"
+    test -e /run/omarchy-privilege/authority-instance-v1
+    test ! -e /run/omarchy-privilege-lab-auth/command-started
+    test "$(busctl --system call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus GetNameOwner s org.freedesktop.PolicyKit1)" = "s \"$owner\""
+    emit "maintenance blocked_on_pending_auth"
+    touch /run/omarchy-privilege-lab-auth/approve
+    wait "$maintenance_pid"
+    grep -qx 'maintenance=ok' /run/omarchy-privilege-lab-auth/maintenance.log
+    test -e /run/omarchy-privilege-lab-auth/command-started
+    test -e /run/omarchy-privilege-lab-auth/resolved
+    test ! -e /run/omarchy-privilege-lab-auth/command-finished
     kill -0 "$sleep_pid"
+    cat /run/omarchy-privilege-lab-auth/agent.log
+    emit "maintenance returned_before_command_end"
+    touch /run/omarchy-privilege-lab-auth/finish-command
     wait "$sleep_pid"
+    test -e /run/omarchy-privilege-lab-auth/command-finished
     test "$(cat /var/lib/omarchy-privilege/mode)" = maintenance
     test ! -e /run/omarchy-privilege/authority-instance-v1
+    if runuser -u ntw -- /usr/bin/pkexec --disable-internal-agent /usr/local/libexec/omarchy-privilege-lab-sleep; then
+        emit "live_host_deny_failed"
+        return 1
+    fi
+    emit "live_host_edit_denies_after_maintenance"
     install --mode 0755 /dev/stdin /usr/local/libexec/omarchy-privilege-lab-live-id-u <<'EOF'
 #!/usr/bin/env bash
 exec /usr/bin/id -u
