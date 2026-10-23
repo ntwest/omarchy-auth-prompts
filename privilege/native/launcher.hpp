@@ -106,6 +106,8 @@ class Launcher final {
         -> Result<std::chrono::steady_clock::time_point>;
     [[nodiscard]] auto approval_challenge(const RequestId &request_id) -> Result<Challenge>;
     [[nodiscard]] auto authentication_observed(const RequestId &request_id) -> Result<bool>;
+    [[nodiscard]] auto authentication_callback_observed(const RequestId &request_id)
+        -> Result<bool>;
     [[nodiscard]] auto authentication_time(const RequestId &request_id)
         -> Result<std::chrono::steady_clock::time_point>;
     [[nodiscard]] auto identity_refusal_observed(const RequestId &request_id) -> Result<bool>;

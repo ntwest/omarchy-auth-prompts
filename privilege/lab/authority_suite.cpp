@@ -12,6 +12,7 @@
 #include <array>
 #include <asm-generic/socket.h>
 #include <bits/types/struct_iovec.h>
+#include <bits/waitflags.h>
 #include <cerrno>
 #include <charconv>
 #include <chrono>
@@ -58,7 +59,11 @@ constexpr char guest_executable_root[] = "/run/omarchy-privilege-lab-exec";
 constexpr char proof_signer_path[] = "/usr/local/libexec/omarchy-privilege-lab-sign";
 constexpr char target_turn_path[] = "/run/user/1000/omarchy-auth-prompts/pkexec.lock";
 constexpr char scope_turn_socket[] = "/run/user/1000/omarchy-auth-prompts/authority-turn.sock";
+constexpr char agent_death_path[] = "/run/omarchy-privilege-lab/agent-death-on-begin";
+constexpr std::string_view agent_death_token{"kill-after-bound-begin-v1\n"};
 constexpr int marker_descriptor = 3;
+
+enum class RunMode { full, one_request, admission, agent_death, native_denial, implicit };
 
 class Descriptor final {
   public:
@@ -1071,10 +1076,189 @@ auto run_with_launcher(privilege::Launcher &launcher, const privilege::Authority
     return 0;
 }
 
+auto lifecycle_job(privilege::Launcher &launcher, const privilege::Scope &scope,
+                   const privilege::RequestId &output) -> privilege::Result<privilege::OwnedJob> {
+    auto invocation = invocation_for(output);
+    if (!invocation.has_value()) {
+        return std::unexpected{invocation.error()};
+    }
+    return launcher.prepare_job(*invocation, scope, random_id());
+}
+
+auto run_agent_death(privilege::Launcher &launcher, const privilege::Route &route,
+                     const privilege::Scope &scope, const privilege::ByteView public_key) -> bool {
+    const auto output = random_id();
+    auto job = lifecycle_job(launcher, scope, output);
+    if (!job.has_value()) {
+        std::cerr << "authority lifecycle=death stage=prepare\n";
+        return false;
+    }
+    auto receipt = verified_receipt(launcher, *job, route, public_key);
+    if (!receipt.has_value() || !attach_guest_turn(launcher, *job)) {
+        std::cerr << "authority lifecycle=death stage=receipt_or_turn\n";
+        return false;
+    }
+    Descriptor const interlock{
+        ::open(agent_death_path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600)};
+    if (!interlock.valid() ||
+        ::write(interlock.get(), agent_death_token.data(), agent_death_token.size()) !=
+            static_cast<ssize_t>(agent_death_token.size()) ||
+        ::fsync(interlock.get()) != 0) {
+        std::cerr << "authority lifecycle=death stage=interlock\n";
+        (void)::unlink(agent_death_path);
+        return false;
+    }
+    const auto worker = ::fork();
+    if (worker == 0) {
+        (void)::close(marker_descriptor);
+        (void)::close(interlock.get());
+        const auto committed = launcher.commit_job(*job, *receipt);
+        _exit(committed.has_value() ? 74 : 75);
+    }
+    if (worker <= 0) {
+        (void)::unlink(agent_death_path);
+        return false;
+    }
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{15};
+    int status{};
+    bool reaped = false;
+    while (std::chrono::steady_clock::now() < deadline) {
+        const auto waited = ::waitpid(worker, &status, WNOHANG);
+        if (waited == worker) {
+            reaped = true;
+            break;
+        }
+        if (waited < 0 && errno != EINTR) {
+            break;
+        }
+        (void)::poll(nullptr, 0U, 20);
+    }
+    if (!reaped) {
+        (void)::syscall(SYS_kill, worker, 9);
+        (void)::waitpid(worker, nullptr, 0);
+    }
+    (void)::unlink(agent_death_path);
+    (void)::poll(nullptr, 0U, 1000);
+    const auto outcome = launcher.query_outcome(job->request_id);
+    // Linux wait status stores a normal exit code in bits 8 through 15.
+    return check(reaped && status == 73 * 256 && outcome.has_value() &&
+                     !std::holds_alternative<privilege::NotStarted>(outcome->outcome) &&
+                     !std::filesystem::exists(observation_path(output)),
+                 "agent_death_has_no_fallback");
+}
+
+auto run_native_denial(privilege::Launcher &launcher, const privilege::Route &route,
+                       const privilege::Scope &scope, const privilege::ByteView public_key)
+    -> bool {
+    const auto output = random_id();
+    auto job = lifecycle_job(launcher, scope, output);
+    if (!job.has_value()) {
+        return false;
+    }
+    auto receipt = verified_receipt(launcher, *job, route, public_key);
+    if (!receipt.has_value() || !attach_guest_turn(launcher, *job)) {
+        return false;
+    }
+    auto result = launcher.commit_job(*job, *receipt);
+    const auto authenticated = launcher.authentication_observed(job->request_id);
+    const auto callback = launcher.authentication_callback_observed(job->request_id);
+    const auto *finished =
+        result.has_value() ? std::get_if<privilege::Finished>(&result->outcome) : nullptr;
+    const auto *exited =
+        finished == nullptr ? nullptr : std::get_if<privilege::Exited>(&finished->termination());
+    return check(exited != nullptr && exited->status != 0 && authenticated.has_value() &&
+                     !*authenticated && callback.has_value() && !*callback &&
+                     !std::filesystem::exists(observation_path(output)),
+                 "native_denial_preserved");
+}
+
+auto run_implicit(privilege::Launcher &launcher, const privilege::Route &route,
+                  const privilege::Scope &scope, const privilege::ByteView public_key) -> bool {
+    const auto abandoned_output = random_id();
+    auto abandoned = lifecycle_job(launcher, scope, abandoned_output);
+    if (!abandoned.has_value()) {
+        return false;
+    }
+    auto abandoned_challenge = launcher.approval_challenge(abandoned->request_id);
+    auto cancelled = launcher.cancel_job(abandoned->request_id);
+    if (!abandoned_challenge.has_value() || !cancelled.has_value() ||
+        !std::holds_alternative<privilege::NotStarted>(cancelled->outcome) ||
+        std::filesystem::exists(observation_path(abandoned_output))) {
+        return false;
+    }
+    const auto output = random_id();
+    auto job = lifecycle_job(launcher, scope, output);
+    if (!job.has_value()) {
+        return false;
+    }
+    auto challenge = launcher.approval_challenge(job->request_id);
+    auto deadline = launcher.target_deadline(job->request_id);
+    if (!challenge.has_value() || !deadline.has_value() ||
+        challenge->nonce.value == abandoned_challenge->nonce.value ||
+        privilege::OfflineApprovalVerifier::verify(*challenge, {}, public_key, route, *deadline)
+            .has_value() ||
+        std::filesystem::exists(observation_path(output))) {
+        return false;
+    }
+    auto receipt = verified_receipt(launcher, *job, route, public_key);
+    if (!receipt.has_value() || !attach_guest_turn(launcher, *job)) {
+        return false;
+    }
+    auto result = launcher.commit_job(*job, *receipt);
+    const auto authenticated = launcher.authentication_observed(job->request_id);
+    const auto callback = launcher.authentication_callback_observed(job->request_id);
+    return check(result.has_value() && finished_zero(*result) && authenticated.has_value() &&
+                     !*authenticated && callback.has_value() && !*callback &&
+                     std::filesystem::exists(observation_path(output)),
+                 "implicit_authorization_requires_approval");
+}
+
+auto run_selected_mode(const RunMode mode, privilege::Launcher &launcher,
+                       const privilege::AuthorityInstance &instance,
+                       privilege::OutcomeStore &outcomes, const privilege::Route &route,
+                       const privilege::Scope &scope, const privilege::ByteView public_key) -> int {
+    switch (mode) {
+    case RunMode::admission: {
+        const auto invocation = invocation_for(random_id());
+        return invocation.has_value() && prove_forms_and_paths(launcher, scope, *invocation) ? 0
+                                                                                             : 1;
+    }
+    case RunMode::agent_death:
+        return run_agent_death(launcher, route, scope, public_key) ? 0 : 1;
+    case RunMode::native_denial:
+        return run_native_denial(launcher, route, scope, public_key) ? 0 : 1;
+    case RunMode::implicit:
+        return run_implicit(launcher, route, scope, public_key) ? 0 : 1;
+    case RunMode::one_request:
+    case RunMode::full:
+        return run_with_launcher(launcher, instance, outcomes, route, scope, public_key,
+                                 mode == RunMode::one_request);
+    }
+    return 1;
+}
+
+auto parse_run_mode(const std::string_view command) -> std::optional<RunMode> {
+    constexpr std::array<std::pair<std::string_view, RunMode>, 6> names{
+        {
+            {"run", RunMode::full},
+            {"run-one", RunMode::one_request},
+            {"run-admission", RunMode::admission},
+            {"run-lifecycle-death", RunMode::agent_death},
+            {"run-lifecycle-deny", RunMode::native_denial},
+            {"run-lifecycle-implicit", RunMode::implicit},
+        },
+    };
+    const auto found = std::ranges::find_if(
+        names, [command](const auto &entry) { return entry.first == command; });
+    if (found == names.end()) {
+        return std::nullopt;
+    }
+    return found->second;
+}
+
 auto run(const std::filesystem::path &image, const std::filesystem::path &enrollment,
          const std::filesystem::path &review, const std::filesystem::path &administrator_enrollment,
-         const std::filesystem::path &public_key_file, const bool one_request,
-         const bool admission_only) -> int {
+         const std::filesystem::path &public_key_file, const RunMode mode) -> int {
     std::ifstream key_input{public_key_file, std::ios::binary};
     const std::string key_text{std::istreambuf_iterator<char>{key_input},
                                std::istreambuf_iterator<char>{}};
@@ -1140,16 +1324,8 @@ auto run(const std::filesystem::path &image, const std::filesystem::path &enroll
         return 1;
     }
 
-    if (admission_only) {
-        const auto invocation = invocation_for(random_id());
-        return invocation.has_value() &&
-                       prove_forms_and_paths(**launcher, held_scope.get(), *invocation)
-                   ? 0
-                   : 1;
-    }
-
-    return run_with_launcher(**launcher, *instance, **outcomes, *route, held_scope.get(),
-                             public_key, one_request);
+    return run_selected_mode(mode, **launcher, *instance, **outcomes, *route, held_scope.get(),
+                             public_key);
 }
 } // namespace
 
@@ -1174,21 +1350,19 @@ auto main(const int argc, char *const *const argv) -> int {
         ::geteuid() == 1000U) {
         return scoped_turn_holder();
     }
-    if (argc == 7 &&
-        (std::string_view{argv[1]} == "run" || std::string_view{argv[1]} == "run-one" ||
-         std::string_view{argv[1]} == "run-admission") &&
-        ::geteuid() == 0) {
+    const auto mode = argc == 7 ? parse_run_mode(argv[1]) : std::nullopt;
+    if (mode.has_value() && ::geteuid() == 0) {
         if (!activate_marker_channel(0U)) {
             std::cerr << "authority stage=marker_channel\n";
             return 1;
         }
         (void)std::signal(13, +[](int) {});
-        return run(argv[2], argv[3], argv[4], argv[5], argv[6],
-                   std::string_view{argv[1]} == "run-one",
-                   std::string_view{argv[1]} == "run-admission");
+        return run(argv[2], argv[3], argv[4], argv[5], argv[6], *mode);
     }
-    std::cerr << "usage: privilege_authority_suite run|run-one|run-admission <image> <enrollment> "
-                 "<review> "
-                 "<administrator-enrollment> <public-key-blob-file>\n";
+    std::cerr
+        << "usage: privilege_authority_suite run|run-one|run-admission|"
+           "run-lifecycle-death|run-lifecycle-deny|run-lifecycle-implicit <image> <enrollment> "
+           "<review> "
+           "<administrator-enrollment> <public-key-blob-file>\n";
     return 64;
 }

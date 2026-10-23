@@ -4,6 +4,7 @@
 #include "types.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <charconv>
 #include <chrono>
@@ -11,6 +12,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <expected>
+#include <fcntl.h>
 #include <fstream>
 #include <memory>
 #include <mutex>
@@ -19,6 +21,8 @@
 #include <string>
 #include <string_view>
 #include <sys/poll.h>
+#include <sys/stat.h>
+#include <sys/types.h>
 #include <system_error>
 #include <systemd/sd-bus-protocol.h>
 #include <systemd/sd-bus.h>
@@ -31,6 +35,38 @@ constexpr char authority_name[] = "org.freedesktop.PolicyKit1";
 constexpr char authority_path[] = "/org/freedesktop/PolicyKit1/Authority";
 constexpr char authority_interface[] = "org.freedesktop.PolicyKit1.Authority";
 constexpr char agent_interface[] = "org.freedesktop.PolicyKit1.AuthenticationAgent";
+constexpr char lab_death_path[] = "/run/omarchy-privilege-lab/agent-death-on-begin";
+constexpr std::string_view lab_death_token{"kill-after-bound-begin-v1\n"};
+
+auto lab_agent_death_interlock() -> bool {
+    if (::geteuid() != 0) {
+        return false;
+    }
+    std::ifstream dmi{"/sys/class/dmi/id/product_name"};
+    std::ifstream guest{"/etc/omarchy-privilege-lab-guest"};
+    std::string product;
+    std::string sentinel;
+    std::getline(dmi, product);
+    std::getline(guest, sentinel);
+    if (product != "PrivilegeLab" || sentinel != "omarchy-privilege-lab-v1") {
+        return false;
+    }
+    const int descriptor = ::open(lab_death_path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (descriptor < 0) {
+        return false;
+    }
+    struct stat metadata{};
+    std::array<char, lab_death_token.size()> value{};
+    const bool valid =
+        ::fstat(descriptor, &metadata) == 0 && S_ISREG(metadata.st_mode) && metadata.st_uid == 0 &&
+        metadata.st_nlink == 1U &&
+        (metadata.st_mode & static_cast<mode_t>(07777)) == static_cast<mode_t>(0600) &&
+        std::cmp_equal(metadata.st_size, value.size()) &&
+        std::cmp_equal(::read(descriptor, value.data(), value.size()), value.size()) &&
+        std::string_view{value.data(), value.size()} == lab_death_token;
+    (void)::close(descriptor);
+    return valid;
+}
 
 auto report_lab_agent_stage(const char *const stage) -> void {
     if (::access("/etc/omarchy-privilege-lab-guest", F_OK) != 0) {
@@ -300,6 +336,7 @@ struct PolkitAgent::Impl final {
     Slot slot;
     std::string object_path;
     bool did_authenticate{};
+    bool saw_callback{};
     bool rejected{};
     bool refused_identity{};
     std::chrono::steady_clock::time_point response_time;
@@ -316,6 +353,7 @@ struct PolkitAgent::Impl final {
             return 0;
         }
         report_lab_agent_stage("begin_received");
+        self.saw_callback = true;
         if (self.binding.coordinator_mutex == nullptr ||
             self.binding.stop_authentication == nullptr) {
             return self.reject("binding_pointers");
@@ -356,6 +394,12 @@ struct PolkitAgent::Impl final {
                 (challenge->program.empty() || challenge->program == self.binding.program) &&
                 !challenge->cookie.empty() && !challenge->offered_administrator_uids.empty();
             return self.reject("challenge_binding");
+        }
+        // This root-only disposable-guest interlock kills the test worker after a real,
+        // fully bound stock callback and before any Response2. It cannot approve a request.
+        if (lab_agent_death_interlock()) {
+            report_lab_agent_stage("bound_begin_agent_death");
+            _exit(73);
         }
         const int response =
             sd_bus_call_method(self.bus.get(), authority_name, authority_path, authority_interface,
@@ -486,6 +530,7 @@ auto PolkitAgent::poll(const std::chrono::milliseconds timeout) -> Result<bool> 
 }
 
 auto PolkitAgent::authenticated() const noexcept -> bool { return impl_->did_authenticate; }
+auto PolkitAgent::callback_observed() const noexcept -> bool { return impl_->saw_callback; }
 auto PolkitAgent::authenticated_at() const noexcept -> std::chrono::steady_clock::time_point {
     return impl_->response_time;
 }

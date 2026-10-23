@@ -68,6 +68,7 @@ class PolkitAgent final {
 
     [[nodiscard]] auto poll(std::chrono::milliseconds timeout) -> Result<bool>;
     [[nodiscard]] auto authenticated() const noexcept -> bool;
+    [[nodiscard]] auto callback_observed() const noexcept -> bool;
     [[nodiscard]] auto authenticated_at() const noexcept -> std::chrono::steady_clock::time_point;
     [[nodiscard]] auto identity_refused() const noexcept -> bool;
 

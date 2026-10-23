@@ -700,6 +700,7 @@ struct Launcher::Impl final {
     std::mutex mutex;
     std::map<std::array<std::byte, 16>, std::shared_ptr<JobRecord>> jobs;
     std::map<std::array<std::byte, 16>, bool> authentications;
+    std::map<std::array<std::byte, 16>, bool> authentication_callbacks;
     std::map<std::array<std::byte, 16>, std::chrono::steady_clock::time_point> authentication_times;
     std::map<std::array<std::byte, 16>, bool> identity_refusals;
 
@@ -962,12 +963,15 @@ auto Launcher::commit_job(OwnedJob &job, const ApprovalReceipt &receipt)
     }
     std::scoped_lock const guard{impl_->mutex};
     impl_->authentications.insert_or_assign(job.request_id.value, record->agent->authenticated());
+    impl_->authentication_callbacks.insert_or_assign(job.request_id.value,
+                                                     record->agent->callback_observed());
     impl_->authentication_times.insert_or_assign(job.request_id.value,
                                                  record->agent->authenticated_at());
     impl_->identity_refusals.insert_or_assign(job.request_id.value,
                                               record->agent->identity_refused());
     if (impl_->authentications.size() > 64U) {
         impl_->authentications.erase(impl_->authentications.begin());
+        impl_->authentication_callbacks.erase(impl_->authentication_callbacks.begin());
         impl_->authentication_times.erase(impl_->authentication_times.begin());
         impl_->identity_refusals.erase(impl_->identity_refusals.begin());
     }
@@ -1035,6 +1039,15 @@ auto Launcher::authentication_observed(const RequestId &request_id) -> Result<bo
     std::scoped_lock const guard{impl_->mutex};
     const auto found = impl_->authentications.find(request_id.value);
     if (found == impl_->authentications.end()) {
+        return std::unexpected{Error::invalid_input};
+    }
+    return found->second;
+}
+
+auto Launcher::authentication_callback_observed(const RequestId &request_id) -> Result<bool> {
+    std::scoped_lock const guard{impl_->mutex};
+    const auto found = impl_->authentication_callbacks.find(request_id.value);
+    if (found == impl_->authentication_callbacks.end()) {
         return std::unexpected{Error::invalid_input};
     }
     return found->second;
