@@ -16,6 +16,8 @@ struct ExecutableActionMapping final {
     std::string action_id;
     std::string argv1;
     bool reviewed{};
+
+    auto operator==(const ExecutableActionMapping &) const -> bool = default;
 };
 
 struct ProfileSources final {
@@ -35,6 +37,8 @@ struct ProfileManifest final {
     std::filesystem::path compiled_rules_directory;
     std::filesystem::path source_build_path;
     std::filesystem::path image_path;
+    std::filesystem::path enrollment_path;
+    std::filesystem::path review_evidence_path;
     Bytes source_tree_digest;
     Bytes image_digest;
     Bytes verity_digest;

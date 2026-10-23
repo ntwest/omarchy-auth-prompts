@@ -2,6 +2,7 @@
 #include "policy_image.hpp"
 #include "types.hpp"
 
+#include <array>
 #include <cstddef>
 #include <filesystem>
 #include <iostream>
@@ -58,8 +59,19 @@ auto print_capture(const privilege::ProfileManifest &profile) -> int {
 auto usage(const std::string_view program) -> int {
     std::cerr << "usage: " << program
               << " measure <image> <enrollment> <review> | capture <image> <enrollment> <review> |"
-                 " activate <image> <enrollment> <review> | maintenance\n";
+                 " activate <image> <enrollment> <review> | activate-forged <image> <enrollment> "
+                 "<review> |"
+                 " maintenance\n";
     return 64;
+}
+
+auto failure(const privilege::Error error) -> int {
+    constexpr std::array<std::string_view, 7> names{
+        "invalid_input", "unsupported_operation",     "denied", "expired", "cancelled",
+        "unavailable",   "unknown_execution_outcome",
+    };
+    std::cerr << "error=" << names[static_cast<std::size_t>(error)] << '\n';
+    return 1;
 }
 
 } // namespace
@@ -70,35 +82,52 @@ auto main(const int argument_count, char *const *const arguments) -> int {
     }
     const std::string_view operation{arguments[1]};
     if (operation == "maintenance") {
-        if (argument_count != 2 || !privilege::enter_maintenance().has_value()) {
-            return 1;
+        if (argument_count != 2) {
+            return usage(arguments[0]);
+        }
+        auto maintenance = privilege::enter_maintenance();
+        if (!maintenance.has_value()) {
+            return failure(maintenance.error());
         }
         std::cout << "maintenance=ok\n";
         return 0;
     }
-    if (argument_count != 5 ||
-        (operation != "measure" && operation != "capture" && operation != "activate")) {
+    if (argument_count != 5 || (operation != "measure" && operation != "capture" &&
+                                operation != "activate" && operation != "activate-forged")) {
         return usage(arguments[0]);
     }
     const auto profile_sources = sources(arguments[2], arguments[3], arguments[4]);
     if (operation == "measure") {
         auto measured = privilege::measure_profile_sources(profile_sources);
         if (!measured.has_value()) {
-            return 1;
+            return failure(measured.error());
         }
         std::cout << "source_tree_sha256=" << hex(*measured) << '\n';
         return 0;
     }
     auto profile = privilege::capture_profile(profile_sources);
     if (!profile.has_value()) {
-        return 1;
+        return failure(profile.error());
     }
     if (operation == "capture") {
         return print_capture(*profile);
     }
+    if (operation == "activate-forged") {
+        profile->image_digest[0] ^= std::byte{0x01U};
+        auto forged = privilege::activate_profile(*profile);
+        if (forged.has_value() || forged.error() != privilege::Error::denied) {
+            return 1;
+        }
+        std::cout << "forged_manifest_refused=ok\n";
+        return 0;
+    }
     auto instance = privilege::activate_profile(*profile);
-    if (!instance.has_value() || !privilege::verify_instance(*instance).has_value()) {
-        return 1;
+    if (!instance.has_value()) {
+        return failure(instance.error());
+    }
+    auto verified = privilege::verify_instance(*instance);
+    if (!verified.has_value()) {
+        return failure(verified.error());
     }
     std::cout << "activation=ok pid=" << instance->authority_process.pid
               << " start=" << instance->authority_process.start_identity

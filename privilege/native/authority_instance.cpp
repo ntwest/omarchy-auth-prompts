@@ -15,6 +15,7 @@
 #include <string_view>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include <system_error>
 #include <unistd.h>
 #include <utility>
 #include <vector>
@@ -42,6 +43,9 @@ struct RecordedInstance final {
     NamespaceIdentity mount_namespace{};
     Bytes bus_owner;
     Bytes snapshot_digest;
+    std::string package_version;
+    std::filesystem::path authority_executable;
+    std::filesystem::path snapshot_image;
 };
 
 auto secure_root_ancestors(const std::filesystem::path &path) -> bool {
@@ -237,7 +241,7 @@ auto bus_owner_pid(const Bytes &owner) -> Result<ProcessId> {
 }
 
 auto parse_instance(const std::string &contents) -> Result<RecordedInstance> {
-    std::array<std::string_view, 7> fields{};
+    std::array<std::string_view, 10> fields{};
     std::size_t line_index{};
     std::size_t cursor{};
     while (cursor < contents.size() && line_index < fields.size()) {
@@ -254,8 +258,12 @@ auto parse_instance(const std::string &contents) -> Result<RecordedInstance> {
     if (line_index != fields.size() || fields[0] != "version=1") {
         return std::unexpected{Error::invalid_input};
     }
-    constexpr std::array<std::string_view, 6> prefixes{
-        "profile=", "pid=", "start=", "mount_namespace=", "bus_owner=", "snapshot_sha256=",
+    constexpr std::array<std::string_view, 9> prefixes{
+        "profile=",        "pid=",
+        "start=",          "mount_namespace=",
+        "bus_owner=",      "snapshot_sha256=",
+        "polkit_package=", "authority_executable=",
+        "snapshot_image=",
     };
     for (std::size_t index = 0U; index < prefixes.size(); ++index) {
         if (!fields[index + 1U].starts_with(prefixes[index])) {
@@ -268,9 +276,13 @@ auto parse_instance(const std::string &contents) -> Result<RecordedInstance> {
     auto mount_namespace = parse_unsigned(fields[4].substr(prefixes[3].size()));
     auto snapshot = parse_hex(fields[6].substr(prefixes[5].size()));
     const std::string_view owner = fields[5].substr(prefixes[4].size());
+    const std::string_view package_version = fields[7].substr(prefixes[6].size());
+    const std::filesystem::path authority_executable{fields[8].substr(prefixes[7].size())};
+    const std::filesystem::path snapshot_image{fields[9].substr(prefixes[8].size())};
     if (!profile.has_value() || !pid.has_value() || !start.has_value() ||
         !mount_namespace.has_value() || !snapshot.has_value() || snapshot->size() != 32U ||
-        owner.size() < 4U || !owner.starts_with(":1.")) {
+        owner.size() < 4U || !owner.starts_with(":1.") || package_version != "127-3" ||
+        authority_executable != "/usr/lib/polkit-1/polkitd" || !snapshot_image.is_absolute()) {
         return std::unexpected{Error::invalid_input};
     }
     if (*pid == 0U || *pid > static_cast<std::uint64_t>(INT32_MAX)) {
@@ -292,6 +304,9 @@ auto parse_instance(const std::string &contents) -> Result<RecordedInstance> {
         .mount_namespace = *mount_namespace,
         .bus_owner = std::move(bus_owner),
         .snapshot_digest = std::move(*snapshot),
+        .package_version = std::string{package_version},
+        .authority_executable = authority_executable,
+        .snapshot_image = snapshot_image,
     };
 }
 
@@ -349,10 +364,128 @@ auto private_read_only_snapshot(const ProcessId pid) -> Result<void> {
     return {};
 }
 
+auto stock_polkit_identity(const ProcessId pid, const std::filesystem::path &expected_executable,
+                           const std::string &expected_version) -> Result<void> {
+    std::error_code error;
+    const std::filesystem::path observed = std::filesystem::read_symlink(
+        std::filesystem::path{"/proc"} / std::to_string(pid) / "exe", error);
+    if (error || observed != expected_executable || expected_version != "127-3") {
+        return std::unexpected{Error::denied};
+    }
+    auto package = read_root_file("/var/lib/pacman/local/polkit-127-3/desc");
+    if (!package.has_value() || !package->contains("%NAME%\npolkit\n") ||
+        !package->contains("%VERSION%\n127-3\n")) {
+        return std::unexpected{Error::denied};
+    }
+    return {};
+}
+
+auto split_words(const std::string_view line) -> std::vector<std::string_view> {
+    std::vector<std::string_view> words;
+    std::size_t cursor{};
+    while (cursor < line.size()) {
+        while (cursor < line.size() && line[cursor] == ' ') {
+            ++cursor;
+        }
+        if (cursor == line.size()) {
+            break;
+        }
+        const std::size_t next = line.find(' ', cursor);
+        words.push_back(line.substr(cursor, next - cursor));
+        if (next == std::string_view::npos) {
+            break;
+        }
+        cursor = next + 1U;
+    }
+    return words;
+}
+
+auto read_kernel_text(const std::filesystem::path &path) -> Result<std::string> {
+    std::ifstream input{path};
+    if (!input.is_open()) {
+        return std::unexpected{Error::unavailable};
+    }
+    std::string contents{std::istreambuf_iterator<char>{input}, std::istreambuf_iterator<char>{}};
+    if (!input.eof()) {
+        return std::unexpected{Error::unavailable};
+    }
+    while (!contents.empty() && contents.back() == '\n') {
+        contents.pop_back();
+    }
+    return contents;
+}
+
+auto snapshot_mounts_image(const ProcessId pid, const std::filesystem::path &image)
+    -> Result<void> {
+    auto contents =
+        read_root_file(std::filesystem::path{"/proc"} / std::to_string(pid) / "mountinfo");
+    if (!contents.has_value()) {
+        return std::unexpected{contents.error()};
+    }
+    for (const std::string_view target : policy_targets) {
+        bool found{};
+        std::size_t cursor{};
+        while (cursor < contents->size()) {
+            const std::size_t next = contents->find('\n', cursor);
+            const std::string_view line = std::string_view{*contents}.substr(cursor, next - cursor);
+            const std::size_t separator = line.find(" - ");
+            if (separator != std::string_view::npos) {
+                const auto before = split_words(line.substr(0U, separator));
+                const auto after = split_words(line.substr(separator + 3U));
+                if (before.size() >= 6U && after.size() >= 2U && before[4] == target &&
+                    before[5].starts_with("ro,") && after[0] == "squashfs" &&
+                    after[1].starts_with("/dev/loop")) {
+                    auto backing = read_kernel_text(std::filesystem::path{"/sys/dev/block"} /
+                                                    std::string{before[2]} / "loop/backing_file");
+                    if (!backing.has_value() || std::filesystem::path{*backing} != image) {
+                        return std::unexpected{Error::denied};
+                    }
+                    found = true;
+                    break;
+                }
+            }
+            if (next == std::string_view::npos) {
+                break;
+            }
+            cursor = next + 1U;
+        }
+        if (!found) {
+            return std::unexpected{Error::denied};
+        }
+    }
+    return {};
+}
+
 auto valid_manifest(const ProfileManifest &manifest) -> bool {
     return manifest.id.value.size() == 64U && manifest.source_tree_digest.size() == 32U &&
            manifest.image_digest.size() == 32U && manifest.verity_digest.size() == 32U &&
            manifest.reviewed_non_retention_evidence.size() == 32U && !manifest.mappings.empty();
+}
+
+auto matching_manifest(const ProfileManifest &left, const ProfileManifest &right) -> bool {
+    return left.id.value == right.id.value && left.source_directories == right.source_directories &&
+           left.compiled_action_directory == right.compiled_action_directory &&
+           left.compiled_rules_directory == right.compiled_rules_directory &&
+           left.source_build_path == right.source_build_path &&
+           left.image_path == right.image_path && left.enrollment_path == right.enrollment_path &&
+           left.review_evidence_path == right.review_evidence_path &&
+           left.source_tree_digest == right.source_tree_digest &&
+           left.image_digest == right.image_digest && left.verity_digest == right.verity_digest &&
+           left.reviewed_non_retention_evidence == right.reviewed_non_retention_evidence &&
+           left.mappings == right.mappings;
+}
+
+auto recapture_manifest(const ProfileManifest &manifest) -> Result<ProfileManifest> {
+    const ProfileSources sources{
+        .source_directories = manifest.source_directories,
+        .compiled_action_directory = manifest.compiled_action_directory,
+        .compiled_rules_directory = manifest.compiled_rules_directory,
+        .source_build_path = manifest.source_build_path,
+        .image_path = manifest.image_path,
+        .enrollment_path = manifest.enrollment_path,
+        .review_evidence_path = manifest.review_evidence_path,
+    };
+    return capture_profile(sources);
 }
 
 auto hex_encode(const Bytes &value) -> std::string {
@@ -467,13 +600,18 @@ auto activate_profile(const ProfileManifest &manifest) -> Result<AuthorityInstan
     if (!valid_manifest(manifest)) {
         return std::unexpected{Error::invalid_input};
     }
-    auto transition = run_transition("activate", &manifest);
+    auto recaptured = recapture_manifest(manifest);
+    if (!recaptured.has_value() || !matching_manifest(manifest, *recaptured)) {
+        return std::unexpected{Error::denied};
+    }
+    auto transition = run_transition("activate", &*recaptured);
     if (!transition.has_value()) {
         return std::unexpected{transition.error()};
     }
     auto record = current_record();
-    if (!record.has_value() || record->profile.value != manifest.id.value ||
-        record->snapshot_digest != manifest.image_digest) {
+    if (!record.has_value() || record->profile.value != recaptured->id.value ||
+        record->snapshot_digest != recaptured->image_digest ||
+        record->snapshot_image != recaptured->image_path) {
         return std::unexpected{Error::denied};
     }
     AuthorityInstance instance{
@@ -503,10 +641,18 @@ auto verify_instance(const AuthorityInstance &instance) -> Result<void> {
     auto start = observed_start_identity(instance.authority_process.pid);
     auto mount_namespace = observed_mount_namespace(instance.authority_process.pid);
     const auto mounts = private_read_only_snapshot(instance.authority_process.pid);
+    const auto stock_identity = stock_polkit_identity(
+        instance.authority_process.pid,
+        record.has_value() ? record->authority_executable : std::filesystem::path{},
+        record.has_value() ? record->package_version : std::string{});
+    const auto image_mounts = snapshot_mounts_image(instance.authority_process.pid,
+                                                    record.has_value() ? record->snapshot_image
+                                                                       : std::filesystem::path{});
     auto bus_owner = current_bus_owner();
     auto bus_pid = bus_owner_pid(instance.system_bus_owner);
     if (!record.has_value() || !start.has_value() || !mount_namespace.has_value() ||
-        !mounts.has_value() || !bus_owner.has_value() || !bus_pid.has_value() ||
+        !mounts.has_value() || !stock_identity.has_value() || !image_mounts.has_value() ||
+        !bus_owner.has_value() || !bus_pid.has_value() ||
         record->profile.value != instance.profile.value ||
         record->process.pid != instance.authority_process.pid ||
         record->process.start_identity != instance.authority_process.start_identity ||
@@ -515,7 +661,8 @@ auto verify_instance(const AuthorityInstance &instance) -> Result<void> {
         record->mount_namespace != instance.mount_namespace ||
         record->bus_owner != instance.system_bus_owner || *bus_owner != instance.system_bus_owner ||
         *bus_pid != instance.authority_process.pid ||
-        record->snapshot_digest != instance.policy_snapshot_digest) {
+        record->snapshot_digest != instance.policy_snapshot_digest ||
+        record->snapshot_image.empty()) {
         return std::unexpected{Error::denied};
     }
     return {};

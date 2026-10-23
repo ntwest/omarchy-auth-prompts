@@ -36,3 +36,16 @@ Commit `18f1c50 fix: fail closed on unreviewed policy profiles` contains the rep
 - `/home/ntw/.codex/plugins/cache/agent-plugins-local/writing-cpp/0.1.0+local.65f4a9fdaf870b4d/skills/writing-cpp/check_suppressions.sh --changed-since 07d51dc .` → exit 0 with no findings. `git diff --check` → exit 0. No suppressions or gate overrides were added.
 
 These commands verify the source checkpoint. They do not replace the required real guest policy proof.
+
+## Round 2 RED and source checkpoint
+
+The first native guest activation reached `capture=ok` and then failed at `guest-run.sh` line 369 while running `privilege_policy_suite activate`. The serial log records the expected fs-verity corruption-write refusal and `OMARCHY_PRIVILEGE_LAB policy error line=369`. It did not retain the transition helper's log, so it is a failed diagnostic run, not a policy proof.
+
+The round-two API rejects an enrollment mapping without `exec.argv1`, re-captures the complete enrolled source, image, fs-verity, and review state before activation, and rejects a changed manifest before the helper transition. It independently checks the stock authority executable, Arch package metadata for `polkit-127-3`, and every read-only policy mount's SquashFS loop backing file against the measured image. The guest fixture exposes `activate-forged` for the required live negative case and emits only bounded native errors such as `error=denied`.
+
+- `make gate-privilege` → strict native build and strict tidy passed; CTest reported `100% tests passed, 0 tests failed out of 3`.
+- `OMARCHY_AUTH_PROMPTS_TEST=1 uv run pytest -q tests/test_privilege_policy_image.py` → `6 passed in 0.02s`.
+- `make gate` → Ruff `All checks passed!`; basedpyright `0 errors, 0 warnings, 0 notes`.
+- `check_suppressions.sh --changed-since 18f1c50 .` did not reach a policy finding. It reported the unrelated Task 4 file `privilege/crypto/crypto_suite.sh:67: new blank line at EOF`. No policy suppression or override was added.
+
+The required round-two guest positive run, blank-argv rejection, forged-manifest rejection, and complete asserted policy report remain pending.

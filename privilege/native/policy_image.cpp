@@ -294,7 +294,7 @@ auto parse_mapping(const std::string_view value) -> Result<ExecutableActionMappi
     };
     if (!valid_path(mapping.executable_path) ||
         mapping.action_id != "org.freedesktop.policykit.exec" || contains_nul(mapping.action_id) ||
-        contains_nul(mapping.argv1)) {
+        mapping.argv1.empty() || contains_nul(mapping.argv1)) {
         return std::unexpected{Error::unsupported_operation};
     }
     return mapping;
@@ -531,6 +531,8 @@ auto capture_profile(const ProfileSources &sources) -> Result<ProfileManifest> {
         .compiled_rules_directory = sources.compiled_rules_directory,
         .source_build_path = sources.source_build_path,
         .image_path = sources.image_path,
+        .enrollment_path = sources.enrollment_path,
+        .review_evidence_path = sources.review_evidence_path,
         .source_tree_digest = std::move(*actual_source_tree),
         .image_digest = std::move(*actual_image),
         .verity_digest = std::move(*actual_verity),
