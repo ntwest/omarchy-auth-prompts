@@ -9,6 +9,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <expected>
 #include <fcntl.h>
 #include <limits>
@@ -29,6 +30,15 @@ constexpr std::size_t maximum_signature_bytes = 65'536U;
 constexpr std::size_t maximum_key_bytes = 8'192U;
 constexpr std::size_t maximum_response_bytes =
     Limits::maximum_frame_bytes + maximum_key_bytes + 32U;
+
+auto report_verification_stage(const char *const stage) -> void {
+    if (::access("/etc/omarchy-privilege-lab-guest", F_OK) != 0) {
+        return;
+    }
+    (void)::fputs("privilege_verifier stage=", stderr);
+    (void)::fputs(stage, stderr);
+    (void)::fputc('\n', stderr);
+}
 
 class Descriptor final {
   public:
@@ -153,11 +163,13 @@ auto call_offline_helper(const ByteView request, const ByteView key, const ByteV
     std::array<int, 2> input{};
     std::array<int, 2> output{};
     if (::pipe2(input.data(), O_CLOEXEC) != 0) {
+        report_verification_stage("input_pipe");
         return std::unexpected{Error::unavailable};
     }
     Descriptor input_read{input[0]};
     Descriptor input_write{input[1]};
     if (::pipe2(output.data(), O_CLOEXEC) != 0) {
+        report_verification_stage("output_pipe");
         return std::unexpected{Error::unavailable};
     }
     Descriptor output_read{output[0]};
@@ -186,6 +198,7 @@ auto call_offline_helper(const ByteView request, const ByteView key, const ByteV
                                                         argv, environment) == 0;
     (void)::posix_spawn_file_actions_destroy(&actions);
     if (!started) {
+        report_verification_stage("spawn");
         return std::unexpected{Error::unavailable};
     }
     input_read.reset();
@@ -199,8 +212,24 @@ auto call_offline_helper(const ByteView request, const ByteView key, const ByteV
         (void)::syscall(SYS_kill, child, 9);
     }
     int status{};
-    if (::waitpid(child, &status, 0) != child || !response.has_value() || status != 0 ||
-        !verified_output_matches(*response, key, frame)) {
+    if (::waitpid(child, &status, 0) != child) {
+        report_verification_stage("wait");
+        return std::unexpected{Error::denied};
+    }
+    if (!sent) {
+        report_verification_stage("send");
+        return std::unexpected{Error::denied};
+    }
+    if (!response.has_value()) {
+        report_verification_stage("read");
+        return std::unexpected{Error::denied};
+    }
+    if (status != 0) {
+        report_verification_stage("helper_refused");
+        return std::unexpected{Error::denied};
+    }
+    if (!verified_output_matches(*response, key, frame)) {
+        report_verification_stage("echo_mismatch");
         return std::unexpected{Error::denied};
     }
     return {};
@@ -265,6 +294,7 @@ auto OfflineApprovalVerifier::verify(const Challenge &signed_challenge, const By
         signed_challenge.approval_deadline <= std::chrono::nanoseconds{0} ||
         signed_challenge.approval_deadline > Limits::maximum_approval_duration ||
         target_deadline <= now || target_deadline - now > Limits::maximum_approval_duration) {
+        report_verification_stage("preflight");
         return std::unexpected{Error::denied};
     }
     auto frame = encode_challenge(signed_challenge);
@@ -273,15 +303,23 @@ auto OfflineApprovalVerifier::verify(const Challenge &signed_challenge, const By
     for (const char value : std::string_view{helper_path}) {
         helper_bytes.push_back(static_cast<std::byte>(static_cast<unsigned char>(value)));
     }
-    if (!frame.has_value() || !measure_executable_identity(helper_bytes, 1000U).has_value()) {
+    if (!frame.has_value()) {
+        report_verification_stage("frame");
+        return std::unexpected{Error::denied};
+    }
+    if (!measure_executable_identity(helper_bytes, 1000U).has_value()) {
+        report_verification_stage("helper_path");
         return std::unexpected{Error::denied};
     }
     Bytes request{
         std::byte{'P'}, std::byte{'V'}, std::byte{'R'}, std::byte{'Q'}, std::byte{1}, std::byte{4},
     };
     if (!append_field(request, enrolled_public_key) || !append_field(request, *frame) ||
-        !append_field(request, signature) ||
-        !call_offline_helper(request, enrolled_public_key, *frame).has_value()) {
+        !append_field(request, signature)) {
+        report_verification_stage("request");
+        return std::unexpected{Error::denied};
+    }
+    if (!call_offline_helper(request, enrolled_public_key, *frame).has_value()) {
         return std::unexpected{Error::denied};
     }
     return ApprovalReceipt{signed_challenge.request_id,
