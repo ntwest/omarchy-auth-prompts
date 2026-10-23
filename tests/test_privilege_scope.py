@@ -62,6 +62,7 @@ def test_authority_and_scope_source_closures_are_distinct() -> None:
     authority_paths = {line.removeprefix("authority:") for line in result.stdout.splitlines() if line.startswith("authority:")}
     assert scope_paths < authority_paths
     assert "privilege/native/launcher.cpp" in authority_paths - scope_paths
+    assert "tests/native/privilege/authority_marker_test.cpp" in authority_paths - scope_paths
     assert ".privilege-build/native/privilege_scope_suite" in scope_paths
     assert ".privilege-build/native/privilege_authority_suite" in authority_paths - scope_paths
 

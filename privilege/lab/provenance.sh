@@ -84,6 +84,7 @@ authority_input_paths=(
     privilege/native/authority_instance.hpp privilege/native/authority_instance.cpp
     privilege/native/policy_image.hpp privilege/native/policy_image.cpp
     tests/test_privilege_authority.py
+    tests/native/privilege/authority_marker_test.cpp
     .privilege-build/native/privilege_authority_suite
     .privilege-build/native/privilege_policy_suite
 )
