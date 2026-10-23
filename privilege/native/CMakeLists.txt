@@ -15,6 +15,7 @@ add_executable(privilege_types_test
 )
 
 target_link_libraries(privilege_types_test PRIVATE omarchy::privilege_types)
+set_target_properties(privilege_types_test PROPERTIES CXX_EXTENSIONS OFF)
 
 if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
     target_compile_options(privilege_types_test PRIVATE
