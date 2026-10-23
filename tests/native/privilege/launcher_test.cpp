@@ -3,16 +3,27 @@
 #include "types.hpp"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstddef>
+#include <fcntl.h>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iostream>
 #include <string>
 #include <string_view>
+#include <sys/socket.h>
+#include <sys/syscall.h>
+#include <type_traits>
 #include <unistd.h>
 
 namespace privilege = omarchy::privilege;
+
+using ThrowingObserver = std::function<void(const privilege::HeldProcessPair &)>;
+static_assert(!std::is_invocable_v<decltype(&privilege::Launcher::commit_job),
+                                   privilege::Launcher &, privilege::OwnedJob &,
+                                   const privilege::ApprovalReceipt &, ThrowingObserver>);
 
 namespace {
 auto check(const bool condition, const std::string_view name) -> bool {
@@ -134,6 +145,48 @@ auto fingerprint_wire_test() -> bool {
     }
     return valid;
 }
+
+auto process_handoff_test() -> bool {
+    bool valid = check(!privilege::ProcessHandoff::create(-1).has_value(),
+                       "invalid process handoff descriptor refused");
+    std::array<int, 2> pipe_descriptors{};
+    if (::pipe2(pipe_descriptors.data(), O_CLOEXEC) != 0) {
+        return false;
+    }
+    valid = check(!privilege::ProcessHandoff::create(pipe_descriptors[0]).has_value(),
+                  "pipe cannot be process handoff") &&
+            valid;
+    (void)::close(pipe_descriptors[0]);
+    (void)::close(pipe_descriptors[1]);
+    std::array<int, 2> sockets{};
+    if (::socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sockets.data()) != 0) {
+        return false;
+    }
+    auto handoff = privilege::ProcessHandoff::create(sockets[0]);
+    (void)::close(sockets[0]);
+    (void)::close(sockets[1]);
+    valid = check(handoff.has_value(), "connected seqpacket handoff accepted") && valid;
+    const int pidfd = static_cast<int>(::syscall(SYS_pidfd_open, ::getpid(), 0U));
+    const privilege::ProcessIdentity self{
+        .uid = static_cast<privilege::UserId>(::getuid()),
+        .pid = static_cast<privilege::ProcessId>(::getpid()),
+        .start_identity = 1U,
+    };
+    const privilege::HeldProcessPair pair{
+        .parent = self,
+        .child = self,
+        .parent_pidfd = pidfd,
+        .child_pidfd = pidfd,
+    };
+    const privilege::RequestId job{};
+    valid = check(pidfd >= 0 && handoff.has_value() && !handoff->send(job, pair),
+                  "closed peer refuses handoff") &&
+            valid;
+    if (pidfd >= 0) {
+        (void)::close(pidfd);
+    }
+    return valid;
+}
 } // namespace
 
 auto main() -> int {
@@ -144,6 +197,7 @@ auto main() -> int {
         unsigned_challenge, {}, {}, unsigned_route, std::chrono::steady_clock::now());
     valid = check(!unsigned_receipt.has_value(), "unsigned approval rejected") && valid;
     valid = fingerprint_wire_test() && valid;
+    valid = process_handoff_test() && valid;
     auto invocation = valid_invocation();
     valid =
         check(privilege::validate_invocation_form(invocation).has_value(), "valid invocation") &&

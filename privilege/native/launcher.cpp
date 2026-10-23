@@ -9,18 +9,20 @@
 
 #include <algorithm>
 #include <array>
+#include <asm-generic/socket.h>
 #include <atomic>
+#include <bits/types/struct_iovec.h>
 #include <cerrno>
 #include <charconv>
 #include <chrono>
 #include <climits>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <expected>
 #include <fcntl.h>
 #include <filesystem>
 #include <fstream>
-#include <functional>
 #include <grp.h>
 #include <limits>
 #include <linux/prctl.h>
@@ -34,6 +36,7 @@
 #include <sys/poll.h>
 #include <sys/prctl.h>
 #include <sys/random.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/types.h>
@@ -674,6 +677,74 @@ auto drive_committed(JobRecord &record, OutcomeStore &outcomes, const RequestId 
 
 } // namespace
 
+auto ProcessHandoff::create(const int socket) noexcept -> Result<ProcessHandoff> {
+    int type{};
+    socklen_t type_size = sizeof(type);
+    int domain{};
+    socklen_t domain_size = sizeof(domain);
+    ucred peer{};
+    socklen_t peer_size = sizeof(peer);
+    if (socket < 0 || ::getsockopt(socket, SOL_SOCKET, SO_TYPE, &type, &type_size) != 0 ||
+        type_size != sizeof(type) || type != SOCK_SEQPACKET ||
+        ::getsockopt(socket, SOL_SOCKET, SO_DOMAIN, &domain, &domain_size) != 0 ||
+        domain_size != sizeof(domain) || domain != AF_UNIX ||
+        ::getsockopt(socket, SOL_SOCKET, SO_PEERCRED, &peer, &peer_size) != 0 ||
+        peer_size != sizeof(peer) || peer.uid != ::geteuid()) {
+        return std::unexpected{Error::denied};
+    }
+    const int owned = ::fcntl(socket, F_DUPFD_CLOEXEC, 3);
+    if (owned < 0) {
+        return std::unexpected{Error::unavailable};
+    }
+    return ProcessHandoff{owned};
+}
+
+ProcessHandoff::ProcessHandoff(ProcessHandoff &&other) noexcept
+    : socket_{std::exchange(other.socket_, -1)} {}
+
+auto ProcessHandoff::operator=(ProcessHandoff &&other) noexcept -> ProcessHandoff & {
+    if (this != &other) {
+        if (socket_ >= 0) {
+            (void)::close(socket_);
+        }
+        socket_ = std::exchange(other.socket_, -1);
+    }
+    return *this;
+}
+
+ProcessHandoff::~ProcessHandoff() {
+    if (socket_ >= 0) {
+        (void)::close(socket_);
+    }
+}
+
+auto ProcessHandoff::send(const RequestId &job, const HeldProcessPair &pair) const noexcept
+    -> bool {
+    if (socket_ < 0 || pair.parent_pidfd < 0 || pair.child_pidfd < 0) {
+        return false;
+    }
+    ProcessHandoffReport report{.job = job, .parent = pair.parent, .child = pair.child};
+    std::array<int, 2> descriptors{pair.parent_pidfd, pair.child_pidfd};
+    iovec payload{.iov_base = &report, .iov_len = sizeof(report)};
+    alignas(cmsghdr) std::array<char, CMSG_SPACE(sizeof(descriptors))> control{};
+    msghdr message{};
+    message.msg_iov = &payload;
+    message.msg_iovlen = 1U;
+    message.msg_control = control.data();
+    message.msg_controllen = control.size();
+    auto *const ancillary = CMSG_FIRSTHDR(&message);
+    if (ancillary == nullptr) {
+        return false;
+    }
+    ancillary->cmsg_level = SOL_SOCKET;
+    ancillary->cmsg_type = SCM_RIGHTS;
+    ancillary->cmsg_len = CMSG_LEN(sizeof(descriptors));
+    // INVARIANT: the ancillary buffer and cmsg_len both reserve exactly two descriptors.
+    std::memcpy(CMSG_DATA(ancillary), descriptors.data(), sizeof(descriptors));
+    return ::sendmsg(socket_, &message, MSG_DONTWAIT | MSG_NOSIGNAL) ==
+           static_cast<ssize_t>(sizeof(report));
+}
+
 auto canonical_wire_boot_identity(const BootIdentity &raw_boot_identity) -> Result<BootIdentity> {
     if (raw_boot_identity.value.size() != 32U) {
         return std::unexpected{Error::invalid_input};
@@ -864,8 +935,7 @@ auto Launcher::attach_authentication_turn(const OwnedJob &job, KernelPeer &sende
 }
 
 auto Launcher::commit_job(OwnedJob &job, const ApprovalReceipt &receipt,
-                          const std::function<void(const HeldProcessPair &)> &observer)
-    -> Result<ExecutionResult> {
+                          const ProcessHandoff *const handoff) -> Result<ExecutionResult> {
     std::shared_ptr<JobRecord> record;
     {
         std::scoped_lock const guard{impl_->mutex};
@@ -904,13 +974,19 @@ auto Launcher::commit_job(OwnedJob &job, const ApprovalReceipt &receipt,
             impl_->jobs.erase(found);
             return refused;
         }
-        if (observer) {
-            observer(HeldProcessPair{
-                .parent = record->parent,
-                .child = record->child,
-                .parent_pidfd = record->parent_pidfd.get(),
-                .child_pidfd = record->child_pidfd.get(),
-            });
+        const HeldProcessPair pair{
+            .parent = record->parent,
+            .child = record->child,
+            .parent_pidfd = record->parent_pidfd.get(),
+            .child_pidfd = record->child_pidfd.get(),
+        };
+        if (handoff != nullptr && !handoff->send(job.request_id, pair)) {
+            kill_pidfd(record->child_pidfd.get());
+            kill_pidfd(record->parent_pidfd.get());
+            const auto refused =
+                refuse_precommit(impl_->outcomes, job.request_id, Error::unavailable);
+            impl_->jobs.erase(found);
+            return refused;
         }
         const AgentBinding binding{
             .authority_bus_owner = text_of(impl_->instance.system_bus_owner),

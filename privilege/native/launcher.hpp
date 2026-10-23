@@ -4,7 +4,6 @@
 
 #include <chrono>
 #include <filesystem>
-#include <functional>
 #include <memory>
 #include <utility>
 
@@ -81,6 +80,30 @@ struct HeldProcessPair final {
     int child_pidfd{-1};
 };
 
+struct ProcessHandoffReport final {
+    RequestId job;
+    ProcessIdentity parent;
+    ProcessIdentity child;
+};
+
+// Root-owned local seqpacket channel used only to observe held processes in a proof fixture.
+class ProcessHandoff final {
+  public:
+    [[nodiscard]] static auto create(int socket) noexcept -> Result<ProcessHandoff>;
+    ProcessHandoff(const ProcessHandoff &) = delete;
+    auto operator=(const ProcessHandoff &) -> ProcessHandoff & = delete;
+    ProcessHandoff(ProcessHandoff &&other) noexcept;
+    auto operator=(ProcessHandoff &&other) noexcept -> ProcessHandoff &;
+    ~ProcessHandoff();
+
+    [[nodiscard]] auto send(const RequestId &job, const HeldProcessPair &pair) const noexcept
+        -> bool;
+
+  private:
+    explicit ProcessHandoff(int socket) noexcept : socket_{socket} {}
+    int socket_;
+};
+
 class Launcher final {
   private:
     struct Impl;
@@ -106,9 +129,9 @@ class Launcher final {
                                    const RequestId &job_request_id) -> Result<OwnedJob>;
     [[nodiscard]] auto attach_authentication_turn(const OwnedJob &job, KernelPeer &sender)
         -> Result<void>;
-    // The optional root-owned observer receives borrowed pidfds before the startup barrier opens.
+    // A failed data-only handoff refuses the job before the startup barrier opens.
     [[nodiscard]] auto commit_job(OwnedJob &job, const ApprovalReceipt &receipt,
-                                  const std::function<void(const HeldProcessPair &)> &observer = {})
+                                  const ProcessHandoff *handoff = nullptr)
         -> Result<ExecutionResult>;
     [[nodiscard]] auto cancel_job(const RequestId &request_id) -> Result<ExecutionResult>;
     [[nodiscard]] auto query_outcome(const RequestId &request_id) -> Result<ExecutionResult>;

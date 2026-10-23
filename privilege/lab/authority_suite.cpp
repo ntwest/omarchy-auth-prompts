@@ -74,11 +74,7 @@ struct DeathReport final {
 };
 static_assert(std::is_trivially_copyable_v<DeathReport>);
 
-struct DeathProcesses final {
-    privilege::RequestId job;
-    privilege::ProcessIdentity parent;
-    privilege::ProcessIdentity child;
-};
+using DeathProcesses = privilege::ProcessHandoffReport;
 static_assert(std::is_trivially_copyable_v<DeathProcesses>);
 
 class Descriptor final {
@@ -127,30 +123,6 @@ auto write_bytes(const int descriptor, const privilege::ByteView bytes) -> bool 
         written += static_cast<std::size_t>(count);
     }
     return true;
-}
-
-auto send_death_processes(const int socket, const privilege::RequestId &job,
-                          const privilege::HeldProcessPair &pair) -> bool {
-    DeathProcesses report{.job = job, .parent = pair.parent, .child = pair.child};
-    std::array<int, 2> descriptors{pair.parent_pidfd, pair.child_pidfd};
-    iovec payload{.iov_base = &report, .iov_len = sizeof(report)};
-    alignas(cmsghdr) std::array<char, CMSG_SPACE(sizeof(descriptors))> control{};
-    msghdr message{};
-    message.msg_iov = &payload;
-    message.msg_iovlen = 1U;
-    message.msg_control = control.data();
-    message.msg_controllen = control.size();
-    auto *const ancillary = CMSG_FIRSTHDR(&message);
-    if (ancillary == nullptr) {
-        return false;
-    }
-    ancillary->cmsg_level = SOL_SOCKET;
-    ancillary->cmsg_type = SCM_RIGHTS;
-    ancillary->cmsg_len = CMSG_LEN(sizeof(descriptors));
-    // INVARIANT: the ancillary buffer and cmsg_len both reserve exactly two descriptors.
-    std::memcpy(CMSG_DATA(ancillary), descriptors.data(), sizeof(descriptors));
-    return ::sendmsg(socket, &message, MSG_DONTWAIT | MSG_NOSIGNAL) ==
-           static_cast<ssize_t>(sizeof(report));
 }
 
 auto receive_death_processes(const int socket) -> std::optional<PinnedDeathProcesses> {
@@ -717,7 +689,8 @@ auto death_delayed_probe() -> int {
         .parent_pidfd = pidfd.get(),
         .child_pidfd = pidfd.get(),
     };
-    const bool sent = send_death_processes(sender.get(), job, pair);
+    auto handoff = privilege::ProcessHandoff::create(sender.get());
+    const bool sent = handoff.has_value() && handoff->send(job, pair);
     auto received = sent ? receive_death_processes(receiver.get()) : std::nullopt;
     if (!received.has_value() || received->report.job.value != job.value ||
         !received->parent.valid() || !received->child.valid()) {
@@ -1305,6 +1278,11 @@ auto run_agent_death(privilege::Launcher &launcher, const privilege::Route &rout
         std::cerr << "authority lifecycle=death stage=receipt_or_turn\n";
         return false;
     }
+    auto handoff = privilege::ProcessHandoff::create(process_socket);
+    if (!handoff.has_value()) {
+        std::cerr << "authority lifecycle=death stage=handoff_channel\n";
+        return false;
+    }
     Descriptor const interlock{
         ::open(agent_death_path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600)};
     if (!interlock.valid() ||
@@ -1326,13 +1304,7 @@ auto run_agent_death(privilege::Launcher &launcher, const privilege::Route &rout
         std::cerr << "authority lifecycle=death stage=report\n";
         return false;
     }
-    const auto committed = launcher.commit_job(
-        *job, *receipt,
-        [process_socket, request_id = job->request_id](const privilege::HeldProcessPair &pair) {
-            if (!send_death_processes(process_socket, request_id, pair)) {
-                std::cerr << "authority lifecycle=death stage=process_handoff\n";
-            }
-        });
+    const auto committed = launcher.commit_job(*job, *receipt, &*handoff);
     std::cerr << "authority lifecycle=death stage=unexpected_commit_return"
               << " error=" << (committed.has_value() ? -1 : static_cast<int>(committed.error()))
               << '\n';
