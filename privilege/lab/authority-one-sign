@@ -8,9 +8,9 @@ test "$(id -u)" = 0
 
 root=/var/lib/omarchy-privilege-lab/crypto
 export SSH_SK_HELPER="$root/ssh-sk-helper"
-export SSH_SK_PROVIDER="$root/sk-dummy.so"
+export SSH_SK_PROVIDER="$root/regress/misc/sk-dummy/sk-dummy.so"
 export DISPLAY=:proof
-exec 3<<<A
-exec 4<<<1234
+exec 3< <(printf A)
+exec 4< <(printf 1234)
 exec "$root/privilege-sign" --purpose approval --handle "$root/approval-key" \
     --provider "$SSH_SK_PROVIDER" --admission-fd 3 --pin-fd 4

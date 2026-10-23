@@ -243,7 +243,8 @@ stage_native_from_seed() {
         install --mode 0755 "$seed_mount/proof-signer" "$proof_root/privilege-sign"
         install --mode 0755 "$seed_mount/ssh-keygen" "$proof_root/ssh-keygen"
         install --mode 0755 "$seed_mount/ssh-sk-helper" "$proof_root/ssh-sk-helper"
-        install --mode 0755 "$seed_mount/sk-dummy.so" "$proof_root/sk-dummy.so"
+        install --directory --mode 0700 "$proof_root/regress/misc/sk-dummy"
+        install --mode 0755 "$seed_mount/sk-dummy.so" "$proof_root/regress/misc/sk-dummy/sk-dummy.so"
         install --mode 0600 "$seed_mount/production-manifest.json" "$proof_root/production-manifest.json"
         install --mode 0600 "$seed_mount/production-artifacts.sha256" "$proof_root/production-artifacts.sha256"
         install --mode 0600 "$seed_mount/proof-manifest.json" "$proof_root/proof-manifest.json"
@@ -286,7 +287,7 @@ native_verify_installed() {
             proof-artifacts.sha256) path=/var/lib/omarchy-privilege-lab/crypto/proof-artifacts.sha256 ;;
             ssh-keygen) path=/var/lib/omarchy-privilege-lab/crypto/ssh-keygen ;;
             ssh-sk-helper) path=/var/lib/omarchy-privilege-lab/crypto/ssh-sk-helper ;;
-            sk-dummy.so) path=/var/lib/omarchy-privilege-lab/crypto/sk-dummy.so ;;
+            sk-dummy.so) path=/var/lib/omarchy-privilege-lab/crypto/regress/misc/sk-dummy/sk-dummy.so ;;
             authority-one-sign) path=/usr/local/libexec/omarchy-privilege-lab-sign ;;
             authority-one-askpass) path=/var/lib/omarchy-privilege-lab/crypto/askpass ;;
         esac
@@ -337,8 +338,10 @@ PY
         grep -Fx '{"version":1,"proof_provider":false,"offline_verify":true}'
     clear_authority_one_key_outputs "$proof_root"
     DISPLAY=:proof SSH_ASKPASS="$proof_root/askpass" SSH_ASKPASS_REQUIRE=force \
-        SSH_SK_HELPER="$proof_root/ssh-sk-helper" SSH_SK_PROVIDER="$proof_root/sk-dummy.so" \
-        "$proof_root/ssh-keygen" -q -t ed25519-sk -w "$proof_root/sk-dummy.so" \
+        SSH_SK_HELPER="$proof_root/ssh-sk-helper" \
+        SSH_SK_PROVIDER="$proof_root/regress/misc/sk-dummy/sk-dummy.so" \
+        "$proof_root/ssh-keygen" -q -t ed25519-sk \
+        -w "$proof_root/regress/misc/sk-dummy/sk-dummy.so" \
         -O verify-required -O application=ssh:ntw -N '' -f "$proof_root/approval-key"
     read -r key_type key_base64 _ <"$proof_root/approval-key.pub"
     test "$key_type" = sk-ssh-ed25519@openssh.com

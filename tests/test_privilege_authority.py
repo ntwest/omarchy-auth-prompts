@@ -89,6 +89,30 @@ def test_authority_phase_emits_the_specific_stage(tmp_path: Path) -> None:
     assert result.stdout == "OMARCHY_PRIVILEGE_LAB authority_one_stage snapshot_built\n"
 
 
+def test_guest_signer_feeds_exact_admission_and_pin_bytes() -> None:
+    """The Task 4 signer reads an exact one-byte admission and a PIN without newline."""
+    repository = Path(__file__).resolve().parent.parent
+    wrapper = (repository / "privilege/lab/authority-one-sign").read_text()
+    setup = "\n".join(line for line in wrapper.splitlines() if line.startswith(("exec 3<", "exec 4<")))
+    assert setup.count("\n") == 1
+    script = setup + "\n/usr/bin/python3 -c 'import os; print(os.read(3, 2).hex()); print(os.read(4, 8).hex())'"
+    result = subprocess.run(["bash", "-c", script], capture_output=True, check=True, text=True)
+    assert result.stdout.splitlines() == ["41", "31323334"]
+
+
+def test_guest_fake_provider_path_matches_task4_proof_gate() -> None:
+    """The proof signer admits only its specific fake-provider suffix."""
+    repository = Path(__file__).resolve().parent.parent
+    helper = (repository / "privilege/crypto/approval-helper.c").read_text()
+    guest = (repository / "privilege/lab/guest-run.sh").read_text()
+    wrapper = (repository / "privilege/lab/authority-one-sign").read_text()
+    suffix = re.search(r'const char suffix\[\] = "([^"]+)"', helper)
+    assert suffix is not None
+    assert suffix.group(1) == "/regress/misc/sk-dummy/sk-dummy.so"
+    assert f'$proof_root{suffix.group(1)}' in guest
+    assert f'$root{suffix.group(1)}' in wrapper
+
+
 class FixtureTransport:
     """Return a saved report without claiming that a guest ran."""
 
