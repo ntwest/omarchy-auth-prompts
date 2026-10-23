@@ -8,6 +8,7 @@
 #include "scope.hpp"
 #include "types.hpp"
 
+#include <algorithm>
 #include <array>
 #include <asm-generic/socket.h>
 #include <bits/types/struct_iovec.h>
@@ -39,6 +40,7 @@
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/types.h>
+#include <sys/un.h>
 #include <sys/wait.h>
 #include <system_error>
 #include <unistd.h>
@@ -54,6 +56,7 @@ constexpr char guest_program[] = "/usr/local/libexec/privilege_authority_suite";
 constexpr char guest_executable_root[] = "/run/omarchy-privilege-lab-exec";
 constexpr char proof_signer_path[] = "/usr/local/libexec/omarchy-privilege-lab-sign";
 constexpr char target_turn_path[] = "/run/user/1000/omarchy-auth-prompts/pkexec.lock";
+constexpr char scope_turn_socket[] = "/run/user/1000/omarchy-auth-prompts/authority-turn.sock";
 
 class Descriptor final {
   public:
@@ -229,7 +232,7 @@ auto send_owned_turn(const int socket) -> void {
     _exit(0);
 }
 
-auto attach_guest_turn(privilege::Launcher &launcher, const privilege::OwnedJob &job) -> bool {
+auto reject_unrelated_turn(privilege::Launcher &launcher, const privilege::OwnedJob &job) -> bool {
     std::array<int, 2> sockets{};
     if (::socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sockets.data()) != 0) {
         return false;
@@ -250,15 +253,99 @@ auto attach_guest_turn(privilege::Launcher &launcher, const privilege::OwnedJob 
     }
     std::array<std::byte, 8> payload{};
     auto peer = privilege::KernelPeer::receive(receiver.get(), payload);
-    const bool attached = peer.has_value() && peer->second == 1U &&
+    const bool rejected = peer.has_value() && peer->second == 1U &&
                           payload.front() == std::byte{'T'} &&
-                          launcher.attach_authentication_turn(job, peer->first).has_value();
-    const char acknowledge = attached ? 'A' : 'N';
+                          !launcher.attach_authentication_turn(job, peer->first).has_value() &&
+                          peer->first.transferred_descriptor_count() == 1U;
+    const char acknowledge = rejected ? 'A' : 'N';
     (void)::write(receiver.get(), &acknowledge, 1U);
     int status{};
     if (::waitpid(child, &status, 0) != child || status != 0) {
         return false;
     }
+    return rejected;
+}
+
+auto scoped_turn_holder() -> int {
+    Descriptor const listener{::socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0)};
+    if (!listener.valid()) {
+        return 1;
+    }
+    sockaddr_un address{};
+    address.sun_family = AF_UNIX;
+    const std::string_view path{scope_turn_socket};
+    if (path.size() >= sizeof(address.sun_path)) {
+        return 1;
+    }
+    std::ranges::copy(path, address.sun_path);
+    // INVARIANT: sockaddr_un begins with sa_family_t and path fits sun_path.
+    const auto *socket_address = reinterpret_cast<const sockaddr *>(&address);
+    if (::bind(listener.get(), socket_address, sizeof(address)) != 0 ||
+        ::chmod(scope_turn_socket, 0600) != 0 || ::listen(listener.get(), 4) != 0) {
+        return 1;
+    }
+    for (;;) {
+        Descriptor const client{::accept4(listener.get(), nullptr, nullptr, SOCK_CLOEXEC)};
+        if (!client.valid()) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return 1;
+        }
+        char request{};
+        if (::read(client.get(), &request, 1U) != 1 || request != 'R') {
+            continue;
+        }
+        Descriptor const turn{
+            ::open(target_turn_path, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600)};
+        if (!turn.valid() || ::flock(turn.get(), LOCK_EX | LOCK_NB) != 0 ||
+            !send_turn_descriptor(client.get(), turn.get())) {
+            return 1;
+        }
+        char acknowledgment{};
+        if (::read(client.get(), &acknowledgment, 1U) != 1 || acknowledgment != 'A') {
+            return 1;
+        }
+    }
+}
+
+auto attach_guest_turn(privilege::Launcher &launcher, const privilege::OwnedJob &job) -> bool {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{5};
+    Descriptor socket;
+    while (std::chrono::steady_clock::now() < deadline) {
+        Descriptor candidate{::socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0)};
+        if (!candidate.valid()) {
+            return false;
+        }
+        sockaddr_un address{};
+        address.sun_family = AF_UNIX;
+        const std::string_view path{scope_turn_socket};
+        std::ranges::copy(path, address.sun_path);
+        // INVARIANT: sockaddr_un begins with sa_family_t and path fits sun_path.
+        const auto *socket_address = reinterpret_cast<const sockaddr *>(&address);
+        if (::connect(candidate.get(), socket_address, sizeof(address)) == 0) {
+            socket = std::move(candidate);
+            break;
+        }
+        if (errno != ENOENT && errno != ECONNREFUSED) {
+            return false;
+        }
+        (void)::usleep(10'000U);
+    }
+    if (!socket.valid() || !privilege::KernelPeer::enable_capture(socket.get()).has_value()) {
+        return false;
+    }
+    const char request{'R'};
+    if (::write(socket.get(), &request, 1U) != 1) {
+        return false;
+    }
+    std::array<std::byte, 8> payload{};
+    auto peer = privilege::KernelPeer::receive(socket.get(), payload);
+    const bool attached = peer.has_value() && peer->second == 1U &&
+                          payload.front() == std::byte{'T'} &&
+                          launcher.attach_authentication_turn(job, peer->first).has_value();
+    const char acknowledge = attached ? 'A' : 'N';
+    (void)::write(socket.get(), &acknowledge, 1U);
     return attached;
 }
 
@@ -514,6 +601,7 @@ class ScopeGuard final {
         }
         (void)::syscall(SYS_kill, scope_.launcher.pid, 15);
         (void)::waitpid(scope_.launcher.pid, nullptr, 0);
+        (void)::unlink(scope_turn_socket);
     }
     [[nodiscard]] auto get() const -> const privilege::Scope & { return scope_; }
 
@@ -771,7 +859,9 @@ auto run_with_launcher(privilege::Launcher &launcher, const privilege::Authority
         return 1;
     }
     auto receipt = verified_receipt(launcher, *job, route, public_key);
-    if (!receipt.has_value() || !attach_guest_turn(launcher, *job)) {
+    if (!receipt.has_value() ||
+        !check(reject_unrelated_turn(launcher, *job), "unrelated_turn_sender_rejected") ||
+        !attach_guest_turn(launcher, *job)) {
         return 1;
     }
     const auto [contender_pid, contender_descriptor] = start_turn_contender();
@@ -873,7 +963,8 @@ auto run(const std::filesystem::path &image, const std::filesystem::path &enroll
         return 1;
     }
     const auto route = route_for(*instance, public_key);
-    auto scope = privilege::launch_scope(route, {bytes("/usr/bin/sleep"), bytes("300")});
+    (void)::unlink(scope_turn_socket);
+    auto scope = privilege::launch_scope(route, {bytes(guest_program), bytes("scope-turn-holder")});
     if (!scope.has_value()) {
         std::cerr << "scope error=" << static_cast<int>(scope.error()) << '\n';
         return 1;
@@ -898,6 +989,10 @@ auto main(const int argc, char *const *const argv) -> int {
     if (argc == 3 && (std::string_view{argv[1]} == "observe-command" ||
                       std::string_view{argv[1]} == "observe-hold-command")) {
         return observe_command(argc, argv);
+    }
+    if (argc == 2 && std::string_view{argv[1]} == "scope-turn-holder" && ::getuid() == 1000U &&
+        ::geteuid() == 1000U) {
+        return scoped_turn_holder();
     }
     if (argc == 7 &&
         (std::string_view{argv[1]} == "run" || std::string_view{argv[1]} == "run-one") &&

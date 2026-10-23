@@ -34,6 +34,8 @@ class Descriptor final {
     explicit Descriptor(const int value = -1) noexcept : value_{value} {}
     Descriptor(const Descriptor &) = delete;
     auto operator=(const Descriptor &) -> Descriptor & = delete;
+    Descriptor(Descriptor &&) = delete;
+    auto operator=(Descriptor &&) -> Descriptor & = delete;
     ~Descriptor() {
         if (value_ >= 0) {
             (void)::close(value_);

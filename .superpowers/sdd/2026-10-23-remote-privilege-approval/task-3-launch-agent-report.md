@@ -12,18 +12,23 @@ The receipt constructor is private. The former public guest verifier friend is g
 
 `Launcher::attach_authentication_turn` consumes exactly one descriptor from a `KernelPeer` created by `recvmsg` with kernel credentials and pidfd. It requires UID 1000, a live sender, the exact user queue file inode, secure ownership and path modes, and an exclusive flock held by that transferred open file description. The held turn becomes FD 9 in stock pkexec. A separate root shared maintenance lease becomes FD 10. Root and sender copies close after transfer; pkexec's command exec must close both. The one-request guest fixture starts an independent UID 1000 flock contender and checks that it remains blocked through Response2, then acquires the turn before the root command ends.
 
+The next source fix requires `classify_caller` to find the kernel-pinned sender in an active remote scope with the prepared job's exact route and cgroup inode before taking its descriptor. The job's root-owned record supplies the comparison values. The fixture now runs a UID 1000 turn sender inside that scope through `scope-turn-holder`, and first checks that an unrelated UID 1000 sender is denied while its transferred descriptor remains unconsumed. The two senders use the same target queue path, so UID and queue-file checks alone cannot satisfy this assertion. The verifier's local descriptor wrapper explicitly deletes copy and move operations.
+
 ## Tests written and native gate
 
 The focused tests first failed for missing launcher and agent headers, then for missing executable admission and deadline functions. The second checkpoint added a RED compile test for the native offline verifier, followed by a GREEN strict build. These tests now pass. They cover invocation forms, executable identity and path admission, matching callback inputs, deadline derivation at uptime beyond 600 seconds, shorter route expiry, configurable timeout, invalid timeout limits, and refusal of an unsigned approval. They do not exercise the real guest polkit process.
 
 The first checkpoint's `make gate-privilege` exited 0. At this checkpoint, the full gate built and formatted A's changes but failed clang-tidy in concurrent B edits to `scope.cpp` and `scope_suite.cpp`; B owns and is resolving those diagnostics. A-scoped clang-tidy on six translation units, strict native build, CTest 7/7, `check_suppressions.sh --changed-since 66b6bbf .`, and `git diff --check` exited 0. The baseline full Python suite was run by the root session before this lane; this lane did not repeat it.
 
+For the scope-bound sender fix, explicit project style clang-format, strict native build of `privilege_authority_suite` and `privilege_launcher_test`, clang-tidy on `launcher.cpp`, `offline_verifier.cpp`, and `authority_suite.cpp`, CTest 7/7, suppression check since `58bc6d0`, and `git diff --check` exited 0. The guest-only rejection assertion cannot be executed on the host, so there is no guest RED or GREEN result yet. It is a new source assertion awaiting C's authority-one VM run.
+
 ## Guest assertions present in the authority suite
 
-The guarded `privilege_authority_suite run-one <image> <enrollment> <review> <administrator-enrollment> <public-key-blob-file>` command runs the first five assertions in the table. `run` with the same five inputs continues through all 15. Each emits `OMARCHY_PRIVILEGE_LAB <name> passed` only after its condition evaluates true. They are implemented in source but **none has passed in a guest**:
+The guarded `privilege_authority_suite run-one <image> <enrollment> <review> <administrator-enrollment> <public-key-blob-file>` command runs the first six assertions in the table. `run` with the same five inputs continues through all 16. Each emits `OMARCHY_PRIVILEGE_LAB <name> passed` only after its condition evaluates true. They are implemented in source but **none has passed in a guest**:
 
 | Check | Observed condition when run |
 | --- | --- |
+| `unrelated_turn_sender_rejected` | An unrelated UID 1000 process sends a locked target turn by kernel credential and pidfd; attachment refuses it and leaves the transferred descriptor in the peer. |
 | `root_sender_subject_uid_accepted` | The owned agent reports a successful authorization for the root sender and UID 1000 subject. |
 | `real_uid_and_environment` | The root command records UID/EUID 0, an empty inherited environment, and null stdin. |
 | `command_cwd_is_root` | The root command records `/` as its working directory. |

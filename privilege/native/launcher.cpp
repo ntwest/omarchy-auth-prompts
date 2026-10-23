@@ -810,9 +810,19 @@ auto Launcher::prepare_job(const Invocation &invocation, const Scope &scope,
 auto Launcher::attach_authentication_turn(const OwnedJob &job, KernelPeer &sender) -> Result<void> {
     std::scoped_lock const guard{impl_->mutex};
     const auto found = impl_->jobs.find(job.request_id.value);
-    if (found == impl_->jobs.end() || found->second->committed ||
-        found->second->authentication_turn.valid() || sender.transferred_descriptor_count() != 1U ||
+    if (found == impl_->jobs.end()) {
+        return std::unexpected{Error::denied};
+    }
+    const auto classification = classify_caller(sender);
+    if (found->second->committed || found->second->authentication_turn.valid() ||
+        job.route_id.value != found->second->scope.route_id.value ||
+        job.scope.request_id.value != found->second->scope.request_id.value ||
+        sender.transferred_descriptor_count() != 1U ||
         sender.process().uid != managed_requester_uid || !pidfd_alive(sender.pidfd()) ||
+        !classification.has_value() || classification->disposition != ScopeDisposition::remote ||
+        !classification->route_id.has_value() ||
+        classification->route_id->value != found->second->scope.route_id.value ||
+        sender.cgroup_identity() != found->second->scope.cgroup_identity ||
         std::chrono::steady_clock::now() >= found->second->deadline ||
         !verify_scope(found->second->scope).has_value()) {
         return std::unexpected{Error::denied};
