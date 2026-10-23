@@ -173,7 +173,7 @@ def test_authority_one_relay_requires_exact_native_fd_records(tmp_path: Path) ->
         "unrelated_turn_sender_rejected",
     )
     original = "".join(f"OMARCHY_PRIVILEGE_LAB {name} passed\n" for name in checks)
-    command = 'source "$1"; authority_relay_native_assertions authority-one "$2"'
+    command = 'source "$1"; lab_relay_native_assertions authority-one "$2"'
     marker_file.write_text(original)
     accepted = subprocess.run(
         ["bash", "-c", command, "bash", str(functions), str(marker_file)],
@@ -221,7 +221,7 @@ def test_full_authority_fd3_relay_requires_every_host_authority_check(tmp_path: 
     marker_file = tmp_path / "full-native-markers"
     original = "".join(f"OMARCHY_PRIVILEGE_LAB {name} passed\n" for name in checks)
     marker_file.write_text(original)
-    command = 'source "$1"; authority_relay_native_assertions authority "$2"'
+    command = 'source "$1"; lab_relay_native_assertions authority "$2"'
     accepted = subprocess.run(
         ["bash", "-c", command, "bash", str(functions), str(marker_file)],
         capture_output=True,
@@ -419,6 +419,7 @@ def _fixture_report(path: Path, checks: dict[str, bool]) -> None:
                     "authority_source_manifest_sha256": "5" * 64,
                     "authority_seed_manifest_sha256": "6" * 64,
                     "authority_seed_iso_sha256": "7" * 64,
+                    "authority_public_key_sha256": "8" * 64,
                 },
             }
         )
@@ -460,7 +461,7 @@ def test_one_request_report_accepts_only_six_observed_native_markers(tmp_path: P
     contents["events"][0]["request_id"] = "authority-one-v1"
     for field in ("source_manifest_sha256", "seed_manifest_sha256", "seed_iso_sha256"):
         contents["evidence"][f"authority_one_{field}"] = contents["evidence"].pop(f"authority_{field}")
-    contents["evidence"]["authority_one_public_key_sha256"] = "8" * 64
+    contents["evidence"]["authority_one_public_key_sha256"] = contents["evidence"].pop("authority_public_key_sha256")
     report.write_text(json.dumps(contents))
     assert PrivilegeVM(OneRequestTransport(report)).run_suite("authority-one").passed
     with pytest.raises(ValidationError, match="checks"):

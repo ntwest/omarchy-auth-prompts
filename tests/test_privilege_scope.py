@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 from pathlib import Path
 
@@ -90,6 +91,93 @@ def test_one_request_source_and_seed_closure_includes_real_crypto_artifacts() ->
         "privilege/lab/authority-one-askpass",
     } <= source
     assert {"production-verifier", "proof-signer", "sk-dummy.so", "authority-one-sign", "authority-one-askpass"} <= seed
+
+
+def test_full_authority_seals_its_fake_sk_artifacts() -> None:
+    """A clean full-authority boot must stage the same reviewed proof inputs."""
+    result = subprocess.run(
+        [
+            "bash", "-c",
+            'source "$1"; printf "source:%s\\n" "${authority_input_paths[@]}"; '
+            'printf "seed:%s\\n" "${authority_seed_paths[@]}"; '
+            'printf "pair:%s\\n" "${authority_stage_pairs[@]}"',
+            "bash", str(PROVENANCE),
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    source = {line.removeprefix("source:") for line in result.stdout.splitlines() if line.startswith("source:")}
+    seed = {line.removeprefix("seed:") for line in result.stdout.splitlines() if line.startswith("seed:")}
+    pairs = {line.removeprefix("pair:") for line in result.stdout.splitlines() if line.startswith("pair:")}
+    assert ".privilege-build/crypto/review18-production/privilege-verify" in source
+    assert ".privilege-build/crypto/review17-proof/privilege-sign" in source
+    assert {"production-verifier", "proof-signer", "ssh-keygen", "sk-dummy.so"} <= seed
+    assert ".privilege-build/crypto/review18-production/privilege-verify|production-verifier" in pairs
+
+
+def test_scope_and_outcome_fd3_relays_require_exact_native_records(tmp_path: Path) -> None:
+    """The two binaries need separate complete marker sets before guest relay."""
+    (tmp_path / ".nobackup").touch()
+    guest = (REPO / "privilege/lab/guest-run.sh").read_text()
+    runner = (REPO / "privilege/lab/run.sh").read_text()
+    functions = tmp_path / "guest-functions.sh"
+    functions.write_text(guest.split('\ncase "${1:-}" in\n', maxsplit=1)[0])
+    outcomes = re.search(r"    native_checks=\(\n(?P<checks>.*?)\n    \)", runner, re.DOTALL)
+    scope = re.search(r"    elif \[\[ \$suite == scope \]\]; then\n        native_checks\+=\(\n(?P<checks>.*?)\n        \)", runner, re.DOTALL)
+    assert outcomes is not None
+    assert scope is not None
+    for suite, names in (("outcomes", outcomes.group("checks").split()), ("scope", scope.group("checks").split())):
+        marker_file = tmp_path / f"{suite}-markers"
+        original = "".join(f"OMARCHY_PRIVILEGE_LAB {name} passed\n" for name in names)
+        marker_file.write_text(original)
+        command = f'source "$1"; lab_relay_native_assertions {suite} "$2"'
+        accepted = subprocess.run(
+            ["bash", "-c", command, "bash", str(functions), str(marker_file)],
+            capture_output=True,
+            check=False,
+            text=True,
+        )
+        assert accepted.returncode == 0, accepted.stderr
+        assert set(accepted.stdout.splitlines()) == {
+            f"OMARCHY_PRIVILEGE_LAB native_assertion {name} passed" for name in names
+        }
+        marker_file.write_text(original.replace(f"OMARCHY_PRIVILEGE_LAB {names[0]} passed\n", ""))
+        rejected = subprocess.run(
+            ["bash", "-c", command, "bash", str(functions), str(marker_file)],
+            capture_output=True,
+            check=False,
+            text=True,
+        )
+        assert rejected.returncode != 0
+        assert rejected.stdout == ""
+
+
+def test_scope_serial_rejects_forged_child_stdout(tmp_path: Path) -> None:
+    """A child diagnostic cannot supply a scope or outcome assertion."""
+    (tmp_path / ".nobackup").touch()
+    serial = tmp_path / "scope.log"
+    serial.write_text(
+        "[ 1.0] omarchy-privilege-lab-guest[200]: OMARCHY_PRIVILEGE_LAB proof_seed begin\n"
+        "[ 1.1] omarchy-privilege-lab-guest[201]: OMARCHY_PRIVILEGE_LAB "
+        "native_assertion restart_record_refuses_until_closure passed\n"
+        "[ 1.2] omarchy-privilege-lab-guest[201]: OMARCHY_PRIVILEGE_LAB "
+        "native_assertion committed_result_never_becomes_not_started passed\n",
+        encoding="utf-8",
+    )
+    for check in (
+        "restart_record_refuses_until_closure",
+        "committed_result_never_becomes_not_started",
+    ):
+        result = subprocess.run(
+            ["bash", "-c", f'source "$1"; native_assertion_count "$2" "{check} passed"',
+             "bash", str(PROVENANCE), str(serial)],
+            capture_output=True,
+            check=False,
+            text=True,
+        )
+        assert result.returncode == 0, result.stderr
+        assert result.stdout == "0\n"
 
 
 def test_one_request_rejects_stale_task4_production_artifact() -> None:
@@ -191,12 +279,7 @@ def test_frozen_source_hash_matches_and_refuses_substituted_seed(
         'scope) pairs=("privilege/lab/guest-run.sh|guest-run.sh" '
         '".privilege-build/native/privilege_scope_suite|scope-suite" '
         '".privilege-build/native/privilege_outcomes_test|outcomes-test") ;; '
-        'authority) pairs=("privilege/lab/guest-run.sh|guest-run.sh" '
-        '".privilege-build/native/privilege_scope_suite|scope-suite" '
-        '".privilege-build/native/privilege_outcomes_test|outcomes-test" '
-        '".privilege-build/native/privilege_authority_suite|authority-suite" '
-        '".privilege-build/native/privilege_policy_suite|policy-suite" '
-        '"privilege/lab/policy-transition|policy-transition") ;; '
+        'authority) pairs=("${authority_stage_pairs[@]}") ;; '
         'authority-one) pairs=("${authority_one_stage_pairs[@]}") ;; '
         'policy) pairs=("privilege/lab/guest-run.sh|guest-run.sh" '
         '".privilege-build/native/privilege_policy_suite|policy-suite" '

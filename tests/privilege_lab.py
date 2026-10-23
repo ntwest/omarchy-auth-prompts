@@ -170,6 +170,7 @@ _AUTHORITY_EVIDENCE_FIELDS = _EVIDENCE_FIELDS | {
     "authority_source_manifest_sha256",
     "authority_seed_manifest_sha256",
     "authority_seed_iso_sha256",
+    "authority_public_key_sha256",
 }
 _SCOPE_EVIDENCE_FIELDS = _EVIDENCE_FIELDS | {
     "scope_source_manifest_sha256",
@@ -186,6 +187,7 @@ _PROOF_EVIDENCE_HASH_FIELDS = {
     "authority_source_manifest_sha256",
     "authority_seed_manifest_sha256",
     "authority_seed_iso_sha256",
+    "authority_public_key_sha256",
     "scope_source_manifest_sha256",
     "scope_seed_manifest_sha256",
     "scope_seed_iso_sha256",

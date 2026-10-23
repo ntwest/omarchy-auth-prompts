@@ -217,8 +217,7 @@ stage_native_from_seed() {
     local suite=$1 seed_mount=$2 source_manifest_hash seed_manifest_hash
     local expected_lines=3
     [[ $suite == scope || $suite == authority || $suite == authority-one ]]
-    if [[ $suite == authority ]]; then expected_lines=6; fi
-    if [[ $suite == authority-one ]]; then expected_lines=17; fi
+    if [[ $suite == authority || $suite == authority-one ]]; then expected_lines=17; fi
     test "$(wc -l <"$seed_mount/$suite-seed.sha256")" -eq "$expected_lines"
     (cd "$seed_mount" && sha256sum --check --status "$suite-seed.sha256")
     test "$(sha256sum "$0" | awk '{print $1}')" = "$(sha256sum "$seed_mount/guest-run.sh" | awk '{print $1}')"
@@ -234,7 +233,7 @@ stage_native_from_seed() {
         install --directory --mode 0755 /usr/lib/omarchy-privilege
         install --mode 0755 "$seed_mount/policy-transition" /usr/lib/omarchy-privilege/policy-transition
     fi
-    if [[ $suite == authority-one ]]; then
+    if [[ $suite == authority || $suite == authority-one ]]; then
         local proof_root=/var/lib/omarchy-privilege-lab/crypto
         install --directory --mode 0755 /usr/libexec/omarchy-privilege
         install --owner root --group root --mode 0755 "$seed_mount/production-verifier" \
@@ -266,7 +265,7 @@ native_verify_installed() {
     if [[ $suite == authority || $suite == authority-one ]]; then
         names+=(authority-suite policy-suite policy-transition)
     fi
-    if [[ $suite == authority-one ]]; then
+    if [[ $suite == authority || $suite == authority-one ]]; then
         names+=(production-verifier production-manifest.json production-artifacts.sha256
             proof-signer proof-manifest.json proof-artifacts.sha256 ssh-keygen ssh-sk-helper
             sk-dummy.so authority-one-sign authority-one-askpass)
@@ -303,9 +302,40 @@ scope() {
     require_lab_guest
     test -f /var/lib/omarchy-privilege-lab-prepared
     test "$(id -u ntw)" = 1000
-    /usr/local/libexec/privilege_scope_suite run
-    /usr/local/libexec/privilege_outcomes_test --guest
+    install --directory --mode 0700 /run/omarchy-privilege-lab
+    : >/run/omarchy-privilege-lab/.nobackup
+    run_marked_native_suite scope /run/omarchy-privilege-lab/scope.log \
+        /usr/local/libexec/privilege_scope_suite run
+    run_marked_native_suite outcomes /run/omarchy-privilege-lab/outcomes.log \
+        /usr/local/libexec/privilege_outcomes_test --guest
     emit "scope passed"
+}
+
+run_marked_native_suite() {
+    local suite=$1 log=$2 marker_file native_status
+    shift 2
+    marker_file=$(mktemp "/run/omarchy-privilege-lab/$suite-markers.XXXXXXXX")
+    test "$(stat -c '%u:%a' "$marker_file")" = 0:600
+    exec 3<>"$marker_file"
+    rm -f -- "$marker_file"
+    if "$@" >"$log" 2>&1; then
+        native_status=0
+    else
+        native_status=$?
+    fi
+    if ((native_status != 0)); then
+        exec 3>&-
+        printf '%s native exit=%s\n' "$suite" "$native_status" >&2
+        sed -n '1,32p' "$log" >&2
+        return 1
+    fi
+    if ! lab_relay_native_assertions "$suite" /proc/self/fd/3; then
+        exec 3>&-
+        printf '%s native FD3 marker channel was incomplete or malformed\n' "$suite" >&2
+        return 1
+    fi
+    exec 3>&-
+    sed -n '1,64p' "$log"
 }
 
 clear_authority_one_key_outputs() {
@@ -319,7 +349,8 @@ clear_authority_one_key_outputs() {
     done
 }
 
-authority_one_key() {
+authority_fake_key() {
+    local event_prefix=${1//-/_}
     local proof_root=/var/lib/omarchy-privilege-lab/crypto
     local key_type key_base64
     python3 - "$proof_root/production-manifest.json" "$proof_root/proof-manifest.json" <<'PY'
@@ -352,18 +383,34 @@ PY
     (cd "$proof_root" && sha256sum approval-key approval-key.pub public-key.blob >key-inputs.sha256)
     chmod 0600 "$proof_root/key-inputs.sha256"
     (cd "$proof_root" && sha256sum --check --status key-inputs.sha256)
-    emit "authority_one_public_key_sha256=$(sha256sum "$proof_root/public-key.blob" | awk '{print $1}')"
-    emit authority_one_key_attested
+    emit "${event_prefix}_public_key_sha256=$(sha256sum "$proof_root/public-key.blob" | awk '{print $1}')"
+    emit "${event_prefix}_key_attested"
 }
 
 authority_one() {
     authority true
 }
 
-authority_relay_native_assertions() {
+lab_relay_native_assertions() {
     local suite=$1 source=$2 check count
     local -a checks
     case $suite in
+        scope)
+            checks=(
+                restart_record_refuses_until_closure child_and_grandchild_remain_remote
+                closed_descriptors_remain_remote copied_descriptor_does_not_enroll_sibling
+                uid_and_environment_forgery_refused unauthorized_cgroup_migration_refused
+                missing_or_wrong_mode_refuses reparented_descendant_remains_remote
+                explicit_closure_restores_local broker_unavailable_never_falls_back
+            )
+            ;;
+        outcomes)
+            checks=(
+                committed_result_never_becomes_not_started crash_before_commit_is_not_started
+                crash_after_commit_remains_committed exec_before_response_remains_committed
+                cancel_commit_race_linearized missing_or_corrupt_outcome_is_unknown
+            )
+            ;;
         authority-one)
             checks=(
                 root_sender_subject_uid_accepted real_uid_and_environment command_cwd_is_root
@@ -439,9 +486,10 @@ authority() {
         install --directory --owner ntw --group ntw --mode 0700 /run/user/1000
         install --directory --owner ntw --group ntw --mode 0700 /run/user/1000/omarchy-auth-prompts
         test ! -e /run/user/1000/omarchy-auth-prompts/pkexec.lock
-        authority_one_key
+        authority_fake_key authority-one
     else
         scope
+        authority_fake_key authority
     fi
     printf 'enabled\n' >/var/lib/omarchy-privilege/mode
     chmod 0600 /var/lib/omarchy-privilege/mode
@@ -562,7 +610,7 @@ PY
     fi
     marker_suite=authority
     if [[ $one_request == true ]]; then marker_suite=authority-one; fi
-    if ! authority_relay_native_assertions "$marker_suite" /proc/self/fd/3; then
+    if ! lab_relay_native_assertions "$marker_suite" /proc/self/fd/3; then
         exec 3>&-
         printf '%s native FD3 marker channel was incomplete or malformed\n' "$marker_suite" >&2
         kill "$listener_pid" || true

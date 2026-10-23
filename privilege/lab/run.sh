@@ -25,7 +25,7 @@ make_private_dir() {
 }
 
 make_private_dir "$build/reports"
-if [[ $suite == authority-one ]]; then
+if [[ $suite == authority || $suite == authority-one ]]; then
     lab_verify_task4_production "$repo" review18-production || {
         printf 'reviewed Task 4 production verifier is stale or unauthenticated\n' >&2
         exit 70
@@ -118,19 +118,14 @@ if [[ $suite == policy ]]; then
     seed_manifest_hash=$(sha256sum "$seed_dir/policy-seed.sha256" | awk '{print $1}')
 fi
 if [[ $suite == scope || $suite == authority || $suite == authority-one ]]; then
-    if [[ $suite == authority-one ]]; then
-        for pair in "${authority_one_stage_pairs[@]}"; do
+    if [[ $suite == authority || $suite == authority-one ]]; then
+        for pair in "${authority_stage_pairs[@]}"; do
             cp -- "$repo/${pair%%|*}" "$seed_dir/${pair#*|}"
         done
     else
         cp -- "$build/native/privilege_scope_suite" "$seed_dir/scope-suite"
         cp -- "$build/native/privilege_outcomes_test" "$seed_dir/outcomes-test"
         cp -- "$lab/guest-run.sh" "$seed_dir/guest-run.sh"
-    fi
-    if [[ $suite == authority ]]; then
-        cp -- "$build/native/privilege_authority_suite" "$seed_dir/authority-suite"
-        cp -- "$build/native/privilege_policy_suite" "$seed_dir/policy-suite"
-        cp -- "$lab/policy-transition" "$seed_dir/policy-transition"
     fi
     lab_verify_staged "$suite" "$input_manifest" "$seed_dir"
     lab_verify_inputs "$suite" "$repo" "$input_manifest" && test "$input_hash" = "$(sha256sum "$input_manifest" | awk '{print $1}')" || {
@@ -154,10 +149,8 @@ else
         policy_inputs=("$seed_dir/policy-suite" "$seed_dir/policy-transition" "$seed_dir/pending-auth-agent" "$seed_dir/guest-run.sh" "$seed_dir/policy-source.sha256" "$seed_dir/policy-seed.sha256")
     elif [[ $suite == scope || $suite == authority || $suite == authority-one ]]; then
         local_inputs=("$seed_dir/scope-suite" "$seed_dir/outcomes-test" "$seed_dir/guest-run.sh" "$seed_dir/$suite-source.sha256" "$seed_dir/$suite-seed.sha256")
-        if [[ $suite == authority ]]; then
-            local_inputs+=("$seed_dir/authority-suite" "$seed_dir/policy-suite" "$seed_dir/policy-transition")
-        elif [[ $suite == authority-one ]]; then
-            for path in "${authority_one_seed_paths[@]}"; do
+        if [[ $suite == authority || $suite == authority-one ]]; then
+            for path in "${authority_seed_paths[@]}"; do
                 if [[ $path != guest-run.sh && $path != scope-suite && $path != outcomes-test ]]; then
                     local_inputs+=("$seed_dir/$path")
                 fi
@@ -196,7 +189,7 @@ verify_proof_inputs() {
     elif [[ $suite == scope || $suite == authority || $suite == authority-one ]]; then
         lab_verify_inputs "$suite" "$repo" "$input_manifest" || return 1
         lab_verify_seed "$suite" "$seed_dir" "$seed_dir/$suite-seed.sha256" || return 1
-        if [[ $suite == authority-one ]]; then
+        if [[ $suite == authority || $suite == authority-one ]]; then
             lab_verify_task4_production "$repo" review18-production || return 1
         fi
     else
@@ -371,12 +364,9 @@ if [[ $suite == scope || $suite == authority || $suite == authority-one ]]; then
     fi
     native_passed=true
     native_json=''
-    for index in "${!native_checks[@]}"; do
-        check=${native_checks[$index]}
+    for check in "${native_checks[@]}"; do
         value=false
-        if [[ $suite == authority-one || ( $suite == authority && $index -ge 6 ) ]]; then
-            if [[ $(native_assertion_count "$serial" "$check passed") -eq 1 ]]; then value=true; fi
-        elif [[ $(marker_count "$serial" "$check passed") -eq 1 ]]; then
+        if [[ $(native_assertion_count "$serial" "$check passed") -eq 1 ]]; then
             value=true
         fi
         if [[ $value != true ]]; then native_passed=false; fi
@@ -386,17 +376,17 @@ if [[ $suite == scope || $suite == authority || $suite == authority-one ]]; then
     native_outcome=failed
     if [[ $native_passed == true ]]; then native_outcome=passed; fi
     extra_evidence=''
-    if [[ $suite == authority-one ]]; then
-        if [[ $(marker_count "$serial" authority_one_key_attested) -ne 1 ]]; then
-            printf 'authority-one guest did not attest generated key\n' >&2
+    if [[ $suite == authority || $suite == authority-one ]]; then
+        if [[ $(marker_count "$serial" "${evidence_prefix}_key_attested") -ne 1 ]]; then
+            printf '%s guest did not attest generated key\n' "$suite" >&2
             exit 70
         fi
-        public_key_hash=$(sed -n 's/.*OMARCHY_PRIVILEGE_LAB authority_one_public_key_sha256=\([0-9a-f]\{64\}\)\r\?$/\1/p' "$serial")
+        public_key_hash=$(sed -n "s/.*OMARCHY_PRIVILEGE_LAB ${evidence_prefix}_public_key_sha256=\([0-9a-f]\{64\}\)\r\?$/\1/p" "$serial")
         if [[ ! $public_key_hash =~ ^[0-9a-f]{64}$ ]]; then
-            printf 'authority-one guest public key hash is missing or duplicated\n' >&2
+            printf '%s guest public key hash is missing or duplicated\n' "$suite" >&2
             exit 70
         fi
-        printf -v extra_evidence ',"authority_one_public_key_sha256":"%s"' "$public_key_hash"
+        printf -v extra_evidence ',"%s_public_key_sha256":"%s"' "$evidence_prefix" "$public_key_hash"
     fi
     printf '{"version":1,"passed":%s,"checks":{%s},"events":[{"phase":"%s","request_id":"%s-v1","outcome":"%s"}],"evidence":{"image_sha256":"%s","guest_source_sha256":"%s","qemu_sha256":"%s","qemu_package_sha256":"%s","polkit_package_sha256":"%s","polkit_package_source_url":"https://archive.archlinux.org/packages/p/polkit/polkit-127-3-x86_64.pkg.tar.zst","polkit_package_signature_status":"verified","polkit_package_signer":"%s","%s_source_manifest_sha256":"%s","%s_seed_manifest_sha256":"%s","%s_seed_iso_sha256":"%s"%s}}\n' "$native_passed" "$native_json" "$suite" "$suite" "$native_outcome" "$image_hash" "$source_hash" "$qemu_hash" "$qemu_package_hash" "$package_hash" "$package_signer" "$evidence_prefix" "$input_hash" "$evidence_prefix" "$seed_manifest_hash" "$evidence_prefix" "$seed_iso_hash" "$extra_evidence" >"$build/reports/$suite.json"
     if [[ $native_passed != true ]]; then

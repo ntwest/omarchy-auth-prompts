@@ -71,6 +71,7 @@ scope_input_paths=(
     privilege/native/types.hpp privilege/native/CMakeLists.txt
     privilege/native/CMakePresets.json privilege/native/gate.sh
     tests/native/privilege/outcomes_test.cpp
+    tests/native/privilege/scope_outcome_marker_test.cpp
     tests/privilege_lab.py tests/test_privilege_scope.py
     .privilege-build/native/privilege_scope_suite
     .privilege-build/native/privilege_outcomes_test
@@ -87,9 +88,6 @@ authority_input_paths=(
     tests/native/privilege/authority_marker_test.cpp
     .privilege-build/native/privilege_authority_suite
     .privilege-build/native/privilege_policy_suite
-)
-authority_one_input_paths=(
-    "${authority_input_paths[@]}"
     privilege/native/offline_verifier.cpp
     privilege/lab/authority-one-sign privilege/lab/authority-one-askpass
     privilege/crypto/upstream.lock privilege/crypto/approval-helper.patch
@@ -104,13 +102,15 @@ authority_one_input_paths=(
     .privilege-build/crypto/review17-proof/source/ssh-sk-helper
     .privilege-build/crypto/review17-proof/source/regress/misc/sk-dummy/sk-dummy.so
 )
+authority_one_input_paths=("${authority_input_paths[@]}")
 scope_seed_paths=(guest-run.sh scope-suite outcomes-test)
-authority_seed_paths=(guest-run.sh scope-suite outcomes-test authority-suite policy-suite policy-transition)
-authority_one_seed_paths=(
-    "${authority_seed_paths[@]}" production-verifier production-manifest.json
+authority_seed_paths=(
+    guest-run.sh scope-suite outcomes-test authority-suite policy-suite policy-transition
+    production-verifier production-manifest.json
     production-artifacts.sha256 proof-signer proof-manifest.json proof-artifacts.sha256
     ssh-keygen ssh-sk-helper sk-dummy.so authority-one-sign authority-one-askpass
 )
+authority_one_seed_paths=("${authority_seed_paths[@]}")
 policy_stage_pairs=(
     privilege/lab/guest-run.sh\|guest-run.sh
     .privilege-build/native/privilege_policy_suite\|policy-suite
@@ -127,9 +127,6 @@ authority_stage_pairs=(
     .privilege-build/native/privilege_authority_suite\|authority-suite
     .privilege-build/native/privilege_policy_suite\|policy-suite
     privilege/lab/policy-transition\|policy-transition
-)
-authority_one_stage_pairs=(
-    "${authority_stage_pairs[@]}"
     .privilege-build/crypto/review18-production/privilege-verify\|production-verifier
     .privilege-build/crypto/review18-production/manifest.json\|production-manifest.json
     .privilege-build/crypto/review18-production/artifacts.sha256\|production-artifacts.sha256
@@ -142,6 +139,7 @@ authority_one_stage_pairs=(
     privilege/lab/authority-one-sign\|authority-one-sign
     privilege/lab/authority-one-askpass\|authority-one-askpass
 )
+authority_one_stage_pairs=("${authority_stage_pairs[@]}")
 
 lab_verify_task4_production() (
     set -euo pipefail
