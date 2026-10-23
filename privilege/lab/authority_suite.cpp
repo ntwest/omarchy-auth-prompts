@@ -858,6 +858,27 @@ auto prove_forms_and_paths(privilege::Launcher &launcher, const privilege::Route
                  "executable_replacement_refused");
 }
 
+auto report_failed_commit(privilege::Launcher &launcher, const privilege::RequestId &request_id,
+                          const privilege::Result<privilege::ExecutionResult> &result) -> void {
+    std::cerr << "authority stage=commit_result";
+    if (!result.has_value()) {
+        std::cerr << " error=" << static_cast<int>(result.error());
+    } else if (const auto *finished = std::get_if<privilege::Finished>(&result->outcome)) {
+        if (const auto *exited = std::get_if<privilege::Exited>(&finished->termination())) {
+            std::cerr << " exit=" << exited->status;
+        } else {
+            std::cerr << " termination=signal";
+        }
+    } else {
+        std::cerr << " outcome=nonterminal";
+    }
+    const auto observed = launcher.authentication_observed(request_id);
+    const auto identity_refused = launcher.identity_refusal_observed(request_id);
+    std::cerr << " response2=" << (observed.has_value() && *observed ? 1 : 0)
+              << " identity_refused=" << (identity_refused.has_value() && *identity_refused ? 1 : 0)
+              << '\n';
+}
+
 auto run_with_launcher(privilege::Launcher &launcher, const privilege::AuthorityInstance &instance,
                        privilege::OutcomeStore &outcomes, const privilege::Route &route,
                        const privilege::Scope &scope, const privilege::ByteView public_key,
@@ -908,7 +929,7 @@ auto run_with_launcher(privilege::Launcher &launcher, const privilege::Authority
     const bool contender_exited =
         ::waitpid(contender_pid, &contender_status, 0) == contender_pid && contender_status == 0;
     if (!result.has_value() || !finished_zero(*result)) {
-        std::cerr << "commit error or nonzero exit\n";
+        report_failed_commit(launcher, request_id, result);
         return 1;
     }
     auto authenticated = launcher.authentication_observed(request_id);

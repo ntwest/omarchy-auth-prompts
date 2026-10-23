@@ -8,6 +8,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <expected>
 #include <fstream>
 #include <memory>
@@ -27,6 +28,15 @@ constexpr char authority_name[] = "org.freedesktop.PolicyKit1";
 constexpr char authority_path[] = "/org/freedesktop/PolicyKit1/Authority";
 constexpr char authority_interface[] = "org.freedesktop.PolicyKit1.Authority";
 constexpr char agent_interface[] = "org.freedesktop.PolicyKit1.AuthenticationAgent";
+
+auto report_lab_agent_stage(const char *const stage) -> void {
+    if (::access("/etc/omarchy-privilege-lab-guest", F_OK) != 0) {
+        return;
+    }
+    (void)::fputs("privilege_agent stage=", stderr);
+    (void)::fputs(stage, stderr);
+    (void)::fputc('\n', stderr);
+}
 
 struct BusDeleter final {
     auto operator()(sd_bus *bus) const noexcept -> void { (void)sd_bus_unref(bus); }
@@ -229,32 +239,47 @@ struct PolkitAgent::Impl final {
     bool refused_identity{};
     std::chrono::steady_clock::time_point response_time;
 
+    auto reject(const char *const stage) -> int {
+        report_lab_agent_stage(stage);
+        rejected = true;
+        return -EPERM;
+    }
+
     static auto receive(sd_bus_message *message, void *data, sd_bus_error *) -> int {
         auto &self = *static_cast<Impl *>(data);
         if (sd_bus_message_is_method_call(message, agent_interface, "BeginAuthentication") == 0) {
             return 0;
         }
+        report_lab_agent_stage("begin_received");
         if (self.binding.coordinator_mutex == nullptr ||
             self.binding.stop_authentication == nullptr) {
-            self.rejected = true;
-            return -EPERM;
+            return self.reject("binding_pointers");
         }
         std::scoped_lock const guard{*self.binding.coordinator_mutex};
-        if (self.did_authenticate || self.rejected || self.binding.stop_authentication->load() ||
-            std::chrono::steady_clock::now() >= self.binding.deadline ||
-            sd_bus_message_get_path(message) == nullptr ||
-            self.object_path != sd_bus_message_get_path(message) ||
-            !live_pidfd(self.binding.parent_pidfd) || !live_pidfd(self.binding.child_pidfd) ||
+        if (self.did_authenticate || self.rejected) {
+            return self.reject("reused");
+        }
+        if (self.binding.stop_authentication->load()) {
+            return self.reject("stopped");
+        }
+        if (std::chrono::steady_clock::now() >= self.binding.deadline) {
+            return self.reject("expired");
+        }
+        if (sd_bus_message_get_path(message) == nullptr ||
+            self.object_path != sd_bus_message_get_path(message)) {
+            return self.reject("object_path");
+        }
+        if (!live_pidfd(self.binding.parent_pidfd) || !live_pidfd(self.binding.child_pidfd) ||
             process_start(self.binding.parent_pid) != self.binding.parent_start ||
-            process_start(self.binding.child_pid) != self.binding.child_start ||
-            !verify_instance(self.instance).has_value()) {
-            self.rejected = true;
-            return -EPERM;
+            process_start(self.binding.child_pid) != self.binding.child_start) {
+            return self.reject("process_identity");
+        }
+        if (!verify_instance(self.instance).has_value()) {
+            return self.reject("authority_instance");
         }
         auto challenge = parse_challenge(message);
         if (!challenge.has_value()) {
-            self.rejected = true;
-            return -EPERM;
+            return self.reject("challenge_parse");
         }
         auto administrator = validate_agent_challenge(self.binding, *challenge);
         if (!administrator.has_value()) {
@@ -263,21 +288,22 @@ struct PolkitAgent::Impl final {
                                     challenge->program == self.binding.program &&
                                     !challenge->cookie.empty() &&
                                     !challenge->offered_administrator_uids.empty();
-            self.rejected = true;
-            return -EPERM;
+            return self.reject("challenge_binding");
         }
         const int response =
             sd_bus_call_method(self.bus.get(), authority_name, authority_path, authority_interface,
                                "AuthenticationAgentResponse2", nullptr, nullptr, "us(sa{sv})",
                                self.binding.subject_uid, challenge->cookie.c_str(), "unix-user", 1,
                                "uid", "u", *administrator);
-        if (response < 0 || sd_bus_reply_method_return(message, "") < 0 ||
-            sd_bus_flush(self.bus.get()) < 0) {
-            self.rejected = true;
-            return -EPERM;
+        if (response < 0) {
+            return self.reject("response2_refused");
+        }
+        if (sd_bus_reply_method_return(message, "") < 0 || sd_bus_flush(self.bus.get()) < 0) {
+            return self.reject("begin_reply");
         }
         self.did_authenticate = true;
         self.response_time = std::chrono::steady_clock::now();
+        report_lab_agent_stage("response2_accepted");
         return 1;
     }
 };
@@ -286,9 +312,24 @@ auto validate_agent_challenge(const AgentBinding &binding, const AgentChallenge 
     -> Result<UserId> {
     if (binding.authority_bus_owner.empty() || binding.action.empty() || binding.program.empty() ||
         binding.subject_uid == 0U || binding.parent_pid <= 0 || binding.child_pid <= 0 ||
-        challenge.sender != binding.authority_bus_owner || challenge.action != binding.action ||
-        challenge.program != binding.program || challenge.cookie.empty() ||
         binding.permitted_administrator_uids.empty()) {
+        report_lab_agent_stage("binding_form");
+        return std::unexpected{Error::denied};
+    }
+    if (challenge.sender != binding.authority_bus_owner) {
+        report_lab_agent_stage("sender_mismatch");
+        return std::unexpected{Error::denied};
+    }
+    if (challenge.action != binding.action) {
+        report_lab_agent_stage("action_mismatch");
+        return std::unexpected{Error::denied};
+    }
+    if (challenge.program != binding.program) {
+        report_lab_agent_stage("program_mismatch");
+        return std::unexpected{Error::denied};
+    }
+    if (challenge.cookie.empty()) {
+        report_lab_agent_stage("empty_cookie");
         return std::unexpected{Error::denied};
     }
     for (const UserId offered : challenge.offered_administrator_uids) {
@@ -297,6 +338,7 @@ auto validate_agent_challenge(const AgentBinding &binding, const AgentChallenge 
             return offered;
         }
     }
+    report_lab_agent_stage("offered_identity_mismatch");
     return std::unexpected{Error::denied};
 }
 
@@ -347,6 +389,7 @@ auto PolkitAgent::register_parent(const AuthorityInstance &instance, AgentBindin
     if (registered < 0) {
         return std::unexpected{Error::denied};
     }
+    report_lab_agent_stage("registered");
     return std::make_unique<PolkitAgent>(std::move(impl));
 }
 
