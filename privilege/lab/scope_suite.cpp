@@ -1,0 +1,554 @@
+#include "scope.hpp"
+#include "types.hpp"
+
+#include <algorithm>
+#include <array>
+#include <asm-generic/socket.h>
+#include <bits/types/struct_iovec.h>
+#include <cerrno>
+#include <charconv>
+#include <chrono>
+#include <cstddef>
+#include <cstdlib>
+#include <cstring>
+#include <expected>
+#include <fcntl.h>
+#include <filesystem>
+#include <fstream>
+#include <grp.h>
+#include <iostream>
+#include <poll.h>
+#include <pwd.h>
+#include <string>
+#include <string_view>
+#include <sys/poll.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <sys/types.h>
+#include <sys/un.h>
+#include <sys/wait.h>
+#include <system_error>
+#include <unistd.h>
+#include <utility>
+
+namespace privilege = omarchy::privilege;
+
+namespace {
+
+constexpr std::string_view socket_path{"/run/omarchy-privilege/broker.sock"};
+constexpr std::string_view self_path{"/usr/local/libexec/privilege_scope_suite"};
+
+[[nodiscard]] auto guest_root() -> bool {
+    std::ifstream marker{"/etc/omarchy-privilege-lab-guest"};
+    std::ifstream product{"/sys/class/dmi/id/product_name"};
+    std::string marker_value;
+    std::string product_value;
+    return ::geteuid() == 0 && std::getline(marker, marker_value) &&
+           std::getline(product, product_value) && marker_value == "omarchy-privilege-lab-v1" &&
+           product_value == "PrivilegeLab";
+}
+
+auto emit(const std::string_view name) -> void {
+    std::cout << "OMARCHY_PRIVILEGE_LAB " << name << " passed\n";
+}
+
+auto terminate_process(const privilege::ProcessId pid) -> void {
+    constexpr int terminate_signal{9};
+    (void)::syscall(SYS_kill, pid, terminate_signal);
+}
+
+[[nodiscard]] auto bytes(const std::string_view value) -> privilege::Bytes {
+    privilege::Bytes result;
+    result.reserve(value.size());
+    for (const char character : value) {
+        result.push_back(static_cast<std::byte>(static_cast<unsigned char>(character)));
+    }
+    return result;
+}
+
+[[nodiscard]] auto request_hex(const privilege::RequestId &request) -> std::string {
+    constexpr std::string_view digits{"0123456789abcdef"};
+    std::string value;
+    value.reserve(32U);
+    for (const auto byte : request.value) {
+        const auto raw = std::to_integer<unsigned char>(byte);
+        value.push_back(digits[raw >> 4U]);
+        value.push_back(digits[raw & 0x0fU]);
+    }
+    return value;
+}
+
+[[nodiscard]] auto send_packet(const char message, const int transferred = -1) -> int {
+    const int socket = ::socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+    if (socket < 0) {
+        return EXIT_FAILURE;
+    }
+    sockaddr_un address{};
+    address.sun_family = AF_UNIX;
+    std::ranges::copy(socket_path, address.sun_path);
+    // INVARIANT: sockaddr_un begins with sa_family_t and the path fits sun_path.
+    const auto *const socket_address = reinterpret_cast<const sockaddr *>(&address);
+    if (::connect(socket, socket_address, sizeof(address)) != 0) {
+        (void)::close(socket);
+        return EXIT_FAILURE;
+    }
+    char ready{};
+    if (::recv(socket, &ready, 1U, 0) != 1 || ready != 'R') {
+        (void)::close(socket);
+        return EXIT_FAILURE;
+    }
+    if (transferred >= 0) {
+        char wire_message{message};
+        iovec vector{.iov_base = &wire_message, .iov_len = 1U};
+        alignas(cmsghdr) std::array<char, CMSG_SPACE(sizeof(int))> control{};
+        msghdr packet{};
+        packet.msg_iov = &vector;
+        packet.msg_iovlen = 1U;
+        packet.msg_control = control.data();
+        packet.msg_controllen = control.size();
+        auto *const ancillary = CMSG_FIRSTHDR(&packet);
+        ancillary->cmsg_level = SOL_SOCKET;
+        ancillary->cmsg_type = SCM_RIGHTS;
+        ancillary->cmsg_len = CMSG_LEN(sizeof(int));
+        // INVARIANT: cmsg_len and destination both hold exactly one int descriptor.
+        std::memcpy(CMSG_DATA(ancillary), &transferred, sizeof(int));
+        if (::sendmsg(socket, &packet, 0) != 1) {
+            (void)::close(socket);
+            return EXIT_FAILURE;
+        }
+    } else if (::send(socket, &message, 1U, 0) != 1) {
+        (void)::close(socket);
+        return EXIT_FAILURE;
+    }
+    (void)::close(socket);
+    for (int descriptor{}; descriptor < 1024; ++descriptor) {
+        (void)::close(descriptor);
+    }
+    for (;;) {
+        (void)::pause();
+    }
+}
+
+[[nodiscard]] auto sender() -> int {
+    const auto grandchild = ::fork();
+    if (grandchild < 0) {
+        return EXIT_FAILURE;
+    }
+    return send_packet(grandchild == 0 ? 'G' : 'C');
+}
+
+[[nodiscard]] auto forged_credentials_rejected() -> bool {
+    const int socket = ::socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+    if (socket < 0) {
+        return false;
+    }
+    sockaddr_un address{};
+    address.sun_family = AF_UNIX;
+    std::ranges::copy(socket_path, address.sun_path);
+    // INVARIANT: sockaddr_un begins with sa_family_t and the path fits sun_path.
+    const auto *const socket_address = reinterpret_cast<const sockaddr *>(&address);
+    if (::connect(socket, socket_address, sizeof(address)) != 0) {
+        (void)::close(socket);
+        return false;
+    }
+    char ready{};
+    if (::recv(socket, &ready, 1U, 0) != 1 || ready != 'R') {
+        (void)::close(socket);
+        return false;
+    }
+    char message{'F'};
+    iovec vector{.iov_base = &message, .iov_len = 1U};
+    alignas(cmsghdr) std::array<char, CMSG_SPACE(sizeof(ucred))> control{};
+    msghdr packet{};
+    packet.msg_iov = &vector;
+    packet.msg_iovlen = 1U;
+    packet.msg_control = control.data();
+    packet.msg_controllen = control.size();
+    auto *const ancillary = CMSG_FIRSTHDR(&packet);
+    ancillary->cmsg_level = SOL_SOCKET;
+    ancillary->cmsg_type = SCM_CREDENTIALS;
+    ancillary->cmsg_len = CMSG_LEN(sizeof(ucred));
+    const ucred forged{.pid = ::getpid(), .uid = 0, .gid = 0};
+    // INVARIANT: cmsg_len and destination both hold exactly one ucred value.
+    std::memcpy(CMSG_DATA(ancillary), &forged, sizeof(forged));
+    const bool rejected = ::sendmsg(socket, &packet, 0) < 0 && errno == EPERM;
+    (void)::close(socket);
+    return rejected;
+}
+
+[[nodiscard]] auto sibling(const int copied_cgroup_descriptor) -> int {
+    const auto *const requester = ::getpwnam("ntw");
+    if (requester == nullptr || ::setgroups(0, nullptr) != 0 || ::setgid(requester->pw_gid) != 0 ||
+        ::setuid(requester->pw_uid) != 0) {
+        return EXIT_FAILURE;
+    }
+    const int descriptor_flags = ::fcntl(copied_cgroup_descriptor, F_GETFD);
+    if (descriptor_flags < 0 || ::fcntl(copied_cgroup_descriptor, F_SETFD, 0) != 0) {
+        return EXIT_FAILURE;
+    }
+    char program_name[] = "privilege_scope_suite";
+    char operation[] = "sibling";
+    std::string descriptor_text = std::to_string(copied_cgroup_descriptor);
+    char *const arguments[] = {program_name, operation, descriptor_text.data(), nullptr};
+    char forged_uid[] = "SUDO_UID=0";
+    char forged_route[] = "OMARCHY_PRIVILEGE_ROUTE=forged";
+    char *const environment[] = {forged_uid, forged_route, nullptr};
+    (void)::execve(std::string{self_path}.c_str(), arguments, environment);
+    return EXIT_FAILURE;
+}
+
+[[nodiscard]] auto sibling_sender(const std::string_view descriptor_text) -> int {
+    int descriptor{-1};
+    const auto parsed = std::from_chars(
+        descriptor_text.data(), descriptor_text.data() + descriptor_text.size(), descriptor);
+    if (parsed.ec != std::errc{} || parsed.ptr != descriptor_text.data() + descriptor_text.size() ||
+        descriptor < 0 || !forged_credentials_rejected()) {
+        return EXIT_FAILURE;
+    }
+    return send_packet('B', descriptor);
+}
+
+[[nodiscard]] auto migration_refused(const privilege::RequestId &request) -> bool {
+    const std::string path =
+        "/sys/fs/cgroup/omarchy-privilege/s-" + request_hex(request) + "/cgroup.procs";
+    const auto child = ::fork();
+    if (child < 0) {
+        return false;
+    }
+    if (child == 0) {
+        const auto *const requester = ::getpwnam("ntw");
+        if (requester == nullptr || ::setgroups(0, nullptr) != 0 ||
+            ::setgid(requester->pw_gid) != 0 || ::setuid(requester->pw_uid) != 0) {
+            _exit(2);
+        }
+        const int descriptor = ::open(path.c_str(), O_WRONLY | O_CLOEXEC | O_NOFOLLOW);
+        if (descriptor < 0) {
+            _exit(0);
+        }
+        const std::string pid = std::to_string(::getpid());
+        const auto written = ::write(descriptor, pid.data(), pid.size());
+        (void)::close(descriptor);
+        _exit(written < 0 ? 0 : 1);
+    }
+    int status{};
+    return ::waitpid(child, &status, 0) == child && status == 0;
+}
+
+[[nodiscard]] auto install_fixture() -> int {
+    const std::filesystem::path state{"/var/lib/omarchy-privilege"};
+    const std::filesystem::path config{"/etc/omarchy-privilege"};
+    const std::filesystem::path runtime{"/run/omarchy-privilege"};
+    const std::filesystem::path cgroup{"/sys/fs/cgroup/omarchy-privilege"};
+    std::filesystem::create_directories(state / "scopes");
+    std::filesystem::create_directories(config);
+    std::filesystem::create_directories(runtime);
+    if (!std::filesystem::exists(cgroup)) {
+        std::filesystem::create_directory(cgroup);
+    }
+    if (::chmod(state.c_str(), 0700) != 0 || ::chmod((state / "scopes").c_str(), 0700) != 0 ||
+        ::chmod(config.c_str(), 0700) != 0 || ::chmod(runtime.c_str(), 0750) != 0 ||
+        ::chmod(cgroup.c_str(), 0700) != 0) {
+        return -1;
+    }
+    std::ofstream const nobackup{state / ".nobackup"};
+    std::ofstream const scope_nobackup{state / "scopes/.nobackup"};
+    std::ofstream installed{config / "installed"};
+    std::ofstream mode{state / "mode"};
+    installed << "installed\n";
+    mode << "enabled\n";
+    installed.close();
+    mode.close();
+    if (!nobackup || !scope_nobackup || !installed || !mode) {
+        return -1;
+    }
+    const auto *const wheel = ::getgrnam("wheel");
+    if (wheel == nullptr) {
+        return -1;
+    }
+    if (::chown(runtime.c_str(), 0, wheel->gr_gid) != 0) {
+        return -1;
+    }
+    const int listener = ::socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+    if (listener < 0 || !privilege::KernelPeer::enable_capture(listener).has_value()) {
+        return -1;
+    }
+    (void)::unlink(std::string{socket_path}.c_str());
+    sockaddr_un address{};
+    address.sun_family = AF_UNIX;
+    std::ranges::copy(socket_path, address.sun_path);
+    // INVARIANT: sockaddr_un begins with sa_family_t and the path fits sun_path.
+    const auto *const socket_address = reinterpret_cast<const sockaddr *>(&address);
+    if (::bind(listener, socket_address, sizeof(address)) != 0 ||
+        ::chown(std::string{socket_path}.c_str(), 0, wheel->gr_gid) != 0 ||
+        ::chmod(std::string{socket_path}.c_str(), 0660) != 0 || ::listen(listener, 64) != 0) {
+        (void)::close(listener);
+        return -1;
+    }
+    return listener;
+}
+
+[[nodiscard]] auto accept_sender(const int listener)
+    -> privilege::Result<std::pair<privilege::KernelPeer, char>> {
+    for (int attempts{}; attempts < 8; ++attempts) {
+        pollfd event{.fd = listener, .events = POLLIN, .revents = 0};
+        if (::poll(&event, 1, 3000) != 1) {
+            return std::unexpected{privilege::Error::unavailable};
+        }
+        const int connection = ::accept4(listener, nullptr, nullptr, SOCK_CLOEXEC);
+        if (connection < 0) {
+            return std::unexpected{privilege::Error::unavailable};
+        }
+        if (!privilege::KernelPeer::enable_capture(connection).has_value()) {
+            (void)::close(connection);
+            return std::unexpected{privilege::Error::unavailable};
+        }
+        const char ready{'R'};
+        (void)::send(connection, &ready, 1U, MSG_NOSIGNAL);
+        std::array<std::byte, 32> buffer{};
+        auto received = privilege::KernelPeer::receive(connection, buffer);
+        (void)::close(connection);
+        if (received.has_value() && received->second == 1U &&
+            (buffer.front() == std::byte{'C'} || buffer.front() == std::byte{'G'} ||
+             buffer.front() == std::byte{'B'})) {
+            return std::pair<privilege::KernelPeer, char>{
+                std::move(received->first),
+                static_cast<char>(std::to_integer<unsigned char>(buffer.front()))};
+        }
+    }
+    return std::unexpected{privilege::Error::unavailable};
+}
+
+[[nodiscard]] auto restart_refusal(const int listener) -> bool {
+    std::array<int, 2> channel{};
+    if (::pipe2(channel.data(), O_CLOEXEC) != 0) {
+        return false;
+    }
+    const auto holder = ::fork();
+    if (holder < 0) {
+        (void)::close(channel[0]);
+        (void)::close(channel[1]);
+        return false;
+    }
+    if (holder == 0) {
+        (void)::close(channel[0]);
+        privilege::Route route{};
+        route.id.value.front() = std::byte{2U};
+        route.remaining_lifetime = std::chrono::seconds{90};
+        const privilege::Argv command{bytes(self_path), bytes("sender")};
+        const auto scope = privilege::launch_scope(route, command);
+        if (!scope.has_value() ||
+            ::write(channel[1], scope->request_id.value.data(), scope->request_id.value.size()) !=
+                static_cast<ssize_t>(scope->request_id.value.size())) {
+            _exit(1);
+        }
+        _exit(0);
+    }
+    (void)::close(channel[1]);
+    privilege::RequestId request{};
+    const auto count = ::read(channel[0], request.value.data(), request.value.size());
+    (void)::close(channel[0]);
+    int holder_status{};
+    if (!std::cmp_equal(count, request.value.size()) ||
+        ::waitpid(holder, &holder_status, 0) != holder || holder_status != 0) {
+        return false;
+    }
+    auto first = accept_sender(listener);
+    auto second = accept_sender(listener);
+    if (!first.has_value() || !second.has_value() || first->second == second->second) {
+        return false;
+    }
+    const auto refused_first = privilege::classify_caller(first->first);
+    const auto refused_second = privilege::classify_caller(second->first);
+    if (!refused_first.has_value() || !refused_second.has_value() ||
+        refused_first->disposition != privilege::ScopeDisposition::refuse ||
+        refused_second->disposition != privilege::ScopeDisposition::refuse) {
+        return false;
+    }
+    const auto closed = privilege::close_scope(request);
+    const auto local = privilege::classify_caller(first->first);
+    if (!closed.has_value() || !local.has_value() ||
+        local->disposition != privilege::ScopeDisposition::local) {
+        return false;
+    }
+    terminate_process(first->first.process().pid);
+    terminate_process(second->first.process().pid);
+    emit("restart_record_refuses_until_closure");
+    return true;
+}
+
+[[nodiscard]] auto sibling_proof(const int listener, const privilege::Scope &scope)
+    -> privilege::Result<std::pair<privilege::ProcessId, privilege::KernelPeer>> {
+    const std::string cgroup_directory =
+        "/sys/fs/cgroup/omarchy-privilege/s-" + request_hex(scope.request_id);
+    const int copied_cgroup = ::open(cgroup_directory.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (copied_cgroup < 0) {
+        return std::unexpected{privilege::Error::unavailable};
+    }
+    const auto sibling_pid = ::fork();
+    if (sibling_pid < 0) {
+        (void)::close(copied_cgroup);
+        return std::unexpected{privilege::Error::unavailable};
+    }
+    if (sibling_pid == 0) {
+        _exit(sibling(copied_cgroup));
+    }
+    (void)::close(copied_cgroup);
+    auto message = accept_sender(listener);
+    if (!message.has_value() || message->second != 'B' ||
+        message->first.process().pid != sibling_pid ||
+        message->first.transferred_descriptor_count() != 1U) {
+        return std::unexpected{privilege::Error::denied};
+    }
+    auto copied = message->first.take_transferred_descriptors();
+    struct stat copied_metadata{};
+    if (copied.size() != 1U || ::fstat(copied.front().get(), &copied_metadata) != 0 ||
+        copied_metadata.st_ino != scope.cgroup_identity) {
+        return std::unexpected{privilege::Error::denied};
+    }
+    const auto local = privilege::classify_caller(message->first);
+    if (!local.has_value() || local->disposition != privilege::ScopeDisposition::local) {
+        return std::unexpected{privilege::Error::denied};
+    }
+    emit("copied_descriptor_does_not_enroll_sibling");
+    emit("uid_and_environment_forgery_refused");
+    if (!migration_refused(scope.request_id)) {
+        return std::unexpected{privilege::Error::denied};
+    }
+    emit("unauthorized_cgroup_migration_refused");
+    return std::pair<privilege::ProcessId, privilege::KernelPeer>{sibling_pid,
+                                                                  std::move(message->first)};
+}
+
+[[nodiscard]] auto mode_refusal(const privilege::KernelPeer &peer) -> bool {
+    const std::filesystem::path mode_file{"/var/lib/omarchy-privilege/mode"};
+    {
+        std::ofstream invalid{mode_file, std::ios::trunc};
+        invalid << "wrong\n";
+    }
+    const auto wrong_mode = privilege::classify_caller(peer);
+    std::filesystem::remove(mode_file);
+    const auto missing_mode = privilege::classify_caller(peer);
+    {
+        std::ofstream restored{mode_file, std::ios::trunc};
+        restored << "enabled\n";
+    }
+    if (!wrong_mode.has_value() || !missing_mode.has_value() ||
+        wrong_mode->disposition != privilege::ScopeDisposition::refuse ||
+        missing_mode->disposition != privilege::ScopeDisposition::refuse) {
+        return false;
+    }
+    emit("missing_or_wrong_mode_refuses");
+    return true;
+}
+
+[[nodiscard]] auto run() -> bool {
+    const int listener = install_fixture();
+    if (listener < 0) {
+        return false;
+    }
+    if (!restart_refusal(listener)) {
+        (void)::close(listener);
+        return false;
+    }
+    privilege::Route route{};
+    route.id.value.front() = std::byte{1U};
+    route.remaining_lifetime = std::chrono::seconds{90};
+    const privilege::Argv command{bytes(self_path), bytes("sender")};
+    auto scope = privilege::launch_scope(route, command);
+    if (!scope.has_value()) {
+        (void)::close(listener);
+        return false;
+    }
+    if (!privilege::verify_scope(*scope).has_value()) {
+        return false;
+    }
+    auto forged = *scope;
+    forged.cgroup_identity += 1U;
+    if (privilege::verify_scope(forged).has_value()) {
+        return false;
+    }
+    auto first = accept_sender(listener);
+    auto second = accept_sender(listener);
+    if (!first.has_value() || !second.has_value() || first->second == second->second) {
+        terminate_process(scope->launcher.pid);
+        (void)::waitpid(scope->launcher.pid, nullptr, 0);
+        (void)::close(listener);
+        return false;
+    }
+    const privilege::KernelPeer &child = first->second == 'C' ? first->first : second->first;
+    const privilege::KernelPeer &grandchild = first->second == 'G' ? first->first : second->first;
+    const auto child_remote = privilege::classify_caller(child);
+    const auto grandchild_remote = privilege::classify_caller(grandchild);
+    if (!child_remote.has_value() || !grandchild_remote.has_value() ||
+        child_remote->disposition != privilege::ScopeDisposition::remote ||
+        grandchild_remote->disposition != privilege::ScopeDisposition::remote ||
+        !child_remote->route_id.has_value() || child_remote->route_id->value != route.id.value ||
+        !grandchild_remote->route_id.has_value() ||
+        grandchild_remote->route_id->value != route.id.value ||
+        child.process().pid != scope->launcher.pid ||
+        grandchild.process().pid == scope->launcher.pid) {
+        return false;
+    }
+    emit("child_and_grandchild_remain_remote");
+    const auto closed_fds_remote = privilege::classify_caller(grandchild);
+    if (!closed_fds_remote.has_value() ||
+        closed_fds_remote->disposition != privilege::ScopeDisposition::remote) {
+        return false;
+    }
+    emit("closed_descriptors_remain_remote");
+    auto sibling_message = sibling_proof(listener, *scope);
+    if (!sibling_message.has_value() || !mode_refusal(grandchild)) {
+        return false;
+    }
+    terminate_process(scope->launcher.pid);
+    (void)::waitpid(scope->launcher.pid, nullptr, 0);
+    const auto reparented_remote = privilege::classify_caller(grandchild);
+    if (!reparented_remote.has_value() ||
+        reparented_remote->disposition != privilege::ScopeDisposition::remote) {
+        return false;
+    }
+    emit("reparented_descendant_remains_remote");
+    const auto closed = privilege::close_scope(scope->request_id);
+    const auto local = privilege::classify_caller(grandchild);
+    if (!closed.has_value() || !local.has_value() ||
+        local->disposition != privilege::ScopeDisposition::local) {
+        return false;
+    }
+    emit("explicit_closure_restores_local");
+    const auto sibling_after_closure = privilege::classify_caller(sibling_message->second);
+    if (!sibling_after_closure.has_value() ||
+        sibling_after_closure->disposition != privilege::ScopeDisposition::local) {
+        return false;
+    }
+    (void)::unlink(std::string{socket_path}.c_str());
+    const auto unavailable_scope = privilege::classify_caller(grandchild);
+    const auto unavailable_sibling = privilege::classify_caller(sibling_message->second);
+    if (!unavailable_scope.has_value() || !unavailable_sibling.has_value() ||
+        unavailable_scope->disposition != privilege::ScopeDisposition::refuse ||
+        unavailable_sibling->disposition != privilege::ScopeDisposition::refuse) {
+        return false;
+    }
+    emit("broker_unavailable_never_falls_back");
+    terminate_process(grandchild.process().pid);
+    terminate_process(sibling_message->first);
+    (void)::waitpid(sibling_message->first, nullptr, 0);
+    (void)::close(listener);
+    return true;
+}
+
+} // namespace
+
+auto main(const int argc, char *const *const argv) -> int {
+    if (argc == 3 && std::string_view{argv[1]} == "sibling") {
+        return sibling_sender(argv[2]);
+    }
+    if (argc == 2 && std::string_view{argv[1]} == "sender") {
+        return sender();
+    }
+    if (argc != 2 || std::string_view{argv[1]} != "run" || !guest_root() || !run()) {
+        std::cerr << "scope guest proof failed\n";
+        return EXIT_FAILURE;
+    }
+    return EXIT_SUCCESS;
+}

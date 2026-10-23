@@ -1,0 +1,1043 @@
+#include "scope.hpp"
+#include "types.hpp"
+
+#include <algorithm>
+#include <array>
+#include <asm-generic/socket.h>
+#include <bits/types/struct_iovec.h>
+#include <charconv>
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <expected>
+#include <fcntl.h>
+#include <filesystem>
+#include <fstream>
+#include <grp.h>
+#include <mutex>
+#include <optional>
+#include <poll.h>
+#include <pwd.h>
+#include <span>
+#include <sstream>
+#include <string>
+#include <string_view>
+#include <sys/poll.h>
+#include <sys/random.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <sys/types.h>
+#include <sys/un.h>
+#include <sys/wait.h>
+#include <system_error>
+#include <unistd.h>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+namespace omarchy::privilege {
+namespace {
+
+constexpr std::string_view scope_path{"/var/lib/omarchy-privilege/scopes"};
+constexpr std::string_view cgroup_path{"/sys/fs/cgroup/omarchy-privilege"};
+constexpr std::string_view installed_path{"/etc/omarchy-privilege/installed"};
+constexpr std::string_view mode_path{"/var/lib/omarchy-privilege/mode"};
+constexpr std::string_view broker_path{"/run/omarchy-privilege/broker.sock"};
+
+class Descriptor final {
+  public:
+    explicit Descriptor(const int fd = -1) noexcept : fd_{fd} {}
+    Descriptor(const Descriptor &) = delete;
+    auto operator=(const Descriptor &) -> Descriptor & = delete;
+    Descriptor(Descriptor &&other) noexcept : fd_{other.release()} {}
+    auto operator=(Descriptor &&other) noexcept -> Descriptor & {
+        if (this != &other) {
+            reset(other.release());
+        }
+        return *this;
+    }
+    ~Descriptor() { reset(); }
+    [[nodiscard]] auto get() const noexcept -> int { return fd_; }
+    [[nodiscard]] auto release() noexcept -> int {
+        const int previous = fd_;
+        fd_ = -1;
+        return previous;
+    }
+    auto reset(const int fd = -1) noexcept -> void {
+        if (fd_ >= 0) {
+            (void)::close(fd_);
+        }
+        fd_ = fd;
+    }
+
+  private:
+    int fd_;
+};
+
+struct ScopeRecord final {
+    RequestId request;
+    RouteId route;
+    CgroupIdentity cgroup{};
+    ProcessIdentity owner;
+    ProcessIdentity launcher;
+    std::chrono::nanoseconds deadline{};
+    std::string boot_identity;
+    std::string broker_instance;
+    ScopeState state{ScopeState::active};
+};
+
+struct HeldResources final {
+    Descriptor pidfd;
+    Descriptor cgroup;
+    ProcessIdentity launcher;
+};
+
+struct ScopeRegistry final {
+    std::mutex mutex;
+    std::unordered_map<std::string, HeldResources> held;
+};
+
+[[nodiscard]] auto scope_registry() -> ScopeRegistry & {
+    static ScopeRegistry registry;
+    return registry;
+}
+
+[[nodiscard]] auto hex(const auto &id) -> std::string {
+    constexpr std::string_view digits{"0123456789abcdef"};
+    std::string result;
+    result.reserve(id.value.size() * 2U);
+    for (const auto value : id.value) {
+        const auto byte = std::to_integer<std::uint8_t>(value);
+        result.push_back(digits[byte >> 4U]);
+        result.push_back(digits[byte & 0x0fU]);
+    }
+    return result;
+}
+
+[[nodiscard]] auto valid_id(const auto &id) -> bool {
+    return std::any_of(id.value.begin(), id.value.end(),
+                       [](const std::byte byte) { return byte != std::byte{}; });
+}
+
+[[nodiscard]] auto broker_instance() -> std::optional<std::string> {
+    static const auto instance = [] -> std::optional<std::string> {
+        RequestId value{};
+        if (::getrandom(value.value.data(), value.value.size(), 0) !=
+                static_cast<ssize_t>(value.value.size()) ||
+            !valid_id(value)) {
+            return std::nullopt;
+        }
+        return hex(value);
+    }();
+    return instance;
+}
+
+[[nodiscard]] auto nibble(const char digit) -> std::optional<std::uint8_t> {
+    if (digit >= '0' && digit <= '9') {
+        return static_cast<std::uint8_t>(digit - '0');
+    }
+    if (digit >= 'a' && digit <= 'f') {
+        return static_cast<std::uint8_t>(digit - 'a' + 10);
+    }
+    return std::nullopt;
+}
+
+template <typename Id>
+[[nodiscard]] auto parse_id(const std::string_view value) -> std::optional<Id> {
+    Id result{};
+    if (value.size() != result.value.size() * 2U) {
+        return std::nullopt;
+    }
+    for (std::size_t index{}; index < result.value.size(); ++index) {
+        const auto high = nibble(value[index * 2U]);
+        const auto low = nibble(value[index * 2U + 1U]);
+        if (!high.has_value() || !low.has_value()) {
+            return std::nullopt;
+        }
+        result.value[index] = static_cast<std::byte>((static_cast<unsigned int>(*high) << 4U) |
+                                                     static_cast<unsigned int>(*low));
+    }
+    return result;
+}
+
+[[nodiscard]] auto secure_directory(const std::filesystem::path &path, const bool private_final)
+    -> Result<Descriptor> {
+    if (::geteuid() != 0 || !path.is_absolute() || path != path.lexically_normal()) {
+        return std::unexpected{Error::denied};
+    }
+    Descriptor current{::open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)};
+    if (current.get() < 0) {
+        return std::unexpected{Error::unavailable};
+    }
+    for (const auto &component : path.relative_path()) {
+        if (component.empty() || component == "." || component == "..") {
+            return std::unexpected{Error::invalid_input};
+        }
+        Descriptor next{::openat(current.get(), component.c_str(),
+                                 O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)};
+        if (next.get() < 0) {
+            return std::unexpected{Error::denied};
+        }
+        struct stat metadata{};
+        if (::fstat(next.get(), &metadata) != 0 || !S_ISDIR(metadata.st_mode) ||
+            metadata.st_uid != 0 || (metadata.st_mode & 0022U) != 0U) {
+            return std::unexpected{Error::denied};
+        }
+        current = std::move(next);
+    }
+    if (private_final) {
+        struct stat metadata{};
+        if (::fstat(current.get(), &metadata) != 0 || (metadata.st_mode & 0777U) != 0700U) {
+            return std::unexpected{Error::denied};
+        }
+    }
+    return current;
+}
+
+[[nodiscard]] auto root_file(const std::filesystem::path &path, const std::size_t maximum)
+    -> Result<std::string> {
+    auto directory = secure_directory(path.parent_path(), false);
+    if (!directory.has_value()) {
+        return std::unexpected{directory.error()};
+    }
+    Descriptor const file{
+        ::openat(directory->get(), path.filename().c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW)};
+    if (file.get() < 0) {
+        return std::unexpected{Error::denied};
+    }
+    struct stat metadata{};
+    if (::fstat(file.get(), &metadata) != 0 || !S_ISREG(metadata.st_mode) || metadata.st_uid != 0 ||
+        (metadata.st_mode & 0022U) != 0U || metadata.st_size < 0 ||
+        std::cmp_greater(metadata.st_size, maximum)) {
+        return std::unexpected{Error::denied};
+    }
+    std::string data(static_cast<std::size_t>(metadata.st_size), '\0');
+    std::size_t position{};
+    while (position < data.size()) {
+        const auto count = ::read(file.get(), data.data() + position, data.size() - position);
+        if (count <= 0) {
+            return std::unexpected{Error::denied};
+        }
+        position += static_cast<std::size_t>(count);
+    }
+    return data;
+}
+
+[[nodiscard]] auto broker_available() -> bool {
+    auto parent = secure_directory(std::filesystem::path{broker_path}.parent_path(), false);
+    if (!parent.has_value()) {
+        return false;
+    }
+    struct stat metadata{};
+    if (::fstatat(parent->get(), "broker.sock", &metadata, AT_SYMLINK_NOFOLLOW) != 0 ||
+        !S_ISSOCK(metadata.st_mode) || metadata.st_uid != 0 ||
+        (metadata.st_mode & 0777U) != 0660U) {
+        return false;
+    }
+    const auto *const wheel = ::getgrnam("wheel");
+    if (wheel == nullptr || metadata.st_gid != wheel->gr_gid) {
+        return false;
+    }
+    Descriptor const socket{::socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | SOCK_NONBLOCK, 0)};
+    if (socket.get() < 0) {
+        return false;
+    }
+    sockaddr_un address{};
+    address.sun_family = AF_UNIX;
+    if (std::string_view{broker_path}.size() >= sizeof(address.sun_path)) {
+        return false;
+    }
+    std::ranges::copy(broker_path, address.sun_path);
+    // INVARIANT: sockaddr_un begins with sa_family_t and is passed at its full size to connect.
+    return ::connect(socket.get(), reinterpret_cast<const sockaddr *>(&address), sizeof(address)) ==
+           0;
+}
+
+[[nodiscard]] auto mode() -> Result<std::string> {
+    auto const installed = root_file(std::filesystem::path{installed_path}, 64U);
+    if (!installed.has_value()) {
+        return std::unexpected{Error::denied};
+    }
+    auto value = root_file(std::filesystem::path{mode_path}, 32U);
+    if (!value.has_value() ||
+        (*value != "enabled\n" && *value != "maintenance\n" && *value != "disabled\n")) {
+        return std::unexpected{Error::denied};
+    }
+    return value;
+}
+
+[[nodiscard]] auto numeric(const std::string_view text) -> std::optional<std::uint64_t> {
+    std::uint64_t value{};
+    const auto parsed = std::from_chars(text.data(), text.data() + text.size(), value);
+    if (parsed.ec != std::errc{} || parsed.ptr != text.data() + text.size()) {
+        return std::nullopt;
+    }
+    return value;
+}
+
+[[nodiscard]] auto process_start(const ProcessId pid) -> std::optional<ProcessStartIdentity> {
+    if (pid <= 0) {
+        return std::nullopt;
+    }
+    std::ifstream input{"/proc/" + std::to_string(pid) + "/stat"};
+    std::string line;
+    if (!std::getline(input, line)) {
+        return std::nullopt;
+    }
+    const auto end = line.rfind(')');
+    if (end == std::string::npos || end + 2U >= line.size()) {
+        return std::nullopt;
+    }
+    std::istringstream fields{line.substr(end + 2U)};
+    std::string field;
+    for (std::size_t index{}; index <= 19U; ++index) {
+        if (!(fields >> field)) {
+            return std::nullopt;
+        }
+    }
+    return numeric(field);
+}
+
+[[nodiscard]] auto real_uid(const ProcessId pid) -> std::optional<UserId> {
+    std::ifstream input{"/proc/" + std::to_string(pid) + "/status"};
+    std::string line;
+    while (std::getline(input, line)) {
+        if (!line.starts_with("Uid:\t")) {
+            continue;
+        }
+        std::istringstream field{line.substr(5U)};
+        std::uint64_t uid{};
+        if (!(field >> uid) || uid > UINT32_MAX) {
+            return std::nullopt;
+        }
+        return static_cast<UserId>(uid);
+    }
+    return std::nullopt;
+}
+
+[[nodiscard]] auto process_cgroup(const ProcessId pid) -> std::optional<std::string> {
+    std::ifstream input{"/proc/" + std::to_string(pid) + "/cgroup"};
+    std::string line;
+    while (std::getline(input, line)) {
+        if (line.starts_with("0::")) {
+            return line.substr(3U);
+        }
+    }
+    return std::nullopt;
+}
+
+[[nodiscard]] auto boot_identity() -> std::optional<std::string> {
+    std::ifstream input{"/proc/sys/kernel/random/boot_id"};
+    std::string value;
+    if (!std::getline(input, value) || value.size() != 36U) {
+        return std::nullopt;
+    }
+    for (std::size_t index{}; index < value.size(); ++index) {
+        if (index == 8U || index == 13U || index == 18U || index == 23U) {
+            if (value[index] != '-') {
+                return std::nullopt;
+            }
+        } else if (!nibble(value[index]).has_value()) {
+            return std::nullopt;
+        }
+    }
+    return value;
+}
+
+[[nodiscard]] auto observed_cgroup_inode(const ProcessId pid) -> std::optional<CgroupIdentity> {
+    const auto path = process_cgroup(pid);
+    if (!path.has_value() || path->empty() || path->front() != '/') {
+        return std::nullopt;
+    }
+    struct stat metadata{};
+    const std::string full = "/sys/fs/cgroup" + *path;
+    if (::stat(full.c_str(), &metadata) != 0 || !S_ISDIR(metadata.st_mode)) {
+        return std::nullopt;
+    }
+    return metadata.st_ino;
+}
+
+[[nodiscard]] auto pidfd_alive(const int descriptor, const ProcessId pid) -> bool {
+    if (descriptor < 0 || pid <= 0) {
+        return false;
+    }
+    std::ifstream input{"/proc/self/fdinfo/" + std::to_string(descriptor)};
+    std::string line;
+    bool matched{};
+    while (std::getline(input, line)) {
+        if (line.starts_with("Pid:\t")) {
+            const auto observed = numeric(std::string_view{line}.substr(5U));
+            matched = observed.has_value() && std::cmp_equal(*observed, pid);
+            break;
+        }
+    }
+    pollfd event{.fd = descriptor, .events = POLLIN, .revents = 0};
+    return matched && ::poll(&event, 1, 0) == 0;
+}
+
+[[nodiscard]] auto scope_name(const RequestId &id) -> std::string { return "s-" + hex(id); }
+
+[[nodiscard]] auto serialize(const ScopeRecord &record) -> std::string {
+    return "OAPR-S1\n" + hex(record.request) + '\n' + hex(record.route) + '\n' +
+           std::to_string(record.cgroup) + '\n' + std::to_string(record.owner.uid) + '\n' +
+           std::to_string(record.owner.pid) + '\n' + std::to_string(record.owner.start_identity) +
+           '\n' + std::to_string(record.deadline.count()) + '\n' + record.boot_identity + '\n' +
+           record.broker_instance + '\n' + std::to_string(record.launcher.uid) + '\n' +
+           std::to_string(record.launcher.pid) + '\n' +
+           std::to_string(record.launcher.start_identity) + '\n' +
+           std::to_string(record.state == ScopeState::closed ? 2 : 1) + '\n';
+}
+
+[[nodiscard]] auto parse_record(const std::string &data) -> std::optional<ScopeRecord> {
+    std::istringstream input{data};
+    std::array<std::string, 14> lines{};
+    for (auto &line : lines) {
+        if (!std::getline(input, line)) {
+            return std::nullopt;
+        }
+    }
+    std::string extra;
+    if (std::getline(input, extra) || lines[0] != "OAPR-S1") {
+        return std::nullopt;
+    }
+    auto request = parse_id<RequestId>(lines[1]);
+    auto route = parse_id<RouteId>(lines[2]);
+    auto cgroup = numeric(lines[3]);
+    auto owner_uid = numeric(lines[4]);
+    auto owner_pid = numeric(lines[5]);
+    auto owner_start = numeric(lines[6]);
+    auto deadline = numeric(lines[7]);
+    auto launcher_uid = numeric(lines[10]);
+    auto launcher_pid = numeric(lines[11]);
+    auto launcher_start = numeric(lines[12]);
+    auto state = numeric(lines[13]);
+    if (!request.has_value() || !route.has_value() || !cgroup.has_value() ||
+        !owner_uid.has_value() || *owner_uid > UINT32_MAX || !owner_pid.has_value() ||
+        *owner_pid > INT32_MAX || !owner_start.has_value() || !deadline.has_value() ||
+        *deadline > INT64_MAX || lines[8].size() != 36U || lines[9].size() != 32U ||
+        !launcher_uid.has_value() || *launcher_uid > UINT32_MAX || !launcher_pid.has_value() ||
+        *launcher_pid > INT32_MAX || !launcher_start.has_value() || !state.has_value() ||
+        (*state != 1U && *state != 2U)) {
+        return std::nullopt;
+    }
+    return ScopeRecord{
+        .request = *request,
+        .route = *route,
+        .cgroup = *cgroup,
+        .owner =
+            ProcessIdentity{
+                .uid = static_cast<UserId>(*owner_uid),
+                .pid = static_cast<ProcessId>(*owner_pid),
+                .start_identity = *owner_start,
+            },
+        .launcher =
+            ProcessIdentity{
+                .uid = static_cast<UserId>(*launcher_uid),
+                .pid = static_cast<ProcessId>(*launcher_pid),
+                .start_identity = *launcher_start,
+            },
+        .deadline = std::chrono::nanoseconds{static_cast<std::int64_t>(*deadline)},
+        .boot_identity = lines[8],
+        .broker_instance = lines[9],
+        .state = *state == 1U ? ScopeState::active : ScopeState::closed,
+    };
+}
+
+[[nodiscard]] auto read_scope(const RequestId &id) -> Result<ScopeRecord> {
+    auto data = root_file(std::filesystem::path{scope_path} / scope_name(id), 384U);
+    if (!data.has_value()) {
+        return std::unexpected{Error::denied};
+    }
+    auto record = parse_record(*data);
+    if (!record.has_value() || record->request.value != id.value) {
+        return std::unexpected{Error::denied};
+    }
+    return *record;
+}
+
+[[nodiscard]] auto save_scope(const ScopeRecord &record) -> Result<void> {
+    auto directory = secure_directory(std::filesystem::path{scope_path}, true);
+    if (!directory.has_value()) {
+        return std::unexpected{directory.error()};
+    }
+    std::array<std::uint8_t, 8> nonce{};
+    if (::getrandom(nonce.data(), nonce.size(), 0) != static_cast<ssize_t>(nonce.size())) {
+        return std::unexpected{Error::unavailable};
+    }
+    constexpr std::string_view digits{"0123456789abcdef"};
+    std::string temporary{"t-" + hex(record.request)};
+    for (const auto value : nonce) {
+        temporary.push_back(digits[value >> 4U]);
+        temporary.push_back(digits[value & 0x0fU]);
+    }
+    Descriptor file{::openat(directory->get(), temporary.c_str(),
+                             O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600)};
+    if (file.get() < 0) {
+        return std::unexpected{Error::unavailable};
+    }
+    const std::string data = serialize(record);
+    std::size_t position{};
+    while (position < data.size()) {
+        const auto written = ::write(file.get(), data.data() + position, data.size() - position);
+        if (written <= 0) {
+            (void)::unlinkat(directory->get(), temporary.c_str(), 0);
+            return std::unexpected{Error::unavailable};
+        }
+        position += static_cast<std::size_t>(written);
+    }
+    if (::fsync(file.get()) != 0) {
+        (void)::unlinkat(directory->get(), temporary.c_str(), 0);
+        return std::unexpected{Error::unavailable};
+    }
+    file.reset();
+    const std::string permanent = scope_name(record.request);
+    if (::syscall(SYS_renameat2, directory->get(), temporary.c_str(), directory->get(),
+                  permanent.c_str(), 0U) != 0 ||
+        ::fsync(directory->get()) != 0) {
+        (void)::unlinkat(directory->get(), temporary.c_str(), 0);
+        return std::unexpected{Error::unknown_execution_outcome};
+    }
+    return {};
+}
+
+[[nodiscard]] auto now() -> std::chrono::nanoseconds {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch());
+}
+
+[[nodiscard]] auto argv_strings(const Argv &argv) -> Result<std::vector<std::string>> {
+    if (argv.empty() || argv.size() > Limits::maximum_arguments) {
+        return std::unexpected{Error::invalid_input};
+    }
+    std::vector<std::string> result;
+    result.reserve(argv.size());
+    std::size_t aggregate{};
+    for (const auto &argument : argv) {
+        if (argument.empty() || argument.size() > Limits::maximum_argument_bytes ||
+            aggregate > Limits::maximum_aggregate_argument_bytes - argument.size()) {
+            return std::unexpected{Error::invalid_input};
+        }
+        aggregate += argument.size();
+        std::string value;
+        value.reserve(argument.size());
+        for (const auto byte : argument) {
+            const auto character = std::to_integer<unsigned char>(byte);
+            if (character == 0U) {
+                return std::unexpected{Error::invalid_input};
+            }
+            value.push_back(static_cast<char>(character));
+        }
+        result.push_back(std::move(value));
+    }
+    if (result.front().front() != '/') {
+        return std::unexpected{Error::invalid_input};
+    }
+    return result;
+}
+
+[[nodiscard]] auto child_identity(const ProcessId pid) -> Result<ProcessIdentity> {
+    const auto uid = real_uid(pid);
+    const auto start = process_start(pid);
+    if (!uid.has_value() || !start.has_value()) {
+        return std::unexpected{Error::unavailable};
+    }
+    return ProcessIdentity{.uid = *uid, .pid = pid, .start_identity = *start};
+}
+
+[[nodiscard]] auto pidfd(const ProcessId pid) -> Descriptor {
+    const auto result = ::syscall(SYS_pidfd_open, pid, 0);
+    if (result < 0 || result > INT32_MAX) {
+        return Descriptor{};
+    }
+    return Descriptor{static_cast<int>(result)};
+}
+
+auto terminate_process(const ProcessId pid) -> void {
+    constexpr int terminate_signal{9};
+    (void)::syscall(SYS_kill, pid, terminate_signal);
+}
+
+[[nodiscard]] auto release_child(const int gate, const ProcessId pid) -> bool {
+    const char release{'R'};
+    if (::write(gate, &release, 1U) == 1) {
+        return true;
+    }
+    terminate_process(pid);
+    (void)::waitpid(pid, nullptr, 0);
+    return false;
+}
+
+[[noreturn]] auto exec_scoped_child(const int gate_read, const int gate_write, const int ready_read,
+                                    const int ready_write, const uid_t uid, const gid_t gid,
+                                    const std::vector<char *> &arguments) -> void {
+    (void)::close(gate_write);
+    (void)::close(ready_read);
+    if (::setgroups(0, nullptr) != 0 || ::setgid(gid) != 0 || ::setuid(uid) != 0 ||
+        ::chdir("/") != 0) {
+        _exit(125);
+    }
+    const char ready_byte{'Y'};
+    if (::write(ready_write, &ready_byte, 1U) != 1) {
+        _exit(125);
+    }
+    (void)::close(ready_write);
+    char release{};
+    if (::read(gate_read, &release, 1U) != 1 || release != 'R') {
+        _exit(125);
+    }
+    (void)::close(gate_read);
+    char *const environment[] = {nullptr};
+    (void)::execve(arguments.front(), arguments.data(), environment);
+    _exit(127);
+}
+
+[[nodiscard]] auto socket_option_enabled(const int socket, const int option) -> bool {
+    int enabled{};
+    socklen_t length{sizeof(enabled)};
+    return ::getsockopt(socket, SOL_SOCKET, option, &enabled, &length) == 0 &&
+           length == sizeof(enabled) && enabled == 1;
+}
+
+[[nodiscard]] auto bounded_ancillary(const bool invalid, const std::size_t rights_messages,
+                                     const std::size_t transferred, const std::size_t pidfds)
+    -> bool {
+    return !invalid && rights_messages <= 1U && transferred <= 4U && pidfds == 1U;
+}
+
+[[nodiscard]] auto parse_ancillary_entry(cmsghdr *const entry, std::optional<ucred> &credentials,
+                                         std::vector<Descriptor> &pidfds,
+                                         std::vector<ReceivedFd> &transferred,
+                                         std::size_t &rights_messages) -> bool {
+    if (entry->cmsg_level != SOL_SOCKET) {
+        return false;
+    }
+    if (entry->cmsg_type == SCM_CREDENTIALS && entry->cmsg_len == CMSG_LEN(sizeof(ucred))) {
+        ucred value{};
+        // INVARIANT: cmsg_len was checked against the exact ucred payload length.
+        std::memcpy(&value, CMSG_DATA(entry), sizeof(value));
+        if (credentials.has_value()) {
+            return false;
+        }
+        credentials = value;
+        return true;
+    }
+    if (entry->cmsg_type == SCM_PIDFD && entry->cmsg_len == CMSG_LEN(sizeof(int))) {
+        int value{-1};
+        // INVARIANT: cmsg_len was checked against the exact descriptor payload length.
+        std::memcpy(&value, CMSG_DATA(entry), sizeof(value));
+        pidfds.emplace_back(value);
+        return true;
+    }
+    if (entry->cmsg_type != SCM_RIGHTS || entry->cmsg_len <= CMSG_LEN(0U) ||
+        (entry->cmsg_len - CMSG_LEN(0U)) % sizeof(int) != 0U) {
+        return false;
+    }
+    const auto descriptors = (entry->cmsg_len - CMSG_LEN(0U)) / sizeof(int);
+    std::array<int, 32> values{};
+    if (descriptors > values.size()) {
+        return false;
+    }
+    // INVARIANT: cmsg_len is integral descriptor bytes within the control buffer.
+    std::memcpy(values.data(), CMSG_DATA(entry), descriptors * sizeof(int));
+    for (std::size_t index{}; index < descriptors; ++index) {
+        transferred.emplace_back(values[index]);
+    }
+    ++rights_messages;
+    return true;
+}
+
+} // namespace
+
+ReceivedFd::ReceivedFd(const int descriptor) noexcept : descriptor_{descriptor} {}
+
+ReceivedFd::ReceivedFd(ReceivedFd &&other) noexcept
+    : descriptor_{std::exchange(other.descriptor_, -1)} {}
+
+auto ReceivedFd::operator=(ReceivedFd &&other) noexcept -> ReceivedFd & {
+    if (this != &other) {
+        if (descriptor_ >= 0) {
+            (void)::close(descriptor_);
+        }
+        descriptor_ = std::exchange(other.descriptor_, -1);
+    }
+    return *this;
+}
+
+ReceivedFd::~ReceivedFd() {
+    if (descriptor_ >= 0) {
+        (void)::close(descriptor_);
+    }
+}
+
+auto ReceivedFd::release() noexcept -> int { return std::exchange(descriptor_, -1); }
+
+KernelPeer::KernelPeer(const int pidfd, const ProcessIdentity process,
+                       const CgroupIdentity cgroup_identity,
+                       std::vector<ReceivedFd> transferred) noexcept
+    : pidfd_{pidfd}, process_{process}, cgroup_identity_{cgroup_identity},
+      transferred_{std::move(transferred)} {}
+
+KernelPeer::KernelPeer(KernelPeer &&other) noexcept
+    : pidfd_{std::exchange(other.pidfd_, -1)}, process_{other.process_},
+      cgroup_identity_{other.cgroup_identity_}, transferred_{std::move(other.transferred_)} {}
+
+auto KernelPeer::operator=(KernelPeer &&other) noexcept -> KernelPeer & {
+    if (this != &other) {
+        if (pidfd_ >= 0) {
+            (void)::close(pidfd_);
+        }
+        pidfd_ = std::exchange(other.pidfd_, -1);
+        process_ = other.process_;
+        cgroup_identity_ = other.cgroup_identity_;
+        transferred_ = std::move(other.transferred_);
+    }
+    return *this;
+}
+
+KernelPeer::~KernelPeer() {
+    if (pidfd_ >= 0) {
+        (void)::close(pidfd_);
+    }
+}
+
+auto KernelPeer::take_transferred_descriptors() -> std::vector<ReceivedFd> {
+    return std::exchange(transferred_, {});
+}
+
+auto KernelPeer::enable_capture(const int socket) -> Result<void> {
+    const int enabled{1};
+    if (::setsockopt(socket, SOL_SOCKET, SO_PASSCRED, &enabled, sizeof(enabled)) != 0 ||
+        ::setsockopt(socket, SOL_SOCKET, SO_PASSPIDFD, &enabled, sizeof(enabled)) != 0) {
+        return std::unexpected{Error::unavailable};
+    }
+    return {};
+}
+
+auto KernelPeer::receive(const int socket, const std::span<std::byte> payload)
+    -> Result<std::pair<KernelPeer, std::size_t>> {
+    if (!socket_option_enabled(socket, SO_PASSCRED) ||
+        !socket_option_enabled(socket, SO_PASSPIDFD)) {
+        return std::unexpected{Error::denied};
+    }
+    alignas(cmsghdr) std::array<char, CMSG_SPACE(sizeof(ucred)) + CMSG_SPACE(sizeof(int)) +
+                                          CMSG_SPACE(4U * sizeof(int))>
+        control{};
+    iovec vector{.iov_base = payload.data(), .iov_len = payload.size()};
+    msghdr message{};
+    message.msg_iov = &vector;
+    message.msg_iovlen = 1;
+    message.msg_control = control.data();
+    message.msg_controllen = control.size();
+    const auto count = ::recvmsg(socket, &message, MSG_CMSG_CLOEXEC);
+    std::optional<ucred> credentials;
+    std::vector<Descriptor> pidfds;
+    std::vector<ReceivedFd> transferred;
+    bool invalid_ancillary{};
+    std::size_t rights_messages{};
+    for (auto *entry = CMSG_FIRSTHDR(&message); entry != nullptr;
+         entry = CMSG_NXTHDR(&message, entry)) {
+        if (!parse_ancillary_entry(entry, credentials, pidfds, transferred, rights_messages)) {
+            invalid_ancillary = true;
+        }
+    }
+    if (count <= 0 ||
+        !bounded_ancillary(invalid_ancillary, rights_messages, transferred.size(), pidfds.size()) ||
+        !credentials.has_value() || credentials->pid <= 0 ||
+        (static_cast<unsigned int>(message.msg_flags) &
+         (static_cast<unsigned int>(MSG_CTRUNC) | static_cast<unsigned int>(MSG_TRUNC))) != 0U ||
+        !pidfd_alive(pidfds.front().get(), credentials->pid)) {
+        return std::unexpected{Error::denied};
+    }
+    const auto start = process_start(credentials->pid);
+    const auto uid = real_uid(credentials->pid);
+    const auto cgroup = observed_cgroup_inode(credentials->pid);
+    if (!start.has_value() || !uid.has_value() || !cgroup.has_value() || *uid != credentials->uid ||
+        !pidfd_alive(pidfds.front().get(), credentials->pid)) {
+        return std::unexpected{Error::denied};
+    }
+    KernelPeer peer{pidfds.front().release(),
+                    ProcessIdentity{
+                        .uid = *uid,
+                        .pid = credentials->pid,
+                        .start_identity = *start,
+                    },
+                    *cgroup, std::move(transferred)};
+    return std::pair<KernelPeer, std::size_t>{std::move(peer), static_cast<std::size_t>(count)};
+}
+
+auto launch_scope(const Route &route, const Argv &argv) -> Result<Scope> {
+    if (::geteuid() != 0 || !valid_id(route.id) || route.remaining_lifetime.count() <= 0 ||
+        route.remaining_lifetime > Limits::maximum_route_duration) {
+        return std::unexpected{Error::denied};
+    }
+    auto command = argv_strings(argv);
+    auto current_mode = mode();
+    auto const scopes = secure_directory(std::filesystem::path{scope_path}, true);
+    auto cgroups = secure_directory(std::filesystem::path{cgroup_path}, true);
+    if (!command.has_value() || !current_mode.has_value() || *current_mode != "enabled\n" ||
+        !broker_available() || !scopes.has_value() || !cgroups.has_value()) {
+        return std::unexpected{Error::denied};
+    }
+    const auto *const requester = ::getpwnam("ntw");
+    if (requester == nullptr || requester->pw_uid != 1000U) {
+        return std::unexpected{Error::denied};
+    }
+    RequestId request{};
+    if (::getrandom(request.value.data(), request.value.size(), 0) !=
+        static_cast<ssize_t>(request.value.size())) {
+        return std::unexpected{Error::unavailable};
+    }
+    const std::string name = scope_name(request);
+    if (::mkdirat(cgroups->get(), name.c_str(), 0700) != 0) {
+        return std::unexpected{Error::unavailable};
+    }
+    Descriptor cgroup{
+        ::openat(cgroups->get(), name.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)};
+    struct stat cgroup_metadata{};
+    if (cgroup.get() < 0 || ::fstat(cgroup.get(), &cgroup_metadata) != 0 ||
+        cgroup_metadata.st_uid != 0 || (cgroup_metadata.st_mode & 0022U) != 0U) {
+        return std::unexpected{Error::denied};
+    }
+    std::array<int, 2> gate{};
+    std::array<int, 2> ready{};
+    if (::pipe2(gate.data(), O_CLOEXEC) != 0 || ::pipe2(ready.data(), O_CLOEXEC) != 0) {
+        return std::unexpected{Error::unavailable};
+    }
+    Descriptor gate_read{gate[0]};
+    const Descriptor gate_write{gate[1]};
+    const Descriptor ready_read{ready[0]};
+    Descriptor ready_write{ready[1]};
+    std::vector<char *> arguments;
+    arguments.reserve(command->size() + 1U);
+    for (auto &part : *command) {
+        arguments.push_back(part.data());
+    }
+    arguments.push_back(nullptr);
+    const auto child = ::fork();
+    if (child < 0) {
+        return std::unexpected{Error::unavailable};
+    }
+    if (child == 0) {
+        exec_scoped_child(gate_read.get(), gate_write.get(), ready_read.get(), ready_write.get(),
+                          requester->pw_uid, requester->pw_gid, arguments);
+    }
+    gate_read.reset();
+    ready_write.reset();
+    char ready_byte{};
+    if (::read(ready_read.get(), &ready_byte, 1U) != 1 || ready_byte != 'Y') {
+        terminate_process(child);
+        (void)::waitpid(child, nullptr, 0);
+        return std::unexpected{Error::unavailable};
+    }
+    auto identity = child_identity(child);
+    Descriptor held_pidfd = pidfd(child);
+    Descriptor const procs{
+        ::openat(cgroup.get(), "cgroup.procs", O_WRONLY | O_CLOEXEC | O_NOFOLLOW)};
+    const std::string pid_text = std::to_string(child);
+    if (!identity.has_value() || identity->uid != requester->pw_uid || held_pidfd.get() < 0 ||
+        procs.get() < 0 ||
+        ::write(procs.get(), pid_text.data(), pid_text.size()) !=
+            static_cast<ssize_t>(pid_text.size())) {
+        terminate_process(child);
+        (void)::waitpid(child, nullptr, 0);
+        return std::unexpected{Error::unavailable};
+    }
+    const auto owner = child_identity(::getpid());
+    if (!owner.has_value()) {
+        terminate_process(child);
+        (void)::waitpid(child, nullptr, 0);
+        return std::unexpected{Error::unavailable};
+    }
+    const auto deadline = now() + route.remaining_lifetime;
+    const auto boot = boot_identity();
+    const auto instance = broker_instance();
+    if (!boot.has_value() || !instance.has_value()) {
+        terminate_process(child);
+        (void)::waitpid(child, nullptr, 0);
+        return std::unexpected{Error::unavailable};
+    }
+    ScopeRecord const record{
+        .request = request,
+        .route = route.id,
+        .cgroup = cgroup_metadata.st_ino,
+        .owner = *owner,
+        .launcher = *identity,
+        .deadline = deadline,
+        .boot_identity = *boot,
+        .broker_instance = *instance,
+    };
+    if (!save_scope(record).has_value()) {
+        terminate_process(child);
+        (void)::waitpid(child, nullptr, 0);
+        return std::unexpected{Error::unavailable};
+    }
+    {
+        auto &registry = scope_registry();
+        const std::scoped_lock lock{registry.mutex};
+        registry.held.emplace(name, HeldResources{
+                                        .pidfd = std::move(held_pidfd),
+                                        .cgroup = std::move(cgroup),
+                                        .launcher = *identity,
+                                    });
+    }
+    if (!release_child(gate_write.get(), child)) {
+        return std::unexpected{Error::unknown_execution_outcome};
+    }
+    return Scope{
+        .route_id = route.id,
+        .request_id = request,
+        .launcher = *identity,
+        .cgroup_identity = cgroup_metadata.st_ino,
+        .deadline = deadline,
+        .state = ScopeState::active,
+    };
+}
+
+auto verify_scope(const Scope &scope) -> Result<void> {
+    if (::geteuid() != 0 || scope.state != ScopeState::active || scope.launcher.uid != 1000U ||
+        !valid_id(scope.request_id) || !valid_id(scope.route_id)) {
+        return std::unexpected{Error::denied};
+    }
+    const auto record = read_scope(scope.request_id);
+    const auto owner = child_identity(::getpid());
+    const auto current_mode = mode();
+    if (!record.has_value() || !owner.has_value() || !current_mode.has_value() ||
+        *current_mode != "enabled\n" || !broker_available() ||
+        boot_identity() != record->boot_identity || broker_instance() != record->broker_instance ||
+        record->state != ScopeState::active || now() >= record->deadline ||
+        record->route.value != scope.route_id.value || record->cgroup != scope.cgroup_identity ||
+        record->deadline != scope.deadline || record->launcher.uid != scope.launcher.uid ||
+        record->launcher.pid != scope.launcher.pid ||
+        record->launcher.start_identity != scope.launcher.start_identity ||
+        record->owner.uid != owner->uid || record->owner.pid != owner->pid ||
+        record->owner.start_identity != owner->start_identity) {
+        return std::unexpected{Error::denied};
+    }
+    auto cgroup =
+        secure_directory(std::filesystem::path{cgroup_path} / scope_name(scope.request_id), true);
+    struct stat metadata{};
+    if (!cgroup.has_value() || ::fstat(cgroup->get(), &metadata) != 0 ||
+        metadata.st_ino != scope.cgroup_identity) {
+        return std::unexpected{Error::denied};
+    }
+    auto &registry = scope_registry();
+    const std::scoped_lock lock{registry.mutex};
+    const auto held = registry.held.find(scope_name(scope.request_id));
+    struct stat held_metadata{};
+    if (held == registry.held.end() || held->second.pidfd.get() < 0 ||
+        held->second.launcher.uid != scope.launcher.uid ||
+        held->second.launcher.pid != scope.launcher.pid ||
+        held->second.launcher.start_identity != scope.launcher.start_identity ||
+        ::fstat(held->second.cgroup.get(), &held_metadata) != 0 ||
+        held_metadata.st_ino != scope.cgroup_identity) {
+        return std::unexpected{Error::denied};
+    }
+    return {};
+}
+
+auto classify_caller(const KernelPeer &peer) -> Result<ScopeClassification> {
+    const auto observed = child_identity(peer.process().pid);
+    const auto cgroup = process_cgroup(peer.process().pid);
+    if (!observed.has_value() || !cgroup.has_value() ||
+        !pidfd_alive(peer.pidfd(), peer.process().pid) || observed->uid != peer.process().uid ||
+        observed->pid != peer.process().pid ||
+        observed->start_identity != peer.process().start_identity ||
+        observed_cgroup_inode(peer.process().pid) != peer.cgroup_identity()) {
+        return ScopeClassification{
+            .disposition = ScopeDisposition::refuse,
+            .route_id = std::nullopt,
+        };
+    }
+    const std::string prefix{"/omarchy-privilege/s-"};
+    if (!cgroup->starts_with(prefix)) {
+        auto current_mode = mode();
+        if (!current_mode.has_value()) {
+            const bool never_installed =
+                !std::filesystem::exists(std::filesystem::path{installed_path}) &&
+                !std::filesystem::exists(std::filesystem::path{cgroup_path});
+            return ScopeClassification{
+                .disposition = never_installed ? ScopeDisposition::local : ScopeDisposition::refuse,
+                .route_id = std::nullopt,
+            };
+        }
+        if (*current_mode == "disabled\n" || broker_available()) {
+            return ScopeClassification{
+                .disposition = ScopeDisposition::local,
+                .route_id = std::nullopt,
+            };
+        }
+        return ScopeClassification{
+            .disposition = ScopeDisposition::refuse,
+            .route_id = std::nullopt,
+        };
+    }
+    auto request = parse_id<RequestId>(std::string_view{*cgroup}.substr(prefix.size()));
+    if (!request.has_value()) {
+        return ScopeClassification{
+            .disposition = ScopeDisposition::refuse,
+            .route_id = std::nullopt,
+        };
+    }
+    auto record = read_scope(*request);
+    if (!record.has_value()) {
+        return ScopeClassification{
+            .disposition = ScopeDisposition::refuse,
+            .route_id = std::nullopt,
+        };
+    }
+    ScopeClassification result{.disposition = ScopeDisposition::refuse, .route_id = record->route};
+    const std::filesystem::path path = std::filesystem::path{cgroup_path} / scope_name(*request);
+    auto directory = secure_directory(path, true);
+    struct stat metadata{};
+    if (!directory.has_value() || ::fstat(directory->get(), &metadata) != 0 ||
+        metadata.st_ino != record->cgroup || peer.cgroup_identity() != metadata.st_ino) {
+        return result;
+    }
+    if (record->state == ScopeState::closed) {
+        const auto current_mode = mode();
+        if (current_mode.has_value() && (*current_mode == "disabled\n" || broker_available())) {
+            result.disposition = ScopeDisposition::local;
+            result.route_id.reset();
+        }
+        return result;
+    }
+    auto current_mode = mode();
+    const auto owner_start = process_start(record->owner.pid);
+    if (!current_mode.has_value() || *current_mode != "enabled\n" || !broker_available() ||
+        boot_identity() != record->boot_identity || broker_instance() != record->broker_instance ||
+        !owner_start.has_value() || *owner_start != record->owner.start_identity ||
+        now() >= record->deadline) {
+        return result;
+    }
+    if (!pidfd_alive(peer.pidfd(), peer.process().pid)) {
+        return result;
+    }
+    result.disposition = ScopeDisposition::remote;
+    return result;
+}
+
+auto close_scope(const RequestId &id) -> Result<void> {
+    if (::geteuid() != 0 || !valid_id(id)) {
+        return std::unexpected{Error::denied};
+    }
+    auto record = read_scope(id);
+    if (!record.has_value()) {
+        return std::unexpected{record.error()};
+    }
+    if (record->state == ScopeState::closed) {
+        return {};
+    }
+    record->state = ScopeState::closed;
+    auto saved = save_scope(*record);
+    if (!saved.has_value()) {
+        return std::unexpected{saved.error()};
+    }
+    auto &registry = scope_registry();
+    const std::scoped_lock lock{registry.mutex};
+    registry.held.erase(scope_name(id));
+    return {};
+}
+
+} // namespace omarchy::privilege

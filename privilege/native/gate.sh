@@ -15,6 +15,16 @@ readonly policy_image="${source_dir}/policy_image.cpp"
 readonly authority_instance="${source_dir}/authority_instance.cpp"
 readonly protocol_test="${repository_dir}/tests/native/privilege/protocol_test.cpp"
 readonly protocol="${source_dir}/protocol.cpp"
+readonly outcomes="${source_dir}/outcomes.cpp"
+readonly outcomes_test="${repository_dir}/tests/native/privilege/outcomes_test.cpp"
+readonly scope="${source_dir}/scope.cpp"
+readonly scope_suite="${repository_dir}/privilege/lab/scope_suite.cpp"
+readonly scope_test="${repository_dir}/tests/native/privilege/scope_test.cpp"
+readonly authority_suite="${repository_dir}/privilege/lab/authority_suite.cpp"
+readonly launcher="${source_dir}/launcher.cpp"
+readonly launcher_test="${repository_dir}/tests/native/privilege/launcher_test.cpp"
+readonly polkit_agent="${source_dir}/polkit_agent.cpp"
+readonly polkit_agent_test="${repository_dir}/tests/native/privilege/polkit_agent_test.cpp"
 
 mkdir -p "${build_dir}"
 chmod 700 "${build_dir}"
@@ -26,7 +36,11 @@ run_format() {
         "${source_dir}/authority_instance.hpp" "${policy_image}" "${authority_instance}" \
         "${policy_suite}" "${pending_auth_agent}" \
         "${source_dir}/protocol.hpp" "${protocol}" "${types_test}" "${policy_test}" \
-        "${protocol_test}"
+        "${protocol_test}" "${source_dir}/outcomes.hpp" "${outcomes}" "${outcomes_test}" \
+        "${source_dir}/scope.hpp" "${scope}" "${scope_suite}" "${scope_test}" \
+        "${authority_suite}" \
+        "${source_dir}/launcher.hpp" "${launcher}" "${launcher_test}" \
+        "${source_dir}/polkit_agent.hpp" "${polkit_agent}" "${polkit_agent_test}"
 }
 
 run_lint() {
@@ -35,7 +49,10 @@ run_lint() {
     cmake --build --preset gate
     run-clang-tidy -p "${build_dir}" -quiet -config-file "${tidy_config}" \
         -warnings-as-errors='*' "${policy_image}" "${authority_instance}" "${types_test}" \
-        "${policy_test}" "${policy_suite}" "${pending_auth_agent}" "${protocol}" "${protocol_test}"
+        "${policy_test}" "${policy_suite}" "${pending_auth_agent}" "${protocol}" \
+        "${protocol_test}" "${outcomes}" "${outcomes_test}" "${scope}" "${scope_suite}" \
+        "${scope_test}" "${authority_suite}" \
+        "${launcher}" "${launcher_test}" "${polkit_agent}" "${polkit_agent_test}"
 }
 
 run_tests() {

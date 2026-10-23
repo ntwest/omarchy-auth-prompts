@@ -27,6 +27,20 @@ target_include_directories(omarchy_privilege_protocol PUBLIC "${CMAKE_CURRENT_SO
 target_compile_features(omarchy_privilege_protocol PUBLIC cxx_std_23)
 set_target_properties(omarchy_privilege_protocol PROPERTIES CXX_EXTENSIONS OFF)
 
+add_library(omarchy_privilege_outcomes "${CMAKE_CURRENT_SOURCE_DIR}/outcomes.cpp")
+add_library(omarchy::privilege_outcomes ALIAS omarchy_privilege_outcomes)
+target_link_libraries(omarchy_privilege_outcomes PUBLIC omarchy::privilege_types)
+target_include_directories(omarchy_privilege_outcomes PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
+target_compile_features(omarchy_privilege_outcomes PUBLIC cxx_std_23)
+set_target_properties(omarchy_privilege_outcomes PROPERTIES CXX_EXTENSIONS OFF)
+
+add_library(omarchy_privilege_scope "${CMAKE_CURRENT_SOURCE_DIR}/scope.cpp")
+add_library(omarchy::privilege_scope ALIAS omarchy_privilege_scope)
+target_link_libraries(omarchy_privilege_scope PUBLIC omarchy::privilege_types)
+target_include_directories(omarchy_privilege_scope PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
+target_compile_features(omarchy_privilege_scope PUBLIC cxx_std_23)
+set_target_properties(omarchy_privilege_scope PROPERTIES CXX_EXTENSIONS OFF)
+
 add_executable(privilege_types_test
     "${CMAKE_CURRENT_SOURCE_DIR}/../../tests/native/privilege/types_test.cpp"
 )
@@ -47,6 +61,18 @@ set_target_properties(privilege_policy_suite PROPERTIES CXX_EXTENSIONS OFF)
 
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(SYSTEMD REQUIRED IMPORTED_TARGET libsystemd)
+add_library(omarchy_privilege_launcher
+    "${CMAKE_CURRENT_SOURCE_DIR}/launcher.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/polkit_agent.cpp"
+)
+add_library(omarchy::privilege_launcher ALIAS omarchy_privilege_launcher)
+target_link_libraries(omarchy_privilege_launcher PUBLIC omarchy::privilege_types
+    omarchy::privilege_policy omarchy::privilege_outcomes omarchy::privilege_scope)
+target_link_libraries(omarchy_privilege_launcher PRIVATE PkgConfig::SYSTEMD)
+target_include_directories(omarchy_privilege_launcher PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
+target_compile_features(omarchy_privilege_launcher PUBLIC cxx_std_23)
+set_target_properties(omarchy_privilege_launcher PROPERTIES CXX_EXTENSIONS OFF)
+
 add_executable(privilege_pending_auth_agent "${CMAKE_CURRENT_SOURCE_DIR}/../lab/pending_auth_agent.cpp")
 target_link_libraries(privilege_pending_auth_agent PRIVATE omarchy::privilege_types PkgConfig::SYSTEMD)
 set_target_properties(privilege_pending_auth_agent PROPERTIES CXX_EXTENSIONS OFF)
@@ -57,9 +83,45 @@ add_executable(privilege_protocol_test
 target_link_libraries(privilege_protocol_test PRIVATE omarchy::privilege_protocol)
 set_target_properties(privilege_protocol_test PROPERTIES CXX_EXTENSIONS OFF)
 
+add_executable(privilege_outcomes_test
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../tests/native/privilege/outcomes_test.cpp"
+)
+target_link_libraries(privilege_outcomes_test PRIVATE omarchy::privilege_outcomes)
+set_target_properties(privilege_outcomes_test PROPERTIES CXX_EXTENSIONS OFF)
+
+add_executable(privilege_scope_suite "${CMAKE_CURRENT_SOURCE_DIR}/../lab/scope_suite.cpp")
+target_link_libraries(privilege_scope_suite PRIVATE omarchy::privilege_scope)
+set_target_properties(privilege_scope_suite PROPERTIES CXX_EXTENSIONS OFF)
+
+add_executable(privilege_authority_suite "${CMAKE_CURRENT_SOURCE_DIR}/../lab/authority_suite.cpp")
+target_link_libraries(privilege_authority_suite PRIVATE omarchy::privilege_launcher)
+set_target_properties(privilege_authority_suite PROPERTIES CXX_EXTENSIONS OFF)
+
+add_executable(privilege_scope_test
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../tests/native/privilege/scope_test.cpp"
+)
+target_link_libraries(privilege_scope_test PRIVATE omarchy::privilege_scope)
+set_target_properties(privilege_scope_test PROPERTIES CXX_EXTENSIONS OFF)
+
+add_executable(privilege_launcher_test
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../tests/native/privilege/launcher_test.cpp"
+)
+target_link_libraries(privilege_launcher_test PRIVATE omarchy::privilege_launcher)
+set_target_properties(privilege_launcher_test PROPERTIES CXX_EXTENSIONS OFF)
+
+add_executable(privilege_polkit_agent_test
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../tests/native/privilege/polkit_agent_test.cpp"
+)
+target_link_libraries(privilege_polkit_agent_test PRIVATE omarchy::privilege_launcher)
+set_target_properties(privilege_polkit_agent_test PROPERTIES CXX_EXTENSIONS OFF)
+
 if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
-    foreach(target omarchy_privilege_policy omarchy_privilege_protocol privilege_types_test
-                   privilege_policy_image_test privilege_policy_suite privilege_protocol_test privilege_pending_auth_agent)
+    foreach(target omarchy_privilege_policy omarchy_privilege_protocol omarchy_privilege_outcomes
+                   omarchy_privilege_scope omarchy_privilege_launcher privilege_types_test
+                   privilege_policy_image_test privilege_policy_suite privilege_protocol_test
+                   privilege_pending_auth_agent privilege_outcomes_test privilege_scope_suite
+                   privilege_scope_test privilege_authority_suite
+                   privilege_launcher_test privilege_polkit_agent_test)
         target_compile_options(${target} PRIVATE
             -Wall
             -Wextra
@@ -79,8 +141,12 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
 endif()
 
 if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
-    foreach(target omarchy_privilege_policy omarchy_privilege_protocol privilege_types_test
-                   privilege_policy_image_test privilege_policy_suite privilege_protocol_test privilege_pending_auth_agent)
+    foreach(target omarchy_privilege_policy omarchy_privilege_protocol omarchy_privilege_outcomes
+                   omarchy_privilege_scope omarchy_privilege_launcher privilege_types_test
+                   privilege_policy_image_test privilege_policy_suite privilege_protocol_test
+                   privilege_pending_auth_agent privilege_outcomes_test privilege_scope_suite
+                   privilege_scope_test privilege_authority_suite
+                   privilege_launcher_test privilege_polkit_agent_test)
         target_compile_options(${target} PRIVATE -Wimplicit-fallthrough)
     endforeach()
 endif()
@@ -89,4 +155,8 @@ if(BUILD_TESTING)
     add_test(NAME privilege_types_test COMMAND privilege_types_test)
     add_test(NAME privilege_policy_image_test COMMAND privilege_policy_image_test)
     add_test(NAME privilege_protocol_test COMMAND privilege_protocol_test)
+    add_test(NAME privilege_outcomes_test COMMAND privilege_outcomes_test)
+    add_test(NAME privilege_scope_test COMMAND privilege_scope_test)
+    add_test(NAME privilege_launcher_test COMMAND privilege_launcher_test)
+    add_test(NAME privilege_polkit_agent_test COMMAND privilege_polkit_agent_test)
 endif()
