@@ -5,8 +5,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <expected>
-#include <optional>
 #include <span>
+#include <variant>
 #include <vector>
 
 namespace omarchy::privilege {
@@ -97,6 +97,37 @@ enum class ExecutionState {
     finished,
     unknown,
 };
+
+struct NotStarted final {};
+
+struct Committed final {};
+
+struct Exited final {
+    std::int32_t status{};
+};
+
+struct Signaled final {
+    std::int32_t signal{};
+};
+
+using TerminalStatus = std::variant<Exited, Signaled>;
+
+class Finished final {
+  public:
+    explicit Finished(Exited exited) : termination_{exited} {}
+    explicit Finished(Signaled signaled) : termination_{signaled} {}
+
+    [[nodiscard]] auto termination() const noexcept -> const TerminalStatus & {
+        return termination_;
+    }
+
+  private:
+    TerminalStatus termination_;
+};
+
+struct Unknown final {};
+
+using ExecutionOutcome = std::variant<NotStarted, Committed, Finished, Unknown>;
 
 enum class Error {
     invalid_input,
@@ -210,9 +241,7 @@ struct OwnedJob final {
 
 struct ExecutionResult final {
     RequestId request_id;
-    ExecutionState state{ExecutionState::unknown};
-    std::optional<std::int32_t> exit_status;
-    std::optional<std::int32_t> terminating_signal;
+    ExecutionOutcome outcome;
 };
 
 } // namespace omarchy::privilege

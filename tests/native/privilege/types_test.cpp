@@ -3,9 +3,9 @@
 #include <chrono>
 #include <cstddef>
 #include <expected>
-#include <optional>
 #include <span>
 #include <type_traits>
+#include <variant>
 #include <vector>
 
 namespace privilege = omarchy::privilege;
@@ -17,6 +17,11 @@ auto main() -> int {
     static_assert(sizeof(privilege::RequestId) == 16U);
     static_assert(sizeof(privilege::RouteId) == 16U);
     static_assert(sizeof(privilege::Nonce) == 32U);
+    static_assert(!std::is_default_constructible_v<privilege::Finished>);
+    static_assert(
+        !std::is_constructible_v<privilege::Finished, privilege::Exited, privilege::Signaled>);
+    static_assert(!std::is_constructible_v<privilege::ExecutionOutcome, privilege::NotStarted,
+                                           privilege::Exited>);
 
     const privilege::MachineIdentity requester{{std::byte{0x01}}};
     const privilege::MachineIdentity target{{std::byte{0x02}}};
@@ -112,17 +117,25 @@ auto main() -> int {
         .child = caller,
         .state = privilege::ExecutionState::committed,
     };
-    const privilege::ExecutionResult result{
+    const privilege::ExecutionResult exited_result{
         .request_id = request_id,
-        .state = privilege::ExecutionState::finished,
-        .exit_status = 0,
-        .terminating_signal = std::nullopt,
+        .outcome = privilege::Finished{privilege::Exited{0}},
     };
-    const privilege::ExecutionResult unavailable{
+    const privilege::ExecutionResult signaled_result{
         .request_id = request_id,
-        .state = privilege::ExecutionState::unknown,
-        .exit_status = std::nullopt,
-        .terminating_signal = std::nullopt,
+        .outcome = privilege::Finished{privilege::Signaled{9}},
+    };
+    const privilege::ExecutionResult not_started_result{
+        .request_id = request_id,
+        .outcome = privilege::NotStarted{},
+    };
+    const privilege::ExecutionResult committed_result{
+        .request_id = request_id,
+        .outcome = privilege::Committed{},
+    };
+    const privilege::ExecutionResult unknown_result{
+        .request_id = request_id,
+        .outcome = privilege::Unknown{},
     };
 
     const privilege::Result<int> accepted{42};
@@ -150,12 +163,22 @@ auto main() -> int {
         challenge.invocation.argv == invocation.argv && approval.user_present &&
         approval.user_verified && route.id.value == route_id.value &&
         authority.profile.value == profile.value && scope.state == privilege::ScopeState::active &&
-        job.state == privilege::ExecutionState::committed &&
-        result.exit_status == std::optional{0} && !result.terminating_signal.has_value();
-    const bool unknown_outcome = unavailable.state == privilege::ExecutionState::unknown &&
-                                 !unavailable.exit_status.has_value() &&
-                                 !unavailable.terminating_signal.has_value();
+        job.state == privilege::ExecutionState::committed;
+    const auto *exited = std::get_if<privilege::Finished>(&exited_result.outcome);
+    const auto *signaled = std::get_if<privilege::Finished>(&signaled_result.outcome);
+    const auto *exited_status =
+        exited == nullptr ? nullptr : std::get_if<privilege::Exited>(&exited->termination());
+    const auto *terminating_signal =
+        signaled == nullptr ? nullptr : std::get_if<privilege::Signaled>(&signaled->termination());
+    const bool terminal_outcomes = exited_status != nullptr && exited_status->status == 0 &&
+                                   terminating_signal != nullptr && terminating_signal->signal == 9;
+    const bool nonterminal_outcomes =
+        std::holds_alternative<privilege::NotStarted>(not_started_result.outcome) &&
+        std::holds_alternative<privilege::Committed>(committed_result.outcome) &&
+        std::holds_alternative<privilege::Unknown>(unknown_result.outcome);
 
-    return accepted_value && denied_value && limits_match && records_match && unknown_outcome ? 0
-                                                                                              : 1;
+    return accepted_value && denied_value && limits_match && records_match && terminal_outcomes &&
+                   nonterminal_outcomes
+               ? 0
+               : 1;
 }
