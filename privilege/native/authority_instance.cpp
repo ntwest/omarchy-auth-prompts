@@ -696,12 +696,32 @@ auto activate_profile(const ProfileManifest &manifest) -> Result<AuthorityInstan
         return std::unexpected{transition.error()};
     }
     auto record = current_record();
-    if (!record.has_value() || record->profile.value != recaptured->id.value ||
-        record->snapshot_digest != recaptured->image_digest ||
-        record->snapshot_verity_digest != recaptured->verity_digest ||
-        record->snapshot_device != image->device || record->snapshot_inode != image->inode ||
-        record->snapshot_image != recaptured->image_path) {
-        report_stage("activate_record");
+    if (!record.has_value()) {
+        report_stage("activate_record_missing");
+        return std::unexpected{Error::denied};
+    }
+    if (record->profile.value != recaptured->id.value) {
+        report_stage("activate_record_profile");
+        return std::unexpected{Error::denied};
+    }
+    if (record->snapshot_digest != recaptured->image_digest) {
+        report_stage("activate_record_image");
+        return std::unexpected{Error::denied};
+    }
+    if (record->snapshot_verity_digest != recaptured->verity_digest) {
+        report_stage("activate_record_verity");
+        return std::unexpected{Error::denied};
+    }
+    if (record->snapshot_device != image->device) {
+        report_stage("activate_record_device");
+        return std::unexpected{Error::denied};
+    }
+    if (record->snapshot_inode != image->inode) {
+        report_stage("activate_record_inode");
+        return std::unexpected{Error::denied};
+    }
+    if (record->snapshot_image != recaptured->image_path) {
+        report_stage("activate_record_path");
         return std::unexpected{Error::denied};
     }
     AuthorityInstance instance{
