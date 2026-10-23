@@ -112,6 +112,19 @@ auto test_executable(char *const executable, const bool expects_forged_output) -
     }
     return linked_refused && prefilled_refused;
 }
+
+auto death_handshake_probe(char *const executable) -> bool {
+    char mode[] = "death-handshake-probe";
+    char guard[] = "OMARCHY_PRIVILEGE_MARKER_PROBE=1";
+    char *const arguments[] = {executable, mode, nullptr};
+    char *const environment[] = {guard, nullptr};
+    int child{};
+    if (::posix_spawn(&child, executable, nullptr, nullptr, arguments, environment) != 0) {
+        return false;
+    }
+    int status{};
+    return ::waitpid(child, &status, 0) == child && status == 0;
+}
 } // namespace
 
 auto main(const int argc, char *const *const argv) -> int {
@@ -120,5 +133,6 @@ auto main(const int argc, char *const *const argv) -> int {
     }
     const bool authority = test_executable(argv[1], true);
     const bool callback = test_executable(argv[2], false);
-    return authority && callback ? 0 : 1;
+    const bool handshake = death_handshake_probe(argv[1]);
+    return authority && callback && handshake ? 0 : 1;
 }

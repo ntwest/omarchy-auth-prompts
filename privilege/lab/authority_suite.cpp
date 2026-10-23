@@ -45,6 +45,7 @@
 #include <sys/un.h>
 #include <sys/wait.h>
 #include <system_error>
+#include <type_traits>
 #include <unistd.h>
 #include <utility>
 #include <variant>
@@ -64,6 +65,14 @@ constexpr std::string_view agent_death_token{"kill-after-bound-begin-v1\n"};
 constexpr int marker_descriptor = 3;
 
 enum class RunMode { full, one_request, admission, agent_death, native_denial, implicit };
+
+struct DeathReport final {
+    privilege::RequestId job;
+    privilege::RequestId output;
+    privilege::RequestId scope;
+    privilege::ProcessId scope_launcher_pid{};
+};
+static_assert(std::is_trivially_copyable_v<DeathReport>);
 
 class Descriptor final {
   public:
@@ -528,6 +537,32 @@ auto check(const bool condition, const std::string_view name) -> bool {
 auto marker_probe_enabled() -> bool {
     const char *const enabled = ::getenv("OMARCHY_PRIVILEGE_MARKER_PROBE");
     return ::geteuid() != 0 && enabled != nullptr && std::string_view{enabled} == "1";
+}
+
+auto wait_for_death_worker(int worker) -> std::optional<int>;
+
+auto death_handshake_probe() -> int {
+    std::array<int, 2> channel{};
+    if (::pipe2(channel.data(), O_CLOEXEC) != 0) {
+        return 1;
+    }
+    Descriptor report_read{channel[0]};
+    Descriptor report_write{channel[1]};
+    const auto worker = ::fork();
+    if (worker == 0) {
+        report_read.reset();
+        DeathReport report{};
+        report.scope_launcher_pid = static_cast<privilege::ProcessId>(::getpid());
+        _exit(write_bytes(report_write.get(), std::as_bytes(std::span{&report, 1})) ? 73 : 74);
+    }
+    report_write.reset();
+    if (worker <= 0) {
+        return 1;
+    }
+    DeathReport report{};
+    const bool received = read_exact(report_read.get(), &report, sizeof(report));
+    const auto status = wait_for_death_worker(worker);
+    return received && report.scope_launcher_pid == worker && status == 73 * 256 ? 0 : 1;
 }
 
 auto marker_probe_child() -> int {
@@ -1086,7 +1121,8 @@ auto lifecycle_job(privilege::Launcher &launcher, const privilege::Scope &scope,
 }
 
 auto run_agent_death(privilege::Launcher &launcher, const privilege::Route &route,
-                     const privilege::Scope &scope, const privilege::ByteView public_key) -> bool {
+                     const privilege::Scope &scope, const privilege::ByteView public_key,
+                     const int report_descriptor) -> bool {
     const auto output = random_id();
     auto job = lifecycle_job(launcher, scope, output);
     if (!job.has_value()) {
@@ -1108,43 +1144,22 @@ auto run_agent_death(privilege::Launcher &launcher, const privilege::Route &rout
         (void)::unlink(agent_death_path);
         return false;
     }
-    const auto worker = ::fork();
-    if (worker == 0) {
-        (void)::close(marker_descriptor);
-        (void)::close(interlock.get());
-        const auto committed = launcher.commit_job(*job, *receipt);
-        _exit(committed.has_value() ? 74 : 75);
-    }
-    if (worker <= 0) {
-        (void)::unlink(agent_death_path);
+    const DeathReport report{
+        .job = job->request_id,
+        .output = output,
+        .scope = scope.request_id,
+        .scope_launcher_pid = scope.launcher.pid,
+    };
+    if (report_descriptor < 0 ||
+        !write_bytes(report_descriptor, std::as_bytes(std::span{&report, 1}))) {
+        std::cerr << "authority lifecycle=death stage=report\n";
         return false;
     }
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{15};
-    int status{};
-    bool reaped = false;
-    while (std::chrono::steady_clock::now() < deadline) {
-        const auto waited = ::waitpid(worker, &status, WNOHANG);
-        if (waited == worker) {
-            reaped = true;
-            break;
-        }
-        if (waited < 0 && errno != EINTR) {
-            break;
-        }
-        (void)::poll(nullptr, 0U, 20);
-    }
-    if (!reaped) {
-        (void)::syscall(SYS_kill, worker, 9);
-        (void)::waitpid(worker, nullptr, 0);
-    }
-    (void)::unlink(agent_death_path);
-    (void)::poll(nullptr, 0U, 1000);
-    const auto outcome = launcher.query_outcome(job->request_id);
-    // Linux wait status stores a normal exit code in bits 8 through 15.
-    return check(reaped && status == 73 * 256 && outcome.has_value() &&
-                     !std::holds_alternative<privilege::NotStarted>(outcome->outcome) &&
-                     !std::filesystem::exists(observation_path(output)),
-                 "agent_death_has_no_fallback");
+    const auto committed = launcher.commit_job(*job, *receipt);
+    std::cerr << "authority lifecycle=death stage=unexpected_commit_return"
+              << " error=" << (committed.has_value() ? -1 : static_cast<int>(committed.error()))
+              << '\n';
+    return false;
 }
 
 auto run_native_denial(privilege::Launcher &launcher, const privilege::Route &route,
@@ -1216,7 +1231,8 @@ auto run_implicit(privilege::Launcher &launcher, const privilege::Route &route,
 auto run_selected_mode(const RunMode mode, privilege::Launcher &launcher,
                        const privilege::AuthorityInstance &instance,
                        privilege::OutcomeStore &outcomes, const privilege::Route &route,
-                       const privilege::Scope &scope, const privilege::ByteView public_key) -> int {
+                       const privilege::Scope &scope, const privilege::ByteView public_key,
+                       const int death_report_descriptor) -> int {
     switch (mode) {
     case RunMode::admission: {
         const auto invocation = invocation_for(random_id());
@@ -1224,7 +1240,7 @@ auto run_selected_mode(const RunMode mode, privilege::Launcher &launcher,
                                                                                              : 1;
     }
     case RunMode::agent_death:
-        return run_agent_death(launcher, route, scope, public_key) ? 0 : 1;
+        return run_agent_death(launcher, route, scope, public_key, death_report_descriptor) ? 0 : 1;
     case RunMode::native_denial:
         return run_native_denial(launcher, route, scope, public_key) ? 0 : 1;
     case RunMode::implicit:
@@ -1258,7 +1274,8 @@ auto parse_run_mode(const std::string_view command) -> std::optional<RunMode> {
 
 auto run(const std::filesystem::path &image, const std::filesystem::path &enrollment,
          const std::filesystem::path &review, const std::filesystem::path &administrator_enrollment,
-         const std::filesystem::path &public_key_file, const RunMode mode) -> int {
+         const std::filesystem::path &public_key_file, const RunMode mode,
+         const int death_report_descriptor = -1) -> int {
     std::ifstream key_input{public_key_file, std::ios::binary};
     const std::string key_text{std::istreambuf_iterator<char>{key_input},
                                std::istreambuf_iterator<char>{}};
@@ -1325,12 +1342,97 @@ auto run(const std::filesystem::path &image, const std::filesystem::path &enroll
     }
 
     return run_selected_mode(mode, **launcher, *instance, **outcomes, *route, held_scope.get(),
-                             public_key);
+                             public_key, death_report_descriptor);
+}
+
+auto wait_for_death_worker(const int worker) -> std::optional<int> {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{15};
+    int status{};
+    while (std::chrono::steady_clock::now() < deadline) {
+        const auto waited = ::waitpid(worker, &status, WNOHANG);
+        if (waited == worker) {
+            return status;
+        }
+        if (waited < 0 && errno != EINTR) {
+            break;
+        }
+        (void)::poll(nullptr, 0U, 20);
+    }
+    (void)::syscall(SYS_kill, worker, 9);
+    (void)::waitpid(worker, nullptr, 0);
+    return std::nullopt;
+}
+
+auto cleanup_dead_scope(const DeathReport &report, const int scope_pidfd) -> bool {
+    const bool signaled =
+        scope_pidfd >= 0 && ::syscall(SYS_pidfd_send_signal, scope_pidfd, 15, nullptr, 0U) == 0;
+    const auto closed = privilege::close_scope(report.scope);
+    (void)::unlink(scope_turn_socket);
+    return signaled && closed.has_value();
+}
+
+auto death_outcome(const DeathReport &report) -> privilege::Result<privilege::ExecutionResult> {
+    auto outcomes =
+        privilege::OutcomeStore::open(std::filesystem::path{guest_state_root} / "outcomes");
+    if (!outcomes.has_value()) {
+        return std::unexpected{outcomes.error()};
+    }
+    return (*outcomes)->query(report.job);
+}
+
+auto run_death_supervised(char *const *const argv) -> int {
+    std::array<int, 2> channel{};
+    if (::pipe2(channel.data(), O_CLOEXEC) != 0) {
+        return 1;
+    }
+    Descriptor report_read{channel[0]};
+    Descriptor report_write{channel[1]};
+    const auto worker = ::fork();
+    if (worker == 0) {
+        report_read.reset();
+        (void)::close(marker_descriptor);
+        _exit(run(argv[2], argv[3], argv[4], argv[5], argv[6], RunMode::agent_death,
+                  report_write.get()));
+    }
+    report_write.reset();
+    if (worker <= 0) {
+        return 1;
+    }
+    DeathReport report{};
+    struct pollfd ready{.fd = report_read.get(), .events = POLLIN, .revents = 0};
+    const bool reported =
+        ::poll(&ready, 1U, 30'000) > 0 && read_exact(report_read.get(), &report, sizeof(report));
+    Descriptor const scope_pidfd{
+        reported ? static_cast<int>(::syscall(SYS_pidfd_open, report.scope_launcher_pid, 0U)) : -1};
+    const auto status = wait_for_death_worker(worker);
+    const bool scope_closed = reported && cleanup_dead_scope(report, scope_pidfd.get());
+    (void)::unlink(agent_death_path);
+    (void)::poll(nullptr, 0U, 1000);
+    const auto outcome = reported ? death_outcome(report)
+                                  : privilege::Result<privilege::ExecutionResult>{
+                                        std::unexpected{privilege::Error::unavailable}};
+    // Linux wait status stores a normal exit code in bits 8 through 15.
+    const bool passed = reported && scope_closed && status.has_value() && *status == 73 * 256 &&
+                        outcome.has_value() &&
+                        !std::holds_alternative<privilege::NotStarted>(outcome->outcome) &&
+                        !std::filesystem::exists(observation_path(report.output));
+    if (!passed) {
+        std::cerr << "authority lifecycle=death stage=supervisor"
+                  << " reported=" << (reported ? 1 : 0)
+                  << " scope_closed=" << (scope_closed ? 1 : 0) << " status=" << status.value_or(-1)
+                  << " outcome="
+                  << (outcome.has_value() ? static_cast<int>(outcome->outcome.index()) : -1)
+                  << '\n';
+    }
+    return check(passed, "agent_death_has_no_fallback") ? 0 : 1;
 }
 } // namespace
 
 auto main(const int argc, char *const *const argv) -> int {
     if (argc == 2 && marker_probe_enabled()) {
+        if (std::string_view{argv[1]} == "death-handshake-probe") {
+            return death_handshake_probe();
+        }
         if (std::string_view{argv[1]} == "marker-probe-child") {
             return marker_probe_child();
         }
@@ -1357,6 +1459,9 @@ auto main(const int argc, char *const *const argv) -> int {
             return 1;
         }
         (void)std::signal(13, +[](int) {});
+        if (*mode == RunMode::agent_death) {
+            return run_death_supervised(argv);
+        }
         return run(argv[2], argv[3], argv[4], argv[5], argv[6], *mode);
     }
     std::cerr
