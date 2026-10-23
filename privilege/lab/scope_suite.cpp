@@ -19,6 +19,7 @@
 #include <grp.h>
 #include <iostream>
 #include <iterator>
+#include <optional>
 #include <poll.h>
 #include <pwd.h>
 #include <set>
@@ -31,6 +32,7 @@
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/types.h>
+#include <sys/uio.h>
 #include <sys/un.h>
 #include <sys/user.h>
 #include <sys/wait.h>
@@ -351,6 +353,180 @@ auto terminate_process(const privilege::ProcessId pid) -> void {
     }
     int status{};
     return ::waitpid(child, &status, 0) == child && status == 0;
+}
+
+struct MemoryAttackResult final {
+    bool ptrace_refused{};
+    bool write_refused{};
+};
+
+[[nodiscard]] auto memory_attacks_refused(const int listener) -> std::optional<MemoryAttackResult> {
+    std::array<int, 2> channel{};
+    if (::pipe2(channel.data(), O_CLOEXEC) != 0) {
+        return std::nullopt;
+    }
+    char protected_byte{'Z'};
+    const auto broker = ::getpid();
+    const auto attacker = ::fork();
+    if (attacker < 0) {
+        (void)::close(channel[0]);
+        (void)::close(channel[1]);
+        return std::nullopt;
+    }
+    if (attacker == 0) {
+        (void)::close(marker_descriptor);
+        (void)::close(private_broker_descriptor);
+        (void)::close(listener);
+        (void)::close(channel[0]);
+        const auto *const requester = ::getpwnam("ntw");
+        if (requester == nullptr || ::setgroups(0, nullptr) != 0 ||
+            ::setgid(requester->pw_gid) != 0 || ::setuid(requester->pw_uid) != 0 ||
+            ::geteuid() != requester->pw_uid) {
+            _exit(2);
+        }
+        const bool ptrace_refused =
+            ::ptrace(PTRACE_SEIZE, broker, nullptr, nullptr) < 0 && errno == EPERM;
+        char replacement{'X'};
+        const iovec local{.iov_base = &replacement, .iov_len = 1U};
+        const iovec remote{.iov_base = &protected_byte, .iov_len = 1U};
+        const bool write_refused =
+            ::process_vm_writev(broker, &local, 1U, &remote, 1U, 0U) < 0 && errno == EPERM;
+        const std::array<char, 2> answer{ptrace_refused ? 'Y' : 'N', write_refused ? 'Y' : 'N'};
+        _exit(::write(channel[1], answer.data(), answer.size()) ==
+                      static_cast<ssize_t>(answer.size())
+                  ? 0
+                  : 3);
+    }
+    (void)::close(channel[1]);
+    std::array<char, 2> answer{};
+    const auto count = ::read(channel[0], answer.data(), answer.size());
+    (void)::close(channel[0]);
+    int status{};
+    const bool reaped = ::waitpid(attacker, &status, 0) == attacker;
+    if (std::cmp_not_equal(count, answer.size()) || !reaped || status != 0 ||
+        protected_byte != 'Z') {
+        return std::nullopt;
+    }
+    return MemoryAttackResult{
+        .ptrace_refused = answer[0] == 'Y',
+        .write_refused = answer[1] == 'Y',
+    };
+}
+
+[[nodiscard]] auto memory_attack_proof(const int listener) -> bool {
+    const auto attacks = memory_attacks_refused(listener);
+    if (!attacks.has_value() || !attacks->ptrace_refused || !attacks->write_refused) {
+        return false;
+    }
+    emit("ptrace_attempt_refused");
+    emit("memory_write_attempt_refused");
+    return true;
+}
+
+[[nodiscard]] auto position_next_pid(const privilege::ProcessId former_pid) -> bool {
+    const int pid_clock = ::open("/proc/sys/kernel/ns_last_pid", O_WRONLY | O_CLOEXEC);
+    if (pid_clock < 0) {
+        std::cerr << "scope_stage pid_reuse.clock_open errno=" << errno << '\n';
+        return false;
+    }
+    const std::string next = std::to_string(former_pid - 1);
+    const bool positioned =
+        ::write(pid_clock, next.data(), next.size()) == static_cast<ssize_t>(next.size());
+    if (!positioned) {
+        std::cerr << "scope_stage pid_reuse.clock_write errno=" << errno << '\n';
+    }
+    (void)::close(pid_clock);
+    return positioned;
+}
+
+[[noreturn]] auto reused_pid_child(const int listener) -> void {
+    (void)::close(marker_descriptor);
+    (void)::close(private_broker_descriptor);
+    (void)::close(listener);
+    const auto *const requester = ::getpwnam("ntw");
+    if (requester == nullptr || ::setgroups(0, nullptr) != 0 || ::setgid(requester->pw_gid) != 0 ||
+        ::setuid(requester->pw_uid) != 0) {
+        _exit(2);
+    }
+    constexpr int linux_sigstop{19};
+    if (::syscall(SYS_kill, ::getpid(), linux_sigstop) != 0) {
+        _exit(3);
+    }
+    _exit(4);
+}
+
+enum class ReuseAttempt {
+    failed,
+    retry,
+    refused,
+};
+
+[[nodiscard]] auto trace_stopped(int status) -> bool;
+
+[[nodiscard]] auto try_recycled_sender_pid(const privilege::KernelPeer &stale,
+                                           const privilege::KernelPeer &live, const int listener)
+    -> ReuseAttempt {
+    if (!position_next_pid(stale.process().pid)) {
+        return ReuseAttempt::failed;
+    }
+    const auto candidate = ::fork();
+    if (candidate == 0) {
+        reused_pid_child(listener);
+    }
+    if (candidate < 0) {
+        std::cerr << "scope_stage pid_reuse.fork errno=" << errno << '\n';
+        return ReuseAttempt::failed;
+    }
+    int status{};
+    // Linux waitpid uses bit 1 to report a stopped child without consuming it.
+    constexpr int linux_wait_untraced{2};
+    const bool stopped =
+        ::waitpid(candidate, &status, linux_wait_untraced) == candidate && trace_stopped(status);
+    bool refused{};
+    if (stopped && candidate == stale.process().pid) {
+        const auto stale_result = privilege::classify_caller(stale);
+        const auto live_result = privilege::classify_caller(live);
+        refused = stale_result.has_value() && live_result.has_value() &&
+                  stale_result->disposition == privilege::ScopeDisposition::refuse &&
+                  live_result->disposition == privilege::ScopeDisposition::remote;
+    }
+    if (stopped) {
+        terminate_process(candidate);
+        if (::waitpid(candidate, &status, 0) != candidate) {
+            return ReuseAttempt::failed;
+        }
+    }
+    if (!stopped) {
+        std::cerr << "scope_stage pid_reuse.candidate_stop status=" << status << '\n';
+        return ReuseAttempt::failed;
+    }
+    if (candidate != stale.process().pid) {
+        std::cerr << "scope_stage pid_reuse.candidate_mismatch expected=" << stale.process().pid
+                  << " observed=" << candidate << '\n';
+        return ReuseAttempt::retry;
+    }
+    return refused ? ReuseAttempt::refused : ReuseAttempt::failed;
+}
+
+[[nodiscard]] auto recycled_sender_pid_refused(const privilege::KernelPeer &stale,
+                                               const privilege::KernelPeer &live,
+                                               const int listener) -> bool {
+    pollfd event{.fd = stale.pidfd(), .events = POLLIN, .revents = 0};
+    if (::poll(&event, 1, 0) != 1 || stale.process().pid <= 1) {
+        return false;
+    }
+    // INVARIANT: poll revents contains nonnegative Linux event bits.
+    const auto event_bits = static_cast<unsigned int>(event.revents);
+    if ((event_bits & static_cast<unsigned int>(POLLIN)) == 0U) {
+        return false;
+    }
+    for (int attempt{}; attempt < 8; ++attempt) {
+        const auto result = try_recycled_sender_pid(stale, live, listener);
+        if (result != ReuseAttempt::retry) {
+            return result == ReuseAttempt::refused;
+        }
+    }
+    return false;
 }
 
 [[nodiscard]] auto install_fixture() -> int {
@@ -765,6 +941,51 @@ auto terminate_process(const privilege::ProcessId pid) -> void {
     return listener;
 }
 
+[[nodiscard]] auto complete_primary_scope(
+    const int listener, const privilege::Scope &scope, const privilege::KernelPeer &child,
+    const privilege::KernelPeer &grandchild,
+    const std::pair<privilege::ProcessId, privilege::KernelPeer> &sibling_message) -> bool {
+    terminate_process(scope.launcher.pid);
+    (void)::waitpid(scope.launcher.pid, nullptr, 0);
+    const auto reparented_remote = privilege::classify_caller(grandchild);
+    if (!reparented_remote.has_value() ||
+        reparented_remote->disposition != privilege::ScopeDisposition::remote) {
+        return fail("primary.reparented");
+    }
+    emit("reparented_descendant_remains_remote");
+    if (!recycled_sender_pid_refused(child, grandchild, listener)) {
+        return fail("primary.pid_reuse");
+    }
+    emit("stale_pidfd_cannot_impersonate_scope");
+    const auto closed = privilege::close_scope(scope.request_id);
+    const auto local = privilege::classify_caller(grandchild);
+    if (!closed.has_value() || !local.has_value() ||
+        local->disposition != privilege::ScopeDisposition::local) {
+        return fail("primary.closure");
+    }
+    emit("explicit_closure_restores_local");
+    const auto sibling_after_closure = privilege::classify_caller(sibling_message.second);
+    if (!sibling_after_closure.has_value() ||
+        sibling_after_closure->disposition != privilege::ScopeDisposition::local) {
+        return fail("primary.sibling_after_closure");
+    }
+    (void)::unlink(std::string{socket_path}.c_str());
+    const auto unavailable_scope = privilege::classify_caller(grandchild);
+    const auto unavailable_sibling = privilege::classify_caller(sibling_message.second);
+    if (!unavailable_scope.has_value() || !unavailable_sibling.has_value() ||
+        unavailable_scope->disposition != privilege::ScopeDisposition::refuse ||
+        unavailable_sibling->disposition != privilege::ScopeDisposition::refuse) {
+        return fail("primary.broker_unavailable");
+    }
+    emit("broker_unavailable_never_falls_back");
+    terminate_process(grandchild.process().pid);
+    terminate_process(sibling_message.first);
+    (void)::waitpid(sibling_message.first, nullptr, 0);
+    (void)::close(private_broker_descriptor);
+    (void)::close(listener);
+    return true;
+}
+
 [[nodiscard]] auto run() -> bool {
     const int listener = prepared_listener();
     if (listener < 0) {
@@ -821,45 +1042,14 @@ auto terminate_process(const privilege::ProcessId pid) -> void {
         return fail("primary.closed_fds");
     }
     emit("closed_descriptors_remain_remote");
+    if (!memory_attack_proof(listener)) {
+        return fail("primary.memory_attacks");
+    }
     auto sibling_message = sibling_proof(listener, *scope);
     if (!sibling_message.has_value() || !mode_refusal(grandchild)) {
         return fail(!sibling_message.has_value() ? "primary.sibling" : "primary.mode");
     }
-    terminate_process(scope->launcher.pid);
-    (void)::waitpid(scope->launcher.pid, nullptr, 0);
-    const auto reparented_remote = privilege::classify_caller(grandchild);
-    if (!reparented_remote.has_value() ||
-        reparented_remote->disposition != privilege::ScopeDisposition::remote) {
-        return fail("primary.reparented");
-    }
-    emit("reparented_descendant_remains_remote");
-    const auto closed = privilege::close_scope(scope->request_id);
-    const auto local = privilege::classify_caller(grandchild);
-    if (!closed.has_value() || !local.has_value() ||
-        local->disposition != privilege::ScopeDisposition::local) {
-        return fail("primary.closure");
-    }
-    emit("explicit_closure_restores_local");
-    const auto sibling_after_closure = privilege::classify_caller(sibling_message->second);
-    if (!sibling_after_closure.has_value() ||
-        sibling_after_closure->disposition != privilege::ScopeDisposition::local) {
-        return fail("primary.sibling_after_closure");
-    }
-    (void)::unlink(std::string{socket_path}.c_str());
-    const auto unavailable_scope = privilege::classify_caller(grandchild);
-    const auto unavailable_sibling = privilege::classify_caller(sibling_message->second);
-    if (!unavailable_scope.has_value() || !unavailable_sibling.has_value() ||
-        unavailable_scope->disposition != privilege::ScopeDisposition::refuse ||
-        unavailable_sibling->disposition != privilege::ScopeDisposition::refuse) {
-        return fail("primary.broker_unavailable");
-    }
-    emit("broker_unavailable_never_falls_back");
-    terminate_process(grandchild.process().pid);
-    terminate_process(sibling_message->first);
-    (void)::waitpid(sibling_message->first, nullptr, 0);
-    (void)::close(private_broker_descriptor);
-    (void)::close(listener);
-    return true;
+    return complete_primary_scope(listener, *scope, child, grandchild, *sibling_message);
 }
 
 } // namespace
