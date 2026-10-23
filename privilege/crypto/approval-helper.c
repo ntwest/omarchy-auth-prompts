@@ -26,6 +26,7 @@
 #define MAX_ARG_TOTAL 16384U
 #define MAX_RENDERED 16384U
 #define DISPLAY_LIMIT 256U
+#define APPROVAL_SK_APPLICATION "ssh:ntw"
 
 struct input { uint8_t purpose; const u_char *key, *record, *signature; size_t key_len, record_len, signature_len; };
 
@@ -176,7 +177,7 @@ static int put_length(u_char output[4], size_t size) { if (size > UINT32_MAX) re
 static int verify(const char *role, const char *purpose_name) {
 	u_char *raw = NULL, length[4]; size_t raw_len = 0; struct input input; struct sshbuf *sig = NULL, *record = NULL; struct sshkey *expected = NULL, *actual = NULL; struct sshkey_sig_details *details = NULL; const char *space; uint8_t purpose; int result = -1;
 	if (purpose_for(purpose_name, &purpose) || read_all(&raw, &raw_len, MAX_VERIFY_REQUEST) || parse_input(raw, raw_len, &input) || input.purpose != purpose || (space = namespace_for(purpose)) == NULL || (sig = sshbuf_from(input.signature, input.signature_len)) == NULL || (record = sshbuf_from(input.record, input.record_len)) == NULL || sshkey_from_blob(input.key, input.key_len, &expected) || sshsig_verifyb(sig, record, space, &actual, &details) || !sshkey_equal_public(expected, actual)) goto done;
-	if ((!strcmp(role, "approval") && (purpose != 4 || !sshkey_is_sk(expected) || expected->sk_application == NULL || strcmp(expected->sk_application, "ssh:omarchy-privilege-approval-v1") || details == NULL || (details->sk_flags & (SSH_SK_USER_PRESENCE_REQD | SSH_SK_USER_VERIFICATION_REQD)) != (SSH_SK_USER_PRESENCE_REQD | SSH_SK_USER_VERIFICATION_REQD))) || (!strcmp(role, "broker") && (purpose == 4 || sshkey_is_sk(expected))) || (strcmp(role, "approval") && strcmp(role, "broker")) || put_length(length, input.key_len) || write_all((const u_char *)"PVFY\001", 5) || write_all(&purpose, 1) || write_all(length, 4) || write_all(input.key, input.key_len) || put_length(length, input.record_len) || write_all(length, 4) || write_all(input.record, input.record_len)) goto done;
+	if ((!strcmp(role, "approval") && (purpose != 4 || !sshkey_is_sk(expected) || expected->sk_application == NULL || strcmp(expected->sk_application, APPROVAL_SK_APPLICATION) || details == NULL || (details->sk_flags & (SSH_SK_USER_PRESENCE_REQD | SSH_SK_USER_VERIFICATION_REQD)) != (SSH_SK_USER_PRESENCE_REQD | SSH_SK_USER_VERIFICATION_REQD))) || (!strcmp(role, "broker") && (purpose == 4 || sshkey_is_sk(expected))) || (strcmp(role, "approval") && strcmp(role, "broker")) || put_length(length, input.key_len) || write_all((const u_char *)"PVFY\001", 5) || write_all(&purpose, 1) || write_all(length, 4) || write_all(input.key, input.key_len) || put_length(length, input.record_len) || write_all(length, 4) || write_all(input.record, input.record_len)) goto done;
 	result = 0;
 done: sshkey_sig_details_free(details); sshkey_free(actual); sshkey_free(expected); sshbuf_free(record); sshbuf_free(sig); if (raw != NULL) freezero(raw, raw_len); return result;
 }
@@ -186,7 +187,7 @@ done: sshkey_sig_details_free(details); sshkey_free(actual); sshkey_free(expecte
 static int sign_message(const char *key_path, const char *provider, const char *pin, const u_char *frame, size_t frame_len, uint8_t purpose, int approval) {
 	struct sshkey *key = NULL; struct sshbuf *message = NULL, *signature = NULL; int result = -1;
 	if (sshkey_load_private(key_path, pin, &key, NULL)) goto done;
-	if ((approval && (!sshkey_is_sk(key) || key->sk_application == NULL || strcmp(key->sk_application, "ssh:omarchy-privilege-approval-v1"))) || (!approval && sshkey_is_sk(key))) goto done;
+	if ((approval && (!sshkey_is_sk(key) || key->sk_application == NULL || strcmp(key->sk_application, APPROVAL_SK_APPLICATION))) || (!approval && sshkey_is_sk(key))) goto done;
 	if (approval) key->sk_flags = SSH_SK_USER_PRESENCE_REQD | SSH_SK_USER_VERIFICATION_REQD;
 	if ((message = sshbuf_from(frame, frame_len)) == NULL || sshsig_signb(key, NULL, provider, pin, message, namespace_for(purpose), &signature, NULL, NULL)) goto done;
 	result = write_all(sshbuf_ptr(signature), sshbuf_len(signature));

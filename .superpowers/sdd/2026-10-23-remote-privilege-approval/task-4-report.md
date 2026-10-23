@@ -106,3 +106,33 @@ git diff --check -- tests/test_privilege_crypto.py privilege/crypto/crypto_suite
 ## Final guest evidence for 983b169
 
 The sole VM owner ran `OMARCHY_PRIVILEGE_LAB=1 privilege/lab/run.sh crypto` for the reviewed source. The guest exited 0 and powered down. `.privilege-build/serial/crypto.log` records `32 passed in 0.19s`, each of the eight named checks after its assertion, production capabilities `proof_provider:false` and `offline_verify:true`, and the final `crypto passed` marker. The production provider-refusal assertion checked both original credential descriptor contents before its marker. `.privilege-build/reports/crypto.json` has all eight checks true. The controller independently read the report and serial markers. CPP and Python source re-reviews had no actionable findings; final guest-evidence review returned no actionable findings. No physical authenticator or host privilege operation was used.
+
+## Round five: existing owner SK application
+
+The earlier 32-test proof used fake keys with `application=ssh:omarchy-privilege-approval-v1`. Both existing trusted owner public keys instead declare `application=ssh:ntw`, as established by the controller's public-key metadata inspection. The helper's old application check would refuse those keys. This round sets the v1 approval application to `ssh:ntw` in both signing and verification. The distinct SSHSIG namespace `omarchy-privilege-approval-v1` remains unchanged. The caller still supplies the expected enrolled public key; the verifier compares it with the cryptographically verified signing key and requires both UP and UV. Tests use only generated fake-provider keys, not either owner key or a physical authenticator.
+
+RED used the unchanged `review15-proof` helper after switching the positive fake-provider fixtures to `ssh:ntw` and adding the old application to the refusal cases:
+
+```text
+OMARCHY_AUTH_PROMPTS_TEST=1 OMARCHY_PRIVILEGE_CRYPTO_PROOF=.privilege-build/crypto/review15-proof uv run pytest -q tests/test_privilege_crypto.py::test_fake_provider_cryptographically_checks_each_approval_flag_combination tests/test_privilege_crypto.py::test_fake_provider_privilege_sign_consumes_admission_and_pin_before_one_signature tests/test_privilege_crypto.py::test_verifier_refuses_wrong_sk_application
+3 failed, 4 passed in 0.19s
+```
+
+The failures were the expected `ssh:ntw` signer and verifier refusals and acceptance of the old application. After changing one shared C application constant, the fresh proof and production builds passed these checks:
+
+```text
+privilege/crypto/build.sh --mode proof --source .seat-agent-build/upstream/openssh-10.6p1 --output .privilege-build/crypto/review17-proof
+privilege/crypto/build.sh --mode production --source .seat-agent-build/upstream/openssh-10.6p1 --output .privilege-build/crypto/review18-production
+OMARCHY_AUTH_PROMPTS_TEST=1 OMARCHY_PRIVILEGE_CRYPTO_PROOF=.privilege-build/crypto/review17-proof uv run pytest -q tests/test_privilege_protocol.py tests/test_privilege_crypto.py
+33 passed in 0.26s
+make gate
+All checks passed!; 0 errors, 0 warnings, 0 notes
+sha256sum -c .privilege-build/crypto/review17-proof/artifacts.sha256
+sha256sum -c .privilege-build/crypto/review18-production/artifacts.sha256
+4 artifacts OK in each manifest
+bash -n privilege/crypto/build.sh privilege/crypto/crypto_suite.sh
+shellcheck privilege/crypto/crypto_suite.sh
+git diff --check -- privilege/crypto/approval-helper.c tests/test_privilege_crypto.py
+```
+
+Both manifests retain the authenticated OpenSSH source-tree SHA-256 `47f321096c6163850d5b0827810b8cde8f98e2ab16f329503f8f18959e02f07e`. The proof recipe SHA-256 is `80244d270f4df82078c1b94957f2e1c8fb7fa8745101de59d3ceec6fb531f9af`; the production recipe SHA-256 is `edbb27ab74e57c34dafdbbd53f431796e5abc7ec5c99cb22457d1aef92d192cf`. The fresh verifiers report `proof_provider:true` for proof and `proof_provider:false` for production, both with `offline_verify:true`. A complete valid frame supplied to the production signer with an arbitrary provider was refused with exit `1`; its admission and PIN descriptors still contained `A` and `1234`. The sole VM owner must rerun `SUITE=crypto` for this new commit. No VM or physical key operation ran in this round.

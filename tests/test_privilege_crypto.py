@@ -142,7 +142,7 @@ def test_fake_provider_cryptographically_checks_each_approval_flag_combination(
             str(dummy),
             *option_args,
             "-O",
-            "application=ssh:omarchy-privilege-approval-v1",
+            "application=ssh:ntw",
             "-N",
             "",
             "-f",
@@ -217,7 +217,7 @@ def test_fake_provider_privilege_sign_consumes_admission_and_pin_before_one_sign
     generated = subprocess.run(
         [
             str(source / "ssh-keygen"), "-q", "-t", "ed25519-sk", "-w", str(dummy),
-            "-O", "verify-required", "-O", "application=ssh:omarchy-privilege-approval-v1",
+            "-O", "verify-required", "-O", "application=ssh:ntw",
             "-N", "", "-f", str(key),
         ],
         capture_output=True,
@@ -266,7 +266,10 @@ def test_fake_provider_privilege_sign_consumes_admission_and_pin_before_one_sign
     assert refused.returncode != 0
 
 
-def test_verifier_refuses_wrong_sk_application(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "application", ["ssh:wrong-application-v1", "ssh:omarchy-privilege-approval-v1"]
+)
+def test_verifier_refuses_wrong_sk_application(tmp_path: Path, application: str) -> None:
     """UP and UV do not authorize an SK enrolled for another application."""
     proof = Path(os.environ.get("OMARCHY_PRIVILEGE_CRYPTO_PROOF", "")).resolve()
     if not proof.is_dir():
@@ -290,7 +293,7 @@ def test_verifier_refuses_wrong_sk_application(tmp_path: Path) -> None:
     generated = subprocess.run(
         [
             str(source / "ssh-keygen"), "-q", "-t", "ed25519-sk", "-w", str(dummy),
-            "-O", "verify-required", "-O", "application=ssh:wrong-application-v1",
+            "-O", "verify-required", "-O", f"application={application}",
             "-N", "", "-f", str(key),
         ],
         capture_output=True,
