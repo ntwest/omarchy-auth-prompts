@@ -66,3 +66,19 @@ The guest helper must now write this exact 13-line record: `version`, `profile`,
 - GREEN: `make gate-privilege` → native format, strict build, strict tidy, and the same 3 CTests passed.
 
 The native gate remains `./gate.sh format`, `./gate.sh lint`, then `./gate.sh test`; its resolver configuration is `gate=explicit tidy=shipped format=.clang-format std=23 exceptions=unknown overrides=0`. The lint step uses the shipped strict configuration at `/home/ntw/.codex/plugins/cache/agent-plugins-local/writing-cpp/0.1.0+local.65f4a9fdaf870b4d/skills/writing-cpp/strict-tidy.yaml`. No configuration, warning suppression, or gate override changed. A final source-only commit follows; it remains explicitly incomplete until the lab worker records the real guest result.
+
+## Final native and guest proof
+
+The final disposable-guest run passed all 13 policy checks. It ran stock Polkit on kernel `7.2.9-arch1-1`; native verification observed D-Bus owner `:1.10`, Polkit PID `835`, start identity `0x2c0`, and a separate mount namespace. The generated `.privilege-build/reports/policy.json` records `passed: true`.
+
+The proof captured all eight fixed policy roots, including an absent source as an empty SquashFS layer. It refused an escaping symlink, `_KEEP`, blank `argv1`, duplicate mapping, forged manifest, and capture held across maintenance. The stale-capture case ran the native `activate-stale` fixture, which entered maintenance, advanced the root-owned profile epoch, and emitted `stale_capture_refused=ok`; a new capture then activated normally. This proves that re-enablement needs a fresh capture, not merely reuse of the old manifest.
+
+The active authority exposed every expected path as a read-only SquashFS bind with the corresponding image root, private propagation, and the measured loop-image identity. A host-side rule edit did not change the active authorization result. The retained local action remained visible, the denied action remained denied with `auth_admin`, and maintenance waited for authentication rather than the already-authorized five-second command. Maintenance removed the authority record, restarted stock Polkit with live policy, and admitted a newly added local action.
+
+- RED: the native fixture initially refused valid records, service namespaces, and D-Bus replies. Each failure was a real guest observation. The fixes pinned persistent records with `O_NOFOLLOW` and inode checks, used an allowlisted pinned Procfs reader for Polkit identity, required `PrivateMounts=yes` plus `MountFlags=private`, bound each policy mount to the loop backing inode/device, and parsed stock typed D-Bus replies without `--plain`.
+- GREEN: `OMARCHY_PRIVILEGE_LAB=1 privilege/lab/run.sh policy` → guest report `passed: true`, all 13 checks true.
+- GREEN: `make gate-privilege` → strict C++23 build and all 7 shipped strict clang-tidy invocations passed; CTest reported `100% tests passed, 0 tests failed out of 3`.
+- GREEN: `make gate` → Ruff `All checks passed!`; basedpyright `0 errors, 0 warnings, 0 notes`.
+- GREEN: `OMARCHY_AUTH_PROMPTS_TEST=1 uv run pytest -q tests/test_privilege_lab.py tests/test_privilege_policy_image.py` → `35 passed, 5 skipped in 0.08s`.
+
+No suppression, warning disablement, or gate override was added. The lab-specific command log and serial evidence are retained in `task-2-lab-report.md`; its guest helper and runner are owned by the lab worker. The initial result sections above remain as historical retractions, not current evidence.
