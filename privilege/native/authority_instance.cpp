@@ -506,13 +506,13 @@ auto private_service_configuration() -> Result<void> {
         }
         (void)::close(pipe_descriptors[0]);
         (void)::close(pipe_descriptors[1]);
-        ::execl("/usr/bin/systemctl", "systemctl", "show", "--property=PrivateMounts", "--value",
-                "polkit.service", nullptr);
+        ::execl("/usr/bin/systemctl", "systemctl", "show", "--property=PrivateMounts",
+                "--property=MountFlags", "--value", "polkit.service", nullptr);
         _exit(127);
     }
     (void)::close(pipe_descriptors[1]);
     auto output = read_busctl_output(pipe_descriptors[0], child);
-    if (!output.has_value() || *output != "yes\n") {
+    if (!output.has_value() || *output != "yes\nprivate\n") {
         return std::unexpected{Error::denied};
     }
     return {};
