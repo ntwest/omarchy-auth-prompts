@@ -139,10 +139,13 @@ def test_fake_provider_proof_rejects_a_configured_missing_path(
 
 
 def test_fake_provider_proof_uses_an_explicit_directory(
+    tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """An explicit proof directory remains available to the real fake-provider checks."""
-    proof = Path(".privilege-build/crypto/review17-proof").resolve()
+    """An explicit directory remains available without generated proof artifacts."""
+    proof = tmp_path / "proof"
+    proof.mkdir()
+    monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("OMARCHY_PRIVILEGE_CRYPTO_PROOF", str(proof))
 
     assert _require_crypto_proof() == proof
