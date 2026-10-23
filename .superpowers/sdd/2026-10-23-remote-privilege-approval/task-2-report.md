@@ -49,3 +49,20 @@ The round-two API rejects an enrollment mapping without `exec.argv1`, re-capture
 - `check_suppressions.sh --changed-since 18f1c50 .` did not reach a policy finding. It reported the unrelated Task 4 file `privilege/crypto/crypto_suite.sh:67: new blank line at EOF`. No policy suppression or override was added.
 
 The required round-two guest positive run, blank-argv rejection, forged-manifest rejection, and complete asserted policy report remain pending.
+
+## Round 3 native source checkpoint
+
+The previous guest activation reached the helper and restarted stock polkit, then returned `error=denied`. The native D-Bus PID parser had rejected the terminal newline in the structured `busctl` reply. The repair accepts exactly one trailing newline before parsing the PID. This is a source diagnosis, not a replacement for the next guest observation.
+
+Commit pending records the stronger active-instance provenance. Native verification now re-opens the root-owned image with `O_NOFOLLOW`, pins its device and inode, recomputes SHA-256 and kernel fs-verity, and compares all four values with the active instance. It checks `LOOP_GET_STATUS64` `lo_device` and `lo_inode` for every policy bind, then checks the loop backing path as a second identity check. Each mount must be a read-only SquashFS bind with the expected target and the corresponding image-root path, not merely a mount from the same device. The authority must have a non-host mount namespace, no shared or master propagation on those binds, and `PrivateMounts=yes` in the running `polkit.service` configuration.
+
+The guest helper must now write this exact 13-line record: `version`, `profile`, `pid`, `start`, `mount_namespace`, `bus_owner`, `snapshot_sha256`, `snapshot_verity_sha256`, `snapshot_device`, `snapshot_inode`, `polkit_package`, `authority_executable`, and `snapshot_image`. The lab worker owns that helper and will stage it atomically with the new native suite. The required guest positive run and adversarial checks remain pending.
+
+- RED: adding active image provenance to `AuthorityInstance` first made the strict native build fail because the fields did not exist. The failure named `policy_snapshot_verity_digest`, `policy_snapshot_device`, and `policy_snapshot_inode` as unknown designators in `tests/native/privilege/types_test.cpp`.
+- GREEN: `privilege/native/gate.sh format` → exit 0.
+- GREEN: `privilege/native/gate.sh lint` → strict C++23 build and all 7 strict clang-tidy invocations passed with `-warnings-as-errors='*'` and no suppressions.
+- GREEN: `privilege/native/gate.sh test` → `100% tests passed, 0 tests failed out of 3`: `privilege_types_test`, `privilege_policy_image_test`, and `privilege_protocol_test`.
+- GREEN: `OMARCHY_AUTH_PROMPTS_TEST=1 uv run pytest -q tests/test_privilege_policy_image.py` → `6 passed in 0.02s`.
+- GREEN: `make gate-privilege` → native format, strict build, strict tidy, and the same 3 CTests passed.
+
+The native gate remains `./gate.sh format`, `./gate.sh lint`, then `./gate.sh test`; its resolver configuration is `gate=explicit tidy=shipped format=.clang-format std=23 exceptions=unknown overrides=0`. The lint step uses the shipped strict configuration at `/home/ntw/.codex/plugins/cache/agent-plugins-local/writing-cpp/0.1.0+local.65f4a9fdaf870b4d/skills/writing-cpp/strict-tidy.yaml`. No configuration, warning suppression, or gate override changed. A final source-only commit follows; it remains explicitly incomplete until the lab worker records the real guest result.

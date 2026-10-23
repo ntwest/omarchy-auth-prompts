@@ -459,20 +459,38 @@ auto source_tree_digest(const ProfileSources &sources) -> Result<Bytes> {
     return digest.finish();
 }
 
-auto image_digest(const std::filesystem::path &image) -> Result<Bytes> {
-    auto contents = read_regular_file(image, true);
-    if (!contents.has_value()) {
-        return std::unexpected{contents.error()};
+auto measured_image(const std::filesystem::path &image) -> Result<ImageMeasurement> {
+    struct stat expected_metadata{};
+    if (::lstat(image.c_str(), &expected_metadata) != 0 || !S_ISREG(expected_metadata.st_mode) ||
+        expected_metadata.st_uid != 0 || !secure_root_ancestors(image) ||
+        (static_cast<unsigned int>(expected_metadata.st_mode) &
+         (static_cast<unsigned int>(S_IWGRP) | static_cast<unsigned int>(S_IWOTH))) != 0U) {
+        return std::unexpected{Error::denied};
     }
-    Sha256 digest;
-    digest.update(*contents);
-    return digest.finish();
-}
-
-auto measure_verity(const std::filesystem::path &image) -> Result<Bytes> {
     const int descriptor = ::open(image.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
     if (descriptor < 0) {
         return std::unexpected{Error::unavailable};
+    }
+    struct stat opened_metadata{};
+    if (::fstat(descriptor, &opened_metadata) != 0 ||
+        opened_metadata.st_dev != expected_metadata.st_dev ||
+        opened_metadata.st_ino != expected_metadata.st_ino) {
+        (void)::close(descriptor);
+        return std::unexpected{Error::denied};
+    }
+    Sha256 hasher;
+    std::array<unsigned char, 4096> buffer{};
+    for (;;) {
+        const auto count = ::read(descriptor, buffer.data(), buffer.size());
+        if (count < 0) {
+            (void)::close(descriptor);
+            return std::unexpected{Error::unavailable};
+        }
+        if (count == 0) {
+            break;
+        }
+        hasher.update(std::string_view{reinterpret_cast<const char *>(buffer.data()),
+                                       static_cast<std::size_t>(count)});
     }
     alignas(fsverity_digest) std::array<unsigned char, sizeof(fsverity_digest) + 64U> measurement{};
     // INVARIANT: buffer is aligned and begins with fsverity_digest followed by flexible bytes.
@@ -483,12 +501,18 @@ auto measure_verity(const std::filesystem::path &image) -> Result<Bytes> {
     if (ioctl_result != 0 || close_result != 0 || header->digest_size != 32U) {
         return std::unexpected{Error::unavailable};
     }
-    Bytes digest;
-    digest.reserve(header->digest_size);
+    Bytes verity_digest;
+    verity_digest.reserve(header->digest_size);
     for (std::size_t index = 0U; index < header->digest_size; ++index) {
-        digest.push_back(static_cast<std::byte>(measurement[sizeof(fsverity_digest) + index]));
+        verity_digest.push_back(
+            static_cast<std::byte>(measurement[sizeof(fsverity_digest) + index]));
     }
-    return digest;
+    return ImageMeasurement{
+        .digest = hasher.finish(),
+        .verity_digest = std::move(verity_digest),
+        .device = static_cast<std::uint64_t>(opened_metadata.st_dev),
+        .inode = static_cast<std::uint64_t>(opened_metadata.st_ino),
+    };
 }
 
 auto profile_id(const Bytes &image, const Bytes &verity) -> ProfileId {
@@ -511,10 +535,8 @@ auto capture_profile(const ProfileSources &sources) -> Result<ProfileManifest> {
     }
     auto enrollment = parse_enrollment(*enrollment_contents);
     auto actual_source_tree = source_tree_digest(sources);
-    auto actual_image = image_digest(sources.image_path);
-    auto actual_verity = measure_verity(sources.image_path);
-    if (!enrollment.has_value() || !actual_source_tree.has_value() || !actual_image.has_value() ||
-        !actual_verity.has_value()) {
+    auto actual_image = measured_image(sources.image_path);
+    if (!enrollment.has_value() || !actual_source_tree.has_value() || !actual_image.has_value()) {
         return std::unexpected{Error::unsupported_operation};
     }
     Sha256 review_hasher;
@@ -525,7 +547,7 @@ auto capture_profile(const ProfileSources &sources) -> Result<ProfileManifest> {
         return std::unexpected{Error::denied};
     }
     return ProfileManifest{
-        .id = profile_id(*actual_image, *actual_verity),
+        .id = profile_id(actual_image->digest, actual_image->verity_digest),
         .source_directories = sources.source_directories,
         .compiled_action_directory = sources.compiled_action_directory,
         .compiled_rules_directory = sources.compiled_rules_directory,
@@ -534,8 +556,8 @@ auto capture_profile(const ProfileSources &sources) -> Result<ProfileManifest> {
         .enrollment_path = sources.enrollment_path,
         .review_evidence_path = sources.review_evidence_path,
         .source_tree_digest = std::move(*actual_source_tree),
-        .image_digest = std::move(*actual_image),
-        .verity_digest = std::move(*actual_verity),
+        .image_digest = std::move(actual_image->digest),
+        .verity_digest = std::move(actual_image->verity_digest),
         .reviewed_non_retention_evidence = std::move(review_digest),
         .mappings = std::move(enrollment->mappings),
     };
@@ -546,6 +568,13 @@ auto measure_profile_sources(const ProfileSources &sources) -> Result<Bytes> {
         return std::unexpected{Error::invalid_input};
     }
     return source_tree_digest(sources);
+}
+
+auto measure_profile_image(const std::filesystem::path &image) -> Result<ImageMeasurement> {
+    if (::geteuid() != 0 || !valid_path(image)) {
+        return std::unexpected{Error::denied};
+    }
+    return measured_image(image);
 }
 
 } // namespace omarchy::privilege

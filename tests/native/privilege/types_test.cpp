@@ -100,6 +100,9 @@ auto main() -> int {
         .mount_namespace = 3U,
         .system_bus_owner = {std::byte{0x10}},
         .policy_snapshot_digest = {std::byte{0x11}},
+        .policy_snapshot_verity_digest = {std::byte{0x12}},
+        .policy_snapshot_device = 13U,
+        .policy_snapshot_inode = 14U,
     };
     const privilege::Scope scope{
         .route_id = route_id,

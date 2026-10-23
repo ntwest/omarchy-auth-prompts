@@ -219,6 +219,9 @@ struct AuthorityInstance final {
     NamespaceIdentity mount_namespace{};
     Bytes system_bus_owner;
     Bytes policy_snapshot_digest;
+    Bytes policy_snapshot_verity_digest;
+    std::uint64_t policy_snapshot_device{};
+    std::uint64_t policy_snapshot_inode{};
 };
 
 struct Scope final {

@@ -46,7 +46,16 @@ struct ProfileManifest final {
     std::vector<ExecutableActionMapping> mappings;
 };
 
+struct ImageMeasurement final {
+    Bytes digest;
+    Bytes verity_digest;
+    std::uint64_t device{};
+    std::uint64_t inode{};
+};
+
 [[nodiscard]] auto capture_profile(const ProfileSources &sources) -> Result<ProfileManifest>;
 [[nodiscard]] auto measure_profile_sources(const ProfileSources &sources) -> Result<Bytes>;
+[[nodiscard]] auto measure_profile_image(const std::filesystem::path &image)
+    -> Result<ImageMeasurement>;
 
 } // namespace omarchy::privilege
