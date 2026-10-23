@@ -60,7 +60,7 @@ auto usage(const std::string_view program) -> int {
     std::cerr << "usage: " << program
               << " measure <image> <enrollment> <review> | capture <image> <enrollment> <review> |"
                  " activate <image> <enrollment> <review> | activate-forged <image> <enrollment> "
-                 "<review> |"
+                 "<review> | activate-stale <image> <enrollment> <review> |"
                  " maintenance\n";
     return 64;
 }
@@ -72,6 +72,29 @@ auto failure(const privilege::Error error) -> int {
     };
     std::cerr << "error=" << names[static_cast<std::size_t>(error)] << '\n';
     return 1;
+}
+
+auto run_forged(privilege::ProfileManifest &profile) -> int {
+    profile.image_digest[0] ^= std::byte{0x01U};
+    auto forged = privilege::activate_profile(profile);
+    if (forged.has_value() || forged.error() != privilege::Error::denied) {
+        return 1;
+    }
+    std::cout << "forged_manifest_refused=ok\n";
+    return 0;
+}
+
+auto run_stale(const privilege::ProfileManifest &profile) -> int {
+    auto maintenance = privilege::enter_maintenance();
+    if (!maintenance.has_value()) {
+        return failure(maintenance.error());
+    }
+    auto stale = privilege::activate_profile(profile);
+    if (stale.has_value() || stale.error() != privilege::Error::denied) {
+        return 1;
+    }
+    std::cout << "stale_capture_refused=ok\n";
+    return 0;
 }
 
 } // namespace
@@ -92,8 +115,9 @@ auto main(const int argument_count, char *const *const arguments) -> int {
         std::cout << "maintenance=ok\n";
         return 0;
     }
-    if (argument_count != 5 || (operation != "measure" && operation != "capture" &&
-                                operation != "activate" && operation != "activate-forged")) {
+    if (argument_count != 5 ||
+        (operation != "measure" && operation != "capture" && operation != "activate" &&
+         operation != "activate-forged" && operation != "activate-stale")) {
         return usage(arguments[0]);
     }
     const auto profile_sources = sources(arguments[2], arguments[3], arguments[4]);
@@ -113,13 +137,10 @@ auto main(const int argument_count, char *const *const arguments) -> int {
         return print_capture(*profile);
     }
     if (operation == "activate-forged") {
-        profile->image_digest[0] ^= std::byte{0x01U};
-        auto forged = privilege::activate_profile(*profile);
-        if (forged.has_value() || forged.error() != privilege::Error::denied) {
-            return 1;
-        }
-        std::cout << "forged_manifest_refused=ok\n";
-        return 0;
+        return run_forged(*profile);
+    }
+    if (operation == "activate-stale") {
+        return run_stale(*profile);
     }
     auto instance = privilege::activate_profile(*profile);
     if (!instance.has_value()) {
