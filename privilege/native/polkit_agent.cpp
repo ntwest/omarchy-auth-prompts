@@ -115,6 +115,7 @@ auto live_pidfd(const int descriptor) -> bool {
 
 auto parse_program_detail(sd_bus_message *const message, std::string &program) -> bool {
     if (sd_bus_message_enter_container(message, SD_BUS_TYPE_ARRAY, "{ss}") < 0) {
+        report_lab_agent_stage("details_enter");
         return false;
     }
     for (;;) {
@@ -123,28 +124,40 @@ auto parse_program_detail(sd_bus_message *const message, std::string &program) -
             break;
         }
         if (entered < 0) {
+            report_lab_agent_stage("detail_entry");
             return false;
         }
         const char *key = nullptr;
         const char *value = nullptr;
         if (sd_bus_message_read(message, "ss", &key, &value) < 0 || key == nullptr ||
             value == nullptr || sd_bus_message_exit_container(message) < 0) {
+            report_lab_agent_stage("detail_read");
             return false;
         }
         if (std::string_view{key} == "program") {
             if (!program.empty()) {
+                report_lab_agent_stage("program_duplicate");
                 return false;
             }
             program = value;
         }
     }
-    return sd_bus_message_exit_container(message) >= 0 && !program.empty();
+    if (sd_bus_message_exit_container(message) < 0) {
+        report_lab_agent_stage("details_exit");
+        return false;
+    }
+    if (program.empty()) {
+        report_lab_agent_stage("program_missing");
+        return false;
+    }
+    return true;
 }
 
 auto parse_identity(sd_bus_message *const message) -> Result<std::pair<std::string, UserId>> {
     const char *kind = nullptr;
     if (sd_bus_message_read(message, "s", &kind) < 0 || kind == nullptr ||
         sd_bus_message_enter_container(message, SD_BUS_TYPE_ARRAY, "{sv}") < 0) {
+        report_lab_agent_stage("identity_header");
         return std::unexpected{Error::invalid_input};
     }
     UserId uid{};
@@ -155,27 +168,33 @@ auto parse_identity(sd_bus_message *const message) -> Result<std::pair<std::stri
             break;
         }
         if (entered < 0) {
+            report_lab_agent_stage("identity_entry");
             return std::unexpected{Error::invalid_input};
         }
         const char *key = nullptr;
         if (sd_bus_message_read(message, "s", &key) < 0 || key == nullptr) {
+            report_lab_agent_stage("identity_key");
             return std::unexpected{Error::invalid_input};
         }
         if (std::string_view{key} == "uid") {
             if (saw_uid || sd_bus_message_enter_container(message, SD_BUS_TYPE_VARIANT, "u") < 0 ||
                 sd_bus_message_read(message, "u", &uid) < 0 ||
                 sd_bus_message_exit_container(message) < 0) {
+                report_lab_agent_stage("identity_uid");
                 return std::unexpected{Error::invalid_input};
             }
             saw_uid = true;
         } else if (sd_bus_message_skip(message, "v") < 0) {
+            report_lab_agent_stage("identity_other_value");
             return std::unexpected{Error::invalid_input};
         }
         if (sd_bus_message_exit_container(message) < 0) {
+            report_lab_agent_stage("identity_entry_exit");
             return std::unexpected{Error::invalid_input};
         }
     }
     if (sd_bus_message_exit_container(message) < 0 || !saw_uid) {
+        report_lab_agent_stage("identity_missing_uid");
         return std::unexpected{Error::invalid_input};
     }
     return std::pair{std::string{kind}, uid};
@@ -185,11 +204,13 @@ auto parse_challenge(sd_bus_message *const message) -> Result<AgentChallenge> {
     const char *action = nullptr;
     if (sd_bus_message_read(message, "s", &action) < 0 || action == nullptr ||
         sd_bus_message_skip(message, "ss") < 0) {
+        report_lab_agent_stage("challenge_header");
         return std::unexpected{Error::invalid_input};
     }
     AgentChallenge result;
     const char *sender = sd_bus_message_get_sender(message);
     if (sender == nullptr) {
+        report_lab_agent_stage("challenge_sender");
         return std::unexpected{Error::invalid_input};
     }
     result.sender = sender;
@@ -200,6 +221,7 @@ auto parse_challenge(sd_bus_message *const message) -> Result<AgentChallenge> {
     const char *cookie = nullptr;
     if (sd_bus_message_read(message, "s", &cookie) < 0 || cookie == nullptr ||
         sd_bus_message_enter_container(message, SD_BUS_TYPE_ARRAY, "(sa{sv})") < 0) {
+        report_lab_agent_stage("challenge_cookie_identities");
         return std::unexpected{Error::invalid_input};
     }
     result.cookie = cookie;
@@ -209,10 +231,12 @@ auto parse_challenge(sd_bus_message *const message) -> Result<AgentChallenge> {
             break;
         }
         if (entered < 0) {
+            report_lab_agent_stage("challenge_identity_entry");
             return std::unexpected{Error::invalid_input};
         }
         auto identity = parse_identity(message);
         if (!identity.has_value() || sd_bus_message_exit_container(message) < 0) {
+            report_lab_agent_stage("challenge_identity_exit");
             return std::unexpected{Error::invalid_input};
         }
         if (identity->first == "unix-user") {
@@ -221,12 +245,17 @@ auto parse_challenge(sd_bus_message *const message) -> Result<AgentChallenge> {
     }
     if (sd_bus_message_exit_container(message) < 0 ||
         result.offered_administrator_uids.size() > 32U) {
+        report_lab_agent_stage("challenge_identities_exit");
         return std::unexpected{Error::invalid_input};
     }
     return result;
 }
 
 } // namespace
+
+auto detail::parse_agent_challenge(sd_bus_message *const message) -> Result<AgentChallenge> {
+    return parse_challenge(message);
+}
 
 struct PolkitAgent::Impl final {
     AuthorityInstance instance;

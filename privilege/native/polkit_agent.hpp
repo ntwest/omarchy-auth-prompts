@@ -9,6 +9,8 @@
 #include <string>
 #include <vector>
 
+struct sd_bus_message;
+
 namespace omarchy::privilege {
 
 struct AgentBinding final {
@@ -39,6 +41,10 @@ struct AgentChallenge final {
 
 [[nodiscard]] auto validate_agent_challenge(const AgentBinding &binding,
                                             const AgentChallenge &challenge) -> Result<UserId>;
+
+namespace detail {
+[[nodiscard]] auto parse_agent_challenge(sd_bus_message *message) -> Result<AgentChallenge>;
+}
 
 class PolkitAgent final {
   private:
