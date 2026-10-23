@@ -48,6 +48,17 @@ def _sshsig_raw(path: Path) -> bytes:
     return base64.b64decode(encoded, validate=True)
 
 
+def _frame(payload: bytes) -> bytes:
+    return len(payload).to_bytes(4, "big") + payload
+
+
+def _pipe(value: bytes) -> tuple[int, int]:
+    read_fd, write_fd = os.pipe()
+    os.write(write_fd, value)
+    os.close(write_fd)
+    return read_fd, write_fd
+
+
 @pytest.mark.parametrize(
     ("options", "accepted"),
     [
@@ -140,6 +151,152 @@ def test_fake_provider_cryptographically_checks_each_approval_flag_combination(
         check=False,
     )
     assert wrong_namespace.returncode != 0
+
+
+def test_fake_provider_privilege_sign_consumes_admission_and_pin_before_one_signature(
+    tmp_path: Path,
+) -> None:
+    """Opening the handle before admission or reusing a PIN must not produce a signature."""
+    proof = Path(os.environ.get("OMARCHY_PRIVILEGE_CRYPTO_PROOF", "")).resolve()
+    if not proof.is_dir():
+        pytest.skip("set OMARCHY_PRIVILEGE_CRYPTO_PROOF to run the fake-provider proof")
+    source = proof / "source"
+    key = tmp_path / "approval"
+    askpass = tmp_path / "askpass"
+    askpass.write_text("#!/usr/bin/python3\nprint('1234')\n", encoding="utf-8")
+    askpass.chmod(0o700)
+    dummy = source / "regress/misc/sk-dummy/sk-dummy.so"
+    env = {
+        **os.environ,
+        "DISPLAY": ":proof",
+        "SSH_ASKPASS": str(askpass),
+        "SSH_ASKPASS_REQUIRE": "force",
+        "SSH_SK_HELPER": str(source / "ssh-sk-helper"),
+        "SSH_SK_PROVIDER": str(dummy),
+    }
+    generated = subprocess.run(
+        [
+            str(source / "ssh-keygen"), "-q", "-t", "ed25519-sk", "-w", str(dummy),
+            "-O", "verify-required", "-O", "application=ssh:omarchy-privilege-approval-v1",
+            "-N", "", "-f", str(key),
+        ],
+        capture_output=True,
+        check=False,
+        env=env,
+    )
+    assert generated.returncode == 0, generated.stderr.decode("utf-8", errors="replace")
+    frame = _frame(b"bound invocation")
+    admission_fd, _ = _pipe(b"A")
+    pin_fd, _ = _pipe(b"1234")
+    signed = subprocess.run(
+        [
+            str(proof / "privilege-sign"), "--purpose", "approval", "--handle", str(key),
+            "--provider", str(dummy), "--admission-fd", str(admission_fd), "--pin-fd", str(pin_fd),
+        ],
+        input=frame,
+        capture_output=True,
+        check=False,
+        env=env,
+        pass_fds=(admission_fd, pin_fd),
+    )
+    os.close(admission_fd)
+    os.close(pin_fd)
+    assert signed.returncode == 0, signed.stderr.decode("utf-8", errors="replace")
+    public_key = base64.b64decode(key.with_suffix(".pub").read_text().split()[1], validate=True)
+    request = b"PVRQ\x01\x04" + b"".join(
+        len(value).to_bytes(4, "big") + value for value in (public_key, frame, signed.stdout)
+    )
+    verified = subprocess.run(
+        [str(proof / "privilege-verify"), "--role", "approval", "--purpose", "approval"],
+        input=request,
+        capture_output=True,
+        check=False,
+    )
+    assert verified.returncode == 0, verified.stderr.decode("utf-8", errors="replace")
+    refused = subprocess.run(
+        [
+            str(proof / "privilege-sign"), "--purpose", "approval", "--handle", str(key),
+            "--provider", str(dummy), "--admission-fd", "3", "--pin-fd", "4",
+        ],
+        input=b"\x00\x00\x00\x02x",
+        capture_output=True,
+        check=False,
+        env=env,
+    )
+    assert refused.returncode != 0
+
+
+@pytest.mark.parametrize("purpose", ["challenge", "origin", "route"])
+def test_broker_signer_binds_the_software_role_and_exact_namespace(
+    tmp_path: Path, purpose: str
+) -> None:
+    """A broker signature must not cross a purpose, key, or approval-role boundary."""
+    proof = Path(os.environ.get("OMARCHY_PRIVILEGE_CRYPTO_PROOF", "")).resolve()
+    if not proof.is_dir():
+        pytest.skip("set OMARCHY_PRIVILEGE_CRYPTO_PROOF to run the fake-provider proof")
+    key = tmp_path / "broker"
+    generated = subprocess.run(
+        ["/usr/bin/ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(key)],
+        capture_output=True,
+        check=False,
+    )
+    assert generated.returncode == 0, generated.stderr.decode("utf-8", errors="replace")
+    frame = _frame(b"broker-bound invocation")
+    signed = subprocess.run(
+        [str(proof / "privilege-broker-sign"), "--purpose", purpose, "--key", str(key)],
+        input=frame,
+        capture_output=True,
+        check=False,
+    )
+    assert signed.returncode == 0, signed.stderr.decode("utf-8", errors="replace")
+    public_key = base64.b64decode(key.with_suffix(".pub").read_text().split()[1], validate=True)
+    purpose_code = {"challenge": 1, "origin": 2, "route": 3}[purpose]
+    request = b"PVRQ\x01" + bytes((purpose_code,)) + b"".join(
+        len(value).to_bytes(4, "big") + value for value in (public_key, frame, signed.stdout)
+    )
+    verified = subprocess.run(
+        [str(proof / "privilege-verify"), "--role", "broker", "--purpose", purpose],
+        input=request,
+        capture_output=True,
+        check=False,
+    )
+    assert verified.returncode == 0, verified.stderr.decode("utf-8", errors="replace")
+    approval = subprocess.run(
+        [str(proof / "privilege-verify"), "--role", "approval", "--purpose", "approval"],
+        input=request,
+        capture_output=True,
+        check=False,
+    )
+    assert approval.returncode != 0
+    wrong_purpose = "route" if purpose != "route" else "origin"
+    wrong = subprocess.run(
+        [str(proof / "privilege-verify"), "--role", "broker", "--purpose", wrong_purpose],
+        input=request,
+        capture_output=True,
+        check=False,
+    )
+    assert wrong.returncode != 0
+    other_key = tmp_path / "other"
+    other_generated = subprocess.run(
+        ["/usr/bin/ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(other_key)],
+        capture_output=True,
+        check=False,
+    )
+    assert other_generated.returncode == 0, other_generated.stderr.decode("utf-8", errors="replace")
+    wrong_public_key = base64.b64decode(
+        other_key.with_suffix(".pub").read_text().split()[1], validate=True
+    )
+    wrong_key_request = b"PVRQ\x01" + bytes((purpose_code,)) + b"".join(
+        len(value).to_bytes(4, "big") + value
+        for value in (wrong_public_key, frame, signed.stdout)
+    )
+    wrong_key = subprocess.run(
+        [str(proof / "privilege-verify"), "--role", "broker", "--purpose", purpose],
+        input=wrong_key_request,
+        capture_output=True,
+        check=False,
+    )
+    assert wrong_key.returncode != 0
 
 
 def test_verified_native_broker_result_binds_role_key_and_purpose(

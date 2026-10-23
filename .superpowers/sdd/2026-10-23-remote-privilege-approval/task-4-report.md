@@ -1,6 +1,6 @@
 # Task 4 report
 
-The protocol, native verifier, and signer helper passed focused checks. The protocol began RED with a missing module and schema, then finished GREEN with 18 focused Python tests. The real fake-provider matrix accepts only UP plus UV and refuses UP-only, UV-only, neither, and a wrong namespace.
+The protocol, native verifier, and signer helper passed focused checks. The protocol began RED with a missing module and schema, then finished GREEN with 22 focused Python tests. The real fake-provider matrix accepts only UP plus UV and refuses UP-only, UV-only, neither, and a wrong namespace. It also proves `privilege-sign` consumes admission and PIN descriptors before one signed bounded frame is verified offline. The broker signer proves challenge, origin, and route separately and refuses a wrong purpose, key, or approval role.
 
 Commands passed:
 
