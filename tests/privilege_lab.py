@@ -1,0 +1,381 @@
+"""Safe host-side interface for the disposable privilege proof guest."""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import os
+import re
+import subprocess
+from dataclasses import dataclass
+from pathlib import Path
+from typing import TYPE_CHECKING, Protocol
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping
+
+MAX_REPORT_BYTES = 65_536
+MAX_CHECKS = 64
+MAX_EVENTS = 128
+_SUITE = re.compile(r"[a-z0-9][a-z0-9-]{0,31}\Z")
+_EVENT_TEXT = re.compile(r"[A-Za-z0-9_.:-]{1,128}\Z")
+
+type JsonValue = str | int | bool | list[JsonValue] | dict[str, JsonValue] | None
+
+
+
+class ValidationError(ValueError):
+    """The untrusted lab input did not match the reviewed contract."""
+
+
+class LabExecutionError(RuntimeError):
+    """The opt-in guest suite ended before producing a valid report."""
+
+
+@dataclass(frozen=True, slots=True)
+class ImageLock:
+    """The reviewed image and detached-signature inputs."""
+
+    filename: str
+    sha256: str
+    signature: str
+    keyring: Path
+    url: str = ""
+    signature_url: str = ""
+
+    @classmethod
+    def from_file(cls, path: Path) -> ImageLock:
+        """Read the small TOML lock without accepting extra, unchecked fields."""
+        import tomllib
+
+        try:
+            content = tomllib.loads(path.read_text(encoding="utf-8"))
+        except (OSError, tomllib.TOMLDecodeError) as exc:
+            raise ValidationError("image lock cannot be read") from exc
+        required = {
+            "filename",
+            "sha256",
+            "signature",
+            "keyring",
+            "url",
+            "signature_url",
+        }
+        if set(content) != required:
+            raise ValidationError("image lock has unexpected fields")
+        values: dict[str, str] = {}
+        for name in required:
+            value: object = content[name]
+            if not isinstance(value, str) or not value:
+                raise ValidationError("image lock has an invalid value")
+            values[name] = value
+        return cls(
+            filename=values["filename"],
+            sha256=values["sha256"],
+            signature=values["signature"],
+            keyring=Path(values["keyring"]),
+            url=values["url"],
+            signature_url=values["signature_url"],
+        )
+
+
+def _is_regular_file(path: Path) -> bool:
+    return path.is_file() and not path.is_symlink()
+
+
+def _digest(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as source:
+        while chunk := source.read(1_048_576):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def verify_image(path: Path, lock: ImageLock) -> None:
+    """Require the reviewed name, digest and Arch-keyring signature before use."""
+    if path.name != lock.filename or not _is_regular_file(path):
+        raise ValidationError("image path does not match the lock")
+    if not re.fullmatch(r"[0-9a-f]{64}", lock.sha256):
+        raise ValidationError("image lock digest is invalid")
+    if not hmac.compare_digest(_digest(path), lock.sha256):
+        raise ValidationError("image digest verification failed")
+    signature = path.with_name(lock.signature)
+    if not _is_regular_file(signature):
+        raise ValidationError("image signature is missing")
+    if not _is_regular_file(lock.keyring):
+        raise ValidationError("trusted Arch keyring is unavailable")
+    result = subprocess.run(
+        ["gpgv", "--keyring", str(lock.keyring), str(signature), str(path)],
+        capture_output=True,
+        check=False,
+        text=True,
+        timeout=30,
+    )
+    if result.returncode != 0:
+        raise ValidationError("image signature verification failed")
+
+
+@dataclass(frozen=True, slots=True)
+class LabEvent:
+    """A bounded public event, intentionally without command arguments or secrets."""
+
+    phase: str
+    request_id: str
+    outcome: str
+
+
+@dataclass(frozen=True, slots=True)
+class LabReport:
+    """The bounded facts returned from one guest suite."""
+
+    passed: bool
+    checks: dict[str, bool]
+    events: tuple[LabEvent, ...]
+    evidence: dict[str, str]
+
+
+class LabTransport(Protocol):
+    """The one operation needed to obtain a completed guest report."""
+
+    def run_suite(self, name: str) -> Path:
+        """Run one named suite and return its report path."""
+        ...
+
+
+@dataclass(frozen=True, slots=True)
+class ShellLabTransport:
+    """The real, explicit opt-in QEMU transport."""
+
+    repository: Path
+
+    def run_suite(self, name: str) -> Path:
+        """Start the isolated harness, never a host authentication path."""
+        if os.environ.get("OMARCHY_PRIVILEGE_LAB") != "1":
+            raise LabExecutionError(
+                "native privilege lab requires OMARCHY_PRIVILEGE_LAB=1"
+            )
+        runner = self.repository / "privilege/lab/run.sh"
+        result = subprocess.run(
+            ["/bin/bash", str(runner), name],
+            capture_output=True,
+            check=False,
+            text=True,
+            timeout=1_200,
+            cwd=self.repository,
+        )
+        if result.returncode != 0:
+            raise LabExecutionError("native privilege lab suite failed")
+        return self.repository / ".privilege-build/reports" / f"{name}.json"
+
+
+@dataclass(slots=True)
+class _ReportDecoder:
+    """A deliberately small typed JSON reader for the bounded guest protocol."""
+
+    source: str
+    position: int = 0
+
+    def decode(self) -> JsonValue:
+        value = self._value()
+        self._space()
+        if self.position != len(self.source):
+            raise ValidationError("guest report is malformed")
+        return value
+
+    def _value(self) -> JsonValue:
+        self._space()
+        if self.position == len(self.source):
+            raise ValidationError("guest report is malformed")
+        token = self.source[self.position]
+        if token == "{":
+            return self._mapping()
+        if token == "[":
+            return self._list()
+        if token == '"':
+            return self._string()
+        if self.source.startswith("true", self.position):
+            self.position += 4
+            return True
+        if self.source.startswith("false", self.position):
+            self.position += 5
+            return False
+        if self.source.startswith("null", self.position):
+            self.position += 4
+            return None
+        return self._integer()
+
+    def _mapping(self) -> dict[str, JsonValue]:
+        self.position += 1
+        self._space()
+        values: dict[str, JsonValue] = {}
+        if self._consume("}"):
+            return values
+        while True:
+            self._space()
+            if self.position == len(self.source) or self.source[self.position] != '"':
+                raise ValidationError("guest report is malformed")
+            key = self._string()
+            self._space()
+            if not self._consume(":") or key in values:
+                raise ValidationError("guest report is malformed")
+            values[key] = self._value()
+            self._space()
+            if self._consume("}"):
+                return values
+            if not self._consume(","):
+                raise ValidationError("guest report is malformed")
+
+    def _list(self) -> list[JsonValue]:
+        self.position += 1
+        self._space()
+        values: list[JsonValue] = []
+        if self._consume("]"):
+            return values
+        while True:
+            values.append(self._value())
+            self._space()
+            if self._consume("]"):
+                return values
+            if not self._consume(","):
+                raise ValidationError("guest report is malformed")
+
+    def _string(self) -> str:
+        self.position += 1
+        result: list[str] = []
+        escapes = {"\"": "\"", "\\": "\\", "/": "/", "b": "\b", "f": "\f", "n": "\n", "r": "\r", "t": "\t"}
+        while self.position < len(self.source):
+            character = self.source[self.position]
+            self.position += 1
+            if character == '"':
+                return "".join(result)
+            if ord(character) < 0x20:
+                raise ValidationError("guest report is malformed")
+            if character != "\\":
+                result.append(character)
+                continue
+            if self.position == len(self.source):
+                raise ValidationError("guest report is malformed")
+            escaped = self.source[self.position]
+            self.position += 1
+            if escaped == "u":
+                encoded = self.source[self.position : self.position + 4]
+                if len(encoded) != 4 or re.fullmatch(r"[0-9a-fA-F]{4}", encoded) is None:
+                    raise ValidationError("guest report is malformed")
+                result.append(chr(int(encoded, 16)))
+                self.position += 4
+                continue
+            replacement = escapes.get(escaped)
+            if replacement is None:
+                raise ValidationError("guest report is malformed")
+            result.append(replacement)
+        raise ValidationError("guest report is malformed")
+
+    def _integer(self) -> int:
+        start = self.position
+        if self._consume("-"):
+            pass
+        if self.position == len(self.source) or not self.source[self.position].isdigit():
+            raise ValidationError("guest report is malformed")
+        if self.source[self.position] == "0":
+            self.position += 1
+        else:
+            while self.position < len(self.source) and self.source[self.position].isdigit():
+                self.position += 1
+        return int(self.source[start : self.position])
+
+    def _space(self) -> None:
+        while self.position < len(self.source) and self.source[self.position] in " \t\r\n":
+            self.position += 1
+
+    def _consume(self, token: str) -> bool:
+        if self.source.startswith(token, self.position):
+            self.position += len(token)
+            return True
+        return False
+
+
+def _required_mapping(value: JsonValue, fields: set[str]) -> Mapping[str, JsonValue]:
+    if not isinstance(value, dict) or set(value) != fields:
+        raise ValidationError("guest report has an invalid schema")
+    return value
+
+
+def _event(value: JsonValue) -> LabEvent:
+    event = _required_mapping(value, {"phase", "request_id", "outcome"})
+    phase = event["phase"]
+    request_id = event["request_id"]
+    outcome = event["outcome"]
+    if (
+        not isinstance(phase, str)
+        or not isinstance(request_id, str)
+        or not isinstance(outcome, str)
+        or _EVENT_TEXT.fullmatch(phase) is None
+        or _EVENT_TEXT.fullmatch(request_id) is None
+        or _EVENT_TEXT.fullmatch(outcome) is None
+    ):
+        raise ValidationError("guest report has an invalid event")
+    return LabEvent(phase=phase, request_id=request_id, outcome=outcome)
+
+
+def _read_report(path: Path) -> LabReport:
+    if not _is_regular_file(path):
+        raise ValidationError("guest report is missing")
+    try:
+        raw = path.read_bytes()
+    except OSError as exc:
+        raise ValidationError("guest report cannot be read") from exc
+    if len(raw) > MAX_REPORT_BYTES:
+        raise ValidationError("guest report is oversized")
+    try:
+        decoded = _ReportDecoder(raw.decode("utf-8")).decode()
+    except UnicodeDecodeError as exc:
+        raise ValidationError("guest report is malformed") from exc
+    report = _required_mapping(
+        decoded, {"version", "passed", "checks", "events", "evidence"}
+    )
+    version = report["version"]
+    passed = report["passed"]
+    if version != 1 or type(passed) is not bool:
+        raise ValidationError("guest report has an unsupported version")
+    checks_value = report["checks"]
+    if not isinstance(checks_value, dict) or not checks_value or len(checks_value) > MAX_CHECKS:
+        raise ValidationError("guest report has invalid checks")
+    checks: dict[str, bool] = {}
+    for name, passed in checks_value.items():
+        if not _EVENT_TEXT.fullmatch(name) or type(passed) is not bool:
+            raise ValidationError("guest report has invalid checks")
+        checks[name] = passed
+    events_value = report["events"]
+    if not isinstance(events_value, list) or len(events_value) > MAX_EVENTS:
+        raise ValidationError("guest report has invalid events")
+    evidence_value = report["evidence"]
+    if not isinstance(evidence_value, dict) or len(evidence_value) > MAX_CHECKS:
+        raise ValidationError("guest report has invalid evidence")
+    evidence: dict[str, str] = {}
+    for name, value in evidence_value.items():
+        if (
+            _EVENT_TEXT.fullmatch(name) is None
+            or not isinstance(value, str)
+            or len(value) > 128
+        ):
+            raise ValidationError("guest report has invalid evidence")
+        evidence[name] = value
+    return LabReport(
+        passed=passed,
+        checks=checks,
+        events=tuple(_event(value) for value in events_value),
+        evidence=evidence,
+    )
+
+
+class PrivilegeVM:
+    """Host-side runner for a disposable, opt-in native proof guest."""
+
+    def __init__(self, transport: LabTransport | None = None) -> None:
+        repository = Path(__file__).resolve().parent.parent
+        self._transport: LabTransport = transport or ShellLabTransport(repository)
+
+    def run_suite(self, name: str) -> LabReport:
+        """Run a reviewed suite and parse only its bounded public report."""
+        if _SUITE.fullmatch(name) is None:
+            raise ValidationError("guest suite name is invalid")
+        return _read_report(self._transport.run_suite(name))

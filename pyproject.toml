@@ -16,6 +16,9 @@ package = false
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+markers = [
+    "privilege_lab: requires the explicit disposable-QEMU opt-in",
+]
 
 # ---- strict gate: adopts the writing-python plugin's strict-config.toml ----
 [tool.ruff]
@@ -30,6 +33,7 @@ extend-exclude = [
     "polkit-dialog/fido-contention-watch.py", # root service, not ported; undecided
     "polkit-dialog/research",                 # one-off investigation tools
     "polkit-dialog/live-test",                # one-off live-test harness (2026-09-16)
+    ".privilege-build",                       # private, reproducible guest and native output
 ]
 
 [tool.ruff.lint]
@@ -65,3 +69,4 @@ include = [
     "tools",
 ]
 extraPaths = ["lib", "polkit-dialog", "tools", "."]
+exclude = [".privilege-build"]

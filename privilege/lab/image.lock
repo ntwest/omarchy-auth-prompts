@@ -1,0 +1,6 @@
+filename = "Arch-Linux-x86_64-cloudimg-20261015.611680.qcow2"
+sha256 = "08754e28d91b1680086c6211ef4df13559e766fff7cdb4006489b14b5d281f08"
+signature = "Arch-Linux-x86_64-cloudimg-20261015.611680.qcow2.sig"
+keyring = "/usr/share/pacman/keyrings/archlinux.gpg"
+url = "https://geo.mirror.pkgbuild.com/images/v20261015.611680/Arch-Linux-x86_64-cloudimg-20261015.611680.qcow2"
+signature_url = "https://geo.mirror.pkgbuild.com/images/v20261015.611680/Arch-Linux-x86_64-cloudimg-20261015.611680.qcow2.sig"
