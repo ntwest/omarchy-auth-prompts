@@ -24,10 +24,8 @@ struct ProfileSources final {
     std::filesystem::path compiled_rules_directory;
     std::filesystem::path source_build_path;
     std::filesystem::path image_path;
-    Bytes image_digest;
-    Bytes verity_digest;
-    Bytes reviewed_non_retention_evidence;
-    std::vector<ExecutableActionMapping> mappings;
+    std::filesystem::path enrollment_path;
+    std::filesystem::path review_evidence_path;
 };
 
 struct ProfileManifest final {
@@ -37,6 +35,7 @@ struct ProfileManifest final {
     std::filesystem::path compiled_rules_directory;
     std::filesystem::path source_build_path;
     std::filesystem::path image_path;
+    Bytes source_tree_digest;
     Bytes image_digest;
     Bytes verity_digest;
     Bytes reviewed_non_retention_evidence;
@@ -44,5 +43,6 @@ struct ProfileManifest final {
 };
 
 [[nodiscard]] auto capture_profile(const ProfileSources &sources) -> Result<ProfileManifest>;
+[[nodiscard]] auto measure_profile_sources(const ProfileSources &sources) -> Result<Bytes>;
 
 } // namespace omarchy::privilege

@@ -19,6 +19,7 @@
   "review": {
     "completeDependencyReviewRequired": true,
     "automaticJavaScriptCertification": false,
+    "enrollment": "root-owned-regular-file-with-source-and-review-digests",
     "retainedDecisionConversion": "only-reviewed-existing-return-point",
     "unsupported": [
       "ambiguous-exec-path",
@@ -32,13 +33,16 @@
     "imageFormat": "squashfs",
     "fsVerity": "required",
     "mounts": "private-read-only-binds",
-    "authority": "fresh-stock-process"
+    "authority": "fresh-stock-process",
+    "transitionHelper": "/usr/lib/omarchy-privilege/policy-transition",
+    "authorityRecord": "root-owned-and-independently-reverified"
   },
   "maintenance": {
     "disableRemoteAdmissionFirst": true,
     "waitForAuthenticationNotCommand": true,
     "restartIntoLivePolicy": true,
     "reenableRequiresNewReviewedSnapshot": true,
-    "failureOrRebootStaysDisabled": true
+    "failureOrRebootStaysDisabled": true,
+    "persistentModePath": "/var/lib/omarchy-privilege/mode"
   }
 }

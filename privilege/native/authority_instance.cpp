@@ -2,32 +2,542 @@
 #include "policy_image.hpp"
 #include "types.hpp"
 
+#include <algorithm>
+#include <array>
+#include <cstddef>
+#include <cstdint>
 #include <expected>
+#include <fcntl.h>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <string>
+#include <string_view>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#include <utility>
+#include <vector>
 
 namespace omarchy::privilege {
+namespace {
 
-auto activate_profile(const ProfileManifest &manifest) -> Result<AuthorityInstance> {
-    if (manifest.image_digest.size() != 32U || manifest.verity_digest.size() != 32U ||
-        manifest.reviewed_non_retention_evidence.empty() || manifest.mappings.empty()) {
+constexpr char mode_path[] = "/var/lib/omarchy-privilege/mode";
+constexpr char instance_path[] = "/run/omarchy-privilege/authority-instance-v1";
+constexpr char transition_helper_path[] = "/usr/lib/omarchy-privilege/policy-transition";
+constexpr std::array<std::string_view, policy_source_directory_count> policy_targets{
+    "/etc/polkit-1/actions",
+    "/etc/polkit-1/rules.d",
+    "/run/polkit-1/actions",
+    "/run/polkit-1/rules.d",
+    "/usr/local/share/polkit-1/actions",
+    "/usr/local/share/polkit-1/rules.d",
+    "/usr/share/polkit-1/actions",
+    "/usr/share/polkit-1/rules.d",
+};
+
+struct RecordedInstance final {
+    ProfileId profile;
+    ProcessIdentity process;
+    NamespaceIdentity mount_namespace{};
+    Bytes bus_owner;
+    Bytes snapshot_digest;
+};
+
+auto secure_root_ancestors(const std::filesystem::path &path) -> bool {
+    std::filesystem::path current = path.parent_path();
+    while (!current.empty()) {
+        struct stat metadata{};
+        if (::lstat(current.c_str(), &metadata) != 0 || !S_ISDIR(metadata.st_mode) ||
+            metadata.st_uid != 0 ||
+            (static_cast<unsigned int>(metadata.st_mode) &
+             (static_cast<unsigned int>(S_IWGRP) | static_cast<unsigned int>(S_IWOTH))) != 0U) {
+            return false;
+        }
+        if (current == current.root_path()) {
+            return true;
+        }
+        current = current.parent_path();
+    }
+    return false;
+}
+
+auto read_root_file(const std::filesystem::path &path) -> Result<std::string> {
+    struct stat metadata{};
+    if (::lstat(path.c_str(), &metadata) != 0 || !S_ISREG(metadata.st_mode) ||
+        metadata.st_uid != 0 || !secure_root_ancestors(path) ||
+        (static_cast<unsigned int>(metadata.st_mode) &
+         (static_cast<unsigned int>(S_IWGRP) | static_cast<unsigned int>(S_IWOTH))) != 0U) {
+        return std::unexpected{Error::denied};
+    }
+    std::ifstream input{path};
+    if (!input.is_open()) {
+        return std::unexpected{Error::unavailable};
+    }
+    std::string contents{std::istreambuf_iterator<char>{input}, std::istreambuf_iterator<char>{}};
+    if (!input.eof()) {
+        return std::unexpected{Error::unavailable};
+    }
+    return contents;
+}
+
+auto valid_hex(const std::string_view value) -> bool {
+    return std::ranges::all_of(value, [](const char character) {
+        return (character >= '0' && character <= '9') || (character >= 'a' && character <= 'f');
+    });
+}
+
+auto parse_hex(const std::string_view value) -> Result<Bytes> {
+    if (value.empty() || value.size() % 2U != 0U || !valid_hex(value)) {
         return std::unexpected{Error::invalid_input};
     }
+    Bytes bytes;
+    bytes.reserve(value.size() / 2U);
+    for (std::size_t index = 0U; index < value.size(); index += 2U) {
+        const unsigned char high = value[index] <= '9'
+                                       ? static_cast<unsigned char>(value[index] - '0')
+                                       : static_cast<unsigned char>(value[index] - 'a' + 10);
+        const unsigned char low = value[index + 1U] <= '9'
+                                      ? static_cast<unsigned char>(value[index + 1U] - '0')
+                                      : static_cast<unsigned char>(value[index + 1U] - 'a' + 10);
+        const auto combined =
+            (static_cast<std::uint32_t>(high) << 4U) | static_cast<std::uint32_t>(low);
+        bytes.push_back(static_cast<std::byte>(combined));
+    }
+    return bytes;
+}
 
-    // Authority activation requires the guest-only stock service transition and D-Bus proof.
-    return std::unexpected{Error::unavailable};
+auto parse_unsigned(const std::string_view value) -> Result<std::uint64_t> {
+    if (value.empty() || !std::ranges::all_of(value, [](const char character) {
+            return character >= '0' && character <= '9';
+        })) {
+        return std::unexpected{Error::invalid_input};
+    }
+    std::uint64_t number{};
+    for (const char character : value) {
+        const auto digit = static_cast<std::uint64_t>(character - '0');
+        if (number > (UINT64_MAX - digit) / 10U) {
+            return std::unexpected{Error::invalid_input};
+        }
+        number = number * 10U + digit;
+    }
+    return number;
+}
+
+auto read_busctl_output(const int read_descriptor, const auto child) -> Result<std::string> {
+    std::string output;
+    std::array<char, 256> buffer{};
+    for (;;) {
+        const auto count = ::read(read_descriptor, buffer.data(), buffer.size());
+        if (count < 0) {
+            (void)::close(read_descriptor);
+            return std::unexpected{Error::unavailable};
+        }
+        if (count == 0) {
+            break;
+        }
+        output.append(buffer.data(), static_cast<std::size_t>(count));
+        if (output.size() > 512U) {
+            (void)::close(read_descriptor);
+            return std::unexpected{Error::invalid_input};
+        }
+    }
+    const int close_result = ::close(read_descriptor);
+    int status{};
+    if (close_result != 0 || ::waitpid(child, &status, 0) != child || status != 0) {
+        return std::unexpected{Error::unavailable};
+    }
+    return output;
+}
+
+auto current_bus_owner() -> Result<Bytes> {
+    std::array<int, 2> pipe_descriptors{};
+    if (::pipe2(pipe_descriptors.data(), O_CLOEXEC) != 0) {
+        return std::unexpected{Error::unavailable};
+    }
+    const auto child = ::fork();
+    if (child < 0) {
+        (void)::close(pipe_descriptors[0]);
+        (void)::close(pipe_descriptors[1]);
+        return std::unexpected{Error::unavailable};
+    }
+    if (child == 0) {
+        if (::dup2(pipe_descriptors[1], STDOUT_FILENO) < 0) {
+            _exit(127);
+        }
+        (void)::close(pipe_descriptors[0]);
+        (void)::close(pipe_descriptors[1]);
+        ::execl("/usr/bin/busctl", "busctl", "--system", "--no-pager", "--no-legend", "--plain",
+                "call", "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus",
+                "GetNameOwner", "s", "org.freedesktop.PolicyKit1", nullptr);
+        _exit(127);
+    }
+    (void)::close(pipe_descriptors[1]);
+    auto output = read_busctl_output(pipe_descriptors[0], child);
+    if (!output.has_value()) {
+        return std::unexpected{output.error()};
+    }
+    const std::size_t first_quote = output->find('"');
+    const std::size_t second_quote =
+        first_quote == std::string::npos ? first_quote : output->find('"', first_quote + 1U);
+    if (first_quote == std::string::npos || second_quote == std::string::npos ||
+        output->find('"', second_quote + 1U) != std::string::npos) {
+        return std::unexpected{Error::invalid_input};
+    }
+    const std::string_view owner{output->data() + first_quote + 1U,
+                                 second_quote - first_quote - 1U};
+    if (!owner.starts_with(":1.") || owner.size() > 128U) {
+        return std::unexpected{Error::invalid_input};
+    }
+    Bytes result;
+    result.reserve(owner.size());
+    for (const char character : owner) {
+        result.push_back(static_cast<std::byte>(character));
+    }
+    return result;
+}
+
+auto bus_owner_pid(const Bytes &owner) -> Result<ProcessId> {
+    std::string owner_text;
+    owner_text.reserve(owner.size());
+    for (const std::byte character : owner) {
+        owner_text.push_back(static_cast<char>(std::to_integer<unsigned char>(character)));
+    }
+    std::array<int, 2> pipe_descriptors{};
+    if (::pipe2(pipe_descriptors.data(), O_CLOEXEC) != 0) {
+        return std::unexpected{Error::unavailable};
+    }
+    const auto child = ::fork();
+    if (child < 0) {
+        (void)::close(pipe_descriptors[0]);
+        (void)::close(pipe_descriptors[1]);
+        return std::unexpected{Error::unavailable};
+    }
+    if (child == 0) {
+        if (::dup2(pipe_descriptors[1], STDOUT_FILENO) < 0) {
+            _exit(127);
+        }
+        (void)::close(pipe_descriptors[0]);
+        (void)::close(pipe_descriptors[1]);
+        ::execl("/usr/bin/busctl", "busctl", "--system", "--no-pager", "--no-legend", "--plain",
+                "call", "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus",
+                "GetConnectionUnixProcessID", "s", owner_text.c_str(), nullptr);
+        _exit(127);
+    }
+    (void)::close(pipe_descriptors[1]);
+    auto output = read_busctl_output(pipe_descriptors[0], child);
+    if (!output.has_value() || !output->starts_with("u ")) {
+        return std::unexpected{Error::unavailable};
+    }
+    auto pid = parse_unsigned(std::string_view{*output}.substr(2U));
+    if (!pid.has_value() || *pid == 0U || *pid > static_cast<std::uint64_t>(INT32_MAX)) {
+        return std::unexpected{Error::invalid_input};
+    }
+    return static_cast<ProcessId>(*pid);
+}
+
+auto parse_instance(const std::string &contents) -> Result<RecordedInstance> {
+    std::array<std::string_view, 7> fields{};
+    std::size_t line_index{};
+    std::size_t cursor{};
+    while (cursor < contents.size() && line_index < fields.size()) {
+        const std::size_t next = contents.find('\n', cursor);
+        if (next == std::string::npos) {
+            fields[line_index] = std::string_view{contents}.substr(cursor);
+            ++line_index;
+            break;
+        }
+        fields[line_index] = std::string_view{contents}.substr(cursor, next - cursor);
+        ++line_index;
+        cursor = next + 1U;
+    }
+    if (line_index != fields.size() || fields[0] != "version=1") {
+        return std::unexpected{Error::invalid_input};
+    }
+    constexpr std::array<std::string_view, 6> prefixes{
+        "profile=", "pid=", "start=", "mount_namespace=", "bus_owner=", "snapshot_sha256=",
+    };
+    for (std::size_t index = 0U; index < prefixes.size(); ++index) {
+        if (!fields[index + 1U].starts_with(prefixes[index])) {
+            return std::unexpected{Error::invalid_input};
+        }
+    }
+    auto profile = parse_hex(fields[1].substr(prefixes[0].size()));
+    auto pid = parse_unsigned(fields[2].substr(prefixes[1].size()));
+    auto start = parse_unsigned(fields[3].substr(prefixes[2].size()));
+    auto mount_namespace = parse_unsigned(fields[4].substr(prefixes[3].size()));
+    auto snapshot = parse_hex(fields[6].substr(prefixes[5].size()));
+    const std::string_view owner = fields[5].substr(prefixes[4].size());
+    if (!profile.has_value() || !pid.has_value() || !start.has_value() ||
+        !mount_namespace.has_value() || !snapshot.has_value() || snapshot->size() != 32U ||
+        owner.size() < 4U || !owner.starts_with(":1.")) {
+        return std::unexpected{Error::invalid_input};
+    }
+    if (*pid == 0U || *pid > static_cast<std::uint64_t>(INT32_MAX)) {
+        return std::unexpected{Error::invalid_input};
+    }
+    Bytes bus_owner;
+    bus_owner.reserve(owner.size());
+    for (const char character : owner) {
+        bus_owner.push_back(static_cast<std::byte>(character));
+    }
+    return RecordedInstance{
+        .profile = ProfileId{.value = std::move(*profile)},
+        .process =
+            ProcessIdentity{
+                .uid = 0U,
+                .pid = static_cast<ProcessId>(*pid),
+                .start_identity = *start,
+            },
+        .mount_namespace = *mount_namespace,
+        .bus_owner = std::move(bus_owner),
+        .snapshot_digest = std::move(*snapshot),
+    };
+}
+
+auto observed_start_identity(const ProcessId pid) -> Result<ProcessStartIdentity> {
+    const std::filesystem::path path =
+        std::filesystem::path{"/proc"} / std::to_string(pid) / "stat";
+    auto contents = read_root_file(path);
+    if (!contents.has_value()) {
+        return std::unexpected{contents.error()};
+    }
+    const std::size_t close_parenthesis = contents->rfind(')');
+    if (close_parenthesis == std::string::npos) {
+        return std::unexpected{Error::invalid_input};
+    }
+    std::vector<std::string_view> fields;
+    std::string_view remaining{*contents};
+    remaining.remove_prefix(close_parenthesis + 2U);
+    while (!remaining.empty()) {
+        const std::size_t delimiter = remaining.find(' ');
+        fields.push_back(remaining.substr(0U, delimiter));
+        if (delimiter == std::string_view::npos) {
+            break;
+        }
+        remaining.remove_prefix(delimiter + 1U);
+    }
+    if (fields.size() <= 19U) {
+        return std::unexpected{Error::invalid_input};
+    }
+    return parse_unsigned(fields[19]);
+}
+
+auto observed_mount_namespace(const ProcessId pid) -> Result<NamespaceIdentity> {
+    const std::filesystem::path path =
+        std::filesystem::path{"/proc"} / std::to_string(pid) / "ns/mnt";
+    struct stat metadata{};
+    if (::stat(path.c_str(), &metadata) != 0 || metadata.st_ino == 0U) {
+        return std::unexpected{Error::unavailable};
+    }
+    return static_cast<NamespaceIdentity>(metadata.st_ino);
+}
+
+auto private_read_only_snapshot(const ProcessId pid) -> Result<void> {
+    const std::filesystem::path path =
+        std::filesystem::path{"/proc"} / std::to_string(pid) / "mountinfo";
+    auto contents = read_root_file(path);
+    if (!contents.has_value()) {
+        return std::unexpected{contents.error()};
+    }
+    for (const std::string_view target : policy_targets) {
+        const std::string marker = std::string{" "} + std::string{target} + " ro,";
+        if (!contents->contains(marker)) {
+            return std::unexpected{Error::denied};
+        }
+    }
+    return {};
+}
+
+auto valid_manifest(const ProfileManifest &manifest) -> bool {
+    return manifest.id.value.size() == 64U && manifest.source_tree_digest.size() == 32U &&
+           manifest.image_digest.size() == 32U && manifest.verity_digest.size() == 32U &&
+           manifest.reviewed_non_retention_evidence.size() == 32U && !manifest.mappings.empty();
+}
+
+auto hex_encode(const Bytes &value) -> std::string {
+    constexpr std::string_view digits{"0123456789abcdef"};
+    std::string result;
+    result.reserve(value.size() * 2U);
+    for (const std::byte value_byte : value) {
+        const auto byte_value = std::to_integer<unsigned char>(value_byte);
+        result.push_back(digits[byte_value >> 4U]);
+        result.push_back(digits[byte_value & 0x0fU]);
+    }
+    return result;
+}
+
+auto trusted_transition_helper() -> Result<int> {
+    struct stat metadata{};
+    const std::filesystem::path helper{transition_helper_path};
+    if (::lstat(helper.c_str(), &metadata) != 0 || !S_ISREG(metadata.st_mode) ||
+        metadata.st_uid != 0 || !secure_root_ancestors(helper) ||
+        (static_cast<unsigned int>(metadata.st_mode) &
+         (static_cast<unsigned int>(S_IWGRP) | static_cast<unsigned int>(S_IWOTH))) != 0U ||
+        (metadata.st_mode & S_IXUSR) == 0) {
+        return std::unexpected{Error::denied};
+    }
+    const int descriptor = ::open(helper.c_str(), O_RDONLY | O_NOFOLLOW);
+    if (descriptor < 0) {
+        return std::unexpected{Error::unavailable};
+    }
+    struct stat opened_metadata{};
+    if (::fstat(descriptor, &opened_metadata) != 0 || opened_metadata.st_dev != metadata.st_dev ||
+        opened_metadata.st_ino != metadata.st_ino) {
+        (void)::close(descriptor);
+        return std::unexpected{Error::denied};
+    }
+    return descriptor;
+}
+
+auto run_transition(const std::string_view operation, const ProfileManifest *const manifest)
+    -> Result<void> {
+    if (operation != "activate" && operation != "maintenance") {
+        return std::unexpected{Error::invalid_input};
+    }
+    std::string image_path;
+    std::string image_digest;
+    std::string verity_digest;
+    std::string profile_digest;
+    if (operation == "activate") {
+        if (manifest == nullptr || manifest->image_path.native().size() > 4096U) {
+            return std::unexpected{Error::invalid_input};
+        }
+        image_path = manifest->image_path.native();
+        image_digest = hex_encode(manifest->image_digest);
+        verity_digest = hex_encode(manifest->verity_digest);
+        profile_digest = hex_encode(manifest->id.value);
+    }
+    auto helper = trusted_transition_helper();
+    if (!helper.has_value()) {
+        return std::unexpected{helper.error()};
+    }
+    const auto child = ::fork();
+    if (child < 0) {
+        (void)::close(*helper);
+        return std::unexpected{Error::unavailable};
+    }
+    if (child == 0) {
+        char program_name[] = "policy-transition";
+        char activate_operation[] = "activate";
+        char maintenance_operation[] = "maintenance";
+        char *const environment[] = {nullptr};
+        if (operation == "activate") {
+            char *const arguments[] = {
+                program_name,         activate_operation,    image_path.data(), image_digest.data(),
+                verity_digest.data(), profile_digest.data(), nullptr,
+            };
+            (void)::fexecve(*helper, arguments, environment);
+        } else {
+            char *const arguments[] = {
+                program_name,
+                maintenance_operation,
+                nullptr,
+            };
+            (void)::fexecve(*helper, arguments, environment);
+        }
+        _exit(127);
+    }
+    (void)::close(*helper);
+    int status{};
+    if (::waitpid(child, &status, 0) != child || status != 0) {
+        return std::unexpected{Error::unavailable};
+    }
+    return {};
+}
+
+auto current_record() -> Result<RecordedInstance> {
+    if (::geteuid() != 0) {
+        return std::unexpected{Error::denied};
+    }
+    auto mode = read_root_file(std::filesystem::path{mode_path});
+    if (!mode.has_value() || *mode != "enabled\n") {
+        return std::unexpected{Error::denied};
+    }
+    auto contents = read_root_file(std::filesystem::path{instance_path});
+    if (!contents.has_value()) {
+        return std::unexpected{contents.error()};
+    }
+    return parse_instance(*contents);
+}
+
+} // namespace
+
+auto activate_profile(const ProfileManifest &manifest) -> Result<AuthorityInstance> {
+    if (!valid_manifest(manifest)) {
+        return std::unexpected{Error::invalid_input};
+    }
+    auto transition = run_transition("activate", &manifest);
+    if (!transition.has_value()) {
+        return std::unexpected{transition.error()};
+    }
+    auto record = current_record();
+    if (!record.has_value() || record->profile.value != manifest.id.value ||
+        record->snapshot_digest != manifest.image_digest) {
+        return std::unexpected{Error::denied};
+    }
+    AuthorityInstance instance{
+        .profile = record->profile,
+        .broker_boot_identity = BootIdentity{.value = Bytes{}},
+        .policy_generation = 0U,
+        .authority_process = record->process,
+        .mount_namespace = record->mount_namespace,
+        .system_bus_owner = record->bus_owner,
+        .policy_snapshot_digest = record->snapshot_digest,
+    };
+    auto verified = verify_instance(instance);
+    if (!verified.has_value()) {
+        return std::unexpected{verified.error()};
+    }
+    return instance;
 }
 
 auto verify_instance(const AuthorityInstance &instance) -> Result<void> {
-    if (instance.profile.value.empty() || instance.authority_process.pid <= 0 ||
-        instance.authority_process.start_identity == 0U || instance.mount_namespace == 0U ||
-        instance.system_bus_owner.empty() || instance.policy_snapshot_digest.size() != 32U) {
+    if (instance.profile.value.size() != 64U || instance.authority_process.uid != 0U ||
+        instance.authority_process.pid <= 0 || instance.authority_process.start_identity == 0U ||
+        instance.mount_namespace == 0U || instance.system_bus_owner.empty() ||
+        instance.policy_snapshot_digest.size() != 32U) {
         return std::unexpected{Error::invalid_input};
     }
-    return std::unexpected{Error::unavailable};
+    auto record = current_record();
+    auto start = observed_start_identity(instance.authority_process.pid);
+    auto mount_namespace = observed_mount_namespace(instance.authority_process.pid);
+    const auto mounts = private_read_only_snapshot(instance.authority_process.pid);
+    auto bus_owner = current_bus_owner();
+    auto bus_pid = bus_owner_pid(instance.system_bus_owner);
+    if (!record.has_value() || !start.has_value() || !mount_namespace.has_value() ||
+        !mounts.has_value() || !bus_owner.has_value() || !bus_pid.has_value() ||
+        record->profile.value != instance.profile.value ||
+        record->process.pid != instance.authority_process.pid ||
+        record->process.start_identity != instance.authority_process.start_identity ||
+        *start != instance.authority_process.start_identity ||
+        *mount_namespace != instance.mount_namespace ||
+        record->mount_namespace != instance.mount_namespace ||
+        record->bus_owner != instance.system_bus_owner || *bus_owner != instance.system_bus_owner ||
+        *bus_pid != instance.authority_process.pid ||
+        record->snapshot_digest != instance.policy_snapshot_digest) {
+        return std::unexpected{Error::denied};
+    }
+    return {};
 }
 
 auto enter_maintenance() -> Result<void> {
-    // Never mutate a host service from the library; the root-only guest transition owns it.
-    return std::unexpected{Error::unavailable};
+    if (::geteuid() != 0) {
+        return std::unexpected{Error::denied};
+    }
+    auto transition = run_transition("maintenance", nullptr);
+    if (!transition.has_value()) {
+        return std::unexpected{transition.error()};
+    }
+    auto mode = read_root_file(std::filesystem::path{mode_path});
+    if (!mode.has_value() || *mode != "maintenance\n") {
+        return std::unexpected{Error::denied};
+    }
+    struct stat metadata{};
+    if (::lstat(std::filesystem::path{instance_path}.c_str(), &metadata) == 0) {
+        return std::unexpected{Error::denied};
+    }
+    return {};
 }
 
 } // namespace omarchy::privilege

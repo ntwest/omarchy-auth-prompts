@@ -1,23 +1,11 @@
+#include "authority_instance.hpp"
 #include "policy_image.hpp"
 #include "types.hpp"
-
-#include <array>
-#include <cstddef>
 #include <filesystem>
-#include <string_view>
 
 namespace privilege = omarchy::privilege;
 
 namespace {
-
-auto bytes(std::string_view value) -> privilege::Bytes {
-    privilege::Bytes result;
-    result.reserve(value.size());
-    for (const char character : value) {
-        result.push_back(static_cast<std::byte>(character));
-    }
-    return result;
-}
 
 auto profile_sources() -> privilege::ProfileSources {
     return {
@@ -36,18 +24,8 @@ auto profile_sources() -> privilege::ProfileSources {
         .compiled_rules_directory = std::filesystem::path{"/usr/share/polkit-1/rules.d"},
         .source_build_path = std::filesystem::path{"/usr/lib/polkit-1/polkitd"},
         .image_path = std::filesystem::path{"/var/lib/omarchy-privilege/policy.squashfs"},
-        .image_digest = bytes("01234567890123456789012345678901"),
-        .verity_digest = bytes("abcdefghijklmnopqrstuvwxyzABCDEF"),
-        .reviewed_non_retention_evidence = bytes("reviewed-policy-v1"),
-        .mappings =
-            {
-                {
-                    .executable_path = std::filesystem::path{"/usr/bin/id"},
-                    .action_id = "org.freedesktop.policykit.exec",
-                    .argv1 = "-u",
-                    .reviewed = true,
-                },
-            },
+        .enrollment_path = std::filesystem::path{"/etc/omarchy-privilege/policy.enrollment"},
+        .review_evidence_path = std::filesystem::path{"/etc/omarchy-privilege/policy.review"},
     };
 }
 
@@ -55,30 +33,33 @@ auto profile_sources() -> privilege::ProfileSources {
 
 auto main() -> int {
     auto sources = profile_sources();
-    const auto captured = privilege::capture_profile(sources);
-    if (!captured.has_value()) {
-        return 1;
-    }
-    if (captured->source_directories != sources.source_directories ||
-        captured->image_digest != sources.image_digest ||
-        captured->verity_digest != sources.verity_digest || captured->mappings.size() != 1U) {
+    if (privilege::capture_profile(sources).has_value()) {
         return 1;
     }
 
-    sources.source_directories[3] = std::filesystem::path{"relative/rules.d"};
+    sources.source_directories[3] = std::filesystem::path{"/tmp/polkit-rules"};
     if (privilege::capture_profile(sources).has_value()) {
+        return 1;
+    }
+    if (privilege::measure_profile_sources(sources).has_value()) {
         return 1;
     }
 
     sources = profile_sources();
-    sources.mappings[0].reviewed = false;
+    sources.enrollment_path = std::filesystem::path{"relative-enrollment"};
     if (privilege::capture_profile(sources).has_value()) {
         return 1;
     }
 
-    sources = profile_sources();
-    sources.mappings[0].argv1 = "";
-    if (privilege::capture_profile(sources).has_value()) {
+    const privilege::ProfileManifest untrusted_manifest{};
+    if (privilege::activate_profile(untrusted_manifest).has_value()) {
+        return 1;
+    }
+    const privilege::AuthorityInstance untrusted_instance{};
+    if (privilege::verify_instance(untrusted_instance).has_value()) {
+        return 1;
+    }
+    if (privilege::enter_maintenance().has_value()) {
         return 1;
     }
 

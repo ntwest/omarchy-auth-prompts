@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass
-from pathlib import Path
 from typing import TYPE_CHECKING
 
 from privilege_lab import PrivilegeVM
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
+    from pathlib import Path
+
     from privilege_lab import LabReport
 
 

@@ -39,6 +39,12 @@ add_executable(privilege_policy_image_test
 target_link_libraries(privilege_policy_image_test PRIVATE omarchy::privilege_policy)
 set_target_properties(privilege_policy_image_test PROPERTIES CXX_EXTENSIONS OFF)
 
+add_executable(privilege_policy_suite
+    "${CMAKE_CURRENT_SOURCE_DIR}/../lab/policy_suite.cpp"
+)
+target_link_libraries(privilege_policy_suite PRIVATE omarchy::privilege_policy)
+set_target_properties(privilege_policy_suite PROPERTIES CXX_EXTENSIONS OFF)
+
 add_executable(privilege_protocol_test
     "${CMAKE_CURRENT_SOURCE_DIR}/../../tests/native/privilege/protocol_test.cpp"
 )
@@ -47,7 +53,7 @@ set_target_properties(privilege_protocol_test PROPERTIES CXX_EXTENSIONS OFF)
 
 if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
     foreach(target omarchy_privilege_policy omarchy_privilege_protocol privilege_types_test
-                   privilege_policy_image_test privilege_protocol_test)
+                   privilege_policy_image_test privilege_policy_suite privilege_protocol_test)
         target_compile_options(${target} PRIVATE
             -Wall
             -Wextra
@@ -68,7 +74,7 @@ endif()
 
 if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
     foreach(target omarchy_privilege_policy omarchy_privilege_protocol privilege_types_test
-                   privilege_policy_image_test privilege_protocol_test)
+                   privilege_policy_image_test privilege_policy_suite privilege_protocol_test)
         target_compile_options(${target} PRIVATE -Wimplicit-fallthrough)
     endforeach()
 endif()
