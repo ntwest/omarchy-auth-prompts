@@ -9,6 +9,8 @@ Add a separate, opt-in privilege approval service. A root-owned broker on the ex
 
 The owner approved this direction, all four routes, interchangeable keys and a third popup accent. This document is the proposed design for review. No implementation, new credential, service, PAM change or root authorization policy has been installed for this feature. The deployed SSH and popup release remains `7398bbd`.
 
+The [implementation plan](../docs/superpowers/plans/2026-10-23-remote-privilege-approval.md) turns this design into build tasks.
+
 This extends the [SSH mesh](ssh-mesh-design.md) and [seat-signing design](ssh-seat-signing-design.md). The [stock-polkit policy audit](../machines/polkit-policy-audit-2026-10-23.md) records the 2026-10-23 read-only inventory and its limits. The older [remote-auth research](remote-ssh-auth.md) supplies background and rejected alternatives, not current machine facts or this feature's policy.
 
 ## Support both seats and either existing key
@@ -336,4 +338,4 @@ Verify ordinary local authentication through the supervised rollback procedure. 
 
 ## Separate build approval from rollout
 
-The owner has approved the requirements and visual direction. This draft still needs owner review as a written spec. After that approval, write and review the implementation plan, including the isolated native proof and its stop conditions. Product code, root installation and supervised hardware acceptance follow those stages.
+The owner approved the written stock-polkit revision on 2026-10-23. The implementation plan records the native proof, build tasks and stop conditions. Product implementation follows plan review. Root installation and supervised hardware acceptance remain separate rollout stages.

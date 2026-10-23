@@ -93,7 +93,7 @@ The source refuses `BatchMode=yes` SSH without a live ControlMaster only when th
 
 ## One turn for every prompt
 
-The [remote privilege approval design](plans/remote-privilege-approval-design.md) proposes approving root commands from either main or laptop with either owner key. It is a draft; the deployed SSH feature does not provide remote polkit approval.
+The [remote privilege approval design](plans/remote-privilege-approval-design.md) defines approval from either main or laptop with either owner key. Its [implementation plan](docs/superpowers/plans/2026-10-23-remote-privilege-approval.md) starts with an isolated stock-polkit proof. The deployed SSH feature does not provide remote polkit approval.
 
 Two prompts must never be live at once: a PIN typed into the wrong one costs a YubiKey PIN retry
 (3 in a row block the key until replugged, 8 permanently) or an account password attempt, a touch
