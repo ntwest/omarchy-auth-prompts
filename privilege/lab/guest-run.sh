@@ -503,6 +503,8 @@ lab_relay_native_assertions() {
         count=$(grep -Fxc "OMARCHY_PRIVILEGE_LAB $check passed" "$source") || return 1
         test "$count" -eq 1 || return 1
     done
+    # Consume any console reset bytes on a line that is never counted as proof.
+    emit "native_assertion_relay_begin"
     for check in "${checks[@]}"; do
         emit "native_assertion $check passed"
     done

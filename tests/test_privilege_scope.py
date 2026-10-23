@@ -139,7 +139,8 @@ def test_scope_and_outcome_fd3_relays_require_exact_native_records(tmp_path: Pat
             text=True,
         )
         assert accepted.returncode == 0, accepted.stderr
-        assert set(accepted.stdout.splitlines()) == {
+        assert accepted.stdout.splitlines()[0] == "OMARCHY_PRIVILEGE_LAB native_assertion_relay_begin"
+        assert set(accepted.stdout.splitlines()[1:]) == {
             f"OMARCHY_PRIVILEGE_LAB native_assertion {name} passed" for name in names
         }
         marker_file.write_text(original.replace(f"OMARCHY_PRIVILEGE_LAB {names[0]} passed\n", ""))

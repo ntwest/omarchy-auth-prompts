@@ -156,8 +156,8 @@ def test_authority_one_serial_rejects_forged_marker_source(tmp_path: Path) -> No
     assert genuine.stdout == "1\n"
 
 
-def test_native_assertion_accepts_known_console_controls_before_journal_prefix(tmp_path: Path) -> None:
-    """A VT control prelude must not hide the guest's exact attested record."""
+def test_native_assertion_rejects_control_prefixed_forgery(tmp_path: Path) -> None:
+    """Only a clean guest journal line can attest a native FD3 record."""
     serial = tmp_path / "authority.log"
     serial.write_text(
         "[ 1.0] omarchy-privilege-lab-guest[200]: OMARCHY_PRIVILEGE_LAB proof_seed begin\r\n"
@@ -178,7 +178,21 @@ def test_native_assertion_accepts_known_console_controls_before_journal_prefix(t
         text=True,
     )
     assert result.returncode == 0, result.stderr
-    assert result.stdout == "1\n"
+    assert result.stdout == "0\n"
+    with serial.open("a", encoding="utf-8") as stream:
+        stream.write(
+            "[ 1.3] omarchy-privilege-lab-guest[200]: OMARCHY_PRIVILEGE_LAB "
+            "native_assertion root_sender_subject_uid_accepted passed\r\n"
+        )
+    clean = subprocess.run(
+        ["bash", "-c", 'source "$1"; native_assertion_count "$2" "root_sender_subject_uid_accepted passed"',
+         "bash", str(source), str(serial)],
+        capture_output=True,
+        check=False,
+        text=True,
+    )
+    assert clean.returncode == 0, clean.stderr
+    assert clean.stdout == "1\n"
 
 
 def test_authority_one_relay_requires_exact_native_fd_records(tmp_path: Path) -> None:
@@ -208,7 +222,8 @@ def test_authority_one_relay_requires_exact_native_fd_records(tmp_path: Path) ->
     )
     assert accepted.returncode == 0, accepted.stderr
     assert accepted.stdout.splitlines() == [
-        f"OMARCHY_PRIVILEGE_LAB native_assertion {name} passed" for name in checks
+        "OMARCHY_PRIVILEGE_LAB native_assertion_relay_begin",
+        *(f"OMARCHY_PRIVILEGE_LAB native_assertion {name} passed" for name in checks),
     ]
     for corrupted in (
         original.replace("OMARCHY_PRIVILEGE_LAB command_cwd_is_root passed\n", ""),
@@ -254,7 +269,8 @@ def test_full_authority_fd3_relay_requires_every_host_authority_check(tmp_path: 
         text=True,
     )
     assert accepted.returncode == 0, accepted.stderr
-    assert set(accepted.stdout.splitlines()) == {
+    assert accepted.stdout.splitlines()[0] == "OMARCHY_PRIVILEGE_LAB native_assertion_relay_begin"
+    assert set(accepted.stdout.splitlines()[1:]) == {
         f"OMARCHY_PRIVILEGE_LAB native_assertion {name} passed" for name in checks
     }
     marker_file.write_text(original.replace("OMARCHY_PRIVILEGE_LAB cross_job_cookie_rejected passed\n", ""))
@@ -331,7 +347,8 @@ def test_callback_suite_source_seed_and_fd3_records(tmp_path: Path) -> None:
         text=True,
     )
     assert accepted.returncode == 0, accepted.stderr
-    assert set(accepted.stdout.splitlines()) == {
+    assert accepted.stdout.splitlines()[0] == "OMARCHY_PRIVILEGE_LAB native_assertion_relay_begin"
+    assert set(accepted.stdout.splitlines()[1:]) == {
         f"OMARCHY_PRIVILEGE_LAB native_assertion {name} passed" for name in markers
     }
     marker_file.write_text(marker_file.read_text().replace("OMARCHY_PRIVILEGE_LAB cross_job_cookie_rejected passed\n", ""))

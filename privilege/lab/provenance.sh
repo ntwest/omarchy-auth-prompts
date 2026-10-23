@@ -319,14 +319,8 @@ marker_count() {
 # command diagnostics have a different journal PID and may contain arbitrary text.
 native_assertion_count() {
     LC_ALL=C awk -v wanted="OMARCHY_PRIVILEGE_LAB native_assertion $2" '
-        BEGIN {
-            esc = sprintf("%c", 27)
-            vt_prefix = esc "[!p" esc "]104" esc "\\" esc "[0m" esc "[?7h" \
-                esc "[1G" esc "[0J" esc "7" esc "[32766;32766H" esc "[6n" esc "8"
-        }
         {
             sub(/\r$/, "", $0)
-            if (index($0, vt_prefix) == 1) $0 = substr($0, length(vt_prefix) + 1)
             if ($0 !~ /^\[[^]]+\] omarchy-privilege-lab-guest\[[0-9]+\]: /) next
             line = $0
             sub(/^\[[^]]+\] omarchy-privilege-lab-guest\[/, "", line)
