@@ -810,6 +810,44 @@ def test_lifecycle_profile_transitions_use_one_restart_each() -> None:
     assert 'lifecycle_polkit_start_diagnostics' in authority
 
 
+def test_lifecycle_clears_guest_start_limit_only_between_completed_phases(tmp_path: Path) -> None:
+    """A failed reset stops before the next measured policy phase begins."""
+    guest = (Path(__file__).resolve().parent.parent / "privilege/lab/guest-run.sh").read_text()
+    definitions = tmp_path / "guest-functions.sh"
+    definitions.write_text(guest.split('\ncase "${1:-}" in\n', maxsplit=1)[0])
+    command = (
+        'source "$1"; authority() { printf "phase:%s\\n" "$2"; }; '
+        'systemctl() { printf "reset:%s:%s\\n" "$1" "$2"; '
+        'if [[ ${FAIL_RESET:-0} == 1 ]]; then return 1; fi; }; '
+        'run_lifecycle_phases'
+    )
+    success = subprocess.run(
+        ["bash", "-c", command, "bash", str(definitions)],
+        capture_output=True,
+        check=True,
+        text=True,
+    )
+    assert success.stdout.splitlines() == [
+        "phase:lifecycle-death",
+        "reset:reset-failed:polkit.service",
+        "phase:lifecycle-deny",
+        "reset:reset-failed:polkit.service",
+        "phase:lifecycle-implicit",
+    ]
+    failure = subprocess.run(
+        ["bash", "-c", command, "bash", str(definitions)],
+        env={**os.environ, "FAIL_RESET": "1"},
+        capture_output=True,
+        check=False,
+        text=True,
+    )
+    assert failure.returncode != 0
+    assert failure.stdout.splitlines() == [
+        "phase:lifecycle-death",
+        "reset:reset-failed:polkit.service",
+    ]
+
+
 def test_lifecycle_seed_closes_over_task4_without_scope_test_binaries() -> None:
     """Lifecycle signs real fake-SK receipts but cannot borrow unrelated B test binaries."""
     provenance = Path(__file__).resolve().parent.parent / "privilege/lab/provenance.sh"

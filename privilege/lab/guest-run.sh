@@ -477,11 +477,17 @@ authority_admission() {
 
 authority_lifecycle() {
     authority_fake_key authority-lifecycle
-    authority true lifecycle-death
-    authority true lifecycle-deny
-    authority true lifecycle-implicit
+    run_lifecycle_phases
     (cd /var/lib/omarchy-privilege-lab/crypto && sha256sum --check --status key-inputs.sha256)
     emit "authority-lifecycle passed"
+}
+
+run_lifecycle_phases() {
+    authority true lifecycle-death || return 1
+    systemctl reset-failed polkit.service || return 1
+    authority true lifecycle-deny || return 1
+    systemctl reset-failed polkit.service || return 1
+    authority true lifecycle-implicit
 }
 
 authority_policy_result() {
