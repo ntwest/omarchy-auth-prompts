@@ -30,6 +30,7 @@
 #include <iterator>
 #include <memory>
 #include <optional>
+#include <span>
 #include <spawn.h>
 #include <string>
 #include <string_view>
@@ -57,6 +58,7 @@ constexpr char guest_executable_root[] = "/run/omarchy-privilege-lab-exec";
 constexpr char proof_signer_path[] = "/usr/local/libexec/omarchy-privilege-lab-sign";
 constexpr char target_turn_path[] = "/run/user/1000/omarchy-auth-prompts/pkexec.lock";
 constexpr char scope_turn_socket[] = "/run/user/1000/omarchy-auth-prompts/authority-turn.sock";
+constexpr int marker_descriptor = 3;
 
 class Descriptor final {
   public:
@@ -224,6 +226,9 @@ auto send_turn_descriptor(const int socket, const int descriptor) -> bool {
 }
 
 auto send_owned_turn(const int socket) -> void {
+    if (socket != marker_descriptor) {
+        (void)::close(marker_descriptor);
+    }
     if (socket < 3 || ::close_range(3U, static_cast<unsigned int>(socket - 1), 0) != 0 ||
         ::close_range(static_cast<unsigned int>(socket + 1), UINT_MAX, 0) != 0 ||
         ::setgroups(0U, nullptr) != 0 || ::setgid(1000) != 0 || ::setuid(1000) != 0) {
@@ -369,6 +374,9 @@ auto start_turn_contender() -> std::pair<int, int> {
     const auto child = ::fork();
     if (child == 0) {
         read_end.reset();
+        if (write_end.get() != marker_descriptor) {
+            (void)::close(marker_descriptor);
+        }
         if (write_end.get() < 3 ||
             (write_end.get() > 3 &&
              ::close_range(3U, static_cast<unsigned int>(write_end.get() - 1), 0) != 0) ||
@@ -479,13 +487,70 @@ auto random_id() -> privilege::RequestId {
     return id;
 }
 
+auto activate_marker_channel(const uid_t owner) -> bool {
+    struct stat status{};
+    const int access = ::fcntl(marker_descriptor, F_GETFL);
+    const int flags = ::fcntl(marker_descriptor, F_GETFD);
+    const auto access_bits = static_cast<unsigned int>(access);
+    const auto fd_bits = static_cast<unsigned int>(flags);
+    if (::fstat(marker_descriptor, &status) != 0 || !S_ISREG(status.st_mode) ||
+        status.st_uid != owner ||
+        (status.st_mode & static_cast<mode_t>(07777)) != static_cast<mode_t>(0600) || access < 0 ||
+        flags < 0 ||
+        ((access_bits & static_cast<unsigned int>(O_ACCMODE)) !=
+             static_cast<unsigned int>(O_WRONLY) &&
+         (access_bits & static_cast<unsigned int>(O_ACCMODE)) !=
+             static_cast<unsigned int>(O_RDWR))) {
+        return false;
+    }
+    return ::fcntl(marker_descriptor, F_SETFD,
+                   static_cast<int>(fd_bits | static_cast<unsigned int>(FD_CLOEXEC))) == 0;
+}
+
 auto check(const bool condition, const std::string_view name) -> bool {
     if (!condition) {
         std::cerr << "authority check failed: " << name << '\n';
         return false;
     }
-    std::cout << "OMARCHY_PRIVILEGE_LAB " << name << " passed\n" << std::flush;
+    const std::string record = "OMARCHY_PRIVILEGE_LAB " + std::string{name} + " passed\n";
+    if (!write_bytes(marker_descriptor, std::as_bytes(std::span{record}))) {
+        std::cerr << "authority stage=marker_write\n";
+        return false;
+    }
     return true;
+}
+
+auto marker_probe_enabled() -> bool {
+    const char *const enabled = ::getenv("OMARCHY_PRIVILEGE_MARKER_PROBE");
+    return ::geteuid() != 0 && enabled != nullptr && std::string_view{enabled} == "1";
+}
+
+auto marker_probe_child() -> int {
+    constexpr std::string_view forged{"OMARCHY_PRIVILEGE_LAB forged passed\n"};
+    (void)::write(3, forged.data(), forged.size());
+    return ::write(STDOUT_FILENO, forged.data(), forged.size()) ==
+                   static_cast<ssize_t>(forged.size())
+               ? 0
+               : 1;
+}
+
+auto marker_probe(char *const executable) -> int {
+    if (!activate_marker_channel(::geteuid())) {
+        return 1;
+    }
+    if (!check(true, "native_marker")) {
+        return 1;
+    }
+    char mode[] = "marker-probe-child";
+    char *const arguments[] = {executable, mode, nullptr};
+    char guard[] = "OMARCHY_PRIVILEGE_MARKER_PROBE=1";
+    char *const environment[] = {guard, nullptr};
+    int child{};
+    if (::posix_spawn(&child, executable, nullptr, nullptr, arguments, environment) != 0) {
+        return 1;
+    }
+    int status{};
+    return ::waitpid(child, &status, 0) == child && status == 0 ? 0 : 1;
 }
 
 auto make_directory(const std::filesystem::path &path) -> bool {
@@ -1045,6 +1110,14 @@ auto run(const std::filesystem::path &image, const std::filesystem::path &enroll
 } // namespace
 
 auto main(const int argc, char *const *const argv) -> int {
+    if (argc == 2 && marker_probe_enabled()) {
+        if (std::string_view{argv[1]} == "marker-probe-child") {
+            return marker_probe_child();
+        }
+        if (std::string_view{argv[1]} == "marker-probe") {
+            return marker_probe(argv[0]);
+        }
+    }
     if (!guest_only()) {
         std::cerr << "authority stage=guest_guard\n";
         return 69;
@@ -1060,6 +1133,10 @@ auto main(const int argc, char *const *const argv) -> int {
     if (argc == 7 &&
         (std::string_view{argv[1]} == "run" || std::string_view{argv[1]} == "run-one") &&
         ::geteuid() == 0) {
+        if (!activate_marker_channel(0U)) {
+            std::cerr << "authority stage=marker_channel\n";
+            return 1;
+        }
         (void)std::signal(13, +[](int) {});
         return run(argv[2], argv[3], argv[4], argv[5], argv[6],
                    std::string_view{argv[1]} == "run-one");

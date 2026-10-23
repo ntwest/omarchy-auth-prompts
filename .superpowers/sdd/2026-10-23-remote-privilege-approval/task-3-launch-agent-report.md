@@ -1,6 +1,6 @@
 # Task 3 owned launcher checkpoint
 
-The launcher, native offline verifier, and polkit agent compile and pass their scoped strict checks. One authority guest assertion has passed. Stock pkexec approval and the remaining authority assertions are still unproven in the guest.
+The launcher, native offline verifier, and polkit agent compile and pass their scoped strict checks. The single-request guest run passed six authority assertions, including stock pkexec approval. The full authority suite remains unproven in the guest.
 
 ## Owned source and interfaces
 
@@ -34,9 +34,11 @@ The verifier stage resolved to `helper_refused`. An isolated host fake-key proof
 
 The next two guest runs reached the owned callback but failed at challenge parsing. The bounded trace identified `program_missing`. [Stock polkitd](https://raw.githubusercontent.com/polkit-org/polkit/main/src/polkitbackend/polkitbackendinteractiveauthority.c) constructs a separate callback detail map containing `polkit.caller-pid` and `polkit.subject-pid`; it does not copy pkexec's original `program` detail. A host test using that exact no-program detail shape failed RED before the parser change. The parser now requires both positive decimal PIDs, rejects duplicates, and matches them to the held pkexec child and owned parent. If a program detail is present, it must still equal the root-pinned executable. The other checks on the polkit owner, action, cookie, offered administrator, process start times, and held pidfds remain. The host test is GREEN; project clang-format, strict build, scoped clang-tidy, CTest 7/7, suppression check since `fcb3863`, and `git diff --check` pass. The authority suite binary SHA256 is `d576e614dd7815160eed1e6d4e806663022596ac334a5ea45591e1d96bd8bcc6`. A guest run is still needed to prove Response2 and command execution.
 
+The single-request guest VM at `593fa0d` passed all six expected native checks, with the agent reporting `response2_accepted`. A review then found that the approved command inherited the suite's stdout, so command text could impersonate a marker in the guest's captured log. The native suite now accepts an unlinked root-owned regular mode-0600 marker file on FD 3, sets `FD_CLOEXEC` before spawning, closes FD 3 in its forked children, and writes check records only there. The guest runner owns FD 3 and accepts its exact records only after native exit 0. A new host test first failed RED because its child could write a forged marker into FD 3; it passes GREEN after the channel change. Project clang-format, strict native build, scoped clang-tidy, CTest 8/8, Bash and ShellCheck checks, suppression check since `593fa0d`, and `git diff --check` pass. The authority suite binary SHA256 is `da4a8e4e0b5852cb2591fd61fec29ed83bf00f5d98b2855ec1c45dddc11e72dc`. The hardened marker channel still needs one guest rerun.
+
 ## Guest assertions present in the authority suite
 
-The guarded `privilege_authority_suite run-one <image> <enrollment> <review> <administrator-enrollment> <public-key-blob-file>` command runs the first six assertions in the table. `run` with the same five inputs continues through all 16. Each emits `OMARCHY_PRIVILEGE_LAB <name> passed` only after its condition evaluates true. `unrelated_turn_sender_rejected` passed in the latest guest run; the remaining assertions have not yet passed in a guest:
+The guarded `privilege_authority_suite run-one <image> <enrollment> <review> <administrator-enrollment> <public-key-blob-file>` command runs the first six assertions in the table. `run` with the same five inputs continues through all 16. Each emits `OMARCHY_PRIVILEGE_LAB <name> passed` only after its condition evaluates true. The first six passed in a guest before marker-channel hardening; the hardened channel and remaining checks await a guest run:
 
 | Check | Observed condition when run |
 | --- | --- |
