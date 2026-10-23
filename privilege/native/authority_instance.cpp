@@ -829,11 +829,24 @@ auto verify_instance(const AuthorityInstance &instance) -> Result<void> {
         report_stage("verify_start_observed");
         return std::unexpected{Error::denied};
     }
-    if (!mount_namespace.has_value() || !host_mount_namespace.has_value() ||
-        *mount_namespace != instance.mount_namespace ||
-        *host_mount_namespace == instance.mount_namespace ||
-        record->mount_namespace != instance.mount_namespace) {
-        report_stage("verify_mount_namespace");
+    if (!mount_namespace.has_value()) {
+        report_stage("verify_namespace_service_read");
+        return std::unexpected{Error::denied};
+    }
+    if (!host_mount_namespace.has_value()) {
+        report_stage("verify_namespace_host_read");
+        return std::unexpected{Error::denied};
+    }
+    if (*mount_namespace != instance.mount_namespace) {
+        report_stage("verify_namespace_instance_mismatch");
+        return std::unexpected{Error::denied};
+    }
+    if (*host_mount_namespace == instance.mount_namespace) {
+        report_stage("verify_namespace_host_same");
+        return std::unexpected{Error::denied};
+    }
+    if (record->mount_namespace != instance.mount_namespace) {
+        report_stage("verify_namespace_record_mismatch");
         return std::unexpected{Error::denied};
     }
     if (!private_configuration.has_value()) {
