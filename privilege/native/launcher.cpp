@@ -1,0 +1,957 @@
+#include "launcher.hpp"
+
+#include "authority_instance.hpp"
+#include "outcomes.hpp"
+#include "polkit_agent.hpp"
+#include "scope.hpp"
+#include "types.hpp"
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cerrno>
+#include <charconv>
+#include <chrono>
+#include <climits>
+#include <cstddef>
+#include <cstdint>
+#include <expected>
+#include <fcntl.h>
+#include <filesystem>
+#include <fstream>
+#include <grp.h>
+#include <limits>
+#include <linux/prctl.h>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <poll.h>
+#include <string>
+#include <string_view>
+#include <sys/file.h>
+#include <sys/poll.h>
+#include <sys/prctl.h>
+#include <sys/random.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <sys/xattr.h>
+#include <system_error>
+#include <unistd.h>
+#include <utility>
+#include <vector>
+
+namespace omarchy::privilege {
+namespace {
+
+constexpr char authentication_lock_path[] = "/run/omarchy-privilege/authentication.lock";
+constexpr UserId managed_requester_uid = 1000U;
+constexpr int forced_termination_signal = 9;
+
+auto text_of(const Bytes &bytes) -> std::string;
+auto one_thread_only() -> bool;
+auto components(const std::string &path) -> std::vector<std::string>;
+auto read_exact(int descriptor, void *bytes, std::size_t remaining) -> bool;
+
+class Descriptor final {
+  public:
+    Descriptor() noexcept = default;
+    explicit Descriptor(const int value) noexcept : value_{value} {}
+    Descriptor(const Descriptor &) = delete;
+    auto operator=(const Descriptor &) -> Descriptor & = delete;
+    Descriptor(Descriptor &&other) noexcept : value_{std::exchange(other.value_, -1)} {}
+    auto operator=(Descriptor &&other) noexcept -> Descriptor & {
+        if (this != &other) {
+            reset(std::exchange(other.value_, -1));
+        }
+        return *this;
+    }
+    ~Descriptor() { reset(); }
+
+    [[nodiscard]] auto get() const noexcept -> int { return value_; }
+    [[nodiscard]] auto valid() const noexcept -> bool { return value_ >= 0; }
+    auto reset(const int value = -1) noexcept -> void {
+        if (value_ >= 0) {
+            (void)::close(value_);
+        }
+        value_ = value;
+    }
+
+  private:
+    int value_{-1};
+};
+
+struct JobRecord final {
+    Invocation invocation;
+    Scope scope;
+    std::chrono::steady_clock::time_point deadline;
+    Descriptor executable;
+    Descriptor parent_pidfd;
+    Descriptor child_pidfd;
+    Descriptor start_barrier;
+    Descriptor status_channel;
+    ProcessIdentity parent;
+    ProcessIdentity child;
+    std::unique_ptr<PolkitAgent> agent;
+    std::atomic<bool> stop_authentication;
+    std::atomic<bool> command_started;
+    bool committed{};
+};
+
+auto same_invocation(const Invocation &left, const Invocation &right) -> bool {
+    return left.argv == right.argv && left.executable.path == right.executable.path &&
+           left.executable.file_identity == right.executable.file_identity &&
+           left.working_directory == right.working_directory &&
+           left.environment_policy.digest == right.environment_policy.digest &&
+           left.stdin_policy == right.stdin_policy &&
+           left.output_recipient.machine.pinned_key == right.output_recipient.machine.pinned_key &&
+           left.output_recipient.uid == right.output_recipient.uid;
+}
+
+auto process_start(const ProcessId pid) -> ProcessStartIdentity {
+    if (pid <= 0) {
+        return 0U;
+    }
+    std::ifstream input{"/proc/" + std::to_string(pid) + "/stat"};
+    std::string line;
+    std::getline(input, line);
+    const std::size_t end = line.rfind(')');
+    if (end == std::string::npos) {
+        return 0U;
+    }
+    std::size_t cursor = end + 2U;
+    for (int field = 3; field < 22; ++field) {
+        cursor = line.find(' ', cursor);
+        if (cursor == std::string::npos) {
+            return 0U;
+        }
+        ++cursor;
+    }
+    ProcessStartIdentity result{};
+    while (cursor < line.size() && line[cursor] >= '0' && line[cursor] <= '9') {
+        const auto digit = static_cast<ProcessStartIdentity>(line[cursor] - '0');
+        if (result > (UINT64_MAX - digit) / 10U) {
+            return 0U;
+        }
+        result = result * 10U + digit;
+        ++cursor;
+    }
+    return result;
+}
+
+auto process_executable_is(const ProcessId pid, const std::string_view expected) -> bool {
+    std::array<char, 4096> buffer{};
+    const std::string path = "/proc/" + std::to_string(pid) + "/exe";
+    const auto count = ::readlink(path.c_str(), buffer.data(), buffer.size());
+    return count > 0 && static_cast<std::size_t>(count) == expected.size() &&
+           std::string_view{buffer.data(), static_cast<std::size_t>(count)} == expected;
+}
+
+auto open_pidfd(const ProcessId pid) -> Descriptor {
+    const long descriptor = ::syscall(SYS_pidfd_open, pid, 0U);
+    if (descriptor < 0 || descriptor > std::numeric_limits<int>::max()) {
+        return {};
+    }
+    return Descriptor{static_cast<int>(descriptor)};
+}
+
+auto pidfd_alive(const int descriptor) -> bool {
+    if (descriptor < 0) {
+        return false;
+    }
+    struct pollfd item{.fd = descriptor, .events = POLLIN, .revents = 0};
+    return ::poll(&item, 1U, 0) == 0;
+}
+
+auto kill_pidfd(const int descriptor) -> void {
+    if (descriptor >= 0) {
+        (void)::syscall(SYS_pidfd_send_signal, descriptor, forced_termination_signal, nullptr, 0U);
+    }
+}
+
+auto outside_logind_session() -> bool {
+    std::ifstream input{"/proc/self/cgroup"};
+    std::string line;
+    while (std::getline(input, line)) {
+        if (line.contains("session-") || line.contains("user@")) {
+            return false;
+        }
+    }
+    return input.eof();
+}
+
+auto load_administrator_enrollment(const std::filesystem::path &path)
+    -> Result<std::vector<UserId>> {
+    if (!path.is_absolute() || path.lexically_normal() != path || ::geteuid() != 0) {
+        return std::unexpected{Error::invalid_input};
+    }
+    for (const auto &part : components(path.native())) {
+        struct stat metadata{};
+        if (::lstat(part.c_str(), &metadata) != 0 || metadata.st_uid != 0 ||
+            (static_cast<unsigned int>(metadata.st_mode) &
+             static_cast<unsigned int>(S_IWGRP | S_IWOTH)) != 0U) {
+            return std::unexpected{Error::denied};
+        }
+    }
+    struct stat path_metadata{};
+    if (::lstat(path.c_str(), &path_metadata) != 0 || !S_ISREG(path_metadata.st_mode) ||
+        (path_metadata.st_mode & 0077U) != 0U) {
+        return std::unexpected{Error::denied};
+    }
+    Descriptor const file{::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW)};
+    struct stat opened{};
+    if (!file.valid() || ::fstat(file.get(), &opened) != 0 ||
+        opened.st_dev != path_metadata.st_dev || opened.st_ino != path_metadata.st_ino ||
+        opened.st_size <= 0 || opened.st_size > 4096) {
+        return std::unexpected{Error::denied};
+    }
+    std::string contents(static_cast<std::size_t>(opened.st_size), '\0');
+    if (!read_exact(file.get(), contents.data(), contents.size()) ||
+        !contents.starts_with("version=1\n")) {
+        return std::unexpected{Error::denied};
+    }
+    std::vector<UserId> identities;
+    std::size_t cursor = sizeof("version=1\n") - 1U;
+    while (cursor < contents.size()) {
+        const auto end = contents.find('\n', cursor);
+        if (end == std::string::npos || end == cursor || end - cursor > 32U) {
+            return std::unexpected{Error::invalid_input};
+        }
+        const std::string_view line{contents.data() + cursor, end - cursor};
+        if (!line.starts_with("uid=")) {
+            return std::unexpected{Error::invalid_input};
+        }
+        UserId uid{};
+        const auto digits = line.substr(4U);
+        const auto parsed = std::from_chars(digits.data(), digits.data() + digits.size(), uid);
+        if (parsed.ec != std::errc{} || parsed.ptr != digits.data() + digits.size() ||
+            std::ranges::find(identities, uid) != identities.end()) {
+            return std::unexpected{Error::invalid_input};
+        }
+        identities.push_back(uid);
+        cursor = end + 1U;
+        if (identities.size() > 32U) {
+            return std::unexpected{Error::invalid_input};
+        }
+    }
+    if (identities.empty()) {
+        return std::unexpected{Error::invalid_input};
+    }
+    return identities;
+}
+
+auto write_exact(const int descriptor, const void *bytes, std::size_t remaining) -> bool {
+    const auto *cursor = static_cast<const char *>(bytes);
+    while (remaining > 0U) {
+        const auto count = ::write(descriptor, cursor, remaining);
+        if (count < 0 && errno == EINTR) {
+            continue;
+        }
+        if (count <= 0) {
+            return false;
+        }
+        cursor += count;
+        remaining -= static_cast<std::size_t>(count);
+    }
+    return true;
+}
+
+auto read_exact(const int descriptor, void *bytes, std::size_t remaining) -> bool {
+    auto *cursor = static_cast<char *>(bytes);
+    while (remaining > 0U) {
+        const auto count = ::read(descriptor, cursor, remaining);
+        if (count < 0 && errno == EINTR) {
+            continue;
+        }
+        if (count <= 0) {
+            return false;
+        }
+        cursor += count;
+        remaining -= static_cast<std::size_t>(count);
+    }
+    return true;
+}
+
+auto open_authentication_turn() -> Descriptor {
+    Descriptor lease{::open(authentication_lock_path, O_RDWR | O_CLOEXEC | O_NOFOLLOW)};
+    struct stat metadata{};
+    if (!lease.valid() || ::fstat(lease.get(), &metadata) != 0 || !S_ISREG(metadata.st_mode) ||
+        metadata.st_uid != 0 || (metadata.st_mode & 0077U) != 0U ||
+        ::flock(lease.get(), LOCK_SH | LOCK_NB) != 0) {
+        return {};
+    }
+    return lease;
+}
+
+auto close_except_three(const int first, const int second, const int third) -> bool {
+    std::array<int, 3> keep{first, second, third};
+    std::ranges::sort(keep);
+    unsigned int begin = 3U;
+    for (const int descriptor : keep) {
+        if (descriptor < 3) {
+            return false;
+        }
+        const auto end = static_cast<unsigned int>(descriptor);
+        if (begin < end && ::close_range(begin, end - 1U, 0) != 0) {
+            return false;
+        }
+        begin = end + 1U;
+    }
+    return ::close_range(begin, UINT_MAX, 0) == 0;
+}
+
+auto run_pkexec_child(const int barrier, const int lease, char *const *const arguments) -> void {
+    if (::prctl(PR_SET_PDEATHSIG, forced_termination_signal) != 0 ||
+        ::prctl(PR_SET_DUMPABLE, 0) != 0 || ::dup2(barrier, 8) != 8 || ::dup2(lease, 9) != 9 ||
+        ::close_range(3U, 7U, 0) != 0 || ::close_range(10U, UINT_MAX, 0) != 0) {
+        _exit(127);
+    }
+    const int null_input = ::open("/dev/null", O_RDONLY | O_CLOEXEC);
+    if (null_input < 0 || ::dup2(null_input, STDIN_FILENO) != STDIN_FILENO) {
+        _exit(127);
+    }
+    (void)::close(null_input);
+    char token{};
+    const bool released = ::read(8, &token, 1U) == 1 && token == 'G';
+    (void)::close(8);
+    if (!released || ::chdir("/") != 0) {
+        _exit(127);
+    }
+    char *const empty_environment[] = {nullptr};
+    ::execve("/usr/bin/pkexec", arguments, empty_environment);
+    _exit(127);
+}
+
+auto run_owned_parent(const int status_channel, const int barrier, const int lease,
+                      char *const *const arguments) -> void {
+    if (!close_except_three(status_channel, barrier, lease) ||
+        ::prctl(PR_SET_PDEATHSIG, forced_termination_signal) != 0 || ::setsid() < 0 ||
+        ::setgroups(0U, nullptr) != 0 || ::setgid(managed_requester_uid) != 0 ||
+        ::setuid(managed_requester_uid) != 0 || ::prctl(PR_SET_DUMPABLE, 0) != 0) {
+        _exit(127);
+    }
+    const auto child = ::fork();
+    if (child == 0) {
+        (void)::close(status_channel);
+        run_pkexec_child(barrier, lease, arguments);
+    }
+    (void)::close(barrier);
+    (void)::close(lease);
+    if (child <= 0 || child > INT32_MAX) {
+        _exit(127);
+    }
+    const auto child_pid = static_cast<ProcessId>(child);
+    if (!write_exact(status_channel, &child_pid, sizeof(child_pid))) {
+        (void)::syscall(SYS_kill, child, forced_termination_signal);
+        _exit(127);
+    }
+    int status{};
+    if (::waitpid(child, &status, 0) != child ||
+        !write_exact(status_channel, &status, sizeof(status))) {
+        _exit(127);
+    }
+    _exit(0);
+}
+
+auto build_pkexec_arguments(const Invocation &invocation, std::vector<std::string> &storage,
+                            std::vector<char *> &arguments) -> bool {
+    storage.clear();
+    arguments.clear();
+    storage.reserve(invocation.argv.size() + 3U);
+    storage.emplace_back("pkexec");
+    storage.emplace_back("--disable-internal-agent");
+    storage.emplace_back("--keep-cwd");
+    for (const Bytes &bytes : invocation.argv) {
+        storage.push_back(text_of(bytes));
+    }
+    arguments.reserve(storage.size() + 1U);
+    for (auto &word : storage) {
+        arguments.push_back(word.data());
+    }
+    arguments.push_back(nullptr);
+    return arguments.size() == invocation.argv.size() + 4U;
+}
+
+auto start_held_pair(JobRecord &record) -> bool {
+    std::vector<std::string> words;
+    std::vector<char *> arguments;
+    if (!build_pkexec_arguments(record.invocation, words, arguments)) {
+        return false;
+    }
+    Descriptor lease = open_authentication_turn();
+    if (!lease.valid()) {
+        return false;
+    }
+    std::array<int, 2> barrier{};
+    std::array<int, 2> status{};
+    if (::pipe2(barrier.data(), O_CLOEXEC) != 0) {
+        return false;
+    }
+    Descriptor barrier_read{barrier[0]};
+    Descriptor barrier_write{barrier[1]};
+    if (::pipe2(status.data(), O_CLOEXEC) != 0) {
+        return false;
+    }
+    Descriptor status_read{status[0]};
+    Descriptor status_write{status[1]};
+    Descriptor child_status{::fcntl(status_write.get(), F_DUPFD_CLOEXEC, 10)};
+    Descriptor child_barrier{::fcntl(barrier_read.get(), F_DUPFD_CLOEXEC, 10)};
+    Descriptor child_lease{::fcntl(lease.get(), F_DUPFD_CLOEXEC, 10)};
+    if (!child_status.valid() || !child_barrier.valid() || !child_lease.valid() ||
+        !one_thread_only()) {
+        return false;
+    }
+    const auto parent = ::fork();
+    if (parent == 0) {
+        run_owned_parent(child_status.get(), child_barrier.get(), child_lease.get(),
+                         arguments.data());
+    }
+    child_status.reset();
+    child_barrier.reset();
+    child_lease.reset();
+    barrier_read.reset();
+    status_write.reset();
+    lease.reset();
+    if (parent <= 0 || parent > INT32_MAX) {
+        return false;
+    }
+    record.parent = {
+        .uid = managed_requester_uid,
+        .pid = static_cast<ProcessId>(parent),
+        .start_identity = process_start(static_cast<ProcessId>(parent)),
+    };
+    record.parent_pidfd = open_pidfd(record.parent.pid);
+    ProcessId child{};
+    if (record.parent.start_identity == 0U || !record.parent_pidfd.valid() ||
+        !read_exact(status_read.get(), &child, sizeof(child)) || child <= 0) {
+        kill_pidfd(record.parent_pidfd.get());
+        return false;
+    }
+    record.child = {
+        .uid = managed_requester_uid,
+        .pid = child,
+        .start_identity = process_start(child),
+    };
+    record.child_pidfd = open_pidfd(child);
+    if (record.child.start_identity == 0U || !record.child_pidfd.valid() ||
+        !pidfd_alive(record.child_pidfd.get())) {
+        kill_pidfd(record.parent_pidfd.get());
+        return false;
+    }
+    record.start_barrier = std::move(barrier_write);
+    record.status_channel = std::move(status_read);
+    return true;
+}
+
+auto text_of(const Bytes &bytes) -> std::string {
+    std::string result;
+    result.reserve(bytes.size());
+    for (const std::byte value : bytes) {
+        result.push_back(static_cast<char>(std::to_integer<unsigned char>(value)));
+    }
+    return result;
+}
+
+auto valid_unicode_scalar(const std::uint32_t codepoint, const unsigned int continuation) -> bool {
+    if ((continuation == 1U && codepoint < 0x80U) || (continuation == 2U && codepoint < 0x800U) ||
+        (continuation == 3U && codepoint < 0x10000U)) {
+        return false;
+    }
+    return (codepoint < 0xd800U || codepoint > 0xdfffU) && codepoint <= 0x10ffffU;
+}
+
+auto valid_utf8(const Bytes &bytes) -> bool {
+    std::size_t index{};
+    while (index < bytes.size()) {
+        const auto first = std::to_integer<std::uint8_t>(bytes[index]);
+        if (first == 0U) {
+            return false;
+        }
+        if (first < 0x80U) {
+            ++index;
+            continue;
+        }
+        unsigned int continuation{};
+        std::uint32_t codepoint{};
+        if (first >= 0xc2U && first <= 0xdfU) {
+            continuation = 1U;
+            codepoint = first & 0x1fU;
+        } else if (first >= 0xe0U && first <= 0xefU) {
+            continuation = 2U;
+            codepoint = first & 0x0fU;
+        } else if (first >= 0xf0U && first <= 0xf4U) {
+            continuation = 3U;
+            codepoint = first & 0x07U;
+        } else {
+            return false;
+        }
+        if (index + continuation >= bytes.size()) {
+            return false;
+        }
+        for (unsigned int offset = 1U; offset <= continuation; ++offset) {
+            const auto next = std::to_integer<std::uint8_t>(bytes[index + offset]);
+            if ((next & 0xc0U) != 0x80U) {
+                return false;
+            }
+            codepoint = (codepoint << 6U) | (next & 0x3fU);
+        }
+        if (!valid_unicode_scalar(codepoint, continuation)) {
+            return false;
+        }
+        index += continuation + 1U;
+    }
+    return true;
+}
+
+auto canonical_absolute_path(const Bytes &bytes) -> bool {
+    if (bytes.empty() || bytes.size() > 4096U || !valid_utf8(bytes)) {
+        return false;
+    }
+    const std::string text = text_of(bytes);
+    const std::filesystem::path path{text};
+    return path.is_absolute() && path.lexically_normal() == path && !text.contains("//") &&
+           text.back() != '/';
+}
+
+auto append_number(Bytes &bytes, std::uint64_t number) -> void {
+    for (int shift = 56; shift >= 0; shift -= 8) {
+        bytes.push_back(
+            static_cast<std::byte>((number >> static_cast<unsigned int>(shift)) & 0xffU));
+    }
+}
+
+auto identity_bytes(const struct stat &metadata) -> Bytes {
+    Bytes result;
+    result.reserve(64U);
+    append_number(result, static_cast<std::uint64_t>(metadata.st_dev));
+    append_number(result, static_cast<std::uint64_t>(metadata.st_ino));
+    append_number(result, static_cast<std::uint64_t>(metadata.st_size));
+    append_number(result, static_cast<std::uint64_t>(metadata.st_ctim.tv_sec));
+    append_number(result, static_cast<std::uint64_t>(metadata.st_ctim.tv_nsec));
+    append_number(result, static_cast<std::uint64_t>(metadata.st_mtim.tv_sec));
+    append_number(result, static_cast<std::uint64_t>(metadata.st_mtim.tv_nsec));
+    append_number(result, static_cast<std::uint64_t>(metadata.st_mode));
+    return result;
+}
+
+auto components(const std::string &path) -> std::vector<std::string> {
+    std::vector<std::string> result{"/"};
+    for (const auto &part : std::filesystem::path{path}.relative_path()) {
+        std::string next = result.back();
+        if (next != "/") {
+            next.push_back('/');
+        }
+        next += part.native();
+        result.push_back(std::move(next));
+    }
+    return result;
+}
+
+auto one_thread_only() -> bool {
+    std::size_t count{};
+    for (const auto &entry : std::filesystem::directory_iterator{"/proc/self/task"}) {
+        (void)entry;
+        ++count;
+        if (count > 1U) {
+            return false;
+        }
+    }
+    return count == 1U;
+}
+
+auto refuse_precommit(OutcomeStore &outcomes, const RequestId &id, const Error reason)
+    -> Result<ExecutionResult> {
+    const auto cancelled = outcomes.cancel(id);
+    if (!cancelled.has_value()) {
+        return std::unexpected{cancelled.error()};
+    }
+    return std::unexpected{reason};
+}
+
+auto terminal_from_linux_wait_status(const int status) -> Result<TerminalStatus> {
+    const auto raw = static_cast<unsigned int>(status);
+    const auto signal = raw & 0x7fU;
+    if (signal == 0U) {
+        return TerminalStatus{Exited{.status = static_cast<std::int32_t>((raw >> 8U) & 0xffU)}};
+    }
+    if (signal != 0x7fU) {
+        return TerminalStatus{Signaled{.signal = static_cast<std::int32_t>(signal)}};
+    }
+    return std::unexpected{Error::unknown_execution_outcome};
+}
+
+auto drive_committed(JobRecord &record, OutcomeStore &outcomes, const RequestId &id)
+    -> Result<ExecutionResult> {
+    while (pidfd_alive(record.child_pidfd.get())) {
+        if (process_executable_is(record.child.pid, text_of(record.invocation.executable.path))) {
+            record.command_started.store(true);
+        }
+        if (!record.command_started.load() && std::chrono::steady_clock::now() >= record.deadline) {
+            record.stop_authentication.store(true);
+            if (process_executable_is(record.child.pid, "/usr/bin/pkexec")) {
+                kill_pidfd(record.child_pidfd.get());
+            }
+        }
+        if (!record.stop_authentication.load()) {
+            const auto polled = record.agent->poll(std::chrono::milliseconds{20});
+            if (!polled.has_value()) {
+                record.stop_authentication.store(true);
+            }
+        } else {
+            struct pollfd item{.fd = record.child_pidfd.get(), .events = POLLIN, .revents = 0};
+            (void)::poll(&item, 1U, 20);
+        }
+    }
+    int status{};
+    if (!read_exact(record.status_channel.get(), &status, sizeof(status))) {
+        kill_pidfd(record.parent_pidfd.get());
+        return outcomes.query(id);
+    }
+    (void)::waitpid(record.parent.pid, nullptr, 0);
+    auto terminal = terminal_from_linux_wait_status(status);
+    if (!terminal.has_value()) {
+        return outcomes.query(id);
+    }
+    return outcomes.finish(id, *terminal);
+}
+
+} // namespace
+
+struct Launcher::Impl final {
+    AuthorityInstance instance;
+    Route route;
+    std::chrono::steady_clock::time_point route_deadline;
+    OutcomeStore &outcomes;
+    LauncherOptions options;
+    std::vector<UserId> administrator_uids;
+    std::mutex mutex;
+    std::map<std::array<std::byte, 16>, std::shared_ptr<JobRecord>> jobs;
+    std::map<std::array<std::byte, 16>, bool> authentications;
+    std::map<std::array<std::byte, 16>, bool> identity_refusals;
+
+    Impl(AuthorityInstance source_instance, const Route &source_route,
+         OutcomeStore &source_outcomes, std::vector<UserId> administrators,
+         const LauncherOptions source_options)
+        : instance{std::move(source_instance)}, route{source_route},
+          route_deadline{std::chrono::steady_clock::now() + source_route.remaining_lifetime},
+          outcomes{source_outcomes}, options{source_options},
+          administrator_uids{std::move(administrators)} {}
+};
+
+Launcher::Launcher(std::unique_ptr<Impl> impl) : impl_{std::move(impl)} {}
+Launcher::~Launcher() = default;
+
+auto Launcher::create(const AuthorityInstance &instance, const Route &route, OutcomeStore &outcomes,
+                      const std::filesystem::path &administrator_enrollment,
+                      const LauncherOptions options) -> Result<std::unique_ptr<Launcher>> {
+    if (::geteuid() != 0 || !outside_logind_session() || !one_thread_only() ||
+        route.profile.value != instance.profile.value ||
+        route.policy_generation != instance.policy_generation || route.selected_key.value.empty() ||
+        route.remaining_lifetime <= std::chrono::nanoseconds{0} ||
+        route.remaining_lifetime > Limits::maximum_route_duration ||
+        options.pending_approval_timeout <= std::chrono::nanoseconds{0} ||
+        options.pending_approval_timeout > Limits::maximum_approval_duration ||
+        !verify_instance(instance).has_value()) {
+        return std::unexpected{Error::denied};
+    }
+    auto administrators = load_administrator_enrollment(administrator_enrollment);
+    if (!administrators.has_value()) {
+        return std::unexpected{administrators.error()};
+    }
+    return std::unique_ptr<Launcher>{new Launcher{
+        std::make_unique<Impl>(instance, route, outcomes, std::move(*administrators), options)}};
+}
+
+auto Launcher::prepare_job(const Invocation &invocation, const Scope &scope) -> Result<OwnedJob> {
+    RequestId job_request_id;
+    if (::getrandom(job_request_id.value.data(), job_request_id.value.size(), 0U) !=
+        static_cast<ssize_t>(job_request_id.value.size())) {
+        return std::unexpected{Error::unavailable};
+    }
+    return prepare_job(invocation, scope, job_request_id);
+}
+
+auto Launcher::prepare_job(const Invocation &invocation, const Scope &scope,
+                           const RequestId &job_request_id) -> Result<OwnedJob> {
+    std::scoped_lock const guard{impl_->mutex};
+    const auto now = std::chrono::steady_clock::now();
+    auto deadline = derive_target_deadline(now, scope.deadline, impl_->route_deadline,
+                                           impl_->options.pending_approval_timeout);
+    if (::geteuid() != 0 || !one_thread_only() || scope.route_id.value != impl_->route.id.value ||
+        scope.state != ScopeState::active || scope.launcher.uid != managed_requester_uid ||
+        !deadline.has_value() || !verify_scope(scope).has_value() ||
+        job_request_id.value == scope.request_id.value ||
+        std::ranges::all_of(job_request_id.value,
+                            [](const std::byte value) { return value == std::byte{}; }) ||
+        !validate_invocation_form(invocation).has_value() ||
+        !verify_instance(impl_->instance).has_value() ||
+        impl_->jobs.contains(job_request_id.value)) {
+        return std::unexpected{Error::denied};
+    }
+    auto measured = measure_executable_identity(invocation.executable.path, managed_requester_uid);
+    if (!measured.has_value() || measured->file_identity != invocation.executable.file_identity) {
+        return std::unexpected{Error::denied};
+    }
+    Descriptor executable{
+        ::open(text_of(invocation.executable.path).c_str(), O_PATH | O_CLOEXEC | O_NOFOLLOW)};
+    struct stat metadata{};
+    if (!executable.valid() || ::fstat(executable.get(), &metadata) != 0 ||
+        identity_bytes(metadata) != measured->file_identity) {
+        return std::unexpected{Error::denied};
+    }
+    auto record = std::make_shared<JobRecord>();
+    record->invocation = invocation;
+    record->scope = scope;
+    record->deadline = *deadline;
+    record->executable = std::move(executable);
+    impl_->jobs.emplace(job_request_id.value, record);
+    const auto prepared = impl_->outcomes.record_prepared(job_request_id);
+    if (!prepared.has_value()) {
+        impl_->jobs.erase(job_request_id.value);
+        return std::unexpected{prepared.error()};
+    }
+    const ProcessIdentity empty_process{};
+    return OwnedJob{
+        .request_id = job_request_id,
+        .route_id = scope.route_id,
+        .scope = scope,
+        .parent = empty_process,
+        .child = empty_process,
+        .state = ExecutionState::not_started,
+    };
+}
+
+auto Launcher::commit_job(OwnedJob &job, const ApprovalReceipt &receipt)
+    -> Result<ExecutionResult> {
+    std::shared_ptr<JobRecord> record;
+    {
+        std::scoped_lock const guard{impl_->mutex};
+        const auto found = impl_->jobs.find(job.request_id.value);
+        if (found == impl_->jobs.end()) {
+            return impl_->outcomes.query(job.request_id);
+        }
+        record = found->second;
+        if (record->committed || job.route_id.value != impl_->route.id.value ||
+            job.scope.request_id.value != record->scope.request_id.value ||
+            receipt.request_id_.value != job.request_id.value ||
+            receipt.route_id_.value != impl_->route.id.value ||
+            receipt.profile_.value != impl_->instance.profile.value ||
+            receipt.key_.value != impl_->route.selected_key.value ||
+            !same_invocation(receipt.invocation_, record->invocation) ||
+            receipt.deadline_ != record->deadline ||
+            std::chrono::steady_clock::now() >= receipt.deadline_ ||
+            std::chrono::steady_clock::now() >= record->deadline || !record->executable.valid() ||
+            !verify_scope(record->scope).has_value() ||
+            !verify_instance(impl_->instance).has_value()) {
+            const auto refused = refuse_precommit(impl_->outcomes, job.request_id, Error::denied);
+            impl_->jobs.erase(found);
+            return refused;
+        }
+        auto measured =
+            measure_executable_identity(record->invocation.executable.path, managed_requester_uid);
+        struct stat pinned{};
+        if (!measured.has_value() ||
+            measured->file_identity != record->invocation.executable.file_identity ||
+            ::fstat(record->executable.get(), &pinned) != 0 ||
+            identity_bytes(pinned) != measured->file_identity || !start_held_pair(*record)) {
+            const auto refused = refuse_precommit(impl_->outcomes, job.request_id, Error::denied);
+            impl_->jobs.erase(found);
+            return refused;
+        }
+        const AgentBinding binding{
+            .authority_bus_owner = text_of(impl_->instance.system_bus_owner),
+            .action = "org.freedesktop.policykit.exec",
+            .program = text_of(record->invocation.executable.path),
+            .request_id = job.request_id,
+            .subject_uid = managed_requester_uid,
+            .permitted_administrator_uids = impl_->administrator_uids,
+            .parent_pid = record->parent.pid,
+            .parent_start = record->parent.start_identity,
+            .child_pid = record->child.pid,
+            .child_start = record->child.start_identity,
+            .parent_pidfd = record->parent_pidfd.get(),
+            .child_pidfd = record->child_pidfd.get(),
+            .deadline = record->deadline,
+            .coordinator_mutex = &impl_->mutex,
+            .stop_authentication = &record->stop_authentication,
+        };
+        auto agent = PolkitAgent::register_parent(impl_->instance, binding);
+        if (!agent.has_value()) {
+            kill_pidfd(record->child_pidfd.get());
+            kill_pidfd(record->parent_pidfd.get());
+            const auto refused = refuse_precommit(impl_->outcomes, job.request_id, agent.error());
+            impl_->jobs.erase(found);
+            return refused;
+        }
+        record->agent = std::move(*agent);
+        if (std::chrono::steady_clock::now() >= record->deadline ||
+            !verify_scope(record->scope).has_value() ||
+            !verify_instance(impl_->instance).has_value() ||
+            !pidfd_alive(record->parent_pidfd.get()) || !pidfd_alive(record->child_pidfd.get())) {
+            kill_pidfd(record->child_pidfd.get());
+            kill_pidfd(record->parent_pidfd.get());
+            const auto refused = refuse_precommit(impl_->outcomes, job.request_id, Error::denied);
+            impl_->jobs.erase(found);
+            return refused;
+        }
+        auto committed = impl_->outcomes.commit(job.request_id);
+        if (!committed.has_value()) {
+            kill_pidfd(record->child_pidfd.get());
+            kill_pidfd(record->parent_pidfd.get());
+            impl_->jobs.erase(found);
+            return std::unexpected{committed.error()};
+        }
+        record->committed = true;
+        job.parent = record->parent;
+        job.child = record->child;
+        job.state = ExecutionState::committed;
+        const char release = 'G';
+        if (!write_exact(record->start_barrier.get(), &release, 1U)) {
+            kill_pidfd(record->child_pidfd.get());
+            kill_pidfd(record->parent_pidfd.get());
+            return impl_->outcomes.query(job.request_id);
+        }
+        record->start_barrier.reset();
+    }
+    auto finished = drive_committed(*record, impl_->outcomes, job.request_id);
+    if (finished.has_value()) {
+        job.state = ExecutionState::finished;
+    }
+    std::scoped_lock const guard{impl_->mutex};
+    impl_->authentications.insert_or_assign(job.request_id.value, record->agent->authenticated());
+    impl_->identity_refusals.insert_or_assign(job.request_id.value,
+                                              record->agent->identity_refused());
+    if (impl_->authentications.size() > 64U) {
+        impl_->authentications.erase(impl_->authentications.begin());
+        impl_->identity_refusals.erase(impl_->identity_refusals.begin());
+    }
+    impl_->jobs.erase(job.request_id.value);
+    return finished;
+}
+
+auto Launcher::cancel_job(const RequestId &request_id) -> Result<ExecutionResult> {
+    std::scoped_lock const guard{impl_->mutex};
+    auto result = impl_->outcomes.cancel(request_id);
+    const auto found = impl_->jobs.find(request_id.value);
+    if (found != impl_->jobs.end()) {
+        if (found->second->committed) {
+            found->second->stop_authentication.store(true);
+        } else {
+            kill_pidfd(found->second->child_pidfd.get());
+            kill_pidfd(found->second->parent_pidfd.get());
+            found->second->start_barrier.reset();
+            impl_->jobs.erase(found);
+        }
+    }
+    return result;
+}
+
+auto Launcher::query_outcome(const RequestId &request_id) -> Result<ExecutionResult> {
+    return impl_->outcomes.query(request_id);
+}
+
+auto Launcher::target_deadline(const RequestId &request_id)
+    -> Result<std::chrono::steady_clock::time_point> {
+    std::scoped_lock const guard{impl_->mutex};
+    const auto found = impl_->jobs.find(request_id.value);
+    if (found == impl_->jobs.end()) {
+        return std::unexpected{Error::invalid_input};
+    }
+    return found->second->deadline;
+}
+
+auto Launcher::authentication_observed(const RequestId &request_id) -> Result<bool> {
+    std::scoped_lock const guard{impl_->mutex};
+    const auto found = impl_->authentications.find(request_id.value);
+    if (found == impl_->authentications.end()) {
+        return std::unexpected{Error::invalid_input};
+    }
+    return found->second;
+}
+
+auto Launcher::identity_refusal_observed(const RequestId &request_id) -> Result<bool> {
+    std::scoped_lock const guard{impl_->mutex};
+    const auto found = impl_->identity_refusals.find(request_id.value);
+    if (found == impl_->identity_refusals.end()) {
+        return std::unexpected{Error::invalid_input};
+    }
+    return found->second;
+}
+
+auto validate_invocation_form(const Invocation &invocation) -> Result<void> {
+    if (invocation.argv.empty() || invocation.argv.size() > Limits::maximum_arguments ||
+        !canonical_absolute_path(invocation.executable.path) ||
+        invocation.argv.front() != invocation.executable.path ||
+        invocation.working_directory != Bytes{std::byte{'/'}} ||
+        invocation.stdin_policy != StdinPolicy::closed ||
+        invocation.environment_policy.digest.size() != 32U ||
+        invocation.output_recipient.machine.pinned_key.empty()) {
+        return std::unexpected{Error::invalid_input};
+    }
+    std::size_t aggregate{};
+    for (const Bytes &argument : invocation.argv) {
+        if (argument.size() > Limits::maximum_argument_bytes ||
+            argument.size() > Limits::maximum_aggregate_argument_bytes - aggregate ||
+            !valid_utf8(argument)) {
+            return std::unexpected{Error::invalid_input};
+        }
+        aggregate += argument.size();
+    }
+    return {};
+}
+
+auto derive_target_deadline(const std::chrono::steady_clock::time_point now,
+                            const std::chrono::nanoseconds absolute_scope_deadline,
+                            const std::chrono::steady_clock::time_point route_deadline,
+                            const std::chrono::nanoseconds approval_duration)
+    -> Result<std::chrono::steady_clock::time_point> {
+    const std::chrono::steady_clock::time_point scope_deadline{absolute_scope_deadline};
+    if (scope_deadline <= now || route_deadline <= now ||
+        approval_duration <= std::chrono::nanoseconds{0} ||
+        approval_duration > Limits::maximum_approval_duration) {
+        return std::unexpected{Error::expired};
+    }
+    return std::min({scope_deadline, route_deadline, now + approval_duration});
+}
+
+auto measure_executable_identity(const Bytes &path, const UserId requester_uid)
+    -> Result<ExecutableIdentity> {
+    if (!canonical_absolute_path(path) || requester_uid == 0U ||
+        (::geteuid() != 0 && ::geteuid() != requester_uid)) {
+        return std::unexpected{Error::invalid_input};
+    }
+    const std::string pathname = text_of(path);
+    const auto parts = components(pathname);
+    for (std::size_t index = 0U; index < parts.size(); ++index) {
+        struct stat metadata{};
+        if (::lstat(parts[index].c_str(), &metadata) != 0 || metadata.st_uid != 0 ||
+            (static_cast<unsigned int>(metadata.st_mode) &
+             static_cast<unsigned int>(S_IWGRP | S_IWOTH)) != 0U ||
+            (metadata.st_mode & S_IXOTH) == 0 ||
+            (index + 1U < parts.size() && !S_ISDIR(metadata.st_mode)) ||
+            (index + 1U == parts.size() && !S_ISREG(metadata.st_mode))) {
+            return std::unexpected{Error::denied};
+        }
+        // An ACL can grant write access outside the mode bits. Version 1
+        // admits only the unambiguous no-ACL case.
+        if (::getxattr(parts[index].c_str(), "system.posix_acl_access", nullptr, 0U) >= 0 ||
+            errno != ENODATA) {
+            return std::unexpected{Error::denied};
+        }
+    }
+    const int descriptor = ::open(pathname.c_str(), O_PATH | O_CLOEXEC | O_NOFOLLOW);
+    if (descriptor < 0) {
+        return std::unexpected{Error::unavailable};
+    }
+    struct stat metadata{};
+    const bool valid = ::fstat(descriptor, &metadata) == 0 && S_ISREG(metadata.st_mode) &&
+                       metadata.st_uid == 0 && (metadata.st_mode & S_IXUSR) != 0;
+    (void)::close(descriptor);
+    if (!valid) {
+        return std::unexpected{Error::denied};
+    }
+    return ExecutableIdentity{.path = path, .file_identity = identity_bytes(metadata)};
+}
+
+} // namespace omarchy::privilege

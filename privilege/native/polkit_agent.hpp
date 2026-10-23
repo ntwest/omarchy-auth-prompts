@@ -1,0 +1,62 @@
+#pragma once
+
+#include "types.hpp"
+
+#include <atomic>
+#include <chrono>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <vector>
+
+namespace omarchy::privilege {
+
+struct AgentBinding final {
+    std::string authority_bus_owner;
+    std::string action;
+    std::string program;
+    RequestId request_id;
+    UserId subject_uid{};
+    std::vector<UserId> permitted_administrator_uids;
+    ProcessId parent_pid{};
+    ProcessStartIdentity parent_start{};
+    ProcessId child_pid{};
+    ProcessStartIdentity child_start{};
+    int parent_pidfd{-1};
+    int child_pidfd{-1};
+    std::chrono::steady_clock::time_point deadline;
+    std::mutex *coordinator_mutex{};
+    std::atomic<bool> *stop_authentication{};
+};
+
+struct AgentChallenge final {
+    std::string sender;
+    std::string action;
+    std::string program;
+    std::string cookie;
+    std::vector<UserId> offered_administrator_uids;
+};
+
+[[nodiscard]] auto validate_agent_challenge(const AgentBinding &binding,
+                                            const AgentChallenge &challenge) -> Result<UserId>;
+
+class PolkitAgent final {
+  public:
+    [[nodiscard]] static auto register_parent(const AuthorityInstance &instance,
+                                              AgentBinding binding)
+        -> Result<std::unique_ptr<PolkitAgent>>;
+    PolkitAgent(const PolkitAgent &) = delete;
+    auto operator=(const PolkitAgent &) -> PolkitAgent & = delete;
+    ~PolkitAgent();
+
+    [[nodiscard]] auto poll(std::chrono::milliseconds timeout) -> Result<bool>;
+    [[nodiscard]] auto authenticated() const noexcept -> bool;
+    [[nodiscard]] auto identity_refused() const noexcept -> bool;
+
+  private:
+    struct Impl;
+    explicit PolkitAgent(std::unique_ptr<Impl> impl);
+    std::unique_ptr<Impl> impl_;
+};
+
+} // namespace omarchy::privilege

@@ -1,0 +1,371 @@
+#include "polkit_agent.hpp"
+
+#include "authority_instance.hpp"
+#include "types.hpp"
+
+#include <algorithm>
+#include <cerrno>
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <expected>
+#include <fstream>
+#include <memory>
+#include <mutex>
+#include <poll.h>
+#include <string>
+#include <string_view>
+#include <sys/poll.h>
+#include <systemd/sd-bus-protocol.h>
+#include <systemd/sd-bus.h>
+#include <unistd.h>
+#include <utility>
+
+namespace omarchy::privilege {
+namespace {
+constexpr char authority_name[] = "org.freedesktop.PolicyKit1";
+constexpr char authority_path[] = "/org/freedesktop/PolicyKit1/Authority";
+constexpr char authority_interface[] = "org.freedesktop.PolicyKit1.Authority";
+constexpr char agent_interface[] = "org.freedesktop.PolicyKit1.AuthenticationAgent";
+
+struct BusDeleter final {
+    auto operator()(sd_bus *bus) const noexcept -> void { (void)sd_bus_unref(bus); }
+};
+struct MessageDeleter final {
+    auto operator()(sd_bus_message *message) const noexcept -> void {
+        (void)sd_bus_message_unref(message);
+    }
+};
+struct SlotDeleter final {
+    auto operator()(sd_bus_slot *slot) const noexcept -> void { (void)sd_bus_slot_unref(slot); }
+};
+using Bus = std::unique_ptr<sd_bus, BusDeleter>;
+using Message = std::unique_ptr<sd_bus_message, MessageDeleter>;
+using Slot = std::unique_ptr<sd_bus_slot, SlotDeleter>;
+
+auto text_of(const Bytes &bytes) -> std::string {
+    std::string result;
+    result.reserve(bytes.size());
+    for (const std::byte value : bytes) {
+        result.push_back(static_cast<char>(std::to_integer<unsigned char>(value)));
+    }
+    return result;
+}
+
+auto hex_id(const RequestId &id) -> std::string {
+    constexpr std::string_view digits{"0123456789abcdef"};
+    std::string result;
+    result.reserve(id.value.size() * 2U);
+    for (const std::byte value : id.value) {
+        const auto number = std::to_integer<unsigned char>(value);
+        result.push_back(digits[number >> 4U]);
+        result.push_back(digits[number & 0x0fU]);
+    }
+    return result;
+}
+
+auto process_start(const ProcessId pid) -> ProcessStartIdentity {
+    if (pid <= 0) {
+        return 0U;
+    }
+    std::ifstream input{"/proc/" + std::to_string(pid) + "/stat"};
+    std::string line;
+    std::getline(input, line);
+    const auto end = line.rfind(')');
+    if (end == std::string::npos) {
+        return 0U;
+    }
+    std::size_t cursor = end + 2U;
+    for (int field = 3; field < 22; ++field) {
+        cursor = line.find(' ', cursor);
+        if (cursor == std::string::npos) {
+            return 0U;
+        }
+        ++cursor;
+    }
+    ProcessStartIdentity result{};
+    while (cursor < line.size() && line[cursor] >= '0' && line[cursor] <= '9') {
+        const auto digit = static_cast<ProcessStartIdentity>(line[cursor] - '0');
+        if (result > (UINT64_MAX - digit) / 10U) {
+            return 0U;
+        }
+        result = result * 10U + digit;
+        ++cursor;
+    }
+    return result;
+}
+
+auto live_pidfd(const int descriptor) -> bool {
+    if (descriptor < 0) {
+        return false;
+    }
+    struct pollfd item{.fd = descriptor, .events = POLLIN, .revents = 0};
+    return ::poll(&item, 1U, 0) == 0;
+}
+
+auto parse_program_detail(sd_bus_message *const message, std::string &program) -> bool {
+    if (sd_bus_message_enter_container(message, SD_BUS_TYPE_ARRAY, "{ss}") < 0) {
+        return false;
+    }
+    for (;;) {
+        const int entered = sd_bus_message_enter_container(message, SD_BUS_TYPE_DICT_ENTRY, "ss");
+        if (entered == 0) {
+            break;
+        }
+        if (entered < 0) {
+            return false;
+        }
+        const char *key = nullptr;
+        const char *value = nullptr;
+        if (sd_bus_message_read(message, "ss", &key, &value) < 0 || key == nullptr ||
+            value == nullptr || sd_bus_message_exit_container(message) < 0) {
+            return false;
+        }
+        if (std::string_view{key} == "program") {
+            if (!program.empty()) {
+                return false;
+            }
+            program = value;
+        }
+    }
+    return sd_bus_message_exit_container(message) >= 0 && !program.empty();
+}
+
+auto parse_identity(sd_bus_message *const message) -> Result<std::pair<std::string, UserId>> {
+    const char *kind = nullptr;
+    if (sd_bus_message_read(message, "s", &kind) < 0 || kind == nullptr ||
+        sd_bus_message_enter_container(message, SD_BUS_TYPE_ARRAY, "{sv}") < 0) {
+        return std::unexpected{Error::invalid_input};
+    }
+    UserId uid{};
+    bool saw_uid = false;
+    for (;;) {
+        const int entered = sd_bus_message_enter_container(message, SD_BUS_TYPE_DICT_ENTRY, "sv");
+        if (entered == 0) {
+            break;
+        }
+        if (entered < 0) {
+            return std::unexpected{Error::invalid_input};
+        }
+        const char *key = nullptr;
+        if (sd_bus_message_read(message, "s", &key) < 0 || key == nullptr) {
+            return std::unexpected{Error::invalid_input};
+        }
+        if (std::string_view{key} == "uid") {
+            if (saw_uid || sd_bus_message_enter_container(message, SD_BUS_TYPE_VARIANT, "u") < 0 ||
+                sd_bus_message_read(message, "u", &uid) < 0 ||
+                sd_bus_message_exit_container(message) < 0) {
+                return std::unexpected{Error::invalid_input};
+            }
+            saw_uid = true;
+        } else if (sd_bus_message_skip(message, "v") < 0) {
+            return std::unexpected{Error::invalid_input};
+        }
+        if (sd_bus_message_exit_container(message) < 0) {
+            return std::unexpected{Error::invalid_input};
+        }
+    }
+    if (sd_bus_message_exit_container(message) < 0 || !saw_uid) {
+        return std::unexpected{Error::invalid_input};
+    }
+    return std::pair{std::string{kind}, uid};
+}
+
+auto parse_challenge(sd_bus_message *const message) -> Result<AgentChallenge> {
+    const char *action = nullptr;
+    if (sd_bus_message_read(message, "s", &action) < 0 || action == nullptr ||
+        sd_bus_message_skip(message, "ss") < 0) {
+        return std::unexpected{Error::invalid_input};
+    }
+    AgentChallenge result;
+    const char *sender = sd_bus_message_get_sender(message);
+    if (sender == nullptr) {
+        return std::unexpected{Error::invalid_input};
+    }
+    result.sender = sender;
+    result.action = action;
+    if (!parse_program_detail(message, result.program)) {
+        return std::unexpected{Error::invalid_input};
+    }
+    const char *cookie = nullptr;
+    if (sd_bus_message_read(message, "s", &cookie) < 0 || cookie == nullptr ||
+        sd_bus_message_enter_container(message, SD_BUS_TYPE_ARRAY, "(sa{sv})") < 0) {
+        return std::unexpected{Error::invalid_input};
+    }
+    result.cookie = cookie;
+    for (;;) {
+        const int entered = sd_bus_message_enter_container(message, SD_BUS_TYPE_STRUCT, "sa{sv}");
+        if (entered == 0) {
+            break;
+        }
+        if (entered < 0) {
+            return std::unexpected{Error::invalid_input};
+        }
+        auto identity = parse_identity(message);
+        if (!identity.has_value() || sd_bus_message_exit_container(message) < 0) {
+            return std::unexpected{Error::invalid_input};
+        }
+        if (identity->first == "unix-user") {
+            result.offered_administrator_uids.push_back(identity->second);
+        }
+    }
+    if (sd_bus_message_exit_container(message) < 0 ||
+        result.offered_administrator_uids.size() > 32U) {
+        return std::unexpected{Error::invalid_input};
+    }
+    return result;
+}
+
+} // namespace
+
+struct PolkitAgent::Impl final {
+    AuthorityInstance instance;
+    AgentBinding binding;
+    Bus bus;
+    Slot slot;
+    std::string object_path;
+    bool did_authenticate{};
+    bool rejected{};
+    bool refused_identity{};
+
+    static auto receive(sd_bus_message *message, void *data, sd_bus_error *) -> int {
+        auto &self = *static_cast<Impl *>(data);
+        if (sd_bus_message_is_method_call(message, agent_interface, "BeginAuthentication") == 0) {
+            return 0;
+        }
+        if (self.binding.coordinator_mutex == nullptr ||
+            self.binding.stop_authentication == nullptr) {
+            self.rejected = true;
+            return -EPERM;
+        }
+        std::scoped_lock const guard{*self.binding.coordinator_mutex};
+        if (self.did_authenticate || self.rejected || self.binding.stop_authentication->load() ||
+            std::chrono::steady_clock::now() >= self.binding.deadline ||
+            sd_bus_message_get_path(message) == nullptr ||
+            self.object_path != sd_bus_message_get_path(message) ||
+            !live_pidfd(self.binding.parent_pidfd) || !live_pidfd(self.binding.child_pidfd) ||
+            process_start(self.binding.parent_pid) != self.binding.parent_start ||
+            process_start(self.binding.child_pid) != self.binding.child_start ||
+            !verify_instance(self.instance).has_value()) {
+            self.rejected = true;
+            return -EPERM;
+        }
+        auto challenge = parse_challenge(message);
+        if (!challenge.has_value()) {
+            self.rejected = true;
+            return -EPERM;
+        }
+        auto administrator = validate_agent_challenge(self.binding, *challenge);
+        if (!administrator.has_value()) {
+            self.refused_identity = challenge->sender == self.binding.authority_bus_owner &&
+                                    challenge->action == self.binding.action &&
+                                    challenge->program == self.binding.program &&
+                                    !challenge->cookie.empty() &&
+                                    !challenge->offered_administrator_uids.empty();
+            self.rejected = true;
+            return -EPERM;
+        }
+        const int response =
+            sd_bus_call_method(self.bus.get(), authority_name, authority_path, authority_interface,
+                               "AuthenticationAgentResponse2", nullptr, nullptr, "us(sa{sv})",
+                               self.binding.subject_uid, challenge->cookie.c_str(), "unix-user", 1,
+                               "uid", "u", *administrator);
+        if (response < 0 || sd_bus_reply_method_return(message, "") < 0 ||
+            sd_bus_flush(self.bus.get()) < 0) {
+            self.rejected = true;
+            return -EPERM;
+        }
+        self.did_authenticate = true;
+        return 1;
+    }
+};
+
+auto validate_agent_challenge(const AgentBinding &binding, const AgentChallenge &challenge)
+    -> Result<UserId> {
+    if (binding.authority_bus_owner.empty() || binding.action.empty() || binding.program.empty() ||
+        binding.subject_uid == 0U || binding.parent_pid <= 0 || binding.child_pid <= 0 ||
+        challenge.sender != binding.authority_bus_owner || challenge.action != binding.action ||
+        challenge.program != binding.program || challenge.cookie.empty() ||
+        binding.permitted_administrator_uids.empty()) {
+        return std::unexpected{Error::denied};
+    }
+    for (const UserId offered : challenge.offered_administrator_uids) {
+        if (std::ranges::find(binding.permitted_administrator_uids, offered) !=
+            binding.permitted_administrator_uids.end()) {
+            return offered;
+        }
+    }
+    return std::unexpected{Error::denied};
+}
+
+PolkitAgent::PolkitAgent(std::unique_ptr<Impl> impl) : impl_{std::move(impl)} {}
+PolkitAgent::~PolkitAgent() = default;
+
+auto PolkitAgent::register_parent(const AuthorityInstance &instance, AgentBinding binding)
+    -> Result<std::unique_ptr<PolkitAgent>> {
+    if (::geteuid() != 0 || binding.subject_uid == 0U || binding.parent_pid <= 0 ||
+        binding.parent_start == 0U || binding.child_pid <= 0 || binding.child_start == 0U ||
+        !live_pidfd(binding.parent_pidfd) || !live_pidfd(binding.child_pidfd) ||
+        binding.coordinator_mutex == nullptr || binding.stop_authentication == nullptr ||
+        std::chrono::steady_clock::now() >= binding.deadline ||
+        text_of(instance.system_bus_owner) != binding.authority_bus_owner ||
+        !verify_instance(instance).has_value()) {
+        return std::unexpected{Error::denied};
+    }
+    sd_bus *raw_bus = nullptr;
+    if (sd_bus_open_system(&raw_bus) < 0) {
+        return std::unexpected{Error::unavailable};
+    }
+    auto impl = std::make_unique<Impl>();
+    impl->instance = instance;
+    impl->binding = std::move(binding);
+    impl->bus.reset(raw_bus);
+    impl->object_path = "/org/omarchy/PrivilegeAgent/" + hex_id(impl->binding.request_id);
+    sd_bus_message *raw_reply = nullptr;
+    const int owner_result = sd_bus_call_method(
+        impl->bus.get(), "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus",
+        "GetNameOwner", nullptr, &raw_reply, "s", authority_name);
+    const Message reply{raw_reply};
+    const char *current_owner = nullptr;
+    if (owner_result < 0 || sd_bus_message_read(reply.get(), "s", &current_owner) < 0 ||
+        current_owner == nullptr || impl->binding.authority_bus_owner != current_owner) {
+        return std::unexpected{Error::denied};
+    }
+    sd_bus_slot *raw_slot = nullptr;
+    if (sd_bus_add_filter(impl->bus.get(), &raw_slot, Impl::receive, impl.get()) < 0) {
+        return std::unexpected{Error::unavailable};
+    }
+    impl->slot.reset(raw_slot);
+    const int registered = sd_bus_call_method(
+        impl->bus.get(), authority_name, authority_path, authority_interface,
+        "RegisterAuthenticationAgent", nullptr, nullptr, "(sa{sv})ss", "unix-process", 3, "pid",
+        "u", static_cast<std::uint32_t>(impl->binding.parent_pid), "start-time", "t",
+        impl->binding.parent_start, "uid", "i",
+        static_cast<std::int32_t>(impl->binding.subject_uid), "C", impl->object_path.c_str());
+    if (registered < 0) {
+        return std::unexpected{Error::denied};
+    }
+    return std::unique_ptr<PolkitAgent>{new PolkitAgent{std::move(impl)}};
+}
+
+auto PolkitAgent::poll(const std::chrono::milliseconds timeout) -> Result<bool> {
+    if (impl_->rejected) {
+        return std::unexpected{Error::denied};
+    }
+    if (sd_bus_process(impl_->bus.get(), nullptr) < 0) {
+        return std::unexpected{Error::unavailable};
+    }
+    if (impl_->rejected) {
+        return std::unexpected{Error::denied};
+    }
+    const auto micros = std::chrono::duration_cast<std::chrono::microseconds>(timeout).count();
+    if (micros < 0 || sd_bus_wait(impl_->bus.get(), static_cast<std::uint64_t>(micros)) < 0) {
+        return std::unexpected{Error::unavailable};
+    }
+    return impl_->did_authenticate;
+}
+
+auto PolkitAgent::authenticated() const noexcept -> bool { return impl_->did_authenticate; }
+auto PolkitAgent::identity_refused() const noexcept -> bool { return impl_->refused_identity; }
+
+} // namespace omarchy::privilege
