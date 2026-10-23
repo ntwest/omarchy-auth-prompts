@@ -99,6 +99,55 @@ def _pipe(value: bytes) -> tuple[int, int]:
     return read_fd, write_fd
 
 
+def _require_crypto_proof() -> Path:
+    configured_proof = os.environ.get("OMARCHY_PRIVILEGE_CRYPTO_PROOF")
+    if not configured_proof:
+        pytest.skip("set OMARCHY_PRIVILEGE_CRYPTO_PROOF to run the fake-provider proof")
+    proof = Path(configured_proof).resolve()
+    if not proof.is_dir():
+        pytest.fail(f"configured fake-provider proof is not a directory: {proof}")
+    return proof
+
+
+@pytest.mark.parametrize("configured_proof", [None, ""], ids=["unset", "empty"])
+def test_fake_provider_proof_requires_a_nonempty_explicit_opt_in(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    configured_proof: str | None,
+) -> None:
+    """Unset or empty opt-in skips even when the current directory resembles a proof."""
+    (tmp_path / "source").mkdir()
+    (tmp_path / "privilege-sign").touch()
+    monkeypatch.chdir(tmp_path)
+    if configured_proof is None:
+        monkeypatch.delenv("OMARCHY_PRIVILEGE_CRYPTO_PROOF", raising=False)
+    else:
+        monkeypatch.setenv("OMARCHY_PRIVILEGE_CRYPTO_PROOF", configured_proof)
+
+    with pytest.raises(pytest.skip.Exception, match="OMARCHY_PRIVILEGE_CRYPTO_PROOF"):
+        _require_crypto_proof()
+
+
+def test_fake_provider_proof_rejects_a_configured_missing_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A misspelled proof path must fail instead of silently skipping fake-provider coverage."""
+    monkeypatch.setenv("OMARCHY_PRIVILEGE_CRYPTO_PROOF", str(tmp_path / "missing-proof"))
+
+    with pytest.raises(pytest.fail.Exception, match="configured fake-provider proof"):
+        _require_crypto_proof()
+
+
+def test_fake_provider_proof_uses_an_explicit_directory(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An explicit proof directory remains available to the real fake-provider checks."""
+    proof = Path(".privilege-build/crypto/review17-proof").resolve()
+    monkeypatch.setenv("OMARCHY_PRIVILEGE_CRYPTO_PROOF", str(proof))
+
+    assert _require_crypto_proof() == proof
+
+
 @pytest.mark.parametrize(
     ("options", "accepted"),
     [
@@ -112,9 +161,7 @@ def test_fake_provider_cryptographically_checks_each_approval_flag_combination(
     tmp_path: Path, options: tuple[str, ...], accepted: bool
 ) -> None:
     """Dropping UP or UV enforcement would accept the matching dummy-SK signature."""
-    proof = Path(os.environ.get("OMARCHY_PRIVILEGE_CRYPTO_PROOF", "")).resolve()
-    if not proof.is_dir():
-        pytest.skip("set OMARCHY_PRIVILEGE_CRYPTO_PROOF to run the fake-provider proof")
+    proof = _require_crypto_proof()
     source = proof / "source"
     key = tmp_path / "approval"
     message = tmp_path / "message"
@@ -197,9 +244,7 @@ def test_fake_provider_privilege_sign_consumes_admission_and_pin_before_one_sign
     tmp_path: Path,
 ) -> None:
     """Opening the handle before admission or reusing a PIN must not produce a signature."""
-    proof = Path(os.environ.get("OMARCHY_PRIVILEGE_CRYPTO_PROOF", "")).resolve()
-    if not proof.is_dir():
-        pytest.skip("set OMARCHY_PRIVILEGE_CRYPTO_PROOF to run the fake-provider proof")
+    proof = _require_crypto_proof()
     source = proof / "source"
     key = tmp_path / "approval"
     askpass = tmp_path / "askpass"
@@ -271,9 +316,7 @@ def test_fake_provider_privilege_sign_consumes_admission_and_pin_before_one_sign
 )
 def test_verifier_refuses_wrong_sk_application(tmp_path: Path, application: str) -> None:
     """UP and UV do not authorize an SK enrolled for another application."""
-    proof = Path(os.environ.get("OMARCHY_PRIVILEGE_CRYPTO_PROOF", "")).resolve()
-    if not proof.is_dir():
-        pytest.skip("set OMARCHY_PRIVILEGE_CRYPTO_PROOF to run the fake-provider proof")
+    proof = _require_crypto_proof()
     source = proof / "source"
     key = tmp_path / "wrong-application"
     message = tmp_path / "message"
@@ -344,9 +387,7 @@ def test_utf8_display_invalidity_leaves_credentials_unread(
     environment_policy: bytes,
 ) -> None:
     """A stock-pkexec display failure must precede each credential descriptor read."""
-    proof = Path(os.environ.get("OMARCHY_PRIVILEGE_CRYPTO_PROOF", "")).resolve()
-    if not proof.is_dir():
-        pytest.skip("set OMARCHY_PRIVILEGE_CRYPTO_PROOF to run the fake-provider proof")
+    proof = _require_crypto_proof()
     invalid = _challenge_frame(
         BrokerPurpose.APPROVAL,
         argv,
@@ -384,9 +425,7 @@ def test_utf8_display_invalidity_leaves_credentials_unread(
 
 def test_deadline_above_int64_leaves_credentials_unread(tmp_path: Path) -> None:
     """An unrepresentable signed deadline must fail before credential reads."""
-    proof = Path(os.environ.get("OMARCHY_PRIVILEGE_CRYPTO_PROOF", "")).resolve()
-    if not proof.is_dir():
-        pytest.skip("set OMARCHY_PRIVILEGE_CRYPTO_PROOF to run the fake-provider proof")
+    proof = _require_crypto_proof()
     invalid = bytearray(_challenge_frame(BrokerPurpose.APPROVAL))
     invalid[89:97] = (2**63).to_bytes(8, "big")
     admission_fd, _ = _pipe(b"A")
@@ -415,9 +454,7 @@ def test_broker_signer_binds_the_software_role_and_exact_namespace(
     tmp_path: Path, purpose: str
 ) -> None:
     """A broker signature must not cross a purpose, key, or approval-role boundary."""
-    proof = Path(os.environ.get("OMARCHY_PRIVILEGE_CRYPTO_PROOF", "")).resolve()
-    if not proof.is_dir():
-        pytest.skip("set OMARCHY_PRIVILEGE_CRYPTO_PROOF to run the fake-provider proof")
+    proof = _require_crypto_proof()
     key = tmp_path / "broker"
     generated = subprocess.run(
         ["/usr/bin/ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(key)],
