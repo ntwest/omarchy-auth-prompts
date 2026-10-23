@@ -579,7 +579,7 @@ auto matching_manifest(const ProfileManifest &left, const ProfileManifest &right
            left.source_tree_digest == right.source_tree_digest &&
            left.image_digest == right.image_digest && left.verity_digest == right.verity_digest &&
            left.reviewed_non_retention_evidence == right.reviewed_non_retention_evidence &&
-           left.mappings == right.mappings;
+           left.mappings == right.mappings && left.capture_epoch == right.capture_epoch;
 }
 
 auto recapture_manifest(const ProfileManifest &manifest) -> Result<ProfileManifest> {
@@ -915,12 +915,20 @@ auto enter_maintenance() -> Result<void> {
     if (::geteuid() != 0) {
         return std::unexpected{Error::denied};
     }
+    auto previous_epoch = current_profile_epoch();
+    if (!previous_epoch.has_value()) {
+        return std::unexpected{previous_epoch.error()};
+    }
     auto transition = run_transition("maintenance", nullptr);
     if (!transition.has_value()) {
         return std::unexpected{transition.error()};
     }
     auto mode = read_root_file(std::filesystem::path{mode_path});
     if (!mode.has_value() || *mode != "maintenance\n") {
+        return std::unexpected{Error::denied};
+    }
+    auto next_epoch = current_profile_epoch();
+    if (!next_epoch.has_value() || *next_epoch <= *previous_epoch) {
         return std::unexpected{Error::denied};
     }
     struct stat metadata{};

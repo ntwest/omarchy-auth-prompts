@@ -44,6 +44,7 @@ struct ProfileManifest final {
     Bytes verity_digest;
     Bytes reviewed_non_retention_evidence;
     std::vector<ExecutableActionMapping> mappings;
+    PolicyGeneration capture_epoch{};
 };
 
 struct ImageMeasurement final {
@@ -57,5 +58,6 @@ struct ImageMeasurement final {
 [[nodiscard]] auto measure_profile_sources(const ProfileSources &sources) -> Result<Bytes>;
 [[nodiscard]] auto measure_profile_image(const std::filesystem::path &image)
     -> Result<ImageMeasurement>;
+[[nodiscard]] auto current_profile_epoch() -> Result<PolicyGeneration>;
 
 } // namespace omarchy::privilege

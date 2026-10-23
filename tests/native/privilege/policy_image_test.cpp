@@ -44,6 +44,9 @@ auto main() -> int {
     if (privilege::measure_profile_sources(sources).has_value()) {
         return 1;
     }
+    if (privilege::current_profile_epoch().has_value()) {
+        return 1;
+    }
 
     sources = profile_sources();
     sources.enrollment_path = std::filesystem::path{"relative-enrollment"};

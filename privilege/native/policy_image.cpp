@@ -2,11 +2,13 @@
 #include "types.hpp"
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
 #include <fcntl.h>
 #include <filesystem>
+#include <limits>
 #include <linux/fsverity.h>
 #include <string>
 #include <string_view>
@@ -30,6 +32,8 @@ constexpr std::array<std::string_view, policy_source_directory_count> expected_s
     "/usr/share/polkit-1/actions",
     "/usr/share/polkit-1/rules.d",
 };
+
+constexpr char profile_epoch_path[] = "/var/lib/omarchy-privilege/profile-epoch";
 
 constexpr std::array<std::string_view, 7> unsupported_rule_tokens{
     "_KEEP", "polkit.spawn", "polkit.spawnSync", "require(", "load(", "eval(", "readFile(",
@@ -167,6 +171,28 @@ auto contains_nul(const std::string &value) -> bool { return value.contains('\0'
 
 auto valid_path(const std::filesystem::path &path) -> bool {
     return path.is_absolute() && !path.empty();
+}
+
+auto parse_epoch(const Bytes &contents) -> Result<PolicyGeneration> {
+    if (contents.empty() || contents.size() > 21U ||
+        std::to_integer<unsigned char>(contents.back()) != static_cast<unsigned char>('\n')) {
+        return std::unexpected{Error::invalid_input};
+    }
+    PolicyGeneration epoch{};
+    for (std::size_t index = 0U; index + 1U < contents.size(); ++index) {
+        const auto character = std::to_integer<unsigned char>(contents[index]);
+        if (character < static_cast<unsigned char>('0') ||
+            character > static_cast<unsigned char>('9')) {
+            return std::unexpected{Error::invalid_input};
+        }
+        const auto digit =
+            static_cast<PolicyGeneration>(character - static_cast<unsigned char>('0'));
+        if (epoch > (std::numeric_limits<PolicyGeneration>::max() - digit) / 10U) {
+            return std::unexpected{Error::invalid_input};
+        }
+        epoch = epoch * 10U + digit;
+    }
+    return epoch;
 }
 
 auto valid_sources(const ProfileSources &sources) -> bool {
@@ -515,6 +541,22 @@ auto measured_image(const std::filesystem::path &image) -> Result<ImageMeasureme
     };
 }
 
+auto profile_epoch() -> Result<PolicyGeneration> {
+    const std::filesystem::path path{profile_epoch_path};
+    struct stat metadata{};
+    if (::lstat(path.c_str(), &metadata) != 0) {
+        if (errno == ENOENT) {
+            return 0U;
+        }
+        return std::unexpected{Error::unavailable};
+    }
+    auto contents = read_regular_file(path, true);
+    if (!contents.has_value()) {
+        return std::unexpected{contents.error()};
+    }
+    return parse_epoch(*contents);
+}
+
 auto profile_id(const Bytes &image, const Bytes &verity) -> ProfileId {
     Bytes value = image;
     value.insert(value.end(), verity.begin(), verity.end());
@@ -536,7 +578,9 @@ auto capture_profile(const ProfileSources &sources) -> Result<ProfileManifest> {
     auto enrollment = parse_enrollment(*enrollment_contents);
     auto actual_source_tree = source_tree_digest(sources);
     auto actual_image = measured_image(sources.image_path);
-    if (!enrollment.has_value() || !actual_source_tree.has_value() || !actual_image.has_value()) {
+    auto epoch = profile_epoch();
+    if (!enrollment.has_value() || !actual_source_tree.has_value() || !actual_image.has_value() ||
+        !epoch.has_value()) {
         return std::unexpected{Error::unsupported_operation};
     }
     Sha256 review_hasher;
@@ -560,6 +604,7 @@ auto capture_profile(const ProfileSources &sources) -> Result<ProfileManifest> {
         .verity_digest = std::move(actual_image->verity_digest),
         .reviewed_non_retention_evidence = std::move(review_digest),
         .mappings = std::move(enrollment->mappings),
+        .capture_epoch = *epoch,
     };
 }
 
@@ -575,6 +620,13 @@ auto measure_profile_image(const std::filesystem::path &image) -> Result<ImageMe
         return std::unexpected{Error::denied};
     }
     return measured_image(image);
+}
+
+auto current_profile_epoch() -> Result<PolicyGeneration> {
+    if (::geteuid() != 0) {
+        return std::unexpected{Error::denied};
+    }
+    return profile_epoch();
 }
 
 } // namespace omarchy::privilege
