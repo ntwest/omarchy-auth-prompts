@@ -177,6 +177,8 @@ bootstrap_from_seed() {
         suite=crypto
     elif test -f "$seed_mount/omarchy-privilege-lab-scope"; then
         suite=scope
+    elif test -f "$seed_mount/omarchy-privilege-lab-scope-attacks"; then
+        suite=scope-attacks
     elif test -f "$seed_mount/omarchy-privilege-lab-authority-one"; then
         suite=authority-one
     elif test -f "$seed_mount/omarchy-privilege-lab-authority-callbacks"; then
@@ -197,7 +199,7 @@ bootstrap_from_seed() {
         stage_crypto_from_seed "$seed_mount"
     elif [[ $suite == policy ]]; then
         stage_policy_from_seed "$seed_mount"
-    elif [[ $suite == scope || $suite == authority || $suite == authority-one || $suite == authority-callbacks || $suite == authority-admission || $suite == authority-lifecycle ]]; then
+    elif [[ $suite == scope || $suite == scope-attacks || $suite == authority || $suite == authority-one || $suite == authority-callbacks || $suite == authority-admission || $suite == authority-lifecycle ]]; then
         stage_native_from_seed "$suite" "$seed_mount"
     fi
     umount "$seed_mount"
@@ -210,13 +212,15 @@ bootstrap_from_seed() {
         authority_admission
     elif [[ $suite == authority-lifecycle ]]; then
         authority_lifecycle
+    elif [[ $suite == scope-attacks ]]; then
+        scope_attacks
     else
         "$suite"
     fi
     if [[ $suite == policy ]]; then
         policy_verify_installed
         emit "policy_seed_installed_verified"
-    elif [[ $suite == scope || $suite == authority || $suite == authority-one || $suite == authority-callbacks || $suite == authority-admission || $suite == authority-lifecycle ]]; then
+    elif [[ $suite == scope || $suite == scope-attacks || $suite == authority || $suite == authority-one || $suite == authority-callbacks || $suite == authority-admission || $suite == authority-lifecycle ]]; then
         native_verify_installed "$suite"
         emit "${suite//-/_}_seed_installed_reverified"
     fi
@@ -228,7 +232,8 @@ bootstrap_from_seed() {
 stage_native_from_seed() {
     local suite=$1 seed_mount=$2 source_manifest_hash seed_manifest_hash
     local expected_lines=3
-    [[ $suite == scope || $suite == authority || $suite == authority-one || $suite == authority-callbacks || $suite == authority-admission || $suite == authority-lifecycle ]]
+    [[ $suite == scope || $suite == scope-attacks || $suite == authority || $suite == authority-one || $suite == authority-callbacks || $suite == authority-admission || $suite == authority-lifecycle ]]
+    if [[ $suite == scope-attacks ]]; then expected_lines=2; fi
     if [[ $suite == authority || $suite == authority-one ]]; then expected_lines=17; fi
     if [[ $suite == authority-admission ]]; then expected_lines=5; fi
     if [[ $suite == authority-lifecycle ]]; then expected_lines=15; fi
@@ -255,6 +260,8 @@ stage_native_from_seed() {
         install --mode 0755 "$seed_mount/policy-suite" /usr/local/libexec/privilege_policy_suite
         install --directory --mode 0755 /usr/lib/omarchy-privilege
         install --mode 0755 "$seed_mount/policy-transition" /usr/lib/omarchy-privilege/policy-transition
+    elif [[ $suite == scope-attacks ]]; then
+        install --mode 0755 "$seed_mount/scope-suite" /usr/local/libexec/privilege_scope_suite
     else
         install --mode 0755 "$seed_mount/scope-suite" /usr/local/libexec/privilege_scope_suite
         install --mode 0755 "$seed_mount/outcomes-test" /usr/local/libexec/privilege_outcomes_test
@@ -294,7 +301,9 @@ native_verify_installed() {
     local suite=$1 name path expected actual
     local manifest="/run/omarchy-privilege-lab-$suite-seed.sha256"
     local names=(guest-run.sh scope-suite outcomes-test)
-    if [[ $suite == authority-callbacks ]]; then
+    if [[ $suite == scope-attacks ]]; then
+        names=(guest-run.sh scope-suite)
+    elif [[ $suite == authority-callbacks ]]; then
         names=(guest-run.sh authority-suite callback-suite)
     elif [[ $suite == authority-admission ]]; then
         names=(guest-run.sh authority-suite policy-suite policy-transition admission-public-blob)
@@ -353,6 +362,17 @@ scope() {
     run_marked_native_suite outcomes /run/omarchy-privilege-lab/outcomes.log \
         /usr/local/libexec/privilege_outcomes_test --guest
     emit "scope passed"
+}
+
+scope_attacks() {
+    require_lab_guest
+    test -f /var/lib/omarchy-privilege-lab-prepared
+    test "$(id -u ntw)" = 1000
+    install --directory --mode 0700 /run/omarchy-privilege-lab
+    : >/run/omarchy-privilege-lab/.nobackup
+    run_marked_native_suite scope-attacks /run/omarchy-privilege-lab/scope-attacks.log \
+        /usr/local/libexec/privilege_scope_suite run
+    emit "scope-attacks passed"
 }
 
 authority_callbacks() {
@@ -539,13 +559,15 @@ lab_relay_native_assertions() {
     local suite=$1 source=$2 check count
     local -a checks
     case $suite in
-        scope)
+        scope|scope-attacks)
             checks=(
                 restart_record_refuses_until_closure child_and_grandchild_remain_remote
                 closed_descriptors_remain_remote copied_descriptor_does_not_enroll_sibling
                 uid_and_environment_forgery_refused unauthorized_cgroup_migration_refused
                 missing_or_wrong_mode_refuses reparented_descendant_remains_remote
                 explicit_closure_restores_local broker_unavailable_never_falls_back
+                ptrace_attempt_refused memory_write_attempt_refused
+                stale_pidfd_cannot_impersonate_scope
             )
             ;;
         outcomes)
@@ -609,9 +631,15 @@ lab_relay_native_assertions() {
     done
     # Consume any console reset bytes on a line that is never counted as proof.
     emit "native_assertion_relay_begin"
-    for check in "${checks[@]}"; do
-        emit "native_assertion $check passed"
-    done
+    if [[ $suite == scope-attacks ]]; then
+        for check in ptrace_attempt_refused memory_write_attempt_refused stale_pidfd_cannot_impersonate_scope; do
+            emit "native_assertion $check passed"
+        done
+    else
+        for check in "${checks[@]}"; do
+            emit "native_assertion $check passed"
+        done
+    fi
 }
 
 authority() {

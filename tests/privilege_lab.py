@@ -75,6 +75,13 @@ _SCOPE_CHECKS = frozenset(
         "broker_unavailable_never_falls_back",
     }
 ) | _OUTCOME_CHECKS
+_SCOPE_ATTACKS_CHECKS = frozenset(
+    {
+        "ptrace_attempt_refused",
+        "memory_write_attempt_refused",
+        "stale_pidfd_cannot_impersonate_scope",
+    }
+)
 _AUTHORITY_CHECKS = frozenset(
     {
         "root_sender_subject_uid_accepted",
@@ -202,6 +209,11 @@ _SCOPE_EVIDENCE_FIELDS = _EVIDENCE_FIELDS | {
     "scope_seed_manifest_sha256",
     "scope_seed_iso_sha256",
 }
+_SCOPE_ATTACKS_EVIDENCE_FIELDS = _EVIDENCE_FIELDS | {
+    "scope_attacks_source_manifest_sha256",
+    "scope_attacks_seed_manifest_sha256",
+    "scope_attacks_seed_iso_sha256",
+}
 _AUTHORITY_ONE_EVIDENCE_FIELDS = _EVIDENCE_FIELDS | {
     "authority_one_source_manifest_sha256",
     "authority_one_seed_manifest_sha256",
@@ -236,6 +248,9 @@ _PROOF_EVIDENCE_HASH_FIELDS = {
     "scope_source_manifest_sha256",
     "scope_seed_manifest_sha256",
     "scope_seed_iso_sha256",
+    "scope_attacks_source_manifest_sha256",
+    "scope_attacks_seed_manifest_sha256",
+    "scope_attacks_seed_iso_sha256",
     "authority_one_source_manifest_sha256",
     "authority_one_seed_manifest_sha256",
     "authority_one_seed_iso_sha256",
@@ -265,6 +280,7 @@ _SUITE_CHECKS = {
     "authority-admission": _ADMISSION_CHECKS,
     "authority-lifecycle": _LIFECYCLE_CHECKS,
     "scope": _SCOPE_CHECKS,
+    "scope-attacks": _SCOPE_ATTACKS_CHECKS,
 }
 _SUITE_EVIDENCE_FIELDS = {
     "bootstrap": _EVIDENCE_FIELDS,
@@ -276,6 +292,7 @@ _SUITE_EVIDENCE_FIELDS = {
     "authority-admission": _ADMISSION_EVIDENCE_FIELDS,
     "authority-lifecycle": _LIFECYCLE_EVIDENCE_FIELDS,
     "scope": _SCOPE_EVIDENCE_FIELDS,
+    "scope-attacks": _SCOPE_ATTACKS_EVIDENCE_FIELDS,
 }
 _POLKIT_PACKAGE_URL = "https://archive.archlinux.org/packages/p/polkit/polkit-127-3-x86_64.pkg.tar.zst"
 

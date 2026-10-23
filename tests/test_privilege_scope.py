@@ -23,6 +23,17 @@ class FixtureTransport:
         return self.report
 
 
+class AttacksTransport:
+    """Return a saved attacks report without starting a guest."""
+
+    def __init__(self, report: Path) -> None:
+        self.report: Path = report
+
+    def run_suite(self, name: str) -> Path:
+        assert name == "scope-attacks"
+        return self.report
+
+
 REPO = Path(__file__).resolve().parent.parent
 PROVENANCE = REPO / "privilege/lab/provenance.sh"
 
@@ -127,7 +138,13 @@ def test_scope_and_outcome_fd3_relays_require_exact_native_records(tmp_path: Pat
     scope = re.search(r"    elif \[\[ \$suite == scope \]\]; then\n        native_checks\+=\(\n(?P<checks>.*?)\n        \)", runner, re.DOTALL)
     assert outcomes is not None
     assert scope is not None
-    for suite, names in (("outcomes", outcomes.group("checks").split()), ("scope", scope.group("checks").split())):
+    scope_native_checks = [
+        *scope.group("checks").split(),
+        "ptrace_attempt_refused",
+        "memory_write_attempt_refused",
+        "stale_pidfd_cannot_impersonate_scope",
+    ]
+    for suite, names in (("outcomes", outcomes.group("checks").split()), ("scope", scope_native_checks)):
         marker_file = tmp_path / f"{suite}-markers"
         original = "".join(f"OMARCHY_PRIVILEGE_LAB {name} passed\n" for name in names)
         marker_file.write_text(original)
@@ -331,6 +348,118 @@ def test_scope_report_rejects_incomplete_marker_set(tmp_path: Path) -> None:
     report.write_text(json.dumps({"version": 1, "passed": True, "checks": {}, "events": [], "evidence": {}}))
     with pytest.raises(ValidationError, match="checks"):
         PrivilegeVM(FixtureTransport(report)).run_suite("scope")
+
+
+def test_scope_attacks_report_requires_exact_three_checks(tmp_path: Path) -> None:
+    """The separate attack proof has exactly three checks and its own bound seed."""
+    report = tmp_path / "scope-attacks.json"
+    checks = {
+        "ptrace_attempt_refused": True,
+        "memory_write_attempt_refused": True,
+        "stale_pidfd_cannot_impersonate_scope": True,
+    }
+    evidence = {
+        "image_sha256": "0" * 64,
+        "guest_source_sha256": "1" * 64,
+        "qemu_sha256": "2" * 64,
+        "qemu_package_sha256": "3" * 64,
+        "polkit_package_sha256": "4" * 64,
+        "polkit_package_source_url": "https://archive.archlinux.org/packages/p/polkit/polkit-127-3-x86_64.pkg.tar.zst",
+        "polkit_package_signature_status": "verified",
+        "polkit_package_signer": "83BC8889351B5DEBBB68416EB8AC08600F108CDF",
+        "scope_attacks_source_manifest_sha256": "5" * 64,
+        "scope_attacks_seed_manifest_sha256": "6" * 64,
+        "scope_attacks_seed_iso_sha256": "7" * 64,
+    }
+    contents = {
+        "version": 1,
+        "passed": True,
+        "checks": checks,
+        "events": [{"phase": "scope-attacks", "request_id": "scope-attacks-v1", "outcome": "passed"}],
+        "evidence": evidence,
+    }
+    report.write_text(json.dumps(contents))
+    assert PrivilegeVM(AttacksTransport(report)).run_suite("scope-attacks").passed
+    del checks["stale_pidfd_cannot_impersonate_scope"]
+    report.write_text(json.dumps(contents))
+    with pytest.raises(ValidationError, match="checks"):
+        PrivilegeVM(AttacksTransport(report)).run_suite("scope-attacks")
+
+
+def test_scope_attacks_fd3_requires_full_native_run_but_relays_three(tmp_path: Path) -> None:
+    """Old scope assertions must pass, while the attack report exposes only its three checks."""
+    (tmp_path / ".nobackup").touch()
+    guest = (REPO / "privilege/lab/guest-run.sh").read_text()
+    functions = tmp_path / "guest-functions.sh"
+    functions.write_text(guest.split('\ncase "${1:-}" in\n', maxsplit=1)[0])
+    old_checks = [
+        "restart_record_refuses_until_closure",
+        "child_and_grandchild_remain_remote",
+        "closed_descriptors_remain_remote",
+        "copied_descriptor_does_not_enroll_sibling",
+        "uid_and_environment_forgery_refused",
+        "unauthorized_cgroup_migration_refused",
+        "missing_or_wrong_mode_refuses",
+        "reparented_descendant_remains_remote",
+        "explicit_closure_restores_local",
+        "broker_unavailable_never_falls_back",
+    ]
+    attacks = [
+        "ptrace_attempt_refused",
+        "memory_write_attempt_refused",
+        "stale_pidfd_cannot_impersonate_scope",
+    ]
+    marker_file = tmp_path / "scope-attacks-markers"
+    lines = [f"OMARCHY_PRIVILEGE_LAB {name} passed\n" for name in [*old_checks, *attacks]]
+    marker_file.write_text("".join(lines))
+    command = 'source "$1"; lab_relay_native_assertions scope-attacks "$2"'
+    accepted = subprocess.run(
+        ["bash", "-c", command, "bash", str(functions), str(marker_file)],
+        capture_output=True, check=False, text=True,
+    )
+    assert accepted.returncode == 0, accepted.stderr
+    assert accepted.stdout.splitlines() == [
+        "OMARCHY_PRIVILEGE_LAB native_assertion_relay_begin",
+        *(f"OMARCHY_PRIVILEGE_LAB native_assertion {name} passed" for name in attacks),
+    ]
+    for damaged in (lines[1:], [*lines, lines[0]]):
+        marker_file.write_text("".join(damaged))
+        rejected = subprocess.run(
+            ["bash", "-c", command, "bash", str(functions), str(marker_file)],
+            capture_output=True, check=False, text=True,
+        )
+        assert rejected.returncode != 0
+        assert rejected.stdout == ""
+
+
+def test_scope_attacks_seed_binds_scope_binary_without_outcomes(tmp_path: Path) -> None:
+    """A substituted scope binary is refused even with a fresh seed checksum list."""
+    source_root = tmp_path / "source"
+    seed_root = tmp_path / "seed"
+    source_root.mkdir()
+    seed_root.mkdir()
+    (source_root / ".nobackup").touch()
+    (seed_root / ".nobackup").touch()
+    command = (
+        'source "$1"; repo=$2; seed=$3; manifest=$4; '
+        'for pair in "${scope_attacks_stage_pairs[@]}"; do '
+        'original=${pair%%|*}; staged=${pair#*|}; '
+        'mkdir -p "$repo/${original%/*}"; printf "%s" "$original" >"$repo/$original"; '
+        'printf "%s" "$original" >"$seed/$staged"; '
+        '(cd "$repo" && sha256sum "$original") >>"$manifest"; done; '
+        'test "${#scope_attacks_stage_pairs[@]}" -eq 2; '
+        'lab_record_seed scope-attacks "$seed" "$seed/seed.sha256"; '
+        'lab_verify_staged scope-attacks "$manifest" "$seed"; '
+        'printf substituted >"$seed/scope-suite"; '
+        'lab_record_seed scope-attacks "$seed" "$seed/seed.sha256"; '
+        'if lab_verify_staged scope-attacks "$manifest" "$seed"; then exit 43; fi'
+    )
+    result = subprocess.run(
+        ["bash", "-euc", command, "bash", str(PROVENANCE),
+         str(source_root), str(seed_root), str(tmp_path / "inputs.sha256")],
+        capture_output=True, check=False, text=True,
+    )
+    assert result.returncode == 0, result.stderr
 
 
 @pytest.fixture(scope="module")

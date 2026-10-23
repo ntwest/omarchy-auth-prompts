@@ -76,6 +76,14 @@ scope_input_paths=(
     .privilege-build/native/privilege_scope_suite
     .privilege-build/native/privilege_outcomes_test
 )
+scope_attacks_input_paths=()
+for scope_attack_path in "${scope_input_paths[@]}"; do
+    case $scope_attack_path in
+        tests/native/privilege/outcomes_test.cpp|.privilege-build/native/privilege_outcomes_test) ;;
+        *) scope_attacks_input_paths+=("$scope_attack_path") ;;
+    esac
+done
+unset scope_attack_path
 authority_input_paths=(
     "${scope_input_paths[@]}"
     privilege/lab/authority_suite.cpp privilege/lab/policy_suite.cpp
@@ -153,6 +161,7 @@ for lifecycle_path in "${authority_input_paths[@]}"; do
 done
 unset lifecycle_path
 scope_seed_paths=(guest-run.sh scope-suite outcomes-test)
+scope_attacks_seed_paths=(guest-run.sh scope-suite)
 callback_seed_paths=(guest-run.sh authority-suite callback-suite)
 admission_seed_paths=(guest-run.sh authority-suite policy-suite policy-transition admission-public-blob)
 authority_seed_paths=(
@@ -178,6 +187,10 @@ scope_stage_pairs=(
     privilege/lab/guest-run.sh\|guest-run.sh
     .privilege-build/native/privilege_scope_suite\|scope-suite
     .privilege-build/native/privilege_outcomes_test\|outcomes-test
+)
+scope_attacks_stage_pairs=(
+    privilege/lab/guest-run.sh\|guest-run.sh
+    .privilege-build/native/privilege_scope_suite\|scope-suite
 )
 authority_stage_pairs=(
     "${scope_stage_pairs[@]}"
@@ -264,6 +277,7 @@ lab_record_inputs() (
     local -a paths
     case $suite in
         scope) paths=("${scope_input_paths[@]}") ;;
+        scope-attacks) paths=("${scope_attacks_input_paths[@]}") ;;
         authority) paths=("${authority_input_paths[@]}") ;;
         authority-one) paths=("${authority_one_input_paths[@]}") ;;
         authority-callbacks) paths=("${callback_input_paths[@]}") ;;
@@ -284,6 +298,7 @@ lab_verify_inputs() (
     local -a paths
     case $suite in
         scope) paths=("${scope_input_paths[@]}") ;;
+        scope-attacks) paths=("${scope_attacks_input_paths[@]}") ;;
         authority) paths=("${authority_input_paths[@]}") ;;
         authority-one) paths=("${authority_one_input_paths[@]}") ;;
         authority-callbacks) paths=("${callback_input_paths[@]}") ;;
@@ -304,6 +319,7 @@ lab_record_seed() (
     local -a paths
     case $suite in
         scope) paths=("${scope_seed_paths[@]}") ;;
+        scope-attacks) paths=("${scope_attacks_seed_paths[@]}") ;;
         authority) paths=("${authority_seed_paths[@]}") ;;
         authority-one) paths=("${authority_one_seed_paths[@]}") ;;
         authority-callbacks) paths=("${callback_seed_paths[@]}") ;;
@@ -324,6 +340,7 @@ lab_verify_seed() (
     local -a paths
     case $suite in
         scope) paths=("${scope_seed_paths[@]}") ;;
+        scope-attacks) paths=("${scope_attacks_seed_paths[@]}") ;;
         authority) paths=("${authority_seed_paths[@]}") ;;
         authority-one) paths=("${authority_one_seed_paths[@]}") ;;
         authority-callbacks) paths=("${callback_seed_paths[@]}") ;;
@@ -345,6 +362,7 @@ lab_verify_staged() (
     case $suite in
         policy) pairs=("${policy_stage_pairs[@]}") ;;
         scope) pairs=("${scope_stage_pairs[@]}") ;;
+        scope-attacks) pairs=("${scope_attacks_stage_pairs[@]}") ;;
         authority) pairs=("${authority_stage_pairs[@]}") ;;
         authority-one) pairs=("${authority_one_stage_pairs[@]}") ;;
         authority-callbacks) pairs=("${callback_stage_pairs[@]}") ;;
