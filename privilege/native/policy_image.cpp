@@ -448,13 +448,14 @@ auto hash_source_directory(Sha256 &digest, const std::filesystem::path &source,
                            const std::size_t source_index) -> Result<void> {
     std::error_code error;
     const std::filesystem::file_status status = std::filesystem::symlink_status(source, error);
-    if (error) {
+    if (error && error != std::errc::no_such_file_or_directory) {
         return std::unexpected{Error::unavailable};
     }
     digest.update("source:");
     digest.update(std::to_string(source_index));
     digest.update("\n");
-    if (status.type() == std::filesystem::file_type::not_found) {
+    if (error == std::errc::no_such_file_or_directory ||
+        status.type() == std::filesystem::file_type::not_found) {
         digest.update("absent\n");
         return {};
     }
