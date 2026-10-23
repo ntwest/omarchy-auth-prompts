@@ -11,8 +11,6 @@
 #include <expected>
 #include <fcntl.h>
 #include <filesystem>
-#include <fstream>
-#include <iterator>
 #include <linux/loop.h>
 #include <string>
 #include <string_view>
@@ -90,12 +88,35 @@ auto read_root_file(const std::filesystem::path &path) -> Result<std::string> {
          (static_cast<unsigned int>(S_IWGRP) | static_cast<unsigned int>(S_IWOTH))) != 0U) {
         return std::unexpected{Error::denied};
     }
-    std::ifstream input{path};
-    if (!input.is_open()) {
+    const int descriptor = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (descriptor < 0) {
         return std::unexpected{Error::unavailable};
     }
-    std::string contents{std::istreambuf_iterator<char>{input}, std::istreambuf_iterator<char>{}};
-    if (!input.eof()) {
+    struct stat opened_metadata{};
+    if (::fstat(descriptor, &opened_metadata) != 0 || opened_metadata.st_dev != metadata.st_dev ||
+        opened_metadata.st_ino != metadata.st_ino) {
+        (void)::close(descriptor);
+        return std::unexpected{Error::denied};
+    }
+    std::string contents;
+    std::array<char, 4096> buffer{};
+    for (;;) {
+        const auto count = ::read(descriptor, buffer.data(), buffer.size());
+        if (count < 0) {
+            (void)::close(descriptor);
+            return std::unexpected{Error::unavailable};
+        }
+        if (count == 0) {
+            break;
+        }
+        const auto byte_count = static_cast<std::size_t>(count);
+        if (contents.size() + byte_count > 1'048'576U) {
+            (void)::close(descriptor);
+            return std::unexpected{Error::invalid_input};
+        }
+        contents.append(buffer.data(), byte_count);
+    }
+    if (::close(descriptor) != 0) {
         return std::unexpected{Error::unavailable};
     }
     return contents;
