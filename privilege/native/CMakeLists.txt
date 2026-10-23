@@ -108,7 +108,7 @@ set_target_properties(privilege_callback_suite PROPERTIES CXX_EXTENSIONS OFF)
 add_executable(privilege_authority_marker_test
     "${CMAKE_CURRENT_SOURCE_DIR}/../../tests/native/privilege/authority_marker_test.cpp"
 )
-add_dependencies(privilege_authority_marker_test privilege_authority_suite)
+add_dependencies(privilege_authority_marker_test privilege_authority_suite privilege_callback_suite)
 target_compile_features(privilege_authority_marker_test PRIVATE cxx_std_23)
 set_target_properties(privilege_authority_marker_test PROPERTIES CXX_EXTENSIONS OFF)
 
@@ -184,7 +184,7 @@ if(BUILD_TESTING)
     add_test(NAME privilege_launcher_test COMMAND privilege_launcher_test)
     add_test(NAME privilege_polkit_agent_test COMMAND privilege_polkit_agent_test)
     add_test(NAME privilege_authority_marker_test COMMAND privilege_authority_marker_test
-        $<TARGET_FILE:privilege_authority_suite>)
+        $<TARGET_FILE:privilege_authority_suite> $<TARGET_FILE:privilege_callback_suite>)
     add_test(NAME privilege_scope_outcome_marker_test COMMAND privilege_scope_outcome_marker_test
         $<TARGET_FILE:privilege_scope_suite> $<TARGET_FILE:privilege_outcomes_test>)
 endif()

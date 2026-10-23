@@ -494,7 +494,7 @@ auto activate_marker_channel(const uid_t owner) -> bool {
     const auto access_bits = static_cast<unsigned int>(access);
     const auto fd_bits = static_cast<unsigned int>(flags);
     if (::fstat(marker_descriptor, &status) != 0 || !S_ISREG(status.st_mode) ||
-        status.st_uid != owner ||
+        status.st_uid != owner || status.st_nlink != 0U || status.st_size != 0 ||
         (status.st_mode & static_cast<mode_t>(07777)) != static_cast<mode_t>(0600) || access < 0 ||
         flags < 0 ||
         ((access_bits & static_cast<unsigned int>(O_ACCMODE)) !=

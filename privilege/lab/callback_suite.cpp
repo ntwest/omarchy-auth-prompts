@@ -4,6 +4,7 @@
 #include <chrono>
 #include <climits>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
 #include <fstream>
@@ -15,6 +16,7 @@
 #include <string_view>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/types.h>
 #include <sys/wait.h>
 #include <systemd/sd-bus-protocol.h>
 #include <systemd/sd-bus.h>
@@ -71,14 +73,15 @@ auto guest_only() -> bool {
     return ::geteuid() == 0 && product == "PrivilegeLab" && sentinel == "omarchy-privilege-lab-v1";
 }
 
-auto marker_ready() -> bool {
+auto marker_ready(const uid_t owner) -> bool {
     struct stat metadata{};
     const int flags = ::fcntl(marker_descriptor, F_GETFL);
     const int fd_flags = ::fcntl(marker_descriptor, F_GETFD);
     const auto access_bits = static_cast<unsigned int>(flags);
     const auto fd_bits = static_cast<unsigned int>(fd_flags);
     return ::fstat(marker_descriptor, &metadata) == 0 && S_ISREG(metadata.st_mode) &&
-           metadata.st_uid == 0 && (metadata.st_mode & 07777U) == 0600U && flags >= 0 &&
+           metadata.st_uid == owner && metadata.st_nlink == 0U && metadata.st_size == 0 &&
+           (metadata.st_mode & 07777U) == 0600U && flags >= 0 &&
            (access_bits & static_cast<unsigned int>(O_ACCMODE)) !=
                static_cast<unsigned int>(O_RDONLY) &&
            fd_flags >= 0 &&
@@ -366,6 +369,11 @@ auto run() -> int {
 } // namespace
 
 auto main(const int argc, char *const *const argv) -> int {
+    const char *const probe = ::getenv("OMARCHY_PRIVILEGE_MARKER_PROBE");
+    if (argc == 2 && std::string_view{argv[1]} == "marker-probe" && ::geteuid() != 0 &&
+        probe != nullptr && std::string_view{probe} == "1") {
+        return marker_ready(::geteuid()) && mark(true, "native_marker") ? 0 : 1;
+    }
     if (argc != 2 || std::string_view{argv[1]} != "run") {
         std::cerr << "usage: privilege_callback_suite run\n";
         return 64;
@@ -374,7 +382,7 @@ auto main(const int argc, char *const *const argv) -> int {
         std::cerr << "callback stage=guest_guard\n";
         return 69;
     }
-    if (!marker_ready()) {
+    if (!marker_ready(0U)) {
         std::cerr << "callback stage=marker_channel\n";
         return 1;
     }
