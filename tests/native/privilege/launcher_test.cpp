@@ -43,6 +43,11 @@ auto valid_invocation() -> privilege::Invocation {
 
 auto main() -> int {
     bool valid = true;
+    const privilege::Challenge unsigned_challenge{};
+    const privilege::Route unsigned_route{};
+    const auto unsigned_receipt = privilege::OfflineApprovalVerifier::verify(
+        unsigned_challenge, {}, {}, unsigned_route, std::chrono::steady_clock::now());
+    valid = check(!unsigned_receipt.has_value(), "unsigned approval rejected") && valid;
     auto invocation = valid_invocation();
     valid =
         check(privilege::validate_invocation_form(invocation).has_value(), "valid invocation") &&

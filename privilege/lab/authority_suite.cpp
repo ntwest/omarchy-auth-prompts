@@ -4,24 +4,38 @@
 #include "launcher.hpp"
 #include "outcomes.hpp"
 #include "policy_image.hpp"
+#include "protocol.hpp"
 #include "scope.hpp"
 #include "types.hpp"
 
 #include <array>
+#include <asm-generic/socket.h>
+#include <bits/types/struct_iovec.h>
 #include <cerrno>
+#include <charconv>
 #include <chrono>
+#include <climits>
+#include <csignal>
 #include <cstddef>
+#include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <expected>
 #include <fcntl.h>
 #include <filesystem>
 #include <fstream>
+#include <grp.h>
 #include <iostream>
 #include <iterator>
 #include <memory>
+#include <optional>
+#include <spawn.h>
 #include <string>
 #include <string_view>
+#include <sys/file.h>
+#include <sys/poll.h>
 #include <sys/random.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/types.h>
@@ -33,24 +47,13 @@
 
 namespace privilege = omarchy::privilege;
 
-namespace omarchy::privilege {
-class GuestApprovalVerifier final {
-  public:
-    [[nodiscard]] static auto mint(const RequestId &request_id, const Route &route,
-                                   const Invocation &invocation,
-                                   const std::chrono::steady_clock::time_point deadline)
-        -> ApprovalReceipt {
-        return ApprovalReceipt{request_id,         route.id,   route.profile,
-                               route.selected_key, invocation, deadline};
-    }
-};
-} // namespace omarchy::privilege
-
 namespace {
 constexpr char guest_marker_path[] = "/etc/omarchy-privilege-lab-guest";
 constexpr char guest_state_root[] = "/var/lib/omarchy-privilege-lab-authority";
 constexpr char guest_program[] = "/usr/local/libexec/privilege_authority_suite";
 constexpr char guest_executable_root[] = "/run/omarchy-privilege-lab-exec";
+constexpr char proof_signer_path[] = "/usr/local/libexec/omarchy-privilege-lab-sign";
+constexpr char target_turn_path[] = "/run/user/1000/omarchy-auth-prompts/pkexec.lock";
 
 class Descriptor final {
   public:
@@ -73,10 +76,272 @@ class Descriptor final {
         }
         value_ = next;
     }
+    [[nodiscard]] auto release() noexcept -> int { return std::exchange(value_, -1); }
 
   private:
     int value_;
 };
+
+auto write_bytes(const int descriptor, const privilege::ByteView bytes) -> bool {
+    std::size_t written{};
+    while (written < bytes.size()) {
+        const auto count = ::write(descriptor, bytes.data() + written, bytes.size() - written);
+        if (count < 0 && errno == EINTR) {
+            continue;
+        }
+        if (count <= 0) {
+            return false;
+        }
+        written += static_cast<std::size_t>(count);
+    }
+    return true;
+}
+
+auto proof_signature(const privilege::ByteView frame) -> privilege::Result<privilege::Bytes> {
+    std::array<int, 2> input{};
+    std::array<int, 2> output{};
+    if (::pipe2(input.data(), O_CLOEXEC) != 0) {
+        return std::unexpected{privilege::Error::unavailable};
+    }
+    Descriptor input_read{input[0]};
+    Descriptor input_write{input[1]};
+    if (::pipe2(output.data(), O_CLOEXEC) != 0) {
+        return std::unexpected{privilege::Error::unavailable};
+    }
+    Descriptor output_read{output[0]};
+    Descriptor output_write{output[1]};
+    posix_spawn_file_actions_t actions{};
+    if (::posix_spawn_file_actions_init(&actions) != 0) {
+        return std::unexpected{privilege::Error::unavailable};
+    }
+    const auto actions_ready =
+        ::posix_spawn_file_actions_adddup2(&actions, input_read.get(), STDIN_FILENO) == 0 &&
+        ::posix_spawn_file_actions_adddup2(&actions, output_write.get(), STDOUT_FILENO) == 0 &&
+        ::posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0) ==
+            0 &&
+        ::posix_spawn_file_actions_addclosefrom_np(&actions, 3) == 0;
+    int child{};
+    char executable[] = "/usr/local/libexec/omarchy-privilege-lab-sign";
+    char *const arguments[] = {executable, nullptr};
+    char *const environment[] = {nullptr};
+    const auto started = actions_ready && ::posix_spawn(&child, proof_signer_path, &actions,
+                                                        nullptr, arguments, environment) == 0;
+    (void)::posix_spawn_file_actions_destroy(&actions);
+    if (!started) {
+        return std::unexpected{privilege::Error::unavailable};
+    }
+    input_read.reset();
+    output_write.reset();
+    const bool sent = write_bytes(input_write.get(), frame);
+    input_write.reset();
+    privilege::Bytes signature;
+    std::array<std::byte, 4096> chunk{};
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{10};
+    bool complete = false;
+    while (sent && signature.size() <= 65'536U && std::chrono::steady_clock::now() < deadline) {
+        struct pollfd ready{.fd = output_read.get(), .events = POLLIN, .revents = 0};
+        if (::poll(&ready, 1U, 100) <= 0) {
+            continue;
+        }
+        const auto count = ::read(output_read.get(), chunk.data(), chunk.size());
+        if (count < 0 && errno == EINTR) {
+            continue;
+        }
+        if (count < 0) {
+            break;
+        }
+        if (count == 0) {
+            complete = true;
+            break;
+        }
+        signature.insert(signature.end(), chunk.begin(),
+                         chunk.begin() + static_cast<std::ptrdiff_t>(count));
+    }
+    output_read.reset();
+    if (!complete) {
+        (void)::syscall(SYS_kill, child, 9);
+    }
+    int status{};
+    if (::waitpid(child, &status, 0) != child || !complete || signature.empty() ||
+        signature.size() > 65'536U || status != 0) {
+        return std::unexpected{privilege::Error::denied};
+    }
+    return signature;
+}
+
+auto verified_receipt(privilege::Launcher &launcher, const privilege::OwnedJob &job,
+                      const privilege::Route &route, const privilege::ByteView public_key)
+    -> privilege::Result<privilege::ApprovalReceipt> {
+    auto challenge = launcher.approval_challenge(job.request_id);
+    auto deadline = launcher.target_deadline(job.request_id);
+    if (!challenge.has_value() || !deadline.has_value()) {
+        return std::unexpected{privilege::Error::denied};
+    }
+    auto frame = privilege::encode_challenge(*challenge);
+    if (!frame.has_value()) {
+        return std::unexpected{frame.error()};
+    }
+    auto signature = proof_signature(*frame);
+    if (!signature.has_value()) {
+        return std::unexpected{signature.error()};
+    }
+    return privilege::OfflineApprovalVerifier::verify(*challenge, *signature, public_key, route,
+                                                      *deadline);
+}
+
+auto send_turn_descriptor(const int socket, const int descriptor) -> bool {
+    char token{'T'};
+    iovec vector{.iov_base = &token, .iov_len = 1U};
+    alignas(cmsghdr) std::array<char, CMSG_SPACE(sizeof(int))> control{};
+    msghdr message{};
+    message.msg_iov = &vector;
+    message.msg_iovlen = 1U;
+    message.msg_control = control.data();
+    message.msg_controllen = control.size();
+    auto *entry = CMSG_FIRSTHDR(&message);
+    if (entry == nullptr) {
+        return false;
+    }
+    entry->cmsg_level = SOL_SOCKET;
+    entry->cmsg_type = SCM_RIGHTS;
+    entry->cmsg_len = CMSG_LEN(sizeof(int));
+    // INVARIANT: the ancillary buffer reserves one int and cmsg_len names exactly that payload.
+    std::memcpy(CMSG_DATA(entry), &descriptor, sizeof(descriptor));
+    return ::sendmsg(socket, &message, 0) == 1;
+}
+
+auto send_owned_turn(const int socket) -> void {
+    if (socket < 3 || ::close_range(3U, static_cast<unsigned int>(socket - 1), 0) != 0 ||
+        ::close_range(static_cast<unsigned int>(socket + 1), UINT_MAX, 0) != 0 ||
+        ::setgroups(0U, nullptr) != 0 || ::setgid(1000) != 0 || ::setuid(1000) != 0) {
+        _exit(1);
+    }
+    Descriptor const turn{
+        ::open(target_turn_path, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600)};
+    if (!turn.valid() || ::flock(turn.get(), LOCK_EX | LOCK_NB) != 0 ||
+        !send_turn_descriptor(socket, turn.get())) {
+        _exit(1);
+    }
+    char acknowledgment{};
+    if (::read(socket, &acknowledgment, 1U) != 1 || acknowledgment != 'A') {
+        _exit(1);
+    }
+    _exit(0);
+}
+
+auto attach_guest_turn(privilege::Launcher &launcher, const privilege::OwnedJob &job) -> bool {
+    std::array<int, 2> sockets{};
+    if (::socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sockets.data()) != 0) {
+        return false;
+    }
+    Descriptor receiver{sockets[0]};
+    Descriptor sender{sockets[1]};
+    if (!privilege::KernelPeer::enable_capture(receiver.get()).has_value()) {
+        return false;
+    }
+    const auto child = ::fork();
+    if (child == 0) {
+        receiver.reset();
+        send_owned_turn(sender.get());
+    }
+    sender.reset();
+    if (child <= 0) {
+        return false;
+    }
+    std::array<std::byte, 8> payload{};
+    auto peer = privilege::KernelPeer::receive(receiver.get(), payload);
+    const bool attached = peer.has_value() && peer->second == 1U &&
+                          payload.front() == std::byte{'T'} &&
+                          launcher.attach_authentication_turn(job, peer->first).has_value();
+    const char acknowledge = attached ? 'A' : 'N';
+    (void)::write(receiver.get(), &acknowledge, 1U);
+    int status{};
+    if (::waitpid(child, &status, 0) != child || status != 0) {
+        return false;
+    }
+    return attached;
+}
+
+auto start_turn_contender() -> std::pair<int, int> {
+    std::array<int, 2> report{};
+    if (::pipe2(report.data(), O_CLOEXEC) != 0) {
+        return {-1, -1};
+    }
+    Descriptor read_end{report[0]};
+    Descriptor write_end{report[1]};
+    const auto child = ::fork();
+    if (child == 0) {
+        read_end.reset();
+        if (write_end.get() < 3 ||
+            (write_end.get() > 3 &&
+             ::close_range(3U, static_cast<unsigned int>(write_end.get() - 1), 0) != 0) ||
+            ::close_range(static_cast<unsigned int>(write_end.get() + 1), UINT_MAX, 0) != 0 ||
+            ::setgroups(0U, nullptr) != 0 || ::setgid(1000) != 0 || ::setuid(1000) != 0) {
+            _exit(1);
+        }
+        Descriptor const turn{::open(target_turn_path, O_RDWR | O_CLOEXEC | O_NOFOLLOW)};
+        if (!turn.valid()) {
+            _exit(1);
+        }
+        errno = 0;
+        if (::flock(turn.get(), LOCK_EX | LOCK_NB) == 0 || errno != EWOULDBLOCK) {
+            _exit(1);
+        }
+        const char blocked = 'B';
+        if (::write(write_end.get(), &blocked, 1U) != 1 || ::flock(turn.get(), LOCK_EX) != 0) {
+            _exit(1);
+        }
+        const auto acquired = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                  std::chrono::steady_clock::now().time_since_epoch())
+                                  .count();
+        if (::write(write_end.get(), &acquired, sizeof(acquired)) !=
+            static_cast<ssize_t>(sizeof(acquired))) {
+            _exit(1);
+        }
+        _exit(0);
+    }
+    write_end.reset();
+    if (child <= 0) {
+        return {-1, -1};
+    }
+    return {child, read_end.release()};
+}
+
+auto read_exact(const int descriptor, void *target, std::size_t remaining) -> bool {
+    auto *cursor = static_cast<char *>(target);
+    while (remaining > 0U) {
+        struct pollfd ready{.fd = descriptor, .events = POLLIN, .revents = 0};
+        if (::poll(&ready, 1U, 1000) <= 0) {
+            return false;
+        }
+        const auto count = ::read(descriptor, cursor, remaining);
+        if (count < 0 && errno == EINTR) {
+            continue;
+        }
+        if (count <= 0) {
+            return false;
+        }
+        cursor += count;
+        remaining -= static_cast<std::size_t>(count);
+    }
+    return true;
+}
+
+auto report_number(const std::string_view report, const std::string_view key)
+    -> std::optional<std::int64_t> {
+    const auto start = report.find(key);
+    if (start == std::string_view::npos) {
+        return std::nullopt;
+    }
+    const auto digits = report.substr(start + key.size());
+    std::int64_t result{};
+    const auto parsed = std::from_chars(digits.data(), digits.data() + digits.size(), result);
+    if (parsed.ec != std::errc{} || parsed.ptr == digits.data() ||
+        (parsed.ptr != digits.data() + digits.size() && *parsed.ptr != '\n')) {
+        return std::nullopt;
+    }
+    return result;
+}
 
 auto guest_only() -> bool {
     std::ifstream dmi{"/sys/class/dmi/id/product_name"};
@@ -153,8 +418,20 @@ auto observation_path(const privilege::RequestId &id) -> std::filesystem::path {
     return std::filesystem::path{guest_state_root} / "observations" / hex(id);
 }
 
+auto finish_held_command(const int descriptor) -> bool {
+    (void)::sleep(4U);
+    const std::string end = "command_end_ns=" +
+                            std::to_string(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                               std::chrono::steady_clock::now().time_since_epoch())
+                                               .count()) +
+                            "\n";
+    return ::write(descriptor, end.data(), end.size()) == static_cast<ssize_t>(end.size()) &&
+           ::fsync(descriptor) == 0;
+}
+
 auto observe_command(const int argc, char *const *const argv) -> int {
-    if (argc != 3 || std::string_view{argv[1]} != "observe-command" ||
+    const bool held_command = argc == 3 && std::string_view{argv[1]} == "observe-hold-command";
+    if (argc != 3 || (!held_command && std::string_view{argv[1]} != "observe-command") ||
         std::string_view{argv[2]}.size() != 32U || ::geteuid() != 0 || ::getuid() != 0) {
         return 1;
     }
@@ -170,6 +447,7 @@ auto observe_command(const int argc, char *const *const argv) -> int {
                               ::stat("/dev/null", &null_device) == 0 &&
                               input.st_rdev == null_device.st_rdev && S_ISCHR(input.st_mode);
     const bool fd9_closed = ::fcntl(9, F_GETFD) < 0 && errno == EBADF;
+    const bool fd10_closed = ::fcntl(10, F_GETFD) < 0 && errno == EBADF;
     const bool cwd_root =
         ::getcwd(cwd.data(), cwd.size()) != nullptr && std::string_view{cwd.data()} == "/";
     const bool env_clean = ::getenv("OMARCHY_PRIVILEGE_ATTACK") == nullptr;
@@ -183,10 +461,19 @@ auto observe_command(const int argc, char *const *const argv) -> int {
     const std::string report =
         "uid=" + std::to_string(::getuid()) + "\n" + "euid=" + std::to_string(::geteuid()) + "\n" +
         "cwd_root=" + (cwd_root ? "1\n" : "0\n") + "stdin_null=" + (input_closed ? "1\n" : "0\n") +
-        "fd9_closed=" + (fd9_closed ? "1\n" : "0\n") + "env_clean=" + (env_clean ? "1\n" : "0\n");
+        "fd9_closed=" + (fd9_closed ? "1\n" : "0\n") +
+        "fd10_closed=" + (fd10_closed ? "1\n" : "0\n") +
+        "env_clean=" + (env_clean ? "1\n" : "0\n") + "command_start_ns=" +
+        std::to_string(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                           std::chrono::steady_clock::now().time_since_epoch())
+                           .count()) +
+        "\n";
     if (::write(output.get(), report.data(), report.size()) !=
             static_cast<ssize_t>(report.size()) ||
         ::fsync(output.get()) != 0) {
+        return 1;
+    }
+    if (held_command && !finish_held_command(output.get())) {
         return 1;
     }
     return 0;
@@ -234,7 +521,8 @@ class ScopeGuard final {
     privilege::Scope scope_;
 };
 
-auto route_for(const privilege::AuthorityInstance &instance) -> privilege::Route {
+auto route_for(const privilege::AuthorityInstance &instance, const privilege::ByteView public_key)
+    -> privilege::Route {
     const auto random = random_id();
     return {
         .id = {.value = random.value},
@@ -242,20 +530,25 @@ auto route_for(const privilege::AuthorityInstance &instance) -> privilege::Route
         .requester = {.pinned_key = bytes("guest-requester")},
         .target = {.pinned_key = bytes("guest-target")},
         .seat = {.pinned_key = bytes("guest-seat")},
-        .selected_key = {.value = bytes("guest-key")},
+        .selected_key = {.value = privilege::Bytes{public_key.begin(), public_key.end()}},
         .policy_generation = instance.policy_generation,
         .remaining_lifetime = std::chrono::minutes{10},
     };
 }
 
-auto invocation_for(const privilege::RequestId &id, const std::string_view program = guest_program)
-    -> privilege::Result<privilege::Invocation> {
+auto invocation_for(const privilege::RequestId &id, const std::string_view program = guest_program,
+                    const bool hold_command = false) -> privilege::Result<privilege::Invocation> {
     auto executable = privilege::measure_executable_identity(bytes(program), 1000U);
     if (!executable.has_value()) {
         return std::unexpected{executable.error()};
     }
     return privilege::Invocation{
-        .argv = {bytes(program), bytes("observe-command"), bytes(hex(id))},
+        .argv =
+            {
+                bytes(program),
+                bytes(hold_command ? "observe-hold-command" : "observe-command"),
+                bytes(hex(id)),
+            },
         .executable = *executable,
         .working_directory = bytes("/"),
         .environment_policy = {.digest = privilege::Bytes(32U, std::byte{0x42})},
@@ -279,7 +572,8 @@ auto finished_zero(const privilege::ExecutionResult &result) -> bool {
 
 auto prove_reuse(privilege::Launcher &launcher, const privilege::Route &route,
                  const privilege::Scope &scope, const privilege::RequestId &request_id,
-                 const privilege::ApprovalReceipt &receipt) -> bool {
+                 const privilege::ApprovalReceipt &receipt, const privilege::ByteView public_key)
+    -> bool {
     const auto second_output = random_id();
     auto second_invocation = invocation_for(second_output);
     if (!second_invocation.has_value()) {
@@ -290,6 +584,9 @@ auto prove_reuse(privilege::Launcher &launcher, const privilege::Route &route,
         !check(second_job->request_id.value != request_id.value &&
                    second_job->request_id.value != scope.request_id.value,
                "two_jobs_one_scope_fresh_ids")) {
+        return false;
+    }
+    if (!attach_guest_turn(launcher, *second_job)) {
         return false;
     }
     auto const replay = launcher.commit_job(*second_job, receipt);
@@ -309,20 +606,19 @@ auto prove_reuse(privilege::Launcher &launcher, const privilege::Route &route,
     if (!third_job.has_value() || third_job->request_id.value == second_job->request_id.value) {
         return false;
     }
-    auto third_deadline = launcher.target_deadline(third_job->request_id);
-    if (!third_deadline.has_value()) {
+    auto third_receipt = verified_receipt(launcher, *third_job, route, public_key);
+    if (!third_receipt.has_value() || !attach_guest_turn(launcher, *third_job)) {
         return false;
     }
-    auto const third_receipt = privilege::GuestApprovalVerifier::mint(
-        third_job->request_id, route, *third_invocation, *third_deadline);
-    auto third_result = launcher.commit_job(*third_job, third_receipt);
+    auto third_result = launcher.commit_job(*third_job, *third_receipt);
     return check(third_result.has_value() && finished_zero(*third_result) &&
                      std::filesystem::exists(observation_path(third_output)),
                  "second_fresh_approval_required");
 }
 
 auto prove_disallowed(const privilege::AuthorityInstance &instance, const privilege::Route &route,
-                      const privilege::Scope &scope, privilege::OutcomeStore &outcomes) -> bool {
+                      const privilege::Scope &scope, privilege::OutcomeStore &outcomes,
+                      const privilege::ByteView public_key) -> bool {
     const std::filesystem::path disallowed_enrollment =
         std::filesystem::path{guest_state_root} / "disallowed-administrator";
     {
@@ -349,14 +645,14 @@ auto prove_disallowed(const privilege::AuthorityInstance &instance, const privil
     if (!disallowed_job.has_value()) {
         return false;
     }
-    auto disallowed_deadline = (*restricted_launcher)->target_deadline(disallowed_job->request_id);
-    if (!disallowed_deadline.has_value()) {
+    auto disallowed_receipt =
+        verified_receipt(**restricted_launcher, *disallowed_job, route, public_key);
+    if (!disallowed_receipt.has_value() ||
+        !attach_guest_turn(**restricted_launcher, *disallowed_job)) {
         return false;
     }
-    auto const disallowed_receipt = privilege::GuestApprovalVerifier::mint(
-        disallowed_job->request_id, route, *disallowed_invocation, *disallowed_deadline);
     auto const disallowed_result =
-        (*restricted_launcher)->commit_job(*disallowed_job, disallowed_receipt);
+        (*restricted_launcher)->commit_job(*disallowed_job, *disallowed_receipt);
     auto identity_refused =
         (*restricted_launcher)->identity_refusal_observed(disallowed_job->request_id);
     return check(disallowed_result.has_value() && identity_refused.has_value() &&
@@ -367,7 +663,8 @@ auto prove_disallowed(const privilege::AuthorityInstance &instance, const privil
 
 auto prove_forms_and_paths(privilege::Launcher &launcher, const privilege::Route &route,
                            const privilege::Scope &scope,
-                           const privilege::Invocation &original_invocation) -> bool {
+                           const privilege::Invocation &original_invocation,
+                           const privilege::ByteView public_key) -> bool {
     auto malformed = original_invocation;
     malformed.executable.path = bytes("usr/local/libexec/privilege_authority_suite");
     malformed.argv.front() = malformed.executable.path;
@@ -449,21 +746,111 @@ auto prove_forms_and_paths(privilege::Launcher &launcher, const privilege::Route
     if (copy_error || ::chmod(replaceable.c_str(), 0755) != 0) {
         return false;
     }
-    auto replacement_deadline = launcher.target_deadline(replacement_job->request_id);
-    if (!replacement_deadline.has_value()) {
+    auto replacement_receipt = verified_receipt(launcher, *replacement_job, route, public_key);
+    if (!replacement_receipt.has_value() || !attach_guest_turn(launcher, *replacement_job)) {
         return false;
     }
-    auto const replacement_receipt = privilege::GuestApprovalVerifier::mint(
-        replacement_job->request_id, route, *replaceable_invocation, *replacement_deadline);
-    auto const replacement_result = launcher.commit_job(*replacement_job, replacement_receipt);
+    auto const replacement_result = launcher.commit_job(*replacement_job, *replacement_receipt);
     return check(!replacement_result.has_value() &&
                      !std::filesystem::exists(observation_path(replaced_output)),
                  "executable_replacement_refused");
 }
 
+auto run_with_launcher(privilege::Launcher &launcher, const privilege::AuthorityInstance &instance,
+                       privilege::OutcomeStore &outcomes, const privilege::Route &route,
+                       const privilege::Scope &scope, const privilege::ByteView public_key,
+                       const bool one_request) -> int {
+    const auto request_id = random_id();
+    auto invocation = invocation_for(request_id, guest_program, true);
+    if (!invocation.has_value()) {
+        return 1;
+    }
+    auto job = launcher.prepare_job(*invocation, scope, request_id);
+    if (!job.has_value()) {
+        std::cerr << "prepare error=" << static_cast<int>(job.error()) << '\n';
+        return 1;
+    }
+    auto receipt = verified_receipt(launcher, *job, route, public_key);
+    if (!receipt.has_value() || !attach_guest_turn(launcher, *job)) {
+        return 1;
+    }
+    const auto [contender_pid, contender_descriptor] = start_turn_contender();
+    if (contender_pid <= 0 || contender_descriptor < 0) {
+        return 1;
+    }
+    Descriptor const contender_report{contender_descriptor};
+    auto result = launcher.commit_job(*job, *receipt);
+    if (!result.has_value()) {
+        (void)::syscall(SYS_kill, contender_pid, 9);
+    }
+    char blocked{};
+    std::int64_t acquired{};
+    const bool contender_reported = result.has_value() &&
+                                    read_exact(contender_report.get(), &blocked, sizeof(blocked)) &&
+                                    read_exact(contender_report.get(), &acquired, sizeof(acquired));
+    if (!contender_reported) {
+        (void)::syscall(SYS_kill, contender_pid, 9);
+    }
+    int contender_status{};
+    const bool contender_exited =
+        ::waitpid(contender_pid, &contender_status, 0) == contender_pid && contender_status == 0;
+    if (!result.has_value() || !finished_zero(*result)) {
+        std::cerr << "commit error or nonzero exit\n";
+        return 1;
+    }
+    auto authenticated = launcher.authentication_observed(request_id);
+    auto authenticated_at = launcher.authentication_time(request_id);
+    if (!check(authenticated.has_value() && *authenticated, "root_sender_subject_uid_accepted")) {
+        return 1;
+    }
+    std::ifstream observation{observation_path(request_id)};
+    std::string const contents{std::istreambuf_iterator<char>{observation},
+                               std::istreambuf_iterator<char>{}};
+    if (!check(contents.contains("uid=0\neuid=0\n") && contents.contains("env_clean=1\n") &&
+                   contents.contains("stdin_null=1\n"),
+               "real_uid_and_environment") ||
+        !check(contents.contains("cwd_root=1\n"), "command_cwd_is_root") ||
+        !check(contents.contains("fd9_closed=1\n") && contents.contains("fd10_closed=1\n"),
+               "fd9_released_at_command_start")) {
+        return 1;
+    }
+    const auto command_end = report_number(contents, "command_end_ns=");
+    if (!check(contender_reported && contender_exited && blocked == 'B' &&
+                   authenticated_at.has_value() && command_end.has_value() &&
+                   acquired >= std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                   authenticated_at->time_since_epoch())
+                                   .count() &&
+                   acquired < *command_end,
+               "target_turn_blocks_then_releases_during_command")) {
+        return 1;
+    }
+
+    if (one_request) {
+        return 0;
+    }
+
+    if (!prove_reuse(launcher, route, scope, request_id, *receipt, public_key) ||
+        !prove_disallowed(instance, route, scope, outcomes, public_key) ||
+        !prove_forms_and_paths(launcher, route, scope, *invocation, public_key)) {
+        return 1;
+    }
+    return 0;
+}
+
 auto run(const std::filesystem::path &image, const std::filesystem::path &enrollment,
-         const std::filesystem::path &review, const std::filesystem::path &administrator_enrollment)
-    -> int {
+         const std::filesystem::path &review, const std::filesystem::path &administrator_enrollment,
+         const std::filesystem::path &public_key_file, const bool one_request) -> int {
+    std::ifstream key_input{public_key_file, std::ios::binary};
+    const std::string key_text{std::istreambuf_iterator<char>{key_input},
+                               std::istreambuf_iterator<char>{}};
+    if (!key_input.is_open() || key_text.empty() || key_text.size() > 8192U) {
+        return 1;
+    }
+    privilege::Bytes public_key;
+    public_key.reserve(key_text.size());
+    for (const char value : key_text) {
+        public_key.push_back(static_cast<std::byte>(static_cast<unsigned char>(value)));
+    }
     if (!make_directory(guest_state_root) ||
         !make_directory(std::filesystem::path{guest_state_root} / "outcomes") ||
         !make_directory(std::filesystem::path{guest_state_root} / "observations") ||
@@ -485,7 +872,7 @@ auto run(const std::filesystem::path &image, const std::filesystem::path &enroll
     if (!outcomes.has_value()) {
         return 1;
     }
-    const auto route = route_for(*instance);
+    const auto route = route_for(*instance, public_key);
     auto scope = privilege::launch_scope(route, {bytes("/usr/bin/sleep"), bytes("300")});
     if (!scope.has_value()) {
         std::cerr << "scope error=" << static_cast<int>(scope.error()) << '\n';
@@ -499,48 +886,8 @@ auto run(const std::filesystem::path &image, const std::filesystem::path &enroll
         return 1;
     }
 
-    const auto request_id = random_id();
-    auto invocation = invocation_for(request_id);
-    if (!invocation.has_value()) {
-        return 1;
-    }
-    auto job = (*launcher)->prepare_job(*invocation, held_scope.get(), request_id);
-    if (!job.has_value()) {
-        std::cerr << "prepare error=" << static_cast<int>(job.error()) << '\n';
-        return 1;
-    }
-    auto deadline = (*launcher)->target_deadline(request_id);
-    if (!deadline.has_value()) {
-        return 1;
-    }
-    auto const receipt =
-        privilege::GuestApprovalVerifier::mint(request_id, route, *invocation, *deadline);
-    auto result = (*launcher)->commit_job(*job, receipt);
-    if (!result.has_value() || !finished_zero(*result)) {
-        std::cerr << "commit error or nonzero exit\n";
-        return 1;
-    }
-    auto authenticated = (*launcher)->authentication_observed(request_id);
-    if (!check(authenticated.has_value() && *authenticated, "root_sender_subject_uid_accepted")) {
-        return 1;
-    }
-    std::ifstream observation{observation_path(request_id)};
-    std::string const contents{std::istreambuf_iterator<char>{observation},
-                               std::istreambuf_iterator<char>{}};
-    if (!check(contents.contains("uid=0\neuid=0\n") && contents.contains("env_clean=1\n") &&
-                   contents.contains("stdin_null=1\n"),
-               "real_uid_and_environment") ||
-        !check(contents.contains("cwd_root=1\n"), "command_cwd_is_root") ||
-        !check(contents.contains("fd9_closed=1\n"), "fd9_released_at_command_start")) {
-        return 1;
-    }
-
-    if (!prove_reuse(**launcher, route, held_scope.get(), request_id, receipt) ||
-        !prove_disallowed(*instance, route, held_scope.get(), **outcomes) ||
-        !prove_forms_and_paths(**launcher, route, held_scope.get(), *invocation)) {
-        return 1;
-    }
-    return 0;
+    return run_with_launcher(**launcher, *instance, **outcomes, route, held_scope.get(), public_key,
+                             one_request);
 }
 } // namespace
 
@@ -548,13 +895,18 @@ auto main(const int argc, char *const *const argv) -> int {
     if (!guest_only()) {
         return 69;
     }
-    if (argc == 3 && std::string_view{argv[1]} == "observe-command") {
+    if (argc == 3 && (std::string_view{argv[1]} == "observe-command" ||
+                      std::string_view{argv[1]} == "observe-hold-command")) {
         return observe_command(argc, argv);
     }
-    if (argc == 6 && std::string_view{argv[1]} == "run" && ::geteuid() == 0) {
-        return run(argv[2], argv[3], argv[4], argv[5]);
+    if (argc == 7 &&
+        (std::string_view{argv[1]} == "run" || std::string_view{argv[1]} == "run-one") &&
+        ::geteuid() == 0) {
+        (void)std::signal(13, +[](int) {});
+        return run(argv[2], argv[3], argv[4], argv[5], argv[6],
+                   std::string_view{argv[1]} == "run-one");
     }
-    std::cerr << "usage: privilege_authority_suite run <image> <enrollment> <review> "
-                 "<administrator-enrollment>\n";
+    std::cerr << "usage: privilege_authority_suite run|run-one <image> <enrollment> <review> "
+                 "<administrator-enrollment> <public-key-blob-file>\n";
     return 64;
 }

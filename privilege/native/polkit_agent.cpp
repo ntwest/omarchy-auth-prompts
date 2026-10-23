@@ -227,6 +227,7 @@ struct PolkitAgent::Impl final {
     bool did_authenticate{};
     bool rejected{};
     bool refused_identity{};
+    std::chrono::steady_clock::time_point response_time;
 
     static auto receive(sd_bus_message *message, void *data, sd_bus_error *) -> int {
         auto &self = *static_cast<Impl *>(data);
@@ -276,6 +277,7 @@ struct PolkitAgent::Impl final {
             return -EPERM;
         }
         self.did_authenticate = true;
+        self.response_time = std::chrono::steady_clock::now();
         return 1;
     }
 };
@@ -345,7 +347,7 @@ auto PolkitAgent::register_parent(const AuthorityInstance &instance, AgentBindin
     if (registered < 0) {
         return std::unexpected{Error::denied};
     }
-    return std::unique_ptr<PolkitAgent>{new PolkitAgent{std::move(impl)}};
+    return std::make_unique<PolkitAgent>(std::move(impl));
 }
 
 auto PolkitAgent::poll(const std::chrono::milliseconds timeout) -> Result<bool> {
@@ -366,6 +368,9 @@ auto PolkitAgent::poll(const std::chrono::milliseconds timeout) -> Result<bool> 
 }
 
 auto PolkitAgent::authenticated() const noexcept -> bool { return impl_->did_authenticate; }
+auto PolkitAgent::authenticated_at() const noexcept -> std::chrono::steady_clock::time_point {
+    return impl_->response_time;
+}
 auto PolkitAgent::identity_refused() const noexcept -> bool { return impl_->refused_identity; }
 
 } // namespace omarchy::privilege

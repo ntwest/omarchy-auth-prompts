@@ -3,6 +3,7 @@
 #include "authority_instance.hpp"
 #include "outcomes.hpp"
 #include "polkit_agent.hpp"
+#include "protocol.hpp"
 #include "scope.hpp"
 #include "types.hpp"
 
@@ -46,6 +47,7 @@ namespace omarchy::privilege {
 namespace {
 
 constexpr char authentication_lock_path[] = "/run/omarchy-privilege/authentication.lock";
+constexpr char target_turn_path[] = "/run/user/1000/omarchy-auth-prompts/pkexec.lock";
 constexpr UserId managed_requester_uid = 1000U;
 constexpr int forced_termination_signal = 9;
 
@@ -84,9 +86,11 @@ class Descriptor final {
 
 struct JobRecord final {
     Invocation invocation;
+    Challenge challenge;
     Scope scope;
     std::chrono::steady_clock::time_point deadline;
     Descriptor executable;
+    Descriptor authentication_turn;
     Descriptor parent_pidfd;
     Descriptor child_pidfd;
     Descriptor start_barrier;
@@ -273,7 +277,7 @@ auto read_exact(const int descriptor, void *bytes, std::size_t remaining) -> boo
     return true;
 }
 
-auto open_authentication_turn() -> Descriptor {
+auto open_maintenance_lease() -> Descriptor {
     Descriptor lease{::open(authentication_lock_path, O_RDWR | O_CLOEXEC | O_NOFOLLOW)};
     struct stat metadata{};
     if (!lease.valid() || ::fstat(lease.get(), &metadata) != 0 || !S_ISREG(metadata.st_mode) ||
@@ -284,8 +288,51 @@ auto open_authentication_turn() -> Descriptor {
     return lease;
 }
 
-auto close_except_three(const int first, const int second, const int third) -> bool {
-    std::array<int, 3> keep{first, second, third};
+auto valid_target_turn(const int descriptor) -> bool {
+    constexpr std::array<std::pair<const char *, UserId>, 3> directories{
+        std::pair{"/run/user", 0U},
+        std::pair{"/run/user/1000", managed_requester_uid},
+        std::pair{"/run/user/1000/omarchy-auth-prompts", managed_requester_uid},
+    };
+    for (const auto &[path, owner] : directories) {
+        struct stat metadata{};
+        if (::lstat(path, &metadata) != 0 || !S_ISDIR(metadata.st_mode) ||
+            metadata.st_uid != owner || (metadata.st_mode & 0022U) != 0U) {
+            return false;
+        }
+    }
+    struct stat path_metadata{};
+    struct stat held_metadata{};
+    if (::lstat(target_turn_path, &path_metadata) != 0 ||
+        ::fstat(descriptor, &held_metadata) != 0 || !S_ISREG(path_metadata.st_mode) ||
+        !S_ISREG(held_metadata.st_mode) || path_metadata.st_uid != managed_requester_uid ||
+        path_metadata.st_nlink != 1 || (path_metadata.st_mode & 0022U) != 0U ||
+        path_metadata.st_dev != held_metadata.st_dev ||
+        path_metadata.st_ino != held_metadata.st_ino) {
+        return false;
+    }
+    Descriptor const probe{::open(target_turn_path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW)};
+    struct stat probe_metadata{};
+    if (!probe.valid() || ::fstat(probe.get(), &probe_metadata) != 0 ||
+        probe_metadata.st_dev != held_metadata.st_dev ||
+        probe_metadata.st_ino != held_metadata.st_ino) {
+        return false;
+    }
+    errno = 0;
+    if (::flock(probe.get(), LOCK_EX | LOCK_NB) == 0) {
+        (void)::flock(probe.get(), LOCK_UN);
+        return false;
+    }
+    if (errno != EWOULDBLOCK || ::flock(descriptor, LOCK_EX | LOCK_NB) != 0) {
+        return false;
+    }
+    errno = 0;
+    return ::flock(probe.get(), LOCK_EX | LOCK_NB) != 0 && errno == EWOULDBLOCK;
+}
+
+auto close_except_four(const int first, const int second, const int third, const int fourth)
+    -> bool {
+    std::array<int, 4> keep{first, second, third, fourth};
     std::ranges::sort(keep);
     unsigned int begin = 3U;
     for (const int descriptor : keep) {
@@ -301,10 +348,12 @@ auto close_except_three(const int first, const int second, const int third) -> b
     return ::close_range(begin, UINT_MAX, 0) == 0;
 }
 
-auto run_pkexec_child(const int barrier, const int lease, char *const *const arguments) -> void {
+auto run_pkexec_child(const int barrier, const int turn, const int lease,
+                      char *const *const arguments) -> void {
     if (::prctl(PR_SET_PDEATHSIG, forced_termination_signal) != 0 ||
-        ::prctl(PR_SET_DUMPABLE, 0) != 0 || ::dup2(barrier, 8) != 8 || ::dup2(lease, 9) != 9 ||
-        ::close_range(3U, 7U, 0) != 0 || ::close_range(10U, UINT_MAX, 0) != 0) {
+        ::prctl(PR_SET_DUMPABLE, 0) != 0 || ::dup2(barrier, 8) != 8 || ::dup2(turn, 9) != 9 ||
+        ::dup2(lease, 10) != 10 || ::close_range(3U, 7U, 0) != 0 ||
+        ::close_range(11U, UINT_MAX, 0) != 0) {
         _exit(127);
     }
     const int null_input = ::open("/dev/null", O_RDONLY | O_CLOEXEC);
@@ -323,9 +372,9 @@ auto run_pkexec_child(const int barrier, const int lease, char *const *const arg
     _exit(127);
 }
 
-auto run_owned_parent(const int status_channel, const int barrier, const int lease,
+auto run_owned_parent(const int status_channel, const int barrier, const int turn, const int lease,
                       char *const *const arguments) -> void {
-    if (!close_except_three(status_channel, barrier, lease) ||
+    if (!close_except_four(status_channel, barrier, turn, lease) ||
         ::prctl(PR_SET_PDEATHSIG, forced_termination_signal) != 0 || ::setsid() < 0 ||
         ::setgroups(0U, nullptr) != 0 || ::setgid(managed_requester_uid) != 0 ||
         ::setuid(managed_requester_uid) != 0 || ::prctl(PR_SET_DUMPABLE, 0) != 0) {
@@ -334,9 +383,10 @@ auto run_owned_parent(const int status_channel, const int barrier, const int lea
     const auto child = ::fork();
     if (child == 0) {
         (void)::close(status_channel);
-        run_pkexec_child(barrier, lease, arguments);
+        run_pkexec_child(barrier, turn, lease, arguments);
     }
     (void)::close(barrier);
+    (void)::close(turn);
     (void)::close(lease);
     if (child <= 0 || child > INT32_MAX) {
         _exit(127);
@@ -379,8 +429,8 @@ auto start_held_pair(JobRecord &record) -> bool {
     if (!build_pkexec_arguments(record.invocation, words, arguments)) {
         return false;
     }
-    Descriptor lease = open_authentication_turn();
-    if (!lease.valid()) {
+    Descriptor lease = open_maintenance_lease();
+    if (!lease.valid() || !record.authentication_turn.valid()) {
         return false;
     }
     std::array<int, 2> barrier{};
@@ -397,22 +447,25 @@ auto start_held_pair(JobRecord &record) -> bool {
     Descriptor status_write{status[1]};
     Descriptor child_status{::fcntl(status_write.get(), F_DUPFD_CLOEXEC, 10)};
     Descriptor child_barrier{::fcntl(barrier_read.get(), F_DUPFD_CLOEXEC, 10)};
+    Descriptor child_turn{::fcntl(record.authentication_turn.get(), F_DUPFD_CLOEXEC, 10)};
     Descriptor child_lease{::fcntl(lease.get(), F_DUPFD_CLOEXEC, 10)};
-    if (!child_status.valid() || !child_barrier.valid() || !child_lease.valid() ||
-        !one_thread_only()) {
+    if (!child_status.valid() || !child_barrier.valid() || !child_turn.valid() ||
+        !child_lease.valid() || !one_thread_only()) {
         return false;
     }
     const auto parent = ::fork();
     if (parent == 0) {
-        run_owned_parent(child_status.get(), child_barrier.get(), child_lease.get(),
-                         arguments.data());
+        run_owned_parent(child_status.get(), child_barrier.get(), child_turn.get(),
+                         child_lease.get(), arguments.data());
     }
     child_status.reset();
     child_barrier.reset();
+    child_turn.reset();
     child_lease.reset();
     barrier_read.reset();
     status_write.reset();
     lease.reset();
+    record.authentication_turn.reset();
     if (parent <= 0 || parent > INT32_MAX) {
         return false;
     }
@@ -628,6 +681,7 @@ struct Launcher::Impl final {
     std::mutex mutex;
     std::map<std::array<std::byte, 16>, std::shared_ptr<JobRecord>> jobs;
     std::map<std::array<std::byte, 16>, bool> authentications;
+    std::map<std::array<std::byte, 16>, std::chrono::steady_clock::time_point> authentication_times;
     std::map<std::array<std::byte, 16>, bool> identity_refusals;
 
     Impl(AuthorityInstance source_instance, const Route &source_route,
@@ -659,8 +713,8 @@ auto Launcher::create(const AuthorityInstance &instance, const Route &route, Out
     if (!administrators.has_value()) {
         return std::unexpected{administrators.error()};
     }
-    return std::unique_ptr<Launcher>{new Launcher{
-        std::make_unique<Impl>(instance, route, outcomes, std::move(*administrators), options)}};
+    return std::make_unique<Launcher>(
+        std::make_unique<Impl>(instance, route, outcomes, std::move(*administrators), options));
 }
 
 auto Launcher::prepare_job(const Invocation &invocation, const Scope &scope) -> Result<OwnedJob> {
@@ -702,6 +756,37 @@ auto Launcher::prepare_job(const Invocation &invocation, const Scope &scope,
     }
     auto record = std::make_shared<JobRecord>();
     record->invocation = invocation;
+    Nonce nonce;
+    if (::getrandom(nonce.value.data(), nonce.value.size(), 0U) !=
+        static_cast<ssize_t>(nonce.value.size())) {
+        return std::unexpected{Error::unavailable};
+    }
+    Bytes administrator_policy;
+    administrator_policy.reserve(impl_->administrator_uids.size() * 4U);
+    for (const UserId uid : impl_->administrator_uids) {
+        for (int shift = 24; shift >= 0; shift -= 8) {
+            administrator_policy.push_back(
+                static_cast<std::byte>(uid >> static_cast<unsigned int>(shift)));
+        }
+    }
+    record->challenge = {
+        .protocol_version = 1U,
+        .purpose = SignedPurpose::approval,
+        .request_id = job_request_id,
+        .nonce = nonce,
+        .broker_boot_identity = impl_->instance.broker_boot_identity,
+        .policy_generation = impl_->route.policy_generation,
+        .route_id = impl_->route.id,
+        .approval_deadline = std::chrono::duration_cast<std::chrono::nanoseconds>(*deadline - now),
+        .requester = impl_->route.requester,
+        .target = impl_->route.target,
+        .seat = impl_->route.seat,
+        .caller = scope.launcher,
+        .execution_uid = 0U,
+        .selected_key = impl_->route.selected_key,
+        .administrator_policy = {.digest = std::move(administrator_policy)},
+        .invocation = invocation,
+    };
     record->scope = scope;
     record->deadline = *deadline;
     record->executable = std::move(executable);
@@ -722,6 +807,24 @@ auto Launcher::prepare_job(const Invocation &invocation, const Scope &scope,
     };
 }
 
+auto Launcher::attach_authentication_turn(const OwnedJob &job, KernelPeer &sender) -> Result<void> {
+    std::scoped_lock const guard{impl_->mutex};
+    const auto found = impl_->jobs.find(job.request_id.value);
+    if (found == impl_->jobs.end() || found->second->committed ||
+        found->second->authentication_turn.valid() || sender.transferred_descriptor_count() != 1U ||
+        sender.process().uid != managed_requester_uid || !pidfd_alive(sender.pidfd()) ||
+        std::chrono::steady_clock::now() >= found->second->deadline ||
+        !verify_scope(found->second->scope).has_value()) {
+        return std::unexpected{Error::denied};
+    }
+    auto transferred = sender.take_transferred_descriptors();
+    if (transferred.size() != 1U || !valid_target_turn(transferred.front().get())) {
+        return std::unexpected{Error::denied};
+    }
+    found->second->authentication_turn.reset(transferred.front().release());
+    return {};
+}
+
 auto Launcher::commit_job(OwnedJob &job, const ApprovalReceipt &receipt)
     -> Result<ExecutionResult> {
     std::shared_ptr<JobRecord> record;
@@ -732,12 +835,15 @@ auto Launcher::commit_job(OwnedJob &job, const ApprovalReceipt &receipt)
             return impl_->outcomes.query(job.request_id);
         }
         record = found->second;
+        const auto held_frame = encode_challenge(record->challenge);
         if (record->committed || job.route_id.value != impl_->route.id.value ||
             job.scope.request_id.value != record->scope.request_id.value ||
             receipt.request_id_.value != job.request_id.value ||
+            receipt.nonce_.value != record->challenge.nonce.value ||
             receipt.route_id_.value != impl_->route.id.value ||
             receipt.profile_.value != impl_->instance.profile.value ||
-            receipt.key_.value != impl_->route.selected_key.value ||
+            receipt.key_.value != impl_->route.selected_key.value || !held_frame.has_value() ||
+            receipt.signed_frame_ != *held_frame ||
             !same_invocation(receipt.invocation_, record->invocation) ||
             receipt.deadline_ != record->deadline ||
             std::chrono::steady_clock::now() >= receipt.deadline_ ||
@@ -820,10 +926,13 @@ auto Launcher::commit_job(OwnedJob &job, const ApprovalReceipt &receipt)
     }
     std::scoped_lock const guard{impl_->mutex};
     impl_->authentications.insert_or_assign(job.request_id.value, record->agent->authenticated());
+    impl_->authentication_times.insert_or_assign(job.request_id.value,
+                                                 record->agent->authenticated_at());
     impl_->identity_refusals.insert_or_assign(job.request_id.value,
                                               record->agent->identity_refused());
     if (impl_->authentications.size() > 64U) {
         impl_->authentications.erase(impl_->authentications.begin());
+        impl_->authentication_times.erase(impl_->authentication_times.begin());
         impl_->identity_refusals.erase(impl_->identity_refusals.begin());
     }
     impl_->jobs.erase(job.request_id.value);
@@ -861,10 +970,30 @@ auto Launcher::target_deadline(const RequestId &request_id)
     return found->second->deadline;
 }
 
+auto Launcher::approval_challenge(const RequestId &request_id) -> Result<Challenge> {
+    std::scoped_lock const guard{impl_->mutex};
+    const auto found = impl_->jobs.find(request_id.value);
+    if (found == impl_->jobs.end() || std::chrono::steady_clock::now() >= found->second->deadline) {
+        return std::unexpected{Error::expired};
+    }
+    return found->second->challenge;
+}
+
 auto Launcher::authentication_observed(const RequestId &request_id) -> Result<bool> {
     std::scoped_lock const guard{impl_->mutex};
     const auto found = impl_->authentications.find(request_id.value);
     if (found == impl_->authentications.end()) {
+        return std::unexpected{Error::invalid_input};
+    }
+    return found->second;
+}
+
+auto Launcher::authentication_time(const RequestId &request_id)
+    -> Result<std::chrono::steady_clock::time_point> {
+    std::scoped_lock const guard{impl_->mutex};
+    const auto found = impl_->authentication_times.find(request_id.value);
+    if (found == impl_->authentication_times.end() ||
+        found->second == std::chrono::steady_clock::time_point{}) {
         return std::unexpected{Error::invalid_input};
     }
     return found->second;

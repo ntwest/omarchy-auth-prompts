@@ -41,21 +41,28 @@ struct AgentChallenge final {
                                             const AgentChallenge &challenge) -> Result<UserId>;
 
 class PolkitAgent final {
+  private:
+    struct Impl;
+
   public:
     [[nodiscard]] static auto register_parent(const AuthorityInstance &instance,
                                               AgentBinding binding)
         -> Result<std::unique_ptr<PolkitAgent>>;
     PolkitAgent(const PolkitAgent &) = delete;
     auto operator=(const PolkitAgent &) -> PolkitAgent & = delete;
+    PolkitAgent(PolkitAgent &&) = delete;
+    auto operator=(PolkitAgent &&) -> PolkitAgent & = delete;
     ~PolkitAgent();
+
+    // Impl owns the stable D-Bus callback userdata address.
+    explicit PolkitAgent(std::unique_ptr<Impl> impl);
 
     [[nodiscard]] auto poll(std::chrono::milliseconds timeout) -> Result<bool>;
     [[nodiscard]] auto authenticated() const noexcept -> bool;
+    [[nodiscard]] auto authenticated_at() const noexcept -> std::chrono::steady_clock::time_point;
     [[nodiscard]] auto identity_refused() const noexcept -> bool;
 
   private:
-    struct Impl;
-    explicit PolkitAgent(std::unique_ptr<Impl> impl);
     std::unique_ptr<Impl> impl_;
 };
 
