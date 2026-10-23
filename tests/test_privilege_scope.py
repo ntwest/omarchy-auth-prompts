@@ -264,6 +264,9 @@ def test_serial_marker_requires_complete_line_tail(tmp_path: Path) -> None:
         ("authority-callbacks", "callback-suite"),
         ("authority-admission", "admission-public-blob"),
         ("authority-admission", ""),
+        ("authority-lifecycle", "production-verifier"),
+        ("authority-lifecycle", "proof-signer"),
+        ("authority-lifecycle", ""),
         ("policy", ""),
     ],
 )
@@ -287,6 +290,7 @@ def test_frozen_source_hash_matches_and_refuses_substituted_seed(
         'authority-one) pairs=("${authority_one_stage_pairs[@]}") ;; '
         'authority-callbacks) pairs=("${callback_stage_pairs[@]}") ;; '
         'authority-admission) pairs=("${admission_stage_pairs[@]}") ;; '
+        'authority-lifecycle) pairs=("${lifecycle_stage_pairs[@]}") ;; '
         'policy) pairs=("privilege/lab/guest-run.sh|guest-run.sh" '
         '".privilege-build/native/privilege_policy_suite|policy-suite" '
         '".privilege-build/native/privilege_pending_auth_agent|pending-auth-agent" '

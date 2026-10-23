@@ -39,7 +39,8 @@ def test_guest_authority_rule_matches_launchers_stock_pkexec_action() -> None:
     assert 'rm -f -- /usr/share/polkit-1/actions/org.omarchy.privilege-lab.authority.policy' in authority
     assert 'action.id == "org.freedesktop.policykit.exec"' in authority
     assert 'action.lookup("program") == "/usr/local/libexec/privilege_authority_suite"' in authority
-    assert 'return polkit.Result.AUTH_ADMIN' in authority
+    assert 'return polkit.Result.$policy_result' in authority
+    assert "false|admission|lifecycle-death) printf '%s\\n' AUTH_ADMIN" in guest
     assert 'return ["unix-user:root"]' in authority
 
 
@@ -674,7 +675,9 @@ def test_admission_seed_is_separate_from_signature_proof() -> None:
     assert "pair:privilege/lab/admission-public-blob|admission-public-blob" in result.stdout
     assert "proof-signer" not in seed
     guest = (repository / "privilege/lab/guest-run.sh").read_text()
-    admission_branch = guest.split("if [[ $admission == admission ]]; then", maxsplit=1)[1].split("else", maxsplit=1)[0]
+    admission_branch = guest.split("if [[ $admission == admission ]]; then", maxsplit=1)[1].split(
+        "elif [[ $lifecycle_phase == false ]]", maxsplit=1
+    )[0]
     assert "authority_fake_key" not in admission_branch
     assert 'public_blob=/var/lib/omarchy-privilege-lab/admission-public-blob' in admission_branch
 
@@ -696,12 +699,120 @@ def test_lifecycle_report_requires_exact_three_observed_paths(tmp_path: Path) ->
     contents["evidence"]["authority_lifecycle_public_key_sha256"] = contents["evidence"].pop(
         "authority_public_key_sha256"
     )
+    for phase, digit in (("death", "9"), ("deny", "a"), ("implicit", "b")):
+        contents["evidence"][f"authority_lifecycle_{phase}_profile_sha256"] = digit * 64
     report.write_text(json.dumps(contents))
     assert PrivilegeVM(LifecycleTransport(report)).run_suite("authority-lifecycle").passed
     del contents["checks"]["native_denial_preserved"]
     report.write_text(json.dumps(contents))
     with pytest.raises(ValidationError, match="checks"):
         PrivilegeVM(LifecycleTransport(report)).run_suite("authority-lifecycle")
+
+
+def test_lifecycle_policy_results_and_separate_fd3_records(tmp_path: Path) -> None:
+    """Each stock decision has its own native invocation and single-record FD3 gate."""
+    repository = Path(__file__).resolve().parent.parent
+    guest = (repository / "privilege/lab/guest-run.sh").read_text()
+    definitions = tmp_path / "guest-functions.sh"
+    definitions.write_text(guest.split('\ncase "${1:-}" in\n', maxsplit=1)[0])
+    cases = (
+        ("death", "AUTH_ADMIN", "agent_death_has_no_fallback"),
+        ("deny", "NO", "native_denial_preserved"),
+        ("implicit", "YES", "implicit_authorization_requires_approval"),
+    )
+    for phase, decision, marker in cases:
+        selected = subprocess.run(
+            ["bash", "-c", 'source "$1"; authority_policy_result "lifecycle-$2"',
+             "bash", str(definitions), phase],
+            capture_output=True,
+            check=True,
+            text=True,
+        )
+        assert selected.stdout == f"{decision}\n"
+        marker_file = tmp_path / f"{phase}-markers"
+        marker_file.write_text(f"OMARCHY_PRIVILEGE_LAB {marker} passed\n")
+        accepted = subprocess.run(
+            ["bash", "-c", 'source "$1"; lab_relay_native_assertions "lifecycle-$2" "$3"',
+             "bash", str(definitions), phase, str(marker_file)],
+            capture_output=True,
+            check=True,
+            text=True,
+        )
+        assert accepted.stdout.splitlines() == [
+            "OMARCHY_PRIVILEGE_LAB native_assertion_relay_begin",
+            f"OMARCHY_PRIVILEGE_LAB native_assertion {marker} passed",
+        ]
+        marker_file.write_text("OMARCHY_PRIVILEGE_LAB unrelated passed\n")
+        rejected = subprocess.run(
+            ["bash", "-c", 'source "$1"; lab_relay_native_assertions "lifecycle-$2" "$3"',
+             "bash", str(definitions), phase, str(marker_file)],
+            capture_output=True,
+            check=False,
+            text=True,
+        )
+        assert rejected.returncode != 0
+        assert rejected.stdout == ""
+
+
+def test_lifecycle_seed_closes_over_task4_without_scope_test_binaries() -> None:
+    """Lifecycle signs real fake-SK receipts but cannot borrow unrelated B test binaries."""
+    provenance = Path(__file__).resolve().parent.parent / "privilege/lab/provenance.sh"
+    listed = subprocess.run(
+        ["bash", "-c", 'source "$1"; printf "source:%s\n" "${lifecycle_input_paths[@]}"; '
+         'printf "seed:%s\n" "${lifecycle_seed_paths[@]}"; '
+         'printf "pair:%s\n" "${lifecycle_stage_pairs[@]}"',
+         "bash", str(provenance)],
+        capture_output=True,
+        check=True,
+        text=True,
+    )
+    source = {line.removeprefix("source:") for line in listed.stdout.splitlines() if line.startswith("source:")}
+    seed = {line.removeprefix("seed:") for line in listed.stdout.splitlines() if line.startswith("seed:")}
+    assert {".privilege-build/native/privilege_authority_suite", ".privilege-build/crypto/review18-production/privilege-verify",
+            ".privilege-build/crypto/review17-proof/privilege-sign"} <= source
+    assert {"authority-suite", "policy-suite", "production-verifier", "proof-signer", "sk-dummy.so"} <= seed
+    assert "scope-suite" not in seed
+    assert "outcomes-test" not in seed
+    assert "pair:.privilege-build/crypto/review18-production/privilege-verify|production-verifier" in listed.stdout
+
+
+def test_lifecycle_profile_hash_requires_one_clean_guest_record(tmp_path: Path) -> None:
+    """A control-prefixed or duplicate profile hash cannot enter public evidence."""
+    provenance = Path(__file__).resolve().parent.parent / "privilege/lab/provenance.sh"
+    serial = tmp_path / "lifecycle.log"
+    prefix = "authority_lifecycle_death_profile_sha256"
+    serial.write_text(
+        "[ 1.0] omarchy-privilege-lab-guest[200]: OMARCHY_PRIVILEGE_LAB proof_seed begin\n"
+        f"\x1b[!p[ 1.1] omarchy-privilege-lab-guest[200]: OMARCHY_PRIVILEGE_LAB {prefix}={'a' * 64}\n"
+        f"[ 1.2] omarchy-privilege-lab-guest[201]: OMARCHY_PRIVILEGE_LAB {prefix}={'b' * 64}\n",
+        encoding="utf-8",
+    )
+    command = 'source "$1"; guest_hash_value "$2" "$3"'
+    rejected = subprocess.run(
+        ["bash", "-c", command, "bash", str(provenance), str(serial), prefix],
+        capture_output=True,
+        check=True,
+        text=True,
+    )
+    assert rejected.stdout == ""
+    with serial.open("a", encoding="utf-8") as stream:
+        stream.write(f"[ 1.3] omarchy-privilege-lab-guest[200]: OMARCHY_PRIVILEGE_LAB {prefix}={'c' * 64}\n")
+    accepted = subprocess.run(
+        ["bash", "-c", command, "bash", str(provenance), str(serial), prefix],
+        capture_output=True,
+        check=True,
+        text=True,
+    )
+    assert accepted.stdout == f"{'c' * 64}\n"
+    with serial.open("a", encoding="utf-8") as stream:
+        stream.write(f"[ 1.4] omarchy-privilege-lab-guest[200]: OMARCHY_PRIVILEGE_LAB {prefix}={'d' * 64}\n")
+    duplicate = subprocess.run(
+        ["bash", "-c", command, "bash", str(provenance), str(serial), prefix],
+        capture_output=True,
+        check=True,
+        text=True,
+    )
+    assert duplicate.stdout == ""
 
 
 @pytest.fixture(scope="module")

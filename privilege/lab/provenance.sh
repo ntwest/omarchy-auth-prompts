@@ -139,6 +139,19 @@ admission_input_paths=(
     .privilege-build/native/privilege_authority_suite
     .privilege-build/native/privilege_policy_suite
 )
+lifecycle_input_paths=()
+for lifecycle_path in "${admission_input_paths[@]}"; do
+    if [[ $lifecycle_path != privilege/lab/admission-public-blob ]]; then
+        lifecycle_input_paths+=("$lifecycle_path")
+    fi
+done
+for lifecycle_path in "${authority_input_paths[@]}"; do
+    case $lifecycle_path in
+        privilege/crypto/*|.privilege-build/crypto/*|privilege/lab/authority-one-sign|privilege/lab/authority-one-askpass)
+            lifecycle_input_paths+=("$lifecycle_path") ;;
+    esac
+done
+unset lifecycle_path
 scope_seed_paths=(guest-run.sh scope-suite outcomes-test)
 callback_seed_paths=(guest-run.sh authority-suite callback-suite)
 admission_seed_paths=(guest-run.sh authority-suite policy-suite policy-transition admission-public-blob)
@@ -149,6 +162,12 @@ authority_seed_paths=(
     ssh-keygen ssh-sk-helper sk-dummy.so authority-one-sign authority-one-askpass
 )
 authority_one_seed_paths=("${authority_seed_paths[@]}")
+lifecycle_seed_paths=(
+    guest-run.sh authority-suite policy-suite policy-transition
+    production-verifier production-manifest.json production-artifacts.sha256
+    proof-signer proof-manifest.json proof-artifacts.sha256
+    ssh-keygen ssh-sk-helper sk-dummy.so authority-one-sign authority-one-askpass
+)
 policy_stage_pairs=(
     privilege/lab/guest-run.sh\|guest-run.sh
     .privilege-build/native/privilege_policy_suite\|policy-suite
@@ -190,6 +209,14 @@ admission_stage_pairs=(
     privilege/lab/policy-transition\|policy-transition
     privilege/lab/admission-public-blob\|admission-public-blob
 )
+lifecycle_stage_pairs=()
+for lifecycle_pair in "${authority_stage_pairs[@]}"; do
+    case $lifecycle_pair in
+        *\|scope-suite|*\|outcomes-test) ;;
+        *) lifecycle_stage_pairs+=("$lifecycle_pair") ;;
+    esac
+done
+unset lifecycle_pair
 
 lab_verify_task4_production() (
     set -euo pipefail
@@ -241,6 +268,7 @@ lab_record_inputs() (
         authority-one) paths=("${authority_one_input_paths[@]}") ;;
         authority-callbacks) paths=("${callback_input_paths[@]}") ;;
         authority-admission) paths=("${admission_input_paths[@]}") ;;
+        authority-lifecycle) paths=("${lifecycle_input_paths[@]}") ;;
         *) return 1 ;;
     esac
     cd -- "$repo"
@@ -260,6 +288,7 @@ lab_verify_inputs() (
         authority-one) paths=("${authority_one_input_paths[@]}") ;;
         authority-callbacks) paths=("${callback_input_paths[@]}") ;;
         authority-admission) paths=("${admission_input_paths[@]}") ;;
+        authority-lifecycle) paths=("${lifecycle_input_paths[@]}") ;;
         *) return 1 ;;
     esac
     cd -- "$repo"
@@ -279,6 +308,7 @@ lab_record_seed() (
         authority-one) paths=("${authority_one_seed_paths[@]}") ;;
         authority-callbacks) paths=("${callback_seed_paths[@]}") ;;
         authority-admission) paths=("${admission_seed_paths[@]}") ;;
+        authority-lifecycle) paths=("${lifecycle_seed_paths[@]}") ;;
         *) return 1 ;;
     esac
     cd -- "$directory"
@@ -298,6 +328,7 @@ lab_verify_seed() (
         authority-one) paths=("${authority_one_seed_paths[@]}") ;;
         authority-callbacks) paths=("${callback_seed_paths[@]}") ;;
         authority-admission) paths=("${admission_seed_paths[@]}") ;;
+        authority-lifecycle) paths=("${lifecycle_seed_paths[@]}") ;;
         *) return 1 ;;
     esac
     cd -- "$directory"
@@ -318,6 +349,7 @@ lab_verify_staged() (
         authority-one) pairs=("${authority_one_stage_pairs[@]}") ;;
         authority-callbacks) pairs=("${callback_stage_pairs[@]}") ;;
         authority-admission) pairs=("${admission_stage_pairs[@]}") ;;
+        authority-lifecycle) pairs=("${lifecycle_stage_pairs[@]}") ;;
         *) return 1 ;;
     esac
     test -f "$frozen_manifest" && test ! -L "$frozen_manifest" || return 1
@@ -348,8 +380,8 @@ marker_count() {
 
 # Only the guest service's own post-run attestation counts. Native stdout and
 # command diagnostics have a different journal PID and may contain arbitrary text.
-native_assertion_count() {
-    LC_ALL=C awk -v wanted="OMARCHY_PRIVILEGE_LAB native_assertion $2" '
+guest_record_count() {
+    LC_ALL=C awk -v wanted="OMARCHY_PRIVILEGE_LAB $2" '
         {
             sub(/\r$/, "", $0)
             if ($0 !~ /^\[[^]]+\] omarchy-privilege-lab-guest\[[0-9]+\]: /) next
@@ -366,5 +398,32 @@ native_assertion_count() {
             }
         }
         END { if (beginnings == 1) print count + 0; else print 0 }
+    ' "$1"
+}
+
+native_assertion_count() {
+    guest_record_count "$1" "native_assertion $2"
+}
+
+guest_hash_value() {
+    LC_ALL=C awk -v prefix="OMARCHY_PRIVILEGE_LAB $2=" '
+        {
+            sub(/\r$/, "", $0)
+            if ($0 !~ /^\[[^]]+\] omarchy-privilege-lab-guest\[[0-9]+\]: /) next
+            line = $0
+            sub(/^\[[^]]+\] omarchy-privilege-lab-guest\[/, "", line)
+            pid = line
+            sub(/\].*$/, "", pid)
+            sub(/^[0-9]+\]: /, "", line)
+            if (line == "OMARCHY_PRIVILEGE_LAB proof_seed begin") {
+                guest_pid = pid
+                beginnings++
+            } else if (pid == guest_pid && index(line, prefix) == 1) {
+                value = substr(line, length(prefix) + 1)
+                if (value !~ /^[0-9a-f]{64}$/) invalid++
+                else { count++; found = value }
+            }
+        }
+        END { if (beginnings == 1 && count == 1 && invalid == 0) print found }
     ' "$1"
 }

@@ -224,6 +224,9 @@ _LIFECYCLE_EVIDENCE_FIELDS = _EVIDENCE_FIELDS | {
     "authority_lifecycle_seed_manifest_sha256",
     "authority_lifecycle_seed_iso_sha256",
     "authority_lifecycle_public_key_sha256",
+    "authority_lifecycle_death_profile_sha256",
+    "authority_lifecycle_deny_profile_sha256",
+    "authority_lifecycle_implicit_profile_sha256",
 }
 _PROOF_EVIDENCE_HASH_FIELDS = {
     "authority_source_manifest_sha256",
@@ -248,6 +251,9 @@ _PROOF_EVIDENCE_HASH_FIELDS = {
     "authority_lifecycle_seed_manifest_sha256",
     "authority_lifecycle_seed_iso_sha256",
     "authority_lifecycle_public_key_sha256",
+    "authority_lifecycle_death_profile_sha256",
+    "authority_lifecycle_deny_profile_sha256",
+    "authority_lifecycle_implicit_profile_sha256",
 }
 _SUITE_CHECKS = {
     "bootstrap": _BOOTSTRAP_CHECKS,
