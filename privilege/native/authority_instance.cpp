@@ -655,17 +655,29 @@ auto run_transition(const std::string_view operation, const ProfileManifest *con
 
 auto current_record() -> Result<RecordedInstance> {
     if (::geteuid() != 0) {
+        report_stage("record_euid");
         return std::unexpected{Error::denied};
     }
     auto mode = read_root_file(std::filesystem::path{mode_path});
-    if (!mode.has_value() || *mode != "enabled\n") {
+    if (!mode.has_value()) {
+        report_stage("record_mode_read");
+        return std::unexpected{Error::denied};
+    }
+    if (*mode != "enabled\n") {
+        report_stage("record_mode_value");
         return std::unexpected{Error::denied};
     }
     auto contents = read_root_file(std::filesystem::path{instance_path});
     if (!contents.has_value()) {
+        report_stage("record_instance_read");
         return std::unexpected{contents.error()};
     }
-    return parse_instance(*contents);
+    auto instance = parse_instance(*contents);
+    if (!instance.has_value()) {
+        report_stage("record_instance_parse");
+        return std::unexpected{instance.error()};
+    }
+    return instance;
 }
 
 } // namespace
@@ -697,7 +709,6 @@ auto activate_profile(const ProfileManifest &manifest) -> Result<AuthorityInstan
     }
     auto record = current_record();
     if (!record.has_value()) {
-        report_stage("activate_record_missing");
         return std::unexpected{Error::denied};
     }
     if (record->profile.value != recaptured->id.value) {
