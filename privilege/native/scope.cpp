@@ -76,6 +76,24 @@ class Descriptor final {
     int fd_;
 };
 
+class CreatedCgroup final {
+  public:
+    CreatedCgroup(const int parent, std::string name) : parent_{parent}, name_{std::move(name)} {}
+    CreatedCgroup(const CreatedCgroup &) = delete;
+    auto operator=(const CreatedCgroup &) -> CreatedCgroup & = delete;
+    ~CreatedCgroup() {
+        if (active_) {
+            (void)::unlinkat(parent_, name_.c_str(), AT_REMOVEDIR);
+        }
+    }
+    auto publish() noexcept -> void { active_ = false; }
+
+  private:
+    int parent_;
+    std::string name_;
+    bool active_{true};
+};
+
 struct ScopeRecord final {
     RequestId request;
     RouteId route;
@@ -569,13 +587,47 @@ auto terminate_process(const ProcessId pid) -> void {
     return false;
 }
 
+[[nodiscard]] auto account_groups(const passwd &requester) -> Result<std::vector<gid_t>> {
+    int count{};
+    (void)::getgrouplist(requester.pw_name, requester.pw_gid, nullptr, &count);
+    if (count < 1 || count > 64) {
+        return std::unexpected{Error::denied};
+    }
+    std::vector<gid_t> groups(static_cast<std::size_t>(count));
+    if (::getgrouplist(requester.pw_name, requester.pw_gid, groups.data(), &count) < 0 ||
+        count < 1 || count > 64) {
+        return std::unexpected{Error::denied};
+    }
+    groups.resize(static_cast<std::size_t>(count));
+    return groups;
+}
+
+[[nodiscard]] auto single_threaded() -> bool {
+    std::error_code error;
+    std::size_t count{};
+    for (std::filesystem::directory_iterator entry{"/proc/self/task", error};
+         !error && entry != std::filesystem::directory_iterator{}; entry.increment(error)) {
+        ++count;
+        if (count > 1U) {
+            return false;
+        }
+    }
+    return !error && count == 1U;
+}
+
+[[nodiscard]] auto authorized_route(const Route &route) -> bool {
+    return ::geteuid() == 0 && valid_id(route.id) && route.remaining_lifetime.count() > 0 &&
+           route.remaining_lifetime <= Limits::maximum_route_duration;
+}
+
 [[noreturn]] auto exec_scoped_child(const int gate_read, const int gate_write, const int ready_read,
                                     const int ready_write, const uid_t uid, const gid_t gid,
+                                    const std::vector<gid_t> &groups,
                                     const std::vector<char *> &arguments) -> void {
     (void)::close(gate_write);
     (void)::close(ready_read);
-    if (::setgroups(0, nullptr) != 0 || ::setgid(gid) != 0 || ::setuid(uid) != 0 ||
-        ::chdir("/") != 0) {
+    if (::setgroups(groups.size(), groups.data()) != 0 || ::setgid(gid) != 0 ||
+        ::setuid(uid) != 0 || ::chdir("/") != 0) {
         _exit(125);
     }
     const char ready_byte{'Y'};
@@ -588,6 +640,10 @@ auto terminate_process(const ProcessId pid) -> void {
         _exit(125);
     }
     (void)::close(gate_read);
+    // INVARIANT: all descriptors above stdio belong to the broker and none authorize the child.
+    if (::syscall(SYS_close_range, 3U, ~0U, 0U) != 0) {
+        _exit(125);
+    }
     char *const environment[] = {nullptr};
     (void)::execve(arguments.front(), arguments.data(), environment);
     _exit(127);
@@ -768,8 +824,7 @@ auto KernelPeer::receive(const int socket, const std::span<std::byte> payload)
 }
 
 auto launch_scope(const Route &route, const Argv &argv) -> Result<Scope> {
-    if (::geteuid() != 0 || !valid_id(route.id) || route.remaining_lifetime.count() <= 0 ||
-        route.remaining_lifetime > Limits::maximum_route_duration) {
+    if (!authorized_route(route)) {
         return std::unexpected{Error::denied};
     }
     auto command = argv_strings(argv);
@@ -784,6 +839,10 @@ auto launch_scope(const Route &route, const Argv &argv) -> Result<Scope> {
     if (requester == nullptr || requester->pw_uid != 1000U) {
         return std::unexpected{Error::denied};
     }
+    auto groups = account_groups(*requester);
+    if (!groups.has_value() || !single_threaded()) {
+        return std::unexpected{Error::denied};
+    }
     RequestId request{};
     if (::getrandom(request.value.data(), request.value.size(), 0) !=
         static_cast<ssize_t>(request.value.size())) {
@@ -793,6 +852,7 @@ auto launch_scope(const Route &route, const Argv &argv) -> Result<Scope> {
     if (::mkdirat(cgroups->get(), name.c_str(), 0700) != 0) {
         return std::unexpected{Error::unavailable};
     }
+    CreatedCgroup created_cgroup{cgroups->get(), name};
     Descriptor cgroup{
         ::openat(cgroups->get(), name.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)};
     struct stat cgroup_metadata{};
@@ -801,12 +861,15 @@ auto launch_scope(const Route &route, const Argv &argv) -> Result<Scope> {
         return std::unexpected{Error::denied};
     }
     std::array<int, 2> gate{};
-    std::array<int, 2> ready{};
-    if (::pipe2(gate.data(), O_CLOEXEC) != 0 || ::pipe2(ready.data(), O_CLOEXEC) != 0) {
+    if (::pipe2(gate.data(), O_CLOEXEC) != 0) {
         return std::unexpected{Error::unavailable};
     }
     Descriptor gate_read{gate[0]};
     const Descriptor gate_write{gate[1]};
+    std::array<int, 2> ready{};
+    if (::pipe2(ready.data(), O_CLOEXEC) != 0) {
+        return std::unexpected{Error::unavailable};
+    }
     const Descriptor ready_read{ready[0]};
     Descriptor ready_write{ready[1]};
     std::vector<char *> arguments;
@@ -821,7 +884,7 @@ auto launch_scope(const Route &route, const Argv &argv) -> Result<Scope> {
     }
     if (child == 0) {
         exec_scoped_child(gate_read.get(), gate_write.get(), ready_read.get(), ready_write.get(),
-                          requester->pw_uid, requester->pw_gid, arguments);
+                          requester->pw_uid, requester->pw_gid, *groups, arguments);
     }
     gate_read.reset();
     ready_write.reset();
@@ -873,6 +936,7 @@ auto launch_scope(const Route &route, const Argv &argv) -> Result<Scope> {
         (void)::waitpid(child, nullptr, 0);
         return std::unexpected{Error::unavailable};
     }
+    created_cgroup.publish();
     {
         auto &registry = scope_registry();
         const std::scoped_lock lock{registry.mutex};

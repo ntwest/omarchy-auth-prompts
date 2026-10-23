@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <asm-generic/socket.h>
+#include <atomic>
 #include <bits/types/struct_iovec.h>
 #include <cerrno>
 #include <charconv>
@@ -19,6 +20,7 @@
 #include <iostream>
 #include <poll.h>
 #include <pwd.h>
+#include <stop_token>
 #include <string>
 #include <string_view>
 #include <sys/poll.h>
@@ -29,6 +31,7 @@
 #include <sys/un.h>
 #include <sys/wait.h>
 #include <system_error>
+#include <thread>
 #include <unistd.h>
 #include <utility>
 
@@ -38,6 +41,7 @@ namespace {
 
 constexpr std::string_view socket_path{"/run/omarchy-privilege/broker.sock"};
 constexpr std::string_view self_path{"/usr/local/libexec/privilege_scope_suite"};
+constexpr int private_broker_descriptor{198};
 
 [[nodiscard]] auto guest_root() -> bool {
     std::ifstream marker{"/etc/omarchy-privilege-lab-guest"};
@@ -51,6 +55,16 @@ constexpr std::string_view self_path{"/usr/local/libexec/privilege_scope_suite"}
 
 auto emit(const std::string_view name) -> void {
     std::cout << "OMARCHY_PRIVILEGE_LAB " << name << " passed\n";
+}
+
+[[nodiscard]] auto fail(const std::string_view stage) -> bool {
+    std::cerr << "scope_stage " << stage << " failed\n";
+    return false;
+}
+
+[[nodiscard]] auto fixture_fail(const std::string_view stage) -> int {
+    std::cerr << "scope_stage install." << stage << " failed errno=" << errno << '\n';
+    return -1;
 }
 
 auto terminate_process(const privilege::ProcessId pid) -> void {
@@ -82,6 +96,7 @@ auto terminate_process(const privilege::ProcessId pid) -> void {
 [[nodiscard]] auto send_packet(const char message, const int transferred = -1) -> int {
     const int socket = ::socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
     if (socket < 0) {
+        std::cerr << "scope_stage sender.socket failed errno=" << errno << '\n';
         return EXIT_FAILURE;
     }
     sockaddr_un address{};
@@ -90,11 +105,13 @@ auto terminate_process(const privilege::ProcessId pid) -> void {
     // INVARIANT: sockaddr_un begins with sa_family_t and the path fits sun_path.
     const auto *const socket_address = reinterpret_cast<const sockaddr *>(&address);
     if (::connect(socket, socket_address, sizeof(address)) != 0) {
+        std::cerr << "scope_stage sender.connect failed errno=" << errno << '\n';
         (void)::close(socket);
         return EXIT_FAILURE;
     }
     char ready{};
     if (::recv(socket, &ready, 1U, 0) != 1 || ready != 'R') {
+        std::cerr << "scope_stage sender.ready failed errno=" << errno << '\n';
         (void)::close(socket);
         return EXIT_FAILURE;
     }
@@ -114,10 +131,12 @@ auto terminate_process(const privilege::ProcessId pid) -> void {
         // INVARIANT: cmsg_len and destination both hold exactly one int descriptor.
         std::memcpy(CMSG_DATA(ancillary), &transferred, sizeof(int));
         if (::sendmsg(socket, &packet, 0) != 1) {
+            std::cerr << "scope_stage sender.sendmsg failed errno=" << errno << '\n';
             (void)::close(socket);
             return EXIT_FAILURE;
         }
     } else if (::send(socket, &message, 1U, 0) != 1) {
+        std::cerr << "scope_stage sender.send failed errno=" << errno << '\n';
         (void)::close(socket);
         return EXIT_FAILURE;
     }
@@ -131,8 +150,13 @@ auto terminate_process(const privilege::ProcessId pid) -> void {
 }
 
 [[nodiscard]] auto sender() -> int {
+    if (::fcntl(private_broker_descriptor, F_GETFD) >= 0 || errno != EBADF) {
+        std::cerr << "scope_stage sender.inherited_private_fd failed\n";
+        return EXIT_FAILURE;
+    }
     const auto grandchild = ::fork();
     if (grandchild < 0) {
+        std::cerr << "scope_stage sender.fork failed errno=" << errno << '\n';
         return EXIT_FAILURE;
     }
     return send_packet(grandchild == 0 ? 'G' : 'C');
@@ -179,8 +203,8 @@ auto terminate_process(const privilege::ProcessId pid) -> void {
 
 [[nodiscard]] auto sibling(const int copied_cgroup_descriptor) -> int {
     const auto *const requester = ::getpwnam("ntw");
-    if (requester == nullptr || ::setgroups(0, nullptr) != 0 || ::setgid(requester->pw_gid) != 0 ||
-        ::setuid(requester->pw_uid) != 0) {
+    if (requester == nullptr || ::initgroups(requester->pw_name, requester->pw_gid) != 0 ||
+        ::setgid(requester->pw_gid) != 0 || ::setuid(requester->pw_uid) != 0) {
         return EXIT_FAILURE;
     }
     const int descriptor_flags = ::fcntl(copied_cgroup_descriptor, F_GETFD);
@@ -190,7 +214,12 @@ auto terminate_process(const privilege::ProcessId pid) -> void {
     char program_name[] = "privilege_scope_suite";
     char operation[] = "sibling";
     std::string descriptor_text = std::to_string(copied_cgroup_descriptor);
-    char *const arguments[] = {program_name, operation, descriptor_text.data(), nullptr};
+    char *const arguments[] = {
+        program_name,
+        operation,
+        descriptor_text.data(),
+        nullptr,
+    };
     char forged_uid[] = "SUDO_UID=0";
     char forged_route[] = "OMARCHY_PRIVILEGE_ROUTE=forged";
     char *const environment[] = {forged_uid, forged_route, nullptr};
@@ -249,7 +278,7 @@ auto terminate_process(const privilege::ProcessId pid) -> void {
     if (::chmod(state.c_str(), 0700) != 0 || ::chmod((state / "scopes").c_str(), 0700) != 0 ||
         ::chmod(config.c_str(), 0700) != 0 || ::chmod(runtime.c_str(), 0750) != 0 ||
         ::chmod(cgroup.c_str(), 0700) != 0) {
-        return -1;
+        return fixture_fail("permissions");
     }
     std::ofstream const nobackup{state / ".nobackup"};
     std::ofstream const scope_nobackup{state / "scopes/.nobackup"};
@@ -260,18 +289,18 @@ auto terminate_process(const privilege::ProcessId pid) -> void {
     installed.close();
     mode.close();
     if (!nobackup || !scope_nobackup || !installed || !mode) {
-        return -1;
+        return fixture_fail("state_files");
     }
     const auto *const wheel = ::getgrnam("wheel");
     if (wheel == nullptr) {
-        return -1;
+        return fixture_fail("wheel_lookup");
     }
     if (::chown(runtime.c_str(), 0, wheel->gr_gid) != 0) {
-        return -1;
+        return fixture_fail("runtime_owner");
     }
     const int listener = ::socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
     if (listener < 0 || !privilege::KernelPeer::enable_capture(listener).has_value()) {
-        return -1;
+        return fixture_fail("listener_capture");
     }
     (void)::unlink(std::string{socket_path}.c_str());
     sockaddr_un address{};
@@ -283,7 +312,7 @@ auto terminate_process(const privilege::ProcessId pid) -> void {
         ::chown(std::string{socket_path}.c_str(), 0, wheel->gr_gid) != 0 ||
         ::chmod(std::string{socket_path}.c_str(), 0660) != 0 || ::listen(listener, 64) != 0) {
         (void)::close(listener);
-        return -1;
+        return fixture_fail("listener_bind");
     }
     return listener;
 }
@@ -293,13 +322,16 @@ auto terminate_process(const privilege::ProcessId pid) -> void {
     for (int attempts{}; attempts < 8; ++attempts) {
         pollfd event{.fd = listener, .events = POLLIN, .revents = 0};
         if (::poll(&event, 1, 3000) != 1) {
+            (void)fail("accept.poll");
             return std::unexpected{privilege::Error::unavailable};
         }
         const int connection = ::accept4(listener, nullptr, nullptr, SOCK_CLOEXEC);
         if (connection < 0) {
+            (void)fail("accept.connection");
             return std::unexpected{privilege::Error::unavailable};
         }
         if (!privilege::KernelPeer::enable_capture(connection).has_value()) {
+            (void)fail("accept.capture");
             (void)::close(connection);
             return std::unexpected{privilege::Error::unavailable};
         }
@@ -315,20 +347,22 @@ auto terminate_process(const privilege::ProcessId pid) -> void {
                 std::move(received->first),
                 static_cast<char>(std::to_integer<unsigned char>(buffer.front()))};
         }
+        (void)fail("accept.message");
     }
+    (void)fail("accept.attempts");
     return std::unexpected{privilege::Error::unavailable};
 }
 
 [[nodiscard]] auto restart_refusal(const int listener) -> bool {
     std::array<int, 2> channel{};
     if (::pipe2(channel.data(), O_CLOEXEC) != 0) {
-        return false;
+        return fail("restart.pipe");
     }
     const auto holder = ::fork();
     if (holder < 0) {
         (void)::close(channel[0]);
         (void)::close(channel[1]);
-        return false;
+        return fail("restart.fork");
     }
     if (holder == 0) {
         (void)::close(channel[0]);
@@ -337,6 +371,10 @@ auto terminate_process(const privilege::ProcessId pid) -> void {
         route.remaining_lifetime = std::chrono::seconds{90};
         const privilege::Argv command{bytes(self_path), bytes("sender")};
         const auto scope = privilege::launch_scope(route, command);
+        if (!scope.has_value()) {
+            std::cerr << "scope_stage restart.launch failed error="
+                      << static_cast<int>(scope.error()) << '\n';
+        }
         if (!scope.has_value() ||
             ::write(channel[1], scope->request_id.value.data(), scope->request_id.value.size()) !=
                 static_cast<ssize_t>(scope->request_id.value.size())) {
@@ -351,25 +389,25 @@ auto terminate_process(const privilege::ProcessId pid) -> void {
     int holder_status{};
     if (!std::cmp_equal(count, request.value.size()) ||
         ::waitpid(holder, &holder_status, 0) != holder || holder_status != 0) {
-        return false;
+        return fail("restart.child_report");
     }
     auto first = accept_sender(listener);
     auto second = accept_sender(listener);
     if (!first.has_value() || !second.has_value() || first->second == second->second) {
-        return false;
+        return fail("restart.accept_sender");
     }
     const auto refused_first = privilege::classify_caller(first->first);
     const auto refused_second = privilege::classify_caller(second->first);
     if (!refused_first.has_value() || !refused_second.has_value() ||
         refused_first->disposition != privilege::ScopeDisposition::refuse ||
         refused_second->disposition != privilege::ScopeDisposition::refuse) {
-        return false;
+        return fail("restart.classify_refusal");
     }
     const auto closed = privilege::close_scope(request);
     const auto local = privilege::classify_caller(first->first);
     if (!closed.has_value() || !local.has_value() ||
         local->disposition != privilege::ScopeDisposition::local) {
-        return false;
+        return fail("restart.close_or_local");
     }
     terminate_process(first->first.process().pid);
     terminate_process(second->first.process().pid);
@@ -442,14 +480,52 @@ auto terminate_process(const privilege::ProcessId pid) -> void {
     return true;
 }
 
-[[nodiscard]] auto run() -> bool {
+[[nodiscard]] auto multithreaded_launch_refused() -> bool {
+    privilege::Route route{};
+    route.id.value.front() = std::byte{3U};
+    route.remaining_lifetime = std::chrono::seconds{90};
+    const privilege::Argv command{bytes(self_path), bytes("sender")};
+    std::atomic_bool thread_running{true};
+    std::jthread extra_thread{[&thread_running](const std::stop_token &stop) {
+        while (thread_running.load() && !stop.stop_requested()) {
+            std::this_thread::sleep_for(std::chrono::milliseconds{1});
+        }
+    }};
+    const auto result = privilege::launch_scope(route, command);
+    thread_running.store(false);
+    extra_thread.join();
+    return !result.has_value() && result.error() == privilege::Error::denied;
+}
+
+[[nodiscard]] auto prepared_listener() -> int {
     const int listener = install_fixture();
+    if (listener < 0) {
+        (void)fail("install_fixture");
+        return -1;
+    }
+    // The root listener is deliberately inheritable so the scoped child must
+    // close it itself.
+    if (::dup3(listener, private_broker_descriptor, 0) != private_broker_descriptor) {
+        (void)fail("private_descriptor_fixture");
+        (void)::close(listener);
+        return -1;
+    }
+    if (!multithreaded_launch_refused()) {
+        (void)fail("multithreaded_launch_refused");
+        (void)::close(listener);
+        return -1;
+    }
+    return listener;
+}
+
+[[nodiscard]] auto run() -> bool {
+    const int listener = prepared_listener();
     if (listener < 0) {
         return false;
     }
     if (!restart_refusal(listener)) {
         (void)::close(listener);
-        return false;
+        return fail("restart_refusal");
     }
     privilege::Route route{};
     route.id.value.front() = std::byte{1U};
@@ -458,15 +534,16 @@ auto terminate_process(const privilege::ProcessId pid) -> void {
     auto scope = privilege::launch_scope(route, command);
     if (!scope.has_value()) {
         (void)::close(listener);
-        return false;
+        std::cerr << "scope_stage primary.launch error=" << static_cast<int>(scope.error()) << '\n';
+        return fail("primary.launch");
     }
     if (!privilege::verify_scope(*scope).has_value()) {
-        return false;
+        return fail("primary.verify");
     }
     auto forged = *scope;
     forged.cgroup_identity += 1U;
     if (privilege::verify_scope(forged).has_value()) {
-        return false;
+        return fail("primary.forgery");
     }
     auto first = accept_sender(listener);
     auto second = accept_sender(listener);
@@ -474,7 +551,7 @@ auto terminate_process(const privilege::ProcessId pid) -> void {
         terminate_process(scope->launcher.pid);
         (void)::waitpid(scope->launcher.pid, nullptr, 0);
         (void)::close(listener);
-        return false;
+        return fail("primary.accept_sender");
     }
     const privilege::KernelPeer &child = first->second == 'C' ? first->first : second->first;
     const privilege::KernelPeer &grandchild = first->second == 'G' ? first->first : second->first;
@@ -488,38 +565,38 @@ auto terminate_process(const privilege::ProcessId pid) -> void {
         grandchild_remote->route_id->value != route.id.value ||
         child.process().pid != scope->launcher.pid ||
         grandchild.process().pid == scope->launcher.pid) {
-        return false;
+        return fail("primary.classify_descendants");
     }
     emit("child_and_grandchild_remain_remote");
     const auto closed_fds_remote = privilege::classify_caller(grandchild);
     if (!closed_fds_remote.has_value() ||
         closed_fds_remote->disposition != privilege::ScopeDisposition::remote) {
-        return false;
+        return fail("primary.closed_fds");
     }
     emit("closed_descriptors_remain_remote");
     auto sibling_message = sibling_proof(listener, *scope);
     if (!sibling_message.has_value() || !mode_refusal(grandchild)) {
-        return false;
+        return fail(!sibling_message.has_value() ? "primary.sibling" : "primary.mode");
     }
     terminate_process(scope->launcher.pid);
     (void)::waitpid(scope->launcher.pid, nullptr, 0);
     const auto reparented_remote = privilege::classify_caller(grandchild);
     if (!reparented_remote.has_value() ||
         reparented_remote->disposition != privilege::ScopeDisposition::remote) {
-        return false;
+        return fail("primary.reparented");
     }
     emit("reparented_descendant_remains_remote");
     const auto closed = privilege::close_scope(scope->request_id);
     const auto local = privilege::classify_caller(grandchild);
     if (!closed.has_value() || !local.has_value() ||
         local->disposition != privilege::ScopeDisposition::local) {
-        return false;
+        return fail("primary.closure");
     }
     emit("explicit_closure_restores_local");
     const auto sibling_after_closure = privilege::classify_caller(sibling_message->second);
     if (!sibling_after_closure.has_value() ||
         sibling_after_closure->disposition != privilege::ScopeDisposition::local) {
-        return false;
+        return fail("primary.sibling_after_closure");
     }
     (void)::unlink(std::string{socket_path}.c_str());
     const auto unavailable_scope = privilege::classify_caller(grandchild);
@@ -527,12 +604,13 @@ auto terminate_process(const privilege::ProcessId pid) -> void {
     if (!unavailable_scope.has_value() || !unavailable_sibling.has_value() ||
         unavailable_scope->disposition != privilege::ScopeDisposition::refuse ||
         unavailable_sibling->disposition != privilege::ScopeDisposition::refuse) {
-        return false;
+        return fail("primary.broker_unavailable");
     }
     emit("broker_unavailable_never_falls_back");
     terminate_process(grandchild.process().pid);
     terminate_process(sibling_message->first);
     (void)::waitpid(sibling_message->first, nullptr, 0);
+    (void)::close(private_broker_descriptor);
     (void)::close(listener);
     return true;
 }

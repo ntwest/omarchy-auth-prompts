@@ -290,8 +290,8 @@ auto write_u32(std::array<std::uint8_t, record_size> &data, const std::size_t of
 
 } // namespace
 
-OutcomeStore::OutcomeStore(const int directory_descriptor) noexcept
-    : directory_descriptor_{directory_descriptor} {}
+OutcomeStore::OutcomeStore(const VerifiedDirectory directory) noexcept
+    : directory_descriptor_{directory.descriptor} {}
 
 OutcomeStore::~OutcomeStore() { (void)::close(directory_descriptor_); }
 
@@ -304,7 +304,9 @@ auto OutcomeStore::open(const std::filesystem::path &root)
     if (::flock(directory->get(), LOCK_EX | LOCK_NB) != 0) {
         return std::unexpected{Error::unavailable};
     }
-    return std::unique_ptr<OutcomeStore>{new OutcomeStore{directory->release()}};
+    auto store = std::make_unique<OutcomeStore>(VerifiedDirectory{directory->get()});
+    (void)directory->release();
+    return store;
 }
 
 auto OutcomeStore::record_prepared(const RequestId &id) -> Result<void> {

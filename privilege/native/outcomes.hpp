@@ -9,9 +9,17 @@
 namespace omarchy::privilege {
 
 class OutcomeStore final {
+  private:
+    struct VerifiedDirectory final {
+        int descriptor;
+    };
+
   public:
     [[nodiscard]] static auto open(const std::filesystem::path &root)
         -> Result<std::unique_ptr<OutcomeStore>>;
+
+    // Only open() can construct the private proof token after validating the directory.
+    explicit OutcomeStore(VerifiedDirectory directory) noexcept;
 
     OutcomeStore(const OutcomeStore &) = delete;
     auto operator=(const OutcomeStore &) -> OutcomeStore & = delete;
@@ -27,8 +35,6 @@ class OutcomeStore final {
     [[nodiscard]] auto query(const RequestId &id) -> Result<ExecutionResult>;
 
   private:
-    explicit OutcomeStore(int directory_descriptor) noexcept;
-
     int directory_descriptor_;
     std::mutex mutex_;
 };
