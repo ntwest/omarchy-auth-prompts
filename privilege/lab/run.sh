@@ -371,9 +371,10 @@ if [[ $suite == scope || $suite == authority || $suite == authority-one ]]; then
     fi
     native_passed=true
     native_json=''
-    for check in "${native_checks[@]}"; do
+    for index in "${!native_checks[@]}"; do
+        check=${native_checks[$index]}
         value=false
-        if [[ $suite == authority-one ]]; then
+        if [[ $suite == authority-one || ( $suite == authority && $index -ge 6 ) ]]; then
             if [[ $(native_assertion_count "$serial" "$check passed") -eq 1 ]]; then value=true; fi
         elif [[ $(marker_count "$serial" "$check passed") -eq 1 ]]; then
             value=true

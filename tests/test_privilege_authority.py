@@ -173,7 +173,7 @@ def test_authority_one_relay_requires_exact_native_fd_records(tmp_path: Path) ->
         "unrelated_turn_sender_rejected",
     )
     original = "".join(f"OMARCHY_PRIVILEGE_LAB {name} passed\n" for name in checks)
-    command = 'source "$1"; authority_one_relay_native_assertions "$2"'
+    command = 'source "$1"; authority_relay_native_assertions authority-one "$2"'
     marker_file.write_text(original)
     accepted = subprocess.run(
         ["bash", "-c", command, "bash", str(functions), str(marker_file)],
@@ -199,6 +199,70 @@ def test_authority_one_relay_requires_exact_native_fd_records(tmp_path: Path) ->
         )
         assert rejected.returncode != 0
         assert rejected.stdout == ""
+
+
+def test_full_authority_fd3_relay_requires_every_host_authority_check(tmp_path: Path) -> None:
+    """Full authority uses the same FD3 channel and its exact host check set."""
+    (tmp_path / ".nobackup").touch()
+    repository = Path(__file__).resolve().parent.parent
+    guest = (repository / "privilege/lab/guest-run.sh").read_text()
+    runner = (repository / "privilege/lab/run.sh").read_text()
+    functions = tmp_path / "guest-functions.sh"
+    functions.write_text(guest.split('\ncase "${1:-}" in\n', maxsplit=1)[0])
+    full_checks = re.search(
+        r"    else\n        native_checks\+=\(\n(?P<checks>.*?)\n        \)\n    fi",
+        runner,
+        re.DOTALL,
+    )
+    assert full_checks is not None
+    checks = full_checks.group("checks").split()
+    assert "cross_job_cookie_rejected" in checks
+    assert "seat_death_after_commit_closes_resources" in checks
+    marker_file = tmp_path / "full-native-markers"
+    original = "".join(f"OMARCHY_PRIVILEGE_LAB {name} passed\n" for name in checks)
+    marker_file.write_text(original)
+    command = 'source "$1"; authority_relay_native_assertions authority "$2"'
+    accepted = subprocess.run(
+        ["bash", "-c", command, "bash", str(functions), str(marker_file)],
+        capture_output=True,
+        check=False,
+        text=True,
+    )
+    assert accepted.returncode == 0, accepted.stderr
+    assert set(accepted.stdout.splitlines()) == {
+        f"OMARCHY_PRIVILEGE_LAB native_assertion {name} passed" for name in checks
+    }
+    marker_file.write_text(original.replace("OMARCHY_PRIVILEGE_LAB cross_job_cookie_rejected passed\n", ""))
+    rejected = subprocess.run(
+        ["bash", "-c", command, "bash", str(functions), str(marker_file)],
+        capture_output=True,
+        check=False,
+        text=True,
+    )
+    assert rejected.returncode != 0
+    assert rejected.stdout == ""
+
+
+def test_full_authority_serial_rejects_child_stdout_marker(tmp_path: Path) -> None:
+    """A full-suite authority marker from a child PID cannot count."""
+    (tmp_path / ".nobackup").touch()
+    serial = tmp_path / "authority.log"
+    serial.write_text(
+        "[ 1.0] omarchy-privilege-lab-guest[200]: OMARCHY_PRIVILEGE_LAB proof_seed begin\n"
+        "[ 1.1] omarchy-privilege-lab-guest[201]: OMARCHY_PRIVILEGE_LAB "
+        "native_assertion cross_job_cookie_rejected passed\n",
+        encoding="utf-8",
+    )
+    source = Path(__file__).resolve().parent.parent / "privilege/lab/provenance.sh"
+    result = subprocess.run(
+        ["bash", "-c", 'source "$1"; native_assertion_count "$2" "cross_job_cookie_rejected passed"',
+         "bash", str(source), str(serial)],
+        capture_output=True,
+        check=False,
+        text=True,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == "0\n"
 
 
 def test_fake_sk_signature_verifies_with_reviewed_production_helper(tmp_path: Path) -> None:

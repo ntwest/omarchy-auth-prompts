@@ -360,13 +360,41 @@ authority_one() {
     authority true
 }
 
-authority_one_relay_native_assertions() {
-    local source=$1 check count
-    local -a checks=(
-        root_sender_subject_uid_accepted real_uid_and_environment command_cwd_is_root
-        fd9_released_at_command_start target_turn_blocks_then_releases_during_command
-        unrelated_turn_sender_rejected
-    )
+authority_relay_native_assertions() {
+    local suite=$1 source=$2 check count
+    local -a checks
+    case $suite in
+        authority-one)
+            checks=(
+                root_sender_subject_uid_accepted real_uid_and_environment command_cwd_is_root
+                fd9_released_at_command_start target_turn_blocks_then_releases_during_command
+                unrelated_turn_sender_rejected
+            )
+            ;;
+        authority)
+            checks=(
+                root_sender_subject_uid_accepted real_uid_and_environment command_cwd_is_root
+                fd9_released_at_command_start target_turn_blocks_then_releases_during_command
+                unrelated_turn_sender_rejected
+                two_jobs_one_scope_fresh_ids old_receipt_refused_for_new_job
+                second_fresh_approval_required disallowed_identity_rejected
+                relative_path_refused unsupported_form_refused writable_executable_refused
+                writable_ancestor_refused invalid_permissions_refused
+                executable_replacement_refused non_root_response_sender_rejected
+                uid_zero_response_subject_rejected cross_job_cookie_rejected
+                agent_death_has_no_fallback native_denial_preserved
+                implicit_authorization_requires_approval ptrace_attempt_refused
+                memory_write_attempt_refused pid_reuse_refused
+                cancel_before_commit_is_not_started seat_lock_before_commit_refuses
+                disconnect_before_commit_refuses expiry_before_commit_refuses
+                simultaneous_reverse_routes_no_deadlock
+                seat_death_before_commit_closes_resources
+                seat_death_after_commit_closes_resources
+                post_commit_cancel_never_promises_nonexecution
+            )
+            ;;
+        *) return 1 ;;
+    esac
     test -f "$source" || return 1
     test "$(wc -l <"$source")" -eq "${#checks[@]}" || return 1
     for check in "${checks[@]}"; do
@@ -386,7 +414,7 @@ authority() {
     local enrollment=/etc/omarchy-privilege/authority-enrollment-v1
     local review=/etc/omarchy-privilege/authority-review-v1
     local administrator_enrollment=/etc/omarchy-privilege/administrator-enrollment-v1
-    local directory target relative symlink target_path source_digest review_digest listener_pid native_status marker_file
+    local directory target relative symlink target_path source_digest review_digest listener_pid native_status marker_file marker_suite
     require_lab_guest
     test "$(id -u ntw)" = 1000
     if [[ $one_request == true ]]; then
@@ -532,9 +560,11 @@ PY
         wait "$listener_pid" || true
         return 1
     fi
-    if [[ $one_request == true ]] && ! authority_one_relay_native_assertions /proc/self/fd/3; then
+    marker_suite=authority
+    if [[ $one_request == true ]]; then marker_suite=authority-one; fi
+    if ! authority_relay_native_assertions "$marker_suite" /proc/self/fd/3; then
         exec 3>&-
-        printf 'authority-one native FD3 marker channel was incomplete or malformed\n' >&2
+        printf '%s native FD3 marker channel was incomplete or malformed\n' "$marker_suite" >&2
         kill "$listener_pid" || true
         wait "$listener_pid" || true
         return 1
