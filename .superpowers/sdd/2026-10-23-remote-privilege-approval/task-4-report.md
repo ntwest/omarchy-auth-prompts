@@ -56,3 +56,23 @@ exit 64
 Review fix round three preserves opaque protocol bytes. The helper accepts a non-UTF-8 broker boot identity in a complete signed frame, because codec rules permit any non-NUL bytes in that identity. It applies strict UTF-8 only to stock-pkexec display strings: argv, executable path, working directory, and environment policy. New real fake-provider tests reject overlong and surrogate UTF-8 argv before either descriptor read, as well as the existing valid-euro-sign display split. A fake SK enrolled with `ssh:wrong-application-v1`, signed with both flags and the approval namespace, is rejected by the approval verifier independently of key mismatch.
 
 Fresh `review13` proof and `review14-production` artifacts passed their `artifacts.sha256` manifests. The proof run passed 29 focused checks. The guest selector for `enrolled_sk_application_verified` now runs the exact wrong-application rejection test, and the UTF-8 marker runs all three pre-PIN cases.
+
+```text
+privilege/crypto/build.sh --mode proof --source .seat-agent-build/upstream/openssh-10.6p1 --output .privilege-build/crypto/review13
+patching file Makefile.in
+OMARCHY_AUTH_PROMPTS_TEST=1 OMARCHY_PRIVILEGE_CRYPTO_PROOF=.privilege-build/crypto/review13 uv run pytest -q tests/test_privilege_protocol.py tests/test_privilege_crypto.py
+29 passed in 0.28s
+privilege/crypto/build.sh --mode production --source .seat-agent-build/upstream/openssh-10.6p1 --output .privilege-build/crypto/review14-production
+patching file Makefile.in
+sha256sum -c .privilege-build/crypto/review13/artifacts.sha256
+4 artifacts OK
+sha256sum -c .privilege-build/crypto/review14-production/artifacts.sha256
+4 artifacts OK
+uvx ruff check lib/privilege_protocol.py tests/test_privilege_protocol.py tests/test_privilege_crypto.py
+All checks passed!
+uvx basedpyright lib/privilege_protocol.py tests/test_privilege_protocol.py tests/test_privilege_crypto.py
+0 errors, 0 warnings, 0 notes
+privilege/native/gate.sh all
+100% tests passed, 3 tests passed
+bash -n privilege/crypto/build.sh privilege/crypto/crypto_suite.sh
+```
