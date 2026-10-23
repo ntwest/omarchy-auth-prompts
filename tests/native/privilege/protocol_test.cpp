@@ -146,6 +146,11 @@ auto main() -> int {
     if (privilege::decode_challenge(trailing).has_value()) {
         return 1;
     }
+    auto too_large_deadline = *encoded;
+    too_large_deadline.at(98U) = std::byte{0x80};
+    if (privilege::decode_challenge(too_large_deadline).has_value()) {
+        return 1;
+    }
     auto invalid_argument = original;
     invalid_argument.invocation.argv.front().push_back(std::byte{0});
     if (privilege::encode_challenge(invalid_argument).has_value()) {

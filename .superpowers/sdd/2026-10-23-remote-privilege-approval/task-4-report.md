@@ -35,4 +35,20 @@ privilege/crypto/build.sh --mode production --source .seat-agent-build/upstream/
 {"version":1,"proof_provider":false,"offline_verify":true}
 ```
 
-Compiled-artifact inspection also found neither `sshsig_signb` nor `sshkey_load_private` in `review5/privilege-verify`; both symbols are present in the separately compiled signing binaries. A production helper run with a valid canonical approval frame, `/tmp/sk-dummy.so`, and live admission/PIN descriptor bytes returned failure while both descriptor bytes remained unread. That proves production rejects the unapproved provider before credential consumption or handle loading.
+The earlier `review5` symbol statement is retracted. A fresh verifier is role-locked at its compiled command-entry source, but `nm` still reports `sshsig_signb` and `sshkey_load_private` because the OpenSSH static objects also contain those library functions. The valid artifact proof is therefore behavioral: the separately compiled verifier rejects the signing argument shape with exit 64, while the signing binary accepts only its approval command shape. The guest suite tests that rejection directly; it does not claim an absent linked-library symbol.
+
+Review fix round two used fresh `review11` proof and `review12-production` artifacts after every source change. The proof matrix passed 26 focused checks. It now rejects a deadline above `INT64_MAX` in Python and native signing before either descriptor read, validates strict UTF-8 including overlong sequences, surrogate values, and display-prefix truncation, and validates each required signed text field before credentials. The display-boundary proof uses an otherwise valid frame containing a complete euro sign split at the 256-byte stock display prefix, then proves both descriptor bytes remain unread. The guest adapter emits each named marker only after the corresponding focused assertion or production-artifact check, rather than using a success loop.
+
+```text
+privilege/crypto/build.sh --mode proof --source .seat-agent-build/upstream/openssh-10.6p1 --output .privilege-build/crypto/review11
+OMARCHY_AUTH_PROMPTS_TEST=1 OMARCHY_PRIVILEGE_CRYPTO_PROOF=.privilege-build/crypto/review11 uv run pytest -q tests/test_privilege_protocol.py tests/test_privilege_crypto.py
+26 passed in 0.22s
+privilege/crypto/build.sh --mode production --source .seat-agent-build/upstream/openssh-10.6p1 --output .privilege-build/crypto/review12-production
+review11 proof manifest recipe_sha256: 800e4fda798be97e8ca5d4c581846fbb32e6cb0c2c041b8164c43171fc83c071
+review11 proof_provider: true
+review12-production proof_provider: false
+nm review11/privilege-verify | rg 'sshsig_signb|sshkey_load_private'
+linked OpenSSH symbols present; no absent-symbol claim made
+review11/privilege-verify --purpose approval --handle /nonexistent --provider builtin --admission-fd 3 --pin-fd 4 </dev/null
+exit 64
+```

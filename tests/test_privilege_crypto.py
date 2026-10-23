@@ -51,7 +51,9 @@ def _sshsig_raw(path: Path) -> bytes:
     return base64.b64decode(encoded, validate=True)
 
 
-def _challenge_frame(purpose: BrokerPurpose) -> bytes:
+def _challenge_frame(
+    purpose: BrokerPurpose, argv: tuple[bytes, ...] = (b"/usr/bin/id",)
+) -> bytes:
     """Return a complete canonical signing request for the native helper."""
     return encode_challenge(
         Challenge(
@@ -73,7 +75,7 @@ def _challenge_frame(purpose: BrokerPurpose) -> bytes:
             selected_key=b"selected",
             administrator_policy=b"policy",
             invocation=Invocation(
-                argv=(b"/usr/bin/id",),
+                argv=argv,
                 executable_path=b"/usr/bin/id",
                 executable_identity=b"dev:ino",
                 working_directory=b"/",
@@ -259,13 +261,16 @@ def test_fake_provider_privilege_sign_consumes_admission_and_pin_before_one_sign
     assert refused.returncode != 0
 
 
-def test_invalid_utf8_display_frame_leaves_admission_and_pin_unread(tmp_path: Path) -> None:
+def test_utf8_character_split_by_stock_display_leaves_credentials_unread(
+    tmp_path: Path,
+) -> None:
     """A stock-pkexec display failure must precede each credential descriptor read."""
     proof = Path(os.environ.get("OMARCHY_PRIVILEGE_CRYPTO_PROOF", "")).resolve()
     if not proof.is_dir():
         pytest.skip("set OMARCHY_PRIVILEGE_CRYPTO_PROOF to run the fake-provider proof")
-    invalid = _challenge_frame(BrokerPurpose.APPROVAL).replace(
-        b"/usr/bin/id", b"\xff" * len(b"/usr/bin/id"), 1
+    invalid = _challenge_frame(
+        BrokerPurpose.APPROVAL,
+        (b"/usr/bin/id", b"x" * 243 + "€".encode()),
     )
     admission_fd, _ = _pipe(b"A")
     pin_fd, _ = _pipe(b"1234")
@@ -282,6 +287,34 @@ def test_invalid_utf8_display_frame_leaves_admission_and_pin_unread(tmp_path: Pa
             str(admission_fd),
             "--pin-fd",
             str(pin_fd),
+        ],
+        input=invalid,
+        capture_output=True,
+        check=False,
+        pass_fds=(admission_fd, pin_fd),
+    )
+    assert refused.returncode != 0
+    assert os.read(admission_fd, 1) == b"A"
+    assert os.read(pin_fd, 4) == b"1234"
+    os.close(admission_fd)
+    os.close(pin_fd)
+
+
+def test_deadline_above_int64_leaves_credentials_unread(tmp_path: Path) -> None:
+    """An unrepresentable signed deadline must fail before credential reads."""
+    proof = Path(os.environ.get("OMARCHY_PRIVILEGE_CRYPTO_PROOF", "")).resolve()
+    if not proof.is_dir():
+        pytest.skip("set OMARCHY_PRIVILEGE_CRYPTO_PROOF to run the fake-provider proof")
+    invalid = bytearray(_challenge_frame(BrokerPurpose.APPROVAL))
+    invalid[89:97] = (2**63).to_bytes(8, "big")
+    admission_fd, _ = _pipe(b"A")
+    pin_fd, _ = _pipe(b"1234")
+    refused = subprocess.run(
+        [
+            str(proof / "privilege-sign"), "--purpose", "approval", "--handle",
+            str(tmp_path / "unopened-handle"), "--provider",
+            str(proof / "source/regress/misc/sk-dummy/sk-dummy.so"), "--admission-fd",
+            str(admission_fd), "--pin-fd", str(pin_fd),
         ],
         input=invalid,
         capture_output=True,
@@ -330,6 +363,17 @@ def test_broker_signer_binds_the_software_role_and_exact_namespace(
         check=False,
     )
     assert verified.returncode == 0, verified.stderr.decode("utf-8", errors="replace")
+    modified_request = b"PVRQ\x01" + bytes((purpose_code,)) + b"".join(
+        len(value).to_bytes(4, "big") + value
+        for value in (public_key, frame[:-1] + bytes((frame[-1] ^ 1,)), signed.stdout)
+    )
+    modified = subprocess.run(
+        [str(proof / "privilege-verify"), "--role", "broker", "--purpose", purpose],
+        input=modified_request,
+        capture_output=True,
+        check=False,
+    )
+    assert modified.returncode != 0
     approval = subprocess.run(
         [str(proof / "privilege-verify"), "--role", "approval", "--purpose", "approval"],
         input=request,

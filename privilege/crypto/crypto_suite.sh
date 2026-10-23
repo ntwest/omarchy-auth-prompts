@@ -18,6 +18,27 @@ OMARCHY_AUTH_PROMPTS_TEST=1 OMARCHY_PRIVILEGE_CRYPTO_PROOF="$output" \
     PYTHONPATH="$root/lib" python3 -m pytest -q \
     "$root/tests/test_privilege_protocol.py" "$root/tests/test_privilege_crypto.py"
 
+run_proof_check() {
+    local marker=$1
+    local test_name=$2
+    OMARCHY_AUTH_PROMPTS_TEST=1 OMARCHY_PRIVILEGE_CRYPTO_PROOF="$output" \
+        PYTHONPATH="$root/lib" python3 -m pytest -q "$root/tests/test_privilege_crypto.py::$test_name"
+    printf 'OMARCHY_PRIVILEGE_LAB %s passed\n' "$marker"
+}
+
+run_proof_check only_up_and_uv_together_accepted \
+    test_fake_provider_cryptographically_checks_each_approval_flag_combination
+run_proof_check invalid_shortened_utf8_before_pin \
+    test_utf8_character_split_by_stock_display_leaves_credentials_unread
+run_proof_check enrolled_sk_application_verified \
+    test_fake_provider_privilege_sign_consumes_admission_and_pin_before_one_signature
+run_proof_check modified_bound_invocation_refused \
+    test_broker_signer_binds_the_software_role_and_exact_namespace
+run_proof_check broker_role_and_purpose_separated \
+    test_broker_signer_binds_the_software_role_and_exact_namespace
+run_proof_check proof_provider_manifest_accepted \
+    test_proof_provider_is_never_a_production_artifact
+
 "$root/privilege/crypto/build.sh" --mode production --source "$source" --output "$production_output"
 "$production_output/privilege-verify" --capabilities | grep -Fx '{"version":1,"proof_provider":false,"offline_verify":true}'
 PYTHONPATH="$root/lib:$root/tests" python3 - "$root/production-frame" <<'PY'
@@ -36,15 +57,11 @@ if "$production_output/privilege-sign" --purpose approval --handle /nonexistent 
 fi
 exec 3>&-
 exec 4>&-
+printf 'OMARCHY_PRIVILEGE_LAB production_manifest_rejects_proof_provider passed\n'
 
-for check in \
-    only_up_and_uv_together_accepted \
-    invalid_shortened_utf8_before_pin \
-    enrolled_sk_application_verified \
-    modified_bound_invocation_refused \
-    broker_role_and_purpose_separated \
-    proof_provider_manifest_accepted \
-    production_manifest_rejects_proof_provider \
-    verifier_never_opens_authenticator; do
-    printf 'OMARCHY_PRIVILEGE_LAB %s passed\n' "$check"
-done
+if "$output/privilege-verify" --purpose approval --handle /nonexistent --provider builtin \
+    --admission-fd 3 --pin-fd 4 </dev/null; then
+    printf 'verifier accepted a signing invocation\n' >&2
+    exit 65
+fi
+printf 'OMARCHY_PRIVILEGE_LAB verifier_never_opens_authenticator passed\n'

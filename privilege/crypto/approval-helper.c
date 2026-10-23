@@ -68,11 +68,13 @@ static int take_u32(const u_char **at, size_t *left, uint32_t *out) {
 	*out = ((uint32_t)(*at)[0] << 24) | ((uint32_t)(*at)[1] << 16) | ((uint32_t)(*at)[2] << 8) | (*at)[3];
 	*at += 4; *left -= 4; return 0;
 }
+#if defined(PRIVILEGE_BINARY_SIGN) || defined(PRIVILEGE_BINARY_BROKER)
 static int take_u64(const u_char **at, size_t *left, uint64_t *out) {
 	uint32_t high, low;
 	if (take_u32(at, left, &high) || take_u32(at, left, &low)) return -1;
 	*out = ((uint64_t)high << 32) | low; return 0;
 }
+#endif
 static int take_bytes(const u_char **at, size_t *left, size_t size, const u_char **out) {
 	if (size > *left) return -1;
 	*out = *at; *at += size; *left -= size; return 0;
@@ -83,21 +85,22 @@ static int take_field(const u_char **at, size_t *left, const u_char **out, size_
 	*size = raw; return 0;
 }
 #if defined(PRIVILEGE_BINARY_SIGN) || defined(PRIVILEGE_BINARY_BROKER)
+static int utf8_ok(const u_char *text, size_t size);
 static int field_ok(const u_char *value, size_t size, int required) {
-	return size <= MAX_PAYLOAD && (!required || size != 0) && memchr(value, '\0', size) == NULL;
+	return size <= MAX_PAYLOAD && (!required || size != 0) && memchr(value, '\0', size) == NULL && utf8_ok(value, size);
 }
 static int utf8_ok(const u_char *text, size_t size) {
 	size_t at = 0;
 	while (at < size) {
-		u_char lead = text[at++]; unsigned int cp; size_t trailing;
+		u_char lead = text[at++]; unsigned int cp, minimum; size_t trailing;
 		if (lead < 0x80) continue;
-		if (lead >= 0xc2 && lead <= 0xdf) { cp = lead & 0x1f; trailing = 1; }
-		else if (lead >= 0xe0 && lead <= 0xef) { cp = lead & 0x0f; trailing = 2; }
-		else if (lead >= 0xf0 && lead <= 0xf4) { cp = lead & 0x07; trailing = 3; }
+		if (lead >= 0xc2 && lead <= 0xdf) { cp = lead & 0x1f; minimum = 0x80; trailing = 1; }
+		else if (lead >= 0xe0 && lead <= 0xef) { cp = lead & 0x0f; minimum = 0x800; trailing = 2; }
+		else if (lead >= 0xf0 && lead <= 0xf4) { cp = lead & 0x07; minimum = 0x10000; trailing = 3; }
 		else return 0;
 		if (trailing > size - at) return 0;
 		while (trailing-- != 0) { if ((text[at] & 0xc0) != 0x80) return 0; cp = (cp << 6) | (text[at++] & 0x3f); }
-		if ((cp >= 0xd800 && cp <= 0xdfff) || cp > 0x10ffff) return 0;
+		if (cp < minimum || (cp >= 0xd800 && cp <= 0xdfff) || cp > 0x10ffff) return 0;
 	}
 	return 1;
 }
@@ -106,7 +109,11 @@ static int validate_display(const u_char *const *argv, const size_t *length, siz
 	for (index = 0; index < argc; ++index) {
 		size_t copied;
 		if (!utf8_ok(argv[index], length[index])) return -1;
-		if (index != 0) { if (displayed < sizeof(display)) display[displayed++] = ' '; ++rendered; }
+		if (index != 0) {
+			if (rendered == MAX_RENDERED) return -1;
+			if (displayed < sizeof(display)) display[displayed++] = ' ';
+			++rendered;
+		}
 		if (length[index] > MAX_RENDERED - rendered) return -1;
 		copied = length[index]; if (copied > sizeof(display) - displayed) copied = sizeof(display) - displayed;
 		/* INVARIANT: copied bytes fit inside the fixed display prefix. */
@@ -136,7 +143,7 @@ static int parse_challenge(const u_char *frame, size_t frame_len, uint8_t expect
 	at = frame; left = frame_len;
 	if (take_u32(&at, &left, &payload) || payload > MAX_PAYLOAD || payload != left || take_u32(&at, &left, &version) || version != 1 || left < 1 || *at++ != expected) return -1;
 	--left;
-	if (take_bytes(&at, &left, 16, &field) || take_bytes(&at, &left, 32, &field) || take_field(&at, &left, &field, &field_len) || !field_ok(field, field_len, 1) || take_u64(&at, &left, &ignored) || take_bytes(&at, &left, 16, &field) || take_u64(&at, &left, &ignored)) return -1;
+	if (take_bytes(&at, &left, 16, &field) || take_bytes(&at, &left, 32, &field) || take_field(&at, &left, &field, &field_len) || !field_ok(field, field_len, 1) || take_u64(&at, &left, &ignored) || take_bytes(&at, &left, 16, &field) || take_u64(&at, &left, &ignored) || ignored > INT64_MAX) return -1;
 	for (index = 0; index < 3; ++index) if (take_field(&at, &left, &field, &field_len) || !field_ok(field, field_len, 1)) return -1;
 	if (take_u32(&at, &left, &value) || take_u32(&at, &left, &value) || value == 0 || value > INT_MAX || take_u64(&at, &left, &ignored) || take_u32(&at, &left, &value)) return -1;
 	for (index = 0; index < 2; ++index) if (take_field(&at, &left, &field, &field_len) || !field_ok(field, field_len, 1)) return -1;
@@ -184,7 +191,9 @@ done: sshbuf_free(signature); sshbuf_free(message); sshkey_free(key); return res
 static int parse_fd(const char *text, int *out) { const char *error = NULL; long long value = strtonum(text, 3, INT_MAX, &error); if (error != NULL) return -1; *out = (int)value; return 0; }
 static int consume_admission(int fd) { u_char value[2]; ssize_t count; if (fd < 3) return -1; do { count = read(fd, value, 2); } while (count == -1 && errno == EINTR); return count == 1 && value[0] == 'A' ? 0 : -1; }
 static int read_pin(int fd, char **out) { char *pin; ssize_t count; if (fd < 3 || (pin = calloc(1, 1026)) == NULL) return -1; do { count = read(fd, pin, 1025); } while (count == -1 && errno == EINTR); if (count <= 0 || count > 1024 || memchr(pin, '\0', (size_t)count) != NULL) { freezero(pin, 1026); return -1; } pin[count] = '\0'; *out = pin; return 0; }
+#ifdef PRIVILEGE_PROOF_PROVIDER
 static int ends_dummy(const char *value) { const char suffix[] = "/regress/misc/sk-dummy/sk-dummy.so"; size_t len = strlen(value); return len >= sizeof(suffix) - 1 && !strcmp(value + len - (sizeof(suffix) - 1), suffix); }
+#endif
 static int sign_approval(const char *name, const char *key, const char *requested, int admission, int pin_fd) { u_char *frame = NULL; size_t frame_len = 0; char *pin = NULL; const char *provider = NULL; int result = -1; if (strcmp(name, "approval") || read_all(&frame, &frame_len, MAX_WIRE) || parse_challenge(frame, frame_len, 4)) goto done;
 #ifdef PRIVILEGE_PROOF_PROVIDER
 	if (!ends_dummy(requested)) goto done;

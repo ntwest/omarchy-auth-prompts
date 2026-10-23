@@ -18,6 +18,7 @@ MAX_ARGUMENTS = 64
 MAX_ARGUMENT_BYTES = 4_096
 MAX_AGGREGATE_ARGUMENT_BYTES = 16_384
 MAX_RENDERED_COMMAND_BYTES = 16_384
+MAX_APPROVAL_DEADLINE_NS = 2**63 - 1
 _VERSION = 1
 _HELPER_MAGIC = b"PVFY"
 _REQUEST_MAGIC = b"PVRQ"
@@ -183,8 +184,8 @@ def _validate(challenge: Challenge) -> None:
         raise ProtocolError("aggregate argument bytes exceed the limit")
     if challenge.caller_pid <= 0:
         raise ProtocolError("caller PID must be positive")
-    if challenge.approval_deadline_ns < 0:
-        raise ProtocolError("approval deadline must be nonnegative")
+    if not 0 <= challenge.approval_deadline_ns <= MAX_APPROVAL_DEADLINE_NS:
+        raise ProtocolError("approval deadline is outside signed int64 nanoseconds")
     for field in (
         challenge.broker_boot_identity,
         challenge.requester,

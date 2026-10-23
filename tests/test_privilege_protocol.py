@@ -109,6 +109,14 @@ def test_encoder_refuses_nul_argument_before_a_signing_request() -> None:
         encode_challenge(replace(challenge, invocation=bad_invocation))
 
 
+def test_encoder_refuses_deadline_outside_signed_int64_range() -> None:
+    """A u64 wire value cannot overflow the signed nanosecond deadline."""
+    challenge = _challenge()
+
+    with pytest.raises(ProtocolError, match="int64"):
+        encode_challenge(replace(challenge, approval_deadline_ns=2**63))
+
+
 def test_empty_non_nul_argument_round_trips() -> None:
     """An empty argv element is a signed value, not a missing field."""
     challenge = _challenge()
