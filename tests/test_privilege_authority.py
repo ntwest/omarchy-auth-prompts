@@ -156,6 +156,31 @@ def test_authority_one_serial_rejects_forged_marker_source(tmp_path: Path) -> No
     assert genuine.stdout == "1\n"
 
 
+def test_native_assertion_accepts_known_console_controls_before_journal_prefix(tmp_path: Path) -> None:
+    """A VT control prelude must not hide the guest's exact attested record."""
+    serial = tmp_path / "authority.log"
+    serial.write_text(
+        "[ 1.0] omarchy-privilege-lab-guest[200]: OMARCHY_PRIVILEGE_LAB proof_seed begin\r\n"
+        "\x1b[!p\x1b]104\x1b\\\x1b[0m\x1b[?7h\x1b[1G\x1b[0J\x1b7"
+        "\x1b[32766;32766H\x1b[6n\x1b8"
+        "[ 1.1] omarchy-privilege-lab-guest[200]: OMARCHY_PRIVILEGE_LAB "
+        "native_assertion root_sender_subject_uid_accepted passed\r\n"
+        "arbitrary-prefix[ 1.2] omarchy-privilege-lab-guest[200]: OMARCHY_PRIVILEGE_LAB "
+        "native_assertion root_sender_subject_uid_accepted passed\r\n",
+        encoding="utf-8",
+    )
+    source = Path(__file__).resolve().parent.parent / "privilege/lab/provenance.sh"
+    result = subprocess.run(
+        ["bash", "-c", 'source "$1"; native_assertion_count "$2" "root_sender_subject_uid_accepted passed"',
+         "bash", str(source), str(serial)],
+        capture_output=True,
+        check=False,
+        text=True,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == "1\n"
+
+
 def test_authority_one_relay_requires_exact_native_fd_records(tmp_path: Path) -> None:
     """The guest relays six exact FD3 records and rejects duplicates or diagnostics."""
     (tmp_path / ".nobackup").touch()
