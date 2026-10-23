@@ -713,6 +713,32 @@ auto current_record() -> Result<RecordedInstance> {
     return instance;
 }
 
+auto verify_bus_binding(const RecordedInstance &record, const AuthorityInstance &instance,
+                        const Result<Bytes> &bus_owner, const Result<ProcessId> &bus_pid)
+    -> Result<void> {
+    if (!bus_owner.has_value()) {
+        report_stage("verify_bus_owner_read");
+        return std::unexpected{Error::denied};
+    }
+    if (!bus_pid.has_value()) {
+        report_stage("verify_bus_pid_read");
+        return std::unexpected{Error::denied};
+    }
+    if (record.bus_owner != instance.system_bus_owner) {
+        report_stage("verify_bus_record_mismatch");
+        return std::unexpected{Error::denied};
+    }
+    if (*bus_owner != instance.system_bus_owner) {
+        report_stage("verify_bus_owner_mismatch");
+        return std::unexpected{Error::denied};
+    }
+    if (*bus_pid != instance.authority_process.pid) {
+        report_stage("verify_bus_pid_mismatch");
+        return std::unexpected{Error::denied};
+    }
+    return {};
+}
+
 } // namespace
 
 auto activate_profile(const ProfileManifest &manifest) -> Result<AuthorityInstance> {
@@ -811,8 +837,8 @@ auto verify_instance(const AuthorityInstance &instance) -> Result<void> {
         record.has_value() ? record->package_version : std::string{});
     const auto image_mounts = snapshot_mounts_image(
         instance.authority_process.pid, image.has_value() ? *image : ImageMeasurement{});
-    auto bus_owner = current_bus_owner();
-    auto bus_pid = bus_owner_pid(instance.system_bus_owner);
+    const auto bus_owner = current_bus_owner();
+    const auto bus_pid = bus_owner_pid(instance.system_bus_owner);
     if (!record.has_value()) {
         report_stage("verify_record");
         return std::unexpected{Error::denied};
@@ -869,10 +895,8 @@ auto verify_instance(const AuthorityInstance &instance) -> Result<void> {
         report_stage("verify_snapshot_mounts");
         return std::unexpected{Error::denied};
     }
-    if (!bus_owner.has_value() || !bus_pid.has_value() ||
-        record->bus_owner != instance.system_bus_owner || *bus_owner != instance.system_bus_owner ||
-        *bus_pid != instance.authority_process.pid) {
-        report_stage("verify_bus_owner");
+    const auto bus_binding = verify_bus_binding(*record, instance, bus_owner, bus_pid);
+    if (!bus_binding.has_value()) {
         return std::unexpected{Error::denied};
     }
     if (record->profile.value != instance.profile.value ||
