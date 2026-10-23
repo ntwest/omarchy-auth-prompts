@@ -220,7 +220,7 @@ def test_fake_provider_privilege_sign_consumes_admission_and_pin_before_one_sign
         env=env,
     )
     assert generated.returncode == 0, generated.stderr.decode("utf-8", errors="replace")
-    frame = _challenge_frame(BrokerPurpose.APPROVAL)
+    frame = _challenge_frame(BrokerPurpose.APPROVAL).replace(b"boot", b"\xff\xfe\xfd\xfc", 1)
     admission_fd, _ = _pipe(b"A")
     pin_fd, _ = _pipe(b"1234")
     signed = subprocess.run(
@@ -261,17 +261,78 @@ def test_fake_provider_privilege_sign_consumes_admission_and_pin_before_one_sign
     assert refused.returncode != 0
 
 
-def test_utf8_character_split_by_stock_display_leaves_credentials_unread(
-    tmp_path: Path,
+def test_verifier_refuses_wrong_sk_application(tmp_path: Path) -> None:
+    """UP and UV do not authorize an SK enrolled for another application."""
+    proof = Path(os.environ.get("OMARCHY_PRIVILEGE_CRYPTO_PROOF", "")).resolve()
+    if not proof.is_dir():
+        pytest.skip("set OMARCHY_PRIVILEGE_CRYPTO_PROOF to run the fake-provider proof")
+    source = proof / "source"
+    key = tmp_path / "wrong-application"
+    message = tmp_path / "message"
+    message.write_bytes(b"bound invocation")
+    askpass = tmp_path / "askpass"
+    askpass.write_text("#!/usr/bin/python3\nprint('1234')\n", encoding="utf-8")
+    askpass.chmod(0o700)
+    dummy = source / "regress/misc/sk-dummy/sk-dummy.so"
+    env = {
+        **os.environ,
+        "DISPLAY": ":proof",
+        "SSH_ASKPASS": str(askpass),
+        "SSH_ASKPASS_REQUIRE": "force",
+        "SSH_SK_HELPER": str(source / "ssh-sk-helper"),
+        "SSH_SK_PROVIDER": str(dummy),
+    }
+    generated = subprocess.run(
+        [
+            str(source / "ssh-keygen"), "-q", "-t", "ed25519-sk", "-w", str(dummy),
+            "-O", "verify-required", "-O", "application=ssh:wrong-application-v1",
+            "-N", "", "-f", str(key),
+        ],
+        capture_output=True,
+        check=False,
+        env=env,
+    )
+    assert generated.returncode == 0, generated.stderr.decode("utf-8", errors="replace")
+    signed = subprocess.run(
+        [
+            str(source / "ssh-keygen"), "-Y", "sign", "-f", str(key), "-n",
+            "omarchy-privilege-approval-v1", str(message),
+        ],
+        capture_output=True,
+        check=False,
+        env=env,
+    )
+    assert signed.returncode == 0, signed.stderr.decode("utf-8", errors="replace")
+    public_key = base64.b64decode(key.with_suffix(".pub").read_text().split()[1], validate=True)
+    request = b"PVRQ\x01\x04" + b"".join(
+        len(value).to_bytes(4, "big") + value
+        for value in (public_key, message.read_bytes(), _sshsig_raw(message.with_suffix(".sig")))
+    )
+    refused = subprocess.run(
+        [str(proof / "privilege-verify"), "--role", "approval", "--purpose", "approval"],
+        input=request,
+        capture_output=True,
+        check=False,
+    )
+    assert refused.returncode != 0
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        pytest.param((b"/usr/bin/id", b"x" * 243 + "€".encode()), id="display-split"),
+        pytest.param((b"/usr/bin/id", b"\xc0\x80"), id="overlong"),
+        pytest.param((b"/usr/bin/id", b"\xed\xa0\x80"), id="surrogate"),
+    ],
+)
+def test_utf8_display_invalidity_leaves_credentials_unread(
+    tmp_path: Path, argv: tuple[bytes, ...]
 ) -> None:
     """A stock-pkexec display failure must precede each credential descriptor read."""
     proof = Path(os.environ.get("OMARCHY_PRIVILEGE_CRYPTO_PROOF", "")).resolve()
     if not proof.is_dir():
         pytest.skip("set OMARCHY_PRIVILEGE_CRYPTO_PROOF to run the fake-provider proof")
-    invalid = _challenge_frame(
-        BrokerPurpose.APPROVAL,
-        (b"/usr/bin/id", b"x" * 243 + "€".encode()),
-    )
+    invalid = _challenge_frame(BrokerPurpose.APPROVAL, argv)
     admission_fd, _ = _pipe(b"A")
     pin_fd, _ = _pipe(b"1234")
     refused = subprocess.run(

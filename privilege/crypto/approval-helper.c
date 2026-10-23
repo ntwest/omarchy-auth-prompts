@@ -87,7 +87,7 @@ static int take_field(const u_char **at, size_t *left, const u_char **out, size_
 #if defined(PRIVILEGE_BINARY_SIGN) || defined(PRIVILEGE_BINARY_BROKER)
 static int utf8_ok(const u_char *text, size_t size);
 static int field_ok(const u_char *value, size_t size, int required) {
-	return size <= MAX_PAYLOAD && (!required || size != 0) && memchr(value, '\0', size) == NULL && utf8_ok(value, size);
+	return size <= MAX_PAYLOAD && (!required || size != 0) && memchr(value, '\0', size) == NULL;
 }
 static int utf8_ok(const u_char *text, size_t size) {
 	size_t at = 0;
@@ -103,6 +103,9 @@ static int utf8_ok(const u_char *text, size_t size) {
 		if (cp < minimum || (cp >= 0xd800 && cp <= 0xdfff) || cp > 0x10ffff) return 0;
 	}
 	return 1;
+}
+static int text_field_ok(const u_char *value, size_t size) {
+	return field_ok(value, size, 1) && utf8_ok(value, size);
 }
 static int validate_display(const u_char *const *argv, const size_t *length, size_t argc) {
 	u_char display[DISPLAY_LIMIT]; size_t index, rendered = 0, displayed = 0;
@@ -149,7 +152,10 @@ static int parse_challenge(const u_char *frame, size_t frame_len, uint8_t expect
 	for (index = 0; index < 2; ++index) if (take_field(&at, &left, &field, &field_len) || !field_ok(field, field_len, 1)) return -1;
 	if (take_u32(&at, &left, &argc) || argc == 0 || argc > MAX_ARGS) return -1;
 	for (index = 0; index < argc; ++index) { if (take_field(&at, &left, &argv[index], &argv_len[index]) || !field_ok(argv[index], argv_len[index], 0) || argv_len[index] > MAX_ARG_BYTES || argv_len[index] > MAX_ARG_TOTAL - total) return -1; total += argv_len[index]; }
-	for (index = 0; index < 4; ++index) if (take_field(&at, &left, &field, &field_len) || !field_ok(field, field_len, 1)) return -1;
+	if (take_field(&at, &left, &field, &field_len) || !text_field_ok(field, field_len) ||
+	    take_field(&at, &left, &field, &field_len) || !field_ok(field, field_len, 1) ||
+	    take_field(&at, &left, &field, &field_len) || !text_field_ok(field, field_len) ||
+	    take_field(&at, &left, &field, &field_len) || !text_field_ok(field, field_len)) return -1;
 	if (left < 1 || *at++ != 0) return -1;
 	--left;
 	if (take_field(&at, &left, &field, &field_len) || !field_ok(field, field_len, 1) || take_u32(&at, &left, &value) || left != 0) return -1;

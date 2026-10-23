@@ -29,9 +29,9 @@ run_proof_check() {
 run_proof_check only_up_and_uv_together_accepted \
     test_fake_provider_cryptographically_checks_each_approval_flag_combination
 run_proof_check invalid_shortened_utf8_before_pin \
-    test_utf8_character_split_by_stock_display_leaves_credentials_unread
+    test_utf8_display_invalidity_leaves_credentials_unread
 run_proof_check enrolled_sk_application_verified \
-    test_fake_provider_privilege_sign_consumes_admission_and_pin_before_one_signature
+    test_verifier_refuses_wrong_sk_application
 run_proof_check modified_bound_invocation_refused \
     test_broker_signer_binds_the_software_role_and_exact_namespace
 run_proof_check broker_role_and_purpose_separated \

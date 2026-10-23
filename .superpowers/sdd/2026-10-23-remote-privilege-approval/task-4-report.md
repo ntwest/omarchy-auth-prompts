@@ -52,3 +52,7 @@ linked OpenSSH symbols present; no absent-symbol claim made
 review11/privilege-verify --purpose approval --handle /nonexistent --provider builtin --admission-fd 3 --pin-fd 4 </dev/null
 exit 64
 ```
+
+Review fix round three preserves opaque protocol bytes. The helper accepts a non-UTF-8 broker boot identity in a complete signed frame, because codec rules permit any non-NUL bytes in that identity. It applies strict UTF-8 only to stock-pkexec display strings: argv, executable path, working directory, and environment policy. New real fake-provider tests reject overlong and surrogate UTF-8 argv before either descriptor read, as well as the existing valid-euro-sign display split. A fake SK enrolled with `ssh:wrong-application-v1`, signed with both flags and the approval namespace, is rejected by the approval verifier independently of key mismatch.
+
+Fresh `review13` proof and `review14-production` artifacts passed their `artifacts.sha256` manifests. The proof run passed 29 focused checks. The guest selector for `enrolled_sk_application_verified` now runs the exact wrong-application rejection test, and the UTF-8 marker runs all three pre-PIN cases.
