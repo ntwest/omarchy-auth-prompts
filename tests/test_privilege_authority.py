@@ -115,6 +115,92 @@ def test_guest_fake_provider_path_matches_task4_proof_gate() -> None:
     assert f'$root{suffix.group(1)}' in wrapper
 
 
+def test_authority_one_serial_rejects_forged_marker_source(tmp_path: Path) -> None:
+    """A native child or diagnostic line cannot satisfy a guest-verified assertion."""
+    (tmp_path / ".nobackup").touch()
+    serial = tmp_path / "authority.log"
+    serial.write_text(
+        "[ 1.0] omarchy-privilege-lab-guest[200]: OMARCHY_PRIVILEGE_LAB proof_seed begin\n"
+        "[ 1.1] omarchy-privilege-lab-guest[201]: OMARCHY_PRIVILEGE_LAB "
+        "native_assertion root_sender_subject_uid_accepted passed\n"
+        "[ 1.2] omarchy-privilege-lab-guest[200]: diagnostic "
+        "OMARCHY_PRIVILEGE_LAB native_assertion root_sender_subject_uid_accepted passed\n"
+        "[ 1.3] other[200]: OMARCHY_PRIVILEGE_LAB "
+        "native_assertion root_sender_subject_uid_accepted passed\n",
+        encoding="utf-8",
+    )
+    command = (
+        'source "$1"; native_assertion_count "$2" '
+        '"root_sender_subject_uid_accepted passed"'
+    )
+    forged = subprocess.run(
+        ["bash", "-c", command, "bash", str(Path(__file__).resolve().parent.parent / "privilege/lab/provenance.sh"), str(serial)],
+        capture_output=True,
+        check=False,
+        text=True,
+    )
+    assert forged.returncode == 0, forged.stderr
+    assert forged.stdout == "0\n"
+    with serial.open("a", encoding="utf-8") as stream:
+        stream.write(
+            "[ 1.4] omarchy-privilege-lab-guest[200]: OMARCHY_PRIVILEGE_LAB "
+            "native_assertion root_sender_subject_uid_accepted passed\r\n"
+        )
+    genuine = subprocess.run(
+        ["bash", "-c", command, "bash", str(Path(__file__).resolve().parent.parent / "privilege/lab/provenance.sh"), str(serial)],
+        capture_output=True,
+        check=False,
+        text=True,
+    )
+    assert genuine.returncode == 0, genuine.stderr
+    assert genuine.stdout == "1\n"
+
+
+def test_authority_one_relay_requires_exact_native_fd_records(tmp_path: Path) -> None:
+    """The guest relays six exact FD3 records and rejects duplicates or diagnostics."""
+    (tmp_path / ".nobackup").touch()
+    repository = Path(__file__).resolve().parent.parent
+    guest = (repository / "privilege/lab/guest-run.sh").read_text()
+    functions = tmp_path / "guest-functions.sh"
+    functions.write_text(guest.split('\ncase "${1:-}" in\n', maxsplit=1)[0])
+    marker_file = tmp_path / "native-markers"
+    checks = (
+        "root_sender_subject_uid_accepted",
+        "real_uid_and_environment",
+        "command_cwd_is_root",
+        "fd9_released_at_command_start",
+        "target_turn_blocks_then_releases_during_command",
+        "unrelated_turn_sender_rejected",
+    )
+    original = "".join(f"OMARCHY_PRIVILEGE_LAB {name} passed\n" for name in checks)
+    command = 'source "$1"; authority_one_relay_native_assertions "$2"'
+    marker_file.write_text(original)
+    accepted = subprocess.run(
+        ["bash", "-c", command, "bash", str(functions), str(marker_file)],
+        capture_output=True,
+        check=False,
+        text=True,
+    )
+    assert accepted.returncode == 0, accepted.stderr
+    assert accepted.stdout.splitlines() == [
+        f"OMARCHY_PRIVILEGE_LAB native_assertion {name} passed" for name in checks
+    ]
+    for corrupted in (
+        original.replace("OMARCHY_PRIVILEGE_LAB command_cwd_is_root passed\n", ""),
+        original.replace("command_cwd_is_root", "real_uid_and_environment"),
+        original + "diagnostic OMARCHY_PRIVILEGE_LAB command_cwd_is_root passed\n",
+    ):
+        marker_file.write_text(corrupted)
+        rejected = subprocess.run(
+            ["bash", "-c", command, "bash", str(functions), str(marker_file)],
+            capture_output=True,
+            check=False,
+            text=True,
+        )
+        assert rejected.returncode != 0
+        assert rejected.stdout == ""
+
+
 def test_fake_sk_signature_verifies_with_reviewed_production_helper(tmp_path: Path) -> None:
     """The proof signer and shipped offline verifier agree on key, frame, and SK flags."""
     (tmp_path / ".nobackup").touch()

@@ -373,7 +373,11 @@ if [[ $suite == scope || $suite == authority || $suite == authority-one ]]; then
     native_json=''
     for check in "${native_checks[@]}"; do
         value=false
-        if [[ $(marker_count "$serial" "$check passed") -eq 1 ]]; then value=true; fi
+        if [[ $suite == authority-one ]]; then
+            if [[ $(native_assertion_count "$serial" "$check passed") -eq 1 ]]; then value=true; fi
+        elif [[ $(marker_count "$serial" "$check passed") -eq 1 ]]; then
+            value=true
+        fi
         if [[ $value != true ]]; then native_passed=false; fi
         if [[ -n $native_json ]]; then native_json+=','; fi
         native_json+="\"$check\":$value"

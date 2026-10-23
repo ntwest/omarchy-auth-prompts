@@ -360,6 +360,24 @@ authority_one() {
     authority true
 }
 
+authority_one_relay_native_assertions() {
+    local source=$1 check count
+    local -a checks=(
+        root_sender_subject_uid_accepted real_uid_and_environment command_cwd_is_root
+        fd9_released_at_command_start target_turn_blocks_then_releases_during_command
+        unrelated_turn_sender_rejected
+    )
+    test -f "$source" || return 1
+    test "$(wc -l <"$source")" -eq "${#checks[@]}" || return 1
+    for check in "${checks[@]}"; do
+        count=$(grep -Fxc "OMARCHY_PRIVILEGE_LAB $check passed" "$source") || return 1
+        test "$count" -eq 1 || return 1
+    done
+    for check in "${checks[@]}"; do
+        emit "native_assertion $check passed"
+    done
+}
+
 authority() {
     local one_request=${1:-false}
     local data_device data_mount=/mnt/omarchy-privilege-lab-data
@@ -368,7 +386,7 @@ authority() {
     local enrollment=/etc/omarchy-privilege/authority-enrollment-v1
     local review=/etc/omarchy-privilege/authority-review-v1
     local administrator_enrollment=/etc/omarchy-privilege/administrator-enrollment-v1
-    local directory target relative symlink target_path source_digest review_digest listener_pid native_status
+    local directory target relative symlink target_path source_digest review_digest listener_pid native_status marker_file
     require_lab_guest
     test "$(id -u ntw)" = 1000
     if [[ $one_request == true ]]; then
@@ -496,6 +514,10 @@ PY
     if [[ $one_request == true ]]; then authority_one_phase native_started; fi
     local run_mode=run
     if [[ $one_request == true ]]; then run_mode=run-one; fi
+    marker_file=$(mktemp /run/omarchy-privilege-lab/authority-markers.XXXXXXXX)
+    test "$(stat -c '%u:%a' "$marker_file")" = 0:600
+    exec 3<>"$marker_file"
+    rm -f -- "$marker_file"
     if /usr/local/libexec/privilege_authority_suite "$run_mode" "$image" "$enrollment" "$review" "$administrator_enrollment" \
         /var/lib/omarchy-privilege-lab/crypto/public-key.blob >/run/omarchy-privilege-lab/authority.log 2>&1; then
         native_status=0
@@ -503,12 +525,21 @@ PY
         native_status=$?
     fi
     if ((native_status != 0)); then
+        exec 3>&-
         printf 'authority_one_native exit=%s\n' "$native_status" >&2
         sed -n '1,32p' /run/omarchy-privilege-lab/authority.log >&2
         kill "$listener_pid" || true
         wait "$listener_pid" || true
         return 1
     fi
+    if [[ $one_request == true ]] && ! authority_one_relay_native_assertions /proc/self/fd/3; then
+        exec 3>&-
+        printf 'authority-one native FD3 marker channel was incomplete or malformed\n' >&2
+        kill "$listener_pid" || true
+        wait "$listener_pid" || true
+        return 1
+    fi
+    exec 3>&-
     sed -n '1,64p' /run/omarchy-privilege-lab/authority.log
     kill "$listener_pid"
     wait "$listener_pid" || true

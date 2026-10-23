@@ -286,3 +286,26 @@ marker_count() {
         END { print count + 0 }
     ' "$1"
 }
+
+# Only the guest service's own post-run attestation counts. Native stdout and
+# command diagnostics have a different journal PID and may contain arbitrary text.
+native_assertion_count() {
+    LC_ALL=C awk -v wanted="OMARCHY_PRIVILEGE_LAB native_assertion $2" '
+        {
+            sub(/\r$/, "", $0)
+            if ($0 !~ /^\[[^]]+\] omarchy-privilege-lab-guest\[[0-9]+\]: /) next
+            line = $0
+            sub(/^\[[^]]+\] omarchy-privilege-lab-guest\[/, "", line)
+            pid = line
+            sub(/\].*$/, "", pid)
+            sub(/^[0-9]+\]: /, "", line)
+            if (line == "OMARCHY_PRIVILEGE_LAB proof_seed begin") {
+                guest_pid = pid
+                beginnings++
+            } else if (line == wanted && pid == guest_pid) {
+                count++
+            }
+        }
+        END { if (beginnings == 1) print count + 0; else print 0 }
+    ' "$1"
+}
