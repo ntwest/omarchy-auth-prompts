@@ -67,6 +67,9 @@ def write_policy_report(path: Path, checks: Mapping[str, bool]) -> None:
         "authority_mount_namespace": "8" * 64,
         "previous_boot_identity": "9" * 64,
         "current_boot_identity": "a" * 64,
+        "policy_source_manifest_sha256": "b" * 64,
+        "policy_seed_manifest_sha256": "c" * 64,
+        "policy_seed_iso_sha256": "d" * 64,
     }
     path.write_text(
         json.dumps(
@@ -140,4 +143,19 @@ def test_reboot_evidence_requires_distinct_valid_boots(tmp_path: Path, old_boot:
         report_path.read_text(encoding="utf-8").replace("9" * 64, old_boot), encoding="utf-8"
     )
     with pytest.raises(ValidationError):
+        PrivilegeVM(transport=PolicyFixtureTransport(report_path)).run_suite("policy")
+
+
+@pytest.mark.parametrize("value", [None, "not-a-sha256"])
+def test_policy_report_requires_seed_manifest_identity(tmp_path: Path, value: str | None) -> None:
+    """A policy report cannot omit or malform its proof seed binding."""
+    report_path = tmp_path / "policy.json"
+    write_policy_report(report_path, {})
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    if value is None:
+        del report["evidence"]["policy_seed_manifest_sha256"]
+    else:
+        report["evidence"]["policy_seed_manifest_sha256"] = value
+    report_path.write_text(json.dumps(report), encoding="utf-8")
+    with pytest.raises(ValidationError, match="evidence"):
         PrivilegeVM(transport=PolicyFixtureTransport(report_path)).run_suite("policy")

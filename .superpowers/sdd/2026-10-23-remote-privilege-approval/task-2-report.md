@@ -155,3 +155,44 @@ the software fixture is guest-only and must not enter production artifacts.
 
 Full repository integration testing and independent review remain with the controller. This
 checkpoint does not claim those steps ran or authorize a live rollout.
+
+## Round 5: policy proof artifact provenance
+
+The policy runner now records a fixed 17-file input manifest before guest preparation. It covers
+the guest, host runner, preparer, and transition scripts; the two policy fixture sources; the
+native policy sources and headers; CMake inputs and the native gate; and both built native binaries.
+It refuses changes after preparation, after seed staging, before boot, and before accepting the
+report. The initial manifest hash is fixed before preparation, so rewriting the manifest cannot
+rebase the run.
+
+The read-only policy ISO carries a separate four-file manifest for the guest script, policy suite,
+pending-authentication agent, and transition helper. The guest verifies all four seed files, then
+checks the installed copies before policy execution and again after it. The host requires the
+expected manifest hashes and the final installed-file marker from both boots. It also checks the
+ISO hash after proof and requires all three SHA-256 values in the bounded policy report. The saved
+manifests are `.privilege-build/reports/policy-inputs.sha256` and
+`.privilege-build/reports/policy-seed.sha256`.
+
+- RED: four focused source, helper, and binary mutation tests failed because the provenance helper
+  did not exist. A diagnostic two-boot run later completed all guest checks but the host could not
+  replace a previously saved read-only checksum file; no report was accepted. The runner now
+  removes those old report copies before staging.
+- GREEN: `OMARCHY_AUTH_PROMPTS_TEST=1 uv run pytest -q tests/test_privilege_lab.py tests/test_privilege_policy_image.py`
+  returned `45 passed, 5 skipped`. `make gate` returned Ruff `All checks passed!` and basedpyright
+  `0 errors, 0 warnings, 0 notes`. ShellCheck on the four lab shell scripts and transition helper,
+  plus `git diff --check`, exited 0.
+- GREEN: `OMARCHY_PRIVILEGE_LAB=1 privilege/lab/run.sh policy` exited 0 after two offline boots.
+  All 15 policy checks are true. The public `PrivilegeVM` parser accepted the report, and the serial
+  log contains each source-manifest, seed-manifest, and final installed-file marker twice.
+
+The final source-manifest SHA-256 is
+`45269194b76081cdaa7d13e1c3ab27eb1be905bd36354a76fc05e613a99df60f`; the seed-manifest
+SHA-256 is `b493f811069c26c7c1472562f77534c11e45c89d7ae0c6ce0f2c8fbced08f2aa`; and the ISO
+SHA-256 is `ec167d89a10dad9e101916e05e0782a19bccb1449938455bf8af0e775ec2e485`. Each matches
+the saved artifact. The guest script SHA-256 is
+`4b21b97521c3504cd000073854bc99fcb6945f668badeaff5fef38fef835909f`. The two measured
+boot identities are `084cfd9ffb940ecdb2a7d05e6f8ce13697ce7453fd69eac70f1c7c18b11668b4` and
+`6e10b4fa2a12da4340d806583cab1ce8fb65c77f0e3363e7c818810e10945cb8`.
+
+No native policy or authentication semantics changed in this round. Independent final review and
+integration remain with the controller.

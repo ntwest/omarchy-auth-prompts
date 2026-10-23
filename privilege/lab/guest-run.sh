@@ -180,6 +180,10 @@ bootstrap_from_seed() {
     umount "$seed_mount"
     emit "proof_seed detected"
     "$suite"
+    if [[ $suite == policy ]]; then
+        policy_verify_installed
+        emit "policy_seed_installed_verified"
+    fi
     sync
     systemctl poweroff
     trap - ERR
@@ -258,6 +262,14 @@ stage_crypto_from_seed() {
 
 stage_policy_from_seed() {
     local seed_mount=$1
+    local source_manifest_hash seed_manifest_hash
+    test -f "$seed_mount/policy-seed.sha256"
+    test -f "$seed_mount/policy-source.sha256"
+    test "$(wc -l <"$seed_mount/policy-seed.sha256")" -eq 4
+    (cd "$seed_mount" && sha256sum --check --status policy-seed.sha256)
+    source_manifest_hash=$(sha256sum "$seed_mount/policy-source.sha256" | awk '{print $1}')
+    seed_manifest_hash=$(sha256sum "$seed_mount/policy-seed.sha256" | awk '{print $1}')
+    test "$(sha256sum "$0" | awk '{print $1}')" = "$(sha256sum "$seed_mount/guest-run.sh" | awk '{print $1}')"
     test -f "$seed_mount/policy-suite"
     test -f "$seed_mount/policy-transition"
     test -f "$seed_mount/pending-auth-agent"
@@ -266,6 +278,26 @@ stage_policy_from_seed() {
     install --mode 0755 "$seed_mount/policy-suite" /usr/local/libexec/privilege_policy_suite
     install --owner root --group root --mode 0755 "$seed_mount/policy-transition" \
         /usr/lib/omarchy-privilege/policy-transition
+    install --mode 0600 "$seed_mount/policy-seed.sha256" /run/omarchy-privilege-lab-policy-seed.sha256
+    policy_verify_installed
+    emit "policy_source_manifest_sha256=$source_manifest_hash"
+    emit "policy_seed_manifest_sha256=$seed_manifest_hash"
+}
+
+policy_verify_installed() {
+    local manifest=/run/omarchy-privilege-lab-policy-seed.sha256 name path expected actual
+    for name in guest-run.sh policy-suite pending-auth-agent policy-transition; do
+        case $name in
+            guest-run.sh) path=/usr/local/libexec/omarchy-privilege-lab-guest ;;
+            policy-suite) path=/usr/local/libexec/privilege_policy_suite ;;
+            pending-auth-agent) path=/usr/local/libexec/privilege_pending_auth_agent ;;
+            policy-transition) path=/usr/lib/omarchy-privilege/policy-transition ;;
+        esac
+        expected=$(awk -v name="$name" '$2 == name { print $1 }' "$manifest")
+        [[ $expected =~ ^[0-9a-f]{64}$ ]]
+        actual=$(sha256sum "$path" | awk '{print $1}')
+        test "$actual" = "$expected"
+    done
 }
 
 policy_authority_identity() {

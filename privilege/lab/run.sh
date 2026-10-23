@@ -15,12 +15,8 @@ fi
 repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd -P)
 lab="$repo/privilege/lab"
 build="$repo/.privilege-build"
-"$lab/prepare.sh"
-source_hash=$(sha256sum "$lab/guest-run.sh" | awk '{print $1}')
-grep -q "OMARCHY_PRIVILEGE_LAB guest_source_sha256=$source_hash" "$build/serial/prepare.log" || {
-    printf 'guest source changed during preparation; refusing stale proof\n' >&2
-    exit 70
-}
+# shellcheck source=privilege/lab/provenance.sh
+source "$lab/provenance.sh"
 
 make_private_dir() {
     install --directory --mode 0700 "$1"
@@ -29,8 +25,32 @@ make_private_dir() {
 }
 
 make_private_dir "$build/reports"
+rm -f -- "$build/reports/$suite.json"
+if [[ $suite == policy ]]; then
+    rm -f -- "$build/reports/policy-inputs.sha256" "$build/reports/policy-seed.sha256"
+fi
+make_private_dir "$build/seed"
 seed_dir=$(mktemp --directory "$build/seed/$suite.XXXXXX")
 trap 'rm -rf -- "$seed_dir"' EXIT
+if [[ $suite == policy ]]; then
+    input_manifest="$seed_dir/policy-inputs.sha256"
+    policy_record_inputs "$repo" "$input_manifest"
+    chmod 0400 "$input_manifest"
+    input_hash=$(sha256sum "$input_manifest" | awk '{print $1}')
+    readonly input_hash
+fi
+"$lab/prepare.sh"
+source_hash=$(sha256sum "$lab/guest-run.sh" | awk '{print $1}')
+grep -q "OMARCHY_PRIVILEGE_LAB guest_source_sha256=$source_hash" "$build/serial/prepare.log" || {
+    printf 'guest source changed during preparation; refusing stale proof\n' >&2
+    exit 70
+}
+if [[ $suite == policy ]]; then
+    policy_verify_inputs "$repo" "$input_manifest" && test "$input_hash" = "$(sha256sum "$input_manifest" | awk '{print $1}')" || {
+        printf 'policy input changed during preparation; refusing stale proof\n' >&2
+        exit 70
+    }
+fi
 cat >"$seed_dir/meta-data" <<'EOF'
 instance-id: omarchy-privilege-lab-$suite-v1
 local-hostname: omarchy-privilege-lab
@@ -60,6 +80,20 @@ if [[ $suite == policy ]]; then
     cp -- "$policy_suite" "$seed_dir/policy-suite"
     cp -- "$build/native/privilege_pending_auth_agent" "$seed_dir/pending-auth-agent"
     cp -- "$lab/policy-transition" "$seed_dir/policy-transition"
+    cp -- "$lab/guest-run.sh" "$seed_dir/guest-run.sh"
+    cmp -- "$policy_suite" "$seed_dir/policy-suite"
+    cmp -- "$build/native/privilege_pending_auth_agent" "$seed_dir/pending-auth-agent"
+    cmp -- "$lab/policy-transition" "$seed_dir/policy-transition"
+    cmp -- "$lab/guest-run.sh" "$seed_dir/guest-run.sh"
+    policy_verify_inputs "$repo" "$input_manifest" && test "$input_hash" = "$(sha256sum "$input_manifest" | awk '{print $1}')" || {
+        printf 'policy input changed while staging seed; refusing stale proof\n' >&2
+        exit 70
+    }
+    policy_record_seed "$seed_dir" "$seed_dir/policy-seed.sha256"
+    policy_verify_seed "$seed_dir" "$seed_dir/policy-seed.sha256"
+    cp -- "$input_manifest" "$seed_dir/policy-source.sha256"
+    cmp -- "$input_manifest" "$seed_dir/policy-source.sha256"
+    seed_manifest_hash=$(sha256sum "$seed_dir/policy-seed.sha256" | awk '{print $1}')
 fi
 touch "$seed_dir/omarchy-privilege-lab-$suite"
 seed="$build/seed/$suite.iso"
@@ -69,10 +103,17 @@ if [[ $suite == crypto ]]; then
 else
     policy_inputs=()
     if [[ $suite == policy ]]; then
-        policy_inputs=("$seed_dir/policy-suite" "$seed_dir/policy-transition" "$seed_dir/pending-auth-agent")
+        policy_inputs=("$seed_dir/policy-suite" "$seed_dir/policy-transition" "$seed_dir/pending-auth-agent" "$seed_dir/guest-run.sh" "$seed_dir/policy-source.sha256" "$seed_dir/policy-seed.sha256")
     fi
     xorriso -as mkisofs -quiet -volid cidata -joliet -rock -output "$seed" "$seed_dir/meta-data" \
         "$seed_dir/user-data" "${policy_inputs[@]}" "$seed_dir/omarchy-privilege-lab-$suite"
+fi
+if [[ $suite == policy ]]; then
+    seed_iso_hash=$(sha256sum "$seed" | awk '{print $1}')
+    policy_verify_inputs "$repo" "$input_manifest" && test "$input_hash" = "$(sha256sum "$input_manifest" | awk '{print $1}')" || {
+        printf 'policy input changed before guest boot; refusing stale proof\n' >&2
+        exit 70
+    }
 fi
 
 serial="$build/serial/$suite.log"
@@ -108,6 +149,27 @@ test "$source_hash" = "$(sha256sum "$lab/guest-run.sh" | awk '{print $1}')" || {
     printf 'guest source changed during proof; report not accepted\n' >&2
     exit 70
 }
+if [[ $suite == policy ]]; then
+    policy_verify_inputs "$repo" "$input_manifest" && test "$input_hash" = "$(sha256sum "$input_manifest" | awk '{print $1}')" \
+        && policy_verify_seed "$seed_dir" "$seed_dir/policy-seed.sha256" \
+        && test "$seed_iso_hash" = "$(sha256sum "$seed" | awk '{print $1}')" || {
+        printf 'policy input or seed changed during proof; report not accepted\n' >&2
+        exit 70
+    }
+    for marker in "policy_source_manifest_sha256=$input_hash" "policy_seed_manifest_sha256=$seed_manifest_hash"; do
+        if [[ $(grep -c "OMARCHY_PRIVILEGE_LAB $marker" "$serial") -ne 2 ]]; then
+            printf 'policy guest did not verify expected seed identity: %s\n' "$marker" >&2
+            exit 70
+        fi
+    done
+    if [[ $(grep -c 'OMARCHY_PRIVILEGE_LAB policy_seed_installed_verified' "$serial") -ne 2 ]]; then
+        printf 'policy guest did not verify installed artifacts on both boots\n' >&2
+        exit 70
+    fi
+    cp -- "$input_manifest" "$build/reports/policy-inputs.sha256"
+    cp -- "$seed_dir/policy-seed.sha256" "$build/reports/policy-seed.sha256"
+    chmod 0400 "$build/reports/policy-inputs.sha256" "$build/reports/policy-seed.sha256"
+fi
 qemu_hash=$(sha256sum "$(command -v qemu-system-x86_64)" | awk '{print $1}')
 qemu_package_hash=$(sha256sum "$build/downloads/qemu-img-11.1.2-1-x86_64.pkg.tar.zst" | awk '{print $1}')
 package_hash=$(sed -n 's/.*OMARCHY_PRIVILEGE_LAB package_sha256=\([0-9a-f]\{64\}\).*/\1/p' "$build/serial/prepare.log" | head -n 1)
@@ -189,7 +251,7 @@ authority_bus_owner=$(sed -n 's/.*authority_bus_owner=\(:[0-9]*\.[0-9]*\).*/\1/p
 authority_mount_namespace=$(sed -n 's/.*authority_mount_namespace=\([0-9a-f]\{64\}\).*/\1/p' "$serial" | tail -n 1)
 previous_boot_identity=$(sed -n 's/.*previous_boot=\([0-9a-f]\{64\}\) current_boot=.*/\1/p' "$serial" | tail -n 1)
 current_boot_identity=$(sed -n 's/.*current_boot=\([0-9a-f]\{64\}\).*/\1/p' "$serial" | tail -n 1)
-printf '{"version":1,"passed":%s,"checks":{%s},"events":[{"phase":"policy","request_id":"policy-v1","outcome":"%s"}],"evidence":{"image_sha256":"%s","guest_source_sha256":"%s","qemu_sha256":"%s","qemu_package_sha256":"%s","polkit_package_sha256":"%s","polkit_package_source_url":"https://archive.archlinux.org/packages/p/polkit/polkit-127-3-x86_64.pkg.tar.zst","polkit_package_signature_status":"verified","polkit_package_signer":"%s","profile_image_digest":"%s","profile_verity_digest":"%s","authority_pid":"%s","authority_start_identity":"%s","authority_bus_owner":"%s","authority_mount_namespace":"%s","previous_boot_identity":"%s","current_boot_identity":"%s"}}\n' "$policy_passed" "$policy_json" "$policy_outcome" "$image_hash" "$source_hash" "$qemu_hash" "$qemu_package_hash" "$package_hash" "$package_signer" "$profile_image_digest" "$profile_verity_digest" "$authority_pid" "$authority_start_identity" "$authority_bus_owner" "$authority_mount_namespace" "$previous_boot_identity" "$current_boot_identity" >"$build/reports/policy.json"
+printf '{"version":1,"passed":%s,"checks":{%s},"events":[{"phase":"policy","request_id":"policy-v1","outcome":"%s"}],"evidence":{"image_sha256":"%s","guest_source_sha256":"%s","qemu_sha256":"%s","qemu_package_sha256":"%s","polkit_package_sha256":"%s","polkit_package_source_url":"https://archive.archlinux.org/packages/p/polkit/polkit-127-3-x86_64.pkg.tar.zst","polkit_package_signature_status":"verified","polkit_package_signer":"%s","policy_source_manifest_sha256":"%s","policy_seed_manifest_sha256":"%s","policy_seed_iso_sha256":"%s","profile_image_digest":"%s","profile_verity_digest":"%s","authority_pid":"%s","authority_start_identity":"%s","authority_bus_owner":"%s","authority_mount_namespace":"%s","previous_boot_identity":"%s","current_boot_identity":"%s"}}\n' "$policy_passed" "$policy_json" "$policy_outcome" "$image_hash" "$source_hash" "$qemu_hash" "$qemu_package_hash" "$package_hash" "$package_signer" "$input_hash" "$seed_manifest_hash" "$seed_iso_hash" "$profile_image_digest" "$profile_verity_digest" "$authority_pid" "$authority_start_identity" "$authority_bus_owner" "$authority_mount_namespace" "$previous_boot_identity" "$current_boot_identity" >"$build/reports/policy.json"
 if [[ $policy_passed != true ]]; then
     printf 'policy proof failed; inspect %s\n' "$serial" >&2
     exit 70

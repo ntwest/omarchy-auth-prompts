@@ -72,6 +72,9 @@ _EVIDENCE_HASH_FIELDS = _EVIDENCE_FIELDS - {
     "polkit_package_signer",
 }
 _POLICY_EVIDENCE_FIELDS = _EVIDENCE_FIELDS | {
+    "policy_source_manifest_sha256",
+    "policy_seed_manifest_sha256",
+    "policy_seed_iso_sha256",
     "profile_image_digest",
     "profile_verity_digest",
     "authority_pid",
@@ -82,6 +85,9 @@ _POLICY_EVIDENCE_FIELDS = _EVIDENCE_FIELDS | {
     "current_boot_identity",
 }
 _POLICY_EVIDENCE_HASH_FIELDS = {
+    "policy_source_manifest_sha256",
+    "policy_seed_manifest_sha256",
+    "policy_seed_iso_sha256",
     "profile_image_digest",
     "profile_verity_digest",
     "authority_start_identity",

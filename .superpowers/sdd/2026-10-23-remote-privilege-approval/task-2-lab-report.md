@@ -124,3 +124,26 @@ The final shared-script crypto rerun at Task 4 source `983b169` also exited 0 wi
 `bf6ec8f5cb5f635597fb9fe04ac28dcd15adce4417c6dd28d2561c7721e5e792`. The controller subsequently
 identified a Task 4 application-binding correction for the existing owner keys (`ssh:ntw`). That
 separate change and its new crypto VM run remain pending; these results do not claim to cover it.
+
+## Round 5 provenance-bound policy run
+
+The final `OMARCHY_PRIVILEGE_LAB=1 privilege/lab/run.sh policy` run exited 0 after two offline
+boots. The public parser accepted `.privilege-build/reports/policy.json`: `passed: true`, with all
+15 policy checks true. Each boot logged the expected source-manifest and seed-manifest SHA-256 and
+the final installed-file verification marker. The host checked the input files after preparation,
+after staging, before boot, and before report acceptance. It also checked the final ISO bytes.
+
+The saved source manifest is `.privilege-build/reports/policy-inputs.sha256` with SHA-256
+`45269194b76081cdaa7d13e1c3ab27eb1be905bd36354a76fc05e613a99df60f`. The saved seed
+manifest is `.privilege-build/reports/policy-seed.sha256` with SHA-256
+`b493f811069c26c7c1472562f77534c11e45c89d7ae0c6ce0f2c8fbced08f2aa`. The policy ISO
+SHA-256 is `ec167d89a10dad9e101916e05e0782a19bccb1449938455bf8af0e775ec2e485`.
+The report contains these exact three hashes. The guest script SHA-256 is
+`4b21b97521c3504cd000073854bc99fcb6945f668badeaff5fef38fef835909f`.
+
+The source and seed manifest negative tests refused helper, source, binary, and staged-copy
+mutations. A four-line seed manifest with a duplicated valid file entry was also refused. A
+diagnostic repeat failed after both guest boots because an earlier read-only report copy could not
+be overwritten; the runner now removes old report copies before a new run. The final run passed
+after that host-side repair. Its serial evidence is `.privilege-build/serial/policy.log`, with the
+second boot also at `.privilege-build/serial/policy-after-reboot.log`.

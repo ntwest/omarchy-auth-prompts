@@ -247,6 +247,88 @@ def test_guest_preparation_identity_changes_with_source_or_attempt() -> None:
     assert len(set(identities)) == len(identities)
 
 
+@pytest.mark.parametrize(
+    "changed_path",
+    [
+        "privilege/lab/policy-transition",
+        "privilege/lab/policy_suite.cpp",
+        ".privilege-build/native/privilege_policy_suite",
+        ".privilege-build/native/privilege_pending_auth_agent",
+    ],
+)
+def test_policy_input_manifest_refuses_changed_proof_input(tmp_path: Path, changed_path: str) -> None:
+    """A source, helper, or copied native binary change invalidates the same run."""
+    script = REPO / "privilege/lab/provenance.sh"
+    source = script.read_text(encoding="utf-8")
+    paths = [
+        line.strip().strip('"')
+        for line in source.split("policy_input_paths=(", 1)[1].split(")", 1)[0].splitlines()
+        if line.strip()
+    ]
+    for relative in paths:
+        target = tmp_path / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(relative.encode())
+    manifest = tmp_path / "manifest.sha256"
+    command = (
+        'source "$1"; policy_record_inputs "$2" "$3"; '
+        'printf changed >>"$2/$4"; policy_verify_inputs "$2" "$3"'
+    )
+    result = subprocess.run(
+        ["/bin/bash", "-euc", command, "test", str(script), str(tmp_path), str(manifest), changed_path],
+        capture_output=True,
+        check=False,
+        text=True,
+        timeout=10,
+    )
+    assert result.returncode != 0
+
+
+def test_policy_seed_manifest_refuses_changed_copy(tmp_path: Path) -> None:
+    """The bytes copied to the seed must still match the input snapshot."""
+    script = REPO / "privilege/lab/provenance.sh"
+    seed_dir = tmp_path / "seed"
+    seed_dir.mkdir()
+    for name in ("guest-run.sh", "policy-suite", "pending-auth-agent", "policy-transition"):
+        (seed_dir / name).write_bytes(name.encode())
+    command = (
+        'source "$1"; policy_record_seed "$2" "$3"; '
+        'printf changed >>"$2/policy-suite"; policy_verify_seed "$2" "$3"'
+    )
+    result = subprocess.run(
+        ["/bin/bash", "-euc", command, "test", str(script), str(seed_dir), str(tmp_path / "seed.sha256")],
+        capture_output=True,
+        check=False,
+        text=True,
+        timeout=10,
+    )
+    assert result.returncode != 0
+
+
+def test_policy_seed_manifest_refuses_substituted_file_list(tmp_path: Path) -> None:
+    """Four valid checksum lines cannot substitute one expected seed artifact."""
+    script = REPO / "privilege/lab/provenance.sh"
+    seed_dir = tmp_path / "seed"
+    seed_dir.mkdir()
+    for name in ("guest-run.sh", "policy-suite", "pending-auth-agent", "policy-transition"):
+        (seed_dir / name).write_bytes(name.encode())
+    manifest = tmp_path / "seed.sha256"
+    command = (
+        'source "$1"; policy_record_seed "$2" "$3"; '
+        'duplicate=$(sed -n "2p" "$3"); head -n 3 "$3" >"$3.tmp"; mv "$3.tmp" "$3"; '
+        'printf "%s\\n" "$duplicate" >>"$3"; '
+        '(cd "$2" && sha256sum --check --status "$3"); policy_verify_seed "$2" "$3"'
+    )
+    result = subprocess.run(
+        ["/bin/bash", "-euc", command, "test", str(script), str(seed_dir), str(manifest)],
+        capture_output=True,
+        check=False,
+        text=True,
+        timeout=10,
+    )
+    assert result.returncode != 0
+
+
 def test_guest_preparation_refreshes_signed_package_database_before_dependencies() -> None:
     """A stale guest database must not select packages that mirrors have removed."""
     prepare = (REPO / "privilege/lab/guest-run.sh").read_text(encoding="utf-8")
