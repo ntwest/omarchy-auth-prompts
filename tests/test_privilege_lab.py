@@ -6,7 +6,7 @@ import hashlib
 import json
 import os
 import subprocess
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -54,7 +54,8 @@ def write_report(
                 "version": version,
                 "passed": passed,
                 "checks": checks
-                or {
+                if checks is not None
+                else {
                     "real_setuid_transition": True,
                     "no_host_directory_or_usb": True,
                     "guest_fs_verity_capable": True,
@@ -99,11 +100,13 @@ def test_guest_manifest_rejects_failed_signature(tmp_path: Path) -> None:
     signature.write_bytes(b"not an OpenPGP signature")
     keyring = tmp_path / "trusted-arch-keyring.gpg"
     keyring.write_bytes(b"not an OpenPGP keyring")
-    lock = ImageLock(
+    lock = replace(
+        ImageLock.from_file(REPO / "privilege/lab/image.lock"),
         filename=image.name,
         sha256=hashlib.sha256(image.read_bytes()).hexdigest(),
         signature=signature.name,
         keyring=keyring,
+        trust_anchor=str(REPO / "privilege/lab/arch-boxes.asc"),
     )
 
     with pytest.raises(ValidationError, match="signature"):
@@ -118,15 +121,66 @@ def test_guest_manifest_wraps_missing_gpgv(tmp_path: Path, monkeypatch: pytest.M
     signature.write_bytes(b"not an OpenPGP signature")
     keyring = tmp_path / "trusted-arch-keyring.gpg"
     keyring.write_bytes(b"not an OpenPGP keyring")
-    lock = ImageLock(
+    lock = replace(
+        ImageLock.from_file(REPO / "privilege/lab/image.lock"),
         filename=image.name,
         sha256=hashlib.sha256(image.read_bytes()).hexdigest(),
         signature=signature.name,
         keyring=keyring,
+        trust_anchor=str(REPO / "privilege/lab/arch-boxes.asc"),
     )
-    monkeypatch.setenv("PATH", "")
+    run = subprocess.run
+
+    def missing_gpgv(
+        arguments: list[str], *, capture_output: bool, check: bool, text: bool, timeout: int
+    ) -> subprocess.CompletedProcess[str]:
+        if arguments[0] == "gpgv":
+            raise FileNotFoundError("gpgv")
+        return run(
+            arguments, capture_output=capture_output, check=check, text=text, timeout=timeout
+        )
+
+    monkeypatch.setattr(subprocess, "run", missing_gpgv)
 
     with pytest.raises(ValidationError, match="signature"):
+        verify_image(image, lock)
+
+
+@pytest.mark.parametrize("field_name", ["trust_anchor_sha256", "trust_anchor_primary"])
+def test_guest_manifest_rejects_wrong_anchor(tmp_path: Path, field_name: str) -> None:
+    """Neither the digest nor the primary fingerprint may bypass the image pin."""
+    image = tmp_path / "image.qcow2"
+    image.write_bytes(b"locked image")
+    image.with_suffix(".sig").write_bytes(b"invalid signature")
+    lock = replace(
+        ImageLock.from_file(REPO / "privilege/lab/image.lock"),
+        filename=image.name,
+        sha256=hashlib.sha256(image.read_bytes()).hexdigest(),
+        signature="image.sig",
+        trust_anchor=str(REPO / "privilege/lab/arch-boxes.asc"),
+    )
+    if field_name == "trust_anchor_sha256":
+        lock = replace(lock, trust_anchor_sha256="0" * 64)
+    else:
+        lock = replace(lock, trust_anchor_primary="0" * 40)
+
+    with pytest.raises(ValidationError, match="trust anchor"):
+        verify_image(image, lock)
+
+
+@pytest.mark.privilege_lab
+@pytest.mark.skipif(os.environ.get("OMARCHY_PRIVILEGE_LAB") != "1", reason="requires pinned private lab image")
+@pytest.mark.parametrize("wrong_subkey", [False, True])
+def test_guest_manifest_verifies_approved_pinned_image(wrong_subkey: bool) -> None:
+    """The real image uses only the approved anchor and exact signing subkey."""
+    lock = ImageLock.from_file(REPO / "privilege/lab/image.lock")
+    image = REPO / ".privilege-build/images" / lock.filename
+    # Image validation must remain independent of the installed package keyring.
+    lock = replace(lock, keyring=REPO / ".privilege-build/absent-package-keyring.gpg")
+    if wrong_subkey:
+        with pytest.raises(ValidationError, match="signing subkey"):
+            verify_image(image, replace(lock, signing_subkey="0" * 40))
+    else:
         verify_image(image, lock)
 
 
@@ -142,6 +196,82 @@ def test_guest_runner_refuses_host_execution() -> None:
 
     assert result.returncode == 69
     assert "outside the disposable privilege lab guest" in result.stderr
+
+
+def test_guest_preparation_identity_changes_with_source() -> None:
+    """An updated guest script gets a new cloud-init instance and reruns setup."""
+    identities: list[str] = []
+    for source_hash in ("0" * 64, "1" * 64):
+        result = subprocess.run(
+            [
+                "/bin/bash", "-euc",
+                'source <(sed -n "/^write_prepare_metadata() {/,/^}/p" "$1"); write_prepare_metadata "$2"',
+                "seed-identity", str(REPO / "privilege/lab/prepare.sh"), source_hash,
+            ],
+            capture_output=True,
+            check=False,
+            text=True,
+            timeout=10,
+        )
+        assert result.returncode == 0, result.stderr
+        identity = result.stdout.splitlines()[0]
+        assert identity == f"instance-id: omarchy-privilege-lab-prepare-{source_hash}"
+        identities.append(identity)
+    assert identities[0] != identities[1]
+
+
+@pytest.mark.parametrize(
+    ("filesystem_type", "read_only", "accepted"),
+    [("ext4", "1", False), ("iso9660", "0", False), ("iso9660", "1", True)],
+)
+def test_guest_seed_requires_readonly_iso(
+    filesystem_type: str, read_only: str, *, accepted: bool
+) -> None:
+    """The seed guard must refuse before mounting or running any proof."""
+    # Source definitions only, and replace every operation that could mutate the host.
+    script = r'''
+source <(sed '/^case /,$d' "$1")
+require_lab_guest() { :; }
+lsblk() { :; }
+udevadm() { :; }
+blkid() {
+    case "${4:-}" in
+        LABEL) printf 'cidata\n' ;;
+        TYPE) printf '%s\n' "$SEED_TYPE" ;;
+    esac
+}
+blockdev() { printf '%s\n' "$SEED_RO"; }
+test() {
+    case "$1" in
+        -b|-f) return 0 ;;
+        *) builtin test "$@" ;;
+    esac
+}
+install() { :; }
+mount() { printf 'TEST_MOUNT\n'; }
+umount() { :; }
+bootstrap() { printf 'TEST_BOOTSTRAP\n'; }
+sync() { :; }
+systemctl() { :; }
+bootstrap_from_seed
+'''
+    result = subprocess.run(
+        ["/bin/bash", "-c", script, "seed-guard", str(GUEST_RUN)],
+        env={**os.environ, "SEED_TYPE": filesystem_type, "SEED_RO": read_only},
+        capture_output=True,
+        check=False,
+        text=True,
+        timeout=10,
+    )
+
+    if accepted:
+        assert result.returncode == 0, result.stderr + result.stdout
+        assert "TEST_MOUNT" in result.stdout
+        assert "TEST_BOOTSTRAP" in result.stdout
+    else:
+        assert result.returncode != 0
+        assert "TEST_MOUNT" not in result.stdout
+        assert "TEST_BOOTSTRAP" not in result.stdout
 
 
 def test_guest_report_rejects_oversized_or_malformed_reports(tmp_path: Path) -> None:
@@ -186,6 +316,31 @@ def test_guest_report_rejects_inconsistent_top_level_status(tmp_path: Path) -> N
     write_report(report_path, events=[], passed=False)
 
     with pytest.raises(ValidationError, match="inconsistent"):
+        PrivilegeVM(transport=FixtureTransport(report_path)).run_suite("bootstrap")
+
+
+@pytest.mark.parametrize(
+    "checks",
+    [
+        {},
+        {"unrelated_proof": True},
+        {"real_setuid_transition": True, "no_host_directory_or_usb": True},
+        {
+            "real_setuid_transition": True,
+            "no_host_directory_or_usb": True,
+            "guest_fs_verity_capable": True,
+            "unexpected_proof": True,
+        },
+    ],
+)
+def test_guest_report_rejects_missing_or_unexpected_checks(
+    tmp_path: Path, checks: Mapping[str, bool]
+) -> None:
+    """A passing report must contain exactly the complete bootstrap proof set."""
+    report_path = tmp_path / "incomplete.json"
+    write_report(report_path, events=[], checks=checks)
+
+    with pytest.raises(ValidationError, match="checks"):
         PrivilegeVM(transport=FixtureTransport(report_path)).run_suite("bootstrap")
 
 

@@ -13,6 +13,13 @@ make_private_dir() {
     chmod 0600 "$1/.nobackup"
 }
 
+write_prepare_metadata() {
+    cat <<EOF
+instance-id: omarchy-privilege-lab-prepare-$1
+local-hostname: omarchy-privilege-lab
+EOF
+}
+
 lock_value() {
     local key=$1 value
     value=$(awk -F ' = ' -v key="$key" '$1 == key { print $2 }' "$lock")
@@ -160,10 +167,7 @@ prepare_seed="$build/seed/prepare.iso"
 script_base64=$(base64 --wrap=0 "$lab/guest-run.sh")
 seed_dir=$(mktemp --directory "$build/seed/prepare.XXXXXX")
 trap 'rm -rf -- "$seed_dir"' EXIT
-cat >"$seed_dir/meta-data" <<'EOF'
-instance-id: omarchy-privilege-lab-prepare-v11
-local-hostname: omarchy-privilege-lab
-EOF
+write_prepare_metadata "$guest_source_sha256" >"$seed_dir/meta-data"
 cat >"$seed_dir/user-data" <<EOF
 #cloud-config
 users:

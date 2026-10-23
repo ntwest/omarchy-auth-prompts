@@ -105,7 +105,7 @@ EOF
 }
 
 bootstrap_from_seed() {
-    local seed_device="" candidate label
+    local seed_device="" candidate label filesystem_type read_only
     local seed_mount=/run/omarchy-privilege-lab-seed
     require_lab_guest
     trap 'emit "proof_seed error line=$LINENO"' ERR
@@ -121,6 +121,14 @@ bootstrap_from_seed() {
         label=$(blkid --output value --match-tag LABEL "$candidate" || true)
         emit "proof_seed_candidate $candidate label=$label"
         if [[ $label == "cidata" ]]; then
+            filesystem_type=$(blkid --output value --match-tag TYPE "$candidate" || true)
+            read_only=$(blockdev --getro "$candidate" || true)
+            if [[ $filesystem_type != iso9660 || $read_only != 1 ]]; then
+                emit "proof_seed invalid_device device=$candidate type=$filesystem_type readonly=$read_only"
+                trap - ERR
+                return 1
+            fi
+            emit "proof_seed verified_device device=$candidate type=$filesystem_type readonly=$read_only"
             seed_device=$candidate
             break
         fi

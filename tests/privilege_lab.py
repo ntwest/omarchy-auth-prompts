@@ -7,6 +7,7 @@ import hmac
 import os
 import re
 import subprocess
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol
@@ -15,8 +16,10 @@ if TYPE_CHECKING:
     from collections.abc import Mapping
 
 MAX_REPORT_BYTES = 65_536
-MAX_CHECKS = 64
 MAX_EVENTS = 128
+_BOOTSTRAP_CHECKS = frozenset(
+    {"real_setuid_transition", "no_host_directory_or_usb", "guest_fs_verity_capable"}
+)
 _SUITE = re.compile(r"[a-z0-9][a-z0-9-]{0,31}\Z")
 _EVENT_TEXT = re.compile(r"[A-Za-z0-9_.:-]{1,128}\Z")
 _SHA256 = re.compile(r"[0-9a-f]{64}\Z")
@@ -102,7 +105,7 @@ class ImageLock:
             keyring=Path(values["keyring"]),
             url=values["url"],
             signature_url=values["signature_url"],
-            trust_anchor=values["trust_anchor"],
+            trust_anchor=str(path.parent.resolve() / values["trust_anchor"]),
             trust_anchor_sha256=values["trust_anchor_sha256"],
             trust_anchor_primary=values["trust_anchor_primary"],
             signing_subkey=values["signing_subkey"],
@@ -121,8 +124,20 @@ def _digest(path: Path) -> str:
     return digest.hexdigest()
 
 
+def _signature_command(arguments: list[str]) -> subprocess.CompletedProcess[str]:
+    try:
+        result = subprocess.run(
+            arguments, capture_output=True, check=False, text=True, timeout=30
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise ValidationError("image signature verification is unavailable") from exc
+    if result.returncode != 0:
+        raise ValidationError("image signature verification failed")
+    return result
+
+
 def verify_image(path: Path, lock: ImageLock) -> None:
-    """Require the reviewed name, digest and Arch-keyring signature before use."""
+    """Require the pinned image and approved private Arch Boxes signature."""
     if path.name != lock.filename or not _is_regular_file(path):
         raise ValidationError("image path does not match the lock")
     if not re.fullmatch(r"[0-9a-f]{64}", lock.sha256):
@@ -132,20 +147,50 @@ def verify_image(path: Path, lock: ImageLock) -> None:
     signature = path.with_name(lock.signature)
     if not _is_regular_file(signature):
         raise ValidationError("image signature is missing")
-    if not _is_regular_file(lock.keyring):
-        raise ValidationError("trusted Arch keyring is unavailable")
-    try:
-        result = subprocess.run(
-            ["gpgv", "--keyring", str(lock.keyring), str(signature), str(path)],
-            capture_output=True,
-            check=False,
-            text=True,
-            timeout=30,
+    anchor = Path(lock.trust_anchor)
+    if (
+        not _is_regular_file(anchor)
+        or _SHA256.fullmatch(lock.trust_anchor_sha256) is None
+        or not hmac.compare_digest(_digest(anchor), lock.trust_anchor_sha256)
+    ):
+        raise ValidationError("approved image trust anchor digest verification failed")
+    if re.fullmatch(r"[0-9A-F]{40}", lock.trust_anchor_primary) is None:
+        raise ValidationError("approved image trust anchor fingerprint is invalid")
+    if re.fullmatch(r"[0-9A-F]{40}", lock.signing_subkey) is None:
+        raise ValidationError("approved image signing subkey is invalid")
+    # Keep image trust separate from both package trust and the caller's GPG home.
+    with tempfile.TemporaryDirectory(prefix="image-verification-", dir=path.parent) as temporary:
+        private_home = Path(temporary)
+        (private_home / ".nobackup").touch()
+        keyring = private_home / "arch-boxes.gpg"
+        gpg = ["gpg", "--no-options", "--homedir", str(private_home), "--batch"]
+        keys = _signature_command([*gpg, "--with-colons", "--show-keys", str(anchor)])
+        fingerprints = [
+            fields[9]
+            for line in keys.stdout.splitlines()
+            if len(fields := line.split(":")) > 9 and fields[0] == "fpr"
+        ]
+        if not fingerprints or fingerprints[0] != lock.trust_anchor_primary:
+            raise ValidationError("approved image trust anchor primary fingerprint mismatch")
+        _signature_command([*gpg, "--dearmor", "--output", str(keyring), str(anchor)])
+        result = _signature_command(
+            [
+                "gpgv", "--homedir", str(private_home), "--status-fd", "1",
+                "--keyring", str(keyring), str(signature), str(path),
+            ]
         )
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        raise ValidationError("image signature verification is unavailable") from exc
-    if result.returncode != 0:
-        raise ValidationError("image signature verification failed")
+        signatures = [
+            line.split()
+            for line in result.stdout.splitlines()
+            if line.startswith("[GNUPG:] VALIDSIG ")
+        ]
+        if (
+            len(signatures) != 1
+            or len(signatures[0]) != 12
+            or signatures[0][2] != lock.signing_subkey
+            or signatures[0][-1] != lock.trust_anchor_primary
+        ):
+            raise ValidationError("image signature did not use the approved signing subkey")
 
 
 @dataclass(frozen=True, slots=True)
@@ -371,7 +416,7 @@ def _read_report(path: Path) -> LabReport:
     if type(version) is not int or version != 1 or type(report_passed) is not bool:
         raise ValidationError("guest report has an unsupported version")
     checks_value = report["checks"]
-    if not isinstance(checks_value, dict) or not checks_value or len(checks_value) > MAX_CHECKS:
+    if not isinstance(checks_value, dict) or frozenset(checks_value) != _BOOTSTRAP_CHECKS:
         raise ValidationError("guest report has invalid checks")
     checks: dict[str, bool] = {}
     for name, check_passed in checks_value.items():
