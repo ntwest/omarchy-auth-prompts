@@ -76,3 +76,29 @@ privilege/native/gate.sh all
 100% tests passed, 3 tests passed
 bash -n privilege/crypto/build.sh privilege/crypto/crypto_suite.sh
 ```
+
+Review fix round four closes the two remaining test gaps from round three. The RED evidence was review coverage: the pre-PIN refusal test covered only three argv cases, and the production arbitrary-provider check asserted only the exit status. The existing helper already rejected the new cases, so no runtime RED failure occurred. The GREEN test now sends separate canonical frames with invalid UTF-8 in executable path, working directory, and environment policy. Each refusal leaves both admission and PIN descriptors unread. The existing valid euro-sign display split, overlong and surrogate argv cases, and positive opaque broker boot identity remain in the 32-test run.
+
+The guest crypto suite now reads both descriptors after the production helper rejects an arbitrary provider. It emits `production_manifest_rejects_proof_provider` only when the signer refuses and both original descriptor values remain available. The same check ran directly against a fresh host production artifact with a complete valid frame: signer exit `1`, admission `A`, PIN `1234`. The production verifier reported `{"version":1,"proof_provider":false,"offline_verify":true}`. No device or host credential was opened.
+
+Fresh `review15-proof` and `review16-production` artifact manifests each verified four files. Both retain the authenticated OpenSSH 10.6p1 source-tree digest `47f321096c6163850d5b0827810b8cde8f98e2ab16f329503f8f18959e02f07e`. Their recipe SHA-256 values are `f518870ea60c8e2d201f241406c64352185b17f3a6793719b036ec45845f03aa` and `9421f780fad8fc6f6532a1f439c9146402b6f26e90d17e30cc18d063fb3cd3af`, respectively. The new guest suite has not yet run in the VM; Task 2's sole VM owner must rerun `SUITE=crypto` after this commit.
+
+```text
+privilege/crypto/build.sh --mode proof --source .seat-agent-build/upstream/openssh-10.6p1 --output .privilege-build/crypto/review15-proof
+patching file Makefile.in
+OMARCHY_AUTH_PROMPTS_TEST=1 OMARCHY_PRIVILEGE_CRYPTO_PROOF=.privilege-build/crypto/review15-proof uv run pytest -q tests/test_privilege_protocol.py tests/test_privilege_crypto.py
+32 passed in 0.24s
+privilege/crypto/build.sh --mode production --source .seat-agent-build/upstream/openssh-10.6p1 --output .privilege-build/crypto/review16-production
+patching file Makefile.in
+sha256sum -c .privilege-build/crypto/review15-proof/artifacts.sha256
+4 artifacts OK
+sha256sum -c .privilege-build/crypto/review16-production/artifacts.sha256
+4 artifacts OK
+review16-production/privilege-sign arbitrary-provider exit=1 admission=A pin=1234
+make gate
+All checks passed!
+0 errors, 0 warnings, 0 notes
+bash -n privilege/crypto/crypto_suite.sh
+shellcheck privilege/crypto/crypto_suite.sh
+git diff --check -- tests/test_privilege_crypto.py privilege/crypto/crypto_suite.sh
+```

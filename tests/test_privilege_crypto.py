@@ -52,7 +52,12 @@ def _sshsig_raw(path: Path) -> bytes:
 
 
 def _challenge_frame(
-    purpose: BrokerPurpose, argv: tuple[bytes, ...] = (b"/usr/bin/id",)
+    purpose: BrokerPurpose,
+    argv: tuple[bytes, ...] = (b"/usr/bin/id",),
+    *,
+    executable_path: bytes = b"/usr/bin/id",
+    working_directory: bytes = b"/",
+    environment_policy: bytes = b"stock-pkexec-v1",
 ) -> bytes:
     """Return a complete canonical signing request for the native helper."""
     return encode_challenge(
@@ -76,10 +81,10 @@ def _challenge_frame(
             administrator_policy=b"policy",
             invocation=Invocation(
                 argv=argv,
-                executable_path=b"/usr/bin/id",
+                executable_path=executable_path,
                 executable_identity=b"dev:ino",
-                working_directory=b"/",
-                environment_policy=b"stock-pkexec-v1",
+                working_directory=working_directory,
+                environment_policy=environment_policy,
                 output_machine=b"requester",
                 output_uid=1000,
             ),
@@ -318,21 +323,34 @@ def test_verifier_refuses_wrong_sk_application(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize(
-    "argv",
+    ("argv", "executable_path", "working_directory", "environment_policy"),
     [
-        pytest.param((b"/usr/bin/id", b"x" * 243 + "€".encode()), id="display-split"),
-        pytest.param((b"/usr/bin/id", b"\xc0\x80"), id="overlong"),
-        pytest.param((b"/usr/bin/id", b"\xed\xa0\x80"), id="surrogate"),
+        pytest.param((b"/usr/bin/id", b"x" * 243 + "€".encode()), b"/usr/bin/id", b"/", b"stock-pkexec-v1", id="display-split"),
+        pytest.param((b"/usr/bin/id", b"\xc0\x80"), b"/usr/bin/id", b"/", b"stock-pkexec-v1", id="argv-overlong"),
+        pytest.param((b"/usr/bin/id", b"\xed\xa0\x80"), b"/usr/bin/id", b"/", b"stock-pkexec-v1", id="argv-surrogate"),
+        pytest.param((b"/usr/bin/id",), b"/usr/bin/\xc0\x80", b"/", b"stock-pkexec-v1", id="executable-path-overlong"),
+        pytest.param((b"/usr/bin/id",), b"/usr/bin/id", b"/\xed\xa0\x80", b"stock-pkexec-v1", id="working-directory-surrogate"),
+        pytest.param((b"/usr/bin/id",), b"/usr/bin/id", b"/", b"stock-pkexec-v1-\xff", id="environment-policy-invalid"),
     ],
 )
 def test_utf8_display_invalidity_leaves_credentials_unread(
-    tmp_path: Path, argv: tuple[bytes, ...]
+    tmp_path: Path,
+    argv: tuple[bytes, ...],
+    executable_path: bytes,
+    working_directory: bytes,
+    environment_policy: bytes,
 ) -> None:
     """A stock-pkexec display failure must precede each credential descriptor read."""
     proof = Path(os.environ.get("OMARCHY_PRIVILEGE_CRYPTO_PROOF", "")).resolve()
     if not proof.is_dir():
         pytest.skip("set OMARCHY_PRIVILEGE_CRYPTO_PROOF to run the fake-provider proof")
-    invalid = _challenge_frame(BrokerPurpose.APPROVAL, argv)
+    invalid = _challenge_frame(
+        BrokerPurpose.APPROVAL,
+        argv,
+        executable_path=executable_path,
+        working_directory=working_directory,
+        environment_policy=environment_policy,
+    )
     admission_fd, _ = _pipe(b"A")
     pin_fd, _ = _pipe(b"1234")
     refused = subprocess.run(

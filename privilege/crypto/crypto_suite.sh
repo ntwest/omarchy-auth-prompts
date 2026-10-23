@@ -55,6 +55,18 @@ if "$production_output/privilege-sign" --purpose approval --handle /nonexistent 
     printf 'production helper accepted an arbitrary provider\n' >&2
     exit 65
 fi
+admission_remaining=
+pin_remaining=
+IFS= read -r -N 1 -u 3 admission_remaining || admission_remaining=
+IFS= read -r -N 4 -u 4 pin_remaining || pin_remaining=
+if [[ $admission_remaining != A ]]; then
+    printf 'production helper read admission before rejecting provider\n' >&2
+    exit 65
+fi
+if [[ $pin_remaining != 1234 ]]; then
+    printf 'production helper read PIN before rejecting provider\n' >&2
+    exit 65
+fi
 exec 3>&-
 exec 4>&-
 printf 'OMARCHY_PRIVILEGE_LAB production_manifest_rejects_proof_provider passed\n'
