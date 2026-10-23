@@ -80,12 +80,14 @@ auto secure_root_ancestors(const std::filesystem::path &path) -> bool {
     return false;
 }
 
-auto read_root_file(const std::filesystem::path &path) -> Result<std::string> {
+auto read_pinned_regular_file(const std::filesystem::path &path, const bool root_owned)
+    -> Result<std::string> {
     struct stat metadata{};
     if (::lstat(path.c_str(), &metadata) != 0 || !S_ISREG(metadata.st_mode) ||
-        metadata.st_uid != 0 || !secure_root_ancestors(path) ||
-        (static_cast<unsigned int>(metadata.st_mode) &
-         (static_cast<unsigned int>(S_IWGRP) | static_cast<unsigned int>(S_IWOTH))) != 0U) {
+        (root_owned &&
+         (metadata.st_uid != 0 || !secure_root_ancestors(path) ||
+          (static_cast<unsigned int>(metadata.st_mode) &
+           (static_cast<unsigned int>(S_IWGRP) | static_cast<unsigned int>(S_IWOTH))) != 0U))) {
         return std::unexpected{Error::denied};
     }
     const int descriptor = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
@@ -120,6 +122,19 @@ auto read_root_file(const std::filesystem::path &path) -> Result<std::string> {
         return std::unexpected{Error::unavailable};
     }
     return contents;
+}
+
+auto read_root_file(const std::filesystem::path &path) -> Result<std::string> {
+    return read_pinned_regular_file(path, true);
+}
+
+auto read_proc_file(const ProcessId pid, const std::string_view leaf) -> Result<std::string> {
+    if (pid <= 0 || (leaf != "stat" && leaf != "mountinfo")) {
+        return std::unexpected{Error::invalid_input};
+    }
+    const std::filesystem::path path =
+        std::filesystem::path{"/proc"} / std::to_string(pid) / std::string{leaf};
+    return read_pinned_regular_file(path, false);
 }
 
 auto valid_hex(const std::string_view value) -> bool {
@@ -369,9 +384,7 @@ auto parse_instance(const std::string &contents) -> Result<RecordedInstance> {
 }
 
 auto observed_start_identity(const ProcessId pid) -> Result<ProcessStartIdentity> {
-    const std::filesystem::path path =
-        std::filesystem::path{"/proc"} / std::to_string(pid) / "stat";
-    auto contents = read_root_file(path);
+    auto contents = read_proc_file(pid, "stat");
     if (!contents.has_value()) {
         return std::unexpected{contents.error()};
     }
@@ -478,8 +491,7 @@ auto loop_backs_image(const std::string_view loop_device, const ImageMeasurement
 }
 
 auto snapshot_mounts_image(const ProcessId pid, const ImageMeasurement &image) -> Result<void> {
-    auto contents =
-        read_root_file(std::filesystem::path{"/proc"} / std::to_string(pid) / "mountinfo");
+    auto contents = read_proc_file(pid, "mountinfo");
     if (!contents.has_value()) {
         return std::unexpected{contents.error()};
     }
