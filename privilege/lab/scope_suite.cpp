@@ -18,22 +18,27 @@
 #include <fstream>
 #include <grp.h>
 #include <iostream>
+#include <iterator>
 #include <poll.h>
 #include <pwd.h>
+#include <set>
 #include <stop_token>
 #include <string>
 #include <string_view>
 #include <sys/poll.h>
+#include <sys/ptrace.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/types.h>
 #include <sys/un.h>
+#include <sys/user.h>
 #include <sys/wait.h>
 #include <system_error>
 #include <thread>
 #include <unistd.h>
 #include <utility>
+#include <vector>
 
 namespace privilege = omarchy::privilege;
 
@@ -497,6 +502,157 @@ auto terminate_process(const privilege::ProcessId pid) -> void {
     return !result.has_value() && result.error() == privilege::Error::denied;
 }
 
+[[nodiscard]] auto scope_files() -> std::set<std::string> {
+    std::set<std::string> result;
+    for (const auto &entry :
+         std::filesystem::directory_iterator{"/var/lib/omarchy-privilege/scopes"}) {
+        const auto name = entry.path().filename().string();
+        if (name.starts_with("s-")) {
+            result.insert(name);
+        }
+    }
+    return result;
+}
+
+[[nodiscard]] auto child_of(const privilege::ProcessId parent) -> privilege::ProcessId {
+    const std::string path =
+        "/proc/" + std::to_string(parent) + "/task/" + std::to_string(parent) + "/children";
+    std::ifstream input{path};
+    privilege::ProcessId child{};
+    privilege::ProcessId extra{};
+    if (!(input >> child) || child <= 0 || (input >> extra)) {
+        return -1;
+    }
+    return child;
+}
+
+[[nodiscard]] auto zombie(const privilege::ProcessId pid) -> bool {
+    for (int attempt{}; attempt < 100; ++attempt) {
+        std::ifstream input{"/proc/" + std::to_string(pid) + "/stat"};
+        std::string line;
+        if (std::getline(input, line)) {
+            const auto end = line.rfind(')');
+            if (end != std::string::npos && end + 2U < line.size() && line[end + 2U] == 'Z') {
+                return true;
+            }
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds{2});
+    }
+    return false;
+}
+
+// INVARIANT: waitpid returns a Linux bitfield, so unsigned conversion preserves every bit.
+[[nodiscard]] auto wait_bits(const int status) -> unsigned int {
+    return static_cast<unsigned int>(status);
+}
+
+// Linux waitpid encodes the stop signal in bits 8..15 and a stopped event as low byte 0x7f.
+[[nodiscard]] auto trace_stopped(const int status) -> bool {
+    return (wait_bits(status) & 0xffU) == 0x7fU;
+}
+
+[[nodiscard]] auto trace_signal(const int status) -> unsigned int {
+    return (wait_bits(status) >> 8U) & 0xffU;
+}
+
+[[nodiscard]] auto trace_exited_cleanly(const int status) -> bool {
+    return (wait_bits(status) & 0x7fU) == 0U && trace_signal(status) == 0U;
+}
+
+[[nodiscard]] auto release_write_entry(const privilege::ProcessId traced) -> bool {
+    user_regs_struct registers{};
+    if (::ptrace(PTRACE_GETREGS, traced, nullptr, &registers) != 0 ||
+        registers.orig_rax != SYS_write || registers.rdx != 1U) {
+        return false;
+    }
+    errno = 0;
+    const auto word = ::ptrace(PTRACE_PEEKDATA, traced, registers.rsi, nullptr);
+    return errno == 0 && (static_cast<unsigned long>(word) & 0xffU) == 'R';
+}
+
+[[nodiscard]] auto trace_release_failure(const privilege::ProcessId traced) -> bool {
+    constexpr unsigned long options{PTRACE_O_TRACESYSGOOD | PTRACE_O_EXITKILL};
+    if (::ptrace(PTRACE_SETOPTIONS, traced, nullptr, options) != 0) {
+        return false;
+    }
+    bool entering{true};
+    bool killed_child{};
+    for (int step{}; step < 20000; ++step) {
+        if (::ptrace(PTRACE_SYSCALL, traced, nullptr, nullptr) != 0) {
+            return false;
+        }
+        int status{};
+        if (::waitpid(traced, &status, 0) != traced) {
+            return false;
+        }
+        if ((wait_bits(status) & 0x7fU) == 0U) {
+            return killed_child && trace_exited_cleanly(status);
+        }
+        if (!trace_stopped(status)) {
+            return false;
+        }
+        constexpr unsigned int linux_sigtrap{5U};
+        constexpr int linux_sigkill{9};
+        if (trace_signal(status) == (linux_sigtrap | 0x80U)) {
+            if (entering && !killed_child && release_write_entry(traced)) {
+                const auto scoped_child = child_of(traced);
+                if (scoped_child <= 0 || ::syscall(SYS_kill, scoped_child, linux_sigkill) != 0 ||
+                    !zombie(scoped_child)) {
+                    return false;
+                }
+                killed_child = true;
+            }
+            entering = !entering;
+        }
+    }
+    return false;
+}
+
+[[nodiscard]] auto startup_release_failure_refuses() -> bool {
+    const auto before = scope_files();
+    const auto traced = ::fork();
+    if (traced < 0) {
+        return fail("release_failure.fork");
+    }
+    if (traced == 0) {
+        constexpr int linux_sigstop{19};
+        if (::ptrace(PTRACE_TRACEME, 0, nullptr, nullptr) != 0 ||
+            ::syscall(SYS_kill, ::getpid(), linux_sigstop) != 0) {
+            _exit(2);
+        }
+        privilege::Route route{};
+        route.id.value.front() = std::byte{4U};
+        route.remaining_lifetime = std::chrono::seconds{90};
+        const privilege::Argv command{bytes(self_path), bytes("sender")};
+        const auto result = privilege::launch_scope(route, command);
+        _exit(!result.has_value() && result.error() == privilege::Error::unknown_execution_outcome
+                  ? 0
+                  : 1);
+    }
+    int status{};
+    if (::waitpid(traced, &status, 0) != traced || !trace_stopped(status) ||
+        !trace_release_failure(traced)) {
+        return fail("release_failure.trace");
+    }
+    const auto after = scope_files();
+    std::vector<std::string> added;
+    std::ranges::set_difference(after, before, std::back_inserter(added));
+    if (added.size() != 1U) {
+        return fail("release_failure.record_count");
+    }
+    std::ifstream record{"/var/lib/omarchy-privilege/scopes/" + added.front()};
+    std::string line;
+    std::string last;
+    while (std::getline(record, line)) {
+        last = line;
+    }
+    if (last != "2" ||
+        std::filesystem::exists("/sys/fs/cgroup/omarchy-privilege/" + added.front())) {
+        return fail("release_failure.refusing_or_cgroup_cleanup");
+    }
+    return true;
+}
+
 [[nodiscard]] auto prepared_listener() -> int {
     const int listener = install_fixture();
     if (listener < 0) {
@@ -512,6 +668,10 @@ auto terminate_process(const privilege::ProcessId pid) -> void {
     }
     if (!multithreaded_launch_refused()) {
         (void)fail("multithreaded_launch_refused");
+        (void)::close(listener);
+        return -1;
+    }
+    if (!startup_release_failure_refuses()) {
         (void)::close(listener);
         return -1;
     }

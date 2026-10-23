@@ -7,6 +7,7 @@
 #include <bits/types/struct_iovec.h>
 #include <charconv>
 #include <chrono>
+#include <csignal>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -81,6 +82,8 @@ class CreatedCgroup final {
     CreatedCgroup(const int parent, std::string name) : parent_{parent}, name_{std::move(name)} {}
     CreatedCgroup(const CreatedCgroup &) = delete;
     auto operator=(const CreatedCgroup &) -> CreatedCgroup & = delete;
+    CreatedCgroup(CreatedCgroup &&) = delete;
+    auto operator=(CreatedCgroup &&) -> CreatedCgroup & = delete;
     ~CreatedCgroup() {
         if (active_) {
             (void)::unlinkat(parent_, name_.c_str(), AT_REMOVEDIR);
@@ -578,13 +581,48 @@ auto terminate_process(const ProcessId pid) -> void {
 }
 
 [[nodiscard]] auto release_child(const int gate, const ProcessId pid) -> bool {
+    // The broker was checked to be single-threaded before fork; ignore EPIPE's signal only
+    // around this one pipe write so a dead held child cannot kill the broker before cleanup.
+    constexpr int linux_sigpipe{13};
+    const auto previous = std::signal(linux_sigpipe, SIG_IGN);
+    if (previous == SIG_ERR) {
+        terminate_process(pid);
+        (void)::waitpid(pid, nullptr, 0);
+        return false;
+    }
     const char release{'R'};
-    if (::write(gate, &release, 1U) == 1) {
+    const bool released = ::write(gate, &release, 1U) == 1;
+    const bool restored = std::signal(linux_sigpipe, previous) != SIG_ERR;
+    if (released && restored) {
         return true;
     }
     terminate_process(pid);
     (void)::waitpid(pid, nullptr, 0);
     return false;
+}
+
+[[nodiscard]] auto held_scope_matches(const RequestId &request, const CgroupIdentity identity)
+    -> bool {
+    auto &registry = scope_registry();
+    const std::scoped_lock lock{registry.mutex};
+    const auto held = registry.held.find(scope_name(request));
+    struct stat metadata{};
+    return held != registry.held.end() && ::fstat(held->second.cgroup.get(), &metadata) == 0 &&
+           metadata.st_ino == identity;
+}
+
+auto cleanup_failed_release(const RequestId &request, const std::string &name) -> void {
+    const auto closed = close_scope(request);
+    if (!closed.has_value()) {
+        auto &registry = scope_registry();
+        const std::scoped_lock lock{registry.mutex};
+        registry.held.erase(name);
+    }
+}
+
+[[nodiscard]] auto local_after_closure() -> bool {
+    const auto current_mode = mode();
+    return current_mode.has_value() && (*current_mode == "disabled\n" || broker_available());
 }
 
 [[nodiscard]] auto account_groups(const passwd &requester) -> Result<std::vector<gid_t>> {
@@ -936,7 +974,6 @@ auto launch_scope(const Route &route, const Argv &argv) -> Result<Scope> {
         (void)::waitpid(child, nullptr, 0);
         return std::unexpected{Error::unavailable};
     }
-    created_cgroup.publish();
     {
         auto &registry = scope_registry();
         const std::scoped_lock lock{registry.mutex};
@@ -947,8 +984,10 @@ auto launch_scope(const Route &route, const Argv &argv) -> Result<Scope> {
                                     });
     }
     if (!release_child(gate_write.get(), child)) {
+        cleanup_failed_release(request, name);
         return std::unexpected{Error::unknown_execution_outcome};
     }
+    created_cgroup.publish();
     return Scope{
         .route_id = route.id,
         .request_id = request,
@@ -1060,11 +1099,16 @@ auto classify_caller(const KernelPeer &peer) -> Result<ScopeClassification> {
         return result;
     }
     if (record->state == ScopeState::closed) {
-        const auto current_mode = mode();
-        if (current_mode.has_value() && (*current_mode == "disabled\n" || broker_available())) {
+        if (local_after_closure()) {
             result.disposition = ScopeDisposition::local;
             result.route_id.reset();
         }
+        return result;
+    }
+    if (record->state != ScopeState::active) {
+        return result;
+    }
+    if (!held_scope_matches(*request, record->cgroup)) {
         return result;
     }
     auto current_mode = mode();
