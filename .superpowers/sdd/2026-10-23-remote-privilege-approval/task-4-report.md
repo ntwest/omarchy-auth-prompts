@@ -14,3 +14,5 @@ privilege/native/gate.sh all
 The C++ gate was explicit: `./gate.sh format`, `./gate.sh lint`, and `./gate.sh test`; config was `gate=explicit tidy=shipped format=.clang-format std=23 exceptions=unknown overrides=0`. No suppression or override was added. The helper uses the existing OpenSSH 10.6p1 source-tree pin `47f321096c6163850d5b0827810b8cde8f98e2ab16f329503f8f18959e02f07e`. Proof artifacts report `proof_provider:true`; production artifacts report `proof_provider:false`.
 
 No root action, installation, SSH connection, hardware key, HID, USB, or live configuration was used. Parent review remains required because this worker was directed not to dispatch a nested reviewer.
+
+The 22 focused checks run the native fake provider on the host worktree. They are not VM evidence. `SUITE=crypto` is pending Task 2's exclusive lab-runner integration and must run before Task 4 is presented as complete.
