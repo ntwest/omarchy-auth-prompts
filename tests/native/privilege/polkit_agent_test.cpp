@@ -56,6 +56,8 @@ auto main() -> int {
         .action = "org.freedesktop.policykit.exec",
         .program = "/usr/bin/id",
         .cookie = "one-cookie",
+        .caller_pid = 124,
+        .subject_pid = 123,
         .offered_administrator_uids = {0U, 1000U},
     };
     const auto selected = privilege::validate_agent_challenge(binding, challenge);
@@ -76,6 +78,24 @@ auto main() -> int {
     challenge.program = "/usr/bin/false";
     valid = check(!privilege::validate_agent_challenge(binding, challenge).has_value(),
                   "wrong program") &&
+            valid;
+    challenge.program = "/usr/bin/id";
+
+    challenge.caller_pid = 125;
+    valid = check(!privilege::validate_agent_challenge(binding, challenge).has_value(),
+                  "wrong caller pid") &&
+            valid;
+    challenge.caller_pid = 124;
+
+    challenge.subject_pid = 125;
+    valid = check(!privilege::validate_agent_challenge(binding, challenge).has_value(),
+                  "wrong subject pid") &&
+            valid;
+    challenge.subject_pid = 123;
+
+    challenge.program.clear();
+    valid = check(privilege::validate_agent_challenge(binding, challenge).has_value(),
+                  "localized details omit program") &&
             valid;
     challenge.program = "/usr/bin/id";
 
@@ -116,8 +136,8 @@ auto main() -> int {
         sd_bus_message_append(message.get(), "sss", "org.freedesktop.policykit.exec", "prompt",
                               "dialog-password") < 0 ||
         sd_bus_message_open_container(message.get(), SD_BUS_TYPE_ARRAY, "{ss}") < 0 ||
-        sd_bus_message_append(message.get(), "{ss}", "user", "root") < 0 ||
-        sd_bus_message_append(message.get(), "{ss}", "program", "/usr/bin/id") < 0 ||
+        sd_bus_message_append(message.get(), "{ss}", "polkit.caller-pid", "124") < 0 ||
+        sd_bus_message_append(message.get(), "{ss}", "polkit.subject-pid", "123") < 0 ||
         sd_bus_message_close_container(message.get()) < 0 ||
         sd_bus_message_append(message.get(), "s", "one-cookie") < 0 ||
         sd_bus_message_open_container(message.get(), SD_BUS_TYPE_ARRAY, "(sa{sv})") < 0 ||
@@ -139,9 +159,10 @@ auto main() -> int {
     const auto parsed = privilege::detail::parse_agent_challenge(message.get());
     valid = check(parsed.has_value() && parsed->sender == ":1.42" &&
                       parsed->action == "org.freedesktop.policykit.exec" &&
-                      parsed->program == "/usr/bin/id" && parsed->cookie == "one-cookie" &&
+                      parsed->program.empty() && parsed->cookie == "one-cookie" &&
+                      parsed->caller_pid == 124 && parsed->subject_pid == 123 &&
                       parsed->offered_administrator_uids == std::vector<privilege::UserId>{0U},
-                  "stock BeginAuthentication payload") &&
+                  "stock localized BeginAuthentication payload") &&
             valid;
     return valid ? 0 : 1;
 }

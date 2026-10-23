@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <charconv>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -13,10 +14,12 @@
 #include <fstream>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <poll.h>
 #include <string>
 #include <string_view>
 #include <sys/poll.h>
+#include <system_error>
 #include <systemd/sd-bus-protocol.h>
 #include <systemd/sd-bus.h>
 #include <unistd.h>
@@ -113,7 +116,42 @@ auto live_pidfd(const int descriptor) -> bool {
     return ::poll(&item, 1U, 0) == 0;
 }
 
-auto parse_program_detail(sd_bus_message *const message, std::string &program) -> bool {
+auto parse_positive_pid(const std::string_view text) -> std::optional<ProcessId> {
+    ProcessId pid{};
+    const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), pid);
+    if (error != std::errc{} || end != text.data() + text.size() || pid <= 0) {
+        return std::nullopt;
+    }
+    return pid;
+}
+
+auto assign_detail(AgentChallenge &challenge, const std::string_view key,
+                   const std::string_view value) -> bool {
+    if (key == "program") {
+        if (!challenge.program.empty() || value.empty()) {
+            report_lab_agent_stage("program_duplicate_or_empty");
+            return false;
+        }
+        challenge.program = value;
+    } else if (key == "polkit.caller-pid") {
+        const auto pid = parse_positive_pid(value);
+        if (!pid.has_value() || challenge.caller_pid != 0) {
+            report_lab_agent_stage("caller_pid_invalid");
+            return false;
+        }
+        challenge.caller_pid = *pid;
+    } else if (key == "polkit.subject-pid") {
+        const auto pid = parse_positive_pid(value);
+        if (!pid.has_value() || challenge.subject_pid != 0) {
+            report_lab_agent_stage("subject_pid_invalid");
+            return false;
+        }
+        challenge.subject_pid = *pid;
+    }
+    return true;
+}
+
+auto parse_challenge_details(sd_bus_message *const message, AgentChallenge &challenge) -> bool {
     if (sd_bus_message_enter_container(message, SD_BUS_TYPE_ARRAY, "{ss}") < 0) {
         report_lab_agent_stage("details_enter");
         return false;
@@ -134,20 +172,16 @@ auto parse_program_detail(sd_bus_message *const message, std::string &program) -
             report_lab_agent_stage("detail_read");
             return false;
         }
-        if (std::string_view{key} == "program") {
-            if (!program.empty()) {
-                report_lab_agent_stage("program_duplicate");
-                return false;
-            }
-            program = value;
+        if (!assign_detail(challenge, key, value)) {
+            return false;
         }
     }
     if (sd_bus_message_exit_container(message) < 0) {
         report_lab_agent_stage("details_exit");
         return false;
     }
-    if (program.empty()) {
-        report_lab_agent_stage("program_missing");
+    if (challenge.caller_pid <= 0 || challenge.subject_pid <= 0) {
+        report_lab_agent_stage("pid_details_missing");
         return false;
     }
     return true;
@@ -215,7 +249,7 @@ auto parse_challenge(sd_bus_message *const message) -> Result<AgentChallenge> {
     }
     result.sender = sender;
     result.action = action;
-    if (!parse_program_detail(message, result.program)) {
+    if (!parse_challenge_details(message, result)) {
         return std::unexpected{Error::invalid_input};
     }
     const char *cookie = nullptr;
@@ -312,11 +346,13 @@ struct PolkitAgent::Impl final {
         }
         auto administrator = validate_agent_challenge(self.binding, *challenge);
         if (!administrator.has_value()) {
-            self.refused_identity = challenge->sender == self.binding.authority_bus_owner &&
-                                    challenge->action == self.binding.action &&
-                                    challenge->program == self.binding.program &&
-                                    !challenge->cookie.empty() &&
-                                    !challenge->offered_administrator_uids.empty();
+            self.refused_identity =
+                challenge->sender == self.binding.authority_bus_owner &&
+                challenge->action == self.binding.action &&
+                challenge->caller_pid == self.binding.child_pid &&
+                challenge->subject_pid == self.binding.parent_pid &&
+                (challenge->program.empty() || challenge->program == self.binding.program) &&
+                !challenge->cookie.empty() && !challenge->offered_administrator_uids.empty();
             return self.reject("challenge_binding");
         }
         const int response =
@@ -353,7 +389,11 @@ auto validate_agent_challenge(const AgentBinding &binding, const AgentChallenge 
         report_lab_agent_stage("action_mismatch");
         return std::unexpected{Error::denied};
     }
-    if (challenge.program != binding.program) {
+    if (challenge.caller_pid != binding.child_pid || challenge.subject_pid != binding.parent_pid) {
+        report_lab_agent_stage("process_pid_mismatch");
+        return std::unexpected{Error::denied};
+    }
+    if (!challenge.program.empty() && challenge.program != binding.program) {
         report_lab_agent_stage("program_mismatch");
         return std::unexpected{Error::denied};
     }

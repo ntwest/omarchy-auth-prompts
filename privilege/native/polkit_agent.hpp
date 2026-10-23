@@ -36,6 +36,8 @@ struct AgentChallenge final {
     std::string action;
     std::string program;
     std::string cookie;
+    ProcessId caller_pid{};
+    ProcessId subject_pid{};
     std::vector<UserId> offered_administrator_uids;
 };
 
