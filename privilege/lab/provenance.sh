@@ -103,7 +103,26 @@ authority_input_paths=(
     .privilege-build/crypto/review17-proof/source/regress/misc/sk-dummy/sk-dummy.so
 )
 authority_one_input_paths=("${authority_input_paths[@]}")
+callback_input_paths=(
+    privilege/lab/guest-run.sh privilege/lab/run.sh privilege/lab/prepare.sh
+    privilege/lab/provenance.sh privilege/lab/image.lock privilege/lab/arch-boxes.asc
+    privilege/lab/callback_suite.cpp privilege/lab/authority_suite.cpp
+    privilege/native/CMakeLists.txt privilege/native/CMakePresets.json privilege/native/gate.sh
+    privilege/native/types.hpp privilege/native/authority_instance.hpp
+    privilege/native/authority_instance.cpp privilege/native/policy_image.hpp
+    privilege/native/policy_image.cpp privilege/native/protocol.hpp
+    privilege/native/protocol.cpp privilege/native/outcomes.hpp
+    privilege/native/outcomes.cpp privilege/native/scope.hpp privilege/native/scope.cpp
+    privilege/native/launcher.hpp privilege/native/launcher.cpp
+    privilege/native/offline_verifier.cpp privilege/native/polkit_agent.hpp
+    privilege/native/polkit_agent.cpp tests/native/privilege/polkit_agent_test.cpp
+    tests/native/privilege/authority_marker_test.cpp
+    tests/privilege_lab.py tests/test_privilege_authority.py
+    .privilege-build/native/privilege_callback_suite
+    .privilege-build/native/privilege_authority_suite
+)
 scope_seed_paths=(guest-run.sh scope-suite outcomes-test)
+callback_seed_paths=(guest-run.sh authority-suite callback-suite)
 authority_seed_paths=(
     guest-run.sh scope-suite outcomes-test authority-suite policy-suite policy-transition
     production-verifier production-manifest.json
@@ -140,6 +159,11 @@ authority_stage_pairs=(
     privilege/lab/authority-one-askpass\|authority-one-askpass
 )
 authority_one_stage_pairs=("${authority_stage_pairs[@]}")
+callback_stage_pairs=(
+    privilege/lab/guest-run.sh\|guest-run.sh
+    .privilege-build/native/privilege_authority_suite\|authority-suite
+    .privilege-build/native/privilege_callback_suite\|callback-suite
+)
 
 lab_verify_task4_production() (
     set -euo pipefail
@@ -189,6 +213,7 @@ lab_record_inputs() (
         scope) paths=("${scope_input_paths[@]}") ;;
         authority) paths=("${authority_input_paths[@]}") ;;
         authority-one) paths=("${authority_one_input_paths[@]}") ;;
+        authority-callbacks) paths=("${callback_input_paths[@]}") ;;
         *) return 1 ;;
     esac
     cd -- "$repo"
@@ -206,6 +231,7 @@ lab_verify_inputs() (
         scope) paths=("${scope_input_paths[@]}") ;;
         authority) paths=("${authority_input_paths[@]}") ;;
         authority-one) paths=("${authority_one_input_paths[@]}") ;;
+        authority-callbacks) paths=("${callback_input_paths[@]}") ;;
         *) return 1 ;;
     esac
     cd -- "$repo"
@@ -223,6 +249,7 @@ lab_record_seed() (
         scope) paths=("${scope_seed_paths[@]}") ;;
         authority) paths=("${authority_seed_paths[@]}") ;;
         authority-one) paths=("${authority_one_seed_paths[@]}") ;;
+        authority-callbacks) paths=("${callback_seed_paths[@]}") ;;
         *) return 1 ;;
     esac
     cd -- "$directory"
@@ -240,6 +267,7 @@ lab_verify_seed() (
         scope) paths=("${scope_seed_paths[@]}") ;;
         authority) paths=("${authority_seed_paths[@]}") ;;
         authority-one) paths=("${authority_one_seed_paths[@]}") ;;
+        authority-callbacks) paths=("${callback_seed_paths[@]}") ;;
         *) return 1 ;;
     esac
     cd -- "$directory"
@@ -258,6 +286,7 @@ lab_verify_staged() (
         scope) pairs=("${scope_stage_pairs[@]}") ;;
         authority) pairs=("${authority_stage_pairs[@]}") ;;
         authority-one) pairs=("${authority_one_stage_pairs[@]}") ;;
+        authority-callbacks) pairs=("${callback_stage_pairs[@]}") ;;
         *) return 1 ;;
     esac
     test -f "$frozen_manifest" && test ! -L "$frozen_manifest" || return 1

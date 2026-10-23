@@ -265,6 +265,61 @@ def test_full_authority_serial_rejects_child_stdout_marker(tmp_path: Path) -> No
     assert result.stdout == "0\n"
 
 
+def test_callback_suite_source_seed_and_fd3_records(tmp_path: Path) -> None:
+    """The four real callback refusals have their own sealed native input and marker set."""
+    (tmp_path / ".nobackup").touch()
+    repository = Path(__file__).resolve().parent.parent
+    provenance = repository / "privilege/lab/provenance.sh"
+    listed = subprocess.run(
+        [
+            "bash", "-c",
+            'source "$1"; printf "source:%s\\n" "${callback_input_paths[@]}"; '
+            'printf "seed:%s\\n" "${callback_seed_paths[@]}"; '
+            'printf "pair:%s\\n" "${callback_stage_pairs[@]}"',
+            "bash", str(provenance),
+        ],
+        capture_output=True,
+        check=False,
+        text=True,
+    )
+    assert listed.returncode == 0, listed.stderr
+    assert "source:privilege/lab/callback_suite.cpp" in listed.stdout
+    assert "source:.privilege-build/native/privilege_callback_suite" in listed.stdout
+    assert "seed:callback-suite" in listed.stdout
+    assert "pair:.privilege-build/native/privilege_callback_suite|callback-suite" in listed.stdout
+    guest = (repository / "privilege/lab/guest-run.sh").read_text()
+    functions = tmp_path / "guest-functions.sh"
+    functions.write_text(guest.split('\ncase "${1:-}" in\n', maxsplit=1)[0])
+    markers = (
+        "non_root_response_sender_rejected",
+        "uid_zero_response_subject_rejected",
+        "disallowed_identity_rejected",
+        "cross_job_cookie_rejected",
+    )
+    marker_file = tmp_path / "callback-markers"
+    marker_file.write_text("".join(f"OMARCHY_PRIVILEGE_LAB {name} passed\n" for name in markers))
+    command = 'source "$1"; lab_relay_native_assertions authority-callbacks "$2"'
+    accepted = subprocess.run(
+        ["bash", "-c", command, "bash", str(functions), str(marker_file)],
+        capture_output=True,
+        check=False,
+        text=True,
+    )
+    assert accepted.returncode == 0, accepted.stderr
+    assert set(accepted.stdout.splitlines()) == {
+        f"OMARCHY_PRIVILEGE_LAB native_assertion {name} passed" for name in markers
+    }
+    marker_file.write_text(marker_file.read_text().replace("OMARCHY_PRIVILEGE_LAB cross_job_cookie_rejected passed\n", ""))
+    rejected = subprocess.run(
+        ["bash", "-c", command, "bash", str(functions), str(marker_file)],
+        capture_output=True,
+        check=False,
+        text=True,
+    )
+    assert rejected.returncode != 0
+    assert rejected.stdout == ""
+
+
 def test_fake_sk_signature_verifies_with_reviewed_production_helper(tmp_path: Path) -> None:
     """The proof signer and shipped offline verifier agree on key, frame, and SK flags."""
     (tmp_path / ".nobackup").touch()
@@ -393,6 +448,17 @@ class OneRequestTransport:
         return self.report
 
 
+class CallbackTransport:
+    """Return a saved callback report without starting a guest."""
+
+    def __init__(self, report: Path) -> None:
+        self.report: Path = report
+
+    def run_suite(self, name: str) -> Path:
+        assert name == "authority-callbacks"
+        return self.report
+
+
 def _fixture_report(path: Path, checks: dict[str, bool]) -> None:
     path.write_text(
         json.dumps(
@@ -470,6 +536,30 @@ def test_one_request_report_accepts_only_six_observed_native_markers(tmp_path: P
     report.write_text(json.dumps(contents))
     with pytest.raises(ValidationError, match="checks"):
         PrivilegeVM(OneRequestTransport(report)).run_suite("authority-one")
+
+
+def test_callback_report_requires_exact_four_refusals(tmp_path: Path) -> None:
+    """The callback checkpoint cannot borrow authority-one or full-suite checks."""
+    report = tmp_path / "authority-callbacks.json"
+    checks = {
+        "non_root_response_sender_rejected": True,
+        "uid_zero_response_subject_rejected": True,
+        "disallowed_identity_rejected": True,
+        "cross_job_cookie_rejected": True,
+    }
+    _fixture_report(report, checks)
+    contents = json.loads(report.read_text())
+    contents["events"][0]["phase"] = "authority-callbacks"
+    contents["events"][0]["request_id"] = "authority-callbacks-v1"
+    for field in ("source_manifest_sha256", "seed_manifest_sha256", "seed_iso_sha256"):
+        contents["evidence"][f"authority_callbacks_{field}"] = contents["evidence"].pop(f"authority_{field}")
+    del contents["evidence"]["authority_public_key_sha256"]
+    report.write_text(json.dumps(contents))
+    assert PrivilegeVM(CallbackTransport(report)).run_suite("authority-callbacks").passed
+    del contents["checks"]["cross_job_cookie_rejected"]
+    report.write_text(json.dumps(contents))
+    with pytest.raises(ValidationError, match="checks"):
+        PrivilegeVM(CallbackTransport(report)).run_suite("authority-callbacks")
 
 
 @pytest.fixture(scope="module")

@@ -122,6 +122,14 @@ _AUTHORITY_ONE_CHECKS = frozenset(
         "unrelated_turn_sender_rejected",
     }
 )
+_CALLBACK_CHECKS = frozenset(
+    {
+        "non_root_response_sender_rejected",
+        "uid_zero_response_subject_rejected",
+        "disallowed_identity_rejected",
+        "cross_job_cookie_rejected",
+    }
+)
 _SUITE = re.compile(r"[a-z0-9][a-z0-9-]{0,31}\Z")
 _EVENT_TEXT = re.compile(r"[A-Za-z0-9_.:-]{1,128}\Z")
 _SHA256 = re.compile(r"[0-9a-f]{64}\Z")
@@ -183,6 +191,11 @@ _AUTHORITY_ONE_EVIDENCE_FIELDS = _EVIDENCE_FIELDS | {
     "authority_one_seed_iso_sha256",
     "authority_one_public_key_sha256",
 }
+_CALLBACK_EVIDENCE_FIELDS = _EVIDENCE_FIELDS | {
+    "authority_callbacks_source_manifest_sha256",
+    "authority_callbacks_seed_manifest_sha256",
+    "authority_callbacks_seed_iso_sha256",
+}
 _PROOF_EVIDENCE_HASH_FIELDS = {
     "authority_source_manifest_sha256",
     "authority_seed_manifest_sha256",
@@ -195,6 +208,9 @@ _PROOF_EVIDENCE_HASH_FIELDS = {
     "authority_one_seed_manifest_sha256",
     "authority_one_seed_iso_sha256",
     "authority_one_public_key_sha256",
+    "authority_callbacks_source_manifest_sha256",
+    "authority_callbacks_seed_manifest_sha256",
+    "authority_callbacks_seed_iso_sha256",
 }
 _SUITE_CHECKS = {
     "bootstrap": _BOOTSTRAP_CHECKS,
@@ -202,6 +218,7 @@ _SUITE_CHECKS = {
     "policy": _POLICY_CHECKS,
     "authority": _AUTHORITY_CHECKS,
     "authority-one": _AUTHORITY_ONE_CHECKS,
+    "authority-callbacks": _CALLBACK_CHECKS,
     "scope": _SCOPE_CHECKS,
 }
 _SUITE_EVIDENCE_FIELDS = {
@@ -210,6 +227,7 @@ _SUITE_EVIDENCE_FIELDS = {
     "policy": _POLICY_EVIDENCE_FIELDS,
     "authority": _AUTHORITY_EVIDENCE_FIELDS,
     "authority-one": _AUTHORITY_ONE_EVIDENCE_FIELDS,
+    "authority-callbacks": _CALLBACK_EVIDENCE_FIELDS,
     "scope": _SCOPE_EVIDENCE_FIELDS,
 }
 _POLKIT_PACKAGE_URL = "https://archive.archlinux.org/packages/p/polkit/polkit-127-3-x86_64.pkg.tar.zst"

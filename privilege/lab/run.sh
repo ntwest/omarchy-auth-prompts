@@ -3,7 +3,7 @@
 set -euo pipefail
 
 suite=${1:-bootstrap}
-if [[ $suite != bootstrap && $suite != policy && $suite != crypto && $suite != scope && $suite != authority && $suite != authority-one ]]; then
+if [[ $suite != bootstrap && $suite != policy && $suite != crypto && $suite != scope && $suite != authority && $suite != authority-one && $suite != authority-callbacks ]]; then
     printf 'unsupported privilege lab suite: %s\n' "$suite" >&2
     exit 64
 fi
@@ -34,7 +34,7 @@ fi
 rm -f -- "$build/reports/$suite.json"
 if [[ $suite == policy ]]; then
     rm -f -- "$build/reports/policy-inputs.sha256" "$build/reports/policy-seed.sha256"
-elif [[ $suite == scope || $suite == authority || $suite == authority-one ]]; then
+elif [[ $suite == scope || $suite == authority || $suite == authority-one || $suite == authority-callbacks ]]; then
     rm -f -- "$build/reports/$suite-inputs.sha256" "$build/reports/$suite-seed.sha256"
 fi
 make_private_dir "$build/seed"
@@ -46,7 +46,7 @@ if [[ $suite == policy ]]; then
     chmod 0400 "$input_manifest"
     input_hash=$(sha256sum "$input_manifest" | awk '{print $1}')
     readonly input_hash
-elif [[ $suite == scope || $suite == authority || $suite == authority-one ]]; then
+elif [[ $suite == scope || $suite == authority || $suite == authority-one || $suite == authority-callbacks ]]; then
     input_manifest="$seed_dir/$suite-inputs.sha256"
     lab_record_inputs "$suite" "$repo" "$input_manifest"
     chmod 0400 "$input_manifest"
@@ -65,7 +65,7 @@ if [[ $suite == policy ]]; then
         exit 70
     }
 fi
-if [[ $suite == scope || $suite == authority || $suite == authority-one ]]; then
+if [[ $suite == scope || $suite == authority || $suite == authority-one || $suite == authority-callbacks ]]; then
     evidence_prefix=${suite//-/_}
     lab_verify_inputs "$suite" "$repo" "$input_manifest" && test "$input_hash" = "$(sha256sum "$input_manifest" | awk '{print $1}')" || {
         printf '%s input changed during preparation; refusing stale proof\n' "$suite" >&2
@@ -117,8 +117,12 @@ if [[ $suite == policy ]]; then
     cmp -- "$input_manifest" "$seed_dir/policy-source.sha256"
     seed_manifest_hash=$(sha256sum "$seed_dir/policy-seed.sha256" | awk '{print $1}')
 fi
-if [[ $suite == scope || $suite == authority || $suite == authority-one ]]; then
-    if [[ $suite == authority || $suite == authority-one ]]; then
+if [[ $suite == scope || $suite == authority || $suite == authority-one || $suite == authority-callbacks ]]; then
+    if [[ $suite == authority-callbacks ]]; then
+        for pair in "${callback_stage_pairs[@]}"; do
+            cp -- "$repo/${pair%%|*}" "$seed_dir/${pair#*|}"
+        done
+    elif [[ $suite == authority || $suite == authority-one ]]; then
         for pair in "${authority_stage_pairs[@]}"; do
             cp -- "$repo/${pair%%|*}" "$seed_dir/${pair#*|}"
         done
@@ -147,8 +151,13 @@ else
     policy_inputs=()
     if [[ $suite == policy ]]; then
         policy_inputs=("$seed_dir/policy-suite" "$seed_dir/policy-transition" "$seed_dir/pending-auth-agent" "$seed_dir/guest-run.sh" "$seed_dir/policy-source.sha256" "$seed_dir/policy-seed.sha256")
-    elif [[ $suite == scope || $suite == authority || $suite == authority-one ]]; then
-        local_inputs=("$seed_dir/scope-suite" "$seed_dir/outcomes-test" "$seed_dir/guest-run.sh" "$seed_dir/$suite-source.sha256" "$seed_dir/$suite-seed.sha256")
+    elif [[ $suite == scope || $suite == authority || $suite == authority-one || $suite == authority-callbacks ]]; then
+        local_inputs=("$seed_dir/guest-run.sh" "$seed_dir/$suite-source.sha256" "$seed_dir/$suite-seed.sha256")
+        if [[ $suite == authority-callbacks ]]; then
+            local_inputs+=("$seed_dir/authority-suite" "$seed_dir/callback-suite")
+        else
+            local_inputs+=("$seed_dir/scope-suite" "$seed_dir/outcomes-test")
+        fi
         if [[ $suite == authority || $suite == authority-one ]]; then
             for path in "${authority_seed_paths[@]}"; do
                 if [[ $path != guest-run.sh && $path != scope-suite && $path != outcomes-test ]]; then
@@ -168,7 +177,7 @@ if [[ $suite == policy ]]; then
         exit 70
     }
 fi
-if [[ $suite == scope || $suite == authority || $suite == authority-one ]]; then
+if [[ $suite == scope || $suite == authority || $suite == authority-one || $suite == authority-callbacks ]]; then
     seed_iso_hash=$(sha256sum "$seed" | awk '{print $1}')
     lab_verify_inputs "$suite" "$repo" "$input_manifest" && test "$input_hash" = "$(sha256sum "$input_manifest" | awk '{print $1}')" || {
         printf '%s input changed before guest boot; refusing stale proof\n' "$suite" >&2
@@ -186,7 +195,7 @@ verify_proof_inputs() {
     if [[ $suite == policy ]]; then
         policy_verify_inputs "$repo" "$input_manifest" || return 1
         policy_verify_seed "$seed_dir" "$seed_dir/policy-seed.sha256" || return 1
-    elif [[ $suite == scope || $suite == authority || $suite == authority-one ]]; then
+    elif [[ $suite == scope || $suite == authority || $suite == authority-one || $suite == authority-callbacks ]]; then
         lab_verify_inputs "$suite" "$repo" "$input_manifest" || return 1
         lab_verify_seed "$suite" "$seed_dir" "$seed_dir/$suite-seed.sha256" || return 1
         if [[ $suite == authority || $suite == authority-one ]]; then
@@ -256,7 +265,7 @@ if [[ $suite == policy ]]; then
     cp -- "$seed_dir/policy-seed.sha256" "$build/reports/policy-seed.sha256"
     chmod 0400 "$build/reports/policy-inputs.sha256" "$build/reports/policy-seed.sha256"
 fi
-if [[ $suite == scope || $suite == authority || $suite == authority-one ]]; then
+if [[ $suite == scope || $suite == authority || $suite == authority-one || $suite == authority-callbacks ]]; then
     lab_verify_inputs "$suite" "$repo" "$input_manifest" && test "$input_hash" = "$(sha256sum "$input_manifest" | awk '{print $1}')" \
         && lab_verify_seed "$suite" "$seed_dir" "$seed_dir/$suite-seed.sha256" \
         && lab_verify_staged "$suite" "$input_manifest" "$seed_dir" \
@@ -319,7 +328,7 @@ if [[ $suite == crypto ]]; then
     exit 0
 fi
 
-if [[ $suite == scope || $suite == authority || $suite == authority-one ]]; then
+if [[ $suite == scope || $suite == authority || $suite == authority-one || $suite == authority-callbacks ]]; then
     native_checks=(
         committed_result_never_becomes_not_started
         crash_before_commit_is_not_started
@@ -328,7 +337,12 @@ if [[ $suite == scope || $suite == authority || $suite == authority-one ]]; then
         cancel_commit_race_linearized
         missing_or_corrupt_outcome_is_unknown
     )
-    if [[ $suite == authority-one ]]; then
+    if [[ $suite == authority-callbacks ]]; then
+        native_checks=(
+            non_root_response_sender_rejected uid_zero_response_subject_rejected
+            disallowed_identity_rejected cross_job_cookie_rejected
+        )
+    elif [[ $suite == authority-one ]]; then
         native_checks=(
             root_sender_subject_uid_accepted real_uid_and_environment command_cwd_is_root
             fd9_released_at_command_start target_turn_blocks_then_releases_during_command

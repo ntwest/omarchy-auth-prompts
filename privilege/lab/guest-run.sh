@@ -179,6 +179,8 @@ bootstrap_from_seed() {
         suite=scope
     elif test -f "$seed_mount/omarchy-privilege-lab-authority-one"; then
         suite=authority-one
+    elif test -f "$seed_mount/omarchy-privilege-lab-authority-callbacks"; then
+        suite=authority-callbacks
     elif test -f "$seed_mount/omarchy-privilege-lab-authority"; then
         suite=authority
     else
@@ -191,20 +193,22 @@ bootstrap_from_seed() {
         stage_crypto_from_seed "$seed_mount"
     elif [[ $suite == policy ]]; then
         stage_policy_from_seed "$seed_mount"
-    elif [[ $suite == scope || $suite == authority || $suite == authority-one ]]; then
+    elif [[ $suite == scope || $suite == authority || $suite == authority-one || $suite == authority-callbacks ]]; then
         stage_native_from_seed "$suite" "$seed_mount"
     fi
     umount "$seed_mount"
     emit "proof_seed detected"
     if [[ $suite == authority-one ]]; then
         authority_one
+    elif [[ $suite == authority-callbacks ]]; then
+        authority_callbacks
     else
         "$suite"
     fi
     if [[ $suite == policy ]]; then
         policy_verify_installed
         emit "policy_seed_installed_verified"
-    elif [[ $suite == scope || $suite == authority || $suite == authority-one ]]; then
+    elif [[ $suite == scope || $suite == authority || $suite == authority-one || $suite == authority-callbacks ]]; then
         native_verify_installed "$suite"
         emit "${suite//-/_}_seed_installed_reverified"
     fi
@@ -216,7 +220,7 @@ bootstrap_from_seed() {
 stage_native_from_seed() {
     local suite=$1 seed_mount=$2 source_manifest_hash seed_manifest_hash
     local expected_lines=3
-    [[ $suite == scope || $suite == authority || $suite == authority-one ]]
+    [[ $suite == scope || $suite == authority || $suite == authority-one || $suite == authority-callbacks ]]
     if [[ $suite == authority || $suite == authority-one ]]; then expected_lines=17; fi
     test "$(wc -l <"$seed_mount/$suite-seed.sha256")" -eq "$expected_lines"
     (cd "$seed_mount" && sha256sum --check --status "$suite-seed.sha256")
@@ -225,8 +229,13 @@ stage_native_from_seed() {
     seed_manifest_hash=$(sha256sum "$seed_mount/$suite-seed.sha256" | awk '{print $1}')
     install --directory --mode 0700 /var/lib/omarchy-privilege-lab
     : >/var/lib/omarchy-privilege-lab/.nobackup
-    install --mode 0755 "$seed_mount/scope-suite" /usr/local/libexec/privilege_scope_suite
-    install --mode 0755 "$seed_mount/outcomes-test" /usr/local/libexec/privilege_outcomes_test
+    if [[ $suite == authority-callbacks ]]; then
+        install --mode 0755 "$seed_mount/authority-suite" /usr/local/libexec/privilege_authority_suite
+        install --mode 0755 "$seed_mount/callback-suite" /usr/local/libexec/privilege_callback_suite
+    else
+        install --mode 0755 "$seed_mount/scope-suite" /usr/local/libexec/privilege_scope_suite
+        install --mode 0755 "$seed_mount/outcomes-test" /usr/local/libexec/privilege_outcomes_test
+    fi
     if [[ $suite == authority || $suite == authority-one ]]; then
         install --mode 0755 "$seed_mount/authority-suite" /usr/local/libexec/privilege_authority_suite
         install --mode 0755 "$seed_mount/policy-suite" /usr/local/libexec/privilege_policy_suite
@@ -262,6 +271,9 @@ native_verify_installed() {
     local suite=$1 name path expected actual
     local manifest="/run/omarchy-privilege-lab-$suite-seed.sha256"
     local names=(guest-run.sh scope-suite outcomes-test)
+    if [[ $suite == authority-callbacks ]]; then
+        names=(guest-run.sh authority-suite callback-suite)
+    fi
     if [[ $suite == authority || $suite == authority-one ]]; then
         names+=(authority-suite policy-suite policy-transition)
     fi
@@ -276,6 +288,7 @@ native_verify_installed() {
             scope-suite) path=/usr/local/libexec/privilege_scope_suite ;;
             outcomes-test) path=/usr/local/libexec/privilege_outcomes_test ;;
             authority-suite) path=/usr/local/libexec/privilege_authority_suite ;;
+            callback-suite) path=/usr/local/libexec/privilege_callback_suite ;;
             policy-suite) path=/usr/local/libexec/privilege_policy_suite ;;
             policy-transition) path=/usr/lib/omarchy-privilege/policy-transition ;;
             production-verifier) path=/usr/libexec/omarchy-privilege/privilege-verify ;;
@@ -309,6 +322,42 @@ scope() {
     run_marked_native_suite outcomes /run/omarchy-privilege-lab/outcomes.log \
         /usr/local/libexec/privilege_outcomes_test --guest
     emit "scope passed"
+}
+
+authority_callbacks() {
+    local observations=/var/lib/omarchy-privilege-lab-authority/observations observation
+    require_lab_guest
+    test -f /var/lib/omarchy-privilege-lab-prepared
+    test "$(id -u ntw)" = 1000
+    test ! -L /var/lib/omarchy-privilege-lab-authority
+    test ! -L "$observations"
+    install --directory --mode 0700 /var/lib/omarchy-privilege-lab-authority "$observations"
+    : >/var/lib/omarchy-privilege-lab-authority/.nobackup
+    for observation in aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb; do
+        test ! -L "$observations/$observation"
+        rm -f -- "$observations/$observation"
+    done
+    install --directory --mode 0700 /run/omarchy-privilege-lab
+    : >/run/omarchy-privilege-lab/.nobackup
+    rm -f -- /usr/share/polkit-1/actions/org.omarchy.privilege-lab.authority.policy
+    install --mode 0644 /dev/stdin /etc/polkit-1/rules.d/47-omarchy-privilege-lab-authority.rules <<'EOF'
+polkit.addRule(function(action, subject) {
+    if (action.id == "org.freedesktop.policykit.exec" &&
+        action.lookup("program") == "/usr/local/libexec/privilege_authority_suite" &&
+        subject.user == "ntw") {
+        return polkit.Result.AUTH_ADMIN;
+    }
+});
+polkit.addAdminRule(function(action, subject) {
+    if (action.id == "org.freedesktop.policykit.exec" &&
+        action.lookup("program") == "/usr/local/libexec/privilege_authority_suite" &&
+        subject.user == "ntw") { return ["unix-user:root"]; }
+});
+EOF
+    systemctl restart polkit.service
+    run_marked_native_suite authority-callbacks /run/omarchy-privilege-lab/callback.log \
+        /usr/local/libexec/privilege_callback_suite run
+    emit "authority-callbacks passed"
 }
 
 run_marked_native_suite() {
@@ -409,6 +458,12 @@ lab_relay_native_assertions() {
                 committed_result_never_becomes_not_started crash_before_commit_is_not_started
                 crash_after_commit_remains_committed exec_before_response_remains_committed
                 cancel_commit_race_linearized missing_or_corrupt_outcome_is_unknown
+            )
+            ;;
+        authority-callbacks)
+            checks=(
+                non_root_response_sender_rejected uid_zero_response_subject_rejected
+                disallowed_identity_rejected cross_job_cookie_rejected
             )
             ;;
         authority-one)
