@@ -93,9 +93,9 @@ authority_one_input_paths=(
     privilege/lab/authority-one-sign privilege/lab/authority-one-askpass
     privilege/crypto/upstream.lock privilege/crypto/approval-helper.patch
     privilege/crypto/approval-helper.c privilege/crypto/build.sh
-    .privilege-build/crypto/production/privilege-verify
-    .privilege-build/crypto/production/manifest.json
-    .privilege-build/crypto/production/artifacts.sha256
+    .privilege-build/crypto/review18-production/privilege-verify
+    .privilege-build/crypto/review18-production/manifest.json
+    .privilege-build/crypto/review18-production/artifacts.sha256
     .privilege-build/crypto/review17-proof/privilege-sign
     .privilege-build/crypto/review17-proof/manifest.json
     .privilege-build/crypto/review17-proof/artifacts.sha256
@@ -129,9 +129,9 @@ authority_stage_pairs=(
 )
 authority_one_stage_pairs=(
     "${authority_stage_pairs[@]}"
-    .privilege-build/crypto/production/privilege-verify\|production-verifier
-    .privilege-build/crypto/production/manifest.json\|production-manifest.json
-    .privilege-build/crypto/production/artifacts.sha256\|production-artifacts.sha256
+    .privilege-build/crypto/review18-production/privilege-verify\|production-verifier
+    .privilege-build/crypto/review18-production/manifest.json\|production-manifest.json
+    .privilege-build/crypto/review18-production/artifacts.sha256\|production-artifacts.sha256
     .privilege-build/crypto/review17-proof/privilege-sign\|proof-signer
     .privilege-build/crypto/review17-proof/manifest.json\|proof-manifest.json
     .privilege-build/crypto/review17-proof/artifacts.sha256\|proof-artifacts.sha256
@@ -140,6 +140,46 @@ authority_one_stage_pairs=(
     .privilege-build/crypto/review17-proof/source/regress/misc/sk-dummy/sk-dummy.so\|sk-dummy.so
     privilege/lab/authority-one-sign\|authority-one-sign
     privilege/lab/authority-one-askpass\|authority-one-askpass
+)
+
+lab_verify_task4_production() (
+    set -euo pipefail
+    local repo=$1 build_name=$2 artifact_dir recipe actual
+    artifact_dir="$repo/.privilege-build/crypto/$build_name"
+    test -f "$artifact_dir/privilege-verify" && test ! -L "$artifact_dir/privilege-verify"
+    test -f "$artifact_dir/manifest.json" && test ! -L "$artifact_dir/manifest.json"
+    test -f "$artifact_dir/artifacts.sha256" && test ! -L "$artifact_dir/artifacts.sha256"
+    # The reviewed binary digest and current source recipe both have to match.
+    actual=$(sha256sum "$artifact_dir/privilege-verify" | awk '{print $1}')
+    test "$actual" = 52d7177a2ad03824a5bba80915fa4f763c5836b4448da70c25d9356c403874bc
+    sha256sum --check --status "$artifact_dir/artifacts.sha256"
+    recipe=$({
+        printf 'production\n'
+        sha256sum "$repo/privilege/crypto/build.sh" "$repo/privilege/crypto/upstream.lock" \
+            "$repo/privilege/crypto/approval-helper.patch" "$repo/privilege/crypto/approval-helper.c"
+    } | sha256sum | awk '{print $1}')
+    # shellcheck source=privilege/crypto/upstream.lock
+    source "$repo/privilege/crypto/upstream.lock"
+    python3 - "$artifact_dir/manifest.json" "$VERSION" "$recipe" "$SOURCE_TREE_SHA256" "$ARCHIVE_SHA256" <<'PY'
+import json
+import sys
+
+with open(sys.argv[1], encoding="utf-8") as stream:
+    manifest = json.load(stream)
+expected = {
+    "schema": 1,
+    "mode": "production",
+    "version": sys.argv[2],
+    "proof_provider": False,
+    "recipe_sha256": sys.argv[3],
+    "source_tree_sha256": sys.argv[4],
+    "archive_sha256": sys.argv[5],
+}
+if not isinstance(manifest, dict) or any(manifest.get(key) != value for key, value in expected.items()):
+    raise SystemExit("Task 4 production build manifest does not match reviewed source")
+PY
+    "$artifact_dir/privilege-verify" --capabilities | \
+        grep -Fx '{"version":1,"proof_provider":false,"offline_verify":true}' >/dev/null
 )
 
 lab_record_inputs() (

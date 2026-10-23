@@ -82,13 +82,32 @@ def test_one_request_source_and_seed_closure_includes_real_crypto_artifacts() ->
     source = {line.removeprefix("source:") for line in result.stdout.splitlines() if line.startswith("source:")}
     seed = {line.removeprefix("seed:") for line in result.stdout.splitlines() if line.startswith("seed:")}
     assert {
-        ".privilege-build/crypto/production/privilege-verify",
+        ".privilege-build/crypto/review18-production/privilege-verify",
         ".privilege-build/crypto/review17-proof/privilege-sign",
         ".privilege-build/crypto/review17-proof/source/regress/misc/sk-dummy/sk-dummy.so",
         "privilege/lab/authority-one-sign",
         "privilege/lab/authority-one-askpass",
     } <= source
     assert {"production-verifier", "proof-signer", "sk-dummy.so", "authority-one-sign", "authority-one-askpass"} <= seed
+
+
+def test_one_request_rejects_stale_task4_production_artifact() -> None:
+    """A self-consistent old build must not enter the one-request seed."""
+    command = 'source "$1"; lab_verify_task4_production "$2" "$3"'
+    stale = subprocess.run(
+        ["bash", "-c", command, "bash", str(PROVENANCE), str(REPO), "production"],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    reviewed = subprocess.run(
+        ["bash", "-c", command, "bash", str(PROVENANCE), str(REPO), "review18-production"],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert stale.returncode != 0
+    assert reviewed.returncode == 0, reviewed.stderr
 
 
 def test_scope_source_manifest_binds_only_its_declared_files(tmp_path: Path) -> None:

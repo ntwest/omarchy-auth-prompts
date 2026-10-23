@@ -25,6 +25,12 @@ make_private_dir() {
 }
 
 make_private_dir "$build/reports"
+if [[ $suite == authority-one ]]; then
+    lab_verify_task4_production "$repo" review18-production || {
+        printf 'reviewed Task 4 production verifier is stale or unauthenticated\n' >&2
+        exit 70
+    }
+fi
 rm -f -- "$build/reports/$suite.json"
 if [[ $suite == policy ]]; then
     rm -f -- "$build/reports/policy-inputs.sha256" "$build/reports/policy-seed.sha256"
@@ -190,6 +196,9 @@ verify_proof_inputs() {
     elif [[ $suite == scope || $suite == authority || $suite == authority-one ]]; then
         lab_verify_inputs "$suite" "$repo" "$input_manifest" || return 1
         lab_verify_seed "$suite" "$seed_dir" "$seed_dir/$suite-seed.sha256" || return 1
+        if [[ $suite == authority-one ]]; then
+            lab_verify_task4_production "$repo" review18-production || return 1
+        fi
     else
         return 0
     fi

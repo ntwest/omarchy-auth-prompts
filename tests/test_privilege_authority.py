@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import re
@@ -10,6 +11,7 @@ from pathlib import Path
 
 import pytest
 from privilege_lab import LabReport, PrivilegeVM, ValidationError
+from privilege_protocol import BrokerPurpose, Challenge, Invocation, encode_challenge
 
 
 def test_authority_image_matches_transition_helper_admission() -> None:
@@ -111,6 +113,112 @@ def test_guest_fake_provider_path_matches_task4_proof_gate() -> None:
     assert suffix.group(1) == "/regress/misc/sk-dummy/sk-dummy.so"
     assert f'$proof_root{suffix.group(1)}' in guest
     assert f'$root{suffix.group(1)}' in wrapper
+
+
+def test_fake_sk_signature_verifies_with_reviewed_production_helper(tmp_path: Path) -> None:
+    """The proof signer and shipped offline verifier agree on key, frame, and SK flags."""
+    (tmp_path / ".nobackup").touch()
+    repository = Path(__file__).resolve().parent.parent
+    proof = repository / ".privilege-build/crypto/review17-proof"
+    production = repository / ".privilege-build/crypto/review18-production/privilege-verify"
+    old_production = repository / ".privilege-build/crypto/production/privilege-verify"
+    if not all(path.is_file() for path in (proof / "privilege-sign", production, old_production)):
+        pytest.skip("Task 4 private proof artifacts are unavailable")
+    key = tmp_path / "approval-key"
+    askpass = tmp_path / "askpass"
+    askpass.write_text("#!/usr/bin/python3\nprint('1234')\n", encoding="utf-8")
+    askpass.chmod(0o700)
+    provider = proof / "source/regress/misc/sk-dummy/sk-dummy.so"
+    env = {
+        **os.environ,
+        "DISPLAY": ":proof",
+        "SSH_ASKPASS": str(askpass),
+        "SSH_ASKPASS_REQUIRE": "force",
+        "SSH_SK_HELPER": str(proof / "source/ssh-sk-helper"),
+        "SSH_SK_PROVIDER": str(provider),
+    }
+    generated = subprocess.run(
+        [
+            str(proof / "source/ssh-keygen"), "-q", "-t", "ed25519-sk", "-w", str(provider),
+            "-O", "verify-required", "-O", "application=ssh:ntw", "-N", "", "-f", str(key),
+        ],
+        capture_output=True,
+        check=False,
+        env=env,
+    )
+    assert generated.returncode == 0
+    frame = encode_challenge(
+        Challenge(
+            protocol_version=1,
+            purpose=BrokerPurpose.APPROVAL,
+            request_id=bytes(range(16)),
+            nonce=bytes(range(32)),
+            broker_boot_identity=b"boot",
+            policy_generation=1,
+            route_id=bytes(range(16, 32)),
+            approval_deadline_ns=1,
+            requester=b"requester",
+            target=b"target",
+            seat=b"seat",
+            caller_uid=1000,
+            caller_pid=1,
+            caller_start_identity=1,
+            execution_uid=0,
+            selected_key=b"selected",
+            administrator_policy=b"policy",
+            invocation=Invocation(
+                argv=(b"/usr/bin/id",),
+                executable_path=b"/usr/bin/id",
+                executable_identity=b"dev:ino",
+                working_directory=b"/",
+                environment_policy=b"stock-pkexec-v1",
+                output_machine=b"requester",
+                output_uid=1000,
+            ),
+        )
+    )
+    admission_fd, admission_write = os.pipe()
+    os.write(admission_write, b"A")
+    os.close(admission_write)
+    pin_fd, pin_write = os.pipe()
+    os.write(pin_write, b"1234")
+    os.close(pin_write)
+    try:
+        signed = subprocess.run(
+            [
+                str(proof / "privilege-sign"), "--purpose", "approval", "--handle", str(key),
+                "--provider", str(provider), "--admission-fd", str(admission_fd),
+                "--pin-fd", str(pin_fd),
+            ],
+            input=frame,
+            capture_output=True,
+            check=False,
+            env=env,
+            pass_fds=(admission_fd, pin_fd),
+        )
+    finally:
+        os.close(admission_fd)
+        os.close(pin_fd)
+    assert signed.returncode == 0
+    public_key = base64.b64decode(key.with_suffix(".pub").read_text().split()[1], validate=True)
+    request = b"PVRQ\x01\x04" + b"".join(
+        len(value).to_bytes(4, "big") + value for value in (public_key, frame, signed.stdout)
+    )
+    reviewed = subprocess.run(
+        [str(production), "--role", "approval", "--purpose", "approval"],
+        input=request,
+        capture_output=True,
+        check=False,
+    )
+    stale = subprocess.run(
+        [str(old_production), "--role", "approval", "--purpose", "approval"],
+        input=request,
+        capture_output=True,
+        check=False,
+    )
+    assert reviewed.returncode == 0
+    assert reviewed.stdout.startswith(b"PVFY\x01\x04")
+    assert stale.returncode != 0
 
 
 class FixtureTransport:
