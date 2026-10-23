@@ -805,10 +805,16 @@ auto verify_instance(const AuthorityInstance &instance) -> Result<void> {
         report_stage("verify_record");
         return std::unexpected{Error::denied};
     }
-    if (!start.has_value() ||
-        record->process.start_identity != instance.authority_process.start_identity ||
-        *start != instance.authority_process.start_identity) {
-        report_stage("verify_start_identity");
+    if (!start.has_value()) {
+        report_stage("verify_start_read");
+        return std::unexpected{Error::denied};
+    }
+    if (record->process.start_identity != instance.authority_process.start_identity) {
+        report_stage("verify_start_record");
+        return std::unexpected{Error::denied};
+    }
+    if (*start != instance.authority_process.start_identity) {
+        report_stage("verify_start_observed");
         return std::unexpected{Error::denied};
     }
     if (!mount_namespace.has_value() || !host_mount_namespace.has_value() ||
