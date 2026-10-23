@@ -60,6 +60,7 @@ target_link_libraries(privilege_policy_suite PRIVATE omarchy::privilege_policy)
 set_target_properties(privilege_policy_suite PROPERTIES CXX_EXTENSIONS OFF)
 
 find_package(PkgConfig REQUIRED)
+find_package(OpenSSL REQUIRED COMPONENTS Crypto)
 pkg_check_modules(SYSTEMD REQUIRED IMPORTED_TARGET libsystemd)
 add_library(omarchy_privilege_launcher
     "${CMAKE_CURRENT_SOURCE_DIR}/launcher.cpp"
@@ -70,7 +71,7 @@ add_library(omarchy::privilege_launcher ALIAS omarchy_privilege_launcher)
 target_link_libraries(omarchy_privilege_launcher PUBLIC omarchy::privilege_types
     omarchy::privilege_policy omarchy::privilege_protocol omarchy::privilege_outcomes
     omarchy::privilege_scope)
-target_link_libraries(omarchy_privilege_launcher PRIVATE PkgConfig::SYSTEMD)
+target_link_libraries(omarchy_privilege_launcher PRIVATE PkgConfig::SYSTEMD OpenSSL::Crypto)
 target_include_directories(omarchy_privilege_launcher PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
 target_compile_features(omarchy_privilege_launcher PUBLIC cxx_std_23)
 set_target_properties(omarchy_privilege_launcher PROPERTIES CXX_EXTENSIONS OFF)

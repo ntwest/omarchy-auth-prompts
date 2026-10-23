@@ -568,15 +568,17 @@ auto canonical_absolute_path(const Bytes &bytes) -> bool {
 }
 
 auto append_number(Bytes &bytes, std::uint64_t number) -> void {
-    for (int shift = 56; shift >= 0; shift -= 8) {
-        bytes.push_back(
-            static_cast<std::byte>((number >> static_cast<unsigned int>(shift)) & 0xffU));
+    constexpr std::string_view digits{"0123456789abcdef"};
+    for (int shift = 60; shift >= 0; shift -= 4) {
+        const auto nibble =
+            static_cast<std::size_t>((number >> static_cast<unsigned int>(shift)) & 0x0fU);
+        bytes.push_back(static_cast<std::byte>(static_cast<unsigned char>(digits[nibble])));
     }
 }
 
 auto identity_bytes(const struct stat &metadata) -> Bytes {
     Bytes result;
-    result.reserve(64U);
+    result.reserve(128U);
     append_number(result, static_cast<std::uint64_t>(metadata.st_dev));
     append_number(result, static_cast<std::uint64_t>(metadata.st_ino));
     append_number(result, static_cast<std::uint64_t>(metadata.st_size));
@@ -671,6 +673,23 @@ auto drive_committed(JobRecord &record, OutcomeStore &outcomes, const RequestId 
 
 } // namespace
 
+auto canonical_wire_boot_identity(const BootIdentity &raw_boot_identity) -> Result<BootIdentity> {
+    if (raw_boot_identity.value.size() != 32U) {
+        return std::unexpected{Error::invalid_input};
+    }
+    constexpr std::string_view digits{"0123456789abcdef"};
+    BootIdentity result;
+    result.value.reserve(64U);
+    for (const auto value : raw_boot_identity.value) {
+        const auto octet = std::to_integer<unsigned int>(value);
+        result.value.push_back(
+            static_cast<std::byte>(static_cast<unsigned char>(digits[octet >> 4U])));
+        result.value.push_back(
+            static_cast<std::byte>(static_cast<unsigned char>(digits[octet & 0x0fU])));
+    }
+    return result;
+}
+
 struct Launcher::Impl final {
     AuthorityInstance instance;
     Route route;
@@ -756,17 +775,24 @@ auto Launcher::prepare_job(const Invocation &invocation, const Scope &scope,
     }
     auto record = std::make_shared<JobRecord>();
     record->invocation = invocation;
+    auto wire_boot = canonical_wire_boot_identity(impl_->instance.broker_boot_identity);
+    if (!wire_boot.has_value()) {
+        return std::unexpected{wire_boot.error()};
+    }
     Nonce nonce;
     if (::getrandom(nonce.value.data(), nonce.value.size(), 0U) !=
         static_cast<ssize_t>(nonce.value.size())) {
         return std::unexpected{Error::unavailable};
     }
     Bytes administrator_policy;
-    administrator_policy.reserve(impl_->administrator_uids.size() * 4U);
+    administrator_policy.reserve(impl_->administrator_uids.size() * 11U);
     for (const UserId uid : impl_->administrator_uids) {
-        for (int shift = 24; shift >= 0; shift -= 8) {
+        if (!administrator_policy.empty()) {
+            administrator_policy.push_back(std::byte{','});
+        }
+        for (const char digit : std::to_string(uid)) {
             administrator_policy.push_back(
-                static_cast<std::byte>(uid >> static_cast<unsigned int>(shift)));
+                static_cast<std::byte>(static_cast<unsigned char>(digit)));
         }
     }
     record->challenge = {
@@ -774,7 +800,7 @@ auto Launcher::prepare_job(const Invocation &invocation, const Scope &scope,
         .purpose = SignedPurpose::approval,
         .request_id = job_request_id,
         .nonce = nonce,
-        .broker_boot_identity = impl_->instance.broker_boot_identity,
+        .broker_boot_identity = std::move(*wire_boot),
         .policy_generation = impl_->route.policy_generation,
         .route_id = impl_->route.id,
         .approval_deadline = std::chrono::duration_cast<std::chrono::nanoseconds>(*deadline - now),

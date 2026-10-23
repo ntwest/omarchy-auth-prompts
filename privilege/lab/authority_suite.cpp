@@ -178,18 +178,28 @@ auto verified_receipt(privilege::Launcher &launcher, const privilege::OwnedJob &
     auto challenge = launcher.approval_challenge(job.request_id);
     auto deadline = launcher.target_deadline(job.request_id);
     if (!challenge.has_value() || !deadline.has_value()) {
+        std::cerr << "authority stage=receipt_context\n";
         return std::unexpected{privilege::Error::denied};
     }
     auto frame = privilege::encode_challenge(*challenge);
     if (!frame.has_value()) {
+        std::cerr << "authority stage=receipt_encode error=" << static_cast<int>(frame.error())
+                  << '\n';
         return std::unexpected{frame.error()};
     }
     auto signature = proof_signature(*frame);
     if (!signature.has_value()) {
+        std::cerr << "authority stage=receipt_sign error=" << static_cast<int>(signature.error())
+                  << '\n';
         return std::unexpected{signature.error()};
     }
-    return privilege::OfflineApprovalVerifier::verify(*challenge, *signature, public_key, route,
-                                                      *deadline);
+    auto receipt = privilege::OfflineApprovalVerifier::verify(*challenge, *signature, public_key,
+                                                              route, *deadline);
+    if (!receipt.has_value()) {
+        std::cerr << "authority stage=receipt_verify error=" << static_cast<int>(receipt.error())
+                  << '\n';
+    }
+    return receipt;
 }
 
 auto send_turn_descriptor(const int socket, const int descriptor) -> bool {
@@ -610,15 +620,19 @@ class ScopeGuard final {
 };
 
 auto route_for(const privilege::AuthorityInstance &instance, const privilege::ByteView public_key)
-    -> privilege::Route {
+    -> privilege::Result<privilege::Route> {
+    auto fingerprint = privilege::fingerprint_public_key_blob(public_key);
+    if (!fingerprint.has_value()) {
+        return std::unexpected{fingerprint.error()};
+    }
     const auto random = random_id();
-    return {
+    return privilege::Route{
         .id = {.value = random.value},
         .profile = instance.profile,
         .requester = {.pinned_key = bytes("guest-requester")},
         .target = {.pinned_key = bytes("guest-target")},
         .seat = {.pinned_key = bytes("guest-seat")},
-        .selected_key = {.value = privilege::Bytes{public_key.begin(), public_key.end()}},
+        .selected_key = std::move(*fingerprint),
         .policy_generation = instance.policy_generation,
         .remaining_lifetime = std::chrono::minutes{10},
     };
@@ -851,21 +865,30 @@ auto run_with_launcher(privilege::Launcher &launcher, const privilege::Authority
     const auto request_id = random_id();
     auto invocation = invocation_for(request_id, guest_program, true);
     if (!invocation.has_value()) {
+        std::cerr << "authority stage=invocation error=" << static_cast<int>(invocation.error())
+                  << '\n';
         return 1;
     }
     auto job = launcher.prepare_job(*invocation, scope, request_id);
     if (!job.has_value()) {
-        std::cerr << "prepare error=" << static_cast<int>(job.error()) << '\n';
+        std::cerr << "authority stage=prepare error=" << static_cast<int>(job.error()) << '\n';
         return 1;
     }
     auto receipt = verified_receipt(launcher, *job, route, public_key);
-    if (!receipt.has_value() ||
-        !check(reject_unrelated_turn(launcher, *job), "unrelated_turn_sender_rejected") ||
-        !attach_guest_turn(launcher, *job)) {
+    if (!receipt.has_value()) {
+        return 1;
+    }
+    if (!check(reject_unrelated_turn(launcher, *job), "unrelated_turn_sender_rejected")) {
+        std::cerr << "authority stage=unrelated_turn\n";
+        return 1;
+    }
+    if (!attach_guest_turn(launcher, *job)) {
+        std::cerr << "authority stage=scoped_turn\n";
         return 1;
     }
     const auto [contender_pid, contender_descriptor] = start_turn_contender();
     if (contender_pid <= 0 || contender_descriptor < 0) {
+        std::cerr << "authority stage=turn_contender\n";
         return 1;
     }
     Descriptor const contender_report{contender_descriptor};
@@ -934,6 +957,7 @@ auto run(const std::filesystem::path &image, const std::filesystem::path &enroll
     const std::string key_text{std::istreambuf_iterator<char>{key_input},
                                std::istreambuf_iterator<char>{}};
     if (!key_input.is_open() || key_text.empty() || key_text.size() > 8192U) {
+        std::cerr << "authority stage=key_input\n";
         return 1;
     }
     privilege::Bytes public_key;
@@ -941,10 +965,20 @@ auto run(const std::filesystem::path &image, const std::filesystem::path &enroll
     for (const char value : key_text) {
         public_key.push_back(static_cast<std::byte>(static_cast<unsigned char>(value)));
     }
-    if (!make_directory(guest_state_root) ||
-        !make_directory(std::filesystem::path{guest_state_root} / "outcomes") ||
-        !make_directory(std::filesystem::path{guest_state_root} / "observations") ||
-        !make_executable_directory()) {
+    if (!make_directory(guest_state_root)) {
+        std::cerr << "authority stage=state_directory\n";
+        return 1;
+    }
+    if (!make_directory(std::filesystem::path{guest_state_root} / "outcomes")) {
+        std::cerr << "authority stage=outcome_directory\n";
+        return 1;
+    }
+    if (!make_directory(std::filesystem::path{guest_state_root} / "observations")) {
+        std::cerr << "authority stage=observation_directory\n";
+        return 1;
+    }
+    if (!make_executable_directory()) {
+        std::cerr << "authority stage=executable_directory\n";
         return 1;
     }
     auto profile = privilege::capture_profile(sources(image, enrollment, review));
@@ -960,30 +994,38 @@ auto run(const std::filesystem::path &image, const std::filesystem::path &enroll
     auto outcomes =
         privilege::OutcomeStore::open(std::filesystem::path{guest_state_root} / "outcomes");
     if (!outcomes.has_value()) {
+        std::cerr << "authority stage=outcome_store error=" << static_cast<int>(outcomes.error())
+                  << '\n';
         return 1;
     }
-    const auto route = route_for(*instance, public_key);
+    auto route = route_for(*instance, public_key);
+    if (!route.has_value()) {
+        std::cerr << "authority stage=route error=" << static_cast<int>(route.error()) << '\n';
+        return 1;
+    }
     (void)::unlink(scope_turn_socket);
-    auto scope = privilege::launch_scope(route, {bytes(guest_program), bytes("scope-turn-holder")});
+    auto scope =
+        privilege::launch_scope(*route, {bytes(guest_program), bytes("scope-turn-holder")});
     if (!scope.has_value()) {
         std::cerr << "scope error=" << static_cast<int>(scope.error()) << '\n';
         return 1;
     }
     ScopeGuard const held_scope{*scope};
     auto launcher =
-        privilege::Launcher::create(*instance, route, **outcomes, administrator_enrollment);
+        privilege::Launcher::create(*instance, *route, **outcomes, administrator_enrollment);
     if (!launcher.has_value()) {
         std::cerr << "launcher error=" << static_cast<int>(launcher.error()) << '\n';
         return 1;
     }
 
-    return run_with_launcher(**launcher, *instance, **outcomes, route, held_scope.get(), public_key,
-                             one_request);
+    return run_with_launcher(**launcher, *instance, **outcomes, *route, held_scope.get(),
+                             public_key, one_request);
 }
 } // namespace
 
 auto main(const int argc, char *const *const argv) -> int {
     if (!guest_only()) {
+        std::cerr << "authority stage=guest_guard\n";
         return 69;
     }
     if (argc == 3 && (std::string_view{argv[1]} == "observe-command" ||

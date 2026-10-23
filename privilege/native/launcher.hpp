@@ -51,6 +51,15 @@ class OfflineApprovalVerifier final {
         -> Result<ApprovalReceipt>;
 };
 
+// OpenSSH public-key fingerprint over the raw SSH wire blob, in canonical SHA256: form.
+[[nodiscard]] auto fingerprint_public_key_blob(ByteView public_key_blob)
+    -> Result<HardwareKeyFingerprint>;
+[[nodiscard]] auto public_key_matches_fingerprint(ByteView public_key_blob,
+                                                  const HardwareKeyFingerprint &fingerprint)
+    -> bool;
+[[nodiscard]] auto canonical_wire_boot_identity(const BootIdentity &raw_boot_identity)
+    -> Result<BootIdentity>;
+
 [[nodiscard]] auto validate_invocation_form(const Invocation &invocation) -> Result<void>;
 [[nodiscard]] auto measure_executable_identity(const Bytes &path, UserId requester_uid)
     -> Result<ExecutableIdentity>;

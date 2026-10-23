@@ -1,6 +1,8 @@
 #include "launcher.hpp"
+#include "protocol.hpp"
 #include "types.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cstddef>
 #include <filesystem>
@@ -39,6 +41,99 @@ auto valid_invocation() -> privilege::Invocation {
     invocation.output_recipient.uid = 1000U;
     return invocation;
 }
+
+auto synthetic_sk_blob() -> privilege::Bytes {
+    constexpr std::string_view hex =
+        "0000001a736b2d7373682d65643235353139406f70656e7373682e636f6d00000020"
+        "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+        "000000077373683a6e7477";
+    const auto nibble = [](const char digit) -> unsigned int {
+        if (digit >= '0' && digit <= '9') {
+            return static_cast<unsigned int>(digit - '0');
+        }
+        return static_cast<unsigned int>(digit - 'a' + 10);
+    };
+    privilege::Bytes result;
+    result.reserve(hex.size() / 2U);
+    for (std::size_t index{}; index < hex.size(); index += 2U) {
+        result.push_back(
+            static_cast<std::byte>((nibble(hex[index]) << 4U) | nibble(hex[index + 1U])));
+    }
+    return result;
+}
+
+auto wire_challenge() -> privilege::Challenge {
+    privilege::Challenge result;
+    result.protocol_version = 1U;
+    result.purpose = privilege::SignedPurpose::approval;
+    result.caller = {.uid = 1000U, .pid = 100, .start_identity = 1U};
+    result.approval_deadline = std::chrono::seconds{120};
+    result.broker_boot_identity.value = bytes("boot");
+    result.requester.pinned_key = bytes("requester");
+    result.target.pinned_key = bytes("target");
+    result.seat.pinned_key = bytes("seat");
+    result.administrator_policy.digest = bytes("1000");
+    result.invocation = valid_invocation();
+    result.invocation.executable.file_identity = bytes("1:2:3");
+    return result;
+}
+
+auto fingerprint_wire_test() -> bool {
+    bool valid = true;
+    const auto blob = synthetic_sk_blob();
+    auto wire = wire_challenge();
+    wire.selected_key.value = blob;
+    valid = check(!privilege::encode_challenge(wire).has_value(),
+                  "binary public blob cannot be a Challenge field") &&
+            valid;
+    const auto fingerprint = privilege::fingerprint_public_key_blob(blob);
+    valid =
+        check(fingerprint.has_value() &&
+                  fingerprint->value == bytes("SHA256:c5xuPELJWLQ3sbrgTGLFLQ+mbZGgomY1mIIGeeSax78"),
+              "canonical synthetic SK fingerprint") &&
+        valid;
+    if (fingerprint.has_value()) {
+        wire.selected_key = *fingerprint;
+        valid = check(privilege::encode_challenge(wire).has_value(),
+                      "fingerprint Challenge encoding") &&
+                valid;
+        valid = check(privilege::public_key_matches_fingerprint(blob, *fingerprint) &&
+                          !privilege::public_key_matches_fingerprint(
+                              blob, {.value = bytes("SHA256:wrong")}),
+                      "wrong enrolled fingerprint refused") &&
+                valid;
+    }
+    const auto trusted = privilege::measure_executable_identity(
+        bytes("/usr/bin/id"), static_cast<privilege::UserId>(::getuid()));
+    if (trusted.has_value() && fingerprint.has_value()) {
+        valid = check(std::ranges::find(trusted->file_identity, std::byte{}) ==
+                          trusted->file_identity.end(),
+                      "executable identity contains no wire NUL") &&
+                valid;
+        wire.invocation.executable.file_identity = trusted->file_identity;
+        valid = check(privilege::encode_challenge(wire).has_value(),
+                      "measured executable identity encodes in Challenge") &&
+                valid;
+    }
+    const privilege::BootIdentity raw_boot{.value = privilege::Bytes(32U, std::byte{})};
+    wire.broker_boot_identity = raw_boot;
+    valid = check(!privilege::encode_challenge(wire).has_value(),
+                  "raw boot digest cannot be a Challenge field") &&
+            valid;
+    const auto wire_boot = privilege::canonical_wire_boot_identity(raw_boot);
+    valid = check(wire_boot.has_value(), "canonical boot digest exists") && valid;
+    if (wire_boot.has_value()) {
+        wire.broker_boot_identity = *wire_boot;
+        valid =
+            check(
+                wire.broker_boot_identity.value ==
+                        bytes("0000000000000000000000000000000000000000000000000000000000000000") &&
+                    privilege::encode_challenge(wire).has_value(),
+                "canonical boot digest encodes in Challenge") &&
+            valid;
+    }
+    return valid;
+}
 } // namespace
 
 auto main() -> int {
@@ -48,6 +143,7 @@ auto main() -> int {
     const auto unsigned_receipt = privilege::OfflineApprovalVerifier::verify(
         unsigned_challenge, {}, {}, unsigned_route, std::chrono::steady_clock::now());
     valid = check(!unsigned_receipt.has_value(), "unsigned approval rejected") && valid;
+    valid = fingerprint_wire_test() && valid;
     auto invocation = valid_invocation();
     valid =
         check(privilege::validate_invocation_form(invocation).has_value(), "valid invocation") &&

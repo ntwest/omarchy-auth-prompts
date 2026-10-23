@@ -12,6 +12,7 @@
 #include <expected>
 #include <fcntl.h>
 #include <limits>
+#include <openssl/evp.h>
 #include <spawn.h>
 #include <string_view>
 #include <sys/poll.h>
@@ -206,6 +207,44 @@ auto call_offline_helper(const ByteView request, const ByteView key, const ByteV
 }
 } // namespace
 
+auto fingerprint_public_key_blob(const ByteView public_key_blob) -> Result<HardwareKeyFingerprint> {
+    if (public_key_blob.empty() || public_key_blob.size() > maximum_key_bytes) {
+        return std::unexpected{Error::denied};
+    }
+    std::vector<unsigned char> input;
+    input.reserve(public_key_blob.size());
+    for (const auto value : public_key_blob) {
+        input.push_back(std::to_integer<unsigned char>(value));
+    }
+    std::array<unsigned char, EVP_MAX_MD_SIZE> digest{};
+    unsigned int digest_size{};
+    if (EVP_Digest(input.data(), input.size(), digest.data(), &digest_size, EVP_sha256(),
+                   nullptr) != 1 ||
+        digest_size != 32U) {
+        return std::unexpected{Error::unavailable};
+    }
+    std::array<unsigned char, 45> encoded{};
+    if (EVP_EncodeBlock(encoded.data(), digest.data(), static_cast<int>(digest_size)) != 44) {
+        return std::unexpected{Error::unavailable};
+    }
+    HardwareKeyFingerprint fingerprint{.value = {}};
+    constexpr std::string_view prefix{"SHA256:"};
+    fingerprint.value.reserve(prefix.size() + 43U);
+    for (const char character : prefix) {
+        fingerprint.value.push_back(static_cast<std::byte>(static_cast<unsigned char>(character)));
+    }
+    for (std::size_t index{}; index < 43U; ++index) {
+        fingerprint.value.push_back(static_cast<std::byte>(encoded[index]));
+    }
+    return fingerprint;
+}
+
+auto public_key_matches_fingerprint(const ByteView public_key_blob,
+                                    const HardwareKeyFingerprint &fingerprint) -> bool {
+    const auto computed = fingerprint_public_key_blob(public_key_blob);
+    return computed.has_value() && computed->value == fingerprint.value;
+}
+
 auto OfflineApprovalVerifier::verify(const Challenge &signed_challenge, const ByteView signature,
                                      const ByteView enrolled_public_key, const Route &route,
                                      const std::chrono::steady_clock::time_point target_deadline)
@@ -220,7 +259,7 @@ auto OfflineApprovalVerifier::verify(const Challenge &signed_challenge, const By
         signed_challenge.target.pinned_key != route.target.pinned_key ||
         signed_challenge.seat.pinned_key != route.seat.pinned_key ||
         signed_challenge.selected_key.value != route.selected_key.value ||
-        !std::ranges::equal(signed_challenge.selected_key.value, enrolled_public_key) ||
+        !public_key_matches_fingerprint(enrolled_public_key, route.selected_key) ||
         signature.empty() || signature.size() > maximum_signature_bytes ||
         enrolled_public_key.empty() || enrolled_public_key.size() > maximum_key_bytes ||
         signed_challenge.approval_deadline <= std::chrono::nanoseconds{0} ||
