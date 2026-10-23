@@ -102,3 +102,7 @@ bash -n privilege/crypto/crypto_suite.sh
 shellcheck privilege/crypto/crypto_suite.sh
 git diff --check -- tests/test_privilege_crypto.py privilege/crypto/crypto_suite.sh
 ```
+
+## Final guest evidence for 983b169
+
+The sole VM owner ran `OMARCHY_PRIVILEGE_LAB=1 privilege/lab/run.sh crypto` for the reviewed source. The guest exited 0 and powered down. `.privilege-build/serial/crypto.log` records `32 passed in 0.19s`, each of the eight named checks after its assertion, production capabilities `proof_provider:false` and `offline_verify:true`, and the final `crypto passed` marker. The production provider-refusal assertion checked both original credential descriptor contents before its marker. `.privilege-build/reports/crypto.json` has all eight checks true. The controller independently read the report and serial markers. CPP and Python source re-reviews had no actionable findings; final guest-evidence review returned no actionable findings. No physical authenticator or host privilege operation was used.
