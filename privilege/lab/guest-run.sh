@@ -493,6 +493,14 @@ authority_policy_result() {
     esac
 }
 
+lifecycle_polkit_start_diagnostics() {
+    systemctl show polkit.service --no-pager \
+        --property=LoadState,ActiveState,SubState,Result,ExecMainStatus,NRestarts \
+        | sed -n '1,8p' >&2 || true
+    journalctl --unit polkit.service --no-pager --output=cat --lines 12 \
+        | sed -n '1,12p' >&2 || true
+}
+
 lifecycle_queue_turn_ready() {
     local path=$1 phase=$2 expected_uid=$3
     [[ $expected_uid =~ ^[0-9]+$ ]] || return 1
@@ -627,6 +635,7 @@ authority() {
         if ! /usr/local/libexec/privilege_policy_suite maintenance \
             >/run/omarchy-privilege-lab/quiet-maintenance.log 2>&1; then
             sed -n '1,24p' /run/omarchy-privilege-lab/quiet-maintenance.log >&2
+            if [[ $lifecycle_phase == lifecycle-* ]]; then lifecycle_polkit_start_diagnostics; fi
             return 1
         fi
         test ! -e /run/omarchy-privilege/authority-instance-v1
@@ -668,9 +677,6 @@ polkit.addAdminRule(function(action, subject) {
         subject.user == "ntw") { return ["unix-user:root"]; }
 });
 EOF
-    if [[ $lifecycle_phase == lifecycle-* ]]; then
-        systemctl restart polkit.service
-    fi
     install --directory --mode 0700 "$data_mount"
     data_device=$(guest_data_device)
     if ! mountpoint -q "$data_mount"; then mount "$data_device" "$data_mount"; fi
@@ -770,6 +776,7 @@ PY
         exec 3>&-
         printf 'authority_one_native exit=%s\n' "$native_status" >&2
         sed -n '1,32p' /run/omarchy-privilege-lab/authority.log >&2
+        if [[ $lifecycle_phase == lifecycle-* ]]; then lifecycle_polkit_start_diagnostics; fi
         kill "$listener_pid" || true
         wait "$listener_pid" || true
         return 1

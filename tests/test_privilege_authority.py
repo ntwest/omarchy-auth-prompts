@@ -796,6 +796,20 @@ def test_lifecycle_queue_turn_reuse_checks_inode_owner_mode_and_lock(tmp_path: P
     assert not ready("lifecycle-deny")
 
 
+def test_lifecycle_profile_transitions_use_one_restart_each() -> None:
+    """Maintenance and measured activation restart stock Polkit without a guest extra restart."""
+    repository = Path(__file__).resolve().parent.parent
+    guest = (repository / "privilege/lab/guest-run.sh").read_text()
+    transition = (repository / "privilege/lab/policy-transition").read_text()
+    authority = guest.split("\nauthority() {\n", maxsplit=1)[1].split("\nbootstrap() {\n", maxsplit=1)[0]
+    maintenance = transition.split("\nmaintenance() {\n", maxsplit=1)[1].split("\ncase \"${1:-}\" in\n", maxsplit=1)[0]
+    activation = transition.split("\nactivate() {\n", maxsplit=1)[1].split("\nmaintenance() {\n", maxsplit=1)[0]
+    assert maintenance.count("/usr/bin/systemctl restart polkit.service") == 1
+    assert activation.count("/usr/bin/systemctl restart polkit.service") == 1
+    assert "systemctl restart polkit.service" not in authority
+    assert 'lifecycle_polkit_start_diagnostics' in authority
+
+
 def test_lifecycle_seed_closes_over_task4_without_scope_test_binaries() -> None:
     """Lifecycle signs real fake-SK receipts but cannot borrow unrelated B test binaries."""
     provenance = Path(__file__).resolve().parent.parent / "privilege/lab/provenance.sh"
