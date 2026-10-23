@@ -6,9 +6,10 @@ import hashlib
 import json
 import os
 import subprocess
+import tempfile
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Never
 
 import pytest
 from privilege_lab import (
@@ -132,7 +133,7 @@ def test_guest_manifest_wraps_missing_gpgv(tmp_path: Path, monkeypatch: pytest.M
     run = subprocess.run
 
     def missing_gpgv(
-        arguments: list[str], *, capture_output: bool, check: bool, text: bool, timeout: int
+        arguments: Sequence[str], *, capture_output: bool, check: bool, text: bool, timeout: int
     ) -> subprocess.CompletedProcess[str]:
         if arguments[0] == "gpgv":
             raise FileNotFoundError("gpgv")
@@ -141,6 +142,30 @@ def test_guest_manifest_wraps_missing_gpgv(tmp_path: Path, monkeypatch: pytest.M
         )
 
     monkeypatch.setattr(subprocess, "run", missing_gpgv)
+
+    with pytest.raises(ValidationError, match="signature"):
+        verify_image(image, lock)
+
+
+def test_guest_manifest_wraps_temporary_directory_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An unwritable image directory is a validation refusal on every host."""
+    image = tmp_path / "image.qcow2"
+    image.write_bytes(b"locked image")
+    image.with_suffix(".sig").write_bytes(b"invalid signature")
+    lock = replace(
+        ImageLock.from_file(REPO / "privilege/lab/image.lock"),
+        filename=image.name,
+        sha256=hashlib.sha256(image.read_bytes()).hexdigest(),
+        signature="image.sig",
+        trust_anchor=str(REPO / "privilege/lab/arch-boxes.asc"),
+    )
+
+    def unavailable_directory(*, prefix: str, dir: Path) -> Never:
+        raise PermissionError("image directory is read-only")
+
+    monkeypatch.setattr(tempfile, "TemporaryDirectory", unavailable_directory)
 
     with pytest.raises(ValidationError, match="signature"):
         verify_image(image, lock)

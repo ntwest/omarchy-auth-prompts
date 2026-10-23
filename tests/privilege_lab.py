@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Protocol
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Mapping, Sequence
 
 MAX_REPORT_BYTES = 65_536
 MAX_EVENTS = 128
@@ -124,7 +124,7 @@ def _digest(path: Path) -> str:
     return digest.hexdigest()
 
 
-def _signature_command(arguments: list[str]) -> subprocess.CompletedProcess[str]:
+def _signature_command(arguments: Sequence[str]) -> subprocess.CompletedProcess[str]:
     try:
         result = subprocess.run(
             arguments, capture_output=True, check=False, text=True, timeout=30
@@ -159,38 +159,41 @@ def verify_image(path: Path, lock: ImageLock) -> None:
     if re.fullmatch(r"[0-9A-F]{40}", lock.signing_subkey) is None:
         raise ValidationError("approved image signing subkey is invalid")
     # Keep image trust separate from both package trust and the caller's GPG home.
-    with tempfile.TemporaryDirectory(prefix="image-verification-", dir=path.parent) as temporary:
-        private_home = Path(temporary)
-        (private_home / ".nobackup").touch()
-        keyring = private_home / "arch-boxes.gpg"
-        gpg = ["gpg", "--no-options", "--homedir", str(private_home), "--batch"]
-        keys = _signature_command([*gpg, "--with-colons", "--show-keys", str(anchor)])
-        fingerprints = [
-            fields[9]
-            for line in keys.stdout.splitlines()
-            if len(fields := line.split(":")) > 9 and fields[0] == "fpr"
-        ]
-        if not fingerprints or fingerprints[0] != lock.trust_anchor_primary:
-            raise ValidationError("approved image trust anchor primary fingerprint mismatch")
-        _signature_command([*gpg, "--dearmor", "--output", str(keyring), str(anchor)])
-        result = _signature_command(
-            [
-                "gpgv", "--homedir", str(private_home), "--status-fd", "1",
-                "--keyring", str(keyring), str(signature), str(path),
+    try:
+        with tempfile.TemporaryDirectory(prefix="image-verification-", dir=path.parent) as temporary:
+            private_home = Path(temporary)
+            (private_home / ".nobackup").touch()
+            keyring = private_home / "arch-boxes.gpg"
+            gpg = ["gpg", "--no-options", "--homedir", str(private_home), "--batch"]
+            keys = _signature_command([*gpg, "--with-colons", "--show-keys", str(anchor)])
+            fingerprints = [
+                fields[9]
+                for line in keys.stdout.splitlines()
+                if len(fields := line.split(":")) > 9 and fields[0] == "fpr"
             ]
-        )
-        signatures = [
-            line.split()
-            for line in result.stdout.splitlines()
-            if line.startswith("[GNUPG:] VALIDSIG ")
-        ]
-        if (
-            len(signatures) != 1
-            or len(signatures[0]) != 12
-            or signatures[0][2] != lock.signing_subkey
-            or signatures[0][-1] != lock.trust_anchor_primary
-        ):
-            raise ValidationError("image signature did not use the approved signing subkey")
+            if not fingerprints or fingerprints[0] != lock.trust_anchor_primary:
+                raise ValidationError("approved image trust anchor primary fingerprint mismatch")
+            _signature_command([*gpg, "--dearmor", "--output", str(keyring), str(anchor)])
+            result = _signature_command(
+                [
+                    "gpgv", "--homedir", str(private_home), "--status-fd", "1",
+                    "--keyring", str(keyring), str(signature), str(path),
+                ]
+            )
+            signatures = [
+                line.split()
+                for line in result.stdout.splitlines()
+                if line.startswith("[GNUPG:] VALIDSIG ")
+            ]
+            if (
+                len(signatures) != 1
+                or len(signatures[0]) != 12
+                or signatures[0][2] != lock.signing_subkey
+                or signatures[0][-1] != lock.trust_anchor_primary
+            ):
+                raise ValidationError("image signature did not use the approved signing subkey")
+    except OSError as exc:
+        raise ValidationError("image signature verification is unavailable") from exc
 
 
 @dataclass(frozen=True, slots=True)
