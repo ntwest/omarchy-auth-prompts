@@ -223,8 +223,8 @@ auto current_bus_owner() -> Result<Bytes> {
         }
         (void)::close(pipe_descriptors[0]);
         (void)::close(pipe_descriptors[1]);
-        ::execl("/usr/bin/busctl", "busctl", "--system", "--no-pager", "--no-legend", "--plain",
-                "call", "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus",
+        ::execl("/usr/bin/busctl", "busctl", "--system", "--no-pager", "--no-legend", "call",
+                "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus",
                 "GetNameOwner", "s", "org.freedesktop.PolicyKit1", nullptr);
         _exit(127);
     }
@@ -275,8 +275,8 @@ auto bus_owner_pid(const Bytes &owner) -> Result<ProcessId> {
         }
         (void)::close(pipe_descriptors[0]);
         (void)::close(pipe_descriptors[1]);
-        ::execl("/usr/bin/busctl", "busctl", "--system", "--no-pager", "--no-legend", "--plain",
-                "call", "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus",
+        ::execl("/usr/bin/busctl", "busctl", "--system", "--no-pager", "--no-legend", "call",
+                "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus",
                 "GetConnectionUnixProcessID", "s", owner_text.c_str(), nullptr);
         _exit(127);
     }
