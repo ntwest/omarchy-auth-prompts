@@ -917,18 +917,30 @@ auto enter_maintenance() -> Result<void> {
     }
     auto previous_epoch = current_profile_epoch();
     if (!previous_epoch.has_value()) {
+        report_stage("maintenance_epoch_before");
         return std::unexpected{previous_epoch.error()};
     }
     auto transition = run_transition("maintenance", nullptr);
     if (!transition.has_value()) {
+        report_stage("maintenance_transition");
         return std::unexpected{transition.error()};
     }
     auto mode = read_root_file(std::filesystem::path{mode_path});
-    if (!mode.has_value() || *mode != "maintenance\n") {
+    if (!mode.has_value()) {
+        report_stage("maintenance_mode_read");
+        return std::unexpected{Error::denied};
+    }
+    if (*mode != "maintenance\n") {
+        report_stage("maintenance_mode_value");
         return std::unexpected{Error::denied};
     }
     auto next_epoch = current_profile_epoch();
-    if (!next_epoch.has_value() || *next_epoch <= *previous_epoch) {
+    if (!next_epoch.has_value()) {
+        report_stage("maintenance_epoch_after");
+        return std::unexpected{Error::denied};
+    }
+    if (*next_epoch <= *previous_epoch) {
+        report_stage("maintenance_epoch_not_advanced");
         return std::unexpected{Error::denied};
     }
     struct stat metadata{};
