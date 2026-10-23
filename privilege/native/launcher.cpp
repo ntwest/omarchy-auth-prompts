@@ -1012,7 +1012,23 @@ auto Launcher::approval_challenge(const RequestId &request_id) -> Result<Challen
     if (found == impl_->jobs.end() || std::chrono::steady_clock::now() >= found->second->deadline) {
         return std::unexpected{Error::expired};
     }
-    return found->second->challenge;
+    const auto &record = *found->second;
+    if (record.committed) {
+        return std::unexpected{Error::denied};
+    }
+    const auto measured =
+        measure_executable_identity(record.invocation.executable.path, managed_requester_uid);
+    struct stat pinned{};
+    if (::geteuid() != 0 || !verify_scope(record.scope).has_value() ||
+        !verify_instance(impl_->instance).has_value() || !measured.has_value() ||
+        measured->file_identity != record.invocation.executable.file_identity ||
+        !record.executable.valid() || ::fstat(record.executable.get(), &pinned) != 0 ||
+        identity_bytes(pinned) != measured->file_identity) {
+        const auto refused = refuse_precommit(impl_->outcomes, request_id, Error::denied);
+        impl_->jobs.erase(found);
+        return std::unexpected{refused.error()};
+    }
+    return record.challenge;
 }
 
 auto Launcher::authentication_observed(const RequestId &request_id) -> Result<bool> {

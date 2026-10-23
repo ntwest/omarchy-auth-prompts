@@ -828,21 +828,28 @@ auto prove_disallowed(const privilege::AuthorityInstance &instance, const privil
                  "disallowed_identity_rejected");
 }
 
-auto prove_forms_and_paths(privilege::Launcher &launcher, const privilege::Route &route,
-                           const privilege::Scope &scope,
-                           const privilege::Invocation &original_invocation,
-                           const privilege::ByteView public_key) -> bool {
+auto prove_forms_and_paths(privilege::Launcher &launcher, const privilege::Scope &scope,
+                           const privilege::Invocation &original_invocation) -> bool {
+    const auto rejected_before_approval =
+        [&launcher, &scope](const privilege::Invocation &invocation,
+                            const privilege::RequestId &output, const std::string_view name) {
+            return check(!launcher.prepare_job(invocation, scope, random_id()).has_value() &&
+                             !std::filesystem::exists(observation_path(output)),
+                         name);
+        };
+    const auto relative_output = random_id();
     auto malformed = original_invocation;
     malformed.executable.path = bytes("usr/local/libexec/privilege_authority_suite");
     malformed.argv.front() = malformed.executable.path;
-    if (!check(!launcher.prepare_job(malformed, scope, random_id()).has_value(),
-               "relative_path_refused")) {
+    malformed.argv.back() = bytes(hex(relative_output));
+    if (!rejected_before_approval(malformed, relative_output, "relative_path_refused")) {
         return false;
     }
+    const auto unsupported_output = random_id();
     malformed = original_invocation;
     malformed.working_directory = bytes("/tmp");
-    if (!check(!launcher.prepare_job(malformed, scope, random_id()).has_value(),
-               "unsupported_form_refused")) {
+    malformed.argv.back() = bytes(hex(unsupported_output));
+    if (!rejected_before_approval(malformed, unsupported_output, "unsupported_form_refused")) {
         return false;
     }
 
@@ -852,9 +859,19 @@ auto prove_forms_and_paths(privilege::Launcher &launcher, const privilege::Route
         std::ofstream output{writable};
         output << "#!/bin/sh\nexit 0\n";
     }
-    if (::chmod(writable.c_str(), 0757) != 0 ||
-        !check(!privilege::measure_executable_identity(bytes(writable.native()), 1000U).has_value(),
-               "writable_executable_refused")) {
+    if (::chmod(writable.c_str(), 0757) != 0) {
+        return false;
+    }
+    const auto writable_output = random_id();
+    malformed = original_invocation;
+    malformed.executable.path = bytes(writable.native());
+    malformed.argv.front() = malformed.executable.path;
+    malformed.argv.back() = bytes(hex(writable_output));
+    if (!check(
+            !privilege::measure_executable_identity(malformed.executable.path, 1000U).has_value() &&
+                !launcher.prepare_job(malformed, scope, random_id()).has_value() &&
+                !std::filesystem::exists(observation_path(writable_output)),
+            "writable_executable_refused")) {
         return false;
     }
     const std::filesystem::path writable_parent =
@@ -871,9 +888,19 @@ auto prove_forms_and_paths(privilege::Launcher &launcher, const privilege::Route
         std::ofstream output{inside};
         output << "#!/bin/sh\nexit 0\n";
     }
-    if (::chmod(inside.c_str(), 0755) != 0 ||
-        !check(!privilege::measure_executable_identity(bytes(inside.native()), 1000U).has_value(),
-               "writable_ancestor_refused")) {
+    if (::chmod(inside.c_str(), 0755) != 0) {
+        return false;
+    }
+    const auto ancestor_output = random_id();
+    malformed = original_invocation;
+    malformed.executable.path = bytes(inside.native());
+    malformed.argv.front() = malformed.executable.path;
+    malformed.argv.back() = bytes(hex(ancestor_output));
+    if (!check(
+            !privilege::measure_executable_identity(malformed.executable.path, 1000U).has_value() &&
+                !launcher.prepare_job(malformed, scope, random_id()).has_value() &&
+                !std::filesystem::exists(observation_path(ancestor_output)),
+            "writable_ancestor_refused")) {
         return false;
     }
     const std::filesystem::path nonexecutable =
@@ -882,10 +909,19 @@ auto prove_forms_and_paths(privilege::Launcher &launcher, const privilege::Route
         std::ofstream output{nonexecutable};
         output << "test\n";
     }
-    if (::chmod(nonexecutable.c_str(), 0644) != 0 ||
-        !check(!privilege::measure_executable_identity(bytes(nonexecutable.native()), 1000U)
-                    .has_value(),
-               "invalid_permissions_refused")) {
+    if (::chmod(nonexecutable.c_str(), 0644) != 0) {
+        return false;
+    }
+    const auto permissions_output = random_id();
+    malformed = original_invocation;
+    malformed.executable.path = bytes(nonexecutable.native());
+    malformed.argv.front() = malformed.executable.path;
+    malformed.argv.back() = bytes(hex(permissions_output));
+    if (!check(
+            !privilege::measure_executable_identity(malformed.executable.path, 1000U).has_value() &&
+                !launcher.prepare_job(malformed, scope, random_id()).has_value() &&
+                !std::filesystem::exists(observation_path(permissions_output)),
+            "invalid_permissions_refused")) {
         return false;
     }
 
@@ -903,7 +939,8 @@ auto prove_forms_and_paths(privilege::Launcher &launcher, const privilege::Route
         return false;
     }
     auto replacement_job = launcher.prepare_job(*replaceable_invocation, scope, random_id());
-    if (!replacement_job.has_value()) {
+    if (!replacement_job.has_value() ||
+        !launcher.approval_challenge(replacement_job->request_id).has_value()) {
         return false;
     }
     const std::filesystem::path old_binary = replaceable.string() + ".old";
@@ -913,12 +950,10 @@ auto prove_forms_and_paths(privilege::Launcher &launcher, const privilege::Route
     if (copy_error || ::chmod(replaceable.c_str(), 0755) != 0) {
         return false;
     }
-    auto replacement_receipt = verified_receipt(launcher, *replacement_job, route, public_key);
-    if (!replacement_receipt.has_value() || !attach_guest_turn(launcher, *replacement_job)) {
-        return false;
-    }
-    auto const replacement_result = launcher.commit_job(*replacement_job, *replacement_receipt);
-    return check(!replacement_result.has_value() &&
+    const auto replacement_challenge = launcher.approval_challenge(replacement_job->request_id);
+    const auto replacement_result = launcher.query_outcome(replacement_job->request_id);
+    return check(!replacement_challenge.has_value() && replacement_result.has_value() &&
+                     std::holds_alternative<privilege::NotStarted>(replacement_result->outcome) &&
                      !std::filesystem::exists(observation_path(replaced_output)),
                  "executable_replacement_refused");
 }
@@ -1030,7 +1065,7 @@ auto run_with_launcher(privilege::Launcher &launcher, const privilege::Authority
 
     if (!prove_reuse(launcher, route, scope, request_id, *receipt, public_key) ||
         !prove_disallowed(instance, route, scope, outcomes, public_key) ||
-        !prove_forms_and_paths(launcher, route, scope, *invocation, public_key)) {
+        !prove_forms_and_paths(launcher, scope, *invocation)) {
         return 1;
     }
     return 0;
@@ -1038,7 +1073,8 @@ auto run_with_launcher(privilege::Launcher &launcher, const privilege::Authority
 
 auto run(const std::filesystem::path &image, const std::filesystem::path &enrollment,
          const std::filesystem::path &review, const std::filesystem::path &administrator_enrollment,
-         const std::filesystem::path &public_key_file, const bool one_request) -> int {
+         const std::filesystem::path &public_key_file, const bool one_request,
+         const bool admission_only) -> int {
     std::ifstream key_input{public_key_file, std::ios::binary};
     const std::string key_text{std::istreambuf_iterator<char>{key_input},
                                std::istreambuf_iterator<char>{}};
@@ -1104,6 +1140,14 @@ auto run(const std::filesystem::path &image, const std::filesystem::path &enroll
         return 1;
     }
 
+    if (admission_only) {
+        const auto invocation = invocation_for(random_id());
+        return invocation.has_value() &&
+                       prove_forms_and_paths(**launcher, held_scope.get(), *invocation)
+                   ? 0
+                   : 1;
+    }
+
     return run_with_launcher(**launcher, *instance, **outcomes, *route, held_scope.get(),
                              public_key, one_request);
 }
@@ -1131,7 +1175,8 @@ auto main(const int argc, char *const *const argv) -> int {
         return scoped_turn_holder();
     }
     if (argc == 7 &&
-        (std::string_view{argv[1]} == "run" || std::string_view{argv[1]} == "run-one") &&
+        (std::string_view{argv[1]} == "run" || std::string_view{argv[1]} == "run-one" ||
+         std::string_view{argv[1]} == "run-admission") &&
         ::geteuid() == 0) {
         if (!activate_marker_channel(0U)) {
             std::cerr << "authority stage=marker_channel\n";
@@ -1139,9 +1184,11 @@ auto main(const int argc, char *const *const argv) -> int {
         }
         (void)std::signal(13, +[](int) {});
         return run(argv[2], argv[3], argv[4], argv[5], argv[6],
-                   std::string_view{argv[1]} == "run-one");
+                   std::string_view{argv[1]} == "run-one",
+                   std::string_view{argv[1]} == "run-admission");
     }
-    std::cerr << "usage: privilege_authority_suite run|run-one <image> <enrollment> <review> "
+    std::cerr << "usage: privilege_authority_suite run|run-one|run-admission <image> <enrollment> "
+                 "<review> "
                  "<administrator-enrollment> <public-key-blob-file>\n";
     return 64;
 }
