@@ -63,19 +63,22 @@ class HeldPeer final {
 
 class FixtureSigner final : public privilege::OriginProofSigner {
   public:
-    [[nodiscard]] auto sign_origin(const privilege::ByteView record) const
+    [[nodiscard]] auto sign_origin(const privilege::PolicyGeneration policy_generation,
+                                   const privilege::OriginAttestation &attestation) const
         -> privilege::Result<privilege::Bytes> override {
-        if (record.empty()) {
+        const auto record = privilege::encode_origin_attestation_record(attestation);
+        if (policy_generation != 9U || !record.has_value() || !attestation.signature.empty()) {
             return std::unexpected{privilege::Error::denied};
         }
         ++sign_calls_;
         return signature();
     }
-    [[nodiscard]] auto verify_origin(const privilege::MachineIdentity &identity,
+    [[nodiscard]] auto verify_origin(const privilege::PolicyGeneration policy_generation,
+                                     const privilege::MachineIdentity &identity,
                                      const privilege::ByteView record,
                                      const privilege::ByteView provided) const
         -> privilege::Result<void> override {
-        if (identity.pinned_key != requester_key() || record.empty() ||
+        if (policy_generation != 9U || identity.pinned_key != requester_key() || record.empty() ||
             !std::ranges::equal(provided, signature())) {
             return std::unexpected{privilege::Error::denied};
         }
@@ -227,8 +230,11 @@ class FixturePolicySource final : public privilege::OriginProofPolicySource {
 }
 
 [[nodiscard]] auto root_case() -> bool {
-    const auto directory =
-        std::filesystem::path{"/tmp"} / ("requester-origin-proof-" + std::to_string(::getpid()));
+    const std::filesystem::path parent{"/var/lib/omarchy-privilege-lab"};
+    if (::mkdir(parent.c_str(), 0700) != 0 && !std::filesystem::is_directory(parent)) {
+        return false;
+    }
+    const auto directory = parent / ("requester-origin-proof-" + std::to_string(::getpid()));
     if (::mkdir(directory.c_str(), 0700) != 0) {
         return false;
     }
@@ -237,9 +243,9 @@ class FixturePolicySource final : public privilege::OriginProofPolicySource {
         std::filesystem::remove_all(directory, error);
     };
     const auto captured = capture_peer();
-    const auto loaded_policy = policy();
     const auto store = privilege::RequesterSubmissionStore::open(directory);
-    if (!captured.has_value() || !loaded_policy.has_value() || !store.has_value()) {
+    if (!check(captured.has_value(), "root peer captured") ||
+        !check(store.has_value(), "root submission store opened")) {
         cleanup();
         return false;
     }
@@ -247,7 +253,7 @@ class FixturePolicySource final : public privilege::OriginProofPolicySource {
     FixturePolicySource policy_source;
     const auto service =
         privilege::RequesterOriginProofService::create(**store, policy_source, signer);
-    if (!service.has_value()) {
+    if (!check(service.has_value(), "root POR service created")) {
         cleanup();
         return false;
     }
@@ -266,9 +272,16 @@ class FixturePolicySource final : public privilege::OriginProofPolicySource {
     }
     request.invocation_digest = *digest;
     const auto refused = (*service)->submit_and_issue((*captured)->peer(), request, invocation());
+    auto changed_generation = request;
+    changed_generation.request_id.value.back() = std::byte{1};
+    changed_generation.target_policy_generation = 10U;
+    const auto generation_refused =
+        (*service)->submit_and_issue((*captured)->peer(), changed_generation, invocation());
     const auto admission = (*store)->lookup(request.request_id);
     const bool passed = check(!malformed_refused.has_value(), "malformed notice is refused") &&
                         check(!refused.has_value(), "unscoped caller is refused") &&
+                        check(!generation_refused.has_value(),
+                              "changed policy generation is refused before signing") &&
                         check(admission.has_value() && !admission->has_value(),
                               "refusal does not record an admission") &&
                         check(signer.calls() == 0U, "refusal does not open signer seam");
@@ -276,9 +289,36 @@ class FixturePolicySource final : public privilege::OriginProofPolicySource {
     return passed;
 }
 
+[[nodiscard]] auto emit_guest_marker() -> bool {
+    constexpr int marker_descriptor{3};
+    constexpr std::string_view marker{
+        "OMARCHY_PRIVILEGE_LAB requester_origin_proof_root_path passed\n"};
+    struct stat metadata{};
+    if (::fstat(marker_descriptor, &metadata) != 0 || !S_ISREG(metadata.st_mode) ||
+        metadata.st_uid != 0 || metadata.st_nlink != 0 || (metadata.st_mode & 07777U) != 0600U) {
+        return false;
+    }
+    std::size_t written{};
+    while (written < marker.size()) {
+        const auto count =
+            ::write(marker_descriptor, marker.data() + written, marker.size() - written);
+        if (count <= 0) {
+            return false;
+        }
+        written += static_cast<std::size_t>(count);
+    }
+    return true;
+}
+
 } // namespace
 
-auto main() -> int {
+auto main(const int argc, char *const *const argv) -> int {
+    if (argc == 2 && std::string_view{argv[1]} == "--guest") {
+        return ::geteuid() == 0 && root_case() && emit_guest_marker() ? EXIT_SUCCESS : EXIT_FAILURE;
+    }
+    if (argc != 1) {
+        return EXIT_FAILURE;
+    }
     if (::geteuid() != 0) {
         return check(!privilege::RequesterOriginProofService::is_available_to_current_process(),
                      "unprivileged process cannot construct requester POR service")

@@ -227,7 +227,8 @@ else
         elif [[ $suite == authority-callbacks ]]; then
             local_inputs+=("$seed_dir/authority-suite" "$seed_dir/callback-suite")
         elif [[ $suite == authority-admission ]]; then
-            local_inputs+=("$seed_dir/scope-suite" "$seed_dir/authority-suite" "$seed_dir/policy-suite" \
+            local_inputs+=("$seed_dir/scope-suite" "$seed_dir/authority-suite" \
+                "$seed_dir/requester-origin-proof-test" "$seed_dir/policy-suite" \
                 "$seed_dir/policy-transition" "$seed_dir/admission-public-blob" \
                 "$seed_dir/production-verifier" "$seed_dir/production-broker-signer" \
                 "$seed_dir/production-manifest.json" "$seed_dir/production-artifacts.sha256" \
@@ -523,6 +524,9 @@ if [[ $suite == scope || $suite == scope-attacks || $suite == authority || $suit
             broker_scoped_relay_rpc_returns_exactly_one_pidfd_and_streams
             broker_scoped_relay_rpc_socket_tamper_refused
             requester_origin_proof_scoped_once
+            broker_requester_proof_rpc_success_and_replay_refused
+            broker_requester_proof_rpc_invalid_policy_refused_before_submission
+            requester_origin_proof_root_path
         )
     elif [[ $suite == authority-seat-death ]]; then
         native_checks=(
@@ -589,7 +593,12 @@ if [[ $suite == scope || $suite == scope-attacks || $suite == authority || $suit
     native_json=''
     for check in "${native_checks[@]}"; do
         value=false
-        if [[ $(native_assertion_count "$serial" "$check passed") -eq 1 ]]; then
+        if [[ $check == requester_origin_proof_root_path ]]; then
+            # This root-only binary has its own FD3 marker, not authority_suite's assertion marker.
+            if [[ $(guest_record_count "$serial" "$check passed") -eq 1 ]]; then
+                value=true
+            fi
+        elif [[ $(native_assertion_count "$serial" "$check passed") -eq 1 ]]; then
             value=true
         fi
         if [[ $value != true ]]; then native_passed=false; fi

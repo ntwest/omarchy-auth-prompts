@@ -23,8 +23,8 @@ struct SignedRequesterStatusProof final {
     Bytes signature;
 };
 
-// Root-only requester boundary for one PST proof. It is intentionally detached from broker
-// sockets and CLI wiring until a later local proof RPC has an authenticated transport boundary.
+// Root-only requester boundary for one PST proof. The broker captures KernelPeer on its local
+// PSPQ socket before calling this service; no caller identity or signing key comes from the wire.
 class RequesterStatusProofService final {
   private:
     class ConstructionToken final {

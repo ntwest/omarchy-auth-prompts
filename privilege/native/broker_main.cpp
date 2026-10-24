@@ -19,6 +19,7 @@ constexpr char administrator_enrollment_path[]{
 constexpr char broker_signing_key_path[]{
     "/var/lib/omarchy-privilege/identity/target-broker-ed25519",
 };
+constexpr char requester_submissions_path[]{"/var/lib/omarchy-privilege/requester-submissions"};
 constexpr char socket_directory[]{"/run/omarchy-privilege-broker"};
 constexpr char socket_path[]{"/run/omarchy-privilege-broker/broker.sock"};
 
@@ -76,6 +77,9 @@ auto main() -> int {
             .administrator_enrollment = administrator_enrollment_path,
             .status_signing_key = broker_signing_key_path,
             .target_challenge_signing_key = broker_signing_key_path,
+            .requester_submissions = requester_submissions_path,
+            .requester_signing_key = broker_signing_key_path,
+            .requester_status_signing_key = broker_signing_key_path,
         });
     if (!server.has_value()) {
         return 1;

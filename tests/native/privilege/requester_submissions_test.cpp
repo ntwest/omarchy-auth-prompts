@@ -117,6 +117,73 @@ struct Cleanup final {
     return ::close(descriptor) == 0 && written;
 }
 
+[[nodiscard]] auto create_entry(const std::filesystem::path &directory, const std::string_view name)
+    -> bool {
+    const std::filesystem::path path = directory / name;
+    const int descriptor =
+        ::open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
+    return descriptor >= 0 && ::close(descriptor) == 0;
+}
+
+[[nodiscard]] auto fill_entries(const std::filesystem::path &directory, const std::size_t count)
+    -> bool {
+    for (std::size_t index{}; index < count; ++index) {
+        if (!create_entry(directory, "entry-" + std::to_string(index))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+[[nodiscard]] auto durable_capacity_refuses_new_entries(const std::filesystem::path &parent)
+    -> bool {
+    const auto directory = parent / ("requester-submission-capacity-" + std::to_string(::getpid()));
+    if (::mkdir(directory.c_str(), 0700) != 0) {
+        return false;
+    }
+    const Cleanup cleanup{directory};
+    constexpr std::size_t ordinary_entries{
+        privilege::RequesterSubmissionStore::maximum_entries - 3U,
+    };
+    if (!create_entry(directory, ".nobackup") || !fill_entries(directory, ordinary_entries) ||
+        !create_entry(directory, "p-stale") || !create_entry(directory, "t-stale")) {
+        return false;
+    }
+    auto exact = privilege::RequesterSubmissionStore::open(directory);
+    if (!exact.has_value()) {
+        return false;
+    }
+    const auto record_refused = (*exact)->record(submission(6U));
+    exact->reset();
+    if (!create_entry(directory, "entry-over-limit")) {
+        return false;
+    }
+    const auto reopened = privilege::RequesterSubmissionStore::open(directory);
+
+    const auto repeated_directory =
+        parent / ("requester-submission-repeated-capacity-" + std::to_string(::getpid()));
+    if (::mkdir(repeated_directory.c_str(), 0700) != 0) {
+        return false;
+    }
+    const Cleanup repeated_cleanup{repeated_directory};
+    if (!create_entry(repeated_directory, ".nobackup") ||
+        !fill_entries(repeated_directory,
+                      privilege::RequesterSubmissionStore::maximum_entries - 2U)) {
+        return false;
+    }
+    auto repeated = privilege::RequesterSubmissionStore::open(repeated_directory);
+    if (!repeated.has_value()) {
+        return false;
+    }
+    const auto final_slot = submission(7U);
+    const auto record_at_final_slot = (*repeated)->record(final_slot);
+    const auto origin_after_final_slot = (*repeated)->reserve_origin_proof(final_slot.request_id);
+    return !record_refused.has_value() && record_refused.error() == privilege::Error::denied &&
+           !reopened.has_value() && reopened.error() == privilege::Error::denied &&
+           record_at_final_slot.has_value() && !origin_after_final_slot.has_value() &&
+           origin_after_final_slot.error() == privilege::Error::denied;
+}
+
 [[nodiscard]] auto guest_case() -> bool {
     const std::filesystem::path parent{"/var/lib/omarchy-privilege-lab"};
     if (::mkdir(parent.c_str(), 0700) != 0 && !std::filesystem::is_directory(parent)) {
@@ -184,7 +251,8 @@ struct Cleanup final {
            corrupt_lookup.error() == privilege::Error::denied && symlinked == 0 &&
            !symlink_lookup.has_value() && symlink_lookup.error() == privilege::Error::denied &&
            inherited_denied && chmod_result == 0 && !writable.has_value() &&
-           writable.error() == privilege::Error::denied;
+           writable.error() == privilege::Error::denied &&
+           durable_capacity_refuses_new_entries(parent);
 }
 
 } // namespace

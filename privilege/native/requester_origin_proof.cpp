@@ -123,16 +123,21 @@ auto RequesterOriginProofService::submit_and_issue(const KernelPeer &peer,
     if (!peer_is_admitted_caller(peer, notice.route_id)) {
         return std::unexpected{Error::denied};
     }
-    const auto signature = signer_.sign_origin(*record);
+    const auto signature =
+        signer_.sign_origin(notice.target_policy_generation, unsigned_attestation);
     if (!signature.has_value() || signature->empty()) {
         return std::unexpected{signature.has_value() ? Error::denied : signature.error()};
     }
     if (!peer_is_admitted_caller(peer, notice.route_id)) {
         return std::unexpected{Error::denied};
     }
-    const auto verified = signer_.verify_origin(enrollment->requester_broker, *record, *signature);
+    const auto verified = signer_.verify_origin(notice.target_policy_generation,
+                                                enrollment->requester_broker, *record, *signature);
     if (!verified.has_value()) {
         return std::unexpected{verified.error()};
+    }
+    if (!peer_is_admitted_caller(peer, notice.route_id)) {
+        return std::unexpected{Error::denied};
     }
     OriginAttestation result = unsigned_attestation;
     result.signature = *signature;

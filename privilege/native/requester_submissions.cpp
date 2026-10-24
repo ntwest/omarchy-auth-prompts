@@ -6,6 +6,7 @@
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
+#include <dirent.h>
 #include <expected>
 #include <fcntl.h>
 #include <filesystem>
@@ -126,6 +127,47 @@ class Descriptor final {
         return std::unexpected{Error::denied};
     }
     return current;
+}
+
+[[nodiscard]] auto entry_count(const int directory) -> Result<std::size_t> {
+    struct stat expected{};
+    if (::fstat(directory, &expected) != 0) {
+        return std::unexpected{Error::unavailable};
+    }
+    const int independent =
+        ::openat(directory, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+    if (independent < 0) {
+        return std::unexpected{Error::unavailable};
+    }
+    struct stat actual{};
+    if (::fstat(independent, &actual) != 0 || actual.st_dev != expected.st_dev ||
+        actual.st_ino != expected.st_ino) {
+        (void)::close(independent);
+        return std::unexpected{Error::denied};
+    }
+    DIR *const entries = ::fdopendir(independent);
+    if (entries == nullptr) {
+        (void)::close(independent);
+        return std::unexpected{Error::unavailable};
+    }
+    std::size_t count{};
+    errno = 0;
+    while (dirent *const entry = ::readdir(entries)) {
+        const std::string_view name{entry->d_name};
+        if (name == "." || name == "..") {
+            continue;
+        }
+        if (count == RequesterSubmissionStore::maximum_entries) {
+            (void)::closedir(entries);
+            return count + 1U;
+        }
+        ++count;
+        errno = 0;
+    }
+    const int error = errno;
+    (void)::closedir(entries);
+    return error == 0 ? Result<std::size_t>{count}
+                      : Result<std::size_t>{std::unexpected{Error::unavailable}};
 }
 
 [[nodiscard]] auto checksum(const std::vector<std::uint8_t> &data) -> std::uint32_t {
@@ -403,6 +445,11 @@ auto RequesterSubmissionStore::open(const std::filesystem::path &root)
     if (!directory.has_value()) {
         return std::unexpected{directory.error()};
     }
+    const auto existing_entries = entry_count(directory->get());
+    if (!existing_entries.has_value() || *existing_entries > maximum_entries) {
+        return std::unexpected{existing_entries.has_value() ? Error::denied
+                                                            : existing_entries.error()};
+    }
     auto store =
         std::make_unique<RequesterSubmissionStore>(VerifiedDirectory{directory->release()});
     return store;
@@ -418,6 +465,10 @@ auto RequesterSubmissionStore::record(const RequesterSubmission &submission) -> 
     const std::scoped_lock lock{mutex_};
     if (recorded_ids_.contains(submission.request_id.value)) {
         return std::unexpected{Error::denied};
+    }
+    const auto capacity = has_capacity_for_new_entry();
+    if (!capacity.has_value()) {
+        return std::unexpected{capacity.error()};
     }
     const auto written = publish_record(directory_descriptor_, submission);
     if (!written.has_value()) {
@@ -445,6 +496,10 @@ auto RequesterSubmissionStore::reserve_origin_proof(const RequestId &request_id)
     if (!record.has_value() || !record->has_value()) {
         return std::unexpected{record.has_value() ? Error::denied : record.error()};
     }
+    const auto capacity = has_capacity_for_new_entry();
+    if (!capacity.has_value()) {
+        return std::unexpected{capacity.error()};
+    }
     const auto name = origin_proof_name(request_id);
     const Descriptor marker{::openat(directory_descriptor_, name.c_str(),
                                      O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600)};
@@ -455,6 +510,15 @@ auto RequesterSubmissionStore::reserve_origin_proof(const RequestId &request_id)
         return std::unexpected{Error::unavailable};
     }
     return {};
+}
+
+auto RequesterSubmissionStore::has_capacity_for_new_entry() const -> Result<void> {
+    const auto entries = entry_count(directory_descriptor_);
+    if (!entries.has_value()) {
+        return std::unexpected{entries.error()};
+    }
+    return *entries < maximum_entries ? Result<void>{}
+                                      : Result<void>{std::unexpected{Error::denied}};
 }
 
 } // namespace omarchy::privilege

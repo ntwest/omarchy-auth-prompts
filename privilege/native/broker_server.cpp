@@ -6,7 +6,13 @@
 #include "launcher.hpp"
 #include "origin_preflight.hpp"
 #include "outcomes.hpp"
+#include "requester_origin_proof.hpp"
+#include "requester_proof_wire.hpp"
+#include "requester_status_proof.hpp"
+#include "requester_status_proof_wire.hpp"
+#include "requester_submissions.hpp"
 #include "scope.hpp"
+#include "status_helper_crypto.hpp"
 #include "status_runtime.hpp"
 #include "status_wire.hpp"
 #include "types.hpp"
@@ -24,7 +30,6 @@
 #include <filesystem>
 #include <memory>
 #include <optional>
-#include <ranges>
 #include <string>
 #include <sys/poll.h>
 #include <sys/socket.h>
@@ -44,6 +49,69 @@ using BrokerStatusRuntime = StatusWireRuntime;
 #else
 using BrokerStatusRuntime = StatusRuntime;
 #endif
+
+// This adapter has no transport input. It reloads the root-owned policy for every operation, so
+// a policy change between the service's admission check and signature verification refuses.
+class BrokerOriginProofSigner final : public OriginProofSigner {
+  public:
+    BrokerOriginProofSigner(OriginProofPolicySource &policy_source,
+                            std::filesystem::path signing_key) noexcept
+        : policy_source_{policy_source}, signing_key_{std::move(signing_key)} {}
+
+    [[nodiscard]] auto sign_origin(const PolicyGeneration expected_generation,
+                                   const OriginAttestation &attestation) const
+        -> Result<Bytes> override {
+        const auto canonical = encode_origin_attestation_record(attestation);
+        if (!canonical.has_value()) {
+            return std::unexpected{canonical.error()};
+        }
+        const auto policy = policy_source_.load_current();
+        if (!policy.has_value()) {
+            return std::unexpected{policy.error()};
+        }
+        if (policy->policy_generation() != expected_generation) {
+            return std::unexpected{Error::denied};
+        }
+        const auto signed_attestation = sign_origin_attestation(
+            *policy, {.attestation = attestation, .private_key = signing_key_});
+        if (!signed_attestation.has_value()) {
+            return std::unexpected{signed_attestation.error()};
+        }
+        return signed_attestation->signature;
+    }
+
+    [[nodiscard]] auto verify_origin(const PolicyGeneration expected_generation,
+                                     const MachineIdentity &identity, const ByteView record,
+                                     const ByteView signature) const -> Result<void> override {
+        const auto attestation = decode_origin_attestation_record(record, signature);
+        if (!attestation.has_value()) {
+            return std::unexpected{attestation.error()};
+        }
+        const auto canonical = encode_origin_attestation_record(*attestation);
+        if (!canonical.has_value() || canonical->size() != record.size() ||
+            !std::ranges::equal(*canonical, record)) {
+            return std::unexpected{Error::invalid_input};
+        }
+        const auto policy = policy_source_.load_current();
+        if (!policy.has_value()) {
+            return std::unexpected{policy.error()};
+        }
+        if (policy->policy_generation() != expected_generation) {
+            return std::unexpected{Error::denied};
+        }
+        const RouteEnrollment *const enrollment = policy->find_route(attestation->route_id);
+        if (enrollment == nullptr ||
+            enrollment->requester_broker.pinned_key != identity.pinned_key) {
+            return std::unexpected{Error::denied};
+        }
+        return verify_origin_attestation(*attestation, *enrollment, attestation->target_nonce,
+                                         attestation->invocation_digest);
+    }
+
+  private:
+    OriginProofPolicySource &policy_source_;
+    std::filesystem::path signing_key_;
+};
 
 class Descriptor final {
   public:
@@ -279,6 +347,15 @@ struct BrokerStatusServer::Impl final {
         return result;
     }
 
+    [[nodiscard]] auto has_current_policy_and_authority() const -> bool {
+        if (policy == nullptr || authority == nullptr) {
+            return false;
+        }
+        const auto current_policy = RootPolicy::load_root_owned(policy_path);
+        return current_policy.has_value() && same_policy(*policy, *current_policy) &&
+               verify_instance(*authority).has_value();
+    }
+
     [[nodiscard]] auto handle_route(KernelPeer &peer, const Request &request) const
         -> Result<Response> {
         if (broker == nullptr || policy == nullptr || authority == nullptr || outcomes == nullptr) {
@@ -399,6 +476,162 @@ struct BrokerStatusServer::Impl final {
         return encode_origin_relay_response(reply);
     }
 
+    [[nodiscard]] auto serve_requester_proof(KernelPeer &peer, const ByteView input) const
+        -> Result<Bytes> {
+        const RequesterProofPacketMetadata metadata{
+            .received_file_descriptors = peer.transferred_descriptor_count(),
+            .packet_truncated = false,
+            .control_truncated = false,
+        };
+        const auto request = decode_requester_proof_wire_request(input, metadata);
+        if (!request.has_value()) {
+            return encode_requester_proof_wire_response(
+                RequesterProofWireRefusal{.error = request.error()});
+        }
+        if (requester_origin_proof == nullptr) {
+            return encode_requester_proof_wire_response(
+                RequesterProofWireRefusal{.error = Error::unsupported_operation});
+        }
+        if (policy == nullptr || authority == nullptr || outcomes == nullptr) {
+            return encode_requester_proof_wire_response(
+                RequesterProofWireRefusal{.error = Error::unsupported_operation});
+        }
+        if (!has_current_policy_and_authority()) {
+            return encode_requester_proof_wire_response(
+                RequesterProofWireRefusal{.error = Error::denied});
+        }
+        const auto attestation =
+            requester_origin_proof->submit_and_issue(peer, request->notice, request->invocation);
+        if (!attestation.has_value()) {
+            return encode_requester_proof_wire_response(
+                RequesterProofWireRefusal{.error = attestation.error()});
+        }
+        if (!has_current_policy_and_authority()) {
+            return encode_requester_proof_wire_response(
+                RequesterProofWireRefusal{.error = Error::denied});
+        }
+        const auto record = encode_origin_attestation_record(*attestation);
+        if (!record.has_value() || attestation->signature.empty()) {
+            return std::unexpected{record.has_value() ? Error::denied : record.error()};
+        }
+        return encode_requester_proof_wire_response(RequesterProofWireSuccess{
+            .attestation = *attestation,
+            .record = *record,
+            .signature = attestation->signature,
+        });
+    }
+
+    [[nodiscard]] auto serve_requester_status_proof(KernelPeer &peer, const ByteView input) const
+        -> Result<Bytes> {
+        const RequesterStatusProofPacketMetadata metadata{
+            .received_file_descriptors = peer.transferred_descriptor_count(),
+            .packet_truncated = false,
+            .control_truncated = false,
+        };
+        const auto request = decode_requester_status_proof_wire_request(input, metadata);
+        if (!request.has_value()) {
+            return encode_requester_status_proof_wire_response(
+                RequesterStatusProofWireRefusal{.error = request.error()});
+        }
+        if (requester_status_proof == nullptr) {
+            return encode_requester_status_proof_wire_response(
+                RequesterStatusProofWireRefusal{.error = Error::unsupported_operation});
+        }
+        if (policy == nullptr || authority == nullptr || outcomes == nullptr) {
+            return encode_requester_status_proof_wire_response(
+                RequesterStatusProofWireRefusal{.error = Error::unsupported_operation});
+        }
+        if (!has_current_policy_and_authority()) {
+            return encode_requester_status_proof_wire_response(
+                RequesterStatusProofWireRefusal{.error = Error::denied});
+        }
+        const auto proof = requester_status_proof->sign_proof(peer, request->challenge);
+        if (!proof.has_value()) {
+            return encode_requester_status_proof_wire_response(
+                RequesterStatusProofWireRefusal{.error = proof.error()});
+        }
+        if (!has_current_policy_and_authority()) {
+            return encode_requester_status_proof_wire_response(
+                RequesterStatusProofWireRefusal{.error = Error::denied});
+        }
+        return encode_requester_status_proof_wire_response(
+            RequesterStatusProofWireSuccess{.proof = *proof});
+    }
+
+    [[nodiscard]] auto serve_broker_packet(KernelPeer &peer, const ByteView input) const
+        -> Result<Bytes> {
+        const BrokerPacketMetadata metadata{
+            .received_file_descriptors = peer.transferred_descriptor_count(),
+            .packet_truncated = false,
+            .control_truncated = false,
+        };
+        const auto request = decode_broker_request(input, metadata);
+        if (!request.has_value()) {
+            return std::unexpected{request.error()};
+        }
+        if (request->operation == BrokerOperation::status) {
+            return status_response(*request);
+        }
+        const auto handled = handle_route(peer, *request);
+        if (!handled.has_value() && broker == nullptr) {
+            return std::unexpected{handled.error()};
+        }
+        return handled.has_value()
+                   ? encode_broker_route_response(request->operation, *handled,
+                                                  std::chrono::steady_clock::now())
+                   : encode_broker_error_response(request->operation, handled.error());
+    }
+
+    [[nodiscard]] auto configure_requester_origin_proof(const BrokerRuntimePaths &paths)
+        -> Result<void> {
+        if (paths.requester_submissions.empty() && paths.requester_signing_key.empty()) {
+            return {};
+        }
+        if (paths.requester_submissions.empty() || paths.requester_signing_key.empty()) {
+            return std::unexpected{Error::denied};
+        }
+        auto submissions = RequesterSubmissionStore::open(paths.requester_submissions);
+        if (!submissions.has_value()) {
+            return std::unexpected{submissions.error()};
+        }
+        auto policy_source = std::make_unique<RootOwnedOriginProofPolicySource>(policy_path);
+        auto signer =
+            std::make_unique<BrokerOriginProofSigner>(*policy_source, paths.requester_signing_key);
+        auto origin_proof =
+            RequesterOriginProofService::create(**submissions, *policy_source, *signer);
+        if (!origin_proof.has_value()) {
+            return std::unexpected{origin_proof.error()};
+        }
+        requester_submissions = std::move(*submissions);
+        requester_policy_source = std::move(policy_source);
+        requester_signer = std::move(signer);
+        requester_origin_proof = std::move(*origin_proof);
+        return {};
+    }
+
+    [[nodiscard]] auto configure_requester_status_proof(const BrokerRuntimePaths &paths)
+        -> Result<void> {
+        if (paths.requester_status_signing_key.empty()) {
+            return {};
+        }
+        if (requester_submissions == nullptr || policy == nullptr) {
+            return std::unexpected{Error::denied};
+        }
+        auto crypto =
+            StatusHelperCrypto::create({.signing_key = paths.requester_status_signing_key});
+        if (!crypto.has_value()) {
+            return std::unexpected{crypto.error()};
+        }
+        auto status_proof = RequesterStatusProofService::create(*requester_submissions, *policy,
+                                                                **crypto, **crypto);
+        if (!status_proof.has_value()) {
+            return std::unexpected{status_proof.error()};
+        }
+        requester_status_crypto = std::move(*crypto);
+        requester_status_proof = std::move(*status_proof);
+        return {};
+    }
+
     [[nodiscard]] auto revoke_scoped_relay(const RouteId &route_id, const RequestId &scope_id) const
         -> Result<void> {
         if (broker == nullptr || policy == nullptr || authority == nullptr || outcomes == nullptr) {
@@ -507,6 +740,16 @@ struct BrokerStatusServer::Impl final {
     std::unique_ptr<Broker> broker;
     std::unique_ptr<RootPolicy> policy;
     std::unique_ptr<AuthorityInstance> authority;
+    // The requester service borrows its policy source, signer, and submission store. These
+    // declarations ensure it is destroyed before every borrowed root-owned dependency.
+    std::unique_ptr<RequesterSubmissionStore> requester_submissions;
+    std::unique_ptr<RootOwnedOriginProofPolicySource> requester_policy_source;
+    std::unique_ptr<BrokerOriginProofSigner> requester_signer;
+    std::unique_ptr<RequesterOriginProofService> requester_origin_proof;
+    // The PSPQ service borrows the retained policy, root submission store, and crypto adapter.
+    // It appears after its dependencies so it is destroyed before them.
+    std::unique_ptr<StatusHelperCrypto> requester_status_crypto;
+    std::unique_ptr<RequesterStatusProofService> requester_status_proof;
     // Launchers borrow this store, so it is declared before them and outlives their destruction.
     std::unique_ptr<OutcomeStore> outcomes;
     // The runtime borrows outcomes and must be destroyed before it.
@@ -608,6 +851,13 @@ auto BrokerStatusServer::create_with_routes(const BrokerSocketEndpoint &endpoint
     (*server)->impl_->launchers = std::move(launchers);
     (*server)->impl_->policy_path = std::move(paths.policy);
     (*server)->impl_->target_challenge_signing_key = std::move(paths.target_challenge_signing_key);
+    const auto origin_configured = (*server)->impl_->configure_requester_origin_proof(paths);
+    const auto status_configured = origin_configured.has_value()
+                                       ? (*server)->impl_->configure_requester_status_proof(paths)
+                                       : Result<void>{std::unexpected{origin_configured.error()}};
+    if (!status_configured.has_value()) {
+        return std::unexpected{status_configured.error()};
+    }
     return server;
 }
 
@@ -664,36 +914,17 @@ auto BrokerStatusServer::serve_request() -> Result<void> {
     const ByteView input{frame.data(), length};
     if (is_status_wire_request(input)) {
         response = impl_->handle_status_wire(peer, input);
+    } else if (is_requester_status_proof_wire_request(input)) {
+        response = impl_->serve_requester_status_proof(peer, input);
+    } else if (is_requester_proof_wire_request(input)) {
+        response = impl_->serve_requester_proof(peer, input);
     } else if (is_origin_relay_request(input)) {
         response = impl_->serve_origin_relay(peer, input);
         close_after_response = true;
     } else if (is_scoped_relay_launch_request(input)) {
         return impl_->serve_scoped_relay(peer, input);
     } else {
-        const BrokerPacketMetadata metadata{
-            .received_file_descriptors = peer.transferred_descriptor_count(),
-            .packet_truncated = false,
-            .control_truncated = false,
-        };
-        const auto request = decode_broker_request(input, metadata);
-        if (!request.has_value()) {
-            impl_->client.reset();
-            return std::unexpected{request.error()};
-        }
-        if (request->operation == BrokerOperation::status) {
-            response = status_response(*request);
-        } else {
-            auto handled = impl_->handle_route(peer, *request);
-            if (handled.has_value()) {
-                response = encode_broker_route_response(request->operation, *handled,
-                                                        std::chrono::steady_clock::now());
-            } else {
-                response = std::unexpected{handled.error()};
-            }
-        }
-        if (!response.has_value() && impl_->broker != nullptr) {
-            response = encode_broker_error_response(request->operation, response.error());
-        }
+        response = impl_->serve_broker_packet(peer, input);
     }
     if (!response.has_value() ||
         ::send(impl_->client.get(), response->data(), response->size(),

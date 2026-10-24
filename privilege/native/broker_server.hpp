@@ -35,6 +35,13 @@ struct BrokerRuntimePaths final {
     // Signs target ChallengeV2 records. It is retained from root configuration, never a relay
     // field, and remains unusable until the separate onward transport is installed.
     std::filesystem::path target_challenge_signing_key{};
+    // These paths enable the requester-only PRPQ endpoint. The submission directory and broker
+    // key are root-owned local configuration, never requester protocol fields.
+    std::filesystem::path requester_submissions{};
+    std::filesystem::path requester_signing_key{};
+    // Enables requester-local PSPQ recovery proof signing. It uses the fixed root-owned key
+    // under the dedicated status signature purpose; no key selector is accepted over the socket.
+    std::filesystem::path requester_status_signing_key{};
 };
 
 // Status is deliberately ID-only Unknown. Route operations require a verified active authority.

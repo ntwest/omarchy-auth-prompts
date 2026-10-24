@@ -1,6 +1,9 @@
 #include "broker.hpp"
 #include "broker_server.hpp"
 #include "broker_wire.hpp"
+#include "protocol.hpp"
+#include "requester_proof_wire.hpp"
+#include "requester_status_proof_wire.hpp"
 #include "scope.hpp"
 #include "status_protocol.hpp"
 #include "status_runtime.hpp"
@@ -142,6 +145,83 @@ class TemporaryDirectory final {
     privilege::RequestId result;
     result.value.front() = first;
     return result;
+}
+
+[[nodiscard]] auto bytes(const std::string_view text) -> privilege::Bytes {
+    privilege::Bytes result;
+    result.reserve(text.size());
+    for (const char character : text) {
+        result.push_back(static_cast<std::byte>(static_cast<unsigned char>(character)));
+    }
+    return result;
+}
+
+template <std::size_t Size>
+[[nodiscard]] auto filled(const unsigned char first) -> std::array<std::byte, Size> {
+    std::array<std::byte, Size> result{};
+    for (std::size_t index{}; index < result.size(); ++index) {
+        result[index] = static_cast<std::byte>(first + index);
+    }
+    return result;
+}
+
+template <std::size_t Size>
+[[nodiscard]] auto array_bytes(const std::array<std::byte, Size> &source) -> privilege::Bytes {
+    return {source.begin(), source.end()};
+}
+
+[[nodiscard]] auto requester_proof_packet() -> privilege::Bytes {
+    const privilege::Invocation invocation{
+        .argv = {bytes("/usr/bin/id"), bytes("-u")},
+        .executable = {.path = bytes("/usr/bin/id"), .file_identity = bytes("fixture-id")},
+        .working_directory = bytes("/tmp"),
+        .environment_policy = {.digest = bytes("fixture-environment")},
+        .stdin_policy = privilege::StdinPolicy::closed,
+        .output_recipient =
+            {
+                .machine = {.pinned_key = bytes("recipient")},
+                .uid = 1'000U,
+            },
+    };
+    const auto digest = privilege::invocation_digest(invocation);
+    if (!digest.has_value()) {
+        return {};
+    }
+    const privilege::RequesterProofWireRequest request{
+        .notice =
+            {
+                .request_id = {.value = filled<16U>(1U)},
+                .route_id = {.value = filled<16U>(21U)},
+                .target_nonce = {.value = filled<32U>(41U)},
+                .target_boot_identity = {.value = array_bytes(filled<32U>(81U))},
+                .target_policy_generation = 7U,
+                .invocation_digest = *digest,
+            },
+        .invocation = invocation,
+    };
+    const auto encoded = privilege::encode_requester_proof_wire_request(request);
+    return encoded.has_value() ? *encoded : privilege::Bytes{};
+}
+
+[[nodiscard]] auto requester_status_proof_packet() -> privilege::Bytes {
+    const privilege::StatusChallenge challenge{
+        .request_id = {.value = filled<16U>(1U)},
+        .route_id = {.value = filled<16U>(21U)},
+        .target_nonce = {.value = filled<32U>(41U)},
+        .target_boot_identity = {.value = array_bytes(filled<32U>(81U))},
+        .policy_generation = 7U,
+        .target_broker = {.pinned_key = bytes("target-broker")},
+        .requester_broker = {.pinned_key = bytes("requester-broker")},
+        .requester_uid = 1'000U,
+        .response_deadline = std::chrono::seconds{30},
+    };
+    const auto record = privilege::encode_status_challenge(challenge);
+    if (!record.has_value()) {
+        return {};
+    }
+    const auto encoded = privilege::encode_requester_status_proof_wire_request(
+        {.challenge = {.record = *record, .signature = bytes("target-signature")}});
+    return encoded.has_value() ? *encoded : privilege::Bytes{};
 }
 
 [[nodiscard]] auto status_packet(const std::byte first) -> privilege::Bytes {
@@ -910,6 +990,185 @@ class EnabledStatusRuntimeFixture final {
            check(!(*server)->has_client(), "origin relay reply closes its one-operation socket");
 }
 
+[[nodiscard]] auto requester_proof_refuses_without_requester_runtime() -> bool {
+    const TemporaryDirectory directory;
+    const auto endpoint = endpoint_for(directory);
+    const auto server = privilege::BrokerStatusServer::create(endpoint);
+    const privilege::Bytes packet = requester_proof_packet();
+    const Descriptor client = connect_client(endpoint.path);
+    if (!check(directory.valid() && server.has_value() && !packet.empty() && client.get() >= 0,
+               "requester proof fixture creates") ||
+        !check((*server)->accept_client().has_value(), "requester proof client accepts") ||
+        !check(write_packet(client.get(), packet), "requester proof sends") ||
+        !check((*server)->serve_request().has_value(),
+               "unconfigured requester proof receives typed refusal")) {
+        return false;
+    }
+    const auto decoded =
+        privilege::decode_requester_proof_wire_response(read_response(client.get()), {});
+    const auto *const refusal = decoded.has_value()
+                                    ? std::get_if<privilege::RequesterProofWireRefusal>(&*decoded)
+                                    : nullptr;
+    return check(refusal != nullptr && refusal->error == privilege::Error::unsupported_operation,
+                 "unconfigured requester proof is a typed unsupported refusal") &&
+           check((*server)->has_client(), "requester proof refusal preserves the connection");
+}
+
+[[nodiscard]] auto requester_proof_rejects_malformed_and_descriptor_packets() -> bool {
+    const TemporaryDirectory directory;
+    const auto endpoint = endpoint_for(directory);
+    const auto server = privilege::BrokerStatusServer::create(endpoint);
+    privilege::Bytes malformed = requester_proof_packet();
+    if (malformed.empty()) {
+        return false;
+    }
+    malformed.pop_back();
+    Descriptor malformed_client = connect_client(endpoint.path);
+    if (!directory.valid() || !server.has_value() || malformed_client.get() < 0 ||
+        !(*server)->accept_client().has_value() ||
+        !write_packet(malformed_client.get(), malformed) ||
+        !(*server)->serve_request().has_value()) {
+        return false;
+    }
+    const auto malformed_response =
+        privilege::decode_requester_proof_wire_response(read_response(malformed_client.get()), {});
+    const auto *const malformed_refusal =
+        malformed_response.has_value()
+            ? std::get_if<privilege::RequesterProofWireRefusal>(&*malformed_response)
+            : nullptr;
+    if (!check(malformed_refusal != nullptr &&
+                   malformed_refusal->error == privilege::Error::invalid_input,
+               "malformed requester proof has a typed invalid-input refusal") ||
+        !check((*server)->has_client(), "malformed requester proof preserves the connection") ||
+        !check(clear_client(**server, malformed_client),
+               "malformed requester proof client clears")) {
+        return false;
+    }
+    privilege::Bytes descriptor_packet = requester_proof_packet();
+    const Descriptor descriptor_client = connect_client(endpoint.path);
+    std::array<int, 2> pipe_descriptors{-1, -1};
+    if (descriptor_packet.empty() || descriptor_client.get() < 0 ||
+        ::pipe2(pipe_descriptors.data(), O_CLOEXEC) != 0) {
+        for (const int descriptor : pipe_descriptors) {
+            (void)::close(descriptor);
+        }
+        return false;
+    }
+    const Descriptor pipe_read{pipe_descriptors[0]};
+    const Descriptor pipe_write{pipe_descriptors[1]};
+    const std::array descriptor{pipe_read.get()};
+    if (!check((*server)->accept_client().has_value(),
+               "descriptor requester proof client accepts") ||
+        !check(
+            write_packet_with_descriptors(descriptor_client.get(), descriptor_packet, descriptor),
+            "descriptor requester proof sends") ||
+        !check((*server)->serve_request().has_value(),
+               "descriptor requester proof receives typed refusal")) {
+        return false;
+    }
+    const auto descriptor_response =
+        privilege::decode_requester_proof_wire_response(read_response(descriptor_client.get()), {});
+    const auto *const descriptor_refusal =
+        descriptor_response.has_value()
+            ? std::get_if<privilege::RequesterProofWireRefusal>(&*descriptor_response)
+            : nullptr;
+    return check(descriptor_refusal != nullptr &&
+                     descriptor_refusal->error == privilege::Error::invalid_input,
+                 "descriptor requester proof has a typed invalid-input refusal") &&
+           check((*server)->has_client(), "descriptor requester proof preserves the connection");
+}
+
+[[nodiscard]] auto requester_status_proof_refuses_without_requester_runtime() -> bool {
+    const TemporaryDirectory directory;
+    const auto endpoint = endpoint_for(directory);
+    const auto server = privilege::BrokerStatusServer::create(endpoint);
+    const privilege::Bytes packet = requester_status_proof_packet();
+    const Descriptor client = connect_client(endpoint.path);
+    if (!check(directory.valid() && server.has_value() && !packet.empty() && client.get() >= 0,
+               "requester status proof fixture creates") ||
+        !check((*server)->accept_client().has_value(), "requester status proof client accepts") ||
+        !check(write_packet(client.get(), packet), "requester status proof sends") ||
+        !check((*server)->serve_request().has_value(),
+               "unconfigured requester status proof receives typed refusal")) {
+        return false;
+    }
+    const auto decoded =
+        privilege::decode_requester_status_proof_wire_response(read_response(client.get()), {});
+    const auto *const refusal =
+        decoded.has_value() ? std::get_if<privilege::RequesterStatusProofWireRefusal>(&*decoded)
+                            : nullptr;
+    return check(refusal != nullptr && refusal->error == privilege::Error::unsupported_operation,
+                 "unconfigured requester status proof is a typed unsupported refusal") &&
+           check((*server)->has_client(),
+                 "requester status proof refusal preserves the connection");
+}
+
+[[nodiscard]] auto requester_status_proof_rejects_malformed_and_descriptor_packets() -> bool {
+    const TemporaryDirectory directory;
+    const auto endpoint = endpoint_for(directory);
+    const auto server = privilege::BrokerStatusServer::create(endpoint);
+    privilege::Bytes malformed = requester_status_proof_packet();
+    if (malformed.empty()) {
+        return false;
+    }
+    malformed.pop_back();
+    Descriptor malformed_client = connect_client(endpoint.path);
+    if (!directory.valid() || !server.has_value() || malformed_client.get() < 0 ||
+        !(*server)->accept_client().has_value() ||
+        !write_packet(malformed_client.get(), malformed) ||
+        !(*server)->serve_request().has_value()) {
+        return false;
+    }
+    const auto malformed_response = privilege::decode_requester_status_proof_wire_response(
+        read_response(malformed_client.get()), {});
+    const auto *const malformed_refusal =
+        malformed_response.has_value()
+            ? std::get_if<privilege::RequesterStatusProofWireRefusal>(&*malformed_response)
+            : nullptr;
+    if (!check(malformed_refusal != nullptr &&
+                   malformed_refusal->error == privilege::Error::invalid_input,
+               "malformed requester status proof has a typed invalid-input refusal") ||
+        !check((*server)->has_client(),
+               "malformed requester status proof preserves the connection") ||
+        !check(clear_client(**server, malformed_client),
+               "malformed requester status proof client clears")) {
+        return false;
+    }
+    privilege::Bytes descriptor_packet = requester_status_proof_packet();
+    const Descriptor descriptor_client = connect_client(endpoint.path);
+    std::array<int, 2> pipe_descriptors{-1, -1};
+    if (descriptor_packet.empty() || descriptor_client.get() < 0 ||
+        ::pipe2(pipe_descriptors.data(), O_CLOEXEC) != 0) {
+        for (const int descriptor : pipe_descriptors) {
+            (void)::close(descriptor);
+        }
+        return false;
+    }
+    const Descriptor pipe_read{pipe_descriptors[0]};
+    const Descriptor pipe_write{pipe_descriptors[1]};
+    const std::array descriptor{pipe_read.get()};
+    if (!check((*server)->accept_client().has_value(),
+               "descriptor requester status proof client accepts") ||
+        !check(
+            write_packet_with_descriptors(descriptor_client.get(), descriptor_packet, descriptor),
+            "descriptor requester status proof sends") ||
+        !check((*server)->serve_request().has_value(),
+               "descriptor requester status proof receives typed refusal")) {
+        return false;
+    }
+    const auto descriptor_response = privilege::decode_requester_status_proof_wire_response(
+        read_response(descriptor_client.get()), {});
+    const auto *const descriptor_refusal =
+        descriptor_response.has_value()
+            ? std::get_if<privilege::RequesterStatusProofWireRefusal>(&*descriptor_response)
+            : nullptr;
+    return check(descriptor_refusal != nullptr &&
+                     descriptor_refusal->error == privilege::Error::invalid_input,
+                 "descriptor requester status proof has a typed invalid-input refusal") &&
+           check((*server)->has_client(),
+                 "descriptor requester status proof refusal preserves the connection");
+}
+
 [[nodiscard]] auto scoped_relay_requires_exactly_two_descriptors() -> bool {
     const TemporaryDirectory directory;
     const auto endpoint = endpoint_for(directory);
@@ -1207,6 +1466,10 @@ auto main() -> int {
         onward_prepare_is_closed_without_route_runtime() &&
         scoped_relay_is_typed_refusal_without_route_runtime() &&
         origin_relay_is_typed_refusal_without_route_runtime() &&
+        requester_proof_refuses_without_requester_runtime() &&
+        requester_proof_rejects_malformed_and_descriptor_packets() &&
+        requester_status_proof_refuses_without_requester_runtime() &&
+        requester_status_proof_rejects_malformed_and_descriptor_packets() &&
         scoped_relay_requires_exactly_two_descriptors() && truncated_packet_is_closed() &&
         absent_capture_is_refused() && forged_credentials_are_rejected_by_kernel() &&
         preexisting_target_is_refused() && writable_socket_parent_is_refused() &&

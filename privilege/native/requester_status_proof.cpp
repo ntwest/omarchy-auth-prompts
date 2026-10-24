@@ -145,15 +145,24 @@ auto RequesterStatusProofService::sign_proof(const KernelPeer &peer,
     if (!record.has_value()) {
         return std::unexpected{record.error()};
     }
+    if (!peer_is_current_local_requester(peer, admission).has_value()) {
+        return std::unexpected{Error::denied};
+    }
     const auto signature = signer_.sign_status(StatusSignaturePurpose::recovery_status_v1, *record);
     if (!signature.has_value() || signature->empty()) {
         return std::unexpected{signature.has_value() ? Error::denied : signature.error()};
+    }
+    if (!peer_is_current_local_requester(peer, admission).has_value()) {
+        return std::unexpected{Error::denied};
     }
     const auto requester_verified =
         verifier_.verify_status(StatusSignaturePurpose::recovery_status_v1,
                                 enrollment->requester_broker, *record, *signature);
     if (!requester_verified.has_value()) {
         return std::unexpected{requester_verified.error()};
+    }
+    if (!peer_is_current_local_requester(peer, admission).has_value()) {
+        return std::unexpected{Error::denied};
     }
     return SignedRequesterStatusProof{.record = *record, .signature = *signature};
 }

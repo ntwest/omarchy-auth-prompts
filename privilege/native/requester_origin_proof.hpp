@@ -13,8 +13,13 @@ namespace omarchy::privilege {
 class OriginProofSigner {
   public:
     virtual ~OriginProofSigner() = default;
-    [[nodiscard]] virtual auto sign_origin(ByteView record) const -> Result<Bytes> = 0;
-    [[nodiscard]] virtual auto verify_origin(const MachineIdentity &identity, ByteView record,
+    // The service supplies the generation it just matched to the target preflight. An adapter
+    // must reload its root-owned policy and require this same value before every sign and verify.
+    [[nodiscard]] virtual auto sign_origin(PolicyGeneration policy_generation,
+                                           const OriginAttestation &attestation) const
+        -> Result<Bytes> = 0;
+    [[nodiscard]] virtual auto verify_origin(PolicyGeneration policy_generation,
+                                             const MachineIdentity &identity, ByteView record,
                                              ByteView signature) const -> Result<void> = 0;
 };
 

@@ -34,6 +34,10 @@ class RequesterSubmissionStore final {
     };
 
   public:
+    // Every entry, including a POR marker or interrupted publication temporary, consumes this
+    // root-owned durable budget. Records are not removed until a separate retention policy exists.
+    static constexpr std::size_t maximum_entries{4'096U};
+
     [[nodiscard]] static auto open(const std::filesystem::path &root)
         -> Result<std::unique_ptr<RequesterSubmissionStore>>;
 
@@ -63,6 +67,7 @@ class RequesterSubmissionStore final {
 
   private:
     [[nodiscard]] auto owned_by_current_process() const noexcept -> bool;
+    [[nodiscard]] auto has_capacity_for_new_entry() const -> Result<void>;
 
     int directory_descriptor_;
     pid_t owner_pid_;

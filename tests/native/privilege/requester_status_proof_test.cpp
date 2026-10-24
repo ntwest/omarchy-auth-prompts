@@ -41,11 +41,16 @@ class CapturedPeer final {
     auto operator=(const CapturedPeer &) -> CapturedPeer & = delete;
     CapturedPeer(CapturedPeer &&) = delete;
     auto operator=(CapturedPeer &&) -> CapturedPeer & = delete;
-    ~CapturedPeer() {
+    ~CapturedPeer() { release(); }
+    auto release() -> void {
+        if (release_ < 0) {
+            return;
+        }
         const std::byte permit{1};
         (void)::write(release_, &permit, 1U);
         (void)::close(release_);
         (void)::waitpid(child_, nullptr, 0);
+        release_ = -1;
     }
 
     [[nodiscard]] auto peer() const noexcept -> const privilege::KernelPeer & { return peer_; }
@@ -98,6 +103,10 @@ class FixtureVerifier final : public privilege::StatusRecordVerifier {
         if (identity.pinned_key == requester_.pinned_key &&
             std::ranges::equal(signature, requester_signature())) {
             ++requester_calls_;
+            if (release_on_requester_ != nullptr) {
+                release_on_requester_->release();
+                release_on_requester_ = nullptr;
+            }
             return {};
         }
         return std::unexpected{privilege::Error::denied};
@@ -119,12 +128,16 @@ class FixtureVerifier final : public privilege::StatusRecordVerifier {
 
     [[nodiscard]] auto target_calls() const noexcept -> unsigned int { return target_calls_; }
     [[nodiscard]] auto requester_calls() const noexcept -> unsigned int { return requester_calls_; }
+    auto release_peer_on_requester_verification(CapturedPeer &peer) noexcept -> void {
+        release_on_requester_ = &peer;
+    }
 
   private:
     privilege::MachineIdentity target_;
     privilege::MachineIdentity requester_;
     mutable unsigned int target_calls_{};
     mutable unsigned int requester_calls_{};
+    mutable CapturedPeer *release_on_requester_{};
 };
 
 class Cleanup final {
@@ -392,21 +405,24 @@ class Cleanup final {
     wrong_request.request_id.value.front() = std::byte{9};
     auto wrong_boot = target_challenge;
     wrong_boot.target_boot_identity.value.resize(31U);
-    return proof.has_value() && decoded.has_value() && digest.has_value() &&
-           decoded->request_id.value == admission.request_id.value &&
-           decoded->route_id.value == admission.route_id.value &&
-           decoded->target_nonce.value == target_challenge.target_nonce.value &&
-           decoded->challenge_digest.value == digest->value &&
-           decoded->requester_broker.pinned_key == requester.pinned_key &&
-           decoded->requester_uid == requester_uid &&
-           proof->signature == FixtureVerifier::requester_signature() && signer.calls() == 1U &&
-           verifier.target_calls() == 1U && verifier.requester_calls() == 1U &&
-           !route_refusal.has_value() && !bad_signature.has_value() &&
-           refuses_challenge(wrong_target) && refuses_challenge(wrong_requester) &&
-           refuses_challenge(wrong_generation) && refuses_challenge(wrong_uid) &&
-           refuses_challenge(wrong_request) && refuses_challenge(wrong_boot) &&
-           signer.calls() == 1U && verifier.target_calls() == 1U &&
-           verifier.requester_calls() == 1U;
+    const bool baseline =
+        proof.has_value() && decoded.has_value() && digest.has_value() &&
+        decoded->request_id.value == admission.request_id.value &&
+        decoded->route_id.value == admission.route_id.value &&
+        decoded->target_nonce.value == target_challenge.target_nonce.value &&
+        decoded->challenge_digest.value == digest->value &&
+        decoded->requester_broker.pinned_key == requester.pinned_key &&
+        decoded->requester_uid == requester_uid &&
+        proof->signature == FixtureVerifier::requester_signature() && signer.calls() == 1U &&
+        verifier.target_calls() == 1U && verifier.requester_calls() == 1U &&
+        !route_refusal.has_value() && !bad_signature.has_value() &&
+        refuses_challenge(wrong_target) && refuses_challenge(wrong_requester) &&
+        refuses_challenge(wrong_generation) && refuses_challenge(wrong_uid) &&
+        refuses_challenge(wrong_request) && refuses_challenge(wrong_boot) && signer.calls() == 1U &&
+        verifier.target_calls() == 1U && verifier.requester_calls() == 1U;
+    verifier.release_peer_on_requester_verification(**peer);
+    const auto exited_peer = (*service)->sign_proof((*peer)->peer(), signed_challenge);
+    return baseline && !exited_peer.has_value() && verifier.requester_calls() == 2U;
 }
 
 } // namespace

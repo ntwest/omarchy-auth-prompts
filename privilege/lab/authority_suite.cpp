@@ -10,8 +10,12 @@
 #include "policy_image.hpp"
 #include "protocol.hpp"
 #include "requester_origin_proof.hpp"
+#include "requester_proof_wire.hpp"
+#include "requester_status_proof.hpp"
 #include "requester_submissions.hpp"
 #include "scope.hpp"
+#include "status_protocol.hpp"
+#include "status_session.hpp"
 #include "types.hpp"
 
 #include <algorithm>
@@ -804,6 +808,209 @@ auto read_exact(const int descriptor, void *target, std::size_t remaining) -> bo
     return true;
 }
 
+[[nodiscard]] auto write_frame(const int descriptor, const privilege::ByteView frame) -> bool {
+    if (frame.empty() || frame.size() > privilege::Limits::maximum_frame_bytes ||
+        frame.size() > std::numeric_limits<std::uint32_t>::max()) {
+        return false;
+    }
+    const auto length = static_cast<std::uint32_t>(frame.size());
+    return write_bytes(descriptor, std::as_bytes(std::span{&length, 1U})) &&
+           write_bytes(descriptor, frame);
+}
+
+[[nodiscard]] auto read_frame(const int descriptor) -> std::optional<privilege::Bytes> {
+    std::uint32_t length{};
+    if (!read_exact(descriptor, &length, sizeof(length)) || length == 0U ||
+        length > privilege::Limits::maximum_frame_bytes) {
+        return std::nullopt;
+    }
+    privilege::Bytes frame(length);
+    if (!read_exact(descriptor, frame.data(), frame.size())) {
+        return std::nullopt;
+    }
+    return frame;
+}
+
+class RequesterProofSocketClient final {
+  public:
+    [[nodiscard]] static auto create(const char *const socket_path, const gid_t wheel_gid,
+                                     const std::string_view cgroup_procs)
+        -> std::unique_ptr<RequesterProofSocketClient> {
+        std::array<int, 2> capture{-1, -1};
+        std::array<int, 2> commands{-1, -1};
+        std::array<int, 2> replies{-1, -1};
+        if (::socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, capture.data()) != 0 ||
+            ::pipe2(commands.data(), O_CLOEXEC) != 0 || ::pipe2(replies.data(), O_CLOEXEC) != 0 ||
+            !privilege::KernelPeer::enable_capture(capture[1]).has_value()) {
+            for (const int descriptor : capture) {
+                if (descriptor >= 0) {
+                    (void)::close(descriptor);
+                }
+            }
+            for (const int descriptor : commands) {
+                if (descriptor >= 0) {
+                    (void)::close(descriptor);
+                }
+            }
+            for (const int descriptor : replies) {
+                if (descriptor >= 0) {
+                    (void)::close(descriptor);
+                }
+            }
+            return {};
+        }
+        const int child = ::fork();
+        if (child == 0) {
+            (void)::close(capture[1]);
+            (void)::close(commands[1]);
+            (void)::close(replies[0]);
+            run_child(socket_path, wheel_gid, cgroup_procs, capture[0], commands[0], replies[1]);
+        }
+        Descriptor const capture_parent{capture[1]};
+        Descriptor command_parent{commands[1]};
+        Descriptor reply_parent{replies[0]};
+        (void)::close(capture[0]);
+        (void)::close(commands[0]);
+        (void)::close(replies[1]);
+        std::array<std::byte, 1> payload{};
+        pollfd ready{.fd = capture_parent.get(), .events = POLLIN, .revents = 0};
+        const bool available =
+            child > 0 && ::poll(&ready, 1U, 5'000) == 1 &&
+            (static_cast<unsigned int>(ready.revents) & static_cast<unsigned int>(POLLIN)) != 0U;
+        auto captured = available
+                            ? privilege::KernelPeer::receive(capture_parent.get(), payload)
+                            : privilege::Result<std::pair<privilege::KernelPeer, std::size_t>>{
+                                  std::unexpected{privilege::Error::unavailable}};
+        if (!captured.has_value() || payload.front() != std::byte{'O'}) {
+            command_parent.reset();
+            reply_parent.reset();
+            if (child > 0) {
+                (void)::syscall(SYS_kill, child, 9);
+                (void)::waitpid(child, nullptr, 0);
+            }
+            return {};
+        }
+        return std::make_unique<RequesterProofSocketClient>(
+            std::move(captured->first), std::move(command_parent), std::move(reply_parent), child);
+    }
+
+    RequesterProofSocketClient(const RequesterProofSocketClient &) = delete;
+    auto operator=(const RequesterProofSocketClient &) -> RequesterProofSocketClient & = delete;
+    RequesterProofSocketClient(RequesterProofSocketClient &&) = delete;
+    auto operator=(RequesterProofSocketClient &&) -> RequesterProofSocketClient & = delete;
+
+    ~RequesterProofSocketClient() {
+        command_.reset();
+        reply_.reset();
+        if (child_ > 0) {
+            (void)::syscall(SYS_kill, child_, 9);
+            (void)::waitpid(child_, nullptr, 0);
+        }
+    }
+
+    [[nodiscard]] auto peer() const noexcept -> const privilege::KernelPeer & { return peer_; }
+
+    [[nodiscard]] auto send(const privilege::ByteView request) const -> bool {
+        return write_frame(command_.get(), request);
+    }
+
+    [[nodiscard]] auto receive() const -> std::optional<privilege::Bytes> {
+        return read_frame(reply_.get());
+    }
+
+    [[nodiscard]] auto finish() -> bool {
+        command_.reset();
+        reply_.reset();
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{2};
+        int status{};
+        while (child_ > 0 && std::chrono::steady_clock::now() < deadline) {
+            const auto waited = ::waitpid(child_, &status, WNOHANG);
+            if (waited == child_) {
+                child_ = -1;
+                return status == 0;
+            }
+            if (waited < 0 && errno != EINTR) {
+                child_ = -1;
+                return false;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds{10});
+        }
+        if (child_ > 0) {
+            std::cerr << "requester proof rpc child did not exit; terminating fixture child\n";
+            constexpr int linux_sigkill{9};
+            (void)::syscall(SYS_kill, child_, linux_sigkill);
+            while (::waitpid(child_, nullptr, 0) < 0 && errno == EINTR) {
+            }
+        }
+        child_ = -1;
+        return false;
+    }
+
+    RequesterProofSocketClient(privilege::KernelPeer peer, Descriptor command, Descriptor reply,
+                               const int child) noexcept
+        : peer_{std::move(peer)}, command_{std::move(command)}, reply_{std::move(reply)},
+          child_{child} {}
+
+  private:
+    [[noreturn]] static auto run_child(const char *const socket_path, const gid_t wheel_gid,
+                                       const std::string_view cgroup_procs, const int capture,
+                                       const int command, const int reply) -> void {
+        Descriptor const capture_socket{capture};
+        Descriptor const command_pipe{command};
+        Descriptor const reply_pipe{reply};
+        Descriptor const cgroup{::open(std::string{cgroup_procs}.c_str(), O_WRONLY | O_CLOEXEC)};
+        const std::string pid = std::to_string(::getpid());
+        const char marker{'O'};
+        if (!cgroup.valid() ||
+            ::write(cgroup.get(), pid.data(), pid.size()) != static_cast<ssize_t>(pid.size()) ||
+            ::setresgid(wheel_gid, wheel_gid, wheel_gid) != 0 ||
+            ::setresuid(1000U, 1000U, 1000U) != 0 ||
+            ::send(capture_socket.get(), &marker, 1U, MSG_NOSIGNAL) != 1) {
+            _exit(1);
+        }
+        const auto first = read_frame(command_pipe.get());
+        if (!first.has_value()) {
+            _exit(0);
+        }
+        Descriptor const client{::socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0)};
+        sockaddr_un address{};
+        address.sun_family = AF_UNIX;
+        std::ranges::copy(std::string_view{socket_path}, address.sun_path);
+        // INVARIANT: the fixed fixture socket path fits the zero-initialized sockaddr_un.
+        const auto *const socket_address = reinterpret_cast<const sockaddr *>(&address);
+        if (!client.valid() || ::connect(client.get(), socket_address, sizeof(address)) != 0 ||
+            !exchange(client.get(), *first, reply_pipe.get())) {
+            _exit(1);
+        }
+        while (true) {
+            const auto next = read_frame(command_pipe.get());
+            if (!next.has_value()) {
+                _exit(0);
+            }
+            if (!exchange(client.get(), *next, reply_pipe.get())) {
+                _exit(1);
+            }
+        }
+    }
+
+    [[nodiscard]] static auto exchange(const int client, const privilege::ByteView request,
+                                       const int reply) -> bool {
+        if (::send(client, request.data(), request.size(), MSG_NOSIGNAL) !=
+            static_cast<ssize_t>(request.size())) {
+            return false;
+        }
+        std::array<std::byte, privilege::Limits::maximum_frame_bytes> frame{};
+        const auto received = ::recv(client, frame.data(), frame.size(), 0);
+        return received > 0 &&
+               write_frame(reply, {frame.data(), static_cast<std::size_t>(received)});
+    }
+
+    privilege::KernelPeer peer_;
+    Descriptor command_;
+    Descriptor reply_;
+    int child_{};
+};
+
 auto report_number(const std::string_view report, const std::string_view key)
     -> std::optional<std::int64_t> {
     const auto start = report.find(key);
@@ -1380,28 +1587,41 @@ class GuestOriginVerifier final : public privilege::OriginAttestationVerifier {
 class GuestOriginProofSigner final : public privilege::OriginProofSigner {
   public:
     GuestOriginProofSigner(privilege::MachineIdentity expected_identity,
-                           privilege::Bytes expected_record) noexcept
+                           privilege::Bytes expected_record,
+                           const privilege::PolicyGeneration expected_generation,
+                           const privilege::ProcessId terminate_after_verify = 0) noexcept
         : expected_identity_{std::move(expected_identity)},
-          expected_record_{std::move(expected_record)} {}
+          expected_record_{std::move(expected_record)}, expected_generation_{expected_generation},
+          terminate_after_verify_{terminate_after_verify} {}
 
-    [[nodiscard]] auto sign_origin(const privilege::ByteView record) const
+    [[nodiscard]] auto sign_origin(const privilege::PolicyGeneration policy_generation,
+                                   const privilege::OriginAttestation &attestation) const
         -> privilege::Result<privilege::Bytes> override {
-        if (!std::ranges::equal(record, expected_record_)) {
+        const auto record = fixture_por_record(attestation);
+        if (policy_generation != expected_generation_ || !record.has_value() ||
+            !attestation.signature.empty() || !std::ranges::equal(*record, expected_record_)) {
             return std::unexpected{privilege::Error::denied};
         }
         signed_expected_record_ = true;
         return bytes("guest-v2-origin-signature");
     }
 
-    [[nodiscard]] auto verify_origin(const privilege::MachineIdentity &identity,
+    [[nodiscard]] auto verify_origin(const privilege::PolicyGeneration policy_generation,
+                                     const privilege::MachineIdentity &identity,
                                      const privilege::ByteView record,
                                      const privilege::ByteView signature) const
         -> privilege::Result<void> override {
         const privilege::Bytes expected = bytes("guest-v2-origin-signature");
-        if (identity.pinned_key != expected_identity_.pinned_key ||
+        if (policy_generation != expected_generation_ ||
+            identity.pinned_key != expected_identity_.pinned_key ||
             !std::ranges::equal(record, expected_record_) ||
             !std::ranges::equal(signature, expected)) {
             return std::unexpected{privilege::Error::denied};
+        }
+        constexpr int linux_sigkill{9};
+        if (terminate_after_verify_ > 0 &&
+            ::syscall(SYS_kill, terminate_after_verify_, linux_sigkill) != 0) {
+            return std::unexpected{privilege::Error::unavailable};
         }
         verified_expected_record_ = true;
         return {};
@@ -1414,6 +1634,8 @@ class GuestOriginProofSigner final : public privilege::OriginProofSigner {
   private:
     privilege::MachineIdentity expected_identity_;
     privilege::Bytes expected_record_;
+    privilege::PolicyGeneration expected_generation_{};
+    privilege::ProcessId terminate_after_verify_{};
     mutable bool signed_expected_record_{};
     mutable bool verified_expected_record_{};
 };
@@ -1429,6 +1651,70 @@ class GuestOriginProofPolicySource final : public privilege::OriginProofPolicySo
 
   private:
     privilege::RootPolicy policy_;
+};
+
+class GuestStatusProofSigner final : public privilege::StatusRecordSigner {
+  public:
+    [[nodiscard]] auto sign_status(const privilege::StatusSignaturePurpose purpose,
+                                   const privilege::ByteView record) const
+        -> privilege::Result<privilege::Bytes> override {
+        if (purpose != privilege::StatusSignaturePurpose::recovery_status_v1 || record.empty()) {
+            return std::unexpected{privilege::Error::denied};
+        }
+        record_.assign(record.begin(), record.end());
+        return bytes("guest-recovery-requester-signature");
+    }
+
+    [[nodiscard]] auto signed_record_matches(const privilege::ByteView record) const noexcept
+        -> bool {
+        return !record_.empty() && std::ranges::equal(record_, record);
+    }
+
+  private:
+    mutable privilege::Bytes record_;
+};
+
+class GuestStatusProofVerifier final : public privilege::StatusRecordVerifier {
+  public:
+    GuestStatusProofVerifier(const privilege::MachineIdentity &target,
+                             const privilege::MachineIdentity &requester,
+                             const privilege::Bytes &target_record,
+                             const GuestStatusProofSigner &signer) noexcept
+        : target_{target}, requester_{requester}, target_record_{target_record}, signer_{signer} {}
+
+    [[nodiscard]] auto verify_status(const privilege::StatusSignaturePurpose purpose,
+                                     const privilege::MachineIdentity &identity,
+                                     const privilege::ByteView record,
+                                     const privilege::ByteView signature) const
+        -> privilege::Result<void> override {
+        if (purpose != privilege::StatusSignaturePurpose::recovery_status_v1) {
+            return std::unexpected{privilege::Error::denied};
+        }
+        if (identity.pinned_key == target_.pinned_key &&
+            std::ranges::equal(record, target_record_) &&
+            std::ranges::equal(signature, bytes("guest-recovery-target-signature"))) {
+            target_verified_ = true;
+            return {};
+        }
+        if (identity.pinned_key == requester_.pinned_key && signer_.signed_record_matches(record) &&
+            std::ranges::equal(signature, bytes("guest-recovery-requester-signature"))) {
+            requester_verified_ = true;
+            return {};
+        }
+        return std::unexpected{privilege::Error::denied};
+    }
+
+    [[nodiscard]] auto verified_target_and_requester() const noexcept -> bool {
+        return target_verified_ && requester_verified_;
+    }
+
+  private:
+    const privilege::MachineIdentity &target_;
+    const privilege::MachineIdentity &requester_;
+    const privilege::Bytes &target_record_;
+    const GuestStatusProofSigner &signer_;
+    mutable bool target_verified_{};
+    mutable bool requester_verified_{};
 };
 
 class GuestOriginPeerClassifier final : public privilege::OriginPreflightPeerClassifier {
@@ -1478,10 +1764,140 @@ auto claim_v2_origin(privilege::OriginPreflightState &state, const privilege::Ke
     return claim;
 }
 
+[[nodiscard]] auto stored_submission_matches(
+    const privilege::Result<std::optional<privilege::RequesterSubmission>> &stored,
+    const privilege::OriginPreflight &issued, const privilege::KernelPeer &peer,
+    const privilege::RouteEnrollment *const enrollment) -> bool {
+    if (!stored.has_value() || !stored->has_value() || enrollment == nullptr) {
+        return false;
+    }
+    const privilege::RequesterSubmission &submission = **stored;
+    return submission.request_id.value == issued.request_id.value &&
+           submission.route_id.value == issued.route_id.value &&
+           submission.requester_uid == peer.process().uid &&
+           submission.target_broker.pinned_key == enrollment->target_broker.pinned_key &&
+           submission.original_caller.uid == peer.process().uid &&
+           submission.original_caller.pid == peer.process().pid &&
+           submission.original_caller.start_identity == peer.process().start_identity &&
+           submission.requester_cgroup_identity == peer.cgroup_identity() &&
+           submission.invocation_digest.value == issued.invocation_digest.value &&
+           submission.target_boot_identity.value == issued.target_boot_identity.value &&
+           submission.policy_generation == issued.policy_generation;
+}
+
+[[nodiscard]] auto signed_status_recovery_from_submission(
+    privilege::RequesterSubmissionStore &store, const privilege::RootPolicy &policy,
+    const privilege::OriginPreflight &issued, const privilege::KernelPeer &peer,
+    const privilege::RouteEnrollment *const enrollment) -> bool {
+    if (enrollment == nullptr) {
+        return false;
+    }
+    auto recovery_peer = held_uid_1000_peer();
+    if (!recovery_peer.has_value() || recovery_peer->peer().process().pid == peer.process().pid) {
+        return false;
+    }
+    const privilege::StatusChallenge challenge{
+        .request_id = issued.request_id,
+        .route_id = issued.route_id,
+        .target_nonce = issued.target_nonce,
+        .target_boot_identity = issued.target_boot_identity,
+        .policy_generation = issued.policy_generation,
+        .target_broker = enrollment->target_broker,
+        .requester_broker = enrollment->requester_broker,
+        .requester_uid = peer.process().uid,
+        .response_deadline = std::chrono::seconds{5},
+    };
+    const auto target_record = privilege::encode_status_challenge(challenge);
+    if (!target_record.has_value()) {
+        return false;
+    }
+    GuestStatusProofSigner signer;
+    GuestStatusProofVerifier verifier{challenge.target_broker, challenge.requester_broker,
+                                      *target_record, signer};
+    const auto service =
+        privilege::RequesterStatusProofService::create(store, policy, signer, verifier);
+    if (!service.has_value()) {
+        return false;
+    }
+    const privilege::SignedTargetStatusChallenge signed_challenge{
+        .record = *target_record,
+        .signature = bytes("guest-recovery-target-signature"),
+    };
+    const auto proof = (*service)->sign_proof(recovery_peer->peer(), signed_challenge);
+    if (!proof.has_value()) {
+        return false;
+    }
+    const auto decoded = privilege::decode_status_proof(proof->record);
+    const auto digest = privilege::status_challenge_digest(challenge);
+    return decoded.has_value() && digest.has_value() && verifier.verified_target_and_requester() &&
+           decoded->request_id.value == issued.request_id.value &&
+           decoded->route_id.value == issued.route_id.value &&
+           decoded->target_nonce.value == issued.target_nonce.value &&
+           decoded->challenge_digest.value == digest->value &&
+           decoded->requester_broker.pinned_key == challenge.requester_broker.pinned_key &&
+           decoded->requester_uid == peer.process().uid &&
+           proof->signature == bytes("guest-recovery-requester-signature");
+}
+
+[[nodiscard]] auto origin_proof_refuses_after_verifier_ends_peer(
+    privilege::OriginPreflightState &state, const privilege::RootPolicy &policy,
+    const privilege::OriginPreflightLease &lease, const privilege::ChallengeDigest &digest,
+    const privilege::Invocation &invocation, const std::string_view cgroup_procs,
+    GuestOriginProofPolicySource &policy_source) -> bool {
+    auto race_peer = held_uid_1000_peer(1000U, 1000U, cgroup_procs);
+    if (!race_peer.has_value()) {
+        return false;
+    }
+    const auto issued = state.issue(race_peer->peer(), policy, random_id(), lease, digest);
+    if (!issued.has_value()) {
+        return false;
+    }
+    const auto directory = std::filesystem::path{guest_state_root} /
+                           ("requester-origin-race-" + hex(issued->request_id));
+    if (!make_directory(directory)) {
+        return false;
+    }
+    const auto store = privilege::RequesterSubmissionStore::open(directory);
+    if (!store.has_value()) {
+        return false;
+    }
+    const privilege::OriginPreflightNotice notice{
+        .request_id = issued->request_id,
+        .route_id = issued->route_id,
+        .target_nonce = issued->target_nonce,
+        .target_boot_identity = issued->target_boot_identity,
+        .target_policy_generation = issued->policy_generation,
+        .invocation_digest = issued->invocation_digest,
+    };
+    const privilege::OriginAttestation unsigned_proof{
+        .route_id = issued->route_id,
+        .request_id = issued->request_id,
+        .target_nonce = issued->target_nonce,
+        .requester_caller = race_peer->peer().process(),
+        .invocation_digest = issued->invocation_digest,
+        .requester_broker = guest_requester_broker(),
+        .signature = {},
+    };
+    const auto record = fixture_por_record(unsigned_proof);
+    if (!record.has_value()) {
+        return false;
+    }
+    GuestOriginProofSigner signer{guest_requester_broker(), *record, policy.policy_generation(),
+                                  race_peer->peer().process().pid};
+    const auto service =
+        privilege::RequesterOriginProofService::create(**store, policy_source, signer);
+    if (!service.has_value()) {
+        return false;
+    }
+    const auto proof = (*service)->submit_and_issue(race_peer->peer(), notice, invocation);
+    return signer.signed_and_verified_expected_record() && !proof.has_value();
+}
+
 [[nodiscard]] auto requester_origin_proof_matrix(
     const privilege::KernelPeer &peer, const privilege::RootPolicy &policy,
-    const privilege::OriginPreflightLease &outer_lease, const privilege::Invocation &invocation,
-    const privilege::AuthorityInstance &instance, const privilege::OriginPreflightClock &clock,
+    const privilege::OriginPreflightLease &outer_lease, const privilege::Scope &scope,
+    const privilege::Invocation &invocation, const privilege::AuthorityInstance &instance,
+    const privilege::OriginPreflightClock &clock,
     const privilege::OriginAttestationVerifier &verifier,
     privilege::OriginPreflightPeerClassifier &classifier) -> bool {
     auto state = privilege::OriginPreflightState::create(
@@ -1489,7 +1905,7 @@ auto claim_v2_origin(privilege::OriginPreflightState &state, const privilege::Ke
             .target_boot_identity = instance.broker_boot_identity,
             .policy_generation = instance.policy_generation,
             .lifetime = std::chrono::seconds{30},
-            .maximum_pending = 1U,
+            .maximum_pending = 2U,
         },
         clock, verifier, classifier);
     if (!state.has_value()) {
@@ -1538,21 +1954,35 @@ auto claim_v2_origin(privilege::OriginPreflightState &state, const privilege::Ke
         return false;
     }
     GuestOriginProofPolicySource policy_source{policy};
-    GuestOriginProofSigner signer{guest_requester_broker(), *expected_record};
+    GuestOriginProofSigner signer{guest_requester_broker(), *expected_record,
+                                  policy.policy_generation()};
     const auto service =
         privilege::RequesterOriginProofService::create(**store, policy_source, signer);
     if (!service.has_value()) {
         return false;
     }
     const auto proof = (*service)->submit_and_issue(peer, notice, invocation);
+    const auto stored = proof.has_value()
+                            ? (*store)->lookup(issued->request_id)
+                            : privilege::Result<std::optional<privilege::RequesterSubmission>>{
+                                  std::unexpected{privilege::Error::denied}};
     const auto claimed = proof.has_value() ? (*state)->claim(peer, policy, *proof)
                                            : privilege::Result<privilege::VerifiedOriginPreflight>{
                                                  std::unexpected{privilege::Error::denied}};
     const auto replay = proof.has_value() ? (*service)->submit_and_issue(peer, notice, invocation)
                                           : privilege::Result<privilege::OriginAttestation>{
                                                 std::unexpected{privilege::Error::denied}};
-    return check(proof.has_value() && claimed.has_value() &&
-                     signer.signed_and_verified_expected_record() && !replay.has_value(),
+    const privilege::RouteEnrollment *const enrollment = policy.find_route(issued->route_id);
+    const bool durable_submission = stored_submission_matches(stored, *issued, peer, enrollment);
+    const bool signed_status_recovery =
+        signed_status_recovery_from_submission(**store, policy, *issued, peer, enrollment);
+    const std::string cgroup_procs =
+        "/sys/fs/cgroup/omarchy-privilege/s-" + hex(scope.request_id) + "/cgroup.procs";
+    const bool peer_exit_after_verify_refused = origin_proof_refuses_after_verifier_ends_peer(
+        **state, policy, *lease, *digest, invocation, cgroup_procs, policy_source);
+    return check(proof.has_value() && claimed.has_value() && durable_submission &&
+                     signed_status_recovery && signer.signed_and_verified_expected_record() &&
+                     !replay.has_value() && peer_exit_after_verify_refused,
                  "requester_origin_proof_scoped_once");
 }
 
@@ -1767,7 +2197,7 @@ auto v2_onward_lifecycle(privilege::Launcher &launcher,
         claimed.has_value() && v2_pap2_receipt_commits(launcher, scope, outcomes, *invocation,
                                                        *claimed, route, peer->peer(), public_key);
     const bool requester_por = requester_origin_proof_matrix(
-        peer->peer(), *policy, *lease, *invocation, instance, clock, verifier, classifier);
+        peer->peer(), *policy, *lease, scope, *invocation, instance, clock, verifier, classifier);
     return check(!unbound_challenge.has_value() &&
                      unbound_challenge.error() == privilege::Error::denied &&
                      unbound_outcome.has_value() &&
@@ -1806,10 +2236,30 @@ auto v2_onward_lifecycle(privilege::Launcher &launcher,
 [[nodiscard]] auto write_rpc_policy(const std::filesystem::path &path,
                                     const privilege::AuthorityInstance &instance,
                                     const std::span<const privilege::Route> routes,
-                                    const unsigned int pending_limit) -> bool {
-    constexpr std::string_view broker_key{
-        "ssh-ed25519 "
-        "AAAAC3NzaC1lZDI1NTE5AAAAIAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8g"};
+                                    const unsigned int pending_limit,
+                                    const privilege::MachineIdentity &broker_identity) -> bool {
+    constexpr std::string_view base64{
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"};
+    if (broker_identity.pinned_key.size() != 51U) {
+        return false;
+    }
+    std::string broker_key{"ssh-ed25519 "};
+    broker_key.reserve(broker_key.size() + 68U);
+    for (std::size_t index{}; index < broker_identity.pinned_key.size(); index += 3U) {
+        const unsigned int value =
+            (static_cast<unsigned int>(
+                 std::to_integer<unsigned char>(broker_identity.pinned_key[index]))
+             << 16U) |
+            (static_cast<unsigned int>(
+                 std::to_integer<unsigned char>(broker_identity.pinned_key[index + 1U]))
+             << 8U) |
+            static_cast<unsigned int>(
+                std::to_integer<unsigned char>(broker_identity.pinned_key[index + 2U]));
+        broker_key.push_back(base64[(value >> 18U) & 0x3FU]);
+        broker_key.push_back(base64[(value >> 12U) & 0x3FU]);
+        broker_key.push_back(base64[(value >> 6U) & 0x3FU]);
+        broker_key.push_back(base64[value & 0x3FU]);
+    }
     std::ofstream output{path, std::ios::trunc};
     output
         << R"json({"version":1,"boot_identity":")json"
@@ -2108,7 +2558,18 @@ struct RelayPipes final {
 [[nodiscard]] auto scoped_relay_client(const char *const socket_path, const privilege::Route &route)
     -> bool {
     const group *const wheel = ::getgrnam("wheel");
-    if (wheel == nullptr || ::setgid(wheel->gr_gid) != 0 || ::setuid(1000U) != 0) {
+    if (wheel == nullptr) {
+        std::cerr << "authority scoped relay client stage=wheel_lookup_failed\n" << std::flush;
+        return false;
+    }
+    if (::setgid(wheel->gr_gid) != 0) {
+        std::cerr << "authority scoped relay client stage=setgid_failed errno=" << errno << '\n'
+                  << std::flush;
+        return false;
+    }
+    if (::setuid(1000U) != 0) {
+        std::cerr << "authority scoped relay client stage=setuid_failed errno=" << errno << '\n'
+                  << std::flush;
         return false;
     }
     const privilege::Request open{
@@ -2134,6 +2595,7 @@ struct RelayPipes final {
                                   ? std::get_if<privilege::BrokerRouteLeaseInfo>(&*open_reply)
                                   : nullptr;
     if (lease == nullptr || lease->route_id.value != route.id.value) {
+        std::cerr << "authority scoped relay client stage=first_open_refused\n" << std::flush;
         return false;
     }
 
@@ -2397,7 +2859,8 @@ class FixedBrokerAvailability final {
         }
     }
     for (unsigned int attempt{}; attempt < 1000U; ++attempt) {
-        if (!server.accept_client().has_value()) {
+        const auto accepted = server.accept_client();
+        if (!accepted.has_value()) {
             std::this_thread::sleep_for(std::chrono::milliseconds{10});
             continue;
         }
@@ -2410,6 +2873,47 @@ class FixedBrokerAvailability final {
         }
     }
     return false;
+}
+
+[[nodiscard]] auto serve_requester_proof_rpc(privilege::BrokerStatusServer &server) -> bool {
+    return server.has_client() ? server.serve_request().has_value() : serve_next_rpc(server);
+}
+
+struct ChildExit final {
+    bool reaped{};
+    bool succeeded{};
+};
+
+[[nodiscard]] auto wait_for_child_exit(const int child,
+                                       const std::chrono::steady_clock::duration timeout)
+    -> ChildExit {
+    if (child <= 0) {
+        return {};
+    }
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    while (std::chrono::steady_clock::now() < deadline) {
+        int status{};
+        const auto reaped = ::waitpid(child, &status, WNOHANG);
+        if (reaped == child) {
+            return {.reaped = true, .succeeded = status == 0};
+        }
+        if (reaped < 0 && errno != EINTR) {
+            return {};
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds{10});
+    }
+    return {};
+}
+
+auto terminate_unreaped_child(const int child, const std::string_view label) -> void {
+    if (child <= 0) {
+        return;
+    }
+    std::cerr << label << " did not exit; terminating fixture child\n" << std::flush;
+    constexpr int linux_sigkill{9};
+    (void)::syscall(SYS_kill, child, linux_sigkill);
+    while (::waitpid(child, nullptr, 0) < 0 && errno == EINTR) {
+    }
 }
 
 [[nodiscard]] auto serve_route_rpc_step(privilege::BrokerStatusServer &server,
@@ -2473,6 +2977,232 @@ struct ServicePrepareProof final {
 [[nodiscard]] auto service_prepare_proof(privilege::BrokerStatusServer &server, int peer_listener)
     -> ServicePrepareProof;
 
+[[nodiscard]] auto requester_proof_refused(const RequesterProofSocketClient &client,
+                                           privilege::BrokerStatusServer &server,
+                                           const privilege::ByteView request) -> bool {
+    if (!client.send(request) || !serve_requester_proof_rpc(server)) {
+        return false;
+    }
+    const auto response = client.receive();
+    if (!response.has_value()) {
+        return false;
+    }
+    const auto decoded = privilege::decode_requester_proof_wire_response(*response, {});
+    const auto *const refusal = decoded.has_value()
+                                    ? std::get_if<privilege::RequesterProofWireRefusal>(&*decoded)
+                                    : nullptr;
+    return refusal != nullptr && refusal->error == privilege::Error::denied;
+}
+
+[[nodiscard]] auto
+issue_requester_proof_notice(const privilege::KernelPeer &peer, const privilege::RootPolicy &policy,
+                             const privilege::AuthorityInstance &instance,
+                             const privilege::Route &route, const privilege::Invocation &invocation)
+    -> std::optional<privilege::OriginPreflightNotice> {
+    const auto digest = privilege::invocation_digest(invocation);
+    if (!digest.has_value()) {
+        return std::nullopt;
+    }
+    const GuestOriginVerifier verifier;
+    GuestOriginPeerClassifier classifier{route.id};
+    const privilege::SteadyOriginPreflightClock clock;
+    const auto state = privilege::OriginPreflightState::create(
+        {
+            .target_boot_identity = instance.broker_boot_identity,
+            .policy_generation = instance.policy_generation,
+            .lifetime = std::chrono::seconds{30},
+            .maximum_pending = 1U,
+        },
+        clock, verifier, classifier);
+    if (!state.has_value()) {
+        return std::nullopt;
+    }
+    const auto lease = (*state)->activate_route(peer, policy, route.id);
+    if (!lease.has_value()) {
+        return std::nullopt;
+    }
+    const auto issued = (*state)->issue(peer, policy, random_id(), *lease, *digest);
+    if (!issued.has_value()) {
+        return std::nullopt;
+    }
+    return privilege::OriginPreflightNotice{
+        .request_id = issued->request_id,
+        .route_id = issued->route_id,
+        .target_nonce = issued->target_nonce,
+        .target_boot_identity = issued->target_boot_identity,
+        .target_policy_generation = issued->policy_generation,
+        .invocation_digest = issued->invocation_digest,
+    };
+}
+
+[[nodiscard]] auto requester_proof_success_matches(
+    const privilege::ByteView response, const privilege::OriginPreflightNotice &notice,
+    const privilege::KernelPeer &peer, const privilege::MachineIdentity &broker_identity) -> bool {
+    const auto decoded = privilege::decode_requester_proof_wire_response(response, {});
+    const auto *const success = decoded.has_value()
+                                    ? std::get_if<privilege::RequesterProofWireSuccess>(&*decoded)
+                                    : nullptr;
+    return success != nullptr && success->attestation.request_id.value == notice.request_id.value &&
+           success->attestation.route_id.value == notice.route_id.value &&
+           success->attestation.target_nonce.value == notice.target_nonce.value &&
+           success->attestation.requester_caller.uid == peer.process().uid &&
+           success->attestation.requester_caller.pid == peer.process().pid &&
+           success->attestation.requester_caller.start_identity == peer.process().start_identity &&
+           success->attestation.requester_broker.pinned_key == broker_identity.pinned_key &&
+           !success->record.empty() && !success->signature.empty();
+}
+
+struct RequesterProofRpcResult final {
+    bool success_and_replay{};
+    bool invalid_policy_refused_before_submission{};
+};
+
+[[nodiscard]] auto requester_proof_rpc_exchange(
+    privilege::BrokerStatusServer &server, const privilege::RootPolicy &policy,
+    const privilege::AuthorityInstance &instance, const privilege::Route &route,
+    const privilege::Scope &scope, const privilege::MachineIdentity &broker_identity,
+    const std::filesystem::path &submissions, const char *const policy_path, const gid_t wheel_gid)
+    -> RequesterProofRpcResult {
+    const std::string cgroup_procs =
+        "/sys/fs/cgroup/omarchy-privilege/s-" + hex(scope.request_id) + "/cgroup.procs";
+    auto client = RequesterProofSocketClient::create(
+        "/run/omarchy-privilege-requester-proof/broker.sock", wheel_gid, cgroup_procs);
+    const auto invocation = invocation_for(random_id());
+    if (client == nullptr || !invocation.has_value()) {
+        return {};
+    }
+    const auto notice =
+        issue_requester_proof_notice(client->peer(), policy, instance, route, *invocation);
+    if (!notice.has_value()) {
+        return {};
+    }
+    const auto request = privilege::encode_requester_proof_wire_request({
+        .notice = *notice,
+        .invocation = *invocation,
+    });
+    if (!request.has_value()) {
+        std::cerr << "requester proof rpc stage=encode\n";
+        return {};
+    }
+    if (!client->send(*request)) {
+        std::cerr << "requester proof rpc stage=first_send\n";
+        return {};
+    }
+    if (!serve_requester_proof_rpc(server)) {
+        std::cerr << "requester proof rpc stage=first_serve\n";
+        return {};
+    }
+    const auto first_response = client->receive();
+    if (!first_response.has_value()) {
+        std::cerr << "requester proof rpc stage=first_receive\n";
+        return {};
+    }
+    const auto first_decoded = privilege::decode_requester_proof_wire_response(*first_response, {});
+    const auto *const first_refusal =
+        first_decoded.has_value()
+            ? std::get_if<privilege::RequesterProofWireRefusal>(&*first_decoded)
+            : nullptr;
+    if (!requester_proof_success_matches(*first_response, *notice, client->peer(),
+                                         broker_identity)) {
+        std::cerr << "requester proof rpc stage=first_response decoded="
+                  << first_decoded.has_value() << " refusal=" << (first_refusal != nullptr)
+                  << " error="
+                  << (first_refusal != nullptr ? static_cast<int>(first_refusal->error) : -1)
+                  << '\n';
+        return {};
+    }
+    if (!requester_proof_refused(*client, server, *request)) {
+        std::cerr << "requester proof rpc stage=replay\n";
+        return {};
+    }
+    const privilege::RequestId invalid_request_id = random_id();
+    privilege::OriginPreflightNotice invalid_notice = *notice;
+    invalid_notice.request_id = invalid_request_id;
+    const auto invalid_request = privilege::encode_requester_proof_wire_request({
+        .notice = invalid_notice,
+        .invocation = *invocation,
+    });
+    std::ofstream invalid_policy{policy_path, std::ios::trunc};
+    invalid_policy << "{}\n";
+    invalid_policy.close();
+    if (!invalid_request.has_value() || !invalid_policy.good() ||
+        ::chmod(policy_path, 0600U) != 0) {
+        return {};
+    }
+    const bool invalid_refused = requester_proof_refused(*client, server, *invalid_request);
+    const auto store = privilege::RequesterSubmissionStore::open(submissions);
+    const auto stored = store.has_value()
+                            ? (*store)->lookup(invalid_request_id)
+                            : privilege::Result<std::optional<privilege::RequesterSubmission>>{
+                                  std::unexpected{privilege::Error::denied}};
+    return {
+        .success_and_replay = client->finish(),
+        .invalid_policy_refused_before_submission =
+            invalid_refused && stored.has_value() && !stored->has_value(),
+    };
+}
+
+[[nodiscard]] auto
+broker_requester_proof_rpc_matrix(const privilege::AuthorityInstance &instance,
+                                  const privilege::Route &route, const privilege::Scope &scope,
+                                  const std::filesystem::path &administrator_enrollment) -> bool {
+    constexpr char policy_path[]{"/run/omarchy-privilege-lab/requester-proof-policy.json"};
+    constexpr char outcomes_path[]{"/run/omarchy-privilege-lab/requester-proof-outcomes"};
+    constexpr char socket_directory[]{"/run/omarchy-privilege-requester-proof"};
+    constexpr char socket_path[]{"/run/omarchy-privilege-requester-proof/broker.sock"};
+    const auto broker_identity = admission_broker_identity();
+    const group *const wheel = ::getgrnam("wheel");
+    if (!broker_identity.has_value() || wheel == nullptr) {
+        return false;
+    }
+    const std::array routes{route};
+    const auto policy = broker_policy(instance, routes, 2U, *broker_identity);
+    const auto submissions =
+        std::filesystem::path{guest_state_root} / ("requester-proof-rpc-" + hex(random_id()));
+    if (!policy.has_value() || !make_directory(outcomes_path) || !make_directory(submissions) ||
+        !write_rpc_policy(policy_path, instance, routes, 2U, *broker_identity)) {
+        return false;
+    }
+    std::ofstream no_backup{submissions / ".nobackup"};
+    no_backup.close();
+    if (!no_backup.good() || ::chmod((submissions / ".nobackup").c_str(), 0600U) != 0) {
+        return false;
+    }
+    const privilege::BrokerSocketEndpoint endpoint{
+        .path = socket_path,
+        .owner = 0,
+        .group = wheel->gr_gid,
+        .mode = 0660U,
+    };
+    if ((::mkdir(socket_directory, 0700U) != 0 && errno != EEXIST) ||
+        ::chown(socket_directory, endpoint.owner, endpoint.group) != 0 ||
+        ::chmod(socket_directory, 0750U) != 0) {
+        return false;
+    }
+    auto server = privilege::BrokerStatusServer::create_with_routes(
+        endpoint, *policy, instance,
+        {
+            .policy = policy_path,
+            .outcomes = outcomes_path,
+            .administrator_enrollment = administrator_enrollment,
+            .requester_submissions = submissions,
+            .requester_signing_key = broker_private_key_path,
+        });
+    if (!server.has_value()) {
+        return false;
+    }
+    const auto result =
+        requester_proof_rpc_exchange(**server, *policy, instance, route, scope, *broker_identity,
+                                     submissions, policy_path, wheel->gr_gid);
+    (*server).reset();
+    (void)::unlink(policy_path);
+    (void)::rmdir(socket_directory);
+    return check(result.success_and_replay,
+                 "broker_requester_proof_rpc_success_and_replay_refused") &&
+           check(result.invalid_policy_refused_before_submission,
+                 "broker_requester_proof_rpc_invalid_policy_refused_before_submission");
+}
+
 [[nodiscard]] auto broker_route_rpc_matrix(const privilege::AuthorityInstance &instance,
                                            const privilege::Route &route,
                                            const std::filesystem::path &administrator_enrollment)
@@ -2489,7 +3219,7 @@ struct ServicePrepareProof final {
     const auto policy = broker_policy(instance, routes, 2U);
     const group *const wheel = ::getgrnam("wheel");
     if (!policy.has_value() || wheel == nullptr || !make_directory(outcomes_path) ||
-        !write_rpc_policy(policy_path, instance, routes, 2U)) {
+        !write_rpc_policy(policy_path, instance, routes, 2U, enrolled_broker())) {
         return false;
     }
     const privilege::BrokerSocketEndpoint endpoint{
@@ -2598,7 +3328,7 @@ broker_scoped_relay_rpc_matrix(const privilege::AuthorityInstance &instance,
     const auto policy = broker_policy(instance, routes, 2U);
     const group *const wheel = ::getgrnam("wheel");
     if (!policy.has_value() || wheel == nullptr || !make_directory(outcomes_path) ||
-        !write_rpc_policy(policy_path, instance, routes, 2U)) {
+        !write_rpc_policy(policy_path, instance, routes, 2U, enrolled_broker())) {
         return false;
     }
     const privilege::BrokerSocketEndpoint endpoint{
@@ -2629,31 +3359,20 @@ broker_scoped_relay_rpc_matrix(const privilege::AuthorityInstance &instance,
     (void)::alarm(30U);
     const bool opened = child > 0 && serve_next_rpc(**server);
     const bool launched = opened && serve_next_rpc(**server);
-    int status{};
-    const auto early_exit_deadline = std::chrono::steady_clock::now() + std::chrono::seconds{1};
-    bool child_ended_early{};
-    while (child > 0 && std::chrono::steady_clock::now() < early_exit_deadline) {
-        const auto reaped = ::waitpid(child, &status, WNOHANG);
-        if (reaped == child) {
-            child_ended_early = true;
-            break;
-        }
-        if (reaped < 0) {
-            break;
-        }
-        std::this_thread::sleep_for(std::chrono::milliseconds{10});
-    }
-    const bool closed = launched && !child_ended_early && serve_next_rpc(**server);
+    const ChildExit early_exit = wait_for_child_exit(child, std::chrono::seconds{1});
+    const bool closed = launched && !early_exit.reaped && serve_next_rpc(**server);
     const bool served = opened && launched && closed;
-    const bool child_exited =
-        child_ended_early ? status == 0
-                          : child > 0 && ::waitpid(child, &status, 0) == child && status == 0;
+    const ChildExit final_exit =
+        early_exit.reaped ? early_exit : wait_for_child_exit(child, std::chrono::seconds{2});
+    if (!final_exit.reaped) {
+        terminate_unreaped_child(child, "authority scoped relay rpc client");
+    }
     (void)::alarm(0U);
     (void)::unlink(policy_path);
     (*server).reset();
     (void)::rmdir(socket_directory);
-    return check(served && child_exited, "broker_scoped_relay_rpc_launches_after_ack") &&
-           check(served && child_exited,
+    return check(served && final_exit.succeeded, "broker_scoped_relay_rpc_launches_after_ack") &&
+           check(served && final_exit.succeeded,
                  "broker_scoped_relay_rpc_returns_exactly_one_pidfd_and_streams");
 }
 
@@ -4341,6 +5060,8 @@ auto run(const std::filesystem::path &image, const std::filesystem::path &enroll
     const bool broker_rpc =
         mode != RunMode::admission ||
         (broker_admission &&
+         broker_requester_proof_rpc_matrix(*instance, *route, held_scope.get(),
+                                           administrator_enrollment) &&
          broker_scoped_relay_rpc_matrix(*instance, *route, administrator_enrollment) &&
          broker_route_rpc_matrix(*instance, *route, administrator_enrollment));
     if (mode == RunMode::admission &&

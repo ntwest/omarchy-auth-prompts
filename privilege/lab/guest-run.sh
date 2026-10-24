@@ -265,7 +265,7 @@ native_seed_entry_count() {
         scope) printf '%s\n' 5 ;;
         scope-attacks) printf '%s\n' 2 ;;
         authority | authority-one) printf '%s\n' 19 ;;
-        authority-admission) printf '%s\n' 18 ;;
+        authority-admission) printf '%s\n' 19 ;;
         authority-lifecycle | authority-timing | authority-seat-loss | authority-multiple | authority-seat-death | authority-reverse) printf '%s\n' 15 ;;
         authority-callbacks) printf '%s\n' 3 ;;
         *) return 1 ;;
@@ -288,6 +288,8 @@ stage_native_from_seed() {
         install --mode 0755 "$seed_mount/callback-suite" /usr/local/libexec/privilege_callback_suite
     elif [[ $suite == authority-admission ]]; then
         install --mode 0755 "$seed_mount/authority-suite" /usr/local/libexec/privilege_authority_suite
+        install --mode 0755 "$seed_mount/requester-origin-proof-test" \
+            /usr/local/libexec/privilege_requester_origin_proof_test
         install --mode 0755 "$seed_mount/policy-suite" /usr/local/libexec/privilege_policy_suite
         install --directory --mode 0755 /usr/lib/omarchy-privilege
         install --mode 0755 "$seed_mount/policy-transition" /usr/lib/omarchy-privilege/policy-transition
@@ -728,6 +730,8 @@ lab_relay_native_assertions() {
             broker_scoped_relay_rpc_returns_exactly_one_pidfd_and_streams
             broker_scoped_relay_rpc_socket_tamper_refused
             requester_origin_proof_scoped_once
+            broker_requester_proof_rpc_success_and_replay_refused
+            broker_requester_proof_rpc_invalid_policy_refused_before_submission
             )
             ;;
         lifecycle-death) checks=(agent_death_has_no_fallback) ;;
@@ -824,7 +828,7 @@ authority() {
     local enrollment=/etc/omarchy-privilege/authority-enrollment-v1
     local review=/etc/omarchy-privilege/authority-review-v1
     local administrator_enrollment=/etc/omarchy-privilege/administrator-enrollment-v1
-    local directory target relative symlink target_path source_digest review_digest listener_pid native_status marker_file marker_suite
+    local directory target relative symlink target_path source_digest review_digest listener_pid native_status marker_file marker_suite requester_origin_marker requester_origin_reader requester_origin_contents requester_origin_status
     local public_blob=/var/lib/omarchy-privilege-lab/crypto/public-key.blob
     require_lab_guest
     test "$(id -u ntw)" = 1000
@@ -977,6 +981,34 @@ PY
     if [[ $lifecycle_phase == multiple ]]; then run_mode=run-multiple; fi
     if [[ $lifecycle_phase == seat-death ]]; then run_mode=run-seat-death; fi
     if [[ $lifecycle_phase == reverse ]]; then run_mode=run-reverse; fi
+    if [[ $admission == admission ]]; then
+        requester_origin_marker=$(mktemp /run/omarchy-privilege-lab/requester-origin-markers.XXXXXXXX)
+        test "$(stat -c '%u:%a' "$requester_origin_marker")" = 0:600
+        exec 3<>"$requester_origin_marker"
+        exec {requester_origin_reader}<"$requester_origin_marker"
+        rm -f -- "$requester_origin_marker"
+        if /usr/local/libexec/privilege_requester_origin_proof_test --guest \
+            >/run/omarchy-privilege-lab/requester-origin-proof.log 2>&1; then
+            requester_origin_status=0
+        else
+            requester_origin_status=$?
+        fi
+        if ((requester_origin_status != 0)); then
+            exec 3>&-
+            exec {requester_origin_reader}<&-
+            printf 'requester_origin_proof_root_path exit=%s\n' "$requester_origin_status" >&2
+            tail -n 50 /run/omarchy-privilege-lab/requester-origin-proof.log >&2
+            tail -n 50 /run/omarchy-privilege-lab/requester-origin-proof.log >/dev/ttyS0
+            kill "$listener_pid" || true
+            wait "$listener_pid" || true
+            return 1
+        fi
+        requester_origin_contents=$(cat <&"$requester_origin_reader")
+        exec 3>&-
+        exec {requester_origin_reader}<&-
+        test "$requester_origin_contents" = "OMARCHY_PRIVILEGE_LAB requester_origin_proof_root_path passed"
+        emit "requester_origin_proof_root_path passed"
+    fi
     marker_file=$(mktemp /run/omarchy-privilege-lab/authority-markers.XXXXXXXX)
     test "$(stat -c '%u:%a' "$marker_file")" = 0:600
     exec 3<>"$marker_file"
@@ -1014,6 +1046,8 @@ PY
     if ! lab_relay_native_assertions "$marker_suite" /proc/self/fd/3; then
         exec 3>&-
         printf '%s native FD3 marker channel was incomplete or malformed\n' "$marker_suite" >&2
+        tail -n 50 /run/omarchy-privilege-lab/authority.log >&2
+        tail -n 50 /run/omarchy-privilege-lab/authority.log >/dev/ttyS0
         kill "$listener_pid" || true
         wait "$listener_pid" || true
         return 1
