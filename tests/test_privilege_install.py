@@ -22,7 +22,7 @@ from privilege_install import (
 import install
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping
+    from collections.abc import Callable, Mapping, Sequence
 
 
 def _digest(value: bytes) -> str:
@@ -264,7 +264,7 @@ def test_activation_bundle_rejects_parent_replacement_between_tree_check_and_has
 
     def replace_after_tree_check(
         descriptor: int,
-        artifacts: tuple[privilege_install.Artifact, ...],
+        artifacts: Sequence[privilege_install.Artifact],
     ) -> None:
         nonlocal replacement_inode
         original_exact(descriptor, artifacts)
