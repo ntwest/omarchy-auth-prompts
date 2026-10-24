@@ -789,6 +789,7 @@ def test_admission_seed_stages_reviewed_signers_and_fake_sk_proof_assets() -> No
     assert seed == {
         "guest-run.sh",
         "authority-suite",
+        "scope-suite",
         "policy-suite",
         "policy-transition",
         "admission-public-blob",
