@@ -1656,9 +1656,33 @@ auto v2_pap2_receipt_commits(privilege::Launcher &launcher, const privilege::Sco
         std::cerr << "admission pap2 stage=commit_or_owner commit=" << committed.has_value()
                   << " owner=" << owner.has_value() << '\n';
     }
-    return committed.has_value() && finished_zero(*committed) && owner.has_value() &&
-           owner->has_value() && (*owner)->original_caller.pid == peer.process().pid &&
-           (*owner)->original_caller.start_identity == peer.process().start_identity;
+    const bool finished_zero_result = committed.has_value() && finished_zero(*committed);
+    const bool owner_matches =
+        owner.has_value() && owner->has_value() &&
+        (*owner)->original_caller.pid == peer.process().pid &&
+        (*owner)->original_caller.start_identity == peer.process().start_identity;
+    if (!finished_zero_result || !owner_matches) {
+        const auto *const finished =
+            committed.has_value() ? std::get_if<privilege::Finished>(&committed->outcome) : nullptr;
+        const auto *const exited = finished == nullptr
+                                       ? nullptr
+                                       : std::get_if<privilege::Exited>(&finished->termination());
+        std::cerr << "admission pap2 stage=final finished_zero=" << finished_zero_result
+                  << " owner_matches=" << owner_matches;
+        if (committed.has_value()) {
+            std::cerr << " outcome=" << committed->outcome.index();
+        }
+        if (exited != nullptr) {
+            std::cerr << " exit=" << exited->status;
+        }
+        if (owner.has_value() && owner->has_value()) {
+            std::cerr << " owner_pid=" << (*owner)->original_caller.pid
+                      << " owner_start=" << (*owner)->original_caller.start_identity;
+        }
+        std::cerr << " expected_pid=" << peer.process().pid
+                  << " expected_start=" << peer.process().start_identity << '\n';
+    }
+    return finished_zero_result && owner_matches;
 }
 
 auto v2_onward_lifecycle(privilege::Launcher &launcher,
