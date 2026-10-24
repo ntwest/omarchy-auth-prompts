@@ -15,10 +15,7 @@ import time
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, BinaryIO, Protocol, final
 
-from privilege_popup_context_socket import (
-    PopupContextSocketClient,
-    PopupVerifierContext,
-)
+from privilege_popup_context_socket import PopupContextSocketClient
 from privilege_popup_verifier import (
     PopupAdmissionEnvelope,
     PopupAdmissionVerificationError,
@@ -29,6 +26,8 @@ from privilege_protocol import verify_broker_record
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+
+    from privilege_popup_context_socket import PopupVerifierContext
 
 
 _MAX_INPUT_BYTES = 262_144
