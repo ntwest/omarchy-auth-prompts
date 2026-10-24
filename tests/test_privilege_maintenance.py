@@ -84,6 +84,72 @@ def test_check_refuses_an_unsafe_missing_control_file_ancestor(tmp_path: Path) -
     assert status.state is privilege_root_lifecycle.LifecycleState.REFUSE
 
 
+@pytest.mark.parametrize("relative", ["etc/omarchy-privilege", "var/lib/omarchy-privilege"])
+def test_check_refuses_residual_lifecycle_directories_without_both_controls(
+    tmp_path: Path, relative: str,
+) -> None:
+    proof = _proof(tmp_path)
+    (tmp_path / relative).mkdir(mode=0o700, parents=True)
+
+    status = privilege_root_lifecycle.check_lifecycle(root=tmp_path, proof=proof, confirmation=None)
+
+    assert status.state is privilege_root_lifecycle.LifecycleState.REFUSE
+
+
+def test_check_refuses_an_os_error_instead_of_treating_it_as_absent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    proof = _proof(tmp_path)
+    original_open = privilege_root_lifecycle.os.open
+
+    def denied(
+        path: str | bytes | os.PathLike[str] | os.PathLike[bytes],
+        flags: int,
+        mode: int = 0o777,
+        *,
+        dir_fd: int | None = None,
+    ) -> int:
+        if path == tmp_path:
+            raise PermissionError("denied for test")
+        return original_open(path, flags, mode, dir_fd=dir_fd)
+
+    monkeypatch.setattr(privilege_root_lifecycle.os, "open", denied)
+
+    status = privilege_root_lifecycle.check_lifecycle(root=tmp_path, proof=proof, confirmation=None)
+
+    assert status.state is privilege_root_lifecycle.LifecycleState.REFUSE
+
+
+def test_check_reads_the_opened_control_file_when_its_path_is_replaced(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _install(tmp_path, "disabled")
+    proof = _proof(tmp_path)
+    mode = tmp_path / "var/lib/omarchy-privilege/mode"
+    replacement = tmp_path / "replacement"
+    replacement.write_text("enabled\n", encoding="utf-8")
+    original_open = privilege_root_lifecycle.os.open
+
+    def replace_after_open(
+        path: str | bytes | os.PathLike[str] | os.PathLike[bytes],
+        flags: int,
+        mode_flags: int = 0o777,
+        *,
+        dir_fd: int | None = None,
+    ) -> int:
+        descriptor = original_open(path, flags, mode_flags, dir_fd=dir_fd)
+        if path == "mode":
+            mode.unlink()
+            mode.symlink_to(replacement)
+        return descriptor
+
+    monkeypatch.setattr(privilege_root_lifecycle.os, "open", replace_after_open)
+
+    status = privilege_root_lifecycle.check_lifecycle(root=tmp_path, proof=proof, confirmation=None)
+
+    assert status.state is privilege_root_lifecycle.LifecycleState.DISABLED
+
+
 def test_enabled_refuses_without_live_broker_and_authority_confirmation(tmp_path: Path) -> None:
     _install(tmp_path, "enabled")
     proof = _proof(tmp_path)
@@ -204,3 +270,18 @@ def test_planning_refuses_unconfirmed_or_closed_lifecycle_state(tmp_path: Path) 
             operation=privilege_root_lifecycle.LifecycleOperation.DISABLE,
             status=refused,
         )
+
+
+def test_planning_refuses_an_unknown_operation(tmp_path: Path) -> None:
+    _install(tmp_path, "enabled")
+    proof = _proof(tmp_path)
+    admitted = privilege_root_lifecycle.check_lifecycle(
+        root=tmp_path,
+        proof=proof,
+        confirmation=privilege_root_lifecycle.LiveAuthorityConfirmation(
+            broker_active=True, authority_active=True,
+        ),
+    )
+
+    with pytest.raises(privilege_root_lifecycle.LifecyclePlanError, match="unsupported"):
+        privilege_root_lifecycle.plan_lifecycle(operation="unknown", status=admitted)
