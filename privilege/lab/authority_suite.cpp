@@ -1318,6 +1318,7 @@ auto broker_policy(const privilege::AuthorityInstance &instance, const privilege
 
 [[nodiscard]] auto rpc_route_client(const char *const socket_path, const privilege::Route &route,
                                     const privilege::Route &second_route,
+                                    const privilege::Route &third_route,
                                     const int maintenance_signal) -> bool {
     const group *const wheel = ::getgrnam("wheel");
     if (wheel == nullptr) {
@@ -1374,6 +1375,27 @@ auto broker_policy(const privilege::AuthorityInstance &instance, const privilege
         .operation = privilege::BrokerOperation::close,
         .payload = privilege::CloseRequest{.route_id = second_route.id},
     };
+    const privilege::Request open_third{
+        .operation = privilege::BrokerOperation::open,
+        .payload =
+            privilege::OpenRequest{
+                .route_id = third_route.id,
+                .requested_lifetime = std::chrono::seconds{30},
+                .selected_key = third_route.selected_key,
+            },
+    };
+    const privilege::Request launch_third{
+        .operation = privilege::BrokerOperation::launch,
+        .payload =
+            privilege::LaunchRequest{
+                .route_id = third_route.id,
+                .argv = {bytes(guest_program), bytes("broker-peer")},
+            },
+    };
+    const privilege::Request close_third{
+        .operation = privilege::BrokerOperation::close,
+        .payload = privilege::CloseRequest{.route_id = third_route.id},
+    };
     const auto opened = rpc_exchange(socket_path, open);
     const auto open_reply =
         opened.has_value()
@@ -1400,10 +1422,11 @@ auto broker_policy(const privilege::AuthorityInstance &instance, const privilege
                                   std::unexpected{privilege::Error::unavailable}};
     const auto opened_second = rpc_exchange(socket_path, open_second);
     const auto launched_second = rpc_exchange(socket_path, launch_second);
+    const auto opened_third = rpc_exchange(socket_path, open_third);
     char maintenance_token{};
     const bool maintenance_ready =
         ::read(maintenance_signal, &maintenance_token, 1) == 1 && maintenance_token == 'M';
-    const auto drifted_launch = rpc_exchange(socket_path, launch_second);
+    const auto drifted_launch = rpc_exchange(socket_path, launch_third);
     const auto final_close = rpc_exchange(socket_path, close);
     const auto cleaned = final_close.has_value()
                              ? privilege::decode_broker_route_response(
@@ -1411,6 +1434,7 @@ auto broker_policy(const privilege::AuthorityInstance &instance, const privilege
                              : privilege::Result<privilege::BrokerRouteReply>{
                                    std::unexpected{privilege::Error::unavailable}};
     const auto final_close_second = rpc_exchange(socket_path, close_second);
+    const auto final_close_third = rpc_exchange(socket_path, close_third);
     const auto *const lease = open_reply.has_value()
                                   ? std::get_if<privilege::BrokerRouteLeaseInfo>(&*open_reply)
                                   : nullptr;
@@ -1441,15 +1465,25 @@ auto broker_policy(const privilege::AuthorityInstance &instance, const privilege
         second_launch_reply.has_value()
             ? std::get_if<privilege::BrokerScopeRef>(&*second_launch_reply)
             : nullptr;
+    const auto third_open_reply = opened_third.has_value()
+                                      ? privilege::decode_broker_route_response(
+                                            *opened_third, privilege::BrokerOperation::open)
+                                      : privilege::Result<privilege::BrokerRouteReply>{
+                                            std::unexpected{privilege::Error::unavailable}};
+    const auto *const third_lease =
+        third_open_reply.has_value()
+            ? std::get_if<privilege::BrokerRouteLeaseInfo>(&*third_open_reply)
+            : nullptr;
     const bool unavailable_operations = rpc_status_and_prepare(socket_path);
     return lease != nullptr && lease->route_id.value == route.id.value &&
            lease->selected_key.value == route.selected_key.value && scope != nullptr &&
            scope->route_id.value == route.id.value && visible != nullptr &&
            visible->leases.size() == 1U && second_lease != nullptr &&
            second_lease->route_id.value == second_route.id.value && second_scope != nullptr &&
-           second_scope->route_id.value == second_route.id.value && !denied.has_value() &&
+           second_scope->route_id.value == second_route.id.value && third_lease != nullptr &&
+           third_lease->route_id.value == third_route.id.value && !denied.has_value() &&
            !drifted_denial.has_value() && final_close_second.has_value() &&
-           denied.error() == privilege::Error::denied &&
+           final_close_third.has_value() && denied.error() == privilege::Error::denied &&
            drifted_denial.error() == privilege::Error::denied && maintenance_ready &&
            cleaned.has_value() && unavailable_operations;
 }
@@ -1573,12 +1607,12 @@ auto broker_policy(const privilege::AuthorityInstance &instance, const privilege
         served = transition_pid > 0 && maintenance_mode_ready() &&
                  ::write(maintenance_write.get(), &token, 1) == 1;
     }
-    for (unsigned int index{first_index}; index < 11U; ++index) {
+    for (unsigned int index{first_index}; index < 13U; ++index) {
         served = serve_next_rpc(server) && served;
         if (!served) {
             break;
         }
-        if (index == 6U && transition_pid > 0) {
+        if (index == 7U && transition_pid > 0) {
             int transition_status{};
             maintenance_entered =
                 ::waitpid(transition_pid, &transition_status, 0) == transition_pid &&
@@ -1620,7 +1654,9 @@ struct ServicePrepareProof final {
     constexpr char socket_path[]{"/run/omarchy-privilege-broker/broker.sock"};
     privilege::Route second_route = route;
     second_route.id.value = random_id().value;
-    const std::array routes{route, second_route};
+    privilege::Route third_route = route;
+    third_route.id.value = random_id().value;
+    const std::array routes{route, second_route, third_route};
     const auto policy = broker_policy(instance, routes, 2U);
     const group *const wheel = ::getgrnam("wheel");
     if (!policy.has_value() || wheel == nullptr || !make_directory(outcomes_path) ||
@@ -1677,7 +1713,10 @@ struct ServicePrepareProof final {
     const int child = ::fork();
     if (child == 0) {
         maintenance_write.reset();
-        _exit(rpc_route_client(socket_path, route, second_route, maintenance_read.get()) ? 0 : 1);
+        _exit(
+            rpc_route_client(socket_path, route, second_route, third_route, maintenance_read.get())
+                ? 0
+                : 1);
     }
     maintenance_read.reset();
     (void)::alarm(30U);
@@ -1687,14 +1726,14 @@ struct ServicePrepareProof final {
     const bool opened = serve_next_rpc(**server);
     const bool launched = opened && serve_next_rpc(**server) && serve_next_rpc(**server) &&
                           serve_next_rpc(**server) && serve_next_rpc(**server) &&
-                          serve_next_rpc(**server);
+                          serve_next_rpc(**server) && serve_next_rpc(**server);
     const ServicePrepareProof proof =
         launched ? service_prepare_proof(**server, peer_listener.get(), second_route)
                  : ServicePrepareProof{};
     bool maintenance_entered = false;
     const bool served =
         launched &&
-        serve_rpc_route_sequence(**server, policy_path, maintenance_write, maintenance_entered, 6U);
+        serve_rpc_route_sequence(**server, policy_path, maintenance_write, maintenance_entered, 7U);
     int status{};
     maintenance_write.reset();
     const bool child_exited = ::waitpid(child, &status, 0) == child && status == 0;
