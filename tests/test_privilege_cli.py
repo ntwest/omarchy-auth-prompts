@@ -27,6 +27,10 @@ class _FakeClient:
         return self.replies.pop(0)
 
 
+class _KeyReplacementRequired(Exception):
+    """A test-only broker refusal for an unacknowledged physical-key change."""
+
+
 @runtime_checkable
 class _ParsedRequest(Protocol):
     """The stable typed fields emitted for every command form."""
@@ -42,6 +46,25 @@ class _ParsedRequest(Protocol):
     request_id: str | None
     attach_existing: bool
     replace_route: bool
+
+
+@dataclass
+class _ExistingRouteClient:
+    """A stateful software broker fixture for one opened route and its selected key."""
+
+    selected_key: str
+    reply: object
+    requests: list[object] = field(default_factory=list)
+
+    def request(self, message: object) -> object:
+        assert isinstance(message, _ParsedRequest)
+        self.requests.append(message)
+        if message.operation != "open" or message.selected_key is None:
+            raise AssertionError("key replacement test must submit an open request with a key")
+        if message.selected_key != self.selected_key and not message.replace_route:
+            raise _KeyReplacementRequired("explicit --replace is required for a selected-key change")
+        self.selected_key = message.selected_key
+        return self.reply
 
 
 def _cli_module() -> ModuleType:
@@ -79,12 +102,19 @@ def test_open_requires_an_explicit_route_replacement_to_move_the_selected_key() 
 def test_existing_route_rejects_a_silent_selected_key_swap() -> None:
     """A broker-reported route must require --replace before a different key can take it over."""
     module = _cli_module()
-    request = _parse(("open", "--on", "main", "--key", "0407", "--ttl", "600s"))
-    client = _FakeClient(replies=[module.KeyReplacementRequired("0406", "0407")])
+    silent_swap = _parse(("open", "--on", "main", "--key", "0407", "--ttl", "600s"))
+    reply = object()
+    client = _ExistingRouteClient(selected_key="0406", reply=reply)
 
-    with pytest.raises(module.KeyReplacementRequired):
-        module.dispatch(request, client)
-    assert client.requests == [request]
+    with pytest.raises(_KeyReplacementRequired):
+        module.dispatch(silent_swap, client)
+    assert client.selected_key == "0406"
+
+    replacement = _parse(("open", "--on", "main", "--replace", "--key", "0407", "--ttl", "600s"))
+
+    assert module.dispatch(replacement, client) is reply
+    assert client.selected_key == "0407"
+    assert client.requests == [silent_swap, replacement]
 
 
 def test_run_parses_an_explicit_approval_ttl_and_exact_argv() -> None:
