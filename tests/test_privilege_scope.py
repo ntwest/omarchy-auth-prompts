@@ -57,6 +57,42 @@ def test_scope_seed_manifest_rejects_binary_mutation(tmp_path: Path) -> None:
     assert result.returncode != 0
 
 
+def test_guest_seed_counts_cover_requester_submission_binary(tmp_path: Path) -> None:
+    """Guest staging counts each sealed artifact and rejects a changed requester binary."""
+    (tmp_path / ".nobackup").touch()
+    guest = (REPO / "privilege/lab/guest-run.sh").read_text()
+    functions = tmp_path / "guest-functions.sh"
+    functions.write_text(guest.split('\ncase "${1:-}" in\n', maxsplit=1)[0])
+    command = (
+        'source "$1"; source "$2"; '
+        'for suite in scope authority authority-one; do '
+        'case $suite in '
+        'scope) paths=("${scope_seed_paths[@]}"); want=4 ;; '
+        'authority) paths=("${authority_seed_paths[@]}"); want=18 ;; '
+        'authority-one) paths=("${authority_one_seed_paths[@]}"); want=18 ;; '
+        'esac; '
+        'seed="$3/$suite"; mkdir "$seed"; '
+        'for path in "${paths[@]}"; do printf "%s" "$path" >"$seed/$path"; done; '
+        'manifest="$seed/seed.sha256"; lab_record_seed "$suite" "$seed" "$manifest"; '
+        'test "$(wc -l <"$manifest")" -eq "$want"; '
+        'test "$(native_seed_entry_count "$suite")" -eq "$want"; '
+        'lab_verify_seed "$suite" "$seed" "$manifest"; '
+        'done; '
+        'printf changed >>"$3/scope/requester-submissions-test"; '
+        'if lab_verify_seed scope "$3/scope" "$3/scope/seed.sha256"; then exit 43; fi'
+    )
+    result = subprocess.run(
+        [
+            "bash", "-euc", command, "bash", str(PROVENANCE), str(functions),
+            str(tmp_path),
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stderr
+
+
 def test_authority_and_scope_source_closures_are_distinct() -> None:
     """Authority seals A and B; scope seals only B and their common lab code."""
     result = subprocess.run(

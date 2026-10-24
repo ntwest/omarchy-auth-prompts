@@ -258,14 +258,22 @@ bootstrap_from_seed() {
     trap - ERR
 }
 
+native_seed_entry_count() {
+    case $1 in
+        scope) printf '%s\n' 4 ;;
+        scope-attacks) printf '%s\n' 2 ;;
+        authority | authority-one) printf '%s\n' 18 ;;
+        authority-admission) printf '%s\n' 5 ;;
+        authority-lifecycle | authority-timing | authority-seat-loss | authority-multiple | authority-seat-death | authority-reverse) printf '%s\n' 15 ;;
+        authority-callbacks) printf '%s\n' 3 ;;
+        *) return 1 ;;
+    esac
+}
+
 stage_native_from_seed() {
-    local suite=$1 seed_mount=$2 source_manifest_hash seed_manifest_hash
-    local expected_lines=3
+    local suite=$1 seed_mount=$2 source_manifest_hash seed_manifest_hash expected_lines
     [[ $suite == scope || $suite == scope-attacks || $suite == authority || $suite == authority-one || $suite == authority-callbacks || $suite == authority-admission || $suite == authority-lifecycle || $suite == authority-timing || $suite == authority-seat-loss || $suite == authority-multiple || $suite == authority-seat-death || $suite == authority-reverse ]]
-    if [[ $suite == scope-attacks ]]; then expected_lines=2; fi
-    if [[ $suite == authority || $suite == authority-one ]]; then expected_lines=17; fi
-    if [[ $suite == authority-admission ]]; then expected_lines=5; fi
-    if [[ $suite == authority-lifecycle || $suite == authority-timing || $suite == authority-seat-loss || $suite == authority-multiple || $suite == authority-seat-death || $suite == authority-reverse ]]; then expected_lines=15; fi
+    expected_lines=$(native_seed_entry_count "$suite")
     test "$(wc -l <"$seed_mount/$suite-seed.sha256")" -eq "$expected_lines"
     (cd "$seed_mount" && sha256sum --check --status "$suite-seed.sha256")
     test "$(sha256sum "$0" | awk '{print $1}')" = "$(sha256sum "$seed_mount/guest-run.sh" | awk '{print $1}')"
