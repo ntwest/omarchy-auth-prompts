@@ -21,6 +21,7 @@
 #include <sys/types.h>
 #include <sys/un.h>
 #include <system_error>
+#include <thread>
 #include <type_traits>
 #include <unistd.h>
 #include <utility>
@@ -400,10 +401,69 @@ class TemporaryDirectory final {
         return false;
     }
     const Descriptor silent = connect_client(endpoint.path);
-    return check(silent.get() >= 0, "silent client connects") &&
-           check((*server)->accept_client().has_value(), "silent client accepts") &&
-           check(!(*server)->serve_request().has_value(), "silent client is nonblocking") &&
+    if (!check(silent.get() >= 0, "silent client connects") ||
+        !check((*server)->accept_client().has_value(), "silent client accepts")) {
+        return false;
+    }
+    const auto start = std::chrono::steady_clock::now();
+    const bool refused = !(*server)->serve_request().has_value();
+    const auto elapsed = std::chrono::steady_clock::now() - start;
+    return check(refused && elapsed >= std::chrono::milliseconds{800} &&
+                     elapsed < std::chrono::seconds{3},
+                 "silent client times out within a bound") &&
            check(!(*server)->has_client(), "silent client disconnects");
+}
+
+[[nodiscard]] auto delayed_first_packet_is_served() -> bool {
+    const TemporaryDirectory directory;
+    const auto endpoint = endpoint_for(directory);
+    const auto server = privilege::BrokerStatusServer::create(endpoint);
+    if (!check(directory.valid() && server.has_value(), "server creates")) {
+        return false;
+    }
+    const Descriptor client = connect_client(endpoint.path);
+    if (!check(client.get() >= 0, "delayed client connects") ||
+        !check((*server)->accept_client().has_value(), "delayed client accepts")) {
+        return false;
+    }
+    const auto packet = status_packet(std::byte{0x58});
+    bool sent = false;
+    std::thread sender{[&] {
+        std::this_thread::sleep_for(std::chrono::milliseconds{100});
+        sent = write_packet(client.get(), packet);
+    }};
+    const bool served = (*server)->serve_request().has_value();
+    sender.join();
+    return check(sent && served, "packet sent after accept is served") &&
+           check(unknown_response_matches(read_response(client.get()), request_id(std::byte{0x58})),
+                 "delayed packet gets canonical reply");
+}
+
+[[nodiscard]] auto empty_probe_does_not_delay_next_client() -> bool {
+    const TemporaryDirectory directory;
+    const auto endpoint = endpoint_for(directory);
+    const auto server = privilege::BrokerStatusServer::create(endpoint);
+    if (!check(directory.valid() && server.has_value(), "server creates")) {
+        return false;
+    }
+    Descriptor probe = connect_client(endpoint.path);
+    if (!check(probe.get() >= 0, "empty probe connects") ||
+        !check((*server)->accept_client().has_value(), "empty probe accepts")) {
+        return false;
+    }
+    probe.reset();
+    const auto start = std::chrono::steady_clock::now();
+    const bool refused = !(*server)->serve_request().has_value();
+    const auto elapsed = std::chrono::steady_clock::now() - start;
+    const Descriptor client = connect_client(endpoint.path);
+    return check(refused && elapsed < std::chrono::milliseconds{500} && !(*server)->has_client(),
+                 "closed probe is discarded without waiting") &&
+           check(client.get() >= 0 && (*server)->accept_client().has_value(),
+                 "next client is accepted") &&
+           check(write_packet(client.get(), status_packet(std::byte{0x59})), "next client sends") &&
+           check((*server)->serve_request().has_value(), "next client serves") &&
+           check(unknown_response_matches(read_response(client.get()), request_id(std::byte{0x59})),
+                 "next client gets canonical reply");
 }
 
 [[nodiscard]] auto unread_client_cannot_block_response() -> bool {
@@ -443,6 +503,7 @@ auto main() -> int {
         absent_capture_is_refused() && forged_credentials_are_rejected_by_kernel() &&
         preexisting_target_is_refused() && writable_socket_parent_is_refused() &&
         bound_socket_is_removed_for_restart() && post_bind_failure_removes_socket() &&
-        silent_client_cannot_block_next_accept() && unread_client_cannot_block_response();
+        silent_client_cannot_block_next_accept() && delayed_first_packet_is_served() &&
+        empty_probe_does_not_delay_next_client() && unread_client_cannot_block_response();
     return passed ? 0 : 1;
 }

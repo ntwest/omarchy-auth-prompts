@@ -17,6 +17,7 @@
 #include <memory>
 #include <ranges>
 #include <string>
+#include <sys/poll.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -177,6 +178,30 @@ class BoundSocketPath final {
            policy.boot_identity().value == authority.broker_boot_identity.value;
 }
 
+[[nodiscard]] auto wait_for_packet(const int socket) -> bool {
+    constexpr auto read_timeout = std::chrono::seconds{1};
+    const auto deadline = std::chrono::steady_clock::now() + read_timeout;
+    for (;;) {
+        const auto remaining = deadline - std::chrono::steady_clock::now();
+        if (remaining <= std::chrono::steady_clock::duration::zero()) {
+            return false;
+        }
+        const auto milliseconds = std::chrono::duration_cast<std::chrono::milliseconds>(remaining);
+        pollfd pending{.fd = socket, .events = POLLIN, .revents = 0};
+        const int ready = ::poll(&pending, 1, static_cast<int>(milliseconds.count()) + 1);
+        if (ready > 0) {
+            return (static_cast<unsigned int>(pending.revents) &
+                    static_cast<unsigned int>(POLLNVAL)) == 0U;
+        }
+        if (ready == 0) {
+            return false;
+        }
+        if (errno != EINTR) {
+            return false;
+        }
+    }
+}
+
 } // namespace
 
 struct BrokerStatusServer::Impl final {
@@ -278,6 +303,10 @@ auto BrokerStatusServer::accept_client() -> Result<void> {
 auto BrokerStatusServer::serve_request() -> Result<void> {
     if (!impl_->client.valid()) {
         return std::unexpected{Error::denied};
+    }
+    if (!wait_for_packet(impl_->client.get())) {
+        impl_->client.reset();
+        return std::unexpected{Error::unavailable};
     }
     std::array<std::byte, Limits::maximum_frame_bytes> frame{};
     auto received = KernelPeer::receive(impl_->client.get(), frame);

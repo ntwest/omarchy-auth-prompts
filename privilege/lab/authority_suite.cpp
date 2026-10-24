@@ -52,6 +52,7 @@
 #include <sys/un.h>
 #include <sys/wait.h>
 #include <system_error>
+#include <thread>
 #include <type_traits>
 #include <unistd.h>
 #include <utility>
@@ -1298,8 +1299,8 @@ auto broker_policy(const privilege::AuthorityInstance &instance, const privilege
            prepare_reply.has_value() && *prepare_reply == expected_prepare;
 }
 
-[[nodiscard]] auto rpc_route_client(const char *const socket_path, const privilege::Route &route)
-    -> bool {
+[[nodiscard]] auto rpc_route_client(const char *const socket_path, const privilege::Route &route,
+                                    const int maintenance_signal) -> bool {
     const group *const wheel = ::getgrnam("wheel");
     if (wheel == nullptr) {
         std::cerr << "authority broker route client descriptor or wheel missing\n";
@@ -1352,24 +1353,15 @@ auto broker_policy(const privilege::AuthorityInstance &instance, const privilege
             ? privilege::decode_broker_route_response(*routes, privilege::BrokerOperation::list)
             : privilege::Result<privilege::BrokerRouteReply>{
                   std::unexpected{privilege::Error::unavailable}};
-    const auto first_close = rpc_exchange(socket_path, close);
-    const auto closed = first_close.has_value()
-                            ? privilege::decode_broker_route_response(
-                                  *first_close, privilege::BrokerOperation::close)
-                            : privilege::Result<privilege::BrokerRouteReply>{
-                                  std::unexpected{privilege::Error::unavailable}};
-    const auto reopened = rpc_exchange(socket_path, open);
-    const auto second_open =
-        reopened.has_value()
-            ? privilege::decode_broker_route_response(*reopened, privilege::BrokerOperation::open)
-            : privilege::Result<privilege::BrokerRouteReply>{
-                  std::unexpected{privilege::Error::unavailable}};
     const auto refused_launch = rpc_exchange(socket_path, launch);
     const auto denied = refused_launch.has_value()
                             ? privilege::decode_broker_route_response(
                                   *refused_launch, privilege::BrokerOperation::launch)
                             : privilege::Result<privilege::BrokerRouteReply>{
                                   std::unexpected{privilege::Error::unavailable}};
+    char maintenance_token{};
+    const bool maintenance_ready =
+        ::read(maintenance_signal, &maintenance_token, 1) == 1 && maintenance_token == 'M';
     const auto final_close = rpc_exchange(socket_path, close);
     const auto cleaned = final_close.has_value()
                              ? privilege::decode_broker_route_response(
@@ -1387,9 +1379,9 @@ auto broker_policy(const privilege::AuthorityInstance &instance, const privilege
     return lease != nullptr && lease->route_id.value == route.id.value &&
            lease->selected_key.value == route.selected_key.value && scope != nullptr &&
            scope->route_id.value == route.id.value && visible != nullptr &&
-           visible->leases.size() == 1U && closed.has_value() && second_open.has_value() &&
-           !denied.has_value() && denied.error() == privilege::Error::denied &&
-           cleaned.has_value() && unavailable_operations;
+           visible->leases.size() == 1U && !denied.has_value() &&
+           denied.error() == privilege::Error::denied && maintenance_ready && cleaned.has_value() &&
+           unavailable_operations;
 }
 
 [[nodiscard]] auto rpc_fixture_directory(const char *const directory,
@@ -1451,6 +1443,23 @@ auto broker_policy(const privilege::AuthorityInstance &instance, const privilege
            (metadata.st_mode & 0777U) == endpoint.mode && ::unlink(endpoint.path.c_str()) == 0;
 }
 
+[[nodiscard]] auto maintenance_mode_ready() -> bool {
+    constexpr char mode_path[]{"/var/lib/omarchy-privilege/mode"};
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{10};
+    while (std::chrono::steady_clock::now() < deadline) {
+        struct stat metadata{};
+        std::ifstream mode{mode_path};
+        std::string value;
+        if (::lstat(mode_path, &metadata) == 0 && S_ISREG(metadata.st_mode) &&
+            metadata.st_uid == 0 && (metadata.st_mode & 0777U) == 0600U &&
+            std::getline(mode, value) && value == "maintenance") {
+            return true;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds{10});
+    }
+    return false;
+}
+
 [[nodiscard]] auto serve_next_rpc(privilege::BrokerStatusServer &server) -> bool {
     if (server.has_client()) {
         const auto previous = server.serve_request();
@@ -1471,6 +1480,50 @@ auto broker_policy(const privilege::AuthorityInstance &instance, const privilege
         }
     }
     return false;
+}
+
+[[nodiscard]] auto serve_rpc_route_sequence(privilege::BrokerStatusServer &server,
+                                            const char *const policy_path,
+                                            Descriptor &maintenance_write,
+                                            bool &maintenance_entered) -> bool {
+    bool served = true;
+    int transition_pid = -1;
+    for (unsigned int index{}; index < 7U; ++index) {
+        served = serve_next_rpc(server) && served;
+        if (!served) {
+            break;
+        }
+        if (index == 2U) {
+            std::ofstream changed{policy_path, std::ios::trunc};
+            changed << "{\n";
+            changed.close();
+            served = served && changed.good();
+        }
+        if (index == 3U) {
+            transition_pid = ::fork();
+            if (transition_pid == 0) {
+                maintenance_write.reset();
+                _exit(privilege::enter_maintenance().has_value() ? 0 : 1);
+            }
+            const char token = 'M';
+            served = transition_pid > 0 && maintenance_mode_ready() &&
+                     ::write(maintenance_write.get(), &token, 1) == 1;
+        }
+        if (index == 4U && transition_pid > 0) {
+            int transition_status{};
+            maintenance_entered =
+                ::waitpid(transition_pid, &transition_status, 0) == transition_pid &&
+                transition_status == 0;
+            transition_pid = -1;
+            served = served && maintenance_entered;
+        }
+    }
+    if (transition_pid > 0) {
+        constexpr int linux_sigkill = 9;
+        (void)::syscall(SYS_kill, transition_pid, linux_sigkill);
+        (void)::waitpid(transition_pid, nullptr, 0);
+    }
+    return served;
 }
 
 [[nodiscard]] auto broker_route_rpc_matrix(const privilege::AuthorityInstance &instance,
@@ -1507,36 +1560,37 @@ auto broker_policy(const privilege::AuthorityInstance &instance, const privilege
     if (!rpc_excluded_group_refused(socket_path)) {
         return false;
     }
+    std::array<int, 2> maintenance_pipe{};
+    if (::pipe2(maintenance_pipe.data(), O_CLOEXEC) != 0) {
+        return false;
+    }
+    Descriptor maintenance_read{maintenance_pipe[0]};
+    Descriptor maintenance_write{maintenance_pipe[1]};
     const int child = ::fork();
     if (child == 0) {
-        _exit(rpc_route_client(socket_path, route) ? 0 : 1);
+        maintenance_write.reset();
+        _exit(rpc_route_client(socket_path, route, maintenance_read.get()) ? 0 : 1);
     }
+    maintenance_read.reset();
     (void)::alarm(30U);
     if (child < 0) {
         return false;
     }
-    bool served = true;
-    for (unsigned int index{}; index < 9U; ++index) {
-        served = serve_next_rpc(**server) && served;
-        if (!served) {
-            break;
-        }
-        if (index == 4U) {
-            std::ofstream changed{policy_path, std::ios::trunc};
-            changed << "{\n";
-            changed.close();
-            served = served && changed.good();
-        }
-    }
+    bool maintenance_entered = false;
+    const bool served =
+        serve_rpc_route_sequence(**server, policy_path, maintenance_write, maintenance_entered);
     int status{};
-    const bool child_exited = served && ::waitpid(child, &status, 0) == child && status == 0;
+    maintenance_write.reset();
+    const bool child_exited = ::waitpid(child, &status, 0) == child && status == 0;
     (void)::alarm(0U);
     (void)::unlink(policy_path);
     (*server).reset();
     (void)::rmdir(socket_directory);
-    return check(served && child_exited, "broker_route_rpc_open_launch_and_close") &&
-           check(served && child_exited, "broker_route_rpc_policy_drift_refuses_launch") &&
-           check(served && child_exited, "broker_route_rpc_status_unknown_and_prepare_unavailable");
+    const bool completed = served && child_exited;
+    return check(completed, "broker_route_rpc_open_launch_and_close") &&
+           check(completed, "broker_route_rpc_policy_drift_refuses_launch") &&
+           check(completed && maintenance_entered, "broker_route_rpc_maintenance_closes_scope") &&
+           check(completed, "broker_route_rpc_status_unknown_and_prepare_unavailable");
 }
 
 auto receive_broker_peer(const int listener)

@@ -659,6 +659,7 @@ lab_relay_native_assertions() {
                 broker_pending_cap_refused broker_fixture_cancels_prepared_request
                 broker_fixture_cancels_second_request broker_terminal_pending_request_retires
             broker_route_rpc_open_launch_and_close broker_route_rpc_policy_drift_refuses_launch
+            broker_route_rpc_maintenance_closes_scope
             broker_route_rpc_socket_tamper_refused broker_route_rpc_unauthorized_group_refused
             broker_route_rpc_status_unknown_and_prepare_unavailable
             )
