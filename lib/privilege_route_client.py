@@ -284,8 +284,12 @@ def _decode_classification(payload: bytes) -> RouteClassification:
         route_id, reader = reader.take(_ROUTE_ID_BYTES)
         if reader.remaining() == 0:
             return RouteClassification(RouteDisposition.remote, route_id)
-    if disposition == b"\x02" and reader.remaining() == 0:
-        return RouteClassification(RouteDisposition.refuse, None)
+    if disposition == b"\x02":
+        if reader.remaining() == 0:
+            return RouteClassification(RouteDisposition.refuse, None)
+        route_id, reader = reader.take(_ROUTE_ID_BYTES)
+        if reader.remaining() == 0:
+            return RouteClassification(RouteDisposition.refuse, route_id)
     raise RouteProtocolError("broker scope classification is not canonical")
 
 

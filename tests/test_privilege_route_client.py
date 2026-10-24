@@ -142,6 +142,7 @@ def test_launch_reply_binds_route_and_returns_one_scoped_reference() -> None:
         (b"\x00", ("local", None)),
         (b"\x01" + ROUTE_B, ("remote", ROUTE_B)),
         (b"\x02", ("refuse", None)),
+        (b"\x02" + ROUTE_A, ("refuse", ROUTE_A)),
     ],
 )
 def test_classify_decodes_only_canonical_native_dispositions(
@@ -189,6 +190,7 @@ def test_close_reply_requires_zero_remaining_lifetime_and_same_route() -> None:
         b"PRPX\x01\x03\x00\x00\x00\x01\x00",
         _reply(3, b"\x03"),
         _reply(3, b"\x01" + ROUTE_A + b"trailing"),
+        _reply(3, b"\x02" + ROUTE_A[:-1]),
         _reply(7, b"\x00\x00\x00\x09"),
         _reply(9, ROUTE_A + (1).to_bytes(8, "big") + b"\x00\x00\x00\x04" + b"0406"),
     ],
