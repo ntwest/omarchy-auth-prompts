@@ -950,11 +950,29 @@ def verify_guest_records(path: Path, suite: str, checks: tuple[str, ...],
                          source_hash: str, seed_hash: str) -> None:
     """Require exact main-process serial attestations for one guest suite."""
     records = _guest_records(path)
-    beginnings = [pid for pid, item in records if item == "proof_seed begin"]
+    beginning_positions = [
+        index for index, (_, item) in enumerate(records) if item == "proof_seed begin"
+    ]
     boots = 2 if suite == "policy" else 1
-    if len(beginnings) != boots or len(set(beginnings)) != boots:
+    if len(beginning_positions) != boots:
         raise ValidationError("guest boot attestation is missing or duplicated")
-    selected = [item for pid, item in records if pid in beginnings]
+    selected: list[str] = []
+    for boot_index, start in enumerate(beginning_positions):
+        end = beginning_positions[boot_index + 1] if boot_index + 1 < boots else len(records)
+        main_pid = records[start][0]
+        boot_records = [item for pid, item in records[start:end] if pid == main_pid]
+        if suite == "policy":
+            boot_prefix = suite.replace("-", "_")
+            required = (
+                f"{boot_prefix}_source_manifest_sha256={source_hash}",
+                f"{boot_prefix}_seed_manifest_sha256={seed_hash}",
+                f"{boot_prefix}_seed_installed_verified",
+            )
+            if any(boot_records.count(item) != 1 for item in required) or boot_records.count(
+                "policy passed"
+            ) != boot_index:
+                raise ValidationError("guest boot attestation is incomplete")
+        selected.extend(boot_records)
     prefix = suite.replace("-", "_")
     expected = {
         f"{prefix}_source_manifest_sha256={source_hash}": boots,

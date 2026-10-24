@@ -337,6 +337,40 @@ def test_lifecycle_saved_serial_requires_three_phase_relay_starts(tmp_path: Path
             verify(serial, "authority-lifecycle", checks, source, seed)
 
 
+def test_policy_reboot_accepts_reused_guest_pid_with_two_complete_boots(tmp_path: Path) -> None:
+    """A fresh guest boot may assign its main proof process the same numeric PID."""
+    source = "a" * 64
+    seed = "b" * 64
+    records = [
+        "proof_seed begin",
+        f"policy_source_manifest_sha256={source}",
+        f"policy_seed_manifest_sha256={seed}",
+        "policy_seed_installed_verified",
+        "proof_seed begin",
+        f"policy_source_manifest_sha256={source}",
+        f"policy_seed_manifest_sha256={seed}",
+        "policy_seed_installed_verified",
+        "policy passed",
+    ]
+    serial = tmp_path / "policy.log"
+    serial.write_text("".join(
+        f"[{index}.0] omarchy-privilege-lab-guest[370]: OMARCHY_PRIVILEGE_LAB {record}\n"
+        for index, record in enumerate(records, start=1)
+    ))
+
+    lab.verify_guest_records(serial, "policy", (), source, seed)
+    for altered in (
+        [*records[:4], "policy passed", *records[4:]],
+        [*records, "policy passed"],
+    ):
+        serial.write_text("".join(
+            f"[{index}.0] omarchy-privilege-lab-guest[370]: OMARCHY_PRIVILEGE_LAB {record}\n"
+            for index, record in enumerate(altered, start=1)
+        ))
+        with pytest.raises(ValidationError, match="guest boot attestation"):
+            lab.verify_guest_records(serial, "policy", (), source, seed)
+
+
 def test_timing_saved_serial_requires_clean_begin_after_console_sync(tmp_path: Path) -> None:
     """A terminal prefix may attach to non-proof sync, never to relay begin."""
     source = "0264fa9f28e4f1a6c3c9991273425e5a34a2b3e9e31339b103a32547ea35740b"
