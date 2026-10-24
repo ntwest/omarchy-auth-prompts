@@ -1,0 +1,363 @@
+#include "broker.hpp"
+#include "protocol.hpp"
+#include "target_exchange_wire.hpp"
+#include "types.hpp"
+
+#include <array>
+#include <chrono>
+#include <cstddef>
+#include <expected>
+#include <iostream>
+#include <optional>
+#include <string_view>
+#include <variant>
+
+namespace privilege = omarchy::privilege;
+
+namespace {
+
+[[nodiscard]] auto check(const bool condition, const std::string_view label) -> bool {
+    if (!condition) {
+        std::cerr << "failed: " << label << '\n';
+    }
+    return condition;
+}
+
+[[nodiscard]] auto bytes(const std::string_view text) -> privilege::Bytes {
+    privilege::Bytes result;
+    result.reserve(text.size());
+    for (const char character : text) {
+        result.push_back(static_cast<std::byte>(static_cast<unsigned char>(character)));
+    }
+    return result;
+}
+
+template <std::size_t Size>
+[[nodiscard]] auto filled(const unsigned char first) -> std::array<std::byte, Size> {
+    std::array<std::byte, Size> result{};
+    for (std::size_t index{}; index < result.size(); ++index) {
+        result[index] = static_cast<std::byte>(first + index);
+    }
+    return result;
+}
+
+struct Fixture final {
+    privilege::Invocation invocation;
+    privilege::OriginAttestation attestation;
+    privilege::Bytes origin_record;
+    privilege::Bytes origin_signature;
+    privilege::ChallengeV2 challenge;
+    privilege::SignedChallengeV2 signed_challenge;
+    privilege::Approval approval;
+    privilege::SignedTargetExecutionResult result;
+};
+
+[[nodiscard]] auto fixture() -> std::optional<Fixture> {
+    const privilege::Invocation invocation{
+        .argv = {bytes("/usr/bin/id"), bytes("--user")},
+        .executable = {.path = bytes("/usr/bin/id"), .file_identity = bytes("dev:ino:mode")},
+        .working_directory = bytes("/"),
+        .environment_policy = {.digest = bytes("environment-policy-v1")},
+        .stdin_policy = privilege::StdinPolicy::closed,
+        .output_recipient = {.machine = {.pinned_key = bytes("requester-broker")}, .uid = 1'000U},
+    };
+    const auto invocation_digest = privilege::invocation_digest(invocation);
+    if (!invocation_digest.has_value()) {
+        return std::nullopt;
+    }
+    privilege::OriginAttestation attestation{
+        .route_id = {.value = filled<16U>(1U)},
+        .request_id = {.value = filled<16U>(21U)},
+        .target_nonce = {.value = filled<32U>(41U)},
+        .requester_caller = {.uid = 1'000U, .pid = 4'242, .start_identity = 99U},
+        .invocation_digest = *invocation_digest,
+        .requester_broker = {.pinned_key = bytes("requester-broker")},
+        .signature = bytes("requester-origin-signature"),
+    };
+    const auto origin_record = privilege::encode_origin_attestation_record(attestation);
+    if (!origin_record.has_value()) {
+        return std::nullopt;
+    }
+    const auto binding =
+        privilege::origin_proof_binding_digest(*origin_record, attestation.signature);
+    if (!binding.has_value()) {
+        return std::nullopt;
+    }
+    const privilege::ChallengeV2 challenge{
+        .protocol_version = 2U,
+        .purpose = privilege::SignedPurpose::challenge_v2,
+        .request_id = attestation.request_id,
+        .target_nonce = attestation.target_nonce,
+        .broker_boot_identity = {.value = bytes("target-boot")},
+        .policy_generation = 7U,
+        .route_id = attestation.route_id,
+        .approval_deadline = std::chrono::seconds{120},
+        .requester = attestation.requester_broker,
+        .target = {.pinned_key = bytes("target-broker")},
+        .seat = {.pinned_key = bytes("seat-broker")},
+        .attested_original_caller = attestation.requester_caller,
+        .execution_uid = 0U,
+        .selected_key = {.value = bytes("SHA256:0406")},
+        .administrator_policy = {.digest = bytes("administrator-policy-v1")},
+        .origin_proof_binding = *binding,
+        .invocation = invocation,
+    };
+    const auto frame = privilege::encode_challenge_v2(challenge);
+    const auto approval_record = privilege::approval_record_v2_for_challenge(challenge);
+    if (!frame.has_value() || !approval_record.has_value()) {
+        return std::nullopt;
+    }
+    const privilege::SignedChallengeV2 signed_challenge{
+        .challenge = challenge,
+        .frame = *frame,
+        .signature = bytes("target-challenge-signature"),
+        .signer = challenge.target,
+        .origin_record = *origin_record,
+        .origin_signature = attestation.signature,
+        .origin_signer = attestation.requester_broker,
+    };
+    const privilege::Approval approval{
+        .protocol_version = approval_record->protocol_version,
+        .purpose = privilege::SignedPurpose::approval_v2,
+        .request_id = approval_record->request_id,
+        .route_id = approval_record->route_id,
+        .nonce = approval_record->target_nonce,
+        .challenge_digest = approval_record->challenge_digest,
+        .selected_key = approval_record->selected_key,
+        .signature = bytes("hardware-approval-signature"),
+        .user_present = true,
+        .user_verified = true,
+    };
+    const privilege::StatusOutcome execution{
+        .request_id = attestation.request_id,
+        .route_id = attestation.route_id,
+        .target_nonce = attestation.target_nonce,
+        .challenge_digest = approval.challenge_digest,
+        .outcome = privilege::Committed{},
+    };
+    const auto execution_record = privilege::encode_status_outcome(execution);
+    if (!execution_record.has_value()) {
+        return std::nullopt;
+    }
+    return Fixture{
+        .invocation = invocation,
+        .attestation = std::move(attestation),
+        .origin_record = *origin_record,
+        .origin_signature = bytes("requester-origin-signature"),
+        .challenge = challenge,
+        .signed_challenge = signed_challenge,
+        .approval = approval,
+        .result = {.outcome = execution,
+                   .record = *execution_record,
+                   .signature = bytes("target-execution-signature"),
+                   .signer = challenge.target},
+    };
+}
+
+[[nodiscard]] auto round_trips_closed_operation_set() -> bool {
+    const auto source = fixture();
+    if (!source.has_value()) {
+        return false;
+    }
+    const privilege::TargetPrepareWireRequest prepare{
+        .invocation = source->invocation,
+        .attestation = source->attestation,
+        .origin_record = source->origin_record,
+        .origin_signature = source->origin_signature,
+    };
+    const privilege::TargetApproveWireRequest approve{.approval = source->approval};
+    const privilege::TargetCancelWireRequest cancel{.request_id = source->attestation.request_id};
+    const privilege::TargetActiveResultWireRequest active{.request_id = source->attestation.request_id};
+    const auto prepare_frame = privilege::encode_target_exchange_wire_request(prepare);
+    const auto approve_frame = privilege::encode_target_exchange_wire_request(approve);
+    const auto cancel_frame = privilege::encode_target_exchange_wire_request(cancel);
+    const auto active_frame = privilege::encode_target_exchange_wire_request(active);
+    const auto decoded_prepare = prepare_frame.has_value()
+                                     ? privilege::decode_target_exchange_wire_request(*prepare_frame, {})
+                                     : privilege::Result<privilege::TargetExchangeWireRequest>{
+                                           std::unexpected{prepare_frame.error()}};
+    const auto decoded_approve = approve_frame.has_value()
+                                     ? privilege::decode_target_exchange_wire_request(*approve_frame, {})
+                                     : privilege::Result<privilege::TargetExchangeWireRequest>{
+                                           std::unexpected{approve_frame.error()}};
+    const auto decoded_cancel = cancel_frame.has_value()
+                                    ? privilege::decode_target_exchange_wire_request(*cancel_frame, {})
+                                    : privilege::Result<privilege::TargetExchangeWireRequest>{
+                                          std::unexpected{cancel_frame.error()}};
+    const auto decoded_active = active_frame.has_value()
+                                    ? privilege::decode_target_exchange_wire_request(*active_frame, {})
+                                    : privilege::Result<privilege::TargetExchangeWireRequest>{
+                                          std::unexpected{active_frame.error()}};
+    const auto prepare_response = privilege::encode_target_exchange_wire_response(
+        privilege::TargetExchangeWireResponse{privilege::TargetPrepareWireSuccess{
+            .challenge = source->signed_challenge}});
+    const auto approved_response = privilege::encode_target_exchange_wire_response(
+        privilege::TargetExchangeWireResponse{privilege::TargetApproveWireSuccess{
+            .result = source->result}});
+    const auto cancel_response = privilege::encode_target_exchange_wire_response(
+        privilege::TargetExchangeWireResponse{privilege::TargetCancelWireSuccess{.result = source->result}});
+    const auto active_response = privilege::encode_target_exchange_wire_response(
+        privilege::TargetExchangeWireResponse{privilege::TargetActiveResultWireSuccess{.result = source->result}});
+    const auto decoded_prepare_response =
+        prepare_response.has_value()
+            ? privilege::decode_target_exchange_wire_response(
+                  *prepare_response, {}, privilege::TargetExchangeOperation::prepare)
+            : privilege::Result<privilege::TargetExchangeWireResponse>{
+                  std::unexpected{prepare_response.error()}};
+    const auto decoded_approved_response =
+        approved_response.has_value()
+            ? privilege::decode_target_exchange_wire_response(
+                  *approved_response, {}, privilege::TargetExchangeOperation::approve)
+            : privilege::Result<privilege::TargetExchangeWireResponse>{
+                  std::unexpected{approved_response.error()}};
+    const auto *const decoded_signed_challenge =
+        decoded_prepare_response.has_value()
+            ? std::get_if<privilege::TargetPrepareWireSuccess>(&*decoded_prepare_response)
+            : nullptr;
+    const auto *const decoded_signed_result =
+        decoded_approved_response.has_value()
+            ? std::get_if<privilege::TargetApproveWireSuccess>(&*decoded_approved_response)
+            : nullptr;
+    return check(prepare_frame.has_value() && privilege::is_target_exchange_wire_request(*prepare_frame),
+                 "prepare has PTXQ magic") &&
+           check(decoded_prepare.has_value() &&
+                     std::holds_alternative<privilege::TargetPrepareWireRequest>(*decoded_prepare),
+                 "prepare round trips canonical PIV and POR") &&
+           check(decoded_approve.has_value() &&
+                     std::get<privilege::TargetApproveWireRequest>(*decoded_approve)
+                             .approval.signature == source->approval.signature,
+                 "approve retains complete approval signature") &&
+           check(decoded_cancel.has_value() &&
+                     std::get<privilege::TargetCancelWireRequest>(*decoded_cancel).request_id.value ==
+                         source->attestation.request_id.value,
+                 "cancel retains exact request id") &&
+           check(decoded_active.has_value() &&
+                     std::get<privilege::TargetActiveResultWireRequest>(*decoded_active)
+                             .request_id.value == source->attestation.request_id.value,
+                 "active-result retains exact request id") &&
+           check(prepare_response.has_value() &&
+                     privilege::is_target_exchange_wire_response(*prepare_response),
+                 "prepare response has PTXA magic") &&
+           check(decoded_signed_challenge != nullptr &&
+                     decoded_signed_challenge->challenge.origin_record == source->origin_record &&
+                     decoded_signed_challenge->challenge.origin_signature == source->origin_signature,
+                 "prepare response retains signed ChallengeV2 and POR sidecar") &&
+           check(decoded_signed_result != nullptr &&
+                     decoded_signed_result->result.record == source->result.record &&
+                     decoded_signed_result->result.signer.pinned_key ==
+                         source->challenge.target.pinned_key,
+                 "approve response retains target-signed execution state") &&
+           check(cancel_response.has_value() && active_response.has_value(),
+                 "closed cancellation and active-result responses encode");
+}
+
+[[nodiscard]] auto rejects_untrusted_or_malformed_transport() -> bool {
+    const auto source = fixture();
+    if (!source.has_value()) {
+        return false;
+    }
+    const auto request = privilege::encode_target_exchange_wire_request(
+        privilege::TargetExchangeWireRequest{privilege::TargetPrepareWireRequest{
+            .invocation = source->invocation,
+            .attestation = source->attestation,
+            .origin_record = source->origin_record,
+            .origin_signature = source->origin_signature}});
+    const auto response = privilege::encode_target_exchange_wire_response(
+        privilege::TargetExchangeWireResponse{privilege::TargetApproveWireSuccess{.result = source->result}});
+    if (!request.has_value() || !response.has_value()) {
+        return false;
+    }
+    auto truncated_request = *request;
+    truncated_request.pop_back();
+    auto trailing_request = *request;
+    trailing_request.push_back(std::byte{});
+    auto unknown_request = *request;
+    unknown_request[5U] = std::byte{0x7FU};
+    auto oversized_request = *request;
+    oversized_request.resize(privilege::Limits::maximum_frame_bytes + 1U);
+    auto truncated_response = *response;
+    truncated_response.pop_back();
+    auto trailing_response = *response;
+    trailing_response.push_back(std::byte{});
+    auto unknown_response = *response;
+    unknown_response[5U] = std::byte{0x7FU};
+    const privilege::TargetExchangePacketMetadata descriptors{.received_file_descriptors = 1U};
+    const privilege::TargetExchangePacketMetadata packet_truncated{.packet_truncated = true};
+    const privilege::TargetExchangePacketMetadata control_truncated{.control_truncated = true};
+    auto missing_signature = source->approval;
+    missing_signature.signature.clear();
+    auto unknown_request_id = source->result.outcome;
+    unknown_request_id.request_id.value = filled<16U>(101U);
+    const auto unknown_result = privilege::encode_status_outcome(unknown_request_id);
+    const auto signed_refusal = privilege::encode_target_exchange_wire_response(
+        privilege::TargetExchangeWireResponse{privilege::TargetExchangeWireRefusal{
+            .operation = privilege::TargetExchangeOperation::cancel, .error = privilege::Error::cancelled}});
+    const auto decoded_refusal =
+        signed_refusal.has_value()
+            ? privilege::decode_target_exchange_wire_response(
+                  *signed_refusal, {}, privilege::TargetExchangeOperation::cancel)
+            : privilege::Result<privilege::TargetExchangeWireResponse>{
+                  std::unexpected{signed_refusal.error()}};
+    const auto *const refusal = decoded_refusal.has_value()
+                                    ? std::get_if<privilege::TargetExchangeWireRefusal>(&*decoded_refusal)
+                                    : nullptr;
+    return check(!privilege::decode_target_exchange_wire_request(truncated_request, {}).has_value(),
+                 "truncated request refuses") &&
+           check(!privilege::decode_target_exchange_wire_request(trailing_request, {}).has_value(),
+                 "trailing scope, caller, or key-path bytes refuse") &&
+           check(!privilege::decode_target_exchange_wire_request(unknown_request, {}).has_value(),
+                 "unknown request operation refuses") &&
+           check(!privilege::decode_target_exchange_wire_request(oversized_request, {}).has_value(),
+                 "oversized request refuses") &&
+           check(!privilege::decode_target_exchange_wire_request(*request, descriptors).has_value(),
+                 "request file descriptors refuse") &&
+           check(!privilege::decode_target_exchange_wire_request(*request, packet_truncated)
+                      .has_value(),
+                 "packet truncation metadata refuses") &&
+           check(!privilege::decode_target_exchange_wire_request(*request, control_truncated)
+                      .has_value(),
+                 "control truncation metadata refuses") &&
+           check(!privilege::encode_target_exchange_wire_request(
+                      privilege::TargetExchangeWireRequest{
+                          privilege::TargetApproveWireRequest{.approval = missing_signature}})
+                      .has_value(),
+                 "approval without its detached signature refuses") &&
+           check(!privilege::decode_target_exchange_wire_response(truncated_response, {},
+                                                                  privilege::TargetExchangeOperation::approve)
+                      .has_value(),
+                 "truncated response refuses") &&
+           check(!privilege::decode_target_exchange_wire_response(trailing_response, {},
+                                                                  privilege::TargetExchangeOperation::approve)
+                      .has_value(),
+                 "trailing response refuses") &&
+           check(!privilege::decode_target_exchange_wire_response(unknown_response, {},
+                                                                  privilege::TargetExchangeOperation::approve)
+                      .has_value(),
+                 "unknown response operation refuses") &&
+           check(!privilege::decode_target_exchange_wire_response(*response, descriptors,
+                                                                  privilege::TargetExchangeOperation::approve)
+                      .has_value(),
+                 "response file descriptors refuse") &&
+           check(!privilege::decode_target_exchange_wire_response(*response, packet_truncated,
+                                                                  privilege::TargetExchangeOperation::approve)
+                      .has_value(),
+                 "response packet truncation metadata refuses") &&
+           check(!privilege::decode_target_exchange_wire_response(*response, control_truncated,
+                                                                  privilege::TargetExchangeOperation::approve)
+                      .has_value(),
+                 "response control truncation metadata refuses") &&
+           check(!privilege::decode_target_exchange_wire_response(*response, {},
+                                                                  privilege::TargetExchangeOperation::cancel)
+                      .has_value(),
+                 "operation confusion refuses") &&
+           check(unknown_result.has_value() && *unknown_result != source->result.record,
+                 "execution records distinguish request ids") &&
+           check(refusal != nullptr && refusal->error == privilege::Error::cancelled,
+                 "typed refusal preserves requested operation");
+}
+
+} // namespace
+
+auto main() -> int {
+    return round_trips_closed_operation_set() && rejects_untrusted_or_malformed_transport() ? 0 : 1;
+}
