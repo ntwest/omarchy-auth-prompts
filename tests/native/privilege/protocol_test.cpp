@@ -118,6 +118,29 @@ auto hex(const privilege::Bytes &data) -> std::string {
     return document.substr(begin, end - begin);
 }
 
+[[nodiscard]] auto invocation_digest_is_canonical(const privilege::Invocation &original) -> bool {
+    constexpr std::string_view golden{
+        "5a1b74b836bce0492478c71b105ca5a0783cd1999a7efcb8fcdbd71b5e1740b5"};
+    const auto digest = privilege::invocation_digest(original);
+    if (!digest.has_value() || hex(digest->value) != golden) {
+        return false;
+    }
+    auto changed = original;
+    changed.output_recipient.uid = 1'001U;
+    const auto changed_digest = privilege::invocation_digest(changed);
+    if (!changed_digest.has_value() || changed_digest->value == digest->value) {
+        return false;
+    }
+    auto malformed = original;
+    malformed.executable.path.clear();
+    if (privilege::invocation_digest(malformed).has_value()) {
+        return false;
+    }
+    auto unsupported_stdin = original;
+    unsupported_stdin.stdin_policy = static_cast<privilege::StdinPolicy>(1U);
+    return !privilege::invocation_digest(unsupported_stdin).has_value();
+}
+
 } // namespace
 
 auto main() -> int {
@@ -198,23 +221,7 @@ auto main() -> int {
         empty_decoded->invocation.argv != empty_argument.invocation.argv) {
         return 1;
     }
-    constexpr std::string_view invocation_digest_golden{
-        "5a1b74b836bce0492478c71b105ca5a0783cd1999a7efcb8fcdbd71b5e1740b5"};
-    const auto invocation_digest = privilege::invocation_digest(original.invocation);
-    if (!invocation_digest.has_value() ||
-        hex(invocation_digest->value) != invocation_digest_golden) {
-        return 1;
-    }
-    auto changed_invocation = original.invocation;
-    changed_invocation.output_recipient.uid = 1'001U;
-    const auto changed_invocation_digest = privilege::invocation_digest(changed_invocation);
-    if (!changed_invocation_digest.has_value() ||
-        changed_invocation_digest->value == invocation_digest->value) {
-        return 1;
-    }
-    auto malformed_invocation = original.invocation;
-    malformed_invocation.executable.path.clear();
-    if (privilege::invocation_digest(malformed_invocation).has_value()) {
+    if (!invocation_digest_is_canonical(original.invocation)) {
         return 1;
     }
 

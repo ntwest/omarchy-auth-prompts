@@ -150,7 +150,8 @@ void append_u64(Bytes &output, std::uint64_t value) {
 }
 
 [[nodiscard]] auto invocation_is_valid(const Invocation &invocation) -> bool {
-    if (invocation.argv.empty() || invocation.argv.size() > Limits::maximum_arguments ||
+    if (invocation.stdin_policy != StdinPolicy::closed || invocation.argv.empty() ||
+        invocation.argv.size() > Limits::maximum_arguments ||
         !field_is_valid(invocation.executable.path) ||
         !field_is_valid(invocation.executable.file_identity) ||
         !field_is_valid(invocation.working_directory) ||
