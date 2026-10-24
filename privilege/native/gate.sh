@@ -17,6 +17,8 @@ readonly policy_image="${source_dir}/policy_image.cpp"
 readonly authority_instance="${source_dir}/authority_instance.cpp"
 readonly protocol_test="${repository_dir}/tests/native/privilege/protocol_test.cpp"
 readonly protocol="${source_dir}/protocol.cpp"
+readonly status_protocol="${source_dir}/status_protocol.cpp"
+readonly status_protocol_test="${repository_dir}/tests/native/privilege/status_protocol_test.cpp"
 readonly outcomes="${source_dir}/outcomes.cpp"
 readonly outcomes_test="${repository_dir}/tests/native/privilege/outcomes_test.cpp"
 readonly scope="${source_dir}/scope.cpp"
@@ -54,7 +56,8 @@ run_format() {
         "${source_dir}/types.hpp" "${source_dir}/policy_image.hpp" \
         "${source_dir}/authority_instance.hpp" "${policy_image}" "${authority_instance}" \
         "${policy_suite}" "${pending_auth_agent}" \
-        "${source_dir}/protocol.hpp" "${protocol}" "${types_test}" "${policy_test}" \
+        "${source_dir}/protocol.hpp" "${protocol}" "${source_dir}/status_protocol.hpp" \
+        "${status_protocol}" "${status_protocol_test}" "${types_test}" "${policy_test}" \
         "${protocol_test}" "${source_dir}/outcomes.hpp" "${outcomes}" "${outcomes_test}" \
         "${source_dir}/scope.hpp" "${scope}" "${scope_suite}" "${scope_test}" \
         "${authority_suite}" "${callback_suite}" "${authority_marker_test}" "${scope_outcome_marker_test}" \
@@ -73,7 +76,8 @@ run_lint() {
     run-clang-tidy -p "${build_dir}" -quiet -config-file "${tidy_config}" \
         -warnings-as-errors='*' "${policy_image}" "${authority_instance}" "${types_test}" \
         "${policy_test}" "${policy_suite}" "${pending_auth_agent}" "${protocol}" \
-        "${protocol_test}" "${outcomes}" "${outcomes_test}" "${scope}" "${scope_suite}" \
+        "${protocol_test}" "${status_protocol}" "${status_protocol_test}" "${outcomes}" \
+        "${outcomes_test}" "${scope}" "${scope_suite}" \
         "${scope_test}" "${authority_suite}" "${callback_suite}" "${authority_marker_test}" \
         "${scope_outcome_marker_test}" \
         "${launcher}" "${offline_verifier}" "${launcher_test}" "${polkit_agent}" "${polkit_agent_test}" \

@@ -40,6 +40,13 @@ target_include_directories(omarchy_privilege_protocol PUBLIC "${CMAKE_CURRENT_SO
 target_compile_features(omarchy_privilege_protocol PUBLIC cxx_std_23)
 set_target_properties(omarchy_privilege_protocol PROPERTIES CXX_EXTENSIONS OFF)
 
+add_library(omarchy_privilege_status_protocol "${CMAKE_CURRENT_SOURCE_DIR}/status_protocol.cpp")
+add_library(omarchy::privilege_status_protocol ALIAS omarchy_privilege_status_protocol)
+target_link_libraries(omarchy_privilege_status_protocol PUBLIC omarchy::privilege_types)
+target_include_directories(omarchy_privilege_status_protocol PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
+target_compile_features(omarchy_privilege_status_protocol PUBLIC cxx_std_23)
+set_target_properties(omarchy_privilege_status_protocol PROPERTIES CXX_EXTENSIONS OFF)
+
 add_library(omarchy_privilege_outcomes "${CMAKE_CURRENT_SOURCE_DIR}/outcomes.cpp")
 add_library(omarchy::privilege_outcomes ALIAS omarchy_privilege_outcomes)
 target_link_libraries(omarchy_privilege_outcomes PUBLIC omarchy::privilege_types)
@@ -137,6 +144,12 @@ add_executable(privilege_protocol_test
 target_link_libraries(privilege_protocol_test PRIVATE omarchy::privilege_protocol)
 set_target_properties(privilege_protocol_test PROPERTIES CXX_EXTENSIONS OFF)
 
+add_executable(privilege_status_protocol_test
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../tests/native/privilege/status_protocol_test.cpp"
+)
+target_link_libraries(privilege_status_protocol_test PRIVATE omarchy::privilege_status_protocol)
+set_target_properties(privilege_status_protocol_test PROPERTIES CXX_EXTENSIONS OFF)
+
 add_executable(privilege_outcomes_test
     "${CMAKE_CURRENT_SOURCE_DIR}/../../tests/native/privilege/outcomes_test.cpp"
 )
@@ -216,12 +229,12 @@ target_link_options(privilege_broker_executor_test PRIVATE "-Wl,--wrap=syscall" 
 set_target_properties(privilege_broker_executor_test PROPERTIES CXX_EXTENSIONS OFF)
 
 if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
-    foreach(target omarchy_privilege_policy omarchy_privilege_protocol omarchy_privilege_outcomes
+    foreach(target omarchy_privilege_policy omarchy_privilege_protocol omarchy_privilege_status_protocol omarchy_privilege_outcomes
                    omarchy_privilege_scope omarchy_privilege_broker omarchy_privilege_broker_wire
                    omarchy_privilege_broker_server omarchy_privilege_broker_executor
                    omarchy_privilege_broker_service
                    omarchy_privilege_launcher privilege_types_test
-                   privilege_policy_image_test privilege_policy_suite privilege_protocol_test
+                   privilege_policy_image_test privilege_policy_suite privilege_protocol_test privilege_status_protocol_test
                    privilege_pending_auth_agent privilege_outcomes_test privilege_scope_suite
                    privilege_scope_test privilege_authority_suite privilege_callback_suite
                    privilege_launcher_test privilege_polkit_agent_test privilege_authority_marker_test
@@ -247,12 +260,12 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
 endif()
 
 if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
-    foreach(target omarchy_privilege_policy omarchy_privilege_protocol omarchy_privilege_outcomes
+    foreach(target omarchy_privilege_policy omarchy_privilege_protocol omarchy_privilege_status_protocol omarchy_privilege_outcomes
                    omarchy_privilege_scope omarchy_privilege_broker omarchy_privilege_broker_wire
                    omarchy_privilege_broker_server omarchy_privilege_broker_executor
                    omarchy_privilege_broker_service
                    omarchy_privilege_launcher privilege_types_test
-                   privilege_policy_image_test privilege_policy_suite privilege_protocol_test
+                   privilege_policy_image_test privilege_policy_suite privilege_protocol_test privilege_status_protocol_test
                    privilege_pending_auth_agent privilege_outcomes_test privilege_scope_suite
                    privilege_scope_test privilege_authority_suite privilege_callback_suite
                    privilege_launcher_test privilege_polkit_agent_test privilege_authority_marker_test
@@ -267,6 +280,7 @@ if(BUILD_TESTING)
     add_test(NAME privilege_types_test COMMAND privilege_types_test)
     add_test(NAME privilege_policy_image_test COMMAND privilege_policy_image_test)
     add_test(NAME privilege_protocol_test COMMAND privilege_protocol_test)
+    add_test(NAME privilege_status_protocol_test COMMAND privilege_status_protocol_test)
     add_test(NAME privilege_outcomes_test COMMAND privilege_outcomes_test)
     add_test(NAME privilege_scope_test COMMAND privilege_scope_test)
     add_test(NAME privilege_launcher_test COMMAND privilege_launcher_test)
