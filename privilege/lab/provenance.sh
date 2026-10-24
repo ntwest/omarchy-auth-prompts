@@ -28,6 +28,61 @@ policy_seed_paths=(
     "policy-transition"
 )
 
+crypto_input_paths=()
+crypto_seed_paths=()
+crypto_stage_pairs=()
+
+lab_init_crypto_paths() {
+    local repo path relative staged source_root
+    repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd -P) || return 1
+    source_root="$repo/.seat-agent-build/upstream/openssh-10.6p1"
+    test -d "$source_root" && test ! -L "$source_root" || return 1
+    test -z "$(find "$source_root" "$repo/privilege/crypto" "$repo/tests/fixtures" -type l -print -quit)" || return 1
+    local source_digest
+    source_digest=$(cd "$source_root" && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum) || return 1
+    test "${source_digest%% *}" = 47f321096c6163850d5b0827810b8cde8f98e2ab16f329503f8f18959e02f07e || return 1
+    crypto_input_paths=(
+        privilege/lab/guest-run.sh privilege/lab/run.sh privilege/lab/prepare.sh
+        privilege/lab/provenance.sh privilege/lab/reviewed-artifacts.lock.json
+        privilege/lab/image.lock privilege/lab/arch-boxes.asc
+        privilege/protocol-v1.json lib/privilege_protocol.py
+        tests/test_privilege_protocol.py tests/test_privilege_crypto.py
+        tests/privilege_lab.py tests/test_privilege_lab.py tests/test_privilege_composite.py
+    )
+    crypto_seed_paths=(
+        guest-run.sh
+        repository/privilege/protocol-v1.json
+        repository/lib/privilege_protocol.py
+        repository/tests/test_privilege_protocol.py
+        repository/tests/test_privilege_crypto.py
+    )
+    crypto_stage_pairs=(
+        privilege/lab/guest-run.sh\|guest-run.sh
+        privilege/protocol-v1.json\|repository/privilege/protocol-v1.json
+        lib/privilege_protocol.py\|repository/lib/privilege_protocol.py
+        tests/test_privilege_protocol.py\|repository/tests/test_privilege_protocol.py
+        tests/test_privilege_crypto.py\|repository/tests/test_privilege_crypto.py
+    )
+    local -a files=()
+    mapfile -d '' -t files < <(
+        find "$repo/privilege/crypto" "$repo/tests/fixtures" "$source_root" -type f -print0 | LC_ALL=C sort -z
+    )
+    for path in "${files[@]}"; do
+        relative=${path#"$repo"/}
+        case $relative in
+            privilege/crypto/*) staged="repository/$relative" ;;
+            tests/fixtures/*) staged="repository/$relative" ;;
+            .seat-agent-build/upstream/openssh-10.6p1/*)
+                staged="${relative#.seat-agent-build/upstream/}" ;;
+            *) return 1 ;;
+        esac
+        crypto_input_paths+=("$relative")
+        crypto_seed_paths+=("$staged")
+        crypto_stage_pairs+=("$relative|$staged")
+    done
+    test "${#crypto_seed_paths[@]}" -gt 800
+}
+
 policy_record_inputs() (
     set -euo pipefail
     cd -- "$1"
@@ -294,6 +349,7 @@ lab_record_inputs() (
     local suite=$1 repo=$2 output=$3 path
     local -a paths
     case $suite in
+        crypto) lab_init_crypto_paths; paths=("${crypto_input_paths[@]}") ;;
         scope) paths=("${scope_input_paths[@]}") ;;
         scope-attacks) paths=("${scope_attacks_input_paths[@]}") ;;
         authority) paths=("${authority_input_paths[@]}") ;;
@@ -320,6 +376,7 @@ lab_verify_inputs() (
     local suite=$1 repo=$2 manifest=$3 path
     local -a paths
     case $suite in
+        crypto) lab_init_crypto_paths; paths=("${crypto_input_paths[@]}") ;;
         scope) paths=("${scope_input_paths[@]}") ;;
         scope-attacks) paths=("${scope_attacks_input_paths[@]}") ;;
         authority) paths=("${authority_input_paths[@]}") ;;
@@ -346,6 +403,7 @@ lab_record_seed() (
     local suite=$1 directory=$2 output=$3 path
     local -a paths
     case $suite in
+        crypto) paths=("${crypto_seed_paths[@]}") ;;
         scope) paths=("${scope_seed_paths[@]}") ;;
         scope-attacks) paths=("${scope_attacks_seed_paths[@]}") ;;
         authority) paths=("${authority_seed_paths[@]}") ;;
@@ -372,6 +430,7 @@ lab_verify_seed() (
     local suite=$1 directory=$2 manifest=$3 path
     local -a paths
     case $suite in
+        crypto) paths=("${crypto_seed_paths[@]}") ;;
         scope) paths=("${scope_seed_paths[@]}") ;;
         scope-attacks) paths=("${scope_attacks_seed_paths[@]}") ;;
         authority) paths=("${authority_seed_paths[@]}") ;;
@@ -398,6 +457,7 @@ lab_verify_staged() (
     local suite=$1 frozen_manifest=$2 seed_dir=$3 pair original staged expected actual
     local -a pairs
     case $suite in
+        crypto) pairs=("${crypto_stage_pairs[@]}") ;;
         policy) pairs=("${policy_stage_pairs[@]}") ;;
         scope) pairs=("${scope_stage_pairs[@]}") ;;
         scope-attacks) pairs=("${scope_attacks_stage_pairs[@]}") ;;

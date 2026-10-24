@@ -240,6 +240,10 @@ bootstrap_from_seed() {
     if [[ $suite == policy ]]; then
         policy_verify_installed
         emit "policy_seed_installed_verified"
+    elif [[ $suite == crypto ]]; then
+        crypto_verify_installed
+        crypto_verify_built_artifacts /opt/omarchy-privilege-crypto
+        emit "crypto_seed_installed_reverified"
     elif [[ $suite == scope || $suite == scope-attacks || $suite == authority || $suite == authority-one || $suite == authority-callbacks || $suite == authority-admission || $suite == authority-lifecycle || $suite == authority-timing || $suite == authority-seat-loss || $suite == authority-multiple || $suite == authority-seat-death || $suite == authority-reverse ]]; then
         native_verify_installed "$suite"
         emit "${suite//-/_}_seed_installed_reverified"
@@ -992,6 +996,14 @@ policy_source_directories() {
 
 stage_crypto_from_seed() {
     local seed_mount=$1 staged_root=/opt/omarchy-privilege-crypto source expected actual
+    local source_manifest_hash seed_manifest_hash
+    test -f "$seed_mount/crypto-source.sha256"
+    test -f "$seed_mount/crypto-seed.sha256"
+    test "$(wc -l <"$seed_mount/crypto-seed.sha256")" -gt 800
+    (cd "$seed_mount" && sha256sum --check --status crypto-seed.sha256)
+    test "$(sha256sum "$0" | awk '{print $1}')" = "$(sha256sum "$seed_mount/guest-run.sh" | awk '{print $1}')"
+    source_manifest_hash=$(sha256sum "$seed_mount/crypto-source.sha256" | awk '{print $1}')
+    seed_manifest_hash=$(sha256sum "$seed_mount/crypto-seed.sha256" | awk '{print $1}')
     source="$staged_root/openssh-10.6p1"
     expected=47f321096c6163850d5b0827810b8cde8f98e2ab16f329503f8f18959e02f07e
     rm -rf -- "$staged_root"
@@ -1002,6 +1014,60 @@ stage_crypto_from_seed() {
     actual=$(cd "$source" && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum)
     test "${actual%% *}" = "$expected"
     chown -R root:root "$staged_root"
+    install --mode 0600 "$seed_mount/crypto-seed.sha256" /run/omarchy-privilege-lab-crypto-seed.sha256
+    crypto_verify_installed
+    emit "crypto_source_manifest_sha256=$source_manifest_hash"
+    emit "crypto_seed_manifest_sha256=$seed_manifest_hash"
+    emit "crypto_seed_installed_verified"
+}
+
+crypto_verify_installed() {
+    local manifest=/run/omarchy-privilege-lab-crypto-seed.sha256
+    local line digest name installed count=0
+    test -f "$manifest" && test ! -L "$manifest"
+    while IFS= read -r line; do
+        [[ $line =~ ^([0-9a-f]{64})\ \ ([A-Za-z0-9_./-]+)$ ]] || return 1
+        digest=${BASH_REMATCH[1]}
+        name=${BASH_REMATCH[2]}
+        case $name in
+            guest-run.sh) installed=/usr/local/libexec/omarchy-privilege-lab-guest ;;
+            repository/*) installed="/opt/omarchy-privilege-crypto/${name#repository/}" ;;
+            openssh-10.6p1/*) installed="/opt/omarchy-privilege-crypto/$name" ;;
+            *) return 1 ;;
+        esac
+        [[ $name != *..* ]]
+        test -f "$installed" && test ! -L "$installed"
+        test "$(sha256sum "$installed" | awk '{print $1}')" = "$digest"
+        ((count += 1))
+    done <"$manifest"
+    test "$count" -gt 800
+}
+
+crypto_verify_built_artifacts() {
+    local root=$1 mode output manifest line digest name count
+    local -A seen=()
+    for mode in proof production; do
+        output="$root/.privilege-build/crypto/guest-$mode"
+        manifest="$output/artifacts.sha256"
+        test -f "$manifest" && test ! -L "$manifest"
+        count=0
+        seen=()
+        while IFS= read -r line; do
+            [[ $line =~ ^([0-9a-f]{64})\ \ (/[^[:space:]]+)$ ]] || return 1
+            digest=${BASH_REMATCH[1]}
+            name=${BASH_REMATCH[2]}
+            case $name in
+                "$output"/privilege-sign|"$output"/privilege-verify|"$output"/privilege-broker-sign|"$output"/manifest.json) ;;
+                *) return 1 ;;
+            esac
+            [[ ! ${seen[$name]+present} ]] || return 1
+            seen[$name]=1
+            test -f "$name" && test ! -L "$name"
+            test "$(sha256sum "$name" | awk '{print $1}')" = "$digest"
+            ((count += 1))
+        done <"$manifest"
+        test "$count" -eq 4 && test "${#seen[@]}" -eq 4
+    done
 }
 
 stage_policy_from_seed() {
@@ -1372,13 +1438,39 @@ EOF
 crypto() {
     require_lab_guest
     test -f /var/lib/omarchy-privilege-lab-prepared
-    if ! OMARCHY_PRIVILEGE_CRYPTO_ROOT=/opt/omarchy-privilege-crypto \
+    local output=/run/omarchy-privilege-lab-crypto-output
+    local status marker expected line last_check=none
+    local -a checks=(
+        only_up_and_uv_together_accepted invalid_shortened_utf8_before_pin
+        enrolled_sk_application_verified modified_bound_invocation_refused
+        broker_role_and_purpose_separated proof_provider_manifest_accepted
+        production_manifest_rejects_proof_provider verifier_never_opens_authenticator
+    )
+    install --mode 0600 /dev/null "$output"
+    status=0
+    OMARCHY_PRIVILEGE_CRYPTO_ROOT=/opt/omarchy-privilege-crypto \
         OMARCHY_PRIVILEGE_CRYPTO_SOURCE=/opt/omarchy-privilege-crypto/openssh-10.6p1 \
-        /opt/omarchy-privilege-crypto/privilege/crypto/crypto_suite.sh; then
-        cat /opt/omarchy-privilege-crypto/.privilege-build/crypto/guest-production/configure.log >&2 || true
-        cat /opt/omarchy-privilege-crypto/.privilege-build/crypto/guest-production/build.log >&2 || true
+        /opt/omarchy-privilege-crypto/privilege/crypto/crypto_suite.sh >"$output" 2>&1 || status=$?
+    if [[ $status -ne 0 ]]; then
+        for marker in "${checks[@]}"; do
+            if grep -Fqx -- "OMARCHY_PRIVILEGE_LAB $marker passed" "$output"; then
+                last_check=$marker
+            fi
+        done
+        printf 'crypto suite failed exit=%s last_check=%s\n' "$status" "$last_check" >&2
         return 1
     fi
+    crypto_verify_built_artifacts /opt/omarchy-privilege-crypto
+    for marker in "${checks[@]}"; do
+        expected="OMARCHY_PRIVILEGE_LAB $marker passed"
+        test "$(grep -Fxc -- "$expected" "$output")" -eq 1
+    done
+    test "$(grep -Ec '^OMARCHY_PRIVILEGE_LAB [a-z_]+ passed$' "$output")" -eq "${#checks[@]}"
+    emit "crypto_assertion_relay_begin"
+    for marker in "${checks[@]}"; do
+        line="crypto_assertion $marker passed"
+        emit "$line"
+    done
     emit "crypto passed"
 }
 

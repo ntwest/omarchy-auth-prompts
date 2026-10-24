@@ -221,6 +221,11 @@ _POLICY_EVIDENCE_HASH_FIELDS = {
     "previous_boot_identity",
     "current_boot_identity",
 }
+_CRYPTO_EVIDENCE_FIELDS = _EVIDENCE_FIELDS | {
+    "crypto_source_manifest_sha256",
+    "crypto_seed_manifest_sha256",
+    "crypto_seed_iso_sha256",
+}
 _AUTHORITY_EVIDENCE_FIELDS = _EVIDENCE_FIELDS | {
     "authority_source_manifest_sha256",
     "authority_seed_manifest_sha256",
@@ -294,6 +299,9 @@ _REVERSE_EVIDENCE_FIELDS = _EVIDENCE_FIELDS | {
     "authority_reverse_public_key_sha256",
 }
 _PROOF_EVIDENCE_HASH_FIELDS = {
+    "crypto_source_manifest_sha256",
+    "crypto_seed_manifest_sha256",
+    "crypto_seed_iso_sha256",
     "authority_source_manifest_sha256",
     "authority_seed_manifest_sha256",
     "authority_seed_iso_sha256",
@@ -362,7 +370,7 @@ _SUITE_CHECKS = {
 }
 _SUITE_EVIDENCE_FIELDS = {
     "bootstrap": _EVIDENCE_FIELDS,
-    "crypto": _EVIDENCE_FIELDS,
+    "crypto": _CRYPTO_EVIDENCE_FIELDS,
     "policy": _POLICY_EVIDENCE_FIELDS,
     "authority": _AUTHORITY_EVIDENCE_FIELDS,
     "authority-one": _AUTHORITY_ONE_EVIDENCE_FIELDS,
@@ -911,13 +919,21 @@ def _verify_guest_records(path: Path, suite: str, checks: tuple[str, ...],
         f"{prefix}_seed_installed_verified": boots if suite == "policy" else 1,
         f"{suite} passed": 1,
     }
-    if suite != "policy":
+    if suite == "crypto":
+        expected[f"{prefix}_seed_installed_reverified"] = 1
+        expected["crypto_assertion_relay_begin"] = 1
+        expected.update({f"crypto_assertion {check} passed": 1 for check in checks})
+    elif suite != "policy":
         expected[f"{prefix}_seed_installed_reverified"] = 1
         expected["native_assertion_relay_begin"] = 2 if suite == "scope" else 1
         expected.update({f"native_assertion {check} passed": 1 for check in checks})
     if any(selected.count(item) != count for item, count in expected.items()):
         raise ValidationError("guest installed or native attestation is incomplete")
-    if suite != "policy":
+    if suite == "crypto":
+        assertions = [item for item in selected if item.startswith("crypto_assertion ")]
+        if set(assertions) != {f"crypto_assertion {check} passed" for check in checks}:
+            raise ValidationError("guest crypto assertion set is invalid")
+    elif suite != "policy":
         native = [item for item in selected if item.startswith("native_assertion ")]
         if set(native) != {f"native_assertion {check} passed" for check in checks}:
             raise ValidationError("guest native assertion set is invalid")
@@ -927,17 +943,26 @@ def _verify_iso_files(iso: Path, expected: Mapping[str, str]) -> None:
     if not _is_regular_file(iso):
         raise ValidationError("seed ISO is missing")
     with tempfile.TemporaryDirectory(prefix="proof-iso-", dir=iso.parent) as temporary:
+        (Path(temporary) / ".nobackup").touch()
+        extracted = Path(temporary) / "contents"
+        extracted.mkdir()
+        try:
+            result = subprocess.run(
+                ["xorriso", "-osirrox", "on", "-indev", str(iso),
+                 "-extract", "/", str(extracted)],
+                capture_output=True, check=False, timeout=120,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise ValidationError("seed ISO extraction is unavailable") from exc
+        if result.returncode != 0:
+            raise ValidationError("seed ISO extraction failed")
         for name, digest in expected.items():
-            destination = Path(temporary) / name.replace("/", "_")
-            try:
-                result = subprocess.run(
-                    ["xorriso", "-osirrox", "on", "-indev", str(iso),
-                     "-extract", f"/{name}", str(destination)],
-                    capture_output=True, check=False, timeout=30,
-                )
-            except (OSError, subprocess.TimeoutExpired) as exc:
-                raise ValidationError("seed ISO extraction is unavailable") from exc
-            if result.returncode != 0 or not _is_regular_file(destination) or _digest(destination) != digest:
+            destination = extracted
+            for component in Path(name).parts:
+                destination /= component
+                if destination.is_symlink():
+                    raise ValidationError(f"seed ISO has a linked path: {name}")
+            if not _is_regular_file(destination) or _digest(destination) != digest:
                 raise ValidationError(f"seed ISO differs from frozen seed: {name}")
 
 
@@ -992,7 +1017,7 @@ def validate_artifact_lock(repository: Path, inputs: tuple[ProofSuiteInputs, ...
 def validate_suite_snapshot(repository: Path, inputs: ProofSuiteInputs) -> SuiteSnapshot:
     """Recheck one saved guest run against current source, ISO, and guest attestations."""
     suite = inputs.suite
-    if suite not in _SUITE_CHECKS or suite in ("bootstrap", "crypto", "authority"):
+    if suite not in _SUITE_CHECKS or suite in ("bootstrap", "authority"):
         raise ValidationError("suite has no composite snapshot contract")
     reports = repository / ".privilege-build/reports"
     report_path = reports / f"{suite}.json"
@@ -1058,6 +1083,7 @@ COMPOSITE_SUITE_CHECKS = {suite: _SUITE_CHECKS[suite] for suite in _COMPOSITE_SU
 AUTHORITY_REQUIRED_CHECKS = _AUTHORITY_CHECKS
 _PROVENANCE_PREFIXES = {
     "policy": "policy",
+    "crypto": "crypto",
     "scope": "scope",
     "scope-attacks": "scope_attacks",
     "authority-one": "authority_one",
@@ -1154,7 +1180,8 @@ def _current_provenance_inputs(repository: Path, suite: str) -> ProofSuiteInputs
     prefix = _PROVENANCE_PREFIXES[suite]
     script = (
         'source "$1"; '
-        f'for item in "${{{prefix}_input_paths[@]}}"; do printf "source:%s\\n" "$item"; done; '
+        + ('lab_init_crypto_paths; ' if suite == "crypto" else '')
+        + f'for item in "${{{prefix}_input_paths[@]}}"; do printf "source:%s\\n" "$item"; done; '
         f'for item in "${{{prefix}_seed_paths[@]}}"; do printf "seed:%s\\n" "$item"; done; '
         f'for item in "${{{prefix}_stage_pairs[@]}}"; do printf "pair:%s\\n" "$item"; done'
     )
@@ -1202,6 +1229,18 @@ def _required_composite_inputs(inputs: ProofSuiteInputs) -> None:
     if inputs.suite == "policy":
         required_source = {".privilege-build/native/privilege_policy_suite"}
         required_seed = {"policy-suite", "pending-auth-agent", "policy-transition"}
+    elif inputs.suite == "crypto":
+        required_source = {
+            "privilege/crypto/crypto_suite.sh", "privilege/crypto/build.sh",
+            "privilege/crypto/upstream.lock", "tests/test_privilege_crypto.py",
+            "lib/privilege_protocol.py", ".seat-agent-build/upstream/openssh-10.6p1/ssh-sk.c",
+        }
+        required_seed = {
+            "repository/privilege/crypto/crypto_suite.sh",
+            "repository/privilege/crypto/build.sh", "repository/privilege/crypto/upstream.lock",
+            "repository/tests/test_privilege_crypto.py",
+            "repository/lib/privilege_protocol.py", "openssh-10.6p1/ssh-sk.c",
+        }
     elif inputs.suite in ("scope", "scope-attacks"):
         required_source = {".privilege-build/native/privilege_scope_suite"}
         required_seed = {"scope-suite"}
@@ -1295,7 +1334,7 @@ def validate_composite_proof(repository: Path, frozen_revision: str) -> Composit
     tracked = _tracked_source_paths(repository)
     current_inputs = tuple(
         _current_provenance_inputs(repository, suite)
-        for suite in _COMPOSITE_SUITES if suite != "crypto"
+        for suite in _COMPOSITE_SUITES
     )
     validate_artifact_lock(repository, current_inputs)
     inputs_by_suite = {inputs.suite: inputs for inputs in current_inputs}
@@ -1310,12 +1349,8 @@ def validate_composite_proof(repository: Path, frozen_revision: str) -> Composit
             previous = common.setdefault(field, report.evidence[field])
             if previous != report.evidence[field]:
                 raise ValidationError(f"guest runs disagree on common evidence: {field}")
-        if suite == "crypto":
-            # The Task 2 crypto report has no source/seed/ISO or installed binding.
-            # A future crypto-provenance checkpoint must produce those observations.
-            raise ValidationError("crypto report lacks source-to-seed and installed provenance")
         inputs = inputs_by_suite[suite]
-        if any(name not in tracked for name in inputs.source_paths if not name.startswith(".privilege-build/")):
+        if any(name not in tracked for name in inputs.source_paths if not name.startswith((".privilege-build/", ".seat-agent-build/"))):
             raise ValidationError("source closure contains a file outside the frozen revision")
         snapshot = validate_suite_snapshot(repository, inputs)
         source_manifest = reports / f"{suite}-inputs.sha256"

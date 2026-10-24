@@ -6,7 +6,7 @@ import hashlib
 import json
 import shutil
 import subprocess
-from typing import TYPE_CHECKING
+from pathlib import Path
 
 import pytest
 from privilege_lab import (
@@ -23,9 +23,6 @@ from privilege_lab import (
     validate_suite_snapshot,
 )
 
-if TYPE_CHECKING:
-    from pathlib import Path
-
 
 def _hash(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
@@ -36,9 +33,10 @@ def _manifest(path: Path, root: Path, names: tuple[str, ...]) -> None:
 
 
 def _write_iso(seed: Path, iso: Path) -> None:
+    paths = [f"{path.name}={path}" for path in seed.iterdir()]
     result = subprocess.run(
-        ["xorriso", "-as", "mkisofs", "-quiet", "-volid", "cidata", "-joliet", "-rock",
-         "-output", str(iso), *(str(path) for path in seed.iterdir())],
+        ["xorriso", "-as", "mkisofs", "-quiet", "-graft-points", "-volid", "cidata",
+         "-joliet", "-rock", "-output", str(iso), *paths],
         capture_output=True, check=False, text=True,
     )
     assert result.returncode == 0, result.stderr
@@ -289,3 +287,181 @@ def test_composite_report_explicitly_maps_pid_reuse_and_limits() -> None:
     assert any("not an integrated full-authority guest run" in limit for limit in output["limits"])
     with pytest.raises(ValidationError, match="incomplete"):
         CompositeProof("a" * 40, snapshots[1:], coverage, common).to_json()
+
+
+def _crypto_fixture(tmp_path: Path) -> tuple[Path, ProofSuiteInputs, Path, Path]:
+    repo, _, _, _, seed = _proof_fixture(tmp_path)
+    reports = repo / ".privilege-build/reports"
+    crypto_source = repo / "privilege/crypto/crypto_suite.sh"
+    crypto_source.parent.mkdir(parents=True)
+    crypto_source.write_bytes(b"crypto-suite-v1")
+    source_paths = (
+        "privilege/lab/guest-run.sh", "privilege/crypto/crypto_suite.sh",
+        "privilege/lab/reviewed-artifacts.lock.json",
+    )
+    seed_paths = ("guest-run.sh", "repository/privilege/crypto/crypto_suite.sh")
+    pairs = tuple(zip(source_paths[:2], seed_paths, strict=True))
+    staged = seed / seed_paths[1]
+    staged.parent.mkdir(parents=True)
+    staged.write_bytes(crypto_source.read_bytes())
+    spec = ProofSuiteInputs("crypto", source_paths, seed_paths, pairs)
+    source_manifest = reports / "crypto-inputs.sha256"
+    seed_manifest = reports / "crypto-seed.sha256"
+    _manifest(source_manifest, repo, source_paths)
+    _manifest(seed_manifest, seed, seed_paths)
+    (seed / "crypto-source.sha256").write_bytes(source_manifest.read_bytes())
+    (seed / "crypto-seed.sha256").write_bytes(seed_manifest.read_bytes())
+    iso = repo / ".privilege-build/seed/crypto.iso"
+    _write_iso(seed, iso)
+    report_path = reports / "crypto.json"
+    checks = COMPOSITE_SUITE_CHECKS["crypto"]
+    report = {
+        "version": 1,
+        "passed": True,
+        "checks": dict.fromkeys(checks, True),
+        "events": [{"phase": "crypto", "request_id": "crypto-v1", "outcome": "passed"}],
+        "evidence": {
+            "image_sha256": "0" * 64,
+            "guest_source_sha256": _hash(repo / "privilege/lab/guest-run.sh"),
+            "qemu_sha256": "1" * 64,
+            "qemu_package_sha256": "2" * 64,
+            "polkit_package_sha256": "3" * 64,
+            "polkit_package_source_url": "https://archive.archlinux.org/packages/p/polkit/polkit-127-3-x86_64.pkg.tar.zst",
+            "polkit_package_signature_status": "verified",
+            "polkit_package_signer": "83BC8889351B5DEBBB68416EB8AC08600F108CDF",
+            "crypto_source_manifest_sha256": _hash(source_manifest),
+            "crypto_seed_manifest_sha256": _hash(seed_manifest),
+            "crypto_seed_iso_sha256": _hash(iso),
+        },
+    }
+    report_path.write_text(json.dumps(report))
+    pid = "[ 1.0] omarchy-privilege-lab-guest[200]: OMARCHY_PRIVILEGE_LAB "
+    lines = [
+        "proof_seed begin",
+        f"crypto_source_manifest_sha256={_hash(source_manifest)}",
+        f"crypto_seed_manifest_sha256={_hash(seed_manifest)}",
+        "crypto_seed_installed_verified",
+        "crypto_assertion_relay_begin",
+        *(f"crypto_assertion {name} passed" for name in sorted(checks)),
+        "crypto passed",
+        "crypto_seed_installed_reverified",
+    ]
+    (repo / ".privilege-build/serial/crypto.log").write_text("".join(pid + item + "\r\n" for item in lines))
+    return repo, spec, report_path, seed
+
+
+def test_crypto_snapshot_requires_every_provenance_boundary(tmp_path: Path) -> None:
+    repo, spec, _, _ = _crypto_fixture(tmp_path)
+    snapshot = validate_suite_snapshot(repo, spec)
+    assert snapshot.suite == "crypto"
+    assert set(snapshot.checks) == set(COMPOSITE_SUITE_CHECKS["crypto"])
+
+
+def test_crypto_snapshot_refuses_substituted_source_seed_and_iso(tmp_path: Path) -> None:
+    repo, spec, report_path, seed = _crypto_fixture(tmp_path)
+    source = repo / "privilege/crypto/crypto_suite.sh"
+    source.write_bytes(b"changed-source")
+    with pytest.raises(ValidationError, match="current source differs"):
+        validate_suite_snapshot(repo, spec)
+    source.write_bytes(b"crypto-suite-v1")
+    staged = seed / "repository/privilege/crypto/crypto_suite.sh"
+    staged.write_bytes(b"changed-seed")
+    seed_manifest = repo / ".privilege-build/reports/crypto-seed.sha256"
+    _manifest(seed_manifest, seed, spec.seed_paths)
+    report = json.loads(report_path.read_text())
+    report["evidence"]["crypto_seed_manifest_sha256"] = _hash(seed_manifest)
+    report_path.write_text(json.dumps(report))
+    with pytest.raises(ValidationError, match="staged source"):
+        validate_suite_snapshot(repo, spec)
+    staged.write_bytes(b"crypto-suite-v1")
+    _manifest(seed_manifest, seed, spec.seed_paths)
+    report["evidence"]["crypto_seed_manifest_sha256"] = _hash(seed_manifest)
+    iso = repo / ".privilege-build/seed/crypto.iso"
+    iso.unlink()
+    staged.write_bytes(b"changed-inside-iso")
+    _write_iso(seed, iso)
+    report["evidence"]["crypto_seed_iso_sha256"] = _hash(iso)
+    report_path.write_text(json.dumps(report))
+    with pytest.raises(ValidationError, match="seed ISO differs"):
+        validate_suite_snapshot(repo, spec)
+
+
+def test_crypto_snapshot_rejects_missing_source_manifest(tmp_path: Path) -> None:
+    repo, spec, _, _ = _crypto_fixture(tmp_path)
+    (repo / ".privilege-build/reports/crypto-inputs.sha256").unlink()
+    with pytest.raises(ValidationError, match="source manifest"):
+        validate_suite_snapshot(repo, spec)
+
+
+def test_crypto_installed_binary_recheck_refuses_substitution(tmp_path: Path) -> None:
+    """A guest-built helper changed after its manifest was written cannot pass."""
+    repository = Path(__file__).resolve().parent.parent
+    guest = (repository / "privilege/lab/guest-run.sh").read_text()
+    functions = tmp_path / "guest-functions.sh"
+    functions.write_text(guest.split('\ncase "${1:-}" in\n', maxsplit=1)[0])
+    root = tmp_path / "installed"
+    for mode in ("proof", "production"):
+        output = root / ".privilege-build/crypto" / f"guest-{mode}"
+        output.mkdir(parents=True)
+        names = ("privilege-sign", "privilege-verify", "privilege-broker-sign", "manifest.json")
+        for name in names:
+            (output / name).write_bytes(f"{mode}-{name}".encode())
+        (output / "artifacts.sha256").write_text(
+            "".join(f"{_hash(output / name)}  {output / name}\n" for name in names)
+        )
+    command = 'source "$1"; crypto_verify_built_artifacts "$2"'
+    accepted = subprocess.run(
+        ["bash", "-c", command, "bash", str(functions), str(root)],
+        capture_output=True, check=False, text=True,
+    )
+    assert accepted.returncode == 0, accepted.stderr
+    (root / ".privilege-build/crypto/guest-production/privilege-verify").write_bytes(b"substituted")
+    rejected = subprocess.run(
+        ["bash", "-c", command, "bash", str(functions), str(root)],
+        capture_output=True, check=False, text=True,
+    )
+    assert rejected.returncode != 0
+    production = root / ".privilege-build/crypto/guest-production"
+    (production / "privilege-verify").write_bytes(b"production-privilege-verify")
+    duplicate = f"{_hash(production / 'privilege-sign')}  {production / 'privilege-sign'}\n"
+    (production / "artifacts.sha256").write_text(duplicate * 4)
+    rejected_duplicate = subprocess.run(
+        ["bash", "-c", command, "bash", str(functions), str(root)],
+        capture_output=True, check=False, text=True,
+    )
+    assert rejected_duplicate.returncode != 0
+
+
+def test_crypto_stage_mapping_binds_every_current_source_copy(tmp_path: Path) -> None:
+    """The full pinned OpenSSH and Task 4 source copies must match the frozen manifest."""
+    repository = Path(__file__).resolve().parent.parent
+    (tmp_path / ".nobackup").touch()
+    script = (
+        'source "$1"; lab_init_crypto_paths; '
+        'lab_record_inputs crypto "$2" "$3/source.sha256"; '
+        'for pair in "${crypto_stage_pairs[@]}"; do '
+        'original=${pair%%|*}; staged=${pair#*|}; '
+        'mkdir -p -- "$3/seed/${staged%/*}"; '
+        'cp -- "$2/$original" "$3/seed/$staged"; '
+        'done; '
+        'lab_verify_staged crypto "$3/source.sha256" "$3/seed"; '
+        'lab_record_seed crypto "$3/seed" "$3/seed.sha256"; '
+        'lab_verify_seed crypto "$3/seed" "$3/seed.sha256"; '
+        'printf "%s\n" "${#crypto_stage_pairs[@]}"'
+    )
+    command = [
+        "bash", "-c", script, "bash", str(repository / "privilege/lab/provenance.sh"),
+        str(repository), str(tmp_path),
+    ]
+    accepted = subprocess.run(command, capture_output=True, check=False, text=True, timeout=30)
+    assert accepted.returncode == 0, accepted.stderr
+    assert int(accepted.stdout.strip()) > 800
+    staged = tmp_path / "seed/repository/privilege/crypto/crypto_suite.sh"
+    staged.write_bytes(b"substituted")
+    rejected = subprocess.run(
+        ["bash", "-c", 'source "$1"; lab_init_crypto_paths; '
+         'lab_verify_staged crypto "$3/source.sha256" "$3/seed"',
+         "bash", str(repository / "privilege/lab/provenance.sh"), str(repository), str(tmp_path)],
+        capture_output=True, check=False, text=True, timeout=30,
+    )
+    assert rejected.returncode != 0

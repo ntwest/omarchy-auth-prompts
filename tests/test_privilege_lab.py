@@ -351,8 +351,8 @@ def test_crypto_seed_staging_matches_the_iso_root_layout() -> None:
     assert 'cp -a "$seed_mount/openssh-10.6p1" "$source"' in guest
 
     runner = (REPO / "privilege/lab/run.sh").read_text(encoding="utf-8")
-    assert 'cp -- "$repo/privilege/protocol-v1.json" "$seed_dir/crypto/repository/privilege/"' in runner
-    assert 'cp -a "$repo/tests/fixtures" "$seed_dir/crypto/repository/tests/fixtures"' in runner
+    assert 'cp -- "$repo/privilege/protocol-v1.json" "$seed_dir/repository/privilege/"' in runner
+    assert 'cp -a "$repo/tests/fixtures" "$seed_dir/repository/tests/fixtures"' in runner
 
 
 def test_guest_data_device_requires_marker_dmi_and_fixed_serial() -> None:
