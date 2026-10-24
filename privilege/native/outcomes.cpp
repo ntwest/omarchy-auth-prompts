@@ -291,9 +291,13 @@ auto write_u32(std::array<std::uint8_t, record_size> &data, const std::size_t of
 } // namespace
 
 OutcomeStore::OutcomeStore(const VerifiedDirectory directory) noexcept
-    : directory_descriptor_{directory.descriptor} {}
+    : directory_descriptor_{directory.descriptor}, owner_pid_{::getpid()} {}
 
 OutcomeStore::~OutcomeStore() { (void)::close(directory_descriptor_); }
+
+auto OutcomeStore::owned_by_current_process() const noexcept -> bool {
+    return owner_pid_ == ::getpid();
+}
 
 auto OutcomeStore::open(const std::filesystem::path &root)
     -> Result<std::unique_ptr<OutcomeStore>> {
@@ -310,6 +314,9 @@ auto OutcomeStore::open(const std::filesystem::path &root)
 }
 
 auto OutcomeStore::record_prepared(const RequestId &id) -> Result<void> {
+    if (!owned_by_current_process()) {
+        return std::unexpected{Error::denied};
+    }
     if (!valid_id(id)) {
         return std::unexpected{Error::invalid_input};
     }
@@ -325,6 +332,9 @@ auto OutcomeStore::record_prepared(const RequestId &id) -> Result<void> {
 }
 
 auto OutcomeStore::commit(const RequestId &id) -> Result<ExecutionResult> {
+    if (!owned_by_current_process()) {
+        return std::unexpected{Error::denied};
+    }
     if (!valid_id(id)) {
         return std::unexpected{Error::invalid_input};
     }
@@ -345,6 +355,9 @@ auto OutcomeStore::commit(const RequestId &id) -> Result<ExecutionResult> {
 }
 
 auto OutcomeStore::cancel(const RequestId &id) -> Result<ExecutionResult> {
+    if (!owned_by_current_process()) {
+        return std::unexpected{Error::denied};
+    }
     if (!valid_id(id)) {
         return std::unexpected{Error::invalid_input};
     }
@@ -366,6 +379,9 @@ auto OutcomeStore::cancel(const RequestId &id) -> Result<ExecutionResult> {
 
 auto OutcomeStore::finish(const RequestId &id, const TerminalStatus &status)
     -> Result<ExecutionResult> {
+    if (!owned_by_current_process()) {
+        return std::unexpected{Error::denied};
+    }
     if (!valid_id(id)) {
         return std::unexpected{Error::invalid_input};
     }
@@ -399,6 +415,9 @@ auto OutcomeStore::finish(const RequestId &id, const TerminalStatus &status)
 }
 
 auto OutcomeStore::query(const RequestId &id) -> Result<ExecutionResult> {
+    if (!owned_by_current_process()) {
+        return std::unexpected{Error::denied};
+    }
     if (!valid_id(id)) {
         return unknown(id);
     }
@@ -413,6 +432,9 @@ auto OutcomeStore::query(const RequestId &id) -> Result<ExecutionResult> {
 auto query_outcome(const RequestId &id) -> Result<ExecutionResult> {
     auto directory = secure_directory(std::filesystem::path{production_root});
     if (!directory.has_value() || !valid_id(id)) {
+        return unknown(id);
+    }
+    if (::flock(directory->get(), LOCK_SH | LOCK_NB) != 0) {
         return unknown(id);
     }
     auto record = read_record(directory->get(), id);

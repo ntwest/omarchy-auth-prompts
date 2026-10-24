@@ -415,6 +415,38 @@ enum class CrashStage { prepared, committed, executed };
            std::holds_alternative<privilege::Committed>(public_durable->outcome);
 }
 
+[[nodiscard]] auto inherited_methods_case(const std::filesystem::path &root) -> bool {
+    auto store = privilege::OutcomeStore::open(root);
+    const auto id = request(8U);
+    if (!store.has_value() || !(*store)->record_prepared(id).has_value()) {
+        return false;
+    }
+    const auto child = ::fork();
+    if (child < 0) {
+        return false;
+    }
+    if (child == 0) {
+        (void)::close(marker_descriptor);
+        const auto prepared = (*store)->record_prepared(request(9U));
+        const auto committed = (*store)->commit(id);
+        const auto cancelled = (*store)->cancel(id);
+        const auto finished = (*store)->finish(id, privilege::Exited{.status = 0});
+        const auto queried = (*store)->query(id);
+        const bool denied =
+            !prepared.has_value() && prepared.error() == privilege::Error::denied &&
+            !committed.has_value() && committed.error() == privilege::Error::denied &&
+            !cancelled.has_value() && cancelled.error() == privilege::Error::denied &&
+            !finished.has_value() && finished.error() == privilege::Error::denied &&
+            !queried.has_value() && queried.error() == privilege::Error::denied;
+        _exit(denied ? 0 : 1);
+    }
+    int status{};
+    const bool child_denied = ::waitpid(child, &status, 0) == child && status == 0;
+    const auto current = (*store)->query(id);
+    return child_denied && current.has_value() &&
+           std::holds_alternative<privilege::NotStarted>(current->outcome);
+}
+
 [[nodiscard]] auto lifecycle(const std::filesystem::path &root) -> bool {
     auto store = privilege::OutcomeStore::open(root);
     if (!store.has_value()) {
@@ -493,7 +525,7 @@ enum class CrashStage { prepared, committed, executed };
     }
     const Cleanup cleanup{root};
     std::ofstream const nobackup{root / ".nobackup"};
-    if (!nobackup || !lifecycle(root) || !publication_case()) {
+    if (!nobackup || !lifecycle(root) || !publication_case() || !inherited_methods_case(root)) {
         std::cerr << "outcome_stage publication failed\n";
         return false;
     }
