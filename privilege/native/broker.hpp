@@ -186,8 +186,8 @@ class Broker final {
                                         std::span<const BrokerLauncherBinding> launchers)
         -> Result<OwnedJob>;
 
-    // Root-internal lifecycle boundary. It cancels uncommitted pending jobs before removing the
-    // scope; no PRPC operation can invoke it directly.
+    // Root-internal lifecycle boundary. The server invokes it only after the caller's local
+    // peer proves ownership of the route lease; it cancels uncommitted jobs before closing scope.
     [[nodiscard]] auto close_internal(KernelPeer &peer, const CloseRequest &request,
                                       std::span<const BrokerLauncherBinding> launchers)
         -> Result<Response>;
