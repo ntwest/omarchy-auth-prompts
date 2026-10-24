@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <utility>
 
 namespace omarchy::privilege {
 
@@ -51,14 +52,14 @@ class TargetControllerCommitter {
 
 class LauncherTargetControllerCommitter final : public TargetControllerCommitter {
   public:
-    LauncherTargetControllerCommitter(Launcher &launcher, const ApprovalReceipt &receipt) noexcept
-        : launcher_{launcher}, receipt_{receipt} {}
+    LauncherTargetControllerCommitter(Launcher &launcher, ApprovalReceipt receipt) noexcept
+        : launcher_{launcher}, receipt_{std::move(receipt)} {}
 
     [[nodiscard]] auto begin_commit(OwnedJob &job) -> Result<ExecutionResult> override;
 
   private:
     Launcher &launcher_;
-    const ApprovalReceipt &receipt_;
+    ApprovalReceipt receipt_;
 };
 
 // The production seat adapter delegates to SeatObservationSession::is_fresh(). That session
@@ -130,10 +131,16 @@ enum class TargetControllerState : std::uint8_t {
 // broker event loop; no worker thread or callback outlives this object.
 class TargetController final {
   public:
-    [[nodiscard]] static auto create(TargetControllerRelay relay, OwnedJob job,
+    // The caller retains job until either create succeeds or cancel_held_job() returns success.
+    // This preserves an exact-job retry path when precommit source construction fails.
+    [[nodiscard]] static auto create(TargetControllerRelay relay, const OwnedJob &job,
                                      std::chrono::steady_clock::time_point deadline,
                                      TargetControllerOperations &operations)
         -> Result<std::unique_ptr<TargetController>>;
+    // Retries durable cancellation of a job that could not enter controller ownership.
+    [[nodiscard]] static auto cancel_held_job(const OwnedJob &job,
+                                              TargetControllerOperations &operations)
+        -> Result<void>;
 
     TargetController(const TargetController &) = delete;
     auto operator=(const TargetController &) -> TargetController & = delete;

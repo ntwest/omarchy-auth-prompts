@@ -42,6 +42,11 @@ namespace {
     return (static_cast<unsigned short>(revents) & loss_events) != 0U;
 }
 
+[[nodiscard]] auto result_matches(const ExecutionResult &result,
+                                  const RequestId &request_id) noexcept -> bool {
+    return result.request_id.value == request_id.value;
+}
+
 } // namespace
 
 TargetControllerRelay::Descriptor::Descriptor(const int descriptor) noexcept
@@ -156,20 +161,27 @@ TargetController::TargetController(
       seat_loss_event_{std::move(seat_loss_event)}, precommit_peer_{std::move(precommit_peer)},
       sources_{std::move(sources)}, job_{job}, deadline_{deadline}, operations_{operations} {}
 
-auto TargetController::create(TargetControllerRelay relay, OwnedJob job,
+auto TargetController::create(TargetControllerRelay relay, const OwnedJob &job,
                               const std::chrono::steady_clock::time_point deadline,
                               TargetControllerOperations &operations)
     -> Result<std::unique_ptr<TargetController>> {
     if (job.state != ExecutionState::not_started) {
         return std::unexpected{Error::invalid_input};
     }
+    const auto cancel_after_failure =
+        [&job, &operations](const Error failure) -> Result<std::unique_ptr<TargetController>> {
+        const auto cancelled = cancel_held_job(job, operations);
+        return cancelled.has_value()
+                   ? Result<std::unique_ptr<TargetController>>{std::unexpected{failure}}
+                   : Result<std::unique_ptr<TargetController>>{std::unexpected{cancelled.error()}};
+    };
     TargetControllerRelay::Descriptor pidfd{relay.release_pidfd()};
     TargetControllerRelay::Descriptor input{relay.release_input_stream()};
     TargetControllerRelay::Descriptor output{relay.release_output_stream()};
     TargetControllerRelay::Descriptor seat_loss{::eventfd(0U, EFD_CLOEXEC | EFD_NONBLOCK)};
     std::array<int, 2> sockets{-1, -1};
     if (seat_loss.get() < 0) {
-        return std::unexpected{Error::unavailable};
+        return cancel_after_failure(Error::unavailable);
     }
     if (::socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sockets.data()) != 0) {
         for (const int descriptor : sockets) {
@@ -177,18 +189,34 @@ auto TargetController::create(TargetControllerRelay relay, OwnedJob job,
                 static_cast<void>(::close(descriptor));
             }
         }
-        return std::unexpected{Error::unavailable};
+        return cancel_after_failure(Error::unavailable);
     }
     const TargetControllerRelay::Descriptor source_socket{sockets[0]};
     TargetControllerRelay::Descriptor controller_peer{sockets[1]};
     auto sources = PrecommitSources::create(seat_loss.get(), source_socket.get());
     if (!sources.has_value()) {
-        return std::unexpected{sources.error()};
+        return cancel_after_failure(sources.error());
     }
     return std::make_unique<TargetController>(relay.process(), std::move(pidfd), std::move(input),
                                               std::move(output), std::move(seat_loss),
                                               std::move(controller_peer), std::move(*sources), job,
                                               deadline, operations, ConstructionToken{});
+}
+
+auto TargetController::cancel_held_job(const OwnedJob &job, TargetControllerOperations &operations)
+    -> Result<void> {
+    if (job.state != ExecutionState::not_started) {
+        return std::unexpected{Error::invalid_input};
+    }
+    const auto cancelled = operations.cancel_job(job.request_id);
+    if (!cancelled.has_value()) {
+        return std::unexpected{cancelled.error()};
+    }
+    if (!result_matches(*cancelled, job.request_id) ||
+        !std::holds_alternative<NotStarted>(cancelled->outcome)) {
+        return std::unexpected{Error::unknown_execution_outcome};
+    }
+    return {};
 }
 
 TargetController::~TargetController() {
@@ -203,7 +231,9 @@ auto TargetController::bind_precommit_sources() -> Result<void> {
     }
     const auto bound = operations_.bind_precommit_sources(job_, sources_);
     if (!bound.has_value()) {
-        return std::unexpected{bound.error()};
+        const auto cancelled = cancel_precommit();
+        return cancelled.has_value() ? Result<void>{std::unexpected{bound.error()}}
+                                     : Result<void>{std::unexpected{cancelled.error()}};
     }
     sources_bound_ = true;
     return {};
@@ -246,6 +276,9 @@ auto TargetController::cancel_precommit() -> Result<void> {
     const auto cancelled = operations_.cancel_job(job_.request_id);
     if (!cancelled.has_value()) {
         return std::unexpected{cancelled.error()};
+    }
+    if (!result_matches(*cancelled, job_.request_id)) {
+        return std::unexpected{Error::unknown_execution_outcome};
     }
     update_state(*cancelled);
     return {};
@@ -324,7 +357,7 @@ auto TargetController::begin_commit(const TargetControllerSeatFreshness &freshne
                                      : Result<ExecutionResult>{std::unexpected{cancelled.error()}};
     }
     update_state(*committed);
-    if (state_ != TargetControllerState::committed) {
+    if (state_ != TargetControllerState::committed && state_ != TargetControllerState::finished) {
         return std::unexpected{Error::denied};
     }
     return *committed;

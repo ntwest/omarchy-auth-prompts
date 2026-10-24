@@ -73,6 +73,9 @@ readonly scope_outcome_marker_test="${repository_dir}/tests/native/privilege/sco
 readonly launcher="${source_dir}/launcher.cpp"
 readonly offline_verifier="${source_dir}/offline_verifier.cpp"
 readonly launcher_test="${repository_dir}/tests/native/privilege/launcher_test.cpp"
+readonly target_controller_header="${source_dir}/target_controller.hpp"
+readonly target_controller="${source_dir}/target_controller.cpp"
+readonly target_controller_test="${repository_dir}/tests/native/privilege/target_controller_test.cpp"
 readonly polkit_agent="${source_dir}/polkit_agent.cpp"
 readonly polkit_agent_test="${repository_dir}/tests/native/privilege/polkit_agent_test.cpp"
 readonly broker_header="${source_dir}/broker.hpp"
@@ -118,6 +121,7 @@ run_format() {
         "${source_dir}/scope.hpp" "${scope}" "${scope_suite}" "${scope_test}" \
         "${authority_suite}" "${callback_suite}" "${authority_marker_test}" "${scope_outcome_marker_test}" \
         "${source_dir}/launcher.hpp" "${launcher}" "${offline_verifier}" "${launcher_test}" \
+        "${target_controller_header}" "${target_controller}" "${target_controller_test}" \
         "${source_dir}/polkit_agent.hpp" "${polkit_agent}" "${polkit_agent_test}" \
         "${broker_header}" "${broker}" "${broker_test}" \
         "${broker_wire_header}" "${broker_wire}" "${broker_wire_test}" \
@@ -150,6 +154,7 @@ run_lint() {
         "${scope_test}" "${authority_suite}" "${callback_suite}" "${authority_marker_test}" \
         "${scope_outcome_marker_test}" \
         "${launcher}" "${offline_verifier}" "${launcher_test}" "${polkit_agent}" "${polkit_agent_test}" \
+        "${target_controller}" "${target_controller_test}" \
         "${broker}" "${broker_test}" "${broker_wire}" "${broker_wire_test}" \
         "${broker_server}" "${broker_main}" "${broker_server_test}" \
         "${broker_executor}" "${broker_executor_test}"
