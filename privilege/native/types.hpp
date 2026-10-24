@@ -200,6 +200,15 @@ struct Approval final {
     bool user_verified{};
 };
 
+struct ApprovalRecord final {
+    ProtocolVersion protocol_version{};
+    RequestId request_id;
+    RouteId route_id;
+    Nonce nonce;
+    HardwareKeyFingerprint selected_key;
+    ChallengeDigest challenge_digest;
+};
+
 struct Route final {
     RouteId id;
     ProfileId profile;

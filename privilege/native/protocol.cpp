@@ -9,11 +9,20 @@
 #include <limits>
 #include <optional>
 #include <utility>
+#include <vector>
+
+#include <openssl/evp.h>
 
 namespace omarchy::privilege {
 namespace {
 
 constexpr ProtocolVersion version{1U};
+constexpr std::array approval_magic{
+    std::byte{'P'},
+    std::byte{'A'},
+    std::byte{'P'},
+    std::byte{0x01},
+};
 
 class Reader final {
   public:
@@ -216,6 +225,11 @@ void append_array(Bytes &output, const std::array<std::byte, Size> &value) {
 
 [[nodiscard]] auto fail() -> Result<Challenge> { return std::unexpected{Error::invalid_input}; }
 
+[[nodiscard]] auto approval_record_is_valid(const ApprovalRecord &record) -> bool {
+    return record.protocol_version == version && field_is_valid(record.selected_key.value) &&
+           record.challenge_digest.value.size() == 32U;
+}
+
 } // namespace
 
 auto encode_challenge(const Challenge &challenge) -> Result<Bytes> {
@@ -368,6 +382,92 @@ auto decode_challenge(ByteView frame) -> Result<Challenge> {
         return fail();
     }
     return challenge;
+}
+
+auto encode_approval_record(const ApprovalRecord &record) -> Result<Bytes> {
+    if (!approval_record_is_valid(record)) {
+        return std::unexpected{Error::invalid_input};
+    }
+    Bytes result;
+    result.reserve(4U + 4U + 16U + 16U + 32U + 4U + record.selected_key.value.size() + 32U);
+    append_array(result, approval_magic);
+    append_u32(result, record.protocol_version);
+    append_array(result, record.request_id.value);
+    append_array(result, record.route_id.value);
+    append_array(result, record.nonce.value);
+    append_field(result, record.selected_key.value);
+    append_view(result, record.challenge_digest.value);
+    if (result.size() > Limits::maximum_frame_bytes) {
+        return std::unexpected{Error::invalid_input};
+    }
+    return result;
+}
+
+auto decode_approval_record(ByteView record) -> Result<ApprovalRecord> {
+    if (record.size() > Limits::maximum_frame_bytes) {
+        return std::unexpected{Error::invalid_input};
+    }
+    Reader reader{record};
+    const auto magic = reader.take(4U);
+    if (!magic.has_value() || !std::ranges::equal(*magic, approval_magic)) {
+        return std::unexpected{Error::invalid_input};
+    }
+    const auto decoded_version = reader.u32();
+    const auto request_id = read_identifier(reader);
+    const auto route_id = read_identifier(reader);
+    const auto nonce = read_nonce(reader);
+    const auto selected_key = reader.field();
+    const auto digest = reader.take(32U);
+    if (!decoded_version.has_value() || !request_id.has_value() || !route_id.has_value() ||
+        !nonce.has_value() || !selected_key.has_value() || !digest.has_value() ||
+        !reader.finished()) {
+        return std::unexpected{Error::invalid_input};
+    }
+    ApprovalRecord decoded{
+        .protocol_version = *decoded_version,
+        .request_id = {*request_id},
+        .route_id = {*route_id},
+        .nonce = {*nonce},
+        .selected_key = {*selected_key},
+        .challenge_digest = {Bytes{digest->begin(), digest->end()}},
+    };
+    if (!approval_record_is_valid(decoded)) {
+        return std::unexpected{Error::invalid_input};
+    }
+    return decoded;
+}
+
+auto approval_record_for_challenge(const Challenge &challenge) -> Result<ApprovalRecord> {
+    if (challenge.purpose != SignedPurpose::challenge) {
+        return std::unexpected{Error::invalid_input};
+    }
+    const auto frame = encode_challenge(challenge);
+    if (!frame.has_value()) {
+        return std::unexpected{frame.error()};
+    }
+    std::vector<unsigned char> input;
+    input.reserve(frame->size());
+    for (const auto byte : *frame) {
+        input.push_back(std::to_integer<unsigned char>(byte));
+    }
+    std::array<unsigned char, EVP_MAX_MD_SIZE> digest{};
+    unsigned int digest_size{};
+    if (EVP_Digest(input.data(), input.size(), digest.data(), &digest_size, EVP_sha256(),
+                   nullptr) != 1 ||
+        digest_size != 32U) {
+        return std::unexpected{Error::unavailable};
+    }
+    ApprovalRecord record{};
+    record.protocol_version = version;
+    record.request_id = challenge.request_id;
+    record.route_id = challenge.route_id;
+    record.nonce = challenge.nonce;
+    record.selected_key = challenge.selected_key;
+    record.challenge_digest.value.reserve(digest_size);
+    for (std::size_t index{0U}; index < digest_size; ++index) {
+        record.challenge_digest.value.push_back(static_cast<std::byte>(digest[index]));
+    }
+    return record;
 }
 
 } // namespace omarchy::privilege

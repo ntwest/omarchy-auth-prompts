@@ -163,8 +163,56 @@ auto main() -> int {
         return 1;
     }
     const auto empty_decoded = privilege::decode_challenge(*empty_encoded);
-    return !empty_decoded.has_value() ||
-                   empty_decoded->invocation.argv != empty_argument.invocation.argv
-               ? 1
-               : 0;
+    if (!empty_decoded.has_value() ||
+        empty_decoded->invocation.argv != empty_argument.invocation.argv) {
+        return 1;
+    }
+
+    privilege::ApprovalRecord approval{};
+    approval.protocol_version = 1U;
+    approval.request_id = original.request_id;
+    approval.route_id = original.route_id;
+    approval.nonce = original.nonce;
+    approval.selected_key = original.selected_key;
+    for (std::size_t index = 0; index < 32U; ++index) {
+        approval.challenge_digest.value.push_back(static_cast<std::byte>(index + 32U));
+    }
+    constexpr std::string_view approval_golden =
+        "5041500100000001000102030405060708090a0b0c0d0e0f101112131415161718191a1b"
+        "1c1d1e1f000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d"
+        "1e1f0000000f5348413235363a73656c6563746564202122232425262728292a2b2c2d"
+        "2e2f303132333435363738393a3b3c3d3e3f";
+    const auto approval_bytes = privilege::encode_approval_record(approval);
+    if (!approval_bytes.has_value() || hex(*approval_bytes) != approval_golden) {
+        return 1;
+    }
+    const auto decoded_approval = privilege::decode_approval_record(*approval_bytes);
+    if (!decoded_approval.has_value() ||
+        decoded_approval->challenge_digest.value != approval.challenge_digest.value ||
+        decoded_approval->selected_key.value != approval.selected_key.value) {
+        return 1;
+    }
+    auto trailing_approval = *approval_bytes;
+    trailing_approval.push_back(std::byte{0});
+    if (privilege::decode_approval_record(trailing_approval).has_value()) {
+        return 1;
+    }
+    auto wrong_purpose = *approval_bytes;
+    wrong_purpose.at(1U) = std::byte{0x43};
+    if (privilege::decode_approval_record(wrong_purpose).has_value()) {
+        return 1;
+    }
+    const auto bound = privilege::approval_record_for_challenge(original);
+    auto changed_challenge = original;
+    changed_challenge.invocation.argv.back() = bytes("-u");
+    const auto changed = privilege::approval_record_for_challenge(changed_challenge);
+    constexpr std::string_view challenge_digest_golden =
+        "15449795cbc01f1dbcf53783a6270cbdcaf26d064af5ec32f7ce058dd873d889";
+    if (!bound.has_value() || hex(bound->challenge_digest.value) != challenge_digest_golden ||
+        !changed.has_value() || bound->challenge_digest.value == changed->challenge_digest.value) {
+        return 1;
+    }
+    auto wrong_challenge_purpose = original;
+    wrong_challenge_purpose.purpose = privilege::SignedPurpose::approval;
+    return privilege::approval_record_for_challenge(wrong_challenge_purpose).has_value() ? 1 : 0;
 }

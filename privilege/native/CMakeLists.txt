@@ -82,6 +82,7 @@ set_target_properties(privilege_policy_suite PROPERTIES CXX_EXTENSIONS OFF)
 
 find_package(PkgConfig REQUIRED)
 find_package(OpenSSL REQUIRED COMPONENTS Crypto)
+target_link_libraries(omarchy_privilege_protocol PRIVATE OpenSSL::Crypto)
 pkg_check_modules(SYSTEMD REQUIRED IMPORTED_TARGET libsystemd)
 add_library(omarchy_privilege_launcher
     "${CMAKE_CURRENT_SOURCE_DIR}/launcher.cpp"
