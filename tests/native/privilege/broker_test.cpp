@@ -3,9 +3,13 @@
 
 #include <chrono>
 #include <cstddef>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <string_view>
+#include <system_error>
 #include <utility>
+#include <variant>
 
 namespace privilege = omarchy::privilege;
 
@@ -150,12 +154,92 @@ namespace {
          check(!privilege::request_payload_matches_operation(mismatched),
                "arbitrary operation/payload pairing refused");
 }
+
+[[nodiscard]] auto policy_text() -> privilege::Bytes {
+  return bytes(
+      R"json({"version":1,"boot_identity":"boot","profile":"profile-v1","policy_generation":1,"limits":{"maximum_route_seconds":600,"maximum_approval_seconds":120,"maximum_pending_jobs_per_uid":16,"maximum_active_routes_per_uid":8},"routes":[{"id":"01000000000000000000000000000000","requester":"requester-host","target":"target-host","seat":"seat-host","requester_broker":"requester-broker","target_broker":"target-broker","seat_broker":"seat-broker","selected_key":"SHA256:fixture-0406","allowed_keys":["SHA256:fixture-0406","SHA256:fixture-0407"],"caller_uids":[1000],"administrator_uids":[1000],"route_seconds":600}]})json");
+}
+
+[[nodiscard]] auto policy_parser_and_secure_file_admission() -> bool {
+  const auto parsed = privilege::parse_root_policy_document(policy_text());
+  const auto duplicate = privilege::parse_root_policy_document(
+      bytes(R"json({"version":1,"version":1,"boot_identity":"boot"})json"));
+  const auto template_policy = privilege::parse_root_policy_document(
+      bytes(R"json({"version":1,"note":"template"})json"));
+  const std::filesystem::path fixture =
+      "/tmp/omarchy-privilege-policy-untrusted.json";
+  {
+    std::ofstream output{fixture};
+    output << R"json({"version":1})json";
+  }
+  const auto untrusted = privilege::RootPolicy::load_root_owned(fixture);
+  std::error_code remove_error;
+  std::filesystem::remove(fixture, remove_error);
+  return check(parsed.has_value(), "explicit enrolled policy parses") &&
+         check(!duplicate.has_value(), "duplicate policy field refused") &&
+         check(!template_policy.has_value(), "template policy refused") &&
+         check(!untrusted.has_value(), "non-root policy file refused");
+}
+
+[[nodiscard]] auto origin_and_commit_ordering() -> bool {
+  const auto policy = privilege::RootPolicy::create(configuration());
+  if (!policy.has_value()) {
+    return check(false, "policy for origin test");
+  }
+  const auto *route = policy->find_route(route_id(std::byte{0x01}));
+  if (route == nullptr) {
+    return check(false, "route for origin test");
+  }
+  privilege::OriginAttestation forged;
+  forged.route_id = route->route.id;
+  forged.requester_caller = {.uid = 1'000U, .pid = 1, .start_identity = 1U};
+  forged.invocation_digest = {.value = bytes("digest")};
+  forged.requester_broker = identity("untrusted-broker");
+  forged.signature = bytes("forged");
+  privilege::CommitmentSequencer sequencer;
+  const privilege::RequestId cancelled{};
+  auto committed_id = cancelled;
+  committed_id.value.front() = std::byte{1};
+  const auto prepared_cancelled = sequencer.prepare(cancelled);
+  const auto cancelled_result =
+      sequencer.observe(cancelled, privilege::TargetEvent::seat_locked);
+  const auto cancelled_commit = sequencer.commit(cancelled);
+  const auto prepared_committed = sequencer.prepare(committed_id);
+  const auto committed_result = sequencer.commit(committed_id);
+  const auto late_cancel =
+      sequencer.observe(committed_id, privilege::TargetEvent::transport_lost);
+  const privilege::Nonce nonce;
+  const privilege::ChallengeDigest digest{.value = bytes("digest")};
+  return check(!privilege::verify_origin_attestation(forged, *route, nonce,
+                                                     digest)
+                    .has_value(),
+               "untrusted origin broker refused before signature helper") &&
+         check(prepared_cancelled.has_value(), "pending request created") &&
+         check(cancelled_result.has_value() &&
+                   std::holds_alternative<privilege::NotStarted>(
+                       cancelled_result->outcome),
+               "target-observed precommit event records not-started") &&
+         check(cancelled_commit.has_value() &&
+                   std::holds_alternative<privilege::NotStarted>(
+                       cancelled_commit->outcome),
+               "processed event wins over later commit") &&
+         check(prepared_committed.has_value() && committed_result.has_value() &&
+                   std::holds_alternative<privilege::Committed>(
+                       committed_result->outcome),
+               "commit records possible execution") &&
+         check(late_cancel.has_value() &&
+                   std::holds_alternative<privilege::Committed>(
+                       late_cancel->outcome),
+               "postcommit event never promises nonexecution");
+}
 } // namespace
 
 auto main() -> int {
   return policy_accepts_enrolled_routes() &&
                  policy_refuses_invalid_enrollment() &&
-                 request_operation_is_closed()
+                 request_operation_is_closed() &&
+                 policy_parser_and_secure_file_admission() &&
+                 origin_and_commit_ordering()
              ? 0
              : 1;
 }

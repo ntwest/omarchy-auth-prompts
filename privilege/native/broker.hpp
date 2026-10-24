@@ -5,6 +5,9 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
+#include <map>
+#include <mutex>
 #include <optional>
 #include <variant>
 #include <vector>
@@ -51,6 +54,8 @@ struct RootPolicyConfiguration final {
 class RootPolicy final {
   public:
     [[nodiscard]] static auto create(RootPolicyConfiguration configuration) -> Result<RootPolicy>;
+    [[nodiscard]] static auto load_root_owned(const std::filesystem::path &path)
+        -> Result<RootPolicy>;
 
     [[nodiscard]] auto boot_identity() const noexcept -> const BootIdentity & {
         return boot_identity_;
@@ -75,6 +80,9 @@ class RootPolicy final {
     BrokerLimits limits_;
     std::vector<RouteEnrollment> routes_;
 };
+
+// Syntax and schema validation only. Production callers must use load_root_owned().
+[[nodiscard]] auto parse_root_policy_document(ByteView document) -> Result<RootPolicy>;
 
 struct OpenRequest final {
     RouteId route_id;
@@ -129,6 +137,34 @@ struct OriginAttestation final {
     ChallengeDigest invocation_digest;
     MachineIdentity requester_broker;
     Bytes signature;
+};
+
+// Verifies an enrolled requester-broker signature over an onward request. The target's local
+// controller is deliberately not part of this cross-host origin record.
+[[nodiscard]] auto
+verify_origin_attestation(const OriginAttestation &attestation, const RouteEnrollment &enrollment,
+                          const Nonce &target_nonce, const ChallengeDigest &invocation_digest)
+    -> Result<void>;
+
+enum class TargetEvent : std::uint8_t {
+    cancelled,
+    seat_locked,
+    transport_lost,
+    deadline_expired,
+};
+
+// This serializes only events accepted by the target. An external event that has not reached
+// observe() has no ordering relationship to commit().
+class CommitmentSequencer final {
+  public:
+    [[nodiscard]] auto prepare(const RequestId &id) -> Result<void>;
+    [[nodiscard]] auto observe(const RequestId &id, TargetEvent event) -> Result<ExecutionResult>;
+    [[nodiscard]] auto commit(const RequestId &id) -> Result<ExecutionResult>;
+
+  private:
+    enum class State : std::uint8_t { pending, not_started, committed };
+    std::mutex mutex_;
+    std::map<std::array<std::byte, 16>, State> states_;
 };
 
 [[nodiscard]] auto request_payload_matches_operation(const Request &request) noexcept -> bool;

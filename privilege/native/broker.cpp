@@ -3,8 +3,25 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
+#include <cerrno>
 #include <chrono>
+#include <climits>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
 #include <expected>
+#include <fcntl.h>
+#include <filesystem>
+#include <limits>
+#include <mutex>
+#include <poll.h>
+#include <spawn.h>
+#include <string>
+#include <string_view>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -54,6 +71,418 @@ namespace {
                                    return key.value == route.selected_key.value;
                                }) &&
            std::ranges::all_of(enrollment.allowed_keys, valid_key);
+}
+
+struct JsonValue;
+using JsonArray = std::vector<JsonValue>;
+using JsonObject = std::vector<std::pair<std::string, JsonValue>>;
+
+struct JsonValue final {
+    std::variant<std::string, std::uint64_t, JsonArray, JsonObject> value;
+};
+
+class JsonParser final {
+  public:
+    explicit JsonParser(const ByteView input) : input_{input} {}
+
+    [[nodiscard]] auto parse() -> Result<JsonValue> {
+        skip_space();
+        auto value = parse_value();
+        skip_space();
+        if (!value.has_value() || position_ != input_.size()) {
+            return std::unexpected{Error::invalid_input};
+        }
+        return value;
+    }
+
+  private:
+    [[nodiscard]] auto peek() const noexcept -> char {
+        return position_ < input_.size()
+                   ? static_cast<char>(std::to_integer<unsigned char>(input_[position_]))
+                   : '\0';
+    }
+
+    auto skip_space() noexcept -> void {
+        while (position_ < input_.size() && std::isspace(static_cast<unsigned char>(peek())) != 0) {
+            ++position_;
+        }
+    }
+
+    [[nodiscard]] auto consume(const char expected) noexcept -> bool {
+        if (peek() != expected) {
+            return false;
+        }
+        ++position_;
+        return true;
+    }
+
+    [[nodiscard]] auto parse_string() -> Result<std::string> {
+        if (!consume('"')) {
+            return std::unexpected{Error::invalid_input};
+        }
+        std::string value;
+        while (position_ < input_.size()) {
+            const char character = peek();
+            ++position_;
+            if (character == '"') {
+                return value;
+            }
+            if (character == '\\' || static_cast<unsigned char>(character) < 0x20U) {
+                return std::unexpected{Error::invalid_input};
+            }
+            value.push_back(character);
+        }
+        return std::unexpected{Error::invalid_input};
+    }
+
+    [[nodiscard]] auto parse_number() -> Result<std::uint64_t> {
+        std::uint64_t result{};
+        const std::size_t start = position_;
+        while (std::isdigit(static_cast<unsigned char>(peek())) != 0) {
+            const auto digit = static_cast<std::uint64_t>(peek() - '0');
+            if (result > (std::numeric_limits<std::uint64_t>::max() - digit) / 10U) {
+                return std::unexpected{Error::invalid_input};
+            }
+            result = result * 10U + digit;
+            ++position_;
+        }
+        return position_ == start ? Result<std::uint64_t>{std::unexpected{Error::invalid_input}}
+                                  : Result<std::uint64_t>{result};
+    }
+
+    [[nodiscard]] auto parse_array() -> Result<JsonValue> {
+        if (!consume('[')) {
+            return std::unexpected{Error::invalid_input};
+        }
+        JsonArray values;
+        skip_space();
+        if (consume(']')) {
+            return JsonValue{.value = std::move(values)};
+        }
+        for (;;) {
+            skip_space();
+            auto item = parse_value();
+            if (!item.has_value()) {
+                return std::unexpected{item.error()};
+            }
+            values.push_back(std::move(*item));
+            skip_space();
+            if (consume(']')) {
+                return JsonValue{.value = std::move(values)};
+            }
+            if (!consume(',')) {
+                return std::unexpected{Error::invalid_input};
+            }
+        }
+    }
+
+    [[nodiscard]] auto parse_object() -> Result<JsonValue> {
+        if (!consume('{')) {
+            return std::unexpected{Error::invalid_input};
+        }
+        JsonObject members;
+        skip_space();
+        if (consume('}')) {
+            return JsonValue{.value = std::move(members)};
+        }
+        for (;;) {
+            skip_space();
+            auto key = parse_string();
+            skip_space();
+            if (!key.has_value() || !consume(':')) {
+                return std::unexpected{Error::invalid_input};
+            }
+            skip_space();
+            auto value = parse_value();
+            if (!value.has_value()) {
+                return std::unexpected{value.error()};
+            }
+            if (std::ranges::any_of(members,
+                                    [&key](const auto &member) { return member.first == *key; })) {
+                return std::unexpected{Error::invalid_input};
+            }
+            members.emplace_back(std::move(*key), std::move(*value));
+            skip_space();
+            if (consume('}')) {
+                return JsonValue{.value = std::move(members)};
+            }
+            if (!consume(',')) {
+                return std::unexpected{Error::invalid_input};
+            }
+        }
+    }
+
+    [[nodiscard]] auto parse_value() -> Result<JsonValue> {
+        switch (peek()) {
+        case '"': {
+            auto value = parse_string();
+            return value.has_value() ? Result<JsonValue>{JsonValue{.value = std::move(*value)}}
+                                     : Result<JsonValue>{std::unexpected{value.error()}};
+        }
+        case '{':
+            return parse_object();
+        case '[':
+            return parse_array();
+        default: {
+            auto value = parse_number();
+            return value.has_value() ? Result<JsonValue>{JsonValue{.value = *value}}
+                                     : Result<JsonValue>{std::unexpected{value.error()}};
+        }
+        }
+    }
+
+    ByteView input_;
+    std::size_t position_{};
+};
+
+[[nodiscard]] auto as_object(const JsonValue &value) -> const JsonObject * {
+    return std::get_if<JsonObject>(&value.value);
+}
+
+[[nodiscard]] auto as_array(const JsonValue &value) -> const JsonArray * {
+    return std::get_if<JsonArray>(&value.value);
+}
+
+[[nodiscard]] auto as_string(const JsonValue &value) -> const std::string * {
+    return std::get_if<std::string>(&value.value);
+}
+
+[[nodiscard]] auto as_number(const JsonValue &value) -> const std::uint64_t * {
+    return std::get_if<std::uint64_t>(&value.value);
+}
+
+[[nodiscard]] auto member(const JsonObject &object, const std::string_view name)
+    -> const JsonValue * {
+    const auto found =
+        std::ranges::find_if(object, [name](const auto &item) { return item.first == name; });
+    return found == object.end() ? nullptr : &found->second;
+}
+
+[[nodiscard]] auto required_string(const JsonObject &object, const std::string_view name)
+    -> Result<Bytes> {
+    const JsonValue *const value = member(object, name);
+    const std::string *const text = value == nullptr ? nullptr : as_string(*value);
+    if (text == nullptr || text->empty()) {
+        return std::unexpected{Error::invalid_input};
+    }
+    Bytes result;
+    result.reserve(text->size());
+    for (const char character : *text) {
+        result.push_back(static_cast<std::byte>(static_cast<unsigned char>(character)));
+    }
+    return result;
+}
+
+[[nodiscard]] auto required_number(const JsonObject &object, const std::string_view name)
+    -> Result<std::uint64_t> {
+    const JsonValue *const value = member(object, name);
+    const auto *const number = value == nullptr ? nullptr : as_number(*value);
+    return number == nullptr ? Result<std::uint64_t>{std::unexpected{Error::invalid_input}}
+                             : Result<std::uint64_t>{*number};
+}
+
+[[nodiscard]] auto parse_route_id(const Bytes &text) -> Result<RouteId> {
+    if (text.size() != 32U) {
+        return std::unexpected{Error::invalid_input};
+    }
+    RouteId id;
+    const auto digit = [](const std::byte byte) -> unsigned int {
+        const auto value = std::to_integer<unsigned char>(byte);
+        if (value >= static_cast<unsigned char>('0') && value <= static_cast<unsigned char>('9')) {
+            return value - static_cast<unsigned char>('0');
+        }
+        if (value >= static_cast<unsigned char>('a') && value <= static_cast<unsigned char>('f')) {
+            return value - static_cast<unsigned char>('a') + 10U;
+        }
+        return 16U;
+    };
+    for (std::size_t index{}; index < id.value.size(); ++index) {
+        const unsigned int high = digit(text[index * 2U]);
+        const unsigned int low = digit(text[index * 2U + 1U]);
+        if (high > 15U || low > 15U) {
+            return std::unexpected{Error::invalid_input};
+        }
+        id.value[index] = static_cast<std::byte>((high << 4U) | low);
+    }
+    return id;
+}
+
+[[nodiscard]] auto parse_uids(const JsonObject &object, const std::string_view name)
+    -> Result<std::vector<UserId>> {
+    const JsonValue *const value = member(object, name);
+    const JsonArray *const values = value == nullptr ? nullptr : as_array(*value);
+    if (values == nullptr || values->empty()) {
+        return std::unexpected{Error::invalid_input};
+    }
+    std::vector<UserId> result;
+    result.reserve(values->size());
+    for (const JsonValue &entry : *values) {
+        const auto *const number = as_number(entry);
+        if (number == nullptr || *number > std::numeric_limits<UserId>::max() ||
+            std::ranges::find(result, static_cast<UserId>(*number)) != result.end()) {
+            return std::unexpected{Error::invalid_input};
+        }
+        result.push_back(static_cast<UserId>(*number));
+    }
+    return result;
+}
+
+[[nodiscard]] auto parse_keys(const JsonObject &object)
+    -> Result<std::vector<HardwareKeyFingerprint>> {
+    const JsonValue *const value = member(object, "allowed_keys");
+    const JsonArray *const values = value == nullptr ? nullptr : as_array(*value);
+    if (values == nullptr || values->empty()) {
+        return std::unexpected{Error::invalid_input};
+    }
+    std::vector<HardwareKeyFingerprint> result;
+    result.reserve(values->size());
+    for (const JsonValue &entry : *values) {
+        const auto *const text = as_string(entry);
+        if (text == nullptr || text->empty()) {
+            return std::unexpected{Error::invalid_input};
+        }
+        HardwareKeyFingerprint key{.value = {}};
+        for (const char character : *text) {
+            key.value.push_back(static_cast<std::byte>(static_cast<unsigned char>(character)));
+        }
+        if (std::ranges::any_of(result, [&key](const HardwareKeyFingerprint &candidate) {
+                return candidate.value == key.value;
+            })) {
+            return std::unexpected{Error::invalid_input};
+        }
+        result.push_back(std::move(key));
+    }
+    return result;
+}
+
+auto append_u32(Bytes &target, const std::size_t value) -> bool {
+    if (value > std::numeric_limits<std::uint32_t>::max()) {
+        return false;
+    }
+    const auto narrow = static_cast<std::uint32_t>(value);
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        target.push_back(static_cast<std::byte>(narrow >> static_cast<unsigned int>(shift)));
+    }
+    return true;
+}
+
+auto append_field(Bytes &target, const ByteView field) -> bool {
+    if (!append_u32(target, field.size())) {
+        return false;
+    }
+    target.insert(target.end(), field.begin(), field.end());
+    return true;
+}
+
+auto append_identity(Bytes &target, const ProcessIdentity identity) -> void {
+    for (const std::uint64_t value : {
+             static_cast<std::uint64_t>(identity.uid),
+             static_cast<std::uint64_t>(identity.pid),
+             identity.start_identity,
+         }) {
+        for (int shift = 56; shift >= 0; shift -= 8) {
+            target.push_back(static_cast<std::byte>(value >> static_cast<unsigned int>(shift)));
+        }
+    }
+}
+
+auto write_all(const int descriptor, const ByteView contents) -> bool {
+    std::size_t offset{};
+    while (offset < contents.size()) {
+        const auto count = ::write(descriptor, contents.data() + offset, contents.size() - offset);
+        if (count < 0 && errno == EINTR) {
+            continue;
+        }
+        if (count <= 0) {
+            return false;
+        }
+        offset += static_cast<std::size_t>(count);
+    }
+    return true;
+}
+
+auto read_all(const int descriptor) -> Result<Bytes> {
+    Bytes contents;
+    std::array<std::byte, 4096> buffer{};
+    for (;;) {
+        const auto count = ::read(descriptor, buffer.data(), buffer.size());
+        if (count < 0 && errno == EINTR) {
+            continue;
+        }
+        if (count < 0 || contents.size() + static_cast<std::size_t>(count) >
+                             Limits::maximum_frame_bytes + 8'192U) {
+            return std::unexpected{Error::unavailable};
+        }
+        if (count == 0) {
+            return contents;
+        }
+        contents.insert(contents.end(), buffer.begin(),
+                        buffer.begin() + static_cast<std::ptrdiff_t>(count));
+    }
+}
+
+auto verify_broker_signature(const ByteView key, const ByteView record, const ByteView signature)
+    -> Result<void> {
+    constexpr char helper[] = "/usr/libexec/omarchy-privilege/privilege-verify";
+    std::array<int, 2> input{};
+    std::array<int, 2> output{};
+    if (::pipe2(input.data(), O_CLOEXEC) != 0) {
+        return std::unexpected{Error::unavailable};
+    }
+    if (::pipe2(output.data(), O_CLOEXEC) != 0) {
+        (void)::close(input[0]);
+        (void)::close(input[1]);
+        return std::unexpected{Error::unavailable};
+    }
+    posix_spawn_file_actions_t actions{};
+    const bool actions_initialized = ::posix_spawn_file_actions_init(&actions) == 0;
+    const bool actions_ready =
+        actions_initialized &&
+        ::posix_spawn_file_actions_adddup2(&actions, input[0], STDIN_FILENO) == 0 &&
+        ::posix_spawn_file_actions_adddup2(&actions, output[1], STDOUT_FILENO) == 0 &&
+        ::posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0) ==
+            0 &&
+        ::posix_spawn_file_actions_addclosefrom_np(&actions, 3) == 0;
+    char executable[] = "/usr/libexec/omarchy-privilege/privilege-verify";
+    char role_option[] = "--role";
+    char role[] = "broker";
+    char purpose_option[] = "--purpose";
+    char purpose[] = "origin";
+    char *const arguments[]{executable, role_option, role, purpose_option, purpose, nullptr};
+    char *const environment[]{nullptr};
+    int child{};
+    const bool started = actions_ready && ::posix_spawn(&child, helper, &actions, nullptr,
+                                                        arguments, environment) == 0;
+    if (actions_initialized) {
+        (void)::posix_spawn_file_actions_destroy(&actions);
+    }
+    (void)::close(input[0]);
+    (void)::close(output[1]);
+    if (!started) {
+        (void)::close(input[1]);
+        (void)::close(output[0]);
+        return std::unexpected{Error::unavailable};
+    }
+    Bytes request{
+        std::byte{'P'}, std::byte{'V'}, std::byte{'R'}, std::byte{'Q'}, std::byte{1}, std::byte{2},
+    };
+    const bool complete = append_field(request, key) && append_field(request, record) &&
+                          append_field(request, signature);
+    const bool sent = complete && write_all(input[1], request);
+    (void)::close(input[1]);
+    const auto response =
+        sent ? read_all(output[0]) : Result<Bytes>{std::unexpected{Error::unavailable}};
+    (void)::close(output[0]);
+    int status{};
+    (void)::waitpid(child, &status, 0);
+    constexpr std::array<std::byte, 6> prefix{
+        std::byte{'P'}, std::byte{'V'}, std::byte{'F'}, std::byte{'Y'}, std::byte{1}, std::byte{2},
+    };
+    if (!response.has_value() || status != 0 || response->size() < prefix.size() ||
+        !std::ranges::equal(ByteView{*response}.first(prefix.size()), prefix)) {
+        return std::unexpected{Error::denied};
+    }
+    return {};
 }
 } // namespace
 
@@ -122,6 +551,211 @@ auto route_enrollment_allows(const RouteEnrollment &route, const UserId caller_u
            std::ranges::any_of(route.allowed_keys, [&key](const HardwareKeyFingerprint &candidate) {
                return candidate.value == key.value;
            });
+}
+
+auto parse_root_policy_document(const ByteView document) -> Result<RootPolicy> {
+    if (document.empty() || document.size() > Limits::maximum_frame_bytes) {
+        return std::unexpected{Error::invalid_input};
+    }
+    auto parsed = JsonParser{document}.parse();
+    const JsonObject *const root = parsed.has_value() ? as_object(*parsed) : nullptr;
+    if (root == nullptr) {
+        return std::unexpected{Error::invalid_input};
+    }
+    const auto version = required_number(*root, "version");
+    const auto boot = required_string(*root, "boot_identity");
+    const auto profile = required_string(*root, "profile");
+    const auto generation = required_number(*root, "policy_generation");
+    const JsonValue *const limits_value = member(*root, "limits");
+    const JsonObject *const limits_object =
+        limits_value == nullptr ? nullptr : as_object(*limits_value);
+    const JsonValue *const routes_value = member(*root, "routes");
+    const JsonArray *const routes_array =
+        routes_value == nullptr ? nullptr : as_array(*routes_value);
+    if (!version.has_value() || *version != 1U || !boot.has_value() || !profile.has_value() ||
+        !generation.has_value() || *generation == 0U || limits_object == nullptr ||
+        routes_array == nullptr || routes_array->empty()) {
+        return std::unexpected{Error::invalid_input};
+    }
+    const auto route_seconds = required_number(*limits_object, "maximum_route_seconds");
+    const auto approval_seconds = required_number(*limits_object, "maximum_approval_seconds");
+    const auto pending = required_number(*limits_object, "maximum_pending_jobs_per_uid");
+    const auto active = required_number(*limits_object, "maximum_active_routes_per_uid");
+    if (!route_seconds.has_value() || !approval_seconds.has_value() || !pending.has_value() ||
+        !active.has_value() || *route_seconds > static_cast<std::uint64_t>(LLONG_MAX) ||
+        *approval_seconds > static_cast<std::uint64_t>(LLONG_MAX) ||
+        *pending > std::numeric_limits<std::size_t>::max() ||
+        *active > std::numeric_limits<std::size_t>::max()) {
+        return std::unexpected{Error::invalid_input};
+    }
+    RootPolicyConfiguration configuration{
+        .boot_identity = {.value = *boot},
+        .profile = {.value = *profile},
+        .policy_generation = *generation,
+        .limits =
+            {
+                .maximum_route_lifetime =
+                    std::chrono::seconds{static_cast<long long>(*route_seconds)},
+                .maximum_approval_lifetime =
+                    std::chrono::seconds{static_cast<long long>(*approval_seconds)},
+                .maximum_pending_jobs_per_uid = static_cast<std::size_t>(*pending),
+                .maximum_active_routes_per_uid = static_cast<std::size_t>(*active),
+            },
+        .routes = {},
+    };
+    configuration.routes.reserve(routes_array->size());
+    for (const JsonValue &route_value : *routes_array) {
+        const JsonObject *const route_object = as_object(route_value);
+        if (route_object == nullptr) {
+            return std::unexpected{Error::invalid_input};
+        }
+        const auto id_text = required_string(*route_object, "id");
+        const auto requester = required_string(*route_object, "requester");
+        const auto target = required_string(*route_object, "target");
+        const auto seat = required_string(*route_object, "seat");
+        const auto requester_broker = required_string(*route_object, "requester_broker");
+        const auto target_broker = required_string(*route_object, "target_broker");
+        const auto seat_broker = required_string(*route_object, "seat_broker");
+        const auto selected_key = required_string(*route_object, "selected_key");
+        const auto duration = required_number(*route_object, "route_seconds");
+        const auto keys = parse_keys(*route_object);
+        const auto callers = parse_uids(*route_object, "caller_uids");
+        const auto administrators = parse_uids(*route_object, "administrator_uids");
+        if (!id_text.has_value() || !requester.has_value() || !target.has_value() ||
+            !seat.has_value() || !requester_broker.has_value() || !target_broker.has_value() ||
+            !seat_broker.has_value() || !selected_key.has_value() || !duration.has_value() ||
+            *duration > static_cast<std::uint64_t>(LLONG_MAX) || !keys.has_value() ||
+            !callers.has_value() || !administrators.has_value()) {
+            return std::unexpected{Error::invalid_input};
+        }
+        const auto identifier = parse_route_id(*id_text);
+        if (!identifier.has_value()) {
+            return std::unexpected{identifier.error()};
+        }
+        configuration.routes.push_back({
+            .route =
+                {
+                    .id = *identifier,
+                    .profile = configuration.profile,
+                    .requester = {.pinned_key = *requester},
+                    .target = {.pinned_key = *target},
+                    .seat = {.pinned_key = *seat},
+                    .selected_key = {.value = *selected_key},
+                    .policy_generation = configuration.policy_generation,
+                    .remaining_lifetime = std::chrono::seconds{static_cast<long long>(*duration)},
+                },
+            .requester_broker = {.pinned_key = *requester_broker},
+            .target_broker = {.pinned_key = *target_broker},
+            .seat_broker = {.pinned_key = *seat_broker},
+            .allowed_keys = *keys,
+            .caller_uids = *callers,
+            .administrator_uids = *administrators,
+        });
+    }
+    return RootPolicy::create(std::move(configuration));
+}
+
+auto RootPolicy::load_root_owned(const std::filesystem::path &path) -> Result<RootPolicy> {
+    struct stat before{};
+    if (::lstat(path.c_str(), &before) != 0 || !S_ISREG(before.st_mode) || before.st_uid != 0 ||
+        (static_cast<unsigned int>(before.st_mode) &
+         (static_cast<unsigned int>(S_IWGRP) | static_cast<unsigned int>(S_IWOTH))) != 0U) {
+        return std::unexpected{Error::denied};
+    }
+    const int descriptor = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (descriptor < 0) {
+        return std::unexpected{Error::unavailable};
+    }
+    struct stat opened{};
+    const bool same_file = ::fstat(descriptor, &opened) == 0 && opened.st_dev == before.st_dev &&
+                           opened.st_ino == before.st_ino && opened.st_uid == 0;
+    Bytes document;
+    document.reserve(4096U);
+    std::array<std::byte, 4096> chunk{};
+    while (same_file && document.size() <= Limits::maximum_frame_bytes) {
+        const auto count = ::read(descriptor, chunk.data(), chunk.size());
+        if (count < 0 && errno == EINTR) {
+            continue;
+        }
+        if (count < 0) {
+            (void)::close(descriptor);
+            return std::unexpected{Error::unavailable};
+        }
+        if (count == 0) {
+            break;
+        }
+        document.insert(document.end(), chunk.begin(),
+                        chunk.begin() + static_cast<std::ptrdiff_t>(count));
+    }
+    (void)::close(descriptor);
+    if (!same_file || document.size() > Limits::maximum_frame_bytes) {
+        return std::unexpected{Error::denied};
+    }
+    return parse_root_policy_document(document);
+}
+
+auto verify_origin_attestation(const OriginAttestation &attestation,
+                               const RouteEnrollment &enrollment, const Nonce &target_nonce,
+                               const ChallengeDigest &invocation_digest) -> Result<void> {
+    if (attestation.route_id.value != enrollment.route.id.value ||
+        attestation.target_nonce.value != target_nonce.value ||
+        attestation.invocation_digest.value != invocation_digest.value ||
+        attestation.requester_broker.pinned_key != enrollment.requester_broker.pinned_key ||
+        attestation.requester_caller.uid == 0U || attestation.signature.empty()) {
+        return std::unexpected{Error::denied};
+    }
+    Bytes record{std::byte{'P'}, std::byte{'O'}, std::byte{'R'}, std::byte{1}};
+    record.insert(record.end(), attestation.route_id.value.begin(),
+                  attestation.route_id.value.end());
+    record.insert(record.end(), attestation.request_id.value.begin(),
+                  attestation.request_id.value.end());
+    record.insert(record.end(), attestation.target_nonce.value.begin(),
+                  attestation.target_nonce.value.end());
+    append_identity(record, attestation.requester_caller);
+    if (!append_field(record, attestation.invocation_digest.value) ||
+        !append_field(record, attestation.requester_broker.pinned_key)) {
+        return std::unexpected{Error::denied};
+    }
+    return verify_broker_signature(enrollment.requester_broker.pinned_key, record,
+                                   attestation.signature);
+}
+
+auto CommitmentSequencer::prepare(const RequestId &id) -> Result<void> {
+    std::scoped_lock const guard{mutex_};
+    const auto [unused, inserted] = states_.emplace(id.value, State::pending);
+    return inserted ? Result<void>{} : Result<void>{std::unexpected{Error::denied}};
+}
+
+auto CommitmentSequencer::observe(const RequestId &id, const TargetEvent event)
+    -> Result<ExecutionResult> {
+    std::scoped_lock const guard{mutex_};
+    const auto found = states_.find(id.value);
+    if (found == states_.end()) {
+        return std::unexpected{Error::denied};
+    }
+    if (found->second == State::pending) {
+        found->second = State::not_started;
+    }
+    (void)event;
+    const ExecutionOutcome outcome = found->second == State::not_started
+                                         ? ExecutionOutcome{NotStarted{}}
+                                         : ExecutionOutcome{Committed{}};
+    return ExecutionResult{.request_id = id, .outcome = outcome};
+}
+
+auto CommitmentSequencer::commit(const RequestId &id) -> Result<ExecutionResult> {
+    std::scoped_lock const guard{mutex_};
+    const auto found = states_.find(id.value);
+    if (found == states_.end()) {
+        return std::unexpected{Error::denied};
+    }
+    if (found->second == State::pending) {
+        found->second = State::committed;
+    }
+    const ExecutionOutcome outcome = found->second == State::not_started
+                                         ? ExecutionOutcome{NotStarted{}}
+                                         : ExecutionOutcome{Committed{}};
+    return ExecutionResult{.request_id = id, .outcome = outcome};
 }
 
 } // namespace omarchy::privilege
