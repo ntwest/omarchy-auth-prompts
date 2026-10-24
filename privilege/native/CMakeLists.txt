@@ -149,6 +149,45 @@ target_include_directories(omarchy_privilege_seat_observation_signer PUBLIC "${C
 target_compile_features(omarchy_privilege_seat_observation_signer PUBLIC cxx_std_23)
 set_target_properties(omarchy_privilege_seat_observation_signer PROPERTIES CXX_EXTENSIONS OFF)
 
+add_library(omarchy_privilege_seat_observation_issuer
+    "${CMAKE_CURRENT_SOURCE_DIR}/seat_observation_issuer.cpp"
+)
+add_library(omarchy::privilege_seat_observation_issuer ALIAS
+    omarchy_privilege_seat_observation_issuer)
+target_link_libraries(omarchy_privilege_seat_observation_issuer PUBLIC
+    omarchy::privilege_seat_observation_signer)
+target_include_directories(omarchy_privilege_seat_observation_issuer PUBLIC
+    "${CMAKE_CURRENT_SOURCE_DIR}")
+target_compile_features(omarchy_privilege_seat_observation_issuer PUBLIC cxx_std_23)
+set_target_properties(omarchy_privilege_seat_observation_issuer PROPERTIES CXX_EXTENSIONS OFF)
+
+add_library(omarchy_privilege_seat_observation_verifier
+    "${CMAKE_CURRENT_SOURCE_DIR}/seat_observation_verifier.cpp"
+)
+add_library(omarchy::privilege_seat_observation_verifier ALIAS
+    omarchy_privilege_seat_observation_verifier)
+target_link_libraries(omarchy_privilege_seat_observation_verifier PUBLIC
+    omarchy::privilege_seat_observation_wire)
+target_include_directories(omarchy_privilege_seat_observation_verifier PUBLIC
+    "${CMAKE_CURRENT_SOURCE_DIR}")
+target_compile_features(omarchy_privilege_seat_observation_verifier PUBLIC cxx_std_23)
+set_target_properties(omarchy_privilege_seat_observation_verifier PROPERTIES CXX_EXTENSIONS OFF)
+
+if(BUILD_TESTING)
+    add_library(omarchy_privilege_seat_observation_verifier_test_harness
+        "${CMAKE_CURRENT_SOURCE_DIR}/seat_observation_verifier.cpp"
+    )
+    target_compile_definitions(omarchy_privilege_seat_observation_verifier_test_harness
+        PUBLIC OMARCHY_PRIVILEGE_SEAT_OBSERVATION_VERIFIER_TEST_ACCESS=1)
+    target_link_libraries(omarchy_privilege_seat_observation_verifier_test_harness PUBLIC
+        omarchy::privilege_seat_observation_wire)
+    target_include_directories(omarchy_privilege_seat_observation_verifier_test_harness PUBLIC
+        "${CMAKE_CURRENT_SOURCE_DIR}")
+    target_compile_features(omarchy_privilege_seat_observation_verifier_test_harness PUBLIC cxx_std_23)
+    set_target_properties(omarchy_privilege_seat_observation_verifier_test_harness PROPERTIES
+        CXX_EXTENSIONS OFF)
+endif()
+
 add_library(omarchy_privilege_seat_runtime_sources
     "${CMAKE_CURRENT_SOURCE_DIR}/seat_runtime_sources.cpp"
 )
@@ -372,6 +411,17 @@ target_link_libraries(omarchy_privilege_protocol PRIVATE OpenSSL::Crypto)
 target_link_libraries(omarchy_privilege_status_protocol PRIVATE OpenSSL::Crypto)
 target_link_libraries(omarchy_privilege_popup_admission PRIVATE OpenSSL::Crypto)
 pkg_check_modules(SYSTEMD REQUIRED IMPORTED_TARGET libsystemd)
+add_library(omarchy_privilege_seat_lock_source
+    "${CMAKE_CURRENT_SOURCE_DIR}/seat_lock_source.cpp"
+)
+add_library(omarchy::privilege_seat_lock_source ALIAS omarchy_privilege_seat_lock_source)
+target_link_libraries(omarchy_privilege_seat_lock_source PUBLIC
+    omarchy::privilege_seat_observation_signer omarchy::privilege_seat_popup_service)
+target_link_libraries(omarchy_privilege_seat_lock_source PRIVATE PkgConfig::SYSTEMD)
+target_include_directories(omarchy_privilege_seat_lock_source PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
+target_compile_features(omarchy_privilege_seat_lock_source PUBLIC cxx_std_23)
+set_target_properties(omarchy_privilege_seat_lock_source PROPERTIES CXX_EXTENSIONS OFF)
+
 add_library(omarchy_privilege_launcher
     "${CMAKE_CURRENT_SOURCE_DIR}/launcher.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/offline_verifier.cpp"
@@ -484,6 +534,27 @@ add_executable(privilege_seat_observation_signer_test
 target_link_libraries(privilege_seat_observation_signer_test PRIVATE
     omarchy::privilege_seat_observation_signer)
 set_target_properties(privilege_seat_observation_signer_test PROPERTIES CXX_EXTENSIONS OFF)
+
+add_executable(privilege_seat_observation_issuer_test
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../tests/native/privilege/seat_observation_issuer_test.cpp"
+)
+target_link_libraries(privilege_seat_observation_issuer_test PRIVATE
+    omarchy::privilege_seat_observation_issuer)
+set_target_properties(privilege_seat_observation_issuer_test PROPERTIES CXX_EXTENSIONS OFF)
+
+add_executable(privilege_seat_observation_verifier_test
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../tests/native/privilege/seat_observation_verifier_test.cpp"
+)
+target_link_libraries(privilege_seat_observation_verifier_test PRIVATE
+    omarchy_privilege_seat_observation_verifier_test_harness)
+set_target_properties(privilege_seat_observation_verifier_test PROPERTIES CXX_EXTENSIONS OFF)
+
+add_executable(privilege_seat_lock_source_test
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../tests/native/privilege/seat_lock_source_test.cpp"
+)
+target_link_libraries(privilege_seat_lock_source_test PRIVATE
+    omarchy::privilege_seat_lock_source)
+set_target_properties(privilege_seat_lock_source_test PROPERTIES CXX_EXTENSIONS OFF)
 
 add_executable(privilege_seat_runtime_sources_test
     "${CMAKE_CURRENT_SOURCE_DIR}/../../tests/native/privilege/seat_runtime_sources_test.cpp"
@@ -640,14 +711,14 @@ target_link_options(privilege_broker_executor_test PRIVATE "-Wl,--wrap=syscall" 
 set_target_properties(privilege_broker_executor_test PROPERTIES CXX_EXTENSIONS OFF)
 
 if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
-    foreach(target omarchy_privilege_policy omarchy_privilege_protocol omarchy_privilege_status_protocol omarchy_privilege_status_wire omarchy_privilege_status_session omarchy_privilege_outcomes omarchy_privilege_requester_submissions omarchy_privilege_requester_status_proof omarchy_privilege_requester_status_proof_wire omarchy_privilege_requester_origin_proof omarchy_privilege_requester_proof_wire omarchy_privilege_seat_observation omarchy_privilege_seat_observation_wire omarchy_privilege_seat_observation_signer omarchy_privilege_seat_runtime_sources omarchy_privilege_popup_admission omarchy_privilege_popup_admission_issuer omarchy_privilege_seat_popup_service omarchy_privilege_root_popup_reply_endpoint omarchy_privilege_seat_context_socket omarchy_privilege_target_exchange_wire omarchy_privilege_status_owner_adapter omarchy_privilege_status_helper_crypto omarchy_privilege_status_runtime omarchy_privilege_origin_preflight
+    foreach(target omarchy_privilege_policy omarchy_privilege_protocol omarchy_privilege_status_protocol omarchy_privilege_status_wire omarchy_privilege_status_session omarchy_privilege_outcomes omarchy_privilege_requester_submissions omarchy_privilege_requester_status_proof omarchy_privilege_requester_status_proof_wire omarchy_privilege_requester_origin_proof omarchy_privilege_requester_proof_wire omarchy_privilege_seat_observation omarchy_privilege_seat_observation_wire omarchy_privilege_seat_observation_signer omarchy_privilege_seat_observation_issuer omarchy_privilege_seat_observation_verifier omarchy_privilege_seat_lock_source omarchy_privilege_seat_runtime_sources omarchy_privilege_popup_admission omarchy_privilege_popup_admission_issuer omarchy_privilege_seat_popup_service omarchy_privilege_root_popup_reply_endpoint omarchy_privilege_seat_context_socket omarchy_privilege_target_exchange_wire omarchy_privilege_status_owner_adapter omarchy_privilege_status_helper_crypto omarchy_privilege_status_runtime omarchy_privilege_origin_preflight
                    omarchy_privilege_scope omarchy_privilege_broker omarchy_privilege_broker_wire
                    omarchy_privilege_broker_server omarchy_privilege_broker_executor
                    omarchy_privilege_broker_service
                    omarchy_privilege_launcher omarchy_privilege_target_controller privilege_types_test
                    privilege_policy_image_test privilege_policy_suite privilege_protocol_test privilege_status_protocol_test privilege_status_wire_test privilege_status_session_test privilege_status_owner_adapter_test privilege_status_helper_crypto_test privilege_status_runtime_test privilege_origin_preflight_test
                    privilege_pending_auth_agent privilege_outcomes_test privilege_requester_submissions_test privilege_scope_suite
-                   privilege_requester_status_proof_test privilege_requester_status_proof_wire_test privilege_requester_origin_proof_test privilege_requester_proof_wire_test privilege_seat_observation_test privilege_seat_observation_wire_test privilege_seat_observation_signer_test privilege_seat_runtime_sources_test privilege_popup_admission_test privilege_popup_admission_issuer_test privilege_seat_popup_service_test privilege_root_popup_reply_endpoint_test privilege_seat_context_socket_test privilege_target_exchange_wire_test
+                   privilege_requester_status_proof_test privilege_requester_status_proof_wire_test privilege_requester_origin_proof_test privilege_requester_proof_wire_test privilege_seat_observation_test privilege_seat_observation_wire_test privilege_seat_observation_signer_test privilege_seat_observation_issuer_test privilege_seat_observation_verifier_test privilege_seat_lock_source_test privilege_seat_runtime_sources_test privilege_popup_admission_test privilege_popup_admission_issuer_test privilege_seat_popup_service_test privilege_root_popup_reply_endpoint_test privilege_seat_context_socket_test privilege_target_exchange_wire_test
                    privilege_scope_test privilege_authority_suite privilege_callback_suite
                    privilege_launcher_test privilege_target_controller_test privilege_polkit_agent_test privilege_authority_marker_test
                    privilege_scope_outcome_marker_test privilege_broker_test privilege_broker_wire_test
@@ -669,6 +740,11 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
         )
     endforeach()
     if(BUILD_TESTING)
+        target_compile_options(omarchy_privilege_seat_observation_verifier_test_harness PRIVATE
+            -Wall -Wextra -Wpedantic -Wconversion -Wsign-conversion -Wshadow -Wold-style-cast
+            -Wnon-virtual-dtor -Woverloaded-virtual -Wnull-dereference -Wdouble-promotion
+            -Wformat=2 -Wcast-align
+        )
         target_compile_options(omarchy_privilege_broker_server_test_harness PRIVATE
             -Wall -Wextra -Wpedantic -Wconversion -Wsign-conversion -Wshadow -Wold-style-cast
             -Wnon-virtual-dtor -Woverloaded-virtual -Wnull-dereference -Wdouble-promotion
@@ -683,14 +759,14 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
 endif()
 
 if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
-    foreach(target omarchy_privilege_policy omarchy_privilege_protocol omarchy_privilege_status_protocol omarchy_privilege_status_wire omarchy_privilege_status_session omarchy_privilege_outcomes omarchy_privilege_requester_submissions omarchy_privilege_requester_status_proof omarchy_privilege_requester_status_proof_wire omarchy_privilege_requester_origin_proof omarchy_privilege_requester_proof_wire omarchy_privilege_seat_observation omarchy_privilege_seat_observation_wire omarchy_privilege_seat_observation_signer omarchy_privilege_seat_runtime_sources omarchy_privilege_popup_admission omarchy_privilege_popup_admission_issuer omarchy_privilege_seat_popup_service omarchy_privilege_root_popup_reply_endpoint omarchy_privilege_seat_context_socket omarchy_privilege_target_exchange_wire omarchy_privilege_status_owner_adapter omarchy_privilege_status_helper_crypto omarchy_privilege_status_runtime omarchy_privilege_origin_preflight
+    foreach(target omarchy_privilege_policy omarchy_privilege_protocol omarchy_privilege_status_protocol omarchy_privilege_status_wire omarchy_privilege_status_session omarchy_privilege_outcomes omarchy_privilege_requester_submissions omarchy_privilege_requester_status_proof omarchy_privilege_requester_status_proof_wire omarchy_privilege_requester_origin_proof omarchy_privilege_requester_proof_wire omarchy_privilege_seat_observation omarchy_privilege_seat_observation_wire omarchy_privilege_seat_observation_signer omarchy_privilege_seat_observation_issuer omarchy_privilege_seat_observation_verifier omarchy_privilege_seat_lock_source omarchy_privilege_seat_runtime_sources omarchy_privilege_popup_admission omarchy_privilege_popup_admission_issuer omarchy_privilege_seat_popup_service omarchy_privilege_root_popup_reply_endpoint omarchy_privilege_seat_context_socket omarchy_privilege_target_exchange_wire omarchy_privilege_status_owner_adapter omarchy_privilege_status_helper_crypto omarchy_privilege_status_runtime omarchy_privilege_origin_preflight
                    omarchy_privilege_scope omarchy_privilege_broker omarchy_privilege_broker_wire
                    omarchy_privilege_broker_server omarchy_privilege_broker_executor
                    omarchy_privilege_broker_service
                    omarchy_privilege_launcher omarchy_privilege_target_controller privilege_types_test
                    privilege_policy_image_test privilege_policy_suite privilege_protocol_test privilege_status_protocol_test privilege_status_wire_test privilege_status_session_test privilege_status_owner_adapter_test privilege_status_helper_crypto_test privilege_status_runtime_test privilege_origin_preflight_test
                    privilege_pending_auth_agent privilege_outcomes_test privilege_requester_submissions_test privilege_scope_suite
-                   privilege_requester_status_proof_test privilege_requester_status_proof_wire_test privilege_requester_origin_proof_test privilege_requester_proof_wire_test privilege_seat_observation_test privilege_seat_observation_wire_test privilege_seat_observation_signer_test privilege_seat_runtime_sources_test privilege_popup_admission_test privilege_popup_admission_issuer_test privilege_seat_popup_service_test privilege_root_popup_reply_endpoint_test privilege_seat_context_socket_test privilege_target_exchange_wire_test
+                   privilege_requester_status_proof_test privilege_requester_status_proof_wire_test privilege_requester_origin_proof_test privilege_requester_proof_wire_test privilege_seat_observation_test privilege_seat_observation_wire_test privilege_seat_observation_signer_test privilege_seat_observation_issuer_test privilege_seat_observation_verifier_test privilege_seat_lock_source_test privilege_seat_runtime_sources_test privilege_popup_admission_test privilege_popup_admission_issuer_test privilege_seat_popup_service_test privilege_root_popup_reply_endpoint_test privilege_seat_context_socket_test privilege_target_exchange_wire_test
                    privilege_scope_test privilege_authority_suite privilege_callback_suite
                    privilege_launcher_test privilege_target_controller_test privilege_polkit_agent_test privilege_authority_marker_test
                    privilege_scope_outcome_marker_test privilege_broker_test privilege_broker_wire_test
@@ -698,6 +774,9 @@ if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
         target_compile_options(${target} PRIVATE -Wimplicit-fallthrough)
     endforeach()
     if(BUILD_TESTING)
+        target_compile_options(omarchy_privilege_seat_observation_verifier_test_harness PRIVATE
+            -Wimplicit-fallthrough
+        )
         target_compile_options(omarchy_privilege_broker_server_test_harness PRIVATE
             -Wimplicit-fallthrough
         )
@@ -725,6 +804,9 @@ if(BUILD_TESTING)
     add_test(NAME privilege_seat_observation_test COMMAND privilege_seat_observation_test)
     add_test(NAME privilege_seat_observation_wire_test COMMAND privilege_seat_observation_wire_test)
     add_test(NAME privilege_seat_observation_signer_test COMMAND privilege_seat_observation_signer_test)
+    add_test(NAME privilege_seat_observation_issuer_test COMMAND privilege_seat_observation_issuer_test)
+    add_test(NAME privilege_seat_observation_verifier_test COMMAND privilege_seat_observation_verifier_test)
+    add_test(NAME privilege_seat_lock_source_test COMMAND privilege_seat_lock_source_test)
     add_test(NAME privilege_seat_runtime_sources_test COMMAND privilege_seat_runtime_sources_test)
     add_test(NAME privilege_popup_admission_test COMMAND privilege_popup_admission_test)
     add_test(NAME privilege_popup_admission_issuer_test COMMAND privilege_popup_admission_issuer_test)

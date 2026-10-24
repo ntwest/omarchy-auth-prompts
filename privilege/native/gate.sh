@@ -60,6 +60,15 @@ readonly seat_observation_test="${repository_dir}/tests/native/privilege/seat_ob
 readonly seat_observation_wire_header="${source_dir}/seat_observation_wire.hpp"
 readonly seat_observation_wire="${source_dir}/seat_observation_wire.cpp"
 readonly seat_observation_wire_test="${repository_dir}/tests/native/privilege/seat_observation_wire_test.cpp"
+readonly seat_observation_issuer_header="${source_dir}/seat_observation_issuer.hpp"
+readonly seat_observation_issuer="${source_dir}/seat_observation_issuer.cpp"
+readonly seat_observation_issuer_test="${repository_dir}/tests/native/privilege/seat_observation_issuer_test.cpp"
+readonly seat_observation_verifier_header="${source_dir}/seat_observation_verifier.hpp"
+readonly seat_observation_verifier="${source_dir}/seat_observation_verifier.cpp"
+readonly seat_observation_verifier_test="${repository_dir}/tests/native/privilege/seat_observation_verifier_test.cpp"
+readonly seat_lock_source_header="${source_dir}/seat_lock_source.hpp"
+readonly seat_lock_source="${source_dir}/seat_lock_source.cpp"
+readonly seat_lock_source_test="${repository_dir}/tests/native/privilege/seat_lock_source_test.cpp"
 readonly seat_runtime_sources_header="${source_dir}/seat_runtime_sources.hpp"
 readonly seat_runtime_sources="${source_dir}/seat_runtime_sources.cpp"
 readonly seat_runtime_sources_test="${repository_dir}/tests/native/privilege/seat_runtime_sources_test.cpp"
@@ -135,6 +144,9 @@ run_format() {
         "${requester_proof_wire_header}" "${requester_proof_wire}" "${requester_proof_wire_test}" \
         "${seat_observation_header}" "${seat_observation}" "${seat_observation_test}" \
         "${seat_observation_wire_header}" "${seat_observation_wire}" "${seat_observation_wire_test}" \
+        "${seat_observation_issuer_header}" "${seat_observation_issuer}" "${seat_observation_issuer_test}" \
+        "${seat_observation_verifier_header}" "${seat_observation_verifier}" "${seat_observation_verifier_test}" \
+        "${seat_lock_source_header}" "${seat_lock_source}" "${seat_lock_source_test}" \
         "${seat_runtime_sources_header}" "${seat_runtime_sources}" "${seat_runtime_sources_test}" \
         "${popup_admission_header}" "${popup_admission}" "${popup_admission_test}" \
         "${popup_admission_issuer_header}" "${popup_admission_issuer}" "${popup_admission_issuer_test}" \
@@ -170,6 +182,9 @@ run_lint() {
         "${requester_proof_wire}" "${requester_proof_wire_test}" \
         "${seat_observation}" "${seat_observation_test}" \
         "${seat_observation_wire}" "${seat_observation_wire_test}" \
+        "${seat_observation_issuer}" "${seat_observation_issuer_test}" \
+        "${seat_observation_verifier}" "${seat_observation_verifier_test}" \
+        "${seat_lock_source}" "${seat_lock_source_test}" \
         "${seat_runtime_sources}" "${seat_runtime_sources_test}" \
         "${popup_admission}" "${popup_admission_test}" \
         "${popup_admission_issuer}" "${popup_admission_issuer_test}" \
