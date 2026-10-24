@@ -1016,7 +1016,7 @@ auto Launcher::prepare_job(const Invocation &invocation, const Scope &scope,
     }
     record->challenge = {
         .protocol_version = 1U,
-        .purpose = SignedPurpose::approval,
+        .purpose = SignedPurpose::challenge,
         .request_id = job_request_id,
         .nonce = nonce,
         .broker_boot_identity = std::move(*wire_boot),
@@ -1109,15 +1109,19 @@ auto Launcher::commit_job(OwnedJob &job, const ApprovalReceipt &receipt,
             return impl_->outcomes.query(job.request_id);
         }
         record = found->second;
-        const auto held_frame = encode_challenge(record->challenge);
+        const auto held_approval_record = approval_record_for_challenge(record->challenge);
+        const auto held_approval_frame =
+            held_approval_record.has_value()
+                ? encode_approval_record(*held_approval_record)
+                : Result<Bytes>{std::unexpected{held_approval_record.error()}};
         if (record->committed || job.route_id.value != impl_->route.id.value ||
             job.scope.request_id.value != record->scope.request_id.value ||
             receipt.request_id_.value != job.request_id.value ||
             receipt.nonce_.value != record->challenge.nonce.value ||
             receipt.route_id_.value != impl_->route.id.value ||
             receipt.profile_.value != impl_->instance.profile.value ||
-            receipt.key_.value != impl_->route.selected_key.value || !held_frame.has_value() ||
-            receipt.signed_frame_ != *held_frame ||
+            receipt.key_.value != impl_->route.selected_key.value ||
+            !held_approval_frame.has_value() || receipt.approval_record_ != *held_approval_frame ||
             !same_invocation(receipt.invocation_, record->invocation) ||
             receipt.deadline_ != record->deadline ||
             std::chrono::steady_clock::now() >= receipt.deadline_ ||

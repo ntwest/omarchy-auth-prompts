@@ -28,11 +28,11 @@ class ApprovalReceipt final {
     friend class Launcher;
 
     ApprovalReceipt(RequestId request_id, Nonce nonce, RouteId route_id, ProfileId profile,
-                    HardwareKeyFingerprint key, Invocation invocation, Bytes signed_frame,
+                    HardwareKeyFingerprint key, Invocation invocation, Bytes approval_record,
                     std::chrono::steady_clock::time_point deadline)
         : request_id_{request_id}, nonce_{nonce}, route_id_{route_id}, profile_{std::move(profile)},
           key_{std::move(key)}, invocation_{std::move(invocation)},
-          signed_frame_{std::move(signed_frame)}, deadline_{deadline} {}
+          approval_record_{std::move(approval_record)}, deadline_{deadline} {}
 
     RequestId request_id_;
     Nonce nonce_;
@@ -40,13 +40,13 @@ class ApprovalReceipt final {
     ProfileId profile_;
     HardwareKeyFingerprint key_;
     Invocation invocation_;
-    Bytes signed_frame_;
+    Bytes approval_record_;
     std::chrono::steady_clock::time_point deadline_;
 };
 
 class OfflineApprovalVerifier final {
   public:
-    [[nodiscard]] static auto verify(const Challenge &signed_challenge, ByteView signature,
+    [[nodiscard]] static auto verify(const Challenge &target_challenge, const Approval &approval,
                                      ByteView enrolled_public_key, const Route &route,
                                      std::chrono::steady_clock::time_point target_deadline)
         -> Result<ApprovalReceipt>;

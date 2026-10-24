@@ -263,8 +263,9 @@ auto main() -> int {
     bool valid = true;
     const privilege::Challenge unsigned_challenge{};
     const privilege::Route unsigned_route{};
+    const privilege::Approval no_approval{};
     const auto unsigned_receipt = privilege::OfflineApprovalVerifier::verify(
-        unsigned_challenge, {}, {}, unsigned_route, std::chrono::steady_clock::now());
+        unsigned_challenge, no_approval, {}, unsigned_route, std::chrono::steady_clock::now());
     valid = check(!unsigned_receipt.has_value(), "unsigned approval rejected") && valid;
     valid = fingerprint_wire_test() && valid;
     valid = resource_boundary_test() && valid;

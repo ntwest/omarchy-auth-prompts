@@ -294,6 +294,26 @@ auto proof_signature(const privilege::ByteView frame) -> privilege::Result<privi
     return signature;
 }
 
+auto approval_for(const privilege::Challenge &challenge, privilege::Bytes signature)
+    -> privilege::Result<privilege::Approval> {
+    const auto record = privilege::approval_record_for_challenge(challenge);
+    if (!record.has_value()) {
+        return std::unexpected{record.error()};
+    }
+    return privilege::Approval{
+        .protocol_version = 1U,
+        .purpose = privilege::SignedPurpose::approval,
+        .request_id = record->request_id,
+        .route_id = record->route_id,
+        .nonce = record->nonce,
+        .challenge_digest = record->challenge_digest,
+        .selected_key = record->selected_key,
+        .signature = std::move(signature),
+        .user_present = true,
+        .user_verified = true,
+    };
+}
+
 auto verified_receipt(privilege::Launcher &launcher, const privilege::OwnedJob &job,
                       const privilege::Route &route, const privilege::ByteView public_key)
     -> privilege::Result<privilege::ApprovalReceipt> {
@@ -303,7 +323,10 @@ auto verified_receipt(privilege::Launcher &launcher, const privilege::OwnedJob &
         std::cerr << "authority stage=receipt_context\n";
         return std::unexpected{privilege::Error::denied};
     }
-    auto frame = privilege::encode_challenge(*challenge);
+    const auto record = privilege::approval_record_for_challenge(*challenge);
+    const auto frame = record.has_value()
+                           ? privilege::encode_approval_record(*record)
+                           : privilege::Result<privilege::Bytes>{std::unexpected{record.error()}};
     if (!frame.has_value()) {
         std::cerr << "authority stage=receipt_encode error=" << static_cast<int>(frame.error())
                   << '\n';
@@ -315,8 +338,12 @@ auto verified_receipt(privilege::Launcher &launcher, const privilege::OwnedJob &
                   << '\n';
         return std::unexpected{signature.error()};
     }
-    auto receipt = privilege::OfflineApprovalVerifier::verify(*challenge, *signature, public_key,
-                                                              route, *deadline);
+    const auto approval = approval_for(*challenge, std::move(*signature));
+    auto receipt =
+        approval.has_value()
+            ? privilege::OfflineApprovalVerifier::verify(*challenge, *approval, public_key, route,
+                                                         *deadline)
+            : privilege::Result<privilege::ApprovalReceipt>{std::unexpected{approval.error()}};
     if (!receipt.has_value()) {
         std::cerr << "authority stage=receipt_verify error=" << static_cast<int>(receipt.error())
                   << '\n';
@@ -1408,9 +1435,11 @@ auto run_implicit(privilege::Launcher &launcher, const privilege::Route &route,
     }
     auto challenge = launcher.approval_challenge(job->request_id);
     auto deadline = launcher.target_deadline(job->request_id);
+    const privilege::Approval no_approval{};
     if (!challenge.has_value() || !deadline.has_value() ||
         challenge->nonce.value == abandoned_challenge->nonce.value ||
-        privilege::OfflineApprovalVerifier::verify(*challenge, {}, public_key, route, *deadline)
+        privilege::OfflineApprovalVerifier::verify(*challenge, no_approval, public_key, route,
+                                                   *deadline)
             .has_value() ||
         std::filesystem::exists(observation_path(output))) {
         return false;
@@ -2320,8 +2349,13 @@ auto reverse_worker(const char direction, const int channel,
     if (!foreign_signature.has_value()) {
         return reverse_worker_failure(direction, "foreign_receive");
     }
-    auto foreign_receipt = privilege::OfflineApprovalVerifier::verify(
-        *challenge, *foreign_signature, public_key, context->route, *deadline);
+    const auto foreign_approval = approval_for(*challenge, std::move(*foreign_signature));
+    auto foreign_receipt =
+        foreign_approval.has_value()
+            ? privilege::OfflineApprovalVerifier::verify(*challenge, *foreign_approval, public_key,
+                                                         context->route, *deadline)
+            : privilege::Result<privilege::ApprovalReceipt>{
+                  std::unexpected{foreign_approval.error()}};
     if (foreign_receipt.has_value()) {
         return reverse_worker_failure(direction, "foreign_accepted");
     }
@@ -2335,11 +2369,15 @@ auto reverse_worker(const char direction, const int channel,
         return reverse_worker_failure(direction, "foreign_ack");
     }
     auto own_signature = reverse_receive_bytes(channel);
-    auto receipt = own_signature.has_value()
-                       ? privilege::OfflineApprovalVerifier::verify(
-                             *challenge, *own_signature, public_key, context->route, *deadline)
-                       : privilege::Result<privilege::ApprovalReceipt>{
-                             std::unexpected{privilege::Error::denied}};
+    const auto own_approval =
+        own_signature.has_value()
+            ? approval_for(*challenge, std::move(*own_signature))
+            : privilege::Result<privilege::Approval>{std::unexpected{privilege::Error::denied}};
+    auto receipt =
+        own_approval.has_value()
+            ? privilege::OfflineApprovalVerifier::verify(*challenge, *own_approval, public_key,
+                                                         context->route, *deadline)
+            : privilege::Result<privilege::ApprovalReceipt>{std::unexpected{own_approval.error()}};
     if (!receipt.has_value() || !attach_guest_turn(*context->launcher, *job)) {
         return reverse_worker_failure(direction, "own_receipt_or_turn");
     }
@@ -2399,8 +2437,32 @@ auto coordinate_reverse(const int first_socket, const int second_socket)
         std::cerr << "authority reverse stage=proof_exchange\n";
         return std::nullopt;
     }
-    auto first_signature = proof_signature(first->frame);
-    auto second_signature = proof_signature(second->frame);
+    const auto first_challenge = privilege::decode_challenge(first->frame);
+    const auto second_challenge = privilege::decode_challenge(second->frame);
+    const auto first_record = first_challenge.has_value()
+                                  ? privilege::approval_record_for_challenge(*first_challenge)
+                                  : privilege::Result<privilege::ApprovalRecord>{
+                                        std::unexpected{privilege::Error::denied}};
+    const auto second_record = second_challenge.has_value()
+                                   ? privilege::approval_record_for_challenge(*second_challenge)
+                                   : privilege::Result<privilege::ApprovalRecord>{
+                                         std::unexpected{privilege::Error::denied}};
+    const auto first_frame =
+        first_record.has_value()
+            ? privilege::encode_approval_record(*first_record)
+            : privilege::Result<privilege::Bytes>{std::unexpected{first_record.error()}};
+    const auto second_frame =
+        second_record.has_value()
+            ? privilege::encode_approval_record(*second_record)
+            : privilege::Result<privilege::Bytes>{std::unexpected{second_record.error()}};
+    auto first_signature =
+        first_frame.has_value()
+            ? proof_signature(*first_frame)
+            : privilege::Result<privilege::Bytes>{std::unexpected{first_frame.error()}};
+    auto second_signature =
+        second_frame.has_value()
+            ? proof_signature(*second_frame)
+            : privilege::Result<privilege::Bytes>{std::unexpected{second_frame.error()}};
     if (!first_signature.has_value() || !second_signature.has_value() ||
         *first_signature == *second_signature ||
         !reverse_send_bytes(first_socket, *second_signature) ||
