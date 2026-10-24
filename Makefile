@@ -23,6 +23,8 @@ test-js: ## The dialogs' JS model tests
 	cd polkit-dialog && node test-model.js
 	cd ssh-askpass/plugin && node test-model.js
 	cd ssh-askpass/plugin && node test-privilege-model.js
+	cd ssh-askpass/privilege-plugin && node test-transport-model.js
+	cd ssh-askpass/privilege-plugin && node test-verifier-gate.js
 
 test-shell: export OMARCHY_AUTH_PROMPTS_TEST := 1
 test-shell: ## pkexec-queued against a fake pkexec
