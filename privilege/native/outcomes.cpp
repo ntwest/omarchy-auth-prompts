@@ -6,11 +6,15 @@
 #include <array>
 #include <bit>
 #include <cerrno>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <dirent.h>
 #include <expected>
 #include <fcntl.h>
 #include <filesystem>
+#include <limits>
 #include <linux/fs.h>
 #include <memory>
 #include <mutex>
@@ -30,9 +34,11 @@ namespace omarchy::privilege {
 namespace {
 
 constexpr std::size_t maximum_requester_key_bytes{4'096U};
-constexpr std::size_t minimum_v2_record_size{31U};
-constexpr std::size_t maximum_v2_record_size{4'192U};
+constexpr std::size_t boot_identity_bytes{16U};
+constexpr std::size_t minimum_v3_record_size{79U};
+constexpr std::size_t maximum_v3_record_size{8'192U};
 constexpr std::string_view production_root{"/var/lib/omarchy-privilege/outcomes"};
+constexpr char lock_name[]{"outcomes.lock"};
 
 enum class RecordState : std::uint8_t {
     prepared = 1U,
@@ -47,6 +53,17 @@ struct Record final {
     RecordState state{RecordState::prepared};
     std::int32_t code{};
     std::optional<RequestOwner> owner;
+    std::array<std::byte, boot_identity_bytes> boot_identity{};
+    std::uint64_t recorded_monotonic_ns{};
+    std::uint64_t expiry_monotonic_ns{};
+    std::uint64_t recorded_wall_ns{};
+    std::uint64_t expiry_wall_ns{};
+};
+
+struct RecordTimes final {
+    std::array<std::byte, boot_identity_bytes> boot_identity{};
+    std::uint64_t monotonic_ns{};
+    std::uint64_t wall_ns{};
 };
 
 enum class Publication : std::uint8_t { create, replace };
@@ -81,6 +98,114 @@ class Descriptor final {
   private:
     int descriptor_;
 };
+
+[[nodiscard]] auto valid_policy(const OutcomeRetentionPolicy &policy) noexcept -> bool {
+    return policy.maximum_records > 0U && policy.retention > std::chrono::nanoseconds{} &&
+           policy.retention <= std::chrono::hours{24 * 30};
+}
+
+[[nodiscard]] auto read_boot_identity() -> Result<std::array<std::byte, boot_identity_bytes>> {
+    constexpr char path[]{"/proc/sys/kernel/random/boot_id"};
+    Descriptor const file{::open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW)};
+    if (file.get() < 0) {
+        return std::unexpected{Error::unavailable};
+    }
+    std::array<char, 37U> text{};
+    const ssize_t count = ::read(file.get(), text.data(), text.size());
+    if (!std::cmp_equal(count, text.size()) || text.back() != '\n') {
+        return std::unexpected{Error::unknown_execution_outcome};
+    }
+    std::array<std::byte, boot_identity_bytes> identity{};
+    std::size_t output{};
+    std::optional<unsigned int> high;
+    for (std::size_t index{}; index < text.size() - 1U; ++index) {
+        const char character = text[index];
+        if (index == 8U || index == 13U || index == 18U || index == 23U) {
+            if (character != '-') {
+                return std::unexpected{Error::unknown_execution_outcome};
+            }
+            continue;
+        }
+        if (character == '-') {
+            return std::unexpected{Error::unknown_execution_outcome};
+        }
+        unsigned int nibble{};
+        if (character >= '0' && character <= '9') {
+            nibble = static_cast<unsigned int>(character - '0');
+        } else if (character >= 'a' && character <= 'f') {
+            nibble = static_cast<unsigned int>(character - 'a' + 10);
+        } else {
+            return std::unexpected{Error::unknown_execution_outcome};
+        }
+        if (!high.has_value()) {
+            high = nibble;
+            continue;
+        }
+        if (output >= identity.size()) {
+            return std::unexpected{Error::unknown_execution_outcome};
+        }
+        identity[output++] = static_cast<std::byte>((*high << 4U) | nibble);
+        high.reset();
+    }
+    if (high.has_value() || output != identity.size()) {
+        return std::unexpected{Error::unknown_execution_outcome};
+    }
+    return identity;
+}
+
+template <typename Clock> [[nodiscard]] auto clock_nanoseconds() -> Result<std::uint64_t> {
+    const auto count =
+        std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch())
+            .count();
+    if (count < 0) {
+        return std::unexpected{Error::unavailable};
+    }
+    return static_cast<std::uint64_t>(count);
+}
+
+[[nodiscard]] auto current_times(const std::optional<VerifiedBootIdentity> &verified_boot_identity)
+    -> Result<RecordTimes> {
+    const auto boot =
+        verified_boot_identity.has_value()
+            ? Result<std::array<std::byte, boot_identity_bytes>>{verified_boot_identity->bytes()}
+            : read_boot_identity();
+    const auto monotonic = clock_nanoseconds<std::chrono::steady_clock>();
+    const auto wall = clock_nanoseconds<std::chrono::system_clock>();
+    if (!boot.has_value() || !monotonic.has_value() || !wall.has_value()) {
+        return std::unexpected{Error::unavailable};
+    }
+    return RecordTimes{
+        .boot_identity = *boot,
+        .monotonic_ns = *monotonic,
+        .wall_ns = *wall,
+    };
+}
+
+[[nodiscard]] auto add_retention(const std::uint64_t start,
+                                 const std::chrono::nanoseconds retention)
+    -> Result<std::uint64_t> {
+    const auto count = retention.count();
+    if (count <= 0 ||
+        static_cast<std::uintmax_t>(count) > std::numeric_limits<std::uint64_t>::max() - start) {
+        return std::unexpected{Error::unavailable};
+    }
+    return start + static_cast<std::uint64_t>(count);
+}
+
+auto assign_retention_times(Record &record, const OutcomeRetentionPolicy &policy,
+                            const RecordTimes &current) -> Result<void> {
+    const auto expiry_monotonic = add_retention(current.monotonic_ns, policy.retention);
+    const auto expiry_wall = add_retention(current.wall_ns, policy.retention);
+    if (!expiry_monotonic.has_value() || !expiry_wall.has_value()) {
+        return std::unexpected{Error::unavailable};
+    }
+    record.boot_identity = current.boot_identity;
+    record.recorded_monotonic_ns = current.monotonic_ns;
+    record.expiry_monotonic_ns = *expiry_monotonic;
+    record.recorded_wall_ns = current.wall_ns;
+    record.expiry_wall_ns = *expiry_wall;
+    return {};
+}
 
 [[nodiscard]] auto valid_id(const RequestId &id) -> bool {
     return std::ranges::any_of(id.value,
@@ -128,6 +253,33 @@ class Descriptor final {
         return std::unexpected{Error::denied};
     }
     return current;
+}
+
+[[nodiscard]] auto lock_directory(const int directory) -> Result<Descriptor> {
+    Descriptor lock{
+        ::openat(directory, lock_name, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600)};
+    if (lock.get() < 0) {
+        return std::unexpected{Error::unavailable};
+    }
+    struct stat metadata{};
+    if (::fstat(lock.get(), &metadata) != 0 || !S_ISREG(metadata.st_mode) || metadata.st_uid != 0 ||
+        (metadata.st_mode & 0777U) != 0600U || metadata.st_nlink != 1) {
+        return std::unexpected{Error::denied};
+    }
+    flock request{
+        .l_type = F_WRLCK,
+        .l_whence = SEEK_SET,
+        .l_start = 0,
+        .l_len = 0,
+        .l_pid = 0,
+    };
+#ifndef F_OFD_SETLK
+#error "OutcomeStore requires open-file-description locks"
+#endif
+    if (::fcntl(lock.get(), F_OFD_SETLK, &request) != 0) {
+        return std::unexpected{Error::unavailable};
+    }
+    return lock;
 }
 
 [[nodiscard]] auto checksum(const std::vector<std::uint8_t> &data) -> std::uint32_t {
@@ -214,10 +366,15 @@ auto append_array(std::vector<std::uint8_t> &data, const auto &value) -> void {
                                              record.owner->requester_broker.pinned_key.size() + 4U +
                                              4U + 4U + 8U
                                        : 0U;
-    data.reserve(minimum_v2_record_size + owner_size);
-    data.insert(data.end(), {'O', 'A', 'P', 'R', 2U, static_cast<std::uint8_t>(record.state)});
+    data.reserve(minimum_v3_record_size + owner_size);
+    data.insert(data.end(), {'O', 'A', 'P', 'R', 3U, static_cast<std::uint8_t>(record.state)});
     append_array(data, record.id.value);
     append_u32(data, std::bit_cast<std::uint32_t>(record.code));
+    append_array(data, record.boot_identity);
+    append_u64(data, record.recorded_monotonic_ns);
+    append_u64(data, record.expiry_monotonic_ns);
+    append_u64(data, record.recorded_wall_ns);
+    append_u64(data, record.expiry_wall_ns);
     data.push_back(record.owner.has_value() ? 1U : 0U);
     if (record.owner.has_value()) {
         const RequestOwner &owner = *record.owner;
@@ -245,8 +402,8 @@ auto append_array(std::vector<std::uint8_t> &data, const auto &value) -> void {
 
 [[nodiscard]] auto decode(const std::vector<std::uint8_t> &data, const RequestId &id)
     -> Result<Record> {
-    if (data.size() < minimum_v2_record_size || data[0] != 'O' || data[1] != 'A' ||
-        data[2] != 'P' || data[3] != 'R' || data[4] != 2U) {
+    if (data.size() < minimum_v3_record_size || data[0] != 'O' || data[1] != 'A' ||
+        data[2] != 'P' || data[3] != 'R' || data[4] != 3U) {
         return std::unexpected{Error::unknown_execution_outcome};
     }
     std::size_t checksum_offset = data.size() - 4U;
@@ -265,7 +422,18 @@ auto append_array(std::vector<std::uint8_t> &data, const auto &value) -> void {
     }
     std::size_t offset{22U};
     const auto code = take_u32(data, offset);
-    if (!code.has_value() || offset >= data.size()) {
+    std::array<std::byte, boot_identity_bytes> boot_identity{};
+    const bool boot_read = take_array(data, offset, boot_identity);
+    const auto recorded_monotonic = take_u64(data, offset);
+    const auto expiry_monotonic = take_u64(data, offset);
+    const auto recorded_wall = take_u64(data, offset);
+    const auto expiry_wall = take_u64(data, offset);
+    if (!code.has_value() || !boot_read || !recorded_monotonic.has_value() ||
+        !expiry_monotonic.has_value() || !recorded_wall.has_value() || !expiry_wall.has_value() ||
+        *expiry_monotonic <= *recorded_monotonic || *expiry_wall <= *recorded_wall ||
+        offset >= data.size() || !std::ranges::any_of(boot_identity, [](const std::byte value) {
+            return value != std::byte{};
+        })) {
         return std::unexpected{Error::unknown_execution_outcome};
     }
     const std::uint8_t has_owner = data[offset++];
@@ -277,6 +445,11 @@ auto append_array(std::vector<std::uint8_t> &data, const auto &value) -> void {
         .state = static_cast<RecordState>(data[5]),
         .code = std::bit_cast<std::int32_t>(*code),
         .owner = std::nullopt,
+        .boot_identity = boot_identity,
+        .recorded_monotonic_ns = *recorded_monotonic,
+        .expiry_monotonic_ns = *expiry_monotonic,
+        .recorded_wall_ns = *recorded_wall,
+        .expiry_wall_ns = *expiry_wall,
     };
     if (has_owner == 0U) {
         if (offset != data.size() - 4U) {
@@ -339,7 +512,7 @@ auto append_array(std::vector<std::uint8_t> &data, const auto &value) -> void {
         return std::unexpected{Error::unknown_execution_outcome};
     }
     const auto size = static_cast<std::size_t>(metadata.st_size);
-    if (size < minimum_v2_record_size || size > maximum_v2_record_size) {
+    if (size < minimum_v3_record_size || size > maximum_v3_record_size) {
         return std::unexpected{Error::unknown_execution_outcome};
     }
     std::vector<std::uint8_t> data(size);
@@ -357,6 +530,90 @@ auto append_array(std::vector<std::uint8_t> &data, const auto &value) -> void {
         return std::unexpected{parsed.error()};
     }
     return *parsed;
+}
+
+[[nodiscard]] auto decode_hex_id(const std::string_view name) -> std::optional<RequestId> {
+    if (name.size() != 34U || !name.starts_with("o-")) {
+        return std::nullopt;
+    }
+    RequestId id{};
+    for (std::size_t index{}; index < id.value.size(); ++index) {
+        const char high = name[2U + index * 2U];
+        const char low = name[3U + index * 2U];
+        const auto nibble = [](const char value) -> std::optional<unsigned int> {
+            if (value >= '0' && value <= '9') {
+                return static_cast<unsigned int>(value - '0');
+            }
+            if (value >= 'a' && value <= 'f') {
+                return static_cast<unsigned int>(value - 'a' + 10);
+            }
+            return std::nullopt;
+        };
+        const auto upper = nibble(high);
+        const auto lower = nibble(low);
+        if (!upper.has_value() || !lower.has_value()) {
+            return std::nullopt;
+        }
+        id.value[index] = static_cast<std::byte>((*upper << 4U) | *lower);
+    }
+    return id;
+}
+
+struct ScannedRecord final {
+    std::string name;
+    Record record;
+};
+
+[[nodiscard]] auto scan_records(const int directory) -> Result<std::vector<ScannedRecord>> {
+    Descriptor duplicate{::dup(directory)};
+    if (duplicate.get() < 0) {
+        return std::unexpected{Error::unavailable};
+    }
+    DIR *const raw_directory = ::fdopendir(duplicate.release());
+    if (raw_directory == nullptr) {
+        return std::unexpected{Error::unavailable};
+    }
+    struct Directory final {
+        DIR *value;
+
+        explicit Directory(DIR *const directory) noexcept : value{directory} {}
+        Directory(const Directory &) = delete;
+        auto operator=(const Directory &) -> Directory & = delete;
+        Directory(Directory &&) = delete;
+        auto operator=(Directory &&) -> Directory & = delete;
+        ~Directory() { (void)::closedir(value); }
+    };
+    const Directory opened{raw_directory};
+    std::vector<ScannedRecord> records;
+    errno = 0;
+    while (dirent *const entry = ::readdir(opened.value)) {
+        const std::string_view name{entry->d_name};
+        if (name == "." || name == ".." || name == ".nobackup" || name == lock_name) {
+            continue;
+        }
+        const auto id = decode_hex_id(name);
+        if (!id.has_value()) {
+            return std::unexpected{Error::unknown_execution_outcome};
+        }
+        const auto record = read_record(directory, *id);
+        if (!record.has_value() || !record->has_value()) {
+            return std::unexpected{Error::unknown_execution_outcome};
+        }
+        records.push_back(ScannedRecord{.name = std::string{name}, .record = **record});
+    }
+    if (errno != 0) {
+        return std::unexpected{Error::unavailable};
+    }
+    return records;
+}
+
+[[nodiscard]] auto terminal(const RecordState state) noexcept -> bool {
+    return state == RecordState::cancelled || state == RecordState::exited ||
+           state == RecordState::signaled;
+}
+
+[[nodiscard]] auto clock_synchronized() noexcept -> bool {
+    return ::access("/run/systemd/timesync/synchronized", F_OK) == 0;
 }
 
 [[nodiscard]] auto write_record(const int directory, const Record &record,
@@ -439,24 +696,92 @@ auto append_array(std::vector<std::uint8_t> &data, const auto &value) -> void {
 
 } // namespace
 
-OutcomeStore::OutcomeStore(const VerifiedDirectory directory) noexcept
-    : directory_descriptor_{directory.descriptor}, owner_pid_{::getpid()} {}
+auto OutcomeStore::capture_boot_identity() -> Result<VerifiedBootIdentity> {
+    if (::geteuid() != 0) {
+        return std::unexpected{Error::denied};
+    }
+    const auto identity = read_boot_identity();
+    if (!identity.has_value()) {
+        return std::unexpected{identity.error()};
+    }
+    return VerifiedBootIdentity{*identity};
+}
 
-OutcomeStore::~OutcomeStore() { (void)::close(directory_descriptor_); }
+OutcomeStore::OutcomeStore(const VerifiedDirectory directory,
+                           const OutcomeRetentionPolicy policy) noexcept
+    : directory_descriptor_{directory.descriptor}, lock_descriptor_{directory.lock_descriptor},
+      owner_pid_{::getpid()}, policy_{policy} {}
+
+OutcomeStore::~OutcomeStore() {
+    (void)::close(lock_descriptor_);
+    (void)::close(directory_descriptor_);
+}
 
 auto OutcomeStore::owned_by_current_process() const noexcept -> bool {
     return owner_pid_ == ::getpid();
 }
 
-auto OutcomeStore::open(const std::filesystem::path &root)
+auto OutcomeStore::open(const std::filesystem::path &root, const OutcomeRetentionPolicy policy)
     -> Result<std::unique_ptr<OutcomeStore>> {
+    if (!valid_policy(policy)) {
+        return std::unexpected{Error::invalid_input};
+    }
     auto directory = secure_directory(root);
     if (!directory.has_value()) {
         return std::unexpected{directory.error()};
     }
-    auto store = std::make_unique<OutcomeStore>(VerifiedDirectory{directory->get()});
-    (void)directory->release();
+    auto lock = lock_directory(directory->get());
+    if (!lock.has_value()) {
+        return std::unexpected{lock.error()};
+    }
+    auto store = std::make_unique<OutcomeStore>(
+        VerifiedDirectory{.descriptor = directory->release(), .lock_descriptor = lock->release()},
+        policy);
+    const auto current = current_times(policy.verified_boot_identity);
+    if (!current.has_value()) {
+        return std::unexpected{current.error()};
+    }
+    const auto pruned = store->prune_expired_locked(current->boot_identity, current->monotonic_ns,
+                                                    current->wall_ns);
+    if (!pruned.has_value()) {
+        return std::unexpected{pruned.error()};
+    }
     return store;
+}
+
+auto OutcomeStore::prune_expired_locked(const std::array<std::byte, 16> &boot_identity,
+                                        const std::uint64_t monotonic_ns,
+                                        const std::uint64_t wall_ns) -> Result<void> {
+    const auto records = scan_records(directory_descriptor_);
+    if (!records.has_value()) {
+        return std::unexpected{records.error()};
+    }
+    std::size_t retained{};
+    bool removed{};
+    for (const ScannedRecord &scanned : *records) {
+        const Record &record = scanned.record;
+        bool expired{};
+        if (record.boot_identity == boot_identity) {
+            expired = monotonic_ns >= record.expiry_monotonic_ns;
+        } else if (clock_synchronized() && wall_ns >= record.recorded_wall_ns) {
+            expired = wall_ns >= record.expiry_wall_ns;
+        }
+        // A prepared or committed record might still have a live child. The launcher must pass
+        // a verified child identity before those states can be safely reclaimed.
+        if (terminal(record.state) && expired) {
+            if (::unlinkat(directory_descriptor_, scanned.name.c_str(), 0) != 0) {
+                return std::unexpected{Error::unknown_execution_outcome};
+            }
+            removed = true;
+            continue;
+        }
+        ++retained;
+    }
+    if (removed && ::fsync(directory_descriptor_) != 0) {
+        return std::unexpected{Error::unknown_execution_outcome};
+    }
+    retained_records_ = retained;
+    return {};
 }
 
 auto OutcomeStore::record_prepared(const RequestId &id) -> Result<void> {
@@ -468,14 +793,34 @@ auto OutcomeStore::record_prepared(const RequestId &id) -> Result<void> {
     if (!valid_id(id)) {
         return std::unexpected{Error::invalid_input};
     }
+    const auto current = current_times(policy_.verified_boot_identity);
+    if (!current.has_value()) {
+        return std::unexpected{current.error()};
+    }
     const std::scoped_lock lock{mutex_};
-    const auto written = write_record(directory_descriptor_,
-                                      Record{.id = id, .owner = std::nullopt}, Publication::create);
+    const auto pruned =
+        prune_expired_locked(current->boot_identity, current->monotonic_ns, current->wall_ns);
+    if (!pruned.has_value()) {
+        return std::unexpected{pruned.error()};
+    }
+    if (retained_records_ >= policy_.maximum_records) {
+        return std::unexpected{Error::unavailable};
+    }
+    Record record{.id = id, .owner = std::nullopt};
+    const auto dated = assign_retention_times(record, policy_, *current);
+    if (!dated.has_value()) {
+        return std::unexpected{dated.error()};
+    }
+    const auto written = write_record(directory_descriptor_, record, Publication::create);
     if (!written.has_value()) {
         return std::unexpected{written.error()};
     }
     const auto [unused, inserted] = owned_ids_.insert(id.value);
-    return inserted ? Result<void>{} : Result<void>{std::unexpected{Error::unavailable}};
+    if (!inserted) {
+        return std::unexpected{Error::unknown_execution_outcome};
+    }
+    ++retained_records_;
+    return {};
 }
 
 auto OutcomeStore::record_prepared(const RequestId &id, const VerifiedRequestOwner &owner)
@@ -489,14 +834,34 @@ auto OutcomeStore::record_prepared(const RequestId &id, const VerifiedRequestOwn
     if (!valid_owner(owner.owner_)) {
         return std::unexpected{Error::denied};
     }
+    const auto current = current_times(policy_.verified_boot_identity);
+    if (!current.has_value()) {
+        return std::unexpected{current.error()};
+    }
     const std::scoped_lock lock{mutex_};
-    const auto written = write_record(directory_descriptor_,
-                                      Record{.id = id, .owner = owner.owner_}, Publication::create);
+    const auto pruned =
+        prune_expired_locked(current->boot_identity, current->monotonic_ns, current->wall_ns);
+    if (!pruned.has_value()) {
+        return std::unexpected{pruned.error()};
+    }
+    if (retained_records_ >= policy_.maximum_records) {
+        return std::unexpected{Error::unavailable};
+    }
+    Record record{.id = id, .owner = owner.owner_};
+    const auto dated = assign_retention_times(record, policy_, *current);
+    if (!dated.has_value()) {
+        return std::unexpected{dated.error()};
+    }
+    const auto written = write_record(directory_descriptor_, record, Publication::create);
     if (!written.has_value()) {
         return std::unexpected{written.error()};
     }
     const auto [unused, inserted] = owned_ids_.insert(id.value);
-    return inserted ? Result<void>{} : Result<void>{std::unexpected{Error::unavailable}};
+    if (!inserted) {
+        return std::unexpected{Error::unknown_execution_outcome};
+    }
+    ++retained_records_;
+    return {};
 }
 
 auto OutcomeStore::commit(const RequestId &id) -> Result<ExecutionResult> {
@@ -505,6 +870,10 @@ auto OutcomeStore::commit(const RequestId &id) -> Result<ExecutionResult> {
     }
     if (!valid_id(id)) {
         return std::unexpected{Error::invalid_input};
+    }
+    const auto current = current_times(policy_.verified_boot_identity);
+    if (!current.has_value()) {
+        return std::unexpected{current.error()};
     }
     const std::scoped_lock lock{mutex_};
     if (!owned_ids_.contains(id.value)) {
@@ -517,7 +886,11 @@ auto OutcomeStore::commit(const RequestId &id) -> Result<ExecutionResult> {
     if ((*prior)->state != RecordState::prepared) {
         return std::unexpected{Error::denied};
     }
-    Record const next{.id = id, .state = RecordState::committed, .owner = (*prior)->owner};
+    Record next{.id = id, .state = RecordState::committed, .owner = (*prior)->owner};
+    const auto dated = assign_retention_times(next, policy_, *current);
+    if (!dated.has_value()) {
+        return std::unexpected{dated.error()};
+    }
     auto written = write_record(directory_descriptor_, next, Publication::replace);
     if (!written.has_value()) {
         return std::unexpected{written.error()};
@@ -532,6 +905,10 @@ auto OutcomeStore::cancel(const RequestId &id) -> Result<ExecutionResult> {
     if (!valid_id(id)) {
         return std::unexpected{Error::invalid_input};
     }
+    const auto current = current_times(policy_.verified_boot_identity);
+    if (!current.has_value()) {
+        return std::unexpected{current.error()};
+    }
     const std::scoped_lock lock{mutex_};
     if (!owned_ids_.contains(id.value)) {
         return std::unexpected{Error::denied};
@@ -543,7 +920,11 @@ auto OutcomeStore::cancel(const RequestId &id) -> Result<ExecutionResult> {
     if ((*prior)->state != RecordState::prepared) {
         return outcome(**prior);
     }
-    Record const next{.id = id, .state = RecordState::cancelled, .owner = (*prior)->owner};
+    Record next{.id = id, .state = RecordState::cancelled, .owner = (*prior)->owner};
+    const auto dated = assign_retention_times(next, policy_, *current);
+    if (!dated.has_value()) {
+        return std::unexpected{dated.error()};
+    }
     auto written = write_record(directory_descriptor_, next, Publication::replace);
     if (!written.has_value()) {
         return std::unexpected{written.error()};
@@ -558,6 +939,10 @@ auto OutcomeStore::finish(const RequestId &id, const TerminalStatus &status)
     }
     if (!valid_id(id)) {
         return std::unexpected{Error::invalid_input};
+    }
+    const auto current = current_times(policy_.verified_boot_identity);
+    if (!current.has_value()) {
+        return std::unexpected{current.error()};
     }
     const std::scoped_lock lock{mutex_};
     if (!owned_ids_.contains(id.value)) {
@@ -584,6 +969,10 @@ auto OutcomeStore::finish(const RequestId &id, const TerminalStatus &status)
             return std::unexpected{Error::invalid_input};
         }
     }
+    const auto dated = assign_retention_times(next, policy_, *current);
+    if (!dated.has_value()) {
+        return std::unexpected{dated.error()};
+    }
     auto written = write_record(directory_descriptor_, next, Publication::replace);
     if (!written.has_value()) {
         return std::unexpected{written.error()};
@@ -598,7 +987,16 @@ auto OutcomeStore::query(const RequestId &id) -> Result<ExecutionResult> {
     if (!valid_id(id)) {
         return unknown(id);
     }
+    const auto current = current_times(policy_.verified_boot_identity);
+    if (!current.has_value()) {
+        return unknown(id);
+    }
     const std::scoped_lock lock{mutex_};
+    const auto pruned =
+        prune_expired_locked(current->boot_identity, current->monotonic_ns, current->wall_ns);
+    if (!pruned.has_value()) {
+        return unknown(id);
+    }
     auto record = read_record(directory_descriptor_, id);
     if (!record.has_value() || !record->has_value()) {
         return unknown(id);
@@ -613,7 +1011,16 @@ auto OutcomeStore::request_owner(const RequestId &id) -> Result<std::optional<Re
     if (!valid_id(id)) {
         return std::nullopt;
     }
+    const auto current = current_times(policy_.verified_boot_identity);
+    if (!current.has_value()) {
+        return std::nullopt;
+    }
     const std::scoped_lock lock{mutex_};
+    const auto pruned =
+        prune_expired_locked(current->boot_identity, current->monotonic_ns, current->wall_ns);
+    if (!pruned.has_value()) {
+        return std::nullopt;
+    }
     auto record = read_record(directory_descriptor_, id);
     if (!record.has_value() || !record->has_value()) {
         return std::nullopt;
@@ -629,7 +1036,16 @@ auto OutcomeStore::read_owner_and_outcome(const RequestId &id)
     if (!valid_id(id)) {
         return std::nullopt;
     }
+    const auto current = current_times(policy_.verified_boot_identity);
+    if (!current.has_value()) {
+        return std::nullopt;
+    }
     const std::scoped_lock lock{mutex_};
+    const auto pruned =
+        prune_expired_locked(current->boot_identity, current->monotonic_ns, current->wall_ns);
+    if (!pruned.has_value()) {
+        return std::nullopt;
+    }
     auto record = read_record(directory_descriptor_, id);
     if (!record.has_value() || !record->has_value() || !(**record).owner.has_value()) {
         return std::nullopt;

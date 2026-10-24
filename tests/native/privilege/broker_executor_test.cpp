@@ -8,6 +8,7 @@
 #include <cstdarg>
 #include <cstddef>
 #include <cstdlib>
+#include <expected>
 #include <fcntl.h>
 #include <filesystem>
 #include <fstream>
@@ -158,18 +159,26 @@ auto write_namespace_mapping(const char *const path, const unsigned long identif
     return write_text_file(path, "0 " + std::to_string(identifier) + " 1\n");
 }
 
-auto enter_isolated_root(const std::filesystem::path &root) -> bool {
+auto enter_isolated_root(const std::filesystem::path &root)
+    -> privilege::Result<privilege::VerifiedBootIdentity> {
     const unsigned long uid = ::getuid();
     const unsigned long gid = ::getgid();
     if (::unshare(CLONE_NEWUSER) != 0 || !write_text_file("/proc/self/setgroups", "deny\n") ||
         !write_namespace_mapping("/proc/self/uid_map", uid) ||
-        !write_namespace_mapping("/proc/self/gid_map", gid) || ::unshare(CLONE_NEWNS) != 0 ||
+        !write_namespace_mapping("/proc/self/gid_map", gid)) {
+        return std::unexpected{privilege::Error::unavailable};
+    }
+    const auto boot_identity = privilege::OutcomeStore::capture_boot_identity();
+    if (!boot_identity.has_value() || ::unshare(CLONE_NEWNS) != 0 ||
         ::mount(nullptr, "/", nullptr, MS_REC | MS_PRIVATE, nullptr) != 0 ||
         ::mount("tmpfs", root.c_str(), "tmpfs", MS_NOSUID | MS_NODEV, "mode=0755") != 0 ||
         ::chroot(root.c_str()) != 0 || ::chdir("/") != 0) {
-        return false;
+        return std::unexpected{privilege::Error::unavailable};
     }
-    return ::mkdir("/outcomes", 0700) == 0;
+    if (::mkdir("/outcomes", 0700) != 0) {
+        return std::unexpected{privilege::Error::unavailable};
+    }
+    return *boot_identity;
 }
 
 auto wait_for(privilege::BrokerExecutorSupervisor &supervisor, const privilege::RequestId &request,
@@ -201,13 +210,19 @@ auto saturation_and_duplicate_test() -> bool {
                  "acknowledged cancellation becomes not-started");
 }
 
-auto durable_outcome_retirement_worker() -> bool {
+auto durable_outcome_retirement_worker(const privilege::VerifiedBootIdentity &boot_identity)
+    -> bool {
     auto supervisor = privilege::BrokerExecutorSupervisor::create(1U);
     if (!check(supervisor.has_value(), "retirement supervisor creates")) {
         return false;
     }
-    auto outcomes = privilege::OutcomeStore::open("/outcomes");
-    if (!check(outcomes.has_value(), "isolated outcome store opens")) {
+    const auto missing_boot_identity = privilege::OutcomeStore::open("/outcomes");
+    const privilege::OutcomeRetentionPolicy policy{
+        .verified_boot_identity = boot_identity,
+    };
+    auto outcomes = privilege::OutcomeStore::open("/outcomes", policy);
+    if (!check(!missing_boot_identity.has_value(), "missing boot identity is refused") ||
+        !check(outcomes.has_value(), "isolated outcome store opens")) {
         return false;
     }
     for (unsigned int sequence{1U}; sequence <= 16U; ++sequence) {
@@ -252,8 +267,10 @@ auto durable_outcome_retirement_bounds_completed_jobs_test() -> bool {
     }
     const auto child = ::fork();
     if (child == 0) {
-        _exit(enter_isolated_root(root) && durable_outcome_retirement_worker() ? EXIT_SUCCESS
-                                                                               : EXIT_FAILURE);
+        const auto boot_identity = enter_isolated_root(root);
+        _exit(boot_identity.has_value() && durable_outcome_retirement_worker(*boot_identity)
+                  ? EXIT_SUCCESS
+                  : EXIT_FAILURE);
     }
     int status{};
     const bool child_succeeded = child > 0 && ::waitpid(child, &status, 0) == child && status == 0;
