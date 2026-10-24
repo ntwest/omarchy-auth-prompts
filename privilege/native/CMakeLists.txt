@@ -355,7 +355,6 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
                    privilege_scope_test privilege_authority_suite privilege_callback_suite
                    privilege_launcher_test privilege_polkit_agent_test privilege_authority_marker_test
                    privilege_scope_outcome_marker_test privilege_broker_test privilege_broker_wire_test
-                   privilege_broker_server_test
                    privilege_broker_executor_test)
         target_compile_options(${target} PRIVATE
             -Wall
@@ -398,7 +397,6 @@ if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
                    privilege_scope_test privilege_authority_suite privilege_callback_suite
                    privilege_launcher_test privilege_polkit_agent_test privilege_authority_marker_test
                    privilege_scope_outcome_marker_test privilege_broker_test privilege_broker_wire_test
-                   privilege_broker_server_test
                    privilege_broker_executor_test)
         target_compile_options(${target} PRIVATE -Wimplicit-fallthrough)
     endforeach()
