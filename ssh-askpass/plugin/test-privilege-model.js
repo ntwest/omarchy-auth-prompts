@@ -52,8 +52,22 @@ assert.equal(view.arguments.join("\n"), view.command)
 assert.equal(view.summary.length <= 120, true)
 assert.match(view.summary, /Main.*Basement.*Laptop.*0406.*01234567/)
 const controls = payload()
-controls.argv = [[0x22, 0x5c, 0x1b, 0x7f, 0x80]]
-assert.equal(model.rows(controls).arguments[0], String.raw`0 [5 bytes]: "\\\x1b\x7f\x80`)
+controls.argv = [[0x22, 0x5c, 0x1b, 0x7f, 0xc3, 0xa9]]
+assert.equal(model.rows(controls).arguments[0], String.raw`0 [6 bytes]: "\\\x1b\x7f\xc3\xa9`)
+
+for (const invalidUtf8 of [
+  [0x80],                 // Continuation byte without a lead byte.
+  [0xc3],                 // Truncated two-byte character.
+  [0xc0, 0x80],           // Overlong encoding.
+  [0xed, 0xa0, 0x80],     // UTF-16 surrogate.
+  [0xf4, 0x90, 0x80, 0x80], // Above U+10FFFF.
+  [0x61, 0xf0, 0x9f, 0x94] // Truncated final character.
+]) {
+  const invalid = {...good, argv: [good.argv[0], invalidUtf8]}
+  assert.equal(model.validate(invalid), false, "invalid UTF-8 must refuse before PIN")
+  assert.equal(model.rows(invalid), null)
+  assert.deepEqual(model.afterSubmit(invalid), {view: "none", ms: 0})
+}
 
 for (const phase of ["approval", "pin", "touch", "queue", "wait", "retry", "cancelled", "failed"]) {
   const state = model.rows(payload(phase))

@@ -40,6 +40,36 @@ function argumentPrefix(index, length) {
   return index + " [" + length + (length === 1 ? " byte" : " bytes") + "]: "
 }
 
+function validUtf8(bytes) {
+  for (var i = 0; i < bytes.length;) {
+    var first = bytes[i]
+    if (first <= 0x7f) {
+      i++
+      continue
+    }
+    var length
+    var secondMinimum = 0x80
+    var secondMaximum = 0xbf
+    if (first >= 0xc2 && first <= 0xdf) length = 2
+    else if (first >= 0xe0 && first <= 0xef) {
+      length = 3
+      if (first === 0xe0) secondMinimum = 0xa0
+      if (first === 0xed) secondMaximum = 0x9f
+    } else if (first >= 0xf0 && first <= 0xf4) {
+      length = 4
+      if (first === 0xf0) secondMinimum = 0x90
+      if (first === 0xf4) secondMaximum = 0x8f
+    } else return false
+    if (i + length > bytes.length || bytes[i + 1] < secondMinimum ||
+        bytes[i + 1] > secondMaximum) return false
+    for (var continuation = 2; continuation < length; continuation++) {
+      if (bytes[i + continuation] < 0x80 || bytes[i + continuation] > 0xbf) return false
+    }
+    i += length
+  }
+  return true
+}
+
 function validate(payload) {
   if (!record(payload) || !exactKeys(payload, FIELDS)) return false
   if (!record(payload.capability) || !exactKeys(payload.capability, Object.keys(CAPABILITY)) ||
@@ -70,6 +100,7 @@ function validate(payload) {
       if (!Number.isInteger(byte) || byte < 1 || byte > 255) return false
       displayed += byte === 0x5c ? 2 : byte >= 0x20 && byte <= 0x7e ? 1 : 4
     }
+    if (!validUtf8(argument)) return false
     total += argument.length
     if (total > MAX_AGGREGATE_BYTES || displayed > MAX_RENDERED_BYTES) return false
   }
