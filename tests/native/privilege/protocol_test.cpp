@@ -5,6 +5,10 @@
 #include <chrono>
 #include <cstddef>
 #include <expected>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -85,6 +89,33 @@ auto hex(const privilege::Bytes &data) -> std::string {
         result.push_back(digits[value & 0x0FU]);
     }
     return result;
+}
+
+[[nodiscard]] auto approval_vector_from_schema() -> std::optional<std::string> {
+    const std::filesystem::path test_source{__FILE__};
+    const auto repository =
+        test_source.parent_path().parent_path().parent_path().parent_path().lexically_normal();
+    std::ifstream input{repository / "privilege/protocol-v1.json"};
+    if (!input) {
+        return std::nullopt;
+    }
+    const std::string document{std::istreambuf_iterator<char>{input},
+                               std::istreambuf_iterator<char>{}};
+    constexpr std::string_view section_marker{"\"approval_record\""};
+    constexpr std::string_view vector_marker{R"("golden_vector_hex": ")"};
+    const auto section = document.find(section_marker);
+    const auto section_end = document.find('}', section);
+    const auto vector = document.find(vector_marker, section);
+    if (section == std::string::npos || section_end == std::string::npos ||
+        vector == std::string::npos || vector > section_end) {
+        return std::nullopt;
+    }
+    const auto begin = vector + vector_marker.size();
+    const auto end = document.find('"', begin);
+    if (end == std::string::npos || end > section_end) {
+        return std::nullopt;
+    }
+    return document.substr(begin, end - begin);
 }
 
 } // namespace
@@ -177,13 +208,10 @@ auto main() -> int {
     for (std::size_t index = 0; index < 32U; ++index) {
         approval.challenge_digest.value.push_back(static_cast<std::byte>(index + 32U));
     }
-    constexpr std::string_view approval_golden =
-        "5041500100000001000102030405060708090a0b0c0d0e0f101112131415161718191a1b"
-        "1c1d1e1f000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d"
-        "1e1f0000000f5348413235363a73656c6563746564202122232425262728292a2b2c2d"
-        "2e2f303132333435363738393a3b3c3d3e3f";
+    const auto approval_golden = approval_vector_from_schema();
     const auto approval_bytes = privilege::encode_approval_record(approval);
-    if (!approval_bytes.has_value() || hex(*approval_bytes) != approval_golden) {
+    if (!approval_golden.has_value() || !approval_bytes.has_value() ||
+        hex(*approval_bytes) != *approval_golden) {
         return 1;
     }
     const auto decoded_approval = privilege::decode_approval_record(*approval_bytes);
