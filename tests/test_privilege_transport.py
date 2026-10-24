@@ -118,3 +118,42 @@ def test_broker_client_requests_a_typed_message_through_the_private_transport() 
     assert isinstance(response, module.Response)
     assert response.operation == "status"
     assert response.payload == b"ok"
+
+
+def test_channel_peer_is_rechecked_before_each_request() -> None:
+    """A channel replacement after construction cannot reuse the old pin check."""
+    module = _transport_module()
+    pin = _SoftwareIdentity("SHA256:target-broker")
+    channel = _PacketChannel(peer=pin, replies=[b"\x00\x00\x00\x02ok"])
+    transport = module.PrivateBrokerTransport(channel=channel, pinned_broker=pin)
+    channel.peer = _SoftwareIdentity("SHA256:forged")
+
+    with pytest.raises(module.BrokerPinMismatch):
+        transport.exchange(b"request")
+    assert channel.sent == []
+
+
+def test_broker_client_rejects_bad_request_id_before_sending() -> None:
+    """A malformed status lookup cannot be silently rewritten by the relay."""
+    module = _transport_module()
+    pin = _SoftwareIdentity("SHA256:target-broker")
+    channel = _PacketChannel(peer=pin, replies=[])
+    client = module.BrokerClient(
+        transport=module.PrivateBrokerTransport(channel=channel, pinned_broker=pin),
+    )
+
+    with pytest.raises(module.MalformedBrokerFrame):
+        client.request(module.Request(operation="status", request_id=b"short"))
+    assert channel.sent == []
+
+
+def test_transport_does_not_retry_after_a_missing_reply() -> None:
+    """A lost response cannot cause the root invocation to be submitted twice."""
+    module = _transport_module()
+    pin = _SoftwareIdentity("SHA256:target-broker")
+    channel = _PacketChannel(peer=pin, replies=[])
+    transport = module.PrivateBrokerTransport(channel=channel, pinned_broker=pin)
+
+    with pytest.raises(AssertionError, match="more packets"):
+        transport.exchange(b"request")
+    assert channel.sent == [b"\x00\x00\x00\x07request"]
