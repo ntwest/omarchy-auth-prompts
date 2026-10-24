@@ -525,6 +525,38 @@ struct ContextRecords final {
                  "expired context releases its root reply endpoint");
 }
 
+[[nodiscard]] auto locked_seat_revokes_pending_context_and_reply() -> bool {
+    FixtureVerifier verifier;
+    FixtureLock lock;
+    FixtureClock clock;
+    FixtureNonces nonces;
+    FixtureListener listener;
+    FixtureIssuer issuer;
+    FixtureKeyResolver key_resolver;
+    const auto service =
+        make_service(verifier, lock, clock, nonces, listener, issuer, key_resolver);
+    if (!service.has_value()) {
+        return false;
+    }
+    const auto admitted = (*service)->admit(request());
+    if (!admitted.has_value()) {
+        return false;
+    }
+    const auto records = context_records(*admitted);
+    if (!records.has_value()) {
+        return false;
+    }
+    lock.value = privilege::SeatPopupLockState::locked;
+    const auto refused = (*service)->verifier_context(context_request(*records));
+    const auto pin = (*service)->claim_pin(verified().request_id);
+    return check(!refused.has_value() && refused.error() == privilege::Error::cancelled,
+                 "locked seat refuses a verifier context after admission") &&
+           check(!pin.has_value() && pin.error() == privilege::Error::denied,
+                 "locked context revokes the pending root PIN reply") &&
+           check(listener.destructions.load() == 1U,
+                 "locked context releases its root reply endpoint");
+}
+
 [[nodiscard]] auto admits_one_root_bound_endpoint_and_claims_once() -> bool {
     FixtureVerifier verifier;
     FixtureLock lock;
@@ -895,6 +927,7 @@ auto main() -> int {
     const bool concurrent_context = concurrent_context_lookups_issue_exactly_once();
     const bool changed_context = rejects_changed_raw_context_without_consuming_valid_context();
     const bool context_expiry = context_open_expiry_closes_pending_reply();
+    const bool locked_context = locked_seat_revokes_pending_context_and_reply();
     const bool admitted = admits_one_root_bound_endpoint_and_claims_once();
     const bool open_and_reply_deadlines = permits_pin_after_open_window_until_reply_deadline();
     const bool target_shortens_reply = target_lifetime_shortens_reply_deadline();
@@ -907,9 +940,9 @@ auto main() -> int {
     const bool reservation_capacity = reservation_capacity_blocks_concurrent_admission();
     const bool request_key = refuses_noncanonical_request_key_before_opening_listener();
     return verifier_context && concurrent_context && changed_context && context_expiry &&
-                   admitted && open_and_reply_deadlines && target_shortens_reply && setup_latency &&
-                   lock_closes_reply && refused && expired && bindings_and_reclamation &&
-                   reservation_capacity && request_key
+                   locked_context && admitted && open_and_reply_deadlines &&
+                   target_shortens_reply && setup_latency && lock_closes_reply && refused &&
+                   expired && bindings_and_reclamation && reservation_capacity && request_key
                ? 0
                : 1;
 }
