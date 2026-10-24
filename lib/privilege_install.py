@@ -101,6 +101,7 @@ PRODUCTION_ARTIFACT_PATHS: Final = {
     "privilege_popup_admission_wire": "user/lib/privilege_popup_admission_wire.py",
     "privilege_popup_adapter": "user/lib/privilege_popup_adapter.py",
     "privilege_popup_card_wire": "user/lib/privilege_popup_card_wire.py",
+    "privilege_popup_context_socket": "user/lib/privilege_popup_context_socket.py",
     "privilege_popup_verifier": "user/lib/privilege_popup_verifier.py",
     "privilege_popup_verifier_entry": "user/lib/privilege_popup_verifier_entry.py",
     "privilege_protocol": "user/lib/privilege_protocol.py",
