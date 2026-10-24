@@ -2169,9 +2169,11 @@ auto expired_route_lease_refuses_captured_scope(privilege::Broker &broker, HeldP
         .requested_lifetime = std::chrono::seconds{1},
         .selected_key = route.selected_key,
     };
-    if (!broker
-             .handle(owner.peer(), {.operation = privilege::BrokerOperation::open, .payload = open})
-             .has_value()) {
+    const auto opened = broker.handle(
+        owner.peer(), {.operation = privilege::BrokerOperation::open, .payload = open});
+    const auto *const lease =
+        opened.has_value() ? std::get_if<privilege::RouteLease>(&*opened) : nullptr;
+    if (lease == nullptr) {
         return false;
     }
     const privilege::LaunchRequest launch{
@@ -2182,7 +2184,9 @@ auto expired_route_lease_refuses_captured_scope(privilege::Broker &broker, HeldP
         owner.peer(), {.operation = privilege::BrokerOperation::launch, .payload = launch});
     const auto *const scope =
         launched.has_value() ? std::get_if<privilege::Scope>(&*launched) : nullptr;
-    if (scope == nullptr) {
+    const auto lease_deadline =
+        std::chrono::duration_cast<std::chrono::nanoseconds>(lease->deadline.time_since_epoch());
+    if (scope == nullptr || scope->deadline != lease_deadline) {
         return false;
     }
     ScopeGuard const scope_guard{*scope, false};
