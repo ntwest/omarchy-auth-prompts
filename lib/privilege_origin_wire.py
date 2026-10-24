@@ -185,13 +185,27 @@ def _operation(value: int) -> OriginRelayOperation:
         ) from error
 
 
+def _require_operation(value: object) -> OriginRelayOperation:
+    if not isinstance(value, OriginRelayOperation):
+        raise OriginRelayProtocolError(
+            "origin relay packet has an unsupported operation"
+        )
+    return value
+
+
+def _require_error_code(value: object) -> OriginRelayErrorCode:
+    if not isinstance(value, OriginRelayErrorCode):
+        raise OriginRelayProtocolError("origin relay refusal has an unknown error code")
+    return value
+
+
 def _bounded(frame: bytes, *, label: str) -> bytes:
     if len(frame) > _MAX_FRAME_BYTES:
         raise OriginRelayProtocolError(f"{label} exceeds the broker byte limit")
     return frame
 
 
-def encode_origin_relay_request(request: OriginRelayRequest) -> bytes:
+def encode_origin_relay_request(request: object) -> bytes:
     """Encode one activation or preflight request without opening a transport."""
     if isinstance(request, OriginRelayActivateRequest):
         return _bounded(
@@ -202,15 +216,17 @@ def encode_origin_relay_request(request: OriginRelayRequest) -> bytes:
             ),
             label="outbound origin relay request",
         )
-    return _bounded(
-        _REQUEST_MAGIC
-        + bytes((OriginRelayOperation.preflight,))
-        + _require_identifier(
-            request.request_id, label="request ID", size=_IDENTIFIER_BYTES
+    if isinstance(request, OriginRelayPreflightRequest):
+        return _bounded(
+            _REQUEST_MAGIC
+            + bytes((OriginRelayOperation.preflight,))
+            + _require_identifier(
+                request.request_id, label="request ID", size=_IDENTIFIER_BYTES
+            )
+            + _require_digest(request.invocation_digest),
+            label="outbound origin relay request",
         )
-        + _require_digest(request.invocation_digest),
-        label="outbound origin relay request",
-    )
+    raise OriginRelayProtocolError("origin relay request has an unsupported type")
 
 
 def decode_origin_relay_request(frame: bytes) -> OriginRelayRequest:
@@ -239,7 +255,7 @@ def decode_origin_relay_request(frame: bytes) -> OriginRelayRequest:
     )
 
 
-def encode_origin_relay_response(reply: OriginRelayReply | OriginRelayRefusal) -> bytes:
+def encode_origin_relay_response(reply: object) -> bytes:
     """Encode one exact PRAA success or typed refusal."""
     if isinstance(reply, OriginRelayActivateSuccess):
         return _bounded(
@@ -270,10 +286,14 @@ def encode_origin_relay_response(reply: OriginRelayReply | OriginRelayRefusal) -
             + _require_digest(reply.invocation_digest),
             label="outbound origin relay response",
         )
-    return _bounded(
-        _RESPONSE_MAGIC + bytes((reply.operation, _REFUSAL_TAG, reply.code)),
-        label="outbound origin relay response",
-    )
+    if isinstance(reply, OriginRelayRefusal):
+        operation = _require_operation(reply.operation)
+        code = _require_error_code(reply.code)
+        return _bounded(
+            _RESPONSE_MAGIC + bytes((operation, _REFUSAL_TAG, code)),
+            label="outbound origin relay response",
+        )
+    raise OriginRelayProtocolError("origin relay response has an unsupported type")
 
 
 def decode_origin_relay_response(frame: bytes) -> OriginRelayReply:

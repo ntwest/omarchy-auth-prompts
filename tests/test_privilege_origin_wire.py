@@ -95,6 +95,26 @@ def test_refusal_preserves_operation_and_closed_error_code() -> None:
     assert raised.value.code is OriginRelayErrorCode.expired
 
 
+def test_encoders_refuse_arbitrary_values_and_invalid_refusal_members() -> None:
+    refusal = OriginRelayRefusal(
+        operation=OriginRelayOperation.preflight,
+        code=OriginRelayErrorCode.expired,
+    )
+    object.__setattr__(refusal, "operation", 9)
+
+    with pytest.raises(OriginRelayProtocolError):
+        encode_origin_relay_request(object())
+    with pytest.raises(OriginRelayProtocolError):
+        encode_origin_relay_response(object())
+    with pytest.raises(OriginRelayProtocolError):
+        encode_origin_relay_response(refusal)
+
+    object.__setattr__(refusal, "operation", OriginRelayOperation.preflight)
+    object.__setattr__(refusal, "code", 8)
+    with pytest.raises(OriginRelayProtocolError):
+        encode_origin_relay_response(refusal)
+
+
 def _truncated(value: bytes) -> bytes:
     return value[:-1]
 
