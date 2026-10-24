@@ -322,6 +322,12 @@ namespace {
         {.request_id = id, .outcome = privilege::Unknown{}});
     const auto exited = privilege::encode_broker_status_response(
         {.request_id = id, .outcome = privilege::Finished{privilege::Exited{.status = 42}}});
+    const auto not_started = privilege::encode_broker_status_response(
+        {.request_id = id, .outcome = privilege::NotStarted{}});
+    const auto committed = privilege::encode_broker_status_response(
+        {.request_id = id, .outcome = privilege::Committed{}});
+    const auto signaled = privilege::encode_broker_status_response(
+        {.request_id = id, .outcome = privilege::Finished{privilege::Signaled{.signal = 9}}});
     privilege::Bytes expected_unknown = bytes("PRPS");
     expected_unknown.push_back(std::byte{1});
     expected_unknown.push_back(std::byte{8});
@@ -348,9 +354,37 @@ namespace {
                                                       std::byte{0},
                                                       std::byte{42},
                                                   });
+    privilege::Bytes expected_not_started = expected_unknown;
+    expected_not_started.back() = std::byte{1};
+    privilege::Bytes expected_committed = expected_unknown;
+    expected_committed.back() = std::byte{2};
+    privilege::Bytes expected_signaled = expected_exited;
+    expected_signaled[26] = std::byte{4};
+    expected_signaled.back() = std::byte{9};
     return check(unknown.has_value() && *unknown == expected_unknown,
                  "unknown status exact response") &&
-           check(exited.has_value() && *exited == expected_exited, "exited status exact response");
+           check(not_started.has_value() && *not_started == expected_not_started,
+                 "not started status exact response") &&
+           check(committed.has_value() && *committed == expected_committed,
+                 "committed status exact response") &&
+           check(exited.has_value() && *exited == expected_exited,
+                 "exited status exact response") &&
+           check(signaled.has_value() && *signaled == expected_signaled,
+                 "signaled status exact response") &&
+           check(!privilege::encode_broker_status_response(
+                      {
+                          .request_id = id,
+                          .outcome = privilege::Finished{privilege::Exited{.status = -1}},
+                      })
+                      .has_value(),
+                 "negative exit refused") &&
+           check(!privilege::encode_broker_status_response(
+                      {
+                          .request_id = id,
+                          .outcome = privilege::Finished{privilege::Signaled{.signal = 65}},
+                      })
+                      .has_value(),
+                 "oversized signal refused");
 }
 
 } // namespace

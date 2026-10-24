@@ -119,9 +119,14 @@ def decode_status_outcome(payload: bytes) -> StatusOutcome:
         if kind is not None:
             return StatusOutcome(kind=kind)
     if len(payload) == 5 and payload[0] in (3, 4):
+        code = struct.unpack(">i", payload[1:])[0]
+        if (payload[0] == 3 and not 0 <= code <= 255) or (
+            payload[0] == 4 and not 1 <= code <= 64
+        ):
+            raise MalformedBrokerFrame("status response terminal code is invalid")
         return StatusOutcome(
             kind="exited" if payload[0] == 3 else "signaled",
-            code=struct.unpack(">i", payload[1:])[0],
+            code=code,
         )
     raise MalformedBrokerFrame("status response outcome is not canonical")
 

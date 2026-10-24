@@ -523,10 +523,16 @@ auto encode_broker_status_response(const ExecutionResult &result) -> Result<Byte
         has_code = true;
         if (const auto *const exited = std::get_if<Exited>(&finished->termination());
             exited != nullptr) {
+            if (exited->status < 0 || exited->status > 255) {
+                return std::unexpected{Error::invalid_input};
+            }
             tag = std::byte{3};
             code = exited->status;
         } else if (const auto *const signaled = std::get_if<Signaled>(&finished->termination());
                    signaled != nullptr) {
+            if (signaled->signal < 1 || signaled->signal > 64) {
+                return std::unexpected{Error::invalid_input};
+            }
             tag = std::byte{4};
             code = signaled->signal;
         } else {

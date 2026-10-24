@@ -70,7 +70,14 @@ def test_status_outcome_payload_matches_native_wire(
     assert parsed.code == code
 
 
-@pytest.mark.parametrize("payload", [b"", b"\x05", b"\x00x", b"\x03", b"\x04\x00\x00\x00\x01x"])
+@pytest.mark.parametrize(
+    "payload",
+    [
+        b"", b"\x05", b"\x00x", b"\x03", b"\x04\x00\x00\x00\x01x",
+        b"\x03\xff\xff\xff\xff", b"\x03\x00\x00\x01\x00",
+        b"\x04\x00\x00\x00\x00", b"\x04\x00\x00\x00\x41",
+    ],
+)
 def test_status_outcome_rejects_noncanonical_payload(payload: bytes) -> None:
     module = _transport_module()
 
