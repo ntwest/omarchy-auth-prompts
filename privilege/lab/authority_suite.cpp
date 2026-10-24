@@ -74,6 +74,7 @@ enum class RunMode {
     implicit,
     timing,
     seat_loss,
+    multiple,
 };
 
 struct DeathReport final {
@@ -954,6 +955,7 @@ auto prove_reuse(privilege::Launcher &launcher, const privilege::Route &route,
     auto replay_outcome = launcher.query_outcome(second_job->request_id);
     if (!check(!replay.has_value() && replay_outcome.has_value() &&
                    std::holds_alternative<privilege::NotStarted>(replay_outcome->outcome) &&
+                   second_job->parent.pid == 0 && second_job->child.pid == 0 &&
                    !std::filesystem::exists(observation_path(second_output)),
                "old_receipt_refused_for_new_job")) {
         return false;
@@ -964,7 +966,8 @@ auto prove_reuse(privilege::Launcher &launcher, const privilege::Route &route,
         return false;
     }
     auto third_job = launcher.prepare_job(*third_invocation, scope);
-    if (!third_job.has_value() || third_job->request_id.value == second_job->request_id.value) {
+    if (!third_job.has_value() || third_job->request_id.value == second_job->request_id.value ||
+        third_job->request_id.value == request_id.value) {
         return false;
     }
     auto third_receipt = verified_receipt(launcher, *third_job, route, public_key);
@@ -972,9 +975,39 @@ auto prove_reuse(privilege::Launcher &launcher, const privilege::Route &route,
         return false;
     }
     auto third_result = launcher.commit_job(*third_job, *third_receipt);
+    auto authenticated = launcher.authentication_observed(third_job->request_id);
     return check(third_result.has_value() && finished_zero(*third_result) &&
-                     std::filesystem::exists(observation_path(third_output)),
+                     authenticated.has_value() && *authenticated &&
+                     std::filesystem::exists(observation_path(third_output)) &&
+                     !std::filesystem::exists(observation_path(second_output)),
                  "second_fresh_approval_required");
+}
+
+auto run_multiple(privilege::Launcher &launcher, const privilege::Route &route,
+                  const privilege::Scope &scope, const privilege::ByteView public_key) -> bool {
+    const auto first_output = random_id();
+    auto first_invocation = invocation_for(first_output);
+    if (!first_invocation.has_value()) {
+        return false;
+    }
+    auto first_job = launcher.prepare_job(*first_invocation, scope);
+    if (!first_job.has_value()) {
+        std::cerr << "authority multiple stage=first_prepare\n";
+        return false;
+    }
+    auto first_receipt = verified_receipt(launcher, *first_job, route, public_key);
+    if (!first_receipt.has_value() || !attach_guest_turn(launcher, *first_job)) {
+        std::cerr << "authority multiple stage=first_receipt_or_turn\n";
+        return false;
+    }
+    auto first_result = launcher.commit_job(*first_job, *first_receipt);
+    auto authenticated = launcher.authentication_observed(first_job->request_id);
+    if (!first_result.has_value() || !finished_zero(*first_result) || !authenticated.has_value() ||
+        !*authenticated || !std::filesystem::exists(observation_path(first_output))) {
+        std::cerr << "authority multiple stage=first_commit\n";
+        return false;
+    }
+    return prove_reuse(launcher, route, scope, first_job->request_id, *first_receipt, public_key);
 }
 
 auto prove_disallowed(const privilege::AuthorityInstance &instance, const privilege::Route &route,
@@ -1655,6 +1688,8 @@ auto run_selected_mode(const RunMode mode, privilege::Launcher &launcher,
                        run_seat_loss_case(launcher, route, scope, public_key, false)
                    ? 0
                    : 1;
+    case RunMode::multiple:
+        return run_multiple(launcher, route, scope, public_key) ? 0 : 1;
     case RunMode::one_request:
     case RunMode::full:
         return run_with_launcher(launcher, instance, outcomes, route, scope, public_key,
@@ -1664,7 +1699,7 @@ auto run_selected_mode(const RunMode mode, privilege::Launcher &launcher,
 }
 
 auto parse_run_mode(const std::string_view command) -> std::optional<RunMode> {
-    constexpr std::array<std::pair<std::string_view, RunMode>, 8> names{
+    constexpr std::array<std::pair<std::string_view, RunMode>, 9> names{
         {
             {"run", RunMode::full},
             {"run-one", RunMode::one_request},
@@ -1674,6 +1709,7 @@ auto parse_run_mode(const std::string_view command) -> std::optional<RunMode> {
             {"run-lifecycle-implicit", RunMode::implicit},
             {"run-timing", RunMode::timing},
             {"run-seat-loss", RunMode::seat_loss},
+            {"run-multiple", RunMode::multiple},
         },
     };
     const auto found = std::ranges::find_if(
@@ -1917,7 +1953,7 @@ auto main(const int argc, char *const *const argv) -> int {
     }
     std::cerr << "usage: privilege_authority_suite run|run-one|run-admission|"
                  "run-lifecycle-death|run-lifecycle-deny|run-lifecycle-implicit|run-timing|"
-                 "run-seat-loss "
+                 "run-seat-loss|run-multiple "
                  "<image> <enrollment> "
                  "<review> "
                  "<administrator-enrollment> <public-key-blob-file>\n";
