@@ -30,7 +30,7 @@ from privilege_popup_verifier import (
 )
 from privilege_protocol import PublicKey
 
-_SOCKET_PATH = Path("/run/omarchy-privilege-seat/verifier-context.sock")
+SOCKET_PATH = Path("/run/omarchy-privilege-seat/verifier-context.sock")
 _REQUEST_MAGIC = b"PVCQ\x01"
 _RESPONSE_MAGIC = b"PVCR\x01"
 MAX_PACKET_BYTES = 65_536
@@ -82,9 +82,45 @@ class PopupVerifierContext:
     receiver: RootPopupReceiver
 
 
-class _SocketFactory(Protocol):
-    def __call__(self) -> socket.socket:
+class ContextSocket(Protocol):
+    """The bounded Unix sequenced-packet operations used by this client."""
+
+    def settimeout(self, value: float | None, /) -> None:
+        """Set the finite request deadline."""
+        ...
+
+    def connect(self, address: str, /) -> None:
+        """Connect to the fixed local socket."""
+        ...
+
+    def getsockopt(self, level: int, option: int, buffer_size: int, /) -> bytes:
+        """Read the kernel-authenticated Unix peer credentials."""
+        ...
+
+    def send(self, data: bytes, /) -> int:
+        """Send one sequenced-packet request."""
+        ...
+
+    def recvmsg(
+        self, buffer_size: int, ancillary_size: int, /
+    ) -> tuple[bytes, list[tuple[int, int, bytes]], int, str | bytes]:
+        """Receive one sequenced-packet response."""
+        ...
+
+    def close(self) -> None:
+        """Close the caller-owned client descriptor."""
+        ...
+
+
+class SocketFactory(Protocol):
+    def __call__(self) -> ContextSocket:
         """Return one unconnected Unix SOCK_SEQPACKET socket."""
+        ...
+
+
+class PeerIdentityReader(Protocol):
+    def __call__(self, connected: ContextSocket) -> PeerIdentity:
+        """Return the current root peer identity from kernel state."""
         ...
 
 
@@ -239,7 +275,7 @@ def process_start_identity(pid: int) -> int | None:
     return start_identity if start_identity > 0 else None
 
 
-def _peer_identity(connected: socket.socket) -> PeerIdentity:
+def _peer_identity(connected: ContextSocket) -> PeerIdentity:
     credential_size = struct.calcsize("3i")
     try:
         raw = connected.getsockopt(
@@ -258,7 +294,7 @@ def _peer_identity(connected: socket.socket) -> PeerIdentity:
     return PeerIdentity(uid=uid, pid=pid, start_identity=start_identity)
 
 
-def receive_one(connected: socket.socket) -> bytes:
+def receive_one(connected: ContextSocket) -> bytes:
     """Receive one bounded sequenced-packet frame without ancillary data."""
     try:
         packet, ancillary, flags, _address = connected.recvmsg(MAX_PACKET_BYTES + 1, 0)
@@ -326,7 +362,7 @@ def bound_context(
     return PopupVerifierContext(expectation=expectation, receiver=response.receiver)
 
 
-def _production_socket() -> socket.socket:
+def _production_socket() -> ContextSocket:
     try:
         return socket.socket(
             socket.AF_UNIX, socket.SOCK_SEQPACKET | socket.SOCK_CLOEXEC
@@ -343,7 +379,8 @@ class PopupContextSocketClient:
         self,
         *,
         timeout_seconds: float = _DEFAULT_TIMEOUT_SECONDS,
-        socket_factory: _SocketFactory = _production_socket,
+        socket_factory: SocketFactory = _production_socket,
+        peer_identity_reader: PeerIdentityReader = _peer_identity,
     ) -> None:
         if (
             not isinstance(timeout_seconds, float)
@@ -354,22 +391,28 @@ class PopupContextSocketClient:
             )
         self._timeout_seconds = timeout_seconds
         self._socket_factory = socket_factory
+        self._peer_identity_reader = peer_identity_reader
 
     def context(self, envelope: PopupAdmissionEnvelope) -> PopupVerifierContext:
         """Return one live root-derived context or fail before opening PIN input."""
         request = encode_request(envelope)
-        connected = self._socket_factory()
+        try:
+            connected = self._socket_factory()
+        except OSError as error:
+            raise PopupContextSocketError(
+                "popup context socket is unavailable"
+            ) from error
         try:
             connected.settimeout(self._timeout_seconds)
-            connected.connect(os.fspath(_SOCKET_PATH))
-            before = _peer_identity(connected)
+            connected.connect(os.fspath(SOCKET_PATH))
+            before = self._peer_identity_reader(connected)
             sent = connected.send(request)
             if sent != len(request):
                 raise PopupContextSocketError(
                     "popup context request was not sent completely"
                 )
             response = decode_response(receive_one(connected))
-            after = _peer_identity(connected)
+            after = self._peer_identity_reader(connected)
         except (OSError, TimeoutError) as error:
             raise PopupContextSocketError(
                 "popup context socket is unavailable"

@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import socket
 import threading
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 import privilege_popup_admission_wire as admission_wire
@@ -123,6 +124,65 @@ def _bound_context(
     )
 
 
+@dataclass
+class _SocketFixture:
+    response: bytes | OSError
+    sent: bytes = b""
+    timeout_seconds: float | None = None
+    connected_address: str | None = None
+    closed: bool = False
+    short_send: bool = False
+
+    def settimeout(self, value: float | None) -> None:
+        self.timeout_seconds = value
+
+    def connect(self, address: str) -> None:
+        self.connected_address = address
+
+    def getsockopt(self, level: int, option: int, buffer_size: int) -> bytes:
+        del level, option, buffer_size
+        return b""
+
+    def send(self, data: bytes) -> int:
+        self.sent = data
+        return len(data) - 1 if self.short_send else len(data)
+
+    def recvmsg(
+        self, buffer_size: int, ancillary_size: int
+    ) -> tuple[bytes, list[tuple[int, int, bytes]], int, str | bytes]:
+        del buffer_size, ancillary_size
+        if isinstance(self.response, OSError):
+            raise self.response
+        return self.response, [], 0, ""
+
+    def close(self) -> None:
+        self.closed = True
+
+
+@dataclass(frozen=True)
+class _SocketFactory:
+    value: _SocketFixture
+
+    def __call__(self) -> context_socket.ContextSocket:
+        return self.value
+
+
+@dataclass
+class _PeerReader:
+    values: tuple[context_socket.PeerIdentity, ...]
+    calls: int = 0
+
+    def __call__(
+        self, connected: context_socket.ContextSocket
+    ) -> context_socket.PeerIdentity:
+        del connected
+        if self.calls >= len(self.values):
+            raise AssertionError("peer reader called too many times")
+        result = self.values[self.calls]
+        self.calls += 1
+        return result
+
+
 def test_request_uses_only_the_three_exact_raw_records() -> None:
     envelope = _envelope(reply_pid=123, reply_start=456)
 
@@ -209,3 +269,75 @@ def test_context_refuses_an_oversized_or_empty_request_field() -> None:
 
     with pytest.raises(context_socket.PopupContextSocketError, match="exceeds"):
         context_socket.encode_request(envelope)
+
+
+def test_client_uses_the_fixed_socket_and_checks_the_same_root_peer_twice() -> None:
+    peer = _peer(123, 456)
+    envelope = _envelope(reply_pid=peer.pid, reply_start=peer.start_identity)
+    fixture = _SocketFixture(response=_response(envelope))
+    reader = _PeerReader(values=(peer, peer))
+    client = context_socket.PopupContextSocketClient(
+        timeout_seconds=0.25,
+        socket_factory=_SocketFactory(fixture),
+        peer_identity_reader=reader,
+    )
+
+    result = client.context(envelope)
+
+    assert result.expectation.request_key == b"a" * 32
+    assert fixture.timeout_seconds == 0.25
+    assert fixture.connected_address == os.fspath(context_socket.SOCKET_PATH)
+    assert fixture.sent == context_socket.encode_request(envelope)
+    assert fixture.closed
+    assert reader.calls == 2
+
+
+def test_client_refuses_a_root_peer_change_after_receiving_the_response() -> None:
+    peer = _peer(123, 456)
+    envelope = _envelope(reply_pid=peer.pid, reply_start=peer.start_identity)
+    fixture = _SocketFixture(response=_response(envelope))
+    reader = _PeerReader(values=(peer, _peer(123, 457)))
+    client = context_socket.PopupContextSocketClient(
+        socket_factory=_SocketFactory(fixture),
+        peer_identity_reader=reader,
+    )
+
+    with pytest.raises(context_socket.PopupContextSocketError, match="changed"):
+        client.context(envelope)
+
+    assert fixture.closed
+    assert reader.calls == 2
+
+
+def test_client_refuses_a_short_request_write_and_closes_its_socket() -> None:
+    peer = _peer(123, 456)
+    envelope = _envelope(reply_pid=peer.pid, reply_start=peer.start_identity)
+    fixture = _SocketFixture(response=_response(envelope), short_send=True)
+    reader = _PeerReader(values=(peer,))
+    client = context_socket.PopupContextSocketClient(
+        socket_factory=_SocketFactory(fixture),
+        peer_identity_reader=reader,
+    )
+
+    with pytest.raises(context_socket.PopupContextSocketError, match="not sent"):
+        client.context(envelope)
+
+    assert fixture.closed
+    assert reader.calls == 1
+
+
+def test_client_refuses_a_response_timeout_and_closes_its_socket() -> None:
+    peer = _peer(123, 456)
+    envelope = _envelope(reply_pid=peer.pid, reply_start=peer.start_identity)
+    fixture = _SocketFixture(response=TimeoutError("timed out"))
+    reader = _PeerReader(values=(peer,))
+    client = context_socket.PopupContextSocketClient(
+        socket_factory=_SocketFactory(fixture),
+        peer_identity_reader=reader,
+    )
+
+    with pytest.raises(context_socket.PopupContextSocketError, match="unavailable"):
+        client.context(envelope)
+
+    assert fixture.closed
+    assert reader.calls == 1
