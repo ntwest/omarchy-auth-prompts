@@ -1,4 +1,5 @@
 #include "broker.hpp"
+#include "protocol.hpp"
 #include "scope.hpp"
 #include "types.hpp"
 
@@ -40,6 +41,32 @@ namespace {
     return nonempty(identity.pinned_key);
 }
 
+// Broker identities are decoded SSH public-key wire blobs, not host fingerprints or labels.
+[[nodiscard]] auto valid_broker_identity(const MachineIdentity &identity) noexcept -> bool {
+    constexpr std::size_t ed25519_wire_size{51U};
+    constexpr std::array<unsigned char, 11> ed25519_name{
+        's', 's', 'h', '-', 'e', 'd', '2', '5', '5', '1', '9',
+    };
+    if (identity.pinned_key.size() != ed25519_wire_size ||
+        std::to_integer<unsigned char>(identity.pinned_key[0]) != 0U ||
+        std::to_integer<unsigned char>(identity.pinned_key[1]) != 0U ||
+        std::to_integer<unsigned char>(identity.pinned_key[2]) != 0U ||
+        std::to_integer<unsigned char>(identity.pinned_key[3]) != ed25519_name.size() ||
+        std::to_integer<unsigned char>(identity.pinned_key[15]) != 0U ||
+        std::to_integer<unsigned char>(identity.pinned_key[16]) != 0U ||
+        std::to_integer<unsigned char>(identity.pinned_key[17]) != 0U ||
+        std::to_integer<unsigned char>(identity.pinned_key[18]) != 32U) {
+        return false;
+    }
+    for (std::size_t index{}; index < ed25519_name.size(); ++index) {
+        if (std::to_integer<unsigned char>(identity.pinned_key[4U + index]) !=
+            ed25519_name[index]) {
+            return false;
+        }
+    }
+    return true;
+}
+
 [[nodiscard]] auto valid_key(const HardwareKeyFingerprint &key) noexcept -> bool {
     return nonempty(key.value);
 }
@@ -66,10 +93,11 @@ namespace {
     return route.profile.value == configuration.profile.value &&
            route.policy_generation == configuration.policy_generation &&
            valid_identity(route.requester) && valid_identity(route.target) &&
-           valid_identity(route.seat) && valid_identity(enrollment.requester_broker) &&
-           valid_identity(enrollment.target_broker) && valid_identity(enrollment.seat_broker) &&
-           valid_key(route.selected_key) && !enrollment.allowed_keys.empty() &&
-           !enrollment.caller_uids.empty() && !enrollment.administrator_uids.empty() &&
+           valid_identity(route.seat) && valid_broker_identity(enrollment.requester_broker) &&
+           valid_broker_identity(enrollment.target_broker) &&
+           valid_broker_identity(enrollment.seat_broker) && valid_key(route.selected_key) &&
+           !enrollment.allowed_keys.empty() && !enrollment.caller_uids.empty() &&
+           !enrollment.administrator_uids.empty() &&
            route.remaining_lifetime > std::chrono::nanoseconds{0} &&
            route.remaining_lifetime <= configuration.limits.maximum_route_lifetime &&
            std::ranges::any_of(enrollment.allowed_keys,
@@ -286,6 +314,60 @@ auto only_fields(const JsonObject &object, const std::initializer_list<std::stri
     return result;
 }
 
+[[nodiscard]] auto base64_value(const char character) -> std::optional<std::uint8_t> {
+    if (character >= 'A' && character <= 'Z') {
+        return static_cast<std::uint8_t>(character - 'A');
+    }
+    if (character >= 'a' && character <= 'z') {
+        return static_cast<std::uint8_t>(character - 'a' + 26);
+    }
+    if (character >= '0' && character <= '9') {
+        return static_cast<std::uint8_t>(character - '0' + 52);
+    }
+    if (character == '+') {
+        return 62U;
+    }
+    if (character == '/') {
+        return 63U;
+    }
+    return std::nullopt;
+}
+
+// JSON stores the printable OpenSSH form; the policy retains only its exact decoded wire blob.
+[[nodiscard]] auto required_broker_public_key(const JsonObject &object, const std::string_view name)
+    -> Result<Bytes> {
+    constexpr std::string_view key_type{"ssh-ed25519"};
+    constexpr std::size_t base64_size{68U};
+    const JsonValue *const value = member(object, name);
+    const std::string *const text = value == nullptr ? nullptr : as_string(*value);
+    if (text == nullptr || text->size() != key_type.size() + 1U + base64_size ||
+        !text->starts_with(key_type) || text->at(key_type.size()) != ' ') {
+        return std::unexpected{Error::invalid_input};
+    }
+    Bytes decoded;
+    decoded.reserve(51U);
+    for (std::size_t index = key_type.size() + 1U; index < text->size(); index += 4U) {
+        const auto first = base64_value(text->at(index));
+        const auto second = base64_value(text->at(index + 1U));
+        const auto third = base64_value(text->at(index + 2U));
+        const auto fourth = base64_value(text->at(index + 3U));
+        if (!first.has_value() || !second.has_value() || !third.has_value() ||
+            !fourth.has_value()) {
+            return std::unexpected{Error::invalid_input};
+        }
+        const std::uint32_t group = (static_cast<std::uint32_t>(*first) << 18U) |
+                                    (static_cast<std::uint32_t>(*second) << 12U) |
+                                    (static_cast<std::uint32_t>(*third) << 6U) |
+                                    static_cast<std::uint32_t>(*fourth);
+        decoded.push_back(static_cast<std::byte>(group >> 16U));
+        decoded.push_back(static_cast<std::byte>(group >> 8U));
+        decoded.push_back(static_cast<std::byte>(group));
+    }
+    const MachineIdentity identity{.pinned_key = decoded};
+    return valid_broker_identity(identity) ? Result<Bytes>{std::move(decoded)}
+                                           : Result<Bytes>{std::unexpected{Error::invalid_input}};
+}
+
 [[nodiscard]] auto required_number(const JsonObject &object, const std::string_view name)
     -> Result<std::uint64_t> {
     const JsonValue *const value = member(object, name);
@@ -408,22 +490,6 @@ auto append_origin_field(Bytes &target, const ByteView field) -> bool {
     return append_field(target, field);
 }
 
-auto write_all(const int descriptor, const ByteView contents) -> bool {
-    std::size_t offset{};
-    while (offset < contents.size()) {
-        const auto count =
-            ::send(descriptor, contents.data() + offset, contents.size() - offset, MSG_NOSIGNAL);
-        if (count < 0 && errno == EINTR) {
-            continue;
-        }
-        if (count <= 0) {
-            return false;
-        }
-        offset += static_cast<std::size_t>(count);
-    }
-    return true;
-}
-
 using MonotonicClock = std::chrono::steady_clock;
 
 [[nodiscard]] auto milliseconds_until(const MonotonicClock::time_point deadline)
@@ -453,6 +519,26 @@ using MonotonicClock = std::chrono::steady_clock;
         }
         return polled > 0;
     }
+}
+
+auto write_all_until(const int descriptor, const ByteView contents,
+                     const MonotonicClock::time_point deadline) -> bool {
+    std::size_t offset{};
+    while (offset < contents.size()) {
+        if (!wait_for_descriptor(descriptor, POLLOUT, deadline)) {
+            return false;
+        }
+        const auto count =
+            ::send(descriptor, contents.data() + offset, contents.size() - offset, MSG_NOSIGNAL);
+        if (count < 0 && errno == EINTR) {
+            continue;
+        }
+        if (count <= 0) {
+            return false;
+        }
+        offset += static_cast<std::size_t>(count);
+    }
+    return true;
 }
 
 [[nodiscard]] auto reap_child_now(const int child) -> Result<std::optional<int>> {
@@ -519,9 +605,12 @@ auto read_all(const int descriptor, const MonotonicClock::time_point deadline) -
     }
 }
 
-auto response_matches(const ByteView response, const ByteView key, const ByteView record) -> bool {
-    constexpr std::array<std::byte, 6> prefix{
-        std::byte{'P'}, std::byte{'V'}, std::byte{'F'}, std::byte{'Y'}, std::byte{1}, std::byte{2},
+auto response_matches(const ByteView response, const ByteView key, const ByteView record,
+                      const SignedPurpose purpose) -> bool {
+    const std::array<std::byte, 6> prefix{
+        std::byte{'P'}, std::byte{'V'},
+        std::byte{'F'}, std::byte{'Y'},
+        std::byte{1},   static_cast<std::byte>(static_cast<std::uint8_t>(purpose) + 1U),
     };
     if (response.size() < prefix.size() ||
         !std::ranges::equal(response.first(prefix.size()), prefix)) {
@@ -576,10 +665,134 @@ auto secure_root_ancestors(const std::filesystem::path &path) -> bool {
     return true;
 }
 
-auto verify_broker_signature(const ByteView key, const ByteView record, const ByteView signature)
-    -> Result<void> {
+[[nodiscard]] auto secure_root_file(const std::filesystem::path &path, const bool private_key)
+    -> bool {
+    struct stat metadata{};
+    return path.is_absolute() && ::lstat(path.c_str(), &metadata) == 0 &&
+           S_ISREG(metadata.st_mode) && metadata.st_uid == 0 && secure_root_ancestors(path) &&
+           (static_cast<unsigned int>(metadata.st_mode) &
+            (static_cast<unsigned int>(S_IWGRP) | static_cast<unsigned int>(S_IWOTH))) == 0U &&
+           (!private_key ||
+            (static_cast<unsigned int>(metadata.st_mode) &
+             (static_cast<unsigned int>(S_IRWXG) | static_cast<unsigned int>(S_IRWXO))) == 0U);
+}
+
+template <std::size_t Size>
+[[nodiscard]] auto all_zero(const std::array<std::byte, Size> &value) -> bool {
+    return std::ranges::all_of(value, [](const std::byte byte) { return byte == std::byte{0}; });
+}
+
+[[nodiscard]] auto challenge_matches_enrollment(const RootPolicy &policy,
+                                                const Challenge &challenge)
+    -> const RouteEnrollment * {
+    const RouteEnrollment *const enrollment = policy.find_route(challenge.route_id);
+    if (enrollment == nullptr || challenge.protocol_version != 1U ||
+        challenge.purpose != SignedPurpose::challenge || challenge.execution_uid != 0U ||
+        challenge.caller.pid <= 0 || challenge.caller.start_identity == 0U ||
+        all_zero(challenge.request_id.value) || all_zero(challenge.nonce.value) ||
+        challenge.approval_deadline <= std::chrono::nanoseconds{0} ||
+        challenge.approval_deadline > policy.limits().maximum_approval_lifetime ||
+        challenge.policy_generation != policy.policy_generation() ||
+        challenge.policy_generation != enrollment->route.policy_generation ||
+        challenge.requester.pinned_key != enrollment->route.requester.pinned_key ||
+        challenge.target.pinned_key != enrollment->route.target.pinned_key ||
+        challenge.seat.pinned_key != enrollment->route.seat.pinned_key ||
+        !valid_broker_identity(enrollment->target_broker) ||
+        std::ranges::find(enrollment->caller_uids, challenge.caller.uid) ==
+            enrollment->caller_uids.end() ||
+        !std::ranges::any_of(enrollment->allowed_keys, [&challenge](const auto &key) {
+            return key.value == challenge.selected_key.value;
+        })) {
+        return nullptr;
+    }
+    return enrollment;
+}
+
+[[nodiscard]] auto invoke_broker_signer(const std::filesystem::path &private_key,
+                                        const ByteView frame) -> Result<Bytes> {
+    constexpr char helper[] = "/usr/libexec/omarchy-privilege/privilege-broker-sign";
+    constexpr auto signing_timeout = std::chrono::seconds{5};
+    if (::geteuid() != 0 || !secure_root_file(helper, false) ||
+        !secure_root_file(private_key, true)) {
+        return std::unexpected{Error::denied};
+    }
+    const auto deadline = MonotonicClock::now() + signing_timeout;
+    std::array<int, 2> input{};
+    std::array<int, 2> output{};
+    if (::socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, input.data()) != 0) {
+        return std::unexpected{Error::unavailable};
+    }
+    if (::pipe2(output.data(), O_CLOEXEC) != 0) {
+        (void)::close(input[0]);
+        (void)::close(input[1]);
+        return std::unexpected{Error::unavailable};
+    }
+    char executable[] = "/usr/libexec/omarchy-privilege/privilege-broker-sign";
+    char purpose_option[] = "--purpose";
+    char purpose[] = "challenge";
+    char key_option[] = "--key";
+    std::string key_path = private_key.string();
+    char *const arguments[]{
+        executable, purpose_option, purpose, key_option, key_path.data(), nullptr,
+    };
+    char *const environment[]{nullptr};
+    std::array<int, 1> child_pidfd_storage{-1};
+    clone_args child_settings{};
+    child_settings.flags = CLONE_PIDFD;
+    child_settings.pidfd = std::bit_cast<std::uintptr_t>(child_pidfd_storage.data());
+    constexpr int child_exit_signal = 17; // SIGCHLD, checked by CMake for this target.
+    child_settings.exit_signal = child_exit_signal;
+    const long spawned = ::syscall(SYS_clone3, &child_settings, sizeof(child_settings));
+    if (spawned == 0) {
+        if (::dup2(input[0], STDIN_FILENO) < 0 || ::dup2(output[1], STDOUT_FILENO) < 0) {
+            _exit(127);
+        }
+        const int null_descriptor = ::open("/dev/null", O_WRONLY);
+        if (null_descriptor < 0 || ::dup2(null_descriptor, STDERR_FILENO) < 0 ||
+            ::syscall(SYS_close_range, 3U, std::numeric_limits<unsigned int>::max(), 0U) != 0) {
+            _exit(127);
+        }
+        ::execve(helper, arguments, environment);
+        _exit(127);
+    }
+    (void)::close(input[0]);
+    (void)::close(output[1]);
+    if (spawned < 0) {
+        (void)::close(input[1]);
+        (void)::close(output[0]);
+        return std::unexpected{Error::unavailable};
+    }
+    const int child = static_cast<int>(spawned);
+    const int child_pidfd = child_pidfd_storage.front();
+    const bool sent = write_all_until(input[1], frame, deadline);
+    (void)::close(input[1]);
+    const auto signature =
+        sent ? read_all(output[0], deadline) : Result<Bytes>{std::unexpected{Error::unavailable}};
+    (void)::close(output[0]);
+    const auto status =
+        signature.has_value() ? reap_child_until(child_pidfd, child, deadline) : std::nullopt;
+    if (!signature.has_value() || !status.has_value()) {
+        terminate_and_reap(child_pidfd, child);
+        (void)::close(child_pidfd);
+        return std::unexpected{Error::unavailable};
+    }
+    (void)::close(child_pidfd);
+    if (*status != 0 || signature->empty() || signature->size() > Limits::maximum_frame_bytes) {
+        return std::unexpected{Error::denied};
+    }
+    return signature;
+}
+
+auto verify_broker_signature(const ByteView key, const ByteView record, const ByteView signature,
+                             const SignedPurpose purpose) -> Result<void> {
     constexpr char helper[] = "/usr/libexec/omarchy-privilege/privilege-verify";
     constexpr auto verifier_timeout = std::chrono::seconds{5};
+    const char *const purpose_text = purpose == SignedPurpose::origin      ? "origin"
+                                     : purpose == SignedPurpose::challenge ? "challenge"
+                                                                           : nullptr;
+    if (purpose_text == nullptr || !secure_root_file(helper, false)) {
+        return std::unexpected{Error::denied};
+    }
     const auto deadline = MonotonicClock::now() + verifier_timeout;
     std::array<int, 2> input{};
     std::array<int, 2> output{};
@@ -595,8 +808,10 @@ auto verify_broker_signature(const ByteView key, const ByteView record, const By
     char role_option[] = "--role";
     char role[] = "broker";
     char purpose_option[] = "--purpose";
-    char purpose[] = "origin";
-    char *const arguments[]{executable, role_option, role, purpose_option, purpose, nullptr};
+    std::string purpose_argument{purpose_text};
+    char *const arguments[]{
+        executable, role_option, role, purpose_option, purpose_argument.data(), nullptr,
+    };
     char *const environment[]{nullptr};
     std::array<int, 1> child_pidfd_storage{-1};
     clone_args child_settings{};
@@ -627,11 +842,13 @@ auto verify_broker_signature(const ByteView key, const ByteView record, const By
     const int child = static_cast<int>(spawned);
     const int child_pidfd = child_pidfd_storage.front();
     Bytes request{
-        std::byte{'P'}, std::byte{'V'}, std::byte{'R'}, std::byte{'Q'}, std::byte{1}, std::byte{2},
+        std::byte{'P'}, std::byte{'V'},
+        std::byte{'R'}, std::byte{'Q'},
+        std::byte{1},   static_cast<std::byte>(static_cast<std::uint8_t>(purpose) + 1U),
     };
     const bool complete = append_field(request, key) && append_field(request, record) &&
                           append_field(request, signature);
-    const bool sent = complete && write_all(input[1], request);
+    const bool sent = complete && write_all_until(input[1], request, deadline);
     (void)::close(input[1]);
     const auto response =
         sent ? read_all(output[0], deadline) : Result<Bytes>{std::unexpected{Error::unavailable}};
@@ -644,7 +861,7 @@ auto verify_broker_signature(const ByteView key, const ByteView record, const By
         return std::unexpected{Error::denied};
     }
     (void)::close(child_pidfd);
-    if (*status != 0 || !response_matches(*response, key, record)) {
+    if (*status != 0 || !response_matches(*response, key, record, purpose)) {
         return std::unexpected{Error::denied};
     }
     return {};
@@ -803,9 +1020,9 @@ auto parse_root_policy_document(const ByteView document) -> Result<RootPolicy> {
         const auto requester = required_string(*route_object, "requester");
         const auto target = required_string(*route_object, "target");
         const auto seat = required_string(*route_object, "seat");
-        const auto requester_broker = required_string(*route_object, "requester_broker");
-        const auto target_broker = required_string(*route_object, "target_broker");
-        const auto seat_broker = required_string(*route_object, "seat_broker");
+        const auto requester_broker = required_broker_public_key(*route_object, "requester_broker");
+        const auto target_broker = required_broker_public_key(*route_object, "target_broker");
+        const auto seat_broker = required_broker_public_key(*route_object, "seat_broker");
         const auto selected_key = required_string(*route_object, "selected_key");
         const auto duration = required_number(*route_object, "route_seconds");
         const auto keys = parse_keys(*route_object);
@@ -885,6 +1102,34 @@ auto RootPolicy::load_root_owned(const std::filesystem::path &path) -> Result<Ro
     return parse_root_policy_document(document);
 }
 
+auto sign_target_challenge(const RootPolicy &policy, const TargetChallengeSigningRequest &request)
+    -> Result<SignedChallenge> {
+    const RouteEnrollment *const enrollment =
+        challenge_matches_enrollment(policy, request.challenge);
+    if (enrollment == nullptr) {
+        return std::unexpected{Error::denied};
+    }
+    const auto frame = encode_challenge(request.challenge);
+    if (!frame.has_value()) {
+        return std::unexpected{frame.error()};
+    }
+    const auto signature = invoke_broker_signer(request.private_key, *frame);
+    if (!signature.has_value()) {
+        return std::unexpected{signature.error()};
+    }
+    const auto verified = verify_broker_signature(enrollment->target_broker.pinned_key, *frame,
+                                                  *signature, SignedPurpose::challenge);
+    if (!verified.has_value()) {
+        return std::unexpected{verified.error()};
+    }
+    return SignedChallenge{
+        .challenge = request.challenge,
+        .frame = *frame,
+        .signature = *signature,
+        .signer = enrollment->target_broker,
+    };
+}
+
 auto encode_origin_attestation_record(const OriginAttestation &attestation) -> Result<Bytes> {
     if (attestation.requester_caller.uid == 0U || attestation.requester_caller.pid <= 0 ||
         attestation.requester_caller.start_identity == 0U) {
@@ -923,7 +1168,7 @@ auto verify_origin_attestation(const OriginAttestation &attestation,
         return std::unexpected{Error::denied};
     }
     return verify_broker_signature(enrollment.requester_broker.pinned_key, *record,
-                                   attestation.signature);
+                                   attestation.signature, SignedPurpose::origin);
 }
 
 auto CommitmentSequencer::prepare(const RequestId &id) -> Result<void> {

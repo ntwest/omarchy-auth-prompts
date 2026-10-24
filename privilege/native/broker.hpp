@@ -37,6 +37,7 @@ struct BrokerLimits final {
 
 struct RouteEnrollment final {
     Route route;
+    // Canonical decoded `ssh-ed25519` public-key wire blobs. They are not host labels or hashes.
     MachineIdentity requester_broker;
     MachineIdentity target_broker;
     MachineIdentity seat_broker;
@@ -189,6 +190,29 @@ struct OriginAttestation final {
     MachineIdentity requester_broker;
     Bytes signature;
 };
+
+// A seat must verify `signature` against `signer` under the challenge namespace before it shows
+// a PIN. `frame` is retained verbatim so that verification cannot silently re-encode the
+// challenge with a different representation.
+struct SignedChallenge final {
+    Challenge challenge;
+    Bytes frame;
+    Bytes signature;
+    MachineIdentity signer;
+};
+
+struct TargetChallengeSigningRequest final {
+    Challenge challenge;
+    std::filesystem::path private_key;
+};
+
+// Signs an exact canonical target challenge using the root-only enrolled broker key. The local
+// broker validates its policy snapshot before invoking the fixed helper. The seat independently
+// verifies the signature against the enrolled target broker public key; a wrong private key can
+// therefore never become a trusted target identity.
+[[nodiscard]] auto sign_target_challenge(const RootPolicy &policy,
+                                         const TargetChallengeSigningRequest &request)
+    -> Result<SignedChallenge>;
 
 // Encodes the unframed POR\x01 record authenticated by the requester broker. This is pure so
 // protocol fixtures can verify the broker's signed bytes without loading a key or checking route

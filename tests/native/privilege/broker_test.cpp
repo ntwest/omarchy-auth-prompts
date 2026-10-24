@@ -1,13 +1,16 @@
 #include "broker.hpp"
+#include "protocol.hpp"
 #include "scope.hpp"
 #include "types.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cerrno>
 #include <chrono>
 #include <csignal>
 #include <cstdarg>
 #include <cstddef>
+#include <cstdint>
 #include <cstdlib>
 #include <expected>
 #include <filesystem>
@@ -105,6 +108,22 @@ extern "C" long wrapped_syscall(long number, ...) {
     return {.pinned_key = bytes(value)};
 }
 
+[[nodiscard]] auto broker_identity(const std::uint8_t first_byte = 1U)
+    -> privilege::MachineIdentity {
+    privilege::MachineIdentity result;
+    constexpr std::array<unsigned char, 19> header{
+        0U, 0U, 0U, 11U, 's', 's', 'h', '-', 'e', 'd', '2', '5', '5', '1', '9', 0U, 0U, 0U, 32U,
+    };
+    result.pinned_key.reserve(header.size() + 32U);
+    for (const unsigned char byte : header) {
+        result.pinned_key.push_back(static_cast<std::byte>(byte));
+    }
+    for (std::uint8_t offset{}; offset < 32U; ++offset) {
+        result.pinned_key.push_back(static_cast<std::byte>(first_byte + offset));
+    }
+    return result;
+}
+
 [[nodiscard]] auto enrollment(const std::byte identifier) -> privilege::RouteEnrollment {
     const auto selected_key = key("SHA256:fixture-0406");
     return {
@@ -119,9 +138,9 @@ extern "C" long wrapped_syscall(long number, ...) {
                 .policy_generation = 1U,
                 .remaining_lifetime = std::chrono::seconds{600},
             },
-        .requester_broker = identity("requester-broker"),
-        .target_broker = identity("target-broker"),
-        .seat_broker = identity("seat-broker"),
+        .requester_broker = broker_identity(1U),
+        .target_broker = broker_identity(33U),
+        .seat_broker = broker_identity(65U),
         .allowed_keys = {selected_key, key("SHA256:fixture-0407")},
         .caller_uids = {1'000U},
         .administrator_uids = {1'000U},
@@ -140,6 +159,51 @@ extern "C" long wrapped_syscall(long number, ...) {
         enrollment(std::byte{0x04}),
     };
     return result;
+}
+
+[[nodiscard]] auto challenge_for(const privilege::RouteEnrollment &enrollment)
+    -> privilege::Challenge {
+    privilege::Challenge challenge{
+        .protocol_version = 1U,
+        .purpose = privilege::SignedPurpose::challenge,
+        .request_id = {.value = {std::byte{1}}},
+        .nonce = {.value = {std::byte{2}}},
+        .broker_boot_identity = {.value = bytes("boot-identity")},
+        .policy_generation = 1U,
+        .route_id = enrollment.route.id,
+        .approval_deadline = std::chrono::seconds{120},
+        .requester = enrollment.route.requester,
+        .target = enrollment.route.target,
+        .seat = enrollment.route.seat,
+        .caller = {.uid = 1'000U, .pid = 42, .start_identity = 1U},
+        .execution_uid = 0U,
+        .selected_key = enrollment.route.selected_key,
+        .administrator_policy = {.digest = bytes("administrator-policy")},
+        .invocation =
+            {
+                .argv = {bytes("/usr/bin/id"), bytes("-u")},
+                .executable =
+                    {
+                        .path = bytes("/usr/bin/id"),
+                        .file_identity = bytes("device:inode:mode"),
+                    },
+                .working_directory = bytes("/"),
+                .environment_policy = {.digest = bytes("stock-pkexec-v1")},
+                .stdin_policy = privilege::StdinPolicy::closed,
+                .output_recipient =
+                    {
+                        .machine = enrollment.route.requester,
+                        .uid = 1'000U,
+                    },
+            },
+    };
+    for (std::size_t index{}; index < challenge.request_id.value.size(); ++index) {
+        challenge.request_id.value[index] = static_cast<std::byte>(index + 1U);
+    }
+    for (std::size_t index{}; index < challenge.nonce.value.size(); ++index) {
+        challenge.nonce.value[index] = static_cast<std::byte>(index + 2U);
+    }
+    return challenge;
 }
 
 [[nodiscard]] auto check(const bool condition, const std::string_view name) -> bool {
@@ -277,7 +341,7 @@ extern "C" long wrapped_syscall(long number, ...) {
 
 [[nodiscard]] auto policy_text() -> privilege::Bytes {
     return bytes(
-        R"json({"version":1,"boot_identity":"boot","profile":"profile-v1","policy_generation":1,"limits":{"maximum_route_seconds":600,"maximum_approval_seconds":120,"maximum_pending_jobs_per_uid":16,"maximum_active_routes_per_uid":8},"routes":[{"id":"01000000000000000000000000000000","requester":"requester-host","target":"target-host","seat":"seat-host","requester_broker":"requester-broker","target_broker":"target-broker","seat_broker":"seat-broker","selected_key":"SHA256:fixture-0406","allowed_keys":["SHA256:fixture-0406","SHA256:fixture-0407"],"caller_uids":[1000],"administrator_uids":[1000],"route_seconds":600}]})json");
+        R"json({"version":1,"boot_identity":"boot","profile":"profile-v1","policy_generation":1,"limits":{"maximum_route_seconds":600,"maximum_approval_seconds":120,"maximum_pending_jobs_per_uid":16,"maximum_active_routes_per_uid":8},"routes":[{"id":"01000000000000000000000000000000","requester":"requester-host","target":"target-host","seat":"seat-host","requester_broker":"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8g","target_broker":"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8g","seat_broker":"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8g","selected_key":"SHA256:fixture-0406","allowed_keys":["SHA256:fixture-0406","SHA256:fixture-0407"],"caller_uids":[1000],"administrator_uids":[1000],"route_seconds":600}]})json");
 }
 
 [[nodiscard]] auto write_text_file(const std::filesystem::path &path,
@@ -365,7 +429,7 @@ extern "C" long wrapped_syscall(long number, ...) {
             _exit(1);
         }
         constexpr std::string_view valid_policy =
-            R"json({"version":1,"boot_identity":"boot","profile":"profile-v1","policy_generation":1,"limits":{"maximum_route_seconds":600,"maximum_approval_seconds":120,"maximum_pending_jobs_per_uid":16,"maximum_active_routes_per_uid":8},"routes":[{"id":"01000000000000000000000000000000","requester":"requester-host","target":"target-host","seat":"seat-host","requester_broker":"requester-broker","target_broker":"target-broker","seat_broker":"seat-broker","selected_key":"SHA256:fixture-0406","allowed_keys":["SHA256:fixture-0406","SHA256:fixture-0407"],"caller_uids":[1000],"administrator_uids":[1000],"route_seconds":600}]})json";
+            R"json({"version":1,"boot_identity":"boot","profile":"profile-v1","policy_generation":1,"limits":{"maximum_route_seconds":600,"maximum_approval_seconds":120,"maximum_pending_jobs_per_uid":16,"maximum_active_routes_per_uid":8},"routes":[{"id":"01000000000000000000000000000000","requester":"requester-host","target":"target-host","seat":"seat-host","requester_broker":"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8g","target_broker":"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8g","seat_broker":"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8g","selected_key":"SHA256:fixture-0406","allowed_keys":["SHA256:fixture-0406","SHA256:fixture-0407"],"caller_uids":[1000],"administrator_uids":[1000],"route_seconds":600}]})json";
         const bool fixture_files = write_text_file("/policy.json", valid_policy) &&
                                    ::chmod("/policy.json", 0644) == 0 &&
                                    write_text_file("/writable.json", valid_policy) &&
@@ -392,7 +456,7 @@ extern "C" long wrapped_syscall(long number, ...) {
         attestation.route_id = route_id(std::byte{0x01});
         attestation.requester_caller = {.uid = 1'000U, .pid = 1, .start_identity = 1U};
         attestation.invocation_digest = {.value = bytes("digest")};
-        attestation.requester_broker = identity("requester-broker");
+        attestation.requester_broker = broker_identity(1U);
         attestation.signature = bytes("signature");
         const privilege::Nonce nonce;
         const privilege::ChallengeDigest digest{.value = bytes("digest")};
@@ -448,6 +512,14 @@ extern "C" long wrapped_syscall(long number, ...) {
 
 [[nodiscard]] auto policy_parser_and_secure_file_admission() -> bool {
     const auto parsed = privilege::parse_root_policy_document(policy_text());
+    auto malformed_broker_key = policy_text();
+    const privilege::Bytes encoded_broker_key =
+        bytes("AAAAC3NzaC1lZDI1NTE5AAAAIAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8g");
+    const auto broker_key_position = std::ranges::search(malformed_broker_key, encoded_broker_key);
+    if (broker_key_position.begin() != malformed_broker_key.end()) {
+        *broker_key_position.begin() = std::byte{'!'};
+    }
+    const auto malformed_broker = privilege::parse_root_policy_document(malformed_broker_key);
     const auto duplicate = privilege::parse_root_policy_document(
         bytes(R"json({"version":1,"version":1,"boot_identity":"boot"})json"));
     const auto template_policy =
@@ -464,7 +536,13 @@ extern "C" long wrapped_syscall(long number, ...) {
     const auto untrusted = privilege::RootPolicy::load_root_owned(fixture);
     std::error_code remove_error;
     std::filesystem::remove(fixture, remove_error);
+    const privilege::RouteEnrollment *const parsed_route =
+        parsed.has_value() ? parsed->find_route(route_id(std::byte{0x01})) : nullptr;
     return check(parsed.has_value(), "explicit enrolled policy parses") &&
+           check(parsed_route != nullptr &&
+                     parsed_route->target_broker.pinned_key == broker_identity(1U).pinned_key,
+                 "broker public key is decoded to the helper wire blob") &&
+           check(!malformed_broker.has_value(), "broker label or malformed base64 is refused") &&
            check(!duplicate.has_value(), "duplicate policy field refused") &&
            check(!template_policy.has_value(), "template policy refused") &&
            check(!unknown_field.has_value(), "unknown policy field refused") &&
@@ -943,6 +1021,174 @@ auto wait_for_child(const int child) -> void {
            check(!launched.has_value(), "scope launch fails closed without root environment") &&
            check(closed.has_value(), "lease remains explicitly closable after failed launch");
 }
+
+[[nodiscard]] auto target_challenge_signing_is_policy_bound() -> bool {
+    const auto policy = privilege::RootPolicy::create(configuration());
+    if (!policy.has_value()) {
+        return check(false, "policy for target challenge signing");
+    }
+    const privilege::RouteEnrollment *const route = policy->find_route(route_id(std::byte{0x01}));
+    if (route == nullptr) {
+        return check(false, "route for target challenge signing");
+    }
+    const privilege::TargetChallengeSigningRequest request{
+        .challenge = challenge_for(*route),
+        .private_key = "/var/lib/omarchy-privilege/target-broker",
+    };
+    auto wrong_purpose = request;
+    wrong_purpose.challenge.purpose = privilege::SignedPurpose::origin;
+    auto wrong_target = request;
+    wrong_target.challenge.target = identity("different-target");
+    auto wrong_requester = request;
+    wrong_requester.challenge.requester = identity("different-requester");
+    auto wrong_seat = request;
+    wrong_seat.challenge.seat = identity("different-seat");
+    auto wrong_route = request;
+    wrong_route.challenge.route_id = route_id(std::byte{0x7f});
+    auto wrong_caller = request;
+    wrong_caller.challenge.caller.uid = 1'001U;
+    auto wrong_policy = request;
+    ++wrong_policy.challenge.policy_generation;
+    auto zero_nonce = request;
+    zero_nonce.challenge.nonce.value = {};
+    auto wrong_key = request;
+    wrong_key.challenge.selected_key = key("SHA256:untrusted");
+    return check(!privilege::sign_target_challenge(*policy, wrong_purpose).has_value(),
+                 "nonchallenge purpose refused before signer") &&
+           check(!privilege::sign_target_challenge(*policy, wrong_target).has_value(),
+                 "target outside enrolled route refused before signer") &&
+           check(!privilege::sign_target_challenge(*policy, wrong_requester).has_value(),
+                 "requester outside enrolled route refused before signer") &&
+           check(!privilege::sign_target_challenge(*policy, wrong_seat).has_value(),
+                 "seat outside enrolled route refused before signer") &&
+           check(!privilege::sign_target_challenge(*policy, wrong_route).has_value(),
+                 "route outside enrollment refused before signer") &&
+           check(!privilege::sign_target_challenge(*policy, wrong_caller).has_value(),
+                 "caller outside enrollment refused before signer") &&
+           check(!privilege::sign_target_challenge(*policy, wrong_policy).has_value(),
+                 "stale policy generation refused before signer") &&
+           check(!privilege::sign_target_challenge(*policy, zero_nonce).has_value(),
+                 "empty nonce refused before signer") &&
+           check(!privilege::sign_target_challenge(*policy, wrong_key).has_value(),
+                 "selected key outside enrollment refused before signer");
+}
+
+[[nodiscard]] auto
+matches_signed_challenge(const privilege::Result<privilege::SignedChallenge> &signed_challenge,
+                         const privilege::Result<privilege::Bytes> &expected,
+                         const privilege::Bytes &prefix, const privilege::MachineIdentity &signer)
+    -> bool {
+    if (!signed_challenge.has_value() || !expected.has_value()) {
+        return false;
+    }
+    const privilege::ByteView signature{signed_challenge->signature};
+    return signed_challenge->frame == *expected &&
+           signature.size() == prefix.size() + expected->size() &&
+           std::ranges::equal(signature.first(prefix.size()), prefix) &&
+           std::ranges::equal(signature.subspan(prefix.size()), *expected) &&
+           signed_challenge->signer.pinned_key == signer.pinned_key;
+}
+
+[[nodiscard]] auto target_challenge_signer_isolated_fixture() -> bool {
+    const std::filesystem::path root =
+        std::filesystem::current_path() / ("broker-signer-fixture-" + std::to_string(::getpid()));
+    std::error_code create_error;
+    if (!std::filesystem::create_directory(root, create_error)) {
+        return false;
+    }
+    const bool no_backup = write_text_file(root / ".nobackup", "");
+    const int child = no_backup ? ::fork() : -1;
+    if (child == 0) {
+        if (!enter_isolated_root(root)) {
+            _exit(1);
+        }
+        std::error_code error;
+        const bool directories =
+            std::filesystem::create_directories("/var/lib/omarchy-privilege", error) && !error;
+        constexpr std::string_view helper =
+            "#!/bin/sh\n"
+            "[ \"$1\" = --purpose ] && [ \"$2\" = challenge ] && [ \"$3\" = --key ] || exit 64\n"
+            "[ \"$4\" = /var/lib/omarchy-privilege/target-broker ] || exit 64\n"
+            "printf fixture-signature:; /bin/cat\n";
+        constexpr std::string_view verifier =
+            "#!/bin/python3\n"
+            "import sys\n"
+            "request = sys.stdin.buffer.read()\n"
+            "if not request.startswith(b'PVRQ\\x01\\x01'):\n"
+            "    sys.exit(64)\n"
+            "offset = 6\n"
+            "def field():\n"
+            "    global offset\n"
+            "    if offset + 4 > len(request):\n"
+            "        sys.exit(64)\n"
+            "    size = int.from_bytes(request[offset:offset + 4], 'big')\n"
+            "    offset += 4\n"
+            "    if offset + size > len(request):\n"
+            "        sys.exit(64)\n"
+            "    value = request[offset:offset + size]\n"
+            "    offset += size\n"
+            "    return value\n"
+            "key = field()\n"
+            "record = field()\n"
+            "signature = field()\n"
+            "if offset != len(request) or key != bytes.fromhex("
+            "'0000000b7373682d65643235353139000000202122232425262728292a2b2c2d2e2f30313233343536373"
+            "8393a3b3c3d3e3f40') or "
+            "signature != b'fixture-signature:' + record:\n"
+            "    sys.exit(64)\n"
+            "sys.stdout.buffer.write(b'PVFY\\x01\\x01' + len(key).to_bytes(4, 'big') + key + "
+            "len(record).to_bytes(4, 'big') + record)\n";
+        const bool files =
+            directories && write_text_file("/var/lib/omarchy-privilege/target-broker", "fixture") &&
+            ::chmod("/var/lib/omarchy-privilege/target-broker", 0600) == 0 &&
+            write_text_file("/usr/libexec/omarchy-privilege/privilege-broker-sign", helper) &&
+            ::chmod("/usr/libexec/omarchy-privilege/privilege-broker-sign", 0755) == 0 &&
+            write_text_file("/usr/libexec/omarchy-privilege/privilege-verify", verifier) &&
+            ::chmod("/usr/libexec/omarchy-privilege/privilege-verify", 0755) == 0;
+        const auto policy = privilege::RootPolicy::create(configuration());
+        const privilege::RouteEnrollment *const route =
+            policy.has_value() ? policy->find_route(route_id(std::byte{0x01})) : nullptr;
+        const auto signed_challenge =
+            route != nullptr ? privilege::sign_target_challenge(
+                                   *policy,
+                                   privilege::TargetChallengeSigningRequest{
+                                       .challenge = challenge_for(*route),
+                                       .private_key = "/var/lib/omarchy-privilege/target-broker",
+                                   })
+                             : privilege::Result<privilege::SignedChallenge>{
+                                   std::unexpected{privilege::Error::unavailable}};
+        const auto expected = route != nullptr
+                                  ? privilege::encode_challenge(challenge_for(*route))
+                                  : privilege::Result<privilege::Bytes>{
+                                        std::unexpected{privilege::Error::unavailable}};
+        const privilege::Bytes prefix = bytes("fixture-signature:");
+        const bool exact_frame =
+            route != nullptr &&
+            matches_signed_challenge(signed_challenge, expected, prefix, route->target_broker);
+        auto wrong_configuration = configuration();
+        wrong_configuration.routes.front().target_broker = broker_identity(97U);
+        const auto wrong_policy = privilege::RootPolicy::create(wrong_configuration);
+        const privilege::RouteEnrollment *const wrong_route =
+            wrong_policy.has_value() ? wrong_policy->find_route(route_id(std::byte{0x01}))
+                                     : nullptr;
+        const auto wrong_signer =
+            wrong_route != nullptr
+                ? privilege::sign_target_challenge(
+                      *wrong_policy,
+                      privilege::TargetChallengeSigningRequest{
+                          .challenge = challenge_for(*wrong_route),
+                          .private_key = "/var/lib/omarchy-privilege/target-broker",
+                      })
+                : privilege::Result<privilege::SignedChallenge>{
+                      std::unexpected{privilege::Error::unavailable}};
+        _exit(files && exact_frame && !wrong_signer.has_value() ? 0 : 1);
+    }
+    int status{};
+    const bool waited = child > 0 && ::waitpid(child, &status, 0) == child;
+    std::error_code remove_error;
+    std::filesystem::remove_all(root, remove_error);
+    return waited && status == 0 && !remove_error;
+}
 } // namespace
 
 auto main() -> int {
@@ -952,7 +1198,9 @@ auto main() -> int {
                    broker_route_lifecycle_is_fail_closed() &&
                    broker_accepts_each_enrolled_key_for_each_route() &&
                    broker_reclaims_routes_and_refuses_privileged_operations() &&
-                   broker_scope_launch_refuses_without_root_scope_environment()
+                   broker_scope_launch_refuses_without_root_scope_environment() &&
+                   target_challenge_signing_is_policy_bound() &&
+                   target_challenge_signer_isolated_fixture()
                ? 0
                : 1;
 }
