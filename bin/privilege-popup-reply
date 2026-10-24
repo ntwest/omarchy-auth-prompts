@@ -13,14 +13,31 @@ from pathlib import Path
 _MAX_FRAME = 1 + 32 + 32 + 1_024
 _MIN_FRAME = 1 + 32 + 32
 _HEX = frozenset(b"0123456789abcdef")
+_ROOT_UID = 0
 
 
 def _start_identity(pid: int) -> int | None:
     try:
         fields = Path(f"/proc/{pid}/stat").read_text().rsplit(") ", 1)[1].split()
         return int(fields[19])
-    except (OSError, IndexError, ValueError):
+    except OSError, IndexError, ValueError:
         return None
+
+
+def _expected_root_peer(
+    peer_credentials: tuple[int, int, int],
+    *,
+    expected_pid: int,
+    expected_start: int,
+    peer_start: int | None,
+) -> bool:
+    """Accept only the signed root listener with its exact live process identity."""
+    peer_pid, peer_uid, _ = peer_credentials
+    return (
+        peer_uid == _ROOT_UID
+        and peer_pid == expected_pid
+        and peer_start == expected_start
+    )
 
 
 def _main(argv: list[str]) -> int:
@@ -63,18 +80,19 @@ def _main(argv: list[str]) -> int:
         with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as connection:
             connection.settimeout(0.5)
             connection.connect("\0" + argv[0][1:])
-            peer_pid, peer_uid, _ = struct.unpack(
+            credentials = struct.unpack(
                 "3i", connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
             )
-            if (
-                peer_pid != expected_pid
-                or peer_uid != os.getuid()
-                or _start_identity(peer_pid) != expected_start
+            if not _expected_root_peer(
+                credentials,
+                expected_pid=expected_pid,
+                expected_start=expected_start,
+                peer_start=_start_identity(credentials[0]),
             ):
                 return 1
             connection.sendall(frame)
         return 0
-    except (OSError, ValueError, struct.error):
+    except OSError, ValueError, struct.error:
         return 1
     finally:
         reply[:] = b"\0" * len(reply)

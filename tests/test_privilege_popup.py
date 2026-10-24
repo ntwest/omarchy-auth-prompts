@@ -6,6 +6,7 @@ import json
 import os
 import socket
 import subprocess
+import sys
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, final
@@ -411,7 +412,10 @@ def test_adapter_closes_abstract_reply_socket_after_receiving_pin(
     assert adapter.request_pin(_adapter_context()) == bytearray(b"2468")
     address = shell.summoned[0]["reply"]
     assert isinstance(address, str)
-    with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as channel, pytest.raises(OSError):
+    with (
+        socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as channel,
+        pytest.raises(OSError),
+    ):
         channel.connect("\0" + address[1:])
     adapter.close()
 
@@ -421,8 +425,7 @@ def _process_start(pid: int) -> int:
     return int(fields[19])
 
 
-def test_socket_reply_helper_checks_receiver_identity_before_pin_write(
-) -> None:
+def test_socket_reply_helper_checks_receiver_identity_before_pin_write() -> None:
     helper = Path(__file__).resolve().parent.parent / "bin/privilege-popup-reply"
     assert helper.is_file(), "privilege popup socket reply helper is missing"
     address = f"@omarchy-privilege-test-{os.getpid()}"
@@ -431,7 +434,12 @@ def test_socket_reply_helper_checks_receiver_identity_before_pin_write(
         listener.listen(1)
         frame = b"A" + b"1" * 32 + b"a" * 32 + b"2468"
         wrong = subprocess.run(
-            [str(helper), address, str(os.getpid() + 1), str(_process_start(os.getpid()))],
+            [
+                str(helper),
+                address,
+                str(os.getpid() + 1),
+                str(_process_start(os.getpid())),
+            ],
             input=frame,
             capture_output=True,
             check=False,
@@ -445,7 +453,12 @@ def test_socket_reply_helper_checks_receiver_identity_before_pin_write(
             assert connection.recv(1) == b""
 
         wrong_start = subprocess.run(
-            [str(helper), address, str(os.getpid()), str(_process_start(os.getpid()) + 1)],
+            [
+                str(helper),
+                address,
+                str(os.getpid()),
+                str(_process_start(os.getpid()) + 1),
+            ],
             input=frame,
             capture_output=True,
             check=False,
@@ -457,17 +470,18 @@ def test_socket_reply_helper_checks_receiver_identity_before_pin_write(
             connection.settimeout(0.1)
             assert connection.recv(1) == b""
 
-        right = subprocess.run(
+        same_user = subprocess.run(
             [str(helper), address, str(os.getpid()), str(_process_start(os.getpid()))],
             input=frame,
             capture_output=True,
             check=False,
             timeout=2,
         )
-        assert right.returncode == 0
+        assert same_user.returncode != 0
         connection, _ = listener.accept()
         with connection:
-            assert connection.recv(256) == frame
+            connection.settimeout(0.1)
+            assert connection.recv(1) == b""
 
         cancel = b"C" + b"1" * 32 + b"a" * 32
         cancelled = subprocess.run(
@@ -477,7 +491,30 @@ def test_socket_reply_helper_checks_receiver_identity_before_pin_write(
             check=False,
             timeout=2,
         )
-        assert cancelled.returncode == 0
+        assert cancelled.returncode != 0
         connection, _ = listener.accept()
         with connection:
-            assert connection.recv(256) == cancel
+            connection.settimeout(0.1)
+            assert connection.recv(1) == b""
+
+
+def test_socket_reply_helper_requires_exact_root_peer_identity() -> None:
+    helper = Path(__file__).resolve().parent.parent / "bin/privilege-popup-reply"
+    script = """\
+import runpy
+import sys
+module = runpy.run_path(sys.argv[1])
+matches = module["_expected_root_peer"]
+assert matches((900, 0, 0), expected_pid=900, expected_start=77, peer_start=77) is True
+assert matches((900, 1000, 0), expected_pid=900, expected_start=77, peer_start=77) is False
+assert matches((901, 0, 0), expected_pid=900, expected_start=77, peer_start=77) is False
+assert matches((900, 0, 0), expected_pid=900, expected_start=77, peer_start=78) is False
+"""
+    completed = subprocess.run(
+        [sys.executable, "-c", script, str(helper)],
+        capture_output=True,
+        check=False,
+        timeout=2,
+    )
+
+    assert completed.returncode == 0, completed.stderr.decode()
