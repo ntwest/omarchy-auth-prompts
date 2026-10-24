@@ -57,6 +57,9 @@ readonly requester_proof_wire_test="${repository_dir}/tests/native/privilege/req
 readonly seat_observation_header="${source_dir}/seat_observation.hpp"
 readonly seat_observation="${source_dir}/seat_observation.cpp"
 readonly seat_observation_test="${repository_dir}/tests/native/privilege/seat_observation_test.cpp"
+readonly seat_boot_proof_header="${source_dir}/seat_boot_proof.hpp"
+readonly seat_boot_proof="${source_dir}/seat_boot_proof.cpp"
+readonly seat_boot_proof_test="${repository_dir}/tests/native/privilege/seat_boot_proof_test.cpp"
 readonly seat_observation_wire_header="${source_dir}/seat_observation_wire.hpp"
 readonly seat_observation_wire="${source_dir}/seat_observation_wire.cpp"
 readonly seat_observation_wire_test="${repository_dir}/tests/native/privilege/seat_observation_wire_test.cpp"
@@ -149,6 +152,7 @@ run_format() {
         "${requester_origin_proof_header}" "${requester_origin_proof}" "${requester_origin_proof_test}" \
         "${requester_proof_wire_header}" "${requester_proof_wire}" "${requester_proof_wire_test}" \
         "${seat_observation_header}" "${seat_observation}" "${seat_observation_test}" \
+        "${seat_boot_proof_header}" "${seat_boot_proof}" "${seat_boot_proof_test}" \
         "${seat_observation_wire_header}" "${seat_observation_wire}" "${seat_observation_wire_test}" \
         "${seat_observation_issuer_header}" "${seat_observation_issuer}" "${seat_observation_issuer_test}" \
         "${seat_observation_verifier_header}" "${seat_observation_verifier}" "${seat_observation_verifier_test}" \
@@ -189,6 +193,7 @@ run_lint() {
         "${requester_origin_proof}" "${requester_origin_proof_test}" \
         "${requester_proof_wire}" "${requester_proof_wire_test}" \
         "${seat_observation}" "${seat_observation_test}" \
+        "${seat_boot_proof}" "${seat_boot_proof_test}" \
         "${seat_observation_wire}" "${seat_observation_wire_test}" \
         "${seat_observation_issuer}" "${seat_observation_issuer_test}" \
         "${seat_observation_verifier}" "${seat_observation_verifier_test}" \

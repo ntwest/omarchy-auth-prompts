@@ -130,6 +130,16 @@ target_include_directories(omarchy_privilege_seat_observation PUBLIC "${CMAKE_CU
 target_compile_features(omarchy_privilege_seat_observation PUBLIC cxx_std_23)
 set_target_properties(omarchy_privilege_seat_observation PROPERTIES CXX_EXTENSIONS OFF)
 
+add_library(omarchy_privilege_seat_boot_proof
+    "${CMAKE_CURRENT_SOURCE_DIR}/seat_boot_proof.cpp"
+)
+add_library(omarchy::privilege_seat_boot_proof ALIAS omarchy_privilege_seat_boot_proof)
+target_link_libraries(omarchy_privilege_seat_boot_proof PUBLIC
+    omarchy::privilege_seat_observation)
+target_include_directories(omarchy_privilege_seat_boot_proof PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
+target_compile_features(omarchy_privilege_seat_boot_proof PUBLIC cxx_std_23)
+set_target_properties(omarchy_privilege_seat_boot_proof PROPERTIES CXX_EXTENSIONS OFF)
+
 add_library(omarchy_privilege_seat_observation_wire
     "${CMAKE_CURRENT_SOURCE_DIR}/seat_observation_wire.cpp"
 )
@@ -547,6 +557,13 @@ target_link_libraries(privilege_seat_observation_test PRIVATE
     omarchy::privilege_seat_observation)
 set_target_properties(privilege_seat_observation_test PROPERTIES CXX_EXTENSIONS OFF)
 
+add_executable(privilege_seat_boot_proof_test
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../tests/native/privilege/seat_boot_proof_test.cpp"
+)
+target_link_libraries(privilege_seat_boot_proof_test PRIVATE
+    omarchy::privilege_seat_boot_proof)
+set_target_properties(privilege_seat_boot_proof_test PROPERTIES CXX_EXTENSIONS OFF)
+
 add_executable(privilege_seat_observation_wire_test
     "${CMAKE_CURRENT_SOURCE_DIR}/../../tests/native/privilege/seat_observation_wire_test.cpp"
 )
@@ -842,6 +859,7 @@ if(BUILD_TESTING)
     add_test(NAME privilege_requester_origin_proof_test COMMAND privilege_requester_origin_proof_test)
     add_test(NAME privilege_requester_proof_wire_test COMMAND privilege_requester_proof_wire_test)
     add_test(NAME privilege_seat_observation_test COMMAND privilege_seat_observation_test)
+    add_test(NAME privilege_seat_boot_proof_test COMMAND privilege_seat_boot_proof_test)
     add_test(NAME privilege_seat_observation_wire_test COMMAND privilege_seat_observation_wire_test)
     add_test(NAME privilege_seat_observation_signer_test COMMAND privilege_seat_observation_signer_test)
     add_test(NAME privilege_seat_observation_issuer_test COMMAND privilege_seat_observation_issuer_test)
