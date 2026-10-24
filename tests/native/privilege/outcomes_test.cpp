@@ -235,6 +235,29 @@ auto store_u64(std::array<unsigned char, size> &record, const std::size_t offset
     }
 }
 
+template <std::size_t size>
+[[nodiscard]] auto load_u64(const std::array<unsigned char, size> &record, const std::size_t offset)
+    -> std::uint64_t {
+    std::uint64_t value{};
+    for (std::size_t index{}; index < 8U; ++index) {
+        value = (value << 8U) | record[offset + index];
+    }
+    return value;
+}
+
+template <std::size_t size>
+[[nodiscard]] auto record_checksum_matches(const std::array<unsigned char, size> &record) -> bool {
+    std::uint32_t checksum{2'166'136'261U};
+    for (std::size_t index{}; index < record.size() - 4U; ++index) {
+        checksum ^= record[index];
+        checksum *= 16'777'619U;
+    }
+    return record[record.size() - 4U] == static_cast<unsigned char>(checksum >> 24U) &&
+           record[record.size() - 3U] == static_cast<unsigned char>((checksum >> 16U) & 0xffU) &&
+           record[record.size() - 2U] == static_cast<unsigned char>((checksum >> 8U) & 0xffU) &&
+           record[record.size() - 1U] == static_cast<unsigned char>(checksum & 0xffU);
+}
+
 template <typename Modifier>
 [[nodiscard]] auto rewrite_v3_record(const std::filesystem::path &path, Modifier modifier) -> bool {
     std::array<unsigned char, 79U> record{};
@@ -279,6 +302,44 @@ template <typename Modifier>
     return rewrite_v3_record(path, [](std::array<unsigned char, 79U> &record) {
         std::fill(record.begin() + 26, record.begin() + 42, 0U);
     });
+}
+
+[[nodiscard]] auto force_same_boot_terminal_expiry(const std::filesystem::path &path) -> bool {
+    constexpr std::size_t record_size{79U};
+    constexpr std::size_t state_offset{5U};
+    constexpr std::size_t recorded_monotonic_offset{42U};
+    constexpr std::size_t expiry_monotonic_offset{50U};
+    constexpr std::size_t owner_offset{74U};
+    constexpr unsigned char cancelled_state{2U};
+    std::array<unsigned char, record_size> record{};
+    std::ifstream input{path, std::ios::binary};
+    // INVARIANT: unsigned-char storage has no padding and is a byte-compatible stream buffer.
+    input.read(reinterpret_cast<char *>(record.data()),
+               static_cast<std::streamsize>(record.size()));
+    if (!input || input.peek() != std::char_traits<char>::eof() || record[0] != 'O' ||
+        record[1] != 'A' || record[2] != 'P' || record[3] != 'R' || record[4] != 3U ||
+        record[state_offset] != cancelled_state || record[owner_offset] != 0U ||
+        !record_checksum_matches(record)) {
+        return false;
+    }
+    store_u64(record, recorded_monotonic_offset, 0U);
+    store_u64(record, expiry_monotonic_offset, 1U);
+    std::uint32_t checksum{2'166'136'261U};
+    for (std::size_t index{}; index < record.size() - 4U; ++index) {
+        checksum ^= record[index];
+        checksum *= 16'777'619U;
+    }
+    record[75U] = static_cast<unsigned char>(checksum >> 24U);
+    record[76U] = static_cast<unsigned char>((checksum >> 16U) & 0xffU);
+    record[77U] = static_cast<unsigned char>((checksum >> 8U) & 0xffU);
+    record[78U] = static_cast<unsigned char>(checksum & 0xffU);
+    std::ofstream output{path, std::ios::binary | std::ios::trunc};
+    // INVARIANT: unsigned-char storage has no padding and is a byte-compatible stream buffer.
+    output.write(reinterpret_cast<const char *>(record.data()),
+                 static_cast<std::streamsize>(record.size()));
+    return output.good() && record_checksum_matches(record) &&
+           load_u64(record, recorded_monotonic_offset) == 0U &&
+           load_u64(record, expiry_monotonic_offset) == 1U;
 }
 
 [[nodiscard]] auto force_committed_child_start_mismatch(const std::filesystem::path &path,
@@ -859,7 +920,7 @@ enum class CrashStage { prepared, committed, executed };
 [[nodiscard]] auto retention_case(const std::filesystem::path &root) -> bool {
     const privilege::OutcomeRetentionPolicy policy{
         .maximum_records = 1U,
-        .retention = std::chrono::milliseconds{1},
+        .retention = std::chrono::hours{24 * 30},
         .verified_boot_identity = std::nullopt,
     };
     const std::filesystem::path retained_root = root / "retained";
@@ -871,9 +932,13 @@ enum class CrashStage { prepared, committed, executed };
     auto store = privilege::OutcomeStore::open(retained_root, policy);
     const auto first = request(26U);
     const auto second = request(27U);
-    if (!store.has_value() || !(*store)->record_prepared(first).has_value() ||
-        !(*store)->cancel(first).has_value()) {
+    if (!store.has_value() || !(*store)->record_prepared(first).has_value()) {
         std::cerr << "retention_stage initial_record failed\n";
+        return false;
+    }
+    if (force_same_boot_terminal_expiry(retained_root / outcome_file_name(first)) ||
+        !(*store)->cancel(first).has_value()) {
+        std::cerr << "retention_stage fixture_layout failed\n";
         return false;
     }
     store->reset();
@@ -882,20 +947,23 @@ enum class CrashStage { prepared, committed, executed };
         std::cerr << "retention_stage initial_reopen failed\n";
         return false;
     }
-    const auto full = restarted.has_value()
-                          ? (*restarted)->record_prepared(second)
-                          : privilege::Result<void>{std::unexpected{restarted.error()}};
+    const auto full = (*restarted)->record_prepared(second);
     if (full.has_value() || full.error() != privilege::Error::unavailable) {
         std::cerr << "retention_stage preexpiry_capacity failed\n";
         return false;
     }
-    std::this_thread::sleep_for(std::chrono::milliseconds{5});
-    if (!(*restarted)->record_prepared(second).has_value()) {
+    restarted->reset();
+    if (!force_same_boot_terminal_expiry(retained_root / outcome_file_name(first))) {
+        std::cerr << "retention_stage expired_fixture failed\n";
+        return false;
+    }
+    auto expired_store = privilege::OutcomeStore::open(retained_root, policy);
+    if (!expired_store.has_value() || !(*expired_store)->record_prepared(second).has_value()) {
         std::cerr << "retention_stage expired_reclaim failed\n";
         return false;
     }
-    const auto expired = (*restarted)->query(first);
-    const auto outcome = (*restarted)->query(second);
+    const auto expired = (*expired_store)->query(first);
+    const auto outcome = (*expired_store)->query(second);
     const bool passed = nobackup && expired.has_value() && outcome.has_value() &&
                         std::holds_alternative<privilege::Unknown>(expired->outcome) &&
                         std::holds_alternative<privilege::Unknown>(outcome->outcome);
