@@ -873,25 +873,36 @@ enum class CrashStage { prepared, committed, executed };
     const auto second = request(27U);
     if (!store.has_value() || !(*store)->record_prepared(first).has_value() ||
         !(*store)->cancel(first).has_value()) {
+        std::cerr << "retention_stage initial_record failed\n";
         return false;
     }
     store->reset();
     auto restarted = privilege::OutcomeStore::open(retained_root, policy);
+    if (!restarted.has_value()) {
+        std::cerr << "retention_stage initial_reopen failed\n";
+        return false;
+    }
     const auto full = restarted.has_value()
                           ? (*restarted)->record_prepared(second)
                           : privilege::Result<void>{std::unexpected{restarted.error()}};
     if (full.has_value() || full.error() != privilege::Error::unavailable) {
+        std::cerr << "retention_stage preexpiry_capacity failed\n";
         return false;
     }
     std::this_thread::sleep_for(std::chrono::milliseconds{5});
     if (!(*restarted)->record_prepared(second).has_value()) {
+        std::cerr << "retention_stage expired_reclaim failed\n";
         return false;
     }
     const auto expired = (*restarted)->query(first);
     const auto outcome = (*restarted)->query(second);
-    return nobackup && expired.has_value() && outcome.has_value() &&
-           std::holds_alternative<privilege::Unknown>(expired->outcome) &&
-           std::holds_alternative<privilege::Unknown>(outcome->outcome);
+    const bool passed = nobackup && expired.has_value() && outcome.has_value() &&
+                        std::holds_alternative<privilege::Unknown>(expired->outcome) &&
+                        std::holds_alternative<privilege::Unknown>(outcome->outcome);
+    if (!passed) {
+        std::cerr << "retention_stage post_reclaim_status failed\n";
+    }
+    return passed;
 }
 
 [[nodiscard]] auto committed_child_retention_case(const std::filesystem::path &root) -> bool {
