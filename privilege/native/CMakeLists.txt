@@ -191,7 +191,8 @@ add_executable(privilege_broker_executor_test
     "${CMAKE_CURRENT_SOURCE_DIR}/../../tests/native/privilege/broker_executor_test.cpp"
 )
 target_link_libraries(privilege_broker_executor_test PRIVATE omarchy::privilege_broker_executor)
-target_link_options(privilege_broker_executor_test PRIVATE "-Wl,--wrap=syscall" "-Wl,--wrap=fcntl")
+target_link_options(privilege_broker_executor_test PRIVATE "-Wl,--wrap=syscall" "-Wl,--wrap=fcntl"
+    "-Wl,--wrap=waitpid")
 set_target_properties(privilege_broker_executor_test PROPERTIES CXX_EXTENSIONS OFF)
 
 if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")

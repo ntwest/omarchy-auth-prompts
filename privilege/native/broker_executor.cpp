@@ -139,6 +139,20 @@ struct BrokerExecutorSupervisor::Impl final {
         job.pidfd.reset();
     }
 
+    static auto wait_for_child_exit(const ProcessId child, int *const child_status) noexcept
+        -> bool {
+        for (;;) {
+            const auto reaped = ::waitpid(child, child_status, 0);
+            if (reaped == child) {
+                return true;
+            }
+            if (reaped < 0 && errno == EINTR) {
+                continue;
+            }
+            return false;
+        }
+    }
+
     static auto drain_notices(Job &job) noexcept -> void {
         std::array<std::byte, 1> notice{};
         for (;;) {
@@ -179,7 +193,7 @@ struct BrokerExecutorSupervisor::Impl final {
         if (ready < 0) {
             static_cast<void>(terminate(job));
             int ignored{};
-            (void)::waitpid(job.child, &ignored, 0);
+            static_cast<void>(wait_for_child_exit(job.child, &ignored));
             job.status = ExecutorStatus::unknown;
             close_terminal(job);
             return true;
@@ -189,9 +203,10 @@ struct BrokerExecutorSupervisor::Impl final {
             return false;
         }
         int child_status{};
-        const auto reaped = ::waitpid(job.child, &child_status, 0);
-        if (reaped <= 0) {
+        if (!wait_for_child_exit(job.child, &child_status)) {
             static_cast<void>(terminate(job));
+            int ignored{};
+            static_cast<void>(wait_for_child_exit(job.child, &ignored));
             job.status = ExecutorStatus::unknown;
             close_terminal(job);
             return true;
@@ -230,7 +245,7 @@ BrokerExecutorSupervisor::~BrokerExecutorSupervisor() {
         (void)::syscall(SYS_pidfd_send_signal, job.pidfd.get(), forced_termination_signal, nullptr,
                         0U);
         int ignored{};
-        (void)::waitpid(job.child, &ignored, 0);
+        static_cast<void>(Impl::wait_for_child_exit(job.child, &ignored));
         job.status = ExecutorStatus::unknown;
     }
 }
@@ -288,7 +303,7 @@ auto BrokerExecutorSupervisor::spawn(const RequestId &request_id) -> Result<void
         parent.reset();
         if (spawned > 0) {
             int ignored{};
-            (void)::waitpid(static_cast<int>(spawned), &ignored, 0);
+            static_cast<void>(Impl::wait_for_child_exit(static_cast<ProcessId>(spawned), &ignored));
         }
         impl_->jobs.erase(job_iterator);
         return std::unexpected{Error::unavailable};
@@ -296,7 +311,7 @@ auto BrokerExecutorSupervisor::spawn(const RequestId &request_id) -> Result<void
     if (!set_nonblocking(parent.get())) {
         (void)::syscall(SYS_pidfd_send_signal, pidfd.get(), forced_termination_signal, nullptr, 0U);
         int ignored{};
-        (void)::waitpid(static_cast<int>(spawned), &ignored, 0);
+        static_cast<void>(Impl::wait_for_child_exit(static_cast<ProcessId>(spawned), &ignored));
         impl_->jobs.erase(job_iterator);
         return std::unexpected{Error::unavailable};
     }

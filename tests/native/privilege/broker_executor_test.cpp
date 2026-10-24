@@ -38,10 +38,20 @@ auto fail_fcntl() -> bool & {
     return enabled;
 }
 
+auto interrupt_next_waitpid() -> bool & {
+    static bool enabled{};
+    return enabled;
+}
+
 extern "C" long real_syscall(long number, ...) asm("__real_syscall");
 extern "C" long wrapped_syscall(long number, ...) asm("__wrap_syscall");
 extern "C" int real_fcntl(int descriptor, int operation, ...) asm("__real_fcntl");
 extern "C" int wrapped_fcntl(int descriptor, int operation, ...) asm("__wrap_fcntl");
+using WaitResult = decltype(::waitpid(0, nullptr, 0));
+extern "C" WaitResult real_waitpid(WaitResult child, int *status,
+                                   int options) asm("__real_waitpid");
+extern "C" WaitResult wrapped_waitpid(WaitResult child, int *status,
+                                      int options) asm("__wrap_waitpid");
 extern "C" long wrapped_syscall(long number, ...) {
     va_list arguments;
     va_start(arguments, number);
@@ -100,6 +110,15 @@ extern "C" int wrapped_fcntl(int descriptor, int operation, ...) {
     return real_fcntl(descriptor, operation);
 }
 
+extern "C" WaitResult wrapped_waitpid(WaitResult child, int *status, int options) {
+    if (interrupt_next_waitpid()) {
+        interrupt_next_waitpid() = false;
+        errno = EINTR;
+        return -1;
+    }
+    return real_waitpid(child, status, options);
+}
+
 auto check(const bool condition, const char *const message) -> bool {
     if (!condition) {
         std::cerr << "failed: " << message << '\n';
@@ -121,6 +140,12 @@ auto descriptor_count() -> std::optional<std::size_t> {
         ++count;
     }
     return error ? std::optional<std::size_t>{} : std::optional<std::size_t>{count};
+}
+
+auto has_no_unreaped_children() -> bool {
+    int ignored{};
+    const auto result = ::waitpid(-1, &ignored, 0);
+    return result < 0 && errno == ECHILD;
 }
 
 auto write_text_file(const std::filesystem::path &path, const std::string_view contents) -> bool {
@@ -281,6 +306,24 @@ auto crash_and_missing_ack_test() -> bool {
                  "missing child acknowledgement is unknown");
 }
 
+auto interrupted_wait_is_retried_test() -> bool {
+    auto supervisor = privilege::BrokerExecutorSupervisor::create(1U);
+    if (!check(supervisor.has_value(), "interrupted wait supervisor creates")) {
+        return false;
+    }
+    const auto request = id(std::byte{7});
+    if (!check((*supervisor)->spawn(request).has_value(), "interrupted wait worker starts")) {
+        return false;
+    }
+    interrupt_next_waitpid() = true;
+    return check((*supervisor)->terminate_unresponsive(request).has_value(),
+                 "interrupted wait termination is accepted") &&
+           check(wait_for(**supervisor, request, privilege::ExecutorStatus::unknown),
+                 "interrupted wait is retried before terminal cleanup") &&
+           check(!interrupt_next_waitpid(), "interrupted wait injection was consumed") &&
+           check(has_no_unreaped_children(), "interrupted wait cleanup leaves no zombie child");
+}
+
 auto admission_reaps_terminated_worker_without_status_test() -> bool {
     auto supervisor = privilege::BrokerExecutorSupervisor::create(2U);
     if (!check(supervisor.has_value(), "admission reaping supervisor creates")) {
@@ -332,7 +375,7 @@ auto main() -> int {
                        saturation_and_duplicate_test() && atomic_pidfd_failure_test() &&
                        durable_outcome_retirement_bounds_completed_jobs_test() &&
                        pidfd_fcntl_failure_closes_descriptor_test() &&
-                       crash_and_missing_ack_test() &&
+                       crash_and_missing_ack_test() && interrupted_wait_is_retried_test() &&
                        admission_reaps_terminated_worker_without_status_test() && cleanup_test();
     return valid ? 0 : 1;
 }
