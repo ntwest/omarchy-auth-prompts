@@ -93,7 +93,7 @@ Passing the two existing stream descriptors keeps the checked process boundary a
 
 ### Keep the target's controller and seat observation alive
 
-This proposed refinement keeps version two prepare closed until the production controller can survive separate broker requests and observe loss without another client arriving. The current disposable guest permits a missing controller. The production launcher refuses challenge retrieval without one.
+Version two prepare stays closed until the production controller can survive separate broker requests and observe loss without another client arriving. The current disposable guest permits a missing controller. The production launcher refuses challenge retrieval without one.
 
 Before returning a challenge, the root broker starts a bounded controller for that request. The controller retains the exact held job, challenge, scoped relay PID and start identity, cgroup, pidfd, stream descriptors and deadline.
 
@@ -109,7 +109,7 @@ The target rejects repeated, mismatched, expired or locked observations. Separat
 
 The target treats an unlocked observation as fresh for at most two seconds. Missing updates, a lock report or uncertain state signals the controller eventfd and cancels before commitment. Immediately before releasing the startup barrier, the broker checks a fresh observation. It serializes that check with cancellation and commitment.
 
-A lock between signed observations can take up to two seconds to reach the target. An asynchronous SSH link cannot provide an instantaneous cross-machine lock guarantee. This bounded observed-state rule needs owner review before the controller or version two prepare is enabled.
+A lock between signed observations can take up to two seconds to reach the target. An asynchronous SSH link cannot provide an instantaneous cross-machine lock guarantee. The owner accepted this bounded observed-state rule for the inactive controller; live rollout remains a separate decision.
 
 The controller does not wait for the root command to finish inside the broker's single-client loop. It keeps outcome handling alive separately, then releases its stream and process handles when the job reaches a terminal state. A lost result remains unknown until a signed status query resolves it.
 
