@@ -3597,15 +3597,16 @@ auto run(const std::filesystem::path &image, const std::filesystem::path &enroll
     const int selected =
         run_selected_mode(mode, **launcher, *instance, **outcomes, *route, held_scope.get(),
                           public_key, death_report_descriptor, death_process_socket);
+    // The route RPC proof deliberately enters maintenance, so exercise the live authority first.
+    const bool v2_onward = (mode != RunMode::full && mode != RunMode::admission) ||
+                           v2_onward_lifecycle(**launcher, *instance, *route, held_scope.get(),
+                                               **outcomes, public_key, administrator_enrollment);
     const bool broker_admission =
         mode != RunMode::admission ||
         broker_admission_matrix(*instance, *route, **outcomes, administrator_enrollment);
     const bool broker_rpc =
         mode != RunMode::admission ||
         (broker_admission && broker_route_rpc_matrix(*instance, *route, administrator_enrollment));
-    const bool v2_onward = (mode != RunMode::full && mode != RunMode::admission) ||
-                           v2_onward_lifecycle(**launcher, *instance, *route, held_scope.get(),
-                                               **outcomes, public_key, administrator_enrollment);
     if (mode == RunMode::admission &&
         (selected != 0 || !broker_admission || !broker_rpc || !v2_onward)) {
         std::cerr << "admission selected=" << selected << " broker=" << broker_admission
