@@ -189,6 +189,19 @@ class _TrustedRoster:
 
 
 @dataclass(frozen=True)
+class _TrustedMachineRoster:
+    """A verified broker pin maps to a human label outside the signed packet."""
+
+    entries: tuple[tuple[bytes, str], ...]
+
+    def label_for(self, broker_key: bytes) -> str | None:
+        for enrolled_key, label in self.entries:
+            if broker_key == enrolled_key:
+                return label
+        return None
+
+
+@dataclass(frozen=True)
 class _TrustedAccountRoster:
     """A reviewed local mapping from the signed caller UID to the only v1 account."""
 
@@ -208,6 +221,13 @@ _ROSTER = _TrustedRoster(
     )
 )
 _ACCOUNT_ROSTER = _TrustedAccountRoster(entries=((1000, "ntw"),))
+_MACHINE_ROSTER = _TrustedMachineRoster(
+    entries=(
+        (b"omarchy-main", "omarchy-main"),
+        (b"omarchy-basement", "omarchy-basement"),
+        (b"omarchy-legion-laptop", "omarchy-legion-laptop"),
+    )
+)
 
 
 @runtime_checkable
@@ -230,6 +250,7 @@ class _CardContext(Protocol):
     key_fingerprint: str
     request_id: str
     command: tuple[str, ...]
+    argv_bytes: tuple[bytes, ...]
     approval_deadline_monotonic: float
 
 
@@ -311,6 +332,7 @@ def _controller(
     signer: _Signer,
     turns: _Turns,
     roster: _TrustedRoster = _ROSTER,
+    machine_roster: _TrustedMachineRoster = _MACHINE_ROSTER,
     account_roster: _TrustedAccountRoster = _ACCOUNT_ROSTER,
     verifier: _Verifier | None = None,
     peer_verifier: _NativeSignerPeerVerifier | None = None,
@@ -322,6 +344,7 @@ def _controller(
         signer=signer,
         turns=turns,
         roster=roster,
+        machine_roster=machine_roster,
         verifier=active_verifier,
         target_broker_pin=_TARGET_BROKER,
         account_roster=account_roster,
@@ -357,8 +380,84 @@ def test_complete_verified_context_is_visible_before_one_pin_and_one_signature()
     assert context.key_fingerprint == "SHA256:fixture-0406"
     assert context.request_id == "72" * 16
     assert context.command == ("0 [11 bytes]: /usr/bin/id", "1 [2 bytes]: -u")
+    assert context.argv_bytes == (b"/usr/bin/id", b"-u")
     assert context.approval_deadline_monotonic == 15.0
     assert len(signer.calls) == 1
+
+
+def test_machine_labels_come_from_roster_even_for_binary_broker_keys() -> None:
+    """Raw software-key bytes are not UTF-8 display names supplied by a relay."""
+    module = _seat_module()
+    canonical = replace(
+        _challenge(),
+        requester=b"\xfemain-broker",
+        target=b"\xffbasement-broker",
+        seat=b"\x80laptop-broker",
+    )
+    machine_roster = _TrustedMachineRoster(
+        entries=(
+            (canonical.requester, "omarchy-main"),
+            (canonical.target, "omarchy-basement"),
+            (canonical.seat, "omarchy-legion-laptop"),
+        )
+    )
+    popup = _Popup()
+    controller = _controller(
+        module,
+        clock=_Clock(),
+        popup=popup,
+        signer=_Signer(),
+        turns=_Turns(),
+        machine_roster=machine_roster,
+        verifier=_NativeChallengeVerifier(canonical),
+    )
+
+    controller.run(_signed_challenge(canonical))
+
+    context = popup.contexts[0]
+    assert isinstance(context, _CardContext)
+    assert context.requester == "omarchy-main"
+    assert context.target == "omarchy-basement"
+    assert context.seat == "omarchy-legion-laptop"
+
+
+def test_unknown_broker_pin_is_refused_before_popup_and_signer() -> None:
+    module = _seat_module()
+    popup = _Popup()
+    signer = _Signer()
+    controller = _controller(
+        module,
+        clock=_Clock(),
+        popup=popup,
+        signer=signer,
+        turns=_Turns(),
+        machine_roster=_TrustedMachineRoster(entries=()),
+    )
+
+    with pytest.raises(module.UnverifiedChallenge):
+        controller.run(_signed_challenge(_challenge()))
+    assert popup.contexts == []
+    assert signer.calls == []
+
+
+@pytest.mark.parametrize("unsafe_label", ["unknown", "bad\nlabel", " leading"])
+def test_unsafe_machine_roster_label_is_refused_before_pin(unsafe_label: str) -> None:
+    module = _seat_module()
+    popup = _Popup()
+    signer = _Signer()
+    controller = _controller(
+        module,
+        clock=_Clock(),
+        popup=popup,
+        signer=signer,
+        turns=_Turns(),
+        machine_roster=_TrustedMachineRoster(entries=((b"omarchy-main", unsafe_label),)),
+    )
+
+    with pytest.raises(module.UnverifiedChallenge):
+        controller.run(_signed_challenge(_challenge()))
+    assert popup.contexts == []
+    assert signer.calls == []
 
 
 def test_popup_uses_numbered_reversible_argv_for_control_empty_and_backslash_bytes() -> None:

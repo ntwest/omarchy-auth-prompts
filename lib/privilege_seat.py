@@ -60,6 +60,12 @@ class _Roster(Protocol):
         raise NotImplementedError
 
 
+class _MachineRoster(Protocol):
+    def label_for(self, broker_key: bytes) -> str | None:
+        """Resolve one pinned broker key to a trusted human machine label."""
+        raise NotImplementedError
+
+
 class _AccountRoster(Protocol):
     def account_for(self, caller_uid: int) -> str | None:
         """Resolve the signed caller UID to its reviewed version-one account name."""
@@ -105,6 +111,7 @@ class CardContext:
     key_fingerprint: str
     request_id: str
     command: tuple[str, ...]
+    argv_bytes: tuple[bytes, ...]
     approval_deadline_monotonic: float
 
 
@@ -126,6 +133,20 @@ def _wipe(pin: bytearray) -> None:
     pin[:] = b"\0" * len(pin)
 
 
+def _machine_label(roster: _MachineRoster, broker_key: bytes) -> str:
+    value = roster.label_for(broker_key)
+    if (
+        value is None
+        or not value
+        or len(value) > 80
+        or value.strip() != value
+        or any(ord(character) < 32 or ord(character) > 126 for character in value)
+        or "unknown" in value.casefold()
+    ):
+        raise UnverifiedChallenge("verified broker identity has no safe machine label")
+    return value
+
+
 @final
 class SeatController:
     """Verify first, then make one PIN-and-touch signing attempt through injected services."""
@@ -138,6 +159,7 @@ class SeatController:
         signer: _Signer,
         turns: _Turns,
         roster: _Roster,
+        machine_roster: _MachineRoster,
         account_roster: _AccountRoster,
         verifier: _Verifier,
         target_broker_pin: object,
@@ -148,6 +170,7 @@ class SeatController:
         self._signer = signer
         self._turns = turns
         self._roster = roster
+        self._machine_roster = machine_roster
         self._account_roster = account_roster
         self._verifier = verifier
         self._target_broker_pin = target_broker_pin
@@ -176,6 +199,9 @@ class SeatController:
         label = self._roster.label_for(challenge.selected_key)
         if label is None:
             raise UnknownEnrolledKey("selected privilege key is not enrolled at this seat")
+        requester = _machine_label(self._machine_roster, challenge.requester)
+        target = _machine_label(self._machine_roster, challenge.target)
+        seat = _machine_label(self._machine_roster, challenge.seat)
         try:
             validate_pkexec_strings(
                 challenge.invocation.argv,
@@ -185,15 +211,16 @@ class SeatController:
         except ProtocolError as exc:
             raise UnverifiedChallenge("verified challenge has an unsafe command display") from exc
         return CardContext(
-            requester=_text(challenge.requester),
+            requester=requester,
             requesting_account=account,
-            target=_text(challenge.target),
+            target=target,
             execution_account="root",
-            seat=_text(challenge.seat),
+            seat=seat,
             selected_key=label,
             key_fingerprint=_text(challenge.selected_key),
             request_id=challenge.request_id.hex(),
             command=command,
+            argv_bytes=challenge.invocation.argv,
             approval_deadline_monotonic=deadline,
         )
 
