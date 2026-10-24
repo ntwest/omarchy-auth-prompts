@@ -26,6 +26,7 @@
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <system_error>
+#include <type_traits>
 #include <utility>
 #include <variant>
 
@@ -33,6 +34,11 @@
 #include <unistd.h>
 
 namespace privilege = omarchy::privilege;
+
+using InternalPrepare = privilege::Result<privilege::OwnedJob> (privilege::Broker::*)(
+    privilege::KernelPeer &, const privilege::PrepareRequest &,
+    const privilege::AuthorityInstance &, privilege::Launcher &);
+static_assert(std::is_same_v<decltype(&privilege::Broker::prepare_internal), InternalPrepare>);
 
 namespace {
 [[nodiscard]] auto fail_child_pidfd_acquisition() -> bool & {

@@ -121,6 +121,22 @@ auto same_invocation(const Invocation &left, const Invocation &right) -> bool {
            left.output_recipient.uid == right.output_recipient.uid;
 }
 
+auto same_authority_instance(const AuthorityInstance &left, const AuthorityInstance &right)
+    -> bool {
+    return left.profile.value == right.profile.value &&
+           left.broker_boot_identity.value == right.broker_boot_identity.value &&
+           left.policy_generation == right.policy_generation &&
+           left.authority_process.uid == right.authority_process.uid &&
+           left.authority_process.pid == right.authority_process.pid &&
+           left.authority_process.start_identity == right.authority_process.start_identity &&
+           left.mount_namespace == right.mount_namespace &&
+           left.system_bus_owner == right.system_bus_owner &&
+           left.policy_snapshot_digest == right.policy_snapshot_digest &&
+           left.policy_snapshot_verity_digest == right.policy_snapshot_verity_digest &&
+           left.policy_snapshot_device == right.policy_snapshot_device &&
+           left.policy_snapshot_inode == right.policy_snapshot_inode;
+}
+
 auto precommit_sources_live(const JobRecord &record, const LauncherOptions &options) -> bool {
     if (!record.precommit_sources.has_value()) {
         return options.controller_requirement ==
@@ -908,6 +924,7 @@ auto canonical_wire_boot_identity(const BootIdentity &raw_boot_identity) -> Resu
 struct Launcher::Impl final {
     AuthorityInstance instance;
     Route route;
+    MachineIdentity requester_broker;
     std::chrono::steady_clock::time_point route_deadline;
     OutcomeStore &outcomes;
     LauncherOptions options;
@@ -920,9 +937,10 @@ struct Launcher::Impl final {
     std::map<std::array<std::byte, 16>, bool> identity_refusals;
 
     Impl(AuthorityInstance source_instance, const Route &source_route,
-         OutcomeStore &source_outcomes, std::vector<UserId> administrators,
-         const LauncherOptions source_options)
+         MachineIdentity source_requester_broker, OutcomeStore &source_outcomes,
+         std::vector<UserId> administrators, const LauncherOptions source_options)
         : instance{std::move(source_instance)}, route{source_route},
+          requester_broker{std::move(source_requester_broker)},
           route_deadline{std::chrono::steady_clock::now() + source_route.remaining_lifetime},
           outcomes{source_outcomes}, options{source_options},
           administrator_uids{std::move(administrators)} {}
@@ -931,11 +949,12 @@ struct Launcher::Impl final {
 Launcher::Launcher(std::unique_ptr<Impl> impl) : impl_{std::move(impl)} {}
 Launcher::~Launcher() = default;
 
-auto Launcher::create(const AuthorityInstance &instance, const Route &route, OutcomeStore &outcomes,
+auto Launcher::create(const AuthorityInstance &instance, const Route &route,
+                      const MachineIdentity &requester_broker, OutcomeStore &outcomes,
                       const std::filesystem::path &administrator_enrollment,
                       const LauncherOptions options) -> Result<std::unique_ptr<Launcher>> {
     if (::geteuid() != 0 || !outside_logind_session() || !one_thread_only() ||
-        route.profile.value != instance.profile.value ||
+        route.profile.value != instance.profile.value || requester_broker.pinned_key.empty() ||
         route.policy_generation != instance.policy_generation || route.selected_key.value.empty() ||
         route.remaining_lifetime <= std::chrono::nanoseconds{0} ||
         route.remaining_lifetime > Limits::maximum_route_duration ||
@@ -951,8 +970,8 @@ auto Launcher::create(const AuthorityInstance &instance, const Route &route, Out
     if (!administrators.has_value()) {
         return std::unexpected{administrators.error()};
     }
-    return std::make_unique<Launcher>(
-        std::make_unique<Impl>(instance, route, outcomes, std::move(*administrators), options));
+    return std::make_unique<Launcher>(std::make_unique<Impl>(
+        instance, route, requester_broker, outcomes, std::move(*administrators), options));
 }
 
 auto Launcher::prepare_job(const Invocation &invocation, const Scope &scope) -> Result<OwnedJob> {
@@ -978,7 +997,7 @@ auto Launcher::prepare_job(const Invocation &invocation, const Scope &scope,
         .route_id = impl_->route.id,
         .scope_id = scope.request_id,
         .scope_cgroup = scope.cgroup_identity,
-        .requester_broker = impl_->route.requester,
+        .requester_broker = impl_->requester_broker,
         .caller_uid = scope.launcher.uid,
         .original_caller = scope.launcher,
     };
@@ -1007,13 +1026,12 @@ auto Launcher::prepare_job(const Invocation &invocation, const Scope &scope,
         owner.owner_.route_id.value != impl_->route.id.value ||
         owner.owner_.scope_id.value != scope.request_id.value ||
         owner.owner_.scope_cgroup != scope.cgroup_identity ||
-        owner.owner_.requester_broker.pinned_key != impl_->route.requester.pinned_key ||
+        owner.owner_.requester_broker.pinned_key != impl_->requester_broker.pinned_key ||
         owner.owner_.caller_uid != scope.launcher.uid ||
         owner.owner_.original_caller.uid != scope.launcher.uid ||
-        owner.owner_.original_caller.pid != scope.launcher.pid ||
-        owner.owner_.original_caller.start_identity != scope.launcher.start_identity ||
-        !deadline.has_value() || !verify_scope(scope).has_value() ||
-        job_request_id.value == scope.request_id.value ||
+        owner.owner_.original_caller.pid <= 0 ||
+        owner.owner_.original_caller.start_identity == 0U || !deadline.has_value() ||
+        !verify_scope(scope).has_value() || job_request_id.value == scope.request_id.value ||
         std::ranges::all_of(job_request_id.value,
                             [](const std::byte value) { return value == std::byte{}; }) ||
         !validate_invocation_form(invocation).has_value() ||
@@ -1090,6 +1108,14 @@ auto Launcher::prepare_job(const Invocation &invocation, const Scope &scope,
         .child = empty_process,
         .state = ExecutionState::not_started,
     };
+}
+
+auto Launcher::matches_authority(const AuthorityInstance &instance) const -> Result<void> {
+    if (!verify_instance(instance).has_value() || !verify_instance(impl_->instance).has_value() ||
+        !same_authority_instance(instance, impl_->instance)) {
+        return std::unexpected{Error::denied};
+    }
+    return {};
 }
 
 auto Launcher::attach_authentication_turn(const OwnedJob &job, KernelPeer &sender) -> Result<void> {

@@ -16,6 +16,8 @@
 
 namespace omarchy::privilege {
 
+class Launcher;
+
 enum class BrokerOperation : std::uint8_t {
     open,
     launch,
@@ -169,6 +171,12 @@ class Broker final {
 
     [[nodiscard]] auto handle(KernelPeer &peer, const Request &request) -> Result<Response>;
 
+    // This is a root-internal admission boundary, not an RPC operation. Its caller supplies the
+    // stock-polkit authority snapshot and launcher retained by the root service bootstrap.
+    [[nodiscard]] auto prepare_internal(KernelPeer &peer, const PrepareRequest &request,
+                                        const AuthorityInstance &instance, Launcher &launcher)
+        -> Result<OwnedJob>;
+
   private:
     auto discard_expired(std::chrono::steady_clock::time_point now) -> void;
     [[nodiscard]] auto open(KernelPeer &peer, const OpenRequest &request) -> Result<Response>;
@@ -179,6 +187,7 @@ class Broker final {
     RootPolicy policy_;
     std::mutex mutex_;
     std::map<std::array<std::byte, 16>, RouteLease> leases_;
+    std::map<std::array<std::byte, 16>, UserId> pending_request_uids_;
 };
 
 struct OriginAttestation final {

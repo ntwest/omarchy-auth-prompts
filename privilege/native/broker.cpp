@@ -1,4 +1,6 @@
 #include "broker.hpp"
+#include "authority_instance.hpp"
+#include "launcher.hpp"
 #include "protocol.hpp"
 #include "scope.hpp"
 #include "types.hpp"
@@ -1219,6 +1221,18 @@ namespace {
 [[nodiscard]] auto unavailable_response() -> Result<Response> {
     return std::unexpected{Error::unavailable};
 }
+
+[[nodiscard]] auto nonzero_id(const RequestId &id) noexcept -> bool {
+    return std::ranges::any_of(id.value,
+                               [](const std::byte value) { return value != std::byte{}; });
+}
+
+[[nodiscard]] auto policy_matches_authority(const RootPolicy &policy,
+                                            const AuthorityInstance &instance) noexcept -> bool {
+    return policy.profile().value == instance.profile.value &&
+           policy.boot_identity().value == instance.broker_boot_identity.value &&
+           policy.policy_generation() == instance.policy_generation;
+}
 } // namespace
 
 Broker::Broker(RootPolicy policy) noexcept : policy_{std::move(policy)} {}
@@ -1343,6 +1357,65 @@ auto Broker::list(const KernelPeer &peer) -> Result<Response> {
         }
     }
     return Response{std::move(result)};
+}
+
+auto Broker::prepare_internal(KernelPeer &peer, const PrepareRequest &request,
+                              const AuthorityInstance &instance, Launcher &launcher)
+    -> Result<OwnedJob> {
+    const auto current = std::chrono::steady_clock::now();
+    const auto classification = classify_caller(peer);
+    if (peer.pidfd() < 0 || peer.transferred_descriptor_count() != 0U ||
+        !classification.has_value() || classification->disposition != ScopeDisposition::remote ||
+        !classification->route_id.has_value() || !nonzero_id(request.request_id) ||
+        !verify_instance(instance).has_value() || !policy_matches_authority(policy_, instance) ||
+        !launcher.matches_authority(instance).has_value()) {
+        return std::unexpected{Error::denied};
+    }
+    const RouteId classified_route = classification->route_id.value_or(RouteId{});
+
+    std::scoped_lock const guard{mutex_};
+    discard_expired(current);
+    const auto lease = leases_.find(classified_route.value);
+    const auto *const enrollment = policy_.find_route(classified_route);
+    if (lease == leases_.end() || enrollment == nullptr || !lease->second.scope.has_value() ||
+        lease->second.deadline <= current || lease->second.scope->state != ScopeState::active ||
+        lease->second.scope->route_id.value != classified_route.value ||
+        lease->second.scope->cgroup_identity != peer.cgroup_identity() ||
+        !route_enrollment_allows(*enrollment, peer.process().uid,
+                                 lease->second.route.selected_key) ||
+        !verify_scope(*lease->second.scope).has_value() ||
+        pending_request_uids_.contains(request.request_id.value)) {
+        return std::unexpected{Error::denied};
+    }
+    const Scope scope = lease->second.scope.value_or(Scope{});
+    const auto pending_for_uid =
+        std::ranges::count_if(pending_request_uids_, [&peer](const auto &entry) {
+            return entry.second == peer.process().uid;
+        });
+    if (std::cmp_greater_equal(pending_for_uid, policy_.limits().maximum_pending_jobs_per_uid)) {
+        return std::unexpected{Error::denied};
+    }
+
+    const VerifiedRequestOwner owner{
+        RequestOwner{
+            .route_id = enrollment->route.id,
+            .scope_id = scope.request_id,
+            .scope_cgroup = scope.cgroup_identity,
+            .requester_broker = enrollment->requester_broker,
+            .caller_uid = peer.process().uid,
+            .original_caller = peer.process(),
+        },
+    };
+    auto job = launcher.prepare_job(request.invocation, scope, request.request_id, owner);
+    if (!job.has_value()) {
+        return std::unexpected{job.error()};
+    }
+    const auto [unused, inserted] =
+        pending_request_uids_.emplace(request.request_id.value, peer.process().uid);
+    if (!inserted) {
+        return std::unexpected{Error::unavailable};
+    }
+    return *job;
 }
 
 auto Broker::handle(KernelPeer &peer, const Request &request) -> Result<Response> {

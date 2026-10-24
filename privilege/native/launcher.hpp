@@ -164,7 +164,8 @@ class Launcher final {
 
   public:
     [[nodiscard]] static auto
-    create(const AuthorityInstance &instance, const Route &route, OutcomeStore &outcomes,
+    create(const AuthorityInstance &instance, const Route &route,
+           const MachineIdentity &requester_broker, OutcomeStore &outcomes,
            const std::filesystem::path &administrator_enrollment, LauncherOptions options = {})
         -> Result<std::unique_ptr<Launcher>>;
 
@@ -186,6 +187,9 @@ class Launcher final {
     [[nodiscard]] auto prepare_job(const Invocation &invocation, const Scope &scope,
                                    const RequestId &job_request_id,
                                    const VerifiedRequestOwner &owner) -> Result<OwnedJob>;
+    // The root broker must present the exact authority snapshot used when this launcher was made.
+    // A changed authority invalidates pending admission before a challenge can be issued.
+    [[nodiscard]] auto matches_authority(const AuthorityInstance &instance) const -> Result<void>;
     [[nodiscard]] auto attach_authentication_turn(const OwnedJob &job, KernelPeer &sender)
         -> Result<void>;
     [[nodiscard]] auto bind_precommit_sources(const OwnedJob &job, const PrecommitSources &sources)

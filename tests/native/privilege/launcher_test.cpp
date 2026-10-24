@@ -34,6 +34,24 @@ concept PublicCommitNoticeSender =
 static_assert(!PublicCommitNoticeSender<privilege::ProcessHandoff>);
 static_assert(std::is_trivially_copyable_v<privilege::DurableCommitNotice>);
 
+template <typename T>
+concept LegacyLauncherCreation =
+    requires(const privilege::AuthorityInstance &instance, const privilege::Route &route,
+             privilege::OutcomeStore &outcomes, const std::filesystem::path &enrollment) {
+        T::create(instance, route, outcomes, enrollment);
+    };
+
+template <typename T>
+concept EnrolledBrokerLauncherCreation =
+    requires(const privilege::AuthorityInstance &instance, const privilege::Route &route,
+             const privilege::MachineIdentity &requester_broker, privilege::OutcomeStore &outcomes,
+             const std::filesystem::path &enrollment) {
+        T::create(instance, route, requester_broker, outcomes, enrollment);
+    };
+
+static_assert(!LegacyLauncherCreation<privilege::Launcher>);
+static_assert(EnrolledBrokerLauncherCreation<privilege::Launcher>);
+
 namespace {
 auto check(const bool condition, const std::string_view name) -> bool {
     if (!condition) {

@@ -1015,6 +1015,10 @@ auto finished_zero(const privilege::ExecutionResult &result) -> bool {
     return exited != nullptr && exited->status == 0;
 }
 
+auto guest_requester_broker() -> privilege::MachineIdentity {
+    return {.pinned_key = bytes("guest-requester-broker")};
+}
+
 auto owner_matches(const privilege::Result<std::optional<privilege::RequestOwner>> &record,
                    const privilege::Route &route, const privilege::Scope &scope) -> bool {
     if (!record.has_value() || !record->has_value()) {
@@ -1024,7 +1028,7 @@ auto owner_matches(const privilege::Result<std::optional<privilege::RequestOwner
     return owner.route_id.value == route.id.value &&
            owner.scope_id.value == scope.request_id.value &&
            owner.scope_cgroup == scope.cgroup_identity &&
-           owner.requester_broker.pinned_key == route.requester.pinned_key &&
+           owner.requester_broker.pinned_key == guest_requester_broker().pinned_key &&
            owner.caller_uid == scope.launcher.uid &&
            owner.original_caller.uid == scope.launcher.uid &&
            owner.original_caller.pid == scope.launcher.pid &&
@@ -1145,7 +1149,7 @@ auto prove_disallowed(const privilege::AuthorityInstance &instance, const privil
         return false;
     }
     auto restricted_launcher = privilege::Launcher::create(
-        instance, route, outcomes, disallowed_enrollment,
+        instance, route, guest_requester_broker(), outcomes, disallowed_enrollment,
         privilege::LauncherOptions{
             .pending_approval_timeout = std::chrono::seconds{3},
             .controller_requirement =
@@ -2209,8 +2213,8 @@ auto run(const std::filesystem::path &image, const std::filesystem::path &enroll
     if (mode == RunMode::timing) {
         options.pending_approval_timeout = std::chrono::seconds{5};
     }
-    auto launcher = privilege::Launcher::create(*instance, *route, **outcomes,
-                                                administrator_enrollment, options);
+    auto launcher = privilege::Launcher::create(*instance, *route, guest_requester_broker(),
+                                                **outcomes, administrator_enrollment, options);
     if (!launcher.has_value()) {
         std::cerr << "launcher error=" << static_cast<int>(launcher.error()) << '\n';
         return 1;
@@ -2383,8 +2387,8 @@ auto reverse_worker_context(const char direction,
     privilege::LauncherOptions options;
     options.controller_requirement =
         privilege::LauncherOptions::ControllerRequirement::disposable_guest_compatibility;
-    auto launcher = privilege::Launcher::create(shared_instance, *route, **outcomes,
-                                                administrator_enrollment, options);
+    auto launcher = privilege::Launcher::create(shared_instance, *route, guest_requester_broker(),
+                                                **outcomes, administrator_enrollment, options);
     if (!launcher.has_value()) {
         std::cerr << "authority reverse stage=launcher direction=" << direction << '\n';
         return std::nullopt;
