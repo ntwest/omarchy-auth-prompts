@@ -4370,10 +4370,28 @@ auto report_failed_commit(privilege::Launcher &launcher, const privilege::Reques
 
 struct SplitCommitProof final {
     bool committed{};
+    bool command_started_before_poll{};
     bool initial_poll_pending{};
     bool independent_job_progressed{};
     std::optional<privilege::ExecutionResult> terminal;
 };
+
+[[nodiscard]] auto wait_for_held_command_start(const privilege::RequestId &request_id) -> bool {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{5};
+    while (std::chrono::steady_clock::now() < deadline) {
+        std::ifstream observation{observation_path(request_id)};
+        const std::string contents{std::istreambuf_iterator<char>{observation},
+                                   std::istreambuf_iterator<char>{}};
+        if (report_number(contents, "command_end_ns=").has_value()) {
+            return false;
+        }
+        if (report_number(contents, "command_start_ns=").has_value()) {
+            return true;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds{10});
+    }
+    return false;
+}
 
 auto exercise_split_commit(privilege::Launcher &launcher, privilege::OwnedJob &job,
                            const privilege::ApprovalReceipt &receipt, const privilege::Scope &scope)
@@ -4385,6 +4403,10 @@ auto exercise_split_commit(privilege::Launcher &launcher, privilege::OwnedJob &j
         return proof;
     }
     proof.committed = true;
+    proof.command_started_before_poll = wait_for_held_command_start(job.request_id);
+    if (!proof.command_started_before_poll) {
+        return proof;
+    }
     const auto first_poll = launcher.poll_committed_job(job);
     if (!first_poll.has_value() || first_poll->has_value()) {
         return proof;
@@ -4428,8 +4450,8 @@ auto split_commit_succeeded(const SplitCommitProof &proof, privilege::Launcher &
                             privilege::OutcomeStore &outcomes, const privilege::Route &route,
                             const privilege::Scope &scope, const privilege::RequestId &request_id)
     -> bool {
-    if (!proof.committed || !proof.initial_poll_pending || !proof.independent_job_progressed ||
-        !proof.terminal.has_value()) {
+    if (!proof.committed || !proof.command_started_before_poll || !proof.initial_poll_pending ||
+        !proof.independent_job_progressed || !proof.terminal.has_value()) {
         return false;
     }
     return finished_zero(*proof.terminal) &&
@@ -4508,6 +4530,7 @@ auto run_with_launcher(privilege::Launcher &launcher, const privilege::Authority
         finish_turn_contender(contender_pid, contender_report, split_commit.terminal.has_value());
     if (!split_commit_succeeded(split_commit, launcher, outcomes, route, scope, job->request_id)) {
         std::cerr << "authority split_commit committed=" << split_commit.committed
+                  << " command_started=" << split_commit.command_started_before_poll
                   << " first_poll_pending=" << split_commit.initial_poll_pending
                   << " independent_progress=" << split_commit.independent_job_progressed
                   << " completed=" << split_commit.terminal.has_value() << '\n';
