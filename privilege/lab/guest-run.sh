@@ -241,7 +241,7 @@ bootstrap_from_seed() {
         policy_verify_installed
         emit "policy_seed_installed_verified"
     elif [[ $suite == crypto ]]; then
-        crypto_verify_installed
+        crypto_verify_installed after
         crypto_verify_built_artifacts /opt/omarchy-privilege-crypto
         emit "crypto_seed_installed_reverified"
     elif [[ $suite == scope || $suite == scope-attacks || $suite == authority || $suite == authority-one || $suite == authority-callbacks || $suite == authority-admission || $suite == authority-lifecycle || $suite == authority-timing || $suite == authority-seat-loss || $suite == authority-multiple || $suite == authority-seat-death || $suite == authority-reverse ]]; then
@@ -1000,6 +1000,7 @@ stage_crypto_from_seed() {
     test -f "$seed_mount/crypto-source.sha256"
     test -f "$seed_mount/crypto-seed.sha256"
     test "$(wc -l <"$seed_mount/crypto-seed.sha256")" -gt 800
+    crypto_verify_seed_inventory "$seed_mount"
     (cd "$seed_mount" && sha256sum --check --status crypto-seed.sha256)
     test "$(sha256sum "$0" | awk '{print $1}')" = "$(sha256sum "$seed_mount/guest-run.sh" | awk '{print $1}')"
     source_manifest_hash=$(sha256sum "$seed_mount/crypto-source.sha256" | awk '{print $1}')
@@ -1021,8 +1022,98 @@ stage_crypto_from_seed() {
     emit "crypto_seed_installed_verified"
 }
 
+crypto_verify_seed_inventory() {
+    local seed_mount=$1 line name path relative parent
+    local -A expected=() directories=([.]=1)
+    local -a paths=()
+    for name in meta-data user-data omarchy-privilege-lab-crypto \
+        crypto-source.sha256 crypto-seed.sha256; do
+        expected[$name]=1
+    done
+    while IFS= read -r line; do
+        [[ $line =~ ^([0-9a-f]{64})\ \ ([A-Za-z0-9_./-]+)$ ]] || return 1
+        name=${BASH_REMATCH[2]}
+        case $name in
+            guest-run.sh|repository/*|openssh-10.6p1/*) ;;
+            *) return 1 ;;
+        esac
+        [[ $name != *..* && ! ${expected[$name]+present} ]] || return 1
+        expected[$name]=1
+    done <"$seed_mount/crypto-seed.sha256"
+    for name in "${!expected[@]}"; do
+        parent=${name%/*}
+        while [[ $parent != "$name" ]]; do
+            directories[$parent]=1
+            name=$parent
+            parent=${name%/*}
+        done
+    done
+    mapfile -d '' -t paths < <(find "$seed_mount" -mindepth 1 -print0)
+    for path in "${paths[@]}"; do
+        relative=${path#"$seed_mount"/}
+        if [[ -L $path ]]; then return 1; fi
+        if [[ -f $path ]]; then
+            [[ ${expected[$relative]+present} ]] || return 1
+            unset 'expected[$relative]'
+        elif [[ -d $path ]]; then
+            [[ ${directories[$relative]+present} ]] || return 1
+        else
+            return 1
+        fi
+    done
+    test "${#expected[@]}" -eq 0
+}
+
+crypto_verify_installed_inventory() {
+    local staged_root=$1 manifest=$2 mode=$3 line name relative path parent
+    local -A expected=() directories=([.]=1)
+    local -a paths=()
+    [[ $mode == before || $mode == after ]] || return 1
+    while IFS= read -r line; do
+        [[ $line =~ ^([0-9a-f]{64})\ \ ([A-Za-z0-9_./-]+)$ ]] || return 1
+        name=${BASH_REMATCH[2]}
+        case $name in
+            guest-run.sh) continue ;;
+            repository/*) relative=${name#repository/} ;;
+            openssh-10.6p1/*) relative=$name ;;
+            *) return 1 ;;
+        esac
+        [[ $relative != *..* && ! ${expected[$relative]+present} ]] || return 1
+        expected[$relative]=1
+    done <"$manifest"
+    for name in "${!expected[@]}"; do
+        parent=${name%/*}
+        while [[ $parent != "$name" ]]; do
+            directories[$parent]=1
+            name=$parent
+            parent=${name%/*}
+        done
+    done
+    mapfile -d '' -t paths < <(find "$staged_root" -mindepth 1 -print0)
+    for path in "${paths[@]}"; do
+        relative=${path#"$staged_root"/}
+        if [[ -L $path ]]; then return 1; fi
+        if [[ $mode == after ]]; then
+            case $relative in
+                .privilege-build|.privilege-build/*) continue ;;
+                production-frame) [[ -f $path ]] || return 1; continue ;;
+            esac
+        fi
+        if [[ -f $path ]]; then
+            [[ ${expected[$relative]+present} ]] || return 1
+            unset 'expected[$relative]'
+        elif [[ -d $path ]]; then
+            [[ ${directories[$relative]+present} ]] || return 1
+        else
+            return 1
+        fi
+    done
+    test "${#expected[@]}" -eq 0
+}
+
 crypto_verify_installed() {
     local manifest=/run/omarchy-privilege-lab-crypto-seed.sha256
+    local staged_root=/opt/omarchy-privilege-crypto mode=${1:-before}
     local line digest name installed count=0
     test -f "$manifest" && test ! -L "$manifest"
     while IFS= read -r line; do
@@ -1041,6 +1132,7 @@ crypto_verify_installed() {
         ((count += 1))
     done <"$manifest"
     test "$count" -gt 800
+    crypto_verify_installed_inventory "$staged_root" "$manifest" "$mode"
 }
 
 crypto_verify_built_artifacts() {
@@ -1461,11 +1553,13 @@ crypto_relay_assertions() {
 crypto() {
     require_lab_guest
     test -f /var/lib/omarchy-privilege-lab-prepared
+    crypto_verify_installed before
     local output=/run/omarchy-privilege-lab-crypto-output
     local status last_check=none
     install --mode 0600 /dev/null "$output"
     status=0
-    OMARCHY_PRIVILEGE_CRYPTO_ROOT=/opt/omarchy-privilege-crypto \
+    PYTHONDONTWRITEBYTECODE=1 PYTEST_ADDOPTS='-p no:cacheprovider' \
+        OMARCHY_PRIVILEGE_CRYPTO_ROOT=/opt/omarchy-privilege-crypto \
         OMARCHY_PRIVILEGE_CRYPTO_SOURCE=/opt/omarchy-privilege-crypto/openssh-10.6p1 \
         /opt/omarchy-privilege-crypto/privilege/crypto/crypto_suite.sh >"$output" 2>&1 || status=$?
     if [[ $status -ne 0 ]]; then

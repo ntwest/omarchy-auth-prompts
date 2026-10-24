@@ -70,6 +70,12 @@ def _proof_fixture(tmp_path: Path) -> tuple[Path, ProofSuiteInputs, Path, Path, 
     }))
     for source, staged in pairs:
         (seed / staged).write_bytes((repo / source).read_bytes())
+    (seed / "meta-data").write_text(
+        "instance-id: omarchy-privilege-lab-$suite-v1\n"
+        "local-hostname: omarchy-privilege-lab\n"
+    )
+    (seed / "user-data").write_text("#cloud-config\n{}\n")
+    (seed / "omarchy-privilege-lab-authority-reverse").touch()
     source_manifest = reports / "authority-reverse-inputs.sha256"
     seed_manifest = reports / "authority-reverse-seed.sha256"
     _manifest(source_manifest, repo, source_paths)
@@ -216,6 +222,34 @@ def test_composite_snapshot_rejects_iso_substitution_with_updated_report_hash(tm
         validate_suite_snapshot(repo, spec)
 
 
+def test_authority_snapshot_rejects_unlisted_executable_inside_iso(tmp_path: Path) -> None:
+    repo, spec, report_path, _, seed = _proof_fixture(tmp_path)
+    extra = seed / "unlisted-helper"
+    extra.write_bytes(b"#!/bin/sh\nexit 0\n")
+    extra.chmod(0o755)
+    iso = repo / ".privilege-build/seed/authority-reverse.iso"
+    iso.unlink()
+    _write_iso(seed, iso)
+    report = json.loads(report_path.read_text())
+    report["evidence"]["authority_reverse_seed_iso_sha256"] = _hash(iso)
+    report_path.write_text(json.dumps(report))
+    with pytest.raises(ValidationError, match="unmanifested ISO path"):
+        validate_suite_snapshot(repo, spec)
+
+
+def test_authority_snapshot_rejects_modified_cloud_init_inside_iso(tmp_path: Path) -> None:
+    repo, spec, report_path, _, seed = _proof_fixture(tmp_path)
+    (seed / "user-data").write_text("#cloud-config\nwrite_files: []\n")
+    iso = repo / ".privilege-build/seed/authority-reverse.iso"
+    iso.unlink()
+    _write_iso(seed, iso)
+    report = json.loads(report_path.read_text())
+    report["evidence"]["authority_reverse_seed_iso_sha256"] = _hash(iso)
+    report_path.write_text(json.dumps(report))
+    with pytest.raises(ValidationError, match="seed ISO metadata differs"):
+        validate_suite_snapshot(repo, spec)
+
+
 def test_composite_snapshot_rejects_child_serial_marker(tmp_path: Path) -> None:
     """A child journal line cannot supply the missing guest relay observation."""
     repo, spec, _, _, _ = _proof_fixture(tmp_path)
@@ -290,7 +324,16 @@ def test_composite_report_explicitly_maps_pid_reuse_and_limits() -> None:
 
 
 def _crypto_fixture(tmp_path: Path) -> tuple[Path, ProofSuiteInputs, Path, Path]:
-    repo, _, _, _, seed = _proof_fixture(tmp_path)
+    repo, _, _, _, _ = _proof_fixture(tmp_path)
+    seed = tmp_path / "crypto-seed"
+    seed.mkdir()
+    (seed / "guest-run.sh").write_bytes((repo / "privilege/lab/guest-run.sh").read_bytes())
+    (seed / "meta-data").write_text(
+        "instance-id: omarchy-privilege-lab-$suite-v1\n"
+        "local-hostname: omarchy-privilege-lab\n"
+    )
+    (seed / "user-data").write_text("#cloud-config\n{}\n")
+    (seed / "omarchy-privilege-lab-crypto").touch()
     reports = repo / ".privilege-build/reports"
     crypto_source = repo / "privilege/crypto/crypto_suite.sh"
     crypto_source.parent.mkdir(parents=True)
@@ -393,6 +436,20 @@ def test_crypto_snapshot_rejects_missing_source_manifest(tmp_path: Path) -> None
         validate_suite_snapshot(repo, spec)
 
 
+def test_crypto_snapshot_rejects_unlisted_sitecustomize_inside_iso(tmp_path: Path) -> None:
+    repo, spec, report_path, seed = _crypto_fixture(tmp_path)
+    (seed / "repository/lib").mkdir(parents=True)
+    (seed / "repository/lib/sitecustomize.py").write_text("raise RuntimeError('forged')\n")
+    iso = repo / ".privilege-build/seed/crypto.iso"
+    iso.unlink()
+    _write_iso(seed, iso)
+    report = json.loads(report_path.read_text())
+    report["evidence"]["crypto_seed_iso_sha256"] = _hash(iso)
+    report_path.write_text(json.dumps(report))
+    with pytest.raises(ValidationError, match="unmanifested ISO path"):
+        validate_suite_snapshot(repo, spec)
+
+
 def test_crypto_installed_binary_recheck_refuses_substitution(tmp_path: Path) -> None:
     """A guest-built helper changed after its manifest was written cannot pass."""
     repository = Path(__file__).resolve().parent.parent
@@ -430,6 +487,70 @@ def test_crypto_installed_binary_recheck_refuses_substitution(tmp_path: Path) ->
         capture_output=True, check=False, text=True,
     )
     assert rejected_duplicate.returncode != 0
+
+
+def test_crypto_guest_rejects_unlisted_seed_and_installed_python(tmp_path: Path) -> None:
+    repository = Path(__file__).resolve().parent.parent
+    guest = (repository / "privilege/lab/guest-run.sh").read_text()
+    functions = tmp_path / "guest-functions.sh"
+    functions.write_text(guest.split('\ncase "${1:-}" in\n', maxsplit=1)[0])
+    seed = tmp_path / "seed"
+    (seed / "repository/lib").mkdir(parents=True)
+    (seed / "guest-run.sh").write_bytes(b"guest-v1")
+    (seed / "repository/lib/privilege_protocol.py").write_bytes(b"protocol-v1")
+    (seed / "meta-data").write_text("instance-id: crypto-fixture\n")
+    (seed / "user-data").write_text("#cloud-config\n{}\n")
+    (seed / "omarchy-privilege-lab-crypto").touch()
+    (seed / "crypto-source.sha256").write_text("source-manifest-v1\n")
+    _manifest(seed / "crypto-seed.sha256", seed,
+              ("guest-run.sh", "repository/lib/privilege_protocol.py"))
+    seed_command = ["bash", "-c", 'source "$1"; crypto_verify_seed_inventory "$2"',
+                    "bash", str(functions), str(seed)]
+    accepted_seed = subprocess.run(seed_command, capture_output=True, check=False, text=True)
+    assert accepted_seed.returncode == 0, accepted_seed.stderr
+    (seed / "repository/lib/sitecustomize.py").write_bytes(b"raise RuntimeError('forged')\n")
+    rejected_seed = subprocess.run(seed_command, capture_output=True, check=False, text=True)
+    assert rejected_seed.returncode != 0
+    (seed / "repository/lib/sitecustomize.py").unlink()
+    (seed / "repository/lib/sitecustomize.py").symlink_to("privilege_protocol.py")
+    rejected_seed_link = subprocess.run(seed_command, capture_output=True, check=False, text=True)
+    assert rejected_seed_link.returncode != 0
+
+    installed = tmp_path / "installed"
+    (installed / "lib").mkdir(parents=True)
+    (installed / "lib/privilege_protocol.py").write_bytes(b"protocol-v1")
+    inventory_command = [
+        "bash", "-c", 'source "$1"; crypto_verify_installed_inventory "$2" "$3" before',
+        "bash", str(functions), str(installed), str(seed / "crypto-seed.sha256"),
+    ]
+    accepted_installed = subprocess.run(
+        inventory_command, capture_output=True, check=False, text=True,
+    )
+    assert accepted_installed.returncode == 0, accepted_installed.stderr
+    (installed / "lib/sitecustomize.py").write_bytes(b"raise RuntimeError('forged')\n")
+    rejected_installed = subprocess.run(
+        inventory_command, capture_output=True, check=False, text=True,
+    )
+    assert rejected_installed.returncode != 0
+    after_command = [*inventory_command]
+    after_command[2] = 'source "$1"; crypto_verify_installed_inventory "$2" "$3" after'
+    rejected_after = subprocess.run(
+        after_command, capture_output=True, check=False, text=True,
+    )
+    assert rejected_after.returncode != 0
+    (installed / "lib/sitecustomize.py").unlink()
+    (installed / "lib/sitecustomize.py").symlink_to("privilege_protocol.py")
+    rejected_installed_link = subprocess.run(
+        after_command, capture_output=True, check=False, text=True,
+    )
+    assert rejected_installed_link.returncode != 0
+    (installed / "lib/sitecustomize.py").unlink()
+    generated = installed / ".privilege-build/crypto/guest-proof"
+    generated.mkdir(parents=True)
+    (generated / "privilege-verify").write_bytes(b"generated")
+    (installed / "production-frame").write_bytes(b"frame")
+    accepted_after = subprocess.run(after_command, capture_output=True, check=False, text=True)
+    assert accepted_after.returncode == 0, accepted_after.stderr
 
 
 def test_crypto_stage_mapping_binds_every_current_source_copy(tmp_path: Path) -> None:

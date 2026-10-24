@@ -939,7 +939,7 @@ def _verify_guest_records(path: Path, suite: str, checks: tuple[str, ...],
             raise ValidationError("guest native assertion set is invalid")
 
 
-def _verify_iso_files(iso: Path, expected: Mapping[str, str]) -> None:
+def _verify_iso_files(iso: Path, suite: str, expected: Mapping[str, str]) -> None:
     if not _is_regular_file(iso):
         raise ValidationError("seed ISO is missing")
     with tempfile.TemporaryDirectory(prefix="proof-iso-", dir=iso.parent) as temporary:
@@ -956,6 +956,41 @@ def _verify_iso_files(iso: Path, expected: Mapping[str, str]) -> None:
             raise ValidationError("seed ISO extraction is unavailable") from exc
         if result.returncode != 0:
             raise ValidationError("seed ISO extraction failed")
+        allowed_files = set(expected) | {
+            "meta-data", "user-data", f"omarchy-privilege-lab-{suite}",
+        }
+        allowed_directories = {"."}
+        for name in allowed_files:
+            parent = Path(name).parent
+            while parent != Path():
+                allowed_directories.add(parent.as_posix())
+                parent = parent.parent
+        observed_files: set[str] = set()
+        for directory, subdirectories, files in os.walk(extracted):
+            for name in subdirectories:
+                candidate = Path(directory) / name
+                relative = candidate.relative_to(extracted).as_posix()
+                if candidate.is_symlink() or not candidate.is_dir() or relative not in allowed_directories:
+                    raise ValidationError(f"unmanifested ISO path: {relative}")
+            for name in files:
+                candidate = Path(directory) / name
+                relative = candidate.relative_to(extracted).as_posix()
+                if candidate.is_symlink() or not candidate.is_file() or relative not in allowed_files:
+                    raise ValidationError(f"unmanifested ISO path: {relative}")
+                observed_files.add(relative)
+        if observed_files != allowed_files:
+            raise ValidationError("seed ISO has missing or unmanifested paths")
+        fixed_contents = {
+            "meta-data": (
+                b"instance-id: omarchy-privilege-lab-$suite-v1\n"
+                b"local-hostname: omarchy-privilege-lab\n"
+            ),
+            "user-data": b"#cloud-config\n{}\n",
+            f"omarchy-privilege-lab-{suite}": b"",
+        }
+        for name, content in fixed_contents.items():
+            if (extracted / name).read_bytes() != content:
+                raise ValidationError(f"seed ISO metadata differs: {name}")
         for name, digest in expected.items():
             destination = extracted
             for component in Path(name).parts:
@@ -1060,7 +1095,7 @@ def validate_suite_snapshot(repository: Path, inputs: ProofSuiteInputs) -> Suite
     iso_entries = dict(seed_entries)
     iso_entries[f"{suite}-source.sha256"] = source_hash
     iso_entries[f"{suite}-seed.sha256"] = seed_hash
-    _verify_iso_files(iso, iso_entries)
+    _verify_iso_files(iso, suite, iso_entries)
     _verify_guest_records(
         repository / ".privilege-build/serial" / f"{suite}.log",
         suite, tuple(sorted(report.checks)), source_hash, seed_hash,
