@@ -256,7 +256,7 @@ auto append_array(std::vector<std::uint8_t> &data, const auto &value) -> void {
     }
     offset += *key_size;
     const auto digest_size = take_u32(data, offset);
-    if (!digest_size.has_value() || *digest_size == 0U || *digest_size > maximum_field_bytes ||
+    if (!digest_size.has_value() || *digest_size != 32U ||
         offset > data.size() || data.size() - offset < *digest_size + 41U) {
         return std::unexpected{Error::denied};
     }

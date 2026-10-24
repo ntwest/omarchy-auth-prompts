@@ -194,7 +194,7 @@ class FixturePolicySource final : public privilege::OriginProofPolicySource {
         .target_broker = {.pinned_key = bytes("target")},
         .original_caller = peer.process(),
         .requester_cgroup_identity = peer.cgroup_identity(),
-        .invocation_digest = {.value = bytes("invocation")},
+        .invocation_digest = {.value = privilege::Bytes(32U, std::byte{6})},
         .target_boot_identity = {.value = bytes("target-boot")},
         .policy_generation = 9U,
     };
@@ -209,7 +209,7 @@ class FixturePolicySource final : public privilege::OriginProofPolicySource {
         .target_nonce = target_nonce,
         .relay_peer = {.uid = requester_uid, .pid = 99, .start_identity = 7U},
         .relay_cgroup = 7U,
-        .invocation_digest = {.value = bytes("invocation")},
+        .invocation_digest = {.value = privilege::Bytes(32U, std::byte{6})},
         .target_boot_identity = {.value = bytes("target-boot")},
         .policy_generation = 9U,
     };
@@ -236,7 +236,7 @@ class FixturePolicySource final : public privilege::OriginProofPolicySource {
         return false;
     }
     FixtureSigner signer;
-    const FixturePolicySource policy_source;
+    FixturePolicySource policy_source;
     const auto service = privilege::RequesterOriginProofService::create(
         **store, policy_source, signer);
     if (!service.has_value()) {

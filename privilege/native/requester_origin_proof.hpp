@@ -50,7 +50,7 @@ class RequesterOriginProofService final {
   public:
     [[nodiscard]] static auto is_available_to_current_process() noexcept -> bool;
     [[nodiscard]] static auto create(RequesterSubmissionStore &submissions,
-                                     const OriginProofPolicySource &policy_source,
+                                     OriginProofPolicySource &policy_source,
                                      OriginProofSigner &signer)
         -> Result<std::unique_ptr<RequesterOriginProofService>>;
 
@@ -61,7 +61,7 @@ class RequesterOriginProofService final {
     ~RequesterOriginProofService() = default;
 
     RequesterOriginProofService(RequesterSubmissionStore &submissions,
-                                const OriginProofPolicySource &policy_source,
+                                OriginProofPolicySource &policy_source,
                                 OriginProofSigner &signer, ConstructionToken) noexcept
         : submissions_{submissions}, policy_source_{policy_source}, signer_{signer} {}
 
@@ -73,7 +73,7 @@ class RequesterOriginProofService final {
 
   private:
     RequesterSubmissionStore &submissions_;
-    const OriginProofPolicySource &policy_source_;
+    OriginProofPolicySource &policy_source_;
     OriginProofSigner &signer_;
 };
 

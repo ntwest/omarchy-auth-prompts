@@ -273,7 +273,7 @@ class Cleanup final {
                 .start_identity = 99U,
             },
         .requester_cgroup_identity = 7U,
-        .invocation_digest = {.value = bytes("invocation")},
+        .invocation_digest = {.value = privilege::Bytes(32U, std::byte{6})},
         .target_boot_identity = {.value = privilege::Bytes(32U, std::byte{4})},
         .policy_generation = 9U,
     };

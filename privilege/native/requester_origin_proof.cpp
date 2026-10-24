@@ -64,7 +64,7 @@ auto RootOwnedOriginProofPolicySource::load_current() const -> Result<RootPolicy
 }
 
 auto RequesterOriginProofService::create(RequesterSubmissionStore &submissions,
-                                         const OriginProofPolicySource &policy_source,
+                                         OriginProofPolicySource &policy_source,
                                          OriginProofSigner &signer)
     -> Result<std::unique_ptr<RequesterOriginProofService>> {
     if (!is_available_to_current_process()) {

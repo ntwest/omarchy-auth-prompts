@@ -72,7 +72,7 @@ struct Cleanup final {
     };
     result.original_caller = {.uid = 1000U, .pid = 1234, .start_identity = 99U};
     result.requester_cgroup_identity = 7U;
-    result.invocation_digest = {.value = {std::byte{4}}};
+    result.invocation_digest = {.value = privilege::Bytes(32U, std::byte{4})};
     result.target_boot_identity = {.value = {std::byte{5}}};
     result.policy_generation = 7U;
     return result;
