@@ -195,12 +195,12 @@ def test_entrypoint_normalizes_only_one_verified_root_bound_open_card() -> None:
             "executionUser": "root",
             "keyLabel": "0406",
             "keyFingerprint": "SHA256:" + "A" * 43,
-            "expiresInSeconds": 120,
-            "expiresLabel": "within 120 seconds",
+            "expiresInSeconds": 90,
+            "expiresLabel": "within 90 seconds",
             "argv": [list(b"/usr/bin/id"), list(b"--user")],
             "preview": False,
         },
-        "deadlineEpochMs": 130_000,
+        "deadlineEpochMs": 100_000,
         "replyDeadlineEpochMs": 100_000,
         "reply": "@omarchy-privilege-root-123",
         "replyServerUid": 0,
@@ -210,6 +210,32 @@ def test_entrypoint_normalizes_only_one_verified_root_bound_open_card() -> None:
         "requestKey": "a" * 32,
     }
     assert json.dumps(document, separators=(",", ":")) == normalized
+
+
+def test_entrypoint_uses_the_remaining_reply_lifetime_for_the_live_card() -> None:
+    raw = _raw_frame()
+    decoded = entry.decode_raw_envelope(raw)
+    checked = verifier_core.PopupAdmissionVerifier(
+        expectation=_expectation(),
+        receiver_identity=_Receiver(),
+        monotonic_nanoseconds=lambda: 1_000_000,
+        native_verify=_NativeVerifier(
+            expected_record=decoded.admission_record,
+            expected_key=_expectation().issuer_broker,
+        ),
+    )
+    delayed = entry.PopupVerifierEntrypoint(
+        verifier=checked,
+        monotonic_nanoseconds=lambda: 20_001_000_000,
+        epoch_milliseconds=lambda: 30_000,
+    )
+
+    document = json.loads(delayed.verify_raw(raw))
+
+    assert document["card"]["expiresInSeconds"] == 70
+    assert document["card"]["expiresLabel"] == "within 70 seconds"
+    assert document["deadlineEpochMs"] == 100_000
+    assert document["replyDeadlineEpochMs"] == 100_000
 
 
 @pytest.mark.parametrize(

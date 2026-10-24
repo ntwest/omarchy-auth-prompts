@@ -197,8 +197,7 @@ def normalized_open_envelope(
     ):
         raise PopupVerifierEntryError("popup verifier reply deadline is invalid")
     reply_remaining_ms = math.ceil(reply_remaining_ns / 1_000_000)
-    target_remaining_ms = math.ceil(target_remaining_ns / 1_000_000)
-    if not 0 < now_epoch_ms <= (1 << 53) - 1 - target_remaining_ms:
+    if not 0 < now_epoch_ms <= (1 << 53) - 1 - reply_remaining_ms:
         raise PopupVerifierEntryError("popup verifier clock is invalid")
     request_id = card.request_id.hex()
     request_key = _request_key(admission.request_key)
@@ -207,7 +206,7 @@ def normalized_open_envelope(
     seat = _text(card.seat_label, label="seat")
     selected_key = _text(card.selected_key_label, label="selected key")
     fingerprint = _text(card.key_fingerprint, label="key fingerprint")
-    target_seconds = math.ceil(target_remaining_ns / 1_000_000_000)
+    reply_seconds = math.ceil(reply_remaining_ns / 1_000_000_000)
     output: dict[str, object] = {
         "action": "open",
         "admission": {
@@ -235,12 +234,12 @@ def normalized_open_envelope(
             "executionUser": "root",
             "keyLabel": selected_key,
             "keyFingerprint": fingerprint,
-            "expiresInSeconds": target_seconds,
-            "expiresLabel": f"within {target_seconds} seconds",
+            "expiresInSeconds": reply_seconds,
+            "expiresLabel": f"within {reply_seconds} seconds",
             "argv": [list(argument) for argument in card.argv],
             "preview": False,
         },
-        "deadlineEpochMs": now_epoch_ms + target_remaining_ms,
+        "deadlineEpochMs": now_epoch_ms + reply_remaining_ms,
         "replyDeadlineEpochMs": now_epoch_ms + reply_remaining_ms,
         "reply": _reply_socket(admission.reply_socket_address),
         "replyServerUid": admission.reply_server_uid,
