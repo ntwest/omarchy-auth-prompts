@@ -398,14 +398,14 @@ scope() {
     test "$(id -u ntw)" = 1000
     install --directory --mode 0700 /run/omarchy-privilege-lab
     : >/run/omarchy-privilege-lab/.nobackup
+    run_marked_native_suite requester-status-proof /run/omarchy-privilege-lab/requester-status-proof.log \
+        /usr/local/libexec/privilege_requester_status_proof_test --guest
     run_marked_native_suite scope /run/omarchy-privilege-lab/scope.log \
         /usr/local/libexec/privilege_scope_suite run
     run_marked_native_suite outcomes /run/omarchy-privilege-lab/outcomes.log \
         /usr/local/libexec/privilege_outcomes_test --guest
     run_marked_native_suite requester-submissions /run/omarchy-privilege-lab/requester-submissions.log \
         /usr/local/libexec/privilege_requester_submissions_test --guest
-    run_marked_native_suite requester-status-proof /run/omarchy-privilege-lab/requester-status-proof.log \
-        /usr/local/libexec/privilege_requester_status_proof_test --guest
     emit "scope passed"
 }
 
