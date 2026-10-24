@@ -862,6 +862,14 @@ authority() {
     require_lab_guest
     test "$(id -u ntw)" = 1000
     authority_runtime_parent_adversarial_test
+    # Remote broker policy requires a positive generation. The root enrollment phase creates
+    # this file before capturing the first profile; the disposable guest does the same.
+    install --directory --owner root --group root --mode 0700 /var/lib/omarchy-privilege
+    if [[ ! -e /var/lib/omarchy-privilege/profile-epoch ]]; then
+        printf '1\n' >/var/lib/omarchy-privilege/profile-epoch
+        chmod 0600 /var/lib/omarchy-privilege/profile-epoch
+    fi
+    test "$(cat /var/lib/omarchy-privilege/profile-epoch)" = 1
     policy_result=$(authority_policy_result "$lifecycle_phase") || return 1
     if [[ $one_request == true ]]; then
         install --directory --mode 0700 /var/lib/omarchy-privilege /var/lib/omarchy-privilege/scopes
@@ -1078,7 +1086,8 @@ PY
             grep -F 'authority route rpc stage=' /run/omarchy-privilege-lab/authority.log >&2 || true
             tail -n 50 /run/omarchy-privilege-lab/authority.log >/dev/ttyS0
         else
-            sed -n '1,32p' /run/omarchy-privilege-lab/authority.log >&2
+            tail -n 50 /run/omarchy-privilege-lab/authority.log >&2
+            tail -n 50 /run/omarchy-privilege-lab/authority.log >/dev/ttyS0
         fi
         if [[ $lifecycle_phase == lifecycle-* ]]; then lifecycle_polkit_start_diagnostics; fi
         kill "$listener_pid" || true

@@ -2188,6 +2188,14 @@ auto v2_onward_lifecycle(privilege::Launcher &launcher,
     GuestOriginPeerClassifier classifier{route.id};
     const privilege::SteadyOriginPreflightClock clock;
     if (!policy.has_value()) {
+        std::cerr << "admission onward policy input route_lifetime_ns="
+                  << route.remaining_lifetime.count()
+                  << " route_generation=" << route.policy_generation
+                  << " instance_generation=" << instance.policy_generation
+                  << " profile_equal=" << (route.profile.value == instance.profile.value)
+                  << " key_size=" << route.selected_key.value.size()
+                  << " broker_size=" << enrollment.requester_broker.pinned_key.size()
+                  << " error=" << static_cast<int>(policy.error()) << '\n';
         return failed("policy");
     }
     auto state = privilege::OriginPreflightState::create(
@@ -4219,21 +4227,31 @@ auto prove_disallowed(const privilege::AuthorityInstance &instance, const privil
                 privilege::LauncherOptions::ControllerRequirement::disposable_guest_compatibility,
         });
     if (!restricted_launcher.has_value()) {
+        std::cerr << "authority disallowed stage=launcher_create error="
+                  << static_cast<int>(restricted_launcher.error()) << '\n';
         return false;
     }
     const auto disallowed_output = random_id();
     auto disallowed_invocation = invocation_for(disallowed_output);
     if (!disallowed_invocation.has_value()) {
+        std::cerr << "authority disallowed stage=invocation error="
+                  << static_cast<int>(disallowed_invocation.error()) << '\n';
         return false;
     }
     auto disallowed_job = (*restricted_launcher)->prepare_job(*disallowed_invocation, scope);
     if (!disallowed_job.has_value()) {
+        std::cerr << "authority disallowed stage=prepare error="
+                  << static_cast<int>(disallowed_job.error()) << '\n';
         return false;
     }
     auto disallowed_receipt =
         verified_receipt(**restricted_launcher, *disallowed_job, route, public_key);
-    if (!disallowed_receipt.has_value() ||
-        !attach_guest_turn(**restricted_launcher, *disallowed_job)) {
+    if (!disallowed_receipt.has_value()) {
+        std::cerr << "authority disallowed stage=receipt\n";
+        return false;
+    }
+    if (!attach_guest_turn(**restricted_launcher, *disallowed_job)) {
+        std::cerr << "authority disallowed stage=turn\n";
         return false;
     }
     auto const disallowed_result =
