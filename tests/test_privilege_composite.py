@@ -480,8 +480,11 @@ def test_crypto_relay_accepts_exact_eight_markers_including_utf8(tmp_path: Path)
                "bash", str(functions), str(output)]
     accepted = subprocess.run(command, capture_output=True, check=False, text=True)
     assert accepted.returncode == 0, accepted.stderr
-    assert accepted.stdout.startswith("\nOMARCHY_PRIVILEGE_LAB crypto_assertion_relay_begin\n")
-    assert accepted.stdout.splitlines()[1:] == [
+    assert accepted.stdout.startswith(
+        "\nOMARCHY_PRIVILEGE_LAB crypto_console_sync\n"
+        "OMARCHY_PRIVILEGE_LAB crypto_assertion_relay_begin\n"
+    )
+    assert accepted.stdout.splitlines()[2:] == [
         "OMARCHY_PRIVILEGE_LAB crypto_assertion_relay_begin",
         *(f"OMARCHY_PRIVILEGE_LAB crypto_assertion {check} passed" for check in [
             "only_up_and_uv_together_accepted", "invalid_shortened_utf8_before_pin",
@@ -509,5 +512,13 @@ def test_crypto_snapshot_rejects_login_prefix_then_accepts_clean_relay(tmp_path:
     ))
     with pytest.raises(ValidationError, match="guest installed or native attestation"):
         validate_suite_snapshot(repo, spec)
-    serial.write_text(clean)
+    clean_begin = (
+        "[ 1.0] omarchy-privilege-lab-guest[200]: "
+        "OMARCHY_PRIVILEGE_LAB crypto_assertion_relay_begin"
+    )
+    serial.write_text(clean.replace(
+        clean_begin,
+        "omarchy-privilege-lab login: [ 1.0] omarchy-privilege-lab-guest[200]: "
+        "OMARCHY_PRIVILEGE_LAB crypto_console_sync\r\n" + clean_begin,
+    ))
     assert validate_suite_snapshot(repo, spec).suite == "crypto"
