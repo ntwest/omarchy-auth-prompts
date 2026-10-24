@@ -16,6 +16,7 @@
 #include "status_runtime.hpp"
 #include "status_wire.hpp"
 #include "target_controller.hpp"
+#include "target_exchange_wire.hpp"
 #include "types.hpp"
 
 #include <algorithm>
@@ -759,6 +760,54 @@ struct BrokerStatusServer::Impl final {
             RequesterStatusProofWireSuccess{.proof = *proof});
     }
 
+    [[nodiscard]] auto serve_target_exchange(BrokerStatusServer &server, KernelPeer &peer,
+                                             const ByteView input) const -> Result<Bytes> {
+        const TargetExchangePacketMetadata metadata{
+            .received_file_descriptors = peer.transferred_descriptor_count(),
+            .packet_truncated = false,
+            .control_truncated = false,
+        };
+        const auto request = decode_target_exchange_wire_request(input, metadata);
+        if (!request.has_value()) {
+            return std::unexpected{request.error()};
+        }
+        if (const auto *const prepare = std::get_if<TargetPrepareWireRequest>(&*request);
+            prepare != nullptr) {
+            const auto prepared =
+                server.prepare_onward_internal(peer, prepare->invocation, prepare->attestation);
+            if (prepared.has_value()) {
+                return encode_target_exchange_wire_response(TargetExchangeWireResponse{
+                    TargetPrepareWireSuccess{
+                        .challenge = prepared->challenge,
+                    },
+                });
+            }
+            return encode_target_exchange_wire_response(TargetExchangeWireResponse{
+                TargetExchangeWireRefusal{
+                    .operation = TargetExchangeOperation::prepare,
+                    .error = prepared.error(),
+                },
+            });
+        }
+        TargetExchangeOperation operation{TargetExchangeOperation::active_result};
+        if (std::holds_alternative<TargetApproveWireRequest>(*request)) {
+            operation = TargetExchangeOperation::approve;
+        } else if (std::holds_alternative<TargetCancelWireRequest>(*request)) {
+            operation = TargetExchangeOperation::cancel;
+        } else if (!std::holds_alternative<TargetActiveResultWireRequest>(*request)) {
+            return std::unexpected{Error::invalid_input};
+        }
+        // The target has no root-owned seat-observation verifier, approval committer, or result
+        // signer yet. Refuse each decoded operation rather than authorizing it through PRPC or
+        // accepting a caller-provided substitute.
+        return encode_target_exchange_wire_response(TargetExchangeWireResponse{
+            TargetExchangeWireRefusal{
+                .operation = operation,
+                .error = Error::unsupported_operation,
+            },
+        });
+    }
+
     [[nodiscard]] auto serve_broker_packet(KernelPeer &peer, const ByteView input) const
         -> Result<Bytes> {
         const BrokerPacketMetadata metadata{
@@ -1166,6 +1215,8 @@ auto BrokerStatusServer::serve_request() -> Result<void> {
         close_after_response = true;
     } else if (is_scoped_relay_launch_request(input)) {
         return impl_->serve_scoped_relay(peer, input);
+    } else if (is_target_exchange_wire_request(input)) {
+        response = impl_->serve_target_exchange(*this, peer, input);
     } else {
         response = impl_->serve_broker_packet(peer, input);
     }

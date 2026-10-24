@@ -9,6 +9,7 @@
 #include "status_runtime.hpp"
 #include "status_session.hpp"
 #include "status_wire.hpp"
+#include "target_exchange_wire.hpp"
 #include "types.hpp"
 
 #include <array>
@@ -253,6 +254,59 @@ template <std::size_t Size>
     privilege::RouteId route;
     route.value.front() = first;
     const auto encoded = privilege::encode_scoped_relay_launch_request({.route_id = route});
+    return encoded.has_value() ? *encoded : privilege::Bytes{};
+}
+
+[[nodiscard]] auto target_prepare_packet() -> privilege::Bytes {
+    const privilege::Invocation invocation{
+        .argv = {bytes("/usr/bin/id"), bytes("--user")},
+        .executable = {.path = bytes("/usr/bin/id"), .file_identity = bytes("dev:ino:mode")},
+        .working_directory = bytes("/"),
+        .environment_policy = {.digest = bytes("environment-policy-v1")},
+        .stdin_policy = privilege::StdinPolicy::closed,
+        .output_recipient = {.machine = {.pinned_key = bytes("requester-broker")}, .uid = 1'000U},
+    };
+    const auto digest = privilege::invocation_digest(invocation);
+    if (!digest.has_value()) {
+        return {};
+    }
+    const privilege::OriginAttestation attestation{
+        .route_id = {.value = filled<16U>(1U)},
+        .request_id = {.value = filled<16U>(21U)},
+        .target_nonce = {.value = filled<32U>(41U)},
+        .requester_caller = {.uid = 1'000U, .pid = 4'242, .start_identity = 99U},
+        .invocation_digest = *digest,
+        .requester_broker = {.pinned_key = bytes("requester-broker")},
+        .signature = bytes("requester-origin-signature"),
+    };
+    const auto record = privilege::encode_origin_attestation_record(attestation);
+    if (!record.has_value()) {
+        return {};
+    }
+    const auto encoded = privilege::encode_target_exchange_wire_request(
+        privilege::TargetExchangeWireRequest{privilege::TargetPrepareWireRequest{
+            .invocation = invocation,
+            .attestation = attestation,
+            .origin_record = *record,
+            .origin_signature = attestation.signature,
+        }});
+    return encoded.has_value() ? *encoded : privilege::Bytes{};
+}
+
+[[nodiscard]] auto target_cancel_packet(const privilege::RequestId &request_id)
+    -> privilege::Bytes {
+    const auto encoded =
+        privilege::encode_target_exchange_wire_request(privilege::TargetExchangeWireRequest{
+            privilege::TargetCancelWireRequest{.request_id = request_id}});
+    return encoded.has_value() ? *encoded : privilege::Bytes{};
+}
+
+[[nodiscard]] auto target_active_result_packet(const privilege::RequestId &request_id)
+    -> privilege::Bytes {
+    const auto encoded = privilege::encode_target_exchange_wire_request(
+        privilege::TargetExchangeWireRequest{privilege::TargetActiveResultWireRequest{
+            .request_id = request_id,
+        }});
     return encoded.has_value() ? *encoded : privilege::Bytes{};
 }
 
@@ -919,6 +973,118 @@ class EnabledStatusRuntimeFixture final {
                  "signer lookup");
 }
 
+[[nodiscard]] auto target_exchange_refuses_without_root_services_and_closes_on_loss() -> bool {
+    const TemporaryDirectory directory;
+    const auto endpoint = endpoint_for(directory);
+    const auto server = privilege::BrokerStatusServer::create(endpoint);
+    const auto prepare = target_prepare_packet();
+    const auto id = request_id(std::byte{0x3a});
+    const auto cancel = target_cancel_packet(id);
+    const auto active_result = target_active_result_packet(id);
+    Descriptor client = connect_client(endpoint.path);
+    if (!check(directory.valid() && server.has_value() && !prepare.empty() && !cancel.empty() &&
+                   !active_result.empty() && client.get() >= 0,
+               "target exchange fixture creates") ||
+        !check((*server)->accept_client().has_value(), "target exchange client accepts") ||
+        !check(write_packet(client.get(), prepare), "target prepare sends") ||
+        !check((*server)->serve_request().has_value(),
+               "target prepare reaches the root-only onward gate")) {
+        return false;
+    }
+    const privilege::TargetExchangePacketMetadata no_descriptors{};
+    const auto prepare_response = privilege::decode_target_exchange_wire_response(
+        read_response(client.get()), no_descriptors, privilege::TargetExchangeOperation::prepare);
+    const auto *const prepare_refusal =
+        prepare_response.has_value()
+            ? std::get_if<privilege::TargetExchangeWireRefusal>(&*prepare_response)
+            : nullptr;
+    if (!check(prepare_refusal != nullptr && prepare_refusal->error == privilege::Error::denied,
+               "target prepare is denied before root policy, authority, and "
+               "signer lookup") ||
+        !check((*server)->has_client(), "target prepare refusal preserves the exchange") ||
+        !check(write_packet(client.get(), cancel), "target cancel sends") ||
+        !check((*server)->serve_request().has_value(),
+               "target cancel receives an explicit refusal")) {
+        return false;
+    }
+    const auto cancel_response = privilege::decode_target_exchange_wire_response(
+        read_response(client.get()), no_descriptors, privilege::TargetExchangeOperation::cancel);
+    const auto *const cancel_refusal =
+        cancel_response.has_value()
+            ? std::get_if<privilege::TargetExchangeWireRefusal>(&*cancel_response)
+            : nullptr;
+    if (!check(cancel_refusal != nullptr &&
+                   cancel_refusal->error == privilege::Error::unsupported_operation,
+               "target cancel is unavailable without a root result signer") ||
+        !check(write_packet(client.get(), active_result), "target active-result sends") ||
+        !check((*server)->serve_request().has_value(),
+               "target active-result receives an explicit refusal")) {
+        return false;
+    }
+    const auto active_response = privilege::decode_target_exchange_wire_response(
+        read_response(client.get()), no_descriptors,
+        privilege::TargetExchangeOperation::active_result);
+    const auto *const active_refusal =
+        active_response.has_value()
+            ? std::get_if<privilege::TargetExchangeWireRefusal>(&*active_response)
+            : nullptr;
+    return check(active_refusal != nullptr &&
+                     active_refusal->error == privilege::Error::unsupported_operation,
+                 "target active-result is unavailable without a root result "
+                 "signer") &&
+           check((*server)->has_client(), "target exchange remains open before transport loss") &&
+           check(clear_client(**server, client), "target exchange is discarded on transport loss");
+}
+
+[[nodiscard]] auto target_exchange_rejects_malformed_unknown_and_descriptor_frames() -> bool {
+    const TemporaryDirectory directory;
+    const auto endpoint = endpoint_for(directory);
+    const auto server = privilege::BrokerStatusServer::create(endpoint);
+    const auto id = request_id(std::byte{0x3b});
+    privilege::Bytes malformed = target_cancel_packet(id);
+    privilege::Bytes unknown = target_cancel_packet(id);
+    privilege::Bytes descriptor_packet = target_cancel_packet(id);
+    if (malformed.empty() || unknown.size() <= 5U || descriptor_packet.empty()) {
+        return false;
+    }
+    malformed.pop_back();
+    unknown[5U] = std::byte{0x7fU};
+    const Descriptor malformed_client = connect_client(endpoint.path);
+    if (!check(directory.valid() && server.has_value() && malformed_client.get() >= 0,
+               "malformed target exchange fixture creates") ||
+        !check((*server)->accept_client().has_value(), "malformed target exchange accepts") ||
+        !check(write_packet(malformed_client.get(), malformed),
+               "malformed target exchange sends") ||
+        !check(!(*server)->serve_request().has_value(), "malformed target exchange is closed") ||
+        !check(!(*server)->has_client(), "malformed target exchange drops its connection")) {
+        return false;
+    }
+    const Descriptor unknown_client = connect_client(endpoint.path);
+    if (!check(unknown_client.get() >= 0, "unknown target operation client connects") ||
+        !check((*server)->accept_client().has_value(), "unknown target operation accepts") ||
+        !check(write_packet(unknown_client.get(), unknown), "unknown target operation sends") ||
+        !check(!(*server)->serve_request().has_value(), "unknown target operation is closed") ||
+        !check(!(*server)->has_client(), "unknown target operation drops its connection")) {
+        return false;
+    }
+    std::array<int, 2> pipe_descriptors{-1, -1};
+    if (::pipe2(pipe_descriptors.data(), O_CLOEXEC) != 0) {
+        return false;
+    }
+    const Descriptor pipe_read{pipe_descriptors[0]};
+    const Descriptor pipe_write{pipe_descriptors[1]};
+    const Descriptor descriptor_client = connect_client(endpoint.path);
+    const std::array descriptors{pipe_read.get()};
+    return check(descriptor_client.get() >= 0, "descriptor target exchange client connects") &&
+           check((*server)->accept_client().has_value(), "descriptor target exchange accepts") &&
+           check(write_packet_with_descriptors(descriptor_client.get(), descriptor_packet,
+                                               descriptors),
+                 "descriptor target exchange sends") &&
+           check(!(*server)->serve_request().has_value(),
+                 "descriptor target exchange is closed before dispatch") &&
+           check(!(*server)->has_client(), "descriptor target exchange drops its connection");
+}
+
 [[nodiscard]] auto scoped_relay_is_typed_refusal_without_route_runtime() -> bool {
     const TemporaryDirectory directory;
     const auto endpoint = endpoint_for(directory);
@@ -1500,6 +1666,8 @@ auto main() -> int {
         enabled_status_runtime_signs_and_binds_the_captured_peer() &&
         unsupported_operation_is_closed() && transferred_descriptor_is_closed() &&
         onward_prepare_is_closed_without_route_runtime() &&
+        target_exchange_refuses_without_root_services_and_closes_on_loss() &&
+        target_exchange_rejects_malformed_unknown_and_descriptor_frames() &&
         scoped_relay_is_typed_refusal_without_route_runtime() &&
         origin_relay_is_typed_refusal_without_route_runtime() &&
         requester_proof_refuses_without_requester_runtime() &&
