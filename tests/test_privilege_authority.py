@@ -41,7 +41,7 @@ def test_guest_authority_rule_matches_launchers_stock_pkexec_action() -> None:
     assert 'action.id == "org.freedesktop.policykit.exec"' in authority
     assert 'action.lookup("program") == "/usr/local/libexec/privilege_authority_suite"' in authority
     assert 'return polkit.Result.$policy_result' in authority
-    assert "false|admission|lifecycle-death|timing|seat-loss|multiple) printf '%s\\n' AUTH_ADMIN" in guest
+    assert "false|admission|lifecycle-death|timing|seat-loss|multiple|seat-death) printf '%s\\n' AUTH_ADMIN" in guest
     assert 'return ["unix-user:root"]' in authority
 
 
@@ -555,6 +555,17 @@ class MultipleTransport:
 
     def run_suite(self, name: str) -> Path:
         assert name == "authority-multiple"
+        return self.report
+
+
+class SeatDeathTransport:
+    """Return a saved seat-death report without starting a guest."""
+
+    def __init__(self, report: Path) -> None:
+        self.report: Path = report
+
+    def run_suite(self, name: str) -> Path:
+        assert name == "authority-seat-death"
         return self.report
 
 
@@ -1114,6 +1125,86 @@ def test_multiple_source_seed_contract() -> None:
         ["bash", "-c", 'source "$1"; printf "source:%s\n" "${multiple_input_paths[@]}"; '
          'printf "seed:%s\n" "${multiple_seed_paths[@]}"; '
          'printf "pair:%s\n" "${multiple_stage_pairs[@]}"',
+         "bash", str(provenance)],
+        capture_output=True, check=False, text=True,
+    )
+    assert listed.returncode == 0, listed.stderr
+    source = {line.removeprefix("source:") for line in listed.stdout.splitlines() if line.startswith("source:")}
+    seed = {line.removeprefix("seed:") for line in listed.stdout.splitlines() if line.startswith("seed:")}
+    assert {".privilege-build/native/privilege_authority_suite", ".privilege-build/crypto/review18-production/privilege-verify",
+            ".privilege-build/crypto/review17-proof/privilege-sign"} <= source
+    assert {"authority-suite", "policy-suite", "production-verifier", "proof-signer", "sk-dummy.so"} <= seed
+    assert "scope-suite" not in seed
+    assert "outcomes-test" not in seed
+    assert "pair:.privilege-build/crypto/review18-production/privilege-verify|production-verifier" in listed.stdout
+
+
+def test_seat_death_report_requires_exact_three_native_checks(tmp_path: Path) -> None:
+    """Before and after commitment use distinct claims in one bounded report."""
+    report = tmp_path / "authority-seat-death.json"
+    checks = {
+        "seat_death_before_commit_closes_resources": True,
+        "seat_death_after_commit_closes_resources": True,
+        "post_commit_cancel_never_promises_nonexecution": True,
+    }
+    _fixture_report(report, checks)
+    contents = json.loads(report.read_text())
+    contents["events"][0]["phase"] = "authority-seat-death"
+    contents["events"][0]["request_id"] = "authority-seat-death-v1"
+    for field in ("source_manifest_sha256", "seed_manifest_sha256", "seed_iso_sha256"):
+        contents["evidence"][f"authority_seat_death_{field}"] = contents["evidence"].pop(f"authority_{field}")
+    contents["evidence"]["authority_seat_death_public_key_sha256"] = contents["evidence"].pop(
+        "authority_public_key_sha256"
+    )
+    report.write_text(json.dumps(contents))
+    assert PrivilegeVM(SeatDeathTransport(report)).run_suite("authority-seat-death").passed
+    del contents["checks"]["post_commit_cancel_never_promises_nonexecution"]
+    report.write_text(json.dumps(contents))
+    with pytest.raises(ValidationError, match="checks"):
+        PrivilegeVM(SeatDeathTransport(report)).run_suite("authority-seat-death")
+
+
+def test_seat_death_fd3_requires_exact_records(tmp_path: Path) -> None:
+    """Child output and partial records cannot certify postcommit behavior."""
+    repository = Path(__file__).resolve().parent.parent
+    guest = (repository / "privilege/lab/guest-run.sh").read_text()
+    functions = tmp_path / "guest-functions.sh"
+    functions.write_text(guest.split('\ncase "${1:-}" in\n', maxsplit=1)[0])
+    marker_file = tmp_path / "seat-death-markers"
+    checks = (
+        "seat_death_before_commit_closes_resources",
+        "seat_death_after_commit_closes_resources",
+        "post_commit_cancel_never_promises_nonexecution",
+    )
+    lines = [f"OMARCHY_PRIVILEGE_LAB {check} passed\n" for check in checks]
+    command = 'source "$1"; lab_relay_native_assertions authority-seat-death "$2"'
+    marker_file.write_text("".join(lines))
+    accepted = subprocess.run(
+        ["bash", "-c", command, "bash", str(functions), str(marker_file)],
+        capture_output=True, check=False, text=True,
+    )
+    assert accepted.returncode == 0, accepted.stderr
+    assert accepted.stdout.splitlines()[1:] == [
+        f"OMARCHY_PRIVILEGE_LAB native_assertion {check} passed" for check in checks
+    ]
+    for damaged in (lines[1:], [*lines, lines[0]]):
+        marker_file.write_text("".join(damaged))
+        rejected = subprocess.run(
+            ["bash", "-c", command, "bash", str(functions), str(marker_file)],
+            capture_output=True, check=False, text=True,
+        )
+        assert rejected.returncode != 0
+        assert rejected.stdout == ""
+
+
+def test_seat_death_source_seed_contract() -> None:
+    """The controller proof binds the authority binary and reviewed Task 4 inputs."""
+    repository = Path(__file__).resolve().parent.parent
+    provenance = repository / "privilege/lab/provenance.sh"
+    listed = subprocess.run(
+        ["bash", "-c", 'source "$1"; printf "source:%s\n" "${seat_death_input_paths[@]}"; '
+         'printf "seed:%s\n" "${seat_death_seed_paths[@]}"; '
+         'printf "pair:%s\n" "${seat_death_stage_pairs[@]}"',
          "bash", str(provenance)],
         capture_output=True, check=False, text=True,
     )

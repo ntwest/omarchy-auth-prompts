@@ -163,6 +163,7 @@ unset lifecycle_path
 timing_input_paths=("${lifecycle_input_paths[@]}")
 seat_loss_input_paths=("${timing_input_paths[@]}")
 multiple_input_paths=("${seat_loss_input_paths[@]}")
+seat_death_input_paths=("${multiple_input_paths[@]}")
 scope_seed_paths=(guest-run.sh scope-suite outcomes-test)
 scope_attacks_seed_paths=(guest-run.sh scope-suite)
 callback_seed_paths=(guest-run.sh authority-suite callback-suite)
@@ -183,6 +184,7 @@ lifecycle_seed_paths=(
 timing_seed_paths=("${lifecycle_seed_paths[@]}")
 seat_loss_seed_paths=("${timing_seed_paths[@]}")
 multiple_seed_paths=("${seat_loss_seed_paths[@]}")
+seat_death_seed_paths=("${multiple_seed_paths[@]}")
 policy_stage_pairs=(
     privilege/lab/guest-run.sh\|guest-run.sh
     .privilege-build/native/privilege_policy_suite\|policy-suite
@@ -239,6 +241,7 @@ unset lifecycle_pair
 timing_stage_pairs=("${lifecycle_stage_pairs[@]}")
 seat_loss_stage_pairs=("${timing_stage_pairs[@]}")
 multiple_stage_pairs=("${seat_loss_stage_pairs[@]}")
+seat_death_stage_pairs=("${multiple_stage_pairs[@]}")
 
 lab_verify_task4_production() (
     set -euo pipefail
@@ -295,6 +298,7 @@ lab_record_inputs() (
         authority-timing) paths=("${timing_input_paths[@]}") ;;
         authority-seat-loss) paths=("${seat_loss_input_paths[@]}") ;;
         authority-multiple) paths=("${multiple_input_paths[@]}") ;;
+        authority-seat-death) paths=("${seat_death_input_paths[@]}") ;;
         *) return 1 ;;
     esac
     cd -- "$repo"
@@ -319,6 +323,7 @@ lab_verify_inputs() (
         authority-timing) paths=("${timing_input_paths[@]}") ;;
         authority-seat-loss) paths=("${seat_loss_input_paths[@]}") ;;
         authority-multiple) paths=("${multiple_input_paths[@]}") ;;
+        authority-seat-death) paths=("${seat_death_input_paths[@]}") ;;
         *) return 1 ;;
     esac
     cd -- "$repo"
@@ -343,6 +348,7 @@ lab_record_seed() (
         authority-timing) paths=("${timing_seed_paths[@]}") ;;
         authority-seat-loss) paths=("${seat_loss_seed_paths[@]}") ;;
         authority-multiple) paths=("${multiple_seed_paths[@]}") ;;
+        authority-seat-death) paths=("${seat_death_seed_paths[@]}") ;;
         *) return 1 ;;
     esac
     cd -- "$directory"
@@ -367,6 +373,7 @@ lab_verify_seed() (
         authority-timing) paths=("${timing_seed_paths[@]}") ;;
         authority-seat-loss) paths=("${seat_loss_seed_paths[@]}") ;;
         authority-multiple) paths=("${multiple_seed_paths[@]}") ;;
+        authority-seat-death) paths=("${seat_death_seed_paths[@]}") ;;
         *) return 1 ;;
     esac
     cd -- "$directory"
@@ -392,6 +399,7 @@ lab_verify_staged() (
         authority-timing) pairs=("${timing_stage_pairs[@]}") ;;
         authority-seat-loss) pairs=("${seat_loss_stage_pairs[@]}") ;;
         authority-multiple) pairs=("${multiple_stage_pairs[@]}") ;;
+        authority-seat-death) pairs=("${seat_death_stage_pairs[@]}") ;;
         *) return 1 ;;
     esac
     test -f "$frozen_manifest" && test ! -L "$frozen_manifest" || return 1
