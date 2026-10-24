@@ -733,14 +733,91 @@ template <std::size_t Size>
     return enrollment;
 }
 
+[[nodiscard]] auto administrator_policy_for(const RouteEnrollment &enrollment) -> Bytes {
+    Bytes result;
+    result.reserve(enrollment.administrator_uids.size() * 11U);
+    for (const UserId uid : enrollment.administrator_uids) {
+        if (!result.empty()) {
+            result.push_back(std::byte{','});
+        }
+        for (const char digit : std::to_string(uid)) {
+            result.push_back(static_cast<std::byte>(static_cast<unsigned char>(digit)));
+        }
+    }
+    return result;
+}
+
+[[nodiscard]] auto challenge_v2_matches_claim(const RootPolicy &policy,
+                                              const ChallengeV2 &challenge,
+                                              const VerifiedOriginPreflight &claim)
+    -> const RouteEnrollment * {
+    const RouteEnrollment *const enrollment = policy.find_route(challenge.route_id);
+    const auto invocation = invocation_digest(challenge.invocation);
+    const auto origin_record = encode_origin_attestation_record(claim.attestation);
+    const auto origin_binding =
+        origin_record.has_value()
+            ? origin_proof_binding_digest(*origin_record, claim.attestation.signature)
+            : Result<OriginProofBindingDigest>{std::unexpected{Error::invalid_input}};
+    const Bytes administrators =
+        enrollment == nullptr ? Bytes{} : administrator_policy_for(*enrollment);
+    if (enrollment == nullptr || !invocation.has_value() || !origin_record.has_value() ||
+        !origin_binding.has_value() || challenge.protocol_version != 2U ||
+        challenge.purpose != SignedPurpose::challenge_v2 || challenge.execution_uid != 0U ||
+        challenge.attested_original_caller.uid == 0U ||
+        challenge.attested_original_caller.pid <= 0 ||
+        challenge.attested_original_caller.start_identity == 0U ||
+        all_zero(challenge.request_id.value) || all_zero(challenge.target_nonce.value) ||
+        challenge.approval_deadline <= std::chrono::nanoseconds{0} ||
+        challenge.approval_deadline > policy.limits().maximum_approval_lifetime ||
+        challenge.approval_deadline > enrollment->route.remaining_lifetime ||
+        challenge.broker_boot_identity.value != policy.boot_identity().value ||
+        challenge.policy_generation != policy.policy_generation() ||
+        challenge.policy_generation != enrollment->route.policy_generation ||
+        challenge.requester.pinned_key != enrollment->route.requester.pinned_key ||
+        challenge.target.pinned_key != enrollment->route.target.pinned_key ||
+        challenge.seat.pinned_key != enrollment->route.seat.pinned_key ||
+        challenge.administrator_policy.digest != administrators ||
+        !valid_broker_identity(enrollment->target_broker) ||
+        std::ranges::find(enrollment->caller_uids, challenge.attested_original_caller.uid) ==
+            enrollment->caller_uids.end() ||
+        !std::ranges::any_of(
+            enrollment->allowed_keys,
+            [&challenge](const auto &key) { return key.value == challenge.selected_key.value; }) ||
+        claim.preflight.request_id.value != challenge.request_id.value ||
+        claim.preflight.route_id.value != challenge.route_id.value ||
+        claim.preflight.target_nonce.value != challenge.target_nonce.value ||
+        claim.preflight.target_boot_identity.value != challenge.broker_boot_identity.value ||
+        claim.preflight.policy_generation != challenge.policy_generation ||
+        claim.preflight.invocation_digest.value != invocation->value ||
+        claim.original_caller.uid != challenge.attested_original_caller.uid ||
+        claim.original_caller.pid != challenge.attested_original_caller.pid ||
+        claim.original_caller.start_identity != challenge.attested_original_caller.start_identity ||
+        claim.requester_broker.pinned_key != enrollment->requester_broker.pinned_key ||
+        claim.attestation.route_id.value != claim.preflight.route_id.value ||
+        claim.attestation.request_id.value != claim.preflight.request_id.value ||
+        claim.attestation.target_nonce.value != claim.preflight.target_nonce.value ||
+        claim.attestation.requester_caller.uid != claim.original_caller.uid ||
+        claim.attestation.requester_caller.pid != claim.original_caller.pid ||
+        claim.attestation.requester_caller.start_identity != claim.original_caller.start_identity ||
+        claim.attestation.invocation_digest.value != claim.preflight.invocation_digest.value ||
+        claim.attestation.requester_broker.pinned_key != claim.requester_broker.pinned_key ||
+        claim.attestation.signature.empty() || claim.origin_record != *origin_record ||
+        claim.origin_proof_binding.value != origin_binding->value ||
+        challenge.origin_proof_binding.value != claim.origin_proof_binding.value) {
+        return nullptr;
+    }
+    return enrollment;
+}
+
 [[nodiscard]] auto invoke_broker_signer(const std::filesystem::path &private_key,
                                         const ByteView frame, const SignedPurpose purpose)
     -> Result<Bytes> {
     constexpr char helper[] = "/usr/libexec/omarchy-privilege/privilege-broker-sign";
     constexpr auto signing_timeout = std::chrono::seconds{5};
-    const char *const purpose_text = purpose == SignedPurpose::origin      ? "origin"
-                                     : purpose == SignedPurpose::challenge ? "challenge"
-                                                                           : nullptr;
+    const char *const purpose_text = purpose == SignedPurpose::origin         ? "origin"
+                                     : purpose == SignedPurpose::challenge    ? "challenge"
+                                     : purpose == SignedPurpose::challenge_v2 ? "challenge-v2"
+                                                                              : nullptr;
     if (::geteuid() != 0 || !secure_root_file(helper, false) ||
         !secure_root_file(private_key, true) || purpose_text == nullptr) {
         return std::unexpected{Error::denied};
@@ -816,9 +893,10 @@ auto verify_broker_signature(const ByteView key, const ByteView record, const By
                              const SignedPurpose purpose) -> Result<void> {
     constexpr char helper[] = "/usr/libexec/omarchy-privilege/privilege-verify";
     constexpr auto verifier_timeout = std::chrono::seconds{5};
-    const char *const purpose_text = purpose == SignedPurpose::origin      ? "origin"
-                                     : purpose == SignedPurpose::challenge ? "challenge"
-                                                                           : nullptr;
+    const char *const purpose_text = purpose == SignedPurpose::origin         ? "origin"
+                                     : purpose == SignedPurpose::challenge    ? "challenge"
+                                     : purpose == SignedPurpose::challenge_v2 ? "challenge-v2"
+                                                                              : nullptr;
     if (purpose_text == nullptr || !secure_root_file(helper, false)) {
         return std::unexpected{Error::denied};
     }
@@ -1157,6 +1235,39 @@ auto sign_target_challenge(const RootPolicy &policy, const TargetChallengeSignin
         .frame = *frame,
         .signature = *signature,
         .signer = enrollment->target_broker,
+    };
+}
+
+auto sign_target_challenge_v2(const RootPolicy &policy,
+                              const TargetChallengeV2SigningRequest &request)
+    -> Result<SignedChallengeV2> {
+    const RouteEnrollment *const enrollment =
+        challenge_v2_matches_claim(policy, request.challenge, request.origin_preflight);
+    if (enrollment == nullptr) {
+        return std::unexpected{Error::denied};
+    }
+    const auto frame = encode_challenge_v2(request.challenge);
+    if (!frame.has_value()) {
+        return std::unexpected{frame.error()};
+    }
+    const auto signature =
+        invoke_broker_signer(request.private_key, *frame, SignedPurpose::challenge_v2);
+    if (!signature.has_value()) {
+        return std::unexpected{signature.error()};
+    }
+    const auto verified = verify_broker_signature(enrollment->target_broker.pinned_key, *frame,
+                                                  *signature, SignedPurpose::challenge_v2);
+    if (!verified.has_value()) {
+        return std::unexpected{verified.error()};
+    }
+    return SignedChallengeV2{
+        .challenge = request.challenge,
+        .frame = *frame,
+        .signature = *signature,
+        .signer = enrollment->target_broker,
+        .origin_record = request.origin_preflight.origin_record,
+        .origin_signature = request.origin_preflight.attestation.signature,
+        .origin_signer = request.origin_preflight.requester_broker,
     };
 }
 

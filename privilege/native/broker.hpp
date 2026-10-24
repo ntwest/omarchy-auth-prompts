@@ -270,6 +270,27 @@ struct TargetChallengeSigningRequest final {
     std::filesystem::path private_key;
 };
 
+// The target receives this only after OriginPreflightState has verified and consumed the POR.
+// The reference is an unforgeable claim capability: callers cannot construct a
+// VerifiedOriginPreflight or substitute relay-provided fields for it.
+struct TargetChallengeV2SigningRequest final {
+    ChallengeV2 challenge;
+    const VerifiedOriginPreflight &origin_preflight;
+    std::filesystem::path private_key;
+};
+
+// Exact target challenge bytes plus the exact requester-broker POR sidecar that the seat must
+// independently verify before it opens a hardware key.
+struct SignedChallengeV2 final {
+    ChallengeV2 challenge;
+    Bytes frame;
+    Bytes signature;
+    MachineIdentity signer;
+    Bytes origin_record;
+    Bytes origin_signature;
+    MachineIdentity origin_signer;
+};
+
 struct OriginAttestationSigningRequest final {
     OriginAttestation attestation;
     std::filesystem::path private_key;
@@ -282,6 +303,12 @@ struct OriginAttestationSigningRequest final {
 [[nodiscard]] auto sign_target_challenge(const RootPolicy &policy,
                                          const TargetChallengeSigningRequest &request)
     -> Result<SignedChallenge>;
+
+// Root-internal onward-request boundary. It has no PRPC entry point and accepts only a consumed
+// origin claim. Version one challenge signing cannot be used as a fallback for this route.
+[[nodiscard]] auto sign_target_challenge_v2(const RootPolicy &policy,
+                                            const TargetChallengeV2SigningRequest &request)
+    -> Result<SignedChallengeV2>;
 
 // The requester broker signs only a canonical POR record under the separate origin namespace.
 // This function does not open a route, create an owned job, or expose a public RPC operation.
