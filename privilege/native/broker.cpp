@@ -1630,12 +1630,14 @@ auto Broker::prepare_and_sign_onward_internal(
     if (!claimed.has_value()) {
         return std::unexpected{claimed.error()};
     }
-    if (claimed->preflight.route_id.value != request.scope.route_id.value ||
-        claimed->preflight.relay_cgroup != request.scope.cgroup_identity ||
-        claimed->preflight.relay_peer.uid != peer.process().uid ||
-        claimed->preflight.relay_peer.pid != peer.process().pid ||
-        claimed->preflight.relay_peer.start_identity != peer.process().start_identity ||
-        !route_enrollment_allows(*enrollment, claimed->original_caller.uid,
+    const OriginPreflight &preflight = claimed->preflight();
+    const ProcessIdentity &original_caller = claimed->original_caller();
+    if (preflight.route_id.value != request.scope.route_id.value ||
+        preflight.relay_cgroup != request.scope.cgroup_identity ||
+        preflight.relay_peer.uid != peer.process().uid ||
+        preflight.relay_peer.pid != peer.process().pid ||
+        preflight.relay_peer.start_identity != peer.process().start_identity ||
+        !route_enrollment_allows(*enrollment, original_caller.uid,
                                  enrollment->route.selected_key)) {
         return std::unexpected{Error::denied};
     }
@@ -1647,10 +1649,10 @@ auto Broker::prepare_and_sign_onward_internal(
         return std::unexpected{retired.error()};
     }
     const auto pending_for_uid =
-        std::ranges::count_if(pending_requests_, [&claimed](const auto &entry) {
-            return entry.second.caller_uid == claimed->original_caller.uid;
+        std::ranges::count_if(pending_requests_, [&original_caller](const auto &entry) {
+            return entry.second.caller_uid == original_caller.uid;
         });
-    if (pending_requests_.contains(claimed->preflight.request_id.value) ||
+    if (pending_requests_.contains(preflight.request_id.value) ||
         std::cmp_greater_equal(pending_for_uid, policy_.limits().maximum_pending_jobs_per_uid)) {
         return std::unexpected{Error::denied};
     }
@@ -1690,7 +1692,7 @@ auto Broker::prepare_and_sign_onward_internal(
     }
     const auto [unused, inserted] = pending_requests_.emplace(
         job->request_id.value,
-        PendingAdmission{.caller_uid = claimed->original_caller.uid, .scope = request.scope});
+        PendingAdmission{.caller_uid = original_caller.uid, .scope = request.scope});
     (void)unused;
     if (!inserted) {
         const auto cancelled = cancel_prepared();
