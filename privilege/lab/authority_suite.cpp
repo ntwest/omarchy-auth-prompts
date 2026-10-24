@@ -1015,6 +1015,45 @@ auto finished_zero(const privilege::ExecutionResult &result) -> bool {
     return exited != nullptr && exited->status == 0;
 }
 
+auto owner_matches(const privilege::Result<std::optional<privilege::RequestOwner>> &record,
+                   const privilege::Route &route, const privilege::Scope &scope) -> bool {
+    if (!record.has_value() || !record->has_value()) {
+        return false;
+    }
+    const privilege::RequestOwner &owner = **record;
+    return owner.route_id.value == route.id.value &&
+           owner.scope_id.value == scope.request_id.value &&
+           owner.scope_cgroup == scope.cgroup_identity &&
+           owner.requester_broker.pinned_key == route.requester.pinned_key &&
+           owner.caller_uid == scope.launcher.uid &&
+           owner.original_caller.uid == scope.launcher.uid &&
+           owner.original_caller.pid == scope.launcher.pid &&
+           owner.original_caller.start_identity == scope.launcher.start_identity;
+}
+
+auto verified_owner_persists(const privilege::RequestId &finished_id, privilege::Launcher &launcher,
+                             privilege::OutcomeStore &outcomes, const privilege::Route &route,
+                             const privilege::Scope &scope) -> bool {
+    if (!owner_matches(outcomes.request_owner(finished_id), route, scope)) {
+        return false;
+    }
+    const auto cancelled_output = random_id();
+    auto cancelled_invocation = invocation_for(cancelled_output);
+    if (!cancelled_invocation.has_value()) {
+        return false;
+    }
+    auto cancelled_job = launcher.prepare_job(*cancelled_invocation, scope, random_id());
+    if (!cancelled_job.has_value() || !launcher.cancel_job(cancelled_job->request_id).has_value() ||
+        !owner_matches(outcomes.request_owner(cancelled_job->request_id), route, scope)) {
+        return false;
+    }
+    auto reopened =
+        privilege::OutcomeStore::open(std::filesystem::path{guest_state_root} / "outcomes");
+    return reopened.has_value() &&
+           owner_matches((*reopened)->request_owner(finished_id), route, scope) &&
+           owner_matches((*reopened)->request_owner(cancelled_job->request_id), route, scope);
+}
+
 auto prove_reuse(privilege::Launcher &launcher, const privilege::Route &route,
                  const privilege::Scope &scope, const privilege::RequestId &request_id,
                  const privilege::ApprovalReceipt &receipt, const privilege::ByteView public_key)
@@ -1346,6 +1385,10 @@ auto run_with_launcher(privilege::Launcher &launcher, const privilege::Authority
         ::waitpid(contender_pid, &contender_status, 0) == contender_pid && contender_status == 0;
     if (!result.has_value() || !finished_zero(*result)) {
         report_failed_commit(launcher, request_id, result);
+        return 1;
+    }
+    if (!verified_owner_persists(job->request_id, launcher, outcomes, route, scope)) {
+        std::cerr << "authority stage=durable_verified_owner\n";
         return 1;
     }
     auto authenticated = launcher.authentication_observed(request_id);
