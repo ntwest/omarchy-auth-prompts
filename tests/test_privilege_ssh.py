@@ -67,6 +67,7 @@ class _SocketStarter:
 
     def start(self, argv: Sequence[str], *, environment: Mapping[str, str]) -> int:
         self.calls.append((tuple(argv), dict(environment)))
+        self.control = Path(argv[argv.index("-S") + 1])
         self.listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         self.listener.bind(str(self.control))
         self.control.chmod(0o600)
@@ -530,11 +531,11 @@ def test_open_master_creates_a_private_runtime_and_forces_contextual_askpass(
     try:
         assert bound.owner is not None
         assert bound.owner.pid == os.getpid()
-        assert paths.config.read_text(encoding="utf-8") == module.render_config(lease)
-        assert paths.known_hosts.read_text(encoding="utf-8") == module.render_known_hosts(lease.host)
-        assert paths.root.stat().st_mode & 0o777 == 0o700
-        assert paths.config.stat().st_mode & 0o777 == 0o600
-        assert paths.known_hosts.stat().st_mode & 0o777 == 0o600
+        assert bound.paths.config.read_text(encoding="utf-8") == module.render_config(bound)
+        assert bound.paths.known_hosts.read_text(encoding="utf-8") == module.render_known_hosts(bound.host)
+        assert bound.paths.root.stat().st_mode & 0o777 == 0o700
+        assert bound.paths.config.stat().st_mode & 0o777 == 0o600
+        assert bound.paths.known_hosts.stat().st_mode & 0o777 == 0o600
         argv, environment = starter.calls[0]
         assert "ForwardAgent=no" in argv
         assert "IdentityAgent=none" in argv
@@ -842,10 +843,116 @@ def test_master_startup_failure_stops_the_bound_master_and_retains_its_runtime(
         )
 
     assert starter.stopped == [os.getpid()]
-    assert paths.config.exists()
-    assert paths.root.exists()
+    assert starter.control.parent.joinpath("config").exists()
+    assert starter.control.parent.exists()
     assert starter.listener is not None
     starter.listener.close()
+
+
+def test_open_master_reconnects_with_a_fresh_runtime_after_reaper_failure(tmp_path: Path) -> None:
+    runtime_parent = tmp_path / "runtime"
+    runtime_parent.mkdir(mode=0o700)
+    runtime_parent.chmod(0o700)
+    paths = module.PrivilegeSshPaths.for_runtime(runtime_parent / "privilege-master")
+    lease = module.PrivilegeSshLease.open(
+        paths=paths,
+        host=_enrollment(_security_key_handle(tmp_path)),
+        now=1_000.0,
+        lifetime_seconds=600,
+    )
+    failed_starter = _SocketStarter(paths.control)
+
+    with pytest.raises(module.ColdPrivilegeConnection):
+        module.open_master(
+            lease=lease,
+            clock=lambda: 1_000.0,
+            inspector=module.LocalRuntimeInspector(),
+            uid=os.getuid(),
+            starter=failed_starter,
+            ssh="/usr/bin/ssh",
+            environment={"SSH_ASKPASS": "/home/ntw/.local/bin/omarchy-ssh-askpass"},
+            sleep=lambda _seconds: None,
+            reaper=_FailingReaper(),
+        )
+    assert failed_starter.listener is not None
+    failed_starter.listener.close()
+
+    retry_starter = _SocketStarter(paths.control)
+    retry_reaper = _Reaper()
+    retry = module.open_master(
+        lease=lease,
+        clock=lambda: 1_000.0,
+        inspector=module.LocalRuntimeInspector(),
+        uid=os.getuid(),
+        starter=retry_starter,
+        ssh="/usr/bin/ssh",
+        environment={"SSH_ASKPASS": "/home/ntw/.local/bin/omarchy-ssh-askpass"},
+        sleep=lambda _seconds: None,
+        reaper=retry_reaper,
+    )
+    assert retry.paths.root != failed_starter.control.parent
+    assert len(list(runtime_parent.iterdir())) == 2
+    assert retry_starter.listener is not None
+    retry_starter.listener.close()
+
+
+def test_open_master_reconnects_with_a_fresh_runtime_after_expiry(tmp_path: Path) -> None:
+    runtime_parent = tmp_path / "runtime"
+    runtime_parent.mkdir(mode=0o700)
+    runtime_parent.chmod(0o700)
+    paths = module.PrivilegeSshPaths.for_runtime(runtime_parent / "privilege-master")
+    first_clock = _Clock()
+    first_lease = module.PrivilegeSshLease.open(
+        paths=paths,
+        host=_enrollment(_security_key_handle(tmp_path)),
+        now=first_clock.monotonic(),
+        lifetime_seconds=600,
+    )
+    first_starter = _SocketStarter(paths.control)
+    first = module.open_master(
+        lease=first_lease,
+        clock=first_clock.monotonic,
+        inspector=module.LocalRuntimeInspector(),
+        uid=os.getuid(),
+        starter=first_starter,
+        ssh="/usr/bin/ssh",
+        environment={"SSH_ASKPASS": "/home/ntw/.local/bin/omarchy-ssh-askpass"},
+        sleep=lambda _seconds: None,
+        reaper=_Reaper(),
+    )
+    first_clock.value = 1_600.0
+    assert module.stop_expired_master(
+        lease=first,
+        clock=first_clock.monotonic,
+        inspector=module.LocalRuntimeInspector(),
+        uid=os.getuid(),
+        starter=first_starter,
+    )
+    assert first_starter.listener is not None
+    first_starter.listener.close()
+
+    retry_lease = module.PrivilegeSshLease.open(
+        paths=paths,
+        host=first_lease.host,
+        now=2_000.0,
+        lifetime_seconds=600,
+    )
+    retry_starter = _SocketStarter(paths.control)
+    retry = module.open_master(
+        lease=retry_lease,
+        clock=lambda: 2_000.0,
+        inspector=module.LocalRuntimeInspector(),
+        uid=os.getuid(),
+        starter=retry_starter,
+        ssh="/usr/bin/ssh",
+        environment={"SSH_ASKPASS": "/home/ntw/.local/bin/omarchy-ssh-askpass"},
+        sleep=lambda _seconds: None,
+        reaper=_Reaper(),
+    )
+    assert retry.paths.root != first.paths.root
+    assert len(list(runtime_parent.iterdir())) == 2
+    assert retry_starter.listener is not None
+    retry_starter.listener.close()
 
 
 def test_runtime_uses_a_verified_immutable_security_key_snapshot(tmp_path: Path) -> None:
@@ -1072,7 +1179,7 @@ def test_open_master_retains_runtime_when_the_reaper_misses_its_readiness_handsh
         )
 
     assert starter.stopped == [os.getpid()]
-    assert paths.root.exists()
+    assert starter.control.parent.exists()
     assert starter.listener is not None
     starter.listener.close()
 
@@ -1265,6 +1372,29 @@ def test_runtime_file_size_cap_refuses_data_before_creating_a_retained_file(
 
     assert paths.root.exists()
     assert not paths.identity.exists()
+
+
+def test_runtime_creation_lock_refuses_contention_without_waiting(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runtime_parent = tmp_path / "runtime"
+    runtime_parent.mkdir(mode=0o700)
+    runtime_parent.chmod(0o700)
+    paths = module.PrivilegeSshPaths.for_runtime(runtime_parent / "runtime-file")
+
+    def contended_lock(_descriptor: int, operation: int) -> None:
+        assert operation == module.LOCK_EX | module.LOCK_NB
+        raise BlockingIOError("runtime parent lock is held")
+
+    monkeypatch.setattr(module, "flock", contended_lock)
+    with pytest.raises(module.PrivilegeSshError, match="busy; retry"):
+        module.create_private_runtime(
+            paths=paths,
+            host=_enrollment(_security_key_handle(tmp_path)),
+            uid=os.getuid(),
+        )
+
+    assert not paths.root.exists()
 
 
 def test_runtime_write_failure_retains_the_partially_created_identity_snapshot(

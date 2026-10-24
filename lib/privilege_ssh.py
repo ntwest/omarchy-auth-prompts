@@ -11,6 +11,7 @@ import json
 import math
 import os
 import re
+import secrets
 import select
 import signal
 import stat
@@ -18,7 +19,7 @@ import subprocess
 import sys
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
-from fcntl import LOCK_EX, LOCK_UN, flock
+from fcntl import LOCK_EX, LOCK_NB, LOCK_UN, flock
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol, final
 
@@ -34,6 +35,7 @@ MAX_LIFETIME_SECONDS = 86_400
 # bounded to three 16 KiB files per directory: at most 48 MiB per parent.
 MAX_RETAINED_PRIVILEGE_RUNTIMES = 1_024
 MAX_PRIVILEGE_RUNTIME_FILE_BYTES = 16 * 1024
+_RUNTIME_ATTEMPT_TOKEN_BYTES = 6
 _REAPER_READY_TIMEOUT_SECONDS = 2.0
 _HOST = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,252}\Z")
 _PUBLIC_KEY = re.compile(r"ssh-(?:ed25519|rsa) [A-Za-z0-9+/=]{16,}(?: [ -~]{1,120})?\Z")
@@ -443,6 +445,11 @@ class PrivilegeSshPaths:
             raise PrivilegeSshError("privilege SSH control path is too long")
         return paths
 
+    def fresh_attempt(self) -> PrivilegeSshPaths:
+        """Allocate a new random leaf under this fixed private runtime parent."""
+        leaf = secrets.token_urlsafe(_RUNTIME_ATTEMPT_TOKEN_BYTES)
+        return self.for_runtime(self.root.parent / leaf)
+
 
 @dataclass(frozen=True, slots=True)
 class PrivilegeSshLease:
@@ -600,7 +607,12 @@ def _runtime_creation_lock(parent: Path) -> Generator[None]:
     except OSError as error:
         raise PrivilegeSshError("privilege SSH runtime parent cannot be locked") from error
     try:
-        flock(descriptor, LOCK_EX)
+        try:
+            flock(descriptor, LOCK_EX | LOCK_NB)
+        except BlockingIOError as error:
+            raise PrivilegeSshError("privilege SSH runtime parent is busy; retry") from error
+        except OSError as error:
+            raise PrivilegeSshError("privilege SSH runtime parent lock failed") from error
         try:
             yield
         finally:
@@ -806,27 +818,28 @@ def open_master(
         raise ColdPrivilegeConnection("privilege SSH connection is expired")
     if not math.isfinite(startup_timeout_seconds) or not 0.0 < startup_timeout_seconds <= 120.0:
         raise PrivilegeSshError("privilege SSH startup timeout must be finite and bounded")
-    _validate_runtime_parent(lease.paths, uid)
+    attempt = replace(lease, paths=lease.paths.fresh_attempt())
+    _validate_runtime_parent(attempt.paths, uid)
     master_environment = _master_environment(environment)
-    created = create_private_runtime(paths=lease.paths, host=lease.host, uid=uid)
+    created = create_private_runtime(paths=attempt.paths, host=attempt.host, uid=uid)
     try:
-        owner_pid = starter.start(master_argv(lease=lease, ssh=ssh), environment=master_environment)
+        owner_pid = starter.start(master_argv(lease=attempt, ssh=ssh), environment=master_environment)
     except (OSError, PrivilegeSshError) as error:
         raise ColdPrivilegeConnection("could not open the dedicated privilege SSH connection") from error
-    startup_deadline = min(lease.deadline_monotonic, started_at + startup_timeout_seconds)
+    startup_deadline = min(attempt.deadline_monotonic, started_at + startup_timeout_seconds)
     while True:
         now = clock()
         owner = inspector.inspect_process(owner_pid)
         if owner is None or owner.pid != owner_pid or owner.uid != uid:
             raise ColdPrivilegeConnection("dedicated privilege SSH master stopped before becoming ready")
-        if not math.isfinite(now) or now >= lease.deadline_monotonic:
+        if not math.isfinite(now) or now >= attempt.deadline_monotonic:
             starter.stop(owner)
             raise ColdPrivilegeConnection("privilege SSH connection expired while starting")
         if now >= startup_deadline:
             starter.stop(owner)
             raise ColdPrivilegeConnection("dedicated privilege SSH master did not become ready")
         try:
-            bound = lease.bind_master(inspector=inspector, uid=uid, owner_pid=owner_pid)
+            bound = attempt.bind_master(inspector=inspector, uid=uid, owner_pid=owner_pid)
         except (LookupError, PrivilegeSshError):
             sleep(0.05)
             continue
