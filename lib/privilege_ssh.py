@@ -28,6 +28,7 @@ if TYPE_CHECKING:
 
 
 MAX_LIFETIME_SECONDS = 86_400
+_REAPER_READY_TIMEOUT_SECONDS = 2.0
 _HOST = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,252}\Z")
 _PUBLIC_KEY = re.compile(r"ssh-(?:ed25519|rsa) [A-Za-z0-9+/=]{16,}(?: [ -~]{1,120})?\Z")
 _FINGERPRINT = re.compile(r"SHA256:[A-Za-z0-9+/]{43}\Z")
@@ -231,6 +232,7 @@ def _terminate_verified_process(owner: ProcessEntry) -> bool:
 _REAPER_PROGRAM = r"""
 import json
 import os
+import select
 import signal
 import stat
 import sys
@@ -265,57 +267,58 @@ def same(path, device, inode, kind):
         return False
     return stat.S_ISSOCK(metadata.st_mode) if kind == "socket" else stat.S_ISREG(metadata.st_mode)
 
-def verified_pidfd():
+def exited(descriptor, timeout):
     try:
-        descriptor = os.pidfd_open(spec["pid"])
+        readable, _, _ = select.select([descriptor], [], [], timeout)
     except (AttributeError, OSError):
-        return None
-    if process_matches():
-        return descriptor
-    os.close(descriptor)
-    return None
-
-def stop_master(signum):
-    descriptor = verified_pidfd()
-    if descriptor is None:
         return False
+    return bool(readable)
+
+def send(descriptor, signum):
     try:
         signal.pidfd_send_signal(descriptor, signum)
     except (AttributeError, OSError, ProcessLookupError):
         return False
-    finally:
-        os.close(descriptor)
     return True
 
-while time.monotonic() < spec["deadline"]:
-    time.sleep(min(spec["deadline"] - time.monotonic(), 1.0))
-if process_matches() and not stop_master(signal.SIGTERM):
-    sys.exit(1)
-for _ in range(100):
-    if not process_matches():
-        break
-    time.sleep(0.05)
-if process_matches() and not stop_master(signal.SIGKILL):
-    sys.exit(1)
-for _ in range(100):
-    if not process_matches():
-        break
-    time.sleep(0.05)
-if process_matches():
-    sys.exit(1)
-control = spec["control"]
-if same(control["path"], control["device"], control["inode"], "socket"):
-    os.unlink(control["path"])
-for entry in reversed(spec["files"]):
-    if same(entry["path"], entry["device"], entry["inode"], "regular"):
-        os.unlink(entry["path"])
-root = spec["root"]
 try:
-    metadata = os.lstat(root["path"])
-    if stat.S_ISDIR(metadata.st_mode) and (metadata.st_dev, metadata.st_ino) == (root["device"], root["inode"]):
-        os.rmdir(root["path"])
-except OSError:
+    descriptor = os.pidfd_open(spec["pid"])
+except (AttributeError, OSError):
     sys.exit(1)
+try:
+    if not process_matches():
+        sys.exit(1)
+    try:
+        os.write(spec["ready_fd"], b"1")
+    except (KeyError, OSError):
+        sys.exit(1)
+    try:
+        os.close(spec["ready_fd"])
+    except OSError:
+        sys.exit(1)
+    while time.monotonic() < spec["deadline"]:
+        time.sleep(min(spec["deadline"] - time.monotonic(), 1.0))
+    if not exited(descriptor, 0.0):
+        if not send(descriptor, signal.SIGTERM):
+            sys.exit(1)
+        if not exited(descriptor, 5.0):
+            if not send(descriptor, signal.SIGKILL) or not exited(descriptor, 5.0):
+                sys.exit(1)
+    control = spec["control"]
+    if same(control["path"], control["device"], control["inode"], "socket"):
+        os.unlink(control["path"])
+    for entry in reversed(spec["files"]):
+        if same(entry["path"], entry["device"], entry["inode"], "regular"):
+            os.unlink(entry["path"])
+    root = spec["root"]
+    try:
+        metadata = os.lstat(root["path"])
+        if stat.S_ISDIR(metadata.st_mode) and (metadata.st_dev, metadata.st_ino) == (root["device"], root["inode"]):
+            os.rmdir(root["path"])
+    except OSError:
+        sys.exit(1)
+finally:
+    os.close(descriptor)
 """
 
 
@@ -345,11 +348,16 @@ class ProcessMasterReaper:
         executable = Path(sys.executable)
         if not executable.is_absolute():
             raise PrivilegeSshError("reaper requires an absolute Python executable")
+        try:
+            readiness_reader, readiness_writer = os.pipe2(os.O_CLOEXEC)
+        except OSError as error:
+            raise ColdPrivilegeConnection("could not create the privilege SSH reaper readiness channel") from error
         payload = {
             "pid": owner.pid,
             "start": owner.start_time,
             "uid": uid,
             "deadline": lease.deadline_monotonic,
+            "ready_fd": readiness_writer,
             "root": _runtime_object(lease.paths.root, created.root),
             "files": [_runtime_object(path, entry) for path, entry in created.files],
             "control": {
@@ -367,9 +375,21 @@ class ProcessMasterReaper:
                 env={"PATH": "/usr/bin:/bin"},
                 start_new_session=True,
                 close_fds=True,
+                pass_fds=(readiness_writer,),
             )
         except OSError as error:
+            os.close(readiness_reader)
+            os.close(readiness_writer)
             raise ColdPrivilegeConnection("could not start the privilege SSH deadline reaper") from error
+        os.close(readiness_writer)
+        try:
+            ready, _, _ = select.select([readiness_reader], [], [], _REAPER_READY_TIMEOUT_SECONDS)
+            if not ready or os.read(readiness_reader, 1) != b"1":
+                raise ColdPrivilegeConnection("privilege SSH deadline reaper did not retain a verified pidfd")
+        except OSError as error:
+            raise ColdPrivilegeConnection("could not read the privilege SSH reaper readiness channel") from error
+        finally:
+            os.close(readiness_reader)
 
 
 def _host_text(value: str, label: str) -> str:

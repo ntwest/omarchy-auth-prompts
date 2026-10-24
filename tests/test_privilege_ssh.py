@@ -6,6 +6,7 @@ import base64
 import hashlib
 import json
 import os
+import signal
 import socket
 import struct
 import subprocess
@@ -1007,6 +1008,190 @@ exec(ssh._REAPER_PROGRAM, {"__name__": "__main__"})
         assert completed.returncode == 1
         assert master.poll() is None
         assert paths.root.exists()
+    finally:
+        listener.close()
+        if master.poll() is None:
+            master.kill()
+            master.wait(timeout=3)
+
+
+def test_process_reaper_requires_a_verified_pidfd_readiness_handshake(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = _Clock()
+    lease, runtime = _bound_lease(clock)
+    created = module.CreatedRuntime(
+        root=runtime.entries[lease.paths.root],
+        files=tuple(
+            (path, runtime.entries[path])
+            for path in (lease.paths.identity, lease.paths.config, lease.paths.known_hosts)
+        ),
+    )
+    monkeypatch.setattr(module, "_REAPER_PROGRAM", "import time\ntime.sleep(0.2)\n")
+    monkeypatch.setattr(module, "_REAPER_READY_TIMEOUT_SECONDS", 0.05, raising=False)
+
+    assert lease.owner is not None
+    with pytest.raises(module.ColdPrivilegeConnection):
+        module.ProcessMasterReaper().arm(
+            lease=lease,
+            owner=lease.owner,
+            created=created,
+            clock=clock.monotonic,
+            inspector=runtime,
+            uid=1000,
+            starter=_StalledStarter(),
+        )
+
+
+def test_open_master_cleans_up_when_the_reaper_misses_its_readiness_handshake(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runtime_parent = tmp_path / "runtime"
+    runtime_parent.mkdir(mode=0o700)
+    runtime_parent.chmod(0o700)
+    paths = module.PrivilegeSshPaths.for_runtime(runtime_parent / "privilege-master")
+    lease = module.PrivilegeSshLease.open(
+        paths=paths,
+        host=_enrollment(_security_key_handle(tmp_path)),
+        now=1_000.0,
+        lifetime_seconds=600,
+    )
+    starter = _SocketStarter(paths.control)
+    monkeypatch.setattr(module, "_REAPER_PROGRAM", "import time\ntime.sleep(0.2)\n")
+    monkeypatch.setattr(module, "_REAPER_READY_TIMEOUT_SECONDS", 0.05)
+
+    with pytest.raises(module.ColdPrivilegeConnection):
+        module.open_master(
+            lease=lease,
+            clock=lambda: 1_000.0,
+            inspector=module.LocalRuntimeInspector(),
+            uid=os.getuid(),
+            starter=starter,
+            ssh="/usr/bin/ssh",
+            environment={"SSH_ASKPASS": "/home/ntw/.local/bin/omarchy-ssh-askpass"},
+            sleep=lambda _seconds: None,
+        )
+
+    assert starter.stopped == [os.getpid()]
+    assert not paths.root.exists()
+    assert starter.listener is not None
+    starter.listener.close()
+
+
+@pytest.mark.parametrize("exit_after", [signal.SIGTERM, signal.SIGKILL])
+def test_reaper_retains_one_pidfd_until_the_master_exit_is_observed(
+    tmp_path: Path, exit_after: signal.Signals
+) -> None:
+    runtime_parent = tmp_path / "runtime"
+    runtime_parent.mkdir(mode=0o700)
+    runtime_parent.chmod(0o700)
+    paths = module.PrivilegeSshPaths.for_runtime(runtime_parent / "privilege-master")
+    paths.root.mkdir(mode=0o700)
+    for path in (paths.config, paths.known_hosts, paths.identity):
+        path.write_bytes(b"fixture")
+        path.chmod(0o600)
+    listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    listener.bind(str(paths.control))
+    paths.control.chmod(0o600)
+    master = subprocess.Popen(["/usr/bin/sleep", "30"], stdin=subprocess.DEVNULL)
+    inspector = module.LocalRuntimeInspector()
+    try:
+        owner = inspector.inspect_process(master.pid)
+        assert owner is not None
+        control = inspector.inspect(paths.control)
+        created = module.CreatedRuntime(
+            root=inspector.inspect(paths.root),
+            files=tuple(
+                (path, inspector.inspect(path))
+                for path in (paths.config, paths.known_hosts, paths.identity)
+            ),
+        )
+        payload = {
+            "pid": owner.pid,
+            "start": owner.start_time,
+            "uid": owner.uid,
+            "deadline": time.monotonic() - 0.01,
+            "root": _runtime_payload(paths.root, created.root),
+            "files": [_runtime_payload(path, entry) for path, entry in created.files],
+            "control": {
+                "path": str(paths.control),
+                "device": control.device,
+                "inode": control.inode,
+            },
+        }
+        driver = """
+import json
+import os
+import signal
+import sys
+
+sys.path.insert(0, sys.argv[1])
+import privilege_ssh as ssh
+
+spec = json.loads(sys.argv[2])
+exit_after = int(sys.argv[3])
+ready_reader, ready_writer = os.pipe()
+spec["ready_fd"] = ready_writer
+pidfds = []
+signals = []
+exited = False
+
+def fake_pidfd(pid, flags=0):
+    descriptor = os.open("/dev/null", os.O_RDONLY)
+    pidfds.append(descriptor)
+    return descriptor
+
+def fake_signal(descriptor, signum, siginfo=None, flags=0):
+    global exited
+    signals.append((descriptor, int(signum)))
+    if int(signum) == exit_after:
+        exited = True
+
+def fake_select(readers, writers, errors, timeout=None):
+    if exited and readers:
+        return (readers, [], [])
+    return ([], [], [])
+
+os.pidfd_open = fake_pidfd
+os.kill = lambda pid, signum: None
+signal.pidfd_send_signal = fake_signal
+sys.modules["select"].select = fake_select
+sys.argv = ["reaper", json.dumps(spec)]
+exec(ssh._REAPER_PROGRAM, {"__name__": "__main__"})
+os.close(ready_reader)
+print(json.dumps({"pidfds": pidfds, "signals": signals}))
+"""
+        completed = subprocess.run(
+            [
+                sys.executable,
+                "-I",
+                "-c",
+                driver,
+                str(Path(__file__).parent.parent / "lib"),
+                json.dumps(payload),
+                str(int(exit_after)),
+            ],
+            check=False,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=3,
+        )
+
+        assert completed.returncode == 0, completed.stderr
+        observed = json.loads(completed.stdout)
+        assert len(observed["pidfds"]) == 1
+        expected_signals = (
+            [[observed["pidfds"][0], int(signal.SIGTERM)]]
+            if exit_after == signal.SIGTERM
+            else [
+                [observed["pidfds"][0], int(signal.SIGTERM)],
+                [observed["pidfds"][0], int(signal.SIGKILL)],
+            ]
+        )
+        assert observed["signals"] == expected_signals
+        assert not paths.root.exists()
+        assert master.poll() is None
     finally:
         listener.close()
         if master.poll() is None:
