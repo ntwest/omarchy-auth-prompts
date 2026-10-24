@@ -417,6 +417,28 @@ auto TargetController::tick() -> Result<TargetControllerState> {
     return state_;
 }
 
+auto TargetController::cancel_for_reply() -> Result<TargetControllerState> {
+    if (state_ == TargetControllerState::precommit || state_ == TargetControllerState::cancelling) {
+        const auto cancelled = cancel_precommit();
+        if (!cancelled.has_value()) {
+            return std::unexpected{cancelled.error()};
+        }
+    } else if (state_ == TargetControllerState::committed) {
+        const auto current = tick();
+        if (!current.has_value()) {
+            return std::unexpected{current.error()};
+        }
+    }
+    return state_;
+}
+
+auto TargetController::ready_for_terminal_cleanup() const noexcept -> bool {
+    const bool terminal = state_ == TargetControllerState::cancelled ||
+                          state_ == TargetControllerState::finished ||
+                          state_ == TargetControllerState::unknown;
+    return terminal && (relay_lost() || std::chrono::steady_clock::now() >= deadline_);
+}
+
 auto TargetController::begin_commit(const TargetControllerSeatFreshness &freshness,
                                     TargetControllerCommitter &committer)
     -> Result<ExecutionResult> {

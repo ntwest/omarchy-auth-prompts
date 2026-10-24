@@ -155,6 +155,13 @@ class TargetController final {
     [[nodiscard]] auto bind_precommit_sources() -> Result<void>;
     // Checks loss and expiry without blocking. A precommit loss cancels the held job.
     [[nodiscard]] auto tick() -> Result<TargetControllerState>;
+    // Cancels a held job without revoking the relay. The broker sends the signed result before
+    // tick()/close() performs terminal cleanup on the next event-loop turn.
+    [[nodiscard]] auto cancel_for_reply() -> Result<TargetControllerState>;
+    // Terminal cleanup waits for the scoped relay to release its stream after reading a result,
+    // or for the original bounded scope deadline. A queued local socket reply alone is not an
+    // acknowledgement that the relay received it.
+    [[nodiscard]] auto ready_for_terminal_cleanup() const noexcept -> bool;
     // The freshness check and committer run as one single-threaded controller transition. No
     // tick(), cancellation callback, or seat observation callback may interleave this call.
     [[nodiscard]] auto begin_commit(const TargetControllerSeatFreshness &freshness,

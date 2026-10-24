@@ -1013,9 +1013,8 @@ class EnabledStatusRuntimeFixture final {
         cancel_response.has_value()
             ? std::get_if<privilege::TargetExchangeWireRefusal>(&*cancel_response)
             : nullptr;
-    if (!check(cancel_refusal != nullptr &&
-                   cancel_refusal->error == privilege::Error::unsupported_operation,
-               "target cancel is unavailable without a root result signer") ||
+    if (!check(cancel_refusal != nullptr && cancel_refusal->error == privilege::Error::denied,
+               "target cancel denies without root policy and result signer") ||
         !check(write_packet(client.get(), active_result), "target active-result sends") ||
         !check((*server)->serve_request().has_value(),
                "target active-result receives an explicit refusal")) {

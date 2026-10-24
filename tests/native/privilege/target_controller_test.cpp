@@ -287,6 +287,58 @@ class RelayFixture final {
                  "controller binds a live precommit source exactly once");
 }
 
+[[nodiscard]] auto cancellation_keeps_controller_open_for_reply() -> bool {
+    auto relay = RelayFixture::create();
+    Operations operations;
+    if (!relay.has_value()) {
+        return false;
+    }
+    const auto controller = create_controller(
+        **relay, operations, std::chrono::steady_clock::now() + std::chrono::seconds{1});
+    if (!controller.has_value() || !(*controller)->bind_precommit_sources().has_value()) {
+        return false;
+    }
+    const auto cancelled = (*controller)->cancel_for_reply();
+    const auto retained = (*controller)->tick();
+    const bool reply_window_open = !(*controller)->ready_for_terminal_cleanup();
+    (*relay)->close_input_peer();
+    const bool released_after_disconnect = (*controller)->ready_for_terminal_cleanup();
+    const auto closed = (*controller)->close();
+    return check(
+        cancelled.has_value() && *cancelled == privilege::TargetControllerState::cancelled &&
+            retained.has_value() && *retained == privilege::TargetControllerState::cancelled &&
+            reply_window_open && released_after_disconnect && closed.has_value() &&
+            operations.cancel_calls == 1U,
+        "cancelled job keeps relay alive until its stream disconnects");
+}
+
+[[nodiscard]] auto cancellation_racing_commit_reports_possible_execution() -> bool {
+    auto relay = RelayFixture::create();
+    Operations operations;
+    const auto job = owned_job();
+    operations.cancel_result = execution_result(job.request_id, privilege::Committed{});
+    operations.poll_result =
+        execution_result(job.request_id, privilege::Finished{privilege::Exited{.status = 0}});
+    if (!relay.has_value()) {
+        return false;
+    }
+    const auto controller = create_controller(
+        **relay, operations, std::chrono::steady_clock::now() + std::chrono::seconds{1});
+    if (!controller.has_value() || !(*controller)->bind_precommit_sources().has_value()) {
+        return false;
+    }
+    const auto cancelled = (*controller)->cancel_for_reply();
+    const bool still_open = !(*controller)->ready_for_terminal_cleanup();
+    const auto polled = (*controller)->tick();
+    (*relay)->close_input_peer();
+    const auto closed = (*controller)->close();
+    return check(cancelled.has_value() &&
+                     *cancelled == privilege::TargetControllerState::committed && still_open &&
+                     polled.has_value() && *polled == privilege::TargetControllerState::finished &&
+                     closed.has_value() && operations.cancel_calls == 1U,
+                 "cancel racing commitment never reports not-started");
+}
+
 [[nodiscard]] auto bind_failure_cancels_exact_held_job() -> bool {
     auto relay = RelayFixture::create();
     Operations operations;
@@ -518,7 +570,9 @@ class RelayFixture final {
 } // namespace
 
 auto main() -> int {
-    return binds_sources_once() && bind_failure_cancels_exact_held_job() &&
+    return binds_sources_once() && cancellation_keeps_controller_open_for_reply() &&
+                   cancellation_racing_commit_reports_possible_execution() &&
+                   bind_failure_cancels_exact_held_job() &&
                    cancellation_before_create_is_retryable() && relay_loss_cancels_precommit() &&
                    expiry_retries_failed_cancellation() &&
                    committed_job_never_regresses_to_not_started() &&

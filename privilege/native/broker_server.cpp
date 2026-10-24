@@ -356,6 +356,18 @@ class BoundSocketPath final {
     }
 }
 
+[[nodiscard]] auto reportable_target_state(const TargetControllerState state,
+                                           const ExecutionOutcome &outcome) -> bool {
+    if (state == TargetControllerState::cancelled) {
+        return std::holds_alternative<NotStarted>(outcome);
+    }
+    if (state == TargetControllerState::committed || state == TargetControllerState::finished) {
+        return std::holds_alternative<Committed>(outcome) ||
+               std::holds_alternative<Finished>(outcome);
+    }
+    return state == TargetControllerState::unknown && std::holds_alternative<Unknown>(outcome);
+}
+
 } // namespace
 
 struct BrokerStatusServer::Impl final {
@@ -458,6 +470,10 @@ struct BrokerStatusServer::Impl final {
             if (state == TargetControllerState::precommit ||
                 state == TargetControllerState::cancelling ||
                 state == TargetControllerState::committed) {
+                ++found;
+                continue;
+            }
+            if (!controller.ready_for_terminal_cleanup()) {
                 ++found;
                 continue;
             }
@@ -763,7 +779,8 @@ struct BrokerStatusServer::Impl final {
             RequesterStatusProofWireSuccess{.proof = *proof});
     }
 
-    [[nodiscard]] auto active_target_result(KernelPeer &peer, const RequestId &request_id) const
+    [[nodiscard]] auto target_result(KernelPeer &peer, const RequestId &request_id,
+                                     const TargetExchangeOperation operation)
         -> Result<SignedTargetExecutionResult> {
         if (broker == nullptr || policy == nullptr || outcomes == nullptr ||
             target_result_crypto == nullptr || !has_current_policy_and_authority()) {
@@ -781,7 +798,7 @@ struct BrokerStatusServer::Impl final {
         if (!retained_challenge.has_value()) {
             return std::unexpected{Error::denied};
         }
-        const TargetController &controller = *found->second.controller;
+        TargetController &controller = *found->second.controller;
         const OwnedJob &job = controller.job();
         const SignedChallengeV2 &challenge = *retained_challenge;
         if (job.request_id.value != request_id.value ||
@@ -796,6 +813,18 @@ struct BrokerStatusServer::Impl final {
             enrollment->target_broker.pinned_key != challenge.signer.pinned_key) {
             return std::unexpected{Error::denied};
         }
+        if (operation == TargetExchangeOperation::cancel) {
+            // Keep the relay alive until the signed response is sent. Terminal cleanup follows
+            // on the next event-loop turn, including when durable cancellation needs a retry.
+            const auto cancelled = controller.cancel_for_reply();
+            if (!cancelled.has_value() &&
+                (controller.state() == TargetControllerState::precommit ||
+                 controller.state() == TargetControllerState::cancelling)) {
+                return std::unexpected{cancelled.error()};
+            }
+        } else if (operation != TargetExchangeOperation::active_result) {
+            return std::unexpected{Error::invalid_input};
+        }
         const TargetControllerState state = controller.state();
         if (state == TargetControllerState::precommit ||
             state == TargetControllerState::cancelling) {
@@ -805,26 +834,17 @@ struct BrokerStatusServer::Impl final {
         if (!execution.has_value()) {
             return std::unexpected{execution.error()};
         }
-        const bool cancelled = state == TargetControllerState::cancelled &&
-                               std::holds_alternative<NotStarted>(execution->outcome);
-        const bool started = (state == TargetControllerState::committed ||
-                              state == TargetControllerState::finished) &&
-                             (std::holds_alternative<Committed>(execution->outcome) ||
-                              std::holds_alternative<Finished>(execution->outcome));
-        const bool unknown = state == TargetControllerState::unknown &&
-                             std::holds_alternative<Unknown>(execution->outcome);
-        if (!cancelled && !started && !unknown) {
+        if (!reportable_target_state(state, execution->outcome)) {
             return std::unexpected{Error::unavailable};
         }
-        const auto result = target_execution_result_for_challenge(
-            TargetExchangeOperation::active_result, challenge, *execution);
+        const auto result = target_execution_result_for_challenge(operation, challenge, *execution);
         return result.has_value()
                    ? target_result_crypto->sign_target_result(*result, enrollment->target_broker)
                    : Result<SignedTargetExecutionResult>{std::unexpected{result.error()}};
     }
 
     [[nodiscard]] auto serve_target_exchange(BrokerStatusServer &server, KernelPeer &peer,
-                                             const ByteView input) const -> Result<Bytes> {
+                                             const ByteView input) -> Result<Bytes> {
         const TargetExchangePacketMetadata metadata{
             .received_file_descriptors = peer.transferred_descriptor_count(),
             .packet_truncated = false,
@@ -852,9 +872,23 @@ struct BrokerStatusServer::Impl final {
                 },
             });
         }
+        if (const auto *const cancel = std::get_if<TargetCancelWireRequest>(&*request);
+            cancel != nullptr) {
+            const auto result =
+                target_result(peer, cancel->request_id, TargetExchangeOperation::cancel);
+            return result.has_value()
+                       ? encode_target_exchange_wire_response(
+                             TargetExchangeWireResponse{TargetCancelWireSuccess{.result = *result}})
+                       : encode_target_exchange_wire_response(
+                             TargetExchangeWireResponse{TargetExchangeWireRefusal{
+                                 .operation = TargetExchangeOperation::cancel,
+                                 .error = result.error(),
+                             }});
+        }
         if (const auto *const active = std::get_if<TargetActiveResultWireRequest>(&*request);
             active != nullptr) {
-            const auto result = active_target_result(peer, active->request_id);
+            const auto result =
+                target_result(peer, active->request_id, TargetExchangeOperation::active_result);
             return result.has_value()
                        ? encode_target_exchange_wire_response(TargetExchangeWireResponse{
                              TargetActiveResultWireSuccess{.result = *result}})
@@ -864,19 +898,14 @@ struct BrokerStatusServer::Impl final {
                                  .error = result.error(),
                              }});
         }
-        TargetExchangeOperation operation{TargetExchangeOperation::active_result};
-        if (std::holds_alternative<TargetApproveWireRequest>(*request)) {
-            operation = TargetExchangeOperation::approve;
-        } else if (std::holds_alternative<TargetCancelWireRequest>(*request)) {
-            operation = TargetExchangeOperation::cancel;
-        } else {
+        if (!std::holds_alternative<TargetApproveWireRequest>(*request)) {
             return std::unexpected{Error::invalid_input};
         }
-        // Approval and cancellation remain closed until their root-owned verifier and
-        // controller transitions are connected.
+        // Approval remains closed until the root-owned verifier and seat observation are
+        // connected to this held controller.
         return encode_target_exchange_wire_response(TargetExchangeWireResponse{
             TargetExchangeWireRefusal{
-                .operation = operation,
+                .operation = TargetExchangeOperation::approve,
                 .error = Error::unsupported_operation,
             },
         });
