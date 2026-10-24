@@ -73,6 +73,9 @@ def build_open_envelope(
         or _FINGERPRINT.fullmatch(context.key_fingerprint) is None
         or any(not _safe_label(label) for label in
                (context.requester, context.target, context.seat))
+        or not 1 <= len(context.argv_bytes) <= 64
+        or not context.argv_bytes[0]
+        or any(len(argument) > 4096 for argument in context.argv_bytes)
     ):
         raise PopupProtocolError("privilege context cannot be presented")
     try:

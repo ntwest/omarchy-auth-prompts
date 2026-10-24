@@ -61,6 +61,9 @@ def test_verified_context_builds_card_accepted_by_real_ui_models() -> None:
     [
         (replace(_context(), selected_key="unknown"), 20.0),
         (replace(_context(), request_id="short"), 20.0),
+        (replace(_context(), argv_bytes=(b"/bin/id",) * 65), 20.0),
+        (replace(_context(), argv_bytes=(b"/bin/id", b"x" * 4097)), 20.0),
+        (replace(_context(), argv_bytes=(b"", b"-u")), 20.0),
         (_context(), 120.0),
     ],
 )
