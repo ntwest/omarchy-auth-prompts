@@ -15,8 +15,7 @@ from privilege_install import PrivilegeBundleError, stage_privilege_bundle
 import install
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
-    from os import PathLike
+    from collections.abc import Callable, Mapping
 
 
 def _digest(value: bytes) -> str:
@@ -243,19 +242,16 @@ def test_stage_copies_validated_manifest_bytes_after_source_swaps(
     bundle = _bundle(tmp_path)
     _trust_fixture(monkeypatch, bundle)
     validated_manifest = (bundle / "manifest.json").read_bytes()
-    copyfile = privilege_install.shutil.copyfile
 
-    def replace_source_manifest(
-        source: str | PathLike[str], target: str | PathLike[str], *, follow_symlinks: bool = True,
-    ) -> str:
-        if Path(source) == bundle / "manifest.json":
-            (bundle / "manifest.json").write_bytes(validated_manifest + b" ")
-        return str(copyfile(source, target, follow_symlinks=follow_symlinks))
+    def mutate_source_manifest(source: Path, _artifacts: Mapping[str, privilege_install.Artifact]) -> None:
+        assert source == bundle
+        (source / "manifest.json").write_bytes(validated_manifest + b" ")
 
-    monkeypatch.setattr(privilege_install.shutil, "copyfile", replace_source_manifest)
+    monkeypatch.setattr(privilege_install, "_check_semantic_artifacts", mutate_source_manifest)
 
     staged = stage_privilege_bundle(tmp_path / "release/privilege/inactive", bundle)
 
+    assert (bundle / "manifest.json").read_bytes() != validated_manifest
     assert (staged.destination / "manifest.json").read_bytes() == validated_manifest
 
 
