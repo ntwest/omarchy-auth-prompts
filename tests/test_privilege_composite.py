@@ -426,6 +426,9 @@ def test_composite_report_explicitly_maps_pid_reuse_and_limits() -> None:
     assert pid_reuse.suite == "scope-attacks"
     assert pid_reuse.observed_check == "stale_pidfd_cannot_impersonate_scope"
     assert "numeric PID reuse" in pid_reuse.interpretation
+    committed = coverage["committed_result_never_becomes_not_started"]
+    assert committed.suite == "authority-one"
+    assert committed.observed_check == "committed_result_never_becomes_not_started"
     common = {
         "image_sha256": "4" * 64,
         "guest_source_sha256": "5" * 64,
@@ -443,6 +446,26 @@ def test_composite_report_explicitly_maps_pid_reuse_and_limits() -> None:
     assert any("not an integrated full-authority guest run" in limit for limit in output["limits"])
     with pytest.raises(ValidationError, match="incomplete"):
         CompositeProof("a" * 40, snapshots[1:], coverage, common).to_json()
+
+
+def test_composite_coverage_rejects_an_unexpected_second_commitment_source() -> None:
+    """The generic scope outcome record cannot hide a second authority commitment claim."""
+    snapshots = tuple(
+        SuiteSnapshot(
+            suite,
+            tuple(sorted(
+                (*COMPOSITE_SUITE_CHECKS[suite], "committed_result_never_becomes_not_started")
+                if suite == "authority-callbacks" else COMPOSITE_SUITE_CHECKS[suite]
+            )),
+            "0" * 64,
+            "1" * 64,
+            "2" * 64,
+            "3" * 64,
+        )
+        for suite in COMPOSITE_SUITES
+    )
+    with pytest.raises(ValidationError, match="unexpected evidence suite"):
+        authority_coverage(snapshots)
 
 
 def _crypto_fixture(tmp_path: Path) -> tuple[Path, ProofSuiteInputs, Path, Path]:

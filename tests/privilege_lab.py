@@ -1256,6 +1256,12 @@ _PID_REUSE_INTERPRETATION = (
     "while a live grandchild remained remote. This is the observed scope-side meaning "
     "of the full-authority pid_reuse_refused requirement."
 )
+_AUTHORITY_COVERAGE_CANONICAL_SUITES = {
+    "committed_result_never_becomes_not_started": "authority-one",
+}
+_AUTHORITY_COVERAGE_SECONDARY_SUITES = {
+    "committed_result_never_becomes_not_started": frozenset({"scope"}),
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -1428,6 +1434,13 @@ def _authority_coverage(snapshots: tuple[SuiteSnapshot, ...]) -> dict[str, Cover
     for snapshot in snapshots:
         for check in snapshot.checks:
             if check in _AUTHORITY_CHECKS:
+                canonical_suite = _AUTHORITY_COVERAGE_CANONICAL_SUITES.get(check)
+                if canonical_suite is not None and snapshot.suite != canonical_suite:
+                    if snapshot.suite in _AUTHORITY_COVERAGE_SECONDARY_SUITES[check]:
+                        continue
+                    raise ValidationError(
+                        f"authority requirement has an unexpected evidence suite: {check}"
+                    )
                 if check in coverage:
                     raise ValidationError(f"authority requirement has duplicate evidence: {check}")
                 coverage[check] = CoveredAuthorityCheck(snapshot.suite, check)
