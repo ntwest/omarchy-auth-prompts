@@ -209,6 +209,50 @@ def test_unknown_enrolled_key_fingerprint_refuses_before_popup_or_pin() -> None:
     assert signer.calls == []
 
 
+def test_injected_trusted_roster_label_is_shown_instead_of_a_hardcoded_label() -> None:
+    """The card's human key label comes from the reviewed local roster, not the challenge."""
+    module = _seat_module()
+    popup = _Popup()
+    signer = _Signer()
+    replacement_roster = _TrustedRoster(entries=((b"SHA256:fixture-0406", "0407"),))
+    controller = _controller(
+        module,
+        clock=_Clock(),
+        popup=popup,
+        signer=signer,
+        turns=_Turns(),
+        roster=replacement_roster,
+    )
+
+    controller.run(_challenge())
+
+    assert len(popup.contexts) == 1
+    context = popup.contexts[0]
+    assert isinstance(context, _CardContext)
+    assert context.selected_key == "0407"
+    assert context.key_fingerprint == "SHA256:fixture-0406"
+
+
+def test_empty_trusted_roster_refuses_before_popup_or_pin() -> None:
+    """An installed feature without an enrolled key mapping fails closed instead of guessing a label."""
+    module = _seat_module()
+    popup = _Popup()
+    signer = _Signer()
+    controller = _controller(
+        module,
+        clock=_Clock(),
+        popup=popup,
+        signer=signer,
+        turns=_Turns(),
+        roster=_TrustedRoster(entries=()),
+    )
+
+    with pytest.raises(module.UnknownEnrolledKey):
+        controller.run(_challenge())
+    assert popup.contexts == []
+    assert signer.calls == []
+
+
 def test_unknown_or_locked_seat_refuses_before_popup_or_signer() -> None:
     """Both a known lock and an uncertain lock state are fail-closed before PIN entry."""
     module = _seat_module()
