@@ -294,6 +294,7 @@ stage_native_from_seed() {
     else
         install --mode 0755 "$seed_mount/scope-suite" /usr/local/libexec/privilege_scope_suite
         install --mode 0755 "$seed_mount/outcomes-test" /usr/local/libexec/privilege_outcomes_test
+        install --mode 0755 "$seed_mount/requester-submissions-test" /usr/local/libexec/privilege_requester_submissions_test
     fi
     if [[ $suite == authority || $suite == authority-one ]]; then
         install --mode 0755 "$seed_mount/authority-suite" /usr/local/libexec/privilege_authority_suite
@@ -329,7 +330,7 @@ stage_native_from_seed() {
 native_verify_installed() {
     local suite=$1 name path expected actual
     local manifest="/run/omarchy-privilege-lab-$suite-seed.sha256"
-    local names=(guest-run.sh scope-suite outcomes-test)
+    local names=(guest-run.sh scope-suite outcomes-test requester-submissions-test)
     if [[ $suite == scope-attacks ]]; then
         names=(guest-run.sh scope-suite)
     elif [[ $suite == authority-callbacks ]]; then
@@ -355,6 +356,7 @@ native_verify_installed() {
             guest-run.sh) path=/usr/local/libexec/omarchy-privilege-lab-guest ;;
             scope-suite) path=/usr/local/libexec/privilege_scope_suite ;;
             outcomes-test) path=/usr/local/libexec/privilege_outcomes_test ;;
+            requester-submissions-test) path=/usr/local/libexec/privilege_requester_submissions_test ;;
             authority-suite) path=/usr/local/libexec/privilege_authority_suite ;;
             callback-suite) path=/usr/local/libexec/privilege_callback_suite ;;
             admission-public-blob) path=/var/lib/omarchy-privilege-lab/admission-public-blob ;;
@@ -390,6 +392,8 @@ scope() {
         /usr/local/libexec/privilege_scope_suite run
     run_marked_native_suite outcomes /run/omarchy-privilege-lab/outcomes.log \
         /usr/local/libexec/privilege_outcomes_test --guest
+    run_marked_native_suite requester-submissions /run/omarchy-privilege-lab/requester-submissions.log \
+        /usr/local/libexec/privilege_requester_submissions_test --guest
     emit "scope passed"
 }
 
@@ -642,6 +646,7 @@ lab_relay_native_assertions() {
                 cancel_commit_race_linearized missing_or_corrupt_outcome_is_unknown
             )
             ;;
+        requester-submissions) checks=(requester_submission_ledger) ;;
         authority-callbacks)
             checks=(
                 non_root_response_sender_rejected uid_zero_response_subject_rejected

@@ -125,18 +125,21 @@ scope_input_paths=(
     privilege/lab/arch-boxes.asc privilege/lab/scope_suite.cpp
     privilege/native/scope.hpp privilege/native/scope.cpp
     privilege/native/outcomes.hpp privilege/native/outcomes.cpp
+    privilege/native/requester_submissions.hpp privilege/native/requester_submissions.cpp
     privilege/native/types.hpp privilege/native/CMakeLists.txt
     privilege/native/CMakePresets.json privilege/native/gate.sh
     tests/native/privilege/outcomes_test.cpp
+    tests/native/privilege/requester_submissions_test.cpp
     tests/native/privilege/scope_outcome_marker_test.cpp
     tests/privilege_lab.py tests/test_privilege_scope.py
     .privilege-build/native/privilege_scope_suite
     .privilege-build/native/privilege_outcomes_test
+    .privilege-build/native/privilege_requester_submissions_test
 )
 scope_attacks_input_paths=()
 for scope_attack_path in "${scope_input_paths[@]}"; do
     case $scope_attack_path in
-        tests/native/privilege/outcomes_test.cpp|.privilege-build/native/privilege_outcomes_test) ;;
+        tests/native/privilege/outcomes_test.cpp|.privilege-build/native/privilege_outcomes_test|tests/native/privilege/requester_submissions_test.cpp|.privilege-build/native/privilege_requester_submissions_test) ;;
         *) scope_attacks_input_paths+=("$scope_attack_path") ;;
     esac
 done
@@ -227,12 +230,12 @@ seat_loss_input_paths=("${timing_input_paths[@]}")
 multiple_input_paths=("${seat_loss_input_paths[@]}")
 seat_death_input_paths=("${multiple_input_paths[@]}")
 reverse_input_paths=("${seat_death_input_paths[@]}")
-scope_seed_paths=(guest-run.sh scope-suite outcomes-test)
+scope_seed_paths=(guest-run.sh scope-suite outcomes-test requester-submissions-test)
 scope_attacks_seed_paths=(guest-run.sh scope-suite)
 callback_seed_paths=(guest-run.sh authority-suite callback-suite)
 admission_seed_paths=(guest-run.sh authority-suite policy-suite policy-transition admission-public-blob)
 authority_seed_paths=(
-    guest-run.sh scope-suite outcomes-test authority-suite policy-suite policy-transition
+    guest-run.sh scope-suite outcomes-test requester-submissions-test authority-suite policy-suite policy-transition
     production-verifier production-manifest.json
     production-artifacts.sha256 proof-signer proof-manifest.json proof-artifacts.sha256
     ssh-keygen ssh-sk-helper sk-dummy.so authority-one-sign authority-one-askpass
@@ -259,6 +262,7 @@ scope_stage_pairs=(
     privilege/lab/guest-run.sh\|guest-run.sh
     .privilege-build/native/privilege_scope_suite\|scope-suite
     .privilege-build/native/privilege_outcomes_test\|outcomes-test
+    .privilege-build/native/privilege_requester_submissions_test\|requester-submissions-test
 )
 scope_attacks_stage_pairs=(
     privilege/lab/guest-run.sh\|guest-run.sh

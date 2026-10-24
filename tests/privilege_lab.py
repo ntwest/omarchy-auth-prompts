@@ -1366,7 +1366,9 @@ def _required_composite_inputs(inputs: ProofSuiteInputs) -> None:
         required_seed = {"scope-suite"}
         if inputs.suite == "scope":
             required_source.add(".privilege-build/native/privilege_outcomes_test")
+            required_source.add(".privilege-build/native/privilege_requester_submissions_test")
             required_seed.add("outcomes-test")
+            required_seed.add("requester-submissions-test")
     else:
         required_source = {".privilege-build/native/privilege_authority_suite"}
         required_seed = {"authority-suite"}

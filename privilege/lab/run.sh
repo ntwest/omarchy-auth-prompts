@@ -191,6 +191,7 @@ if [[ $suite == scope || $suite == scope-attacks || $suite == authority || $suit
     else
         cp -- "$build/native/privilege_scope_suite" "$seed_dir/scope-suite"
         cp -- "$build/native/privilege_outcomes_test" "$seed_dir/outcomes-test"
+        cp -- "$build/native/privilege_requester_submissions_test" "$seed_dir/requester-submissions-test"
         cp -- "$lab/guest-run.sh" "$seed_dir/guest-run.sh"
     fi
     lab_verify_staged "$suite" "$input_manifest" "$seed_dir"
@@ -252,11 +253,11 @@ else
                 if [[ $path != guest-run.sh ]]; then local_inputs+=("$seed_dir/$path"); fi
             done
         else
-            local_inputs+=("$seed_dir/scope-suite" "$seed_dir/outcomes-test")
+            local_inputs+=("$seed_dir/scope-suite" "$seed_dir/outcomes-test" "$seed_dir/requester-submissions-test")
         fi
         if [[ $suite == authority || $suite == authority-one ]]; then
             for path in "${authority_seed_paths[@]}"; do
-                if [[ $path != guest-run.sh && $path != scope-suite && $path != outcomes-test ]]; then
+                if [[ $path != guest-run.sh && $path != scope-suite && $path != outcomes-test && $path != requester-submissions-test ]]; then
                     local_inputs+=("$seed_dir/$path")
                 fi
             done
@@ -535,6 +536,7 @@ if [[ $suite == scope || $suite == scope-attacks || $suite == authority || $suit
             uid_and_environment_forgery_refused unauthorized_cgroup_migration_refused
             missing_or_wrong_mode_refuses reparented_descendant_remains_remote
             explicit_closure_restores_local broker_unavailable_never_falls_back
+            requester_submission_ledger
         )
     else
         native_checks+=(

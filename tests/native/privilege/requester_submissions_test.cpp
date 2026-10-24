@@ -25,6 +25,27 @@ namespace {
     return !store.has_value() && store.error() == privilege::Error::denied;
 }
 
+[[nodiscard]] auto emit_guest_marker() -> bool {
+    constexpr int marker_descriptor{3};
+    constexpr std::string_view marker{"OMARCHY_PRIVILEGE_LAB requester_submission_ledger passed\n"};
+    struct stat metadata{};
+    if (::fstat(marker_descriptor, &metadata) != 0 || !S_ISREG(metadata.st_mode) ||
+        metadata.st_uid != 0 || metadata.st_nlink != 0 || (metadata.st_mode & 07777U) != 0600U) {
+        return false;
+    }
+    std::size_t written{};
+    while (written < marker.size()) {
+        const auto count =
+            ::write(marker_descriptor, marker.data() + written, marker.size() - written);
+        if (count <= 0) {
+            return false;
+        }
+        // INVARIANT: a positive write count fits the remaining marker bytes.
+        written += static_cast<std::size_t>(count);
+    }
+    return true;
+}
+
 struct Cleanup final {
     explicit Cleanup(std::filesystem::path path) : path_{std::move(path)} {}
     Cleanup(const Cleanup &) = delete;
@@ -160,7 +181,8 @@ struct Cleanup final {
 
 auto main(const int argc, char *const *const argv) -> int {
     if (argc == 2 && std::string_view{argv[1]} == "--guest") {
-        return ::geteuid() == 0 && guest_case() ? EXIT_SUCCESS : EXIT_FAILURE;
+        return ::geteuid() == 0 && guest_case() && emit_guest_marker() ? EXIT_SUCCESS
+                                                                       : EXIT_FAILURE;
     }
     if (argc != 1) {
         return EXIT_FAILURE;

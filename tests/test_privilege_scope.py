@@ -41,7 +41,7 @@ PROVENANCE = REPO / "privilege/lab/provenance.sh"
 def test_scope_seed_manifest_rejects_binary_mutation(tmp_path: Path) -> None:
     """A staged native binary cannot change after the seed manifest is fixed."""
     (tmp_path / ".nobackup").touch()
-    for name in ("guest-run.sh", "scope-suite", "outcomes-test"):
+    for name in ("guest-run.sh", "scope-suite", "outcomes-test", "requester-submissions-test"):
         (tmp_path / name).write_text(name)
     manifest = tmp_path / "scope-seed.sha256"
     command = (
@@ -144,7 +144,12 @@ def test_scope_and_outcome_fd3_relays_require_exact_native_records(tmp_path: Pat
         "memory_write_attempt_refused",
         "stale_pidfd_cannot_impersonate_scope",
     ]
-    for suite, names in (("outcomes", outcomes.group("checks").split()), ("scope", scope_native_checks)):
+    scope_native_checks.remove("requester_submission_ledger")
+    for suite, names in (
+        ("outcomes", outcomes.group("checks").split()),
+        ("requester-submissions", ["requester_submission_ledger"]),
+        ("scope", scope_native_checks),
+    ):
         marker_file = tmp_path / f"{suite}-markers"
         original = "".join(f"OMARCHY_PRIVILEGE_LAB {name} passed\n" for name in names)
         marker_file.write_text(original)
@@ -329,7 +334,8 @@ def test_frozen_source_hash_matches_and_refuses_substituted_seed(
         'case $suite in '
         'scope) pairs=("privilege/lab/guest-run.sh|guest-run.sh" '
         '".privilege-build/native/privilege_scope_suite|scope-suite" '
-        '".privilege-build/native/privilege_outcomes_test|outcomes-test") ;; '
+        '".privilege-build/native/privilege_outcomes_test|outcomes-test" '
+        '".privilege-build/native/privilege_requester_submissions_test|requester-submissions-test") ;; '
         'authority) pairs=("${authority_stage_pairs[@]}") ;; '
         'authority-one) pairs=("${authority_one_stage_pairs[@]}") ;; '
         'authority-callbacks) pairs=("${callback_stage_pairs[@]}") ;; '
