@@ -1661,7 +1661,7 @@ auto Broker::prepare_and_sign_onward_internal(
     if (!job.has_value()) {
         return std::unexpected{job.error()};
     }
-    const auto cancel_prepared = [&launcher, &job]() -> Result<void> {
+    const auto cancel_prepared = [&launcher, &job] -> Result<void> {
         const auto cancelled = launcher->cancel_job(job->request_id);
         if (!cancelled.has_value()) {
             return std::unexpected{cancelled.error()};
@@ -1700,8 +1700,10 @@ auto Broker::prepare_and_sign_onward_internal(
                    ? Result<PreparedOnwardChallenge>{std::unexpected{Error::unavailable}}
                    : Result<PreparedOnwardChallenge>{std::unexpected{cancelled.error()}};
     }
-    return PreparedOnwardChallenge{.job = std::move(*job),
-                                   .challenge = std::move(*signed_challenge)};
+    return PreparedOnwardChallenge{
+        .job = *job,
+        .challenge = *signed_challenge,
+    };
 }
 
 auto Broker::close_origin_route_internal(const RouteId &route_id) -> Result<void> {
