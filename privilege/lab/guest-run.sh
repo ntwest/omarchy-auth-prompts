@@ -1423,6 +1423,9 @@ EOF
         return 1
     fi
     [[ $activation_output =~ ^activation=ok\ pid=[1-9][0-9]*\ start=[1-9][0-9]*\ mount_namespace=[1-9][0-9]*\ bus_owner=:[0-9]+\.[0-9]+$ ]]
+    activation_pid=${activation_output#activation=ok pid=}
+    activation_pid=${activation_pid%% *}
+    test "$("$native_suite" load-active)" = "active_instance=ok pid=$activation_pid"
     if [[ $resumed == false ]]; then
         touch /var/lib/omarchy-privilege-lab/resume-policy
         emit "policy reboot_required"
@@ -1488,6 +1491,10 @@ EOF
     test -e /run/omarchy-privilege-lab-auth/command-finished
     test "$(cat /var/lib/omarchy-privilege/mode)" = maintenance
     test ! -e /run/omarchy-privilege/authority-instance-v1
+    if "$native_suite" load-active >/run/omarchy-privilege-lab-auth/load-after-maintenance.log 2>&1; then
+        return 1
+    fi
+    emit "active_instance_reload_verified passed"
     if runuser -u ntw -- /usr/bin/pkexec --disable-internal-agent /usr/local/libexec/omarchy-privilege-lab-sleep; then
         emit "live_host_deny_failed"
         return 1

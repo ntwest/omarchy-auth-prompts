@@ -60,8 +60,9 @@ auto print_capture(const privilege::ProfileManifest &profile) -> int {
 
 auto usage(const std::string_view program) -> int {
     std::cerr << "usage: " << program
-              << " measure <image> <enrollment> <review> | capture <image> <enrollment> <review> |"
-                 " activate <image> <enrollment> <review> | activate-forged <image> <enrollment> "
+              << " load-active | measure <image> <enrollment> <review> |"
+                 " capture <image> <enrollment> <review> | activate <image> <enrollment> <review> |"
+                 " activate-forged <image> <enrollment> "
                  "<review> | activate-stale <image> <enrollment> <review> |"
                  " capture-reboot <image> <enrollment> <review> |"
                  " activate-reboot <image> <enrollment> <review> | maintenance\n";
@@ -149,6 +150,27 @@ auto run_reboot_capture(privilege::ProfileManifest &profile) -> int {
     return 0;
 }
 
+auto run_single_argument_operation(const std::string_view operation, const std::string_view program)
+    -> int {
+    if (operation == "maintenance") {
+        auto maintenance = privilege::enter_maintenance();
+        if (!maintenance.has_value()) {
+            return failure(maintenance.error());
+        }
+        std::cout << "maintenance=ok\n";
+        return 0;
+    }
+    if (operation == "load-active") {
+        auto instance = privilege::load_active_instance();
+        if (!instance.has_value()) {
+            return failure(instance.error());
+        }
+        std::cout << "active_instance=ok pid=" << instance->authority_process.pid << '\n';
+        return 0;
+    }
+    return usage(program);
+}
+
 } // namespace
 
 auto main(const int argument_count, char *const *const arguments) -> int {
@@ -156,16 +178,8 @@ auto main(const int argument_count, char *const *const arguments) -> int {
         return usage(arguments[0]);
     }
     const std::string_view operation{arguments[1]};
-    if (operation == "maintenance") {
-        if (argument_count != 2) {
-            return usage(arguments[0]);
-        }
-        auto maintenance = privilege::enter_maintenance();
-        if (!maintenance.has_value()) {
-            return failure(maintenance.error());
-        }
-        std::cout << "maintenance=ok\n";
-        return 0;
+    if (argument_count == 2) {
+        return run_single_argument_operation(operation, arguments[0]);
     }
     if (argument_count != 5 ||
         (operation != "measure" && operation != "capture" && operation != "activate" &&

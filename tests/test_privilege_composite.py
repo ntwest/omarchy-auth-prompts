@@ -350,6 +350,7 @@ def test_policy_reboot_accepts_reused_guest_pid_with_two_complete_boots(tmp_path
         f"policy_source_manifest_sha256={source}",
         f"policy_seed_manifest_sha256={seed}",
         "policy_seed_installed_verified",
+        "active_instance_reload_verified passed",
         "policy passed",
     ]
     serial = tmp_path / "policy.log"
@@ -369,6 +370,12 @@ def test_policy_reboot_accepts_reused_guest_pid_with_two_complete_boots(tmp_path
         ))
         with pytest.raises(ValidationError, match="guest boot attestation"):
             lab.verify_guest_records(serial, "policy", (), source, seed)
+    serial.write_text("".join(
+        f"[{index}.0] omarchy-privilege-lab-guest[370]: OMARCHY_PRIVILEGE_LAB {record}\n"
+        for index, record in enumerate(records) if record != "active_instance_reload_verified passed"
+    ))
+    with pytest.raises(ValidationError, match="guest installed or native attestation"):
+        lab.verify_guest_records(serial, "policy", (), source, seed)
 
 
 def test_timing_saved_serial_requires_clean_begin_after_console_sync(tmp_path: Path) -> None:

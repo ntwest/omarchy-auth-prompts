@@ -18,6 +18,7 @@ if TYPE_CHECKING:
 
 POLICY_CHECKS = frozenset(
     {
+        "active_instance_reload_verified",
         "all_eight_sources_covered",
         "absent_sources_are_empty_layers",
         "escaping_symlink_refused",

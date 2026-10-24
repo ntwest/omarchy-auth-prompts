@@ -835,6 +835,30 @@ auto activate_profile(const ProfileManifest &manifest) -> Result<AuthorityInstan
     return instance;
 }
 
+auto load_active_instance() -> Result<AuthorityInstance> {
+    auto record = current_record();
+    if (!record.has_value()) {
+        return std::unexpected{record.error()};
+    }
+    AuthorityInstance instance{
+        .profile = record->profile,
+        .broker_boot_identity = record->boot,
+        .policy_generation = record->generation,
+        .authority_process = record->process,
+        .mount_namespace = record->mount_namespace,
+        .system_bus_owner = record->bus_owner,
+        .policy_snapshot_digest = record->snapshot_digest,
+        .policy_snapshot_verity_digest = record->snapshot_verity_digest,
+        .policy_snapshot_device = record->snapshot_device,
+        .policy_snapshot_inode = record->snapshot_inode,
+    };
+    auto verified = verify_instance(instance);
+    if (!verified.has_value()) {
+        return std::unexpected{verified.error()};
+    }
+    return instance;
+}
+
 auto verify_instance(const AuthorityInstance &instance) -> Result<void> {
     if (instance.broker_boot_identity.value.size() != 32U || instance.profile.value.size() != 64U ||
         instance.authority_process.uid != 0U || instance.authority_process.pid <= 0 ||

@@ -617,6 +617,7 @@ if [[ $suite == scope || $suite == scope-attacks || $suite == authority || $suit
 fi
 
 policy_checks=(
+    active_instance_reload_verified
     all_eight_sources_covered
     absent_sources_are_empty_layers
     escaping_symlink_refused

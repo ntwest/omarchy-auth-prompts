@@ -28,6 +28,7 @@ _BOOTSTRAP_CHECKS = frozenset(
 )
 _POLICY_CHECKS = frozenset(
     {
+        "active_instance_reload_verified",
         "all_eight_sources_covered",
         "absent_sources_are_empty_layers",
         "escaping_symlink_refused",
@@ -982,6 +983,8 @@ def verify_guest_records(path: Path, suite: str, checks: tuple[str, ...],
         f"{prefix}_seed_installed_verified": boots if suite == "policy" else 1,
         f"{suite} passed": 1,
     }
+    if suite == "policy":
+        expected["active_instance_reload_verified passed"] = 1
     if suite == "crypto":
         expected[f"{prefix}_seed_installed_reverified"] = 1
         expected["crypto_assertion_relay_begin"] = 1
