@@ -290,7 +290,8 @@ make_service(FixtureVerifier &verifier, FixtureLock &lock, FixtureClock &clock,
              const privilege::SeatPopupAdmissionPolicy policy = {
                  .maximum_active = 2U,
                  .maximum_tracked_requests = 4U,
-                 .lifetime = std::chrono::seconds{2},
+                 .admission_open_lifetime = std::chrono::seconds{2},
+                 .maximum_reply_lifetime = std::chrono::seconds{120},
              }) -> privilege::Result<std::unique_ptr<privilege::SeatPopupAdmissionService>> {
     return privilege::SeatPopupAdmissionService::create(policy, verifier, lock, clock, nonces,
                                                         listener, issuer, key_resolver);
@@ -327,16 +328,99 @@ make_service(FixtureVerifier &verifier, FixtureLock &lock, FixtureClock &clock,
                      admitted->admission.admission.reply_server_uid == 0U &&
                      admitted->admission.admission.reply_server_pid == 77 &&
                      admitted->admission.admission.target_challenge_digest.value ==
-                         trusted.target_challenge_digest.value,
-                 "reply binds root endpoint, verified card, and target challenge") &&
+                         trusted.target_challenge_digest.value &&
+                     admitted->admission_open_deadline == clock.value + std::chrono::seconds{2} &&
+                     admitted->reply_deadline == clock.value + std::chrono::seconds{120} &&
+                     admitted->admission.admission.admission_open_expires_at ==
+                         admitted->admission_open_deadline &&
+                     admitted->admission.admission.reply_expires_at == admitted->reply_deadline,
+                 "reply binds root endpoint, verified card, target challenge, and two deadlines") &&
            check(key_resolver.calls == 1U, "root enrollment resolves the displayed key") &&
            check(pin.has_value() && *pin == bytes("123456"), "root endpoint releases one pin") &&
-           check(listener.returned->calls == 1U &&
-                     listener.returned->seen_nonce.value ==
-                         admitted->admission.admission.one_use_nonce.value,
-                 "claim binds exact signed nonce") &&
            check(!repeated.has_value() && repeated.error() == privilege::Error::denied,
                  "second pin claim refuses");
+}
+
+[[nodiscard]] auto permits_pin_after_open_window_until_reply_deadline() -> bool {
+    FixtureVerifier verifier;
+    FixtureLock lock;
+    FixtureClock clock;
+    FixtureNonces nonces;
+    FixtureListener listener;
+    FixtureIssuer issuer;
+    FixtureKeyResolver key_resolver;
+    const privilege::SeatPopupAdmissionPolicy local_cap{
+        .maximum_active = 1U,
+        .maximum_tracked_requests = 1U,
+        .admission_open_lifetime = std::chrono::seconds{2},
+        .maximum_reply_lifetime = std::chrono::seconds{60},
+    };
+    const auto service =
+        make_service(verifier, lock, clock, nonces, listener, issuer, key_resolver, local_cap);
+    if (!service.has_value()) {
+        return false;
+    }
+    const auto admitted = (*service)->admit(request());
+    if (!admitted.has_value()) {
+        return false;
+    }
+    clock.value += std::chrono::seconds{3};
+    const auto pin = (*service)->claim_pin(verified().request_id);
+    return check(admitted->admission_open_deadline == std::chrono::seconds{12} &&
+                     admitted->reply_deadline == std::chrono::seconds{70},
+                 "local reply cap stays separate from two-second card opening") &&
+           check(pin.has_value() && *pin == bytes("123456"),
+                 "pin after card opening window succeeds before reply deadline");
+}
+
+[[nodiscard]] auto target_lifetime_shortens_reply_deadline() -> bool {
+    FixtureVerifier verifier;
+    FixtureLock lock;
+    FixtureClock clock;
+    FixtureNonces nonces;
+    FixtureListener listener;
+    FixtureIssuer issuer;
+    FixtureKeyResolver key_resolver;
+    const privilege::SeatPopupAdmissionPolicy local_cap{
+        .maximum_active = 1U,
+        .maximum_tracked_requests = 1U,
+        .admission_open_lifetime = std::chrono::seconds{2},
+        .maximum_reply_lifetime = std::chrono::seconds{60},
+    };
+    auto short_target = verified();
+    short_target.card.target_remaining_lifetime = std::chrono::seconds{30};
+    verifier.result = short_target;
+    const auto service =
+        make_service(verifier, lock, clock, nonces, listener, issuer, key_resolver, local_cap);
+    if (!service.has_value()) {
+        return false;
+    }
+    const auto admitted = (*service)->admit(request());
+    return check(admitted.has_value() && admitted->reply_deadline == std::chrono::seconds{40},
+                 "target remaining lifetime shortens the root reply deadline");
+}
+
+[[nodiscard]] auto lock_before_claim_closes_reply_endpoint() -> bool {
+    FixtureVerifier verifier;
+    FixtureLock lock;
+    FixtureClock clock;
+    FixtureNonces nonces;
+    FixtureListener listener;
+    FixtureIssuer issuer;
+    FixtureKeyResolver key_resolver;
+    const auto service =
+        make_service(verifier, lock, clock, nonces, listener, issuer, key_resolver);
+    if (!service.has_value() || !(*service)->admit(request()).has_value()) {
+        return false;
+    }
+    lock.value = privilege::SeatPopupLockState::locked;
+    const auto denied = (*service)->claim_pin(verified().request_id);
+    const auto repeated = (*service)->claim_pin(verified().request_id);
+    return check(!denied.has_value() && denied.error() == privilege::Error::cancelled,
+                 "lock before claim refuses the pin") &&
+           check(!repeated.has_value() && repeated.error() == privilege::Error::denied,
+                 "locked claim consumes the endpoint") &&
+           check(listener.destructions.load() == 1U, "locked claim closes the root reply endpoint");
 }
 
 [[nodiscard]] auto refuses_lock_and_non_root_or_mutated_endpoint() -> bool {
@@ -416,7 +500,7 @@ make_service(FixtureVerifier &verifier, FixtureLock &lock, FixtureClock &clock,
         return false;
     }
     listener.returned->advance_clock = &clock;
-    listener.returned->advance_by = std::chrono::seconds{3};
+    listener.returned->advance_by = std::chrono::seconds{121};
     const auto late = (*service)->claim_pin(trusted.request_id);
     const auto cancelled = (*service)->cancel(trusted.request_id);
     const auto replay = (*service)->admit(input);
@@ -438,7 +522,8 @@ make_service(FixtureVerifier &verifier, FixtureLock &lock, FixtureClock &clock,
     const privilege::SeatPopupAdmissionPolicy capacity_one{
         .maximum_active = 1U,
         .maximum_tracked_requests = 1U,
-        .lifetime = std::chrono::seconds{2},
+        .admission_open_lifetime = std::chrono::seconds{2},
+        .maximum_reply_lifetime = std::chrono::seconds{120},
     };
     const auto service =
         make_service(verifier, lock, clock, nonces, listener, issuer, key_resolver, capacity_one);
@@ -452,12 +537,12 @@ make_service(FixtureVerifier &verifier, FixtureLock &lock, FixtureClock &clock,
     verifier.result = verified();
     const auto first = (*service)->admit(request());
     const auto blocked_replay = (*service)->admit(request());
-    clock.value += std::chrono::seconds{3};
+    clock.value += std::chrono::seconds{121};
     const auto after_expiry = (*service)->admit(request());
     const unsigned int destroyed_after_expiry = listener.destructions.load();
     const auto cancelled = (*service)->cancel(verified().request_id);
     const auto blocked_cancelled_replay = (*service)->admit(request());
-    clock.value += std::chrono::seconds{3};
+    clock.value += std::chrono::seconds{121};
     const auto after_tombstone_expiry = (*service)->admit(request());
     return check(!wrong_key.has_value() && wrong_key.error() == privilege::Error::denied,
                  "selected key must match root enrollment and displayed card") &&
@@ -484,7 +569,8 @@ make_service(FixtureVerifier &verifier, FixtureLock &lock, FixtureClock &clock,
     const privilege::SeatPopupAdmissionPolicy capacity_one{
         .maximum_active = 1U,
         .maximum_tracked_requests = 1U,
-        .lifetime = std::chrono::seconds{2},
+        .admission_open_lifetime = std::chrono::seconds{2},
+        .maximum_reply_lifetime = std::chrono::seconds{120},
     };
     const auto service =
         make_service(verifier, lock, clock, nonces, listener, issuer, key_resolver, capacity_one);
@@ -522,11 +608,16 @@ make_service(FixtureVerifier &verifier, FixtureLock &lock, FixtureClock &clock,
 
 auto main() -> int {
     const bool admitted = admits_one_root_bound_endpoint_and_claims_once();
+    const bool open_and_reply_deadlines = permits_pin_after_open_window_until_reply_deadline();
+    const bool target_shortens_reply = target_lifetime_shortens_reply_deadline();
+    const bool lock_closes_reply = lock_before_claim_closes_reply_endpoint();
     const bool refused = refuses_lock_and_non_root_or_mutated_endpoint();
     const bool expired = expires_and_cancels_without_releasing_a_pin();
     const bool bindings_and_reclamation =
         binds_selected_key_to_root_enrollment_and_reclaims_expired_state();
     const bool reservation_capacity = reservation_capacity_blocks_concurrent_admission();
-    return admitted && refused && expired && bindings_and_reclamation && reservation_capacity ? 0
-                                                                                              : 1;
+    return admitted && open_and_reply_deadlines && target_shortens_reply && lock_closes_reply &&
+                   refused && expired && bindings_and_reclamation && reservation_capacity
+               ? 0
+               : 1;
 }

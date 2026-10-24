@@ -103,13 +103,19 @@ class PopupAdmissionIssuer {
 struct SeatPopupAdmissionPolicy final {
     std::size_t maximum_active{};
     std::size_t maximum_tracked_requests{};
-    std::chrono::nanoseconds lifetime{};
+    // This local seat-clock lifetime controls only when the fixed verifier may first open the
+    // signed card. It cannot exceed the approved two-second freshness bound.
+    std::chrono::nanoseconds admission_open_lifetime{};
+    // This local cap limits the human PIN and touch window. The target's signed remaining
+    // lifetime may shorten it, and the target independently enforces its own deadline.
+    std::chrono::nanoseconds maximum_reply_lifetime{};
 };
 
 struct SeatPopupAdmissionReply final {
     PopupAdmissionCard card;
     SignedPopupAdmission admission;
-    std::chrono::nanoseconds deadline{};
+    std::chrono::nanoseconds admission_open_deadline{};
+    std::chrono::nanoseconds reply_deadline{};
 };
 
 // Root owns this service. It never accepts a reply address or a PIN from the user-session
@@ -120,7 +126,7 @@ class SeatPopupAdmissionService final {
     struct Pending final {
         SignedPopupAdmission admission;
         std::unique_ptr<RootPopupReplyEndpoint> endpoint;
-        std::chrono::nanoseconds deadline{};
+        std::chrono::nanoseconds reply_deadline{};
     };
 
     class ConstructionToken final {

@@ -18,7 +18,7 @@ namespace {
 
 constexpr UserId root_uid{0U};
 constexpr std::size_t maximum_request_key_bytes{64U};
-constexpr auto maximum_lifetime = std::chrono::seconds{2};
+constexpr auto maximum_admission_open_lifetime = std::chrono::seconds{2};
 
 [[nodiscard]] auto is_nonzero(const std::array<std::byte, 16> &value) noexcept -> bool {
     return std::ranges::any_of(value, [](const std::byte byte) { return byte != std::byte{}; });
@@ -42,7 +42,10 @@ auto SeatPopupAdmissionService::create(
     PopupAdmissionKeyResolver &key_resolver) -> Result<std::unique_ptr<SeatPopupAdmissionService>> {
     if (policy.maximum_active == 0U || policy.maximum_tracked_requests == 0U ||
         policy.maximum_active > policy.maximum_tracked_requests ||
-        policy.lifetime <= std::chrono::nanoseconds{} || policy.lifetime > maximum_lifetime) {
+        policy.admission_open_lifetime <= std::chrono::nanoseconds{} ||
+        policy.admission_open_lifetime > maximum_admission_open_lifetime ||
+        policy.maximum_reply_lifetime <= policy.admission_open_lifetime ||
+        policy.maximum_reply_lifetime > Limits::maximum_approval_duration) {
         return std::unexpected{Error::invalid_input};
     }
     return std::make_unique<SeatPopupAdmissionService>(policy, request_verifier, lock_source, clock,
@@ -132,11 +135,15 @@ auto SeatPopupAdmissionService::issue_pending(const VerifiedSeatPopupAdmission &
         return std::unexpected{nonce.error()};
     }
     const auto issued_at = clock_.now();
-    if (issued_at > std::chrono::nanoseconds::max() - policy_.lifetime) {
+    const auto reply_lifetime =
+        std::min(policy_.maximum_reply_lifetime, verified.card.target_remaining_lifetime);
+    if (reply_lifetime <= policy_.admission_open_lifetime ||
+        issued_at > std::chrono::nanoseconds::max() - reply_lifetime) {
         return std::unexpected{Error::expired};
     }
-    const auto deadline = issued_at + policy_.lifetime;
-    if (deadline <= issued_at) {
+    const auto admission_open_deadline = issued_at + policy_.admission_open_lifetime;
+    const auto reply_deadline = issued_at + reply_lifetime;
+    if (admission_open_deadline <= issued_at || reply_deadline <= admission_open_deadline) {
         return std::unexpected{Error::expired};
     }
     const RootPopupReplyIdentity &identity = (*endpoint)->identity();
@@ -150,7 +157,8 @@ auto SeatPopupAdmissionService::issue_pending(const VerifiedSeatPopupAdmission &
         .reply_server_pid = identity.pid,
         .reply_server_start = identity.start_identity,
         .issued_at = issued_at,
-        .expires_at = deadline,
+        .admission_open_expires_at = admission_open_deadline,
+        .reply_expires_at = reply_deadline,
         .issuer_broker = verified.issuer_broker,
         .issuer_boot_identity = verified.issuer_boot_identity,
         .approval_seat = verified.approval_seat,
@@ -174,10 +182,14 @@ auto SeatPopupAdmissionService::issue_pending(const VerifiedSeatPopupAdmission &
     if (!after_issue_lock.has_value()) {
         return std::unexpected{after_issue_lock.error()};
     }
-    if (clock_.now() >= deadline) {
+    if (clock_.now() >= admission_open_deadline) {
         return std::unexpected{Error::expired};
     }
-    return Pending{.admission = *issued, .endpoint = std::move(*endpoint), .deadline = deadline};
+    return Pending{
+        .admission = *issued,
+        .endpoint = std::move(*endpoint),
+        .reply_deadline = reply_deadline,
+    };
 }
 
 auto SeatPopupAdmissionService::store_pending(const RequestId &request_id, Pending pending)
@@ -194,7 +206,8 @@ auto SeatPopupAdmissionService::store_pending(const RequestId &request_id, Pendi
             tracked_requests_.size() > policy_.maximum_tracked_requests - reservations_.size()) {
             return std::unexpected{Error::unavailable};
         }
-        const auto [tracked, tracked_inserted] = tracked_requests_.emplace(key, pending.deadline);
+        const auto [tracked, tracked_inserted] =
+            tracked_requests_.emplace(key, pending.reply_deadline);
         if (!tracked_inserted) {
             return std::unexpected{Error::denied};
         }
@@ -217,7 +230,8 @@ auto SeatPopupAdmissionService::complete_reserved(const VerifiedSeatPopupAdmissi
     SeatPopupAdmissionReply reply{
         .card = verified.card,
         .admission = pending->admission,
-        .deadline = pending->deadline,
+        .admission_open_deadline = pending->admission.admission.admission_open_expires_at,
+        .reply_deadline = pending->reply_deadline,
     };
     const auto stored = store_pending(verified.request_id, std::move(*pending));
     if (!stored.has_value()) {
@@ -242,10 +256,6 @@ auto SeatPopupAdmissionService::cancel(const RequestId &request_id) -> Result<vo
 }
 
 auto SeatPopupAdmissionService::claim_pin(const RequestId &request_id) -> Result<Bytes> {
-    const auto before_lock = lock_is_unlocked();
-    if (!before_lock.has_value()) {
-        return std::unexpected{before_lock.error()};
-    }
     const auto key = request_key(request_id);
     Pending pending{};
     std::unique_ptr<RootPopupReplyEndpoint> expired_endpoint;
@@ -256,7 +266,7 @@ auto SeatPopupAdmissionService::claim_pin(const RequestId &request_id) -> Result
         if (found == pending_.end()) {
             return std::unexpected{Error::denied};
         }
-        if (clock_.now() >= found->second.deadline) {
+        if (clock_.now() >= found->second.reply_deadline) {
             expired_endpoint = std::move(found->second.endpoint);
             pending_.erase(found);
             expired = true;
@@ -268,13 +278,17 @@ auto SeatPopupAdmissionService::claim_pin(const RequestId &request_id) -> Result
     if (expired) {
         return std::unexpected{Error::expired};
     }
+    const auto before_lock = lock_is_unlocked();
+    if (!before_lock.has_value()) {
+        return std::unexpected{before_lock.error()};
+    }
     auto pin = pending.endpoint->receive_pin(request_id, pending.admission.admission.one_use_nonce,
-                                             pending.deadline);
+                                             pending.reply_deadline);
     const auto after_lock = lock_is_unlocked();
     if (!pin.has_value()) {
         return std::unexpected{pin.error()};
     }
-    if (!after_lock.has_value() || clock_.now() >= pending.deadline) {
+    if (!after_lock.has_value() || clock_.now() >= pending.reply_deadline) {
         wipe(*pin);
         return std::unexpected{after_lock.has_value() ? Error::expired : after_lock.error()};
     }
@@ -318,7 +332,7 @@ auto SeatPopupAdmissionService::prune_expired_locked(const std::chrono::nanoseco
     -> std::vector<std::unique_ptr<RootPopupReplyEndpoint>> {
     std::vector<std::unique_ptr<RootPopupReplyEndpoint>> expired;
     for (auto pending = pending_.begin(); pending != pending_.end();) {
-        if (pending->second.deadline > now) {
+        if (pending->second.reply_deadline > now) {
             ++pending;
             continue;
         }
