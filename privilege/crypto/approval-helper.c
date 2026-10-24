@@ -83,6 +83,11 @@ static int take_field(const u_char **at, size_t *left, const u_char **out, size_
 	if (take_u32(at, left, &raw) || raw > MAX_PAYLOAD || take_bytes(at, left, raw, out)) return -1;
 	*size = raw; return 0;
 }
+static int bytes_nonzero(const u_char *value, size_t size) {
+	size_t index;
+	for (index = 0; index < size; ++index) if (value[index] != 0) return 1;
+	return 0;
+}
 /* The broker's origin_record is a separate, unframed POR v1 grammar. */
 #if defined(PRIVILEGE_BINARY_VERIFY) || defined(PRIVILEGE_BINARY_BROKER)
 static int parse_origin(const u_char *record, size_t record_len) {
@@ -100,11 +105,6 @@ static int parse_origin(const u_char *record, size_t record_len) {
 }
 
 /* PST v1 is a separate, unframed broker status grammar, bounded to 2048 bytes. */
-static int status_nonzero(const u_char *value, size_t size) {
-	size_t index;
-	for (index = 0; index < size; ++index) if (value[index] != 0) return 1;
-	return 0;
-}
 static int status_field(const u_char **at, size_t *left, const u_char **out,
     size_t *size, size_t maximum) {
 	return take_field(at, left, out, size) || *size == 0 || *size > maximum ? -1 : 0;
@@ -119,9 +119,9 @@ static int parse_status(const u_char *record, size_t record_len) {
 	at += 4; left -= 4;
 	tag = *at++; --left;
 	if (tag < 1 || tag > 3 ||
-	    take_bytes(&at, &left, 16, &field) || !status_nonzero(field, 16) ||
-	    take_bytes(&at, &left, 16, &field) || !status_nonzero(field, 16) ||
-	    take_bytes(&at, &left, 32, &field) || !status_nonzero(field, 32)) return -1;
+	    take_bytes(&at, &left, 16, &field) || !bytes_nonzero(field, 16) ||
+	    take_bytes(&at, &left, 16, &field) || !bytes_nonzero(field, 16) ||
+	    take_bytes(&at, &left, 32, &field) || !bytes_nonzero(field, 32)) return -1;
 	if (tag == 1) {
 		if (status_field(&at, &left, &field, &field_len, 32) || field_len != 32 ||
 		    take_u64(&at, &left, &ignored) ||
@@ -158,9 +158,9 @@ static int parse_approval(const u_char *record, size_t record_len, uint8_t purpo
 	    memcmp(at, purpose == 4 ? "PAP\001" : "PAP\002", 4) != 0) return -1;
 	at += 4; left -= 4;
 	if (take_u32(&at, &left, &version) || version != (purpose == 4 ? 1U : 2U) ||
-	    take_bytes(&at, &left, 16, &field) ||
-	    take_bytes(&at, &left, 16, &field) ||
-	    take_bytes(&at, &left, 32, &field) ||
+	    take_bytes(&at, &left, 16, &field) || (purpose == 7 && !bytes_nonzero(field, 16)) ||
+	    take_bytes(&at, &left, 16, &field) || (purpose == 7 && !bytes_nonzero(field, 16)) ||
+	    take_bytes(&at, &left, 32, &field) || (purpose == 7 && !bytes_nonzero(field, 32)) ||
 	    take_field(&at, &left, &field, &field_len) || field_len == 0 ||
 	    memchr(field, '\0', field_len) != NULL ||
 	    take_bytes(&at, &left, 32, &field) || left != 0) return -1;
@@ -234,9 +234,19 @@ static int parse_challenge(const u_char *frame, size_t frame_len, uint8_t expect
 	    take_u32(&at, &left, &version) || version != (expected == 6 ? 2U : 1U) ||
 	    left < 1 || *at++ != expected) return -1;
 	--left;
-	if (take_bytes(&at, &left, 16, &field) || take_bytes(&at, &left, 32, &field) || take_field(&at, &left, &field, &field_len) || !field_ok(field, field_len, 1) || take_u64(&at, &left, &ignored) || take_bytes(&at, &left, 16, &field) || take_u64(&at, &left, &ignored) || ignored > INT64_MAX) return -1;
+	if (take_bytes(&at, &left, 16, &field) ||
+	    (expected == 6 && !bytes_nonzero(field, 16)) ||
+	    take_bytes(&at, &left, 32, &field) ||
+	    (expected == 6 && !bytes_nonzero(field, 32)) ||
+	    take_field(&at, &left, &field, &field_len) ||
+	    !field_ok(field, field_len, 1) || take_u64(&at, &left, &ignored) ||
+	    take_bytes(&at, &left, 16, &field) ||
+	    (expected == 6 && !bytes_nonzero(field, 16)) ||
+	    take_u64(&at, &left, &ignored) || ignored > INT64_MAX) return -1;
 	for (index = 0; index < 3; ++index) if (take_field(&at, &left, &field, &field_len) || !field_ok(field, field_len, 1)) return -1;
-	if (take_u32(&at, &left, &value) || take_u32(&at, &left, &value) || value == 0 || value > INT_MAX || take_u64(&at, &left, &ignored) || take_u32(&at, &left, &value)) return -1;
+	if (take_u32(&at, &left, &value) || (expected == 6 && value == 0) ||
+	    take_u32(&at, &left, &value) || value == 0 || value > INT_MAX ||
+	    take_u64(&at, &left, &ignored) || take_u32(&at, &left, &value)) return -1;
 	for (index = 0; index < 2; ++index) if (take_field(&at, &left, &field, &field_len) || !field_ok(field, field_len, 1)) return -1;
 	if (expected == 6 && take_bytes(&at, &left, 32, &field)) return -1;
 	if (take_u32(&at, &left, &argc) || argc == 0 || argc > MAX_ARGS) return -1;

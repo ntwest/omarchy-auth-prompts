@@ -144,6 +144,32 @@ def _approval_v2_record(challenge: bytes) -> bytes:
     )
 
 
+def _replace_bytes(record: bytes, offset: int, size: int, value: bytes) -> bytes:
+    assert len(value) == size
+    return record[:offset] + value + record[offset + size:]
+
+
+def _v2_challenge_zero_identifiers(frame: bytes) -> tuple[bytes, ...]:
+    caller_uid_offset = 97
+    for _ in range(3):
+        size = int.from_bytes(frame[caller_uid_offset:caller_uid_offset + 4], "big")
+        caller_uid_offset += 4 + size
+    return (
+        _replace_bytes(frame, 9, 16, bytes(16)),
+        _replace_bytes(frame, 25, 32, bytes(32)),
+        _replace_bytes(frame, 73, 16, bytes(16)),
+        _replace_bytes(frame, caller_uid_offset, 4, bytes(4)),
+    )
+
+
+def _v2_approval_zero_identifiers(record: bytes) -> tuple[bytes, ...]:
+    return (
+        _replace_bytes(record, 8, 16, bytes(16)),
+        _replace_bytes(record, 24, 16, bytes(16)),
+        _replace_bytes(record, 40, 32, bytes(32)),
+    )
+
+
 def test_v2_broker_challenge_is_bound_to_exact_schema_and_namespace(tmp_path: Path) -> None:
     proof = _require_crypto_proof()
     key = tmp_path / "broker"
@@ -194,26 +220,31 @@ def test_v2_broker_challenge_is_bound_to_exact_schema_and_namespace(tmp_path: Pa
         len(short_binding).to_bytes(4, "big") + short_binding,
         frame[:argc_offset] + (65).to_bytes(4, "big") + frame[argc_offset + 4:],
         frame[:stdin_offset] + b"\x01" + frame[stdin_offset + 1:],
+        *_v2_challenge_zero_identifiers(frame),
     ):
         refused = subprocess.run(signer, input=malformed, capture_output=True, check=False)
         assert refused.returncode != 0
-    malformed_file = tmp_path / "externally-signed-malformed"
-    malformed_file.write_bytes(frame[:4] + (1).to_bytes(4, "big") + frame[8:])
-    external = subprocess.run(
-        [str(proof / "source/ssh-keygen"), "-Y", "sign", "-f", str(key),
-         "-n", "omarchy-privilege-challenge-v2", str(malformed_file)],
-        capture_output=True, check=False,
-    )
-    assert external.returncode == 0, external.stderr.decode(errors="replace")
-    malformed_request = b"PVRQ\x01\x06" + b"".join(
-        len(value).to_bytes(4, "big") + value
-        for value in (public_key, malformed_file.read_bytes(),
-                      _sshsig_raw(malformed_file.with_suffix(".sig")))
-    )
-    assert subprocess.run(
-        [str(proof / "privilege-verify"), "--role", "broker", "--purpose", "challenge-v2"],
-        input=malformed_request, capture_output=True, check=False,
-    ).returncode != 0
+    for index, malformed in enumerate((
+        frame[:4] + (1).to_bytes(4, "big") + frame[8:],
+        *_v2_challenge_zero_identifiers(frame),
+    )):
+        malformed_file = tmp_path / f"externally-signed-malformed-{index}"
+        malformed_file.write_bytes(malformed)
+        external = subprocess.run(
+            [str(proof / "source/ssh-keygen"), "-Y", "sign", "-f", str(key),
+             "-n", "omarchy-privilege-challenge-v2", str(malformed_file)],
+            capture_output=True, check=False,
+        )
+        assert external.returncode == 0, external.stderr.decode(errors="replace")
+        malformed_request = b"PVRQ\x01\x06" + b"".join(
+            len(value).to_bytes(4, "big") + value
+            for value in (public_key, malformed_file.read_bytes(),
+                          _sshsig_raw(malformed_file.with_suffix(".sig")))
+        )
+        assert subprocess.run(
+            [str(proof / "privilege-verify"), "--role", "broker", "--purpose", "challenge-v2"],
+            input=malformed_request, capture_output=True, check=False,
+        ).returncode != 0
 
 
 def test_v2_approval_signer_and_verifier_require_pap2_up_uv(tmp_path: Path) -> None:
@@ -285,6 +316,24 @@ def test_v2_approval_signer_and_verifier_require_pap2_up_uv(tmp_path: Path) -> N
         assert os.read(pin_fd, 4) == b"1234"
         os.close(admission_fd)
         os.close(pin_fd)
+    for index, malformed in enumerate(_v2_approval_zero_identifiers(frame)):
+        malformed_file = tmp_path / f"externally-signed-pap2-{index}"
+        malformed_file.write_bytes(malformed)
+        external = subprocess.run(
+            [str(source / "ssh-keygen"), "-Y", "sign", "-f", str(key),
+             "-n", "omarchy-privilege-approval-v2", str(malformed_file)],
+            capture_output=True, check=False, env=env,
+        )
+        assert external.returncode == 0, external.stderr.decode(errors="replace")
+        malformed_request = b"PVRQ\x01\x07" + b"".join(
+            len(value).to_bytes(4, "big") + value
+            for value in (public_key, malformed,
+                          _sshsig_raw(malformed_file.with_suffix(".sig")))
+        )
+        assert subprocess.run(
+            [str(proof / "privilege-verify"), "--role", "approval", "--purpose", "approval-v2"],
+            input=malformed_request, capture_output=True, check=False,
+        ).returncode != 0
     admission_fd, _ = _pipe(b"A")
     pin_fd, _ = _pipe(b"1234")
     v1_signer = subprocess.run(
@@ -302,6 +351,7 @@ def test_v2_approval_signer_and_verifier_require_pap2_up_uv(tmp_path: Path) -> N
         frame[:3] + b"\x01" + frame[4:],
         frame[:4] + (1).to_bytes(4, "big") + frame[8:],
         frame[:-1], frame + b"x", frame[:72] + (0).to_bytes(4, "big") + frame[76:],
+        *_v2_approval_zero_identifiers(frame),
     ):
         admission_fd, _ = _pipe(b"A")
         pin_fd, _ = _pipe(b"1234")
