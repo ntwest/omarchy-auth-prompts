@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import stat
 import subprocess
 from pathlib import Path
@@ -141,8 +142,11 @@ def _production_activation_bundle(tmp_path: Path) -> Path:
         "0407": "sk-ssh-ed25519@openssh.com AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAAAAICOLfb8sDuYqE/H0ERmDpaRCLkGql1pgt1OEtSS/LEV9AAAAB3NzaDpudHc=",
     }
     roles = {
-        role: {"path": f"roles/{role}", "sha256": _digest(b"candidate")}
-        for role in privilege_install.PRODUCTION_ARTIFACT_ROLES
+        role: {
+            "path": privilege_install.PRODUCTION_ARTIFACT_PATHS[role],
+            "sha256": _digest(b"candidate"),
+        }
+        for role in privilege_install.PRODUCTION_ARTIFACT_PATHS
     }
     for entry in roles.values():
         path = entry["path"]
@@ -171,40 +175,38 @@ def _production_activation_bundle(tmp_path: Path) -> Path:
 
 
 def test_activation_bundle_role_catalogue_covers_every_install_boundary() -> None:
-    assert (
-        frozenset(
-            {
-                "helper_verify",
-                "helper_manifest",
-                "helper_sign",
-                "helper_broker_sign",
-                "native_broker",
-                "native_protocol",
-                "policy_image_preparer",
-                "policy_image_manifest",
-                "policy_image_snapshot",
-                "root_policy",
-                "root_lifecycle",
-                "broker_service",
-                "polkit_profile_config",
-                "policy_maintenance_hook",
-                "privilege_cli",
-                "privilege_protocol",
-                "privilege_router",
-                "privilege_route_client",
-                "privilege_transport",
-                "privilege_popup_adapter",
-                "privilege_card",
-                "privilege_card_model",
-                "privilege_card_manifest",
-                "privilege_card_shell",
-                "privilege_transport_model",
-                "privilege_transport_manifest",
-                "privilege_transport_shell",
-            }
-        )
-        == privilege_install.PRODUCTION_ARTIFACT_ROLES
-    )
+    expected = {
+        "helper_verify": "crypto/privilege-verify",
+        "helper_manifest": "crypto/manifest.json",
+        "helper_sign": "crypto/privilege-sign",
+        "helper_broker_sign": "crypto/privilege-broker-sign",
+        "native_broker": "native/privilege-broker",
+        "native_protocol": "native/protocol-v2.json",
+        "policy_image_preparer": "native/policy-image-preparer",
+        "policy_image_manifest": "policy/profile-manifest.json",
+        "policy_image_snapshot": "policy/profile.squashfs",
+        "root_policy": "root/root-policy-v1.json",
+        "root_lifecycle": "root/install-root.py",
+        "broker_service": "systemd/omarchy-privilege-broker.service",
+        "polkit_profile_config": "systemd/polkit-profile.conf",
+        "policy_maintenance_hook": "packaging/privilege-policy-maintenance.hook",
+        "privilege_cli": "user/lib/privilege_cli.py",
+        "privilege_protocol": "user/lib/privilege_protocol.py",
+        "privilege_router": "user/lib/privilege_router.py",
+        "privilege_route_client": "user/lib/privilege_route_client.py",
+        "privilege_transport": "user/lib/privilege_transport.py",
+        "privilege_popup_adapter": "user/lib/privilege_popup_adapter.py",
+        "privilege_card": "user/ssh-askpass/plugin/PrivilegeCard.qml",
+        "privilege_card_model": "user/ssh-askpass/plugin/PrivilegeModel.js",
+        "privilege_card_manifest": "user/ssh-askpass/plugin/manifest.json",
+        "privilege_card_shell": "user/ssh-askpass/plugin/shell.qml",
+        "privilege_transport_model": "user/ssh-askpass/privilege-plugin/TransportModel.js",
+        "privilege_transport_manifest": "user/ssh-askpass/privilege-plugin/manifest.json",
+        "privilege_transport_shell": "user/ssh-askpass/privilege-plugin/shell.qml",
+    }
+
+    assert expected == privilege_install.PRODUCTION_ARTIFACT_PATHS
+    assert frozenset(expected) == privilege_install.PRODUCTION_ARTIFACT_ROLES
 
 
 def test_activation_bundle_rejects_a_symlinked_parent_before_hashing(
@@ -212,17 +214,55 @@ def test_activation_bundle_rejects_a_symlinked_parent_before_hashing(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     bundle = _production_activation_bundle(tmp_path)
-    roles = bundle / "roles"
-    safe_roles = bundle / "safe-roles"
-    roles.rename(safe_roles)
-    roles.symlink_to(safe_roles, target_is_directory=True)
+    crypto = bundle / "crypto"
+    safe_crypto = bundle / "safe-crypto"
+    crypto.rename(safe_crypto)
+    crypto.symlink_to(safe_crypto, target_is_directory=True)
 
-    def must_not_hash(_path: Path) -> str:
+    def must_not_hash(_descriptor: int) -> str:
         raise AssertionError("candidate artifact was hashed before tree validation")
 
-    monkeypatch.setattr(privilege_install, "_sha256", must_not_hash)
+    monkeypatch.setattr(privilege_install, "_sha256_descriptor", must_not_hash)
 
     with pytest.raises(PrivilegeBundleError, match="unsafe bundle link"):
+        require_reviewed_activation_bundle(bundle)
+
+
+def test_activation_bundle_rejects_parent_replacement_between_tree_check_and_hash(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bundle = _production_activation_bundle(tmp_path)
+    crypto = bundle / "crypto"
+    replacement = bundle / "replacement-crypto"
+    original_exact = privilege_install.validate_activation_bundle_tree
+    replacement_inode: int | None = None
+
+    def replace_after_tree_check(
+        descriptor: int,
+        artifacts: tuple[privilege_install.Artifact, ...],
+    ) -> None:
+        nonlocal replacement_inode
+        original_exact(descriptor, artifacts)
+        crypto.rename(replacement)
+        replacement_inode = replacement.stat().st_ino
+        crypto.symlink_to(replacement, target_is_directory=True)
+
+    def hash_unchanged_descriptor(descriptor: int) -> str:
+        assert (
+            replacement_inode is None
+            or os.fstat(descriptor).st_ino != replacement_inode
+        )
+        return _digest(b"candidate")
+
+    monkeypatch.setattr(
+        privilege_install, "validate_activation_bundle_tree", replace_after_tree_check
+    )
+    monkeypatch.setattr(
+        privilege_install, "_sha256_descriptor", hash_unchanged_descriptor
+    )
+
+    with pytest.raises(PrivilegeBundleError, match="unsafe bundle path"):
         require_reviewed_activation_bundle(bundle)
 
 
@@ -449,39 +489,7 @@ def test_activation_bundle_requires_each_production_role_before_any_root_lifecyc
 def test_activation_bundle_refuses_without_a_reviewed_full_production_lock(
     tmp_path: Path,
 ) -> None:
-    bundle = tmp_path / "candidate"
-    bundle.mkdir()
-    keys = {
-        "0406": "sk-ssh-ed25519@openssh.com AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAAAAIFeaWb7JplXw887WzS6P6buVRlvnqoYjpmlWe+eb5yLXAAAAB3NzaDpudHc=",
-        "0407": "sk-ssh-ed25519@openssh.com AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAAAAICOLfb8sDuYqE/H0ERmDpaRCLkGql1pgt1OEtSS/LEV9AAAAB3NzaDpudHc=",
-    }
-    roles = {
-        role: {"path": f"roles/{role}", "sha256": _digest(b"candidate")}
-        for role in privilege_install.PRODUCTION_ARTIFACT_ROLES
-    }
-    for entry in roles.values():
-        path = entry["path"]
-        assert isinstance(path, str)
-        _write(bundle / path, b"candidate")
-    _write(
-        bundle / "manifest.json",
-        json.dumps(
-            {
-                "version": 1,
-                "state": "ready",
-                "protocol_version": 2,
-                "proof_provider": False,
-                "artifacts": roles,
-                "selected_keys": {
-                    label: {
-                        "public_key": public_key,
-                        "sha256": _digest(public_key.encode()),
-                    }
-                    for label, public_key in keys.items()
-                },
-            }
-        ).encode(),
-    )
+    bundle = _production_activation_bundle(tmp_path)
 
     with pytest.raises(PrivilegeLifecycleUnavailable, match="reviewed production lock"):
         require_reviewed_activation_bundle(bundle)
@@ -490,38 +498,16 @@ def test_activation_bundle_refuses_without_a_reviewed_full_production_lock(
 def test_activation_bundle_rejects_an_unpinned_selected_key_before_root_lifecycle(
     tmp_path: Path,
 ) -> None:
-    bundle = tmp_path / "candidate"
-    bundle.mkdir()
-    roles = {
-        role: {"path": f"roles/{role}", "sha256": _digest(b"candidate")}
-        for role in privilege_install.PRODUCTION_ARTIFACT_ROLES
+    bundle = _production_activation_bundle(tmp_path)
+    manifest = _manifest(bundle)
+    manifest["selected_keys"] = {
+        "0406": {"public_key": "candidate", "sha256": _digest(b"candidate")},
+        "0407": {
+            "public_key": "candidate-2",
+            "sha256": _digest(b"candidate-2"),
+        },
     }
-    for entry in roles.values():
-        path = entry["path"]
-        assert isinstance(path, str)
-        _write(bundle / path, b"candidate")
-    _write(
-        bundle / "manifest.json",
-        json.dumps(
-            {
-                "version": 1,
-                "state": "ready",
-                "protocol_version": 2,
-                "proof_provider": False,
-                "artifacts": roles,
-                "selected_keys": {
-                    "0406": {
-                        "public_key": "candidate",
-                        "sha256": _digest(b"candidate"),
-                    },
-                    "0407": {
-                        "public_key": "candidate-2",
-                        "sha256": _digest(b"candidate-2"),
-                    },
-                },
-            }
-        ).encode(),
-    )
+    _save_manifest(bundle, manifest)
 
     with pytest.raises(PrivilegeBundleError, match="selected key binding differs"):
         require_reviewed_activation_bundle(bundle)
@@ -564,9 +550,8 @@ def test_root_command_refuses_without_the_explicit_inactive_template_flag() -> N
 
 def test_static_service_and_maintenance_hook_are_fail_closed_templates() -> None:
     root = Path(__file__).resolve().parent.parent
-    service = (root / "privilege/systemd/omarchy-privilege-broker.service").read_text()
     hook = (root / "privilege/packaging/privilege-policy-maintenance.hook").read_text()
 
-    assert "ConditionPathExists=/etc/omarchy-privilege/installed" in service
-    assert "NoNewPrivileges=yes" in service
-    assert "--inactive-template" in hook
+    assert not list((root / "privilege/systemd").glob("*.service"))
+    assert "--inactive-template" not in hook
+    assert "install-root.py maintenance" in hook

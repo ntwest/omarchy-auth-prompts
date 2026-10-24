@@ -6,5 +6,5 @@ Target = polkit
 [Action]
 Description = Keep remote privilege approval inactive during policy maintenance
 When = PreTransaction
-Exec = /usr/libexec/omarchy-privilege/install-root.py --inactive-template maintenance
+Exec = /usr/libexec/omarchy-privilege/install-root.py maintenance
 NeedsTargets

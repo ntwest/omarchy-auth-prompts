@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import shutil
 import stat
@@ -61,37 +62,36 @@ _REVIEWED_PATHS: Final = {
 # repository currently has pins only for the two inactive helper artifacts
 # above. Keeping this list here makes the absence explicit and prevents a
 # future installer from treating the inactive manifest as activation evidence.
-PRODUCTION_ARTIFACT_ROLES: Final = frozenset(
-    {
-        "helper_verify",
-        "helper_manifest",
-        "helper_sign",
-        "helper_broker_sign",
-        "native_broker",
-        "native_protocol",
-        "policy_image_preparer",
-        "policy_image_manifest",
-        "policy_image_snapshot",
-        "root_policy",
-        "root_lifecycle",
-        "broker_service",
-        "polkit_profile_config",
-        "policy_maintenance_hook",
-        "privilege_cli",
-        "privilege_protocol",
-        "privilege_router",
-        "privilege_route_client",
-        "privilege_transport",
-        "privilege_popup_adapter",
-        "privilege_card",
-        "privilege_card_model",
-        "privilege_card_manifest",
-        "privilege_card_shell",
-        "privilege_transport_model",
-        "privilege_transport_manifest",
-        "privilege_transport_shell",
-    }
-)
+PRODUCTION_ARTIFACT_PATHS: Final = {
+    "helper_verify": "crypto/privilege-verify",
+    "helper_manifest": "crypto/manifest.json",
+    "helper_sign": "crypto/privilege-sign",
+    "helper_broker_sign": "crypto/privilege-broker-sign",
+    "native_broker": "native/privilege-broker",
+    "native_protocol": "native/protocol-v2.json",
+    "policy_image_preparer": "native/policy-image-preparer",
+    "policy_image_manifest": "policy/profile-manifest.json",
+    "policy_image_snapshot": "policy/profile.squashfs",
+    "root_policy": "root/root-policy-v1.json",
+    "root_lifecycle": "root/install-root.py",
+    "broker_service": "systemd/omarchy-privilege-broker.service",
+    "polkit_profile_config": "systemd/polkit-profile.conf",
+    "policy_maintenance_hook": "packaging/privilege-policy-maintenance.hook",
+    "privilege_cli": "user/lib/privilege_cli.py",
+    "privilege_protocol": "user/lib/privilege_protocol.py",
+    "privilege_router": "user/lib/privilege_router.py",
+    "privilege_route_client": "user/lib/privilege_route_client.py",
+    "privilege_transport": "user/lib/privilege_transport.py",
+    "privilege_popup_adapter": "user/lib/privilege_popup_adapter.py",
+    "privilege_card": "user/ssh-askpass/plugin/PrivilegeCard.qml",
+    "privilege_card_model": "user/ssh-askpass/plugin/PrivilegeModel.js",
+    "privilege_card_manifest": "user/ssh-askpass/plugin/manifest.json",
+    "privilege_card_shell": "user/ssh-askpass/plugin/shell.qml",
+    "privilege_transport_model": "user/ssh-askpass/privilege-plugin/TransportModel.js",
+    "privilege_transport_manifest": "user/ssh-askpass/privilege-plugin/manifest.json",
+    "privilege_transport_shell": "user/ssh-askpass/privilege-plugin/shell.qml",
+}
+PRODUCTION_ARTIFACT_ROLES: Final = frozenset(PRODUCTION_ARTIFACT_PATHS)
 
 
 class PrivilegeBundleError(ValueError):
@@ -372,7 +372,7 @@ def _unavailable_roles(value: object) -> None:
         raise PrivilegeBundleError("bundle unavailable roles differ")
 
 
-def _exact_bundle_files(bundle: Path, artifacts: tuple[Artifact, ...]) -> None:
+def _exact_inactive_bundle_files(bundle: Path, artifacts: tuple[Artifact, ...]) -> None:
     expected = {"manifest.json", *(artifact.path for artifact in artifacts)}
     observed: set[str] = set()
     for path in bundle.rglob("*"):
@@ -385,6 +385,131 @@ def _exact_bundle_files(bundle: Path, artifacts: tuple[Artifact, ...]) -> None:
         if not path.is_file():
             raise PrivilegeBundleError(f"unsafe bundle entry: {relative}")
         observed.add(relative)
+    if observed != expected:
+        raise PrivilegeBundleError("bundle has missing or extra files")
+
+
+def _safe_directory_details(details: os.stat_result) -> bool:
+    return stat.S_ISDIR(details.st_mode) and not stat.S_IMODE(details.st_mode) & 0o022
+
+
+def _safe_regular_details(details: os.stat_result) -> bool:
+    return stat.S_ISREG(details.st_mode) and not stat.S_IMODE(details.st_mode) & 0o022
+
+
+_DIRECTORY_FLAGS: Final = os.O_RDONLY | os.O_CLOEXEC | os.O_DIRECTORY | os.O_NOFOLLOW
+_REGULAR_FLAGS: Final = os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW
+
+
+def _open_activation_directory(bundle: Path) -> int:
+    """Retain one no-follow handle for every candidate-tree operation."""
+    try:
+        descriptor = os.open(bundle, _DIRECTORY_FLAGS)
+    except OSError as error:
+        raise PrivilegeBundleError("activation bundle directory is unsafe") from error
+    try:
+        if not _safe_directory_details(os.fstat(descriptor)):
+            raise PrivilegeBundleError("activation bundle directory is unsafe")
+    except BaseException:
+        os.close(descriptor)
+        raise
+    return descriptor
+
+
+def _open_activation_regular(directory: int, relative: str) -> int:
+    """Open one canonical candidate file without following a replaced parent."""
+    current = os.dup(directory)
+    try:
+        parts = Path(relative).parts
+        for component in parts[:-1]:
+            try:
+                child = os.open(component, _DIRECTORY_FLAGS, dir_fd=current)
+            except OSError as error:
+                raise PrivilegeBundleError("unsafe bundle path") from error
+            os.close(current)
+            current = child
+            if not _safe_directory_details(os.fstat(current)):
+                raise PrivilegeBundleError("unsafe bundle path")
+        try:
+            descriptor = os.open(parts[-1], _REGULAR_FLAGS, dir_fd=current)
+        except OSError as error:
+            raise PrivilegeBundleError("unsafe bundle path") from error
+        if not _safe_regular_details(os.fstat(descriptor)):
+            os.close(descriptor)
+            raise PrivilegeBundleError("unsafe bundle path")
+        return descriptor
+    finally:
+        os.close(current)
+
+
+def _read_activation_regular(directory: int, relative: str) -> bytes:
+    descriptor = _open_activation_regular(directory, relative)
+    try:
+        chunks: list[bytes] = []
+        while chunk := os.read(descriptor, 65_536):
+            chunks.append(chunk)
+        return b"".join(chunks)
+    except OSError as error:
+        raise PrivilegeBundleError("cannot read activation bundle artifact") from error
+    finally:
+        os.close(descriptor)
+
+
+def _sha256_descriptor(descriptor: int) -> str:
+    digest = hashlib.sha256()
+    try:
+        while chunk := os.read(descriptor, 65_536):
+            digest.update(chunk)
+    except OSError as error:
+        raise PrivilegeBundleError("cannot hash activation bundle artifact") from error
+    return digest.hexdigest()
+
+
+def validate_activation_bundle_tree(
+    directory: int, artifacts: tuple[Artifact, ...]
+) -> None:
+    """Check the exact tree through retained descriptors before candidate hashing."""
+    expected = {"manifest.json", *(artifact.path for artifact in artifacts)}
+    observed: set[str] = set()
+
+    def walk(parent: int, prefix: str) -> None:
+        try:
+            entries = list(os.scandir(parent))
+        except OSError as error:
+            raise PrivilegeBundleError(
+                "activation bundle tree is unreadable"
+            ) from error
+        for entry in entries:
+            relative = f"{prefix}/{entry.name}" if prefix else entry.name
+            try:
+                details = entry.stat(follow_symlinks=False)
+            except OSError as error:
+                raise PrivilegeBundleError(
+                    "activation bundle tree is unreadable"
+                ) from error
+            if stat.S_ISLNK(details.st_mode):
+                raise PrivilegeBundleError(f"unsafe bundle link: {relative}")
+            if stat.S_ISDIR(details.st_mode):
+                if not _safe_directory_details(details):
+                    raise PrivilegeBundleError(f"unsafe bundle directory: {relative}")
+                try:
+                    child = os.open(entry.name, _DIRECTORY_FLAGS, dir_fd=parent)
+                except OSError as error:
+                    raise PrivilegeBundleError("unsafe bundle path") from error
+                try:
+                    if not _safe_directory_details(os.fstat(child)):
+                        raise PrivilegeBundleError(
+                            f"unsafe bundle directory: {relative}"
+                        )
+                    walk(child, relative)
+                finally:
+                    os.close(child)
+                continue
+            if not _safe_regular_details(details):
+                raise PrivilegeBundleError(f"unsafe bundle artifact: {relative}")
+            observed.add(relative)
+
+    walk(directory, "")
     if observed != expected:
         raise PrivilegeBundleError("bundle has missing or extra files")
 
@@ -413,17 +538,26 @@ def _activation_artifacts(value: object) -> tuple[Artifact, ...]:
             or path in seen_paths
         ):
             raise PrivilegeBundleError(f"activation artifact is invalid: {role}")
+        if path != PRODUCTION_ARTIFACT_PATHS[role]:
+            raise PrivilegeBundleError(
+                f"activation artifact must use its canonical path: {role}"
+            )
         seen_paths.add(path)
         result.append(Artifact(role=role, path=path, sha256=digest))
     return tuple(result)
 
 
-def _verify_activation_artifacts(bundle: Path, artifacts: tuple[Artifact, ...]) -> None:
+def _verify_activation_artifacts(
+    directory: int, artifacts: tuple[Artifact, ...]
+) -> None:
     """Hash only a complete tree that has already rejected every symlink."""
     for artifact in artifacts:
-        source = bundle / artifact.path
-        _safe_regular(source)
-        if _sha256(source) != artifact.sha256:
+        descriptor = _open_activation_regular(directory, artifact.path)
+        try:
+            actual = _sha256_descriptor(descriptor)
+        finally:
+            os.close(descriptor)
+        if actual != artifact.sha256:
             raise PrivilegeBundleError(f"activation artifact differs: {artifact.role}")
 
 
@@ -434,33 +568,37 @@ def require_reviewed_activation_bundle(bundle: Path) -> None:
     future root lifecycle prove that a bundle has the complete production
     shape, but fails before any candidate key or digest becomes trusted.
     """
-    _safe_directory(bundle)
-    manifest_path = bundle / "manifest.json"
-    manifest = _json_bytes(_read_regular(manifest_path), manifest_path.name)
-    required_fields = frozenset(
-        {
-            "version",
-            "state",
-            "protocol_version",
-            "proof_provider",
-            "artifacts",
-            "selected_keys",
-        }
-    )
-    if (
-        frozenset(manifest) != required_fields
-        or manifest.get("version") != 1
-        or manifest.get("state") != "ready"
-        or manifest.get("protocol_version") != 2
-        or manifest.get("proof_provider") is not False
-    ):
-        raise PrivilegeBundleError(
-            "activation bundle is not a production version-two candidate"
+    directory = _open_activation_directory(bundle)
+    try:
+        manifest = _json_bytes(
+            _read_activation_regular(directory, "manifest.json"), "manifest.json"
         )
-    artifacts = _activation_artifacts(manifest["artifacts"])
-    _keys(manifest["selected_keys"])
-    _exact_bundle_files(bundle, artifacts)
-    _verify_activation_artifacts(bundle, artifacts)
+        required_fields = frozenset(
+            {
+                "version",
+                "state",
+                "protocol_version",
+                "proof_provider",
+                "artifacts",
+                "selected_keys",
+            }
+        )
+        if (
+            frozenset(manifest) != required_fields
+            or manifest.get("version") != 1
+            or manifest.get("state") != "ready"
+            or manifest.get("protocol_version") != 2
+            or manifest.get("proof_provider") is not False
+        ):
+            raise PrivilegeBundleError(
+                "activation bundle is not a production version-two candidate"
+            )
+        artifacts = _activation_artifacts(manifest["artifacts"])
+        _keys(manifest["selected_keys"])
+        validate_activation_bundle_tree(directory, artifacts)
+        _verify_activation_artifacts(directory, artifacts)
+    finally:
+        os.close(directory)
     raise PrivilegeLifecycleUnavailable(
         "reviewed production lock is absent; activation remains unavailable"
     )
@@ -503,7 +641,7 @@ def stage_privilege_bundle(destination: Path, bundle: Path) -> StagedPrivilegeBu
     artifact_list = _artifacts(manifest["artifacts"])
     artifacts = {artifact.role: artifact for artifact in artifact_list}
     keys = _keys(manifest["selected_keys"])
-    _exact_bundle_files(bundle, artifact_list)
+    _exact_inactive_bundle_files(bundle, artifact_list)
     for artifact in artifact_list:
         source = bundle / artifact.path
         _safe_regular(source)
