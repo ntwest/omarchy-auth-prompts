@@ -339,10 +339,18 @@ def test_unknown_enrolled_key_fingerprint_refuses_before_popup_or_pin() -> None:
     module = _seat_module()
     popup = _Popup()
     signer = _Signer()
-    controller = _controller(module, clock=_Clock(), popup=popup, signer=signer, turns=_Turns())
+    unknown = _challenge(selected_key=b"SHA256:caller-supplied-alias")
+    controller = _controller(
+        module,
+        clock=_Clock(),
+        popup=popup,
+        signer=signer,
+        turns=_Turns(),
+        verifier=_NativeChallengeVerifier(unknown),
+    )
 
     with pytest.raises(module.UnknownEnrolledKey):
-        controller.run(_signed_challenge(_challenge(selected_key=b"SHA256:caller-supplied-alias")))
+        controller.run(_signed_challenge(unknown))
     assert popup.contexts == []
     assert signer.calls == []
 
