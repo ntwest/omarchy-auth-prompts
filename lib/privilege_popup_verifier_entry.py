@@ -11,15 +11,21 @@ from __future__ import annotations
 import base64
 import json
 import sys
+import time
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, BinaryIO, Protocol, final
 
+from privilege_popup_context_socket import (
+    PopupContextSocketClient,
+    PopupVerifierContext,
+)
 from privilege_popup_verifier import (
     PopupAdmissionEnvelope,
     PopupAdmissionVerificationError,
     PopupAdmissionVerifier,
     VerifiedPopupAdmission,
 )
+from privilege_protocol import verify_broker_record
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -39,17 +45,58 @@ class PopupVerifierEntryError(ValueError):
 class InstalledPopupVerifier(Protocol):
     """Supply the root-configured verifier only after its installation checks pass."""
 
-    def load(self) -> PopupAdmissionVerifier:
-        """Return the configured verifier for this seat, or refuse."""
+    def load(self, envelope: PopupAdmissionEnvelope) -> PopupAdmissionVerifier:
+        """Return the verifier bound to this exact root admission, or refuse."""
         raise NotImplementedError
+
+
+class PopupContextProvider(Protocol):
+    """Read one root-derived verifier context for one exact raw envelope."""
+
+    def context(self, envelope: PopupAdmissionEnvelope) -> PopupVerifierContext:
+        """Return a context the root socket bound to this exact signed admission."""
+        raise NotImplementedError
+
+
+@final
+class ContextInstalledPopupVerifier:
+    """Build one verifier from the fixed root-owned context socket.
+
+    The context client fixes the socket path and validates its root peer.  The
+    returned expectation is then checked again against the same raw PUA and PUC
+    by :class:`PopupAdmissionVerifier`; neither the shell nor this executable
+    can select a broker pin, receiver, or verification key.
+    """
+
+    def __init__(
+        self,
+        *,
+        context_client: PopupContextProvider | None = None,
+        monotonic_nanoseconds: Callable[[], int] = time.monotonic_ns,
+    ) -> None:
+        self._context_client = (
+            PopupContextSocketClient() if context_client is None else context_client
+        )
+        self._monotonic_nanoseconds = monotonic_nanoseconds
+
+    def load(self, envelope: PopupAdmissionEnvelope) -> PopupAdmissionVerifier:
+        """Construct a verifier only from the fixed socket's live root context."""
+        context = self._context_client.context(envelope)
+        return PopupAdmissionVerifier(
+            expectation=context.expectation,
+            receiver_identity=context.receiver,
+            monotonic_nanoseconds=self._monotonic_nanoseconds,
+            native_verify=verify_broker_record,
+        )
 
 
 @final
 class UnavailableInstalledPopupVerifier:
     """Keep the entrypoint closed until a root-owned seat service is installed."""
 
-    def load(self) -> PopupAdmissionVerifier:
+    def load(self, envelope: PopupAdmissionEnvelope) -> PopupAdmissionVerifier:
         """Refuse because the inactive release has no installed root verifier."""
+        del envelope
         raise PopupVerifierEntryError("root popup verifier is unavailable")
 
 
@@ -273,6 +320,10 @@ class PopupVerifierEntrypoint:
     def verify_raw(self, raw: object) -> str:
         """Refuse untrusted data unless all signed fields and clocks match."""
         envelope = decode_raw_envelope(raw)
+        return self.verify_envelope(envelope)
+
+    def verify_envelope(self, envelope: PopupAdmissionEnvelope) -> str:
+        """Render one already decoded envelope after root context binding."""
         verified = self._verifier.verify(envelope)
         return normalized_open_envelope(
             verified,
@@ -294,12 +345,13 @@ def run_once(
     if len(raw) > _MAX_INPUT_BYTES:
         return 1
     try:
-        verifier = installed.load()
+        envelope = decode_raw_envelope(raw)
+        verifier = installed.load(envelope)
         result = PopupVerifierEntrypoint(
             verifier=verifier,
             monotonic_nanoseconds=monotonic_nanoseconds,
             epoch_milliseconds=epoch_milliseconds,
-        ).verify_raw(raw)
+        ).verify_envelope(envelope)
         output.write(result.encode("ascii"))
         output.flush()
     except (
@@ -312,14 +364,18 @@ def run_once(
     return 0
 
 
+def _epoch_milliseconds() -> int:
+    return time.time_ns() // 1_000_000
+
+
 def main() -> int:
-    """Run the deliberately inactive installed verifier without command-line inputs."""
+    """Run the fixed verifier, which refuses while its root seat service is absent."""
     if len(sys.argv) != 1:
         return 1
     return run_once(
         sys.stdin.buffer,
         sys.stdout.buffer,
-        installed=UnavailableInstalledPopupVerifier(),
-        monotonic_nanoseconds=lambda: 0,
-        epoch_milliseconds=lambda: 0,
+        installed=ContextInstalledPopupVerifier(),
+        monotonic_nanoseconds=time.monotonic_ns,
+        epoch_milliseconds=_epoch_milliseconds,
     )

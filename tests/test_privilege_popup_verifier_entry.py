@@ -9,6 +9,7 @@ from dataclasses import dataclass
 
 import privilege_popup_admission_wire as admission_wire
 import privilege_popup_card_wire as card_wire
+import privilege_popup_context_socket as context_socket
 import privilege_popup_verifier as verifier_core
 import privilege_popup_verifier_entry as entry
 import pytest
@@ -62,14 +63,48 @@ class _NativeVerifier:
         return VerifiedBrokerRecord(record=record, key=key, purpose=purpose)
 
 
+class _RejectingNativeVerifier:
+    """Fixture for a failed detached signature check."""
+
+    def __call__(
+        self,
+        record: bytes,
+        signature: bytes,
+        key: PublicKey,
+        purpose: BrokerPurpose,
+    ) -> VerifiedBrokerRecord:
+        del record, signature, key, purpose
+        raise ValueError("signature rejected")
+
+
 @dataclass
 class _Installed:
     """Fixture for a checked, installed root verifier."""
 
     verifier: verifier_core.PopupAdmissionVerifier
+    seen: verifier_core.PopupAdmissionEnvelope | None = None
 
-    def load(self) -> verifier_core.PopupAdmissionVerifier:
+    def load(
+        self, envelope: verifier_core.PopupAdmissionEnvelope
+    ) -> verifier_core.PopupAdmissionVerifier:
+        self.seen = envelope
         return self.verifier
+
+
+@dataclass
+class _ContextClient:
+    """Fixture for the fixed root context socket client."""
+
+    value: context_socket.PopupVerifierContext | Exception
+    seen: verifier_core.PopupAdmissionEnvelope | None = None
+
+    def context(
+        self, envelope: verifier_core.PopupAdmissionEnvelope
+    ) -> context_socket.PopupVerifierContext:
+        self.seen = envelope
+        if isinstance(self.value, Exception):
+            raise self.value
+        return self.value
 
 
 def _card() -> card_wire.PopupAdmissionCardRecord:
@@ -159,6 +194,18 @@ def _entry(
             epoch_milliseconds=lambda: 10_000,
         ),
         checked,
+    )
+
+
+def _context() -> context_socket.PopupVerifierContext:
+    return context_socket.PopupVerifierContext(
+        expectation=_expectation(),
+        receiver=context_socket.RootPopupReceiver(
+            socket_address=b"\0omarchy-privilege-root-123",
+            uid=0,
+            pid=123,
+            start_identity=456,
+        ),
     )
 
 
@@ -312,15 +359,92 @@ def test_run_once_writes_nothing_when_the_root_verifier_is_unavailable() -> None
 
 def test_run_once_writes_one_result_only_after_successful_verification() -> None:
     checked, installed_verifier = _entry()
+    installed = _Installed(installed_verifier)
     output = io.BytesIO()
 
     status = entry.run_once(
         io.BytesIO(_raw_frame()),
         output,
-        installed=_Installed(installed_verifier),
+        installed=installed,
         monotonic_nanoseconds=lambda: 1_000_000,
         epoch_milliseconds=lambda: 10_000,
     )
 
     assert status == 0
     assert output.getvalue() == checked.verify_raw(_raw_frame()).encode("ascii")
+    assert installed.seen == entry.decode_raw_envelope(_raw_frame())
+
+
+def test_context_loader_binds_the_decoded_envelope_before_native_verification(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    raw = _raw_frame()
+    decoded = entry.decode_raw_envelope(raw)
+    context_client = _ContextClient(_context())
+    native = _NativeVerifier(
+        expected_record=decoded.admission_record,
+        expected_key=_expectation().issuer_broker,
+    )
+    monkeypatch.setattr(entry, "verify_broker_record", native)
+    installed = entry.ContextInstalledPopupVerifier(
+        context_client=context_client,
+        monotonic_nanoseconds=lambda: 1_000_000,
+    )
+    output = io.BytesIO()
+
+    status = entry.run_once(
+        io.BytesIO(raw),
+        output,
+        installed=installed,
+        monotonic_nanoseconds=lambda: 1_000_000,
+        epoch_milliseconds=lambda: 10_000,
+    )
+
+    assert status == 0
+    assert context_client.seen == decoded
+    assert json.loads(output.getvalue())["card"]["capability"]["ready"] is False
+
+
+def test_context_loader_writes_nothing_when_the_fixed_socket_refuses() -> None:
+    context_client = _ContextClient(
+        context_socket.PopupContextSocketError("root service unavailable")
+    )
+    installed = entry.ContextInstalledPopupVerifier(
+        context_client=context_client,
+        monotonic_nanoseconds=lambda: 1_000_000,
+    )
+    output = io.BytesIO()
+
+    status = entry.run_once(
+        io.BytesIO(_raw_frame()),
+        output,
+        installed=installed,
+        monotonic_nanoseconds=lambda: 1_000_000,
+        epoch_milliseconds=lambda: 10_000,
+    )
+
+    assert status == 1
+    assert output.getvalue() == b""
+    assert context_client.seen == entry.decode_raw_envelope(_raw_frame())
+
+
+def test_context_loader_writes_nothing_when_native_signature_check_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(entry, "verify_broker_record", _RejectingNativeVerifier())
+    installed = entry.ContextInstalledPopupVerifier(
+        context_client=_ContextClient(_context()),
+        monotonic_nanoseconds=lambda: 1_000_000,
+    )
+    output = io.BytesIO()
+
+    status = entry.run_once(
+        io.BytesIO(_raw_frame()),
+        output,
+        installed=installed,
+        monotonic_nanoseconds=lambda: 1_000_000,
+        epoch_milliseconds=lambda: 10_000,
+    )
+
+    assert status == 1
+    assert output.getvalue() == b""
