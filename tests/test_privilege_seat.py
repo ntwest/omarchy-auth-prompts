@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from importlib import import_module
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
 import pytest
-from privilege_protocol import BrokerPurpose, Challenge, Invocation
+from privilege_protocol import BrokerPurpose, Challenge, Invocation, encode_challenge
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -57,6 +57,57 @@ class _Turns:
 
 
 @dataclass(frozen=True)
+class _SoftwareBrokerPin:
+    """A deterministic target-broker enrollment pin, never an SSH host alias."""
+
+    fingerprint: str
+
+
+_TARGET_BROKER = _SoftwareBrokerPin("SHA256:target-broker")
+
+
+@dataclass(frozen=True)
+class _SignedChallenge:
+    """An untrusted transport envelope; its presentation flag has no authority."""
+
+    challenge: Challenge
+    signed_frame: bytes
+    broker_pin: _SoftwareBrokerPin
+    purpose: BrokerPurpose
+    presentation_verified: bool
+
+
+@dataclass
+class _NativeChallengeVerifier:
+    """A software fake for the injected native verifier's exact-binding boundary."""
+
+    expected_challenge: Challenge
+    expected_broker_pin: _SoftwareBrokerPin = _TARGET_BROKER
+    expected_purpose: BrokerPurpose = BrokerPurpose.CHALLENGE
+    calls: list[object] = field(default_factory=list)
+
+    def verify(
+        self,
+        envelope: object,
+        *,
+        broker_pin: _SoftwareBrokerPin,
+        purpose: BrokerPurpose,
+    ) -> Challenge | None:
+        self.calls.append(envelope)
+        if (
+            not isinstance(envelope, _SignedChallenge)
+            or broker_pin != self.expected_broker_pin
+            or purpose is not self.expected_purpose
+            or envelope.broker_pin != self.expected_broker_pin
+            or envelope.purpose is not self.expected_purpose
+            or envelope.challenge.protocol_version != 1
+            or envelope.signed_frame != encode_challenge(self.expected_challenge)
+        ):
+            return None
+        return self.expected_challenge
+
+
+@dataclass(frozen=True)
 class _TrustedRoster:
     """A fixed local enrollment map; the challenge carries no caller-supplied key alias."""
 
@@ -103,8 +154,8 @@ class _CardContext(Protocol):
 class _SeatController(Protocol):
     """Only the small injected controller seam is required by these tests."""
 
-    def run(self, challenge: Challenge) -> _Approval:
-        """Approve one verified challenge or fail closed."""
+    def run(self, challenge: object) -> _Approval:
+        """Approve one native-verified signed envelope or fail closed."""
         ...
 
 
@@ -144,6 +195,24 @@ def _challenge(
     )
 
 
+def _signed_challenge(
+    challenge: Challenge,
+    *,
+    broker_pin: _SoftwareBrokerPin = _TARGET_BROKER,
+    purpose: BrokerPurpose = BrokerPurpose.CHALLENGE,
+    presentation_verified: bool = True,
+    signed_frame: bytes | None = None,
+) -> _SignedChallenge:
+    """Build a transport fixture with exact bytes from the canonical frame encoder."""
+    return _SignedChallenge(
+        challenge=challenge,
+        signed_frame=encode_challenge(challenge) if signed_frame is None else signed_frame,
+        broker_pin=broker_pin,
+        purpose=purpose,
+        presentation_verified=presentation_verified,
+    )
+
+
 def _seat_module() -> ModuleType:
     """Load the future controller without calling a real popup, key, or transport."""
     return import_module("privilege_seat")
@@ -157,13 +226,17 @@ def _controller(
     signer: _Signer,
     turns: _Turns,
     roster: _TrustedRoster = _ROSTER,
+    verifier: _NativeChallengeVerifier | None = None,
 ) -> _SeatController:
+    active_verifier = _NativeChallengeVerifier(_challenge()) if verifier is None else verifier
     controller = module.SeatController(
         clock=clock.monotonic,
         popup=popup,
         signer=signer,
         turns=turns,
         roster=roster,
+        verifier=active_verifier,
+        target_broker_pin=_TARGET_BROKER,
     )
     assert isinstance(controller, _SeatController)
     return controller
@@ -178,7 +251,7 @@ def test_complete_verified_context_is_visible_before_one_pin_and_one_signature()
     turns = _Turns()
     controller = _controller(module, clock=clock, popup=popup, signer=signer, turns=turns)
 
-    approval = controller.run(_challenge())
+    approval = controller.run(_signed_challenge(_challenge()))
 
     assert approval.signature == b"software-signature"
     assert len(popup.contexts) == 1
@@ -196,6 +269,56 @@ def test_complete_verified_context_is_visible_before_one_pin_and_one_signature()
     assert len(signer.calls) == 1
 
 
+def test_seat_requires_exact_target_broker_verification_before_popup_or_pin() -> None:
+    """A presentation flag and a plain challenge are not proof of a signed target invocation."""
+    module = _seat_module()
+    canonical = _challenge()
+    verifier = _NativeChallengeVerifier(canonical)
+    popup = _Popup()
+    signer = _Signer()
+    controller = _controller(
+        module,
+        clock=_Clock(),
+        popup=popup,
+        signer=signer,
+        turns=_Turns(),
+        verifier=verifier,
+    )
+    valid = _signed_challenge(canonical)
+
+    assert controller.run(valid).signature == b"software-signature"
+    assert verifier.calls == [valid]
+    assert len(popup.contexts) == 1
+    assert len(signer.calls) == 1
+
+    modified_invocation = replace(
+        canonical,
+        invocation=replace(canonical.invocation, argv=(b"/usr/bin/whoami",)),
+    )
+    unsupported_version = replace(canonical, protocol_version=2)
+    rejected = (
+        canonical,
+        _signed_challenge(
+            canonical,
+            broker_pin=_SoftwareBrokerPin("SHA256:wrong-target-broker"),
+            presentation_verified=True,
+        ),
+        _signed_challenge(canonical, purpose=BrokerPurpose.ORIGIN, presentation_verified=True),
+        _signed_challenge(modified_invocation, presentation_verified=True),
+        _signed_challenge(
+            unsupported_version,
+            presentation_verified=True,
+            signed_frame=b"unsupported-version-frame",
+        ),
+    )
+
+    for envelope in rejected:
+        with pytest.raises(module.UnverifiedChallenge):
+            controller.run(envelope)
+        assert len(popup.contexts) == 1
+        assert len(signer.calls) == 1
+
+
 def test_unknown_enrolled_key_fingerprint_refuses_before_popup_or_pin() -> None:
     """Only the trusted local roster may turn an enrolled fingerprint into a human key label."""
     module = _seat_module()
@@ -204,7 +327,7 @@ def test_unknown_enrolled_key_fingerprint_refuses_before_popup_or_pin() -> None:
     controller = _controller(module, clock=_Clock(), popup=popup, signer=signer, turns=_Turns())
 
     with pytest.raises(module.UnknownEnrolledKey):
-        controller.run(_challenge(selected_key=b"SHA256:caller-supplied-alias"))
+        controller.run(_signed_challenge(_challenge(selected_key=b"SHA256:caller-supplied-alias")))
     assert popup.contexts == []
     assert signer.calls == []
 
@@ -224,7 +347,7 @@ def test_injected_trusted_roster_label_is_shown_instead_of_a_hardcoded_label() -
         roster=replacement_roster,
     )
 
-    controller.run(_challenge())
+    controller.run(_signed_challenge(_challenge()))
 
     assert len(popup.contexts) == 1
     context = popup.contexts[0]
@@ -248,7 +371,7 @@ def test_empty_trusted_roster_refuses_before_popup_or_pin() -> None:
     )
 
     with pytest.raises(module.UnknownEnrolledKey):
-        controller.run(_challenge())
+        controller.run(_signed_challenge(_challenge()))
     assert popup.contexts == []
     assert signer.calls == []
 
@@ -268,7 +391,7 @@ def test_unknown_or_locked_seat_refuses_before_popup_or_signer() -> None:
         )
 
         with pytest.raises(module.SeatLocked):
-            controller.run(_challenge())
+            controller.run(_signed_challenge(_challenge()))
         assert popup.contexts == []
         assert signer.calls == []
 
@@ -282,7 +405,7 @@ def test_seat_uses_its_local_monotonic_expiry_without_extending_target_lifetime(
     controller = _controller(module, clock=clock, popup=popup, signer=signer, turns=_Turns())
 
     with pytest.raises(module.SeatExpired):
-        controller.run(_challenge(remaining_nanoseconds=5_000_000_000))
+        controller.run(_signed_challenge(_challenge(remaining_nanoseconds=5_000_000_000)))
     assert len(popup.contexts) == 1
     context = popup.contexts[0]
     assert isinstance(context, _CardContext)
@@ -300,7 +423,7 @@ def test_cancelled_popup_cleans_up_without_a_signature() -> None:
     controller = _controller(module, clock=_Clock(), popup=popup, signer=signer, turns=turns)
 
     with pytest.raises(module.SeatCancelled):
-        controller.run(_challenge())
+        controller.run(_signed_challenge(_challenge()))
     assert signer.calls == []
     assert turns.events == ["acquire:signer", "release:signer"]
 
@@ -317,7 +440,7 @@ def test_signer_turn_releases_before_the_target_authentication_turn() -> None:
         turns=turns,
     )
 
-    controller.run(_challenge())
+    controller.run(_signed_challenge(_challenge()))
 
     assert turns.events == [
         "acquire:signer",
