@@ -1,0 +1,111 @@
+"""Render one verified privilege challenge for the separate approval panel."""
+
+from __future__ import annotations
+
+import json
+import math
+import re
+from typing import TYPE_CHECKING
+
+from privilege_protocol import (
+    MAX_RENDERED_COMMAND_BYTES,
+    ProtocolError,
+    validate_pkexec_strings,
+)
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+    from privilege_seat import CardContext
+
+_HEX_ID = re.compile(r"[0-9a-f]{32}\Z")
+_FINGERPRINT = re.compile(r"SHA256:[A-Za-z0-9+/]{43}\Z")
+_REPLY_PATH = re.compile(
+    r"/run/user/[1-9][0-9]*/omarchy-privilege/seat/r\.([0-9a-f]{32})\Z"
+)
+_CAPABILITY = {
+    "version": 1,
+    "completeContext": True,
+    "requestCleanup": True,
+    "combinedApproval": True,
+    "boundInvocation": True,
+}
+_MAX_SAFE_INTEGER = (1 << 53) - 1
+
+
+class PopupProtocolError(ValueError):
+    """The verified context cannot be safely presented or answered."""
+
+
+def _safe_label(value: str) -> bool:
+    return (
+        bool(value)
+        and len(value) <= 80
+        and value.strip() == value
+        and all(32 <= ord(character) <= 126 for character in value)
+        and "unknown" not in value.casefold()
+    )
+
+
+def build_open_envelope(
+    context: CardContext,
+    *,
+    now_monotonic: float,
+    now_epoch_ms: int,
+    reply: Path,
+    request_key: str,
+) -> str:
+    """Encode only controller-verified fields for one request-bound private FIFO."""
+    remaining = context.approval_deadline_monotonic - now_monotonic
+    path = str(reply)
+    matched_path = _REPLY_PATH.fullmatch(path)
+    if (
+        not math.isfinite(remaining)
+        or not 0 < remaining <= 600
+        or not 0 < now_epoch_ms <= _MAX_SAFE_INTEGER - 600_000
+        or _HEX_ID.fullmatch(context.request_id) is None
+        or _HEX_ID.fullmatch(request_key) is None
+        or matched_path is None
+        or matched_path.group(1) != request_key
+        or context.requesting_account != "ntw"
+        or context.execution_account != "root"
+        or context.selected_key not in {"0406", "0407"}
+        or _FINGERPRINT.fullmatch(context.key_fingerprint) is None
+        or any(not _safe_label(label) for label in
+               (context.requester, context.target, context.seat))
+    ):
+        raise PopupProtocolError("privilege context cannot be presented")
+    try:
+        validate_pkexec_strings(context.argv_bytes, display_limit=MAX_RENDERED_COMMAND_BYTES)
+    except ProtocolError as exc:
+        raise PopupProtocolError("privilege command cannot be presented") from exc
+    remaining_ms = math.ceil(remaining * 1000)
+    seconds = math.ceil(remaining)
+    if not 0 < remaining_ms <= 600_000 or not 0 < seconds <= 600:
+        raise PopupProtocolError("privilege approval deadline is invalid")
+    card: dict[str, object] = {
+        "capability": _CAPABILITY,
+        "verified": True,
+        "phase": "approval",
+        "requestId": context.request_id,
+        "requester": context.requester,
+        "target": context.target,
+        "seat": context.seat,
+        "requesterUser": context.requesting_account,
+        "executionUser": context.execution_account,
+        "keyLabel": context.selected_key,
+        "keyFingerprint": context.key_fingerprint,
+        "expiresInSeconds": seconds,
+        "expiresLabel": f"within {seconds} seconds",
+        "argv": [list(argument) for argument in context.argv_bytes],
+        "preview": False,
+    }
+    envelope: dict[str, object] = {
+        "action": "open",
+        "card": card,
+        "deadlineEpochMs": now_epoch_ms + remaining_ms,
+        "reply": path,
+        "requestId": context.request_id,
+        "requestKey": request_key,
+    }
+    return json.dumps(envelope, separators=(",", ":"), sort_keys=True)
