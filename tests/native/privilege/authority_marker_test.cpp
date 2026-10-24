@@ -138,6 +138,19 @@ auto death_delayed_probe(char *const executable) -> bool {
     int status{};
     return ::waitpid(child, &status, 0) == child && status == 0;
 }
+
+auto seat_death_probe(char *const executable) -> bool {
+    char mode[] = "seat-death-probe";
+    char guard[] = "OMARCHY_PRIVILEGE_MARKER_PROBE=1";
+    char *const arguments[] = {executable, mode, nullptr};
+    char *const environment[] = {guard, nullptr};
+    int child{};
+    if (::posix_spawn(&child, executable, nullptr, nullptr, arguments, environment) != 0) {
+        return false;
+    }
+    int status{};
+    return ::waitpid(child, &status, 0) == child && status == 0;
+}
 } // namespace
 
 auto main(const int argc, char *const *const argv) -> int {
@@ -148,5 +161,6 @@ auto main(const int argc, char *const *const argv) -> int {
     const bool callback = test_executable(argv[2], false);
     const bool handshake = death_handshake_probe(argv[1]);
     const bool delayed = death_delayed_probe(argv[1]);
-    return authority && callback && handshake && delayed ? 0 : 1;
+    const bool seat_death = seat_death_probe(argv[1]);
+    return authority && callback && handshake && delayed && seat_death ? 0 : 1;
 }

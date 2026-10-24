@@ -75,6 +75,7 @@ enum class RunMode {
     timing,
     seat_loss,
     multiple,
+    seat_death,
 };
 
 struct DeathReport final {
@@ -1301,8 +1302,9 @@ auto run_with_launcher(privilege::Launcher &launcher, const privilege::Authority
 }
 
 auto lifecycle_job(privilege::Launcher &launcher, const privilege::Scope &scope,
-                   const privilege::RequestId &output) -> privilege::Result<privilege::OwnedJob> {
-    auto invocation = invocation_for(output);
+                   const privilege::RequestId &output, const bool hold_command = false)
+    -> privilege::Result<privilege::OwnedJob> {
+    auto invocation = invocation_for(output, guest_program, hold_command);
     if (!invocation.has_value()) {
         return std::unexpected{invocation.error()};
     }
@@ -1483,9 +1485,50 @@ struct RootLossController final {
     Descriptor seat;
     Descriptor transport;
     Descriptor peer;
+    Descriptor event_report;
 };
 
-auto start_root_loss_controller(const bool seat_lock) -> std::optional<RootLossController> {
+enum class RootLossEvent { seat_lock, disconnect, seat_death };
+
+auto root_loss_controller_child(const RootLossEvent event, const Descriptor &command_read,
+                                Descriptor &command_write, Descriptor &seat, Descriptor &transport,
+                                Descriptor &peer, Descriptor &event_read,
+                                const Descriptor &event_write) -> void {
+    (void)::close(marker_descriptor);
+    command_write.reset();
+    event_read.reset();
+    transport.reset();
+    if (event == RootLossEvent::seat_lock) {
+        peer.reset();
+    } else if (event == RootLossEvent::disconnect) {
+        seat.reset();
+    }
+    char command{};
+    const char expected =
+        event == RootLossEvent::seat_lock ? 'L' : (event == RootLossEvent::disconnect ? 'D' : 'S');
+    if (::read(command_read.get(), &command, 1U) != 1 || command != expected) {
+        _exit(75);
+    }
+    if (event != RootLossEvent::disconnect) {
+        const std::uint64_t locked{1U};
+        if (::write(seat.get(), &locked, sizeof(locked)) != static_cast<ssize_t>(sizeof(locked))) {
+            _exit(76);
+        }
+    }
+    if (event != RootLossEvent::seat_lock) {
+        peer.reset();
+    }
+    const auto event_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                              std::chrono::steady_clock::now().time_since_epoch())
+                              .count();
+    if (::write(event_write.get(), &event_ns, sizeof(event_ns)) !=
+        static_cast<ssize_t>(sizeof(event_ns))) {
+        _exit(77);
+    }
+    _exit(0);
+}
+
+auto start_root_loss_controller(const RootLossEvent event) -> std::optional<RootLossController> {
     Descriptor seat{::eventfd(0U, EFD_CLOEXEC | EFD_NONBLOCK)};
     std::array<int, 2> sockets{};
     if (!seat.valid() ||
@@ -1500,34 +1543,23 @@ auto start_root_loss_controller(const bool seat_lock) -> std::optional<RootLossC
     }
     Descriptor command_read{commands[0]};
     Descriptor command_write{commands[1]};
+    std::array<int, 2> event_report{};
+    if (::pipe2(event_report.data(), O_CLOEXEC) != 0) {
+        return std::nullopt;
+    }
+    Descriptor event_read{event_report[0]};
+    Descriptor event_write{event_report[1]};
     const auto child = ::fork();
     if (child == 0) {
-        (void)::close(marker_descriptor);
-        command_write.reset();
-        transport.reset();
-        if (seat_lock) {
-            peer.reset();
-        } else {
-            seat.reset();
-        }
-        char command{};
-        if (::read(command_read.get(), &command, 1U) != 1 || command != (seat_lock ? 'L' : 'D')) {
-            _exit(75);
-        }
-        if (seat_lock) {
-            const std::uint64_t locked{1U};
-            if (::write(seat.get(), &locked, sizeof(locked)) !=
-                static_cast<ssize_t>(sizeof(locked))) {
-                _exit(76);
-            }
-        }
-        _exit(0);
+        root_loss_controller_child(event, command_read, command_write, seat, transport, peer,
+                                   event_read, event_write);
     }
     command_read.reset();
+    event_write.reset();
     if (child <= 0) {
         return std::nullopt;
     }
-    if (!seat_lock) {
+    if (event != RootLossEvent::seat_lock) {
         peer.reset();
     }
     return RootLossController{
@@ -1536,6 +1568,7 @@ auto start_root_loss_controller(const bool seat_lock) -> std::optional<RootLossC
         .seat = std::move(seat),
         .transport = std::move(transport),
         .peer = std::move(peer),
+        .event_report = std::move(event_read),
     };
 }
 
@@ -1544,7 +1577,9 @@ auto trigger_root_loss_controller(RootLossController &controller, const char com
     controller.command.reset();
     const auto status = wait_for_death_worker(controller.process);
     controller.process = -1;
-    return sent && status.has_value() && *status == 0;
+    std::int64_t event_ns{};
+    return sent && status.has_value() && *status == 0 &&
+           read_exact(controller.event_report.get(), &event_ns, sizeof(event_ns)) && event_ns > 0;
 }
 
 struct ControlledJob final {
@@ -1555,10 +1590,10 @@ struct ControlledJob final {
 
 auto prepare_controlled_job(privilege::Launcher &launcher, const privilege::Route &route,
                             const privilege::Scope &scope, const privilege::ByteView public_key,
-                            const privilege::PrecommitSources &sources)
-    -> std::optional<ControlledJob> {
+                            const privilege::PrecommitSources &sources,
+                            const bool hold_command = false) -> std::optional<ControlledJob> {
     const auto output = random_id();
-    auto job = lifecycle_job(launcher, scope, output);
+    auto job = lifecycle_job(launcher, scope, output, hold_command);
     if (!job.has_value()) {
         return std::nullopt;
     }
@@ -1596,6 +1631,48 @@ auto target_turn_released() -> bool {
         (void)::poll(nullptr, 0U, 10);
     }
     return false;
+}
+
+struct ResourceIdentity final {
+    dev_t device;
+    ino_t inode;
+};
+
+auto resource_identity(const int descriptor) -> std::optional<ResourceIdentity> {
+    struct stat metadata{};
+    if (descriptor < 0 || ::fstat(descriptor, &metadata) != 0) {
+        return std::nullopt;
+    }
+    return ResourceIdentity{.device = metadata.st_dev, .inode = metadata.st_ino};
+}
+
+auto owned_resources_closed(const ResourceIdentity seat, const ResourceIdentity transport) -> bool {
+    std::error_code error;
+    const std::filesystem::directory_iterator end{};
+    for (std::filesystem::directory_iterator current{"/proc/self/fd", error};
+         !error && current != end; current.increment(error)) {
+        const auto name = current->path().filename().string();
+        int descriptor{-1};
+        const auto parsed = std::from_chars(name.data(), name.data() + name.size(), descriptor);
+        if (parsed.ec != std::errc{} || parsed.ptr != name.data() + name.size()) {
+            return false;
+        }
+        struct stat metadata{};
+        if (::fstat(descriptor, &metadata) != 0) {
+            return false;
+        }
+        const bool matched_seat = metadata.st_dev == seat.device && metadata.st_ino == seat.inode;
+        const bool matched_transport =
+            metadata.st_dev == transport.device && metadata.st_ino == transport.inode;
+        if (matched_seat || matched_transport) {
+            return false;
+        }
+        const auto target = std::filesystem::read_symlink(current->path(), error);
+        if (error || target == guest_program || target == target_turn_path) {
+            return false;
+        }
+    }
+    return !error && target_turn_released();
 }
 
 auto controlled_refusal(privilege::Launcher &launcher, ControlledJob &controlled,
@@ -1636,7 +1713,8 @@ auto run_seat_loss_case(privilege::Launcher &launcher, const privilege::Route &r
         std::cerr << "authority seat_loss stage=unbound_challenge\n";
         return false;
     }
-    auto controller = start_root_loss_controller(seat_lock);
+    auto controller = start_root_loss_controller(seat_lock ? RootLossEvent::seat_lock
+                                                           : RootLossEvent::disconnect);
     if (!controller.has_value()) {
         std::cerr << "authority seat_loss stage=controller\n";
         return false;
@@ -1656,6 +1734,182 @@ auto run_seat_loss_case(privilege::Launcher &launcher, const privilege::Route &r
     job.reset();
     return check(refused, seat_lock ? "seat_lock_before_commit_refuses"
                                     : "disconnect_before_commit_refuses");
+}
+
+auto run_precommit_seat_death(privilege::Launcher &launcher, const privilege::Route &route,
+                              const privilege::Scope &scope, const privilege::ByteView public_key)
+    -> bool {
+    auto controller = start_root_loss_controller(RootLossEvent::seat_death);
+    if (!controller.has_value()) {
+        return false;
+    }
+    const auto seat = resource_identity(controller->seat.get());
+    const auto transport = resource_identity(controller->transport.get());
+    bool refused = false;
+    {
+        auto sources = privilege::PrecommitSources::create(controller->seat.get(),
+                                                           controller->transport.get());
+        auto job = sources.has_value()
+                       ? prepare_controlled_job(launcher, route, scope, public_key, *sources)
+                       : std::nullopt;
+        const bool delivered =
+            trigger_root_loss_controller(*controller, job.has_value() ? 'S' : 'X');
+        if (job.has_value()) {
+            refused = controlled_refusal(launcher, *job, delivered);
+        }
+    }
+    controller->seat.reset();
+    controller->transport.reset();
+    controller->event_report.reset();
+    return check(seat.has_value() && transport.has_value() && refused &&
+                     owned_resources_closed(*seat, *transport),
+                 "seat_death_before_commit_closes_resources");
+}
+
+auto seat_death_probe() -> int {
+    auto controller = start_root_loss_controller(RootLossEvent::seat_death);
+    if (!controller.has_value()) {
+        return 1;
+    }
+    auto sources =
+        privilege::PrecommitSources::create(controller->seat.get(), controller->transport.get());
+    const bool initially_live = sources.has_value() && sources->live();
+    const bool delivered = trigger_root_loss_controller(*controller, 'S');
+    std::array<pollfd, 2> watched{
+        pollfd{.fd = controller->seat.get(), .events = POLLIN, .revents = 0},
+        pollfd{.fd = controller->transport.get(), .events = POLLRDHUP, .revents = 0},
+    };
+    const bool observed =
+        ::poll(watched.data(), watched.size(), 0) == 2 &&
+        (static_cast<unsigned int>(watched[0].revents) & static_cast<unsigned int>(POLLIN)) != 0U &&
+        (static_cast<unsigned int>(watched[1].revents) &
+         static_cast<unsigned int>(POLLRDHUP | POLLHUP)) != 0U;
+    return initially_live && delivered && observed && !sources->live() ? 0 : 1;
+}
+
+auto watch_commit_then_end_seat(const privilege::RequestId &request_id, const int command,
+                                const int report) -> void {
+    const int command_copy = ::fcntl(command, F_DUPFD_CLOEXEC, 20);
+    const int report_copy = ::fcntl(report, F_DUPFD_CLOEXEC, 20);
+    if (command_copy < 0 || report_copy < 0 || ::dup2(command_copy, STDIN_FILENO) < 0 ||
+        ::dup2(report_copy, STDOUT_FILENO) < 0 || ::close_range(3U, UINT_MAX, 0) != 0) {
+        _exit(76);
+    }
+    auto outcomes =
+        privilege::OutcomeStore::open(std::filesystem::path{guest_state_root} / "outcomes");
+    if (!outcomes.has_value()) {
+        _exit(77);
+    }
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{12};
+    while (std::chrono::steady_clock::now() < deadline) {
+        const auto current = (*outcomes)->query(request_id);
+        if (!current.has_value()) {
+            _exit(78);
+        }
+        if (std::holds_alternative<privilege::Committed>(current->outcome)) {
+            constexpr char death{'S'};
+            constexpr char observed{'C'};
+            const bool delivered = ::write(STDIN_FILENO, &death, 1U) == 1 &&
+                                   ::write(STDOUT_FILENO, &observed, 1U) == 1;
+            _exit(delivered ? 0 : 79);
+        }
+        if (std::holds_alternative<privilege::Finished>(current->outcome)) {
+            _exit(80);
+        }
+        (void)::poll(nullptr, 0U, 10);
+    }
+    _exit(81);
+}
+
+auto log_postcommit_failure(const bool result_ok, const bool watcher_ok, const bool controller_ok,
+                            const bool event_before_end, const bool cancel_safe) -> void {
+    std::cerr << "authority seat_death stage=postcommit"
+              << " result=" << result_ok << " watcher=" << watcher_ok
+              << " controller=" << controller_ok << " event_before_end=" << event_before_end
+              << " cancel=" << cancel_safe << '\n';
+}
+
+auto run_postcommit_seat_death(privilege::Launcher &launcher, const privilege::Route &route,
+                               const privilege::Scope &scope, const privilege::ByteView public_key)
+    -> bool {
+    auto controller = start_root_loss_controller(RootLossEvent::seat_death);
+    if (!controller.has_value()) {
+        return false;
+    }
+    const auto seat = resource_identity(controller->seat.get());
+    const auto transport = resource_identity(controller->transport.get());
+    bool after_commit = false;
+    bool cancel_safe = false;
+    {
+        auto sources = privilege::PrecommitSources::create(controller->seat.get(),
+                                                           controller->transport.get());
+        auto job = sources.has_value()
+                       ? prepare_controlled_job(launcher, route, scope, public_key, *sources, true)
+                       : std::nullopt;
+        if (!job.has_value()) {
+            std::cerr << "authority seat_death stage=postcommit_prepare\n";
+            (void)trigger_root_loss_controller(*controller, 'X');
+            return false;
+        }
+        std::array<int, 2> reports{};
+        if (::pipe2(reports.data(), O_CLOEXEC) != 0) {
+            (void)trigger_root_loss_controller(*controller, 'S');
+            return false;
+        }
+        Descriptor const report_read{reports[0]};
+        Descriptor report_write{reports[1]};
+        const auto watcher = ::fork();
+        if (watcher == 0) {
+            watch_commit_then_end_seat(job->job.request_id, controller->command.get(),
+                                       report_write.get());
+        }
+        report_write.reset();
+        controller->command.reset();
+        if (watcher <= 0) {
+            (void)wait_for_death_worker(controller->process);
+            controller->process = -1;
+            return false;
+        }
+        auto result = launcher.commit_job(job->job, job->receipt);
+        char observed{};
+        const bool reported = read_exact(report_read.get(), &observed, 1U) && observed == 'C';
+        const auto watcher_status = wait_for_death_worker(watcher);
+        const auto controller_status = wait_for_death_worker(controller->process);
+        controller->process = -1;
+        std::int64_t death_ns{};
+        const bool event_reported =
+            read_exact(controller->event_report.get(), &death_ns, sizeof(death_ns));
+        const auto cancelled = launcher.cancel_job(job->job.request_id);
+        const auto queried = launcher.query_outcome(job->job.request_id);
+        const auto replay = launcher.commit_job(job->job, job->receipt);
+        std::ifstream observation{observation_path(job->output)};
+        const std::string contents{std::istreambuf_iterator<char>{observation},
+                                   std::istreambuf_iterator<char>{}};
+        const auto command_end = report_number(contents, "command_end_ns=");
+        const bool result_ok = result.has_value() && finished_zero(*result);
+        const bool watcher_ok = reported && watcher_status.has_value() && *watcher_status == 0;
+        const bool controller_ok =
+            controller_status.has_value() && *controller_status == 0 && event_reported;
+        const bool event_before_end =
+            command_end.has_value() && death_ns > 0 && death_ns < *command_end;
+        after_commit = result_ok && watcher_ok && controller_ok && event_before_end;
+        cancel_safe = cancelled.has_value() && queried.has_value() && replay.has_value() &&
+                      std::holds_alternative<privilege::Finished>(cancelled->outcome) &&
+                      std::holds_alternative<privilege::Finished>(queried->outcome) &&
+                      std::holds_alternative<privilege::Finished>(replay->outcome) &&
+                      job->job.parent.pid > 0 && job->job.child.pid > 0;
+        if (!after_commit || !cancel_safe) {
+            log_postcommit_failure(result_ok, watcher_ok, controller_ok, event_before_end,
+                                   cancel_safe);
+        }
+    }
+    controller->seat.reset();
+    controller->transport.reset();
+    controller->event_report.reset();
+    const bool closed =
+        seat.has_value() && transport.has_value() && owned_resources_closed(*seat, *transport);
+    return check(after_commit && closed, "seat_death_after_commit_closes_resources") &&
+           check(cancel_safe, "post_commit_cancel_never_promises_nonexecution");
 }
 
 auto run_selected_mode(const RunMode mode, privilege::Launcher &launcher,
@@ -1690,6 +1944,11 @@ auto run_selected_mode(const RunMode mode, privilege::Launcher &launcher,
                    : 1;
     case RunMode::multiple:
         return run_multiple(launcher, route, scope, public_key) ? 0 : 1;
+    case RunMode::seat_death:
+        return run_precommit_seat_death(launcher, route, scope, public_key) &&
+                       run_postcommit_seat_death(launcher, route, scope, public_key)
+                   ? 0
+                   : 1;
     case RunMode::one_request:
     case RunMode::full:
         return run_with_launcher(launcher, instance, outcomes, route, scope, public_key,
@@ -1699,7 +1958,7 @@ auto run_selected_mode(const RunMode mode, privilege::Launcher &launcher,
 }
 
 auto parse_run_mode(const std::string_view command) -> std::optional<RunMode> {
-    constexpr std::array<std::pair<std::string_view, RunMode>, 9> names{
+    constexpr std::array<std::pair<std::string_view, RunMode>, 10> names{
         {
             {"run", RunMode::full},
             {"run-one", RunMode::one_request},
@@ -1710,6 +1969,7 @@ auto parse_run_mode(const std::string_view command) -> std::optional<RunMode> {
             {"run-timing", RunMode::timing},
             {"run-seat-loss", RunMode::seat_loss},
             {"run-multiple", RunMode::multiple},
+            {"run-seat-death", RunMode::seat_death},
         },
     };
     const auto found = std::ranges::find_if(
@@ -1783,7 +2043,7 @@ auto run(const std::filesystem::path &image, const std::filesystem::path &enroll
     }
     ScopeGuard const held_scope{*scope};
     privilege::LauncherOptions options;
-    if (mode != RunMode::seat_loss) {
+    if (mode != RunMode::seat_loss && mode != RunMode::seat_death) {
         options.controller_requirement =
             privilege::LauncherOptions::ControllerRequirement::disposable_guest_compatibility;
     }
@@ -1926,6 +2186,9 @@ auto main(const int argc, char *const *const argv) -> int {
         if (std::string_view{argv[1]} == "marker-probe") {
             return marker_probe(argv[0]);
         }
+        if (std::string_view{argv[1]} == "seat-death-probe") {
+            return seat_death_probe();
+        }
     }
     if (!guest_only()) {
         std::cerr << "authority stage=guest_guard\n";
@@ -1953,7 +2216,7 @@ auto main(const int argc, char *const *const argv) -> int {
     }
     std::cerr << "usage: privilege_authority_suite run|run-one|run-admission|"
                  "run-lifecycle-death|run-lifecycle-deny|run-lifecycle-implicit|run-timing|"
-                 "run-seat-loss|run-multiple "
+                 "run-seat-loss|run-multiple|run-seat-death "
                  "<image> <enrollment> "
                  "<review> "
                  "<administrator-enrollment> <public-key-blob-file>\n";
