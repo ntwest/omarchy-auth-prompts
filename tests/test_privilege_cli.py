@@ -76,6 +76,17 @@ def test_open_requires_an_explicit_route_replacement_to_move_the_selected_key() 
     assert request.selected_key == "0406"
 
 
+def test_existing_route_rejects_a_silent_selected_key_swap() -> None:
+    """A broker-reported route must require --replace before a different key can take it over."""
+    module = _cli_module()
+    request = _parse(("open", "--on", "main", "--key", "0407", "--ttl", "600s"))
+    client = _FakeClient(replies=[module.KeyReplacementRequired("0406", "0407")])
+
+    with pytest.raises(module.KeyReplacementRequired):
+        module.dispatch(request, client)
+    assert client.requests == [request]
+
+
 def test_run_parses_an_explicit_approval_ttl_and_exact_argv() -> None:
     """The command is passed as ordered arguments, never joined into a shell string."""
     request = _parse(("run", "--on", "main", "--approval-ttl", "120s", "--", "/usr/bin/id", "-u"))
@@ -135,6 +146,22 @@ def test_dispatch_calls_the_injected_client_once_and_returns_its_typed_reply() -
 
     assert module.dispatch(request, client) is reply
     assert client.requests == [request]
+
+
+def test_status_dispatch_submits_only_the_status_request() -> None:
+    """Status reads one existing request and must never prepare or run another command."""
+    module = _cli_module()
+    request = _parse(("status", "--on", "main", "--to", "basement", "--request", "0" * 32))
+    reply = object()
+    client = _FakeClient(replies=[reply])
+
+    assert module.dispatch(request, client) is reply
+    assert len(client.requests) == 1
+    submitted = client.requests[0]
+    assert isinstance(submitted, _ParsedRequest)
+    assert submitted.operation == "status"
+    assert submitted.request_id == "0" * 32
+    assert submitted.operation not in {"run", "prepare"}
 
 
 def test_out_of_scope_onward_target_is_refused_without_a_local_fallback() -> None:

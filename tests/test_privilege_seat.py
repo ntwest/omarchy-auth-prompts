@@ -72,8 +72,10 @@ class _CardContext(Protocol):
     execution_account: str
     seat: str
     selected_key: str
+    key_fingerprint: str
     request_id: str
     command: tuple[str, ...]
+    approval_deadline_monotonic: float
 
 
 @runtime_checkable
@@ -103,7 +105,7 @@ def _challenge(*, remaining_nanoseconds: int = 5_000_000_000) -> Challenge:
         caller_pid=123,
         caller_start_identity=456,
         execution_uid=0,
-        selected_key=b"0406",
+        selected_key=b"SHA256:fixture-0406",
         administrator_policy=b"profile",
         invocation=Invocation(
             argv=(b"/usr/bin/id", b"-u"),
@@ -159,9 +161,11 @@ def test_complete_verified_context_is_visible_before_one_pin_and_one_signature()
     assert context.target == "omarchy-basement"
     assert context.execution_account == "root"
     assert context.seat == "omarchy-legion-laptop"
-    assert context.selected_key == "0406"
+    assert context.selected_key == "SHA256:fixture-0406"
+    assert context.key_fingerprint == "SHA256:fixture-0406"
     assert context.request_id == "72" * 16
     assert context.command == ("/usr/bin/id", "-u")
+    assert context.approval_deadline_monotonic == 15.0
     assert len(signer.calls) == 1
 
 
@@ -195,7 +199,11 @@ def test_seat_uses_its_local_monotonic_expiry_without_extending_target_lifetime(
 
     with pytest.raises(module.SeatExpired):
         controller.run(_challenge(remaining_nanoseconds=5_000_000_000))
-    assert popup.contexts == []
+    assert len(popup.contexts) == 1
+    context = popup.contexts[0]
+    assert isinstance(context, _CardContext)
+    assert context.approval_deadline_monotonic == 15.0
+    assert popup.pin == bytearray(b"\0\0\0\0")
     assert signer.calls == []
 
 

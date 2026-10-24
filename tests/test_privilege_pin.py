@@ -21,6 +21,20 @@ class _SoftwareKernelPeer:
     role: str
 
 
+@dataclass
+class _ObservingPinStorage:
+    """Controlled test seam for retained bytes; it is not a production PIN inspector."""
+
+    retained: bytearray | None = None
+
+    def copy(self, pin: bytearray) -> bytearray:
+        self.retained = bytearray(pin)
+        return self.retained
+
+    def wipe(self, pin: bytearray) -> None:
+        pin[:] = b"\0" * len(pin)
+
+
 def _pin_module() -> ModuleType:
     """Load the future handoff without opening an authenticator or inspecting host processes."""
     return import_module("privilege_pin")
@@ -62,12 +76,15 @@ def test_cancel_wipes_the_pending_pin_and_rejects_every_later_claim() -> None:
     """Cancellation is cleanup, not an implicit deferred signing success path."""
     module = _pin_module()
     peer = _SoftwareKernelPeer("pidfd-7", 42, "signer")
-    handoff = module.PrivilegePinHandoff(expected_peer=peer)
+    storage = _ObservingPinStorage()
+    handoff = module.PrivilegePinHandoff(expected_peer=peer, storage=storage)
     pin = bytearray(b"2468")
     handoff.offer(pin)
 
     handoff.cancel()
 
     assert pin == bytearray(b"\0\0\0\0")
+    assert storage.retained is not None
+    assert storage.retained == bytearray(b"\0\0\0\0")
     with pytest.raises(module.PinCancelled):
         handoff.claim(peer)
