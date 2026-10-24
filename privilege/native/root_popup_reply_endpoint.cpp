@@ -16,6 +16,7 @@
 #include <limits>
 #include <memory>
 #include <optional>
+#include <string.h> // NOLINT(modernize-deprecated-headers): explicit_bzero has no C++ header.
 #include <string>
 #include <string_view>
 #include <sys/poll.h>
@@ -73,7 +74,11 @@ class WipeBytes final {
     auto operator=(const WipeBytes &) -> WipeBytes & = delete;
     WipeBytes(WipeBytes &&) = delete;
     auto operator=(WipeBytes &&) -> WipeBytes & = delete;
-    ~WipeBytes() { std::ranges::fill(value_, std::byte{}); }
+    ~WipeBytes() {
+        if (!value_.empty()) {
+            ::explicit_bzero(value_.data(), value_.size());
+        }
+    }
 
   private:
     Bytes &value_;
@@ -247,6 +252,11 @@ auto wait_for_popup_reply(const int descriptor, const std::chrono::nanoseconds d
     return wait_readable(descriptor, deadline);
 }
 
+auto accepts_popup_reply_flags(const int flags) noexcept -> bool {
+    constexpr int forbidden = MSG_TRUNC | MSG_CTRUNC;
+    return std::bit_and<int>{}(flags, forbidden) == 0;
+}
+
 } // namespace detail
 
 namespace {
@@ -312,7 +322,7 @@ class RootPopupReplySocketEndpoint final : public RootPopupReplyEndpoint {
             }
         }
         const auto after = process_start_identity(static_cast<ProcessId>(credentials.pid));
-        if (count < 0 || std::bit_and<int>{}(message.msg_flags, MSG_TRUNC) != 0 ||
+        if (count < 0 || !detail::accepts_popup_reply_flags(message.msg_flags) ||
             !after.has_value() || *before != *after ||
             std::cmp_greater(count, maximum_reply_bytes)) {
             return std::unexpected{Error::denied};
@@ -369,7 +379,9 @@ auto decode_root_popup_reply_frame(const ByteView frame, const RequestId &reques
         const auto character = std::to_integer<unsigned char>(value);
         if (character == 0U || character == static_cast<unsigned char>('\n') ||
             character == static_cast<unsigned char>('\r')) {
-            std::ranges::fill(pin, std::byte{});
+            if (!pin.empty()) {
+                ::explicit_bzero(pin.data(), pin.size());
+            }
             return std::unexpected{Error::invalid_input};
         }
         pin.push_back(value);

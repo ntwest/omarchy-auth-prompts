@@ -14,6 +14,7 @@ namespace detail {
 // creating a root listener. It is not a user-session IPC API.
 [[nodiscard]] auto wait_for_popup_reply(int descriptor, std::chrono::nanoseconds deadline)
     -> Result<void>;
+[[nodiscard]] auto accepts_popup_reply_flags(int flags) noexcept -> bool;
 
 } // namespace detail
 

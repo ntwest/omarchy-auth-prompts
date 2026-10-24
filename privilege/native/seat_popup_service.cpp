@@ -10,6 +10,7 @@
 #include <expected>
 #include <memory>
 #include <mutex>
+#include <string.h> // NOLINT(modernize-deprecated-headers): explicit_bzero has no C++ header.
 #include <utility>
 #include <vector>
 
@@ -42,7 +43,11 @@ constexpr auto maximum_admission_open_lifetime = std::chrono::seconds{2};
            identity.pid > 0 && identity.start_identity != 0U;
 }
 
-auto wipe(Bytes &value) noexcept -> void { std::ranges::fill(value, std::byte{}); }
+auto wipe(Bytes &value) noexcept -> void {
+    if (!value.empty()) {
+        ::explicit_bzero(value.data(), value.size());
+    }
+}
 
 } // namespace
 

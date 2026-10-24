@@ -2,13 +2,20 @@
 #include "types.hpp"
 
 #include <array>
+#include <asm-generic/socket.h>
+#include <bits/types/struct_iovec.h>
 #include <chrono>
 #include <cstddef>
+#include <cstring>
+#include <fcntl.h>
+#include <functional>
 #include <iostream>
 #include <optional>
 #include <string_view>
 #include <sys/socket.h>
+#include <sys/types.h>
 #include <unistd.h>
+#include <utility>
 
 namespace privilege = omarchy::privilege;
 
@@ -128,10 +135,67 @@ auto append_hex(privilege::Bytes &output, const std::array<std::byte, Size> &val
                               std::chrono::steady_clock::now().time_since_epoch()) +
                           std::chrono::milliseconds{1};
     const auto result = privilege::detail::wait_for_popup_reply(pair[0], deadline);
-    const bool closed = ::close(pair[0]) == 0 && ::close(pair[1]) == 0;
+    const bool closed_first = ::close(pair[0]) == 0;
+    const bool closed_second = ::close(pair[1]) == 0;
     return check(!result.has_value() && result.error() == privilege::Error::expired,
                  "connected peer without a frame expires") &&
-           check(closed, "test sockets close");
+           check(closed_first && closed_second, "test sockets close");
+}
+
+[[nodiscard]] auto ancillary_rights_are_refused() -> bool {
+    std::array<int, 2U> pair{-1, -1};
+    std::array<int, 2U> pipe{-1, -1};
+    if (::socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair.data()) != 0 ||
+        ::pipe2(pipe.data(), O_CLOEXEC) != 0) {
+        if (pair[0] >= 0) {
+            (void)::close(pair[0]);
+            (void)::close(pair[1]);
+        }
+        if (pipe[0] >= 0) {
+            (void)::close(pipe[0]);
+            (void)::close(pipe[1]);
+        }
+        return check(false, "ancillary-rights test descriptors open");
+    }
+    std::array<std::byte, CMSG_SPACE(sizeof(int))> control{};
+    std::array<std::byte, 1U> payload{std::byte{'A'}};
+    iovec outgoing_payload{.iov_base = payload.data(), .iov_len = payload.size()};
+    msghdr outgoing{};
+    outgoing.msg_iov = &outgoing_payload;
+    outgoing.msg_iovlen = 1U;
+    outgoing.msg_control = control.data();
+    outgoing.msg_controllen = control.size();
+    cmsghdr *const header = CMSG_FIRSTHDR(&outgoing);
+    if (header == nullptr) {
+        (void)::close(pair[0]);
+        (void)::close(pair[1]);
+        (void)::close(pipe[0]);
+        (void)::close(pipe[1]);
+        return check(false, "ancillary control header exists");
+    }
+    header->cmsg_level = SOL_SOCKET;
+    header->cmsg_type = SCM_RIGHTS;
+    header->cmsg_len = CMSG_LEN(sizeof(int));
+    // INVARIANT: CMSG_DATA points at the aligned SCM_RIGHTS payload of exactly one int.
+    std::memcpy(CMSG_DATA(header), pipe.data(), sizeof(pipe[0]));
+    const bool sent = ::sendmsg(pair[0], &outgoing, 0) == static_cast<ssize_t>(payload.size());
+    std::array<std::byte, 1U> received{};
+    iovec incoming_payload{.iov_base = received.data(), .iov_len = received.size()};
+    msghdr incoming{};
+    incoming.msg_iov = &incoming_payload;
+    incoming.msg_iovlen = 1U;
+    const ssize_t count = sent ? ::recvmsg(pair[1], &incoming, 0) : -1;
+    const bool closed_pair_first = ::close(pair[0]) == 0;
+    const bool closed_pair_second = ::close(pair[1]) == 0;
+    const bool closed_pipe_first = ::close(pipe[0]) == 0;
+    const bool closed_pipe_second = ::close(pipe[1]) == 0;
+    return check(std::cmp_equal(count, received.size()) &&
+                     std::bit_and<int>{}(incoming.msg_flags, MSG_CTRUNC) != 0,
+                 "SCM_RIGHTS with no receive control buffer sets MSG_CTRUNC") &&
+           check(!privilege::detail::accepts_popup_reply_flags(incoming.msg_flags),
+                 "MSG_CTRUNC packet is refused") &&
+           check(closed_pair_first && closed_pair_second && closed_pipe_first && closed_pipe_second,
+                 "ancillary-rights test descriptors close");
 }
 
 } // namespace
@@ -140,7 +204,7 @@ auto main() -> int {
     return decoder_accepts_exact_bound_reply() && decoder_accepts_exact_bound_cancel() &&
                    decoder_refuses_mismatches_and_malformed_pin() &&
                    listener_refuses_unprivileged_or_root_popup_uid() &&
-                   connected_peer_without_a_frame_expires()
+                   connected_peer_without_a_frame_expires() && ancillary_rights_are_refused()
                ? 0
                : 1;
 }
