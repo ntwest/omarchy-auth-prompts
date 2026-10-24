@@ -1,5 +1,6 @@
 #include "seat_observation_verifier.hpp"
 
+#include "seat_boot_proof.hpp"
 #include "seat_observation.hpp"
 #include "seat_observation_wire.hpp"
 #include "types.hpp"
@@ -240,7 +241,7 @@ auto terminate_and_reap(const int child_pidfd, const int child) -> void {
     }
 }
 
-[[nodiscard]] auto run_verifier(const ByteView request) -> Result<Bytes> {
+[[nodiscard]] auto run_verifier(const ByteView request, const bool boot_proof) -> Result<Bytes> {
     const auto deadline = MonotonicClock::now() + helper_timeout;
     std::array<int, 2> stdin_pair{};
     std::array<int, 2> stdout_pipe{};
@@ -256,7 +257,9 @@ auto terminate_and_reap(const int child_pidfd, const int child) -> void {
     char role_option[] = "--role";
     char role[] = "broker";
     char purpose_option[] = "--purpose";
-    char purpose[] = "seat-observation-v1";
+    char observation_purpose[] = "seat-observation-v1";
+    char boot_proof_purpose[] = "seat-boot-proof-v1";
+    char *const purpose = boot_proof ? boot_proof_purpose : observation_purpose;
     char *const arguments[]{executable, role_option, role, purpose_option, purpose, nullptr};
     char *const environment[]{nullptr};
     std::array<int, 1> child_pidfd_storage{-1};
@@ -330,10 +333,10 @@ auto terminate_and_reap(const int child_pidfd, const int child) -> void {
 }
 
 [[nodiscard]] auto verification_response_matches(const ByteView response, const ByteView key,
-                                                 const ByteView record) -> bool {
-    constexpr std::array<std::byte, 6> prefix{
-        std::byte{'P'}, std::byte{'V'}, std::byte{'F'},
-        std::byte{'Y'}, std::byte{1},   std::byte{0xB6},
+                                                 const ByteView record, const std::byte purpose)
+    -> bool {
+    const std::array<std::byte, 6> prefix{
+        std::byte{'P'}, std::byte{'V'}, std::byte{'F'}, std::byte{'Y'}, std::byte{1}, purpose,
     };
     if (response.size() < prefix.size() ||
         !std::ranges::equal(response.first(prefix.size()), prefix)) {
@@ -356,6 +359,23 @@ auto terminate_and_reap(const int child_pidfd, const int child) -> void {
         return equal;
     };
     return parse(key) && parse(record) && cursor == response.size();
+}
+
+[[nodiscard]] auto verify_record(const ByteView key, const ByteView record,
+                                 const ByteView signature, const std::byte purpose,
+                                 const bool boot_proof) -> Result<void> {
+    Bytes request{
+        std::byte{'P'}, std::byte{'V'}, std::byte{'R'}, std::byte{'Q'}, std::byte{1}, purpose,
+    };
+    if (!append_field(request, key) || !append_field(request, record) ||
+        !append_field(request, signature)) {
+        return std::unexpected{Error::denied};
+    }
+    const auto response = run_verifier(request, boot_proof);
+    if (!response.has_value() || !verification_response_matches(*response, key, record, purpose)) {
+        return std::unexpected{response.has_value() ? Error::denied : response.error()};
+    }
+    return {};
 }
 
 } // namespace
@@ -388,20 +408,21 @@ auto RootSeatObservationVerifier::verify_seat_observation(
     if (!record.has_value()) {
         return std::unexpected{record.error()};
     }
-    Bytes request{
-        std::byte{'P'}, std::byte{'V'}, std::byte{'R'},
-        std::byte{'Q'}, std::byte{1},   std::byte{0xB6},
-    };
-    if (!append_field(request, seat_identity_.pinned_key) || !append_field(request, *record) ||
-        !append_field(request, signature)) {
+    return verify_record(seat_identity_.pinned_key, *record, signature, std::byte{0xB6}, false);
+}
+
+auto RootSeatObservationVerifier::verify(const MachineIdentity &issuer, const ByteView record,
+                                         const ByteView signature) const -> Result<void> {
+    if (!valid_seat_identity(issuer) || issuer.pinned_key != seat_identity_.pinned_key ||
+        signature.empty() || signature.size() > maximum_signature_bytes || ::geteuid() != 0 ||
+        !secure_root_verifier()) {
         return std::unexpected{Error::denied};
     }
-    const auto response = run_verifier(request);
-    if (!response.has_value() ||
-        !verification_response_matches(*response, seat_identity_.pinned_key, *record)) {
-        return std::unexpected{response.has_value() ? Error::denied : response.error()};
+    const auto proof = decode_seat_boot_proof_record(record);
+    if (!proof.has_value() || proof->seat_broker.pinned_key != seat_identity_.pinned_key) {
+        return std::unexpected{Error::denied};
     }
-    return {};
+    return verify_record(seat_identity_.pinned_key, record, signature, std::byte{0xB9}, true);
 }
 
 } // namespace omarchy::privilege

@@ -177,7 +177,7 @@ add_library(omarchy_privilege_seat_observation_verifier
 add_library(omarchy::privilege_seat_observation_verifier ALIAS
     omarchy_privilege_seat_observation_verifier)
 target_link_libraries(omarchy_privilege_seat_observation_verifier PUBLIC
-    omarchy::privilege_seat_observation_wire)
+    omarchy::privilege_seat_observation_wire omarchy::privilege_seat_boot_proof)
 target_include_directories(omarchy_privilege_seat_observation_verifier PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}")
 target_compile_features(omarchy_privilege_seat_observation_verifier PUBLIC cxx_std_23)
@@ -202,7 +202,7 @@ if(BUILD_TESTING)
     target_compile_definitions(omarchy_privilege_seat_observation_verifier_test_harness
         PUBLIC OMARCHY_PRIVILEGE_SEAT_OBSERVATION_VERIFIER_TEST_ACCESS=1)
     target_link_libraries(omarchy_privilege_seat_observation_verifier_test_harness PUBLIC
-        omarchy::privilege_seat_observation_wire)
+        omarchy::privilege_seat_observation_wire omarchy::privilege_seat_boot_proof)
     target_include_directories(omarchy_privilege_seat_observation_verifier_test_harness PUBLIC
         "${CMAKE_CURRENT_SOURCE_DIR}")
     target_compile_features(omarchy_privilege_seat_observation_verifier_test_harness PUBLIC cxx_std_23)

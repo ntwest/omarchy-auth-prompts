@@ -1,5 +1,6 @@
 #pragma once
 
+#include "seat_boot_proof.hpp"
 #include "seat_observation.hpp"
 #include "types.hpp"
 
@@ -10,7 +11,8 @@ namespace omarchy::privilege {
 
 // Root-only adapter for the dedicated SOB v1 signature domain. It invokes only the installed,
 // root-owned verifier and accepts an observation only for its configured seat public key.
-class RootSeatObservationVerifier final : public SeatObservationVerifier {
+class RootSeatObservationVerifier final : public SeatObservationVerifier,
+                                          public SeatBootProofVerifier {
   public:
     [[nodiscard]] static auto create(MachineIdentity seat_identity)
         -> Result<std::unique_ptr<RootSeatObservationVerifier>>;
@@ -30,6 +32,9 @@ class RootSeatObservationVerifier final : public SeatObservationVerifier {
                                                const MachineIdentity &identity,
                                                const SeatObservation &observation,
                                                ByteView signature) const -> Result<void> override;
+
+    [[nodiscard]] auto verify(const MachineIdentity &issuer, ByteView record,
+                              ByteView signature) const -> Result<void> override;
 
   private:
     MachineIdentity seat_identity_;
