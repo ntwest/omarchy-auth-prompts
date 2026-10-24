@@ -1,6 +1,7 @@
 #include "launcher.hpp"
 
 #include "authority_instance.hpp"
+#include "origin_preflight.hpp"
 #include "outcomes.hpp"
 #include "polkit_agent.hpp"
 #include "protocol.hpp"
@@ -94,6 +95,8 @@ class Descriptor final {
 struct JobRecord final {
     Invocation invocation;
     Challenge challenge;
+    std::optional<ChallengeV2> challenge_v2;
+    std::optional<OriginProofSidecar> origin_proof;
     Scope scope;
     std::chrono::steady_clock::time_point deadline;
     Descriptor executable;
@@ -1120,6 +1123,138 @@ auto Launcher::prepare_job(const Invocation &invocation, const Scope &scope,
     };
 }
 
+auto Launcher::prepare_onward_job(const Invocation &invocation, const Scope &scope,
+                                  const VerifiedOriginPreflight &preflight) -> Result<OwnedJob> {
+    std::scoped_lock const guard{impl_->mutex};
+    const auto now = std::chrono::steady_clock::now();
+    const auto deadline = derive_target_deadline(now, scope.deadline, impl_->route_deadline,
+                                                 impl_->options.pending_approval_timeout);
+    const auto invocation_hash = invocation_digest(invocation);
+    const auto &origin = preflight.preflight;
+    const auto &attestation = preflight.attestation;
+    const auto recomputed_origin_binding =
+        origin_proof_binding_digest(preflight.origin_record, attestation.signature);
+    if (::geteuid() != 0 || !one_thread_only() || !deadline.has_value() ||
+        !invocation_hash.has_value() || scope.route_id.value != impl_->route.id.value ||
+        scope.state != ScopeState::active || scope.launcher.uid != managed_requester_uid ||
+        origin.route_id.value != impl_->route.id.value ||
+        origin.target_boot_identity.value != impl_->instance.broker_boot_identity.value ||
+        origin.policy_generation != impl_->route.policy_generation ||
+        origin.request_id.value == scope.request_id.value ||
+        std::ranges::all_of(origin.request_id.value,
+                            [](const std::byte value) { return value == std::byte{}; }) ||
+        std::ranges::all_of(origin.target_nonce.value,
+                            [](const std::byte value) { return value == std::byte{}; }) ||
+        origin.relay_cgroup == 0U || origin.relay_cgroup != scope.cgroup_identity ||
+        origin.relay_peer.uid != managed_requester_uid || origin.relay_peer.pid <= 0 ||
+        origin.relay_peer.start_identity == 0U ||
+        origin.invocation_digest.value != invocation_hash->value ||
+        preflight.requester_broker.pinned_key != impl_->requester_broker.pinned_key ||
+        preflight.original_caller.uid != managed_requester_uid ||
+        preflight.original_caller.pid <= 0 || preflight.original_caller.start_identity == 0U ||
+        attestation.route_id.value != origin.route_id.value ||
+        attestation.request_id.value != origin.request_id.value ||
+        attestation.target_nonce.value != origin.target_nonce.value ||
+        attestation.requester_caller.uid != preflight.original_caller.uid ||
+        attestation.requester_caller.pid != preflight.original_caller.pid ||
+        attestation.requester_caller.start_identity != preflight.original_caller.start_identity ||
+        attestation.invocation_digest.value != origin.invocation_digest.value ||
+        attestation.requester_broker.pinned_key != preflight.requester_broker.pinned_key ||
+        attestation.signature.empty() || preflight.origin_record.empty() ||
+        preflight.origin_proof_binding.value.size() != 32U ||
+        !recomputed_origin_binding.has_value() ||
+        recomputed_origin_binding->value != preflight.origin_proof_binding.value ||
+        !validate_invocation_form(invocation).has_value() || !verify_scope(scope).has_value() ||
+        !verify_instance(impl_->instance).has_value() ||
+        impl_->jobs.contains(origin.request_id.value)) {
+        return std::unexpected{Error::denied};
+    }
+    const auto measured =
+        measure_executable_identity(invocation.executable.path, managed_requester_uid);
+    if (!measured.has_value() || measured->file_identity != invocation.executable.file_identity) {
+        return std::unexpected{Error::denied};
+    }
+    Descriptor executable{
+        ::open(text_of(invocation.executable.path).c_str(), O_PATH | O_CLOEXEC | O_NOFOLLOW)};
+    struct stat metadata{};
+    if (!executable.valid() || ::fstat(executable.get(), &metadata) != 0 ||
+        identity_bytes(metadata) != measured->file_identity) {
+        return std::unexpected{Error::denied};
+    }
+    const auto wire_boot = canonical_wire_boot_identity(impl_->instance.broker_boot_identity);
+    if (!wire_boot.has_value()) {
+        return std::unexpected{wire_boot.error()};
+    }
+    Bytes administrator_policy;
+    administrator_policy.reserve(impl_->administrator_uids.size() * 11U);
+    for (const UserId uid : impl_->administrator_uids) {
+        if (!administrator_policy.empty()) {
+            administrator_policy.push_back(std::byte{','});
+        }
+        for (const char digit : std::to_string(uid)) {
+            administrator_policy.push_back(
+                static_cast<std::byte>(static_cast<unsigned char>(digit)));
+        }
+    }
+    const VerifiedRequestOwner owner{
+        RequestOwner{
+            .route_id = impl_->route.id,
+            .scope_id = scope.request_id,
+            .scope_cgroup = scope.cgroup_identity,
+            .requester_broker = impl_->requester_broker,
+            .caller_uid = preflight.original_caller.uid,
+            .original_caller = preflight.original_caller,
+        },
+    };
+    ChallengeV2 challenge_v2{
+        .protocol_version = 2U,
+        .purpose = SignedPurpose::challenge_v2,
+        .request_id = origin.request_id,
+        .target_nonce = origin.target_nonce,
+        .broker_boot_identity = *wire_boot,
+        .policy_generation = impl_->route.policy_generation,
+        .route_id = impl_->route.id,
+        .approval_deadline = std::chrono::duration_cast<std::chrono::nanoseconds>(*deadline - now),
+        .requester = impl_->route.requester,
+        .target = impl_->route.target,
+        .seat = impl_->route.seat,
+        .attested_original_caller = preflight.original_caller,
+        .execution_uid = 0U,
+        .selected_key = impl_->route.selected_key,
+        .administrator_policy = {.digest = std::move(administrator_policy)},
+        .origin_proof_binding = *recomputed_origin_binding,
+        .invocation = invocation,
+    };
+    if (!encode_challenge_v2(challenge_v2).has_value()) {
+        return std::unexpected{Error::denied};
+    }
+    auto record = std::make_shared<JobRecord>();
+    record->invocation = invocation;
+    record->challenge_v2 = std::move(challenge_v2);
+    record->origin_proof = OriginProofSidecar{
+        .record = preflight.origin_record,
+        .signature = attestation.signature,
+    };
+    record->scope = scope;
+    record->deadline = *deadline;
+    record->executable = std::move(executable);
+    impl_->jobs.emplace(origin.request_id.value, record);
+    const auto prepared = impl_->outcomes.record_prepared(origin.request_id, owner);
+    if (!prepared.has_value()) {
+        impl_->jobs.erase(origin.request_id.value);
+        return std::unexpected{prepared.error()};
+    }
+    const ProcessIdentity empty_process{};
+    return OwnedJob{
+        .request_id = origin.request_id,
+        .route_id = scope.route_id,
+        .scope = scope,
+        .parent = empty_process,
+        .child = empty_process,
+        .state = ExecutionState::not_started,
+    };
+}
+
 auto Launcher::matches_admission_context(const AuthorityInstance &instance, const Route &route,
                                          const MachineIdentity &requester_broker) const
     -> Result<void> {
@@ -1188,15 +1323,23 @@ auto Launcher::commit_job(OwnedJob &job, const ApprovalReceipt &receipt,
             return impl_->outcomes.query(job.request_id);
         }
         record = found->second;
-        const auto held_approval_record = approval_record_for_challenge(record->challenge);
-        const auto held_approval_frame =
-            held_approval_record.has_value()
-                ? encode_approval_record(*held_approval_record)
-                : Result<Bytes>{std::unexpected{held_approval_record.error()}};
+        const auto held_approval_frame = [&record] -> Result<Bytes> {
+            if (record->challenge_v2.has_value()) {
+                const auto record_v2 = approval_record_v2_for_challenge(*record->challenge_v2);
+                return record_v2.has_value() ? encode_approval_record_v2(*record_v2)
+                                             : Result<Bytes>{std::unexpected{record_v2.error()}};
+            }
+            const auto record_v1 = approval_record_for_challenge(record->challenge);
+            return record_v1.has_value() ? encode_approval_record(*record_v1)
+                                         : Result<Bytes>{std::unexpected{record_v1.error()}};
+        }();
+        const Nonce &expected_nonce = record->challenge_v2.has_value()
+                                          ? record->challenge_v2->target_nonce
+                                          : record->challenge.nonce;
         if (record->committed || job.route_id.value != impl_->route.id.value ||
             job.scope.request_id.value != record->scope.request_id.value ||
             receipt.request_id_.value != job.request_id.value ||
-            receipt.nonce_.value != record->challenge.nonce.value ||
+            receipt.nonce_.value != expected_nonce.value ||
             receipt.route_id_.value != impl_->route.id.value ||
             receipt.profile_.value != impl_->instance.profile.value ||
             receipt.key_.value != impl_->route.selected_key.value ||
@@ -1360,7 +1503,7 @@ auto Launcher::approval_challenge(const RequestId &request_id) -> Result<Challen
         return std::unexpected{Error::expired};
     }
     const auto &record = *found->second;
-    if (record.committed) {
+    if (record.committed || record.challenge_v2.has_value()) {
         return std::unexpected{Error::denied};
     }
     if (!precommit_sources_live(record, impl_->options)) {
@@ -1381,6 +1524,48 @@ auto Launcher::approval_challenge(const RequestId &request_id) -> Result<Challen
         return std::unexpected{refused.error()};
     }
     return record.challenge;
+}
+
+auto Launcher::approval_challenge_v2(const RequestId &request_id) -> Result<ChallengeV2> {
+    std::scoped_lock const guard{impl_->mutex};
+    const auto found = impl_->jobs.find(request_id.value);
+    if (found == impl_->jobs.end() || std::chrono::steady_clock::now() >= found->second->deadline) {
+        return std::unexpected{Error::expired};
+    }
+    const auto &record = *found->second;
+    if (record.committed || !record.challenge_v2.has_value() || !record.origin_proof.has_value()) {
+        return std::unexpected{Error::denied};
+    }
+    if (!precommit_sources_live(record, impl_->options)) {
+        const auto refused = refuse_precommit(impl_->outcomes, request_id, Error::denied);
+        impl_->jobs.erase(found);
+        return std::unexpected{refused.error()};
+    }
+    const auto measured =
+        measure_executable_identity(record.invocation.executable.path, managed_requester_uid);
+    struct stat pinned{};
+    if (::geteuid() != 0 || !verify_scope(record.scope).has_value() ||
+        !verify_instance(impl_->instance).has_value() || !measured.has_value() ||
+        measured->file_identity != record.invocation.executable.file_identity ||
+        !record.executable.valid() || ::fstat(record.executable.get(), &pinned) != 0 ||
+        identity_bytes(pinned) != measured->file_identity) {
+        const auto refused = refuse_precommit(impl_->outcomes, request_id, Error::denied);
+        impl_->jobs.erase(found);
+        return std::unexpected{refused.error()};
+    }
+    return *record.challenge_v2;
+}
+
+auto Launcher::origin_proof_sidecar(const RequestId &request_id) -> Result<OriginProofSidecar> {
+    std::scoped_lock const guard{impl_->mutex};
+    const auto found = impl_->jobs.find(request_id.value);
+    const auto sidecar = found == impl_->jobs.end() ? std::nullopt : found->second->origin_proof;
+    if (found == impl_->jobs.end() || std::chrono::steady_clock::now() >= found->second->deadline ||
+        found->second->committed || !found->second->challenge_v2.has_value() ||
+        !sidecar.has_value() || !precommit_sources_live(*found->second, impl_->options)) {
+        return std::unexpected{Error::denied};
+    }
+    return *sidecar;
 }
 
 auto Launcher::authentication_observed(const RequestId &request_id) -> Result<bool> {

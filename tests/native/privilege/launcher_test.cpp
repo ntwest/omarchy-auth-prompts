@@ -1,4 +1,5 @@
 #include "launcher.hpp"
+#include "origin_preflight.hpp"
 #include "protocol.hpp"
 #include "types.hpp"
 
@@ -56,6 +57,20 @@ static_assert(requires(const privilege::ChallengeV2 &challenge, const privilege:
                        const std::chrono::steady_clock::time_point deadline) {
     privilege::OfflineApprovalVerifier::verify(challenge, approval, key, route, deadline);
 });
+
+template <typename T>
+concept V2OnwardLauncher =
+    requires(T &launcher, const privilege::Invocation &invocation, const privilege::Scope &scope,
+             const privilege::VerifiedOriginPreflight &preflight,
+             const privilege::RequestId &request_id) {
+        launcher.prepare_onward_job(invocation, scope, preflight);
+        launcher.approval_challenge_v2(request_id);
+        launcher.origin_proof_sidecar(request_id);
+    };
+
+static_assert(V2OnwardLauncher<privilege::Launcher>);
+static_assert(!std::is_aggregate_v<privilege::VerifiedOriginPreflight>);
+static_assert(!std::is_default_constructible_v<privilege::VerifiedOriginPreflight>);
 
 namespace {
 auto check(const bool condition, const std::string_view name) -> bool {

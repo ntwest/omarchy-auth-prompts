@@ -14,6 +14,14 @@ class OutcomeStore;
 class KernelPeer;
 class OfflineApprovalVerifier;
 class Broker;
+class VerifiedOriginPreflight;
+
+// Exact signed POR bytes accompany a V2 challenge to the approval seat. The launcher creates
+// this only from a preflight already verified and consumed by the target broker.
+struct OriginProofSidecar final {
+    Bytes record;
+    Bytes signature;
+};
 
 // The enrolled broker creates this only after authenticating the origin. Launcher consumes the
 // proof but cannot derive it from an RPC route name, PID or machine label.
@@ -197,6 +205,11 @@ class Launcher final {
     [[nodiscard]] auto prepare_job(const Invocation &invocation, const Scope &scope,
                                    const RequestId &job_request_id,
                                    const VerifiedRequestOwner &owner) -> Result<OwnedJob>;
+    // Onward preparation consumes a broker-claimed origin preflight. It never makes a nonce or
+    // owner from relay data, and it always creates a ChallengeV2/PAP2 job.
+    [[nodiscard]] auto prepare_onward_job(const Invocation &invocation, const Scope &scope,
+                                          const VerifiedOriginPreflight &preflight)
+        -> Result<OwnedJob>;
     // The root broker must present the exact authority, route and requester-broker enrollment
     // used when this launcher was made. Any replacement invalidates pending admission.
     [[nodiscard]] auto matches_admission_context(const AuthorityInstance &instance,
@@ -216,6 +229,9 @@ class Launcher final {
     [[nodiscard]] auto target_deadline(const RequestId &request_id)
         -> Result<std::chrono::steady_clock::time_point>;
     [[nodiscard]] auto approval_challenge(const RequestId &request_id) -> Result<Challenge>;
+    [[nodiscard]] auto approval_challenge_v2(const RequestId &request_id) -> Result<ChallengeV2>;
+    [[nodiscard]] auto origin_proof_sidecar(const RequestId &request_id)
+        -> Result<OriginProofSidecar>;
     [[nodiscard]] auto authentication_observed(const RequestId &request_id) -> Result<bool>;
     [[nodiscard]] auto authentication_callback_observed(const RequestId &request_id)
         -> Result<bool>;
