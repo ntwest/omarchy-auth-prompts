@@ -1,23 +1,24 @@
 {
   "artifacts": {
-    ".privilege-build/crypto/review19-production/artifacts.sha256": "9c1fe88d46ed91e47842b95c18e7a3c93e1d83eb67501c6e3484e832660174f5",
-    ".privilege-build/crypto/review19-production/manifest.json": "92cabd73c458b5ae9e13c56f69ef116bd1339c7779899159acd31e6eb974dc47",
-    ".privilege-build/crypto/review19-production/privilege-broker-sign": "2b9e68a824c3a79f2ed2628a93b76f69d7230afefc49f977d309e42e030d677e",
-    ".privilege-build/crypto/review19-production/privilege-verify": "e647577c5513022cf409ce20f0fc7d50ca659502946a1973e92b1cfb36a10fc6",
-    ".privilege-build/crypto/review19-proof/artifacts.sha256": "cdec685d42b8554a4311b1cfefed742791f0ca73f704b0a7b58d12a9a4a2af28",
-    ".privilege-build/crypto/review19-proof/manifest.json": "dac963256aedd8cb79933a8096acb6f27f32d5c0fff4b0ef37c90c0007e08e04",
-    ".privilege-build/crypto/review19-proof/privilege-sign": "f2146eaa5215a21103ade347800dcdae6b8a326544cc3f57aeaf6e4a652802fc",
-    ".privilege-build/crypto/review19-proof/source/regress/misc/sk-dummy/sk-dummy.so": "75faa7f6beb85fb11d721a79267a6182fb6df5233dba881149ab1c9716d91e85",
-    ".privilege-build/crypto/review19-proof/source/ssh-keygen": "33a25a380cc1a77184a7fcb482354d077ace26c90f9d8e763ef1df040836e6b8",
-    ".privilege-build/crypto/review19-proof/source/ssh-sk-helper": "0fec0f532b2a1c9e3f7c44bc7a49be7c56f458d8a81feac9becefbb3b4f832ff",
-    ".privilege-build/native/privilege_authority_suite": "5c4511a5689e973b3989b5a7958f57e17fb5702b67a52df74a950ea6dadcc1cc",
+    ".privilege-build/crypto/review19-production/artifacts.sha256": "21bc1e8f36dc7b8a0333333b49d3f982008e59b41055e59feb43ba71863d5abd",
+    ".privilege-build/crypto/review19-production/manifest.json": "7349bd253c1e199801c45829b8bf7479f27c5d0980023bc01604da417e96e162",
+    ".privilege-build/crypto/review19-production/privilege-broker-sign": "644cacf5f9937afe09f8095fec0108632f7f34f31ffd8a687f7717593a45dcd8",
+    ".privilege-build/crypto/review19-production/privilege-verify": "508cb4e01f4b950ed5feeb8ade59949f6510b4fcd979e05310beb621e3e5f116",
+    ".privilege-build/crypto/review19-proof/artifacts.sha256": "99b5fea834f02cb6bc430eaf7f8160919d676699c39085f90b3e8fea59a8c656",
+    ".privilege-build/crypto/review19-proof/manifest.json": "d5fd8dd8dfc032b320f515caf70faea9071117076e2cb9db014f7616dc7dae71",
+    ".privilege-build/crypto/review19-proof/privilege-sign": "f71bdec9272bf3de6001c620b14f405f464965baeacc1004c5d354b33248b4bc",
+    ".privilege-build/crypto/review19-proof/source/regress/misc/sk-dummy/sk-dummy.so": "60a88ccb02d2f60c6e2707f8a1f75492ff3ebe1d0fac55032f1a54fe4e74034e",
+    ".privilege-build/crypto/review19-proof/source/ssh-keygen": "49ee6ae13249a1badaf18e6ce1f93dd64aa0dc2fd620c06e893c57ac71353b4a",
+    ".privilege-build/crypto/review19-proof/source/ssh-sk-helper": "fbf39722b13ac6e23cc9b93348ca5b74a9aaf3048333701804e75f72c66f364e",
+    ".privilege-build/native/privilege_authority_suite": "afd9a3b7a48b835144c7798fbaebfa02a2b75cbad49c02856880ada5f8ff5d47",
     ".privilege-build/native/privilege_callback_suite": "251c2acf1c3433c397547293fbdc8ef26fd8645fd0f925661af94d132f8b9b46",
     ".privilege-build/native/privilege_outcomes_test": "f299cb4c51a3de9ed5494e1fbbe05be402a1b203d8a0e592868497f53fdfb8e6",
     ".privilege-build/native/privilege_pending_auth_agent": "dc4f87822656fb3c920acabd1ddfeda6e5f997f77d61fa52334c7e924431384e",
     ".privilege-build/native/privilege_policy_suite": "64c81065c87d26b61d82f20163be34c4c025f4a2545578ca037e74e4cf1defd9",
-    ".privilege-build/native/privilege_requester_status_proof_test": "62b8ca9456a4f7b892437181c5cc778598c7cddd33012ffe0cc134333057a727",
-    ".privilege-build/native/privilege_requester_submissions_test": "9f2dae0f50b513f0d01059e4a04222e2598fc02534408d6f8d672a57ebe52a00",
-    ".privilege-build/native/privilege_scope_suite": "f292e970b1d29f57122bd2ad59d6cacc4c2a0bad3f6c20e9ba5e0ffecfb2332b"
+    ".privilege-build/native/privilege_requester_origin_proof_test": "55f3d678ae10733a88bbfe92ba6088d14150fe5eb2709b9f2d5ad58abcc414bf",
+    ".privilege-build/native/privilege_requester_status_proof_test": "4064c3254b3dca6eb404f2a3896d8dc7f481f2bc394081e741551b422af0f7e1",
+    ".privilege-build/native/privilege_requester_submissions_test": "2c7ceae8f9908d8d05fe627f2d8beec8bfcba5f47155140ac7f1355e87074c09",
+    ".privilege-build/native/privilege_scope_suite": "d60eba1c55395fcba101f940f72c919e749936d5ae6d7c5208749464e04d7904"
   },
   "version": 1
 }
