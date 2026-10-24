@@ -1516,16 +1516,13 @@ auto claim_v2_origin(privilege::OriginPreflightState &state, const privilege::Ke
     if (!store.has_value()) {
         return false;
     }
-    const privilege::RequesterSubmission submission{
+    const privilege::OriginPreflightNotice notice{
         .request_id = issued->request_id,
         .route_id = issued->route_id,
-        .requester_uid = peer.process().uid,
-        .target_broker = enrolled_broker(),
-        .original_caller = peer.process(),
-        .requester_cgroup_identity = peer.cgroup_identity(),
+        .target_nonce = issued->target_nonce,
+        .target_boot_identity = issued->target_boot_identity,
+        .target_policy_generation = issued->policy_generation,
         .invocation_digest = issued->invocation_digest,
-        .target_boot_identity = instance.broker_boot_identity,
-        .policy_generation = instance.policy_generation,
     };
     const privilege::OriginAttestation expected_unsigned_proof{
         .route_id = issued->route_id,
@@ -1544,14 +1541,14 @@ auto claim_v2_origin(privilege::OriginPreflightState &state, const privilege::Ke
     GuestOriginProofSigner signer{guest_requester_broker(), *expected_record};
     const auto service =
         privilege::RequesterOriginProofService::create(**store, policy_source, signer);
-    if (!service.has_value() || !(*store)->record(submission).has_value()) {
+    if (!service.has_value()) {
         return false;
     }
-    const auto proof = (*service)->issue(peer, *issued);
+    const auto proof = (*service)->submit_and_issue(peer, notice, invocation);
     const auto claimed = proof.has_value() ? (*state)->claim(peer, policy, *proof)
                                            : privilege::Result<privilege::VerifiedOriginPreflight>{
                                                  std::unexpected{privilege::Error::denied}};
-    const auto replay = proof.has_value() ? (*service)->issue(peer, *issued)
+    const auto replay = proof.has_value() ? (*service)->submit_and_issue(peer, notice, invocation)
                                           : privilege::Result<privilege::OriginAttestation>{
                                                 std::unexpected{privilege::Error::denied}};
     return check(proof.has_value() && claimed.has_value() &&
