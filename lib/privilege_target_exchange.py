@@ -325,6 +325,12 @@ def _operation(value: object) -> TargetExchangeOperation:
     return value
 
 
+def _exchange_error(value: object) -> TargetExchangeError:
+    if not isinstance(value, TargetExchangeError):
+        raise TargetExchangeProtocolError("PTXA refusal error is invalid")
+    return value
+
+
 def _result_operation(operation: TargetExchangeOperation) -> TargetExchangeOperation:
     if operation not in {
         TargetExchangeOperation.APPROVE,
@@ -805,7 +811,7 @@ def encode_target_exchange_response(response: TargetExchangeResponse) -> bytes:
     operation = _response_operation(response)
     contents = _RESPONSE_MAGIC + bytes((int(operation),))
     if isinstance(response, TargetExchangeRefusal):
-        contents += bytes((_REFUSAL_TAG, int(response.error)))
+        contents += bytes((_REFUSAL_TAG, int(_exchange_error(response.error))))
     elif isinstance(response, TargetPrepareSuccess):
         contents += bytes((_SUCCESS_TAG,)) + _signed_challenge_blobs(response.challenge)
     elif isinstance(response, TargetApproveSuccess):

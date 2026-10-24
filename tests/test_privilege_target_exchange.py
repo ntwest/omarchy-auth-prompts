@@ -273,6 +273,16 @@ def test_response_decoder_rejects_operation_replay() -> None:
         )
 
 
+def test_refusal_encoder_rejects_a_non_native_error_value() -> None:
+    """PTXA must not serialize an integer that neither native decoder accepts."""
+    refusal = TargetExchangeRefusal.__new__(TargetExchangeRefusal)
+    object.__setattr__(refusal, "operation", TargetExchangeOperation.CANCEL)
+    object.__setattr__(refusal, "error", 7)
+
+    with pytest.raises(TargetExchangeProtocolError):
+        encode_target_exchange_response(refusal)
+
+
 def test_all_closed_operations_and_successes_round_trip_canonically() -> None:
     """Every native operation retains its exact payload and outer operation binding."""
     prepare, approve, signed_challenge = _fixture()
