@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cctype>
 #include <cerrno>
 #include <chrono>
@@ -14,12 +15,13 @@
 #include <filesystem>
 #include <initializer_list>
 #include <limits>
+#include <linux/sched.h>
 #include <mutex>
 #include <optional>
-#include <spawn.h>
 #include <string>
 #include <string_view>
 #include <sys/poll.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
@@ -398,7 +400,8 @@ auto append_identity(Bytes &target, const ProcessIdentity identity) -> void {
 auto write_all(const int descriptor, const ByteView contents) -> bool {
     std::size_t offset{};
     while (offset < contents.size()) {
-        const auto count = ::write(descriptor, contents.data() + offset, contents.size() - offset);
+        const auto count =
+            ::send(descriptor, contents.data() + offset, contents.size() - offset, MSG_NOSIGNAL);
         if (count < 0 && errno == EINTR) {
             continue;
         }
@@ -469,23 +472,6 @@ using MonotonicClock = std::chrono::steady_clock;
             return std::nullopt;
         }
     }
-}
-
-[[nodiscard]] auto open_pidfd(const int child) -> std::optional<int> {
-    const long descriptor = ::syscall(SYS_pidfd_open, child, 0U);
-    if (descriptor < 0 || descriptor > static_cast<long>(std::numeric_limits<int>::max())) {
-        return std::nullopt;
-    }
-    return static_cast<int>(descriptor);
-}
-
-[[nodiscard]] auto pidfds_available() -> bool {
-    const auto self = open_pidfd(::getpid());
-    if (!self.has_value()) {
-        return false;
-    }
-    (void)::close(*self);
-    return true;
 }
 
 auto terminate_and_reap(const int child_pidfd, const int child) -> void {
@@ -584,12 +570,9 @@ auto verify_broker_signature(const ByteView key, const ByteView record, const By
     constexpr char helper[] = "/usr/libexec/omarchy-privilege/privilege-verify";
     constexpr auto verifier_timeout = std::chrono::seconds{5};
     const auto deadline = MonotonicClock::now() + verifier_timeout;
-    if (!pidfds_available()) {
-        return std::unexpected{Error::unavailable};
-    }
     std::array<int, 2> input{};
     std::array<int, 2> output{};
-    if (::pipe2(input.data(), O_CLOEXEC) != 0) {
+    if (::socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, input.data()) != 0) {
         return std::unexpected{Error::unavailable};
     }
     if (::pipe2(output.data(), O_CLOEXEC) != 0) {
@@ -597,15 +580,6 @@ auto verify_broker_signature(const ByteView key, const ByteView record, const By
         (void)::close(input[1]);
         return std::unexpected{Error::unavailable};
     }
-    posix_spawn_file_actions_t actions{};
-    const bool actions_initialized = ::posix_spawn_file_actions_init(&actions) == 0;
-    const bool actions_ready =
-        actions_initialized &&
-        ::posix_spawn_file_actions_adddup2(&actions, input[0], STDIN_FILENO) == 0 &&
-        ::posix_spawn_file_actions_adddup2(&actions, output[1], STDOUT_FILENO) == 0 &&
-        ::posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0) ==
-            0 &&
-        ::posix_spawn_file_actions_addclosefrom_np(&actions, 3) == 0;
     char executable[] = "/usr/libexec/omarchy-privilege/privilege-verify";
     char role_option[] = "--role";
     char role[] = "broker";
@@ -613,28 +587,34 @@ auto verify_broker_signature(const ByteView key, const ByteView record, const By
     char purpose[] = "origin";
     char *const arguments[]{executable, role_option, role, purpose_option, purpose, nullptr};
     char *const environment[]{nullptr};
-    int child{};
-    const bool started = actions_ready && ::posix_spawn(&child, helper, &actions, nullptr,
-                                                        arguments, environment) == 0;
-    if (actions_initialized) {
-        (void)::posix_spawn_file_actions_destroy(&actions);
+    std::array<int, 1> child_pidfd_storage{-1};
+    clone_args child_settings{};
+    child_settings.flags = CLONE_PIDFD;
+    child_settings.pidfd = std::bit_cast<std::uintptr_t>(child_pidfd_storage.data());
+    constexpr int child_exit_signal = 17; // Linux SIGCHLD ABI value.
+    child_settings.exit_signal = child_exit_signal;
+    const long spawned = ::syscall(SYS_clone3, &child_settings, sizeof(child_settings));
+    if (spawned == 0) {
+        if (::dup2(input[0], STDIN_FILENO) < 0 || ::dup2(output[1], STDOUT_FILENO) < 0) {
+            _exit(127);
+        }
+        const int null_descriptor = ::open("/dev/null", O_WRONLY);
+        if (null_descriptor < 0 || ::dup2(null_descriptor, STDERR_FILENO) < 0 ||
+            ::syscall(SYS_close_range, 3U, std::numeric_limits<unsigned int>::max(), 0U) != 0) {
+            _exit(127);
+        }
+        ::execve(helper, arguments, environment);
+        _exit(127);
     }
     (void)::close(input[0]);
     (void)::close(output[1]);
-    if (!started) {
+    if (spawned < 0) {
         (void)::close(input[1]);
         (void)::close(output[0]);
         return std::unexpected{Error::unavailable};
     }
-    const auto child_pidfd = open_pidfd(child);
-    if (!child_pidfd.has_value()) {
-        (void)::close(input[1]);
-        (void)::close(output[0]);
-        const auto reaped = reap_child_now(child);
-        const Error failure =
-            reaped.has_value() && reaped->has_value() ? Error::denied : Error::unavailable;
-        return std::unexpected{failure};
-    }
+    const int child = static_cast<int>(spawned);
+    const int child_pidfd = child_pidfd_storage.front();
     Bytes request{
         std::byte{'P'}, std::byte{'V'}, std::byte{'R'}, std::byte{'Q'}, std::byte{1}, std::byte{2},
     };
@@ -646,13 +626,13 @@ auto verify_broker_signature(const ByteView key, const ByteView record, const By
         sent ? read_all(output[0], deadline) : Result<Bytes>{std::unexpected{Error::unavailable}};
     (void)::close(output[0]);
     const auto status =
-        response.has_value() ? reap_child_until(*child_pidfd, child, deadline) : std::nullopt;
+        response.has_value() ? reap_child_until(child_pidfd, child, deadline) : std::nullopt;
     if (!response.has_value() || !status.has_value()) {
-        terminate_and_reap(*child_pidfd, child);
-        (void)::close(*child_pidfd);
+        terminate_and_reap(child_pidfd, child);
+        (void)::close(child_pidfd);
         return std::unexpected{Error::denied};
     }
-    (void)::close(*child_pidfd);
+    (void)::close(child_pidfd);
     if (*status != 0 || !response_matches(*response, key, record)) {
         return std::unexpected{Error::denied};
     }

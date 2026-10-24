@@ -1,9 +1,12 @@
 #include "broker.hpp"
 #include "types.hpp"
 
+#include <cerrno>
 #include <chrono>
 #include <csignal>
+#include <cstdarg>
 #include <cstddef>
+#include <cstdlib>
 #include <expected>
 #include <filesystem>
 #include <fstream>
@@ -12,6 +15,7 @@
 #include <string_view>
 #include <sys/mount.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <system_error>
 #include <utility>
@@ -23,6 +27,56 @@
 namespace privilege = omarchy::privilege;
 
 namespace {
+[[nodiscard]] auto fail_child_pidfd_acquisition() -> bool & {
+    static bool enabled{};
+    return enabled;
+}
+
+extern "C" long real_syscall(long number, ...) asm("__real_syscall");
+extern "C" long wrapped_syscall(long number, ...) asm("__wrap_syscall");
+extern "C" long wrapped_syscall(long number, ...) {
+    va_list arguments;
+    va_start(arguments, number);
+    const bool fail_pidfd = fail_child_pidfd_acquisition();
+    if (number == SYS_pidfd_open) {
+        const int pid = va_arg(arguments, int);
+        const unsigned int flags = va_arg(arguments, unsigned int);
+        va_end(arguments);
+        if (fail_pidfd && pid != ::getpid()) {
+            errno = EMFILE;
+            return -1;
+        }
+        return real_syscall(number, pid, flags);
+    }
+    if (number == SYS_clone3) {
+        const void *const settings = va_arg(arguments, void *);
+        const std::size_t size = va_arg(arguments, std::size_t);
+        va_end(arguments);
+        if (fail_pidfd) {
+            errno = EMFILE;
+            return -1;
+        }
+        return real_syscall(number, settings, size);
+    }
+    if (number == SYS_pidfd_send_signal) {
+        const int descriptor = va_arg(arguments, int);
+        const int signal = va_arg(arguments, int);
+        const void *const info = va_arg(arguments, void *);
+        const unsigned int flags = va_arg(arguments, unsigned int);
+        va_end(arguments);
+        return real_syscall(number, descriptor, signal, info, flags);
+    }
+    if (number == SYS_close_range) {
+        const unsigned int first = va_arg(arguments, unsigned int);
+        const unsigned int last = va_arg(arguments, unsigned int);
+        const unsigned int flags = va_arg(arguments, unsigned int);
+        va_end(arguments);
+        return real_syscall(number, first, last, flags);
+    }
+    va_end(arguments);
+    std::abort();
+}
+
 [[nodiscard]] auto bytes(const char *text) -> privilege::Bytes {
     privilege::Bytes result;
     while (*text != '\0') {
@@ -201,11 +255,39 @@ namespace {
     return !setup_failed;
 }
 
+[[nodiscard]] auto verifier_spawn_failures_refused(const privilege::OriginAttestation &attestation,
+                                                   const privilege::RouteEnrollment &route,
+                                                   const privilege::Nonce &nonce,
+                                                   const privilege::ChallengeDigest &digest)
+    -> bool {
+    constexpr std::string_view acquisition_helper = "#!/bin/sh\n: > /failed-pidfd-marker\n";
+    if (!write_text_file("/usr/libexec/omarchy-privilege/privilege-verify", acquisition_helper) ||
+        ::chmod("/usr/libexec/omarchy-privilege/privilege-verify", 0755) != 0) {
+        return false;
+    }
+    fail_child_pidfd_acquisition() = true;
+    const auto acquisition_failure =
+        privilege::verify_origin_attestation(attestation, route, nonce, digest);
+    fail_child_pidfd_acquisition() = false;
+    for (int attempt = 0; attempt < 50 && !std::filesystem::exists("/failed-pidfd-marker");
+         ++attempt) {
+        ::usleep(10'000);
+    }
+    const bool no_orphaned_verifier =
+        !acquisition_failure.has_value() && !std::filesystem::exists("/failed-pidfd-marker");
+    if (::unlink("/usr/libexec/omarchy-privilege/privilege-verify") != 0) {
+        return false;
+    }
+    const auto missing_helper =
+        privilege::verify_origin_attestation(attestation, route, nonce, digest);
+    return no_orphaned_verifier && !missing_helper.has_value();
+}
+
 [[nodiscard]] auto isolated_file_and_verifier_fixture() -> bool {
     const std::filesystem::path root =
         std::filesystem::current_path() / ("broker-isolated-fixture-" + std::to_string(::getpid()));
     std::error_code create_error;
-    if (!std::filesystem::create_directory(root, create_error) || create_error) {
+    if (!std::filesystem::create_directory(root, create_error)) {
         return false;
     }
     const bool no_backup = write_text_file(root / ".nobackup", "");
@@ -283,7 +365,11 @@ namespace {
                 : privilege::Result<void>{std::unexpected{privilege::Error::unavailable}};
         const bool reaped_child_refused =
             std::filesystem::exists("/helper-marker") && !reaped_verification.has_value();
-        _exit(policy_safe && deadline_bounded && reaped_child_refused ? 0 : 1);
+        const bool spawn_failures_refused =
+            route != nullptr && verifier_spawn_failures_refused(attestation, *route, nonce, digest);
+        _exit(policy_safe && deadline_bounded && reaped_child_refused && spawn_failures_refused
+                  ? 0
+                  : 1);
     }
     int status{};
     const bool waited = child > 0 && ::waitpid(child, &status, 0) == child;

@@ -148,6 +148,7 @@ add_executable(privilege_broker_test
     "${CMAKE_CURRENT_SOURCE_DIR}/../../tests/native/privilege/broker_test.cpp"
 )
 target_link_libraries(privilege_broker_test PRIVATE omarchy::privilege_broker)
+target_link_options(privilege_broker_test PRIVATE "-Wl,--wrap=syscall")
 set_target_properties(privilege_broker_test PROPERTIES CXX_EXTENSIONS OFF)
 
 if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
