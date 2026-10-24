@@ -1013,11 +1013,24 @@ PY
     test "$(stat -c '%u:%a' "$marker_file")" = 0:600
     exec 3<>"$marker_file"
     rm -f -- "$marker_file"
+    local authority_log=/run/omarchy-privilege-lab/authority.log
+    local authority_tail_pid=
+    : >"$authority_log"
+    if [[ $admission == admission ]]; then
+        # The suite writes to a guest-local log. Stream its stages to serial so a hung run has
+        # a precise last stage even when the suite never returns to print the log below.
+        tail -n +1 --follow=name --retry --sleep-interval=0.2 "$authority_log" >/dev/ttyS0 &
+        authority_tail_pid=$!
+    fi
     if /usr/local/libexec/privilege_authority_suite "$run_mode" "$image" "$enrollment" "$review" "$administrator_enrollment" \
-        "$public_blob" >/run/omarchy-privilege-lab/authority.log 2>&1; then
+        "$public_blob" >"$authority_log" 2>&1; then
         native_status=0
     else
         native_status=$?
+    fi
+    if [[ -n $authority_tail_pid ]]; then
+        kill "$authority_tail_pid" 2>/dev/null || true
+        wait "$authority_tail_pid" 2>/dev/null || true
     fi
     if ((native_status != 0)); then
         exec 3>&-
