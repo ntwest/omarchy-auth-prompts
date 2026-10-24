@@ -1011,6 +1011,8 @@ PY
     if [[ $lifecycle_phase == seat-death ]]; then marker_suite=authority-seat-death; fi
     if [[ $lifecycle_phase == reverse ]]; then marker_suite=authority-reverse; fi
     if ! lab_relay_native_assertions "$marker_suite" /proc/self/fd/3; then
+        printf '%s native marker records:\n' "$marker_suite" >&2
+        cat /proc/self/fd/3 >&2
         exec 3>&-
         printf '%s native FD3 marker channel was incomplete or malformed\n' "$marker_suite" >&2
         kill "$listener_pid" || true

@@ -36,6 +36,7 @@
 #include <grp.h>
 #include <iostream>
 #include <iterator>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <sched.h>
@@ -838,6 +839,54 @@ auto bytes(const std::string_view value) -> privilege::Bytes {
     return result;
 }
 
+auto append_fixture_u32(privilege::Bytes &record, const std::uint32_t value) -> void {
+    for (const unsigned int shift : {24U, 16U, 8U, 0U}) {
+        record.push_back(static_cast<std::byte>(value >> shift));
+    }
+}
+
+auto append_fixture_u64(privilege::Bytes &record, const std::uint64_t value) -> void {
+    for (const unsigned int shift : {56U, 48U, 40U, 32U, 24U, 16U, 8U, 0U}) {
+        record.push_back(static_cast<std::byte>(value >> shift));
+    }
+}
+
+[[nodiscard]] auto append_fixture_por_field(privilege::Bytes &record,
+                                            const privilege::ByteView field) -> bool {
+    if (field.empty() || field.size() > std::numeric_limits<std::uint32_t>::max()) {
+        return false;
+    }
+    append_fixture_u32(record, static_cast<std::uint32_t>(field.size()));
+    record.insert(record.end(), field.begin(), field.end());
+    return true;
+}
+
+// Kept independent from encode_origin_attestation_record so this disposable-guest signer rejects
+// an implementation that changes the POR wire format.
+[[nodiscard]] auto fixture_por_record(const privilege::OriginAttestation &attestation)
+    -> std::optional<privilege::Bytes> {
+    if (attestation.requester_caller.uid == 0U || attestation.requester_caller.pid <= 0 ||
+        attestation.requester_caller.start_identity == 0U ||
+        attestation.invocation_digest.value.size() != 32U) {
+        return std::nullopt;
+    }
+    privilege::Bytes record{std::byte{'P'}, std::byte{'O'}, std::byte{'R'}, std::byte{1}};
+    record.insert(record.end(), attestation.route_id.value.begin(),
+                  attestation.route_id.value.end());
+    record.insert(record.end(), attestation.request_id.value.begin(),
+                  attestation.request_id.value.end());
+    record.insert(record.end(), attestation.target_nonce.value.begin(),
+                  attestation.target_nonce.value.end());
+    append_fixture_u64(record, static_cast<std::uint64_t>(attestation.requester_caller.uid));
+    append_fixture_u64(record, static_cast<std::uint64_t>(attestation.requester_caller.pid));
+    append_fixture_u64(record, attestation.requester_caller.start_identity);
+    if (!append_fixture_por_field(record, attestation.invocation_digest.value) ||
+        !append_fixture_por_field(record, attestation.requester_broker.pinned_key)) {
+        return std::nullopt;
+    }
+    return record;
+}
+
 auto hex(const privilege::RequestId &id) -> std::string {
     constexpr std::string_view digits{"0123456789abcdef"};
     std::string result;
@@ -1465,8 +1514,7 @@ auto claim_v2_origin(privilege::OriginPreflightState &state, const privilege::Ke
         .requester_broker = guest_requester_broker(),
         .signature = {},
     };
-    const auto expected_record =
-        privilege::encode_origin_attestation_record(expected_unsigned_proof);
+    const auto expected_record = fixture_por_record(expected_unsigned_proof);
     if (!expected_record.has_value()) {
         return false;
     }
