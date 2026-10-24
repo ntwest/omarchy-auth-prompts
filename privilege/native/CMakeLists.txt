@@ -81,6 +81,14 @@ target_include_directories(omarchy_privilege_status_helper_crypto PUBLIC "${CMAK
 target_compile_features(omarchy_privilege_status_helper_crypto PUBLIC cxx_std_23)
 set_target_properties(omarchy_privilege_status_helper_crypto PROPERTIES CXX_EXTENSIONS OFF)
 
+add_library(omarchy_privilege_status_runtime "${CMAKE_CURRENT_SOURCE_DIR}/status_runtime.cpp")
+add_library(omarchy::privilege_status_runtime ALIAS omarchy_privilege_status_runtime)
+target_link_libraries(omarchy_privilege_status_runtime PUBLIC omarchy::privilege_status_helper_crypto
+    omarchy::privilege_status_owner_adapter omarchy::privilege_policy)
+target_include_directories(omarchy_privilege_status_runtime PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
+target_compile_features(omarchy_privilege_status_runtime PUBLIC cxx_std_23)
+set_target_properties(omarchy_privilege_status_runtime PROPERTIES CXX_EXTENSIONS OFF)
+
 add_library(omarchy_privilege_scope "${CMAKE_CURRENT_SOURCE_DIR}/scope.cpp")
 add_library(omarchy::privilege_scope ALIAS omarchy_privilege_scope)
 target_link_libraries(omarchy_privilege_scope PUBLIC omarchy::privilege_types)
@@ -203,6 +211,12 @@ add_executable(privilege_status_helper_crypto_test
 target_link_libraries(privilege_status_helper_crypto_test PRIVATE omarchy::privilege_status_helper_crypto)
 set_target_properties(privilege_status_helper_crypto_test PROPERTIES CXX_EXTENSIONS OFF)
 
+add_executable(privilege_status_runtime_test
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../tests/native/privilege/status_runtime_test.cpp"
+)
+target_link_libraries(privilege_status_runtime_test PRIVATE omarchy::privilege_status_runtime)
+set_target_properties(privilege_status_runtime_test PROPERTIES CXX_EXTENSIONS OFF)
+
 add_executable(privilege_scope_suite "${CMAKE_CURRENT_SOURCE_DIR}/../lab/scope_suite.cpp")
 target_link_libraries(privilege_scope_suite PRIVATE omarchy::privilege_scope)
 set_target_properties(privilege_scope_suite PROPERTIES CXX_EXTENSIONS OFF)
@@ -276,12 +290,12 @@ target_link_options(privilege_broker_executor_test PRIVATE "-Wl,--wrap=syscall" 
 set_target_properties(privilege_broker_executor_test PROPERTIES CXX_EXTENSIONS OFF)
 
 if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
-    foreach(target omarchy_privilege_policy omarchy_privilege_protocol omarchy_privilege_status_protocol omarchy_privilege_status_session omarchy_privilege_outcomes omarchy_privilege_status_owner_adapter omarchy_privilege_status_helper_crypto
+    foreach(target omarchy_privilege_policy omarchy_privilege_protocol omarchy_privilege_status_protocol omarchy_privilege_status_session omarchy_privilege_outcomes omarchy_privilege_status_owner_adapter omarchy_privilege_status_helper_crypto omarchy_privilege_status_runtime
                    omarchy_privilege_scope omarchy_privilege_broker omarchy_privilege_broker_wire
                    omarchy_privilege_broker_server omarchy_privilege_broker_executor
                    omarchy_privilege_broker_service
                    omarchy_privilege_launcher privilege_types_test
-                   privilege_policy_image_test privilege_policy_suite privilege_protocol_test privilege_status_protocol_test privilege_status_session_test privilege_status_owner_adapter_test privilege_status_helper_crypto_test
+                   privilege_policy_image_test privilege_policy_suite privilege_protocol_test privilege_status_protocol_test privilege_status_session_test privilege_status_owner_adapter_test privilege_status_helper_crypto_test privilege_status_runtime_test
                    privilege_pending_auth_agent privilege_outcomes_test privilege_scope_suite
                    privilege_scope_test privilege_authority_suite privilege_callback_suite
                    privilege_launcher_test privilege_polkit_agent_test privilege_authority_marker_test
@@ -307,12 +321,12 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
 endif()
 
 if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
-    foreach(target omarchy_privilege_policy omarchy_privilege_protocol omarchy_privilege_status_protocol omarchy_privilege_status_session omarchy_privilege_outcomes omarchy_privilege_status_owner_adapter omarchy_privilege_status_helper_crypto
+    foreach(target omarchy_privilege_policy omarchy_privilege_protocol omarchy_privilege_status_protocol omarchy_privilege_status_session omarchy_privilege_outcomes omarchy_privilege_status_owner_adapter omarchy_privilege_status_helper_crypto omarchy_privilege_status_runtime
                    omarchy_privilege_scope omarchy_privilege_broker omarchy_privilege_broker_wire
                    omarchy_privilege_broker_server omarchy_privilege_broker_executor
                    omarchy_privilege_broker_service
                    omarchy_privilege_launcher privilege_types_test
-                   privilege_policy_image_test privilege_policy_suite privilege_protocol_test privilege_status_protocol_test privilege_status_session_test privilege_status_owner_adapter_test privilege_status_helper_crypto_test
+                   privilege_policy_image_test privilege_policy_suite privilege_protocol_test privilege_status_protocol_test privilege_status_session_test privilege_status_owner_adapter_test privilege_status_helper_crypto_test privilege_status_runtime_test
                    privilege_pending_auth_agent privilege_outcomes_test privilege_scope_suite
                    privilege_scope_test privilege_authority_suite privilege_callback_suite
                    privilege_launcher_test privilege_polkit_agent_test privilege_authority_marker_test
@@ -331,6 +345,7 @@ if(BUILD_TESTING)
     add_test(NAME privilege_status_session_test COMMAND privilege_status_session_test)
     add_test(NAME privilege_status_owner_adapter_test COMMAND privilege_status_owner_adapter_test)
     add_test(NAME privilege_status_helper_crypto_test COMMAND privilege_status_helper_crypto_test)
+    add_test(NAME privilege_status_runtime_test COMMAND privilege_status_runtime_test)
     add_test(NAME privilege_outcomes_test COMMAND privilege_outcomes_test)
     add_test(NAME privilege_scope_test COMMAND privilege_scope_test)
     add_test(NAME privilege_launcher_test COMMAND privilege_launcher_test)
