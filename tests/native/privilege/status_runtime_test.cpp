@@ -48,6 +48,7 @@ namespace {
 [[nodiscard]] auto bytes(const char *text) -> privilege::Bytes {
     privilege::Bytes value;
     while (*text != '\0') {
+        // INVARIANT: This fixture passes ASCII string literals, whose code units fit in a byte.
         value.push_back(static_cast<std::byte>(*text));
         ++text;
     }
@@ -68,10 +69,12 @@ namespace {
     privilege::MachineIdentity value;
     value.pinned_key.reserve(header.size() + 32U);
     for (const unsigned char byte : header) {
+        // INVARIANT: An unsigned char is in the representable range of std::byte.
         value.pinned_key.push_back(static_cast<std::byte>(byte));
     }
     const auto start = std::to_integer<unsigned int>(first);
     for (unsigned int offset{}; offset < 32U; ++offset) {
+        // INVARIANT: Fixture callers pass first at most 11, so start + offset is at most 42.
         value.pinned_key.push_back(static_cast<std::byte>(start + offset));
     }
     return value;
