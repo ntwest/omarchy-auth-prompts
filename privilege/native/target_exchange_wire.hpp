@@ -1,6 +1,8 @@
 #pragma once
 
 #include "broker.hpp"
+#include "seat_boot_proof.hpp"
+#include "seat_observation.hpp"
 #include "status_protocol.hpp"
 #include "types.hpp"
 
@@ -27,6 +29,8 @@ enum class TargetExchangeOperation : std::uint8_t {
     approve = 2U,
     cancel = 3U,
     active_result = 4U,
+    seat_boot_proof = 5U,
+    seat_observation = 6U,
 };
 
 // The POR is retained as exact record and signature bytes. Its decoded attestation is only a
@@ -44,6 +48,14 @@ struct TargetApproveWireRequest final {
     Approval approval;
 };
 
+struct TargetSeatBootProofWireRequest final {
+    SignedSeatBootProof proof;
+};
+
+struct TargetSeatObservationWireRequest final {
+    SignedSeatObservation observation;
+};
+
 struct TargetCancelWireRequest final {
     RequestId request_id;
 };
@@ -53,7 +65,8 @@ struct TargetActiveResultWireRequest final {
 };
 
 using TargetExchangeWireRequest =
-    std::variant<TargetPrepareWireRequest, TargetApproveWireRequest, TargetCancelWireRequest,
+    std::variant<TargetPrepareWireRequest, TargetApproveWireRequest, TargetSeatBootProofWireRequest,
+                 TargetSeatObservationWireRequest, TargetCancelWireRequest,
                  TargetActiveResultWireRequest>;
 
 // PTXR records use a dedicated signing namespace. An enrolled target verifier must verify this
@@ -94,6 +107,14 @@ struct TargetApproveWireSuccess final {
     SignedTargetExecutionResult result;
 };
 
+struct TargetSeatBootProofWireSuccess final {
+    SeatFreshnessChallenge challenge;
+};
+
+struct TargetSeatObservationWireSuccess final {
+    SeatFreshnessChallenge next_challenge;
+};
+
 struct TargetCancelWireSuccess final {
     SignedTargetExecutionResult result;
 };
@@ -108,7 +129,8 @@ struct TargetExchangeWireRefusal final {
 };
 
 using TargetExchangeWireResponse =
-    std::variant<TargetPrepareWireSuccess, TargetApproveWireSuccess, TargetCancelWireSuccess,
+    std::variant<TargetPrepareWireSuccess, TargetApproveWireSuccess, TargetSeatBootProofWireSuccess,
+                 TargetSeatObservationWireSuccess, TargetCancelWireSuccess,
                  TargetActiveResultWireSuccess, TargetExchangeWireRefusal>;
 
 [[nodiscard]] auto encode_target_execution_result_record(const TargetExecutionResult &result)

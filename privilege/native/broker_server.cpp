@@ -12,11 +12,16 @@
 #include "requester_status_proof_wire.hpp"
 #include "requester_submissions.hpp"
 #include "scope.hpp"
+#include "seat_boot_proof.hpp"
+#include "seat_observation.hpp"
+#include "seat_observation_verifier.hpp"
+#include "seat_runtime_sources.hpp"
 #include "status_helper_crypto.hpp"
 #include "status_runtime.hpp"
 #include "status_wire.hpp"
 #include "target_controller.hpp"
 #include "target_exchange_wire.hpp"
+#include "target_seat_state.hpp"
 #include "types.hpp"
 
 #include <algorithm>
@@ -407,6 +412,8 @@ struct BrokerStatusServer::Impl final {
         std::unique_ptr<LauncherTargetControllerOperations> operations;
         std::unique_ptr<TargetController> controller;
         std::optional<SignedChallengeV2> challenge;
+        std::unique_ptr<RootSeatObservationVerifier> seat_verifier;
+        std::unique_ptr<TargetSeatProofState> seat_state;
     };
 
     [[nodiscard]] auto
@@ -426,6 +433,8 @@ struct BrokerStatusServer::Impl final {
                                                 .operations = std::move(operations),
                                                 .controller = std::move(controller),
                                                 .challenge = std::move(challenge),
+                                                .seat_verifier = nullptr,
+                                                .seat_state = nullptr,
                                             });
         (void)inserted;
         return added ? Result<void>{} : Result<void>{std::unexpected{Error::unavailable}};
@@ -779,6 +788,92 @@ struct BrokerStatusServer::Impl final {
             RequesterStatusProofWireSuccess{.proof = *proof});
     }
 
+    [[nodiscard]] auto seat_entry(KernelPeer &peer, const RequestId &request_id,
+                                  const RouteId &route_id) -> Result<ControllerEntry *> {
+        if (broker == nullptr || policy == nullptr || !has_current_policy_and_authority()) {
+            return std::unexpected{Error::denied};
+        }
+        const auto scope = broker->active_scope_for_remote_peer_internal(peer);
+        if (!scope.has_value() || scope->route_id.value != route_id.value) {
+            return std::unexpected{Error::denied};
+        }
+        const auto found = controllers.find(request_id.value);
+        if (found == controllers.end()) {
+            return std::unexpected{Error::denied};
+        }
+        const SignedChallengeV2 *const retained_challenge =
+            found->second.challenge.transform([](const SignedChallengeV2 &value) { return &value; })
+                .value_or(nullptr);
+        if (retained_challenge == nullptr) {
+            return std::unexpected{Error::denied};
+        }
+        TargetController &controller = *found->second.controller;
+        const auto state = controller.tick();
+        const OwnedJob &job = controller.job();
+        const ChallengeV2 &challenge = retained_challenge->challenge;
+        if (!state.has_value() || *state != TargetControllerState::precommit ||
+            job.request_id.value != request_id.value ||
+            job.scope.request_id.value != scope->request_id.value ||
+            job.route_id.value != route_id.value ||
+            challenge.request_id.value != request_id.value ||
+            challenge.route_id.value != route_id.value) {
+            return std::unexpected{Error::denied};
+        }
+        return &found->second;
+    }
+
+    [[nodiscard]] auto accept_seat_boot_proof(KernelPeer &peer, const SignedSeatBootProof &proof)
+        -> Result<SeatFreshnessChallenge> {
+        auto found = seat_entry(peer, proof.proof.request_id, proof.proof.route_id);
+        if (!found.has_value()) {
+            return std::unexpected{found.error()};
+        }
+        if ((*found)->seat_state != nullptr) {
+            return (*found)->seat_state->accept_boot_proof(proof);
+        }
+        const RouteEnrollment *const enrollment = policy->find_route(proof.proof.route_id);
+        auto launcher = launcher_for(proof.proof.route_id);
+        if (enrollment == nullptr || !launcher.has_value()) {
+            return std::unexpected{Error::denied};
+        }
+        auto verifier = RootSeatObservationVerifier::create(enrollment->seat_broker);
+        if (!verifier.has_value()) {
+            const auto cancelled = (*found)->controller->cancel_for_reply();
+            return std::unexpected{cancelled.has_value() ? verifier.error() : cancelled.error()};
+        }
+        const SignedChallengeV2 *const retained_challenge =
+            (*found)
+                ->challenge.transform([](const SignedChallengeV2 &value) { return &value; })
+                .value_or(nullptr);
+        if (retained_challenge == nullptr) {
+            return std::unexpected{Error::denied};
+        }
+        auto state = TargetSeatProofState::create_root_owned(
+            *retained_challenge, *policy, *(*found)->controller, **launcher, **verifier, **verifier,
+            seat_nonces, seat_clock);
+        if (!state.has_value()) {
+            const auto cancelled = (*found)->controller->cancel_for_reply();
+            return std::unexpected{cancelled.has_value() ? state.error() : cancelled.error()};
+        }
+        (*found)->seat_verifier = std::move(*verifier);
+        (*found)->seat_state = std::move(*state);
+        return (*found)->seat_state->accept_boot_proof(proof);
+    }
+
+    [[nodiscard]] auto accept_seat_observation(KernelPeer &peer,
+                                               const SignedSeatObservation &observation)
+        -> Result<SeatFreshnessChallenge> {
+        auto found = seat_entry(peer, observation.observation.context.request_id,
+                                observation.observation.context.route_id);
+        if (!found.has_value() || (*found)->seat_state == nullptr) {
+            return std::unexpected{found.has_value() ? Error::denied : found.error()};
+        }
+        const auto accepted = (*found)->seat_state->accept_observation(observation);
+        return accepted.has_value()
+                   ? (*found)->seat_state->issue_next()
+                   : Result<SeatFreshnessChallenge>{std::unexpected{accepted.error()}};
+    }
+
     [[nodiscard]] auto target_result(KernelPeer &peer, const RequestId &request_id,
                                      const TargetExchangeOperation operation)
         -> Result<SignedTargetExecutionResult> {
@@ -871,6 +966,31 @@ struct BrokerStatusServer::Impl final {
                     .error = prepared.error(),
                 },
             });
+        }
+        if (const auto *const boot = std::get_if<TargetSeatBootProofWireRequest>(&*request);
+            boot != nullptr) {
+            const auto challenge = accept_seat_boot_proof(peer, boot->proof);
+            return challenge.has_value()
+                       ? encode_target_exchange_wire_response(TargetExchangeWireResponse{
+                             TargetSeatBootProofWireSuccess{.challenge = *challenge}})
+                       : encode_target_exchange_wire_response(
+                             TargetExchangeWireResponse{TargetExchangeWireRefusal{
+                                 .operation = TargetExchangeOperation::seat_boot_proof,
+                                 .error = challenge.error(),
+                             }});
+        }
+        if (const auto *const observation =
+                std::get_if<TargetSeatObservationWireRequest>(&*request);
+            observation != nullptr) {
+            const auto challenge = accept_seat_observation(peer, observation->observation);
+            return challenge.has_value()
+                       ? encode_target_exchange_wire_response(TargetExchangeWireResponse{
+                             TargetSeatObservationWireSuccess{.next_challenge = *challenge}})
+                       : encode_target_exchange_wire_response(
+                             TargetExchangeWireResponse{TargetExchangeWireRefusal{
+                                 .operation = TargetExchangeOperation::seat_observation,
+                                 .error = challenge.error(),
+                             }});
         }
         if (const auto *const cancel = std::get_if<TargetCancelWireRequest>(&*request);
             cancel != nullptr) {
@@ -1109,6 +1229,8 @@ struct BrokerStatusServer::Impl final {
     // The runtime borrows outcomes and must be destroyed before it.
     std::unique_ptr<BrokerStatusRuntime> status_runtime;
     std::vector<std::unique_ptr<Launcher>> launchers;
+    SystemSeatObservationClock seat_clock;
+    SystemSeatObservationNonceSource seat_nonces;
     // Each controller borrows exactly one launcher through its operations adapter. This map is
     // declared after launchers so controllers are destroyed before the launchers they borrow.
     std::map<std::array<std::byte, 16>, ControllerEntry> controllers;
@@ -1450,6 +1572,14 @@ auto BrokerStatusServer::prepare_onward_internal(KernelPeer &peer, const Invocat
     if (controller == nullptr) {
         return impl_->fail_onward_prepare(operations, controller, scope->route_id,
                                           scope->request_id, Error::denied);
+    }
+    const auto job_deadline = (*launcher)->target_deadline(prepared->job.request_id);
+    const auto bound_deadline = job_deadline.has_value()
+                                    ? controller->bind_approval_deadline(*job_deadline)
+                                    : Result<void>{std::unexpected{job_deadline.error()}};
+    if (!bound_deadline.has_value()) {
+        return impl_->fail_onward_prepare(operations, controller, scope->route_id,
+                                          scope->request_id, bound_deadline.error());
     }
     const auto retained =
         impl_->retain_controller(std::move(operations), std::move(controller), prepared->challenge);

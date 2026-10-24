@@ -5,6 +5,8 @@
 #include "requester_proof_wire.hpp"
 #include "requester_status_proof_wire.hpp"
 #include "scope.hpp"
+#include "seat_boot_proof.hpp"
+#include "seat_observation.hpp"
 #include "status_protocol.hpp"
 #include "status_runtime.hpp"
 #include "status_session.hpp"
@@ -291,6 +293,50 @@ template <std::size_t Size>
             .origin_signature = attestation.signature,
         }});
     return encoded.has_value() ? *encoded : privilege::Bytes{};
+}
+
+[[nodiscard]] auto target_seat_boot_packet() -> privilege::Bytes {
+    const privilege::SignedSeatBootProof proof{
+        .proof =
+            {
+                .request_id = {.value = filled<16U>(21U)},
+                .route_id = {.value = filled<16U>(1U)},
+                .target_preflight_nonce = {.value = filled<32U>(41U)},
+                .target_broker = {.pinned_key = bytes("target-broker")},
+                .target_route = {.pinned_key = bytes("target-route")},
+                .seat_broker = {.pinned_key = bytes("seat-broker")},
+                .seat_route = {.pinned_key = bytes("seat-route")},
+                .target_boot_identity = {.value = privilege::Bytes(32U, std::byte{1})},
+                .seat_boot_identity = {.value = privilege::Bytes(32U, std::byte{2})},
+            },
+        .signature = bytes("signed-boot"),
+    };
+    const auto frame = privilege::encode_target_exchange_wire_request(
+        privilege::TargetSeatBootProofWireRequest{.proof = proof});
+    return frame.value_or(privilege::Bytes{});
+}
+
+[[nodiscard]] auto target_seat_observation_packet() -> privilege::Bytes {
+    const privilege::SignedSeatObservation observation{
+        .observation =
+            {
+                .context =
+                    {
+                        .request_id = {.value = filled<16U>(21U)},
+                        .route_id = {.value = filled<16U>(1U)},
+                        .target_preflight_nonce = {.value = filled<32U>(41U)},
+                        .seat_broker = {.pinned_key = bytes("seat-broker")},
+                        .seat_boot_identity = {.value = privilege::Bytes(32U, std::byte{2})},
+                    },
+                .freshness_nonce = {.value = filled<32U>(61U)},
+                .sequence = 1U,
+                .state = privilege::SeatObservationState::unlocked,
+            },
+        .signature = bytes("signed-observation"),
+    };
+    const auto frame = privilege::encode_target_exchange_wire_request(
+        privilege::TargetSeatObservationWireRequest{.observation = observation});
+    return frame.value_or(privilege::Bytes{});
 }
 
 [[nodiscard]] auto target_cancel_packet(const privilege::RequestId &request_id)
@@ -978,12 +1024,15 @@ class EnabledStatusRuntimeFixture final {
     const auto endpoint = endpoint_for(directory);
     const auto server = privilege::BrokerStatusServer::create(endpoint);
     const auto prepare = target_prepare_packet();
+    const auto boot = target_seat_boot_packet();
+    const auto observation = target_seat_observation_packet();
     const auto id = request_id(std::byte{0x3a});
     const auto cancel = target_cancel_packet(id);
     const auto active_result = target_active_result_packet(id);
     Descriptor client = connect_client(endpoint.path);
-    if (!check(directory.valid() && server.has_value() && !prepare.empty() && !cancel.empty() &&
-                   !active_result.empty() && client.get() >= 0,
+    if (!check(directory.valid() && server.has_value() && !prepare.empty() && !boot.empty() &&
+                   !observation.empty() && !cancel.empty() && !active_result.empty() &&
+                   client.get() >= 0,
                "target exchange fixture creates") ||
         !check((*server)->accept_client().has_value(), "target exchange client accepts") ||
         !check(write_packet(client.get(), prepare), "target prepare sends") ||
@@ -1002,6 +1051,33 @@ class EnabledStatusRuntimeFixture final {
                "target prepare is denied before root policy, authority, and "
                "signer lookup") ||
         !check((*server)->has_client(), "target prepare refusal preserves the exchange") ||
+        !check(write_packet(client.get(), boot), "seat boot proof sends") ||
+        !check((*server)->serve_request().has_value(), "seat boot proof receives refusal")) {
+        return false;
+    }
+    const auto boot_response = privilege::decode_target_exchange_wire_response(
+        read_response(client.get()), no_descriptors,
+        privilege::TargetExchangeOperation::seat_boot_proof);
+    const auto *const boot_refusal =
+        boot_response.has_value()
+            ? std::get_if<privilege::TargetExchangeWireRefusal>(&*boot_response)
+            : nullptr;
+    if (!check(boot_refusal != nullptr && boot_refusal->error == privilege::Error::denied,
+               "seat boot proof denies without a root-held job") ||
+        !check(write_packet(client.get(), observation), "seat observation sends") ||
+        !check((*server)->serve_request().has_value(), "seat observation receives refusal")) {
+        return false;
+    }
+    const auto observation_response = privilege::decode_target_exchange_wire_response(
+        read_response(client.get()), no_descriptors,
+        privilege::TargetExchangeOperation::seat_observation);
+    const auto *const observation_refusal =
+        observation_response.has_value()
+            ? std::get_if<privilege::TargetExchangeWireRefusal>(&*observation_response)
+            : nullptr;
+    if (!check(observation_refusal != nullptr &&
+                   observation_refusal->error == privilege::Error::denied,
+               "seat observation denies without a root-held job") ||
         !check(write_packet(client.get(), cancel), "target cancel sends") ||
         !check((*server)->serve_request().has_value(),
                "target cancel receives an explicit refusal")) {

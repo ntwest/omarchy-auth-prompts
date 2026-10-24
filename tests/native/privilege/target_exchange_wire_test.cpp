@@ -1,5 +1,7 @@
 #include "broker.hpp"
 #include "protocol.hpp"
+#include "seat_boot_proof.hpp"
+#include "seat_observation.hpp"
 #include "status_protocol.hpp"
 #include "target_exchange_wire.hpp"
 #include "types.hpp"
@@ -203,6 +205,102 @@ struct Fixture final {
            check(!wrong_frame.has_value() && !wrong_request.has_value() &&
                      !wrong_operation.has_value(),
                  "result rejects changed challenge, request, and operation");
+}
+
+[[nodiscard]] auto round_trips_seat_proof_and_observation() -> bool {
+    const privilege::SeatObservationContext context{
+        .request_id = {.value = filled<16U>(1U)},
+        .route_id = {.value = filled<16U>(21U)},
+        .target_preflight_nonce = {.value = filled<32U>(41U)},
+        .seat_broker = {.pinned_key = bytes("seat-broker")},
+        .seat_boot_identity = {.value = privilege::Bytes(32U, std::byte{7})},
+    };
+    const privilege::SignedSeatBootProof boot{
+        .proof =
+            {
+                .request_id = context.request_id,
+                .route_id = context.route_id,
+                .target_preflight_nonce = context.target_preflight_nonce,
+                .target_broker = {.pinned_key = bytes("target-broker")},
+                .target_route = {.pinned_key = bytes("target-route")},
+                .seat_broker = context.seat_broker,
+                .seat_route = {.pinned_key = bytes("seat-route")},
+                .target_boot_identity = {.value = privilege::Bytes(32U, std::byte{8})},
+                .seat_boot_identity = context.seat_boot_identity,
+            },
+        .signature = bytes("boot-signature"),
+    };
+    const privilege::SeatFreshnessChallenge freshness{
+        .context = context,
+        .freshness_nonce = {.value = filled<32U>(61U)},
+        .sequence = 1U,
+    };
+    const privilege::SignedSeatObservation observation{
+        .observation =
+            {
+                .context = context,
+                .freshness_nonce = freshness.freshness_nonce,
+                .sequence = freshness.sequence,
+                .state = privilege::SeatObservationState::unlocked,
+            },
+        .signature = bytes("observation-signature"),
+    };
+    const privilege::TargetExchangePacketMetadata metadata{};
+    const auto boot_request = privilege::encode_target_exchange_wire_request(
+        privilege::TargetSeatBootProofWireRequest{.proof = boot});
+    const auto observation_request = privilege::encode_target_exchange_wire_request(
+        privilege::TargetSeatObservationWireRequest{.observation = observation});
+    const auto boot_reply = privilege::encode_target_exchange_wire_response(
+        privilege::TargetSeatBootProofWireSuccess{.challenge = freshness});
+    const auto observation_reply = privilege::encode_target_exchange_wire_response(
+        privilege::TargetSeatObservationWireSuccess{.next_challenge = freshness});
+    if (!boot_request.has_value() || !observation_request.has_value() || !boot_reply.has_value() ||
+        !observation_reply.has_value()) {
+        return false;
+    }
+    const auto decoded_boot = privilege::decode_target_exchange_wire_request(*boot_request, {});
+    const auto decoded_observation =
+        privilege::decode_target_exchange_wire_request(*observation_request, {});
+    const auto decoded_boot_reply = privilege::decode_target_exchange_wire_response(
+        *boot_reply, metadata, privilege::TargetExchangeOperation::seat_boot_proof);
+    const auto decoded_observation_reply = privilege::decode_target_exchange_wire_response(
+        *observation_reply, metadata, privilege::TargetExchangeOperation::seat_observation);
+    auto truncated = *boot_request;
+    truncated.pop_back();
+    const auto rejected = privilege::decode_target_exchange_wire_request(truncated, {});
+    const auto wrong_operation = privilege::decode_target_exchange_wire_response(
+        *boot_reply, metadata, privilege::TargetExchangeOperation::seat_observation);
+    const auto *const parsed_boot =
+        decoded_boot.has_value()
+            ? std::get_if<privilege::TargetSeatBootProofWireRequest>(&*decoded_boot)
+            : nullptr;
+    const auto *const parsed_observation =
+        decoded_observation.has_value()
+            ? std::get_if<privilege::TargetSeatObservationWireRequest>(&*decoded_observation)
+            : nullptr;
+    const auto *const parsed_boot_reply =
+        decoded_boot_reply.has_value()
+            ? std::get_if<privilege::TargetSeatBootProofWireSuccess>(&*decoded_boot_reply)
+            : nullptr;
+    const auto *const parsed_observation_reply =
+        decoded_observation_reply.has_value()
+            ? std::get_if<privilege::TargetSeatObservationWireSuccess>(&*decoded_observation_reply)
+            : nullptr;
+    return check(parsed_boot != nullptr && parsed_boot->proof.signature == boot.signature &&
+                     parsed_boot->proof.proof.request_id.value == context.request_id.value &&
+                     parsed_observation != nullptr &&
+                     parsed_observation->observation.signature == observation.signature &&
+                     parsed_observation->observation.observation.context.request_id.value ==
+                         context.request_id.value,
+                 "seat proof and observation retain canonical signed records") &&
+           check(parsed_boot_reply != nullptr &&
+                     parsed_boot_reply->challenge.freshness_nonce.value ==
+                         freshness.freshness_nonce.value &&
+                     parsed_observation_reply != nullptr &&
+                     parsed_observation_reply->next_challenge.sequence == freshness.sequence,
+                 "target returns bounded freshness challenges") &&
+           check(!rejected.has_value() && !wrong_operation.has_value(),
+                 "truncated proof and crossed response operation refuse");
 }
 
 [[nodiscard]] auto decode_request_if_present(const privilege::Result<privilege::Bytes> &frame)
@@ -489,7 +587,8 @@ struct Fixture final {
 
 auto main() noexcept -> int {
     try {
-        return round_trips_closed_operation_set() && rejects_untrusted_or_malformed_transport() &&
+        return round_trips_seat_proof_and_observation() && round_trips_closed_operation_set() &&
+                       rejects_untrusted_or_malformed_transport() &&
                        result_requires_exact_prepared_challenge()
                    ? 0
                    : 1;

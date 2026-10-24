@@ -153,6 +153,10 @@ class TargetController final {
     ~TargetController();
 
     [[nodiscard]] auto bind_precommit_sources() -> Result<void>;
+    // The root launcher supplies its immutable job deadline once, after preparation. A delayed
+    // approval exchange cannot widen this shorter limit by replacing it.
+    [[nodiscard]] auto bind_approval_deadline(std::chrono::steady_clock::time_point deadline)
+        -> Result<void>;
     // A held job may admit exactly one seat-proof preflight. A failed construction remains
     // consumed; the broker must cancel that job rather than mint a replacement preflight.
     [[nodiscard]] auto claim_seat_proof_state() -> Result<void>;
@@ -213,6 +217,7 @@ class TargetController final {
     std::optional<RootValidatedRelayCapability> capability_;
     OwnedJob job_;
     std::chrono::steady_clock::time_point deadline_;
+    std::optional<std::chrono::steady_clock::time_point> approval_deadline_;
     TargetControllerOperations &operations_;
     TargetControllerState state_{TargetControllerState::precommit};
     bool sources_bound_{};

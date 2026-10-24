@@ -328,6 +328,28 @@ auto TargetController::bind_precommit_sources() -> Result<void> {
     return {};
 }
 
+auto TargetController::bind_approval_deadline(const std::chrono::steady_clock::time_point deadline)
+    -> Result<void> {
+    if (state_ != TargetControllerState::precommit || !sources_bound_ ||
+        approval_deadline_.has_value() || deadline <= std::chrono::steady_clock::time_point{} ||
+        deadline > deadline_) {
+        return std::unexpected{Error::denied};
+    }
+    const auto current = tick();
+    if (!current.has_value()) {
+        return std::unexpected{current.error()};
+    }
+    if (*current != TargetControllerState::precommit) {
+        return std::unexpected{Error::denied};
+    }
+    if (deadline <= std::chrono::steady_clock::now()) {
+        const auto cancelled = cancel_precommit();
+        return std::unexpected{cancelled.has_value() ? Error::expired : cancelled.error()};
+    }
+    approval_deadline_ = deadline;
+    return {};
+}
+
 auto TargetController::claim_seat_proof_state() -> Result<void> {
     const auto current = tick();
     if (!current.has_value()) {
@@ -391,8 +413,8 @@ auto TargetController::revoke_relay() -> Result<void> {
 
 auto TargetController::tick() -> Result<TargetControllerState> {
     if (state_ == TargetControllerState::precommit) {
-        if (std::chrono::steady_clock::now() >= deadline_ || relay_lost() ||
-            (capability_.has_value() && !capability_->verify_live().has_value())) {
+        if (std::chrono::steady_clock::now() >= approval_deadline_.value_or(deadline_) ||
+            relay_lost() || (capability_.has_value() && !capability_->verify_live().has_value())) {
             const auto cancelled = cancel_precommit();
             if (!cancelled.has_value()) {
                 return std::unexpected{cancelled.error()};

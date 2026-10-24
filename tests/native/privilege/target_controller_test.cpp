@@ -18,6 +18,7 @@
 #include <string>
 #include <string_view>
 #include <sys/socket.h>
+#include <thread>
 #include <unistd.h>
 #include <utility>
 #include <variant>
@@ -305,6 +306,50 @@ class RelayFixture final {
                  "controller admits one seat proof state per held job");
 }
 
+[[nodiscard]] auto approval_deadline_cancels_idle_job_once() -> bool {
+    auto relay = RelayFixture::create();
+    Operations operations;
+    if (!relay.has_value()) {
+        return false;
+    }
+    const auto controller = create_controller(
+        **relay, operations, std::chrono::steady_clock::now() + std::chrono::seconds{30});
+    if (!controller.has_value() || !(*controller)->bind_precommit_sources().has_value()) {
+        return false;
+    }
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds{250};
+    const auto bound = (*controller)->bind_approval_deadline(deadline);
+    const auto replacement =
+        (*controller)
+            ->bind_approval_deadline(std::chrono::steady_clock::now() + std::chrono::seconds{20});
+    std::this_thread::sleep_until(deadline + std::chrono::milliseconds{1});
+    const auto expired = (*controller)->tick();
+    const auto closed = (*controller)->close();
+    return check(bound.has_value() && !replacement.has_value() && expired.has_value() &&
+                     *expired == privilege::TargetControllerState::cancelled &&
+                     operations.cancel_calls == 1U && closed.has_value(),
+                 "idle held job cancels at its fixed approval deadline");
+}
+
+[[nodiscard]] auto expired_approval_deadline_refuses_binding() -> bool {
+    auto relay = RelayFixture::create();
+    Operations operations;
+    if (!relay.has_value()) {
+        return false;
+    }
+    const auto controller = create_controller(
+        **relay, operations, std::chrono::steady_clock::now() + std::chrono::seconds{30});
+    if (!controller.has_value() || !(*controller)->bind_precommit_sources().has_value()) {
+        return false;
+    }
+    const auto expired = (*controller)->bind_approval_deadline(std::chrono::steady_clock::now());
+    const auto closed = (*controller)->close();
+    return check(!expired.has_value() && expired.error() == privilege::Error::expired &&
+                     (*controller)->state() == privilege::TargetControllerState::cancelled &&
+                     operations.cancel_calls == 1U && closed.has_value(),
+                 "expired launcher deadline cancels before challenge retention");
+}
+
 [[nodiscard]] auto cancellation_keeps_controller_open_for_reply() -> bool {
     auto relay = RelayFixture::create();
     Operations operations;
@@ -589,6 +634,8 @@ class RelayFixture final {
 
 auto main() -> int {
     return binds_sources_once() && claims_seat_proof_state_once() &&
+                   approval_deadline_cancels_idle_job_once() &&
+                   expired_approval_deadline_refuses_binding() &&
                    cancellation_keeps_controller_open_for_reply() &&
                    cancellation_racing_commit_reports_possible_execution() &&
                    bind_failure_cancels_exact_held_job() &&
