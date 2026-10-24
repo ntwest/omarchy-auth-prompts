@@ -39,14 +39,32 @@ class _PacketChannel:
         return self.replies.pop(0)
 
 
+@dataclass
+class _StreamChannel:
+    """A bounded byte stream that can split a framed reply across reads."""
+
+    peer: _SoftwareIdentity
+    chunks: list[bytes]
+    forwarded_agent: bool = False
+    cold_authentication_required: bool = False
+    sent: list[bytes] = field(default_factory=list)
+
+    def send(self, data: bytes) -> None:
+        self.sent.append(data)
+
+    def receive(self, maximum_bytes: int) -> bytes:
+        if not self.chunks:
+            return b""
+        return self.chunks.pop(0)
+
+
 def _transport_module() -> ModuleType:
     """Load transport code only when a test runs; it never opens a real SSH connection."""
     return import_module("privilege_transport")
 
 
 def _status_reply(request_id: bytes, payload: bytes = b"ok") -> bytes:
-    inner = b"PRPS\x01\x08" + request_id + struct.pack(">I", len(payload)) + payload
-    return struct.pack(">I", len(inner)) + inner
+    return b"PRPS\x01\x08" + request_id + struct.pack(">I", len(payload)) + payload
 
 
 @pytest.mark.parametrize(
@@ -85,12 +103,26 @@ def test_status_outcome_rejects_noncanonical_payload(payload: bytes) -> None:
         module.decode_status_outcome(payload)
 
 
-def test_private_transport_frames_one_request_and_response_after_pin_verification() -> None:
-    """A pinned peer exchanges explicit length-prefixed bytes, not an agent socket."""
+def test_packet_transport_exchanges_one_raw_seqpacket_after_pin_verification() -> None:
+    """The local broker receives exact PRPC/PRPS packets without a stream prefix."""
     module = _transport_module()
     pin = _SoftwareIdentity("SHA256:target-broker")
-    channel = _PacketChannel(peer=pin, replies=[b"\x00\x00\x00\x02ok"])
+    channel = _PacketChannel(peer=pin, replies=[b"ok"])
     transport = module.PrivateBrokerTransport(channel=channel, pinned_broker=pin)
+
+    assert transport.exchange(b"go") == b"ok"
+    assert channel.sent == [b"go"]
+
+
+def test_stream_transport_frames_one_request_and_reads_a_split_response() -> None:
+    """A future SSH byte stream gets framing in its own adapter, never packet mode."""
+    module = _transport_module()
+    pin = _SoftwareIdentity("SHA256:target-broker")
+    channel = _StreamChannel(
+        peer=pin,
+        chunks=[b"\x00\x00", b"\x00\x02", b"o", b"k"],
+    )
+    transport = module.PrivateBrokerStreamTransport(channel=channel, pinned_broker=pin)
 
     assert transport.exchange(b"go") == b"ok"
     assert channel.sent == [b"\x00\x00\x00\x02go"]
@@ -109,13 +141,35 @@ def test_private_transport_refuses_a_substituted_broker_pin_before_sending() -> 
     assert channel.sent == []
 
 
-@pytest.mark.parametrize("reply", [b"", b"\x00\x00\x00\x03ok", b"\x00\x01\x00\x01x"])
-def test_private_transport_refuses_malformed_or_oversized_frames(reply: bytes) -> None:
-    """Every response must carry exactly one bounded four-byte big-endian frame."""
+@pytest.mark.parametrize("reply", [b"", b"x" * 65_537])
+def test_packet_transport_refuses_empty_or_oversized_packets(reply: bytes) -> None:
+    """Every SOCK_SEQPACKET reply must be one nonempty bounded packet."""
     module = _transport_module()
     pin = _SoftwareIdentity("SHA256:target-broker")
     transport = module.PrivateBrokerTransport(
         channel=_PacketChannel(peer=pin, replies=[reply]),
+        pinned_broker=pin,
+    )
+
+    with pytest.raises(module.MalformedBrokerFrame):
+        transport.exchange(b"request")
+
+
+@pytest.mark.parametrize(
+    "chunks",
+    [
+        [b""],
+        [b"\x00\x00\x00\x00"],
+        [b"\x00\x01\x00\x01"],
+        [b"\x00\x00", b"\x00\x03", b"ok"],
+        [b"\x00\x00\x00\x01", b"too-long"],
+    ],
+)
+def test_stream_transport_refuses_empty_oversized_or_truncated_frames(chunks: list[bytes]) -> None:
+    module = _transport_module()
+    pin = _SoftwareIdentity("SHA256:target-broker")
+    transport = module.PrivateBrokerStreamTransport(
+        channel=_StreamChannel(peer=pin, chunks=chunks),
         pinned_broker=pin,
     )
 
@@ -161,6 +215,7 @@ def test_broker_client_requests_a_typed_message_through_the_private_transport() 
     assert response.operation == "status"
     assert response.request_id == b"r" * 16
     assert response.payload == b"ok"
+    assert channel.sent == [b"PRPC\x01\x08" + b"r" * 16]
 
 
 @pytest.mark.parametrize(
@@ -189,7 +244,7 @@ def test_channel_peer_is_rechecked_before_each_request() -> None:
     """A channel replacement after construction cannot reuse the old pin check."""
     module = _transport_module()
     pin = _SoftwareIdentity("SHA256:target-broker")
-    channel = _PacketChannel(peer=pin, replies=[b"\x00\x00\x00\x02ok"])
+    channel = _PacketChannel(peer=pin, replies=[b"ok"])
     transport = module.PrivateBrokerTransport(channel=channel, pinned_broker=pin)
     channel.peer = _SoftwareIdentity("SHA256:forged")
 
@@ -221,4 +276,4 @@ def test_transport_does_not_retry_after_a_missing_reply() -> None:
 
     with pytest.raises(AssertionError, match="more packets"):
         transport.exchange(b"request")
-    assert channel.sent == [b"\x00\x00\x00\x07request"]
+    assert channel.sent == [b"request"]

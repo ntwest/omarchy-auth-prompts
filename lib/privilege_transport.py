@@ -40,11 +40,13 @@ class BrokerIdentity(Protocol):
     fingerprint: str
 
 
-class PacketChannel(Protocol):
+class _AuthenticatedChannel(Protocol):
     peer: BrokerIdentity
     forwarded_agent: bool
     cold_authentication_required: bool
 
+
+class PacketChannel(_AuthenticatedChannel, Protocol):
     def send(self, packet: bytes) -> None:
         """Send one complete packet."""
         ...
@@ -54,36 +56,90 @@ class PacketChannel(Protocol):
         ...
 
 
+class StreamChannel(_AuthenticatedChannel, Protocol):
+    def send(self, data: bytes) -> None:
+        """Write all supplied bytes to the stream."""
+        ...
+
+    def receive(self, maximum_bytes: int) -> bytes:
+        """Receive at most ``maximum_bytes`` stream bytes, or an empty EOF marker."""
+        ...
+
+
+class BrokerTransport(Protocol):
+    def exchange(self, message: bytes) -> bytes:
+        """Exchange one bounded broker message without retrying."""
+        ...
+
+
+def _validate_identity(channel: _AuthenticatedChannel, pinned_fingerprint: str) -> None:
+    if channel.forwarded_agent:
+        raise ForwardedAgentForbidden("a general SSH agent is present")
+    if not pinned_fingerprint or channel.peer.fingerprint != pinned_fingerprint:
+        raise BrokerPinMismatch("broker identity differs from the enrolled pin")
+
+
+def _validate_channel(channel: _AuthenticatedChannel, pinned_fingerprint: str) -> None:
+    _validate_identity(channel, pinned_fingerprint)
+    if channel.cold_authentication_required:
+        raise ColdAuthenticationRequired("open the SSH connection separately")
+
+
+def _validate_message(message: bytes) -> None:
+    if not message or len(message) > MAX_PACKET_BYTES:
+        raise MalformedBrokerFrame("outbound broker message has invalid length")
+
+
 @final
 class PrivateBrokerTransport:
-    """Frame one exchange; the caller owns channel lifetime and authentication."""
+    """Exchange raw bounded SOCK_SEQPACKET messages with the local native broker."""
 
     def __init__(self, *, channel: PacketChannel, pinned_broker: BrokerIdentity) -> None:
         self._channel = channel
         self._pinned_fingerprint = pinned_broker.fingerprint
-        self._check_channel()
-
-    def _check_channel(self) -> None:
-        if self._channel.forwarded_agent:
-            raise ForwardedAgentForbidden("a general SSH agent is present")
-        if not self._pinned_fingerprint or self._channel.peer.fingerprint != self._pinned_fingerprint:
-            raise BrokerPinMismatch("broker identity differs from the enrolled pin")
+        _validate_identity(channel, self._pinned_fingerprint)
 
     def exchange(self, message: bytes) -> bytes:
-        """Exchange once, without starting SSH authentication or retrying."""
-        self._check_channel()
-        if self._channel.cold_authentication_required:
-            raise ColdAuthenticationRequired("open the SSH connection separately")
-        if not message or len(message) > MAX_PACKET_BYTES:
-            raise MalformedBrokerFrame("outbound broker message has invalid length")
+        """Exchange one raw packet without starting SSH authentication or retrying."""
+        _validate_channel(self._channel, self._pinned_fingerprint)
+        _validate_message(message)
+        self._channel.send(message)
+        reply = self._channel.receive()
+        if not reply or len(reply) > MAX_PACKET_BYTES:
+            raise MalformedBrokerFrame("broker packet reply has invalid length")
+        return reply
+
+
+def _read_exact(channel: StreamChannel, byte_count: int) -> bytes:
+    received = bytearray()
+    while len(received) < byte_count:
+        chunk = channel.receive(byte_count - len(received))
+        if not chunk:
+            raise MalformedBrokerFrame("broker stream ended before its frame completed")
+        if len(chunk) > byte_count - len(received):
+            raise MalformedBrokerFrame("broker stream exceeded its requested read size")
+        received.extend(chunk)
+    return bytes(received)
+
+
+@final
+class PrivateBrokerStreamTransport:
+    """Length-frame an authenticated future SSH byte stream around broker packets."""
+
+    def __init__(self, *, channel: StreamChannel, pinned_broker: BrokerIdentity) -> None:
+        self._channel = channel
+        self._pinned_fingerprint = pinned_broker.fingerprint
+        _validate_identity(channel, self._pinned_fingerprint)
+
+    def exchange(self, message: bytes) -> bytes:
+        """Exchange one bounded stream frame without retrying a lost request."""
+        _validate_channel(self._channel, self._pinned_fingerprint)
+        _validate_message(message)
         self._channel.send(struct.pack(">I", len(message)) + message)
-        raw = self._channel.receive()
-        if len(raw) < 4:
-            raise MalformedBrokerFrame("missing broker response length")
-        response_size = struct.unpack(">I", raw[:4])[0]
-        if response_size == 0 or response_size > MAX_PACKET_BYTES or len(raw) != response_size + 4:
-            raise MalformedBrokerFrame("broker response length is invalid")
-        return raw[4:]
+        response_size = struct.unpack(">I", _read_exact(self._channel, 4))[0]
+        if not 0 < response_size <= MAX_PACKET_BYTES:
+            raise MalformedBrokerFrame("broker stream response length is invalid")
+        return _read_exact(self._channel, response_size)
 
 
 @dataclass(frozen=True, slots=True)
@@ -135,7 +191,7 @@ def decode_status_outcome(payload: bytes) -> StatusOutcome:
 class BrokerClient:
     """Dispatch one typed request through the authenticated packet transport."""
 
-    def __init__(self, *, transport: PrivateBrokerTransport) -> None:
+    def __init__(self, *, transport: BrokerTransport) -> None:
         self._transport = transport
 
     def request(self, message: Request) -> Response:
