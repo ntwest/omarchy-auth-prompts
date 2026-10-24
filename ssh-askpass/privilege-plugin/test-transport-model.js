@@ -29,6 +29,7 @@ function context(phase = "approval") {
 function envelope(action = "open", phase = "approval") {
   return {action, admission: {testOnly: "approved", reply, replyServerPid, replyServerStart,
     requestKey}, card: context(phase), deadlineEpochMs: now + 90_000,
+    replyDeadlineEpochMs: now + 90_000,
     requestId, requestKey, reply, replyServerUid: 0, replyServerPid, replyServerStart}
 }
 
@@ -37,6 +38,7 @@ assert.equal(result.effect, "open")
 assert.equal(result.state.card.requestId, requestId)
 assert.equal(result.state.reply, reply)
 assert.equal(result.state.replyServerUid, 0)
+assert.equal(result.state.replyDeadlineEpochMs, now + 90_000)
 assert.equal(model.transition(null, envelope(), now, card.validate).effect, "none")
 assert.equal(change(null, {...envelope(), admission: {testOnly: "forged"}}, now).effect, "none")
 
@@ -65,6 +67,12 @@ assert.equal(change(null, {...envelope(), card: {...context(), verified: false}}
 assert.equal(change(null, {...envelope(), card: {...context(), requestId: "1".repeat(32)}}, now).effect, "none")
 assert.equal(change(null, {...envelope(), deadlineEpochMs: now - 1}, now).effect, "none")
 assert.equal(change(null, {...envelope(), deadlineEpochMs: now + 600_001}, now).effect, "none")
+assert.equal(change(null, {...envelope(), replyDeadlineEpochMs: undefined}, now).effect, "none")
+assert.equal(change(null, {...envelope(), replyDeadlineEpochMs: now + 89_999}, now).effect, "none")
+assert.equal(change(null, {...envelope(), replyDeadlineEpochMs: now + 600_001,
+  deadlineEpochMs: now + 600_001}, now).effect, "none")
+assert.equal(change(null, {...envelope(), replyDeadlineEpochMs: now - 1,
+  deadlineEpochMs: now - 1}, now).effect, "none")
 assert.equal(change(result.state, {...envelope("update"), requestKey: "0".repeat(32)}, now).effect, "none")
 assert.equal(change(result.state, {...envelope("update"), card: {...context("touch"), target: "omarchy-main"}}, now).effect, "none")
 assert.equal(change(result.state, {...envelope("update"), card: {...context("touch"), argv: [[120]]}}, now).effect, "none")
@@ -75,4 +83,7 @@ assert.equal(change(result.state, {...envelope(), requestId: secondId, requestKe
   card: {...context(), requestId: secondId}}, now + 3).effect, "none")
 assert.equal(model.submit(result.state, "bad\nPIN", now + 1).effect, "none")
 assert.equal(model.submit(result.state, "1234", now + 90_000).effect, "expired")
+const freshState = change(null, envelope(), now).state
+assert.equal(model.submit(freshState, "1234", freshState.replyDeadlineEpochMs - 1).effect, "approve")
+assert.equal(model.submit(freshState, "1234", freshState.replyDeadlineEpochMs).effect, "expired")
 console.log("privilege transport lifecycle: PASS")

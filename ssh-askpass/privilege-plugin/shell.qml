@@ -40,11 +40,14 @@ Item {
         if (result.effect !== "open") return
         activeState = result.state
         displayCard = result.state.card
+        expiryTimeout.interval = Math.max(1, result.state.replyDeadlineEpochMs - Date.now())
+        expiryTimeout.restart()
         Qt.callLater(function() { if (root.opened) card.focusInput() })
     }
 
     // The shell host can tear a plugin down without a request token. Treat that as cancellation.
     function close() {
+        expiryTimeout.stop()
         if (pendingVerification) {
             var verifier = pendingVerification
             pendingVerification = null
@@ -174,12 +177,18 @@ Item {
     }
 
     Timer {
+        id: expiryTimeout
+        repeat: false
+        onTriggered: root.dismiss()
+    }
+
+    Timer {
         interval: 1000
         repeat: true
         running: root.opened
         onTriggered: {
             if (!root.activeState) return
-            var remaining = root.activeState.deadlineEpochMs - Date.now()
+            var remaining = root.activeState.replyDeadlineEpochMs - Date.now()
             if (remaining <= 0) {
                 root.dismiss()
                 return

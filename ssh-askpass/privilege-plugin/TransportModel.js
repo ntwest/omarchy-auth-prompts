@@ -1,6 +1,6 @@
 // Lifecycle rules for the separate root-approval panel. The controller authenticates the broker
 // challenge before it constructs card data and owns the bound socket and final deadline check.
-var CARD_FIELDS = ["action", "admission", "card", "deadlineEpochMs", "reply", "replyServerUid", "replyServerPid", "replyServerStart", "requestId", "requestKey"]
+var CARD_FIELDS = ["action", "admission", "card", "deadlineEpochMs", "replyDeadlineEpochMs", "reply", "replyServerUid", "replyServerPid", "replyServerStart", "requestId", "requestKey"]
 var CLOSE_FIELDS = ["action", "requestId", "requestKey"]
 var MAX_LIFETIME_MS = 600000
 var MAX_VERIFIER_FRAME_BYTES = 262144
@@ -27,10 +27,13 @@ function validEnvelope(envelope, now, validateCard, verifyAdmission) {
       !/^[0-9a-f]{32}$/.test(envelope.requestId) ||
       !/^[0-9a-f]{32}$/.test(envelope.requestKey) ||
       !Number.isSafeInteger(now) || !Number.isSafeInteger(envelope.deadlineEpochMs) ||
+      !Number.isSafeInteger(envelope.replyDeadlineEpochMs) ||
+      envelope.replyDeadlineEpochMs !== envelope.deadlineEpochMs ||
       envelope.replyServerUid !== 0 ||
       !Number.isSafeInteger(envelope.replyServerPid) || envelope.replyServerPid <= 0 ||
       !Number.isSafeInteger(envelope.replyServerStart) || envelope.replyServerStart <= 0 ||
-      envelope.deadlineEpochMs <= now || envelope.deadlineEpochMs > now + MAX_LIFETIME_MS ||
+      envelope.replyDeadlineEpochMs <= now ||
+      envelope.replyDeadlineEpochMs > now + MAX_LIFETIME_MS ||
       !record(envelope.card) || !validateCard(envelope.card) ||
       !record(envelope.admission) || typeof verifyAdmission !== "function" ||
       verifyAdmission(envelope) !== true ||
@@ -80,7 +83,8 @@ function transition(current, envelope, now, validateCard, verifyAdmission) {
     return {state: current, effect: "none"}
   return {state: {
     requestId: envelope.requestId, requestKey: envelope.requestKey,
-    deadlineEpochMs: envelope.deadlineEpochMs, reply: envelope.reply,
+    deadlineEpochMs: envelope.deadlineEpochMs,
+    replyDeadlineEpochMs: envelope.replyDeadlineEpochMs, reply: envelope.reply,
     replyServerUid: envelope.replyServerUid,
     replyServerPid: envelope.replyServerPid, replyServerStart: envelope.replyServerStart,
     card: envelope.card,
@@ -90,7 +94,7 @@ function transition(current, envelope, now, validateCard, verifyAdmission) {
 
 function submit(current, pin, now) {
   if (!current) return {state: null, effect: "none"}
-  if (now >= current.deadlineEpochMs) return {state: current, effect: "expired"}
+  if (now >= current.replyDeadlineEpochMs) return {state: current, effect: "expired"}
   if (current.submitted || current.card.preview ||
       ["approval", "pin", "retry"].indexOf(current.card.phase) === -1 ||
       typeof pin !== "string" || pin.length === 0 || /[\r\n\x00]/.test(pin))
