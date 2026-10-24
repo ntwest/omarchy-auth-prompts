@@ -41,7 +41,7 @@ def test_guest_authority_rule_matches_launchers_stock_pkexec_action() -> None:
     assert 'action.id == "org.freedesktop.policykit.exec"' in authority
     assert 'action.lookup("program") == "/usr/local/libexec/privilege_authority_suite"' in authority
     assert 'return polkit.Result.$policy_result' in authority
-    assert "false|admission|lifecycle-death|timing) printf '%s\\n' AUTH_ADMIN" in guest
+    assert "false|admission|lifecycle-death|timing|seat-loss) printf '%s\\n' AUTH_ADMIN" in guest
     assert 'return ["unix-user:root"]' in authority
 
 
@@ -536,6 +536,17 @@ class TimingTransport:
         return self.report
 
 
+class SeatLossTransport:
+    """Return a saved seat-loss report without starting a guest."""
+
+    def __init__(self, report: Path) -> None:
+        self.report: Path = report
+
+    def run_suite(self, name: str) -> Path:
+        assert name == "authority-seat-loss"
+        return self.report
+
+
 def _fixture_report(path: Path, checks: dict[str, bool]) -> None:
     path.write_text(
         json.dumps(
@@ -937,6 +948,81 @@ def test_timing_fd3_and_source_seed_contract(tmp_path: Path) -> None:
         ["bash", "-c", 'source "$1"; printf "source:%s\n" "${timing_input_paths[@]}"; '
          'printf "seed:%s\n" "${timing_seed_paths[@]}"; '
          'printf "pair:%s\n" "${timing_stage_pairs[@]}"',
+         "bash", str(provenance)],
+        capture_output=True, check=False, text=True,
+    )
+    assert listed.returncode == 0, listed.stderr
+    source = {line.removeprefix("source:") for line in listed.stdout.splitlines() if line.startswith("source:")}
+    seed = {line.removeprefix("seed:") for line in listed.stdout.splitlines() if line.startswith("seed:")}
+    assert {".privilege-build/native/privilege_authority_suite", ".privilege-build/crypto/review18-production/privilege-verify",
+            ".privilege-build/crypto/review17-proof/privilege-sign"} <= source
+    assert {"authority-suite", "policy-suite", "production-verifier", "proof-signer", "sk-dummy.so"} <= seed
+    assert "scope-suite" not in seed
+    assert "outcomes-test" not in seed
+    assert "pair:.privilege-build/crypto/review18-production/privilege-verify|production-verifier" in listed.stdout
+
+
+def test_seat_loss_report_requires_exact_two_native_checks(tmp_path: Path) -> None:
+    """Seat lock and transport loss are a separate precommit proof."""
+    report = tmp_path / "authority-seat-loss.json"
+    checks = {"seat_lock_before_commit_refuses": True, "disconnect_before_commit_refuses": True}
+    _fixture_report(report, checks)
+    contents = json.loads(report.read_text())
+    contents["events"][0]["phase"] = "authority-seat-loss"
+    contents["events"][0]["request_id"] = "authority-seat-loss-v1"
+    for field in ("source_manifest_sha256", "seed_manifest_sha256", "seed_iso_sha256"):
+        contents["evidence"][f"authority_seat_loss_{field}"] = contents["evidence"].pop(f"authority_{field}")
+    contents["evidence"]["authority_seat_loss_public_key_sha256"] = contents["evidence"].pop(
+        "authority_public_key_sha256"
+    )
+    report.write_text(json.dumps(contents))
+    assert PrivilegeVM(SeatLossTransport(report)).run_suite("authority-seat-loss").passed
+    del contents["checks"]["disconnect_before_commit_refuses"]
+    report.write_text(json.dumps(contents))
+    with pytest.raises(ValidationError, match="checks"):
+        PrivilegeVM(SeatLossTransport(report)).run_suite("authority-seat-loss")
+
+
+def test_seat_loss_fd3_requires_exact_records(tmp_path: Path) -> None:
+    """Missing or duplicate native controller assertions cannot enter the report."""
+    repository = Path(__file__).resolve().parent.parent
+    guest = (repository / "privilege/lab/guest-run.sh").read_text()
+    functions = tmp_path / "guest-functions.sh"
+    functions.write_text(guest.split('\ncase "${1:-}" in\n', maxsplit=1)[0])
+    marker_file = tmp_path / "seat-loss-markers"
+    lines = [
+        "OMARCHY_PRIVILEGE_LAB seat_lock_before_commit_refuses passed\n",
+        "OMARCHY_PRIVILEGE_LAB disconnect_before_commit_refuses passed\n",
+    ]
+    command = 'source "$1"; lab_relay_native_assertions authority-seat-loss "$2"'
+    marker_file.write_text("".join(lines))
+    accepted = subprocess.run(
+        ["bash", "-c", command, "bash", str(functions), str(marker_file)],
+        capture_output=True, check=False, text=True,
+    )
+    assert accepted.returncode == 0, accepted.stderr
+    assert accepted.stdout.splitlines()[1:] == [
+        "OMARCHY_PRIVILEGE_LAB native_assertion seat_lock_before_commit_refuses passed",
+        "OMARCHY_PRIVILEGE_LAB native_assertion disconnect_before_commit_refuses passed",
+    ]
+    for damaged in (lines[1:], [*lines, lines[0]]):
+        marker_file.write_text("".join(damaged))
+        rejected = subprocess.run(
+            ["bash", "-c", command, "bash", str(functions), str(marker_file)],
+            capture_output=True, check=False, text=True,
+        )
+        assert rejected.returncode != 0
+        assert rejected.stdout == ""
+
+
+def test_seat_loss_source_seed_contract() -> None:
+    """Controller loss stages the frozen authority and proof inputs without B test binaries."""
+    repository = Path(__file__).resolve().parent.parent
+    provenance = repository / "privilege/lab/provenance.sh"
+    listed = subprocess.run(
+        ["bash", "-c", 'source "$1"; printf "source:%s\n" "${seat_loss_input_paths[@]}"; '
+         'printf "seed:%s\n" "${seat_loss_seed_paths[@]}"; '
+         'printf "pair:%s\n" "${seat_loss_stage_pairs[@]}"',
          "bash", str(provenance)],
         capture_output=True, check=False, text=True,
     )
