@@ -634,7 +634,7 @@ auto wait_for_child(const int child) -> void {
         .operation = privilege::BrokerOperation::launch,
         .payload = privilege::LaunchRequest{.route_id = route_id(std::byte{0x01}), .argv = {}},
     };
-    const auto unavailable_launch = (*broker)->handle(*peer, launch);
+    const auto invalid_launch = (*broker)->handle(*peer, launch);
     const privilege::Request closed{
         .operation = privilege::BrokerOperation::close,
         .payload = privilege::CloseRequest{.route_id = route_id(std::byte{0x01})},
@@ -650,9 +650,7 @@ auto wait_for_child(const int child) -> void {
            check(!unknown_status.has_value() &&
                      unknown_status.error() == privilege::Error::unavailable,
                  "status cannot synthesize an unseen outcome") &&
-           check(!unavailable_launch.has_value() &&
-                     unavailable_launch.error() == privilege::Error::unavailable,
-                 "launch is fail closed before scope binding") &&
+           check(!invalid_launch.has_value(), "invalid scope launch is refused") &&
            check(closed_result.has_value() &&
                      std::holds_alternative<privilege::RouteLease>(*closed_result),
                  "same kernel peer closes its route") &&
@@ -749,13 +747,61 @@ auto wait_for_child(const int child) -> void {
                      unavailable_cancel.error() == privilege::Error::unavailable,
                  "cancel is unavailable without durable request state");
 }
+
+[[nodiscard]] auto broker_scope_launch_refuses_without_root_scope_environment() -> bool {
+    const auto policy = privilege::RootPolicy::create(configuration());
+    if (!policy.has_value()) {
+        return check(false, "policy for scope launch refusal");
+    }
+    auto broker = privilege::Broker::create(*policy);
+    auto peer = local_kernel_peer();
+    auto sibling = child_kernel_peer();
+    if (!broker.has_value() || !peer.has_value() || !sibling.has_value()) {
+        return check(false, "broker and peers for scope launch refusal");
+    }
+    const privilege::Request open{
+        .operation = privilege::BrokerOperation::open,
+        .payload =
+            privilege::OpenRequest{
+                .route_id = route_id(std::byte{0x01}),
+                .requested_lifetime = std::chrono::seconds{60},
+                .selected_key = key("SHA256:fixture-0406"),
+            },
+    };
+    const privilege::Request launch{
+        .operation = privilege::BrokerOperation::launch,
+        .payload =
+            privilege::LaunchRequest{
+                .route_id = route_id(std::byte{0x01}),
+                .argv = {bytes("/usr/bin/true")},
+            },
+    };
+    const privilege::Request close{
+        .operation = privilege::BrokerOperation::close,
+        .payload = privilege::CloseRequest{.route_id = route_id(std::byte{0x01})},
+    };
+    const auto opened = (*broker)->handle(*peer, open);
+    const auto sibling_launch = (*broker)->handle(sibling->peer(), launch);
+    const auto launched = (*broker)->handle(*peer, launch);
+    const auto *const scope =
+        launched.has_value() ? std::get_if<privilege::Scope>(&*launched) : nullptr;
+    const auto closed = (*broker)->handle(*peer, close);
+    return check(opened.has_value() && std::holds_alternative<privilege::RouteLease>(*opened),
+                 "route lease opens before scope launch") &&
+           check(scope == nullptr, "unconfigured host never reports a launched scope") &&
+           check(!sibling_launch.has_value() && sibling_launch.error() == privilege::Error::denied,
+                 "same-UID sibling cannot launch an owned route") &&
+           check(!launched.has_value(), "scope launch fails closed without root environment") &&
+           check(closed.has_value(), "lease remains explicitly closable after failed launch");
+}
 } // namespace
 
 auto main() -> int {
     return policy_accepts_enrolled_routes() && policy_refuses_invalid_enrollment() &&
                    request_operation_is_closed() && policy_parser_and_secure_file_admission() &&
                    origin_and_commit_ordering() && broker_route_lifecycle_is_fail_closed() &&
-                   broker_reclaims_routes_and_refuses_privileged_operations()
+                   broker_reclaims_routes_and_refuses_privileged_operations() &&
+                   broker_scope_launch_refuses_without_root_scope_environment()
                ? 0
                : 1;
 }

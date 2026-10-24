@@ -137,17 +137,21 @@ struct RouteLease final {
     Route route;
     ProcessIdentity owner;
     std::chrono::steady_clock::time_point deadline;
+    // An expired scope stays recorded so its descendants keep refusing until close_scope()
+    // durably marks it closed. A lease without a scope may be reclaimed at its deadline.
+    std::optional<Scope> scope;
 };
 
 struct RouteList final {
     std::vector<RouteLease> leases;
 };
 
-using Response = std::variant<RouteLease, RouteList, ScopeClassification, ExecutionResult>;
+using Response = std::variant<RouteLease, RouteList, ScopeClassification, Scope, ExecutionResult>;
 
-// The route-lease broker is deliberately fail closed for launch, prepare, approve and cancel.
-// Those operations require an actual root-owned scope, durable outcomes, a target-turn FD and an
-// OfflineApprovalVerifier receipt, none of which an untrusted RPC payload may substitute.
+// Launch requires an actual root-owned Scope bound to the exact live lease owner. Prepare,
+// approve, cancel and status remain deliberately fail closed until they have durable request
+// state, a target-turn FD and an OfflineApprovalVerifier receipt that an untrusted RPC payload
+// cannot substitute.
 class Broker final {
   public:
     [[nodiscard]] static auto create(RootPolicy policy) -> Result<std::unique_ptr<Broker>>;
@@ -167,6 +171,7 @@ class Broker final {
   private:
     auto discard_expired(std::chrono::steady_clock::time_point now) -> void;
     [[nodiscard]] auto open(KernelPeer &peer, const OpenRequest &request) -> Result<Response>;
+    [[nodiscard]] auto launch(KernelPeer &peer, const LaunchRequest &request) -> Result<Response>;
     [[nodiscard]] auto close(KernelPeer &peer, const CloseRequest &request) -> Result<Response>;
     [[nodiscard]] auto list(const KernelPeer &peer) -> Result<Response>;
 
