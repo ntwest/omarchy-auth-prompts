@@ -1,6 +1,7 @@
 #include "outcomes.hpp"
 #include "types.hpp"
 
+#include <array>
 #include <barrier>
 #include <cerrno>
 #include <chrono>
@@ -11,10 +12,15 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <poll.h>
 #include <string>
 #include <string_view>
+#include <sys/poll.h>
+#include <sys/ptrace.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/types.h>
+#include <sys/user.h>
 #include <sys/wait.h>
 #include <system_error>
 #include <thread>
@@ -233,6 +239,182 @@ enum class CrashStage { prepared, committed, executed };
            std::holds_alternative<privilege::Unknown>(missing->outcome);
 }
 
+[[noreturn]] auto inherited_publication_reader(privilege::OutcomeStore &inherited,
+                                               const std::filesystem::path &root,
+                                               const privilege::RequestId &id, const int command,
+                                               const int report) -> void {
+    (void)::close(marker_descriptor);
+    char begin{};
+    if (::read(command, &begin, 1U) != 1 || begin != 'Q') {
+        _exit(2);
+    }
+    const auto inherited_result = inherited.query(id);
+    const auto public_result = privilege::query_outcome(id);
+    const auto fresh = privilege::OutcomeStore::open(root);
+    const bool refused = !inherited_result.has_value() &&
+                         inherited_result.error() == privilege::Error::denied &&
+                         public_result.has_value() &&
+                         std::holds_alternative<privilege::Unknown>(public_result->outcome) &&
+                         !fresh.has_value() && fresh.error() == privilege::Error::unavailable;
+    const char answer = refused ? 'Y' : 'N';
+    _exit(::write(report, &answer, 1U) == 1 ? 0 : 3);
+}
+
+[[noreturn]] auto publication_owner(const std::filesystem::path &root,
+                                    const privilege::RequestId &id,
+                                    const std::array<int, 2> command,
+                                    const std::array<int, 2> report) -> void {
+    (void)::close(marker_descriptor);
+    (void)::close(command[1]);
+    (void)::close(report[0]);
+    auto store = privilege::OutcomeStore::open(root);
+    if (!store.has_value() || !(*store)->record_prepared(id).has_value()) {
+        _exit(4);
+    }
+    const auto reader = ::fork();
+    if (reader == 0) {
+        inherited_publication_reader(**store, root, id, command[0], report[1]);
+    }
+    (void)::close(command[0]);
+    (void)::close(report[1]);
+    if (reader < 0) {
+        _exit(5);
+    }
+    constexpr int linux_sigstop{19};
+    if (::ptrace(PTRACE_TRACEME, 0, nullptr, nullptr) != 0 ||
+        ::syscall(SYS_kill, ::getpid(), linux_sigstop) != 0) {
+        _exit(6);
+    }
+    const auto committed = (*store)->commit(id);
+    int status{};
+    const bool reader_exited = ::waitpid(reader, &status, 0) == reader && status == 0;
+    _exit(committed.has_value() && reader_exited ? 0 : 7);
+}
+
+[[nodiscard]] auto ptrace_stopped(const int status) -> bool {
+    // INVARIANT: Linux wait status is a bitfield; unsigned conversion preserves its bits.
+    const auto raw = static_cast<unsigned int>(status);
+    return (raw & 0xffU) == 0x7fU;
+}
+
+[[nodiscard]] auto ptrace_signal(const int status) -> unsigned int {
+    // INVARIANT: Linux wait status is a bitfield; unsigned conversion preserves its bits.
+    const auto raw = static_cast<unsigned int>(status);
+    return (raw >> 8U) & 0xffU;
+}
+
+[[nodiscard]] auto stop_after_rename_before_dirsync(const privilege::ProcessId owner) -> bool {
+    int status{};
+    if (::waitpid(owner, &status, 0) != owner || !ptrace_stopped(status)) {
+        return false;
+    }
+    constexpr unsigned long options{PTRACE_O_TRACESYSGOOD | PTRACE_O_EXITKILL};
+    if (::ptrace(PTRACE_SETOPTIONS, owner, nullptr, options) != 0) {
+        return false;
+    }
+    bool entering{true};
+    bool renamed{};
+    for (int step{}; step < 20000; ++step) {
+        if (::ptrace(PTRACE_SYSCALL, owner, nullptr, nullptr) != 0 ||
+            ::waitpid(owner, &status, 0) != owner || !ptrace_stopped(status)) {
+            return false;
+        }
+        constexpr unsigned int linux_sigtrap{5U};
+        if (ptrace_signal(status) != (linux_sigtrap | 0x80U)) {
+            return false;
+        }
+        user_regs_struct registers{};
+        if (::ptrace(PTRACE_GETREGS, owner, nullptr, &registers) != 0) {
+            return false;
+        }
+        if (entering && renamed && registers.orig_rax == SYS_fsync) {
+            return true;
+        }
+        if (!entering && registers.orig_rax == SYS_renameat2 && registers.rax == 0U) {
+            renamed = true;
+        }
+        entering = !entering;
+    }
+    return false;
+}
+
+[[nodiscard]] auto resume_traced_owner(const privilege::ProcessId owner) -> bool {
+    for (int step{}; step < 16; ++step) {
+        if (::ptrace(PTRACE_CONT, owner, nullptr, nullptr) != 0) {
+            return false;
+        }
+        int status{};
+        if (::waitpid(owner, &status, 0) != owner) {
+            return false;
+        }
+        if (status == 0) {
+            return true;
+        }
+        if (!ptrace_stopped(status)) {
+            return false;
+        }
+    }
+    return false;
+}
+
+[[nodiscard]] auto publication_case() -> bool {
+    const std::filesystem::path parent{"/var/lib/omarchy-privilege"};
+    const std::filesystem::path root = parent / "outcomes";
+    if ((!std::filesystem::exists(parent) && ::mkdir(parent.c_str(), 0700) != 0) ||
+        ::mkdir(root.c_str(), 0700) != 0) {
+        return false;
+    }
+    const Cleanup cleanup{root};
+    std::array<int, 2> command{};
+    std::array<int, 2> report{};
+    if (::pipe2(command.data(), O_CLOEXEC) != 0) {
+        return false;
+    }
+    if (::pipe2(report.data(), O_CLOEXEC) != 0) {
+        (void)::close(command[0]);
+        (void)::close(command[1]);
+        return false;
+    }
+    const auto id = request(7U);
+    const auto owner = ::fork();
+    if (owner == 0) {
+        publication_owner(root, id, command, report);
+    }
+    (void)::close(command[0]);
+    (void)::close(report[1]);
+    if (owner < 0) {
+        (void)::close(command[1]);
+        (void)::close(report[0]);
+        return false;
+    }
+    const bool paused = stop_after_rename_before_dirsync(owner);
+    const char begin{'Q'};
+    const bool ordered = paused && ::write(command[1], &begin, 1U) == 1;
+    (void)::close(command[1]);
+    pollfd event{.fd = report[0], .events = POLLIN, .revents = 0};
+    char answer{};
+    const bool reported =
+        ordered && ::poll(&event, 1, 5000) == 1 && ::read(report[0], &answer, 1U) == 1;
+    (void)::close(report[0]);
+    const bool owner_exited = paused && reported && resume_traced_owner(owner);
+    if (!owner_exited) {
+        (void)::syscall(SYS_kill, owner, 9);
+        (void)::waitpid(owner, nullptr, 0);
+    }
+    auto fresh = privilege::OutcomeStore::open(root);
+    const auto durable = fresh.has_value() ? (*fresh)->query(id)
+                                           : privilege::Result<privilege::ExecutionResult>{
+                                                 std::unexpected{privilege::Error::unavailable}};
+    if (fresh.has_value()) {
+        fresh->reset();
+    }
+    const auto public_durable = privilege::query_outcome(id);
+    return paused && reported && answer == 'Y' && owner_exited && durable.has_value() &&
+           std::holds_alternative<privilege::Committed>(durable->outcome) &&
+           public_durable.has_value() &&
+           std::holds_alternative<privilege::Committed>(public_durable->outcome);
+}
+
 [[nodiscard]] auto lifecycle(const std::filesystem::path &root) -> bool {
     auto store = privilege::OutcomeStore::open(root);
     if (!store.has_value()) {
@@ -311,7 +493,8 @@ enum class CrashStage { prepared, committed, executed };
     }
     const Cleanup cleanup{root};
     std::ofstream const nobackup{root / ".nobackup"};
-    if (!nobackup || !lifecycle(root)) {
+    if (!nobackup || !lifecycle(root) || !publication_case()) {
+        std::cerr << "outcome_stage publication failed\n";
         return false;
     }
     emit("committed_result_never_becomes_not_started");
