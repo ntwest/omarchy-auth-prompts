@@ -233,6 +233,28 @@ def test_full_authority_seals_its_fake_sk_artifacts() -> None:
     assert ".privilege-build/crypto/review19-production/privilege-verify|production-verifier" in pairs
 
 
+def test_lifecycle_stage_pairs_match_source_and_seed_closure() -> None:
+    """Every staged lifecycle artifact must be sealed and expected by the guest."""
+    result = subprocess.run(
+        [
+            "bash", "-c",
+            'source "$1"; printf "source:%s\\n" "${lifecycle_input_paths[@]}"; '
+            'printf "seed:%s\\n" "${lifecycle_seed_paths[@]}"; '
+            'printf "pair:%s\\n" "${lifecycle_stage_pairs[@]}"',
+            "bash", str(PROVENANCE),
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    source = {line.removeprefix("source:") for line in result.stdout.splitlines() if line.startswith("source:")}
+    seed = {line.removeprefix("seed:") for line in result.stdout.splitlines() if line.startswith("seed:")}
+    pairs = {line.removeprefix("pair:") for line in result.stdout.splitlines() if line.startswith("pair:")}
+    original_and_staged = {tuple(pair.split("|", 1)) for pair in pairs}
+    assert {original for original, _ in original_and_staged} <= source
+    assert {staged for _, staged in original_and_staged} == seed
+
+
 def test_scope_and_outcome_fd3_relays_require_exact_native_records(tmp_path: Path) -> None:
     """The two binaries need separate complete marker sets before guest relay."""
     (tmp_path / ".nobackup").touch()

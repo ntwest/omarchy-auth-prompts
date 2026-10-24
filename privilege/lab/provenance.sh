@@ -305,7 +305,7 @@ admission_stage_pairs=(
 lifecycle_stage_pairs=()
 for lifecycle_pair in "${authority_stage_pairs[@]}"; do
     case $lifecycle_pair in
-        *\|scope-suite|*\|outcomes-test) ;;
+        *\|scope-suite|*\|outcomes-test|*\|requester-submissions-test|*\|requester-status-proof-test) ;;
         *) lifecycle_stage_pairs+=("$lifecycle_pair") ;;
     esac
 done
