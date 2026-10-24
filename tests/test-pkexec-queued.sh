@@ -156,4 +156,62 @@ check "mark failure still runs pkexec" "$rc" 0
 grep -q "^start unmarked" "$tmp/log"; check "pkexec ran after the mark failure" "$?" 0
 grep -qx "release 5" "$tmp/nomark/calls"; check "mark failure releases the entry" "$?" 0
 
+# 13. The optional privilege feature classifies before taking the ordinary local turn.  The
+# router test seam exists only under OMARCHY_AUTH_PROMPTS_TEST: production reads the root-owned
+# installed/mode state itself.  Its four outputs are local, remote, refuse, and an invalid
+# output (which must also refuse).  A remote route uses a dedicated dispatcher; it never runs
+# local pkexec as a fallback.
+cat > "$tmp/privilege-router" <<'F'
+#!/bin/bash
+set -u
+echo "$*" >> "$ROUTE_LOG"
+case "${ROUTER_REPLY:?}" in
+  local|remote|refuse) printf '%s\n' "$ROUTER_REPLY" ;;
+  *) printf '%s\n' "$ROUTER_REPLY" ;;
+esac
+F
+chmod +x "$tmp/privilege-router"
+cat > "$tmp/privilege-dispatch" <<'F'
+#!/bin/bash
+set -u
+echo "$*" >> "$REMOTE_LOG"
+exit "${REMOTE_RC:-0}"
+F
+chmod +x "$tmp/privilege-dispatch"
+export ROUTE_LOG=$tmp/route-log REMOTE_LOG=$tmp/remote-log
+
+# A machine where the feature was never installed preserves the exact local wrapper behavior.
+: > "$tmp/log"
+"$tool" legacy-local 2>/dev/null; rc=$?
+check "never-installed stays local" "$rc" 0
+grep -q "^start legacy-local" "$tmp/log"; check "never-installed runs pkexec" "$?" 0
+
+# Explicitly closed/disabled scope likewise remains local, but the installed router must be
+# consulted rather than inferred from a user-provided route name.
+: > "$tmp/log"; : > "$ROUTE_LOG"
+OMARCHY_PRIVILEGE_TEST_ROUTER=$tmp/privilege-router ROUTER_REPLY=local "$tool" disabled-local 2>/dev/null; rc=$?
+check "explicitly disabled stays local" "$rc" 0
+grep -q '^classify ' "$ROUTE_LOG"; check "disabled uses installed classifier" "$?" 0
+grep -q "^start disabled-local" "$tmp/log"; check "disabled runs pkexec" "$?" 0
+
+# A verified remote scope goes only to the dedicated dispatcher and never reaches the local
+# command.  The dispatcher is a deterministic test stub, not SSH or a broker process.
+: > "$tmp/log"; : > "$ROUTE_LOG"; : > "$REMOTE_LOG"
+OMARCHY_PRIVILEGE_TEST_ROUTER=$tmp/privilege-router OMARCHY_PRIVILEGE_TEST_DISPATCHER=$tmp/privilege-dispatch ROUTER_REPLY=remote "$tool" scoped-remote 2>/dev/null; rc=$?
+check "scoped remote dispatches" "$rc" 0
+grep -q '^classify ' "$ROUTE_LOG"; check "remote scope classified" "$?" 0
+grep -q "^scoped-remote" "$REMOTE_LOG"; check "remote scope reaches dispatcher" "$?" 0
+grep -q "^start scoped-remote" "$tmp/log"; check "remote scope never runs local pkexec" "$?" 1
+
+# Any enabled-but-unavailable, malformed, rollback, unknown scoped, or invalid classification
+# is refusal.  No case is allowed to fall through to the ordinary local wrapper.
+for state in refuse malformed enabled-unavailable rollback unknown-scoped; do
+  : > "$tmp/log"; : > "$ROUTE_LOG"; : > "$REMOTE_LOG"
+  OMARCHY_PRIVILEGE_TEST_ROUTER=$tmp/privilege-router OMARCHY_PRIVILEGE_TEST_DISPATCHER=$tmp/privilege-dispatch ROUTER_REPLY=$state "$tool" "refuse-$state" 2>/dev/null; rc=$?
+  check "${state} classification refuses" "$((rc != 0))" 1
+  grep -q '^classify ' "$ROUTE_LOG"; check "${state} consults classifier" "$?" 0
+  grep -q "^start refuse-$state" "$tmp/log"; check "${state} never runs local pkexec" "$?" 1
+  grep -q "^refuse-$state" "$REMOTE_LOG"; check "${state} never dispatches remotely" "$?" 1
+done
+
 echo; [[ $fails == 0 ]] && echo "all passed" || { echo "$fails failed"; exit 1; }

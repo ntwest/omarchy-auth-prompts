@@ -1,43 +1,120 @@
-"""Red contracts for the pinned, private broker transport."""
+"""Red behavioral contracts for the pinned, private broker transport."""
 
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 from importlib import import_module
-from inspect import Parameter, signature
 from typing import TYPE_CHECKING
+
+import pytest
 
 if TYPE_CHECKING:
     from types import ModuleType
 
 
+@dataclass(frozen=True)
+class _SoftwareIdentity:
+    """A deterministic pin fixture, never an SSH agent or hardware key."""
+
+    fingerprint: str
+
+
+@dataclass
+class _PacketChannel:
+    """A packet endpoint whose peer and bytes are entirely test-owned."""
+
+    peer: _SoftwareIdentity
+    replies: list[bytes]
+    forwarded_agent: bool = False
+    cold_authentication_required: bool = False
+    sent: list[bytes] = field(default_factory=list)
+
+    def send(self, packet: bytes) -> None:
+        self.sent.append(packet)
+
+    def receive(self) -> bytes:
+        if not self.replies:
+            raise AssertionError("transport read more packets than the fake supplied")
+        return self.replies.pop(0)
+
+
 def _transport_module() -> ModuleType:
-    """Load transport code only when a test is run; it never opens SSH itself."""
+    """Load transport code only when a test runs; it never opens a real SSH connection."""
     return import_module("privilege_transport")
 
 
-def test_broker_client_accepts_only_a_typed_message() -> None:
-    """Caller-provided labels, route names, and process IDs are never authentication proof."""
-    candidate = _transport_module().__dict__.get("BrokerClient")
-
-    assert isinstance(candidate, type)
-    request = candidate.__dict__.get("request")
-    assert callable(request)
-    parameters = tuple(signature(request).parameters.values())
-    assert tuple(parameter.name for parameter in parameters) == ("self", "message")
-    assert parameters[1].kind is Parameter.POSITIONAL_OR_KEYWORD
-
-
-def test_transport_contract_requires_pinned_broker_identity_not_general_forwarding() -> None:
-    """A fake transport later supplies only pinned broker records and framed messages."""
+def test_private_transport_frames_one_request_and_response_after_pin_verification() -> None:
+    """A pinned peer exchanges explicit length-prefixed bytes, not an agent socket."""
     module = _transport_module()
+    pin = _SoftwareIdentity("SHA256:target-broker")
+    channel = _PacketChannel(peer=pin, replies=[b"\x00\x00\x00\x02ok"])
+    transport = module.PrivateBrokerTransport(channel=channel, pinned_broker=pin)
 
-    assert "BrokerClient" in module.__dict__
-    assert "ForwardAgent" not in module.__dict__
-    assert "SSH_AUTH_SOCK" not in module.__dict__
+    assert transport.exchange(b"go") == b"ok"
+    assert channel.sent == [b"\x00\x00\x00\x02go"]
 
 
-def test_transport_contract_keeps_cold_ssh_authentication_separate() -> None:
-    """Opening a new SSH connection cannot spend the one privilege approval PIN."""
+def test_private_transport_refuses_a_substituted_broker_pin_before_sending() -> None:
+    """A relay cannot choose the target identity by changing a display label."""
     module = _transport_module()
+    channel = _PacketChannel(peer=_SoftwareIdentity("SHA256:forged"), replies=[])
 
-    assert "ColdAuthenticationRequired" in module.__dict__
+    with pytest.raises(module.BrokerPinMismatch):
+        module.PrivateBrokerTransport(
+            channel=channel,
+            pinned_broker=_SoftwareIdentity("SHA256:target-broker"),
+        )
+    assert channel.sent == []
+
+
+@pytest.mark.parametrize("reply", [b"", b"\x00\x00\x00\x03ok", b"\x00\x01\x00\x01x"])
+def test_private_transport_refuses_malformed_or_oversized_frames(reply: bytes) -> None:
+    """Every response must carry exactly one bounded four-byte big-endian frame."""
+    module = _transport_module()
+    pin = _SoftwareIdentity("SHA256:target-broker")
+    transport = module.PrivateBrokerTransport(
+        channel=_PacketChannel(peer=pin, replies=[reply]),
+        pinned_broker=pin,
+    )
+
+    with pytest.raises(module.MalformedBrokerFrame):
+        transport.exchange(b"request")
+
+
+def test_private_transport_refuses_any_forwarded_general_agent() -> None:
+    """The scoped channel cannot inherit or expose an existing SSH authentication agent."""
+    module = _transport_module()
+    pin = _SoftwareIdentity("SHA256:target-broker")
+    channel = _PacketChannel(peer=pin, replies=[], forwarded_agent=True)
+
+    with pytest.raises(module.ForwardedAgentForbidden):
+        module.PrivateBrokerTransport(channel=channel, pinned_broker=pin)
+    assert channel.sent == []
+
+
+def test_cold_ssh_authentication_is_refused_separately_from_privilege_approval() -> None:
+    """A missing private channel may ask for cold SSH auth, never spend a privilege PIN."""
+    module = _transport_module()
+    pin = _SoftwareIdentity("SHA256:target-broker")
+    channel = _PacketChannel(peer=pin, replies=[], cold_authentication_required=True)
+    transport = module.PrivateBrokerTransport(channel=channel, pinned_broker=pin)
+
+    with pytest.raises(module.ColdAuthenticationRequired):
+        transport.exchange(b"request")
+    assert channel.sent == []
+
+
+def test_broker_client_requests_a_typed_message_through_the_private_transport() -> None:
+    """The public client accepts a Request object rather than caller-supplied labels or PIDs."""
+    module = _transport_module()
+    pin = _SoftwareIdentity("SHA256:target-broker")
+    channel = _PacketChannel(peer=pin, replies=[b"\x00\x00\x00\x02ok"])
+    transport = module.PrivateBrokerTransport(channel=channel, pinned_broker=pin)
+    client = module.BrokerClient(transport=transport)
+    request = module.Request(operation="status", request_id=b"r" * 16)
+
+    response = client.request(request)
+
+    assert isinstance(response, module.Response)
+    assert response.operation == "status"
+    assert response.payload == b"ok"

@@ -1,52 +1,235 @@
-"""Red contracts for one combined, fully contextual privilege approval."""
+"""Red behavioral contracts for one combined, fully contextual privilege approval."""
 
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 from importlib import import_module
-from inspect import Parameter, signature
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Protocol, runtime_checkable
+
+import pytest
+from privilege_protocol import BrokerPurpose, Challenge, Invocation
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from types import ModuleType
 
 
+@dataclass
+class _Clock:
+    value: float = 10.0
+
+    def monotonic(self) -> float:
+        return self.value
+
+
+@dataclass
+class _Popup:
+    pin: bytearray | None = field(default_factory=lambda: bytearray(b"2468"))
+    contexts: list[object] = field(default_factory=list)
+    on_request: Callable[[], None] | None = None
+
+    def request_pin(self, context: object) -> bytearray | None:
+        self.contexts.append(context)
+        if self.on_request is not None:
+            self.on_request()
+        return self.pin
+
+
+@dataclass
+class _Signer:
+    calls: list[tuple[object, bytearray]] = field(default_factory=list)
+
+    def sign(self, challenge: object, pin: bytearray) -> bytes:
+        self.calls.append((challenge, pin))
+        return b"software-signature"
+
+
+@dataclass
+class _Turns:
+    locked: bool | None = False
+    events: list[str] = field(default_factory=list)
+
+    def acquire(self, kind: str) -> None:
+        self.events.append(f"acquire:{kind}")
+
+    def release(self, kind: str) -> None:
+        self.events.append(f"release:{kind}")
+
+
+@runtime_checkable
+class _Approval(Protocol):
+    """The seat returns a signed approval, never a display-only acknowledgement."""
+
+    signature: bytes
+
+
+@runtime_checkable
+class _CardContext(Protocol):
+    """Every verified label that must remain visible while approval is pending."""
+
+    requester: str
+    target: str
+    execution_account: str
+    seat: str
+    selected_key: str
+    request_id: str
+    command: tuple[str, ...]
+
+
+@runtime_checkable
+class _SeatController(Protocol):
+    """Only the small injected controller seam is required by these tests."""
+
+    def run(self, challenge: Challenge) -> _Approval:
+        """Approve one verified challenge or fail closed."""
+        ...
+
+
+def _challenge(*, remaining_nanoseconds: int = 5_000_000_000) -> Challenge:
+    """One complete signed context; all identities are software fixture values."""
+    return Challenge(
+        protocol_version=1,
+        purpose=BrokerPurpose.CHALLENGE,
+        request_id=b"r" * 16,
+        nonce=b"n" * 32,
+        broker_boot_identity=b"boot",
+        policy_generation=1,
+        route_id=b"o" * 16,
+        approval_deadline_ns=remaining_nanoseconds,
+        requester=b"omarchy-main",
+        target=b"omarchy-basement",
+        seat=b"omarchy-legion-laptop",
+        caller_uid=1000,
+        caller_pid=123,
+        caller_start_identity=456,
+        execution_uid=0,
+        selected_key=b"0406",
+        administrator_policy=b"profile",
+        invocation=Invocation(
+            argv=(b"/usr/bin/id", b"-u"),
+            executable_path=b"/usr/bin/id",
+            executable_identity=b"id:fixture",
+            working_directory=b"/",
+            environment_policy=b"empty",
+            output_machine=b"omarchy-main",
+            output_uid=1000,
+        ),
+    )
+
+
 def _seat_module() -> ModuleType:
-    """Load the future seat controller without talking to the popup or a key."""
+    """Load the future controller without calling a real popup, key, or transport."""
     return import_module("privilege_seat")
 
 
-def test_seat_controller_requires_one_verified_challenge() -> None:
-    """The controller must not build approval context from a mutable display label."""
-    candidate = _seat_module().__dict__.get("SeatController")
+def _controller(
+    module: ModuleType,
+    *,
+    clock: _Clock,
+    popup: _Popup,
+    signer: _Signer,
+    turns: _Turns,
+) -> _SeatController:
+    controller = module.SeatController(
+        clock=clock.monotonic,
+        popup=popup,
+        signer=signer,
+        turns=turns,
+    )
+    assert isinstance(controller, _SeatController)
+    return controller
 
-    assert isinstance(candidate, type)
-    run = candidate.__dict__.get("run")
-    assert callable(run)
-    parameters = tuple(signature(run).parameters.values())
-    assert tuple(parameter.name for parameter in parameters) == ("self", "challenge")
-    assert parameters[1].kind is Parameter.POSITIONAL_OR_KEYWORD
 
-
-def test_seat_contract_requires_complete_context_before_pin() -> None:
-    """Requester, target, root account, seat, key, command, expiry, and ID are mandatory."""
+def test_complete_verified_context_is_visible_before_one_pin_and_one_signature() -> None:
+    """The signed requester, target, account, seat, key, command, expiry, and ID reach the card."""
     module = _seat_module()
+    clock = _Clock()
+    popup = _Popup()
+    signer = _Signer()
+    turns = _Turns()
+    controller = _controller(module, clock=clock, popup=popup, signer=signer, turns=turns)
 
-    assert "SeatController" in module.__dict__
-    assert "IncompleteContext" in module.__dict__
+    approval = controller.run(_challenge())
+
+    assert approval.signature == b"software-signature"
+    assert len(popup.contexts) == 1
+    context = popup.contexts[0]
+    assert isinstance(context, _CardContext)
+    assert context.requester == "omarchy-main"
+    assert context.target == "omarchy-basement"
+    assert context.execution_account == "root"
+    assert context.seat == "omarchy-legion-laptop"
+    assert context.selected_key == "0406"
+    assert context.request_id == "72" * 16
+    assert context.command == ("/usr/bin/id", "-u")
+    assert len(signer.calls) == 1
 
 
-def test_seat_contract_exposes_expiry_lock_and_cancellation_refusals() -> None:
-    """A locked seat, uncertain lock, expiry, or cancellation cannot produce a signature."""
+def test_unknown_or_locked_seat_refuses_before_popup_or_signer() -> None:
+    """Both a known lock and an uncertain lock state are fail-closed before PIN entry."""
     module = _seat_module()
+    for locked in (True, None):
+        popup = _Popup()
+        signer = _Signer()
+        controller = _controller(
+            module,
+            clock=_Clock(),
+            popup=popup,
+            signer=signer,
+            turns=_Turns(locked=locked),
+        )
 
-    assert "SeatLocked" in module.__dict__
-    assert "SeatExpired" in module.__dict__
-    assert "SeatCancelled" in module.__dict__
+        with pytest.raises(module.SeatLocked):
+            controller.run(_challenge())
+        assert popup.contexts == []
+        assert signer.calls == []
 
 
-def test_seat_contract_keeps_signer_and_target_turns_distinct() -> None:
-    """A later fake turn list proves the signing turn releases before target authentication."""
+def test_seat_uses_its_local_monotonic_expiry_without_extending_target_lifetime() -> None:
+    """Transport delay cannot extend the signed remaining approval duration."""
     module = _seat_module()
+    clock = _Clock(value=10.0)
+    popup = _Popup(on_request=lambda: setattr(clock, "value", 15.1))
+    signer = _Signer()
+    controller = _controller(module, clock=clock, popup=popup, signer=signer, turns=_Turns())
 
-    assert "SignerTurn" in module.__dict__
-    assert "TargetTurn" in module.__dict__
+    with pytest.raises(module.SeatExpired):
+        controller.run(_challenge(remaining_nanoseconds=5_000_000_000))
+    assert popup.contexts == []
+    assert signer.calls == []
+
+
+def test_cancelled_popup_cleans_up_without_a_signature() -> None:
+    """Escape/cancel clears the pending approval instead of retrying or retaining PIN data."""
+    module = _seat_module()
+    popup = _Popup(pin=None)
+    signer = _Signer()
+    turns = _Turns()
+    controller = _controller(module, clock=_Clock(), popup=popup, signer=signer, turns=turns)
+
+    with pytest.raises(module.SeatCancelled):
+        controller.run(_challenge())
+    assert signer.calls == []
+    assert turns.events == ["acquire:signer", "release:signer"]
+
+
+def test_signer_turn_releases_before_the_target_authentication_turn() -> None:
+    """Opposite-direction requests cannot deadlock the seat and target authentication queues."""
+    module = _seat_module()
+    turns = _Turns()
+    controller = _controller(
+        module,
+        clock=_Clock(),
+        popup=_Popup(),
+        signer=_Signer(),
+        turns=turns,
+    )
+
+    controller.run(_challenge())
+
+    assert turns.events == [
+        "acquire:signer",
+        "release:signer",
+        "acquire:target",
+        "release:target",
+    ]

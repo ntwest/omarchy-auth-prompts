@@ -1,55 +1,156 @@
-"""Red contracts for the unprivileged remote-privilege command line."""
+"""Red behavioral contracts for the unprivileged remote-privilege command line."""
 
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 from importlib import import_module
-from inspect import Parameter, signature
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Protocol, runtime_checkable
+
+import pytest
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
     from types import ModuleType
 
 
+@dataclass
+class _FakeClient:
+    """Deterministic broker client: it records requests and never opens SSH."""
+
+    replies: list[object] = field(default_factory=list)
+    requests: list[object] = field(default_factory=list)
+
+    def request(self, message: object) -> object:
+        self.requests.append(message)
+        if not self.replies:
+            raise AssertionError("CLI sent an unexpected extra broker request")
+        return self.replies.pop(0)
+
+
+@runtime_checkable
+class _ParsedRequest(Protocol):
+    """The stable typed fields emitted for every command form."""
+
+    operation: str
+    on: str | None
+    target: str | None
+    allowed_targets: tuple[str, ...]
+    selected_key: str | None
+    route_ttl_seconds: int | None
+    approval_ttl_seconds: int | None
+    argv: tuple[str, ...]
+    request_id: str | None
+    attach_existing: bool
+    replace_route: bool
+
+
 def _cli_module() -> ModuleType:
-    """Load the future command-line module without invoking a real transport."""
+    """Load only the future CLI module; no process or transport is constructed here."""
     return import_module("privilege_cli")
 
 
+def _parse(argv: Sequence[str]) -> _ParsedRequest:
+    """Use the explicit injectable parser seam rather than the owner's real argv."""
+    request = _cli_module().parse_request(argv)
+    assert isinstance(request, _ParsedRequest)
+    return request
+
+
+def test_open_parses_selected_key_route_ttl_and_onward_allowance() -> None:
+    """Opening a finite route binds the selected key and optional onward target."""
+    request = _parse(("open", "--on", "main", "--allow", "basement", "--key", "0407", "--ttl", "600s"))
+
+    assert request.operation == "open"
+    assert request.on == "main"
+    assert request.allowed_targets == ("basement",)
+    assert request.selected_key == "0407"
+    assert request.route_ttl_seconds == 600
+
+
+def test_open_requires_an_explicit_route_replacement_to_move_the_selected_key() -> None:
+    """Changing the physical key never silently mutates an active route."""
+    request = _parse(("open", "--on", "main", "--replace", "--key", "0406", "--ttl", "600s"))
+
+    assert request.operation == "open"
+    assert request.replace_route is True
+    assert request.selected_key == "0406"
+
+
+def test_run_parses_an_explicit_approval_ttl_and_exact_argv() -> None:
+    """The command is passed as ordered arguments, never joined into a shell string."""
+    request = _parse(("run", "--on", "main", "--approval-ttl", "120s", "--", "/usr/bin/id", "-u"))
+
+    assert request.operation == "run"
+    assert request.on == "main"
+    assert request.approval_ttl_seconds == 120
+    assert request.argv == ("/usr/bin/id", "-u")
+
+
+def test_launch_parses_a_scoped_unprivileged_command_tree() -> None:
+    """Launch is explicit and does not attach an already-running agent."""
+    request = _parse(("launch", "--on", "main", "--", "/usr/bin/bash", "-l"))
+
+    assert request.operation == "launch"
+    assert request.on == "main"
+    assert request.argv == ("/usr/bin/bash", "-l")
+    assert request.attach_existing is False
+
+
+def test_onward_run_requires_a_named_target_in_the_opened_route() -> None:
+    """The requester and target stay separate for main-to-basement routing."""
+    request = _parse(("run", "--on", "main", "--to", "basement", "--", "/usr/bin/id", "-u"))
+
+    assert request.operation == "run"
+    assert request.on == "main"
+    assert request.target == "basement"
+    assert request.argv == ("/usr/bin/id", "-u")
+
+
+@pytest.mark.parametrize(
+    ("argv", "operation"),
+    [
+        (("list",), "list"),
+        (("status", "--on", "main", "--to", "basement", "--request", "0" * 32), "status"),
+        (("close", "--on", "main"), "close"),
+    ],
+)
+def test_list_status_and_close_parse_as_distinct_typed_requests(
+    argv: Sequence[str], operation: str
+) -> None:
+    """Inspection and closure cannot be mistaken for a new invocation submission."""
+    request = _parse(argv)
+
+    assert request.operation == operation
+    if operation == "status":
+        assert request.target == "basement"
+        assert request.request_id == "0" * 32
+
+
+def test_dispatch_calls_the_injected_client_once_and_returns_its_typed_reply() -> None:
+    """CLI dispatch has no ambient SSH-agent or local-pkexec fallback path."""
+    module = _cli_module()
+    request = _parse(("list",))
+    reply = object()
+    client = _FakeClient(replies=[reply])
+
+    assert module.dispatch(request, client) is reply
+    assert client.requests == [request]
+
+
+def test_out_of_scope_onward_target_is_refused_without_a_local_fallback() -> None:
+    """A typed remote refusal remains a refusal; it must not run target-local pkexec."""
+    module = _cli_module()
+    request = _parse(("run", "--on", "main", "--to", "basement", "--", "/usr/bin/id", "-u"))
+    client = _FakeClient(replies=[module.ScopeRefused("basement is not allowed by this route")])
+
+    with pytest.raises(module.ScopeRefused):
+        module.dispatch(request, client)
+    assert client.requests == [request]
+
+
 def test_cli_exposes_an_optional_argv_main_entry_point() -> None:
-    """The binary must be testable without reading the caller's real argv."""
-    candidate = _cli_module().__dict__.get("main")
+    """The installed binary remains testable without reading the caller's real argv."""
+    candidate = _cli_module().main
 
     assert callable(candidate)
-    parameters = tuple(signature(candidate).parameters.values())
-    assert len(parameters) == 1
-    assert parameters[0].name == "argv"
-    assert parameters[0].default is None
-    assert parameters[0].kind is Parameter.POSITIONAL_OR_KEYWORD
-
-
-def test_cli_declares_all_owner_approved_connection_forms() -> None:
-    """Open, run, launch, list, status, and close stay explicit finite operations."""
-    # This fixture is deliberately data only.  The later implementation receives a fake client,
-    # never a real SSH channel or authenticator, when it exercises each command.
-    examples = (
-        ("open", "--on", "main", "--key", "0406", "--ttl", "600s"),
-        ("run", "--on", "main", "--approval-ttl", "120s", "--", "/usr/bin/id", "-u"),
-        ("launch", "--on", "main", "--", "/usr/bin/bash", "-l"),
-        ("open", "--on", "main", "--allow", "basement", "--key", "0407"),
-        ("run", "--on", "main", "--to", "basement", "--", "/usr/bin/id", "-u"),
-        ("list",),
-        ("status", "--on", "main", "--to", "basement", "--request", "0" * 32),
-        ("close", "--on", "main"),
-    )
-
-    # The red test establishes that every later parse uses the injectable entry point above.
-    assert callable(_cli_module().__dict__.get("main"))
-    assert all(example for example in examples)
-
-
-def test_cli_module_separates_scope_client_from_existing_ssh_agent_support() -> None:
-    """A remote privilege client is a new explicit path, never agent forwarding."""
-    module = _cli_module()
-
-    assert "PrivilegeClient" in module.__dict__
-    assert "ssh_agent" not in module.__dict__
+    assert candidate.__defaults__ == (None,)

@@ -1,45 +1,73 @@
-"""Red contracts for the one-use privilege PIN handoff."""
+"""Red behavioral contracts for the one-use privilege PIN handoff."""
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from importlib import import_module
-from inspect import Parameter, signature
 from typing import TYPE_CHECKING
+
+import pytest
 
 if TYPE_CHECKING:
     from types import ModuleType
 
 
+@dataclass(frozen=True)
+class _SoftwareKernelPeer:
+    """A test-only opaque peer token standing in for locally authenticated kernel identity."""
+
+    pidfd_token: str
+    start_identity: int
+    role: str
+
+
 def _pin_module() -> ModuleType:
-    """Load the future privilege handoff without opening an authenticator."""
+    """Load the future handoff without opening an authenticator or inspecting host processes."""
     return import_module("privilege_pin")
 
 
-def _method_parameters(name: str) -> tuple[Parameter, ...]:
-    candidate = _pin_module().__dict__.get("PrivilegePinHandoff")
-    assert isinstance(candidate, type)
-    method = candidate.__dict__.get(name)
-    assert callable(method)
-    return tuple(signature(method).parameters.values())
+def test_offer_wipes_the_mutable_caller_pin_before_returning() -> None:
+    """A copied PIN survives only in the handoff, never in the popup's mutable buffer."""
+    module = _pin_module()
+    peer = _SoftwareKernelPeer("pidfd-7", 42, "signer")
+    handoff = module.PrivilegePinHandoff(expected_peer=peer)
+    pin = bytearray(b"2468")
+
+    handoff.offer(pin)
+
+    assert pin == bytearray(b"\0\0\0\0")
+    assert handoff.claim(peer) == bytearray(b"2468")
 
 
-def test_handoff_offer_binds_a_mutable_pin_to_one_verified_child() -> None:
-    """The implementation must wipe caller-owned PIN bytes after offering them."""
-    parameters = _method_parameters("offer")
+def test_only_the_verified_signing_child_can_claim_once() -> None:
+    """A sibling, stale PID incarnation, and repeat claim each fail without yielding a PIN."""
+    module = _pin_module()
+    signer = _SoftwareKernelPeer("pidfd-7", 42, "signer")
+    handoff = module.PrivilegePinHandoff(expected_peer=signer)
+    handoff.offer(bytearray(b"2468"))
 
-    assert tuple(parameter.name for parameter in parameters) == ("self", "pin")
+    for attacker in (
+        _SoftwareKernelPeer("pidfd-8", 42, "signer"),
+        _SoftwareKernelPeer("pidfd-7", 43, "signer"),
+        _SoftwareKernelPeer("pidfd-7", 42, "sibling"),
+    ):
+        with pytest.raises(module.PinPeerRejected):
+            handoff.claim(attacker)
+    assert handoff.claim(signer) == bytearray(b"2468")
+    with pytest.raises(module.PinAlreadyClaimed):
+        handoff.claim(signer)
 
 
-def test_handoff_claim_requires_the_verified_kernel_peer() -> None:
-    """A stale helper, sibling, or substituted PID cannot claim the PIN."""
-    parameters = _method_parameters("claim")
+def test_cancel_wipes_the_pending_pin_and_rejects_every_later_claim() -> None:
+    """Cancellation is cleanup, not an implicit deferred signing success path."""
+    module = _pin_module()
+    peer = _SoftwareKernelPeer("pidfd-7", 42, "signer")
+    handoff = module.PrivilegePinHandoff(expected_peer=peer)
+    pin = bytearray(b"2468")
+    handoff.offer(pin)
 
-    assert tuple(parameter.name for parameter in parameters) == ("self", "peer")
-    assert parameters[1].kind is Parameter.POSITIONAL_OR_KEYWORD
+    handoff.cancel()
 
-
-def test_handoff_cancellation_has_no_implicit_success_path() -> None:
-    """Cancellation must wipe the PIN and make every later claim fail closed."""
-    parameters = _method_parameters("cancel")
-
-    assert tuple(parameter.name for parameter in parameters) == ("self",)
+    assert pin == bytearray(b"\0\0\0\0")
+    with pytest.raises(module.PinCancelled):
+        handoff.claim(peer)
