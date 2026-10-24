@@ -46,6 +46,13 @@ Item {
         approveRequested(pin);
     }
 
+    function focusInput() {
+        if (canApprove)
+            pinInput.forceActiveFocus();
+        else
+            root.forceActiveFocus();
+    }
+
     function scrollCommandToEnd() {
         var maximum = Math.max(0, commandScroll.contentHeight - commandScroll.height);
         commandScroll.contentY = maximum;

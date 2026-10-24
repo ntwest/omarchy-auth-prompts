@@ -104,7 +104,17 @@ RELEASE_FILES: list[str] = [
     "ssh-askpass/plugin/shell.qml",
     "ssh-askpass/plugin/manifest.json",
     "ssh-askpass/plugin/AskpassModel.js",
+    "ssh-askpass/plugin/PrivilegeCard.qml",
+    "ssh-askpass/plugin/PrivilegeModel.js",
+    "ssh-askpass/privilege-plugin/shell.qml",
+    "ssh-askpass/privilege-plugin/manifest.json",
+    "ssh-askpass/privilege-plugin/TransportModel.js",
 ]
+# Copy the one card/model source into the separate plugin inside each immutable release.
+PRIVILEGE_PLUGIN_SHARED: dict[str, str] = {
+    "ssh-askpass/privilege-plugin/PrivilegeCard.qml": "ssh-askpass/plugin/PrivilegeCard.qml",
+    "ssh-askpass/privilege-plugin/PrivilegeModel.js": "ssh-askpass/plugin/PrivilegeModel.js",
+}
 # ~/.local/bin/<name> -> the release program it runs.
 LAUNCHERS: dict[str, str] = {
     "pkexec-queued": "bin/pkexec-queued",
@@ -128,6 +138,9 @@ PLUGINS: dict[str, tuple[str, list[str]]] = {
     "ntw.polkit": ("polkit-dialog", ["PolkitAgent.qml", "PolkitModel.js", "fido_locks.py",
                                      "security-key-status.py", "pam-u2f-trace.py", "manifest.json"]),
     "ntw.ssh-askpass": ("ssh-askpass/plugin", ["shell.qml", "manifest.json", "AskpassModel.js"]),
+    "ntw.privilege-seat": ("ssh-askpass/privilege-plugin", ["shell.qml", "manifest.json",
+                                                      "TransportModel.js", "PrivilegeCard.qml",
+                                                      "PrivilegeModel.js"]),
 }
 _INSTALL_PATHS_JS = "// Written by install.py: the installed launchers.\nvar authTurn = \"{bin}/auth-turn\"\n"
 # Plugin files generated at install, "{bin}" replaced by ~/.local/bin: plugin id -> name -> text.
@@ -398,6 +411,11 @@ def build_release(lay: Layout, version: str, source: Path, *, seat_bundle: Path 
                 dst = stage / src.relative_to(source)
                 dst.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(src, dst)
+        if "ntw.privilege-seat" in PLUGINS:
+            for destination, origin in PRIVILEGE_PLUGIN_SHARED.items():
+                target = stage / destination
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(stage / origin, target)
         (stage / "VERSION").write_text(version + "\n")
         (stage / "INSTALL.json").write_text(ReleaseSpec.current(seat=seat_bundle is not None).dump())
         if seat_bundle is not None:
