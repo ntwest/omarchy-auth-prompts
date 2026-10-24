@@ -696,8 +696,8 @@ def test_callback_report_requires_exact_four_refusals(tmp_path: Path) -> None:
         PrivilegeVM(CallbackTransport(report)).run_suite("authority-callbacks")
 
 
-def test_admission_report_requires_exact_six_denials(tmp_path: Path) -> None:
-    """Path admission cannot borrow the one-request or full authority checks."""
+def test_admission_report_requires_path_denials_and_broker_proofs(tmp_path: Path) -> None:
+    """Path and broker admission need their own exact check set."""
     report = tmp_path / "authority-admission.json"
     checks = {
         "relative_path_refused": True,
@@ -706,6 +706,17 @@ def test_admission_report_requires_exact_six_denials(tmp_path: Path) -> None:
         "writable_ancestor_refused": True,
         "invalid_permissions_refused": True,
         "executable_replacement_refused": True,
+        "broker_wrong_route_binding_refused": True,
+        "broker_wrong_uid_refused": True,
+        "broker_wrong_cgroup_refused": True,
+        "broker_accepts_exact_scoped_kernel_peer": True,
+        "broker_duplicate_request_refused": True,
+        "broker_invalid_authority_refused": True,
+        "broker_second_pending_job_accepted": True,
+        "broker_pending_cap_refused": True,
+        "broker_fixture_cancels_prepared_request": True,
+        "broker_fixture_cancels_second_request": True,
+        "broker_terminal_pending_request_retires": True,
     }
     _fixture_report(report, checks)
     contents = json.loads(report.read_text())

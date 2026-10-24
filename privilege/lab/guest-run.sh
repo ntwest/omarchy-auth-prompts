@@ -45,6 +45,11 @@ prepare() {
     package="$package_dir/polkit-127-3-x86_64.pkg.tar.zst"
     package_url="https://archive.archlinux.org/packages/p/polkit/polkit-127-3-x86_64.pkg.tar.zst"
     install --directory --mode 0700 "$package_dir"
+    # The signed cloud image can ship without an initialized pacman keyring. Populate it only
+    # from the Arch keyring packaged inside that verified image before installing anything.
+    test -f /usr/share/pacman/keyrings/archlinux.gpg
+    pacman-key --init
+    pacman-key --populate archlinux
     # Refresh first: the cloud image may carry an older signed database whose
     # package versions have disappeared from the current signed mirrors.
     pacman --sync --refresh --sysupgrade --ignore linux --noconfirm
@@ -647,6 +652,12 @@ lab_relay_native_assertions() {
             checks=(
                 relative_path_refused unsupported_form_refused writable_executable_refused
                 writable_ancestor_refused invalid_permissions_refused executable_replacement_refused
+                broker_wrong_route_binding_refused broker_wrong_uid_refused
+                broker_wrong_cgroup_refused
+                broker_accepts_exact_scoped_kernel_peer broker_duplicate_request_refused
+                broker_invalid_authority_refused broker_second_pending_job_accepted
+                broker_pending_cap_refused broker_fixture_cancels_prepared_request
+                broker_fixture_cancels_second_request broker_terminal_pending_request_retires
             )
             ;;
         lifecycle-death) checks=(agent_death_has_no_fallback) ;;

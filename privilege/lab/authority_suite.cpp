@@ -1,6 +1,7 @@
 // Disposable-guest native authority proof. Never stage this fixture in
 // production.
 #include "authority_instance.hpp"
+#include "broker.hpp"
 #include "launcher.hpp"
 #include "outcomes.hpp"
 #include "policy_image.hpp"
@@ -64,6 +65,7 @@ constexpr char guest_executable_root[] = "/run/omarchy-privilege-lab-exec";
 constexpr char proof_signer_path[] = "/usr/local/libexec/omarchy-privilege-lab-sign";
 constexpr char target_turn_path[] = "/run/user/1000/omarchy-auth-prompts/pkexec.lock";
 constexpr char scope_turn_socket[] = "/run/user/1000/omarchy-auth-prompts/authority-turn.sock";
+constexpr char broker_peer_socket[] = "/run/user/1000/omarchy-auth-prompts/broker-peer.sock";
 constexpr char agent_death_path[] = "/run/omarchy-privilege-lab/agent-death-on-begin";
 constexpr std::string_view agent_death_token{"kill-after-bound-begin-v1\n"};
 constexpr int marker_descriptor = 3;
@@ -119,6 +121,99 @@ class Descriptor final {
   private:
     int value_;
 };
+
+class HeldPeer final {
+  public:
+    HeldPeer(privilege::KernelPeer peer, Descriptor release, const int child) noexcept
+        : peer_{std::move(peer)}, release_{std::move(release)}, child_{child} {}
+    HeldPeer(const HeldPeer &) = delete;
+    auto operator=(const HeldPeer &) -> HeldPeer & = delete;
+    HeldPeer(HeldPeer &&other) noexcept
+        : peer_{std::move(other.peer_)}, release_{std::move(other.release_)},
+          child_{std::exchange(other.child_, -1)} {}
+    auto operator=(HeldPeer &&) -> HeldPeer & = delete;
+    ~HeldPeer() {
+        release_.reset();
+        if (child_ > 0) {
+            int status{};
+            while (::waitpid(child_, &status, 0) < 0 && errno == EINTR) {
+            }
+        }
+    }
+    [[nodiscard]] auto peer() -> privilege::KernelPeer & { return peer_; }
+
+  private:
+    privilege::KernelPeer peer_;
+    Descriptor release_;
+    int child_;
+};
+
+[[noreturn]] auto run_held_peer_child(const std::array<int, 2> sockets,
+                                      const std::array<int, 2> release, const uid_t uid,
+                                      const gid_t gid, const std::string_view cgroup_procs)
+    -> void {
+    (void)::close(sockets[1]);
+    (void)::close(release[1]);
+    if (!cgroup_procs.empty()) {
+        Descriptor const procs{::open(std::string{cgroup_procs}.c_str(), O_WRONLY | O_CLOEXEC)};
+        const std::string pid = std::to_string(::getpid());
+        if (!procs.valid() ||
+            ::write(procs.get(), pid.data(), pid.size()) != static_cast<ssize_t>(pid.size())) {
+            _exit(1);
+        }
+    }
+    const char marker{'O'};
+    if (::setresgid(gid, gid, gid) != 0 || ::setresuid(uid, uid, uid) != 0 ||
+        ::send(sockets[0], &marker, 1U, MSG_NOSIGNAL) != 1) {
+        _exit(1);
+    }
+    char ignored{};
+    _exit(::read(release[0], &ignored, 1U) == 0 ? 0 : 1);
+}
+
+auto held_uid_1000_peer(const uid_t uid = 1000U, const gid_t gid = 1000U,
+                        const std::string_view cgroup_procs = {}) -> std::optional<HeldPeer> {
+    std::array<int, 2> sockets{-1, -1};
+    std::array<int, 2> release{-1, -1};
+    if (::socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sockets.data()) != 0 ||
+        ::pipe2(release.data(), O_CLOEXEC) != 0 ||
+        !privilege::KernelPeer::enable_capture(sockets[1]).has_value()) {
+        for (const int descriptor : sockets) {
+            if (descriptor >= 0) {
+                (void)::close(descriptor);
+            }
+        }
+        for (const int descriptor : release) {
+            if (descriptor >= 0) {
+                (void)::close(descriptor);
+            }
+        }
+        return std::nullopt;
+    }
+    const auto child = ::fork();
+    if (child == 0) {
+        run_held_peer_child(sockets, release, uid, gid, cgroup_procs);
+    }
+    (void)::close(sockets[0]);
+    (void)::close(release[0]);
+    std::array<std::byte, 1> payload{};
+    pollfd ready{.fd = sockets[1], .events = POLLIN, .revents = 0};
+    const bool available =
+        child > 0 && ::poll(&ready, 1, 5'000) == 1 &&
+        (static_cast<unsigned int>(ready.revents) & static_cast<unsigned int>(POLLIN)) != 0U;
+    auto received = available ? privilege::KernelPeer::receive(sockets[1], payload)
+                              : privilege::Result<std::pair<privilege::KernelPeer, std::size_t>>{
+                                    std::unexpected{privilege::Error::unavailable}};
+    (void)::close(sockets[1]);
+    if (!received.has_value() || payload.front() != std::byte{'O'}) {
+        (void)::close(release[1]);
+        if (child > 0) {
+            (void)::waitpid(child, nullptr, 0);
+        }
+        return std::nullopt;
+    }
+    return HeldPeer{std::move(received->first), Descriptor{release[1]}, child};
+}
 
 struct PinnedDeathProcesses final {
     DeathProcesses report;
@@ -521,6 +616,31 @@ auto scoped_turn_holder() -> int {
             return 1;
         }
     }
+}
+
+auto broker_peer() -> int {
+    Descriptor const socket{::socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0)};
+    if (!socket.valid()) {
+        return 1;
+    }
+    sockaddr_un address{};
+    address.sun_family = AF_UNIX;
+    const std::string_view path{broker_peer_socket};
+    if (path.size() >= sizeof(address.sun_path)) {
+        return 1;
+    }
+    std::ranges::copy(path, address.sun_path);
+    // INVARIANT: sockaddr_un begins with sa_family_t and path fits sun_path.
+    const auto *socket_address = reinterpret_cast<const sockaddr *>(&address);
+    if (::connect(socket.get(), socket_address, sizeof(address)) != 0) {
+        return 1;
+    }
+    const char marker{'B'};
+    char release{};
+    return ::send(socket.get(), &marker, 1U, MSG_NOSIGNAL) == 1 &&
+                   ::read(socket.get(), &release, 1U) == 0
+               ? 0
+               : 1;
 }
 
 auto attach_guest_turn(privilege::Launcher &launcher, const privilege::OwnedJob &job) -> bool {
@@ -944,7 +1064,8 @@ auto sources(const std::filesystem::path &image, const std::filesystem::path &en
 
 class ScopeGuard final {
   public:
-    explicit ScopeGuard(privilege::Scope scope) : scope_{scope} {}
+    explicit ScopeGuard(privilege::Scope scope, const bool remove_turn_socket = true)
+        : scope_{scope}, remove_turn_socket_{remove_turn_socket} {}
     ScopeGuard(const ScopeGuard &) = delete;
     auto operator=(const ScopeGuard &) -> ScopeGuard & = delete;
     ~ScopeGuard() {
@@ -954,12 +1075,15 @@ class ScopeGuard final {
         }
         (void)::syscall(SYS_kill, scope_.launcher.pid, 15);
         (void)::waitpid(scope_.launcher.pid, nullptr, 0);
-        (void)::unlink(scope_turn_socket);
+        if (remove_turn_socket_) {
+            (void)::unlink(scope_turn_socket);
+        }
     }
     [[nodiscard]] auto get() const -> const privilege::Scope & { return scope_; }
 
   private:
     privilege::Scope scope_;
+    bool remove_turn_socket_;
 };
 
 auto route_for(const privilege::AuthorityInstance &instance, const privilege::ByteView public_key)
@@ -1017,6 +1141,219 @@ auto finished_zero(const privilege::ExecutionResult &result) -> bool {
 
 auto guest_requester_broker() -> privilege::MachineIdentity {
     return {.pinned_key = bytes("guest-requester-broker")};
+}
+
+auto enrolled_broker() -> privilege::MachineIdentity {
+    privilege::MachineIdentity result;
+    constexpr std::array<unsigned char, 19> header{
+        0U, 0U, 0U, 11U, 's', 's', 'h', '-', 'e', 'd', '2', '5', '5', '1', '9', 0U, 0U, 0U, 32U,
+    };
+    result.pinned_key.reserve(header.size() + 32U);
+    for (const unsigned char value : header) {
+        result.pinned_key.push_back(static_cast<std::byte>(value));
+    }
+    for (unsigned char value{}; value < 32U; ++value) {
+        result.pinned_key.push_back(static_cast<std::byte>(value + 1U));
+    }
+    return result;
+}
+
+auto broker_policy(const privilege::AuthorityInstance &instance, const privilege::Route &route,
+                   const std::size_t pending_limit) -> privilege::Result<privilege::RootPolicy> {
+    const privilege::RouteEnrollment enrollment{
+        .route = route,
+        .requester_broker = enrolled_broker(),
+        .target_broker = enrolled_broker(),
+        .seat_broker = enrolled_broker(),
+        .allowed_keys = {route.selected_key},
+        .caller_uids = {1000U},
+        .administrator_uids = {1000U},
+    };
+    return privilege::RootPolicy::create({
+        .boot_identity = instance.broker_boot_identity,
+        .profile = instance.profile,
+        .policy_generation = instance.policy_generation,
+        .limits = {.maximum_pending_jobs_per_uid = pending_limit},
+        .routes = {enrollment},
+    });
+}
+
+auto receive_broker_peer(const int listener)
+    -> std::optional<std::pair<Descriptor, privilege::KernelPeer>> {
+    pollfd incoming{.fd = listener, .events = POLLIN, .revents = 0};
+    if (::poll(&incoming, 1, 10'000) != 1 ||
+        (static_cast<unsigned int>(incoming.revents) & static_cast<unsigned int>(POLLIN)) == 0U) {
+        return std::nullopt;
+    }
+    Descriptor client{::accept4(listener, nullptr, nullptr, SOCK_CLOEXEC)};
+    if (!client.valid() || !privilege::KernelPeer::enable_capture(client.get()).has_value()) {
+        return std::nullopt;
+    }
+    pollfd message{.fd = client.get(), .events = POLLIN, .revents = 0};
+    if (::poll(&message, 1, 10'000) != 1 ||
+        (static_cast<unsigned int>(message.revents) & static_cast<unsigned int>(POLLIN)) == 0U) {
+        return std::nullopt;
+    }
+    std::array<std::byte, 1> payload{};
+    auto received = privilege::KernelPeer::receive(client.get(), payload);
+    if (!received.has_value() || received->second != 1U || payload.front() != std::byte{'B'}) {
+        return std::nullopt;
+    }
+    return std::pair{std::move(client), std::move(received->first)};
+}
+
+auto broker_admission_matrix(const privilege::AuthorityInstance &instance, privilege::Route route,
+                             privilege::OutcomeStore &outcomes,
+                             const std::filesystem::path &administrator_enrollment) -> bool {
+    route.remaining_lifetime = std::chrono::minutes{2};
+    auto policy = broker_policy(instance, route, 2U);
+    auto broker = policy.has_value() ? privilege::Broker::create(*policy)
+                                     : privilege::Result<std::unique_ptr<privilege::Broker>>{
+                                           std::unexpected{privilege::Error::denied}};
+    privilege::LauncherOptions options;
+    options.controller_requirement =
+        privilege::LauncherOptions::ControllerRequirement::disposable_guest_compatibility;
+    auto launcher = privilege::Launcher::create(instance, route, enrolled_broker(), outcomes,
+                                                administrator_enrollment, options);
+    auto owner = held_uid_1000_peer();
+    if (!broker.has_value() || !launcher.has_value() || !owner.has_value()) {
+        return false;
+    }
+    const privilege::OpenRequest bad_key{
+        .route_id = route.id,
+        .requested_lifetime = route.remaining_lifetime,
+        .selected_key = {.value = bytes("wrong-key")},
+    };
+    const auto key_refused =
+        !(*broker)
+             ->handle(owner->peer(),
+                      {.operation = privilege::BrokerOperation::open, .payload = bad_key})
+             .has_value();
+    const privilege::OpenRequest open{
+        .route_id = route.id,
+        .requested_lifetime = route.remaining_lifetime,
+        .selected_key = route.selected_key,
+    };
+    if (!key_refused || !(*broker)
+                             ->handle(owner->peer(),
+                                      {
+                                          .operation = privilege::BrokerOperation::open,
+                                          .payload = open,
+                                      })
+                             .has_value()) {
+        return false;
+    }
+    (void)::unlink(broker_peer_socket);
+    Descriptor const listener{::socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0)};
+    sockaddr_un address{};
+    address.sun_family = AF_UNIX;
+    std::ranges::copy(std::string_view{broker_peer_socket}, address.sun_path);
+    // INVARIANT: sockaddr_un begins with sa_family_t and broker_peer_socket fits sun_path.
+    const auto *socket_address = reinterpret_cast<const sockaddr *>(&address);
+    if (!listener.valid() || ::bind(listener.get(), socket_address, sizeof(address)) != 0 ||
+        ::chown(broker_peer_socket, 1000U, 1000U) != 0 || ::chmod(broker_peer_socket, 0600) != 0 ||
+        ::listen(listener.get(), 1) != 0 ||
+        !privilege::KernelPeer::enable_capture(listener.get()).has_value()) {
+        return false;
+    }
+    const privilege::LaunchRequest launch{
+        .route_id = route.id,
+        .argv = {bytes(guest_program), bytes("broker-peer")},
+    };
+    auto launched = (*broker)->handle(
+        owner->peer(), {.operation = privilege::BrokerOperation::launch, .payload = launch});
+    const auto *const leased_scope =
+        launched.has_value() ? std::get_if<privilege::Scope>(&*launched) : nullptr;
+    if (leased_scope == nullptr) {
+        return false;
+    }
+    ScopeGuard const leased_scope_guard{*leased_scope, false};
+    auto received = receive_broker_peer(listener.get());
+    if (!received.has_value()) {
+        return false;
+    }
+    auto invocation = invocation_for(random_id());
+    if (!invocation.has_value()) {
+        return false;
+    }
+    const privilege::PrepareRequest first{.request_id = random_id(), .invocation = *invocation};
+    const std::array bindings{
+        privilege::BrokerLauncherBinding{
+            .route_id = route.id,
+            .launcher = **launcher,
+        },
+    };
+    const std::array wrong_bindings{
+        privilege::BrokerLauncherBinding{
+            .route_id = {.value = random_id().value},
+            .launcher = **launcher,
+        },
+    };
+    const auto wrong_route_refused =
+        !(*broker)
+             ->prepare_internal(received->second,
+                                {.request_id = random_id(), .invocation = *invocation}, instance,
+                                wrong_bindings)
+             .has_value();
+    const auto root_cgroup_procs =
+        "/sys/fs/cgroup/omarchy-privilege/s-" + hex(leased_scope->request_id) + "/cgroup.procs";
+    auto wrong_uid = held_uid_1000_peer(0U, 0U, root_cgroup_procs);
+    if (!wrong_uid.has_value()) {
+        return false;
+    }
+    const auto wrong_uid_refused =
+        !(*broker)
+             ->prepare_internal(wrong_uid->peer(),
+                                {.request_id = random_id(), .invocation = *invocation}, instance,
+                                bindings)
+             .has_value();
+    auto other_scope = privilege::launch_scope(route, {bytes(guest_program), bytes("broker-peer")});
+    if (!other_scope.has_value()) {
+        return false;
+    }
+    ScopeGuard const other_scope_guard{*other_scope, false};
+    auto other = receive_broker_peer(listener.get());
+    if (!other.has_value()) {
+        return false;
+    }
+    const auto wrong_cgroup_refused =
+        !(*broker)
+             ->prepare_internal(other->second,
+                                {.request_id = random_id(), .invocation = *invocation}, instance,
+                                bindings)
+             .has_value();
+    const auto accepted = (*broker)->prepare_internal(received->second, first, instance, bindings);
+    const auto duplicate = (*broker)->prepare_internal(received->second, first, instance, bindings);
+    const privilege::AuthorityInstance stale{};
+    const auto authority_refused = (*broker)->prepare_internal(
+        received->second, {.request_id = random_id(), .invocation = *invocation}, stale, bindings);
+    const privilege::PrepareRequest second{.request_id = random_id(), .invocation = *invocation};
+    const auto second_accepted =
+        (*broker)->prepare_internal(received->second, second, instance, bindings);
+    const auto cap_refused = (*broker)->prepare_internal(
+        received->second, {.request_id = random_id(), .invocation = *invocation}, instance,
+        bindings);
+    const auto cancelled = accepted.has_value() ? (*launcher)->cancel_job(first.request_id)
+                                                : privilege::Result<privilege::ExecutionResult>{
+                                                      std::unexpected{privilege::Error::denied}};
+    const auto second_cancelled = second_accepted.has_value()
+                                      ? (*launcher)->cancel_job(second.request_id)
+                                      : privilege::Result<privilege::ExecutionResult>{
+                                            std::unexpected{privilege::Error::denied}};
+    const auto retired = (*broker)->prepare_internal(
+        received->second, {.request_id = random_id(), .invocation = *invocation}, instance,
+        bindings);
+    return check(wrong_route_refused, "broker_wrong_route_binding_refused") &&
+           check(wrong_uid_refused, "broker_wrong_uid_refused") &&
+           check(wrong_cgroup_refused, "broker_wrong_cgroup_refused") &&
+           check(accepted.has_value(), "broker_accepts_exact_scoped_kernel_peer") &&
+           check(!duplicate.has_value(), "broker_duplicate_request_refused") &&
+           check(!authority_refused.has_value(), "broker_invalid_authority_refused") &&
+           check(second_accepted.has_value(), "broker_second_pending_job_accepted") &&
+           check(!cap_refused.has_value(), "broker_pending_cap_refused") &&
+           check(cancelled.has_value(), "broker_fixture_cancels_prepared_request") &&
+           check(second_cancelled.has_value(), "broker_fixture_cancels_second_request") &&
+           check(retired.has_value(), "broker_terminal_pending_request_retires");
 }
 
 auto owner_matches(const privilege::Result<std::optional<privilege::RequestOwner>> &record,
@@ -2220,8 +2557,13 @@ auto run(const std::filesystem::path &image, const std::filesystem::path &enroll
         return 1;
     }
 
-    return run_selected_mode(mode, **launcher, *instance, **outcomes, *route, held_scope.get(),
-                             public_key, death_report_descriptor, death_process_socket);
+    const bool broker_admission =
+        mode != RunMode::admission ||
+        broker_admission_matrix(*instance, *route, **outcomes, administrator_enrollment);
+    const int selected =
+        run_selected_mode(mode, **launcher, *instance, **outcomes, *route, held_scope.get(),
+                          public_key, death_report_descriptor, death_process_socket);
+    return broker_admission && selected == 0 ? 0 : 1;
 }
 
 struct ReverseProof final {
@@ -3026,6 +3368,10 @@ auto main(const int argc, char *const *const argv) -> int {
     if (argc == 2 && std::string_view{argv[1]} == "scope-turn-holder" && ::getuid() == 1000U &&
         ::geteuid() == 1000U) {
         return scoped_turn_holder();
+    }
+    if (argc == 2 && std::string_view{argv[1]} == "broker-peer" && ::getuid() == 1000U &&
+        ::geteuid() == 1000U) {
+        return broker_peer();
     }
     if (argc == 7 && std::string_view{argv[1]} == "run-reverse" && ::geteuid() == 0) {
         if (!activate_marker_channel(0U)) {
