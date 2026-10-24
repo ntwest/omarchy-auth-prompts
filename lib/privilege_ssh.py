@@ -16,18 +16,21 @@ import signal
 import stat
 import subprocess
 import sys
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
+from fcntl import LOCK_EX, LOCK_UN, flock
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol, final
 
 from seat_policy import KeyPin, public_identity
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping, Sequence
+    from collections.abc import Callable, Generator, Mapping, Sequence
     from typing import Literal
 
 
 MAX_LIFETIME_SECONDS = 86_400
+MAX_RETAINED_PRIVILEGE_RUNTIMES = 4
 _REAPER_READY_TIMEOUT_SECONDS = 2.0
 _HOST = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,252}\Z")
 _PUBLIC_KEY = re.compile(r"ssh-(?:ed25519|rsa) [A-Za-z0-9+/=]{16,}(?: [ -~]{1,120})?\Z")
@@ -234,7 +237,6 @@ import json
 import os
 import select
 import signal
-import stat
 import sys
 import time
 
@@ -257,15 +259,6 @@ def process_matches():
         and int(values[19]) == spec["start"]
         and metadata.st_uid == spec["uid"]
     )
-
-def same(path, device, inode, kind):
-    try:
-        metadata = os.lstat(path)
-    except OSError:
-        return False
-    if (metadata.st_dev, metadata.st_ino) != (device, inode):
-        return False
-    return stat.S_ISSOCK(metadata.st_mode) if kind == "socket" else stat.S_ISREG(metadata.st_mode)
 
 def exited(descriptor, timeout):
     try:
@@ -304,19 +297,6 @@ try:
         if not exited(descriptor, 5.0):
             if not send(descriptor, signal.SIGKILL) or not exited(descriptor, 5.0):
                 sys.exit(1)
-    control = spec["control"]
-    if same(control["path"], control["device"], control["inode"], "socket"):
-        os.unlink(control["path"])
-    for entry in reversed(spec["files"]):
-        if same(entry["path"], entry["device"], entry["inode"], "regular"):
-            os.unlink(entry["path"])
-    root = spec["root"]
-    try:
-        metadata = os.lstat(root["path"])
-        if stat.S_ISDIR(metadata.st_mode) and (metadata.st_dev, metadata.st_ino) == (root["device"], root["inode"]):
-            os.rmdir(root["path"])
-    except OSError:
-        sys.exit(1)
 finally:
     os.close(descriptor)
 """
@@ -358,13 +338,6 @@ class ProcessMasterReaper:
             "uid": uid,
             "deadline": lease.deadline_monotonic,
             "ready_fd": readiness_writer,
-            "root": _runtime_object(lease.paths.root, created.root),
-            "files": [_runtime_object(path, entry) for path, entry in created.files],
-            "control": {
-                "path": str(lease.paths.control),
-                "device": lease.control_device,
-                "inode": lease.control_inode,
-            },
         }
         try:
             subprocess.Popen(
@@ -579,7 +552,6 @@ def _write_private_file(path: Path, contents: bytes) -> None:
         descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC, 0o600)
     except OSError as error:
         raise PrivilegeSshError("could not create dedicated privilege SSH runtime file") from error
-    created = os.fstat(descriptor)
     failure: OSError | None = None
     try:
         position = 0
@@ -595,29 +567,15 @@ def _write_private_file(path: Path, contents: bytes) -> None:
         os.close(descriptor)
     if failure is None:
         return
-    try:
-        observed = os.lstat(path)
-        if (observed.st_dev, observed.st_ino) == (created.st_dev, created.st_ino):
-            path.unlink()
-    except OSError as cleanup_error:
-        raise PrivilegeSshError("could not remove failed privilege SSH runtime file") from cleanup_error
     raise PrivilegeSshError("could not write dedicated privilege SSH runtime file") from failure
 
 
 @dataclass(frozen=True, slots=True)
 class CreatedRuntime:
-    """The exact objects this invocation may remove after a failed setup."""
+    """The private objects this invocation created and retains for trusted cleanup."""
 
     root: RuntimeEntry
     files: tuple[tuple[Path, RuntimeEntry], ...]
-
-
-def _runtime_object(path: Path, entry: RuntimeEntry) -> dict[str, str | int]:
-    return {
-        "path": str(path),
-        "device": entry.device,
-        "inode": entry.inode,
-    }
 
 
 def _entry(path: Path, kind: Literal["directory", "regular"], mode: int, uid: int) -> RuntimeEntry:
@@ -630,74 +588,28 @@ def _entry(path: Path, kind: Literal["directory", "regular"], mode: int, uid: in
     return entry
 
 
-def _cleanup_created_runtime(paths: PrivilegeSshPaths, created: CreatedRuntime) -> None:
-    inspector = LocalRuntimeInspector()
-    for path, expected in reversed(created.files):
-        try:
-            observed = inspector.inspect(path)
-        except LookupError:
-            continue
-        if observed != expected:
-            continue
-        try:
-            path.unlink()
-        except OSError:
-            continue
+@contextmanager
+def _runtime_creation_lock(parent: Path) -> Generator[None]:
     try:
-        root = inspector.inspect(paths.root)
-    except LookupError:
-        return
-    if root != created.root:
-        return
+        descriptor = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    except OSError as error:
+        raise PrivilegeSshError("privilege SSH runtime parent cannot be locked") from error
     try:
-        paths.root.rmdir()
-    except OSError:
-        return
-
-
-def _cleanup_bound_runtime(
-    *, lease: PrivilegeSshLease, inspector: RuntimeInspector, created: CreatedRuntime
-) -> None:
-    if lease.control_device is not None and lease.control_inode is not None:
+        flock(descriptor, LOCK_EX)
         try:
-            control = inspector.inspect(lease.paths.control)
-        except LookupError:
-            control = None
-        if (
-            control is not None
-            and control.kind == "socket"
-            and (control.device, control.inode) == (lease.control_device, lease.control_inode)
-        ):
-            try:
-                lease.paths.control.unlink()
-            except OSError:
-                return
-    _cleanup_created_runtime(lease.paths, created)
+            yield
+        finally:
+            flock(descriptor, LOCK_UN)
+    finally:
+        os.close(descriptor)
 
 
-def _stop_and_cleanup_created_runtime(
-    *, starter: MasterStarter, owner: ProcessEntry | None, paths: PrivilegeSshPaths, created: CreatedRuntime
-) -> bool:
-    """Remove a startup runtime only after its identified master has exited."""
-    if owner is None or not starter.stop(owner):
-        return False
-    _cleanup_created_runtime(paths, created)
-    return True
-
-
-def _stop_and_cleanup_bound_runtime(
-    *,
-    starter: MasterStarter,
-    owner: ProcessEntry,
-    lease: PrivilegeSshLease,
-    inspector: RuntimeInspector,
-    created: CreatedRuntime,
-) -> bool:
-    """Remove a bound runtime only after its exact master has exited."""
-    if not starter.stop(owner):
-        return False
-    _cleanup_bound_runtime(lease=lease, inspector=inspector, created=created)
-    return True
+def _retained_runtime_count(parent: Path) -> int:
+    try:
+        with os.scandir(parent) as entries:
+            return sum(entry.is_dir(follow_symlinks=False) for entry in entries)
+    except OSError as error:
+        raise PrivilegeSshError("could not count retained privilege SSH runtimes") from error
 
 
 def _verified_identity_snapshot(host: HostEnrollment) -> bytes:
@@ -715,16 +627,19 @@ def _verified_identity_snapshot(host: HostEnrollment) -> bytes:
 def create_private_runtime(
     *, paths: PrivilegeSshPaths, host: HostEnrollment, uid: int
 ) -> CreatedRuntime:
-    """Create one empty private master runtime before an opt-in master starts."""
+    """Create one retained private master runtime before an opt-in master starts."""
     if uid < 0:
         raise PrivilegeSshError("invalid privilege SSH runtime user")
     _validate_runtime_parent(paths, uid)
-    try:
-        paths.root.mkdir(mode=0o700)
-    except FileExistsError as error:
-        raise PrivilegeSshError("dedicated privilege SSH runtime already exists") from error
-    except OSError as error:
-        raise PrivilegeSshError("could not create dedicated privilege SSH runtime") from error
+    with _runtime_creation_lock(paths.root.parent):
+        if _retained_runtime_count(paths.root.parent) >= MAX_RETAINED_PRIVILEGE_RUNTIMES:
+            raise PrivilegeSshError("retained runtime limit reached; trusted cleanup is required")
+        try:
+            paths.root.mkdir(mode=0o700)
+        except FileExistsError as error:
+            raise PrivilegeSshError("dedicated privilege SSH runtime already exists") from error
+        except OSError as error:
+            raise PrivilegeSshError("could not create dedicated privilege SSH runtime") from error
     root = _entry(paths.root, "directory", 0o700, uid)
     created_files: list[tuple[Path, RuntimeEntry]] = []
     try:
@@ -738,8 +653,6 @@ def create_private_runtime(
         _write_private_file(paths.known_hosts, render_known_hosts(host).encode("utf-8"))
         created_files.append((paths.known_hosts, _entry(paths.known_hosts, "regular", 0o600, uid)))
     except (OSError, PrivilegeSshError) as error:
-        created = CreatedRuntime(root=root, files=tuple(created_files))
-        _cleanup_created_runtime(paths, created)
         raise PrivilegeSshError("could not create private privilege SSH runtime") from error
     return CreatedRuntime(root=root, files=tuple(created_files))
 
@@ -892,24 +805,18 @@ def open_master(
     try:
         owner_pid = starter.start(master_argv(lease=lease, ssh=ssh), environment=master_environment)
     except (OSError, PrivilegeSshError) as error:
-        _cleanup_created_runtime(lease.paths, created)
         raise ColdPrivilegeConnection("could not open the dedicated privilege SSH connection") from error
     startup_deadline = min(lease.deadline_monotonic, started_at + startup_timeout_seconds)
     while True:
         now = clock()
         owner = inspector.inspect_process(owner_pid)
         if owner is None or owner.pid != owner_pid or owner.uid != uid:
-            _cleanup_created_runtime(lease.paths, created)
             raise ColdPrivilegeConnection("dedicated privilege SSH master stopped before becoming ready")
         if not math.isfinite(now) or now >= lease.deadline_monotonic:
-            _stop_and_cleanup_created_runtime(
-                starter=starter, owner=owner, paths=lease.paths, created=created
-            )
+            starter.stop(owner)
             raise ColdPrivilegeConnection("privilege SSH connection expired while starting")
         if now >= startup_deadline:
-            _stop_and_cleanup_created_runtime(
-                starter=starter, owner=owner, paths=lease.paths, created=created
-            )
+            starter.stop(owner)
             raise ColdPrivilegeConnection("dedicated privilege SSH master did not become ready")
         try:
             bound = lease.bind_master(inspector=inspector, uid=uid, owner_pid=owner_pid)
@@ -917,9 +824,7 @@ def open_master(
             sleep(0.05)
             continue
         if bound.owner is None:
-            _stop_and_cleanup_created_runtime(
-                starter=starter, owner=owner, paths=lease.paths, created=created
-            )
+            starter.stop(owner)
             raise ColdPrivilegeConnection("dedicated privilege SSH master lost its process identity")
         try:
             (ProcessMasterReaper() if reaper is None else reaper).arm(
@@ -932,13 +837,7 @@ def open_master(
                 starter=starter,
             )
         except Exception as error:
-            _stop_and_cleanup_bound_runtime(
-                starter=starter,
-                owner=bound.owner,
-                lease=bound,
-                inspector=inspector,
-                created=created,
-            )
+            starter.stop(bound.owner)
             raise ColdPrivilegeConnection("could not arm the finite privilege SSH connection") from error
         return bound
 
@@ -952,7 +851,7 @@ def stop_expired_master(
     starter: MasterStarter,
     created: CreatedRuntime | None = None,
 ) -> bool:
-    """Stop only the still-bound master once its finite lease has elapsed."""
+    """Stop only the still-bound master once its finite lease has elapsed; retain its files."""
     now = clock()
     if math.isfinite(now) and now < lease.deadline_monotonic:
         return False
@@ -962,11 +861,7 @@ def stop_expired_master(
         return False
     if lease.owner is None:
         return False
-    if not starter.stop(lease.owner):
-        return False
-    if created is not None:
-        _cleanup_bound_runtime(lease=lease, inspector=inspector, created=created)
-    return True
+    return starter.stop(lease.owner)
 
 
 def passenger_argv(

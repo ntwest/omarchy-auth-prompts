@@ -805,9 +805,7 @@ ssh.ProcessMasterReaper().arm(
         while master.poll() is None and time.monotonic() < deadline:
             time.sleep(0.01)
         assert master.poll() is not None
-        while paths.root.exists() and time.monotonic() < deadline:
-            time.sleep(0.01)
-        assert not paths.root.exists()
+        assert paths.root.exists()
     finally:
         listener.close()
         if master.poll() is None:
@@ -815,7 +813,7 @@ ssh.ProcessMasterReaper().arm(
             master.wait(timeout=3)
 
 
-def test_master_startup_failure_stops_the_bound_master_when_deadline_reaper_fails(
+def test_master_startup_failure_stops_the_bound_master_and_retains_its_runtime(
     tmp_path: Path,
 ) -> None:
     runtime_parent = tmp_path / "runtime"
@@ -844,8 +842,8 @@ def test_master_startup_failure_stops_the_bound_master_when_deadline_reaper_fail
         )
 
     assert starter.stopped == [os.getpid()]
-    assert not paths.config.exists()
-    assert not paths.root.exists()
+    assert paths.config.exists()
+    assert paths.root.exists()
     assert starter.listener is not None
     starter.listener.close()
 
@@ -882,7 +880,7 @@ def test_runtime_uses_a_verified_immutable_security_key_snapshot(tmp_path: Path)
     assert f"IdentityFile={paths.identity}" in module.master_argv(lease=lease, ssh="/usr/bin/ssh")
 
 
-def test_runtime_rejects_a_mismatched_identity_before_retaining_any_runtime_file(
+def test_runtime_rejects_a_mismatched_identity_without_publishing_an_identity(
     tmp_path: Path,
 ) -> None:
     from test_sshkey import ED25519_SK, write_sk
@@ -906,7 +904,8 @@ def test_runtime_rejects_a_mismatched_identity_before_retaining_any_runtime_file
     with pytest.raises(module.PrivilegeSshError):
         module.create_private_runtime(paths=paths, host=host, uid=os.getuid())
 
-    assert not paths.root.exists()
+    assert paths.root.exists()
+    assert not paths.identity.exists()
 
 
 def test_subprocess_starter_refuses_to_terminate_a_reused_pid() -> None:
@@ -1043,7 +1042,7 @@ def test_process_reaper_requires_a_verified_pidfd_readiness_handshake(
         )
 
 
-def test_open_master_cleans_up_when_the_reaper_misses_its_readiness_handshake(
+def test_open_master_retains_runtime_when_the_reaper_misses_its_readiness_handshake(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     runtime_parent = tmp_path / "runtime"
@@ -1073,7 +1072,7 @@ def test_open_master_cleans_up_when_the_reaper_misses_its_readiness_handshake(
         )
 
     assert starter.stopped == [os.getpid()]
-    assert not paths.root.exists()
+    assert paths.root.exists()
     assert starter.listener is not None
     starter.listener.close()
 
@@ -1190,7 +1189,7 @@ print(json.dumps({"pidfds": pidfds, "signals": signals}))
             ]
         )
         assert observed["signals"] == expected_signals
-        assert not paths.root.exists()
+        assert paths.root.exists()
         assert master.poll() is None
     finally:
         listener.close()
@@ -1199,7 +1198,7 @@ print(json.dumps({"pidfds": pidfds, "signals": signals}))
             master.wait(timeout=3)
 
 
-def test_runtime_creation_failure_removes_only_its_partial_runtime(
+def test_runtime_creation_failure_retains_its_private_partial_runtime(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     runtime_parent = tmp_path / "runtime"
@@ -1218,10 +1217,34 @@ def test_runtime_creation_failure_removes_only_its_partial_runtime(
             uid=os.getuid(),
         )
 
-    assert not paths.root.exists()
+    assert paths.root.exists()
+    assert paths.identity.exists()
+    assert paths.config.exists()
+    assert not paths.known_hosts.exists()
 
 
-def test_runtime_write_failure_removes_the_partially_created_identity_snapshot(
+def test_retained_runtime_limit_prevents_unbounded_lease_creation(tmp_path: Path) -> None:
+    runtime_parent = tmp_path / "runtime"
+    runtime_parent.mkdir(mode=0o700)
+    runtime_parent.chmod(0o700)
+    host = _enrollment(_security_key_handle(tmp_path))
+
+    for slot in range(4):
+        module.create_private_runtime(
+            paths=module.PrivilegeSshPaths.for_runtime(runtime_parent / f"r{slot}"),
+            host=host,
+            uid=os.getuid(),
+        )
+
+    with pytest.raises(module.PrivilegeSshError, match="retained runtime limit"):
+        module.create_private_runtime(
+            paths=module.PrivilegeSshPaths.for_runtime(runtime_parent / "rx"),
+            host=host,
+            uid=os.getuid(),
+        )
+
+
+def test_runtime_write_failure_retains_the_partially_created_identity_snapshot(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     runtime_parent = tmp_path / "runtime"
@@ -1240,4 +1263,5 @@ def test_runtime_write_failure_removes_the_partially_created_identity_snapshot(
             uid=os.getuid(),
         )
 
-    assert not paths.root.exists()
+    assert paths.root.exists()
+    assert paths.identity.exists()
