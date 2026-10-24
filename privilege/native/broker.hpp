@@ -190,6 +190,12 @@ struct OriginAttestation final {
     Bytes signature;
 };
 
+// Encodes the unframed POR\x01 record authenticated by the requester broker. This is pure so
+// protocol fixtures can verify the broker's signed bytes without loading a key or checking route
+// enrollment.
+[[nodiscard]] auto encode_origin_attestation_record(const OriginAttestation &attestation)
+    -> Result<Bytes>;
+
 // Verifies an enrolled requester-broker signature over an onward request. The target's local
 // controller is deliberately not part of this cross-host origin record.
 [[nodiscard]] auto

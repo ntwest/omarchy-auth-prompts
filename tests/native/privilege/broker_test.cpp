@@ -13,6 +13,8 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <iterator>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <sys/mount.h>
@@ -140,6 +142,64 @@ extern "C" long wrapped_syscall(long number, ...) {
         std::cerr << "failed: " << name << '\n';
     }
     return condition;
+}
+
+[[nodiscard]] auto hex_nibble(const char value) -> std::optional<unsigned int> {
+    if (value >= '0' && value <= '9') {
+        return static_cast<unsigned int>(value - '0');
+    }
+    if (value >= 'a' && value <= 'f') {
+        return static_cast<unsigned int>(value - 'a' + 10);
+    }
+    if (value >= 'A' && value <= 'F') {
+        return static_cast<unsigned int>(value - 'A' + 10);
+    }
+    return std::nullopt;
+}
+
+[[nodiscard]] auto decode_hex(const std::string_view value) -> std::optional<privilege::Bytes> {
+    if (value.empty() || value.size() % 2U != 0U) {
+        return std::nullopt;
+    }
+    privilege::Bytes result;
+    result.reserve(value.size() / 2U);
+    for (std::size_t index{}; index < value.size(); index += 2U) {
+        const auto high = hex_nibble(value[index]);
+        const auto low = hex_nibble(value[index + 1U]);
+        if (!high.has_value() || !low.has_value()) {
+            return std::nullopt;
+        }
+        const auto byte = static_cast<unsigned char>((*high << 4U) | *low);
+        result.push_back(static_cast<std::byte>(byte));
+    }
+    return result;
+}
+
+[[nodiscard]] auto protocol_origin_golden_vector() -> std::optional<privilege::Bytes> {
+    const std::filesystem::path test_source{__FILE__};
+    const auto repository =
+        test_source.parent_path().parent_path().parent_path().parent_path().lexically_normal();
+    std::ifstream input{repository / "privilege/protocol-v1.json"};
+    if (!input) {
+        return std::nullopt;
+    }
+    const std::string document{std::istreambuf_iterator<char>{input},
+                               std::istreambuf_iterator<char>{}};
+    constexpr std::string_view origin_marker{"\"origin_record\""};
+    constexpr std::string_view vector_marker{R"("golden_vector_hex": ")"};
+    const auto origin = document.find(origin_marker);
+    const auto origin_end = document.find('}', origin);
+    const auto vector = document.find(vector_marker, origin);
+    if (origin == std::string::npos || origin_end == std::string::npos ||
+        vector == std::string::npos || vector > origin_end) {
+        return std::nullopt;
+    }
+    const auto vector_begin = vector + vector_marker.size();
+    const auto vector_end = document.find('"', vector_begin);
+    if (vector_end == std::string::npos || vector_end > origin_end) {
+        return std::nullopt;
+    }
+    return decode_hex(std::string_view{document}.substr(vector_begin, vector_end - vector_begin));
 }
 
 [[nodiscard]] auto policy_accepts_enrolled_routes() -> bool {
@@ -408,6 +468,32 @@ extern "C" long wrapped_syscall(long number, ...) {
            check(isolated_file_and_verifier_fixture(),
                  "root-owned writable and symlink policy paths and verifier "
                  "trickle refused");
+}
+
+[[nodiscard]] auto origin_record_matches_protocol_vector() -> bool {
+    privilege::OriginAttestation attestation;
+    for (std::size_t index{}; index < attestation.route_id.value.size(); ++index) {
+        attestation.route_id.value[index] =
+            static_cast<std::byte>(static_cast<unsigned char>(index));
+        attestation.request_id.value[index] =
+            static_cast<std::byte>(static_cast<unsigned char>(index + 16U));
+    }
+    for (std::size_t index{}; index < attestation.target_nonce.value.size(); ++index) {
+        attestation.target_nonce.value[index] =
+            static_cast<std::byte>(static_cast<unsigned char>(index));
+    }
+    attestation.requester_caller = {.uid = 1'000U, .pid = 4'242, .start_identity = 1U};
+    attestation.invocation_digest = {.value = bytes("sha256:digest")};
+    attestation.requester_broker = identity("broker-key");
+    const auto encoded = privilege::encode_origin_attestation_record(attestation);
+    const auto golden_vector = protocol_origin_golden_vector();
+    if (!encoded.has_value()) {
+        return check(false, "origin record fixture encodes");
+    }
+    if (!golden_vector.has_value()) {
+        return check(false, "protocol origin golden vector parses");
+    }
+    return check(*encoded == *golden_vector, "origin record matches protocol golden vector");
 }
 
 [[nodiscard]] auto origin_and_commit_ordering() -> bool {
@@ -799,7 +885,8 @@ auto wait_for_child(const int child) -> void {
 auto main() -> int {
     return policy_accepts_enrolled_routes() && policy_refuses_invalid_enrollment() &&
                    request_operation_is_closed() && policy_parser_and_secure_file_admission() &&
-                   origin_and_commit_ordering() && broker_route_lifecycle_is_fail_closed() &&
+                   origin_record_matches_protocol_vector() && origin_and_commit_ordering() &&
+                   broker_route_lifecycle_is_fail_closed() &&
                    broker_reclaims_routes_and_refuses_privileged_operations() &&
                    broker_scope_launch_refuses_without_root_scope_environment()
                ? 0

@@ -399,6 +399,15 @@ auto append_identity(Bytes &target, const ProcessIdentity identity) -> void {
     }
 }
 
+auto append_origin_field(Bytes &target, const ByteView field) -> bool {
+    constexpr std::size_t length_prefix_bytes{sizeof(std::uint32_t)};
+    if (field.empty() || target.size() > Limits::maximum_frame_bytes - length_prefix_bytes ||
+        field.size() > Limits::maximum_frame_bytes - target.size() - length_prefix_bytes) {
+        return false;
+    }
+    return append_field(target, field);
+}
+
 auto write_all(const int descriptor, const ByteView contents) -> bool {
     std::size_t offset{};
     while (offset < contents.size()) {
@@ -876,6 +885,26 @@ auto RootPolicy::load_root_owned(const std::filesystem::path &path) -> Result<Ro
     return parse_root_policy_document(document);
 }
 
+auto encode_origin_attestation_record(const OriginAttestation &attestation) -> Result<Bytes> {
+    if (attestation.requester_caller.uid == 0U || attestation.requester_caller.pid <= 0 ||
+        attestation.requester_caller.start_identity == 0U) {
+        return std::unexpected{Error::invalid_input};
+    }
+    Bytes record{std::byte{'P'}, std::byte{'O'}, std::byte{'R'}, std::byte{1}};
+    record.insert(record.end(), attestation.route_id.value.begin(),
+                  attestation.route_id.value.end());
+    record.insert(record.end(), attestation.request_id.value.begin(),
+                  attestation.request_id.value.end());
+    record.insert(record.end(), attestation.target_nonce.value.begin(),
+                  attestation.target_nonce.value.end());
+    append_identity(record, attestation.requester_caller);
+    if (!append_origin_field(record, attestation.invocation_digest.value) ||
+        !append_origin_field(record, attestation.requester_broker.pinned_key)) {
+        return std::unexpected{Error::invalid_input};
+    }
+    return record;
+}
+
 auto verify_origin_attestation(const OriginAttestation &attestation,
                                const RouteEnrollment &enrollment, const Nonce &target_nonce,
                                const ChallengeDigest &invocation_digest) -> Result<void> {
@@ -889,19 +918,11 @@ auto verify_origin_attestation(const OriginAttestation &attestation,
         attestation.signature.empty()) {
         return std::unexpected{Error::denied};
     }
-    Bytes record{std::byte{'P'}, std::byte{'O'}, std::byte{'R'}, std::byte{1}};
-    record.insert(record.end(), attestation.route_id.value.begin(),
-                  attestation.route_id.value.end());
-    record.insert(record.end(), attestation.request_id.value.begin(),
-                  attestation.request_id.value.end());
-    record.insert(record.end(), attestation.target_nonce.value.begin(),
-                  attestation.target_nonce.value.end());
-    append_identity(record, attestation.requester_caller);
-    if (!append_field(record, attestation.invocation_digest.value) ||
-        !append_field(record, attestation.requester_broker.pinned_key)) {
+    const auto record = encode_origin_attestation_record(attestation);
+    if (!record.has_value()) {
         return std::unexpected{Error::denied};
     }
-    return verify_broker_signature(enrollment.requester_broker.pinned_key, record,
+    return verify_broker_signature(enrollment.requester_broker.pinned_key, *record,
                                    attestation.signature);
 }
 
