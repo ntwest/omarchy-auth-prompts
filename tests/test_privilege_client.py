@@ -1,0 +1,203 @@
+"""Contracts for route selection before an inactive privilege broker exists."""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+import os
+import struct
+from typing import TYPE_CHECKING
+
+import privilege_cli as cli
+import privilege_client as client
+import privilege_enrollment as enrollment
+import pytest
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+
+def _security_key(seed: int) -> tuple[str, str]:
+    kind = b"sk-ssh-ed25519@openssh.com"
+    blob = b"".join(
+        (
+            struct.pack(">I", len(kind)),
+            kind,
+            struct.pack(">I", 32),
+            bytes((seed,)) * 32,
+            struct.pack(">I", 4),
+            b"ssh:",
+        )
+    )
+    public_key = f"{kind.decode('ascii')} {base64.b64encode(blob).decode('ascii')}"
+    fingerprint = "SHA256:" + base64.b64encode(hashlib.sha256(blob).digest()).decode(
+        "ascii"
+    ).rstrip("=")
+    return public_key, fingerprint
+
+
+_PUBLIC_0406, _KEY_0406 = _security_key(6)
+_PUBLIC_0407, _KEY_0407 = _security_key(7)
+
+
+def _host_key(name: str) -> str:
+    return f"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFIXTURE{name.upper()}KEY1234567890 {name}"
+
+
+def _broker_blob(letter: bytes) -> str:
+    return base64.b64encode(letter * 51).decode("ascii")
+
+
+def _route(
+    *, route_id: str, requester: str, target: str, seat: str
+) -> dict[str, object]:
+    return {
+        "route_id": route_id,
+        "requester": requester,
+        "target": target,
+        "seat": seat,
+        "selected_keys": [_KEY_0406, _KEY_0407],
+        "host": {
+            "address": {
+                "main": "100.64.0.10",
+                "laptop": "100.64.0.11",
+                "basement": "100.64.0.12",
+            }[target],
+            "port": 22,
+            "public_key": _host_key(target),
+            "identity_files": {
+                _KEY_0406: "/home/ntw/.ssh/id_ed25519_sk_0406",
+                _KEY_0407: "/home/ntw/.ssh/id_ed25519_sk_0407",
+            },
+        },
+    }
+
+
+def _write_enrollment(path: Path) -> enrollment.PrivilegeEnrollment:
+    document: dict[str, object] = {
+        "version": 2,
+        "local_machine": "laptop",
+        "machines": [
+            {
+                "id": "main",
+                "label": "omarchy-main",
+                "broker_public_key": _broker_blob(b"m"),
+            },
+            {
+                "id": "laptop",
+                "label": "omarchy-legion-laptop",
+                "broker_public_key": _broker_blob(b"l"),
+            },
+            {
+                "id": "basement",
+                "label": "omarchy-basement",
+                "broker_public_key": _broker_blob(b"b"),
+            },
+        ],
+        "keys": [
+            {"fingerprint": _KEY_0406, "label": "0406", "public_key": _PUBLIC_0406},
+            {"fingerprint": _KEY_0407, "label": "0407", "public_key": _PUBLIC_0407},
+        ],
+        "routes": [
+            _route(route_id="10" * 16, requester="main", target="main", seat="laptop"),
+            _route(
+                route_id="20" * 16, requester="main", target="basement", seat="laptop"
+            ),
+            _route(
+                route_id="30" * 16, requester="laptop", target="laptop", seat="laptop"
+            ),
+            _route(
+                route_id="40" * 16, requester="laptop", target="basement", seat="laptop"
+            ),
+        ],
+    }
+    path.write_text(json.dumps(document), encoding="utf-8")
+    path.chmod(0o644)
+    return enrollment.load_root_owned(path, owner_uid=os.getuid())
+
+
+def _open(*tokens: str) -> cli.ParsedRequest:
+    return cli.parse_request(("open", "--on", "main", "--key", "0407", *tokens))
+
+
+def test_open_resolves_only_exact_root_enrolled_routes_and_selected_key(
+    tmp_path: Path,
+) -> None:
+    loaded = _write_enrollment(tmp_path / "enrollment.json")
+
+    routes = client.resolve_open_routes(_open("--allow", "basement"), enrollment=loaded)
+
+    assert routes.seat.machine_id == "laptop"
+    assert routes.requester.machine_id == "main"
+    assert routes.primary.target.machine_id == "main"
+    assert routes.primary.key.fingerprint == _KEY_0407
+    assert routes.onward == (
+        loaded.select_by_key_label(
+            requester="main", target="basement", seat="laptop", key_label="0407"
+        ),
+    )
+
+
+def test_open_refuses_a_missing_primary_or_onward_route_before_any_transport(
+    tmp_path: Path,
+) -> None:
+    loaded = _write_enrollment(tmp_path / "enrollment.json")
+
+    with pytest.raises(client.PrivilegeClientError, match="enrolled"):
+        client.resolve_open_routes(_open("--allow", "laptop"), enrollment=loaded)
+
+
+def test_open_refuses_topology_or_key_substitution_even_when_the_cli_shape_is_valid(
+    tmp_path: Path,
+) -> None:
+    loaded = _write_enrollment(tmp_path / "enrollment.json")
+    other_key = cli.parse_request(("open", "--on", "main", "--key", "0406"))
+
+    resolved = client.resolve_open_routes(other_key, enrollment=loaded)
+
+    assert resolved.primary.key.fingerprint == _KEY_0406
+    assert resolved.primary.route_id == bytes.fromhex("10" * 16)
+
+
+def test_inactive_client_checks_open_enrollment_then_refuses_before_ssh_or_approval(
+    tmp_path: Path,
+) -> None:
+    loaded = _write_enrollment(tmp_path / "enrollment.json")
+    calls: list[object] = []
+
+    def loader() -> enrollment.PrivilegeEnrollment:
+        calls.append(object())
+        return loaded
+
+    inactive = client.InactivePrivilegeClient(loader)
+
+    with pytest.raises(
+        cli.TransportUnavailable, match="root privilege broker is unavailable"
+    ):
+        inactive.request(_open("--allow", "basement"))
+
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize(
+    "parsed_request",
+    [
+        cli.parse_request(("list",)),
+        cli.parse_request(("close", "--on", "main")),
+        cli.parse_request(("run", "--on", "main", "--", "/usr/bin/id")),
+        cli.parse_request(("status", "--on", "main", "--request", "12" * 16)),
+    ],
+)
+def test_inactive_client_never_attempts_fallback_for_nonopen_requests(
+    parsed_request: cli.ParsedRequest,
+) -> None:
+    def unavailable_loader() -> enrollment.PrivilegeEnrollment:
+        raise AssertionError(
+            "inactive non-open request must not inspect enrollment or connect"
+        )
+
+    with pytest.raises(
+        cli.TransportUnavailable, match="root privilege broker is unavailable"
+    ):
+        client.InactivePrivilegeClient(unavailable_loader).request(parsed_request)
