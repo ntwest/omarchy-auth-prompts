@@ -297,6 +297,15 @@ target_include_directories(omarchy_privilege_launcher PUBLIC "${CMAKE_CURRENT_SO
 target_compile_features(omarchy_privilege_launcher PUBLIC cxx_std_23)
 set_target_properties(omarchy_privilege_launcher PROPERTIES CXX_EXTENSIONS OFF)
 
+add_library(omarchy_privilege_target_controller
+    "${CMAKE_CURRENT_SOURCE_DIR}/target_controller.cpp"
+)
+add_library(omarchy::privilege_target_controller ALIAS omarchy_privilege_target_controller)
+target_link_libraries(omarchy_privilege_target_controller PUBLIC omarchy::privilege_launcher)
+target_include_directories(omarchy_privilege_target_controller PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
+target_compile_features(omarchy_privilege_target_controller PUBLIC cxx_std_23)
+set_target_properties(omarchy_privilege_target_controller PROPERTIES CXX_EXTENSIONS OFF)
+
 add_executable(privilege_pending_auth_agent "${CMAKE_CURRENT_SOURCE_DIR}/../lab/pending_auth_agent.cpp")
 target_link_libraries(privilege_pending_auth_agent PRIVATE omarchy::privilege_types PkgConfig::SYSTEMD)
 set_target_properties(privilege_pending_auth_agent PROPERTIES CXX_EXTENSIONS OFF)
@@ -451,6 +460,12 @@ add_executable(privilege_launcher_test
 target_link_libraries(privilege_launcher_test PRIVATE omarchy::privilege_launcher)
 set_target_properties(privilege_launcher_test PROPERTIES CXX_EXTENSIONS OFF)
 
+add_executable(privilege_target_controller_test
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../tests/native/privilege/target_controller_test.cpp"
+)
+target_link_libraries(privilege_target_controller_test PRIVATE omarchy::privilege_target_controller)
+set_target_properties(privilege_target_controller_test PROPERTIES CXX_EXTENSIONS OFF)
+
 add_executable(privilege_polkit_agent_test
     "${CMAKE_CURRENT_SOURCE_DIR}/../../tests/native/privilege/polkit_agent_test.cpp"
 )
@@ -493,12 +508,12 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
                    omarchy_privilege_scope omarchy_privilege_broker omarchy_privilege_broker_wire
                    omarchy_privilege_broker_server omarchy_privilege_broker_executor
                    omarchy_privilege_broker_service
-                   omarchy_privilege_launcher privilege_types_test
+                   omarchy_privilege_launcher omarchy_privilege_target_controller privilege_types_test
                    privilege_policy_image_test privilege_policy_suite privilege_protocol_test privilege_status_protocol_test privilege_status_wire_test privilege_status_session_test privilege_status_owner_adapter_test privilege_status_helper_crypto_test privilege_status_runtime_test privilege_origin_preflight_test
                    privilege_pending_auth_agent privilege_outcomes_test privilege_requester_submissions_test privilege_scope_suite
                    privilege_requester_status_proof_test privilege_requester_status_proof_wire_test privilege_requester_origin_proof_test privilege_requester_proof_wire_test privilege_seat_observation_test privilege_seat_observation_wire_test privilege_target_exchange_wire_test
                    privilege_scope_test privilege_authority_suite privilege_callback_suite
-                   privilege_launcher_test privilege_polkit_agent_test privilege_authority_marker_test
+                   privilege_launcher_test privilege_target_controller_test privilege_polkit_agent_test privilege_authority_marker_test
                    privilege_scope_outcome_marker_test privilege_broker_test privilege_broker_wire_test
                    privilege_broker_executor_test)
         target_compile_options(${target} PRIVATE
@@ -536,12 +551,12 @@ if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
                    omarchy_privilege_scope omarchy_privilege_broker omarchy_privilege_broker_wire
                    omarchy_privilege_broker_server omarchy_privilege_broker_executor
                    omarchy_privilege_broker_service
-                   omarchy_privilege_launcher privilege_types_test
+                   omarchy_privilege_launcher omarchy_privilege_target_controller privilege_types_test
                    privilege_policy_image_test privilege_policy_suite privilege_protocol_test privilege_status_protocol_test privilege_status_wire_test privilege_status_session_test privilege_status_owner_adapter_test privilege_status_helper_crypto_test privilege_status_runtime_test privilege_origin_preflight_test
                    privilege_pending_auth_agent privilege_outcomes_test privilege_requester_submissions_test privilege_scope_suite
                    privilege_requester_status_proof_test privilege_requester_status_proof_wire_test privilege_requester_origin_proof_test privilege_requester_proof_wire_test privilege_seat_observation_test privilege_seat_observation_wire_test privilege_target_exchange_wire_test
                    privilege_scope_test privilege_authority_suite privilege_callback_suite
-                   privilege_launcher_test privilege_polkit_agent_test privilege_authority_marker_test
+                   privilege_launcher_test privilege_target_controller_test privilege_polkit_agent_test privilege_authority_marker_test
                    privilege_scope_outcome_marker_test privilege_broker_test privilege_broker_wire_test
                    privilege_broker_executor_test)
         target_compile_options(${target} PRIVATE -Wimplicit-fallthrough)
@@ -576,6 +591,7 @@ if(BUILD_TESTING)
     add_test(NAME privilege_target_exchange_wire_test COMMAND privilege_target_exchange_wire_test)
     add_test(NAME privilege_scope_test COMMAND privilege_scope_test)
     add_test(NAME privilege_launcher_test COMMAND privilege_launcher_test)
+    add_test(NAME privilege_target_controller_test COMMAND privilege_target_controller_test)
     add_test(NAME privilege_polkit_agent_test COMMAND privilege_polkit_agent_test)
     add_test(NAME privilege_broker_test COMMAND privilege_broker_test)
     add_test(NAME privilege_broker_wire_test COMMAND privilege_broker_wire_test)
