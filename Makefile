@@ -11,11 +11,13 @@ gate: ## Lint + typecheck (strict)
 	uvx basedpyright
 
 test: export OMARCHY_AUTH_PROMPTS_TEST := 1
-test: test-py test-js test-shell ## All tests in test mode, pytest on all cores (`make -j test`: all three at once)
+test: test-py test-js test-shell ## All tests in test mode (`make -j test`: all three at once)
 
 test-py: export OMARCHY_AUTH_PROMPTS_TEST := 1
-test-py: ## pytest in parallel (pytest-xdist; the timing tests share one worker)
-	uv run pytest -q -n auto --dist loadgroup
+PYTEST_WORKERS ?= 4
+
+test-py: ## pytest with four workers by default (timing tests share one worker)
+	uv run pytest -q -n $(PYTEST_WORKERS) --dist loadgroup
 
 test-js: ## The dialogs' JS model tests
 	cd polkit-dialog && node test-model.js

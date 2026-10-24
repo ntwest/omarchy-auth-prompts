@@ -23,6 +23,12 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
 
 
+@pytest.fixture(name="tmp_path")
+def short_tmp_path(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """Keep AF_UNIX control paths short under pytest-xdist worker directories."""
+    return tmp_path_factory.mktemp("s")
+
+
 @dataclass
 class _Clock:
     value: float = 1_000.0

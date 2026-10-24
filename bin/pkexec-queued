@@ -38,6 +38,26 @@ mkdir -p -m 700 "$dir" && chmod 700 "$dir" || exit 1
 lock=$dir/pkexec.lock
 wait_s=${PKEXEC_QUEUED_WAIT:-600}
 
+# Classify before taking the local authentication turn. The native broker must confirm enabled
+# scopes before this path can route them; unknown or incomplete state always refuses here.
+if [[ ${OMARCHY_AUTH_PROMPTS_TEST:-} == 1 && -n ${OMARCHY_PRIVILEGE_TEST_ROUTER:-} ]]; then
+  route_reply=$("$OMARCHY_PRIVILEGE_TEST_ROUTER" classify "$@") || route_reply=refuse
+else
+  router_lib=$(dirname "$(readlink -f "$0")")/../lib
+  route_reply=$(/usr/bin/python3 -I -c 'import sys; sys.path.insert(0, sys.argv[1]); from privilege_router import classify; print(classify().value)' "$router_lib") || route_reply=refuse
+fi
+case $route_reply in
+  local) ;;
+  remote)
+    if [[ ${OMARCHY_AUTH_PROMPTS_TEST:-} == 1 && -n ${OMARCHY_PRIVILEGE_TEST_DISPATCHER:-} ]]; then
+      exec "$OMARCHY_PRIVILEGE_TEST_DISPATCHER" "$@"
+    fi
+    echo "pkexec-queued: remote privilege dispatcher is unavailable" >&2
+    exit 69 ;;
+  *) echo "pkexec-queued: remote privilege scope could not be verified" >&2
+     exit 69 ;;
+esac
+
 # Take a turn in the shared queue (security-key ssh logins and other pkexec-queued callers).
 at=$(dirname "$(readlink -f "$0")")/auth-turn
 seq=""

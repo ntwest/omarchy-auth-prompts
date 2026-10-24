@@ -11,6 +11,12 @@ export HOME=$tmp/home; mkdir "$HOME"
 export OMARCHY_AUTH_PROMPTS_TEST=1 OMARCHY_AUTH_PROMPTS_RUNTIME=$tmp/run/omarchy-auth-prompts
 export OMARCHY_AUTH_PROMPTS_STATE=$tmp/state
 unset OMARCHY_AUTH_PROMPTS_NOTIFY OMARCHY_AUTH_PROMPTS_FIDO2_TOKEN OMARCHY_AUTH_TURN_LOG
+unset OMARCHY_PRIVILEGE_TEST_ROUTER OMARCHY_PRIVILEGE_TEST_DISPATCHER
+# Keep wrapper behavior tests independent of this machine's installed privilege state.
+# Lifecycle decisions are covered by tests/test_privilege_maintenance.py fixtures.
+printf '#!/bin/sh\nprintf "local\\n"\n' > "$tmp/local-router"
+chmod +x "$tmp/local-router"
+export OMARCHY_PRIVILEGE_TEST_ROUTER=$tmp/local-router
 fails=0
 check() { if [[ $2 == "$3" ]]; then echo "ok   $1"; else echo "FAIL $1: expected '$3', got '$2'"; fails=$((fails+1)); fi; }
 
@@ -107,6 +113,7 @@ grep -q "^start clicked" "$tmp/log"; check "a cancelled wait never runs pkexec" 
 kill $holder 2>/dev/null; wait $holder 2>/dev/null
 
 # 7. auth-turn missing: the plain flock still serialises.
+# These copied standalone wrappers have no adjacent release lib; use the test-only classifier.
 : > "$tmp/log"
 mkdir "$tmp/solo"; cp "$tool" "$tmp/solo/pkexec-queued"
 FAKE_SLEEP=1 "$tmp/solo/pkexec-queued" fb-first 2>/dev/null & p1=$!
@@ -155,7 +162,6 @@ chmod +x "$tmp/nomark/auth-turn"
 check "mark failure still runs pkexec" "$rc" 0
 grep -q "^start unmarked" "$tmp/log"; check "pkexec ran after the mark failure" "$?" 0
 grep -qx "release 5" "$tmp/nomark/calls"; check "mark failure releases the entry" "$?" 0
-
 # 13. The optional privilege feature classifies before taking the ordinary local turn.  The
 # router test seam exists only under OMARCHY_AUTH_PROMPTS_TEST: production reads the root-owned
 # installed/mode state itself.  Its four outputs are local, remote, refuse, and an invalid
@@ -180,11 +186,11 @@ F
 chmod +x "$tmp/privilege-dispatch"
 export ROUTE_LOG=$tmp/route-log REMOTE_LOG=$tmp/remote-log
 
-# A machine where the feature was never installed preserves the exact local wrapper behavior.
+# A local routing decision preserves the exact local wrapper behavior.
 : > "$tmp/log"
 "$tool" legacy-local 2>/dev/null; rc=$?
-check "never-installed stays local" "$rc" 0
-grep -q "^start legacy-local" "$tmp/log"; check "never-installed runs pkexec" "$?" 0
+check "local classification stays local" "$rc" 0
+grep -q "^start legacy-local" "$tmp/log"; check "local classification runs pkexec" "$?" 0
 
 # Explicitly closed/disabled scope likewise remains local, but the installed router must be
 # consulted rather than inferred from a user-provided route name.
