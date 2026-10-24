@@ -1,4 +1,5 @@
 #include "broker.hpp"
+#include "origin_preflight.hpp"
 #include "protocol.hpp"
 #include "scope.hpp"
 #include "types.hpp"
@@ -41,6 +42,11 @@ using InternalPrepare = privilege::Result<privilege::OwnedJob> (privilege::Broke
     privilege::KernelPeer &, const privilege::PrepareRequest &,
     const privilege::AuthorityInstance &, std::span<const privilege::BrokerLauncherBinding>);
 static_assert(std::is_same_v<decltype(&privilege::Broker::prepare_internal), InternalPrepare>);
+
+using ActivateOriginRoute = privilege::Result<privilege::OriginPreflightLease> (
+    privilege::Broker::*)(privilege::KernelPeer &, const privilege::RouteId &);
+static_assert(std::is_same_v<decltype(&privilege::Broker::activate_origin_route_internal),
+                             ActivateOriginRoute>);
 
 namespace {
 [[nodiscard]] auto fail_child_pidfd_acquisition() -> bool & {
@@ -1191,7 +1197,8 @@ auto wait_for_child(const int child) -> void {
            check(!privilege::sign_origin_attestation(*policy, wrong_caller).has_value(),
                  "origin caller outside enrollment refused before signer") &&
            check(!privilege::sign_origin_attestation(*policy, wrong_key).has_value(),
-                 "origin requester broker outside enrollment refused before signer");
+                 "origin requester broker outside enrollment refused before "
+                 "signer");
 }
 
 [[nodiscard]] auto
@@ -1280,10 +1287,12 @@ origin_signer_matches_fixture(const privilege::Result<privilege::RootPolicy> &po
             "purpose = b'challenge' if request[5] == 1 else b'origin'\n"
             "expected_key = bytes.fromhex(\n"
             "    "
-            "'0000000b7373682d65643235353139000000202122232425262728292a2b2c2d2e2f30313233343536373"
+            "'0000000b7373682d65643235353139000000202122232425262728292a2b2c2d2e2f3"
+            "0313233343536373"
             "8393a3b3c3d3e3f40' if request[5] == 1 else\n"
             "    "
-            "'0000000b7373682d65643235353139000000200102030405060708090a0b0c0d0e0f10111213141516171"
+            "'0000000b7373682d65643235353139000000200102030405060708090a0b0c0d0e0f1"
+            "0111213141516171"
             "8191a"
             "1b1c1d1e1f20')\n"
             "offset = 6\n"
@@ -1304,7 +1313,8 @@ origin_signer_matches_fixture(const privilege::Result<privilege::RootPolicy> &po
             "if offset != len(request) or key != expected_key or "
             "signature != b'fixture-' + purpose + b'-signature:' + record:\n"
             "    sys.exit(64)\n"
-            "sys.stdout.buffer.write(b'PVFY\\x01' + bytes([request[5]]) + len(key).to_bytes(4, "
+            "sys.stdout.buffer.write(b'PVFY\\x01' + bytes([request[5]]) + "
+            "len(key).to_bytes(4, "
             "'big') + key + "
             "len(record).to_bytes(4, 'big') + record)\n";
         const bool files =
@@ -1387,8 +1397,23 @@ origin_signer_matches_fixture(const privilege::Result<privilege::RootPolicy> &po
     const privilege::AuthorityInstance authority{};
     const std::span<const privilege::BrokerLauncherBinding> no_launchers;
     const auto prepared = (*broker)->prepare_internal(*peer, request, authority, no_launchers);
-    return check(!prepared.has_value(),
-                 "internal prepare refuses a local peer without a verified scope and authority");
+    return check(!prepared.has_value(), "internal prepare refuses a local peer "
+                                        "without a verified scope and authority");
+}
+
+[[nodiscard]] auto origin_preflight_refuses_local_peer_before_owner_creation() -> bool {
+    const auto policy = privilege::RootPolicy::create(configuration());
+    auto broker = policy.has_value() ? privilege::Broker::create(*policy)
+                                     : privilege::Result<std::unique_ptr<privilege::Broker>>{
+                                           std::unexpected{privilege::Error::denied}};
+    auto peer = local_kernel_peer();
+    if (!broker.has_value() || !peer.has_value()) {
+        return false;
+    }
+    const auto activated =
+        (*broker)->activate_origin_route_internal(*peer, route_id(std::byte{0x01}));
+    return check(!activated.has_value() && activated.error() == privilege::Error::denied,
+                 "origin preflight refuses local peers before creating an owner or job");
 }
 } // namespace
 
@@ -1402,6 +1427,7 @@ auto main() -> int {
                    broker_reclaims_routes_and_refuses_privileged_operations() &&
                    broker_scope_launch_refuses_without_root_scope_environment() &&
                    internal_prepare_refuses_unverified_local_caller() &&
+                   origin_preflight_refuses_local_peer_before_owner_creation() &&
                    target_challenge_signing_is_policy_bound() &&
                    origin_attestation_signing_is_policy_bound() &&
                    target_challenge_signer_isolated_fixture()

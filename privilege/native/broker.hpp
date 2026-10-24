@@ -18,6 +18,14 @@
 namespace omarchy::privilege {
 
 class Launcher;
+class OriginPreflightState;
+class OriginPreflightClock;
+class OriginAttestationVerifier;
+class OriginPreflightPeerClassifier;
+struct OriginPreflight;
+struct OriginPreflightLease;
+struct VerifiedOriginPreflight;
+struct OriginAttestation;
 
 // Borrowed only for a single broker admission call. The root service owns every Launcher for the
 // whole call, and this object deliberately stores no launcher pointer beyond that call.
@@ -175,7 +183,7 @@ class Broker final {
     auto operator=(const Broker &) -> Broker & = delete;
     Broker(Broker &&) = delete;
     auto operator=(Broker &&) -> Broker & = delete;
-    ~Broker() = default;
+    ~Broker();
 
     [[nodiscard]] auto handle(KernelPeer &peer, const Request &request) -> Result<Response>;
 
@@ -185,6 +193,19 @@ class Broker final {
                                         const AuthorityInstance &instance,
                                         std::span<const BrokerLauncherBinding> launchers)
         -> Result<OwnedJob>;
+
+    // Target-only admission, called after the target captures the actual remote requester peer.
+    // None of these methods is a PRPC operation. The claim is consumed before a later version 2
+    // launcher may create an owner or job.
+    [[nodiscard]] auto activate_origin_route_internal(KernelPeer &peer, const RouteId &route_id)
+        -> Result<OriginPreflightLease>;
+    [[nodiscard]] auto issue_origin_preflight_internal(KernelPeer &peer,
+                                                       const RequestId &request_id,
+                                                       const ChallengeDigest &invocation_digest)
+        -> Result<OriginPreflight>;
+    [[nodiscard]] auto claim_origin_preflight_internal(KernelPeer &peer,
+                                                       const OriginAttestation &attestation)
+        -> Result<VerifiedOriginPreflight>;
 
     // Root-internal lifecycle boundary. The server invokes it only after the caller's local
     // peer proves ownership of the route lease; it cancels uncommitted jobs before closing scope.
@@ -200,12 +221,15 @@ class Broker final {
         Scope scope;
     };
 
+    struct OriginPreflightRuntime;
+
     auto discard_expired(std::chrono::steady_clock::time_point now) -> void;
     [[nodiscard]] auto retire_pending(std::span<const BrokerLauncherBinding> launchers,
                                       std::chrono::steady_clock::time_point now) -> Result<void>;
     [[nodiscard]] auto cancel_route_pending(const RouteId &route_id,
                                             std::span<const BrokerLauncherBinding> launchers)
         -> Result<void>;
+    [[nodiscard]] auto close_origin_route_if_active(const RouteId &route_id) -> Result<void>;
     [[nodiscard]] auto open(KernelPeer &peer, const OpenRequest &request) -> Result<Response>;
     [[nodiscard]] auto launch(KernelPeer &peer, const LaunchRequest &request) -> Result<Response>;
     [[nodiscard]] auto close(KernelPeer &peer, const CloseRequest &request) -> Result<Response>;
@@ -215,6 +239,7 @@ class Broker final {
     std::mutex mutex_;
     std::map<std::array<std::byte, 16>, RouteLease> leases_;
     std::map<std::array<std::byte, 16>, PendingAdmission> pending_requests_;
+    std::unique_ptr<OriginPreflightRuntime> origin_preflight_;
 };
 
 struct OriginAttestation final {
