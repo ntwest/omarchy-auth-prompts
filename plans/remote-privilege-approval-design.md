@@ -7,7 +7,7 @@ status: draft
 
 Add a separate, opt-in privilege approval service. A root-owned broker on the execution machine prepares one invocation. The owner approves that invocation with a PIN and touch on the machine where they are sitting. The broker then runs stock `pkexec` as `ntw` and answers only its own process's polkit challenge. Local authentication keeps its existing path.
 
-The owner approved this direction, all four routes, interchangeable keys and a third popup accent. This document is the proposed design for review. No implementation, new credential, service, PAM change or root authorization policy has been installed for this feature. The deployed SSH and popup release remains `7398bbd`.
+The owner approved this direction, all four routes, interchangeable keys and a third popup accent. This document is the proposed design for review. Inactive source and tests exist, but no new credential, service, PAM change or root authorization policy has been installed for this feature. The deployed SSH and popup release remains `7398bbd`.
 
 The [implementation plan](../docs/superpowers/plans/2026-10-23-remote-privilege-approval.md) turns this design into build tasks.
 
@@ -275,6 +275,38 @@ The target keeps bounded, root-owned outcome records sufficient to recover commi
 Another `ntw` process on the same enrolled requester machine may retrieve the result after the original command or shell exits, using the full request ID. The requester broker checks the new process's kernel credentials and local scope against its durable submission record and enrollment. It signs a recovery proof with its enrolled machine identity. The target checks that proof against the pinned requester broker and returns a signed result. The client verifies the target signature against its enrolled pin and matches the request ID, route, nonce, and challenge digest. A failed check leaves the outcome unknown. Possessing the request ID on another machine or account does not grant recovery.
 
 ## Share the layout and distinguish the approval type
+
+### Admit a popup only through the seat broker
+
+The seat’s root broker owns every privilege PIN reply endpoint. A user process cannot choose where a PIN goes.
+
+Before opening a card, the broker verifies the target’s signed challenge, the requester’s origin proof, the enrolled route, the selected key, the exact invocation, and the seat’s unlocked state. It derives the displayed card from those fields. It also confirms that its reply endpoint is bound and live.
+
+The broker creates a versioned canonical card record from the verified request. The record contains the requester, target, seat, account names, selected key, target boot identity, signed remaining lifetime, and raw length-prefixed arguments.
+
+A fixed numbered-argument renderer builds the command view from those bytes. The broker hashes the record in a separate domain and signs a one-use UI admission containing that digest. Dynamic countdown text comes from the verified admission expiry. Caller-supplied display text has no authority.
+
+The admission uses a signature namespace separate from challenges, seat observations, and hardware approvals. Its signed record binds the request ID, challenge digest, reply endpoint identity, root receiver UID, PID, start identity, seat identity, selected key, expiry, and a fresh nonce.
+
+The admission expires within two seconds on the seat’s monotonic clock. Shell IPC accepts only the raw signed envelope. A fixed installed verifier checks the enrolled seat-broker signature, canonical card digest, and every endpoint field before the shell shows PIN input. Caller-supplied `verified` and `ready` flags grant nothing.
+
+The fixed installed popup reply helper checks the root receiver’s Unix peer credentials, process start identity, and admission before sending a PIN. The broker accepts one reply for the admitted request, consumes its nonce, and gives PIN data only to its own one-use signer.
+
+A user-owned adapter may request a card and observe cancellation. It never receives the PIN or holds the reply socket. The shell refuses an absent, stale, reused, or mismatched admission before showing a PIN field. The broker closes the reply endpoint and revokes the admission on cancellation, lock, disconnect, signing completion, or expiry.
+
+The seat broker exposes an `admit_popup` local operation. The caller supplies the canonical target challenge, origin proof, and route handle. It does not supply an authoritative card or reply address.
+
+The broker verifies those inputs and the local seat. It binds its own one-request root listener, then returns the card and detached admission signature. `cancel_popup` revokes that admission.
+
+The installed verifier at `/usr/libexec/omarchy-privilege/privilege-popup-verify` reads one raw envelope. After successful validation, it returns one normalized envelope. The shell feeds only that output to its card model.
+
+The installed reply helper at `/usr/libexec/omarchy-privilege/privilege-popup-reply` sends one bounded reply to the root listener. The broker rechecks the nonce and expiry when it receives that reply.
+
+Later UI phases come from the admitted shell’s own submission and timer, or from a new broker-signed state record for the same request. An unverified IPC `update` cannot reopen PIN input or change the displayed command, seat, key, or deadline. The broker does not issue a second PIN claim for the same admission.
+
+This boundary does not isolate a hostile process sharing the owner’s unlocked desktop account. It prevents an arbitrary same-account IPC caller from substituting a PIN destination or displaying a privilege card without a root-issued admission.
+
+The current inactive popup adapter uses a user-owned reply socket and sets `ready: false`. It cannot be enabled until the root-owned endpoint and admission checks replace that path. An inactive root seat admission service object exists in source, but no production seat listener or UI-admission operation is installed.
 
 SSH and remote privilege approvals use the same visual order and spacing. Local privilege retains its existing accent, SSH retains its current accent, and remote privilege gets a third configurable accent, initially amber. Theme overrides must keep text legible and the three types distinguishable. Headings and text carry the distinction without relying on colour.
 

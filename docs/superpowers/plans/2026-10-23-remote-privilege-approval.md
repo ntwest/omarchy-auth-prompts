@@ -269,7 +269,29 @@ assert seat.checks["one_pin_claim_one_signature"]
 
 ### Task 7: Add the shared-layout remote privilege popup
 
-**Files:** Create `ssh-askpass/plugin/PrivilegeModel.js`, `ssh-askpass/plugin/PrivilegeCard.qml` and `ssh-askpass/plugin/test-privilege-model.js`. Modify `ssh-askpass/plugin/shell.qml`, `ssh-askpass/plugin/AskpassModel.js`, `lib/askpass.py`, `lib/privilege_seat.py`, `tests/test_privilege_ui.py` and the JS test target.
+The seat broker must own the PIN reply endpoint before this task enables input. Add a separate signed, one-use UI admission record. It binds the canonical card, verified target challenge, requester proof, root reply endpoint, receiver UID/PID/start, seat, key, and a deadline of at most two seconds.
+
+Shell IPC accepts only the raw signed envelope. A fixed installed verifier checks the enrolled seat-broker signature and every bound field before showing PIN input. A caller-supplied `ready` value is ignored.
+
+The installed reply helper checks the root endpoint’s peer identity before sending a PIN. The broker accepts one reply, consumes the nonce, and gives the PIN only to its own one-use signer. A user-owned popup adapter must never receive the PIN.
+
+Preserve the inactive `ready: false` state until replay, forged-card, substituted-endpoint, lock, and expiry tests pass.
+
+The seat broker’s local IPC operation is `admit_popup`. Its request contains the canonical target challenge, requester-origin proof, and route handle. It does not contain an authoritative card or reply address.
+
+The broker verifies those inputs and the local seat. It creates its own one-request root reply listener, derives the versioned canonical card record, and returns the card, detached admission record, and signature. The signed admission identifies the listener and receiver.
+
+A separate `cancel_popup` operation revokes that request. A later `claim_pin` arrives only over the root listener. It consumes the nonce once and passes a bounded mutable PIN buffer to the owned signer. The broker never sends that buffer back over `admit_popup`.
+
+Install a root-owned verifier executable at `/usr/libexec/omarchy-privilege/privilege-popup-verify`. The QML shell starts that exact executable with no caller-selected arguments. It writes one bounded raw signed envelope to stdin and waits for exit zero plus one canonical normalized envelope on stdout.
+
+Only that output may enter `TransportModel.transition`. A failure, extra output, or timeout closes the card. The verifier checks the enrolled broker pin, canonical card digest and signature, expiry, request binding, and root receiver UID/PID/start. It never accepts caller-provided `verified` or `ready` claims.
+
+The shell’s IPC method may receive an envelope from any same-UID caller. Tests must inject forged JSON with both flags set and prove that no PIN field appears. They must also test verifier timeout, malformed output, and a substituted executable path.
+
+Keep `/usr/libexec/omarchy-privilege/privilege-popup-reply` fixed and root-owned. It verifies the root listener’s live peer identity before sending one reply. The broker rechecks the nonce and deadline on receipt.
+
+**Files:** Complete `ssh-askpass/privilege-plugin/shell.qml`, `ssh-askpass/privilege-plugin/TransportModel.js`, `ssh-askpass/privilege-plugin/PrivilegeModel.js`, `lib/privilege_popup_adapter.py`, `privilege/native/seat_popup_service.*`, the fixed root-owned verifier and reply helpers, `lib/privilege_install.py`, and their tests. Preserve the shared layout in `ssh-askpass/plugin/PrivilegeModel.js`, `ssh-askpass/plugin/PrivilegeCard.qml`, `ssh-askpass/plugin/shell.qml` and `ssh-askpass/plugin/AskpassModel.js`.
 
 **Interfaces:** Produce `PrivilegeModel.validate(payload)`, `PrivilegeModel.rows(payload)` and `PrivilegeModel.afterSubmit(payload)`. The separate `privilege-seat` endpoint reports the exact shared-contract capability. Controller input comes only from a verified Task 4 challenge and its request-specific cleanup channel.
 
