@@ -491,7 +491,7 @@ auto append_array(std::vector<std::uint8_t> &data, const auto &value) -> void {
     }
     const auto child_pid = take_u32(data, offset);
     const auto child_start = take_u64(data, offset);
-    if (!child_pid.has_value() || !child_start.has_value() || offset != data.size() - 4U) {
+    if (!child_pid.has_value() || !child_start.has_value()) {
         return std::unexpected{Error::unknown_execution_outcome};
     }
     const CommittedChildIdentity child{
@@ -503,6 +503,9 @@ auto append_array(std::vector<std::uint8_t> &data, const auto &value) -> void {
         return std::unexpected{Error::unknown_execution_outcome};
     }
     if (trailing == 12U) {
+        if (offset != data.size() - 4U) {
+            return std::unexpected{Error::unknown_execution_outcome};
+        }
         record.committed_child = child;
         return {};
     }

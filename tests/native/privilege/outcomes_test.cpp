@@ -914,6 +914,10 @@ enum class CrashStage { prepared, committed, executed };
     store->reset();
     std::this_thread::sleep_for(std::chrono::milliseconds{5});
     auto live_restart = privilege::OutcomeStore::open(retained_root, policy);
+    const auto reopened_committed =
+        live_restart.has_value()
+            ? (*live_restart)->query(committed_id)
+            : privilege::Result<privilege::ExecutionResult>{std::unexpected{live_restart.error()}};
     const auto live_full = live_restart.has_value()
                                ? (*live_restart)->record_prepared(next_id)
                                : privilege::Result<void>{std::unexpected{live_restart.error()}};
@@ -928,9 +932,10 @@ enum class CrashStage { prepared, committed, executed };
     const auto reclaimed = dead_restart.has_value()
                                ? (*dead_restart)->record_prepared(next_id)
                                : privilege::Result<void>{std::unexpected{dead_restart.error()}};
-    return nobackup && !live_full.has_value() &&
-           live_full.error() == privilege::Error::unavailable && released && child_exited &&
-           reclaimed.has_value();
+    return nobackup && reopened_committed.has_value() &&
+           std::holds_alternative<privilege::Committed>(reopened_committed->outcome) &&
+           !live_full.has_value() && live_full.error() == privilege::Error::unavailable &&
+           released && child_exited && reclaimed.has_value();
 }
 
 [[nodiscard]] auto pid_reuse_retention_case(const std::filesystem::path &root) -> bool {
