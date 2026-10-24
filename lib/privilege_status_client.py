@@ -12,7 +12,6 @@ from privilege_status import (
     RecoveredStatus,
     SignedStatusEnvelope,
     StatusRecoveryVerifier,
-    StatusSignaturePurpose,
     encode_status_proof,
 )
 
@@ -38,12 +37,10 @@ class StatusExchange(Protocol):
 
 
 class RequesterStatusSigner(Protocol):
-    """Root requester broker signs only the dedicated PST recovery namespace."""
+    """Root requester broker issues one proof for one verified target challenge."""
 
-    def __call__(
-        self, record: bytes, purpose: StatusSignaturePurpose
-    ) -> object:
-        """Return the exact record with its native broker signature."""
+    def __call__(self, target_challenge: SignedStatusEnvelope) -> object:
+        """Return the requester proof after checking the signed target challenge."""
         ...
 
 
@@ -76,7 +73,7 @@ class StatusRecoveryClient:
             if challenge is None:
                 return self._verifier.unknown()
             proof = encode_status_proof(challenge)
-            signed = self._signer(proof, StatusSignaturePurpose.RECOVERY_STATUS_V1)
+            signed = self._signer(issued.challenge)
             if (
                 not isinstance(signed, SignedStatusEnvelope)
                 or signed.record != proof

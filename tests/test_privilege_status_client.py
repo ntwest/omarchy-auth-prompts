@@ -14,6 +14,7 @@ from privilege_status import (
     StatusSignaturePurpose,
     VerifiedStatusRecord,
     encode_status_challenge,
+    encode_status_proof,
 )
 from privilege_status_client import StatusRecoveryClient
 from privilege_status_wire import (
@@ -59,7 +60,6 @@ def _recovery() -> StatusRecoveryVerifier:
         route_id=_ROUTE,
         requester_broker=_REQUESTER,
         requester_uid=1000,
-        target_boot_identity=bytes(range(32)),
         policy_generation=7,
     )
     return StatusRecoveryVerifier(enrollment=enrollment, native_verify=_verify)
@@ -77,11 +77,24 @@ class _Exchange:
 
 @dataclass
 class _Signer:
-    calls: list[tuple[bytes, StatusSignaturePurpose]] = field(default_factory=list)
+    calls: list[SignedStatusEnvelope] = field(default_factory=list)
 
-    def __call__(self, record: bytes, purpose: StatusSignaturePurpose) -> SignedStatusEnvelope:
-        self.calls.append((record, purpose))
-        return SignedStatusEnvelope(record, b"requester-signature")
+    def __call__(self, target_challenge: SignedStatusEnvelope) -> SignedStatusEnvelope:
+        self.calls.append(target_challenge)
+        verified = StatusRecoveryVerifier(
+            enrollment=StatusChallengeEnrollment(
+                target_broker=_TARGET,
+                route_id=_ROUTE,
+                requester_broker=_REQUESTER,
+                requester_uid=1000,
+                policy_generation=7,
+            ),
+            native_verify=_verify,
+        ).verify_challenge(
+            target_challenge, broker_pin=_TARGET, request_id=_REQUEST
+        )
+        assert verified is not None
+        return SignedStatusEnvelope(encode_status_proof(verified), b"requester-signature")
 
 
 def test_client_issues_then_answers_once_with_exact_signed_proof() -> None:
@@ -117,7 +130,7 @@ def test_client_issues_then_answers_once_with_exact_signed_proof() -> None:
     assert result.kind is RecoveryStatusKind.COMMITTED
     assert result.authenticated
     assert len(exchange.requests) == 2
-    assert signer.calls[0][1] is StatusSignaturePurpose.RECOVERY_STATUS_V1
+    assert signer.calls == [SignedStatusEnvelope(challenge, b"target-signature")]
     assert isinstance(decode_status_wire_request(exchange.requests[1]), StatusAnswerRequest)
     assert decode_status_wire_request(exchange.requests[0]) == StatusIssueRequest(_REQUEST)
 
@@ -145,8 +158,8 @@ def test_signer_substitution_stops_before_answer() -> None:
         ]
     )
 
-    def substituted(record: bytes, purpose: StatusSignaturePurpose) -> SignedStatusEnvelope:
-        return SignedStatusEnvelope(record + b"x", b"requester-signature")
+    def substituted(target_challenge: SignedStatusEnvelope) -> SignedStatusEnvelope:
+        return SignedStatusEnvelope(target_challenge.record + b"x", b"requester-signature")
 
     result = StatusRecoveryClient(_recovery(), exchange, substituted).recover(
         request_id=_REQUEST, broker_pin=_TARGET

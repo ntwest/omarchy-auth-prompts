@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING
 import pytest
 from privilege_protocol import PublicKey
 from privilege_status import (
+    RecoveredStatus,
     RecoveryStatusKind,
     SignedStatusEnvelope,
     StatusChallengeEnrollment,
@@ -50,7 +51,6 @@ def _enrollment() -> StatusChallengeEnrollment:
         route_id=_ROUTE,
         requester_broker=_REQUESTER,
         requester_uid=1000,
-        target_boot_identity=_BOOT,
         policy_generation=7,
         maximum_response_deadline_ns=600_000_000_000,
     )
@@ -164,7 +164,6 @@ def _too_short_deadline() -> bytes:
     ("record_factory", "maximum_deadline"),
     [
         (lambda: _changed_challenge(route_id=b"x" * 16), 600_000_000_000),
-        (lambda: _changed_challenge(target_boot_identity=b"x" * 32), 600_000_000_000),
         (lambda: _changed_challenge(policy_generation=8), 600_000_000_000),
         (lambda: _changed_challenge(target_broker=b"other-target"), 600_000_000_000),
         (lambda: _changed_challenge(requester_broker=b"other-requester"), 600_000_000_000),
@@ -181,7 +180,6 @@ def test_challenge_enrollment_mismatch_is_refused(
         route_id=_ROUTE,
         requester_broker=_REQUESTER,
         requester_uid=1000,
-        target_boot_identity=_BOOT,
         policy_generation=7,
         maximum_response_deadline_ns=maximum_deadline,
     )
@@ -193,6 +191,55 @@ def test_challenge_enrollment_mismatch_is_refused(
         )
         is None
     )
+
+
+def test_signed_current_boot_identity_is_accepted_after_reboot() -> None:
+    verifier = _verifier(_NativeVerifier())
+    rebooted = _changed_challenge(target_boot_identity=b"rebooted-target-boot-identity-00")
+
+    challenge = verifier.verify_challenge(
+        _challenge_envelope(rebooted), broker_pin=_TARGET, request_id=_REQUEST
+    )
+
+    assert challenge is not None
+    assert challenge.record.target_boot_identity == b"rebooted-target-boot-identity-00"
+    outcome = encode_status_outcome(challenge=challenge, kind=RecoveryStatusKind.EXITED, code=0)
+    assert verifier.verify_outcome(SignedStatusEnvelope(outcome, b"outcome"), challenge=challenge) == (
+        RecoveredStatus(RecoveryStatusKind.EXITED, 0, True)
+    )
+
+
+def test_zero_boot_identity_is_refused_even_when_the_target_signature_verifies() -> None:
+    verifier = _verifier(_NativeVerifier())
+    zero_boot = _changed_challenge(target_boot_identity=bytes(32))
+
+    assert (
+        verifier.verify_challenge(
+            _challenge_envelope(zero_boot), broker_pin=_TARGET, request_id=_REQUEST
+        )
+        is None
+    )
+
+
+def test_terminal_outcome_from_an_old_boot_cannot_answer_a_rebooted_challenge() -> None:
+    verifier = _verifier(_NativeVerifier())
+    old_challenge = verifier.verify_challenge(
+        _challenge_envelope(), broker_pin=_TARGET, request_id=_REQUEST
+    )
+    rebooted_challenge = verifier.verify_challenge(
+        _challenge_envelope(_changed_challenge(target_boot_identity=b"rebooted-target-boot-identity-00")),
+        broker_pin=_TARGET,
+        request_id=_REQUEST,
+    )
+    assert old_challenge is not None
+    assert rebooted_challenge is not None
+    old_terminal = encode_status_outcome(
+        challenge=old_challenge, kind=RecoveryStatusKind.NOT_STARTED
+    )
+
+    assert verifier.verify_outcome(
+        SignedStatusEnvelope(old_terminal, b"outcome"), challenge=rebooted_challenge
+    ) == verifier.unknown()
 
 
 def test_wrong_pin_or_native_substitution_refuses_the_challenge() -> None:
@@ -335,7 +382,6 @@ def test_expired_or_saturated_challenge_cannot_stay_pending_or_accept_an_outcome
         route_id=_ROUTE,
         requester_broker=_REQUESTER,
         requester_uid=1000,
-        target_boot_identity=_BOOT,
         policy_generation=7,
         maximum_pending=1,
     )

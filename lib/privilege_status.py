@@ -90,13 +90,18 @@ class _MonotonicClock:
 
 @dataclass(frozen=True, slots=True)
 class StatusChallengeEnrollment:
-    """Root-enrolled constraints for one target's recovery-status records."""
+    """Root-enrolled stable constraints for one target's recovery-status records.
+
+    The signed broker key is stable across a reboot. The target boot identity is
+    not enrolled here because each signed challenge supplies its current value.
+    A terminal outcome remains bound to that exact challenge. A committed result
+    remains conservative and this verifier never retries an invocation.
+    """
 
     target_broker: PublicKey
     route_id: bytes
     requester_broker: bytes
     requester_uid: int
-    target_boot_identity: bytes
     policy_generation: int
     maximum_response_deadline_ns: int = _MAX_RESPONSE_DEADLINE_NS
     maximum_pending: int = _MAX_PENDING_CHALLENGES
@@ -107,7 +112,6 @@ class StatusChallengeEnrollment:
             or len(self.route_id) != 16
             or not self.requester_broker
             or self.requester_uid <= 0
-            or len(self.target_boot_identity) != _BOOT_IDENTITY_BYTES
             or self.policy_generation < 0
             or not 0 < self.maximum_response_deadline_ns <= _MAX_RESPONSE_DEADLINE_NS
             or not 0 < self.maximum_pending <= _MAX_PENDING_CHALLENGES
@@ -523,7 +527,8 @@ class StatusRecoveryVerifier:
         enrollment = self._enrollment
         return (
             record.route_id == enrollment.route_id
-            and record.target_boot_identity == enrollment.target_boot_identity
+            and len(record.target_boot_identity) == _BOOT_IDENTITY_BYTES
+            and any(record.target_boot_identity)
             and record.policy_generation == enrollment.policy_generation
             and record.target_broker == enrollment.target_broker.value
             and record.requester_broker == enrollment.requester_broker
