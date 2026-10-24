@@ -22,8 +22,26 @@ namespace ipc = omarchy::panel_ipc;
 
 namespace {
 constexpr int child_socket{3};
+constexpr int witness_socket{4};
 
-[[nodiscard]] auto send_with_unexpected_rights(ipc::Bytes frame) -> bool {
+[[nodiscard]] auto inherit_descriptor(const int source, const int target) -> bool {
+    if (source != target && ::dup2(source, target) != target) {
+        return false;
+    }
+    if (source != target) {
+        (void)::close(source);
+    }
+    const int flags = ::fcntl(target, F_GETFD);
+    return flags >= 0 && ::fcntl(target, F_SETFD,
+                                 static_cast<int>(static_cast<unsigned int>(flags) &
+                                                  ~static_cast<unsigned int>(FD_CLOEXEC))) == 0;
+}
+
+[[nodiscard]] auto send_with_unexpected_rights(ipc::Bytes frame, const std::size_t rights_count)
+    -> bool {
+    if (rights_count != 1U && rights_count != 8U) {
+        return false;
+    }
     std::array<int, 8> rights{};
     rights.fill(child_socket);
     alignas(cmsghdr) std::array<char, CMSG_SPACE(sizeof(rights))> control{};
@@ -32,16 +50,16 @@ constexpr int child_socket{3};
     message.msg_iov = &vector;
     message.msg_iovlen = 1U;
     message.msg_control = control.data();
-    message.msg_controllen = control.size();
+    message.msg_controllen = CMSG_SPACE(rights_count * sizeof(int));
     auto *entry = CMSG_FIRSTHDR(&message);
     if (entry == nullptr) {
         return false;
     }
     entry->cmsg_level = SOL_SOCKET;
     entry->cmsg_type = SCM_RIGHTS;
-    entry->cmsg_len = CMSG_LEN(sizeof(rights));
-    // INVARIANT: CMSG_SPACE(sizeof(rights)) reserves enough aligned ancillary bytes.
-    std::memcpy(CMSG_DATA(entry), rights.data(), sizeof(rights));
+    entry->cmsg_len = CMSG_LEN(rights_count * sizeof(int));
+    // INVARIANT: rights_count is bounded by the control array's eight-descriptor capacity.
+    std::memcpy(CMSG_DATA(entry), rights.data(), rights_count * sizeof(int));
     return ::sendmsg(child_socket, &message, MSG_NOSIGNAL) == static_cast<ssize_t>(frame.size());
 }
 
@@ -72,8 +90,8 @@ constexpr int child_socket{3};
     if (!encoded.has_value()) {
         return false;
     }
-    if (mode == "ancillary") {
-        if (!send_with_unexpected_rights(*encoded)) {
+    if (mode == "ancillary-one" || mode == "ancillary-truncated") {
+        if (!send_with_unexpected_rights(*encoded, mode == "ancillary-one" ? 1U : 8U)) {
             return false;
         }
     } else {
@@ -121,13 +139,18 @@ auto child_main(const std::string_view mode, const int parent_pid, const int par
     if (mode == "grandchild") {
         return send_from_grandchild(reply) ? 0 : 1;
     }
-    if (mode == "oversized" || mode == "truncated" || mode == "ancillary") {
+    if (mode == "oversized" || mode == "truncated" || mode == "ancillary-one" ||
+        mode == "ancillary-truncated") {
         return send_invalid_frame(mode, reply) ? 0 : 1;
     }
     if (!ipc::send_reply(child_socket, *parent, reply, 3'000).has_value()) {
         return 1;
     }
     if (mode == "late-exit") {
+        const char acknowledged{'A'};
+        if (::send(witness_socket, &acknowledged, 1U, MSG_NOSIGNAL) != 1) {
+            return 1;
+        }
         ::usleep(700'000U);
     }
     if (mode == "extra") {
@@ -154,8 +177,14 @@ auto child_main(const std::string_view mode, const int parent_pid, const int par
 
 [[nodiscard]] auto run_session(const std::string_view mode) -> bool {
     std::array<int, 2> sockets{-1, -1};
+    std::array<int, 2> witness{-1, -1};
     if (::socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sockets.data()) != 0 ||
         !ipc::enable_peer_capture(sockets[0]).has_value()) {
+        return false;
+    }
+    if (::socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, witness.data()) != 0) {
+        (void)::close(sockets[0]);
+        (void)::close(sockets[1]);
         return false;
     }
     const int parent_pid = ::getpid();
@@ -163,16 +192,9 @@ auto child_main(const std::string_view mode, const int parent_pid, const int par
     const pid_t child = ::fork();
     if (child == 0) {
         (void)::close(sockets[0]);
-        if (sockets[1] != child_socket && ::dup2(sockets[1], child_socket) != child_socket) {
-            _exit(1);
-        }
-        if (sockets[1] != child_socket) {
-            (void)::close(sockets[1]);
-        }
-        const int flags = ::fcntl(child_socket, F_GETFD);
-        if (flags < 0 || ::fcntl(child_socket, F_SETFD,
-                                 static_cast<int>(static_cast<unsigned int>(flags) &
-                                                  ~static_cast<unsigned int>(FD_CLOEXEC))) != 0) {
+        (void)::close(witness[0]);
+        if (!inherit_descriptor(sockets[1], child_socket) ||
+            !inherit_descriptor(witness[1], witness_socket)) {
             _exit(1);
         }
         std::string pid = std::to_string(parent_pid);
@@ -190,8 +212,10 @@ auto child_main(const std::string_view mode, const int parent_pid, const int par
         _exit(1);
     }
     (void)::close(sockets[1]);
+    (void)::close(witness[1]);
     if (child < 0) {
         (void)::close(sockets[0]);
+        (void)::close(witness[0]);
         return false;
     }
     const auto expected_uid = static_cast<uid_t>(parent_uid + (mode == "wrong-uid" ? 1 : 0));
@@ -212,6 +236,11 @@ auto child_main(const std::string_view mode, const int parent_pid, const int par
         }
     }
     (void)::close(sockets[0]);
+    if (mode == "late-exit") {
+        char acknowledged{};
+        passed = passed && ::recv(witness[0], &acknowledged, 1U, 0) == 1 && acknowledged == 'A';
+    }
+    (void)::close(witness[0]);
     if (!passed || (mode != "pin" && mode != "cancel")) {
         (void)::waitpid(child, nullptr, 0);
     }
@@ -238,7 +267,8 @@ auto main(const int argc, char *argv[]) -> int {
              "late-exit",
              "oversized",
              "truncated",
-             "ancillary",
+             "ancillary-one",
+             "ancillary-truncated",
          }) {
         if (!run_session(mode)) {
             std::cerr << "panel IPC session failed: " << mode << '\n';
