@@ -314,6 +314,72 @@ auto approval_for(const privilege::Challenge &challenge, privilege::Bytes signat
     };
 }
 
+auto signed_approval(const privilege::Challenge &challenge)
+    -> privilege::Result<privilege::Approval> {
+    const auto record = privilege::approval_record_for_challenge(challenge);
+    const auto frame = record.has_value()
+                           ? privilege::encode_approval_record(*record)
+                           : privilege::Result<privilege::Bytes>{std::unexpected{record.error()}};
+    if (!frame.has_value()) {
+        return std::unexpected{frame.error()};
+    }
+    auto signature = proof_signature(*frame);
+    if (!signature.has_value()) {
+        return std::unexpected{signature.error()};
+    }
+    return approval_for(challenge, std::move(*signature));
+}
+
+auto approval_mutations_rejected(const privilege::Challenge &challenge,
+                                 const privilege::Route &route,
+                                 const privilege::ByteView public_key,
+                                 const std::chrono::steady_clock::time_point deadline) -> bool {
+    const auto approval = signed_approval(challenge);
+    if (!approval.has_value()) {
+        return false;
+    }
+    auto changed_digest = *approval;
+    changed_digest.challenge_digest.value.front() ^= std::byte{0x01};
+    auto changed_request = *approval;
+    changed_request.request_id.value.front() ^= std::byte{0x01};
+    auto changed_route = *approval;
+    changed_route.route_id.value.front() ^= std::byte{0x01};
+    auto changed_nonce = *approval;
+    changed_nonce.nonce.value.front() ^= std::byte{0x01};
+    auto changed_key = *approval;
+    changed_key.selected_key.value.front() ^= std::byte{0x01};
+    auto reused_challenge = challenge;
+    reused_challenge.nonce.value.front() ^= std::byte{0x01};
+    return !privilege::OfflineApprovalVerifier::verify(challenge, changed_digest, public_key, route,
+                                                       deadline)
+                .has_value() &&
+           !privilege::OfflineApprovalVerifier::verify(challenge, changed_request, public_key,
+                                                       route, deadline)
+                .has_value() &&
+           !privilege::OfflineApprovalVerifier::verify(challenge, changed_route, public_key, route,
+                                                       deadline)
+                .has_value() &&
+           !privilege::OfflineApprovalVerifier::verify(challenge, changed_nonce, public_key, route,
+                                                       deadline)
+                .has_value() &&
+           !privilege::OfflineApprovalVerifier::verify(challenge, changed_key, public_key, route,
+                                                       deadline)
+                .has_value() &&
+           !privilege::OfflineApprovalVerifier::verify(reused_challenge, *approval, public_key,
+                                                       route, deadline)
+                .has_value();
+}
+
+auto prepared_approval_mutations_rejected(privilege::Launcher &launcher,
+                                          const privilege::OwnedJob &job,
+                                          const privilege::Route &route,
+                                          const privilege::ByteView public_key) -> bool {
+    const auto challenge = launcher.approval_challenge(job.request_id);
+    const auto deadline = launcher.target_deadline(job.request_id);
+    return challenge.has_value() && deadline.has_value() &&
+           approval_mutations_rejected(*challenge, route, public_key, *deadline);
+}
+
 auto verified_receipt(privilege::Launcher &launcher, const privilege::OwnedJob &job,
                       const privilege::Route &route, const privilege::ByteView public_key)
     -> privilege::Result<privilege::ApprovalReceipt> {
@@ -323,22 +389,7 @@ auto verified_receipt(privilege::Launcher &launcher, const privilege::OwnedJob &
         std::cerr << "authority stage=receipt_context\n";
         return std::unexpected{privilege::Error::denied};
     }
-    const auto record = privilege::approval_record_for_challenge(*challenge);
-    const auto frame = record.has_value()
-                           ? privilege::encode_approval_record(*record)
-                           : privilege::Result<privilege::Bytes>{std::unexpected{record.error()}};
-    if (!frame.has_value()) {
-        std::cerr << "authority stage=receipt_encode error=" << static_cast<int>(frame.error())
-                  << '\n';
-        return std::unexpected{frame.error()};
-    }
-    auto signature = proof_signature(*frame);
-    if (!signature.has_value()) {
-        std::cerr << "authority stage=receipt_sign error=" << static_cast<int>(signature.error())
-                  << '\n';
-        return std::unexpected{signature.error()};
-    }
-    const auto approval = approval_for(*challenge, std::move(*signature));
+    const auto approval = signed_approval(*challenge);
     auto receipt =
         approval.has_value()
             ? privilege::OfflineApprovalVerifier::verify(*challenge, *approval, public_key, route,
@@ -1254,6 +1305,10 @@ auto run_with_launcher(privilege::Launcher &launcher, const privilege::Authority
     auto job = launcher.prepare_job(*invocation, scope, request_id);
     if (!job.has_value()) {
         std::cerr << "authority stage=prepare error=" << static_cast<int>(job.error()) << '\n';
+        return 1;
+    }
+    if (!check(prepared_approval_mutations_rejected(launcher, *job, route, public_key),
+               "mutated_or_reused_approval_refused_before_commit")) {
         return 1;
     }
     auto receipt = verified_receipt(launcher, *job, route, public_key);
