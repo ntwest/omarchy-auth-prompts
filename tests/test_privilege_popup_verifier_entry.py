@@ -5,7 +5,9 @@ from __future__ import annotations
 import base64
 import io
 import json
+import subprocess
 from dataclasses import dataclass
+from pathlib import Path
 
 import privilege_popup_admission_wire as admission_wire
 import privilege_popup_card_wire as card_wire
@@ -224,13 +226,14 @@ def test_entrypoint_normalizes_only_one_verified_root_bound_open_card() -> None:
         },
         "card": {
             "capability": {
-                "version": 2,
+                "version": 3,
                 "completeContext": True,
                 "requestCleanup": True,
                 "combinedApproval": True,
                 "boundInvocation": True,
                 "boundReplySocket": True,
-                "ready": False,
+                "signedEnvelope": True,
+                "ready": True,
             },
             "verified": True,
             "phase": "approval",
@@ -257,6 +260,36 @@ def test_entrypoint_normalizes_only_one_verified_root_bound_open_card() -> None:
         "requestKey": "a" * 32,
     }
     assert json.dumps(document, separators=(",", ":")) == normalized
+
+
+def test_signed_entry_result_opens_the_real_privilege_ui_model() -> None:
+    checked, _ = _entry()
+    normalized = checked.verify_raw(_raw_frame())
+    root = Path(__file__).resolve().parent.parent
+    script = (
+        "const fs=require('fs');"
+        "const card=require(process.argv[1]);"
+        "const transport=require(process.argv[2]);"
+        "const frame=fs.readFileSync(0,'utf8');"
+        "process.stdout.write(transport.fromVerifiedProcess(frame,0,0,null,10000,"
+        "card.validate,true).effect);"
+    )
+    completed = subprocess.run(
+        [
+            "node",
+            "-e",
+            script,
+            str(root / "ssh-askpass/plugin/PrivilegeModel.js"),
+            str(root / "ssh-askpass/privilege-plugin/TransportModel.js"),
+        ],
+        input=normalized,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+
+    assert completed.returncode == 0, completed.stderr
+    assert completed.stdout == "open"
 
 
 def test_entrypoint_uses_the_remaining_reply_lifetime_for_the_live_card() -> None:
@@ -402,7 +435,7 @@ def test_context_loader_binds_the_decoded_envelope_before_native_verification(
 
     assert status == 0
     assert context_client.seen == decoded
-    assert json.loads(output.getvalue())["card"]["capability"]["ready"] is False
+    assert json.loads(output.getvalue())["card"]["capability"]["ready"] is True
 
 
 def test_context_loader_writes_nothing_when_the_fixed_socket_refuses() -> None:

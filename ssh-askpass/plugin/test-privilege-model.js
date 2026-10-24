@@ -3,13 +3,14 @@ const assert = require("node:assert/strict")
 const model = require("./PrivilegeModel.js")
 
 const capability = {
-  version: 2,
+  version: 3,
   completeContext: true,
   requestCleanup: true,
   combinedApproval: true,
   boundInvocation: true,
   boundReplySocket: true,
-  ready: false
+  signedEnvelope: true,
+  ready: true
 }
 
 function payload(phase = "approval") {
@@ -103,7 +104,8 @@ assert.equal(model.rows(escapedBoundary).command.length, 16384)
 
 for (const bad of [
   {...good, verified: false},
-  {...good, capability: {...capability, version: 3}},
+  {...good, capability: {...capability, version: 2}},
+  {...good, capability: {...capability, signedEnvelope: false}},
   {...good, capability: {...capability, boundInvocation: false}},
   {...good, capability: {...capability, extra: true}},
   {...good, keyFingerprint: "unknown"},

@@ -263,13 +263,14 @@ def normalized_open_envelope(
         },
         "card": {
             "capability": {
-                "version": 2,
+                "version": 3,
                 "completeContext": True,
                 "requestCleanup": True,
                 "combinedApproval": True,
                 "boundInvocation": True,
                 "boundReplySocket": True,
-                "ready": False,
+                "signedEnvelope": True,
+                "ready": True,
             },
             "verified": True,
             "phase": "approval",

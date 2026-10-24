@@ -35,7 +35,7 @@ def _context() -> CardContext:
     )
 
 
-def test_verified_context_builds_card_accepted_by_real_ui_models() -> None:
+def test_legacy_context_card_is_refused_by_signed_envelope_ui_models() -> None:
     from privilege_popup import build_open_envelope
 
     repo = Path(__file__).resolve().parent.parent
@@ -53,9 +53,8 @@ def test_verified_context_builds_card_accepted_by_real_ui_models() -> None:
         "const card=require(process.argv[1]);"
         "const wire=require(process.argv[2]);"
         "const value=JSON.parse(fs.readFileSync(0,'utf8'));"
-        "if(!card.validate(value.card)||wire.validEnvelope(value,value.deadlineEpochMs-1,card.validate))"
+        "if(card.validate(value.card)||wire.validEnvelope(value,value.deadlineEpochMs-1,card.validate))"
         "process.exit(1);"
-        "process.stdout.write(card.rows(value.card).command);"
     )
     completed = subprocess.run(
         [
@@ -71,8 +70,7 @@ def test_verified_context_builds_card_accepted_by_real_ui_models() -> None:
         check=False,
     )
     assert completed.returncode == 0, completed.stderr
-    assert "0 [7 bytes]: /bin/id" in completed.stdout
-    assert "1 [2 bytes]: -u" in completed.stdout
+    assert completed.stdout == ""
 
 
 @pytest.mark.parametrize(
@@ -299,6 +297,26 @@ def test_adapter_refuses_inactive_ui_before_binding_a_socket(tmp_path: Path) -> 
     shell.status_value = (
         '{"boundInvocation":true,"boundReplySocket":true,"combinedApproval":true,'
         '"completeContext":true,"ready":false,"requestCleanup":true,"version":2}'
+    )
+    adapter = PrivilegePopupAdapter(shell=shell, runtime_dir=tmp_path)
+
+    with pytest.raises(PopupUnavailable):
+        adapter.request_pin(_adapter_context())
+
+    assert shell.summoned == []
+    assert not (tmp_path / "omarchy-privilege").exists()
+
+
+def test_legacy_adapter_refuses_signed_envelope_ui_before_binding_a_socket(
+    tmp_path: Path,
+) -> None:
+    from privilege_popup_adapter import PopupUnavailable, PrivilegePopupAdapter
+
+    shell = _Shell({"action": "approve", "pin": "2468"})
+    shell.status_value = (
+        '{"boundInvocation":true,"boundReplySocket":true,"combinedApproval":true,'
+        '"completeContext":true,"ready":true,"requestCleanup":true,'
+        '"signedEnvelope":true,"version":3}'
     )
     adapter = PrivilegePopupAdapter(shell=shell, runtime_dir=tmp_path)
 

@@ -3,13 +3,14 @@
 // The controller owns challenge verification, expiry and request-specific cleanup.
 
 var CAPABILITY = Object.freeze({
-  version: 2,
+  version: 3,
   completeContext: true,
   requestCleanup: true,
   combinedApproval: true,
   boundInvocation: true,
   boundReplySocket: true,
-  ready: false
+  signedEnvelope: true,
+  ready: true
 })
 var PHASES = ["approval", "pin", "touch", "queue", "wait", "retry", "cancelled", "failed"]
 var FIELDS = ["capability", "verified", "phase", "requestId", "requester", "target",
