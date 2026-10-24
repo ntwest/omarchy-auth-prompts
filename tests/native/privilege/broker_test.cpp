@@ -1771,12 +1771,8 @@ template <typename Mutator>
     if (!broker.has_value() || !peer.has_value()) {
         return false;
     }
-    const privilege::OnwardPrepareAndSignRequest request{
-        .scope = {},
-        .invocation = {},
-        .attestation = {},
-        .private_key = "/var/lib/omarchy-privilege/target-broker",
-    };
+    privilege::OnwardPrepareAndSignRequest request{};
+    request.private_key = "/var/lib/omarchy-privilege/target-broker";
     const privilege::AuthorityInstance authority{};
     const std::span<const privilege::BrokerLauncherBinding> no_launchers;
     const auto result =
