@@ -5,7 +5,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Protocol, final
 
-from privilege_protocol import BrokerPurpose, Challenge
+from privilege_pin import PrivilegePinHandoff, SignerPeerVerifier
+from privilege_protocol import BrokerPurpose, Challenge, ProtocolError, numbered_argv
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -34,6 +35,10 @@ class SeatCancelled(ValueError):
     """The popup was cancelled before a signature was made."""
 
 
+class SeatSignatureRejected(ValueError):
+    """The signer did not complete exactly one nonempty handoff-backed signature."""
+
+
 class _Verifier(Protocol):
     def verify(
         self, envelope: object, *, broker_pin: object, purpose: BrokerPurpose
@@ -55,8 +60,12 @@ class _Popup(Protocol):
 
 
 class _Signer(Protocol):
-    def sign(self, challenge: Challenge, pin: bytearray) -> bytes:
-        """Make exactly one approval signature with the selected key."""
+    def signer_child_token(self) -> object:
+        """Return the native-issued token for the held signer child only."""
+        raise NotImplementedError
+
+    def sign(self, challenge: Challenge, handoff: PrivilegePinHandoff) -> bytes:
+        """Claim the PIN through the handoff and make exactly one approval signature."""
         raise NotImplementedError
 
 
@@ -75,6 +84,7 @@ class CardContext:
     """Every immutable, native-verified field the approval card must retain."""
 
     requester: str
+    requesting_account: str
     target: str
     execution_account: str
     seat: str
@@ -92,15 +102,15 @@ class Approval:
     signature: bytes
 
 
-def _wipe(pin: bytearray) -> None:
-    pin[:] = b"\0" * len(pin)
-
-
 def _text(value: bytes) -> str:
     try:
         return value.decode("utf-8")
     except UnicodeDecodeError as exc:
         raise UnverifiedChallenge("verified challenge has non-UTF-8 card text") from exc
+
+
+def _wipe(pin: bytearray) -> None:
+    pin[:] = b"\0" * len(pin)
 
 
 @final
@@ -117,7 +127,11 @@ class SeatController:
         roster: _Roster,
         verifier: _Verifier,
         target_broker_pin: object,
+        requesting_account: str,
+        signer_peer_verifier: SignerPeerVerifier,
     ) -> None:
+        if not requesting_account:
+            raise ValueError("requesting account is required")
         self._clock = clock
         self._popup = popup
         self._signer = signer
@@ -125,6 +139,8 @@ class SeatController:
         self._roster = roster
         self._verifier = verifier
         self._target_broker_pin = target_broker_pin
+        self._requesting_account = requesting_account
+        self._signer_peer_verifier = signer_peer_verifier
 
     def _verify(self, envelope: object) -> Challenge:
         challenge = self._verifier.verify(
@@ -132,7 +148,11 @@ class SeatController:
             broker_pin=self._target_broker_pin,
             purpose=BrokerPurpose.CHALLENGE,
         )
-        if challenge is None or challenge.protocol_version != 1:
+        if (
+            challenge is None
+            or challenge.protocol_version != 1
+            or challenge.purpose is not BrokerPurpose.CHALLENGE
+        ):
             raise UnverifiedChallenge("target broker challenge was not verified")
         return challenge
 
@@ -140,15 +160,20 @@ class SeatController:
         label = self._roster.label_for(challenge.selected_key)
         if label is None:
             raise UnknownEnrolledKey("selected privilege key is not enrolled at this seat")
+        try:
+            command = numbered_argv(challenge.invocation.argv)
+        except ProtocolError as exc:
+            raise UnverifiedChallenge("verified challenge has an unsafe command display") from exc
         return CardContext(
             requester=_text(challenge.requester),
+            requesting_account=self._requesting_account,
             target=_text(challenge.target),
             execution_account="root",
             seat=_text(challenge.seat),
             selected_key=label,
             key_fingerprint=_text(challenge.selected_key),
             request_id=challenge.request_id.hex(),
-            command=tuple(_text(argument) for argument in challenge.invocation.argv),
+            command=command,
             approval_deadline_monotonic=deadline,
         )
 
@@ -163,18 +188,34 @@ class SeatController:
         if self._turns.locked is not False:
             raise SeatLocked("seat is locked or lock status is unavailable")
         self._turns.acquire("signer")
+        handoff: PrivilegePinHandoff | None = None
         pin: bytearray | None = None
         try:
             pin = self._popup.request_pin(context)
             if pin is None:
                 raise SeatCancelled("privilege approval was cancelled")
+            handoff = PrivilegePinHandoff(
+                expected_peer=self._signer.signer_child_token(),
+                peer_verifier=self._signer_peer_verifier,
+            )
+            handoff.offer(pin)
+            pin = None
             if self._clock() >= deadline:
                 raise SeatExpired("privilege approval expired before signing")
-            return Approval(signature=self._signer.sign(canonical, pin))
+            signature = self._signer.sign(canonical, handoff)
+            if not signature:
+                raise SeatSignatureRejected("signer returned an empty privilege approval signature")
+            handoff.complete_delivery()
+            if self._clock() >= deadline:
+                raise SeatExpired("privilege approval expired after signing")
         finally:
             if pin is not None:
                 _wipe(pin)
+            if handoff is not None and not handoff.delivered:
+                handoff.cancel()
             self._turns.release("signer")
-            if pin is not None and self._clock() < deadline:
-                self._turns.acquire("target")
-                self._turns.release("target")
+        self._turns.acquire("target")
+        try:
+            return Approval(signature=signature)
+        finally:
+            self._turns.release("target")
