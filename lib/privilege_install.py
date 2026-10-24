@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Final, cast
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Mapping, Sequence
     from typing import TypeIs
 
 
@@ -73,23 +73,44 @@ PRODUCTION_ARTIFACT_PATHS: Final = {
     "policy_image_manifest": "policy/profile-manifest.json",
     "policy_image_snapshot": "policy/profile.squashfs",
     "root_policy": "root/root-policy-v1.json",
-    "root_lifecycle": "root/install-root.py",
-    "broker_service": "systemd/omarchy-privilege-broker.service",
+    "root_lifecycle_executor": "root/install-root.py",
+    "privilege_popup_reply": "root/privilege-popup-reply",
     "polkit_profile_config": "systemd/polkit-profile.conf",
     "policy_maintenance_hook": "packaging/privilege-policy-maintenance.hook",
+    "privilege_seat_entrypoint": "user/bin/privilege-seat",
+    "privilege_challenge": "user/lib/privilege_challenge.py",
+    "privilege_challenge_v2": "user/lib/privilege_challenge_v2.py",
     "privilege_cli": "user/lib/privilege_cli.py",
+    "privilege_enrollment": "user/lib/privilege_enrollment.py",
+    "privilege_install": "user/lib/privilege_install.py",
+    "privilege_local_channel": "user/lib/privilege_local_channel.py",
+    "privilege_origin_v2": "user/lib/privilege_origin_v2.py",
+    "privilege_origin_wire": "user/lib/privilege_origin_wire.py",
+    "privilege_pin": "user/lib/privilege_pin.py",
+    "privilege_popup": "user/lib/privilege_popup.py",
+    "privilege_popup_adapter": "user/lib/privilege_popup_adapter.py",
     "privilege_protocol": "user/lib/privilege_protocol.py",
+    "privilege_protocol_v2": "user/lib/privilege_protocol_v2.py",
+    "privilege_root_lifecycle": "user/lib/privilege_root_lifecycle.py",
     "privilege_router": "user/lib/privilege_router.py",
     "privilege_route_client": "user/lib/privilege_route_client.py",
+    "privilege_scoped_relay_client": "user/lib/privilege_scoped_relay_client.py",
+    "privilege_seat": "user/lib/privilege_seat.py",
+    "privilege_seat_v2": "user/lib/privilege_seat_v2.py",
+    "privilege_ssh": "user/lib/privilege_ssh.py",
+    "privilege_status": "user/lib/privilege_status.py",
+    "privilege_status_client": "user/lib/privilege_status_client.py",
+    "privilege_status_wire": "user/lib/privilege_status_wire.py",
+    "privilege_stream_relay": "user/lib/privilege_stream_relay.py",
+    "privilege_target_exchange": "user/lib/privilege_target_exchange.py",
     "privilege_transport": "user/lib/privilege_transport.py",
-    "privilege_popup_adapter": "user/lib/privilege_popup_adapter.py",
-    "privilege_card": "user/ssh-askpass/plugin/PrivilegeCard.qml",
-    "privilege_card_model": "user/ssh-askpass/plugin/PrivilegeModel.js",
-    "privilege_card_manifest": "user/ssh-askpass/plugin/manifest.json",
-    "privilege_card_shell": "user/ssh-askpass/plugin/shell.qml",
+    "privilege_card_source": "user/ssh-askpass/plugin/PrivilegeCard.qml",
+    "privilege_card_model_source": "user/ssh-askpass/plugin/PrivilegeModel.js",
+    "privilege_card": "user/ssh-askpass/privilege-plugin/PrivilegeCard.qml",
+    "privilege_card_model": "user/ssh-askpass/privilege-plugin/PrivilegeModel.js",
+    "privilege_card_manifest": "user/ssh-askpass/privilege-plugin/manifest.json",
+    "privilege_card_shell": "user/ssh-askpass/privilege-plugin/shell.qml",
     "privilege_transport_model": "user/ssh-askpass/privilege-plugin/TransportModel.js",
-    "privilege_transport_manifest": "user/ssh-askpass/privilege-plugin/manifest.json",
-    "privilege_transport_shell": "user/ssh-askpass/privilege-plugin/shell.qml",
 }
 PRODUCTION_ARTIFACT_ROLES: Final = frozenset(PRODUCTION_ARTIFACT_PATHS)
 
@@ -372,7 +393,7 @@ def _unavailable_roles(value: object) -> None:
         raise PrivilegeBundleError("bundle unavailable roles differ")
 
 
-def _exact_inactive_bundle_files(bundle: Path, artifacts: tuple[Artifact, ...]) -> None:
+def _exact_inactive_bundle_files(bundle: Path, artifacts: Sequence[Artifact]) -> None:
     expected = {"manifest.json", *(artifact.path for artifact in artifacts)}
     observed: set[str] = set()
     for path in bundle.rglob("*"):
@@ -466,7 +487,7 @@ def _sha256_descriptor(descriptor: int) -> str:
 
 
 def validate_activation_bundle_tree(
-    directory: int, artifacts: tuple[Artifact, ...]
+    directory: int, artifacts: Sequence[Artifact]
 ) -> None:
     """Check the exact tree through retained descriptors before candidate hashing."""
     expected = {"manifest.json", *(artifact.path for artifact in artifacts)}
@@ -547,9 +568,7 @@ def _activation_artifacts(value: object) -> tuple[Artifact, ...]:
     return tuple(result)
 
 
-def _verify_activation_artifacts(
-    directory: int, artifacts: tuple[Artifact, ...]
-) -> None:
+def _verify_activation_artifacts(directory: int, artifacts: Sequence[Artifact]) -> None:
     """Hash only a complete tree that has already rejected every symlink."""
     for artifact in artifacts:
         descriptor = _open_activation_regular(directory, artifact.path)

@@ -174,8 +174,31 @@ def _production_activation_bundle(tmp_path: Path) -> Path:
     return bundle
 
 
+def _installed_privilege_payload_paths(root: Path) -> set[str]:
+    release_files = set(install.RELEASE_FILES)
+    assert "lib/*.py" in release_files
+    assert "bin/privilege-seat" in release_files
+    payload = {"bin/privilege-seat"}
+    payload.update(
+        str(path.relative_to(root)) for path in (root / "lib").glob("privilege_*.py")
+    )
+    payload.update(
+        path
+        for path in release_files
+        if path
+        in {
+            "ssh-askpass/plugin/PrivilegeCard.qml",
+            "ssh-askpass/plugin/PrivilegeModel.js",
+        }
+    )
+    plugin_directory, plugin_files = install.PLUGINS["ntw.privilege-seat"]
+    payload.update(f"{plugin_directory}/{name}" for name in plugin_files)
+    payload.update(install.PRIVILEGE_PLUGIN_SHARED)
+    return {f"user/{path}" for path in payload}
+
+
 def test_activation_bundle_role_catalogue_covers_every_install_boundary() -> None:
-    expected = {
+    expected_non_user = {
         "helper_verify": "crypto/privilege-verify",
         "helper_manifest": "crypto/manifest.json",
         "helper_sign": "crypto/privilege-sign",
@@ -186,27 +209,28 @@ def test_activation_bundle_role_catalogue_covers_every_install_boundary() -> Non
         "policy_image_manifest": "policy/profile-manifest.json",
         "policy_image_snapshot": "policy/profile.squashfs",
         "root_policy": "root/root-policy-v1.json",
-        "root_lifecycle": "root/install-root.py",
-        "broker_service": "systemd/omarchy-privilege-broker.service",
+        "root_lifecycle_executor": "root/install-root.py",
+        "privilege_popup_reply": "root/privilege-popup-reply",
         "polkit_profile_config": "systemd/polkit-profile.conf",
         "policy_maintenance_hook": "packaging/privilege-policy-maintenance.hook",
-        "privilege_cli": "user/lib/privilege_cli.py",
-        "privilege_protocol": "user/lib/privilege_protocol.py",
-        "privilege_router": "user/lib/privilege_router.py",
-        "privilege_route_client": "user/lib/privilege_route_client.py",
-        "privilege_transport": "user/lib/privilege_transport.py",
-        "privilege_popup_adapter": "user/lib/privilege_popup_adapter.py",
-        "privilege_card": "user/ssh-askpass/plugin/PrivilegeCard.qml",
-        "privilege_card_model": "user/ssh-askpass/plugin/PrivilegeModel.js",
-        "privilege_card_manifest": "user/ssh-askpass/plugin/manifest.json",
-        "privilege_card_shell": "user/ssh-askpass/plugin/shell.qml",
-        "privilege_transport_model": "user/ssh-askpass/privilege-plugin/TransportModel.js",
-        "privilege_transport_manifest": "user/ssh-askpass/privilege-plugin/manifest.json",
-        "privilege_transport_shell": "user/ssh-askpass/privilege-plugin/shell.qml",
     }
 
-    assert expected == privilege_install.PRODUCTION_ARTIFACT_PATHS
-    assert frozenset(expected) == privilege_install.PRODUCTION_ARTIFACT_ROLES
+    assert (
+        expected_non_user.items() <= privilege_install.PRODUCTION_ARTIFACT_PATHS.items()
+    )
+    assert "broker_service" not in privilege_install.PRODUCTION_ARTIFACT_PATHS
+    user_paths = {
+        path
+        for path in privilege_install.PRODUCTION_ARTIFACT_PATHS.values()
+        if path.startswith("user/")
+    }
+    assert user_paths == _installed_privilege_payload_paths(
+        Path(__file__).resolve().parent.parent
+    )
+    assert (
+        frozenset(privilege_install.PRODUCTION_ARTIFACT_PATHS)
+        == privilege_install.PRODUCTION_ARTIFACT_ROLES
+    )
 
 
 def test_activation_bundle_rejects_a_symlinked_parent_before_hashing(
