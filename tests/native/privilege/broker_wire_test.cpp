@@ -318,6 +318,98 @@ namespace {
                  "mismatched operation and payload refused");
 }
 
+[[nodiscard]] auto scoped_relay_launch_has_a_separate_exact_wire() -> bool {
+    const privilege::ScopedRelayLaunchRequest request{
+        .route_id = route_id(std::byte{0x73}),
+    };
+    const auto encoded = privilege::encode_scoped_relay_launch_request(request);
+    if (!check(encoded.has_value(), "scoped relay request encodes")) {
+        return false;
+    }
+    privilege::Bytes expected{
+        std::byte{'P'}, std::byte{'R'}, std::byte{'L'}, std::byte{'R'}, std::byte{1},
+    };
+    expected.insert(expected.end(), request.route_id.value.begin(), request.route_id.value.end());
+    const privilege::BrokerPacketMetadata descriptors{.received_file_descriptors = 2U};
+    const auto decoded = privilege::decode_scoped_relay_launch_request(*encoded, descriptors);
+    const auto prpc_launch = privilege::encode_broker_request(requests()[1]);
+    if (!check(prpc_launch.has_value(), "PRPC launch encodes for descriptor rejection")) {
+        return false;
+    }
+    return check(*encoded == expected, "scoped relay request uses distinct exact magic") &&
+           check(privilege::is_scoped_relay_launch_request(*encoded),
+                 "scoped relay request is identifiable for dedicated dispatch") &&
+           check(decoded.has_value() && decoded->route_id.value == request.route_id.value,
+                 "scoped relay request round-trips route only") &&
+           check(!privilege::decode_broker_request(*encoded, {}).has_value(),
+                 "scoped relay request is not a PRPC request") &&
+           check(!privilege::decode_broker_request(*prpc_launch, descriptors).has_value(),
+                 "PRPC launch still rejects descriptors");
+}
+
+[[nodiscard]] auto scoped_relay_launch_refuses_noncanonical_frames() -> bool {
+    const privilege::ScopedRelayLaunchRequest request{
+        .route_id = route_id(std::byte{0x74}),
+    };
+    const auto encoded = privilege::encode_scoped_relay_launch_request(request);
+    if (!encoded.has_value()) {
+        return false;
+    }
+    privilege::Bytes trailing = *encoded;
+    trailing.push_back(std::byte{0});
+    privilege::Bytes short_frame = *encoded;
+    short_frame.pop_back();
+    privilege::Bytes zero_route = *encoded;
+    std::fill(zero_route.begin() + 5, zero_route.end(), std::byte{});
+    const privilege::BrokerPacketMetadata one_descriptor{.received_file_descriptors = 1U};
+    const privilege::BrokerPacketMetadata three_descriptors{.received_file_descriptors = 3U};
+    const privilege::BrokerPacketMetadata packet_truncated{
+        .received_file_descriptors = 2U,
+        .packet_truncated = true,
+    };
+    const privilege::BrokerPacketMetadata control_truncated{
+        .received_file_descriptors = 2U,
+        .control_truncated = true,
+    };
+    const privilege::ScopedRelayLaunchRequest zero_request{};
+    const auto prpc_open = privilege::encode_broker_request(requests().front());
+    if (!check(prpc_open.has_value(), "PRPC request encodes for relay magic rejection")) {
+        return false;
+    }
+    return check(!privilege::decode_scoped_relay_launch_request(trailing,
+                                                                {.received_file_descriptors = 2U})
+                      .has_value(),
+                 "scoped relay trailing bytes refused") &&
+           check(!privilege::decode_scoped_relay_launch_request(short_frame,
+                                                                {.received_file_descriptors = 2U})
+                      .has_value(),
+                 "scoped relay short frame refused") &&
+           check(!privilege::decode_scoped_relay_launch_request(zero_route,
+                                                                {.received_file_descriptors = 2U})
+                      .has_value(),
+                 "scoped relay zero route refused") &&
+           check(!privilege::encode_scoped_relay_launch_request(zero_request).has_value(),
+                 "scoped relay zero route does not encode") &&
+           check(!privilege::decode_scoped_relay_launch_request(*prpc_open,
+                                                                {.received_file_descriptors = 2U})
+                      .has_value(),
+                 "scoped relay rejects PRPC magic") &&
+           check(!privilege::decode_scoped_relay_launch_request(*encoded, {}).has_value(),
+                 "scoped relay no descriptors refused") &&
+           check(
+               !privilege::decode_scoped_relay_launch_request(*encoded, one_descriptor).has_value(),
+               "scoped relay one descriptor refused") &&
+           check(!privilege::decode_scoped_relay_launch_request(*encoded, three_descriptors)
+                      .has_value(),
+                 "scoped relay extra descriptor refused") &&
+           check(!privilege::decode_scoped_relay_launch_request(*encoded, packet_truncated)
+                      .has_value(),
+                 "scoped relay truncated packet refused") &&
+           check(!privilege::decode_scoped_relay_launch_request(*encoded, control_truncated)
+                      .has_value(),
+                 "scoped relay truncated control refused");
+}
+
 [[nodiscard]] auto status_outcomes_use_canonical_response_wire() -> bool {
     const auto id = request_id(std::byte{0x20});
     const auto unknown = privilege::encode_broker_status_response(
@@ -496,6 +588,8 @@ auto main() -> int {
     return all_operations_round_trip() && status_mapping_matches_existing_client() &&
                    malformed_or_unsafe_packets_refused() && noncanonical_fields_refused() &&
                    mismatched_request_refused_before_encoding() &&
+                   scoped_relay_launch_has_a_separate_exact_wire() &&
+                   scoped_relay_launch_refuses_noncanonical_frames() &&
                    status_outcomes_use_canonical_response_wire() &&
                    route_replies_are_canonical_and_operation_bound()
                ? 0

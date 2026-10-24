@@ -15,6 +15,20 @@ struct BrokerPacketMetadata final {
     bool control_truncated{};
 };
 
+// PRLR v1 is a separate local request class for the fixed scoped SSH relay.  It intentionally
+// carries only the enrolled route identity; the broker selects the executable and receives the
+// two stream descriptors from ancillary data.
+struct ScopedRelayLaunchRequest final {
+    RouteId route_id;
+};
+
+[[nodiscard]] auto is_scoped_relay_launch_request(ByteView frame) -> bool;
+[[nodiscard]] auto encode_scoped_relay_launch_request(const ScopedRelayLaunchRequest &request)
+    -> Result<Bytes>;
+[[nodiscard]] auto decode_scoped_relay_launch_request(ByteView frame,
+                                                      const BrokerPacketMetadata &metadata)
+    -> Result<ScopedRelayLaunchRequest>;
+
 // The caller supplies kernel-reported packet metadata. Credential and process identity data are
 // deliberately absent: the broker obtains those from SO_PASSCRED and pidfds, never this frame.
 [[nodiscard]] auto decode_broker_request(ByteView frame, const BrokerPacketMetadata &metadata)
