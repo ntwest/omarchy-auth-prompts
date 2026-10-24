@@ -47,15 +47,17 @@ class _Server:
 
 
 @pytest.fixture
-def endpoint(tmp_path: Path) -> BrokerSocketEndpoint:
-    runtime = tmp_path / "run"
+def endpoint(tmp_path_factory: pytest.TempPathFactory) -> BrokerSocketEndpoint:
+    # AF_UNIX paths have a small fixed limit; pytest node names can exceed it under xdist.
+    anchor = tmp_path_factory.mktemp("b")
+    runtime = anchor / "run"
     parent = runtime / "omarchy-privilege-broker"
     runtime.mkdir(mode=0o755)
     parent.mkdir(mode=0o750)
     runtime.chmod(0o755)
     parent.chmod(0o750)
     return BrokerSocketEndpoint.for_test(
-        anchor=tmp_path,
+        anchor=anchor,
         path=parent / "broker.sock",
         owner_uid=os.getuid(),
         group_gid=os.getgid(),
