@@ -103,11 +103,11 @@ The controller watches the relay process, both stream directions and the deadlin
 
 Stream descriptors supplied by a same-user SSH helper do not authenticate the approval seat. For each pending request ID, the target allows one outstanding freshness nonce and expires it on its own monotonic clock. The seat's root broker answers that nonce only while unlocked. It signs the observation under a separate signature namespace.
 
-Each observation binds the request ID, route ID, target preflight nonce, one-use freshness nonce, enrolled seat broker identity, seat boot identity and that request's increasing sequence. The target checks the enrolled seat broker key, consumes that request's outstanding nonce and records its arrival time. It issues that request's next nonce only after accepting the prior answer.
+Each observation binds the request ID, route ID, target preflight nonce, one-use freshness nonce, enrolled seat broker identity, seat boot identity and that request's increasing sequence. The target checks the enrolled seat broker key, consumes that request's outstanding nonce and records its arrival time and original target-issued expiry. It issues that request's next nonce only after accepting the prior answer.
 
 The target rejects repeated, mismatched, expired or locked observations. Separate requests and reverse routes keep independent nonce, sequence, expiry and observation state. The relay can delay or omit an observation, which only causes refusal.
 
-The target treats an unlocked observation as fresh for at most two seconds. Missing updates, a lock report or uncertain state signals the controller eventfd and cancels before commitment. Immediately before releasing the startup barrier, the broker checks a fresh observation. It serializes that check with cancellation and commitment.
+The target treats an unlocked observation as fresh only until that nonce's original target-clock expiry, at most two seconds after issue. A delayed reply never restarts the clock. Missing updates, a lock report or uncertain state signals the controller eventfd and cancels before commitment. Immediately before releasing the startup barrier, the broker checks a fresh observation. It serializes that check with cancellation and commitment.
 
 A lock between signed observations can take up to two seconds to reach the target. An asynchronous SSH link cannot provide an instantaneous cross-machine lock guarantee. The owner accepted this bounded observed-state rule for the inactive controller; live rollout remains a separate decision.
 
