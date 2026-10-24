@@ -48,11 +48,20 @@ class PrivateRouteMismatch(TransportError):
 
 
 class BrokerIdentity(Protocol):
-    fingerprint: str
+    """The target broker signing identity observed by the private relay."""
+
+    @property
+    def public_key(self) -> PublicKey:
+        """Return the exact target broker signing key observed for this channel."""
+        ...
 
 
 class _AuthenticatedChannel(Protocol):
-    peer: BrokerIdentity
+    @property
+    def peer(self) -> BrokerIdentity:
+        """Return the broker identity authenticated for this current channel."""
+        ...
+
     forwarded_agent: bool
     cold_authentication_required: bool
 
@@ -125,6 +134,20 @@ class PrivateRoutePlan:
         """Return true only for the role pin enrolled for this exact target."""
         return value.value == self.target_broker_pin.value
 
+    def packet_transport(self, *, channel: PacketChannel) -> PrivateBrokerTransport:
+        """Bind a packet broker channel to this route's exact target role pin."""
+        return PrivateBrokerTransport(
+            channel=channel, pinned_broker=self.target_broker_pin
+        )
+
+    def stream_transport(
+        self, *, channel: StreamChannel
+    ) -> PrivateBrokerStreamTransport:
+        """Bind a future SSH stream to this route's exact target role pin."""
+        return PrivateBrokerStreamTransport(
+            channel=channel, pinned_broker=self.target_broker_pin
+        )
+
     def master_command(self, lease: PrivilegeSshLease, *, ssh: str) -> tuple[str, ...]:
         """Build the separately announced no-agent control-master command."""
         self._require_lease(lease)
@@ -142,15 +165,17 @@ class PrivateRoutePlan:
             )
 
 
-def _validate_identity(channel: _AuthenticatedChannel, pinned_fingerprint: str) -> None:
+def _validate_identity(
+    channel: _AuthenticatedChannel, pinned_broker: PublicKey
+) -> None:
     if channel.forwarded_agent:
         raise ForwardedAgentForbidden("a general SSH agent is present")
-    if not pinned_fingerprint or channel.peer.fingerprint != pinned_fingerprint:
+    if channel.peer.public_key.value != pinned_broker.value:
         raise BrokerPinMismatch("broker identity differs from the enrolled pin")
 
 
-def _validate_channel(channel: _AuthenticatedChannel, pinned_fingerprint: str) -> None:
-    _validate_identity(channel, pinned_fingerprint)
+def _validate_channel(channel: _AuthenticatedChannel, pinned_broker: PublicKey) -> None:
+    _validate_identity(channel, pinned_broker)
     if channel.cold_authentication_required:
         raise ColdAuthenticationRequired("open the SSH connection separately")
 
@@ -164,16 +189,14 @@ def _validate_message(message: bytes) -> None:
 class PrivateBrokerTransport:
     """Exchange raw bounded SOCK_SEQPACKET messages with the local native broker."""
 
-    def __init__(
-        self, *, channel: PacketChannel, pinned_broker: BrokerIdentity
-    ) -> None:
+    def __init__(self, *, channel: PacketChannel, pinned_broker: PublicKey) -> None:
         self._channel = channel
-        self._pinned_fingerprint = pinned_broker.fingerprint
-        _validate_identity(channel, self._pinned_fingerprint)
+        self._pinned_broker = pinned_broker
+        _validate_identity(channel, self._pinned_broker)
 
     def exchange(self, message: bytes) -> bytes:
         """Exchange one raw packet without starting SSH authentication or retrying."""
-        _validate_channel(self._channel, self._pinned_fingerprint)
+        _validate_channel(self._channel, self._pinned_broker)
         _validate_message(message)
         self._channel.send(message)
         reply = self._channel.receive()
@@ -198,16 +221,14 @@ def _read_exact(channel: StreamChannel, byte_count: int) -> bytes:
 class PrivateBrokerStreamTransport:
     """Length-frame an authenticated future SSH byte stream around broker packets."""
 
-    def __init__(
-        self, *, channel: StreamChannel, pinned_broker: BrokerIdentity
-    ) -> None:
+    def __init__(self, *, channel: StreamChannel, pinned_broker: PublicKey) -> None:
         self._channel = channel
-        self._pinned_fingerprint = pinned_broker.fingerprint
-        _validate_identity(channel, self._pinned_fingerprint)
+        self._pinned_broker = pinned_broker
+        _validate_identity(channel, self._pinned_broker)
 
     def exchange(self, message: bytes) -> bytes:
         """Exchange one bounded stream frame without retrying a lost request."""
-        _validate_channel(self._channel, self._pinned_fingerprint)
+        _validate_channel(self._channel, self._pinned_broker)
         _validate_message(message)
         self._channel.send(struct.pack(">I", len(message)) + message)
         response_size = struct.unpack(">I", _read_exact(self._channel, 4))[0]

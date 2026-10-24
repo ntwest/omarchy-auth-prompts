@@ -7,7 +7,7 @@ import hashlib
 import json
 import os
 import struct
-from dataclasses import replace
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, final
 
 import privilege_cli as cli
@@ -150,6 +150,28 @@ class _DuplicateRouteEnrollment:
         )
 
 
+@dataclass(frozen=True, slots=True)
+class _BrokerPeer:
+    public_key: PublicKey
+
+
+@dataclass(slots=True)
+class _PacketChannel:
+    peer: _BrokerPeer
+    replies: list[bytes]
+    forwarded_agent: bool = False
+    cold_authentication_required: bool = False
+    sent: list[bytes] = field(default_factory=list)
+
+    def send(self, packet: bytes) -> None:
+        self.sent.append(packet)
+
+    def receive(self) -> bytes:
+        if not self.replies:
+            raise AssertionError("transport read more packets than the fake supplied")
+        return self.replies.pop(0)
+
+
 def test_open_resolves_only_exact_root_enrolled_routes_and_selected_key(
     tmp_path: Path,
 ) -> None:
@@ -262,6 +284,30 @@ def test_private_route_plan_rejects_a_substituted_host_or_role_pin(
     with pytest.raises(privilege_transport.PrivateRouteMismatch, match="inconsistent"):
         privilege_transport.PrivateRoutePlan.from_selected_route(
             replace(selected, host=substituted_host)
+        )
+
+
+def test_private_route_plan_binds_the_enrolled_role_pin_to_its_transport(
+    tmp_path: Path,
+) -> None:
+    loaded = _write_enrollment(tmp_path / "enrollment.json")
+    selected = loaded.select_by_key_label(
+        requester="main", target="basement", seat="laptop", key_label="0407"
+    )
+    plan = client.PrivateRoutePlan.from_selected_route(selected)
+    channel = _PacketChannel(
+        peer=_BrokerPeer(selected.target.broker_public_key), replies=[b"reply"]
+    )
+
+    assert plan.packet_transport(channel=channel).exchange(b"request") == b"reply"
+    assert channel.sent == [b"request"]
+
+    corrupted = replace(plan, target_broker_pin=PublicKey(b"x" * 51))
+    with pytest.raises(privilege_transport.BrokerPinMismatch):
+        corrupted.packet_transport(
+            channel=_PacketChannel(
+                peer=_BrokerPeer(selected.target.broker_public_key), replies=[]
+            )
         )
 
 
