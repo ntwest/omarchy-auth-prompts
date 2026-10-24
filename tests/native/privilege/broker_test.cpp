@@ -1049,8 +1049,6 @@ auto wait_for_child(const int child) -> void {
     wrong_caller.challenge.caller.uid = 1'001U;
     auto wrong_policy = request;
     ++wrong_policy.challenge.policy_generation;
-    auto wrong_boot = request;
-    wrong_boot.challenge.broker_boot_identity = {.value = bytes("different-boot")};
     auto zero_nonce = request;
     zero_nonce.challenge.nonce.value = {};
     auto wrong_key = request;
@@ -1069,8 +1067,6 @@ auto wait_for_child(const int child) -> void {
                  "caller outside enrollment refused before signer") &&
            check(!privilege::sign_target_challenge(*policy, wrong_policy).has_value(),
                  "stale policy generation refused before signer") &&
-           check(!privilege::sign_target_challenge(*policy, wrong_boot).has_value(),
-                 "stale broker boot identity refused before signer") &&
            check(!privilege::sign_target_challenge(*policy, zero_nonce).has_value(),
                  "empty nonce refused before signer") &&
            check(!privilege::sign_target_challenge(*policy, wrong_key).has_value(),
@@ -1169,6 +1165,17 @@ matches_signed_challenge(const privilege::Result<privilege::SignedChallenge> &si
         const bool exact_frame =
             route != nullptr &&
             matches_signed_challenge(signed_challenge, expected, prefix, route->target_broker);
+        bool boot_identity_refused{};
+        if (route != nullptr) {
+            auto stale_boot = challenge_for(*route);
+            stale_boot.broker_boot_identity = {.value = bytes("different-boot")};
+            const auto rejected = privilege::sign_target_challenge(
+                *policy, privilege::TargetChallengeSigningRequest{
+                             .challenge = std::move(stale_boot),
+                             .private_key = "/var/lib/omarchy-privilege/target-broker",
+                         });
+            boot_identity_refused = !rejected.has_value();
+        }
         auto wrong_configuration = configuration();
         wrong_configuration.routes.front().target_broker = broker_identity(97U);
         const auto wrong_policy = privilege::RootPolicy::create(wrong_configuration);
@@ -1185,7 +1192,7 @@ matches_signed_challenge(const privilege::Result<privilege::SignedChallenge> &si
                       })
                 : privilege::Result<privilege::SignedChallenge>{
                       std::unexpected{privilege::Error::unavailable}};
-        _exit(files && exact_frame && !wrong_signer.has_value() ? 0 : 1);
+        _exit(files && exact_frame && boot_identity_refused && !wrong_signer.has_value() ? 0 : 1);
     }
     int status{};
     const bool waited = child > 0 && ::waitpid(child, &status, 0) == child;
