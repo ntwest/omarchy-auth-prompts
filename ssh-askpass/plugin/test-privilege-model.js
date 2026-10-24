@@ -1,0 +1,110 @@
+// Node tests for the remote privilege card's complete, bounded presentation model.
+const assert = require("node:assert/strict")
+const model = require("./PrivilegeModel.js")
+
+const capability = {
+  version: 1,
+  completeContext: true,
+  requestCleanup: true,
+  combinedApproval: true,
+  boundInvocation: true
+}
+
+function payload(phase = "approval") {
+  return {
+    capability,
+    verified: true, // Controller assertion; the model does not authenticate JSON.
+    phase,
+    requestId: "0123456789abcdef0123456789abcdef",
+    requester: "Main",
+    target: "Basement",
+    seat: "Laptop",
+    requesterUser: "ntw",
+    executionUser: "root",
+    keyLabel: "0406",
+    keyFingerprint: "SHA256:" + "A".repeat(43), // Deliberate software fixture, not a host or owner key.
+    expiresInSeconds: 90,
+    expiresLabel: "2026-10-23 13:45 EDT",
+    argv: [Array.from(Buffer.from("/usr/bin/printf")), Array.from(Buffer.from('a"b\\c')),
+      [0x09], []],
+    preview: false
+  }
+}
+
+const good = payload()
+assert.equal(model.validate(good), true)
+const view = model.rows(good)
+assert.equal(view.heading, "Approve root command on Basement")
+assert.equal(view.route, "Runs on Basement · User: ntw → root")
+assert.equal(view.requester, "Requested through Main")
+assert.equal(view.seat, "Approve on Laptop · Key 0406")
+assert.equal(view.selectedKey, "0406")
+assert.equal(view.keyFingerprint, good.keyFingerprint)
+assert.equal(view.requestId, good.requestId)
+assert.equal(view.expiry, "Approval expires: 2026-10-23 13:45 EDT (90s remaining)")
+assert.deepEqual(view.arguments, [
+  "0 [15 bytes]: /usr/bin/printf",
+  '1 [5 bytes]: a"b\\\\c',
+  "2 [1 byte]: \\x09",
+  "3 [0 bytes]: "
+])
+assert.equal(view.arguments.join("\n"), view.command)
+assert.equal(view.summary.length <= 120, true)
+assert.match(view.summary, /Main.*Basement.*Laptop.*0406.*01234567/)
+const controls = payload()
+controls.argv = [[0x22, 0x5c, 0x1b, 0x7f, 0x80]]
+assert.equal(model.rows(controls).arguments[0], String.raw`0 [5 bytes]: "\\\x1b\x7f\x80`)
+
+for (const phase of ["approval", "pin", "touch", "queue", "wait", "retry", "cancelled", "failed"]) {
+  const state = model.rows(payload(phase))
+  assert.equal(state.command, view.command, phase + " retains full command")
+  assert.equal(state.requestId, good.requestId, phase + " retains request ID")
+  assert.equal(state.keyFingerprint, good.keyFingerprint, phase + " retains exact key")
+  assert.equal(state.phase, phase)
+}
+
+assert.deepEqual(model.afterSubmit(good), {view: "touch", ms: 0})
+assert.deepEqual(model.afterSubmit(payload("pin")), {view: "touch", ms: 0})
+assert.deepEqual(model.afterSubmit(payload("queue")), {view: "none", ms: 0})
+assert.deepEqual(model.afterSubmit({...good, preview: true}), {view: "none", ms: 0})
+
+const long = payload("queue")
+long.argv = Array.from({length: 4}, () => Array(4095).fill(0x78))
+assert.equal(model.validate(long), true)
+const longView = model.rows(long)
+assert.equal(longView.arguments.length, 4)
+assert.equal(longView.arguments[3].length, 4095 + "3 [4095 bytes]: ".length)
+assert.equal(longView.command.includes("x".repeat(4095)), true)
+assert.equal(model.rows({...long, phase: "wait"}).command, longView.command)
+assert.equal(longView.summary.length <= 120, true)
+const names = {...good, requester: "R".repeat(80), target: "T".repeat(80), seat: "S".repeat(80)}
+assert.equal(model.rows(names).summary.length <= 120, true)
+assert.match(model.rows(names).summary, /Key 0406 · Request 01234567$/)
+
+for (const bad of [
+  {...good, verified: false},
+  {...good, capability: {...capability, version: 3}},
+  {...good, capability: {...capability, boundInvocation: false}},
+  {...good, capability: {...capability, extra: true}},
+  {...good, keyFingerprint: "unknown"},
+  {...good, keyLabel: "unknown"},
+  {...good, requestId: "short"},
+  {...good, target: "Basement\nApprove anything"},
+  {...good, requester: "unknown"},
+  {...good, seat: "Unknown"},
+  {...good, phase: "mystery"},
+  {...good, expiresInSeconds: 0},
+  {...good, argv: [[0x00]]},
+  {...good, argv: [[], [0x61]]},
+  {...good, argv: [[256]]},
+  {...good, argv: [Array(4097).fill(0x61)]},
+  {...good, argv: [...long.argv, [0x78]]},
+  {...good, reply: "/tmp/forged-fifo"},
+  {...good, cleanupPath: "/tmp/other-request"},
+  {...good, preview: "true"}
+]) {
+  assert.equal(model.validate(bad), false, JSON.stringify(bad).slice(0, 100))
+  assert.equal(model.rows(bad), null)
+}
+
+console.log("privilege model tests pass")

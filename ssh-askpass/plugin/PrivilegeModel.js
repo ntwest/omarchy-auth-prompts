@@ -1,0 +1,121 @@
+// Presentation of a controller-verified, invocation-bound remote root request.
+// `verified` is a controller precondition, not authentication of arbitrary JSON.
+// The controller owns challenge verification, expiry and request-specific cleanup.
+
+var CAPABILITY = Object.freeze({
+  version: 1,
+  completeContext: true,
+  requestCleanup: true,
+  combinedApproval: true,
+  boundInvocation: true
+})
+var PHASES = ["approval", "pin", "touch", "queue", "wait", "retry", "cancelled", "failed"]
+var FIELDS = ["capability", "verified", "phase", "requestId", "requester", "target",
+  "seat", "requesterUser", "executionUser", "keyLabel", "keyFingerprint",
+  "expiresInSeconds", "expiresLabel", "argv", "preview"]
+var MAX_ARGUMENTS = 64
+var MAX_ARGUMENT_BYTES = 4096
+var MAX_AGGREGATE_BYTES = 16384
+var MAX_RENDERED_BYTES = 16384
+
+function record(value) {
+  return value !== null && typeof value === "object" && !Array.isArray(value)
+}
+
+function exactKeys(value, expected) {
+  var found = Object.keys(value).sort()
+  return found.length === expected.length && expected.slice().sort().every(function(key, index) {
+    return found[index] === key
+  })
+}
+
+function plainLabel(value, maximum) {
+  return typeof value === "string" && value.length > 0 && value.length <= maximum &&
+    !/[\u0000-\u001f\u007f-\u009f\u2028-\u202e\u2066-\u2069]/.test(value) &&
+    !/\bunknown\b/i.test(value) &&
+    value.trim() === value
+}
+
+function validate(payload) {
+  if (!record(payload) || !exactKeys(payload, FIELDS)) return false
+  if (!record(payload.capability) || !exactKeys(payload.capability, Object.keys(CAPABILITY)) ||
+      Object.keys(CAPABILITY).some(function(key) { return payload.capability[key] !== CAPABILITY[key] })) return false
+  if (payload.verified !== true || typeof payload.preview !== "boolean" ||
+      PHASES.indexOf(payload.phase) === -1 ||
+      !/^[0-9a-f]{32}$/.test(payload.requestId) ||
+      !plainLabel(payload.requester, 80) || !plainLabel(payload.target, 80) ||
+      !plainLabel(payload.seat, 80) || payload.requesterUser !== "ntw" ||
+      payload.executionUser !== "root" || !/^(0406|0407)$/.test(payload.keyLabel) ||
+      !/^SHA256:[A-Za-z0-9+/]{43}$/.test(payload.keyFingerprint) ||
+      !Number.isInteger(payload.expiresInSeconds) ||
+      payload.expiresInSeconds < 0 || payload.expiresInSeconds > 600 ||
+      !plainLabel(payload.expiresLabel, 80)) return false
+  if (payload.expiresInSeconds === 0 &&
+      ["approval", "pin", "retry"].indexOf(payload.phase) !== -1) return false
+  if (!Array.isArray(payload.argv) || payload.argv.length < 1 ||
+      payload.argv.length > MAX_ARGUMENTS) return false
+  if (!Array.isArray(payload.argv[0]) || payload.argv[0].length === 0) return false
+  var total = 0
+  for (var i = 0; i < payload.argv.length; i++) {
+    var argument = payload.argv[i]
+    if (!Array.isArray(argument) || argument.length > MAX_ARGUMENT_BYTES) return false
+    for (var j = 0; j < argument.length; j++) {
+      var byte = argument[j]
+      if (!Number.isInteger(byte) || byte < 1 || byte > 255) return false
+    }
+    total += argument.length
+    if (total > MAX_AGGREGATE_BYTES) return false
+  }
+  return total + payload.argv.length - 1 <= MAX_RENDERED_BYTES
+}
+
+function escapeArgument(argument) {
+  return argument.map(function(byte) {
+    if (byte === 0x5c) return "\\\\"
+    if (byte >= 0x20 && byte <= 0x7e) return String.fromCharCode(byte)
+    return "\\x" + byte.toString(16).padStart(2, "0")
+  }).join("")
+}
+
+function summary(payload) {
+  function short(value) { return value.length <= 24 ? value : value.slice(0, 23) + "…" }
+  return short(payload.requester) + " → " + short(payload.target) + " · Seat " +
+    short(payload.seat) + " · Key " + payload.keyLabel + " · Request " +
+    payload.requestId.slice(0, 8)
+}
+
+function rows(payload) {
+  if (!validate(payload)) return null
+  var argumentsText = payload.argv.map(function(argument, index) {
+    return index + " [" + argument.length + (argument.length === 1 ? " byte" : " bytes") +
+      "]: " + escapeArgument(argument)
+  })
+  return {
+    phase: payload.phase,
+    heading: "Approve root command on " + payload.target,
+    route: "Runs on " + payload.target + " · User: ntw → root",
+    requester: "Requested through " + payload.requester,
+    seat: "Approve on " + payload.seat + " · Key " + payload.keyLabel,
+    selectedKey: payload.keyLabel,
+    keyFingerprint: payload.keyFingerprint,
+    expiry: "Approval expires: " + payload.expiresLabel + " (" +
+      payload.expiresInSeconds + "s remaining)",
+    requestId: payload.requestId,
+    arguments: argumentsText,
+    command: argumentsText.join("\n"),
+    summary: summary(payload),
+    preview: payload.preview
+  }
+}
+
+function afterSubmit(payload) {
+  if (!validate(payload) || payload.preview ||
+      (payload.phase !== "approval" && payload.phase !== "pin" && payload.phase !== "retry"))
+    return {view: "none", ms: 0}
+  return {view: "touch", ms: 0}
+}
+
+if (typeof module !== "undefined" && module.exports) {
+  module.exports = {CAPABILITY: CAPABILITY, validate: validate, rows: rows,
+    afterSubmit: afterSubmit}
+}
