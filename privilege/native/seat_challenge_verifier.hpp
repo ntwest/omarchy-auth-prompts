@@ -1,5 +1,6 @@
 #pragma once
 
+#include "seat_boot_proof.hpp"
 #include "seat_observation_signer.hpp"
 #include "types.hpp"
 
@@ -57,6 +58,12 @@ class RootSeatObservationChallengeVerifier final : public SeatObservationChallen
 
     [[nodiscard]] auto verify(const SeatObservationSigningRequest &request)
         -> Result<VerifiedSeatObservationChallenge> override;
+
+    // Derives the target's retained boot-proof bindings only after checking its exact signed
+    // ChallengeV2 against root-owned route enrollment. No seat boot is accepted from transport.
+    [[nodiscard]] auto verify_boot_proof_challenge(ByteView target_challenge_record,
+                                                   ByteView target_challenge_signature) const
+        -> Result<SeatBootProofExpected>;
 
   private:
     SeatChallengeVerifierConfiguration configuration_;

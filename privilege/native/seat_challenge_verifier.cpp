@@ -1,6 +1,7 @@
 #include "seat_challenge_verifier.hpp"
 
 #include "protocol.hpp"
+#include "seat_boot_proof.hpp"
 #include "seat_observation.hpp"
 #include "seat_observation_signer.hpp"
 #include "types.hpp"
@@ -554,6 +555,42 @@ auto RootSeatObservationChallengeVerifier::verify(const SeatObservationSigningRe
                 .sequence = request.challenge.sequence,
             },
         .target_broker = configuration_.target_broker,
+    };
+}
+
+auto RootSeatObservationChallengeVerifier::verify_boot_proof_challenge(
+    const ByteView target_challenge_record, const ByteView target_challenge_signature) const
+    -> Result<SeatBootProofExpected> {
+    if (target_challenge_record.empty() || target_challenge_signature.empty() ||
+        target_challenge_signature.size() > maximum_signature_bytes) {
+        return std::unexpected{Error::denied};
+    }
+    const auto challenge = decode_challenge_v2(target_challenge_record);
+    if (!challenge.has_value() ||
+        challenge->broker_boot_identity.value != configuration_.target_boot_identity.value ||
+        challenge->target.pinned_key != configuration_.route_target.pinned_key ||
+        challenge->seat.pinned_key != configuration_.route_seat.pinned_key ||
+        challenge->route_id.value != configuration_.route_id.value) {
+        return std::unexpected{Error::denied};
+    }
+    const auto canonical = encode_challenge_v2(*challenge);
+    if (!canonical.has_value() || !std::ranges::equal(*canonical, target_challenge_record)) {
+        return std::unexpected{Error::denied};
+    }
+    const auto verified = record_verifier_->verify(
+        configuration_.target_broker, target_challenge_record, target_challenge_signature);
+    if (!verified.has_value()) {
+        return std::unexpected{verified.error()};
+    }
+    return SeatBootProofExpected{
+        .request_id = challenge->request_id,
+        .route_id = challenge->route_id,
+        .target_preflight_nonce = challenge->target_nonce,
+        .target_broker = configuration_.target_broker,
+        .target_route = configuration_.route_target,
+        .seat_broker = configuration_.seat_broker,
+        .seat_route = configuration_.route_seat,
+        .target_boot_identity = configuration_.target_boot_identity,
     };
 }
 

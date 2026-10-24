@@ -1,6 +1,7 @@
 #include "seat_challenge_verifier.hpp"
 
 #include "protocol.hpp"
+#include "seat_boot_proof.hpp"
 #include "seat_observation.hpp"
 #include "seat_observation_signer.hpp"
 #include "types.hpp"
@@ -179,6 +180,57 @@ auto test_derives_context_from_verified_target_challenge() -> bool {
                  "data");
 }
 
+auto test_boot_preflight_derives_only_verified_challenge_bindings() -> bool {
+    const auto record = privilege::encode_challenge_v2(signed_challenge());
+    if (!record.has_value()) {
+        return false;
+    }
+    auto verifier = std::make_unique<FixtureRecordVerifier>();
+    FixtureRecordVerifier *const raw = verifier.get();
+    const auto adapter = privilege::RootSeatObservationChallengeVerifier::create_for_testing(
+        configuration(), std::move(verifier));
+    if (!adapter.has_value()) {
+        return false;
+    }
+    const privilege::Bytes signature{std::byte{14}};
+    const auto proof = (*adapter)->verify_boot_proof_challenge(*record, signature);
+    if (!check(proof.has_value(), "signed target challenge admits boot preflight")) {
+        return false;
+    }
+    auto wrong_route = signed_challenge();
+    wrong_route.seat = route_label("other-seat-host");
+    const auto wrong_record = privilege::encode_challenge_v2(wrong_route);
+    if (!wrong_record.has_value()) {
+        return false;
+    }
+    const auto rejected_route = (*adapter)->verify_boot_proof_challenge(*wrong_record, signature);
+    auto wrong_boot = signed_challenge();
+    wrong_boot.broker_boot_identity.value.front() ^= std::byte{1};
+    const auto wrong_boot_record = privilege::encode_challenge_v2(wrong_boot);
+    if (!wrong_boot_record.has_value()) {
+        return false;
+    }
+    const auto rejected_boot =
+        (*adapter)->verify_boot_proof_challenge(*wrong_boot_record, signature);
+    raw->accept = false;
+    const auto rejected_signature = (*adapter)->verify_boot_proof_challenge(*record, signature);
+    return check(raw->last_identity.pinned_key == configuration().target_broker.pinned_key,
+                 "boot preflight verifies with pinned target broker") &&
+           check(proof->request_id.value == signed_challenge().request_id.value &&
+                     proof->route_id.value == configuration().route_id.value &&
+                     proof->target_preflight_nonce.value == signed_challenge().target_nonce.value &&
+                     proof->target_broker.pinned_key == configuration().target_broker.pinned_key &&
+                     proof->target_route.pinned_key == configuration().route_target.pinned_key &&
+                     proof->seat_broker.pinned_key == configuration().seat_broker.pinned_key &&
+                     proof->seat_route.pinned_key == configuration().route_seat.pinned_key &&
+                     proof->target_boot_identity.value ==
+                         configuration().target_boot_identity.value,
+                 "boot preflight binds target, route, nonce and boot") &&
+           check(!rejected_route.has_value() && !rejected_boot.has_value() &&
+                     !rejected_signature.has_value(),
+                 "route, boot, and signature mismatches refuse boot preflight");
+}
+
 auto test_mismatches_refuse_before_or_after_helper_verification() -> bool {
     const auto record = privilege::encode_challenge_v2(signed_challenge());
     if (!record.has_value()) {
@@ -292,6 +344,7 @@ auto test_root_configuration_requires_canonical_broker_keys_and_target_boot_iden
 
 auto main() -> int {
     return test_derives_context_from_verified_target_challenge() &&
+                   test_boot_preflight_derives_only_verified_challenge_bindings() &&
                    test_mismatches_refuse_before_or_after_helper_verification() &&
                    test_root_configuration_requires_a_nonzero_seat_boot_identity() &&
                    test_root_configuration_requires_canonical_broker_keys_and_target_boot_identity()

@@ -189,7 +189,8 @@ add_library(omarchy_privilege_seat_challenge_verifier
 add_library(omarchy::privilege_seat_challenge_verifier ALIAS
     omarchy_privilege_seat_challenge_verifier)
 target_link_libraries(omarchy_privilege_seat_challenge_verifier PUBLIC
-    omarchy::privilege_seat_observation_signer omarchy::privilege_protocol)
+    omarchy::privilege_seat_observation_signer omarchy::privilege_seat_boot_proof
+    omarchy::privilege_protocol)
 target_include_directories(omarchy_privilege_seat_challenge_verifier PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}")
 target_compile_features(omarchy_privilege_seat_challenge_verifier PUBLIC cxx_std_23)
