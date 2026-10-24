@@ -23,7 +23,9 @@ if TYPE_CHECKING:
 
 
 _SHA256: Final = re.compile(r"[0-9a-f]{64}\Z")
-_PUBLIC_KEY: Final = re.compile(r"(?:sk-)?ssh-ed25519(?:@openssh\.com)? [A-Za-z0-9+/]+={0,2}\Z")
+_PUBLIC_KEY: Final = re.compile(
+    r"(?:sk-)?ssh-ed25519(?:@openssh\.com)? [A-Za-z0-9+/]+={0,2}\Z"
+)
 _UNAVAILABLE_ROLES: Final = frozenset(
     {
         "helper_broker_sign",
@@ -36,9 +38,13 @@ _UNAVAILABLE_ROLES: Final = frozenset(
     }
 )
 _REVIEWED_LOCK: Final = "privilege/lab/reviewed-artifacts.lock.json"
-_REVIEWED_LOCK_SHA256: Final = "9bcc19cbc6641d0c8012991909f1729f63ab3d01609073c18b2631e105ed6684"
+_REVIEWED_LOCK_SHA256: Final = (
+    "9bcc19cbc6641d0c8012991909f1729f63ab3d01609073c18b2631e105ed6684"
+)
 _TRUSTED_ROSTER: Final = "ssh/authorized_keys"
-_TRUSTED_ROSTER_SHA256: Final = "fe63d0da4d2b593a326a4a7427f9622276c307d464292c826f94eb93d47fa2d3"
+_TRUSTED_ROSTER_SHA256: Final = (
+    "fe63d0da4d2b593a326a4a7427f9622276c307d464292c826f94eb93d47fa2d3"
+)
 _TRUSTED_KEY_FINGERPRINTS: Final = {
     "0406": "SHA256:v+/v9gjS6ojgZdvD/fMO6HsSeo0zeiCJMvLKPseVetA",
     "0407": "SHA256:Zu4xqFPW8D4nZh+bDX30Jvh7zZHDeGxiX3E9EQwRScw",
@@ -51,10 +57,33 @@ _REVIEWED_PATHS: Final = {
     "helper_verify": "helpers/privilege-verify",
     "helper_manifest": "helpers/manifest.json",
 }
+# A production activation needs all of these separately reviewed roles. The
+# repository currently has pins only for the two inactive helper artifacts
+# above. Keeping this list here makes the absence explicit and prevents a
+# future installer from treating the inactive manifest as activation evidence.
+PRODUCTION_ARTIFACT_ROLES: Final = frozenset(
+    {
+        "helper_verify",
+        "helper_manifest",
+        "helper_sign",
+        "helper_broker_sign",
+        "native_broker",
+        "root_policy",
+        "broker_service",
+        "policy_maintenance_hook",
+        "ui_manifest",
+        "ui_shell",
+        "ui_transport",
+    }
+)
 
 
 class PrivilegeBundleError(ValueError):
     """A privilege bundle is incomplete, unsafe, or cannot remain inactive."""
+
+
+class PrivilegeLifecycleUnavailable(PrivilegeBundleError):
+    """Activation lacks the independent review material it requires."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -102,7 +131,9 @@ def _unique_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
 
 def _json_bytes(data: bytes, label: str) -> dict[str, object]:
     try:
-        decoded: object = json.loads(data.decode("utf-8"), object_pairs_hook=_unique_object)
+        decoded: object = json.loads(
+            data.decode("utf-8"), object_pairs_hook=_unique_object
+        )
     except (UnicodeDecodeError, json.JSONDecodeError) as error:
         raise PrivilegeBundleError(f"invalid bundle JSON: {label}") from error
     return _mapping(decoded, f"bundle JSON is not an object: {label}")
@@ -135,7 +166,12 @@ def _objects(value: object, message: str) -> list[object]:
 
 
 def _safe_relative(value: object) -> str:
-    if not isinstance(value, str) or not value or value.startswith("/") or "\0" in value:
+    if (
+        not isinstance(value, str)
+        or not value
+        or value.startswith("/")
+        or "\0" in value
+    ):
         raise PrivilegeBundleError("bundle artifact path is invalid")
     path = Path(value)
     if path == Path() or ".." in path.parts:
@@ -175,7 +211,9 @@ def _reviewed_artifact_pins() -> dict[str, ArtifactPin]:
     lock_path = root / _REVIEWED_LOCK
     lock_bytes = _read_regular(lock_path)
     if hashlib.sha256(lock_bytes).hexdigest() != _REVIEWED_LOCK_SHA256:
-        raise PrivilegeBundleError("reviewed artifact lock differs from its trusted pin")
+        raise PrivilegeBundleError(
+            "reviewed artifact lock differs from its trusted pin"
+        )
     lock = _json_bytes(lock_bytes, lock_path.name)
     if lock.get("version") != 1:
         raise PrivilegeBundleError("reviewed artifact lock version differs")
@@ -204,12 +242,20 @@ def _artifacts(value: object) -> tuple[Artifact, ...]:
         path = _safe_relative(entry["path"])
         digest = entry["sha256"]
         pin = trusted[role]
-        if not isinstance(digest, str) or _SHA256.fullmatch(digest) is None or path in seen_paths:
+        if (
+            not isinstance(digest, str)
+            or _SHA256.fullmatch(digest) is None
+            or path in seen_paths
+        ):
             raise PrivilegeBundleError(f"invalid bundle artifact: {role}")
         if path != pin.path:
-            raise PrivilegeBundleError(f"bundle artifact must use a dedicated path: {role}")
+            raise PrivilegeBundleError(
+                f"bundle artifact must use a dedicated path: {role}"
+            )
         if digest != pin.sha256:
-            raise PrivilegeBundleError(f"bundle artifact is not independently reviewed: {role}")
+            raise PrivilegeBundleError(
+                f"bundle artifact is not independently reviewed: {role}"
+            )
         seen_paths.add(path)
         result.append(Artifact(role=role, path=path, sha256=digest))
     return tuple(result)
@@ -248,7 +294,11 @@ def _trusted_selected_keys() -> dict[str, str]:
         if not comment.startswith("ntw@yk-"):
             continue
         label = comment.removeprefix("ntw@yk-")
-        if label in records or label not in _TRUSTED_KEY_FINGERPRINTS or _PUBLIC_KEY.fullmatch(public_key) is None:
+        if (
+            label in records
+            or label not in _TRUSTED_KEY_FINGERPRINTS
+            or _PUBLIC_KEY.fullmatch(public_key) is None
+        ):
             raise PrivilegeBundleError("trusted SSH roster is invalid")
         if _fingerprint(public_key) != _TRUSTED_KEY_FINGERPRINTS[label]:
             raise PrivilegeBundleError("trusted SSH roster key fingerprint differs")
@@ -323,6 +373,77 @@ def _exact_bundle_files(bundle: Path, artifacts: tuple[Artifact, ...]) -> None:
         raise PrivilegeBundleError("bundle has missing or extra files")
 
 
+def _activation_artifacts(bundle: Path, value: object) -> tuple[Artifact, ...]:
+    """Check a future activation candidate structurally before refusing it.
+
+    This deliberately does not accept candidate-supplied digests as trust.
+    The separately reviewed full-role lock has not been created yet, so no
+    activation candidate can pass this function.
+    """
+    artifacts = _mapping(value, "activation bundle production roles are invalid")
+    if frozenset(artifacts) != PRODUCTION_ARTIFACT_ROLES:
+        raise PrivilegeBundleError("activation bundle production roles differ")
+    result: list[Artifact] = []
+    seen_paths: set[str] = set()
+    for role in PRODUCTION_ARTIFACT_ROLES:
+        entry = _mapping(artifacts[role], f"activation artifact is invalid: {role}")
+        if frozenset(entry) != frozenset({"path", "sha256"}):
+            raise PrivilegeBundleError(f"activation artifact is invalid: {role}")
+        path = _safe_relative(entry["path"])
+        digest = entry["sha256"]
+        if (
+            not isinstance(digest, str)
+            or _SHA256.fullmatch(digest) is None
+            or path in seen_paths
+        ):
+            raise PrivilegeBundleError(f"activation artifact is invalid: {role}")
+        source = bundle / path
+        _safe_regular(source)
+        if _sha256(source) != digest:
+            raise PrivilegeBundleError(f"activation artifact differs: {role}")
+        seen_paths.add(path)
+        result.append(Artifact(role=role, path=path, sha256=digest))
+    return tuple(result)
+
+
+def require_reviewed_activation_bundle(bundle: Path) -> None:
+    """Refuse activation until every production role has an independent pin.
+
+    Staging is intentionally narrower than activation. This check lets a
+    future root lifecycle prove that a bundle has the complete production
+    shape, but fails before any candidate key or digest becomes trusted.
+    """
+    _safe_directory(bundle)
+    manifest_path = bundle / "manifest.json"
+    manifest = _json_bytes(_read_regular(manifest_path), manifest_path.name)
+    required_fields = frozenset(
+        {
+            "version",
+            "state",
+            "protocol_version",
+            "proof_provider",
+            "artifacts",
+            "selected_keys",
+        }
+    )
+    if (
+        frozenset(manifest) != required_fields
+        or manifest.get("version") != 1
+        or manifest.get("state") != "ready"
+        or manifest.get("protocol_version") != 2
+        or manifest.get("proof_provider") is not False
+    ):
+        raise PrivilegeBundleError(
+            "activation bundle is not a production version-two candidate"
+        )
+    artifacts = _activation_artifacts(bundle, manifest["artifacts"])
+    _keys(manifest["selected_keys"])
+    _exact_bundle_files(bundle, artifacts)
+    raise PrivilegeLifecycleUnavailable(
+        "reviewed production lock is absent; activation remains unavailable"
+    )
+
+
 def stage_privilege_bundle(destination: Path, bundle: Path) -> StagedPrivilegeBundle:
     """Copy an exact, production-only bundle to a new inactive release directory.
 
@@ -335,10 +456,17 @@ def stage_privilege_bundle(destination: Path, bundle: Path) -> StagedPrivilegeBu
     manifest_bytes = _read_regular(manifest_path)
     manifest_digest = hashlib.sha256(manifest_bytes).hexdigest()
     manifest = _json_bytes(manifest_bytes, manifest_path.name)
-    expected_fields = frozenset({
-        "version", "state", "protocol_version", "proof_provider", "unavailable_roles", "artifacts",
-        "selected_keys",
-    })
+    expected_fields = frozenset(
+        {
+            "version",
+            "state",
+            "protocol_version",
+            "proof_provider",
+            "unavailable_roles",
+            "artifacts",
+            "selected_keys",
+        }
+    )
     if (
         frozenset(manifest) != expected_fields
         or manifest.get("version") != 1
@@ -346,7 +474,9 @@ def stage_privilege_bundle(destination: Path, bundle: Path) -> StagedPrivilegeBu
         or manifest.get("protocol_version") != 1
         or manifest.get("proof_provider") is not False
     ):
-        raise PrivilegeBundleError("bundle is not an inactive unavailable version-one bundle")
+        raise PrivilegeBundleError(
+            "bundle is not an inactive unavailable version-one bundle"
+        )
     _unavailable_roles(manifest["unavailable_roles"])
     artifact_list = _artifacts(manifest["artifacts"])
     artifacts = {artifact.role: artifact for artifact in artifact_list}
@@ -359,7 +489,9 @@ def stage_privilege_bundle(destination: Path, bundle: Path) -> StagedPrivilegeBu
             raise PrivilegeBundleError(f"bundle artifact differs: {artifact.role}")
     _check_semantic_artifacts(bundle, artifacts)
     if destination.exists() or destination.is_symlink():
-        raise PrivilegeBundleError("inactive privilege bundle destination already exists")
+        raise PrivilegeBundleError(
+            "inactive privilege bundle destination already exists"
+        )
     destination.mkdir(mode=0o700, parents=True)
     try:
         for artifact in artifact_list:
@@ -369,7 +501,9 @@ def stage_privilege_bundle(destination: Path, bundle: Path) -> StagedPrivilegeBu
             shutil.copyfile(source, target)
             target.chmod(0o600)
             if _sha256(target) != artifact.sha256:
-                raise PrivilegeBundleError(f"staged privilege artifact changed: {artifact.role}")
+                raise PrivilegeBundleError(
+                    f"staged privilege artifact changed: {artifact.role}"
+                )
         copied_manifest = destination / "manifest.json"
         copied_manifest.write_bytes(manifest_bytes)
         copied_manifest.chmod(0o600)
@@ -379,4 +513,6 @@ def stage_privilege_bundle(destination: Path, bundle: Path) -> StagedPrivilegeBu
         # Destination is created by this call and sits under an inactive release stage.
         shutil.rmtree(destination, ignore_errors=True)
         raise
-    return StagedPrivilegeBundle(destination=destination, selected_keys=keys, protocol_version=1)
+    return StagedPrivilegeBundle(
+        destination=destination, selected_keys=keys, protocol_version=1
+    )

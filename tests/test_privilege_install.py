@@ -5,12 +5,18 @@ from __future__ import annotations
 import hashlib
 import json
 import stat
+import subprocess
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
 import privilege_install
 import pytest
-from privilege_install import PrivilegeBundleError, stage_privilege_bundle
+from privilege_install import (
+    PrivilegeBundleError,
+    PrivilegeLifecycleUnavailable,
+    require_reviewed_activation_bundle,
+    stage_privilege_bundle,
+)
 
 import install
 
@@ -33,9 +39,13 @@ def _bundle(tmp_path: Path) -> Path:
     bundle.mkdir(mode=0o700)
     files = {
         "helpers/privilege-verify": b"verifier\n",
-        "helpers/manifest.json": json.dumps({
-            "schema": 1, "mode": "production", "proof_provider": False,
-        }).encode(),
+        "helpers/manifest.json": json.dumps(
+            {
+                "schema": 1,
+                "mode": "production",
+                "proof_provider": False,
+            }
+        ).encode(),
     }
     roles = {
         "helper_verify": "helpers/privilege-verify",
@@ -124,7 +134,8 @@ def _remove_helper_verifier(bundle: Path) -> None:
 
 
 def test_stage_copies_exact_inactive_bundle_and_never_activates(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     bundle = _bundle(tmp_path)
     _trust_fixture(monkeypatch, bundle)
@@ -136,12 +147,16 @@ def test_stage_copies_exact_inactive_bundle_and_never_activates(
     assert staged.protocol_version == 1
     assert staged.selected_keys["0406"] != staged.selected_keys["0407"]
     assert (destination / "helpers/privilege-verify").read_bytes() == b"verifier\n"
-    assert stat.S_IMODE((destination / "helpers/privilege-verify").stat().st_mode) == 0o600
+    assert (
+        stat.S_IMODE((destination / "helpers/privilege-verify").stat().st_mode) == 0o600
+    )
     assert _manifest(destination)["state"] == "inactive-unavailable"
     assert not (destination / "native/privilege-broker").exists()
 
 
-def test_stage_refuses_artifact_hashes_declared_only_by_candidate(tmp_path: Path) -> None:
+def test_stage_refuses_artifact_hashes_declared_only_by_candidate(
+    tmp_path: Path,
+) -> None:
     bundle = _bundle(tmp_path)
 
     with pytest.raises(PrivilegeBundleError, match="independently reviewed"):
@@ -159,7 +174,8 @@ def test_stage_refuses_artifact_hashes_declared_only_by_candidate(tmp_path: Path
     ],
 )
 def test_stage_refuses_nonproduction_unsafe_or_extra_bundle_files(
-    tmp_path: Path, mutate: Callable[[Path], None],
+    tmp_path: Path,
+    mutate: Callable[[Path], None],
 ) -> None:
     bundle = _bundle(tmp_path)
     mutate(bundle)
@@ -169,7 +185,8 @@ def test_stage_refuses_nonproduction_unsafe_or_extra_bundle_files(
 
 
 def test_stage_refuses_proof_helper_even_if_top_level_manifest_lies(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     bundle = _bundle(tmp_path)
     helper = bundle / "helpers/manifest.json"
@@ -190,7 +207,8 @@ def test_stage_refuses_proof_helper_even_if_top_level_manifest_lies(
 
 
 def test_stage_refuses_substituted_selected_key(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     bundle = _bundle(tmp_path)
     _trust_fixture(monkeypatch, bundle)
@@ -201,7 +219,9 @@ def test_stage_refuses_substituted_selected_key(
     selected = key_values["0406"]
     assert isinstance(selected, dict)
     selected_values = cast("dict[str, object]", selected)
-    selected_values["public_key"] = "sk-ssh-ed25519@openssh.com AAAAC3NzaC1lZDI1NTE5AAAAICCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC"
+    selected_values["public_key"] = (
+        "sk-ssh-ed25519@openssh.com AAAAC3NzaC1lZDI1NTE5AAAAICCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC"
+    )
     _save_manifest(bundle, manifest)
 
     with pytest.raises(PrivilegeBundleError, match="selected key"):
@@ -217,7 +237,8 @@ def test_stage_refuses_duplicate_manifest_fields(tmp_path: Path) -> None:
 
 
 def test_artifacts_refuse_top_level_manifest_path_alias(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     bundle = _bundle(tmp_path)
     _trust_fixture(monkeypatch, bundle)
@@ -237,17 +258,22 @@ def test_artifacts_refuse_top_level_manifest_path_alias(
 
 
 def test_stage_copies_validated_manifest_bytes_after_source_swaps(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     bundle = _bundle(tmp_path)
     _trust_fixture(monkeypatch, bundle)
     validated_manifest = (bundle / "manifest.json").read_bytes()
 
-    def mutate_source_manifest(source: Path, _artifacts: Mapping[str, privilege_install.Artifact]) -> None:
+    def mutate_source_manifest(
+        source: Path, _artifacts: Mapping[str, privilege_install.Artifact]
+    ) -> None:
         assert source == bundle
         (source / "manifest.json").write_bytes(validated_manifest + b" ")
 
-    monkeypatch.setattr(privilege_install, "_check_semantic_artifacts", mutate_source_manifest)
+    monkeypatch.setattr(
+        privilege_install, "_check_semantic_artifacts", mutate_source_manifest
+    )
 
     staged = stage_privilege_bundle(tmp_path / "release/privilege/inactive", bundle)
 
@@ -256,7 +282,8 @@ def test_stage_copies_validated_manifest_bytes_after_source_swaps(
 
 
 def test_build_stages_privilege_bundle_without_current_ssh_or_plugin_changes(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     bundle = _bundle(tmp_path)
     _trust_fixture(monkeypatch, bundle)
@@ -265,8 +292,13 @@ def test_build_stages_privilege_bundle_without_current_ssh_or_plugin_changes(
     monkeypatch.setenv("OMARCHY_AUTH_PROMPTS_TEST", "1")
     monkeypatch.setenv("HOME", str(home))
 
-    release = install.build("inactive-v1", home=home, source=source, privilege_bundle=bundle,
-                            out=lambda _line: None)
+    release = install.build(
+        "inactive-v1",
+        home=home,
+        source=source,
+        privilege_bundle=bundle,
+        out=lambda _line: None,
+    )
 
     layout = install.Layout(home)
     assert release == layout.releases / "inactive-v1"
@@ -277,3 +309,152 @@ def test_build_stages_privilege_bundle_without_current_ssh_or_plugin_changes(
     assert (release / "privilege/inactive/manifest.json").is_file()
     assert (release / "bin/privilege-seat").is_file()
     assert "privilege-seat" not in install.LAUNCHERS
+
+
+def test_activation_bundle_requires_each_production_role_before_any_root_lifecycle(
+    tmp_path: Path,
+) -> None:
+    bundle = tmp_path / "candidate"
+    bundle.mkdir()
+    _write(
+        bundle / "manifest.json",
+        json.dumps(
+            {
+                "version": 1,
+                "state": "ready",
+                "protocol_version": 2,
+                "proof_provider": False,
+                "artifacts": {},
+                "selected_keys": {},
+            }
+        ).encode(),
+    )
+
+    with pytest.raises(PrivilegeBundleError, match="production roles"):
+        require_reviewed_activation_bundle(bundle)
+
+
+def test_activation_bundle_refuses_without_a_reviewed_full_production_lock(
+    tmp_path: Path,
+) -> None:
+    bundle = tmp_path / "candidate"
+    bundle.mkdir()
+    keys = {
+        "0406": "sk-ssh-ed25519@openssh.com AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAAAAIFeaWb7JplXw887WzS6P6buVRlvnqoYjpmlWe+eb5yLXAAAAB3NzaDpudHc=",
+        "0407": "sk-ssh-ed25519@openssh.com AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAAAAICOLfb8sDuYqE/H0ERmDpaRCLkGql1pgt1OEtSS/LEV9AAAAB3NzaDpudHc=",
+    }
+    roles = {
+        role: {"path": f"roles/{role}", "sha256": _digest(b"candidate")}
+        for role in privilege_install.PRODUCTION_ARTIFACT_ROLES
+    }
+    for entry in roles.values():
+        path = entry["path"]
+        assert isinstance(path, str)
+        _write(bundle / path, b"candidate")
+    _write(
+        bundle / "manifest.json",
+        json.dumps(
+            {
+                "version": 1,
+                "state": "ready",
+                "protocol_version": 2,
+                "proof_provider": False,
+                "artifacts": roles,
+                "selected_keys": {
+                    label: {
+                        "public_key": public_key,
+                        "sha256": _digest(public_key.encode()),
+                    }
+                    for label, public_key in keys.items()
+                },
+            }
+        ).encode(),
+    )
+
+    with pytest.raises(PrivilegeLifecycleUnavailable, match="reviewed production lock"):
+        require_reviewed_activation_bundle(bundle)
+
+
+def test_activation_bundle_rejects_an_unpinned_selected_key_before_root_lifecycle(
+    tmp_path: Path,
+) -> None:
+    bundle = tmp_path / "candidate"
+    bundle.mkdir()
+    roles = {
+        role: {"path": f"roles/{role}", "sha256": _digest(b"candidate")}
+        for role in privilege_install.PRODUCTION_ARTIFACT_ROLES
+    }
+    for entry in roles.values():
+        path = entry["path"]
+        assert isinstance(path, str)
+        _write(bundle / path, b"candidate")
+    _write(
+        bundle / "manifest.json",
+        json.dumps(
+            {
+                "version": 1,
+                "state": "ready",
+                "protocol_version": 2,
+                "proof_provider": False,
+                "artifacts": roles,
+                "selected_keys": {
+                    "0406": {
+                        "public_key": "candidate",
+                        "sha256": _digest(b"candidate"),
+                    },
+                    "0407": {
+                        "public_key": "candidate-2",
+                        "sha256": _digest(b"candidate-2"),
+                    },
+                },
+            }
+        ).encode(),
+    )
+
+    with pytest.raises(PrivilegeBundleError, match="selected key binding differs"):
+        require_reviewed_activation_bundle(bundle)
+
+
+@pytest.mark.parametrize(
+    "command", ["enroll", "activate-profile", "maintenance", "disable", "rollback"]
+)
+def test_inactive_root_command_template_never_performs_a_lifecycle_action(
+    command: str,
+) -> None:
+    root = Path(__file__).resolve().parent.parent
+    command_path = root / "privilege/packaging/install-root.py"
+
+    result = subprocess.run(
+        ["python3", str(command_path), "--inactive-template", command],
+        capture_output=True,
+        check=False,
+        text=True,
+    )
+
+    assert result.returncode == 0
+    assert "no root lifecycle action was performed" in result.stdout
+
+
+def test_root_command_refuses_without_the_explicit_inactive_template_flag() -> None:
+    root = Path(__file__).resolve().parent.parent
+    command_path = root / "privilege/packaging/install-root.py"
+
+    result = subprocess.run(
+        ["python3", str(command_path), "maintenance"],
+        capture_output=True,
+        check=False,
+        text=True,
+    )
+
+    assert result.returncode == 2
+    assert "not installed" in result.stderr
+
+
+def test_static_service_and_maintenance_hook_are_fail_closed_templates() -> None:
+    root = Path(__file__).resolve().parent.parent
+    service = (root / "privilege/systemd/omarchy-privilege-broker.service").read_text()
+    hook = (root / "privilege/packaging/privilege-policy-maintenance.hook").read_text()
+
+    assert "ConditionPathExists=/etc/omarchy-privilege/installed" in service
+    assert "NoNewPrivileges=yes" in service
+    assert "--inactive-template" in hook

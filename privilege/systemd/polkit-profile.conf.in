@@ -1,0 +1,3 @@
+# Installed only after the root lifecycle validates a reviewed profile snapshot.
+[Service]
+Environment=OMARCHY_PRIVILEGE_PROFILE=inactive-unavailable
