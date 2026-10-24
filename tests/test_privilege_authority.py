@@ -709,6 +709,7 @@ def test_admission_report_requires_path_denials_and_broker_proofs(tmp_path: Path
         "broker_wrong_route_binding_refused": True,
         "broker_wrong_uid_refused": True,
         "broker_wrong_cgroup_refused": True,
+        "broker_legacy_prepare_refused": True,
         "broker_accepts_exact_scoped_kernel_peer": True,
         "broker_duplicate_request_refused": True,
         "broker_invalid_authority_refused": True,
@@ -717,6 +718,15 @@ def test_admission_report_requires_path_denials_and_broker_proofs(tmp_path: Path
         "broker_fixture_cancels_prepared_request": True,
         "broker_fixture_cancels_second_request": True,
         "broker_terminal_pending_request_retires": True,
+        "broker_target_close_cancels_prepared_request": True,
+        "v2_unbound_controller_refused": True,
+        "broker_route_rpc_open_launch_and_close": True,
+        "broker_route_rpc_policy_drift_refuses_launch": True,
+        "broker_route_rpc_maintenance_closes_scope": True,
+        "broker_route_rpc_socket_tamper_refused": True,
+        "broker_route_rpc_unauthorized_group_refused": True,
+        "broker_route_rpc_status_unknown_and_prepare_unavailable": True,
+        "broker_service_legacy_prepare_refused": True,
     }
     _fixture_report(report, checks)
     contents = json.loads(report.read_text())
@@ -735,8 +745,8 @@ def test_admission_report_requires_path_denials_and_broker_proofs(tmp_path: Path
         PrivilegeVM(AdmissionTransport(report)).run_suite("authority-admission")
 
 
-def test_admission_seed_is_separate_from_signature_proof() -> None:
-    """Path denials use a sealed non-secret blob without staging a signer or PIN wrapper."""
+def test_admission_seed_stages_reviewed_broker_signing_without_a_pin_wrapper() -> None:
+    """Admission uses reviewed software signing and never stages the proof PIN wrapper."""
     repository = Path(__file__).resolve().parent.parent
     provenance = repository / "privilege/lab/provenance.sh"
     result = subprocess.run(
@@ -750,8 +760,21 @@ def test_admission_seed_is_separate_from_signature_proof() -> None:
     )
     source = {line.removeprefix("source:") for line in result.stdout.splitlines() if line.startswith("source:")}
     seed = {line.removeprefix("seed:") for line in result.stdout.splitlines() if line.startswith("seed:")}
-    assert {"privilege/lab/admission-public-blob", ".privilege-build/native/privilege_authority_suite"} <= source
-    assert seed == {"guest-run.sh", "authority-suite", "policy-suite", "policy-transition", "admission-public-blob"}
+    assert {
+        "privilege/lab/admission-public-blob",
+        ".privilege-build/native/privilege_authority_suite",
+        ".privilege-build/crypto/review19-production/privilege-verify",
+        ".privilege-build/crypto/review19-production/privilege-broker-sign",
+    } <= source
+    assert seed == {
+        "guest-run.sh",
+        "authority-suite",
+        "policy-suite",
+        "policy-transition",
+        "admission-public-blob",
+        "production-verifier",
+        "production-broker-signer",
+    }
     assert "pair:privilege/lab/admission-public-blob|admission-public-blob" in result.stdout
     assert "proof-signer" not in seed
     guest = (repository / "privilege/lab/guest-run.sh").read_text()

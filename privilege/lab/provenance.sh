@@ -214,6 +214,8 @@ admission_input_paths=(
     tests/privilege_lab.py tests/test_privilege_authority.py
     .privilege-build/native/privilege_authority_suite
     .privilege-build/native/privilege_policy_suite
+    .privilege-build/crypto/review19-production/privilege-verify
+    .privilege-build/crypto/review19-production/privilege-broker-sign
 )
 lifecycle_input_paths=()
 for lifecycle_path in "${admission_input_paths[@]}"; do
@@ -236,7 +238,10 @@ reverse_input_paths=("${seat_death_input_paths[@]}")
 scope_seed_paths=(guest-run.sh scope-suite outcomes-test requester-submissions-test requester-status-proof-test)
 scope_attacks_seed_paths=(guest-run.sh scope-suite)
 callback_seed_paths=(guest-run.sh authority-suite callback-suite)
-admission_seed_paths=(guest-run.sh authority-suite policy-suite policy-transition admission-public-blob)
+admission_seed_paths=(
+    guest-run.sh authority-suite policy-suite policy-transition admission-public-blob
+    production-verifier production-broker-signer
+)
 authority_seed_paths=(
     guest-run.sh scope-suite outcomes-test requester-submissions-test requester-status-proof-test authority-suite policy-suite policy-transition
     production-verifier production-manifest.json
@@ -301,6 +306,8 @@ admission_stage_pairs=(
     .privilege-build/native/privilege_policy_suite\|policy-suite
     privilege/lab/policy-transition\|policy-transition
     privilege/lab/admission-public-blob\|admission-public-blob
+    .privilege-build/crypto/review19-production/privilege-verify\|production-verifier
+    .privilege-build/crypto/review19-production/privilege-broker-sign\|production-broker-signer
 )
 lifecycle_stage_pairs=()
 for lifecycle_pair in "${authority_stage_pairs[@]}"; do

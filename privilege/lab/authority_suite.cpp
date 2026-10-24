@@ -71,6 +71,8 @@ constexpr char proof_signer_path[] = "/usr/local/libexec/omarchy-privilege-lab-s
 constexpr char target_turn_path[] = "/run/user/1000/omarchy-auth-prompts/pkexec.lock";
 constexpr char scope_turn_socket[] = "/run/user/1000/omarchy-auth-prompts/authority-turn.sock";
 constexpr char broker_peer_socket[] = "/run/user/1000/omarchy-auth-prompts/broker-peer.sock";
+constexpr char broker_private_key_path[] = "/var/lib/omarchy-privilege-lab/crypto/broker-key";
+constexpr char broker_public_key_path[] = "/var/lib/omarchy-privilege-lab/crypto/broker-key.blob";
 constexpr char agent_death_path[] = "/run/omarchy-privilege-lab/agent-death-on-begin";
 constexpr std::string_view agent_death_token{"kill-after-bound-begin-v1\n"};
 constexpr int marker_descriptor = 3;
@@ -1207,16 +1209,28 @@ auto enrolled_broker() -> privilege::MachineIdentity {
 }
 
 auto broker_policy(const privilege::AuthorityInstance &instance,
+                   std::span<const privilege::Route> routes, std::size_t pending_limit,
+                   const privilege::MachineIdentity &broker_identity)
+    -> privilege::Result<privilege::RootPolicy>;
+
+auto broker_policy(const privilege::AuthorityInstance &instance,
                    const std::span<const privilege::Route> routes, const std::size_t pending_limit)
+    -> privilege::Result<privilege::RootPolicy> {
+    return broker_policy(instance, routes, pending_limit, enrolled_broker());
+}
+
+auto broker_policy(const privilege::AuthorityInstance &instance,
+                   const std::span<const privilege::Route> routes, const std::size_t pending_limit,
+                   const privilege::MachineIdentity &broker_identity)
     -> privilege::Result<privilege::RootPolicy> {
     std::vector<privilege::RouteEnrollment> enrollments;
     enrollments.reserve(routes.size());
     for (const privilege::Route &route : routes) {
         enrollments.push_back({
             .route = route,
-            .requester_broker = enrolled_broker(),
-            .target_broker = enrolled_broker(),
-            .seat_broker = enrolled_broker(),
+            .requester_broker = broker_identity,
+            .target_broker = broker_identity,
+            .seat_broker = broker_identity,
             .allowed_keys = {route.selected_key},
             .caller_uids = {1000U},
             .administrator_uids = {1000U},
@@ -1232,8 +1246,58 @@ auto broker_policy(const privilege::AuthorityInstance &instance,
 }
 
 auto broker_policy(const privilege::AuthorityInstance &instance, const privilege::Route &route,
-                   const std::size_t pending_limit) -> privilege::Result<privilege::RootPolicy> {
-    return broker_policy(instance, std::span{&route, 1U}, pending_limit);
+                   const std::size_t pending_limit,
+                   const privilege::MachineIdentity &broker_identity)
+    -> privilege::Result<privilege::RootPolicy> {
+    return broker_policy(instance, std::span{&route, 1U}, pending_limit, broker_identity);
+}
+
+[[nodiscard]] auto admission_broker_identity() -> std::optional<privilege::MachineIdentity> {
+    std::ifstream input{broker_public_key_path, std::ios::binary};
+    if (!input.is_open()) {
+        return std::nullopt;
+    }
+    const std::vector<char> encoded{std::istreambuf_iterator<char>{input},
+                                    std::istreambuf_iterator<char>{}};
+    if ((!input.good() && !input.eof()) || encoded.empty()) {
+        return std::nullopt;
+    }
+    privilege::MachineIdentity identity;
+    identity.pinned_key.reserve(encoded.size());
+    for (const char byte : encoded) {
+        identity.pinned_key.push_back(static_cast<std::byte>(static_cast<unsigned char>(byte)));
+    }
+    return identity;
+}
+
+[[nodiscard]] auto
+signed_origin_attestation(privilege::Broker &broker, const privilege::RootPolicy &policy,
+                          privilege::KernelPeer &peer, const privilege::Invocation &invocation,
+                          const privilege::RequestId request_id,
+                          const privilege::MachineIdentity &requester_broker)
+    -> privilege::Result<privilege::OriginAttestation> {
+    const auto digest = privilege::invocation_digest(invocation);
+    if (!digest.has_value()) {
+        return std::unexpected{digest.error()};
+    }
+    const auto issued = broker.issue_origin_preflight_internal(peer, request_id, *digest);
+    if (!issued.has_value()) {
+        return std::unexpected{issued.error()};
+    }
+    return privilege::sign_origin_attestation(
+        policy, {
+                    .attestation =
+                        {
+                            .route_id = issued->route_id,
+                            .request_id = issued->request_id,
+                            .target_nonce = issued->target_nonce,
+                            .requester_caller = peer.process(),
+                            .invocation_digest = issued->invocation_digest,
+                            .requester_broker = requester_broker,
+                            .signature = {},
+                        },
+                    .private_key = broker_private_key_path,
+                });
 }
 
 class GuestOriginVerifier final : public privilege::OriginAttestationVerifier {
@@ -1385,8 +1449,8 @@ auto v2_pap2_receipt_commits(privilege::Launcher &launcher, const privilege::Sco
 auto v2_onward_lifecycle(privilege::Launcher &launcher,
                          const privilege::AuthorityInstance &instance,
                          const privilege::Route &route, const privilege::Scope &scope,
-                         privilege::OutcomeStore &outcomes, const privilege::ByteView public_key)
-    -> bool {
+                         privilege::OutcomeStore &outcomes, const privilege::ByteView public_key,
+                         const std::filesystem::path &administrator_enrollment) -> bool {
     const std::string cgroup_procs =
         "/sys/fs/cgroup/omarchy-privilege/s-" + hex(scope.request_id) + "/cgroup.procs";
     auto peer = held_uid_1000_peer(1000U, 1000U, cgroup_procs);
@@ -1420,7 +1484,7 @@ auto v2_onward_lifecycle(privilege::Launcher &launcher,
             .target_boot_identity = instance.broker_boot_identity,
             .policy_generation = instance.policy_generation,
             .lifetime = std::chrono::seconds{30},
-            .maximum_pending = 2U,
+            .maximum_pending = 3U,
         },
         clock, verifier, classifier);
     if (!state.has_value()) {
@@ -1437,11 +1501,34 @@ auto v2_onward_lifecycle(privilege::Launcher &launcher,
     if (!rejected_invocation.has_value() || !invocation.has_value()) {
         return false;
     }
+    auto strict_launcher = privilege::Launcher::create(instance, route, guest_requester_broker(),
+                                                       outcomes, administrator_enrollment);
+    if (!strict_launcher.has_value()) {
+        return false;
+    }
+    const auto unbound_claim =
+        claim_v2_origin(**state, peer->peer(), *policy, *lease, *invocation, random_id());
+    if (!unbound_claim.has_value()) {
+        return false;
+    }
+    const auto unbound_job =
+        (*strict_launcher)->prepare_onward_job(*invocation, scope, *unbound_claim);
+    if (!unbound_job.has_value()) {
+        return false;
+    }
+    const auto unbound_challenge =
+        (*strict_launcher)->approval_challenge_v2(unbound_job->request_id);
+    const auto unbound_outcome = (*strict_launcher)->query_outcome(unbound_job->request_id);
     const auto rejected_claim =
         claim_v2_origin(**state, peer->peer(), *policy, *lease, *rejected_invocation, random_id());
     const auto claimed =
         claim_v2_origin(**state, peer->peer(), *policy, *lease, *invocation, random_id());
-    return check(rejected_claim.has_value() &&
+    return check(!unbound_challenge.has_value() &&
+                     unbound_challenge.error() == privilege::Error::denied &&
+                     unbound_outcome.has_value() &&
+                     std::holds_alternative<privilege::NotStarted>(unbound_outcome->outcome),
+                 "v2_unbound_controller_refused") &&
+           check(rejected_claim.has_value() &&
                      v2_pap1_receipt_refused(launcher, scope, *rejected_invocation, *rejected_claim,
                                              route, public_key),
                  "v2_pap1_receipt_refused_at_commit") &&
@@ -1889,18 +1976,13 @@ auto v2_onward_lifecycle(privilege::Launcher &launcher,
 }
 
 struct ServicePrepareProof final {
-    privilege::RequestId request_id;
-    privilege::RequestId second_request_id;
-    bool accepted{};
-    bool second_accepted{};
-    bool cap_refused{};
-    bool wrong_route_refused{};
+    bool first_refused{};
+    bool second_refused{};
 };
 
 [[nodiscard]] auto receive_broker_peer(int listener)
     -> std::optional<std::pair<Descriptor, privilege::KernelPeer>>;
-[[nodiscard]] auto service_prepare_proof(privilege::BrokerStatusServer &server, int peer_listener,
-                                         const privilege::Route &second_route)
+[[nodiscard]] auto service_prepare_proof(privilege::BrokerStatusServer &server, int peer_listener)
     -> ServicePrepareProof;
 
 [[nodiscard]] auto broker_route_rpc_matrix(const privilege::AuthorityInstance &instance,
@@ -1987,8 +2069,7 @@ struct ServicePrepareProof final {
                           serve_next_rpc(**server) && serve_next_rpc(**server) &&
                           serve_next_rpc(**server) && serve_next_rpc(**server);
     const ServicePrepareProof proof =
-        launched ? service_prepare_proof(**server, peer_listener.get(), second_route)
-                 : ServicePrepareProof{};
+        launched ? service_prepare_proof(**server, peer_listener.get()) : ServicePrepareProof{};
     bool maintenance_entered = false;
     const bool served =
         launched &&
@@ -1997,15 +2078,6 @@ struct ServicePrepareProof final {
     maintenance_write.reset();
     const bool child_exited = ::waitpid(child, &status, 0) == child && status == 0;
     (void)::alarm(0U);
-    auto reopened_outcomes = privilege::OutcomeStore::open(outcomes_path);
-    const auto cancelled = reopened_outcomes.has_value()
-                               ? (*reopened_outcomes)->query(proof.request_id)
-                               : privilege::Result<privilege::ExecutionResult>{
-                                     std::unexpected{privilege::Error::denied}};
-    const auto second_cancelled = reopened_outcomes.has_value()
-                                      ? (*reopened_outcomes)->query(proof.second_request_id)
-                                      : privilege::Result<privilege::ExecutionResult>{
-                                            std::unexpected{privilege::Error::denied}};
     (void)::unlink(policy_path);
     (*server).reset();
     (void)::rmdir(socket_directory);
@@ -2014,15 +2086,8 @@ struct ServicePrepareProof final {
            check(completed, "broker_route_rpc_policy_drift_refuses_launch") &&
            check(completed && maintenance_entered, "broker_route_rpc_maintenance_closes_scope") &&
            check(completed, "broker_route_rpc_status_unknown_and_prepare_unavailable") &&
-           check(proof.accepted && proof.second_accepted && proof.cap_refused &&
-                     proof.wrong_route_refused,
-                 "broker_service_retains_launcher_for_internal_prepare") &&
-           check(cancelled.has_value() &&
-                     std::holds_alternative<privilege::NotStarted>(cancelled->outcome),
-                 "broker_service_close_cancels_prepared_request") &&
-           check(second_cancelled.has_value() &&
-                     std::holds_alternative<privilege::NotStarted>(second_cancelled->outcome),
-                 "broker_service_two_routes_bind_exact_launcher");
+           check(proof.first_refused && proof.second_refused,
+                 "broker_service_legacy_prepare_refused");
 }
 
 auto receive_broker_peer(int listener)
@@ -2049,8 +2114,8 @@ auto receive_broker_peer(int listener)
     return std::pair{std::move(client), std::move(received->first)};
 }
 
-auto service_prepare_proof(privilege::BrokerStatusServer &server, const int peer_listener,
-                           const privilege::Route &second_route) -> ServicePrepareProof {
+auto service_prepare_proof(privilege::BrokerStatusServer &server, const int peer_listener)
+    -> ServicePrepareProof {
     auto peer = receive_broker_peer(peer_listener);
     auto second_peer = receive_broker_peer(peer_listener);
     const auto first_invocation = invocation_for(random_id());
@@ -2059,43 +2124,13 @@ auto service_prepare_proof(privilege::BrokerStatusServer &server, const int peer
         !second_invocation.has_value()) {
         return {};
     }
-    const privilege::PrepareRequest first{
-        .request_id = random_id(),
-        .invocation = *first_invocation,
-    };
-    const privilege::PrepareRequest second{
-        .request_id = random_id(),
-        .invocation = *second_invocation,
-    };
-    const auto accepted = server.prepare_internal(peer->second, first);
-    const auto second_accepted = server.prepare_internal(second_peer->second, second);
-    const auto capped = server.prepare_internal(
+    const auto first = server.prepare_internal(
         peer->second, {.request_id = random_id(), .invocation = *first_invocation});
-    auto unleased_scope =
-        privilege::launch_scope(second_route, {bytes(guest_program), bytes("broker-peer")});
-    if (!unleased_scope.has_value()) {
-        return {
-            .request_id = first.request_id,
-            .second_request_id = second.request_id,
-            .accepted = accepted.has_value(),
-            .second_accepted = second_accepted.has_value(),
-            .cap_refused = !capped.has_value(),
-        };
-    }
-    ScopeGuard const unleased_guard{*unleased_scope, false};
-    auto unleased_peer = receive_broker_peer(peer_listener);
-    const auto wrong_route =
-        unleased_peer.has_value()
-            ? server.prepare_internal(unleased_peer->second,
-                                      {.request_id = random_id(), .invocation = *second_invocation})
-            : privilege::Result<privilege::OwnedJob>{std::unexpected{privilege::Error::denied}};
+    const auto second = server.prepare_internal(
+        second_peer->second, {.request_id = random_id(), .invocation = *second_invocation});
     return {
-        .request_id = first.request_id,
-        .second_request_id = second.request_id,
-        .accepted = accepted.has_value(),
-        .second_accepted = second_accepted.has_value(),
-        .cap_refused = !capped.has_value(),
-        .wrong_route_refused = !wrong_route.has_value(),
+        .first_refused = !first.has_value(),
+        .second_refused = !second.has_value(),
     };
 }
 
@@ -2103,17 +2138,26 @@ auto broker_admission_matrix(const privilege::AuthorityInstance &instance, privi
                              privilege::OutcomeStore &outcomes,
                              const std::filesystem::path &administrator_enrollment) -> bool {
     route.remaining_lifetime = std::chrono::minutes{2};
-    auto policy = broker_policy(instance, route, 2U);
-    auto broker = policy.has_value() ? privilege::Broker::create(*policy)
-                                     : privilege::Result<std::unique_ptr<privilege::Broker>>{
-                                           std::unexpected{privilege::Error::denied}};
+    const auto broker_identity = admission_broker_identity();
+    if (!broker_identity.has_value()) {
+        return false;
+    }
+    const privilege::MachineIdentity &identity = *broker_identity;
+    auto policy = broker_policy(instance, route, 2U, identity);
+    if (!policy.has_value()) {
+        return false;
+    }
+    auto broker = privilege::Broker::create(*policy);
+    if (!broker.has_value()) {
+        return false;
+    }
     privilege::LauncherOptions options;
     options.controller_requirement =
         privilege::LauncherOptions::ControllerRequirement::disposable_guest_compatibility;
-    auto launcher = privilege::Launcher::create(instance, route, enrolled_broker(), outcomes,
+    auto launcher = privilege::Launcher::create(instance, route, identity, outcomes,
                                                 administrator_enrollment, options);
     auto owner = held_uid_1000_peer();
-    if (!broker.has_value() || !launcher.has_value() || !owner.has_value()) {
+    if (!launcher.has_value() || !owner.has_value()) {
         return false;
     }
     const privilege::OpenRequest bad_key{
@@ -2159,8 +2203,10 @@ auto broker_admission_matrix(const privilege::AuthorityInstance &instance, privi
     };
     auto launched = (*broker)->handle(
         owner->peer(), {.operation = privilege::BrokerOperation::launch, .payload = launch});
-    const auto *const leased_scope =
-        launched.has_value() ? std::get_if<privilege::Scope>(&*launched) : nullptr;
+    if (!launched.has_value()) {
+        return false;
+    }
+    const auto *const leased_scope = std::get_if<privilege::Scope>(&*launched);
     if (leased_scope == nullptr) {
         return false;
     }
@@ -2173,12 +2219,26 @@ auto broker_admission_matrix(const privilege::AuthorityInstance &instance, privi
     if (!invocation.has_value()) {
         return false;
     }
-    const privilege::PrepareRequest first{.request_id = random_id(), .invocation = *invocation};
     const std::array bindings{
         privilege::BrokerLauncherBinding{
             .route_id = route.id,
             .launcher = **launcher,
         },
+    };
+    const auto activated = (*broker)->activate_origin_route_internal(received->second, route.id);
+    if (!activated.has_value()) {
+        return false;
+    }
+    const auto first_origin = signed_origin_attestation(*(*broker), *policy, received->second,
+                                                        *invocation, random_id(), identity);
+    if (!first_origin.has_value()) {
+        return false;
+    }
+    const privilege::OnwardPrepareAndSignRequest first{
+        .scope = *leased_scope,
+        .invocation = *invocation,
+        .attestation = *first_origin,
+        .private_key = broker_private_key_path,
     };
     const std::array wrong_bindings{
         privilege::BrokerLauncherBinding{
@@ -2188,9 +2248,7 @@ auto broker_admission_matrix(const privilege::AuthorityInstance &instance, privi
     };
     const auto wrong_route_refused =
         !(*broker)
-             ->prepare_internal(received->second,
-                                {.request_id = random_id(), .invocation = *invocation}, instance,
-                                wrong_bindings)
+             ->prepare_and_sign_onward_internal(received->second, first, instance, wrong_bindings)
              .has_value();
     const auto root_cgroup_procs =
         "/sys/fs/cgroup/omarchy-privilege/s-" + hex(leased_scope->request_id) + "/cgroup.procs";
@@ -2200,9 +2258,7 @@ auto broker_admission_matrix(const privilege::AuthorityInstance &instance, privi
     }
     const auto wrong_uid_refused =
         !(*broker)
-             ->prepare_internal(wrong_uid->peer(),
-                                {.request_id = random_id(), .invocation = *invocation}, instance,
-                                bindings)
+             ->prepare_and_sign_onward_internal(wrong_uid->peer(), first, instance, bindings)
              .has_value();
     auto other_scope = privilege::launch_scope(route, {bytes(guest_program), bytes("broker-peer")});
     if (!other_scope.has_value()) {
@@ -2215,42 +2271,85 @@ auto broker_admission_matrix(const privilege::AuthorityInstance &instance, privi
     }
     const auto wrong_cgroup_refused =
         !(*broker)
-             ->prepare_internal(other->second,
+             ->prepare_and_sign_onward_internal(other->second, first, instance, bindings)
+             .has_value();
+    const auto legacy_refused =
+        !(*broker)
+             ->prepare_internal(received->second,
                                 {.request_id = random_id(), .invocation = *invocation}, instance,
                                 bindings)
              .has_value();
-    const auto accepted = (*broker)->prepare_internal(received->second, first, instance, bindings);
-    const auto duplicate = (*broker)->prepare_internal(received->second, first, instance, bindings);
+    const auto accepted =
+        (*broker)->prepare_and_sign_onward_internal(received->second, first, instance, bindings);
+    const auto duplicate =
+        (*broker)->prepare_and_sign_onward_internal(received->second, first, instance, bindings);
     const privilege::AuthorityInstance stale{};
-    const auto authority_refused = (*broker)->prepare_internal(
-        received->second, {.request_id = random_id(), .invocation = *invocation}, stale, bindings);
-    const privilege::PrepareRequest second{.request_id = random_id(), .invocation = *invocation};
+    const auto authority_refused =
+        (*broker)->prepare_and_sign_onward_internal(received->second, first, stale, bindings);
+    const auto second_origin = signed_origin_attestation(*(*broker), *policy, received->second,
+                                                         *invocation, random_id(), identity);
+    if (!accepted.has_value() || !second_origin.has_value()) {
+        return false;
+    }
+    const privilege::OnwardPrepareAndSignRequest second{
+        .scope = *leased_scope,
+        .invocation = *invocation,
+        .attestation = *second_origin,
+        .private_key = broker_private_key_path,
+    };
     const auto second_accepted =
-        (*broker)->prepare_internal(received->second, second, instance, bindings);
-    const auto cap_refused = (*broker)->prepare_internal(
-        received->second, {.request_id = random_id(), .invocation = *invocation}, instance,
-        bindings);
-    const auto cancelled = accepted.has_value() ? (*launcher)->cancel_job(first.request_id)
-                                                : privilege::Result<privilege::ExecutionResult>{
-                                                      std::unexpected{privilege::Error::denied}};
-    const auto second_cancelled = second_accepted.has_value()
-                                      ? (*launcher)->cancel_job(second.request_id)
-                                      : privilege::Result<privilege::ExecutionResult>{
-                                            std::unexpected{privilege::Error::denied}};
-    const auto retired = (*broker)->prepare_internal(
-        received->second, {.request_id = random_id(), .invocation = *invocation}, instance,
-        bindings);
-    return check(wrong_route_refused, "broker_wrong_route_binding_refused") &&
-           check(wrong_uid_refused, "broker_wrong_uid_refused") &&
-           check(wrong_cgroup_refused, "broker_wrong_cgroup_refused") &&
-           check(accepted.has_value(), "broker_accepts_exact_scoped_kernel_peer") &&
-           check(!duplicate.has_value(), "broker_duplicate_request_refused") &&
-           check(!authority_refused.has_value(), "broker_invalid_authority_refused") &&
-           check(second_accepted.has_value(), "broker_second_pending_job_accepted") &&
-           check(!cap_refused.has_value(), "broker_pending_cap_refused") &&
-           check(cancelled.has_value(), "broker_fixture_cancels_prepared_request") &&
-           check(second_cancelled.has_value(), "broker_fixture_cancels_second_request") &&
-           check(retired.has_value(), "broker_terminal_pending_request_retires");
+        (*broker)->prepare_and_sign_onward_internal(received->second, second, instance, bindings);
+    const auto cap_origin = signed_origin_attestation(*(*broker), *policy, received->second,
+                                                      *invocation, random_id(), identity);
+    if (!second_accepted.has_value() || !cap_origin.has_value()) {
+        return false;
+    }
+    const privilege::OnwardPrepareAndSignRequest capped{
+        .scope = *leased_scope,
+        .invocation = *invocation,
+        .attestation = *cap_origin,
+        .private_key = broker_private_key_path,
+    };
+    const auto cap_refused =
+        (*broker)->prepare_and_sign_onward_internal(received->second, capped, instance, bindings);
+    const auto cancelled = (*launcher)->cancel_job(accepted->job.request_id);
+    const auto second_cancelled = (*launcher)->cancel_job(second_accepted->job.request_id);
+    const auto retired_origin = signed_origin_attestation(*(*broker), *policy, received->second,
+                                                          *invocation, random_id(), identity);
+    if (!retired_origin.has_value()) {
+        return false;
+    }
+    const privilege::OnwardPrepareAndSignRequest retired_request{
+        .scope = *leased_scope,
+        .invocation = *invocation,
+        .attestation = *retired_origin,
+        .private_key = broker_private_key_path,
+    };
+    const auto retired = (*broker)->prepare_and_sign_onward_internal(
+        received->second, retired_request, instance, bindings);
+    if (!retired.has_value()) {
+        return false;
+    }
+    const auto closed = (*broker)->close_origin_route_internal(route.id, bindings);
+    const auto closed_outcome = outcomes.query(retired->job.request_id);
+    const std::array assertions{
+        check(wrong_route_refused, "broker_wrong_route_binding_refused"),
+        check(wrong_uid_refused, "broker_wrong_uid_refused"),
+        check(wrong_cgroup_refused, "broker_wrong_cgroup_refused"),
+        check(legacy_refused, "broker_legacy_prepare_refused"),
+        check(accepted.has_value(), "broker_accepts_exact_scoped_kernel_peer"),
+        check(!duplicate.has_value(), "broker_duplicate_request_refused"),
+        check(!authority_refused.has_value(), "broker_invalid_authority_refused"),
+        check(second_accepted.has_value(), "broker_second_pending_job_accepted"),
+        check(!cap_refused.has_value(), "broker_pending_cap_refused"),
+        check(cancelled.has_value(), "broker_fixture_cancels_prepared_request"),
+        check(second_cancelled.has_value(), "broker_fixture_cancels_second_request"),
+        check(retired.has_value(), "broker_terminal_pending_request_retires"),
+        check(closed.has_value() && closed_outcome.has_value() &&
+                  std::holds_alternative<privilege::NotStarted>(closed_outcome->outcome),
+              "broker_target_close_cancels_prepared_request"),
+    };
+    return std::ranges::all_of(assertions, [](const bool passed) { return passed; });
 }
 
 auto owner_matches(const privilege::Result<std::optional<privilege::RequestOwner>> &record,
@@ -3070,27 +3169,9 @@ auto controlled_refusal(privilege::Launcher &launcher, ControlledJob &controlled
     return passed;
 }
 
-auto required_sources_precede_challenge(privilege::Launcher &launcher,
-                                        const privilege::Scope &scope) -> bool {
-    const auto output = random_id();
-    auto job = lifecycle_job(launcher, scope, output);
-    if (!job.has_value()) {
-        return false;
-    }
-    const auto challenge = launcher.approval_challenge(job->request_id);
-    const auto outcome = launcher.query_outcome(job->request_id);
-    return !challenge.has_value() && challenge.error() == privilege::Error::denied &&
-           outcome.has_value() && std::holds_alternative<privilege::NotStarted>(outcome->outcome) &&
-           !std::filesystem::exists(observation_path(output));
-}
-
 auto run_seat_loss_case(privilege::Launcher &launcher, const privilege::Route &route,
                         const privilege::Scope &scope, const privilege::ByteView public_key,
                         const bool seat_lock) -> bool {
-    if (seat_lock && !required_sources_precede_challenge(launcher, scope)) {
-        std::cerr << "authority seat_loss stage=unbound_challenge\n";
-        return false;
-    }
     auto controller = start_root_loss_controller(seat_lock ? RootLossEvent::seat_lock
                                                            : RootLossEvent::disconnect);
     if (!controller.has_value()) {
@@ -3451,10 +3532,8 @@ auto run(const std::filesystem::path &image, const std::filesystem::path &enroll
     }
     ScopeGuard const held_scope{*scope};
     privilege::LauncherOptions options;
-    if (mode != RunMode::seat_loss && mode != RunMode::seat_death) {
-        options.controller_requirement =
-            privilege::LauncherOptions::ControllerRequirement::disposable_guest_compatibility;
-    }
+    options.controller_requirement =
+        privilege::LauncherOptions::ControllerRequirement::disposable_guest_compatibility;
     if (mode == RunMode::timing) {
         options.pending_approval_timeout = std::chrono::seconds{5};
     }
@@ -3472,9 +3551,9 @@ auto run(const std::filesystem::path &image, const std::filesystem::path &enroll
         mode != RunMode::admission ||
         (broker_admission_matrix(*instance, *route, **outcomes, administrator_enrollment) &&
          broker_route_rpc_matrix(*instance, *route, administrator_enrollment));
-    const bool v2_onward =
-        mode != RunMode::full || v2_onward_lifecycle(**launcher, *instance, *route,
-                                                     held_scope.get(), **outcomes, public_key);
+    const bool v2_onward = (mode != RunMode::full && mode != RunMode::admission) ||
+                           v2_onward_lifecycle(**launcher, *instance, *route, held_scope.get(),
+                                               **outcomes, public_key, administrator_enrollment);
     return broker_admission && v2_onward && selected == 0 ? 0 : 1;
 }
 

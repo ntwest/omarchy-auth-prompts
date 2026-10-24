@@ -127,6 +127,7 @@ _AUTHORITY_CHECKS = frozenset(
         "seat_death_before_commit_closes_resources",
         "seat_death_after_commit_closes_resources",
         "post_commit_cancel_never_promises_nonexecution",
+        "v2_unbound_controller_refused",
     }
 ) | _OUTCOME_CHECKS
 _AUTHORITY_ONE_CHECKS = frozenset(
@@ -159,6 +160,7 @@ _ADMISSION_CHECKS = frozenset(
         "broker_wrong_route_binding_refused",
         "broker_wrong_uid_refused",
         "broker_wrong_cgroup_refused",
+        "broker_legacy_prepare_refused",
         "broker_accepts_exact_scoped_kernel_peer",
         "broker_duplicate_request_refused",
         "broker_invalid_authority_refused",
@@ -167,6 +169,15 @@ _ADMISSION_CHECKS = frozenset(
         "broker_fixture_cancels_prepared_request",
         "broker_fixture_cancels_second_request",
         "broker_terminal_pending_request_retires",
+        "broker_target_close_cancels_prepared_request",
+        "v2_unbound_controller_refused",
+        "broker_route_rpc_open_launch_and_close",
+        "broker_route_rpc_policy_drift_refuses_launch",
+        "broker_route_rpc_maintenance_closes_scope",
+        "broker_route_rpc_socket_tamper_refused",
+        "broker_route_rpc_unauthorized_group_refused",
+        "broker_route_rpc_status_unknown_and_prepare_unavailable",
+        "broker_service_legacy_prepare_refused",
     }
 )
 _LIFECYCLE_CHECKS = frozenset(
@@ -1219,6 +1230,7 @@ _PROVENANCE_PREFIXES = {
     "authority-reverse": "reverse",
 }
 _PRODUCTION_VERIFIER_SHA256 = "e647577c5513022cf409ce20f0fc7d50ca659502946a1973e92b1cfb36a10fc6"
+_PRODUCTION_BROKER_SIGNER_SHA256 = "2b9e68a824c3a79f2ed2628a93b76f69d7230afefc49f977d309e42e030d677e"
 _PROOF_SIGNER_SHA256 = "f2146eaa5215a21103ade347800dcdae6b8a326544cc3f57aeaf6e4a652802fc"
 _COMPOSITE_LIMITS = (
     "Uses a disposable fake SK provider and no physical authenticator.",
@@ -1378,7 +1390,21 @@ def _required_composite_inputs(inputs: ProofSuiteInputs) -> None:
             required_source.add(".privilege-build/native/privilege_callback_suite")
             required_seed.add("callback-suite")
         elif inputs.suite == "authority-admission":
-            required_seed.update({"policy-suite", "policy-transition", "admission-public-blob"})
+            required_source.update(
+                {
+                    ".privilege-build/crypto/review19-production/privilege-verify",
+                    ".privilege-build/crypto/review19-production/privilege-broker-sign",
+                }
+            )
+            required_seed.update(
+                {
+                    "policy-suite",
+                    "policy-transition",
+                    "admission-public-blob",
+                    "production-verifier",
+                    "production-broker-signer",
+                }
+            )
         else:
             required_source.update({
                 ".privilege-build/crypto/review19-production/privilege-verify",
@@ -1484,9 +1510,14 @@ def validate_composite_proof(repository: Path, frozen_revision: str) -> Composit
             if previous_source != digest:
                 raise ValidationError(f"guest suites disagree on frozen source: {name}")
         verifier = source_entries.get(".privilege-build/crypto/review19-production/privilege-verify")
+        broker_signer = source_entries.get(
+            ".privilege-build/crypto/review19-production/privilege-broker-sign"
+        )
         signer = source_entries.get(".privilege-build/crypto/review19-proof/privilege-sign")
         if verifier is not None and verifier != _PRODUCTION_VERIFIER_SHA256:
             raise ValidationError("reviewed production verifier hash differs")
+        if broker_signer is not None and broker_signer != _PRODUCTION_BROKER_SIGNER_SHA256:
+            raise ValidationError("reviewed production broker signer hash differs")
         if signer is not None and signer != _PROOF_SIGNER_SHA256:
             raise ValidationError("reviewed proof signer hash differs")
         snapshots.append(snapshot)
@@ -1529,6 +1560,8 @@ def _capture_frozen_proof(repository: Path) -> FrozenProofRun:
     if (
         locked.get(".privilege-build/crypto/review19-production/privilege-verify")
         != _PRODUCTION_VERIFIER_SHA256
+        or locked.get(".privilege-build/crypto/review19-production/privilege-broker-sign")
+        != _PRODUCTION_BROKER_SIGNER_SHA256
         or locked.get(".privilege-build/crypto/review19-proof/privilege-sign")
         != _PROOF_SIGNER_SHA256
     ):

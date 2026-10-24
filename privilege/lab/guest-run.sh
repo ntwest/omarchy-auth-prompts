@@ -263,7 +263,7 @@ native_seed_entry_count() {
         scope) printf '%s\n' 5 ;;
         scope-attacks) printf '%s\n' 2 ;;
         authority | authority-one) printf '%s\n' 19 ;;
-        authority-admission) printf '%s\n' 5 ;;
+        authority-admission) printf '%s\n' 7 ;;
         authority-lifecycle | authority-timing | authority-seat-loss | authority-multiple | authority-seat-death | authority-reverse) printf '%s\n' 15 ;;
         authority-callbacks) printf '%s\n' 3 ;;
         *) return 1 ;;
@@ -289,6 +289,11 @@ stage_native_from_seed() {
         install --mode 0755 "$seed_mount/policy-suite" /usr/local/libexec/privilege_policy_suite
         install --directory --mode 0755 /usr/lib/omarchy-privilege
         install --mode 0755 "$seed_mount/policy-transition" /usr/lib/omarchy-privilege/policy-transition
+        install --directory --mode 0755 /usr/libexec/omarchy-privilege
+        install --owner root --group root --mode 0755 "$seed_mount/production-verifier" \
+            /usr/libexec/omarchy-privilege/privilege-verify
+        install --owner root --group root --mode 0755 "$seed_mount/production-broker-signer" \
+            /usr/libexec/omarchy-privilege/privilege-broker-sign
         install --directory --mode 0700 /var/lib/omarchy-privilege-lab
         install --owner root --group root --mode 0600 "$seed_mount/admission-public-blob" \
             /var/lib/omarchy-privilege-lab/admission-public-blob
@@ -345,7 +350,8 @@ native_verify_installed() {
     elif [[ $suite == authority-callbacks ]]; then
         names=(guest-run.sh authority-suite callback-suite)
     elif [[ $suite == authority-admission ]]; then
-        names=(guest-run.sh authority-suite policy-suite policy-transition admission-public-blob)
+        names=(guest-run.sh authority-suite policy-suite policy-transition admission-public-blob
+            production-verifier production-broker-signer)
     elif [[ $suite == authority-lifecycle || $suite == authority-timing || $suite == authority-seat-loss || $suite == authority-multiple || $suite == authority-seat-death || $suite == authority-reverse ]]; then
         names=(guest-run.sh authority-suite policy-suite policy-transition
             production-verifier production-manifest.json production-artifacts.sha256
@@ -373,6 +379,7 @@ native_verify_installed() {
             policy-suite) path=/usr/local/libexec/privilege_policy_suite ;;
             policy-transition) path=/usr/lib/omarchy-privilege/policy-transition ;;
             production-verifier) path=/usr/libexec/omarchy-privilege/privilege-verify ;;
+            production-broker-signer) path=/usr/libexec/omarchy-privilege/privilege-broker-sign ;;
             production-manifest.json) path=/var/lib/omarchy-privilege-lab/crypto/production-manifest.json ;;
             production-artifacts.sha256) path=/var/lib/omarchy-privilege-lab/crypto/production-artifacts.sha256 ;;
             proof-signer) path=/var/lib/omarchy-privilege-lab/crypto/privilege-sign ;;
@@ -532,6 +539,23 @@ PY
     emit "${event_prefix}_key_attested"
 }
 
+authority_broker_key() {
+    local proof_root=/var/lib/omarchy-privilege-lab/crypto
+    local key_type key_base64
+    install --directory --owner root --group root --mode 0700 "$proof_root"
+    rm -f -- "$proof_root/broker-key" "$proof_root/broker-key.pub" "$proof_root/broker-key.blob"
+    /usr/bin/ssh-keygen -q -t ed25519 -N '' -f "$proof_root/broker-key"
+    read -r key_type key_base64 _ <"$proof_root/broker-key.pub"
+    test "$key_type" = ssh-ed25519
+    test -n "$key_base64"
+    printf '%s' "$key_base64" | base64 --decode >"$proof_root/broker-key.blob"
+    chmod 0600 "$proof_root/broker-key" "$proof_root/broker-key.pub" "$proof_root/broker-key.blob"
+    test "$(stat -c '%u:%a' "$proof_root/broker-key")" = 0:600
+    test "$(stat -c '%u:%a' "$proof_root/broker-key.pub")" = 0:600
+    test "$(stat -c '%u:%a' "$proof_root/broker-key.blob")" = 0:600
+    test "$(wc -c <"$proof_root/broker-key.blob")" -eq 51
+}
+
 authority_one() {
     authority true
 }
@@ -672,17 +696,18 @@ lab_relay_native_assertions() {
                 writable_ancestor_refused invalid_permissions_refused executable_replacement_refused
                 broker_wrong_route_binding_refused broker_wrong_uid_refused
                 broker_wrong_cgroup_refused
-                broker_accepts_exact_scoped_kernel_peer broker_duplicate_request_refused
+                broker_legacy_prepare_refused broker_accepts_exact_scoped_kernel_peer
+                broker_duplicate_request_refused
                 broker_invalid_authority_refused broker_second_pending_job_accepted
                 broker_pending_cap_refused broker_fixture_cancels_prepared_request
                 broker_fixture_cancels_second_request broker_terminal_pending_request_retires
+                broker_target_close_cancels_prepared_request
+                v2_unbound_controller_refused
             broker_route_rpc_open_launch_and_close broker_route_rpc_policy_drift_refuses_launch
             broker_route_rpc_maintenance_closes_scope
             broker_route_rpc_socket_tamper_refused broker_route_rpc_unauthorized_group_refused
             broker_route_rpc_status_unknown_and_prepare_unavailable
-            broker_service_retains_launcher_for_internal_prepare
-            broker_service_close_cancels_prepared_request
-            broker_service_two_routes_bind_exact_launcher
+            broker_service_legacy_prepare_refused
             )
             ;;
         lifecycle-death) checks=(agent_death_has_no_fallback) ;;
@@ -739,6 +764,7 @@ lab_relay_native_assertions() {
                 seat_death_before_commit_closes_resources
                 seat_death_after_commit_closes_resources
                 post_commit_cancel_never_promises_nonexecution
+                v2_unbound_controller_refused
             )
             ;;
         *) return 1 ;;
@@ -811,6 +837,7 @@ authority() {
             public_blob=/var/lib/omarchy-privilege-lab/admission-public-blob
             test -s "$public_blob" && test ! -L "$public_blob"
             test "$(stat -c '%u:%a' "$public_blob")" = 0:600
+            authority_broker_key
             emit "authority_admission_public_blob_sha256=$(sha256sum "$public_blob" | awk '{print $1}')"
         elif [[ $lifecycle_phase == false ]]; then
             authority_fake_key authority-one

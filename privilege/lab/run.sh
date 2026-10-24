@@ -28,7 +28,7 @@ make_private_dir() {
 }
 
 make_private_dir "$build/reports"
-if [[ $suite == authority || $suite == authority-one || $suite == authority-lifecycle || $suite == authority-timing || $suite == authority-seat-loss || $suite == authority-multiple || $suite == authority-seat-death || $suite == authority-reverse ]]; then
+if [[ $suite == authority || $suite == authority-one || $suite == authority-admission || $suite == authority-lifecycle || $suite == authority-timing || $suite == authority-seat-loss || $suite == authority-multiple || $suite == authority-seat-death || $suite == authority-reverse ]]; then
     lab_verify_task4_production "$repo" review19-production || {
         printf 'reviewed Task 4 production verifier is stale or unauthenticated\n' >&2
         exit 70
@@ -228,7 +228,8 @@ else
             local_inputs+=("$seed_dir/authority-suite" "$seed_dir/callback-suite")
         elif [[ $suite == authority-admission ]]; then
             local_inputs+=("$seed_dir/authority-suite" "$seed_dir/policy-suite" \
-                "$seed_dir/policy-transition" "$seed_dir/admission-public-blob")
+                "$seed_dir/policy-transition" "$seed_dir/admission-public-blob" \
+                "$seed_dir/production-verifier" "$seed_dir/production-broker-signer")
         elif [[ $suite == authority-seat-death ]]; then
             for path in "${seat_death_seed_paths[@]}"; do
                 if [[ $path != guest-run.sh ]]; then local_inputs+=("$seed_dir/$path"); fi
@@ -309,7 +310,7 @@ verify_proof_inputs() {
     elif [[ $suite == scope || $suite == scope-attacks || $suite == authority || $suite == authority-one || $suite == authority-callbacks || $suite == authority-admission || $suite == authority-lifecycle || $suite == authority-timing || $suite == authority-seat-loss || $suite == authority-multiple || $suite == authority-seat-death || $suite == authority-reverse ]]; then
         lab_verify_inputs "$suite" "$repo" "$input_manifest" || return 1
         lab_verify_seed "$suite" "$seed_dir" "$seed_dir/$suite-seed.sha256" || return 1
-        if [[ $suite == authority || $suite == authority-one || $suite == authority-lifecycle || $suite == authority-timing || $suite == authority-seat-loss || $suite == authority-multiple || $suite == authority-seat-death || $suite == authority-reverse ]]; then
+        if [[ $suite == authority || $suite == authority-one || $suite == authority-admission || $suite == authority-lifecycle || $suite == authority-timing || $suite == authority-seat-loss || $suite == authority-multiple || $suite == authority-seat-death || $suite == authority-reverse ]]; then
             lab_verify_task4_production "$repo" review19-production || return 1
         fi
     else
@@ -499,17 +500,18 @@ if [[ $suite == scope || $suite == scope-attacks || $suite == authority || $suit
             writable_ancestor_refused invalid_permissions_refused executable_replacement_refused
             broker_wrong_route_binding_refused broker_wrong_uid_refused
             broker_wrong_cgroup_refused
-            broker_accepts_exact_scoped_kernel_peer broker_duplicate_request_refused
+            broker_legacy_prepare_refused broker_accepts_exact_scoped_kernel_peer
+            broker_duplicate_request_refused
             broker_invalid_authority_refused broker_second_pending_job_accepted
             broker_pending_cap_refused broker_fixture_cancels_prepared_request
             broker_fixture_cancels_second_request broker_terminal_pending_request_retires
+            broker_target_close_cancels_prepared_request
+            v2_unbound_controller_refused
             broker_route_rpc_open_launch_and_close broker_route_rpc_policy_drift_refuses_launch
             broker_route_rpc_maintenance_closes_scope
             broker_route_rpc_socket_tamper_refused broker_route_rpc_unauthorized_group_refused
             broker_route_rpc_status_unknown_and_prepare_unavailable
-            broker_service_retains_launcher_for_internal_prepare
-            broker_service_close_cancels_prepared_request
-            broker_service_two_routes_bind_exact_launcher
+            broker_service_legacy_prepare_refused
         )
     elif [[ $suite == authority-seat-death ]]; then
         native_checks=(
@@ -569,6 +571,7 @@ if [[ $suite == scope || $suite == scope-attacks || $suite == authority || $suit
             expiry_before_commit_refuses simultaneous_reverse_routes_no_deadlock
             seat_death_before_commit_closes_resources seat_death_after_commit_closes_resources
             post_commit_cancel_never_promises_nonexecution
+            v2_unbound_controller_refused
         )
     fi
     native_passed=true

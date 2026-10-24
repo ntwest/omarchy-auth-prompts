@@ -2,6 +2,7 @@
   "artifacts": {
     ".privilege-build/crypto/review19-production/artifacts.sha256": "9c1fe88d46ed91e47842b95c18e7a3c93e1d83eb67501c6e3484e832660174f5",
     ".privilege-build/crypto/review19-production/manifest.json": "92cabd73c458b5ae9e13c56f69ef116bd1339c7779899159acd31e6eb974dc47",
+    ".privilege-build/crypto/review19-production/privilege-broker-sign": "2b9e68a824c3a79f2ed2628a93b76f69d7230afefc49f977d309e42e030d677e",
     ".privilege-build/crypto/review19-production/privilege-verify": "e647577c5513022cf409ce20f0fc7d50ca659502946a1973e92b1cfb36a10fc6",
     ".privilege-build/crypto/review19-proof/artifacts.sha256": "cdec685d42b8554a4311b1cfefed742791f0ca73f704b0a7b58d12a9a4a2af28",
     ".privilege-build/crypto/review19-proof/manifest.json": "dac963256aedd8cb79933a8096acb6f27f32d5c0fff4b0ef37c90c0007e08e04",
