@@ -328,6 +328,18 @@ auto TargetController::bind_precommit_sources() -> Result<void> {
     return {};
 }
 
+auto TargetController::claim_seat_proof_state() -> Result<void> {
+    const auto current = tick();
+    if (!current.has_value()) {
+        return std::unexpected{current.error()};
+    }
+    if (*current != TargetControllerState::precommit || !sources_bound_ || seat_proof_claimed_) {
+        return std::unexpected{Error::denied};
+    }
+    seat_proof_claimed_ = true;
+    return {};
+}
+
 auto TargetController::relay_lost() const noexcept -> bool {
     std::array<pollfd, 3> watched{
         pollfd{.fd = pidfd_.get(), .events = POLLIN, .revents = 0},

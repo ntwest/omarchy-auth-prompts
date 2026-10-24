@@ -31,6 +31,12 @@ class TargetChallengeRecordVerifier {
                                       ByteView signature) const -> Result<void> = 0;
 };
 
+// The fixed root-owned verifier checks the exact signed challenge-v2 record against the
+// enrolled target broker. It refuses non-root callers or an insecure verifier installation.
+[[nodiscard]] auto verify_target_challenge_record_root_owned(const MachineIdentity &target_broker,
+                                                             ByteView record, ByteView signature)
+    -> Result<void>;
+
 // A seat verifies the target's canonical challenge before it will sign a freshness observation.
 // The target's SeatObservationSession owns the freshness nonce and sequence; they do not appear
 // in ChallengeV2. This adapter validates their structure and binds the signed context around them.

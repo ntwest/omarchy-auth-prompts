@@ -153,6 +153,9 @@ class TargetController final {
     ~TargetController();
 
     [[nodiscard]] auto bind_precommit_sources() -> Result<void>;
+    // A held job may admit exactly one seat-proof preflight. A failed construction remains
+    // consumed; the broker must cancel that job rather than mint a replacement preflight.
+    [[nodiscard]] auto claim_seat_proof_state() -> Result<void>;
     // Checks loss and expiry without blocking. A precommit loss cancels the held job.
     [[nodiscard]] auto tick() -> Result<TargetControllerState>;
     // Cancels a held job without revoking the relay. The broker sends the signed result before
@@ -213,6 +216,7 @@ class TargetController final {
     TargetControllerOperations &operations_;
     TargetControllerState state_{TargetControllerState::precommit};
     bool sources_bound_{};
+    bool seat_proof_claimed_{};
     bool loss_signalled_{};
     bool closed_{};
 };

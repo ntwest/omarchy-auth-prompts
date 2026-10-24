@@ -490,6 +490,13 @@ class FixedTargetChallengeRecordVerifier final : public TargetChallengeRecordVer
 
 } // namespace
 
+auto verify_target_challenge_record_root_owned(const MachineIdentity &target_broker,
+                                               const ByteView record, const ByteView signature)
+    -> Result<void> {
+    const FixedTargetChallengeRecordVerifier verifier;
+    return verifier.verify(target_broker, record, signature);
+}
+
 auto RootSeatObservationChallengeVerifier::create_root_owned(
     SeatChallengeVerifierConfiguration configuration)
     -> Result<std::unique_ptr<RootSeatObservationChallengeVerifier>> {

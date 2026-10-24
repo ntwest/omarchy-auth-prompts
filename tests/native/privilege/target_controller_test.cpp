@@ -287,6 +287,24 @@ class RelayFixture final {
                  "controller binds a live precommit source exactly once");
 }
 
+[[nodiscard]] auto claims_seat_proof_state_once() -> bool {
+    auto relay = RelayFixture::create();
+    Operations operations;
+    if (!relay.has_value()) {
+        return false;
+    }
+    const auto controller = create_controller(
+        **relay, operations, std::chrono::steady_clock::now() + std::chrono::seconds{1});
+    if (!controller.has_value() || !(*controller)->bind_precommit_sources().has_value()) {
+        return false;
+    }
+    const auto first = (*controller)->claim_seat_proof_state();
+    const auto second = (*controller)->claim_seat_proof_state();
+    const auto closed = (*controller)->close();
+    return check(first.has_value() && !second.has_value() && closed.has_value(),
+                 "controller admits one seat proof state per held job");
+}
+
 [[nodiscard]] auto cancellation_keeps_controller_open_for_reply() -> bool {
     auto relay = RelayFixture::create();
     Operations operations;
@@ -570,7 +588,8 @@ class RelayFixture final {
 } // namespace
 
 auto main() -> int {
-    return binds_sources_once() && cancellation_keeps_controller_open_for_reply() &&
+    return binds_sources_once() && claims_seat_proof_state_once() &&
+                   cancellation_keeps_controller_open_for_reply() &&
                    cancellation_racing_commit_reports_possible_execution() &&
                    bind_failure_cancels_exact_held_job() &&
                    cancellation_before_create_is_retryable() && relay_loss_cancels_precommit() &&
