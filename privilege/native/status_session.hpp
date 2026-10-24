@@ -100,6 +100,7 @@ class StatusSession final {
         StatusChallenge challenge;
         RequestOwner owner;
         std::chrono::nanoseconds expires_at{};
+        bool proof_claimed{};
     };
 
   public:
@@ -132,6 +133,10 @@ class StatusSession final {
         -> Result<SignedStatusOutcome>;
 
   private:
+    [[nodiscard]] auto pending_for_proof(const Nonce &nonce) -> Result<Pending>;
+    [[nodiscard]] auto claim_pending_proof(const Nonce &nonce) -> Result<void>;
+    [[nodiscard]] auto finalize_pending_proof(const Nonce &nonce) -> Result<void>;
+
     StatusSessionPolicy policy_;
     StatusOwnerAuthority &authority_;
     StatusNonceSource &nonces_;

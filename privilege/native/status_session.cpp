@@ -150,6 +150,47 @@ auto StatusSession::issue(const KernelPeer &peer, const RequestId &request_id)
     };
 }
 
+auto StatusSession::pending_for_proof(const Nonce &nonce) -> Result<Pending> {
+    const std::scoped_lock lock{mutex_};
+    const auto found = pending_.find(nonce.value);
+    if (found == pending_.end()) {
+        return std::unexpected{Error::denied};
+    }
+    if (clock_.now() >= found->second.expires_at) {
+        pending_.erase(found);
+        return std::unexpected{Error::expired};
+    }
+    return found->second;
+}
+
+auto StatusSession::claim_pending_proof(const Nonce &nonce) -> Result<void> {
+    const std::scoped_lock lock{mutex_};
+    const auto found = pending_.find(nonce.value);
+    if (found == pending_.end() || found->second.proof_claimed) {
+        return std::unexpected{Error::denied};
+    }
+    if (clock_.now() >= found->second.expires_at) {
+        pending_.erase(found);
+        return std::unexpected{Error::expired};
+    }
+    found->second.proof_claimed = true;
+    return {};
+}
+
+auto StatusSession::finalize_pending_proof(const Nonce &nonce) -> Result<void> {
+    const std::scoped_lock lock{mutex_};
+    const auto found = pending_.find(nonce.value);
+    if (found == pending_.end() || !found->second.proof_claimed) {
+        return std::unexpected{Error::denied};
+    }
+    if (clock_.now() >= found->second.expires_at) {
+        pending_.erase(found);
+        return std::unexpected{Error::expired};
+    }
+    pending_.erase(found);
+    return {};
+}
+
 auto StatusSession::answer(const KernelPeer &peer, const StatusProofSubmission &submission)
     -> Result<SignedStatusOutcome> {
     if (submission.record.empty() || submission.signature.empty()) {
@@ -163,54 +204,41 @@ auto StatusSession::answer(const KernelPeer &peer, const StatusProofSubmission &
     if (!canonical.has_value() || *canonical != submission.record) {
         return std::unexpected{Error::invalid_input};
     }
-    Pending pending{};
-    {
-        const std::scoped_lock lock{mutex_};
-        const auto found = pending_.find(proof->target_nonce.value);
-        if (found == pending_.end()) {
-            return std::unexpected{Error::denied};
-        }
-        if (clock_.now() >= found->second.expires_at) {
-            pending_.erase(found);
-            return std::unexpected{Error::expired};
-        }
-        pending = found->second;
+    const auto pending = pending_for_proof(proof->target_nonce);
+    if (!pending.has_value()) {
+        return std::unexpected{pending.error()};
     }
-    if (!peer_matches_owner(peer, pending.owner)) {
+    if (!peer_matches_owner(peer, pending->owner)) {
         return std::unexpected{Error::denied};
     }
-    const auto matches = proof_matches(*proof, pending.challenge, pending.owner);
+    const auto matches = proof_matches(*proof, pending->challenge, pending->owner);
     if (!matches.has_value()) {
         return std::unexpected{matches.error()};
     }
     const auto verified = verifier_.verify_status(StatusSignaturePurpose::recovery_status_v1,
-                                                  pending.owner.requester_broker, submission.record,
-                                                  submission.signature);
+                                                  pending->owner.requester_broker,
+                                                  submission.record, submission.signature);
     if (!verified.has_value()) {
         return std::unexpected{verified.error()};
     }
-    {
-        const std::scoped_lock lock{mutex_};
-        const auto found = pending_.find(proof->target_nonce.value);
-        if (found == pending_.end()) {
-            return std::unexpected{Error::denied};
-        }
-        if (clock_.now() >= found->second.expires_at) {
-            pending_.erase(found);
-            return std::unexpected{Error::expired};
-        }
-        pending_.erase(found);
+    const auto claimed = claim_pending_proof(proof->target_nonce);
+    if (!claimed.has_value()) {
+        return std::unexpected{claimed.error()};
     }
     const auto verified_outcome = authority_.verify_owner_and_read_outcome(peer, proof->request_id);
+    const auto finalized = finalize_pending_proof(proof->target_nonce);
+    if (!finalized.has_value()) {
+        return std::unexpected{finalized.error()};
+    }
     if (!verified_outcome.has_value()) {
         return std::unexpected{verified_outcome.error()};
     }
     if (!peer_matches_owner(peer, verified_outcome->owner) ||
-        !same_owner(verified_outcome->owner, pending.owner) ||
+        !same_owner(verified_outcome->owner, pending->owner) ||
         verified_outcome->execution.request_id.value != proof->request_id.value) {
         return std::unexpected{Error::denied};
     }
-    const auto digest = status_challenge_digest(pending.challenge);
+    const auto digest = status_challenge_digest(pending->challenge);
     if (!digest.has_value()) {
         return std::unexpected{digest.error()};
     }

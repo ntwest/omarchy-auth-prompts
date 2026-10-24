@@ -165,6 +165,9 @@ class FixtureAuthority final : public privilege::StatusOwnerAuthority {
             return std::unexpected{privilege::Error::denied};
         }
         ++outcome_queries;
+        if (callback_clock != nullptr) {
+            *callback_clock += callback_advance;
+        }
         return privilege::VerifiedStatusOutcome{
             .owner = owner_,
             .execution =
@@ -179,6 +182,8 @@ class FixtureAuthority final : public privilege::StatusOwnerAuthority {
     unsigned int status_read_attempts{};
     unsigned int outcome_queries{};
     bool allow_status_read{true};
+    std::chrono::nanoseconds *callback_clock{};
+    std::chrono::nanoseconds callback_advance{};
     privilege::RequestOwner owner_;
     privilege::ExecutionOutcome outcome_{privilege::Finished{privilege::Exited{.status = 17}}};
 };
@@ -645,6 +650,40 @@ class FixtureClock final : public privilege::StatusClock {
                  "unknown outcome is target-signed");
 }
 
+[[nodiscard]] auto callback_cannot_sign_after_proof_deadline() -> bool {
+    const Key target;
+    const Key requester;
+    auto kernel = peer();
+    if (!target.valid() || !requester.valid() || !kernel.has_value()) {
+        return false;
+    }
+    FixtureAuthority authority{owner_for(*kernel, requester)};
+    FixtureNonces nonces;
+    FixtureClock clock;
+    authority.callback_clock = &clock.value;
+    authority.callback_advance = std::chrono::seconds{5};
+    FixtureSigner signer{target};
+    FixtureVerifier verifier{target, requester};
+    auto session = privilege::StatusSession::create(policy(target), authority, nonces, signer,
+                                                    verifier, clock);
+    const auto challenge = session.has_value()
+                               ? (*session)->issue(*kernel, request())
+                               : privilege::Result<privilege::SignedStatusChallenge>{
+                                     std::unexpected{privilege::Error::unavailable}};
+    const auto submission =
+        challenge.has_value()
+            ? proof_for(requester, *challenge, requester.identity(), kernel->process().uid)
+            : privilege::Result<privilege::StatusProofSubmission>{
+                  std::unexpected{privilege::Error::invalid_input}};
+    const auto outcome = submission.has_value()
+                             ? (*session)->answer(*kernel, *submission)
+                             : privilege::Result<privilege::SignedStatusOutcome>{
+                                   std::unexpected{privilege::Error::invalid_input}};
+    return check(!outcome.has_value() && outcome.error() == privilege::Error::expired,
+                 "authority callback cannot produce a signed status after deadline") &&
+           check(authority.outcome_queries == 1U, "authority callback was exercised once");
+}
+
 [[nodiscard]] auto rejects_generic_signature_namespaces() -> bool {
     const Key target;
     const Key requester;
@@ -691,6 +730,7 @@ auto main() -> int {
     const bool boot_size = requires_exact_raw_boot_identity_size();
     const bool later_peer = accepts_later_same_uid_recovery_peer();
     const bool unknown = signs_unknown_outcome();
+    const bool callback_deadline = callback_cannot_sign_after_proof_deadline();
     const bool namespace_isolated = rejects_generic_signature_namespaces();
     bool passed = check(valid, "valid flow");
     passed = check(replay, "replay flow") && passed;
@@ -700,6 +740,7 @@ auto main() -> int {
     passed = check(boot_size, "boot identity size flow") && passed;
     passed = check(later_peer, "later peer flow") && passed;
     passed = check(unknown, "unknown flow") && passed;
+    passed = check(callback_deadline, "callback deadline flow") && passed;
     passed = check(namespace_isolated, "namespace isolation flow") && passed;
     return passed ? 0 : 1;
 }
