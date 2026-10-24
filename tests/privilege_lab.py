@@ -918,8 +918,9 @@ def _guest_records(path: Path) -> list[tuple[str, str]]:
     return records
 
 
-def _verify_guest_records(path: Path, suite: str, checks: tuple[str, ...],
-                          source_hash: str, seed_hash: str) -> None:
+def verify_guest_records(path: Path, suite: str, checks: tuple[str, ...],
+                         source_hash: str, seed_hash: str) -> None:
+    """Require exact main-process serial attestations for one guest suite."""
     records = _guest_records(path)
     beginnings = [pid for pid, item in records if item == "proof_seed begin"]
     boots = 2 if suite == "policy" else 1
@@ -939,7 +940,15 @@ def _verify_guest_records(path: Path, suite: str, checks: tuple[str, ...],
         expected.update({f"crypto_assertion {check} passed": 1 for check in checks})
     elif suite != "policy":
         expected[f"{prefix}_seed_installed_reverified"] = 1
-        expected["native_assertion_relay_begin"] = 2 if suite == "scope" else 1
+        expected["native_assertion_relay_begin"] = {
+            "scope": 2,
+            "authority-lifecycle": 3,
+        }.get(suite, 1)
+        if suite == "authority-lifecycle":
+            expected.update({
+                f"authority_lifecycle_{phase}_phase_passed": 1
+                for phase in ("death", "deny", "implicit")
+            })
         expected.update({f"native_assertion {check} passed": 1 for check in checks})
     if any(selected.count(item) != count for item, count in expected.items()):
         raise ValidationError("guest installed or native attestation is incomplete")
@@ -1110,7 +1119,7 @@ def validate_suite_snapshot(repository: Path, inputs: ProofSuiteInputs) -> Suite
     iso_entries[f"{suite}-source.sha256"] = source_hash
     iso_entries[f"{suite}-seed.sha256"] = seed_hash
     _verify_iso_files(iso, suite, iso_entries)
-    _verify_guest_records(
+    verify_guest_records(
         repository / ".privilege-build/serial" / f"{suite}.log",
         suite, tuple(sorted(report.checks)), source_hash, seed_hash,
     )

@@ -289,6 +289,54 @@ def test_composite_snapshot_rejects_duplicate_check_key(tmp_path: Path) -> None:
         validate_suite_snapshot(repo, spec)
 
 
+def test_lifecycle_saved_serial_requires_three_phase_relay_starts(tmp_path: Path) -> None:
+    """Replay the main-PID proof records from the saved suite-8 lifecycle VM."""
+    source = "c441c08ed88d22a43a02117c06886faf2229c2fdf735006b8aa88419c7f262ad"
+    seed = "1a762a59cee435095ba6d040befb9c59cde5bcbf2bf620690dc7effe7ab9a538"
+    checks = (
+        "agent_death_has_no_fallback",
+        "native_denial_preserved",
+        "implicit_authorization_requires_approval",
+    )
+    records = [
+        "proof_seed begin",
+        "authority_lifecycle_seed_installed_verified",
+        f"authority_lifecycle_source_manifest_sha256={source}",
+        f"authority_lifecycle_seed_manifest_sha256={seed}",
+        "native_assertion_relay_begin",
+        f"native_assertion {checks[0]} passed",
+        "authority_lifecycle_death_phase_passed",
+        "native_assertion_relay_begin",
+        f"native_assertion {checks[1]} passed",
+        "authority_lifecycle_deny_phase_passed",
+        "native_assertion_relay_begin",
+        f"native_assertion {checks[2]} passed",
+        "authority_lifecycle_implicit_phase_passed",
+        "authority-lifecycle passed",
+        "authority_lifecycle_seed_installed_reverified",
+    ]
+    serial = tmp_path / "authority-lifecycle.log"
+    verify = lab.verify_guest_records
+
+    def write_records(entries: list[str]) -> None:
+        serial.write_text("".join(
+            f"[    {index}.230181] omarchy-privilege-lab-guest[368]: "
+            f"OMARCHY_PRIVILEGE_LAB {record}\n"
+            for index, record in enumerate(entries, start=6)
+        ))
+
+    write_records(records)
+    verify(serial, "authority-lifecycle", checks, source, seed)
+    for altered in (
+        records[:6] + records[7:],
+        records[:10] + records[11:],
+        [*records[:12], "native_assertion_relay_begin", *records[12:]],
+    ):
+        write_records(altered)
+        with pytest.raises(ValidationError, match="guest installed or native attestation"):
+            verify(serial, "authority-lifecycle", checks, source, seed)
+
+
 def test_composite_requires_every_named_suite_report(tmp_path: Path) -> None:
     """A partial historical set cannot turn into a green aggregate."""
     with pytest.raises(ValidationError, match="required guest report is missing: policy"):
