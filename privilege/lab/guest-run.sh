@@ -717,6 +717,10 @@ lab_relay_native_assertions() {
         for check in ptrace_attempt_refused memory_write_attempt_refused stale_pidfd_cannot_impersonate_scope; do
             emit "native_assertion $check passed"
         done
+    elif [[ $suite == scope ]]; then
+        for check in "${checks[@]:0:10}"; do
+            emit "native_assertion $check passed"
+        done
     else
         for check in "${checks[@]}"; do
             emit "native_assertion $check passed"

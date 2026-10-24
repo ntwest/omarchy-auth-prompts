@@ -157,9 +157,10 @@ def test_scope_and_outcome_fd3_relays_require_exact_native_records(tmp_path: Pat
         )
         assert accepted.returncode == 0, accepted.stderr
         assert accepted.stdout.splitlines()[0] == "OMARCHY_PRIVILEGE_LAB native_assertion_relay_begin"
-        assert set(accepted.stdout.splitlines()[1:]) == {
-            f"OMARCHY_PRIVILEGE_LAB native_assertion {name} passed" for name in names
-        }
+        visible = names[:10] if suite == "scope" else names
+        assert accepted.stdout.splitlines()[1:] == [
+            f"OMARCHY_PRIVILEGE_LAB native_assertion {name} passed" for name in visible
+        ]
         marker_file.write_text(original.replace(f"OMARCHY_PRIVILEGE_LAB {names[0]} passed\n", ""))
         rejected = subprocess.run(
             ["bash", "-c", command, "bash", str(functions), str(marker_file)],
@@ -169,6 +170,14 @@ def test_scope_and_outcome_fd3_relays_require_exact_native_records(tmp_path: Pat
         )
         assert rejected.returncode != 0
         assert rejected.stdout == ""
+        if suite == "scope":
+            marker_file.write_text(original.replace(f"OMARCHY_PRIVILEGE_LAB {names[-1]} passed\n", ""))
+            missing_attack = subprocess.run(
+                ["bash", "-c", command, "bash", str(functions), str(marker_file)],
+                capture_output=True, check=False, text=True,
+            )
+            assert missing_attack.returncode != 0
+            assert missing_attack.stdout == ""
 
 
 def test_scope_serial_rejects_forged_child_stdout(tmp_path: Path) -> None:
