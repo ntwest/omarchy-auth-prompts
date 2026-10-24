@@ -1,4 +1,5 @@
 #include "broker_executor.hpp"
+#include "outcomes.hpp"
 #include "types.hpp"
 
 #include <array>
@@ -19,11 +20,13 @@
 #include <sys/wait.h>
 #include <unistd.h>
 #include <utility>
+#include <variant>
 
 namespace omarchy::privilege {
 namespace {
 
 constexpr std::size_t maximum_supervised_workers{16U};
+constexpr std::size_t maximum_retained_jobs{maximum_supervised_workers};
 constexpr std::byte cancel_command{std::byte{1}};
 constexpr std::byte ready_notice{std::byte{2}};
 constexpr std::byte cancel_acknowledgement{std::byte{3}};
@@ -200,6 +203,17 @@ struct BrokerExecutorSupervisor::Impl final {
         return true;
     }
 
+    static auto reap_ready_jobs(std::map<std::array<std::byte, 16>, Job> &jobs) noexcept -> void {
+        for (auto &[request_id, job] : jobs) {
+            static_cast<void>(request_id);
+            if (!active_status(job.status)) {
+                continue;
+            }
+            drain_notices(job);
+            static_cast<void>(collect_exit(job));
+        }
+    }
+
     std::size_t maximum_workers{};
     std::map<std::array<std::byte, 16>, Job> jobs;
 };
@@ -241,8 +255,9 @@ auto BrokerExecutorSupervisor::active_count() const noexcept -> std::size_t {
 }
 
 auto BrokerExecutorSupervisor::spawn(const RequestId &request_id) -> Result<void> {
+    Impl::reap_ready_jobs(impl_->jobs);
     const auto key = id_key(request_id);
-    if (impl_->jobs.contains(key) || impl_->jobs.size() >= impl_->maximum_workers ||
+    if (impl_->jobs.contains(key) || impl_->jobs.size() >= maximum_retained_jobs ||
         active_count() >= impl_->maximum_workers) {
         return std::unexpected{Error::denied};
     }
@@ -319,6 +334,8 @@ auto BrokerExecutorSupervisor::terminate_unresponsive(const RequestId &request_i
     if (!Impl::terminate(found->second)) {
         return std::unexpected{Error::unavailable};
     }
+    Impl::drain_notices(found->second);
+    static_cast<void>(Impl::collect_exit(found->second));
     return {};
 }
 
@@ -336,11 +353,24 @@ auto BrokerExecutorSupervisor::status(const RequestId &request_id) -> Result<Exe
     return job.status;
 }
 
-auto BrokerExecutorSupervisor::retire_after_outcome_persisted(const RequestId &request_id)
+auto BrokerExecutorSupervisor::retire_after_outcome_persisted(const RequestId &request_id,
+                                                              OutcomeStore &outcomes)
     -> Result<void> {
     const auto found = impl_->jobs.find(id_key(request_id));
-    if (found == impl_->jobs.end() || active_status(found->second.status)) {
+    if (found == impl_->jobs.end()) {
         return std::unexpected{Error::denied};
+    }
+    Impl::drain_notices(found->second);
+    static_cast<void>(Impl::collect_exit(found->second));
+    if (active_status(found->second.status)) {
+        return std::unexpected{Error::denied};
+    }
+    const auto durable = outcomes.query(request_id);
+    if (!durable.has_value()) {
+        return std::unexpected{durable.error()};
+    }
+    if (std::holds_alternative<Unknown>(durable->outcome)) {
+        return std::unexpected{Error::unknown_execution_outcome};
     }
     impl_->jobs.erase(found);
     return {};

@@ -1,4 +1,5 @@
 #include "broker_executor.hpp"
+#include "outcomes.hpp"
 #include "types.hpp"
 
 #include <array>
@@ -9,12 +10,20 @@
 #include <cstdlib>
 #include <fcntl.h>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <optional>
+#include <string>
+#include <string_view>
+#include <sys/mount.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/wait.h>
 #include <system_error>
 #include <thread>
 
+#include <sched.h>
+#include <unistd.h>
 namespace privilege = omarchy::privilege;
 
 namespace {
@@ -61,6 +70,15 @@ extern "C" long wrapped_syscall(long number, ...) {
         va_end(arguments);
         return real_syscall(number, descriptor, signal, info, flags);
     }
+    if (number == SYS_renameat2) {
+        const int old_directory = va_arg(arguments, int);
+        const char *const old_name = va_arg(arguments, const char *);
+        const int new_directory = va_arg(arguments, int);
+        const char *const new_name = va_arg(arguments, const char *);
+        const unsigned int flags = va_arg(arguments, unsigned int);
+        va_end(arguments);
+        return real_syscall(number, old_directory, old_name, new_directory, new_name, flags);
+    }
     va_end(arguments);
     std::abort();
 }
@@ -105,6 +123,30 @@ auto descriptor_count() -> std::optional<std::size_t> {
     return error ? std::optional<std::size_t>{} : std::optional<std::size_t>{count};
 }
 
+auto write_text_file(const std::filesystem::path &path, const std::string_view contents) -> bool {
+    std::ofstream output{path};
+    output << contents;
+    return output.good();
+}
+
+auto write_namespace_mapping(const char *const path, const unsigned long identifier) -> bool {
+    return write_text_file(path, "0 " + std::to_string(identifier) + " 1\n");
+}
+
+auto enter_isolated_root(const std::filesystem::path &root) -> bool {
+    const unsigned long uid = ::getuid();
+    const unsigned long gid = ::getgid();
+    if (::unshare(CLONE_NEWUSER) != 0 || !write_text_file("/proc/self/setgroups", "deny\n") ||
+        !write_namespace_mapping("/proc/self/uid_map", uid) ||
+        !write_namespace_mapping("/proc/self/gid_map", gid) || ::unshare(CLONE_NEWNS) != 0 ||
+        ::mount(nullptr, "/", nullptr, MS_REC | MS_PRIVATE, nullptr) != 0 ||
+        ::mount("tmpfs", root.c_str(), "tmpfs", MS_NOSUID | MS_NODEV, "mode=0755") != 0 ||
+        ::chroot(root.c_str()) != 0 || ::chdir("/") != 0) {
+        return false;
+    }
+    return ::mkdir("/outcomes", 0700) == 0;
+}
+
 auto wait_for(privilege::BrokerExecutorSupervisor &supervisor, const privilege::RequestId &request,
               const privilege::ExecutorStatus expected) -> bool {
     for (unsigned int attempt{}; attempt < 100U; ++attempt) {
@@ -134,30 +176,64 @@ auto saturation_and_duplicate_test() -> bool {
                  "acknowledged cancellation becomes not-started");
 }
 
-auto durable_outcome_retirement_bounds_completed_jobs_test() -> bool {
+auto durable_outcome_retirement_worker() -> bool {
     auto supervisor = privilege::BrokerExecutorSupervisor::create(1U);
     if (!check(supervisor.has_value(), "retirement supervisor creates")) {
         return false;
     }
-    for (unsigned int sequence{1U}; sequence <= 32U; ++sequence) {
+    auto outcomes = privilege::OutcomeStore::open("/outcomes");
+    if (!check(outcomes.has_value(), "isolated outcome store opens")) {
+        return false;
+    }
+    for (unsigned int sequence{1U}; sequence <= 16U; ++sequence) {
         const auto request = id(static_cast<std::byte>(sequence));
-        if (!check((*supervisor)->spawn(request).has_value(),
-                   "next job starts after prior durable outcome retirement") ||
+        if (!check((*outcomes)->record_prepared(request).has_value(), "outcome is prepared") ||
+            !check((*supervisor)->spawn(request).has_value(), "next job starts") ||
             !check((*supervisor)->cancel(request).has_value(),
                    "repeated cancellation is delivered") ||
             !check(wait_for(**supervisor, request, privilege::ExecutorStatus::not_started),
                    "repeated cancellation is acknowledged")) {
             return false;
         }
-        const auto blocked = id(static_cast<std::byte>(sequence + 64U));
-        if (!check(!(*supervisor)->spawn(blocked).has_value(),
-                   "completed job retains capacity until outcome is durable") ||
-            !check((*supervisor)->retire_after_outcome_persisted(request).has_value(),
-                   "durably recorded outcome retires completed job")) {
-            return false;
-        }
     }
-    return true;
+    const auto overflow = id(std::byte{17});
+    if (!check((*outcomes)->record_prepared(overflow).has_value(),
+               "overflow outcome is prepared") ||
+        !check(!(*supervisor)->spawn(overflow).has_value(),
+               "completed jobs cannot grow the bounded retention map") ||
+        !check(!(*supervisor)
+                    ->retire_after_outcome_persisted(id(std::byte{1}), **outcomes)
+                    .has_value(),
+               "prepared outcome cannot retire a completed job")) {
+        return false;
+    }
+    return check((*outcomes)->cancel(id(std::byte{1})).has_value(),
+                 "durable cancellation result is recorded") &&
+           check((*supervisor)
+                     ->retire_after_outcome_persisted(id(std::byte{1}), **outcomes)
+                     .has_value(),
+                 "confirmed durable outcome retires completed job") &&
+           check((*supervisor)->spawn(overflow).has_value(),
+                 "retired durable outcome releases bounded retention capacity");
+}
+
+auto durable_outcome_retirement_bounds_completed_jobs_test() -> bool {
+    const std::filesystem::path root = std::filesystem::current_path() /
+                                       ("broker-executor-outcomes-" + std::to_string(::getpid()));
+    std::error_code error;
+    if (!std::filesystem::create_directory(root, error) ||
+        !write_text_file(root / ".nobackup", "")) {
+        return false;
+    }
+    const auto child = ::fork();
+    if (child == 0) {
+        _exit(enter_isolated_root(root) && durable_outcome_retirement_worker() ? EXIT_SUCCESS
+                                                                               : EXIT_FAILURE);
+    }
+    int status{};
+    const bool child_succeeded = child > 0 && ::waitpid(child, &status, 0) == child && status == 0;
+    std::filesystem::remove_all(root, error);
+    return check(child_succeeded, "durable outcome retirement child succeeds");
 }
 
 auto atomic_pidfd_failure_test() -> bool {
@@ -205,6 +281,30 @@ auto crash_and_missing_ack_test() -> bool {
                  "missing child acknowledgement is unknown");
 }
 
+auto admission_reaps_terminated_worker_without_status_test() -> bool {
+    auto supervisor = privilege::BrokerExecutorSupervisor::create(2U);
+    if (!check(supervisor.has_value(), "admission reaping supervisor creates")) {
+        return false;
+    }
+    const auto first = id(std::byte{20});
+    const auto second = id(std::byte{21});
+    const auto third = id(std::byte{22});
+    if (!check((*supervisor)->spawn(first).has_value(), "first admission reaping worker starts") ||
+        !check((*supervisor)->spawn(second).has_value(),
+               "second admission reaping worker starts") ||
+        !check((*supervisor)->terminate_unresponsive(first).has_value(),
+               "first worker is terminated with its pidfd")) {
+        return false;
+    }
+    for (unsigned int attempt{}; attempt < 100U; ++attempt) {
+        if ((*supervisor)->spawn(third).has_value()) {
+            return true;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds{5});
+    }
+    return check(false, "admission reaps a terminated worker without status polling");
+}
+
 auto cleanup_test() -> bool {
     const auto before = descriptor_count();
     if (!check(before.has_value(), "descriptor baseline is readable")) {
@@ -232,6 +332,7 @@ auto main() -> int {
                        saturation_and_duplicate_test() && atomic_pidfd_failure_test() &&
                        durable_outcome_retirement_bounds_completed_jobs_test() &&
                        pidfd_fcntl_failure_closes_descriptor_test() &&
-                       crash_and_missing_ack_test() && cleanup_test();
+                       crash_and_missing_ack_test() &&
+                       admission_reaps_terminated_worker_without_status_test() && cleanup_test();
     return valid ? 0 : 1;
 }

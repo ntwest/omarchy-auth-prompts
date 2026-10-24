@@ -71,7 +71,8 @@ set_target_properties(omarchy_privilege_broker_wire PROPERTIES CXX_EXTENSIONS OF
 
 add_library(omarchy_privilege_broker_executor "${CMAKE_CURRENT_SOURCE_DIR}/broker_executor.cpp")
 add_library(omarchy::privilege_broker_executor ALIAS omarchy_privilege_broker_executor)
-target_link_libraries(omarchy_privilege_broker_executor PUBLIC omarchy::privilege_types)
+target_link_libraries(omarchy_privilege_broker_executor PUBLIC omarchy::privilege_types
+    omarchy::privilege_outcomes)
 target_include_directories(omarchy_privilege_broker_executor PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
 target_compile_features(omarchy_privilege_broker_executor PUBLIC cxx_std_23)
 set_target_properties(omarchy_privilege_broker_executor PROPERTIES CXX_EXTENSIONS OFF)

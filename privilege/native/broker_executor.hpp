@@ -7,6 +7,8 @@
 
 namespace omarchy::privilege {
 
+class OutcomeStore;
+
 // A worker never reports successful execution through this primitive. Later broker code supplies
 // the approved launcher work and must publish its own durable outcome before success is visible.
 enum class ExecutorStatus : std::uint8_t {
@@ -39,9 +41,10 @@ class BrokerExecutorSupervisor final {
     // Terminate a worker that cannot acknowledge cancellation. This never uses a numeric PID.
     [[nodiscard]] auto terminate_unresponsive(const RequestId &request_id) -> Result<void>;
     [[nodiscard]] auto status(const RequestId &request_id) -> Result<ExecutorStatus>;
-    // Call only after the terminal status has been persisted durably. Retiring releases this
-    // supervisor's bounded request record and permits a later request with the same ID.
-    [[nodiscard]] auto retire_after_outcome_persisted(const RequestId &request_id) -> Result<void>;
+    // Retires only when this store confirms a non-unknown durable result for the exact request.
+    // This releases the supervisor's bounded request record after the durable outcome takes over.
+    [[nodiscard]] auto retire_after_outcome_persisted(const RequestId &request_id,
+                                                      OutcomeStore &outcomes) -> Result<void>;
     [[nodiscard]] auto active_count() const noexcept -> std::size_t;
 
   private:
