@@ -41,7 +41,13 @@ PROVENANCE = REPO / "privilege/lab/provenance.sh"
 def test_scope_seed_manifest_rejects_binary_mutation(tmp_path: Path) -> None:
     """A staged native binary cannot change after the seed manifest is fixed."""
     (tmp_path / ".nobackup").touch()
-    for name in ("guest-run.sh", "scope-suite", "outcomes-test", "requester-submissions-test"):
+    for name in (
+        "guest-run.sh",
+        "scope-suite",
+        "outcomes-test",
+        "requester-submissions-test",
+        "requester-status-proof-test",
+    ):
         (tmp_path / name).write_text(name)
     manifest = tmp_path / "scope-seed.sha256"
     command = (
@@ -67,9 +73,9 @@ def test_guest_seed_counts_cover_requester_submission_binary(tmp_path: Path) -> 
         'source "$1"; source "$2"; '
         'for suite in scope authority authority-one; do '
         'case $suite in '
-        'scope) paths=("${scope_seed_paths[@]}"); want=4 ;; '
-        'authority) paths=("${authority_seed_paths[@]}"); want=18 ;; '
-        'authority-one) paths=("${authority_one_seed_paths[@]}"); want=18 ;; '
+        'scope) paths=("${scope_seed_paths[@]}"); want=5 ;; '
+        'authority) paths=("${authority_seed_paths[@]}"); want=19 ;; '
+        'authority-one) paths=("${authority_one_seed_paths[@]}"); want=19 ;; '
         'esac; '
         'seed="$3/$suite"; mkdir "$seed"; '
         'for path in "${paths[@]}"; do printf "%s" "$path" >"$seed/$path"; done; '
@@ -181,9 +187,11 @@ def test_scope_and_outcome_fd3_relays_require_exact_native_records(tmp_path: Pat
         "stale_pidfd_cannot_impersonate_scope",
     ]
     scope_native_checks.remove("requester_submission_ledger")
+    scope_native_checks.remove("requester_status_proof")
     for suite, names in (
         ("outcomes", outcomes.group("checks").split()),
         ("requester-submissions", ["requester_submission_ledger"]),
+        ("requester-status-proof", ["requester_status_proof"]),
         ("scope", scope_native_checks),
     ):
         marker_file = tmp_path / f"{suite}-markers"
@@ -371,7 +379,8 @@ def test_frozen_source_hash_matches_and_refuses_substituted_seed(
         'scope) pairs=("privilege/lab/guest-run.sh|guest-run.sh" '
         '".privilege-build/native/privilege_scope_suite|scope-suite" '
         '".privilege-build/native/privilege_outcomes_test|outcomes-test" '
-        '".privilege-build/native/privilege_requester_submissions_test|requester-submissions-test") ;; '
+        '".privilege-build/native/privilege_requester_submissions_test|requester-submissions-test" '
+        '".privilege-build/native/privilege_requester_status_proof_test|requester-status-proof-test") ;; '
         'authority) pairs=("${authority_stage_pairs[@]}") ;; '
         'authority-one) pairs=("${authority_one_stage_pairs[@]}") ;; '
         'authority-callbacks) pairs=("${callback_stage_pairs[@]}") ;; '

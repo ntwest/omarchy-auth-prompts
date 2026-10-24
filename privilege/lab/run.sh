@@ -192,6 +192,7 @@ if [[ $suite == scope || $suite == scope-attacks || $suite == authority || $suit
         cp -- "$build/native/privilege_scope_suite" "$seed_dir/scope-suite"
         cp -- "$build/native/privilege_outcomes_test" "$seed_dir/outcomes-test"
         cp -- "$build/native/privilege_requester_submissions_test" "$seed_dir/requester-submissions-test"
+        cp -- "$build/native/privilege_requester_status_proof_test" "$seed_dir/requester-status-proof-test"
         cp -- "$lab/guest-run.sh" "$seed_dir/guest-run.sh"
     fi
     lab_verify_staged "$suite" "$input_manifest" "$seed_dir"
@@ -537,6 +538,7 @@ if [[ $suite == scope || $suite == scope-attacks || $suite == authority || $suit
             missing_or_wrong_mode_refuses reparented_descendant_remains_remote
             explicit_closure_restores_local broker_unavailable_never_falls_back
             requester_submission_ledger
+            requester_status_proof
         )
     else
         native_checks+=(

@@ -260,9 +260,9 @@ bootstrap_from_seed() {
 
 native_seed_entry_count() {
     case $1 in
-        scope) printf '%s\n' 4 ;;
+        scope) printf '%s\n' 5 ;;
         scope-attacks) printf '%s\n' 2 ;;
-        authority | authority-one) printf '%s\n' 18 ;;
+        authority | authority-one) printf '%s\n' 19 ;;
         authority-admission) printf '%s\n' 5 ;;
         authority-lifecycle | authority-timing | authority-seat-loss | authority-multiple | authority-seat-death | authority-reverse) printf '%s\n' 15 ;;
         authority-callbacks) printf '%s\n' 3 ;;
@@ -303,6 +303,7 @@ stage_native_from_seed() {
         install --mode 0755 "$seed_mount/scope-suite" /usr/local/libexec/privilege_scope_suite
         install --mode 0755 "$seed_mount/outcomes-test" /usr/local/libexec/privilege_outcomes_test
         install --mode 0755 "$seed_mount/requester-submissions-test" /usr/local/libexec/privilege_requester_submissions_test
+        install --mode 0755 "$seed_mount/requester-status-proof-test" /usr/local/libexec/privilege_requester_status_proof_test
     fi
     if [[ $suite == authority || $suite == authority-one ]]; then
         install --mode 0755 "$seed_mount/authority-suite" /usr/local/libexec/privilege_authority_suite
@@ -338,7 +339,7 @@ stage_native_from_seed() {
 native_verify_installed() {
     local suite=$1 name path expected actual
     local manifest="/run/omarchy-privilege-lab-$suite-seed.sha256"
-    local names=(guest-run.sh scope-suite outcomes-test requester-submissions-test)
+    local names=(guest-run.sh scope-suite outcomes-test requester-submissions-test requester-status-proof-test)
     if [[ $suite == scope-attacks ]]; then
         names=(guest-run.sh scope-suite)
     elif [[ $suite == authority-callbacks ]]; then
@@ -365,6 +366,7 @@ native_verify_installed() {
             scope-suite) path=/usr/local/libexec/privilege_scope_suite ;;
             outcomes-test) path=/usr/local/libexec/privilege_outcomes_test ;;
             requester-submissions-test) path=/usr/local/libexec/privilege_requester_submissions_test ;;
+            requester-status-proof-test) path=/usr/local/libexec/privilege_requester_status_proof_test ;;
             authority-suite) path=/usr/local/libexec/privilege_authority_suite ;;
             callback-suite) path=/usr/local/libexec/privilege_callback_suite ;;
             admission-public-blob) path=/var/lib/omarchy-privilege-lab/admission-public-blob ;;
@@ -402,6 +404,8 @@ scope() {
         /usr/local/libexec/privilege_outcomes_test --guest
     run_marked_native_suite requester-submissions /run/omarchy-privilege-lab/requester-submissions.log \
         /usr/local/libexec/privilege_requester_submissions_test --guest
+    run_marked_native_suite requester-status-proof /run/omarchy-privilege-lab/requester-status-proof.log \
+        /usr/local/libexec/privilege_requester_status_proof_test --guest
     emit "scope passed"
 }
 
@@ -655,6 +659,7 @@ lab_relay_native_assertions() {
             )
             ;;
         requester-submissions) checks=(requester_submission_ledger) ;;
+        requester-status-proof) checks=(requester_status_proof) ;;
         authority-callbacks)
             checks=(
                 non_root_response_sender_rejected uid_zero_response_subject_rejected
