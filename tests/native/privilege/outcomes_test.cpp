@@ -285,17 +285,95 @@ template <typename Modifier>
     return output.good();
 }
 
-[[nodiscard]] auto force_cross_boot_identity(const std::filesystem::path &path) -> bool {
-    return rewrite_v3_record(path,
-                             [](std::array<unsigned char, 79U> &record) { record[26U] ^= 1U; });
+[[nodiscard]] auto force_cross_boot_backward_clock(const std::filesystem::path &path) -> bool {
+    constexpr std::size_t record_size{79U};
+    constexpr std::size_t state_offset{5U};
+    constexpr std::size_t boot_identity_offset{26U};
+    constexpr std::size_t recorded_wall_offset{58U};
+    constexpr std::size_t expiry_wall_offset{66U};
+    constexpr std::size_t owner_offset{74U};
+    constexpr unsigned char cancelled_state{2U};
+    std::array<unsigned char, record_size> record{};
+    std::ifstream input{path, std::ios::binary};
+    // INVARIANT: unsigned-char storage has no padding and is a byte-compatible stream buffer.
+    input.read(reinterpret_cast<char *>(record.data()),
+               static_cast<std::streamsize>(record.size()));
+    if (!input || input.peek() != std::char_traits<char>::eof() || record[0] != 'O' ||
+        record[1] != 'A' || record[2] != 'P' || record[3] != 'R' || record[4] != 3U ||
+        record[state_offset] != cancelled_state || record[owner_offset] != 0U ||
+        !record_checksum_matches(record)) {
+        return false;
+    }
+    const unsigned char original_boot_byte{record[boot_identity_offset]};
+    record[boot_identity_offset] ^= 1U;
+    store_u64(record, recorded_wall_offset, std::numeric_limits<std::uint64_t>::max() - 1U);
+    store_u64(record, expiry_wall_offset, std::numeric_limits<std::uint64_t>::max());
+    std::uint32_t checksum{2'166'136'261U};
+    for (std::size_t index{}; index < record.size() - 4U; ++index) {
+        checksum ^= record[index];
+        checksum *= 16'777'619U;
+    }
+    record[75U] = static_cast<unsigned char>(checksum >> 24U);
+    record[76U] = static_cast<unsigned char>((checksum >> 16U) & 0xffU);
+    record[77U] = static_cast<unsigned char>((checksum >> 8U) & 0xffU);
+    record[78U] = static_cast<unsigned char>(checksum & 0xffU);
+    std::ofstream output{path, std::ios::binary | std::ios::trunc};
+    // INVARIANT: unsigned-char storage has no padding and is a byte-compatible stream buffer.
+    output.write(reinterpret_cast<const char *>(record.data()),
+                 static_cast<std::streamsize>(record.size()));
+    return output.good() && record_checksum_matches(record) &&
+           record[boot_identity_offset] != original_boot_byte &&
+           load_u64(record, recorded_wall_offset) ==
+               std::numeric_limits<std::uint64_t>::max() - 1U &&
+           load_u64(record, expiry_wall_offset) == std::numeric_limits<std::uint64_t>::max();
 }
 
-[[nodiscard]] auto force_cross_boot_backward_clock(const std::filesystem::path &path) -> bool {
-    return rewrite_v3_record(path, [](std::array<unsigned char, 79U> &record) {
-        record[26U] ^= 1U;
-        store_u64(record, 58U, std::numeric_limits<std::uint64_t>::max() - 1U);
-        store_u64(record, 66U, std::numeric_limits<std::uint64_t>::max());
-    });
+[[nodiscard]] auto force_cross_boot_terminal_expiry(const std::filesystem::path &path) -> bool {
+    constexpr std::size_t record_size{79U};
+    constexpr std::size_t state_offset{5U};
+    constexpr std::size_t boot_identity_offset{26U};
+    constexpr std::size_t recorded_monotonic_offset{42U};
+    constexpr std::size_t expiry_monotonic_offset{50U};
+    constexpr std::size_t recorded_wall_offset{58U};
+    constexpr std::size_t expiry_wall_offset{66U};
+    constexpr std::size_t owner_offset{74U};
+    constexpr unsigned char cancelled_state{2U};
+    std::array<unsigned char, record_size> record{};
+    std::ifstream input{path, std::ios::binary};
+    // INVARIANT: unsigned-char storage has no padding and is a byte-compatible stream buffer.
+    input.read(reinterpret_cast<char *>(record.data()),
+               static_cast<std::streamsize>(record.size()));
+    if (!input || input.peek() != std::char_traits<char>::eof() || record[0] != 'O' ||
+        record[1] != 'A' || record[2] != 'P' || record[3] != 'R' || record[4] != 3U ||
+        record[state_offset] != cancelled_state || record[owner_offset] != 0U ||
+        !record_checksum_matches(record)) {
+        return false;
+    }
+    const unsigned char original_boot_byte{record[boot_identity_offset]};
+    record[boot_identity_offset] ^= 1U;
+    store_u64(record, recorded_monotonic_offset, 0U);
+    store_u64(record, expiry_monotonic_offset, 1U);
+    store_u64(record, recorded_wall_offset, 0U);
+    store_u64(record, expiry_wall_offset, 1U);
+    std::uint32_t checksum{2'166'136'261U};
+    for (std::size_t index{}; index < record.size() - 4U; ++index) {
+        checksum ^= record[index];
+        checksum *= 16'777'619U;
+    }
+    record[75U] = static_cast<unsigned char>(checksum >> 24U);
+    record[76U] = static_cast<unsigned char>((checksum >> 16U) & 0xffU);
+    record[77U] = static_cast<unsigned char>((checksum >> 8U) & 0xffU);
+    record[78U] = static_cast<unsigned char>(checksum & 0xffU);
+    std::ofstream output{path, std::ios::binary | std::ios::trunc};
+    // INVARIANT: unsigned-char storage has no padding and is a byte-compatible stream buffer.
+    output.write(reinterpret_cast<const char *>(record.data()),
+                 static_cast<std::streamsize>(record.size()));
+    return output.good() && record_checksum_matches(record) &&
+           record[boot_identity_offset] != original_boot_byte &&
+           load_u64(record, recorded_monotonic_offset) == 0U &&
+           load_u64(record, expiry_monotonic_offset) == 1U &&
+           load_u64(record, recorded_wall_offset) == 0U &&
+           load_u64(record, expiry_wall_offset) == 1U;
 }
 
 [[nodiscard]] auto force_zero_boot_identity(const std::filesystem::path &path) -> bool {
@@ -1305,7 +1383,7 @@ enum class CrashStage { prepared, committed, executed };
     std::ofstream const nobackup{retained_root / ".nobackup"};
     const privilege::OutcomeRetentionPolicy policy{
         .maximum_records = 2U,
-        .retention = std::chrono::milliseconds{1},
+        .retention = std::chrono::hours{24 * 30},
         .verified_boot_identity = std::nullopt,
     };
     const auto first = request(31U);
@@ -1318,14 +1396,16 @@ enum class CrashStage { prepared, committed, executed };
         return false;
     }
     store->reset();
-    if (!force_cross_boot_identity(retained_root / outcome_file_name(first)) ||
+    // Long retention keeps both records through setup. The fixture then makes the first
+    // cross-boot terminal record expired and the second record's wall time implausibly future.
+    // The global latest-wall guard must retain both while the current wall time is untrusted.
+    if (!force_cross_boot_terminal_expiry(retained_root / outcome_file_name(first)) ||
         !force_cross_boot_backward_clock(retained_root / outcome_file_name(second))) {
         return false;
     }
     if (!establish_test_clock_synchronization()) {
         return false;
     }
-    std::this_thread::sleep_for(std::chrono::milliseconds{5});
     auto restarted = privilege::OutcomeStore::open(retained_root, policy);
     if (!restarted.has_value()) {
         return false;
