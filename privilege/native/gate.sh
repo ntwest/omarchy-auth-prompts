@@ -37,6 +37,10 @@ readonly broker_test="${repository_dir}/tests/native/privilege/broker_test.cpp"
 readonly broker_wire_header="${source_dir}/broker_wire.hpp"
 readonly broker_wire="${source_dir}/broker_wire.cpp"
 readonly broker_wire_test="${repository_dir}/tests/native/privilege/broker_wire_test.cpp"
+readonly broker_server_header="${source_dir}/broker_server.hpp"
+readonly broker_server="${source_dir}/broker_server.cpp"
+readonly broker_main="${source_dir}/broker_main.cpp"
+readonly broker_server_test="${repository_dir}/tests/native/privilege/broker_server_test.cpp"
 readonly broker_executor_header="${source_dir}/broker_executor.hpp"
 readonly broker_executor="${source_dir}/broker_executor.cpp"
 readonly broker_executor_test="${repository_dir}/tests/native/privilege/broker_executor_test.cpp"
@@ -58,6 +62,7 @@ run_format() {
         "${source_dir}/polkit_agent.hpp" "${polkit_agent}" "${polkit_agent_test}" \
         "${broker_header}" "${broker}" "${broker_test}" \
         "${broker_wire_header}" "${broker_wire}" "${broker_wire_test}" \
+        "${broker_server_header}" "${broker_server}" "${broker_main}" "${broker_server_test}" \
         "${broker_executor_header}" "${broker_executor}" "${broker_executor_test}"
 }
 
@@ -73,6 +78,7 @@ run_lint() {
         "${scope_outcome_marker_test}" \
         "${launcher}" "${offline_verifier}" "${launcher_test}" "${polkit_agent}" "${polkit_agent_test}" \
         "${broker}" "${broker_test}" "${broker_wire}" "${broker_wire_test}" \
+        "${broker_server}" "${broker_main}" "${broker_server_test}" \
         "${broker_executor}" "${broker_executor_test}"
 }
 

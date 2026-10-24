@@ -69,6 +69,20 @@ target_include_directories(omarchy_privilege_broker_wire PUBLIC "${CMAKE_CURRENT
 target_compile_features(omarchy_privilege_broker_wire PUBLIC cxx_std_23)
 set_target_properties(omarchy_privilege_broker_wire PROPERTIES CXX_EXTENSIONS OFF)
 
+add_library(omarchy_privilege_broker_server "${CMAKE_CURRENT_SOURCE_DIR}/broker_server.cpp")
+add_library(omarchy::privilege_broker_server ALIAS omarchy_privilege_broker_server)
+target_link_libraries(omarchy_privilege_broker_server PUBLIC omarchy::privilege_broker_wire
+    omarchy::privilege_scope)
+target_include_directories(omarchy_privilege_broker_server PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
+target_compile_features(omarchy_privilege_broker_server PUBLIC cxx_std_23)
+set_target_properties(omarchy_privilege_broker_server PROPERTIES CXX_EXTENSIONS OFF)
+
+# This binary is intentionally not installed or started by this CMake project.
+add_executable(omarchy_privilege_broker_service "${CMAKE_CURRENT_SOURCE_DIR}/broker_main.cpp")
+target_link_libraries(omarchy_privilege_broker_service PRIVATE omarchy::privilege_broker_server
+    omarchy::privilege_policy)
+set_target_properties(omarchy_privilege_broker_service PROPERTIES CXX_EXTENSIONS OFF)
+
 add_library(omarchy_privilege_broker_executor "${CMAKE_CURRENT_SOURCE_DIR}/broker_executor.cpp")
 add_library(omarchy::privilege_broker_executor ALIAS omarchy_privilege_broker_executor)
 target_link_libraries(omarchy_privilege_broker_executor PUBLIC omarchy::privilege_types
@@ -187,6 +201,12 @@ add_executable(privilege_broker_wire_test
 target_link_libraries(privilege_broker_wire_test PRIVATE omarchy::privilege_broker_wire)
 set_target_properties(privilege_broker_wire_test PROPERTIES CXX_EXTENSIONS OFF)
 
+add_executable(privilege_broker_server_test
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../tests/native/privilege/broker_server_test.cpp"
+)
+target_link_libraries(privilege_broker_server_test PRIVATE omarchy::privilege_broker_server)
+set_target_properties(privilege_broker_server_test PROPERTIES CXX_EXTENSIONS OFF)
+
 add_executable(privilege_broker_executor_test
     "${CMAKE_CURRENT_SOURCE_DIR}/../../tests/native/privilege/broker_executor_test.cpp"
 )
@@ -198,13 +218,15 @@ set_target_properties(privilege_broker_executor_test PROPERTIES CXX_EXTENSIONS O
 if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
     foreach(target omarchy_privilege_policy omarchy_privilege_protocol omarchy_privilege_outcomes
                    omarchy_privilege_scope omarchy_privilege_broker omarchy_privilege_broker_wire
-                   omarchy_privilege_broker_executor
+                   omarchy_privilege_broker_server omarchy_privilege_broker_executor
+                   omarchy_privilege_broker_service
                    omarchy_privilege_launcher privilege_types_test
                    privilege_policy_image_test privilege_policy_suite privilege_protocol_test
                    privilege_pending_auth_agent privilege_outcomes_test privilege_scope_suite
                    privilege_scope_test privilege_authority_suite privilege_callback_suite
                    privilege_launcher_test privilege_polkit_agent_test privilege_authority_marker_test
                    privilege_scope_outcome_marker_test privilege_broker_test privilege_broker_wire_test
+                   privilege_broker_server_test
                    privilege_broker_executor_test)
         target_compile_options(${target} PRIVATE
             -Wall
@@ -227,13 +249,15 @@ endif()
 if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
     foreach(target omarchy_privilege_policy omarchy_privilege_protocol omarchy_privilege_outcomes
                    omarchy_privilege_scope omarchy_privilege_broker omarchy_privilege_broker_wire
-                   omarchy_privilege_broker_executor
+                   omarchy_privilege_broker_server omarchy_privilege_broker_executor
+                   omarchy_privilege_broker_service
                    omarchy_privilege_launcher privilege_types_test
                    privilege_policy_image_test privilege_policy_suite privilege_protocol_test
                    privilege_pending_auth_agent privilege_outcomes_test privilege_scope_suite
                    privilege_scope_test privilege_authority_suite privilege_callback_suite
                    privilege_launcher_test privilege_polkit_agent_test privilege_authority_marker_test
                    privilege_scope_outcome_marker_test privilege_broker_test privilege_broker_wire_test
+                   privilege_broker_server_test
                    privilege_broker_executor_test)
         target_compile_options(${target} PRIVATE -Wimplicit-fallthrough)
     endforeach()
@@ -249,6 +273,7 @@ if(BUILD_TESTING)
     add_test(NAME privilege_polkit_agent_test COMMAND privilege_polkit_agent_test)
     add_test(NAME privilege_broker_test COMMAND privilege_broker_test)
     add_test(NAME privilege_broker_wire_test COMMAND privilege_broker_wire_test)
+    add_test(NAME privilege_broker_server_test COMMAND privilege_broker_server_test)
     add_test(NAME privilege_broker_executor_test COMMAND privilege_broker_executor_test)
     add_test(NAME privilege_authority_marker_test COMMAND privilege_authority_marker_test
         $<TARGET_FILE:privilege_authority_suite> $<TARGET_FILE:privilege_callback_suite>)
