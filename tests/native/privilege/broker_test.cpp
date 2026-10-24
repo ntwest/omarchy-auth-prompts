@@ -57,6 +57,13 @@ using SignTargetChallengeV2 = privilege::Result<privilege::SignedChallengeV2> (*
 static_assert(
     std::is_same_v<decltype(&privilege::sign_target_challenge_v2), SignTargetChallengeV2>);
 
+using PrepareAndSignOnward = privilege::Result<privilege::PreparedOnwardChallenge> (
+    privilege::Broker::*)(privilege::KernelPeer &, const privilege::OnwardPrepareAndSignRequest &,
+                          const privilege::AuthorityInstance &,
+                          std::span<const privilege::BrokerLauncherBinding>);
+static_assert(std::is_same_v<decltype(&privilege::Broker::prepare_and_sign_onward_internal),
+                             PrepareAndSignOnward>);
+
 namespace {
 [[nodiscard]] auto fail_child_pidfd_acquisition() -> bool & {
     static bool enabled{};
@@ -1754,6 +1761,30 @@ template <typename Mutator>
                  "origin preflight refuses local peers before creating an owner or job") &&
            check(target_api_refused, "origin preflight target lifecycle requires root");
 }
+
+[[nodiscard]] auto onward_prepare_and_sign_refuses_local_peer() -> bool {
+    const auto policy = privilege::RootPolicy::create(configuration());
+    auto broker = policy.has_value() ? privilege::Broker::create(*policy)
+                                     : privilege::Result<std::unique_ptr<privilege::Broker>>{
+                                           std::unexpected{privilege::Error::denied}};
+    auto peer = local_kernel_peer();
+    if (!broker.has_value() || !peer.has_value()) {
+        return false;
+    }
+    const privilege::OnwardPrepareAndSignRequest request{
+        .scope = {},
+        .invocation = {},
+        .attestation = {},
+        .private_key = "/var/lib/omarchy-privilege/target-broker",
+    };
+    const privilege::AuthorityInstance authority{};
+    const std::span<const privilege::BrokerLauncherBinding> no_launchers;
+    const auto result =
+        (*broker)->prepare_and_sign_onward_internal(*peer, request, authority, no_launchers);
+    return check(!result.has_value(), "onward admission refuses local peer before claim or job") &&
+           check(::geteuid() == 0 || result.error() == privilege::Error::denied,
+                 "onward admission requires target root");
+}
 } // namespace
 
 auto main() -> int {
@@ -1767,6 +1798,7 @@ auto main() -> int {
                    broker_scope_launch_refuses_without_root_scope_environment() &&
                    internal_prepare_refuses_unverified_local_caller() &&
                    origin_preflight_refuses_local_peer_before_owner_creation() &&
+                   onward_prepare_and_sign_refuses_local_peer() &&
                    target_challenge_signing_is_policy_bound() &&
                    origin_attestation_signing_is_policy_bound() &&
                    target_challenge_signer_isolated_fixture() &&

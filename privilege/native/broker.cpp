@@ -1,4 +1,5 @@
 #include "broker.hpp"
+#include "authority_instance.hpp"
 #include "launcher.hpp"
 #include "origin_preflight.hpp"
 #include "protocol.hpp"
@@ -1595,6 +1596,110 @@ auto Broker::claim_origin_preflight_internal(KernelPeer &peer, const OriginAttes
         return std::unexpected{Error::denied};
     }
     return origin_preflight_->state->claim(peer, policy_, attestation);
+}
+
+auto Broker::prepare_and_sign_onward_internal(
+    KernelPeer &peer, const OnwardPrepareAndSignRequest &request, const AuthorityInstance &instance,
+    const std::span<const BrokerLauncherBinding> launchers) -> Result<PreparedOnwardChallenge> {
+    const auto classification = classify_caller(peer);
+    const auto *const enrollment = policy_.find_route(request.attestation.route_id);
+    Launcher *const launcher =
+        enrollment == nullptr ? nullptr : find_launcher(launchers, request.attestation.route_id);
+    const bool authority_matches_policy =
+        instance.profile.value == policy_.profile().value &&
+        instance.broker_boot_identity.value == policy_.boot_identity().value &&
+        instance.policy_generation == policy_.policy_generation();
+    if (::geteuid() != 0 || peer.pidfd() < 0 || peer.transferred_descriptor_count() != 0U ||
+        origin_preflight_ == nullptr || enrollment == nullptr || launcher == nullptr ||
+        !verify_instance(instance).has_value() || !authority_matches_policy ||
+        !classification.has_value() || classification->disposition != ScopeDisposition::remote ||
+        !classification->route_id.has_value() ||
+        classification->route_id->value != request.attestation.route_id.value ||
+        request.scope.route_id.value != request.attestation.route_id.value ||
+        request.scope.cgroup_identity != peer.cgroup_identity() ||
+        request.scope.launcher.uid != peer.process().uid ||
+        !verify_scope(request.scope).has_value() ||
+        !route_enrollment_allows(*enrollment, peer.process().uid, enrollment->route.selected_key) ||
+        !launcher
+             ->matches_admission_context(instance, enrollment->route, enrollment->requester_broker)
+             .has_value()) {
+        return std::unexpected{Error::denied};
+    }
+
+    auto claimed = claim_origin_preflight_internal(peer, request.attestation);
+    if (!claimed.has_value()) {
+        return std::unexpected{claimed.error()};
+    }
+    if (claimed->preflight.route_id.value != request.scope.route_id.value ||
+        claimed->preflight.relay_cgroup != request.scope.cgroup_identity ||
+        claimed->preflight.relay_peer.uid != peer.process().uid ||
+        claimed->preflight.relay_peer.pid != peer.process().pid ||
+        claimed->preflight.relay_peer.start_identity != peer.process().start_identity ||
+        !route_enrollment_allows(*enrollment, claimed->original_caller.uid,
+                                 enrollment->route.selected_key)) {
+        return std::unexpected{Error::denied};
+    }
+
+    std::scoped_lock const guard{mutex_};
+    const auto now = std::chrono::steady_clock::now();
+    const auto retired = retire_pending(launchers, now);
+    if (!retired.has_value()) {
+        return std::unexpected{retired.error()};
+    }
+    const auto pending_for_uid =
+        std::ranges::count_if(pending_requests_, [&claimed](const auto &entry) {
+            return entry.second.caller_uid == claimed->original_caller.uid;
+        });
+    if (pending_requests_.contains(claimed->preflight.request_id.value) ||
+        std::cmp_greater_equal(pending_for_uid, policy_.limits().maximum_pending_jobs_per_uid)) {
+        return std::unexpected{Error::denied};
+    }
+
+    auto job = launcher->prepare_onward_job(request.invocation, request.scope, *claimed);
+    if (!job.has_value()) {
+        return std::unexpected{job.error()};
+    }
+    const auto cancel_prepared = [&launcher, &job]() -> Result<void> {
+        const auto cancelled = launcher->cancel_job(job->request_id);
+        if (!cancelled.has_value()) {
+            return std::unexpected{cancelled.error()};
+        }
+        return std::holds_alternative<NotStarted>(cancelled->outcome)
+                   ? Result<void>{}
+                   : Result<void>{std::unexpected{Error::unavailable}};
+    };
+    const auto challenge = launcher->approval_challenge_v2(job->request_id);
+    if (!challenge.has_value()) {
+        const auto cancelled = cancel_prepared();
+        return cancelled.has_value()
+                   ? Result<PreparedOnwardChallenge>{std::unexpected{challenge.error()}}
+                   : Result<PreparedOnwardChallenge>{std::unexpected{cancelled.error()}};
+    }
+    const auto signed_challenge =
+        sign_target_challenge_v2(policy_, TargetChallengeV2SigningRequest{
+                                              .challenge = *challenge,
+                                              .origin_preflight = *claimed,
+                                              .origin_state = *origin_preflight_->state,
+                                              .private_key = request.private_key,
+                                          });
+    if (!signed_challenge.has_value()) {
+        const auto cancelled = cancel_prepared();
+        return cancelled.has_value()
+                   ? Result<PreparedOnwardChallenge>{std::unexpected{signed_challenge.error()}}
+                   : Result<PreparedOnwardChallenge>{std::unexpected{cancelled.error()}};
+    }
+    const auto [unused, inserted] = pending_requests_.emplace(
+        job->request_id.value,
+        PendingAdmission{.caller_uid = claimed->original_caller.uid, .scope = request.scope});
+    (void)unused;
+    if (!inserted) {
+        const auto cancelled = cancel_prepared();
+        return cancelled.has_value()
+                   ? Result<PreparedOnwardChallenge>{std::unexpected{Error::unavailable}}
+                   : Result<PreparedOnwardChallenge>{std::unexpected{cancelled.error()}};
+    }
+    return PreparedOnwardChallenge{.job = std::move(*job),
+                                   .challenge = std::move(*signed_challenge)};
 }
 
 auto Broker::close_origin_route_internal(const RouteId &route_id) -> Result<void> {

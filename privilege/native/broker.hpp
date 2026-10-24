@@ -26,6 +26,8 @@ struct OriginPreflight;
 struct OriginPreflightLease;
 struct VerifiedOriginPreflight;
 struct OriginAttestation;
+struct OnwardPrepareAndSignRequest;
+struct PreparedOnwardChallenge;
 
 // Borrowed only for a single broker admission call. The root service owns every Launcher for the
 // whole call, and this object deliberately stores no launcher pointer beyond that call.
@@ -206,6 +208,13 @@ class Broker final {
     [[nodiscard]] auto claim_origin_preflight_internal(KernelPeer &peer,
                                                        const OriginAttestation &attestation)
         -> Result<VerifiedOriginPreflight>;
+    // This target-only boundary consumes an already verified origin and returns a prepared V2
+    // job only together with its target-signed challenge. It is deliberately absent from PRPC.
+    [[nodiscard]] auto
+    prepare_and_sign_onward_internal(KernelPeer &peer, const OnwardPrepareAndSignRequest &request,
+                                     const AuthorityInstance &instance,
+                                     std::span<const BrokerLauncherBinding> launchers)
+        -> Result<PreparedOnwardChallenge>;
     // Target transport teardown is distinct from a requester-local route close. This revokes all
     // pending target nonces for this exact active target route.
     [[nodiscard]] auto close_origin_route_internal(const RouteId &route_id) -> Result<void>;
@@ -290,6 +299,22 @@ struct SignedChallengeV2 final {
     Bytes origin_record;
     Bytes origin_signature;
     MachineIdentity origin_signer;
+};
+
+// All inputs are root-internal values. `scope` originates from the target's existing root-owned
+// remote scope and is checked again against the captured peer before job creation.
+struct OnwardPrepareAndSignRequest final {
+    Scope scope;
+    Invocation invocation;
+    OriginAttestation attestation;
+    std::filesystem::path private_key;
+};
+
+// The caller may pass this only to the next root-internal seat transport stage. The absence of a
+// result means no prepared job remains: the broker cancels it before returning an error.
+struct PreparedOnwardChallenge final {
+    OwnedJob job;
+    SignedChallengeV2 challenge;
 };
 
 struct OriginAttestationSigningRequest final {
