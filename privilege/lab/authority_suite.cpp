@@ -1451,11 +1451,15 @@ auto v2_onward_lifecycle(privilege::Launcher &launcher,
                          const privilege::Route &route, const privilege::Scope &scope,
                          privilege::OutcomeStore &outcomes, const privilege::ByteView public_key,
                          const std::filesystem::path &administrator_enrollment) -> bool {
+    const auto failed = [](const std::string_view stage) {
+        std::cerr << "admission onward stage=" << stage << '\n';
+        return false;
+    };
     const std::string cgroup_procs =
         "/sys/fs/cgroup/omarchy-privilege/s-" + hex(scope.request_id) + "/cgroup.procs";
     auto peer = held_uid_1000_peer(1000U, 1000U, cgroup_procs);
     if (!peer.has_value()) {
-        return false;
+        return failed("peer");
     }
     const privilege::RouteEnrollment enrollment{
         .route = route,
@@ -1477,7 +1481,7 @@ auto v2_onward_lifecycle(privilege::Launcher &launcher,
     GuestOriginPeerClassifier classifier{route.id};
     const privilege::SteadyOriginPreflightClock clock;
     if (!policy.has_value()) {
-        return false;
+        return failed("policy");
     }
     auto state = privilege::OriginPreflightState::create(
         {
@@ -1488,33 +1492,33 @@ auto v2_onward_lifecycle(privilege::Launcher &launcher,
         },
         clock, verifier, classifier);
     if (!state.has_value()) {
-        return false;
+        return failed("preflight_state");
     }
     const auto lease = (*state)->activate_route(peer->peer(), *policy, route.id);
     if (!lease.has_value()) {
-        return false;
+        return failed("route_lease");
     }
     const auto rejected_output = random_id();
     const auto rejected_invocation = invocation_for(rejected_output, guest_program, true);
     const auto output = random_id();
     const auto invocation = invocation_for(output, guest_program, true);
     if (!rejected_invocation.has_value() || !invocation.has_value()) {
-        return false;
+        return failed("invocation");
     }
     auto strict_launcher = privilege::Launcher::create(instance, route, guest_requester_broker(),
                                                        outcomes, administrator_enrollment);
     if (!strict_launcher.has_value()) {
-        return false;
+        return failed("strict_launcher");
     }
     const auto unbound_claim =
         claim_v2_origin(**state, peer->peer(), *policy, *lease, *invocation, random_id());
     if (!unbound_claim.has_value()) {
-        return false;
+        return failed("unbound_claim");
     }
     const auto unbound_job =
         (*strict_launcher)->prepare_onward_job(*invocation, scope, *unbound_claim);
     if (!unbound_job.has_value()) {
-        return false;
+        return failed("unbound_job");
     }
     const auto unbound_challenge =
         (*strict_launcher)->approval_challenge_v2(unbound_job->request_id);
@@ -2137,19 +2141,23 @@ auto service_prepare_proof(privilege::BrokerStatusServer &server, const int peer
 auto broker_admission_matrix(const privilege::AuthorityInstance &instance, privilege::Route route,
                              privilege::OutcomeStore &outcomes,
                              const std::filesystem::path &administrator_enrollment) -> bool {
+    const auto failed = [](const std::string_view stage) {
+        std::cerr << "admission broker stage=" << stage << '\n';
+        return false;
+    };
     route.remaining_lifetime = std::chrono::minutes{2};
     const auto broker_identity = admission_broker_identity();
     if (!broker_identity.has_value()) {
-        return false;
+        return failed("identity");
     }
     const privilege::MachineIdentity &identity = *broker_identity;
     auto policy = broker_policy(instance, route, 2U, identity);
     if (!policy.has_value()) {
-        return false;
+        return failed("policy");
     }
     auto broker = privilege::Broker::create(*policy);
     if (!broker.has_value()) {
-        return false;
+        return failed("create");
     }
     privilege::LauncherOptions options;
     options.controller_requirement =
@@ -2158,7 +2166,7 @@ auto broker_admission_matrix(const privilege::AuthorityInstance &instance, privi
                                                 administrator_enrollment, options);
     auto owner = held_uid_1000_peer();
     if (!launcher.has_value() || !owner.has_value()) {
-        return false;
+        return failed("launcher_or_owner");
     }
     const privilege::OpenRequest bad_key{
         .route_id = route.id,
@@ -2182,7 +2190,7 @@ auto broker_admission_matrix(const privilege::AuthorityInstance &instance, privi
                                           .payload = open,
                                       })
                              .has_value()) {
-        return false;
+        return failed("open");
     }
     (void)::unlink(broker_peer_socket);
     Descriptor const listener{::socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0)};
@@ -2195,7 +2203,7 @@ auto broker_admission_matrix(const privilege::AuthorityInstance &instance, privi
         ::chown(broker_peer_socket, 1000U, 1000U) != 0 || ::chmod(broker_peer_socket, 0600) != 0 ||
         ::listen(listener.get(), 1) != 0 ||
         !privilege::KernelPeer::enable_capture(listener.get()).has_value()) {
-        return false;
+        return failed("listener");
     }
     const privilege::LaunchRequest launch{
         .route_id = route.id,
@@ -2204,20 +2212,20 @@ auto broker_admission_matrix(const privilege::AuthorityInstance &instance, privi
     auto launched = (*broker)->handle(
         owner->peer(), {.operation = privilege::BrokerOperation::launch, .payload = launch});
     if (!launched.has_value()) {
-        return false;
+        return failed("launch");
     }
     const auto *const leased_scope = std::get_if<privilege::Scope>(&*launched);
     if (leased_scope == nullptr) {
-        return false;
+        return failed("scope");
     }
     ScopeGuard const leased_scope_guard{*leased_scope, false};
     auto received = receive_broker_peer(listener.get());
     if (!received.has_value()) {
-        return false;
+        return failed("peer");
     }
     auto invocation = invocation_for(random_id());
     if (!invocation.has_value()) {
-        return false;
+        return failed("invocation");
     }
     const std::array bindings{
         privilege::BrokerLauncherBinding{
@@ -2227,12 +2235,12 @@ auto broker_admission_matrix(const privilege::AuthorityInstance &instance, privi
     };
     const auto activated = (*broker)->activate_origin_route_internal(received->second, route.id);
     if (!activated.has_value()) {
-        return false;
+        return failed("activate");
     }
     const auto first_origin = signed_origin_attestation(*(*broker), *policy, received->second,
                                                         *invocation, random_id(), identity);
     if (!first_origin.has_value()) {
-        return false;
+        return failed("first_origin");
     }
     const privilege::OnwardPrepareAndSignRequest first{
         .scope = *leased_scope,
@@ -2254,7 +2262,7 @@ auto broker_admission_matrix(const privilege::AuthorityInstance &instance, privi
         "/sys/fs/cgroup/omarchy-privilege/s-" + hex(leased_scope->request_id) + "/cgroup.procs";
     auto wrong_uid = held_uid_1000_peer(0U, 0U, root_cgroup_procs);
     if (!wrong_uid.has_value()) {
-        return false;
+        return failed("wrong_uid_peer");
     }
     const auto wrong_uid_refused =
         !(*broker)
@@ -2262,12 +2270,12 @@ auto broker_admission_matrix(const privilege::AuthorityInstance &instance, privi
              .has_value();
     auto other_scope = privilege::launch_scope(route, {bytes(guest_program), bytes("broker-peer")});
     if (!other_scope.has_value()) {
-        return false;
+        return failed("other_scope");
     }
     ScopeGuard const other_scope_guard{*other_scope, false};
     auto other = receive_broker_peer(listener.get());
     if (!other.has_value()) {
-        return false;
+        return failed("other_peer");
     }
     const auto wrong_cgroup_refused =
         !(*broker)
@@ -2289,7 +2297,7 @@ auto broker_admission_matrix(const privilege::AuthorityInstance &instance, privi
     const auto second_origin = signed_origin_attestation(*(*broker), *policy, received->second,
                                                          *invocation, random_id(), identity);
     if (!accepted.has_value() || !second_origin.has_value()) {
-        return false;
+        return failed("first_accepted_or_second_origin");
     }
     const privilege::OnwardPrepareAndSignRequest second{
         .scope = *leased_scope,
@@ -2302,7 +2310,7 @@ auto broker_admission_matrix(const privilege::AuthorityInstance &instance, privi
     const auto cap_origin = signed_origin_attestation(*(*broker), *policy, received->second,
                                                       *invocation, random_id(), identity);
     if (!second_accepted.has_value() || !cap_origin.has_value()) {
-        return false;
+        return failed("second_accepted_or_cap_origin");
     }
     const privilege::OnwardPrepareAndSignRequest capped{
         .scope = *leased_scope,
@@ -2317,7 +2325,7 @@ auto broker_admission_matrix(const privilege::AuthorityInstance &instance, privi
     const auto retired_origin = signed_origin_attestation(*(*broker), *policy, received->second,
                                                           *invocation, random_id(), identity);
     if (!retired_origin.has_value()) {
-        return false;
+        return failed("retired_origin");
     }
     const privilege::OnwardPrepareAndSignRequest retired_request{
         .scope = *leased_scope,
@@ -2328,7 +2336,7 @@ auto broker_admission_matrix(const privilege::AuthorityInstance &instance, privi
     const auto retired = (*broker)->prepare_and_sign_onward_internal(
         received->second, retired_request, instance, bindings);
     if (!retired.has_value()) {
-        return false;
+        return failed("retired");
     }
     const auto closed = (*broker)->close_origin_route_internal(route.id, bindings);
     const auto closed_outcome = outcomes.query(retired->job.request_id);
@@ -3549,16 +3557,19 @@ auto run(const std::filesystem::path &image, const std::filesystem::path &enroll
                           public_key, death_report_descriptor, death_process_socket);
     const bool broker_admission =
         mode != RunMode::admission ||
-        (broker_admission_matrix(*instance, *route, **outcomes, administrator_enrollment) &&
-         broker_route_rpc_matrix(*instance, *route, administrator_enrollment));
+        broker_admission_matrix(*instance, *route, **outcomes, administrator_enrollment);
+    const bool broker_rpc =
+        mode != RunMode::admission ||
+        (broker_admission && broker_route_rpc_matrix(*instance, *route, administrator_enrollment));
     const bool v2_onward = (mode != RunMode::full && mode != RunMode::admission) ||
                            v2_onward_lifecycle(**launcher, *instance, *route, held_scope.get(),
                                                **outcomes, public_key, administrator_enrollment);
-    if (mode == RunMode::admission && (selected != 0 || !broker_admission || !v2_onward)) {
+    if (mode == RunMode::admission &&
+        (selected != 0 || !broker_admission || !broker_rpc || !v2_onward)) {
         std::cerr << "admission selected=" << selected << " broker=" << broker_admission
-                  << " onward=" << v2_onward << '\n';
+                  << " rpc=" << broker_rpc << " onward=" << v2_onward << '\n';
     }
-    return broker_admission && v2_onward && selected == 0 ? 0 : 1;
+    return broker_admission && broker_rpc && v2_onward && selected == 0 ? 0 : 1;
 }
 
 struct ReverseProof final {
