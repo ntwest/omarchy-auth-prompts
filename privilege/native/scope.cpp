@@ -861,7 +861,16 @@ auto KernelPeer::receive(const int socket, const std::span<std::byte> payload)
     return std::pair<KernelPeer, std::size_t>{std::move(peer), static_cast<std::size_t>(count)};
 }
 
-auto launch_scope(const Route &route, const Argv &argv) -> Result<Scope> {
+auto scope_launch_deadline(const Route &route,
+                           const std::optional<std::chrono::nanoseconds> requested_deadline,
+                           const std::chrono::nanoseconds current) noexcept
+    -> std::chrono::nanoseconds {
+    return requested_deadline.value_or(current + route.remaining_lifetime);
+}
+
+auto launch_scope(const Route &route, const Argv &argv,
+                  const std::optional<std::chrono::nanoseconds> requested_deadline)
+    -> Result<Scope> {
     if (!authorized_route(route)) {
         return std::unexpected{Error::denied};
     }
@@ -951,7 +960,7 @@ auto launch_scope(const Route &route, const Argv &argv) -> Result<Scope> {
         (void)::waitpid(child, nullptr, 0);
         return std::unexpected{Error::unavailable};
     }
-    const auto deadline = now() + route.remaining_lifetime;
+    const auto deadline = scope_launch_deadline(route, requested_deadline, now());
     const auto boot = boot_identity();
     const auto instance = broker_instance();
     if (!boot.has_value() || !instance.has_value()) {

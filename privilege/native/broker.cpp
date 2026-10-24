@@ -1746,6 +1746,9 @@ auto Broker::active_scope_for_remote_peer_internal(const KernelPeer &peer) -> Re
     if (lease == leases_.end() || !lease->second.scope.has_value()) {
         return std::unexpected{Error::denied};
     }
+    if (lease->second.deadline <= std::chrono::steady_clock::now()) {
+        return std::unexpected{Error::expired};
+    }
     const Scope scope = lease->second.scope.value_or(Scope{});
     if (scope.route_id.value != classification->route_id->value ||
         scope.cgroup_identity != peer.cgroup_identity() || !verify_scope(scope).has_value()) {
@@ -1840,7 +1843,9 @@ auto Broker::launch(KernelPeer &peer, const LaunchRequest &request) -> Result<Re
     if (route.remaining_lifetime <= std::chrono::nanoseconds{0}) {
         return std::unexpected{Error::denied};
     }
-    auto scope = launch_scope(route, request.argv);
+    const auto scope_deadline = std::chrono::duration_cast<std::chrono::nanoseconds>(
+        found->second.deadline.time_since_epoch());
+    auto scope = launch_scope(route, request.argv, scope_deadline);
     if (!scope.has_value()) {
         return std::unexpected{scope.error()};
     }

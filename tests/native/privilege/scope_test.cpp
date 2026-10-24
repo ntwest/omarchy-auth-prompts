@@ -8,6 +8,7 @@
 #include <cstring>
 #include <fcntl.h>
 #include <iostream>
+#include <optional>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -65,10 +66,22 @@ namespace {
     return verified;
 }
 
+[[nodiscard]] auto explicit_scope_deadline_never_renews_a_route_lease() -> bool {
+    privilege::Route route{};
+    route.remaining_lifetime = std::chrono::seconds{30};
+    const auto lease_deadline = std::chrono::seconds{100};
+    const auto setup_finished = std::chrono::seconds{105};
+    return privilege::scope_launch_deadline(route, lease_deadline, setup_finished) ==
+               lease_deadline &&
+           privilege::scope_launch_deadline(route, std::nullopt, setup_finished) ==
+               setup_finished + route.remaining_lifetime;
+}
+
 } // namespace
 
 auto main() -> int {
-    if (!kernel_sender_identity_and_separate_rights()) {
+    if (!kernel_sender_identity_and_separate_rights() ||
+        !explicit_scope_deadline_never_renews_a_route_lease()) {
         std::cerr << "kernel sender identity or rights ownership failed\n";
         return 1;
     }

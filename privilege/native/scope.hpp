@@ -73,7 +73,15 @@ struct ScopeClassification final {
 // target-local steady_clock reading in nanoseconds, bound to the current OS boot.
 // This initial launcher uses a headless unprivileged command. A later caller may supply
 // root-validated user cwd, environment and stdio without changing scope authority.
-[[nodiscard]] auto launch_scope(const Route &route, const Argv &argv) -> Result<Scope>;
+// An explicit deadline lets the broker preserve a route lease's original absolute limit across
+// child and cgroup setup. Other callers retain the route-relative default.
+[[nodiscard]] auto scope_launch_deadline(const Route &route,
+                                         std::optional<std::chrono::nanoseconds> deadline,
+                                         std::chrono::nanoseconds current) noexcept
+    -> std::chrono::nanoseconds;
+[[nodiscard]] auto launch_scope(const Route &route, const Argv &argv,
+                                std::optional<std::chrono::nanoseconds> deadline = std::nullopt)
+    -> Result<Scope>;
 [[nodiscard]] auto verify_scope(const Scope &scope) -> Result<void>;
 [[nodiscard]] auto classify_caller(const KernelPeer &peer) -> Result<ScopeClassification>;
 [[nodiscard]] auto close_scope(const RequestId &id) -> Result<void>;
