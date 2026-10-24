@@ -1204,7 +1204,8 @@ auto broker_policy(const privilege::AuthorityInstance &instance, const privilege
 
 [[nodiscard]] auto write_rpc_policy(const std::filesystem::path &path,
                                     const privilege::AuthorityInstance &instance,
-                                    const privilege::Route &route) -> bool {
+                                    const privilege::Route &route, const unsigned int pending_limit)
+    -> bool {
     constexpr std::string_view broker_key{
         "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8g"};
     const privilege::RequestId route_as_request{.value = route.id.value};
@@ -1214,7 +1215,8 @@ auto broker_policy(const privilege::AuthorityInstance &instance, const privilege
         << hex_bytes(instance.broker_boot_identity.value) << R"json(","profile":")json"
         << hex_bytes(instance.profile.value) << R"json(","policy_generation":)json"
         << instance.policy_generation
-        << R"json(,"limits":{"maximum_route_seconds":86400,"maximum_approval_seconds":600,"maximum_pending_jobs_per_uid":2,"maximum_active_routes_per_uid":8},"routes":[{"id":")json"
+        << R"json(,"limits":{"maximum_route_seconds":86400,"maximum_approval_seconds":600,"maximum_pending_jobs_per_uid":)json"
+        << pending_limit << R"json(,"maximum_active_routes_per_uid":8},"routes":[{"id":")json"
         << hex(route_as_request)
         << R"json(","requester":"guest-requester","target":"guest-target","seat":"guest-seat","requester_broker":")json"
         << broker_key << R"json(","target_broker":")json" << broker_key
@@ -1324,7 +1326,7 @@ auto broker_policy(const privilege::AuthorityInstance &instance, const privilege
         .payload =
             privilege::LaunchRequest{
                 .route_id = route.id,
-                .argv = {bytes("/usr/bin/true")},
+                .argv = {bytes(guest_program), bytes("broker-peer")},
             },
     };
     const privilege::Request listed{
@@ -1485,10 +1487,11 @@ auto broker_policy(const privilege::AuthorityInstance &instance, const privilege
 [[nodiscard]] auto serve_rpc_route_sequence(privilege::BrokerStatusServer &server,
                                             const char *const policy_path,
                                             Descriptor &maintenance_write,
-                                            bool &maintenance_entered) -> bool {
+                                            bool &maintenance_entered,
+                                            const unsigned int first_index) -> bool {
     bool served = true;
     int transition_pid = -1;
-    for (unsigned int index{}; index < 7U; ++index) {
+    for (unsigned int index{first_index}; index < 7U; ++index) {
         served = serve_next_rpc(server) && served;
         if (!served) {
             break;
@@ -1526,15 +1529,28 @@ auto broker_policy(const privilege::AuthorityInstance &instance, const privilege
     return served;
 }
 
+struct ServicePrepareProof final {
+    bool accepted{};
+    bool cap_refused{};
+};
+
+[[nodiscard]] auto receive_broker_peer(int listener)
+    -> std::optional<std::pair<Descriptor, privilege::KernelPeer>>;
+[[nodiscard]] auto service_prepare_proof(privilege::BrokerStatusServer &server, int peer_listener)
+    -> ServicePrepareProof;
+
 [[nodiscard]] auto broker_route_rpc_matrix(const privilege::AuthorityInstance &instance,
-                                           const privilege::Route &route) -> bool {
+                                           const privilege::Route &route,
+                                           const std::filesystem::path &administrator_enrollment)
+    -> bool {
     constexpr char policy_path[]{"/run/omarchy-privilege-lab/broker-route-policy.json"};
+    constexpr char outcomes_path[]{"/run/omarchy-privilege-lab/broker-route-outcomes"};
     constexpr char socket_directory[]{"/run/omarchy-privilege-broker"};
     constexpr char socket_path[]{"/run/omarchy-privilege-broker/broker.sock"};
-    const auto policy = broker_policy(instance, route, 2U);
+    const auto policy = broker_policy(instance, route, 1U);
     const group *const wheel = ::getgrnam("wheel");
-    if (!policy.has_value() || wheel == nullptr ||
-        !write_rpc_policy(policy_path, instance, route)) {
+    if (!policy.has_value() || wheel == nullptr || !make_directory(outcomes_path) ||
+        !write_rpc_policy(policy_path, instance, route, 1U)) {
         return false;
     }
     const privilege::BrokerSocketEndpoint endpoint{
@@ -1549,9 +1565,27 @@ auto broker_policy(const privilege::AuthorityInstance &instance, const privilege
     if (!rpc_fixture_directory(socket_directory, endpoint, policy_path)) {
         return false;
     }
+    (void)::unlink(broker_peer_socket);
+    Descriptor const peer_listener{::socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0)};
+    sockaddr_un peer_address{};
+    peer_address.sun_family = AF_UNIX;
+    std::ranges::copy(std::string_view{broker_peer_socket}, peer_address.sun_path);
+    // INVARIANT: broker_peer_socket fits the zero-initialized sockaddr_un.
+    const auto *const peer_socket_address = reinterpret_cast<const sockaddr *>(&peer_address);
+    if (!peer_listener.valid() ||
+        ::bind(peer_listener.get(), peer_socket_address, sizeof(peer_address)) != 0 ||
+        ::chown(broker_peer_socket, 1000U, 1000U) != 0 || ::chmod(broker_peer_socket, 0600U) != 0 ||
+        ::listen(peer_listener.get(), 1) != 0 ||
+        !privilege::KernelPeer::enable_capture(peer_listener.get()).has_value()) {
+        return false;
+    }
     auto server = privilege::BrokerStatusServer::create_with_routes(
         {.path = socket_path, .owner = 0, .group = wheel->gr_gid, .mode = 0660U}, *policy, instance,
-        policy_path);
+        {
+            .policy = policy_path,
+            .outcomes = outcomes_path,
+            .administrator_enrollment = administrator_enrollment,
+        });
     if (!server.has_value()) {
         std::cerr << "authority broker route server error=" << static_cast<int>(server.error())
                   << '\n';
@@ -1576,9 +1610,14 @@ auto broker_policy(const privilege::AuthorityInstance &instance, const privilege
     if (child < 0) {
         return false;
     }
+    const bool opened = serve_next_rpc(**server);
+    const bool launched = opened && serve_next_rpc(**server);
+    const ServicePrepareProof proof =
+        launched ? service_prepare_proof(**server, peer_listener.get()) : ServicePrepareProof{};
     bool maintenance_entered = false;
     const bool served =
-        serve_rpc_route_sequence(**server, policy_path, maintenance_write, maintenance_entered);
+        launched &&
+        serve_rpc_route_sequence(**server, policy_path, maintenance_write, maintenance_entered, 2U);
     int status{};
     maintenance_write.reset();
     const bool child_exited = ::waitpid(child, &status, 0) == child && status == 0;
@@ -1590,10 +1629,12 @@ auto broker_policy(const privilege::AuthorityInstance &instance, const privilege
     return check(completed, "broker_route_rpc_open_launch_and_close") &&
            check(completed, "broker_route_rpc_policy_drift_refuses_launch") &&
            check(completed && maintenance_entered, "broker_route_rpc_maintenance_closes_scope") &&
-           check(completed, "broker_route_rpc_status_unknown_and_prepare_unavailable");
+           check(completed, "broker_route_rpc_status_unknown_and_prepare_unavailable") &&
+           check(proof.accepted && proof.cap_refused,
+                 "broker_service_retains_launcher_for_internal_prepare");
 }
 
-auto receive_broker_peer(const int listener)
+auto receive_broker_peer(int listener)
     -> std::optional<std::pair<Descriptor, privilege::KernelPeer>> {
     pollfd incoming{.fd = listener, .events = POLLIN, .revents = 0};
     if (::poll(&incoming, 1, 10'000) != 1 ||
@@ -1615,6 +1656,26 @@ auto receive_broker_peer(const int listener)
         return std::nullopt;
     }
     return std::pair{std::move(client), std::move(received->first)};
+}
+
+auto service_prepare_proof(privilege::BrokerStatusServer &server, const int peer_listener)
+    -> ServicePrepareProof {
+    auto peer = receive_broker_peer(peer_listener);
+    const auto invocation = invocation_for(random_id());
+    if (!peer.has_value() || !invocation.has_value()) {
+        return {};
+    }
+    const privilege::PrepareRequest first{
+        .request_id = random_id(),
+        .invocation = *invocation,
+    };
+    const auto accepted = server.prepare_internal(peer->second, first);
+    const auto capped = server.prepare_internal(
+        peer->second, {.request_id = random_id(), .invocation = *invocation});
+    return {
+        .accepted = accepted.has_value(),
+        .cap_refused = !capped.has_value(),
+    };
 }
 
 auto broker_admission_matrix(const privilege::AuthorityInstance &instance, privilege::Route route,
@@ -2978,7 +3039,7 @@ auto run(const std::filesystem::path &image, const std::filesystem::path &enroll
     const bool broker_admission =
         mode != RunMode::admission ||
         (broker_admission_matrix(*instance, *route, **outcomes, administrator_enrollment) &&
-         broker_route_rpc_matrix(*instance, *route));
+         broker_route_rpc_matrix(*instance, *route, administrator_enrollment));
     return broker_admission && selected == 0 ? 0 : 1;
 }
 

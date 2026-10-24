@@ -495,6 +495,7 @@ if [[ $suite == scope || $suite == scope-attacks || $suite == authority || $suit
             broker_route_rpc_maintenance_closes_scope
             broker_route_rpc_socket_tamper_refused broker_route_rpc_unauthorized_group_refused
             broker_route_rpc_status_unknown_and_prepare_unavailable
+            broker_service_retains_launcher_for_internal_prepare
         )
     elif [[ $suite == authority-seat-death ]]; then
         native_checks=(

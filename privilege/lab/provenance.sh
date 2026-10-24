@@ -199,6 +199,9 @@ admission_input_paths=(
     privilege/native/policy_image.cpp privilege/native/protocol.hpp
     privilege/native/protocol.cpp privilege/native/outcomes.hpp
     privilege/native/outcomes.cpp privilege/native/scope.hpp privilege/native/scope.cpp
+    privilege/native/broker.hpp privilege/native/broker.cpp privilege/native/broker_wire.hpp
+    privilege/native/broker_wire.cpp privilege/native/broker_server.hpp
+    privilege/native/broker_server.cpp tests/native/privilege/broker_server_test.cpp
     privilege/native/launcher.hpp privilege/native/launcher.cpp
     privilege/native/offline_verifier.cpp privilege/native/polkit_agent.hpp
     privilege/native/polkit_agent.cpp tests/native/privilege/authority_marker_test.cpp

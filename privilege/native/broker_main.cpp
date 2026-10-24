@@ -12,6 +12,10 @@
 
 namespace {
 constexpr char policy_path[]{"/etc/omarchy-privilege/root-policy-v1.json"};
+constexpr char outcomes_path[]{"/var/lib/omarchy-privilege/outcomes"};
+constexpr char administrator_enrollment_path[]{
+    "/etc/omarchy-privilege/administrator-enrollment-v1",
+};
 constexpr char socket_directory[]{"/run/omarchy-privilege-broker"};
 constexpr char socket_path[]{"/run/omarchy-privilege-broker/broker.sock"};
 
@@ -62,7 +66,12 @@ auto main() -> int {
     }
     auto server = omarchy::privilege::BrokerStatusServer::create_with_routes(
         {.path = socket_path, .owner = 0, .group = wheel->gr_gid, .mode = 0660U}, *policy,
-        *authority, policy_path);
+        *authority,
+        {
+            .policy = policy_path,
+            .outcomes = outcomes_path,
+            .administrator_enrollment = administrator_enrollment_path,
+        });
     if (!server.has_value()) {
         return 1;
     }

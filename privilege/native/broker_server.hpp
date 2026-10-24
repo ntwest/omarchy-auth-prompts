@@ -16,6 +16,13 @@ struct BrokerSocketEndpoint final {
     mode_t mode{};
 };
 
+// Root-owned inputs retained for the broker lifetime. None are accepted over PRPC.
+struct BrokerRuntimePaths final {
+    std::filesystem::path policy;
+    std::filesystem::path outcomes;
+    std::filesystem::path administrator_enrollment;
+};
+
 // Status is deliberately ID-only Unknown. Route operations require a verified active authority.
 class BrokerStatusServer final {
   private:
@@ -26,7 +33,7 @@ class BrokerStatusServer final {
         -> Result<std::unique_ptr<BrokerStatusServer>>;
     [[nodiscard]] static auto create_with_routes(const BrokerSocketEndpoint &endpoint,
                                                  RootPolicy policy, AuthorityInstance authority,
-                                                 std::filesystem::path policy_path)
+                                                 BrokerRuntimePaths paths)
         -> Result<std::unique_ptr<BrokerStatusServer>>;
 
     BrokerStatusServer(const BrokerStatusServer &) = delete;
@@ -40,6 +47,11 @@ class BrokerStatusServer final {
     [[nodiscard]] auto accept_client() -> Result<void>;
     [[nodiscard]] auto serve_request() -> Result<void>;
     [[nodiscard]] auto has_client() const noexcept -> bool;
+
+    // Root-internal only: PRPC has no prepare operation. KernelPeer must come from a live,
+    // captured Unix peer after the broker opened and launched its scope.
+    [[nodiscard]] auto prepare_internal(KernelPeer &peer, const PrepareRequest &request)
+        -> Result<OwnedJob>;
 
   private:
     std::unique_ptr<Impl> impl_;

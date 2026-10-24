@@ -3,6 +3,8 @@
 #include "authority_instance.hpp"
 #include "broker.hpp"
 #include "broker_wire.hpp"
+#include "launcher.hpp"
+#include "outcomes.hpp"
 #include "scope.hpp"
 #include "types.hpp"
 
@@ -25,6 +27,7 @@
 #include <unistd.h>
 #include <utility>
 #include <variant>
+#include <vector>
 
 namespace omarchy::privilege {
 namespace {
@@ -214,6 +217,9 @@ struct BrokerStatusServer::Impl final {
     std::unique_ptr<Broker> broker;
     std::unique_ptr<RootPolicy> policy;
     std::unique_ptr<AuthorityInstance> authority;
+    // Launchers borrow this store, so it is declared before them and outlives their destruction.
+    std::unique_ptr<OutcomeStore> outcomes;
+    std::vector<std::unique_ptr<Launcher>> launchers;
     std::filesystem::path policy_path;
 };
 
@@ -257,20 +263,33 @@ auto BrokerStatusServer::create(const BrokerSocketEndpoint &endpoint)
 }
 
 auto BrokerStatusServer::create_with_routes(const BrokerSocketEndpoint &endpoint, RootPolicy policy,
-                                            AuthorityInstance authority,
-                                            std::filesystem::path policy_path)
+                                            AuthorityInstance authority, BrokerRuntimePaths paths)
     -> Result<std::unique_ptr<BrokerStatusServer>> {
-    if (policy_path.empty() || !policy_matches_authority(policy, authority) ||
-        !verify_instance(authority).has_value()) {
+    if (paths.policy.empty() || paths.outcomes.empty() || paths.administrator_enrollment.empty() ||
+        !policy_matches_authority(policy, authority) || !verify_instance(authority).has_value()) {
         return std::unexpected{Error::denied};
     }
-    const auto current_policy = RootPolicy::load_root_owned(policy_path);
+    const auto current_policy = RootPolicy::load_root_owned(paths.policy);
     if (!current_policy.has_value() || !same_policy(policy, *current_policy)) {
         return std::unexpected{Error::denied};
+    }
+    auto outcomes = OutcomeStore::open(paths.outcomes);
+    if (!outcomes.has_value()) {
+        return std::unexpected{outcomes.error()};
     }
     auto broker = Broker::create(policy);
     if (!broker.has_value()) {
         return std::unexpected{broker.error()};
+    }
+    std::vector<std::unique_ptr<Launcher>> launchers;
+    launchers.reserve(policy.routes().size());
+    for (const RouteEnrollment &enrollment : policy.routes()) {
+        auto launcher = Launcher::create(authority, enrollment.route, enrollment.requester_broker,
+                                         **outcomes, paths.administrator_enrollment);
+        if (!launcher.has_value()) {
+            return std::unexpected{launcher.error()};
+        }
+        launchers.push_back(std::move(*launcher));
     }
     auto server = create(endpoint);
     if (!server.has_value()) {
@@ -279,7 +298,9 @@ auto BrokerStatusServer::create_with_routes(const BrokerSocketEndpoint &endpoint
     (*server)->impl_->broker = std::move(*broker);
     (*server)->impl_->policy = std::make_unique<RootPolicy>(std::move(policy));
     (*server)->impl_->authority = std::make_unique<AuthorityInstance>(std::move(authority));
-    (*server)->impl_->policy_path = std::move(policy_path);
+    (*server)->impl_->outcomes = std::move(*outcomes);
+    (*server)->impl_->launchers = std::move(launchers);
+    (*server)->impl_->policy_path = std::move(paths.policy);
     return server;
 }
 
@@ -364,5 +385,29 @@ auto BrokerStatusServer::serve_request() -> Result<void> {
 }
 
 auto BrokerStatusServer::has_client() const noexcept -> bool { return impl_->client.valid(); }
+
+auto BrokerStatusServer::prepare_internal(KernelPeer &peer, const PrepareRequest &request)
+    -> Result<OwnedJob> {
+    if (impl_->broker == nullptr || impl_->policy == nullptr || impl_->authority == nullptr ||
+        impl_->outcomes == nullptr || impl_->launchers.size() != impl_->policy->routes().size()) {
+        return std::unexpected{Error::denied};
+    }
+    const auto current_policy = RootPolicy::load_root_owned(impl_->policy_path);
+    if (!current_policy.has_value() || !same_policy(*impl_->policy, *current_policy) ||
+        !verify_instance(*impl_->authority).has_value()) {
+        return std::unexpected{Error::denied};
+    }
+    std::vector<BrokerLauncherBinding> bindings;
+    bindings.reserve(impl_->launchers.size());
+    for (std::size_t index{}; index < impl_->launchers.size(); ++index) {
+        const auto &launcher = impl_->launchers[index];
+        if (launcher == nullptr) {
+            return std::unexpected{Error::denied};
+        }
+        bindings.push_back(
+            {.route_id = impl_->policy->routes()[index].route.id, .launcher = *launcher});
+    }
+    return impl_->broker->prepare_internal(peer, request, *impl_->authority, bindings);
+}
 
 } // namespace omarchy::privilege

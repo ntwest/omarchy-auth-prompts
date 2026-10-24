@@ -30,6 +30,11 @@ namespace privilege = omarchy::privilege;
 
 namespace {
 
+using PrepareInternal = privilege::Result<privilege::OwnedJob> (privilege::BrokerStatusServer::*)(
+    privilege::KernelPeer &, const privilege::PrepareRequest &);
+static_assert(
+    std::is_same_v<decltype(&privilege::BrokerStatusServer::prepare_internal), PrepareInternal>);
+
 class Descriptor final {
   public:
     explicit Descriptor(const int descriptor = -1) noexcept : descriptor_{descriptor} {}
