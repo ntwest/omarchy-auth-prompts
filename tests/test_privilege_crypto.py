@@ -92,6 +92,21 @@ def _challenge_frame(
     )
 
 
+def _origin_record() -> bytes:
+    """Fixed POR v1 vector matching the broker's origin_record layout."""
+    return (
+        b"POR\x01"
+        + bytes(range(16))
+        + bytes(range(16, 32))
+        + bytes(range(32))
+        + bytes.fromhex("00000000000003e8")  # caller UID 1000
+        + bytes.fromhex("0000000000001092")  # caller PID 4242
+        + bytes.fromhex("0000000000000001")  # process start identity
+        + b"\x00\x00\x00\x0dsha256:digest"
+        + b"\x00\x00\x00\x0abroker-key"
+    )
+
+
 def _pipe(value: bytes) -> tuple[int, int]:
     read_fd, write_fd = os.pipe()
     os.write(write_fd, value)
@@ -465,7 +480,15 @@ def test_broker_signer_binds_the_software_role_and_exact_namespace(
         check=False,
     )
     assert generated.returncode == 0, generated.stderr.decode("utf-8", errors="replace")
-    frame = _challenge_frame(BrokerPurpose[purpose.upper()])
+    frame = (
+        _origin_record()
+        if purpose == "origin"
+        else _challenge_frame(BrokerPurpose[purpose.upper()])
+    )
+    if purpose == "origin":
+        schema = Path(__file__).parents[1] / "privilege/protocol-v1.json"
+        vector = json.loads(schema.read_text(encoding="utf-8"))["origin_record"]
+        assert frame == bytes.fromhex(vector["golden_vector_hex"])
     signed = subprocess.run(
         [str(proof / "privilege-broker-sign"), "--purpose", purpose, "--key", str(key)],
         input=frame,
@@ -532,6 +555,68 @@ def test_broker_signer_binds_the_software_role_and_exact_namespace(
         check=False,
     )
     assert wrong_key.returncode != 0
+
+
+@pytest.mark.parametrize(
+    "record",
+    [
+        b"PXR\x01" + _origin_record()[4:],
+        b"POR\x02" + _origin_record()[4:],
+        _origin_record()[:91],
+        _origin_record()[:100],
+        _origin_record()[:-1],
+        _origin_record()[:92] + b"\x00\x00\x00\x00" + _origin_record()[109:],
+        _origin_record()[:92] + b"\x00\x01\x00\x01" + _origin_record()[96:],
+        _origin_record()[:109] + b"\x00\x00\x00\x00",
+        _origin_record() + b"extra",
+        _challenge_frame(BrokerPurpose.ORIGIN),
+    ],
+    ids=[
+        "wrong-magic", "wrong-version", "truncated-identity", "truncated-digest",
+        "truncated-key", "empty-digest", "oversized-digest", "empty-key",
+        "trailing-bytes", "challenge-layout",
+    ],
+)
+def test_origin_record_rejected_before_signing_and_after_external_signature(
+    tmp_path: Path, record: bytes
+) -> None:
+    """Malformed origin records must fail both helper entry points."""
+    proof = _require_crypto_proof()
+    key = tmp_path / "broker"
+    generated = subprocess.run(
+        ["/usr/bin/ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(key)],
+        capture_output=True,
+        check=False,
+    )
+    assert generated.returncode == 0, generated.stderr.decode("utf-8", errors="replace")
+    signed = subprocess.run(
+        [str(proof / "privilege-broker-sign"), "--purpose", "origin", "--key", str(key)],
+        input=record,
+        capture_output=True,
+        check=False,
+    )
+    assert signed.returncode != 0
+    message = tmp_path / "record"
+    message.write_bytes(record)
+    external = subprocess.run(
+        [str(proof / "source/ssh-keygen"), "-Y", "sign", "-f", str(key),
+         "-n", "omarchy-privilege-origin-v1", str(message)],
+        capture_output=True,
+        check=False,
+    )
+    assert external.returncode == 0, external.stderr.decode("utf-8", errors="replace")
+    public_key = base64.b64decode(key.with_suffix(".pub").read_text().split()[1], validate=True)
+    request = b"PVRQ\x01\x02" + b"".join(
+        len(value).to_bytes(4, "big") + value
+        for value in (public_key, record, _sshsig_raw(message.with_suffix(".sig")))
+    )
+    verified = subprocess.run(
+        [str(proof / "privilege-verify"), "--role", "broker", "--purpose", "origin"],
+        input=request,
+        capture_output=True,
+        check=False,
+    )
+    assert verified.returncode != 0
 
 
 def test_verified_native_broker_result_binds_role_key_and_purpose(

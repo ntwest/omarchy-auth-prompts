@@ -2,6 +2,17 @@
   "version": 1,
   "frame": "four-byte unsigned big-endian payload length followed by the exact fixed-order payload",
   "maximum_frame_bytes": 65536,
+  "origin_record": {
+    "magic_hex": "504f5201",
+    "maximum_bytes": 65536,
+    "fields": [
+      "route_id:16-bytes", "request_id:16-bytes", "target_nonce:32-bytes",
+      "caller_uid:u64be", "caller_pid:u64be", "caller_start_identity:u64be",
+      "invocation_digest:nonempty-u32-length-prefixed-bytes",
+      "requester_broker_key:nonempty-u32-length-prefixed-bytes"
+    ],
+    "golden_vector_hex": "504f5201000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f00000000000003e8000000000000109200000000000000010000000d7368613235363a6469676573740000000a62726f6b65722d6b6579"
+  },
   "purposes": {"challenge": 1, "origin": 2, "route": 3, "approval": 4},
   "namespaces": {
     "challenge": "omarchy-privilege-challenge-v1",
