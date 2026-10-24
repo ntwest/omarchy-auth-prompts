@@ -42,6 +42,7 @@ class BrokerPurpose(Enum):
     ROUTE = 3
     APPROVAL = 4
     CHALLENGE_V2 = 6
+    POPUP_ADMISSION = 0xB7
 
     @property
     def namespace(self) -> bytes:
@@ -51,6 +52,7 @@ class BrokerPurpose(Enum):
             BrokerPurpose.ROUTE: b"omarchy-privilege-route-v1",
             BrokerPurpose.APPROVAL: b"omarchy-privilege-approval-v1",
             BrokerPurpose.CHALLENGE_V2: b"omarchy-privilege-challenge-v2",
+            BrokerPurpose.POPUP_ADMISSION: b"omarchy-privilege-popup-admission-v1",
         }[self]
 
     @property
@@ -62,6 +64,7 @@ class BrokerPurpose(Enum):
             BrokerPurpose.ROUTE: "route",
             BrokerPurpose.APPROVAL: "approval",
             BrokerPurpose.CHALLENGE_V2: "challenge-v2",
+            BrokerPurpose.POPUP_ADMISSION: "popup-admission-v1",
         }[self]
 
 
