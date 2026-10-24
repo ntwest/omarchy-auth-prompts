@@ -53,15 +53,10 @@ namespace {
 [[nodiscard]] auto revoke_capability(RootValidatedRelayCapability &capability) -> Result<void> {
     capability.close_streams();
     const auto closed = close_scope(capability.scope().request_id);
-    if (!closed.has_value()) {
-        return std::unexpected{closed.error()};
-    }
     constexpr int kill_signal = 9; // SIGKILL, checked by CMake for this target.
     const long signalled =
         ::syscall(SYS_pidfd_send_signal, capability.pidfd(), kill_signal, nullptr, 0U);
-    if (signalled != 0 && errno != ESRCH) {
-        return std::unexpected{Error::unavailable};
-    }
+    const bool signal_delivered = signalled == 0 || errno == ESRCH;
     constexpr auto cleanup_timeout = std::chrono::milliseconds{250};
     const auto deadline = std::chrono::steady_clock::now() + cleanup_timeout;
     for (;;) {
@@ -69,7 +64,11 @@ namespace {
         constexpr int do_not_block = 1; // Linux WNOHANG ABI value.
         const int reaped = ::waitpid(capability.scope().launcher.pid, &status, do_not_block);
         if (reaped == capability.scope().launcher.pid || (reaped < 0 && errno == ECHILD)) {
-            return {};
+            if (!closed.has_value()) {
+                return std::unexpected{closed.error()};
+            }
+            return signal_delivered ? Result<void>{}
+                                    : Result<void>{std::unexpected{Error::unavailable}};
         }
         if (reaped < 0 && errno == EINTR) {
             continue;
@@ -163,6 +162,9 @@ auto TargetControllerRelay::duplicate(const int descriptor) -> Result<Descriptor
 auto TargetControllerRelay::create(RootValidatedRelayCapability capability)
     -> Result<TargetControllerRelay> {
     if (!capability.verify_live().has_value()) {
+        if (!revoke_capability(capability).has_value()) {
+            std::terminate();
+        }
         return std::unexpected{Error::denied};
     }
     const ProcessIdentity process = capability.scope().launcher;
@@ -171,7 +173,10 @@ auto TargetControllerRelay::create(RootValidatedRelayCapability capability)
     auto output = duplicate(capability.output_stream());
     if (!pidfd.has_value() || !input.has_value() || !output.has_value()) {
         const auto revoked = revoke_capability(capability);
-        return std::unexpected{revoked.has_value() ? Error::unavailable : revoked.error()};
+        if (!revoked.has_value()) {
+            std::terminate();
+        }
+        return std::unexpected{Error::unavailable};
     }
     return TargetControllerRelay{process, std::move(*pidfd), std::move(*input), std::move(*output),
                                  std::move(capability)};

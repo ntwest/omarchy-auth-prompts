@@ -18,6 +18,7 @@
 #include "status_helper_crypto.hpp"
 #include "status_protocol.hpp"
 #include "status_session.hpp"
+#include "target_controller.hpp"
 #include "types.hpp"
 
 #include <algorithm>
@@ -2651,6 +2652,50 @@ struct RelayPipes final {
     };
 }
 
+[[nodiscard]] auto
+controller_rejects_invalid_capability_and_reaps_relay(const privilege::Route &route) -> bool {
+    auto pipes = relay_pipes();
+    if (!pipes.has_value()) {
+        return false;
+    }
+    std::vector<privilege::ReceivedFd> streams;
+    streams.reserve(2U);
+    streams.emplace_back(pipes->input_read.release());
+    streams.emplace_back(pipes->output_write.release());
+    auto pending = privilege::launch_scoped_relay(route, std::move(streams));
+    if (!pending.has_value()) {
+        return false;
+    }
+    auto capability = pending->take_capability();
+    if (!capability.has_value()) {
+        return false;
+    }
+    const privilege::Scope scope = capability->scope();
+    const Descriptor child_pidfd{::fcntl(capability->pidfd(), F_DUPFD_CLOEXEC, 3)};
+    if (!child_pidfd.valid() || !pending->release().has_value()) {
+        return false;
+    }
+    pollfd before_rejection{.fd = child_pidfd.get(), .events = POLLIN, .revents = 0};
+    const bool live_before_rejection = ::poll(&before_rejection, 1, 0) == 0;
+    capability->close_streams();
+    const auto rejected = privilege::TargetControllerRelay::create(std::move(*capability));
+    pollfd after_rejection{.fd = child_pidfd.get(), .events = POLLIN, .revents = 0};
+    const bool exited_after_rejection = ::poll(&after_rejection, 1, 1000) == 1 &&
+                                        (static_cast<unsigned int>(after_rejection.revents) &
+                                         static_cast<unsigned int>(POLLIN)) != 0U;
+    if (!exited_after_rejection) {
+        constexpr int kill_signal{9};
+        (void)::syscall(SYS_pidfd_send_signal, child_pidfd.get(), kill_signal, nullptr, 0U);
+        (void)::waitpid(scope.launcher.pid, nullptr, 0);
+        const auto closed = privilege::close_scope(scope.request_id);
+        if (!closed.has_value()) {
+            std::cerr << "controller invalid capability cleanup failed\n";
+        }
+    }
+    return live_before_rejection && !rejected.has_value() &&
+           rejected.error() == privilege::Error::denied && exited_after_rejection;
+}
+
 auto log_scoped_relay_open_failure(const privilege::Result<privilege::Bytes> &transport,
                                    const privilege::Result<privilege::BrokerRouteReply> &reply,
                                    const int transport_errno) -> void {
@@ -3792,6 +3837,8 @@ broker_scoped_relay_rpc_matrix(const privilege::AuthorityInstance &instance,
                                                     std::chrono::milliseconds{100},
                                                     "authority scoped relay expiry client")
                             : ScopedRelayRun{};
+    const bool invalid_capability_reaped =
+        expiry.child_succeeded && controller_rejects_invalid_capability_and_reaps_relay(route);
     (void)::alarm(0U);
     (void)::unlink(policy_path);
     (*server).reset();
@@ -3803,7 +3850,9 @@ broker_scoped_relay_rpc_matrix(const privilege::AuthorityInstance &instance,
            check(live.completed && live.child_succeeded,
                  "broker_scoped_relay_rpc_close_reaps_unclaimed_relay") &&
            check(expiry.completed && expiry.child_succeeded,
-                 "broker_scoped_relay_rpc_expiry_reaps_unclaimed_relay");
+                 "broker_scoped_relay_rpc_expiry_reaps_unclaimed_relay") &&
+           check(invalid_capability_reaped,
+                 "controller_invalid_capability_reaps_relay_before_return");
 }
 
 auto receive_broker_peer(int listener)
