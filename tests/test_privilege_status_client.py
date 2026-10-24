@@ -5,6 +5,8 @@ from __future__ import annotations
 import hashlib
 from dataclasses import dataclass, field
 
+import pytest
+from privilege_cli import TransportUnavailable
 from privilege_protocol import PublicKey
 from privilege_status import (
     RecoveryStatusKind,
@@ -16,7 +18,12 @@ from privilege_status import (
     encode_status_challenge,
     encode_status_proof,
 )
-from privilege_status_client import StatusRecoveryClient
+from privilege_status_client import (
+    InactiveStatusRecoveryClient,
+    StatusRecoveryClient,
+    StatusRecoveryRequest,
+    StatusRecoveryRoute,
+)
 from privilege_status_wire import (
     StatusAnswerRequest,
     StatusIssueRequest,
@@ -30,6 +37,18 @@ _ROUTE = bytes(range(17, 33))
 _NONCE = bytes(range(33, 65))
 _TARGET = PublicKey(b"target-broker")
 _REQUESTER = b"requester-broker"
+
+
+def _request(*, route_id: bytes = _ROUTE, broker_pin: PublicKey = _TARGET) -> StatusRecoveryRequest:
+    return StatusRecoveryRequest(
+        request_id=_REQUEST,
+        route=StatusRecoveryRoute(route_id=route_id, target_broker_pin=broker_pin),
+    )
+
+
+def test_recovery_route_requires_an_enrolled_target_broker_pin() -> None:
+    with pytest.raises(ValueError, match="enrolled target route"):
+        StatusRecoveryRoute(route_id=_ROUTE, target_broker_pin=b"not-a-public-key")
 
 
 def _challenge() -> bytes:
@@ -123,9 +142,7 @@ def test_client_issues_then_answers_once_with_exact_signed_proof() -> None:
     )
     signer = _Signer()
 
-    result = StatusRecoveryClient(_recovery(), exchange, signer).recover(
-        request_id=_REQUEST, broker_pin=_TARGET
-    )
+    result = StatusRecoveryClient(_recovery(), exchange, signer).recover(_request())
 
     assert result.kind is RecoveryStatusKind.COMMITTED
     assert result.authenticated
@@ -139,9 +156,7 @@ def test_invalid_issue_stops_without_signing_or_retry() -> None:
     exchange = _Exchange([b"malformed"])
     signer = _Signer()
 
-    result = StatusRecoveryClient(_recovery(), exchange, signer).recover(
-        request_id=_REQUEST, broker_pin=_TARGET
-    )
+    result = StatusRecoveryClient(_recovery(), exchange, signer).recover(_request())
 
     assert result.kind is RecoveryStatusKind.UNKNOWN
     assert not result.authenticated
@@ -161,9 +176,104 @@ def test_signer_substitution_stops_before_answer() -> None:
     def substituted(target_challenge: SignedStatusEnvelope) -> SignedStatusEnvelope:
         return SignedStatusEnvelope(target_challenge.record + b"x", b"requester-signature")
 
-    result = StatusRecoveryClient(_recovery(), exchange, substituted).recover(
-        request_id=_REQUEST, broker_pin=_TARGET
-    )
+    result = StatusRecoveryClient(_recovery(), exchange, substituted).recover(_request())
 
     assert result.kind is RecoveryStatusKind.UNKNOWN
     assert len(exchange.requests) == 1
+
+
+def test_recovery_refuses_a_target_broker_pin_substitution_before_proof() -> None:
+    exchange = _Exchange(
+        [
+            encode_status_wire_response(
+                StatusIssueResponse(SignedStatusEnvelope(_challenge(), b"target-signature"))
+            )
+        ]
+    )
+    signer = _Signer()
+
+    result = StatusRecoveryClient(_recovery(), exchange, signer).recover(
+        _request(broker_pin=PublicKey(b"different-target-broker"))
+    )
+
+    assert result.kind is RecoveryStatusKind.UNKNOWN
+    assert not result.authenticated
+    assert len(exchange.requests) == 1
+    assert signer.calls == []
+
+
+def test_recovery_refuses_a_route_substitution_before_proof() -> None:
+    exchange = _Exchange(
+        [
+            encode_status_wire_response(
+                StatusIssueResponse(SignedStatusEnvelope(_challenge(), b"target-signature"))
+            )
+        ]
+    )
+    signer = _Signer()
+
+    result = StatusRecoveryClient(_recovery(), exchange, signer).recover(
+        _request(route_id=bytes(range(65, 81)))
+    )
+
+    assert result.kind is RecoveryStatusKind.UNKNOWN
+    assert not result.authenticated
+    assert len(exchange.requests) == 1
+    assert signer.calls == []
+
+
+def test_expired_or_missing_durable_result_remains_authenticated_unknown() -> None:
+    challenge = _challenge()
+    expired = b"".join(
+        (
+            b"PST\x01\x03",
+            _REQUEST,
+            _ROUTE,
+            _NONCE,
+            hashlib.sha256(challenge).digest(),
+            b"\x00",
+        )
+    )
+    exchange = _Exchange(
+        [
+            encode_status_wire_response(
+                StatusIssueResponse(SignedStatusEnvelope(challenge, b"target-signature"))
+            ),
+            b"PSRS\x01\x02\x00"
+            + len(expired).to_bytes(4, "big")
+            + expired
+            + len(b"target-signature").to_bytes(4, "big")
+            + b"target-signature",
+        ]
+    )
+
+    result = StatusRecoveryClient(_recovery(), exchange, _Signer()).recover(_request())
+
+    assert result.kind is RecoveryStatusKind.UNKNOWN
+    assert result.authenticated
+    assert len(exchange.requests) == 2
+
+
+def test_cross_machine_or_account_proof_refusal_stops_without_a_status_retry() -> None:
+    exchange = _Exchange(
+        [
+            encode_status_wire_response(
+                StatusIssueResponse(SignedStatusEnvelope(_challenge(), b"target-signature"))
+            )
+        ]
+    )
+
+    def refused_proof(target_challenge: SignedStatusEnvelope) -> SignedStatusEnvelope:
+        del target_challenge
+        raise PermissionError("requester broker rejected this caller")
+
+    result = StatusRecoveryClient(_recovery(), exchange, refused_proof).recover(_request())
+
+    assert result.kind is RecoveryStatusKind.UNKNOWN
+    assert not result.authenticated
+    assert len(exchange.requests) == 1
+
+
+def test_inactive_status_recovery_does_not_open_transport_or_execute_a_command() -> None:
+    with pytest.raises(TransportUnavailable, match="refused before SSH"):
+        InactiveStatusRecoveryClient().recover(_request())
