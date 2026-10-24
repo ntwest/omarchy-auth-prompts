@@ -241,6 +241,8 @@ class Broker final {
     auto discard_expired(std::chrono::steady_clock::time_point now) -> void;
     [[nodiscard]] auto retire_pending(std::span<const BrokerLauncherBinding> launchers,
                                       std::chrono::steady_clock::time_point now) -> Result<void>;
+    [[nodiscard]] auto cancel_tracked_job(Launcher &launcher, const RequestId &request_id)
+        -> Result<void>;
     [[nodiscard]] auto cancel_route_pending(const RouteId &route_id,
                                             std::span<const BrokerLauncherBinding> launchers)
         -> Result<void>;

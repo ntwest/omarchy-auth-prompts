@@ -1521,6 +1521,19 @@ auto Broker::retire_pending(const std::span<const BrokerLauncherBinding> launche
     return {};
 }
 
+auto Broker::cancel_tracked_job(Launcher &launcher, const RequestId &request_id) -> Result<void> {
+    const auto cancelled = launcher.cancel_job(request_id);
+    if (!cancelled.has_value()) {
+        return std::unexpected{cancelled.error()};
+    }
+    if (!std::holds_alternative<NotStarted>(cancelled->outcome)) {
+        return std::unexpected{Error::unavailable};
+    }
+    return pending_requests_.erase(request_id.value) == 1U
+               ? Result<void>{}
+               : Result<void>{std::unexpected{Error::unavailable}};
+}
+
 auto Broker::cancel_route_pending(const RouteId &route_id,
                                   const std::span<const BrokerLauncherBinding> launchers)
     -> Result<void> {
@@ -1668,10 +1681,12 @@ auto Broker::prepare_and_sign_onward_internal(
         return std::unexpected{Error::denied};
     }
 
-    const auto [recovery, tracked] = pending_requests_.emplace(
-        preflight.request_id.value, PendingAdmission{.caller_uid = original_caller.uid,
-                                                     .scope = request.scope,
-                                                     .rollback_only = true});
+    const auto [recovery, tracked] =
+        pending_requests_.emplace(preflight.request_id.value, PendingAdmission{
+                                                                  .caller_uid = original_caller.uid,
+                                                                  .scope = request.scope,
+                                                                  .rollback_only = true,
+                                                              });
     (void)recovery;
     if (!tracked) {
         return std::unexpected{Error::unavailable};
@@ -1681,21 +1696,9 @@ auto Broker::prepare_and_sign_onward_internal(
         pending_requests_.erase(preflight.request_id.value);
         return std::unexpected{job.error()};
     }
-    const auto cancel_prepared = [this, &launcher, &job] -> Result<void> {
-        const auto cancelled = launcher->cancel_job(job->request_id);
-        if (!cancelled.has_value()) {
-            return std::unexpected{cancelled.error()};
-        }
-        if (!std::holds_alternative<NotStarted>(cancelled->outcome)) {
-            return std::unexpected{Error::unavailable};
-        }
-        return pending_requests_.erase(job->request_id.value) == 1U
-                   ? Result<void>{}
-                   : Result<void>{std::unexpected{Error::unavailable}};
-    };
     const auto challenge = launcher->approval_challenge_v2(job->request_id);
     if (!challenge.has_value()) {
-        const auto cancelled = cancel_prepared();
+        const auto cancelled = cancel_tracked_job(*launcher, job->request_id);
         return cancelled.has_value()
                    ? Result<PreparedOnwardChallenge>{std::unexpected{challenge.error()}}
                    : Result<PreparedOnwardChallenge>{std::unexpected{cancelled.error()}};
@@ -1708,14 +1711,14 @@ auto Broker::prepare_and_sign_onward_internal(
                                               .private_key = request.private_key,
                                           });
     if (!signed_challenge.has_value()) {
-        const auto cancelled = cancel_prepared();
+        const auto cancelled = cancel_tracked_job(*launcher, job->request_id);
         return cancelled.has_value()
                    ? Result<PreparedOnwardChallenge>{std::unexpected{signed_challenge.error()}}
                    : Result<PreparedOnwardChallenge>{std::unexpected{cancelled.error()}};
     }
     const auto pending = pending_requests_.find(job->request_id.value);
     if (pending == pending_requests_.end()) {
-        const auto cancelled = cancel_prepared();
+        const auto cancelled = cancel_tracked_job(*launcher, job->request_id);
         return cancelled.has_value()
                    ? Result<PreparedOnwardChallenge>{std::unexpected{Error::unavailable}}
                    : Result<PreparedOnwardChallenge>{std::unexpected{cancelled.error()}};
