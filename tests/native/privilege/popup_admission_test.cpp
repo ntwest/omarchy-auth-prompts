@@ -41,7 +41,7 @@ template <std::size_t Size>
     privilege::PopupAdmission result{};
     result.request_id.value = filled<16U>(std::byte{1});
     result.request_key = bytes("0123456789abcdef0123456789abcdef");
-    result.displayed_context_digest.value = privilege::Bytes(32U, std::byte{2});
+    result.displayed_card_digest.value = privilege::Bytes(32U, std::byte{2});
     result.reply_socket_address = {
         std::byte{}, std::byte{'r'}, std::byte{'e'}, std::byte{'p'}, std::byte{'l'}, std::byte{'y'},
     };
@@ -97,12 +97,13 @@ template <std::size_t Size>
     return result;
 }
 
-[[nodiscard]] auto binding(const privilege::PopupAdmission &value)
+[[nodiscard]] auto binding(const privilege::PopupAdmission &value,
+                           const privilege::PopupAdmissionCard &displayed_card)
     -> privilege::PopupAdmissionBinding {
     return {
         .request_id = value.request_id,
         .request_key = value.request_key,
-        .displayed_context_digest = value.displayed_context_digest,
+        .displayed_card = displayed_card,
         .reply_socket_address = value.reply_socket_address,
         .reply_server_uid = value.reply_server_uid,
         .reply_server_pid = value.reply_server_pid,
@@ -153,7 +154,13 @@ class FixtureVerifier final : public privilege::PopupAdmissionVerifier {
 };
 
 [[nodiscard]] auto canonical_record_refuses_changed_bindings() -> bool {
-    const auto value = admission();
+    auto value = admission();
+    const auto displayed_card = card();
+    const auto card_digest = privilege::popup_admission_card_digest(displayed_card);
+    if (!card_digest.has_value()) {
+        return false;
+    }
+    value.displayed_card_digest = *card_digest;
     const auto encoded = privilege::encode_popup_admission_record(value);
     if (!encoded.has_value()) {
         return false;
@@ -219,20 +226,26 @@ class FixtureVerifier final : public privilege::PopupAdmissionVerifier {
     if (!registry.has_value()) {
         return false;
     }
-    const auto value = admission();
+    auto value = admission();
+    const auto displayed_card = card();
+    const auto card_digest = privilege::popup_admission_card_digest(displayed_card);
+    if (!card_digest.has_value()) {
+        return false;
+    }
+    value.displayed_card_digest = *card_digest;
     const privilege::SignedPopupAdmission signed_value{
         .admission = value,
         .signature = bytes("signature"),
     };
-    const auto expected = binding(value);
+    const auto expected = binding(value, displayed_card);
     const auto accepted = (*registry)->consume(signed_value, expected, value.issuer_broker,
                                                value.issuer_boot_identity);
     const auto replay = (*registry)->consume(signed_value, expected, value.issuer_broker,
                                              value.issuer_boot_identity);
-    auto changed_context = expected;
-    changed_context.displayed_context_digest.value.front() = std::byte{9};
-    const auto changed = (*registry)->consume(signed_value, changed_context, value.issuer_broker,
-                                              value.issuer_boot_identity);
+    auto changed_card = displayed_card;
+    changed_card.target_label = bytes("omarchy-main");
+    const auto changed = (*registry)->consume(signed_value, binding(value, changed_card),
+                                              value.issuer_broker, value.issuer_boot_identity);
     return check(accepted.has_value(), "valid signed admission is accepted") &&
            check(!replay.has_value() && replay.error() == privilege::Error::expired,
                  "one-use nonce refuses replay") &&
@@ -248,18 +261,24 @@ class FixtureVerifier final : public privilege::PopupAdmissionVerifier {
     if (!registry.has_value()) {
         return false;
     }
-    const auto value = admission();
+    auto value = admission();
+    const auto displayed_card = card();
+    const auto card_digest = privilege::popup_admission_card_digest(displayed_card);
+    if (!card_digest.has_value()) {
+        return false;
+    }
+    value.displayed_card_digest = *card_digest;
     const privilege::SignedPopupAdmission signed_value{
         .admission = value,
         .signature = bytes("signature"),
     };
     auto wrong_issuer = value.issuer_broker;
     wrong_issuer.pinned_key = bytes("other");
-    const auto issuer = (*registry)->consume(signed_value, binding(value), wrong_issuer,
-                                             value.issuer_boot_identity);
+    const auto issuer = (*registry)->consume(signed_value, binding(value, displayed_card),
+                                             wrong_issuer, value.issuer_boot_identity);
     clock.value = value.expires_at;
-    const auto expired = (*registry)->consume(signed_value, binding(value), value.issuer_broker,
-                                              value.issuer_boot_identity);
+    const auto expired = (*registry)->consume(signed_value, binding(value, displayed_card),
+                                              value.issuer_broker, value.issuer_boot_identity);
     return check(!issuer.has_value() && issuer.error() == privilege::Error::invalid_input,
                  "issuer substitution refuses") &&
            check(!expired.has_value() && expired.error() == privilege::Error::expired,
@@ -274,14 +293,20 @@ class FixtureVerifier final : public privilege::PopupAdmissionVerifier {
     if (!registry.has_value()) {
         return false;
     }
-    const auto value = admission();
+    auto value = admission();
+    const auto displayed_card = card();
+    const auto card_digest = privilege::popup_admission_card_digest(displayed_card);
+    if (!card_digest.has_value()) {
+        return false;
+    }
+    value.displayed_card_digest = *card_digest;
     verifier.advance_clock_on_verify(clock, std::chrono::seconds{2});
     const privilege::SignedPopupAdmission signed_value{
         .admission = value,
         .signature = bytes("signature"),
     };
-    const auto expired = (*registry)->consume(signed_value, binding(value), value.issuer_broker,
-                                              value.issuer_boot_identity);
+    const auto expired = (*registry)->consume(signed_value, binding(value, displayed_card),
+                                              value.issuer_broker, value.issuer_boot_identity);
     return check(!expired.has_value() && expired.error() == privilege::Error::expired,
                  "signature verification cannot cross admission expiry") &&
            check(verifier.calls() == 1U, "verification happened before post-check expiry");

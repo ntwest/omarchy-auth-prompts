@@ -18,13 +18,19 @@ enum class PopupAdmissionSignaturePurpose : std::uint8_t {
     popup_admission_v1 = 0xB7U,
 };
 
+// This digest has the PUC\x01 card record as its only permitted preimage. It is intentionally
+// distinct from ChallengeDigest so an invocation or challenge digest cannot bind popup text.
+struct PopupCardDigest final {
+    Bytes value;
+};
+
 // A root broker builds this record only after it has re-verified the target challenge and origin
 // proof, rendered the exact card, and inspected the live reply listener. The unprivileged popup
 // must verify this detached record before displaying a PIN field.
 struct PopupAdmission final {
     RequestId request_id;
     Bytes request_key;
-    ChallengeDigest displayed_context_digest;
+    PopupCardDigest displayed_card_digest;
     Bytes reply_socket_address;
     UserId reply_server_uid{};
     ProcessId reply_server_pid{};
@@ -61,12 +67,13 @@ struct PopupAdmissionCard final {
     Argv argv;
 };
 
-// The caller supplies every field it independently obtained while preparing the UI. Equality is
-// exact so a valid record cannot be replayed for another card, listener, process, key, or seat.
+// The caller supplies the exact parsed PUC card and every endpoint field it independently
+// obtained. consume() re-encodes and hashes displayed_card; it never trusts a caller-supplied
+// digest for displayed fields.
 struct PopupAdmissionBinding final {
     RequestId request_id;
     Bytes request_key;
-    ChallengeDigest displayed_context_digest;
+    PopupAdmissionCard displayed_card;
     Bytes reply_socket_address;
     UserId reply_server_uid{};
     ProcessId reply_server_pid{};
@@ -135,6 +142,6 @@ class PopupAdmissionUseRegistry final {
 [[nodiscard]] auto encode_popup_admission_card(const PopupAdmissionCard &card) -> Result<Bytes>;
 [[nodiscard]] auto decode_popup_admission_card(ByteView record) -> Result<PopupAdmissionCard>;
 [[nodiscard]] auto popup_admission_card_digest(const PopupAdmissionCard &card)
-    -> Result<ChallengeDigest>;
+    -> Result<PopupCardDigest>;
 
 } // namespace omarchy::privilege

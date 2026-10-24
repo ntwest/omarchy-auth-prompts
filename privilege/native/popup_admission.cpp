@@ -181,7 +181,7 @@ template <std::size_t Size>
 [[nodiscard]] auto valid_admission(const PopupAdmission &admission) noexcept -> bool {
     if (!nonzero(admission.request_id.value) || admission.request_key.empty() ||
         admission.request_key.size() > maximum_request_key_bytes ||
-        admission.displayed_context_digest.value.size() != digest_bytes ||
+        admission.displayed_card_digest.value.size() != digest_bytes ||
         !valid_abstract_socket_address(admission.reply_socket_address) ||
         admission.reply_server_uid != root_uid || admission.reply_server_pid <= 0 ||
         admission.reply_server_start == 0U || admission.issued_at.count() < 0 ||
@@ -200,11 +200,11 @@ template <std::size_t Size>
     return lifetime > std::chrono::nanoseconds{} && lifetime <= maximum_lifetime;
 }
 
-[[nodiscard]] auto matches(const PopupAdmission &admission,
-                           const PopupAdmissionBinding &expected) noexcept -> bool {
+[[nodiscard]] auto matches(const PopupAdmission &admission, const PopupAdmissionBinding &expected,
+                           const PopupCardDigest &card_digest) noexcept -> bool {
     return admission.request_id.value == expected.request_id.value &&
            admission.request_key == expected.request_key &&
-           admission.displayed_context_digest.value == expected.displayed_context_digest.value &&
+           admission.displayed_card_digest.value == card_digest.value &&
            admission.reply_socket_address == expected.reply_socket_address &&
            admission.reply_server_uid == expected.reply_server_uid &&
            admission.reply_server_pid == expected.reply_server_pid &&
@@ -213,10 +213,12 @@ template <std::size_t Size>
            admission.selected_key.value == expected.selected_key.value;
 }
 
+[[nodiscard]] auto valid_card(const PopupAdmissionCard &card) noexcept -> bool;
+
 [[nodiscard]] auto valid_binding(const PopupAdmissionBinding &binding) noexcept -> bool {
     return nonzero(binding.request_id.value) && !binding.request_key.empty() &&
            binding.request_key.size() <= maximum_request_key_bytes &&
-           binding.displayed_context_digest.value.size() == digest_bytes &&
+           valid_card(binding.displayed_card) &&
            valid_abstract_socket_address(binding.reply_socket_address) &&
            binding.reply_server_uid == root_uid && binding.reply_server_pid > 0 &&
            binding.reply_server_start != 0U && !binding.approval_seat.pinned_key.empty() &&
@@ -378,8 +380,11 @@ auto PopupAdmissionUseRegistry::consume(const SignedPopupAdmission &submission,
         expected_issuer.pinned_key.size() > maximum_machine_identity_bytes ||
         expected_issuer_boot.value.size() != boot_identity_bytes ||
         submission.admission.issuer_broker.pinned_key != expected_issuer.pinned_key ||
-        submission.admission.issuer_boot_identity.value != expected_issuer_boot.value ||
-        !matches(submission.admission, expected)) {
+        submission.admission.issuer_boot_identity.value != expected_issuer_boot.value) {
+        return std::unexpected{Error::invalid_input};
+    }
+    const auto card_digest = popup_admission_card_digest(expected.displayed_card);
+    if (!card_digest.has_value() || !matches(submission.admission, expected, *card_digest)) {
         return std::unexpected{Error::invalid_input};
     }
     const std::scoped_lock lock{mutex_};
@@ -417,7 +422,7 @@ auto encode_popup_admission_record(const PopupAdmission &admission) -> Result<By
     if (!valid_admission(admission) || !writer.bytes(record_magic) || !writer.byte(purpose) ||
         !writer.bytes(admission.request_id.value) ||
         !writer.blob(admission.request_key, maximum_request_key_bytes) ||
-        !writer.blob(admission.displayed_context_digest.value, digest_bytes) ||
+        !writer.blob(admission.displayed_card_digest.value, digest_bytes) ||
         !writer.blob(admission.reply_socket_address, maximum_socket_address_bytes) ||
         !write_uid(writer, admission.reply_server_uid) ||
         !write_pid(writer, admission.reply_server_pid) ||
@@ -481,7 +486,7 @@ auto decode_popup_admission_record(const ByteView record) -> Result<PopupAdmissi
     }
     PopupAdmission admission{};
     admission.request_key = *request_key;
-    admission.displayed_context_digest.value = *digest;
+    admission.displayed_card_digest.value = *digest;
     admission.reply_socket_address = *socket;
     admission.reply_server_uid = *uid;
     admission.reply_server_pid = *pid;
@@ -597,7 +602,7 @@ auto decode_popup_admission_card(const ByteView record) -> Result<PopupAdmission
                : Result<PopupAdmissionCard>{std::unexpected{Error::invalid_input}};
 }
 
-auto popup_admission_card_digest(const PopupAdmissionCard &card) -> Result<ChallengeDigest> {
+auto popup_admission_card_digest(const PopupAdmissionCard &card) -> Result<PopupCardDigest> {
     const auto record = encode_popup_admission_card(card);
     if (!record.has_value()) {
         return std::unexpected{record.error()};
@@ -609,7 +614,7 @@ auto popup_admission_card_digest(const PopupAdmissionCard &card) -> Result<Chall
         digest_size != digest_bytes) {
         return std::unexpected{Error::unavailable};
     }
-    ChallengeDigest result{};
+    PopupCardDigest result{};
     result.value.reserve(digest_size);
     for (std::size_t index{}; index < digest_size; ++index) {
         result.value.push_back(static_cast<std::byte>(digest[index]));
