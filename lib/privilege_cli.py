@@ -1,4 +1,11 @@
-"""Parse and dispatch the fail-closed remote privilege-seat command line."""
+"""Parse the inactive ``privilege-seat`` command line without performing an action.
+
+This module deliberately owns only a stable request shape and unprivileged
+argument checks. The approval seat, selected key handle, route authorization,
+SSH channel, and privilege work belong to a future enrolled transport. Until
+that transport is installed, :func:`main` uses ``UnsupportedTransport`` and
+refuses every parsed request.
+"""
 
 from __future__ import annotations
 
@@ -6,8 +13,6 @@ import sys
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal, Protocol
 
-from privilege_enrollment import EnrollmentError, load_production_enrollment
-from privilege_local_channel import LocalBrokerChannel, LocalBrokerChannelError
 from privilege_protocol import (
     MAX_AGGREGATE_ARGUMENT_BYTES,
     MAX_ARGUMENT_BYTES,
@@ -16,15 +21,6 @@ from privilege_protocol import (
     ProtocolError,
     validate_pkexec_strings,
 )
-from privilege_route_client import (
-    BrokerRouteRefusal,
-    LaunchRoute,
-    OpenRoute,
-    RouteClient,
-    RouteLease,
-    RouteProtocolError,
-    RouteScope,
-)
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -32,25 +28,41 @@ if TYPE_CHECKING:
 
 Operation = Literal["open", "run", "launch", "list", "status", "close"]
 
-_MACHINES = frozenset(("main", "laptop", "basement"))
-_KEYS = frozenset(("0406", "0407"))
+_MACHINE_NAMES = frozenset(("main", "laptop", "basement"))
+_REQUESTER_NAMES = frozenset(("main", "laptop"))
+_KEY_LABELS = frozenset(("0406", "0407"))
 _DEFAULT_ROUTE_TTL_SECONDS = 600
 _MAX_ROUTE_TTL_SECONDS = 86_400
 _DEFAULT_APPROVAL_TTL_SECONDS = 120
 _MAX_APPROVAL_TTL_SECONDS = 600
+_REQUEST_ID_LENGTH = 32
 
 
 class CLIError(ValueError):
     """The command line cannot safely describe a privilege request."""
 
 
-class ScopeRefused(CLIError):
-    """The remote broker refused the requested route or invocation."""
+class TransportError(CLIError):
+    """A future transport refused or could not carry a parsed request."""
+
+
+class ScopeRefused(TransportError):
+    """The enrolled transport refused the requested route or scope."""
+
+
+class TransportUnavailable(TransportError):
+    """The required enrolled transport is absent or deliberately inactive."""
 
 
 @dataclass(frozen=True, slots=True)
 class ParsedRequest:
-    """A complete command request with no implicit process or agent attachment."""
+    """One bounded request, with no inferred seat, target, or key state.
+
+    ``on`` is the exact enrolled requester-machine name. The future transport
+    derives the approval seat from root-owned enrollment, never from an
+    environment variable or this CLI. A missing ``target`` is normalized to
+    ``on`` for operations that execute or inspect a target.
+    """
 
     operation: Operation
     on: str | None
@@ -66,86 +78,22 @@ class ParsedRequest:
 
 
 class BrokerClient(Protocol):
-    """The deliberately injected boundary to a future authenticated broker transport."""
+    """The injected boundary to a future authenticated, enrolled transport."""
 
     def request(self, message: ParsedRequest) -> object:
-        """Submit exactly one already-parsed request to the broker."""
-
-
-class _SelectedKey(Protocol):
-    """The exact selected key material from the root-owned enrollment."""
-
-    @property
-    def fingerprint(self) -> str:
-        """Return the root-enrolled selected-key fingerprint."""
-        ...
-
-    @property
-    def label(self) -> str:
-        """Return the root-enrolled selected-key display label."""
+        """Submit exactly one already-validated request without changing it."""
         ...
 
 
-class _SelectedRoute(Protocol):
-    """The static broker route selected from the root-owned enrollment."""
+class UnsupportedTransport:
+    """The default while no enrolled remote transport is installed."""
 
-    @property
-    def route_id(self) -> bytes:
-        """Return the exact static native broker route identifier."""
-        ...
-
-    @property
-    def key(self) -> _SelectedKey:
-        """Return the exact selected hardware key enrollment."""
-        ...
-
-
-class RouteEnrollmentResolver(Protocol):
-    """The explicitly enrolled local-seat route resolver; never infer a hostname."""
-
-    @property
-    def local_machine(self) -> str:
-        """Return the root-enrolled local approval-seat identity."""
-        ...
-
-    def select_by_key_label(
-        self,
-        *,
-        requester: str,
-        target: str,
-        seat: str,
-        key_label: str,
-    ) -> _SelectedRoute:
-        """Return the one fully enrolled route for an exact user-facing key label."""
-        ...
-
-    def local_route_ids(self, *, requester: str) -> frozenset[bytes]:
-        """Return route identifiers whose requester and approval seat are explicitly local."""
-        ...
-
-    def key_label(self, fingerprint: bytes) -> str | None:
-        """Resolve an enrolled raw key fingerprint to a safe display label."""
-        ...
-
-
-class LocalRouteOperations(Protocol):
-    """The reviewed PRPC operations exposed through one local broker transport each."""
-
-    def open(self, request: OpenRoute) -> RouteLease:
-        """Open one exact static route."""
-        ...
-
-    def launch(self, request: LaunchRoute) -> RouteScope:
-        """Launch one fresh unprivileged tree on one exact active route."""
-        ...
-
-    def list_routes(self) -> tuple[RouteLease, ...]:
-        """List active route leases without reconnecting or retrying."""
-        ...
-
-    def close(self, route_id: bytes) -> RouteLease:
-        """Close one exact active route."""
-        ...
+    def request(self, message: ParsedRequest) -> object:
+        """Refuse before any SSH, key, polkit, or root-facing operation."""
+        del message
+        raise TransportUnavailable(
+            "remote privilege transport is not installed; request refused before approval"
+        )
 
 
 def _value(tokens: tuple[str, ...], index: int, option: str) -> tuple[str, int]:
@@ -156,19 +104,25 @@ def _value(tokens: tuple[str, ...], index: int, option: str) -> tuple[str, int]:
 
 
 def _machine(value: str, option: str) -> str:
-    if value not in _MACHINES:
-        raise CLIError(f"{option} must name an enrolled machine")
+    if value not in _MACHINE_NAMES:
+        raise CLIError(f"{option} must name exactly one enrolled machine: main, laptop, or basement")
+    return value
+
+
+def _requester(value: str, option: str) -> str:
+    if value not in _REQUESTER_NAMES:
+        raise CLIError(f"{option} must name exactly one requester machine: main or laptop")
     return value
 
 
 def _key(value: str) -> str:
-    if value not in _KEYS:
-        raise CLIError("--key must name an enrolled security key")
+    if value not in _KEY_LABELS:
+        raise CLIError("--key must name exactly one enrolled security key: 0406 or 0407")
     return value
 
 
 def _ttl(value: str, option: str, maximum: int) -> int:
-    digits = value[:-1]
+    digits = value.removesuffix("s")
     if (
         not value.endswith("s")
         or not digits.isascii()
@@ -211,7 +165,6 @@ def _command(argv: tuple[str, ...], operation: str) -> tuple[str, ...]:
         encoded.append(raw_argument)
     if aggregate > MAX_AGGREGATE_ARGUMENT_BYTES:
         raise CLIError("command arguments are too large")
-
     if operation == "run":
         try:
             validate_pkexec_strings(encoded, display_limit=MAX_RENDERED_COMMAND_BYTES)
@@ -247,7 +200,7 @@ def _parse_open(tokens: tuple[str, ...]) -> ParsedRequest:
             if option in seen:
                 raise CLIError("--on cannot be repeated")
             value, index = _value(tokens, index, option)
-            on = _machine(value, option)
+            on = _requester(value, option)
             seen.add(option)
         elif option == "--key":
             if option in seen:
@@ -301,7 +254,7 @@ def _parse_execution(tokens: tuple[str, ...], operation: Literal["run", "launch"
             if option in seen:
                 raise CLIError("--on cannot be repeated")
             value, index = _value(options, index, option)
-            on = _machine(value, option)
+            on = _requester(value, option)
             seen.add(option)
         elif option == "--to" and operation == "run":
             if option in seen:
@@ -321,11 +274,10 @@ def _parse_execution(tokens: tuple[str, ...], operation: Literal["run", "launch"
     requester = _required(on, "--on")
     if target == requester:
         raise CLIError("--to cannot name the requester machine")
-    effective_target = requester if target is None else target
     return ParsedRequest(
         operation=operation,
         on=requester,
-        target=effective_target,
+        target=requester if target is None else target,
         allowed_targets=(),
         selected_key=None,
         route_ttl_seconds=None,
@@ -350,22 +302,23 @@ def _parse_status(tokens: tuple[str, ...]) -> ParsedRequest:
         value, index = _value(tokens, index, option)
         seen.add(option)
         if option == "--on":
-            on = _machine(value, option)
+            on = _requester(value, option)
         elif option == "--to":
             target = _machine(value, option)
         else:
-            if len(value) != 32 or any(character not in "0123456789abcdefABCDEF" for character in value):
+            if len(value) != _REQUEST_ID_LENGTH or any(
+                character not in "0123456789abcdefABCDEF" for character in value
+            ):
                 raise CLIError("--request must be a 128-bit hexadecimal request identifier")
-            request_id = value
+            request_id = value.lower()
 
     requester = _required(on, "--on")
     if target == requester:
         raise CLIError("--to cannot name the requester machine")
-    effective_target = requester if target is None else target
     return ParsedRequest(
         operation="status",
         on=requester,
-        target=effective_target,
+        target=requester if target is None else target,
         allowed_targets=(),
         selected_key=None,
         route_ttl_seconds=None,
@@ -382,7 +335,7 @@ def _parse_close(tokens: tuple[str, ...]) -> ParsedRequest:
         raise CLIError("close requires exactly --on <machine>")
     return ParsedRequest(
         operation="close",
-        on=_machine(tokens[2], "--on"),
+        on=_requester(tokens[2], "--on"),
         target=None,
         allowed_targets=(),
         selected_key=None,
@@ -432,145 +385,22 @@ def parse_request(argv: Sequence[str]) -> ParsedRequest:
 
 
 def dispatch(request: ParsedRequest, client: BrokerClient) -> object:
-    """Send one request through the supplied broker client and preserve its refusal."""
-    response = client.request(request)
-    if isinstance(response, ScopeRefused):
-        raise response
-    return response
+    """Submit exactly one parsed request through the explicitly supplied client."""
+    return client.request(request)
 
 
-type LocalRouteResult = RouteLease | RouteScope | tuple[RouteLease, ...]
+def main(argv: Sequence[str] | None = None, *, client: BrokerClient | None = None) -> int:
+    """Parse and refuse by default until an enrolled transport is installed.
 
-
-def _require_local_requester(request: ParsedRequest, enrollment: RouteEnrollmentResolver) -> str:
-    requester = _required(request.on, "--on")
-    if requester != enrollment.local_machine:
-        raise CLIError(
-            "this local broker can only operate on the root-enrolled local machine; "
-            "pinned remote transport is not installed"
-        )
-    return requester
-
-
-def _required_int(value: int | None, option: str) -> int:
-    if value is None:
-        raise CLIError(f"{option} is required")
-    return value
-
-
-def _active_local_route_id(
-    *, requester: str, enrollment: RouteEnrollmentResolver, routes: LocalRouteOperations
-) -> bytes:
-    enrolled_route_ids = enrollment.local_route_ids(requester=requester)
-    active_route_ids = tuple(
-        lease.route_id for lease in routes.list_routes() if lease.route_id in enrolled_route_ids
-    )
-    if len(active_route_ids) != 1:
-        raise CLIError("operation requires exactly one active enrolled local route")
-    return active_route_ids[0]
-
-
-def execute_local(
-    request: ParsedRequest,
-    *,
-    enrollment: RouteEnrollmentResolver,
-    routes: LocalRouteOperations,
-) -> LocalRouteResult:
-    """Execute one supported route operation over the local fixed broker endpoint."""
-    if request.operation in {"run", "status"}:
-        raise CLIError(f"{request.operation} is unavailable until the signed approval/status service exists")
-    if request.operation == "list":
-        return routes.list_routes()
-
-    requester = _require_local_requester(request, enrollment)
-    if request.operation == "open":
-        if request.replace_route:
-            raise CLIError("open --replace is unavailable until the route codec supports key replacement")
-        if len(request.allowed_targets) > 1:
-            raise CLIError(
-                "open supports one --allow target; atomic multi-route opening is not installed"
-            )
-        target = request.allowed_targets[0] if request.allowed_targets else requester
-        selected = enrollment.select_by_key_label(
-            requester=requester,
-            target=target,
-            seat=enrollment.local_machine,
-            key_label=_required(request.selected_key, "--key"),
-        )
-        try:
-            selected_key = selected.key.fingerprint.encode("ascii")
-        except UnicodeEncodeError as error:
-            raise CLIError("enrolled selected key fingerprint is not ASCII") from error
-        return routes.open(
-            OpenRoute(
-                route_id=selected.route_id,
-                requested_lifetime_ns=_required_int(request.route_ttl_seconds, "--ttl")
-                * 1_000_000_000,
-                selected_key=selected_key,
-            )
-        )
-
-    route_id = _active_local_route_id(
-        requester=requester,
-        enrollment=enrollment,
-        routes=routes,
-    )
-    if request.operation == "launch":
-        try:
-            argv = tuple(argument.encode("utf-8") for argument in request.argv)
-        except UnicodeEncodeError as error:
-            raise CLIError("command arguments must be valid UTF-8") from error
-        return routes.launch(LaunchRoute(route_id=route_id, argv=argv))
-    if request.operation == "close":
-        return routes.close(route_id)
-    raise CLIError(f"unsupported privilege-seat operation: {request.operation}")
-
-
-def _result_line(result: LocalRouteResult, enrollment: RouteEnrollmentResolver) -> str:
-    if isinstance(result, tuple):
-        if not result:
-            return "no active local routes"
-        lines = tuple(_result_line(lease, enrollment) for lease in result)
-        return "\n".join(lines)
-    if isinstance(result, RouteScope):
-        return f"launched scope {result.scope_id.hex()} on route {result.route_id.hex()}"
-    key_label = enrollment.key_label(result.selected_key)
-    if key_label is None:
-        raise CLIError("broker reported a selected key that is absent from the enrollment")
-    if result.remaining_lifetime_ns == 0:
-        return f"closed route {result.route_id.hex()} with {key_label}"
-    return (
-        f"route {result.route_id.hex()} with {key_label}, "
-        f"{result.remaining_lifetime_ns // 1_000_000_000}s remaining"
-    )
-
-
-def main(argv: Sequence[str] | None = None) -> int:
-    """Run only supported local PRPC route operations with a fixed root-owned enrollment."""
+    ``client`` is an integration seam. It exists for the future transport and
+    tests, not as a way to infer a live machine, SSH connection, or key. This
+    inactive CLI prints no success text for injected clients: future response
+    rendering is part of the authenticated response contract.
+    """
     arguments = tuple(sys.argv[1:] if argv is None else argv)
     try:
-        request = parse_request(arguments)
-        if request.operation in {"run", "status"}:
-            raise CLIError(
-                f"{request.operation} is unavailable until the signed approval/status service exists"
-            )
-        enrollment = load_production_enrollment()
-        result = execute_local(
-            request,
-            enrollment=enrollment,
-            routes=RouteClient(transport=LocalBrokerChannel()),
-        )
-        print(_result_line(result, enrollment))
+        dispatch(parse_request(arguments), UnsupportedTransport() if client is None else client)
     except CLIError as exc:
         print(f"privilege-seat: {exc}", file=sys.stderr)
-        return 64
-    except EnrollmentError as exc:
-        print(f"privilege-seat: production enrollment refused: {exc}", file=sys.stderr)
-        return 1
-    except BrokerRouteRefusal as exc:
-        print(f"privilege-seat: {exc}", file=sys.stderr)
-        return 1
-    except (LocalBrokerChannelError, RouteProtocolError) as exc:
-        print(f"privilege-seat: local broker error: {exc}", file=sys.stderr)
-        return 1
+        return 69 if isinstance(exc, TransportUnavailable) else 64
     return 0

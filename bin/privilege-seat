@@ -1,5 +1,5 @@
 #!/usr/bin/python3 -I
-"""privilege-seat: fixed-endpoint local PRPC route operations."""
+"""privilege-seat: inactive remote privilege request parser."""
 
 from __future__ import annotations
 
