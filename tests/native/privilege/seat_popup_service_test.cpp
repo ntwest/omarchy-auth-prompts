@@ -390,6 +390,47 @@ struct ContextRecords final {
                  "context lookup leaves the root PIN reply available");
 }
 
+[[nodiscard]] auto concurrent_context_lookups_issue_exactly_once() -> bool {
+    FixtureVerifier verifier;
+    FixtureLock lock;
+    FixtureClock clock;
+    FixtureNonces nonces;
+    FixtureListener listener;
+    FixtureIssuer issuer;
+    FixtureKeyResolver key_resolver;
+    const auto service =
+        make_service(verifier, lock, clock, nonces, listener, issuer, key_resolver);
+    if (!service.has_value()) {
+        return false;
+    }
+    const auto admitted = (*service)->admit(request());
+    if (!admitted.has_value()) {
+        return false;
+    }
+    const auto records = context_records(*admitted);
+    if (!records.has_value()) {
+        return false;
+    }
+    const auto input = context_request(*records);
+    std::atomic<unsigned int> contexts{};
+    auto *const service_ptr = service->get();
+    {
+        const std::jthread first{[service_ptr, &input, &contexts] {
+            if (service_ptr->verifier_context(input).has_value()) {
+                contexts.fetch_add(1U, std::memory_order_relaxed);
+            }
+        }};
+        const std::jthread second{[service_ptr, &input, &contexts] {
+            if (service_ptr->verifier_context(input).has_value()) {
+                contexts.fetch_add(1U, std::memory_order_relaxed);
+            }
+        }};
+    }
+    const auto pin = (*service)->claim_pin(verified().request_id);
+    return check(contexts.load() == 1U, "concurrent context lookups issue exactly once") &&
+           check(pin.has_value(), "the one context lookup leaves the root PIN reply available");
+}
+
 [[nodiscard]] auto rejects_changed_raw_context_without_consuming_valid_context() -> bool {
     FixtureVerifier verifier;
     FixtureLock lock;
@@ -851,6 +892,7 @@ struct ContextRecords final {
 
 auto main() -> int {
     const bool verifier_context = returns_one_exact_verifier_context_without_consuming_pin();
+    const bool concurrent_context = concurrent_context_lookups_issue_exactly_once();
     const bool changed_context = rejects_changed_raw_context_without_consuming_valid_context();
     const bool context_expiry = context_open_expiry_closes_pending_reply();
     const bool admitted = admits_one_root_bound_endpoint_and_claims_once();
@@ -864,8 +906,8 @@ auto main() -> int {
         binds_selected_key_to_root_enrollment_and_reclaims_expired_state();
     const bool reservation_capacity = reservation_capacity_blocks_concurrent_admission();
     const bool request_key = refuses_noncanonical_request_key_before_opening_listener();
-    return verifier_context && changed_context && context_expiry && admitted &&
-                   open_and_reply_deadlines && target_shortens_reply && setup_latency &&
+    return verifier_context && concurrent_context && changed_context && context_expiry &&
+                   admitted && open_and_reply_deadlines && target_shortens_reply && setup_latency &&
                    lock_closes_reply && refused && expired && bindings_and_reclamation &&
                    reservation_capacity && request_key
                ? 0
