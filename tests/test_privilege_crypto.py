@@ -54,6 +54,151 @@ def _sshsig_raw(path: Path) -> bytes:
     return base64.b64decode(encoded, validate=True)
 
 
+def _seat_observation_record(*, state: int = 0, sequence: int = 1) -> bytes:
+    def field(value: bytes) -> bytes:
+        return len(value).to_bytes(4, "big") + value
+
+    return (
+        b"SOB\x01\xb6"
+        + b"R" * 16
+        + b"T" * 16
+        + b"P" * 32
+        + field(b"seat-broker-public-key")
+        + field(b"B" * 32)
+        + b"N" * 32
+        + sequence.to_bytes(8, "big")
+        + bytes((state,))
+    )
+
+
+def test_seat_observation_broker_signer_uses_separate_canonical_purpose(
+    tmp_path: Path,
+) -> None:
+    proof = _require_crypto_proof()
+    key = tmp_path / "seat-broker"
+    generated = subprocess.run(
+        ["/usr/bin/ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(key)],
+        capture_output=True,
+        check=False,
+    )
+    assert generated.returncode == 0, generated.stderr.decode(errors="replace")
+    public_key = base64.b64decode(key.with_suffix(".pub").read_text().split()[1])
+    record = _seat_observation_record()
+    signer = [
+        str(proof / "privilege-broker-sign"),
+        "--purpose",
+        "seat-observation-v1",
+        "--key",
+        str(key),
+    ]
+    signed = subprocess.run(signer, input=record, capture_output=True, check=False)
+    assert signed.returncode == 0, signed.stderr.decode(errors="replace")
+
+    def request(value: bytes, signature: bytes) -> bytes:
+        return b"PVRQ\x01\xb6" + b"".join(
+            len(item).to_bytes(4, "big") + item
+            for item in (public_key, value, signature)
+        )
+
+    verifier = [
+        str(proof / "privilege-verify"),
+        "--role",
+        "broker",
+        "--purpose",
+        "seat-observation-v1",
+    ]
+    accepted = subprocess.run(
+        verifier, input=request(record, signed.stdout), capture_output=True, check=False
+    )
+    assert accepted.returncode == 0, accepted.stderr.decode(errors="replace")
+    assert accepted.stdout == (
+        b"PVFY\x01\xb6"
+        + len(public_key).to_bytes(4, "big")
+        + public_key
+        + len(record).to_bytes(4, "big")
+        + record
+    )
+    for malformed in (
+        record[:-1],
+        record + b"x",
+        b"SOB\x01\xb7" + record[5:],
+        _seat_observation_record(state=3),
+        _seat_observation_record(sequence=0),
+        record[:5] + bytes(16) + record[21:],
+        record[:5] + b"R" * 16 + bytes(16) + record[37:],
+    ):
+        assert subprocess.run(
+            signer, input=malformed, capture_output=True, check=False
+        ).returncode != 0
+    assert subprocess.run(
+        [str(proof / "privilege-verify"), "--role", "approval", "--purpose", "seat-observation-v1"],
+        input=request(record, signed.stdout),
+        capture_output=True,
+        check=False,
+    ).returncode != 0
+    assert subprocess.run(
+        [str(proof / "privilege-verify"), "--role", "broker", "--purpose", "popup-admission-v1"],
+        input=request(record, signed.stdout),
+        capture_output=True,
+        check=False,
+    ).returncode != 0
+    for label, malformed in enumerate(
+        (
+            _seat_observation_record(state=3),
+            _seat_observation_record(sequence=0),
+            record.replace(b"P" * 32, bytes(32), 1),
+            record.replace(b"N" * 32, bytes(32), 1),
+        )
+    ):
+        forged_file = tmp_path / f"invalid-observation-{label}"
+        forged_file.write_bytes(malformed)
+        external = subprocess.run(
+            [
+                str(proof / "source/ssh-keygen"),
+                "-Y",
+                "sign",
+                "-f",
+                str(key),
+                "-n",
+                "omarchy-privilege-seat-observation-v1",
+                str(forged_file),
+            ],
+            capture_output=True,
+            check=False,
+        )
+        assert external.returncode == 0, external.stderr.decode(errors="replace")
+        assert subprocess.run(
+            verifier,
+            input=request(malformed, _sshsig_raw(forged_file.with_suffix(".sig"))),
+            capture_output=True,
+            check=False,
+        ).returncode != 0
+
+    wrong_namespace_file = tmp_path / "wrong-observation-namespace"
+    wrong_namespace_file.write_bytes(record)
+    external = subprocess.run(
+        [
+            str(proof / "source/ssh-keygen"),
+            "-Y",
+            "sign",
+            "-f",
+            str(key),
+            "-n",
+            "omarchy-privilege-popup-admission-v1",
+            str(wrong_namespace_file),
+        ],
+        capture_output=True,
+        check=False,
+    )
+    assert external.returncode == 0, external.stderr.decode(errors="replace")
+    assert subprocess.run(
+        verifier,
+        input=request(record, _sshsig_raw(wrong_namespace_file.with_suffix(".sig"))),
+        capture_output=True,
+        check=False,
+    ).returncode != 0
+
+
 def _challenge_frame(
     purpose: BrokerPurpose,
     argv: tuple[bytes, ...] = (b"/usr/bin/id",),
