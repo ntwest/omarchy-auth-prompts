@@ -512,6 +512,8 @@ if [[ $suite == scope || $suite == scope-attacks || $suite == authority || $suit
             broker_fixture_cancels_second_request broker_terminal_pending_request_retires
             broker_target_close_cancels_prepared_request
             v2_unbound_controller_refused
+            v2_pap1_receipt_refused_at_commit
+            v2_claimed_origin_sidecar_bound_and_pap2_receipt_commits_attested_owner
             broker_route_rpc_open_launch_and_close broker_route_rpc_policy_drift_refuses_launch
             broker_route_rpc_maintenance_closes_scope
             broker_route_rpc_socket_tamper_refused broker_route_rpc_unauthorized_group_refused
@@ -636,12 +638,22 @@ if [[ $suite == scope || $suite == scope-attacks || $suite == authority || $suit
             fi
         fi
     elif [[ $suite == authority-admission ]]; then
+        if [[ $(guest_record_count "$serial" "${evidence_prefix}_key_attested") -ne 1 ]]; then
+            printf '%s guest did not attest generated key\n' "$suite" >&2
+            exit 70
+        fi
+        public_key_hash=$(guest_hash_value "$serial" "${evidence_prefix}_public_key_sha256")
+        if [[ ! $public_key_hash =~ ^[0-9a-f]{64}$ ]]; then
+            printf '%s guest public key hash is missing or duplicated\n' "$suite" >&2
+            exit 70
+        fi
         public_blob_hash=$(sed -n "s/.*OMARCHY_PRIVILEGE_LAB ${evidence_prefix}_public_blob_sha256=\([0-9a-f]\{64\}\)\r\?$/\1/p" "$serial")
         if [[ ! $public_blob_hash =~ ^[0-9a-f]{64}$ ]]; then
             printf '%s guest public blob hash is missing or duplicated\n' "$suite" >&2
             exit 70
         fi
-        printf -v extra_evidence ',"%s_public_blob_sha256":"%s"' "$evidence_prefix" "$public_blob_hash"
+        printf -v extra_evidence ',"%s_public_blob_sha256":"%s","%s_public_key_sha256":"%s"' \
+            "$evidence_prefix" "$public_blob_hash" "$evidence_prefix" "$public_key_hash"
     fi
     printf '{"version":1,"passed":%s,"checks":{%s},"events":[{"phase":"%s","request_id":"%s-v1","outcome":"%s"}],"evidence":{"image_sha256":"%s","guest_source_sha256":"%s","qemu_sha256":"%s","qemu_package_sha256":"%s","polkit_package_sha256":"%s","polkit_package_source_url":"https://archive.archlinux.org/packages/p/polkit/polkit-127-3-x86_64.pkg.tar.zst","polkit_package_signature_status":"verified","polkit_package_signer":"%s","%s_source_manifest_sha256":"%s","%s_seed_manifest_sha256":"%s","%s_seed_iso_sha256":"%s"%s}}\n' "$native_passed" "$native_json" "$suite" "$suite" "$native_outcome" "$image_hash" "$source_hash" "$qemu_hash" "$qemu_package_hash" "$package_hash" "$package_signer" "$evidence_prefix" "$input_hash" "$evidence_prefix" "$seed_manifest_hash" "$evidence_prefix" "$seed_iso_hash" "$extra_evidence" >"$build/reports/$suite.json"
     if [[ $native_passed != true ]]; then

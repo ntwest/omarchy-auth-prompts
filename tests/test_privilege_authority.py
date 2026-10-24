@@ -736,9 +736,9 @@ def test_admission_report_requires_path_denials_and_broker_proofs(tmp_path: Path
     contents["events"][0]["request_id"] = "authority-admission-v1"
     for field in ("source_manifest_sha256", "seed_manifest_sha256", "seed_iso_sha256"):
         contents["evidence"][f"authority_admission_{field}"] = contents["evidence"].pop(f"authority_{field}")
-    contents["evidence"]["authority_admission_public_blob_sha256"] = contents["evidence"].pop(
-        "authority_public_key_sha256"
-    )
+    public_key_hash = contents["evidence"].pop("authority_public_key_sha256")
+    contents["evidence"]["authority_admission_public_blob_sha256"] = public_key_hash
+    contents["evidence"]["authority_admission_public_key_sha256"] = public_key_hash
     report.write_text(json.dumps(contents))
     assert PrivilegeVM(AdmissionTransport(report)).run_suite("authority-admission").passed
     del contents["checks"]["executable_replacement_refused"]
