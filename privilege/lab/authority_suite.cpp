@@ -1151,6 +1151,7 @@ auto check(const bool condition, const std::string_view name) -> bool {
         std::cerr << "authority stage=marker_write\n";
         return false;
     }
+    std::cerr << "authority check passed: " << name << '\n';
     return true;
 }
 
