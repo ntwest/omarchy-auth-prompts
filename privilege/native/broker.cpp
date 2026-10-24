@@ -441,37 +441,58 @@ using MonotonicClock = std::chrono::steady_clock;
     }
 }
 
-[[nodiscard]] auto reap_child_until(const int child, const MonotonicClock::time_point deadline)
+[[nodiscard]] auto reap_child_now(const int child) -> Result<std::optional<int>> {
+    int status{};
+    constexpr int do_not_block = 1; // Linux WNOHANG ABI value.
+    const int waited = ::waitpid(child, &status, do_not_block);
+    if (waited == child) {
+        return std::optional<int>{status};
+    }
+    if (waited < 0 && errno != EINTR) {
+        return std::unexpected{Error::unavailable};
+    }
+    return std::optional<int>{};
+}
+
+[[nodiscard]] auto reap_child_until(const int child_pidfd, const int child,
+                                    const MonotonicClock::time_point deadline)
     -> std::optional<int> {
     for (;;) {
-        int status{};
-        constexpr int do_not_block = 1; // Linux WNOHANG ABI value.
-        const int waited = ::waitpid(child, &status, do_not_block);
-        if (waited == child) {
-            return status;
-        }
-        if (waited < 0) {
-            if (errno == EINTR) {
-                continue;
-            }
+        const auto reaped = reap_child_now(child);
+        if (!reaped.has_value()) {
             return std::nullopt;
         }
-        const auto timeout = milliseconds_until(deadline);
-        if (!timeout.has_value()) {
-            return std::nullopt;
+        if (reaped->has_value()) {
+            return *reaped;
         }
-        const int paused = ::poll(nullptr, 0U, *timeout);
-        if (paused < 0 && errno != EINTR) {
+        if (!wait_for_descriptor(child_pidfd, POLLIN, deadline)) {
             return std::nullopt;
         }
     }
 }
 
-auto terminate_and_reap(const int child) -> void {
+[[nodiscard]] auto open_pidfd(const int child) -> std::optional<int> {
+    const long descriptor = ::syscall(SYS_pidfd_open, child, 0U);
+    if (descriptor < 0 || descriptor > static_cast<long>(std::numeric_limits<int>::max())) {
+        return std::nullopt;
+    }
+    return static_cast<int>(descriptor);
+}
+
+[[nodiscard]] auto pidfds_available() -> bool {
+    const auto self = open_pidfd(::getpid());
+    if (!self.has_value()) {
+        return false;
+    }
+    (void)::close(*self);
+    return true;
+}
+
+auto terminate_and_reap(const int child_pidfd, const int child) -> void {
     constexpr auto cleanup_timeout = std::chrono::milliseconds{250};
     constexpr int kill_signal = 9;
-    (void)::syscall(SYS_kill, child, kill_signal);
-    (void)reap_child_until(child, MonotonicClock::now() + cleanup_timeout);
+    (void)::syscall(SYS_pidfd_send_signal, child_pidfd, kill_signal, nullptr, 0U);
+    (void)reap_child_until(child_pidfd, child, MonotonicClock::now() + cleanup_timeout);
 }
 
 auto read_all(const int descriptor, const MonotonicClock::time_point deadline) -> Result<Bytes> {
@@ -563,6 +584,9 @@ auto verify_broker_signature(const ByteView key, const ByteView record, const By
     constexpr char helper[] = "/usr/libexec/omarchy-privilege/privilege-verify";
     constexpr auto verifier_timeout = std::chrono::seconds{5};
     const auto deadline = MonotonicClock::now() + verifier_timeout;
+    if (!pidfds_available()) {
+        return std::unexpected{Error::unavailable};
+    }
     std::array<int, 2> input{};
     std::array<int, 2> output{};
     if (::pipe2(input.data(), O_CLOEXEC) != 0) {
@@ -602,6 +626,15 @@ auto verify_broker_signature(const ByteView key, const ByteView record, const By
         (void)::close(output[0]);
         return std::unexpected{Error::unavailable};
     }
+    const auto child_pidfd = open_pidfd(child);
+    if (!child_pidfd.has_value()) {
+        (void)::close(input[1]);
+        (void)::close(output[0]);
+        const auto reaped = reap_child_now(child);
+        const Error failure =
+            reaped.has_value() && reaped->has_value() ? Error::denied : Error::unavailable;
+        return std::unexpected{failure};
+    }
     Bytes request{
         std::byte{'P'}, std::byte{'V'}, std::byte{'R'}, std::byte{'Q'}, std::byte{1}, std::byte{2},
     };
@@ -612,11 +645,14 @@ auto verify_broker_signature(const ByteView key, const ByteView record, const By
     const auto response =
         sent ? read_all(output[0], deadline) : Result<Bytes>{std::unexpected{Error::unavailable}};
     (void)::close(output[0]);
-    const auto status = response.has_value() ? reap_child_until(child, deadline) : std::nullopt;
+    const auto status =
+        response.has_value() ? reap_child_until(*child_pidfd, child, deadline) : std::nullopt;
     if (!response.has_value() || !status.has_value()) {
-        terminate_and_reap(child);
+        terminate_and_reap(*child_pidfd, child);
+        (void)::close(*child_pidfd);
         return std::unexpected{Error::denied};
     }
+    (void)::close(*child_pidfd);
     if (*status != 0 || !response_matches(*response, key, record)) {
         return std::unexpected{Error::denied};
     }

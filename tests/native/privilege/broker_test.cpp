@@ -2,6 +2,7 @@
 #include "types.hpp"
 
 #include <chrono>
+#include <csignal>
 #include <cstddef>
 #include <expected>
 #include <filesystem>
@@ -252,7 +253,37 @@ namespace {
                 : privilege::Result<void>{std::unexpected{privilege::Error::unavailable}};
         const auto elapsed = std::chrono::steady_clock::now() - started;
         const bool deadline_bounded = !verified.has_value() && elapsed < std::chrono::seconds{6};
-        _exit(policy_safe && deadline_bounded ? 0 : 1);
+        constexpr std::string_view completed_helper =
+            "#!/bin/python3\n"
+            "import sys\n"
+            "open('/helper-marker', 'wb').close()\n"
+            "request = sys.stdin.buffer.read()\n"
+            "offset = 6\n"
+            "def field():\n"
+            "    global offset\n"
+            "    size = int.from_bytes(request[offset:offset + 4], 'big')\n"
+            "    offset += 4\n"
+            "    value = request[offset:offset + size]\n"
+            "    offset += size\n"
+            "    return value\n"
+            "key = field()\n"
+            "record = field()\n"
+            "response = b'PVFY\\x01\\x02'\n"
+            "response += len(key).to_bytes(4, 'big') + key\n"
+            "response += len(record).to_bytes(4, 'big') + record\n"
+            "sys.stdout.buffer.write(response)\n";
+        const bool completed_ready =
+            write_text_file("/usr/libexec/omarchy-privilege/privilege-verify", completed_helper) &&
+            ::chmod("/usr/libexec/omarchy-privilege/privilege-verify", 0755) == 0;
+        constexpr int child_exit_signal = 17; // Linux SIGCHLD ABI value.
+        const bool auto_reaped = std::signal(child_exit_signal, SIG_IGN) != SIG_ERR;
+        const auto reaped_verification =
+            completed_ready && auto_reaped && route != nullptr
+                ? privilege::verify_origin_attestation(attestation, *route, nonce, digest)
+                : privilege::Result<void>{std::unexpected{privilege::Error::unavailable}};
+        const bool reaped_child_refused =
+            std::filesystem::exists("/helper-marker") && !reaped_verification.has_value();
+        _exit(policy_safe && deadline_bounded && reaped_child_refused ? 0 : 1);
     }
     int status{};
     const bool waited = child > 0 && ::waitpid(child, &status, 0) == child;
