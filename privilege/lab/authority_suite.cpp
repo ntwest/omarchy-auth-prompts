@@ -1383,12 +1383,9 @@ auto run_with_launcher(privilege::Launcher &launcher, const privilege::Authority
     int contender_status{};
     const bool contender_exited =
         ::waitpid(contender_pid, &contender_status, 0) == contender_pid && contender_status == 0;
-    if (!result.has_value() || !finished_zero(*result)) {
+    if (!result.has_value() || !finished_zero(*result) ||
+        !verified_owner_persists(job->request_id, launcher, outcomes, route, scope)) {
         report_failed_commit(launcher, request_id, result);
-        return 1;
-    }
-    if (!verified_owner_persists(job->request_id, launcher, outcomes, route, scope)) {
-        std::cerr << "authority stage=durable_verified_owner\n";
         return 1;
     }
     auto authenticated = launcher.authentication_observed(request_id);
