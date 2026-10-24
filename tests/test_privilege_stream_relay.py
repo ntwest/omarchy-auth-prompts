@@ -10,6 +10,7 @@ import pytest
 
 if TYPE_CHECKING:
     from types import ModuleType
+    from typing import Never
 
 
 @dataclass(slots=True)
@@ -149,6 +150,22 @@ def test_main_sanitizes_broker_and_stream_errors(
     channel = _Channel(failure=failure)
 
     result = module.main(reader=_Reader(chunks), writer=_Writer(), channel=channel)
+
+    assert result == 1
+    assert capsys.readouterr().err == "privilege-broker-relay: request refused\n"
+
+
+def test_main_sanitizes_local_broker_setup_failure(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    module = _module()
+
+    def unavailable_channel() -> Never:
+        raise OSError("the root endpoint path must stay private")
+
+    monkeypatch.setattr(module, "LocalBrokerChannel", unavailable_channel)
+
+    result = module.main(reader=_Reader([]), writer=_Writer())
 
     assert result == 1
     assert capsys.readouterr().err == "privilege-broker-relay: request refused\n"
