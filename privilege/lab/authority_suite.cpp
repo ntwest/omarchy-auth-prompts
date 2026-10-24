@@ -12,6 +12,7 @@
 #include <array>
 #include <asm-generic/socket.h>
 #include <bits/types/struct_iovec.h>
+#include <bits/types/struct_timeval.h>
 #include <bits/waitflags.h>
 #include <cerrno>
 #include <charconv>
@@ -31,12 +32,14 @@
 #include <iterator>
 #include <memory>
 #include <optional>
+#include <sched.h>
 #include <span>
 #include <spawn.h>
 #include <string>
 #include <string_view>
 #include <sys/eventfd.h>
 #include <sys/file.h>
+#include <sys/mount.h>
 #include <sys/poll.h>
 #include <sys/random.h>
 #include <sys/socket.h>
@@ -2070,6 +2073,513 @@ auto run(const std::filesystem::path &image, const std::filesystem::path &enroll
                              public_key, death_report_descriptor, death_process_socket);
 }
 
+struct ReverseProof final {
+    privilege::RouteId route;
+    privilege::RequestId job;
+    privilege::RequestId output;
+    privilege::NamespaceIdentity mount_namespace{};
+    char direction{};
+    privilege::Bytes frame;
+};
+
+struct ReverseQueue final {
+    dev_t device{};
+    ino_t inode{};
+};
+
+auto reverse_readable(const int socket) -> bool {
+    struct pollfd item{.fd = socket, .events = POLLIN, .revents = 0};
+    return ::poll(&item, 1U, 30'000) > 0 &&
+           (static_cast<unsigned int>(item.revents) & static_cast<unsigned int>(POLLIN)) != 0U;
+}
+
+auto reverse_channel_timeout(const int socket) -> bool {
+    constexpr struct timeval timeout{.tv_sec = 30, .tv_usec = 0};
+    return ::setsockopt(socket, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) == 0;
+}
+
+auto reverse_send_bytes(const int socket, const privilege::ByteView value) -> bool {
+    const std::size_t length = value.size();
+    return length > 0U && length <= 65'536U &&
+           write_bytes(socket, std::as_bytes(std::span{&length, 1})) && write_bytes(socket, value);
+}
+
+auto reverse_receive_bytes(const int socket) -> std::optional<privilege::Bytes> {
+    std::size_t length{};
+    if (!reverse_readable(socket) || !read_exact(socket, &length, sizeof(length)) || length == 0U ||
+        length > 65'536U) {
+        return std::nullopt;
+    }
+    privilege::Bytes result(length);
+    if (!read_exact(socket, result.data(), result.size())) {
+        return std::nullopt;
+    }
+    return result;
+}
+
+auto reverse_send_proof(const int socket, const ReverseProof &proof) -> bool {
+    return write_bytes(socket, proof.route.value) && write_bytes(socket, proof.job.value) &&
+           write_bytes(socket, proof.output.value) &&
+           write_bytes(socket, std::as_bytes(std::span{&proof.mount_namespace, 1})) &&
+           ::write(socket, &proof.direction, 1U) == 1 && reverse_send_bytes(socket, proof.frame);
+}
+
+auto reverse_receive_proof(const int socket) -> std::optional<ReverseProof> {
+    if (!reverse_readable(socket)) {
+        return std::nullopt;
+    }
+    ReverseProof proof{};
+    if (!read_exact(socket, proof.route.value.data(), proof.route.value.size()) ||
+        !read_exact(socket, proof.job.value.data(), proof.job.value.size()) ||
+        !read_exact(socket, proof.output.value.data(), proof.output.value.size()) ||
+        !read_exact(socket, &proof.mount_namespace, sizeof(proof.mount_namespace)) ||
+        !read_exact(socket, &proof.direction, 1U)) {
+        return std::nullopt;
+    }
+    auto frame = reverse_receive_bytes(socket);
+    if (!frame.has_value()) {
+        return std::nullopt;
+    }
+    proof.frame = std::move(*frame);
+    return proof;
+}
+
+auto reverse_send_token(const int socket, const char token) -> bool {
+    return ::write(socket, &token, 1U) == 1;
+}
+
+auto reverse_receive_token(const int socket, const char expected) -> bool {
+    char actual{};
+    return reverse_readable(socket) && read_exact(socket, &actual, 1U) && actual == expected;
+}
+
+auto reverse_send_queue(const int socket, const ReverseQueue queue) -> bool {
+    return reverse_send_token(socket, 'V') &&
+           write_bytes(socket, std::as_bytes(std::span{&queue.device, 1})) &&
+           write_bytes(socket, std::as_bytes(std::span{&queue.inode, 1}));
+}
+
+auto reverse_receive_queue(const int socket) -> std::optional<ReverseQueue> {
+    ReverseQueue queue{};
+    if (!reverse_receive_token(socket, 'V') ||
+        !read_exact(socket, &queue.device, sizeof(queue.device)) ||
+        !read_exact(socket, &queue.inode, sizeof(queue.inode))) {
+        return std::nullopt;
+    }
+    return queue;
+}
+
+auto isolate_reverse_queue() -> bool {
+    if (::unshare(CLONE_NEWNS) != 0 ||
+        ::mount(nullptr, "/", nullptr, MS_REC | MS_PRIVATE, nullptr) != 0 ||
+        ::mount("tmpfs", "/run/user/1000/omarchy-auth-prompts", "tmpfs", MS_NODEV | MS_NOSUID,
+                "size=65536,mode=0700,uid=1000,gid=1000") != 0) {
+        return false;
+    }
+    struct stat directory{};
+    return ::stat("/run/user/1000/omarchy-auth-prompts", &directory) == 0 &&
+           S_ISDIR(directory.st_mode) && directory.st_uid == 1000U &&
+           (directory.st_mode & 0777U) == 0700U;
+}
+
+struct ReverseWorkerContext final {
+    privilege::AuthorityInstance instance;
+    privilege::Route route;
+    std::unique_ptr<privilege::OutcomeStore> outcomes;
+    std::unique_ptr<ScopeGuard> scope;
+    std::unique_ptr<privilege::Launcher> launcher;
+};
+
+auto reverse_worker_context(const char direction, const std::filesystem::path &image,
+                            const std::filesystem::path &enrollment,
+                            const std::filesystem::path &review,
+                            const std::filesystem::path &administrator_enrollment,
+                            const privilege::ByteView public_key)
+    -> std::optional<ReverseWorkerContext> {
+    if (!isolate_reverse_queue()) {
+        std::cerr << "authority reverse stage=mount direction=" << direction << '\n';
+        return std::nullopt;
+    }
+    auto profile = privilege::capture_profile(sources(image, enrollment, review));
+    auto instance = profile.has_value() ? privilege::activate_profile(*profile)
+                                        : privilege::Result<privilege::AuthorityInstance>{
+                                              std::unexpected{privilege::Error::denied}};
+    if (!instance.has_value()) {
+        std::cerr << "authority reverse stage=profile direction=" << direction << '\n';
+        return std::nullopt;
+    }
+    auto route = route_for(*instance, public_key);
+    if (!route.has_value()) {
+        return std::nullopt;
+    }
+    route->requester.pinned_key =
+        bytes(direction == 'A' ? "reverse-machine-A" : "reverse-machine-B");
+    route->target.pinned_key = bytes(direction == 'A' ? "reverse-machine-B" : "reverse-machine-A");
+    route->seat.pinned_key = bytes(direction == 'A' ? "reverse-seat-A" : "reverse-seat-B");
+    const auto outcome_path = std::filesystem::path{guest_state_root} /
+                              (direction == 'A' ? "reverse-a-outcomes" : "reverse-b-outcomes");
+    auto outcomes = privilege::OutcomeStore::open(outcome_path);
+    if (!outcomes.has_value()) {
+        std::cerr << "authority reverse stage=outcomes direction=" << direction << '\n';
+        return std::nullopt;
+    }
+    auto scope =
+        privilege::launch_scope(*route, {bytes(guest_program), bytes("scope-turn-holder")});
+    if (!scope.has_value()) {
+        std::cerr << "authority reverse stage=scope direction=" << direction << '\n';
+        return std::nullopt;
+    }
+    auto owned_scope = std::make_unique<ScopeGuard>(*scope);
+    privilege::LauncherOptions options;
+    options.controller_requirement =
+        privilege::LauncherOptions::ControllerRequirement::disposable_guest_compatibility;
+    auto launcher = privilege::Launcher::create(*instance, *route, **outcomes,
+                                                administrator_enrollment, options);
+    if (!launcher.has_value()) {
+        std::cerr << "authority reverse stage=launcher direction=" << direction << '\n';
+        return std::nullopt;
+    }
+    return ReverseWorkerContext{
+        .instance = std::move(*instance),
+        .route = std::move(*route),
+        .outcomes = std::move(*outcomes),
+        .scope = std::move(owned_scope),
+        .launcher = std::move(*launcher),
+    };
+}
+
+auto reverse_worker_failure(const char direction, const std::string_view stage) -> int {
+    std::cerr << "authority reverse stage=" << stage << " direction=" << direction << '\n';
+    return 1;
+}
+
+auto reverse_worker(const char direction, const int channel, const std::filesystem::path &image,
+                    const std::filesystem::path &enrollment, const std::filesystem::path &review,
+                    const std::filesystem::path &administrator_enrollment,
+                    const privilege::ByteView public_key) -> int {
+    auto context = reverse_worker_context(direction, image, enrollment, review,
+                                          administrator_enrollment, public_key);
+    if (!context.has_value()) {
+        return 1;
+    }
+    const auto output = random_id();
+    auto invocation = invocation_for(output, guest_program, true);
+    auto job =
+        invocation.has_value()
+            ? context->launcher->prepare_job(*invocation, context->scope->get())
+            : privilege::Result<privilege::OwnedJob>{std::unexpected{privilege::Error::denied}};
+    if (!job.has_value()) {
+        return reverse_worker_failure(direction, "prepare");
+    }
+    auto challenge = context->launcher->approval_challenge(job->request_id);
+    auto deadline = context->launcher->target_deadline(job->request_id);
+    auto frame =
+        challenge.has_value()
+            ? privilege::encode_challenge(*challenge)
+            : privilege::Result<privilege::Bytes>{std::unexpected{privilege::Error::denied}};
+    if (!challenge.has_value() || !deadline.has_value() || !frame.has_value() ||
+        !reverse_send_proof(channel, ReverseProof{
+                                         .route = context->route.id,
+                                         .job = job->request_id,
+                                         .output = output,
+                                         .mount_namespace = context->instance.mount_namespace,
+                                         .direction = direction,
+                                         .frame = *frame,
+                                     })) {
+        return reverse_worker_failure(direction, "proof_frame");
+    }
+    auto foreign_signature = reverse_receive_bytes(channel);
+    auto foreign_receipt =
+        foreign_signature.has_value()
+            ? privilege::OfflineApprovalVerifier::verify(*challenge, *foreign_signature, public_key,
+                                                         context->route, *deadline)
+            : privilege::Result<privilege::ApprovalReceipt>{
+                  std::unexpected{privilege::Error::unavailable}};
+    if (!foreign_signature.has_value() || foreign_receipt.has_value() ||
+        foreign_receipt.error() != privilege::Error::denied || !reverse_send_token(channel, 'X')) {
+        return reverse_worker_failure(direction, "foreign_signature");
+    }
+    auto own_signature = reverse_receive_bytes(channel);
+    auto receipt = own_signature.has_value()
+                       ? privilege::OfflineApprovalVerifier::verify(
+                             *challenge, *own_signature, public_key, context->route, *deadline)
+                       : privilege::Result<privilege::ApprovalReceipt>{
+                             std::unexpected{privilege::Error::denied}};
+    if (!receipt.has_value() || !attach_guest_turn(*context->launcher, *job)) {
+        return reverse_worker_failure(direction, "own_receipt_or_turn");
+    }
+    struct stat queue{};
+    if (::stat(target_turn_path, &queue) != 0 || !S_ISREG(queue.st_mode) || queue.st_uid != 1000U ||
+        (queue.st_mode & 0777U) != 0600U ||
+        !reverse_send_queue(channel, ReverseQueue{.device = queue.st_dev, .inode = queue.st_ino}) ||
+        !reverse_receive_token(channel, 'G')) {
+        return reverse_worker_failure(direction, "queue_or_go");
+    }
+    auto result = context->launcher->commit_job(*job, *receipt);
+    auto authenticated = context->launcher->authentication_observed(job->request_id);
+    if (!result.has_value() || !finished_zero(*result) || !authenticated.has_value() ||
+        !*authenticated || !std::filesystem::exists(observation_path(output))) {
+        report_failed_commit(*context->launcher, job->request_id, result);
+        return reverse_worker_failure(direction, "commit");
+    }
+    return 0;
+}
+
+struct ReverseExchange final {
+    ReverseProof first;
+    ReverseProof second;
+    ReverseQueue first_queue;
+    ReverseQueue second_queue;
+};
+
+auto reverse_proofs_valid(const ReverseProof &first, const ReverseProof &second) -> bool {
+    auto first_challenge = privilege::decode_challenge(first.frame);
+    auto second_challenge = privilege::decode_challenge(second.frame);
+    return first.direction == 'A' && second.direction == 'B' &&
+           first.route.value != second.route.value && first.job.value != second.job.value &&
+           first.output.value != second.output.value &&
+           first.mount_namespace != second.mount_namespace && first_challenge.has_value() &&
+           second_challenge.has_value() && first_challenge->route_id.value == first.route.value &&
+           second_challenge->route_id.value == second.route.value &&
+           first_challenge->request_id.value == first.job.value &&
+           second_challenge->request_id.value == second.job.value &&
+           first_challenge->nonce.value != second_challenge->nonce.value &&
+           first_challenge->requester.pinned_key == bytes("reverse-machine-A") &&
+           first_challenge->target.pinned_key == bytes("reverse-machine-B") &&
+           second_challenge->requester.pinned_key == bytes("reverse-machine-B") &&
+           second_challenge->target.pinned_key == bytes("reverse-machine-A");
+}
+
+auto coordinate_reverse(const int first_socket, const int second_socket)
+    -> std::optional<ReverseExchange> {
+    auto first = reverse_receive_proof(first_socket);
+    auto second = reverse_receive_proof(second_socket);
+    if (!first.has_value() || !second.has_value() || !reverse_proofs_valid(*first, *second)) {
+        std::cerr << "authority reverse stage=proof_exchange\n";
+        return std::nullopt;
+    }
+    auto first_signature = proof_signature(first->frame);
+    auto second_signature = proof_signature(second->frame);
+    if (!first_signature.has_value() || !second_signature.has_value() ||
+        *first_signature == *second_signature ||
+        !reverse_send_bytes(first_socket, *second_signature) ||
+        !reverse_send_bytes(second_socket, *first_signature) ||
+        !reverse_receive_token(first_socket, 'X') || !reverse_receive_token(second_socket, 'X')) {
+        std::cerr << "authority reverse stage=foreign_replay\n";
+        return std::nullopt;
+    }
+    if (!reverse_send_bytes(first_socket, *first_signature) ||
+        !reverse_send_bytes(second_socket, *second_signature)) {
+        return std::nullopt;
+    }
+    auto first_queue = reverse_receive_queue(first_socket);
+    auto second_queue = reverse_receive_queue(second_socket);
+    if (!first_queue.has_value() || !second_queue.has_value() ||
+        (first_queue->device == second_queue->device &&
+         first_queue->inode == second_queue->inode) ||
+        !reverse_send_token(first_socket, 'G') || !reverse_send_token(second_socket, 'G')) {
+        std::cerr << "authority reverse stage=queue_barrier\n";
+        return std::nullopt;
+    }
+    return ReverseExchange{
+        .first = std::move(*first),
+        .second = std::move(*second),
+        .first_queue = *first_queue,
+        .second_queue = *second_queue,
+    };
+}
+
+auto reverse_observation_interval(const privilege::RequestId &id)
+    -> std::optional<std::pair<std::int64_t, std::int64_t>> {
+    std::ifstream input{observation_path(id)};
+    const std::string contents{std::istreambuf_iterator<char>{input},
+                               std::istreambuf_iterator<char>{}};
+    auto start = report_number(contents, "command_start_ns=");
+    auto end = report_number(contents, "command_end_ns=");
+    if (!start.has_value() || !end.has_value() || *start >= *end) {
+        return std::nullopt;
+    }
+    return std::pair{*start, *end};
+}
+
+auto reverse_key(const std::filesystem::path &file) -> std::optional<privilege::Bytes> {
+    std::ifstream input{file, std::ios::binary};
+    const std::string text{std::istreambuf_iterator<char>{input}, std::istreambuf_iterator<char>{}};
+    if (!input.is_open() || text.empty() || text.size() > 8192U) {
+        return std::nullopt;
+    }
+    return bytes(text);
+}
+
+auto reverse_directories_ready() -> bool {
+    const auto root = std::filesystem::path{guest_state_root};
+    return make_directory(root) && make_directory(root / "observations") &&
+           make_directory(root / "reverse-a-outcomes") &&
+           make_directory(root / "reverse-b-outcomes") && make_executable_directory();
+}
+
+auto run_reverse_supervised(const std::filesystem::path &image,
+                            const std::filesystem::path &enrollment,
+                            const std::filesystem::path &review,
+                            const std::filesystem::path &administrator_enrollment,
+                            const std::filesystem::path &public_key_file) -> int {
+    auto public_key = reverse_key(public_key_file);
+    if (!public_key.has_value() || !reverse_directories_ready()) {
+        std::cerr << "authority reverse stage=setup\n";
+        return 1;
+    }
+    std::array<int, 2> first_channel{};
+    std::array<int, 2> second_channel{};
+    if (::socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, first_channel.data()) != 0) {
+        return 1;
+    }
+    Descriptor first_receiver{first_channel[0]};
+    Descriptor first_sender{first_channel[1]};
+    if (::socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, second_channel.data()) != 0) {
+        return 1;
+    }
+    Descriptor second_receiver{second_channel[0]};
+    Descriptor second_sender{second_channel[1]};
+    if (!reverse_channel_timeout(first_receiver.get()) ||
+        !reverse_channel_timeout(first_sender.get()) ||
+        !reverse_channel_timeout(second_receiver.get()) ||
+        !reverse_channel_timeout(second_sender.get())) {
+        return 1;
+    }
+    const auto first = ::fork();
+    if (first == 0) {
+        (void)::close(marker_descriptor);
+        first_receiver.reset();
+        second_receiver.reset();
+        second_sender.reset();
+        _exit(reverse_worker('A', first_sender.get(), image, enrollment, review,
+                             administrator_enrollment, *public_key));
+    }
+    first_sender.reset();
+    if (first <= 0) {
+        return 1;
+    }
+    const auto second = ::fork();
+    if (second == 0) {
+        (void)::close(marker_descriptor);
+        first_receiver.reset();
+        second_receiver.reset();
+        _exit(reverse_worker('B', second_sender.get(), image, enrollment, review,
+                             administrator_enrollment, *public_key));
+    }
+    second_sender.reset();
+    if (second <= 0) {
+        first_receiver.reset();
+        (void)wait_for_death_worker(first);
+        return 1;
+    }
+    auto exchange = coordinate_reverse(first_receiver.get(), second_receiver.get());
+    first_receiver.reset();
+    second_receiver.reset();
+    const auto first_status = wait_for_death_worker(first);
+    const auto second_status = wait_for_death_worker(second);
+    auto first_interval =
+        exchange.has_value() ? reverse_observation_interval(exchange->first.output) : std::nullopt;
+    auto second_interval =
+        exchange.has_value() ? reverse_observation_interval(exchange->second.output) : std::nullopt;
+    const bool overlap = first_interval.has_value() && second_interval.has_value() &&
+                         first_interval->first < second_interval->second &&
+                         second_interval->first < first_interval->second;
+    return check(exchange.has_value() && first_status == 0 && second_status == 0 && overlap,
+                 "simultaneous_reverse_routes_no_deadlock")
+               ? 0
+               : 1;
+}
+
+auto reverse_probe_worker(const int socket, const char direction) -> int {
+    ReverseProof proof{};
+    proof.route.value.front() = direction == 'A' ? std::byte{0x41} : std::byte{0x42};
+    proof.job.value.front() = proof.route.value.front();
+    proof.output.value.front() = proof.route.value.front();
+    proof.mount_namespace = direction == 'A' ? 1U : 2U;
+    proof.direction = direction;
+    proof.frame = bytes(direction == 'A' ? "frame-A" : "frame-B");
+    if (!reverse_send_proof(socket, proof)) {
+        return 1;
+    }
+    auto foreign = reverse_receive_bytes(socket);
+    const auto expected_foreign = bytes(direction == 'A' ? "signature-B" : "signature-A");
+    if (!foreign.has_value() || *foreign != expected_foreign || !reverse_send_token(socket, 'X')) {
+        return 1;
+    }
+    auto own = reverse_receive_bytes(socket);
+    const auto expected_own = bytes(direction == 'A' ? "signature-A" : "signature-B");
+    if (!own.has_value() || *own != expected_own ||
+        !reverse_send_queue(socket,
+                            ReverseQueue{.device = 1U, .inode = direction == 'A' ? 1U : 2U}) ||
+        !reverse_receive_token(socket, 'G')) {
+        return 1;
+    }
+    return 0;
+}
+
+auto reverse_barrier_probe() -> int {
+    std::array<int, 2> first_channel{};
+    std::array<int, 2> second_channel{};
+    if (::socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, first_channel.data()) != 0) {
+        return 1;
+    }
+    Descriptor first_receiver{first_channel[0]};
+    Descriptor first_sender{first_channel[1]};
+    if (::socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, second_channel.data()) != 0) {
+        return 1;
+    }
+    Descriptor second_receiver{second_channel[0]};
+    Descriptor second_sender{second_channel[1]};
+    const auto first = ::fork();
+    if (first == 0) {
+        (void)::close(marker_descriptor);
+        first_receiver.reset();
+        second_receiver.reset();
+        second_sender.reset();
+        _exit(reverse_probe_worker(first_sender.get(), 'A'));
+    }
+    first_sender.reset();
+    if (first <= 0) {
+        return 1;
+    }
+    const auto second = ::fork();
+    if (second == 0) {
+        (void)::close(marker_descriptor);
+        first_receiver.reset();
+        second_receiver.reset();
+        _exit(reverse_probe_worker(second_sender.get(), 'B'));
+    }
+    second_sender.reset();
+    if (second <= 0) {
+        first_receiver.reset();
+        (void)wait_for_death_worker(first);
+        return 1;
+    }
+    auto first_proof = reverse_receive_proof(first_receiver.get());
+    auto second_proof = reverse_receive_proof(second_receiver.get());
+    const bool exchanged = first_proof.has_value() && second_proof.has_value() &&
+                           first_proof->frame == bytes("frame-A") &&
+                           second_proof->frame == bytes("frame-B") &&
+                           reverse_send_bytes(first_receiver.get(), bytes("signature-B")) &&
+                           reverse_send_bytes(second_receiver.get(), bytes("signature-A")) &&
+                           reverse_receive_token(first_receiver.get(), 'X') &&
+                           reverse_receive_token(second_receiver.get(), 'X') &&
+                           reverse_send_bytes(first_receiver.get(), bytes("signature-A")) &&
+                           reverse_send_bytes(second_receiver.get(), bytes("signature-B"));
+    auto first_queue = exchanged ? reverse_receive_queue(first_receiver.get()) : std::nullopt;
+    auto second_queue = exchanged ? reverse_receive_queue(second_receiver.get()) : std::nullopt;
+    const bool released = first_queue.has_value() && second_queue.has_value() &&
+                          first_queue->inode != second_queue->inode &&
+                          reverse_send_token(first_receiver.get(), 'G') &&
+                          reverse_send_token(second_receiver.get(), 'G');
+    first_receiver.reset();
+    second_receiver.reset();
+    const auto first_status = wait_for_death_worker(first);
+    const auto second_status = wait_for_death_worker(second);
+    return released && first_status == 0 && second_status == 0 ? 0 : 1;
+}
+
 auto wait_for_death_worker(const int worker) -> std::optional<int> {
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{15};
     int status{};
@@ -2179,25 +2689,37 @@ auto run_death_supervised(char *const *const argv) -> int {
     }
     return check(passed, "agent_death_has_no_fallback") ? 0 : 1;
 }
+
+auto guarded_probe(const std::string_view command, char *const executable) -> std::optional<int> {
+    if (!marker_probe_enabled()) {
+        return std::nullopt;
+    }
+    if (command == "death-handshake-probe") {
+        return death_handshake_probe();
+    }
+    if (command == "death-delayed-probe") {
+        return death_delayed_probe();
+    }
+    if (command == "marker-probe-child") {
+        return marker_probe_child();
+    }
+    if (command == "marker-probe") {
+        return marker_probe(executable);
+    }
+    if (command == "seat-death-probe") {
+        return seat_death_probe();
+    }
+    if (command == "reverse-barrier-probe") {
+        return reverse_barrier_probe();
+    }
+    return std::nullopt;
+}
 } // namespace
 
 auto main(const int argc, char *const *const argv) -> int {
-    if (argc == 2 && marker_probe_enabled()) {
-        if (std::string_view{argv[1]} == "death-handshake-probe") {
-            return death_handshake_probe();
-        }
-        if (std::string_view{argv[1]} == "death-delayed-probe") {
-            return death_delayed_probe();
-        }
-        if (std::string_view{argv[1]} == "marker-probe-child") {
-            return marker_probe_child();
-        }
-        if (std::string_view{argv[1]} == "marker-probe") {
-            return marker_probe(argv[0]);
-        }
-        if (std::string_view{argv[1]} == "seat-death-probe") {
-            return seat_death_probe();
-        }
+    const auto probe = argc == 2 ? guarded_probe(argv[1], argv[0]) : std::nullopt;
+    if (probe.has_value()) {
+        return *probe;
     }
     if (!guest_only()) {
         std::cerr << "authority stage=guest_guard\n";
@@ -2210,6 +2732,14 @@ auto main(const int argc, char *const *const argv) -> int {
     if (argc == 2 && std::string_view{argv[1]} == "scope-turn-holder" && ::getuid() == 1000U &&
         ::geteuid() == 1000U) {
         return scoped_turn_holder();
+    }
+    if (argc == 7 && std::string_view{argv[1]} == "run-reverse" && ::geteuid() == 0) {
+        if (!activate_marker_channel(0U)) {
+            std::cerr << "authority stage=marker_channel\n";
+            return 1;
+        }
+        (void)std::signal(13, +[](int) {});
+        return run_reverse_supervised(argv[2], argv[3], argv[4], argv[5], argv[6]);
     }
     const auto mode = argc == 7 ? parse_run_mode(argv[1]) : std::nullopt;
     if (mode.has_value() && ::geteuid() == 0) {
@@ -2225,7 +2755,7 @@ auto main(const int argc, char *const *const argv) -> int {
     }
     std::cerr << "usage: privilege_authority_suite run|run-one|run-admission|"
                  "run-lifecycle-death|run-lifecycle-deny|run-lifecycle-implicit|run-timing|"
-                 "run-seat-loss|run-multiple|run-seat-death "
+                 "run-seat-loss|run-multiple|run-seat-death|run-reverse "
                  "<image> <enrollment> "
                  "<review> "
                  "<administrator-enrollment> <public-key-blob-file>\n";
