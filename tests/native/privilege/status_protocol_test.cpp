@@ -5,10 +5,48 @@
 #include <chrono>
 #include <cstddef>
 #include <expected>
+#include <string>
+#include <string_view>
 
 namespace privilege = omarchy::privilege;
 
 namespace {
+
+auto hex(const privilege::Bytes &input) -> std::string {
+    constexpr std::string_view digits{"0123456789abcdef"};
+    std::string result;
+    result.reserve(input.size() * 2U);
+    for (const auto byte : input) {
+        const auto value = std::to_integer<unsigned int>(byte);
+        result.push_back(digits[value >> 4U]);
+        result.push_back(digits[value & 0x0FU]);
+    }
+    return result;
+}
+
+constexpr std::string_view challenge_golden{
+    "50535401010102030405060708090a0b0c0d0e0f10"
+    "2122232425262728292a2b2c2d2e2f30"
+    "4142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f60"
+    "00000004626f6f74"
+    "0000000000000007"
+    "000000020102000000020304"
+    "000003e8"
+    "00000006fc23ac00"};
+constexpr std::string_view proof_golden{
+    "50535401020102030405060708090a0b0c0d0e0f10"
+    "2122232425262728292a2b2c2d2e2f30"
+    "4142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f60"
+    "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
+    "000000020304000003e8"};
+constexpr std::string_view outcome_golden{
+    "50535401030102030405060708090a0b0c0d0e0f10"
+    "2122232425262728292a2b2c2d2e2f30"
+    "4142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f60"
+    "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
+    "030000002a"};
+constexpr std::string_view challenge_digest_golden{
+    "7aded77c9d9241ca324878684de80cc5bda10ee749aef4b17484e45420e705d0"};
 
 auto filled_id(const unsigned char first) -> privilege::RequestId {
     privilege::RequestId result{};
@@ -92,7 +130,11 @@ auto test_roundtrip() -> bool {
     const auto first = challenge();
     const auto challenge_bytes = privilege::encode_status_challenge(first);
     if (!challenge_bytes.has_value() || challenge_bytes->size() > 512U ||
-        challenge_bytes->at(4) != std::byte{1}) {
+        hex(*challenge_bytes) != challenge_golden) {
+        return false;
+    }
+    const auto challenge_digest = privilege::status_challenge_digest(first);
+    if (!challenge_digest.has_value() || hex(challenge_digest->value) != challenge_digest_golden) {
         return false;
     }
     const auto decoded_challenge = privilege::decode_status_challenge(*challenge_bytes);
@@ -115,7 +157,7 @@ auto test_roundtrip() -> bool {
                                    ? privilege::decode_status_proof(*proof_bytes)
                                    : privilege::Result<privilege::StatusProof>{
                                          std::unexpected{privilege::Error::invalid_input}};
-    if (!proof_bytes.has_value() || proof_bytes->at(4) != std::byte{2} ||
+    if (!proof_bytes.has_value() || hex(*proof_bytes) != proof_golden ||
         !decoded_proof.has_value() || decoded_proof->request_id.value != second.request_id.value ||
         decoded_proof->route_id.value != second.route_id.value ||
         decoded_proof->target_nonce.value != second.target_nonce.value ||
@@ -138,7 +180,7 @@ auto test_roundtrip() -> bool {
             value = privilege::Finished{privilege::Signaled{.signal = 9}};
         }
         const auto encoded = privilege::encode_status_outcome(outcome(value));
-        if (!encoded.has_value() || encoded->at(4) != std::byte{3}) {
+        if (!encoded.has_value() || (status == 3 && hex(*encoded) != outcome_golden)) {
             return false;
         }
         const auto decoded = privilege::decode_status_outcome(*encoded);
@@ -185,6 +227,15 @@ auto test_rejection() -> bool {
     if (privilege::encode_status_challenge(first).has_value()) {
         return false;
     }
+    first.response_deadline = std::chrono::nanoseconds{0};
+    if (privilege::encode_status_challenge(first).has_value() ||
+        privilege::status_challenge_digest(first).has_value()) {
+        return false;
+    }
+    first.response_deadline = std::chrono::seconds{600};
+    if (!privilege::encode_status_challenge(first).has_value()) {
+        return false;
+    }
     first = challenge();
     first.target_boot_identity.value.resize(129U, std::byte{'x'});
     if (privilege::encode_status_challenge(first).has_value()) {
@@ -200,6 +251,20 @@ auto test_rejection() -> bool {
     if (privilege::encode_status_proof(second).has_value()) {
         return false;
     }
+    const auto valid_proof = privilege::encode_status_proof(proof());
+    if (!valid_proof.has_value() || privilege::decode_status_outcome(*valid_proof).has_value()) {
+        return false;
+    }
+    auto malformed_proof = *valid_proof;
+    malformed_proof.push_back(std::byte{0});
+    if (privilege::decode_status_proof(malformed_proof).has_value()) {
+        return false;
+    }
+    malformed_proof = *valid_proof;
+    malformed_proof.pop_back();
+    if (privilege::decode_status_proof(malformed_proof).has_value()) {
+        return false;
+    }
     const auto third = privilege::encode_status_outcome(outcome(privilege::Unknown{}));
     if (!third.has_value()) {
         return false;
@@ -208,6 +273,11 @@ auto test_rejection() -> bool {
     constexpr std::size_t outcome_tag_offset{4U + 1U + 16U + 16U + 32U + 32U};
     invalid_tag.at(outcome_tag_offset) = std::byte{9};
     if (privilege::decode_status_outcome(invalid_tag).has_value()) {
+        return false;
+    }
+    auto malformed_outcome = *third;
+    malformed_outcome.push_back(std::byte{0});
+    if (privilege::decode_status_outcome(malformed_outcome).has_value()) {
         return false;
     }
     if (privilege::encode_status_outcome(

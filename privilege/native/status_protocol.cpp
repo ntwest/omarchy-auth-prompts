@@ -13,6 +13,8 @@
 #include <utility>
 #include <variant>
 
+#include <openssl/evp.h>
+
 namespace omarchy::privilege {
 namespace {
 
@@ -250,6 +252,25 @@ auto decode_status_challenge(const ByteView bytes) -> Result<StatusChallenge> {
     };
     return encode_status_challenge(record).has_value() ? Result<StatusChallenge>{std::move(record)}
                                                        : Result<StatusChallenge>{invalid()};
+}
+auto status_challenge_digest(const StatusChallenge &record) -> Result<ChallengeDigest> {
+    const auto encoded = encode_status_challenge(record);
+    if (!encoded.has_value()) {
+        return std::unexpected{encoded.error()};
+    }
+    std::array<unsigned char, digest_bytes> digest{};
+    unsigned int length{};
+    if (EVP_Digest(encoded->data(), encoded->size(), digest.data(), &length, EVP_sha256(),
+                   nullptr) != 1 ||
+        length != digest_bytes) {
+        return std::unexpected{Error::unavailable};
+    }
+    ChallengeDigest result;
+    result.value.reserve(digest_bytes);
+    for (const auto byte : digest) {
+        result.value.push_back(static_cast<std::byte>(byte));
+    }
+    return result;
 }
 auto encode_status_proof(const StatusProof &record) -> Result<Bytes> {
     if (!valid_binding(record.request_id, record.route_id, record.target_nonce) ||

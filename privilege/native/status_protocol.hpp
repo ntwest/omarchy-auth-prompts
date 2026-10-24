@@ -39,6 +39,9 @@ struct StatusOutcome final {
 
 [[nodiscard]] auto encode_status_challenge(const StatusChallenge &record) -> Result<Bytes>;
 [[nodiscard]] auto decode_status_challenge(ByteView bytes) -> Result<StatusChallenge>;
+// SHA-256 of exactly the canonical encoded challenge bytes, including magic and record tag.
+[[nodiscard]] auto status_challenge_digest(const StatusChallenge &record)
+    -> Result<ChallengeDigest>;
 [[nodiscard]] auto encode_status_proof(const StatusProof &record) -> Result<Bytes>;
 [[nodiscard]] auto decode_status_proof(ByteView bytes) -> Result<StatusProof>;
 [[nodiscard]] auto encode_status_outcome(const StatusOutcome &record) -> Result<Bytes>;
