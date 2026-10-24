@@ -43,8 +43,8 @@ constexpr int marker_descriptor{3};
     struct stat metadata{};
     const int access = ::fcntl(marker_descriptor, F_GETFL);
     const int flags = ::fcntl(marker_descriptor, F_GETFD);
-    // INVARIANT: unsigned conversion preserves flag bits; negative errors are rejected
-    // before use. F_GETFD returns only FD_CLOEXEC, which fits int.
+    // INVARIANT: unsigned conversion preserves flag bits; negative errors are
+    // rejected before use. F_GETFD returns only FD_CLOEXEC, which fits int.
     const auto access_bits = static_cast<unsigned int>(access);
     const auto fd_bits = static_cast<unsigned int>(flags);
     if (access < 0 || flags < 0 || ::fstat(marker_descriptor, &metadata) != 0 ||
@@ -89,7 +89,8 @@ auto emit(const std::string_view name) -> void {
         return EXIT_FAILURE;
     }
     const int flags = ::fcntl(marker_descriptor, F_GETFD);
-    // INVARIANT: nonnegative descriptor flags preserve their bits as unsigned int.
+    // INVARIANT: nonnegative descriptor flags preserve their bits as unsigned
+    // int.
     if (flags < 0 ||
         (static_cast<unsigned int>(flags) & static_cast<unsigned int>(FD_CLOEXEC)) == 0U) {
         return EXIT_FAILURE;
@@ -183,8 +184,95 @@ enum class CrashStage { prepared, committed, executed };
         return false;
     }
     return stage == CrashStage::prepared
-               ? std::holds_alternative<privilege::NotStarted>(result->outcome)
+               ? std::holds_alternative<privilege::Unknown>(result->outcome)
                : std::holds_alternative<privilege::Committed>(result->outcome);
+}
+
+[[noreturn]] auto active_store_worker(const std::filesystem::path &root,
+                                      const privilege::RequestId &id, const int release,
+                                      const int ready) -> void {
+    (void)::close(marker_descriptor);
+    auto store = privilege::OutcomeStore::open(root);
+    const char outcome = store.has_value() && (*store)->record_prepared(id).has_value() ? 'R' : 'F';
+    if (::write(ready, &outcome, 1U) != 1) {
+        _exit(1);
+    }
+    char stop{};
+    _exit(::read(release, &stop, 1U) == 1 && stop == 'Q' ? 0 : 1);
+}
+
+[[noreturn]] auto duplicate_store_worker(const std::filesystem::path &root,
+                                         const privilege::RequestId &id) -> void {
+    (void)::close(marker_descriptor);
+    auto store = privilege::OutcomeStore::open(root);
+    const auto repeated = store.has_value()
+                              ? (*store)->record_prepared(id)
+                              : privilege::Result<void>{std::unexpected{store.error()}};
+    const bool refused = !repeated.has_value() && repeated.error() == privilege::Error::denied;
+    _exit(refused ? 0 : 1);
+}
+
+[[nodiscard]] auto exits_successfully(const privilege::ProcessId child) -> bool {
+    int status{};
+    return child > 0 && ::waitpid(child, &status, 0) == child && status == 0;
+}
+
+[[nodiscard]] auto is_unknown(const privilege::Result<privilege::ExecutionResult> &result) -> bool {
+    return result.has_value() && std::holds_alternative<privilege::Unknown>(result->outcome);
+}
+
+[[nodiscard]] auto concurrent_stores_case(const std::filesystem::path &root) -> bool {
+    std::array<int, 2> release{};
+    std::array<int, 2> ready{};
+    if (::pipe2(release.data(), O_CLOEXEC) != 0 || ::pipe2(ready.data(), O_CLOEXEC) != 0) {
+        return false;
+    }
+    const auto active_id = request(10U);
+    const auto second_id = request(11U);
+    const auto active = ::fork();
+    if (active == 0) {
+        (void)::close(release[1]);
+        (void)::close(ready[0]);
+        active_store_worker(root, active_id, release[0], ready[1]);
+    }
+    (void)::close(release[0]);
+    (void)::close(ready[1]);
+    if (active < 0) {
+        (void)::close(release[1]);
+        (void)::close(ready[0]);
+        return false;
+    }
+    char active_ready{};
+    if (::read(ready[0], &active_ready, 1U) != 1 || active_ready != 'R') {
+        (void)::close(release[1]);
+        (void)::close(ready[0]);
+        (void)::waitpid(active, nullptr, 0);
+        return false;
+    }
+    (void)::close(ready[0]);
+    auto observer = privilege::OutcomeStore::open(root);
+    const bool distinct_prepared =
+        observer.has_value() && (*observer)->record_prepared(second_id).has_value();
+    const auto active_status = observer.has_value()
+                                   ? (*observer)->query(active_id)
+                                   : privilege::Result<privilege::ExecutionResult>{
+                                         std::unexpected{privilege::Error::unavailable}};
+    const auto second_status = observer.has_value()
+                                   ? (*observer)->query(second_id)
+                                   : privilege::Result<privilege::ExecutionResult>{
+                                         std::unexpected{privilege::Error::unavailable}};
+    const auto duplicate = ::fork();
+    if (duplicate == 0) {
+        (void)::close(release[1]);
+        duplicate_store_worker(root, active_id);
+    }
+    const bool duplicate_refused = exits_successfully(duplicate);
+    const char stop{'Q'};
+    const bool released = ::write(release[1], &stop, 1U) == 1;
+    (void)::close(release[1]);
+    const bool active_exited = exits_successfully(active);
+    return distinct_prepared && duplicate_refused && released && active_exited &&
+           is_unknown(active_status) && is_unknown(second_status);
 }
 
 [[nodiscard]] auto race_case(const std::filesystem::path &root, const privilege::RequestId &id)
@@ -251,12 +339,17 @@ enum class CrashStage { prepared, committed, executed };
     const auto inherited_result = inherited.query(id);
     const auto public_result = privilege::query_outcome(id);
     const auto fresh = privilege::OutcomeStore::open(root);
-    const bool refused = !inherited_result.has_value() &&
-                         inherited_result.error() == privilege::Error::denied &&
-                         public_result.has_value() &&
-                         std::holds_alternative<privilege::Unknown>(public_result->outcome) &&
-                         !fresh.has_value() && fresh.error() == privilege::Error::unavailable;
-    const char answer = refused ? 'Y' : 'N';
+    const bool inherited_refused =
+        !inherited_result.has_value() && inherited_result.error() == privilege::Error::denied &&
+        public_result.has_value() &&
+        std::holds_alternative<privilege::Committed>(public_result->outcome);
+    const auto fresh_result = fresh.has_value()
+                                  ? (*fresh)->query(id)
+                                  : privilege::Result<privilege::ExecutionResult>{
+                                        std::unexpected{privilege::Error::unavailable}};
+    const bool published = fresh_result.has_value() &&
+                           std::holds_alternative<privilege::Committed>(fresh_result->outcome);
+    const char answer = inherited_refused && published ? 'Y' : 'N';
     _exit(::write(report, &answer, 1U) == 1 ? 0 : 3);
 }
 
@@ -292,13 +385,15 @@ enum class CrashStage { prepared, committed, executed };
 }
 
 [[nodiscard]] auto ptrace_stopped(const int status) -> bool {
-    // INVARIANT: Linux wait status is a bitfield; unsigned conversion preserves its bits.
+    // INVARIANT: Linux wait status is a bitfield; unsigned conversion preserves
+    // its bits.
     const auto raw = static_cast<unsigned int>(status);
     return (raw & 0xffU) == 0x7fU;
 }
 
 [[nodiscard]] auto ptrace_signal(const int status) -> unsigned int {
-    // INVARIANT: Linux wait status is a bitfield; unsigned conversion preserves its bits.
+    // INVARIANT: Linux wait status is a bitfield; unsigned conversion preserves
+    // its bits.
     const auto raw = static_cast<unsigned int>(status);
     return (raw >> 8U) & 0xffU;
 }
@@ -444,7 +539,7 @@ enum class CrashStage { prepared, committed, executed };
     const bool child_denied = ::waitpid(child, &status, 0) == child && status == 0;
     const auto current = (*store)->query(id);
     return child_denied && current.has_value() &&
-           std::holds_alternative<privilege::NotStarted>(current->outcome);
+           std::holds_alternative<privilege::Unknown>(current->outcome);
 }
 
 [[nodiscard]] auto lifecycle(const std::filesystem::path &root) -> bool {
@@ -461,8 +556,20 @@ enum class CrashStage { prepared, committed, executed };
         return false;
     }
     auto prepared = (*store)->query(id);
-    if (!prepared.has_value() ||
-        !std::holds_alternative<privilege::NotStarted>(prepared->outcome)) {
+    if (!prepared.has_value() || !std::holds_alternative<privilege::Unknown>(prepared->outcome)) {
+        return false;
+    }
+    const auto cancelled_id = request(12U);
+    if (!(*store)->record_prepared(cancelled_id).has_value()) {
+        return false;
+    }
+    const auto pending = (*store)->query(cancelled_id);
+    const auto cancelled = (*store)->cancel(cancelled_id);
+    const auto cancelled_status = (*store)->query(cancelled_id);
+    if (!pending.has_value() || !cancelled.has_value() || !cancelled_status.has_value() ||
+        !std::holds_alternative<privilege::Unknown>(pending->outcome) ||
+        !std::holds_alternative<privilege::NotStarted>(cancelled->outcome) ||
+        !std::holds_alternative<privilege::NotStarted>(cancelled_status->outcome)) {
         return false;
     }
     auto committed = (*store)->commit(id);
@@ -475,16 +582,11 @@ enum class CrashStage { prepared, committed, executed };
         std::holds_alternative<privilege::NotStarted>(cancellation->outcome)) {
         return false;
     }
-    store->reset();
-    auto reopened = privilege::OutcomeStore::open(root);
-    if (!reopened.has_value()) {
-        return false;
-    }
-    auto durable = (*reopened)->query(id);
+    auto durable = (*store)->query(id);
     if (!durable.has_value() || std::holds_alternative<privilege::NotStarted>(durable->outcome)) {
         return false;
     }
-    auto finished = (*reopened)->finish(id, privilege::Exited{.status = 17});
+    auto finished = (*store)->finish(id, privilege::Exited{.status = 17});
     if (!finished.has_value()) {
         return false;
     }
@@ -496,7 +598,7 @@ enum class CrashStage { prepared, committed, executed };
     if (exit == nullptr || exit->status != 17) {
         return false;
     }
-    reopened->reset();
+    store->reset();
     auto again = privilege::OutcomeStore::open(root);
     auto result = again.has_value() ? (*again)->query(id)
                                     : privilege::Result<privilege::ExecutionResult>{
@@ -525,7 +627,8 @@ enum class CrashStage { prepared, committed, executed };
     }
     const Cleanup cleanup{root};
     std::ofstream const nobackup{root / ".nobackup"};
-    if (!nobackup || !lifecycle(root) || !publication_case() || !inherited_methods_case(root)) {
+    if (!nobackup || !lifecycle(root) || !publication_case() || !inherited_methods_case(root) ||
+        !concurrent_stores_case(root)) {
         std::cerr << "outcome_stage publication failed\n";
         return false;
     }
@@ -533,7 +636,7 @@ enum class CrashStage { prepared, committed, executed };
     if (!crash_case(root, request(2U), CrashStage::prepared)) {
         return false;
     }
-    emit("crash_before_commit_is_not_started");
+    emit("crash_before_commit_is_unknown");
     if (!crash_case(root, request(3U), CrashStage::committed)) {
         return false;
     }

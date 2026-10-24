@@ -10,12 +10,12 @@
 #include <expected>
 #include <fcntl.h>
 #include <filesystem>
+#include <linux/fs.h>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
-#include <sys/file.h>
 #include <sys/random.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -43,6 +43,8 @@ struct Record final {
     RecordState state{RecordState::prepared};
     std::int32_t code{};
 };
+
+enum class Publication : std::uint8_t { create, replace };
 
 class Descriptor final {
   public:
@@ -218,7 +220,8 @@ auto write_u32(std::array<std::uint8_t, record_size> &data, const std::size_t of
     return *parsed;
 }
 
-[[nodiscard]] auto write_record(const int directory, const Record &record) -> Result<void> {
+[[nodiscard]] auto write_record(const int directory, const Record &record,
+                                const Publication publication) -> Result<void> {
     std::array<std::uint8_t, 8> nonce{};
     if (::getrandom(nonce.data(), nonce.size(), 0) != static_cast<ssize_t>(nonce.size())) {
         return std::unexpected{Error::unavailable};
@@ -253,9 +256,14 @@ auto write_u32(std::array<std::uint8_t, record_size> &data, const std::size_t of
     }
     file.reset();
     const std::string permanent = hex(record.id);
-    if (::syscall(SYS_renameat2, directory, temporary.c_str(), directory, permanent.c_str(), 0U) !=
-        0) {
+    const auto flags = publication == Publication::create ? RENAME_NOREPLACE : 0U;
+    if (::syscall(SYS_renameat2, directory, temporary.c_str(), directory, permanent.c_str(),
+                  flags) != 0) {
+        const int rename_error = errno;
         (void)::unlinkat(directory, temporary.c_str(), 0);
+        if (rename_error == EEXIST && publication == Publication::create) {
+            return std::unexpected{Error::denied};
+        }
         return std::unexpected{Error::unknown_execution_outcome};
     }
     if (::fsync(directory) != 0) {
@@ -268,6 +276,8 @@ auto write_u32(std::array<std::uint8_t, record_size> &data, const std::size_t of
     ExecutionOutcome result{Unknown{}};
     switch (record.state) {
     case RecordState::prepared:
+        result = Unknown{};
+        break;
     case RecordState::cancelled:
         result = NotStarted{};
         break;
@@ -305,9 +315,6 @@ auto OutcomeStore::open(const std::filesystem::path &root)
     if (!directory.has_value()) {
         return std::unexpected{directory.error()};
     }
-    if (::flock(directory->get(), LOCK_EX | LOCK_NB) != 0) {
-        return std::unexpected{Error::unavailable};
-    }
     auto store = std::make_unique<OutcomeStore>(VerifiedDirectory{directory->get()});
     (void)directory->release();
     return store;
@@ -321,14 +328,12 @@ auto OutcomeStore::record_prepared(const RequestId &id) -> Result<void> {
         return std::unexpected{Error::invalid_input};
     }
     const std::scoped_lock lock{mutex_};
-    auto prior = read_record(directory_descriptor_, id);
-    if (!prior.has_value()) {
-        return std::unexpected{prior.error()};
+    const auto written = write_record(directory_descriptor_, Record{.id = id}, Publication::create);
+    if (!written.has_value()) {
+        return std::unexpected{written.error()};
     }
-    if (prior->has_value()) {
-        return std::unexpected{Error::denied};
-    }
-    return write_record(directory_descriptor_, Record{.id = id});
+    const auto [unused, inserted] = owned_ids_.insert(id.value);
+    return inserted ? Result<void>{} : Result<void>{std::unexpected{Error::unavailable}};
 }
 
 auto OutcomeStore::commit(const RequestId &id) -> Result<ExecutionResult> {
@@ -339,6 +344,9 @@ auto OutcomeStore::commit(const RequestId &id) -> Result<ExecutionResult> {
         return std::unexpected{Error::invalid_input};
     }
     const std::scoped_lock lock{mutex_};
+    if (!owned_ids_.contains(id.value)) {
+        return std::unexpected{Error::denied};
+    }
     auto prior = read_record(directory_descriptor_, id);
     if (!prior.has_value() || !prior->has_value()) {
         return std::unexpected{Error::unknown_execution_outcome};
@@ -347,7 +355,7 @@ auto OutcomeStore::commit(const RequestId &id) -> Result<ExecutionResult> {
         return std::unexpected{Error::denied};
     }
     Record const next{.id = id, .state = RecordState::committed};
-    auto written = write_record(directory_descriptor_, next);
+    auto written = write_record(directory_descriptor_, next, Publication::replace);
     if (!written.has_value()) {
         return std::unexpected{written.error()};
     }
@@ -362,6 +370,9 @@ auto OutcomeStore::cancel(const RequestId &id) -> Result<ExecutionResult> {
         return std::unexpected{Error::invalid_input};
     }
     const std::scoped_lock lock{mutex_};
+    if (!owned_ids_.contains(id.value)) {
+        return std::unexpected{Error::denied};
+    }
     auto prior = read_record(directory_descriptor_, id);
     if (!prior.has_value() || !prior->has_value()) {
         return unknown(id);
@@ -370,7 +381,7 @@ auto OutcomeStore::cancel(const RequestId &id) -> Result<ExecutionResult> {
         return outcome(**prior);
     }
     Record const next{.id = id, .state = RecordState::cancelled};
-    auto written = write_record(directory_descriptor_, next);
+    auto written = write_record(directory_descriptor_, next, Publication::replace);
     if (!written.has_value()) {
         return std::unexpected{written.error()};
     }
@@ -386,6 +397,9 @@ auto OutcomeStore::finish(const RequestId &id, const TerminalStatus &status)
         return std::unexpected{Error::invalid_input};
     }
     const std::scoped_lock lock{mutex_};
+    if (!owned_ids_.contains(id.value)) {
+        return std::unexpected{Error::denied};
+    }
     auto prior = read_record(directory_descriptor_, id);
     if (!prior.has_value() || !prior->has_value()) {
         return std::unexpected{Error::unknown_execution_outcome};
@@ -407,7 +421,7 @@ auto OutcomeStore::finish(const RequestId &id, const TerminalStatus &status)
             return std::unexpected{Error::invalid_input};
         }
     }
-    auto written = write_record(directory_descriptor_, next);
+    auto written = write_record(directory_descriptor_, next, Publication::replace);
     if (!written.has_value()) {
         return std::unexpected{written.error()};
     }
@@ -432,9 +446,6 @@ auto OutcomeStore::query(const RequestId &id) -> Result<ExecutionResult> {
 auto query_outcome(const RequestId &id) -> Result<ExecutionResult> {
     auto directory = secure_directory(std::filesystem::path{production_root});
     if (!directory.has_value() || !valid_id(id)) {
-        return unknown(id);
-    }
-    if (::flock(directory->get(), LOCK_SH | LOCK_NB) != 0) {
         return unknown(id);
     }
     auto record = read_record(directory->get(), id);

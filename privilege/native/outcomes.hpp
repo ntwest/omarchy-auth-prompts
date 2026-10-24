@@ -2,9 +2,12 @@
 
 #include "types.hpp"
 
+#include <array>
+#include <cstddef>
 #include <filesystem>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <sys/types.h>
 
 namespace omarchy::privilege {
@@ -28,7 +31,8 @@ class OutcomeStore final {
     auto operator=(OutcomeStore &&) -> OutcomeStore & = delete;
     ~OutcomeStore();
 
-    // An instance belongs to the process that opened it; inherited calls return Error::denied.
+    // An instance belongs to the process that opened it. Only its own successful prepare() IDs
+    // may transition state; inherited mutating calls return Error::denied.
     [[nodiscard]] auto record_prepared(const RequestId &id) -> Result<void>;
     [[nodiscard]] auto commit(const RequestId &id) -> Result<ExecutionResult>;
     [[nodiscard]] auto cancel(const RequestId &id) -> Result<ExecutionResult>;
@@ -42,9 +46,11 @@ class OutcomeStore final {
     int directory_descriptor_;
     pid_t owner_pid_;
     std::mutex mutex_;
+    std::set<std::array<std::byte, 16>> owned_ids_;
 };
 
-// Reads only after the exclusive store owner releases its lock; an active owner yields Unknown.
+// Reads an atomically published record without taking ownership. Missing, pending, or corrupt
+// records yield Unknown so an observer cannot mistake an executor crash for nonexecution.
 [[nodiscard]] auto query_outcome(const RequestId &id) -> Result<ExecutionResult>;
 
 } // namespace omarchy::privilege
