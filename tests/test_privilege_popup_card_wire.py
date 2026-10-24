@@ -36,7 +36,9 @@ def test_popup_card_record_matches_native_puc_v1_golden_vector() -> None:
     assert card_wire.popup_admission_card_digest(record).hex() == (
         "22c01397f70cc2af23015286ec83a32f46d7c4e41fd41a4d196089ce2a071f2c"
     )
-    assert hashlib.sha256(encoded).digest() == card_wire.popup_admission_card_digest(record)
+    assert hashlib.sha256(encoded).digest() == card_wire.popup_admission_card_digest(
+        record
+    )
 
 
 def test_popup_card_record_round_trips_only_canonical_bytes() -> None:
@@ -54,6 +56,9 @@ def test_popup_card_record_round_trips_only_canonical_bytes() -> None:
         (replace(_record(), target_remaining_lifetime_ns=0), "lifetime"),
         (replace(_record(), key_fingerprint=b"SHA256:" + b"?" * 43), "fingerprint"),
         (replace(_record(), argv=(b"/usr/bin/id\x00",)), "arguments"),
+        (replace(_record(), argv=(b"/usr/bin/id", b"\xff")), "arguments"),
+        (replace(_record(), argv=(b"/usr/bin/id", b"\x1b")), "arguments"),
+        (replace(_record(), argv=(b"/usr/bin/id", b"\xc2\x80")), "arguments"),
         (replace(_record(), request_id=b"\x00" * 16), "request ID"),
     ],
 )
@@ -67,7 +72,9 @@ def test_popup_card_record_rejects_unsafe_display_or_binding_fields(
 def test_popup_card_record_rejects_noncanonical_nested_field_lengths() -> None:
     encoded = bytearray(card_wire.encode_popup_admission_card(_record()))
     requester_length_offset = 4 + 16 + 4 + 32 + 8
-    encoded[requester_length_offset : requester_length_offset + 4] = (81).to_bytes(4, "big")
+    encoded[requester_length_offset : requester_length_offset + 4] = (81).to_bytes(
+        4, "big"
+    )
 
     with pytest.raises(card_wire.PopupAdmissionCardWireError):
         card_wire.decode_popup_admission_card(bytes(encoded))

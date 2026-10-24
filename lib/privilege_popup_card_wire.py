@@ -55,7 +55,9 @@ class _Reader:
 
     def take(self, count: int) -> bytes:
         if count < 0 or count > len(self._contents) - self._offset:
-            raise PopupAdmissionCardWireError("popup card record ended before a required field")
+            raise PopupAdmissionCardWireError(
+                "popup card record ended before a required field"
+            )
         end = self._offset + count
         result = self._contents[self._offset : end]
         self._offset = end
@@ -124,7 +126,9 @@ def _lifetime(value: object) -> int:
 
 
 def _argv(value: tuple[bytes, ...]) -> tuple[bytes, ...]:
-    if type(value) is not tuple or any(type(argument) is not bytes for argument in value):
+    if type(value) is not tuple or any(
+        type(argument) is not bytes for argument in value
+    ):
         raise PopupAdmissionCardWireError("popup card arguments are invalid")
     if not 1 <= len(value) <= _MAX_ARGUMENTS:
         raise PopupAdmissionCardWireError("popup card arguments are invalid")
@@ -132,6 +136,18 @@ def _argv(value: tuple[bytes, ...]) -> tuple[bytes, ...]:
         raise PopupAdmissionCardWireError("popup card arguments are invalid")
     if any(b"\0" in argument for argument in value):
         raise PopupAdmissionCardWireError("popup card arguments are invalid")
+    for argument in value:
+        try:
+            decoded = argument.decode("utf-8")
+        except UnicodeDecodeError as error:
+            raise PopupAdmissionCardWireError(
+                "popup card arguments are invalid"
+            ) from error
+        if any(
+            ord(character) < 0x20 or 0x7F <= ord(character) <= 0x9F
+            for character in decoded
+        ):
+            raise PopupAdmissionCardWireError("popup card arguments are invalid")
     if sum(len(argument) for argument in value) > _MAX_AGGREGATE_ARGUMENT_BYTES:
         raise PopupAdmissionCardWireError("popup card arguments are invalid")
     return value
@@ -141,7 +157,9 @@ def _validated(value: object) -> PopupAdmissionCardRecord:
     if not isinstance(value, PopupAdmissionCardRecord):
         raise PopupAdmissionCardWireError("popup card record type is invalid")
     return PopupAdmissionCardRecord(
-        request_id=_identifier(value.request_id, size=_REQUEST_ID_BYTES, label="request ID"),
+        request_id=_identifier(
+            value.request_id, size=_REQUEST_ID_BYTES, label="request ID"
+        ),
         target_boot_identity=_identifier(
             value.target_boot_identity,
             size=_BOOT_IDENTITY_BYTES,
@@ -214,15 +232,20 @@ def decode_popup_admission_card(value: object) -> PopupAdmissionCardRecord:
     labels = tuple(
         reader.field(maximum=_MAX_LABEL_BYTES, label="label") for _ in range(3)
     )
-    requesting_account = reader.field(maximum=_MAX_LABEL_BYTES, label="requesting account")
-    execution_account = reader.field(maximum=_MAX_LABEL_BYTES, label="execution account")
+    requesting_account = reader.field(
+        maximum=_MAX_LABEL_BYTES, label="requesting account"
+    )
+    execution_account = reader.field(
+        maximum=_MAX_LABEL_BYTES, label="execution account"
+    )
     selected_key_label = reader.field(maximum=4, label="selected key")
     key_fingerprint = reader.field(maximum=_FINGERPRINT_BYTES, label="fingerprint")
     count = reader.u32()
     if not 1 <= count <= _MAX_ARGUMENTS:
         raise PopupAdmissionCardWireError("popup card argument count is invalid")
     argv = tuple(
-        reader.field(maximum=_MAX_ARGUMENT_BYTES, label="argument") for _ in range(count)
+        reader.field(maximum=_MAX_ARGUMENT_BYTES, label="argument")
+        for _ in range(count)
     )
     if not reader.done():
         raise PopupAdmissionCardWireError("popup card record has trailing bytes")
