@@ -1274,12 +1274,25 @@ enum class CrashStage { prepared, committed, executed };
     }
     const Cleanup cleanup{root};
     std::ofstream const nobackup{root / ".nobackup"};
-    if (!nobackup || !lifecycle(root) || !owner_persistence_case(root) || !publication_case() ||
-        !inherited_methods_case(root) || !concurrent_stores_case(root) || !retention_case(root) ||
-        !committed_child_retention_case(root) || !pid_reuse_retention_case(root) ||
-        !missing_proc_retention_case(root) || !cross_boot_clock_uncertainty_case(root) ||
-        !zero_boot_identity_case(root) || !cross_boot_rollback_case(root)) {
-        std::cerr << "outcome_stage publication failed\n";
+    const auto require = [](const bool passed, const std::string_view stage) -> bool {
+        if (!passed) {
+            std::cerr << "outcome_stage " << stage << " failed\n";
+        }
+        return passed;
+    };
+    if (!require(static_cast<bool>(nobackup), "nobackup") ||
+        !require(lifecycle(root), "lifecycle") ||
+        !require(owner_persistence_case(root), "owner_persistence") ||
+        !require(publication_case(), "publication") ||
+        !require(inherited_methods_case(root), "inherited_methods") ||
+        !require(concurrent_stores_case(root), "concurrent_stores") ||
+        !require(retention_case(root), "retention") ||
+        !require(committed_child_retention_case(root), "committed_child_retention") ||
+        !require(pid_reuse_retention_case(root), "pid_reuse_retention") ||
+        !require(missing_proc_retention_case(root), "missing_proc_retention") ||
+        !require(cross_boot_clock_uncertainty_case(root), "cross_boot_clock_uncertainty") ||
+        !require(zero_boot_identity_case(root), "zero_boot_identity") ||
+        !require(cross_boot_rollback_case(root), "cross_boot_rollback")) {
         return false;
     }
     emit("committed_result_never_becomes_not_started");
