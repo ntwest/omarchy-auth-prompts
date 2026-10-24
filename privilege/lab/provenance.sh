@@ -18,6 +18,7 @@ policy_input_paths=(
     "privilege/native/policy_image.cpp"
     "privilege/native/policy_image.hpp"
     "privilege/native/types.hpp"
+    "tests/privilege_lab.py"
     ".privilege-build/native/privilege_policy_suite"
     ".privilege-build/native/privilege_pending_auth_agent"
 )

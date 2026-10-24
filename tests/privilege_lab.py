@@ -9,6 +9,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
@@ -856,6 +857,16 @@ class SuiteSnapshot:
     seed_iso_sha256: str
 
 
+@dataclass(frozen=True, slots=True)
+class FrozenProofRun:
+    """The exact source and artifact bytes shared by every mini-suite."""
+
+    revision: str
+    inputs: tuple[ProofSuiteInputs, ...]
+    source_hashes: dict[str, str]
+    locked_artifacts: dict[str, str]
+
+
 def _safe_manifest_name(name: str) -> bool:
     return (
         name != ""
@@ -1255,7 +1266,7 @@ def _current_provenance_inputs(repository: Path, suite: str) -> ProofSuiteInputs
 def _required_composite_inputs(inputs: ProofSuiteInputs) -> None:
     common = {
         "privilege/lab/guest-run.sh", "privilege/lab/run.sh", "privilege/lab/prepare.sh",
-        "privilege/lab/provenance.sh", _REVIEWED_ARTIFACT_LOCK,
+        "privilege/lab/provenance.sh", "tests/privilege_lab.py", _REVIEWED_ARTIFACT_LOCK,
     }
     source = set(inputs.source_paths)
     seed = set(inputs.seed_paths)
@@ -1417,3 +1428,172 @@ def validate_composite_proof(repository: Path, frozen_revision: str) -> Composit
             raise ValidationError(f"source changed during composite validation: {name}")
     _frozen_revision(repository, revision)
     return CompositeProof(revision, tuple(snapshots), _authority_coverage(tuple(snapshots)), common)
+
+
+def _head_revision(repository: Path) -> str:
+    try:
+        result = subprocess.run(
+            ["git", "rev-parse", "HEAD"], cwd=repository,
+            capture_output=True, check=False, text=True, timeout=10,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise ValidationError("proof source revision is unavailable") from exc
+    revision = result.stdout.strip()
+    if result.returncode != 0 or re.fullmatch(r"[0-9a-f]{40}", revision) is None:
+        raise ValidationError("proof source revision is invalid")
+    return revision
+
+
+def _capture_frozen_proof(repository: Path) -> FrozenProofRun:
+    revision = _frozen_revision(repository, _head_revision(repository))
+    inputs = tuple(_current_provenance_inputs(repository, suite) for suite in _COMPOSITE_SUITES)
+    locked = validate_artifact_lock(repository, inputs)
+    if (
+        locked.get(".privilege-build/crypto/review18-production/privilege-verify")
+        != _PRODUCTION_VERIFIER_SHA256
+        or locked.get(".privilege-build/crypto/review17-proof/privilege-sign")
+        != _PROOF_SIGNER_SHA256
+    ):
+        raise ValidationError("proof helper differs from reviewed artifact")
+    source_hashes: dict[str, str] = {}
+    for inputs_for_suite in inputs:
+        for name in inputs_for_suite.source_paths:
+            if name in source_hashes:
+                continue
+            path = repository / name
+            if not _is_regular_file(path):
+                raise ValidationError(f"proof source is missing: {name}")
+            source_hashes[name] = _digest(path)
+    _frozen_revision(repository, revision)
+    return FrozenProofRun(revision, inputs, source_hashes, locked)
+
+
+def _verify_frozen_proof(repository: Path, frozen: FrozenProofRun) -> None:
+    _frozen_revision(repository, frozen.revision)
+    current = tuple(_current_provenance_inputs(repository, suite) for suite in _COMPOSITE_SUITES)
+    if current != frozen.inputs:
+        raise ValidationError("proof source closure changed during proof")
+    if validate_artifact_lock(repository, current) != frozen.locked_artifacts:
+        raise ValidationError("reviewed artifact lock changed during proof")
+    for name, digest in frozen.source_hashes.items():
+        path = repository / name
+        if not _is_regular_file(path) or _digest(path) != digest:
+            raise ValidationError(f"source changed during proof: {name}")
+
+
+def _proof_archive(repository: Path) -> Path:
+    reports = repository / ".privilege-build/reports"
+    reports.mkdir(mode=0o700, parents=True, exist_ok=True)
+    (reports / ".nobackup").touch()
+    history = reports / "proof-history"
+    history.mkdir(mode=0o700, exist_ok=True)
+    (history / ".nobackup").touch()
+    archive = Path(tempfile.mkdtemp(prefix="run-", dir=history))
+    (archive / ".nobackup").touch()
+    return archive
+
+
+def _archive_proof_output(path: Path, archive: Path) -> None:
+    if not path.exists() and not path.is_symlink():
+        return
+    if not _is_regular_file(path):
+        raise ValidationError(f"saved proof output is not a regular file: {path.name}")
+    destination = archive / path.parent.name
+    destination.mkdir(mode=0o700, exist_ok=True)
+    (destination / ".nobackup").touch()
+    path.rename(destination / path.name)
+
+
+def _archive_suite_outputs(repository: Path, archive: Path, suite: str) -> None:
+    build = repository / ".privilege-build"
+    for path in (
+        build / "reports" / f"{suite}.json",
+        build / "reports" / f"{suite}-inputs.sha256",
+        build / "reports" / f"{suite}-seed.sha256",
+        build / "serial" / f"{suite}.log",
+        build / "seed" / f"{suite}.iso",
+    ):
+        _archive_proof_output(path, archive)
+    if suite == "policy":
+        _archive_proof_output(build / "serial/policy-after-reboot.log", archive)
+
+
+def _publish_composite(repository: Path, composite: CompositeProof) -> Path:
+    reports = repository / ".privilege-build/reports"
+    output = reports / "proof.json"
+    body = composite.to_json()
+    if len(body.encode("utf-8")) > MAX_REPORT_BYTES:
+        raise ValidationError("composite report exceeds the bounded schema")
+    temporary: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", prefix=".proof-", suffix=".tmp",
+            dir=reports, delete=False,
+        ) as destination:
+            temporary = Path(destination.name)
+            destination.write(body)
+            destination.flush()
+            os.fsync(destination.fileno())
+        temporary.chmod(0o600)
+        temporary.replace(output)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+    return output
+
+
+def run_sequential_proof(repository: Path, transport: LabTransport) -> Path:
+    """Run the thirteen offline mini-suites once under one frozen source closure."""
+    if os.environ.get("OMARCHY_PRIVILEGE_LAB") != "1":
+        raise LabExecutionError("proof runner requires OMARCHY_PRIVILEGE_LAB=1")
+    archive = _proof_archive(repository)
+    output = repository / ".privilege-build/reports/proof.json"
+    _archive_proof_output(output, archive)
+    published = False
+    try:
+        frozen = _capture_frozen_proof(repository)
+        snapshots: list[SuiteSnapshot] = []
+        for inputs in frozen.inputs:
+            suite = inputs.suite
+            _verify_frozen_proof(repository, frozen)
+            _archive_suite_outputs(repository, archive, suite)
+            report = transport.run_suite(suite)
+            expected = repository / ".privilege-build/reports" / f"{suite}.json"
+            if report != expected or not _is_regular_file(expected):
+                raise LabExecutionError(f"missing fresh suite report: {suite}")
+            _verify_frozen_proof(repository, frozen)
+            snapshot = validate_suite_snapshot(repository, inputs)
+            if snapshot.suite != suite or frozenset(snapshot.checks) != _SUITE_CHECKS[suite]:
+                raise ValidationError(f"suite check set differs from frozen contract: {suite}")
+            snapshots.append(snapshot)
+        _verify_frozen_proof(repository, frozen)
+        composite = validate_composite_proof(repository, frozen.revision)
+        if composite.source_revision != frozen.revision or composite.suites != tuple(snapshots):
+            raise ValidationError("composite differs from the sequential guest snapshots")
+        _verify_frozen_proof(repository, frozen)
+        _publish_composite(repository, composite)
+        published = True
+        _verify_frozen_proof(repository, frozen)
+        return output
+    except (LabExecutionError, ValidationError, OSError):
+        if published:
+            output.unlink(missing_ok=True)
+        raise
+
+
+def _main(arguments: Sequence[str]) -> int:
+    if len(arguments) != 3 or arguments[1] != "run-proof":
+        print("usage: privilege_lab.py run-proof <repository>", file=sys.stderr)
+        return 64
+    repository = Path(arguments[2]).resolve()
+    try:
+        report = run_sequential_proof(repository, ShellLabTransport(repository))
+    except (LabExecutionError, ValidationError, OSError) as exc:
+        print(f"offline proof stopped: {exc}", file=sys.stderr)
+        return 70
+    print(report)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(_main(sys.argv))

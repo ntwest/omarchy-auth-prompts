@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import shutil
 import subprocess
 from pathlib import Path
 
+import privilege_lab as lab
 import pytest
 from privilege_lab import (
     AUTHORITY_REQUIRED_CHECKS,
@@ -643,3 +645,164 @@ def test_crypto_snapshot_rejects_login_prefix_then_accepts_clean_relay(tmp_path:
         "OMARCHY_PRIVILEGE_LAB crypto_console_sync\r\n" + clean_begin,
     ))
     assert validate_suite_snapshot(repo, spec).suite == "crypto"
+
+
+def _proof_run_fixture(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Path]:
+    repository = tmp_path / "proof-repo"
+    reports = repository / ".privilege-build/reports"
+    reports.mkdir(parents=True)
+    (reports / ".nobackup").touch()
+    source = repository / "proof-source"
+    source.write_bytes(b"reviewed-source")
+    inputs = tuple(ProofSuiteInputs(suite, ("proof-source",), (), ()) for suite in COMPOSITE_SUITES)
+    frozen = lab.FrozenProofRun(
+        "a" * 40, inputs, {"proof-source": _hash(source)}, {"reviewed": "0" * 64},
+    )
+    snapshots = tuple(
+        SuiteSnapshot(
+            suite, tuple(sorted(COMPOSITE_SUITE_CHECKS[suite])),
+            "0" * 64, "1" * 64, "2" * 64, "3" * 64,
+        )
+        for suite in COMPOSITE_SUITES
+    )
+    composite = CompositeProof(
+        "a" * 40, snapshots, authority_coverage(snapshots),
+        dict.fromkeys((
+            "image_sha256", "guest_source_sha256", "qemu_sha256",
+            "qemu_package_sha256", "polkit_package_sha256", "polkit_package_signer",
+        ), "0" * 64),
+    )
+
+    def verify_suite(repo: Path, suite_inputs: ProofSuiteInputs) -> SuiteSnapshot:
+        report = json.loads((repo / ".privilege-build/reports" / f"{suite_inputs.suite}.json").read_text())
+        if report != {"passed": True, "seed": "reviewed"}:
+            raise ValidationError("substituted suite report")
+        return snapshots[COMPOSITE_SUITES.index(suite_inputs.suite)]
+
+    def finish(repo: Path, revision: str) -> CompositeProof:
+        if revision != frozen.revision or any(
+            not (repo / ".privilege-build/reports" / f"{suite}.json").is_file()
+            for suite in COMPOSITE_SUITES
+        ):
+            raise ValidationError("skipped suite")
+        return composite
+
+    def capture(_repo: Path) -> lab.FrozenProofRun:
+        return frozen
+
+    def frozen_revision(_repo: Path, revision: str) -> str:
+        return revision
+
+    def provenance(_repo: Path, suite: str) -> ProofSuiteInputs:
+        return inputs[COMPOSITE_SUITES.index(suite)]
+
+    def artifact_lock(_repo: Path, _inputs: tuple[ProofSuiteInputs, ...]) -> dict[str, str]:
+        return frozen.locked_artifacts
+
+    monkeypatch.setenv("OMARCHY_PRIVILEGE_LAB", "1")
+    monkeypatch.setattr(lab, "_capture_frozen_proof", capture)
+    monkeypatch.setattr(lab, "_frozen_revision", frozen_revision)
+    monkeypatch.setattr(lab, "_current_provenance_inputs", provenance)
+    monkeypatch.setattr(lab, "validate_artifact_lock", artifact_lock)
+    monkeypatch.setattr(lab, "validate_suite_snapshot", verify_suite)
+    monkeypatch.setattr(lab, "validate_composite_proof", finish)
+    return repository, source
+
+
+class _ProofTransport:
+    def __init__(self, repository: Path, source: Path, *, behavior: str = "pass", at: str = "") -> None:
+        self.repository: Path = repository
+        self.source: Path = source
+        self.behavior: str = behavior
+        self.at: str = at
+        self.calls: list[str] = []
+
+    def run_suite(self, name: str) -> Path:
+        self.calls.append(name)
+        report = self.repository / ".privilege-build/reports" / f"{name}.json"
+        if name == self.at and self.behavior == "failed":
+            raise lab.LabExecutionError("guest suite failed")
+        if name == self.at and self.behavior == "omitted":
+            return report
+        payload = {"passed": name != self.at or self.behavior != "failed-report", "seed": "reviewed"}
+        if name == self.at and self.behavior == "substituted":
+            payload["seed"] = "substituted"
+        report.write_text(json.dumps(payload))
+        if name == self.at and self.behavior == "drift":
+            self.source.write_bytes(b"changed-during-proof")
+        return report
+
+
+def test_proof_runner_emits_aggregate_only_after_all_suites(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    repository, source = _proof_run_fixture(tmp_path, monkeypatch)
+    transport = _ProofTransport(repository, source)
+    aggregate = lab.run_sequential_proof(repository, transport)
+    assert transport.calls == list(COMPOSITE_SUITES)
+    assert aggregate == repository / ".privilege-build/reports/proof.json"
+    assert json.loads(aggregate.read_text())["kind"] == "composite-small-suites"
+
+
+@pytest.mark.parametrize(
+    ("behavior", "at", "message"),
+    [
+        ("omitted", "scope", "missing fresh suite report"),
+        ("failed", "crypto", "guest suite failed"),
+        ("failed-report", "authority-one", "substituted suite report"),
+        ("substituted", "authority-one", "substituted suite report"),
+        ("drift", "policy", "source changed during proof"),
+    ],
+)
+def test_proof_runner_stops_on_partial_or_changed_suite(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, behavior: str, at: str, message: str,
+) -> None:
+    repository, source = _proof_run_fixture(tmp_path, monkeypatch)
+    aggregate = repository / ".privilege-build/reports/proof.json"
+    aggregate.write_text("stale aggregate")
+    transport = _ProofTransport(repository, source, behavior=behavior, at=at)
+    with pytest.raises((lab.LabExecutionError, ValidationError), match=message):
+        lab.run_sequential_proof(repository, transport)
+    assert not aggregate.exists()
+    assert transport.calls == list(COMPOSITE_SUITES[: COMPOSITE_SUITES.index(at) + 1])
+
+
+def test_proof_runner_refuses_stale_report_left_by_skipped_suite(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repository, source = _proof_run_fixture(tmp_path, monkeypatch)
+    stale = repository / ".privilege-build/reports/policy.json"
+    stale.write_text('{"passed":true,"seed":"reviewed"}')
+    transport = _ProofTransport(repository, source, behavior="omitted", at="policy")
+    with pytest.raises(lab.LabExecutionError, match="missing fresh suite report"):
+        lab.run_sequential_proof(repository, transport)
+    assert transport.calls == ["policy"]
+    assert not stale.exists()
+    assert not (repository / ".privilege-build/reports/proof.json").exists()
+
+
+def test_proof_runner_checks_reviewed_lock_before_first_suite(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repository, source = _proof_run_fixture(tmp_path, monkeypatch)
+    transport = _ProofTransport(repository, source)
+
+    def refuse_lock(_repo: Path) -> lab.FrozenProofRun:
+        raise ValidationError("reviewed artifact lock differs")
+
+    monkeypatch.setattr(lab, "_capture_frozen_proof", refuse_lock)
+    with pytest.raises(ValidationError, match="reviewed artifact lock"):
+        lab.run_sequential_proof(repository, transport)
+    assert transport.calls == []
+    assert not (repository / ".privilege-build/reports/proof.json").exists()
+
+
+def test_proof_shell_entry_requires_explicit_opt_in() -> None:
+    repository = Path(__file__).resolve().parent.parent
+    environment = dict(os.environ)
+    environment.pop("OMARCHY_PRIVILEGE_LAB", None)
+    environment["SUITE"] = "proof"
+    result = subprocess.run(
+        ["bash", str(repository / "privilege/lab/run.sh")],
+        cwd=repository, env=environment, capture_output=True, check=False, text=True,
+    )
+    assert result.returncode == 69
+    assert "set OMARCHY_PRIVILEGE_LAB=1" in result.stderr

@@ -2,8 +2,8 @@
 # Boot one proof suite from a prepared disposable overlay with networking disabled.
 set -euo pipefail
 
-suite=${1:-bootstrap}
-if [[ $suite != bootstrap && $suite != policy && $suite != crypto && $suite != scope && $suite != scope-attacks && $suite != authority && $suite != authority-one && $suite != authority-callbacks && $suite != authority-admission && $suite != authority-lifecycle && $suite != authority-timing && $suite != authority-seat-loss && $suite != authority-multiple && $suite != authority-seat-death && $suite != authority-reverse ]]; then
+suite=${1:-${SUITE:-bootstrap}}
+if [[ $suite != bootstrap && $suite != proof && $suite != policy && $suite != crypto && $suite != scope && $suite != scope-attacks && $suite != authority && $suite != authority-one && $suite != authority-callbacks && $suite != authority-admission && $suite != authority-lifecycle && $suite != authority-timing && $suite != authority-seat-loss && $suite != authority-multiple && $suite != authority-seat-death && $suite != authority-reverse ]]; then
     printf 'unsupported privilege lab suite: %s\n' "$suite" >&2
     exit 64
 fi
@@ -13,6 +13,9 @@ if [[ ${OMARCHY_PRIVILEGE_LAB:-} != 1 ]]; then
 fi
 
 repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd -P)
+if [[ $suite == proof ]]; then
+    exec /usr/bin/python3 -I "$repo/tests/privilege_lab.py" run-proof "$repo"
+fi
 lab="$repo/privilege/lab"
 build="$repo/.privilege-build"
 # shellcheck source=privilege/lab/provenance.sh
