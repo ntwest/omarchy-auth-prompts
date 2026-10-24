@@ -1,6 +1,18 @@
 pragma Singleton
 import QtQuick
 QtObject {
-    property QtObject polkit: QtObject { property color background: "#101315"; property color text: "#e6e9eb" }
-    function pick(key, fallback) { return fallback }
+    property string remoteOverride: ""
+    property string sshOverride: ""
+    property QtObject polkit: QtObject {
+        property color background: "#101315"
+        property color text: "#e6e9eb"
+        property color accent: "#e68e0d"
+    }
+    function pick(key, fallback) {
+        if (key === "remote-privilege.accent" && remoteOverride)
+            return remoteOverride
+        if (key === "ssh-askpass.accent" && sshOverride)
+            return sshOverride
+        return fallback
+    }
 }

@@ -17,13 +17,67 @@ Item {
     readonly property bool pinPhase: details !== null && ["approval", "pin", "retry"].indexOf(details.phase) !== -1
     readonly property bool canApprove: pinPhase && !details.preview && !submitted
     readonly property bool canCancel: details !== null && !details.preview
-    property color accent: Commons.Color.pick("remote-privilege.accent", "#e6a23c")
     property color background: Commons.Color.polkit.background
     property color foreground: Commons.Color.polkit.text
+    property color preferredAccent: Commons.Color.pick("remote-privilege.accent", "#e6a23c")
+    property color preferredSshAccent: {
+        var override = Commons.Color.pick("ssh-askpass.accent", "")
+        if (override)
+            return override
+        var local = Commons.Color.polkit.accent
+        if (local.hslSaturation < 0.2)
+            return "#3fa7d6"
+        return Qt.hsla((local.hslHue + 0.5) % 1, Math.min(local.hslSaturation, 0.85),
+            Math.min(Math.max(local.hslLightness, 0.58), 0.72), 1)
+    }
+    readonly property color sshAccent: selectAccent(preferredSshAccent, [Commons.Color.polkit.accent])
+    property color accent: selectAccent(preferredAccent, [Commons.Color.polkit.accent, sshAccent])
     property string fontFamily: Commons.Style.font.menuFamily
 
     signal approveRequested(string pin)
     signal cancelRequested
+
+    function linearChannel(value) {
+        return value <= 0.04045 ? value / 12.92 : Math.pow((value + 0.055) / 1.055, 2.4)
+    }
+
+    function luminance(value) {
+        return 0.2126 * linearChannel(value.r) + 0.7152 * linearChannel(value.g) +
+            0.0722 * linearChannel(value.b)
+    }
+
+    function contrast(first, second) {
+        var a = luminance(first)
+        var b = luminance(second)
+        return (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05)
+    }
+
+    function colorDistance(first, second) {
+        return Math.hypot(first.r - second.r, first.g - second.g, first.b - second.b)
+    }
+
+    function selectAccent(preferred, exclusions) {
+        var choices = [preferred, Qt.rgba(0.25, 0.65, 0.84, 1), Qt.rgba(0.67, 0.40, 0.81, 1),
+            Qt.rgba(0.91, 0.63, 0.24, 1), Qt.rgba(0.13, 0.45, 0.52, 1),
+            Qt.rgba(0.39, 0.23, 0.52, 1)]
+        var best = choices[0]
+        var bestScore = -1
+        for (var index = 0; index < choices.length; index++) {
+            var candidate = choices[index]
+            var readability = contrast(candidate, background)
+            var separation = 2
+            for (var other = 0; other < exclusions.length; other++)
+                separation = Math.min(separation, colorDistance(candidate, exclusions[other]))
+            if (candidate.a >= 0.9 && readability >= 3 && separation >= 0.28)
+                return candidate
+            var score = Math.min(candidate.a / 0.9, readability / 3, separation / 0.28)
+            if (score > bestScore) {
+                best = candidate
+                bestScore = score
+            }
+        }
+        return best
+    }
 
     onPayloadChanged: {
         var current = payload || ({});

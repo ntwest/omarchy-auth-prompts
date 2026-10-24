@@ -8,3 +8,6 @@ touch .privilege-build/ui-preview/.nobackup
 QT_QPA_PLATFORM=offscreen QT_QUICK_BACKEND=software \
   qml6 -I tests/fixtures/privilege-card-preview \
   tests/fixtures/privilege-card-preview/EndPreview.qml
+QT_QPA_PLATFORM=offscreen QT_QUICK_BACKEND=software \
+  qml6 -I tests/fixtures/privilege-card-preview \
+  tests/fixtures/privilege-card-preview/AccentProbe.qml

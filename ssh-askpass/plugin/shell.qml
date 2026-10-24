@@ -37,10 +37,10 @@ Item {
 
   property string fontFamily: Style.font.menuFamily
   // Same surfaces as the polkit dialog, but its own accent, so a remote SSH login never looks
-  // like a local root prompt: the polkit accent's opposite hue (it follows the theme), kept light
-  // enough for the dark label text. Grey themes have no hue to turn, so they get a fixed blue.
+  // like a local root prompt: the polkit accent's opposite hue follows the theme. Grey themes
+  // use blue. A colliding or low-contrast theme override selects another visible accent.
   // Override with [ssh-askpass] accent / border in shell.toml.
-  property color accent: {
+  property color preferredAccent: {
     var override = Color.pick("ssh-askpass.accent", "")
     if (override) return override
     var a = Color.polkit.accent
@@ -49,6 +49,7 @@ Item {
   }
   property color background: Color.polkit.background
   property color foreground: Color.polkit.text
+  property color accent: selectAccent(preferredAccent, [Color.polkit.accent])
   property var borderSpec: Border.surfaceSpec("ssh-askpass", "border", accent, Math.max(1, Style.space(2)), "border-alpha")
   property color scrim: Color.polkit.scrim
   readonly property int cornerRadius: Style.cornerRadius
@@ -117,11 +118,10 @@ Item {
   readonly property string securityKeyGlyph: glyphFromSetting(Color.shellValues["polkit.security-key-icon"], "U+F43D")
   // Always shown (unlike polkit's optional hint): say what the touch is for.
   readonly property string touchHint: AskpassModel.keyHint(waiting, keyCount, bio)
-  // Two card sizes only, as in the polkit dialog: a square that frames the key, and a wide input
-  // card (room for a long passphrase; longer input scrolls). Everything else the card says goes
-  // in the message box under it.
+  // Keep the action control below the complete route and approval context, like the remote
+  // privilege card. The control still uses the polkit-sized key square or a wide input field.
   readonly property int cardHeight: fieldHeight + contentMargin * 2
-  readonly property int inputCardWidth: Math.min(Style.space(460), panel.width - Style.gapsOut * 2)
+  readonly property int inputCardWidth: Math.min(Style.space(540), panel.width - Style.gapsOut * 2)
   readonly property int cardWidth: keyView ? cardHeight : inputCardWidth
   // Whether the question fits the field, measured with the field's font against its width (the
   // input card's width less its margins and the padlock column).
@@ -133,6 +133,15 @@ Item {
                                                               finger: fingerNoteShown ? fingerInfo : null,
                                                               pin: pinNoteShown ? pinInfo : null,
                                                               detail: promptDetail, queue: queueText, seatDetails: seatDetails, requestingMachine: requestingMachine})
+  readonly property var displayMessages: {
+    var rows = messages.slice()
+    if (seatDetails && rows.length >= 4 && rows[0].level === "route" &&
+        String(rows[2].text).startsWith("Submitted description: ")) {
+      var seatRow = rows.splice(1, 1)[0]
+      rows.splice(2, 0, seatRow)
+    }
+    return rows
+  }
 
   function glyphFromSetting(value, fallback) {
     var s = String(value || "").trim()
@@ -144,6 +153,49 @@ Item {
       return s
     }
     return fallback ? glyphFromSetting(fallback) : ""
+  }
+
+  function linearChannel(value) {
+    return value <= 0.04045 ? value / 12.92 : Math.pow((value + 0.055) / 1.055, 2.4)
+  }
+
+  function luminance(value) {
+    return 0.2126 * linearChannel(value.r) + 0.7152 * linearChannel(value.g) +
+           0.0722 * linearChannel(value.b)
+  }
+
+  function contrast(first, second) {
+    var a = luminance(first)
+    var b = luminance(second)
+    return (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05)
+  }
+
+  function colorDistance(first, second) {
+    return Math.hypot(first.r - second.r, first.g - second.g, first.b - second.b)
+  }
+
+  function selectAccent(preferred, exclusions) {
+    var choices = [preferred, Qt.rgba(0.25, 0.65, 0.84, 1), Qt.rgba(0.67, 0.40, 0.81, 1),
+                   Qt.rgba(0.91, 0.63, 0.24, 1), Qt.rgba(0.13, 0.45, 0.52, 1),
+                   Qt.rgba(0.39, 0.23, 0.52, 1)]
+    var best = choices[0]
+    var bestScore = -1
+    for (var index = 0; index < choices.length; index++) {
+      var candidate = choices[index]
+      var readability = contrast(candidate, background)
+      var separation = 2
+      for (var other = 0; other < exclusions.length; other++)
+        separation = Math.min(separation, colorDistance(candidate, exclusions[other]))
+      if (candidate.a >= 0.9 && readability >= 3 && separation >= 0.28) return candidate
+      var score = Math.min(candidate.a / 0.9, readability / 3, separation / 0.28)
+      if (score > bestScore) { best = candidate; bestScore = score }
+    }
+    return best
+  }
+
+  function accentTextColor(fill) {
+    return contrast(Qt.rgba(20 / 255, 20 / 255, 20 / 255, 1), fill) >=
+           contrast(Qt.rgba(1, 1, 1, 1), fill) ? "#141414" : "#ffffff"
   }
 
   // Keeps line breaks (a host-key question's lines); drops carriage returns.
@@ -353,6 +405,8 @@ Item {
       height: root.cardHeight
       radius: root.cornerRadius
       anchors.centerIn: parent
+      anchors.verticalCenterOffset: (Style.space(38) + (root.rootLogin ? Style.space(38) : 0) +
+                                     (contextCard.visible ? contextCard.height + Style.space(8) : 0)) / 2
       color: root.background
       borderSpec: root.borderSpec
       padding: root.contentMargin
@@ -483,10 +537,10 @@ Item {
       width: Math.min(labelTextItem.implicitWidth + Style.space(24), panel.width - Style.gapsOut * 2)
       height: Style.space(28)
       anchors.horizontalCenter: card.horizontalCenter
-      anchors.bottom: root.rootLogin ? rootWarningBox.top : card.top
+      anchors.bottom: root.rootLogin ? rootWarningBox.top : contextCard.visible ? contextCard.top : card.top
       anchors.bottomMargin: Style.space(root.rootLogin ? 6 : 10)
       radius: root.cornerRadius
-      // Reversed, like the root warning: the dialog's accent as the fill, near-black text.
+      // Reversed, like the root warning: the dialog's accent as the fill.
       color: root.labelReversed ? root.accent : root.background
 
       Text {
@@ -496,8 +550,8 @@ Item {
         anchors.leftMargin: Style.space(12)
         anchors.rightMargin: Style.space(12)
         text: root.labelText()
-        // Near-black, not the theme background: light themes would put light text on the fill.
-        color: root.labelReversed ? "#141414" : root.accent
+        // Choose dark or light text by measured contrast with the accent fill.
+        color: root.labelReversed ? root.accentTextColor(root.accent) : root.accent
         font.bold: root.labelReversed
         font.family: root.fontFamily
         font.pixelSize: Style.font.bodySmall
@@ -507,51 +561,75 @@ Item {
       }
     }
 
-    // Messages under the card, on their own background: the touch or waiting line, PIN tries, the
-    // prompt's detail (host, fingerprint, key file, a long question) and the queue line.
+    // The complete verified context precedes the action control. This mirrors the remote root
+    // card's heading, route, submitted description, seat, expiry, state, then input order.
     Rectangle {
-      visible: root.messages.length > 0
+      id: contextCard
+      visible: root.displayMessages.length > 0
       width: root.inputCardWidth
-      height: messageColumn.implicitHeight + Style.space(10) * 2
+      height: Math.min(messageColumn.implicitHeight + Style.space(10) * 2,
+                       Math.max(Style.space(120), panel.height - root.cardHeight - Style.space(root.rootLogin ? 110 : 76)))
       anchors.horizontalCenter: card.horizontalCenter
-      anchors.top: card.bottom
-      anchors.topMargin: Style.space(8)
+      anchors.bottom: card.top
+      anchors.bottomMargin: Style.space(8)
       radius: root.cornerRadius
       color: root.background
+      border.color: root.accent
+      border.width: Math.max(1, Style.space(1))
 
-      Column {
-        id: messageColumn
+      Flickable {
         anchors.fill: parent
         anchors.margins: Style.space(10)
-        spacing: Style.space(4)
+        clip: true
+        contentWidth: width
+        contentHeight: messageColumn.implicitHeight
+        boundsBehavior: Flickable.StopAtBounds
 
-        Repeater {
-          model: root.messages
-          delegate: Text {
-            required property var modelData
-            width: messageColumn.width
-            textFormat: Text.PlainText
-            text: modelData.text
-            horizontalAlignment: ["text", "route", "metadata"].indexOf(modelData.level) !== -1 ? Text.AlignLeft : Text.AlignHCenter
-            wrapMode: Text.WrapAtWordBoundaryOrAnywhere
-            color: modelData.level === "error" || modelData.level === "warn" ? Color.polkit.textError : root.foreground
-            opacity: modelData.level === "muted" || modelData.level === "metadata" ? 0.66 : 1
-            font.bold: modelData.level === "error" || modelData.level === "route"
-            font.family: root.fontFamily
-            font.pixelSize: modelData.level === "text" || modelData.level === "metadata" ? Style.font.bodySmall : Style.font.body
+        Column {
+          id: messageColumn
+          width: parent.width
+          spacing: Style.space(7)
+
+          Repeater {
+            model: root.displayMessages
+            delegate: Rectangle {
+              required property var modelData
+              readonly property bool description: String(modelData.text).startsWith("Submitted description: ")
+              width: messageColumn.width
+              height: messageText.implicitHeight + (description ? Style.space(16) : 0)
+              radius: description ? root.cornerRadius : 0
+              color: root.background
+              border.color: description ? root.accent : "transparent"
+              border.width: description ? Math.max(1, Style.space(1)) : 0
+
+              Text {
+                id: messageText
+                width: parent.width - (parent.description ? Style.space(16) : 0)
+                anchors.centerIn: parent
+                textFormat: Text.PlainText
+                text: modelData.text
+                horizontalAlignment: ["text", "route", "metadata"].indexOf(modelData.level) !== -1 ? Text.AlignLeft : Text.AlignHCenter
+                wrapMode: Text.WrapAtWordBoundaryOrAnywhere
+                color: modelData.level === "error" || modelData.level === "warn" ? Color.polkit.textError : root.foreground
+                opacity: modelData.level === "muted" || modelData.level === "metadata" ? 0.66 : 1
+                font.bold: modelData.level === "error" || modelData.level === "route"
+                font.family: parent.description ? "monospace" : root.fontFamily
+                font.pixelSize: modelData.level === "text" || modelData.level === "metadata" ? Style.font.bodySmall : Style.font.body
+              }
+            }
           }
         }
       }
     }
 
-    // Between the "Authorize SSH" pill and the card.
+    // Between the "Authorize SSH" heading and the verified context.
     Rectangle {
       id: rootWarningBox
       visible: root.rootLogin
       width: Math.min(rootWarning.implicitWidth + Style.space(24), panel.width - Style.gapsOut * 2)
       height: Style.space(28)
       anchors.horizontalCenter: card.horizontalCenter
-      anchors.bottom: card.top
+      anchors.bottom: contextCard.visible ? contextCard.top : card.top
       anchors.bottomMargin: Style.space(10)
       radius: root.cornerRadius
       // Solid red with white text (about 6.5:1 contrast): red text on the dark card was hard to
