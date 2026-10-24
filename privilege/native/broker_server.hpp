@@ -85,8 +85,6 @@ class BrokerStatusServer final {
     [[nodiscard]] auto prepare_onward_internal(KernelPeer &peer, const Invocation &invocation,
                                                const OriginAttestation &attestation)
         -> Result<PreparedOnwardChallenge>;
-    [[nodiscard]] auto claim_relay_capability_internal(const KernelPeer &peer)
-        -> Result<RootValidatedRelayCapability>;
     // Root-internal only: cancels a prepared, uncommitted job before its route scope closes.
     [[nodiscard]] auto close_internal(KernelPeer &peer, const CloseRequest &request)
         -> Result<Response>;

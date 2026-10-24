@@ -15,6 +15,7 @@
 #include "status_helper_crypto.hpp"
 #include "status_runtime.hpp"
 #include "status_wire.hpp"
+#include "target_controller.hpp"
 #include "types.hpp"
 
 #include <algorithm>
@@ -26,8 +27,10 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <exception>
 #include <expected>
 #include <filesystem>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
@@ -111,6 +114,33 @@ class BrokerOriginProofSigner final : public OriginProofSigner {
   private:
     OriginProofPolicySource &policy_source_;
     std::filesystem::path signing_key_;
+};
+
+class ControllerBinder final : public OnwardPrecommitBinder {
+  public:
+    ControllerBinder(TargetControllerRelay relay, LauncherTargetControllerOperations &operations,
+                     const std::chrono::steady_clock::time_point deadline,
+                     std::unique_ptr<TargetController> &controller) noexcept
+        : relay_{std::move(relay)}, operations_{operations}, deadline_{deadline},
+          controller_{controller} {}
+
+    [[nodiscard]] auto bind(const OwnedJob &job) -> Result<void> override {
+        if (controller_ != nullptr) {
+            return std::unexpected{Error::denied};
+        }
+        auto created = TargetController::create(std::move(relay_), job, deadline_, operations_);
+        if (!created.has_value()) {
+            return std::unexpected{created.error()};
+        }
+        controller_ = std::move(*created);
+        return controller_->bind_precommit_sources();
+    }
+
+  private:
+    TargetControllerRelay relay_;
+    LauncherTargetControllerOperations &operations_;
+    std::chrono::steady_clock::time_point deadline_;
+    std::unique_ptr<TargetController> &controller_;
 };
 
 class Descriptor final {
@@ -345,6 +375,177 @@ struct BrokerStatusServer::Impl final {
             result.push_back({.route_id = policy->routes()[index].route.id, .launcher = *launcher});
         }
         return result;
+    }
+
+    [[nodiscard]] auto launcher_for(const RouteId &route_id) const -> Result<Launcher *> {
+        if (policy == nullptr || launchers.size() != policy->routes().size()) {
+            return std::unexpected{Error::denied};
+        }
+        for (std::size_t index{}; index < launchers.size(); ++index) {
+            if (policy->routes()[index].route.id.value == route_id.value &&
+                launchers[index] != nullptr) {
+                return launchers[index].get();
+            }
+        }
+        return std::unexpected{Error::denied};
+    }
+
+    struct ControllerEntry final {
+        std::unique_ptr<LauncherTargetControllerOperations> operations;
+        std::unique_ptr<TargetController> controller;
+    };
+
+    [[nodiscard]] auto
+    retain_controller(std::unique_ptr<LauncherTargetControllerOperations> operations,
+                      std::unique_ptr<TargetController> controller) -> Result<void> {
+        if (operations == nullptr || controller == nullptr) {
+            return std::unexpected{Error::invalid_input};
+        }
+        const auto request_id = controller->job().request_id.value;
+        if (controllers.contains(request_id)) {
+            const auto closed = controller->close();
+            return std::unexpected{closed.has_value() ? Error::denied : closed.error()};
+        }
+        const auto [inserted, added] =
+            controllers.emplace(request_id, ControllerEntry{
+                                                .operations = std::move(operations),
+                                                .controller = std::move(controller),
+                                            });
+        (void)inserted;
+        return added ? Result<void>{} : Result<void>{std::unexpected{Error::unavailable}};
+    }
+
+    [[nodiscard]] auto
+    fail_onward_prepare(std::unique_ptr<LauncherTargetControllerOperations> &operations,
+                        std::unique_ptr<TargetController> &controller, const RouteId &route_id,
+                        const RequestId &scope_id, const Error failure)
+        -> Result<PreparedOnwardChallenge> {
+        if (controller != nullptr) {
+            const auto closed = controller->close();
+            if (!closed.has_value()) {
+                const auto retained =
+                    retain_controller(std::move(operations), std::move(controller));
+                return std::unexpected{retained.has_value() ? closed.error() : retained.error()};
+            }
+        }
+        if (broker == nullptr) {
+            return std::unexpected{Error::denied};
+        }
+        const auto revoked = broker->revoke_scoped_relay_internal(route_id, scope_id);
+        return revoked.has_value()
+                   ? Result<PreparedOnwardChallenge>{std::unexpected{failure}}
+                   : Result<PreparedOnwardChallenge>{std::unexpected{revoked.error()}};
+    }
+
+    [[nodiscard]] auto tick_controllers() -> Result<void> {
+        if (broker == nullptr) {
+            return std::unexpected{Error::denied};
+        }
+        for (auto found = controllers.begin(); found != controllers.end();) {
+            TargetController &controller = *found->second.controller;
+            const auto advanced = controller.tick();
+            const TargetControllerState state = controller.state();
+            if (!advanced.has_value() && state != TargetControllerState::cancelled &&
+                state != TargetControllerState::finished &&
+                state != TargetControllerState::unknown) {
+                ++found;
+                continue;
+            }
+            if (state == TargetControllerState::precommit ||
+                state == TargetControllerState::cancelling ||
+                state == TargetControllerState::committed) {
+                ++found;
+                continue;
+            }
+            const RouteId route_id = controller.job().route_id;
+            const RequestId scope_id = controller.job().scope.request_id;
+            const auto closed = controller.close();
+            if (!closed.has_value()) {
+                ++found;
+                continue;
+            }
+            const auto revoked = broker->revoke_scoped_relay_internal(route_id, scope_id);
+            if (!revoked.has_value()) {
+                return std::unexpected{revoked.error()};
+            }
+            found = controllers.erase(found);
+        }
+        return {};
+    }
+
+    [[nodiscard]] auto close_controller_for_route(const RouteId &route_id) -> Result<void> {
+        for (auto found = controllers.begin(); found != controllers.end();) {
+            TargetController &controller = *found->second.controller;
+            if (controller.job().route_id.value != route_id.value) {
+                ++found;
+                continue;
+            }
+            const auto closed = controller.close();
+            if (!closed.has_value()) {
+                return std::unexpected{closed.error()};
+            }
+            found = controllers.erase(found);
+        }
+        return {};
+    }
+
+    [[nodiscard]] auto close_all_controllers() -> Result<void> {
+        for (auto found = controllers.begin(); found != controllers.end();) {
+            TargetController &controller = *found->second.controller;
+            const RouteId route_id = controller.job().route_id;
+            const RequestId scope_id = controller.job().scope.request_id;
+            const auto closed = controller.close();
+            if (!closed.has_value()) {
+                return std::unexpected{closed.error()};
+            }
+            if (broker != nullptr) {
+                const auto revoked = broker->revoke_scoped_relay_internal(route_id, scope_id);
+                if (!revoked.has_value()) {
+                    return std::unexpected{revoked.error()};
+                }
+            }
+            found = controllers.erase(found);
+        }
+        return {};
+    }
+
+    [[nodiscard]] auto drain_uncommitted_controllers() -> Result<void> {
+        for (auto found = controllers.begin(); found != controllers.end();) {
+            TargetController &controller = *found->second.controller;
+            if (controller.state() == TargetControllerState::committed) {
+                ++found;
+                continue;
+            }
+            const RouteId route_id = controller.job().route_id;
+            const RequestId scope_id = controller.job().scope.request_id;
+            const auto closed = controller.close();
+            if (!closed.has_value()) {
+                return std::unexpected{closed.error()};
+            }
+            if (broker != nullptr) {
+                const auto revoked = broker->revoke_scoped_relay_internal(route_id, scope_id);
+                if (!revoked.has_value()) {
+                    return std::unexpected{revoked.error()};
+                }
+            }
+            found = controllers.erase(found);
+        }
+        return {};
+    }
+
+    [[nodiscard]] auto has_committed_controller() const noexcept -> bool {
+        return std::ranges::any_of(controllers, [](const auto &entry) {
+            return entry.second.controller->state() == TargetControllerState::committed;
+        });
+    }
+
+    [[nodiscard]] auto refuse_after_runtime_drift() -> Result<void> {
+        const auto drained = drain_uncommitted_controllers();
+        if (!drained.has_value()) {
+            return std::unexpected{drained.error()};
+        }
+        return has_committed_controller() ? Result<void>{}
+                                          : Result<void>{std::unexpected{Error::denied}};
     }
 
     [[nodiscard]] auto has_current_policy_and_authority() const -> bool {
@@ -755,13 +956,20 @@ struct BrokerStatusServer::Impl final {
     // The runtime borrows outcomes and must be destroyed before it.
     std::unique_ptr<BrokerStatusRuntime> status_runtime;
     std::vector<std::unique_ptr<Launcher>> launchers;
+    // Each controller borrows exactly one launcher through its operations adapter. This map is
+    // declared after launchers so controllers are destroyed before the launchers they borrow.
+    std::map<std::array<std::byte, 16>, ControllerEntry> controllers;
     std::filesystem::path policy_path;
     std::filesystem::path target_challenge_signing_key;
 };
 
 BrokerStatusServer::BrokerStatusServer(std::unique_ptr<Impl> impl) : impl_{std::move(impl)} {}
 
-BrokerStatusServer::~BrokerStatusServer() = default;
+BrokerStatusServer::~BrokerStatusServer() {
+    if (impl_ != nullptr && !impl_->close_all_controllers().has_value()) {
+        std::terminate();
+    }
+}
 
 auto BrokerStatusServer::create(const BrokerSocketEndpoint &endpoint)
     -> Result<std::unique_ptr<BrokerStatusServer>> {
@@ -976,17 +1184,29 @@ auto BrokerStatusServer::serve_request() -> Result<void> {
 auto BrokerStatusServer::has_client() const noexcept -> bool { return impl_->client.valid(); }
 
 auto BrokerStatusServer::tick() -> Result<void> {
-    if (impl_->broker == nullptr || impl_->policy == nullptr || impl_->authority == nullptr) {
+    if (impl_->broker == nullptr) {
+        const auto closed = impl_->close_all_controllers();
+        if (!closed.has_value()) {
+            return std::unexpected{closed.error()};
+        }
         return std::unexpected{Error::denied};
+    }
+    const auto controllers = impl_->tick_controllers();
+    if (!controllers.has_value()) {
+        return std::unexpected{controllers.error()};
+    }
+    if (impl_->policy == nullptr || impl_->authority == nullptr) {
+        return impl_->refuse_after_runtime_drift();
     }
     const auto current_policy = RootPolicy::load_root_owned(impl_->policy_path);
     if (!current_policy.has_value() || !same_policy(*impl_->policy, *current_policy) ||
         !verify_instance(*impl_->authority).has_value()) {
-        return std::unexpected{Error::denied};
+        return impl_->refuse_after_runtime_drift();
     }
     auto bindings = impl_->bindings();
     if (!bindings.has_value()) {
-        return std::unexpected{bindings.error()};
+        const auto drift = impl_->refuse_after_runtime_drift();
+        return drift.has_value() ? Result<void>{std::unexpected{bindings.error()}} : drift;
     }
     return impl_->broker->retire_internal(*bindings);
 }
@@ -1029,7 +1249,27 @@ auto BrokerStatusServer::prepare_onward_internal(KernelPeer &peer, const Invocat
     if (!scope.has_value()) {
         return std::unexpected{scope.error()};
     }
-    return impl_->broker->prepare_and_sign_onward_internal(
+    auto capability = impl_->broker->claim_relay_capability_internal(peer);
+    if (!capability.has_value()) {
+        return std::unexpected{capability.error()};
+    }
+    auto relay = TargetControllerRelay::create(std::move(*capability));
+    if (!relay.has_value()) {
+        const auto revoked =
+            impl_->broker->revoke_scoped_relay_internal(scope->route_id, scope->request_id);
+        return std::unexpected{revoked.has_value() ? relay.error() : revoked.error()};
+    }
+    auto launcher = impl_->launcher_for(attestation.route_id);
+    if (!launcher.has_value()) {
+        const auto revoked =
+            impl_->broker->revoke_scoped_relay_internal(scope->route_id, scope->request_id);
+        return std::unexpected{revoked.has_value() ? launcher.error() : revoked.error()};
+    }
+    auto operations = std::make_unique<LauncherTargetControllerOperations>(**launcher);
+    std::unique_ptr<TargetController> controller;
+    ControllerBinder binder{std::move(*relay), *operations,
+                            std::chrono::steady_clock::time_point{scope->deadline}, controller};
+    const auto prepared = impl_->broker->prepare_and_sign_onward_internal(
         peer,
         {
             .scope = *scope,
@@ -1037,20 +1277,20 @@ auto BrokerStatusServer::prepare_onward_internal(KernelPeer &peer, const Invocat
             .attestation = attestation,
             .private_key = impl_->target_challenge_signing_key,
         },
-        *impl_->authority, *bindings);
-}
-
-auto BrokerStatusServer::claim_relay_capability_internal(const KernelPeer &peer)
-    -> Result<RootValidatedRelayCapability> {
-    if (impl_->broker == nullptr || impl_->policy == nullptr || impl_->authority == nullptr) {
-        return std::unexpected{Error::denied};
+        *impl_->authority, *bindings, binder);
+    if (!prepared.has_value()) {
+        return impl_->fail_onward_prepare(operations, controller, scope->route_id,
+                                          scope->request_id, prepared.error());
     }
-    const auto current_policy = RootPolicy::load_root_owned(impl_->policy_path);
-    if (!current_policy.has_value() || !same_policy(*impl_->policy, *current_policy) ||
-        !verify_instance(*impl_->authority).has_value()) {
-        return std::unexpected{Error::denied};
+    if (controller == nullptr) {
+        return impl_->fail_onward_prepare(operations, controller, scope->route_id,
+                                          scope->request_id, Error::denied);
     }
-    return impl_->broker->claim_relay_capability_internal(peer);
+    const auto retained = impl_->retain_controller(std::move(operations), std::move(controller));
+    if (!retained.has_value()) {
+        return std::unexpected{retained.error()};
+    }
+    return *prepared;
 }
 
 auto BrokerStatusServer::close_internal(KernelPeer &peer, const CloseRequest &request)
@@ -1062,6 +1302,10 @@ auto BrokerStatusServer::close_internal(KernelPeer &peer, const CloseRequest &re
     auto bindings = impl_->bindings();
     if (!bindings.has_value()) {
         return std::unexpected{bindings.error()};
+    }
+    const auto controllers = impl_->close_controller_for_route(request.route_id);
+    if (!controllers.has_value()) {
+        return std::unexpected{controllers.error()};
     }
     return impl_->broker->close_internal(peer, request, *bindings);
 }

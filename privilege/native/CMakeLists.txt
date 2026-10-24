@@ -216,7 +216,7 @@ target_link_libraries(omarchy_privilege_broker_server PUBLIC omarchy::privilege_
     omarchy::privilege_scope omarchy::privilege_status_runtime omarchy::privilege_status_wire
     omarchy::privilege_requester_origin_proof omarchy::privilege_requester_proof_wire
     omarchy::privilege_requester_status_proof omarchy::privilege_requester_status_proof_wire
-    omarchy::privilege_status_helper_crypto)
+    omarchy::privilege_status_helper_crypto omarchy::privilege_target_controller)
 target_include_directories(omarchy_privilege_broker_server PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
 target_compile_features(omarchy_privilege_broker_server PUBLIC cxx_std_23)
 set_target_properties(omarchy_privilege_broker_server PROPERTIES CXX_EXTENSIONS OFF)
@@ -236,6 +236,7 @@ if(BUILD_TESTING)
         omarchy::privilege_status_wire omarchy::privilege_requester_origin_proof
         omarchy::privilege_requester_proof_wire omarchy::privilege_requester_status_proof
         omarchy::privilege_requester_status_proof_wire omarchy::privilege_status_helper_crypto
+        omarchy::privilege_target_controller
     )
     target_include_directories(omarchy_privilege_broker_server_test_harness PUBLIC
         "${CMAKE_CURRENT_SOURCE_DIR}"

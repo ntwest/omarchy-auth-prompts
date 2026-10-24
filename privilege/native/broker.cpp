@@ -1814,7 +1814,8 @@ auto Broker::claim_origin_preflight_internal(KernelPeer &peer, const OriginAttes
 
 auto Broker::prepare_and_sign_onward_internal(
     KernelPeer &peer, const OnwardPrepareAndSignRequest &request, const AuthorityInstance &instance,
-    const std::span<const BrokerLauncherBinding> launchers) -> Result<PreparedOnwardChallenge> {
+    const std::span<const BrokerLauncherBinding> launchers, OnwardPrecommitBinder &binder)
+    -> Result<PreparedOnwardChallenge> {
     const auto classification = classify_caller(peer);
     const auto *const enrollment = policy_.find_route(request.attestation.route_id);
     Launcher *const launcher =
@@ -1886,12 +1887,15 @@ auto Broker::prepare_and_sign_onward_internal(
         pending_requests_.erase(preflight.request_id.value);
         return std::unexpected{job.error()};
     }
+    const auto bound = binder.bind(*job);
+    if (!bound.has_value()) {
+        pending_requests_.erase(job->request_id.value);
+        return std::unexpected{bound.error()};
+    }
     const auto challenge = launcher->approval_challenge_v2(job->request_id);
     if (!challenge.has_value()) {
-        const auto cancelled = cancel_tracked_job(*launcher, job->request_id);
-        return cancelled.has_value()
-                   ? Result<PreparedOnwardChallenge>{std::unexpected{challenge.error()}}
-                   : Result<PreparedOnwardChallenge>{std::unexpected{cancelled.error()}};
+        pending_requests_.erase(job->request_id.value);
+        return std::unexpected{challenge.error()};
     }
     const auto signed_challenge =
         sign_target_challenge_v2(policy_, TargetChallengeV2SigningRequest{
@@ -1901,17 +1905,12 @@ auto Broker::prepare_and_sign_onward_internal(
                                               .private_key = request.private_key,
                                           });
     if (!signed_challenge.has_value()) {
-        const auto cancelled = cancel_tracked_job(*launcher, job->request_id);
-        return cancelled.has_value()
-                   ? Result<PreparedOnwardChallenge>{std::unexpected{signed_challenge.error()}}
-                   : Result<PreparedOnwardChallenge>{std::unexpected{cancelled.error()}};
+        pending_requests_.erase(job->request_id.value);
+        return std::unexpected{signed_challenge.error()};
     }
     const auto pending = pending_requests_.find(job->request_id.value);
     if (pending == pending_requests_.end()) {
-        const auto cancelled = cancel_tracked_job(*launcher, job->request_id);
-        return cancelled.has_value()
-                   ? Result<PreparedOnwardChallenge>{std::unexpected{Error::unavailable}}
-                   : Result<PreparedOnwardChallenge>{std::unexpected{cancelled.error()}};
+        return std::unexpected{Error::unavailable};
     }
     pending->second.rollback_only = false;
     return PreparedOnwardChallenge{

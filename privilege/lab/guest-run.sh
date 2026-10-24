@@ -746,6 +746,7 @@ lab_relay_native_assertions() {
             broker_route_rpc_socket_tamper_refused broker_route_rpc_unauthorized_group_refused
             broker_route_rpc_status_unknown_and_prepare_unavailable
             broker_service_legacy_prepare_refused
+            broker_onward_precommit_binds_before_challenge
             broker_scoped_relay_rpc_launches_after_ack
             broker_scoped_relay_rpc_returns_exactly_one_pidfd_and_streams
             broker_scoped_relay_rpc_socket_tamper_refused

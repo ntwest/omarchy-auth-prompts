@@ -4040,6 +4040,19 @@ auto broker_expiry_matrix(const privilege::AuthorityInstance &instance, privileg
     return expired_route_lease_refuses_captured_scope(**broker, *owner, route, listener.get());
 }
 
+// This disposable guest exercises broker admission without a production relay capability. The
+// production BrokerStatusServer always supplies a controller-backed binder before challenge
+// retrieval; this fixture proves that the Broker calls its mandatory seam on every accepted job.
+class FixtureOnwardPrecommitBinder final : public privilege::OnwardPrecommitBinder {
+  public:
+    [[nodiscard]] auto bind(const privilege::OwnedJob &) -> privilege::Result<void> override {
+        ++bind_calls;
+        return {};
+    }
+
+    unsigned int bind_calls{};
+};
+
 auto broker_admission_matrix(const privilege::AuthorityInstance &instance, privilege::Route route,
                              privilege::OutcomeStore &outcomes,
                              const std::filesystem::path &administrator_enrollment) -> bool {
@@ -4136,6 +4149,7 @@ auto broker_admission_matrix(const privilege::AuthorityInstance &instance, privi
             .launcher = **launcher,
         },
     };
+    FixtureOnwardPrecommitBinder binder;
     const auto activated = (*broker)->activate_origin_route_internal(received->second, route.id);
     if (!activated.has_value()) {
         return failed("activate");
@@ -4159,7 +4173,8 @@ auto broker_admission_matrix(const privilege::AuthorityInstance &instance, privi
     };
     const auto wrong_route_refused =
         !(*broker)
-             ->prepare_and_sign_onward_internal(received->second, first, instance, wrong_bindings)
+             ->prepare_and_sign_onward_internal(received->second, first, instance, wrong_bindings,
+                                                binder)
              .has_value();
     const auto root_cgroup_procs =
         "/sys/fs/cgroup/omarchy-privilege/s-" + hex(leased_scope->request_id) + "/cgroup.procs";
@@ -4167,10 +4182,10 @@ auto broker_admission_matrix(const privilege::AuthorityInstance &instance, privi
     if (!wrong_uid.has_value()) {
         return failed("wrong_uid_peer");
     }
-    const auto wrong_uid_refused =
-        !(*broker)
-             ->prepare_and_sign_onward_internal(wrong_uid->peer(), first, instance, bindings)
-             .has_value();
+    const auto wrong_uid_refused = !(*broker)
+                                        ->prepare_and_sign_onward_internal(
+                                            wrong_uid->peer(), first, instance, bindings, binder)
+                                        .has_value();
     auto other_scope = privilege::launch_scope(route, {bytes(guest_program), bytes("broker-peer")});
     if (!other_scope.has_value()) {
         return failed("other_scope");
@@ -4182,7 +4197,7 @@ auto broker_admission_matrix(const privilege::AuthorityInstance &instance, privi
     }
     const auto wrong_cgroup_refused =
         !(*broker)
-             ->prepare_and_sign_onward_internal(other->second, first, instance, bindings)
+             ->prepare_and_sign_onward_internal(other->second, first, instance, bindings, binder)
              .has_value();
     const auto legacy_refused =
         !(*broker)
@@ -4190,13 +4205,13 @@ auto broker_admission_matrix(const privilege::AuthorityInstance &instance, privi
                                 {.request_id = random_id(), .invocation = *invocation}, instance,
                                 bindings)
              .has_value();
-    const auto accepted =
-        (*broker)->prepare_and_sign_onward_internal(received->second, first, instance, bindings);
-    const auto duplicate =
-        (*broker)->prepare_and_sign_onward_internal(received->second, first, instance, bindings);
+    const auto accepted = (*broker)->prepare_and_sign_onward_internal(received->second, first,
+                                                                      instance, bindings, binder);
+    const auto duplicate = (*broker)->prepare_and_sign_onward_internal(received->second, first,
+                                                                       instance, bindings, binder);
     const privilege::AuthorityInstance stale{};
-    const auto authority_refused =
-        (*broker)->prepare_and_sign_onward_internal(received->second, first, stale, bindings);
+    const auto authority_refused = (*broker)->prepare_and_sign_onward_internal(
+        received->second, first, stale, bindings, binder);
     const auto second_origin = signed_origin_attestation(*(*broker), *policy, received->second,
                                                          *invocation, random_id(), identity);
     if (!accepted.has_value()) {
@@ -4227,8 +4242,8 @@ auto broker_admission_matrix(const privilege::AuthorityInstance &instance, privi
         .attestation = *second_origin,
         .private_key = broker_private_key_path,
     };
-    const auto second_accepted =
-        (*broker)->prepare_and_sign_onward_internal(received->second, second, instance, bindings);
+    const auto second_accepted = (*broker)->prepare_and_sign_onward_internal(
+        received->second, second, instance, bindings, binder);
     const auto cap_origin = signed_origin_attestation(*(*broker), *policy, received->second,
                                                       *invocation, random_id(), identity);
     if (!second_accepted.has_value() || !cap_origin.has_value()) {
@@ -4240,8 +4255,8 @@ auto broker_admission_matrix(const privilege::AuthorityInstance &instance, privi
         .attestation = *cap_origin,
         .private_key = broker_private_key_path,
     };
-    const auto cap_refused =
-        (*broker)->prepare_and_sign_onward_internal(received->second, capped, instance, bindings);
+    const auto cap_refused = (*broker)->prepare_and_sign_onward_internal(
+        received->second, capped, instance, bindings, binder);
     const auto cancelled = (*launcher)->cancel_job(accepted->job.request_id);
     const auto second_cancelled = (*launcher)->cancel_job(second_accepted->job.request_id);
     const auto retired_origin = signed_origin_attestation(*(*broker), *policy, received->second,
@@ -4256,7 +4271,7 @@ auto broker_admission_matrix(const privilege::AuthorityInstance &instance, privi
         .private_key = broker_private_key_path,
     };
     const auto retired = (*broker)->prepare_and_sign_onward_internal(
-        received->second, retired_request, instance, bindings);
+        received->second, retired_request, instance, bindings, binder);
     if (!retired.has_value()) {
         return failed("retired");
     }
@@ -4275,6 +4290,7 @@ auto broker_admission_matrix(const privilege::AuthorityInstance &instance, privi
         check(cancelled.has_value(), "broker_fixture_cancels_prepared_request"),
         check(second_cancelled.has_value(), "broker_fixture_cancels_second_request"),
         check(retired.has_value(), "broker_terminal_pending_request_retires"),
+        check(binder.bind_calls == 3U, "broker_onward_precommit_binds_before_challenge"),
         check(closed.has_value() && closed_outcome.has_value() &&
                   std::holds_alternative<privilege::NotStarted>(closed_outcome->outcome),
               "broker_target_close_cancels_prepared_request"),

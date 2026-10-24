@@ -18,6 +18,7 @@
 namespace omarchy::privilege {
 
 class Launcher;
+class BrokerStatusServer;
 class OriginPreflightState;
 class OriginPreflightClock;
 class OriginAttestationVerifier;
@@ -34,6 +35,15 @@ struct PreparedOnwardChallenge;
 struct BrokerLauncherBinding final {
     RouteId route_id;
     Launcher &launcher;
+};
+
+// The root server supplies the one-shot binding from a prepared job to the exact relay it
+// already claimed. Broker admission calls this before requesting the launcher challenge. A
+// failing bind must synchronously cancel the held job before it returns an error.
+class OnwardPrecommitBinder {
+  public:
+    virtual ~OnwardPrecommitBinder() = default;
+    [[nodiscard]] virtual auto bind(const OwnedJob &job) -> Result<void> = 0;
 };
 
 enum class BrokerOperation : std::uint8_t {
@@ -211,12 +221,12 @@ class Broker final {
                                                        const OriginAttestation &attestation)
         -> Result<VerifiedOriginPreflight>;
     // This target-only boundary consumes an already verified origin and returns a prepared V2
-    // job only together with its target-signed challenge. It is deliberately absent from PRPC.
-    [[nodiscard]] auto
-    prepare_and_sign_onward_internal(KernelPeer &peer, const OnwardPrepareAndSignRequest &request,
-                                     const AuthorityInstance &instance,
-                                     std::span<const BrokerLauncherBinding> launchers)
-        -> Result<PreparedOnwardChallenge>;
+    // job only after the root server has bound the exact claimed relay as its precommit source.
+    // It is deliberately absent from PRPC.
+    [[nodiscard]] auto prepare_and_sign_onward_internal(
+        KernelPeer &peer, const OnwardPrepareAndSignRequest &request,
+        const AuthorityInstance &instance, std::span<const BrokerLauncherBinding> launchers,
+        OnwardPrecommitBinder &binder) -> Result<PreparedOnwardChallenge>;
     // Finds the sole live root-owned scope for a captured remote peer. The route and scope never
     // come from a relay frame; they come from cgroup classification and the private lease table.
     [[nodiscard]] auto active_scope_for_remote_peer_internal(const KernelPeer &peer)
@@ -237,9 +247,6 @@ class Broker final {
     // state; neither comes from the relay request.
     [[nodiscard]] auto launch_scoped_relay_internal(KernelPeer &peer, const RouteId &route_id)
         -> Result<PendingScopedRelayLaunch>;
-    // Only the exact live scoped relay child may claim the root-captured launch streams.
-    [[nodiscard]] auto claim_relay_capability_internal(const KernelPeer &peer)
-        -> Result<RootValidatedRelayCapability>;
     // Root-internal teardown for a relay whose acknowledgement could not be delivered. The
     // exact scope identity prevents a disconnected caller from selecting another route or scope.
     [[nodiscard]] auto revoke_scoped_relay_internal(const RouteId &route_id,
@@ -275,6 +282,12 @@ class Broker final {
     [[nodiscard]] auto launch(KernelPeer &peer, const LaunchRequest &request) -> Result<Response>;
     [[nodiscard]] auto close(KernelPeer &peer, const CloseRequest &request) -> Result<Response>;
     [[nodiscard]] auto list(const KernelPeer &peer) -> Result<Response>;
+    // Only BrokerStatusServer may consume this proof, immediately into a retained controller.
+    // Exposing it to another root-internal caller would permit a dropped proof to strand a relay.
+    [[nodiscard]] auto claim_relay_capability_internal(const KernelPeer &peer)
+        -> Result<RootValidatedRelayCapability>;
+
+    friend class BrokerStatusServer;
 
     RootPolicy policy_;
     std::mutex mutex_;

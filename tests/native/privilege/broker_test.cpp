@@ -62,7 +62,8 @@ static_assert(
 using PrepareAndSignOnward = privilege::Result<privilege::PreparedOnwardChallenge> (
     privilege::Broker::*)(privilege::KernelPeer &, const privilege::OnwardPrepareAndSignRequest &,
                           const privilege::AuthorityInstance &,
-                          std::span<const privilege::BrokerLauncherBinding>);
+                          std::span<const privilege::BrokerLauncherBinding>,
+                          privilege::OnwardPrecommitBinder &);
 static_assert(std::is_same_v<decltype(&privilege::Broker::prepare_and_sign_onward_internal),
                              PrepareAndSignOnward>);
 static_assert(!std::is_default_constructible_v<privilege::RootValidatedRelayCapability>);
@@ -721,7 +722,8 @@ extern "C" long wrapped_syscall(long number, ...) {
                      decoded->requester_broker.pinned_key ==
                          attestation.requester_broker.pinned_key &&
                      decoded->signature == detached_signature,
-                 "POR decoder preserves unverified record fields and detached signature") &&
+                 "POR decoder preserves unverified record fields and detached "
+                 "signature") &&
            check(!privilege::decode_origin_attestation_record(*encoded, {}).has_value(),
                  "POR decoder refuses a missing detached signature") &&
            check(!privilege::decode_origin_attestation_record(zero_route, detached_signature)
@@ -1122,7 +1124,8 @@ auto wait_for_child(const int child) -> void {
                  "later enrolled UID process closes opener route") &&
            check(internally_closed.has_value() &&
                      std::holds_alternative<privilege::RouteLease>(*internally_closed),
-                 "later enrolled UID process closes opener route through root lifecycle");
+                 "later enrolled UID process closes opener route through root "
+                 "lifecycle");
 }
 
 [[nodiscard]] auto broker_route_lifecycle_is_fail_closed() -> bool {
@@ -1687,7 +1690,8 @@ origin_signer_matches_fixture(const privilege::Result<privilege::RootPolicy> &po
         "#!/bin/python3\n"
         "import sys\n"
         "request = sys.stdin.buffer.read()\n"
-        "if not request.startswith(b'PVRQ\\x01') or request[5] not in (1, 2, 6):\n"
+        "if not request.startswith(b'PVRQ\\x01') or request[5] not in (1, 2, "
+        "6):\n"
         "    sys.exit(64)\n"
         "purposes = {1: b'challenge', 2: b'origin', 6: b'challenge-v2'}\n"
         "purpose = purposes[request[5]]\n"
@@ -1909,9 +1913,23 @@ template <typename Mutator>
     const bool target_api_refused =
         ::geteuid() == 0 || (!closed.has_value() && closed.error() == privilege::Error::denied);
     return check(!activated.has_value() && activated.error() == privilege::Error::denied,
-                 "origin preflight refuses local peers before creating an owner or job") &&
+                 "origin preflight refuses local peers before creating an owner "
+                 "or job") &&
            check(target_api_refused, "origin preflight target lifecycle requires root");
 }
+
+class RefusingOnwardPrecommitBinder final : public privilege::OnwardPrecommitBinder {
+  public:
+    [[nodiscard]] auto bind(const privilege::OwnedJob &) -> privilege::Result<void> override {
+        invoked_ = true;
+        return std::unexpected{privilege::Error::denied};
+    }
+
+    [[nodiscard]] auto invoked() const noexcept -> bool { return invoked_; }
+
+  private:
+    bool invoked_{};
+};
 
 [[nodiscard]] auto onward_prepare_and_sign_refuses_local_peer() -> bool {
     const auto policy = privilege::RootPolicy::create(configuration());
@@ -1926,14 +1944,13 @@ template <typename Mutator>
     request.private_key = "/var/lib/omarchy-privilege/target-broker";
     const privilege::AuthorityInstance authority{};
     const std::span<const privilege::BrokerLauncherBinding> no_launchers;
-    const auto result =
-        (*broker)->prepare_and_sign_onward_internal(*peer, request, authority, no_launchers);
-    const auto capability = (*broker)->claim_relay_capability_internal(*peer);
-    return check(!result.has_value(), "onward admission refuses local peer before claim or job") &&
-           check(::geteuid() == 0 || result.error() == privilege::Error::denied,
-                 "onward admission requires target root") &&
-           check(!capability.has_value() && capability.error() == privilege::Error::denied,
-                 "local peer cannot claim a scoped relay capability");
+    RefusingOnwardPrecommitBinder binder;
+    const auto prepared = (*broker)->prepare_and_sign_onward_internal(*peer, request, authority,
+                                                                      no_launchers, binder);
+    return check(!prepared.has_value(), "onward admission refuses local peer before binding") &&
+           check(!binder.invoked(), "onward admission never binds a local peer") &&
+           check(::geteuid() == 0 || prepared.error() == privilege::Error::denied,
+                 "onward admission requires target root");
 }
 } // namespace
 

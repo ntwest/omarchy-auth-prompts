@@ -78,9 +78,9 @@ class TargetControllerRelay final {
 
     TargetControllerRelay(const TargetControllerRelay &) = delete;
     auto operator=(const TargetControllerRelay &) -> TargetControllerRelay & = delete;
-    TargetControllerRelay(TargetControllerRelay &&) noexcept = default;
-    auto operator=(TargetControllerRelay &&) noexcept -> TargetControllerRelay & = default;
-    ~TargetControllerRelay() = default;
+    TargetControllerRelay(TargetControllerRelay &&other) noexcept;
+    auto operator=(TargetControllerRelay &&other) noexcept -> TargetControllerRelay &;
+    ~TargetControllerRelay();
 
   private:
     class Descriptor final {
@@ -189,6 +189,7 @@ class TargetController final {
   private:
     [[nodiscard]] auto relay_lost() const noexcept -> bool;
     [[nodiscard]] auto cancel_precommit() -> Result<void>;
+    [[nodiscard]] auto revoke_relay() -> Result<void>;
     auto signal_loss() noexcept -> void;
     auto update_state(const ExecutionResult &result) noexcept -> void;
 

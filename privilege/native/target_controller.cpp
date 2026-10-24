@@ -5,6 +5,7 @@
 #include "types.hpp"
 
 #include <array>
+#include <cerrno>
 #include <chrono>
 #include <cstdint>
 #include <exception>
@@ -16,6 +17,8 @@
 #include <sys/eventfd.h>
 #include <sys/poll.h>
 #include <sys/socket.h>
+#include <sys/syscall.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #include <utility>
 #include <variant>
@@ -45,6 +48,42 @@ namespace {
 [[nodiscard]] auto result_matches(const ExecutionResult &result,
                                   const RequestId &request_id) noexcept -> bool {
     return result.request_id.value == request_id.value;
+}
+
+[[nodiscard]] auto revoke_capability(RootValidatedRelayCapability &capability) -> Result<void> {
+    capability.close_streams();
+    const auto closed = close_scope(capability.scope().request_id);
+    if (!closed.has_value()) {
+        return std::unexpected{closed.error()};
+    }
+    constexpr int kill_signal = 9; // SIGKILL, checked by CMake for this target.
+    const long signalled =
+        ::syscall(SYS_pidfd_send_signal, capability.pidfd(), kill_signal, nullptr, 0U);
+    if (signalled != 0 && errno != ESRCH) {
+        return std::unexpected{Error::unavailable};
+    }
+    constexpr auto cleanup_timeout = std::chrono::milliseconds{250};
+    const auto deadline = std::chrono::steady_clock::now() + cleanup_timeout;
+    for (;;) {
+        int status{};
+        constexpr int do_not_block = 1; // Linux WNOHANG ABI value.
+        const int reaped = ::waitpid(capability.scope().launcher.pid, &status, do_not_block);
+        if (reaped == capability.scope().launcher.pid || (reaped < 0 && errno == ECHILD)) {
+            return {};
+        }
+        if (reaped < 0 && errno == EINTR) {
+            continue;
+        }
+        const auto remaining = deadline - std::chrono::steady_clock::now();
+        if (reaped < 0 || remaining <= std::chrono::steady_clock::duration::zero()) {
+            return std::unexpected{Error::unavailable};
+        }
+        const auto milliseconds = std::chrono::ceil<std::chrono::milliseconds>(remaining);
+        pollfd pending{.fd = capability.pidfd(), .events = POLLIN, .revents = 0};
+        if (::poll(&pending, 1, static_cast<int>(milliseconds.count())) <= 0 && errno != EINTR) {
+            return std::unexpected{Error::unavailable};
+        }
+    }
 }
 
 } // namespace
@@ -83,6 +122,35 @@ TargetControllerRelay::TargetControllerRelay(
     : process_{process}, pidfd_{std::move(pidfd)}, input_stream_{std::move(input_stream)},
       output_stream_{std::move(output_stream)}, capability_{std::move(capability)} {}
 
+TargetControllerRelay::TargetControllerRelay(TargetControllerRelay &&other) noexcept
+    : process_{other.process_}, pidfd_{std::move(other.pidfd_)},
+      input_stream_{std::move(other.input_stream_)},
+      output_stream_{std::move(other.output_stream_)}, capability_{std::move(other.capability_)} {
+    other.capability_.reset();
+}
+
+auto TargetControllerRelay::operator=(TargetControllerRelay &&other) noexcept
+    -> TargetControllerRelay & {
+    if (this != &other) {
+        if (capability_.has_value() && !revoke_capability(*capability_).has_value()) {
+            std::terminate();
+        }
+        process_ = other.process_;
+        pidfd_ = std::move(other.pidfd_);
+        input_stream_ = std::move(other.input_stream_);
+        output_stream_ = std::move(other.output_stream_);
+        capability_ = std::move(other.capability_);
+        other.capability_.reset();
+    }
+    return *this;
+}
+
+TargetControllerRelay::~TargetControllerRelay() {
+    if (capability_.has_value() && !revoke_capability(*capability_).has_value()) {
+        std::terminate();
+    }
+}
+
 auto TargetControllerRelay::duplicate(const int descriptor) -> Result<Descriptor> {
     if (descriptor < 0) {
         return std::unexpected{Error::invalid_input};
@@ -102,7 +170,8 @@ auto TargetControllerRelay::create(RootValidatedRelayCapability capability)
     auto input = duplicate(capability.input_stream());
     auto output = duplicate(capability.output_stream());
     if (!pidfd.has_value() || !input.has_value() || !output.has_value()) {
-        return std::unexpected{Error::unavailable};
+        const auto revoked = revoke_capability(capability);
+        return std::unexpected{revoked.has_value() ? Error::unavailable : revoked.error()};
     }
     return TargetControllerRelay{process, std::move(*pidfd), std::move(*input), std::move(*output),
                                  std::move(capability)};
@@ -205,10 +274,12 @@ auto TargetController::create(TargetControllerRelay relay, const OwnedJob &job,
     if (!sources.has_value()) {
         return cancel_after_failure(sources.error());
     }
+    auto capability = std::move(relay.capability_);
+    relay.capability_.reset();
     return std::make_unique<TargetController>(
         relay.process(), std::move(pidfd), std::move(input), std::move(output),
         std::move(seat_loss), std::move(controller_peer), std::move(*sources),
-        std::move(relay.capability_), job, deadline, operations, ConstructionToken{});
+        std::move(capability), job, deadline, operations, ConstructionToken{});
 }
 
 auto TargetController::cancel_held_job(const OwnedJob &job, TargetControllerOperations &operations)
@@ -295,6 +366,10 @@ auto TargetController::cancel_precommit() -> Result<void> {
     }
     update_state(*cancelled);
     return {};
+}
+
+auto TargetController::revoke_relay() -> Result<void> {
+    return capability_.has_value() ? revoke_capability(*capability_) : Result<void>{};
 }
 
 auto TargetController::tick() -> Result<TargetControllerState> {
@@ -396,6 +471,10 @@ auto TargetController::close() -> Result<void> {
     if (state_ == TargetControllerState::precommit || state_ == TargetControllerState::cancelling ||
         state_ == TargetControllerState::committed) {
         return std::unexpected{Error::unavailable};
+    }
+    const auto revoked = revoke_relay();
+    if (!revoked.has_value()) {
+        return std::unexpected{revoked.error()};
     }
     closed_ = true;
     return {};
