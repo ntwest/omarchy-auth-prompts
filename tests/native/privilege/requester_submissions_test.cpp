@@ -71,6 +71,9 @@ struct Cleanup final {
         std::byte{'g'}, std::byte{'e'}, std::byte{'t'},
     };
     result.original_caller = {.uid = 1000U, .pid = 1234, .start_identity = 99U};
+    result.requester_cgroup_identity = 7U;
+    result.invocation_digest = {.value = {std::byte{4}}};
+    result.target_boot_identity = {.value = {std::byte{5}}};
     result.policy_generation = 7U;
     return result;
 }
@@ -84,6 +87,9 @@ struct Cleanup final {
            left.original_caller.uid == right.original_caller.uid &&
            left.original_caller.pid == right.original_caller.pid &&
            left.original_caller.start_identity == right.original_caller.start_identity &&
+           left.requester_cgroup_identity == right.requester_cgroup_identity &&
+           left.invocation_digest.value == right.invocation_digest.value &&
+           left.target_boot_identity.value == right.target_boot_identity.value &&
            left.policy_generation == right.policy_generation;
 }
 
@@ -127,6 +133,8 @@ struct Cleanup final {
         return false;
     }
     const auto duplicate = (*store)->record(first);
+    const auto origin_reserved = (*store)->reserve_origin_proof(first.request_id);
+    const auto origin_reserved_again = (*store)->reserve_origin_proof(first.request_id);
     const auto loaded = (*store)->lookup(first.request_id);
     auto invalid = submission(9U);
     invalid.original_caller.pid = 0;
@@ -166,6 +174,8 @@ struct Cleanup final {
     const int chmod_result = ::chmod(root.c_str(), 0770);
     const auto writable = privilege::RequesterSubmissionStore::open(root);
     return !duplicate.has_value() && duplicate.error() == privilege::Error::denied &&
+           origin_reserved.has_value() && !origin_reserved_again.has_value() &&
+           origin_reserved_again.error() == privilege::Error::denied &&
            !invalid_result.has_value() &&
            invalid_result.error() == privilege::Error::invalid_input && loaded.has_value() &&
            loaded->has_value() && same(**loaded, first) && durable.has_value() &&

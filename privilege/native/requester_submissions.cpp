@@ -29,9 +29,9 @@ namespace omarchy::privilege {
 namespace {
 
 constexpr std::string_view record_magic{"RSB\x01"};
-constexpr std::size_t maximum_target_key_bytes{4'096U};
-constexpr std::size_t minimum_record_bytes{73U};
-constexpr std::size_t maximum_record_bytes{4'192U};
+constexpr std::size_t maximum_field_bytes{4'096U};
+constexpr std::size_t minimum_record_bytes{91U};
+constexpr std::size_t maximum_record_bytes{12'384U};
 
 class Descriptor final {
   public:
@@ -71,9 +71,14 @@ class Descriptor final {
 [[nodiscard]] auto valid_submission(const RequesterSubmission &submission) -> bool {
     return nonzero(submission.request_id.value) && nonzero(submission.route_id.value) &&
            submission.requester_uid != 0U && !submission.target_broker.pinned_key.empty() &&
-           submission.target_broker.pinned_key.size() <= maximum_target_key_bytes &&
+           submission.target_broker.pinned_key.size() <= maximum_field_bytes &&
            submission.original_caller.uid == submission.requester_uid &&
            submission.original_caller.pid > 0 && submission.original_caller.start_identity != 0U &&
+           submission.requester_cgroup_identity != 0U &&
+           !submission.invocation_digest.value.empty() &&
+           submission.invocation_digest.value.size() <= maximum_field_bytes &&
+           !submission.target_boot_identity.value.empty() &&
+           submission.target_boot_identity.value.size() <= maximum_field_bytes &&
            submission.policy_generation != 0U;
 }
 
@@ -86,6 +91,12 @@ class Descriptor final {
         result.push_back(digits[byte >> 4U]);
         result.push_back(digits[byte & 0x0fU]);
     }
+    return result;
+}
+
+[[nodiscard]] auto origin_proof_name(const RequestId &id) -> std::string {
+    std::string result = file_name(id);
+    result.front() = 'p';
     return result;
 }
 
@@ -195,9 +206,14 @@ auto append_array(std::vector<std::uint8_t> &data, const auto &value) -> void {
     append_u32(result, submission.requester_uid);
     append_u32(result, static_cast<std::uint32_t>(submission.target_broker.pinned_key.size()));
     append_array(result, submission.target_broker.pinned_key);
+    append_u32(result, static_cast<std::uint32_t>(submission.invocation_digest.value.size()));
+    append_array(result, submission.invocation_digest.value);
+    append_u32(result, static_cast<std::uint32_t>(submission.target_boot_identity.value.size()));
+    append_array(result, submission.target_boot_identity.value);
     append_u32(result, submission.original_caller.uid);
     append_u32(result, static_cast<std::uint32_t>(submission.original_caller.pid));
     append_u64(result, submission.original_caller.start_identity);
+    append_u64(result, submission.requester_cgroup_identity);
     append_u64(result, submission.policy_generation);
     result.resize(result.size() + 4U);
     const auto sum = checksum(result);
@@ -229,8 +245,8 @@ auto append_array(std::vector<std::uint8_t> &data, const auto &value) -> void {
     const auto requester_uid = take_u32(data, offset);
     const auto key_size = take_u32(data, offset);
     if (!requester_uid.has_value() || !key_size.has_value() || *key_size == 0U ||
-        *key_size > maximum_target_key_bytes || offset > data.size() ||
-        data.size() - offset < *key_size + 28U) {
+        *key_size > maximum_field_bytes || offset > data.size() ||
+        data.size() - offset < *key_size + 46U) {
         return std::unexpected{Error::denied};
     }
     result.requester_uid = *requester_uid;
@@ -239,13 +255,35 @@ auto append_array(std::vector<std::uint8_t> &data, const auto &value) -> void {
         result.target_broker.pinned_key.push_back(static_cast<std::byte>(data[offset + index]));
     }
     offset += *key_size;
+    const auto digest_size = take_u32(data, offset);
+    if (!digest_size.has_value() || *digest_size == 0U || *digest_size > maximum_field_bytes ||
+        offset > data.size() || data.size() - offset < *digest_size + 41U) {
+        return std::unexpected{Error::denied};
+    }
+    result.invocation_digest.value.reserve(*digest_size);
+    for (std::size_t index{}; index < *digest_size; ++index) {
+        result.invocation_digest.value.push_back(static_cast<std::byte>(data[offset + index]));
+    }
+    offset += *digest_size;
+    const auto boot_size = take_u32(data, offset);
+    if (!boot_size.has_value() || *boot_size == 0U || *boot_size > maximum_field_bytes ||
+        offset > data.size() || data.size() - offset < *boot_size + 36U) {
+        return std::unexpected{Error::denied};
+    }
+    result.target_boot_identity.value.reserve(*boot_size);
+    for (std::size_t index{}; index < *boot_size; ++index) {
+        result.target_boot_identity.value.push_back(static_cast<std::byte>(data[offset + index]));
+    }
+    offset += *boot_size;
     const auto original_uid = take_u32(data, offset);
     const auto original_pid = take_u32(data, offset);
     const auto original_start = take_u64(data, offset);
+    const auto cgroup = take_u64(data, offset);
     const auto generation = take_u64(data, offset);
     if (!original_uid.has_value() || !original_pid.has_value() ||
         *original_pid > static_cast<std::uint32_t>(std::numeric_limits<ProcessId>::max()) ||
-        !original_start.has_value() || !generation.has_value() || offset != data.size() - 4U) {
+        !original_start.has_value() || !cgroup.has_value() || !generation.has_value() ||
+        offset != data.size() - 4U) {
         return std::unexpected{Error::denied};
     }
     result.original_caller = {
@@ -253,6 +291,7 @@ auto append_array(std::vector<std::uint8_t> &data, const auto &value) -> void {
         .pid = static_cast<ProcessId>(*original_pid),
         .start_identity = *original_start,
     };
+    result.requester_cgroup_identity = *cgroup;
     result.policy_generation = *generation;
     if (result.request_id.value != request_id.value || !valid_submission(result)) {
         return std::unexpected{Error::denied};
@@ -395,6 +434,27 @@ auto RequesterSubmissionStore::lookup(const RequestId &request_id)
     }
     const std::scoped_lock lock{mutex_};
     return read_record(directory_descriptor_, request_id);
+}
+
+auto RequesterSubmissionStore::reserve_origin_proof(const RequestId &request_id) -> Result<void> {
+    if (!owned_by_current_process() || ::geteuid() != 0 || !nonzero(request_id.value)) {
+        return std::unexpected{Error::denied};
+    }
+    const std::scoped_lock lock{mutex_};
+    const auto record = read_record(directory_descriptor_, request_id);
+    if (!record.has_value() || !record->has_value()) {
+        return std::unexpected{record.has_value() ? Error::denied : record.error()};
+    }
+    const auto name = origin_proof_name(request_id);
+    const Descriptor marker{::openat(directory_descriptor_, name.c_str(),
+                                      O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600)};
+    if (marker.get() < 0) {
+        return std::unexpected{errno == EEXIST ? Error::denied : Error::unavailable};
+    }
+    if (::fsync(marker.get()) != 0 || ::fsync(directory_descriptor_) != 0) {
+        return std::unexpected{Error::unavailable};
+    }
+    return {};
 }
 
 } // namespace omarchy::privilege

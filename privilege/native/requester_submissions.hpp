@@ -21,6 +21,9 @@ struct RequesterSubmission final {
     UserId requester_uid{};
     MachineIdentity target_broker;
     ProcessIdentity original_caller;
+    CgroupIdentity requester_cgroup_identity{};
+    ChallengeDigest invocation_digest;
+    BootIdentity target_boot_identity;
     PolicyGeneration policy_generation{};
 };
 
@@ -52,6 +55,11 @@ class RequesterSubmissionStore final {
     // a fresh KernelPeer before it signs; this store intentionally does not accept RPC input.
     [[nodiscard]] auto lookup(const RequestId &request_id)
         -> Result<std::optional<RequesterSubmission>>;
+
+    // Reserves the one permitted POR issuance before the signer receives the canonical bytes.
+    // A failed reservation or a crash after reservation fails closed: the request cannot obtain
+    // another POR. Status recovery does not consult these reservations.
+    [[nodiscard]] auto reserve_origin_proof(const RequestId &request_id) -> Result<void>;
 
   private:
     [[nodiscard]] auto owned_by_current_process() const noexcept -> bool;

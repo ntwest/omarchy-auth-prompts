@@ -1,0 +1,266 @@
+#include "broker.hpp"
+#include "origin_preflight.hpp"
+#include "requester_origin_proof.hpp"
+#include "requester_submissions.hpp"
+#include "scope.hpp"
+#include "types.hpp"
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cstddef>
+#include <cstdlib>
+#include <expected>
+#include <fcntl.h>
+#include <filesystem>
+#include <iostream>
+#include <memory>
+#include <string>
+#include <string_view>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <system_error>
+#include <unistd.h>
+#include <utility>
+#include <vector>
+
+namespace privilege = omarchy::privilege;
+
+namespace {
+
+[[nodiscard]] auto check(const bool value, const std::string_view label) -> bool {
+    if (!value) {
+        std::cerr << "failed: " << label << '\n';
+    }
+    return value;
+}
+
+constexpr privilege::UserId requester_uid{1000U};
+
+class HeldPeer final {
+  public:
+    HeldPeer(privilege::KernelPeer peer, const int release, const decltype(::getpid()) child) noexcept
+        : peer_{std::move(peer)}, release_{release}, child_{child} {}
+    HeldPeer(const HeldPeer &) = delete;
+    auto operator=(const HeldPeer &) -> HeldPeer & = delete;
+    HeldPeer(HeldPeer &&) = delete;
+    auto operator=(HeldPeer &&) -> HeldPeer & = delete;
+    ~HeldPeer() {
+        const std::byte permit{1};
+        (void)::write(release_, &permit, 1U);
+        (void)::close(release_);
+        (void)::waitpid(child_, nullptr, 0);
+    }
+    [[nodiscard]] auto peer() const noexcept -> const privilege::KernelPeer & { return peer_; }
+
+  private:
+    privilege::KernelPeer peer_;
+    int release_;
+    decltype(::getpid()) child_;
+};
+
+class FixtureSigner final : public privilege::OriginProofSigner {
+  public:
+    [[nodiscard]] auto sign_origin(const privilege::ByteView record) const
+        -> privilege::Result<privilege::Bytes> override {
+        if (record.empty()) {
+            return std::unexpected{privilege::Error::denied};
+        }
+        ++sign_calls_;
+        return signature();
+    }
+    [[nodiscard]] auto verify_origin(const privilege::MachineIdentity &identity,
+                                     const privilege::ByteView record,
+                                     const privilege::ByteView provided) const
+        -> privilege::Result<void> override {
+        if (identity.pinned_key != requester_key() || record.empty() ||
+            !std::ranges::equal(provided, signature())) {
+            return std::unexpected{privilege::Error::denied};
+        }
+        ++verify_calls_;
+        return {};
+    }
+    [[nodiscard]] static auto signature() -> privilege::Bytes {
+        return {std::byte{'p'}, std::byte{'o'}, std::byte{'r'}};
+    }
+    [[nodiscard]] static auto requester_key() -> privilege::Bytes {
+        return {std::byte{'r'}, std::byte{'e'}, std::byte{'q'}};
+    }
+    [[nodiscard]] auto calls() const noexcept -> unsigned int { return sign_calls_ + verify_calls_; }
+
+  private:
+    mutable unsigned int sign_calls_{};
+    mutable unsigned int verify_calls_{};
+};
+
+[[nodiscard]] auto bytes(const std::string_view text) -> privilege::Bytes {
+    privilege::Bytes result;
+    result.reserve(text.size());
+    for (const char value : text) {
+        result.push_back(static_cast<std::byte>(static_cast<unsigned char>(value)));
+    }
+    return result;
+}
+
+[[nodiscard]] auto id(const std::byte value) -> std::array<std::byte, 16> {
+    std::array<std::byte, 16> result{};
+    result.front() = value;
+    return result;
+}
+
+[[nodiscard]] auto capture_peer() -> privilege::Result<std::unique_ptr<HeldPeer>> {
+    std::array<int, 2> sockets{};
+    std::array<int, 2> release{};
+    if (::socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sockets.data()) != 0 ||
+        ::pipe2(release.data(), O_CLOEXEC) != 0 ||
+        !privilege::KernelPeer::enable_capture(sockets[1]).has_value()) {
+        return std::unexpected{privilege::Error::unavailable};
+    }
+    const decltype(::getpid()) child = ::fork();
+    if (child < 0) {
+        return std::unexpected{privilege::Error::unavailable};
+    }
+    if (child == 0) {
+        (void)::close(sockets[1]);
+        (void)::close(release[1]);
+        const bool demoted = ::setgid(requester_uid) == 0 && ::setuid(requester_uid) == 0;
+        const std::byte marker{1};
+        const bool sent = demoted && ::send(sockets[0], &marker, 1U, MSG_NOSIGNAL) == 1;
+        (void)::close(sockets[0]);
+        std::byte permit{};
+        const bool released = ::read(release[0], &permit, 1U) == 1;
+        (void)::close(release[0]);
+        _exit(sent && released ? EXIT_SUCCESS : EXIT_FAILURE);
+    }
+    (void)::close(sockets[0]);
+    (void)::close(release[0]);
+    std::array<std::byte, 1> payload{};
+    auto captured = privilege::KernelPeer::receive(sockets[1], payload);
+    (void)::close(sockets[1]);
+    if (!captured.has_value() || captured->second != 1U || payload.front() != std::byte{1}) {
+        const std::byte permit{1};
+        (void)::write(release[1], &permit, 1U);
+        (void)::close(release[1]);
+        (void)::waitpid(child, nullptr, 0);
+        return std::unexpected{privilege::Error::unavailable};
+    }
+    return std::make_unique<HeldPeer>(std::move(captured->first), release[1], child);
+}
+
+[[nodiscard]] auto policy() -> privilege::Result<privilege::RootPolicy> {
+    const privilege::BrokerLimits limits;
+    privilege::RootPolicyConfiguration configuration{
+        .boot_identity = {.value = bytes("requester-boot")},
+        .profile = {.value = bytes("profile")},
+        .policy_generation = 9U,
+        .limits = limits,
+        .routes = {},
+    };
+    privilege::Route route{
+        .id = {.value = id(std::byte{2})},
+        .profile = configuration.profile,
+        .requester = {.pinned_key = FixtureSigner::requester_key()},
+        .target = {.pinned_key = bytes("target")},
+        .seat = {.pinned_key = bytes("seat")},
+        .selected_key = {.value = bytes("key")},
+        .policy_generation = configuration.policy_generation,
+        .remaining_lifetime = std::chrono::seconds{5},
+    };
+    configuration.routes.push_back({
+        .route = std::move(route),
+        .requester_broker = {.pinned_key = FixtureSigner::requester_key()},
+        .target_broker = {.pinned_key = bytes("target")},
+        .seat_broker = {.pinned_key = bytes("seat-broker")},
+        .allowed_keys = {{.value = bytes("key")}},
+        .caller_uids = {requester_uid},
+        .administrator_uids = {1U},
+    });
+    return privilege::RootPolicy::create(std::move(configuration));
+}
+
+class FixturePolicySource final : public privilege::OriginProofPolicySource {
+  public:
+    [[nodiscard]] auto load_current() const -> privilege::Result<privilege::RootPolicy> override {
+        return policy();
+    }
+};
+
+[[nodiscard]] auto submission(const privilege::KernelPeer &peer) -> privilege::RequesterSubmission {
+    return {
+        .request_id = {.value = id(std::byte{1})},
+        .route_id = {.value = id(std::byte{2})},
+        .requester_uid = requester_uid,
+        .target_broker = {.pinned_key = bytes("target")},
+        .original_caller = peer.process(),
+        .requester_cgroup_identity = peer.cgroup_identity(),
+        .invocation_digest = {.value = bytes("invocation")},
+        .target_boot_identity = {.value = bytes("target-boot")},
+        .policy_generation = 9U,
+    };
+}
+
+[[nodiscard]] auto preflight() -> privilege::OriginPreflight {
+    const privilege::Nonce target_nonce{};
+    privilege::OriginPreflight result{
+        .request_id = {.value = id(std::byte{1})},
+        .route_id = {.value = id(std::byte{2})},
+        .lease = {.route_id = {.value = id(std::byte{2})}, .cgroup_identity = 7U, .generation = 1U},
+        .target_nonce = target_nonce,
+        .relay_peer = {.uid = requester_uid, .pid = 99, .start_identity = 7U},
+        .relay_cgroup = 7U,
+        .invocation_digest = {.value = bytes("invocation")},
+        .target_boot_identity = {.value = bytes("target-boot")},
+        .policy_generation = 9U,
+    };
+    result.target_nonce.value.front() = std::byte{4};
+    return result;
+}
+
+[[nodiscard]] auto root_case() -> bool {
+    const auto directory = std::filesystem::path{"/tmp"} /
+                           ("requester-origin-proof-" + std::to_string(::getpid()));
+    if (::mkdir(directory.c_str(), 0700) != 0) {
+        return false;
+    }
+    const auto cleanup = [&directory] {
+        std::error_code error;
+        std::filesystem::remove_all(directory, error);
+    };
+    const auto captured = capture_peer();
+    const auto loaded_policy = policy();
+    const auto store = privilege::RequesterSubmissionStore::open(directory);
+    if (!captured.has_value() || !loaded_policy.has_value() || !store.has_value() ||
+        !(*store)->record(submission((*captured)->peer())).has_value()) {
+        cleanup();
+        return false;
+    }
+    FixtureSigner signer;
+    const FixturePolicySource policy_source;
+    const auto service = privilege::RequesterOriginProofService::create(
+        **store, policy_source, signer);
+    if (!service.has_value()) {
+        cleanup();
+        return false;
+    }
+    // This binary does not create a root-owned route scope. A captured process alone must never
+    // reach the signer. The positive path belongs to the authority guest, which creates the
+    // enrolled remote scope before calling this inactive service.
+    const auto refused = (*service)->issue((*captured)->peer(), preflight());
+    const bool passed = check(!refused.has_value(), "unscoped caller is refused") &&
+                        check(signer.calls() == 0U, "refusal does not open signer seam");
+    cleanup();
+    return passed;
+}
+
+} // namespace
+
+auto main() -> int {
+    if (::geteuid() != 0) {
+        return check(!privilege::RequesterOriginProofService::is_available_to_current_process(),
+                     "unprivileged process cannot construct requester POR service")
+                   ? EXIT_SUCCESS
+                   : EXIT_FAILURE;
+    }
+    return root_case() ? EXIT_SUCCESS : EXIT_FAILURE;
+}
