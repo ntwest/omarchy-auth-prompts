@@ -211,3 +211,46 @@ def test_cli_exposes_an_optional_argv_main_entry_point() -> None:
 
     assert callable(candidate)
     assert candidate.__defaults__ == (None,)
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ("open", "--on", "main", "--key", "0406", "--ttl", "0s"),
+        ("open", "--on", "main", "--key", "0406", "--ttl", "86401s"),
+        ("run", "--on", "main", "--approval-ttl", "601s", "--", "/usr/bin/id"),
+        ("run", "--on", "main", "--approval-ttl", "nope", "--", "/usr/bin/id"),
+        ("run", "--on", "main", "--approval-ttl", "120s", "--"),
+        ("launch", "--on", "main", "--"),
+    ],
+)
+def test_finite_ttls_and_nonempty_commands_are_required(argv: Sequence[str]) -> None:
+    """Malformed finite lifetimes and empty commands stop before any client dispatch."""
+    module = _cli_module()
+
+    with pytest.raises(module.CLIError):
+        module.parse_request(argv)
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ("open", "--on", "unknown-machine", "--key", "0406", "--ttl", "600s"),
+        ("open", "--on", "main", "--allow", "main", "--key", "0406", "--ttl", "600s"),
+        ("run", "--on", "main", "--to", "unknown-machine", "--", "/usr/bin/id"),
+        ("run", "--on", "main", "--to", "main", "--", "/usr/bin/id"),
+    ],
+)
+def test_unknown_or_self_target_is_refused_by_the_cli(argv: Sequence[str]) -> None:
+    """The CLI names only the enrolled three-machine topology before transport exists."""
+    module = _cli_module()
+
+    with pytest.raises(module.CLIError):
+        module.parse_request(argv)
+
+
+def test_main_fails_closed_without_a_configured_production_client() -> None:
+    """Parsing a command never silently opens SSH or falls back to local pkexec."""
+    module = _cli_module()
+
+    assert module.main(("list",)) == 64
