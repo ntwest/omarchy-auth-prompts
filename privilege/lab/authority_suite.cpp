@@ -3554,6 +3554,10 @@ auto run(const std::filesystem::path &image, const std::filesystem::path &enroll
     const bool v2_onward = (mode != RunMode::full && mode != RunMode::admission) ||
                            v2_onward_lifecycle(**launcher, *instance, *route, held_scope.get(),
                                                **outcomes, public_key, administrator_enrollment);
+    if (mode == RunMode::admission && (selected != 0 || !broker_admission || !v2_onward)) {
+        std::cerr << "admission selected=" << selected << " broker=" << broker_admission
+                  << " onward=" << v2_onward << '\n';
+    }
     return broker_admission && v2_onward && selected == 0 ? 0 : 1;
 }
 
