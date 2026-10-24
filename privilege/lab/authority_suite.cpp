@@ -64,7 +64,7 @@ constexpr char agent_death_path[] = "/run/omarchy-privilege-lab/agent-death-on-b
 constexpr std::string_view agent_death_token{"kill-after-bound-begin-v1\n"};
 constexpr int marker_descriptor = 3;
 
-enum class RunMode { full, one_request, admission, agent_death, native_denial, implicit };
+enum class RunMode { full, one_request, admission, agent_death, native_denial, implicit, timing };
 
 struct DeathReport final {
     privilege::RequestId job;
@@ -1377,6 +1377,61 @@ auto run_implicit(privilege::Launcher &launcher, const privilege::Route &route,
                  "implicit_authorization_requires_approval");
 }
 
+auto run_timing_cancel(privilege::Launcher &launcher, const privilege::Route &route,
+                       const privilege::Scope &scope, const privilege::ByteView public_key)
+    -> bool {
+    const auto output = random_id();
+    auto job = lifecycle_job(launcher, scope, output);
+    if (!job.has_value()) {
+        std::cerr << "authority timing=cancel stage=prepare\n";
+        return false;
+    }
+    auto receipt = verified_receipt(launcher, *job, route, public_key);
+    if (!receipt.has_value() || !attach_guest_turn(launcher, *job)) {
+        std::cerr << "authority timing=cancel stage=receipt_or_turn\n";
+        return false;
+    }
+    auto cancelled = launcher.cancel_job(job->request_id);
+    auto stale_commit = launcher.commit_job(*job, *receipt);
+    auto durable = launcher.query_outcome(job->request_id);
+    const bool refused = cancelled.has_value() && stale_commit.has_value() && durable.has_value() &&
+                         std::holds_alternative<privilege::NotStarted>(cancelled->outcome) &&
+                         std::holds_alternative<privilege::NotStarted>(stale_commit->outcome) &&
+                         std::holds_alternative<privilege::NotStarted>(durable->outcome) &&
+                         job->parent.pid == 0 && job->child.pid == 0 &&
+                         !std::filesystem::exists(observation_path(output));
+    return check(refused, "cancel_before_commit_is_not_started");
+}
+
+auto run_timing_expiry(privilege::Launcher &launcher, const privilege::Route &route,
+                       const privilege::Scope &scope, const privilege::ByteView public_key)
+    -> bool {
+    const auto output = random_id();
+    auto job = lifecycle_job(launcher, scope, output);
+    if (!job.has_value()) {
+        std::cerr << "authority timing=expiry stage=prepare\n";
+        return false;
+    }
+    auto deadline = launcher.target_deadline(job->request_id);
+    auto receipt = verified_receipt(launcher, *job, route, public_key);
+    if (!deadline.has_value() || !receipt.has_value() ||
+        std::chrono::steady_clock::now() >= *deadline || !attach_guest_turn(launcher, *job)) {
+        std::cerr << "authority timing=expiry stage=receipt_or_turn\n";
+        return false;
+    }
+    while (std::chrono::steady_clock::now() < *deadline) {
+        (void)::poll(nullptr, 0U, 10);
+    }
+    auto refused_commit = launcher.commit_job(*job, *receipt);
+    auto durable = launcher.query_outcome(job->request_id);
+    const bool refused =
+        !refused_commit.has_value() && refused_commit.error() == privilege::Error::denied &&
+        durable.has_value() && std::holds_alternative<privilege::NotStarted>(durable->outcome) &&
+        job->parent.pid == 0 && job->child.pid == 0 &&
+        !std::filesystem::exists(observation_path(output));
+    return check(refused, "expiry_before_commit_refuses");
+}
+
 auto run_selected_mode(const RunMode mode, privilege::Launcher &launcher,
                        const privilege::AuthorityInstance &instance,
                        privilege::OutcomeStore &outcomes, const privilege::Route &route,
@@ -1397,6 +1452,11 @@ auto run_selected_mode(const RunMode mode, privilege::Launcher &launcher,
         return run_native_denial(launcher, route, scope, public_key) ? 0 : 1;
     case RunMode::implicit:
         return run_implicit(launcher, route, scope, public_key) ? 0 : 1;
+    case RunMode::timing:
+        return run_timing_cancel(launcher, route, scope, public_key) &&
+                       run_timing_expiry(launcher, route, scope, public_key)
+                   ? 0
+                   : 1;
     case RunMode::one_request:
     case RunMode::full:
         return run_with_launcher(launcher, instance, outcomes, route, scope, public_key,
@@ -1406,7 +1466,7 @@ auto run_selected_mode(const RunMode mode, privilege::Launcher &launcher,
 }
 
 auto parse_run_mode(const std::string_view command) -> std::optional<RunMode> {
-    constexpr std::array<std::pair<std::string_view, RunMode>, 6> names{
+    constexpr std::array<std::pair<std::string_view, RunMode>, 7> names{
         {
             {"run", RunMode::full},
             {"run-one", RunMode::one_request},
@@ -1414,6 +1474,7 @@ auto parse_run_mode(const std::string_view command) -> std::optional<RunMode> {
             {"run-lifecycle-death", RunMode::agent_death},
             {"run-lifecycle-deny", RunMode::native_denial},
             {"run-lifecycle-implicit", RunMode::implicit},
+            {"run-timing", RunMode::timing},
         },
     };
     const auto found = std::ranges::find_if(
@@ -1486,8 +1547,12 @@ auto run(const std::filesystem::path &image, const std::filesystem::path &enroll
         return 1;
     }
     ScopeGuard const held_scope{*scope};
-    auto launcher =
-        privilege::Launcher::create(*instance, *route, **outcomes, administrator_enrollment);
+    privilege::LauncherOptions options;
+    if (mode == RunMode::timing) {
+        options.pending_approval_timeout = std::chrono::seconds{5};
+    }
+    auto launcher = privilege::Launcher::create(*instance, *route, **outcomes,
+                                                administrator_enrollment, options);
     if (!launcher.has_value()) {
         std::cerr << "launcher error=" << static_cast<int>(launcher.error()) << '\n';
         return 1;
@@ -1648,7 +1713,7 @@ auto main(const int argc, char *const *const argv) -> int {
         return run(argv[2], argv[3], argv[4], argv[5], argv[6], *mode);
     }
     std::cerr << "usage: privilege_authority_suite run|run-one|run-admission|"
-                 "run-lifecycle-death|run-lifecycle-deny|run-lifecycle-implicit "
+                 "run-lifecycle-death|run-lifecycle-deny|run-lifecycle-implicit|run-timing "
                  "<image> <enrollment> "
                  "<review> "
                  "<administrator-enrollment> <public-key-blob-file>\n";

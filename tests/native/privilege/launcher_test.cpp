@@ -274,5 +274,14 @@ auto main() -> int {
         now, (now - std::chrono::nanoseconds{1}).time_since_epoch(), route,
         std::chrono::seconds{120});
     valid = check(!expired.has_value(), "expired absolute scope") && valid;
+    const auto at_boundary = privilege::derive_target_deadline(now, now.time_since_epoch(), route,
+                                                               std::chrono::seconds{120});
+    valid = check(!at_boundary.has_value(), "scope expiry at exact monotonic boundary") && valid;
+    const auto one_tick = privilege::derive_target_deadline(
+        now, (now + std::chrono::nanoseconds{1}).time_since_epoch(), route,
+        std::chrono::seconds{120});
+    valid = check(one_tick.has_value() && *one_tick == now + std::chrono::nanoseconds{1},
+                  "one nanosecond of scope lifetime remains") &&
+            valid;
     return valid ? 0 : 1;
 }
