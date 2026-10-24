@@ -9,6 +9,8 @@
 #include "outcomes.hpp"
 #include "policy_image.hpp"
 #include "protocol.hpp"
+#include "requester_origin_proof.hpp"
+#include "requester_submissions.hpp"
 #include "scope.hpp"
 #include "types.hpp"
 
@@ -1326,6 +1328,42 @@ class GuestOriginVerifier final : public privilege::OriginAttestationVerifier {
     }
 };
 
+class GuestOriginProofSigner final : public privilege::OriginProofSigner {
+  public:
+    [[nodiscard]] auto sign_origin(const privilege::ByteView record) const
+        -> privilege::Result<privilege::Bytes> override {
+        return record.empty()
+                   ? privilege::Result<privilege::Bytes>{
+                         std::unexpected{privilege::Error::denied}}
+                   : privilege::Result<privilege::Bytes>{bytes("guest-v2-origin-signature")};
+    }
+
+    [[nodiscard]] auto verify_origin(const privilege::MachineIdentity &identity,
+                                     const privilege::ByteView record,
+                                     const privilege::ByteView signature) const
+        -> privilege::Result<void> override {
+        const privilege::Bytes expected = bytes("guest-v2-origin-signature");
+        return identity.pinned_key == guest_requester_broker().pinned_key && !record.empty() &&
+                       std::ranges::equal(signature, expected)
+                   ? privilege::Result<void>{}
+                   : privilege::Result<void>{std::unexpected{privilege::Error::denied}};
+    }
+};
+
+class GuestOriginProofPolicySource final : public privilege::OriginProofPolicySource {
+  public:
+    explicit GuestOriginProofPolicySource(privilege::RootPolicy policy) noexcept
+        : policy_{std::move(policy)} {}
+
+    [[nodiscard]] auto load_current() const -> privilege::Result<privilege::RootPolicy> override {
+        return policy_;
+    }
+
+  private:
+    privilege::RootPolicy policy_;
+};
+
+
 class GuestOriginPeerClassifier final : public privilege::OriginPreflightPeerClassifier {
   public:
     explicit GuestOriginPeerClassifier(const privilege::RouteId route) : route_{route} {}
@@ -1366,6 +1404,58 @@ auto claim_v2_origin(privilege::OriginPreflightState &state, const privilege::Ke
         .signature = bytes("guest-v2-origin-signature"),
     };
     return state.claim(peer, policy, attestation);
+}
+
+[[nodiscard]] auto requester_origin_proof_matrix(
+    privilege::OriginPreflightState &state, const privilege::KernelPeer &peer,
+    const privilege::RootPolicy &policy, const privilege::OriginPreflightLease &lease,
+    const privilege::Invocation &invocation, const privilege::AuthorityInstance &instance) -> bool {
+    const auto digest = privilege::invocation_digest(invocation);
+    if (!digest.has_value()) {
+        return false;
+    }
+    const auto issued = state.issue(peer, policy, random_id(), lease, *digest);
+    if (!issued.has_value()) {
+        return false;
+    }
+    const auto directory = std::filesystem::path{guest_state_root} /
+                           ("requester-origin-" + hex(issued->request_id));
+    if (!make_directory(directory)) {
+        return false;
+    }
+    const auto store = privilege::RequesterSubmissionStore::open(directory);
+    if (!store.has_value()) {
+        return false;
+    }
+    const privilege::RequesterSubmission submission{
+        .request_id = issued->request_id,
+        .route_id = issued->route_id,
+        .requester_uid = peer.process().uid,
+        .target_broker = guest_requester_broker(),
+        .original_caller = peer.process(),
+        .requester_cgroup_identity = peer.cgroup_identity(),
+        .invocation_digest = issued->invocation_digest,
+        .target_boot_identity = instance.broker_boot_identity,
+        .policy_generation = instance.policy_generation,
+    };
+    GuestOriginProofPolicySource policy_source{policy};
+    GuestOriginProofSigner signer;
+    const auto service =
+        privilege::RequesterOriginProofService::create(**store, policy_source, signer);
+    if (!service.has_value() || !(*store)->record(submission).has_value()) {
+        return false;
+    }
+    const auto proof = (*service)->issue(peer, *issued);
+    const auto claimed = proof.has_value()
+                             ? state.claim(peer, policy, *proof)
+                             : privilege::Result<privilege::VerifiedOriginPreflight>{
+                                   std::unexpected{privilege::Error::denied}};
+    const auto replay = proof.has_value()
+                            ? (*service)->issue(peer, *issued)
+                            : privilege::Result<privilege::OriginAttestation>{
+                                  std::unexpected{privilege::Error::denied}};
+    return check(proof.has_value() && claimed.has_value() && !replay.has_value(),
+                 "requester_origin_proof_scoped_once");
 }
 
 auto v2_pap1_receipt_refused(privilege::Launcher &launcher, const privilege::Scope &scope,
@@ -1534,6 +1624,8 @@ auto v2_onward_lifecycle(privilege::Launcher &launcher,
     if (!strict_launcher.has_value()) {
         return failed("strict_launcher");
     }
+    const bool requester_por = requester_origin_proof_matrix(**state, peer->peer(), *policy, *lease,
+                                                              *invocation, instance);
     const auto unbound_claim =
         claim_v2_origin(**state, peer->peer(), *policy, *lease, *invocation, random_id());
     if (!unbound_claim.has_value()) {
@@ -1564,7 +1656,7 @@ auto v2_onward_lifecycle(privilege::Launcher &launcher,
                      v2_pap2_receipt_commits(launcher, scope, outcomes, *invocation, *claimed,
                                              route, peer->peer(), public_key),
                  "v2_claimed_origin_sidecar_bound_and_pap2_receipt_commits_"
-                 "attested_owner");
+                 "attested_owner") && requester_por;
 }
 
 [[nodiscard]] auto wire_text(const privilege::ByteView value) -> std::string {

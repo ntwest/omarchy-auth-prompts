@@ -727,6 +727,7 @@ lab_relay_native_assertions() {
             broker_scoped_relay_rpc_launches_after_ack
             broker_scoped_relay_rpc_returns_exactly_one_pidfd_and_streams
             broker_scoped_relay_rpc_socket_tamper_refused
+            requester_origin_proof_scoped_once
             )
             ;;
         lifecycle-death) checks=(agent_death_has_no_fallback) ;;

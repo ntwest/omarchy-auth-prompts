@@ -208,6 +208,8 @@ admission_input_paths=(
     privilege/native/broker.hpp privilege/native/broker.cpp privilege/native/broker_wire.hpp
     privilege/native/broker_wire.cpp privilege/native/broker_server.hpp
     privilege/native/broker_server.cpp tests/native/privilege/broker_server_test.cpp
+    privilege/native/requester_submissions.hpp privilege/native/requester_submissions.cpp
+    privilege/native/requester_origin_proof.hpp privilege/native/requester_origin_proof.cpp
     privilege/native/launcher.hpp privilege/native/launcher.cpp
     privilege/native/offline_verifier.cpp privilege/native/polkit_agent.hpp
     privilege/native/polkit_agent.cpp tests/native/privilege/authority_marker_test.cpp

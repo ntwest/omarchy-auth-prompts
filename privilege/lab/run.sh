@@ -522,6 +522,7 @@ if [[ $suite == scope || $suite == scope-attacks || $suite == authority || $suit
             broker_scoped_relay_rpc_launches_after_ack
             broker_scoped_relay_rpc_returns_exactly_one_pidfd_and_streams
             broker_scoped_relay_rpc_socket_tamper_refused
+            requester_origin_proof_scoped_once
         )
     elif [[ $suite == authority-seat-death ]]; then
         native_checks=(
