@@ -318,11 +318,17 @@ def numbered_argv(argv: Sequence[bytes]) -> tuple[str, ...]:
     """Render every command byte reversibly for the approval display."""
     def escaped(argument: bytes) -> str:
         return "".join(
-            chr(byte) if 0x20 <= byte <= 0x7E and byte not in (0x22, 0x5C) else f"\\x{byte:02x}"
+            "\\\\" if byte == 0x5C else chr(byte) if 0x20 <= byte <= 0x7E else f"\\x{byte:02x}"
             for byte in argument
         )
 
-    return tuple(f'{index}: "{escaped(argument)}"' for index, argument in enumerate(argv))
+    rendered = tuple(
+        f"{index} [{len(argument)} {'byte' if len(argument) == 1 else 'bytes'}]: {escaped(argument)}"
+        for index, argument in enumerate(argv)
+    )
+    if len("\n".join(rendered)) > MAX_RENDERED_COMMAND_BYTES:
+        raise ProtocolError("numbered argument display exceeds the limit")
+    return rendered
 
 
 def validate_pkexec_strings(argv: Sequence[bytes], *, display_limit: int) -> None:

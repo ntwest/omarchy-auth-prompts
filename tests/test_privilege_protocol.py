@@ -127,15 +127,32 @@ def test_empty_non_nul_argument_round_trips() -> None:
     )
 
 
-def test_numbered_argv_is_reversible_for_whitespace_and_control_bytes() -> None:
+def test_numbered_argv_matches_the_popup_golden_rendering() -> None:
     """A display that drops byte values can make the approved command ambiguous."""
-    argv = (b"/usr/bin/printf", b"a b", b"\t")
+    argv = (b"/usr/bin/printf", b'"quoted"', b"one\\two", b"", b"\t")
 
     assert numbered_argv(argv) == (
-        '0: "/usr/bin/printf"',
-        '1: "a b"',
-        '2: "\\x09"',
+        "0 [15 bytes]: /usr/bin/printf",
+        '1 [8 bytes]: "quoted"',
+        "2 [7 bytes]: one\\\\two",
+        "3 [0 bytes]: ",
+        "4 [1 byte]: \\x09",
     )
+
+
+def test_numbered_argv_refuses_control_heavy_output_above_display_limit() -> None:
+    """A compact signed argv can expand past the card's safe plain-text limit."""
+    argv = (b"\x01" * 4_095,) * 4
+
+    with pytest.raises(ProtocolError, match="display"):
+        numbered_argv(argv)
+
+
+def test_numbered_argv_accepts_the_exact_popup_display_boundary() -> None:
+    """Python and the popup accept the same 16,384-character inspection view."""
+    argv = tuple(b"x" * size for size in (4_079, 4_079, 4_079, 4_080))
+
+    assert len("\n".join(numbered_argv(argv))) == 16_384
 
 
 def test_pkexec_utf8_shortening_refuses_before_pin() -> None:
