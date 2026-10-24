@@ -7,6 +7,7 @@
 #include <array>
 #include <chrono>
 #include <cstddef>
+#include <cstdint>
 #include <iostream>
 #include <string_view>
 #include <utility>
@@ -461,6 +462,10 @@ namespace {
     invalid_tag[5] = std::byte{1};
     privilege::Bytes wrong_magic = *encoded;
     wrong_magic[3] = std::byte{'X'};
+    volatile std::uint8_t invalid_error_value{0xffU};
+    const privilege::ScopedRelayLaunchReply invalid{privilege::ScopedRelayLaunchRefusal{
+        .error = static_cast<privilege::Error>(invalid_error_value),
+    }};
     return check(received != nullptr && received->error == privilege::Error::expired,
                  "scoped relay refusal preserves typed error") &&
            check(!privilege::decode_scoped_relay_launch_response(*encoded,
@@ -474,7 +479,9 @@ namespace {
            check(!privilege::decode_scoped_relay_launch_response(invalid_tag, {}).has_value(),
                  "scoped relay acknowledgement rejects unknown tag") &&
            check(!privilege::decode_scoped_relay_launch_response(wrong_magic, {}).has_value(),
-                 "scoped relay acknowledgement rejects wrong magic");
+                 "scoped relay acknowledgement rejects wrong magic") &&
+           check(!privilege::encode_scoped_relay_launch_response(invalid).has_value(),
+                 "scoped relay acknowledgement refuses invalid error");
 }
 
 [[nodiscard]] auto scoped_relay_launch_acknowledgement_refuses_noncanonical_success() -> bool {
