@@ -679,9 +679,16 @@ class FixtureClock final : public privilege::StatusClock {
                              ? (*session)->answer(*kernel, *submission)
                              : privilege::Result<privilege::SignedStatusOutcome>{
                                    std::unexpected{privilege::Error::invalid_input}};
+    const auto replay = submission.has_value()
+                            ? (*session)->answer(*kernel, *submission)
+                            : privilege::Result<privilege::SignedStatusOutcome>{
+                                  std::unexpected{privilege::Error::invalid_input}};
     return check(!outcome.has_value() && outcome.error() == privilege::Error::expired,
                  "authority callback cannot produce a signed status after deadline") &&
-           check(authority.outcome_queries == 1U, "authority callback was exercised once");
+           check(!replay.has_value() && replay.error() == privilege::Error::denied,
+                 "expired callback proof cannot be replayed") &&
+           check(authority.status_read_attempts == 1U && authority.outcome_queries == 1U,
+                 "replay cannot invoke the authority callback again");
 }
 
 [[nodiscard]] auto rejects_generic_signature_namespaces() -> bool {
