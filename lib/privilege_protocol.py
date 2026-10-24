@@ -35,12 +35,13 @@ class CryptoError(ValueError):
 
 
 class BrokerPurpose(Enum):
-    """The four mutually exclusive signature namespaces."""
+    """The broker signature namespaces accepted by the native verifier."""
 
     CHALLENGE = 1
     ORIGIN = 2
     ROUTE = 3
     APPROVAL = 4
+    CHALLENGE_V2 = 6
 
     @property
     def namespace(self) -> bytes:
@@ -49,6 +50,18 @@ class BrokerPurpose(Enum):
             BrokerPurpose.ORIGIN: b"omarchy-privilege-origin-v1",
             BrokerPurpose.ROUTE: b"omarchy-privilege-route-v1",
             BrokerPurpose.APPROVAL: b"omarchy-privilege-approval-v1",
+            BrokerPurpose.CHALLENGE_V2: b"omarchy-privilege-challenge-v2",
+        }[self]
+
+    @property
+    def helper_label(self) -> str:
+        """Return the fixed command-line name understood by the native verifier."""
+        return {
+            BrokerPurpose.CHALLENGE: "challenge",
+            BrokerPurpose.ORIGIN: "origin",
+            BrokerPurpose.ROUTE: "route",
+            BrokerPurpose.APPROVAL: "approval",
+            BrokerPurpose.CHALLENGE_V2: "challenge-v2",
         }[self]
 
 
@@ -464,7 +477,7 @@ def verify_broker_record(
     )
     try:
         completed = subprocess.run(
-            [_verify_helper(), "--role", "broker", "--purpose", purpose.name.lower()],
+            [_verify_helper(), "--role", "broker", "--purpose", purpose.helper_label],
             input=request,
             capture_output=True,
             check=False,
