@@ -18,6 +18,7 @@ from privilege_lab import (
     SuiteSnapshot,
     ValidationError,
     authority_coverage,
+    validate_artifact_lock,
     validate_composite_proof,
     validate_suite_snapshot,
 )
@@ -55,15 +56,20 @@ def _proof_fixture(tmp_path: Path) -> tuple[Path, ProofSuiteInputs, Path, Path, 
     source_paths = (
         "privilege/lab/guest-run.sh",
         ".privilege-build/native/privilege_authority_suite",
+        "privilege/lab/reviewed-artifacts.lock.json",
     )
     seed_paths = ("guest-run.sh", "authority-suite")
-    pairs = tuple(zip(source_paths, seed_paths, strict=True))
+    pairs = tuple(zip(source_paths[:2], seed_paths, strict=True))
     spec = ProofSuiteInputs(
         suite="authority-reverse", source_paths=source_paths,
         seed_paths=seed_paths, stage_pairs=pairs,
     )
-    for name, contents in zip(source_paths, (b"guest-v1", b"native-v1"), strict=True):
+    for name, contents in zip(source_paths[:2], (b"guest-v1", b"native-v1"), strict=True):
         (repo / name).write_bytes(contents)
+    (repo / source_paths[2]).write_text(json.dumps({
+        "version": 1,
+        "artifacts": {source_paths[1]: _hash(repo / source_paths[1])},
+    }))
     for source, staged in pairs:
         (seed / staged).write_bytes((repo / source).read_bytes())
     source_manifest = reports / "authority-reverse-inputs.sha256"
@@ -137,6 +143,53 @@ def test_composite_snapshot_rejects_current_source_drift(tmp_path: Path) -> None
     (repo / "privilege/lab/guest-run.sh").write_bytes(b"guest-v2")
     with pytest.raises(ValidationError, match="current source differs"):
         validate_suite_snapshot(repo, spec)
+
+
+def test_reviewed_lock_rejects_self_consistent_ignored_binary_substitution(tmp_path: Path) -> None:
+    """Regenerating all local proof files cannot rebase a reviewed binary digest."""
+    repo, spec, report_path, source_manifest, seed = _proof_fixture(tmp_path)
+    (repo / ".privilege-build/native/privilege_authority_suite").write_bytes(b"substituted-native")
+    (seed / "authority-suite").write_bytes(b"substituted-native")
+    _manifest(source_manifest, repo, spec.source_paths)
+    seed_manifest = repo / ".privilege-build/reports/authority-reverse-seed.sha256"
+    _manifest(seed_manifest, seed, spec.seed_paths)
+    (seed / "authority-reverse-source.sha256").write_bytes(source_manifest.read_bytes())
+    (seed / "authority-reverse-seed.sha256").write_bytes(seed_manifest.read_bytes())
+    iso = repo / ".privilege-build/seed/authority-reverse.iso"
+    iso.unlink()
+    _write_iso(seed, iso)
+    report = json.loads(report_path.read_text())
+    report["evidence"]["authority_reverse_source_manifest_sha256"] = _hash(source_manifest)
+    report["evidence"]["authority_reverse_seed_manifest_sha256"] = _hash(seed_manifest)
+    report["evidence"]["authority_reverse_seed_iso_sha256"] = _hash(iso)
+    report_path.write_text(json.dumps(report))
+    serial = repo / ".privilege-build/serial/authority-reverse.log"
+    original = serial.read_text()
+    serial.write_text(original.replace(
+        original.split("authority_reverse_source_manifest_sha256=", 1)[1][:64],
+        _hash(source_manifest),
+    ).replace(
+        original.split("authority_reverse_seed_manifest_sha256=", 1)[1][:64],
+        _hash(seed_manifest),
+    ))
+    with pytest.raises(ValidationError, match="reviewed artifact"):
+        validate_suite_snapshot(repo, spec)
+
+
+def test_reviewed_lock_requires_complete_exact_artifact_set(tmp_path: Path) -> None:
+    """The tracked lock cannot silently omit a binary or add unchecked files."""
+    repo, spec, _, _, _ = _proof_fixture(tmp_path)
+    assert len(validate_artifact_lock(repo, (spec,))) == 1
+    path = repo / "privilege/lab/reviewed-artifacts.lock.json"
+    document = json.loads(path.read_text())
+    document["artifacts"][".privilege-build/native/unrelated"] = "0" * 64
+    path.write_text(json.dumps(document))
+    with pytest.raises(ValidationError, match="missing or extra"):
+        validate_artifact_lock(repo, (spec,))
+    document["artifacts"] = {}
+    path.write_text(json.dumps(document))
+    with pytest.raises(ValidationError, match=r"invalid entries|missing or extra"):
+        validate_artifact_lock(repo, (spec,))
 
 
 def test_composite_snapshot_rejects_self_consistent_seed_substitution(tmp_path: Path) -> None:

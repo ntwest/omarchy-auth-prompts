@@ -6,6 +6,7 @@ policy_input_paths=(
     "privilege/lab/run.sh"
     "privilege/lab/prepare.sh"
     "privilege/lab/provenance.sh"
+    "privilege/lab/reviewed-artifacts.lock.json"
     "privilege/lab/policy-transition"
     "privilege/lab/policy_suite.cpp"
     "privilege/lab/pending_auth_agent.cpp"
@@ -64,7 +65,7 @@ policy_verify_seed() (
 # keeps a later unrelated implementation edit from changing an earlier proof.
 scope_input_paths=(
     privilege/lab/guest-run.sh privilege/lab/run.sh privilege/lab/prepare.sh
-    privilege/lab/provenance.sh privilege/lab/image.lock
+    privilege/lab/provenance.sh privilege/lab/reviewed-artifacts.lock.json privilege/lab/image.lock
     privilege/lab/arch-boxes.asc privilege/lab/scope_suite.cpp
     privilege/native/scope.hpp privilege/native/scope.cpp
     privilege/native/outcomes.hpp privilege/native/outcomes.cpp
@@ -113,7 +114,8 @@ authority_input_paths=(
 authority_one_input_paths=("${authority_input_paths[@]}")
 callback_input_paths=(
     privilege/lab/guest-run.sh privilege/lab/run.sh privilege/lab/prepare.sh
-    privilege/lab/provenance.sh privilege/lab/image.lock privilege/lab/arch-boxes.asc
+    privilege/lab/provenance.sh privilege/lab/reviewed-artifacts.lock.json
+    privilege/lab/image.lock privilege/lab/arch-boxes.asc
     privilege/lab/callback_suite.cpp privilege/lab/authority_suite.cpp
     privilege/native/CMakeLists.txt privilege/native/CMakePresets.json privilege/native/gate.sh
     privilege/native/types.hpp privilege/native/authority_instance.hpp
@@ -131,7 +133,8 @@ callback_input_paths=(
 )
 admission_input_paths=(
     privilege/lab/guest-run.sh privilege/lab/run.sh privilege/lab/prepare.sh
-    privilege/lab/provenance.sh privilege/lab/image.lock privilege/lab/arch-boxes.asc
+    privilege/lab/provenance.sh privilege/lab/reviewed-artifacts.lock.json
+    privilege/lab/image.lock privilege/lab/arch-boxes.asc
     privilege/lab/admission-public-blob privilege/lab/authority_suite.cpp
     privilege/lab/policy_suite.cpp privilege/lab/policy-transition
     privilege/native/CMakeLists.txt privilege/native/CMakePresets.json privilege/native/gate.sh

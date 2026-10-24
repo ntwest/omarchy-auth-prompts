@@ -941,6 +941,54 @@ def _verify_iso_files(iso: Path, expected: Mapping[str, str]) -> None:
                 raise ValidationError(f"seed ISO differs from frozen seed: {name}")
 
 
+_REVIEWED_ARTIFACT_LOCK = "privilege/lab/reviewed-artifacts.lock.json"
+
+
+def _read_reviewed_artifact_lock(repository: Path) -> dict[str, str]:
+    path = repository / _REVIEWED_ARTIFACT_LOCK
+    if not _is_regular_file(path):
+        raise ValidationError("reviewed artifact lock is missing")
+    try:
+        decoded = _ReportDecoder(path.read_text(encoding="utf-8")).decode()
+    except (OSError, UnicodeDecodeError) as exc:
+        raise ValidationError("reviewed artifact lock cannot be read") from exc
+    document = _required_mapping(decoded, {"version", "artifacts"})
+    if type(document["version"]) is not int or document["version"] != 1:
+        raise ValidationError("reviewed artifact lock version is invalid")
+    artifacts = document["artifacts"]
+    if not isinstance(artifacts, dict) or not artifacts:
+        raise ValidationError("reviewed artifact lock has invalid entries")
+    checked: dict[str, str] = {}
+    for name, digest in artifacts.items():
+        if (
+            not name.startswith(".privilege-build/")
+            or not _safe_manifest_name(name)
+            or not isinstance(digest, str)
+            or _SHA256.fullmatch(digest) is None
+        ):
+            raise ValidationError("reviewed artifact lock has invalid entries")
+        checked[name] = digest
+    return checked
+
+
+def validate_artifact_lock(repository: Path, inputs: tuple[ProofSuiteInputs, ...]) -> dict[str, str]:
+    """Require an exact tracked digest set for all staged ignored artifacts."""
+    expected = {
+        original
+        for suite in inputs
+        for original, _ in suite.stage_pairs
+        if original.startswith(".privilege-build/")
+    }
+    locked = _read_reviewed_artifact_lock(repository)
+    if not expected or set(locked) != expected:
+        raise ValidationError("reviewed artifact lock has missing or extra entries")
+    for name, digest in locked.items():
+        path = repository / name
+        if not _is_regular_file(path) or _digest(path) != digest:
+            raise ValidationError(f"reviewed artifact differs from lock: {name}")
+    return locked
+
+
 def validate_suite_snapshot(repository: Path, inputs: ProofSuiteInputs) -> SuiteSnapshot:
     """Recheck one saved guest run against current source, ISO, and guest attestations."""
     suite = inputs.suite
@@ -962,6 +1010,8 @@ def validate_suite_snapshot(repository: Path, inputs: ProofSuiteInputs) -> Suite
         raise ValidationError("seed manifest hash differs from guest report")
     source_entries = _manifest_entries(source_manifest, inputs.source_paths, "source")
     seed_entries = _manifest_entries(seed_manifest, inputs.seed_paths, "seed")
+    if _REVIEWED_ARTIFACT_LOCK not in source_entries:
+        raise ValidationError("source closure omits reviewed artifact lock")
     for name, digest in source_entries.items():
         path = repository / name
         if not _is_regular_file(path) or _digest(path) != digest:
@@ -974,6 +1024,10 @@ def validate_suite_snapshot(repository: Path, inputs: ProofSuiteInputs) -> Suite
     for original, staged in inputs.stage_pairs:
         if source_entries.get(original) != seed_entries[staged]:
             raise ValidationError(f"staged source differs from frozen source: {staged}")
+    reviewed = _read_reviewed_artifact_lock(repository)
+    for original, staged in inputs.stage_pairs:
+        if original.startswith(".privilege-build/") and reviewed.get(original) != seed_entries[staged]:
+            raise ValidationError(f"reviewed artifact differs from lock: {staged}")
     iso = repository / ".privilege-build/seed" / f"{suite}.iso"
     iso_hash = _digest(iso) if _is_regular_file(iso) else ""
     if report.evidence[f"{prefix}_seed_iso_sha256"] != iso_hash:
@@ -1139,7 +1193,7 @@ def _current_provenance_inputs(repository: Path, suite: str) -> ProofSuiteInputs
 def _required_composite_inputs(inputs: ProofSuiteInputs) -> None:
     common = {
         "privilege/lab/guest-run.sh", "privilege/lab/run.sh", "privilege/lab/prepare.sh",
-        "privilege/lab/provenance.sh",
+        "privilege/lab/provenance.sh", _REVIEWED_ARTIFACT_LOCK,
     }
     source = set(inputs.source_paths)
     seed = set(inputs.seed_paths)
@@ -1239,6 +1293,12 @@ def validate_composite_proof(repository: Path, frozen_revision: str) -> Composit
             raise ValidationError(f"required guest report is missing: {suite}")
     revision = _frozen_revision(repository, frozen_revision)
     tracked = _tracked_source_paths(repository)
+    current_inputs = tuple(
+        _current_provenance_inputs(repository, suite)
+        for suite in _COMPOSITE_SUITES if suite != "crypto"
+    )
+    validate_artifact_lock(repository, current_inputs)
+    inputs_by_suite = {inputs.suite: inputs for inputs in current_inputs}
     snapshots: list[SuiteSnapshot] = []
     common: dict[str, str] = {}
     observed_sources: dict[str, str] = {}
@@ -1254,7 +1314,7 @@ def validate_composite_proof(repository: Path, frozen_revision: str) -> Composit
             # The Task 2 crypto report has no source/seed/ISO or installed binding.
             # A future crypto-provenance checkpoint must produce those observations.
             raise ValidationError("crypto report lacks source-to-seed and installed provenance")
-        inputs = _current_provenance_inputs(repository, suite)
+        inputs = inputs_by_suite[suite]
         if any(name not in tracked for name in inputs.source_paths if not name.startswith(".privilege-build/")):
             raise ValidationError("source closure contains a file outside the frozen revision")
         snapshot = validate_suite_snapshot(repository, inputs)
