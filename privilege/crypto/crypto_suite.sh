@@ -21,15 +21,16 @@ OMARCHY_AUTH_PROMPTS_TEST=1 OMARCHY_PRIVILEGE_CRYPTO_PROOF="$output" \
 run_proof_check() {
     local marker=$1
     local test_name=$2
+    local test_file=${3:-test_privilege_crypto.py}
     OMARCHY_AUTH_PROMPTS_TEST=1 OMARCHY_PRIVILEGE_CRYPTO_PROOF="$output" \
-        PYTHONPATH="$root/lib" python3 -m pytest -q "$root/tests/test_privilege_crypto.py::$test_name"
+        PYTHONPATH="$root/lib" python3 -m pytest -q "$root/tests/$test_file::$test_name"
     printf 'OMARCHY_PRIVILEGE_LAB %s passed\n' "$marker"
 }
 
 run_proof_check only_up_and_uv_together_accepted \
     test_fake_provider_cryptographically_checks_each_approval_flag_combination
 run_proof_check invalid_shortened_utf8_before_pin \
-    test_utf8_display_invalidity_leaves_credentials_unread
+    test_pkexec_utf8_shortening_refuses_before_pin test_privilege_protocol.py
 run_proof_check enrolled_sk_application_verified \
     test_verifier_refuses_wrong_sk_application
 run_proof_check modified_bound_invocation_refused \
