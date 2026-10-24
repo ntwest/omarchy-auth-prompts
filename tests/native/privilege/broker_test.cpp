@@ -133,8 +133,12 @@ extern "C" long wrapped_syscall(long number, ...) {
     result.boot_identity = {.value = bytes("boot-identity")};
     result.profile = {.value = bytes("profile-v1")};
     result.policy_generation = 1U;
-    result.routes = {enrollment(std::byte{0x01}), enrollment(std::byte{0x02}),
-                     enrollment(std::byte{0x03}), enrollment(std::byte{0x04}),};
+    result.routes = {
+        enrollment(std::byte{0x01}),
+        enrollment(std::byte{0x02}),
+        enrollment(std::byte{0x03}),
+        enrollment(std::byte{0x04}),
+    };
     return result;
 }
 
@@ -755,8 +759,12 @@ auto wait_for_child(const int child) -> void {
         return check(false, "broker and peer for enrolled key choices");
     }
 
-    constexpr std::array<std::byte, 4> route_identifiers{std::byte{0x01}, std::byte{0x02},
-                                                         std::byte{0x03}, std::byte{0x04},};
+    constexpr std::array<std::byte, 4> route_identifiers{
+        std::byte{0x01},
+        std::byte{0x02},
+        std::byte{0x03},
+        std::byte{0x04},
+    };
     const std::array enrolled_keys{key("SHA256:fixture-0406"), key("SHA256:fixture-0407")};
     bool all_choices_opened{true};
     for (const std::byte identifier : route_identifiers) {
