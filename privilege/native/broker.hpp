@@ -232,6 +232,15 @@ class Broker final {
     [[nodiscard]] auto close_internal(KernelPeer &peer, const CloseRequest &request,
                                       std::span<const BrokerLauncherBinding> launchers)
         -> Result<Response>;
+    // Root-internal only: starts the fixed scoped SSH relay after the server captured the
+    // caller's two stream descriptors. The route deadline and executable come from root-held
+    // state; neither comes from the relay request.
+    [[nodiscard]] auto launch_scoped_relay_internal(KernelPeer &peer, const RouteId &route_id)
+        -> Result<PendingScopedRelayLaunch>;
+    // Root-internal teardown for a relay whose acknowledgement could not be delivered. The
+    // exact scope identity prevents a disconnected caller from selecting another route or scope.
+    [[nodiscard]] auto revoke_scoped_relay_internal(const RouteId &route_id,
+                                                    const RequestId &scope_id) -> Result<void>;
     [[nodiscard]] auto retire_internal(std::span<const BrokerLauncherBinding> launchers)
         -> Result<void>;
 

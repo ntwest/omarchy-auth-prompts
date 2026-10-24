@@ -1865,6 +1865,53 @@ auto Broker::launch(KernelPeer &peer, const LaunchRequest &request) -> Result<Re
     return Response{*scope};
 }
 
+auto Broker::launch_scoped_relay_internal(KernelPeer &peer, const RouteId &route_id)
+    -> Result<PendingScopedRelayLaunch> {
+    if (peer.transferred_descriptor_count() != 2U || !local_peer_is_admitted(peer)) {
+        return std::unexpected{Error::denied};
+    }
+    const auto current = std::chrono::steady_clock::now();
+    std::scoped_lock const guard{mutex_};
+    discard_expired(current);
+    const auto found = leases_.find(route_id.value);
+    const auto *const enrollment = policy_.find_route(route_id);
+    if (found == leases_.end() || enrollment == nullptr || found->second.scope.has_value() ||
+        !lease_is_managed_by(found->second, *enrollment, peer) ||
+        found->second.deadline <= current) {
+        return std::unexpected{Error::denied};
+    }
+    Route route = found->second.route;
+    route.remaining_lifetime =
+        std::chrono::duration_cast<std::chrono::nanoseconds>(found->second.deadline - current);
+    if (route.remaining_lifetime <= std::chrono::nanoseconds{0}) {
+        return std::unexpected{Error::denied};
+    }
+    const auto scope_deadline = std::chrono::duration_cast<std::chrono::nanoseconds>(
+        found->second.deadline.time_since_epoch());
+    auto relay = launch_scoped_relay(route, peer.take_transferred_descriptors(), scope_deadline);
+    if (!relay.has_value()) {
+        return std::unexpected{relay.error()};
+    }
+    found->second.scope = relay->scope();
+    return relay;
+}
+
+auto Broker::revoke_scoped_relay_internal(const RouteId &route_id, const RequestId &scope_id)
+    -> Result<void> {
+    std::scoped_lock const guard{mutex_};
+    const auto found = leases_.find(route_id.value);
+    if (found == leases_.end() || !found->second.scope.has_value() ||
+        found->second.scope->request_id.value != scope_id.value) {
+        return std::unexpected{Error::denied};
+    }
+    const auto closed = close_scope(scope_id);
+    if (!closed.has_value()) {
+        return std::unexpected{closed.error()};
+    }
+    leases_.erase(found);
+    return {};
+}
+
 auto Broker::close(KernelPeer &peer, const CloseRequest &request) -> Result<Response> {
     if (!local_peer_is_admitted(peer)) {
         return std::unexpected{Error::denied};

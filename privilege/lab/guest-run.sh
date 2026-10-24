@@ -265,7 +265,7 @@ native_seed_entry_count() {
         scope) printf '%s\n' 5 ;;
         scope-attacks) printf '%s\n' 2 ;;
         authority | authority-one) printf '%s\n' 19 ;;
-        authority-admission) printf '%s\n' 17 ;;
+        authority-admission) printf '%s\n' 18 ;;
         authority-lifecycle | authority-timing | authority-seat-loss | authority-multiple | authority-seat-death | authority-reverse) printf '%s\n' 15 ;;
         authority-callbacks) printf '%s\n' 3 ;;
         *) return 1 ;;
@@ -292,6 +292,8 @@ stage_native_from_seed() {
         install --directory --mode 0755 /usr/lib/omarchy-privilege
         install --mode 0755 "$seed_mount/policy-transition" /usr/lib/omarchy-privilege/policy-transition
         install --directory --mode 0755 /usr/libexec/omarchy-privilege
+        install --owner root --group root --mode 0755 "$seed_mount/scope-suite" \
+            /usr/libexec/omarchy-privilege/privilege-scoped-relay
         install --owner root --group root --mode 0755 "$seed_mount/production-broker-signer" \
             /usr/libexec/omarchy-privilege/privilege-broker-sign
         install --directory --mode 0700 /var/lib/omarchy-privilege-lab
@@ -353,7 +355,7 @@ native_verify_installed() {
     elif [[ $suite == authority-callbacks ]]; then
         names=(guest-run.sh authority-suite callback-suite)
     elif [[ $suite == authority-admission ]]; then
-        names=(guest-run.sh authority-suite policy-suite policy-transition admission-public-blob
+        names=(guest-run.sh scope-suite authority-suite policy-suite policy-transition admission-public-blob
             production-verifier production-broker-signer
             production-manifest.json production-artifacts.sha256
             proof-signer proof-manifest.json proof-artifacts.sha256
@@ -375,7 +377,13 @@ native_verify_installed() {
     for name in "${names[@]}"; do
         case $name in
             guest-run.sh) path=/usr/local/libexec/omarchy-privilege-lab-guest ;;
-            scope-suite) path=/usr/local/libexec/privilege_scope_suite ;;
+            scope-suite)
+                if [[ $suite == authority-admission ]]; then
+                    path=/usr/libexec/omarchy-privilege/privilege-scoped-relay
+                else
+                    path=/usr/local/libexec/privilege_scope_suite
+                fi
+                ;;
             outcomes-test) path=/usr/local/libexec/privilege_outcomes_test ;;
             requester-submissions-test) path=/usr/local/libexec/privilege_requester_submissions_test ;;
             requester-status-proof-test) path=/usr/local/libexec/privilege_requester_status_proof_test ;;
@@ -716,6 +724,9 @@ lab_relay_native_assertions() {
             broker_route_rpc_socket_tamper_refused broker_route_rpc_unauthorized_group_refused
             broker_route_rpc_status_unknown_and_prepare_unavailable
             broker_service_legacy_prepare_refused
+            broker_scoped_relay_rpc_launches_after_ack
+            broker_scoped_relay_rpc_returns_exactly_one_pidfd_and_streams
+            broker_scoped_relay_rpc_socket_tamper_refused
             )
             ;;
         lifecycle-death) checks=(agent_death_has_no_fallback) ;;

@@ -212,6 +212,7 @@ admission_input_paths=(
     privilege/native/offline_verifier.cpp privilege/native/polkit_agent.hpp
     privilege/native/polkit_agent.cpp tests/native/privilege/authority_marker_test.cpp
     tests/privilege_lab.py tests/test_privilege_authority.py
+    .privilege-build/native/privilege_scope_suite
     .privilege-build/native/privilege_authority_suite
     .privilege-build/native/privilege_policy_suite
     .privilege-build/crypto/review19-production/privilege-verify
@@ -249,7 +250,7 @@ scope_seed_paths=(guest-run.sh scope-suite outcomes-test requester-submissions-t
 scope_attacks_seed_paths=(guest-run.sh scope-suite)
 callback_seed_paths=(guest-run.sh authority-suite callback-suite)
 admission_seed_paths=(
-    guest-run.sh authority-suite policy-suite policy-transition admission-public-blob
+    guest-run.sh scope-suite authority-suite policy-suite policy-transition admission-public-blob
     production-verifier production-broker-signer
     production-manifest.json production-artifacts.sha256
     proof-signer proof-manifest.json proof-artifacts.sha256
@@ -315,6 +316,7 @@ callback_stage_pairs=(
 )
 admission_stage_pairs=(
     privilege/lab/guest-run.sh\|guest-run.sh
+    .privilege-build/native/privilege_scope_suite\|scope-suite
     .privilege-build/native/privilege_authority_suite\|authority-suite
     .privilege-build/native/privilege_policy_suite\|policy-suite
     privilege/lab/policy-transition\|policy-transition

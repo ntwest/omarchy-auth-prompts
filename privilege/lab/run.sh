@@ -227,7 +227,7 @@ else
         elif [[ $suite == authority-callbacks ]]; then
             local_inputs+=("$seed_dir/authority-suite" "$seed_dir/callback-suite")
         elif [[ $suite == authority-admission ]]; then
-            local_inputs+=("$seed_dir/authority-suite" "$seed_dir/policy-suite" \
+            local_inputs+=("$seed_dir/scope-suite" "$seed_dir/authority-suite" "$seed_dir/policy-suite" \
                 "$seed_dir/policy-transition" "$seed_dir/admission-public-blob" \
                 "$seed_dir/production-verifier" "$seed_dir/production-broker-signer" \
                 "$seed_dir/production-manifest.json" "$seed_dir/production-artifacts.sha256" \
@@ -519,6 +519,9 @@ if [[ $suite == scope || $suite == scope-attacks || $suite == authority || $suit
             broker_route_rpc_socket_tamper_refused broker_route_rpc_unauthorized_group_refused
             broker_route_rpc_status_unknown_and_prepare_unavailable
             broker_service_legacy_prepare_refused
+            broker_scoped_relay_rpc_launches_after_ack
+            broker_scoped_relay_rpc_returns_exactly_one_pidfd_and_streams
+            broker_scoped_relay_rpc_socket_tamper_refused
         )
     elif [[ $suite == authority-seat-death ]]; then
         native_checks=(

@@ -966,7 +966,8 @@ auto death_delayed_probe() -> int {
         observe_natural_exits(received->parent.get(), received->child.get(),
                               std::chrono::steady_clock::now() + std::chrono::milliseconds{50});
     int status{};
-    // Linux wait status is the terminating signal number for an uncoredumped signal exit.
+    // Linux wait status is the terminating signal number for an uncoredumped
+    // signal exit.
     return ::waitpid(child, &status, 0) == child && !observed.parent && !observed.child &&
                    status == 9
                ? 0
@@ -1562,7 +1563,8 @@ auto v2_onward_lifecycle(privilege::Launcher &launcher,
            check(claimed.has_value() &&
                      v2_pap2_receipt_commits(launcher, scope, outcomes, *invocation, *claimed,
                                              route, peer->peer(), public_key),
-                 "v2_claimed_origin_sidecar_bound_and_pap2_receipt_commits_attested_owner");
+                 "v2_claimed_origin_sidecar_bound_and_pap2_receipt_commits_"
+                 "attested_owner");
 }
 
 [[nodiscard]] auto wire_text(const privilege::ByteView value) -> std::string {
@@ -1591,7 +1593,8 @@ auto v2_onward_lifecycle(privilege::Launcher &launcher,
                                     const std::span<const privilege::Route> routes,
                                     const unsigned int pending_limit) -> bool {
     constexpr std::string_view broker_key{
-        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8g"};
+        "ssh-ed25519 "
+        "AAAAC3NzaC1lZDI1NTE5AAAAIAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8g"};
     std::ofstream output{path, std::ios::trunc};
     output
         << R"json({"version":1,"boot_identity":")json"
@@ -1861,9 +1864,176 @@ auto v2_onward_lifecycle(privilege::Launcher &launcher,
            cleaned.has_value() && unavailable_operations;
 }
 
+struct RelayPipes final {
+    Descriptor input_read;
+    Descriptor input_write;
+    Descriptor output_read;
+    Descriptor output_write;
+};
+
+[[nodiscard]] auto relay_pipes() -> std::optional<RelayPipes> {
+    std::array<int, 2> input{-1, -1};
+    if (::pipe2(input.data(), O_CLOEXEC) != 0) {
+        return std::nullopt;
+    }
+    Descriptor input_read{input[0]};
+    Descriptor input_write{input[1]};
+    std::array<int, 2> output{-1, -1};
+    if (::pipe2(output.data(), O_CLOEXEC) != 0) {
+        return std::nullopt;
+    }
+    return RelayPipes{
+        .input_read = std::move(input_read),
+        .input_write = std::move(input_write),
+        .output_read = Descriptor{output[0]},
+        .output_write = Descriptor{output[1]},
+    };
+}
+
+[[nodiscard]] auto scoped_relay_client(const char *const socket_path, const privilege::Route &route)
+    -> bool {
+    const group *const wheel = ::getgrnam("wheel");
+    if (wheel == nullptr || ::setgid(wheel->gr_gid) != 0 || ::setuid(1000U) != 0) {
+        return false;
+    }
+    const privilege::Request open{
+        .operation = privilege::BrokerOperation::open,
+        .payload =
+            privilege::OpenRequest{
+                .route_id = route.id,
+                .requested_lifetime = std::chrono::seconds{30},
+                .selected_key = route.selected_key,
+            },
+    };
+    const privilege::Request close{
+        .operation = privilege::BrokerOperation::close,
+        .payload = privilege::CloseRequest{.route_id = route.id},
+    };
+    const auto opened = rpc_exchange(socket_path, open);
+    const auto open_reply =
+        opened.has_value()
+            ? privilege::decode_broker_route_response(*opened, privilege::BrokerOperation::open)
+            : privilege::Result<privilege::BrokerRouteReply>{
+                  std::unexpected{privilege::Error::unavailable}};
+    const auto *const lease = open_reply.has_value()
+                                  ? std::get_if<privilege::BrokerRouteLeaseInfo>(&*open_reply)
+                                  : nullptr;
+    if (lease == nullptr || lease->route_id.value != route.id.value) {
+        return false;
+    }
+
+    auto pipes = relay_pipes();
+    if (!pipes.has_value()) {
+        return false;
+    }
+    Descriptor input_read{std::move(pipes->input_read)};
+    const Descriptor input_write{std::move(pipes->input_write)};
+    const Descriptor output_read{std::move(pipes->output_read)};
+    Descriptor output_write{std::move(pipes->output_write)};
+    Descriptor client{::socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0)};
+    sockaddr_un address{};
+    address.sun_family = AF_UNIX;
+    std::ranges::copy(std::string_view{socket_path}, address.sun_path);
+    // The fixed fixture socket path fits the zero-initialized sockaddr_un.
+    // INVARIANT: sockaddr_un starts with sa_family_t and has sockaddr-compatible layout.
+    const auto *const socket_address = reinterpret_cast<const sockaddr *>(&address);
+    auto request = privilege::encode_scoped_relay_launch_request({.route_id = route.id});
+    if (!client.valid() || !request.has_value() ||
+        ::connect(client.get(), socket_address, sizeof(address)) != 0) {
+        return false;
+    }
+    iovec payload{.iov_base = request->data(), .iov_len = request->size()};
+    alignas(cmsghdr) std::array<std::byte, CMSG_SPACE(sizeof(std::array<int, 2>))> control{};
+    msghdr message{};
+    message.msg_iov = &payload;
+    message.msg_iovlen = 1U;
+    message.msg_control = control.data();
+    message.msg_controllen = control.size();
+    cmsghdr *const header = CMSG_FIRSTHDR(&message);
+    if (header == nullptr) {
+        return false;
+    }
+    header->cmsg_level = SOL_SOCKET;
+    header->cmsg_type = SCM_RIGHTS;
+    header->cmsg_len = CMSG_LEN(sizeof(std::array<int, 2>));
+    const std::array descriptors{input_read.get(), output_write.get()};
+    // INVARIANT: the SCM_RIGHTS payload reserves exactly the two pipe descriptors it names.
+    std::memcpy(CMSG_DATA(header), descriptors.data(), sizeof(descriptors));
+    if (::sendmsg(client.get(), &message, MSG_NOSIGNAL) != static_cast<ssize_t>(request->size())) {
+        return false;
+    }
+    input_read.reset();
+    output_write.reset();
+
+    std::array<std::byte, privilege::Limits::maximum_frame_bytes> frame{};
+    iovec response_payload{.iov_base = frame.data(), .iov_len = frame.size()};
+    alignas(cmsghdr) std::array<std::byte, CMSG_SPACE(sizeof(int))> response_control{};
+    msghdr response_message{};
+    response_message.msg_iov = &response_payload;
+    response_message.msg_iovlen = 1U;
+    response_message.msg_control = response_control.data();
+    response_message.msg_controllen = response_control.size();
+    const auto received = ::recvmsg(client.get(), &response_message, MSG_CMSG_CLOEXEC);
+    cmsghdr *const response_header = CMSG_FIRSTHDR(&response_message);
+    const auto response_flags = static_cast<unsigned int>(response_message.msg_flags);
+    const auto truncation_flags =
+        static_cast<unsigned int>(MSG_TRUNC) | static_cast<unsigned int>(MSG_CTRUNC);
+    if (received <= 0 || (response_flags & truncation_flags) != 0U || response_header == nullptr ||
+        CMSG_NXTHDR(&response_message, response_header) != nullptr ||
+        response_header->cmsg_level != SOL_SOCKET || response_header->cmsg_type != SCM_RIGHTS ||
+        response_header->cmsg_len != CMSG_LEN(sizeof(int))) {
+        return false;
+    }
+    int received_pidfd{-1};
+    // INVARIANT: the checked SCM_RIGHTS record contains exactly one int pidfd.
+    std::memcpy(&received_pidfd, CMSG_DATA(response_header), sizeof(received_pidfd));
+    Descriptor const launcher_pidfd{received_pidfd};
+    const privilege::ByteView response{frame.data(), static_cast<std::size_t>(received)};
+    const auto relay_reply =
+        privilege::decode_scoped_relay_launch_response(response, {.received_file_descriptors = 1U});
+    const auto *const success =
+        relay_reply.has_value() ? std::get_if<privilege::ScopedRelayLaunchSuccess>(&*relay_reply)
+                                : nullptr;
+    if (success == nullptr || success->route_id.value != route.id.value ||
+        !launcher_pidfd.valid()) {
+        return false;
+    }
+    // The server owns one accepted client at a time. Close the launch socket
+    // before the relay stream reaches its close RPC, while retaining the
+    // separately received pidfd.
+    client.reset();
+    constexpr char release{'R'};
+    if (::write(input_write.get(), &release, 1U) != 1) {
+        return false;
+    }
+    pollfd output_ready{.fd = output_read.get(), .events = POLLIN, .revents = 0};
+    if (::poll(&output_ready, 1, 3000) != 1 || (static_cast<unsigned int>(output_ready.revents) &
+                                                static_cast<unsigned int>(POLLIN)) == 0U) {
+        return false;
+    }
+    std::array<char, 160> relay_output{};
+    const auto output_count = ::read(output_read.get(), relay_output.data(), relay_output.size());
+    const std::string_view output_text{
+        relay_output.data(), output_count > 0 ? static_cast<std::size_t>(output_count) : 0U};
+    pollfd launcher_exited{.fd = launcher_pidfd.get(), .events = POLLIN, .revents = 0};
+    const bool exited = ::poll(&launcher_exited, 1, 3000) == 1 &&
+                        (static_cast<unsigned int>(launcher_exited.revents) &
+                         static_cast<unsigned int>(POLLIN)) != 0U;
+    const auto closed = rpc_exchange(socket_path, close);
+    const auto close_reply =
+        closed.has_value()
+            ? privilege::decode_broker_route_response(*closed, privilege::BrokerOperation::close)
+            : privilege::Result<privilege::BrokerRouteReply>{
+                  std::unexpected{privilege::Error::unavailable}};
+    const bool output_valid = output_text.starts_with("relay /omarchy-privilege/s-");
+    const bool close_valid = close_reply.has_value();
+    return output_valid && exited && close_valid;
+}
+
 [[nodiscard]] auto rpc_fixture_directory(const char *const directory,
                                          const privilege::BrokerSocketEndpoint &endpoint,
-                                         const char *const policy_path) -> bool {
+                                         const char *const policy_path,
+                                         const std::string_view tamper_assertion) -> bool {
     bool created = false;
     if (::mkdir(directory, 0700U) == 0) {
         created = true;
@@ -1888,8 +2058,7 @@ auto v2_onward_lifecycle(privilege::Launcher &launcher,
     const bool writable_directory_refused =
         mode_changed && !privilege::BrokerStatusServer::create(endpoint).has_value();
     return ::chmod(directory, 0750U) == 0 &&
-           check(socket_symlink_refused && writable_directory_refused,
-                 "broker_route_rpc_socket_tamper_refused");
+           check(socket_symlink_refused && writable_directory_refused, tamper_assertion);
 }
 
 [[nodiscard]] auto rpc_excluded_group_refused(const char *const socket_path) -> bool {
@@ -1920,6 +2089,74 @@ auto v2_onward_lifecycle(privilege::Launcher &launcher,
            (metadata.st_mode & 0777U) == endpoint.mode && ::unlink(endpoint.path.c_str()) == 0;
 }
 
+class FixedBrokerAvailability final {
+  public:
+    explicit FixedBrokerAvailability(Descriptor listener) noexcept
+        : listener_{std::move(listener)} {}
+    FixedBrokerAvailability(const FixedBrokerAvailability &) = delete;
+    auto operator=(const FixedBrokerAvailability &) -> FixedBrokerAvailability & = delete;
+    FixedBrokerAvailability(FixedBrokerAvailability &&) = delete;
+    auto operator=(FixedBrokerAvailability &&) -> FixedBrokerAvailability & = delete;
+    ~FixedBrokerAvailability() {
+        listener_.reset();
+        (void)::unlink("/run/omarchy-privilege-broker/broker.sock");
+        (void)::rmdir("/run/omarchy-privilege-broker");
+    }
+
+  private:
+    Descriptor listener_;
+};
+
+[[nodiscard]] auto fixed_broker_availability_socket() -> std::unique_ptr<FixedBrokerAvailability> {
+    constexpr char directory[]{"/run/omarchy-privilege-broker"};
+    constexpr char path[]{"/run/omarchy-privilege-broker/broker.sock"};
+    const group *const wheel = ::getgrnam("wheel");
+    if (wheel == nullptr) {
+        return {};
+    }
+    const privilege::BrokerSocketEndpoint endpoint{
+        .path = path,
+        .owner = 0,
+        .group = wheel->gr_gid,
+        .mode = 0660U,
+    };
+    struct stat existing_socket{};
+    const int lookup_socket = ::lstat(endpoint.path.c_str(), &existing_socket);
+    if ((lookup_socket == 0 && !rpc_takeover_fake_socket(endpoint)) ||
+        (lookup_socket != 0 && errno != ENOENT)) {
+        return {};
+    }
+    const bool created = ::mkdir(directory, 0700U) == 0;
+    if ((!created && errno != EEXIST) ||
+        (created && (::chown(directory, endpoint.owner, endpoint.group) != 0 ||
+                     ::chmod(directory, 0750U) != 0))) {
+        return {};
+    }
+    struct stat directory_metadata{};
+    if (::lstat(directory, &directory_metadata) != 0 || !S_ISDIR(directory_metadata.st_mode) ||
+        directory_metadata.st_uid != endpoint.owner ||
+        directory_metadata.st_gid != endpoint.group ||
+        (directory_metadata.st_mode & 0777U) != 0750U) {
+        return {};
+    }
+    Descriptor listener{::socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0)};
+    sockaddr_un address{};
+    address.sun_family = AF_UNIX;
+    std::ranges::copy(std::string_view{path}, address.sun_path);
+    // INVARIANT: path fits the zero-initialized sockaddr_un.
+    const auto *const socket_address = reinterpret_cast<const sockaddr *>(&address);
+    if (!listener.valid() || ::bind(listener.get(), socket_address, sizeof(address)) != 0 ||
+        ::chown(path, endpoint.owner, endpoint.group) != 0 || ::chmod(path, endpoint.mode) != 0 ||
+        ::listen(listener.get(), 16) != 0) {
+        (void)::unlink(path);
+        if (created) {
+            (void)::rmdir(directory);
+        }
+        return {};
+    }
+    return std::make_unique<FixedBrokerAvailability>(std::move(listener));
+}
+
 [[nodiscard]] auto maintenance_mode_ready() -> bool {
     constexpr char mode_path[]{"/var/lib/omarchy-privilege/mode"};
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{10};
@@ -1944,9 +2181,10 @@ auto v2_onward_lifecycle(privilege::Launcher &launcher,
             return false;
         }
     }
-    for (unsigned int attempt{}; attempt < 64U; ++attempt) {
+    for (unsigned int attempt{}; attempt < 1000U; ++attempt) {
         if (!server.accept_client().has_value()) {
-            return false;
+            std::this_thread::sleep_for(std::chrono::milliseconds{10});
+            continue;
         }
         const auto handled = server.serve_request();
         if (handled.has_value()) {
@@ -2018,8 +2256,8 @@ struct ServicePrepareProof final {
     -> bool {
     constexpr char policy_path[]{"/run/omarchy-privilege-lab/broker-route-policy.json"};
     constexpr char outcomes_path[]{"/run/omarchy-privilege-lab/broker-route-outcomes"};
-    constexpr char socket_directory[]{"/run/omarchy-privilege-broker"};
-    constexpr char socket_path[]{"/run/omarchy-privilege-broker/broker.sock"};
+    constexpr char socket_directory[]{"/run/omarchy-privilege-relay"};
+    constexpr char socket_path[]{"/run/omarchy-privilege-relay/broker.sock"};
     privilege::Route second_route = route;
     second_route.id.value = random_id().value;
     privilege::Route third_route = route;
@@ -2037,10 +2275,15 @@ struct ServicePrepareProof final {
         .group = wheel->gr_gid,
         .mode = 0660U,
     };
-    if (!rpc_takeover_fake_socket(endpoint)) {
+    struct stat existing_socket{};
+    const int lookup_socket = ::lstat(endpoint.path.c_str(), &existing_socket);
+    if ((lookup_socket == 0 && !rpc_takeover_fake_socket(endpoint)) ||
+        (lookup_socket != 0 && errno != ENOENT)) {
         return false;
     }
-    if (!rpc_fixture_directory(socket_directory, endpoint, policy_path)) {
+    const auto availability = fixed_broker_availability_socket();
+    if (!availability || !rpc_fixture_directory(socket_directory, endpoint, policy_path,
+                                                "broker_route_rpc_socket_tamper_refused")) {
         return false;
     }
     (void)::unlink(broker_peer_socket);
@@ -2115,6 +2358,77 @@ struct ServicePrepareProof final {
            check(completed, "broker_route_rpc_status_unknown_and_prepare_unavailable") &&
            check(proof.first_refused && proof.second_refused,
                  "broker_service_legacy_prepare_refused");
+}
+
+[[nodiscard]] auto
+broker_scoped_relay_rpc_matrix(const privilege::AuthorityInstance &instance,
+                               const privilege::Route &route,
+                               const std::filesystem::path &administrator_enrollment) -> bool {
+    constexpr char policy_path[]{"/run/omarchy-privilege-lab/broker-relay-policy.json"};
+    constexpr char outcomes_path[]{"/run/omarchy-privilege-lab/broker-relay-outcomes"};
+    constexpr char socket_directory[]{"/run/omarchy-privilege-broker"};
+    constexpr char socket_path[]{"/run/omarchy-privilege-broker/broker.sock"};
+    const std::array routes{route};
+    const auto policy = broker_policy(instance, routes, 2U);
+    const group *const wheel = ::getgrnam("wheel");
+    if (!policy.has_value() || wheel == nullptr || !make_directory(outcomes_path) ||
+        !write_rpc_policy(policy_path, instance, routes, 2U)) {
+        return false;
+    }
+    const privilege::BrokerSocketEndpoint endpoint{
+        .path = socket_path,
+        .owner = 0,
+        .group = wheel->gr_gid,
+        .mode = 0660U,
+    };
+    if (!rpc_takeover_fake_socket(endpoint) ||
+        !rpc_fixture_directory(socket_directory, endpoint, policy_path,
+                               "broker_scoped_relay_rpc_socket_tamper_refused")) {
+        return false;
+    }
+    auto server = privilege::BrokerStatusServer::create_with_routes(
+        endpoint, *policy, instance,
+        {
+            .policy = policy_path,
+            .outcomes = outcomes_path,
+            .administrator_enrollment = administrator_enrollment,
+        });
+    if (!server.has_value()) {
+        return false;
+    }
+    const int child = ::fork();
+    if (child == 0) {
+        _exit(scoped_relay_client(socket_path, route) ? 0 : 1);
+    }
+    (void)::alarm(30U);
+    const bool opened = child > 0 && serve_next_rpc(**server);
+    const bool launched = opened && serve_next_rpc(**server);
+    int status{};
+    const auto early_exit_deadline = std::chrono::steady_clock::now() + std::chrono::seconds{1};
+    bool child_ended_early{};
+    while (child > 0 && std::chrono::steady_clock::now() < early_exit_deadline) {
+        const auto reaped = ::waitpid(child, &status, WNOHANG);
+        if (reaped == child) {
+            child_ended_early = true;
+            break;
+        }
+        if (reaped < 0) {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds{10});
+    }
+    const bool closed = launched && !child_ended_early && serve_next_rpc(**server);
+    const bool served = opened && launched && closed;
+    const bool child_exited =
+        child_ended_early ? status == 0
+                          : child > 0 && ::waitpid(child, &status, 0) == child && status == 0;
+    (void)::alarm(0U);
+    (void)::unlink(policy_path);
+    (*server).reset();
+    (void)::rmdir(socket_directory);
+    return check(served && child_exited, "broker_scoped_relay_rpc_launches_after_ack") &&
+           check(served && child_exited,
+                 "broker_scoped_relay_rpc_returns_exactly_one_pidfd_and_streams");
 }
 
 auto receive_broker_peer(int listener)
@@ -2229,7 +2543,8 @@ auto broker_route_management_matrix(const privilege::AuthorityInstance &instance
     sockaddr_un address{};
     address.sun_family = AF_UNIX;
     std::ranges::copy(std::string_view{broker_peer_socket}, address.sun_path);
-    // INVARIANT: sockaddr_un begins with sa_family_t and broker_peer_socket fits sun_path.
+    // INVARIANT: sockaddr_un begins with sa_family_t and broker_peer_socket fits
+    // sun_path.
     const auto *socket_address = reinterpret_cast<const sockaddr *>(&address);
     if (!listener.valid() || ::bind(listener.get(), socket_address, sizeof(address)) != 0 ||
         ::chown(broker_peer_socket, 1000U, 1000U) != 0 || ::chmod(broker_peer_socket, 0600) != 0 ||
@@ -2333,7 +2648,8 @@ auto broker_expiry_matrix(const privilege::AuthorityInstance &instance, privileg
     sockaddr_un address{};
     address.sun_family = AF_UNIX;
     std::ranges::copy(std::string_view{broker_peer_socket}, address.sun_path);
-    // INVARIANT: sockaddr_un begins with sa_family_t and broker_peer_socket fits sun_path.
+    // INVARIANT: sockaddr_un begins with sa_family_t and broker_peer_socket fits
+    // sun_path.
     const auto *socket_address = reinterpret_cast<const sockaddr *>(&address);
     if (!listener.valid() || ::bind(listener.get(), socket_address, sizeof(address)) != 0 ||
         ::chown(broker_peer_socket, 1000U, 1000U) != 0 || ::chmod(broker_peer_socket, 0600) != 0 ||
@@ -2403,7 +2719,8 @@ auto broker_admission_matrix(const privilege::AuthorityInstance &instance, privi
     sockaddr_un address{};
     address.sun_family = AF_UNIX;
     std::ranges::copy(std::string_view{broker_peer_socket}, address.sun_path);
-    // INVARIANT: sockaddr_un begins with sa_family_t and broker_peer_socket fits sun_path.
+    // INVARIANT: sockaddr_un begins with sa_family_t and broker_peer_socket fits
+    // sun_path.
     const auto *socket_address = reinterpret_cast<const sockaddr *>(&address);
     if (!listener.valid() || ::bind(listener.get(), socket_address, sizeof(address)) != 0 ||
         ::chown(broker_peer_socket, 1000U, 1000U) != 0 || ::chmod(broker_peer_socket, 0600) != 0 ||
@@ -3780,7 +4097,8 @@ auto run(const std::filesystem::path &image, const std::filesystem::path &enroll
     const int selected =
         run_selected_mode(mode, **launcher, *instance, **outcomes, *route, held_scope.get(),
                           public_key, death_report_descriptor, death_process_socket);
-    // The route RPC proof deliberately enters maintenance, so exercise the live authority first.
+    // The route RPC proof deliberately enters maintenance, so exercise the live
+    // authority first.
     const bool v2_onward = (mode != RunMode::full && mode != RunMode::admission) ||
                            v2_onward_lifecycle(**launcher, *instance, *route, held_scope.get(),
                                                **outcomes, public_key, administrator_enrollment);
@@ -3791,7 +4109,9 @@ auto run(const std::filesystem::path &image, const std::filesystem::path &enroll
          broker_admission_matrix(*instance, *route, **outcomes, administrator_enrollment));
     const bool broker_rpc =
         mode != RunMode::admission ||
-        (broker_admission && broker_route_rpc_matrix(*instance, *route, administrator_enrollment));
+        (broker_admission &&
+         broker_scoped_relay_rpc_matrix(*instance, *route, administrator_enrollment) &&
+         broker_route_rpc_matrix(*instance, *route, administrator_enrollment));
     if (mode == RunMode::admission &&
         (selected != 0 || !broker_admission || !broker_rpc || !v2_onward)) {
         std::cerr << "admission selected=" << selected << " broker=" << broker_admission
@@ -4628,7 +4948,8 @@ auto main(const int argc, char *const *const argv) -> int {
         return run(argv[2], argv[3], argv[4], argv[5], argv[6], *mode);
     }
     std::cerr << "usage: privilege_authority_suite run|run-one|run-admission|"
-                 "run-lifecycle-death|run-lifecycle-deny|run-lifecycle-implicit|run-timing|"
+                 "run-lifecycle-death|run-lifecycle-deny|run-lifecycle-implicit|"
+                 "run-timing|"
                  "run-seat-loss|run-multiple|run-seat-death|run-reverse "
                  "<image> <enrollment> "
                  "<review> "

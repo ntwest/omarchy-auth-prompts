@@ -12,6 +12,8 @@
 
 #include <algorithm>
 #include <array>
+#include <asm-generic/socket.h>
+#include <bits/types/struct_iovec.h>
 #include <cerrno>
 #include <chrono>
 #include <cstddef>
@@ -19,6 +21,7 @@
 #include <expected>
 #include <filesystem>
 #include <memory>
+#include <optional>
 #include <ranges>
 #include <string>
 #include <sys/poll.h>
@@ -154,6 +157,33 @@ class BoundSocketPath final {
     return frame.size() >= magic.size() && std::ranges::equal(frame.first(magic.size()), magic);
 }
 
+[[nodiscard]] auto send_scoped_relay_response(const int socket, Bytes &response,
+                                              const std::optional<int> launcher_pidfd) -> bool {
+    if (socket < 0 || response.empty() || (launcher_pidfd.has_value() && *launcher_pidfd < 0)) {
+        return false;
+    }
+    iovec payload{.iov_base = response.data(), .iov_len = response.size()};
+    msghdr message{};
+    message.msg_iov = &payload;
+    message.msg_iovlen = 1U;
+    alignas(cmsghdr) std::array<std::byte, CMSG_SPACE(sizeof(int))> control{};
+    if (launcher_pidfd.has_value()) {
+        message.msg_control = control.data();
+        message.msg_controllen = control.size();
+        cmsghdr *const header = CMSG_FIRSTHDR(&message);
+        if (header == nullptr) {
+            return false;
+        }
+        header->cmsg_level = SOL_SOCKET;
+        header->cmsg_type = SCM_RIGHTS;
+        header->cmsg_len = CMSG_LEN(sizeof(int));
+        // INVARIANT: control has one CMSG_LEN(sizeof(int)) payload for the checked pidfd.
+        std::memcpy(CMSG_DATA(header), &*launcher_pidfd, sizeof(*launcher_pidfd));
+    }
+    return ::sendmsg(socket, &message, MSG_NOSIGNAL | MSG_DONTWAIT) ==
+           static_cast<ssize_t>(response.size());
+}
+
 [[nodiscard]] auto status_wire_operation(const StatusWireRequest &request) -> StatusWireOperation {
     return std::holds_alternative<StatusIssueWireRequest>(request) ? StatusWireOperation::issue
                                                                    : StatusWireOperation::answer;
@@ -277,6 +307,90 @@ struct BrokerStatusServer::Impl final {
             return broker->close_internal(peer, *close, *current_bindings);
         }
         return broker->handle(peer, request);
+    }
+
+    [[nodiscard]] auto handle_scoped_relay(KernelPeer &peer,
+                                           const ScopedRelayLaunchRequest &request) const
+        -> Result<PendingScopedRelayLaunch> {
+        if (broker == nullptr || policy == nullptr || authority == nullptr || outcomes == nullptr) {
+            return std::unexpected{Error::unsupported_operation};
+        }
+        const auto current_policy = RootPolicy::load_root_owned(policy_path);
+        if (!current_policy.has_value() || !same_policy(*policy, *current_policy) ||
+            !verify_instance(*authority).has_value()) {
+            return std::unexpected{Error::denied};
+        }
+        auto current_bindings = bindings();
+        if (!current_bindings.has_value()) {
+            return std::unexpected{current_bindings.error()};
+        }
+        const auto retired = broker->retire_internal(*current_bindings);
+        if (!retired.has_value()) {
+            return std::unexpected{retired.error()};
+        }
+        return broker->launch_scoped_relay_internal(peer, request.route_id);
+    }
+
+    [[nodiscard]] auto revoke_scoped_relay(const RouteId &route_id, const RequestId &scope_id) const
+        -> Result<void> {
+        if (broker == nullptr || policy == nullptr || authority == nullptr || outcomes == nullptr) {
+            return std::unexpected{Error::unsupported_operation};
+        }
+        return broker->revoke_scoped_relay_internal(route_id, scope_id);
+    }
+
+    [[nodiscard]] auto serve_scoped_relay(KernelPeer &peer, const ByteView input) -> Result<void> {
+        const BrokerPacketMetadata metadata{
+            .received_file_descriptors = peer.transferred_descriptor_count(),
+            .packet_truncated = false,
+            .control_truncated = false,
+        };
+        const auto request = decode_scoped_relay_launch_request(input, metadata);
+        if (!request.has_value()) {
+            client.reset();
+            return std::unexpected{request.error()};
+        }
+        auto launched = handle_scoped_relay(peer, *request);
+        if (!launched.has_value()) {
+            const ScopedRelayLaunchReply refusal{
+                ScopedRelayLaunchRefusal{
+                    .error = launched.error(),
+                },
+            };
+            auto response = encode_scoped_relay_launch_response(refusal);
+            if (response.has_value() && send_scoped_relay_response(client.get(), *response, {})) {
+                return {};
+            }
+            client.reset();
+            return std::unexpected{response.has_value() ? Error::unavailable : response.error()};
+        }
+        const ScopedRelayLaunchReply success{
+            ScopedRelayLaunchSuccess{
+                .route_id = request->route_id,
+                .scope_id = launched->scope().request_id,
+            },
+        };
+        auto response = encode_scoped_relay_launch_response(success);
+        if (response.has_value() &&
+            send_scoped_relay_response(client.get(), *response, launched->launcher_pidfd())) {
+            const auto released = launched->release();
+            if (released.has_value()) {
+                return {};
+            }
+            // The acknowledgement was sent but the relay never crossed its root-held gate.
+            // If durable closure fails, the helper cannot distinguish that from a late relay.
+            const auto revoked =
+                revoke_scoped_relay(request->route_id, launched->scope().request_id);
+            client.reset();
+            return std::unexpected{revoked.has_value() ? Error::unavailable
+                                                       : Error::unknown_execution_outcome};
+        }
+        const auto cancelled = launched->cancel();
+        const auto closed = revoke_scoped_relay(request->route_id, launched->scope().request_id);
+        client.reset();
+        return std::unexpected{cancelled.has_value() && closed.has_value()
+                                   ? Error::unavailable
+                                   : Error::unknown_execution_outcome};
     }
 
     [[nodiscard]] auto handle_status_wire(const KernelPeer &peer, const ByteView frame) const
@@ -481,6 +595,8 @@ auto BrokerStatusServer::serve_request() -> Result<void> {
     const ByteView input{frame.data(), length};
     if (is_status_wire_request(input)) {
         response = impl_->handle_status_wire(peer, input);
+    } else if (is_scoped_relay_launch_request(input)) {
+        return impl_->serve_scoped_relay(peer, input);
     } else {
         const BrokerPacketMetadata metadata{
             .received_file_descriptors = peer.transferred_descriptor_count(),

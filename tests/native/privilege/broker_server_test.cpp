@@ -10,6 +10,7 @@
 
 #include <array>
 #include <asm-generic/socket.h>
+#include <bits/types/struct_iovec.h>
 #include <cerrno>
 #include <chrono>
 #include <cstddef>
@@ -22,6 +23,7 @@
 #include <memory>
 #include <openssl/evp.h>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <sys/socket.h>
@@ -164,6 +166,13 @@ class TemporaryDirectory final {
             },
     };
     const auto encoded = privilege::encode_broker_request(request);
+    return encoded.has_value() ? *encoded : privilege::Bytes{};
+}
+
+[[nodiscard]] auto scoped_relay_packet(const std::byte first) -> privilege::Bytes {
+    privilege::RouteId route;
+    route.value.front() = first;
+    const auto encoded = privilege::encode_scoped_relay_launch_request({.route_id = route});
     return encoded.has_value() ? *encoded : privilege::Bytes{};
 }
 
@@ -459,6 +468,30 @@ class SessionStatusWireRuntime final : public privilege::StatusWireRuntime {
                                   static_cast<ssize_t>(packet.size());
 }
 
+[[nodiscard]] auto write_packet_with_descriptors(const int client, privilege::Bytes &packet,
+                                                 const std::span<const int> descriptors) -> bool {
+    if (client < 0 || packet.empty() || descriptors.empty() || descriptors.size() > 2U) {
+        return false;
+    }
+    alignas(cmsghdr) std::array<std::byte, CMSG_SPACE(2U * sizeof(int))> control{};
+    iovec payload{.iov_base = packet.data(), .iov_len = packet.size()};
+    msghdr message{};
+    message.msg_iov = &payload;
+    message.msg_iovlen = 1U;
+    message.msg_control = control.data();
+    message.msg_controllen = CMSG_SPACE(descriptors.size() * sizeof(int));
+    cmsghdr *const header = CMSG_FIRSTHDR(&message);
+    if (header == nullptr) {
+        return false;
+    }
+    header->cmsg_level = SOL_SOCKET;
+    header->cmsg_type = SCM_RIGHTS;
+    header->cmsg_len = CMSG_LEN(descriptors.size() * sizeof(int));
+    // INVARIANT: control reserves exactly the descriptor payload selected by the bounded span.
+    std::memcpy(CMSG_DATA(header), descriptors.data(), descriptors.size() * sizeof(int));
+    return ::sendmsg(client, &message, MSG_NOSIGNAL) == static_cast<ssize_t>(packet.size());
+}
+
 [[nodiscard]] auto unknown_response_matches(const privilege::Bytes &response,
                                             const privilege::RequestId &id) -> bool {
     privilege::Bytes expected{
@@ -477,6 +510,50 @@ class SessionStatusWireRuntime final : public privilege::StatusWireRuntime {
         return {};
     }
     return {buffer.begin(), buffer.begin() + static_cast<std::ptrdiff_t>(received)};
+}
+
+struct RelayResponse final {
+    privilege::Bytes frame;
+    std::size_t descriptor_count{};
+};
+
+[[nodiscard]] auto read_relay_response(const int client) -> RelayResponse {
+    std::array<std::byte, privilege::Limits::maximum_frame_bytes> buffer{};
+    alignas(cmsghdr) std::array<std::byte, CMSG_SPACE(sizeof(int))> control{};
+    iovec payload{.iov_base = buffer.data(), .iov_len = buffer.size()};
+    msghdr message{};
+    message.msg_iov = &payload;
+    message.msg_iovlen = 1U;
+    message.msg_control = control.data();
+    message.msg_controllen = control.size();
+    const ssize_t received = ::recvmsg(client, &message, MSG_CMSG_CLOEXEC);
+    RelayResponse result;
+    if (received < 0 ||
+        (static_cast<unsigned int>(message.msg_flags) &
+         (static_cast<unsigned int>(MSG_TRUNC) | static_cast<unsigned int>(MSG_CTRUNC))) != 0U) {
+        return result;
+    }
+    result.frame.assign(buffer.begin(), buffer.begin() + static_cast<std::ptrdiff_t>(received));
+    for (cmsghdr *header = CMSG_FIRSTHDR(&message); header != nullptr;
+         header = CMSG_NXTHDR(&message, header)) {
+        if (header->cmsg_level != SOL_SOCKET || header->cmsg_type != SCM_RIGHTS ||
+            header->cmsg_len < CMSG_LEN(0U) ||
+            (header->cmsg_len - CMSG_LEN(0U)) % sizeof(int) != 0U) {
+            result.frame.clear();
+            return result;
+        }
+        const std::size_t count = (header->cmsg_len - CMSG_LEN(0U)) / sizeof(int);
+        for (std::size_t index{}; index < count; ++index) {
+            int descriptor{-1};
+            // INVARIANT: the validated SCM_RIGHTS payload contains count complete int values.
+            std::memcpy(&descriptor, CMSG_DATA(header) + index * sizeof(int), sizeof(descriptor));
+            if (descriptor >= 0) {
+                (void)::close(descriptor);
+            }
+            ++result.descriptor_count;
+        }
+    }
+    return result;
 }
 
 [[nodiscard]] auto endpoint_for(const TemporaryDirectory &directory)
@@ -762,6 +839,76 @@ class EnabledStatusRuntimeFixture final {
                  "signer lookup");
 }
 
+[[nodiscard]] auto scoped_relay_is_typed_refusal_without_route_runtime() -> bool {
+    const TemporaryDirectory directory;
+    const auto endpoint = endpoint_for(directory);
+    const auto server = privilege::BrokerStatusServer::create(endpoint);
+    std::array<int, 2> input{-1, -1};
+    std::array<int, 2> output{-1, -1};
+    if (!directory.valid() || !server.has_value() || ::pipe2(input.data(), O_CLOEXEC) != 0 ||
+        ::pipe2(output.data(), O_CLOEXEC) != 0) {
+        for (const int descriptor : input) {
+            (void)::close(descriptor);
+        }
+        for (const int descriptor : output) {
+            (void)::close(descriptor);
+        }
+        return false;
+    }
+    const Descriptor input_read{input[0]};
+    const Descriptor input_write{input[1]};
+    const Descriptor output_read{output[0]};
+    const Descriptor output_write{output[1]};
+    const Descriptor client = connect_client(endpoint.path);
+    privilege::Bytes packet = scoped_relay_packet(std::byte{0x36});
+    const std::array descriptors{input_read.get(), output_write.get()};
+    if (!check(client.get() >= 0 && !packet.empty(), "scoped relay fixture creates") ||
+        !check((*server)->accept_client().has_value(), "scoped relay client accepts") ||
+        !check(write_packet_with_descriptors(client.get(), packet, descriptors),
+               "scoped relay sends two descriptors") ||
+        !check((*server)->serve_request().has_value(),
+               "unconfigured scoped relay receives typed refusal")) {
+        return false;
+    }
+    const RelayResponse response = read_relay_response(client.get());
+    const auto decoded = privilege::decode_scoped_relay_launch_response(
+        response.frame, {.received_file_descriptors = response.descriptor_count});
+    const auto *const refusal =
+        decoded.has_value() ? std::get_if<privilege::ScopedRelayLaunchRefusal>(&*decoded) : nullptr;
+    return check(refusal != nullptr && refusal->error == privilege::Error::unsupported_operation,
+                 "unconfigured scoped relay is a typed unsupported refusal") &&
+           check(response.descriptor_count == 0U,
+                 "scoped relay refusal never transfers a launcher pidfd") &&
+           check((*server)->has_client(), "scoped relay refusal preserves the connection");
+}
+
+[[nodiscard]] auto scoped_relay_requires_exactly_two_descriptors() -> bool {
+    const TemporaryDirectory directory;
+    const auto endpoint = endpoint_for(directory);
+    const auto server = privilege::BrokerStatusServer::create(endpoint);
+    std::array<int, 2> input{-1, -1};
+    if (!directory.valid() || !server.has_value() || ::pipe2(input.data(), O_CLOEXEC) != 0) {
+        for (const int descriptor : input) {
+            (void)::close(descriptor);
+        }
+        return false;
+    }
+    const Descriptor input_read{input[0]};
+    const Descriptor input_write{input[1]};
+    const Descriptor client = connect_client(endpoint.path);
+    privilege::Bytes packet = scoped_relay_packet(std::byte{0x37});
+    const std::array descriptor{input_read.get()};
+    return check(client.get() >= 0 && !packet.empty(),
+                 "one-descriptor scoped relay fixture creates") &&
+           check((*server)->accept_client().has_value(),
+                 "one-descriptor scoped relay client accepts") &&
+           check(write_packet_with_descriptors(client.get(), packet, descriptor),
+                 "one-descriptor scoped relay sends") &&
+           check(!(*server)->serve_request().has_value(),
+                 "one-descriptor scoped relay is closed before launch") &&
+           check(!(*server)->has_client(), "one-descriptor scoped relay connection is discarded");
+}
+
 [[nodiscard]] auto transferred_descriptor_is_closed() -> bool {
     const TemporaryDirectory directory;
     const auto endpoint = endpoint_for(directory);
@@ -1029,7 +1176,9 @@ auto main() -> int {
         detached_status_wire_refuses_without_root_runtime() &&
         enabled_status_runtime_signs_and_binds_the_captured_peer() &&
         unsupported_operation_is_closed() && transferred_descriptor_is_closed() &&
-        onward_prepare_is_closed_without_route_runtime() && truncated_packet_is_closed() &&
+        onward_prepare_is_closed_without_route_runtime() &&
+        scoped_relay_is_typed_refusal_without_route_runtime() &&
+        scoped_relay_requires_exactly_two_descriptors() && truncated_packet_is_closed() &&
         absent_capture_is_refused() && forged_credentials_are_rejected_by_kernel() &&
         preexisting_target_is_refused() && writable_socket_parent_is_refused() &&
         bound_socket_is_removed_for_restart() && post_bind_failure_removes_socket() &&
