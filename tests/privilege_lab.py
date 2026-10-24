@@ -60,7 +60,7 @@ _CRYPTO_CHECKS = frozenset(
 _OUTCOME_CHECKS = frozenset(
     {
         "committed_result_never_becomes_not_started",
-        "crash_before_commit_is_not_started",
+        "crash_before_commit_is_unknown",
         "crash_after_commit_remains_committed",
         "exec_before_response_remains_committed",
         "cancel_commit_race_linearized",

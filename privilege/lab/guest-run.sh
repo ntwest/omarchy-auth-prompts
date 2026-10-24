@@ -632,7 +632,7 @@ lab_relay_native_assertions() {
             ;;
         outcomes)
             checks=(
-                committed_result_never_becomes_not_started crash_before_commit_is_not_started
+                committed_result_never_becomes_not_started crash_before_commit_is_unknown
                 crash_after_commit_remains_committed exec_before_response_remains_committed
                 cancel_commit_race_linearized missing_or_corrupt_outcome_is_unknown
             )

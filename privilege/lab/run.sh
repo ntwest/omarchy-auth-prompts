@@ -465,7 +465,7 @@ fi
 if [[ $suite == scope || $suite == scope-attacks || $suite == authority || $suite == authority-one || $suite == authority-callbacks || $suite == authority-admission || $suite == authority-lifecycle || $suite == authority-timing || $suite == authority-seat-loss || $suite == authority-multiple || $suite == authority-seat-death || $suite == authority-reverse ]]; then
     native_checks=(
         committed_result_never_becomes_not_started
-        crash_before_commit_is_not_started
+        crash_before_commit_is_unknown
         crash_after_commit_remains_committed
         exec_before_response_remains_committed
         cancel_commit_race_linearized
