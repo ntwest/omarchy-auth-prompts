@@ -9,11 +9,15 @@ from typing import TYPE_CHECKING
 
 import pytest
 from privilege_protocol import (
+    ApprovalRecord,
     BrokerPurpose,
     Challenge,
     Invocation,
     ProtocolError,
+    approval_record_for_challenge,
+    decode_approval_record,
     decode_challenge,
+    encode_approval_record,
     encode_challenge,
     numbered_argv,
     validate_pkexec_strings,
@@ -170,3 +174,70 @@ def test_pkexec_utf8_shortening_refuses_before_pin() -> None:
 
     with pytest.raises(ProtocolError, match="shortened"):
         validate_pkexec_strings(argv, display_limit=23)
+
+
+def _approval_record() -> ApprovalRecord:
+    return ApprovalRecord(
+        protocol_version=1,
+        request_id=bytes(range(16)),
+        route_id=bytes(range(16, 32)),
+        nonce=bytes(range(32)),
+        selected_key=b"SHA256:selected",
+        challenge_digest=bytes(range(32, 64)),
+    )
+
+
+def _wrong_approval_magic(data: bytes) -> bytes:
+    return b"PCH\x01" + data[4:]
+
+
+def test_approval_record_matches_the_distinct_golden_vector() -> None:
+    """An approval signs a digest of the target challenge, not a second Challenge frame."""
+    schema = Path(__file__).parents[1] / "privilege/protocol-v1.json"
+    vector = json.loads(schema.read_text(encoding="utf-8"))["approval_record"]["golden_vector_hex"]
+
+    encoded = encode_approval_record(_approval_record())
+
+    assert encoded.hex() == vector
+    assert decode_approval_record(encoded) == _approval_record()
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        pytest.param(_drop_last, id="truncated"),
+        pytest.param(_add_trailing_byte, id="trailing"),
+        pytest.param(_wrong_approval_magic, id="wrong-purpose"),
+    ],
+)
+def test_approval_record_rejects_noncanonical_bytes(mutation: Callable[[bytes], bytes]) -> None:
+    with pytest.raises(ProtocolError):
+        decode_approval_record(mutation(encode_approval_record(_approval_record())))
+
+
+def test_approval_record_rejects_bad_lengths_and_selected_key() -> None:
+    record = _approval_record()
+    for bad in (
+        replace(record, request_id=b"short"),
+        replace(record, route_id=b"short"),
+        replace(record, nonce=b"short"),
+        replace(record, challenge_digest=b"short"),
+        replace(record, selected_key=b""),
+        replace(record, selected_key=b"SHA256:\x00bad"),
+    ):
+        with pytest.raises(ProtocolError):
+            encode_approval_record(bad)
+
+
+def test_approval_record_binds_the_exact_canonical_target_challenge() -> None:
+    challenge = _challenge()
+    approval = approval_record_for_challenge(challenge)
+    changed = replace(challenge, invocation=replace(challenge.invocation, argv=(b"/usr/bin/id", b"-u")))
+
+    assert approval.request_id == challenge.request_id
+    assert approval.route_id == challenge.route_id
+    assert approval.nonce == challenge.nonce
+    assert approval.selected_key == challenge.selected_key
+    assert approval.challenge_digest != approval_record_for_challenge(changed).challenge_digest
+    with pytest.raises(ProtocolError):
+        approval_record_for_challenge(replace(challenge, purpose=BrokerPurpose.APPROVAL))

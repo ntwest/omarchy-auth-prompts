@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 import struct
 import subprocess
@@ -22,6 +23,7 @@ MAX_APPROVAL_DEADLINE_NS = 2**63 - 1
 _VERSION = 1
 _HELPER_MAGIC = b"PVFY"
 _REQUEST_MAGIC = b"PVRQ"
+_APPROVAL_MAGIC = b"PAP\x01"
 
 
 class ProtocolError(ValueError):
@@ -85,6 +87,18 @@ class Challenge:
     selected_key: bytes
     administrator_policy: bytes
     invocation: Invocation
+
+
+@dataclass(frozen=True, slots=True)
+class ApprovalRecord:
+    """The distinct hardware-signed record bound to one broker challenge."""
+
+    protocol_version: int
+    request_id: bytes
+    route_id: bytes
+    nonce: bytes
+    selected_key: bytes
+    challenge_digest: bytes
 
 
 @dataclass(frozen=True, slots=True)
@@ -201,6 +215,76 @@ def _validate(challenge: Challenge) -> None:
     ):
         if not field or b"\0" in field:
             raise ProtocolError("invalid NUL or empty signed field")
+
+
+def _validate_approval_record(record: ApprovalRecord) -> None:
+    if record.protocol_version != _VERSION:
+        raise ProtocolError("unsupported approval record version")
+    if len(record.request_id) != 16 or len(record.route_id) != 16:
+        raise ProtocolError("approval request and route identifiers must be 128-bit")
+    if len(record.nonce) != 32 or len(record.challenge_digest) != 32:
+        raise ProtocolError("approval nonce and challenge digest must be 256-bit")
+    if not record.selected_key or b"\0" in record.selected_key:
+        raise ProtocolError("invalid approval selected key")
+    if len(record.selected_key) > MAX_FRAME_BYTES:
+        raise ProtocolError("approval selected key exceeds frame limit")
+
+
+def encode_approval_record(record: ApprovalRecord) -> bytes:
+    """Encode one bounded hardware approval record with a distinct purpose magic."""
+    _validate_approval_record(record)
+    result = b"".join(
+        (
+            _APPROVAL_MAGIC,
+            _u32(record.protocol_version, "approval record version"),
+            record.request_id,
+            record.route_id,
+            record.nonce,
+            _bytes(record.selected_key, "approval selected key"),
+            record.challenge_digest,
+        )
+    )
+    if len(result) > MAX_FRAME_BYTES:
+        raise ProtocolError("approval record exceeds frame limit")
+    return result
+
+
+def decode_approval_record(data: bytes) -> ApprovalRecord:
+    """Decode exactly one canonical hardware approval record."""
+    if len(data) > MAX_FRAME_BYTES:
+        raise ProtocolError("approval record exceeds frame limit")
+    reader = _Reader(data)
+    if reader.take(4) != _APPROVAL_MAGIC:
+        raise ProtocolError("wrong approval record purpose")
+    record = ApprovalRecord(
+        protocol_version=reader.u32(),
+        request_id=reader.take(16),
+        route_id=reader.take(16),
+        nonce=reader.take(32),
+        selected_key=reader.bytes(),
+        challenge_digest=reader.take(32),
+    )
+    if not reader.finished():
+        raise ProtocolError("trailing approval record bytes")
+    _validate_approval_record(record)
+    if encode_approval_record(record) != data:
+        raise ProtocolError("noncanonical approval record")
+    return record
+
+
+def approval_record_for_challenge(challenge: Challenge) -> ApprovalRecord:
+    """Bind the exact canonical target challenge bytes to one hardware approval."""
+    if challenge.purpose is not BrokerPurpose.CHALLENGE:
+        raise ProtocolError("approval requires a target-broker challenge")
+    frame = encode_challenge(challenge)
+    return ApprovalRecord(
+        protocol_version=_VERSION,
+        request_id=challenge.request_id,
+        route_id=challenge.route_id,
+        nonce=challenge.nonce,
+        selected_key=challenge.selected_key,
+        challenge_digest=hashlib.sha256(frame).digest(),
+    )
 
 
 def encode_challenge(challenge: Challenge) -> bytes:
