@@ -91,6 +91,30 @@ A persistent SSH helper with a private socket to a scoped child was considered. 
 
 Passing the two existing stream descriptors keeps the checked process boundary and needs no general agent forwarding.
 
+### Keep the target's controller and seat observation alive
+
+This proposed refinement keeps version two prepare closed until the production controller can survive separate broker requests and observe loss without another client arriving. The current disposable guest permits a missing controller. The production launcher refuses challenge retrieval without one.
+
+Before returning a challenge, the root broker starts a bounded controller for that request. The controller retains the exact held job, challenge, scoped relay PID and start identity, cgroup, pidfd, stream descriptors and deadline.
+
+The controller creates an eventfd and a connected root `SOCK_SEQPACKET` peer. It binds both to the held job before retrieving or signing its challenge. Binding failure cancels that job.
+
+The controller watches the relay process, both stream directions and the deadline outside the broker's client loop. It cancels an uncommitted job if the relay dies, the stream ends, the controller fails or the deadline expires. Closing a short-lived broker request socket normally does not mean the SSH stream ended. A failed challenge encoding or send cancels the exact held job before the broker reports success.
+
+Stream descriptors supplied by a same-user SSH helper do not authenticate the approval seat. For each pending request ID, the target allows one outstanding freshness nonce and expires it on its own monotonic clock. The seat's root broker answers that nonce only while unlocked. It signs the observation under a separate signature namespace.
+
+Each observation binds the request ID, route ID, target preflight nonce, one-use freshness nonce, enrolled seat broker identity, seat boot identity and that request's increasing sequence. The target checks the enrolled seat broker key, consumes that request's outstanding nonce and records its arrival time. It issues that request's next nonce only after accepting the prior answer.
+
+The target rejects repeated, mismatched, expired or locked observations. Separate requests and reverse routes keep independent nonce, sequence, expiry and observation state. The relay can delay or omit an observation, which only causes refusal.
+
+The target treats an unlocked observation as fresh for at most two seconds. Missing updates, a lock report or uncertain state signals the controller eventfd and cancels before commitment. Immediately before releasing the startup barrier, the broker checks a fresh observation. It serializes that check with cancellation and commitment.
+
+A lock between signed observations can take up to two seconds to reach the target. An asynchronous SSH link cannot provide an instantaneous cross-machine lock guarantee. This bounded observed-state rule needs owner review before the controller or version two prepare is enabled.
+
+The controller does not wait for the root command to finish inside the broker's single-client loop. It keeps outcome handling alive separately, then releases its stream and process handles when the job reaches a terminal state. A lost result remains unknown until a signed status query resolves it.
+
+Tests cover controller binding before challenge retrieval, signed-observation replay, expiry of a freshness nonce and lock after an observation. They also cover controller failure when no other broker client arrives, relay death, stream loss, failed challenge send and cancellation racing commitment.
+
 Test:
 
 - Separate command processes using one account-bound lease.
