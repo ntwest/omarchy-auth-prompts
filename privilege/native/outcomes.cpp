@@ -48,17 +48,27 @@ enum class RecordState : std::uint8_t {
     signaled = 5U,
 };
 
+struct CommittedChildIdentity final {
+    ProcessId pid{};
+    ProcessStartIdentity start_identity{};
+};
+
 struct Record final {
     RequestId id;
     RecordState state{RecordState::prepared};
     std::int32_t code{};
     std::optional<RequestOwner> owner;
+    std::optional<CommittedChildIdentity> committed_child;
     std::array<std::byte, boot_identity_bytes> boot_identity{};
     std::uint64_t recorded_monotonic_ns{};
     std::uint64_t expiry_monotonic_ns{};
     std::uint64_t recorded_wall_ns{};
     std::uint64_t expiry_wall_ns{};
 };
+
+[[nodiscard]] auto valid_committed_child(const CommittedChildIdentity &child) noexcept -> bool {
+    return child.pid > 0 && child.start_identity != 0U;
+}
 
 struct RecordTimes final {
     std::array<std::byte, boot_identity_bytes> boot_identity{};
@@ -368,7 +378,8 @@ auto append_array(std::vector<std::uint8_t> &data, const auto &value) -> void {
                                              record.owner->requester_broker.pinned_key.size() + 4U +
                                              4U + 4U + 8U
                                        : 0U;
-    data.reserve(minimum_v3_record_size + owner_size);
+    const std::size_t committed_child_size = record.committed_child.has_value() ? 12U : 0U;
+    data.reserve(minimum_v3_record_size + owner_size + committed_child_size);
     data.insert(data.end(), {'O', 'A', 'P', 'R', 3U, static_cast<std::uint8_t>(record.state)});
     append_array(data, record.id.value);
     append_u32(data, std::bit_cast<std::uint32_t>(record.code));
@@ -392,6 +403,10 @@ auto append_array(std::vector<std::uint8_t> &data, const auto &value) -> void {
         append_u32(data, std::bit_cast<std::uint32_t>(owner.original_caller.pid));
         append_u64(data, owner.original_caller.start_identity);
     }
+    if (record.committed_child.has_value()) {
+        append_u32(data, std::bit_cast<std::uint32_t>(record.committed_child->pid));
+        append_u64(data, record.committed_child->start_identity);
+    }
     data.resize(data.size() + 4U);
     const std::uint32_t sum = checksum(data);
     const std::size_t checksum_offset = data.size() - 4U;
@@ -400,6 +415,75 @@ auto append_array(std::vector<std::uint8_t> &data, const auto &value) -> void {
     data[checksum_offset + 2U] = static_cast<std::uint8_t>((sum >> 8U) & 0xffU);
     data[checksum_offset + 3U] = static_cast<std::uint8_t>(sum & 0xffU);
     return data;
+}
+
+[[nodiscard]] auto decode_owner(const std::vector<std::uint8_t> &data, std::size_t &offset,
+                                const bool has_owner, Record &record) -> Result<void> {
+    if (!has_owner) {
+        return {};
+    }
+    RequestOwner owner;
+    if (!take_array(data, offset, owner.route_id.value) ||
+        !take_array(data, offset, owner.scope_id.value)) {
+        return std::unexpected{Error::unknown_execution_outcome};
+    }
+    const auto cgroup = take_u64(data, offset);
+    const auto key_size = take_u32(data, offset);
+    if (!cgroup.has_value() || !key_size.has_value() || *key_size == 0U ||
+        *key_size > maximum_requester_key_bytes || offset > data.size() ||
+        data.size() - offset < *key_size + 20U) {
+        return std::unexpected{Error::unknown_execution_outcome};
+    }
+    owner.scope_cgroup = *cgroup;
+    owner.requester_broker.pinned_key.reserve(*key_size);
+    for (std::size_t index{}; index < *key_size; ++index) {
+        owner.requester_broker.pinned_key.push_back(static_cast<std::byte>(data[offset + index]));
+    }
+    offset += *key_size;
+    const auto caller_uid = take_u32(data, offset);
+    const auto original_uid = take_u32(data, offset);
+    const auto original_pid = take_u32(data, offset);
+    const auto original_start = take_u64(data, offset);
+    if (!caller_uid.has_value() || !original_uid.has_value() || !original_pid.has_value() ||
+        !original_start.has_value()) {
+        return std::unexpected{Error::unknown_execution_outcome};
+    }
+    owner.caller_uid = *caller_uid;
+    owner.original_caller = {
+        .uid = *original_uid,
+        .pid = std::bit_cast<std::int32_t>(*original_pid),
+        .start_identity = *original_start,
+    };
+    if (!valid_owner(owner)) {
+        return std::unexpected{Error::unknown_execution_outcome};
+    }
+    record.owner = std::move(owner);
+    return {};
+}
+
+[[nodiscard]] auto decode_committed_child(const std::vector<std::uint8_t> &data,
+                                          std::size_t &offset, Record &record) -> Result<void> {
+    const std::size_t trailing = data.size() - 4U - offset;
+    if (trailing == 0U) {
+        return {};
+    }
+    if (trailing != 12U || record.state != RecordState::committed) {
+        return std::unexpected{Error::unknown_execution_outcome};
+    }
+    const auto child_pid = take_u32(data, offset);
+    const auto child_start = take_u64(data, offset);
+    if (!child_pid.has_value() || !child_start.has_value() || offset != data.size() - 4U) {
+        return std::unexpected{Error::unknown_execution_outcome};
+    }
+    const CommittedChildIdentity child{
+        .pid = std::bit_cast<std::int32_t>(*child_pid),
+        .start_identity = *child_start,
+    };
+    if (!valid_committed_child(child)) {
+        return std::unexpected{Error::unknown_execution_outcome};
+    }
+    record.committed_child = child;
+    return {};
 }
 
 [[nodiscard]] auto decode(const std::vector<std::uint8_t> &data, const RequestId &id)
@@ -447,54 +531,21 @@ auto append_array(std::vector<std::uint8_t> &data, const auto &value) -> void {
         .state = static_cast<RecordState>(data[5]),
         .code = std::bit_cast<std::int32_t>(*code),
         .owner = std::nullopt,
+        .committed_child = std::nullopt,
         .boot_identity = boot_identity,
         .recorded_monotonic_ns = *recorded_monotonic,
         .expiry_monotonic_ns = *expiry_monotonic,
         .recorded_wall_ns = *recorded_wall,
         .expiry_wall_ns = *expiry_wall,
     };
-    if (has_owner == 0U) {
-        if (offset != data.size() - 4U) {
-            return std::unexpected{Error::unknown_execution_outcome};
-        }
-        return record;
+    const auto owner = decode_owner(data, offset, has_owner == 1U, record);
+    if (!owner.has_value()) {
+        return std::unexpected{owner.error()};
     }
-    RequestOwner owner;
-    if (!take_array(data, offset, owner.route_id.value) ||
-        !take_array(data, offset, owner.scope_id.value)) {
-        return std::unexpected{Error::unknown_execution_outcome};
+    const auto child = decode_committed_child(data, offset, record);
+    if (!child.has_value()) {
+        return std::unexpected{child.error()};
     }
-    const auto cgroup = take_u64(data, offset);
-    const auto key_size = take_u32(data, offset);
-    if (!cgroup.has_value() || !key_size.has_value() || *key_size == 0U ||
-        *key_size > maximum_requester_key_bytes || offset > data.size() ||
-        data.size() - offset < *key_size + 20U) {
-        return std::unexpected{Error::unknown_execution_outcome};
-    }
-    owner.scope_cgroup = *cgroup;
-    owner.requester_broker.pinned_key.reserve(*key_size);
-    for (std::size_t index{}; index < *key_size; ++index) {
-        owner.requester_broker.pinned_key.push_back(static_cast<std::byte>(data[offset + index]));
-    }
-    offset += *key_size;
-    const auto caller_uid = take_u32(data, offset);
-    const auto original_uid = take_u32(data, offset);
-    const auto original_pid = take_u32(data, offset);
-    const auto original_start = take_u64(data, offset);
-    if (!caller_uid.has_value() || !original_uid.has_value() || !original_pid.has_value() ||
-        !original_start.has_value() || offset != data.size() - 4U) {
-        return std::unexpected{Error::unknown_execution_outcome};
-    }
-    owner.caller_uid = *caller_uid;
-    owner.original_caller = {
-        .uid = *original_uid,
-        .pid = std::bit_cast<std::int32_t>(*original_pid),
-        .start_identity = *original_start,
-    };
-    if (!valid_owner(owner)) {
-        return std::unexpected{Error::unknown_execution_outcome};
-    }
-    record.owner = std::move(owner);
     return record;
 }
 
@@ -616,6 +667,65 @@ struct ScannedRecord final {
 
 [[nodiscard]] auto clock_synchronized() noexcept -> bool {
     return ::access("/run/systemd/timesync/synchronized", F_OK) == 0;
+}
+
+// This returns true only when Linux proves the recorded child cannot be the process that is
+// currently alive. Read, parse, and permission failures retain the record conservatively.
+[[nodiscard]] auto
+committed_child_cannot_run(const Record &record,
+                           const std::array<std::byte, boot_identity_bytes> &current_boot) -> bool {
+    if (record.boot_identity != current_boot) {
+        return true;
+    }
+    if (!record.committed_child.has_value() || !valid_committed_child(*record.committed_child)) {
+        return false;
+    }
+    const long raw_pidfd = ::syscall(SYS_pidfd_open, record.committed_child->pid, 0U);
+    if (raw_pidfd < 0) {
+        return errno == ESRCH;
+    }
+    if (raw_pidfd > std::numeric_limits<int>::max()) {
+        return false;
+    }
+    Descriptor const pidfd{static_cast<int>(raw_pidfd)};
+    const std::string path = "/proc/" + std::to_string(record.committed_child->pid) + "/stat";
+    Descriptor const file{::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW)};
+    if (file.get() < 0) {
+        return false;
+    }
+    std::array<char, 4096U> buffer{};
+    const ssize_t count = ::read(file.get(), buffer.data(), buffer.size());
+    if (count <= 0 || std::cmp_equal(count, buffer.size())) {
+        return false;
+    }
+    const std::string_view line{buffer.data(), static_cast<std::size_t>(count)};
+    const std::size_t end = line.rfind(')');
+    if (end == std::string_view::npos || end + 2U >= line.size()) {
+        return false;
+    }
+    std::size_t cursor = end + 2U;
+    for (int field = 3; field < 22; ++field) {
+        cursor = line.find(' ', cursor);
+        if (cursor == std::string_view::npos) {
+            return false;
+        }
+        ++cursor;
+        if (cursor >= line.size()) {
+            return false;
+        }
+    }
+    ProcessStartIdentity start{};
+    bool has_digit{};
+    while (cursor < line.size() && line[cursor] >= '0' && line[cursor] <= '9') {
+        const auto digit = static_cast<ProcessStartIdentity>(line[cursor] - '0');
+        if (start > (std::numeric_limits<ProcessStartIdentity>::max() - digit) / 10U) {
+            return false;
+        }
+        start = start * 10U + digit;
+        has_digit = true;
+        ++cursor;
+    }
+    return has_digit && start != 0U && start != record.committed_child->start_identity;
 }
 
 [[nodiscard]] auto write_record(const int directory, const Record &record,
@@ -774,9 +884,13 @@ auto OutcomeStore::prune_expired_locked(const std::array<std::byte, 16> &boot_id
         } else if (cross_boot_clock_safe) {
             expired = wall_ns >= record.expiry_wall_ns;
         }
-        // A prepared or committed record might still have a live child. The launcher must pass
-        // a verified child identity before those states can be safely reclaimed.
-        if (terminal(record.state) && expired) {
+        // Prepared records have no durable proof that their barrier stayed closed, so they are
+        // never reclaimed here. A committed record needs both expiry and proof that the held
+        // child cannot still run.
+        const bool removable =
+            terminal(record.state) || (record.state == RecordState::committed &&
+                                       committed_child_cannot_run(record, boot_identity));
+        if (removable && expired) {
             if (::unlinkat(directory_descriptor_, scanned.name.c_str(), 0) != 0) {
                 return std::unexpected{Error::unknown_execution_outcome};
             }
@@ -814,7 +928,7 @@ auto OutcomeStore::record_prepared(const RequestId &id) -> Result<void> {
     if (retained_records_ >= policy_.maximum_records) {
         return std::unexpected{Error::unavailable};
     }
-    Record record{.id = id, .owner = std::nullopt};
+    Record record{.id = id, .owner = std::nullopt, .committed_child = std::nullopt};
     const auto dated = assign_retention_times(record, policy_, *current);
     if (!dated.has_value()) {
         return std::unexpected{dated.error()};
@@ -855,7 +969,7 @@ auto OutcomeStore::record_prepared(const RequestId &id, const VerifiedRequestOwn
     if (retained_records_ >= policy_.maximum_records) {
         return std::unexpected{Error::unavailable};
     }
-    Record record{.id = id, .owner = owner.owner_};
+    Record record{.id = id, .owner = owner.owner_, .committed_child = std::nullopt};
     const auto dated = assign_retention_times(record, policy_, *current);
     if (!dated.has_value()) {
         return std::unexpected{dated.error()};
@@ -872,11 +986,16 @@ auto OutcomeStore::record_prepared(const RequestId &id, const VerifiedRequestOwn
     return {};
 }
 
-auto OutcomeStore::commit(const RequestId &id) -> Result<ExecutionResult> {
+auto OutcomeStore::commit(const RequestId &id, const ProcessIdentity &child)
+    -> Result<ExecutionResult> {
     if (!owned_by_current_process()) {
         return std::unexpected{Error::denied};
     }
-    if (!valid_id(id)) {
+    const CommittedChildIdentity persisted_child{
+        .pid = child.pid,
+        .start_identity = child.start_identity,
+    };
+    if (!valid_id(id) || !valid_committed_child(persisted_child)) {
         return std::unexpected{Error::invalid_input};
     }
     const auto current = current_times(policy_.verified_boot_identity);
@@ -894,7 +1013,12 @@ auto OutcomeStore::commit(const RequestId &id) -> Result<ExecutionResult> {
     if ((*prior)->state != RecordState::prepared) {
         return std::unexpected{Error::denied};
     }
-    Record next{.id = id, .state = RecordState::committed, .owner = (*prior)->owner};
+    Record next{
+        .id = id,
+        .state = RecordState::committed,
+        .owner = (*prior)->owner,
+        .committed_child = persisted_child,
+    };
     const auto dated = assign_retention_times(next, policy_, *current);
     if (!dated.has_value()) {
         return std::unexpected{dated.error()};
@@ -928,7 +1052,12 @@ auto OutcomeStore::cancel(const RequestId &id) -> Result<ExecutionResult> {
     if ((*prior)->state != RecordState::prepared) {
         return outcome(**prior);
     }
-    Record next{.id = id, .state = RecordState::cancelled, .owner = (*prior)->owner};
+    Record next{
+        .id = id,
+        .state = RecordState::cancelled,
+        .owner = (*prior)->owner,
+        .committed_child = std::nullopt,
+    };
     const auto dated = assign_retention_times(next, policy_, *current);
     if (!dated.has_value()) {
         return std::unexpected{dated.error()};
@@ -963,7 +1092,7 @@ auto OutcomeStore::finish(const RequestId &id, const TerminalStatus &status)
     if ((*prior)->state != RecordState::committed) {
         return std::unexpected{Error::denied};
     }
-    Record next{.id = id, .owner = (*prior)->owner};
+    Record next{.id = id, .owner = (*prior)->owner, .committed_child = std::nullopt};
     if (std::holds_alternative<Exited>(status)) {
         next.state = RecordState::exited;
         next.code = std::get<Exited>(status).status;

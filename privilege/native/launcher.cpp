@@ -1531,7 +1531,7 @@ auto Launcher::begin_commit(OwnedJob &job, const ApprovalReceipt &receipt,
             impl_->jobs.erase(found);
             return refused;
         }
-        auto committed = impl_->outcomes.commit(job.request_id);
+        auto committed = impl_->outcomes.commit(job.request_id, record->child);
         if (!committed.has_value()) {
             kill_pidfd(record->child_pidfd.get());
             kill_pidfd(record->parent_pidfd.get());

@@ -139,6 +139,53 @@ auto emit(const std::string_view name) -> void {
     return id;
 }
 
+[[nodiscard]] auto test_committed_child() -> privilege::ProcessIdentity {
+    return {
+        .uid = 0U,
+        .pid = 1,
+        .start_identity = 1U,
+    };
+}
+
+[[nodiscard]] auto observed_start_identity(const privilege::ProcessId pid)
+    -> std::optional<privilege::ProcessStartIdentity> {
+    if (pid <= 0) {
+        return std::nullopt;
+    }
+    std::ifstream input{"/proc/" + std::to_string(pid) + "/stat"};
+    std::string line;
+    if (!std::getline(input, line)) {
+        return std::nullopt;
+    }
+    const std::size_t end = line.rfind(')');
+    if (end == std::string::npos || end + 2U >= line.size()) {
+        return std::nullopt;
+    }
+    std::size_t cursor = end + 2U;
+    for (int field = 3; field < 22; ++field) {
+        cursor = line.find(' ', cursor);
+        if (cursor == std::string::npos) {
+            return std::nullopt;
+        }
+        ++cursor;
+        if (cursor >= line.size()) {
+            return std::nullopt;
+        }
+    }
+    privilege::ProcessStartIdentity start{};
+    bool has_digit{};
+    while (cursor < line.size() && line[cursor] >= '0' && line[cursor] <= '9') {
+        const auto digit = static_cast<privilege::ProcessStartIdentity>(line[cursor] - '0');
+        if (start > (std::numeric_limits<privilege::ProcessStartIdentity>::max() - digit) / 10U) {
+            return std::nullopt;
+        }
+        start = start * 10U + digit;
+        has_digit = true;
+        ++cursor;
+    }
+    return has_digit && start != 0U ? std::optional{start} : std::nullopt;
+}
+
 [[nodiscard]] auto outcome_file_name(const privilege::RequestId &id) -> std::string {
     constexpr std::string_view digits{"0123456789abcdef"};
     std::string result{"o-"};
@@ -280,7 +327,8 @@ enum class CrashStage { prepared, committed, executed };
         if (!store.has_value() || !(*store)->record_prepared(id).has_value()) {
             _exit(1);
         }
-        if (stage != CrashStage::prepared && !(*store)->commit(id).has_value()) {
+        if (stage != CrashStage::prepared &&
+            !(*store)->commit(id, test_committed_child()).has_value()) {
             _exit(1);
         }
         if (stage == CrashStage::executed) {
@@ -405,7 +453,7 @@ enum class CrashStage { prepared, committed, executed };
     privilege::Result<privilege::ExecutionResult> cancelled{};
     std::thread commit_thread{[&] {
         start.arrive_and_wait();
-        committed = (*store)->commit(id);
+        committed = (*store)->commit(id, test_committed_child());
     }};
     std::thread cancel_thread{[&] {
         start.arrive_and_wait();
@@ -438,7 +486,7 @@ enum class CrashStage { prepared, committed, executed };
         corrupted << "corrupt";
     }
     const auto corrupt = (*store)->query(id);
-    const bool refused = !(*store)->commit(id).has_value();
+    const bool refused = !(*store)->commit(id, test_committed_child()).has_value();
     std::filesystem::remove(record);
     const auto missing = (*store)->query(id);
     return corrupt.has_value() && missing.has_value() && refused &&
@@ -492,7 +540,7 @@ enum class CrashStage { prepared, committed, executed };
         ::syscall(SYS_kill, ::getpid(), linux_sigstop) != 0) {
         _exit(6);
     }
-    const auto committed = (*store)->commit(id);
+    const auto committed = (*store)->commit(id, test_committed_child());
     int status{};
     const bool reader_exited = ::waitpid(reader, &status, 0) == reader && status == 0;
     _exit(committed.has_value() && reader_exited ? 0 : 7);
@@ -637,7 +685,7 @@ enum class CrashStage { prepared, committed, executed };
     if (child == 0) {
         (void)::close(marker_descriptor);
         const auto prepared = (*store)->record_prepared(request(9U));
-        const auto committed = (*store)->commit(id);
+        const auto committed = (*store)->commit(id, test_committed_child());
         const auto cancelled = (*store)->cancel(id);
         const auto finished = (*store)->finish(id, privilege::Exited{.status = 0});
         const auto queried = (*store)->query(id);
@@ -686,7 +734,7 @@ enum class CrashStage { prepared, committed, executed };
         !std::holds_alternative<privilege::NotStarted>(cancelled_status->outcome)) {
         return false;
     }
-    auto committed = (*store)->commit(id);
+    auto committed = (*store)->commit(id, test_committed_child());
     if (!committed.has_value() ||
         !std::holds_alternative<privilege::Committed>(committed->outcome)) {
         return false;
@@ -732,7 +780,7 @@ enum class CrashStage { prepared, committed, executed };
     }
     const auto committed_id = request(22U);
     if (!(*store)->record_prepared(committed_id).has_value() ||
-        !(*store)->commit(committed_id).has_value() ||
+        !(*store)->commit(committed_id, test_committed_child()).has_value() ||
         !(*store)->finish(committed_id, privilege::Exited{.status = 0}).has_value()) {
         return false;
     }
@@ -810,6 +858,224 @@ enum class CrashStage { prepared, committed, executed };
     return nobackup && expired.has_value() && outcome.has_value() &&
            std::holds_alternative<privilege::Unknown>(expired->outcome) &&
            std::holds_alternative<privilege::Unknown>(outcome->outcome);
+}
+
+[[nodiscard]] auto committed_child_retention_case(const std::filesystem::path &root) -> bool {
+    const std::filesystem::path retained_root = root / "committed-retained";
+    if (::mkdir(retained_root.c_str(), 0700) != 0) {
+        return false;
+    }
+    const Cleanup cleanup{retained_root};
+    std::ofstream const nobackup{retained_root / ".nobackup"};
+    const privilege::OutcomeRetentionPolicy policy{
+        .maximum_records = 1U,
+        .retention = std::chrono::milliseconds{1},
+        .verified_boot_identity = std::nullopt,
+    };
+    std::array<int, 2> release{};
+    if (::pipe2(release.data(), O_CLOEXEC) != 0) {
+        return false;
+    }
+    const auto child = ::fork();
+    if (child < 0) {
+        (void)::close(release[0]);
+        (void)::close(release[1]);
+        return false;
+    }
+    if (child == 0) {
+        (void)::close(marker_descriptor);
+        (void)::close(release[1]);
+        char stop{};
+        _exit(::read(release[0], &stop, 1U) == 1 && stop == 'Q' ? 0 : 1);
+    }
+    (void)::close(release[0]);
+    const auto start = observed_start_identity(static_cast<privilege::ProcessId>(child));
+    const privilege::ProcessIdentity held_child{
+        .uid = 0U,
+        .pid = static_cast<privilege::ProcessId>(child),
+        .start_identity = start.value_or(0U),
+    };
+    const auto committed_id = request(34U);
+    const auto next_id = request(35U);
+    auto store = privilege::OutcomeStore::open(retained_root, policy);
+    if (!start.has_value() || !store.has_value() ||
+        !(*store)->record_prepared(committed_id).has_value() ||
+        !(*store)->commit(committed_id, held_child).has_value()) {
+        const char stop{'Q'};
+        (void)::write(release[1], &stop, 1U);
+        (void)::close(release[1]);
+        (void)::waitpid(child, nullptr, 0);
+        return false;
+    }
+    store->reset();
+    std::this_thread::sleep_for(std::chrono::milliseconds{5});
+    auto live_restart = privilege::OutcomeStore::open(retained_root, policy);
+    const auto live_full = live_restart.has_value()
+                               ? (*live_restart)->record_prepared(next_id)
+                               : privilege::Result<void>{std::unexpected{live_restart.error()}};
+    if (live_restart.has_value()) {
+        live_restart->reset();
+    }
+    const char stop{'Q'};
+    const bool released = ::write(release[1], &stop, 1U) == 1;
+    (void)::close(release[1]);
+    const bool child_exited = exits_successfully(static_cast<privilege::ProcessId>(child));
+    auto dead_restart = privilege::OutcomeStore::open(retained_root, policy);
+    const auto reclaimed = dead_restart.has_value()
+                               ? (*dead_restart)->record_prepared(next_id)
+                               : privilege::Result<void>{std::unexpected{dead_restart.error()}};
+    return nobackup && !live_full.has_value() &&
+           live_full.error() == privilege::Error::unavailable && released && child_exited &&
+           reclaimed.has_value();
+}
+
+[[nodiscard]] auto pid_reuse_retention_case(const std::filesystem::path &root) -> bool {
+    const std::filesystem::path retained_root = root / "pid-reuse-retained";
+    if (::mkdir(retained_root.c_str(), 0700) != 0) {
+        return false;
+    }
+    const Cleanup cleanup{retained_root};
+    std::ofstream const nobackup{retained_root / ".nobackup"};
+    const privilege::OutcomeRetentionPolicy policy{
+        .maximum_records = 1U,
+        .retention = std::chrono::milliseconds{1},
+        .verified_boot_identity = std::nullopt,
+    };
+    std::array<int, 2> release{};
+    if (::pipe2(release.data(), O_CLOEXEC) != 0) {
+        return false;
+    }
+    const auto child = ::fork();
+    if (child < 0) {
+        (void)::close(release[0]);
+        (void)::close(release[1]);
+        return false;
+    }
+    if (child == 0) {
+        (void)::close(marker_descriptor);
+        (void)::close(release[1]);
+        char stop{};
+        _exit(::read(release[0], &stop, 1U) == 1 && stop == 'Q' ? 0 : 1);
+    }
+    (void)::close(release[0]);
+    const auto start = observed_start_identity(static_cast<privilege::ProcessId>(child));
+    if (!start.has_value() ||
+        *start == std::numeric_limits<privilege::ProcessStartIdentity>::max()) {
+        const char stop{'Q'};
+        (void)::write(release[1], &stop, 1U);
+        (void)::close(release[1]);
+        (void)::waitpid(child, nullptr, 0);
+        return false;
+    }
+    const privilege::ProcessIdentity reused_child{
+        .uid = 0U,
+        .pid = static_cast<privilege::ProcessId>(child),
+        .start_identity = *start + 1U,
+    };
+    const auto committed_id = request(36U);
+    const auto next_id = request(37U);
+    auto store = privilege::OutcomeStore::open(retained_root, policy);
+    if (!store.has_value() || !(*store)->record_prepared(committed_id).has_value() ||
+        !(*store)->commit(committed_id, reused_child).has_value()) {
+        const char stop{'Q'};
+        (void)::write(release[1], &stop, 1U);
+        (void)::close(release[1]);
+        (void)::waitpid(child, nullptr, 0);
+        return false;
+    }
+    store->reset();
+    std::this_thread::sleep_for(std::chrono::milliseconds{5});
+    auto restarted = privilege::OutcomeStore::open(retained_root, policy);
+    const auto reclaimed = restarted.has_value()
+                               ? (*restarted)->record_prepared(next_id)
+                               : privilege::Result<void>{std::unexpected{restarted.error()}};
+    if (restarted.has_value()) {
+        restarted->reset();
+    }
+    const char stop{'Q'};
+    const bool released = ::write(release[1], &stop, 1U) == 1;
+    (void)::close(release[1]);
+    return nobackup && reclaimed.has_value() && released &&
+           exits_successfully(static_cast<privilege::ProcessId>(child));
+}
+
+[[nodiscard]] auto missing_proc_retention_case(const std::filesystem::path &root) -> bool {
+    const std::filesystem::path retained_root = root / "missing-proc-retained";
+    if (::mkdir(retained_root.c_str(), 0700) != 0) {
+        return false;
+    }
+    const Cleanup cleanup{retained_root};
+    std::ofstream const nobackup{retained_root / ".nobackup"};
+    const auto boot = privilege::OutcomeStore::capture_boot_identity();
+    if (!boot.has_value()) {
+        return false;
+    }
+    const privilege::OutcomeRetentionPolicy policy{
+        .maximum_records = 1U,
+        .retention = std::chrono::milliseconds{1},
+        .verified_boot_identity = *boot,
+    };
+    std::array<int, 2> release{};
+    if (::pipe2(release.data(), O_CLOEXEC) != 0) {
+        return false;
+    }
+    const auto child = ::fork();
+    if (child < 0) {
+        (void)::close(release[0]);
+        (void)::close(release[1]);
+        return false;
+    }
+    if (child == 0) {
+        (void)::close(marker_descriptor);
+        (void)::close(release[1]);
+        char stop{};
+        _exit(::read(release[0], &stop, 1U) == 1 && stop == 'Q' ? 0 : 1);
+    }
+    (void)::close(release[0]);
+    const auto start = observed_start_identity(static_cast<privilege::ProcessId>(child));
+    const privilege::ProcessIdentity held_child{
+        .uid = 0U,
+        .pid = static_cast<privilege::ProcessId>(child),
+        .start_identity = start.value_or(0U),
+    };
+    const auto committed_id = request(38U);
+    const auto next_id = request(39U);
+    auto store = privilege::OutcomeStore::open(retained_root, policy);
+    if (!start.has_value() || !store.has_value() ||
+        !(*store)->record_prepared(committed_id).has_value() ||
+        !(*store)->commit(committed_id, held_child).has_value()) {
+        const char stop{'Q'};
+        (void)::write(release[1], &stop, 1U);
+        (void)::close(release[1]);
+        (void)::waitpid(child, nullptr, 0);
+        return false;
+    }
+    store->reset();
+    std::this_thread::sleep_for(std::chrono::milliseconds{5});
+    const auto verifier = ::fork();
+    if (verifier == 0) {
+        (void)::close(marker_descriptor);
+        (void)::close(release[1]);
+        const bool isolated =
+            ::unshare(CLONE_NEWNS) == 0 &&
+            ::mount(nullptr, "/", nullptr, MS_REC | MS_PRIVATE, nullptr) == 0 &&
+            ::mount("tmpfs", "/proc", "tmpfs", MS_NOSUID | MS_NODEV, "mode=0555") == 0;
+        if (!isolated) {
+            _exit(1);
+        }
+        auto restarted = privilege::OutcomeStore::open(retained_root, policy);
+        const auto full = restarted.has_value()
+                              ? (*restarted)->record_prepared(next_id)
+                              : privilege::Result<void>{std::unexpected{restarted.error()}};
+        _exit(isolated && !full.has_value() && full.error() == privilege::Error::unavailable ? 0
+                                                                                             : 1);
+    }
+    const bool verifier_exited = exits_successfully(static_cast<privilege::ProcessId>(verifier));
+    const char stop{'Q'};
+    const bool released = ::write(release[1], &stop, 1U) == 1;
+    (void)::close(release[1]);
+    return nobackup && verifier_exited && released &&
+           exits_successfully(static_cast<privilege::ProcessId>(child));
 }
 
 [[nodiscard]] auto cross_boot_clock_uncertainty_case(const std::filesystem::path &root) -> bool {
@@ -930,8 +1196,9 @@ enum class CrashStage { prepared, committed, executed };
     std::ofstream const nobackup{root / ".nobackup"};
     if (!nobackup || !lifecycle(root) || !owner_persistence_case(root) || !publication_case() ||
         !inherited_methods_case(root) || !concurrent_stores_case(root) || !retention_case(root) ||
-        !cross_boot_clock_uncertainty_case(root) || !zero_boot_identity_case(root) ||
-        !cross_boot_rollback_case(root)) {
+        !committed_child_retention_case(root) || !pid_reuse_retention_case(root) ||
+        !missing_proc_retention_case(root) || !cross_boot_clock_uncertainty_case(root) ||
+        !zero_boot_identity_case(root) || !cross_boot_rollback_case(root)) {
         std::cerr << "outcome_stage publication failed\n";
         return false;
     }

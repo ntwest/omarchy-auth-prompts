@@ -79,7 +79,11 @@ class OutcomeStore final {
     [[nodiscard]] auto record_prepared(const RequestId &id) -> Result<void>;
     [[nodiscard]] auto record_prepared(const RequestId &id, const VerifiedRequestOwner &owner)
         -> Result<void>;
-    [[nodiscard]] auto commit(const RequestId &id) -> Result<ExecutionResult>;
+    // Commitment records the held child identity before its startup barrier is released. A
+    // later broker can reclaim an expired committed-only record only after it proves this exact
+    // child cannot still run.
+    [[nodiscard]] auto commit(const RequestId &id, const ProcessIdentity &child)
+        -> Result<ExecutionResult>;
     // A cancellation error leaves the prior durable record unchanged or indeterminate to this
     // process. Callers must retain their held work and retry until this returns a terminal result.
     [[nodiscard]] auto cancel(const RequestId &id) -> Result<ExecutionResult>;
