@@ -1474,14 +1474,31 @@ auto claim_v2_origin(privilege::OriginPreflightState &state, const privilege::Ke
 }
 
 [[nodiscard]] auto requester_origin_proof_matrix(
-    privilege::OriginPreflightState &state, const privilege::KernelPeer &peer,
-    const privilege::RootPolicy &policy, const privilege::OriginPreflightLease &lease,
-    const privilege::Invocation &invocation, const privilege::AuthorityInstance &instance) -> bool {
+    const privilege::KernelPeer &peer, const privilege::RootPolicy &policy,
+    const privilege::OriginPreflightLease &outer_lease, const privilege::Invocation &invocation,
+    const privilege::AuthorityInstance &instance, const privilege::OriginPreflightClock &clock,
+    const privilege::OriginAttestationVerifier &verifier,
+    privilege::OriginPreflightPeerClassifier &classifier) -> bool {
+    auto state = privilege::OriginPreflightState::create(
+        {
+            .target_boot_identity = instance.broker_boot_identity,
+            .policy_generation = instance.policy_generation,
+            .lifetime = std::chrono::seconds{30},
+            .maximum_pending = 1U,
+        },
+        clock, verifier, classifier);
+    if (!state.has_value()) {
+        return false;
+    }
+    const auto lease = (*state)->activate_route(peer, policy, outer_lease.route_id);
+    if (!lease.has_value()) {
+        return false;
+    }
     const auto digest = privilege::invocation_digest(invocation);
     if (!digest.has_value()) {
         return false;
     }
-    const auto issued = state.issue(peer, policy, random_id(), lease, *digest);
+    const auto issued = (*state)->issue(peer, policy, random_id(), *lease, *digest);
     if (!issued.has_value()) {
         return false;
     }
@@ -1526,7 +1543,7 @@ auto claim_v2_origin(privilege::OriginPreflightState &state, const privilege::Ke
         return false;
     }
     const auto proof = (*service)->issue(peer, *issued);
-    const auto claimed = proof.has_value() ? state.claim(peer, policy, *proof)
+    const auto claimed = proof.has_value() ? (*state)->claim(peer, policy, *proof)
                                            : privilege::Result<privilege::VerifiedOriginPreflight>{
                                                  std::unexpected{privilege::Error::denied}};
     const auto replay = proof.has_value() ? (*service)->issue(peer, *issued)
@@ -1703,8 +1720,8 @@ auto v2_onward_lifecycle(privilege::Launcher &launcher,
     if (!strict_launcher.has_value()) {
         return failed("strict_launcher");
     }
-    const bool requester_por = requester_origin_proof_matrix(**state, peer->peer(), *policy, *lease,
-                                                             *invocation, instance);
+    const bool requester_por = requester_origin_proof_matrix(
+        peer->peer(), *policy, *lease, *invocation, instance, clock, verifier, classifier);
     const auto unbound_claim =
         claim_v2_origin(**state, peer->peer(), *policy, *lease, *invocation, random_id());
     if (!unbound_claim.has_value()) {
