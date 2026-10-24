@@ -256,8 +256,8 @@ auto append_array(std::vector<std::uint8_t> &data, const auto &value) -> void {
     }
     offset += *key_size;
     const auto digest_size = take_u32(data, offset);
-    if (!digest_size.has_value() || *digest_size != 32U ||
-        offset > data.size() || data.size() - offset < *digest_size + 41U) {
+    if (!digest_size.has_value() || *digest_size != 32U || offset > data.size() ||
+        data.size() - offset < *digest_size + 41U) {
         return std::unexpected{Error::denied};
     }
     result.invocation_digest.value.reserve(*digest_size);
@@ -447,7 +447,7 @@ auto RequesterSubmissionStore::reserve_origin_proof(const RequestId &request_id)
     }
     const auto name = origin_proof_name(request_id);
     const Descriptor marker{::openat(directory_descriptor_, name.c_str(),
-                                      O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600)};
+                                     O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600)};
     if (marker.get() < 0) {
         return std::unexpected{errno == EEXIST ? Error::denied : Error::unavailable};
     }
