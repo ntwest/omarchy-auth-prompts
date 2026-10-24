@@ -720,6 +720,8 @@ def test_admission_report_requires_path_denials_and_broker_proofs(tmp_path: Path
         "broker_terminal_pending_request_retires": True,
         "broker_target_close_cancels_prepared_request": True,
         "v2_unbound_controller_refused": True,
+        "v2_pap1_receipt_refused_at_commit": True,
+        "v2_claimed_origin_sidecar_bound_and_pap2_receipt_commits_attested_owner": True,
         "broker_route_rpc_open_launch_and_close": True,
         "broker_route_rpc_policy_drift_refuses_launch": True,
         "broker_route_rpc_maintenance_closes_scope": True,

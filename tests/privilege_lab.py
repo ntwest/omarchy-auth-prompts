@@ -171,6 +171,8 @@ _ADMISSION_CHECKS = frozenset(
         "broker_terminal_pending_request_retires",
         "broker_target_close_cancels_prepared_request",
         "v2_unbound_controller_refused",
+        "v2_pap1_receipt_refused_at_commit",
+        "v2_claimed_origin_sidecar_bound_and_pap2_receipt_commits_attested_owner",
         "broker_route_rpc_open_launch_and_close",
         "broker_route_rpc_policy_drift_refuses_launch",
         "broker_route_rpc_maintenance_closes_scope",
