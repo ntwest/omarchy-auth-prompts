@@ -1049,6 +1049,8 @@ auto wait_for_child(const int child) -> void {
     wrong_caller.challenge.caller.uid = 1'001U;
     auto wrong_policy = request;
     ++wrong_policy.challenge.policy_generation;
+    auto wrong_boot = request;
+    wrong_boot.challenge.broker_boot_identity = {.value = bytes("different-boot")};
     auto zero_nonce = request;
     zero_nonce.challenge.nonce.value = {};
     auto wrong_key = request;
@@ -1067,6 +1069,8 @@ auto wait_for_child(const int child) -> void {
                  "caller outside enrollment refused before signer") &&
            check(!privilege::sign_target_challenge(*policy, wrong_policy).has_value(),
                  "stale policy generation refused before signer") &&
+           check(!privilege::sign_target_challenge(*policy, wrong_boot).has_value(),
+                 "stale broker boot identity refused before signer") &&
            check(!privilege::sign_target_challenge(*policy, zero_nonce).has_value(),
                  "empty nonce refused before signer") &&
            check(!privilege::sign_target_challenge(*policy, wrong_key).has_value(),

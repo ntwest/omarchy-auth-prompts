@@ -692,6 +692,7 @@ template <std::size_t Size>
         all_zero(challenge.request_id.value) || all_zero(challenge.nonce.value) ||
         challenge.approval_deadline <= std::chrono::nanoseconds{0} ||
         challenge.approval_deadline > policy.limits().maximum_approval_lifetime ||
+        challenge.broker_boot_identity.value != policy.boot_identity().value ||
         challenge.policy_generation != policy.policy_generation() ||
         challenge.policy_generation != enrollment->route.policy_generation ||
         challenge.requester.pinned_key != enrollment->route.requester.pinned_key ||
