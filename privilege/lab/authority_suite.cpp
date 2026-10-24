@@ -2077,7 +2077,7 @@ struct ReverseProof final {
     privilege::RouteId route;
     privilege::RequestId job;
     privilege::RequestId output;
-    privilege::NamespaceIdentity mount_namespace{};
+    privilege::NamespaceIdentity queue_mount_namespace{};
     char direction{};
     privilege::Bytes frame;
 };
@@ -2120,7 +2120,7 @@ auto reverse_receive_bytes(const int socket) -> std::optional<privilege::Bytes> 
 auto reverse_send_proof(const int socket, const ReverseProof &proof) -> bool {
     return write_bytes(socket, proof.route.value) && write_bytes(socket, proof.job.value) &&
            write_bytes(socket, proof.output.value) &&
-           write_bytes(socket, std::as_bytes(std::span{&proof.mount_namespace, 1})) &&
+           write_bytes(socket, std::as_bytes(std::span{&proof.queue_mount_namespace, 1})) &&
            ::write(socket, &proof.direction, 1U) == 1 && reverse_send_bytes(socket, proof.frame);
 }
 
@@ -2132,7 +2132,7 @@ auto reverse_receive_proof(const int socket) -> std::optional<ReverseProof> {
     if (!read_exact(socket, proof.route.value.data(), proof.route.value.size()) ||
         !read_exact(socket, proof.job.value.data(), proof.job.value.size()) ||
         !read_exact(socket, proof.output.value.data(), proof.output.value.size()) ||
-        !read_exact(socket, &proof.mount_namespace, sizeof(proof.mount_namespace)) ||
+        !read_exact(socket, &proof.queue_mount_namespace, sizeof(proof.queue_mount_namespace)) ||
         !read_exact(socket, &proof.direction, 1U)) {
         return std::nullopt;
     }
@@ -2180,6 +2180,14 @@ auto isolate_reverse_queue() -> bool {
     return ::stat("/run/user/1000/omarchy-auth-prompts", &directory) == 0 &&
            S_ISDIR(directory.st_mode) && directory.st_uid == 1000U &&
            (directory.st_mode & 0777U) == 0700U;
+}
+
+auto observed_queue_mount_namespace() -> std::optional<privilege::NamespaceIdentity> {
+    struct stat namespace_metadata{};
+    if (::stat("/proc/self/ns/mnt", &namespace_metadata) != 0 || namespace_metadata.st_ino == 0U) {
+        return std::nullopt;
+    }
+    return namespace_metadata.st_ino;
 }
 
 struct ReverseWorkerContext final {
@@ -2266,6 +2274,7 @@ auto reverse_worker(const char direction, const int channel,
     if (!job.has_value()) {
         return reverse_worker_failure(direction, "prepare");
     }
+    const auto queue_namespace = observed_queue_mount_namespace();
     auto challenge = context->launcher->approval_challenge(job->request_id);
     auto deadline = context->launcher->target_deadline(job->request_id);
     auto frame =
@@ -2273,26 +2282,34 @@ auto reverse_worker(const char direction, const int channel,
             ? privilege::encode_challenge(*challenge)
             : privilege::Result<privilege::Bytes>{std::unexpected{privilege::Error::denied}};
     if (!challenge.has_value() || !deadline.has_value() || !frame.has_value() ||
+        !queue_namespace.has_value() ||
         !reverse_send_proof(channel, ReverseProof{
                                          .route = context->route.id,
                                          .job = job->request_id,
                                          .output = output,
-                                         .mount_namespace = context->instance.mount_namespace,
+                                         .queue_mount_namespace = *queue_namespace,
                                          .direction = direction,
                                          .frame = *frame,
                                      })) {
         return reverse_worker_failure(direction, "proof_frame");
     }
     auto foreign_signature = reverse_receive_bytes(channel);
-    auto foreign_receipt =
-        foreign_signature.has_value()
-            ? privilege::OfflineApprovalVerifier::verify(*challenge, *foreign_signature, public_key,
-                                                         context->route, *deadline)
-            : privilege::Result<privilege::ApprovalReceipt>{
-                  std::unexpected{privilege::Error::unavailable}};
-    if (!foreign_signature.has_value() || foreign_receipt.has_value() ||
-        foreign_receipt.error() != privilege::Error::denied || !reverse_send_token(channel, 'X')) {
-        return reverse_worker_failure(direction, "foreign_signature");
+    if (!foreign_signature.has_value()) {
+        return reverse_worker_failure(direction, "foreign_receive");
+    }
+    auto foreign_receipt = privilege::OfflineApprovalVerifier::verify(
+        *challenge, *foreign_signature, public_key, context->route, *deadline);
+    if (foreign_receipt.has_value()) {
+        return reverse_worker_failure(direction, "foreign_accepted");
+    }
+    if (foreign_receipt.error() != privilege::Error::denied) {
+        std::cerr << "authority reverse stage=foreign_error code="
+                  << static_cast<int>(foreign_receipt.error()) << " direction=" << direction
+                  << '\n';
+        return 1;
+    }
+    if (!reverse_send_token(channel, 'X')) {
+        return reverse_worker_failure(direction, "foreign_ack");
     }
     auto own_signature = reverse_receive_bytes(channel);
     auto receipt = own_signature.has_value()
@@ -2333,8 +2350,9 @@ auto reverse_proofs_valid(const ReverseProof &first, const ReverseProof &second)
     return first.direction == 'A' && second.direction == 'B' &&
            first.route.value != second.route.value && first.job.value != second.job.value &&
            first.output.value != second.output.value &&
-           first.mount_namespace != second.mount_namespace && first_challenge.has_value() &&
-           second_challenge.has_value() && first_challenge->route_id.value == first.route.value &&
+           first.queue_mount_namespace != second.queue_mount_namespace &&
+           first_challenge.has_value() && second_challenge.has_value() &&
+           first_challenge->route_id.value == first.route.value &&
            second_challenge->route_id.value == second.route.value &&
            first_challenge->request_id.value == first.job.value &&
            second_challenge->request_id.value == second.job.value &&
@@ -2349,6 +2367,11 @@ auto coordinate_reverse(const int first_socket, const int second_socket)
     -> std::optional<ReverseExchange> {
     auto first = reverse_receive_proof(first_socket);
     auto second = reverse_receive_proof(second_socket);
+    if (first.has_value() && second.has_value() &&
+        first->queue_mount_namespace == second->queue_mount_namespace) {
+        std::cerr << "authority reverse stage=queue_namespace_same\n";
+        return std::nullopt;
+    }
     if (!first.has_value() || !second.has_value() || !reverse_proofs_valid(*first, *second)) {
         std::cerr << "authority reverse stage=proof_exchange\n";
         return std::nullopt;
@@ -2499,7 +2522,7 @@ auto reverse_probe_worker(const int socket, const char direction) -> int {
     proof.route.value.front() = direction == 'A' ? std::byte{0x41} : std::byte{0x42};
     proof.job.value.front() = proof.route.value.front();
     proof.output.value.front() = proof.route.value.front();
-    proof.mount_namespace = direction == 'A' ? 1U : 2U;
+    proof.queue_mount_namespace = direction == 'A' ? 1U : 2U;
     proof.direction = direction;
     proof.frame = bytes(direction == 'A' ? "frame-A" : "frame-B");
     if (!reverse_send_proof(socket, proof)) {
@@ -2587,7 +2610,12 @@ auto reverse_shared_profile_worker(const int channel, const char direction,
                                    const privilege::AuthorityInstance &instance) -> int {
     ReverseProof proof{};
     proof.direction = direction;
-    proof.mount_namespace = instance.mount_namespace;
+    const auto queue_namespace = observed_queue_mount_namespace();
+    if (!queue_namespace.has_value()) {
+        return 1;
+    }
+    proof.queue_mount_namespace = *queue_namespace;
+    proof.route.value.front() = std::byte{static_cast<unsigned char>(instance.mount_namespace)};
     proof.frame = instance.profile.value;
     proof.job.value.front() = direction == 'A' ? std::byte{0x41} : std::byte{0x42};
     return reverse_send_proof(channel, proof) ? 0 : 1;
@@ -2596,7 +2624,12 @@ auto reverse_shared_profile_worker(const int channel, const char direction,
 auto reverse_shared_profile_probe() -> int {
     privilege::AuthorityInstance activated{};
     activated.profile.value = bytes("one-activated-profile");
-    activated.mount_namespace = 123U;
+    activated.mount_namespace = 1U;
+    struct stat queue_namespace{};
+    if (::stat("/proc/self/ns/mnt", &queue_namespace) != 0 || queue_namespace.st_ino == 0U ||
+        queue_namespace.st_ino == activated.mount_namespace) {
+        return 1;
+    }
     std::array<int, 2> first_channel{};
     std::array<int, 2> second_channel{};
     if (::socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, first_channel.data()) != 0) {
@@ -2646,8 +2679,10 @@ auto reverse_shared_profile_probe() -> int {
                    first_proof->job.value != second_proof->job.value &&
                    first_proof->frame == activated.profile.value &&
                    second_proof->frame == activated.profile.value &&
-                   first_proof->mount_namespace == activated.mount_namespace &&
-                   second_proof->mount_namespace == activated.mount_namespace
+                   first_proof->queue_mount_namespace == queue_namespace.st_ino &&
+                   second_proof->queue_mount_namespace == queue_namespace.st_ino &&
+                   first_proof->route.value.front() == std::byte{1} &&
+                   second_proof->route.value.front() == std::byte{1}
                ? 0
                : 1;
 }
