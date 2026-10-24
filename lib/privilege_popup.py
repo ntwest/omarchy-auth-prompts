@@ -17,6 +17,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from privilege_seat import CardContext
+    from privilege_seat_v2 import CardContextV2
 
 _HEX_ID = re.compile(r"[0-9a-f]{32}\Z")
 _FINGERPRINT = re.compile(r"SHA256:[A-Za-z0-9+/]{43}\Z")
@@ -48,38 +49,47 @@ def _safe_label(value: str) -> bool:
 
 
 def build_open_envelope(
-    context: CardContext,
+    context: CardContext | CardContextV2,
     *,
     now_monotonic: float,
     now_epoch_ms: int,
     reply: Path,
     request_key: str,
+    reply_directory: Path | None = None,
 ) -> str:
     """Encode only controller-verified fields for one request-bound private FIFO."""
     remaining = context.approval_deadline_monotonic - now_monotonic
     path = str(reply)
     matched_path = _REPLY_PATH.fullmatch(path)
+    reply_is_allowed = (
+        matched_path is not None and matched_path.group(1) == request_key
+        if reply_directory is None
+        else reply.parent == reply_directory and reply.name == f"r.{request_key}"
+    )
     if (
         not math.isfinite(remaining)
         or not 0 < remaining <= 600
         or not 0 < now_epoch_ms <= _MAX_SAFE_INTEGER - 600_000
         or _HEX_ID.fullmatch(context.request_id) is None
         or _HEX_ID.fullmatch(request_key) is None
-        or matched_path is None
-        or matched_path.group(1) != request_key
+        or not reply_is_allowed
         or context.requesting_account != "ntw"
         or context.execution_account != "root"
         or context.selected_key not in {"0406", "0407"}
         or _FINGERPRINT.fullmatch(context.key_fingerprint) is None
-        or any(not _safe_label(label) for label in
-               (context.requester, context.target, context.seat))
+        or any(
+            not _safe_label(label)
+            for label in (context.requester, context.target, context.seat)
+        )
         or not 1 <= len(context.argv_bytes) <= 64
         or not context.argv_bytes[0]
         or any(len(argument) > 4096 for argument in context.argv_bytes)
     ):
         raise PopupProtocolError("privilege context cannot be presented")
     try:
-        validate_pkexec_strings(context.argv_bytes, display_limit=MAX_RENDERED_COMMAND_BYTES)
+        validate_pkexec_strings(
+            context.argv_bytes, display_limit=MAX_RENDERED_COMMAND_BYTES
+        )
     except ProtocolError as exc:
         raise PopupProtocolError("privilege command cannot be presented") from exc
     remaining_ms = math.ceil(remaining * 1000)
