@@ -662,11 +662,21 @@ struct ScannedRecord final {
 };
 
 [[nodiscard]] auto scan_records(const int directory) -> Result<std::vector<ScannedRecord>> {
-    Descriptor duplicate{::dup(directory)};
-    if (duplicate.get() < 0) {
+    // `dup()` would share the directory stream offset with OutcomeStore's long-lived descriptor.
+    // Opening its anchored dot entry creates an independent directory stream for every scan.
+    Descriptor scan{::openat(directory, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)};
+    if (scan.get() < 0) {
         return std::unexpected{Error::unavailable};
     }
-    DIR *const raw_directory = ::fdopendir(duplicate.release());
+    struct stat original{};
+    struct stat scanned_metadata{};
+    if (::fstat(directory, &original) != 0 || ::fstat(scan.get(), &scanned_metadata) != 0 ||
+        !S_ISDIR(scanned_metadata.st_mode) || scanned_metadata.st_uid != 0 ||
+        (scanned_metadata.st_mode & 0022U) != 0U || original.st_dev != scanned_metadata.st_dev ||
+        original.st_ino != scanned_metadata.st_ino) {
+        return std::unexpected{Error::unknown_execution_outcome};
+    }
+    DIR *const raw_directory = ::fdopendir(scan.release());
     if (raw_directory == nullptr) {
         return std::unexpected{Error::unavailable};
     }
@@ -682,8 +692,17 @@ struct ScannedRecord final {
     };
     const Directory opened{raw_directory};
     std::vector<ScannedRecord> records;
-    errno = 0;
-    while (dirent *const entry = ::readdir(opened.value)) {
+    for (;;) {
+        // `read_record()` may set errno, so only the errno observed directly after readdir()
+        // distinguishes end of directory from a directory-read failure.
+        errno = 0;
+        dirent *const entry = ::readdir(opened.value);
+        if (entry == nullptr) {
+            if (errno != 0) {
+                return std::unexpected{Error::unavailable};
+            }
+            break;
+        }
         const std::string_view name{entry->d_name};
         if (name == "." || name == ".." || name == ".nobackup" || name == lock_name) {
             continue;
@@ -697,9 +716,6 @@ struct ScannedRecord final {
             return std::unexpected{Error::unknown_execution_outcome};
         }
         records.push_back(ScannedRecord{.name = std::string{name}, .record = **record});
-    }
-    if (errno != 0) {
-        return std::unexpected{Error::unavailable};
     }
     return records;
 }

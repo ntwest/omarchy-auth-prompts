@@ -947,6 +947,8 @@ enum class CrashStage { prepared, committed, executed };
         std::cerr << "retention_stage initial_reopen failed\n";
         return false;
     }
+    // open() has already scanned the one retained record. A second scan from record_prepared()
+    // must still observe it and refuse another reservation at the one-record capacity.
     const auto full = (*restarted)->record_prepared(second);
     if (full.has_value() || full.error() != privilege::Error::unavailable) {
         std::cerr << "retention_stage preexpiry_capacity failed\n";
