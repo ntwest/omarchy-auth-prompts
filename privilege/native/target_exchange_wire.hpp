@@ -111,12 +111,14 @@ using TargetExchangeWireResponse =
 [[nodiscard]] auto is_target_exchange_wire_response(ByteView frame) -> bool;
 [[nodiscard]] auto encode_target_exchange_wire_request(const TargetExchangeWireRequest &request)
     -> Result<Bytes>;
-[[nodiscard]] auto decode_target_exchange_wire_request(
-    ByteView frame, const TargetExchangePacketMetadata &metadata) -> Result<TargetExchangeWireRequest>;
+[[nodiscard]] auto decode_target_exchange_wire_request(ByteView frame,
+                                                       const TargetExchangePacketMetadata &metadata)
+    -> Result<TargetExchangeWireRequest>;
+[[nodiscard]] auto encode_target_exchange_wire_response(const TargetExchangeWireResponse &response)
+    -> Result<Bytes>;
 [[nodiscard]] auto
-encode_target_exchange_wire_response(const TargetExchangeWireResponse &response) -> Result<Bytes>;
-[[nodiscard]] auto decode_target_exchange_wire_response(
-    ByteView frame, const TargetExchangePacketMetadata &metadata, TargetExchangeOperation expected)
+decode_target_exchange_wire_response(ByteView frame, const TargetExchangePacketMetadata &metadata,
+                                     TargetExchangeOperation expected)
     -> Result<TargetExchangeWireResponse>;
 
 } // namespace omarchy::privilege

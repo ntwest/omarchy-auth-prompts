@@ -1,10 +1,12 @@
 #include "target_exchange_wire.hpp"
 
+#include "broker.hpp"
 #include "protocol.hpp"
+#include "status_protocol.hpp"
+#include "types.hpp"
 
 #include <algorithm>
 #include <array>
-#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
@@ -200,8 +202,10 @@ template <std::size_t Size>
     return nonzero(value.value);
 }
 
-[[nodiscard]] auto valid_result_operation(const TargetExchangeOperation operation) noexcept -> bool {
-    return operation == TargetExchangeOperation::approve || operation == TargetExchangeOperation::cancel ||
+[[nodiscard]] auto valid_result_operation(const TargetExchangeOperation operation) noexcept
+    -> bool {
+    return operation == TargetExchangeOperation::approve ||
+           operation == TargetExchangeOperation::cancel ||
            operation == TargetExchangeOperation::active_result;
 }
 
@@ -210,11 +214,10 @@ template <std::size_t Size>
     const auto digest = invocation_record.has_value()
                             ? invocation_digest(request.invocation)
                             : Result<ChallengeDigest>{std::unexpected{invocation_record.error()}};
-    const auto decoded = decode_origin_attestation_record(request.origin_record,
-                                                          request.origin_signature);
-    const auto record = decoded.has_value()
-                            ? encode_origin_attestation_record(*decoded)
-                            : Result<Bytes>{std::unexpected{Error::invalid_input}};
+    const auto decoded =
+        decode_origin_attestation_record(request.origin_record, request.origin_signature);
+    const auto record = decoded.has_value() ? encode_origin_attestation_record(*decoded)
+                                            : Result<Bytes>{std::unexpected{Error::invalid_input}};
     return invocation_record.has_value() && digest.has_value() && decoded.has_value() &&
            record.has_value() && *record == request.origin_record &&
            decoded->signature == request.origin_signature &&
@@ -223,8 +226,10 @@ template <std::size_t Size>
            decoded->target_nonce.value == request.attestation.target_nonce.value &&
            decoded->requester_caller.uid == request.attestation.requester_caller.uid &&
            decoded->requester_caller.pid == request.attestation.requester_caller.pid &&
-           decoded->requester_caller.start_identity == request.attestation.requester_caller.start_identity &&
-           decoded->requester_broker.pinned_key == request.attestation.requester_broker.pinned_key &&
+           decoded->requester_caller.start_identity ==
+               request.attestation.requester_caller.start_identity &&
+           decoded->requester_broker.pinned_key ==
+               request.attestation.requester_broker.pinned_key &&
            decoded->invocation_digest.value == digest->value &&
            request.origin_record.size() <= maximum_origin_record_bytes;
 }
@@ -243,11 +248,12 @@ template <std::size_t Size>
 [[nodiscard]] auto canonical_approval(const Approval &approval) -> bool {
     const auto record = encode_approval_record_v2(approval_record_for(approval));
     return record.has_value() && approval.protocol_version == 2U &&
-           approval.purpose == SignedPurpose::approval_v2 && valid_request_id(approval.request_id) &&
-           nonzero(approval.route_id.value) && nonzero(approval.nonce.value) &&
-           approval.challenge_digest.value.size() == 32U && !approval.selected_key.value.empty() &&
-           !approval.signature.empty() && approval.signature.size() <= Limits::maximum_frame_bytes &&
-           approval.user_present && approval.user_verified;
+           approval.purpose == SignedPurpose::approval_v2 &&
+           valid_request_id(approval.request_id) && nonzero(approval.route_id.value) &&
+           nonzero(approval.nonce.value) && approval.challenge_digest.value.size() == 32U &&
+           !approval.selected_key.value.empty() && !approval.signature.empty() &&
+           approval.signature.size() <= Limits::maximum_frame_bytes && approval.user_present &&
+           approval.user_verified;
 }
 
 [[nodiscard]] auto canonical_signed_result(const SignedTargetExecutionResult &value) -> bool {
@@ -256,22 +262,23 @@ template <std::size_t Size>
            valid_request_id(value.state.outcome.request_id) &&
            nonzero(value.state.outcome.route_id.value) &&
            nonzero(value.state.outcome.target_nonce.value) &&
-           value.state.outcome.challenge_digest.value.size() == 32U &&
-           !value.signature.empty() && value.signature.size() <= Limits::maximum_frame_bytes &&
+           value.state.outcome.challenge_digest.value.size() == 32U && !value.signature.empty() &&
+           value.signature.size() <= Limits::maximum_frame_bytes &&
            !value.signer.pinned_key.empty() &&
            value.signer.pinned_key.size() <= maximum_machine_identity_bytes;
 }
 
 [[nodiscard]] auto canonical_signed_challenge(const SignedChallengeV2 &value) -> bool {
     const auto frame = encode_challenge_v2(value.challenge);
-    const auto decoded_origin = decode_origin_attestation_record(value.origin_record,
-                                                                  value.origin_signature);
+    const auto decoded_origin =
+        decode_origin_attestation_record(value.origin_record, value.origin_signature);
     const auto origin_record = decoded_origin.has_value()
                                    ? encode_origin_attestation_record(*decoded_origin)
                                    : Result<Bytes>{std::unexpected{Error::invalid_input}};
-    const auto binding = decoded_origin.has_value()
-                             ? origin_proof_binding_digest(value.origin_record, value.origin_signature)
-                             : Result<OriginProofBindingDigest>{std::unexpected{Error::invalid_input}};
+    const auto binding =
+        decoded_origin.has_value()
+            ? origin_proof_binding_digest(value.origin_record, value.origin_signature)
+            : Result<OriginProofBindingDigest>{std::unexpected{Error::invalid_input}};
     const auto invocation = decoded_origin.has_value()
                                 ? invocation_digest(value.challenge.invocation)
                                 : Result<ChallengeDigest>{std::unexpected{Error::invalid_input}};
@@ -284,8 +291,9 @@ template <std::size_t Size>
            decoded_origin->target_nonce.value == value.challenge.target_nonce.value &&
            decoded_origin->invocation_digest.value == invocation->value &&
            decoded_origin->requester_broker.pinned_key == value.origin_signer.pinned_key &&
-           value.challenge.target.pinned_key == value.signer.pinned_key && !value.signature.empty() &&
-           !value.origin_signature.empty() && value.signature.size() <= Limits::maximum_frame_bytes &&
+           value.challenge.target.pinned_key == value.signer.pinned_key &&
+           !value.signature.empty() && !value.origin_signature.empty() &&
+           value.signature.size() <= Limits::maximum_frame_bytes &&
            value.origin_signature.size() <= Limits::maximum_frame_bytes &&
            !value.signer.pinned_key.empty() && !value.origin_signer.pinned_key.empty() &&
            value.signer.pinned_key.size() <= maximum_machine_identity_bytes &&
@@ -328,7 +336,8 @@ template <std::size_t Size>
 }
 
 [[nodiscard]] auto write_signed_challenge(Writer &writer, const SignedChallengeV2 &value) -> bool {
-    return canonical_signed_challenge(value) && writer.blob(value.frame, Limits::maximum_frame_bytes) &&
+    return canonical_signed_challenge(value) &&
+           writer.blob(value.frame, Limits::maximum_frame_bytes) &&
            writer.blob(value.signature, Limits::maximum_frame_bytes) &&
            writer.blob(value.signer.pinned_key, maximum_machine_identity_bytes) &&
            writer.blob(value.origin_record, maximum_origin_record_bytes) &&
@@ -373,7 +382,8 @@ template <std::size_t Size>
 
 [[nodiscard]] auto write_signed_result(Writer &writer, const SignedTargetExecutionResult &value)
     -> bool {
-    return canonical_signed_result(value) && writer.blob(value.record, maximum_result_record_bytes) &&
+    return canonical_signed_result(value) &&
+           writer.blob(value.record, maximum_result_record_bytes) &&
            writer.blob(value.signature, Limits::maximum_frame_bytes) &&
            writer.blob(value.signer.pinned_key, maximum_machine_identity_bytes);
 }
@@ -388,8 +398,8 @@ template <std::size_t Size>
     const auto state = record.has_value()
                            ? decode_target_execution_result_record(*record)
                            : Result<TargetExecutionResult>{std::unexpected{record.error()}};
-    if (!record.has_value() || !signature.has_value() || !signer.has_value() || !state.has_value() ||
-        state->operation != expected) {
+    if (!record.has_value() || !signature.has_value() || !signer.has_value() ||
+        !state.has_value() || state->operation != expected) {
         return std::unexpected{Error::invalid_input};
     }
     SignedTargetExecutionResult decoded{
@@ -408,12 +418,14 @@ template <std::size_t Size>
 auto encode_target_execution_result_record(const TargetExecutionResult &result) -> Result<Bytes> {
     const auto operation = operation_to_byte(result.operation);
     const auto outcome = encode_status_outcome(result.outcome);
-    if (!valid_result_operation(result.operation) || !operation.has_value() || !outcome.has_value()) {
+    if (!valid_result_operation(result.operation) || !operation.has_value() ||
+        !outcome.has_value()) {
         return std::unexpected{Error::invalid_input};
     }
     Writer writer;
     if (!writer.bytes(result_magic) ||
-        !writer.byte(static_cast<std::byte>(TargetExchangeResultSignaturePurpose::target_exchange_result_v1)) ||
+        !writer.byte(static_cast<std::byte>(
+            TargetExchangeResultSignaturePurpose::target_exchange_result_v1)) ||
         !writer.byte(*operation) || !writer.blob(*outcome, maximum_status_outcome_record_bytes)) {
         return std::unexpected{Error::invalid_input};
     }
@@ -421,16 +433,16 @@ auto encode_target_execution_result_record(const TargetExecutionResult &result) 
 }
 
 auto decode_target_execution_result_record(const ByteView record) -> Result<TargetExecutionResult> {
-    if (record.size() > maximum_result_record_bytes ||
-        record.size() < result_magic.size() + 6U ||
+    if (record.size() > maximum_result_record_bytes || record.size() < result_magic.size() + 6U ||
         !std::ranges::equal(record.first(result_magic.size()), result_magic)) {
         return std::unexpected{Error::invalid_input};
     }
     Reader reader{record.subspan(result_magic.size())};
     const auto purpose = reader.byte();
-    const auto operation_byte = purpose.has_value() ? reader.byte()
-                                                     : Result<std::byte>{std::unexpected{purpose.error()}};
-    const auto operation = operation_byte.has_value() ? operation_from_byte(*operation_byte) : std::nullopt;
+    const auto operation_byte =
+        purpose.has_value() ? reader.byte() : Result<std::byte>{std::unexpected{purpose.error()}};
+    const auto operation =
+        operation_byte.has_value() ? operation_from_byte(*operation_byte) : std::nullopt;
     const auto outcome_record = operation.has_value()
                                     ? reader.blob(maximum_status_outcome_record_bytes)
                                     : Result<Bytes>{std::unexpected{Error::invalid_input}};
@@ -438,9 +450,10 @@ auto decode_target_execution_result_record(const ByteView record) -> Result<Targ
                              ? decode_status_outcome(*outcome_record)
                              : Result<StatusOutcome>{std::unexpected{outcome_record.error()}};
     if (!purpose.has_value() ||
-        *purpose != static_cast<std::byte>(TargetExchangeResultSignaturePurpose::target_exchange_result_v1) ||
-        !operation.has_value() || !valid_result_operation(*operation) || !outcome_record.has_value() ||
-        !outcome.has_value() || !reader.at_end()) {
+        *purpose != static_cast<std::byte>(
+                        TargetExchangeResultSignaturePurpose::target_exchange_result_v1) ||
+        !operation.has_value() || !valid_result_operation(*operation) ||
+        !outcome_record.has_value() || !outcome.has_value() || !reader.at_end()) {
         return std::unexpected{Error::invalid_input};
     }
     TargetExecutionResult decoded{.operation = *operation, .outcome = *outcome};
@@ -458,13 +471,15 @@ auto is_target_exchange_wire_response(const ByteView frame) -> bool {
     return frame_has_header(frame, response_magic);
 }
 
-auto encode_target_exchange_wire_request(const TargetExchangeWireRequest &request) -> Result<Bytes> {
+auto encode_target_exchange_wire_request(const TargetExchangeWireRequest &request)
+    -> Result<Bytes> {
     Writer writer;
     const auto operation = operation_to_byte(request_operation(request));
     if (!operation.has_value() || !writer.bytes(request_magic) || !writer.byte(*operation)) {
         return std::unexpected{Error::invalid_input};
     }
-    if (const auto *const prepare = std::get_if<TargetPrepareWireRequest>(&request); prepare != nullptr) {
+    if (const auto *const prepare = std::get_if<TargetPrepareWireRequest>(&request);
+        prepare != nullptr) {
         const auto invocation = encode_invocation_record(prepare->invocation);
         if (!invocation.has_value() || !canonical_prepare(*prepare) ||
             !writer.blob(*invocation, Limits::maximum_frame_bytes) ||
@@ -476,7 +491,8 @@ auto encode_target_exchange_wire_request(const TargetExchangeWireRequest &reques
                approve != nullptr) {
         const auto record = encode_approval_record_v2(approval_record_for(approve->approval));
         if (!record.has_value() || !canonical_approval(approve->approval) ||
-            !writer.blob(*record, maximum_approval_record_bytes) || !writer.byte(std::byte{0x03U}) ||
+            !writer.blob(*record, maximum_approval_record_bytes) ||
+            !writer.byte(std::byte{0x03U}) ||
             !writer.blob(approve->approval.signature, Limits::maximum_frame_bytes)) {
             return std::unexpected{Error::invalid_input};
         }
@@ -496,6 +512,45 @@ auto encode_target_exchange_wire_request(const TargetExchangeWireRequest &reques
     return std::move(writer).release();
 }
 
+namespace {
+
+[[nodiscard]] auto decode_prepare_request(Reader &reader) -> Result<TargetExchangeWireRequest> {
+    const auto invocation_record = reader.blob(Limits::maximum_frame_bytes);
+    const auto origin_record = invocation_record.has_value()
+                                   ? reader.blob(maximum_origin_record_bytes)
+                                   : Result<Bytes>{std::unexpected{invocation_record.error()}};
+    const auto origin_signature = origin_record.has_value()
+                                      ? reader.blob(Limits::maximum_frame_bytes)
+                                      : Result<Bytes>{std::unexpected{origin_record.error()}};
+    const auto invocation = invocation_record.has_value()
+                                ? decode_invocation_record(*invocation_record)
+                                : Result<Invocation>{std::unexpected{invocation_record.error()}};
+    const auto attestation =
+        origin_record.has_value() && origin_signature.has_value()
+            ? decode_origin_attestation_record(*origin_record, *origin_signature)
+            : Result<OriginAttestation>{std::unexpected{Error::invalid_input}};
+    const auto canonical_invocation = invocation.has_value()
+                                          ? encode_invocation_record(*invocation)
+                                          : Result<Bytes>{std::unexpected{Error::invalid_input}};
+    if (!invocation_record.has_value() || !origin_record.has_value() ||
+        !origin_signature.has_value() || !invocation.has_value() || !attestation.has_value() ||
+        !canonical_invocation.has_value() || *canonical_invocation != *invocation_record ||
+        !reader.at_end()) {
+        return std::unexpected{Error::invalid_input};
+    }
+    TargetPrepareWireRequest decoded{
+        .invocation = *invocation,
+        .attestation = *attestation,
+        .origin_record = *origin_record,
+        .origin_signature = *origin_signature,
+    };
+    return canonical_prepare(decoded)
+               ? Result<TargetExchangeWireRequest>{std::move(decoded)}
+               : Result<TargetExchangeWireRequest>{std::unexpected{Error::invalid_input}};
+}
+
+} // namespace
+
 auto decode_target_exchange_wire_request(const ByteView frame,
                                          const TargetExchangePacketMetadata &metadata)
     -> Result<TargetExchangeWireRequest> {
@@ -504,52 +559,23 @@ auto decode_target_exchange_wire_request(const ByteView frame,
     }
     Reader reader{frame.subspan(request_magic.size())};
     const auto operation_byte = reader.byte();
-    const auto operation = operation_byte.has_value() ? operation_from_byte(*operation_byte) : std::nullopt;
+    const auto operation =
+        operation_byte.has_value() ? operation_from_byte(*operation_byte) : std::nullopt;
     if (!operation.has_value()) {
         return std::unexpected{Error::invalid_input};
     }
     if (*operation == TargetExchangeOperation::prepare) {
-        const auto invocation_record = reader.blob(Limits::maximum_frame_bytes);
-        const auto origin_record = invocation_record.has_value()
-                                       ? reader.blob(maximum_origin_record_bytes)
-                                       : Result<Bytes>{std::unexpected{invocation_record.error()}};
-        const auto origin_signature = origin_record.has_value()
-                                          ? reader.blob(Limits::maximum_frame_bytes)
-                                          : Result<Bytes>{std::unexpected{origin_record.error()}};
-        const auto invocation = invocation_record.has_value()
-                                    ? decode_invocation_record(*invocation_record)
-                                    : Result<Invocation>{std::unexpected{invocation_record.error()}};
-        const auto attestation = origin_record.has_value() && origin_signature.has_value()
-                                     ? decode_origin_attestation_record(*origin_record, *origin_signature)
-                                     : Result<OriginAttestation>{std::unexpected{Error::invalid_input}};
-        const auto canonical_invocation = invocation.has_value()
-                                              ? encode_invocation_record(*invocation)
-                                              : Result<Bytes>{std::unexpected{Error::invalid_input}};
-        if (!invocation_record.has_value() || !origin_record.has_value() ||
-            !origin_signature.has_value() || !invocation.has_value() || !attestation.has_value() ||
-            !canonical_invocation.has_value() || *canonical_invocation != *invocation_record ||
-            !reader.at_end()) {
-            return std::unexpected{Error::invalid_input};
-        }
-        TargetPrepareWireRequest decoded{
-            .invocation = *invocation,
-            .attestation = *attestation,
-            .origin_record = *origin_record,
-            .origin_signature = *origin_signature,
-        };
-        return canonical_prepare(decoded)
-                   ? Result<TargetExchangeWireRequest>{std::move(decoded)}
-                   : Result<TargetExchangeWireRequest>{std::unexpected{Error::invalid_input}};
+        return decode_prepare_request(reader);
     }
     if (*operation == TargetExchangeOperation::approve) {
         const auto record = reader.blob(maximum_approval_record_bytes);
-        const auto flags = record.has_value() ? reader.byte()
-                                              : Result<std::byte>{std::unexpected{record.error()}};
+        const auto flags =
+            record.has_value() ? reader.byte() : Result<std::byte>{std::unexpected{record.error()}};
         const auto signature = flags.has_value() ? reader.blob(Limits::maximum_frame_bytes)
                                                  : Result<Bytes>{std::unexpected{flags.error()}};
-        const auto approval_record = record.has_value()
-                                         ? decode_approval_record_v2(*record)
-                                         : Result<ApprovalRecordV2>{std::unexpected{record.error()}};
+        const auto approval_record =
+            record.has_value() ? decode_approval_record_v2(*record)
+                               : Result<ApprovalRecordV2>{std::unexpected{record.error()}};
         if (!record.has_value() || !flags.has_value() || *flags != std::byte{0x03U} ||
             !signature.has_value() || !approval_record.has_value() || !reader.at_end()) {
             return std::unexpected{Error::invalid_input};
@@ -567,7 +593,9 @@ auto decode_target_exchange_wire_request(const ByteView frame,
             .user_verified = true,
         };
         return canonical_approval(approval)
-                   ? Result<TargetExchangeWireRequest>{TargetApproveWireRequest{.approval = std::move(approval)}}
+                   ? Result<TargetExchangeWireRequest>{TargetApproveWireRequest{
+                         .approval = std::move(approval),
+                     }}
                    : Result<TargetExchangeWireRequest>{std::unexpected{Error::invalid_input}};
     }
     const auto request_id = reader.identifier<16U>();
@@ -580,11 +608,14 @@ auto decode_target_exchange_wire_request(const ByteView frame,
                : Result<TargetExchangeWireRequest>{TargetActiveResultWireRequest{.request_id = id}};
 }
 
-auto encode_target_exchange_wire_response(const TargetExchangeWireResponse &response) -> Result<Bytes> {
+auto encode_target_exchange_wire_response(const TargetExchangeWireResponse &response)
+    -> Result<Bytes> {
     const auto operation = response_operation(response);
-    const auto operation_byte = operation.has_value() ? operation_to_byte(*operation) : std::nullopt;
+    const auto operation_byte =
+        operation.has_value() ? operation_to_byte(*operation) : std::nullopt;
     Writer writer;
-    if (!operation_byte.has_value() || !writer.bytes(response_magic) || !writer.byte(*operation_byte)) {
+    if (!operation_byte.has_value() || !writer.bytes(response_magic) ||
+        !writer.byte(*operation_byte)) {
         return std::unexpected{Error::invalid_input};
     }
     if (const auto *const refusal = std::get_if<TargetExchangeWireRefusal>(&response);
@@ -610,8 +641,8 @@ auto encode_target_exchange_wire_response(const TargetExchangeWireResponse &resp
                    active != nullptr) {
             result = &active->result;
         }
-        if (result == nullptr || result->state.operation != *operation || !writer.byte(success_tag) ||
-            !write_signed_result(writer, *result)) {
+        if (result == nullptr || result->state.operation != *operation ||
+            !writer.byte(success_tag) || !write_signed_result(writer, *result)) {
             return std::unexpected{Error::invalid_input};
         }
     }
@@ -627,9 +658,11 @@ auto decode_target_exchange_wire_response(const ByteView frame,
     }
     Reader reader{frame.subspan(response_magic.size())};
     const auto operation_byte = reader.byte();
-    const auto operation = operation_byte.has_value() ? operation_from_byte(*operation_byte) : std::nullopt;
-    const auto tag = operation.has_value() ? reader.byte()
-                                           : Result<std::byte>{std::unexpected{Error::invalid_input}};
+    const auto operation =
+        operation_byte.has_value() ? operation_from_byte(*operation_byte) : std::nullopt;
+    const auto tag = operation.has_value()
+                         ? reader.byte()
+                         : Result<std::byte>{std::unexpected{Error::invalid_input}};
     if (!operation.has_value() || *operation != expected || !tag.has_value()) {
         return std::unexpected{Error::invalid_input};
     }
