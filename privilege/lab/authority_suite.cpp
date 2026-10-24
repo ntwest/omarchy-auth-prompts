@@ -2562,6 +2562,17 @@ struct RelayPipes final {
     };
 }
 
+auto log_scoped_relay_open_failure(const privilege::Result<privilege::Bytes> &transport,
+                                   const privilege::Result<privilege::BrokerRouteReply> &reply)
+    -> void {
+    const int transport_error = transport.has_value() ? -1 : static_cast<int>(transport.error());
+    const int reply_error = reply.has_value() ? -1 : static_cast<int>(reply.error());
+    std::cerr << "authority scoped relay client stage=first_open_refused transport="
+              << transport_error << " reply=" << reply_error << " uid=" << ::getuid()
+              << " gid=" << ::getgid() << '\n'
+              << std::flush;
+}
+
 [[nodiscard]] auto scoped_relay_client(const char *const socket_path, const privilege::Route &route)
     -> bool {
     const group *const wheel = ::getgrnam("wheel");
@@ -2602,7 +2613,7 @@ struct RelayPipes final {
                                   ? std::get_if<privilege::BrokerRouteLeaseInfo>(&*open_reply)
                                   : nullptr;
     if (lease == nullptr || lease->route_id.value != route.id.value) {
-        std::cerr << "authority scoped relay client stage=first_open_refused\n" << std::flush;
+        log_scoped_relay_open_failure(opened, open_reply);
         return false;
     }
 

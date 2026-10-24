@@ -525,6 +525,9 @@ if [[ $suite == scope || $suite == scope-attacks || $suite == authority || $suit
             broker_scoped_relay_rpc_socket_tamper_refused
             requester_origin_proof_scoped_once
             broker_requester_proof_rpc_success_and_replay_refused
+            broker_requester_status_proof_rpc_recovers_after_original_caller_exits
+            broker_requester_status_proof_rpc_modified_target_signature_refused
+            broker_requester_status_proof_rpc_scoped_requester_refused
             broker_requester_proof_rpc_invalid_policy_refused_before_submission
             requester_origin_proof_root_path
         )
