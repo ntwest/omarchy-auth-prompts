@@ -1554,6 +1554,15 @@ auto guest_requester_broker() -> privilege::MachineIdentity {
     return result;
 }
 
+[[nodiscard]] auto alternate_guest_key(const privilege::HardwareKeyFingerprint &selected)
+    -> privilege::HardwareKeyFingerprint {
+    const auto candidate = bytes(std::string{"SHA256:"} + std::string(43U, 'B'));
+    return {
+        .value = selected.value == candidate ? bytes(std::string{"SHA256:"} + std::string(43U, 'C'))
+                                             : candidate,
+    };
+}
+
 auto broker_policy(const privilege::AuthorityInstance &instance,
                    std::span<const privilege::Route> routes, std::size_t pending_limit,
                    const privilege::MachineIdentity &broker_identity)
@@ -1569,6 +1578,10 @@ auto broker_policy(const privilege::AuthorityInstance &instance,
                    const std::span<const privilege::Route> routes, const std::size_t pending_limit,
                    const privilege::MachineIdentity &broker_identity)
     -> privilege::Result<privilege::RootPolicy> {
+    if (routes.empty()) {
+        return std::unexpected{privilege::Error::invalid_input};
+    }
+    const auto alternate = alternate_guest_key(routes.front().selected_key);
     std::vector<privilege::RouteEnrollment> enrollments;
     enrollments.reserve(routes.size());
     for (const privilege::Route &route : routes) {
@@ -1577,7 +1590,7 @@ auto broker_policy(const privilege::AuthorityInstance &instance,
             .requester_broker = broker_identity,
             .target_broker = broker_identity,
             .seat_broker = broker_identity,
-            .allowed_keys = {route.selected_key},
+            .allowed_keys = {route.selected_key, alternate},
             .caller_uids = {1000U},
             .administrator_uids = {0U, 1000U},
         });
@@ -1588,7 +1601,11 @@ auto broker_policy(const privilege::AuthorityInstance &instance,
         .policy_generation = instance.policy_generation,
         .limits = {.maximum_pending_jobs_per_uid = pending_limit},
         .routes = std::move(enrollments),
-        .displayed_keys = {},
+        .displayed_keys =
+            {
+                {.label = bytes("0406"), .fingerprint = routes.front().selected_key},
+                {.label = bytes("0407"), .fingerprint = alternate},
+            },
     });
 }
 
@@ -2333,9 +2350,10 @@ auto v2_onward_lifecycle(privilege::Launcher &launcher,
                                     const privilege::MachineIdentity &broker_identity) -> bool {
     constexpr std::string_view base64{
         "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"};
-    if (broker_identity.pinned_key.size() != 51U) {
+    if (broker_identity.pinned_key.size() != 51U || routes.empty()) {
         return false;
     }
+    const auto alternate = alternate_guest_key(routes.front().selected_key);
     std::string broker_key{"ssh-ed25519 "};
     broker_key.reserve(broker_key.size() + 68U);
     for (std::size_t index{}; index < broker_identity.pinned_key.size(); index += 3U) {
@@ -2360,7 +2378,11 @@ auto v2_onward_lifecycle(privilege::Launcher &launcher,
         << hex_bytes(instance.profile.value) << R"json(","policy_generation":)json"
         << instance.policy_generation
         << R"json(,"limits":{"maximum_route_seconds":86400,"maximum_approval_seconds":600,"maximum_pending_jobs_per_uid":)json"
-        << pending_limit << R"json(,"maximum_active_routes_per_uid":8},"routes":[)json";
+        << pending_limit
+        << R"json(,"maximum_active_routes_per_uid":8},"displayed_keys":[{"label":"0406","fingerprint":")json"
+        << wire_text(routes.front().selected_key.value)
+        << R"json("},{"label":"0407","fingerprint":")json" << wire_text(alternate.value)
+        << R"json("}],"routes":[)json";
     for (std::size_t index{}; index < routes.size(); ++index) {
         const privilege::Route &route = routes[index];
         const privilege::RequestId route_as_request{.value = route.id.value};
@@ -2370,7 +2392,7 @@ auto v2_onward_lifecycle(privilege::Launcher &launcher,
             << broker_key << R"json(","target_broker":")json" << broker_key
             << R"json(","seat_broker":")json" << broker_key << R"json(","selected_key":")json"
             << wire_text(route.selected_key.value) << R"json(","allowed_keys":[")json"
-            << wire_text(route.selected_key.value)
+            << wire_text(route.selected_key.value) << R"json(",")json" << wire_text(alternate.value)
             << R"json("],"caller_uids":[1000],"administrator_uids":[0,1000],"route_seconds":600})json";
     }
     output << R"json(]})json" << '\n';
@@ -3608,6 +3630,7 @@ broker_requester_proof_rpc_matrix(const privilege::AuthorityInstance &instance,
     const auto broker_identity = admission_broker_identity();
     const group *const wheel = ::getgrnam("wheel");
     if (!broker_identity.has_value() || wheel == nullptr) {
+        std::cerr << "authority requester rpc stage=identity_or_group\n";
         return false;
     }
     const std::array routes{route};
@@ -3616,11 +3639,13 @@ broker_requester_proof_rpc_matrix(const privilege::AuthorityInstance &instance,
         std::filesystem::path{guest_state_root} / ("requester-proof-rpc-" + hex(random_id()));
     if (!policy.has_value() || !make_directory(outcomes_path) || !make_directory(submissions) ||
         !write_rpc_policy(policy_path, instance, routes, 2U, *broker_identity)) {
+        std::cerr << "authority requester rpc stage=policy_or_directories\n";
         return false;
     }
     std::ofstream no_backup{submissions / ".nobackup"};
     no_backup.close();
     if (!no_backup.good() || ::chmod((submissions / ".nobackup").c_str(), 0600U) != 0) {
+        std::cerr << "authority requester rpc stage=nobackup\n";
         return false;
     }
     const privilege::BrokerSocketEndpoint endpoint{
@@ -3632,6 +3657,7 @@ broker_requester_proof_rpc_matrix(const privilege::AuthorityInstance &instance,
     if ((::mkdir(socket_directory, 0700U) != 0 && errno != EEXIST) ||
         ::chown(socket_directory, endpoint.owner, endpoint.group) != 0 ||
         ::chmod(socket_directory, 0750U) != 0) {
+        std::cerr << "authority requester rpc stage=socket_directory errno=" << errno << '\n';
         return false;
     }
     auto server = privilege::BrokerStatusServer::create_with_routes(
@@ -3645,6 +3671,8 @@ broker_requester_proof_rpc_matrix(const privilege::AuthorityInstance &instance,
             .requester_status_signing_key = broker_private_key_path,
         });
     if (!server.has_value()) {
+        std::cerr << "authority requester rpc stage=server error="
+                  << static_cast<int>(server.error()) << '\n';
         return false;
     }
     const auto result = requester_proof_rpc_exchange(**server, *policy, instance, route, scope,
