@@ -1713,9 +1713,21 @@ auto Broker::close_origin_route_internal(const RouteId &route_id,
     if (::geteuid() != 0 || origin_preflight_ == nullptr) {
         return std::unexpected{Error::denied};
     }
-    const auto cancelled = cancel_route_pending(route_id, launchers);
-    if (!cancelled.has_value()) {
-        return std::unexpected{cancelled.error()};
+    const auto pending = std::ranges::any_of(pending_requests_, [&route_id](const auto &entry) {
+        return entry.second.scope.route_id.value == route_id.value;
+    });
+    if (pending) {
+        const auto cancelled = cancel_route_pending(route_id, launchers);
+        if (!cancelled.has_value()) {
+            return std::unexpected{cancelled.error()};
+        }
+        const auto remaining =
+            std::ranges::any_of(pending_requests_, [&route_id](const auto &entry) {
+                return entry.second.scope.route_id.value == route_id.value;
+            });
+        if (remaining) {
+            return std::unexpected{Error::unavailable};
+        }
     }
     return close_origin_route_if_active(route_id);
 }
