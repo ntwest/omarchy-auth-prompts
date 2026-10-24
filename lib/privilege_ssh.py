@@ -7,14 +7,14 @@ a general agent or silently opens a fallback connection.
 
 from __future__ import annotations
 
+import json
 import math
 import os
 import re
 import signal
 import stat
 import subprocess
-import threading
-import time
+import sys
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol, final
@@ -69,7 +69,7 @@ class MasterReaper(Protocol):
         *,
         lease: PrivilegeSshLease,
         owner: ProcessEntry,
-        created: _CreatedRuntime,
+        created: CreatedRuntime,
         clock: Callable[[], float],
         inspector: RuntimeInspector,
         uid: int,
@@ -181,54 +181,132 @@ class SubprocessMasterStarter:
             return
 
 
+_REAPER_PROGRAM = r"""
+import json
+import os
+import signal
+import stat
+import sys
+import time
+
+spec = json.loads(sys.argv[1])
+
+def process_matches():
+    try:
+        metadata = os.stat("/proc/" + str(spec["pid"]))
+        with open("/proc/" + str(spec["pid"]) + "/stat", encoding="ascii") as stream:
+            fields = stream.read().rsplit(")", 1)
+    except (OSError, UnicodeDecodeError):
+        return False
+    if len(fields) != 2:
+        return False
+    values = fields[1].split()
+    return (
+        len(values) >= 20
+        and values[0] != "Z"
+        and values[19].isdigit()
+        and int(values[19]) == spec["start"]
+        and metadata.st_uid == spec["uid"]
+    )
+
+def same(path, device, inode, kind):
+    try:
+        metadata = os.lstat(path)
+    except OSError:
+        return False
+    if (metadata.st_dev, metadata.st_ino) != (device, inode):
+        return False
+    return stat.S_ISSOCK(metadata.st_mode) if kind == "socket" else stat.S_ISREG(metadata.st_mode)
+
+def stop_master(signum):
+    if not process_matches():
+        return
+    try:
+        os.kill(spec["pid"], signum)
+    except ProcessLookupError:
+        return
+
+while time.monotonic() < spec["deadline"]:
+    time.sleep(min(spec["deadline"] - time.monotonic(), 1.0))
+stop_master(signal.SIGTERM)
+for _ in range(100):
+    if not process_matches():
+        break
+    time.sleep(0.05)
+stop_master(signal.SIGKILL)
+for _ in range(100):
+    if not process_matches():
+        break
+    time.sleep(0.05)
+if process_matches():
+    sys.exit(1)
+control = spec["control"]
+if same(control["path"], control["device"], control["inode"], "socket"):
+    os.unlink(control["path"])
+for entry in reversed(spec["files"]):
+    if same(entry["path"], entry["device"], entry["inode"], "regular"):
+        os.unlink(entry["path"])
+root = spec["root"]
+try:
+    metadata = os.lstat(root["path"])
+    if stat.S_ISDIR(metadata.st_mode) and (metadata.st_dev, metadata.st_ino) == (root["device"], root["inode"]):
+        os.rmdir(root["path"])
+except OSError:
+    sys.exit(1)
+"""
+
+
 @final
-class ThreadedMasterReaper:
-    """Stop a bound master when its lease expires without renewing that lease."""
+class ProcessMasterReaper:
+    """Run a detached, minimal reaper process that outlives the SSH-opening client."""
 
     def arm(
         self,
         *,
         lease: PrivilegeSshLease,
         owner: ProcessEntry,
-        created: _CreatedRuntime,
-        clock: Callable[[], float],
-        inspector: RuntimeInspector,
-        uid: int,
-        starter: MasterStarter,
-    ) -> None:
-        thread = threading.Thread(
-            target=self._wait_and_stop,
-            args=(lease, owner, created, clock, inspector, uid, starter),
-            daemon=True,
-            name="omarchy-privilege-ssh-reaper",
-        )
-        thread.start()
-
-    @staticmethod
-    def _wait_and_stop(
-        lease: PrivilegeSshLease,
-        owner: ProcessEntry,
-        created: _CreatedRuntime,
+        created: CreatedRuntime,
         clock: Callable[[], float],
         inspector: RuntimeInspector,
         uid: int,
         starter: MasterStarter,
     ) -> None:
         if lease.owner != owner:
-            return
-        while True:
-            now = clock()
-            if not math.isfinite(now) or now >= lease.deadline_monotonic:
-                stop_expired_master(
-                    lease=lease,
-                    clock=clock,
-                    inspector=inspector,
-                    uid=uid,
-                    starter=starter,
-                    created=created,
-                )
-                return
-            time.sleep(min(lease.deadline_monotonic - now, 1.0))
+            raise PrivilegeSshError("reaper owner does not match the bound master")
+        _validate_bound_master(lease=lease, inspector=inspector, uid=uid)
+        now = clock()
+        if not math.isfinite(now):
+            raise PrivilegeSshError("reaper requires a finite monotonic deadline")
+        if lease.control_device is None or lease.control_inode is None:
+            raise PrivilegeSshError("reaper requires a bound control socket")
+        executable = Path(sys.executable)
+        if not executable.is_absolute():
+            raise PrivilegeSshError("reaper requires an absolute Python executable")
+        payload = {
+            "pid": owner.pid,
+            "start": owner.start_time,
+            "uid": uid,
+            "deadline": lease.deadline_monotonic,
+            "root": _runtime_object(lease.paths.root, created.root),
+            "files": [_runtime_object(path, entry) for path, entry in created.files],
+            "control": {
+                "path": str(lease.paths.control),
+                "device": lease.control_device,
+                "inode": lease.control_inode,
+            },
+        }
+        try:
+            subprocess.Popen(
+                [str(executable), "-I", "-c", _REAPER_PROGRAM, json.dumps(payload)],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                env={"PATH": "/usr/bin:/bin"},
+                start_new_session=True,
+                close_fds=True,
+            )
+        except OSError as error:
+            raise ColdPrivilegeConnection("could not start the privilege SSH deadline reaper") from error
 
 
 def _host_text(value: str, label: str) -> str:
@@ -444,11 +522,19 @@ def _write_private_file(path: Path, contents: bytes) -> None:
 
 
 @dataclass(frozen=True, slots=True)
-class _CreatedRuntime:
+class CreatedRuntime:
     """The exact objects this invocation may remove after a failed setup."""
 
     root: RuntimeEntry
     files: tuple[tuple[Path, RuntimeEntry], ...]
+
+
+def _runtime_object(path: Path, entry: RuntimeEntry) -> dict[str, str | int]:
+    return {
+        "path": str(path),
+        "device": entry.device,
+        "inode": entry.inode,
+    }
 
 
 def _entry(path: Path, kind: Literal["directory", "regular"], mode: int, uid: int) -> RuntimeEntry:
@@ -461,7 +547,7 @@ def _entry(path: Path, kind: Literal["directory", "regular"], mode: int, uid: in
     return entry
 
 
-def _cleanup_created_runtime(paths: PrivilegeSshPaths, created: _CreatedRuntime) -> None:
+def _cleanup_created_runtime(paths: PrivilegeSshPaths, created: CreatedRuntime) -> None:
     inspector = LocalRuntimeInspector()
     for path, expected in reversed(created.files):
         try:
@@ -487,7 +573,7 @@ def _cleanup_created_runtime(paths: PrivilegeSshPaths, created: _CreatedRuntime)
 
 
 def _cleanup_bound_runtime(
-    *, lease: PrivilegeSshLease, inspector: RuntimeInspector, created: _CreatedRuntime
+    *, lease: PrivilegeSshLease, inspector: RuntimeInspector, created: CreatedRuntime
 ) -> None:
     if lease.control_device is not None and lease.control_inode is not None:
         try:
@@ -520,7 +606,7 @@ def _verified_identity_snapshot(host: HostEnrollment) -> bytes:
 
 def create_private_runtime(
     *, paths: PrivilegeSshPaths, host: HostEnrollment, uid: int
-) -> _CreatedRuntime:
+) -> CreatedRuntime:
     """Create one empty private master runtime before an opt-in master starts."""
     if uid < 0:
         raise PrivilegeSshError("invalid privilege SSH runtime user")
@@ -544,10 +630,10 @@ def create_private_runtime(
         _write_private_file(paths.known_hosts, render_known_hosts(host).encode("utf-8"))
         created_files.append((paths.known_hosts, _entry(paths.known_hosts, "regular", 0o600, uid)))
     except (OSError, PrivilegeSshError) as error:
-        created = _CreatedRuntime(root=root, files=tuple(created_files))
+        created = CreatedRuntime(root=root, files=tuple(created_files))
         _cleanup_created_runtime(paths, created)
         raise PrivilegeSshError("could not create private privilege SSH runtime") from error
-    return _CreatedRuntime(root=root, files=tuple(created_files))
+    return CreatedRuntime(root=root, files=tuple(created_files))
 
 
 def _validate_bound_master(
@@ -726,7 +812,7 @@ def open_master(
             _cleanup_created_runtime(lease.paths, created)
             raise ColdPrivilegeConnection("dedicated privilege SSH master lost its process identity")
         try:
-            (ThreadedMasterReaper() if reaper is None else reaper).arm(
+            (ProcessMasterReaper() if reaper is None else reaper).arm(
                 lease=bound,
                 owner=bound.owner,
                 created=created,
@@ -749,7 +835,7 @@ def stop_expired_master(
     inspector: RuntimeInspector,
     uid: int,
     starter: MasterStarter,
-    created: _CreatedRuntime | None = None,
+    created: CreatedRuntime | None = None,
 ) -> bool:
     """Stop only the still-bound master once its finite lease has elapsed."""
     now = clock()

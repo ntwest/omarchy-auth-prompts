@@ -4,10 +4,14 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import json
 import os
 import socket
 import struct
-from dataclasses import dataclass, field
+import subprocess
+import sys
+import time
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -671,6 +675,133 @@ def test_expiry_stops_only_the_still_bound_control_master() -> None:
         starter=starter,
     )
     assert starter.stopped == [4242]
+
+
+def test_process_reaper_outlives_its_caller_and_cleans_only_after_master_exit(
+    tmp_path: Path,
+) -> None:
+    runtime_parent = tmp_path / "runtime"
+    runtime_parent.mkdir(mode=0o700)
+    runtime_parent.chmod(0o700)
+    paths = module.PrivilegeSshPaths.for_runtime(runtime_parent / "privilege-master")
+    paths.root.mkdir(mode=0o700)
+    for path in (paths.config, paths.known_hosts, paths.identity):
+        path.write_bytes(b"fixture")
+        path.chmod(0o600)
+    listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    listener.bind(str(paths.control))
+    paths.control.chmod(0o600)
+    master = subprocess.Popen(["/usr/bin/sleep", "30"], stdin=subprocess.DEVNULL)
+    inspector = module.LocalRuntimeInspector()
+    try:
+        owner = inspector.inspect_process(master.pid)
+        assert owner is not None
+        control = inspector.inspect(paths.control)
+        created = module.CreatedRuntime(
+            root=inspector.inspect(paths.root),
+            files=tuple((path, inspector.inspect(path)) for path in (paths.config, paths.known_hosts, paths.identity)),
+        )
+        lease = module.PrivilegeSshLease.open(
+            paths=paths,
+            host=_enrollment(),
+            now=time.monotonic(),
+            lifetime_seconds=1,
+        )
+        expired = replace(
+            lease,
+            deadline_monotonic=time.monotonic() - 0.01,
+            owner=owner,
+            control_device=control.device,
+            control_inode=control.inode,
+        )
+
+        payload = {
+            "root": str(paths.root),
+            "config": str(paths.config),
+            "known_hosts": str(paths.known_hosts),
+            "identity": str(paths.identity),
+            "control": str(paths.control),
+            "owner_pid": owner.pid,
+            "owner_start": owner.start_time,
+            "control_device": control.device,
+            "control_inode": control.inode,
+            "root_device": created.root.device,
+            "root_inode": created.root.inode,
+            "file_devices": [entry.device for _, entry in created.files],
+            "file_inodes": [entry.inode for _, entry in created.files],
+            "deadline": expired.deadline_monotonic,
+            "uid": os.getuid(),
+        }
+        driver = """
+import json
+import sys
+from pathlib import Path
+
+sys.path.insert(0, sys.argv[1])
+import privilege_ssh as ssh
+
+spec = json.loads(sys.argv[2])
+paths = ssh.PrivilegeSshPaths(
+    root=Path(spec["root"]),
+    config=Path(spec["config"]),
+    known_hosts=Path(spec["known_hosts"]),
+    identity=Path(spec["identity"]),
+    control=Path(spec["control"]),
+)
+owner = ssh.ProcessEntry(spec["owner_pid"], spec["owner_start"], spec["uid"])
+lease = ssh.PrivilegeSshLease(
+    paths=paths,
+    host=object(),
+    deadline_monotonic=spec["deadline"],
+    owner=owner,
+    control_device=spec["control_device"],
+    control_inode=spec["control_inode"],
+)
+files = tuple(
+    (path, ssh.RuntimeEntry("regular", spec["uid"], 0o600, device, inode))
+    for path, device, inode in zip(
+        (paths.config, paths.known_hosts, paths.identity),
+        spec["file_devices"],
+        spec["file_inodes"],
+        strict=True,
+    )
+)
+created = ssh.CreatedRuntime(
+    root=ssh.RuntimeEntry("directory", spec["uid"], 0o700, spec["root_device"], spec["root_inode"]),
+    files=files,
+)
+ssh.ProcessMasterReaper().arm(
+    lease=lease,
+    owner=owner,
+    created=created,
+    clock=lambda: 1.0,
+    inspector=ssh.LocalRuntimeInspector(),
+    uid=spec["uid"],
+    starter=object(),
+)
+"""
+        completed = subprocess.run(
+            [sys.executable, "-I", "-c", driver, str(Path(__file__).parent.parent / "lib"), json.dumps(payload)],
+            check=False,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=3,
+        )
+        assert completed.returncode == 0, completed.stderr
+
+        deadline = time.monotonic() + 3.0
+        while master.poll() is None and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert master.poll() is not None
+        while paths.root.exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert not paths.root.exists()
+    finally:
+        listener.close()
+        if master.poll() is None:
+            master.kill()
+            master.wait(timeout=3)
 
 
 def test_master_startup_failure_stops_the_bound_master_when_deadline_reaper_fails(
