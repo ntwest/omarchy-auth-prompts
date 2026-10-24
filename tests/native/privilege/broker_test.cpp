@@ -1621,6 +1621,22 @@ origin_signer_matches_fixture(const privilege::Result<privilege::RootPolicy> &po
                fixture.claim->requester_broker().pinned_key;
 }
 
+template <typename Mutator>
+[[nodiscard]] auto v2_mutation_refused(const privilege::RootPolicy &policy,
+                                       const privilege::RouteEnrollment &route,
+                                       const privilege::KernelPeer &peer,
+                                       const privilege::Challenge &source, Mutator mutate) -> bool {
+    auto claimed = claim_for_v2_challenge(policy, route, peer, source);
+    if (!claimed.has_value() || *claimed == nullptr || (*claimed)->claim == nullptr) {
+        return false;
+    }
+    V2ClaimFixture &fixture = **claimed;
+    auto candidate = v2_challenge_for(policy, route, *fixture.claim, source);
+    mutate(candidate);
+    return !sign_v2_fixture(policy, candidate, fixture, "/var/lib/omarchy-privilege/target-broker")
+                .has_value();
+}
+
 [[nodiscard]] auto target_challenge_v2_child(const privilege::KernelPeer &peer) -> bool {
     if (!write_v2_signer_fixture_files()) {
         return false;
@@ -1665,25 +1681,22 @@ origin_signer_matches_fixture(const privilege::Result<privilege::RootPolicy> &po
                                                 "/var/lib/omarchy-privilege/not-a-broker-key");
     const auto helper_failure_replay = sign_v2_fixture(*policy, helper_challenge, helper_fixture,
                                                        "/var/lib/omarchy-privilege/target-broker");
-    auto wrong_purpose = challenge;
-    wrong_purpose.purpose = privilege::SignedPurpose::challenge;
-    auto wrong_nonce = challenge;
-    wrong_nonce.target_nonce.value.front() ^= std::byte{1};
-    auto wrong_caller = challenge;
-    ++wrong_caller.attested_original_caller.uid;
-    auto wrong_administrator_policy = challenge;
-    wrong_administrator_policy.administrator_policy.digest = bytes("1001");
-    auto wrong_origin_binding = challenge;
-    wrong_origin_binding.origin_proof_binding.value.front() ^= std::byte{1};
-    const auto refused = [&policy, &fixture](const privilege::ChallengeV2 &candidate) {
-        return !sign_v2_fixture(*policy, candidate, fixture,
-                                "/var/lib/omarchy-privilege/target-broker")
-                    .has_value();
-    };
     return !claim_replay.has_value() && !helper_failure.has_value() &&
-           !helper_failure_replay.has_value() && refused(wrong_purpose) && refused(wrong_nonce) &&
-           refused(wrong_caller) && refused(wrong_administrator_policy) &&
-           refused(wrong_origin_binding);
+           !helper_failure_replay.has_value() &&
+           v2_mutation_refused(
+               *policy, *route, peer, source,
+               [](auto &candidate) { candidate.purpose = privilege::SignedPurpose::challenge; }) &&
+           v2_mutation_refused(
+               *policy, *route, peer, source,
+               [](auto &candidate) { candidate.target_nonce.value.front() ^= std::byte{1}; }) &&
+           v2_mutation_refused(*policy, *route, peer, source,
+                               [](auto &candidate) { ++candidate.attested_original_caller.uid; }) &&
+           v2_mutation_refused(
+               *policy, *route, peer, source,
+               [](auto &candidate) { candidate.administrator_policy.digest = bytes("1001"); }) &&
+           v2_mutation_refused(*policy, *route, peer, source, [](auto &candidate) {
+               candidate.origin_proof_binding.value.front() ^= std::byte{1};
+           });
 }
 
 [[nodiscard]] auto target_challenge_v2_signer_binds_claimed_origin_fixture() -> bool {
