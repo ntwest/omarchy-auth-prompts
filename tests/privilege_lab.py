@@ -1065,15 +1065,11 @@ def _verify_iso_files(iso: Path, suite: str, expected: Mapping[str, str]) -> Non
                 observed_files.add(relative)
         if observed_files != allowed_files:
             raise ValidationError("seed ISO has missing or unmanifested paths")
-        metadata = (extracted / "meta-data").read_bytes()
-        expected_metadata = (
-            rb"instance-id: omarchy-privilege-lab-"
-            + re.escape(suite.encode())
-            + rb"-[0-9]{8}T[0-9]{15}\nlocal-hostname: omarchy-privilege-lab\n"
-        )
-        if re.fullmatch(expected_metadata, metadata) is None:
-            raise ValidationError("seed ISO metadata differs: meta-data")
         fixed_contents = {
+            "meta-data": (
+                b"instance-id: omarchy-privilege-lab-$suite-v1\n"
+                b"local-hostname: omarchy-privilege-lab\n"
+            ),
             "user-data": b"#cloud-config\n{}\n",
             f"omarchy-privilege-lab-{suite}": b"",
         }
