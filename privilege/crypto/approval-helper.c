@@ -101,6 +101,24 @@ static int parse_origin(const u_char *record, size_t record_len) {
 	return 0;
 }
 #endif
+/* A hardware approval signs a distinct PAP v1 record bound to the target challenge digest. */
+#if defined(PRIVILEGE_BINARY_SIGN) || defined(PRIVILEGE_BINARY_VERIFY)
+static int parse_approval(const u_char *record, size_t record_len) {
+	const u_char *at = record, *field;
+	size_t left = record_len, field_len;
+	uint32_t version;
+	if (left < 4 || left > MAX_PAYLOAD || memcmp(at, "PAP\001", 4) != 0) return -1;
+	at += 4; left -= 4;
+	if (take_u32(&at, &left, &version) || version != 1 ||
+	    take_bytes(&at, &left, 16, &field) ||
+	    take_bytes(&at, &left, 16, &field) ||
+	    take_bytes(&at, &left, 32, &field) ||
+	    take_field(&at, &left, &field, &field_len) || field_len == 0 ||
+	    memchr(field, '\0', field_len) != NULL ||
+	    take_bytes(&at, &left, 32, &field) || left != 0) return -1;
+	return 0;
+}
+#endif
 #if defined(PRIVILEGE_BINARY_SIGN) || defined(PRIVILEGE_BINARY_BROKER)
 static int utf8_ok(const u_char *text, size_t size);
 static int field_ok(const u_char *value, size_t size, int required) {
@@ -192,7 +210,7 @@ static int parse_input(const u_char *raw, size_t raw_len, struct input *out) {
 static int put_length(u_char output[4], size_t size) { if (size > UINT32_MAX) return -1; output[0] = size >> 24; output[1] = size >> 16; output[2] = size >> 8; output[3] = size; return 0; }
 static int verify(const char *role, const char *purpose_name) {
 	u_char *raw = NULL, length[4]; size_t raw_len = 0; struct input input; struct sshbuf *sig = NULL, *record = NULL; struct sshkey *expected = NULL, *actual = NULL; struct sshkey_sig_details *details = NULL; const char *space; uint8_t purpose; int result = -1;
-	if (purpose_for(purpose_name, &purpose) || read_all(&raw, &raw_len, MAX_VERIFY_REQUEST) || parse_input(raw, raw_len, &input) || input.purpose != purpose || (!strcmp(role, "broker") && purpose == 2 && parse_origin(input.record, input.record_len)) || (space = namespace_for(purpose)) == NULL || (sig = sshbuf_from(input.signature, input.signature_len)) == NULL || (record = sshbuf_from(input.record, input.record_len)) == NULL || sshkey_from_blob(input.key, input.key_len, &expected) || sshsig_verifyb(sig, record, space, &actual, &details) || !sshkey_equal_public(expected, actual)) goto done;
+	if (purpose_for(purpose_name, &purpose) || read_all(&raw, &raw_len, MAX_VERIFY_REQUEST) || parse_input(raw, raw_len, &input) || input.purpose != purpose || (!strcmp(role, "broker") && purpose == 2 && parse_origin(input.record, input.record_len)) || (!strcmp(role, "approval") && (purpose != 4 || parse_approval(input.record, input.record_len))) || (space = namespace_for(purpose)) == NULL || (sig = sshbuf_from(input.signature, input.signature_len)) == NULL || (record = sshbuf_from(input.record, input.record_len)) == NULL || sshkey_from_blob(input.key, input.key_len, &expected) || sshsig_verifyb(sig, record, space, &actual, &details) || !sshkey_equal_public(expected, actual)) goto done;
 	if ((!strcmp(role, "approval") && (purpose != 4 || !sshkey_is_sk(expected) || expected->sk_application == NULL || strcmp(expected->sk_application, APPROVAL_SK_APPLICATION) || details == NULL || (details->sk_flags & (SSH_SK_USER_PRESENCE_REQD | SSH_SK_USER_VERIFICATION_REQD)) != (SSH_SK_USER_PRESENCE_REQD | SSH_SK_USER_VERIFICATION_REQD))) || (!strcmp(role, "broker") && (purpose == 4 || sshkey_is_sk(expected))) || (strcmp(role, "approval") && strcmp(role, "broker")) || put_length(length, input.key_len) || write_all((const u_char *)"PVFY\001", 5) || write_all(&purpose, 1) || write_all(length, 4) || write_all(input.key, input.key_len) || put_length(length, input.record_len) || write_all(length, 4) || write_all(input.record, input.record_len)) goto done;
 	result = 0;
 done: sshkey_sig_details_free(details); sshkey_free(actual); sshkey_free(expected); sshbuf_free(record); sshbuf_free(sig); if (raw != NULL) freezero(raw, raw_len); return result;
@@ -217,7 +235,7 @@ static int read_pin(int fd, char **out) { char *pin; ssize_t count; if (fd < 3 |
 #ifdef PRIVILEGE_PROOF_PROVIDER
 static int ends_dummy(const char *value) { const char suffix[] = "/regress/misc/sk-dummy/sk-dummy.so"; size_t len = strlen(value); return len >= sizeof(suffix) - 1 && !strcmp(value + len - (sizeof(suffix) - 1), suffix); }
 #endif
-static int sign_approval(const char *name, const char *key, const char *requested, int admission, int pin_fd) { u_char *frame = NULL; size_t frame_len = 0; char *pin = NULL; const char *provider = NULL; int result = -1; if (strcmp(name, "approval") || read_all(&frame, &frame_len, MAX_WIRE) || parse_challenge(frame, frame_len, 4)) goto done;
+static int sign_approval(const char *name, const char *key, const char *requested, int admission, int pin_fd) { u_char *frame = NULL; size_t frame_len = 0; char *pin = NULL; const char *provider = NULL; int result = -1; if (strcmp(name, "approval") || read_all(&frame, &frame_len, MAX_WIRE) || parse_approval(frame, frame_len)) goto done;
 #ifdef PRIVILEGE_PROOF_PROVIDER
 	if (!ends_dummy(requested)) goto done;
 	provider = requested;

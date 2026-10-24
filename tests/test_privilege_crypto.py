@@ -10,11 +10,13 @@ from pathlib import Path
 
 import pytest
 from privilege_protocol import (
+    ApprovalRecord,
     BrokerPurpose,
     Challenge,
     CryptoError,
     Invocation,
     PublicKey,
+    encode_approval_record,
     encode_challenge,
     verify_broker_record,
 )
@@ -107,6 +109,36 @@ def _origin_record() -> bytes:
     )
 
 
+def _approval_record() -> bytes:
+    """The distinct PAP v1 record bound to a target challenge digest."""
+    return encode_approval_record(
+        ApprovalRecord(
+            protocol_version=1,
+            request_id=bytes(range(16)),
+            route_id=bytes(range(16, 32)),
+            nonce=bytes(range(32)),
+            selected_key=b"SHA256:selected",
+            challenge_digest=bytes(range(32, 64)),
+        )
+    )
+
+
+def _malformed_approval_records() -> tuple[bytes, ...]:
+    record = _approval_record()
+    return (
+        b"POR\x01" + record[4:],
+        record[:4] + b"\x00\x00\x00\x02" + record[8:],
+        record[:20],
+        record[:65],
+        record[:72] + b"\x00\x00\x00\x00" + record[91:],
+        record[:72] + b"\x00\x01\x00\x01" + record[76:],
+        record[:80] + b"\x00" + record[81:],
+        record[:-1],
+        record + b"x",
+        _challenge_frame(BrokerPurpose.APPROVAL),
+    )
+
+
 def _pipe(value: bytes) -> tuple[int, int]:
     read_fd, write_fd = os.pipe()
     os.write(write_fd, value)
@@ -186,7 +218,7 @@ def test_fake_provider_cryptographically_checks_each_approval_flag_combination(
     askpass = tmp_path / "askpass"
     askpass.write_text("#!/usr/bin/python3\nprint('1234')\n", encoding="utf-8")
     askpass.chmod(0o700)
-    message.write_bytes(b"bound invocation")
+    message.write_bytes(_approval_record())
     dummy = source / "regress/misc/sk-dummy/sk-dummy.so"
     env = {
         **os.environ,
@@ -288,7 +320,7 @@ def test_fake_provider_privilege_sign_consumes_admission_and_pin_before_one_sign
         env=env,
     )
     assert generated.returncode == 0, generated.stderr.decode("utf-8", errors="replace")
-    frame = _challenge_frame(BrokerPurpose.APPROVAL).replace(b"boot", b"\xff\xfe\xfd\xfc", 1)
+    frame = _approval_record()
     admission_fd, _ = _pipe(b"A")
     pin_fd, _ = _pipe(b"1234")
     signed = subprocess.run(
@@ -329,6 +361,87 @@ def test_fake_provider_privilege_sign_consumes_admission_and_pin_before_one_sign
     assert refused.returncode != 0
 
 
+def test_malformed_approval_records_leave_admission_and_pin_unread(tmp_path: Path) -> None:
+    """The signer rejects a non-PAP record before touching a PIN or handle."""
+    proof = _require_crypto_proof()
+    for record in _malformed_approval_records():
+        admission_fd, _ = _pipe(b"A")
+        pin_fd, _ = _pipe(b"1234")
+        refused = subprocess.run(
+            [
+                str(proof / "privilege-sign"), "--purpose", "approval", "--handle",
+                str(tmp_path / "unopened-handle"), "--provider",
+                str(proof / "source/regress/misc/sk-dummy/sk-dummy.so"),
+                "--admission-fd", str(admission_fd), "--pin-fd", str(pin_fd),
+            ],
+            input=record,
+            capture_output=True,
+            check=False,
+            pass_fds=(admission_fd, pin_fd),
+        )
+        assert refused.returncode != 0
+        assert os.read(admission_fd, 1) == b"A"
+        assert os.read(pin_fd, 4) == b"1234"
+        os.close(admission_fd)
+        os.close(pin_fd)
+
+
+def test_approval_verifier_rejects_validly_signed_non_pap_records(tmp_path: Path) -> None:
+    """A valid SK signature and flags cannot turn malformed bytes into an approval."""
+    proof = _require_crypto_proof()
+    source = proof / "source"
+    key = tmp_path / "approval"
+    dummy = source / "regress/misc/sk-dummy/sk-dummy.so"
+    askpass = tmp_path / "askpass"
+    askpass.write_text("#!/usr/bin/python3\nprint('1234')\n", encoding="utf-8")
+    askpass.chmod(0o700)
+    env = {
+        **os.environ,
+        "DISPLAY": ":proof",
+        "SSH_ASKPASS": str(askpass),
+        "SSH_ASKPASS_REQUIRE": "force",
+        "SSH_SK_HELPER": str(source / "ssh-sk-helper"),
+        "SSH_SK_PROVIDER": str(dummy),
+    }
+    generated = subprocess.run(
+        [
+            str(source / "ssh-keygen"), "-q", "-t", "ed25519-sk", "-w", str(dummy),
+            "-O", "verify-required", "-O", "application=ssh:ntw", "-N", "", "-f", str(key),
+        ],
+        capture_output=True,
+        check=False,
+        env=env,
+    )
+    assert generated.returncode == 0
+    public_key = base64.b64decode(key.with_suffix(".pub").read_text().split()[1], validate=True)
+    for index, (record, accepted) in enumerate(
+        ((_approval_record(), True), *((value, False) for value in _malformed_approval_records()))
+    ):
+        message = tmp_path / f"record-{index}"
+        message.write_bytes(record)
+        signed = subprocess.run(
+            [
+                str(source / "ssh-keygen"), "-Y", "sign", "-f", str(key),
+                "-n", "omarchy-privilege-approval-v1", str(message),
+            ],
+            capture_output=True,
+            check=False,
+            env=env,
+        )
+        assert signed.returncode == 0
+        request = b"PVRQ\x01\x04" + b"".join(
+            len(value).to_bytes(4, "big") + value
+            for value in (public_key, record, _sshsig_raw(message.with_suffix(".sig")))
+        )
+        verified = subprocess.run(
+            [str(proof / "privilege-verify"), "--role", "approval", "--purpose", "approval"],
+            input=request,
+            capture_output=True,
+            check=False,
+        )
+        assert (verified.returncode == 0) is accepted, index
+
+
 @pytest.mark.parametrize(
     "application", ["ssh:wrong-application-v1", "ssh:omarchy-privilege-approval-v1"]
 )
@@ -338,7 +451,7 @@ def test_verifier_refuses_wrong_sk_application(tmp_path: Path, application: str)
     source = proof / "source"
     key = tmp_path / "wrong-application"
     message = tmp_path / "message"
-    message.write_bytes(b"bound invocation")
+    message.write_bytes(_approval_record())
     askpass = tmp_path / "askpass"
     askpass.write_text("#!/usr/bin/python3\nprint('1234')\n", encoding="utf-8")
     askpass.chmod(0o700)
@@ -397,74 +510,75 @@ def test_verifier_refuses_wrong_sk_application(tmp_path: Path, application: str)
         pytest.param((b"/usr/bin/id",), b"/usr/bin/id", b"/", b"stock-pkexec-v1-\xff", id="environment-policy-invalid"),
     ],
 )
-def test_utf8_display_invalidity_leaves_credentials_unread(
+def test_broker_challenge_signer_refuses_invalid_stock_pkexec_text(
     tmp_path: Path,
     argv: tuple[bytes, ...],
     executable_path: bytes,
     working_directory: bytes,
     environment_policy: bytes,
 ) -> None:
-    """A stock-pkexec display failure must precede each credential descriptor read."""
+    """The broker cannot sign an invalid invocation as a target challenge."""
     proof = _require_crypto_proof()
+    key = tmp_path / "broker"
+    generated = subprocess.run(
+        ["/usr/bin/ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(key)],
+        capture_output=True,
+        check=False,
+    )
+    assert generated.returncode == 0
+    valid = subprocess.run(
+        [str(proof / "privilege-broker-sign"), "--purpose", "challenge", "--key", str(key)],
+        input=_challenge_frame(BrokerPurpose.CHALLENGE),
+        capture_output=True,
+        check=False,
+    )
+    assert valid.returncode == 0
     invalid = _challenge_frame(
-        BrokerPurpose.APPROVAL,
+        BrokerPurpose.CHALLENGE,
         argv,
         executable_path=executable_path,
         working_directory=working_directory,
         environment_policy=environment_policy,
     )
-    admission_fd, _ = _pipe(b"A")
-    pin_fd, _ = _pipe(b"1234")
     refused = subprocess.run(
         [
-            str(proof / "privilege-sign"),
-            "--purpose",
-            "approval",
-            "--handle",
-            str(tmp_path / "unopened-handle"),
-            "--provider",
-            str(proof / "source/regress/misc/sk-dummy/sk-dummy.so"),
-            "--admission-fd",
-            str(admission_fd),
-            "--pin-fd",
-            str(pin_fd),
+            str(proof / "privilege-broker-sign"), "--purpose", "challenge", "--key", str(key),
         ],
         input=invalid,
         capture_output=True,
         check=False,
-        pass_fds=(admission_fd, pin_fd),
     )
     assert refused.returncode != 0
-    assert os.read(admission_fd, 1) == b"A"
-    assert os.read(pin_fd, 4) == b"1234"
-    os.close(admission_fd)
-    os.close(pin_fd)
 
 
-def test_deadline_above_int64_leaves_credentials_unread(tmp_path: Path) -> None:
-    """An unrepresentable signed deadline must fail before credential reads."""
+def test_broker_challenge_signer_refuses_deadline_above_int64(tmp_path: Path) -> None:
+    """An unrepresentable target deadline cannot be broker signed."""
     proof = _require_crypto_proof()
-    invalid = bytearray(_challenge_frame(BrokerPurpose.APPROVAL))
+    key = tmp_path / "broker"
+    generated = subprocess.run(
+        ["/usr/bin/ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(key)],
+        capture_output=True,
+        check=False,
+    )
+    assert generated.returncode == 0
+    valid = subprocess.run(
+        [str(proof / "privilege-broker-sign"), "--purpose", "challenge", "--key", str(key)],
+        input=_challenge_frame(BrokerPurpose.CHALLENGE),
+        capture_output=True,
+        check=False,
+    )
+    assert valid.returncode == 0
+    invalid = bytearray(_challenge_frame(BrokerPurpose.CHALLENGE))
     invalid[89:97] = (2**63).to_bytes(8, "big")
-    admission_fd, _ = _pipe(b"A")
-    pin_fd, _ = _pipe(b"1234")
     refused = subprocess.run(
         [
-            str(proof / "privilege-sign"), "--purpose", "approval", "--handle",
-            str(tmp_path / "unopened-handle"), "--provider",
-            str(proof / "source/regress/misc/sk-dummy/sk-dummy.so"), "--admission-fd",
-            str(admission_fd), "--pin-fd", str(pin_fd),
+            str(proof / "privilege-broker-sign"), "--purpose", "challenge", "--key", str(key),
         ],
         input=invalid,
         capture_output=True,
         check=False,
-        pass_fds=(admission_fd, pin_fd),
     )
     assert refused.returncode != 0
-    assert os.read(admission_fd, 1) == b"A"
-    assert os.read(pin_fd, 4) == b"1234"
-    os.close(admission_fd)
-    os.close(pin_fd)
 
 
 @pytest.mark.parametrize("purpose", ["challenge", "origin", "route"])
