@@ -45,7 +45,7 @@ _UNAVAILABLE_ROLES: Final = frozenset(
 )
 _REVIEWED_LOCK: Final = "privilege/lab/reviewed-artifacts.lock.json"
 _REVIEWED_LOCK_SHA256: Final = (
-    "d51d89a7243fcd65be5065f389ccfa7721afe7b0c867e5a162770425e50a199e"
+    "11ea0fc2d417aefd7725d9f29dbeb71b6a0e60d74042038e7cd074ba4cc04b60"
 )
 _TRUSTED_ROSTER: Final = "ssh/authorized_keys"
 _TRUSTED_ROSTER_SHA256: Final = (
