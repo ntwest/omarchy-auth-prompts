@@ -81,9 +81,15 @@ def _key(value: str) -> str:
 
 
 def _ttl(value: str, option: str, maximum: int) -> int:
-    if not value.endswith("s") or not value[:-1].isdigit():
+    digits = value[:-1]
+    if (
+        not value.endswith("s")
+        or not digits.isascii()
+        or not digits.isdecimal()
+        or len(digits) > len(str(maximum))
+    ):
         raise CLIError(f"{option} must be a positive number of seconds, for example 120s")
-    seconds = int(value[:-1])
+    seconds = int(digits)
     if not 0 < seconds <= maximum:
         raise CLIError(f"{option} must be between 1s and {maximum}s")
     return seconds
@@ -210,7 +216,7 @@ def _parse_execution(tokens: tuple[str, ...], operation: Literal["run", "launch"
             value, index = _value(options, index, option)
             on = _machine(value, option)
             seen.add(option)
-        elif option == "--to":
+        elif option == "--to" and operation == "run":
             if option in seen:
                 raise CLIError("--to cannot be repeated")
             value, index = _value(options, index, option)
@@ -228,10 +234,11 @@ def _parse_execution(tokens: tuple[str, ...], operation: Literal["run", "launch"
     requester = _required(on, "--on")
     if target == requester:
         raise CLIError("--to cannot name the requester machine")
+    effective_target = requester if target is None else target
     return ParsedRequest(
         operation=operation,
         on=requester,
-        target=target,
+        target=effective_target,
         allowed_targets=(),
         selected_key=None,
         route_ttl_seconds=None,
@@ -267,10 +274,11 @@ def _parse_status(tokens: tuple[str, ...]) -> ParsedRequest:
     requester = _required(on, "--on")
     if target == requester:
         raise CLIError("--to cannot name the requester machine")
+    effective_target = requester if target is None else target
     return ParsedRequest(
         operation="status",
         on=requester,
-        target=target,
+        target=effective_target,
         allowed_targets=(),
         selected_key=None,
         route_ttl_seconds=None,

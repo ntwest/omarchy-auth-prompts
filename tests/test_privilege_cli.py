@@ -13,6 +13,9 @@ if TYPE_CHECKING:
     from types import ModuleType
 
 
+_NON_ASCII_TTL = "\N{ARABIC-INDIC DIGIT ONE}\N{ARABIC-INDIC DIGIT TWO}\N{ARABIC-INDIC DIGIT ZERO}s"
+
+
 @dataclass
 class _FakeClient:
     """Deterministic broker client: it records requests and never opens SSH."""
@@ -123,6 +126,7 @@ def test_run_parses_an_explicit_approval_ttl_and_exact_argv() -> None:
 
     assert request.operation == "run"
     assert request.on == "main"
+    assert request.target == "main"
     assert request.approval_ttl_seconds == 120
     assert request.argv == ("/usr/bin/id", "-u")
 
@@ -133,8 +137,17 @@ def test_launch_parses_a_scoped_unprivileged_command_tree() -> None:
 
     assert request.operation == "launch"
     assert request.on == "main"
+    assert request.target == "main"
     assert request.argv == ("/usr/bin/bash", "-l")
     assert request.attach_existing is False
+
+
+def test_launch_rejects_an_onward_target() -> None:
+    """A launched requester tree stays on its named requester machine."""
+    module = _cli_module()
+
+    with pytest.raises(module.CLIError):
+        module.parse_request(("launch", "--on", "main", "--to", "basement", "--", "/usr/bin/bash"))
 
 
 def test_onward_run_requires_a_named_target_in_the_opened_route() -> None:
@@ -145,6 +158,15 @@ def test_onward_run_requires_a_named_target_in_the_opened_route() -> None:
     assert request.on == "main"
     assert request.target == "basement"
     assert request.argv == ("/usr/bin/id", "-u")
+
+
+def test_omitted_onward_target_normalizes_to_the_requester() -> None:
+    """Direct runs and status inspection identify their target as the requester machine."""
+    run_request = _parse(("run", "--on", "main", "--", "/usr/bin/id", "-u"))
+    status_request = _parse(("status", "--on", "main", "--request", "0" * 32))
+
+    assert run_request.target == "main"
+    assert status_request.target == "main"
 
 
 @pytest.mark.parametrize(
@@ -220,6 +242,8 @@ def test_cli_exposes_an_optional_argv_main_entry_point() -> None:
         ("open", "--on", "main", "--key", "0406", "--ttl", "86401s"),
         ("run", "--on", "main", "--approval-ttl", "601s", "--", "/usr/bin/id"),
         ("run", "--on", "main", "--approval-ttl", "nope", "--", "/usr/bin/id"),
+        ("open", "--on", "main", "--key", "0406", "--ttl", "9" * 5_000 + "s"),
+        ("open", "--on", "main", "--key", "0406", "--ttl", _NON_ASCII_TTL),
         ("run", "--on", "main", "--approval-ttl", "120s", "--"),
         ("launch", "--on", "main", "--"),
     ],
@@ -230,6 +254,20 @@ def test_finite_ttls_and_nonempty_commands_are_required(argv: Sequence[str]) -> 
 
     with pytest.raises(module.CLIError):
         module.parse_request(argv)
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ("open", "--on", "main", "--key", "0406", "--ttl", "9" * 5_000 + "s"),
+        ("open", "--on", "main", "--key", "0406", "--ttl", _NON_ASCII_TTL),
+    ],
+)
+def test_invalid_ttl_text_makes_main_fail_closed(argv: Sequence[str]) -> None:
+    """Malformed TTL text must not escape main as an integer-conversion traceback."""
+    module = _cli_module()
+
+    assert module.main(argv) == 64
 
 
 @pytest.mark.parametrize(
