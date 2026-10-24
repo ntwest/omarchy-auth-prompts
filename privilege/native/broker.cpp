@@ -1732,6 +1732,28 @@ auto Broker::prepare_and_sign_onward_internal(
     };
 }
 
+auto Broker::active_scope_for_remote_peer_internal(const KernelPeer &peer) -> Result<Scope> {
+    if (::geteuid() != 0 || peer.pidfd() < 0 || peer.transferred_descriptor_count() != 0U) {
+        return std::unexpected{Error::denied};
+    }
+    const auto classification = classify_caller(peer);
+    if (!classification.has_value() || classification->disposition != ScopeDisposition::remote ||
+        !classification->route_id.has_value()) {
+        return std::unexpected{Error::denied};
+    }
+    const std::scoped_lock guard{mutex_};
+    const auto lease = leases_.find(classification->route_id->value);
+    if (lease == leases_.end() || !lease->second.scope.has_value()) {
+        return std::unexpected{Error::denied};
+    }
+    const Scope scope = lease->second.scope.value_or(Scope{});
+    if (scope.route_id.value != classification->route_id->value ||
+        scope.cgroup_identity != peer.cgroup_identity() || !verify_scope(scope).has_value()) {
+        return std::unexpected{Error::denied};
+    }
+    return scope;
+}
+
 auto Broker::close_origin_route_internal(const RouteId &route_id,
                                          const std::span<const BrokerLauncherBinding> launchers)
     -> Result<void> {

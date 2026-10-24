@@ -215,6 +215,10 @@ class Broker final {
                                      const AuthorityInstance &instance,
                                      std::span<const BrokerLauncherBinding> launchers)
         -> Result<PreparedOnwardChallenge>;
+    // Finds the sole live root-owned scope for a captured remote peer. The route and scope never
+    // come from a relay frame; they come from cgroup classification and the private lease table.
+    [[nodiscard]] auto active_scope_for_remote_peer_internal(const KernelPeer &peer)
+        -> Result<Scope>;
     // Target transport teardown is distinct from a requester-local route close. It cancels this
     // target route's jobs before revoking its target nonces.
     [[nodiscard]] auto close_origin_route_internal(const RouteId &route_id,

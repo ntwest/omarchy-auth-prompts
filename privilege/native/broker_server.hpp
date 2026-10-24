@@ -32,6 +32,9 @@ struct BrokerRuntimePaths final {
     // Empty keeps the staged broker's PSRQ endpoint as a typed denial. The root service must
     // provide an absolute root-owned key before it can construct a StatusRuntime.
     std::filesystem::path status_signing_key{};
+    // Signs target ChallengeV2 records. It is retained from root configuration, never a relay
+    // field, and remains unusable until the separate onward transport is installed.
+    std::filesystem::path target_challenge_signing_key{};
 };
 
 // Status is deliberately ID-only Unknown. Route operations require a verified active authority.
@@ -63,6 +66,12 @@ class BrokerStatusServer final {
     // captured Unix peer after the broker opened and launched its scope.
     [[nodiscard]] auto prepare_internal(KernelPeer &peer, const PrepareRequest &request)
         -> Result<OwnedJob>;
+    // Root-internal V2 seam. It derives the target scope from the captured peer and the signer
+    // path from BrokerRuntimePaths before entering the existing one-use POR admission path.
+    // PRPC cannot invoke this method.
+    [[nodiscard]] auto prepare_onward_internal(KernelPeer &peer, const Invocation &invocation,
+                                               const OriginAttestation &attestation)
+        -> Result<PreparedOnwardChallenge>;
     // Root-internal only: cancels a prepared, uncommitted job before its route scope closes.
     [[nodiscard]] auto close_internal(KernelPeer &peer, const CloseRequest &request)
         -> Result<Response>;

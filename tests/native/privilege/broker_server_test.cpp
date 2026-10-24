@@ -62,6 +62,11 @@ using CloseInternal = privilege::Result<privilege::Response> (privilege::BrokerS
     privilege::KernelPeer &, const privilege::CloseRequest &);
 static_assert(
     std::is_same_v<decltype(&privilege::BrokerStatusServer::close_internal), CloseInternal>);
+using PrepareOnwardInternal = privilege::Result<privilege::PreparedOnwardChallenge> (
+    privilege::BrokerStatusServer::*)(privilege::KernelPeer &, const privilege::Invocation &,
+                                      const privilege::OriginAttestation &);
+static_assert(std::is_same_v<decltype(&privilege::BrokerStatusServer::prepare_onward_internal),
+                             PrepareOnwardInternal>);
 
 class Descriptor final {
   public:
@@ -727,6 +732,36 @@ class EnabledStatusRuntimeFixture final {
            check(!(*server)->has_client(), "unsupported operation closes connection");
 }
 
+[[nodiscard]] auto onward_prepare_is_closed_without_route_runtime() -> bool {
+    const TemporaryDirectory directory;
+    const auto endpoint = endpoint_for(directory);
+    const auto server = privilege::BrokerStatusServer::create(endpoint);
+    std::array<int, 2> pair{};
+    if (!directory.valid() || !server.has_value() ||
+        ::socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair.data()) != 0) {
+        return false;
+    }
+    const Descriptor sender{pair[0]};
+    const Descriptor receiver{pair[1]};
+    std::array<std::byte, privilege::Limits::maximum_frame_bytes> buffer{};
+    const auto packet = status_packet(std::byte{0x34});
+    if (!privilege::KernelPeer::enable_capture(receiver.get()).has_value() ||
+        !write_packet(sender.get(), packet)) {
+        return false;
+    }
+    auto received = privilege::KernelPeer::receive(receiver.get(), buffer);
+    if (!received.has_value()) {
+        return false;
+    }
+    auto [peer, unused_length] = std::move(*received);
+    (void)unused_length;
+    const privilege::Invocation invocation{};
+    const privilege::OriginAttestation attestation{};
+    return check(!(*server)->prepare_onward_internal(peer, invocation, attestation).has_value(),
+                 "unconfigured server refuses onward admission before route or "
+                 "signer lookup");
+}
+
 [[nodiscard]] auto transferred_descriptor_is_closed() -> bool {
     const TemporaryDirectory directory;
     const auto endpoint = endpoint_for(directory);
@@ -994,11 +1029,11 @@ auto main() -> int {
         detached_status_wire_refuses_without_root_runtime() &&
         enabled_status_runtime_signs_and_binds_the_captured_peer() &&
         unsupported_operation_is_closed() && transferred_descriptor_is_closed() &&
-        truncated_packet_is_closed() && absent_capture_is_refused() &&
-        forged_credentials_are_rejected_by_kernel() && preexisting_target_is_refused() &&
-        writable_socket_parent_is_refused() && bound_socket_is_removed_for_restart() &&
-        post_bind_failure_removes_socket() && silent_client_cannot_block_next_accept() &&
-        delayed_first_packet_is_served() && empty_probe_does_not_delay_next_client() &&
-        unread_client_cannot_block_response();
+        onward_prepare_is_closed_without_route_runtime() && truncated_packet_is_closed() &&
+        absent_capture_is_refused() && forged_credentials_are_rejected_by_kernel() &&
+        preexisting_target_is_refused() && writable_socket_parent_is_refused() &&
+        bound_socket_is_removed_for_restart() && post_bind_failure_removes_socket() &&
+        silent_client_cannot_block_next_accept() && delayed_first_packet_is_served() &&
+        empty_probe_does_not_delay_next_client() && unread_client_cannot_block_response();
     return passed ? 0 : 1;
 }

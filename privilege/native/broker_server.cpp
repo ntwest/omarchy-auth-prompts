@@ -331,6 +331,7 @@ struct BrokerStatusServer::Impl final {
     std::unique_ptr<BrokerStatusRuntime> status_runtime;
     std::vector<std::unique_ptr<Launcher>> launchers;
     std::filesystem::path policy_path;
+    std::filesystem::path target_challenge_signing_key;
 };
 
 BrokerStatusServer::BrokerStatusServer(std::unique_ptr<Impl> impl) : impl_{std::move(impl)} {}
@@ -424,6 +425,7 @@ auto BrokerStatusServer::create_with_routes(const BrokerSocketEndpoint &endpoint
     (*server)->impl_->status_runtime = std::move(status_runtime);
     (*server)->impl_->launchers = std::move(launchers);
     (*server)->impl_->policy_path = std::move(paths.policy);
+    (*server)->impl_->target_challenge_signing_key = std::move(paths.target_challenge_signing_key);
     return server;
 }
 
@@ -532,6 +534,37 @@ auto BrokerStatusServer::prepare_internal(KernelPeer &peer, const PrepareRequest
         return std::unexpected{bindings.error()};
     }
     return impl_->broker->prepare_internal(peer, request, *impl_->authority, *bindings);
+}
+
+auto BrokerStatusServer::prepare_onward_internal(KernelPeer &peer, const Invocation &invocation,
+                                                 const OriginAttestation &attestation)
+    -> Result<PreparedOnwardChallenge> {
+    if (impl_->broker == nullptr || impl_->policy == nullptr || impl_->authority == nullptr ||
+        impl_->outcomes == nullptr || impl_->target_challenge_signing_key.empty()) {
+        return std::unexpected{Error::denied};
+    }
+    const auto current_policy = RootPolicy::load_root_owned(impl_->policy_path);
+    if (!current_policy.has_value() || !same_policy(*impl_->policy, *current_policy) ||
+        !verify_instance(*impl_->authority).has_value()) {
+        return std::unexpected{Error::denied};
+    }
+    auto bindings = impl_->bindings();
+    if (!bindings.has_value()) {
+        return std::unexpected{bindings.error()};
+    }
+    const auto scope = impl_->broker->active_scope_for_remote_peer_internal(peer);
+    if (!scope.has_value()) {
+        return std::unexpected{scope.error()};
+    }
+    return impl_->broker->prepare_and_sign_onward_internal(
+        peer,
+        {
+            .scope = *scope,
+            .invocation = invocation,
+            .attestation = attestation,
+            .private_key = impl_->target_challenge_signing_key,
+        },
+        *impl_->authority, *bindings);
 }
 
 auto BrokerStatusServer::close_internal(KernelPeer &peer, const CloseRequest &request)
