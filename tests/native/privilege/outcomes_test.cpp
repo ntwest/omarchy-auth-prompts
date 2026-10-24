@@ -226,7 +226,8 @@ auto emit(const std::string_view name) -> void {
     return result;
 }
 
-auto store_u64(std::array<unsigned char, 79U> &record, const std::size_t offset,
+template <std::size_t size>
+auto store_u64(std::array<unsigned char, size> &record, const std::size_t offset,
                const std::uint64_t value) -> void {
     for (std::size_t index{}; index < 8U; ++index) {
         const auto shift = static_cast<unsigned int>((7U - index) * 8U);
@@ -278,6 +279,35 @@ template <typename Modifier>
     return rewrite_v3_record(path, [](std::array<unsigned char, 79U> &record) {
         std::fill(record.begin() + 26, record.begin() + 42, 0U);
     });
+}
+
+[[nodiscard]] auto force_committed_child_start_mismatch(const std::filesystem::path &path,
+                                                        const std::uint64_t replacement) -> bool {
+    std::array<unsigned char, 107U> record{};
+    std::ifstream input{path, std::ios::binary};
+    // INVARIANT: unsigned-char storage has no padding and is a byte-compatible stream buffer.
+    input.read(reinterpret_cast<char *>(record.data()),
+               static_cast<std::streamsize>(record.size()));
+    if (!input || input.peek() != std::char_traits<char>::eof() || record[0] != 'O' ||
+        record[1] != 'A' || record[2] != 'P' || record[3] != 'R' || record[4] != 3U ||
+        record[5] != 3U || record[74] != 0U || replacement == 0U) {
+        return false;
+    }
+    store_u64(record, 79U, replacement);
+    std::uint32_t checksum{2'166'136'261U};
+    for (std::size_t index{}; index < record.size() - 4U; ++index) {
+        checksum ^= record[index];
+        checksum *= 16'777'619U;
+    }
+    record[103U] = static_cast<unsigned char>(checksum >> 24U);
+    record[104U] = static_cast<unsigned char>((checksum >> 16U) & 0xffU);
+    record[105U] = static_cast<unsigned char>((checksum >> 8U) & 0xffU);
+    record[106U] = static_cast<unsigned char>(checksum & 0xffU);
+    std::ofstream output{path, std::ios::binary | std::ios::trunc};
+    // INVARIANT: unsigned-char storage has no padding and is a byte-compatible stream buffer.
+    output.write(reinterpret_cast<const char *>(record.data()),
+                 static_cast<std::streamsize>(record.size()));
+    return output.good();
 }
 
 [[nodiscard]] auto establish_test_clock_synchronization() -> bool {
@@ -976,16 +1006,16 @@ enum class CrashStage { prepared, committed, executed };
         (void)::waitpid(child, nullptr, 0);
         return false;
     }
-    const privilege::ProcessIdentity reused_child{
+    const privilege::ProcessIdentity held_child{
         .uid = 0U,
         .pid = static_cast<privilege::ProcessId>(child),
-        .start_identity = *start + 1U,
+        .start_identity = *start,
     };
     const auto committed_id = request(36U);
     const auto next_id = request(37U);
     auto store = privilege::OutcomeStore::open(retained_root, policy);
     if (!store.has_value() || !(*store)->record_prepared(committed_id).has_value() ||
-        !(*store)->commit(committed_id, reused_child).has_value()) {
+        !(*store)->commit(committed_id, held_child).has_value()) {
         const char stop{'Q'};
         (void)::write(release[1], &stop, 1U);
         (void)::close(release[1]);
@@ -993,6 +1023,14 @@ enum class CrashStage { prepared, committed, executed };
         return false;
     }
     store->reset();
+    if (!force_committed_child_start_mismatch(retained_root / outcome_file_name(committed_id),
+                                              *start + 1U)) {
+        const char stop{'Q'};
+        (void)::write(release[1], &stop, 1U);
+        (void)::close(release[1]);
+        (void)::waitpid(child, nullptr, 0);
+        return false;
+    }
     std::this_thread::sleep_for(std::chrono::milliseconds{5});
     auto restarted = privilege::OutcomeStore::open(retained_root, policy);
     const auto reclaimed = restarted.has_value()
