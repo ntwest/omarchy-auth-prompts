@@ -1,4 +1,5 @@
 #include "broker.hpp"
+#include "launcher.hpp"
 #include "origin_preflight.hpp"
 #include "protocol.hpp"
 #include "scope.hpp"
@@ -189,6 +190,16 @@ extern "C" long wrapped_syscall(long number, ...) {
         enrollment(std::byte{0x03}),
         enrollment(std::byte{0x04}),
     };
+    return result;
+}
+
+[[nodiscard]] auto v2_configuration() -> privilege::RootPolicyConfiguration {
+    auto result = configuration();
+    result.boot_identity.value.reserve(32U);
+    result.boot_identity.value.clear();
+    for (unsigned char value{}; value < 32U; ++value) {
+        result.boot_identity.value.push_back(static_cast<std::byte>(value));
+    }
     return result;
 }
 
@@ -861,13 +872,18 @@ claim_for_v2_challenge(const privilege::RootPolicy &policy, const privilege::Rou
 [[nodiscard]] auto v2_challenge_for(const privilege::RootPolicy &policy,
                                     const privilege::RouteEnrollment &route,
                                     const privilege::VerifiedOriginPreflight &claim,
-                                    const privilege::Challenge &source) -> privilege::ChallengeV2 {
-    return {
+                                    const privilege::Challenge &source)
+    -> privilege::Result<privilege::ChallengeV2> {
+    const auto wire_boot = privilege::canonical_wire_boot_identity(policy.boot_identity());
+    if (!wire_boot.has_value()) {
+        return std::unexpected{wire_boot.error()};
+    }
+    return privilege::ChallengeV2{
         .protocol_version = 2U,
         .purpose = privilege::SignedPurpose::challenge_v2,
         .request_id = claim.preflight().request_id,
         .target_nonce = claim.preflight().target_nonce,
-        .broker_boot_identity = policy.boot_identity(),
+        .broker_boot_identity = *wire_boot,
         .policy_generation = policy.policy_generation(),
         .route_id = route.route.id,
         .approval_deadline = std::chrono::seconds{120},
@@ -1640,8 +1656,11 @@ template <typename Mutator>
     }
     V2ClaimFixture &fixture = **claimed;
     auto candidate = v2_challenge_for(policy, route, *fixture.claim, source);
-    mutate(candidate);
-    return !sign_v2_fixture(policy, candidate, fixture, "/var/lib/omarchy-privilege/target-broker")
+    if (!candidate.has_value()) {
+        return false;
+    }
+    mutate(*candidate);
+    return !sign_v2_fixture(policy, *candidate, fixture, "/var/lib/omarchy-privilege/target-broker")
                 .has_value();
 }
 
@@ -1649,7 +1668,7 @@ template <typename Mutator>
     if (!write_v2_signer_fixture_files()) {
         return false;
     }
-    const auto policy = privilege::RootPolicy::create(configuration());
+    const auto policy = privilege::RootPolicy::create(v2_configuration());
     if (!policy.has_value()) {
         return false;
     }
@@ -1664,16 +1683,19 @@ template <typename Mutator>
     }
     V2ClaimFixture &fixture = **claim;
     const auto challenge = v2_challenge_for(*policy, *route, *fixture.claim, source);
+    if (!challenge.has_value()) {
+        return false;
+    }
     const auto signed_challenge =
-        sign_v2_fixture(*policy, challenge, fixture, "/var/lib/omarchy-privilege/target-broker");
+        sign_v2_fixture(*policy, *challenge, fixture, "/var/lib/omarchy-privilege/target-broker");
     if (!signed_challenge.has_value() ||
-        !signed_v2_fixture_is_exact(*signed_challenge, challenge, fixture)) {
+        !signed_v2_fixture_is_exact(*signed_challenge, *challenge, fixture)) {
         return false;
     }
     const privilege::VerifiedOriginPreflight copied_claim{*fixture.claim};
     const auto claim_replay = privilege::sign_target_challenge_v2(
         *policy, {
-                     .challenge = challenge,
+                     .challenge = *challenge,
                      .origin_preflight = copied_claim,
                      .origin_state = *fixture.state,
                      .private_key = "/var/lib/omarchy-privilege/target-broker",
@@ -1685,11 +1707,17 @@ template <typename Mutator>
     }
     V2ClaimFixture &helper_fixture = **helper_failure_claim;
     const auto helper_challenge = v2_challenge_for(*policy, *route, *helper_fixture.claim, source);
-    const auto helper_failure = sign_v2_fixture(*policy, helper_challenge, helper_fixture,
+    if (!helper_challenge.has_value()) {
+        return false;
+    }
+    const auto helper_failure = sign_v2_fixture(*policy, *helper_challenge, helper_fixture,
                                                 "/var/lib/omarchy-privilege/not-a-broker-key");
-    const auto helper_failure_replay = sign_v2_fixture(*policy, helper_challenge, helper_fixture,
+    const auto helper_failure_replay = sign_v2_fixture(*policy, *helper_challenge, helper_fixture,
                                                        "/var/lib/omarchy-privilege/target-broker");
-    return !claim_replay.has_value() && !helper_failure.has_value() &&
+    const privilege::Bytes expected_wire_boot_bytes =
+        bytes("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f");
+    return challenge->broker_boot_identity.value == expected_wire_boot_bytes &&
+           !claim_replay.has_value() && !helper_failure.has_value() &&
            !helper_failure_replay.has_value() &&
            v2_mutation_refused(
                *policy, *route, peer, source,

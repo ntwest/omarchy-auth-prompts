@@ -19,7 +19,6 @@
 #include <fcntl.h>
 #include <filesystem>
 #include <initializer_list>
-#include <iostream>
 #include <limits>
 #include <linux/sched.h>
 #include <map>
@@ -760,6 +759,10 @@ template <std::size_t Size>
         origin_record.has_value()
             ? origin_proof_binding_digest(*origin_record, claim.attestation().signature)
             : Result<OriginProofBindingDigest>{std::unexpected{Error::invalid_input}};
+    const auto wire_boot = canonical_wire_boot_identity(policy.boot_identity());
+    const bool boot_matches =
+        wire_boot.has_value() && challenge.broker_boot_identity.value == wire_boot->value &&
+        claim.preflight().target_boot_identity.value == policy.boot_identity().value;
     const Bytes administrators =
         enrollment == nullptr ? Bytes{} : administrator_policy_for(*enrollment);
     if (enrollment == nullptr || !invocation.has_value() || !origin_record.has_value() ||
@@ -771,8 +774,7 @@ template <std::size_t Size>
         all_zero(challenge.request_id.value) || all_zero(challenge.target_nonce.value) ||
         challenge.approval_deadline <= std::chrono::nanoseconds{0} ||
         challenge.approval_deadline > policy.limits().maximum_approval_lifetime ||
-        challenge.approval_deadline > enrollment->route.remaining_lifetime ||
-        challenge.broker_boot_identity.value != policy.boot_identity().value ||
+        challenge.approval_deadline > enrollment->route.remaining_lifetime || !boot_matches ||
         challenge.policy_generation != policy.policy_generation() ||
         challenge.policy_generation != enrollment->route.policy_generation ||
         challenge.requester.pinned_key != enrollment->route.requester.pinned_key ||
@@ -788,7 +790,6 @@ template <std::size_t Size>
         claim.preflight().request_id.value != challenge.request_id.value ||
         claim.preflight().route_id.value != challenge.route_id.value ||
         claim.preflight().target_nonce.value != challenge.target_nonce.value ||
-        claim.preflight().target_boot_identity.value != challenge.broker_boot_identity.value ||
         claim.preflight().policy_generation != challenge.policy_generation ||
         claim.preflight().invocation_digest.value != invocation->value ||
         claim.original_caller().uid != challenge.attested_original_caller.uid ||
@@ -1648,14 +1649,11 @@ auto Broker::prepare_and_sign_onward_internal(
         !launcher
              ->matches_admission_context(instance, enrollment->route, enrollment->requester_broker)
              .has_value()) {
-        std::cerr << "sealed prepare stage=preconditions\n";
         return std::unexpected{Error::denied};
     }
 
     auto claimed = claim_origin_preflight_internal(peer, request.attestation);
     if (!claimed.has_value()) {
-        std::cerr << "sealed prepare stage=claim error=" << static_cast<int>(claimed.error())
-                  << '\n';
         return std::unexpected{claimed.error()};
     }
     const OriginPreflight &preflight = claimed->preflight();
@@ -1667,7 +1665,6 @@ auto Broker::prepare_and_sign_onward_internal(
         preflight.relay_peer.start_identity != peer.process().start_identity ||
         !route_enrollment_allows(*enrollment, original_caller.uid,
                                  enrollment->route.selected_key)) {
-        std::cerr << "sealed prepare stage=claimed_context\n";
         return std::unexpected{Error::denied};
     }
 
@@ -1675,8 +1672,6 @@ auto Broker::prepare_and_sign_onward_internal(
     const auto now = std::chrono::steady_clock::now();
     const auto retired = retire_pending(launchers, now);
     if (!retired.has_value()) {
-        std::cerr << "sealed prepare stage=retire error=" << static_cast<int>(retired.error())
-                  << '\n';
         return std::unexpected{retired.error()};
     }
     const auto pending_for_uid =
@@ -1685,7 +1680,6 @@ auto Broker::prepare_and_sign_onward_internal(
         });
     if (pending_requests_.contains(preflight.request_id.value) ||
         std::cmp_greater_equal(pending_for_uid, policy_.limits().maximum_pending_jobs_per_uid)) {
-        std::cerr << "sealed prepare stage=pending_cap\n";
         return std::unexpected{Error::denied};
     }
 
@@ -1697,19 +1691,15 @@ auto Broker::prepare_and_sign_onward_internal(
                                                               });
     (void)recovery;
     if (!tracked) {
-        std::cerr << "sealed prepare stage=track\n";
         return std::unexpected{Error::unavailable};
     }
     auto job = launcher->prepare_onward_job(request.invocation, request.scope, *claimed);
     if (!job.has_value()) {
-        std::cerr << "sealed prepare stage=job error=" << static_cast<int>(job.error()) << '\n';
         pending_requests_.erase(preflight.request_id.value);
         return std::unexpected{job.error()};
     }
     const auto challenge = launcher->approval_challenge_v2(job->request_id);
     if (!challenge.has_value()) {
-        std::cerr << "sealed prepare stage=challenge error=" << static_cast<int>(challenge.error())
-                  << '\n';
         const auto cancelled = cancel_tracked_job(*launcher, job->request_id);
         return cancelled.has_value()
                    ? Result<PreparedOnwardChallenge>{std::unexpected{challenge.error()}}
@@ -1723,8 +1713,6 @@ auto Broker::prepare_and_sign_onward_internal(
                                               .private_key = request.private_key,
                                           });
     if (!signed_challenge.has_value()) {
-        std::cerr << "sealed prepare stage=sign error="
-                  << static_cast<int>(signed_challenge.error()) << '\n';
         const auto cancelled = cancel_tracked_job(*launcher, job->request_id);
         return cancelled.has_value()
                    ? Result<PreparedOnwardChallenge>{std::unexpected{signed_challenge.error()}}
@@ -1732,7 +1720,6 @@ auto Broker::prepare_and_sign_onward_internal(
     }
     const auto pending = pending_requests_.find(job->request_id.value);
     if (pending == pending_requests_.end()) {
-        std::cerr << "sealed prepare stage=missing_pending\n";
         const auto cancelled = cancel_tracked_job(*launcher, job->request_id);
         return cancelled.has_value()
                    ? Result<PreparedOnwardChallenge>{std::unexpected{Error::unavailable}}
