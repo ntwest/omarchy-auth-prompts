@@ -2,6 +2,7 @@
 #include "broker_server.hpp"
 #include "broker_wire.hpp"
 #include "scope.hpp"
+#include "status_wire.hpp"
 #include "types.hpp"
 
 #include <array>
@@ -25,6 +26,7 @@
 #include <type_traits>
 #include <unistd.h>
 #include <utility>
+#include <variant>
 
 namespace privilege = omarchy::privilege;
 
@@ -138,6 +140,14 @@ class TemporaryDirectory final {
     return encoded.has_value() ? *encoded : privilege::Bytes{};
 }
 
+[[nodiscard]] auto status_wire_issue_packet(const std::byte first) -> privilege::Bytes {
+    const privilege::StatusWireRequest request{
+        privilege::StatusIssueWireRequest{.request_id = request_id(first)},
+    };
+    const auto encoded = privilege::encode_status_wire_request(request);
+    return encoded.has_value() ? *encoded : privilege::Bytes{};
+}
+
 [[nodiscard]] auto address(const std::filesystem::path &path) -> sockaddr_un {
     sockaddr_un result{};
     result.sun_family = AF_UNIX;
@@ -228,6 +238,32 @@ class TemporaryDirectory final {
            check(unknown_response_matches(read_response(client.get()), second),
                  "second is canonical unknown") &&
            check((*server)->has_client(), "connection remains after second message");
+}
+
+[[nodiscard]] auto detached_status_wire_refuses_without_root_runtime() -> bool {
+    const TemporaryDirectory directory;
+    const auto endpoint = endpoint_for(directory);
+    const auto server = privilege::BrokerStatusServer::create(endpoint);
+    if (!check(directory.valid() && server.has_value(), "server creates without status runtime")) {
+        return false;
+    }
+    const Descriptor client = connect_client(endpoint.path);
+    const auto packet = status_wire_issue_packet(std::byte{0x60});
+    if (!check(client.get() >= 0 && !packet.empty(), "status wire client and packet create") ||
+        !check((*server)->accept_client().has_value(), "status wire client accepts") ||
+        !check(write_packet(client.get(), packet), "status wire issue sends") ||
+        !check((*server)->serve_request().has_value(), "status wire issue receives refusal")) {
+        return false;
+    }
+    const auto response = privilege::decode_status_wire_response(
+        read_response(client.get()), privilege::StatusWireOperation::issue);
+    const auto *const refusal =
+        response.has_value() ? std::get_if<privilege::StatusWireRefusal>(&*response) : nullptr;
+    return check(refusal != nullptr &&
+                     refusal->operation == privilege::StatusWireOperation::issue &&
+                     refusal->error == privilege::Error::denied,
+                 "status wire is typed denial without a root runtime") &&
+           check((*server)->has_client(), "status wire refusal preserves the single connection");
 }
 
 [[nodiscard]] auto unsupported_operation_is_closed() -> bool {
@@ -507,7 +543,8 @@ class TemporaryDirectory final {
 
 auto main() -> int {
     const bool passed =
-        server_accepts_two_status_messages() && unsupported_operation_is_closed() &&
+        server_accepts_two_status_messages() &&
+        detached_status_wire_refuses_without_root_runtime() && unsupported_operation_is_closed() &&
         transferred_descriptor_is_closed() && truncated_packet_is_closed() &&
         absent_capture_is_refused() && forged_credentials_are_rejected_by_kernel() &&
         preexisting_target_is_refused() && writable_socket_parent_is_refused() &&

@@ -21,6 +21,9 @@ struct BrokerRuntimePaths final {
     std::filesystem::path policy;
     std::filesystem::path outcomes;
     std::filesystem::path administrator_enrollment;
+    // Empty keeps the staged broker's PSRQ endpoint as a typed denial. The root service must
+    // provide an absolute root-owned key before it can construct a StatusRuntime.
+    std::filesystem::path status_signing_key{};
 };
 
 // Status is deliberately ID-only Unknown. Route operations require a verified active authority.

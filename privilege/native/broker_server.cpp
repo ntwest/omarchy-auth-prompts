@@ -6,6 +6,8 @@
 #include "launcher.hpp"
 #include "outcomes.hpp"
 #include "scope.hpp"
+#include "status_runtime.hpp"
+#include "status_wire.hpp"
 #include "types.hpp"
 
 #include <algorithm>
@@ -139,6 +141,18 @@ class BoundSocketPath final {
         {.request_id = status->request_id, .outcome = ExecutionOutcome{Unknown{}}});
 }
 
+[[nodiscard]] auto is_status_wire_request(const ByteView frame) -> bool {
+    constexpr std::array magic{
+        std::byte{'P'}, std::byte{'S'}, std::byte{'R'}, std::byte{'Q'}, std::byte{1},
+    };
+    return frame.size() >= magic.size() && std::ranges::equal(frame.first(magic.size()), magic);
+}
+
+[[nodiscard]] auto status_wire_operation(const StatusWireRequest &request) -> StatusWireOperation {
+    return std::holds_alternative<StatusIssueWireRequest>(request) ? StatusWireOperation::issue
+                                                                   : StatusWireOperation::answer;
+}
+
 [[nodiscard]] auto same_route(const RouteEnrollment &left, const RouteEnrollment &right) -> bool {
     const Route &a = left.route;
     const Route &b = right.route;
@@ -259,6 +273,46 @@ struct BrokerStatusServer::Impl final {
         return broker->handle(peer, request);
     }
 
+    [[nodiscard]] auto handle_status_wire(const KernelPeer &peer, const ByteView frame) const
+        -> Result<Bytes> {
+        const auto request = decode_status_wire_request(frame);
+        if (!request.has_value()) {
+            return std::unexpected{request.error()};
+        }
+        const StatusWireOperation operation = status_wire_operation(*request);
+        if (status_runtime == nullptr || peer.transferred_descriptor_count() != 0U) {
+            return encode_status_wire_response(StatusWireResponse{
+                StatusWireRefusal{.operation = operation, .error = Error::denied}});
+        }
+        if (const auto *const issue = std::get_if<StatusIssueWireRequest>(&*request);
+            issue != nullptr) {
+            const auto challenge = status_runtime->issue(peer, issue->request_id);
+            const StatusWireResponse response = challenge.has_value()
+                                                    ? StatusWireResponse{StatusIssueWireResponse{
+                                                          .challenge = *challenge,
+                                                      }}
+                                                    : StatusWireResponse{StatusWireRefusal{
+                                                          .operation = operation,
+                                                          .error = challenge.error(),
+                                                      }};
+            return encode_status_wire_response(response);
+        }
+        const auto *const answer = std::get_if<StatusAnswerWireRequest>(&*request);
+        if (answer == nullptr) {
+            return std::unexpected{Error::invalid_input};
+        }
+        const auto outcome = status_runtime->answer(peer, answer->proof);
+        const StatusWireResponse response = outcome.has_value()
+                                                ? StatusWireResponse{StatusAnswerWireResponse{
+                                                      .outcome = *outcome,
+                                                  }}
+                                                : StatusWireResponse{StatusWireRefusal{
+                                                      .operation = operation,
+                                                      .error = outcome.error(),
+                                                  }};
+        return encode_status_wire_response(response);
+    }
+
     BoundSocketPath socket;
     Descriptor listener;
     Descriptor client;
@@ -267,6 +321,8 @@ struct BrokerStatusServer::Impl final {
     std::unique_ptr<AuthorityInstance> authority;
     // Launchers borrow this store, so it is declared before them and outlives their destruction.
     std::unique_ptr<OutcomeStore> outcomes;
+    // The runtime borrows outcomes and must be destroyed before it.
+    std::unique_ptr<StatusRuntime> status_runtime;
     std::vector<std::unique_ptr<Launcher>> launchers;
     std::filesystem::path policy_path;
 };
@@ -339,6 +395,18 @@ auto BrokerStatusServer::create_with_routes(const BrokerSocketEndpoint &endpoint
         }
         launchers.push_back(std::move(*launcher));
     }
+    std::unique_ptr<StatusRuntime> status_runtime;
+    if (!paths.status_signing_key.empty()) {
+        auto runtime = StatusRuntime::create(policy, authority, **outcomes,
+                                             {
+                                                 .policy_path = paths.policy,
+                                                 .signing_key = paths.status_signing_key,
+                                             });
+        if (!runtime.has_value()) {
+            return std::unexpected{runtime.error()};
+        }
+        status_runtime = std::move(*runtime);
+    }
     auto server = create(endpoint);
     if (!server.has_value()) {
         return std::unexpected{server.error()};
@@ -347,6 +415,7 @@ auto BrokerStatusServer::create_with_routes(const BrokerSocketEndpoint &endpoint
     (*server)->impl_->policy = std::make_unique<RootPolicy>(std::move(policy));
     (*server)->impl_->authority = std::make_unique<AuthorityInstance>(std::move(authority));
     (*server)->impl_->outcomes = std::move(*outcomes);
+    (*server)->impl_->status_runtime = std::move(status_runtime);
     (*server)->impl_->launchers = std::move(launchers);
     (*server)->impl_->policy_path = std::move(paths.policy);
     return server;
@@ -384,30 +453,35 @@ auto BrokerStatusServer::serve_request() -> Result<void> {
         return std::unexpected{received.error()};
     }
     auto [peer, length] = std::move(*received);
-    const BrokerPacketMetadata metadata{
-        .received_file_descriptors = peer.transferred_descriptor_count(),
-        .packet_truncated = false,
-        .control_truncated = false,
-    };
-    auto request = decode_broker_request(ByteView{frame.data(), length}, metadata);
-    if (!request.has_value()) {
-        impl_->client.reset();
-        return std::unexpected{request.error()};
-    }
     Result<Bytes> response = std::unexpected{Error::unsupported_operation};
-    if (request->operation == BrokerOperation::status) {
-        response = status_response(*request);
+    const ByteView input{frame.data(), length};
+    if (is_status_wire_request(input)) {
+        response = impl_->handle_status_wire(peer, input);
     } else {
-        auto handled = impl_->handle_route(peer, *request);
-        if (handled.has_value()) {
-            response = encode_broker_route_response(request->operation, *handled,
-                                                    std::chrono::steady_clock::now());
-        } else {
-            response = std::unexpected{handled.error()};
+        const BrokerPacketMetadata metadata{
+            .received_file_descriptors = peer.transferred_descriptor_count(),
+            .packet_truncated = false,
+            .control_truncated = false,
+        };
+        const auto request = decode_broker_request(input, metadata);
+        if (!request.has_value()) {
+            impl_->client.reset();
+            return std::unexpected{request.error()};
         }
-    }
-    if (!response.has_value() && impl_->broker != nullptr) {
-        response = encode_broker_error_response(request->operation, response.error());
+        if (request->operation == BrokerOperation::status) {
+            response = status_response(*request);
+        } else {
+            auto handled = impl_->handle_route(peer, *request);
+            if (handled.has_value()) {
+                response = encode_broker_route_response(request->operation, *handled,
+                                                        std::chrono::steady_clock::now());
+            } else {
+                response = std::unexpected{handled.error()};
+            }
+        }
+        if (!response.has_value() && impl_->broker != nullptr) {
+            response = encode_broker_error_response(request->operation, response.error());
+        }
     }
     if (!response.has_value() ||
         ::send(impl_->client.get(), response->data(), response->size(),
