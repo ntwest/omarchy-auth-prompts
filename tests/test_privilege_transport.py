@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import struct
 from dataclasses import dataclass, field
 from importlib import import_module
 from typing import TYPE_CHECKING
@@ -41,6 +42,11 @@ class _PacketChannel:
 def _transport_module() -> ModuleType:
     """Load transport code only when a test runs; it never opens a real SSH connection."""
     return import_module("privilege_transport")
+
+
+def _status_reply(request_id: bytes, payload: bytes = b"ok") -> bytes:
+    inner = b"PRPS\x01\x08" + request_id + struct.pack(">I", len(payload)) + payload
+    return struct.pack(">I", len(inner)) + inner
 
 
 def test_private_transport_frames_one_request_and_response_after_pin_verification() -> None:
@@ -108,7 +114,7 @@ def test_broker_client_requests_a_typed_message_through_the_private_transport() 
     """The public client accepts a Request object rather than caller-supplied labels or PIDs."""
     module = _transport_module()
     pin = _SoftwareIdentity("SHA256:target-broker")
-    channel = _PacketChannel(peer=pin, replies=[b"\x00\x00\x00\x02ok"])
+    channel = _PacketChannel(peer=pin, replies=[_status_reply(b"r" * 16)])
     transport = module.PrivateBrokerTransport(channel=channel, pinned_broker=pin)
     client = module.BrokerClient(transport=transport)
     request = module.Request(operation="status", request_id=b"r" * 16)
@@ -117,7 +123,30 @@ def test_broker_client_requests_a_typed_message_through_the_private_transport() 
 
     assert isinstance(response, module.Response)
     assert response.operation == "status"
+    assert response.request_id == b"r" * 16
     assert response.payload == b"ok"
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        _status_reply(b"x" * 16),
+        _status_reply(b"r" * 16).replace(b"PRPS\x01\x08", b"PRPS\x01\x07", 1),
+        _status_reply(b"r" * 16).replace(b"PRPS\x01\x08", b"PRPX\x01\x08", 1),
+        _status_reply(b"r" * 16) + b"extra",
+    ],
+)
+def test_broker_client_rejects_unbound_or_noncanonical_status_reply(reply: bytes) -> None:
+    module = _transport_module()
+    pin = _SoftwareIdentity("SHA256:target-broker")
+    channel = _PacketChannel(peer=pin, replies=[reply])
+    client = module.BrokerClient(
+        transport=module.PrivateBrokerTransport(channel=channel, pinned_broker=pin),
+    )
+
+    with pytest.raises(module.MalformedBrokerFrame):
+        client.request(module.Request(operation="status", request_id=b"r" * 16))
+    assert len(channel.sent) == 1
 
 
 def test_channel_peer_is_rechecked_before_each_request() -> None:

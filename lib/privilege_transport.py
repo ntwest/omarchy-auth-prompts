@@ -12,6 +12,7 @@ from typing import Literal, Protocol, final
 
 MAX_PACKET_BYTES = 65_536
 _REQUEST_MAGIC = b"PRPC\x01"
+_RESPONSE_MAGIC = b"PRPS\x01"
 _STATUS_OPERATION = b"\x08"
 
 
@@ -96,6 +97,7 @@ class Request:
 @dataclass(frozen=True, slots=True)
 class Response:
     operation: Literal["status"]
+    request_id: bytes
     payload: bytes
 
 
@@ -109,5 +111,12 @@ class BrokerClient:
     def request(self, message: Request) -> Response:
         if message.operation != "status" or len(message.request_id) != 16:
             raise MalformedBrokerFrame("unsupported or malformed broker request")
-        payload = self._transport.exchange(_REQUEST_MAGIC + _STATUS_OPERATION + message.request_id)
-        return Response(operation="status", payload=payload)
+        frame = self._transport.exchange(_REQUEST_MAGIC + _STATUS_OPERATION + message.request_id)
+        if len(frame) < 26 or frame[:5] != _RESPONSE_MAGIC or frame[5:6] != _STATUS_OPERATION:
+            raise MalformedBrokerFrame("wrong broker response operation")
+        if frame[6:22] != message.request_id:
+            raise MalformedBrokerFrame("broker response names a different request")
+        payload_size = struct.unpack(">I", frame[22:26])[0]
+        if payload_size == 0 or len(frame) != 26 + payload_size:
+            raise MalformedBrokerFrame("broker response payload length is invalid")
+        return Response(operation="status", request_id=message.request_id, payload=frame[26:])
