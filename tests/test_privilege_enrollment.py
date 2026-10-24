@@ -3,15 +3,35 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import os
+import struct
 from pathlib import Path
 
 import privilege_enrollment as enrollment
 import pytest
 
-_KEY_0406 = "SHA256:" + "A" * 43
-_KEY_0407 = "SHA256:" + "B" * 43
+
+def _security_key(seed: int) -> tuple[str, str]:
+    kind = b"sk-ssh-ed25519@openssh.com"
+    blob = b"".join(
+        (
+            struct.pack(">I", len(kind)),
+            kind,
+            struct.pack(">I", 32),
+            bytes((seed,)) * 32,
+            struct.pack(">I", 4),
+            b"ssh:",
+        )
+    )
+    public_key = f"{kind.decode('ascii')} {base64.b64encode(blob).decode('ascii')}"
+    fingerprint = "SHA256:" + base64.b64encode(hashlib.sha256(blob).digest()).decode("ascii").rstrip("=")
+    return public_key, fingerprint
+
+
+_PUBLIC_0406, _KEY_0406 = _security_key(6)
+_PUBLIC_0407, _KEY_0407 = _security_key(7)
 
 
 def _broker_blob(value: bytes) -> str:
@@ -42,12 +62,12 @@ def _document() -> dict[str, object]:
             {
                 "fingerprint": _KEY_0406,
                 "label": "YubiKey 0406",
-                "public_key": "ssh-ed25519-sk AAAAC3NzaC1lZDI1NTE5AAAAIFIXTURE0406 ssh:ntw",
+                "public_key": _PUBLIC_0406,
             },
             {
                 "fingerprint": _KEY_0407,
                 "label": "YubiKey 0407",
-                "public_key": "ssh-ed25519-sk AAAAC3NzaC1lZDI1NTE5AAAAIFIXTURE0407 ssh:ntw",
+                "public_key": _PUBLIC_0407,
             },
         ],
         "routes": [

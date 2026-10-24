@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, final
 
 from privilege_protocol import PublicKey
 from privilege_ssh import HostEnrollment
+from seat_policy import public_identity
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -22,7 +23,7 @@ _MACHINE_ID = re.compile(r"[a-z][a-z0-9-]{0,62}\Z")
 _LABEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9 ._-]{0,79}\Z")
 _FINGERPRINT = re.compile(r"SHA256:[A-Za-z0-9+/]{43}\Z")
 _SSH_SK_PUBLIC_KEY = re.compile(
-    r"ssh-ed25519-sk [A-Za-z0-9+/=]{16,}(?: [ -~]{1,120})?\Z"
+    r"sk-(?:ssh-ed25519|ecdsa-sha2-nistp256)@openssh\.com [A-Za-z0-9+/=]{16,}\Z"
 )
 
 type JsonValue = bool | int | str | list[JsonValue] | dict[str, JsonValue] | None
@@ -263,6 +264,8 @@ class PrivilegeEnrollment:
                 port=route.port,
                 public_key=route.host_public_key,
                 identity_file=identity_file,
+                identity_public_key=key.public_key,
+                identity_fingerprint=key.fingerprint,
             )
         except ValueError as error:
             raise EnrollmentError("enrolled SSH host is invalid") from error
@@ -355,6 +358,12 @@ def _key(value: JsonValue) -> KeyEnrollment:
     public_key = _string(document["public_key"], "key public key")
     if _SSH_SK_PUBLIC_KEY.fullmatch(public_key) is None:
         raise EnrollmentError("key public key must be an SSH Ed25519 security-key public key")
+    try:
+        _, derived_fingerprint, _ = public_identity(public_key, security_key=True)
+    except ValueError as error:
+        raise EnrollmentError("key public key is malformed") from error
+    if fingerprint != derived_fingerprint:
+        raise EnrollmentError("key fingerprint does not match its public key")
     return KeyEnrollment(
         fingerprint=fingerprint,
         label=_safe_label(document["label"], "key label"),
@@ -400,6 +409,8 @@ def _route(
             port=port,
             public_key=host_public_key,
             identity_file=identity_files[selected[0]],
+            identity_public_key=keys[selected[0]].public_key,
+            identity_fingerprint=keys[selected[0]].fingerprint,
         )
     except ValueError as error:
         raise EnrollmentError("route host is invalid") from error

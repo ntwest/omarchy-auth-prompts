@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import os
 import socket
+import struct
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -81,14 +84,76 @@ class _StalledStarter:
         self.stopped.append(pid)
 
 
-def _enrollment() -> module.HostEnrollment:
+@dataclass
+class _Reaper:
+    calls: list[tuple[module.PrivilegeSshLease, module.ProcessEntry]] = field(default_factory=list)
+
+    def arm(
+        self,
+        *,
+        lease: module.PrivilegeSshLease,
+        owner: module.ProcessEntry,
+        created: object,
+        clock: Callable[[], float],
+        inspector: module.RuntimeInspector,
+        uid: int,
+        starter: module.MasterStarter,
+    ) -> None:
+        self.calls.append((lease, owner))
+
+
+@dataclass
+class _FailingReaper:
+    def arm(
+        self,
+        *,
+        lease: module.PrivilegeSshLease,
+        owner: module.ProcessEntry,
+        created: object,
+        clock: Callable[[], float],
+        inspector: module.RuntimeInspector,
+        uid: int,
+        starter: module.MasterStarter,
+    ) -> None:
+        raise module.PrivilegeSshError("injected deadline reaper failure")
+
+
+def _enrollment(
+    identity_file: Path = Path("/home/ntw/.ssh/id_ed25519_sk_privilege_basement"),
+) -> module.HostEnrollment:
+    identity_public_key, identity_fingerprint = _security_key_public(1)
     return module.HostEnrollment(
         host_id="basement",
         address="100.64.0.12",
         port=22,
         public_key="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFIXTUREKEYFORTESTINGONLY1234567890 basement",
-        identity_file=Path("/home/ntw/.ssh/id_ed25519_sk_privilege_basement"),
+        identity_file=identity_file,
+        identity_public_key=identity_public_key,
+        identity_fingerprint=identity_fingerprint,
     )
+
+
+def _security_key_public(seed: int) -> tuple[str, str]:
+    kind = b"sk-ssh-ed25519@openssh.com"
+    blob = b"".join(
+        (
+            struct.pack(">I", len(kind)),
+            kind,
+            struct.pack(">I", 32),
+            bytes((seed,)) * 32,
+            struct.pack(">I", 4),
+            b"ssh:",
+        )
+    )
+    public_key = f"{kind.decode('ascii')} {base64.b64encode(blob).decode('ascii')}"
+    fingerprint = "SHA256:" + base64.b64encode(hashlib.sha256(blob).digest()).decode("ascii").rstrip("=")
+    return public_key, fingerprint
+
+
+def _security_key_handle(tmp_path: Path) -> Path:
+    from test_sshkey import ED25519_SK, write_sk
+
+    return write_sk(tmp_path / "source-handle", ED25519_SK, 0x05)
 
 
 def _lease(clock: _Clock) -> module.PrivilegeSshLease:
@@ -107,6 +172,7 @@ def _live_runtime(lease: module.PrivilegeSshLease) -> _Runtime:
             paths.root: module.RuntimeEntry("directory", 1000, 0o700, 1, 10),
             paths.config: module.RuntimeEntry("regular", 1000, 0o600, 1, 11),
             paths.known_hosts: module.RuntimeEntry("regular", 1000, 0o600, 1, 12),
+            paths.identity: module.RuntimeEntry("regular", 1000, 0o600, 1, 14),
             paths.control: module.RuntimeEntry("socket", 1000, 0o600, 1, 13),
         },
         processes={4242: module.ProcessEntry(pid=4242, start_time=99, uid=1000)},
@@ -175,6 +241,7 @@ def test_private_runtime_validation_requires_owned_private_files_and_socket() ->
             paths.root: module.RuntimeEntry("directory", 1000, 0o700, 1, 10),
             paths.config: module.RuntimeEntry("regular", 1000, 0o600, 1, 11),
             paths.known_hosts: module.RuntimeEntry("regular", 1000, 0o600, 1, 12),
+            paths.identity: module.RuntimeEntry("regular", 1000, 0o600, 1, 14),
             paths.control: module.RuntimeEntry("socket", 1000, 0o600, 1, 13),
         },
         processes={},
@@ -256,7 +323,7 @@ def test_master_argv_is_separate_finite_and_has_no_agent_forwarding() -> None:
         "ProxyJump=none",
         "IdentityAgent=none",
         "IdentitiesOnly=yes",
-        "IdentityFile=/home/ntw/.ssh/id_ed25519_sk_privilege_basement",
+        "IdentityFile=/run/user/1000/omarchy-privilege/ssh-main/identity",
         "BatchMode=no",
     ):
         assert option in argv
@@ -395,6 +462,8 @@ def test_host_or_command_injection_is_refused_before_control_check() -> None:
             port=22,
             public_key="ssh-ed25519 key",
             identity_file=Path("/home/ntw/.ssh/id_ed25519_sk_privilege_basement"),
+            identity_public_key=_security_key_public(1)[0],
+            identity_fingerprint=_security_key_public(1)[1],
         )
     with pytest.raises(module.PrivilegeSshError):
         module.execute_passenger(
@@ -419,11 +488,12 @@ def test_open_master_creates_a_private_runtime_and_forces_contextual_askpass(
     paths = module.PrivilegeSshPaths.for_runtime(runtime_parent / "privilege-master")
     lease = module.PrivilegeSshLease.open(
         paths=paths,
-        host=_enrollment(),
+        host=_enrollment(_security_key_handle(tmp_path)),
         now=1_000.0,
         lifetime_seconds=600,
     )
     starter = _SocketStarter(paths.control)
+    reaper = _Reaper()
 
     bound = module.open_master(
         lease=lease,
@@ -439,13 +509,14 @@ def test_open_master_creates_a_private_runtime_and_forces_contextual_askpass(
             "LANG": "C",
         },
         sleep=lambda _seconds: None,
+        reaper=reaper,
     )
     assert starter.listener is not None
     try:
         assert bound.owner is not None
         assert bound.owner.pid == os.getpid()
         assert paths.config.read_text(encoding="utf-8") == module.render_config(lease)
-        assert paths.known_hosts.read_text(encoding="utf-8") == module.render_known_hosts(_enrollment())
+        assert paths.known_hosts.read_text(encoding="utf-8") == module.render_known_hosts(lease.host)
         assert paths.root.stat().st_mode & 0o777 == 0o700
         assert paths.config.stat().st_mode & 0o777 == 0o600
         assert paths.known_hosts.stat().st_mode & 0o777 == 0o600
@@ -455,6 +526,7 @@ def test_open_master_creates_a_private_runtime_and_forces_contextual_askpass(
         assert environment["SSH_ASKPASS_REQUIRE"] == "force"
         assert environment["SSH_ASKPASS"] == "/home/ntw/.local/bin/omarchy-ssh-askpass"
         assert "SSH_AUTH_SOCK" not in environment
+        assert reaper.calls == [(bound, bound.owner)]
     finally:
         starter.listener.close()
 
@@ -466,7 +538,7 @@ def test_open_master_refuses_a_missing_contextual_askpass_before_start(tmp_path:
     paths = module.PrivilegeSshPaths.for_runtime(runtime_parent / "privilege-master")
     lease = module.PrivilegeSshLease.open(
         paths=paths,
-        host=_enrollment(),
+        host=_enrollment(_security_key_handle(tmp_path)),
         now=1_000.0,
         lifetime_seconds=600,
     )
@@ -494,7 +566,7 @@ def test_open_master_refuses_an_expired_lease_before_creating_runtime(tmp_path: 
     paths = module.PrivilegeSshPaths.for_runtime(runtime_parent / "privilege-master")
     lease = module.PrivilegeSshLease.open(
         paths=paths,
-        host=_enrollment(),
+        host=_enrollment(_security_key_handle(tmp_path)),
         now=1_000.0,
         lifetime_seconds=600,
     )
@@ -522,7 +594,7 @@ def test_open_master_stops_a_master_that_never_creates_the_private_socket(tmp_pa
     paths = module.PrivilegeSshPaths.for_runtime(runtime_parent / "privilege-master")
     lease = module.PrivilegeSshLease.open(
         paths=paths,
-        host=_enrollment(),
+        host=_enrollment(_security_key_handle(tmp_path)),
         now=1_000.0,
         lifetime_seconds=600,
     )
@@ -544,3 +616,196 @@ def test_open_master_stops_a_master_that_never_creates_the_private_socket(tmp_pa
 
     assert starter.stopped == [os.getpid()]
     assert not paths.control.exists()
+
+
+def test_open_master_stops_when_the_lease_expires_during_startup(tmp_path: Path) -> None:
+    runtime_parent = tmp_path / "runtime"
+    runtime_parent.mkdir(mode=0o700)
+    runtime_parent.chmod(0o700)
+    paths = module.PrivilegeSshPaths.for_runtime(runtime_parent / "privilege-master")
+    lease = module.PrivilegeSshLease.open(
+        paths=paths,
+        host=_enrollment(_security_key_handle(tmp_path)),
+        now=1_000.0,
+        lifetime_seconds=1,
+    )
+    clock_values = iter((1_000.0, 1_001.0))
+    starter = _StalledStarter()
+
+    with pytest.raises(module.ColdPrivilegeConnection):
+        module.open_master(
+            lease=lease,
+            clock=lambda: next(clock_values),
+            inspector=module.LocalRuntimeInspector(),
+            uid=os.getuid(),
+            starter=starter,
+            ssh="/usr/bin/ssh",
+            environment={"SSH_ASKPASS": "/home/ntw/.local/bin/omarchy-ssh-askpass"},
+            sleep=lambda _seconds: None,
+        )
+
+    assert starter.stopped == [os.getpid()]
+
+
+def test_expiry_stops_only_the_still_bound_control_master() -> None:
+    clock = _Clock(value=1_000.0)
+    lease, runtime = _bound_lease(clock)
+    clock.value = 1_600.0
+    starter = _StalledStarter()
+
+    assert module.stop_expired_master(
+        lease=lease,
+        clock=clock.monotonic,
+        inspector=runtime,
+        uid=1000,
+        starter=starter,
+    )
+    assert starter.stopped == [4242]
+
+    runtime.processes[4242] = module.ProcessEntry(pid=4242, start_time=100, uid=1000)
+    assert not module.stop_expired_master(
+        lease=lease,
+        clock=clock.monotonic,
+        inspector=runtime,
+        uid=1000,
+        starter=starter,
+    )
+    assert starter.stopped == [4242]
+
+
+def test_master_startup_failure_stops_the_bound_master_when_deadline_reaper_fails(
+    tmp_path: Path,
+) -> None:
+    runtime_parent = tmp_path / "runtime"
+    runtime_parent.mkdir(mode=0o700)
+    runtime_parent.chmod(0o700)
+    paths = module.PrivilegeSshPaths.for_runtime(runtime_parent / "privilege-master")
+    lease = module.PrivilegeSshLease.open(
+        paths=paths,
+        host=_enrollment(_security_key_handle(tmp_path)),
+        now=1_000.0,
+        lifetime_seconds=600,
+    )
+    starter = _SocketStarter(paths.control)
+
+    with pytest.raises(module.ColdPrivilegeConnection):
+        module.open_master(
+            lease=lease,
+            clock=lambda: 1_000.0,
+            inspector=module.LocalRuntimeInspector(),
+            uid=os.getuid(),
+            starter=starter,
+            ssh="/usr/bin/ssh",
+            environment={"SSH_ASKPASS": "/home/ntw/.local/bin/omarchy-ssh-askpass"},
+            sleep=lambda _seconds: None,
+            reaper=_FailingReaper(),
+        )
+
+    assert starter.stopped == [os.getpid()]
+    assert not paths.config.exists()
+    assert not paths.root.exists()
+    assert starter.listener is not None
+    starter.listener.close()
+
+
+def test_runtime_uses_a_verified_immutable_security_key_snapshot(tmp_path: Path) -> None:
+    from test_sshkey import ED25519_SK, write_sk
+
+    source = write_sk(tmp_path / "source-handle", ED25519_SK, 0x05)
+    public_key, fingerprint = _security_key_public(1)
+    host = module.HostEnrollment(
+        host_id="basement",
+        address="100.64.0.12",
+        port=22,
+        public_key="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFIXTUREKEYFORTESTINGONLY1234567890 basement",
+        identity_file=source,
+        identity_public_key=public_key,
+        identity_fingerprint=fingerprint,
+    )
+    runtime_parent = tmp_path / "runtime"
+    runtime_parent.mkdir(mode=0o700)
+    runtime_parent.chmod(0o700)
+    paths = module.PrivilegeSshPaths.for_runtime(runtime_parent / "privilege-master")
+
+    module.create_private_runtime(paths=paths, host=host, uid=os.getuid())
+
+    assert paths.identity.read_bytes() == source.read_bytes()
+    assert paths.identity.stat().st_mode & 0o777 == 0o600
+    lease = module.PrivilegeSshLease.open(
+        paths=paths,
+        host=host,
+        now=1_000.0,
+        lifetime_seconds=600,
+    )
+    assert f"IdentityFile={paths.identity}" in module.master_argv(lease=lease, ssh="/usr/bin/ssh")
+
+
+def test_runtime_rejects_a_mismatched_identity_before_retaining_any_runtime_file(
+    tmp_path: Path,
+) -> None:
+    from test_sshkey import ED25519_SK, write_sk
+
+    source = write_sk(tmp_path / "source-handle", ED25519_SK, 0x05)
+    public_key, fingerprint = _security_key_public(2)
+    host = module.HostEnrollment(
+        host_id="basement",
+        address="100.64.0.12",
+        port=22,
+        public_key="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFIXTUREKEYFORTESTINGONLY1234567890 basement",
+        identity_file=source,
+        identity_public_key=public_key,
+        identity_fingerprint=fingerprint,
+    )
+    runtime_parent = tmp_path / "runtime"
+    runtime_parent.mkdir(mode=0o700)
+    runtime_parent.chmod(0o700)
+    paths = module.PrivilegeSshPaths.for_runtime(runtime_parent / "privilege-master")
+
+    with pytest.raises(module.PrivilegeSshError):
+        module.create_private_runtime(paths=paths, host=host, uid=os.getuid())
+
+    assert not paths.root.exists()
+
+
+def test_runtime_creation_failure_removes_only_its_partial_runtime(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runtime_parent = tmp_path / "runtime"
+    runtime_parent.mkdir(mode=0o700)
+    runtime_parent.chmod(0o700)
+    paths = module.PrivilegeSshPaths.for_runtime(runtime_parent / "privilege-master")
+
+    def fail_known_hosts(_host: module.HostEnrollment) -> str:
+        raise module.PrivilegeSshError("injected known-host rendering failure")
+
+    monkeypatch.setattr(module, "render_known_hosts", fail_known_hosts)
+    with pytest.raises(module.PrivilegeSshError):
+        module.create_private_runtime(
+            paths=paths,
+            host=_enrollment(_security_key_handle(tmp_path)),
+            uid=os.getuid(),
+        )
+
+    assert not paths.root.exists()
+
+
+def test_runtime_write_failure_removes_the_partially_created_identity_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runtime_parent = tmp_path / "runtime"
+    runtime_parent.mkdir(mode=0o700)
+    runtime_parent.chmod(0o700)
+    paths = module.PrivilegeSshPaths.for_runtime(runtime_parent / "privilege-master")
+
+    def fail_write(_descriptor: int, _contents: bytes) -> int:
+        raise OSError("injected write failure")
+
+    monkeypatch.setattr(module.os, "write", fail_write)
+    with pytest.raises(module.PrivilegeSshError):
+        module.create_private_runtime(
+            paths=paths,
+            host=_enrollment(_security_key_handle(tmp_path)),
+            uid=os.getuid(),
+        )
+
+    assert not paths.root.exists()
