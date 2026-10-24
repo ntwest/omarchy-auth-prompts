@@ -28,6 +28,12 @@ static_assert(!std::is_invocable_v<decltype(&privilege::Launcher::commit_job),
                                    privilege::Launcher &, privilege::OwnedJob &,
                                    const privilege::ApprovalReceipt &, ThrowingObserver>);
 
+template <typename T>
+concept PublicCommitNoticeSender =
+    requires(T &handoff, const privilege::RequestId &job) { handoff.send_committed(job); };
+static_assert(!PublicCommitNoticeSender<privilege::ProcessHandoff>);
+static_assert(std::is_trivially_copyable_v<privilege::DurableCommitNotice>);
+
 namespace {
 auto check(const bool condition, const std::string_view name) -> bool {
     if (!condition) {

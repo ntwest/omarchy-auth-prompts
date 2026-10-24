@@ -91,6 +91,7 @@ static_assert(std::is_trivially_copyable_v<DeathReport>);
 
 using DeathProcesses = privilege::ProcessHandoffReport;
 static_assert(std::is_trivially_copyable_v<DeathProcesses>);
+static_assert(std::is_trivially_copyable_v<privilege::DurableCommitNotice>);
 
 class Descriptor final {
   public:
@@ -1791,31 +1792,35 @@ auto seat_death_probe() -> int {
     return initially_live && delivered && observed && !sources->live() ? 0 : 1;
 }
 
-auto watch_commit_then_end_seat(privilege::OutcomeStore &outcomes,
-                                const privilege::RequestId &request_id, const int command,
-                                const int report) -> void {
-    // The fork inherits the store's locked open file description. Reopening
-    // this directory would conflict with the parent's exclusive flock.
+auto watch_commit_then_end_seat(const int notice_socket, const privilege::RequestId &request_id,
+                                const int command, const int report) -> void {
     (void)::close(marker_descriptor);
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{12};
-    while (std::chrono::steady_clock::now() < deadline) {
-        const auto current = outcomes.query(request_id);
-        if (!current.has_value()) {
-            _exit(78);
-        }
-        if (std::holds_alternative<privilege::Committed>(current->outcome)) {
-            constexpr char death{'S'};
-            constexpr char observed{'C'};
-            const bool delivered =
-                ::write(command, &death, 1U) == 1 && ::write(report, &observed, 1U) == 1;
-            _exit(delivered ? 0 : 79);
-        }
-        if (std::holds_alternative<privilege::Finished>(current->outcome)) {
-            _exit(80);
-        }
-        (void)::poll(nullptr, 0U, 10);
+    struct pollfd ready{.fd = notice_socket, .events = POLLIN, .revents = 0};
+    if (::poll(&ready, 1U, 12'000) <= 0 ||
+        (static_cast<unsigned int>(ready.revents) & static_cast<unsigned int>(POLLIN)) == 0U) {
+        _exit(78);
     }
-    _exit(81);
+    auto processes = receive_death_processes(notice_socket);
+    if (!processes.has_value() || processes->report.job.value != request_id.value ||
+        !pidfd_names_process(processes->parent.get(), processes->report.parent) ||
+        !pidfd_names_process(processes->child.get(), processes->report.child)) {
+        _exit(79);
+    }
+    ready.revents = 0;
+    if (::poll(&ready, 1U, 12'000) <= 0 ||
+        (static_cast<unsigned int>(ready.revents) & static_cast<unsigned int>(POLLIN)) == 0U) {
+        _exit(80);
+    }
+    privilege::DurableCommitNotice notice{};
+    const auto count = ::recv(notice_socket, &notice, sizeof(notice), MSG_DONTWAIT);
+    if (std::cmp_not_equal(count, sizeof(notice)) || notice.job.value != request_id.value ||
+        notice.tag != privilege::durable_commit_notice_tag) {
+        _exit(81);
+    }
+    constexpr char death{'S'};
+    constexpr char observed{'C'};
+    const bool delivered = ::write(command, &death, 1U) == 1 && ::write(report, &observed, 1U) == 1;
+    _exit(delivered ? 0 : 82);
 }
 
 auto log_postcommit_failure(const bool result_ok, const bool watcher_ok, const bool controller_ok,
@@ -1829,9 +1834,9 @@ auto log_postcommit_failure(const bool result_ok, const bool watcher_ok, const b
               << " controller_status=" << controller_status.value_or(-1) << '\n';
 }
 
-auto run_postcommit_seat_death(privilege::Launcher &launcher, privilege::OutcomeStore &outcomes,
-                               const privilege::Route &route, const privilege::Scope &scope,
-                               const privilege::ByteView public_key) -> bool {
+auto run_postcommit_seat_death(privilege::Launcher &launcher, const privilege::Route &route,
+                               const privilege::Scope &scope, const privilege::ByteView public_key)
+    -> bool {
     auto controller = start_root_loss_controller(RootLossEvent::seat_death);
     if (!controller.has_value()) {
         return false;
@@ -1858,16 +1863,34 @@ auto run_postcommit_seat_death(privilege::Launcher &launcher, privilege::Outcome
         }
         Descriptor const report_read{reports[0]};
         Descriptor report_write{reports[1]};
+        std::array<int, 2> notices{};
+        if (::socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, notices.data()) != 0) {
+            (void)trigger_root_loss_controller(*controller, 'S');
+            return false;
+        }
+        Descriptor notice_receiver{notices[0]};
+        Descriptor notice_sender{notices[1]};
         // Fork before attaching the target turn so the watcher cannot retain it.
         const auto watcher = ::fork();
         if (watcher == 0) {
             (void)::close(report_read.get());
-            watch_commit_then_end_seat(outcomes, job->job.request_id, controller->command.get(),
-                                       report_write.get());
+            notice_sender.reset();
+            watch_commit_then_end_seat(notice_receiver.get(), job->job.request_id,
+                                       controller->command.get(), report_write.get());
         }
+        notice_receiver.reset();
         report_write.reset();
         controller->command.reset();
         if (watcher <= 0) {
+            (void)wait_for_death_worker(controller->process);
+            controller->process = -1;
+            return false;
+        }
+        auto handoff = privilege::ProcessHandoff::create(notice_sender.get());
+        notice_sender.reset();
+        if (!handoff.has_value()) {
+            (void)::syscall(SYS_kill, watcher, 9);
+            (void)::waitpid(watcher, nullptr, 0);
             (void)wait_for_death_worker(controller->process);
             controller->process = -1;
             return false;
@@ -1879,7 +1902,7 @@ auto run_postcommit_seat_death(privilege::Launcher &launcher, privilege::Outcome
             controller->process = -1;
             return false;
         }
-        auto result = launcher.commit_job(job->job, job->receipt);
+        auto result = launcher.commit_job(job->job, job->receipt, &*handoff);
         char observed{};
         const bool reported = read_exact(report_read.get(), &observed, 1U) && observed == 'C';
         const auto watcher_status = wait_for_death_worker(watcher);
@@ -1958,7 +1981,7 @@ auto run_selected_mode(const RunMode mode, privilege::Launcher &launcher,
         return run_multiple(launcher, route, scope, public_key) ? 0 : 1;
     case RunMode::seat_death:
         return run_precommit_seat_death(launcher, route, scope, public_key) &&
-                       run_postcommit_seat_death(launcher, outcomes, route, scope, public_key)
+                       run_postcommit_seat_death(launcher, route, scope, public_key)
                    ? 0
                    : 1;
     case RunMode::one_request:

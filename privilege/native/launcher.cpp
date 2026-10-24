@@ -879,6 +879,15 @@ auto ProcessHandoff::send(const RequestId &job, const HeldProcessPair &pair) con
            static_cast<ssize_t>(sizeof(report));
 }
 
+auto ProcessHandoff::send_committed(const RequestId &job) const noexcept -> bool {
+    if (socket_ < 0) {
+        return false;
+    }
+    const DurableCommitNotice notice{.job = job, .tag = durable_commit_notice_tag};
+    return ::send(socket_, &notice, sizeof(notice), MSG_DONTWAIT | MSG_NOSIGNAL) ==
+           static_cast<ssize_t>(sizeof(notice));
+}
+
 auto canonical_wire_boot_identity(const BootIdentity &raw_boot_identity) -> Result<BootIdentity> {
     if (raw_boot_identity.value.size() != 32U) {
         return std::unexpected{Error::invalid_input};
@@ -1193,6 +1202,13 @@ auto Launcher::commit_job(OwnedJob &job, const ApprovalReceipt &receipt,
         job.parent = record->parent;
         job.child = record->child;
         job.state = ExecutionState::committed;
+        if (handoff != nullptr && !handoff->send_committed(job.request_id)) {
+            kill_pidfd(record->child_pidfd.get());
+            kill_pidfd(record->parent_pidfd.get());
+            record->stop_authentication.store(true);
+            record->start_barrier.reset();
+            return impl_->outcomes.query(job.request_id);
+        }
         const char release = 'G';
         if (!write_exact(record->start_barrier.get(), &release, 1U)) {
             kill_pidfd(record->child_pidfd.get());

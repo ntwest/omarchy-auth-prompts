@@ -3,6 +3,7 @@
 #include "types.hpp"
 
 #include <chrono>
+#include <cstdint>
 #include <filesystem>
 #include <memory>
 #include <utility>
@@ -110,6 +111,13 @@ struct ProcessHandoffReport final {
     ProcessIdentity child;
 };
 
+struct DurableCommitNotice final {
+    RequestId job;
+    std::uint32_t tag{};
+};
+
+inline constexpr std::uint32_t durable_commit_notice_tag{0x434d4954U};
+
 // Root-owned local seqpacket channel used only to observe held processes in a proof fixture.
 class ProcessHandoff final {
   public:
@@ -124,7 +132,9 @@ class ProcessHandoff final {
         -> bool;
 
   private:
+    friend class Launcher;
     explicit ProcessHandoff(int socket) noexcept : socket_{socket} {}
+    [[nodiscard]] auto send_committed(const RequestId &job) const noexcept -> bool;
     int socket_;
 };
 
