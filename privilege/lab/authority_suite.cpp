@@ -2161,6 +2161,74 @@ auto service_prepare_proof(privilege::BrokerStatusServer &server, const int peer
     };
 }
 
+auto expired_route_lease_refuses_captured_scope(privilege::Broker &broker, HeldPeer &owner,
+                                                const privilege::Route &route, const int listener)
+    -> bool {
+    const privilege::OpenRequest open{
+        .route_id = route.id,
+        .requested_lifetime = std::chrono::seconds{1},
+        .selected_key = route.selected_key,
+    };
+    if (!broker
+             .handle(owner.peer(), {.operation = privilege::BrokerOperation::open, .payload = open})
+             .has_value()) {
+        return false;
+    }
+    const privilege::LaunchRequest launch{
+        .route_id = route.id,
+        .argv = {bytes(guest_program), bytes("broker-peer")},
+    };
+    const auto launched = broker.handle(
+        owner.peer(), {.operation = privilege::BrokerOperation::launch, .payload = launch});
+    const auto *const scope =
+        launched.has_value() ? std::get_if<privilege::Scope>(&*launched) : nullptr;
+    if (scope == nullptr) {
+        return false;
+    }
+    ScopeGuard const scope_guard{*scope, false};
+    auto captured = receive_broker_peer(listener);
+    if (!captured.has_value()) {
+        return false;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds{1'200});
+    const auto classification = privilege::classify_caller(captured->second);
+    const auto active_scope = broker.active_scope_for_remote_peer_internal(captured->second);
+    return classification.has_value() &&
+           classification->disposition == privilege::ScopeDisposition::refuse &&
+           !active_scope.has_value() && active_scope.error() == privilege::Error::denied;
+}
+
+auto broker_expiry_matrix(const privilege::AuthorityInstance &instance, privilege::Route route)
+    -> bool {
+    route.remaining_lifetime = std::chrono::minutes{2};
+    const auto broker_identity = admission_broker_identity();
+    if (!broker_identity.has_value()) {
+        return false;
+    }
+    auto policy = broker_policy(instance, route, 2U, *broker_identity);
+    auto broker = policy.has_value() ? privilege::Broker::create(*policy)
+                                     : privilege::Result<std::unique_ptr<privilege::Broker>>{
+                                           std::unexpected{privilege::Error::denied}};
+    auto owner = held_uid_1000_peer();
+    if (!broker.has_value() || !owner.has_value()) {
+        return false;
+    }
+    (void)::unlink(broker_peer_socket);
+    Descriptor const listener{::socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0)};
+    sockaddr_un address{};
+    address.sun_family = AF_UNIX;
+    std::ranges::copy(std::string_view{broker_peer_socket}, address.sun_path);
+    // INVARIANT: sockaddr_un begins with sa_family_t and broker_peer_socket fits sun_path.
+    const auto *socket_address = reinterpret_cast<const sockaddr *>(&address);
+    if (!listener.valid() || ::bind(listener.get(), socket_address, sizeof(address)) != 0 ||
+        ::chown(broker_peer_socket, 1000U, 1000U) != 0 || ::chmod(broker_peer_socket, 0600) != 0 ||
+        ::listen(listener.get(), 1) != 0 ||
+        !privilege::KernelPeer::enable_capture(listener.get()).has_value()) {
+        return false;
+    }
+    return expired_route_lease_refuses_captured_scope(**broker, *owner, route, listener.get());
+}
+
 auto broker_admission_matrix(const privilege::AuthorityInstance &instance, privilege::Route route,
                              privilege::OutcomeStore &outcomes,
                              const std::filesystem::path &administrator_enrollment) -> bool {
@@ -3603,7 +3671,8 @@ auto run(const std::filesystem::path &image, const std::filesystem::path &enroll
                                                **outcomes, public_key, administrator_enrollment);
     const bool broker_admission =
         mode != RunMode::admission ||
-        broker_admission_matrix(*instance, *route, **outcomes, administrator_enrollment);
+        (broker_expiry_matrix(*instance, *route) &&
+         broker_admission_matrix(*instance, *route, **outcomes, administrator_enrollment));
     const bool broker_rpc =
         mode != RunMode::admission ||
         (broker_admission && broker_route_rpc_matrix(*instance, *route, administrator_enrollment));
