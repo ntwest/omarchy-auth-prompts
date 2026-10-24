@@ -66,6 +66,9 @@ readonly seat_runtime_sources_test="${repository_dir}/tests/native/privilege/sea
 readonly popup_admission_header="${source_dir}/popup_admission.hpp"
 readonly popup_admission="${source_dir}/popup_admission.cpp"
 readonly popup_admission_test="${repository_dir}/tests/native/privilege/popup_admission_test.cpp"
+readonly popup_admission_issuer_header="${source_dir}/popup_admission_issuer.hpp"
+readonly popup_admission_issuer="${source_dir}/popup_admission_issuer.cpp"
+readonly popup_admission_issuer_test="${repository_dir}/tests/native/privilege/popup_admission_issuer_test.cpp"
 readonly seat_popup_service_header="${source_dir}/seat_popup_service.hpp"
 readonly seat_popup_service="${source_dir}/seat_popup_service.cpp"
 readonly seat_popup_service_test="${repository_dir}/tests/native/privilege/seat_popup_service_test.cpp"
@@ -134,6 +137,7 @@ run_format() {
         "${seat_observation_wire_header}" "${seat_observation_wire}" "${seat_observation_wire_test}" \
         "${seat_runtime_sources_header}" "${seat_runtime_sources}" "${seat_runtime_sources_test}" \
         "${popup_admission_header}" "${popup_admission}" "${popup_admission_test}" \
+        "${popup_admission_issuer_header}" "${popup_admission_issuer}" "${popup_admission_issuer_test}" \
         "${seat_popup_service_header}" "${seat_popup_service}" "${seat_popup_service_test}" \
         "${root_popup_reply_endpoint_header}" "${root_popup_reply_endpoint}" "${root_popup_reply_endpoint_test}" \
         "${seat_context_socket_header}" "${seat_context_socket}" "${seat_context_socket_test}" \
@@ -168,6 +172,7 @@ run_lint() {
         "${seat_observation_wire}" "${seat_observation_wire_test}" \
         "${seat_runtime_sources}" "${seat_runtime_sources_test}" \
         "${popup_admission}" "${popup_admission_test}" \
+        "${popup_admission_issuer}" "${popup_admission_issuer_test}" \
         "${seat_popup_service}" "${seat_popup_service_test}" \
         "${root_popup_reply_endpoint}" "${root_popup_reply_endpoint_test}" \
         "${seat_context_socket}" "${seat_context_socket_test}" \
