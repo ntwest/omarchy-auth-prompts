@@ -154,6 +154,9 @@ _LIFECYCLE_CHECKS = frozenset(
         "implicit_authorization_requires_approval",
     }
 )
+_TIMING_CHECKS = frozenset(
+    {"cancel_before_commit_is_not_started", "expiry_before_commit_refuses"}
+)
 _SUITE = re.compile(r"[a-z0-9][a-z0-9-]{0,31}\Z")
 _EVENT_TEXT = re.compile(r"[A-Za-z0-9_.:-]{1,128}\Z")
 _SHA256 = re.compile(r"[0-9a-f]{64}\Z")
@@ -240,6 +243,12 @@ _LIFECYCLE_EVIDENCE_FIELDS = _EVIDENCE_FIELDS | {
     "authority_lifecycle_deny_profile_sha256",
     "authority_lifecycle_implicit_profile_sha256",
 }
+_TIMING_EVIDENCE_FIELDS = _EVIDENCE_FIELDS | {
+    "authority_timing_source_manifest_sha256",
+    "authority_timing_seed_manifest_sha256",
+    "authority_timing_seed_iso_sha256",
+    "authority_timing_public_key_sha256",
+}
 _PROOF_EVIDENCE_HASH_FIELDS = {
     "authority_source_manifest_sha256",
     "authority_seed_manifest_sha256",
@@ -269,6 +278,10 @@ _PROOF_EVIDENCE_HASH_FIELDS = {
     "authority_lifecycle_death_profile_sha256",
     "authority_lifecycle_deny_profile_sha256",
     "authority_lifecycle_implicit_profile_sha256",
+    "authority_timing_source_manifest_sha256",
+    "authority_timing_seed_manifest_sha256",
+    "authority_timing_seed_iso_sha256",
+    "authority_timing_public_key_sha256",
 }
 _SUITE_CHECKS = {
     "bootstrap": _BOOTSTRAP_CHECKS,
@@ -279,6 +292,7 @@ _SUITE_CHECKS = {
     "authority-callbacks": _CALLBACK_CHECKS,
     "authority-admission": _ADMISSION_CHECKS,
     "authority-lifecycle": _LIFECYCLE_CHECKS,
+    "authority-timing": _TIMING_CHECKS,
     "scope": _SCOPE_CHECKS,
     "scope-attacks": _SCOPE_ATTACKS_CHECKS,
 }
@@ -291,6 +305,7 @@ _SUITE_EVIDENCE_FIELDS = {
     "authority-callbacks": _CALLBACK_EVIDENCE_FIELDS,
     "authority-admission": _ADMISSION_EVIDENCE_FIELDS,
     "authority-lifecycle": _LIFECYCLE_EVIDENCE_FIELDS,
+    "authority-timing": _TIMING_EVIDENCE_FIELDS,
     "scope": _SCOPE_EVIDENCE_FIELDS,
     "scope-attacks": _SCOPE_ATTACKS_EVIDENCE_FIELDS,
 }

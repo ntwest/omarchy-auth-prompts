@@ -41,7 +41,7 @@ def test_guest_authority_rule_matches_launchers_stock_pkexec_action() -> None:
     assert 'action.id == "org.freedesktop.policykit.exec"' in authority
     assert 'action.lookup("program") == "/usr/local/libexec/privilege_authority_suite"' in authority
     assert 'return polkit.Result.$policy_result' in authority
-    assert "false|admission|lifecycle-death) printf '%s\\n' AUTH_ADMIN" in guest
+    assert "false|admission|lifecycle-death|timing) printf '%s\\n' AUTH_ADMIN" in guest
     assert 'return ["unix-user:root"]' in authority
 
 
@@ -525,6 +525,17 @@ class LifecycleTransport:
         return self.report
 
 
+class TimingTransport:
+    """Return a saved timing report without starting a guest."""
+
+    def __init__(self, report: Path) -> None:
+        self.report: Path = report
+
+    def run_suite(self, name: str) -> Path:
+        assert name == "authority-timing"
+        return self.report
+
+
 def _fixture_report(path: Path, checks: dict[str, bool]) -> None:
     path.write_text(
         json.dumps(
@@ -860,6 +871,76 @@ def test_lifecycle_seed_closes_over_task4_without_scope_test_binaries() -> None:
         check=True,
         text=True,
     )
+    source = {line.removeprefix("source:") for line in listed.stdout.splitlines() if line.startswith("source:")}
+    seed = {line.removeprefix("seed:") for line in listed.stdout.splitlines() if line.startswith("seed:")}
+    assert {".privilege-build/native/privilege_authority_suite", ".privilege-build/crypto/review18-production/privilege-verify",
+            ".privilege-build/crypto/review17-proof/privilege-sign"} <= source
+    assert {"authority-suite", "policy-suite", "production-verifier", "proof-signer", "sk-dummy.so"} <= seed
+    assert "scope-suite" not in seed
+    assert "outcomes-test" not in seed
+    assert "pair:.privilege-build/crypto/review18-production/privilege-verify|production-verifier" in listed.stdout
+
+
+def test_timing_report_requires_exact_two_native_checks(tmp_path: Path) -> None:
+    """Cancellation and expiry form a separate guest proof with no inferred races."""
+    report = tmp_path / "authority-timing.json"
+    checks = {"cancel_before_commit_is_not_started": True, "expiry_before_commit_refuses": True}
+    _fixture_report(report, checks)
+    contents = json.loads(report.read_text())
+    contents["events"][0]["phase"] = "authority-timing"
+    contents["events"][0]["request_id"] = "authority-timing-v1"
+    for field in ("source_manifest_sha256", "seed_manifest_sha256", "seed_iso_sha256"):
+        contents["evidence"][f"authority_timing_{field}"] = contents["evidence"].pop(f"authority_{field}")
+    contents["evidence"]["authority_timing_public_key_sha256"] = contents["evidence"].pop(
+        "authority_public_key_sha256"
+    )
+    report.write_text(json.dumps(contents))
+    assert PrivilegeVM(TimingTransport(report)).run_suite("authority-timing").passed
+    del contents["checks"]["expiry_before_commit_refuses"]
+    report.write_text(json.dumps(contents))
+    with pytest.raises(ValidationError, match="checks"):
+        PrivilegeVM(TimingTransport(report)).run_suite("authority-timing")
+
+
+def test_timing_fd3_and_source_seed_contract(tmp_path: Path) -> None:
+    """Timing requires two native records and the signer, verifier, and frozen A binary."""
+    repository = Path(__file__).resolve().parent.parent
+    guest = (repository / "privilege/lab/guest-run.sh").read_text()
+    functions = tmp_path / "guest-functions.sh"
+    functions.write_text(guest.split('\ncase "${1:-}" in\n', maxsplit=1)[0])
+    marker_file = tmp_path / "timing-markers"
+    lines = [
+        "OMARCHY_PRIVILEGE_LAB cancel_before_commit_is_not_started passed\n",
+        "OMARCHY_PRIVILEGE_LAB expiry_before_commit_refuses passed\n",
+    ]
+    command = 'source "$1"; lab_relay_native_assertions authority-timing "$2"'
+    marker_file.write_text("".join(lines))
+    accepted = subprocess.run(
+        ["bash", "-c", command, "bash", str(functions), str(marker_file)],
+        capture_output=True, check=False, text=True,
+    )
+    assert accepted.returncode == 0, accepted.stderr
+    assert accepted.stdout.splitlines()[1:] == [
+        "OMARCHY_PRIVILEGE_LAB native_assertion cancel_before_commit_is_not_started passed",
+        "OMARCHY_PRIVILEGE_LAB native_assertion expiry_before_commit_refuses passed",
+    ]
+    for damaged in (lines[1:], [*lines, lines[0]]):
+        marker_file.write_text("".join(damaged))
+        rejected = subprocess.run(
+            ["bash", "-c", command, "bash", str(functions), str(marker_file)],
+            capture_output=True, check=False, text=True,
+        )
+        assert rejected.returncode != 0
+        assert rejected.stdout == ""
+    provenance = repository / "privilege/lab/provenance.sh"
+    listed = subprocess.run(
+        ["bash", "-c", 'source "$1"; printf "source:%s\n" "${timing_input_paths[@]}"; '
+         'printf "seed:%s\n" "${timing_seed_paths[@]}"; '
+         'printf "pair:%s\n" "${timing_stage_pairs[@]}"',
+         "bash", str(provenance)],
+        capture_output=True, check=False, text=True,
+    )
+    assert listed.returncode == 0, listed.stderr
     source = {line.removeprefix("source:") for line in listed.stdout.splitlines() if line.startswith("source:")}
     seed = {line.removeprefix("seed:") for line in listed.stdout.splitlines() if line.startswith("seed:")}
     assert {".privilege-build/native/privilege_authority_suite", ".privilege-build/crypto/review18-production/privilege-verify",

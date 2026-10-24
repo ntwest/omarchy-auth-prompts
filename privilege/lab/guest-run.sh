@@ -187,6 +187,8 @@ bootstrap_from_seed() {
         suite=authority-admission
     elif test -f "$seed_mount/omarchy-privilege-lab-authority-lifecycle"; then
         suite=authority-lifecycle
+    elif test -f "$seed_mount/omarchy-privilege-lab-authority-timing"; then
+        suite=authority-timing
     elif test -f "$seed_mount/omarchy-privilege-lab-authority"; then
         suite=authority
     else
@@ -199,7 +201,7 @@ bootstrap_from_seed() {
         stage_crypto_from_seed "$seed_mount"
     elif [[ $suite == policy ]]; then
         stage_policy_from_seed "$seed_mount"
-    elif [[ $suite == scope || $suite == scope-attacks || $suite == authority || $suite == authority-one || $suite == authority-callbacks || $suite == authority-admission || $suite == authority-lifecycle ]]; then
+    elif [[ $suite == scope || $suite == scope-attacks || $suite == authority || $suite == authority-one || $suite == authority-callbacks || $suite == authority-admission || $suite == authority-lifecycle || $suite == authority-timing ]]; then
         stage_native_from_seed "$suite" "$seed_mount"
     fi
     umount "$seed_mount"
@@ -212,6 +214,8 @@ bootstrap_from_seed() {
         authority_admission
     elif [[ $suite == authority-lifecycle ]]; then
         authority_lifecycle
+    elif [[ $suite == authority-timing ]]; then
+        authority_timing
     elif [[ $suite == scope-attacks ]]; then
         scope_attacks
     else
@@ -220,7 +224,7 @@ bootstrap_from_seed() {
     if [[ $suite == policy ]]; then
         policy_verify_installed
         emit "policy_seed_installed_verified"
-    elif [[ $suite == scope || $suite == scope-attacks || $suite == authority || $suite == authority-one || $suite == authority-callbacks || $suite == authority-admission || $suite == authority-lifecycle ]]; then
+    elif [[ $suite == scope || $suite == scope-attacks || $suite == authority || $suite == authority-one || $suite == authority-callbacks || $suite == authority-admission || $suite == authority-lifecycle || $suite == authority-timing ]]; then
         native_verify_installed "$suite"
         emit "${suite//-/_}_seed_installed_reverified"
     fi
@@ -232,11 +236,11 @@ bootstrap_from_seed() {
 stage_native_from_seed() {
     local suite=$1 seed_mount=$2 source_manifest_hash seed_manifest_hash
     local expected_lines=3
-    [[ $suite == scope || $suite == scope-attacks || $suite == authority || $suite == authority-one || $suite == authority-callbacks || $suite == authority-admission || $suite == authority-lifecycle ]]
+    [[ $suite == scope || $suite == scope-attacks || $suite == authority || $suite == authority-one || $suite == authority-callbacks || $suite == authority-admission || $suite == authority-lifecycle || $suite == authority-timing ]]
     if [[ $suite == scope-attacks ]]; then expected_lines=2; fi
     if [[ $suite == authority || $suite == authority-one ]]; then expected_lines=17; fi
     if [[ $suite == authority-admission ]]; then expected_lines=5; fi
-    if [[ $suite == authority-lifecycle ]]; then expected_lines=15; fi
+    if [[ $suite == authority-lifecycle || $suite == authority-timing ]]; then expected_lines=15; fi
     test "$(wc -l <"$seed_mount/$suite-seed.sha256")" -eq "$expected_lines"
     (cd "$seed_mount" && sha256sum --check --status "$suite-seed.sha256")
     test "$(sha256sum "$0" | awk '{print $1}')" = "$(sha256sum "$seed_mount/guest-run.sh" | awk '{print $1}')"
@@ -255,7 +259,7 @@ stage_native_from_seed() {
         install --directory --mode 0700 /var/lib/omarchy-privilege-lab
         install --owner root --group root --mode 0600 "$seed_mount/admission-public-blob" \
             /var/lib/omarchy-privilege-lab/admission-public-blob
-    elif [[ $suite == authority-lifecycle ]]; then
+    elif [[ $suite == authority-lifecycle || $suite == authority-timing ]]; then
         install --mode 0755 "$seed_mount/authority-suite" /usr/local/libexec/privilege_authority_suite
         install --mode 0755 "$seed_mount/policy-suite" /usr/local/libexec/privilege_policy_suite
         install --directory --mode 0755 /usr/lib/omarchy-privilege
@@ -272,7 +276,7 @@ stage_native_from_seed() {
         install --directory --mode 0755 /usr/lib/omarchy-privilege
         install --mode 0755 "$seed_mount/policy-transition" /usr/lib/omarchy-privilege/policy-transition
     fi
-    if [[ $suite == authority || $suite == authority-one || $suite == authority-lifecycle ]]; then
+    if [[ $suite == authority || $suite == authority-one || $suite == authority-lifecycle || $suite == authority-timing ]]; then
         local proof_root=/var/lib/omarchy-privilege-lab/crypto
         install --directory --mode 0755 /usr/libexec/omarchy-privilege
         install --owner root --group root --mode 0755 "$seed_mount/production-verifier" \
@@ -307,7 +311,7 @@ native_verify_installed() {
         names=(guest-run.sh authority-suite callback-suite)
     elif [[ $suite == authority-admission ]]; then
         names=(guest-run.sh authority-suite policy-suite policy-transition admission-public-blob)
-    elif [[ $suite == authority-lifecycle ]]; then
+    elif [[ $suite == authority-lifecycle || $suite == authority-timing ]]; then
         names=(guest-run.sh authority-suite policy-suite policy-transition
             production-verifier production-manifest.json production-artifacts.sha256
             proof-signer proof-manifest.json proof-artifacts.sha256
@@ -502,6 +506,13 @@ authority_lifecycle() {
     emit "authority-lifecycle passed"
 }
 
+authority_timing() {
+    authority_fake_key authority-timing
+    authority true timing
+    (cd /var/lib/omarchy-privilege-lab/crypto && sha256sum --check --status key-inputs.sha256)
+    emit "authority-timing passed"
+}
+
 run_lifecycle_phases() {
     authority true lifecycle-death || return 1
     systemctl reset-failed polkit.service || return 1
@@ -512,7 +523,7 @@ run_lifecycle_phases() {
 
 authority_policy_result() {
     case $1 in
-        false|admission|lifecycle-death) printf '%s\n' AUTH_ADMIN ;;
+        false|admission|lifecycle-death|timing) printf '%s\n' AUTH_ADMIN ;;
         lifecycle-deny) printf '%s\n' NO ;;
         lifecycle-implicit) printf '%s\n' YES ;;
         *) return 1 ;;
@@ -531,7 +542,7 @@ lifecycle_queue_turn_ready() {
     local path=$1 phase=$2 expected_uid=$3
     [[ $expected_uid =~ ^[0-9]+$ ]] || return 1
     case $phase in
-        false|admission|lifecycle-death)
+        false|admission|lifecycle-death|timing)
             test ! -e "$path" && test ! -L "$path"
             ;;
         lifecycle-deny|lifecycle-implicit)
@@ -592,6 +603,9 @@ lab_relay_native_assertions() {
         lifecycle-death) checks=(agent_death_has_no_fallback) ;;
         lifecycle-deny) checks=(native_denial_preserved) ;;
         lifecycle-implicit) checks=(implicit_authorization_requires_approval) ;;
+        authority-timing)
+            checks=(cancel_before_commit_is_not_started expiry_before_commit_refuses)
+            ;;
         authority-one)
             checks=(
                 root_sender_subject_uid_accepted real_uid_and_environment command_cwd_is_root
@@ -796,6 +810,7 @@ PY
     if [[ $one_request == true ]]; then run_mode=run-one; fi
     if [[ $admission == admission ]]; then run_mode=run-admission; fi
     if [[ $lifecycle_phase == lifecycle-* ]]; then run_mode="run-$lifecycle_phase"; fi
+    if [[ $lifecycle_phase == timing ]]; then run_mode=run-timing; fi
     marker_file=$(mktemp /run/omarchy-privilege-lab/authority-markers.XXXXXXXX)
     test "$(stat -c '%u:%a' "$marker_file")" = 0:600
     exec 3<>"$marker_file"
@@ -819,6 +834,7 @@ PY
     if [[ $one_request == true ]]; then marker_suite=authority-one; fi
     if [[ $admission == admission ]]; then marker_suite=authority-admission; fi
     if [[ $lifecycle_phase == lifecycle-* ]]; then marker_suite=$lifecycle_phase; fi
+    if [[ $lifecycle_phase == timing ]]; then marker_suite=authority-timing; fi
     if ! lab_relay_native_assertions "$marker_suite" /proc/self/fd/3; then
         exec 3>&-
         printf '%s native FD3 marker channel was incomplete or malformed\n' "$marker_suite" >&2
@@ -832,6 +848,8 @@ PY
     wait "$listener_pid" || true
     if [[ $lifecycle_phase == lifecycle-* ]]; then
         emit "authority_lifecycle_${lifecycle_phase#lifecycle-}_phase_passed"
+    elif [[ $lifecycle_phase == timing ]]; then
+        :
     elif [[ $admission == admission ]]; then
         test "$(sha256sum "$public_blob" | awk '{print $1}')" = "$(awk '$2 == "admission-public-blob" { print $1 }' /run/omarchy-privilege-lab-authority-admission-seed.sha256)"
         emit "authority-admission passed"
