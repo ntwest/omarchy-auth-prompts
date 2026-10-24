@@ -1237,7 +1237,7 @@ auto broker_policy(const privilege::AuthorityInstance &instance,
             .seat_broker = broker_identity,
             .allowed_keys = {route.selected_key},
             .caller_uids = {1000U},
-            .administrator_uids = {1000U},
+            .administrator_uids = {0U, 1000U},
         });
     }
     return privilege::RootPolicy::create({
@@ -1491,7 +1491,7 @@ auto v2_onward_lifecycle(privilege::Launcher &launcher,
         .seat_broker = enrolled_broker(),
         .allowed_keys = {route.selected_key},
         .caller_uids = {1000U},
-        .administrator_uids = {1000U},
+        .administrator_uids = {0U, 1000U},
     };
     const auto policy = privilege::RootPolicy::create({
         .boot_identity = instance.broker_boot_identity,
@@ -1610,7 +1610,7 @@ auto v2_onward_lifecycle(privilege::Launcher &launcher,
             << R"json(","seat_broker":")json" << broker_key << R"json(","selected_key":")json"
             << wire_text(route.selected_key.value) << R"json(","allowed_keys":[")json"
             << wire_text(route.selected_key.value)
-            << R"json("],"caller_uids":[1000],"administrator_uids":[1000],"route_seconds":600})json";
+            << R"json("],"caller_uids":[1000],"administrator_uids":[0,1000],"route_seconds":600})json";
     }
     output << R"json(]})json" << '\n';
     output.close();
