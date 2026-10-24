@@ -80,6 +80,8 @@ _SCOPE_CHECKS = frozenset(
         "reparented_descendant_remains_remote",
         "explicit_closure_restores_local",
         "broker_unavailable_never_falls_back",
+        "requester_submission_ledger",
+        "requester_status_proof",
     }
 ) | _OUTCOME_CHECKS
 _SCOPE_ATTACKS_CHECKS = frozenset(
