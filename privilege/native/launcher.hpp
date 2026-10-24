@@ -28,6 +28,7 @@ class VerifiedRequestOwner final {
   private:
     friend class Broker;
     friend class Launcher;
+    friend class OutcomeStore;
     explicit VerifiedRequestOwner(RequestOwner owner) : owner_{std::move(owner)} {}
 
     RequestOwner owner_;

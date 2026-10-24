@@ -1,4 +1,5 @@
 #include "outcomes.hpp"
+#include "launcher.hpp"
 #include "types.hpp"
 
 #include <algorithm>
@@ -477,19 +478,20 @@ auto OutcomeStore::record_prepared(const RequestId &id) -> Result<void> {
     return inserted ? Result<void>{} : Result<void>{std::unexpected{Error::unavailable}};
 }
 
-auto OutcomeStore::record_prepared(const RequestId &id, const RequestOwner &owner) -> Result<void> {
+auto OutcomeStore::record_prepared(const RequestId &id, const VerifiedRequestOwner &owner)
+    -> Result<void> {
     if (!owned_by_current_process()) {
         return std::unexpected{Error::denied};
     }
     if (!valid_id(id)) {
         return std::unexpected{Error::invalid_input};
     }
-    if (!valid_owner(owner)) {
+    if (!valid_owner(owner.owner_)) {
         return std::unexpected{Error::denied};
     }
     const std::scoped_lock lock{mutex_};
-    const auto written =
-        write_record(directory_descriptor_, Record{.id = id, .owner = owner}, Publication::create);
+    const auto written = write_record(directory_descriptor_,
+                                      Record{.id = id, .owner = owner.owner_}, Publication::create);
     if (!written.has_value()) {
         return std::unexpected{written.error()};
     }

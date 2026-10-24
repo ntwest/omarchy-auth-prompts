@@ -1,3 +1,4 @@
+#include "launcher.hpp"
 #include "outcomes.hpp"
 #include "types.hpp"
 
@@ -26,6 +27,7 @@
 #include <sys/wait.h>
 #include <system_error>
 #include <thread>
+#include <type_traits>
 #include <unistd.h>
 #include <utility>
 #include <variant>
@@ -33,6 +35,15 @@
 namespace privilege = omarchy::privilege;
 
 namespace {
+
+template <typename Store>
+concept accepts_raw_request_owner =
+    requires(Store &store, const privilege::RequestId &id, const privilege::RequestOwner &owner) {
+        store.record_prepared(id, owner);
+    };
+
+static_assert(!accepts_raw_request_owner<privilege::OutcomeStore>);
+static_assert(!std::is_constructible_v<privilege::VerifiedRequestOwner, privilege::RequestOwner>);
 
 constexpr int marker_descriptor{3};
 
@@ -122,28 +133,6 @@ auto emit(const std::string_view name) -> void {
     privilege::RequestId id{};
     id.value.front() = static_cast<std::byte>(first);
     return id;
-}
-
-[[nodiscard]] auto owner_for(const privilege::RequestId &scope_id) -> privilege::RequestOwner {
-    return {
-        .route_id = {.value = {std::byte{0x19}}},
-        .scope_id = scope_id,
-        .scope_cgroup = 7U,
-        .requester_broker = {.pinned_key = {std::byte{'r'}, std::byte{'e'}, std::byte{'q'}}},
-        .caller_uid = 1000U,
-        .original_caller = {.uid = 1000U, .pid = 42, .start_identity = 99U},
-    };
-}
-
-[[nodiscard]] auto same_owner(const privilege::RequestOwner &left,
-                              const privilege::RequestOwner &right) -> bool {
-    return left.route_id.value == right.route_id.value &&
-           left.scope_id.value == right.scope_id.value && left.scope_cgroup == right.scope_cgroup &&
-           left.requester_broker.pinned_key == right.requester_broker.pinned_key &&
-           left.caller_uid == right.caller_uid &&
-           left.original_caller.uid == right.original_caller.uid &&
-           left.original_caller.pid == right.original_caller.pid &&
-           left.original_caller.start_identity == right.original_caller.start_identity;
 }
 
 [[nodiscard]] auto outcome_file_name(const privilege::RequestId &id) -> std::string {
@@ -675,24 +664,19 @@ enum class CrashStage { prepared, committed, executed };
     if (!store.has_value()) {
         return false;
     }
-    const auto scope_id = request(21U);
-    const auto owner = owner_for(scope_id);
     const auto committed_id = request(22U);
-    if (!(*store)->record_prepared(committed_id, owner).has_value() ||
+    if (!(*store)->record_prepared(committed_id).has_value() ||
         !(*store)->commit(committed_id).has_value() ||
         !(*store)->finish(committed_id, privilege::Exited{.status = 0}).has_value()) {
         return false;
     }
     const auto finished_owner = (*store)->request_owner(committed_id);
     const auto cancelled_id = request(23U);
-    if (!(*store)->record_prepared(cancelled_id, owner).has_value() ||
+    if (!(*store)->record_prepared(cancelled_id).has_value() ||
         !(*store)->cancel(cancelled_id).has_value()) {
         return false;
     }
     const auto cancelled_owner = (*store)->request_owner(cancelled_id);
-    auto wrong_owner = owner;
-    wrong_owner.caller_uid = 1001U;
-    const auto rejected = (*store)->record_prepared(request(24U), wrong_owner);
     const auto old_id = request(25U);
     const auto old_record = old_v1_record(old_id);
     const std::filesystem::path old_path = root / outcome_file_name(old_id);
@@ -711,14 +695,12 @@ enum class CrashStage { prepared, committed, executed };
                                    ? (*reopened)->request_owner(committed_id)
                                    : privilege::Result<std::optional<privilege::RequestOwner>>{
                                          std::unexpected{privilege::Error::unavailable}};
-    return finished_owner.has_value() && finished_owner->has_value() &&
-           same_owner(**finished_owner, owner) && cancelled_owner.has_value() &&
-           cancelled_owner->has_value() && same_owner(**cancelled_owner, owner) &&
-           !rejected.has_value() && rejected.error() == privilege::Error::denied && old_written &&
+    return finished_owner.has_value() && !finished_owner->has_value() &&
+           cancelled_owner.has_value() && !cancelled_owner->has_value() && old_written &&
            old_closed && old_outcome.has_value() &&
            std::holds_alternative<privilege::Unknown>(old_outcome->outcome) &&
            old_owner.has_value() && !old_owner->has_value() && durable_owner.has_value() &&
-           durable_owner->has_value() && same_owner(**durable_owner, owner);
+           !durable_owner->has_value();
 }
 
 [[nodiscard]] auto test_guest_store() -> bool {

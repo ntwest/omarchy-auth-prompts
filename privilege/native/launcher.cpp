@@ -1076,7 +1076,7 @@ auto Launcher::prepare_job(const Invocation &invocation, const Scope &scope,
     record->deadline = *deadline;
     record->executable = std::move(executable);
     impl_->jobs.emplace(job_request_id.value, record);
-    const auto prepared = impl_->outcomes.record_prepared(job_request_id, owner.owner_);
+    const auto prepared = impl_->outcomes.record_prepared(job_request_id, owner);
     if (!prepared.has_value()) {
         impl_->jobs.erase(job_request_id.value);
         return std::unexpected{prepared.error()};

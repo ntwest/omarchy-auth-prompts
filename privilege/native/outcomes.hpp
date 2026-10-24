@@ -13,6 +13,8 @@
 
 namespace omarchy::privilege {
 
+class VerifiedRequestOwner;
+
 class OutcomeStore final {
   private:
     struct VerifiedDirectory final {
@@ -37,7 +39,7 @@ class OutcomeStore final {
     // The legacy overload creates an explicitly unowned v2 record for isolated executor tests.
     // It cannot satisfy a future authenticated status lookup.
     [[nodiscard]] auto record_prepared(const RequestId &id) -> Result<void>;
-    [[nodiscard]] auto record_prepared(const RequestId &id, const RequestOwner &owner)
+    [[nodiscard]] auto record_prepared(const RequestId &id, const VerifiedRequestOwner &owner)
         -> Result<void>;
     [[nodiscard]] auto commit(const RequestId &id) -> Result<ExecutionResult>;
     [[nodiscard]] auto cancel(const RequestId &id) -> Result<ExecutionResult>;
