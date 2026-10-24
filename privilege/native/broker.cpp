@@ -1287,17 +1287,12 @@ auto Broker::discard_expired(const std::chrono::steady_clock::time_point now) ->
 }
 
 auto Broker::retire_pending(const std::span<const BrokerLauncherBinding> launchers,
-                            const AuthorityInstance &instance,
                             const std::chrono::steady_clock::time_point now) -> Result<void> {
     for (auto pending = pending_requests_.begin(); pending != pending_requests_.end();) {
         const RequestId request_id{.value = pending->first};
         const auto *const enrollment = policy_.find_route(pending->second.scope.route_id);
         Launcher *const launcher = find_launcher(launchers, pending->second.scope.route_id);
-        if (enrollment == nullptr || launcher == nullptr ||
-            !launcher
-                 ->matches_admission_context(instance, enrollment->route,
-                                             enrollment->requester_broker)
-                 .has_value()) {
+        if (enrollment == nullptr || launcher == nullptr) {
             return std::unexpected{Error::denied};
         }
         const auto deadline = launcher->target_deadline(request_id);
@@ -1328,14 +1323,11 @@ auto Broker::retire_pending(const std::span<const BrokerLauncherBinding> launche
 }
 
 auto Broker::cancel_route_pending(const RouteId &route_id,
-                                  const std::span<const BrokerLauncherBinding> launchers,
-                                  const AuthorityInstance &instance) -> Result<void> {
+                                  const std::span<const BrokerLauncherBinding> launchers)
+    -> Result<void> {
     const auto *const enrollment = policy_.find_route(route_id);
     Launcher *const launcher = find_launcher(launchers, route_id);
-    if (enrollment == nullptr || launcher == nullptr ||
-        !launcher
-             ->matches_admission_context(instance, enrollment->route, enrollment->requester_broker)
-             .has_value()) {
+    if (enrollment == nullptr || launcher == nullptr) {
         return std::unexpected{Error::denied};
     }
     for (auto pending = pending_requests_.begin(); pending != pending_requests_.end();) {
@@ -1451,11 +1443,9 @@ auto Broker::close(KernelPeer &peer, const CloseRequest &request) -> Result<Resp
 }
 
 auto Broker::close_internal(KernelPeer &peer, const CloseRequest &request,
-                            const AuthorityInstance &instance,
                             const std::span<const BrokerLauncherBinding> launchers)
     -> Result<Response> {
-    if (!local_peer_is_admitted(peer) || !verify_instance(instance).has_value() ||
-        !policy_matches_authority(policy_, instance)) {
+    if (!local_peer_is_admitted(peer)) {
         return std::unexpected{Error::denied};
     }
     std::scoped_lock const guard{mutex_};
@@ -1466,7 +1456,7 @@ auto Broker::close_internal(KernelPeer &peer, const CloseRequest &request,
         found->second.owner.start_identity != peer.process().start_identity) {
         return std::unexpected{Error::denied};
     }
-    const auto cancelled = cancel_route_pending(request.route_id, launchers, instance);
+    const auto cancelled = cancel_route_pending(request.route_id, launchers);
     if (!cancelled.has_value()) {
         return std::unexpected{cancelled.error()};
     }
@@ -1481,16 +1471,12 @@ auto Broker::close_internal(KernelPeer &peer, const CloseRequest &request,
     return Response{std::move(closed)};
 }
 
-auto Broker::retire_internal(const AuthorityInstance &instance,
-                             const std::span<const BrokerLauncherBinding> launchers)
+auto Broker::retire_internal(const std::span<const BrokerLauncherBinding> launchers)
     -> Result<void> {
-    if (!verify_instance(instance).has_value() || !policy_matches_authority(policy_, instance)) {
-        return std::unexpected{Error::denied};
-    }
     std::scoped_lock const guard{mutex_};
     const auto current = std::chrono::steady_clock::now();
     discard_expired(current);
-    return retire_pending(launchers, instance, current);
+    return retire_pending(launchers, current);
 }
 
 auto Broker::list(const KernelPeer &peer) -> Result<Response> {
@@ -1527,7 +1513,7 @@ auto Broker::prepare_internal(KernelPeer &peer, const PrepareRequest &request,
 
     std::scoped_lock const guard{mutex_};
     discard_expired(current);
-    const auto retired = retire_pending(launchers, instance, current);
+    const auto retired = retire_pending(launchers, current);
     if (!retired.has_value()) {
         return std::unexpected{retired.error()};
     }

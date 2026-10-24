@@ -245,7 +245,7 @@ struct BrokerStatusServer::Impl final {
         if (!current_bindings.has_value()) {
             return std::unexpected{current_bindings.error()};
         }
-        const auto retired = broker->retire_internal(*authority, *current_bindings);
+        const auto retired = broker->retire_internal(*current_bindings);
         if (!retired.has_value()) {
             return std::unexpected{retired.error()};
         }
@@ -254,7 +254,7 @@ struct BrokerStatusServer::Impl final {
             if (close == nullptr) {
                 return std::unexpected{Error::denied};
             }
-            return broker->close_internal(peer, *close, *authority, *current_bindings);
+            return broker->close_internal(peer, *close, *current_bindings);
         }
         return broker->handle(peer, request);
     }
@@ -444,16 +444,11 @@ auto BrokerStatusServer::close_internal(KernelPeer &peer, const CloseRequest &re
         impl_->outcomes == nullptr) {
         return std::unexpected{Error::denied};
     }
-    const auto current_policy = RootPolicy::load_root_owned(impl_->policy_path);
-    if (!current_policy.has_value() || !same_policy(*impl_->policy, *current_policy) ||
-        !verify_instance(*impl_->authority).has_value()) {
-        return std::unexpected{Error::denied};
-    }
     auto bindings = impl_->bindings();
     if (!bindings.has_value()) {
         return std::unexpected{bindings.error()};
     }
-    return impl_->broker->close_internal(peer, request, *impl_->authority, *bindings);
+    return impl_->broker->close_internal(peer, request, *bindings);
 }
 
 } // namespace omarchy::privilege

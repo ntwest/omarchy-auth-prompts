@@ -1403,6 +1403,7 @@ auto broker_policy(const privilege::AuthorityInstance &instance, const privilege
     char maintenance_token{};
     const bool maintenance_ready =
         ::read(maintenance_signal, &maintenance_token, 1) == 1 && maintenance_token == 'M';
+    const auto drifted_launch = rpc_exchange(socket_path, launch_second);
     const auto final_close = rpc_exchange(socket_path, close);
     const auto cleaned = final_close.has_value()
                              ? privilege::decode_broker_route_response(
@@ -1417,14 +1418,40 @@ auto broker_policy(const privilege::AuthorityInstance &instance, const privilege
         launch_reply.has_value() ? std::get_if<privilege::BrokerScopeRef>(&*launch_reply) : nullptr;
     const auto *const visible =
         list_reply.has_value() ? std::get_if<privilege::BrokerRouteList>(&*list_reply) : nullptr;
+    const auto second_open_reply = opened_second.has_value()
+                                       ? privilege::decode_broker_route_response(
+                                             *opened_second, privilege::BrokerOperation::open)
+                                       : privilege::Result<privilege::BrokerRouteReply>{
+                                             std::unexpected{privilege::Error::unavailable}};
+    const auto second_launch_reply = launched_second.has_value()
+                                         ? privilege::decode_broker_route_response(
+                                               *launched_second, privilege::BrokerOperation::launch)
+                                         : privilege::Result<privilege::BrokerRouteReply>{
+                                               std::unexpected{privilege::Error::unavailable}};
+    const auto drifted_denial = drifted_launch.has_value()
+                                    ? privilege::decode_broker_route_response(
+                                          *drifted_launch, privilege::BrokerOperation::launch)
+                                    : privilege::Result<privilege::BrokerRouteReply>{
+                                          std::unexpected{privilege::Error::unavailable}};
+    const auto *const second_lease =
+        second_open_reply.has_value()
+            ? std::get_if<privilege::BrokerRouteLeaseInfo>(&*second_open_reply)
+            : nullptr;
+    const auto *const second_scope =
+        second_launch_reply.has_value()
+            ? std::get_if<privilege::BrokerScopeRef>(&*second_launch_reply)
+            : nullptr;
     const bool unavailable_operations = rpc_status_and_prepare(socket_path);
     return lease != nullptr && lease->route_id.value == route.id.value &&
            lease->selected_key.value == route.selected_key.value && scope != nullptr &&
            scope->route_id.value == route.id.value && visible != nullptr &&
-           visible->leases.size() == 2U && opened_second.has_value() &&
-           launched_second.has_value() && !denied.has_value() && final_close_second.has_value() &&
-           denied.error() == privilege::Error::denied && maintenance_ready && cleaned.has_value() &&
-           unavailable_operations;
+           visible->leases.size() == 1U && second_lease != nullptr &&
+           second_lease->route_id.value == second_route.id.value && second_scope != nullptr &&
+           second_scope->route_id.value == second_route.id.value && !denied.has_value() &&
+           !drifted_denial.has_value() && final_close_second.has_value() &&
+           denied.error() == privilege::Error::denied &&
+           drifted_denial.error() == privilege::Error::denied && maintenance_ready &&
+           cleaned.has_value() && unavailable_operations;
 }
 
 [[nodiscard]] auto rpc_fixture_directory(const char *const directory,
@@ -1546,7 +1573,7 @@ auto broker_policy(const privilege::AuthorityInstance &instance, const privilege
         served = transition_pid > 0 && maintenance_mode_ready() &&
                  ::write(maintenance_write.get(), &token, 1) == 1;
     }
-    for (unsigned int index{first_index}; index < 10U; ++index) {
+    for (unsigned int index{first_index}; index < 11U; ++index) {
         served = serve_next_rpc(server) && served;
         if (!served) {
             break;
