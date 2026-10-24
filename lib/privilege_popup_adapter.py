@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import secrets
@@ -13,13 +14,12 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Protocol, final
 
 from privilege_pin import MAX_PIN_BYTES
-from privilege_popup import PopupProtocolError, build_open_envelope
+from privilege_popup import build_open_envelope
 
 if TYPE_CHECKING:
     from collections.abc import Callable
     from pathlib import Path
 
-    from privilege_seat import CardContext
     from privilege_seat_v2 import CardContextV2
 
 _PLUGIN = "ntw.privilege-seat"
@@ -57,7 +57,7 @@ class PrivilegePopupShell(Protocol):
         """Open the card using one complete request envelope."""
         ...
 
-    def close(self, request_key: str) -> bool:
+    def close(self, request_id: str, request_key: str) -> bool:
         """Close exactly the card associated with one request key."""
         ...
 
@@ -92,10 +92,15 @@ class SubprocessPrivilegePopupShell:
         """Send the complete verified request to the installed panel plugin."""
         return self._call(["shell", "summon", _PLUGIN, envelope]) == "ok"
 
-    def close(self, request_key: str) -> bool:
+    def close(self, request_id: str, request_key: str) -> bool:
         """Close this request's card without accepting a replacement request."""
         payload = json.dumps(
-            {"action": "close", "requestKey": request_key}, separators=(",", ":")
+            {
+                "action": "close",
+                "requestId": request_id,
+                "requestKey": request_key,
+            },
+            separators=(",", ":"),
         )
         return self._call(["shell", "summon", _PLUGIN, payload]) == "ok"
 
@@ -134,26 +139,96 @@ def _new_request_key() -> str:
     return secrets.token_hex(16)
 
 
-def _secure_directory(path: Path, *, owner: int) -> None:
-    """Create or verify a private, non-symlinked runtime directory."""
+@dataclass(frozen=True)
+class _Directory:
+    path: Path
+    descriptor: int
+    device: int
+    inode: int
+
+
+@dataclass(frozen=True)
+class _ReplyFifo:
+    path: Path
+    name: str
+    descriptor: int
+    device: int
+    inode: int
+
+
+@dataclass(frozen=True)
+class _ActiveRequest:
+    request_id: str
+    request_key: str
+
+
+_DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW
+
+
+def _same_inode(metadata: os.stat_result, *, device: int, inode: int) -> bool:
+    return metadata.st_dev == device and metadata.st_ino == inode
+
+
+def _private_directory(metadata: os.stat_result, *, owner: int) -> bool:
+    return (
+        stat.S_ISDIR(metadata.st_mode)
+        and metadata.st_uid == owner
+        and not metadata.st_mode & 0o077
+    )
+
+
+def _open_runtime_directory(path: Path, *, owner: int) -> _Directory:
+    """Retain a no-follow handle to the owner-provided runtime directory."""
     try:
-        metadata = path.lstat()
-    except FileNotFoundError:
-        path.mkdir(mode=0o700)
-        metadata = path.lstat()
-    if (
-        not stat.S_ISDIR(metadata.st_mode)
-        or stat.S_ISLNK(metadata.st_mode)
-        or metadata.st_uid != owner
-        or metadata.st_mode & 0o077
-    ):
-        raise PopupUnavailable("privilege popup runtime directory is not private")
-    try:
-        path.chmod(0o700)
+        descriptor = os.open(path, _DIRECTORY_FLAGS)
     except OSError as exc:
         raise PopupUnavailable(
-            "privilege popup runtime directory cannot be secured"
+            "privilege popup runtime directory is unavailable"
         ) from exc
+    try:
+        metadata = os.fstat(descriptor)
+        named = path.lstat()
+        if not _private_directory(metadata, owner=owner) or not _same_inode(
+            named, device=metadata.st_dev, inode=metadata.st_ino
+        ):
+            raise PopupUnavailable("privilege popup runtime directory is not private")
+        return _Directory(path, descriptor, metadata.st_dev, metadata.st_ino)
+    except BaseException:
+        os.close(descriptor)
+        raise
+
+
+def _open_or_create_private_directory(
+    parent: _Directory, name: str, *, owner: int
+) -> _Directory:
+    """Create one private child and retain a handle bound to its directory entry."""
+    try:
+        os.mkdir(name, mode=0o700, dir_fd=parent.descriptor)
+    except FileExistsError:
+        pass
+    except OSError as exc:
+        raise PopupUnavailable(
+            "privilege popup runtime directory cannot be created"
+        ) from exc
+    try:
+        descriptor = os.open(name, _DIRECTORY_FLAGS, dir_fd=parent.descriptor)
+    except OSError as exc:
+        raise PopupUnavailable(
+            "privilege popup runtime directory is unavailable"
+        ) from exc
+    try:
+        metadata = os.fstat(descriptor)
+        named = os.stat(name, dir_fd=parent.descriptor, follow_symlinks=False)
+        if not _private_directory(metadata, owner=owner) or not _same_inode(
+            named, device=metadata.st_dev, inode=metadata.st_ino
+        ):
+            raise PopupUnavailable("privilege popup runtime directory is not private")
+        return _Directory(
+            parent.path / name, descriptor, metadata.st_dev, metadata.st_ino
+        )
+    except BaseException:
+        os.close(descriptor)
+        raise
 
 
 @final
@@ -178,21 +253,35 @@ class PrivilegePopupAdapter:
             else epoch_milliseconds
         )
         self._request_key = request_key
-        self._active_request_key: str | None = None
+        self._active_request: _ActiveRequest | None = None
 
-    def _seat_directory(self) -> Path:
+    def _seat_directory(self) -> tuple[_Directory, _Directory, _Directory]:
         owner = os.getuid()
-        _secure_directory(self._runtime_dir, owner=owner)
-        root = self._runtime_dir / "omarchy-privilege"
-        _secure_directory(root, owner=owner)
-        seat = root / "seat"
-        _secure_directory(seat, owner=owner)
-        marker = seat / ".nobackup"
+        runtime = _open_runtime_directory(self._runtime_dir, owner=owner)
+        root: _Directory | None = None
+        seat: _Directory | None = None
+        try:
+            root = _open_or_create_private_directory(
+                runtime, "omarchy-privilege", owner=owner
+            )
+            seat = _open_or_create_private_directory(root, "seat", owner=owner)
+            self._ensure_marker(seat, owner=owner)
+            return runtime, root, seat
+        except BaseException:
+            if seat is not None:
+                os.close(seat.descriptor)
+            if root is not None:
+                os.close(root.descriptor)
+            os.close(runtime.descriptor)
+            raise
+
+    def _ensure_marker(self, seat: _Directory, *, owner: int) -> None:
         try:
             descriptor = os.open(
-                marker,
+                ".nobackup",
                 os.O_WRONLY | os.O_CREAT | os.O_CLOEXEC | os.O_NOFOLLOW,
                 0o600,
+                dir_fd=seat.descriptor,
             )
         except OSError as exc:
             raise PopupUnavailable(
@@ -200,38 +289,54 @@ class PrivilegePopupAdapter:
             ) from exc
         try:
             metadata = os.fstat(descriptor)
+            named = os.stat(".nobackup", dir_fd=seat.descriptor, follow_symlinks=False)
             if (
                 not stat.S_ISREG(metadata.st_mode)
                 or metadata.st_uid != owner
                 or metadata.st_mode & 0o077
+                or not _same_inode(named, device=metadata.st_dev, inode=metadata.st_ino)
             ):
                 raise PopupUnavailable("privilege popup runtime marker is not private")
         finally:
             os.close(descriptor)
-        return seat
 
-    def _make_fifo(self, request_key: str) -> tuple[Path, int]:
-        path = self._seat_directory() / f"r.{request_key}"
+    def _make_fifo(self, seat: _Directory, request_key: str) -> _ReplyFifo:
+        name = f"r.{request_key}"
         try:
-            os.mkfifo(path, mode=0o600)
+            os.mkfifo(name, mode=0o600, dir_fd=seat.descriptor)
             descriptor = os.open(
-                path,
+                name,
                 os.O_RDWR | os.O_NONBLOCK | os.O_CLOEXEC | os.O_NOFOLLOW,
+                dir_fd=seat.descriptor,
             )
         except OSError as exc:
             raise PopupUnavailable(
                 "privilege popup reply FIFO cannot be created"
             ) from exc
-        metadata = os.fstat(descriptor)
-        if (
-            not stat.S_ISFIFO(metadata.st_mode)
-            or metadata.st_uid != os.getuid()
-            or metadata.st_mode & 0o077
-        ):
+        try:
+            metadata = os.fstat(descriptor)
+            named = os.stat(name, dir_fd=seat.descriptor, follow_symlinks=False)
+            if (
+                not stat.S_ISFIFO(metadata.st_mode)
+                or metadata.st_uid != os.getuid()
+                or metadata.st_mode & 0o077
+                or not _same_inode(named, device=metadata.st_dev, inode=metadata.st_ino)
+            ):
+                raise PopupUnavailable("privilege popup reply FIFO is not private")
+            return _ReplyFifo(
+                seat.path / name,
+                name,
+                descriptor,
+                metadata.st_dev,
+                metadata.st_ino,
+            )
+        except BaseException:
             os.close(descriptor)
-            path.unlink(missing_ok=True)
-            raise PopupUnavailable("privilege popup reply FIFO is not private")
-        return path, descriptor
+            # The just-created FIFO is only a best-effort cleanup here: preserve the
+            # verification failure that brought us to this path.
+            with contextlib.suppress(OSError):
+                os.unlink(name, dir_fd=seat.descriptor)
+            raise
 
     def _read_reply(self, descriptor: int, *, deadline: float) -> bytes:
         received = bytearray()
@@ -292,8 +397,50 @@ class PrivilegePopupAdapter:
             raise PopupReplyRejected("privilege popup PIN is invalid")
         return bytearray(encoded)
 
-    def request_pin(self, context: CardContext | CardContextV2) -> bytearray | None:
+    def _close_active_after_failure(self) -> None:
+        """Clear and attempt a bound close without replacing the primary failure."""
+        active = self._active_request
+        self._active_request = None
+        if active is None:
+            return
+        try:
+            self._shell.close(active.request_id, active.request_key)
+        except BaseException:
+            return
+
+    def _cleanup_fifo(self, seat: _Directory, fifo: _ReplyFifo) -> bool:
+        """Close and unlink only the FIFO that this retained directory still names."""
+        clean = True
+        try:
+            named = os.stat(fifo.name, dir_fd=seat.descriptor, follow_symlinks=False)
+            if not _same_inode(named, device=fifo.device, inode=fifo.inode):
+                clean = False
+            else:
+                os.unlink(fifo.name, dir_fd=seat.descriptor)
+        except OSError:
+            clean = False
+        try:
+            os.close(fifo.descriptor)
+        except OSError:
+            clean = False
+        return clean
+
+    def _cleanup_directories(
+        self, runtime: _Directory, root: _Directory, seat: _Directory
+    ) -> bool:
+        """Release each retained directory descriptor after reply cleanup."""
+        clean = True
+        for directory in (seat, root, runtime):
+            try:
+                os.close(directory.descriptor)
+            except OSError:
+                clean = False
+        return clean
+
+    def request_pin(self, context: CardContextV2) -> bytearray | None:
         """Show a complete verified card and accept one deadline-bound PIN or cancellation."""
+        if self._active_request is not None:
+            raise PopupUnavailable("a privilege approval card is already active")
         if not _capability_is_complete(self._shell.status()):
             raise PopupUnavailable(
                 "privilege approval card lacks the required capability"
@@ -304,35 +451,49 @@ class PrivilegePopupAdapter:
         deadline = context.approval_deadline_monotonic
         if self._monotonic() >= deadline:
             raise PopupReplyRejected("privilege approval expired before popup open")
-        reply_path, descriptor = self._make_fifo(request_key)
-        self._active_request_key = request_key
+        runtime, root, seat = self._seat_directory()
+        fifo: _ReplyFifo | None = None
+        summon_attempted = False
         try:
+            fifo = self._make_fifo(seat, request_key)
+            self._active_request = _ActiveRequest(context.request_id, request_key)
             envelope = build_open_envelope(
                 context,
                 now_monotonic=self._monotonic(),
                 now_epoch_ms=self._epoch_milliseconds(),
-                reply=reply_path,
+                reply=fifo.path,
                 request_key=request_key,
-                reply_directory=reply_path.parent,
+                reply_directory=seat.path,
             )
+            summon_attempted = True
             if not self._shell.summon(envelope):
                 raise PopupUnavailable("privilege approval card could not be opened")
             result = self._validate_reply(
-                self._read_reply(descriptor, deadline=deadline),
+                self._read_reply(fifo.descriptor, deadline=deadline),
                 request_id=context.request_id,
                 request_key=request_key,
             )
-        except PopupProtocolError, PopupReplyRejected, PopupUnavailable:
-            self.close()
+        except BaseException:
+            if summon_attempted:
+                self._close_active_after_failure()
+            else:
+                self._active_request = None
+            if fifo is not None:
+                self._cleanup_fifo(seat, fifo)
+            self._cleanup_directories(runtime, root, seat)
             raise
-        finally:
-            os.close(descriptor)
-            reply_path.unlink(missing_ok=True)
+        fifo_clean = self._cleanup_fifo(seat, fifo)
+        directories_clean = self._cleanup_directories(runtime, root, seat)
+        if not fifo_clean or not directories_clean:
+            self._close_active_after_failure()
+            raise PopupUnavailable("privilege popup reply FIFO could not be cleaned up")
         return result
 
     def close(self) -> None:
         """Close the active card after signing, cancellation, or any local failure."""
-        request_key = self._active_request_key
-        self._active_request_key = None
-        if request_key is not None and not self._shell.close(request_key):
+        active = self._active_request
+        self._active_request = None
+        if active is not None and not self._shell.close(
+            active.request_id, active.request_key
+        ):
             raise PopupUnavailable("privilege approval card could not be closed")

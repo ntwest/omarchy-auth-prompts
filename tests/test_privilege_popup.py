@@ -7,11 +7,14 @@ import os
 import subprocess
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import final
+from typing import TYPE_CHECKING, final
 
 import pytest
 from privilege_seat import CardContext
 from privilege_seat_v2 import CardContextV2
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 
 def _context() -> CardContext:
@@ -130,7 +133,10 @@ class _Shell:
     def __init__(self, reply: dict[str, str] | None) -> None:
         self.reply = reply
         self.summoned: list[dict[str, object]] = []
-        self.closed: list[str] = []
+        self.closed: list[tuple[str, str]] = []
+        self.on_summon: Callable[[], None] | None = None
+        self.after_reply: Callable[[Path], None] | None = None
+        self.close_succeeds = True
         self.status_value = (
             '{"boundInvocation":true,"combinedApproval":true,"completeContext":true,'
             '"requestCleanup":true,"version":1}'
@@ -143,6 +149,8 @@ class _Shell:
     def summon(self, envelope: str) -> bool:
         value = _json_object(envelope)
         self.summoned.append(value)
+        if self.on_summon is not None:
+            self.on_summon()
         if self.reply is not None:
             reply = dict(self.reply)
             request_id = value["requestId"]
@@ -160,11 +168,13 @@ class _Shell:
                 )
             finally:
                 os.close(descriptor)
+            if self.after_reply is not None:
+                self.after_reply(Path(reply_path))
         return True
 
-    def close(self, request_key: str) -> bool:
-        self.closed.append(request_key)
-        return True
+    def close(self, request_id: str, request_key: str) -> bool:
+        self.closed.append((request_id, request_key))
+        return self.close_succeeds
 
 
 def _adapter_context(*, deadline: float = 120.0) -> CardContextV2:
@@ -206,7 +216,7 @@ def test_adapter_uses_private_fifo_and_accepts_one_bound_pin(tmp_path: Path) -> 
     assert envelope["reply"] == str(reply_path)
     assert not reply_path.exists()
     adapter.close()
-    assert shell.closed == ["a" * 32]
+    assert shell.closed == [("1" * 32, "a" * 32)]
 
 
 @pytest.mark.parametrize(
@@ -235,7 +245,7 @@ def test_adapter_refuses_unbound_or_invalid_popup_replies(
     with pytest.raises(PopupReplyRejected):
         adapter.request_pin(_adapter_context())
 
-    assert shell.closed == ["a" * 32]
+    assert shell.closed == [("1" * 32, "a" * 32)]
     assert not (tmp_path / "omarchy-privilege/seat" / ("r." + "a" * 32)).exists()
 
 
@@ -267,26 +277,105 @@ def test_adapter_allows_bound_cancellation_and_refuses_a_second_reply(
     from privilege_popup_adapter import PopupReplyRejected, PrivilegePopupAdapter
 
     cancelled = _Shell({"action": "cancel"})
+    cancelled_runtime = tmp_path / "cancelled"
+    cancelled_runtime.mkdir(mode=0o700)
     adapter = PrivilegePopupAdapter(
         shell=cancelled,
-        runtime_dir=tmp_path / "cancelled",
+        runtime_dir=cancelled_runtime,
         monotonic=lambda: 20.0,
         epoch_milliseconds=lambda: 1_790_000_000_000,
         request_key=lambda: "a" * 32,
     )
     assert adapter.request_pin(_adapter_context()) is None
     adapter.close()
-    assert cancelled.closed == ["a" * 32]
+    assert cancelled.closed == [("1" * 32, "a" * 32)]
 
     duplicated = _Shell({"action": "approve", "pin": "2468"})
     duplicated.trailing = '{"action":"cancel"}\n'
+    duplicated_runtime = tmp_path / "duplicated"
+    duplicated_runtime.mkdir(mode=0o700)
     adapter = PrivilegePopupAdapter(
         shell=duplicated,
-        runtime_dir=tmp_path / "duplicated",
+        runtime_dir=duplicated_runtime,
         monotonic=lambda: 20.0,
         epoch_milliseconds=lambda: 1_790_000_000_000,
         request_key=lambda: "a" * 32,
     )
     with pytest.raises(PopupReplyRejected):
         adapter.request_pin(_adapter_context())
-    assert duplicated.closed == ["a" * 32]
+    assert duplicated.closed == [("1" * 32, "a" * 32)]
+
+
+def test_adapter_refuses_a_second_request_while_one_is_active(tmp_path: Path) -> None:
+    from privilege_popup_adapter import PopupUnavailable, PrivilegePopupAdapter
+
+    shell = _Shell({"action": "approve", "pin": "2468"})
+    adapter = PrivilegePopupAdapter(
+        shell=shell,
+        runtime_dir=tmp_path,
+        monotonic=lambda: 20.0,
+        epoch_milliseconds=lambda: 1_790_000_000_000,
+        request_key=lambda: "a" * 32,
+    )
+    second_request: list[PopupUnavailable] = []
+
+    def request_again() -> None:
+        with pytest.raises(PopupUnavailable) as caught:
+            adapter.request_pin(_adapter_context())
+        second_request.append(caught.value)
+
+    shell.on_summon = request_again
+
+    assert adapter.request_pin(_adapter_context()) == bytearray(b"2468")
+    assert len(second_request) == 1
+    adapter.close()
+    assert shell.closed == [("1" * 32, "a" * 32)]
+
+
+def test_adapter_preserves_reply_failure_when_bound_close_fails(tmp_path: Path) -> None:
+    from privilege_popup_adapter import PopupReplyRejected, PrivilegePopupAdapter
+
+    shell = _Shell({"action": "approve", "pin": "invalid\nPIN"})
+    shell.close_succeeds = False
+    adapter = PrivilegePopupAdapter(
+        shell=shell,
+        runtime_dir=tmp_path,
+        monotonic=lambda: 20.0,
+        epoch_milliseconds=lambda: 1_790_000_000_000,
+        request_key=lambda: "a" * 32,
+    )
+
+    with pytest.raises(PopupReplyRejected):
+        adapter.request_pin(_adapter_context())
+
+    assert shell.closed == [("1" * 32, "a" * 32)]
+    assert not (tmp_path / "omarchy-privilege/seat" / ("r." + "a" * 32)).exists()
+
+
+def test_adapter_never_unlinks_a_reply_name_replaced_after_opening(
+    tmp_path: Path,
+) -> None:
+    from privilege_popup_adapter import PopupUnavailable, PrivilegePopupAdapter
+
+    shell = _Shell({"action": "approve", "pin": "2468"})
+    adapter = PrivilegePopupAdapter(
+        shell=shell,
+        runtime_dir=tmp_path,
+        monotonic=lambda: 20.0,
+        epoch_milliseconds=lambda: 1_790_000_000_000,
+        request_key=lambda: "a" * 32,
+    )
+
+    def replace_reply_fifo(path: Path) -> None:
+        path.unlink()
+        path.write_text("replacement")
+        path.chmod(0o600)
+
+    shell.after_reply = replace_reply_fifo
+
+    with pytest.raises(PopupUnavailable, match="could not be cleaned up"):
+        adapter.request_pin(_adapter_context())
+
+    replacement = tmp_path / "omarchy-privilege/seat" / ("r." + "a" * 32)
+    assert replacement.read_text() == "replacement"
+    assert shell.closed == [("1" * 32, "a" * 32)]
