@@ -158,6 +158,7 @@ if test -f "$build/serial/prepare.log" \
     && grep -q 'OMARCHY_PRIVILEGE_LAB package_signature verified' "$build/serial/prepare.log" \
     && grep -Eq 'OMARCHY_PRIVILEGE_LAB package_signer [0-9A-F]{40}' "$build/serial/prepare.log" \
     && grep -q 'OMARCHY_PRIVILEGE_LAB offline_waits masked' "$build/serial/prepare.log" \
+    && grep -q 'OMARCHY_PRIVILEGE_LAB serial_getty masked' "$build/serial/prepare.log" \
     && grep -q "OMARCHY_PRIVILEGE_LAB guest_source_sha256=$guest_source_sha256" "$build/serial/prepare.log"; then
     if [[ ! -f $prepared_disks || -L $prepared_disks ]] ||
         ! cmp --silent -- "$prepared_disks" <(disk_digests); then
@@ -232,6 +233,10 @@ grep -Eq 'OMARCHY_PRIVILEGE_LAB package_signer [0-9A-F]{40}' "$serial" || {
 }
 grep -q 'OMARCHY_PRIVILEGE_LAB offline_waits masked' "$serial" || {
     printf 'guest offline wait masking evidence is missing\n' >&2
+    exit 70
+}
+grep -q 'OMARCHY_PRIVILEGE_LAB serial_getty masked' "$serial" || {
+    printf 'guest serial getty masking evidence is missing\n' >&2
     exit 70
 }
 grep -q "OMARCHY_PRIVILEGE_LAB guest_source_sha256=$guest_source_sha256" "$serial" || {

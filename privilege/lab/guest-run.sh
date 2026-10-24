@@ -76,7 +76,9 @@ prepare() {
     command -v fsverity >/dev/null
     command -v mksquashfs >/dev/null
     systemctl mask systemd-networkd-wait-online.service systemd-time-wait-sync.service
+    systemctl mask --now serial-getty@ttyS0.service
     emit "offline_waits masked"
+    emit "serial_getty masked"
     if ! id ntw >/dev/null 2>&1; then
         useradd --create-home --uid 1000 --groups wheel ntw
     fi
