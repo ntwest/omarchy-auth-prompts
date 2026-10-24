@@ -56,6 +56,27 @@ class _Turns:
         self.events.append(f"release:{kind}")
 
 
+@dataclass(frozen=True)
+class _TrustedRoster:
+    """A fixed local enrollment map; the challenge carries no caller-supplied key alias."""
+
+    entries: tuple[tuple[bytes, str], ...]
+
+    def label_for(self, fingerprint: bytes) -> str | None:
+        for enrolled_fingerprint, label in self.entries:
+            if fingerprint == enrolled_fingerprint:
+                return label
+        return None
+
+
+_ROSTER = _TrustedRoster(
+    entries=(
+        (b"SHA256:fixture-0406", "0406"),
+        (b"SHA256:fixture-0407", "0407"),
+    )
+)
+
+
 @runtime_checkable
 class _Approval(Protocol):
     """The seat returns a signed approval, never a display-only acknowledgement."""
@@ -87,7 +108,11 @@ class _SeatController(Protocol):
         ...
 
 
-def _challenge(*, remaining_nanoseconds: int = 5_000_000_000) -> Challenge:
+def _challenge(
+    *,
+    remaining_nanoseconds: int = 5_000_000_000,
+    selected_key: bytes = b"SHA256:fixture-0406",
+) -> Challenge:
     """One complete signed context; all identities are software fixture values."""
     return Challenge(
         protocol_version=1,
@@ -105,7 +130,7 @@ def _challenge(*, remaining_nanoseconds: int = 5_000_000_000) -> Challenge:
         caller_pid=123,
         caller_start_identity=456,
         execution_uid=0,
-        selected_key=b"SHA256:fixture-0406",
+        selected_key=selected_key,
         administrator_policy=b"profile",
         invocation=Invocation(
             argv=(b"/usr/bin/id", b"-u"),
@@ -131,12 +156,14 @@ def _controller(
     popup: _Popup,
     signer: _Signer,
     turns: _Turns,
+    roster: _TrustedRoster = _ROSTER,
 ) -> _SeatController:
     controller = module.SeatController(
         clock=clock.monotonic,
         popup=popup,
         signer=signer,
         turns=turns,
+        roster=roster,
     )
     assert isinstance(controller, _SeatController)
     return controller
@@ -161,12 +188,25 @@ def test_complete_verified_context_is_visible_before_one_pin_and_one_signature()
     assert context.target == "omarchy-basement"
     assert context.execution_account == "root"
     assert context.seat == "omarchy-legion-laptop"
-    assert context.selected_key == "SHA256:fixture-0406"
+    assert context.selected_key == "0406"
     assert context.key_fingerprint == "SHA256:fixture-0406"
     assert context.request_id == "72" * 16
     assert context.command == ("/usr/bin/id", "-u")
     assert context.approval_deadline_monotonic == 15.0
     assert len(signer.calls) == 1
+
+
+def test_unknown_enrolled_key_fingerprint_refuses_before_popup_or_pin() -> None:
+    """Only the trusted local roster may turn an enrolled fingerprint into a human key label."""
+    module = _seat_module()
+    popup = _Popup()
+    signer = _Signer()
+    controller = _controller(module, clock=_Clock(), popup=popup, signer=signer, turns=_Turns())
+
+    with pytest.raises(module.UnknownEnrolledKey):
+        controller.run(_challenge(selected_key=b"SHA256:caller-supplied-alias"))
+    assert popup.contexts == []
+    assert signer.calls == []
 
 
 def test_unknown_or_locked_seat_refuses_before_popup_or_signer() -> None:
