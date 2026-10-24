@@ -2161,6 +2161,117 @@ auto service_prepare_proof(privilege::BrokerStatusServer &server, const int peer
     };
 }
 
+auto broker_route_management_matrix(const privilege::AuthorityInstance &instance,
+                                    privilege::Route route) -> bool {
+    const auto failed = [](const std::string_view stage) {
+        std::cerr << "route management stage=" << stage << '\n';
+        return false;
+    };
+    route.remaining_lifetime = std::chrono::minutes{2};
+    const auto broker_identity = admission_broker_identity();
+    auto policy =
+        broker_identity.has_value()
+            ? broker_policy(instance, route, 2U, *broker_identity)
+            : privilege::Result<privilege::RootPolicy>{std::unexpected{privilege::Error::denied}};
+    auto broker = policy.has_value() ? privilege::Broker::create(*policy)
+                                     : privilege::Result<std::unique_ptr<privilege::Broker>>{
+                                           std::unexpected{privilege::Error::denied}};
+    if (!broker.has_value()) {
+        return failed("broker");
+    }
+    const privilege::OpenRequest open{
+        .route_id = route.id,
+        .requested_lifetime = route.remaining_lifetime,
+        .selected_key = route.selected_key,
+    };
+    privilege::ProcessIdentity opener_identity{};
+    {
+        auto opener = held_uid_1000_peer();
+        if (!opener.has_value()) {
+            return failed("opener");
+        }
+        opener_identity = opener->peer().process();
+        const auto opened = (*broker)->handle(
+            opener->peer(), {.operation = privilege::BrokerOperation::open, .payload = open});
+        if (!opened.has_value() || !std::holds_alternative<privilege::RouteLease>(*opened)) {
+            return failed("open");
+        }
+    }
+    auto later = held_uid_1000_peer();
+    auto wrong_uid = held_uid_1000_peer(1001U, 1001U);
+    if (!later.has_value() || !wrong_uid.has_value()) {
+        return failed("later_or_wrong_uid");
+    }
+    const privilege::Request list{
+        .operation = privilege::BrokerOperation::list,
+        .payload = privilege::ListRequest{},
+    };
+    const privilege::LaunchRequest launch{
+        .route_id = route.id,
+        .argv = {bytes(guest_program), bytes("broker-peer")},
+    };
+    const privilege::Request close{
+        .operation = privilege::BrokerOperation::close,
+        .payload = privilege::CloseRequest{.route_id = route.id},
+    };
+    const auto wrong_list = (*broker)->handle(wrong_uid->peer(), list);
+    const auto wrong_launch = (*broker)->handle(
+        wrong_uid->peer(), {.operation = privilege::BrokerOperation::launch, .payload = launch});
+    const auto wrong_close = (*broker)->handle(wrong_uid->peer(), close);
+    const auto *const wrong_routes =
+        wrong_list.has_value() ? std::get_if<privilege::RouteList>(&*wrong_list) : nullptr;
+    const bool wrong_uid_refused =
+        wrong_routes != nullptr && wrong_routes->leases.empty() && !wrong_launch.has_value() &&
+        wrong_launch.error() == privilege::Error::denied && !wrong_close.has_value() &&
+        wrong_close.error() == privilege::Error::denied;
+    (void)::unlink(broker_peer_socket);
+    Descriptor const listener{::socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0)};
+    sockaddr_un address{};
+    address.sun_family = AF_UNIX;
+    std::ranges::copy(std::string_view{broker_peer_socket}, address.sun_path);
+    // INVARIANT: sockaddr_un begins with sa_family_t and broker_peer_socket fits sun_path.
+    const auto *socket_address = reinterpret_cast<const sockaddr *>(&address);
+    if (!listener.valid() || ::bind(listener.get(), socket_address, sizeof(address)) != 0 ||
+        ::chown(broker_peer_socket, 1000U, 1000U) != 0 || ::chmod(broker_peer_socket, 0600) != 0 ||
+        ::listen(listener.get(), 1) != 0 ||
+        !privilege::KernelPeer::enable_capture(listener.get()).has_value()) {
+        return failed("listener");
+    }
+    const auto launched = (*broker)->handle(
+        later->peer(), {.operation = privilege::BrokerOperation::launch, .payload = launch});
+    const auto *const scope =
+        launched.has_value() ? std::get_if<privilege::Scope>(&*launched) : nullptr;
+    if (scope == nullptr) {
+        return failed("launch");
+    }
+    ScopeGuard const scope_guard{*scope, false};
+    auto scoped_child = receive_broker_peer(listener.get());
+    if (!scoped_child.has_value()) {
+        return failed("scoped_child");
+    }
+    const auto listed = (*broker)->handle(later->peer(), list);
+    const auto *const routes =
+        listed.has_value() ? std::get_if<privilege::RouteList>(&*listed) : nullptr;
+    const privilege::RouteLease *const lease =
+        routes != nullptr && routes->leases.size() == 1U ? &routes->leases.front() : nullptr;
+    const auto closed = (*broker)->handle(later->peer(), close);
+    const bool opener_retained = lease != nullptr && lease->owner.uid == opener_identity.uid &&
+                                 lease->owner.pid == opener_identity.pid &&
+                                 lease->owner.start_identity == opener_identity.start_identity;
+    const bool scope_bound =
+        lease != nullptr && lease->scope.has_value() &&
+        lease->scope->request_id.value == scope->request_id.value &&
+        lease->scope->launcher.uid == scope->launcher.uid &&
+        lease->scope->launcher.pid == scope->launcher.pid &&
+        lease->scope->launcher.start_identity == scope->launcher.start_identity &&
+        lease->scope->cgroup_identity == scope->cgroup_identity &&
+        scoped_child->second.process().uid == scope->launcher.uid &&
+        scoped_child->second.process().pid == scope->launcher.pid &&
+        scoped_child->second.process().start_identity == scope->launcher.start_identity &&
+        scoped_child->second.cgroup_identity() == scope->cgroup_identity;
+    return wrong_uid_refused && opener_retained && scope_bound && closed.has_value();
+}
+
 auto expired_route_lease_refuses_captured_scope(privilege::Broker &broker, HeldPeer &owner,
                                                 const privilege::Route &route, const int listener)
     -> bool {
@@ -3675,7 +3786,8 @@ auto run(const std::filesystem::path &image, const std::filesystem::path &enroll
                                                **outcomes, public_key, administrator_enrollment);
     const bool broker_admission =
         mode != RunMode::admission ||
-        (broker_expiry_matrix(*instance, *route) &&
+        (broker_route_management_matrix(*instance, *route) &&
+         broker_expiry_matrix(*instance, *route) &&
          broker_admission_matrix(*instance, *route, **outcomes, administrator_enrollment));
     const bool broker_rpc =
         mode != RunMode::admission ||

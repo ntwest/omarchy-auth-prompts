@@ -156,6 +156,8 @@ struct Request final {
 // a root invocation until a later broker checkpoint binds it to a verified Scope and Launcher.
 struct RouteLease final {
     Route route;
+    // The opener is retained for audit. Lifecycle authorization is instead based on the
+    // kernel-authenticated enrolled UID and the immutable route ID.
     ProcessIdentity owner;
     std::chrono::steady_clock::time_point deadline;
     // An expired scope stays recorded so its descendants keep refusing until close_scope()

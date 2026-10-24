@@ -1003,6 +1003,74 @@ auto wait_for_child(const int child) -> void {
     return routes != nullptr && routes->leases.empty();
 }
 
+[[nodiscard]] auto broker_route_lifecycle_allows_later_enrolled_process() -> bool {
+    const auto policy = privilege::RootPolicy::create(configuration());
+    auto broker = policy.has_value() ? privilege::Broker::create(*policy)
+                                     : privilege::Result<std::unique_ptr<privilege::Broker>>{
+                                           std::unexpected{privilege::Error::denied}};
+    if (!broker.has_value()) {
+        return check(false, "broker for later enrolled process lifecycle");
+    }
+    const privilege::Request open{
+        .operation = privilege::BrokerOperation::open,
+        .payload =
+            privilege::OpenRequest{
+                .route_id = route_id(std::byte{0x01}),
+                .requested_lifetime = std::chrono::seconds{60},
+                .selected_key = key("SHA256:fixture-0406"),
+            },
+    };
+    const privilege::Request second_open{
+        .operation = privilege::BrokerOperation::open,
+        .payload =
+            privilege::OpenRequest{
+                .route_id = route_id(std::byte{0x02}),
+                .requested_lifetime = std::chrono::seconds{60},
+                .selected_key = key("SHA256:fixture-0406"),
+            },
+    };
+    {
+        auto opener = child_kernel_peer();
+        if (!opener.has_value()) {
+            return check(false, "opener kernel peer created");
+        }
+        const auto opened = (*broker)->handle(opener->peer(), open);
+        const auto second_opened = (*broker)->handle(opener->peer(), second_open);
+        if (!opened.has_value() || !second_opened.has_value() ||
+            !std::holds_alternative<privilege::RouteLease>(*opened) ||
+            !std::holds_alternative<privilege::RouteLease>(*second_opened)) {
+            return check(false, "opener creates route lease");
+        }
+    }
+    auto later = child_kernel_peer();
+    if (!later.has_value()) {
+        return check(false, "later kernel peer created");
+    }
+    const privilege::Request list{
+        .operation = privilege::BrokerOperation::list,
+        .payload = privilege::ListRequest{},
+    };
+    const privilege::Request close{
+        .operation = privilege::BrokerOperation::close,
+        .payload = privilege::CloseRequest{.route_id = route_id(std::byte{0x01})},
+    };
+    const privilege::CloseRequest second_close{.route_id = route_id(std::byte{0x02})};
+    const auto listed = (*broker)->handle(later->peer(), list);
+    const auto closed = (*broker)->handle(later->peer(), close);
+    const std::span<const privilege::BrokerLauncherBinding> no_launchers;
+    const auto internally_closed =
+        (*broker)->close_internal(later->peer(), second_close, no_launchers);
+    const auto *const routes =
+        listed.has_value() ? std::get_if<privilege::RouteList>(&*listed) : nullptr;
+    return check(routes != nullptr && routes->leases.size() == 2U,
+                 "later enrolled UID process lists opener route") &&
+           check(closed.has_value() && std::holds_alternative<privilege::RouteLease>(*closed),
+                 "later enrolled UID process closes opener route") &&
+           check(internally_closed.has_value() &&
+                     std::holds_alternative<privilege::RouteLease>(*internally_closed),
+                 "later enrolled UID process closes opener route through root lifecycle");
+}
+
 [[nodiscard]] auto broker_route_lifecycle_is_fail_closed() -> bool {
     const auto policy = privilege::RootPolicy::create(configuration());
     if (!policy.has_value()) {
@@ -1170,7 +1238,6 @@ auto wait_for_child(const int child) -> void {
     };
     const auto opened = (*broker)->handle(*local, first_open);
     const auto foreign_list = (*broker)->handle(foreign->peer(), listed);
-    const auto foreign_close = (*broker)->handle(foreign->peer(), close_first);
     const auto saturated = (*broker)->handle(*local, second_open);
     const auto closed = (*broker)->handle(*local, close_first);
     const privilege::Request short_open{
@@ -1201,9 +1268,8 @@ auto wait_for_child(const int child) -> void {
     const auto unavailable_approve = (*broker)->handle(*local, approve);
     const auto unavailable_cancel = (*broker)->handle(*local, cancel);
     return check(opened.has_value(), "local peer opens first route") &&
-           check(contains_no_route_leases(foreign_list), "foreign process cannot list route") &&
-           check(!foreign_close.has_value() && foreign_close.error() == privilege::Error::denied,
-                 "foreign process cannot close route") &&
+           check(contains_one_route_lease(foreign_list),
+                 "later process with the enrolled UID lists route") &&
            check(!saturated.has_value() && saturated.error() == privilege::Error::denied,
                  "per-UID active-route limit enforced") &&
            check(closed.has_value(), "owner closes route before expiry test") &&
@@ -1819,6 +1885,7 @@ auto main() -> int {
                    binary_policy_ids_require_canonical_hex() && request_operation_is_closed() &&
                    policy_parser_and_secure_file_admission() &&
                    origin_record_matches_protocol_vector() && origin_and_commit_ordering() &&
+                   broker_route_lifecycle_allows_later_enrolled_process() &&
                    broker_route_lifecycle_is_fail_closed() &&
                    broker_accepts_each_enrolled_key_for_each_route() &&
                    broker_reclaims_routes_and_refuses_privileged_operations() &&

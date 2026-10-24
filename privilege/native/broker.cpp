@@ -40,6 +40,8 @@
 
 namespace omarchy::privilege {
 namespace {
+constexpr UserId version_one_requester_uid{1000U};
+
 [[nodiscard]] auto nonempty(const Bytes &value) noexcept -> bool { return !value.empty(); }
 
 [[nodiscard]] auto valid_identity(const MachineIdentity &identity) noexcept -> bool {
@@ -1434,6 +1436,15 @@ namespace {
     }
     return result;
 }
+
+// Route lifecycle rights belong to the enrolled account, rather than the short-lived opener
+// process. The lease retains the opener's exact identity only as immutable audit evidence.
+[[nodiscard]] auto lease_is_managed_by(const RouteLease &lease, const RouteEnrollment &enrollment,
+                                       const KernelPeer &peer) noexcept -> bool {
+    return peer.process().uid == version_one_requester_uid &&
+           lease.owner.uid == peer.process().uid &&
+           route_enrollment_allows(enrollment, peer.process().uid, lease.route.selected_key);
+}
 } // namespace
 
 struct Broker::OriginPreflightRuntime final {
@@ -1786,8 +1797,8 @@ auto Broker::close_origin_route_internal(const RouteId &route_id,
 auto Broker::open(KernelPeer &peer, const OpenRequest &request) -> Result<Response> {
     const auto *const enrollment = policy_.find_route(request.route_id);
     const auto now = std::chrono::steady_clock::now();
-    if (enrollment == nullptr || peer.pidfd() < 0 || peer.process().uid == 0U ||
-        !local_peer_is_admitted(peer) ||
+    if (enrollment == nullptr || peer.pidfd() < 0 ||
+        peer.process().uid != version_one_requester_uid || !local_peer_is_admitted(peer) ||
         request.requested_lifetime <= std::chrono::nanoseconds{0} ||
         request.requested_lifetime > enrollment->route.remaining_lifetime ||
         request.requested_lifetime > policy_.limits().maximum_route_lifetime ||
@@ -1830,10 +1841,9 @@ auto Broker::launch(KernelPeer &peer, const LaunchRequest &request) -> Result<Re
     std::scoped_lock const guard{mutex_};
     discard_expired(current);
     const auto found = leases_.find(request.route_id.value);
-    if (found == leases_.end() || found->second.scope.has_value() ||
-        found->second.owner.uid != peer.process().uid ||
-        found->second.owner.pid != peer.process().pid ||
-        found->second.owner.start_identity != peer.process().start_identity ||
+    const auto *const enrollment = policy_.find_route(request.route_id);
+    if (found == leases_.end() || enrollment == nullptr || found->second.scope.has_value() ||
+        !lease_is_managed_by(found->second, *enrollment, peer) ||
         found->second.deadline <= current) {
         return std::unexpected{Error::denied};
     }
@@ -1860,9 +1870,9 @@ auto Broker::close(KernelPeer &peer, const CloseRequest &request) -> Result<Resp
     std::scoped_lock const guard{mutex_};
     discard_expired(std::chrono::steady_clock::now());
     const auto found = leases_.find(request.route_id.value);
-    if (found == leases_.end() || found->second.owner.uid != peer.process().uid ||
-        found->second.owner.pid != peer.process().pid ||
-        found->second.owner.start_identity != peer.process().start_identity) {
+    const auto *const enrollment = policy_.find_route(request.route_id);
+    if (found == leases_.end() || enrollment == nullptr ||
+        !lease_is_managed_by(found->second, *enrollment, peer)) {
         return std::unexpected{Error::denied};
     }
     if (found->second.scope.has_value()) {
@@ -1885,14 +1895,19 @@ auto Broker::close_internal(KernelPeer &peer, const CloseRequest &request,
     std::scoped_lock const guard{mutex_};
     discard_expired(std::chrono::steady_clock::now());
     const auto found = leases_.find(request.route_id.value);
-    if (found == leases_.end() || found->second.owner.uid != peer.process().uid ||
-        found->second.owner.pid != peer.process().pid ||
-        found->second.owner.start_identity != peer.process().start_identity) {
+    const auto *const enrollment = policy_.find_route(request.route_id);
+    if (found == leases_.end() || enrollment == nullptr ||
+        !lease_is_managed_by(found->second, *enrollment, peer)) {
         return std::unexpected{Error::denied};
     }
-    const auto cancelled = cancel_route_pending(request.route_id, launchers);
-    if (!cancelled.has_value()) {
-        return std::unexpected{cancelled.error()};
+    const bool pending = std::ranges::any_of(pending_requests_, [&request](const auto &entry) {
+        return entry.second.scope.route_id.value == request.route_id.value;
+    });
+    if (pending) {
+        const auto cancelled = cancel_route_pending(request.route_id, launchers);
+        if (!cancelled.has_value()) {
+            return std::unexpected{cancelled.error()};
+        }
     }
     if (found->second.scope.has_value()) {
         const auto closed = close_scope(found->second.scope->request_id);
@@ -1923,8 +1938,8 @@ auto Broker::list(const KernelPeer &peer) -> Result<Response> {
     result.leases.reserve(leases_.size());
     for (const auto &[unused, lease] : leases_) {
         (void)unused;
-        if (lease.owner.uid == peer.process().uid && lease.owner.pid == peer.process().pid &&
-            lease.owner.start_identity == peer.process().start_identity) {
+        const auto *const enrollment = policy_.find_route(lease.route.id);
+        if (enrollment != nullptr && lease_is_managed_by(lease, *enrollment, peer)) {
             result.leases.push_back(lease);
         }
     }
