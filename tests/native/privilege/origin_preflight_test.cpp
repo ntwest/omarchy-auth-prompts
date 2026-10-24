@@ -5,6 +5,7 @@
 #include "types.hpp"
 
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
@@ -341,6 +342,17 @@ class BlockingPeerClassifier final : public privilege::OriginPreflightPeerClassi
                   std::unexpected{privilege::Error::invalid_input}};
     const auto accepted = (*state)->claim(*peer, *policy, signed_origin);
     const auto replay = (*state)->claim(*peer, *policy, attestation_for(*issued, caller));
+    bool signing_lease_accepted{};
+    if (accepted.has_value()) {
+        {
+            const auto signing_lease = (*state)->acquire_signing_lease(*policy, *accepted);
+            signing_lease_accepted = signing_lease.has_value();
+        }
+    }
+    const auto signing_lease_replay =
+        accepted.has_value() ? (*state)->acquire_signing_lease(*policy, *accepted)
+                             : privilege::Result<privilege::OriginPreflightSigningLease>{
+                                   std::unexpected{privilege::Error::denied}};
     return check(issued->target_nonce.value != privilege::Nonce{}.value, "fresh target nonce") &&
            check(accepted.has_value(), "valid attestation claimed") &&
            check(accepted->original_caller.pid == caller.pid, "attested caller retained") &&
@@ -351,6 +363,9 @@ class BlockingPeerClassifier final : public privilege::OriginPreflightPeerClassi
            check(expected_binding.has_value() &&
                      accepted->origin_proof_binding.value == expected_binding->value,
                  "verified POR signature determines the v2 binding") &&
+           check(signing_lease_accepted, "verified claim receives one signing lease") &&
+           check(!signing_lease_replay.has_value(),
+                 "claim cannot receive a second signing lease") &&
            check(!replay.has_value(), "successful attestation is one use") &&
            check(verifier.calls == 1U, "replay does not reverify removed preflight");
 }
@@ -435,6 +450,113 @@ class BlockingPeerClassifier final : public privilege::OriginPreflightPeerClassi
            check(closed_route.has_value(), "active route closes") &&
            check(!closed.has_value(), "route close retires preflights") &&
            check(verifier.calls == 2U, "only complete mismatches reached verifier");
+}
+
+[[nodiscard]] auto test_verified_claim_expiry_and_close_refuse_signing_lease() -> bool {
+    const auto peer = local_peer();
+    if (!peer.has_value()) {
+        return false;
+    }
+    const auto policy = policy_for(peer->process().uid, 7U);
+    if (!policy.has_value()) {
+        return false;
+    }
+    FixtureClock clock;
+    const FixtureVerifier verifier;
+    FixturePeerClassifier classifier;
+    const privilege::OriginPreflightPolicy preflight_policy{
+        .target_boot_identity = policy->boot_identity(),
+        .policy_generation = 7U,
+        .lifetime = std::chrono::seconds{5},
+        .maximum_pending = 1U,
+    };
+    const auto state =
+        privilege::OriginPreflightState::create(preflight_policy, clock, verifier, classifier);
+    if (!state.has_value()) {
+        return false;
+    }
+    const privilege::ProcessIdentity caller{
+        .uid = peer->process().uid,
+        .pid = 123,
+        .start_identity = 456U,
+    };
+    const auto first_lease = (*state)->activate_route(*peer, *policy, route(std::byte{1}));
+    if (!first_lease.has_value()) {
+        return false;
+    }
+    const auto first =
+        (*state)->issue(*peer, *policy, id(std::byte{1}), *first_lease, digest(std::byte{9}));
+    const auto expired_claim =
+        first.has_value() ? (*state)->claim(*peer, *policy, attestation_for(*first, caller))
+                          : privilege::Result<privilege::VerifiedOriginPreflight>{
+                                std::unexpected{privilege::Error::denied}};
+    clock.current += std::chrono::seconds{5};
+    const auto expired_signing_lease =
+        expired_claim.has_value() ? (*state)->acquire_signing_lease(*policy, *expired_claim)
+                                  : privilege::Result<privilege::OriginPreflightSigningLease>{
+                                        std::unexpected{privilege::Error::denied}};
+
+    const auto second_lease = (*state)->activate_route(*peer, *policy, route(std::byte{1}));
+    if (!second_lease.has_value()) {
+        return false;
+    }
+    const auto second =
+        (*state)->issue(*peer, *policy, id(std::byte{2}), *second_lease, digest(std::byte{9}));
+    const auto closed_claim =
+        second.has_value() ? (*state)->claim(*peer, *policy, attestation_for(*second, caller))
+                           : privilege::Result<privilege::VerifiedOriginPreflight>{
+                                 std::unexpected{privilege::Error::denied}};
+    const auto closed_route = (*state)->close_route(*second_lease);
+    const auto closed_signing_lease =
+        closed_claim.has_value() ? (*state)->acquire_signing_lease(*policy, *closed_claim)
+                                 : privilege::Result<privilege::OriginPreflightSigningLease>{
+                                       std::unexpected{privilege::Error::denied}};
+    const auto third_lease = (*state)->activate_route(*peer, *policy, route(std::byte{1}));
+    const auto third = third_lease.has_value() ? (*state)->issue(*peer, *policy, id(std::byte{3}),
+                                                                 *third_lease, digest(std::byte{9}))
+                                               : privilege::Result<privilege::OriginPreflight>{
+                                                     std::unexpected{privilege::Error::denied}};
+    const auto guarded_claim =
+        third.has_value() ? (*state)->claim(*peer, *policy, attestation_for(*third, caller))
+                          : privilege::Result<privilege::VerifiedOriginPreflight>{
+                                std::unexpected{privilege::Error::denied}};
+    auto acquired_guard = guarded_claim.has_value()
+                              ? (*state)->acquire_signing_lease(*policy, *guarded_claim)
+                              : privilege::Result<privilege::OriginPreflightSigningLease>{
+                                    std::unexpected{privilege::Error::denied}};
+    if (!third_lease.has_value() || !third.has_value() || !guarded_claim.has_value() ||
+        !acquired_guard.has_value()) {
+        return false;
+    }
+    std::optional<privilege::OriginPreflightSigningLease> signing_guard;
+    signing_guard.emplace(std::move(*acquired_guard));
+    std::atomic<bool> close_completed_before_guard_release{};
+    std::atomic<bool> guard_released{};
+    std::optional<privilege::Result<void>> close_result;
+    std::thread closer{[state_pointer = state->get(), lease_pointer = &*third_lease,
+                        completed_before_release_pointer = &close_completed_before_guard_release,
+                        released_pointer = &guard_released, result_pointer = &close_result] {
+        result_pointer->emplace(state_pointer->close_route(*lease_pointer));
+        completed_before_release_pointer->store(!released_pointer->load());
+    }};
+    while ((*state)->waiting_close_count() == 0U) {
+        std::this_thread::yield();
+    }
+    guard_released.store(true);
+    signing_guard.reset();
+    closer.join();
+    return check(expired_claim.has_value(), "verified claim exists before its deadline") &&
+           check(!expired_signing_lease.has_value(), "expired claim cannot authorize signing") &&
+           check(closed_claim.has_value(), "second verified claim exists before close") &&
+           check(closed_route.has_value(), "target route close succeeds") &&
+           check(!closed_signing_lease.has_value(), "closed route cannot authorize signing") &&
+           check(acquired_guard.has_value(), "live verified claim receives signing guard") &&
+           check((*state)->waiting_close_count() == 0U,
+                 "close waiter drains after signing guard releases") &&
+           check(!close_completed_before_guard_release.load(),
+                 "route close cannot complete while signing guard is live") &&
+           check(close_result.has_value() && close_result->has_value(),
+                 "route close completes after signing guard releases");
 }
 
 [[nodiscard]] auto test_remote_scope_and_lease_activation_refuse() -> bool {
@@ -563,6 +685,7 @@ class BlockingPeerClassifier final : public privilege::OriginPreflightPeerClassi
 
 auto main() -> int {
     return test_claim_is_one_use_and_bound() && test_mismatches_expiry_and_close_refuse() &&
+                   test_verified_claim_expiry_and_close_refuse_signing_lease() &&
                    test_remote_scope_and_lease_activation_refuse() &&
                    test_close_serializes_against_issue()
                ? 0

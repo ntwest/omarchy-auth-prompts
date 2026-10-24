@@ -1246,6 +1246,14 @@ auto sign_target_challenge_v2(const RootPolicy &policy,
     if (enrollment == nullptr) {
         return std::unexpected{Error::denied};
     }
+    // Acquiring this one-use guard atomically checks the retained claim's deadline and active
+    // route lease. It remains alive through helper signing and verification, so close_route()
+    // cannot race the authorization boundary. A helper failure deliberately burns the claim.
+    const auto signing_lease =
+        request.origin_state.acquire_signing_lease(policy, request.origin_preflight);
+    if (!signing_lease.has_value()) {
+        return std::unexpected{signing_lease.error()};
+    }
     const auto frame = encode_challenge_v2(request.challenge);
     if (!frame.has_value()) {
         return std::unexpected{frame.error()};

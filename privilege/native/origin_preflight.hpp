@@ -5,6 +5,7 @@
 #include "types.hpp"
 
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -111,12 +112,29 @@ class VerifiedOriginPreflight final {
 
   private:
     friend class OriginPreflightState;
+    using SigningToken = std::array<std::byte, 16>;
+
     VerifiedOriginPreflight(OriginPreflight preflight_value, ProcessIdentity caller_value,
                             MachineIdentity broker_value, OriginAttestation attestation_value,
-                            Bytes record_value, OriginProofBindingDigest binding_value)
+                            Bytes record_value, OriginProofBindingDigest binding_value,
+                            SigningToken signing_token) noexcept
         : preflight{std::move(preflight_value)}, original_caller{caller_value},
           requester_broker{std::move(broker_value)}, attestation{std::move(attestation_value)},
-          origin_record{std::move(record_value)}, origin_proof_binding{std::move(binding_value)} {}
+          origin_record{std::move(record_value)}, origin_proof_binding{std::move(binding_value)},
+          signing_token_{signing_token} {}
+
+    SigningToken signing_token_;
+};
+
+// A move-only root-internal guard. OriginPreflightState retains its mutex until this object is
+// destroyed, so target route closure cannot interleave with the signature it authorizes.
+class OriginPreflightSigningLease final {
+  private:
+    friend class OriginPreflightState;
+    explicit OriginPreflightSigningLease(std::unique_lock<std::mutex> lock) noexcept
+        : lock_{std::move(lock)} {}
+
+    std::unique_lock<std::mutex> lock_;
 };
 
 // Root-internal state only. It neither creates an owned job nor exposes an RPC operation. A
@@ -155,10 +173,23 @@ class OriginPreflightState final {
                              const ChallengeDigest &invocation_digest) -> Result<OriginPreflight>;
 
     // Verify against the current root policy, then atomically remove the matching preflight. A
-    // failed proof leaves it usable until its deadline, route closure, or a successful claim.
+    // failed proof leaves it usable until its deadline or route closure. A successful claim moves
+    // it to state-owned verified storage, where it remains until one signing lease consumes it.
     [[nodiscard]] auto claim(const KernelPeer &peer, const RootPolicy &policy,
                              const OriginAttestation &attestation)
         -> Result<VerifiedOriginPreflight>;
+
+    // Root-internal V2 signing admission. This validates an immutable capability against the
+    // retained verified claim, consumes it, and keeps the state lock through signature emission.
+    // There is no RPC transport for the capability or the signing lease.
+    [[nodiscard]] auto acquire_signing_lease(const RootPolicy &policy,
+                                             const VerifiedOriginPreflight &claim)
+        -> Result<OriginPreflightSigningLease>;
+
+    // Root lifecycle diagnostics only. This is not an authorization signal or an RPC field.
+    [[nodiscard]] auto waiting_close_count() const noexcept -> std::uint32_t {
+        return close_waiters_.load();
+    }
 
     // A route close is terminal for this exact lease. An explicit later activation receives a
     // different generation and is not affected by a stale close call.
@@ -169,6 +200,12 @@ class OriginPreflightState final {
         OriginPreflight preflight;
         std::chrono::steady_clock::time_point expires_at;
         MachineIdentity requester_broker;
+    };
+
+    struct VerifiedPending final {
+        OriginPreflight preflight;
+        std::chrono::steady_clock::time_point expires_at;
+        VerifiedOriginPreflight::SigningToken signing_token;
     };
 
     auto prune_expired(std::chrono::steady_clock::time_point now) -> void;
@@ -183,7 +220,9 @@ class OriginPreflightState final {
     OriginPreflightPeerClassifier &classifier_;
     std::mutex mutex_;
     std::map<std::array<std::byte, 16>, Pending> pending_;
+    std::map<std::array<std::byte, 16>, VerifiedPending> verified_;
     std::map<std::array<std::byte, 16>, OriginPreflightLease> active_leases_;
+    std::atomic<std::uint32_t> close_waiters_{0U};
     std::uint64_t next_lease_generation_{1U};
 };
 

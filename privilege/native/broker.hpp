@@ -270,12 +270,13 @@ struct TargetChallengeSigningRequest final {
     std::filesystem::path private_key;
 };
 
-// The target receives this only after OriginPreflightState has verified and consumed the POR.
-// The reference is an unforgeable claim capability: callers cannot construct a
-// VerifiedOriginPreflight or substitute relay-provided fields for it.
+// The target receives this only after OriginPreflightState has verified the POR. The state keeps
+// the claim live until signing consumes it, so callers cannot use a copied capability after route
+// closure or its deadline. Neither reference is represented in an RPC payload.
 struct TargetChallengeV2SigningRequest final {
     ChallengeV2 challenge;
     const VerifiedOriginPreflight &origin_preflight;
+    OriginPreflightState &origin_state;
     std::filesystem::path private_key;
 };
 

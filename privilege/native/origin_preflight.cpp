@@ -71,6 +71,24 @@ namespace {
                                 : Result<Nonce>{std::unexpected{Error::unavailable}};
 }
 
+[[nodiscard]] auto new_signing_token() -> Result<std::array<std::byte, 16>> {
+    std::array<std::byte, 16> token;
+    std::size_t offset{};
+    while (offset < token.size()) {
+        const ssize_t received =
+            ::getrandom(token.data() + offset, token.size() - offset, GRND_NONBLOCK);
+        if (received < 0 && errno == EINTR) {
+            continue;
+        }
+        if (received <= 0) {
+            return std::unexpected{Error::unavailable};
+        }
+        offset += static_cast<std::size_t>(received);
+    }
+    return nonzero(token) ? Result<std::array<std::byte, 16>>{token}
+                          : Result<std::array<std::byte, 16>>{std::unexpected{Error::unavailable}};
+}
+
 } // namespace
 
 auto SteadyOriginPreflightClock::now() const noexcept -> std::chrono::steady_clock::time_point {
@@ -121,6 +139,7 @@ auto OriginPreflightState::create(OriginPreflightPolicy policy, const OriginPref
 
 auto OriginPreflightState::prune_expired(const std::chrono::steady_clock::time_point now) -> void {
     std::erase_if(pending_, [now](const auto &entry) { return entry.second.expires_at <= now; });
+    std::erase_if(verified_, [now](const auto &entry) { return entry.second.expires_at <= now; });
 }
 
 auto OriginPreflightState::classify_remote_scope(const KernelPeer &peer, const RouteId &route_id)
@@ -169,6 +188,9 @@ auto OriginPreflightState::activate_route(const KernelPeer &peer, const RootPoli
     std::erase_if(pending_, [&route_id](const auto &entry) {
         return entry.second.preflight.route_id.value == route_id.value;
     });
+    std::erase_if(verified_, [&route_id](const auto &entry) {
+        return entry.second.preflight.route_id.value == route_id.value;
+    });
     return lease;
 }
 
@@ -204,7 +226,8 @@ auto OriginPreflightState::issue(const KernelPeer &peer, const RootPolicy &polic
     const bool nonce_already_pending = std::ranges::any_of(pending_, [&nonce](const auto &entry) {
         return entry.second.preflight.target_nonce.value == nonce->value;
     });
-    if (pending_.size() >= policy_.maximum_pending || pending_.contains(request_id.value) ||
+    if (pending_.size() + verified_.size() >= policy_.maximum_pending ||
+        pending_.contains(request_id.value) || verified_.contains(request_id.value) ||
         nonce_already_pending) {
         return std::unexpected{Error::denied};
     }
@@ -278,6 +301,10 @@ auto OriginPreflightState::claim(const KernelPeer &peer, const RootPolicy &polic
     if (!origin_binding.has_value()) {
         return std::unexpected{origin_binding.error()};
     }
+    const auto signing_token = new_signing_token();
+    if (!signing_token.has_value()) {
+        return std::unexpected{signing_token.error()};
+    }
     {
         std::scoped_lock const lock{mutex_};
         const auto now = clock_.now();
@@ -294,21 +321,72 @@ auto OriginPreflightState::claim(const KernelPeer &peer, const RootPolicy &polic
             !same_lease(active->second, found->second.preflight.lease)) {
             return std::unexpected{Error::denied};
         }
+        const auto [unused, inserted] =
+            verified_.emplace(found->first, VerifiedPending{
+                                                .preflight = found->second.preflight,
+                                                .expires_at = found->second.expires_at,
+                                                .signing_token = *signing_token,
+                                            });
+        (void)unused;
+        if (!inserted) {
+            return std::unexpected{Error::unavailable};
+        }
         pending_.erase(found);
     }
-    return VerifiedOriginPreflight{pending.preflight,        attestation.requester_caller,
-                                   pending.requester_broker, attestation,
-                                   *origin_record,           *origin_binding};
+    return VerifiedOriginPreflight{pending.preflight,
+                                   attestation.requester_caller,
+                                   pending.requester_broker,
+                                   attestation,
+                                   *origin_record,
+                                   *origin_binding,
+                                   *signing_token};
+}
+
+auto OriginPreflightState::acquire_signing_lease(const RootPolicy &policy,
+                                                 const VerifiedOriginPreflight &claim)
+    -> Result<OriginPreflightSigningLease> {
+    const RouteEnrollment *const enrollment = policy.find_route(claim.preflight.route_id);
+    if (!policy_matches(policy, policy_) || enrollment == nullptr ||
+        claim.preflight.target_boot_identity.value != policy.boot_identity().value ||
+        claim.preflight.policy_generation != policy.policy_generation() ||
+        enrollment->requester_broker.pinned_key != claim.requester_broker.pinned_key) {
+        return std::unexpected{Error::denied};
+    }
+    std::unique_lock lock{mutex_};
+    prune_expired(clock_.now());
+    const auto found = verified_.find(claim.preflight.request_id.value);
+    if (found == verified_.end() ||
+        found->second.preflight.route_id.value != claim.preflight.route_id.value ||
+        found->second.preflight.target_nonce.value != claim.preflight.target_nonce.value ||
+        !same_lease(found->second.preflight.lease, claim.preflight.lease) ||
+        found->second.signing_token != claim.signing_token_) {
+        return std::unexpected{Error::denied};
+    }
+    const auto active = active_leases_.find(found->second.preflight.route_id.value);
+    if (active == active_leases_.end() ||
+        !same_lease(active->second, found->second.preflight.lease)) {
+        return std::unexpected{Error::denied};
+    }
+    verified_.erase(found);
+    return OriginPreflightSigningLease{std::move(lock)};
 }
 
 auto OriginPreflightState::close_route(const OriginPreflightLease &lease) -> Result<void> {
-    std::scoped_lock const lock{mutex_};
+    std::unique_lock lock{mutex_, std::defer_lock};
+    if (!lock.try_lock()) {
+        close_waiters_.fetch_add(1U);
+        lock.lock();
+        close_waiters_.fetch_sub(1U);
+    }
     prune_expired(clock_.now());
     const auto active = active_leases_.find(lease.route_id.value);
     if (active == active_leases_.end() || !same_lease(active->second, lease)) {
         return std::unexpected{Error::denied};
     }
     std::erase_if(pending_, [&lease](const auto &entry) {
+        return same_lease(entry.second.preflight.lease, lease);
+    });
+    std::erase_if(verified_, [&lease](const auto &entry) {
         return same_lease(entry.second.preflight.lease, lease);
     });
     active_leases_.erase(active);
