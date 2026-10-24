@@ -1591,7 +1591,8 @@ struct ControlledJob final {
 auto prepare_controlled_job(privilege::Launcher &launcher, const privilege::Route &route,
                             const privilege::Scope &scope, const privilege::ByteView public_key,
                             const privilege::PrecommitSources &sources,
-                            const bool hold_command = false) -> std::optional<ControlledJob> {
+                            const bool hold_command = false, const bool attach_turn = true)
+    -> std::optional<ControlledJob> {
     const auto output = random_id();
     auto job = lifecycle_job(launcher, scope, output, hold_command);
     if (!job.has_value()) {
@@ -1605,7 +1606,7 @@ auto prepare_controlled_job(privilege::Launcher &launcher, const privilege::Rout
         return std::nullopt;
     }
     auto receipt = verified_receipt(launcher, *job, route, public_key);
-    if (!receipt.has_value() || !attach_guest_turn(launcher, *job)) {
+    if (!receipt.has_value() || (attach_turn && !attach_guest_turn(launcher, *job))) {
         const auto cancelled = launcher.cancel_job(job->request_id);
         if (!cancelled.has_value()) {
             std::cerr << "authority seat_loss stage=cleanup_after_receipt\n";
@@ -1787,30 +1788,23 @@ auto seat_death_probe() -> int {
     return initially_live && delivered && observed && !sources->live() ? 0 : 1;
 }
 
-auto watch_commit_then_end_seat(const privilege::RequestId &request_id, const int command,
+auto watch_commit_then_end_seat(privilege::OutcomeStore &outcomes,
+                                const privilege::RequestId &request_id, const int command,
                                 const int report) -> void {
-    const int command_copy = ::fcntl(command, F_DUPFD_CLOEXEC, 20);
-    const int report_copy = ::fcntl(report, F_DUPFD_CLOEXEC, 20);
-    if (command_copy < 0 || report_copy < 0 || ::dup2(command_copy, STDIN_FILENO) < 0 ||
-        ::dup2(report_copy, STDOUT_FILENO) < 0 || ::close_range(3U, UINT_MAX, 0) != 0) {
-        _exit(76);
-    }
-    auto outcomes =
-        privilege::OutcomeStore::open(std::filesystem::path{guest_state_root} / "outcomes");
-    if (!outcomes.has_value()) {
-        _exit(77);
-    }
+    // The fork inherits the store's locked open file description. Reopening
+    // this directory would conflict with the parent's exclusive flock.
+    (void)::close(marker_descriptor);
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{12};
     while (std::chrono::steady_clock::now() < deadline) {
-        const auto current = (*outcomes)->query(request_id);
+        const auto current = outcomes.query(request_id);
         if (!current.has_value()) {
             _exit(78);
         }
         if (std::holds_alternative<privilege::Committed>(current->outcome)) {
             constexpr char death{'S'};
             constexpr char observed{'C'};
-            const bool delivered = ::write(STDIN_FILENO, &death, 1U) == 1 &&
-                                   ::write(STDOUT_FILENO, &observed, 1U) == 1;
+            const bool delivered =
+                ::write(command, &death, 1U) == 1 && ::write(report, &observed, 1U) == 1;
             _exit(delivered ? 0 : 79);
         }
         if (std::holds_alternative<privilege::Finished>(current->outcome)) {
@@ -1822,16 +1816,19 @@ auto watch_commit_then_end_seat(const privilege::RequestId &request_id, const in
 }
 
 auto log_postcommit_failure(const bool result_ok, const bool watcher_ok, const bool controller_ok,
-                            const bool event_before_end, const bool cancel_safe) -> void {
+                            const bool event_before_end, const bool cancel_safe,
+                            const std::optional<int> watcher_status,
+                            const std::optional<int> controller_status) -> void {
     std::cerr << "authority seat_death stage=postcommit"
               << " result=" << result_ok << " watcher=" << watcher_ok
               << " controller=" << controller_ok << " event_before_end=" << event_before_end
-              << " cancel=" << cancel_safe << '\n';
+              << " cancel=" << cancel_safe << " watcher_status=" << watcher_status.value_or(-1)
+              << " controller_status=" << controller_status.value_or(-1) << '\n';
 }
 
-auto run_postcommit_seat_death(privilege::Launcher &launcher, const privilege::Route &route,
-                               const privilege::Scope &scope, const privilege::ByteView public_key)
-    -> bool {
+auto run_postcommit_seat_death(privilege::Launcher &launcher, privilege::OutcomeStore &outcomes,
+                               const privilege::Route &route, const privilege::Scope &scope,
+                               const privilege::ByteView public_key) -> bool {
     auto controller = start_root_loss_controller(RootLossEvent::seat_death);
     if (!controller.has_value()) {
         return false;
@@ -1843,9 +1840,9 @@ auto run_postcommit_seat_death(privilege::Launcher &launcher, const privilege::R
     {
         auto sources = privilege::PrecommitSources::create(controller->seat.get(),
                                                            controller->transport.get());
-        auto job = sources.has_value()
-                       ? prepare_controlled_job(launcher, route, scope, public_key, *sources, true)
-                       : std::nullopt;
+        auto job = sources.has_value() ? prepare_controlled_job(launcher, route, scope, public_key,
+                                                                *sources, true, false)
+                                       : std::nullopt;
         if (!job.has_value()) {
             std::cerr << "authority seat_death stage=postcommit_prepare\n";
             (void)trigger_root_loss_controller(*controller, 'X');
@@ -1858,14 +1855,23 @@ auto run_postcommit_seat_death(privilege::Launcher &launcher, const privilege::R
         }
         Descriptor const report_read{reports[0]};
         Descriptor report_write{reports[1]};
+        // Fork before attaching the target turn so the watcher cannot retain it.
         const auto watcher = ::fork();
         if (watcher == 0) {
-            watch_commit_then_end_seat(job->job.request_id, controller->command.get(),
+            (void)::close(report_read.get());
+            watch_commit_then_end_seat(outcomes, job->job.request_id, controller->command.get(),
                                        report_write.get());
         }
         report_write.reset();
         controller->command.reset();
         if (watcher <= 0) {
+            (void)wait_for_death_worker(controller->process);
+            controller->process = -1;
+            return false;
+        }
+        if (!attach_guest_turn(launcher, job->job)) {
+            (void)::syscall(SYS_kill, watcher, 9);
+            (void)::waitpid(watcher, nullptr, 0);
             (void)wait_for_death_worker(controller->process);
             controller->process = -1;
             return false;
@@ -1900,7 +1906,10 @@ auto run_postcommit_seat_death(privilege::Launcher &launcher, const privilege::R
                       job->job.parent.pid > 0 && job->job.child.pid > 0;
         if (!after_commit || !cancel_safe) {
             log_postcommit_failure(result_ok, watcher_ok, controller_ok, event_before_end,
-                                   cancel_safe);
+                                   cancel_safe, watcher_status, controller_status);
+            if (!result_ok) {
+                report_failed_commit(launcher, job->job.request_id, result);
+            }
         }
     }
     controller->seat.reset();
@@ -1946,7 +1955,7 @@ auto run_selected_mode(const RunMode mode, privilege::Launcher &launcher,
         return run_multiple(launcher, route, scope, public_key) ? 0 : 1;
     case RunMode::seat_death:
         return run_precommit_seat_death(launcher, route, scope, public_key) &&
-                       run_postcommit_seat_death(launcher, route, scope, public_key)
+                       run_postcommit_seat_death(launcher, outcomes, route, scope, public_key)
                    ? 0
                    : 1;
     case RunMode::one_request:
