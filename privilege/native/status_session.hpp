@@ -4,25 +4,39 @@
 #include "status_protocol.hpp"
 
 #include <chrono>
+#include <cstdint>
 #include <map>
 #include <memory>
 #include <mutex>
 
 namespace omarchy::privilege {
 
-// PST records form a separate signature namespace. Implementations must not route these calls to
-// the invocation, approval, route, or origin signing purposes.
+// This is intentionally not SignedPurpose. PST v1 recovery records have their own cryptographic
+// namespace and must never be passed to an invocation, approval, route, or origin signer.
+enum class StatusSignaturePurpose : std::uint8_t {
+    recovery_status_v1 = 0xA5U,
+};
+
+// The production adapter must select a signing key/domain dedicated to recovery_status_v1. The
+// record is the exact canonical PST bytes; it is not an invocation-protocol frame.
 class StatusRecordSigner {
   public:
     virtual ~StatusRecordSigner() = default;
-    [[nodiscard]] virtual auto sign_status(ByteView record) const -> Result<Bytes> = 0;
+    [[nodiscard]] virtual auto sign_status(StatusSignaturePurpose purpose, ByteView record) const
+        -> Result<Bytes> = 0;
 };
 
 class StatusRecordVerifier {
   public:
     virtual ~StatusRecordVerifier() = default;
-    [[nodiscard]] virtual auto verify_status(const MachineIdentity &identity, ByteView record,
+    [[nodiscard]] virtual auto verify_status(StatusSignaturePurpose purpose,
+                                             const MachineIdentity &identity, ByteView record,
                                              ByteView signature) const -> Result<void> = 0;
+};
+
+struct VerifiedStatusOutcome final {
+    RequestOwner owner;
+    ExecutionResult execution;
 };
 
 // This root-owned boundary must derive owner information from a durable record and live kernel
@@ -34,8 +48,12 @@ class StatusOwnerAuthority {
     virtual ~StatusOwnerAuthority() = default;
     [[nodiscard]] virtual auto verify_owner(const KernelPeer &peer, const RequestId &request_id)
         -> Result<RequestOwner> = 0;
-    [[nodiscard]] virtual auto query_outcome(const RequestId &request_id)
-        -> Result<ExecutionResult> = 0;
+    // Verify the live peer and read the durable outcome in one authority transaction/critical
+    // section. Returning them separately would leave a TOCTOU window between authorization and
+    // disclosure.
+    [[nodiscard]] virtual auto verify_owner_and_read_outcome(const KernelPeer &peer,
+                                                             const RequestId &request_id)
+        -> Result<VerifiedStatusOutcome> = 0;
 };
 
 class StatusNonceSource {
@@ -84,11 +102,19 @@ class StatusSession final {
         std::chrono::nanoseconds expires_at{};
     };
 
+  public:
+    class ConstructionToken final {
+      private:
+        friend class StatusSession;
+        ConstructionToken() = default;
+    };
+
+    // Public only so std::make_unique can retain sole ownership. ConstructionToken confines
+    // construction to create(), which validates the policy first.
     StatusSession(StatusSessionPolicy policy, StatusOwnerAuthority &authority,
                   StatusNonceSource &nonces, StatusRecordSigner &signer,
-                  StatusRecordVerifier &verifier, const StatusClock &clock);
+                  StatusRecordVerifier &verifier, const StatusClock &clock, ConstructionToken);
 
-  public:
     [[nodiscard]] static auto create(StatusSessionPolicy policy, StatusOwnerAuthority &authority,
                                      StatusNonceSource &nonces, StatusRecordSigner &signer,
                                      StatusRecordVerifier &verifier, const StatusClock &clock)

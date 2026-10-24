@@ -28,7 +28,7 @@ constexpr std::string_view challenge_golden{
     "50535401010102030405060708090a0b0c0d0e0f10"
     "2122232425262728292a2b2c2d2e2f30"
     "4142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f60"
-    "00000004626f6f74"
+    "00000020000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
     "0000000000000007"
     "000000020102000000020304"
     "000003e8"
@@ -46,7 +46,7 @@ constexpr std::string_view outcome_golden{
     "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"
     "030000002a"};
 constexpr std::string_view challenge_digest_golden{
-    "7aded77c9d9241ca324878684de80cc5bda10ee749aef4b17484e45420e705d0"};
+    "c09f7698a2123457514b10775e4b75b05333f24a7070655786c6144e69658a32"};
 
 auto filled_id(const unsigned char first) -> privilege::RequestId {
     privilege::RequestId result{};
@@ -89,10 +89,13 @@ auto challenge() -> privilege::StatusChallenge {
             {
                 .value =
                     {
-                        std::byte{'b'},
-                        std::byte{'o'},
-                        std::byte{'o'},
-                        std::byte{'t'},
+                        std::byte{0},  std::byte{1},  std::byte{2},  std::byte{3},  std::byte{4},
+                        std::byte{5},  std::byte{6},  std::byte{7},  std::byte{8},  std::byte{9},
+                        std::byte{10}, std::byte{11}, std::byte{12}, std::byte{13}, std::byte{14},
+                        std::byte{15}, std::byte{16}, std::byte{17}, std::byte{18}, std::byte{19},
+                        std::byte{20}, std::byte{21}, std::byte{22}, std::byte{23}, std::byte{24},
+                        std::byte{25}, std::byte{26}, std::byte{27}, std::byte{28}, std::byte{29},
+                        std::byte{30}, std::byte{31},
                     },
             },
         .policy_generation = 7U,
@@ -237,7 +240,12 @@ auto test_rejection() -> bool {
         return false;
     }
     first = challenge();
-    first.target_boot_identity.value.resize(129U, std::byte{'x'});
+    first.target_boot_identity.value.pop_back();
+    if (privilege::encode_status_challenge(first).has_value()) {
+        return false;
+    }
+    first = challenge();
+    first.target_boot_identity.value.push_back(std::byte{32});
     if (privilege::encode_status_challenge(first).has_value()) {
         return false;
     }

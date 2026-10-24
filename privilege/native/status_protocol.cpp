@@ -21,7 +21,7 @@ namespace {
 // These are record bytes for a future dedicated SSH signature namespace, not an RPC frame.
 constexpr std::array magic{std::byte{'P'}, std::byte{'S'}, std::byte{'T'}, std::byte{1}};
 constexpr std::size_t maximum_record_bytes{2'048U};
-constexpr std::size_t maximum_boot_bytes{128U};
+constexpr std::size_t boot_identity_bytes{32U};
 constexpr std::size_t maximum_broker_bytes{512U};
 constexpr std::size_t digest_bytes{32U};
 constexpr auto maximum_deadline = std::chrono::seconds{600};
@@ -38,8 +38,7 @@ template <std::size_t Size>
 }
 
 [[nodiscard]] auto valid_boot(const BootIdentity &identity) -> bool {
-    return !identity.value.empty() && identity.value.size() <= maximum_boot_bytes &&
-           std::ranges::find(identity.value, std::byte{}) == identity.value.end();
+    return identity.value.size() == boot_identity_bytes;
 }
 
 [[nodiscard]] auto valid_digest(const ChallengeDigest &digest) -> bool {
@@ -225,7 +224,7 @@ auto decode_status_challenge(const ByteView bytes) -> Result<StatusChallenge> {
         return invalid();
     }
     const auto binding = read_binding(*reader);
-    const auto boot = reader->field(maximum_boot_bytes);
+    const auto boot = reader->field(boot_identity_bytes);
     const auto generation = reader->u64();
     const auto target = reader->field(maximum_broker_bytes);
     const auto requester = reader->field(maximum_broker_bytes);

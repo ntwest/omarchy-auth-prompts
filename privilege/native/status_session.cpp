@@ -22,12 +22,17 @@ template <std::size_t Size>
 }
 
 [[nodiscard]] auto valid_policy(const StatusSessionPolicy &policy) -> bool {
-    return !policy.target_boot_identity.value.empty() && policy.policy_generation != 0U &&
+    return policy.target_boot_identity.value.size() == 32U && policy.policy_generation != 0U &&
            !policy.target_broker.pinned_key.empty() &&
            policy.proof_lifetime > std::chrono::nanoseconds{0} &&
            policy.proof_lifetime <= Limits::maximum_approval_duration &&
            policy.maximum_pending > 0U &&
            policy.maximum_pending <= Limits::maximum_pending_jobs_per_uid;
+}
+
+template <typename PendingMap>
+auto prune_expired(PendingMap &pending, const std::chrono::nanoseconds now) -> void {
+    std::erase_if(pending, [now](const auto &entry) { return now >= entry.second.expires_at; });
 }
 
 [[nodiscard]] auto peer_matches_owner(const KernelPeer &peer, const RequestOwner &owner) -> bool {
@@ -67,7 +72,8 @@ template <std::size_t Size>
 
 StatusSession::StatusSession(StatusSessionPolicy policy, StatusOwnerAuthority &authority,
                              StatusNonceSource &nonces, StatusRecordSigner &signer,
-                             StatusRecordVerifier &verifier, const StatusClock &clock)
+                             StatusRecordVerifier &verifier, const StatusClock &clock,
+                             ConstructionToken)
     : policy_{std::move(policy)}, authority_{authority}, nonces_{nonces}, signer_{signer},
       verifier_{verifier}, clock_{clock} {}
 
@@ -78,8 +84,8 @@ auto StatusSession::create(StatusSessionPolicy policy, StatusOwnerAuthority &aut
     if (!valid_policy(policy)) {
         return std::unexpected{Error::invalid_input};
     }
-    return std::unique_ptr<StatusSession>{
-        new StatusSession(std::move(policy), authority, nonces, signer, verifier, clock)};
+    return std::make_unique<StatusSession>(std::move(policy), authority, nonces, signer, verifier,
+                                           clock, ConstructionToken{});
 }
 
 auto StatusSession::issue(const KernelPeer &peer, const RequestId &request_id)
@@ -116,17 +122,19 @@ auto StatusSession::issue(const KernelPeer &peer, const RequestId &request_id)
     if (!record.has_value()) {
         return std::unexpected{record.error()};
     }
-    const auto signature = signer_.sign_status(*record);
+    const auto signature = signer_.sign_status(StatusSignaturePurpose::recovery_status_v1, *record);
     if (!signature.has_value() || signature->empty()) {
         return std::unexpected{signature.has_value() ? Error::denied : signature.error()};
     }
-    const auto verified = verifier_.verify_status(policy_.target_broker, *record, *signature);
+    const auto verified = verifier_.verify_status(StatusSignaturePurpose::recovery_status_v1,
+                                                  policy_.target_broker, *record, *signature);
     if (!verified.has_value()) {
         return std::unexpected{verified.error()};
     }
     const auto now = clock_.now();
     const auto expiry = now + policy_.proof_lifetime;
     const std::scoped_lock lock{mutex_};
+    prune_expired(pending_, now);
     if (pending_.size() >= policy_.maximum_pending || pending_.contains(nonce->value)) {
         return std::unexpected{Error::denied};
     }
@@ -171,18 +179,12 @@ auto StatusSession::answer(const KernelPeer &peer, const StatusProofSubmission &
     if (!peer_matches_owner(peer, pending.owner)) {
         return std::unexpected{Error::denied};
     }
-    const auto current_owner = authority_.verify_owner(peer, proof->request_id);
-    if (!current_owner.has_value()) {
-        return std::unexpected{current_owner.error()};
-    }
-    if (!peer_matches_owner(peer, *current_owner) || !same_owner(*current_owner, pending.owner)) {
-        return std::unexpected{Error::denied};
-    }
     const auto matches = proof_matches(*proof, pending.challenge, pending.owner);
     if (!matches.has_value()) {
         return std::unexpected{matches.error()};
     }
-    const auto verified = verifier_.verify_status(pending.owner.requester_broker, submission.record,
+    const auto verified = verifier_.verify_status(StatusSignaturePurpose::recovery_status_v1,
+                                                  pending.owner.requester_broker, submission.record,
                                                   submission.signature);
     if (!verified.has_value()) {
         return std::unexpected{verified.error()};
@@ -199,11 +201,13 @@ auto StatusSession::answer(const KernelPeer &peer, const StatusProofSubmission &
         }
         pending_.erase(found);
     }
-    const auto execution = authority_.query_outcome(proof->request_id);
-    if (!execution.has_value()) {
-        return std::unexpected{execution.error()};
+    const auto verified_outcome = authority_.verify_owner_and_read_outcome(peer, proof->request_id);
+    if (!verified_outcome.has_value()) {
+        return std::unexpected{verified_outcome.error()};
     }
-    if (execution->request_id.value != proof->request_id.value) {
+    if (!peer_matches_owner(peer, verified_outcome->owner) ||
+        !same_owner(verified_outcome->owner, pending.owner) ||
+        verified_outcome->execution.request_id.value != proof->request_id.value) {
         return std::unexpected{Error::denied};
     }
     const auto digest = status_challenge_digest(pending.challenge);
@@ -215,18 +219,18 @@ auto StatusSession::answer(const KernelPeer &peer, const StatusProofSubmission &
         .route_id = proof->route_id,
         .target_nonce = proof->target_nonce,
         .challenge_digest = *digest,
-        .outcome = execution->outcome,
+        .outcome = verified_outcome->execution.outcome,
     };
     const auto record = encode_status_outcome(outcome);
     if (!record.has_value()) {
         return std::unexpected{record.error()};
     }
-    const auto signature = signer_.sign_status(*record);
+    const auto signature = signer_.sign_status(StatusSignaturePurpose::recovery_status_v1, *record);
     if (!signature.has_value() || signature->empty()) {
         return std::unexpected{signature.has_value() ? Error::denied : signature.error()};
     }
-    const auto target_verified =
-        verifier_.verify_status(policy_.target_broker, *record, *signature);
+    const auto target_verified = verifier_.verify_status(
+        StatusSignaturePurpose::recovery_status_v1, policy_.target_broker, *record, *signature);
     if (!target_verified.has_value()) {
         return std::unexpected{target_verified.error()};
     }

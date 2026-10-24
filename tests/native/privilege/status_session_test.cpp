@@ -6,12 +6,16 @@
 #include <array>
 #include <chrono>
 #include <cstddef>
+#include <cstdint>
 #include <expected>
+#include <fcntl.h>
 #include <iostream>
 #include <memory>
 #include <openssl/evp.h>
 #include <string_view>
 #include <sys/socket.h>
+#include <sys/wait.h>
+#include <type_traits>
 #include <unistd.h>
 #include <utility>
 #include <variant>
@@ -19,6 +23,8 @@
 namespace privilege = omarchy::privilege;
 
 namespace {
+
+static_assert(!std::is_convertible_v<privilege::SignedPurpose, privilege::StatusSignaturePurpose>);
 
 class Key final {
   public:
@@ -104,9 +110,12 @@ class Key final {
 class FixtureSigner final : public privilege::StatusRecordSigner {
   public:
     explicit FixtureSigner(const Key &key) : key_{key} {}
-    [[nodiscard]] auto sign_status(const privilege::ByteView record) const
+    [[nodiscard]] auto sign_status(const privilege::StatusSignaturePurpose purpose,
+                                   const privilege::ByteView record) const
         -> privilege::Result<privilege::Bytes> override {
-        return key_.sign(record);
+        return purpose == privilege::StatusSignaturePurpose::recovery_status_v1
+                   ? key_.sign(record)
+                   : privilege::Result<privilege::Bytes>{std::unexpected{privilege::Error::denied}};
     }
 
   private:
@@ -117,10 +126,14 @@ class FixtureVerifier final : public privilege::StatusRecordVerifier {
   public:
     FixtureVerifier(const Key &target, const Key &requester)
         : target_{target}, requester_{requester} {}
-    [[nodiscard]] auto verify_status(const privilege::MachineIdentity &identity,
+    [[nodiscard]] auto verify_status(const privilege::StatusSignaturePurpose purpose,
+                                     const privilege::MachineIdentity &identity,
                                      const privilege::ByteView record,
                                      const privilege::ByteView signature) const
         -> privilege::Result<void> override {
+        if (purpose != privilege::StatusSignaturePurpose::recovery_status_v1) {
+            return std::unexpected{privilege::Error::denied};
+        }
         const Key *const key = identity.pinned_key == target_.identity().pinned_key ? &target_
                                : identity.pinned_key == requester_.identity().pinned_key
                                    ? &requester_
@@ -144,18 +157,30 @@ class FixtureAuthority final : public privilege::StatusOwnerAuthority {
         ++owner_queries;
         return owner_;
     }
-    [[nodiscard]] auto query_outcome(const privilege::RequestId &id)
-        -> privilege::Result<privilege::ExecutionResult> override {
+    [[nodiscard]] auto verify_owner_and_read_outcome(const privilege::KernelPeer &,
+                                                     const privilege::RequestId &id)
+        -> privilege::Result<privilege::VerifiedStatusOutcome> override {
+        ++status_read_attempts;
+        if (!allow_status_read) {
+            return std::unexpected{privilege::Error::denied};
+        }
         ++outcome_queries;
-        return privilege::ExecutionResult{
-            .request_id = id,
-            .outcome = privilege::Finished{privilege::Exited{.status = 17}},
+        return privilege::VerifiedStatusOutcome{
+            .owner = owner_,
+            .execution =
+                {
+                    .request_id = id,
+                    .outcome = outcome_,
+                },
         };
     }
 
     unsigned int owner_queries{};
+    unsigned int status_read_attempts{};
     unsigned int outcome_queries{};
+    bool allow_status_read{true};
     privilege::RequestOwner owner_;
+    privilege::ExecutionOutcome outcome_{privilege::Finished{privilege::Exited{.status = 17}}};
 };
 
 class FixtureNonces final : public privilege::StatusNonceSource {
@@ -198,6 +223,60 @@ class FixtureClock final : public privilege::StatusClock {
                      std::unexpected{privilege::Error::unavailable}};
 }
 
+[[nodiscard]] auto peer_from_child() -> privilege::Result<privilege::KernelPeer> {
+    std::array<int, 2> sockets{};
+    std::array<int, 2> release{};
+    if (::socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sockets.data()) != 0) {
+        return std::unexpected{privilege::Error::unavailable};
+    }
+    if (::pipe2(release.data(), O_CLOEXEC) != 0) {
+        (void)::close(sockets[0]);
+        (void)::close(sockets[1]);
+        return std::unexpected{privilege::Error::unavailable};
+    }
+    if (!privilege::KernelPeer::enable_capture(sockets[1]).has_value()) {
+        (void)::close(sockets[0]);
+        (void)::close(sockets[1]);
+        (void)::close(release[0]);
+        (void)::close(release[1]);
+        return std::unexpected{privilege::Error::unavailable};
+    }
+    const auto child = ::fork();
+    if (child < 0) {
+        (void)::close(sockets[0]);
+        (void)::close(sockets[1]);
+        (void)::close(release[0]);
+        (void)::close(release[1]);
+        return std::unexpected{privilege::Error::unavailable};
+    }
+    if (child == 0) {
+        (void)::close(sockets[1]);
+        (void)::close(release[1]);
+        const std::byte marker{1};
+        const bool sent = ::send(sockets[0], &marker, 1U, MSG_NOSIGNAL) == 1;
+        (void)::close(sockets[0]);
+        std::byte permit{};
+        const bool released = ::read(release[0], &permit, 1U) == 1;
+        (void)::close(release[0]);
+        _exit(sent && released ? 0 : 1);
+    }
+    (void)::close(sockets[0]);
+    (void)::close(release[0]);
+    std::array<std::byte, 1> payload{};
+    auto received = privilege::KernelPeer::receive(sockets[1], payload);
+    (void)::close(sockets[1]);
+    const std::byte permit{1};
+    const bool released = ::write(release[1], &permit, 1U) == 1;
+    (void)::close(release[1]);
+    int child_status{};
+    const bool reaped = ::waitpid(child, &child_status, 0) == child && child_status == 0;
+    return received.has_value() && received->second == 1U && payload.front() == std::byte{1} &&
+                   released && reaped
+               ? privilege::Result<privilege::KernelPeer>{std::move(received->first)}
+               : privilege::Result<privilege::KernelPeer>{
+                     std::unexpected{privilege::Error::unavailable}};
+}
+
 [[nodiscard]] auto request() -> privilege::RequestId {
     privilege::RequestId value{};
     value.value.front() = std::byte{1};
@@ -226,7 +305,7 @@ class FixtureClock final : public privilege::StatusClock {
     privilege::Bytes boot;
     boot.reserve(32U);
     for (unsigned char value{}; value < 32U; ++value) {
-        boot.push_back(static_cast<std::byte>(value + 1U));
+        boot.push_back(static_cast<std::byte>(value));
     }
     return {
         .target_boot_identity = {.value = std::move(boot)},
@@ -299,7 +378,9 @@ class FixtureClock final : public privilege::StatusClock {
                    challenge->challenge.requester_broker.pinned_key ==
                        requester.identity().pinned_key,
                "challenge binds raw enrolled identities and policy") ||
-        !check(verifier.verify_status(target.identity(), challenge->record, challenge->signature)
+        !check(verifier
+                   .verify_status(privilege::StatusSignaturePurpose::recovery_status_v1,
+                                  target.identity(), challenge->record, challenge->signature)
                    .has_value(),
                "target signature verifies")) {
         return false;
@@ -313,7 +394,9 @@ class FixtureClock final : public privilege::StatusClock {
     return check(outcome.has_value(), "matching proof returns outcome") &&
            check(authority.outcome_queries == 1U, "status queries outcome once") &&
            check(privilege::decode_status_outcome(outcome->record).has_value(), "PST outcome") &&
-           check(verifier.verify_status(target.identity(), outcome->record, outcome->signature)
+           check(verifier
+                     .verify_status(privilege::StatusSignaturePurpose::recovery_status_v1,
+                                    target.identity(), outcome->record, outcome->signature)
                      .has_value(),
                  "outcome target signature verifies") &&
            check(std::holds_alternative<privilege::Finished>(outcome->outcome.outcome),
@@ -398,7 +481,7 @@ class FixtureClock final : public privilege::StatusClock {
            check(authority.outcome_queries == 0U, "refusals never query an outcome");
 }
 
-[[nodiscard]] auto changed_owner_refuses_before_status_query() -> bool {
+[[nodiscard]] auto changed_owner_authority_refuses_before_disclosure() -> bool {
     const Key target;
     const Key requester;
     auto kernel = peer();
@@ -422,21 +505,201 @@ class FixtureClock final : public privilege::StatusClock {
     const auto submission =
         proof_for(requester, *challenge, requester.identity(), kernel->process().uid);
     authority.owner_.requester_broker = target.identity();
+    authority.allow_status_read = false;
     const auto refused = submission.has_value()
                              ? (*session)->answer(*kernel, *submission)
                              : privilege::Result<privilege::SignedStatusOutcome>{
                                    std::unexpected{privilege::Error::invalid_input}};
     return check(!refused.has_value(), "changed owner refuses pending challenge") &&
-           check(authority.outcome_queries == 0U, "changed owner cannot query status");
+           check(authority.status_read_attempts == 1U && authority.outcome_queries == 0U,
+                 "owner authority refuses before returning status");
+}
+
+[[nodiscard]] auto prunes_expired_pending_before_capacity_check() -> bool {
+    const Key target;
+    const Key requester;
+    auto kernel = peer();
+    if (!target.valid() || !requester.valid() || !kernel.has_value()) {
+        return false;
+    }
+    FixtureAuthority authority{owner_for(*kernel, requester)};
+    FixtureNonces nonces;
+    FixtureClock clock;
+    FixtureSigner signer{target};
+    FixtureVerifier verifier{target, requester};
+    auto session_policy = policy(target);
+    session_policy.maximum_pending = 1U;
+    auto session = privilege::StatusSession::create(session_policy, authority, nonces, signer,
+                                                    verifier, clock);
+    const auto first = session.has_value() ? (*session)->issue(*kernel, request())
+                                           : privilege::Result<privilege::SignedStatusChallenge>{
+                                                 std::unexpected{privilege::Error::unavailable}};
+    clock.value += std::chrono::seconds{5};
+    auto next_request = request();
+    next_request.value[1] = std::byte{1};
+    const auto second = session.has_value() ? (*session)->issue(*kernel, next_request)
+                                            : privilege::Result<privilege::SignedStatusChallenge>{
+                                                  std::unexpected{privilege::Error::unavailable}};
+    return check(first.has_value(), "first challenge occupies the pending slot") &&
+           check(second.has_value(), "expired pending challenge is pruned before capacity check");
+}
+
+[[nodiscard]] auto requires_exact_raw_boot_identity_size() -> bool {
+    const Key target;
+    const Key requester;
+    auto kernel = peer();
+    if (!target.valid() || !requester.valid() || !kernel.has_value()) {
+        return false;
+    }
+    FixtureAuthority authority{owner_for(*kernel, requester)};
+    FixtureNonces nonces;
+    const FixtureClock clock;
+    FixtureSigner signer{target};
+    FixtureVerifier verifier{target, requester};
+    auto too_short = policy(target);
+    too_short.target_boot_identity.value.pop_back();
+    auto too_long = policy(target);
+    too_long.target_boot_identity.value.push_back(std::byte{32});
+    const auto short_session =
+        privilege::StatusSession::create(too_short, authority, nonces, signer, verifier, clock);
+    const auto long_session =
+        privilege::StatusSession::create(too_long, authority, nonces, signer, verifier, clock);
+    return check(!short_session.has_value(), "31-byte boot identity is refused") &&
+           check(!long_session.has_value(), "33-byte boot identity is refused");
+}
+
+[[nodiscard]] auto accepts_later_same_uid_recovery_peer() -> bool {
+    const Key target;
+    const Key requester;
+    auto original_peer = peer();
+    auto recovery_peer = peer_from_child();
+    if (!target.valid() || !requester.valid() || !original_peer.has_value() ||
+        !recovery_peer.has_value() ||
+        original_peer->process().pid == recovery_peer->process().pid ||
+        original_peer->process().uid != recovery_peer->process().uid) {
+        std::cerr << "failed: later peer prerequisites\n";
+        return false;
+    }
+    FixtureAuthority authority{owner_for(*original_peer, requester)};
+    FixtureNonces nonces;
+    const FixtureClock clock;
+    FixtureSigner signer{target};
+    FixtureVerifier verifier{target, requester};
+    auto session = privilege::StatusSession::create(policy(target), authority, nonces, signer,
+                                                    verifier, clock);
+    const auto challenge = session.has_value()
+                               ? (*session)->issue(*original_peer, request())
+                               : privilege::Result<privilege::SignedStatusChallenge>{
+                                     std::unexpected{privilege::Error::unavailable}};
+    const auto submission =
+        challenge.has_value()
+            ? proof_for(requester, *challenge, requester.identity(), recovery_peer->process().uid)
+            : privilege::Result<privilege::StatusProofSubmission>{
+                  std::unexpected{privilege::Error::invalid_input}};
+    const auto recovered = submission.has_value()
+                               ? (*session)->answer(*recovery_peer, *submission)
+                               : privilege::Result<privilege::SignedStatusOutcome>{
+                                     std::unexpected{privilege::Error::invalid_input}};
+    return check(challenge.has_value(), "later peer challenge") &&
+           check(submission.has_value(), "later peer proof") &&
+           check(recovered.has_value(),
+                 "later same-UID requester process may recover status after shell exit") &&
+           check(authority.outcome_queries == 1U, "recovery reveals one signed outcome");
+}
+
+[[nodiscard]] auto signs_unknown_outcome() -> bool {
+    const Key target;
+    const Key requester;
+    auto kernel = peer();
+    if (!target.valid() || !requester.valid() || !kernel.has_value()) {
+        return false;
+    }
+    FixtureAuthority authority{owner_for(*kernel, requester)};
+    authority.outcome_ = privilege::Unknown{};
+    FixtureNonces nonces;
+    const FixtureClock clock;
+    FixtureSigner signer{target};
+    FixtureVerifier verifier{target, requester};
+    auto session = privilege::StatusSession::create(policy(target), authority, nonces, signer,
+                                                    verifier, clock);
+    const auto challenge = session.has_value()
+                               ? (*session)->issue(*kernel, request())
+                               : privilege::Result<privilege::SignedStatusChallenge>{
+                                     std::unexpected{privilege::Error::unavailable}};
+    const auto submission =
+        challenge.has_value()
+            ? proof_for(requester, *challenge, requester.identity(), kernel->process().uid)
+            : privilege::Result<privilege::StatusProofSubmission>{
+                  std::unexpected{privilege::Error::invalid_input}};
+    const auto outcome = submission.has_value()
+                             ? (*session)->answer(*kernel, *submission)
+                             : privilege::Result<privilege::SignedStatusOutcome>{
+                                   std::unexpected{privilege::Error::invalid_input}};
+    return check(outcome.has_value(), "unknown durable outcome is recoverable") &&
+           check(std::holds_alternative<privilege::Unknown>(outcome->outcome.outcome),
+                 "recovered outcome remains unknown") &&
+           check(verifier
+                     .verify_status(privilege::StatusSignaturePurpose::recovery_status_v1,
+                                    target.identity(), outcome->record, outcome->signature)
+                     .has_value(),
+                 "unknown outcome is target-signed");
+}
+
+[[nodiscard]] auto rejects_generic_signature_namespaces() -> bool {
+    const Key target;
+    const Key requester;
+    auto kernel = peer();
+    if (!target.valid() || !requester.valid() || !kernel.has_value()) {
+        return false;
+    }
+    FixtureAuthority authority{owner_for(*kernel, requester)};
+    FixtureNonces nonces;
+    const FixtureClock clock;
+    FixtureSigner signer{target};
+    FixtureVerifier verifier{target, requester};
+    auto session = privilege::StatusSession::create(policy(target), authority, nonces, signer,
+                                                    verifier, clock);
+    const auto challenge = session.has_value()
+                               ? (*session)->issue(*kernel, request())
+                               : privilege::Result<privilege::SignedStatusChallenge>{
+                                     std::unexpected{privilege::Error::unavailable}};
+    if (!challenge.has_value()) {
+        return false;
+    }
+    const auto generic_namespace = [](const privilege::SignedPurpose purpose) {
+        return static_cast<privilege::StatusSignaturePurpose>(static_cast<std::uint8_t>(purpose));
+    };
+    const auto origin = generic_namespace(privilege::SignedPurpose::origin);
+    const auto invocation = generic_namespace(privilege::SignedPurpose::challenge);
+    return check(!signer.sign_status(origin, challenge->record).has_value(),
+                 "origin namespace cannot sign PST") &&
+           check(!verifier
+                      .verify_status(invocation, target.identity(), challenge->record,
+                                     challenge->signature)
+                      .has_value(),
+                 "invocation challenge namespace cannot verify PST");
 }
 
 } // namespace
 
 auto main() -> int {
-    return valid_flow_uses_status_only_records() &&
-                   invalid_proof_does_not_consume_but_replay_does() &&
-                   expired_or_unbound_owner_never_reveals_status() &&
-                   changed_owner_refuses_before_status_query()
-               ? 0
-               : 1;
+    const bool valid = valid_flow_uses_status_only_records();
+    const bool replay = invalid_proof_does_not_consume_but_replay_does();
+    const bool expiry = expired_or_unbound_owner_never_reveals_status();
+    const bool owner = changed_owner_authority_refuses_before_disclosure();
+    const bool pruned = prunes_expired_pending_before_capacity_check();
+    const bool boot_size = requires_exact_raw_boot_identity_size();
+    const bool later_peer = accepts_later_same_uid_recovery_peer();
+    const bool unknown = signs_unknown_outcome();
+    const bool namespace_isolated = rejects_generic_signature_namespaces();
+    bool passed = check(valid, "valid flow");
+    passed = check(replay, "replay flow") && passed;
+    passed = check(expiry, "expiry flow") && passed;
+    passed = check(owner, "owner flow") && passed;
+    passed = check(pruned, "capacity pruning flow") && passed;
+    passed = check(boot_size, "boot identity size flow") && passed;
+    passed = check(later_peer, "later peer flow") && passed;
+    passed = check(unknown, "unknown flow") && passed;
+    passed = check(namespace_isolated, "namespace isolation flow") && passed;
+    return passed ? 0 : 1;
 }
