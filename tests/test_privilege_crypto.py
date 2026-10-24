@@ -119,7 +119,8 @@ def _popup_admission_record(
     reply_uid: int = 0,
     reply_pid: int = 123,
     issued_ns: int = 1_000_000_000,
-    expires_ns: int = 2_000_000_000,
+    admission_open_expires_ns: int = 2_000_000_000,
+    reply_expires_ns: int = 121_000_000_000,
     selected_key: bytes = b"SHA256:" + b"A" * 43,
     nonce: bytes = b"\x05" * 32,
 ) -> bytes:
@@ -140,7 +141,8 @@ def _popup_admission_record(
             reply_pid.to_bytes(8, "big"),
             (456).to_bytes(8, "big"),
             issued_ns.to_bytes(8, "big"),
-            expires_ns.to_bytes(8, "big"),
+            admission_open_expires_ns.to_bytes(8, "big"),
+            reply_expires_ns.to_bytes(8, "big"),
             blob(b"issuer-broker"),
             blob(b"\x03" * 32),
             blob(b"seat-broker"),
@@ -266,7 +268,10 @@ def test_popup_admission_broker_signer_requires_canonical_pua_and_namespace(
         _popup_admission_record(reply_socket=b"/tmp/user-owned.sock"),
         _popup_admission_record(reply_uid=1000),
         _popup_admission_record(reply_pid=0),
-        _popup_admission_record(expires_ns=3_000_000_001),
+        _popup_admission_record(admission_open_expires_ns=3_000_000_001),
+        _popup_admission_record(admission_open_expires_ns=1_000_000_000),
+        _popup_admission_record(reply_expires_ns=2_000_000_000),
+        _popup_admission_record(reply_expires_ns=601_000_000_001),
         _popup_admission_record(selected_key=b"0406"),
         _popup_admission_record(nonce=bytes(32)),
     ):
@@ -296,7 +301,9 @@ def test_popup_admission_broker_signer_requires_canonical_pua_and_namespace(
         (
             _popup_admission_record(challenge_digest=b"\x06" * 31),
             _popup_admission_record(reply_uid=1000),
-            _popup_admission_record(expires_ns=3_000_000_001),
+            _popup_admission_record(admission_open_expires_ns=3_000_000_001),
+            _popup_admission_record(reply_expires_ns=2_000_000_000),
+            _popup_admission_record(reply_expires_ns=601_000_000_001),
             _popup_admission_record(selected_key=b"0406"),
             _popup_admission_record(nonce=bytes(32)),
         )

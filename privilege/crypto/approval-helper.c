@@ -163,7 +163,7 @@ static int parse_popup_admission(const u_char *record, size_t record_len) {
 	const u_char *at = record, *field;
 	size_t left = record_len, field_len;
 	uint32_t uid;
-	uint64_t pid, start, issued, expires;
+	uint64_t pid, start, issued, admission_open_expires, reply_expires;
 	if (left < 5 || left > MAX_PAYLOAD || memcmp(at, "PUA\001\267", 5) != 0) return -1;
 	at += 5; left -= 5;
 	if (take_bytes(&at, &left, 16, &field) || !bytes_nonzero(field, 16) ||
@@ -176,8 +176,12 @@ static int parse_popup_admission(const u_char *record, size_t record_len) {
 	    take_u64(&at, &left, &pid) || pid == 0 || pid > INT32_MAX ||
 	    take_u64(&at, &left, &start) || start == 0 ||
 	    take_u64(&at, &left, &issued) || issued > INT64_MAX ||
-	    take_u64(&at, &left, &expires) || expires > INT64_MAX ||
-	    expires <= issued || expires - issued > UINT64_C(2000000000) ||
+	    take_u64(&at, &left, &admission_open_expires) ||
+	    admission_open_expires > INT64_MAX || admission_open_expires <= issued ||
+	    admission_open_expires - issued > UINT64_C(2000000000) ||
+	    take_u64(&at, &left, &reply_expires) || reply_expires > INT64_MAX ||
+	    reply_expires <= admission_open_expires ||
+	    reply_expires - issued > UINT64_C(600000000000) ||
 	    take_field(&at, &left, &field, &field_len) || field_len == 0 || field_len > 512 ||
 	    take_field(&at, &left, &field, &field_len) || field_len != 32 ||
 	    take_field(&at, &left, &field, &field_len) || field_len == 0 || field_len > 512 ||
