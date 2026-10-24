@@ -1189,10 +1189,6 @@ auto finished_zero(const privilege::ExecutionResult &result) -> bool {
     return exited != nullptr && exited->status == 0;
 }
 
-auto guest_requester_broker() -> privilege::MachineIdentity {
-    return {.pinned_key = bytes("guest-requester-broker")};
-}
-
 auto enrolled_broker() -> privilege::MachineIdentity {
     privilege::MachineIdentity result;
     constexpr std::array<unsigned char, 19> header{
@@ -1204,6 +1200,14 @@ auto enrolled_broker() -> privilege::MachineIdentity {
     }
     for (unsigned char value{}; value < 32U; ++value) {
         result.pinned_key.push_back(static_cast<std::byte>(value + 1U));
+    }
+    return result;
+}
+
+auto guest_requester_broker() -> privilege::MachineIdentity {
+    auto result = enrolled_broker();
+    for (std::size_t index{19U}; index < result.pinned_key.size(); ++index) {
+        result.pinned_key[index] ^= std::byte{0x40};
     }
     return result;
 }
@@ -2297,6 +2301,8 @@ auto broker_admission_matrix(const privilege::AuthorityInstance &instance, privi
     const auto second_origin = signed_origin_attestation(*(*broker), *policy, received->second,
                                                          *invocation, random_id(), identity);
     if (!accepted.has_value() || !second_origin.has_value()) {
+        std::cerr << "admission first accepted=" << accepted.has_value()
+                  << " second origin=" << second_origin.has_value() << '\n';
         return failed("first_accepted_or_second_origin");
     }
     const privilege::OnwardPrepareAndSignRequest second{
