@@ -91,15 +91,13 @@ def _payload_path(role: str, source_path: str) -> str:
     return _ROOT_PAYLOADS[role]
 
 
-def _activation_proof(bundle: Path) -> privilege_install.ActivationBundleProof:
-    return privilege_install.ActivationBundleProof(
-        root=bundle,
-        required_uid=os.getuid(),
-    )
-
-
 def _require_activation_bundle(bundle: Path) -> None:
-    require_reviewed_activation_bundle(bundle, proof=_activation_proof(bundle))
+    require_reviewed_activation_bundle(bundle)
+
+
+@pytest.fixture(autouse=True)
+def _test_activation_owner(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(privilege_install, "_activation_owner_uid", os.getuid)
 
 
 def _write(path: Path, value: bytes) -> None:
@@ -664,15 +662,20 @@ def test_activation_bundle_rejects_substituted_root_popup_payload_metadata(
 
 def test_activation_bundle_rejects_a_user_owned_candidate_before_reading_it(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     bundle = _production_activation_bundle(tmp_path)
+    monkeypatch.setattr(privilege_install, "_activation_owner_uid", lambda: 0)
 
     with pytest.raises(PrivilegeBundleError, match="activation bundle directory is unsafe"):
         require_reviewed_activation_bundle(bundle)
 
 
-def test_activation_bundle_rejects_a_source_checkout_before_reading_it() -> None:
+def test_activation_bundle_rejects_a_source_checkout_before_reading_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     checkout = Path(__file__).resolve().parent.parent
+    monkeypatch.setattr(privilege_install, "_activation_owner_uid", lambda: 0)
 
     with pytest.raises(PrivilegeBundleError, match="activation bundle directory is unsafe"):
         require_reviewed_activation_bundle(checkout)

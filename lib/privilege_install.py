@@ -223,18 +223,6 @@ class ArtifactPin:
 
 
 @dataclass(frozen=True, slots=True)
-class ActivationBundleProof:
-    """The root-owned candidate path accepted for a future activation check.
-
-    Production uses the default root-owned proof. Tests may inject a temporary
-    path with their own UID without weakening the production call site.
-    """
-
-    root: Path
-    required_uid: int
-
-
-@dataclass(frozen=True, slots=True)
 class StagedPrivilegeBundle:
     """The copied bundle and its explicit unavailable state."""
 
@@ -524,6 +512,11 @@ _DIRECTORY_FLAGS: Final = os.O_RDONLY | os.O_CLOEXEC | os.O_DIRECTORY | os.O_NOF
 _REGULAR_FLAGS: Final = os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW
 
 
+def _activation_owner_uid() -> int:
+    """Return the only owner accepted by production activation validation."""
+    return 0
+
+
 def _open_activation_directory(bundle: Path, required_uid: int) -> int:
     """Retain one no-follow handle for every candidate-tree operation."""
     try:
@@ -713,28 +706,21 @@ def _verify_activation_artifacts(
             raise PrivilegeBundleError(f"activation artifact differs: {artifact.role}")
 
 
-def require_reviewed_activation_bundle(
-    bundle: Path, *, proof: ActivationBundleProof | None = None
-) -> None:
+def require_reviewed_activation_bundle(bundle: Path) -> None:
     """Refuse activation until every production role has an independent pin.
 
     Staging is intentionally narrower than activation. This check lets a
     future root lifecycle prove that a bundle has the complete production
     shape, but fails before any candidate key or digest becomes trusted.
     """
-    effective_proof = proof or ActivationBundleProof(root=bundle, required_uid=0)
-    if (
-        not bundle.is_absolute()
-        or not effective_proof.root.is_absolute()
-        or bundle != effective_proof.root
-        or effective_proof.required_uid < 0
-    ):
-        raise PrivilegeBundleError("activation bundle path proof is invalid")
-    directory = _open_activation_directory(bundle, effective_proof.required_uid)
+    if not bundle.is_absolute():
+        raise PrivilegeBundleError("activation bundle path is invalid")
+    required_uid = _activation_owner_uid()
+    directory = _open_activation_directory(bundle, required_uid)
     try:
         manifest = _json_bytes(
             _read_activation_regular(
-                directory, "manifest.json", effective_proof.required_uid
+                directory, "manifest.json", required_uid
             ),
             "manifest.json",
         )
@@ -761,10 +747,10 @@ def require_reviewed_activation_bundle(
         artifacts = _activation_artifacts(manifest["artifacts"])
         _keys(manifest["selected_keys"])
         validate_activation_bundle_tree(
-            directory, artifacts, effective_proof.required_uid
+            directory, artifacts, required_uid
         )
         _verify_activation_artifacts(
-            directory, artifacts, effective_proof.required_uid
+            directory, artifacts, required_uid
         )
     finally:
         os.close(directory)
