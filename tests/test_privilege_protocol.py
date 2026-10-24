@@ -155,6 +155,14 @@ def test_numbered_argv_accepts_the_exact_popup_display_boundary() -> None:
     assert len("\n".join(numbered_argv(argv))) == 16_384
 
 
+def test_pkexec_strings_refuse_control_heavy_numbered_display_before_pin() -> None:
+    """Valid UTF-8 bytes still need a bounded reversible approval display."""
+    argv = (b"\x01" * 4_095,) * 4
+
+    with pytest.raises(ProtocolError, match="display"):
+        validate_pkexec_strings(argv, display_limit=16_384)
+
+
 def test_pkexec_utf8_shortening_refuses_before_pin() -> None:
     """A byte-truncated UTF-8 string must not reach the hardware-PIN stage."""
     # The unshortened text is valid. Taking 23 bytes cuts the final euro sign in half.

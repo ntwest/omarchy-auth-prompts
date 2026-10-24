@@ -351,6 +351,8 @@ def validate_pkexec_strings(argv: Sequence[bytes], *, display_limit: int) -> Non
         rendered[:display_limit].decode("utf-8")
     except UnicodeDecodeError as exc:
         raise ProtocolError("shortened pkexec display is not valid UTF-8") from exc
+    # The approval card shows this reversible form before the PIN can be requested.
+    numbered_argv(argv)
 
 
 def _verify_helper() -> Path:
