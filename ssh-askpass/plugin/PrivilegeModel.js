@@ -31,9 +31,13 @@ function exactKeys(value, expected) {
 
 function plainLabel(value, maximum) {
   return typeof value === "string" && value.length > 0 && value.length <= maximum &&
-    !/[\u0000-\u001f\u007f-\u009f\u2028-\u202e\u2066-\u2069]/.test(value) &&
+    /^[\x20-\x7e]+$/.test(value) &&
     !/\bunknown\b/i.test(value) &&
     value.trim() === value
+}
+
+function argumentPrefix(index, length) {
+  return index + " [" + length + (length === 1 ? " byte" : " bytes") + "]: "
 }
 
 function validate(payload) {
@@ -56,15 +60,18 @@ function validate(payload) {
       payload.argv.length > MAX_ARGUMENTS) return false
   if (!Array.isArray(payload.argv[0]) || payload.argv[0].length === 0) return false
   var total = 0
+  var displayed = 0
   for (var i = 0; i < payload.argv.length; i++) {
     var argument = payload.argv[i]
     if (!Array.isArray(argument) || argument.length > MAX_ARGUMENT_BYTES) return false
+    displayed += argumentPrefix(i, argument.length).length + (i > 0 ? 1 : 0)
     for (var j = 0; j < argument.length; j++) {
       var byte = argument[j]
       if (!Number.isInteger(byte) || byte < 1 || byte > 255) return false
+      displayed += byte === 0x5c ? 2 : byte >= 0x20 && byte <= 0x7e ? 1 : 4
     }
     total += argument.length
-    if (total > MAX_AGGREGATE_BYTES) return false
+    if (total > MAX_AGGREGATE_BYTES || displayed > MAX_RENDERED_BYTES) return false
   }
   return total + payload.argv.length - 1 <= MAX_RENDERED_BYTES
 }
@@ -87,8 +94,7 @@ function summary(payload) {
 function rows(payload) {
   if (!validate(payload)) return null
   var argumentsText = payload.argv.map(function(argument, index) {
-    return index + " [" + argument.length + (argument.length === 1 ? " byte" : " bytes") +
-      "]: " + escapeArgument(argument)
+    return argumentPrefix(index, argument.length) + escapeArgument(argument)
   })
   return {
     phase: payload.phase,

@@ -69,17 +69,21 @@ assert.deepEqual(model.afterSubmit(payload("queue")), {view: "none", ms: 0})
 assert.deepEqual(model.afterSubmit({...good, preview: true}), {view: "none", ms: 0})
 
 const long = payload("queue")
-long.argv = Array.from({length: 4}, () => Array(4095).fill(0x78))
+long.argv = [4079, 4079, 4079, 4080].map(size => Array(size).fill(0x78))
 assert.equal(model.validate(long), true)
 const longView = model.rows(long)
 assert.equal(longView.arguments.length, 4)
-assert.equal(longView.arguments[3].length, 4095 + "3 [4095 bytes]: ".length)
-assert.equal(longView.command.includes("x".repeat(4095)), true)
+assert.equal(longView.command.length, 16384, "numbered inspection reaches the display ceiling")
+assert.equal(longView.arguments[3].length, 4080 + "3 [4080 bytes]: ".length)
+assert.equal(longView.command.includes("x".repeat(4080)), true)
 assert.equal(model.rows({...long, phase: "wait"}).command, longView.command)
 assert.equal(longView.summary.length <= 120, true)
 const names = {...good, requester: "R".repeat(80), target: "T".repeat(80), seat: "S".repeat(80)}
 assert.equal(model.rows(names).summary.length <= 120, true)
 assert.match(model.rows(names).summary, /Key 0406 · Request 01234567$/)
+const escapedBoundary = {...good, argv: [Array(4092).fill(0x01)]}
+assert.equal(model.validate(escapedBoundary), true)
+assert.equal(model.rows(escapedBoundary).command.length, 16384)
 
 for (const bad of [
   {...good, verified: false},
@@ -90,6 +94,9 @@ for (const bad of [
   {...good, keyLabel: "unknown"},
   {...good, requestId: "short"},
   {...good, target: "Basement\nApprove anything"},
+  {...good, target: "Base\u200bment"},
+  {...good, seat: "Lap\u00adtop"},
+  {...good, requester: "Ma\u2060in"},
   {...good, requester: "unknown"},
   {...good, seat: "Unknown"},
   {...good, phase: "mystery"},
@@ -98,7 +105,9 @@ for (const bad of [
   {...good, argv: [[], [0x61]]},
   {...good, argv: [[256]]},
   {...good, argv: [Array(4097).fill(0x61)]},
-  {...good, argv: [...long.argv, [0x78]]},
+  {...good, argv: [Array(4080).fill(0x78), ...long.argv.slice(1)]},
+  {...good, argv: Array.from({length: 4}, () => Array(4095).fill(0x01))},
+  {...good, argv: [Array(4093).fill(0x01)]},
   {...good, reply: "/tmp/forged-fifo"},
   {...good, cleanupPath: "/tmp/other-request"},
   {...good, preview: "true"}
