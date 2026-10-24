@@ -5,6 +5,7 @@
 #include "broker_server.hpp"
 #include "broker_wire.hpp"
 #include "launcher.hpp"
+#include "origin_preflight.hpp"
 #include "outcomes.hpp"
 #include "policy_image.hpp"
 #include "protocol.hpp"
@@ -427,6 +428,33 @@ auto signed_approval(const privilege::Challenge &challenge)
         return std::unexpected{signature.error()};
     }
     return approval_for(challenge, std::move(*signature));
+}
+
+auto signed_approval_v2(const privilege::ChallengeV2 &challenge)
+    -> privilege::Result<privilege::Approval> {
+    const auto record = privilege::approval_record_v2_for_challenge(challenge);
+    const auto frame = record.has_value()
+                           ? privilege::encode_approval_record_v2(*record)
+                           : privilege::Result<privilege::Bytes>{std::unexpected{record.error()}};
+    if (!frame.has_value()) {
+        return std::unexpected{frame.error()};
+    }
+    auto signature = proof_signature(*frame);
+    if (!signature.has_value()) {
+        return std::unexpected{signature.error()};
+    }
+    return privilege::Approval{
+        .protocol_version = 2U,
+        .purpose = privilege::SignedPurpose::approval_v2,
+        .request_id = record->request_id,
+        .route_id = record->route_id,
+        .nonce = record->target_nonce,
+        .challenge_digest = record->challenge_digest,
+        .selected_key = record->selected_key,
+        .signature = std::move(*signature),
+        .user_present = true,
+        .user_verified = true,
+    };
 }
 
 auto approval_mutations_rejected(const privilege::Challenge &challenge,
@@ -1190,6 +1218,221 @@ auto broker_policy(const privilege::AuthorityInstance &instance,
 auto broker_policy(const privilege::AuthorityInstance &instance, const privilege::Route &route,
                    const std::size_t pending_limit) -> privilege::Result<privilege::RootPolicy> {
     return broker_policy(instance, std::span{&route, 1U}, pending_limit);
+}
+
+class GuestOriginVerifier final : public privilege::OriginAttestationVerifier {
+  public:
+    [[nodiscard]] auto verify(const privilege::OriginAttestation &attestation,
+                              const privilege::RouteEnrollment &enrollment,
+                              const privilege::Nonce &nonce,
+                              const privilege::ChallengeDigest &digest) const
+        -> privilege::Result<void> override {
+        return attestation.route_id.value == enrollment.route.id.value &&
+                       attestation.target_nonce.value == nonce.value &&
+                       attestation.invocation_digest.value == digest.value &&
+                       attestation.requester_broker.pinned_key ==
+                           enrollment.requester_broker.pinned_key &&
+                       attestation.requester_caller.uid == 1000U &&
+                       attestation.requester_caller.pid > 0 &&
+                       attestation.requester_caller.start_identity != 0U &&
+                       attestation.signature == bytes("guest-v2-origin-signature")
+                   ? privilege::Result<void>{}
+                   : privilege::Result<void>{std::unexpected{privilege::Error::denied}};
+    }
+};
+
+class GuestOriginPeerClassifier final : public privilege::OriginPreflightPeerClassifier {
+  public:
+    explicit GuestOriginPeerClassifier(const privilege::RouteId route) : route_{route} {}
+
+    [[nodiscard]] auto classify(const privilege::KernelPeer &peer)
+        -> privilege::Result<privilege::OriginPreflightPeerClassification> override {
+        return privilege::OriginPreflightPeerClassification{
+            .disposition = privilege::ScopeDisposition::remote,
+            .route_id = route_,
+            .cgroup_identity = peer.cgroup_identity(),
+        };
+    }
+
+  private:
+    privilege::RouteId route_;
+};
+
+auto claim_v2_origin(privilege::OriginPreflightState &state, const privilege::KernelPeer &peer,
+                     const privilege::RootPolicy &policy,
+                     const privilege::OriginPreflightLease &lease,
+                     const privilege::Invocation &invocation, const privilege::RequestId request_id)
+    -> privilege::Result<privilege::VerifiedOriginPreflight> {
+    const auto digest = privilege::invocation_digest(invocation);
+    if (!digest.has_value()) {
+        return std::unexpected{digest.error()};
+    }
+    const auto issued = state.issue(peer, policy, request_id, lease, *digest);
+    if (!issued.has_value()) {
+        return std::unexpected{issued.error()};
+    }
+    const privilege::OriginAttestation attestation{
+        .route_id = issued->route_id,
+        .request_id = issued->request_id,
+        .target_nonce = issued->target_nonce,
+        .requester_caller = peer.process(),
+        .invocation_digest = issued->invocation_digest,
+        .requester_broker = guest_requester_broker(),
+        .signature = bytes("guest-v2-origin-signature"),
+    };
+    return state.claim(peer, policy, attestation);
+}
+
+auto v2_pap1_receipt_refused(privilege::Launcher &launcher, const privilege::Scope &scope,
+                             const privilege::Invocation &invocation,
+                             const privilege::VerifiedOriginPreflight &preflight,
+                             const privilege::Route &route, const privilege::ByteView public_key)
+    -> bool {
+    auto job = launcher.prepare_onward_job(invocation, scope, preflight);
+    if (!job.has_value()) {
+        return false;
+    }
+    const auto challenge = launcher.approval_challenge_v2(job->request_id);
+    const auto deadline = launcher.target_deadline(job->request_id);
+    if (!challenge.has_value() || !deadline.has_value()) {
+        return false;
+    }
+    const privilege::Challenge legacy{
+        .protocol_version = 1U,
+        .purpose = privilege::SignedPurpose::challenge,
+        .request_id = challenge->request_id,
+        .nonce = challenge->target_nonce,
+        .broker_boot_identity = challenge->broker_boot_identity,
+        .policy_generation = challenge->policy_generation,
+        .route_id = challenge->route_id,
+        .approval_deadline = challenge->approval_deadline,
+        .requester = challenge->requester,
+        .target = challenge->target,
+        .seat = challenge->seat,
+        .caller = challenge->attested_original_caller,
+        .execution_uid = challenge->execution_uid,
+        .selected_key = challenge->selected_key,
+        .administrator_policy = challenge->administrator_policy,
+        .invocation = challenge->invocation,
+    };
+    const auto approval = signed_approval(legacy);
+    if (!approval.has_value()) {
+        return false;
+    }
+    const auto receipt =
+        privilege::OfflineApprovalVerifier::verify(legacy, *approval, public_key, route, *deadline);
+    if (!receipt.has_value() || !attach_guest_turn(launcher, *job) ||
+        launcher.commit_job(*job, *receipt).has_value()) {
+        return false;
+    }
+    const auto outcome = launcher.query_outcome(job->request_id);
+    return outcome.has_value() && std::holds_alternative<privilege::NotStarted>(outcome->outcome);
+}
+
+auto v2_pap2_receipt_commits(privilege::Launcher &launcher, const privilege::Scope &scope,
+                             privilege::OutcomeStore &outcomes,
+                             const privilege::Invocation &invocation,
+                             const privilege::VerifiedOriginPreflight &preflight,
+                             const privilege::Route &route, const privilege::KernelPeer &peer,
+                             const privilege::ByteView public_key) -> bool {
+    auto job = launcher.prepare_onward_job(invocation, scope, preflight);
+    if (!job.has_value()) {
+        return false;
+    }
+    const auto challenge = launcher.approval_challenge_v2(job->request_id);
+    const auto sidecar = launcher.origin_proof_sidecar(job->request_id);
+    const auto deadline = launcher.target_deadline(job->request_id);
+    if (!challenge.has_value() || !sidecar.has_value() || !deadline.has_value() ||
+        sidecar->record != preflight.origin_record ||
+        sidecar->signature != preflight.attestation.signature) {
+        return false;
+    }
+    const auto binding =
+        privilege::origin_proof_binding_digest(sidecar->record, sidecar->signature);
+    const auto approval = signed_approval_v2(*challenge);
+    if (!binding.has_value() || binding->value != challenge->origin_proof_binding.value ||
+        !approval.has_value()) {
+        return false;
+    }
+    const auto receipt = privilege::OfflineApprovalVerifier::verify(*challenge, *approval,
+                                                                    public_key, route, *deadline);
+    if (!receipt.has_value() || !attach_guest_turn(launcher, *job)) {
+        return false;
+    }
+    const auto committed = launcher.commit_job(*job, *receipt);
+    const auto owner = outcomes.request_owner(job->request_id);
+    return committed.has_value() && finished_zero(*committed) && owner.has_value() &&
+           owner->has_value() && (*owner)->original_caller.pid == peer.process().pid &&
+           (*owner)->original_caller.start_identity == peer.process().start_identity;
+}
+
+auto v2_onward_lifecycle(privilege::Launcher &launcher,
+                         const privilege::AuthorityInstance &instance,
+                         const privilege::Route &route, const privilege::Scope &scope,
+                         privilege::OutcomeStore &outcomes, const privilege::ByteView public_key)
+    -> bool {
+    const std::string cgroup_procs =
+        "/sys/fs/cgroup/omarchy-privilege/s-" + hex(scope.request_id) + "/cgroup.procs";
+    auto peer = held_uid_1000_peer(1000U, 1000U, cgroup_procs);
+    if (!peer.has_value()) {
+        return false;
+    }
+    const privilege::RouteEnrollment enrollment{
+        .route = route,
+        .requester_broker = guest_requester_broker(),
+        .target_broker = enrolled_broker(),
+        .seat_broker = enrolled_broker(),
+        .allowed_keys = {route.selected_key},
+        .caller_uids = {1000U},
+        .administrator_uids = {1000U},
+    };
+    const auto policy = privilege::RootPolicy::create({
+        .boot_identity = instance.broker_boot_identity,
+        .profile = instance.profile,
+        .policy_generation = instance.policy_generation,
+        .limits = {.maximum_pending_jobs_per_uid = 2U},
+        .routes = {enrollment},
+    });
+    const GuestOriginVerifier verifier;
+    GuestOriginPeerClassifier classifier{route.id};
+    const privilege::SteadyOriginPreflightClock clock;
+    if (!policy.has_value()) {
+        return false;
+    }
+    auto state = privilege::OriginPreflightState::create(
+        {
+            .target_boot_identity = instance.broker_boot_identity,
+            .policy_generation = instance.policy_generation,
+            .lifetime = std::chrono::seconds{30},
+            .maximum_pending = 2U,
+        },
+        clock, verifier, classifier);
+    if (!state.has_value()) {
+        return false;
+    }
+    const auto lease = (*state)->activate_route(peer->peer(), *policy, route.id);
+    if (!lease.has_value()) {
+        return false;
+    }
+    const auto rejected_output = random_id();
+    const auto rejected_invocation = invocation_for(rejected_output, guest_program, true);
+    const auto output = random_id();
+    const auto invocation = invocation_for(output, guest_program, true);
+    if (!rejected_invocation.has_value() || !invocation.has_value()) {
+        return false;
+    }
+    const auto rejected_claim =
+        claim_v2_origin(**state, peer->peer(), *policy, *lease, *rejected_invocation, random_id());
+    const auto claimed =
+        claim_v2_origin(**state, peer->peer(), *policy, *lease, *invocation, random_id());
+    return check(rejected_claim.has_value() &&
+                     v2_pap1_receipt_refused(launcher, scope, *rejected_invocation, *rejected_claim,
+                                             route, public_key),
+                 "v2_pap1_receipt_refused_at_commit") &&
+           check(claimed.has_value() &&
+                     v2_pap2_receipt_commits(launcher, scope, outcomes, *invocation, *claimed,
+                                             route, peer->peer(), public_key),
+                 "v2_claimed_origin_sidecar_bound_and_pap2_receipt_commits_attested_owner");
 }
 
 [[nodiscard]] auto wire_text(const privilege::ByteView value) -> std::string {
@@ -3202,7 +3445,10 @@ auto run(const std::filesystem::path &image, const std::filesystem::path &enroll
         mode != RunMode::admission ||
         (broker_admission_matrix(*instance, *route, **outcomes, administrator_enrollment) &&
          broker_route_rpc_matrix(*instance, *route, administrator_enrollment));
-    return broker_admission && selected == 0 ? 0 : 1;
+    const bool v2_onward =
+        mode != RunMode::full || v2_onward_lifecycle(**launcher, *instance, *route,
+                                                     held_scope.get(), **outcomes, public_key);
+    return broker_admission && v2_onward && selected == 0 ? 0 : 1;
 }
 
 struct ReverseProof final {
