@@ -1532,26 +1532,24 @@ auto broker_policy(const privilege::AuthorityInstance &instance, const privilege
                                             const unsigned int first_index) -> bool {
     bool served = true;
     int transition_pid = -1;
+    std::ofstream changed{policy_path, std::ios::trunc};
+    changed << "{\n";
+    changed.close();
+    served = changed.good();
+    if (served) {
+        transition_pid = ::fork();
+        if (transition_pid == 0) {
+            maintenance_write.reset();
+            _exit(privilege::enter_maintenance().has_value() ? 0 : 1);
+        }
+        const char token = 'M';
+        served = transition_pid > 0 && maintenance_mode_ready() &&
+                 ::write(maintenance_write.get(), &token, 1) == 1;
+    }
     for (unsigned int index{first_index}; index < 10U; ++index) {
         served = serve_next_rpc(server) && served;
         if (!served) {
             break;
-        }
-        if (index == 4U) {
-            std::ofstream changed{policy_path, std::ios::trunc};
-            changed << "{\n";
-            changed.close();
-            served = served && changed.good();
-        }
-        if (index == 5U) {
-            transition_pid = ::fork();
-            if (transition_pid == 0) {
-                maintenance_write.reset();
-                _exit(privilege::enter_maintenance().has_value() ? 0 : 1);
-            }
-            const char token = 'M';
-            served = transition_pid > 0 && maintenance_mode_ready() &&
-                     ::write(maintenance_write.get(), &token, 1) == 1;
         }
         if (index == 6U && transition_pid > 0) {
             int transition_status{};
@@ -1660,15 +1658,16 @@ struct ServicePrepareProof final {
         return false;
     }
     const bool opened = serve_next_rpc(**server);
-    const bool launched =
-        opened && serve_next_rpc(**server) && serve_next_rpc(**server) && serve_next_rpc(**server);
+    const bool launched = opened && serve_next_rpc(**server) && serve_next_rpc(**server) &&
+                          serve_next_rpc(**server) && serve_next_rpc(**server) &&
+                          serve_next_rpc(**server);
     const ServicePrepareProof proof =
         launched ? service_prepare_proof(**server, peer_listener.get(), second_route)
                  : ServicePrepareProof{};
     bool maintenance_entered = false;
     const bool served =
         launched &&
-        serve_rpc_route_sequence(**server, policy_path, maintenance_write, maintenance_entered, 4U);
+        serve_rpc_route_sequence(**server, policy_path, maintenance_write, maintenance_entered, 6U);
     int status{};
     maintenance_write.reset();
     const bool child_exited = ::waitpid(child, &status, 0) == child && status == 0;
