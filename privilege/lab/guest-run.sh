@@ -1449,6 +1449,8 @@ crypto_relay_assertions() {
     done
     test "$(grep -Ec '^OMARCHY_PRIVILEGE_LAB [a-z0-9_]+ passed$' "$output")" -eq "${#checks[@]}"
     test "$(grep -c '^OMARCHY_PRIVILEGE_LAB ' "$output")" -eq "${#checks[@]}"
+    # End any unfinished serial login prompt before the first proof record.
+    printf '\n'
     emit "crypto_assertion_relay_begin"
     for marker in "${checks[@]}"; do
         emit "crypto_assertion $marker passed"
