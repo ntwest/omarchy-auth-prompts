@@ -58,6 +58,11 @@ class KernelPeer final {
     std::vector<ReceivedFd> transferred_;
 };
 
+// A future relay-launch request supplies SSH standard input first and standard output second.
+// The broker validates the descriptors before it forks the scoped child; this function neither
+// takes ownership nor changes descriptor state.
+[[nodiscard]] auto validate_relay_stdio(std::span<const ReceivedFd> descriptors) -> Result<void>;
+
 enum class ScopeDisposition {
     local,
     remote,

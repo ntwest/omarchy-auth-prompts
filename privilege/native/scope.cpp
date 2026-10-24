@@ -658,6 +658,43 @@ auto cleanup_failed_release(const RequestId &request, const std::string &name) -
            route.remaining_lifetime <= Limits::maximum_route_duration;
 }
 
+enum class RelayDescriptorDirection {
+    input,
+    output,
+};
+
+[[nodiscard]] auto valid_relay_descriptor(const int descriptor,
+                                          const RelayDescriptorDirection direction,
+                                          struct stat &metadata) noexcept -> bool {
+    if (descriptor < 0 || ::isatty(descriptor) != 0 || ::fstat(descriptor, &metadata) != 0) {
+        return false;
+    }
+    const int status_flags = ::fcntl(descriptor, F_GETFL);
+    if (status_flags < 0) {
+        return false;
+    }
+    const auto access =
+        static_cast<unsigned int>(status_flags) & static_cast<unsigned int>(O_ACCMODE);
+    const auto expected = direction == RelayDescriptorDirection::input
+                              ? static_cast<unsigned int>(O_RDONLY)
+                              : static_cast<unsigned int>(O_WRONLY);
+    if (S_ISFIFO(metadata.st_mode)) {
+        return access == expected;
+    }
+    if (!S_ISSOCK(metadata.st_mode) || access != static_cast<unsigned int>(O_RDWR)) {
+        return false;
+    }
+    int socket_type{};
+    socklen_t type_length{sizeof(socket_type)};
+    sockaddr_storage peer{};
+    socklen_t peer_length{sizeof(peer)};
+    // INVARIANT: sockaddr_storage begins with sockaddr fields and is large enough for peer.
+    auto *const peer_address = reinterpret_cast<sockaddr *>(&peer);
+    return ::getsockopt(descriptor, SOL_SOCKET, SO_TYPE, &socket_type, &type_length) == 0 &&
+           type_length == sizeof(socket_type) && socket_type == SOCK_STREAM &&
+           ::getpeername(descriptor, peer_address, &peer_length) == 0;
+}
+
 [[noreturn]] auto exec_scoped_child(const int gate_read, const int gate_write, const int ready_read,
                                     const int ready_write, const uid_t uid, const gid_t gid,
                                     const std::vector<gid_t> &groups,
@@ -798,6 +835,23 @@ KernelPeer::~KernelPeer() {
 
 auto KernelPeer::take_transferred_descriptors() -> std::vector<ReceivedFd> {
     return std::exchange(transferred_, {});
+}
+
+auto validate_relay_stdio(const std::span<const ReceivedFd> descriptors) -> Result<void> {
+    if (descriptors.size() != 2U) {
+        return std::unexpected{Error::denied};
+    }
+    struct stat input_metadata{};
+    struct stat output_metadata{};
+    if (!valid_relay_descriptor(descriptors[0].get(), RelayDescriptorDirection::input,
+                                input_metadata) ||
+        !valid_relay_descriptor(descriptors[1].get(), RelayDescriptorDirection::output,
+                                output_metadata) ||
+        (input_metadata.st_dev == output_metadata.st_dev &&
+         input_metadata.st_ino == output_metadata.st_ino)) {
+        return std::unexpected{Error::denied};
+    }
+    return {};
 }
 
 auto KernelPeer::enable_capture(const int socket) -> Result<void> {
