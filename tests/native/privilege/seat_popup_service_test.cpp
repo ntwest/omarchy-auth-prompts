@@ -310,6 +310,180 @@ make_service(FixtureVerifier &verifier, FixtureLock &lock, FixtureClock &clock,
                                                         listener, issuer, key_resolver);
 }
 
+struct ContextRecords final {
+    privilege::Bytes admission_record;
+    privilege::Bytes signature;
+    privilege::Bytes card_record;
+};
+
+[[nodiscard]] auto context_records(const privilege::SeatPopupAdmissionReply &reply)
+    -> privilege::Result<ContextRecords> {
+    const auto admission_record =
+        privilege::encode_popup_admission_record(reply.admission.admission);
+    const auto card_record = privilege::encode_popup_admission_card(reply.card);
+    if (!admission_record.has_value() || !card_record.has_value() ||
+        reply.admission.signature.empty()) {
+        return std::unexpected{privilege::Error::invalid_input};
+    }
+    return ContextRecords{
+        .admission_record = *admission_record,
+        .signature = reply.admission.signature,
+        .card_record = *card_record,
+    };
+}
+
+[[nodiscard]] auto context_request(const ContextRecords &records)
+    -> privilege::PopupVerifierContextRequest {
+    return {
+        .admission_record = records.admission_record,
+        .signature = records.signature,
+        .card_record = records.card_record,
+    };
+}
+
+[[nodiscard]] auto returns_one_exact_verifier_context_without_consuming_pin() -> bool {
+    FixtureVerifier verifier;
+    FixtureLock lock;
+    FixtureClock clock;
+    FixtureNonces nonces;
+    FixtureListener listener;
+    FixtureIssuer issuer;
+    FixtureKeyResolver key_resolver;
+    const auto service =
+        make_service(verifier, lock, clock, nonces, listener, issuer, key_resolver);
+    if (!service.has_value()) {
+        return false;
+    }
+    const auto admitted = (*service)->admit(request());
+    if (!admitted.has_value()) {
+        return false;
+    }
+    const auto records = context_records(*admitted);
+    if (!records.has_value()) {
+        return false;
+    }
+    const auto context = (*service)->verifier_context(context_request(*records));
+    const auto repeated = (*service)->verifier_context(context_request(*records));
+    const auto pin = (*service)->claim_pin(verified().request_id);
+    const auto trusted = verified();
+    return check(
+               context.has_value() && context->request_id.value == trusted.request_id.value &&
+                   context->request_key == trusted.request_key &&
+                   context->target_challenge_digest.value ==
+                       trusted.target_challenge_digest.value &&
+                   context->issuer_broker.pinned_key == trusted.issuer_broker.pinned_key &&
+                   context->issuer_boot_identity.value == trusted.issuer_boot_identity.value &&
+                   context->approval_seat.pinned_key == trusted.approval_seat.pinned_key &&
+                   context->selected_key_label == trusted.card.selected_key_label &&
+                   context->selected_key_fingerprint.value == trusted.card.key_fingerprint.value &&
+                   context->reply_receiver.abstract_socket_address ==
+                       admitted->admission.admission.reply_socket_address &&
+                   context->reply_receiver.uid == admitted->admission.admission.reply_server_uid &&
+                   context->reply_receiver.pid == admitted->admission.admission.reply_server_pid &&
+                   context->reply_receiver.start_identity ==
+                       admitted->admission.admission.reply_server_start,
+               "one exact PUA and PUC return the root-derived verifier "
+               "context") &&
+           check(!repeated.has_value() && repeated.error() == privilege::Error::denied,
+                 "verifier context is one-use") &&
+           check(pin.has_value() && *pin == bytes("123456"),
+                 "context lookup leaves the root PIN reply available");
+}
+
+[[nodiscard]] auto rejects_changed_raw_context_without_consuming_valid_context() -> bool {
+    FixtureVerifier verifier;
+    FixtureLock lock;
+    FixtureClock clock;
+    FixtureNonces nonces;
+    FixtureListener listener;
+    FixtureIssuer issuer;
+    FixtureKeyResolver key_resolver;
+    const auto service =
+        make_service(verifier, lock, clock, nonces, listener, issuer, key_resolver);
+    if (!service.has_value()) {
+        return false;
+    }
+    const auto admitted = (*service)->admit(request());
+    if (!admitted.has_value()) {
+        return false;
+    }
+    const auto records = context_records(*admitted);
+    if (!records.has_value()) {
+        return false;
+    }
+    auto changed_admission = admitted->admission.admission;
+    ++changed_admission.reply_server_pid;
+    const auto changed_admission_record =
+        privilege::encode_popup_admission_record(changed_admission);
+    if (!changed_admission_record.has_value()) {
+        return false;
+    }
+    auto changed_signature = records->signature;
+    changed_signature.front() = std::byte{'x'};
+    auto changed_card = records->card_record;
+    changed_card.back() = std::byte{'x'};
+    const privilege::PopupVerifierContextRequest wrong_admission{
+        .admission_record = *changed_admission_record,
+        .signature = records->signature,
+        .card_record = records->card_record,
+    };
+    const privilege::PopupVerifierContextRequest wrong_signature{
+        .admission_record = records->admission_record,
+        .signature = changed_signature,
+        .card_record = records->card_record,
+    };
+    const privilege::PopupVerifierContextRequest wrong_card{
+        .admission_record = records->admission_record,
+        .signature = records->signature,
+        .card_record = changed_card,
+    };
+    const auto refused_admission = (*service)->verifier_context(wrong_admission);
+    const auto refused_signature = (*service)->verifier_context(wrong_signature);
+    const auto refused_card = (*service)->verifier_context(wrong_card);
+    const auto valid = (*service)->verifier_context(context_request(*records));
+    const auto pin = (*service)->claim_pin(verified().request_id);
+    return check(!refused_admission.has_value() &&
+                     refused_admission.error() == privilege::Error::denied &&
+                     !refused_signature.has_value() &&
+                     refused_signature.error() == privilege::Error::denied &&
+                     !refused_card.has_value() && refused_card.error() == privilege::Error::denied,
+                 "changed raw PUA, signature, or PUC cannot select root context") &&
+           check(valid.has_value(), "invalid raw context does not consume the live admission") &&
+           check(pin.has_value(), "valid context does not consume the root PIN reply");
+}
+
+[[nodiscard]] auto context_open_expiry_closes_pending_reply() -> bool {
+    FixtureVerifier verifier;
+    FixtureLock lock;
+    FixtureClock clock;
+    FixtureNonces nonces;
+    FixtureListener listener;
+    FixtureIssuer issuer;
+    FixtureKeyResolver key_resolver;
+    const auto service =
+        make_service(verifier, lock, clock, nonces, listener, issuer, key_resolver);
+    if (!service.has_value()) {
+        return false;
+    }
+    const auto admitted = (*service)->admit(request());
+    if (!admitted.has_value()) {
+        return false;
+    }
+    const auto records = context_records(*admitted);
+    if (!records.has_value()) {
+        return false;
+    }
+    clock.value += std::chrono::seconds{2};
+    const auto expired = (*service)->verifier_context(context_request(*records));
+    const auto pin = (*service)->claim_pin(verified().request_id);
+    return check(!expired.has_value() && expired.error() == privilege::Error::expired,
+                 "context refuses after the signed card opening deadline") &&
+           check(!pin.has_value() && pin.error() == privilege::Error::denied,
+                 "expired context closes the pending root reply endpoint") &&
+           check(listener.destructions.load() == 1U,
+                 "expired context releases its root reply endpoint");
+}
+
 [[nodiscard]] auto admits_one_root_bound_endpoint_and_claims_once() -> bool {
     FixtureVerifier verifier;
     FixtureLock lock;
@@ -676,6 +850,9 @@ make_service(FixtureVerifier &verifier, FixtureLock &lock, FixtureClock &clock,
 } // namespace
 
 auto main() -> int {
+    const bool verifier_context = returns_one_exact_verifier_context_without_consuming_pin();
+    const bool changed_context = rejects_changed_raw_context_without_consuming_valid_context();
+    const bool context_expiry = context_open_expiry_closes_pending_reply();
     const bool admitted = admits_one_root_bound_endpoint_and_claims_once();
     const bool open_and_reply_deadlines = permits_pin_after_open_window_until_reply_deadline();
     const bool target_shortens_reply = target_lifetime_shortens_reply_deadline();
@@ -687,7 +864,8 @@ auto main() -> int {
         binds_selected_key_to_root_enrollment_and_reclaims_expired_state();
     const bool reservation_capacity = reservation_capacity_blocks_concurrent_admission();
     const bool request_key = refuses_noncanonical_request_key_before_opening_listener();
-    return admitted && open_and_reply_deadlines && target_shortens_reply && setup_latency &&
+    return verifier_context && changed_context && context_expiry && admitted &&
+                   open_and_reply_deadlines && target_shortens_reply && setup_latency &&
                    lock_closes_reply && refused && expired && bindings_and_reclamation &&
                    reservation_capacity && request_key
                ? 0

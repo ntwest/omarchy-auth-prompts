@@ -49,7 +49,30 @@ auto wipe(Bytes &value) noexcept -> void {
     }
 }
 
+auto wipe(PopupAdmission &value) noexcept -> void {
+    wipe(value.request_key);
+    wipe(value.target_challenge_digest.value);
+    wipe(value.displayed_card_digest.value);
+    wipe(value.reply_socket_address);
+    wipe(value.issuer_broker.pinned_key);
+    wipe(value.issuer_boot_identity.value);
+    wipe(value.approval_seat.pinned_key);
+    wipe(value.selected_key.value);
+}
+
+auto wipe(SignedPopupAdmission &value) noexcept -> void {
+    wipe(value.admission);
+    wipe(value.signature);
+}
+
 } // namespace
+
+SeatPopupAdmissionService::Pending::~Pending() {
+    wipe(admission);
+    wipe(request_key);
+    wipe(admission_record);
+    wipe(card_record);
+}
 
 auto SeatPopupAdmissionService::create(
     SeatPopupAdmissionPolicy policy, SeatPopupRequestVerifier &request_verifier,
@@ -141,6 +164,10 @@ auto SeatPopupAdmissionService::issue_pending(const VerifiedSeatPopupAdmission &
     if (!digest.has_value()) {
         return std::unexpected{digest.error()};
     }
+    auto card_record = encode_popup_admission_card(verified.card);
+    if (!card_record.has_value()) {
+        return std::unexpected{card_record.error()};
+    }
     if (receipt_at > std::chrono::nanoseconds::max() - verified.card.target_remaining_lifetime) {
         return std::unexpected{Error::expired};
     }
@@ -192,7 +219,7 @@ auto SeatPopupAdmissionService::issue_pending(const VerifiedSeatPopupAdmission &
         .selected_key = verified.selected_key,
         .one_use_nonce = *nonce,
     };
-    const auto expected_record = encode_popup_admission_record(unsigned_admission);
+    auto expected_record = encode_popup_admission_record(unsigned_admission);
     if (!expected_record.has_value()) {
         return std::unexpected{expected_record.error()};
     }
@@ -212,12 +239,14 @@ auto SeatPopupAdmissionService::issue_pending(const VerifiedSeatPopupAdmission &
     if (clock_.now() >= admission_open_deadline) {
         return std::unexpected{Error::expired};
     }
-    return Pending{
-        .admission = *issued,
-        .endpoint = std::move(*endpoint),
-        .request_key = verified.request_key,
-        .reply_deadline = reply_deadline,
-    };
+    Pending pending{};
+    pending.admission = *issued;
+    pending.endpoint = std::move(*endpoint);
+    pending.request_key = verified.request_key;
+    pending.admission_record = std::move(*expected_record);
+    pending.card_record = std::move(*card_record);
+    pending.reply_deadline = reply_deadline;
+    return pending;
 }
 
 auto SeatPopupAdmissionService::store_pending(const RequestId &request_id, Pending pending)
@@ -282,6 +311,78 @@ auto SeatPopupAdmissionService::cancel(const RequestId &request_id) -> Result<vo
         pending_.erase(pending);
     }
     return {};
+}
+
+auto SeatPopupAdmissionService::verifier_context(const PopupVerifierContextRequest &request)
+    -> Result<PopupVerifierContext> {
+    if (request.admission_record.empty() || request.signature.empty() ||
+        request.card_record.empty() ||
+        request.admission_record.size() > Limits::maximum_frame_bytes ||
+        request.signature.size() > Limits::maximum_frame_bytes ||
+        request.card_record.size() > Limits::maximum_frame_bytes) {
+        return std::unexpected{Error::invalid_input};
+    }
+    const auto supplied_admission = decode_popup_admission_record(request.admission_record);
+    if (!supplied_admission.has_value()) {
+        return std::unexpected{Error::invalid_input};
+    }
+    const auto key = request_key(supplied_admission->request_id);
+    std::unique_ptr<RootPopupReplyEndpoint> expired_endpoint;
+    PopupVerifierContext context{};
+    bool issued{};
+    Error failure{Error::denied};
+    {
+        const std::scoped_lock lock{mutex_};
+        const auto found = pending_.find(key);
+        if (found == pending_.end()) {
+            return std::unexpected{Error::denied};
+        }
+        const auto now = clock_.now();
+        if (now >= found->second.admission.admission.admission_open_expires_at) {
+            expired_endpoint = std::move(found->second.endpoint);
+            pending_.erase(found);
+            failure = Error::expired;
+        } else if (found->second.verifier_context_claimed ||
+                   !std::ranges::equal(found->second.admission_record, request.admission_record) ||
+                   !std::ranges::equal(found->second.admission.signature, request.signature) ||
+                   !std::ranges::equal(found->second.card_record, request.card_record)) {
+            failure = Error::denied;
+        } else {
+            const auto card = decode_popup_admission_card(found->second.card_record);
+            const PopupAdmission &admission = found->second.admission.admission;
+            if (!card.has_value() || card->request_id.value != admission.request_id.value ||
+                card->key_fingerprint.value != admission.selected_key.value ||
+                found->second.request_key != admission.request_key) {
+                expired_endpoint = std::move(found->second.endpoint);
+                pending_.erase(found);
+                failure = Error::denied;
+            } else {
+                found->second.verifier_context_claimed = true;
+                context = {
+                    .request_id = admission.request_id,
+                    .request_key = admission.request_key,
+                    .target_challenge_digest = admission.target_challenge_digest,
+                    .issuer_broker = admission.issuer_broker,
+                    .issuer_boot_identity = admission.issuer_boot_identity,
+                    .approval_seat = admission.approval_seat,
+                    .selected_key_label = card->selected_key_label,
+                    .selected_key_fingerprint = card->key_fingerprint,
+                    .reply_receiver =
+                        {
+                            .abstract_socket_address = admission.reply_socket_address,
+                            .uid = admission.reply_server_uid,
+                            .pid = admission.reply_server_pid,
+                            .start_identity = admission.reply_server_start,
+                        },
+                };
+                issued = true;
+            }
+        }
+    }
+    if (!issued) {
+        return std::unexpected{failure};
+    }
+    return context;
 }
 
 auto SeatPopupAdmissionService::claim_pin(const RequestId &request_id) -> Result<Bytes> {

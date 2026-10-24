@@ -119,16 +119,49 @@ struct SeatPopupAdmissionReply final {
     std::chrono::nanoseconds reply_deadline{};
 };
 
+// The shell supplies these bounded raw records through the future fixed context socket. They
+// identify no authority by themselves: the root service compares each byte to its own pending
+// admission before it returns a context.
+struct PopupVerifierContextRequest final {
+    ByteView admission_record;
+    ByteView signature;
+    ByteView card_record;
+};
+
+// This is the immutable per-request expectation for the fixed popup verifier. It comes only
+// from a pending root admission after exact PUA and PUC comparison; it has no PIN or signing key.
+struct PopupVerifierContext final {
+    RequestId request_id;
+    Bytes request_key;
+    ChallengeDigest target_challenge_digest;
+    MachineIdentity issuer_broker;
+    BootIdentity issuer_boot_identity;
+    MachineIdentity approval_seat;
+    Bytes selected_key_label;
+    HardwareKeyFingerprint selected_key_fingerprint;
+    RootPopupReplyIdentity reply_receiver;
+};
+
 // Root owns this service. It never accepts a reply address or a PIN from the user-session
 // request. The user-session caller receives only a signed card and sends its answer to the
 // endpoint that this service opened as root.
 class SeatPopupAdmissionService final {
   private:
     struct Pending final {
+        Pending() = default;
+        Pending(const Pending &) = delete;
+        auto operator=(const Pending &) -> Pending & = delete;
+        Pending(Pending &&) = default;
+        auto operator=(Pending &&) -> Pending & = default;
+        ~Pending();
+
         SignedPopupAdmission admission;
         std::unique_ptr<RootPopupReplyEndpoint> endpoint;
         Bytes request_key;
+        Bytes admission_record;
+        Bytes card_record;
         std::chrono::nanoseconds reply_deadline{};
+        bool verifier_context_claimed{};
     };
 
     class ConstructionToken final {
@@ -171,6 +204,11 @@ class SeatPopupAdmissionService final {
     // Takes exactly one reply from the root-owned endpoint. The request is consumed whether that
     // endpoint succeeds or fails, so a captured PIN cannot be replayed after an I/O failure.
     [[nodiscard]] auto claim_pin(const RequestId &request_id) -> Result<Bytes>;
+    // Matches the exact raw PUA, signature, and PUC against a live pending admission, then
+    // returns its root-derived verifier expectation once. A successful context lookup does not
+    // consume the pending PIN reply. There is no production socket in this inactive component.
+    [[nodiscard]] auto verifier_context(const PopupVerifierContextRequest &request)
+        -> Result<PopupVerifierContext>;
 
   private:
     [[nodiscard]] auto lock_is_unlocked() const -> Result<void>;
