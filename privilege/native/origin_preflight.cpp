@@ -1,6 +1,7 @@
 #include "origin_preflight.hpp"
 
 #include "broker.hpp"
+#include "protocol.hpp"
 #include "scope.hpp"
 #include "types.hpp"
 
@@ -269,6 +270,14 @@ auto OriginPreflightState::claim(const KernelPeer &peer, const RootPolicy &polic
     if (!verified.has_value()) {
         return std::unexpected{verified.error()};
     }
+    const auto origin_record = encode_origin_attestation_record(attestation);
+    if (!origin_record.has_value()) {
+        return std::unexpected{origin_record.error()};
+    }
+    const auto origin_binding = origin_proof_binding_digest(*origin_record, attestation.signature);
+    if (!origin_binding.has_value()) {
+        return std::unexpected{origin_binding.error()};
+    }
     {
         std::scoped_lock const lock{mutex_};
         const auto now = clock_.now();
@@ -287,12 +296,9 @@ auto OriginPreflightState::claim(const KernelPeer &peer, const RootPolicy &polic
         }
         pending_.erase(found);
     }
-    return VerifiedOriginPreflight{
-        .preflight = pending.preflight,
-        .original_caller = attestation.requester_caller,
-        .requester_broker = pending.requester_broker,
-        .attestation = attestation,
-    };
+    return VerifiedOriginPreflight{pending.preflight,        attestation.requester_caller,
+                                   pending.requester_broker, attestation,
+                                   *origin_record,           *origin_binding};
 }
 
 auto OriginPreflightState::close_route(const OriginPreflightLease &lease) -> Result<void> {

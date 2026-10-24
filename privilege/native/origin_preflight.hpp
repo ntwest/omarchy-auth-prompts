@@ -12,6 +12,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <utility>
 
 namespace omarchy::privilege {
 
@@ -98,12 +99,24 @@ struct OriginPreflight final {
     PolicyGeneration policy_generation{};
 };
 
-struct VerifiedOriginPreflight final {
-    OriginPreflight preflight;
-    ProcessIdentity original_caller;
-    MachineIdentity requester_broker;
+class VerifiedOriginPreflight final {
+  public:
+    const OriginPreflight preflight;
+    const ProcessIdentity original_caller;
+    const MachineIdentity requester_broker;
     // Retain the exact verified POR and signature for the later POB v2 challenge binding.
-    OriginAttestation attestation;
+    const OriginAttestation attestation;
+    const Bytes origin_record;
+    const OriginProofBindingDigest origin_proof_binding;
+
+  private:
+    friend class OriginPreflightState;
+    VerifiedOriginPreflight(OriginPreflight preflight_value, ProcessIdentity caller_value,
+                            MachineIdentity broker_value, OriginAttestation attestation_value,
+                            Bytes record_value, OriginProofBindingDigest binding_value)
+        : preflight{std::move(preflight_value)}, original_caller{caller_value},
+          requester_broker{std::move(broker_value)}, attestation{std::move(attestation_value)},
+          origin_record{std::move(record_value)}, origin_proof_binding{std::move(binding_value)} {}
 };
 
 // Root-internal state only. It neither creates an owned job nor exposes an RPC operation. A

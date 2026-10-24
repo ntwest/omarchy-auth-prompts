@@ -24,7 +24,7 @@ class OriginAttestationVerifier;
 class OriginPreflightPeerClassifier;
 struct OriginPreflight;
 struct OriginPreflightLease;
-struct VerifiedOriginPreflight;
+class VerifiedOriginPreflight;
 struct OriginAttestation;
 
 // Borrowed only for a single broker admission call. The root service owns every Launcher for the

@@ -1,5 +1,6 @@
 #include "broker.hpp"
 #include "origin_preflight.hpp"
+#include "protocol.hpp"
 #include "scope.hpp"
 #include "types.hpp"
 
@@ -17,10 +18,14 @@
 #include <sys/socket.h>
 #include <sys/wait.h>
 #include <thread>
+#include <type_traits>
 #include <unistd.h>
 #include <utility>
 
 namespace privilege = omarchy::privilege;
+
+static_assert(!std::is_aggregate_v<privilege::VerifiedOriginPreflight>);
+static_assert(!std::is_default_constructible_v<privilege::VerifiedOriginPreflight>);
 
 namespace {
 
@@ -328,6 +333,12 @@ class BlockingPeerClassifier final : public privilege::OriginPreflightPeerClassi
         .start_identity = 456U,
     };
     const auto signed_origin = attestation_for(*issued, caller);
+    const auto origin_record = privilege::encode_origin_attestation_record(signed_origin);
+    const auto expected_binding =
+        origin_record.has_value()
+            ? privilege::origin_proof_binding_digest(*origin_record, signed_origin.signature)
+            : privilege::Result<privilege::OriginProofBindingDigest>{
+                  std::unexpected{privilege::Error::invalid_input}};
     const auto accepted = (*state)->claim(*peer, *policy, signed_origin);
     const auto replay = (*state)->claim(*peer, *policy, attestation_for(*issued, caller));
     return check(issued->target_nonce.value != privilege::Nonce{}.value, "fresh target nonce") &&
@@ -335,6 +346,11 @@ class BlockingPeerClassifier final : public privilege::OriginPreflightPeerClassi
            check(accepted->original_caller.pid == caller.pid, "attested caller retained") &&
            check(accepted->attestation.signature == signed_origin.signature,
                  "exact signed POR sidecar retained for v2 challenge binding") &&
+           check(origin_record.has_value() && accepted->origin_record == *origin_record,
+                 "canonical signed POR record retained for seat transfer") &&
+           check(expected_binding.has_value() &&
+                     accepted->origin_proof_binding.value == expected_binding->value,
+                 "verified POR signature determines the v2 binding") &&
            check(!replay.has_value(), "successful attestation is one use") &&
            check(verifier.calls == 1U, "replay does not reverify removed preflight");
 }
