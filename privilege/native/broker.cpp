@@ -998,7 +998,6 @@ auto Broker::open(KernelPeer &peer, const OpenRequest &request) -> Result<Respon
         request.requested_lifetime <= std::chrono::nanoseconds{0} ||
         request.requested_lifetime > enrollment->route.remaining_lifetime ||
         request.requested_lifetime > policy_.limits().maximum_route_lifetime ||
-        request.selected_key.value != enrollment->route.selected_key.value ||
         !route_enrollment_allows(*enrollment, peer.process().uid, request.selected_key)) {
         return std::unexpected{Error::denied};
     }
@@ -1015,6 +1014,7 @@ auto Broker::open(KernelPeer &peer, const OpenRequest &request) -> Result<Respon
         return std::unexpected{Error::denied};
     }
     Route route = enrollment->route;
+    route.selected_key = request.selected_key;
     route.remaining_lifetime = request.requested_lifetime;
     RouteLease lease{
         .route = std::move(route),

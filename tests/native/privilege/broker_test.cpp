@@ -133,7 +133,8 @@ extern "C" long wrapped_syscall(long number, ...) {
     result.boot_identity = {.value = bytes("boot-identity")};
     result.profile = {.value = bytes("profile-v1")};
     result.policy_generation = 1U;
-    result.routes = {enrollment(std::byte{0x01}), enrollment(std::byte{0x02})};
+    result.routes = {enrollment(std::byte{0x01}), enrollment(std::byte{0x02}),
+                     enrollment(std::byte{0x03}), enrollment(std::byte{0x04}),};
     return result;
 }
 
@@ -700,7 +701,7 @@ auto wait_for_child(const int child) -> void {
         .operation = privilege::BrokerOperation::open,
         .payload =
             privilege::OpenRequest{
-                .route_id = route_id(std::byte{0x02}),
+                .route_id = route_id(std::byte{0x01}),
                 .requested_lifetime = std::chrono::seconds{60},
                 .selected_key = key("SHA256:fixture-0407"),
             },
@@ -741,6 +742,60 @@ auto wait_for_child(const int child) -> void {
                      std::holds_alternative<privilege::RouteLease>(*closed_result),
                  "same kernel peer closes its route") &&
            check(contains_no_route_leases(list_after_close), "closed lease leaves no active route");
+}
+
+[[nodiscard]] auto broker_accepts_each_enrolled_key_for_each_route() -> bool {
+    const auto policy = privilege::RootPolicy::create(configuration());
+    if (!policy.has_value()) {
+        return check(false, "policy for enrolled key choices");
+    }
+    auto broker = privilege::Broker::create(*policy);
+    auto peer = local_kernel_peer();
+    if (!broker.has_value() || !peer.has_value()) {
+        return check(false, "broker and peer for enrolled key choices");
+    }
+
+    constexpr std::array<std::byte, 4> route_identifiers{std::byte{0x01}, std::byte{0x02},
+                                                         std::byte{0x03}, std::byte{0x04},};
+    const std::array enrolled_keys{key("SHA256:fixture-0406"), key("SHA256:fixture-0407")};
+    bool all_choices_opened{true};
+    for (const std::byte identifier : route_identifiers) {
+        for (const auto &selected_key : enrolled_keys) {
+            const privilege::Request open{
+                .operation = privilege::BrokerOperation::open,
+                .payload =
+                    privilege::OpenRequest{
+                        .route_id = route_id(identifier),
+                        .requested_lifetime = std::chrono::seconds{60},
+                        .selected_key = selected_key,
+                    },
+            };
+            const auto opened = (*broker)->handle(*peer, open);
+            const auto *const lease =
+                opened.has_value() ? std::get_if<privilege::RouteLease>(&*opened) : nullptr;
+            all_choices_opened = all_choices_opened && lease != nullptr &&
+                                 lease->route.selected_key.value == selected_key.value;
+            const privilege::Request close{
+                .operation = privilege::BrokerOperation::close,
+                .payload = privilege::CloseRequest{.route_id = route_id(identifier)},
+            };
+            const auto closed = (*broker)->handle(*peer, close);
+            all_choices_opened = all_choices_opened && closed.has_value();
+        }
+    }
+    const privilege::Request unknown_key{
+        .operation = privilege::BrokerOperation::open,
+        .payload =
+            privilege::OpenRequest{
+                .route_id = route_id(std::byte{0x01}),
+                .requested_lifetime = std::chrono::seconds{60},
+                .selected_key = key("SHA256:untrusted"),
+            },
+    };
+    const auto refused = (*broker)->handle(*peer, unknown_key);
+    return check(all_choices_opened, "each enrolled key opens and is recorded for every route") &&
+           check(!refused.has_value() && refused.error() == privilege::Error::denied,
+                 "unenrolled route key is refused");
 }
 
 [[nodiscard]] auto broker_reclaims_routes_and_refuses_privileged_operations() -> bool {
@@ -887,6 +942,7 @@ auto main() -> int {
                    request_operation_is_closed() && policy_parser_and_secure_file_admission() &&
                    origin_record_matches_protocol_vector() && origin_and_commit_ordering() &&
                    broker_route_lifecycle_is_fail_closed() &&
+                   broker_accepts_each_enrolled_key_for_each_route() &&
                    broker_reclaims_routes_and_refuses_privileged_operations() &&
                    broker_scope_launch_refuses_without_root_scope_environment()
                ? 0
