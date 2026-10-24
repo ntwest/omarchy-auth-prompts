@@ -188,6 +188,8 @@ auto v2_verifier_boundary_test() -> bool {
            check(missing_uv_refused, "PAP2 approval without UV refused");
 }
 
+auto helper_response_fixtures_accept_both_approval_versions() -> bool;
+
 auto approval_verifier_boundary_tests() -> bool {
     const privilege::Challenge unsigned_challenge{};
     const privilege::Route unsigned_route{};
@@ -195,7 +197,39 @@ auto approval_verifier_boundary_tests() -> bool {
     const auto unsigned_receipt = privilege::OfflineApprovalVerifier::verify(
         unsigned_challenge, no_approval, {}, unsigned_route, std::chrono::steady_clock::now());
     return check(!unsigned_receipt.has_value(), "unsigned approval rejected") &&
-           v2_verifier_boundary_test();
+           v2_verifier_boundary_test() && helper_response_fixtures_accept_both_approval_versions();
+}
+
+auto helper_response_fixtures_accept_both_approval_versions() -> bool {
+    const auto key = bytes("fixture-key");
+    const auto frame = bytes("PAP2-record");
+    const auto response = [key, frame](const std::byte purpose) {
+        privilege::Bytes result{
+            std::byte{'P'}, std::byte{'V'},
+            std::byte{'F'}, std::byte{'Y'},
+            std::byte{1},   purpose,
+            std::byte{},    std::byte{},
+            std::byte{},    static_cast<std::byte>(key.size()),
+        };
+        result.insert(result.end(), key.begin(), key.end());
+        result.insert(result.end(), {
+                                        std::byte{},
+                                        std::byte{},
+                                        std::byte{},
+                                        static_cast<std::byte>(frame.size()),
+                                    });
+        result.insert(result.end(), frame.begin(), frame.end());
+        return result;
+    };
+    return check(privilege::OfflineApprovalVerifier::helper_response_matches_for_test(
+                     response(std::byte{4}), key, frame, std::byte{4}),
+                 "PVFY approval response accepted") &&
+           check(privilege::OfflineApprovalVerifier::helper_response_matches_for_test(
+                     response(std::byte{7}), key, frame, std::byte{7}),
+                 "PVFY approval-v2 response accepted") &&
+           check(!privilege::OfflineApprovalVerifier::helper_response_matches_for_test(
+                     response(std::byte{4}), key, frame, std::byte{7}),
+                 "PVFY purpose cannot cross approval versions");
 }
 
 auto fingerprint_wire_test() -> bool {

@@ -135,10 +135,10 @@ auto read_response(const int descriptor) -> Result<Bytes> {
 
 auto verified_output_matches(const ByteView response, const ByteView key, const ByteView frame,
                              const std::byte expected_purpose) -> bool {
-    constexpr std::array<std::byte, 6> prefix{
-        std::byte{'P'}, std::byte{'V'}, std::byte{'F'}, std::byte{'Y'}, std::byte{1}, std::byte{4},
+    constexpr std::array<std::byte, 5> prefix{
+        std::byte{'P'}, std::byte{'V'}, std::byte{'F'}, std::byte{'Y'}, std::byte{1},
     };
-    if (response.size() != prefix.size() + 8U + key.size() + frame.size() ||
+    if (response.size() != prefix.size() + 1U + 8U + key.size() + frame.size() ||
         !std::ranges::equal(response.first(prefix.size()), prefix)) {
         return false;
     }
@@ -423,6 +423,14 @@ auto OfflineApprovalVerifier::verify(const ChallengeV2 &target_challenge, const 
                            target_challenge.invocation,
                            std::move(*approval_record),
                            target_deadline};
+}
+
+auto OfflineApprovalVerifier::helper_response_matches_for_test(const ByteView response,
+                                                               const ByteView key,
+                                                               const ByteView frame,
+                                                               const std::byte expected_purpose)
+    -> bool {
+    return verified_output_matches(response, key, frame, expected_purpose);
 }
 
 } // namespace omarchy::privilege

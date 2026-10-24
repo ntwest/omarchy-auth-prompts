@@ -76,6 +76,10 @@ class OfflineApprovalVerifier final {
                                      ByteView enrolled_public_key, const Route &route,
                                      std::chrono::steady_clock::time_point target_deadline)
         -> Result<ApprovalReceipt>;
+    // A pure wire parser seam for native fixtures. It cannot start a helper or create a receipt.
+    [[nodiscard]] static auto helper_response_matches_for_test(ByteView response, ByteView key,
+                                                               ByteView frame,
+                                                               std::byte expected_purpose) -> bool;
 };
 
 // OpenSSH public-key fingerprint over the raw SSH wire blob, in canonical SHA256: form.
