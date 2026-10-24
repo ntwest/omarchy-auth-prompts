@@ -19,6 +19,9 @@ readonly protocol_test="${repository_dir}/tests/native/privilege/protocol_test.c
 readonly protocol="${source_dir}/protocol.cpp"
 readonly status_protocol="${source_dir}/status_protocol.cpp"
 readonly status_protocol_test="${repository_dir}/tests/native/privilege/status_protocol_test.cpp"
+readonly status_wire_header="${source_dir}/status_wire.hpp"
+readonly status_wire="${source_dir}/status_wire.cpp"
+readonly status_wire_test="${repository_dir}/tests/native/privilege/status_wire_test.cpp"
 readonly status_session_header="${source_dir}/status_session.hpp"
 readonly status_session="${source_dir}/status_session.cpp"
 readonly status_session_test="${repository_dir}/tests/native/privilege/status_session_test.cpp"
@@ -69,7 +72,8 @@ run_format() {
         "${source_dir}/authority_instance.hpp" "${policy_image}" "${authority_instance}" \
         "${policy_suite}" "${pending_auth_agent}" \
         "${source_dir}/protocol.hpp" "${protocol}" "${source_dir}/status_protocol.hpp" \
-        "${status_protocol}" "${status_protocol_test}" "${status_session_header}" \
+        "${status_protocol}" "${status_protocol_test}" "${status_wire_header}" "${status_wire}" \
+        "${status_wire_test}" "${status_session_header}" \
         "${status_session}" "${status_session_test}" "${status_owner_adapter_header}" \
         "${status_owner_adapter}" "${status_owner_adapter_test}" "${status_helper_crypto_header}" \
         "${status_helper_crypto}" "${status_helper_crypto_test}" "${types_test}" "${policy_test}" \
@@ -92,7 +96,8 @@ run_lint() {
     run-clang-tidy -p "${build_dir}" -quiet -config-file "${tidy_config}" \
         -warnings-as-errors='*' "${policy_image}" "${authority_instance}" "${types_test}" \
         "${policy_test}" "${policy_suite}" "${pending_auth_agent}" "${protocol}" \
-        "${protocol_test}" "${status_protocol}" "${status_protocol_test}" "${status_session}" \
+        "${protocol_test}" "${status_protocol}" "${status_protocol_test}" "${status_wire}" \
+        "${status_wire_test}" "${status_session}" \
         "${status_session_test}" "${status_owner_adapter}" "${status_owner_adapter_test}" "${outcomes}" \
         "${status_helper_crypto}" "${status_helper_crypto_test}" \
         "${status_runtime}" "${status_runtime_test}" \
