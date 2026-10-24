@@ -13,6 +13,7 @@
 #include <fcntl.h>
 #include <filesystem>
 #include <iostream>
+#include <limits>
 #include <string>
 #include <string_view>
 #include <sys/socket.h>
@@ -361,13 +362,87 @@ class TemporaryDirectory final {
                  "writable socket parent is refused");
 }
 
+[[nodiscard]] auto bound_socket_is_removed_for_restart() -> bool {
+    const TemporaryDirectory directory;
+    if (!directory.valid()) {
+        return false;
+    }
+    const auto endpoint = endpoint_for(directory);
+    {
+        const auto first = privilege::BrokerStatusServer::create(endpoint);
+        if (!check(first.has_value(), "initial server creates")) {
+            return false;
+        }
+    }
+    const bool removed = !std::filesystem::exists(endpoint.path);
+    const auto second = privilege::BrokerStatusServer::create(endpoint);
+    return check(removed, "destroyed server removes its socket") &&
+           check(second.has_value(), "server restarts after cleanup");
+}
+
+[[nodiscard]] auto post_bind_failure_removes_socket() -> bool {
+    const TemporaryDirectory directory;
+    if (!directory.valid()) {
+        return false;
+    }
+    auto endpoint = endpoint_for(directory);
+    endpoint.group = std::numeric_limits<gid_t>::max();
+    const auto rejected = privilege::BrokerStatusServer::create(endpoint);
+    return check(!rejected.has_value(), "invalid post-bind ownership is refused") &&
+           check(!std::filesystem::exists(endpoint.path), "post-bind failure removes its socket");
+}
+
+[[nodiscard]] auto silent_client_cannot_block_next_accept() -> bool {
+    const TemporaryDirectory directory;
+    const auto endpoint = endpoint_for(directory);
+    const auto server = privilege::BrokerStatusServer::create(endpoint);
+    if (!check(directory.valid() && server.has_value(), "server creates")) {
+        return false;
+    }
+    const Descriptor silent = connect_client(endpoint.path);
+    return check(silent.get() >= 0, "silent client connects") &&
+           check((*server)->accept_client().has_value(), "silent client accepts") &&
+           check(!(*server)->serve_request().has_value(), "silent client is nonblocking") &&
+           check(!(*server)->has_client(), "silent client disconnects");
+}
+
+[[nodiscard]] auto unread_client_cannot_block_response() -> bool {
+    const TemporaryDirectory directory;
+    const auto endpoint = endpoint_for(directory);
+    const auto server = privilege::BrokerStatusServer::create(endpoint);
+    if (!check(directory.valid() && server.has_value(), "server creates")) {
+        return false;
+    }
+    const Descriptor client = connect_client(endpoint.path);
+    int receive_buffer{512};
+    const privilege::Bytes packet = status_packet(std::byte{0x57});
+    if (!check(client.get() >= 0 && !packet.empty(), "unread client fixture creates") ||
+        ::setsockopt(client.get(), SOL_SOCKET, SO_RCVBUF, &receive_buffer,
+                     sizeof(receive_buffer)) != 0 ||
+        !(*server)->accept_client().has_value()) {
+        return false;
+    }
+    for (unsigned int request_count{}; request_count != 8'192U; ++request_count) {
+        if (!write_packet(client.get(), packet)) {
+            return false;
+        }
+        if (!(*server)->serve_request().has_value()) {
+            return check(!(*server)->has_client(),
+                         "unread client disconnects instead of blocking send");
+        }
+    }
+    return check(false, "unread client eventually exhausts response queue");
+}
+
 } // namespace
 
 auto main() -> int {
-    const bool passed = server_accepts_two_status_messages() && unsupported_operation_is_closed() &&
-                        transferred_descriptor_is_closed() && truncated_packet_is_closed() &&
-                        absent_capture_is_refused() &&
-                        forged_credentials_are_rejected_by_kernel() &&
-                        preexisting_target_is_refused() && writable_socket_parent_is_refused();
+    const bool passed =
+        server_accepts_two_status_messages() && unsupported_operation_is_closed() &&
+        transferred_descriptor_is_closed() && truncated_packet_is_closed() &&
+        absent_capture_is_refused() && forged_credentials_are_rejected_by_kernel() &&
+        preexisting_target_is_refused() && writable_socket_parent_is_refused() &&
+        bound_socket_is_removed_for_restart() && post_bind_failure_removes_socket() &&
+        silent_client_cannot_block_next_accept() && unread_client_cannot_block_response();
     return passed ? 0 : 1;
 }

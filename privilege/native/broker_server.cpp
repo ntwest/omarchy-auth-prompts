@@ -52,6 +52,51 @@ class Descriptor final {
     int descriptor_;
 };
 
+class BoundSocketPath final {
+  public:
+    BoundSocketPath(std::filesystem::path path, const struct stat &metadata)
+        : path_{std::move(path)}, device_{metadata.st_dev}, inode_{metadata.st_ino} {}
+    BoundSocketPath(const BoundSocketPath &) = delete;
+    auto operator=(const BoundSocketPath &) -> BoundSocketPath & = delete;
+    BoundSocketPath(BoundSocketPath &&other) noexcept
+        : path_{std::move(other.path_)}, device_{other.device_}, inode_{other.inode_},
+          active_{std::exchange(other.active_, false)} {}
+    auto operator=(BoundSocketPath &&other) noexcept -> BoundSocketPath & {
+        if (this != &other) {
+            cleanup();
+            path_ = std::move(other.path_);
+            device_ = other.device_;
+            inode_ = other.inode_;
+            active_ = std::exchange(other.active_, false);
+        }
+        return *this;
+    }
+    ~BoundSocketPath() { cleanup(); }
+
+    [[nodiscard]] auto matches(const struct stat &metadata) const noexcept -> bool {
+        return S_ISSOCK(metadata.st_mode) && metadata.st_dev == device_ &&
+               metadata.st_ino == inode_;
+    }
+
+  private:
+    auto cleanup() noexcept -> void {
+        if (!active_) {
+            return;
+        }
+        struct stat current{};
+        if (::lstat(path_.c_str(), &current) == 0 && S_ISSOCK(current.st_mode) &&
+            current.st_dev == device_ && current.st_ino == inode_) {
+            (void)::unlink(path_.c_str());
+        }
+        active_ = false;
+    }
+
+    std::filesystem::path path_;
+    dev_t device_{};
+    ino_t inode_{};
+    bool active_{true};
+};
+
 [[nodiscard]] auto safe_endpoint(const BrokerSocketEndpoint &endpoint) -> bool {
     const auto parent = endpoint.path.parent_path();
     const auto name = endpoint.path.filename();
@@ -89,6 +134,10 @@ class Descriptor final {
 } // namespace
 
 struct BrokerStatusServer::Impl final {
+    Impl(Descriptor source_listener, BoundSocketPath source_socket)
+        : socket{std::move(source_socket)}, listener{std::move(source_listener)} {}
+
+    BoundSocketPath socket;
     Descriptor listener;
     Descriptor client;
 };
@@ -113,19 +162,22 @@ auto BrokerStatusServer::create(const BrokerSocketEndpoint &endpoint)
     const sockaddr_un address = socket_address(endpoint.path);
     if (::bind(listener.get(),
                // INVARIANT: sockaddr_un begins with sa_family_t and address is fully initialized.
-               reinterpret_cast<const sockaddr *>(&address), sizeof(address)) != 0 ||
-        ::chown(endpoint.path.c_str(), endpoint.owner, endpoint.group) != 0 ||
-        ::chmod(endpoint.path.c_str(), endpoint.mode) != 0) {
+               reinterpret_cast<const sockaddr *>(&address), sizeof(address)) != 0) {
         return std::unexpected{Error::unavailable};
     }
     struct stat bound{};
-    if (::lstat(endpoint.path.c_str(), &bound) != 0 || !S_ISSOCK(bound.st_mode) ||
+    if (::lstat(endpoint.path.c_str(), &bound) != 0 || !S_ISSOCK(bound.st_mode)) {
+        return std::unexpected{Error::unavailable};
+    }
+    BoundSocketPath socket_path{endpoint.path, bound};
+    if (::chown(endpoint.path.c_str(), endpoint.owner, endpoint.group) != 0 ||
+        ::chmod(endpoint.path.c_str(), endpoint.mode) != 0 ||
+        ::lstat(endpoint.path.c_str(), &bound) != 0 || !socket_path.matches(bound) ||
         bound.st_uid != endpoint.owner || bound.st_gid != endpoint.group ||
         (bound.st_mode & 0777U) != endpoint.mode || ::listen(listener.get(), 16) != 0) {
         return std::unexpected{Error::denied};
     }
-    auto impl = std::make_unique<Impl>();
-    impl->listener = std::move(listener);
+    auto impl = std::make_unique<Impl>(std::move(listener), std::move(socket_path));
     return std::make_unique<BrokerStatusServer>(std::move(impl));
 }
 
@@ -133,7 +185,8 @@ auto BrokerStatusServer::accept_client() -> Result<void> {
     if (impl_->client.valid()) {
         return std::unexpected{Error::denied};
     }
-    const int accepted = ::accept4(impl_->listener.get(), nullptr, nullptr, SOCK_CLOEXEC);
+    const int accepted =
+        ::accept4(impl_->listener.get(), nullptr, nullptr, SOCK_CLOEXEC | SOCK_NONBLOCK);
     if (accepted < 0) {
         return std::unexpected{errno == EINTR ? Error::unavailable : Error::denied};
     }
@@ -167,8 +220,9 @@ auto BrokerStatusServer::serve_request() -> Result<void> {
         return std::unexpected{request.error()};
     }
     auto response = status_response(*request);
-    if (!response.has_value() || ::send(impl_->client.get(), response->data(), response->size(),
-                                        MSG_NOSIGNAL) != static_cast<ssize_t>(response->size())) {
+    if (!response.has_value() ||
+        ::send(impl_->client.get(), response->data(), response->size(),
+               MSG_NOSIGNAL | MSG_DONTWAIT) != static_cast<ssize_t>(response->size())) {
         impl_->client.reset();
         return std::unexpected{response.has_value() ? Error::unavailable : response.error()};
     }
