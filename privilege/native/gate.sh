@@ -69,6 +69,9 @@ readonly seat_popup_service_test="${repository_dir}/tests/native/privilege/seat_
 readonly root_popup_reply_endpoint_header="${source_dir}/root_popup_reply_endpoint.hpp"
 readonly root_popup_reply_endpoint="${source_dir}/root_popup_reply_endpoint.cpp"
 readonly root_popup_reply_endpoint_test="${repository_dir}/tests/native/privilege/root_popup_reply_endpoint_test.cpp"
+readonly seat_context_socket_header="${source_dir}/seat_context_socket.hpp"
+readonly seat_context_socket="${source_dir}/seat_context_socket.cpp"
+readonly seat_context_socket_test="${repository_dir}/tests/native/privilege/seat_context_socket_test.cpp"
 readonly target_exchange_wire_header="${source_dir}/target_exchange_wire.hpp"
 readonly target_exchange_wire="${source_dir}/target_exchange_wire.cpp"
 readonly target_exchange_wire_test="${repository_dir}/tests/native/privilege/target_exchange_wire_test.cpp"
@@ -129,6 +132,7 @@ run_format() {
         "${popup_admission_header}" "${popup_admission}" "${popup_admission_test}" \
         "${seat_popup_service_header}" "${seat_popup_service}" "${seat_popup_service_test}" \
         "${root_popup_reply_endpoint_header}" "${root_popup_reply_endpoint}" "${root_popup_reply_endpoint_test}" \
+        "${seat_context_socket_header}" "${seat_context_socket}" "${seat_context_socket_test}" \
         "${target_exchange_wire_header}" "${target_exchange_wire}" "${target_exchange_wire_test}" \
         "${source_dir}/scope.hpp" "${scope}" "${scope_suite}" "${scope_test}" \
         "${authority_suite}" "${callback_suite}" "${authority_marker_test}" "${scope_outcome_marker_test}" \
@@ -161,6 +165,7 @@ run_lint() {
         "${popup_admission}" "${popup_admission_test}" \
         "${seat_popup_service}" "${seat_popup_service_test}" \
         "${root_popup_reply_endpoint}" "${root_popup_reply_endpoint_test}" \
+        "${seat_context_socket}" "${seat_context_socket_test}" \
         "${target_exchange_wire}" "${target_exchange_wire_test}" \
         "${status_helper_crypto}" "${status_helper_crypto_test}" \
         "${status_runtime}" "${status_runtime_test}" \
