@@ -75,6 +75,7 @@ import procs  # noqa: E402
 import settings  # noqa: E402
 import system_apply  # noqa: E402
 import system_checks  # noqa: E402
+from privilege_install import PrivilegeBundleError, stage_privilege_bundle  # noqa: E402
 from turns import TurnList  # noqa: E402
 
 if TYPE_CHECKING:
@@ -388,7 +389,8 @@ def verify_release_hashes(release: Path) -> None:
         raise InstallError(f"invalid release digest manifest: {exc}") from exc
 
 
-def build_release(lay: Layout, version: str, source: Path, *, seat_bundle: Path | None = None) -> Path:
+def build_release(lay: Layout, version: str, source: Path, *, seat_bundle: Path | None = None,
+                  privilege_bundle: Path | None = None) -> Path:
     """Copy, byte-compile and verify the release in a staging dir, then rename it into place."""
     lay.releases.mkdir(parents=True, exist_ok=True)
     stage = lay.releases / f".stage-{version}-{os.getpid()}"
@@ -420,6 +422,11 @@ def build_release(lay: Layout, version: str, source: Path, *, seat_bundle: Path 
         (stage / "INSTALL.json").write_text(ReleaseSpec.current(seat=seat_bundle is not None).dump())
         if seat_bundle is not None:
             stage_seat_bundle(stage, source, seat_bundle)
+        if privilege_bundle is not None:
+            try:
+                stage_privilege_bundle(stage / "privilege/inactive", privilege_bundle)
+            except PrivilegeBundleError as exc:
+                raise InstallError(f"invalid inactive privilege bundle: {exc}") from exc
         done = subprocess.run([PYTHON, "-I", "-m", "compileall", "-q", str(stage)],
                               capture_output=True, text=True, check=False)
         if done.returncode != 0:
@@ -872,7 +879,8 @@ def restart_shell(out: Callable[[str], None]) -> None:
 
 
 def build(version: str, *, home: Path | None = None, source: Path = REPO,
-          seat_bundle: Path | None = None, out: Callable[[str], None] = print) -> Path:
+          seat_bundle: Path | None = None, privilege_bundle: Path | None = None,
+          out: Callable[[str], None] = print) -> Path:
     """Stage a release without current, installed launchers, configuration or shell changes."""
     lay = Layout(home or Path.home())
     guard_home(lay.home)
@@ -882,7 +890,8 @@ def build(version: str, *, home: Path | None = None, source: Path = REPO,
     if lay.current.exists() and lay.current.read_text().strip() == version:
         raise InstallError("cannot rebuild the active release; choose a new version")
     out(f"Building inactive release {version} in {lay.releases}")
-    release = build_release(lay, version, source, seat_bundle=seat_bundle)
+    release = build_release(lay, version, source, seat_bundle=seat_bundle,
+                            privilege_bundle=privilege_bundle)
     out(f"Inactive release: {release}")
     return release
 
@@ -1358,6 +1367,8 @@ def main(argv: list[str]) -> int:
     b = sub.add_parser("build", help="stage an inactive release; never install or restart")
     b.add_argument("--allow-dirty", action="store_true")
     b.add_argument("--seat-agent-bundle", type=Path)
+    b.add_argument("--privilege-bundle", type=Path,
+                   help="strict inactive privilege bundle; it cannot activate routing")
     args = p.parse_args(argv)
     for flag in ("dry_run", "check", "trial"):
         if getattr(args, flag, False) and not args.system:
@@ -1380,7 +1391,8 @@ def main(argv: list[str]) -> int:
                 raise InstallError(f"the working tree has uncommitted changes ({version}); "
                                    "commit them or pass --allow-dirty")
             if args.cmd == "build":
-                build(version, seat_bundle=args.seat_agent_bundle)
+                build(version, seat_bundle=args.seat_agent_bundle,
+                      privilege_bundle=args.privilege_bundle)
             else:
                 install(version, session_env=args.session_env, ssh_config=args.ssh_config,
                         seat_bundle=args.seat_agent_bundle,
