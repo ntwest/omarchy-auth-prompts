@@ -186,6 +186,16 @@ class Broker final {
                                         std::span<const BrokerLauncherBinding> launchers)
         -> Result<OwnedJob>;
 
+    // Root-internal lifecycle boundary. It cancels uncommitted pending jobs before removing the
+    // scope; no PRPC operation can invoke it directly.
+    [[nodiscard]] auto close_internal(KernelPeer &peer, const CloseRequest &request,
+                                      const AuthorityInstance &instance,
+                                      std::span<const BrokerLauncherBinding> launchers)
+        -> Result<Response>;
+    [[nodiscard]] auto retire_internal(const AuthorityInstance &instance,
+                                       std::span<const BrokerLauncherBinding> launchers)
+        -> Result<void>;
+
   private:
     struct PendingAdmission final {
         UserId caller_uid{};
@@ -196,6 +206,9 @@ class Broker final {
     [[nodiscard]] auto retire_pending(std::span<const BrokerLauncherBinding> launchers,
                                       const AuthorityInstance &instance,
                                       std::chrono::steady_clock::time_point now) -> Result<void>;
+    [[nodiscard]] auto cancel_route_pending(const RouteId &route_id,
+                                            std::span<const BrokerLauncherBinding> launchers,
+                                            const AuthorityInstance &instance) -> Result<void>;
     [[nodiscard]] auto open(KernelPeer &peer, const OpenRequest &request) -> Result<Response>;
     [[nodiscard]] auto launch(KernelPeer &peer, const LaunchRequest &request) -> Result<Response>;
     [[nodiscard]] auto close(KernelPeer &peer, const CloseRequest &request) -> Result<Response>;

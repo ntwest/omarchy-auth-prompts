@@ -34,6 +34,10 @@ using PrepareInternal = privilege::Result<privilege::OwnedJob> (privilege::Broke
     privilege::KernelPeer &, const privilege::PrepareRequest &);
 static_assert(
     std::is_same_v<decltype(&privilege::BrokerStatusServer::prepare_internal), PrepareInternal>);
+using CloseInternal = privilege::Result<privilege::Response> (privilege::BrokerStatusServer::*)(
+    privilege::KernelPeer &, const privilege::CloseRequest &);
+static_assert(
+    std::is_same_v<decltype(&privilege::BrokerStatusServer::close_internal), CloseInternal>);
 
 class Descriptor final {
   public:

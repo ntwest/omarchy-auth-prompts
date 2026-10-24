@@ -663,6 +663,8 @@ lab_relay_native_assertions() {
             broker_route_rpc_socket_tamper_refused broker_route_rpc_unauthorized_group_refused
             broker_route_rpc_status_unknown_and_prepare_unavailable
             broker_service_retains_launcher_for_internal_prepare
+            broker_service_close_cancels_prepared_request
+            broker_service_two_routes_bind_exact_launcher
             )
             ;;
         lifecycle-death) checks=(agent_death_has_no_fallback) ;;

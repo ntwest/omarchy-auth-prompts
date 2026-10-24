@@ -1327,6 +1327,38 @@ auto Broker::retire_pending(const std::span<const BrokerLauncherBinding> launche
     return {};
 }
 
+auto Broker::cancel_route_pending(const RouteId &route_id,
+                                  const std::span<const BrokerLauncherBinding> launchers,
+                                  const AuthorityInstance &instance) -> Result<void> {
+    const auto *const enrollment = policy_.find_route(route_id);
+    Launcher *const launcher = find_launcher(launchers, route_id);
+    if (enrollment == nullptr || launcher == nullptr ||
+        !launcher
+             ->matches_admission_context(instance, enrollment->route, enrollment->requester_broker)
+             .has_value()) {
+        return std::unexpected{Error::denied};
+    }
+    for (auto pending = pending_requests_.begin(); pending != pending_requests_.end();) {
+        if (pending->second.scope.route_id.value != route_id.value) {
+            ++pending;
+            continue;
+        }
+        const RequestId request_id{.value = pending->first};
+        const auto cancelled = launcher->cancel_job(request_id);
+        if (!cancelled.has_value()) {
+            return std::unexpected{cancelled.error()};
+        }
+        const bool terminal = std::holds_alternative<NotStarted>(cancelled->outcome) ||
+                              std::holds_alternative<Finished>(cancelled->outcome);
+        if (terminal) {
+            pending = pending_requests_.erase(pending);
+        } else {
+            ++pending;
+        }
+    }
+    return {};
+}
+
 auto Broker::open(KernelPeer &peer, const OpenRequest &request) -> Result<Response> {
     const auto *const enrollment = policy_.find_route(request.route_id);
     const auto now = std::chrono::steady_clock::now();
@@ -1416,6 +1448,49 @@ auto Broker::close(KernelPeer &peer, const CloseRequest &request) -> Result<Resp
     RouteLease closed = std::move(found->second);
     leases_.erase(found);
     return Response{std::move(closed)};
+}
+
+auto Broker::close_internal(KernelPeer &peer, const CloseRequest &request,
+                            const AuthorityInstance &instance,
+                            const std::span<const BrokerLauncherBinding> launchers)
+    -> Result<Response> {
+    if (!local_peer_is_admitted(peer) || !verify_instance(instance).has_value() ||
+        !policy_matches_authority(policy_, instance)) {
+        return std::unexpected{Error::denied};
+    }
+    std::scoped_lock const guard{mutex_};
+    discard_expired(std::chrono::steady_clock::now());
+    const auto found = leases_.find(request.route_id.value);
+    if (found == leases_.end() || found->second.owner.uid != peer.process().uid ||
+        found->second.owner.pid != peer.process().pid ||
+        found->second.owner.start_identity != peer.process().start_identity) {
+        return std::unexpected{Error::denied};
+    }
+    const auto cancelled = cancel_route_pending(request.route_id, launchers, instance);
+    if (!cancelled.has_value()) {
+        return std::unexpected{cancelled.error()};
+    }
+    if (found->second.scope.has_value()) {
+        const auto closed = close_scope(found->second.scope->request_id);
+        if (!closed.has_value()) {
+            return std::unexpected{closed.error()};
+        }
+    }
+    RouteLease closed = std::move(found->second);
+    leases_.erase(found);
+    return Response{std::move(closed)};
+}
+
+auto Broker::retire_internal(const AuthorityInstance &instance,
+                             const std::span<const BrokerLauncherBinding> launchers)
+    -> Result<void> {
+    if (!verify_instance(instance).has_value() || !policy_matches_authority(policy_, instance)) {
+        return std::unexpected{Error::denied};
+    }
+    std::scoped_lock const guard{mutex_};
+    const auto current = std::chrono::steady_clock::now();
+    discard_expired(current);
+    return retire_pending(launchers, instance, current);
 }
 
 auto Broker::list(const KernelPeer &peer) -> Result<Response> {

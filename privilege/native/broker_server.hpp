@@ -52,6 +52,9 @@ class BrokerStatusServer final {
     // captured Unix peer after the broker opened and launched its scope.
     [[nodiscard]] auto prepare_internal(KernelPeer &peer, const PrepareRequest &request)
         -> Result<OwnedJob>;
+    // Root-internal only: cancels a prepared, uncommitted job before its route scope closes.
+    [[nodiscard]] auto close_internal(KernelPeer &peer, const CloseRequest &request)
+        -> Result<Response>;
 
   private:
     std::unique_ptr<Impl> impl_;

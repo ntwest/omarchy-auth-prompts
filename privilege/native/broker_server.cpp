@@ -211,6 +211,54 @@ struct BrokerStatusServer::Impl final {
     Impl(Descriptor source_listener, BoundSocketPath source_socket)
         : socket{std::move(source_socket)}, listener{std::move(source_listener)} {}
 
+    [[nodiscard]] auto bindings() const -> Result<std::vector<BrokerLauncherBinding>> {
+        if (policy == nullptr || launchers.size() != policy->routes().size()) {
+            return std::unexpected{Error::denied};
+        }
+        std::vector<BrokerLauncherBinding> result;
+        result.reserve(launchers.size());
+        for (std::size_t index{}; index < launchers.size(); ++index) {
+            const auto &launcher = launchers[index];
+            if (launcher == nullptr) {
+                return std::unexpected{Error::denied};
+            }
+            result.push_back({.route_id = policy->routes()[index].route.id, .launcher = *launcher});
+        }
+        return result;
+    }
+
+    [[nodiscard]] auto handle_route(KernelPeer &peer, const Request &request) const
+        -> Result<Response> {
+        if (broker == nullptr || policy == nullptr || authority == nullptr || outcomes == nullptr) {
+            return std::unexpected{Error::unsupported_operation};
+        }
+        const bool changing_route = request.operation == BrokerOperation::open ||
+                                    request.operation == BrokerOperation::launch;
+        if (changing_route) {
+            const auto current_policy = RootPolicy::load_root_owned(policy_path);
+            if (!current_policy.has_value() || !same_policy(*policy, *current_policy) ||
+                !verify_instance(*authority).has_value()) {
+                return std::unexpected{Error::denied};
+            }
+        }
+        auto current_bindings = bindings();
+        if (!current_bindings.has_value()) {
+            return std::unexpected{current_bindings.error()};
+        }
+        const auto retired = broker->retire_internal(*authority, *current_bindings);
+        if (!retired.has_value()) {
+            return std::unexpected{retired.error()};
+        }
+        if (request.operation == BrokerOperation::close) {
+            const auto *const close = std::get_if<CloseRequest>(&request.payload);
+            if (close == nullptr) {
+                return std::unexpected{Error::denied};
+            }
+            return broker->close_internal(peer, *close, *authority, *current_bindings);
+        }
+        return broker->handle(peer, request);
+    }
+
     BoundSocketPath socket;
     Descriptor listener;
     Descriptor client;
@@ -349,27 +397,13 @@ auto BrokerStatusServer::serve_request() -> Result<void> {
     Result<Bytes> response = std::unexpected{Error::unsupported_operation};
     if (request->operation == BrokerOperation::status) {
         response = status_response(*request);
-    } else if (impl_->broker != nullptr && impl_->policy != nullptr &&
-               impl_->authority != nullptr) {
-        const bool changing_route = request->operation == BrokerOperation::open ||
-                                    request->operation == BrokerOperation::launch;
-        bool authority_ok = true;
-        if (changing_route) {
-            const auto current_policy = RootPolicy::load_root_owned(impl_->policy_path);
-            authority_ok = current_policy.has_value() &&
-                           same_policy(*impl_->policy, *current_policy) &&
-                           verify_instance(*impl_->authority).has_value();
-        }
-        if (authority_ok) {
-            auto handled = impl_->broker->handle(peer, *request);
-            if (handled.has_value()) {
-                response = encode_broker_route_response(request->operation, *handled,
-                                                        std::chrono::steady_clock::now());
-            } else {
-                response = std::unexpected{handled.error()};
-            }
+    } else {
+        auto handled = impl_->handle_route(peer, *request);
+        if (handled.has_value()) {
+            response = encode_broker_route_response(request->operation, *handled,
+                                                    std::chrono::steady_clock::now());
         } else {
-            response = std::unexpected{Error::denied};
+            response = std::unexpected{handled.error()};
         }
     }
     if (!response.has_value() && impl_->broker != nullptr) {
@@ -397,17 +431,29 @@ auto BrokerStatusServer::prepare_internal(KernelPeer &peer, const PrepareRequest
         !verify_instance(*impl_->authority).has_value()) {
         return std::unexpected{Error::denied};
     }
-    std::vector<BrokerLauncherBinding> bindings;
-    bindings.reserve(impl_->launchers.size());
-    for (std::size_t index{}; index < impl_->launchers.size(); ++index) {
-        const auto &launcher = impl_->launchers[index];
-        if (launcher == nullptr) {
-            return std::unexpected{Error::denied};
-        }
-        bindings.push_back(
-            {.route_id = impl_->policy->routes()[index].route.id, .launcher = *launcher});
+    auto bindings = impl_->bindings();
+    if (!bindings.has_value()) {
+        return std::unexpected{bindings.error()};
     }
-    return impl_->broker->prepare_internal(peer, request, *impl_->authority, bindings);
+    return impl_->broker->prepare_internal(peer, request, *impl_->authority, *bindings);
+}
+
+auto BrokerStatusServer::close_internal(KernelPeer &peer, const CloseRequest &request)
+    -> Result<Response> {
+    if (impl_->broker == nullptr || impl_->policy == nullptr || impl_->authority == nullptr ||
+        impl_->outcomes == nullptr) {
+        return std::unexpected{Error::denied};
+    }
+    const auto current_policy = RootPolicy::load_root_owned(impl_->policy_path);
+    if (!current_policy.has_value() || !same_policy(*impl_->policy, *current_policy) ||
+        !verify_instance(*impl_->authority).has_value()) {
+        return std::unexpected{Error::denied};
+    }
+    auto bindings = impl_->bindings();
+    if (!bindings.has_value()) {
+        return std::unexpected{bindings.error()};
+    }
+    return impl_->broker->close_internal(peer, request, *impl_->authority, *bindings);
 }
 
 } // namespace omarchy::privilege
