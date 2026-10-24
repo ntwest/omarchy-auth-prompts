@@ -135,6 +135,29 @@ target_include_directories(omarchy_privilege_broker_server PUBLIC "${CMAKE_CURRE
 target_compile_features(omarchy_privilege_broker_server PUBLIC cxx_std_23)
 set_target_properties(omarchy_privilege_broker_server PROPERTIES CXX_EXTENSIONS OFF)
 
+if(BUILD_TESTING)
+    # The test harness is a distinct, uninstalled library. It alone compiles the injected runtime
+    # seam needed to exercise packet dispatch without weakening the production server's root-only
+    # StatusRuntime construction path.
+    add_library(omarchy_privilege_broker_server_test_harness
+        "${CMAKE_CURRENT_SOURCE_DIR}/broker_server.cpp"
+    )
+    target_compile_definitions(omarchy_privilege_broker_server_test_harness
+        PUBLIC OMARCHY_PRIVILEGE_BROKER_SERVER_TEST_HARNESS=1
+    )
+    target_link_libraries(omarchy_privilege_broker_server_test_harness PUBLIC
+        omarchy::privilege_broker_wire omarchy::privilege_scope omarchy::privilege_status_runtime
+        omarchy::privilege_status_wire
+    )
+    target_include_directories(omarchy_privilege_broker_server_test_harness PUBLIC
+        "${CMAKE_CURRENT_SOURCE_DIR}"
+    )
+    target_compile_features(omarchy_privilege_broker_server_test_harness PUBLIC cxx_std_23)
+    set_target_properties(omarchy_privilege_broker_server_test_harness PROPERTIES
+        CXX_EXTENSIONS OFF
+    )
+endif()
+
 # This binary is intentionally not installed or started by this CMake project.
 add_executable(omarchy_privilege_broker_service "${CMAKE_CURRENT_SOURCE_DIR}/broker_main.cpp")
 target_link_libraries(omarchy_privilege_broker_service PRIVATE omarchy::privilege_broker_server
@@ -303,12 +326,15 @@ add_executable(privilege_broker_wire_test
 target_link_libraries(privilege_broker_wire_test PRIVATE omarchy::privilege_broker_wire)
 set_target_properties(privilege_broker_wire_test PROPERTIES CXX_EXTENSIONS OFF)
 
-add_executable(privilege_broker_server_test
-    "${CMAKE_CURRENT_SOURCE_DIR}/../../tests/native/privilege/broker_server_test.cpp"
-)
-target_link_libraries(privilege_broker_server_test PRIVATE omarchy::privilege_broker_server)
-target_link_libraries(privilege_broker_server_test PRIVATE OpenSSL::Crypto)
-set_target_properties(privilege_broker_server_test PROPERTIES CXX_EXTENSIONS OFF)
+if(BUILD_TESTING)
+    add_executable(privilege_broker_server_test
+        "${CMAKE_CURRENT_SOURCE_DIR}/../../tests/native/privilege/broker_server_test.cpp"
+    )
+    target_link_libraries(privilege_broker_server_test PRIVATE
+        omarchy_privilege_broker_server_test_harness OpenSSL::Crypto
+    )
+    set_target_properties(privilege_broker_server_test PROPERTIES CXX_EXTENSIONS OFF)
+endif()
 
 add_executable(privilege_broker_executor_test
     "${CMAKE_CURRENT_SOURCE_DIR}/../../tests/native/privilege/broker_executor_test.cpp"
@@ -347,6 +373,18 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
             -Wcast-align
         )
     endforeach()
+    if(BUILD_TESTING)
+        target_compile_options(omarchy_privilege_broker_server_test_harness PRIVATE
+            -Wall -Wextra -Wpedantic -Wconversion -Wsign-conversion -Wshadow -Wold-style-cast
+            -Wnon-virtual-dtor -Woverloaded-virtual -Wnull-dereference -Wdouble-promotion
+            -Wformat=2 -Wcast-align
+        )
+        target_compile_options(privilege_broker_server_test PRIVATE
+            -Wall -Wextra -Wpedantic -Wconversion -Wsign-conversion -Wshadow -Wold-style-cast
+            -Wnon-virtual-dtor -Woverloaded-virtual -Wnull-dereference -Wdouble-promotion
+            -Wformat=2 -Wcast-align
+        )
+    endif()
 endif()
 
 if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
@@ -364,6 +402,12 @@ if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
                    privilege_broker_executor_test)
         target_compile_options(${target} PRIVATE -Wimplicit-fallthrough)
     endforeach()
+    if(BUILD_TESTING)
+        target_compile_options(omarchy_privilege_broker_server_test_harness PRIVATE
+            -Wimplicit-fallthrough
+        )
+        target_compile_options(privilege_broker_server_test PRIVATE -Wimplicit-fallthrough)
+    endif()
 endif()
 
 if(BUILD_TESTING)

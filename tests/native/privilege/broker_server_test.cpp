@@ -179,28 +179,30 @@ class TemporaryDirectory final {
 
 class Key final {
   public:
-    Key() {
-        EVP_PKEY_CTX *const context = EVP_PKEY_CTX_new_id(EVP_PKEY_ED25519, nullptr);
-        if (context == nullptr || EVP_PKEY_keygen_init(context) != 1 ||
-            EVP_PKEY_keygen(context, &key_) != 1) {
-            EVP_PKEY_CTX_free(context);
-            EVP_PKEY_free(key_);
-            key_ = nullptr;
+    Key() : key_{nullptr, &EVP_PKEY_free} {
+        const KeyContext context{EVP_PKEY_CTX_new_id(EVP_PKEY_ED25519, nullptr),
+                                 &EVP_PKEY_CTX_free};
+        EVP_PKEY *generated{};
+        if (context == nullptr || EVP_PKEY_keygen_init(context.get()) != 1 ||
+            EVP_PKEY_keygen(context.get(), &generated) != 1) {
+            EVP_PKEY_free(generated);
+            return;
         }
-        EVP_PKEY_CTX_free(context);
+        key_.reset(generated);
     }
     Key(const Key &) = delete;
     auto operator=(const Key &) -> Key & = delete;
     Key(Key &&) = delete;
     auto operator=(Key &&) -> Key & = delete;
-    ~Key() { EVP_PKEY_free(key_); }
+    ~Key() = default;
 
     [[nodiscard]] auto valid() const noexcept -> bool { return key_ != nullptr; }
 
     [[nodiscard]] auto identity() const -> privilege::MachineIdentity {
         std::array<unsigned char, 32U> public_key{};
         std::size_t length = public_key.size();
-        if (key_ == nullptr || EVP_PKEY_get_raw_public_key(key_, public_key.data(), &length) != 1 ||
+        if (key_ == nullptr ||
+            EVP_PKEY_get_raw_public_key(key_.get(), public_key.data(), &length) != 1 ||
             length != public_key.size()) {
             return {};
         }
@@ -216,7 +218,7 @@ class Key final {
         -> privilege::Result<privilege::Bytes> {
         EVP_MD_CTX *const context = EVP_MD_CTX_new();
         if (key_ == nullptr || context == nullptr ||
-            EVP_DigestSignInit(context, nullptr, nullptr, nullptr, key_) != 1) {
+            EVP_DigestSignInit(context, nullptr, nullptr, nullptr, key_.get()) != 1) {
             EVP_MD_CTX_free(context);
             return std::unexpected{privilege::Error::unavailable};
         }
@@ -249,7 +251,7 @@ class Key final {
         // requires.
         const auto *const signed_bytes = reinterpret_cast<const unsigned char *>(signature.data());
         if (key_ == nullptr || context == nullptr ||
-            EVP_DigestVerifyInit(context, nullptr, nullptr, nullptr, key_) != 1 ||
+            EVP_DigestVerifyInit(context, nullptr, nullptr, nullptr, key_.get()) != 1 ||
             EVP_DigestVerify(context, signed_bytes, signature.size(), input, record.size()) != 1) {
             EVP_MD_CTX_free(context);
             return std::unexpected{privilege::Error::denied};
@@ -259,7 +261,10 @@ class Key final {
     }
 
   private:
-    EVP_PKEY *key_{};
+    using KeyContext = std::unique_ptr<EVP_PKEY_CTX, decltype(&EVP_PKEY_CTX_free)>;
+    using PrivateKey = std::unique_ptr<EVP_PKEY, decltype(&EVP_PKEY_free)>;
+
+    PrivateKey key_;
 };
 
 class FixtureSigner final : public privilege::StatusRecordSigner {

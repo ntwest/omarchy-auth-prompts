@@ -1,8 +1,11 @@
 #pragma once
 
 #include "broker.hpp"
-#include "status_runtime.hpp"
 #include "types.hpp"
+
+#ifdef OMARCHY_PRIVILEGE_BROKER_SERVER_TEST_HARNESS
+#include "status_runtime.hpp"
+#endif
 
 #include <filesystem>
 #include <memory>
@@ -10,7 +13,9 @@
 
 namespace omarchy::privilege {
 
+#ifdef OMARCHY_PRIVILEGE_BROKER_SERVER_TEST_HARNESS
 class BrokerStatusServerTestAccess;
+#endif
 
 struct BrokerSocketEndpoint final {
     std::filesystem::path path;
@@ -63,14 +68,17 @@ class BrokerStatusServer final {
         -> Result<Response>;
 
   private:
+#ifdef OMARCHY_PRIVILEGE_BROKER_SERVER_TEST_HARNESS
     // Test-only seam. Production enters through create_with_routes(), which constructs its own
-    // StatusRuntime from root-owned inputs and never accepts a runtime from an RPC caller.
+    // StatusRuntime from root-owned inputs. This declaration and its implementation are absent
+    // from the production broker-server library, so production cannot accept an injected runtime.
     [[nodiscard]] static auto
     create_with_status_runtime_for_test(const BrokerSocketEndpoint &endpoint,
                                         std::unique_ptr<StatusWireRuntime> runtime)
         -> Result<std::unique_ptr<BrokerStatusServer>>;
 
     friend class BrokerStatusServerTestAccess;
+#endif
     std::unique_ptr<Impl> impl_;
 };
 

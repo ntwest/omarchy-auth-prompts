@@ -34,6 +34,12 @@
 namespace omarchy::privilege {
 namespace {
 
+#ifdef OMARCHY_PRIVILEGE_BROKER_SERVER_TEST_HARNESS
+using BrokerStatusRuntime = StatusWireRuntime;
+#else
+using BrokerStatusRuntime = StatusRuntime;
+#endif
+
 class Descriptor final {
   public:
     explicit Descriptor(const int descriptor = -1) noexcept : descriptor_{descriptor} {}
@@ -322,7 +328,7 @@ struct BrokerStatusServer::Impl final {
     // Launchers borrow this store, so it is declared before them and outlives their destruction.
     std::unique_ptr<OutcomeStore> outcomes;
     // The runtime borrows outcomes and must be destroyed before it.
-    std::unique_ptr<StatusWireRuntime> status_runtime;
+    std::unique_ptr<BrokerStatusRuntime> status_runtime;
     std::vector<std::unique_ptr<Launcher>> launchers;
     std::filesystem::path policy_path;
 };
@@ -421,6 +427,7 @@ auto BrokerStatusServer::create_with_routes(const BrokerSocketEndpoint &endpoint
     return server;
 }
 
+#ifdef OMARCHY_PRIVILEGE_BROKER_SERVER_TEST_HARNESS
 auto BrokerStatusServer::create_with_status_runtime_for_test(
     const BrokerSocketEndpoint &endpoint, std::unique_ptr<StatusWireRuntime> runtime)
     -> Result<std::unique_ptr<BrokerStatusServer>> {
@@ -434,6 +441,7 @@ auto BrokerStatusServer::create_with_status_runtime_for_test(
     (*server)->impl_->status_runtime = std::move(runtime);
     return server;
 }
+#endif
 
 auto BrokerStatusServer::accept_client() -> Result<void> {
     if (impl_->client.valid()) {
