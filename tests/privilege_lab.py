@@ -1005,7 +1005,7 @@ def verify_guest_records(path: Path, suite: str, checks: tuple[str, ...],
     elif suite != "policy":
         expected[f"{prefix}_seed_installed_reverified"] = 1
         expected["native_assertion_relay_begin"] = {
-            "scope": 2,
+            "scope": 4,
             "authority-lifecycle": 3,
         }.get(suite, 1)
         if suite == "authority-lifecycle":
