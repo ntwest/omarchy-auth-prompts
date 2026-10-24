@@ -297,6 +297,21 @@ def _popup_admission_record(
     )
 
 
+def _target_exchange_result_record(*, operation: int = 2, outcome: bytes | None = None) -> bytes:
+    """PTXR v1 binds an approve, cancel, or active-result outcome to its own purpose."""
+    canonical_outcome = (
+        b"PST\x01\x03"
+        + b"R" * 16
+        + b"T" * 16
+        + b"N" * 32
+        + b"D" * 32
+        + b"\x03"
+        + (0).to_bytes(4, "big")
+    )
+    embedded = canonical_outcome if outcome is None else outcome
+    return b"PTXR\x01\xb8" + bytes((operation,)) + len(embedded).to_bytes(4, "big") + embedded
+
+
 def _approval_record() -> bytes:
     """The distinct PAP v1 record bound to a target challenge digest."""
     return encode_approval_record(
@@ -576,6 +591,105 @@ def test_popup_admission_broker_signer_requires_canonical_pua_and_namespace(
     assert subprocess.run(
         verifier,
         input=fake_request,
+        capture_output=True,
+        check=False,
+    ).returncode != 0
+
+
+def test_target_exchange_result_broker_signer_has_its_own_canonical_purpose(
+    tmp_path: Path,
+) -> None:
+    """PTXR results use byte 0xB8 and cannot share the popup-admission domain."""
+    proof = _require_crypto_proof()
+    key = tmp_path / "target-broker"
+    generated = subprocess.run(
+        ["/usr/bin/ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(key)],
+        capture_output=True,
+        check=False,
+    )
+    assert generated.returncode == 0, generated.stderr.decode(errors="replace")
+    public_key = base64.b64decode(key.with_suffix(".pub").read_text().split()[1])
+    signer = [
+        str(proof / "privilege-broker-sign"),
+        "--purpose",
+        "target-exchange-result-v1",
+        "--key",
+        str(key),
+    ]
+
+    def request(value: bytes, signature: bytes) -> bytes:
+        return b"PVRQ\x01\xb8" + b"".join(
+            len(field).to_bytes(4, "big") + field for field in (public_key, value, signature)
+        )
+
+    verifier = [
+        str(proof / "privilege-verify"),
+        "--role",
+        "broker",
+        "--purpose",
+        "target-exchange-result-v1",
+    ]
+    for operation in (2, 3, 4):
+        record = _target_exchange_result_record(operation=operation)
+        signed = subprocess.run(signer, input=record, capture_output=True, check=False)
+        assert signed.returncode == 0, signed.stderr.decode(errors="replace")
+        accepted = subprocess.run(
+            verifier, input=request(record, signed.stdout), capture_output=True, check=False
+        )
+        assert accepted.returncode == 0, accepted.stderr.decode(errors="replace")
+        assert accepted.stdout == (
+            b"PVFY\x01\xb8"
+            + len(public_key).to_bytes(4, "big")
+            + public_key
+            + len(record).to_bytes(4, "big")
+            + record
+        )
+
+    for malformed in (
+        record[:-1],
+        record + b"x",
+        _replace_bytes(record, 5, 1, b"\xb7"),
+        _replace_bytes(record, 6, 1, b"\x01"),
+        _replace_bytes(record, 6, 1, b"\x05"),
+        _replace_bytes(record, 15, 1, b"\x05"),
+        _target_exchange_result_record(outcome=record[11:-1]),
+    ):
+        assert subprocess.run(
+            signer, input=malformed, capture_output=True, check=False
+        ).returncode != 0
+    assert subprocess.run(
+        [
+            str(proof / "privilege-verify"),
+            "--role",
+            "broker",
+            "--purpose",
+            "popup-admission-v1",
+        ],
+        input=request(record, signed.stdout),
+        capture_output=True,
+        check=False,
+    ).returncode != 0
+
+    wrong_namespace_file = tmp_path / "wrong-target-result-namespace"
+    wrong_namespace_file.write_bytes(record)
+    external = subprocess.run(
+        [
+            str(proof / "source/ssh-keygen"),
+            "-Y",
+            "sign",
+            "-f",
+            str(key),
+            "-n",
+            "omarchy-privilege-popup-admission-v1",
+            str(wrong_namespace_file),
+        ],
+        capture_output=True,
+        check=False,
+    )
+    assert external.returncode == 0, external.stderr.decode(errors="replace")
+    assert subprocess.run(
+        verifier,
+        input=request(record, _sshsig_raw(wrong_namespace_file.with_suffix(".sig"))),
         capture_output=True,
         check=False,
     ).returncode != 0

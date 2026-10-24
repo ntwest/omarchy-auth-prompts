@@ -59,7 +59,7 @@ using TargetExchangeWireRequest =
 // PTXR records use a dedicated signing namespace. An enrolled target verifier must verify this
 // purpose, rather than accepting a recovery-status signature for an active exchange result.
 enum class TargetExchangeResultSignaturePurpose : std::uint8_t {
-    target_exchange_result_v1 = 0xB7U,
+    target_exchange_result_v1 = 0xB8U,
 };
 
 // The outer operation prevents a signed result for one exchange action from serving another.

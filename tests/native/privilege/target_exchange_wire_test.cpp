@@ -22,7 +22,7 @@ namespace {
 
 static_assert(static_cast<std::uint8_t>(
                   privilege::TargetExchangeResultSignaturePurpose::target_exchange_result_v1) ==
-              0xB7U);
+              0xB8U);
 
 [[nodiscard]] auto check(const bool condition, const std::string_view label) -> bool {
     if (!condition) {
