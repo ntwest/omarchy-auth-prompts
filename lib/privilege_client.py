@@ -9,7 +9,7 @@ exist in the inactive bundle.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, final
+from typing import TYPE_CHECKING, Protocol, final
 
 from privilege_cli import ParsedRequest, TransportUnavailable
 from privilege_enrollment import (
@@ -25,6 +25,21 @@ if TYPE_CHECKING:
 
 class PrivilegeClientError(ValueError):
     """A parsed client request cannot name one immutable enrolled route."""
+
+
+class OpenRouteEnrollment(Protocol):
+    """The minimal root-enrollment view needed to resolve one open request."""
+
+    @property
+    def local_machine(self) -> str:
+        """Return the root-enrolled approval seat."""
+        ...
+
+    def select_by_key_label(
+        self, *, requester: str, target: str, seat: str, key_label: str
+    ) -> SelectedRoute:
+        """Return one selected route after root-owned enrollment validation."""
+        ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -69,7 +84,7 @@ def _require_open_fields(request: ParsedRequest) -> tuple[str, str, tuple[str, .
 
 def _select(
     *,
-    enrollment: PrivilegeEnrollment,
+    enrollment: OpenRouteEnrollment,
     requester: str,
     target: str,
     selected_key: str,
@@ -98,7 +113,7 @@ def _select(
 
 
 def resolve_open_routes(
-    request: ParsedRequest, *, enrollment: PrivilegeEnrollment
+    request: ParsedRequest, *, enrollment: OpenRouteEnrollment
 ) -> ResolvedOpenRoutes:
     """Resolve every requested route before a future transport can be constructed."""
     requester, selected_key, onward_targets = _require_open_fields(request)

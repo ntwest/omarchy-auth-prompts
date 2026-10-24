@@ -7,7 +7,8 @@ import hashlib
 import json
 import os
 import struct
-from typing import TYPE_CHECKING
+from dataclasses import replace
+from typing import TYPE_CHECKING, final
 
 import privilege_cli as cli
 import privilege_client as client
@@ -121,6 +122,31 @@ def _open(*tokens: str) -> cli.ParsedRequest:
     return cli.parse_request(("open", "--on", "main", "--key", "0407", *tokens))
 
 
+@final
+class _DuplicateRouteEnrollment:
+    """A post-parse corruption fixture for the client's duplicate-ID backstop."""
+
+    def __init__(self, delegate: enrollment.PrivilegeEnrollment) -> None:
+        self._delegate: enrollment.PrivilegeEnrollment = delegate
+
+    @property
+    def local_machine(self) -> str:
+        return self._delegate.local_machine
+
+    def select_by_key_label(
+        self, *, requester: str, target: str, seat: str, key_label: str
+    ) -> enrollment.SelectedRoute:
+        return replace(
+            self._delegate.select_by_key_label(
+                requester=requester,
+                target=target,
+                seat=seat,
+                key_label=key_label,
+            ),
+            route_id=bytes.fromhex("10" * 16),
+        )
+
+
 def test_open_resolves_only_exact_root_enrolled_routes_and_selected_key(
     tmp_path: Path,
 ) -> None:
@@ -146,6 +172,16 @@ def test_open_refuses_a_missing_primary_or_onward_route_before_any_transport(
 
     with pytest.raises(client.PrivilegeClientError, match="enrolled"):
         client.resolve_open_routes(_open("--allow", "laptop"), enrollment=loaded)
+
+
+def test_open_refuses_distinct_requested_routes_with_one_route_identity(
+    tmp_path: Path,
+) -> None:
+    """The resolver retains its collision guard after enrollment validation."""
+    loaded = _DuplicateRouteEnrollment(_write_enrollment(tmp_path / "enrollment.json"))
+
+    with pytest.raises(client.PrivilegeClientError, match="duplicate route identity"):
+        client.resolve_open_routes(_open("--allow", "basement"), enrollment=loaded)
 
 
 def test_open_refuses_topology_or_key_substitution_even_when_the_cli_shape_is_valid(
