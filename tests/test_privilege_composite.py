@@ -465,3 +465,33 @@ def test_crypto_stage_mapping_binds_every_current_source_copy(tmp_path: Path) ->
         capture_output=True, check=False, text=True, timeout=30,
     )
     assert rejected.returncode != 0
+
+
+def test_crypto_relay_accepts_exact_eight_markers_including_utf8(tmp_path: Path) -> None:
+    repository = Path(__file__).resolve().parent.parent
+    guest = (repository / "privilege/lab/guest-run.sh").read_text()
+    functions = tmp_path / "guest-functions.sh"
+    functions.write_text(guest.split('\ncase "${1:-}" in\n', maxsplit=1)[0])
+    output = tmp_path / "crypto-output"
+    checks = sorted(COMPOSITE_SUITE_CHECKS["crypto"])
+    lines = [f"OMARCHY_PRIVILEGE_LAB {check} passed" for check in checks]
+    output.write_text("\n".join(lines) + "\n")
+    command = ["bash", "-c", 'source "$1"; crypto_relay_assertions "$2"',
+               "bash", str(functions), str(output)]
+    accepted = subprocess.run(command, capture_output=True, check=False, text=True)
+    assert accepted.returncode == 0, accepted.stderr
+    assert accepted.stdout.splitlines() == [
+        "OMARCHY_PRIVILEGE_LAB crypto_assertion_relay_begin",
+        *(f"OMARCHY_PRIVILEGE_LAB crypto_assertion {check} passed" for check in [
+            "only_up_and_uv_together_accepted", "invalid_shortened_utf8_before_pin",
+            "enrolled_sk_application_verified", "modified_bound_invocation_refused",
+            "broker_role_and_purpose_separated", "proof_provider_manifest_accepted",
+            "production_manifest_rejects_proof_provider", "verifier_never_opens_authenticator",
+        ]),
+    ]
+    output.write_text("\n".join([*lines, lines[0]]) + "\n")
+    duplicate = subprocess.run(command, capture_output=True, check=False, text=True)
+    assert duplicate.returncode != 0
+    output.write_text("\n".join([*lines, "OMARCHY_PRIVILEGE_LAB forged passed"]) + "\n")
+    extra = subprocess.run(command, capture_output=True, check=False, text=True)
+    assert extra.returncode != 0

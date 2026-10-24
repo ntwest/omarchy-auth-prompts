@@ -1435,42 +1435,44 @@ EOF
     emit "policy passed"
 }
 
-crypto() {
-    require_lab_guest
-    test -f /var/lib/omarchy-privilege-lab-prepared
-    local output=/run/omarchy-privilege-lab-crypto-output
-    local status marker expected line last_check=none
+crypto_relay_assertions() {
+    local output=$1 marker expected
     local -a checks=(
         only_up_and_uv_together_accepted invalid_shortened_utf8_before_pin
         enrolled_sk_application_verified modified_bound_invocation_refused
         broker_role_and_purpose_separated proof_provider_manifest_accepted
         production_manifest_rejects_proof_provider verifier_never_opens_authenticator
     )
+    for marker in "${checks[@]}"; do
+        expected="OMARCHY_PRIVILEGE_LAB $marker passed"
+        test "$(grep -Fxc -- "$expected" "$output")" -eq 1
+    done
+    test "$(grep -Ec '^OMARCHY_PRIVILEGE_LAB [a-z0-9_]+ passed$' "$output")" -eq "${#checks[@]}"
+    test "$(grep -c '^OMARCHY_PRIVILEGE_LAB ' "$output")" -eq "${#checks[@]}"
+    emit "crypto_assertion_relay_begin"
+    for marker in "${checks[@]}"; do
+        emit "crypto_assertion $marker passed"
+    done
+}
+
+crypto() {
+    require_lab_guest
+    test -f /var/lib/omarchy-privilege-lab-prepared
+    local output=/run/omarchy-privilege-lab-crypto-output
+    local status last_check=none
     install --mode 0600 /dev/null "$output"
     status=0
     OMARCHY_PRIVILEGE_CRYPTO_ROOT=/opt/omarchy-privilege-crypto \
         OMARCHY_PRIVILEGE_CRYPTO_SOURCE=/opt/omarchy-privilege-crypto/openssh-10.6p1 \
         /opt/omarchy-privilege-crypto/privilege/crypto/crypto_suite.sh >"$output" 2>&1 || status=$?
     if [[ $status -ne 0 ]]; then
-        for marker in "${checks[@]}"; do
-            if grep -Fqx -- "OMARCHY_PRIVILEGE_LAB $marker passed" "$output"; then
-                last_check=$marker
-            fi
-        done
+        last_check=$(sed -n 's/^OMARCHY_PRIVILEGE_LAB \([a-z0-9_]*\) passed$/\1/p' "$output" | tail -n 1)
+        if [[ -z $last_check ]]; then last_check=none; fi
         printf 'crypto suite failed exit=%s last_check=%s\n' "$status" "$last_check" >&2
         return 1
     fi
     crypto_verify_built_artifacts /opt/omarchy-privilege-crypto
-    for marker in "${checks[@]}"; do
-        expected="OMARCHY_PRIVILEGE_LAB $marker passed"
-        test "$(grep -Fxc -- "$expected" "$output")" -eq 1
-    done
-    test "$(grep -Ec '^OMARCHY_PRIVILEGE_LAB [a-z_]+ passed$' "$output")" -eq "${#checks[@]}"
-    emit "crypto_assertion_relay_begin"
-    for marker in "${checks[@]}"; do
-        line="crypto_assertion $marker passed"
-        emit "$line"
-    done
+    crypto_relay_assertions "$output"
     emit "crypto passed"
 }
 
