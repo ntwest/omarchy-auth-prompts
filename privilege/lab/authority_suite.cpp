@@ -5092,17 +5092,15 @@ auto run_timing_cancel(privilege::Launcher &launcher, const privilege::Route &ro
     fail_next_outcome_fsync() = true;
     const auto interrupted = launcher.cancel_job(job->request_id);
     const auto held_challenge = launcher.approval_challenge(job->request_id);
-    auto restarted =
+    auto second_writer =
         privilege::OutcomeStore::open(std::filesystem::path{guest_state_root} / "outcomes");
-    const auto restart_outcome = restarted.has_value()
-                                     ? (*restarted)->query(job->request_id)
-                                     : privilege::Result<privilege::ExecutionResult>{
-                                           std::unexpected{privilege::Error::unavailable}};
+    const auto restart_outcome = launcher.query_outcome(job->request_id);
     auto cancelled = launcher.cancel_job(job->request_id);
     auto stale_commit = launcher.commit_job(*job, *receipt);
     auto durable = launcher.query_outcome(job->request_id);
     const bool refused =
-        !interrupted.has_value() && held_challenge.has_value() && restart_outcome.has_value() &&
+        !interrupted.has_value() && held_challenge.has_value() && !second_writer.has_value() &&
+        second_writer.error() == privilege::Error::unavailable && restart_outcome.has_value() &&
         std::holds_alternative<privilege::Unknown>(restart_outcome->outcome) &&
         cancelled.has_value() && stale_commit.has_value() && durable.has_value() &&
         std::holds_alternative<privilege::NotStarted>(cancelled->outcome) &&
