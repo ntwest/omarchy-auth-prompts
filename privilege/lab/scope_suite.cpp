@@ -986,6 +986,47 @@ enum class ReuseAttempt {
     return true;
 }
 
+[[nodiscard]] auto relay_stdio_descriptor_proof() -> bool {
+    std::array<int, 2> input{-1, -1};
+    std::array<int, 2> output{-1, -1};
+    std::array<int, 2> wrong{-1, -1};
+    if (::pipe2(input.data(), O_CLOEXEC) != 0 || ::pipe2(output.data(), O_CLOEXEC) != 0 ||
+        ::pipe2(wrong.data(), O_CLOEXEC) != 0) {
+        for (const int descriptor : input) {
+            (void)::close(descriptor);
+        }
+        for (const int descriptor : output) {
+            (void)::close(descriptor);
+        }
+        for (const int descriptor : wrong) {
+            (void)::close(descriptor);
+        }
+        return false;
+    }
+    std::vector<privilege::ReceivedFd> accepted;
+    accepted.emplace_back(input[0]);
+    accepted.emplace_back(output[1]);
+    input[0] = -1;
+    output[1] = -1;
+    std::vector<privilege::ReceivedFd> wrong_direction;
+    wrong_direction.emplace_back(wrong[1]);
+    wrong_direction.emplace_back(wrong[0]);
+    wrong[0] = -1;
+    wrong[1] = -1;
+    const bool valid = privilege::validate_relay_stdio(accepted).has_value() &&
+                       !privilege::validate_relay_stdio(wrong_direction).has_value();
+    for (const int descriptor : input) {
+        (void)::close(descriptor);
+    }
+    for (const int descriptor : output) {
+        (void)::close(descriptor);
+    }
+    for (const int descriptor : wrong) {
+        (void)::close(descriptor);
+    }
+    return valid;
+}
+
 [[nodiscard]] auto run() -> bool {
     const int listener = prepared_listener();
     if (listener < 0) {
@@ -1067,7 +1108,8 @@ auto main(const int argc, char *const *const argv) -> int {
         return sender();
     }
     if (argc != 2 || std::string_view{argv[1]} != "run" || !guest_root() ||
-        !activate_marker_channel(0) || !run() || marker_write_failed()) {
+        !activate_marker_channel(0) || !relay_stdio_descriptor_proof() || !run() ||
+        marker_write_failed()) {
         std::cerr << "scope guest proof failed\n";
         return EXIT_FAILURE;
     }
