@@ -6,7 +6,14 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Protocol, final
 
 from privilege_pin import PrivilegePinHandoff, SignerPeerVerifier
-from privilege_protocol import BrokerPurpose, Challenge, ProtocolError, numbered_argv
+from privilege_protocol import (
+    MAX_RENDERED_COMMAND_BYTES,
+    BrokerPurpose,
+    Challenge,
+    ProtocolError,
+    numbered_argv,
+    validate_pkexec_strings,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -50,6 +57,12 @@ class _Verifier(Protocol):
 class _Roster(Protocol):
     def label_for(self, fingerprint: bytes) -> str | None:
         """Resolve an enrolled key fingerprint to a reviewed local label."""
+        raise NotImplementedError
+
+
+class _AccountRoster(Protocol):
+    def account_for(self, caller_uid: int) -> str | None:
+        """Resolve the signed caller UID to its reviewed version-one account name."""
         raise NotImplementedError
 
 
@@ -125,21 +138,19 @@ class SeatController:
         signer: _Signer,
         turns: _Turns,
         roster: _Roster,
+        account_roster: _AccountRoster,
         verifier: _Verifier,
         target_broker_pin: object,
-        requesting_account: str,
         signer_peer_verifier: SignerPeerVerifier,
     ) -> None:
-        if not requesting_account:
-            raise ValueError("requesting account is required")
         self._clock = clock
         self._popup = popup
         self._signer = signer
         self._turns = turns
         self._roster = roster
+        self._account_roster = account_roster
         self._verifier = verifier
         self._target_broker_pin = target_broker_pin
-        self._requesting_account = requesting_account
         self._signer_peer_verifier = signer_peer_verifier
 
     def _verify(self, envelope: object) -> Challenge:
@@ -154,19 +165,28 @@ class SeatController:
             or challenge.purpose is not BrokerPurpose.CHALLENGE
         ):
             raise UnverifiedChallenge("target broker challenge was not verified")
+        if challenge.execution_uid != 0:
+            raise UnverifiedChallenge("verified challenge does not execute as root")
         return challenge
 
     def _context(self, challenge: Challenge, deadline: float) -> CardContext:
+        account = self._account_roster.account_for(challenge.caller_uid)
+        if account != "ntw":
+            raise UnverifiedChallenge("verified challenge has no requesting account mapping")
         label = self._roster.label_for(challenge.selected_key)
         if label is None:
             raise UnknownEnrolledKey("selected privilege key is not enrolled at this seat")
         try:
+            validate_pkexec_strings(
+                challenge.invocation.argv,
+                display_limit=MAX_RENDERED_COMMAND_BYTES,
+            )
             command = numbered_argv(challenge.invocation.argv)
         except ProtocolError as exc:
             raise UnverifiedChallenge("verified challenge has an unsafe command display") from exc
         return CardContext(
             requester=_text(challenge.requester),
-            requesting_account=self._requesting_account,
+            requesting_account=account,
             target=_text(challenge.target),
             execution_account="root",
             seat=_text(challenge.seat),
@@ -194,6 +214,8 @@ class SeatController:
             pin = self._popup.request_pin(context)
             if pin is None:
                 raise SeatCancelled("privilege approval was cancelled")
+            if self._clock() >= deadline:
+                raise SeatExpired("privilege approval expired before signer setup")
             handoff = PrivilegePinHandoff(
                 expected_peer=self._signer.signer_child_token(),
                 peer_verifier=self._signer_peer_verifier,

@@ -79,8 +79,10 @@ class _Signer:
     failure: Exception | None = None
     token_failure: Exception | None = None
     signature: bytes = b"software-signature"
+    token_calls: int = 0
 
     def signer_child_token(self) -> object:
+        self.token_calls += 1
         if self.token_failure is not None:
             raise self.token_failure
         return self.peer
@@ -186,12 +188,26 @@ class _TrustedRoster:
         return None
 
 
+@dataclass(frozen=True)
+class _TrustedAccountRoster:
+    """A reviewed local mapping from the signed caller UID to the only v1 account."""
+
+    entries: tuple[tuple[int, str], ...]
+
+    def account_for(self, caller_uid: int) -> str | None:
+        for enrolled_uid, account in self.entries:
+            if caller_uid == enrolled_uid:
+                return account
+        return None
+
+
 _ROSTER = _TrustedRoster(
     entries=(
         (b"SHA256:fixture-0406", "0406"),
         (b"SHA256:fixture-0407", "0407"),
     )
 )
+_ACCOUNT_ROSTER = _TrustedAccountRoster(entries=((1000, "ntw"),))
 
 
 @runtime_checkable
@@ -295,6 +311,7 @@ def _controller(
     signer: _Signer,
     turns: _Turns,
     roster: _TrustedRoster = _ROSTER,
+    account_roster: _TrustedAccountRoster = _ACCOUNT_ROSTER,
     verifier: _Verifier | None = None,
     peer_verifier: _NativeSignerPeerVerifier | None = None,
 ) -> _SeatController:
@@ -307,7 +324,7 @@ def _controller(
         roster=roster,
         verifier=active_verifier,
         target_broker_pin=_TARGET_BROKER,
-        requesting_account="ntw",
+        account_roster=account_roster,
         signer_peer_verifier=(
             _NativeSignerPeerVerifier() if peer_verifier is None else peer_verifier
         ),
@@ -373,6 +390,79 @@ def test_popup_uses_numbered_reversible_argv_for_control_empty_and_backslash_byt
         "2 [7 bytes]: one\\\\two",
         "3 [1 byte]: \\x1b",
     )
+
+
+def test_non_utf8_pkexec_argument_refuses_before_popup_or_signer() -> None:
+    """A signed byte string still needs to be a valid pkexec argument before PIN entry."""
+    module = _seat_module()
+    canonical = _challenge()
+    canonical = replace(
+        canonical,
+        invocation=replace(canonical.invocation, argv=(b"/usr/bin/printf", b"\xff")),
+    )
+    popup = _Popup()
+    signer = _Signer()
+    controller = _controller(
+        module,
+        clock=_Clock(),
+        popup=popup,
+        signer=signer,
+        turns=_Turns(),
+        verifier=_NativeChallengeVerifier(canonical),
+    )
+
+    with pytest.raises(module.UnverifiedChallenge, match="unsafe command"):
+        controller.run(_signed_challenge(canonical))
+
+    assert popup.contexts == []
+    assert signer.calls == []
+
+
+def test_non_root_execution_uid_refuses_before_popup_or_signer() -> None:
+    """The card cannot call the execution account root for a signed non-root request."""
+    module = _seat_module()
+    canonical = replace(_challenge(), execution_uid=1000)
+    popup = _Popup()
+    signer = _Signer()
+    controller = _controller(
+        module,
+        clock=_Clock(),
+        popup=popup,
+        signer=signer,
+        turns=_Turns(),
+        verifier=_NativeChallengeVerifier(canonical),
+    )
+
+    with pytest.raises(module.UnverifiedChallenge, match="root"):
+        controller.run(_signed_challenge(canonical))
+
+    assert popup.contexts == []
+    assert signer.calls == []
+
+
+def test_missing_or_mismatched_requesting_account_roster_refuses_before_popup() -> None:
+    """The requester account shown on the card comes from a trusted exact UID mapping."""
+    module = _seat_module()
+    for account_roster in (
+        _TrustedAccountRoster(entries=()),
+        _TrustedAccountRoster(entries=((1000, "other"),)),
+    ):
+        popup = _Popup()
+        signer = _Signer()
+        controller = _controller(
+            module,
+            clock=_Clock(),
+            popup=popup,
+            signer=signer,
+            turns=_Turns(),
+            account_roster=account_roster,
+        )
+
+        with pytest.raises(module.UnverifiedChallenge, match="requesting account"):
+            controller.run(_signed_challenge(_challenge()))
+
+        assert popup.contexts == []
+        assert signer.calls == []
 
 
 def test_seat_requires_exact_target_broker_verification_before_popup_or_pin() -> None:
@@ -556,6 +646,22 @@ def test_seat_uses_its_local_monotonic_expiry_without_extending_target_lifetime(
     assert isinstance(context, _CardContext)
     assert context.approval_deadline_monotonic == 15.0
     assert popup.pin == bytearray(b"\0\0\0\0")
+    assert signer.calls == []
+
+
+def test_expiry_after_popup_refuses_before_signer_child_setup() -> None:
+    """An expired request must not even ask the signer adapter for a child token."""
+    module = _seat_module()
+    clock = _Clock(value=10.0)
+    popup = _Popup(on_request=lambda: setattr(clock, "value", 15.0))
+    signer = _Signer()
+    controller = _controller(module, clock=clock, popup=popup, signer=signer, turns=_Turns())
+
+    with pytest.raises(module.SeatExpired):
+        controller.run(_signed_challenge(_challenge(remaining_nanoseconds=5_000_000_000)))
+
+    assert popup.pin == bytearray(b"\0\0\0\0")
+    assert signer.token_calls == 0
     assert signer.calls == []
 
 
