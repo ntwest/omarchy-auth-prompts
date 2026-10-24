@@ -162,6 +162,7 @@ class FixtureSigner final : public privilege::OriginProofSigner {
         .policy_generation = 9U,
         .limits = limits,
         .routes = {},
+        .displayed_keys = {},
     };
     privilege::Route route{
         .id = {.value = id(std::byte{2})},

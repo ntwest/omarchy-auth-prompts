@@ -76,12 +76,20 @@ struct RouteEnrollment final {
     std::vector<UserId> administrator_uids;
 };
 
+// Root-owned mapping for the short label shown by the privilege panel. The panel may supply a
+// label for lookup, but it never chooses the fingerprint associated with that label.
+struct DisplayedHardwareKeyEnrollment final {
+    Bytes label;
+    HardwareKeyFingerprint fingerprint;
+};
+
 struct RootPolicyConfiguration final {
     BootIdentity boot_identity;
     ProfileId profile;
     PolicyGeneration policy_generation{};
     BrokerLimits limits;
     std::vector<RouteEnrollment> routes;
+    std::vector<DisplayedHardwareKeyEnrollment> displayed_keys;
 };
 
 class RootPolicy final {
@@ -102,16 +110,21 @@ class RootPolicy final {
         return routes_;
     }
     [[nodiscard]] auto find_route(const RouteId &id) const noexcept -> const RouteEnrollment *;
+    // An absent label is denied. This does not trust a panel-provided fingerprint.
+    [[nodiscard]] auto resolve_displayed_key(ByteView label) const
+        -> Result<HardwareKeyFingerprint>;
 
   private:
     RootPolicy(BootIdentity boot_identity, ProfileId profile, PolicyGeneration policy_generation,
-               BrokerLimits limits, std::vector<RouteEnrollment> routes) noexcept;
+               BrokerLimits limits, std::vector<RouteEnrollment> routes,
+               std::vector<DisplayedHardwareKeyEnrollment> displayed_keys) noexcept;
 
     BootIdentity boot_identity_;
     ProfileId profile_;
     PolicyGeneration policy_generation_{};
     BrokerLimits limits_;
     std::vector<RouteEnrollment> routes_;
+    std::vector<DisplayedHardwareKeyEnrollment> displayed_keys_;
 };
 
 // Syntax and schema validation only. Production callers must use load_root_owned().

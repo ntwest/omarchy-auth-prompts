@@ -247,6 +247,7 @@ class Cleanup final {
         .policy_generation = 9U,
         .limits = limits,
         .routes = no_routes,
+        .displayed_keys = {},
     };
     privilege::Route route{
         .id = {.value = identifier(std::byte{2})},

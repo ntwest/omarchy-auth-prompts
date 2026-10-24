@@ -78,6 +78,38 @@ constexpr UserId version_one_requester_uid{1000U};
     return nonempty(key.value);
 }
 
+[[nodiscard]] auto valid_displayed_key_label(const ByteView label) noexcept -> bool {
+    constexpr std::array<std::byte, 4> key_0406{
+        std::byte{'0'},
+        std::byte{'4'},
+        std::byte{'0'},
+        std::byte{'6'},
+    };
+    constexpr std::array<std::byte, 4> key_0407{
+        std::byte{'0'},
+        std::byte{'4'},
+        std::byte{'0'},
+        std::byte{'7'},
+    };
+    return std::ranges::equal(label, key_0406) || std::ranges::equal(label, key_0407);
+}
+
+[[nodiscard]] auto valid_fingerprint_text(const ByteView fingerprint) noexcept -> bool {
+    constexpr std::array<std::byte, 7> prefix{
+        std::byte{'S'}, std::byte{'H'}, std::byte{'A'}, std::byte{'2'},
+        std::byte{'5'}, std::byte{'6'}, std::byte{':'},
+    };
+    if (fingerprint.size() != 50U ||
+        !std::ranges::equal(fingerprint.first(prefix.size()), prefix)) {
+        return false;
+    }
+    return std::ranges::all_of(fingerprint.subspan(prefix.size()), [](const std::byte value) {
+        const auto character = std::to_integer<unsigned char>(value);
+        return (character >= 'A' && character <= 'Z') || (character >= 'a' && character <= 'z') ||
+               (character >= '0' && character <= '9') || character == '+' || character == '/';
+    });
+}
+
 [[nodiscard]] auto id_less(const RouteId &left, const RouteId &right) noexcept -> bool {
     return std::ranges::lexicographical_compare(left.value, right.value);
 }
@@ -114,6 +146,49 @@ constexpr UserId version_one_requester_uid{1000U};
                                    return key.value == route.selected_key.value;
                                }) &&
            std::ranges::all_of(enrollment.allowed_keys, valid_key);
+}
+
+[[nodiscard]] auto displayed_key_is_used_by_a_route(const DisplayedHardwareKeyEnrollment &displayed,
+                                                    const std::vector<RouteEnrollment> &routes)
+    -> bool {
+    return std::ranges::any_of(routes, [&displayed](const RouteEnrollment &route) {
+        return std::ranges::any_of(route.allowed_keys,
+                                   [&displayed](const HardwareKeyFingerprint &allowed) {
+                                       return allowed.value == displayed.fingerprint.value;
+                                   });
+    });
+}
+
+[[nodiscard]] auto
+displayed_keys_are_valid(const std::vector<DisplayedHardwareKeyEnrollment> &displayed,
+                         const std::vector<RouteEnrollment> &routes) -> bool {
+    if (displayed.empty()) {
+        return true;
+    }
+    if (displayed.size() > 2U) {
+        return false;
+    }
+    const bool entries_valid = std::ranges::all_of(
+        displayed, [&displayed, &routes](const DisplayedHardwareKeyEnrollment &entry) {
+            return valid_displayed_key_label(entry.label) && valid_key(entry.fingerprint) &&
+                   displayed_key_is_used_by_a_route(entry, routes) &&
+                   std::ranges::count_if(
+                       displayed, [&entry](const DisplayedHardwareKeyEnrollment &other) {
+                           return other.label == entry.label ||
+                                  other.fingerprint.value == entry.fingerprint.value;
+                       }) == 1;
+        });
+    return entries_valid && std::ranges::all_of(routes, [&displayed](const RouteEnrollment &route) {
+               return route.allowed_keys.size() == displayed.size() &&
+                      std::ranges::all_of(
+                          displayed, [&route](const DisplayedHardwareKeyEnrollment &entry) {
+                              return std::ranges::any_of(
+                                  route.allowed_keys,
+                                  [&entry](const HardwareKeyFingerprint &allowed) {
+                                      return allowed.value == entry.fingerprint.value;
+                                  });
+                          });
+           });
 }
 
 struct JsonValue;
@@ -469,12 +544,36 @@ auto only_fields(const JsonObject &object, const std::initializer_list<std::stri
         for (const char character : *text) {
             key.value.push_back(static_cast<std::byte>(static_cast<unsigned char>(character)));
         }
-        if (std::ranges::any_of(result, [&key](const HardwareKeyFingerprint &candidate) {
+        if (!valid_fingerprint_text(key.value) ||
+            std::ranges::any_of(result, [&key](const HardwareKeyFingerprint &candidate) {
                 return candidate.value == key.value;
             })) {
             return std::unexpected{Error::invalid_input};
         }
         result.push_back(std::move(key));
+    }
+    return result;
+}
+
+[[nodiscard]] auto parse_displayed_keys(const JsonArray &values)
+    -> Result<std::vector<DisplayedHardwareKeyEnrollment>> {
+    if (values.size() != 2U) {
+        return std::unexpected{Error::invalid_input};
+    }
+    std::vector<DisplayedHardwareKeyEnrollment> result;
+    result.reserve(values.size());
+    for (const JsonValue &value : values) {
+        const JsonObject *const displayed_key = as_object(value);
+        if (displayed_key == nullptr || !only_fields(*displayed_key, {"label", "fingerprint"})) {
+            return std::unexpected{Error::invalid_input};
+        }
+        const auto label = required_string(*displayed_key, "label");
+        const auto fingerprint = required_string(*displayed_key, "fingerprint");
+        if (!label.has_value() || !fingerprint.has_value() ||
+            !valid_fingerprint_text(*fingerprint)) {
+            return std::unexpected{Error::invalid_input};
+        }
+        result.push_back({.label = *label, .fingerprint = {.value = *fingerprint}});
     }
     return result;
 }
@@ -1085,9 +1184,11 @@ auto verify_broker_signature(const ByteView key, const ByteView record, const By
 
 RootPolicy::RootPolicy(BootIdentity boot_identity, ProfileId profile,
                        const PolicyGeneration policy_generation, BrokerLimits limits,
-                       std::vector<RouteEnrollment> routes) noexcept
+                       std::vector<RouteEnrollment> routes,
+                       std::vector<DisplayedHardwareKeyEnrollment> displayed_keys) noexcept
     : boot_identity_{std::move(boot_identity)}, profile_{std::move(profile)},
-      policy_generation_{policy_generation}, limits_{limits}, routes_{std::move(routes)} {}
+      policy_generation_{policy_generation}, limits_{limits}, routes_{std::move(routes)},
+      displayed_keys_{std::move(displayed_keys)} {}
 
 auto RootPolicy::create(RootPolicyConfiguration configuration) -> Result<RootPolicy> {
     if (!nonempty(configuration.boot_identity.value) || !nonempty(configuration.profile.value) ||
@@ -1102,20 +1203,35 @@ auto RootPolicy::create(RootPolicyConfiguration configuration) -> Result<RootPol
         configuration.limits.maximum_active_routes_per_uid >
             Limits::maximum_active_routes_per_uid ||
         has_duplicate_route(configuration.routes) ||
-        !std::ranges::all_of(configuration.routes, [&configuration](const RouteEnrollment &route) {
-            return route_is_valid(route, configuration);
-        })) {
+        !std::ranges::all_of(configuration.routes,
+                             [&configuration](const RouteEnrollment &route) {
+                                 return route_is_valid(route, configuration);
+                             }) ||
+        !displayed_keys_are_valid(configuration.displayed_keys, configuration.routes)) {
         return std::unexpected{Error::denied};
     }
-    return RootPolicy{std::move(configuration.boot_identity), std::move(configuration.profile),
-                      configuration.policy_generation, configuration.limits,
-                      std::move(configuration.routes)};
+    return RootPolicy{
+        std::move(configuration.boot_identity), std::move(configuration.profile),
+        configuration.policy_generation,        configuration.limits,
+        std::move(configuration.routes),        std::move(configuration.displayed_keys)};
 }
 
 auto RootPolicy::find_route(const RouteId &id) const noexcept -> const RouteEnrollment * {
     const auto found = std::ranges::find_if(
         routes_, [&id](const RouteEnrollment &route) { return route.route.id.value == id.value; });
     return found == routes_.end() ? nullptr : &*found;
+}
+
+auto RootPolicy::resolve_displayed_key(const ByteView label) const
+    -> Result<HardwareKeyFingerprint> {
+    const auto found =
+        std::ranges::find_if(displayed_keys_, [label](const DisplayedHardwareKeyEnrollment &entry) {
+            return std::ranges::equal(entry.label, label);
+        });
+    if (found == displayed_keys_.end()) {
+        return std::unexpected{Error::denied};
+    }
+    return found->fingerprint;
 }
 
 auto request_payload_matches_operation(const Request &request) noexcept -> bool {
@@ -1163,6 +1279,7 @@ auto parse_root_policy_document(const ByteView document) -> Result<RootPolicy> {
                                                    "policy_generation",
                                                    "limits",
                                                    "routes",
+                                                   "displayed_keys",
                                                })) {
         return std::unexpected{Error::invalid_input};
     }
@@ -1176,9 +1293,12 @@ auto parse_root_policy_document(const ByteView document) -> Result<RootPolicy> {
     const JsonValue *const routes_value = member(*root, "routes");
     const JsonArray *const routes_array =
         routes_value == nullptr ? nullptr : as_array(*routes_value);
+    const JsonValue *const displayed_keys_value = member(*root, "displayed_keys");
+    const JsonArray *const displayed_keys_array =
+        displayed_keys_value == nullptr ? nullptr : as_array(*displayed_keys_value);
     if (!version.has_value() || *version != 1U || !boot.has_value() || !profile.has_value() ||
         !generation.has_value() || *generation == 0U || limits_object == nullptr ||
-        routes_array == nullptr || routes_array->empty() ||
+        routes_array == nullptr || routes_array->empty() || displayed_keys_array == nullptr ||
         !only_fields(*limits_object, {
                                          "maximum_route_seconds",
                                          "maximum_approval_seconds",
@@ -1197,6 +1317,10 @@ auto parse_root_policy_document(const ByteView document) -> Result<RootPolicy> {
         *active > std::numeric_limits<std::size_t>::max()) {
         return std::unexpected{Error::invalid_input};
     }
+    auto displayed_keys = parse_displayed_keys(*displayed_keys_array);
+    if (!displayed_keys.has_value()) {
+        return std::unexpected{displayed_keys.error()};
+    }
     RootPolicyConfiguration configuration{
         .boot_identity = {.value = *boot},
         .profile = {.value = *profile},
@@ -1211,6 +1335,7 @@ auto parse_root_policy_document(const ByteView document) -> Result<RootPolicy> {
                 .maximum_active_routes_per_uid = static_cast<std::size_t>(*active),
             },
         .routes = {},
+        .displayed_keys = std::move(*displayed_keys),
     };
     configuration.routes.reserve(routes_array->size());
     for (const JsonValue &route_value : *routes_array) {

@@ -193,6 +193,10 @@ extern "C" long wrapped_syscall(long number, ...) {
         enrollment(std::byte{0x03}),
         enrollment(std::byte{0x04}),
     };
+    result.displayed_keys = {
+        {.label = bytes("0406"), .fingerprint = key("SHA256:fixture-0406")},
+        {.label = bytes("0407"), .fingerprint = key("SHA256:fixture-0407")},
+    };
     return result;
 }
 
@@ -323,6 +327,9 @@ extern "C" long wrapped_syscall(long number, ...) {
     }
     const auto *first = policy->find_route(route_id(std::byte{0x01}));
     const auto *missing = policy->find_route(route_id(std::byte{0x0F}));
+    const auto key_0406 = policy->resolve_displayed_key(bytes("0406"));
+    const auto key_0407 = policy->resolve_displayed_key(bytes("0407"));
+    const auto unknown_key = policy->resolve_displayed_key(bytes("0408"));
     return check(first != nullptr, "route lookup") &&
            check(missing == nullptr, "unknown route refused") &&
            check(privilege::route_enrollment_allows(*first, 1'000U, key("SHA256:fixture-0406")),
@@ -332,7 +339,12 @@ extern "C" long wrapped_syscall(long number, ...) {
            check(!privilege::route_enrollment_allows(*first, 1'001U, key("SHA256:fixture-0406")),
                  "caller UID cannot be supplied") &&
            check(!privilege::route_enrollment_allows(*first, 1'000U, key("SHA256:untrusted")),
-                 "key cannot be substituted");
+                 "key cannot be substituted") &&
+           check(key_0406.has_value() && key_0406->value == key("SHA256:fixture-0406").value,
+                 "root policy resolves 0406") &&
+           check(key_0407.has_value() && key_0407->value == key("SHA256:fixture-0407").value,
+                 "root policy resolves 0407") &&
+           check(!unknown_key.has_value(), "unknown displayed key is refused");
 }
 
 [[nodiscard]] auto policy_refuses_invalid_enrollment() -> bool {
@@ -349,6 +361,16 @@ extern "C" long wrapped_syscall(long number, ...) {
         privilege::Limits::maximum_pending_jobs_per_uid + 1U;
     auto unsupported_route_caller = configuration();
     unsupported_route_caller.routes[0].caller_uids = {1'000U, 1'001U};
+    auto duplicate_display_label = configuration();
+    duplicate_display_label.displayed_keys[1].label = bytes("0406");
+    auto duplicate_display_fingerprint = configuration();
+    duplicate_display_fingerprint.displayed_keys[1].fingerprint = key("SHA256:fixture-0406");
+    auto unsupported_display_label = configuration();
+    unsupported_display_label.displayed_keys[0].label = bytes("0408");
+    auto route_mismatched_display_key = configuration();
+    route_mismatched_display_key.displayed_keys[0].fingerprint = key("SHA256:untrusted");
+    auto route_missing_displayed_key = configuration();
+    route_missing_displayed_key.routes[0].allowed_keys = {key("SHA256:fixture-0406")};
     return check(!privilege::RootPolicy::create(std::move(duplicate)).has_value(),
                  "duplicate route IDs refused") &&
            check(!privilege::RootPolicy::create(std::move(excess_route_lifetime)).has_value(),
@@ -360,7 +382,19 @@ extern "C" long wrapped_syscall(long number, ...) {
            check(!privilege::RootPolicy::create(std::move(excessive_pending)).has_value(),
                  "pending cap enforced") &&
            check(!privilege::RootPolicy::create(std::move(unsupported_route_caller)).has_value(),
-                 "version one route policy rejects non-ntw caller");
+                 "version one route policy rejects non-ntw caller") &&
+           check(!privilege::RootPolicy::create(std::move(duplicate_display_label)).has_value(),
+                 "duplicate displayed key label refused") &&
+           check(
+               !privilege::RootPolicy::create(std::move(duplicate_display_fingerprint)).has_value(),
+               "one fingerprint cannot name two displayed keys") &&
+           check(!privilege::RootPolicy::create(std::move(unsupported_display_label)).has_value(),
+                 "unrecognized displayed key label refused") &&
+           check(
+               !privilege::RootPolicy::create(std::move(route_mismatched_display_key)).has_value(),
+               "displayed key must be enrolled for a route") &&
+           check(!privilege::RootPolicy::create(std::move(route_missing_displayed_key)).has_value(),
+                 "every route must admit both displayed keys");
 }
 
 [[nodiscard]] auto request_operation_is_closed() -> bool {
@@ -390,7 +424,7 @@ extern "C" long wrapped_syscall(long number, ...) {
 
 [[nodiscard]] auto policy_text() -> privilege::Bytes {
     return bytes(
-        R"json({"version":1,"boot_identity":"boot","profile":"profile-v1","policy_generation":1,"limits":{"maximum_route_seconds":600,"maximum_approval_seconds":120,"maximum_pending_jobs_per_uid":16,"maximum_active_routes_per_uid":8},"routes":[{"id":"01000000000000000000000000000000","requester":"requester-host","target":"target-host","seat":"seat-host","requester_broker":"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8g","target_broker":"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8g","seat_broker":"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8g","selected_key":"SHA256:fixture-0406","allowed_keys":["SHA256:fixture-0406","SHA256:fixture-0407"],"caller_uids":[1000],"administrator_uids":[1000],"route_seconds":600}]})json");
+        R"json({"version":1,"boot_identity":"boot","profile":"profile-v1","policy_generation":1,"limits":{"maximum_route_seconds":600,"maximum_approval_seconds":120,"maximum_pending_jobs_per_uid":16,"maximum_active_routes_per_uid":8},"routes":[{"id":"01000000000000000000000000000000","requester":"requester-host","target":"target-host","seat":"seat-host","requester_broker":"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8g","target_broker":"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8g","seat_broker":"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8g","selected_key":"SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","allowed_keys":["SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","SHA256:BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"],"caller_uids":[1000],"administrator_uids":[1000],"route_seconds":600}],"displayed_keys":[{"label":"0406","fingerprint":"SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"},{"label":"0407","fingerprint":"SHA256:BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"}]})json");
 }
 
 [[nodiscard]] auto binary_identity_policy_text() -> privilege::Bytes {
@@ -629,6 +663,33 @@ extern "C" long wrapped_syscall(long number, ...) {
         *broker_key_position.begin() = std::byte{'!'};
     }
     const auto malformed_broker = privilege::parse_root_policy_document(malformed_broker_key);
+    auto malformed_displayed_fingerprint = binary_identity_policy_text();
+    const privilege::Bytes first_displayed_fingerprint =
+        bytes("SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA");
+    const auto displayed_fingerprint_position =
+        std::ranges::search(malformed_displayed_fingerprint, first_displayed_fingerprint);
+    if (displayed_fingerprint_position.begin() != malformed_displayed_fingerprint.end()) {
+        *displayed_fingerprint_position.begin() = std::byte{'X'};
+    }
+    const auto malformed_displayed_key =
+        privilege::parse_root_policy_document(malformed_displayed_fingerprint);
+    auto duplicate_displayed_label = binary_identity_policy_text();
+    const privilege::Bytes second_label = bytes(R"("label":"0407")");
+    const auto second_label_position = std::ranges::search(duplicate_displayed_label, second_label);
+    if (second_label_position.begin() != duplicate_displayed_label.end()) {
+        *(second_label_position.begin() + 12) = std::byte{'6'};
+    }
+    const auto duplicate_displayed =
+        privilege::parse_root_policy_document(duplicate_displayed_label);
+    auto unmapped_route_key = binary_identity_policy_text();
+    const privilege::Bytes second_route_key =
+        bytes("SHA256:BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB");
+    const auto second_route_key_position =
+        std::ranges::search(unmapped_route_key, second_route_key);
+    if (second_route_key_position.begin() != unmapped_route_key.end()) {
+        *(second_route_key_position.begin() + 7) = std::byte{'C'};
+    }
+    const auto unmapped_route = privilege::parse_root_policy_document(unmapped_route_key);
     const auto duplicate = privilege::parse_root_policy_document(
         bytes(R"json({"version":1,"version":1,"boot_identity":"boot"})json"));
     const auto template_policy =
@@ -652,6 +713,10 @@ extern "C" long wrapped_syscall(long number, ...) {
                      parsed_route->target_broker.pinned_key == broker_identity(1U).pinned_key,
                  "broker public key is decoded to the helper wire blob") &&
            check(!malformed_broker.has_value(), "broker label or malformed base64 is refused") &&
+           check(!malformed_displayed_key.has_value(),
+                 "displayed key fingerprint grammar is enforced") &&
+           check(!duplicate_displayed.has_value(), "duplicate displayed key label is refused") &&
+           check(!unmapped_route.has_value(), "every route key has a displayed-key enrollment") &&
            check(!duplicate.has_value(), "duplicate policy field refused") &&
            check(!template_policy.has_value(), "template policy refused") &&
            check(!unknown_field.has_value(), "unknown policy field refused") &&

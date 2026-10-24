@@ -103,6 +103,7 @@ namespace {
                     .administrator_uids = {uid},
                 },
             },
+        .displayed_keys = {},
     });
 }
 

@@ -119,6 +119,7 @@ namespace {
         .policy_generation = 1U,
         .limits = limits,
         .routes = {route(std::byte{7}, std::byte{8}), route(std::byte{9}, std::byte{10})},
+        .displayed_keys = {},
     });
 }
 
@@ -173,6 +174,7 @@ class FixturePolicyReader final : public privilege::StatusRuntimePolicyReader {
         .policy_generation = policy->policy_generation(),
         .limits = policy->limits(),
         .routes = std::move(changed_routes),
+        .displayed_keys = {},
     });
     if (!changed.has_value()) {
         return false;

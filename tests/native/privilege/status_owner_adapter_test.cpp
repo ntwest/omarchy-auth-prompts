@@ -85,6 +85,7 @@ namespace {
         .policy_generation = 1U,
         .limits = limits,
         .routes = {enrollment},
+        .displayed_keys = {},
     });
 }
 

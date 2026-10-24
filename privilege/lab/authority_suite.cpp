@@ -1588,6 +1588,7 @@ auto broker_policy(const privilege::AuthorityInstance &instance,
         .policy_generation = instance.policy_generation,
         .limits = {.maximum_pending_jobs_per_uid = pending_limit},
         .routes = std::move(enrollments),
+        .displayed_keys = {},
     });
 }
 
@@ -2225,6 +2226,7 @@ auto v2_onward_lifecycle(privilege::Launcher &launcher,
         .policy_generation = instance.policy_generation,
         .limits = {.maximum_pending_jobs_per_uid = 2U},
         .routes = {enrollment},
+        .displayed_keys = {},
     });
     const GuestOriginVerifier verifier;
     GuestOriginPeerClassifier classifier{route.id};
