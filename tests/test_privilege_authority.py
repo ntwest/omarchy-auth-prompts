@@ -15,6 +15,15 @@ from privilege_lab import LabReport, PrivilegeVM, ValidationError
 from privilege_protocol import BrokerPurpose, Challenge, Invocation, encode_challenge
 
 
+def native_assertion_records(output: str) -> list[str]:
+    """Require a non-proof console sync before the clean native proof begin."""
+    assert output.startswith(
+        "\nOMARCHY_PRIVILEGE_LAB native_console_sync\n"
+        "OMARCHY_PRIVILEGE_LAB native_assertion_relay_begin\n"
+    )
+    return output.splitlines()[3:]
+
+
 def test_authority_image_matches_transition_helper_admission() -> None:
     """Capture must use the helper's pinned path after maintenance unmounts the old image."""
     repository = Path(__file__).resolve().parent.parent
@@ -223,8 +232,7 @@ def test_authority_one_relay_requires_exact_native_fd_records(tmp_path: Path) ->
         text=True,
     )
     assert accepted.returncode == 0, accepted.stderr
-    assert accepted.stdout.splitlines() == [
-        "OMARCHY_PRIVILEGE_LAB native_assertion_relay_begin",
+    assert native_assertion_records(accepted.stdout) == [
         *(f"OMARCHY_PRIVILEGE_LAB native_assertion {name} passed" for name in checks),
     ]
     for corrupted in (
@@ -271,8 +279,7 @@ def test_full_authority_fd3_relay_requires_every_host_authority_check(tmp_path: 
         text=True,
     )
     assert accepted.returncode == 0, accepted.stderr
-    assert accepted.stdout.splitlines()[0] == "OMARCHY_PRIVILEGE_LAB native_assertion_relay_begin"
-    assert set(accepted.stdout.splitlines()[1:]) == {
+    assert set(native_assertion_records(accepted.stdout)) == {
         f"OMARCHY_PRIVILEGE_LAB native_assertion {name} passed" for name in checks
     }
     marker_file.write_text(original.replace("OMARCHY_PRIVILEGE_LAB cross_job_cookie_rejected passed\n", ""))
@@ -349,8 +356,7 @@ def test_callback_suite_source_seed_and_fd3_records(tmp_path: Path) -> None:
         text=True,
     )
     assert accepted.returncode == 0, accepted.stderr
-    assert accepted.stdout.splitlines()[0] == "OMARCHY_PRIVILEGE_LAB native_assertion_relay_begin"
-    assert set(accepted.stdout.splitlines()[1:]) == {
+    assert set(native_assertion_records(accepted.stdout)) == {
         f"OMARCHY_PRIVILEGE_LAB native_assertion {name} passed" for name in markers
     }
     marker_file.write_text(marker_file.read_text().replace("OMARCHY_PRIVILEGE_LAB cross_job_cookie_rejected passed\n", ""))
@@ -794,8 +800,7 @@ def test_lifecycle_policy_results_and_separate_fd3_records(tmp_path: Path) -> No
             check=True,
             text=True,
         )
-        assert accepted.stdout.splitlines() == [
-            "OMARCHY_PRIVILEGE_LAB native_assertion_relay_begin",
+        assert native_assertion_records(accepted.stdout) == [
             f"OMARCHY_PRIVILEGE_LAB native_assertion {marker} passed",
         ]
         marker_file.write_text("OMARCHY_PRIVILEGE_LAB unrelated passed\n")
@@ -964,7 +969,7 @@ def test_timing_fd3_and_source_seed_contract(tmp_path: Path) -> None:
         capture_output=True, check=False, text=True,
     )
     assert accepted.returncode == 0, accepted.stderr
-    assert accepted.stdout.splitlines()[1:] == [
+    assert native_assertion_records(accepted.stdout) == [
         "OMARCHY_PRIVILEGE_LAB native_assertion cancel_before_commit_is_not_started passed",
         "OMARCHY_PRIVILEGE_LAB native_assertion expiry_before_commit_refuses passed",
     ]
@@ -1034,7 +1039,7 @@ def test_seat_loss_fd3_requires_exact_records(tmp_path: Path) -> None:
         capture_output=True, check=False, text=True,
     )
     assert accepted.returncode == 0, accepted.stderr
-    assert accepted.stdout.splitlines()[1:] == [
+    assert native_assertion_records(accepted.stdout) == [
         "OMARCHY_PRIVILEGE_LAB native_assertion seat_lock_before_commit_refuses passed",
         "OMARCHY_PRIVILEGE_LAB native_assertion disconnect_before_commit_refuses passed",
     ]
@@ -1115,7 +1120,7 @@ def test_multiple_fd3_requires_exact_records(tmp_path: Path) -> None:
         capture_output=True, check=False, text=True,
     )
     assert accepted.returncode == 0, accepted.stderr
-    assert accepted.stdout.splitlines()[1:] == [
+    assert native_assertion_records(accepted.stdout) == [
         f"OMARCHY_PRIVILEGE_LAB native_assertion {check} passed" for check in checks
     ]
     for damaged in (lines[1:], [*lines, lines[0]]):
@@ -1195,7 +1200,7 @@ def test_seat_death_fd3_requires_exact_records(tmp_path: Path) -> None:
         capture_output=True, check=False, text=True,
     )
     assert accepted.returncode == 0, accepted.stderr
-    assert accepted.stdout.splitlines()[1:] == [
+    assert native_assertion_records(accepted.stdout) == [
         f"OMARCHY_PRIVILEGE_LAB native_assertion {check} passed" for check in checks
     ]
     for damaged in (lines[1:], [*lines, lines[0]]):
@@ -1265,8 +1270,7 @@ def test_reverse_route_fd3_requires_exact_record(tmp_path: Path) -> None:
         capture_output=True, check=False, text=True,
     )
     assert accepted.returncode == 0, accepted.stderr
-    assert accepted.stdout.splitlines() == [
-        "OMARCHY_PRIVILEGE_LAB native_assertion_relay_begin",
+    assert native_assertion_records(accepted.stdout) == [
         "OMARCHY_PRIVILEGE_LAB native_assertion simultaneous_reverse_routes_no_deadlock passed",
     ]
     for damaged in ("", record * 2, "diagnostic " + record):

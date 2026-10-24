@@ -156,9 +156,12 @@ def test_scope_and_outcome_fd3_relays_require_exact_native_records(tmp_path: Pat
             text=True,
         )
         assert accepted.returncode == 0, accepted.stderr
-        assert accepted.stdout.splitlines()[0] == "OMARCHY_PRIVILEGE_LAB native_assertion_relay_begin"
+        assert accepted.stdout.startswith(
+            "\nOMARCHY_PRIVILEGE_LAB native_console_sync\n"
+            "OMARCHY_PRIVILEGE_LAB native_assertion_relay_begin\n"
+        )
         visible = names[:10] if suite == "scope" else names
-        assert accepted.stdout.splitlines()[1:] == [
+        assert accepted.stdout.splitlines()[3:] == [
             f"OMARCHY_PRIVILEGE_LAB native_assertion {name} passed" for name in visible
         ]
         marker_file.write_text(original.replace(f"OMARCHY_PRIVILEGE_LAB {names[0]} passed\n", ""))
@@ -448,6 +451,8 @@ def test_scope_attacks_fd3_requires_full_native_run_but_relays_three(tmp_path: P
     )
     assert accepted.returncode == 0, accepted.stderr
     assert accepted.stdout.splitlines() == [
+        "",
+        "OMARCHY_PRIVILEGE_LAB native_console_sync",
         "OMARCHY_PRIVILEGE_LAB native_assertion_relay_begin",
         *(f"OMARCHY_PRIVILEGE_LAB native_assertion {name} passed" for name in attacks),
     ]

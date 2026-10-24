@@ -711,7 +711,9 @@ lab_relay_native_assertions() {
         count=$(grep -Fxc "OMARCHY_PRIVILEGE_LAB $check passed" "$source") || return 1
         test "$count" -eq 1 || return 1
     done
-    # Consume any console reset bytes on a line that is never counted as proof.
+    # Consume console reset bytes or a login prompt before the first proof record.
+    printf '\n'
+    emit "native_console_sync"
     emit "native_assertion_relay_begin"
     if [[ $suite == scope-attacks ]]; then
         for check in ptrace_attempt_refused memory_write_attempt_refused stale_pidfd_cannot_impersonate_scope; do

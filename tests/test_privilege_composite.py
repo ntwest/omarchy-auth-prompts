@@ -337,6 +337,36 @@ def test_lifecycle_saved_serial_requires_three_phase_relay_starts(tmp_path: Path
             verify(serial, "authority-lifecycle", checks, source, seed)
 
 
+def test_timing_saved_serial_requires_clean_begin_after_console_sync(tmp_path: Path) -> None:
+    """A terminal prefix may attach to non-proof sync, never to relay begin."""
+    source = "0264fa9f28e4f1a6c3c9991273425e5a34a2b3e9e31339b103a32547ea35740b"
+    seed = "1a762a59cee435095ba6d040befb9c59cde5bcbf2bf620690dc7effe7ab9a538"
+    checks = ("cancel_before_commit_is_not_started", "expiry_before_commit_refuses")
+    prefix = "[   13.521802] omarchy-privilege-lab-guest[367]: OMARCHY_PRIVILEGE_LAB "
+    controls = "\x1b[!p\x1b]104\x1b\\\x1b[0m\x1b[?7h\x1b[1G\x1b[0J"
+    records = [
+        "proof_seed begin",
+        "authority_timing_seed_installed_verified",
+        f"authority_timing_source_manifest_sha256={source}",
+        f"authority_timing_seed_manifest_sha256={seed}",
+        "native_console_sync",
+        "native_assertion_relay_begin",
+        *(f"native_assertion {check} passed" for check in checks),
+        "authority-timing passed",
+        "authority_timing_seed_installed_reverified",
+    ]
+    serial = tmp_path / "authority-timing.log"
+    lines = [f"{prefix}{record}\n" for record in records]
+    lines[4] = controls + lines[4]
+    serial.write_text("".join(lines))
+    lab.verify_guest_records(serial, "authority-timing", checks, source, seed)
+    lines[4] = f"{prefix}native_console_sync\n"
+    lines[5] = controls + lines[5]
+    serial.write_text("".join(lines))
+    with pytest.raises(ValidationError, match="guest installed or native attestation"):
+        lab.verify_guest_records(serial, "authority-timing", checks, source, seed)
+
+
 def test_composite_requires_every_named_suite_report(tmp_path: Path) -> None:
     """A partial historical set cannot turn into a green aggregate."""
     with pytest.raises(ValidationError, match="required guest report is missing: policy"):
