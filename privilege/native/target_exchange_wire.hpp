@@ -56,10 +56,23 @@ using TargetExchangeWireRequest =
     std::variant<TargetPrepareWireRequest, TargetApproveWireRequest, TargetCancelWireRequest,
                  TargetActiveResultWireRequest>;
 
-// A target-signed, canonical PST outcome gives a relay a durable result without trusting a
-// relayed label. The consumer verifies signer against its enrolled target broker identity.
-struct SignedTargetExecutionResult final {
+// PTXR records use a dedicated signing namespace. An enrolled target verifier must verify this
+// purpose, rather than accepting a recovery-status signature for an active exchange result.
+enum class TargetExchangeResultSignaturePurpose : std::uint8_t {
+    target_exchange_result_v1 = 0xB7U,
+};
+
+// The outer operation prevents a signed result for one exchange action from serving another.
+// The canonical PST outcome retains the request, route, nonce, and challenge bindings.
+struct TargetExecutionResult final {
+    TargetExchangeOperation operation{TargetExchangeOperation::approve};
     StatusOutcome outcome;
+};
+
+// A target-signed, operation-bound execution state gives a relay a durable result without
+// trusting a relayed label. The consumer verifies signer against its enrolled target broker.
+struct SignedTargetExecutionResult final {
+    TargetExecutionResult state;
     Bytes record;
     Bytes signature;
     MachineIdentity signer;
@@ -90,6 +103,10 @@ using TargetExchangeWireResponse =
     std::variant<TargetPrepareWireSuccess, TargetApproveWireSuccess, TargetCancelWireSuccess,
                  TargetActiveResultWireSuccess, TargetExchangeWireRefusal>;
 
+[[nodiscard]] auto encode_target_execution_result_record(const TargetExecutionResult &result)
+    -> Result<Bytes>;
+[[nodiscard]] auto decode_target_execution_result_record(ByteView record)
+    -> Result<TargetExecutionResult>;
 [[nodiscard]] auto is_target_exchange_wire_request(ByteView frame) -> bool;
 [[nodiscard]] auto is_target_exchange_wire_response(ByteView frame) -> bool;
 [[nodiscard]] auto encode_target_exchange_wire_request(const TargetExchangeWireRequest &request)

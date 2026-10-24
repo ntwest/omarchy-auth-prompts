@@ -6,6 +6,7 @@
 #include <array>
 #include <chrono>
 #include <cstddef>
+#include <cstdint>
 #include <expected>
 #include <iostream>
 #include <optional>
@@ -15,6 +16,10 @@
 namespace privilege = omarchy::privilege;
 
 namespace {
+
+static_assert(static_cast<std::uint8_t>(
+                  privilege::TargetExchangeResultSignaturePurpose::target_exchange_result_v1) ==
+              0xB7U);
 
 [[nodiscard]] auto check(const bool condition, const std::string_view label) -> bool {
     if (!condition) {
@@ -49,7 +54,7 @@ struct Fixture final {
     privilege::ChallengeV2 challenge;
     privilege::SignedChallengeV2 signed_challenge;
     privilege::Approval approval;
-    privilege::SignedTargetExecutionResult result;
+    privilege::StatusOutcome outcome;
 };
 
 [[nodiscard]] auto fixture() -> std::optional<Fixture> {
@@ -135,10 +140,6 @@ struct Fixture final {
         .challenge_digest = approval.challenge_digest,
         .outcome = privilege::Committed{},
     };
-    const auto execution_record = privilege::encode_status_outcome(execution);
-    if (!execution_record.has_value()) {
-        return std::nullopt;
-    }
     return Fixture{
         .invocation = invocation,
         .attestation = std::move(attestation),
@@ -147,16 +148,35 @@ struct Fixture final {
         .challenge = challenge,
         .signed_challenge = signed_challenge,
         .approval = approval,
-        .result = {.outcome = execution,
-                   .record = *execution_record,
-                   .signature = bytes("target-execution-signature"),
-                   .signer = challenge.target},
+        .outcome = execution,
+    };
+}
+
+[[nodiscard]] auto result_for(const Fixture &source,
+                              const privilege::TargetExchangeOperation operation)
+    -> std::optional<privilege::SignedTargetExecutionResult> {
+    const privilege::TargetExecutionResult state{.operation = operation, .outcome = source.outcome};
+    const auto record = privilege::encode_target_execution_result_record(state);
+    if (!record.has_value()) {
+        return std::nullopt;
+    }
+    return privilege::SignedTargetExecutionResult{
+        .state = state,
+        .record = *record,
+        .signature = bytes("target-execution-signature"),
+        .signer = source.challenge.target,
     };
 }
 
 [[nodiscard]] auto round_trips_closed_operation_set() -> bool {
     const auto source = fixture();
     if (!source.has_value()) {
+        return false;
+    }
+    const auto approved_result = result_for(*source, privilege::TargetExchangeOperation::approve);
+    const auto cancelled_result = result_for(*source, privilege::TargetExchangeOperation::cancel);
+    const auto active_result = result_for(*source, privilege::TargetExchangeOperation::active_result);
+    if (!approved_result.has_value() || !cancelled_result.has_value() || !active_result.has_value()) {
         return false;
     }
     const privilege::TargetPrepareWireRequest prepare{
@@ -193,11 +213,13 @@ struct Fixture final {
             .challenge = source->signed_challenge}});
     const auto approved_response = privilege::encode_target_exchange_wire_response(
         privilege::TargetExchangeWireResponse{privilege::TargetApproveWireSuccess{
-            .result = source->result}});
+            .result = *approved_result}});
     const auto cancel_response = privilege::encode_target_exchange_wire_response(
-        privilege::TargetExchangeWireResponse{privilege::TargetCancelWireSuccess{.result = source->result}});
+        privilege::TargetExchangeWireResponse{privilege::TargetCancelWireSuccess{
+            .result = *cancelled_result}});
     const auto active_response = privilege::encode_target_exchange_wire_response(
-        privilege::TargetExchangeWireResponse{privilege::TargetActiveResultWireSuccess{.result = source->result}});
+        privilege::TargetExchangeWireResponse{privilege::TargetActiveResultWireSuccess{
+            .result = *active_result}});
     const auto decoded_prepare_response =
         prepare_response.has_value()
             ? privilege::decode_target_exchange_wire_response(
@@ -210,6 +232,18 @@ struct Fixture final {
                   *approved_response, {}, privilege::TargetExchangeOperation::approve)
             : privilege::Result<privilege::TargetExchangeWireResponse>{
                   std::unexpected{approved_response.error()}};
+    const auto decoded_cancel_response =
+        cancel_response.has_value()
+            ? privilege::decode_target_exchange_wire_response(
+                  *cancel_response, {}, privilege::TargetExchangeOperation::cancel)
+            : privilege::Result<privilege::TargetExchangeWireResponse>{
+                  std::unexpected{cancel_response.error()}};
+    const auto decoded_active_response =
+        active_response.has_value()
+            ? privilege::decode_target_exchange_wire_response(
+                  *active_response, {}, privilege::TargetExchangeOperation::active_result)
+            : privilege::Result<privilege::TargetExchangeWireResponse>{
+                  std::unexpected{active_response.error()}};
     const auto *const decoded_signed_challenge =
         decoded_prepare_response.has_value()
             ? std::get_if<privilege::TargetPrepareWireSuccess>(&*decoded_prepare_response)
@@ -217,6 +251,14 @@ struct Fixture final {
     const auto *const decoded_signed_result =
         decoded_approved_response.has_value()
             ? std::get_if<privilege::TargetApproveWireSuccess>(&*decoded_approved_response)
+            : nullptr;
+    const auto *const decoded_cancel_result =
+        decoded_cancel_response.has_value()
+            ? std::get_if<privilege::TargetCancelWireSuccess>(&*decoded_cancel_response)
+            : nullptr;
+    const auto *const decoded_active_result =
+        decoded_active_response.has_value()
+            ? std::get_if<privilege::TargetActiveResultWireSuccess>(&*decoded_active_response)
             : nullptr;
     return check(prepare_frame.has_value() && privilege::is_target_exchange_wire_request(*prepare_frame),
                  "prepare has PTXQ magic") &&
@@ -243,17 +285,30 @@ struct Fixture final {
                      decoded_signed_challenge->challenge.origin_signature == source->origin_signature,
                  "prepare response retains signed ChallengeV2 and POR sidecar") &&
            check(decoded_signed_result != nullptr &&
-                     decoded_signed_result->result.record == source->result.record &&
+                     decoded_signed_result->result.record == approved_result->record &&
                      decoded_signed_result->result.signer.pinned_key ==
                          source->challenge.target.pinned_key,
                  "approve response retains target-signed execution state") &&
-           check(cancel_response.has_value() && active_response.has_value(),
-                 "closed cancellation and active-result responses encode");
+           check(decoded_cancel_result != nullptr &&
+                     decoded_cancel_result->result.state.operation ==
+                         privilege::TargetExchangeOperation::cancel &&
+                     decoded_cancel_result->result.record == cancelled_result->record,
+                 "cancel response round trips an operation-bound result") &&
+           check(decoded_active_result != nullptr &&
+                     decoded_active_result->result.state.operation ==
+                         privilege::TargetExchangeOperation::active_result &&
+                     decoded_active_result->result.record == active_result->record,
+                 "active-result response round trips an operation-bound result");
 }
 
 [[nodiscard]] auto rejects_untrusted_or_malformed_transport() -> bool {
     const auto source = fixture();
     if (!source.has_value()) {
+        return false;
+    }
+    const auto approved_result = result_for(*source, privilege::TargetExchangeOperation::approve);
+    const auto cancelled_result = result_for(*source, privilege::TargetExchangeOperation::cancel);
+    if (!approved_result.has_value() || !cancelled_result.has_value()) {
         return false;
     }
     const auto request = privilege::encode_target_exchange_wire_request(
@@ -263,7 +318,8 @@ struct Fixture final {
             .origin_record = source->origin_record,
             .origin_signature = source->origin_signature}});
     const auto response = privilege::encode_target_exchange_wire_response(
-        privilege::TargetExchangeWireResponse{privilege::TargetApproveWireSuccess{.result = source->result}});
+        privilege::TargetExchangeWireResponse{privilege::TargetApproveWireSuccess{
+            .result = *approved_result}});
     if (!request.has_value() || !response.has_value()) {
         return false;
     }
@@ -286,9 +342,25 @@ struct Fixture final {
     const privilege::TargetExchangePacketMetadata control_truncated{.control_truncated = true};
     auto missing_signature = source->approval;
     missing_signature.signature.clear();
-    auto unknown_request_id = source->result.outcome;
+    auto unknown_request_id = approved_result->state.outcome;
     unknown_request_id.request_id.value = filled<16U>(101U);
-    const auto unknown_result = privilege::encode_status_outcome(unknown_request_id);
+    const auto unknown_result = privilege::encode_target_execution_result_record(
+        {.operation = privilege::TargetExchangeOperation::approve, .outcome = unknown_request_id});
+    const auto wrong_operation_response = privilege::encode_target_exchange_wire_response(
+        privilege::TargetExchangeWireResponse{privilege::TargetCancelWireSuccess{
+            .result = *approved_result}});
+    const auto wrong_operation_response_inverse = privilege::encode_target_exchange_wire_response(
+        privilege::TargetExchangeWireResponse{privilege::TargetApproveWireSuccess{
+            .result = *cancelled_result}});
+    const auto cancel_response = privilege::encode_target_exchange_wire_response(
+        privilege::TargetExchangeWireResponse{privilege::TargetCancelWireSuccess{
+            .result = *cancelled_result}});
+    if (!cancel_response.has_value()) {
+        return false;
+    }
+    auto mismatched_inner_result = *cancel_response;
+    constexpr std::size_t inner_result_operation_offset{17U};
+    mismatched_inner_result[inner_result_operation_offset] = std::byte{4U};
     const auto signed_refusal = privilege::encode_target_exchange_wire_response(
         privilege::TargetExchangeWireResponse{privilege::TargetExchangeWireRefusal{
             .operation = privilege::TargetExchangeOperation::cancel, .error = privilege::Error::cancelled}});
@@ -350,7 +422,13 @@ struct Fixture final {
                                                                   privilege::TargetExchangeOperation::cancel)
                       .has_value(),
                  "operation confusion refuses") &&
-           check(unknown_result.has_value() && *unknown_result != source->result.record,
+           check(!wrong_operation_response.has_value() && !wrong_operation_response_inverse.has_value(),
+                 "success envelope refuses a result signed for another operation") &&
+           check(!privilege::decode_target_exchange_wire_response(
+                      mismatched_inner_result, {}, privilege::TargetExchangeOperation::cancel)
+                      .has_value(),
+                 "cancel response refuses an active-result record") &&
+           check(unknown_result.has_value() && *unknown_result != approved_result->record,
                  "execution records distinguish request ids") &&
            check(refusal != nullptr && refusal->error == privilege::Error::cancelled,
                  "typed refusal preserves requested operation");
