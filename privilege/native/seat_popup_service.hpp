@@ -77,12 +77,13 @@ struct RootPopupReplyIdentity final {
 };
 
 // The production endpoint owns an AF_UNIX listener as root. receive_pin() must check the live
-// peer credentials and process start identity before returning data, and it may return one value.
+// peer credentials and process start identity before returning data, bind the exact canonical
+// request key, and it may return one value.
 class RootPopupReplyEndpoint {
   public:
     virtual ~RootPopupReplyEndpoint() = default;
     [[nodiscard]] virtual auto identity() const -> const RootPopupReplyIdentity & = 0;
-    [[nodiscard]] virtual auto receive_pin(const RequestId &request_id, const Nonce &nonce,
+    [[nodiscard]] virtual auto receive_pin(const RequestId &request_id, ByteView request_key,
                                            std::chrono::nanoseconds deadline) -> Result<Bytes> = 0;
 };
 
@@ -126,6 +127,7 @@ class SeatPopupAdmissionService final {
     struct Pending final {
         SignedPopupAdmission admission;
         std::unique_ptr<RootPopupReplyEndpoint> endpoint;
+        Bytes request_key;
         std::chrono::nanoseconds reply_deadline{};
     };
 

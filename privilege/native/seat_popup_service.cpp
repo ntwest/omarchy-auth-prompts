@@ -17,11 +17,22 @@ namespace omarchy::privilege {
 namespace {
 
 constexpr UserId root_uid{0U};
-constexpr std::size_t maximum_request_key_bytes{64U};
+constexpr std::size_t request_key_bytes{32U};
 constexpr auto maximum_admission_open_lifetime = std::chrono::seconds{2};
 
 [[nodiscard]] auto is_nonzero(const std::array<std::byte, 16> &value) noexcept -> bool {
     return std::ranges::any_of(value, [](const std::byte byte) { return byte != std::byte{}; });
+}
+
+[[nodiscard]] auto valid_request_key(const ByteView value) noexcept -> bool {
+    return value.size() == request_key_bytes &&
+           std::ranges::all_of(value, [](const std::byte byte) {
+               const auto character = std::to_integer<unsigned char>(byte);
+               return (character >= static_cast<unsigned char>('0') &&
+                       character <= static_cast<unsigned char>('9')) ||
+                      (character >= static_cast<unsigned char>('a') &&
+                       character <= static_cast<unsigned char>('f'));
+           });
 }
 
 [[nodiscard]] auto valid_reply_identity(const RootPopupReplyIdentity &identity) noexcept -> bool {
@@ -100,8 +111,8 @@ auto SeatPopupAdmissionService::valid_verified_request(const SeatPopupAdmissionR
                                                        const VerifiedSeatPopupAdmission &verified)
     -> Result<void> {
     if (!is_nonzero(verified.request_id.value) ||
-        verified.route_id.value != request.route_id.value || verified.request_key.empty() ||
-        verified.request_key.size() > maximum_request_key_bytes ||
+        verified.route_id.value != request.route_id.value ||
+        !valid_request_key(verified.request_key) ||
         verified.target_challenge_digest.value.size() != 32U ||
         verified.card.request_id.value != verified.request_id.value) {
         return std::unexpected{Error::denied};
@@ -199,6 +210,7 @@ auto SeatPopupAdmissionService::issue_pending(const VerifiedSeatPopupAdmission &
     return Pending{
         .admission = *issued,
         .endpoint = std::move(*endpoint),
+        .request_key = verified.request_key,
         .reply_deadline = reply_deadline,
     };
 }
@@ -294,8 +306,10 @@ auto SeatPopupAdmissionService::claim_pin(const RequestId &request_id) -> Result
     if (!before_lock.has_value()) {
         return std::unexpected{before_lock.error()};
     }
-    auto pin = pending.endpoint->receive_pin(request_id, pending.admission.admission.one_use_nonce,
-                                             pending.reply_deadline);
+    auto pin =
+        pending.endpoint->receive_pin(request_id, pending.request_key, pending.reply_deadline);
+    wipe(pending.request_key);
+    wipe(pending.admission.admission.request_key);
     const auto after_lock = lock_is_unlocked();
     if (!pin.has_value()) {
         return std::unexpected{pin.error()};

@@ -175,19 +175,21 @@ class EndpointDestructionCounter final {
 class FixtureEndpoint final : public privilege::RootPopupReplyEndpoint {
   public:
     explicit FixtureEndpoint(privilege::RootPopupReplyIdentity identity,
-                             std::atomic<unsigned int> &destructions)
-        : identity_{std::move(identity)}, destruction_counter_{destructions} {}
+                             std::atomic<unsigned int> &destructions,
+                             privilege::Bytes &observed_request_key)
+        : identity_{std::move(identity)}, destruction_counter_{destructions},
+          observed_request_key_{observed_request_key} {}
 
     [[nodiscard]] auto identity() const -> const privilege::RootPopupReplyIdentity & override {
         return identity_;
     }
     [[nodiscard]] auto receive_pin(const privilege::RequestId &request_id,
-                                   const privilege::Nonce &nonce,
+                                   const privilege::ByteView request_key,
                                    const std::chrono::nanoseconds deadline)
         -> privilege::Result<privilege::Bytes> override {
         ++calls;
         seen_request = request_id;
-        seen_nonce = nonce;
+        observed_request_key_.assign(request_key.begin(), request_key.end());
         seen_deadline = deadline;
         if (advance_clock != nullptr) {
             advance_clock->value += advance_by;
@@ -199,7 +201,7 @@ class FixtureEndpoint final : public privilege::RootPopupReplyEndpoint {
     EndpointDestructionCounter destruction_counter_;
     privilege::Bytes pin{bytes("123456")};
     privilege::RequestId seen_request{};
-    privilege::Nonce seen_nonce{};
+    privilege::Bytes &observed_request_key_;
     std::chrono::nanoseconds seen_deadline{};
     FixtureClock *advance_clock{};
     std::chrono::nanoseconds advance_by{};
@@ -215,7 +217,7 @@ class FixtureListener final : public privilege::RootPopupReplyListener {
         if (!result.has_value()) {
             return std::unexpected{result.error()};
         }
-        endpoint = std::make_unique<FixtureEndpoint>(*result, destructions);
+        endpoint = std::make_unique<FixtureEndpoint>(*result, destructions, observed_request_key);
         returned = endpoint.get();
         if (advance_clock != nullptr) {
             advance_clock->value += advance_by;
@@ -242,6 +244,7 @@ class FixtureListener final : public privilege::RootPopupReplyListener {
     std::unique_ptr<FixtureEndpoint> endpoint;
     FixtureEndpoint *returned{};
     privilege::RequestId seen_request{};
+    privilege::Bytes observed_request_key;
     FixtureClock *advance_clock{};
     std::chrono::nanoseconds advance_by{};
     unsigned int calls{};
@@ -344,8 +347,11 @@ make_service(FixtureVerifier &verifier, FixtureLock &lock, FixtureClock &clock,
                      admitted->admission.admission.admission_open_expires_at ==
                          admitted->admission_open_deadline &&
                      admitted->admission.admission.reply_expires_at == admitted->reply_deadline,
-                 "reply binds root endpoint, verified card, target challenge, and two deadlines") &&
+                 "reply binds root endpoint, verified card, target challenge, and "
+                 "two deadlines") &&
            check(key_resolver.calls == 1U, "root enrollment resolves the displayed key") &&
+           check(listener.observed_request_key == trusted.request_key,
+                 "root endpoint receives the exact verified request key") &&
            check(pin.has_value() && *pin == bytes("123456"), "root endpoint releases one pin") &&
            check(!repeated.has_value() && repeated.error() == privilege::Error::denied,
                  "second pin claim refuses");
@@ -432,7 +438,8 @@ make_service(FixtureVerifier &verifier, FixtureLock &lock, FixtureClock &clock,
     }
     const auto admitted = (*service)->admit(request());
     return check(!admitted.has_value() && admitted.error() == privilege::Error::expired,
-                 "verification and endpoint setup cannot extend target reply lifetime") &&
+                 "verification and endpoint setup cannot extend target reply "
+                 "lifetime") &&
            check(listener.calls == 1U && issuer.calls == 0U,
                  "expired target lifetime never produces a signed card") &&
            check(listener.destructions.load() == 1U,
@@ -643,6 +650,29 @@ make_service(FixtureVerifier &verifier, FixtureLock &lock, FixtureClock &clock,
                  "blocked concurrent admission opens no endpoint or signer");
 }
 
+[[nodiscard]] auto refuses_noncanonical_request_key_before_opening_listener() -> bool {
+    FixtureVerifier verifier;
+    FixtureLock lock;
+    FixtureClock clock;
+    FixtureNonces nonces;
+    FixtureListener listener;
+    FixtureIssuer issuer;
+    FixtureKeyResolver key_resolver;
+    auto malformed = verified();
+    malformed.request_key = bytes("0123456789abcdef0123456789abcdeF");
+    verifier.result = malformed;
+    const auto service =
+        make_service(verifier, lock, clock, nonces, listener, issuer, key_resolver);
+    if (!service.has_value()) {
+        return false;
+    }
+    const auto admitted = (*service)->admit(request());
+    return check(!admitted.has_value() && admitted.error() == privilege::Error::denied,
+                 "request key must be canonical lowercase hexadecimal") &&
+           check(listener.calls == 0U && issuer.calls == 0U,
+                 "malformed request key never opens or signs a root endpoint");
+}
+
 } // namespace
 
 auto main() -> int {
@@ -656,9 +686,10 @@ auto main() -> int {
     const bool bindings_and_reclamation =
         binds_selected_key_to_root_enrollment_and_reclaims_expired_state();
     const bool reservation_capacity = reservation_capacity_blocks_concurrent_admission();
+    const bool request_key = refuses_noncanonical_request_key_before_opening_listener();
     return admitted && open_and_reply_deadlines && target_shortens_reply && setup_latency &&
                    lock_closes_reply && refused && expired && bindings_and_reclamation &&
-                   reservation_capacity
+                   reservation_capacity && request_key
                ? 0
                : 1;
 }
