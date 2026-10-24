@@ -1,25 +1,26 @@
 // Standalone presentation component. The seat controller authenticates the challenge and owns
 // the request-bound reply channel; this card only displays its verified context and emits input.
 import QtQuick
-import qs.Commons
+import qs.Commons as Commons
 import "PrivilegeModel.js" as PrivilegeModel
 
 Item {
     id: root
-    implicitWidth: Style.space(540)
-    implicitHeight: Style.space(620)
+    implicitWidth: Commons.Style.space(540)
+    implicitHeight: Math.min(Commons.Style.space(620), Math.max(Commons.Style.space(300), contentColumn.implicitHeight + Commons.Style.spacing.panelPadding * 2))
 
     property var payload: ({})
     readonly property var details: PrivilegeModel.rows(payload)
     property string lastRequestId: ""
     property string lastPhase: ""
     property bool submitted: false
-    readonly property bool canApprove: details !== null && !details.preview && !submitted && ["approval", "pin", "retry"].indexOf(details.phase) !== -1
+    readonly property bool pinPhase: details !== null && ["approval", "pin", "retry"].indexOf(details.phase) !== -1
+    readonly property bool canApprove: pinPhase && !details.preview && !submitted
     readonly property bool canCancel: details !== null && !details.preview
-    property color accent: Color.pick("remote-privilege.accent", "#e6a23c")
-    property color background: Color.polkit.background
-    property color foreground: Color.polkit.text
-    property string fontFamily: Style.font.menuFamily
+    property color accent: Commons.Color.pick("remote-privilege.accent", "#e6a23c")
+    property color background: Commons.Color.polkit.background
+    property color foreground: Commons.Color.polkit.text
+    property string fontFamily: Commons.Style.font.menuFamily
 
     signal approveRequested(string pin)
     signal cancelRequested
@@ -47,15 +48,15 @@ Item {
 
     Rectangle {
         anchors.fill: parent
-        radius: Style.cornerRadius
+        radius: Commons.Style.cornerRadius
         color: root.background
         border.color: root.accent
-        border.width: Math.max(1, Style.space(2))
+        border.width: Math.max(1, Commons.Style.space(2))
 
         Flickable {
             id: cardScroll
             anchors.fill: parent
-            anchors.margins: Style.spacing.panelPadding
+            anchors.margins: Commons.Style.spacing.panelPadding
             clip: true
             contentWidth: width
             contentHeight: contentColumn.implicitHeight
@@ -64,7 +65,7 @@ Item {
             Column {
                 id: contentColumn
                 width: cardScroll.width
-                spacing: Style.space(7)
+                spacing: Commons.Style.space(7)
 
                 Text {
                     width: parent.width
@@ -72,7 +73,7 @@ Item {
                     text: root.details ? root.details.heading : "Remote root approval unavailable"
                     color: root.foreground
                     font.family: root.fontFamily
-                    font.pixelSize: Style.font.body
+                    font.pixelSize: Commons.Style.font.body
                     font.bold: true
                     wrapMode: Text.WrapAtWordBoundaryOrAnywhere
                 }
@@ -83,7 +84,7 @@ Item {
                     text: root.details ? root.details.route : ""
                     color: root.foreground
                     font.family: root.fontFamily
-                    font.pixelSize: Style.font.bodySmall
+                    font.pixelSize: Commons.Style.font.bodySmall
                     wrapMode: Text.WrapAtWordBoundaryOrAnywhere
                 }
 
@@ -93,7 +94,7 @@ Item {
                     text: root.details ? root.details.requester : ""
                     color: root.foreground
                     font.family: root.fontFamily
-                    font.pixelSize: Style.font.bodySmall
+                    font.pixelSize: Commons.Style.font.bodySmall
                     wrapMode: Text.WrapAtWordBoundaryOrAnywhere
                 }
 
@@ -103,22 +104,22 @@ Item {
                     text: "Verified command arguments"
                     color: root.foreground
                     font.family: root.fontFamily
-                    font.pixelSize: Style.font.bodySmall
+                    font.pixelSize: Commons.Style.font.bodySmall
                     font.bold: true
                 }
 
                 Rectangle {
                     width: parent.width
-                    height: Style.space(214)
-                    radius: Style.cornerRadius
+                    height: Math.min(Commons.Style.space(214), Math.max(Commons.Style.space(96), commandText.implicitHeight + Commons.Style.space(16)))
+                    radius: Commons.Style.cornerRadius
                     color: root.background
                     border.color: root.accent
-                    border.width: Math.max(1, Style.space(1))
+                    border.width: Math.max(1, Commons.Style.space(1))
 
                     Flickable {
                         id: commandScroll
                         anchors.fill: parent
-                        anchors.margins: Style.space(8)
+                        anchors.margins: Commons.Style.space(8)
                         clip: true
                         contentWidth: width
                         contentHeight: commandText.implicitHeight
@@ -131,10 +132,22 @@ Item {
                             text: root.details ? root.details.command : ""
                             color: root.foreground
                             font.family: "monospace"
-                            font.pixelSize: Style.font.bodySmall
+                            font.pixelSize: Commons.Style.font.bodySmall
                             wrapMode: Text.WrapAnywhere
                         }
                     }
+                }
+
+                Text {
+                    width: parent.width
+                    visible: commandScroll.contentHeight > commandScroll.height
+                    textFormat: Text.PlainText
+                    text: "Scroll to inspect the complete command"
+                    color: root.foreground
+                    opacity: 0.72
+                    font.family: root.fontFamily
+                    font.pixelSize: Commons.Style.font.bodySmall
+                    wrapMode: Text.WrapAtWordBoundaryOrAnywhere
                 }
 
                 Text {
@@ -143,7 +156,7 @@ Item {
                     text: root.details ? root.details.seat : ""
                     color: root.foreground
                     font.family: root.fontFamily
-                    font.pixelSize: Style.font.body
+                    font.pixelSize: Commons.Style.font.body
                     font.bold: true
                     wrapMode: Text.WrapAtWordBoundaryOrAnywhere
                 }
@@ -155,7 +168,7 @@ Item {
                     color: root.foreground
                     opacity: 0.72
                     font.family: root.fontFamily
-                    font.pixelSize: Style.font.bodySmall
+                    font.pixelSize: Commons.Style.font.bodySmall
                     wrapMode: Text.WrapAtWordBoundaryOrAnywhere
                 }
 
@@ -165,7 +178,7 @@ Item {
                     text: root.details ? root.details.expiry : ""
                     color: root.foreground
                     font.family: root.fontFamily
-                    font.pixelSize: Style.font.bodySmall
+                    font.pixelSize: Commons.Style.font.bodySmall
                     wrapMode: Text.WrapAtWordBoundaryOrAnywhere
                 }
 
@@ -176,7 +189,7 @@ Item {
                     color: root.foreground
                     opacity: 0.72
                     font.family: "monospace"
-                    font.pixelSize: Style.font.bodySmall
+                    font.pixelSize: Commons.Style.font.bodySmall
                     wrapMode: Text.WrapAtWordBoundaryOrAnywhere
                 }
 
@@ -205,30 +218,44 @@ Item {
                     }
                     color: root.foreground
                     font.family: root.fontFamily
-                    font.pixelSize: Style.font.bodySmall
+                    font.pixelSize: Commons.Style.font.bodySmall
                     wrapMode: Text.WrapAtWordBoundaryOrAnywhere
                 }
 
                 Rectangle {
                     width: parent.width
-                    height: Math.max(Style.space(42), Style.spacing.controlHeight)
-                    visible: root.canApprove
+                    height: Math.max(Commons.Style.space(42), Commons.Style.spacing.controlHeight)
+                    visible: root.pinPhase
                     color: root.background
-                    radius: Style.cornerRadius
+                    radius: Commons.Style.cornerRadius
                     border.color: root.accent
-                    border.width: Math.max(1, Style.space(2))
+                    border.width: Math.max(1, Commons.Style.space(2))
+
+                    Text {
+                        anchors.left: parent.left
+                        anchors.leftMargin: Commons.Style.space(9)
+                        anchors.verticalCenter: parent.verticalCenter
+                        visible: pinInput.text.length === 0
+                        textFormat: Text.PlainText
+                        text: "Security key PIN"
+                        color: root.foreground
+                        opacity: 0.5
+                        font.family: root.fontFamily
+                        font.pixelSize: Commons.Style.font.body
+                    }
 
                     TextInput {
                         id: pinInput
                         anchors.fill: parent
-                        anchors.margins: Style.space(9)
+                        anchors.margins: Commons.Style.space(9)
                         verticalAlignment: TextInput.AlignVCenter
                         echoMode: TextInput.Password
                         passwordCharacter: "•"
                         color: root.foreground
                         font.family: root.fontFamily
-                        font.pixelSize: Style.font.body
+                        font.pixelSize: Commons.Style.font.body
                         readOnly: !root.canApprove
+                        enabled: root.canApprove
                         onAccepted: root.submit()
                     }
                 }
@@ -240,7 +267,7 @@ Item {
                     text: "PREVIEW — no input accepted"
                     color: root.foreground
                     font.family: root.fontFamily
-                    font.pixelSize: Style.font.bodySmall
+                    font.pixelSize: Commons.Style.font.bodySmall
                     font.bold: true
                 }
             }
