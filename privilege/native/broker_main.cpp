@@ -16,10 +16,7 @@ constexpr char outcomes_path[]{"/var/lib/omarchy-privilege/outcomes"};
 constexpr char administrator_enrollment_path[]{
     "/etc/omarchy-privilege/administrator-enrollment-v1",
 };
-constexpr char status_signing_key_path[]{
-    "/var/lib/omarchy-privilege/identity/status-broker-ed25519",
-};
-constexpr char target_challenge_signing_key_path[]{
+constexpr char broker_signing_key_path[]{
     "/var/lib/omarchy-privilege/identity/target-broker-ed25519",
 };
 constexpr char socket_directory[]{"/run/omarchy-privilege-broker"};
@@ -77,8 +74,8 @@ auto main() -> int {
             .policy = policy_path,
             .outcomes = outcomes_path,
             .administrator_enrollment = administrator_enrollment_path,
-            .status_signing_key = status_signing_key_path,
-            .target_challenge_signing_key = target_challenge_signing_key_path,
+            .status_signing_key = broker_signing_key_path,
+            .target_challenge_signing_key = broker_signing_key_path,
         });
     if (!server.has_value()) {
         return 1;
