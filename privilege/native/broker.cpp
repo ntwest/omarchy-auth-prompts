@@ -811,15 +811,28 @@ template <std::size_t Size>
     return enrollment;
 }
 
+[[nodiscard]] auto signing_purpose_text(const SignedPurpose purpose) noexcept -> const char * {
+    switch (purpose) {
+    case SignedPurpose::origin:
+        return "origin";
+    case SignedPurpose::challenge:
+        return "challenge";
+    case SignedPurpose::challenge_v2:
+        return "challenge-v2";
+    case SignedPurpose::route:
+    case SignedPurpose::approval:
+    case SignedPurpose::approval_v2:
+        return nullptr;
+    }
+    return nullptr;
+}
+
 [[nodiscard]] auto invoke_broker_signer(const std::filesystem::path &private_key,
                                         const ByteView frame, const SignedPurpose purpose)
     -> Result<Bytes> {
     constexpr char helper[] = "/usr/libexec/omarchy-privilege/privilege-broker-sign";
     constexpr auto signing_timeout = std::chrono::seconds{5};
-    const char *const purpose_text = purpose == SignedPurpose::origin         ? "origin"
-                                     : purpose == SignedPurpose::challenge    ? "challenge"
-                                     : purpose == SignedPurpose::challenge_v2 ? "challenge-v2"
-                                                                              : nullptr;
+    const char *const purpose_text = signing_purpose_text(purpose);
     if (::geteuid() != 0 || !secure_root_file(helper, false) ||
         !secure_root_file(private_key, true) || purpose_text == nullptr) {
         return std::unexpected{Error::denied};
@@ -895,10 +908,7 @@ auto verify_broker_signature(const ByteView key, const ByteView record, const By
                              const SignedPurpose purpose) -> Result<void> {
     constexpr char helper[] = "/usr/libexec/omarchy-privilege/privilege-verify";
     constexpr auto verifier_timeout = std::chrono::seconds{5};
-    const char *const purpose_text = purpose == SignedPurpose::origin         ? "origin"
-                                     : purpose == SignedPurpose::challenge    ? "challenge"
-                                     : purpose == SignedPurpose::challenge_v2 ? "challenge-v2"
-                                                                              : nullptr;
+    const char *const purpose_text = signing_purpose_text(purpose);
     if (purpose_text == nullptr || !secure_root_file(helper, false)) {
         return std::unexpected{Error::denied};
     }

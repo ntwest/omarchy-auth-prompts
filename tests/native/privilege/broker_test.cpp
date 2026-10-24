@@ -801,12 +801,12 @@ struct V2ClaimFixture final {
     V2FixtureOriginVerifier verifier;
     V2FixturePeerClassifier classifier;
     std::unique_ptr<privilege::OriginPreflightState> state;
-    std::optional<privilege::VerifiedOriginPreflight> claim;
+    std::unique_ptr<privilege::VerifiedOriginPreflight> claim;
 };
 
 [[nodiscard]] auto
 claim_for_v2_challenge(const privilege::RootPolicy &policy, const privilege::RouteEnrollment &route,
-                       privilege::KernelPeer &peer, const privilege::Challenge &source)
+                       const privilege::KernelPeer &peer, const privilege::Challenge &source)
     -> privilege::Result<std::unique_ptr<V2ClaimFixture>> {
     const auto digest = privilege::invocation_digest(source.invocation);
     if (!digest.has_value()) {
@@ -832,21 +832,21 @@ claim_for_v2_challenge(const privilege::RootPolicy &policy, const privilege::Rou
     if (!preflight.has_value()) {
         return std::unexpected{preflight.error()};
     }
-    const auto claim = (*state)->claim(peer, policy,
-                                       {
-                                           .route_id = route.route.id,
-                                           .request_id = source.request_id,
-                                           .target_nonce = preflight->target_nonce,
-                                           .requester_caller = source.caller,
-                                           .invocation_digest = *digest,
-                                           .requester_broker = route.requester_broker,
-                                           .signature = bytes("fixture-origin-signature"),
-                                       });
+    auto claim = (*state)->claim(peer, policy,
+                                 {
+                                     .route_id = route.route.id,
+                                     .request_id = source.request_id,
+                                     .target_nonce = preflight->target_nonce,
+                                     .requester_caller = source.caller,
+                                     .invocation_digest = *digest,
+                                     .requester_broker = route.requester_broker,
+                                     .signature = bytes("fixture-origin-signature"),
+                                 });
     if (!claim.has_value()) {
         return std::unexpected{claim.error()};
     }
     fixture->state = std::move(*state);
-    fixture->claim.emplace(std::move(*claim));
+    fixture->claim = std::make_unique<privilege::VerifiedOriginPreflight>(std::move(*claim));
     return fixture;
 }
 
@@ -1531,6 +1531,160 @@ origin_signer_matches_fixture(const privilege::Result<privilege::RootPolicy> &po
     return waited && status == 0 && !remove_error;
 }
 
+[[nodiscard]] auto write_v2_signer_fixture_files() -> bool {
+    std::error_code error;
+    constexpr std::string_view signer =
+        "#!/bin/sh\n"
+        "[ \"$1\" = --purpose ] && [ \"$3\" = --key ] || exit 64\n"
+        "[ \"$4\" = /var/lib/omarchy-privilege/target-broker ] || exit 64\n"
+        "case \"$2\" in challenge|origin|challenge-v2) ;; *) exit 64 ;; esac\n"
+        "printf fixture-$2-signature:; /bin/cat\n";
+    constexpr std::string_view verifier =
+        "#!/bin/python3\n"
+        "import sys\n"
+        "request = sys.stdin.buffer.read()\n"
+        "if not request.startswith(b'PVRQ\\x01') or request[5] not in (1, 2, 6):\n"
+        "    sys.exit(64)\n"
+        "purposes = {1: b'challenge', 2: b'origin', 6: b'challenge-v2'}\n"
+        "purpose = purposes[request[5]]\n"
+        "expected_key = bytes.fromhex(\n"
+        "    "
+        "'0000000b7373682d65643235353139000000202122232425262728292a2b2c2d2e2f3"
+        "0313233343536373"
+        "8393a3b3c3d3e3f40' if request[5] in (1, 6) else\n"
+        "    "
+        "'0000000b7373682d65643235353139000000200102030405060708090a0b0c0d0e0f1"
+        "0111213141516171"
+        "8191a"
+        "1b1c1d1e1f20')\n"
+        "offset = 6\n"
+        "def field():\n"
+        "    global offset\n"
+        "    if offset + 4 > len(request):\n"
+        "        sys.exit(64)\n"
+        "    size = int.from_bytes(request[offset:offset + 4], 'big')\n"
+        "    offset += 4\n"
+        "    if offset + size > len(request):\n"
+        "        sys.exit(64)\n"
+        "    value = request[offset:offset + size]\n"
+        "    offset += size\n"
+        "    return value\n"
+        "key = field()\n"
+        "record = field()\n"
+        "signature = field()\n"
+        "if offset != len(request) or key != expected_key or "
+        "signature != b'fixture-' + purpose + b'-signature:' + record:\n"
+        "    sys.exit(64)\n"
+        "sys.stdout.buffer.write(b'PVFY\\x01' + bytes([request[5]]) + "
+        "len(key).to_bytes(4, 'big') + key + "
+        "len(record).to_bytes(4, 'big') + record)\n";
+    return std::filesystem::create_directories("/var/lib/omarchy-privilege", error) && !error &&
+           write_text_file("/var/lib/omarchy-privilege/target-broker", "fixture") &&
+           ::chmod("/var/lib/omarchy-privilege/target-broker", 0600) == 0 &&
+           write_text_file("/usr/libexec/omarchy-privilege/privilege-broker-sign", signer) &&
+           ::chmod("/usr/libexec/omarchy-privilege/privilege-broker-sign", 0755) == 0 &&
+           write_text_file("/usr/libexec/omarchy-privilege/privilege-verify", verifier) &&
+           ::chmod("/usr/libexec/omarchy-privilege/privilege-verify", 0755) == 0;
+}
+
+[[nodiscard]] auto sign_v2_fixture(const privilege::RootPolicy &policy,
+                                   const privilege::ChallengeV2 &challenge, V2ClaimFixture &fixture,
+                                   const std::filesystem::path &private_key)
+    -> privilege::Result<privilege::SignedChallengeV2> {
+    if (fixture.state == nullptr || fixture.claim == nullptr) {
+        return std::unexpected{privilege::Error::denied};
+    }
+    return privilege::sign_target_challenge_v2(policy, {
+                                                           .challenge = challenge,
+                                                           .origin_preflight = *fixture.claim,
+                                                           .origin_state = *fixture.state,
+                                                           .private_key = private_key,
+                                                       });
+}
+
+[[nodiscard]] auto signed_v2_fixture_is_exact(const privilege::SignedChallengeV2 &signed_challenge,
+                                              const privilege::ChallengeV2 &challenge,
+                                              const V2ClaimFixture &fixture) -> bool {
+    if (fixture.claim == nullptr) {
+        return false;
+    }
+    const auto expected = privilege::encode_challenge_v2(challenge);
+    const privilege::Bytes prefix = bytes("fixture-challenge-v2-signature:");
+    const privilege::ByteView signature{signed_challenge.signature};
+    return expected.has_value() && signed_challenge.frame == *expected &&
+           signature.size() == prefix.size() + expected->size() &&
+           std::ranges::equal(signature.first(prefix.size()), prefix) &&
+           std::ranges::equal(signature.subspan(prefix.size()), *expected) &&
+           signed_challenge.origin_record == fixture.claim->origin_record &&
+           signed_challenge.origin_signature == fixture.claim->attestation.signature &&
+           signed_challenge.origin_signer.pinned_key == fixture.claim->requester_broker.pinned_key;
+}
+
+[[nodiscard]] auto target_challenge_v2_child(const privilege::KernelPeer &peer) -> bool {
+    if (!write_v2_signer_fixture_files()) {
+        return false;
+    }
+    const auto policy = privilege::RootPolicy::create(configuration());
+    if (!policy.has_value()) {
+        return false;
+    }
+    const privilege::RouteEnrollment *const route = policy->find_route(route_id(std::byte{0x01}));
+    if (route == nullptr) {
+        return false;
+    }
+    const auto source = challenge_for(*route);
+    auto claim = claim_for_v2_challenge(*policy, *route, peer, source);
+    if (!claim.has_value() || *claim == nullptr || (*claim)->claim == nullptr) {
+        return false;
+    }
+    V2ClaimFixture &fixture = **claim;
+    const auto challenge = v2_challenge_for(*policy, *route, *fixture.claim, source);
+    const auto signed_challenge =
+        sign_v2_fixture(*policy, challenge, fixture, "/var/lib/omarchy-privilege/target-broker");
+    if (!signed_challenge.has_value() ||
+        !signed_v2_fixture_is_exact(*signed_challenge, challenge, fixture)) {
+        return false;
+    }
+    const privilege::VerifiedOriginPreflight copied_claim{*fixture.claim};
+    const auto claim_replay = privilege::sign_target_challenge_v2(
+        *policy, {
+                     .challenge = challenge,
+                     .origin_preflight = copied_claim,
+                     .origin_state = *fixture.state,
+                     .private_key = "/var/lib/omarchy-privilege/target-broker",
+                 });
+    auto helper_failure_claim = claim_for_v2_challenge(*policy, *route, peer, source);
+    if (!helper_failure_claim.has_value() || *helper_failure_claim == nullptr ||
+        (*helper_failure_claim)->claim == nullptr) {
+        return false;
+    }
+    V2ClaimFixture &helper_fixture = **helper_failure_claim;
+    const auto helper_challenge = v2_challenge_for(*policy, *route, *helper_fixture.claim, source);
+    const auto helper_failure = sign_v2_fixture(*policy, helper_challenge, helper_fixture,
+                                                "/var/lib/omarchy-privilege/not-a-broker-key");
+    const auto helper_failure_replay = sign_v2_fixture(*policy, helper_challenge, helper_fixture,
+                                                       "/var/lib/omarchy-privilege/target-broker");
+    auto wrong_purpose = challenge;
+    wrong_purpose.purpose = privilege::SignedPurpose::challenge;
+    auto wrong_nonce = challenge;
+    wrong_nonce.target_nonce.value.front() ^= std::byte{1};
+    auto wrong_caller = challenge;
+    ++wrong_caller.attested_original_caller.uid;
+    auto wrong_administrator_policy = challenge;
+    wrong_administrator_policy.administrator_policy.digest = bytes("1001");
+    auto wrong_origin_binding = challenge;
+    wrong_origin_binding.origin_proof_binding.value.front() ^= std::byte{1};
+    const auto refused = [&policy, &fixture](const privilege::ChallengeV2 &candidate) {
+        return !sign_v2_fixture(*policy, candidate, fixture,
+                                "/var/lib/omarchy-privilege/target-broker")
+                    .has_value();
+    };
+    return !claim_replay.has_value() && !helper_failure.has_value() &&
+           !helper_failure_replay.has_value() && refused(wrong_purpose) && refused(wrong_nonce) &&
+           refused(wrong_caller) && refused(wrong_administrator_policy) &&
+           refused(wrong_origin_binding);
+}
+
 [[nodiscard]] auto target_challenge_v2_signer_binds_claimed_origin_fixture() -> bool {
     const std::filesystem::path root = std::filesystem::current_path() /
                                        ("broker-v2-signer-fixture-" + std::to_string(::getpid()));
@@ -1542,173 +1696,7 @@ origin_signer_matches_fixture(const privilege::Result<privilege::RootPolicy> &po
     const bool no_backup = write_text_file(root / ".nobackup", "");
     const int child = peer.has_value() && no_backup ? ::fork() : -1;
     if (child == 0) {
-        if (!enter_isolated_root(root)) {
-            _exit(1);
-        }
-        std::error_code error;
-        const bool directories =
-            std::filesystem::create_directories("/var/lib/omarchy-privilege", error) && !error;
-        constexpr std::string_view signer =
-            "#!/bin/sh\n"
-            "[ \"$1\" = --purpose ] && [ \"$3\" = --key ] || exit 64\n"
-            "[ \"$4\" = /var/lib/omarchy-privilege/target-broker ] || exit 64\n"
-            "case \"$2\" in challenge|origin|challenge-v2) ;; *) exit 64 ;; esac\n"
-            "printf fixture-$2-signature:; /bin/cat\n";
-        constexpr std::string_view verifier =
-            "#!/bin/python3\n"
-            "import sys\n"
-            "request = sys.stdin.buffer.read()\n"
-            "if not request.startswith(b'PVRQ\\x01') or request[5] not in (1, 2, 6):\n"
-            "    sys.exit(64)\n"
-            "purposes = {1: b'challenge', 2: b'origin', 6: b'challenge-v2'}\n"
-            "purpose = purposes[request[5]]\n"
-            "expected_key = bytes.fromhex(\n"
-            "    "
-            "'0000000b7373682d65643235353139000000202122232425262728292a2b2c2d2e2f3"
-            "0313233343536373"
-            "8393a3b3c3d3e3f40' if request[5] in (1, 6) else\n"
-            "    "
-            "'0000000b7373682d65643235353139000000200102030405060708090a0b0c0d0e0f1"
-            "0111213141516171"
-            "8191a"
-            "1b1c1d1e1f20')\n"
-            "offset = 6\n"
-            "def field():\n"
-            "    global offset\n"
-            "    if offset + 4 > len(request):\n"
-            "        sys.exit(64)\n"
-            "    size = int.from_bytes(request[offset:offset + 4], 'big')\n"
-            "    offset += 4\n"
-            "    if offset + size > len(request):\n"
-            "        sys.exit(64)\n"
-            "    value = request[offset:offset + size]\n"
-            "    offset += size\n"
-            "    return value\n"
-            "key = field()\n"
-            "record = field()\n"
-            "signature = field()\n"
-            "if offset != len(request) or key != expected_key or "
-            "signature != b'fixture-' + purpose + b'-signature:' + record:\n"
-            "    sys.exit(64)\n"
-            "sys.stdout.buffer.write(b'PVFY\\x01' + bytes([request[5]]) + "
-            "len(key).to_bytes(4, 'big') + key + "
-            "len(record).to_bytes(4, 'big') + record)\n";
-        const bool files =
-            directories && write_text_file("/var/lib/omarchy-privilege/target-broker", "fixture") &&
-            ::chmod("/var/lib/omarchy-privilege/target-broker", 0600) == 0 &&
-            write_text_file("/usr/libexec/omarchy-privilege/privilege-broker-sign", signer) &&
-            ::chmod("/usr/libexec/omarchy-privilege/privilege-broker-sign", 0755) == 0 &&
-            write_text_file("/usr/libexec/omarchy-privilege/privilege-verify", verifier) &&
-            ::chmod("/usr/libexec/omarchy-privilege/privilege-verify", 0755) == 0;
-        const auto policy = privilege::RootPolicy::create(configuration());
-        const privilege::RouteEnrollment *const route =
-            policy.has_value() ? policy->find_route(route_id(std::byte{0x01})) : nullptr;
-        const auto source = route != nullptr ? challenge_for(*route) : privilege::Challenge{};
-        const auto claim = route != nullptr ? claim_for_v2_challenge(*policy, *route, *peer, source)
-                                            : privilege::Result<std::unique_ptr<V2ClaimFixture>>{
-                                                  std::unexpected{privilege::Error::denied}};
-        const auto challenge = claim.has_value() && route != nullptr
-                                   ? v2_challenge_for(*policy, *route, *(*claim)->claim, source)
-                                   : privilege::ChallengeV2{};
-        const auto signed_challenge =
-            claim.has_value() ? privilege::sign_target_challenge_v2(
-                                    *policy,
-                                    {
-                                        .challenge = challenge,
-                                        .origin_preflight = *(*claim)->claim,
-                                        .origin_state = *(*claim)->state,
-                                        .private_key = "/var/lib/omarchy-privilege/target-broker",
-                                    })
-                              : privilege::Result<privilege::SignedChallengeV2>{
-                                    std::unexpected{privilege::Error::denied}};
-        const auto copied_claim =
-            claim.has_value() ? std::optional<privilege::VerifiedOriginPreflight>{*(*claim)->claim}
-                              : std::nullopt;
-        const auto claim_replay =
-            copied_claim.has_value() && claim.has_value()
-                ? privilege::sign_target_challenge_v2(
-                      *policy,
-                      {
-                          .challenge = challenge,
-                          .origin_preflight = *copied_claim,
-                          .origin_state = *(*claim)->state,
-                          .private_key = "/var/lib/omarchy-privilege/target-broker",
-                      })
-                : privilege::Result<privilege::SignedChallengeV2>{
-                      std::unexpected{privilege::Error::denied}};
-        const auto helper_failure_claim =
-            route != nullptr ? claim_for_v2_challenge(*policy, *route, *peer, source)
-                             : privilege::Result<std::unique_ptr<V2ClaimFixture>>{
-                                   std::unexpected{privilege::Error::denied}};
-        const auto helper_failure_challenge =
-            helper_failure_claim.has_value() && route != nullptr
-                ? v2_challenge_for(*policy, *route, *(*helper_failure_claim)->claim, source)
-                : privilege::ChallengeV2{};
-        const auto helper_failure =
-            helper_failure_claim.has_value()
-                ? privilege::sign_target_challenge_v2(
-                      *policy,
-                      {
-                          .challenge = helper_failure_challenge,
-                          .origin_preflight = *(*helper_failure_claim)->claim,
-                          .origin_state = *(*helper_failure_claim)->state,
-                          .private_key = "/var/lib/omarchy-privilege/not-a-broker-key",
-                      })
-                : privilege::Result<privilege::SignedChallengeV2>{
-                      std::unexpected{privilege::Error::denied}};
-        const auto helper_failure_replay =
-            helper_failure_claim.has_value()
-                ? privilege::sign_target_challenge_v2(
-                      *policy,
-                      {
-                          .challenge = helper_failure_challenge,
-                          .origin_preflight = *(*helper_failure_claim)->claim,
-                          .origin_state = *(*helper_failure_claim)->state,
-                          .private_key = "/var/lib/omarchy-privilege/target-broker",
-                      })
-                : privilege::Result<privilege::SignedChallengeV2>{
-                      std::unexpected{privilege::Error::denied}};
-        const auto expected = privilege::encode_challenge_v2(challenge);
-        const privilege::Bytes prefix = bytes("fixture-challenge-v2-signature:");
-        const bool exact =
-            signed_challenge.has_value() && expected.has_value() &&
-            signed_challenge->frame == *expected &&
-            signed_challenge->signature.size() == prefix.size() + expected->size() &&
-            std::ranges::equal(std::span{signed_challenge->signature}.first(prefix.size()),
-                               prefix) &&
-            std::ranges::equal(std::span{signed_challenge->signature}.subspan(prefix.size()),
-                               *expected) &&
-            signed_challenge->origin_record == (*claim)->claim->origin_record() &&
-            signed_challenge->origin_signature == (*claim)->claim->attestation().signature &&
-            signed_challenge->origin_signer.pinned_key ==
-                (*claim)->claim->requester_broker().pinned_key;
-        auto wrong_purpose = challenge;
-        wrong_purpose.purpose = privilege::SignedPurpose::challenge;
-        auto wrong_nonce = challenge;
-        wrong_nonce.target_nonce.value.front() ^= std::byte{1};
-        auto wrong_caller = challenge;
-        ++wrong_caller.attested_original_caller.uid;
-        auto wrong_administrator_policy = challenge;
-        wrong_administrator_policy.administrator_policy.digest = bytes("1001");
-        auto wrong_origin_binding = challenge;
-        wrong_origin_binding.origin_proof_binding.value.front() ^= std::byte{1};
-        const auto refused = [&claim, &policy](const privilege::ChallengeV2 &candidate) {
-            return !privilege::sign_target_challenge_v2(
-                        *policy,
-                        {
-                            .challenge = candidate,
-                            .origin_preflight = *(*claim)->claim,
-                            .origin_state = *(*claim)->state,
-                            .private_key = "/var/lib/omarchy-privilege/target-broker",
-                        })
-                        .has_value();
-        };
-        _exit(files && exact && !claim_replay.has_value() && !helper_failure.has_value() &&
-                      !helper_failure_replay.has_value() && refused(wrong_purpose) &&
-                      refused(wrong_nonce) && refused(wrong_caller) &&
-                      refused(wrong_administrator_policy) && refused(wrong_origin_binding)
-                  ? 0
-                  : 1);
+        _exit(enter_isolated_root(root) && target_challenge_v2_child(*peer) ? 0 : 1);
     }
     int status{};
     const bool waited = child > 0 && ::waitpid(child, &status, 0) == child;
