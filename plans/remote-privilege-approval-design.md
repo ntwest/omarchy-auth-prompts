@@ -328,6 +328,12 @@ The root reply endpoint stays live until the reply deadline, cancellation, or on
 
 Shell IPC accepts only the raw signed envelope. A fixed installed verifier checks the enrolled seat-broker signature, canonical card digest, both deadlines, and every endpoint field before the shell shows PIN input. Caller-supplied `verified` and `ready` flags grant nothing.
 
+The fixed verifier receives each request’s expectation only from the root seat broker through a fixed, root-owned local socket.
+
+It sends the bounded raw PUA and PUC records. The broker finds the pending admission and checks its exact bytes, route, request ID, challenge digest, selected key, reply endpoint, and deadline against its own state. It returns the complete expectation once for that admission.
+
+The verifier uses the broker pin from immutable root-owned enrollment to verify the PUA signature. It then requires the context socket’s kernel peer UID, PID, and process start identity to match the root reply receiver bound in that signed PUA. It accepts no expectation, socket path, or broker pin from shell IPC, command-line arguments, or the environment. Missing, stale, or mismatched broker context leaves PIN input closed.
+
 The fixed installed popup reply helper checks the root receiver’s Unix peer credentials, process start identity, and admission before sending a PIN. The broker accepts one reply for the admitted request, consumes its nonce, and gives PIN data only to its own one-use signer.
 
 A user-owned adapter may request a card and observe cancellation. It never receives the PIN or holds the reply socket. The shell refuses an absent, stale, reused, or mismatched admission before showing a PIN field. The broker closes the reply endpoint and revokes the admission on cancellation, lock, disconnect, signing completion, or expiry.
