@@ -62,6 +62,13 @@ target_include_directories(omarchy_privilege_broker PUBLIC "${CMAKE_CURRENT_SOUR
 target_compile_features(omarchy_privilege_broker PUBLIC cxx_std_23)
 set_target_properties(omarchy_privilege_broker PROPERTIES CXX_EXTENSIONS OFF)
 
+add_library(omarchy_privilege_broker_wire "${CMAKE_CURRENT_SOURCE_DIR}/broker_wire.cpp")
+add_library(omarchy::privilege_broker_wire ALIAS omarchy_privilege_broker_wire)
+target_link_libraries(omarchy_privilege_broker_wire PUBLIC omarchy::privilege_broker)
+target_include_directories(omarchy_privilege_broker_wire PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
+target_compile_features(omarchy_privilege_broker_wire PUBLIC cxx_std_23)
+set_target_properties(omarchy_privilege_broker_wire PROPERTIES CXX_EXTENSIONS OFF)
+
 add_executable(privilege_types_test
     "${CMAKE_CURRENT_SOURCE_DIR}/../../tests/native/privilege/types_test.cpp"
 )
@@ -166,14 +173,21 @@ target_link_libraries(privilege_broker_test PRIVATE omarchy::privilege_broker)
 target_link_options(privilege_broker_test PRIVATE "-Wl,--wrap=syscall")
 set_target_properties(privilege_broker_test PROPERTIES CXX_EXTENSIONS OFF)
 
+add_executable(privilege_broker_wire_test
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../tests/native/privilege/broker_wire_test.cpp"
+)
+target_link_libraries(privilege_broker_wire_test PRIVATE omarchy::privilege_broker_wire)
+set_target_properties(privilege_broker_wire_test PROPERTIES CXX_EXTENSIONS OFF)
+
 if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
     foreach(target omarchy_privilege_policy omarchy_privilege_protocol omarchy_privilege_outcomes
-                   omarchy_privilege_scope omarchy_privilege_broker omarchy_privilege_launcher privilege_types_test
+                   omarchy_privilege_scope omarchy_privilege_broker omarchy_privilege_broker_wire
+                   omarchy_privilege_launcher privilege_types_test
                    privilege_policy_image_test privilege_policy_suite privilege_protocol_test
                    privilege_pending_auth_agent privilege_outcomes_test privilege_scope_suite
                    privilege_scope_test privilege_authority_suite privilege_callback_suite
                    privilege_launcher_test privilege_polkit_agent_test privilege_authority_marker_test
-                   privilege_scope_outcome_marker_test privilege_broker_test)
+                   privilege_scope_outcome_marker_test privilege_broker_test privilege_broker_wire_test)
         target_compile_options(${target} PRIVATE
             -Wall
             -Wextra
@@ -194,12 +208,13 @@ endif()
 
 if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
     foreach(target omarchy_privilege_policy omarchy_privilege_protocol omarchy_privilege_outcomes
-                   omarchy_privilege_scope omarchy_privilege_broker omarchy_privilege_launcher privilege_types_test
+                   omarchy_privilege_scope omarchy_privilege_broker omarchy_privilege_broker_wire
+                   omarchy_privilege_launcher privilege_types_test
                    privilege_policy_image_test privilege_policy_suite privilege_protocol_test
                    privilege_pending_auth_agent privilege_outcomes_test privilege_scope_suite
                    privilege_scope_test privilege_authority_suite privilege_callback_suite
                    privilege_launcher_test privilege_polkit_agent_test privilege_authority_marker_test
-                   privilege_scope_outcome_marker_test privilege_broker_test)
+                   privilege_scope_outcome_marker_test privilege_broker_test privilege_broker_wire_test)
         target_compile_options(${target} PRIVATE -Wimplicit-fallthrough)
     endforeach()
 endif()
@@ -213,6 +228,7 @@ if(BUILD_TESTING)
     add_test(NAME privilege_launcher_test COMMAND privilege_launcher_test)
     add_test(NAME privilege_polkit_agent_test COMMAND privilege_polkit_agent_test)
     add_test(NAME privilege_broker_test COMMAND privilege_broker_test)
+    add_test(NAME privilege_broker_wire_test COMMAND privilege_broker_wire_test)
     add_test(NAME privilege_authority_marker_test COMMAND privilege_authority_marker_test
         $<TARGET_FILE:privilege_authority_suite> $<TARGET_FILE:privilege_callback_suite>)
     add_test(NAME privilege_scope_outcome_marker_test COMMAND privilege_scope_outcome_marker_test

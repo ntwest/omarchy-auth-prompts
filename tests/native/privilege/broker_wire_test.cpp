@@ -1,0 +1,327 @@
+#include "broker.hpp"
+#include "broker_wire.hpp"
+#include "types.hpp"
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cstddef>
+#include <iostream>
+#include <string_view>
+#include <variant>
+
+namespace privilege = omarchy::privilege;
+
+namespace {
+
+[[nodiscard]] auto bytes(const std::string_view text) -> privilege::Bytes {
+    privilege::Bytes result;
+    result.reserve(text.size());
+    for (const char character : text) {
+        result.push_back(static_cast<std::byte>(character));
+    }
+    return result;
+}
+
+[[nodiscard]] auto route_id(const std::byte first) -> privilege::RouteId {
+    privilege::RouteId result;
+    result.value.front() = first;
+    return result;
+}
+
+[[nodiscard]] auto request_id(const std::byte first) -> privilege::RequestId {
+    privilege::RequestId result;
+    result.value.front() = first;
+    return result;
+}
+
+[[nodiscard]] auto nonce(const std::byte first) -> privilege::Nonce {
+    privilege::Nonce result;
+    result.value.front() = first;
+    return result;
+}
+
+[[nodiscard]] auto key() -> privilege::HardwareKeyFingerprint {
+    return {.value = bytes("SHA256:fixture-0406")};
+}
+
+[[nodiscard]] auto invocation() -> privilege::Invocation {
+    return {
+        .argv = {bytes("/usr/bin/id"), bytes("-u")},
+        .executable = {.path = bytes("/usr/bin/id"), .file_identity = bytes("device:inode")},
+        .working_directory = bytes("/"),
+        .environment_policy = {.digest = bytes("stock-pkexec-v1")},
+        .stdin_policy = privilege::StdinPolicy::closed,
+        .output_recipient = {.machine = {.pinned_key = bytes("requester")}, .uid = 1'000U},
+    };
+}
+
+[[nodiscard]] auto requests() -> std::array<privilege::Request, 9> {
+    const auto id = route_id(std::byte{0x10});
+    const auto request = request_id(std::byte{0x20});
+    return {
+        privilege::Request{
+            .operation = privilege::BrokerOperation::open,
+            .payload =
+                privilege::OpenRequest{
+                    .route_id = id,
+                    .requested_lifetime = std::chrono::seconds{30},
+                    .selected_key = key(),
+                },
+        },
+        privilege::Request{
+            .operation = privilege::BrokerOperation::launch,
+            .payload = privilege::LaunchRequest{.route_id = id, .argv = {bytes("/usr/bin/id")}},
+        },
+        privilege::Request{
+            .operation = privilege::BrokerOperation::classify,
+            .payload = privilege::ClassifyRequest{},
+        },
+        privilege::Request{
+            .operation = privilege::BrokerOperation::prepare,
+            .payload =
+                privilege::PrepareRequest{
+                    .request_id = request,
+                    .invocation = invocation(),
+                },
+        },
+        privilege::Request{
+            .operation = privilege::BrokerOperation::approve,
+            .payload =
+                privilege::ApproveRequest{
+                    .approval =
+                        {
+                            .protocol_version = 1U,
+                            .purpose = privilege::SignedPurpose::approval,
+                            .request_id = request,
+                            .route_id = id,
+                            .nonce = nonce(std::byte{0x30}),
+                            .challenge_digest = {.value = bytes("digest")},
+                            .selected_key = key(),
+                            .signature = bytes("signature"),
+                            .user_present = true,
+                            .user_verified = true,
+                        },
+                },
+        },
+        privilege::Request{
+            .operation = privilege::BrokerOperation::cancel,
+            .payload = privilege::CancelRequest{.request_id = request},
+        },
+        privilege::Request{
+            .operation = privilege::BrokerOperation::list,
+            .payload = privilege::ListRequest{},
+        },
+        privilege::Request{
+            .operation = privilege::BrokerOperation::status,
+            .payload = privilege::StatusRequest{.request_id = request},
+        },
+        privilege::Request{
+            .operation = privilege::BrokerOperation::close,
+            .payload = privilege::CloseRequest{.route_id = id},
+        },
+    };
+}
+
+[[nodiscard]] auto check(const bool condition, const std::string_view name) -> bool {
+    if (!condition) {
+        std::cerr << "failed: " << name << '\n';
+    }
+    return condition;
+}
+
+[[nodiscard]] auto invocation_matches(const privilege::Invocation &left,
+                                      const privilege::Invocation &right) -> bool {
+    return left.argv == right.argv && left.executable.path == right.executable.path &&
+           left.executable.file_identity == right.executable.file_identity &&
+           left.working_directory == right.working_directory &&
+           left.environment_policy.digest == right.environment_policy.digest &&
+           left.stdin_policy == right.stdin_policy &&
+           left.output_recipient.machine.pinned_key == right.output_recipient.machine.pinned_key &&
+           left.output_recipient.uid == right.output_recipient.uid;
+}
+
+[[nodiscard]] auto payload_matches(const privilege::Request &expected,
+                                   const privilege::Request &actual) -> bool {
+    switch (expected.operation) {
+    case privilege::BrokerOperation::open: {
+        const auto *const left = std::get_if<privilege::OpenRequest>(&expected.payload);
+        const auto *const right = std::get_if<privilege::OpenRequest>(&actual.payload);
+        return left != nullptr && right != nullptr &&
+               left->route_id.value == right->route_id.value &&
+               left->requested_lifetime == right->requested_lifetime &&
+               left->selected_key.value == right->selected_key.value;
+    }
+    case privilege::BrokerOperation::launch: {
+        const auto *const left = std::get_if<privilege::LaunchRequest>(&expected.payload);
+        const auto *const right = std::get_if<privilege::LaunchRequest>(&actual.payload);
+        return left != nullptr && right != nullptr &&
+               left->route_id.value == right->route_id.value && left->argv == right->argv;
+    }
+    case privilege::BrokerOperation::classify:
+        return std::holds_alternative<privilege::ClassifyRequest>(actual.payload);
+    case privilege::BrokerOperation::prepare: {
+        const auto *const left = std::get_if<privilege::PrepareRequest>(&expected.payload);
+        const auto *const right = std::get_if<privilege::PrepareRequest>(&actual.payload);
+        return left != nullptr && right != nullptr &&
+               left->request_id.value == right->request_id.value &&
+               invocation_matches(left->invocation, right->invocation);
+    }
+    case privilege::BrokerOperation::approve: {
+        const auto *const left = std::get_if<privilege::ApproveRequest>(&expected.payload);
+        const auto *const right = std::get_if<privilege::ApproveRequest>(&actual.payload);
+        return left != nullptr && right != nullptr &&
+               left->approval.protocol_version == right->approval.protocol_version &&
+               left->approval.purpose == right->approval.purpose &&
+               left->approval.request_id.value == right->approval.request_id.value &&
+               left->approval.route_id.value == right->approval.route_id.value &&
+               left->approval.nonce.value == right->approval.nonce.value &&
+               left->approval.challenge_digest.value == right->approval.challenge_digest.value &&
+               left->approval.selected_key.value == right->approval.selected_key.value &&
+               left->approval.signature == right->approval.signature &&
+               left->approval.user_present == right->approval.user_present &&
+               left->approval.user_verified == right->approval.user_verified;
+    }
+    case privilege::BrokerOperation::cancel: {
+        const auto *const left = std::get_if<privilege::CancelRequest>(&expected.payload);
+        const auto *const right = std::get_if<privilege::CancelRequest>(&actual.payload);
+        return left != nullptr && right != nullptr &&
+               left->request_id.value == right->request_id.value;
+    }
+    case privilege::BrokerOperation::list:
+        return std::holds_alternative<privilege::ListRequest>(actual.payload);
+    case privilege::BrokerOperation::status: {
+        const auto *const left = std::get_if<privilege::StatusRequest>(&expected.payload);
+        const auto *const right = std::get_if<privilege::StatusRequest>(&actual.payload);
+        return left != nullptr && right != nullptr &&
+               left->request_id.value == right->request_id.value;
+    }
+    case privilege::BrokerOperation::close: {
+        const auto *const left = std::get_if<privilege::CloseRequest>(&expected.payload);
+        const auto *const right = std::get_if<privilege::CloseRequest>(&actual.payload);
+        return left != nullptr && right != nullptr && left->route_id.value == right->route_id.value;
+    }
+    }
+    return false;
+}
+
+[[nodiscard]] auto all_operations_round_trip() -> bool {
+    return std::ranges::all_of(requests(), [](const privilege::Request &request) {
+        const auto encoded = privilege::encode_broker_request(request);
+        if (!check(encoded.has_value(), "request encodes")) {
+            return false;
+        }
+        const auto decoded = privilege::decode_broker_request(*encoded, {});
+        return check(decoded.has_value(), "request decodes") &&
+               check(decoded->operation == request.operation, "operation round-trips") &&
+               check(privilege::request_payload_matches_operation(*decoded),
+                     "decoded operation matches payload") &&
+               check(payload_matches(request, *decoded), "payload round-trips exactly");
+    });
+}
+
+[[nodiscard]] auto status_mapping_matches_existing_client() -> bool {
+    const auto id = request_id(std::byte{0x41});
+    const privilege::Request request{
+        .operation = privilege::BrokerOperation::status,
+        .payload = privilege::StatusRequest{.request_id = id},
+    };
+    const auto encoded = privilege::encode_broker_request(request);
+    privilege::Bytes expected{
+        std::byte{'P'}, std::byte{'R'}, std::byte{'P'}, std::byte{'C'}, std::byte{1}, std::byte{8},
+    };
+    expected.insert(expected.end(), id.value.begin(), id.value.end());
+    return check(encoded.has_value(), "status request encodes") &&
+           check(*encoded == expected, "status request preserves PRPC v1 mapping");
+}
+
+[[nodiscard]] auto malformed_or_unsafe_packets_refused() -> bool {
+    const auto encoded = privilege::encode_broker_request(requests().front());
+    if (!encoded.has_value()) {
+        return false;
+    }
+    privilege::Bytes shortened = *encoded;
+    shortened.pop_back();
+    privilege::Bytes trailing = *encoded;
+    trailing.push_back(std::byte{0});
+    privilege::Bytes unknown_operation = *encoded;
+    unknown_operation[5] = std::byte{0xFF};
+    const privilege::BrokerPacketMetadata descriptor{.received_file_descriptors = 1U};
+    const privilege::BrokerPacketMetadata truncated{.packet_truncated = true};
+    const privilege::BrokerPacketMetadata control_truncated{.control_truncated = true};
+    return check(!privilege::decode_broker_request(shortened, {}).has_value(),
+                 "short packet refused") &&
+           check(!privilege::decode_broker_request(trailing, {}).has_value(),
+                 "trailing packet bytes refused") &&
+           check(!privilege::decode_broker_request(unknown_operation, {}).has_value(),
+                 "unknown operation refused") &&
+           check(!privilege::decode_broker_request(*encoded, descriptor).has_value(),
+                 "file descriptor refused") &&
+           check(!privilege::decode_broker_request(*encoded, truncated).has_value(),
+                 "truncated packet refused") &&
+           check(!privilege::decode_broker_request(*encoded, control_truncated).has_value(),
+                 "truncated control refused");
+}
+
+[[nodiscard]] auto noncanonical_fields_refused() -> bool {
+    auto approval = privilege::encode_broker_request(requests()[4]);
+    if (!approval.has_value() || approval->empty()) {
+        return false;
+    }
+    approval->back() = std::byte{2};
+    const privilege::Request oversized_launch{
+        .operation = privilege::BrokerOperation::launch,
+        .payload =
+            privilege::LaunchRequest{
+                .route_id = route_id(std::byte{0x10}),
+                .argv =
+                    {
+                        privilege::Bytes(privilege::Limits::maximum_argument_bytes + 1U,
+                                         std::byte{'a'}),
+                    },
+            },
+    };
+    privilege::Request nul_prepare{
+        .operation = privilege::BrokerOperation::prepare,
+        .payload =
+            privilege::PrepareRequest{
+                .request_id = request_id(std::byte{0x20}),
+                .invocation = invocation(),
+            },
+    };
+    auto *const prepare = std::get_if<privilege::PrepareRequest>(&nul_prepare.payload);
+    if (prepare == nullptr) {
+        return false;
+    }
+    prepare->invocation.argv.front().push_back(std::byte{0});
+    return check(!privilege::decode_broker_request(*approval, {}).has_value(),
+                 "noncanonical approval flag refused") &&
+           check(!privilege::encode_broker_request(oversized_launch).has_value(),
+                 "oversized argv item refused") &&
+           check(!privilege::encode_broker_request(nul_prepare).has_value(),
+                 "nul invocation field refused");
+}
+
+[[nodiscard]] auto mismatched_request_refused_before_encoding() -> bool {
+    const privilege::Request mismatched{
+        .operation = privilege::BrokerOperation::approve,
+        .payload =
+            privilege::OpenRequest{
+                .route_id = route_id(std::byte{0x10}),
+                .requested_lifetime = std::chrono::seconds{30},
+                .selected_key = key(),
+            },
+    };
+    return check(!privilege::encode_broker_request(mismatched).has_value(),
+                 "mismatched operation and payload refused");
+}
+
+} // namespace
+
+auto main() -> int {
+    return all_operations_round_trip() && status_mapping_matches_existing_client() &&
+                   malformed_or_unsafe_packets_refused() && noncanonical_fields_refused() &&
+                   mismatched_request_refused_before_encoding()
+               ? 0
+               : 1;
+}

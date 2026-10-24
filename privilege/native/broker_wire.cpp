@@ -1,0 +1,528 @@
+#include "broker_wire.hpp"
+#include "broker.hpp"
+#include "types.hpp"
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <expected>
+#include <limits>
+#include <span>
+#include <utility>
+#include <variant>
+
+namespace omarchy::privilege {
+namespace {
+
+constexpr std::array<std::byte, 5> request_magic{
+    std::byte{'P'}, std::byte{'R'}, std::byte{'P'}, std::byte{'C'}, std::byte{1},
+};
+constexpr std::size_t operation_offset{request_magic.size()};
+constexpr std::size_t header_size{operation_offset + 1U};
+
+[[nodiscard]] auto has_nul(const ByteView value) -> bool {
+    return std::ranges::find(value, std::byte{0}) != value.end();
+}
+
+[[nodiscard]] auto valid_field(const ByteView value) -> bool {
+    return !value.empty() && value.size() <= Limits::maximum_frame_bytes && !has_nul(value);
+}
+
+[[nodiscard]] auto valid_operation(const BrokerOperation operation) -> bool {
+    switch (operation) {
+    case BrokerOperation::open:
+    case BrokerOperation::launch:
+    case BrokerOperation::classify:
+    case BrokerOperation::prepare:
+    case BrokerOperation::approve:
+    case BrokerOperation::cancel:
+    case BrokerOperation::list:
+    case BrokerOperation::status:
+    case BrokerOperation::close:
+        return true;
+    }
+    return false;
+}
+
+[[nodiscard]] auto operation_to_wire(const BrokerOperation operation) -> Result<std::byte> {
+    switch (operation) {
+    case BrokerOperation::open:
+        return std::byte{1};
+    case BrokerOperation::launch:
+        return std::byte{2};
+    case BrokerOperation::classify:
+        return std::byte{3};
+    case BrokerOperation::prepare:
+        return std::byte{4};
+    case BrokerOperation::approve:
+        return std::byte{5};
+    case BrokerOperation::cancel:
+        return std::byte{6};
+    case BrokerOperation::list:
+        return std::byte{7};
+    case BrokerOperation::status:
+        return std::byte{8};
+    case BrokerOperation::close:
+        return std::byte{9};
+    }
+    return std::unexpected{Error::unsupported_operation};
+}
+
+class Writer final {
+  public:
+    Writer() { contents_.reserve(header_size); }
+
+    [[nodiscard]] auto append_byte(const std::byte value) -> bool {
+        if (contents_.size() == Limits::maximum_frame_bytes) {
+            return false;
+        }
+        contents_.push_back(value);
+        return true;
+    }
+
+    [[nodiscard]] auto append_u32(const std::uint32_t value) -> bool {
+        for (int shift{24}; shift >= 0; shift -= 8) {
+            if (!append_byte(static_cast<std::byte>(value >> static_cast<unsigned int>(shift)))) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    [[nodiscard]] auto append_u64(const std::uint64_t value) -> bool {
+        for (int shift{56}; shift >= 0; shift -= 8) {
+            if (!append_byte(static_cast<std::byte>(value >> static_cast<unsigned int>(shift)))) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    [[nodiscard]] auto append_bytes(const ByteView value) -> bool {
+        if (value.size() > Limits::maximum_frame_bytes - contents_.size()) {
+            return false;
+        }
+        contents_.insert(contents_.end(), value.begin(), value.end());
+        return true;
+    }
+
+    [[nodiscard]] auto append_blob(const ByteView value) -> bool {
+        if (!valid_field(value) || value.size() > std::numeric_limits<std::uint32_t>::max()) {
+            return false;
+        }
+        return append_u32(static_cast<std::uint32_t>(value.size())) && append_bytes(value);
+    }
+
+    template <std::size_t Size>
+    [[nodiscard]] auto append_identifier(const std::array<std::byte, Size> &value) -> bool {
+        return append_bytes(value);
+    }
+
+    [[nodiscard]] auto release() && -> Bytes { return std::move(contents_); }
+
+  private:
+    Bytes contents_;
+};
+
+class Reader final {
+  public:
+    explicit Reader(const ByteView input) : input_{input} {}
+
+    [[nodiscard]] auto at_end() const noexcept -> bool { return position_ == input_.size(); }
+
+    [[nodiscard]] auto read_byte() -> Result<std::byte> {
+        if (position_ == input_.size()) {
+            return std::unexpected{Error::invalid_input};
+        }
+        return input_[position_++];
+    }
+
+    [[nodiscard]] auto read_u32() -> Result<std::uint32_t> {
+        std::uint32_t value{};
+        for (unsigned int index{}; index < 4U; ++index) {
+            const auto byte = read_byte();
+            if (!byte.has_value()) {
+                return std::unexpected{byte.error()};
+            }
+            value = (value << 8U) | std::to_integer<std::uint8_t>(*byte);
+        }
+        return value;
+    }
+
+    [[nodiscard]] auto read_u64() -> Result<std::uint64_t> {
+        std::uint64_t value{};
+        for (unsigned int index{}; index < 8U; ++index) {
+            const auto byte = read_byte();
+            if (!byte.has_value()) {
+                return std::unexpected{byte.error()};
+            }
+            value = (value << 8U) | std::to_integer<std::uint8_t>(*byte);
+        }
+        return value;
+    }
+
+    [[nodiscard]] auto read_blob() -> Result<Bytes> {
+        const auto size = read_u32();
+        if (!size.has_value() || *size == 0U || *size > Limits::maximum_frame_bytes ||
+            *size > input_.size() - position_) {
+            return std::unexpected{Error::invalid_input};
+        }
+        const auto length = static_cast<std::size_t>(*size);
+        const ByteView value = input_.subspan(position_, length);
+        position_ += length;
+        if (!valid_field(value)) {
+            return std::unexpected{Error::invalid_input};
+        }
+        return Bytes{value.begin(), value.end()};
+    }
+
+    template <std::size_t Size>
+    [[nodiscard]] auto read_identifier() -> Result<std::array<std::byte, Size>> {
+        if (input_.size() - position_ < Size) {
+            return std::unexpected{Error::invalid_input};
+        }
+        std::array<std::byte, Size> value{};
+        std::ranges::copy(input_.subspan(position_, Size), value.begin());
+        position_ += Size;
+        return value;
+    }
+
+  private:
+    ByteView input_;
+    std::size_t position_{};
+};
+
+[[nodiscard]] auto write_argv(Writer &writer, const Argv &argv) -> bool {
+    if (argv.empty() || argv.size() > Limits::maximum_arguments ||
+        argv.size() > std::numeric_limits<std::uint32_t>::max() ||
+        !writer.append_u32(static_cast<std::uint32_t>(argv.size()))) {
+        return false;
+    }
+    std::size_t aggregate{};
+    for (const Bytes &argument : argv) {
+        if (argument.size() > Limits::maximum_argument_bytes ||
+            argument.size() > Limits::maximum_aggregate_argument_bytes - aggregate ||
+            !writer.append_blob(argument)) {
+            return false;
+        }
+        aggregate += argument.size();
+    }
+    return true;
+}
+
+[[nodiscard]] auto read_argv(Reader &reader) -> Result<Argv> {
+    const auto count = reader.read_u32();
+    if (!count.has_value() || *count == 0U || *count > Limits::maximum_arguments) {
+        return std::unexpected{Error::invalid_input};
+    }
+    Argv argv;
+    argv.reserve(*count);
+    std::size_t aggregate{};
+    for (std::uint32_t index{}; index < *count; ++index) {
+        auto argument = reader.read_blob();
+        if (!argument.has_value() || argument->size() > Limits::maximum_argument_bytes ||
+            argument->size() > Limits::maximum_aggregate_argument_bytes - aggregate) {
+            return std::unexpected{Error::invalid_input};
+        }
+        aggregate += argument->size();
+        argv.push_back(std::move(*argument));
+    }
+    return argv;
+}
+
+[[nodiscard]] auto write_invocation(Writer &writer, const Invocation &invocation) -> bool {
+    return write_argv(writer, invocation.argv) && writer.append_blob(invocation.executable.path) &&
+           writer.append_blob(invocation.executable.file_identity) &&
+           writer.append_blob(invocation.working_directory) &&
+           writer.append_blob(invocation.environment_policy.digest) &&
+           invocation.stdin_policy == StdinPolicy::closed && writer.append_byte(std::byte{0}) &&
+           writer.append_blob(invocation.output_recipient.machine.pinned_key) &&
+           writer.append_u32(invocation.output_recipient.uid);
+}
+
+[[nodiscard]] auto read_invocation(Reader &reader) -> Result<Invocation> {
+    auto argv = read_argv(reader);
+    auto executable_path = reader.read_blob();
+    auto executable_identity = reader.read_blob();
+    auto working_directory = reader.read_blob();
+    auto environment_policy = reader.read_blob();
+    const auto stdin_policy = reader.read_byte();
+    auto output_machine = reader.read_blob();
+    const auto output_uid = reader.read_u32();
+    if (!argv.has_value() || !executable_path.has_value() || !executable_identity.has_value() ||
+        !working_directory.has_value() || !environment_policy.has_value() ||
+        !stdin_policy.has_value() || *stdin_policy != std::byte{0} || !output_machine.has_value() ||
+        !output_uid.has_value()) {
+        return std::unexpected{Error::invalid_input};
+    }
+    return Invocation{
+        .argv = std::move(*argv),
+        .executable =
+            {
+                .path = std::move(*executable_path),
+                .file_identity = std::move(*executable_identity),
+            },
+        .working_directory = std::move(*working_directory),
+        .environment_policy = {.digest = std::move(*environment_policy)},
+        .stdin_policy = StdinPolicy::closed,
+        .output_recipient =
+            {
+                .machine = {.pinned_key = std::move(*output_machine)},
+                .uid = *output_uid,
+            },
+    };
+}
+
+[[nodiscard]] auto write_approval(Writer &writer, const Approval &approval) -> bool {
+    if (approval.protocol_version != 1U || approval.purpose != SignedPurpose::approval ||
+        !approval.user_present || !approval.user_verified) {
+        return false;
+    }
+    return writer.append_u32(approval.protocol_version) &&
+           writer.append_identifier(approval.request_id.value) &&
+           writer.append_identifier(approval.route_id.value) &&
+           writer.append_identifier(approval.nonce.value) &&
+           writer.append_blob(approval.challenge_digest.value) &&
+           writer.append_blob(approval.selected_key.value) &&
+           writer.append_blob(approval.signature) && writer.append_byte(std::byte{1}) &&
+           writer.append_byte(std::byte{1});
+}
+
+[[nodiscard]] auto read_approval(Reader &reader) -> Result<Approval> {
+    const auto protocol_version = reader.read_u32();
+    const auto request_id = reader.read_identifier<16>();
+    const auto route_id = reader.read_identifier<16>();
+    const auto nonce = reader.read_identifier<32>();
+    auto digest = reader.read_blob();
+    auto selected_key = reader.read_blob();
+    auto signature = reader.read_blob();
+    const auto user_present = reader.read_byte();
+    const auto user_verified = reader.read_byte();
+    if (!protocol_version.has_value() || *protocol_version != 1U || !request_id.has_value() ||
+        !route_id.has_value() || !nonce.has_value() || !digest.has_value() ||
+        !selected_key.has_value() || !signature.has_value() || !user_present.has_value() ||
+        !user_verified.has_value() || *user_present != std::byte{1} ||
+        *user_verified != std::byte{1}) {
+        return std::unexpected{Error::invalid_input};
+    }
+    return Approval{
+        .protocol_version = *protocol_version,
+        .purpose = SignedPurpose::approval,
+        .request_id = {.value = *request_id},
+        .route_id = {.value = *route_id},
+        .nonce = {.value = *nonce},
+        .challenge_digest = {.value = std::move(*digest)},
+        .selected_key = {.value = std::move(*selected_key)},
+        .signature = std::move(*signature),
+        .user_present = true,
+        .user_verified = true,
+    };
+}
+
+[[nodiscard]] auto encode_payload(Writer &writer, const Request &request) -> bool {
+    switch (request.operation) {
+    case BrokerOperation::open: {
+        const auto *const payload = std::get_if<OpenRequest>(&request.payload);
+        return payload != nullptr && payload->requested_lifetime > std::chrono::nanoseconds{0} &&
+               payload->requested_lifetime.count() <= std::numeric_limits<std::int64_t>::max() &&
+               writer.append_identifier(payload->route_id.value) &&
+               writer.append_u64(static_cast<std::uint64_t>(payload->requested_lifetime.count())) &&
+               writer.append_blob(payload->selected_key.value);
+    }
+    case BrokerOperation::launch: {
+        const auto *const payload = std::get_if<LaunchRequest>(&request.payload);
+        return payload != nullptr && writer.append_identifier(payload->route_id.value) &&
+               write_argv(writer, payload->argv);
+    }
+    case BrokerOperation::classify:
+        return std::holds_alternative<ClassifyRequest>(request.payload);
+    case BrokerOperation::prepare: {
+        const auto *const payload = std::get_if<PrepareRequest>(&request.payload);
+        return payload != nullptr && writer.append_identifier(payload->request_id.value) &&
+               write_invocation(writer, payload->invocation);
+    }
+    case BrokerOperation::approve: {
+        const auto *const payload = std::get_if<ApproveRequest>(&request.payload);
+        return payload != nullptr && write_approval(writer, payload->approval);
+    }
+    case BrokerOperation::cancel: {
+        const auto *const payload = std::get_if<CancelRequest>(&request.payload);
+        return payload != nullptr && writer.append_identifier(payload->request_id.value);
+    }
+    case BrokerOperation::list:
+        return std::holds_alternative<ListRequest>(request.payload);
+    case BrokerOperation::status: {
+        const auto *const payload = std::get_if<StatusRequest>(&request.payload);
+        return payload != nullptr && writer.append_identifier(payload->request_id.value);
+    }
+    case BrokerOperation::close: {
+        const auto *const payload = std::get_if<CloseRequest>(&request.payload);
+        return payload != nullptr && writer.append_identifier(payload->route_id.value);
+    }
+    }
+    return false;
+}
+
+[[nodiscard]] auto decode_payload(Reader &reader, const BrokerOperation operation)
+    -> Result<Request> {
+    switch (operation) {
+    case BrokerOperation::open: {
+        const auto route_id = reader.read_identifier<16>();
+        const auto lifetime = reader.read_u64();
+        auto selected_key = reader.read_blob();
+        if (!route_id.has_value() || !lifetime.has_value() || *lifetime == 0U ||
+            *lifetime > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()) ||
+            !selected_key.has_value()) {
+            return std::unexpected{Error::invalid_input};
+        }
+        return Request{
+            .operation = operation,
+            .payload =
+                OpenRequest{
+                    .route_id = {.value = *route_id},
+                    .requested_lifetime =
+                        std::chrono::nanoseconds{static_cast<std::int64_t>(*lifetime)},
+                    .selected_key = {.value = std::move(*selected_key)},
+                },
+        };
+    }
+    case BrokerOperation::launch: {
+        const auto route_id = reader.read_identifier<16>();
+        auto argv = read_argv(reader);
+        if (!route_id.has_value() || !argv.has_value()) {
+            return std::unexpected{Error::invalid_input};
+        }
+        return Request{
+            .operation = operation,
+            .payload = LaunchRequest{.route_id = {.value = *route_id}, .argv = std::move(*argv)},
+        };
+    }
+    case BrokerOperation::classify:
+        return Request{.operation = operation, .payload = ClassifyRequest{}};
+    case BrokerOperation::prepare: {
+        const auto request_id = reader.read_identifier<16>();
+        auto invocation = read_invocation(reader);
+        if (!request_id.has_value() || !invocation.has_value()) {
+            return std::unexpected{Error::invalid_input};
+        }
+        return Request{
+            .operation = operation,
+            .payload =
+                PrepareRequest{
+                    .request_id = {.value = *request_id},
+                    .invocation = std::move(*invocation),
+                },
+        };
+    }
+    case BrokerOperation::approve: {
+        auto approval = read_approval(reader);
+        if (!approval.has_value()) {
+            return std::unexpected{approval.error()};
+        }
+        return Request{
+            .operation = operation,
+            .payload = ApproveRequest{.approval = std::move(*approval)},
+        };
+    }
+    case BrokerOperation::cancel: {
+        const auto request_id = reader.read_identifier<16>();
+        if (!request_id.has_value()) {
+            return std::unexpected{request_id.error()};
+        }
+        return Request{
+            .operation = operation,
+            .payload = CancelRequest{.request_id = {.value = *request_id}},
+        };
+    }
+    case BrokerOperation::list:
+        return Request{.operation = operation, .payload = ListRequest{}};
+    case BrokerOperation::status: {
+        const auto request_id = reader.read_identifier<16>();
+        if (!request_id.has_value()) {
+            return std::unexpected{request_id.error()};
+        }
+        return Request{
+            .operation = operation,
+            .payload = StatusRequest{.request_id = {.value = *request_id}},
+        };
+    }
+    case BrokerOperation::close: {
+        const auto route_id = reader.read_identifier<16>();
+        if (!route_id.has_value()) {
+            return std::unexpected{route_id.error()};
+        }
+        return Request{
+            .operation = operation,
+            .payload = CloseRequest{.route_id = {.value = *route_id}},
+        };
+    }
+    }
+    return std::unexpected{Error::invalid_input};
+}
+
+[[nodiscard]] auto operation_from_wire(const std::byte value) -> Result<BrokerOperation> {
+    switch (std::to_integer<std::uint8_t>(value)) {
+    case 1U:
+        return BrokerOperation::open;
+    case 2U:
+        return BrokerOperation::launch;
+    case 3U:
+        return BrokerOperation::classify;
+    case 4U:
+        return BrokerOperation::prepare;
+    case 5U:
+        return BrokerOperation::approve;
+    case 6U:
+        return BrokerOperation::cancel;
+    case 7U:
+        return BrokerOperation::list;
+    case 8U:
+        return BrokerOperation::status;
+    case 9U:
+        return BrokerOperation::close;
+    default:
+        return std::unexpected{Error::unsupported_operation};
+    }
+}
+
+} // namespace
+
+auto encode_broker_request(const Request &request) -> Result<Bytes> {
+    if (!request_payload_matches_operation(request) || !valid_operation(request.operation)) {
+        return std::unexpected{Error::invalid_input};
+    }
+    const auto operation = operation_to_wire(request.operation);
+    if (!operation.has_value()) {
+        return std::unexpected{operation.error()};
+    }
+    Writer writer;
+    if (!writer.append_bytes(request_magic) || !writer.append_byte(*operation) ||
+        !encode_payload(writer, request)) {
+        return std::unexpected{Error::invalid_input};
+    }
+    return std::move(writer).release();
+}
+
+auto decode_broker_request(const ByteView frame, const BrokerPacketMetadata &metadata)
+    -> Result<Request> {
+    if (metadata.packet_truncated || metadata.control_truncated ||
+        metadata.received_file_descriptors != 0U || frame.size() < header_size ||
+        frame.size() > Limits::maximum_frame_bytes ||
+        !std::ranges::equal(frame.first(request_magic.size()), request_magic)) {
+        return std::unexpected{Error::invalid_input};
+    }
+    const auto operation = operation_from_wire(frame[operation_offset]);
+    if (!operation.has_value()) {
+        return std::unexpected{operation.error()};
+    }
+    Reader reader{frame.subspan(header_size)};
+    auto request = decode_payload(reader, *operation);
+    if (!request.has_value() || !reader.at_end() || !request_payload_matches_operation(*request)) {
+        return std::unexpected{Error::invalid_input};
+    }
+    return request;
+}
+
+} // namespace omarchy::privilege
