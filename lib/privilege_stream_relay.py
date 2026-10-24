@@ -93,10 +93,18 @@ def relay_once(reader: BinaryReader, writer: BinaryWriter, channel: BrokerExchan
     _write_frame(writer, reply)
 
 
-def main() -> int:
+def main(
+    *,
+    reader: BinaryReader | None = None,
+    writer: BinaryWriter | None = None,
+    channel: BrokerExchange | None = None,
+) -> int:
     """Run one broker relay for a pinned SSH command without printing packet contents."""
+    active_reader: BinaryReader = sys.stdin.buffer if reader is None else reader
+    active_writer: BinaryWriter = sys.stdout.buffer if writer is None else writer
+    active_channel: BrokerExchange = LocalBrokerChannel() if channel is None else channel
     try:
-        relay_once(sys.stdin.buffer, sys.stdout.buffer, LocalBrokerChannel())
+        relay_once(active_reader, active_writer, active_channel)
     except (LocalBrokerChannelError, OSError, PrivilegeStreamRelayError):
         print("privilege-broker-relay: request refused", file=sys.stderr)
         return 1

@@ -133,3 +133,22 @@ def test_relay_does_not_retry_a_failed_broker_exchange() -> None:
         module.relay_once(_Reader([_frame(b"PRPC\x01\x03")]), _Writer(), channel)
 
     assert channel.calls == [b"PRPC\x01\x03"]
+
+
+@pytest.mark.parametrize(
+    ("chunks", "failure"),
+    [
+        ([_frame(b"PRPC\x01\x03")], OSError("a broker packet should stay private")),
+        ([b"\x00"], None),
+    ],
+)
+def test_main_sanitizes_broker_and_stream_errors(
+    chunks: list[bytes], failure: Exception | None, capsys: pytest.CaptureFixture[str]
+) -> None:
+    module = _module()
+    channel = _Channel(failure=failure)
+
+    result = module.main(reader=_Reader(chunks), writer=_Writer(), channel=channel)
+
+    assert result == 1
+    assert capsys.readouterr().err == "privilege-broker-relay: request refused\n"
