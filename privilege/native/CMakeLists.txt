@@ -3,6 +3,19 @@ cmake_minimum_required(VERSION 3.25)
 project(omarchy_privilege_native LANGUAGES CXX)
 
 include(CTest)
+include(CheckCXXSourceCompiles)
+
+# The broker uses these Linux signal ABI numbers without including a signal header.
+# Configure must fail if the target compiler assigns different signal numbers.
+unset(OMARCHY_BROKER_SIGNAL_ABI_MATCHES CACHE)
+check_cxx_source_compiles([=[
+#include <csignal>
+static_assert(SIGCHLD == 17 && SIGKILL == 9);
+int main() { return 0; }
+]=] OMARCHY_BROKER_SIGNAL_ABI_MATCHES)
+if(NOT OMARCHY_BROKER_SIGNAL_ABI_MATCHES)
+    message(FATAL_ERROR "Broker requires target Linux SIGCHLD=17 and SIGKILL=9")
+endif()
 
 add_library(omarchy_privilege_types INTERFACE)
 add_library(omarchy::privilege_types ALIAS omarchy_privilege_types)

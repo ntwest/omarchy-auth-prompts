@@ -476,7 +476,7 @@ using MonotonicClock = std::chrono::steady_clock;
 
 auto terminate_and_reap(const int child_pidfd, const int child) -> void {
     constexpr auto cleanup_timeout = std::chrono::milliseconds{250};
-    constexpr int kill_signal = 9;
+    constexpr int kill_signal = 9; // SIGKILL, checked by CMake for this target.
     (void)::syscall(SYS_pidfd_send_signal, child_pidfd, kill_signal, nullptr, 0U);
     (void)reap_child_until(child_pidfd, child, MonotonicClock::now() + cleanup_timeout);
 }
@@ -591,7 +591,7 @@ auto verify_broker_signature(const ByteView key, const ByteView record, const By
     clone_args child_settings{};
     child_settings.flags = CLONE_PIDFD;
     child_settings.pidfd = std::bit_cast<std::uintptr_t>(child_pidfd_storage.data());
-    constexpr int child_exit_signal = 17; // Linux SIGCHLD ABI value.
+    constexpr int child_exit_signal = 17; // SIGCHLD, checked by CMake for this target.
     child_settings.exit_signal = child_exit_signal;
     const long spawned = ::syscall(SYS_clone3, &child_settings, sizeof(child_settings));
     if (spawned == 0) {
