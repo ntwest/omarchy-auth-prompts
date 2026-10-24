@@ -25,8 +25,81 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
 
 
+_REQUIRED_ROOT_ARTIFACTS = {
+    "helper_broker_popup_admission_sign": "crypto/privilege-broker-popup-admission-sign",
+    "native_seat_observation_signer": "native/privilege-seat-observation-signer",
+    "root_seat_popup_service": "root/privilege-seat-popup-service",
+}
+_ROOT_PAYLOADS = {
+    "helper_verify": "/usr/libexec/omarchy-privilege/privilege-verify",
+    "helper_manifest": "/usr/lib/omarchy-privilege/manifest.json",
+    "helper_sign": "/usr/libexec/omarchy-privilege/privilege-sign",
+    "helper_broker_sign": "/usr/libexec/omarchy-privilege/privilege-broker-sign",
+    "helper_broker_popup_admission_sign": (
+        "/usr/libexec/omarchy-privilege/privilege-broker-popup-admission-sign"
+    ),
+    "native_broker": "/usr/libexec/omarchy-privilege/privilege-broker",
+    "native_protocol": "/usr/share/omarchy-privilege/protocol-v2.json",
+    "native_seat_observation_signer": (
+        "/usr/libexec/omarchy-privilege/privilege-seat-observation-signer"
+    ),
+    "policy_image_preparer": "/usr/libexec/omarchy-privilege/policy-image-preparer",
+    "policy_image_manifest": "/var/lib/omarchy-privilege/policy/profile-manifest.json",
+    "policy_image_snapshot": "/var/lib/omarchy-privilege/policy/profile.squashfs",
+    "root_policy": "/etc/omarchy-privilege/root-policy-v1.json",
+    "root_lifecycle_executor": "/usr/libexec/omarchy-privilege/install-root.py",
+    "privilege_popup_verify": "/usr/libexec/omarchy-privilege/privilege-popup-verify",
+    "privilege_popup_reply": "/usr/libexec/omarchy-privilege/privilege-popup-reply",
+    "root_seat_popup_service": (
+        "/usr/libexec/omarchy-privilege/privilege-seat-popup-service"
+    ),
+    "polkit_profile_config": (
+        "/etc/systemd/system/polkit.service.d/omarchy-privilege-profile.conf"
+    ),
+    "policy_maintenance_hook": (
+        "/usr/share/libalpm/hooks/privilege-policy-maintenance.hook"
+    ),
+}
+_EXECUTABLE_ROLES = frozenset(
+    {
+        "helper_verify",
+        "helper_sign",
+        "helper_broker_sign",
+        "helper_broker_popup_admission_sign",
+        "native_broker",
+        "native_seat_observation_signer",
+        "policy_image_preparer",
+        "root_lifecycle_executor",
+        "privilege_popup_verify",
+        "privilege_popup_reply",
+        "root_seat_popup_service",
+        "privilege_seat_entrypoint",
+    }
+)
+
+
 def _digest(value: bytes) -> str:
     return hashlib.sha256(value).hexdigest()
+
+
+def _payload_path(role: str, source_path: str) -> str:
+    if source_path.startswith("user/"):
+        return (
+            "/home/ntw/.local/share/omarchy-auth-prompts/releases/<release>/"
+            + source_path.removeprefix("user/")
+        )
+    return _ROOT_PAYLOADS[role]
+
+
+def _activation_proof(bundle: Path) -> privilege_install.ActivationBundleProof:
+    return privilege_install.ActivationBundleProof(
+        root=bundle,
+        required_uid=os.getuid(),
+    )
+
+
+def _require_activation_bundle(bundle: Path) -> None:
+    require_reviewed_activation_bundle(bundle, proof=_activation_proof(bundle))
 
 
 def _write(path: Path, value: bytes) -> None:
@@ -64,10 +137,15 @@ def _bundle(tmp_path: Path) -> Path:
         "protocol_version": 1,
         "proof_provider": False,
         "unavailable_roles": [
+            "helper_broker_popup_admission_sign",
             "helper_broker_sign",
             "helper_sign",
             "native_broker",
+            "native_seat_observation_signer",
             "protocol",
+            "privilege_popup_reply",
+            "privilege_popup_verify",
+            "root_seat_popup_service",
             "ui_manifest",
             "ui_shell",
             "ui_transport",
@@ -141,12 +219,19 @@ def _production_activation_bundle(tmp_path: Path) -> Path:
         "0406": "sk-ssh-ed25519@openssh.com AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAAAAIFeaWb7JplXw887WzS6P6buVRlvnqoYjpmlWe+eb5yLXAAAAB3NzaDpudHc=",
         "0407": "sk-ssh-ed25519@openssh.com AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAAAAICOLfb8sDuYqE/H0ERmDpaRCLkGql1pgt1OEtSS/LEV9AAAAB3NzaDpudHc=",
     }
+    paths = {
+        **privilege_install.PRODUCTION_ARTIFACT_PATHS,
+        **_REQUIRED_ROOT_ARTIFACTS,
+    }
     roles = {
         role: {
-            "path": privilege_install.PRODUCTION_ARTIFACT_PATHS[role],
+            "path": path,
             "sha256": _digest(b"candidate"),
+            "payload": _payload_path(role, path),
+            "owner": "ntw" if path.startswith("user/") else "root",
+            "mode": 0o755 if role in _EXECUTABLE_ROLES else 0o644,
         }
-        for role in privilege_install.PRODUCTION_ARTIFACT_PATHS
+        for role, path in paths.items()
     }
     for entry in roles.values():
         path = entry["path"]
@@ -212,6 +297,7 @@ def test_activation_bundle_role_catalogue_covers_every_install_boundary() -> Non
         "root_lifecycle_executor": "root/install-root.py",
         "privilege_popup_verify": "root/privilege-popup-verify",
         "privilege_popup_reply": "root/privilege-popup-reply",
+        **_REQUIRED_ROOT_ARTIFACTS,
         "polkit_profile_config": "systemd/polkit-profile.conf",
         "policy_maintenance_hook": "packaging/privilege-policy-maintenance.hook",
     }
@@ -219,6 +305,7 @@ def test_activation_bundle_role_catalogue_covers_every_install_boundary() -> Non
     assert (
         expected_non_user.items() <= privilege_install.PRODUCTION_ARTIFACT_PATHS.items()
     )
+    assert _ROOT_PAYLOADS.items() <= privilege_install.PRODUCTION_ARTIFACT_PAYLOADS.items()
     assert "broker_service" not in privilege_install.PRODUCTION_ARTIFACT_PATHS
     user_paths = {
         path
@@ -230,6 +317,18 @@ def test_activation_bundle_role_catalogue_covers_every_install_boundary() -> Non
     )
     assert (
         frozenset(privilege_install.PRODUCTION_ARTIFACT_PATHS)
+        == privilege_install.PRODUCTION_ARTIFACT_ROLES
+    )
+    assert (
+        frozenset(privilege_install.PRODUCTION_ARTIFACT_PAYLOADS)
+        == privilege_install.PRODUCTION_ARTIFACT_ROLES
+    )
+    assert (
+        frozenset(privilege_install.PRODUCTION_ARTIFACT_OWNERS)
+        == privilege_install.PRODUCTION_ARTIFACT_ROLES
+    )
+    assert (
+        frozenset(privilege_install.PRODUCTION_ARTIFACT_MODES)
         == privilege_install.PRODUCTION_ARTIFACT_ROLES
     )
 
@@ -250,7 +349,7 @@ def test_activation_bundle_rejects_a_symlinked_parent_before_hashing(
     monkeypatch.setattr(privilege_install, "_sha256_descriptor", must_not_hash)
 
     with pytest.raises(PrivilegeBundleError, match="unsafe bundle link"):
-        require_reviewed_activation_bundle(bundle)
+        _require_activation_bundle(bundle)
 
 
 def test_activation_bundle_rejects_parent_replacement_between_tree_check_and_hash(
@@ -266,9 +365,10 @@ def test_activation_bundle_rejects_parent_replacement_between_tree_check_and_has
     def replace_after_tree_check(
         descriptor: int,
         artifacts: Sequence[privilege_install.Artifact],
+        required_uid: int,
     ) -> None:
         nonlocal replacement_inode
-        original_exact(descriptor, artifacts)
+        original_exact(descriptor, artifacts, required_uid)
         crypto.rename(replacement)
         replacement_inode = replacement.stat().st_ino
         crypto.symlink_to(replacement, target_is_directory=True)
@@ -288,7 +388,7 @@ def test_activation_bundle_rejects_parent_replacement_between_tree_check_and_has
     )
 
     with pytest.raises(PrivilegeBundleError, match="unsafe bundle path"):
-        require_reviewed_activation_bundle(bundle)
+        _require_activation_bundle(bundle)
 
 
 @pytest.mark.parametrize(
@@ -307,7 +407,7 @@ def test_activation_bundle_rejects_every_required_role_omission(
     _save_manifest(bundle, manifest)
 
     with pytest.raises(PrivilegeBundleError, match="production roles"):
-        require_reviewed_activation_bundle(bundle)
+        _require_activation_bundle(bundle)
 
 
 def test_stage_copies_exact_inactive_bundle_and_never_activates(
@@ -508,7 +608,7 @@ def test_activation_bundle_requires_each_production_role_before_any_root_lifecyc
     )
 
     with pytest.raises(PrivilegeBundleError, match="production roles"):
-        require_reviewed_activation_bundle(bundle)
+        _require_activation_bundle(bundle)
 
 
 def test_activation_bundle_refuses_without_a_reviewed_full_production_lock(
@@ -517,7 +617,65 @@ def test_activation_bundle_refuses_without_a_reviewed_full_production_lock(
     bundle = _production_activation_bundle(tmp_path)
 
     with pytest.raises(PrivilegeLifecycleUnavailable, match="reviewed production lock"):
+        _require_activation_bundle(bundle)
+
+
+def test_activation_bundle_catalogue_requires_new_root_popup_and_observation_artifacts(
+    tmp_path: Path,
+) -> None:
+    bundle = _production_activation_bundle(tmp_path)
+
+    with pytest.raises(PrivilegeLifecycleUnavailable, match="reviewed production lock"):
+        _require_activation_bundle(bundle)
+
+
+@pytest.mark.parametrize(
+    ("field", "replacement", "message"),
+    [
+        (
+            "payload",
+            "/tmp/privilege-popup-verify",
+            "canonical payload",
+        ),
+        ("owner", "ntw", "canonical owner"),
+        ("mode", 0o777, "canonical mode"),
+    ],
+)
+def test_activation_bundle_rejects_substituted_root_popup_payload_metadata(
+    tmp_path: Path,
+    field: str,
+    replacement: int | str,
+    message: str,
+) -> None:
+    bundle = _production_activation_bundle(tmp_path)
+    manifest = _manifest(bundle)
+    artifacts = manifest["artifacts"]
+    assert isinstance(artifacts, dict)
+    artifact_records = cast("dict[str, object]", artifacts)
+    popup_verifier = artifact_records["privilege_popup_verify"]
+    assert isinstance(popup_verifier, dict)
+    popup_verifier_record = cast("dict[str, object]", popup_verifier)
+    popup_verifier_record[field] = replacement
+    _save_manifest(bundle, manifest)
+
+    with pytest.raises(PrivilegeBundleError, match=message):
+        _require_activation_bundle(bundle)
+
+
+def test_activation_bundle_rejects_a_user_owned_candidate_before_reading_it(
+    tmp_path: Path,
+) -> None:
+    bundle = _production_activation_bundle(tmp_path)
+
+    with pytest.raises(PrivilegeBundleError, match="activation bundle directory is unsafe"):
         require_reviewed_activation_bundle(bundle)
+
+
+def test_activation_bundle_rejects_a_source_checkout_before_reading_it() -> None:
+    checkout = Path(__file__).resolve().parent.parent
+
+    with pytest.raises(PrivilegeBundleError, match="activation bundle directory is unsafe"):
+        require_reviewed_activation_bundle(checkout)
 
 
 def test_activation_bundle_rejects_an_unpinned_selected_key_before_root_lifecycle(
@@ -535,7 +693,7 @@ def test_activation_bundle_rejects_an_unpinned_selected_key_before_root_lifecycl
     _save_manifest(bundle, manifest)
 
     with pytest.raises(PrivilegeBundleError, match="selected key binding differs"):
-        require_reviewed_activation_bundle(bundle)
+        _require_activation_bundle(bundle)
 
 
 @pytest.mark.parametrize(
