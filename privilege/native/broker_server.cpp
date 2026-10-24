@@ -4,6 +4,7 @@
 #include "broker.hpp"
 #include "broker_wire.hpp"
 #include "launcher.hpp"
+#include "origin_preflight.hpp"
 #include "outcomes.hpp"
 #include "scope.hpp"
 #include "status_runtime.hpp"
@@ -17,6 +18,7 @@
 #include <cerrno>
 #include <chrono>
 #include <cstddef>
+#include <cstdint>
 #include <cstring>
 #include <expected>
 #include <filesystem>
@@ -331,6 +333,72 @@ struct BrokerStatusServer::Impl final {
         return broker->launch_scoped_relay_internal(peer, request.route_id);
     }
 
+    [[nodiscard]] auto handle_origin_relay(KernelPeer &peer,
+                                           const OriginRelayRequest &request) const
+        -> Result<OriginRelayReply> {
+        if (broker == nullptr || policy == nullptr || authority == nullptr || outcomes == nullptr) {
+            return std::unexpected{Error::unsupported_operation};
+        }
+        const auto current_policy = RootPolicy::load_root_owned(policy_path);
+        if (!current_policy.has_value() || !same_policy(*policy, *current_policy) ||
+            !verify_instance(*authority).has_value()) {
+            return std::unexpected{Error::denied};
+        }
+        auto current_bindings = bindings();
+        if (!current_bindings.has_value()) {
+            return std::unexpected{current_bindings.error()};
+        }
+        const auto retired = broker->retire_internal(*current_bindings);
+        if (!retired.has_value()) {
+            return std::unexpected{retired.error()};
+        }
+        if (const auto *const activate = std::get_if<OriginRelayActivateRequest>(&request);
+            activate != nullptr) {
+            const auto lease = broker->activate_origin_route_internal(peer, activate->route_id);
+            return lease.has_value() ? Result<OriginRelayReply>{OriginRelayActivateSuccess{
+                                           .route_id = lease->route_id,
+                                       }}
+                                     : Result<OriginRelayReply>{std::unexpected{lease.error()}};
+        }
+        const auto *const preflight = std::get_if<OriginRelayPreflightRequest>(&request);
+        if (preflight == nullptr) {
+            return std::unexpected{Error::invalid_input};
+        }
+        const auto issued = broker->issue_origin_preflight_internal(peer, preflight->request_id,
+                                                                    preflight->invocation_digest);
+        return issued.has_value() ? Result<OriginRelayReply>{OriginRelayPreflightSuccess{
+                                        .request_id = issued->request_id,
+                                        .route_id = issued->route_id,
+                                        .target_nonce = issued->target_nonce,
+                                        .target_boot_identity = issued->target_boot_identity,
+                                        .policy_generation = issued->policy_generation,
+                                        .invocation_digest = issued->invocation_digest,
+                                    }}
+                                  : Result<OriginRelayReply>{std::unexpected{issued.error()}};
+    }
+
+    [[nodiscard]] auto serve_origin_relay(KernelPeer &peer, const ByteView input) const
+        -> Result<Bytes> {
+        const BrokerPacketMetadata metadata{
+            .received_file_descriptors = peer.transferred_descriptor_count(),
+            .packet_truncated = false,
+            .control_truncated = false,
+        };
+        const auto request = decode_origin_relay_request(input, metadata);
+        if (!request.has_value()) {
+            return std::unexpected{request.error()};
+        }
+        const std::uint8_t operation =
+            std::holds_alternative<OriginRelayActivateRequest>(*request) ? 0U : 1U;
+        const auto handled = handle_origin_relay(peer, *request);
+        const OriginRelayReply reply = handled.has_value() ? *handled
+                                                           : OriginRelayReply{OriginRelayRefusal{
+                                                                 .operation = operation,
+                                                                 .error = handled.error(),
+                                                             }};
+        return encode_origin_relay_response(reply);
+    }
+
     [[nodiscard]] auto revoke_scoped_relay(const RouteId &route_id, const RequestId &scope_id) const
         -> Result<void> {
         if (broker == nullptr || policy == nullptr || authority == nullptr || outcomes == nullptr) {
@@ -592,9 +660,13 @@ auto BrokerStatusServer::serve_request() -> Result<void> {
     }
     auto [peer, length] = std::move(*received);
     Result<Bytes> response = std::unexpected{Error::unsupported_operation};
+    bool close_after_response{false};
     const ByteView input{frame.data(), length};
     if (is_status_wire_request(input)) {
         response = impl_->handle_status_wire(peer, input);
+    } else if (is_origin_relay_request(input)) {
+        response = impl_->serve_origin_relay(peer, input);
+        close_after_response = true;
     } else if (is_scoped_relay_launch_request(input)) {
         return impl_->serve_scoped_relay(peer, input);
     } else {
@@ -628,6 +700,9 @@ auto BrokerStatusServer::serve_request() -> Result<void> {
                MSG_NOSIGNAL | MSG_DONTWAIT) != static_cast<ssize_t>(response->size())) {
         impl_->client.reset();
         return std::unexpected{response.has_value() ? Error::unavailable : response.error()};
+    }
+    if (close_after_response) {
+        impl_->client.reset();
     }
     return {};
 }

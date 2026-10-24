@@ -30,6 +30,12 @@ constexpr std::array<std::byte, 5> scoped_relay_magic{
 constexpr std::array<std::byte, 5> scoped_relay_response_magic{
     std::byte{'P'}, std::byte{'R'}, std::byte{'L'}, std::byte{'A'}, std::byte{1},
 };
+constexpr std::array<std::byte, 5> origin_relay_request_magic{
+    std::byte{'P'}, std::byte{'R'}, std::byte{'A'}, std::byte{'Q'}, std::byte{1},
+};
+constexpr std::array<std::byte, 5> origin_relay_response_magic{
+    std::byte{'P'}, std::byte{'R'}, std::byte{'A'}, std::byte{'A'}, std::byte{1},
+};
 constexpr std::size_t operation_offset{request_magic.size()};
 constexpr std::size_t header_size{operation_offset + 1U};
 constexpr std::size_t route_id_bytes{16U};
@@ -40,6 +46,10 @@ constexpr std::size_t scoped_relay_success_frame_size{
 constexpr std::size_t scoped_relay_refusal_frame_size{scoped_relay_response_magic.size() + 2U};
 constexpr std::byte scoped_relay_success_tag{0};
 constexpr std::byte scoped_relay_refusal_tag{0xff};
+constexpr std::byte origin_relay_activate_operation{0};
+constexpr std::byte origin_relay_preflight_operation{1};
+constexpr std::byte origin_relay_success_tag{0};
+constexpr std::byte origin_relay_refusal_tag{0xff};
 
 [[nodiscard]] auto has_nul(const ByteView value) -> bool {
     return std::ranges::find(value, std::byte{0}) != value.end();
@@ -57,6 +67,19 @@ constexpr std::byte scoped_relay_refusal_tag{0xff};
 [[nodiscard]] auto valid_request_id(const RequestId &request_id) -> bool {
     return std::ranges::any_of(request_id.value,
                                [](const std::byte value) { return value != std::byte{}; });
+}
+
+[[nodiscard]] auto valid_origin_digest(const ChallengeDigest &digest) -> bool {
+    return digest.value.size() == 32U;
+}
+
+[[nodiscard]] auto valid_origin_boot_identity(const BootIdentity &identity) -> bool {
+    return !identity.value.empty() && identity.value.size() <= Limits::maximum_frame_bytes;
+}
+
+[[nodiscard]] auto valid_origin_operation(const std::byte operation) noexcept -> bool {
+    return operation == origin_relay_activate_operation ||
+           operation == origin_relay_preflight_operation;
 }
 
 [[nodiscard]] auto valid_error(const Error error) noexcept -> bool {
@@ -148,6 +171,14 @@ class Writer final {
         return append_u32(static_cast<std::uint32_t>(value.size())) && append_bytes(value);
     }
 
+    [[nodiscard]] auto append_binary_blob(const ByteView value) -> bool {
+        if (value.empty() || value.size() > Limits::maximum_frame_bytes ||
+            value.size() > std::numeric_limits<std::uint32_t>::max()) {
+            return false;
+        }
+        return append_u32(static_cast<std::uint32_t>(value.size())) && append_bytes(value);
+    }
+
     template <std::size_t Size>
     [[nodiscard]] auto append_identifier(const std::array<std::byte, Size> &value) -> bool {
         return append_bytes(value);
@@ -208,6 +239,18 @@ class Reader final {
         if (!valid_field(value)) {
             return std::unexpected{Error::invalid_input};
         }
+        return Bytes{value.begin(), value.end()};
+    }
+
+    [[nodiscard]] auto read_binary_blob() -> Result<Bytes> {
+        const auto size = read_u32();
+        if (!size.has_value() || *size == 0U || *size > Limits::maximum_frame_bytes ||
+            *size > input_.size() - position_) {
+            return std::unexpected{Error::invalid_input};
+        }
+        const auto length = static_cast<std::size_t>(*size);
+        const ByteView value = input_.subspan(position_, length);
+        position_ += length;
         return Bytes{value.begin(), value.end()};
     }
 
@@ -799,6 +842,191 @@ auto encode_broker_request(const Request &request) -> Result<Bytes> {
     return std::move(writer).release();
 }
 
+auto is_origin_relay_request(const ByteView frame) -> bool {
+    return frame.size() >= origin_relay_request_magic.size() &&
+           std::ranges::equal(frame.first(origin_relay_request_magic.size()),
+                              origin_relay_request_magic);
+}
+
+auto is_origin_relay_response(const ByteView frame) -> bool {
+    return frame.size() >= origin_relay_response_magic.size() &&
+           std::ranges::equal(frame.first(origin_relay_response_magic.size()),
+                              origin_relay_response_magic);
+}
+
+auto encode_origin_relay_request(const OriginRelayRequest &request) -> Result<Bytes> {
+    Writer writer;
+    if (!writer.append_bytes(origin_relay_request_magic)) {
+        return std::unexpected{Error::invalid_input};
+    }
+    if (const auto *const activate = std::get_if<OriginRelayActivateRequest>(&request);
+        activate != nullptr) {
+        if (!valid_route_id(activate->route_id) ||
+            !writer.append_byte(origin_relay_activate_operation) ||
+            !writer.append_identifier(activate->route_id.value)) {
+            return std::unexpected{Error::invalid_input};
+        }
+        return std::move(writer).release();
+    }
+    const auto *const preflight = std::get_if<OriginRelayPreflightRequest>(&request);
+    if (preflight == nullptr || !valid_request_id(preflight->request_id) ||
+        !valid_origin_digest(preflight->invocation_digest) ||
+        !writer.append_byte(origin_relay_preflight_operation) ||
+        !writer.append_identifier(preflight->request_id.value) ||
+        !writer.append_bytes(preflight->invocation_digest.value)) {
+        return std::unexpected{Error::invalid_input};
+    }
+    return std::move(writer).release();
+}
+
+auto decode_origin_relay_request(const ByteView frame, const BrokerPacketMetadata &metadata)
+    -> Result<OriginRelayRequest> {
+    if (metadata.packet_truncated || metadata.control_truncated ||
+        metadata.received_file_descriptors != 0U || !is_origin_relay_request(frame) ||
+        frame.size() < origin_relay_request_magic.size() + 1U) {
+        return std::unexpected{Error::invalid_input};
+    }
+    Reader reader{frame.subspan(origin_relay_request_magic.size())};
+    const auto operation = reader.read_byte();
+    if (!operation.has_value() || !valid_origin_operation(*operation)) {
+        return std::unexpected{Error::invalid_input};
+    }
+    if (*operation == origin_relay_activate_operation) {
+        const auto route_id = reader.read_identifier<16>();
+        if (!route_id.has_value() || !reader.at_end()) {
+            return std::unexpected{Error::invalid_input};
+        }
+        OriginRelayActivateRequest request{.route_id = {.value = *route_id}};
+        return valid_route_id(request.route_id)
+                   ? Result<OriginRelayRequest>{request}
+                   : Result<OriginRelayRequest>{std::unexpected{Error::invalid_input}};
+    }
+    const auto request_id = reader.read_identifier<16>();
+    const auto digest = reader.read_identifier<32>();
+    if (!request_id.has_value() || !digest.has_value() || !reader.at_end()) {
+        return std::unexpected{Error::invalid_input};
+    }
+    OriginRelayPreflightRequest request{
+        .request_id = {.value = *request_id},
+        .invocation_digest = {.value = Bytes{digest->begin(), digest->end()}},
+    };
+    return valid_request_id(request.request_id) && valid_origin_digest(request.invocation_digest)
+               ? Result<OriginRelayRequest>{std::move(request)}
+               : Result<OriginRelayRequest>{std::unexpected{Error::invalid_input}};
+}
+
+auto encode_origin_relay_response(const OriginRelayReply &reply) -> Result<Bytes> {
+    Writer writer;
+    if (!writer.append_bytes(origin_relay_response_magic)) {
+        return std::unexpected{Error::invalid_input};
+    }
+    if (const auto *const activate = std::get_if<OriginRelayActivateSuccess>(&reply);
+        activate != nullptr) {
+        if (!valid_route_id(activate->route_id) ||
+            !writer.append_byte(origin_relay_activate_operation) ||
+            !writer.append_byte(origin_relay_success_tag) ||
+            !writer.append_identifier(activate->route_id.value)) {
+            return std::unexpected{Error::invalid_input};
+        }
+        return std::move(writer).release();
+    }
+    if (const auto *const preflight = std::get_if<OriginRelayPreflightSuccess>(&reply);
+        preflight != nullptr) {
+        if (!valid_request_id(preflight->request_id) || !valid_route_id(preflight->route_id) ||
+            !std::ranges::any_of(preflight->target_nonce.value,
+                                 [](const std::byte value) { return value != std::byte{}; }) ||
+            !valid_origin_boot_identity(preflight->target_boot_identity) ||
+            preflight->policy_generation == 0U ||
+            !valid_origin_digest(preflight->invocation_digest) ||
+            !writer.append_byte(origin_relay_preflight_operation) ||
+            !writer.append_byte(origin_relay_success_tag) ||
+            !writer.append_identifier(preflight->request_id.value) ||
+            !writer.append_identifier(preflight->route_id.value) ||
+            !writer.append_identifier(preflight->target_nonce.value) ||
+            !writer.append_binary_blob(preflight->target_boot_identity.value) ||
+            !writer.append_u64(preflight->policy_generation) ||
+            !writer.append_bytes(preflight->invocation_digest.value)) {
+            return std::unexpected{Error::invalid_input};
+        }
+        return std::move(writer).release();
+    }
+    const auto *const refusal = std::get_if<OriginRelayRefusal>(&reply);
+    if (refusal == nullptr || !valid_origin_operation(static_cast<std::byte>(refusal->operation)) ||
+        !valid_error(refusal->error) ||
+        !writer.append_byte(static_cast<std::byte>(refusal->operation)) ||
+        !writer.append_byte(origin_relay_refusal_tag) ||
+        !writer.append_byte(static_cast<std::byte>(refusal->error))) {
+        return std::unexpected{Error::invalid_input};
+    }
+    return std::move(writer).release();
+}
+
+auto decode_origin_relay_response(const ByteView frame, const BrokerPacketMetadata &metadata)
+    -> Result<OriginRelayReply> {
+    if (metadata.packet_truncated || metadata.control_truncated ||
+        metadata.received_file_descriptors != 0U || !is_origin_relay_response(frame) ||
+        frame.size() < origin_relay_response_magic.size() + 2U) {
+        return std::unexpected{Error::invalid_input};
+    }
+    Reader reader{frame.subspan(origin_relay_response_magic.size())};
+    const auto operation = reader.read_byte();
+    const auto tag = reader.read_byte();
+    if (!operation.has_value() || !tag.has_value() || !valid_origin_operation(*operation)) {
+        return std::unexpected{Error::invalid_input};
+    }
+    if (*tag == origin_relay_refusal_tag) {
+        const auto error = reader.read_byte();
+        if (!error.has_value() || !reader.at_end()) {
+            return std::unexpected{Error::invalid_input};
+        }
+        const auto value = static_cast<Error>(std::to_integer<std::uint8_t>(*error));
+        return valid_error(value) ? Result<OriginRelayReply>{OriginRelayRefusal{
+                                        .operation = std::to_integer<std::uint8_t>(*operation),
+                                        .error = value,
+                                    }}
+                                  : Result<OriginRelayReply>{std::unexpected{Error::invalid_input}};
+    }
+    if (*tag != origin_relay_success_tag) {
+        return std::unexpected{Error::invalid_input};
+    }
+    if (*operation == origin_relay_activate_operation) {
+        const auto route_id = reader.read_identifier<16>();
+        if (!route_id.has_value() || !reader.at_end()) {
+            return std::unexpected{Error::invalid_input};
+        }
+        OriginRelayActivateSuccess reply{.route_id = {.value = *route_id}};
+        return valid_route_id(reply.route_id)
+                   ? Result<OriginRelayReply>{reply}
+                   : Result<OriginRelayReply>{std::unexpected{Error::invalid_input}};
+    }
+    const auto request_id = reader.read_identifier<16>();
+    const auto route_id = reader.read_identifier<16>();
+    const auto nonce = reader.read_identifier<32>();
+    auto boot_identity = reader.read_binary_blob();
+    const auto policy_generation = reader.read_u64();
+    const auto digest = reader.read_identifier<32>();
+    if (!request_id.has_value() || !route_id.has_value() || !nonce.has_value() ||
+        !boot_identity.has_value() || !policy_generation.has_value() || !digest.has_value() ||
+        !reader.at_end()) {
+        return std::unexpected{Error::invalid_input};
+    }
+    OriginRelayPreflightSuccess reply{
+        .request_id = {.value = *request_id},
+        .route_id = {.value = *route_id},
+        .target_nonce = {.value = *nonce},
+        .target_boot_identity = {.value = std::move(*boot_identity)},
+        .policy_generation = *policy_generation,
+        .invocation_digest = {.value = Bytes{digest->begin(), digest->end()}},
+    };
+    const bool nonce_nonzero = std::ranges::any_of(
+        reply.target_nonce.value, [](const std::byte value) { return value != std::byte{}; });
+    return valid_request_id(reply.request_id) && valid_route_id(reply.route_id) && nonce_nonzero &&
+                   valid_origin_boot_identity(reply.target_boot_identity) &&
+                   reply.policy_generation != 0U && valid_origin_digest(reply.invocation_digest)
+               ? Result<OriginRelayReply>{std::move(reply)}
+               : Result<OriginRelayReply>{std::unexpected{Error::invalid_input}};
+}
+
 auto is_scoped_relay_launch_request(const ByteView frame) -> bool {
     return frame.size() >= scoped_relay_magic.size() &&
            std::ranges::equal(frame.first(scoped_relay_magic.size()), scoped_relay_magic);
@@ -865,8 +1093,7 @@ auto encode_scoped_relay_launch_response(const ScopedRelayLaunchReply &reply) ->
     return std::move(writer).release();
 }
 
-auto decode_scoped_relay_launch_response(const ByteView frame,
-                                         const BrokerPacketMetadata &metadata)
+auto decode_scoped_relay_launch_response(const ByteView frame, const BrokerPacketMetadata &metadata)
     -> Result<ScopedRelayLaunchReply> {
     if (metadata.packet_truncated || metadata.control_truncated ||
         !is_scoped_relay_launch_response(frame) ||

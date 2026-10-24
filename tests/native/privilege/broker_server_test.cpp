@@ -882,6 +882,34 @@ class EnabledStatusRuntimeFixture final {
            check((*server)->has_client(), "scoped relay refusal preserves the connection");
 }
 
+[[nodiscard]] auto origin_relay_is_typed_refusal_without_route_runtime() -> bool {
+    const TemporaryDirectory directory;
+    const auto endpoint = endpoint_for(directory);
+    const auto server = privilege::BrokerStatusServer::create(endpoint);
+    const privilege::OriginRelayPreflightRequest request{
+        .request_id = request_id(std::byte{0x39}),
+        .invocation_digest = {.value = privilege::Bytes(32U, std::byte{0x55})},
+    };
+    const auto packet =
+        privilege::encode_origin_relay_request(privilege::OriginRelayRequest{request});
+    const Descriptor client = connect_client(endpoint.path);
+    if (!check(directory.valid() && server.has_value() && packet.has_value() && client.get() >= 0,
+               "origin relay fixture creates") ||
+        !check((*server)->accept_client().has_value(), "origin relay client accepts") ||
+        !check(write_packet(client.get(), *packet), "origin relay preflight sends") ||
+        !check((*server)->serve_request().has_value(),
+               "unconfigured origin relay receives typed refusal")) {
+        return false;
+    }
+    const auto decoded = privilege::decode_origin_relay_response(read_response(client.get()), {});
+    const auto *const refusal =
+        decoded.has_value() ? std::get_if<privilege::OriginRelayRefusal>(&*decoded) : nullptr;
+    return check(refusal != nullptr && refusal->operation == 1U &&
+                     refusal->error == privilege::Error::unsupported_operation,
+                 "unconfigured origin relay is a typed unsupported refusal") &&
+           check(!(*server)->has_client(), "origin relay reply closes its one-operation socket");
+}
+
 [[nodiscard]] auto scoped_relay_requires_exactly_two_descriptors() -> bool {
     const TemporaryDirectory directory;
     const auto endpoint = endpoint_for(directory);
@@ -1178,6 +1206,7 @@ auto main() -> int {
         unsupported_operation_is_closed() && transferred_descriptor_is_closed() &&
         onward_prepare_is_closed_without_route_runtime() &&
         scoped_relay_is_typed_refusal_without_route_runtime() &&
+        origin_relay_is_typed_refusal_without_route_runtime() &&
         scoped_relay_requires_exactly_two_descriptors() && truncated_packet_is_closed() &&
         absent_capture_is_refused() && forged_credentials_are_rejected_by_kernel() &&
         preexisting_target_is_refused() && writable_socket_parent_is_refused() &&

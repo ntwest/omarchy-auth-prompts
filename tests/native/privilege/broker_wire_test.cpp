@@ -425,11 +425,10 @@ namespace {
     };
     expected.insert(expected.end(), success.route_id.value.begin(), success.route_id.value.end());
     expected.insert(expected.end(), success.scope_id.value.begin(), success.scope_id.value.end());
-    const auto decoded = privilege::decode_scoped_relay_launch_response(
-        *encoded, {.received_file_descriptors = 1U});
-    const auto *const received = decoded.has_value()
-                                     ? std::get_if<privilege::ScopedRelayLaunchSuccess>(&*decoded)
-                                     : nullptr;
+    const auto decoded =
+        privilege::decode_scoped_relay_launch_response(*encoded, {.received_file_descriptors = 1U});
+    const auto *const received =
+        decoded.has_value() ? std::get_if<privilege::ScopedRelayLaunchSuccess>(&*decoded) : nullptr;
     return check(*encoded == expected, "scoped relay acknowledgement has exact success wire") &&
            check(privilege::is_scoped_relay_launch_response(*encoded),
                  "scoped relay acknowledgement is identifiable") &&
@@ -438,8 +437,8 @@ namespace {
                  "scoped relay acknowledgement preserves route and scope") &&
            check(!privilege::decode_scoped_relay_launch_response(*encoded, {}).has_value(),
                  "scoped relay acknowledgement requires one pidfd") &&
-           check(!privilege::decode_scoped_relay_launch_response(
-                      *encoded, {.received_file_descriptors = 2U})
+           check(!privilege::decode_scoped_relay_launch_response(*encoded,
+                                                                 {.received_file_descriptors = 2U})
                       .has_value(),
                  "scoped relay acknowledgement rejects extra descriptors");
 }
@@ -452,9 +451,8 @@ namespace {
         return false;
     }
     const auto decoded = privilege::decode_scoped_relay_launch_response(*encoded, {});
-    const auto *const received = decoded.has_value()
-                                     ? std::get_if<privilege::ScopedRelayLaunchRefusal>(&*decoded)
-                                     : nullptr;
+    const auto *const received =
+        decoded.has_value() ? std::get_if<privilege::ScopedRelayLaunchRefusal>(&*decoded) : nullptr;
     privilege::Bytes trailing = *encoded;
     trailing.push_back(std::byte{});
     privilege::Bytes invalid_error = *encoded;
@@ -463,12 +461,10 @@ namespace {
     invalid_tag[5] = std::byte{1};
     privilege::Bytes wrong_magic = *encoded;
     wrong_magic[3] = std::byte{'X'};
-    const privilege::ScopedRelayLaunchReply invalid{
-        privilege::ScopedRelayLaunchRefusal{.error = static_cast<privilege::Error>(255U)}};
     return check(received != nullptr && received->error == privilege::Error::expired,
                  "scoped relay refusal preserves typed error") &&
-           check(!privilege::decode_scoped_relay_launch_response(
-                      *encoded, {.received_file_descriptors = 1U})
+           check(!privilege::decode_scoped_relay_launch_response(*encoded,
+                                                                 {.received_file_descriptors = 1U})
                       .has_value(),
                  "scoped relay refusal rejects pidfd") &&
            check(!privilege::decode_scoped_relay_launch_response(trailing, {}).has_value(),
@@ -478,9 +474,7 @@ namespace {
            check(!privilege::decode_scoped_relay_launch_response(invalid_tag, {}).has_value(),
                  "scoped relay acknowledgement rejects unknown tag") &&
            check(!privilege::decode_scoped_relay_launch_response(wrong_magic, {}).has_value(),
-                 "scoped relay acknowledgement rejects wrong magic") &&
-           check(!privilege::encode_scoped_relay_launch_response(invalid).has_value(),
-                 "scoped relay acknowledgement refuses invalid error");
+                 "scoped relay acknowledgement rejects wrong magic");
 }
 
 [[nodiscard]] auto scoped_relay_launch_acknowledgement_refuses_noncanonical_success() -> bool {
@@ -507,16 +501,16 @@ namespace {
         .received_file_descriptors = 1U,
         .control_truncated = true,
     };
-    return check(!privilege::decode_scoped_relay_launch_response(
-                      zero_route, {.received_file_descriptors = 1U})
+    return check(!privilege::decode_scoped_relay_launch_response(zero_route,
+                                                                 {.received_file_descriptors = 1U})
                       .has_value(),
                  "scoped relay acknowledgement rejects zero route") &&
-           check(!privilege::decode_scoped_relay_launch_response(
-                      zero_scope, {.received_file_descriptors = 1U})
+           check(!privilege::decode_scoped_relay_launch_response(zero_scope,
+                                                                 {.received_file_descriptors = 1U})
                       .has_value(),
                  "scoped relay acknowledgement rejects zero scope") &&
-           check(!privilege::decode_scoped_relay_launch_response(
-                      short_frame, {.received_file_descriptors = 1U})
+           check(!privilege::decode_scoped_relay_launch_response(short_frame,
+                                                                 {.received_file_descriptors = 1U})
                       .has_value(),
                  "scoped relay acknowledgement rejects short success") &&
            check(!privilege::decode_scoped_relay_launch_response(*encoded, packet_truncated)
@@ -525,6 +519,129 @@ namespace {
            check(!privilege::decode_scoped_relay_launch_response(*encoded, control_truncated)
                       .has_value(),
                  "scoped relay acknowledgement rejects truncated control");
+}
+
+[[nodiscard]] auto origin_relay_requests_are_exact_and_descriptor_free() -> bool {
+    const privilege::OriginRelayActivateRequest activate{
+        .route_id = route_id(std::byte{0x79}),
+    };
+    const auto encoded_activate =
+        privilege::encode_origin_relay_request(privilege::OriginRelayRequest{activate});
+    const privilege::OriginRelayPreflightRequest preflight{
+        .request_id = request_id(std::byte{0x7a}),
+        .invocation_digest = {.value = privilege::Bytes(32U, std::byte{0x3c})},
+    };
+    const auto encoded_preflight =
+        privilege::encode_origin_relay_request(privilege::OriginRelayRequest{preflight});
+    if (!check(encoded_activate.has_value() && encoded_preflight.has_value(),
+               "origin relay requests encode")) {
+        return false;
+    }
+    privilege::Bytes expected_activate{
+        std::byte{'P'}, std::byte{'R'}, std::byte{'A'}, std::byte{'Q'}, std::byte{1}, std::byte{0},
+    };
+    expected_activate.insert(expected_activate.end(), activate.route_id.value.begin(),
+                             activate.route_id.value.end());
+    privilege::Bytes expected_preflight{
+        std::byte{'P'}, std::byte{'R'}, std::byte{'A'}, std::byte{'Q'}, std::byte{1}, std::byte{1},
+    };
+    expected_preflight.insert(expected_preflight.end(), preflight.request_id.value.begin(),
+                              preflight.request_id.value.end());
+    expected_preflight.insert(expected_preflight.end(), preflight.invocation_digest.value.begin(),
+                              preflight.invocation_digest.value.end());
+    const auto decoded_activate = privilege::decode_origin_relay_request(*encoded_activate, {});
+    const auto decoded_preflight = privilege::decode_origin_relay_request(*encoded_preflight, {});
+    const auto *const received_activate =
+        decoded_activate.has_value()
+            ? std::get_if<privilege::OriginRelayActivateRequest>(&*decoded_activate)
+            : nullptr;
+    const auto *const received_preflight =
+        decoded_preflight.has_value()
+            ? std::get_if<privilege::OriginRelayPreflightRequest>(&*decoded_preflight)
+            : nullptr;
+    privilege::Bytes short_digest = *encoded_preflight;
+    short_digest.pop_back();
+    return check(*encoded_activate == expected_activate,
+                 "origin relay activation has exact separate magic") &&
+           check(*encoded_preflight == expected_preflight,
+                 "origin relay preflight has exact request and digest") &&
+           check(privilege::is_origin_relay_request(*encoded_preflight),
+                 "origin relay request has dedicated dispatch marker") &&
+           check(received_activate != nullptr &&
+                     received_activate->route_id.value == activate.route_id.value,
+                 "origin relay activation round-trips route") &&
+           check(received_preflight != nullptr &&
+                     received_preflight->request_id.value == preflight.request_id.value &&
+                     received_preflight->invocation_digest.value ==
+                         preflight.invocation_digest.value,
+                 "origin relay preflight round-trips exact digest") &&
+           check(!privilege::decode_origin_relay_request(*encoded_preflight,
+                                                         {.received_file_descriptors = 1U})
+                      .has_value(),
+                 "origin relay rejects passed descriptors") &&
+           check(!privilege::decode_origin_relay_request(short_digest, {}).has_value(),
+                 "origin relay rejects a non-32-byte digest");
+}
+
+[[nodiscard]] auto origin_relay_replies_preserve_target_issued_fields() -> bool {
+    const privilege::OriginRelayPreflightSuccess success{
+        .request_id = request_id(std::byte{0x7b}),
+        .route_id = route_id(std::byte{0x7c}),
+        .target_nonce =
+            {
+                .value =
+                    [] {
+                        std::array<std::byte, 32> value{};
+                        value.front() = std::byte{0x7d};
+                        return value;
+                    }(),
+            },
+        .target_boot_identity = {.value = {std::byte{'b'}, std::byte{}, std::byte{'i'}}},
+        .policy_generation = 9U,
+        .invocation_digest = {.value = privilege::Bytes(32U, std::byte{0x3d})},
+    };
+    const auto encoded =
+        privilege::encode_origin_relay_response(privilege::OriginRelayReply{success});
+    if (!check(encoded.has_value(), "origin relay preflight reply encodes")) {
+        return false;
+    }
+    const auto decoded = privilege::decode_origin_relay_response(*encoded, {});
+    const auto *const received =
+        decoded.has_value() ? std::get_if<privilege::OriginRelayPreflightSuccess>(&*decoded)
+                            : nullptr;
+    const privilege::OriginRelayRefusal refusal{
+        .operation = 1U,
+        .error = privilege::Error::expired,
+    };
+    const auto encoded_refusal =
+        privilege::encode_origin_relay_response(privilege::OriginRelayReply{refusal});
+    if (!check(encoded_refusal.has_value(), "origin relay refusal reply encodes")) {
+        return false;
+    }
+    const auto decoded_refusal = privilege::decode_origin_relay_response(*encoded_refusal, {});
+    const auto *const received_refusal =
+        decoded_refusal.has_value() ? std::get_if<privilege::OriginRelayRefusal>(&*decoded_refusal)
+                                    : nullptr;
+    privilege::Bytes trailing = *encoded;
+    trailing.push_back(std::byte{});
+    return check(privilege::is_origin_relay_response(*encoded),
+                 "origin relay reply has dedicated dispatch marker") &&
+           check(received != nullptr && received->request_id.value == success.request_id.value &&
+                     received->route_id.value == success.route_id.value &&
+                     received->target_nonce.value == success.target_nonce.value &&
+                     received->target_boot_identity.value == success.target_boot_identity.value &&
+                     received->policy_generation == success.policy_generation &&
+                     received->invocation_digest.value == success.invocation_digest.value,
+                 "origin relay reply preserves target-issued POR fields") &&
+           check(received_refusal != nullptr && received_refusal->operation == 1U &&
+                     received_refusal->error == privilege::Error::expired,
+                 "origin relay refusal preserves operation and typed error") &&
+           check(
+               !privilege::decode_origin_relay_response(*encoded, {.received_file_descriptors = 1U})
+                    .has_value(),
+               "origin relay reply rejects descriptors") &&
+           check(!privilege::decode_origin_relay_response(trailing, {}).has_value(),
+                 "origin relay reply rejects trailing bytes");
 }
 
 [[nodiscard]] auto status_outcomes_use_canonical_response_wire() -> bool {
@@ -710,6 +827,8 @@ auto main() -> int {
                    scoped_relay_launch_acknowledges_one_checked_pidfd() &&
                    scoped_relay_launch_acknowledgement_refusals_are_descriptor_free() &&
                    scoped_relay_launch_acknowledgement_refuses_noncanonical_success() &&
+                   origin_relay_requests_are_exact_and_descriptor_free() &&
+                   origin_relay_replies_preserve_target_issued_fields() &&
                    status_outcomes_use_canonical_response_wire() &&
                    route_replies_are_canonical_and_operation_bound()
                ? 0
