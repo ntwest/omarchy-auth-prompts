@@ -28,9 +28,51 @@ class SteadyStatusClock final : public StatusClock {
 };
 
 struct StatusRuntimeConfiguration final {
+    // Retained root-owned input. It is reloaded and exactly compared before every operation.
+    std::filesystem::path policy_path;
     std::filesystem::path signing_key;
     std::chrono::nanoseconds proof_lifetime{Limits::default_approval_deadline};
     std::size_t maximum_pending{Limits::maximum_pending_jobs_per_uid};
+};
+
+class StatusRuntimePolicyReader {
+  public:
+    virtual ~StatusRuntimePolicyReader() = default;
+    [[nodiscard]] virtual auto load() const -> Result<RootPolicy> = 0;
+};
+
+class RootOwnedStatusRuntimePolicyReader final : public StatusRuntimePolicyReader {
+  public:
+    explicit RootOwnedStatusRuntimePolicyReader(std::filesystem::path path) noexcept
+        : path_{std::move(path)} {}
+
+    [[nodiscard]] auto load() const -> Result<RootPolicy> override;
+
+  private:
+    std::filesystem::path path_;
+};
+
+// Pure composition seams. They are shared by the root runtime and native fixtures. A missing
+// route is denial, and a route session always uses that route's enrolled target broker identity.
+[[nodiscard]] auto status_runtime_policy_matches(const RootPolicy &expected,
+                                                 const RootPolicy &current) -> bool;
+[[nodiscard]] auto status_runtime_session_policy(const RootPolicy &policy,
+                                                 const RouteId &route_id,
+                                                 const StatusRuntimeConfiguration &configuration)
+    -> Result<StatusSessionPolicy>;
+
+// A borrowed gate for root-policy freshness. The runtime owns both dependencies; native fixtures
+// may inject a deterministic reader to prove that a changed policy blocks recovery.
+class StatusRuntimePolicyGate final {
+  public:
+    StatusRuntimePolicyGate(const RootPolicy &expected, const StatusRuntimePolicyReader &reader)
+        : expected_{expected}, reader_{reader} {}
+
+    [[nodiscard]] auto ready() const -> Result<void>;
+
+  private:
+    const RootPolicy &expected_;
+    const StatusRuntimePolicyReader &reader_;
 };
 
 // This owns every status-session dependency for the root service lifetime. Each enrolled route
@@ -57,6 +99,7 @@ class StatusRuntime final {
     // construction to create(), which admits the authority and root-only helper inputs.
     StatusRuntime(RootPolicy policy, AuthorityInstance authority, OutcomeStore &outcomes,
                   std::unique_ptr<StatusHelperCrypto> crypto,
+                  std::unique_ptr<StatusRuntimePolicyReader> policy_reader,
                   StatusRuntimeConfiguration configuration, ConstructionToken) noexcept;
 
     // Root-internal calls only. Neither method exposes a socket, transport, invocation, or retry.
@@ -77,6 +120,8 @@ class StatusRuntime final {
     SystemStatusNonceSource nonces_;
     SteadyStatusClock clock_;
     std::unique_ptr<StatusHelperCrypto> crypto_;
+    std::unique_ptr<StatusRuntimePolicyReader> policy_reader_;
+    StatusRuntimePolicyGate policy_gate_;
     StatusRuntimeConfiguration configuration_;
     std::map<std::array<std::byte, 16>, std::unique_ptr<StatusSession>> sessions_;
 };
