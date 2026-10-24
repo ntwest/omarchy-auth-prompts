@@ -1615,9 +1615,10 @@ origin_signer_matches_fixture(const privilege::Result<privilege::RootPolicy> &po
            signature.size() == prefix.size() + expected->size() &&
            std::ranges::equal(signature.first(prefix.size()), prefix) &&
            std::ranges::equal(signature.subspan(prefix.size()), *expected) &&
-           signed_challenge.origin_record == fixture.claim->origin_record &&
-           signed_challenge.origin_signature == fixture.claim->attestation.signature &&
-           signed_challenge.origin_signer.pinned_key == fixture.claim->requester_broker.pinned_key;
+           signed_challenge.origin_record == fixture.claim->origin_record() &&
+           signed_challenge.origin_signature == fixture.claim->attestation().signature &&
+           signed_challenge.origin_signer.pinned_key ==
+               fixture.claim->requester_broker().pinned_key;
 }
 
 [[nodiscard]] auto target_challenge_v2_child(const privilege::KernelPeer &peer) -> bool {
