@@ -4364,6 +4364,103 @@ auto report_failed_commit(privilege::Launcher &launcher, const privilege::Reques
               << '\n';
 }
 
+struct SplitCommitProof final {
+    bool committed{};
+    bool initial_poll_pending{};
+    bool independent_job_progressed{};
+    std::optional<privilege::ExecutionResult> terminal;
+};
+
+auto exercise_split_commit(privilege::Launcher &launcher, privilege::OwnedJob &job,
+                           const privilege::ApprovalReceipt &receipt, const privilege::Scope &scope)
+    -> SplitCommitProof {
+    SplitCommitProof proof;
+    const auto committed = launcher.begin_commit(job, receipt);
+    if (!committed.has_value() ||
+        !std::holds_alternative<privilege::Committed>(committed->outcome)) {
+        return proof;
+    }
+    proof.committed = true;
+    const auto first_poll = launcher.poll_committed_job(job);
+    if (!first_poll.has_value() || first_poll->has_value()) {
+        return proof;
+    }
+    proof.initial_poll_pending = true;
+
+    const auto second_output = random_id();
+    const auto second_invocation = invocation_for(second_output);
+    if (!second_invocation.has_value()) {
+        return proof;
+    }
+    const auto second_job = launcher.prepare_job(*second_invocation, scope, random_id());
+    if (!second_job.has_value() ||
+        !launcher.approval_challenge(second_job->request_id).has_value()) {
+        return proof;
+    }
+    const auto second_cancel = launcher.cancel_job(second_job->request_id);
+    if (!second_cancel.has_value() ||
+        !std::holds_alternative<privilege::NotStarted>(second_cancel->outcome) ||
+        std::filesystem::exists(observation_path(second_output))) {
+        return proof;
+    }
+    proof.independent_job_progressed = true;
+
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{6};
+    while (std::chrono::steady_clock::now() < deadline) {
+        const auto polled = launcher.poll_committed_job(job);
+        if (!polled.has_value()) {
+            return proof;
+        }
+        if (polled->has_value()) {
+            proof.terminal = **polled;
+            return proof;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds{20});
+    }
+    return proof;
+}
+
+auto split_commit_succeeded(const SplitCommitProof &proof, privilege::Launcher &launcher,
+                            privilege::OutcomeStore &outcomes, const privilege::Route &route,
+                            const privilege::Scope &scope, const privilege::RequestId &request_id)
+    -> bool {
+    if (!proof.committed || !proof.initial_poll_pending || !proof.independent_job_progressed ||
+        !proof.terminal.has_value()) {
+        return false;
+    }
+    return finished_zero(*proof.terminal) &&
+           verified_owner_persists(request_id, launcher, outcomes, route, scope);
+}
+
+auto committed_result_never_not_started(const SplitCommitProof &proof) -> bool {
+    return proof.terminal.has_value() &&
+           !std::holds_alternative<privilege::NotStarted>(proof.terminal->outcome);
+}
+
+struct TurnContenderResult final {
+    bool reported{};
+    bool exited{};
+    char blocked{};
+    std::int64_t acquired{};
+};
+
+auto finish_turn_contender(const int contender_pid, const Descriptor &report,
+                           const bool command_completed) -> TurnContenderResult {
+    TurnContenderResult result;
+    if (!command_completed) {
+        (void)::syscall(SYS_kill, contender_pid, 9);
+    }
+    result.reported = command_completed &&
+                      read_exact(report.get(), &result.blocked, sizeof(result.blocked)) &&
+                      read_exact(report.get(), &result.acquired, sizeof(result.acquired));
+    if (!result.reported) {
+        (void)::syscall(SYS_kill, contender_pid, 9);
+    }
+    int status{};
+    result.exited = ::waitpid(contender_pid, &status, 0) == contender_pid && status == 0;
+    return result;
+}
+
 auto run_with_launcher(privilege::Launcher &launcher, const privilege::AuthorityInstance &instance,
                        privilege::OutcomeStore &outcomes, const privilege::Route &route,
                        const privilege::Scope &scope, const privilege::ByteView public_key,
@@ -4402,24 +4499,22 @@ auto run_with_launcher(privilege::Launcher &launcher, const privilege::Authority
         return 1;
     }
     Descriptor const contender_report{contender_descriptor};
-    auto result = launcher.commit_job(*job, *receipt);
-    if (!result.has_value()) {
-        (void)::syscall(SYS_kill, contender_pid, 9);
+    const auto split_commit = exercise_split_commit(launcher, *job, *receipt, scope);
+    const auto contender =
+        finish_turn_contender(contender_pid, contender_report, split_commit.terminal.has_value());
+    if (!split_commit_succeeded(split_commit, launcher, outcomes, route, scope, job->request_id)) {
+        std::cerr << "authority split_commit committed=" << split_commit.committed
+                  << " first_poll_pending=" << split_commit.initial_poll_pending
+                  << " independent_progress=" << split_commit.independent_job_progressed
+                  << " completed=" << split_commit.terminal.has_value() << '\n';
+        return 1;
     }
-    char blocked{};
-    std::int64_t acquired{};
-    const bool contender_reported = result.has_value() &&
-                                    read_exact(contender_report.get(), &blocked, sizeof(blocked)) &&
-                                    read_exact(contender_report.get(), &acquired, sizeof(acquired));
-    if (!contender_reported) {
-        (void)::syscall(SYS_kill, contender_pid, 9);
-    }
-    int contender_status{};
-    const bool contender_exited =
-        ::waitpid(contender_pid, &contender_status, 0) == contender_pid && contender_status == 0;
-    if (!result.has_value() || !finished_zero(*result) ||
-        !verified_owner_persists(job->request_id, launcher, outcomes, route, scope)) {
-        report_failed_commit(launcher, request_id, result);
+    if (!check(split_commit.initial_poll_pending,
+               "committed_job_polls_pending_while_held_command_runs") ||
+        !check(split_commit.independent_job_progressed,
+               "independent_job_progresses_during_committed_execution") ||
+        !check(committed_result_never_not_started(split_commit),
+               "committed_result_never_becomes_not_started")) {
         return 1;
     }
     auto authenticated = launcher.authentication_observed(request_id);
@@ -4439,12 +4534,12 @@ auto run_with_launcher(privilege::Launcher &launcher, const privilege::Authority
         return 1;
     }
     const auto command_end = report_number(contents, "command_end_ns=");
-    if (!check(contender_reported && contender_exited && blocked == 'B' &&
+    if (!check(contender.reported && contender.exited && contender.blocked == 'B' &&
                    authenticated_at.has_value() && command_end.has_value() &&
-                   acquired >= std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                   authenticated_at->time_since_epoch())
-                                   .count() &&
-                   acquired < *command_end,
+                   contender.acquired >= std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                             authenticated_at->time_since_epoch())
+                                             .count() &&
+                   contender.acquired < *command_end,
                "target_turn_blocks_then_releases_during_command")) {
         return 1;
     }
