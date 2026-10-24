@@ -11,6 +11,7 @@ import json
 import math
 import os
 import re
+import select
 import signal
 import stat
 import subprocess
@@ -56,8 +57,8 @@ class MasterStarter(Protocol):
         """Return the direct SSH child PID, or raise when it could not be started."""
         ...
 
-    def stop(self, pid: int) -> None:
-        """Stop a just-started master that never became its private bound socket."""
+    def stop(self, owner: ProcessEntry) -> bool:
+        """Stop and confirm termination of exactly this bound master identity."""
         ...
 
 
@@ -157,6 +158,9 @@ class LocalRuntimeInspector:
 class SubprocessMasterStarter:
     """The narrow production launcher for an explicitly requested finite master."""
 
+    def __init__(self) -> None:
+        self._children: dict[int, subprocess.Popen[bytes]] = {}
+
     def start(self, argv: Sequence[str], *, environment: Mapping[str, str]) -> int:
         try:
             child = subprocess.Popen(
@@ -170,15 +174,58 @@ class SubprocessMasterStarter:
             )
         except OSError as error:
             raise ColdPrivilegeConnection("could not start the dedicated privilege SSH connection") from error
+        self._children[child.pid] = child
         return child.pid
 
-    def stop(self, pid: int) -> None:
+    def stop(self, owner: ProcessEntry) -> bool:
+        child = self._children.pop(owner.pid, None)
+        if child is not None and child.poll() is not None:
+            return True
+        return _terminate_verified_process(owner)
+
+
+def _verified_pidfd(owner: ProcessEntry) -> int | None:
+    """Pin a live process before acting so a recycled numeric PID is never signalled."""
+    try:
+        descriptor = os.pidfd_open(owner.pid)
+    except (AttributeError, OSError):
+        return None
+    observed = LocalRuntimeInspector().inspect_process(owner.pid)
+    if observed == owner:
+        return descriptor
+    os.close(descriptor)
+    return None
+
+
+def _pidfd_exited(descriptor: int, *, timeout_seconds: float) -> bool:
+    try:
+        readable, _, _ = select.select([descriptor], [], [], timeout_seconds)
+    except OSError:
+        return False
+    return bool(readable)
+
+
+def _terminate_verified_process(owner: ProcessEntry) -> bool:
+    """Terminate one verified process by pidfd and wait for its pidfd to become readable."""
+    descriptor = _verified_pidfd(owner)
+    if descriptor is None:
+        return False
+    try:
+        if _pidfd_exited(descriptor, timeout_seconds=0.0):
+            return True
         try:
-            os.kill(pid, signal.SIGTERM)
-        except ProcessLookupError:
-            return
-        except OSError:
-            return
+            signal.pidfd_send_signal(descriptor, signal.SIGTERM)
+        except (AttributeError, OSError, ProcessLookupError):
+            return _pidfd_exited(descriptor, timeout_seconds=0.0)
+        if _pidfd_exited(descriptor, timeout_seconds=5.0):
+            return True
+        try:
+            signal.pidfd_send_signal(descriptor, signal.SIGKILL)
+        except (AttributeError, OSError, ProcessLookupError):
+            return _pidfd_exited(descriptor, timeout_seconds=0.0)
+        return _pidfd_exited(descriptor, timeout_seconds=5.0)
+    finally:
+        os.close(descriptor)
 
 
 _REAPER_PROGRAM = r"""
@@ -218,22 +265,38 @@ def same(path, device, inode, kind):
         return False
     return stat.S_ISSOCK(metadata.st_mode) if kind == "socket" else stat.S_ISREG(metadata.st_mode)
 
-def stop_master(signum):
-    if not process_matches():
-        return
+def verified_pidfd():
     try:
-        os.kill(spec["pid"], signum)
-    except ProcessLookupError:
-        return
+        descriptor = os.pidfd_open(spec["pid"])
+    except (AttributeError, OSError):
+        return None
+    if process_matches():
+        return descriptor
+    os.close(descriptor)
+    return None
+
+def stop_master(signum):
+    descriptor = verified_pidfd()
+    if descriptor is None:
+        return False
+    try:
+        signal.pidfd_send_signal(descriptor, signum)
+    except (AttributeError, OSError, ProcessLookupError):
+        return False
+    finally:
+        os.close(descriptor)
+    return True
 
 while time.monotonic() < spec["deadline"]:
     time.sleep(min(spec["deadline"] - time.monotonic(), 1.0))
-stop_master(signal.SIGTERM)
+if process_matches() and not stop_master(signal.SIGTERM):
+    sys.exit(1)
 for _ in range(100):
     if not process_matches():
         break
     time.sleep(0.05)
-stop_master(signal.SIGKILL)
+if process_matches() and not stop_master(signal.SIGKILL):
+    sys.exit(1)
 for _ in range(100):
     if not process_matches():
         break
@@ -592,6 +655,31 @@ def _cleanup_bound_runtime(
     _cleanup_created_runtime(lease.paths, created)
 
 
+def _stop_and_cleanup_created_runtime(
+    *, starter: MasterStarter, owner: ProcessEntry | None, paths: PrivilegeSshPaths, created: CreatedRuntime
+) -> bool:
+    """Remove a startup runtime only after its identified master has exited."""
+    if owner is None or not starter.stop(owner):
+        return False
+    _cleanup_created_runtime(paths, created)
+    return True
+
+
+def _stop_and_cleanup_bound_runtime(
+    *,
+    starter: MasterStarter,
+    owner: ProcessEntry,
+    lease: PrivilegeSshLease,
+    inspector: RuntimeInspector,
+    created: CreatedRuntime,
+) -> bool:
+    """Remove a bound runtime only after its exact master has exited."""
+    if not starter.stop(owner):
+        return False
+    _cleanup_bound_runtime(lease=lease, inspector=inspector, created=created)
+    return True
+
+
 def _verified_identity_snapshot(host: HostEnrollment) -> bytes:
     try:
         return KeyPin(
@@ -789,27 +877,29 @@ def open_master(
     startup_deadline = min(lease.deadline_monotonic, started_at + startup_timeout_seconds)
     while True:
         now = clock()
-        if not math.isfinite(now) or now >= lease.deadline_monotonic:
-            starter.stop(owner_pid)
-            _cleanup_created_runtime(lease.paths, created)
-            raise ColdPrivilegeConnection("privilege SSH connection expired while starting")
-        if now >= startup_deadline:
-            starter.stop(owner_pid)
-            _cleanup_created_runtime(lease.paths, created)
-            raise ColdPrivilegeConnection("dedicated privilege SSH master did not become ready")
         owner = inspector.inspect_process(owner_pid)
         if owner is None or owner.pid != owner_pid or owner.uid != uid:
-            starter.stop(owner_pid)
             _cleanup_created_runtime(lease.paths, created)
             raise ColdPrivilegeConnection("dedicated privilege SSH master stopped before becoming ready")
+        if not math.isfinite(now) or now >= lease.deadline_monotonic:
+            _stop_and_cleanup_created_runtime(
+                starter=starter, owner=owner, paths=lease.paths, created=created
+            )
+            raise ColdPrivilegeConnection("privilege SSH connection expired while starting")
+        if now >= startup_deadline:
+            _stop_and_cleanup_created_runtime(
+                starter=starter, owner=owner, paths=lease.paths, created=created
+            )
+            raise ColdPrivilegeConnection("dedicated privilege SSH master did not become ready")
         try:
             bound = lease.bind_master(inspector=inspector, uid=uid, owner_pid=owner_pid)
         except (LookupError, PrivilegeSshError):
             sleep(0.05)
             continue
         if bound.owner is None:
-            starter.stop(owner_pid)
-            _cleanup_created_runtime(lease.paths, created)
+            _stop_and_cleanup_created_runtime(
+                starter=starter, owner=owner, paths=lease.paths, created=created
+            )
             raise ColdPrivilegeConnection("dedicated privilege SSH master lost its process identity")
         try:
             (ProcessMasterReaper() if reaper is None else reaper).arm(
@@ -822,8 +912,13 @@ def open_master(
                 starter=starter,
             )
         except Exception as error:
-            starter.stop(owner_pid)
-            _cleanup_bound_runtime(lease=bound, inspector=inspector, created=created)
+            _stop_and_cleanup_bound_runtime(
+                starter=starter,
+                owner=bound.owner,
+                lease=bound,
+                inspector=inspector,
+                created=created,
+            )
             raise ColdPrivilegeConnection("could not arm the finite privilege SSH connection") from error
         return bound
 
@@ -847,7 +942,8 @@ def stop_expired_master(
         return False
     if lease.owner is None:
         return False
-    starter.stop(lease.owner.pid)
+    if not starter.stop(lease.owner):
+        return False
     if created is not None:
         _cleanup_bound_runtime(lease=lease, inspector=inspector, created=created)
     return True

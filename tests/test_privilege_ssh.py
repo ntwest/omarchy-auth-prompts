@@ -71,8 +71,9 @@ class _SocketStarter:
         self.control.chmod(0o600)
         return os.getpid()
 
-    def stop(self, pid: int) -> None:
-        self.stopped.append(pid)
+    def stop(self, owner: module.ProcessEntry) -> bool:
+        self.stopped.append(owner.pid)
+        return True
 
 
 @dataclass
@@ -84,8 +85,9 @@ class _StalledStarter:
         self.calls.append((tuple(argv), dict(environment)))
         return os.getpid()
 
-    def stop(self, pid: int) -> None:
-        self.stopped.append(pid)
+    def stop(self, owner: module.ProcessEntry) -> bool:
+        self.stopped.append(owner.pid)
+        return True
 
 
 @dataclass
@@ -158,6 +160,14 @@ def _security_key_handle(tmp_path: Path) -> Path:
     from test_sshkey import ED25519_SK, write_sk
 
     return write_sk(tmp_path / "source-handle", ED25519_SK, 0x05)
+
+
+def _runtime_payload(path: Path, entry: module.RuntimeEntry) -> dict[str, str | int]:
+    return {
+        "path": str(path),
+        "device": entry.device,
+        "inode": entry.inode,
+    }
 
 
 def _lease(clock: _Clock) -> module.PrivilegeSshLease:
@@ -896,6 +906,112 @@ def test_runtime_rejects_a_mismatched_identity_before_retaining_any_runtime_file
         module.create_private_runtime(paths=paths, host=host, uid=os.getuid())
 
     assert not paths.root.exists()
+
+
+def test_subprocess_starter_refuses_to_terminate_a_reused_pid() -> None:
+    driver = """
+import os
+import sys
+
+sys.path.insert(0, sys.argv[1])
+import privilege_ssh as ssh
+
+ssh.SubprocessMasterStarter().stop(
+    ssh.ProcessEntry(pid=os.getpid(), start_time=-1, uid=os.getuid())
+)
+print("still alive")
+"""
+
+    completed = subprocess.run(
+        [sys.executable, "-I", "-c", driver, str(Path(__file__).parent.parent / "lib")],
+        check=False,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=3,
+    )
+
+    assert completed.returncode == 0, completed.stderr
+    assert completed.stdout == "still alive\n"
+
+
+def test_reaper_keeps_runtime_when_pidfd_cannot_bind_the_verified_master(tmp_path: Path) -> None:
+    runtime_parent = tmp_path / "runtime"
+    runtime_parent.mkdir(mode=0o700)
+    runtime_parent.chmod(0o700)
+    paths = module.PrivilegeSshPaths.for_runtime(runtime_parent / "privilege-master")
+    paths.root.mkdir(mode=0o700)
+    for path in (paths.config, paths.known_hosts, paths.identity):
+        path.write_bytes(b"fixture")
+        path.chmod(0o600)
+    listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    listener.bind(str(paths.control))
+    paths.control.chmod(0o600)
+    master = subprocess.Popen(["/usr/bin/sleep", "30"], stdin=subprocess.DEVNULL)
+    inspector = module.LocalRuntimeInspector()
+    try:
+        owner = inspector.inspect_process(master.pid)
+        assert owner is not None
+        control = inspector.inspect(paths.control)
+        created = module.CreatedRuntime(
+            root=inspector.inspect(paths.root),
+            files=tuple(
+                (path, inspector.inspect(path))
+                for path in (paths.config, paths.known_hosts, paths.identity)
+            ),
+        )
+        payload = {
+            "pid": owner.pid,
+            "start": owner.start_time,
+            "uid": owner.uid,
+            "deadline": time.monotonic() - 0.01,
+            "root": _runtime_payload(paths.root, created.root),
+            "files": [_runtime_payload(path, entry) for path, entry in created.files],
+            "control": {
+                "path": str(paths.control),
+                "device": control.device,
+                "inode": control.inode,
+            },
+        }
+        driver = """
+import json
+import os
+import sys
+
+sys.path.insert(0, sys.argv[1])
+import privilege_ssh as ssh
+
+def unavailable_pidfd(pid, flags=0):
+    raise OSError("pidfds unavailable")
+
+os.pidfd_open = unavailable_pidfd
+sys.argv = ["reaper", sys.argv[2]]
+exec(ssh._REAPER_PROGRAM, {"__name__": "__main__"})
+"""
+        completed = subprocess.run(
+            [
+                sys.executable,
+                "-I",
+                "-c",
+                driver,
+                str(Path(__file__).parent.parent / "lib"),
+                json.dumps(payload),
+            ],
+            check=False,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=3,
+        )
+
+        assert completed.returncode == 1
+        assert master.poll() is None
+        assert paths.root.exists()
+    finally:
+        listener.close()
+        if master.poll() is None:
+            master.kill()
+            master.wait(timeout=3)
 
 
 def test_runtime_creation_failure_removes_only_its_partial_runtime(
