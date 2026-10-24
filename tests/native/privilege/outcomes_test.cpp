@@ -18,8 +18,10 @@
 #include <limits>
 #include <optional>
 #include <poll.h>
+#include <sched.h>
 #include <string>
 #include <string_view>
+#include <sys/mount.h>
 #include <sys/poll.h>
 #include <sys/ptrace.h>
 #include <sys/stat.h>
@@ -225,6 +227,21 @@ template <typename Modifier>
     return rewrite_v3_record(path, [](std::array<unsigned char, 79U> &record) {
         std::fill(record.begin() + 26, record.begin() + 42, 0U);
     });
+}
+
+[[nodiscard]] auto establish_test_clock_synchronization() -> bool {
+    if (::unshare(CLONE_NEWNS) != 0 ||
+        ::mount(nullptr, "/", nullptr, MS_REC | MS_PRIVATE, nullptr) != 0 ||
+        ::mount("tmpfs", "/run", "tmpfs", MS_NOSUID | MS_NODEV, "mode=0755") != 0 ||
+        ::mkdir("/run/systemd", 0755) != 0 || ::mkdir("/run/systemd/timesync", 0755) != 0) {
+        return false;
+    }
+    const int marker =
+        ::open("/run/systemd/timesync/synchronized", O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    if (marker < 0) {
+        return false;
+    }
+    return ::close(marker) == 0;
 }
 
 [[nodiscard]] auto is_guest() -> bool {
@@ -876,6 +893,9 @@ enum class CrashStage { prepared, committed, executed };
     store->reset();
     if (!force_cross_boot_identity(retained_root / outcome_file_name(first)) ||
         !force_cross_boot_backward_clock(retained_root / outcome_file_name(second))) {
+        return false;
+    }
+    if (!establish_test_clock_synchronization()) {
         return false;
     }
     std::this_thread::sleep_for(std::chrono::milliseconds{5});
