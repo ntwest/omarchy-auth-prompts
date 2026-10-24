@@ -12,6 +12,7 @@
 #include <iostream>
 #include <memory>
 #include <string_view>
+#include <utility>
 
 namespace privilege = omarchy::privilege;
 
@@ -168,109 +169,118 @@ class FixtureObservationVerifier final : public privilege::SeatObservationVerifi
     };
 }
 
-[[nodiscard]] auto make_service(FixtureChallengeVerifier &challenge_verifier,
-                                FixtureLockSource &lock_source, FixtureIssuer &issuer)
-    -> privilege::Result<std::unique_ptr<privilege::SeatObservationSigningService>> {
-    return privilege::SeatObservationSigningService::create(policy(), challenge_verifier,
-                                                            lock_source, issuer);
+struct FixtureService final {
+    FixtureChallengeVerifier *challenge_verifier{};
+    FixtureLockSource *lock_source{};
+    FixtureIssuer *issuer{};
+    std::unique_ptr<privilege::SeatObservationSigningService> service;
+};
+
+[[nodiscard]] auto
+make_service(const privilege::SeatObservationSigningPolicy &signing_policy = policy())
+    -> privilege::Result<FixtureService> {
+    auto challenge_verifier = std::make_unique<FixtureChallengeVerifier>();
+    auto lock_source = std::make_unique<FixtureLockSource>();
+    auto issuer = std::make_unique<FixtureIssuer>();
+    FixtureChallengeVerifier *const challenge_verifier_view = challenge_verifier.get();
+    FixtureLockSource *const lock_source_view = lock_source.get();
+    FixtureIssuer *const issuer_view = issuer.get();
+    auto service = privilege::SeatObservationSigningService::create(
+        signing_policy, std::move(challenge_verifier), std::move(lock_source), std::move(issuer));
+    if (!service.has_value()) {
+        return std::unexpected{service.error()};
+    }
+    return FixtureService{
+        .challenge_verifier = challenge_verifier_view,
+        .lock_source = lock_source_view,
+        .issuer = issuer_view,
+        .service = std::move(*service),
+    };
 }
 
 [[nodiscard]] auto signs_only_a_verified_unlocked_challenge() -> bool {
-    FixtureChallengeVerifier challenge_verifier;
-    FixtureLockSource lock_source;
-    FixtureIssuer issuer;
-    const auto service = make_service(challenge_verifier, lock_source, issuer);
-    if (!service.has_value()) {
+    auto fixtures = make_service();
+    if (!fixtures.has_value()) {
         return false;
     }
-    const auto signed_observation = (*service)->sign(request());
-    const auto decoded = signed_observation.has_value()
-                             ? privilege::decode_seat_observation_record(issuer.last_record)
-                             : privilege::Result<privilege::SeatObservation>{
-                                   std::unexpected{privilege::Error::denied}};
+    const auto signed_observation = fixtures->service->sign(request());
+    const auto decoded =
+        signed_observation.has_value()
+            ? privilege::decode_seat_observation_record(fixtures->issuer->last_record)
+            : privilege::Result<privilege::SeatObservation>{
+                  std::unexpected{privilege::Error::denied}};
     return check(signed_observation.has_value(), "verified unlocked challenge is signed") &&
            check(signed_observation->signature == one_byte('z'), "issuer signature is returned") &&
-           check(issuer.calls == 1U, "issuer receives one canonical record") &&
-           check(lock_source.calls == 2U, "lock is checked before and after signing") &&
-           check(issuer.last_purpose ==
+           check(fixtures->issuer->calls == 1U, "issuer receives one canonical record") &&
+           check(fixtures->lock_source->calls == 2U, "lock is checked before and after signing") &&
+           check(fixtures->issuer->last_purpose ==
                      privilege::SeatObservationSignaturePurpose::seat_observation_v1,
                  "issuer receives dedicated observation purpose") &&
-           check(issuer.last_issuer.pinned_key == one_byte('s'), "issuer is enrolled seat") &&
+           check(fixtures->issuer->last_issuer.pinned_key == one_byte('s'),
+                 "issuer is enrolled seat") &&
            check(decoded.has_value() && decoded->context.request_id.value == id(std::byte{1}) &&
                      decoded->state == privilege::SeatObservationState::unlocked,
                  "canonical record binds verified unlocked challenge");
 }
 
 [[nodiscard]] auto rejects_untrusted_or_locked_inputs() -> bool {
-    FixtureChallengeVerifier challenge_verifier;
-    FixtureLockSource lock_source;
-    FixtureIssuer issuer;
-    const auto service = make_service(challenge_verifier, lock_source, issuer);
-    if (!service.has_value()) {
+    auto fixtures = make_service();
+    if (!fixtures.has_value()) {
         return false;
     }
-    challenge_verifier.reject = true;
-    const auto unverifiable = (*service)->sign(request());
-    challenge_verifier.reject = false;
-    lock_source.next_state = privilege::SeatObservationSeatLockState::locked;
-    const auto locked = (*service)->sign(request());
-    lock_source.next_state = privilege::SeatObservationSeatLockState::uncertain;
-    const auto uncertain = (*service)->sign(request());
-    lock_source.next_state = privilege::SeatObservationSeatLockState::unlocked;
+    fixtures->challenge_verifier->reject = true;
+    const auto unverifiable = fixtures->service->sign(request());
+    fixtures->challenge_verifier->reject = false;
+    fixtures->lock_source->next_state = privilege::SeatObservationSeatLockState::locked;
+    const auto locked = fixtures->service->sign(request());
+    fixtures->lock_source->next_state = privilege::SeatObservationSeatLockState::uncertain;
+    const auto uncertain = fixtures->service->sign(request());
+    fixtures->lock_source->next_state = privilege::SeatObservationSeatLockState::unlocked;
     auto wrong_route = request();
     wrong_route.challenge.context.route_id.value = id(std::byte{9});
-    const auto route = (*service)->sign(wrong_route);
+    const auto route = fixtures->service->sign(wrong_route);
     auto wrong_target = request();
     wrong_target.target_broker.pinned_key = one_byte('x');
-    const auto target = (*service)->sign(wrong_target);
+    const auto target = fixtures->service->sign(wrong_target);
     return check(!unverifiable.has_value() && !locked.has_value() && !uncertain.has_value() &&
                      !route.has_value() && !target.has_value(),
                  "untrusted, locked, uncertain, and mismatched inputs are refused") &&
-           check(issuer.calls == 0U, "refused inputs never reach root signer");
+           check(fixtures->issuer->calls == 0U, "refused inputs never reach root signer");
 }
 
 [[nodiscard]] auto consumes_a_challenge_once_and_hides_signature_on_lock_transition() -> bool {
-    FixtureChallengeVerifier challenge_verifier;
-    FixtureLockSource lock_source;
-    FixtureIssuer issuer;
-    const auto service = make_service(challenge_verifier, lock_source, issuer);
-    if (!service.has_value()) {
+    auto fixtures = make_service();
+    if (!fixtures.has_value()) {
         return false;
     }
-    issuer.change_lock = &lock_source;
-    const auto transitioned = (*service)->sign(request());
-    lock_source.next_state = privilege::SeatObservationSeatLockState::unlocked;
-    const auto replay = (*service)->sign(request());
+    fixtures->issuer->change_lock = fixtures->lock_source;
+    const auto transitioned = fixtures->service->sign(request());
+    fixtures->lock_source->next_state = privilege::SeatObservationSeatLockState::unlocked;
+    const auto replay = fixtures->service->sign(request());
     return check(!transitioned.has_value() && transitioned.error() == privilege::Error::denied,
                  "post-sign lock transition hides signature") &&
            check(!replay.has_value() && replay.error() == privilege::Error::denied,
                  "post-sign transition consumes challenge") &&
-           check(issuer.calls == 1U, "replay never signs twice");
+           check(fixtures->issuer->calls == 1U, "replay never signs twice");
 }
 
 [[nodiscard]] auto consumes_a_challenge_when_the_issuer_outcome_is_ambiguous() -> bool {
-    FixtureChallengeVerifier challenge_verifier;
-    FixtureLockSource lock_source;
-    FixtureIssuer issuer;
-    issuer.fail = true;
-    const auto service = make_service(challenge_verifier, lock_source, issuer);
-    if (!service.has_value()) {
+    auto fixtures = make_service();
+    if (!fixtures.has_value()) {
         return false;
     }
-    const auto failed = (*service)->sign(request());
-    issuer.fail = false;
-    const auto replay = (*service)->sign(request());
+    fixtures->issuer->fail = true;
+    const auto failed = fixtures->service->sign(request());
+    fixtures->issuer->fail = false;
+    const auto replay = fixtures->service->sign(request());
     return check(!failed.has_value() && failed.error() == privilege::Error::unavailable,
                  "an unavailable issuer result is refused") &&
            check(!replay.has_value() && replay.error() == privilege::Error::denied,
                  "an ambiguous issuer result still consumes the challenge") &&
-           check(issuer.calls == 1U, "an ambiguous issuer result is never retried");
+           check(fixtures->issuer->calls == 1U, "an ambiguous issuer result is never retried");
 }
 
 [[nodiscard]] auto target_clock_alone_bounds_the_fresh_signed_observation() -> bool {
-    FixtureChallengeVerifier challenge_verifier;
-    FixtureLockSource lock_source;
-    FixtureIssuer issuer;
     FixtureNonceSource nonces;
     FixtureClock target_clock;
     FixtureObservationVerifier observation_verifier;
@@ -280,8 +290,8 @@ class FixtureObservationVerifier final : public privilege::SeatObservationVerifi
     };
     const auto target = privilege::SeatObservationSession::create(
         target_policy, nonces, observation_verifier, target_clock);
-    const auto service = make_service(challenge_verifier, lock_source, issuer);
-    if (!target.has_value() || !service.has_value()) {
+    auto fixtures = make_service();
+    if (!target.has_value() || !fixtures.has_value()) {
         return false;
     }
     const auto issued = (*target)->begin(challenge().context);
@@ -290,8 +300,8 @@ class FixtureObservationVerifier final : public privilege::SeatObservationVerifi
     }
     auto target_request = request();
     target_request.challenge = *issued;
-    challenge_verifier.returned_challenge = *issued;
-    const auto signed_observation = (*service)->sign(target_request);
+    fixtures->challenge_verifier->returned_challenge = *issued;
+    const auto signed_observation = fixtures->service->sign(target_request);
     if (!signed_observation.has_value()) {
         return false;
     }
@@ -308,26 +318,25 @@ class FixtureObservationVerifier final : public privilege::SeatObservationVerifi
 }
 
 [[nodiscard]] auto rejects_invalid_policy_and_bounds_tombstones() -> bool {
-    FixtureChallengeVerifier challenge_verifier;
-    FixtureLockSource lock_source;
-    FixtureIssuer issuer;
     auto invalid = policy();
     invalid.maximum_tracked_challenges = 0U;
-    const auto invalid_service = privilege::SeatObservationSigningService::create(
-        invalid, challenge_verifier, lock_source, issuer);
+    const auto invalid_service = make_service(invalid);
     auto bounded = policy();
     bounded.maximum_tracked_challenges = 1U;
-    const auto service = privilege::SeatObservationSigningService::create(
-        bounded, challenge_verifier, lock_source, issuer);
-    if (!service.has_value()) {
+    auto fixtures = make_service(bounded);
+    if (!fixtures.has_value()) {
         return false;
     }
-    const auto first = (*service)->sign(request());
+    const auto first = fixtures->service->sign(request());
     auto next = request();
     next.challenge.context.request_id.value = id(std::byte{8});
-    challenge_verifier.returned_challenge = next.challenge;
-    const auto saturated = (*service)->sign(next);
+    fixtures->challenge_verifier->returned_challenge = next.challenge;
+    const auto saturated = fixtures->service->sign(next);
+    auto above_maximum = policy();
+    above_maximum.maximum_tracked_challenges = 1'025U;
+    const auto oversized_service = make_service(above_maximum);
     return check(!invalid_service.has_value(), "invalid signer policy is refused") &&
+           check(!oversized_service.has_value(), "oversized signer policy is refused") &&
            check(first.has_value(), "first challenge uses bounded tombstone") &&
            check(!saturated.has_value() && saturated.error() == privilege::Error::denied,
                  "tombstone capacity refuses a second challenge");

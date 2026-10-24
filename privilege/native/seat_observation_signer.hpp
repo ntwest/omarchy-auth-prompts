@@ -58,7 +58,8 @@ class SeatObservationIssuer {
 };
 
 // One root service instance signs observations for exactly one enrolled target/seat route.
-// `maximum_tracked_challenges` bounds immutable one-use nonce tombstones for its lifetime.
+// `maximum_tracked_challenges` bounds immutable one-use nonce tombstones for its lifetime and
+// may not exceed the service's fixed implementation maximum.
 struct SeatObservationSigningPolicy final {
     RouteId route_id;
     MachineIdentity target_broker;
@@ -85,18 +86,20 @@ class SeatObservationSigningService final {
     auto operator=(SeatObservationSigningService &&) -> SeatObservationSigningService & = delete;
     ~SeatObservationSigningService() = default;
 
-    [[nodiscard]] static auto create(SeatObservationSigningPolicy policy,
-                                     SeatObservationChallengeVerifier &challenge_verifier,
-                                     SeatObservationSeatLockSource &lock_source,
-                                     SeatObservationIssuer &issuer)
+    [[nodiscard]] static auto
+    create(SeatObservationSigningPolicy policy,
+           std::unique_ptr<SeatObservationChallengeVerifier> challenge_verifier,
+           std::unique_ptr<SeatObservationSeatLockSource> lock_source,
+           std::unique_ptr<SeatObservationIssuer> issuer)
         -> Result<std::unique_ptr<SeatObservationSigningService>>;
 
-    SeatObservationSigningService(SeatObservationSigningPolicy policy,
-                                  SeatObservationChallengeVerifier &challenge_verifier,
-                                  SeatObservationSeatLockSource &lock_source,
-                                  SeatObservationIssuer &issuer, ConstructionToken) noexcept
-        : policy_{std::move(policy)}, challenge_verifier_{challenge_verifier},
-          lock_source_{lock_source}, issuer_{issuer} {}
+    SeatObservationSigningService(
+        SeatObservationSigningPolicy policy,
+        std::unique_ptr<SeatObservationChallengeVerifier> challenge_verifier,
+        std::unique_ptr<SeatObservationSeatLockSource> lock_source,
+        std::unique_ptr<SeatObservationIssuer> issuer, ConstructionToken) noexcept
+        : policy_{std::move(policy)}, challenge_verifier_{std::move(challenge_verifier)},
+          lock_source_{std::move(lock_source)}, issuer_{std::move(issuer)} {}
 
     // A locked, uncertain, missing, malformed, mismatched, or reused challenge is refused.
     // A transition away from unlocked after signing consumes the challenge but returns no
@@ -114,9 +117,9 @@ class SeatObservationSigningService final {
         -> std::array<std::byte, 56>;
 
     SeatObservationSigningPolicy policy_;
-    SeatObservationChallengeVerifier &challenge_verifier_;
-    SeatObservationSeatLockSource &lock_source_;
-    SeatObservationIssuer &issuer_;
+    std::unique_ptr<SeatObservationChallengeVerifier> challenge_verifier_;
+    std::unique_ptr<SeatObservationSeatLockSource> lock_source_;
+    std::unique_ptr<SeatObservationIssuer> issuer_;
     std::mutex mutex_;
     std::set<std::array<std::byte, 56>> consumed_challenges_;
 };

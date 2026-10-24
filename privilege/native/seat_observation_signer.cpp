@@ -18,6 +18,7 @@ namespace {
 constexpr std::size_t seat_boot_identity_bytes{32U};
 constexpr std::size_t maximum_seat_broker_bytes{512U};
 constexpr std::size_t maximum_target_broker_bytes{512U};
+constexpr std::size_t maximum_tracked_challenges{1'024U};
 
 template <std::size_t Size>
 [[nodiscard]] auto nonzero(const std::array<std::byte, Size> &value) noexcept -> bool {
@@ -55,25 +56,28 @@ template <std::size_t Size>
            !policy.seat_broker.pinned_key.empty() &&
            policy.seat_broker.pinned_key.size() <= maximum_seat_broker_bytes &&
            policy.seat_boot_identity.value.size() == seat_boot_identity_bytes &&
-           policy.maximum_tracked_challenges > 0U;
+           policy.maximum_tracked_challenges > 0U &&
+           policy.maximum_tracked_challenges <= maximum_tracked_challenges;
 }
 
 } // namespace
 
-auto SeatObservationSigningService::create(SeatObservationSigningPolicy policy,
-                                           SeatObservationChallengeVerifier &challenge_verifier,
-                                           SeatObservationSeatLockSource &lock_source,
-                                           SeatObservationIssuer &issuer)
+auto SeatObservationSigningService::create(
+    SeatObservationSigningPolicy policy,
+    std::unique_ptr<SeatObservationChallengeVerifier> challenge_verifier,
+    std::unique_ptr<SeatObservationSeatLockSource> lock_source,
+    std::unique_ptr<SeatObservationIssuer> issuer)
     -> Result<std::unique_ptr<SeatObservationSigningService>> {
-    if (!valid_policy(policy)) {
+    if (!valid_policy(policy) || !challenge_verifier || !lock_source || !issuer) {
         return std::unexpected{Error::invalid_input};
     }
     return std::make_unique<SeatObservationSigningService>(
-        std::move(policy), challenge_verifier, lock_source, issuer, ConstructionToken{});
+        std::move(policy), std::move(challenge_verifier), std::move(lock_source), std::move(issuer),
+        ConstructionToken{});
 }
 
 auto SeatObservationSigningService::lock_is_unlocked() const -> Result<void> {
-    const auto state = lock_source_.state();
+    const auto state = lock_source_->state();
     if (!state.has_value()) {
         return std::unexpected{state.error()};
     }
@@ -112,7 +116,7 @@ auto SeatObservationSigningService::nonce_key(const SeatFreshnessChallenge &chal
 
 auto SeatObservationSigningService::sign(const SeatObservationSigningRequest &request)
     -> Result<SignedSeatObservation> {
-    const auto verified = challenge_verifier_.verify(request);
+    const auto verified = challenge_verifier_->verify(request);
     if (!verified.has_value()) {
         return std::unexpected{verified.error()};
     }
@@ -144,8 +148,8 @@ auto SeatObservationSigningService::sign(const SeatObservationSigningRequest &re
     if (!record.has_value()) {
         return std::unexpected{record.error()};
     }
-    const auto signature = issuer_.sign(SeatObservationSignaturePurpose::seat_observation_v1,
-                                        policy_.seat_broker, *record);
+    const auto signature = issuer_->sign(SeatObservationSignaturePurpose::seat_observation_v1,
+                                         policy_.seat_broker, *record);
     if (!signature.has_value() || signature->empty()) {
         return std::unexpected{signature.has_value() ? Error::unavailable : signature.error()};
     }
