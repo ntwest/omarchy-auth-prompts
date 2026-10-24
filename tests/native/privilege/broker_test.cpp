@@ -3,13 +3,21 @@
 
 #include <chrono>
 #include <cstddef>
+#include <expected>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <string>
 #include <string_view>
+#include <sys/mount.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
 #include <system_error>
 #include <utility>
 #include <variant>
+
+#include <sched.h>
+#include <unistd.h>
 
 namespace privilege = omarchy::privilege;
 
@@ -149,6 +157,110 @@ namespace {
         R"json({"version":1,"boot_identity":"boot","profile":"profile-v1","policy_generation":1,"limits":{"maximum_route_seconds":600,"maximum_approval_seconds":120,"maximum_pending_jobs_per_uid":16,"maximum_active_routes_per_uid":8},"routes":[{"id":"01000000000000000000000000000000","requester":"requester-host","target":"target-host","seat":"seat-host","requester_broker":"requester-broker","target_broker":"target-broker","seat_broker":"seat-broker","selected_key":"SHA256:fixture-0406","allowed_keys":["SHA256:fixture-0406","SHA256:fixture-0407"],"caller_uids":[1000],"administrator_uids":[1000],"route_seconds":600}]})json");
 }
 
+[[nodiscard]] auto write_text_file(const std::filesystem::path &path,
+                                   const std::string_view contents) -> bool {
+    std::ofstream output{path};
+    output << contents;
+    return output.good();
+}
+
+[[nodiscard]] auto write_namespace_mapping(const char *const path, const unsigned long identifier)
+    -> bool {
+    return write_text_file(path, "0 " + std::to_string(identifier) + " 1\n");
+}
+
+[[nodiscard]] auto enter_isolated_root(const std::filesystem::path &root) -> bool {
+    const unsigned long uid = ::getuid();
+    const unsigned long gid = ::getgid();
+    if (::unshare(CLONE_NEWUSER) != 0 || !write_text_file("/proc/self/setgroups", "deny\n") ||
+        !write_namespace_mapping("/proc/self/uid_map", uid) ||
+        !write_namespace_mapping("/proc/self/gid_map", gid) || ::unshare(CLONE_NEWNS) != 0 ||
+        ::mount(nullptr, "/", nullptr, MS_REC | MS_PRIVATE, nullptr) != 0 ||
+        ::mount("tmpfs", root.c_str(), "tmpfs", MS_NOSUID | MS_NODEV, "mode=0755") != 0) {
+        return false;
+    }
+    const std::filesystem::path bin = root / "bin";
+    const std::filesystem::path dev = root / "dev";
+    const std::filesystem::path null_device = dev / "null";
+    const std::filesystem::path lib64 = root / "lib64";
+    const std::filesystem::path usr = root / "usr";
+    const std::filesystem::path usr_lib = usr / "lib";
+    const std::filesystem::path helper_directory = usr / "libexec/omarchy-privilege";
+    std::error_code error;
+    std::filesystem::create_directories(helper_directory, error);
+    std::filesystem::create_directory(dev, error);
+    const bool setup_failed =
+        error || !std::filesystem::create_directory(bin, error) || error ||
+        !std::filesystem::create_directory(usr_lib, error) || error ||
+        !write_text_file(null_device, "") || ::symlink("usr/lib", lib64.c_str()) != 0 ||
+        ::mount("/usr/bin", bin.c_str(), nullptr, MS_BIND, nullptr) != 0 ||
+        ::mount("/usr/lib", usr_lib.c_str(), nullptr, MS_BIND, nullptr) != 0 ||
+        ::mount("/dev/null", null_device.c_str(), nullptr, MS_BIND, nullptr) != 0 ||
+        ::chroot(root.c_str()) != 0 || ::chdir("/") != 0;
+    return !setup_failed;
+}
+
+[[nodiscard]] auto isolated_file_and_verifier_fixture() -> bool {
+    const std::filesystem::path root =
+        std::filesystem::current_path() / ("broker-isolated-fixture-" + std::to_string(::getpid()));
+    std::error_code create_error;
+    if (!std::filesystem::create_directory(root, create_error) || create_error) {
+        return false;
+    }
+    const bool no_backup = write_text_file(root / ".nobackup", "");
+    const int child = no_backup ? ::fork() : -1;
+    if (child == 0) {
+        if (!enter_isolated_root(root)) {
+            _exit(1);
+        }
+        constexpr std::string_view valid_policy =
+            R"json({"version":1,"boot_identity":"boot","profile":"profile-v1","policy_generation":1,"limits":{"maximum_route_seconds":600,"maximum_approval_seconds":120,"maximum_pending_jobs_per_uid":16,"maximum_active_routes_per_uid":8},"routes":[{"id":"01000000000000000000000000000000","requester":"requester-host","target":"target-host","seat":"seat-host","requester_broker":"requester-broker","target_broker":"target-broker","seat_broker":"seat-broker","selected_key":"SHA256:fixture-0406","allowed_keys":["SHA256:fixture-0406","SHA256:fixture-0407"],"caller_uids":[1000],"administrator_uids":[1000],"route_seconds":600}]})json";
+        const bool fixture_files = write_text_file("/policy.json", valid_policy) &&
+                                   ::chmod("/policy.json", 0644) == 0 &&
+                                   write_text_file("/writable.json", valid_policy) &&
+                                   ::chmod("/writable.json", 0666) == 0 &&
+                                   ::symlink("/policy.json", "/leaf-link.json") == 0 &&
+                                   ::mkdir("/policy-directory", 0700) == 0 &&
+                                   write_text_file("/policy-directory/policy.json", valid_policy) &&
+                                   ::symlink("/policy-directory", "/directory-link") == 0;
+        const bool policy_safe =
+            fixture_files && privilege::RootPolicy::load_root_owned("/policy.json").has_value() &&
+            !privilege::RootPolicy::load_root_owned("/writable.json").has_value() &&
+            !privilege::RootPolicy::load_root_owned("/leaf-link.json").has_value() &&
+            !privilege::RootPolicy::load_root_owned("/directory-link/policy.json").has_value();
+        constexpr std::string_view helper =
+            "#!/bin/sh\n/bin/cat >/dev/null\ni=0\nwhile [ \"$i\" -lt 8 ]; do\n"
+            "  /bin/sleep 1\n  printf x\n  i=$((i + 1))\ndone\n";
+        const bool helper_ready =
+            write_text_file("/usr/libexec/omarchy-privilege/privilege-verify", helper) &&
+            ::chmod("/usr/libexec/omarchy-privilege/privilege-verify", 0755) == 0;
+        const auto policy = privilege::RootPolicy::create(configuration());
+        const privilege::RouteEnrollment *const route =
+            policy.has_value() ? policy->find_route(route_id(std::byte{0x01})) : nullptr;
+        privilege::OriginAttestation attestation;
+        attestation.route_id = route_id(std::byte{0x01});
+        attestation.requester_caller = {.uid = 1'000U, .pid = 1, .start_identity = 1U};
+        attestation.invocation_digest = {.value = bytes("digest")};
+        attestation.requester_broker = identity("requester-broker");
+        attestation.signature = bytes("signature");
+        const privilege::Nonce nonce;
+        const privilege::ChallengeDigest digest{.value = bytes("digest")};
+        const auto started = std::chrono::steady_clock::now();
+        const auto verified =
+            helper_ready && route != nullptr
+                ? privilege::verify_origin_attestation(attestation, *route, nonce, digest)
+                : privilege::Result<void>{std::unexpected{privilege::Error::unavailable}};
+        const auto elapsed = std::chrono::steady_clock::now() - started;
+        const bool deadline_bounded = !verified.has_value() && elapsed < std::chrono::seconds{6};
+        _exit(policy_safe && deadline_bounded ? 0 : 1);
+    }
+    int status{};
+    const bool waited = child > 0 && ::waitpid(child, &status, 0) == child;
+    std::error_code remove_error;
+    std::filesystem::remove_all(root, remove_error);
+    return waited && status == 0 && !remove_error;
+}
+
 [[nodiscard]] auto policy_parser_and_secure_file_admission() -> bool {
     const auto parsed = privilege::parse_root_policy_document(policy_text());
     const auto duplicate = privilege::parse_root_policy_document(
@@ -172,7 +284,9 @@ namespace {
            check(!template_policy.has_value(), "template policy refused") &&
            check(!unknown_field.has_value(), "unknown policy field refused") &&
            check(!excessive_duration.has_value(), "raw duration cap enforced before conversion") &&
-           check(!untrusted.has_value(), "non-root policy file refused");
+           check(!untrusted.has_value(), "non-root policy file refused") &&
+           check(isolated_file_and_verifier_fixture(),
+                 "root-owned writable and symlink policy paths and verifier trickle refused");
 }
 
 [[nodiscard]] auto origin_and_commit_ordering() -> bool {

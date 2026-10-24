@@ -15,6 +15,7 @@
 #include <initializer_list>
 #include <limits>
 #include <mutex>
+#include <optional>
 #include <spawn.h>
 #include <string>
 #include <string_view>
@@ -409,28 +410,91 @@ auto write_all(const int descriptor, const ByteView contents) -> bool {
     return true;
 }
 
-auto read_all(const int descriptor) -> Result<Bytes> {
-    Bytes contents;
-    std::array<std::byte, 4096> buffer{};
+using MonotonicClock = std::chrono::steady_clock;
+
+[[nodiscard]] auto milliseconds_until(const MonotonicClock::time_point deadline)
+    -> std::optional<int> {
+    const auto remaining = deadline - MonotonicClock::now();
+    if (remaining <= MonotonicClock::duration::zero()) {
+        return std::nullopt;
+    }
+    const auto rounded = std::chrono::ceil<std::chrono::milliseconds>(remaining);
+    if (rounded.count() > std::numeric_limits<int>::max()) {
+        return std::numeric_limits<int>::max();
+    }
+    return static_cast<int>(rounded.count());
+}
+
+[[nodiscard]] auto wait_for_descriptor(const int descriptor, const short events,
+                                       const MonotonicClock::time_point deadline) -> bool {
     for (;;) {
-        pollfd ready{.fd = descriptor, .events = POLLIN, .revents = 0};
-        const int polled = ::poll(&ready, 1U, 5'000);
+        const auto timeout = milliseconds_until(deadline);
+        if (!timeout.has_value()) {
+            return false;
+        }
+        pollfd ready{.fd = descriptor, .events = events, .revents = 0};
+        const int polled = ::poll(&ready, 1U, *timeout);
         if (polled < 0 && errno == EINTR) {
             continue;
         }
-        if (polled <= 0) {
+        return polled > 0;
+    }
+}
+
+[[nodiscard]] auto reap_child_until(const int child, const MonotonicClock::time_point deadline)
+    -> std::optional<int> {
+    for (;;) {
+        int status{};
+        constexpr int do_not_block = 1; // Linux WNOHANG ABI value.
+        const int waited = ::waitpid(child, &status, do_not_block);
+        if (waited == child) {
+            return status;
+        }
+        if (waited < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return std::nullopt;
+        }
+        const auto timeout = milliseconds_until(deadline);
+        if (!timeout.has_value()) {
+            return std::nullopt;
+        }
+        const int paused = ::poll(nullptr, 0U, *timeout);
+        if (paused < 0 && errno != EINTR) {
+            return std::nullopt;
+        }
+    }
+}
+
+auto terminate_and_reap(const int child) -> void {
+    constexpr auto cleanup_timeout = std::chrono::milliseconds{250};
+    constexpr int kill_signal = 9;
+    (void)::syscall(SYS_kill, child, kill_signal);
+    (void)reap_child_until(child, MonotonicClock::now() + cleanup_timeout);
+}
+
+auto read_all(const int descriptor, const MonotonicClock::time_point deadline) -> Result<Bytes> {
+    constexpr std::size_t maximum_response_bytes = Limits::maximum_frame_bytes + 8'192U;
+    Bytes contents;
+    std::array<std::byte, 4096> buffer{};
+    for (;;) {
+        if (!wait_for_descriptor(descriptor, POLLIN, deadline)) {
             return std::unexpected{Error::unavailable};
         }
         const auto count = ::read(descriptor, buffer.data(), buffer.size());
         if (count < 0 && errno == EINTR) {
             continue;
         }
-        if (count < 0 || contents.size() + static_cast<std::size_t>(count) >
-                             Limits::maximum_frame_bytes + 8'192U) {
+        if (count < 0) {
             return std::unexpected{Error::unavailable};
         }
         if (count == 0) {
             return contents;
+        }
+        const auto read_size = static_cast<std::size_t>(count);
+        if (read_size > maximum_response_bytes - contents.size()) {
+            return std::unexpected{Error::unavailable};
         }
         contents.insert(contents.end(), buffer.begin(),
                         buffer.begin() + static_cast<std::ptrdiff_t>(count));
@@ -497,6 +561,8 @@ auto secure_root_ancestors(const std::filesystem::path &path) -> bool {
 auto verify_broker_signature(const ByteView key, const ByteView record, const ByteView signature)
     -> Result<void> {
     constexpr char helper[] = "/usr/libexec/omarchy-privilege/privilege-verify";
+    constexpr auto verifier_timeout = std::chrono::seconds{5};
+    const auto deadline = MonotonicClock::now() + verifier_timeout;
     std::array<int, 2> input{};
     std::array<int, 2> output{};
     if (::pipe2(input.data(), O_CLOEXEC) != 0) {
@@ -544,15 +610,14 @@ auto verify_broker_signature(const ByteView key, const ByteView record, const By
     const bool sent = complete && write_all(input[1], request);
     (void)::close(input[1]);
     const auto response =
-        sent ? read_all(output[0]) : Result<Bytes>{std::unexpected{Error::unavailable}};
+        sent ? read_all(output[0], deadline) : Result<Bytes>{std::unexpected{Error::unavailable}};
     (void)::close(output[0]);
-    if (!response.has_value()) {
-        constexpr int kill_signal = 9;
-        (void)::syscall(SYS_kill, child, kill_signal);
+    const auto status = response.has_value() ? reap_child_until(child, deadline) : std::nullopt;
+    if (!response.has_value() || !status.has_value()) {
+        terminate_and_reap(child);
+        return std::unexpected{Error::denied};
     }
-    int status{};
-    (void)::waitpid(child, &status, 0);
-    if (!response.has_value() || status != 0 || !response_matches(*response, key, record)) {
+    if (*status != 0 || !response_matches(*response, key, record)) {
         return std::unexpected{Error::denied};
     }
     return {};
