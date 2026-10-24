@@ -7,6 +7,7 @@
 #include "status_runtime.hpp"
 #endif
 
+#include <chrono>
 #include <filesystem>
 #include <memory>
 #include <sys/types.h>
@@ -66,6 +67,9 @@ class BrokerStatusServer final {
     explicit BrokerStatusServer(std::unique_ptr<Impl> impl);
 
     [[nodiscard]] auto accept_client() -> Result<void>;
+    // Returns unavailable when no client arrives by the bounded deadline. The listener is
+    // nonblocking, so a client that disconnects before acceptance cannot hold the event loop.
+    [[nodiscard]] auto accept_client_for(std::chrono::milliseconds timeout) -> Result<void>;
     [[nodiscard]] auto serve_request() -> Result<void>;
     [[nodiscard]] auto has_client() const noexcept -> bool;
 

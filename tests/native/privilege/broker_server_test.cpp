@@ -1427,6 +1427,42 @@ class EnabledStatusRuntimeFixture final {
                  "next client gets canonical reply");
 }
 
+[[nodiscard]] auto bounded_accept_does_not_wait_for_an_absent_client() -> bool {
+    const TemporaryDirectory directory;
+    const auto endpoint = endpoint_for(directory);
+    const auto server = privilege::BrokerStatusServer::create(endpoint);
+    if (!check(directory.valid() && server.has_value(), "bounded accept fixture creates")) {
+        return false;
+    }
+    const auto start = std::chrono::steady_clock::now();
+    const auto direct_absent = (*server)->accept_client();
+    const auto absent = (*server)->accept_client_for(std::chrono::milliseconds{20});
+    const auto elapsed = std::chrono::steady_clock::now() - start;
+    Descriptor closed = connect_client(endpoint.path);
+    if (!check(closed.get() >= 0, "closed client fixture connects")) {
+        return false;
+    }
+    closed.reset();
+    const auto closed_start = std::chrono::steady_clock::now();
+    const auto closed_result = (*server)->accept_client_for(std::chrono::milliseconds{20});
+    const auto closed_elapsed = std::chrono::steady_clock::now() - closed_start;
+    if (closed_result.has_value() && (*server)->serve_request().has_value()) {
+        return false;
+    }
+    const Descriptor client = connect_client(endpoint.path);
+    return check(!direct_absent.has_value() &&
+                     direct_absent.error() == privilege::Error::unavailable &&
+                     !absent.has_value() && absent.error() == privilege::Error::unavailable &&
+                     (closed_result.has_value() ||
+                      closed_result.error() == privilege::Error::unavailable) &&
+                     elapsed < std::chrono::milliseconds{500} &&
+                     closed_elapsed < std::chrono::milliseconds{500} && !(*server)->has_client(),
+                 "bounded accept returns when no client arrives") &&
+           check(client.get() >= 0 &&
+                     (*server)->accept_client_for(std::chrono::milliseconds{20}).has_value(),
+                 "bounded accept receives a later client");
+}
+
 [[nodiscard]] auto unread_client_cannot_block_response() -> bool {
     const TemporaryDirectory directory;
     const auto endpoint = endpoint_for(directory);
@@ -1475,6 +1511,8 @@ auto main() -> int {
         preexisting_target_is_refused() && writable_socket_parent_is_refused() &&
         bound_socket_is_removed_for_restart() && post_bind_failure_removes_socket() &&
         silent_client_cannot_block_next_accept() && delayed_first_packet_is_served() &&
-        empty_probe_does_not_delay_next_client() && unread_client_cannot_block_response();
+        empty_probe_does_not_delay_next_client() &&
+        bounded_accept_does_not_wait_for_an_absent_client() &&
+        unread_client_cannot_block_response();
     return passed ? 0 : 1;
 }

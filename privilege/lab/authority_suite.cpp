@@ -985,8 +985,12 @@ class RequesterProofSocketClient final {
         std::ranges::copy(std::string_view{socket_path}, address.sun_path);
         // INVARIANT: the fixed fixture socket path fits the zero-initialized sockaddr_un.
         const auto *const socket_address = reinterpret_cast<const sockaddr *>(&address);
-        if (!client.valid() || ::connect(client.get(), socket_address, sizeof(address)) != 0 ||
-            !exchange(client.get(), *first, reply_pipe.get())) {
+        if (!client.valid() || ::connect(client.get(), socket_address, sizeof(address)) != 0) {
+            std::cerr << "requester proof rpc child stage=connect errno=" << errno << '\n';
+            _exit(1);
+        }
+        if (!exchange(client.get(), *first, reply_pipe.get())) {
+            std::cerr << "requester proof rpc child stage=first_exchange errno=" << errno << '\n';
             _exit(1);
         }
         while (true) {
@@ -2878,9 +2882,8 @@ class FixedBrokerAvailability final {
         }
     }
     for (unsigned int attempt{}; attempt < 1000U; ++attempt) {
-        const auto accepted = server.accept_client();
+        const auto accepted = server.accept_client_for(std::chrono::milliseconds{10});
         if (!accepted.has_value()) {
-            std::this_thread::sleep_for(std::chrono::milliseconds{10});
             continue;
         }
         const auto handled = server.serve_request();
@@ -2891,6 +2894,7 @@ class FixedBrokerAvailability final {
             return false;
         }
     }
+    std::cerr << "authority rpc stage=accept_timeout\n";
     return false;
 }
 

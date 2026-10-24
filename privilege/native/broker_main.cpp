@@ -4,6 +4,7 @@
 #include "types.hpp"
 
 #include <cerrno>
+#include <chrono>
 #include <fcntl.h>
 #include <grp.h>
 #include <sys/stat.h>
@@ -85,7 +86,11 @@ auto main() -> int {
         return 1;
     }
     for (;;) {
-        if (!(*server)->accept_client().has_value()) {
+        const auto accepted = (*server)->accept_client_for(std::chrono::seconds{1});
+        if (!accepted.has_value()) {
+            if (accepted.error() == omarchy::privilege::Error::unavailable) {
+                continue;
+            }
             return 1;
         }
         while ((*server)->serve_request().has_value()) {

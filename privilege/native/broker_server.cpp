@@ -772,7 +772,7 @@ auto BrokerStatusServer::create(const BrokerSocketEndpoint &endpoint)
     if (::lstat(endpoint.path.c_str(), &existing) == 0 || errno != ENOENT) {
         return std::unexpected{Error::denied};
     }
-    Descriptor listener{::socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0)};
+    Descriptor listener{::socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | SOCK_NONBLOCK, 0)};
     if (!listener.valid()) {
         return std::unexpected{Error::unavailable};
     }
@@ -884,7 +884,9 @@ auto BrokerStatusServer::accept_client() -> Result<void> {
     const int accepted =
         ::accept4(impl_->listener.get(), nullptr, nullptr, SOCK_CLOEXEC | SOCK_NONBLOCK);
     if (accepted < 0) {
-        return std::unexpected{errno == EINTR ? Error::unavailable : Error::denied};
+        return std::unexpected{errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK
+                                   ? Error::unavailable
+                                   : Error::denied};
     }
     Descriptor candidate{accepted};
     if (!KernelPeer::enable_capture(candidate.get()).has_value()) {
@@ -892,6 +894,39 @@ auto BrokerStatusServer::accept_client() -> Result<void> {
     }
     impl_->client = std::move(candidate);
     return {};
+}
+
+auto BrokerStatusServer::accept_client_for(const std::chrono::milliseconds timeout)
+    -> Result<void> {
+    if (timeout < std::chrono::milliseconds::zero() || timeout > std::chrono::minutes{1} ||
+        impl_->client.valid()) {
+        return std::unexpected{Error::invalid_input};
+    }
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    for (;;) {
+        const auto now = std::chrono::steady_clock::now();
+        if (now > deadline) {
+            return std::unexpected{Error::unavailable};
+        }
+        const auto remaining =
+            std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now);
+        pollfd pending{.fd = impl_->listener.get(), .events = POLLIN, .revents = 0};
+        const int ready = ::poll(&pending, 1, static_cast<int>(remaining.count()) + 1);
+        if (ready > 0) {
+            if ((static_cast<unsigned int>(pending.revents) & static_cast<unsigned int>(POLLIN)) ==
+                0U) {
+                return std::unexpected{Error::unavailable};
+            }
+            const auto accepted = accept_client();
+            if (!accepted.has_value() && accepted.error() == Error::unavailable) {
+                continue;
+            }
+            return accepted;
+        }
+        if (ready == 0 || errno != EINTR) {
+            return std::unexpected{Error::unavailable};
+        }
+    }
 }
 
 auto BrokerStatusServer::serve_request() -> Result<void> {
