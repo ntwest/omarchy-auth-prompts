@@ -88,16 +88,16 @@ def test_broker_report_schema_requires_every_native_claim(tmp_path: Path) -> Non
 def test_broker_report_refuses_a_pass_label_without_native_success(
     tmp_path: Path,
 ) -> None:
-    """A false check cannot be promoted into an unobserved broker proof pass."""
+    """A forged all-true report cannot stand in for native relay evidence."""
     report_path = tmp_path / "broker.json"
-    failed = dict.fromkeys(BROKER_CHECKS, False)
-    _write_failed_broker_report(report_path, failed)
+    forged = dict.fromkeys(BROKER_CHECKS, True)
+    _write_failed_broker_report(report_path, forged)
     contents = json.loads(report_path.read_text())
     contents["passed"] = True
     contents["events"][0]["outcome"] = "passed"
     report_path.write_text(json.dumps(contents))
 
-    with pytest.raises(ValidationError, match="inconsistent"):
+    with pytest.raises(ValidationError, match="broker native proof is unavailable"):
         PrivilegeVM(BrokerTransport(report_path)).run_suite("broker")
 
 

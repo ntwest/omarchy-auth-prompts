@@ -834,6 +834,8 @@ def _read_report(path: Path, suite: str) -> LabReport:
         and evidence["previous_boot_identity"] == evidence["current_boot_identity"]
     ):
         raise ValidationError("guest reboot evidence has identical boot identities")
+    if suite == "broker" and report_passed:
+        raise ValidationError("broker native proof is unavailable")
     events = tuple(_event(value) for value in events_value)
     if suite != "bootstrap" and (
         len(events) != 1
