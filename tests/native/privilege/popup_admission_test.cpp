@@ -37,10 +37,13 @@ template <std::size_t Size>
     return result;
 }
 
+[[nodiscard]] auto fingerprint() -> privilege::Bytes;
+
 [[nodiscard]] auto admission() -> privilege::PopupAdmission {
     privilege::PopupAdmission result{};
     result.request_id.value = filled<16U>(std::byte{1});
     result.request_key = bytes("0123456789abcdef0123456789abcdef");
+    result.target_challenge_digest.value = privilege::Bytes(32U, std::byte{9});
     result.displayed_card_digest.value = privilege::Bytes(32U, std::byte{2});
     result.reply_socket_address = {
         std::byte{}, std::byte{'r'}, std::byte{'e'}, std::byte{'p'}, std::byte{'l'}, std::byte{'y'},
@@ -53,7 +56,7 @@ template <std::size_t Size>
     result.issuer_broker.pinned_key = bytes("issuer");
     result.issuer_boot_identity.value = privilege::Bytes(32U, std::byte{3});
     result.approval_seat.pinned_key = bytes("seat");
-    result.selected_key.value = bytes("0406");
+    result.selected_key.value = fingerprint();
     result.one_use_nonce.value = filled<32U>(std::byte{4});
     return result;
 }
@@ -64,6 +67,12 @@ template <std::size_t Size>
     for (std::size_t index{}; index < prefix.size(); ++index) {
         result[index] = static_cast<std::byte>(static_cast<unsigned char>(prefix[index]));
     }
+    return result;
+}
+
+[[nodiscard]] auto alternate_fingerprint() -> privilege::Bytes {
+    auto result = fingerprint();
+    std::ranges::fill(result.begin() + 7, result.end(), std::byte{'B'});
     return result;
 }
 
@@ -103,6 +112,7 @@ template <std::size_t Size>
     return {
         .request_id = value.request_id,
         .request_key = value.request_key,
+        .target_challenge_digest = value.target_challenge_digest,
         .displayed_card = displayed_card,
         .reply_socket_address = value.reply_socket_address,
         .reply_server_uid = value.reply_server_uid,
@@ -151,6 +161,20 @@ class FixtureVerifier final : public privilege::PopupAdmissionVerifier {
     mutable unsigned int calls_{};
     mutable FixtureClock *advance_clock_{};
     std::chrono::nanoseconds advance_by_{};
+};
+
+class FixtureKeyResolver final : public privilege::PopupAdmissionKeyResolver {
+  public:
+    [[nodiscard]] auto resolve_displayed_key(const privilege::ByteView key_label) const
+        -> privilege::Result<privilege::HardwareKeyFingerprint> override {
+        if (std::ranges::equal(key_label, bytes("0406"))) {
+            return privilege::HardwareKeyFingerprint{.value = fingerprint()};
+        }
+        if (std::ranges::equal(key_label, bytes("0407"))) {
+            return privilege::HardwareKeyFingerprint{.value = alternate_fingerprint()};
+        }
+        return std::unexpected{privilege::Error::denied};
+    }
 };
 
 [[nodiscard]] auto canonical_record_refuses_changed_bindings() -> bool {
@@ -207,6 +231,15 @@ class FixtureVerifier final : public privilege::PopupAdmissionVerifier {
     auto changed_label = value;
     changed_label.target_label = bytes("omarchy-main");
     const auto changed_label_digest = privilege::popup_admission_card_digest(changed_label);
+    auto malformed_argv = value;
+    malformed_argv.argv.at(1U) = {
+        static_cast<std::byte>(0xC3U),
+        static_cast<std::byte>(0x28U),
+    };
+    auto control_argv = value;
+    control_argv.argv.at(1U) = {
+        static_cast<std::byte>(0x1BU),
+    };
     return check(decoded.has_value() && decoded->argv == value.argv &&
                      decoded->target_boot_identity.value == value.target_boot_identity.value &&
                      decoded->target_remaining_lifetime == value.target_remaining_lifetime,
@@ -215,14 +248,105 @@ class FixtureVerifier final : public privilege::PopupAdmissionVerifier {
                  "changed command changes card digest") &&
            check(changed_label_digest.has_value() && changed_label_digest->value != digest->value,
                  "changed target label changes card digest") &&
+           check(!privilege::encode_popup_admission_card(malformed_argv).has_value(),
+                 "malformed UTF-8 argv refuses before popup") &&
+           check(!privilege::encode_popup_admission_card(control_argv).has_value(),
+                 "control-code argv refuses before popup") &&
            check(hex(*encoded) == record_golden, "card record matches cross-language vector") &&
            check(hex(digest->value) == digest_golden, "card digest matches cross-language vector");
+}
+
+[[nodiscard]] auto root_signed_record_refuses_key_not_shown_on_card() -> bool {
+    const FixtureClock clock;
+    FixtureVerifier verifier;
+    FixtureKeyResolver key_resolver;
+    const auto registry =
+        privilege::PopupAdmissionUseRegistry::create(2U, verifier, key_resolver, clock);
+    if (!registry.has_value()) {
+        return false;
+    }
+    auto value = admission();
+    const auto displayed_card = card();
+    const auto card_digest = privilege::popup_admission_card_digest(displayed_card);
+    if (!card_digest.has_value()) {
+        return false;
+    }
+    value.displayed_card_digest = *card_digest;
+    value.selected_key.value = alternate_fingerprint();
+    const privilege::SignedPopupAdmission signed_value{
+        .admission = value,
+        .signature = bytes("signature"),
+    };
+    const auto result = (*registry)->consume(signed_value, binding(value, displayed_card),
+                                             value.issuer_broker, value.issuer_boot_identity);
+    return check(!result.has_value() && result.error() == privilege::Error::invalid_input,
+                 "PUA selected key must match the fingerprint shown on the card") &&
+           check(verifier.calls() == 0U, "mismatched selected key does not reach verifier");
+}
+
+[[nodiscard]] auto root_signed_record_refuses_key_label_not_in_root_enrollment() -> bool {
+    const FixtureClock clock;
+    FixtureVerifier verifier;
+    FixtureKeyResolver key_resolver;
+    const auto registry =
+        privilege::PopupAdmissionUseRegistry::create(2U, verifier, key_resolver, clock);
+    if (!registry.has_value()) {
+        return false;
+    }
+    auto value = admission();
+    auto displayed_card = card();
+    displayed_card.selected_key_label = bytes("0407");
+    const auto card_digest = privilege::popup_admission_card_digest(displayed_card);
+    if (!card_digest.has_value()) {
+        return false;
+    }
+    value.displayed_card_digest = *card_digest;
+    const privilege::SignedPopupAdmission signed_value{
+        .admission = value,
+        .signature = bytes("signature"),
+    };
+    const auto result = (*registry)->consume(signed_value, binding(value, displayed_card),
+                                             value.issuer_broker, value.issuer_boot_identity);
+    return check(!result.has_value() && result.error() == privilege::Error::invalid_input,
+                 "card key label must match root enrollment fingerprint") &&
+           check(verifier.calls() == 0U, "unenrolled key label does not reach verifier");
+}
+
+[[nodiscard]] auto root_signed_record_refuses_changed_target_challenge() -> bool {
+    const FixtureClock clock;
+    FixtureVerifier verifier;
+    FixtureKeyResolver key_resolver;
+    const auto registry =
+        privilege::PopupAdmissionUseRegistry::create(2U, verifier, key_resolver, clock);
+    if (!registry.has_value()) {
+        return false;
+    }
+    auto value = admission();
+    const auto displayed_card = card();
+    const auto card_digest = privilege::popup_admission_card_digest(displayed_card);
+    if (!card_digest.has_value()) {
+        return false;
+    }
+    value.displayed_card_digest = *card_digest;
+    auto changed_binding = binding(value, displayed_card);
+    changed_binding.target_challenge_digest.value.front() = std::byte{8};
+    const privilege::SignedPopupAdmission signed_value{
+        .admission = value,
+        .signature = bytes("signature"),
+    };
+    const auto result = (*registry)->consume(signed_value, changed_binding, value.issuer_broker,
+                                             value.issuer_boot_identity);
+    return check(!result.has_value() && result.error() == privilege::Error::invalid_input,
+                 "PUA target challenge must match the verified target challenge") &&
+           check(verifier.calls() == 0U, "changed target challenge does not reach verifier");
 }
 
 [[nodiscard]] auto root_signed_record_consumes_once() -> bool {
     const FixtureClock clock;
     FixtureVerifier verifier;
-    const auto registry = privilege::PopupAdmissionUseRegistry::create(2U, verifier, clock);
+    FixtureKeyResolver key_resolver;
+    const auto registry =
+        privilege::PopupAdmissionUseRegistry::create(2U, verifier, key_resolver, clock);
     if (!registry.has_value()) {
         return false;
     }
@@ -257,7 +381,9 @@ class FixtureVerifier final : public privilege::PopupAdmissionVerifier {
 [[nodiscard]] auto rejects_expiry_and_issuer_changes() -> bool {
     FixtureClock clock;
     FixtureVerifier verifier;
-    const auto registry = privilege::PopupAdmissionUseRegistry::create(2U, verifier, clock);
+    FixtureKeyResolver key_resolver;
+    const auto registry =
+        privilege::PopupAdmissionUseRegistry::create(2U, verifier, key_resolver, clock);
     if (!registry.has_value()) {
         return false;
     }
@@ -289,7 +415,9 @@ class FixtureVerifier final : public privilege::PopupAdmissionVerifier {
 [[nodiscard]] auto rejects_expiry_during_signature_verification() -> bool {
     FixtureClock clock;
     FixtureVerifier verifier;
-    const auto registry = privilege::PopupAdmissionUseRegistry::create(2U, verifier, clock);
+    FixtureKeyResolver key_resolver;
+    const auto registry =
+        privilege::PopupAdmissionUseRegistry::create(2U, verifier, key_resolver, clock);
     if (!registry.has_value()) {
         return false;
     }
@@ -316,8 +444,11 @@ class FixtureVerifier final : public privilege::PopupAdmissionVerifier {
 
 auto main() -> int {
     return canonical_record_refuses_changed_bindings() &&
-                   canonical_card_binds_displayed_context() && root_signed_record_consumes_once() &&
-                   rejects_expiry_and_issuer_changes() &&
+                   canonical_card_binds_displayed_context() &&
+                   root_signed_record_refuses_key_not_shown_on_card() &&
+                   root_signed_record_refuses_key_label_not_in_root_enrollment() &&
+                   root_signed_record_refuses_changed_target_challenge() &&
+                   root_signed_record_consumes_once() && rejects_expiry_and_issuer_changes() &&
                    rejects_expiry_during_signature_verification()
                ? 0
                : 1;

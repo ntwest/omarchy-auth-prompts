@@ -30,6 +30,7 @@ struct PopupCardDigest final {
 struct PopupAdmission final {
     RequestId request_id;
     Bytes request_key;
+    ChallengeDigest target_challenge_digest;
     PopupCardDigest displayed_card_digest;
     Bytes reply_socket_address;
     UserId reply_server_uid{};
@@ -73,6 +74,7 @@ struct PopupAdmissionCard final {
 struct PopupAdmissionBinding final {
     RequestId request_id;
     Bytes request_key;
+    ChallengeDigest target_challenge_digest;
     PopupAdmissionCard displayed_card;
     Bytes reply_socket_address;
     UserId reply_server_uid{};
@@ -97,6 +99,16 @@ class PopupAdmissionClock {
     [[nodiscard]] virtual auto now() const noexcept -> std::chrono::nanoseconds = 0;
 };
 
+// This resolver belongs to the root-owned enrollment store. It is the single authority that
+// maps a display label such as "0406" to its enrolled SSH security-key fingerprint. Callers
+// cannot select this mapping from panel IPC or from the signed card.
+class PopupAdmissionKeyResolver {
+  public:
+    virtual ~PopupAdmissionKeyResolver() = default;
+    [[nodiscard]] virtual auto resolve_displayed_key(ByteView key_label) const
+        -> Result<HardwareKeyFingerprint> = 0;
+};
+
 // Root owns one registry for the active seat service. consume() serializes verification and nonce
 // insertion so concurrent popup helpers cannot both use the same signed record. Expired nonces
 // remain tombstoned until this service instance exits; a restart invalidates its signing epoch.
@@ -109,12 +121,15 @@ class PopupAdmissionUseRegistry final {
     ~PopupAdmissionUseRegistry() = default;
 
     [[nodiscard]] static auto create(std::size_t maximum_consumed, PopupAdmissionVerifier &verifier,
+                                     const PopupAdmissionKeyResolver &key_resolver,
                                      const PopupAdmissionClock &clock)
         -> Result<std::unique_ptr<PopupAdmissionUseRegistry>>;
 
     PopupAdmissionUseRegistry(std::size_t maximum_consumed, PopupAdmissionVerifier &verifier,
+                              const PopupAdmissionKeyResolver &key_resolver,
                               const PopupAdmissionClock &clock) noexcept
-        : maximum_consumed_{maximum_consumed}, verifier_{verifier}, clock_{clock} {}
+        : maximum_consumed_{maximum_consumed}, verifier_{verifier}, key_resolver_{key_resolver},
+          clock_{clock} {}
 
     // Re-encodes the canonical detached-signature record, then verifies the fixed issuer identity,
     // time bound, and every caller-supplied binding. A successful return consumes the nonce.
@@ -126,13 +141,15 @@ class PopupAdmissionUseRegistry final {
   private:
     std::size_t maximum_consumed_{};
     PopupAdmissionVerifier &verifier_;
+    const PopupAdmissionKeyResolver &key_resolver_;
     const PopupAdmissionClock &clock_;
     std::mutex mutex_;
     std::set<std::array<std::byte, 32>> consumed_nonces_;
 };
 
 // PUA\x01 is the canonical detached-signature record. It never carries a PIN, a FIDO signature,
-// a polkit cookie, a target challenge, or a route capability.
+// a polkit cookie, a target challenge body, or a route capability; it carries only the target
+// challenge's fixed digest.
 [[nodiscard]] auto encode_popup_admission_record(const PopupAdmission &admission) -> Result<Bytes>;
 [[nodiscard]] auto decode_popup_admission_record(ByteView record) -> Result<PopupAdmission>;
 

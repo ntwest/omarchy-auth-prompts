@@ -10,6 +10,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <string_view>
 #include <utility>
@@ -40,6 +41,8 @@ constexpr auto maximum_lifetime = std::chrono::seconds{2};
 constexpr UserId root_uid{0U};
 constexpr std::size_t maximum_card_label_bytes{80U};
 constexpr std::size_t maximum_key_fingerprint_bytes{50U};
+
+[[nodiscard]] auto valid_fingerprint(ByteView value) noexcept -> bool;
 
 class Writer final {
   public:
@@ -181,6 +184,7 @@ template <std::size_t Size>
 [[nodiscard]] auto valid_admission(const PopupAdmission &admission) noexcept -> bool {
     if (!nonzero(admission.request_id.value) || admission.request_key.empty() ||
         admission.request_key.size() > maximum_request_key_bytes ||
+        admission.target_challenge_digest.value.size() != digest_bytes ||
         admission.displayed_card_digest.value.size() != digest_bytes ||
         !valid_abstract_socket_address(admission.reply_socket_address) ||
         admission.reply_server_uid != root_uid || admission.reply_server_pid <= 0 ||
@@ -191,8 +195,7 @@ template <std::size_t Size>
         admission.issuer_boot_identity.value.size() != boot_identity_bytes ||
         admission.approval_seat.pinned_key.empty() ||
         admission.approval_seat.pinned_key.size() > maximum_machine_identity_bytes ||
-        admission.selected_key.value.empty() ||
-        admission.selected_key.value.size() > digest_bytes ||
+        !valid_fingerprint(admission.selected_key.value) ||
         !nonzero(admission.one_use_nonce.value)) {
         return false;
     }
@@ -204,6 +207,7 @@ template <std::size_t Size>
                            const PopupCardDigest &card_digest) noexcept -> bool {
     return admission.request_id.value == expected.request_id.value &&
            admission.request_key == expected.request_key &&
+           admission.target_challenge_digest.value == expected.target_challenge_digest.value &&
            admission.displayed_card_digest.value == card_digest.value &&
            admission.reply_socket_address == expected.reply_socket_address &&
            admission.reply_server_uid == expected.reply_server_uid &&
@@ -218,12 +222,13 @@ template <std::size_t Size>
 [[nodiscard]] auto valid_binding(const PopupAdmissionBinding &binding) noexcept -> bool {
     return nonzero(binding.request_id.value) && !binding.request_key.empty() &&
            binding.request_key.size() <= maximum_request_key_bytes &&
+           binding.target_challenge_digest.value.size() == digest_bytes &&
            valid_card(binding.displayed_card) &&
            valid_abstract_socket_address(binding.reply_socket_address) &&
            binding.reply_server_uid == root_uid && binding.reply_server_pid > 0 &&
            binding.reply_server_start != 0U && !binding.approval_seat.pinned_key.empty() &&
            binding.approval_seat.pinned_key.size() <= maximum_machine_identity_bytes &&
-           !binding.selected_key.value.empty() && binding.selected_key.value.size() <= digest_bytes;
+           valid_fingerprint(binding.selected_key.value);
 }
 
 [[nodiscard]] auto safe_label(const ByteView value) noexcept -> bool {
@@ -283,6 +288,77 @@ template <std::size_t Size>
            });
 }
 
+struct Utf8Sequence final {
+    std::size_t continuation_count{};
+    std::uint32_t code_point{};
+    std::uint32_t minimum_code_point{};
+};
+
+[[nodiscard]] auto classify_utf8_lead(const unsigned char first) noexcept
+    -> std::optional<Utf8Sequence> {
+    if (first >= 0xC2U && first <= 0xDFU) {
+        return Utf8Sequence{
+            .continuation_count = 1U,
+            .code_point = first & 0x1FU,
+            .minimum_code_point = 0x80U,
+        };
+    }
+    if (first >= 0xE0U && first <= 0xEFU) {
+        return Utf8Sequence{
+            .continuation_count = 2U,
+            .code_point = first & 0x0FU,
+            .minimum_code_point = 0x800U,
+        };
+    }
+    if (first >= 0xF0U && first <= 0xF4U) {
+        return Utf8Sequence{
+            .continuation_count = 3U,
+            .code_point = first & 0x07U,
+            .minimum_code_point = 0x10'000U,
+        };
+    }
+    return std::nullopt;
+}
+
+[[nodiscard]] auto valid_display_code_point(const std::uint32_t code_point,
+                                            const std::uint32_t minimum_code_point) noexcept
+    -> bool {
+    return code_point >= minimum_code_point && (code_point < 0x7FU || code_point > 0x9FU) &&
+           (code_point < 0xD800U || code_point > 0xDFFFU) && code_point <= 0x10'FFFFU;
+}
+
+[[nodiscard]] auto valid_utf8(const ByteView value) noexcept -> bool {
+    std::size_t offset{};
+    while (offset < value.size()) {
+        const auto first = std::to_integer<unsigned char>(value[offset]);
+        if (first <= 0x7FU) {
+            if (first < 0x20U || first == 0x7FU) {
+                return false;
+            }
+            ++offset;
+            continue;
+        }
+        const auto sequence = classify_utf8_lead(first);
+        if (!sequence.has_value() || sequence->continuation_count > value.size() - offset - 1U) {
+            return false;
+        }
+        auto code_point = sequence->code_point;
+        for (std::size_t continuation{}; continuation < sequence->continuation_count;
+             ++continuation) {
+            const auto next = std::to_integer<unsigned char>(value[offset + continuation + 1U]);
+            if ((next & 0xC0U) != 0x80U) {
+                return false;
+            }
+            code_point = (code_point << 6U) | (next & 0x3FU);
+        }
+        if (!valid_display_code_point(code_point, sequence->minimum_code_point)) {
+            return false;
+        }
+        offset += sequence->continuation_count + 1U;
+    }
+    return true;
+}
+
 [[nodiscard]] auto valid_argv(const Argv &argv) noexcept -> bool {
     if (argv.empty() || argv.size() > Limits::maximum_arguments || argv.front().empty()) {
         return false;
@@ -290,7 +366,7 @@ template <std::size_t Size>
     std::size_t total{};
     for (const Bytes &argument : argv) {
         if (argument.size() > Limits::maximum_argument_bytes ||
-            std::ranges::contains(argument, std::byte{})) {
+            std::ranges::contains(argument, std::byte{}) || !valid_utf8(argument)) {
             return false;
         }
         if (argument.size() > Limits::maximum_aggregate_argument_bytes - total) {
@@ -362,12 +438,14 @@ template <std::size_t Size>
 
 auto PopupAdmissionUseRegistry::create(const std::size_t maximum_consumed,
                                        PopupAdmissionVerifier &verifier,
+                                       const PopupAdmissionKeyResolver &key_resolver,
                                        const PopupAdmissionClock &clock)
     -> Result<std::unique_ptr<PopupAdmissionUseRegistry>> {
     if (maximum_consumed == 0U || maximum_consumed > Limits::maximum_pending_jobs_per_uid * 64U) {
         return std::unexpected{Error::invalid_input};
     }
-    return std::make_unique<PopupAdmissionUseRegistry>(maximum_consumed, verifier, clock);
+    return std::make_unique<PopupAdmissionUseRegistry>(maximum_consumed, verifier, key_resolver,
+                                                       clock);
 }
 
 auto PopupAdmissionUseRegistry::consume(const SignedPopupAdmission &submission,
@@ -385,6 +463,13 @@ auto PopupAdmissionUseRegistry::consume(const SignedPopupAdmission &submission,
     }
     const auto card_digest = popup_admission_card_digest(expected.displayed_card);
     if (!card_digest.has_value() || !matches(submission.admission, expected, *card_digest)) {
+        return std::unexpected{Error::invalid_input};
+    }
+    const auto enrolled_key =
+        key_resolver_.resolve_displayed_key(expected.displayed_card.selected_key_label);
+    if (!enrolled_key.has_value() || !valid_fingerprint(enrolled_key->value) ||
+        enrolled_key->value != expected.displayed_card.key_fingerprint.value ||
+        expected.selected_key.value != expected.displayed_card.key_fingerprint.value) {
         return std::unexpected{Error::invalid_input};
     }
     const std::scoped_lock lock{mutex_};
@@ -422,6 +507,7 @@ auto encode_popup_admission_record(const PopupAdmission &admission) -> Result<By
     if (!valid_admission(admission) || !writer.bytes(record_magic) || !writer.byte(purpose) ||
         !writer.bytes(admission.request_id.value) ||
         !writer.blob(admission.request_key, maximum_request_key_bytes) ||
+        !writer.blob(admission.target_challenge_digest.value, digest_bytes) ||
         !writer.blob(admission.displayed_card_digest.value, digest_bytes) ||
         !writer.blob(admission.reply_socket_address, maximum_socket_address_bytes) ||
         !write_uid(writer, admission.reply_server_uid) ||
@@ -431,7 +517,7 @@ auto encode_popup_admission_record(const PopupAdmission &admission) -> Result<By
         !writer.blob(admission.issuer_broker.pinned_key, maximum_machine_identity_bytes) ||
         !writer.blob(admission.issuer_boot_identity.value, boot_identity_bytes) ||
         !writer.blob(admission.approval_seat.pinned_key, maximum_machine_identity_bytes) ||
-        !writer.blob(admission.selected_key.value, digest_bytes) ||
+        !writer.blob(admission.selected_key.value, maximum_key_fingerprint_bytes) ||
         !writer.bytes(admission.one_use_nonce.value)) {
         return std::unexpected{Error::invalid_input};
     }
@@ -448,9 +534,12 @@ auto decode_popup_admission_record(const ByteView record) -> Result<PopupAdmissi
         purpose.has_value() ? reader.fixed(16U) : Result<Bytes>{std::unexpected{purpose.error()}};
     const auto request_key = request.has_value() ? reader.blob(maximum_request_key_bytes)
                                                  : Result<Bytes>{std::unexpected{request.error()}};
-    const auto digest = request_key.has_value()
+    const auto target_digest = request_key.has_value()
+                                   ? reader.blob(digest_bytes)
+                                   : Result<Bytes>{std::unexpected{request_key.error()}};
+    const auto digest = target_digest.has_value()
                             ? reader.blob(digest_bytes)
-                            : Result<Bytes>{std::unexpected{request_key.error()}};
+                            : Result<Bytes>{std::unexpected{target_digest.error()}};
     const auto socket = digest.has_value() ? reader.blob(maximum_socket_address_bytes)
                                            : Result<Bytes>{std::unexpected{digest.error()}};
     const auto uid =
@@ -471,21 +560,22 @@ auto decode_popup_admission_record(const ByteView record) -> Result<PopupAdmissi
                                          : Result<Bytes>{std::unexpected{issuer.error()}};
     const auto seat = boot.has_value() ? reader.blob(maximum_machine_identity_bytes)
                                        : Result<Bytes>{std::unexpected{boot.error()}};
-    const auto key =
-        seat.has_value() ? reader.blob(digest_bytes) : Result<Bytes>{std::unexpected{seat.error()}};
+    const auto key = seat.has_value() ? reader.blob(maximum_key_fingerprint_bytes)
+                                      : Result<Bytes>{std::unexpected{seat.error()}};
     const auto nonce =
         key.has_value() ? reader.fixed(32U) : Result<Bytes>{std::unexpected{key.error()}};
     const auto expected_purpose = static_cast<std::byte>(
         static_cast<std::uint8_t>(PopupAdmissionSignaturePurpose::popup_admission_v1));
     if (!purpose.has_value() || *purpose != expected_purpose || !request.has_value() ||
-        !request_key.has_value() || !digest.has_value() || !socket.has_value() ||
-        !uid.has_value() || !pid.has_value() || !start.has_value() || !issued.has_value() ||
-        !expires.has_value() || !issuer.has_value() || !boot.has_value() || !seat.has_value() ||
-        !key.has_value() || !nonce.has_value() || !reader.at_end()) {
+        !request_key.has_value() || !target_digest.has_value() || !digest.has_value() ||
+        !socket.has_value() || !uid.has_value() || !pid.has_value() || !start.has_value() ||
+        !issued.has_value() || !expires.has_value() || !issuer.has_value() || !boot.has_value() ||
+        !seat.has_value() || !key.has_value() || !nonce.has_value() || !reader.at_end()) {
         return std::unexpected{Error::invalid_input};
     }
     PopupAdmission admission{};
     admission.request_key = *request_key;
+    admission.target_challenge_digest.value = *target_digest;
     admission.displayed_card_digest.value = *digest;
     admission.reply_socket_address = *socket;
     admission.reply_server_uid = *uid;
