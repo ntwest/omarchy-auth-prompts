@@ -1374,11 +1374,13 @@ auto v2_pap1_receipt_refused(privilege::Launcher &launcher, const privilege::Sco
     -> bool {
     auto job = launcher.prepare_onward_job(invocation, scope, preflight);
     if (!job.has_value()) {
+        std::cerr << "admission pap1 stage=prepare error=" << static_cast<int>(job.error()) << '\n';
         return false;
     }
     const auto challenge = launcher.approval_challenge_v2(job->request_id);
     const auto deadline = launcher.target_deadline(job->request_id);
     if (!challenge.has_value() || !deadline.has_value()) {
+        std::cerr << "admission pap1 stage=challenge_or_deadline\n";
         return false;
     }
     const privilege::Challenge legacy{
@@ -1401,12 +1403,21 @@ auto v2_pap1_receipt_refused(privilege::Launcher &launcher, const privilege::Sco
     };
     const auto approval = signed_approval(legacy);
     if (!approval.has_value()) {
+        std::cerr << "admission pap1 stage=approval\n";
         return false;
     }
     const auto receipt =
         privilege::OfflineApprovalVerifier::verify(legacy, *approval, public_key, route, *deadline);
-    if (!receipt.has_value() || !attach_guest_turn(launcher, *job) ||
-        launcher.commit_job(*job, *receipt).has_value()) {
+    if (!receipt.has_value()) {
+        std::cerr << "admission pap1 stage=receipt\n";
+        return false;
+    }
+    if (!attach_guest_turn(launcher, *job)) {
+        std::cerr << "admission pap1 stage=turn\n";
+        return false;
+    }
+    if (launcher.commit_job(*job, *receipt).has_value()) {
+        std::cerr << "admission pap1 stage=legacy_committed\n";
         return false;
     }
     const auto outcome = launcher.query_outcome(job->request_id);
@@ -2300,10 +2311,12 @@ auto broker_admission_matrix(const privilege::AuthorityInstance &instance, privi
         (*broker)->prepare_and_sign_onward_internal(received->second, first, stale, bindings);
     const auto second_origin = signed_origin_attestation(*(*broker), *policy, received->second,
                                                          *invocation, random_id(), identity);
-    if (!accepted.has_value() || !second_origin.has_value()) {
-        std::cerr << "admission first accepted=" << accepted.has_value()
-                  << " second origin=" << second_origin.has_value() << '\n';
-        return failed("first_accepted_or_second_origin");
+    if (!accepted.has_value()) {
+        std::cerr << "admission first prepare error=" << static_cast<int>(accepted.error()) << '\n';
+        return failed("first_accepted");
+    }
+    if (!second_origin.has_value()) {
+        return failed("second_origin");
     }
     const privilege::OnwardPrepareAndSignRequest second{
         .scope = *leased_scope,
