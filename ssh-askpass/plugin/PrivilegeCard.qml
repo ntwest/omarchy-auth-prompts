@@ -46,6 +46,12 @@ Item {
         approveRequested(pin);
     }
 
+    function scrollCommandToEnd() {
+        var maximum = Math.max(0, commandScroll.contentHeight - commandScroll.height);
+        commandScroll.contentY = maximum;
+        return maximum > 0 && Math.abs(commandScroll.contentY - maximum) < 1;
+    }
+
     Rectangle {
         anchors.fill: parent
         radius: Commons.Style.cornerRadius
