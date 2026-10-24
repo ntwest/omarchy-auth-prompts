@@ -110,6 +110,46 @@ def _origin_record() -> bytes:
     )
 
 
+def _popup_admission_record(
+    *,
+    purpose: int = 0xB7,
+    request_id: bytes = b"\x01" * 16,
+    challenge_digest: bytes = b"\x06" * 32,
+    reply_socket: bytes = b"\x00omarchy-privilege-123",
+    reply_uid: int = 0,
+    reply_pid: int = 123,
+    issued_ns: int = 1_000_000_000,
+    expires_ns: int = 2_000_000_000,
+    selected_key: bytes = b"SHA256:" + b"A" * 43,
+    nonce: bytes = b"\x05" * 32,
+) -> bytes:
+    """PUA v1 with the field order and bounds in popup_admission.cpp."""
+
+    def blob(value: bytes) -> bytes:
+        return len(value).to_bytes(4, "big") + value
+
+    return b"".join(
+        (
+            b"PUA\x01" + bytes((purpose,)),
+            request_id,
+            blob(b"request-key"),
+            blob(challenge_digest),
+            blob(b"\x02" * 32),
+            blob(reply_socket),
+            reply_uid.to_bytes(4, "big"),
+            reply_pid.to_bytes(8, "big"),
+            (456).to_bytes(8, "big"),
+            issued_ns.to_bytes(8, "big"),
+            expires_ns.to_bytes(8, "big"),
+            blob(b"issuer-broker"),
+            blob(b"\x03" * 32),
+            blob(b"seat-broker"),
+            blob(selected_key),
+            nonce,
+        )
+    )
+
+
 def _approval_record() -> bytes:
     """The distinct PAP v1 record bound to a target challenge digest."""
     return encode_approval_record(
@@ -168,6 +208,225 @@ def _v2_approval_zero_identifiers(record: bytes) -> tuple[bytes, ...]:
         _replace_bytes(record, 24, 16, bytes(16)),
         _replace_bytes(record, 40, 32, bytes(32)),
     )
+
+
+def test_popup_admission_broker_signer_requires_canonical_pua_and_namespace(
+    tmp_path: Path,
+) -> None:
+    proof = _require_crypto_proof()
+    key = tmp_path / "broker"
+    generated = subprocess.run(
+        ["/usr/bin/ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(key)],
+        capture_output=True,
+        check=False,
+    )
+    assert generated.returncode == 0, generated.stderr.decode(errors="replace")
+    public_key = base64.b64decode(key.with_suffix(".pub").read_text().split()[1])
+    record = _popup_admission_record()
+    signer = [
+        str(proof / "privilege-broker-sign"),
+        "--purpose",
+        "popup-admission-v1",
+        "--key",
+        str(key),
+    ]
+    signed = subprocess.run(signer, input=record, capture_output=True, check=False)
+    assert signed.returncode == 0, signed.stderr.decode(errors="replace")
+
+    def request(value: bytes, signature: bytes) -> bytes:
+        return b"PVRQ\x01\xb7" + b"".join(
+            len(field).to_bytes(4, "big") + field
+            for field in (public_key, value, signature)
+        )
+
+    verifier = [
+        str(proof / "privilege-verify"),
+        "--role",
+        "broker",
+        "--purpose",
+        "popup-admission-v1",
+    ]
+    accepted = subprocess.run(
+        verifier, input=request(record, signed.stdout), capture_output=True, check=False
+    )
+    assert accepted.returncode == 0, accepted.stderr.decode(errors="replace")
+    assert accepted.stdout == (
+        b"PVFY\x01\xb7"
+        + len(public_key).to_bytes(4, "big")
+        + public_key
+        + len(record).to_bytes(4, "big")
+        + record
+    )
+    for malformed in (
+        record[:-1],
+        record + b"x",
+        _popup_admission_record(purpose=6),
+        _popup_admission_record(request_id=bytes(16)),
+        _popup_admission_record(challenge_digest=b"\x06" * 31),
+        _popup_admission_record(reply_socket=b"/tmp/user-owned.sock"),
+        _popup_admission_record(reply_uid=1000),
+        _popup_admission_record(reply_pid=0),
+        _popup_admission_record(expires_ns=3_000_000_001),
+        _popup_admission_record(selected_key=b"0406"),
+        _popup_admission_record(nonce=bytes(32)),
+    ):
+        assert subprocess.run(
+            signer, input=malformed, capture_output=True, check=False
+        ).returncode != 0
+    assert subprocess.run(
+        verifier,
+        input=request(record[:-1] + b"x", signed.stdout),
+        capture_output=True,
+        check=False,
+    ).returncode != 0
+    assert subprocess.run(
+        [str(proof / "privilege-verify"), "--role", "broker", "--purpose", "origin"],
+        input=request(record, signed.stdout),
+        capture_output=True,
+        check=False,
+    ).returncode != 0
+    assert subprocess.run(
+        [str(proof / "privilege-verify"), "--role", "approval", "--purpose", "popup-admission-v1"],
+        input=request(record, signed.stdout),
+        capture_output=True,
+        check=False,
+    ).returncode != 0
+
+    for label, malformed in enumerate(
+        (
+            _popup_admission_record(challenge_digest=b"\x06" * 31),
+            _popup_admission_record(reply_uid=1000),
+            _popup_admission_record(expires_ns=3_000_000_001),
+            _popup_admission_record(selected_key=b"0406"),
+            _popup_admission_record(nonce=bytes(32)),
+        )
+    ):
+        forged_file = tmp_path / f"malformed-{label}"
+        forged_file.write_bytes(malformed)
+        external = subprocess.run(
+            [
+                str(proof / "source/ssh-keygen"),
+                "-Y",
+                "sign",
+                "-f",
+                str(key),
+                "-n",
+                "omarchy-privilege-popup-admission-v1",
+                str(forged_file),
+            ],
+            capture_output=True,
+            check=False,
+        )
+        assert external.returncode == 0, external.stderr.decode(errors="replace")
+        assert subprocess.run(
+            verifier,
+            input=request(malformed, _sshsig_raw(forged_file.with_suffix(".sig"))),
+            capture_output=True,
+            check=False,
+        ).returncode != 0
+
+    wrong_namespace_file = tmp_path / "wrong-namespace"
+    wrong_namespace_file.write_bytes(record)
+    external = subprocess.run(
+        [
+            str(proof / "source/ssh-keygen"),
+            "-Y",
+            "sign",
+            "-f",
+            str(key),
+            "-n",
+            "omarchy-privilege-status-v1",
+            str(wrong_namespace_file),
+        ],
+        capture_output=True,
+        check=False,
+    )
+    assert external.returncode == 0, external.stderr.decode(errors="replace")
+    assert subprocess.run(
+        verifier,
+        input=request(record, _sshsig_raw(wrong_namespace_file.with_suffix(".sig"))),
+        capture_output=True,
+        check=False,
+    ).returncode != 0
+
+    source = proof / "source"
+    dummy = source / "regress/misc/sk-dummy/sk-dummy.so"
+    askpass = tmp_path / "askpass"
+    askpass.write_text("#!/usr/bin/python3\nprint('1234')\n", encoding="utf-8")
+    askpass.chmod(0o700)
+    fake_key = tmp_path / "fake-sk"
+    fake_env = {
+        **os.environ,
+        "DISPLAY": ":proof",
+        "SSH_ASKPASS": str(askpass),
+        "SSH_ASKPASS_REQUIRE": "force",
+        "SSH_SK_HELPER": str(source / "ssh-sk-helper"),
+        "SSH_SK_PROVIDER": str(dummy),
+    }
+    generated_fake = subprocess.run(
+        [
+            str(source / "ssh-keygen"),
+            "-q",
+            "-t",
+            "ed25519-sk",
+            "-w",
+            str(dummy),
+            "-O",
+            "verify-required",
+            "-O",
+            "application=ssh:ntw",
+            "-N",
+            "",
+            "-f",
+            str(fake_key),
+        ],
+        capture_output=True,
+        check=False,
+        env=fake_env,
+    )
+    assert generated_fake.returncode == 0, generated_fake.stderr.decode(errors="replace")
+    assert subprocess.run(
+        [
+            str(proof / "privilege-broker-sign"),
+            "--purpose",
+            "popup-admission-v1",
+            "--key",
+            str(fake_key),
+        ],
+        input=record,
+        capture_output=True,
+        check=False,
+    ).returncode != 0
+    fake_record_file = tmp_path / "fake-sk-signed-pua"
+    fake_record_file.write_bytes(record)
+    fake_signed = subprocess.run(
+        [
+            str(source / "ssh-keygen"),
+            "-Y",
+            "sign",
+            "-f",
+            str(fake_key),
+            "-n",
+            "omarchy-privilege-popup-admission-v1",
+            str(fake_record_file),
+        ],
+        capture_output=True,
+        check=False,
+        env=fake_env,
+    )
+    assert fake_signed.returncode == 0, fake_signed.stderr.decode(errors="replace")
+    fake_public_key = base64.b64decode(fake_key.with_suffix(".pub").read_text().split()[1])
+    fake_signature = _sshsig_raw(fake_record_file.with_suffix(".sig"))
+    fake_request = b"PVRQ\x01\xb7" + b"".join(
+        len(field).to_bytes(4, "big") + field
+        for field in (fake_public_key, record, fake_signature)
+    )
+    assert subprocess.run(
+        verifier,
+        input=fake_request,
+        capture_output=True,
+        check=False,
+    ).returncode != 0
 
 
 def test_v2_broker_challenge_is_bound_to_exact_schema_and_namespace(tmp_path: Path) -> None:

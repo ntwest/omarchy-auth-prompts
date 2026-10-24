@@ -131,7 +131,10 @@ class PopupAdmissionVerifier:
 
     def verify(self, envelope: object) -> VerifiedPopupAdmission:
         """Return a card only after complete signature, time, and live-endpoint checks."""
-        if not isinstance(envelope, PopupAdmissionEnvelope):
+        if (
+            not isinstance(envelope, PopupAdmissionEnvelope)
+            or not 0 < len(envelope.signature) <= 65_536
+        ):
             raise PopupAdmissionVerificationError("popup admission envelope is invalid")
         try:
             admission = decode_popup_admission(envelope.admission_record)
@@ -166,6 +169,7 @@ class PopupAdmissionVerifier:
             CryptoError,
             PopupAdmissionCardWireError,
             PopupAdmissionWireError,
+            OSError,
             ValueError,
         ) as error:
             if isinstance(error, PopupAdmissionVerificationError):
