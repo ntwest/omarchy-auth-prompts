@@ -125,6 +125,22 @@ auto hex(const privilege::Bytes &data) -> std::string {
 [[nodiscard]] auto invocation_digest_is_canonical(const privilege::Invocation &original) -> bool {
     constexpr std::string_view golden{
         "5a1b74b836bce0492478c71b105ca5a0783cd1999a7efcb8fcdbd71b5e1740b5"};
+    const auto encoded = privilege::encode_invocation_record(original);
+    if (!encoded.has_value()) {
+        return false;
+    }
+    const auto decoded = privilege::decode_invocation_record(*encoded);
+    if (!decoded.has_value() || decoded->argv != original.argv ||
+        decoded->executable.path != original.executable.path ||
+        decoded->executable.file_identity != original.executable.file_identity ||
+        decoded->working_directory != original.working_directory ||
+        decoded->environment_policy.digest != original.environment_policy.digest ||
+        decoded->stdin_policy != original.stdin_policy ||
+        decoded->output_recipient.machine.pinned_key !=
+            original.output_recipient.machine.pinned_key ||
+        decoded->output_recipient.uid != original.output_recipient.uid) {
+        return false;
+    }
     const auto digest = privilege::invocation_digest(original);
     if (!digest.has_value() || hex(digest->value) != golden) {
         return false;
@@ -137,13 +153,23 @@ auto hex(const privilege::Bytes &data) -> std::string {
     }
     auto malformed = original;
     malformed.executable.path.clear();
-    if (privilege::invocation_digest(malformed).has_value()) {
+    if (privilege::encode_invocation_record(malformed).has_value() ||
+        privilege::invocation_digest(malformed).has_value()) {
         return false;
     }
     auto unsupported_stdin = original;
     // INVARIANT: this fixture deliberately supplies a value outside StdinPolicy's supported domain.
     unsupported_stdin.stdin_policy = static_cast<privilege::StdinPolicy>(1U);
-    return !privilege::invocation_digest(unsupported_stdin).has_value();
+    if (privilege::encode_invocation_record(unsupported_stdin).has_value() ||
+        privilege::invocation_digest(unsupported_stdin).has_value()) {
+        return false;
+    }
+    auto trailing = *encoded;
+    trailing.push_back(std::byte{});
+    auto wrong_magic = *encoded;
+    wrong_magic.front() = std::byte{};
+    return !privilege::decode_invocation_record(trailing).has_value() &&
+           !privilege::decode_invocation_record(wrong_magic).has_value();
 }
 
 [[nodiscard]] auto v2_challenge() -> std::optional<privilege::ChallengeV2> {

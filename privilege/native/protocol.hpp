@@ -20,6 +20,11 @@ namespace omarchy::privilege {
 [[nodiscard]] auto decode_approval_record_v2(ByteView record) -> Result<ApprovalRecordV2>;
 [[nodiscard]] auto approval_record_v2_for_challenge(const ChallengeV2 &challenge)
     -> Result<ApprovalRecordV2>;
+// PIV\x01 binds the immutable invocation before the target chooses its preflight nonce.  The
+// encoder and decoder are pure and canonical, so a relay can reject a changed invocation before
+// it asks a requester broker to attest it.
+[[nodiscard]] auto encode_invocation_record(const Invocation &invocation) -> Result<Bytes>;
+[[nodiscard]] auto decode_invocation_record(ByteView record) -> Result<Invocation>;
 // Returns SHA-256 over the canonical PIV\x01 invocation record. The record has its own domain
 // and includes every immutable invocation field that an onward origin can attest. It never
 // accepts a challenge frame, whose nonce and broker fields are chosen later by the target.

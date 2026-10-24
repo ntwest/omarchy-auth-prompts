@@ -368,6 +368,11 @@ struct OriginAttestationSigningRequest final {
 [[nodiscard]] auto encode_origin_attestation_record(const OriginAttestation &attestation)
     -> Result<Bytes>;
 
+// Parses an exact unframed POR\x01 record and attaches only the detached signature bytes supplied
+// by the transport. It does not authorize the embedded requester identity or verify the signature.
+[[nodiscard]] auto decode_origin_attestation_record(ByteView record, ByteView signature)
+    -> Result<OriginAttestation>;
+
 // Verifies an enrolled requester-broker signature over an onward request. The target's local
 // controller is deliberately not part of this cross-host origin record.
 [[nodiscard]] auto

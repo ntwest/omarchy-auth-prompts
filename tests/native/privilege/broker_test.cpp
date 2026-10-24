@@ -685,6 +685,54 @@ extern "C" long wrapped_syscall(long number, ...) {
     return check(*encoded == *golden_vector, "origin record matches protocol golden vector");
 }
 
+[[nodiscard]] auto origin_record_decoder_is_canonical() -> bool {
+    privilege::OriginAttestation attestation;
+    attestation.route_id.value.front() = std::byte{1};
+    attestation.request_id.value.front() = std::byte{2};
+    attestation.target_nonce.value.front() = std::byte{3};
+    attestation.requester_caller = {.uid = 1'000U, .pid = 4'242, .start_identity = 77U};
+    attestation.invocation_digest = {.value = privilege::Bytes(32U, std::byte{0xA5})};
+    attestation.requester_broker = identity("unverified-record-identity");
+    const privilege::Bytes detached_signature{std::byte{0}, std::byte{0xD3}, std::byte{0x7F}};
+    const auto encoded = privilege::encode_origin_attestation_record(attestation);
+    if (!encoded.has_value()) {
+        return check(false, "canonical POR fixture encodes");
+    }
+    const auto decoded = privilege::decode_origin_attestation_record(*encoded, detached_signature);
+    if (!decoded.has_value()) {
+        return check(false, "canonical POR record decodes");
+    }
+    auto zero_route = *encoded;
+    std::ranges::fill(zero_route.begin() + 4, zero_route.begin() + 20, std::byte{});
+    auto trailing = *encoded;
+    trailing.push_back(std::byte{});
+    auto short_digest = *encoded;
+    short_digest.erase(short_digest.begin() + 108);
+    return check(decoded->route_id.value == attestation.route_id.value &&
+                     decoded->request_id.value == attestation.request_id.value &&
+                     decoded->target_nonce.value == attestation.target_nonce.value &&
+                     decoded->requester_caller.uid == attestation.requester_caller.uid &&
+                     decoded->requester_caller.pid == attestation.requester_caller.pid &&
+                     decoded->requester_caller.start_identity ==
+                         attestation.requester_caller.start_identity &&
+                     decoded->invocation_digest.value == attestation.invocation_digest.value &&
+                     decoded->requester_broker.pinned_key ==
+                         attestation.requester_broker.pinned_key &&
+                     decoded->signature == detached_signature,
+                 "POR decoder preserves unverified record fields and detached signature") &&
+           check(!privilege::decode_origin_attestation_record(*encoded, {}).has_value(),
+                 "POR decoder refuses a missing detached signature") &&
+           check(!privilege::decode_origin_attestation_record(zero_route, detached_signature)
+                      .has_value(),
+                 "POR decoder refuses a zero route identifier") &&
+           check(!privilege::decode_origin_attestation_record(trailing, detached_signature)
+                      .has_value(),
+                 "POR decoder refuses trailing bytes") &&
+           check(!privilege::decode_origin_attestation_record(short_digest, detached_signature)
+                      .has_value(),
+                 "POR decoder requires a 32-byte invocation digest");
+}
+
 [[nodiscard]] auto origin_and_commit_ordering() -> bool {
     const auto policy = privilege::RootPolicy::create(configuration());
     if (!policy.has_value()) {
@@ -1888,7 +1936,8 @@ auto main() -> int {
     return policy_accepts_enrolled_routes() && policy_refuses_invalid_enrollment() &&
                    binary_policy_ids_require_canonical_hex() && request_operation_is_closed() &&
                    policy_parser_and_secure_file_admission() &&
-                   origin_record_matches_protocol_vector() && origin_and_commit_ordering() &&
+                   origin_record_matches_protocol_vector() &&
+                   origin_record_decoder_is_canonical() && origin_and_commit_ordering() &&
                    broker_route_lifecycle_allows_later_enrolled_process() &&
                    broker_route_lifecycle_is_fail_closed() &&
                    broker_accepts_each_enrolled_key_for_each_route() &&

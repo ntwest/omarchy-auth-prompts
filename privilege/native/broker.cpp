@@ -519,6 +519,69 @@ auto append_origin_field(Bytes &target, const ByteView field) -> bool {
     return append_field(target, field);
 }
 
+class OriginRecordReader final {
+  public:
+    explicit OriginRecordReader(const ByteView record) : record_{record} {}
+
+    [[nodiscard]] auto take(const std::size_t size) -> std::optional<ByteView> {
+        if (size > record_.size() - offset_) {
+            return std::nullopt;
+        }
+        const ByteView value = record_.subspan(offset_, size);
+        offset_ += size;
+        return value;
+    }
+
+    [[nodiscard]] auto u32() -> std::optional<std::uint32_t> {
+        const auto value = take(sizeof(std::uint32_t));
+        if (!value.has_value()) {
+            return std::nullopt;
+        }
+        std::uint32_t result{};
+        for (const std::byte byte : *value) {
+            result = (result << 8U) | std::to_integer<std::uint32_t>(byte);
+        }
+        return result;
+    }
+
+    [[nodiscard]] auto u64() -> std::optional<std::uint64_t> {
+        const auto value = take(sizeof(std::uint64_t));
+        if (!value.has_value()) {
+            return std::nullopt;
+        }
+        std::uint64_t result{};
+        for (const std::byte byte : *value) {
+            result = (result << 8U) | std::to_integer<std::uint64_t>(byte);
+        }
+        return result;
+    }
+
+    [[nodiscard]] auto field() -> std::optional<Bytes> {
+        const auto size = u32();
+        const auto value = size.has_value() ? take(*size) : std::nullopt;
+        return value.has_value() ? std::optional<Bytes>{Bytes{value->begin(), value->end()}}
+                                 : std::nullopt;
+    }
+
+    [[nodiscard]] auto finished() const noexcept -> bool { return offset_ == record_.size(); }
+
+  private:
+    ByteView record_;
+    std::size_t offset_{};
+};
+
+template <std::size_t Size>
+[[nodiscard]] auto origin_identifier(OriginRecordReader &reader)
+    -> std::optional<std::array<std::byte, Size>> {
+    const auto source = reader.take(Size);
+    if (!source.has_value()) {
+        return std::nullopt;
+    }
+    std::array<std::byte, Size> result{};
+    std::ranges::copy(*source, result.begin());
+    return result;
+}
+
 using MonotonicClock = std::chrono::steady_clock;
 
 [[nodiscard]] auto milliseconds_until(const MonotonicClock::time_point deadline)
@@ -1353,6 +1416,59 @@ auto encode_origin_attestation_record(const OriginAttestation &attestation) -> R
         return std::unexpected{Error::invalid_input};
     }
     return record;
+}
+
+auto decode_origin_attestation_record(const ByteView record, const ByteView signature)
+    -> Result<OriginAttestation> {
+    constexpr std::array origin_magic{
+        std::byte{'P'},
+        std::byte{'O'},
+        std::byte{'R'},
+        std::byte{1},
+    };
+    if (record.size() > Limits::maximum_frame_bytes || signature.empty() ||
+        signature.size() > Limits::maximum_frame_bytes) {
+        return std::unexpected{Error::invalid_input};
+    }
+    OriginRecordReader reader{record};
+    const auto magic = reader.take(origin_magic.size());
+    const auto route_id = origin_identifier<16U>(reader);
+    const auto request_id = origin_identifier<16U>(reader);
+    const auto target_nonce = origin_identifier<32U>(reader);
+    const auto caller_uid = reader.u64();
+    const auto caller_pid = reader.u64();
+    const auto caller_start = reader.u64();
+    const auto invocation_digest = reader.field();
+    const auto requester_broker = reader.field();
+    if (!magic.has_value() || !std::ranges::equal(*magic, origin_magic) || !route_id.has_value() ||
+        !request_id.has_value() || !target_nonce.has_value() || !caller_uid.has_value() ||
+        !caller_pid.has_value() || !caller_start.has_value() || !invocation_digest.has_value() ||
+        !requester_broker.has_value() || !reader.finished() || all_zero(*route_id) ||
+        all_zero(*request_id) || all_zero(*target_nonce) || *caller_uid == 0U ||
+        *caller_uid > std::numeric_limits<UserId>::max() || *caller_pid == 0U ||
+        *caller_pid > static_cast<std::uint64_t>(std::numeric_limits<ProcessId>::max()) ||
+        *caller_start == 0U || invocation_digest->size() != 32U || requester_broker->empty()) {
+        return std::unexpected{Error::invalid_input};
+    }
+    OriginAttestation attestation{
+        .route_id = {.value = *route_id},
+        .request_id = {.value = *request_id},
+        .target_nonce = {.value = *target_nonce},
+        .requester_caller =
+            {
+                .uid = static_cast<UserId>(*caller_uid),
+                .pid = static_cast<ProcessId>(*caller_pid),
+                .start_identity = *caller_start,
+            },
+        .invocation_digest = {.value = *invocation_digest},
+        .requester_broker = {.pinned_key = *requester_broker},
+        .signature = Bytes{signature.begin(), signature.end()},
+    };
+    const auto canonical = encode_origin_attestation_record(attestation);
+    if (!canonical.has_value() || !std::ranges::equal(*canonical, record)) {
+        return std::unexpected{Error::invalid_input};
+    }
+    return attestation;
 }
 
 auto verify_origin_attestation(const OriginAttestation &attestation,

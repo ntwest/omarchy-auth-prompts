@@ -616,7 +616,7 @@ auto approval_record_for_challenge(const Challenge &challenge) -> Result<Approva
     return record;
 }
 
-auto invocation_digest(const Invocation &invocation) -> Result<ChallengeDigest> {
+auto encode_invocation_record(const Invocation &invocation) -> Result<Bytes> {
     if (!invocation_is_valid(invocation)) {
         return std::unexpected{Error::invalid_input};
     }
@@ -637,9 +637,78 @@ auto invocation_digest(const Invocation &invocation) -> Result<ChallengeDigest> 
     if (record.size() > Limits::maximum_frame_bytes) {
         return std::unexpected{Error::invalid_input};
     }
+    return record;
+}
+
+auto decode_invocation_record(const ByteView record) -> Result<Invocation> {
+    if (record.size() > Limits::maximum_frame_bytes) {
+        return std::unexpected{Error::invalid_input};
+    }
+    Reader reader{record};
+    const auto magic = reader.take(invocation_magic.size());
+    const auto argument_count = reader.u32();
+    if (!magic.has_value() || !std::ranges::equal(*magic, invocation_magic) ||
+        !argument_count.has_value() || *argument_count == 0U ||
+        *argument_count > Limits::maximum_arguments) {
+        return std::unexpected{Error::invalid_input};
+    }
+    Argv argv;
+    argv.reserve(*argument_count);
+    for (std::uint32_t index{}; index < *argument_count; ++index) {
+        const auto argument = reader.field();
+        if (!argument.has_value()) {
+            return std::unexpected{Error::invalid_input};
+        }
+        argv.push_back(*argument);
+    }
+    const auto executable_path = reader.field();
+    const auto executable_identity = reader.field();
+    const auto working_directory = reader.field();
+    const auto environment_policy = reader.field();
+    const auto stdin_policy = reader.u8();
+    const auto output_machine = reader.field();
+    const auto output_uid = reader.u32();
+    if (!executable_path.has_value() || !executable_identity.has_value() ||
+        !working_directory.has_value() || !environment_policy.has_value() ||
+        !stdin_policy.has_value() ||
+        *stdin_policy != static_cast<std::uint8_t>(StdinPolicy::closed) ||
+        !output_machine.has_value() || !output_uid.has_value() || !reader.finished()) {
+        return std::unexpected{Error::invalid_input};
+    }
+    Invocation invocation{
+        .argv = std::move(argv),
+        .executable =
+            {
+                .path = *executable_path,
+                .file_identity = *executable_identity,
+            },
+        .working_directory = *working_directory,
+        .environment_policy = {*environment_policy},
+        .stdin_policy = StdinPolicy::closed,
+        .output_recipient =
+            {
+                .machine = {*output_machine},
+                .uid = *output_uid,
+            },
+    };
+    if (!invocation_is_valid(invocation)) {
+        return std::unexpected{Error::invalid_input};
+    }
+    const auto canonical = encode_invocation_record(invocation);
+    if (!canonical.has_value() || !std::ranges::equal(*canonical, record)) {
+        return std::unexpected{Error::invalid_input};
+    }
+    return invocation;
+}
+
+auto invocation_digest(const Invocation &invocation) -> Result<ChallengeDigest> {
+    const auto record = encode_invocation_record(invocation);
+    if (!record.has_value()) {
+        return std::unexpected{record.error()};
+    }
     std::array<unsigned char, EVP_MAX_MD_SIZE> digest{};
     unsigned int digest_size{};
-    if (EVP_Digest(record.data(), record.size(), digest.data(), &digest_size, EVP_sha256(),
+    if (EVP_Digest(record->data(), record->size(), digest.data(), &digest_size, EVP_sha256(),
                    nullptr) != 1 ||
         digest_size != 32U) {
         return std::unexpected{Error::unavailable};
