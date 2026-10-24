@@ -72,9 +72,23 @@ def _challenge() -> ChallengeV2:
     )
 
 
+class _JsonObject(dict[str, object]):
+    """A JSON object whose parser-enforced keys are always strings."""
+
+
+def _json_object(pairs: list[tuple[str, object]]) -> _JsonObject:
+    return _JsonObject(pairs)
+
+
 def _schema() -> dict[str, object]:
     path = Path(__file__).parents[1] / "privilege/protocol-v2.json"
-    return json.loads(path.read_text(encoding="utf-8"))
+    decoded: object = json.loads(
+        path.read_text(encoding="utf-8"),
+        object_pairs_hook=_json_object,
+    )
+    if not isinstance(decoded, _JsonObject):
+        raise AssertionError("the protocol schema must be a JSON object")
+    return dict(decoded)
 
 
 def _truncate(data: bytes) -> bytes:
