@@ -30,7 +30,10 @@ if TYPE_CHECKING:
 
 
 MAX_LIFETIME_SECONDS = 86_400
-MAX_RETAINED_PRIVILEGE_RUNTIMES = 4
+# Runtimes live under a per-login /run/user tmpfs. Retained regular files are
+# bounded to three 16 KiB files per directory: at most 48 MiB per parent.
+MAX_RETAINED_PRIVILEGE_RUNTIMES = 1_024
+MAX_PRIVILEGE_RUNTIME_FILE_BYTES = 16 * 1024
 _REAPER_READY_TIMEOUT_SECONDS = 2.0
 _HOST = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,252}\Z")
 _PUBLIC_KEY = re.compile(r"ssh-(?:ed25519|rsa) [A-Za-z0-9+/=]{16,}(?: [ -~]{1,120})?\Z")
@@ -548,6 +551,8 @@ def _validate_runtime_parent(paths: PrivilegeSshPaths, uid: int) -> None:
 
 
 def _write_private_file(path: Path, contents: bytes) -> None:
+    if len(contents) > MAX_PRIVILEGE_RUNTIME_FILE_BYTES:
+        raise PrivilegeSshError("privilege SSH runtime file is too large")
     try:
         descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC, 0o600)
     except OSError as error:
@@ -652,7 +657,9 @@ def create_private_runtime(
         created_files.append((paths.config, _entry(paths.config, "regular", 0o600, uid)))
         _write_private_file(paths.known_hosts, render_known_hosts(host).encode("utf-8"))
         created_files.append((paths.known_hosts, _entry(paths.known_hosts, "regular", 0o600, uid)))
-    except (OSError, PrivilegeSshError) as error:
+    except PrivilegeSshError:
+        raise
+    except OSError as error:
         raise PrivilegeSshError("could not create private privilege SSH runtime") from error
     return CreatedRuntime(root=root, files=tuple(created_files))
 

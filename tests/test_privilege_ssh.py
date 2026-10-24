@@ -1223,18 +1223,17 @@ def test_runtime_creation_failure_retains_its_private_partial_runtime(
     assert not paths.known_hosts.exists()
 
 
-def test_retained_runtime_limit_prevents_unbounded_lease_creation(tmp_path: Path) -> None:
+def test_retained_runtime_limit_allows_routine_reconnects_and_prevents_unbounded_creation(
+    tmp_path: Path,
+) -> None:
     runtime_parent = tmp_path / "runtime"
     runtime_parent.mkdir(mode=0o700)
     runtime_parent.chmod(0o700)
     host = _enrollment(_security_key_handle(tmp_path))
 
-    for slot in range(4):
-        module.create_private_runtime(
-            paths=module.PrivilegeSshPaths.for_runtime(runtime_parent / f"r{slot}"),
-            host=host,
-            uid=os.getuid(),
-        )
+    assert module.MAX_RETAINED_PRIVILEGE_RUNTIMES == 1_024
+    for slot in range(module.MAX_RETAINED_PRIVILEGE_RUNTIMES):
+        (runtime_parent / f"r{slot}").mkdir(mode=0o700)
 
     with pytest.raises(module.PrivilegeSshError, match="retained runtime limit"):
         module.create_private_runtime(
@@ -1242,6 +1241,30 @@ def test_retained_runtime_limit_prevents_unbounded_lease_creation(tmp_path: Path
             host=host,
             uid=os.getuid(),
         )
+
+
+def test_runtime_file_size_cap_refuses_data_before_creating_a_retained_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runtime_parent = tmp_path / "runtime"
+    runtime_parent.mkdir(mode=0o700)
+    runtime_parent.chmod(0o700)
+    paths = module.PrivilegeSshPaths.for_runtime(runtime_parent / "runtime-file")
+
+    def oversized_snapshot(_host: module.HostEnrollment) -> bytes:
+        return b"x" * (16 * 1024 + 1)
+
+    monkeypatch.setattr(module, "_verified_identity_snapshot", oversized_snapshot)
+
+    with pytest.raises(module.PrivilegeSshError, match="runtime file is too large"):
+        module.create_private_runtime(
+            paths=paths,
+            host=_enrollment(_security_key_handle(tmp_path)),
+            uid=os.getuid(),
+        )
+
+    assert paths.root.exists()
+    assert not paths.identity.exists()
 
 
 def test_runtime_write_failure_retains_the_partially_created_identity_snapshot(
