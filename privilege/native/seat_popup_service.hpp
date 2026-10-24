@@ -1,0 +1,190 @@
+#pragma once
+
+#include "popup_admission.hpp"
+#include "types.hpp"
+
+#include <array>
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <set>
+
+namespace omarchy::privilege {
+
+// A production adapter verifies the exact target challenge, requester origin proof, and enrolled
+// route before returning this value. It must derive the card, key, broker identities, and target
+// challenge digest from those records; the user-session caller cannot supply a trusted card.
+struct SeatPopupAdmissionRequest final {
+    RouteId route_id;
+    Bytes target_challenge_record;
+    Bytes target_challenge_signature;
+    Bytes origin_proof_record;
+    Bytes origin_proof_signature;
+};
+
+struct VerifiedSeatPopupAdmission final {
+    RequestId request_id;
+    RouteId route_id;
+    Bytes request_key;
+    ChallengeDigest target_challenge_digest;
+    PopupAdmissionCard card;
+    MachineIdentity issuer_broker;
+    BootIdentity issuer_boot_identity;
+    MachineIdentity approval_seat;
+    HardwareKeyFingerprint selected_key;
+};
+
+class SeatPopupRequestVerifier {
+  public:
+    virtual ~SeatPopupRequestVerifier() = default;
+    [[nodiscard]] virtual auto verify(const SeatPopupAdmissionRequest &request)
+        -> Result<VerifiedSeatPopupAdmission> = 0;
+};
+
+enum class SeatPopupLockState : std::uint8_t {
+    unlocked,
+    locked,
+    uncertain,
+};
+
+class SeatPopupLockSource {
+  public:
+    virtual ~SeatPopupLockSource() = default;
+    [[nodiscard]] virtual auto state() const -> Result<SeatPopupLockState> = 0;
+};
+
+class SeatPopupClock {
+  public:
+    virtual ~SeatPopupClock() = default;
+    [[nodiscard]] virtual auto now() const noexcept -> std::chrono::nanoseconds = 0;
+};
+
+class SeatPopupNonceSource {
+  public:
+    virtual ~SeatPopupNonceSource() = default;
+    [[nodiscard]] virtual auto next() -> Result<Nonce> = 0;
+};
+
+struct RootPopupReplyIdentity final {
+    Bytes abstract_socket_address;
+    UserId uid{};
+    ProcessId pid{};
+    ProcessStartIdentity start_identity{};
+};
+
+// The production endpoint owns an AF_UNIX listener as root. receive_pin() must check the live
+// peer credentials and process start identity before returning data, and it may return one value.
+class RootPopupReplyEndpoint {
+  public:
+    virtual ~RootPopupReplyEndpoint() = default;
+    [[nodiscard]] virtual auto identity() const -> const RootPopupReplyIdentity & = 0;
+    [[nodiscard]] virtual auto receive_pin(const RequestId &request_id, const Nonce &nonce,
+                                           std::chrono::nanoseconds deadline) -> Result<Bytes> = 0;
+};
+
+class RootPopupReplyListener {
+  public:
+    virtual ~RootPopupReplyListener() = default;
+    [[nodiscard]] virtual auto open(const RequestId &request_id)
+        -> Result<std::unique_ptr<RootPopupReplyEndpoint>> = 0;
+};
+
+class PopupAdmissionIssuer {
+  public:
+    virtual ~PopupAdmissionIssuer() = default;
+    [[nodiscard]] virtual auto issue(const PopupAdmission &admission)
+        -> Result<SignedPopupAdmission> = 0;
+};
+
+struct SeatPopupAdmissionPolicy final {
+    std::size_t maximum_active{};
+    std::size_t maximum_tracked_requests{};
+    std::chrono::nanoseconds lifetime{};
+};
+
+struct SeatPopupAdmissionReply final {
+    PopupAdmissionCard card;
+    SignedPopupAdmission admission;
+    std::chrono::nanoseconds deadline{};
+};
+
+// Root owns this service. It never accepts a reply address or a PIN from the user-session
+// request. The user-session caller receives only a signed card and sends its answer to the
+// endpoint that this service opened as root.
+class SeatPopupAdmissionService final {
+  private:
+    struct Pending final {
+        SignedPopupAdmission admission;
+        std::unique_ptr<RootPopupReplyEndpoint> endpoint;
+        std::chrono::nanoseconds deadline{};
+    };
+
+    class ConstructionToken final {
+      private:
+        friend class SeatPopupAdmissionService;
+        ConstructionToken() = default;
+    };
+
+  public:
+    SeatPopupAdmissionService(const SeatPopupAdmissionService &) = delete;
+    auto operator=(const SeatPopupAdmissionService &) -> SeatPopupAdmissionService & = delete;
+    SeatPopupAdmissionService(SeatPopupAdmissionService &&) = delete;
+    auto operator=(SeatPopupAdmissionService &&) -> SeatPopupAdmissionService & = delete;
+    ~SeatPopupAdmissionService() = default;
+
+    [[nodiscard]] static auto
+    create(SeatPopupAdmissionPolicy policy, SeatPopupRequestVerifier &request_verifier,
+           SeatPopupLockSource &lock_source, SeatPopupClock &clock, SeatPopupNonceSource &nonces,
+           RootPopupReplyListener &reply_listener, PopupAdmissionIssuer &issuer)
+        -> Result<std::unique_ptr<SeatPopupAdmissionService>>;
+
+    SeatPopupAdmissionService(SeatPopupAdmissionPolicy policy,
+                              SeatPopupRequestVerifier &request_verifier,
+                              SeatPopupLockSource &lock_source, SeatPopupClock &clock,
+                              SeatPopupNonceSource &nonces, RootPopupReplyListener &reply_listener,
+                              PopupAdmissionIssuer &issuer, ConstructionToken) noexcept
+        : policy_{policy}, request_verifier_{request_verifier}, lock_source_{lock_source},
+          clock_{clock}, nonces_{nonces}, reply_listener_{reply_listener}, issuer_{issuer} {}
+
+    // Serializes one request ID. A lock transition, nonce failure, endpoint mismatch, or signer
+    // refusal leaves no active endpoint. The verifier is called before any root reply endpoint
+    // opens, and the lock state is checked again after that potentially slow verification.
+    [[nodiscard]] auto admit(const SeatPopupAdmissionRequest &request)
+        -> Result<SeatPopupAdmissionReply>;
+    // Cancels the exact pending request. Endpoint destruction closes the root listener.
+    [[nodiscard]] auto cancel(const RequestId &request_id) -> Result<void>;
+    // Takes exactly one reply from the root-owned endpoint. The request is consumed whether that
+    // endpoint succeeds or fails, so a captured PIN cannot be replayed after an I/O failure.
+    [[nodiscard]] auto claim_pin(const RequestId &request_id) -> Result<Bytes>;
+
+  private:
+    [[nodiscard]] auto lock_is_unlocked() const -> Result<void>;
+    [[nodiscard]] static auto valid_verified_request(const SeatPopupAdmissionRequest &request,
+                                                     const VerifiedSeatPopupAdmission &verified)
+        -> bool;
+    [[nodiscard]] auto issue_pending(const VerifiedSeatPopupAdmission &verified) -> Result<Pending>;
+    [[nodiscard]] auto store_pending(const RequestId &request_id, Pending pending) -> Result<void>;
+    [[nodiscard]] auto complete_reserved(const VerifiedSeatPopupAdmission &verified)
+        -> Result<SeatPopupAdmissionReply>;
+    [[nodiscard]] auto reserve(const RequestId &request_id) -> Result<void>;
+    auto release_reservation(const RequestId &request_id) noexcept -> void;
+    [[nodiscard]] static auto request_key(const RequestId &request_id) noexcept
+        -> std::array<std::byte, 16>;
+
+    SeatPopupAdmissionPolicy policy_;
+    SeatPopupRequestVerifier &request_verifier_;
+    SeatPopupLockSource &lock_source_;
+    SeatPopupClock &clock_;
+    SeatPopupNonceSource &nonces_;
+    RootPopupReplyListener &reply_listener_;
+    PopupAdmissionIssuer &issuer_;
+    std::mutex mutex_;
+    std::map<std::array<std::byte, 16>, Pending> pending_;
+    std::set<std::array<std::byte, 16>> tracked_requests_;
+    std::set<std::array<std::byte, 16>> reservations_;
+};
+
+} // namespace omarchy::privilege

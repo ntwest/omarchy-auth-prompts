@@ -1,0 +1,292 @@
+#include "seat_popup_service.hpp"
+
+#include "popup_admission.hpp"
+#include "types.hpp"
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cstddef>
+#include <expected>
+#include <memory>
+#include <mutex>
+#include <utility>
+
+namespace omarchy::privilege {
+namespace {
+
+constexpr UserId root_uid{0U};
+constexpr std::size_t maximum_request_key_bytes{64U};
+constexpr auto maximum_lifetime = std::chrono::seconds{2};
+
+[[nodiscard]] auto is_nonzero(const std::array<std::byte, 16> &value) noexcept -> bool {
+    return std::ranges::any_of(value, [](const std::byte byte) { return byte != std::byte{}; });
+}
+
+[[nodiscard]] auto valid_reply_identity(const RootPopupReplyIdentity &identity) noexcept -> bool {
+    return !identity.abstract_socket_address.empty() &&
+           identity.abstract_socket_address.size() <= 108U &&
+           identity.abstract_socket_address.front() == std::byte{} && identity.uid == root_uid &&
+           identity.pid > 0 && identity.start_identity != 0U;
+}
+
+auto wipe(Bytes &value) noexcept -> void { std::ranges::fill(value, std::byte{}); }
+
+} // namespace
+
+auto SeatPopupAdmissionService::create(SeatPopupAdmissionPolicy policy,
+                                       SeatPopupRequestVerifier &request_verifier,
+                                       SeatPopupLockSource &lock_source, SeatPopupClock &clock,
+                                       SeatPopupNonceSource &nonces,
+                                       RootPopupReplyListener &reply_listener,
+                                       PopupAdmissionIssuer &issuer)
+    -> Result<std::unique_ptr<SeatPopupAdmissionService>> {
+    if (policy.maximum_active == 0U || policy.maximum_tracked_requests == 0U ||
+        policy.maximum_active > policy.maximum_tracked_requests ||
+        policy.lifetime <= std::chrono::nanoseconds{} || policy.lifetime > maximum_lifetime) {
+        return std::unexpected{Error::invalid_input};
+    }
+    return std::make_unique<SeatPopupAdmissionService>(policy, request_verifier, lock_source, clock,
+                                                       nonces, reply_listener, issuer,
+                                                       ConstructionToken{});
+}
+
+auto SeatPopupAdmissionService::admit(const SeatPopupAdmissionRequest &request)
+    -> Result<SeatPopupAdmissionReply> {
+    const auto initial_lock = lock_is_unlocked();
+    if (!initial_lock.has_value()) {
+        return std::unexpected{initial_lock.error()};
+    }
+    const auto verified = request_verifier_.verify(request);
+    if (!verified.has_value()) {
+        return std::unexpected{verified.error()};
+    }
+    if (!valid_verified_request(request, *verified)) {
+        return std::unexpected{Error::denied};
+    }
+    const auto reserved = reserve(verified->request_id);
+    if (!reserved.has_value()) {
+        return std::unexpected{reserved.error()};
+    }
+    struct Reservation final {
+        SeatPopupAdmissionService &service;
+        RequestId request_id;
+        bool release{true};
+        Reservation(SeatPopupAdmissionService &service_value, RequestId request_id_value) noexcept
+            : service{service_value}, request_id{request_id_value} {}
+        Reservation(const Reservation &) = delete;
+        auto operator=(const Reservation &) -> Reservation & = delete;
+        Reservation(Reservation &&) = delete;
+        auto operator=(Reservation &&) -> Reservation & = delete;
+        ~Reservation() {
+            if (release) {
+                service.release_reservation(request_id);
+            }
+        }
+    } reservation{*this, verified->request_id};
+    const auto completed = complete_reserved(*verified);
+    if (!completed.has_value()) {
+        return std::unexpected{completed.error()};
+    }
+    reservation.release = false;
+    return *completed;
+}
+
+auto SeatPopupAdmissionService::valid_verified_request(const SeatPopupAdmissionRequest &request,
+                                                       const VerifiedSeatPopupAdmission &verified)
+    -> bool {
+    return is_nonzero(verified.request_id.value) &&
+           verified.route_id.value == request.route_id.value && !verified.request_key.empty() &&
+           verified.request_key.size() <= maximum_request_key_bytes &&
+           verified.card.request_id.value == verified.request_id.value;
+}
+
+auto SeatPopupAdmissionService::issue_pending(const VerifiedSeatPopupAdmission &verified)
+    -> Result<Pending> {
+    const auto after_verify_lock = lock_is_unlocked();
+    if (!after_verify_lock.has_value()) {
+        return std::unexpected{after_verify_lock.error()};
+    }
+    const auto digest = popup_admission_card_digest(verified.card);
+    if (!digest.has_value()) {
+        return std::unexpected{digest.error()};
+    }
+    auto endpoint = reply_listener_.open(verified.request_id);
+    if (!endpoint.has_value()) {
+        return std::unexpected{endpoint.error()};
+    }
+    if (*endpoint == nullptr || !valid_reply_identity((*endpoint)->identity())) {
+        return std::unexpected{Error::denied};
+    }
+    const auto nonce = nonces_.next();
+    if (!nonce.has_value()) {
+        return std::unexpected{nonce.error()};
+    }
+    const auto issued_at = clock_.now();
+    if (issued_at > std::chrono::nanoseconds::max() - policy_.lifetime) {
+        return std::unexpected{Error::expired};
+    }
+    const auto deadline = issued_at + policy_.lifetime;
+    if (deadline <= issued_at) {
+        return std::unexpected{Error::expired};
+    }
+    const RootPopupReplyIdentity &identity = (*endpoint)->identity();
+    const PopupAdmission unsigned_admission{
+        .request_id = verified.request_id,
+        .request_key = verified.request_key,
+        .displayed_card_digest = *digest,
+        .reply_socket_address = identity.abstract_socket_address,
+        .reply_server_uid = identity.uid,
+        .reply_server_pid = identity.pid,
+        .reply_server_start = identity.start_identity,
+        .issued_at = issued_at,
+        .expires_at = deadline,
+        .issuer_broker = verified.issuer_broker,
+        .issuer_boot_identity = verified.issuer_boot_identity,
+        .approval_seat = verified.approval_seat,
+        .selected_key = verified.selected_key,
+        .one_use_nonce = *nonce,
+    };
+    const auto expected_record = encode_popup_admission_record(unsigned_admission);
+    if (!expected_record.has_value()) {
+        return std::unexpected{expected_record.error()};
+    }
+    const auto issued = issuer_.issue(unsigned_admission);
+    if (!issued.has_value()) {
+        return std::unexpected{issued.error()};
+    }
+    const auto actual_record = encode_popup_admission_record(issued->admission);
+    if (!actual_record.has_value() || *actual_record != *expected_record ||
+        issued->signature.empty()) {
+        return std::unexpected{Error::denied};
+    }
+    const auto after_issue_lock = lock_is_unlocked();
+    if (!after_issue_lock.has_value()) {
+        return std::unexpected{after_issue_lock.error()};
+    }
+    if (clock_.now() >= deadline) {
+        return std::unexpected{Error::expired};
+    }
+    return Pending{.admission = *issued, .endpoint = std::move(*endpoint), .deadline = deadline};
+}
+
+auto SeatPopupAdmissionService::store_pending(const RequestId &request_id, Pending pending)
+    -> Result<void> {
+    const auto key = request_key(request_id);
+    const std::scoped_lock lock{mutex_};
+    if (pending_.size() >= policy_.maximum_active ||
+        tracked_requests_.size() >= policy_.maximum_tracked_requests ||
+        !reservations_.contains(key)) {
+        return std::unexpected{Error::unavailable};
+    }
+    const auto [tracked, tracked_inserted] = tracked_requests_.insert(key);
+    if (!tracked_inserted) {
+        return std::unexpected{Error::denied};
+    }
+    const bool inserted = pending_.emplace(key, std::move(pending)).second;
+    if (!inserted) {
+        tracked_requests_.erase(tracked);
+        return std::unexpected{Error::denied};
+    }
+    reservations_.erase(key);
+    return {};
+}
+
+auto SeatPopupAdmissionService::complete_reserved(const VerifiedSeatPopupAdmission &verified)
+    -> Result<SeatPopupAdmissionReply> {
+    auto pending = issue_pending(verified);
+    if (!pending.has_value()) {
+        return std::unexpected{pending.error()};
+    }
+    SeatPopupAdmissionReply reply{
+        .card = verified.card,
+        .admission = pending->admission,
+        .deadline = pending->deadline,
+    };
+    const auto stored = store_pending(verified.request_id, std::move(*pending));
+    if (!stored.has_value()) {
+        return std::unexpected{stored.error()};
+    }
+    return reply;
+}
+
+auto SeatPopupAdmissionService::cancel(const RequestId &request_id) -> Result<void> {
+    const auto key = request_key(request_id);
+    std::unique_ptr<RootPopupReplyEndpoint> endpoint;
+    {
+        const std::scoped_lock lock{mutex_};
+        const auto pending = pending_.find(key);
+        if (pending == pending_.end()) {
+            return std::unexpected{Error::denied};
+        }
+        endpoint = std::move(pending->second.endpoint);
+        pending_.erase(pending);
+    }
+    return {};
+}
+
+auto SeatPopupAdmissionService::claim_pin(const RequestId &request_id) -> Result<Bytes> {
+    const auto before_lock = lock_is_unlocked();
+    if (!before_lock.has_value()) {
+        return std::unexpected{before_lock.error()};
+    }
+    const auto key = request_key(request_id);
+    Pending pending{};
+    {
+        const std::scoped_lock lock{mutex_};
+        const auto found = pending_.find(key);
+        if (found == pending_.end()) {
+            return std::unexpected{Error::denied};
+        }
+        if (clock_.now() >= found->second.deadline) {
+            pending_.erase(found);
+            return std::unexpected{Error::expired};
+        }
+        pending = std::move(found->second);
+        pending_.erase(found);
+    }
+    auto pin = pending.endpoint->receive_pin(request_id, pending.admission.admission.one_use_nonce,
+                                             pending.deadline);
+    const auto after_lock = lock_is_unlocked();
+    if (!pin.has_value()) {
+        return std::unexpected{pin.error()};
+    }
+    if (!after_lock.has_value() || clock_.now() >= pending.deadline) {
+        wipe(*pin);
+        return std::unexpected{after_lock.has_value() ? Error::expired : after_lock.error()};
+    }
+    return std::move(*pin);
+}
+
+auto SeatPopupAdmissionService::lock_is_unlocked() const -> Result<void> {
+    const auto state = lock_source_.state();
+    if (!state.has_value()) {
+        return std::unexpected{state.error()};
+    }
+    return *state == SeatPopupLockState::unlocked ? Result<void>{}
+                                                  : Result<void>{std::unexpected{Error::cancelled}};
+}
+
+auto SeatPopupAdmissionService::reserve(const RequestId &request_id) -> Result<void> {
+    const auto key = request_key(request_id);
+    const std::scoped_lock lock{mutex_};
+    if (tracked_requests_.contains(key) || reservations_.contains(key) ||
+        pending_.size() >= policy_.maximum_active ||
+        tracked_requests_.size() >= policy_.maximum_tracked_requests) {
+        return std::unexpected{Error::denied};
+    }
+    reservations_.insert(key);
+    return {};
+}
+
+auto SeatPopupAdmissionService::release_reservation(const RequestId &request_id) noexcept -> void {
+    const std::scoped_lock lock{mutex_};
+    reservations_.erase(request_key(request_id));
+}
+
+auto SeatPopupAdmissionService::request_key(const RequestId &request_id) noexcept
+    -> std::array<std::byte, 16> {
+    return request_id.value;
+}
+
+} // namespace omarchy::privilege
