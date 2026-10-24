@@ -37,6 +37,9 @@ readonly broker_test="${repository_dir}/tests/native/privilege/broker_test.cpp"
 readonly broker_wire_header="${source_dir}/broker_wire.hpp"
 readonly broker_wire="${source_dir}/broker_wire.cpp"
 readonly broker_wire_test="${repository_dir}/tests/native/privilege/broker_wire_test.cpp"
+readonly broker_executor_header="${source_dir}/broker_executor.hpp"
+readonly broker_executor="${source_dir}/broker_executor.cpp"
+readonly broker_executor_test="${repository_dir}/tests/native/privilege/broker_executor_test.cpp"
 
 mkdir -p "${build_dir}"
 chmod 700 "${build_dir}"
@@ -54,7 +57,8 @@ run_format() {
         "${source_dir}/launcher.hpp" "${launcher}" "${offline_verifier}" "${launcher_test}" \
         "${source_dir}/polkit_agent.hpp" "${polkit_agent}" "${polkit_agent_test}" \
         "${broker_header}" "${broker}" "${broker_test}" \
-        "${broker_wire_header}" "${broker_wire}" "${broker_wire_test}"
+        "${broker_wire_header}" "${broker_wire}" "${broker_wire_test}" \
+        "${broker_executor_header}" "${broker_executor}" "${broker_executor_test}"
 }
 
 run_lint() {
@@ -68,7 +72,8 @@ run_lint() {
         "${scope_test}" "${authority_suite}" "${callback_suite}" "${authority_marker_test}" \
         "${scope_outcome_marker_test}" \
         "${launcher}" "${offline_verifier}" "${launcher_test}" "${polkit_agent}" "${polkit_agent_test}" \
-        "${broker}" "${broker_test}" "${broker_wire}" "${broker_wire_test}"
+        "${broker}" "${broker_test}" "${broker_wire}" "${broker_wire_test}" \
+        "${broker_executor}" "${broker_executor_test}"
 }
 
 run_tests() {
