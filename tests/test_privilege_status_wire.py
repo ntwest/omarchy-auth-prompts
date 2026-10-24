@@ -95,6 +95,15 @@ def test_issue_request_matches_native_golden_bytes() -> None:
     assert decode_status_wire_request(frame) == StatusIssueRequest(_REQUEST_ID)
 
 
+@pytest.mark.parametrize("identifier", ["not-bytes", bytearray(_REQUEST_ID)])
+def test_issue_encoder_refuses_nonbytes_request_identifier(identifier: object) -> None:
+    request = StatusIssueRequest(_REQUEST_ID)
+    object.__setattr__(request, "request_id", identifier)
+
+    with pytest.raises(StatusWireCodecError):
+        encode_status_wire_request(request)
+
+
 def test_answer_request_preserves_the_exact_signed_proof() -> None:
     source = SignedStatusEnvelope(record=_proof(), signature=b"\x03\x00\x04")
 
@@ -152,6 +161,12 @@ def test_request_decoder_refuses_noncanonical_or_oversized_frames(frame: bytes) 
         decode_status_wire_request(frame)
 
 
+@pytest.mark.parametrize("frame", ["PSRQ", bytearray(b"PSRQ"), memoryview(b"PSRQ")])
+def test_request_decoder_refuses_nonbytes_frames(frame: object) -> None:
+    with pytest.raises(StatusWireCodecError):
+        decode_status_wire_request(frame)
+
+
 @pytest.mark.parametrize(
     "frame",
     [
@@ -162,5 +177,11 @@ def test_request_decoder_refuses_noncanonical_or_oversized_frames(frame: bytes) 
     ],
 )
 def test_response_decoder_refuses_wrong_operation_or_noncanonical_disposition(frame: bytes) -> None:
+    with pytest.raises(StatusWireCodecError):
+        decode_status_wire_response(frame, expected=StatusWireOperation.ISSUE)
+
+
+@pytest.mark.parametrize("frame", ["PSRS", bytearray(b"PSRS"), memoryview(b"PSRS")])
+def test_response_decoder_refuses_nonbytes_frames(frame: object) -> None:
     with pytest.raises(StatusWireCodecError):
         decode_status_wire_response(frame, expected=StatusWireOperation.ISSUE)

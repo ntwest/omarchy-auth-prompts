@@ -120,13 +120,13 @@ class _Reader:
         return self._offset == len(self._contents)
 
 
-def _nonzero_identifier(value: bytes, *, size: int, label: str) -> None:
-    if len(value) != size or not any(value):
+def _nonzero_identifier(value: object, *, size: int, label: str) -> None:
+    if not isinstance(value, bytes) or len(value) != size or not any(value):
         raise StatusWireCodecError(f"status-wire {label} is invalid")
 
 
-def _bounded_frame(frame: bytes) -> bytes:
-    if not 0 < len(frame) <= _MAX_FRAME_BYTES:
+def _bounded_frame(frame: object) -> bytes:
+    if not isinstance(frame, bytes) or not 0 < len(frame) <= _MAX_FRAME_BYTES:
         raise StatusWireCodecError("status-wire frame exceeds its byte limit")
     return frame
 
@@ -231,10 +231,9 @@ def encode_status_wire_request(request: object) -> bytes:
     )
 
 
-def decode_status_wire_request(frame: bytes) -> StatusWireRequest:
+def decode_status_wire_request(frame: object) -> StatusWireRequest:
     """Decode exactly one canonical PSRQ frame and retain its signed bytes verbatim."""
-    _bounded_frame(frame)
-    reader = _Reader(frame)
+    reader = _Reader(_bounded_frame(frame))
     if reader.take(len(_REQUEST_MAGIC)) != _REQUEST_MAGIC:
         raise StatusWireCodecError("status-wire request has the wrong magic")
     try:
@@ -286,12 +285,11 @@ def encode_status_wire_response(response: object) -> bytes:
 
 
 def decode_status_wire_response(
-    frame: bytes, *, expected: StatusWireOperation
+    frame: object, *, expected: StatusWireOperation
 ) -> StatusWireResponse:
     """Decode exactly one PSRS frame for its expected operation without verification."""
     expected_operation = _operation(expected)
-    _bounded_frame(frame)
-    reader = _Reader(frame)
+    reader = _Reader(_bounded_frame(frame))
     if reader.take(len(_RESPONSE_MAGIC)) != _RESPONSE_MAGIC:
         raise StatusWireCodecError("status-wire response has the wrong magic")
     try:
