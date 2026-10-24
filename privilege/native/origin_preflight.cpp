@@ -1,0 +1,214 @@
+#include "origin_preflight.hpp"
+
+#include "broker.hpp"
+#include "scope.hpp"
+#include "types.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cerrno>
+#include <chrono>
+#include <cstddef>
+#include <expected>
+#include <memory>
+#include <mutex>
+#include <sys/random.h>
+#include <sys/types.h>
+#include <utility>
+
+namespace omarchy::privilege {
+namespace {
+
+[[nodiscard]] auto nonzero(const std::array<std::byte, 16> &value) -> bool {
+    return std::ranges::any_of(value, [](const std::byte byte) { return byte != std::byte{}; });
+}
+
+[[nodiscard]] auto nonzero(const std::array<std::byte, 32> &value) -> bool {
+    return std::ranges::any_of(value, [](const std::byte byte) { return byte != std::byte{}; });
+}
+
+[[nodiscard]] auto valid_digest(const ChallengeDigest &digest) -> bool {
+    return digest.value.size() == 32U;
+}
+
+[[nodiscard]] auto valid_peer(const KernelPeer &peer) -> bool {
+    const ProcessIdentity &process = peer.process();
+    return peer.pidfd() >= 0 && peer.transferred_descriptor_count() == 0U && process.uid != 0U &&
+           process.pid > 0 && process.start_identity != 0U && peer.cgroup_identity() != 0U;
+}
+
+[[nodiscard]] auto same_peer(const KernelPeer &peer, const OriginPreflight &preflight) -> bool {
+    return peer.process().uid == preflight.relay_peer.uid &&
+           peer.process().pid == preflight.relay_peer.pid &&
+           peer.process().start_identity == preflight.relay_peer.start_identity &&
+           peer.cgroup_identity() == preflight.relay_cgroup;
+}
+
+[[nodiscard]] auto policy_matches(const RootPolicy &current, const OriginPreflightPolicy &expected)
+    -> bool {
+    return current.policy_generation() == expected.policy_generation &&
+           current.boot_identity().value == expected.target_boot_identity.value;
+}
+
+[[nodiscard]] auto new_nonce() -> Result<Nonce> {
+    Nonce nonce;
+    std::size_t offset{};
+    while (offset < nonce.value.size()) {
+        const ssize_t received =
+            ::getrandom(nonce.value.data() + offset, nonce.value.size() - offset, GRND_NONBLOCK);
+        if (received < 0 && errno == EINTR) {
+            continue;
+        }
+        if (received <= 0) {
+            return std::unexpected{Error::unavailable};
+        }
+        offset += static_cast<std::size_t>(received);
+    }
+    return nonzero(nonce.value) ? Result<Nonce>{nonce}
+                                : Result<Nonce>{std::unexpected{Error::unavailable}};
+}
+
+} // namespace
+
+auto SteadyOriginPreflightClock::now() const noexcept -> std::chrono::steady_clock::time_point {
+    return std::chrono::steady_clock::now();
+}
+
+auto NativeOriginAttestationVerifier::verify(const OriginAttestation &attestation,
+                                             const RouteEnrollment &enrollment,
+                                             const Nonce &target_nonce,
+                                             const ChallengeDigest &invocation_digest) const
+    -> Result<void> {
+    return verify_origin_attestation(attestation, enrollment, target_nonce, invocation_digest);
+}
+
+OriginPreflightState::OriginPreflightState(OriginPreflightPolicy policy,
+                                           const OriginPreflightClock &clock,
+                                           const OriginAttestationVerifier &verifier,
+                                           ConstructionToken) noexcept
+    : policy_{std::move(policy)}, clock_{clock}, verifier_{verifier} {}
+
+auto OriginPreflightState::create(OriginPreflightPolicy policy, const OriginPreflightClock &clock,
+                                  const OriginAttestationVerifier &verifier)
+    -> Result<std::unique_ptr<OriginPreflightState>> {
+    if (policy.target_boot_identity.value.empty() ||
+        policy.lifetime <= std::chrono::nanoseconds{} ||
+        policy.lifetime > Limits::maximum_approval_duration || policy.maximum_pending == 0U ||
+        policy.maximum_pending > Limits::maximum_pending_jobs_per_uid) {
+        return std::unexpected{Error::invalid_input};
+    }
+    return std::make_unique<OriginPreflightState>(std::move(policy), clock, verifier,
+                                                  ConstructionToken{});
+}
+
+auto OriginPreflightState::prune_expired(const std::chrono::steady_clock::time_point now) -> void {
+    std::erase_if(pending_, [now](const auto &entry) { return entry.second.expires_at <= now; });
+}
+
+auto OriginPreflightState::issue(const KernelPeer &peer, const RootPolicy &policy,
+                                 const RequestId &request_id, const RouteId &route_id,
+                                 const ChallengeDigest &invocation_digest)
+    -> Result<OriginPreflight> {
+    if (!valid_peer(peer) || !nonzero(request_id.value) || !nonzero(route_id.value) ||
+        !valid_digest(invocation_digest) || !policy_matches(policy, policy_)) {
+        return std::unexpected{Error::denied};
+    }
+    const RouteEnrollment *const enrollment = policy.find_route(route_id);
+    if (enrollment == nullptr) {
+        return std::unexpected{Error::denied};
+    }
+    const auto nonce = new_nonce();
+    if (!nonce.has_value()) {
+        return std::unexpected{nonce.error()};
+    }
+    const auto now = clock_.now();
+    const auto expiry = now + policy_.lifetime;
+    std::scoped_lock const lock{mutex_};
+    prune_expired(now);
+    const bool nonce_already_pending = std::ranges::any_of(pending_, [&nonce](const auto &entry) {
+        return entry.second.preflight.target_nonce.value == nonce->value;
+    });
+    if (pending_.size() >= policy_.maximum_pending || pending_.contains(request_id.value) ||
+        nonce_already_pending) {
+        return std::unexpected{Error::denied};
+    }
+    const OriginPreflight preflight{
+        .request_id = request_id,
+        .route_id = route_id,
+        .target_nonce = *nonce,
+        .relay_peer = peer.process(),
+        .relay_cgroup = peer.cgroup_identity(),
+        .invocation_digest = invocation_digest,
+        .target_boot_identity = policy_.target_boot_identity,
+        .policy_generation = policy_.policy_generation,
+    };
+    const auto [unused, inserted] =
+        pending_.emplace(request_id.value, Pending{
+                                               .preflight = preflight,
+                                               .expires_at = expiry,
+                                               .requester_broker = enrollment->requester_broker,
+                                           });
+    return inserted ? Result<OriginPreflight>{preflight}
+                    : Result<OriginPreflight>{std::unexpected{Error::unavailable}};
+}
+
+auto OriginPreflightState::claim(const KernelPeer &peer, const RootPolicy &policy,
+                                 const OriginAttestation &attestation)
+    -> Result<VerifiedOriginPreflight> {
+    if (!valid_peer(peer) || !nonzero(attestation.request_id.value) ||
+        !nonzero(attestation.target_nonce.value) || !policy_matches(policy, policy_)) {
+        return std::unexpected{Error::denied};
+    }
+    Pending pending{};
+    {
+        std::scoped_lock const lock{mutex_};
+        const auto now = clock_.now();
+        prune_expired(now);
+        const auto found = pending_.find(attestation.request_id.value);
+        if (found == pending_.end() ||
+            found->second.preflight.route_id.value != attestation.route_id.value ||
+            found->second.preflight.target_nonce.value != attestation.target_nonce.value ||
+            !same_peer(peer, found->second.preflight)) {
+            return std::unexpected{Error::denied};
+        }
+        pending = found->second;
+    }
+    const RouteEnrollment *const enrollment = policy.find_route(pending.preflight.route_id);
+    if (enrollment == nullptr ||
+        enrollment->requester_broker.pinned_key != pending.requester_broker.pinned_key) {
+        return std::unexpected{Error::denied};
+    }
+    const auto verified = verifier_.verify(attestation, *enrollment, pending.preflight.target_nonce,
+                                           pending.preflight.invocation_digest);
+    if (!verified.has_value()) {
+        return std::unexpected{verified.error()};
+    }
+    {
+        std::scoped_lock const lock{mutex_};
+        const auto now = clock_.now();
+        prune_expired(now);
+        const auto found = pending_.find(attestation.request_id.value);
+        if (found == pending_.end() ||
+            found->second.preflight.target_nonce.value != attestation.target_nonce.value ||
+            found->second.preflight.route_id.value != attestation.route_id.value ||
+            !same_peer(peer, found->second.preflight)) {
+            return std::unexpected{Error::denied};
+        }
+        pending_.erase(found);
+    }
+    return VerifiedOriginPreflight{
+        .preflight = pending.preflight,
+        .original_caller = attestation.requester_caller,
+        .requester_broker = pending.requester_broker,
+    };
+}
+
+auto OriginPreflightState::close_route(const RouteId &route_id) -> void {
+    std::scoped_lock const lock{mutex_};
+    prune_expired(clock_.now());
+    std::erase_if(pending_, [&route_id](const auto &entry) {
+        return entry.second.preflight.route_id.value == route_id.value;
+    });
+}
+
+} // namespace omarchy::privilege

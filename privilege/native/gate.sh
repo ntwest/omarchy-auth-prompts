@@ -34,6 +34,9 @@ readonly status_helper_crypto_test="${repository_dir}/tests/native/privilege/sta
 readonly status_runtime_header="${source_dir}/status_runtime.hpp"
 readonly status_runtime="${source_dir}/status_runtime.cpp"
 readonly status_runtime_test="${repository_dir}/tests/native/privilege/status_runtime_test.cpp"
+readonly origin_preflight_header="${source_dir}/origin_preflight.hpp"
+readonly origin_preflight="${source_dir}/origin_preflight.cpp"
+readonly origin_preflight_test="${repository_dir}/tests/native/privilege/origin_preflight_test.cpp"
 readonly outcomes="${source_dir}/outcomes.cpp"
 readonly outcomes_test="${repository_dir}/tests/native/privilege/outcomes_test.cpp"
 readonly scope="${source_dir}/scope.cpp"
@@ -78,6 +81,7 @@ run_format() {
         "${status_owner_adapter}" "${status_owner_adapter_test}" "${status_helper_crypto_header}" \
         "${status_helper_crypto}" "${status_helper_crypto_test}" "${types_test}" "${policy_test}" \
         "${status_runtime_header}" "${status_runtime}" "${status_runtime_test}" \
+        "${origin_preflight_header}" "${origin_preflight}" "${origin_preflight_test}" \
         "${protocol_test}" "${source_dir}/outcomes.hpp" "${outcomes}" "${outcomes_test}" \
         "${source_dir}/scope.hpp" "${scope}" "${scope_suite}" "${scope_test}" \
         "${authority_suite}" "${callback_suite}" "${authority_marker_test}" "${scope_outcome_marker_test}" \
@@ -101,6 +105,7 @@ run_lint() {
         "${status_session_test}" "${status_owner_adapter}" "${status_owner_adapter_test}" "${outcomes}" \
         "${status_helper_crypto}" "${status_helper_crypto_test}" \
         "${status_runtime}" "${status_runtime_test}" \
+        "${origin_preflight}" "${origin_preflight_test}" \
         "${outcomes_test}" "${scope}" "${scope_suite}" \
         "${scope_test}" "${authority_suite}" "${callback_suite}" "${authority_marker_test}" \
         "${scope_outcome_marker_test}" \
