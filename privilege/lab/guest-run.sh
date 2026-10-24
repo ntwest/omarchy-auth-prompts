@@ -992,6 +992,7 @@ PY
         printf 'authority_one_native exit=%s\n' "$native_status" >&2
         if [[ $admission == admission ]]; then
             tail -n 50 /run/omarchy-privilege-lab/authority.log >&2
+            grep -F 'authority route rpc stage=' /run/omarchy-privilege-lab/authority.log >&2 || true
             tail -n 50 /run/omarchy-privilege-lab/authority.log >/dev/ttyS0
         else
             sed -n '1,32p' /run/omarchy-privilege-lab/authority.log >&2
