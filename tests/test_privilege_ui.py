@@ -29,7 +29,9 @@ def test_privilege_plugin_is_separate_from_ssh_and_has_request_cleanup() -> None
     assert manifest["id"] == "ntw.privilege-seat"
     assert manifest["entryPoints"]["panel"] == "shell.qml"
     assert 'target: "privilege-seat"' in shell
-    assert "TransportModel.transition" in shell
+    assert "TransportModel.fromVerifiedProcess" in shell
+    assert 'command: ["/usr/libexec/omarchy-privilege/privilege-popup-verify"]' in shell
+    assert "TransportModel.transition" not in shell
     assert "PrivilegeCard" in shell
     assert "WlrKeyboardFocus.Exclusive" in shell
     assert "card.focusInput()" in shell

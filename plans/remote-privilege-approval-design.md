@@ -270,6 +270,20 @@ That status alone does not prove the root program ran: `pkexec` can refuse or fa
 
 The target keeps bounded, root-owned outcome records sufficient to recover commitment and recorded terminal results after a broker restart. These contain request IDs and permitted audit metadata, not full argument vectors or authentication secrets.
 
+Keep terminal status records for 30 days after the command ends.
+
+If a committed job has no terminal record and no live child after a crash, keep its committed-only record for 30 days after commitment.
+
+A running child keeps its slot until it ends, even after 30 days. Its terminal result then begins a new 30-day retention period.
+
+After a record expires, an unrecovered result remains unknown.
+
+Cap records and count pending reservations against that cap. Before issuing a challenge, atomically reserve and durably record one outcome slot for that request.
+
+Keep that slot through commitment and terminal recording. Release it only after confirmed pre-commit cancellation or the applicable retained-record expiry.
+
+A failed reservation refuses the new request before PIN entry. Expiry never changes a committed or unknown outcome into `not-started`.
+
 `status` retrieves the target-authenticated result through the selected transport without resubmitting the invocation. A lost response or unavailable status record is an unknown outcome, never a confirmed `not-started` result. Neither clients nor reconnect logic automatically retry an invocation with an unknown or committed outcome.
 
 Another `ntw` process on the same enrolled requester machine may retrieve the result after the original command or shell exits, using the full request ID. The requester broker checks the new process's kernel credentials and local scope against its durable submission record and enrollment. It signs a recovery proof with its enrolled machine identity. The target checks that proof against the pinned requester broker and returns a signed result. The client verifies the target signature against its enrolled pin and matches the request ID, route, nonce, and challenge digest. A failed check leaves the outcome unknown. Possessing the request ID on another machine or account does not grant recovery.
