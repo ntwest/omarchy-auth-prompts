@@ -48,6 +48,10 @@ using ActivateOriginRoute = privilege::Result<privilege::OriginPreflightLease> (
 static_assert(std::is_same_v<decltype(&privilege::Broker::activate_origin_route_internal),
                              ActivateOriginRoute>);
 
+using CloseOriginRoute = privilege::Result<void> (privilege::Broker::*)(const privilege::RouteId &);
+static_assert(
+    std::is_same_v<decltype(&privilege::Broker::close_origin_route_internal), CloseOriginRoute>);
+
 namespace {
 [[nodiscard]] auto fail_child_pidfd_acquisition() -> bool & {
     static bool enabled{};
@@ -1412,8 +1416,12 @@ origin_signer_matches_fixture(const privilege::Result<privilege::RootPolicy> &po
     }
     const auto activated =
         (*broker)->activate_origin_route_internal(*peer, route_id(std::byte{0x01}));
+    const auto closed = (*broker)->close_origin_route_internal(route_id(std::byte{0x01}));
+    const bool target_api_refused =
+        ::geteuid() == 0 || (!closed.has_value() && closed.error() == privilege::Error::denied);
     return check(!activated.has_value() && activated.error() == privilege::Error::denied,
-                 "origin preflight refuses local peers before creating an owner or job");
+                 "origin preflight refuses local peers before creating an owner or job") &&
+           check(target_api_refused, "origin preflight target lifecycle requires root");
 }
 } // namespace
 

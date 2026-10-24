@@ -206,6 +206,9 @@ class Broker final {
     [[nodiscard]] auto claim_origin_preflight_internal(KernelPeer &peer,
                                                        const OriginAttestation &attestation)
         -> Result<VerifiedOriginPreflight>;
+    // Target transport teardown is distinct from a requester-local route close. This revokes all
+    // pending target nonces for this exact active target route.
+    [[nodiscard]] auto close_origin_route_internal(const RouteId &route_id) -> Result<void>;
 
     // Root-internal lifecycle boundary. The server invokes it only after the caller's local
     // peer proves ownership of the route lease; it cancels uncommitted jobs before closing scope.

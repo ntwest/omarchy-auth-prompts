@@ -1426,8 +1426,8 @@ auto Broker::close_origin_route_if_active(const RouteId &route_id) -> Result<voi
 auto Broker::activate_origin_route_internal(KernelPeer &peer, const RouteId &route_id)
     -> Result<OriginPreflightLease> {
     std::scoped_lock const guard{mutex_};
-    if (origin_preflight_ == nullptr) {
-        return std::unexpected{Error::unavailable};
+    if (::geteuid() != 0 || origin_preflight_ == nullptr) {
+        return std::unexpected{Error::denied};
     }
     const auto lease = origin_preflight_->state->activate_route(peer, policy_, route_id);
     if (!lease.has_value()) {
@@ -1441,8 +1441,8 @@ auto Broker::issue_origin_preflight_internal(KernelPeer &peer, const RequestId &
                                              const ChallengeDigest &invocation_digest)
     -> Result<OriginPreflight> {
     std::scoped_lock const guard{mutex_};
-    if (origin_preflight_ == nullptr) {
-        return std::unexpected{Error::unavailable};
+    if (::geteuid() != 0 || origin_preflight_ == nullptr) {
+        return std::unexpected{Error::denied};
     }
     const auto classification = classify_caller(peer);
     if (!classification.has_value() || classification->disposition != ScopeDisposition::remote ||
@@ -1460,10 +1460,18 @@ auto Broker::issue_origin_preflight_internal(KernelPeer &peer, const RequestId &
 auto Broker::claim_origin_preflight_internal(KernelPeer &peer, const OriginAttestation &attestation)
     -> Result<VerifiedOriginPreflight> {
     std::scoped_lock const guard{mutex_};
-    if (origin_preflight_ == nullptr) {
-        return std::unexpected{Error::unavailable};
+    if (::geteuid() != 0 || origin_preflight_ == nullptr) {
+        return std::unexpected{Error::denied};
     }
     return origin_preflight_->state->claim(peer, policy_, attestation);
+}
+
+auto Broker::close_origin_route_internal(const RouteId &route_id) -> Result<void> {
+    std::scoped_lock const guard{mutex_};
+    if (::geteuid() != 0 || origin_preflight_ == nullptr) {
+        return std::unexpected{Error::denied};
+    }
+    return close_origin_route_if_active(route_id);
 }
 
 auto Broker::open(KernelPeer &peer, const OpenRequest &request) -> Result<Response> {
@@ -1546,10 +1554,6 @@ auto Broker::close(KernelPeer &peer, const CloseRequest &request) -> Result<Resp
         found->second.owner.start_identity != peer.process().start_identity) {
         return std::unexpected{Error::denied};
     }
-    const auto origin_closed = close_origin_route_if_active(request.route_id);
-    if (!origin_closed.has_value()) {
-        return std::unexpected{origin_closed.error()};
-    }
     if (found->second.scope.has_value()) {
         const auto closed = close_scope(found->second.scope->request_id);
         if (!closed.has_value()) {
@@ -1574,10 +1578,6 @@ auto Broker::close_internal(KernelPeer &peer, const CloseRequest &request,
         found->second.owner.pid != peer.process().pid ||
         found->second.owner.start_identity != peer.process().start_identity) {
         return std::unexpected{Error::denied};
-    }
-    const auto origin_closed = close_origin_route_if_active(request.route_id);
-    if (!origin_closed.has_value()) {
-        return std::unexpected{origin_closed.error()};
     }
     const auto cancelled = cancel_route_pending(request.route_id, launchers);
     if (!cancelled.has_value()) {
