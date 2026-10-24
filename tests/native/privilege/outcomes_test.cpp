@@ -139,11 +139,15 @@ auto emit(const std::string_view name) -> void {
     return id;
 }
 
+[[nodiscard]] auto observed_start_identity(privilege::ProcessId pid)
+    -> std::optional<privilege::ProcessStartIdentity>;
+
 [[nodiscard]] auto test_committed_child() -> privilege::ProcessIdentity {
+    const auto start = observed_start_identity(static_cast<privilege::ProcessId>(::getpid()));
     return {
         .uid = 0U,
-        .pid = 1,
-        .start_identity = 1U,
+        .pid = static_cast<privilege::ProcessId>(::getpid()),
+        .start_identity = start.value_or(0U),
     };
 }
 
@@ -999,6 +1003,43 @@ enum class CrashStage { prepared, committed, executed };
            exits_successfully(static_cast<privilege::ProcessId>(child));
 }
 
+[[nodiscard]] auto admission_is_full(const std::filesystem::path &root,
+                                     const privilege::OutcomeRetentionPolicy &policy,
+                                     const privilege::RequestId &next_id) -> bool {
+    auto restarted = privilege::OutcomeStore::open(root, policy);
+    if (!restarted.has_value()) {
+        return false;
+    }
+    const auto full = (*restarted)->record_prepared(next_id);
+    return !full.has_value() && full.error() == privilege::Error::unavailable;
+}
+
+[[noreturn]] auto hidden_proc_verifier(const std::filesystem::path &root,
+                                       const privilege::OutcomeRetentionPolicy &policy,
+                                       const privilege::RequestId &next_id) -> void {
+    const bool isolated =
+        ::unshare(CLONE_NEWNS) == 0 &&
+        ::mount(nullptr, "/", nullptr, MS_REC | MS_PRIVATE, nullptr) == 0 &&
+        ::mount("tmpfs", "/proc", "tmpfs", MS_NOSUID | MS_NODEV, "mode=0555") == 0;
+    _exit(isolated && admission_is_full(root, policy, next_id) ? 0 : 1);
+}
+
+[[noreturn]] auto pid_namespace_verifier(const std::filesystem::path &root,
+                                         const privilege::OutcomeRetentionPolicy &policy,
+                                         const privilege::RequestId &next_id) -> void {
+    if (::unshare(CLONE_NEWPID) != 0) {
+        _exit(1);
+    }
+    const auto child = ::fork();
+    if (child < 0) {
+        _exit(1);
+    }
+    if (child > 0) {
+        _exit(exits_successfully(static_cast<privilege::ProcessId>(child)) ? 0 : 1);
+    }
+    _exit(admission_is_full(root, policy, next_id) ? 0 : 1);
+}
+
 [[nodiscard]] auto missing_proc_retention_case(const std::filesystem::path &root) -> bool {
     const std::filesystem::path retained_root = root / "missing-proc-retained";
     if (::mkdir(retained_root.c_str(), 0700) != 0) {
@@ -1056,25 +1097,21 @@ enum class CrashStage { prepared, committed, executed };
     if (verifier == 0) {
         (void)::close(marker_descriptor);
         (void)::close(release[1]);
-        const bool isolated =
-            ::unshare(CLONE_NEWNS) == 0 &&
-            ::mount(nullptr, "/", nullptr, MS_REC | MS_PRIVATE, nullptr) == 0 &&
-            ::mount("tmpfs", "/proc", "tmpfs", MS_NOSUID | MS_NODEV, "mode=0555") == 0;
-        if (!isolated) {
-            _exit(1);
-        }
-        auto restarted = privilege::OutcomeStore::open(retained_root, policy);
-        const auto full = restarted.has_value()
-                              ? (*restarted)->record_prepared(next_id)
-                              : privilege::Result<void>{std::unexpected{restarted.error()}};
-        _exit(isolated && !full.has_value() && full.error() == privilege::Error::unavailable ? 0
-                                                                                             : 1);
+        hidden_proc_verifier(retained_root, policy, next_id);
     }
     const bool verifier_exited = exits_successfully(static_cast<privilege::ProcessId>(verifier));
+    const auto namespace_verifier_process = ::fork();
+    if (namespace_verifier_process == 0) {
+        (void)::close(marker_descriptor);
+        (void)::close(release[1]);
+        pid_namespace_verifier(retained_root, policy, next_id);
+    }
+    const bool pid_namespace_verifier_exited =
+        exits_successfully(static_cast<privilege::ProcessId>(namespace_verifier_process));
     const char stop{'Q'};
     const bool released = ::write(release[1], &stop, 1U) == 1;
     (void)::close(release[1]);
-    return nobackup && verifier_exited && released &&
+    return nobackup && verifier_exited && pid_namespace_verifier_exited && released &&
            exits_successfully(static_cast<privilege::ProcessId>(child));
 }
 

@@ -48,9 +48,17 @@ enum class RecordState : std::uint8_t {
     signaled = 5U,
 };
 
+struct PidNamespaceIdentity final {
+    std::uint64_t device{};
+    std::uint64_t inode{};
+
+    [[nodiscard]] auto operator==(const PidNamespaceIdentity &) const noexcept -> bool = default;
+};
+
 struct CommittedChildIdentity final {
     ProcessId pid{};
     ProcessStartIdentity start_identity{};
+    std::optional<PidNamespaceIdentity> pid_namespace;
 };
 
 struct Record final {
@@ -68,6 +76,10 @@ struct Record final {
 
 [[nodiscard]] auto valid_committed_child(const CommittedChildIdentity &child) noexcept -> bool {
     return child.pid > 0 && child.start_identity != 0U;
+}
+
+[[nodiscard]] auto valid_pid_namespace(const PidNamespaceIdentity &identity) noexcept -> bool {
+    return identity.device != 0U && identity.inode != 0U;
 }
 
 struct RecordTimes final {
@@ -378,7 +390,10 @@ auto append_array(std::vector<std::uint8_t> &data, const auto &value) -> void {
                                              record.owner->requester_broker.pinned_key.size() + 4U +
                                              4U + 4U + 8U
                                        : 0U;
-    const std::size_t committed_child_size = record.committed_child.has_value() ? 12U : 0U;
+    const std::size_t committed_child_size =
+        record.committed_child.has_value()
+            ? 12U + (record.committed_child->pid_namespace.has_value() ? 16U : 0U)
+            : 0U;
     data.reserve(minimum_v3_record_size + owner_size + committed_child_size);
     data.insert(data.end(), {'O', 'A', 'P', 'R', 3U, static_cast<std::uint8_t>(record.state)});
     append_array(data, record.id.value);
@@ -406,6 +421,10 @@ auto append_array(std::vector<std::uint8_t> &data, const auto &value) -> void {
     if (record.committed_child.has_value()) {
         append_u32(data, std::bit_cast<std::uint32_t>(record.committed_child->pid));
         append_u64(data, record.committed_child->start_identity);
+        if (record.committed_child->pid_namespace.has_value()) {
+            append_u64(data, record.committed_child->pid_namespace->device);
+            append_u64(data, record.committed_child->pid_namespace->inode);
+        }
     }
     data.resize(data.size() + 4U);
     const std::uint32_t sum = checksum(data);
@@ -467,7 +486,7 @@ auto append_array(std::vector<std::uint8_t> &data, const auto &value) -> void {
     if (trailing == 0U) {
         return {};
     }
-    if (trailing != 12U || record.state != RecordState::committed) {
+    if ((trailing != 12U && trailing != 28U) || record.state != RecordState::committed) {
         return std::unexpected{Error::unknown_execution_outcome};
     }
     const auto child_pid = take_u32(data, offset);
@@ -478,11 +497,33 @@ auto append_array(std::vector<std::uint8_t> &data, const auto &value) -> void {
     const CommittedChildIdentity child{
         .pid = std::bit_cast<std::int32_t>(*child_pid),
         .start_identity = *child_start,
+        .pid_namespace = std::nullopt,
     };
     if (!valid_committed_child(child)) {
         return std::unexpected{Error::unknown_execution_outcome};
     }
-    record.committed_child = child;
+    if (trailing == 12U) {
+        record.committed_child = child;
+        return {};
+    }
+    const auto namespace_device = take_u64(data, offset);
+    const auto namespace_inode = take_u64(data, offset);
+    if (!namespace_device.has_value() || !namespace_inode.has_value() ||
+        offset != data.size() - 4U) {
+        return std::unexpected{Error::unknown_execution_outcome};
+    }
+    const PidNamespaceIdentity pid_namespace{
+        .device = *namespace_device,
+        .inode = *namespace_inode,
+    };
+    if (!valid_pid_namespace(pid_namespace)) {
+        return std::unexpected{Error::unknown_execution_outcome};
+    }
+    record.committed_child = CommittedChildIdentity{
+        .pid = child.pid,
+        .start_identity = child.start_identity,
+        .pid_namespace = pid_namespace,
+    };
     return {};
 }
 
@@ -669,6 +710,75 @@ struct ScannedRecord final {
     return ::access("/run/systemd/timesync/synchronized", F_OK) == 0;
 }
 
+[[nodiscard]] auto pid_namespace_identity_at(const std::string &path)
+    -> std::optional<PidNamespaceIdentity> {
+    struct stat metadata{};
+    if (::stat(path.c_str(), &metadata) != 0 || metadata.st_dev == 0 || metadata.st_ino == 0) {
+        return std::nullopt;
+    }
+    return PidNamespaceIdentity{
+        .device = static_cast<std::uint64_t>(metadata.st_dev),
+        .inode = static_cast<std::uint64_t>(metadata.st_ino),
+    };
+}
+
+[[nodiscard]] auto pid_namespace_identity(const ProcessId pid)
+    -> std::optional<PidNamespaceIdentity> {
+    if (pid <= 0) {
+        return std::nullopt;
+    }
+    return pid_namespace_identity_at("/proc/" + std::to_string(pid) + "/ns/pid");
+}
+
+[[nodiscard]] auto current_pid_namespace_identity() -> std::optional<PidNamespaceIdentity> {
+    return pid_namespace_identity_at("/proc/self/ns/pid");
+}
+
+[[nodiscard]] auto observed_process_start(const ProcessId pid)
+    -> std::optional<ProcessStartIdentity> {
+    if (pid <= 0) {
+        return std::nullopt;
+    }
+    const std::string path = "/proc/" + std::to_string(pid) + "/stat";
+    Descriptor const file{::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW)};
+    if (file.get() < 0) {
+        return std::nullopt;
+    }
+    std::array<char, 4096U> buffer{};
+    const ssize_t count = ::read(file.get(), buffer.data(), buffer.size());
+    if (count <= 0 || std::cmp_equal(count, buffer.size())) {
+        return std::nullopt;
+    }
+    const std::string_view line{buffer.data(), static_cast<std::size_t>(count)};
+    const std::size_t end = line.rfind(')');
+    if (end == std::string_view::npos || end + 2U >= line.size()) {
+        return std::nullopt;
+    }
+    std::size_t cursor = end + 2U;
+    for (int field = 3; field < 22; ++field) {
+        cursor = line.find(' ', cursor);
+        if (cursor == std::string_view::npos) {
+            return std::nullopt;
+        }
+        ++cursor;
+        if (cursor >= line.size()) {
+            return std::nullopt;
+        }
+    }
+    ProcessStartIdentity start{};
+    bool has_digit{};
+    while (cursor < line.size() && line[cursor] >= '0' && line[cursor] <= '9') {
+        const auto digit = static_cast<ProcessStartIdentity>(line[cursor] - '0');
+        if (start > (std::numeric_limits<ProcessStartIdentity>::max() - digit) / 10U) {
+            return std::nullopt;
+        }
+        start = start * 10U + digit;
+        has_digit = true;
+        ++cursor;
+    }
+    return has_digit && start != 0U ? std::optional{start} : std::nullopt;
+}
+
 // This returns true only when Linux proves the recorded child cannot be the process that is
 // currently alive. Read, parse, and permission failures retain the record conservatively.
 [[nodiscard]] auto
@@ -680,6 +790,12 @@ committed_child_cannot_run(const Record &record,
     if (!record.committed_child.has_value() || !valid_committed_child(*record.committed_child)) {
         return false;
     }
+    const auto current_namespace = current_pid_namespace_identity();
+    if (!record.committed_child->pid_namespace.has_value() || !current_namespace.has_value() ||
+        !valid_pid_namespace(*record.committed_child->pid_namespace) ||
+        *current_namespace != *record.committed_child->pid_namespace) {
+        return false;
+    }
     const long raw_pidfd = ::syscall(SYS_pidfd_open, record.committed_child->pid, 0U);
     if (raw_pidfd < 0) {
         return errno == ESRCH;
@@ -688,44 +804,8 @@ committed_child_cannot_run(const Record &record,
         return false;
     }
     Descriptor const pidfd{static_cast<int>(raw_pidfd)};
-    const std::string path = "/proc/" + std::to_string(record.committed_child->pid) + "/stat";
-    Descriptor const file{::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW)};
-    if (file.get() < 0) {
-        return false;
-    }
-    std::array<char, 4096U> buffer{};
-    const ssize_t count = ::read(file.get(), buffer.data(), buffer.size());
-    if (count <= 0 || std::cmp_equal(count, buffer.size())) {
-        return false;
-    }
-    const std::string_view line{buffer.data(), static_cast<std::size_t>(count)};
-    const std::size_t end = line.rfind(')');
-    if (end == std::string_view::npos || end + 2U >= line.size()) {
-        return false;
-    }
-    std::size_t cursor = end + 2U;
-    for (int field = 3; field < 22; ++field) {
-        cursor = line.find(' ', cursor);
-        if (cursor == std::string_view::npos) {
-            return false;
-        }
-        ++cursor;
-        if (cursor >= line.size()) {
-            return false;
-        }
-    }
-    ProcessStartIdentity start{};
-    bool has_digit{};
-    while (cursor < line.size() && line[cursor] >= '0' && line[cursor] <= '9') {
-        const auto digit = static_cast<ProcessStartIdentity>(line[cursor] - '0');
-        if (start > (std::numeric_limits<ProcessStartIdentity>::max() - digit) / 10U) {
-            return false;
-        }
-        start = start * 10U + digit;
-        has_digit = true;
-        ++cursor;
-    }
-    return has_digit && start != 0U && start != record.committed_child->start_identity;
+    const auto start = observed_process_start(record.committed_child->pid);
+    return start.has_value() && *start != record.committed_child->start_identity;
 }
 
 [[nodiscard]] auto write_record(const int directory, const Record &record,
@@ -994,8 +1074,15 @@ auto OutcomeStore::commit(const RequestId &id, const ProcessIdentity &child)
     const CommittedChildIdentity persisted_child{
         .pid = child.pid,
         .start_identity = child.start_identity,
+        .pid_namespace = pid_namespace_identity(child.pid),
     };
-    if (!valid_id(id) || !valid_committed_child(persisted_child)) {
+    const auto current_namespace = current_pid_namespace_identity();
+    const auto observed_start = observed_process_start(child.pid);
+    if (!valid_id(id) || !valid_committed_child(persisted_child) ||
+        !persisted_child.pid_namespace.has_value() || !current_namespace.has_value() ||
+        !valid_pid_namespace(*persisted_child.pid_namespace) ||
+        *persisted_child.pid_namespace != *current_namespace || !observed_start.has_value() ||
+        *observed_start != child.start_identity) {
         return std::unexpected{Error::invalid_input};
     }
     const auto current = current_times(policy_.verified_boot_identity);
