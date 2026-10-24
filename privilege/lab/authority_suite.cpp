@@ -1330,12 +1330,18 @@ class GuestOriginVerifier final : public privilege::OriginAttestationVerifier {
 
 class GuestOriginProofSigner final : public privilege::OriginProofSigner {
   public:
+    GuestOriginProofSigner(privilege::MachineIdentity expected_identity,
+                           privilege::Bytes expected_record) noexcept
+        : expected_identity_{std::move(expected_identity)},
+          expected_record_{std::move(expected_record)} {}
+
     [[nodiscard]] auto sign_origin(const privilege::ByteView record) const
         -> privilege::Result<privilege::Bytes> override {
-        return record.empty()
-                   ? privilege::Result<privilege::Bytes>{
-                         std::unexpected{privilege::Error::denied}}
-                   : privilege::Result<privilege::Bytes>{bytes("guest-v2-origin-signature")};
+        if (!std::ranges::equal(record, expected_record_)) {
+            return std::unexpected{privilege::Error::denied};
+        }
+        signed_expected_record_ = true;
+        return bytes("guest-v2-origin-signature");
     }
 
     [[nodiscard]] auto verify_origin(const privilege::MachineIdentity &identity,
@@ -1343,11 +1349,24 @@ class GuestOriginProofSigner final : public privilege::OriginProofSigner {
                                      const privilege::ByteView signature) const
         -> privilege::Result<void> override {
         const privilege::Bytes expected = bytes("guest-v2-origin-signature");
-        return identity.pinned_key == guest_requester_broker().pinned_key && !record.empty() &&
-                       std::ranges::equal(signature, expected)
-                   ? privilege::Result<void>{}
-                   : privilege::Result<void>{std::unexpected{privilege::Error::denied}};
+        if (identity.pinned_key != expected_identity_.pinned_key ||
+            !std::ranges::equal(record, expected_record_) ||
+            !std::ranges::equal(signature, expected)) {
+            return std::unexpected{privilege::Error::denied};
+        }
+        verified_expected_record_ = true;
+        return {};
     }
+
+    [[nodiscard]] auto signed_and_verified_expected_record() const noexcept -> bool {
+        return signed_expected_record_ && verified_expected_record_;
+    }
+
+  private:
+    privilege::MachineIdentity expected_identity_;
+    privilege::Bytes expected_record_;
+    mutable bool signed_expected_record_{};
+    mutable bool verified_expected_record_{};
 };
 
 class GuestOriginProofPolicySource final : public privilege::OriginProofPolicySource {
@@ -1362,7 +1381,6 @@ class GuestOriginProofPolicySource final : public privilege::OriginProofPolicySo
   private:
     privilege::RootPolicy policy_;
 };
-
 
 class GuestOriginPeerClassifier final : public privilege::OriginPreflightPeerClassifier {
   public:
@@ -1418,8 +1436,8 @@ auto claim_v2_origin(privilege::OriginPreflightState &state, const privilege::Ke
     if (!issued.has_value()) {
         return false;
     }
-    const auto directory = std::filesystem::path{guest_state_root} /
-                           ("requester-origin-" + hex(issued->request_id));
+    const auto directory =
+        std::filesystem::path{guest_state_root} / ("requester-origin-" + hex(issued->request_id));
     if (!make_directory(directory)) {
         return false;
     }
@@ -1431,30 +1449,43 @@ auto claim_v2_origin(privilege::OriginPreflightState &state, const privilege::Ke
         .request_id = issued->request_id,
         .route_id = issued->route_id,
         .requester_uid = peer.process().uid,
-        .target_broker = guest_requester_broker(),
+        .target_broker = enrolled_broker(),
         .original_caller = peer.process(),
         .requester_cgroup_identity = peer.cgroup_identity(),
         .invocation_digest = issued->invocation_digest,
         .target_boot_identity = instance.broker_boot_identity,
         .policy_generation = instance.policy_generation,
     };
+    const privilege::OriginAttestation expected_unsigned_proof{
+        .route_id = issued->route_id,
+        .request_id = issued->request_id,
+        .target_nonce = issued->target_nonce,
+        .requester_caller = peer.process(),
+        .invocation_digest = issued->invocation_digest,
+        .requester_broker = guest_requester_broker(),
+        .signature = {},
+    };
+    const auto expected_record =
+        privilege::encode_origin_attestation_record(expected_unsigned_proof);
+    if (!expected_record.has_value()) {
+        return false;
+    }
     GuestOriginProofPolicySource policy_source{policy};
-    GuestOriginProofSigner signer;
+    GuestOriginProofSigner signer{guest_requester_broker(), *expected_record};
     const auto service =
         privilege::RequesterOriginProofService::create(**store, policy_source, signer);
     if (!service.has_value() || !(*store)->record(submission).has_value()) {
         return false;
     }
     const auto proof = (*service)->issue(peer, *issued);
-    const auto claimed = proof.has_value()
-                             ? state.claim(peer, policy, *proof)
-                             : privilege::Result<privilege::VerifiedOriginPreflight>{
-                                   std::unexpected{privilege::Error::denied}};
-    const auto replay = proof.has_value()
-                            ? (*service)->issue(peer, *issued)
-                            : privilege::Result<privilege::OriginAttestation>{
-                                  std::unexpected{privilege::Error::denied}};
-    return check(proof.has_value() && claimed.has_value() && !replay.has_value(),
+    const auto claimed = proof.has_value() ? state.claim(peer, policy, *proof)
+                                           : privilege::Result<privilege::VerifiedOriginPreflight>{
+                                                 std::unexpected{privilege::Error::denied}};
+    const auto replay = proof.has_value() ? (*service)->issue(peer, *issued)
+                                          : privilege::Result<privilege::OriginAttestation>{
+                                                std::unexpected{privilege::Error::denied}};
+    return check(proof.has_value() && claimed.has_value() &&
+                     signer.signed_and_verified_expected_record() && !replay.has_value(),
                  "requester_origin_proof_scoped_once");
 }
 
@@ -1625,7 +1656,7 @@ auto v2_onward_lifecycle(privilege::Launcher &launcher,
         return failed("strict_launcher");
     }
     const bool requester_por = requester_origin_proof_matrix(**state, peer->peer(), *policy, *lease,
-                                                              *invocation, instance);
+                                                             *invocation, instance);
     const auto unbound_claim =
         claim_v2_origin(**state, peer->peer(), *policy, *lease, *invocation, random_id());
     if (!unbound_claim.has_value()) {
@@ -1656,7 +1687,8 @@ auto v2_onward_lifecycle(privilege::Launcher &launcher,
                      v2_pap2_receipt_commits(launcher, scope, outcomes, *invocation, *claimed,
                                              route, peer->peer(), public_key),
                  "v2_claimed_origin_sidecar_bound_and_pap2_receipt_commits_"
-                 "attested_owner") && requester_por;
+                 "attested_owner") &&
+           requester_por;
 }
 
 [[nodiscard]] auto wire_text(const privilege::ByteView value) -> std::string {
