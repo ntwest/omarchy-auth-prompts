@@ -57,6 +57,9 @@ readonly requester_proof_wire_test="${repository_dir}/tests/native/privilege/req
 readonly seat_observation_header="${source_dir}/seat_observation.hpp"
 readonly seat_observation="${source_dir}/seat_observation.cpp"
 readonly seat_observation_test="${repository_dir}/tests/native/privilege/seat_observation_test.cpp"
+readonly seat_observation_wire_header="${source_dir}/seat_observation_wire.hpp"
+readonly seat_observation_wire="${source_dir}/seat_observation_wire.cpp"
+readonly seat_observation_wire_test="${repository_dir}/tests/native/privilege/seat_observation_wire_test.cpp"
 readonly scope="${source_dir}/scope.cpp"
 readonly scope_suite="${repository_dir}/privilege/lab/scope_suite.cpp"
 readonly scope_test="${repository_dir}/tests/native/privilege/scope_test.cpp"
@@ -107,6 +110,7 @@ run_format() {
         "${requester_origin_proof_header}" "${requester_origin_proof}" "${requester_origin_proof_test}" \
         "${requester_proof_wire_header}" "${requester_proof_wire}" "${requester_proof_wire_test}" \
         "${seat_observation_header}" "${seat_observation}" "${seat_observation_test}" \
+        "${seat_observation_wire_header}" "${seat_observation_wire}" "${seat_observation_wire_test}" \
         "${source_dir}/scope.hpp" "${scope}" "${scope_suite}" "${scope_test}" \
         "${authority_suite}" "${callback_suite}" "${authority_marker_test}" "${scope_outcome_marker_test}" \
         "${source_dir}/launcher.hpp" "${launcher}" "${offline_verifier}" "${launcher_test}" \
@@ -133,6 +137,7 @@ run_lint() {
         "${requester_origin_proof}" "${requester_origin_proof_test}" \
         "${requester_proof_wire}" "${requester_proof_wire_test}" \
         "${seat_observation}" "${seat_observation_test}" \
+        "${seat_observation_wire}" "${seat_observation_wire_test}" \
         "${status_helper_crypto}" "${status_helper_crypto_test}" \
         "${status_runtime}" "${status_runtime_test}" \
         "${origin_preflight}" "${origin_preflight_test}" \

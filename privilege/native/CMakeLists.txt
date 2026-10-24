@@ -130,6 +130,15 @@ target_include_directories(omarchy_privilege_seat_observation PUBLIC "${CMAKE_CU
 target_compile_features(omarchy_privilege_seat_observation PUBLIC cxx_std_23)
 set_target_properties(omarchy_privilege_seat_observation PROPERTIES CXX_EXTENSIONS OFF)
 
+add_library(omarchy_privilege_seat_observation_wire
+    "${CMAKE_CURRENT_SOURCE_DIR}/seat_observation_wire.cpp"
+)
+add_library(omarchy::privilege_seat_observation_wire ALIAS omarchy_privilege_seat_observation_wire)
+target_link_libraries(omarchy_privilege_seat_observation_wire PUBLIC omarchy::privilege_seat_observation)
+target_include_directories(omarchy_privilege_seat_observation_wire PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
+target_compile_features(omarchy_privilege_seat_observation_wire PUBLIC cxx_std_23)
+set_target_properties(omarchy_privilege_seat_observation_wire PROPERTIES CXX_EXTENSIONS OFF)
+
 add_library(omarchy_privilege_status_owner_adapter
     "${CMAKE_CURRENT_SOURCE_DIR}/status_owner_adapter.cpp"
 )
@@ -354,6 +363,13 @@ target_link_libraries(privilege_seat_observation_test PRIVATE
     omarchy::privilege_seat_observation)
 set_target_properties(privilege_seat_observation_test PROPERTIES CXX_EXTENSIONS OFF)
 
+add_executable(privilege_seat_observation_wire_test
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../tests/native/privilege/seat_observation_wire_test.cpp"
+)
+target_link_libraries(privilege_seat_observation_wire_test PRIVATE
+    omarchy::privilege_seat_observation_wire)
+set_target_properties(privilege_seat_observation_wire_test PROPERTIES CXX_EXTENSIONS OFF)
+
 add_executable(privilege_status_owner_adapter_test
     "${CMAKE_CURRENT_SOURCE_DIR}/../../tests/native/privilege/status_owner_adapter_test.cpp"
 )
@@ -457,14 +473,14 @@ target_link_options(privilege_broker_executor_test PRIVATE "-Wl,--wrap=syscall" 
 set_target_properties(privilege_broker_executor_test PROPERTIES CXX_EXTENSIONS OFF)
 
 if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
-    foreach(target omarchy_privilege_policy omarchy_privilege_protocol omarchy_privilege_status_protocol omarchy_privilege_status_wire omarchy_privilege_status_session omarchy_privilege_outcomes omarchy_privilege_requester_submissions omarchy_privilege_requester_status_proof omarchy_privilege_requester_status_proof_wire omarchy_privilege_requester_origin_proof omarchy_privilege_requester_proof_wire omarchy_privilege_seat_observation omarchy_privilege_status_owner_adapter omarchy_privilege_status_helper_crypto omarchy_privilege_status_runtime omarchy_privilege_origin_preflight
+    foreach(target omarchy_privilege_policy omarchy_privilege_protocol omarchy_privilege_status_protocol omarchy_privilege_status_wire omarchy_privilege_status_session omarchy_privilege_outcomes omarchy_privilege_requester_submissions omarchy_privilege_requester_status_proof omarchy_privilege_requester_status_proof_wire omarchy_privilege_requester_origin_proof omarchy_privilege_requester_proof_wire omarchy_privilege_seat_observation omarchy_privilege_seat_observation_wire omarchy_privilege_status_owner_adapter omarchy_privilege_status_helper_crypto omarchy_privilege_status_runtime omarchy_privilege_origin_preflight
                    omarchy_privilege_scope omarchy_privilege_broker omarchy_privilege_broker_wire
                    omarchy_privilege_broker_server omarchy_privilege_broker_executor
                    omarchy_privilege_broker_service
                    omarchy_privilege_launcher privilege_types_test
                    privilege_policy_image_test privilege_policy_suite privilege_protocol_test privilege_status_protocol_test privilege_status_wire_test privilege_status_session_test privilege_status_owner_adapter_test privilege_status_helper_crypto_test privilege_status_runtime_test privilege_origin_preflight_test
                    privilege_pending_auth_agent privilege_outcomes_test privilege_requester_submissions_test privilege_scope_suite
-                   privilege_requester_status_proof_test privilege_requester_status_proof_wire_test privilege_requester_origin_proof_test privilege_requester_proof_wire_test privilege_seat_observation_test
+                   privilege_requester_status_proof_test privilege_requester_status_proof_wire_test privilege_requester_origin_proof_test privilege_requester_proof_wire_test privilege_seat_observation_test privilege_seat_observation_wire_test
                    privilege_scope_test privilege_authority_suite privilege_callback_suite
                    privilege_launcher_test privilege_polkit_agent_test privilege_authority_marker_test
                    privilege_scope_outcome_marker_test privilege_broker_test privilege_broker_wire_test
@@ -500,14 +516,14 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
 endif()
 
 if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
-    foreach(target omarchy_privilege_policy omarchy_privilege_protocol omarchy_privilege_status_protocol omarchy_privilege_status_wire omarchy_privilege_status_session omarchy_privilege_outcomes omarchy_privilege_requester_submissions omarchy_privilege_requester_status_proof omarchy_privilege_requester_status_proof_wire omarchy_privilege_requester_origin_proof omarchy_privilege_requester_proof_wire omarchy_privilege_seat_observation omarchy_privilege_status_owner_adapter omarchy_privilege_status_helper_crypto omarchy_privilege_status_runtime omarchy_privilege_origin_preflight
+    foreach(target omarchy_privilege_policy omarchy_privilege_protocol omarchy_privilege_status_protocol omarchy_privilege_status_wire omarchy_privilege_status_session omarchy_privilege_outcomes omarchy_privilege_requester_submissions omarchy_privilege_requester_status_proof omarchy_privilege_requester_status_proof_wire omarchy_privilege_requester_origin_proof omarchy_privilege_requester_proof_wire omarchy_privilege_seat_observation omarchy_privilege_seat_observation_wire omarchy_privilege_status_owner_adapter omarchy_privilege_status_helper_crypto omarchy_privilege_status_runtime omarchy_privilege_origin_preflight
                    omarchy_privilege_scope omarchy_privilege_broker omarchy_privilege_broker_wire
                    omarchy_privilege_broker_server omarchy_privilege_broker_executor
                    omarchy_privilege_broker_service
                    omarchy_privilege_launcher privilege_types_test
                    privilege_policy_image_test privilege_policy_suite privilege_protocol_test privilege_status_protocol_test privilege_status_wire_test privilege_status_session_test privilege_status_owner_adapter_test privilege_status_helper_crypto_test privilege_status_runtime_test privilege_origin_preflight_test
                    privilege_pending_auth_agent privilege_outcomes_test privilege_requester_submissions_test privilege_scope_suite
-                   privilege_requester_status_proof_test privilege_requester_status_proof_wire_test privilege_requester_origin_proof_test privilege_requester_proof_wire_test privilege_seat_observation_test
+                   privilege_requester_status_proof_test privilege_requester_status_proof_wire_test privilege_requester_origin_proof_test privilege_requester_proof_wire_test privilege_seat_observation_test privilege_seat_observation_wire_test
                    privilege_scope_test privilege_authority_suite privilege_callback_suite
                    privilege_launcher_test privilege_polkit_agent_test privilege_authority_marker_test
                    privilege_scope_outcome_marker_test privilege_broker_test privilege_broker_wire_test
@@ -540,6 +556,7 @@ if(BUILD_TESTING)
     add_test(NAME privilege_requester_origin_proof_test COMMAND privilege_requester_origin_proof_test)
     add_test(NAME privilege_requester_proof_wire_test COMMAND privilege_requester_proof_wire_test)
     add_test(NAME privilege_seat_observation_test COMMAND privilege_seat_observation_test)
+    add_test(NAME privilege_seat_observation_wire_test COMMAND privilege_seat_observation_wire_test)
     add_test(NAME privilege_scope_test COMMAND privilege_scope_test)
     add_test(NAME privilege_launcher_test COMMAND privilege_launcher_test)
     add_test(NAME privilege_polkit_agent_test COMMAND privilege_polkit_agent_test)
