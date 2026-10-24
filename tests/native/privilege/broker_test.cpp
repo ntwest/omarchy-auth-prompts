@@ -485,6 +485,96 @@ extern "C" long wrapped_syscall(long number, ...) {
     return std::move(received->first);
 }
 
+class ChildKernelPeer final {
+  public:
+    ChildKernelPeer(privilege::KernelPeer peer, privilege::ReceivedFd release, const int child)
+        : peer_{std::move(peer)}, release_{std::move(release)}, child_{child} {}
+
+    ChildKernelPeer(const ChildKernelPeer &) = delete;
+    auto operator=(const ChildKernelPeer &) -> ChildKernelPeer & = delete;
+    ChildKernelPeer(ChildKernelPeer &&other) noexcept
+        : peer_{std::move(other.peer_)}, release_{std::move(other.release_)},
+          child_{std::exchange(other.child_, -1)} {}
+    auto operator=(ChildKernelPeer &&) -> ChildKernelPeer & = delete;
+
+    ~ChildKernelPeer() {
+        const int release = release_.release();
+        if (release >= 0) {
+            (void)::close(release);
+        }
+        int status{};
+        while (child_ >= 0 && ::waitpid(child_, &status, 0) < 0 && errno == EINTR) {
+        }
+    }
+
+    [[nodiscard]] auto peer() -> privilege::KernelPeer & { return peer_; }
+
+  private:
+    privilege::KernelPeer peer_;
+    privilege::ReceivedFd release_;
+    int child_;
+};
+
+auto close_descriptors(std::array<int, 2> &descriptors) -> void {
+    for (int &descriptor : descriptors) {
+        if (descriptor >= 0) {
+            (void)::close(descriptor);
+            descriptor = -1;
+        }
+    }
+}
+
+auto wait_for_child(const int child) -> void {
+    int status{};
+    while (::waitpid(child, &status, 0) < 0 && errno == EINTR) {
+    }
+}
+
+[[nodiscard]] auto child_kernel_peer() -> privilege::Result<ChildKernelPeer> {
+    std::array<int, 2> sockets{-1, -1};
+    std::array<int, 2> release{-1, -1};
+    if (::socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sockets.data()) != 0) {
+        return std::unexpected{privilege::Error::unavailable};
+    }
+    if (::pipe(release.data()) != 0 ||
+        !privilege::KernelPeer::enable_capture(sockets[1]).has_value()) {
+        close_descriptors(sockets);
+        close_descriptors(release);
+        return std::unexpected{privilege::Error::unavailable};
+    }
+    const auto child = ::fork();
+    if (child < 0) {
+        close_descriptors(sockets);
+        close_descriptors(release);
+        return std::unexpected{privilege::Error::unavailable};
+    }
+    if (child == 0) {
+        (void)::close(sockets[1]);
+        (void)::close(release[1]);
+        const char marker{'C'};
+        char ignored{};
+        const bool sent = ::send(sockets[0], &marker, 1U, MSG_NOSIGNAL) == 1;
+        const bool released = ::read(release[0], &ignored, 1U) == 0;
+        (void)::close(sockets[0]);
+        (void)::close(release[0]);
+        if (!sent || !released) {
+            _exit(1);
+        }
+        _exit(0);
+    }
+    (void)::close(sockets[0]);
+    (void)::close(release[0]);
+    std::array<std::byte, 1> payload{};
+    auto received = privilege::KernelPeer::receive(sockets[1], payload);
+    (void)::close(sockets[1]);
+    if (!received.has_value() || received->second != 1U || payload.front() != std::byte{'C'}) {
+        (void)::close(release[1]);
+        wait_for_child(child);
+        return std::unexpected{privilege::Error::denied};
+    }
+    return ChildKernelPeer{std::move(received->first), privilege::ReceivedFd{release[1]}, child};
+}
+
 [[nodiscard]] auto contains_one_route_lease(const privilege::Result<privilege::Response> &response)
     -> bool {
     const auto *const routes =
@@ -568,12 +658,104 @@ extern "C" long wrapped_syscall(long number, ...) {
                  "same kernel peer closes its route") &&
            check(contains_no_route_leases(list_after_close), "closed lease leaves no active route");
 }
+
+[[nodiscard]] auto broker_reclaims_routes_and_refuses_privileged_operations() -> bool {
+    auto limited_configuration = configuration();
+    limited_configuration.limits.maximum_active_routes_per_uid = 1U;
+    const auto policy = privilege::RootPolicy::create(std::move(limited_configuration));
+    if (!policy.has_value()) {
+        return check(false, "policy for broker reclamation");
+    }
+    auto broker = privilege::Broker::create(*policy);
+    auto local = local_kernel_peer();
+    auto foreign = child_kernel_peer();
+    if (!broker.has_value() || !local.has_value() || !foreign.has_value()) {
+        return check(false, "broker and independent kernel peers created");
+    }
+    const privilege::Request first_open{
+        .operation = privilege::BrokerOperation::open,
+        .payload =
+            privilege::OpenRequest{
+                .route_id = route_id(std::byte{0x01}),
+                .requested_lifetime = std::chrono::seconds{60},
+                .selected_key = key("SHA256:fixture-0406"),
+            },
+    };
+    const privilege::Request second_open{
+        .operation = privilege::BrokerOperation::open,
+        .payload =
+            privilege::OpenRequest{
+                .route_id = route_id(std::byte{0x02}),
+                .requested_lifetime = std::chrono::seconds{60},
+                .selected_key = key("SHA256:fixture-0406"),
+            },
+    };
+    const privilege::Request listed{
+        .operation = privilege::BrokerOperation::list,
+        .payload = privilege::ListRequest{},
+    };
+    const privilege::Request close_first{
+        .operation = privilege::BrokerOperation::close,
+        .payload = privilege::CloseRequest{.route_id = route_id(std::byte{0x01})},
+    };
+    const auto opened = (*broker)->handle(*local, first_open);
+    const auto foreign_list = (*broker)->handle(foreign->peer(), listed);
+    const auto foreign_close = (*broker)->handle(foreign->peer(), close_first);
+    const auto saturated = (*broker)->handle(*local, second_open);
+    const auto closed = (*broker)->handle(*local, close_first);
+    const privilege::Request short_open{
+        .operation = privilege::BrokerOperation::open,
+        .payload =
+            privilege::OpenRequest{
+                .route_id = route_id(std::byte{0x01}),
+                .requested_lifetime = std::chrono::nanoseconds{1},
+                .selected_key = key("SHA256:fixture-0406"),
+            },
+    };
+    const auto short_lived = (*broker)->handle(*local, short_open);
+    const auto reclaimed = (*broker)->handle(*local, first_open);
+    const privilege::PrepareRequest preparation{};
+    const privilege::Request prepare{
+        .operation = privilege::BrokerOperation::prepare,
+        .payload = preparation,
+    };
+    const privilege::Request approve{
+        .operation = privilege::BrokerOperation::approve,
+        .payload = privilege::ApproveRequest{.approval = {}},
+    };
+    const privilege::Request cancel{
+        .operation = privilege::BrokerOperation::cancel,
+        .payload = privilege::CancelRequest{.request_id = {}},
+    };
+    const auto unavailable_prepare = (*broker)->handle(*local, prepare);
+    const auto unavailable_approve = (*broker)->handle(*local, approve);
+    const auto unavailable_cancel = (*broker)->handle(*local, cancel);
+    return check(opened.has_value(), "local peer opens first route") &&
+           check(contains_no_route_leases(foreign_list), "foreign process cannot list route") &&
+           check(!foreign_close.has_value() && foreign_close.error() == privilege::Error::denied,
+                 "foreign process cannot close route") &&
+           check(!saturated.has_value() && saturated.error() == privilege::Error::denied,
+                 "per-UID active-route limit enforced") &&
+           check(closed.has_value(), "owner closes route before expiry test") &&
+           check(short_lived.has_value(), "short route lease opens") &&
+           check(reclaimed.has_value(), "expired lease is reclaimed before replacement") &&
+           check(!unavailable_prepare.has_value() &&
+                     unavailable_prepare.error() == privilege::Error::unavailable,
+                 "prepare is unavailable without trusted bindings") &&
+           check(!unavailable_approve.has_value() &&
+                     unavailable_approve.error() == privilege::Error::unavailable,
+                 "approve is unavailable without receipt verification") &&
+           check(!unavailable_cancel.has_value() &&
+                     unavailable_cancel.error() == privilege::Error::unavailable,
+                 "cancel is unavailable without durable request state");
+}
 } // namespace
 
 auto main() -> int {
     return policy_accepts_enrolled_routes() && policy_refuses_invalid_enrollment() &&
                    request_operation_is_closed() && policy_parser_and_secure_file_admission() &&
-                   origin_and_commit_ordering() && broker_route_lifecycle_is_fail_closed()
+                   origin_and_commit_ordering() && broker_route_lifecycle_is_fail_closed() &&
+                   broker_reclaims_routes_and_refuses_privileged_operations()
                ? 0
                : 1;
 }
