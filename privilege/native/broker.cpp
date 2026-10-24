@@ -6,20 +6,21 @@
 #include <cctype>
 #include <cerrno>
 #include <chrono>
-#include <climits>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <expected>
 #include <fcntl.h>
 #include <filesystem>
+#include <initializer_list>
 #include <limits>
 #include <mutex>
-#include <poll.h>
 #include <spawn.h>
 #include <string>
 #include <string_view>
+#include <sys/poll.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #include <utility>
@@ -258,6 +259,13 @@ class JsonParser final {
     return found == object.end() ? nullptr : &found->second;
 }
 
+auto only_fields(const JsonObject &object, const std::initializer_list<std::string_view> allowed)
+    -> bool {
+    return std::ranges::all_of(object, [&allowed](const auto &entry) {
+        return std::ranges::find(allowed, std::string_view{entry.first}) != allowed.end();
+    });
+}
+
 [[nodiscard]] auto required_string(const JsonObject &object, const std::string_view name)
     -> Result<Bytes> {
     const JsonValue *const value = member(object, name);
@@ -405,6 +413,14 @@ auto read_all(const int descriptor) -> Result<Bytes> {
     Bytes contents;
     std::array<std::byte, 4096> buffer{};
     for (;;) {
+        pollfd ready{.fd = descriptor, .events = POLLIN, .revents = 0};
+        const int polled = ::poll(&ready, 1U, 5'000);
+        if (polled < 0 && errno == EINTR) {
+            continue;
+        }
+        if (polled <= 0) {
+            return std::unexpected{Error::unavailable};
+        }
         const auto count = ::read(descriptor, buffer.data(), buffer.size());
         if (count < 0 && errno == EINTR) {
             continue;
@@ -419,6 +435,63 @@ auto read_all(const int descriptor) -> Result<Bytes> {
         contents.insert(contents.end(), buffer.begin(),
                         buffer.begin() + static_cast<std::ptrdiff_t>(count));
     }
+}
+
+auto response_matches(const ByteView response, const ByteView key, const ByteView record) -> bool {
+    constexpr std::array<std::byte, 6> prefix{
+        std::byte{'P'}, std::byte{'V'}, std::byte{'F'}, std::byte{'Y'}, std::byte{1}, std::byte{2},
+    };
+    if (response.size() < prefix.size() ||
+        !std::ranges::equal(response.first(prefix.size()), prefix)) {
+        return false;
+    }
+    std::size_t cursor = prefix.size();
+    const auto parse = [&response, &cursor](const ByteView expected) -> bool {
+        if (response.size() - cursor < 4U) {
+            return false;
+        }
+        std::uint32_t size{};
+        for (unsigned int index{}; index < 4U; ++index) {
+            size = (size << 8U) | std::to_integer<std::uint8_t>(response[cursor++]);
+        }
+        if (size != expected.size() || response.size() - cursor < size) {
+            return false;
+        }
+        const bool equal = std::ranges::equal(response.subspan(cursor, size), expected);
+        cursor += size;
+        return equal;
+    };
+    return parse(key) && parse(record) && cursor == response.size();
+}
+
+auto secure_root_ancestors(const std::filesystem::path &path) -> bool {
+    const std::filesystem::path parent = path.parent_path();
+    if (!parent.is_absolute()) {
+        return false;
+    }
+    int descriptor = ::open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+    if (descriptor < 0) {
+        return false;
+    }
+    for (const std::filesystem::path &component : parent.relative_path()) {
+        const std::string name = component.string();
+        const int child =
+            ::openat(descriptor, name.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+        (void)::close(descriptor);
+        if (child < 0) {
+            return false;
+        }
+        struct stat metadata{};
+        if (::fstat(child, &metadata) != 0 || !S_ISDIR(metadata.st_mode) || metadata.st_uid != 0 ||
+            (static_cast<unsigned int>(metadata.st_mode) &
+             (static_cast<unsigned int>(S_IWGRP) | static_cast<unsigned int>(S_IWOTH))) != 0U) {
+            (void)::close(child);
+            return false;
+        }
+        descriptor = child;
+    }
+    (void)::close(descriptor);
+    return true;
 }
 
 auto verify_broker_signature(const ByteView key, const ByteView record, const ByteView signature)
@@ -473,13 +546,13 @@ auto verify_broker_signature(const ByteView key, const ByteView record, const By
     const auto response =
         sent ? read_all(output[0]) : Result<Bytes>{std::unexpected{Error::unavailable}};
     (void)::close(output[0]);
+    if (!response.has_value()) {
+        constexpr int kill_signal = 9;
+        (void)::syscall(SYS_kill, child, kill_signal);
+    }
     int status{};
     (void)::waitpid(child, &status, 0);
-    constexpr std::array<std::byte, 6> prefix{
-        std::byte{'P'}, std::byte{'V'}, std::byte{'F'}, std::byte{'Y'}, std::byte{1}, std::byte{2},
-    };
-    if (!response.has_value() || status != 0 || response->size() < prefix.size() ||
-        !std::ranges::equal(ByteView{*response}.first(prefix.size()), prefix)) {
+    if (!response.has_value() || status != 0 || !response_matches(*response, key, record)) {
         return std::unexpected{Error::denied};
     }
     return {};
@@ -559,7 +632,14 @@ auto parse_root_policy_document(const ByteView document) -> Result<RootPolicy> {
     }
     auto parsed = JsonParser{document}.parse();
     const JsonObject *const root = parsed.has_value() ? as_object(*parsed) : nullptr;
-    if (root == nullptr) {
+    if (root == nullptr || !only_fields(*root, {
+                                                   "version",
+                                                   "boot_identity",
+                                                   "profile",
+                                                   "policy_generation",
+                                                   "limits",
+                                                   "routes",
+                                               })) {
         return std::unexpected{Error::invalid_input};
     }
     const auto version = required_number(*root, "version");
@@ -574,7 +654,13 @@ auto parse_root_policy_document(const ByteView document) -> Result<RootPolicy> {
         routes_value == nullptr ? nullptr : as_array(*routes_value);
     if (!version.has_value() || *version != 1U || !boot.has_value() || !profile.has_value() ||
         !generation.has_value() || *generation == 0U || limits_object == nullptr ||
-        routes_array == nullptr || routes_array->empty()) {
+        routes_array == nullptr || routes_array->empty() ||
+        !only_fields(*limits_object, {
+                                         "maximum_route_seconds",
+                                         "maximum_approval_seconds",
+                                         "maximum_pending_jobs_per_uid",
+                                         "maximum_active_routes_per_uid",
+                                     })) {
         return std::unexpected{Error::invalid_input};
     }
     const auto route_seconds = required_number(*limits_object, "maximum_route_seconds");
@@ -582,8 +668,7 @@ auto parse_root_policy_document(const ByteView document) -> Result<RootPolicy> {
     const auto pending = required_number(*limits_object, "maximum_pending_jobs_per_uid");
     const auto active = required_number(*limits_object, "maximum_active_routes_per_uid");
     if (!route_seconds.has_value() || !approval_seconds.has_value() || !pending.has_value() ||
-        !active.has_value() || *route_seconds > static_cast<std::uint64_t>(LLONG_MAX) ||
-        *approval_seconds > static_cast<std::uint64_t>(LLONG_MAX) ||
+        !active.has_value() || *route_seconds > 86'400U || *approval_seconds > 600U ||
         *pending > std::numeric_limits<std::size_t>::max() ||
         *active > std::numeric_limits<std::size_t>::max()) {
         return std::unexpected{Error::invalid_input};
@@ -606,7 +691,20 @@ auto parse_root_policy_document(const ByteView document) -> Result<RootPolicy> {
     configuration.routes.reserve(routes_array->size());
     for (const JsonValue &route_value : *routes_array) {
         const JsonObject *const route_object = as_object(route_value);
-        if (route_object == nullptr) {
+        if (route_object == nullptr || !only_fields(*route_object, {
+                                                                       "id",
+                                                                       "requester",
+                                                                       "target",
+                                                                       "seat",
+                                                                       "requester_broker",
+                                                                       "target_broker",
+                                                                       "seat_broker",
+                                                                       "selected_key",
+                                                                       "allowed_keys",
+                                                                       "caller_uids",
+                                                                       "administrator_uids",
+                                                                       "route_seconds",
+                                                                   })) {
             return std::unexpected{Error::invalid_input};
         }
         const auto id_text = required_string(*route_object, "id");
@@ -624,8 +722,8 @@ auto parse_root_policy_document(const ByteView document) -> Result<RootPolicy> {
         if (!id_text.has_value() || !requester.has_value() || !target.has_value() ||
             !seat.has_value() || !requester_broker.has_value() || !target_broker.has_value() ||
             !seat_broker.has_value() || !selected_key.has_value() || !duration.has_value() ||
-            *duration > static_cast<std::uint64_t>(LLONG_MAX) || !keys.has_value() ||
-            !callers.has_value() || !administrators.has_value()) {
+            *duration > *route_seconds || !keys.has_value() || !callers.has_value() ||
+            !administrators.has_value()) {
             return std::unexpected{Error::invalid_input};
         }
         const auto identifier = parse_route_id(*id_text);
@@ -658,6 +756,7 @@ auto parse_root_policy_document(const ByteView document) -> Result<RootPolicy> {
 auto RootPolicy::load_root_owned(const std::filesystem::path &path) -> Result<RootPolicy> {
     struct stat before{};
     if (::lstat(path.c_str(), &before) != 0 || !S_ISREG(before.st_mode) || before.st_uid != 0 ||
+        !secure_root_ancestors(path) ||
         (static_cast<unsigned int>(before.st_mode) &
          (static_cast<unsigned int>(S_IWGRP) | static_cast<unsigned int>(S_IWOTH))) != 0U) {
         return std::unexpected{Error::denied};
@@ -701,7 +800,10 @@ auto verify_origin_attestation(const OriginAttestation &attestation,
         attestation.target_nonce.value != target_nonce.value ||
         attestation.invocation_digest.value != invocation_digest.value ||
         attestation.requester_broker.pinned_key != enrollment.requester_broker.pinned_key ||
-        attestation.requester_caller.uid == 0U || attestation.signature.empty()) {
+        attestation.requester_caller.uid == 0U ||
+        std::ranges::find(enrollment.caller_uids, attestation.requester_caller.uid) ==
+            enrollment.caller_uids.end() ||
+        attestation.signature.empty()) {
         return std::unexpected{Error::denied};
     }
     Bytes record{std::byte{'P'}, std::byte{'O'}, std::byte{'R'}, std::byte{1}};

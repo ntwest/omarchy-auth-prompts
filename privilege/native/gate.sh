@@ -31,6 +31,9 @@ readonly offline_verifier="${source_dir}/offline_verifier.cpp"
 readonly launcher_test="${repository_dir}/tests/native/privilege/launcher_test.cpp"
 readonly polkit_agent="${source_dir}/polkit_agent.cpp"
 readonly polkit_agent_test="${repository_dir}/tests/native/privilege/polkit_agent_test.cpp"
+readonly broker_header="${source_dir}/broker.hpp"
+readonly broker="${source_dir}/broker.cpp"
+readonly broker_test="${repository_dir}/tests/native/privilege/broker_test.cpp"
 
 mkdir -p "${build_dir}"
 chmod 700 "${build_dir}"
@@ -46,7 +49,8 @@ run_format() {
         "${source_dir}/scope.hpp" "${scope}" "${scope_suite}" "${scope_test}" \
         "${authority_suite}" "${callback_suite}" "${authority_marker_test}" "${scope_outcome_marker_test}" \
         "${source_dir}/launcher.hpp" "${launcher}" "${offline_verifier}" "${launcher_test}" \
-        "${source_dir}/polkit_agent.hpp" "${polkit_agent}" "${polkit_agent_test}"
+        "${source_dir}/polkit_agent.hpp" "${polkit_agent}" "${polkit_agent_test}" \
+        "${broker_header}" "${broker}" "${broker_test}"
 }
 
 run_lint() {
@@ -59,7 +63,8 @@ run_lint() {
         "${protocol_test}" "${outcomes}" "${outcomes_test}" "${scope}" "${scope_suite}" \
         "${scope_test}" "${authority_suite}" "${callback_suite}" "${authority_marker_test}" \
         "${scope_outcome_marker_test}" \
-        "${launcher}" "${offline_verifier}" "${launcher_test}" "${polkit_agent}" "${polkit_agent_test}"
+        "${launcher}" "${offline_verifier}" "${launcher_test}" "${polkit_agent}" "${polkit_agent_test}" \
+        "${broker}" "${broker_test}"
 }
 
 run_tests() {
