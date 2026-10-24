@@ -9,11 +9,11 @@
     ".privilege-build/crypto/review18-production/artifacts.sha256": "87cc7592104332714a8d554b7b3fc282e72667ad70ce76a16c7ebe09206d234e",
     ".privilege-build/crypto/review18-production/manifest.json": "3707cab6c94135befc146b45f04fc3a57b8c1be0a801aeed9adcf9abbdecc90d",
     ".privilege-build/crypto/review18-production/privilege-verify": "4e84c76c345cd5b79191cdf9ad2ad5dc92de7cf516b439e0f6eec9975b76ca58",
-    ".privilege-build/native/privilege_authority_suite": "a798d05793ab270131e89c9f9d97d089f4f86aa96bd69aeb4a8bf621a25c850f",
+    ".privilege-build/native/privilege_authority_suite": "62f6e58596dfbdec9ba6eb5618d897e417838e37c6c9456da1df83ec04b191d5",
     ".privilege-build/native/privilege_callback_suite": "251c2acf1c3433c397547293fbdc8ef26fd8645fd0f925661af94d132f8b9b46",
-    ".privilege-build/native/privilege_outcomes_test": "06350817d90d231395206a023e5be7d9a1ab27431afcff5bf4a202012b9be2ad",
+    ".privilege-build/native/privilege_outcomes_test": "c07f67d084d8cdca352611e524591902c65ed899aae94e81891037a019e57be0",
     ".privilege-build/native/privilege_pending_auth_agent": "dc4f87822656fb3c920acabd1ddfeda6e5f997f77d61fa52334c7e924431384e",
-    ".privilege-build/native/privilege_policy_suite": "fecb7b4e7fbcb7d903bd1474ac860833ebbe5562ebf67d2b0c46f65b9e9e5bfc",
+    ".privilege-build/native/privilege_policy_suite": "12fb3a292acebb2a5d391b79b4b9b3e537519deeeef0dc01de7802161e6313db",
     ".privilege-build/native/privilege_scope_suite": "f0fdb3a15d90cef863329dd8ce875bc8118d507769b8a1a57a89953d78cbcc24"
   },
   "version": 1
