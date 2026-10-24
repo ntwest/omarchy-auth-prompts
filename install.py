@@ -94,6 +94,7 @@ RELEASE_FILES: list[str] = [
     "polkit-dialog/PolkitModel.js",
     "polkit-dialog/manifest.json",
     "bin/pkexec-queued",
+    "bin/privilege-seat",
     "bin/yk-has-cred",
     "bin/auth-turn",
     "bin/omarchy-ssh-askpass",

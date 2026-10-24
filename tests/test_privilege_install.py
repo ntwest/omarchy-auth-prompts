@@ -275,3 +275,5 @@ def test_build_stages_privilege_bundle_without_current_ssh_or_plugin_changes(
     assert not layout.plugins.exists()
     assert not (home / ".ssh").exists()
     assert (release / "privilege/inactive/manifest.json").is_file()
+    assert (release / "bin/privilege-seat").is_file()
+    assert "privilege-seat" not in install.LAUNCHERS
