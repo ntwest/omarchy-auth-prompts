@@ -1706,10 +1706,16 @@ auto Broker::prepare_and_sign_onward_internal(
     };
 }
 
-auto Broker::close_origin_route_internal(const RouteId &route_id) -> Result<void> {
+auto Broker::close_origin_route_internal(const RouteId &route_id,
+                                         const std::span<const BrokerLauncherBinding> launchers)
+    -> Result<void> {
     std::scoped_lock const guard{mutex_};
     if (::geteuid() != 0 || origin_preflight_ == nullptr) {
         return std::unexpected{Error::denied};
+    }
+    const auto cancelled = cancel_route_pending(route_id, launchers);
+    if (!cancelled.has_value()) {
+        return std::unexpected{cancelled.error()};
     }
     return close_origin_route_if_active(route_id);
 }

@@ -224,6 +224,8 @@ class Launcher final {
     [[nodiscard]] auto commit_job(OwnedJob &job, const ApprovalReceipt &receipt,
                                   const ProcessHandoff *handoff = nullptr)
         -> Result<ExecutionResult>;
+    // Cancellation releases the held process barrier only after OutcomeStore durably reports a
+    // terminal NotStarted result. On any store failure the job remains held and callers may retry.
     [[nodiscard]] auto cancel_job(const RequestId &request_id) -> Result<ExecutionResult>;
     [[nodiscard]] auto query_outcome(const RequestId &request_id) -> Result<ExecutionResult>;
     [[nodiscard]] auto target_deadline(const RequestId &request_id)

@@ -309,6 +309,7 @@ set_target_properties(privilege_scope_suite PROPERTIES CXX_EXTENSIONS OFF)
 
 add_executable(privilege_authority_suite "${CMAKE_CURRENT_SOURCE_DIR}/../lab/authority_suite.cpp")
 target_link_libraries(privilege_authority_suite PRIVATE omarchy::privilege_broker_server)
+target_link_options(privilege_authority_suite PRIVATE "-Wl,--wrap=fsync")
 set_target_properties(privilege_authority_suite PROPERTIES CXX_EXTENSIONS OFF)
 
 add_executable(privilege_callback_suite "${CMAKE_CURRENT_SOURCE_DIR}/../lab/callback_suite.cpp")

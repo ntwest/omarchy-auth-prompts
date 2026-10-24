@@ -50,6 +50,8 @@ class OutcomeStore final {
     [[nodiscard]] auto record_prepared(const RequestId &id, const VerifiedRequestOwner &owner)
         -> Result<void>;
     [[nodiscard]] auto commit(const RequestId &id) -> Result<ExecutionResult>;
+    // A cancellation error leaves the prior durable record unchanged or indeterminate to this
+    // process. Callers must retain their held work and retry until this returns a terminal result.
     [[nodiscard]] auto cancel(const RequestId &id) -> Result<ExecutionResult>;
     [[nodiscard]] auto finish(const RequestId &id, const TerminalStatus &status)
         -> Result<ExecutionResult>;

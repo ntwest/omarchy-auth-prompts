@@ -75,6 +75,22 @@ constexpr char agent_death_path[] = "/run/omarchy-privilege-lab/agent-death-on-b
 constexpr std::string_view agent_death_token{"kill-after-bound-begin-v1\n"};
 constexpr int marker_descriptor = 3;
 
+auto fail_next_outcome_fsync() -> bool & {
+    static bool enabled{};
+    return enabled;
+}
+
+extern "C" int real_fsync(int descriptor) asm("__real_fsync");
+extern "C" int wrapped_fsync(int descriptor) asm("__wrap_fsync");
+extern "C" int wrapped_fsync(const int descriptor) {
+    if (fail_next_outcome_fsync()) {
+        fail_next_outcome_fsync() = false;
+        errno = EIO;
+        return -1;
+    }
+    return real_fsync(descriptor);
+}
+
 enum class RunMode {
     full,
     one_request,
@@ -2788,15 +2804,26 @@ auto run_timing_cancel(privilege::Launcher &launcher, const privilege::Route &ro
         std::cerr << "authority timing=cancel stage=receipt_or_turn\n";
         return false;
     }
+    fail_next_outcome_fsync() = true;
+    const auto interrupted = launcher.cancel_job(job->request_id);
+    const auto held_challenge = launcher.approval_challenge(job->request_id);
+    auto restarted =
+        privilege::OutcomeStore::open(std::filesystem::path{guest_state_root} / "outcomes");
+    const auto restart_outcome = restarted.has_value()
+                                     ? (*restarted)->query(job->request_id)
+                                     : privilege::Result<privilege::ExecutionResult>{
+                                           std::unexpected{privilege::Error::unavailable}};
     auto cancelled = launcher.cancel_job(job->request_id);
     auto stale_commit = launcher.commit_job(*job, *receipt);
     auto durable = launcher.query_outcome(job->request_id);
-    const bool refused = cancelled.has_value() && stale_commit.has_value() && durable.has_value() &&
-                         std::holds_alternative<privilege::NotStarted>(cancelled->outcome) &&
-                         std::holds_alternative<privilege::NotStarted>(stale_commit->outcome) &&
-                         std::holds_alternative<privilege::NotStarted>(durable->outcome) &&
-                         job->parent.pid == 0 && job->child.pid == 0 &&
-                         !std::filesystem::exists(observation_path(output));
+    const bool refused =
+        !interrupted.has_value() && held_challenge.has_value() && restart_outcome.has_value() &&
+        std::holds_alternative<privilege::Unknown>(restart_outcome->outcome) &&
+        cancelled.has_value() && stale_commit.has_value() && durable.has_value() &&
+        std::holds_alternative<privilege::NotStarted>(cancelled->outcome) &&
+        std::holds_alternative<privilege::NotStarted>(stale_commit->outcome) &&
+        std::holds_alternative<privilege::NotStarted>(durable->outcome) && job->parent.pid == 0 &&
+        job->child.pid == 0 && !std::filesystem::exists(observation_path(output));
     return check(refused, "cancel_before_commit_is_not_started");
 }
 

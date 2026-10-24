@@ -1468,6 +1468,11 @@ auto Launcher::commit_job(OwnedJob &job, const ApprovalReceipt &receipt,
 auto Launcher::cancel_job(const RequestId &request_id) -> Result<ExecutionResult> {
     std::scoped_lock const guard{impl_->mutex};
     auto result = impl_->outcomes.cancel(request_id);
+    if (!result.has_value()) {
+        // Keep the barrier and job state intact. A later cancel retries durable publication before
+        // releasing a process that may otherwise still have a prepared outcome on disk.
+        return std::unexpected{result.error()};
+    }
     const auto found = impl_->jobs.find(request_id.value);
     if (found != impl_->jobs.end()) {
         if (found->second->committed) {

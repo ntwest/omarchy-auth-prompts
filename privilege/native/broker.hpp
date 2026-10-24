@@ -215,9 +215,11 @@ class Broker final {
                                      const AuthorityInstance &instance,
                                      std::span<const BrokerLauncherBinding> launchers)
         -> Result<PreparedOnwardChallenge>;
-    // Target transport teardown is distinct from a requester-local route close. This revokes all
-    // pending target nonces for this exact active target route.
-    [[nodiscard]] auto close_origin_route_internal(const RouteId &route_id) -> Result<void>;
+    // Target transport teardown is distinct from a requester-local route close. It cancels this
+    // target route's jobs before revoking its target nonces.
+    [[nodiscard]] auto close_origin_route_internal(const RouteId &route_id,
+                                                   std::span<const BrokerLauncherBinding> launchers)
+        -> Result<void>;
 
     // Root-internal lifecycle boundary. The server invokes it only after the caller's local
     // peer proves ownership of the route lease; it cancels uncommitted jobs before closing scope.

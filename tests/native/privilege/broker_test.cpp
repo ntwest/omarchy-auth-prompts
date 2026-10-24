@@ -48,7 +48,8 @@ using ActivateOriginRoute = privilege::Result<privilege::OriginPreflightLease> (
 static_assert(std::is_same_v<decltype(&privilege::Broker::activate_origin_route_internal),
                              ActivateOriginRoute>);
 
-using CloseOriginRoute = privilege::Result<void> (privilege::Broker::*)(const privilege::RouteId &);
+using CloseOriginRoute = privilege::Result<void> (privilege::Broker::*)(
+    const privilege::RouteId &, std::span<const privilege::BrokerLauncherBinding>);
 static_assert(
     std::is_same_v<decltype(&privilege::Broker::close_origin_route_internal), CloseOriginRoute>);
 
@@ -1754,7 +1755,9 @@ template <typename Mutator>
     }
     const auto activated =
         (*broker)->activate_origin_route_internal(*peer, route_id(std::byte{0x01}));
-    const auto closed = (*broker)->close_origin_route_internal(route_id(std::byte{0x01}));
+    const std::span<const privilege::BrokerLauncherBinding> no_launchers;
+    const auto closed =
+        (*broker)->close_origin_route_internal(route_id(std::byte{0x01}), no_launchers);
     const bool target_api_refused =
         ::geteuid() == 0 || (!closed.has_value() && closed.error() == privilege::Error::denied);
     return check(!activated.has_value() && activated.error() == privilege::Error::denied,
