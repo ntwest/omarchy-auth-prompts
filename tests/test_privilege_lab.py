@@ -18,6 +18,7 @@ from privilege_lab import (
     LabReport,
     PrivilegeVM,
     ValidationError,
+    verify_guest_records,
     verify_image,
 )
 
@@ -579,6 +580,48 @@ def test_admission_contract_covers_requester_and_scoped_relay_proofs() -> None:
     )
 
     assert requester_and_relay_checks <= COMPOSITE_SUITE_CHECKS["authority-admission"]
+
+
+def test_admission_serial_attests_root_helper_outside_native_assertions(
+    tmp_path: Path,
+) -> None:
+    """The root helper has one main-process marker outside the native relay list."""
+    source_hash = "a" * 64
+    seed_hash = "b" * 64
+    checks = tuple(sorted(COMPOSITE_SUITE_CHECKS["authority-admission"]))
+    root_helper = "requester_origin_proof_root_path"
+    records = [
+        "proof_seed begin",
+        f"authority_admission_source_manifest_sha256={source_hash}",
+        f"authority_admission_seed_manifest_sha256={seed_hash}",
+        "authority_admission_seed_installed_verified",
+        "authority_admission_seed_installed_reverified",
+        "native_assertion_relay_begin",
+        *(f"native_assertion {check} passed" for check in checks if check != root_helper),
+        f"{root_helper} passed",
+        "authority-admission passed",
+    ]
+    serial = tmp_path / "authority-admission.log"
+    prefix = "[    1.000000] omarchy-privilege-lab-guest[123]: OMARCHY_PRIVILEGE_LAB "
+    serial.write_text(
+        "\n".join(f"{prefix}{record}" for record in records) + "\n"
+    )
+
+    verify_guest_records(serial, "authority-admission", checks, source_hash, seed_hash)
+
+    duplicated_records = [*records, f"{root_helper} passed"]
+    serial.write_text(
+        "\n".join(f"{prefix}{record}" for record in duplicated_records) + "\n"
+    )
+    with pytest.raises(ValidationError, match="incomplete"):
+        verify_guest_records(serial, "authority-admission", checks, source_hash, seed_hash)
+
+    mixed_records = [*records, f"native_assertion {root_helper} passed"]
+    serial.write_text(
+        "\n".join(f"{prefix}{record}" for record in mixed_records) + "\n"
+    )
+    with pytest.raises(ValidationError, match="native assertion set"):
+        verify_guest_records(serial, "authority-admission", checks, source_hash, seed_hash)
 
 
 @pytest.mark.parametrize(

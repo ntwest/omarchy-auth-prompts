@@ -229,6 +229,9 @@ _SEAT_DEATH_CHECKS = frozenset(
     }
 )
 _REVERSE_CHECKS = frozenset({"simultaneous_reverse_routes_no_deadlock"})
+_SEPARATE_GUEST_ASSERTIONS = {
+    "authority-admission": frozenset({"requester_origin_proof_root_path"}),
+}
 _BROKER_CHECKS = frozenset(
     {
         "root_policy_rejects_duplicate_writable_or_symlink",
@@ -1036,6 +1039,10 @@ def verify_guest_records(path: Path, suite: str, checks: tuple[str, ...],
         expected["crypto_assertion_relay_begin"] = 1
         expected.update({f"crypto_assertion {check} passed": 1 for check in checks})
     elif suite != "policy":
+        separate_assertions = _SEPARATE_GUEST_ASSERTIONS.get(suite, frozenset())
+        if not separate_assertions <= frozenset(checks):
+            raise ValidationError("guest separate assertion is not a suite check")
+        native_checks = frozenset(checks) - separate_assertions
         expected[f"{prefix}_seed_installed_reverified"] = 1
         expected["native_assertion_relay_begin"] = {
             "scope": 4,
@@ -1046,7 +1053,8 @@ def verify_guest_records(path: Path, suite: str, checks: tuple[str, ...],
                 f"authority_lifecycle_{phase}_phase_passed": 1
                 for phase in ("death", "deny", "implicit")
             })
-        expected.update({f"native_assertion {check} passed": 1 for check in checks})
+        expected.update({f"native_assertion {check} passed": 1 for check in native_checks})
+        expected.update({f"{check} passed": 1 for check in separate_assertions})
     if any(selected.count(item) != count for item, count in expected.items()):
         raise ValidationError("guest installed or native attestation is incomplete")
     if suite == "crypto":
@@ -1055,7 +1063,9 @@ def verify_guest_records(path: Path, suite: str, checks: tuple[str, ...],
             raise ValidationError("guest crypto assertion set is invalid")
     elif suite != "policy":
         native = [item for item in selected if item.startswith("native_assertion ")]
-        if set(native) != {f"native_assertion {check} passed" for check in checks}:
+        separate_assertions = _SEPARATE_GUEST_ASSERTIONS.get(suite, frozenset())
+        native_checks = frozenset(checks) - separate_assertions
+        if set(native) != {f"native_assertion {check} passed" for check in native_checks}:
             raise ValidationError("guest native assertion set is invalid")
 
 
