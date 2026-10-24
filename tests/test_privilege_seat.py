@@ -28,7 +28,7 @@ class _Popup:
     contexts: list[object] = field(default_factory=list)
     on_request: Callable[[], None] | None = None
     closed: bool = False
-    close_failure: Exception | None = None
+    close_failure: BaseException | None = None
 
     def request_pin(self, context: object) -> bytearray | None:
         self.contexts.append(context)
@@ -909,6 +909,19 @@ def test_popup_close_failure_after_signature_refuses_target_turn() -> None:
     controller = _controller(module, clock=_Clock(), popup=popup, signer=_Signer(), turns=turns)
 
     with pytest.raises(module.SeatCleanupFailed, match="approval card could not close"):
+        controller.run(_signed_challenge(_challenge()))
+
+    assert popup.closed
+    assert turns.events == ["acquire:signer", "release:signer"]
+
+
+def test_popup_close_interruption_still_releases_signer_turn() -> None:
+    module = _seat_module()
+    popup = _Popup(close_failure=KeyboardInterrupt())
+    turns = _Turns()
+    controller = _controller(module, clock=_Clock(), popup=popup, signer=_Signer(), turns=turns)
+
+    with pytest.raises(KeyboardInterrupt):
         controller.run(_signed_challenge(_challenge()))
 
     assert popup.closed

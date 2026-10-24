@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sys
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Protocol, final
 
@@ -274,16 +275,19 @@ class SeatController:
                 _wipe(pin)
             if handoff is not None and not handoff.delivered:
                 handoff.cancel()
-            cleanup_error: BaseException | None = None
+            cleanup_error: Exception | None = None
             try:
-                self._popup.close()
-            except BaseException as exc:
-                cleanup_error = exc
-            try:
-                self._turns.release("signer")
-            except BaseException as exc:
-                if cleanup_error is None:
+                try:
+                    self._popup.close()
+                except Exception as exc:
                     cleanup_error = exc
+            finally:
+                closing_error = sys.exception()
+                try:
+                    self._turns.release("signer")
+                except Exception as exc:
+                    if closing_error is None and cleanup_error is None:
+                        cleanup_error = exc
             if cleanup_error is not None and primary_error is None:
                 raise SeatCleanupFailed("approval card could not close or release its turn") from cleanup_error
         self._turns.acquire("target")
