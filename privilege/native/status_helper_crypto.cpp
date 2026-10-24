@@ -1,6 +1,7 @@
 #include "status_helper_crypto.hpp"
 
 #include "status_session.hpp"
+#include "target_exchange_wire.hpp"
 #include "types.hpp"
 
 #include <algorithm>
@@ -265,9 +266,10 @@ auto terminate_and_reap(const int child_pidfd, const int child) -> void {
 }
 
 [[nodiscard]] auto verification_response_matches(const ByteView response, const ByteView key,
-                                                 const ByteView record) -> bool {
-    constexpr std::array<std::byte, 6> prefix{
-        std::byte{'P'}, std::byte{'V'}, std::byte{'F'}, std::byte{'Y'}, std::byte{1}, std::byte{5},
+                                                 const ByteView record, const std::byte purpose)
+    -> bool {
+    const std::array<std::byte, 6> prefix{
+        std::byte{'P'}, std::byte{'V'}, std::byte{'F'}, std::byte{'Y'}, std::byte{1}, purpose,
     };
     if (response.size() < prefix.size() ||
         !std::ranges::equal(response.first(prefix.size()), prefix)) {
@@ -296,6 +298,60 @@ auto terminate_and_reap(const int child_pidfd, const int child) -> void {
     return purpose == StatusSignaturePurpose::recovery_status_v1;
 }
 
+[[nodiscard]] auto sign_record(const std::filesystem::path &signing_key, const ByteView record,
+                               const char *const purpose) -> Result<Bytes> {
+    if (record.empty() || record.size() > Limits::maximum_frame_bytes || ::geteuid() != 0 ||
+        !secure_root_file(signer_path, false) || !secure_root_file(signing_key, true)) {
+        return std::unexpected{Error::denied};
+    }
+    char executable[] = "/usr/libexec/omarchy-privilege/privilege-broker-sign";
+    char purpose_option[] = "--purpose";
+    char key_option[] = "--key";
+    std::string purpose_argument{purpose};
+    std::string key_path = signing_key.string();
+    char *const arguments[]{
+        executable, purpose_option, purpose_argument.data(), key_option, key_path.data(), nullptr,
+    };
+    const auto signature = run_helper(signer_path, arguments, record);
+    if (!signature.has_value() || signature->empty() ||
+        signature->size() > Limits::maximum_frame_bytes) {
+        return std::unexpected{signature.has_value() ? Error::denied : signature.error()};
+    }
+    return signature;
+}
+
+[[nodiscard]] auto verify_record(const MachineIdentity &identity, const ByteView record,
+                                 const ByteView signature, const char *const purpose,
+                                 const std::byte purpose_byte) -> Result<void> {
+    if (identity.pinned_key.empty() || identity.pinned_key.size() > maximum_broker_key_bytes ||
+        record.empty() || record.size() > Limits::maximum_frame_bytes || signature.empty() ||
+        signature.size() > Limits::maximum_frame_bytes || ::geteuid() != 0 ||
+        !secure_root_file(verifier_path, false)) {
+        return std::unexpected{Error::denied};
+    }
+    Bytes request{
+        std::byte{'P'}, std::byte{'V'}, std::byte{'R'}, std::byte{'Q'}, std::byte{1}, purpose_byte,
+    };
+    if (!append_field(request, identity.pinned_key) || !append_field(request, record) ||
+        !append_field(request, signature)) {
+        return std::unexpected{Error::denied};
+    }
+    char executable[] = "/usr/libexec/omarchy-privilege/privilege-verify";
+    char role_option[] = "--role";
+    char role[] = "broker";
+    char purpose_option[] = "--purpose";
+    std::string purpose_argument{purpose};
+    char *const arguments[]{
+        executable, role_option, role, purpose_option, purpose_argument.data(), nullptr,
+    };
+    const auto response = run_helper(verifier_path, arguments, request);
+    if (!response.has_value() ||
+        !verification_response_matches(*response, identity.pinned_key, record, purpose_byte)) {
+        return std::unexpected{response.has_value() ? Error::denied : response.error()};
+    }
+    return {};
+}
+
 } // namespace
 
 auto StatusHelperCrypto::create(StatusHelperCryptoConfiguration configuration)
@@ -308,58 +364,57 @@ auto StatusHelperCrypto::create(StatusHelperCryptoConfiguration configuration)
 
 auto StatusHelperCrypto::sign_status(const StatusSignaturePurpose purpose,
                                      const ByteView record) const -> Result<Bytes> {
-    if (!status_purpose(purpose) || record.empty() || record.size() > Limits::maximum_frame_bytes ||
-        ::geteuid() != 0 || !secure_root_file(signer_path, false) ||
-        !secure_root_file(configuration_.signing_key, true)) {
+    if (!status_purpose(purpose)) {
         return std::unexpected{Error::denied};
     }
-    char executable[] = "/usr/libexec/omarchy-privilege/privilege-broker-sign";
-    char purpose_option[] = "--purpose";
-    char purpose_text[] = "status";
-    char key_option[] = "--key";
-    std::string key_path = configuration_.signing_key.string();
-    char *const arguments[]{
-        executable, purpose_option, purpose_text, key_option, key_path.data(), nullptr,
-    };
-    const auto signature = run_helper(signer_path, arguments, record);
-    if (!signature.has_value() || signature->empty() ||
-        signature->size() > Limits::maximum_frame_bytes) {
-        return std::unexpected{signature.has_value() ? Error::denied : signature.error()};
-    }
-    return signature;
+    return sign_record(configuration_.signing_key, record, "status");
 }
 
 auto StatusHelperCrypto::verify_status(const StatusSignaturePurpose purpose,
                                        const MachineIdentity &identity, const ByteView record,
                                        const ByteView signature) const -> Result<void> {
-    if (!status_purpose(purpose) || identity.pinned_key.empty() ||
-        identity.pinned_key.size() > maximum_broker_key_bytes || record.empty() ||
-        record.size() > Limits::maximum_frame_bytes || signature.empty() ||
-        signature.size() > Limits::maximum_frame_bytes || ::geteuid() != 0 ||
-        !secure_root_file(verifier_path, false)) {
+    if (!status_purpose(purpose)) {
         return std::unexpected{Error::denied};
     }
-    Bytes request{
-        std::byte{'P'}, std::byte{'V'}, std::byte{'R'}, std::byte{'Q'}, std::byte{1}, std::byte{5},
+    return verify_record(identity, record, signature, "status", std::byte{5});
+}
+
+auto StatusHelperCrypto::sign_target_result(const TargetExecutionResult &state,
+                                            const MachineIdentity &target_broker) const
+    -> Result<SignedTargetExecutionResult> {
+    const auto record = encode_target_execution_result_record(state);
+    if (!record.has_value() || target_broker.pinned_key.empty()) {
+        return std::unexpected{Error::invalid_input};
+    }
+    const auto signature =
+        sign_record(configuration_.signing_key, *record, "target-exchange-result-v1");
+    if (!signature.has_value()) {
+        return std::unexpected{signature.error()};
+    }
+    SignedTargetExecutionResult result{
+        .state = state,
+        .record = *record,
+        .signature = *signature,
+        .signer = target_broker,
     };
-    if (!append_field(request, identity.pinned_key) || !append_field(request, record) ||
-        !append_field(request, signature)) {
+    const auto verified = verify_target_result(result, target_broker);
+    return verified.has_value()
+               ? Result<SignedTargetExecutionResult>{std::move(result)}
+               : Result<SignedTargetExecutionResult>{std::unexpected{verified.error()}};
+}
+
+auto StatusHelperCrypto::verify_target_result(const SignedTargetExecutionResult &result,
+                                              const MachineIdentity &target_broker) const
+    -> Result<void> {
+    if (target_broker.pinned_key.empty() || result.signer.pinned_key != target_broker.pinned_key) {
         return std::unexpected{Error::denied};
     }
-    char executable[] = "/usr/libexec/omarchy-privilege/privilege-verify";
-    char role_option[] = "--role";
-    char role[] = "broker";
-    char purpose_option[] = "--purpose";
-    char purpose_text[] = "status";
-    char *const arguments[]{
-        executable, role_option, role, purpose_option, purpose_text, nullptr,
-    };
-    const auto response = run_helper(verifier_path, arguments, request);
-    if (!response.has_value() ||
-        !verification_response_matches(*response, identity.pinned_key, record)) {
-        return std::unexpected{response.has_value() ? Error::denied : response.error()};
+    const auto canonical = encode_target_execution_result_record(result.state);
+    if (!canonical.has_value() || *canonical != result.record) {
+        return std::unexpected{Error::denied};
     }
-    return {};
+    return verify_record(target_broker, result.record, result.signature,
+                         "target-exchange-result-v1", std::byte{0xB8});
 }
 
 } // namespace omarchy::privilege

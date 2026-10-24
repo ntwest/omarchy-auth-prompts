@@ -220,13 +220,32 @@ def test_committed_result_record_matches_native_golden_vector() -> None:
         + b"\x02"
     )
     expected = (
-        b"PTXR\x01\xb7\x02"
+        b"PTXR\x01\xb8\x02"
         + len(expected_outcome).to_bytes(4, "big")
         + expected_outcome
     )
 
     assert encode_target_execution_result_record(result) == expected
     assert decode_target_execution_result_record(expected) == result
+
+
+def test_result_record_rejects_popup_admission_purpose() -> None:
+    """PTXR has its own signing purpose and cannot use popup admission's 0xB7."""
+    result = TargetExecutionResult(
+        operation=TargetExchangeOperation.CANCEL,
+        outcome=TargetExecutionOutcome(
+            request_id=bytes(range(1, 17)),
+            route_id=bytes(range(17, 33)),
+            target_preflight_nonce=bytes(range(33, 65)),
+            challenge_digest=bytes(range(65, 97)),
+            kind=TargetOutcomeKind.COMMITTED,
+        ),
+    )
+    canonical = encode_target_execution_result_record(result)
+    popup_admission_purpose = canonical[:5] + b"\xb7" + canonical[6:]
+
+    with pytest.raises(TargetExchangeProtocolError):
+        decode_target_execution_result_record(popup_admission_purpose)
 
 
 @pytest.mark.parametrize(

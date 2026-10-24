@@ -1,6 +1,7 @@
 #include "status_helper_crypto.hpp"
 
 #include "status_session.hpp"
+#include "target_exchange_wire.hpp"
 #include "types.hpp"
 
 #include <cstddef>
@@ -94,6 +95,47 @@ namespace {
                  "nonroot caller cannot invoke the status helper");
 }
 
+[[nodiscard]] auto target_result_uses_distinct_domain(const privilege::StatusHelperCrypto &adapter,
+                                                      const privilege::MachineIdentity &identity)
+    -> bool {
+    const privilege::TargetExecutionResult state{
+        .operation = privilege::TargetExchangeOperation::cancel,
+        .outcome =
+            {
+                .request_id = {.value = {std::byte{1}}},
+                .route_id = {.value = {std::byte{2}}},
+                .target_nonce = {.value = {std::byte{3}}},
+                .challenge_digest = {.value = privilege::Bytes(32U, std::byte{4})},
+                .outcome = privilege::NotStarted{},
+            },
+    };
+    const auto signed_result = adapter.sign_target_result(state, identity);
+    if (!signed_result.has_value() || signed_result->record.size() < 6U ||
+        signed_result->record[5] != std::byte{0xB8} ||
+        !adapter.verify_target_result(*signed_result, identity)) {
+        return false;
+    }
+    const privilege::MachineIdentity wrong_identity{.pinned_key = bytes("other-broker-key")};
+    const auto wrong_signer = adapter.verify_target_result(*signed_result, wrong_identity);
+    const auto wrong_domain =
+        adapter.verify_status(privilege::StatusSignaturePurpose::recovery_status_v1, identity,
+                              signed_result->record, signed_result->signature);
+    auto changed_result = *signed_result;
+    changed_result.state.operation = privilege::TargetExchangeOperation::approve;
+    const auto changed_operation = adapter.verify_target_result(changed_result, identity);
+    changed_result = *signed_result;
+    if (changed_result.signature.empty()) {
+        return false;
+    }
+    changed_result.signature.back() ^= std::byte{1};
+    const auto changed_signature = adapter.verify_target_result(changed_result, identity);
+    return !wrong_signer.has_value() && wrong_signer.error() == privilege::Error::denied &&
+           !wrong_domain.has_value() && wrong_domain.error() == privilege::Error::denied &&
+           !changed_operation.has_value() &&
+           changed_operation.error() == privilege::Error::denied &&
+           !changed_signature.has_value() && changed_signature.error() == privilege::Error::denied;
+}
+
 [[nodiscard]] auto adapter_uses_status_domain_in_isolated_root() -> bool {
     const std::filesystem::path root =
         std::filesystem::current_path() / ("status-helper-fixture-" + std::to_string(::getpid()));
@@ -112,14 +154,16 @@ namespace {
             std::filesystem::create_directories("/var/lib/omarchy-privilege", error) && !error;
         constexpr std::string_view signer =
             "#!/bin/sh\n"
-            "[ \"$1\" = --purpose ] && [ \"$2\" = status ] && [ \"$3\" = --key ] || exit 64\n"
+            "[ \"$1\" = --purpose ] && [ \"$3\" = --key ] || exit 64\n"
+            "[ \"$2\" = status ] || [ \"$2\" = target-exchange-result-v1 ] || exit 64\n"
             "[ \"$4\" = /var/lib/omarchy-privilege/target-status ] || exit 64\n"
-            "printf fixture-status-signature:; /bin/cat\n";
+            "printf 'fixture-%s-signature:' \"$2\"; /bin/cat\n";
         constexpr std::string_view verifier =
             "#!/bin/python3\n"
             "import sys\n"
             "request = sys.stdin.buffer.read()\n"
-            "if not request.startswith(b'PVRQ\\x01\\x05'):\n"
+            "purpose = {'status': 5, 'target-exchange-result-v1': 184}.get(sys.argv[4])\n"
+            "if purpose is None or not request.startswith(b'PVRQ\\x01' + bytes([purpose])):\n"
             "    sys.exit(64)\n"
             "offset = 6\n"
             "def field():\n"
@@ -136,10 +180,13 @@ namespace {
             "key = field()\n"
             "record = field()\n"
             "signature = field()\n"
-            "if offset != len(request) or key != b'fixture-broker-key' or "
-            "signature != b'fixture-status-signature:' + record:\n"
+            "if record.startswith(b'PTXR\\x01\\xb8') != (purpose == 184):\n"
             "    sys.exit(64)\n"
-            "sys.stdout.buffer.write(b'PVFY\\x01\\x05' + len(key).to_bytes(4, 'big') + key + "
+            "if offset != len(request) or key != b'fixture-broker-key' or "
+            "signature != b'fixture-' + sys.argv[4].encode() + b'-signature:' + record:\n"
+            "    sys.exit(64)\n"
+            "sys.stdout.buffer.write(b'PVFY\\x01' + bytes([purpose]) + "
+            "len(key).to_bytes(4, 'big') + key + "
             "len(record).to_bytes(4, 'big') + record)\n";
         const bool files =
             directories && write_text_file("/var/lib/omarchy-privilege/target-status", "fixture") &&
@@ -171,8 +218,11 @@ namespace {
                 ? (*adapter)->verify_status(privilege::StatusSignaturePurpose::recovery_status_v1,
                                             identity, record, changed)
                 : privilege::Result<void>{std::unexpected{privilege::Error::unavailable}};
+        const bool target_result_valid =
+            adapter.has_value() && target_result_uses_distinct_domain(**adapter, identity);
         _exit(files && adapter.has_value() && signature.has_value() && verified.has_value() &&
-                      !modified.has_value() && modified.error() == privilege::Error::denied
+                      !modified.has_value() && modified.error() == privilege::Error::denied &&
+                      target_result_valid
                   ? 0
                   : 1);
     }

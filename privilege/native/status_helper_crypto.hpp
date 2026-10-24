@@ -1,6 +1,7 @@
 #pragma once
 
 #include "status_session.hpp"
+#include "target_exchange_wire.hpp"
 
 #include <filesystem>
 #include <memory>
@@ -35,6 +36,12 @@ class StatusHelperCrypto final : public StatusRecordSigner, public StatusRecordV
     [[nodiscard]] auto verify_status(StatusSignaturePurpose purpose,
                                      const MachineIdentity &identity, ByteView record,
                                      ByteView signature) const -> Result<void> override;
+    [[nodiscard]] auto sign_target_result(const TargetExecutionResult &state,
+                                          const MachineIdentity &target_broker) const
+        -> Result<SignedTargetExecutionResult>;
+    [[nodiscard]] auto verify_target_result(const SignedTargetExecutionResult &result,
+                                            const MachineIdentity &target_broker) const
+        -> Result<void>;
 
   private:
     StatusHelperCryptoConfiguration configuration_;

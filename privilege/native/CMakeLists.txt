@@ -313,7 +313,8 @@ add_library(omarchy_privilege_status_helper_crypto
     "${CMAKE_CURRENT_SOURCE_DIR}/status_helper_crypto.cpp"
 )
 add_library(omarchy::privilege_status_helper_crypto ALIAS omarchy_privilege_status_helper_crypto)
-target_link_libraries(omarchy_privilege_status_helper_crypto PUBLIC omarchy::privilege_status_session)
+target_link_libraries(omarchy_privilege_status_helper_crypto PUBLIC omarchy::privilege_status_session
+    omarchy::privilege_target_exchange_wire)
 target_include_directories(omarchy_privilege_status_helper_crypto PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
 target_compile_features(omarchy_privilege_status_helper_crypto PUBLIC cxx_std_23)
 set_target_properties(omarchy_privilege_status_helper_crypto PROPERTIES CXX_EXTENSIONS OFF)
