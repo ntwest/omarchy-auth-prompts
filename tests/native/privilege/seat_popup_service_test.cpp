@@ -97,6 +97,9 @@ class FixtureVerifier final : public privilege::SeatPopupRequestVerifier {
             return *alternate;
         }
         if (result.has_value()) {
+            if (advance_clock != nullptr) {
+                advance_clock->value += advance_by;
+            }
             return *result;
         }
         return std::unexpected{result.error()};
@@ -106,6 +109,8 @@ class FixtureVerifier final : public privilege::SeatPopupRequestVerifier {
     std::optional<privilege::VerifiedSeatPopupAdmission> alternate;
     privilege::Bytes alternate_record;
     privilege::SeatPopupAdmissionRequest seen{};
+    FixtureClock *advance_clock{};
+    std::chrono::nanoseconds advance_by{};
     unsigned int calls{};
 };
 
@@ -212,6 +217,9 @@ class FixtureListener final : public privilege::RootPopupReplyListener {
         }
         endpoint = std::make_unique<FixtureEndpoint>(*result, destructions);
         returned = endpoint.get();
+        if (advance_clock != nullptr) {
+            advance_clock->value += advance_by;
+        }
         return std::move(endpoint);
     }
 
@@ -234,6 +242,8 @@ class FixtureListener final : public privilege::RootPopupReplyListener {
     std::unique_ptr<FixtureEndpoint> endpoint;
     FixtureEndpoint *returned{};
     privilege::RequestId seen_request{};
+    FixtureClock *advance_clock{};
+    std::chrono::nanoseconds advance_by{};
     unsigned int calls{};
     std::atomic<unsigned int> destructions;
 };
@@ -398,6 +408,35 @@ make_service(FixtureVerifier &verifier, FixtureLock &lock, FixtureClock &clock,
     const auto admitted = (*service)->admit(request());
     return check(admitted.has_value() && admitted->reply_deadline == std::chrono::seconds{40},
                  "target remaining lifetime shortens the root reply deadline");
+}
+
+[[nodiscard]] auto setup_latency_cannot_extend_target_reply_lifetime() -> bool {
+    FixtureVerifier verifier;
+    FixtureLock lock;
+    FixtureClock clock;
+    FixtureNonces nonces;
+    FixtureListener listener;
+    FixtureIssuer issuer;
+    FixtureKeyResolver key_resolver;
+    auto short_target = verified();
+    short_target.card.target_remaining_lifetime = std::chrono::seconds{5};
+    verifier.result = short_target;
+    verifier.advance_clock = &clock;
+    verifier.advance_by = std::chrono::seconds{3};
+    listener.advance_clock = &clock;
+    listener.advance_by = std::chrono::seconds{3};
+    const auto service =
+        make_service(verifier, lock, clock, nonces, listener, issuer, key_resolver);
+    if (!service.has_value()) {
+        return false;
+    }
+    const auto admitted = (*service)->admit(request());
+    return check(!admitted.has_value() && admitted.error() == privilege::Error::expired,
+                 "verification and endpoint setup cannot extend target reply lifetime") &&
+           check(listener.calls == 1U && issuer.calls == 0U,
+                 "expired target lifetime never produces a signed card") &&
+           check(listener.destructions.load() == 1U,
+                 "expired setup closes its root reply endpoint");
 }
 
 [[nodiscard]] auto lock_before_claim_closes_reply_endpoint() -> bool {
@@ -610,14 +649,16 @@ auto main() -> int {
     const bool admitted = admits_one_root_bound_endpoint_and_claims_once();
     const bool open_and_reply_deadlines = permits_pin_after_open_window_until_reply_deadline();
     const bool target_shortens_reply = target_lifetime_shortens_reply_deadline();
+    const bool setup_latency = setup_latency_cannot_extend_target_reply_lifetime();
     const bool lock_closes_reply = lock_before_claim_closes_reply_endpoint();
     const bool refused = refuses_lock_and_non_root_or_mutated_endpoint();
     const bool expired = expires_and_cancels_without_releasing_a_pin();
     const bool bindings_and_reclamation =
         binds_selected_key_to_root_enrollment_and_reclaims_expired_state();
     const bool reservation_capacity = reservation_capacity_blocks_concurrent_admission();
-    return admitted && open_and_reply_deadlines && target_shortens_reply && lock_closes_reply &&
-                   refused && expired && bindings_and_reclamation && reservation_capacity
+    return admitted && open_and_reply_deadlines && target_shortens_reply && setup_latency &&
+                   lock_closes_reply && refused && expired && bindings_and_reclamation &&
+                   reservation_capacity
                ? 0
                : 1;
 }

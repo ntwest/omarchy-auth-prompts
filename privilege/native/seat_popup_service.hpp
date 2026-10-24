@@ -175,9 +175,11 @@ class SeatPopupAdmissionService final {
     [[nodiscard]] auto valid_verified_request(const SeatPopupAdmissionRequest &request,
                                               const VerifiedSeatPopupAdmission &verified)
         -> Result<void>;
-    [[nodiscard]] auto issue_pending(const VerifiedSeatPopupAdmission &verified) -> Result<Pending>;
+    [[nodiscard]] auto issue_pending(const VerifiedSeatPopupAdmission &verified,
+                                     std::chrono::nanoseconds receipt_at) -> Result<Pending>;
     [[nodiscard]] auto store_pending(const RequestId &request_id, Pending pending) -> Result<void>;
-    [[nodiscard]] auto complete_reserved(const VerifiedSeatPopupAdmission &verified)
+    [[nodiscard]] auto complete_reserved(const VerifiedSeatPopupAdmission &verified,
+                                         std::chrono::nanoseconds receipt_at)
         -> Result<SeatPopupAdmissionReply>;
     [[nodiscard]] auto reserve(const RequestId &request_id) -> Result<void>;
     auto release_reservation(const RequestId &request_id) noexcept -> void;
