@@ -10,6 +10,7 @@
 #include <iostream>
 #include <optional>
 #include <stdlib.h> // NOLINT(modernize-deprecated-headers): POSIX PTY declarations have no C++ header.
+#include <string>
 #include <sys/socket.h>
 #include <unistd.h>
 #include <vector>
@@ -124,6 +125,36 @@ auto close_descriptor(const int descriptor) -> void {
     return accepted;
 }
 
+[[nodiscard]] auto relay_stdio_rejects_path_only_fifo() -> bool {
+    std::array<int, 2> input{-1, -1};
+    std::array<int, 2> output{-1, -1};
+    if (::pipe2(input.data(), O_CLOEXEC) != 0 || ::pipe2(output.data(), O_CLOEXEC) != 0) {
+        close_descriptor(input[0]);
+        close_descriptor(input[1]);
+        close_descriptor(output[0]);
+        close_descriptor(output[1]);
+        return false;
+    }
+    const std::string input_path = "/proc/self/fd/" + std::to_string(input[0]);
+    const int path_only = ::open(input_path.c_str(), O_PATH | O_CLOEXEC);
+    if (path_only < 0) {
+        close_descriptor(input[0]);
+        close_descriptor(input[1]);
+        close_descriptor(output[0]);
+        close_descriptor(output[1]);
+        return false;
+    }
+    std::vector<privilege::ReceivedFd> descriptors;
+    descriptors.emplace_back(path_only);
+    descriptors.emplace_back(output[1]);
+    output[1] = -1;
+    const bool rejected = !privilege::validate_relay_stdio(descriptors).has_value();
+    close_descriptor(input[0]);
+    close_descriptor(input[1]);
+    close_descriptor(output[0]);
+    return rejected;
+}
+
 [[nodiscard]] auto relay_stdio_rejects_wrong_type_direction_and_alias() -> bool {
     std::array<int, 2> pipe{-1, -1};
     std::array<int, 2> regular_output{-1, -1};
@@ -221,7 +252,7 @@ auto close_descriptor(const int descriptor) -> void {
 auto main() -> int {
     if (!kernel_sender_identity_and_separate_rights() ||
         !explicit_scope_deadline_never_renews_a_route_lease() ||
-        !relay_stdio_accepts_opposite_pipe_ends() ||
+        !relay_stdio_accepts_opposite_pipe_ends() || !relay_stdio_rejects_path_only_fifo() ||
         !relay_stdio_rejects_wrong_type_direction_and_alias()) {
         std::cerr << "kernel sender identity or rights ownership failed\n";
         return 1;

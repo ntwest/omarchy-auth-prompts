@@ -673,8 +673,11 @@ enum class RelayDescriptorDirection {
     if (status_flags < 0) {
         return false;
     }
-    const auto access =
-        static_cast<unsigned int>(status_flags) & static_cast<unsigned int>(O_ACCMODE);
+    const auto raw_flags = static_cast<unsigned int>(status_flags);
+    if ((raw_flags & static_cast<unsigned int>(O_PATH)) != 0U) {
+        return false;
+    }
+    const auto access = raw_flags & static_cast<unsigned int>(O_ACCMODE);
     const auto expected = direction == RelayDescriptorDirection::input
                               ? static_cast<unsigned int>(O_RDONLY)
                               : static_cast<unsigned int>(O_WRONLY);
