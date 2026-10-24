@@ -233,6 +233,7 @@ class Broker final {
     struct PendingAdmission final {
         UserId caller_uid{};
         Scope scope;
+        bool rollback_only{};
     };
 
     struct OriginPreflightRuntime;

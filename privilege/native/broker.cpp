@@ -1483,6 +1483,17 @@ auto Broker::retire_pending(const std::span<const BrokerLauncherBinding> launche
         if (enrollment == nullptr || launcher == nullptr) {
             return std::unexpected{Error::denied};
         }
+        if (pending->second.rollback_only) {
+            const auto cancelled = launcher->cancel_job(request_id);
+            if (!cancelled.has_value()) {
+                return std::unexpected{cancelled.error()};
+            }
+            if (!std::holds_alternative<NotStarted>(cancelled->outcome)) {
+                return std::unexpected{Error::unavailable};
+            }
+            pending = pending_requests_.erase(pending);
+            continue;
+        }
         const auto deadline = launcher->target_deadline(request_id);
         if (!deadline.has_value()) {
             pending = pending_requests_.erase(pending);
@@ -1657,16 +1668,28 @@ auto Broker::prepare_and_sign_onward_internal(
         return std::unexpected{Error::denied};
     }
 
+    const auto [recovery, tracked] = pending_requests_.emplace(
+        preflight.request_id.value, PendingAdmission{.caller_uid = original_caller.uid,
+                                                     .scope = request.scope,
+                                                     .rollback_only = true});
+    (void)recovery;
+    if (!tracked) {
+        return std::unexpected{Error::unavailable};
+    }
     auto job = launcher->prepare_onward_job(request.invocation, request.scope, *claimed);
     if (!job.has_value()) {
+        pending_requests_.erase(preflight.request_id.value);
         return std::unexpected{job.error()};
     }
-    const auto cancel_prepared = [&launcher, &job] -> Result<void> {
+    const auto cancel_prepared = [this, &launcher, &job] -> Result<void> {
         const auto cancelled = launcher->cancel_job(job->request_id);
         if (!cancelled.has_value()) {
             return std::unexpected{cancelled.error()};
         }
-        return std::holds_alternative<NotStarted>(cancelled->outcome)
+        if (!std::holds_alternative<NotStarted>(cancelled->outcome)) {
+            return std::unexpected{Error::unavailable};
+        }
+        return pending_requests_.erase(job->request_id.value) == 1U
                    ? Result<void>{}
                    : Result<void>{std::unexpected{Error::unavailable}};
     };
@@ -1690,16 +1713,14 @@ auto Broker::prepare_and_sign_onward_internal(
                    ? Result<PreparedOnwardChallenge>{std::unexpected{signed_challenge.error()}}
                    : Result<PreparedOnwardChallenge>{std::unexpected{cancelled.error()}};
     }
-    const auto [unused, inserted] = pending_requests_.emplace(
-        job->request_id.value,
-        PendingAdmission{.caller_uid = original_caller.uid, .scope = request.scope});
-    (void)unused;
-    if (!inserted) {
+    const auto pending = pending_requests_.find(job->request_id.value);
+    if (pending == pending_requests_.end()) {
         const auto cancelled = cancel_prepared();
         return cancelled.has_value()
                    ? Result<PreparedOnwardChallenge>{std::unexpected{Error::unavailable}}
                    : Result<PreparedOnwardChallenge>{std::unexpected{cancelled.error()}};
     }
+    pending->second.rollback_only = false;
     return PreparedOnwardChallenge{
         .job = *job,
         .challenge = *signed_challenge,
