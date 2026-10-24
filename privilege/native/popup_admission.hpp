@@ -1,0 +1,114 @@
+#pragma once
+
+#include "types.hpp"
+
+#include <array>
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <mutex>
+#include <set>
+
+namespace omarchy::privilege {
+
+// This signature purpose is deliberately separate from target challenges and seat observations.
+// Only the root-owned seat broker may select the corresponding enrolled signing key.
+enum class PopupAdmissionSignaturePurpose : std::uint8_t {
+    popup_admission_v1 = 0xB7U,
+};
+
+// A root broker builds this record only after it has re-verified the target challenge and origin
+// proof, rendered the exact card, and inspected the live reply listener. The unprivileged popup
+// must verify this detached record before displaying a PIN field.
+struct PopupAdmission final {
+    RequestId request_id;
+    Bytes request_key;
+    ChallengeDigest displayed_context_digest;
+    Bytes reply_socket_address;
+    UserId reply_server_uid{};
+    ProcessId reply_server_pid{};
+    ProcessStartIdentity reply_server_start{};
+    std::chrono::nanoseconds issued_at{};
+    std::chrono::nanoseconds expires_at{};
+    MachineIdentity issuer_broker;
+    BootIdentity issuer_boot_identity;
+    MachineIdentity approval_seat;
+    HardwareKeyFingerprint selected_key;
+    Nonce one_use_nonce;
+};
+
+struct SignedPopupAdmission final {
+    PopupAdmission admission;
+    Bytes signature;
+};
+
+// The caller supplies every field it independently obtained while preparing the UI. Equality is
+// exact so a valid record cannot be replayed for another card, listener, process, key, or seat.
+struct PopupAdmissionBinding final {
+    RequestId request_id;
+    Bytes request_key;
+    ChallengeDigest displayed_context_digest;
+    Bytes reply_socket_address;
+    UserId reply_server_uid{};
+    ProcessId reply_server_pid{};
+    ProcessStartIdentity reply_server_start{};
+    MachineIdentity approval_seat;
+    HardwareKeyFingerprint selected_key;
+};
+
+class PopupAdmissionVerifier {
+  public:
+    virtual ~PopupAdmissionVerifier() = default;
+    [[nodiscard]] virtual auto verify_popup_admission(PopupAdmissionSignaturePurpose purpose,
+                                                      const MachineIdentity &issuer,
+                                                      ByteView canonical_record,
+                                                      ByteView signature) const -> Result<void> = 0;
+};
+
+class PopupAdmissionClock {
+  public:
+    virtual ~PopupAdmissionClock() = default;
+    [[nodiscard]] virtual auto now() const noexcept -> std::chrono::nanoseconds = 0;
+};
+
+// Root owns one registry for the active seat service. consume() serializes verification and nonce
+// insertion so concurrent popup helpers cannot both use the same signed record. Expired nonces
+// remain tombstoned until this service instance exits; a restart invalidates its signing epoch.
+class PopupAdmissionUseRegistry final {
+  public:
+    PopupAdmissionUseRegistry(const PopupAdmissionUseRegistry &) = delete;
+    auto operator=(const PopupAdmissionUseRegistry &) -> PopupAdmissionUseRegistry & = delete;
+    PopupAdmissionUseRegistry(PopupAdmissionUseRegistry &&) = delete;
+    auto operator=(PopupAdmissionUseRegistry &&) -> PopupAdmissionUseRegistry & = delete;
+    ~PopupAdmissionUseRegistry() = default;
+
+    [[nodiscard]] static auto create(std::size_t maximum_consumed, PopupAdmissionVerifier &verifier,
+                                     const PopupAdmissionClock &clock)
+        -> Result<std::unique_ptr<PopupAdmissionUseRegistry>>;
+
+    PopupAdmissionUseRegistry(std::size_t maximum_consumed, PopupAdmissionVerifier &verifier,
+                              const PopupAdmissionClock &clock) noexcept
+        : maximum_consumed_{maximum_consumed}, verifier_{verifier}, clock_{clock} {}
+
+    // Re-encodes the canonical detached-signature record, then verifies the fixed issuer identity,
+    // time bound, and every caller-supplied binding. A successful return consumes the nonce.
+    [[nodiscard]] auto consume(const SignedPopupAdmission &submission,
+                               const PopupAdmissionBinding &expected,
+                               const MachineIdentity &expected_issuer,
+                               const BootIdentity &expected_issuer_boot) -> Result<void>;
+
+  private:
+    std::size_t maximum_consumed_{};
+    PopupAdmissionVerifier &verifier_;
+    const PopupAdmissionClock &clock_;
+    std::mutex mutex_;
+    std::set<std::array<std::byte, 32>> consumed_nonces_;
+};
+
+// PUA\x01 is the canonical detached-signature record. It never carries a PIN, a FIDO signature,
+// a polkit cookie, a target challenge, or a route capability.
+[[nodiscard]] auto encode_popup_admission_record(const PopupAdmission &admission) -> Result<Bytes>;
+[[nodiscard]] auto decode_popup_admission_record(ByteView record) -> Result<PopupAdmission>;
+
+} // namespace omarchy::privilege

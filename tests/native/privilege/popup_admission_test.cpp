@@ -1,0 +1,191 @@
+#include "popup_admission.hpp"
+#include "types.hpp"
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cstddef>
+#include <expected>
+#include <iostream>
+#include <string_view>
+
+namespace privilege = omarchy::privilege;
+
+namespace {
+
+[[nodiscard]] auto check(const bool condition, const std::string_view name) -> bool {
+    if (!condition) {
+        std::cerr << "failed: " << name << '\n';
+    }
+    return condition;
+}
+
+[[nodiscard]] auto bytes(const std::string_view value) -> privilege::Bytes {
+    privilege::Bytes result;
+    result.reserve(value.size());
+    for (const char character : value) {
+        result.push_back(static_cast<std::byte>(static_cast<unsigned char>(character)));
+    }
+    return result;
+}
+
+template <std::size_t Size>
+[[nodiscard]] auto filled(const std::byte value) -> std::array<std::byte, Size> {
+    std::array<std::byte, Size> result{};
+    result.fill(value);
+    return result;
+}
+
+[[nodiscard]] auto admission() -> privilege::PopupAdmission {
+    privilege::PopupAdmission result{};
+    result.request_id.value = filled<16U>(std::byte{1});
+    result.request_key = bytes("0123456789abcdef0123456789abcdef");
+    result.displayed_context_digest.value = privilege::Bytes(32U, std::byte{2});
+    result.reply_socket_address = {
+        std::byte{}, std::byte{'r'}, std::byte{'e'}, std::byte{'p'}, std::byte{'l'}, std::byte{'y'},
+    };
+    result.reply_server_uid = 0U;
+    result.reply_server_pid = 77;
+    result.reply_server_start = 88U;
+    result.issued_at = std::chrono::seconds{10};
+    result.expires_at = result.issued_at + std::chrono::seconds{2};
+    result.issuer_broker.pinned_key = bytes("issuer");
+    result.issuer_boot_identity.value = privilege::Bytes(32U, std::byte{3});
+    result.approval_seat.pinned_key = bytes("seat");
+    result.selected_key.value = bytes("0406");
+    result.one_use_nonce.value = filled<32U>(std::byte{4});
+    return result;
+}
+
+[[nodiscard]] auto binding(const privilege::PopupAdmission &value)
+    -> privilege::PopupAdmissionBinding {
+    return {
+        .request_id = value.request_id,
+        .request_key = value.request_key,
+        .displayed_context_digest = value.displayed_context_digest,
+        .reply_socket_address = value.reply_socket_address,
+        .reply_server_uid = value.reply_server_uid,
+        .reply_server_pid = value.reply_server_pid,
+        .reply_server_start = value.reply_server_start,
+        .approval_seat = value.approval_seat,
+        .selected_key = value.selected_key,
+    };
+}
+
+class FixtureClock final : public privilege::PopupAdmissionClock {
+  public:
+    [[nodiscard]] auto now() const noexcept -> std::chrono::nanoseconds override { return value; }
+
+    std::chrono::nanoseconds value{std::chrono::seconds{11}};
+};
+
+class FixtureVerifier final : public privilege::PopupAdmissionVerifier {
+  public:
+    [[nodiscard]] auto verify_popup_admission(
+        const privilege::PopupAdmissionSignaturePurpose purpose,
+        const privilege::MachineIdentity &issuer, const privilege::ByteView record,
+        const privilege::ByteView signature) const -> privilege::Result<void> override {
+        ++calls_;
+        const auto decoded = privilege::decode_popup_admission_record(record);
+        return purpose == privilege::PopupAdmissionSignaturePurpose::popup_admission_v1 &&
+                       decoded.has_value() &&
+                       issuer.pinned_key == decoded->issuer_broker.pinned_key &&
+                       std::ranges::equal(signature, bytes("signature"))
+                   ? privilege::Result<void>{}
+                   : privilege::Result<void>{std::unexpected{privilege::Error::denied}};
+    }
+
+    [[nodiscard]] auto calls() const noexcept -> unsigned int { return calls_; }
+
+  private:
+    mutable unsigned int calls_{};
+};
+
+[[nodiscard]] auto canonical_record_refuses_changed_bindings() -> bool {
+    const auto value = admission();
+    const auto encoded = privilege::encode_popup_admission_record(value);
+    if (!encoded.has_value()) {
+        return false;
+    }
+    const auto decoded = privilege::decode_popup_admission_record(*encoded);
+    privilege::Bytes trailing = *encoded;
+    trailing.push_back(std::byte{});
+    auto non_root = value;
+    non_root.reply_server_uid = 1000U;
+    auto overlong = value;
+    overlong.expires_at += std::chrono::nanoseconds{1};
+    return check(decoded.has_value(), "canonical record decodes") &&
+           check(privilege::encode_popup_admission_record(*decoded).has_value() &&
+                     *privilege::encode_popup_admission_record(*decoded) == *encoded,
+                 "decode re-encodes exact record") &&
+           check(!privilege::decode_popup_admission_record(trailing).has_value(),
+                 "trailing record refuses") &&
+           check(!privilege::encode_popup_admission_record(non_root).has_value(),
+                 "non-root reply endpoint refuses") &&
+           check(!privilege::encode_popup_admission_record(overlong).has_value(),
+                 "over-two-second record refuses");
+}
+
+[[nodiscard]] auto root_signed_record_consumes_once() -> bool {
+    const FixtureClock clock;
+    FixtureVerifier verifier;
+    const auto registry = privilege::PopupAdmissionUseRegistry::create(2U, verifier, clock);
+    if (!registry.has_value()) {
+        return false;
+    }
+    const auto value = admission();
+    const privilege::SignedPopupAdmission signed_value{
+        .admission = value,
+        .signature = bytes("signature"),
+    };
+    const auto expected = binding(value);
+    const auto accepted = (*registry)->consume(signed_value, expected, value.issuer_broker,
+                                               value.issuer_boot_identity);
+    const auto replay = (*registry)->consume(signed_value, expected, value.issuer_broker,
+                                             value.issuer_boot_identity);
+    auto changed_context = expected;
+    changed_context.displayed_context_digest.value.front() = std::byte{9};
+    const auto changed = (*registry)->consume(signed_value, changed_context, value.issuer_broker,
+                                              value.issuer_boot_identity);
+    return check(accepted.has_value(), "valid signed admission is accepted") &&
+           check(!replay.has_value() && replay.error() == privilege::Error::expired,
+                 "one-use nonce refuses replay") &&
+           check(!changed.has_value() && changed.error() == privilege::Error::invalid_input,
+                 "changed displayed card refuses") &&
+           check(verifier.calls() == 1U, "replay and changed card do not reach verifier");
+}
+
+[[nodiscard]] auto rejects_expiry_and_issuer_changes() -> bool {
+    FixtureClock clock;
+    FixtureVerifier verifier;
+    const auto registry = privilege::PopupAdmissionUseRegistry::create(2U, verifier, clock);
+    if (!registry.has_value()) {
+        return false;
+    }
+    const auto value = admission();
+    const privilege::SignedPopupAdmission signed_value{
+        .admission = value,
+        .signature = bytes("signature"),
+    };
+    auto wrong_issuer = value.issuer_broker;
+    wrong_issuer.pinned_key = bytes("other");
+    const auto issuer = (*registry)->consume(signed_value, binding(value), wrong_issuer,
+                                             value.issuer_boot_identity);
+    clock.value = value.expires_at;
+    const auto expired = (*registry)->consume(signed_value, binding(value), value.issuer_broker,
+                                              value.issuer_boot_identity);
+    return check(!issuer.has_value() && issuer.error() == privilege::Error::invalid_input,
+                 "issuer substitution refuses") &&
+           check(!expired.has_value() && expired.error() == privilege::Error::expired,
+                 "expiry boundary refuses") &&
+           check(verifier.calls() == 0U, "invalid issuer and expiry do not reach verifier");
+}
+
+} // namespace
+
+auto main() -> int {
+    return canonical_record_refuses_changed_bindings() && root_signed_record_consumes_once() &&
+                   rejects_expiry_and_issuer_changes()
+               ? 0
+               : 1;
+}

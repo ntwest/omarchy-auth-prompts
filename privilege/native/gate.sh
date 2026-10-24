@@ -60,6 +60,9 @@ readonly seat_observation_test="${repository_dir}/tests/native/privilege/seat_ob
 readonly seat_observation_wire_header="${source_dir}/seat_observation_wire.hpp"
 readonly seat_observation_wire="${source_dir}/seat_observation_wire.cpp"
 readonly seat_observation_wire_test="${repository_dir}/tests/native/privilege/seat_observation_wire_test.cpp"
+readonly popup_admission_header="${source_dir}/popup_admission.hpp"
+readonly popup_admission="${source_dir}/popup_admission.cpp"
+readonly popup_admission_test="${repository_dir}/tests/native/privilege/popup_admission_test.cpp"
 readonly target_exchange_wire_header="${source_dir}/target_exchange_wire.hpp"
 readonly target_exchange_wire="${source_dir}/target_exchange_wire.cpp"
 readonly target_exchange_wire_test="${repository_dir}/tests/native/privilege/target_exchange_wire_test.cpp"
@@ -117,6 +120,7 @@ run_format() {
         "${requester_proof_wire_header}" "${requester_proof_wire}" "${requester_proof_wire_test}" \
         "${seat_observation_header}" "${seat_observation}" "${seat_observation_test}" \
         "${seat_observation_wire_header}" "${seat_observation_wire}" "${seat_observation_wire_test}" \
+        "${popup_admission_header}" "${popup_admission}" "${popup_admission_test}" \
         "${target_exchange_wire_header}" "${target_exchange_wire}" "${target_exchange_wire_test}" \
         "${source_dir}/scope.hpp" "${scope}" "${scope_suite}" "${scope_test}" \
         "${authority_suite}" "${callback_suite}" "${authority_marker_test}" "${scope_outcome_marker_test}" \
@@ -146,6 +150,7 @@ run_lint() {
         "${requester_proof_wire}" "${requester_proof_wire_test}" \
         "${seat_observation}" "${seat_observation_test}" \
         "${seat_observation_wire}" "${seat_observation_wire_test}" \
+        "${popup_admission}" "${popup_admission_test}" \
         "${target_exchange_wire}" "${target_exchange_wire_test}" \
         "${status_helper_crypto}" "${status_helper_crypto_test}" \
         "${status_runtime}" "${status_runtime_test}" \
