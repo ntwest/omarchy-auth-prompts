@@ -137,6 +137,7 @@ auto hex(const privilege::Bytes &data) -> std::string {
         return false;
     }
     auto unsupported_stdin = original;
+    // INVARIANT: this fixture deliberately supplies a value outside StdinPolicy's supported domain.
     unsupported_stdin.stdin_policy = static_cast<privilege::StdinPolicy>(1U);
     return !privilege::invocation_digest(unsupported_stdin).has_value();
 }
