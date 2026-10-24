@@ -282,6 +282,11 @@ auto PopupAdmissionUseRegistry::consume(const SignedPopupAdmission &submission,
     if (!verified.has_value()) {
         return std::unexpected{verified.error()};
     }
+    const auto verified_at = clock_.now();
+    if (verified_at < submission.admission.issued_at ||
+        verified_at >= submission.admission.expires_at) {
+        return std::unexpected{Error::expired};
+    }
     if (consumed_nonces_.size() == maximum_consumed_) {
         return std::unexpected{Error::unavailable};
     }

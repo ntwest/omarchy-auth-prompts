@@ -86,6 +86,10 @@ class FixtureVerifier final : public privilege::PopupAdmissionVerifier {
         const privilege::MachineIdentity &issuer, const privilege::ByteView record,
         const privilege::ByteView signature) const -> privilege::Result<void> override {
         ++calls_;
+        if (advance_clock_ != nullptr) {
+            advance_clock_->value += advance_by_;
+            advance_clock_ = nullptr;
+        }
         const auto decoded = privilege::decode_popup_admission_record(record);
         return purpose == privilege::PopupAdmissionSignaturePurpose::popup_admission_v1 &&
                        decoded.has_value() &&
@@ -96,9 +100,16 @@ class FixtureVerifier final : public privilege::PopupAdmissionVerifier {
     }
 
     [[nodiscard]] auto calls() const noexcept -> unsigned int { return calls_; }
+    auto advance_clock_on_verify(FixtureClock &clock,
+                                 const std::chrono::nanoseconds amount) noexcept -> void {
+        advance_clock_ = &clock;
+        advance_by_ = amount;
+    }
 
   private:
     mutable unsigned int calls_{};
+    mutable FixtureClock *advance_clock_{};
+    std::chrono::nanoseconds advance_by_{};
 };
 
 [[nodiscard]] auto canonical_record_refuses_changed_bindings() -> bool {
@@ -181,11 +192,32 @@ class FixtureVerifier final : public privilege::PopupAdmissionVerifier {
            check(verifier.calls() == 0U, "invalid issuer and expiry do not reach verifier");
 }
 
+[[nodiscard]] auto rejects_expiry_during_signature_verification() -> bool {
+    FixtureClock clock;
+    FixtureVerifier verifier;
+    const auto registry = privilege::PopupAdmissionUseRegistry::create(2U, verifier, clock);
+    if (!registry.has_value()) {
+        return false;
+    }
+    const auto value = admission();
+    verifier.advance_clock_on_verify(clock, std::chrono::seconds{2});
+    const privilege::SignedPopupAdmission signed_value{
+        .admission = value,
+        .signature = bytes("signature"),
+    };
+    const auto expired = (*registry)->consume(signed_value, binding(value), value.issuer_broker,
+                                              value.issuer_boot_identity);
+    return check(!expired.has_value() && expired.error() == privilege::Error::expired,
+                 "signature verification cannot cross admission expiry") &&
+           check(verifier.calls() == 1U, "verification happened before post-check expiry");
+}
+
 } // namespace
 
 auto main() -> int {
     return canonical_record_refuses_changed_bindings() && root_signed_record_consumes_once() &&
-                   rejects_expiry_and_issuer_changes()
+                   rejects_expiry_and_issuer_changes() &&
+                   rejects_expiry_during_signature_verification()
                ? 0
                : 1;
 }
