@@ -150,12 +150,18 @@ def _request_prefix(operation: _Operation) -> bytes:
     return _REQUEST_MAGIC + bytes((operation,))
 
 
+def _bounded_request_frame(frame: bytes) -> bytes:
+    if not 0 < len(frame) <= _MAX_FRAME_BYTES:
+        raise RouteProtocolError("outbound PRPC frame exceeds the broker byte limit")
+    return frame
+
+
 def encode_open(request: OpenRoute) -> bytes:
     """Encode the native broker's open request without making a transport call."""
     _require_identifier(request.route_id, label="route ID")
     if request.requested_lifetime_ns <= 0:
         raise RouteProtocolError("requested lifetime must be positive")
-    return (
+    return _bounded_request_frame(
         _request_prefix(_Operation.open)
         + request.route_id
         + _encode_u64(request.requested_lifetime_ns, label="requested lifetime")
@@ -180,12 +186,12 @@ def encode_launch(request: LaunchRoute) -> bytes:
         if aggregate > _MAX_ARGUMENT_BYTES_TOTAL:
             raise RouteProtocolError("launch argv exceeds the aggregate byte limit")
         encoded.extend(_encode_field(argument, label=f"argument {index}"))
-    return bytes(encoded)
+    return _bounded_request_frame(bytes(encoded))
 
 
 def _encode_identifier_request(operation: _Operation, route_id: bytes) -> bytes:
     _require_identifier(route_id, label="route ID")
-    return _request_prefix(operation) + route_id
+    return _bounded_request_frame(_request_prefix(operation) + route_id)
 
 
 @dataclass(frozen=True, slots=True)

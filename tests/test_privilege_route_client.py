@@ -223,9 +223,25 @@ def test_native_error_reply_is_a_refusal_and_never_falls_back() -> None:
         OpenRoute(ROUTE_A, requested_lifetime_ns=1, selected_key=b"bad\x00"),
     ],
 )
-def test_open_encoder_refuses_invalid_client_requests(invalid_request: OpenRoute) -> None:
+def test_open_encoder_refuses_invalid_client_requests(
+    invalid_request: OpenRoute,
+) -> None:
     with pytest.raises(RouteProtocolError):
         encode_open(invalid_request)
+
+
+def test_open_encoder_refuses_a_selected_key_that_exceeds_the_full_frame_bound() -> (
+    None
+):
+    """A field below its own limit still cannot push a complete PRPC frame over 64 KiB."""
+    oversized = OpenRoute(
+        ROUTE_A,
+        requested_lifetime_ns=1,
+        selected_key=b"k" * 65_503,
+    )
+
+    with pytest.raises(RouteProtocolError):
+        encode_open(oversized)
 
 
 @pytest.mark.parametrize(
@@ -236,6 +252,8 @@ def test_open_encoder_refuses_invalid_client_requests(invalid_request: OpenRoute
         LaunchRoute(ROUTE_A, argv=(b"a" * 4097,)),
     ],
 )
-def test_launch_encoder_refuses_invalid_client_requests(invalid_request: LaunchRoute) -> None:
+def test_launch_encoder_refuses_invalid_client_requests(
+    invalid_request: LaunchRoute,
+) -> None:
     with pytest.raises(RouteProtocolError):
         encode_launch(invalid_request)
