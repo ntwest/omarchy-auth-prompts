@@ -336,6 +336,9 @@ auto receive_reply(const int socket, const PinnedPeer &child, const Request &req
         !no_more_packets(socket)) {
         return std::unexpected{Error::denied};
     }
+    if (!valid_deadline(request.deadline_ns)) {
+        return std::unexpected{Error::expired};
+    }
     return reply;
 }
 
