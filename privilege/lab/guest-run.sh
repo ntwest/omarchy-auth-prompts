@@ -679,6 +679,7 @@ lab_relay_native_assertions() {
                 root_sender_subject_uid_accepted real_uid_and_environment command_cwd_is_root
                 fd9_released_at_command_start target_turn_blocks_then_releases_during_command
                 unrelated_turn_sender_rejected
+                mutated_or_reused_approval_refused_before_commit
             )
             ;;
         authority)
@@ -686,6 +687,7 @@ lab_relay_native_assertions() {
                 root_sender_subject_uid_accepted real_uid_and_environment command_cwd_is_root
                 fd9_released_at_command_start target_turn_blocks_then_releases_during_command
                 unrelated_turn_sender_rejected
+                mutated_or_reused_approval_refused_before_commit
                 two_jobs_one_scope_fresh_ids old_receipt_refused_for_new_job
                 second_fresh_approval_required disallowed_identity_rejected
                 relative_path_refused unsupported_form_refused writable_executable_refused

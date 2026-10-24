@@ -96,6 +96,7 @@ _AUTHORITY_CHECKS = frozenset(
         "fd9_released_at_command_start",
         "target_turn_blocks_then_releases_during_command",
         "unrelated_turn_sender_rejected",
+        "mutated_or_reused_approval_refused_before_commit",
         "two_jobs_one_scope_fresh_ids",
         "old_receipt_refused_for_new_job",
         "second_fresh_approval_required",
@@ -133,6 +134,7 @@ _AUTHORITY_ONE_CHECKS = frozenset(
         "fd9_released_at_command_start",
         "target_turn_blocks_then_releases_during_command",
         "unrelated_turn_sender_rejected",
+        "mutated_or_reused_approval_refused_before_commit",
     }
 )
 _CALLBACK_CHECKS = frozenset(

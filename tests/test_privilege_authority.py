@@ -12,7 +12,13 @@ from pathlib import Path
 
 import pytest
 from privilege_lab import LabReport, PrivilegeVM, ValidationError
-from privilege_protocol import BrokerPurpose, Challenge, Invocation, encode_challenge
+from privilege_protocol import (
+    BrokerPurpose,
+    Challenge,
+    Invocation,
+    approval_record_for_challenge,
+    encode_approval_record,
+)
 
 
 def native_assertion_records(output: str) -> list[str]:
@@ -207,7 +213,7 @@ def test_native_assertion_rejects_control_prefixed_forgery(tmp_path: Path) -> No
 
 
 def test_authority_one_relay_requires_exact_native_fd_records(tmp_path: Path) -> None:
-    """The guest relays six exact FD3 records and rejects duplicates or diagnostics."""
+    """The guest relays seven exact FD3 records and rejects duplicates or diagnostics."""
     (tmp_path / ".nobackup").touch()
     repository = Path(__file__).resolve().parent.parent
     guest = (repository / "privilege/lab/guest-run.sh").read_text()
@@ -221,6 +227,7 @@ def test_authority_one_relay_requires_exact_native_fd_records(tmp_path: Path) ->
         "fd9_released_at_command_start",
         "target_turn_blocks_then_releases_during_command",
         "unrelated_turn_sender_rejected",
+        "mutated_or_reused_approval_refused_before_commit",
     )
     original = "".join(f"OMARCHY_PRIVILEGE_LAB {name} passed\n" for name in checks)
     command = 'source "$1"; lab_relay_native_assertions authority-one "$2"'
@@ -402,36 +409,35 @@ def test_fake_sk_signature_verifies_with_reviewed_production_helper(tmp_path: Pa
         env=env,
     )
     assert generated.returncode == 0
-    frame = encode_challenge(
-        Challenge(
-            protocol_version=1,
-            purpose=BrokerPurpose.APPROVAL,
-            request_id=bytes(range(16)),
-            nonce=bytes(range(32)),
-            broker_boot_identity=b"boot",
-            policy_generation=1,
-            route_id=bytes(range(16, 32)),
-            approval_deadline_ns=1,
-            requester=b"requester",
-            target=b"target",
-            seat=b"seat",
-            caller_uid=1000,
-            caller_pid=1,
-            caller_start_identity=1,
-            execution_uid=0,
-            selected_key=b"selected",
-            administrator_policy=b"policy",
-            invocation=Invocation(
-                argv=(b"/usr/bin/id",),
-                executable_path=b"/usr/bin/id",
-                executable_identity=b"dev:ino",
-                working_directory=b"/",
-                environment_policy=b"stock-pkexec-v1",
-                output_machine=b"requester",
-                output_uid=1000,
-            ),
-        )
+    challenge = Challenge(
+        protocol_version=1,
+        purpose=BrokerPurpose.CHALLENGE,
+        request_id=bytes(range(16)),
+        nonce=bytes(range(32)),
+        broker_boot_identity=b"boot",
+        policy_generation=1,
+        route_id=bytes(range(16, 32)),
+        approval_deadline_ns=1,
+        requester=b"requester",
+        target=b"target",
+        seat=b"seat",
+        caller_uid=1000,
+        caller_pid=1,
+        caller_start_identity=1,
+        execution_uid=0,
+        selected_key=b"selected",
+        administrator_policy=b"policy",
+        invocation=Invocation(
+            argv=(b"/usr/bin/id",),
+            executable_path=b"/usr/bin/id",
+            executable_identity=b"dev:ino",
+            working_directory=b"/",
+            environment_policy=b"stock-pkexec-v1",
+            output_machine=b"requester",
+            output_uid=1000,
+        ),
     )
+    frame = encode_approval_record(approval_record_for_challenge(challenge))
     admission_fd, admission_write = os.pipe()
     os.write(admission_write, b"A")
     os.close(admission_write)
@@ -635,7 +641,7 @@ def test_authority_report_rejects_partial_native_marker_set(tmp_path: Path) -> N
         PrivilegeVM(FixtureTransport(report)).run_suite("authority")
 
 
-def test_one_request_report_accepts_only_six_observed_native_markers(tmp_path: Path) -> None:
+def test_one_request_report_accepts_only_seven_observed_native_markers(tmp_path: Path) -> None:
     """The checkpoint cannot claim any unrun full-authority assertion."""
     report = tmp_path / "authority-one.json"
     _fixture_report(
@@ -647,6 +653,7 @@ def test_one_request_report_accepts_only_six_observed_native_markers(tmp_path: P
             "fd9_released_at_command_start": True,
             "target_turn_blocks_then_releases_during_command": True,
             "unrelated_turn_sender_rejected": True,
+            "mutated_or_reused_approval_refused_before_commit": True,
         },
     )
     contents = json.loads(report.read_text())
