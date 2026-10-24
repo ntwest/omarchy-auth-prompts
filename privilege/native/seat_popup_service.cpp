@@ -10,6 +10,7 @@
 #include <expected>
 #include <memory>
 #include <mutex>
+#include <span>
 #include <string.h> // NOLINT(modernize-deprecated-headers): explicit_bzero has no C++ header.
 #include <utility>
 #include <vector>
@@ -21,7 +22,12 @@ constexpr UserId root_uid{0U};
 constexpr std::size_t request_key_bytes{32U};
 constexpr auto maximum_admission_open_lifetime = std::chrono::seconds{2};
 
-[[nodiscard]] auto is_nonzero(const std::array<std::byte, 16> &value) noexcept -> bool {
+template <std::size_t Size>
+[[nodiscard]] auto is_nonzero(const std::array<std::byte, Size> &value) noexcept -> bool {
+    return std::ranges::any_of(value, [](const std::byte byte) { return byte != std::byte{}; });
+}
+
+[[nodiscard]] auto is_nonzero(const std::span<const std::byte> value) noexcept -> bool {
     return std::ranges::any_of(value, [](const std::byte byte) { return byte != std::byte{}; });
 }
 
@@ -34,6 +40,28 @@ constexpr auto maximum_admission_open_lifetime = std::chrono::seconds{2};
                       (character >= static_cast<unsigned char>('a') &&
                        character <= static_cast<unsigned char>('f'));
            });
+}
+
+// The root service takes fresh entropy twice: the first value creates the private reply key and
+// the second remains the signed PUA nonce. They must never share a value or a purpose.
+[[nodiscard]] auto request_key_from_nonce(const Nonce &nonce) -> Result<Bytes> {
+    const auto reply_key_entropy =
+        std::span<const std::byte>{nonce.value}.first(request_key_bytes / 2U);
+    if (!is_nonzero(reply_key_entropy)) {
+        return std::unexpected{Error::unavailable};
+    }
+    constexpr std::array<char, 16> hexadecimal{
+        '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f',
+    };
+    Bytes key;
+    key.reserve(request_key_bytes);
+    for (std::size_t index{}; index < request_key_bytes / 2U; ++index) {
+        const auto value = std::to_integer<unsigned char>(nonce.value[index]);
+        key.push_back(static_cast<std::byte>(hexadecimal[value >> 4U]));
+        key.push_back(static_cast<std::byte>(hexadecimal[value & 0x0FU]));
+    }
+    return valid_request_key(key) ? Result<Bytes>{std::move(key)}
+                                  : Result<Bytes>{std::unexpected{Error::unavailable}};
 }
 
 [[nodiscard]] auto valid_reply_identity(const RootPopupReplyIdentity &identity) noexcept -> bool {
@@ -140,7 +168,6 @@ auto SeatPopupAdmissionService::valid_verified_request(const SeatPopupAdmissionR
     -> Result<void> {
     if (!is_nonzero(verified.request_id.value) ||
         verified.route_id.value != request.route_id.value ||
-        !valid_request_key(verified.request_key) ||
         verified.target_challenge_digest.value.size() != 32U ||
         verified.card.request_id.value != verified.request_id.value) {
         return std::unexpected{Error::denied};
@@ -175,16 +202,27 @@ auto SeatPopupAdmissionService::issue_pending(const VerifiedSeatPopupAdmission &
     if (clock_.now() >= target_reply_deadline) {
         return std::unexpected{Error::expired};
     }
+    const auto reply_key_nonce = nonces_.next();
+    if (!reply_key_nonce.has_value()) {
+        return std::unexpected{reply_key_nonce.error()};
+    }
+    const auto request_key = request_key_from_nonce(*reply_key_nonce);
+    if (!request_key.has_value()) {
+        return std::unexpected{request_key.error()};
+    }
+    const auto nonce = nonces_.next();
+    if (!nonce.has_value()) {
+        return std::unexpected{nonce.error()};
+    }
+    if (!is_nonzero(nonce->value) || nonce->value == reply_key_nonce->value) {
+        return std::unexpected{Error::unavailable};
+    }
     auto endpoint = reply_listener_.open(verified.request_id);
     if (!endpoint.has_value()) {
         return std::unexpected{endpoint.error()};
     }
     if (*endpoint == nullptr || !valid_reply_identity((*endpoint)->identity())) {
         return std::unexpected{Error::denied};
-    }
-    const auto nonce = nonces_.next();
-    if (!nonce.has_value()) {
-        return std::unexpected{nonce.error()};
     }
     const auto issued_at = clock_.now();
     if (issued_at > std::chrono::nanoseconds::max() - policy_.maximum_reply_lifetime) {
@@ -203,7 +241,7 @@ auto SeatPopupAdmissionService::issue_pending(const VerifiedSeatPopupAdmission &
     const RootPopupReplyIdentity &identity = (*endpoint)->identity();
     const PopupAdmission unsigned_admission{
         .request_id = verified.request_id,
-        .request_key = verified.request_key,
+        .request_key = *request_key,
         .target_challenge_digest = verified.target_challenge_digest,
         .displayed_card_digest = *digest,
         .reply_socket_address = identity.abstract_socket_address,
@@ -242,7 +280,7 @@ auto SeatPopupAdmissionService::issue_pending(const VerifiedSeatPopupAdmission &
     Pending pending{};
     pending.admission = *issued;
     pending.endpoint = std::move(*endpoint);
-    pending.request_key = verified.request_key;
+    pending.request_key = issued->admission.request_key;
     pending.admission_record = std::move(*expected_record);
     pending.card_record = std::move(*card_record);
     pending.reply_deadline = reply_deadline;

@@ -1,0 +1,66 @@
+#pragma once
+
+#include "seat_observation_signer.hpp"
+#include "types.hpp"
+
+#include <memory>
+#include <utility>
+
+namespace omarchy::privilege {
+
+// Root policy supplies every identity in this configuration. Relay input cannot select either
+// signing key, route labels, route, target boot, or the seat boot that the target issued its
+// observation challenge for.
+struct SeatChallengeVerifierConfiguration final {
+    MachineIdentity target_broker;
+    BootIdentity target_boot_identity;
+    MachineIdentity seat_broker;
+    MachineIdentity route_target;
+    MachineIdentity route_seat;
+    RouteId route_id;
+    BootIdentity seat_boot_identity;
+};
+
+// This narrow boundary accepts the complete target signature tuple only. The production
+// implementation runs the fixed root-owned offline verifier under its challenge-v2 broker role.
+class TargetChallengeRecordVerifier {
+  public:
+    virtual ~TargetChallengeRecordVerifier() = default;
+    [[nodiscard]] virtual auto verify(const MachineIdentity &target_broker, ByteView record,
+                                      ByteView signature) const -> Result<void> = 0;
+};
+
+// A seat verifies the target's canonical challenge before it will sign a freshness observation.
+// The target's SeatObservationSession owns the freshness nonce and sequence; they do not appear
+// in ChallengeV2. This adapter validates their structure and binds the signed context around them.
+class RootSeatObservationChallengeVerifier final : public SeatObservationChallengeVerifier {
+  public:
+    [[nodiscard]] static auto create_root_owned(SeatChallengeVerifierConfiguration configuration)
+        -> Result<std::unique_ptr<RootSeatObservationChallengeVerifier>>;
+    [[nodiscard]] static auto
+    create_for_testing(SeatChallengeVerifierConfiguration configuration,
+                       std::unique_ptr<TargetChallengeRecordVerifier> record_verifier)
+        -> Result<std::unique_ptr<RootSeatObservationChallengeVerifier>>;
+
+    RootSeatObservationChallengeVerifier(const RootSeatObservationChallengeVerifier &) = delete;
+    auto operator=(const RootSeatObservationChallengeVerifier &)
+        -> RootSeatObservationChallengeVerifier & = delete;
+    RootSeatObservationChallengeVerifier(RootSeatObservationChallengeVerifier &&) = delete;
+    auto operator=(RootSeatObservationChallengeVerifier &&)
+        -> RootSeatObservationChallengeVerifier & = delete;
+    ~RootSeatObservationChallengeVerifier() override = default;
+
+    RootSeatObservationChallengeVerifier(
+        SeatChallengeVerifierConfiguration configuration,
+        std::unique_ptr<TargetChallengeRecordVerifier> record_verifier) noexcept
+        : configuration_{std::move(configuration)}, record_verifier_{std::move(record_verifier)} {}
+
+    [[nodiscard]] auto verify(const SeatObservationSigningRequest &request)
+        -> Result<VerifiedSeatObservationChallenge> override;
+
+  private:
+    SeatChallengeVerifierConfiguration configuration_;
+    std::unique_ptr<TargetChallengeRecordVerifier> record_verifier_;
+};
+
+} // namespace omarchy::privilege

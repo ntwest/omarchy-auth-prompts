@@ -66,6 +66,9 @@ readonly seat_observation_issuer_test="${repository_dir}/tests/native/privilege/
 readonly seat_observation_verifier_header="${source_dir}/seat_observation_verifier.hpp"
 readonly seat_observation_verifier="${source_dir}/seat_observation_verifier.cpp"
 readonly seat_observation_verifier_test="${repository_dir}/tests/native/privilege/seat_observation_verifier_test.cpp"
+readonly seat_challenge_verifier_header="${source_dir}/seat_challenge_verifier.hpp"
+readonly seat_challenge_verifier="${source_dir}/seat_challenge_verifier.cpp"
+readonly seat_challenge_verifier_test="${repository_dir}/tests/native/privilege/seat_challenge_verifier_test.cpp"
 readonly seat_lock_source_header="${source_dir}/seat_lock_source.hpp"
 readonly seat_lock_source="${source_dir}/seat_lock_source.cpp"
 readonly seat_lock_source_test="${repository_dir}/tests/native/privilege/seat_lock_source_test.cpp"
@@ -81,6 +84,9 @@ readonly popup_admission_issuer_test="${repository_dir}/tests/native/privilege/p
 readonly seat_popup_service_header="${source_dir}/seat_popup_service.hpp"
 readonly seat_popup_service="${source_dir}/seat_popup_service.cpp"
 readonly seat_popup_service_test="${repository_dir}/tests/native/privilege/seat_popup_service_test.cpp"
+readonly seat_popup_request_verifier_header="${source_dir}/seat_popup_request_verifier.hpp"
+readonly seat_popup_request_verifier="${source_dir}/seat_popup_request_verifier.cpp"
+readonly seat_popup_request_verifier_test="${repository_dir}/tests/native/privilege/seat_popup_request_verifier_test.cpp"
 readonly root_popup_reply_endpoint_header="${source_dir}/root_popup_reply_endpoint.hpp"
 readonly root_popup_reply_endpoint="${source_dir}/root_popup_reply_endpoint.cpp"
 readonly root_popup_reply_endpoint_test="${repository_dir}/tests/native/privilege/root_popup_reply_endpoint_test.cpp"
@@ -146,11 +152,13 @@ run_format() {
         "${seat_observation_wire_header}" "${seat_observation_wire}" "${seat_observation_wire_test}" \
         "${seat_observation_issuer_header}" "${seat_observation_issuer}" "${seat_observation_issuer_test}" \
         "${seat_observation_verifier_header}" "${seat_observation_verifier}" "${seat_observation_verifier_test}" \
+        "${seat_challenge_verifier_header}" "${seat_challenge_verifier}" "${seat_challenge_verifier_test}" \
         "${seat_lock_source_header}" "${seat_lock_source}" "${seat_lock_source_test}" \
         "${seat_runtime_sources_header}" "${seat_runtime_sources}" "${seat_runtime_sources_test}" \
         "${popup_admission_header}" "${popup_admission}" "${popup_admission_test}" \
         "${popup_admission_issuer_header}" "${popup_admission_issuer}" "${popup_admission_issuer_test}" \
         "${seat_popup_service_header}" "${seat_popup_service}" "${seat_popup_service_test}" \
+        "${seat_popup_request_verifier_header}" "${seat_popup_request_verifier}" "${seat_popup_request_verifier_test}" \
         "${root_popup_reply_endpoint_header}" "${root_popup_reply_endpoint}" "${root_popup_reply_endpoint_test}" \
         "${seat_context_socket_header}" "${seat_context_socket}" "${seat_context_socket_test}" \
         "${target_exchange_wire_header}" "${target_exchange_wire}" "${target_exchange_wire_test}" \
@@ -184,11 +192,13 @@ run_lint() {
         "${seat_observation_wire}" "${seat_observation_wire_test}" \
         "${seat_observation_issuer}" "${seat_observation_issuer_test}" \
         "${seat_observation_verifier}" "${seat_observation_verifier_test}" \
+        "${seat_challenge_verifier}" "${seat_challenge_verifier_test}" \
         "${seat_lock_source}" "${seat_lock_source_test}" \
         "${seat_runtime_sources}" "${seat_runtime_sources_test}" \
         "${popup_admission}" "${popup_admission_test}" \
         "${popup_admission_issuer}" "${popup_admission_issuer_test}" \
         "${seat_popup_service}" "${seat_popup_service_test}" \
+        "${seat_popup_request_verifier}" "${seat_popup_request_verifier_test}" \
         "${root_popup_reply_endpoint}" "${root_popup_reply_endpoint_test}" \
         "${seat_context_socket}" "${seat_context_socket_test}" \
         "${target_exchange_wire}" "${target_exchange_wire_test}" \

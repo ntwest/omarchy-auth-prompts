@@ -29,7 +29,6 @@ struct SeatPopupAdmissionRequest final {
 struct VerifiedSeatPopupAdmission final {
     RequestId request_id;
     RouteId route_id;
-    Bytes request_key;
     ChallengeDigest target_challenge_digest;
     PopupAdmissionCard card;
     MachineIdentity issuer_broker;

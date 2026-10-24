@@ -1234,6 +1234,18 @@ auto RootPolicy::resolve_displayed_key(const ByteView label) const
     return found->fingerprint;
 }
 
+auto RootPolicy::label_for_displayed_key(const HardwareKeyFingerprint &fingerprint) const
+    -> Result<Bytes> {
+    const auto found = std::ranges::find_if(
+        displayed_keys_, [&fingerprint](const DisplayedHardwareKeyEnrollment &entry) {
+            return entry.fingerprint.value == fingerprint.value;
+        });
+    if (found == displayed_keys_.end()) {
+        return std::unexpected{Error::denied};
+    }
+    return found->label;
+}
+
 auto request_payload_matches_operation(const Request &request) noexcept -> bool {
     switch (request.operation) {
     case BrokerOperation::open:

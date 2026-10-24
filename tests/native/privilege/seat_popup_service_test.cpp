@@ -59,7 +59,6 @@ template <std::size_t Size>
     privilege::VerifiedSeatPopupAdmission result{};
     result.request_id.value = filled<16U>(std::byte{1});
     result.route_id.value = filled<16U>(std::byte{2});
-    result.request_key = bytes("0123456789abcdef0123456789abcdef");
     result.target_challenge_digest.value = privilege::Bytes(32U, std::byte{3});
     result.card.request_id = result.request_id;
     result.card.target_boot_identity.value = privilege::Bytes(32U, std::byte{4});
@@ -150,12 +149,21 @@ class FixtureNonces final : public privilege::SeatPopupNonceSource {
   public:
     [[nodiscard]] auto next() -> privilege::Result<privilege::Nonce> override {
         ++calls;
+        if (fail) {
+            return std::unexpected{privilege::Error::unavailable};
+        }
         privilege::Nonce result{};
-        result.value = filled<32U>(std::byte{static_cast<unsigned char>(calls)});
+        result.value = filled<32U>(std::byte{static_cast<unsigned char>(repeat ? 1U : calls)});
+        if (zero_reply_key_bytes && calls == 1U) {
+            std::fill_n(result.value.begin(), result.value.size() / 2U, std::byte{});
+        }
         return result;
     }
 
     unsigned int calls{};
+    bool fail{};
+    bool repeat{};
+    bool zero_reply_key_bytes{};
 };
 
 class EndpointDestructionCounter final {
@@ -368,7 +376,7 @@ struct ContextRecords final {
     const auto trusted = verified();
     return check(
                context.has_value() && context->request_id.value == trusted.request_id.value &&
-                   context->request_key == trusted.request_key &&
+                   context->request_key == bytes("01010101010101010101010101010101") &&
                    context->target_challenge_digest.value ==
                        trusted.target_challenge_digest.value &&
                    context->issuer_broker.pinned_key == trusted.issuer_broker.pinned_key &&
@@ -629,8 +637,8 @@ struct ContextRecords final {
                  "reply binds root endpoint, verified card, target challenge, and "
                  "two deadlines") &&
            check(key_resolver.calls == 1U, "root enrollment resolves the displayed key") &&
-           check(listener.observed_request_key == trusted.request_key,
-                 "root endpoint receives the exact verified request key") &&
+           check(listener.observed_request_key == bytes("01010101010101010101010101010101"),
+                 "root endpoint receives the root-generated request key") &&
            check(pin.has_value() && *pin == bytes("123456"), "root endpoint releases one pin") &&
            check(!repeated.has_value() && repeated.error() == privilege::Error::denied,
                  "second pin claim refuses");
@@ -929,7 +937,7 @@ struct ContextRecords final {
                  "blocked concurrent admission opens no endpoint or signer");
 }
 
-[[nodiscard]] auto refuses_noncanonical_request_key_before_opening_listener() -> bool {
+[[nodiscard]] auto refuses_unavailable_root_request_key_before_opening_listener() -> bool {
     FixtureVerifier verifier;
     FixtureLock lock;
     FixtureClock clock;
@@ -937,19 +945,85 @@ struct ContextRecords final {
     FixtureListener listener;
     FixtureIssuer issuer;
     FixtureKeyResolver key_resolver;
-    auto malformed = verified();
-    malformed.request_key = bytes("0123456789abcdef0123456789abcdeF");
-    verifier.result = malformed;
+    nonces.fail = true;
     const auto service =
         make_service(verifier, lock, clock, nonces, listener, issuer, key_resolver);
     if (!service.has_value()) {
         return false;
     }
     const auto admitted = (*service)->admit(request());
-    return check(!admitted.has_value() && admitted.error() == privilege::Error::denied,
-                 "request key must be canonical lowercase hexadecimal") &&
+    return check(!admitted.has_value() && admitted.error() == privilege::Error::unavailable,
+                 "unavailable root randomness refuses admission") &&
            check(listener.calls == 0U && issuer.calls == 0U,
-                 "malformed request key never opens or signs a root endpoint");
+                 "missing root reply key never opens or signs a root endpoint");
+}
+
+[[nodiscard]] auto root_generates_request_key_independently_of_verifier() -> bool {
+    FixtureVerifier verifier;
+    FixtureLock lock;
+    FixtureClock clock;
+    FixtureNonces nonces;
+    FixtureListener listener;
+    FixtureIssuer issuer;
+    FixtureKeyResolver key_resolver;
+    const auto service =
+        make_service(verifier, lock, clock, nonces, listener, issuer, key_resolver);
+    if (!service.has_value()) {
+        return false;
+    }
+    const auto admitted = (*service)->admit(request());
+    const auto pin = (*service)->claim_pin(verified().request_id);
+    const auto expected = bytes("01010101010101010101010101010101");
+    return check(admitted.has_value() && admitted->admission.admission.request_key == expected,
+                 "root derives the reply key from its first fresh nonce") &&
+           check(listener.observed_request_key == expected,
+                 "root endpoint receives the root-generated reply key") &&
+           check(pin.has_value() && *pin == bytes("123456"),
+                 "generated reply key authorizes the one root endpoint claim") &&
+           check(nonces.calls == 2U,
+                 "root consumes separate fresh nonces for reply key and admission");
+}
+
+[[nodiscard]] auto refuses_reused_root_nonce_before_opening_listener() -> bool {
+    FixtureVerifier verifier;
+    FixtureLock lock;
+    FixtureClock clock;
+    FixtureNonces nonces;
+    nonces.repeat = true;
+    FixtureListener listener;
+    FixtureIssuer issuer;
+    FixtureKeyResolver key_resolver;
+    const auto service =
+        make_service(verifier, lock, clock, nonces, listener, issuer, key_resolver);
+    if (!service.has_value()) {
+        return false;
+    }
+    const auto admitted = (*service)->admit(request());
+    return check(!admitted.has_value() && admitted.error() == privilege::Error::unavailable,
+                 "reused root entropy refuses both reply-key and admission purposes") &&
+           check(nonces.calls == 2U && listener.calls == 0U && issuer.calls == 0U,
+                 "reused root entropy is refused before opening or signing an endpoint");
+}
+
+[[nodiscard]] auto refuses_zero_reply_key_entropy_before_opening_listener() -> bool {
+    FixtureVerifier verifier;
+    FixtureLock lock;
+    FixtureClock clock;
+    FixtureNonces nonces;
+    nonces.zero_reply_key_bytes = true;
+    FixtureListener listener;
+    FixtureIssuer issuer;
+    FixtureKeyResolver key_resolver;
+    const auto service =
+        make_service(verifier, lock, clock, nonces, listener, issuer, key_resolver);
+    if (!service.has_value()) {
+        return false;
+    }
+    const auto admitted = (*service)->admit(request());
+    return check(!admitted.has_value() && admitted.error() == privilege::Error::unavailable,
+                 "zero bytes selected for the reply key refuse admission") &&
+           check(nonces.calls == 1U && listener.calls == 0U && issuer.calls == 0U,
+                 "invalid reply-key entropy opens and signs no root endpoint");
 }
 
 } // namespace
@@ -971,11 +1045,15 @@ auto main() -> int {
     const bool bindings_and_reclamation =
         binds_selected_key_to_root_enrollment_and_reclaims_expired_state();
     const bool reservation_capacity = reservation_capacity_blocks_concurrent_admission();
-    const bool request_key = refuses_noncanonical_request_key_before_opening_listener();
+    const bool request_key = refuses_unavailable_root_request_key_before_opening_listener();
+    const bool root_request_key = root_generates_request_key_independently_of_verifier();
+    const bool reused_root_nonce = refuses_reused_root_nonce_before_opening_listener();
+    const bool zero_reply_key_entropy = refuses_zero_reply_key_entropy_before_opening_listener();
     return verifier_context && concurrent_context && changed_context && context_expiry &&
                    locked_context && uncertain_context && admitted && open_and_reply_deadlines &&
                    target_shortens_reply && setup_latency && lock_closes_reply && refused &&
-                   expired && bindings_and_reclamation && reservation_capacity && request_key
+                   expired && bindings_and_reclamation && reservation_capacity && request_key &&
+                   root_request_key && reused_root_nonce && zero_reply_key_entropy
                ? 0
                : 1;
 }

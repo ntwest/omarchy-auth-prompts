@@ -113,6 +113,10 @@ class RootPolicy final {
     // An absent label is denied. This does not trust a panel-provided fingerprint.
     [[nodiscard]] auto resolve_displayed_key(ByteView label) const
         -> Result<HardwareKeyFingerprint>;
+    // Reverse lookup is unique because root-policy validation rejects duplicate fingerprints.
+    // The approval card uses only this enrolled label for a verified selected key.
+    [[nodiscard]] auto label_for_displayed_key(const HardwareKeyFingerprint &fingerprint) const
+        -> Result<Bytes>;
 
   private:
     RootPolicy(BootIdentity boot_identity, ProfileId profile, PolicyGeneration policy_generation,

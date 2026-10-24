@@ -330,6 +330,9 @@ extern "C" long wrapped_syscall(long number, ...) {
     const auto key_0406 = policy->resolve_displayed_key(bytes("0406"));
     const auto key_0407 = policy->resolve_displayed_key(bytes("0407"));
     const auto unknown_key = policy->resolve_displayed_key(bytes("0408"));
+    const auto label_0406 = policy->label_for_displayed_key(key("SHA256:fixture-0406"));
+    const auto label_0407 = policy->label_for_displayed_key(key("SHA256:fixture-0407"));
+    const auto unknown_label = policy->label_for_displayed_key(key("SHA256:untrusted"));
     return check(first != nullptr, "route lookup") &&
            check(missing == nullptr, "unknown route refused") &&
            check(privilege::route_enrollment_allows(*first, 1'000U, key("SHA256:fixture-0406")),
@@ -344,7 +347,12 @@ extern "C" long wrapped_syscall(long number, ...) {
                  "root policy resolves 0406") &&
            check(key_0407.has_value() && key_0407->value == key("SHA256:fixture-0407").value,
                  "root policy resolves 0407") &&
-           check(!unknown_key.has_value(), "unknown displayed key is refused");
+           check(!unknown_key.has_value(), "unknown displayed key is refused") &&
+           check(label_0406.has_value() && *label_0406 == bytes("0406"),
+                 "root policy reverses 0406") &&
+           check(label_0407.has_value() && *label_0407 == bytes("0407"),
+                 "root policy reverses 0407") &&
+           check(!unknown_label.has_value(), "unknown fingerprint has no display label");
 }
 
 [[nodiscard]] auto policy_refuses_invalid_enrollment() -> bool {
