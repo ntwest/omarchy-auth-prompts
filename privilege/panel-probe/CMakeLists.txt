@@ -17,3 +17,18 @@ enable_testing()
 add_test(NAME immutable_panel_probe
     COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/../../tests/panel-probe/check.sh"
             "$<TARGET_FILE:omarchy_privilege_panel_probe>")
+
+add_executable(omarchy_privilege_panel_ipc_test panel_ipc_test.cpp panel_ipc.cpp)
+target_compile_features(omarchy_privilege_panel_ipc_test PRIVATE cxx_std_23)
+target_compile_options(omarchy_privilege_panel_ipc_test PRIVATE
+    -Wall -Wextra -Wpedantic -Wconversion -Wsign-conversion)
+add_test(NAME panel_ipc_test COMMAND omarchy_privilege_panel_ipc_test)
+
+add_executable(omarchy_privilege_panel_ipc_session_test
+    panel_ipc_session_test.cpp panel_ipc.cpp panel_ipc_session.cpp)
+target_compile_features(omarchy_privilege_panel_ipc_session_test PRIVATE cxx_std_23)
+target_compile_options(omarchy_privilege_panel_ipc_session_test PRIVATE
+    -Wall -Wextra -Wpedantic -Wconversion -Wsign-conversion)
+add_test(NAME panel_ipc_session_test COMMAND omarchy_privilege_panel_ipc_session_test)
+set_tests_properties(panel_ipc_session_test PROPERTIES
+    ENVIRONMENT "QML_IMPORT_PATH=/tmp/hostile;QT_PLUGIN_PATH=/tmp/hostile")
