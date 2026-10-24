@@ -63,6 +63,14 @@ class KernelPeer final {
 // takes ownership nor changes descriptor state.
 [[nodiscard]] auto validate_relay_stdio(std::span<const ReceivedFd> descriptors) -> Result<void>;
 
+// The returned pidfd is a duplicate of the root-held launcher pidfd.  It identifies the exact
+// child recorded in scope and lets the local SSH helper wait for that child without accepting a
+// caller-supplied PID.  The caller owns it and must close it when no longer needed.
+struct ScopedRelayLaunch final {
+    Scope scope;
+    ReceivedFd launcher_pidfd;
+};
+
 enum class ScopeDisposition {
     local,
     remote,
@@ -87,6 +95,13 @@ struct ScopeClassification final {
 [[nodiscard]] auto launch_scope(const Route &route, const Argv &argv,
                                 std::optional<std::chrono::nanoseconds> deadline = std::nullopt)
     -> Result<Scope>;
+// Launches only the fixed root-owned scoped relay.  The descriptors are consumed on entry and
+// become the relay's stdin and stdout only after it drops to UID 1000.  It preserves the
+// route's original absolute deadline.
+[[nodiscard]] auto
+launch_scoped_relay(const Route &route, std::vector<ReceivedFd> descriptors,
+                    std::optional<std::chrono::nanoseconds> deadline = std::nullopt)
+    -> Result<ScopedRelayLaunch>;
 [[nodiscard]] auto verify_scope(const Scope &scope) -> Result<void>;
 [[nodiscard]] auto classify_caller(const KernelPeer &peer) -> Result<ScopeClassification>;
 [[nodiscard]] auto close_scope(const RequestId &id) -> Result<void>;

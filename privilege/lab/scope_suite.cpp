@@ -1027,6 +1027,129 @@ enum class ReuseAttempt {
     return valid;
 }
 
+[[nodiscard]] auto scoped_relay_child() -> int {
+    char request{};
+    if (::read(STDIN_FILENO, &request, 1U) != 1 || request != 'R' || ::getuid() != 1000U ||
+        ::getgid() != 1000U) {
+        return EXIT_FAILURE;
+    }
+    errno = 0;
+    if (::fcntl(marker_descriptor, F_GETFD) != -1 || errno != EBADF) {
+        return EXIT_FAILURE;
+    }
+    std::ifstream cgroups{"/proc/self/cgroup"};
+    std::string line;
+    if (!std::getline(cgroups, line) || !line.starts_with("0::/omarchy-privilege/s-")) {
+        return EXIT_FAILURE;
+    }
+    const std::string response = "relay " + line.substr(3U) + "\n";
+    std::size_t written{};
+    while (written < response.size()) {
+        const auto count =
+            ::write(STDOUT_FILENO, response.data() + written, response.size() - written);
+        if (count <= 0) {
+            return EXIT_FAILURE;
+        }
+        written += static_cast<std::size_t>(count);
+    }
+    return EXIT_SUCCESS;
+}
+
+[[nodiscard]] auto scoped_relay_launch_proof() -> bool {
+    constexpr char relay_path[]{"/usr/libexec/omarchy-privilege/privilege-scoped-relay"};
+    privilege::Route route{};
+    route.id.value.front() = std::byte{0x7a};
+    route.remaining_lifetime = std::chrono::seconds{30};
+    std::array<int, 2> missing{-1, -1};
+    if (::pipe2(missing.data(), O_CLOEXEC) != 0) {
+        return false;
+    }
+    std::vector<privilege::ReceivedFd> only_input;
+    only_input.emplace_back(missing[0]);
+    missing[0] = -1;
+    const bool missing_refused =
+        !privilege::launch_scoped_relay(route, std::move(only_input)).has_value();
+    (void)::close(missing[1]);
+    if (::chmod(relay_path, 0775U) != 0) {
+        return false;
+    }
+    std::array<int, 2> unsafe_input{-1, -1};
+    std::array<int, 2> unsafe_output{-1, -1};
+    if (::pipe2(unsafe_input.data(), O_CLOEXEC) != 0 ||
+        ::pipe2(unsafe_output.data(), O_CLOEXEC) != 0) {
+        (void)::chmod(relay_path, 0755U);
+        for (const int descriptor : unsafe_input) {
+            (void)::close(descriptor);
+        }
+        for (const int descriptor : unsafe_output) {
+            (void)::close(descriptor);
+        }
+        return false;
+    }
+    std::vector<privilege::ReceivedFd> unsafe_descriptors;
+    unsafe_descriptors.emplace_back(unsafe_input[0]);
+    unsafe_descriptors.emplace_back(unsafe_output[1]);
+    unsafe_input[0] = -1;
+    unsafe_output[1] = -1;
+    const bool unsafe_refused =
+        !privilege::launch_scoped_relay(route, std::move(unsafe_descriptors)).has_value();
+    (void)::close(unsafe_input[1]);
+    (void)::close(unsafe_output[0]);
+    if (::chmod(relay_path, 0755U) != 0) {
+        return false;
+    }
+    std::array<int, 2> input{-1, -1};
+    std::array<int, 2> output{-1, -1};
+    if (::pipe2(input.data(), O_CLOEXEC) != 0 || ::pipe2(output.data(), O_CLOEXEC) != 0) {
+        for (const int descriptor : input) {
+            (void)::close(descriptor);
+        }
+        for (const int descriptor : output) {
+            (void)::close(descriptor);
+        }
+        return false;
+    }
+    std::vector<privilege::ReceivedFd> descriptors;
+    descriptors.emplace_back(input[0]);
+    descriptors.emplace_back(output[1]);
+    input[0] = -1;
+    output[1] = -1;
+    const char request{'R'};
+    if (::write(input[1], &request, 1U) != 1) {
+        (void)::close(input[1]);
+        (void)::close(output[0]);
+        return false;
+    }
+    auto launch = privilege::launch_scoped_relay(route, std::move(descriptors));
+    (void)::close(input[1]);
+    if (!launch.has_value()) {
+        (void)::close(output[0]);
+        return false;
+    }
+    std::array<char, 160> response{};
+    const auto count = ::read(output[0], response.data(), response.size());
+    (void)::close(output[0]);
+    pollfd event{.fd = launch->launcher_pidfd.get(), .events = POLLIN, .revents = 0};
+    const int poll_result = ::poll(&event, 1, 3000);
+    const auto events = static_cast<unsigned short>(event.revents);
+    const bool exited = poll_result == 1 && (events & static_cast<unsigned short>(POLLIN)) != 0U;
+    int status{};
+    const bool reaped =
+        ::waitpid(launch->scope.launcher.pid, &status, 0) == launch->scope.launcher.pid &&
+        status == 0;
+    const std::string_view reply{response.data(), count > 0 ? static_cast<std::size_t>(count) : 0U};
+    constexpr std::string_view prefix{"relay /omarchy-privilege/s-"};
+    const bool reply_valid = reply.starts_with(prefix);
+    const std::string path =
+        reply_valid ? "/sys/fs/cgroup" + std::string{reply.substr(6U, reply.size() - 7U)} : "";
+    struct stat metadata{};
+    const bool same_cgroup = reply_valid && ::stat(path.c_str(), &metadata) == 0 &&
+                             metadata.st_ino == launch->scope.cgroup_identity;
+    const auto closed = privilege::close_scope(launch->scope.request_id);
+    return missing_refused && unsafe_refused && exited && reaped && same_cgroup &&
+           closed.has_value();
+}
+
 [[nodiscard]] auto run() -> bool {
     const int listener = prepared_listener();
     if (listener < 0) {
@@ -1096,6 +1219,9 @@ enum class ReuseAttempt {
 } // namespace
 
 auto main(const int argc, char *const *const argv) -> int {
+    if (argc == 1) {
+        return scoped_relay_child();
+    }
     if (argc == 2 && std::string_view{argv[1]} == "marker-probe" && marker_probe_enabled()) {
         return marker_probe();
     }
@@ -1108,8 +1234,8 @@ auto main(const int argc, char *const *const argv) -> int {
         return sender();
     }
     if (argc != 2 || std::string_view{argv[1]} != "run" || !guest_root() ||
-        !activate_marker_channel(0) || !relay_stdio_descriptor_proof() || !run() ||
-        marker_write_failed()) {
+        !activate_marker_channel(0) || !relay_stdio_descriptor_proof() ||
+        !scoped_relay_launch_proof() || !run() || marker_write_failed()) {
         std::cerr << "scope guest proof failed\n";
         return EXIT_FAILURE;
     }

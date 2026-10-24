@@ -306,6 +306,9 @@ stage_native_from_seed() {
         install --mode 0755 "$seed_mount/scope-suite" /usr/local/libexec/privilege_scope_suite
     else
         install --mode 0755 "$seed_mount/scope-suite" /usr/local/libexec/privilege_scope_suite
+        install --directory --owner root --group root --mode 0755 /usr/libexec/omarchy-privilege
+        install --owner root --group root --mode 0755 "$seed_mount/scope-suite" \
+            /usr/libexec/omarchy-privilege/privilege-scoped-relay
         install --mode 0755 "$seed_mount/outcomes-test" /usr/local/libexec/privilege_outcomes_test
         install --mode 0755 "$seed_mount/requester-submissions-test" /usr/local/libexec/privilege_requester_submissions_test
         install --mode 0755 "$seed_mount/requester-status-proof-test" /usr/local/libexec/privilege_requester_status_proof_test

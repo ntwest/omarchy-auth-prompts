@@ -46,6 +46,8 @@ constexpr std::string_view cgroup_path{"/sys/fs/cgroup/omarchy-privilege"};
 constexpr std::string_view installed_path{"/etc/omarchy-privilege/installed"};
 constexpr std::string_view mode_path{"/var/lib/omarchy-privilege/mode"};
 constexpr std::string_view broker_path{"/run/omarchy-privilege-broker/broker.sock"};
+constexpr std::string_view scoped_relay_path{
+    "/usr/libexec/omarchy-privilege/privilege-scoped-relay"};
 
 class Descriptor final {
   public:
@@ -658,6 +660,40 @@ auto cleanup_failed_release(const RequestId &request, const std::string &name) -
            route.remaining_lifetime <= Limits::maximum_route_duration;
 }
 
+[[nodiscard]] auto scoped_relay_is_root_owned() -> bool {
+    const std::filesystem::path path{scoped_relay_path};
+    auto directory = secure_directory(path.parent_path(), false);
+    if (!directory.has_value()) {
+        return false;
+    }
+    Descriptor const executable{
+        ::openat(directory->get(), path.filename().c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW)};
+    struct stat metadata{};
+    return executable.get() >= 0 && ::fstat(executable.get(), &metadata) == 0 &&
+           S_ISREG(metadata.st_mode) && metadata.st_uid == 0 && metadata.st_gid == 0 &&
+           (metadata.st_mode & 0022U) == 0U && (metadata.st_mode & 0100U) != 0U;
+}
+
+[[nodiscard]] auto scoped_relay_launch_is_admissible(const Route &route,
+                                                     const std::span<const ReceivedFd> descriptors,
+                                                     const std::chrono::nanoseconds deadline,
+                                                     const std::chrono::nanoseconds current)
+    -> bool {
+    return authorized_route(route) && validate_relay_stdio(descriptors).has_value() &&
+           scoped_relay_is_root_owned() && deadline > current;
+}
+
+[[nodiscard]] auto open_scoped_relay_cgroups() -> Result<Descriptor> {
+    const auto current_mode = mode();
+    const auto scopes = secure_directory(std::filesystem::path{scope_path}, true);
+    auto cgroups = secure_directory(std::filesystem::path{cgroup_path}, true);
+    if (!current_mode.has_value() || *current_mode != "enabled\n" || !broker_available() ||
+        !scopes.has_value() || !cgroups.has_value()) {
+        return std::unexpected{Error::denied};
+    }
+    return std::move(*cgroups);
+}
+
 enum class RelayDescriptorDirection {
     input,
     output,
@@ -724,6 +760,44 @@ enum class RelayDescriptorDirection {
     }
     char *const environment[] = {nullptr};
     (void)::execve(arguments.front(), arguments.data(), environment);
+    _exit(127);
+}
+
+[[noreturn]] auto exec_scoped_relay_child(const int gate_read, const int gate_write,
+                                          const int ready_read, const int ready_write,
+                                          const int input, const int output, const uid_t uid,
+                                          const gid_t gid, const std::vector<gid_t> &groups)
+    -> void {
+    (void)::close(gate_write);
+    (void)::close(ready_read);
+    if (::setgroups(groups.size(), groups.data()) != 0 || ::setgid(gid) != 0 ||
+        ::setuid(uid) != 0 || ::chdir("/") != 0) {
+        _exit(125);
+    }
+    Descriptor const null_output{::open("/dev/null", O_WRONLY | O_CLOEXEC | O_NOFOLLOW)};
+    if (null_output.get() < 0 || ::dup2(input, STDIN_FILENO) != STDIN_FILENO ||
+        ::dup2(output, STDOUT_FILENO) != STDOUT_FILENO ||
+        ::dup2(null_output.get(), STDERR_FILENO) != STDERR_FILENO) {
+        _exit(125);
+    }
+    const char ready_byte{'Y'};
+    if (::write(ready_write, &ready_byte, 1U) != 1) {
+        _exit(125);
+    }
+    (void)::close(ready_write);
+    char release{};
+    if (::read(gate_read, &release, 1U) != 1 || release != 'R') {
+        _exit(125);
+    }
+    (void)::close(gate_read);
+    // INVARIANT: stdin, stdout, and stderr are the only descriptors the relay may inherit.
+    if (::syscall(SYS_close_range, 3U, ~0U, 0U) != 0) {
+        _exit(125);
+    }
+    char executable[]{"/usr/libexec/omarchy-privilege/privilege-scoped-relay"};
+    char *const arguments[]{executable, nullptr};
+    char *const environment[]{nullptr};
+    (void)::execve(executable, arguments, environment);
     _exit(127);
 }
 
@@ -1061,6 +1135,144 @@ auto launch_scope(const Route &route, const Argv &argv,
         .cgroup_identity = cgroup_metadata.st_ino,
         .deadline = deadline,
         .state = ScopeState::active,
+    };
+}
+
+auto launch_scoped_relay(const Route &route, std::vector<ReceivedFd> descriptors,
+                         const std::optional<std::chrono::nanoseconds> requested_deadline)
+    -> Result<ScopedRelayLaunch> {
+    const auto launch_started = now();
+    const auto deadline = scope_launch_deadline(route, requested_deadline, launch_started);
+    if (!scoped_relay_launch_is_admissible(route, descriptors, deadline, launch_started)) {
+        return std::unexpected{Error::denied};
+    }
+    auto cgroups = open_scoped_relay_cgroups();
+    if (!cgroups.has_value()) {
+        return std::unexpected{cgroups.error()};
+    }
+    const auto *const requester = ::getpwnam("ntw");
+    if (requester == nullptr || requester->pw_uid != 1000U) {
+        return std::unexpected{Error::denied};
+    }
+    auto groups = account_groups(*requester);
+    if (!groups.has_value() || !single_threaded()) {
+        return std::unexpected{Error::denied};
+    }
+    RequestId request{};
+    if (::getrandom(request.value.data(), request.value.size(), 0) !=
+        static_cast<ssize_t>(request.value.size())) {
+        return std::unexpected{Error::unavailable};
+    }
+    const std::string name = scope_name(request);
+    if (::mkdirat(cgroups->get(), name.c_str(), 0700) != 0) {
+        return std::unexpected{Error::unavailable};
+    }
+    CreatedCgroup created_cgroup{cgroups->get(), name};
+    Descriptor cgroup{
+        ::openat(cgroups->get(), name.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)};
+    struct stat cgroup_metadata{};
+    if (cgroup.get() < 0 || ::fstat(cgroup.get(), &cgroup_metadata) != 0 ||
+        cgroup_metadata.st_uid != 0 || (cgroup_metadata.st_mode & 0022U) != 0U) {
+        return std::unexpected{Error::denied};
+    }
+    std::array<int, 2> gate{};
+    if (::pipe2(gate.data(), O_CLOEXEC) != 0) {
+        return std::unexpected{Error::unavailable};
+    }
+    Descriptor gate_read{gate[0]};
+    const Descriptor gate_write{gate[1]};
+    std::array<int, 2> ready{};
+    if (::pipe2(ready.data(), O_CLOEXEC) != 0) {
+        return std::unexpected{Error::unavailable};
+    }
+    const Descriptor ready_read{ready[0]};
+    Descriptor ready_write{ready[1]};
+    const auto child = ::fork();
+    if (child < 0) {
+        return std::unexpected{Error::unavailable};
+    }
+    if (child == 0) {
+        exec_scoped_relay_child(gate_read.get(), gate_write.get(), ready_read.get(),
+                                ready_write.get(), descriptors[0].get(), descriptors[1].get(),
+                                requester->pw_uid, requester->pw_gid, *groups);
+    }
+    gate_read.reset();
+    ready_write.reset();
+    char ready_byte{};
+    if (::read(ready_read.get(), &ready_byte, 1U) != 1 || ready_byte != 'Y') {
+        terminate_process(child);
+        (void)::waitpid(child, nullptr, 0);
+        return std::unexpected{Error::unavailable};
+    }
+    auto identity = child_identity(child);
+    Descriptor held_pidfd = pidfd(child);
+    Descriptor const procs{
+        ::openat(cgroup.get(), "cgroup.procs", O_WRONLY | O_CLOEXEC | O_NOFOLLOW)};
+    const std::string pid_text = std::to_string(child);
+    if (!identity.has_value() || identity->uid != requester->pw_uid || held_pidfd.get() < 0 ||
+        procs.get() < 0 ||
+        ::write(procs.get(), pid_text.data(), pid_text.size()) !=
+            static_cast<ssize_t>(pid_text.size())) {
+        terminate_process(child);
+        (void)::waitpid(child, nullptr, 0);
+        return std::unexpected{Error::unavailable};
+    }
+    const auto owner = child_identity(::getpid());
+    const auto boot = boot_identity();
+    const auto instance = broker_instance();
+    if (!owner.has_value() || !boot.has_value() || !instance.has_value()) {
+        terminate_process(child);
+        (void)::waitpid(child, nullptr, 0);
+        return std::unexpected{Error::unavailable};
+    }
+    Scope const scope{
+        .route_id = route.id,
+        .request_id = request,
+        .launcher = *identity,
+        .cgroup_identity = cgroup_metadata.st_ino,
+        .deadline = deadline,
+        .state = ScopeState::active,
+    };
+    ScopeRecord const record{
+        .request = request,
+        .route = route.id,
+        .cgroup = cgroup_metadata.st_ino,
+        .owner = *owner,
+        .launcher = *identity,
+        .deadline = deadline,
+        .boot_identity = *boot,
+        .broker_instance = *instance,
+    };
+    if (!save_scope(record).has_value()) {
+        terminate_process(child);
+        (void)::waitpid(child, nullptr, 0);
+        return std::unexpected{Error::unavailable};
+    }
+    Descriptor delivered_pidfd{::fcntl(held_pidfd.get(), F_DUPFD_CLOEXEC, 3)};
+    if (delivered_pidfd.get() < 0) {
+        terminate_process(child);
+        (void)::waitpid(child, nullptr, 0);
+        const auto closed = close_scope(request);
+        return std::unexpected{closed.has_value() ? Error::unavailable
+                                                  : Error::unknown_execution_outcome};
+    }
+    {
+        auto &registry = scope_registry();
+        const std::scoped_lock lock{registry.mutex};
+        registry.held.emplace(name, HeldResources{
+                                        .pidfd = std::move(held_pidfd),
+                                        .cgroup = std::move(cgroup),
+                                        .launcher = *identity,
+                                    });
+    }
+    if (!release_child(gate_write.get(), child)) {
+        cleanup_failed_release(request, name);
+        return std::unexpected{Error::unknown_execution_outcome};
+    }
+    created_cgroup.publish();
+    return ScopedRelayLaunch{
+        .scope = scope,
+        .launcher_pidfd = ReceivedFd{delivered_pidfd.release()},
     };
 }
 
