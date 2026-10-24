@@ -22,6 +22,8 @@ Item {
     readonly property string requestId: details ? details.requestId : ""
     readonly property string selectedKey: details ? details.selectedKey : ""
     readonly property string command: details ? details.command : ""
+    readonly property string commandHeading: interactive ? "Command arguments" :
+                                                     "Preview command arguments"
     readonly property color accent: "#e6a23c"
     readonly property color background: "#17212b"
     readonly property color foreground: "#f3f5f7"
@@ -94,7 +96,7 @@ Item {
                 Text {
                     width: parent.width
                     textFormat: Text.PlainText
-                    text: "Preview command arguments"
+                    text: root.commandHeading
                     color: root.foreground
                     font.pixelSize: 15
                     font.bold: true

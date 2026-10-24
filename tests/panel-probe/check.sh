@@ -29,6 +29,7 @@ for phase in approval pin touch queue wait retry cancelled failed; do
     [[ $output == *'requestId=0123456789abcdef0123456789abcdef'* ]]
     [[ $output == *'selectedKey=0407'* ]]
     [[ $output == *'inputAllowed=false'* ]]
+    [[ $output == *'commandHeading=Preview command arguments'* ]]
     [[ $output == *'commandContainsLastArgument=true'* ]]
 done
 long_output=$(env -u DISPLAY -u WAYLAND_DISPLAY -u QML_IMPORT_PATH -u QML2_IMPORT_PATH \
