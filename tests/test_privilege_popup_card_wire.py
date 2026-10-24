@@ -71,3 +71,20 @@ def test_popup_card_record_rejects_noncanonical_nested_field_lengths() -> None:
 
     with pytest.raises(card_wire.PopupAdmissionCardWireError):
         card_wire.decode_popup_admission_card(bytes(encoded))
+
+
+@pytest.mark.parametrize(
+    "invalid_argv",
+    [
+        [b"/usr/bin/id"],
+        (bytearray(b"/usr/bin/id"),),
+    ],
+)
+def test_popup_card_record_rejects_mutable_or_non_tuple_arguments(
+    invalid_argv: object,
+) -> None:
+    record = _record()
+    object.__setattr__(record, "argv", invalid_argv)
+
+    with pytest.raises(card_wire.PopupAdmissionCardWireError, match="arguments"):
+        card_wire.encode_popup_admission_card(record)

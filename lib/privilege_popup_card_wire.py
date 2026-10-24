@@ -124,6 +124,8 @@ def _lifetime(value: object) -> int:
 
 
 def _argv(value: tuple[bytes, ...]) -> tuple[bytes, ...]:
+    if type(value) is not tuple or any(type(argument) is not bytes for argument in value):
+        raise PopupAdmissionCardWireError("popup card arguments are invalid")
     if not 1 <= len(value) <= _MAX_ARGUMENTS:
         raise PopupAdmissionCardWireError("popup card arguments are invalid")
     if not value[0] or any(len(argument) > _MAX_ARGUMENT_BYTES for argument in value):
