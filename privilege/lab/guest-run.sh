@@ -308,6 +308,9 @@ stage_native_from_seed() {
         install --mode 0755 "$seed_mount/policy-transition" /usr/lib/omarchy-privilege/policy-transition
     elif [[ $suite == scope-attacks ]]; then
         install --mode 0755 "$seed_mount/scope-suite" /usr/local/libexec/privilege_scope_suite
+        install --directory --owner root --group root --mode 0755 /usr/libexec/omarchy-privilege
+        install --owner root --group root --mode 0755 "$seed_mount/scope-suite" \
+            /usr/libexec/omarchy-privilege/privilege-scoped-relay
     else
         install --mode 0755 "$seed_mount/scope-suite" /usr/local/libexec/privilege_scope_suite
         install --directory --owner root --group root --mode 0755 /usr/libexec/omarchy-privilege
