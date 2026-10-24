@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from importlib import import_module
+from pathlib import Path
+from runpy import run_path
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
 import pytest
@@ -456,3 +458,11 @@ def test_local_launch_refuses_ambiguous_active_route_selection() -> None:
         )
 
     assert routes.launched == []
+
+
+def test_launcher_import_does_not_resolve_paths_or_run_the_cli() -> None:
+    launcher = Path(__file__).parent.parent / "bin" / "privilege-seat"
+
+    namespace = run_path(str(launcher), run_name="privilege_seat_test")
+
+    assert callable(namespace["_main"])
