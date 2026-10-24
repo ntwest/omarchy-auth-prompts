@@ -68,12 +68,28 @@ PRODUCTION_ARTIFACT_ROLES: Final = frozenset(
         "helper_sign",
         "helper_broker_sign",
         "native_broker",
+        "native_protocol",
+        "policy_image_preparer",
+        "policy_image_manifest",
+        "policy_image_snapshot",
         "root_policy",
+        "root_lifecycle",
         "broker_service",
+        "polkit_profile_config",
         "policy_maintenance_hook",
-        "ui_manifest",
-        "ui_shell",
-        "ui_transport",
+        "privilege_cli",
+        "privilege_protocol",
+        "privilege_router",
+        "privilege_route_client",
+        "privilege_transport",
+        "privilege_popup_adapter",
+        "privilege_card",
+        "privilege_card_model",
+        "privilege_card_manifest",
+        "privilege_card_shell",
+        "privilege_transport_model",
+        "privilege_transport_manifest",
+        "privilege_transport_shell",
     }
 )
 
@@ -373,7 +389,7 @@ def _exact_bundle_files(bundle: Path, artifacts: tuple[Artifact, ...]) -> None:
         raise PrivilegeBundleError("bundle has missing or extra files")
 
 
-def _activation_artifacts(bundle: Path, value: object) -> tuple[Artifact, ...]:
+def _activation_artifacts(value: object) -> tuple[Artifact, ...]:
     """Check a future activation candidate structurally before refusing it.
 
     This deliberately does not accept candidate-supplied digests as trust.
@@ -397,13 +413,18 @@ def _activation_artifacts(bundle: Path, value: object) -> tuple[Artifact, ...]:
             or path in seen_paths
         ):
             raise PrivilegeBundleError(f"activation artifact is invalid: {role}")
-        source = bundle / path
-        _safe_regular(source)
-        if _sha256(source) != digest:
-            raise PrivilegeBundleError(f"activation artifact differs: {role}")
         seen_paths.add(path)
         result.append(Artifact(role=role, path=path, sha256=digest))
     return tuple(result)
+
+
+def _verify_activation_artifacts(bundle: Path, artifacts: tuple[Artifact, ...]) -> None:
+    """Hash only a complete tree that has already rejected every symlink."""
+    for artifact in artifacts:
+        source = bundle / artifact.path
+        _safe_regular(source)
+        if _sha256(source) != artifact.sha256:
+            raise PrivilegeBundleError(f"activation artifact differs: {artifact.role}")
 
 
 def require_reviewed_activation_bundle(bundle: Path) -> None:
@@ -436,9 +457,10 @@ def require_reviewed_activation_bundle(bundle: Path) -> None:
         raise PrivilegeBundleError(
             "activation bundle is not a production version-two candidate"
         )
-    artifacts = _activation_artifacts(bundle, manifest["artifacts"])
+    artifacts = _activation_artifacts(manifest["artifacts"])
     _keys(manifest["selected_keys"])
     _exact_bundle_files(bundle, artifacts)
+    _verify_activation_artifacts(bundle, artifacts)
     raise PrivilegeLifecycleUnavailable(
         "reviewed production lock is absent; activation remains unavailable"
     )

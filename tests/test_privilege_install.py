@@ -133,6 +133,118 @@ def _remove_helper_verifier(bundle: Path) -> None:
     (bundle / "helpers/privilege-verify").unlink()
 
 
+def _production_activation_bundle(tmp_path: Path) -> Path:
+    bundle = tmp_path / "candidate"
+    bundle.mkdir()
+    keys = {
+        "0406": "sk-ssh-ed25519@openssh.com AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAAAAIFeaWb7JplXw887WzS6P6buVRlvnqoYjpmlWe+eb5yLXAAAAB3NzaDpudHc=",
+        "0407": "sk-ssh-ed25519@openssh.com AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAAAAICOLfb8sDuYqE/H0ERmDpaRCLkGql1pgt1OEtSS/LEV9AAAAB3NzaDpudHc=",
+    }
+    roles = {
+        role: {"path": f"roles/{role}", "sha256": _digest(b"candidate")}
+        for role in privilege_install.PRODUCTION_ARTIFACT_ROLES
+    }
+    for entry in roles.values():
+        path = entry["path"]
+        assert isinstance(path, str)
+        _write(bundle / path, b"candidate")
+    _write(
+        bundle / "manifest.json",
+        json.dumps(
+            {
+                "version": 1,
+                "state": "ready",
+                "protocol_version": 2,
+                "proof_provider": False,
+                "artifacts": roles,
+                "selected_keys": {
+                    label: {
+                        "public_key": public_key,
+                        "sha256": _digest(public_key.encode()),
+                    }
+                    for label, public_key in keys.items()
+                },
+            }
+        ).encode(),
+    )
+    return bundle
+
+
+def test_activation_bundle_role_catalogue_covers_every_install_boundary() -> None:
+    assert (
+        frozenset(
+            {
+                "helper_verify",
+                "helper_manifest",
+                "helper_sign",
+                "helper_broker_sign",
+                "native_broker",
+                "native_protocol",
+                "policy_image_preparer",
+                "policy_image_manifest",
+                "policy_image_snapshot",
+                "root_policy",
+                "root_lifecycle",
+                "broker_service",
+                "polkit_profile_config",
+                "policy_maintenance_hook",
+                "privilege_cli",
+                "privilege_protocol",
+                "privilege_router",
+                "privilege_route_client",
+                "privilege_transport",
+                "privilege_popup_adapter",
+                "privilege_card",
+                "privilege_card_model",
+                "privilege_card_manifest",
+                "privilege_card_shell",
+                "privilege_transport_model",
+                "privilege_transport_manifest",
+                "privilege_transport_shell",
+            }
+        )
+        == privilege_install.PRODUCTION_ARTIFACT_ROLES
+    )
+
+
+def test_activation_bundle_rejects_a_symlinked_parent_before_hashing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bundle = _production_activation_bundle(tmp_path)
+    roles = bundle / "roles"
+    safe_roles = bundle / "safe-roles"
+    roles.rename(safe_roles)
+    roles.symlink_to(safe_roles, target_is_directory=True)
+
+    def must_not_hash(_path: Path) -> str:
+        raise AssertionError("candidate artifact was hashed before tree validation")
+
+    monkeypatch.setattr(privilege_install, "_sha256", must_not_hash)
+
+    with pytest.raises(PrivilegeBundleError, match="unsafe bundle link"):
+        require_reviewed_activation_bundle(bundle)
+
+
+@pytest.mark.parametrize(
+    "missing_role", sorted(privilege_install.PRODUCTION_ARTIFACT_ROLES)
+)
+def test_activation_bundle_rejects_every_required_role_omission(
+    tmp_path: Path,
+    missing_role: str,
+) -> None:
+    bundle = _production_activation_bundle(tmp_path)
+    manifest = _manifest(bundle)
+    artifact_records = manifest["artifacts"]
+    assert isinstance(artifact_records, dict)
+    records = cast("dict[str, object]", artifact_records)
+    del records[missing_role]
+    _save_manifest(bundle, manifest)
+
+    with pytest.raises(PrivilegeBundleError, match="production roles"):
+        require_reviewed_activation_bundle(bundle)
+
+
 def test_stage_copies_exact_inactive_bundle_and_never_activates(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
