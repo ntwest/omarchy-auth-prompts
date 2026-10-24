@@ -1,20 +1,22 @@
 {
   "artifacts": {
-    ".privilege-build/crypto/review17-proof/artifacts.sha256": "c93edc76e8550e76194fe36fc97ba31eceba7b4d9f3f7acda4a85e1af427d70f",
-    ".privilege-build/crypto/review17-proof/manifest.json": "bd3af60c4647a2c2df133e9a3ca18aa9e6ea6b57d68cbacaa9cd1a82ea69dbb9",
-    ".privilege-build/crypto/review17-proof/privilege-sign": "7eb3fdf40f3457947c225674c4751071576cae922fc0ec9fc0463d9bd8ff4079",
-    ".privilege-build/crypto/review17-proof/source/regress/misc/sk-dummy/sk-dummy.so": "99a73c75d27f31345cbaa7b25a6c7f32d46eda7c6ef2790c7a0819041a39f938",
-    ".privilege-build/crypto/review17-proof/source/ssh-keygen": "ac5b6305dc48d8c935a3af0d5658028357ee58a9c9ca614ceef8c8792e9fd1fc",
-    ".privilege-build/crypto/review17-proof/source/ssh-sk-helper": "d4e3b92893fe5357c5e81968482c8f0ec1d2e10c44465258ff3f79c982ad0221",
-    ".privilege-build/crypto/review18-production/artifacts.sha256": "87cc7592104332714a8d554b7b3fc282e72667ad70ce76a16c7ebe09206d234e",
-    ".privilege-build/crypto/review18-production/manifest.json": "3707cab6c94135befc146b45f04fc3a57b8c1be0a801aeed9adcf9abbdecc90d",
-    ".privilege-build/crypto/review18-production/privilege-verify": "4e84c76c345cd5b79191cdf9ad2ad5dc92de7cf516b439e0f6eec9975b76ca58",
-    ".privilege-build/native/privilege_authority_suite": "62f6e58596dfbdec9ba6eb5618d897e417838e37c6c9456da1df83ec04b191d5",
+    ".privilege-build/crypto/review19-production/artifacts.sha256": "9c1fe88d46ed91e47842b95c18e7a3c93e1d83eb67501c6e3484e832660174f5",
+    ".privilege-build/crypto/review19-production/manifest.json": "92cabd73c458b5ae9e13c56f69ef116bd1339c7779899159acd31e6eb974dc47",
+    ".privilege-build/crypto/review19-production/privilege-verify": "e647577c5513022cf409ce20f0fc7d50ca659502946a1973e92b1cfb36a10fc6",
+    ".privilege-build/crypto/review19-proof/artifacts.sha256": "cdec685d42b8554a4311b1cfefed742791f0ca73f704b0a7b58d12a9a4a2af28",
+    ".privilege-build/crypto/review19-proof/manifest.json": "dac963256aedd8cb79933a8096acb6f27f32d5c0fff4b0ef37c90c0007e08e04",
+    ".privilege-build/crypto/review19-proof/privilege-sign": "f2146eaa5215a21103ade347800dcdae6b8a326544cc3f57aeaf6e4a652802fc",
+    ".privilege-build/crypto/review19-proof/source/regress/misc/sk-dummy/sk-dummy.so": "75faa7f6beb85fb11d721a79267a6182fb6df5233dba881149ab1c9716d91e85",
+    ".privilege-build/crypto/review19-proof/source/ssh-keygen": "33a25a380cc1a77184a7fcb482354d077ace26c90f9d8e763ef1df040836e6b8",
+    ".privilege-build/crypto/review19-proof/source/ssh-sk-helper": "0fec0f532b2a1c9e3f7c44bc7a49be7c56f458d8a81feac9becefbb3b4f832ff",
+    ".privilege-build/native/privilege_authority_suite": "1fbe5f3a9144a918413ff32579866482c345234ca820958e1482c4b97f14bfd7",
     ".privilege-build/native/privilege_callback_suite": "251c2acf1c3433c397547293fbdc8ef26fd8645fd0f925661af94d132f8b9b46",
-    ".privilege-build/native/privilege_outcomes_test": "c07f67d084d8cdca352611e524591902c65ed899aae94e81891037a019e57be0",
+    ".privilege-build/native/privilege_outcomes_test": "f299cb4c51a3de9ed5494e1fbbe05be402a1b203d8a0e592868497f53fdfb8e6",
     ".privilege-build/native/privilege_pending_auth_agent": "dc4f87822656fb3c920acabd1ddfeda6e5f997f77d61fa52334c7e924431384e",
-    ".privilege-build/native/privilege_policy_suite": "12fb3a292acebb2a5d391b79b4b9b3e537519deeeef0dc01de7802161e6313db",
-    ".privilege-build/native/privilege_scope_suite": "f0fdb3a15d90cef863329dd8ce875bc8118d507769b8a1a57a89953d78cbcc24"
+    ".privilege-build/native/privilege_policy_suite": "64c81065c87d26b61d82f20163be34c4c025f4a2545578ca037e74e4cf1defd9",
+    ".privilege-build/native/privilege_requester_status_proof_test": "af00dc90f8c7d3be0e5006cfaedb289248456c061e168b4cea384015ae8fea17",
+    ".privilege-build/native/privilege_requester_submissions_test": "9f2dae0f50b513f0d01059e4a04222e2598fc02534408d6f8d672a57ebe52a00",
+    ".privilege-build/native/privilege_scope_suite": "a0e194df40e0edc14ad59e37a1f57c7f26e3df7d250699c72064e21e5ae9f978"
   },
   "version": 1
 }
