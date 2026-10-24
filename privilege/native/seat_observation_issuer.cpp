@@ -1,6 +1,8 @@
 #include "seat_observation_issuer.hpp"
 
 #include "policy_image.hpp"
+#include "seat_boot_proof.hpp"
+#include "seat_challenge_verifier.hpp"
 #include "seat_observation.hpp"
 #include "seat_observation_wire.hpp"
 #include "types.hpp"
@@ -242,8 +244,8 @@ auto terminate_and_reap(const int child_pidfd, const int child) -> void {
     }
 }
 
-[[nodiscard]] auto run_signer(const std::filesystem::path &private_key, const ByteView record)
-    -> Result<Bytes> {
+[[nodiscard]] auto run_signer(const std::filesystem::path &private_key, const ByteView record,
+                              const bool boot_proof) -> Result<Bytes> {
     const auto deadline = MonotonicClock::now() + helper_timeout;
     std::array<int, 2> stdin_pair{};
     std::array<int, 2> stdout_pipe{};
@@ -257,7 +259,9 @@ auto terminate_and_reap(const int child_pidfd, const int child) -> void {
     }
     char executable[] = "/usr/libexec/omarchy-privilege/privilege-broker-sign";
     char purpose_option[] = "--purpose";
-    char purpose[] = "seat-observation-v1";
+    char observation_purpose[] = "seat-observation-v1";
+    char boot_proof_purpose[] = "seat-boot-proof-v1";
+    char *const purpose = boot_proof ? boot_proof_purpose : observation_purpose;
     char key_option[] = "--key";
     std::string key_path = private_key.string();
     char *const arguments[]{
@@ -336,7 +340,30 @@ class FixedSeatObservationRecordSigner final : public SeatObservationRecordSigne
         if (!reencoded.has_value() || !std::ranges::equal(*reencoded, canonical_record)) {
             return std::unexpected{Error::denied};
         }
-        return run_signer(private_key_, canonical_record);
+        return run_signer(private_key_, canonical_record, false);
+    }
+
+  private:
+    std::filesystem::path private_key_;
+};
+
+class FixedSeatBootProofRecordSigner final : public SeatBootProofRecordSigner {
+  public:
+    explicit FixedSeatBootProofRecordSigner(std::filesystem::path private_key)
+        : private_key_{std::move(private_key)} {}
+
+    [[nodiscard]] auto sign_seat_boot_proof_v1(const ByteView canonical_record)
+        -> Result<Bytes> override {
+        const auto decoded = decode_seat_boot_proof_record(canonical_record);
+        if (!decoded.has_value() || ::geteuid() != 0 || !secure_root_file(signer_path, false) ||
+            !secure_root_file(private_key_, true)) {
+            return std::unexpected{Error::denied};
+        }
+        const auto reencoded = encode_seat_boot_proof_record(*decoded);
+        if (!reencoded.has_value() || !std::ranges::equal(*reencoded, canonical_record)) {
+            return std::unexpected{Error::denied};
+        }
+        return run_signer(private_key_, canonical_record, true);
     }
 
   private:
@@ -405,6 +432,90 @@ auto RootSeatObservationIssuer::sign(const SeatObservationSignaturePurpose purpo
         return std::unexpected{signature.has_value() ? Error::denied : signature.error()};
     }
     return signature;
+}
+
+auto RootSeatBootProofIssuer::create_root_owned(
+    const SeatChallengeVerifierConfiguration &configuration, std::filesystem::path private_key)
+    -> Result<std::unique_ptr<RootSeatBootProofIssuer>> {
+    if (::geteuid() != 0 || private_key.empty() || !private_key.is_absolute() ||
+        !secure_root_file(signer_path, false) || !secure_root_file(private_key, true)) {
+        return std::unexpected{Error::denied};
+    }
+    auto verifier = RootSeatObservationChallengeVerifier::create_root_owned(configuration);
+    if (!verifier.has_value()) {
+        return std::unexpected{verifier.error()};
+    }
+    auto boot_source = std::make_unique<KernelSeatBootIdentitySource>();
+    const auto boot = boot_source->current();
+    if (!boot.has_value() || !valid_boot(*boot) ||
+        boot->value != configuration.seat_boot_identity.value) {
+        return std::unexpected{Error::denied};
+    }
+    return std::make_unique<RootSeatBootProofIssuer>(
+        std::move(*verifier),
+        std::make_unique<FixedSeatBootProofRecordSigner>(std::move(private_key)),
+        std::move(boot_source), *boot);
+}
+
+auto RootSeatBootProofIssuer::create_for_testing(
+    const SeatChallengeVerifierConfiguration &configuration,
+    std::unique_ptr<TargetChallengeRecordVerifier> challenge_verifier,
+    std::unique_ptr<SeatBootProofRecordSigner> signer,
+    std::unique_ptr<SeatBootIdentitySource> boot_source)
+    -> Result<std::unique_ptr<RootSeatBootProofIssuer>> {
+    if (!challenge_verifier || !signer || !boot_source) {
+        return std::unexpected{Error::invalid_input};
+    }
+    auto verifier = RootSeatObservationChallengeVerifier::create_for_testing(
+        configuration, std::move(challenge_verifier));
+    if (!verifier.has_value()) {
+        return std::unexpected{verifier.error()};
+    }
+    const auto boot = boot_source->current();
+    if (!boot.has_value() || !valid_boot(*boot) ||
+        boot->value != configuration.seat_boot_identity.value) {
+        return std::unexpected{Error::invalid_input};
+    }
+    return std::make_unique<RootSeatBootProofIssuer>(std::move(*verifier), std::move(signer),
+                                                     std::move(boot_source), *boot);
+}
+
+auto RootSeatBootProofIssuer::issue(const ByteView target_challenge_record,
+                                    const ByteView target_challenge_signature)
+    -> Result<SignedSeatBootProof> {
+    if (!verifier_ || !signer_ || !boot_source_) {
+        return std::unexpected{Error::denied};
+    }
+    const auto expected =
+        verifier_->verify_boot_proof_challenge(target_challenge_record, target_challenge_signature);
+    if (!expected.has_value()) {
+        return std::unexpected{expected.error()};
+    }
+    const auto current_boot = boot_source_->current();
+    if (!current_boot.has_value() || current_boot->value != boot_at_start_.value) {
+        return std::unexpected{Error::denied};
+    }
+    SeatBootProof proof{
+        .request_id = expected->request_id,
+        .route_id = expected->route_id,
+        .target_preflight_nonce = expected->target_preflight_nonce,
+        .target_broker = expected->target_broker,
+        .target_route = expected->target_route,
+        .seat_broker = expected->seat_broker,
+        .seat_route = expected->seat_route,
+        .target_boot_identity = expected->target_boot_identity,
+        .seat_boot_identity = boot_at_start_,
+    };
+    const auto record = encode_seat_boot_proof_record(proof);
+    if (!record.has_value()) {
+        return std::unexpected{record.error()};
+    }
+    const auto signature = signer_->sign_seat_boot_proof_v1(*record);
+    if (!signature.has_value() || signature->empty() ||
+        signature->size() > Limits::maximum_frame_bytes) {
+        return std::unexpected{signature.has_value() ? Error::denied : signature.error()};
+    }
+    return SignedSeatBootProof{.proof = std::move(proof), .signature = *signature};
 }
 
 } // namespace omarchy::privilege

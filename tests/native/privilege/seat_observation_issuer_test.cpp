@@ -1,11 +1,15 @@
 #include "seat_observation_issuer.hpp"
 
+#include "protocol.hpp"
+#include "seat_boot_proof.hpp"
+#include "seat_challenge_verifier.hpp"
 #include "seat_observation.hpp"
 #include "seat_observation_wire.hpp"
 #include "types.hpp"
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <expected>
 #include <iostream>
@@ -53,6 +57,91 @@ template <std::size_t Size>
     return {.pinned_key = std::move(result)};
 }
 
+[[nodiscard]] auto other_broker_identity() -> privilege::MachineIdentity {
+    auto identity = broker_identity();
+    identity.pinned_key.back() = std::byte{8};
+    return identity;
+}
+
+[[nodiscard]] auto boot_configuration() -> privilege::SeatChallengeVerifierConfiguration {
+    return {
+        .target_broker = broker_identity(),
+        .target_boot_identity = {.value = privilege::Bytes(32U, std::byte{15})},
+        .seat_broker = other_broker_identity(),
+        .route_target = {.pinned_key = bytes("target-host")},
+        .route_seat = {.pinned_key = bytes("seat-host")},
+        .route_id = {.value = filled<16U>(std::byte{2})},
+        .seat_boot_identity = {.value = privilege::Bytes(32U, std::byte{4})},
+    };
+}
+
+[[nodiscard]] auto boot_challenge() -> privilege::ChallengeV2 {
+    const auto enrollment = boot_configuration();
+    return {
+        .protocol_version = 2U,
+        .purpose = privilege::SignedPurpose::challenge_v2,
+        .request_id = {.value = filled<16U>(std::byte{1})},
+        .target_nonce = {.value = filled<32U>(std::byte{3})},
+        .broker_boot_identity = enrollment.target_boot_identity,
+        .policy_generation = 1U,
+        .route_id = enrollment.route_id,
+        .approval_deadline = std::chrono::seconds{10},
+        .requester = {.pinned_key = bytes("requester-host")},
+        .target = enrollment.route_target,
+        .seat = enrollment.route_seat,
+        .attested_original_caller = {.uid = 1000U, .pid = 1, .start_identity = 1U},
+        .execution_uid = 0U,
+        .selected_key = {.value = privilege::Bytes{std::byte{9}}},
+        .administrator_policy = {.digest = privilege::Bytes{std::byte{10}}},
+        .origin_proof_binding = {.value = privilege::Bytes(32U, std::byte{11})},
+        .invocation =
+            {
+                .argv = {bytes("/usr/bin/id")},
+                .executable = {.path = bytes("/usr/bin/id"), .file_identity = bytes("file-id")},
+                .working_directory = bytes("/"),
+                .environment_policy = {.digest = bytes("environment")},
+                .output_recipient =
+                    {
+                        .machine = {.pinned_key = bytes("requester-host")},
+                        .uid = 1000U,
+                    },
+            },
+    };
+}
+
+class FixtureTargetChallengeVerifier final : public privilege::TargetChallengeRecordVerifier {
+  public:
+    [[nodiscard]] auto verify(const privilege::MachineIdentity &identity,
+                              const privilege::ByteView record,
+                              const privilege::ByteView signature) const
+        -> privilege::Result<void> override {
+        ++calls;
+        last_identity = identity;
+        last_record.assign(record.begin(), record.end());
+        last_signature.assign(signature.begin(), signature.end());
+        return accept ? privilege::Result<void>{}
+                      : privilege::Result<void>{std::unexpected{privilege::Error::denied}};
+    }
+    mutable unsigned int calls{};
+    mutable privilege::MachineIdentity last_identity{};
+    mutable privilege::Bytes last_record;
+    mutable privilege::Bytes last_signature;
+    bool accept{true};
+};
+
+class FixtureBootProofSigner final : public privilege::SeatBootProofRecordSigner {
+  public:
+    [[nodiscard]] auto sign_seat_boot_proof_v1(const privilege::ByteView canonical_record)
+        -> privilege::Result<privilege::Bytes> override {
+        ++calls;
+        record.assign(canonical_record.begin(), canonical_record.end());
+        return result;
+    }
+    unsigned int calls{};
+    privilege::Bytes record;
+    privilege::Result<privilege::Bytes> result{bytes("boot-proof-signature")};
+};
+
 [[nodiscard]] auto observation() -> privilege::SeatObservation {
     return {
         .context =
@@ -91,6 +180,82 @@ class FixtureBootSource final : public privilege::SeatBootIdentitySource {
 
     privilege::BootIdentity boot{.value = privilege::Bytes(32U, std::byte{4})};
 };
+
+struct BootProofIssuerFixture final {
+    FixtureTargetChallengeVerifier *verifier{};
+    FixtureBootProofSigner *signer{};
+    FixtureBootSource *boot_source{};
+    std::unique_ptr<privilege::RootSeatBootProofIssuer> issuer;
+};
+
+[[nodiscard]] auto make_boot_proof_issuer() -> privilege::Result<BootProofIssuerFixture> {
+    auto verifier = std::make_unique<FixtureTargetChallengeVerifier>();
+    auto signer = std::make_unique<FixtureBootProofSigner>();
+    auto boot_source = std::make_unique<FixtureBootSource>();
+    auto *const verifier_view = verifier.get();
+    auto *const signer_view = signer.get();
+    auto *const boot_view = boot_source.get();
+    auto issuer = privilege::RootSeatBootProofIssuer::create_for_testing(
+        boot_configuration(), std::move(verifier), std::move(signer), std::move(boot_source));
+    if (!issuer.has_value()) {
+        return std::unexpected{issuer.error()};
+    }
+    return BootProofIssuerFixture{
+        .verifier = verifier_view,
+        .signer = signer_view,
+        .boot_source = boot_view,
+        .issuer = std::move(*issuer),
+    };
+}
+
+[[nodiscard]] auto issues_boot_proof_only_for_verified_target_challenge() -> bool {
+    auto fixture = make_boot_proof_issuer();
+    const auto challenge = privilege::encode_challenge_v2(boot_challenge());
+    if (!fixture.has_value() || !challenge.has_value()) {
+        return false;
+    }
+    const auto signature = bytes("target-signature");
+    const auto issued = fixture->issuer->issue(*challenge, signature);
+    const auto record =
+        issued.has_value()
+            ? privilege::encode_seat_boot_proof_record(issued->proof)
+            : privilege::Result<privilege::Bytes>{std::unexpected{privilege::Error::invalid_input}};
+    return check(issued.has_value() && record.has_value(), "verified challenge issues proof") &&
+           check(fixture->verifier->calls == 1U && fixture->verifier->last_record == *challenge &&
+                     fixture->verifier->last_signature == signature &&
+                     fixture->verifier->last_identity.pinned_key ==
+                         boot_configuration().target_broker.pinned_key,
+                 "target signature is checked against enrolled broker") &&
+           check(issued->proof.request_id.value == boot_challenge().request_id.value &&
+                     issued->proof.target_preflight_nonce.value ==
+                         boot_challenge().target_nonce.value &&
+                     issued->proof.target_boot_identity.value ==
+                         boot_configuration().target_boot_identity.value &&
+                     issued->proof.seat_boot_identity.value ==
+                         boot_configuration().seat_boot_identity.value &&
+                     issued->proof.seat_broker.pinned_key ==
+                         boot_configuration().seat_broker.pinned_key,
+                 "proof binds signed target challenge and captured seat boot") &&
+           check(fixture->signer->calls == 1U && fixture->signer->record == *record &&
+                     issued->signature == bytes("boot-proof-signature"),
+                 "B9 signer receives exact canonical proof once");
+}
+
+[[nodiscard]] auto refuses_boot_proof_after_reboot_or_bad_target_signature() -> bool {
+    auto fixture = make_boot_proof_issuer();
+    const auto challenge = privilege::encode_challenge_v2(boot_challenge());
+    if (!fixture.has_value() || !challenge.has_value()) {
+        return false;
+    }
+    fixture->verifier->accept = false;
+    const auto bad_signature = fixture->issuer->issue(*challenge, bytes("bad-signature"));
+    fixture->verifier->accept = true;
+    fixture->boot_source->boot.value.assign(32U, std::byte{9});
+    const auto rebooted = fixture->issuer->issue(*challenge, bytes("target-signature"));
+    return check(!bad_signature.has_value() && !rebooted.has_value() &&
+                     fixture->signer->calls == 0U,
+                 "failed target verification and changed seat boot never reach signer");
+}
 
 struct FixtureIssuer final {
     FixtureSigner *signer{};
@@ -242,7 +407,10 @@ struct FixtureIssuer final {
 } // namespace
 
 auto main() -> int {
-    return signs_only_canonical_sob_for_its_fixed_issuer() && refuses_a_missing_boot_source() &&
+    return issues_boot_proof_only_for_verified_target_challenge() &&
+                   refuses_boot_proof_after_reboot_or_bad_target_signature() &&
+                   signs_only_canonical_sob_for_its_fixed_issuer() &&
+                   refuses_a_missing_boot_source() &&
                    refuses_stale_or_mismatched_boot_before_signing() &&
                    refuses_other_purposes_issuers_and_noncanonical_records() &&
                    propagates_a_signer_failure_without_a_signature() &&

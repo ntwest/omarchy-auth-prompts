@@ -1,5 +1,7 @@
 #pragma once
 
+#include "seat_boot_proof.hpp"
+#include "seat_challenge_verifier.hpp"
 #include "seat_observation_signer.hpp"
 #include "types.hpp"
 
@@ -22,6 +24,13 @@ class SeatObservationRecordSigner {
   public:
     virtual ~SeatObservationRecordSigner() = default;
     [[nodiscard]] virtual auto sign_seat_observation_v1(ByteView canonical_record)
+        -> Result<Bytes> = 0;
+};
+
+class SeatBootProofRecordSigner {
+  public:
+    virtual ~SeatBootProofRecordSigner() = default;
+    [[nodiscard]] virtual auto sign_seat_boot_proof_v1(ByteView canonical_record)
         -> Result<Bytes> = 0;
 };
 
@@ -64,6 +73,45 @@ class RootSeatObservationIssuer final : public SeatObservationIssuer {
   private:
     MachineIdentity issuer_;
     std::unique_ptr<SeatObservationRecordSigner> signer_;
+    std::unique_ptr<SeatBootIdentitySource> boot_source_;
+    BootIdentity boot_at_start_;
+};
+
+// A boot proof is issued only after the configured target broker's exact ChallengeV2 verifies.
+// The signer receives no relay-selected key or purpose and checks the captured kernel boot again
+// immediately before each B9 signature.
+class RootSeatBootProofIssuer final {
+  public:
+    [[nodiscard]] static auto
+    create_root_owned(const SeatChallengeVerifierConfiguration &configuration,
+                      std::filesystem::path private_key)
+        -> Result<std::unique_ptr<RootSeatBootProofIssuer>>;
+    [[nodiscard]] static auto
+    create_for_testing(const SeatChallengeVerifierConfiguration &configuration,
+                       std::unique_ptr<TargetChallengeRecordVerifier> challenge_verifier,
+                       std::unique_ptr<SeatBootProofRecordSigner> signer,
+                       std::unique_ptr<SeatBootIdentitySource> boot_source)
+        -> Result<std::unique_ptr<RootSeatBootProofIssuer>>;
+
+    RootSeatBootProofIssuer(const RootSeatBootProofIssuer &) = delete;
+    auto operator=(const RootSeatBootProofIssuer &) -> RootSeatBootProofIssuer & = delete;
+    RootSeatBootProofIssuer(RootSeatBootProofIssuer &&) = delete;
+    auto operator=(RootSeatBootProofIssuer &&) -> RootSeatBootProofIssuer & = delete;
+    ~RootSeatBootProofIssuer() = default;
+
+    RootSeatBootProofIssuer(std::unique_ptr<RootSeatObservationChallengeVerifier> verifier,
+                            std::unique_ptr<SeatBootProofRecordSigner> signer,
+                            std::unique_ptr<SeatBootIdentitySource> boot_source,
+                            BootIdentity boot_at_start) noexcept
+        : verifier_{std::move(verifier)}, signer_{std::move(signer)},
+          boot_source_{std::move(boot_source)}, boot_at_start_{std::move(boot_at_start)} {}
+
+    [[nodiscard]] auto issue(ByteView target_challenge_record, ByteView target_challenge_signature)
+        -> Result<SignedSeatBootProof>;
+
+  private:
+    std::unique_ptr<RootSeatObservationChallengeVerifier> verifier_;
+    std::unique_ptr<SeatBootProofRecordSigner> signer_;
     std::unique_ptr<SeatBootIdentitySource> boot_source_;
     BootIdentity boot_at_start_;
 };
