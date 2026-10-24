@@ -213,7 +213,7 @@ def test_native_assertion_rejects_control_prefixed_forgery(tmp_path: Path) -> No
 
 
 def test_authority_one_relay_requires_exact_native_fd_records(tmp_path: Path) -> None:
-    """The guest relays seven exact FD3 records and rejects duplicates or diagnostics."""
+    """The guest relays ten exact FD3 records and rejects duplicates or diagnostics."""
     (tmp_path / ".nobackup").touch()
     repository = Path(__file__).resolve().parent.parent
     guest = (repository / "privilege/lab/guest-run.sh").read_text()
@@ -226,6 +226,9 @@ def test_authority_one_relay_requires_exact_native_fd_records(tmp_path: Path) ->
         "command_cwd_is_root",
         "fd9_released_at_command_start",
         "target_turn_blocks_then_releases_during_command",
+        "committed_job_polls_pending_while_held_command_runs",
+        "independent_job_progresses_during_committed_execution",
+        "committed_result_never_becomes_not_started",
         "unrelated_turn_sender_rejected",
         "mutated_or_reused_approval_refused_before_commit",
     )
@@ -266,13 +269,21 @@ def test_full_authority_fd3_relay_requires_every_host_authority_check(tmp_path: 
     runner = (repository / "privilege/lab/run.sh").read_text()
     functions = tmp_path / "guest-functions.sh"
     functions.write_text(guest.split('\ncase "${1:-}" in\n', maxsplit=1)[0])
+    outcome_checks = re.search(
+        r"    native_checks=\(\n(?P<checks>.*?)\n    \)\n    if \[\[ \$suite == scope-attacks",
+        runner,
+        re.DOTALL,
+    )
     full_checks = re.search(
         r"    else\n        native_checks\+=\(\n(?P<checks>.*?)\n        \)\n    fi",
         runner,
         re.DOTALL,
     )
+    assert outcome_checks is not None
     assert full_checks is not None
-    checks = full_checks.group("checks").split()
+    assert "committed_result_never_becomes_not_started" in outcome_checks.group("checks").split()
+    checks = [*full_checks.group("checks").split(), "committed_result_never_becomes_not_started"]
+    assert len(checks) == len(set(checks))
     assert "cross_job_cookie_rejected" in checks
     assert "seat_death_after_commit_closes_resources" in checks
     marker_file = tmp_path / "full-native-markers"
@@ -641,7 +652,7 @@ def test_authority_report_rejects_partial_native_marker_set(tmp_path: Path) -> N
         PrivilegeVM(FixtureTransport(report)).run_suite("authority")
 
 
-def test_one_request_report_accepts_only_seven_observed_native_markers(tmp_path: Path) -> None:
+def test_one_request_report_accepts_only_ten_observed_native_markers(tmp_path: Path) -> None:
     """The checkpoint cannot claim any unrun full-authority assertion."""
     report = tmp_path / "authority-one.json"
     _fixture_report(
@@ -652,6 +663,9 @@ def test_one_request_report_accepts_only_seven_observed_native_markers(tmp_path:
             "command_cwd_is_root": True,
             "fd9_released_at_command_start": True,
             "target_turn_blocks_then_releases_during_command": True,
+            "committed_job_polls_pending_while_held_command_runs": True,
+            "independent_job_progresses_during_committed_execution": True,
+            "committed_result_never_becomes_not_started": True,
             "unrelated_turn_sender_rejected": True,
             "mutated_or_reused_approval_refused_before_commit": True,
         },

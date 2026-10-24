@@ -766,6 +766,9 @@ lab_relay_native_assertions() {
             checks=(
                 root_sender_subject_uid_accepted real_uid_and_environment command_cwd_is_root
                 fd9_released_at_command_start target_turn_blocks_then_releases_during_command
+                committed_job_polls_pending_while_held_command_runs
+                independent_job_progresses_during_committed_execution
+                committed_result_never_becomes_not_started
                 unrelated_turn_sender_rejected
                 mutated_or_reused_approval_refused_before_commit
             )
@@ -774,6 +777,9 @@ lab_relay_native_assertions() {
             checks=(
                 root_sender_subject_uid_accepted real_uid_and_environment command_cwd_is_root
                 fd9_released_at_command_start target_turn_blocks_then_releases_during_command
+                committed_job_polls_pending_while_held_command_runs
+                independent_job_progresses_during_committed_execution
+                committed_result_never_becomes_not_started
                 unrelated_turn_sender_rejected
                 mutated_or_reused_approval_refused_before_commit
                 two_jobs_one_scope_fresh_ids old_receipt_refused_for_new_job
