@@ -105,7 +105,7 @@ class PopupAdmissionClock {
 class PopupAdmissionKeyResolver {
   public:
     virtual ~PopupAdmissionKeyResolver() = default;
-    [[nodiscard]] virtual auto resolve_displayed_key(ByteView key_label) const
+    [[nodiscard]] virtual auto resolve_displayed_key(ByteView key_label)
         -> Result<HardwareKeyFingerprint> = 0;
 };
 
@@ -121,12 +121,12 @@ class PopupAdmissionUseRegistry final {
     ~PopupAdmissionUseRegistry() = default;
 
     [[nodiscard]] static auto create(std::size_t maximum_consumed, PopupAdmissionVerifier &verifier,
-                                     const PopupAdmissionKeyResolver &key_resolver,
+                                     PopupAdmissionKeyResolver &key_resolver,
                                      const PopupAdmissionClock &clock)
         -> Result<std::unique_ptr<PopupAdmissionUseRegistry>>;
 
     PopupAdmissionUseRegistry(std::size_t maximum_consumed, PopupAdmissionVerifier &verifier,
-                              const PopupAdmissionKeyResolver &key_resolver,
+                              PopupAdmissionKeyResolver &key_resolver,
                               const PopupAdmissionClock &clock) noexcept
         : maximum_consumed_{maximum_consumed}, verifier_{verifier}, key_resolver_{key_resolver},
           clock_{clock} {}
@@ -141,7 +141,7 @@ class PopupAdmissionUseRegistry final {
   private:
     std::size_t maximum_consumed_{};
     PopupAdmissionVerifier &verifier_;
-    const PopupAdmissionKeyResolver &key_resolver_;
+    PopupAdmissionKeyResolver &key_resolver_;
     const PopupAdmissionClock &clock_;
     std::mutex mutex_;
     std::set<std::array<std::byte, 32>> consumed_nonces_;

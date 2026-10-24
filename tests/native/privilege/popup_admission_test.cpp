@@ -165,7 +165,7 @@ class FixtureVerifier final : public privilege::PopupAdmissionVerifier {
 
 class FixtureKeyResolver final : public privilege::PopupAdmissionKeyResolver {
   public:
-    [[nodiscard]] auto resolve_displayed_key(const privilege::ByteView key_label) const
+    [[nodiscard]] auto resolve_displayed_key(const privilege::ByteView key_label)
         -> privilege::Result<privilege::HardwareKeyFingerprint> override {
         if (std::ranges::equal(key_label, bytes("0406"))) {
             return privilege::HardwareKeyFingerprint{.value = fingerprint()};
@@ -341,6 +341,34 @@ class FixtureKeyResolver final : public privilege::PopupAdmissionKeyResolver {
            check(verifier.calls() == 0U, "changed target challenge does not reach verifier");
 }
 
+[[nodiscard]] auto root_signed_record_refuses_card_for_another_request() -> bool {
+    const FixtureClock clock;
+    FixtureVerifier verifier;
+    FixtureKeyResolver key_resolver;
+    const auto registry =
+        privilege::PopupAdmissionUseRegistry::create(2U, verifier, key_resolver, clock);
+    if (!registry.has_value()) {
+        return false;
+    }
+    auto value = admission();
+    auto displayed_card = card();
+    displayed_card.request_id.value = filled<16U>(std::byte{7});
+    const auto card_digest = privilege::popup_admission_card_digest(displayed_card);
+    if (!card_digest.has_value()) {
+        return false;
+    }
+    value.displayed_card_digest = *card_digest;
+    const privilege::SignedPopupAdmission signed_value{
+        .admission = value,
+        .signature = bytes("signature"),
+    };
+    const auto result = (*registry)->consume(signed_value, binding(value, displayed_card),
+                                             value.issuer_broker, value.issuer_boot_identity);
+    return check(!result.has_value() && result.error() == privilege::Error::invalid_input,
+                 "card request ID must match the signed admission request") &&
+           check(verifier.calls() == 0U, "wrong card request ID does not reach verifier");
+}
+
 [[nodiscard]] auto root_signed_record_consumes_once() -> bool {
     const FixtureClock clock;
     FixtureVerifier verifier;
@@ -448,6 +476,7 @@ auto main() -> int {
                    root_signed_record_refuses_key_not_shown_on_card() &&
                    root_signed_record_refuses_key_label_not_in_root_enrollment() &&
                    root_signed_record_refuses_changed_target_challenge() &&
+                   root_signed_record_refuses_card_for_another_request() &&
                    root_signed_record_consumes_once() && rejects_expiry_and_issuer_changes() &&
                    rejects_expiry_during_signature_verification()
                ? 0

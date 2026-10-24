@@ -223,6 +223,7 @@ template <std::size_t Size>
     return nonzero(binding.request_id.value) && !binding.request_key.empty() &&
            binding.request_key.size() <= maximum_request_key_bytes &&
            binding.target_challenge_digest.value.size() == digest_bytes &&
+           binding.displayed_card.request_id.value == binding.request_id.value &&
            valid_card(binding.displayed_card) &&
            valid_abstract_socket_address(binding.reply_socket_address) &&
            binding.reply_server_uid == root_uid && binding.reply_server_pid > 0 &&
@@ -438,7 +439,7 @@ template <std::size_t Size>
 
 auto PopupAdmissionUseRegistry::create(const std::size_t maximum_consumed,
                                        PopupAdmissionVerifier &verifier,
-                                       const PopupAdmissionKeyResolver &key_resolver,
+                                       PopupAdmissionKeyResolver &key_resolver,
                                        const PopupAdmissionClock &clock)
     -> Result<std::unique_ptr<PopupAdmissionUseRegistry>> {
     if (maximum_consumed == 0U || maximum_consumed > Limits::maximum_pending_jobs_per_uid * 64U) {
