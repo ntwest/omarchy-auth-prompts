@@ -1028,10 +1028,8 @@ class EnabledStatusRuntimeFixture final {
         active_response.has_value()
             ? std::get_if<privilege::TargetExchangeWireRefusal>(&*active_response)
             : nullptr;
-    return check(active_refusal != nullptr &&
-                     active_refusal->error == privilege::Error::unsupported_operation,
-                 "target active-result is unavailable without a root result "
-                 "signer") &&
+    return check(active_refusal != nullptr && active_refusal->error == privilege::Error::denied,
+                 "target active-result denies without root policy and result signer") &&
            check((*server)->has_client(), "target exchange remains open before transport loss") &&
            check(clear_client(**server, client), "target exchange is discarded on transport loss");
 }

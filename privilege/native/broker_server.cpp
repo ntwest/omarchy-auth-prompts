@@ -394,11 +394,13 @@ struct BrokerStatusServer::Impl final {
     struct ControllerEntry final {
         std::unique_ptr<LauncherTargetControllerOperations> operations;
         std::unique_ptr<TargetController> controller;
+        std::optional<SignedChallengeV2> challenge;
     };
 
     [[nodiscard]] auto
     retain_controller(std::unique_ptr<LauncherTargetControllerOperations> operations,
-                      std::unique_ptr<TargetController> controller) -> Result<void> {
+                      std::unique_ptr<TargetController> controller,
+                      std::optional<SignedChallengeV2> challenge = std::nullopt) -> Result<void> {
         if (operations == nullptr || controller == nullptr) {
             return std::unexpected{Error::invalid_input};
         }
@@ -411,6 +413,7 @@ struct BrokerStatusServer::Impl final {
             controllers.emplace(request_id, ControllerEntry{
                                                 .operations = std::move(operations),
                                                 .controller = std::move(controller),
+                                                .challenge = std::move(challenge),
                                             });
         (void)inserted;
         return added ? Result<void>{} : Result<void>{std::unexpected{Error::unavailable}};
@@ -760,6 +763,66 @@ struct BrokerStatusServer::Impl final {
             RequesterStatusProofWireSuccess{.proof = *proof});
     }
 
+    [[nodiscard]] auto active_target_result(KernelPeer &peer, const RequestId &request_id) const
+        -> Result<SignedTargetExecutionResult> {
+        if (broker == nullptr || policy == nullptr || outcomes == nullptr ||
+            target_result_crypto == nullptr || !has_current_policy_and_authority()) {
+            return std::unexpected{Error::denied};
+        }
+        const auto scope = broker->active_scope_for_remote_peer_internal(peer);
+        if (!scope.has_value()) {
+            return std::unexpected{scope.error()};
+        }
+        const auto found = controllers.find(request_id.value);
+        if (found == controllers.end()) {
+            return std::unexpected{Error::denied};
+        }
+        const auto &retained_challenge = found->second.challenge;
+        if (!retained_challenge.has_value()) {
+            return std::unexpected{Error::denied};
+        }
+        const TargetController &controller = *found->second.controller;
+        const OwnedJob &job = controller.job();
+        const SignedChallengeV2 &challenge = *retained_challenge;
+        if (job.request_id.value != request_id.value ||
+            job.scope.request_id.value != scope->request_id.value ||
+            job.route_id.value != scope->route_id.value ||
+            challenge.challenge.request_id.value != request_id.value ||
+            challenge.challenge.route_id.value != scope->route_id.value) {
+            return std::unexpected{Error::denied};
+        }
+        const RouteEnrollment *const enrollment = policy->find_route(job.route_id);
+        if (enrollment == nullptr ||
+            enrollment->target_broker.pinned_key != challenge.signer.pinned_key) {
+            return std::unexpected{Error::denied};
+        }
+        const TargetControllerState state = controller.state();
+        if (state == TargetControllerState::precommit ||
+            state == TargetControllerState::cancelling) {
+            return std::unexpected{Error::unavailable};
+        }
+        const auto execution = outcomes->query(request_id);
+        if (!execution.has_value()) {
+            return std::unexpected{execution.error()};
+        }
+        const bool cancelled = state == TargetControllerState::cancelled &&
+                               std::holds_alternative<NotStarted>(execution->outcome);
+        const bool started = (state == TargetControllerState::committed ||
+                              state == TargetControllerState::finished) &&
+                             (std::holds_alternative<Committed>(execution->outcome) ||
+                              std::holds_alternative<Finished>(execution->outcome));
+        const bool unknown = state == TargetControllerState::unknown &&
+                             std::holds_alternative<Unknown>(execution->outcome);
+        if (!cancelled && !started && !unknown) {
+            return std::unexpected{Error::unavailable};
+        }
+        const auto result = target_execution_result_for_challenge(
+            TargetExchangeOperation::active_result, challenge, *execution);
+        return result.has_value()
+                   ? target_result_crypto->sign_target_result(*result, enrollment->target_broker)
+                   : Result<SignedTargetExecutionResult>{std::unexpected{result.error()}};
+    }
+
     [[nodiscard]] auto serve_target_exchange(BrokerStatusServer &server, KernelPeer &peer,
                                              const ByteView input) const -> Result<Bytes> {
         const TargetExchangePacketMetadata metadata{
@@ -789,17 +852,28 @@ struct BrokerStatusServer::Impl final {
                 },
             });
         }
+        if (const auto *const active = std::get_if<TargetActiveResultWireRequest>(&*request);
+            active != nullptr) {
+            const auto result = active_target_result(peer, active->request_id);
+            return result.has_value()
+                       ? encode_target_exchange_wire_response(TargetExchangeWireResponse{
+                             TargetActiveResultWireSuccess{.result = *result}})
+                       : encode_target_exchange_wire_response(
+                             TargetExchangeWireResponse{TargetExchangeWireRefusal{
+                                 .operation = TargetExchangeOperation::active_result,
+                                 .error = result.error(),
+                             }});
+        }
         TargetExchangeOperation operation{TargetExchangeOperation::active_result};
         if (std::holds_alternative<TargetApproveWireRequest>(*request)) {
             operation = TargetExchangeOperation::approve;
         } else if (std::holds_alternative<TargetCancelWireRequest>(*request)) {
             operation = TargetExchangeOperation::cancel;
-        } else if (!std::holds_alternative<TargetActiveResultWireRequest>(*request)) {
+        } else {
             return std::unexpected{Error::invalid_input};
         }
-        // The target has no root-owned seat-observation verifier, approval committer, or result
-        // signer yet. Refuse each decoded operation rather than authorizing it through PRPC or
-        // accepting a caller-provided substitute.
+        // Approval and cancellation remain closed until their root-owned verifier and
+        // controller transitions are connected.
         return encode_target_exchange_wire_response(TargetExchangeWireResponse{
             TargetExchangeWireRefusal{
                 .operation = operation,
@@ -1002,6 +1076,7 @@ struct BrokerStatusServer::Impl final {
     std::unique_ptr<RequesterStatusProofService> requester_status_proof;
     // Launchers borrow this store, so it is declared before them and outlives their destruction.
     std::unique_ptr<OutcomeStore> outcomes;
+    std::unique_ptr<StatusHelperCrypto> target_result_crypto;
     // The runtime borrows outcomes and must be destroyed before it.
     std::unique_ptr<BrokerStatusRuntime> status_runtime;
     std::vector<std::unique_ptr<Launcher>> launchers;
@@ -1096,6 +1171,15 @@ auto BrokerStatusServer::create_with_routes(const BrokerSocketEndpoint &endpoint
         }
         status_runtime = std::move(*runtime);
     }
+    std::unique_ptr<StatusHelperCrypto> target_result_crypto;
+    if (!paths.target_challenge_signing_key.empty()) {
+        auto crypto =
+            StatusHelperCrypto::create({.signing_key = paths.target_challenge_signing_key});
+        if (!crypto.has_value()) {
+            return std::unexpected{crypto.error()};
+        }
+        target_result_crypto = std::move(*crypto);
+    }
     auto server = create(endpoint);
     if (!server.has_value()) {
         return std::unexpected{server.error()};
@@ -1104,6 +1188,7 @@ auto BrokerStatusServer::create_with_routes(const BrokerSocketEndpoint &endpoint
     (*server)->impl_->policy = std::make_unique<RootPolicy>(std::move(policy));
     (*server)->impl_->authority = std::make_unique<AuthorityInstance>(std::move(authority));
     (*server)->impl_->outcomes = std::move(*outcomes);
+    (*server)->impl_->target_result_crypto = std::move(target_result_crypto);
     (*server)->impl_->status_runtime = std::move(status_runtime);
     (*server)->impl_->launchers = std::move(launchers);
     (*server)->impl_->policy_path = std::move(paths.policy);
@@ -1337,7 +1422,8 @@ auto BrokerStatusServer::prepare_onward_internal(KernelPeer &peer, const Invocat
         return impl_->fail_onward_prepare(operations, controller, scope->route_id,
                                           scope->request_id, Error::denied);
     }
-    const auto retained = impl_->retain_controller(std::move(operations), std::move(controller));
+    const auto retained =
+        impl_->retain_controller(std::move(operations), std::move(controller), prepared->challenge);
     if (!retained.has_value()) {
         return std::unexpected{retained.error()};
     }
