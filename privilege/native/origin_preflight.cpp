@@ -9,7 +9,9 @@
 #include <cerrno>
 #include <chrono>
 #include <cstddef>
+#include <cstdint>
 #include <expected>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <sys/random.h>
@@ -82,14 +84,29 @@ auto NativeOriginAttestationVerifier::verify(const OriginAttestation &attestatio
     return verify_origin_attestation(attestation, enrollment, target_nonce, invocation_digest);
 }
 
+auto NativeOriginPreflightPeerClassifier::classify(const KernelPeer &peer)
+    -> Result<OriginPreflightPeerClassification> {
+    const auto classification = classify_caller(peer);
+    if (!classification.has_value()) {
+        return std::unexpected{classification.error()};
+    }
+    return OriginPreflightPeerClassification{
+        .disposition = classification->disposition,
+        .route_id = classification->route_id,
+        .cgroup_identity = peer.cgroup_identity(),
+    };
+}
+
 OriginPreflightState::OriginPreflightState(OriginPreflightPolicy policy,
                                            const OriginPreflightClock &clock,
                                            const OriginAttestationVerifier &verifier,
+                                           OriginPreflightPeerClassifier &classifier,
                                            ConstructionToken) noexcept
-    : policy_{std::move(policy)}, clock_{clock}, verifier_{verifier} {}
+    : policy_{std::move(policy)}, clock_{clock}, verifier_{verifier}, classifier_{classifier} {}
 
 auto OriginPreflightState::create(OriginPreflightPolicy policy, const OriginPreflightClock &clock,
-                                  const OriginAttestationVerifier &verifier)
+                                  const OriginAttestationVerifier &verifier,
+                                  OriginPreflightPeerClassifier &classifier)
     -> Result<std::unique_ptr<OriginPreflightState>> {
     if (policy.target_boot_identity.value.empty() ||
         policy.lifetime <= std::chrono::nanoseconds{} ||
@@ -97,7 +114,7 @@ auto OriginPreflightState::create(OriginPreflightPolicy policy, const OriginPref
         policy.maximum_pending > Limits::maximum_pending_jobs_per_uid) {
         return std::unexpected{Error::invalid_input};
     }
-    return std::make_unique<OriginPreflightState>(std::move(policy), clock, verifier,
+    return std::make_unique<OriginPreflightState>(std::move(policy), clock, verifier, classifier,
                                                   ConstructionToken{});
 }
 
@@ -105,15 +122,69 @@ auto OriginPreflightState::prune_expired(const std::chrono::steady_clock::time_p
     std::erase_if(pending_, [now](const auto &entry) { return entry.second.expires_at <= now; });
 }
 
-auto OriginPreflightState::issue(const KernelPeer &peer, const RootPolicy &policy,
-                                 const RequestId &request_id, const RouteId &route_id,
-                                 const ChallengeDigest &invocation_digest)
-    -> Result<OriginPreflight> {
-    if (!valid_peer(peer) || !nonzero(request_id.value) || !nonzero(route_id.value) ||
-        !valid_digest(invocation_digest) || !policy_matches(policy, policy_)) {
+auto OriginPreflightState::classify_remote_scope(const KernelPeer &peer, const RouteId &route_id)
+    -> Result<OriginPreflightPeerClassification> {
+    const auto classification = classifier_.classify(peer);
+    if (!classification.has_value()) {
+        return std::unexpected{classification.error()};
+    }
+    if (classification->disposition != ScopeDisposition::remote ||
+        !classification->route_id.has_value() ||
+        classification->route_id->value != route_id.value ||
+        classification->cgroup_identity != peer.cgroup_identity()) {
         return std::unexpected{Error::denied};
     }
-    const RouteEnrollment *const enrollment = policy.find_route(route_id);
+    return *classification;
+}
+
+auto OriginPreflightState::same_lease(const OriginPreflightLease &left,
+                                      const OriginPreflightLease &right) noexcept -> bool {
+    return left.route_id.value == right.route_id.value &&
+           left.cgroup_identity == right.cgroup_identity && left.generation == right.generation;
+}
+
+auto OriginPreflightState::activate_route(const KernelPeer &peer, const RootPolicy &policy,
+                                          const RouteId &route_id) -> Result<OriginPreflightLease> {
+    if (!valid_peer(peer) || !nonzero(route_id.value) || !policy_matches(policy, policy_) ||
+        policy.find_route(route_id) == nullptr) {
+        return std::unexpected{Error::denied};
+    }
+    const auto scope = classify_remote_scope(peer, route_id);
+    if (!scope.has_value()) {
+        return std::unexpected{scope.error()};
+    }
+    std::scoped_lock const lock{mutex_};
+    prune_expired(clock_.now());
+    if (next_lease_generation_ == std::numeric_limits<std::uint64_t>::max()) {
+        return std::unexpected{Error::unavailable};
+    }
+    const OriginPreflightLease lease{
+        .route_id = route_id,
+        .cgroup_identity = scope->cgroup_identity,
+        .generation = next_lease_generation_,
+    };
+    ++next_lease_generation_;
+    active_leases_[route_id.value] = lease;
+    std::erase_if(pending_, [&route_id](const auto &entry) {
+        return entry.second.preflight.route_id.value == route_id.value;
+    });
+    return lease;
+}
+
+auto OriginPreflightState::issue(const KernelPeer &peer, const RootPolicy &policy,
+                                 const RequestId &request_id, const OriginPreflightLease &lease,
+                                 const ChallengeDigest &invocation_digest)
+    -> Result<OriginPreflight> {
+    if (!valid_peer(peer) || !nonzero(request_id.value) || !nonzero(lease.route_id.value) ||
+        lease.cgroup_identity == 0U || lease.generation == 0U || !valid_digest(invocation_digest) ||
+        !policy_matches(policy, policy_)) {
+        return std::unexpected{Error::denied};
+    }
+    const auto scope = classify_remote_scope(peer, lease.route_id);
+    if (!scope.has_value() || scope->cgroup_identity != lease.cgroup_identity) {
+        return std::unexpected{scope.has_value() ? Error::denied : scope.error()};
+    }
+    const RouteEnrollment *const enrollment = policy.find_route(lease.route_id);
     if (enrollment == nullptr) {
         return std::unexpected{Error::denied};
     }
@@ -125,6 +196,10 @@ auto OriginPreflightState::issue(const KernelPeer &peer, const RootPolicy &polic
     const auto expiry = now + policy_.lifetime;
     std::scoped_lock const lock{mutex_};
     prune_expired(now);
+    const auto active = active_leases_.find(lease.route_id.value);
+    if (active == active_leases_.end() || !same_lease(active->second, lease)) {
+        return std::unexpected{Error::denied};
+    }
     const bool nonce_already_pending = std::ranges::any_of(pending_, [&nonce](const auto &entry) {
         return entry.second.preflight.target_nonce.value == nonce->value;
     });
@@ -134,7 +209,8 @@ auto OriginPreflightState::issue(const KernelPeer &peer, const RootPolicy &polic
     }
     const OriginPreflight preflight{
         .request_id = request_id,
-        .route_id = route_id,
+        .route_id = lease.route_id,
+        .lease = lease,
         .target_nonce = *nonce,
         .relay_peer = peer.process(),
         .relay_cgroup = peer.cgroup_identity(),
@@ -159,6 +235,10 @@ auto OriginPreflightState::claim(const KernelPeer &peer, const RootPolicy &polic
         !nonzero(attestation.target_nonce.value) || !policy_matches(policy, policy_)) {
         return std::unexpected{Error::denied};
     }
+    const auto scope = classify_remote_scope(peer, attestation.route_id);
+    if (!scope.has_value()) {
+        return std::unexpected{scope.error()};
+    }
     Pending pending{};
     {
         std::scoped_lock const lock{mutex_};
@@ -169,6 +249,12 @@ auto OriginPreflightState::claim(const KernelPeer &peer, const RootPolicy &polic
             found->second.preflight.route_id.value != attestation.route_id.value ||
             found->second.preflight.target_nonce.value != attestation.target_nonce.value ||
             !same_peer(peer, found->second.preflight)) {
+            return std::unexpected{Error::denied};
+        }
+        const auto active = active_leases_.find(found->second.preflight.route_id.value);
+        if (active == active_leases_.end() ||
+            !same_lease(active->second, found->second.preflight.lease) ||
+            scope->cgroup_identity != found->second.preflight.lease.cgroup_identity) {
             return std::unexpected{Error::denied};
         }
         pending = found->second;
@@ -194,6 +280,11 @@ auto OriginPreflightState::claim(const KernelPeer &peer, const RootPolicy &polic
             !same_peer(peer, found->second.preflight)) {
             return std::unexpected{Error::denied};
         }
+        const auto active = active_leases_.find(found->second.preflight.route_id.value);
+        if (active == active_leases_.end() ||
+            !same_lease(active->second, found->second.preflight.lease)) {
+            return std::unexpected{Error::denied};
+        }
         pending_.erase(found);
     }
     return VerifiedOriginPreflight{
@@ -203,12 +294,18 @@ auto OriginPreflightState::claim(const KernelPeer &peer, const RootPolicy &polic
     };
 }
 
-auto OriginPreflightState::close_route(const RouteId &route_id) -> void {
+auto OriginPreflightState::close_route(const OriginPreflightLease &lease) -> Result<void> {
     std::scoped_lock const lock{mutex_};
     prune_expired(clock_.now());
-    std::erase_if(pending_, [&route_id](const auto &entry) {
-        return entry.second.preflight.route_id.value == route_id.value;
+    const auto active = active_leases_.find(lease.route_id.value);
+    if (active == active_leases_.end() || !same_lease(active->second, lease)) {
+        return std::unexpected{Error::denied};
+    }
+    std::erase_if(pending_, [&lease](const auto &entry) {
+        return same_lease(entry.second.preflight.lease, lease);
     });
+    active_leases_.erase(active);
+    return {};
 }
 
 } // namespace omarchy::privilege

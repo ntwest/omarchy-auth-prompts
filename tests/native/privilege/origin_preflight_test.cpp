@@ -5,14 +5,18 @@
 
 #include <array>
 #include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
 #include <fcntl.h>
 #include <iostream>
+#include <mutex>
+#include <optional>
 #include <string_view>
 #include <sys/socket.h>
 #include <sys/wait.h>
+#include <thread>
 #include <unistd.h>
 #include <utility>
 
@@ -203,6 +207,68 @@ class FixtureVerifier final : public privilege::OriginAttestationVerifier {
     bool accept{true};
 };
 
+class FixturePeerClassifier final : public privilege::OriginPreflightPeerClassifier {
+  public:
+    [[nodiscard]] auto classify(const privilege::KernelPeer &peer)
+        -> privilege::Result<privilege::OriginPreflightPeerClassification> override {
+        ++calls;
+        return privilege::OriginPreflightPeerClassification{
+            .disposition = disposition,
+            .route_id = classified_route,
+            .cgroup_identity = cgroup_identity.value_or(peer.cgroup_identity()),
+        };
+    }
+
+    privilege::ScopeDisposition disposition{privilege::ScopeDisposition::remote};
+    std::optional<privilege::RouteId> classified_route{route(std::byte{1})};
+    std::optional<privilege::CgroupIdentity> cgroup_identity;
+    unsigned int calls{};
+};
+
+class BlockingPeerClassifier final : public privilege::OriginPreflightPeerClassifier {
+  public:
+    [[nodiscard]] auto classify(const privilege::KernelPeer &peer)
+        -> privilege::Result<privilege::OriginPreflightPeerClassification> override {
+        std::unique_lock lock{mutex_};
+        ++calls_;
+        if (calls_ == 1U) {
+            return classification_for(peer);
+        }
+        entered_ = true;
+        ready_.notify_one();
+        released_.wait(lock, [this] { return released_to_issue_; });
+        return classification_for(peer);
+    }
+
+    auto wait_until_issue_classifies() -> void {
+        std::unique_lock lock{mutex_};
+        ready_.wait(lock, [this] { return entered_; });
+    }
+
+    auto release_issue() -> void {
+        const std::scoped_lock lock{mutex_};
+        released_to_issue_ = true;
+        released_.notify_one();
+    }
+
+  private:
+    [[nodiscard]] static auto classification_for(const privilege::KernelPeer &peer)
+        -> privilege::OriginPreflightPeerClassification {
+        return {
+            .disposition = privilege::ScopeDisposition::remote,
+            .route_id = route(std::byte{1}),
+            .cgroup_identity = peer.cgroup_identity(),
+        };
+    }
+
+    unsigned int calls_{};
+    std::condition_variable ready_;
+    std::condition_variable released_;
+    bool entered_{};
+    bool released_to_issue_{};
+    std::mutex mutex_;
+};
+
 [[nodiscard]] auto check(const bool condition, const std::string_view name) -> bool {
     if (!condition) {
         std::cerr << "failed: " << name << '\n';
@@ -235,18 +301,24 @@ class FixtureVerifier final : public privilege::OriginAttestationVerifier {
     }
     const FixtureClock clock;
     const FixtureVerifier verifier;
+    FixturePeerClassifier classifier;
     const privilege::OriginPreflightPolicy preflight_policy{
         .target_boot_identity = policy->boot_identity(),
         .policy_generation = 7U,
         .lifetime = std::chrono::seconds{10},
         .maximum_pending = 2U,
     };
-    const auto state = privilege::OriginPreflightState::create(preflight_policy, clock, verifier);
+    const auto state =
+        privilege::OriginPreflightState::create(preflight_policy, clock, verifier, classifier);
     if (!state.has_value()) {
         return false;
     }
-    const auto issued = (*state)->issue(*peer, *policy, id(std::byte{1}), route(std::byte{1}),
-                                        digest(std::byte{9}));
+    const auto lease = (*state)->activate_route(*peer, *policy, route(std::byte{1}));
+    if (!lease.has_value()) {
+        return false;
+    }
+    const auto issued =
+        (*state)->issue(*peer, *policy, id(std::byte{1}), *lease, digest(std::byte{9}));
     if (!issued.has_value()) {
         return false;
     }
@@ -277,13 +349,15 @@ class FixtureVerifier final : public privilege::OriginAttestationVerifier {
     }
     FixtureClock clock;
     const FixtureVerifier verifier;
+    FixturePeerClassifier classifier;
     const privilege::OriginPreflightPolicy preflight_policy{
         .target_boot_identity = policy->boot_identity(),
         .policy_generation = 7U,
         .lifetime = std::chrono::seconds{5},
         .maximum_pending = 2U,
     };
-    const auto state = privilege::OriginPreflightState::create(preflight_policy, clock, verifier);
+    const auto state =
+        privilege::OriginPreflightState::create(preflight_policy, clock, verifier, classifier);
     if (!state.has_value()) {
         return false;
     }
@@ -292,15 +366,19 @@ class FixtureVerifier final : public privilege::OriginAttestationVerifier {
         .pid = 123,
         .start_identity = 456U,
     };
-    const auto first = (*state)->issue(*peer, *policy, id(std::byte{1}), route(std::byte{1}),
-                                       digest(std::byte{9}));
+    const auto lease = (*state)->activate_route(*peer, *policy, route(std::byte{1}));
+    if (!lease.has_value()) {
+        return false;
+    }
+    const auto first =
+        (*state)->issue(*peer, *policy, id(std::byte{1}), *lease, digest(std::byte{9}));
     if (!first.has_value()) {
         return false;
     }
-    const auto second_pending = (*state)->issue(*peer, *policy, id(std::byte{2}),
-                                                route(std::byte{1}), digest(std::byte{9}));
-    const auto over_capacity = (*state)->issue(*peer, *policy, id(std::byte{3}),
-                                               route(std::byte{1}), digest(std::byte{9}));
+    const auto second_pending =
+        (*state)->issue(*peer, *policy, id(std::byte{2}), *lease, digest(std::byte{9}));
+    const auto over_capacity =
+        (*state)->issue(*peer, *policy, id(std::byte{3}), *lease, digest(std::byte{9}));
     if (!second_pending.has_value()) {
         return false;
     }
@@ -320,12 +398,12 @@ class FixtureVerifier final : public privilege::OriginAttestationVerifier {
     const auto drift = (*state)->claim(*peer, *drifted, attestation_for(*first, caller));
     clock.current += std::chrono::seconds{5};
     const auto expired = (*state)->claim(*peer, *policy, attestation_for(*first, caller));
-    const auto second = (*state)->issue(*peer, *policy, id(std::byte{2}), route(std::byte{1}),
-                                        digest(std::byte{9}));
+    const auto second =
+        (*state)->issue(*peer, *policy, id(std::byte{2}), *lease, digest(std::byte{9}));
     if (!second.has_value()) {
         return false;
     }
-    (*state)->close_route(route(std::byte{1}));
+    const auto closed_route = (*state)->close_route(*lease);
     const auto closed = (*state)->claim(*peer, *policy, attestation_for(*second, caller));
     return check(!wrong_digest.has_value(), "changed invocation digest refused") &&
            check(!wrong_caller.has_value(), "changed original caller refused") &&
@@ -335,12 +413,139 @@ class FixtureVerifier final : public privilege::OriginAttestationVerifier {
            check(!wrong_peer.has_value(), "different live peer refused") &&
            check(!drift.has_value(), "policy generation drift refused") &&
            check(!expired.has_value(), "expired preflight refused") &&
+           check(closed_route.has_value(), "active route closes") &&
            check(!closed.has_value(), "route close retires preflights") &&
            check(verifier.calls == 2U, "only complete mismatches reached verifier");
+}
+
+[[nodiscard]] auto test_remote_scope_and_lease_activation_refuse() -> bool {
+    const auto peer = local_peer();
+    if (!peer.has_value()) {
+        return false;
+    }
+    const auto policy = policy_for(peer->process().uid, 7U);
+    if (!policy.has_value()) {
+        return false;
+    }
+    const FixtureClock clock;
+    const FixtureVerifier verifier;
+    FixturePeerClassifier classifier;
+    const privilege::OriginPreflightPolicy preflight_policy{
+        .target_boot_identity = policy->boot_identity(),
+        .policy_generation = 7U,
+        .lifetime = std::chrono::seconds{10},
+        .maximum_pending = 2U,
+    };
+    const auto state =
+        privilege::OriginPreflightState::create(preflight_policy, clock, verifier, classifier);
+    if (!state.has_value()) {
+        return false;
+    }
+    classifier.disposition = privilege::ScopeDisposition::local;
+    classifier.classified_route.reset();
+    const auto local = (*state)->activate_route(*peer, *policy, route(std::byte{1}));
+    classifier.disposition = privilege::ScopeDisposition::remote;
+    classifier.classified_route = route(std::byte{2});
+    const auto wrong_route = (*state)->activate_route(*peer, *policy, route(std::byte{1}));
+    classifier.classified_route = route(std::byte{1});
+    classifier.cgroup_identity = peer->cgroup_identity() + 1U;
+    const auto wrong_cgroup = (*state)->activate_route(*peer, *policy, route(std::byte{1}));
+    classifier.cgroup_identity.reset();
+    const auto first = (*state)->activate_route(*peer, *policy, route(std::byte{1}));
+    if (!first.has_value()) {
+        return false;
+    }
+    classifier.disposition = privilege::ScopeDisposition::local;
+    classifier.classified_route.reset();
+    const auto local_issue =
+        (*state)->issue(*peer, *policy, id(std::byte{1}), *first, digest(std::byte{9}));
+    classifier.disposition = privilege::ScopeDisposition::remote;
+    classifier.classified_route = route(std::byte{2});
+    const auto wrong_route_issue =
+        (*state)->issue(*peer, *policy, id(std::byte{1}), *first, digest(std::byte{9}));
+    classifier.classified_route = route(std::byte{1});
+    classifier.cgroup_identity = peer->cgroup_identity() + 1U;
+    const auto wrong_cgroup_issue =
+        (*state)->issue(*peer, *policy, id(std::byte{1}), *first, digest(std::byte{9}));
+    classifier.cgroup_identity.reset();
+    const auto pending =
+        (*state)->issue(*peer, *policy, id(std::byte{1}), *first, digest(std::byte{9}));
+    if (!pending.has_value()) {
+        return false;
+    }
+    const auto closed = (*state)->close_route(*first);
+    const auto reopened = (*state)->activate_route(*peer, *policy, route(std::byte{1}));
+    if (!reopened.has_value()) {
+        return false;
+    }
+    const auto stale_close = (*state)->close_route(*first);
+    const auto stale_issue =
+        (*state)->issue(*peer, *policy, id(std::byte{2}), *first, digest(std::byte{9}));
+    const auto new_issue =
+        (*state)->issue(*peer, *policy, id(std::byte{2}), *reopened, digest(std::byte{9}));
+    return check(!local.has_value(), "local peer cannot activate a remote preflight lease") &&
+           check(!wrong_route.has_value(), "wrong remote route cannot activate a lease") &&
+           check(!wrong_cgroup.has_value(), "classifier cgroup must match the live peer") &&
+           check(!local_issue.has_value(), "local peer cannot issue a remote preflight") &&
+           check(!wrong_route_issue.has_value(), "wrong route cannot issue a preflight") &&
+           check(!wrong_cgroup_issue.has_value(), "wrong cgroup cannot issue a preflight") &&
+           check(closed.has_value(), "active lease closes") &&
+           check(reopened->generation != first->generation, "reopen receives a new generation") &&
+           check(!stale_close.has_value(), "stale close cannot affect a reopened route") &&
+           check(!stale_issue.has_value(), "closed lease cannot issue a preflight") &&
+           check(new_issue.has_value(), "explicitly reopened lease can issue a preflight");
+}
+
+[[nodiscard]] auto test_close_serializes_against_issue() -> bool {
+    const auto peer = local_peer();
+    if (!peer.has_value()) {
+        return false;
+    }
+    const auto policy = policy_for(peer->process().uid, 7U);
+    if (!policy.has_value()) {
+        return false;
+    }
+    const FixtureClock clock;
+    const FixtureVerifier verifier;
+    BlockingPeerClassifier classifier;
+    const privilege::OriginPreflightPolicy preflight_policy{
+        .target_boot_identity = policy->boot_identity(),
+        .policy_generation = 7U,
+        .lifetime = std::chrono::seconds{10},
+        .maximum_pending = 2U,
+    };
+    const auto state =
+        privilege::OriginPreflightState::create(preflight_policy, clock, verifier, classifier);
+    if (!state.has_value()) {
+        return false;
+    }
+    const auto lease = (*state)->activate_route(*peer, *policy, route(std::byte{1}));
+    if (!lease.has_value()) {
+        return false;
+    }
+    std::optional<privilege::Result<privilege::OriginPreflight>> issue_result;
+    std::thread issuer{[state_pointer = state->get(), peer_pointer = &*peer,
+                        policy_pointer = &*policy, lease_pointer = &*lease,
+                        result_pointer = &issue_result] {
+        result_pointer->emplace(state_pointer->issue(*peer_pointer, *policy_pointer,
+                                                     id(std::byte{1}), *lease_pointer,
+                                                     digest(std::byte{9})));
+    }};
+    classifier.wait_until_issue_classifies();
+    const auto closed = (*state)->close_route(*lease);
+    classifier.release_issue();
+    issuer.join();
+    return check(closed.has_value(), "close accepts the active lease") &&
+           check(issue_result.has_value() && !issue_result->has_value(),
+                 "close prevents an issue already waiting to enter state");
 }
 
 } // namespace
 
 auto main() -> int {
-    return test_claim_is_one_use_and_bound() && test_mismatches_expiry_and_close_refuse() ? 0 : 1;
+    return test_claim_is_one_use_and_bound() && test_mismatches_expiry_and_close_refuse() &&
+                   test_remote_scope_and_lease_activation_refuse() &&
+                   test_close_serializes_against_issue()
+               ? 0
+               : 1;
 }

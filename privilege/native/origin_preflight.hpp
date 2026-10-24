@@ -7,9 +7,11 @@
 #include <array>
 #include <chrono>
 #include <cstddef>
+#include <cstdint>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 
 namespace omarchy::privilege {
 
@@ -45,6 +47,28 @@ class NativeOriginAttestationVerifier final : public OriginAttestationVerifier {
         -> Result<void> override;
 };
 
+// classify_caller() verifies that a live peer is in a root-owned remote scope and that its
+// cgroup belongs to that scope. The cgroup is repeated here so state can reject a classifier
+// result that is not for this exact peer.
+struct OriginPreflightPeerClassification final {
+    ScopeDisposition disposition{ScopeDisposition::refuse};
+    std::optional<RouteId> route_id;
+    CgroupIdentity cgroup_identity{};
+};
+
+class OriginPreflightPeerClassifier {
+  public:
+    virtual ~OriginPreflightPeerClassifier() = default;
+    [[nodiscard]] virtual auto classify(const KernelPeer &peer)
+        -> Result<OriginPreflightPeerClassification> = 0;
+};
+
+class NativeOriginPreflightPeerClassifier final : public OriginPreflightPeerClassifier {
+  public:
+    [[nodiscard]] auto classify(const KernelPeer &peer)
+        -> Result<OriginPreflightPeerClassification> override;
+};
+
 struct OriginPreflightPolicy final {
     BootIdentity target_boot_identity;
     PolicyGeneration policy_generation{};
@@ -52,11 +76,20 @@ struct OriginPreflightPolicy final {
     std::size_t maximum_pending{};
 };
 
+// A root-side route activation binds preflights to one remote scope cgroup. Generation changes
+// on each explicit activation, so a close for an old lease cannot revoke a later reopen.
+struct OriginPreflightLease final {
+    RouteId route_id;
+    CgroupIdentity cgroup_identity{};
+    std::uint64_t generation{};
+};
+
 // This record is issued before an OwnedJob or RequestOwner exists. It binds the target nonce to
 // the exact current peer and cgroup, rather than to an untrusted relay identity.
 struct OriginPreflight final {
     RequestId request_id;
     RouteId route_id;
+    OriginPreflightLease lease;
     Nonce target_nonce;
     ProcessIdentity relay_peer;
     CgroupIdentity relay_cgroup{};
@@ -82,14 +115,15 @@ class OriginPreflightState final {
     };
 
   public:
-    [[nodiscard]] static auto create(OriginPreflightPolicy policy,
-                                     const OriginPreflightClock &clock,
-                                     const OriginAttestationVerifier &verifier)
+    [[nodiscard]] static auto
+    create(OriginPreflightPolicy policy, const OriginPreflightClock &clock,
+           const OriginAttestationVerifier &verifier, OriginPreflightPeerClassifier &classifier)
         -> Result<std::unique_ptr<OriginPreflightState>>;
 
     // Public only for std::make_unique; ConstructionToken confines construction to create().
     OriginPreflightState(OriginPreflightPolicy policy, const OriginPreflightClock &clock,
-                         const OriginAttestationVerifier &verifier, ConstructionToken) noexcept;
+                         const OriginAttestationVerifier &verifier,
+                         OriginPreflightPeerClassifier &classifier, ConstructionToken) noexcept;
 
     OriginPreflightState(const OriginPreflightState &) = delete;
     auto operator=(const OriginPreflightState &) -> OriginPreflightState & = delete;
@@ -97,8 +131,12 @@ class OriginPreflightState final {
     auto operator=(OriginPreflightState &&) -> OriginPreflightState & = delete;
     ~OriginPreflightState() = default;
 
+    // Explicit activation revokes any former lease for this route before allowing a reopen.
+    [[nodiscard]] auto activate_route(const KernelPeer &peer, const RootPolicy &policy,
+                                      const RouteId &route_id) -> Result<OriginPreflightLease>;
+
     [[nodiscard]] auto issue(const KernelPeer &peer, const RootPolicy &policy,
-                             const RequestId &request_id, const RouteId &route_id,
+                             const RequestId &request_id, const OriginPreflightLease &lease,
                              const ChallengeDigest &invocation_digest) -> Result<OriginPreflight>;
 
     // Verify against the current root policy, then atomically remove the matching preflight. A
@@ -107,8 +145,9 @@ class OriginPreflightState final {
                              const OriginAttestation &attestation)
         -> Result<VerifiedOriginPreflight>;
 
-    // A route close is terminal for every issued nonce on that route.
-    auto close_route(const RouteId &route_id) -> void;
+    // A route close is terminal for this exact lease. An explicit later activation receives a
+    // different generation and is not affected by a stale close call.
+    [[nodiscard]] auto close_route(const OriginPreflightLease &lease) -> Result<void>;
 
   private:
     struct Pending final {
@@ -118,12 +157,19 @@ class OriginPreflightState final {
     };
 
     auto prune_expired(std::chrono::steady_clock::time_point now) -> void;
+    [[nodiscard]] auto classify_remote_scope(const KernelPeer &peer, const RouteId &route_id)
+        -> Result<OriginPreflightPeerClassification>;
+    [[nodiscard]] static auto same_lease(const OriginPreflightLease &left,
+                                         const OriginPreflightLease &right) noexcept -> bool;
 
     OriginPreflightPolicy policy_;
     const OriginPreflightClock &clock_;
     const OriginAttestationVerifier &verifier_;
+    OriginPreflightPeerClassifier &classifier_;
     std::mutex mutex_;
     std::map<std::array<std::byte, 16>, Pending> pending_;
+    std::map<std::array<std::byte, 16>, OriginPreflightLease> active_leases_;
+    std::uint64_t next_lease_generation_{1U};
 };
 
 } // namespace omarchy::privilege
