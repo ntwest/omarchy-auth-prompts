@@ -209,6 +209,8 @@ The target keeps bounded, root-owned outcome records sufficient to recover commi
 
 `status` retrieves the target-authenticated result through the selected transport without resubmitting the invocation. A lost response or unavailable status record is an unknown outcome, never a confirmed `not-started` result. Neither clients nor reconnect logic automatically retry an invocation with an unknown or committed outcome.
 
+Another `ntw` process on the same enrolled requester machine may retrieve the result after the original command or shell exits, using the full request ID. The requester broker checks the new process's kernel credentials and local scope against its durable submission record and enrollment. It signs a recovery proof with its enrolled machine identity. The target checks that proof against the pinned requester broker and returns a signed result. The client verifies the target signature against its enrolled pin and matches the request ID, route, nonce, and challenge digest. A failed check leaves the outcome unknown. Possessing the request ID on another machine or account does not grant recovery.
+
 ## Share the layout and distinguish the approval type
 
 SSH and remote privilege approvals use the same visual order and spacing. Local privilege retains its existing accent, SSH retains its current accent, and remote privilege gets a third configurable accent, initially amber. Theme overrides must keep text legible and the three types distinguishable. Headings and text carry the distinction without relying on colour.
