@@ -2312,7 +2312,22 @@ auto broker_admission_matrix(const privilege::AuthorityInstance &instance, privi
     const auto second_origin = signed_origin_attestation(*(*broker), *policy, received->second,
                                                          *invocation, random_id(), identity);
     if (!accepted.has_value()) {
-        std::cerr << "admission first prepare error=" << static_cast<int>(accepted.error()) << '\n';
+        const auto classification = privilege::classify_caller(received->second);
+        const auto context = (*launcher)->matches_admission_context(instance, route, identity);
+        const auto scope_valid = privilege::verify_scope(*leased_scope);
+        const auto instance_valid = privilege::verify_instance(instance);
+        std::cerr << "admission first prepare error=" << static_cast<int>(accepted.error())
+                  << " wrong_route_refused=" << wrong_route_refused
+                  << " wrong_uid_refused=" << wrong_uid_refused
+                  << " wrong_cgroup_refused=" << wrong_cgroup_refused
+                  << " classified=" << classification.has_value()
+                  << " peer_descriptors=" << received->second.transferred_descriptor_count()
+                  << " peer_uid=" << received->second.process().uid
+                  << " scope_uid=" << leased_scope->launcher.uid
+                  << " peer_cgroup=" << received->second.cgroup_identity()
+                  << " scope_cgroup=" << leased_scope->cgroup_identity
+                  << " context=" << context.has_value() << " scope=" << scope_valid.has_value()
+                  << " instance=" << instance_valid.has_value() << '\n';
         return failed("first_accepted");
     }
     if (!second_origin.has_value()) {
