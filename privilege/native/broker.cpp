@@ -23,6 +23,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <sys/poll.h>
@@ -1233,6 +1234,21 @@ namespace {
            policy.boot_identity().value == instance.broker_boot_identity.value &&
            policy.policy_generation() == instance.policy_generation;
 }
+
+[[nodiscard]] auto find_launcher(const std::span<const BrokerLauncherBinding> launchers,
+                                 const RouteId &route_id) noexcept -> Launcher * {
+    Launcher *result{};
+    for (const BrokerLauncherBinding &binding : launchers) {
+        if (binding.route_id.value != route_id.value) {
+            continue;
+        }
+        if (result != nullptr) {
+            return nullptr;
+        }
+        result = &binding.launcher;
+    }
+    return result;
+}
 } // namespace
 
 Broker::Broker(RootPolicy policy) noexcept : policy_{std::move(policy)} {}
@@ -1248,6 +1264,47 @@ auto Broker::discard_expired(const std::chrono::steady_clock::time_point now) ->
     std::erase_if(leases_, [now](const auto &entry) {
         return entry.second.deadline <= now && !entry.second.scope.has_value();
     });
+}
+
+auto Broker::retire_pending(const std::span<const BrokerLauncherBinding> launchers,
+                            const AuthorityInstance &instance,
+                            const std::chrono::steady_clock::time_point now) -> Result<void> {
+    for (auto pending = pending_requests_.begin(); pending != pending_requests_.end();) {
+        const RequestId request_id{.value = pending->first};
+        const auto *const enrollment = policy_.find_route(pending->second.scope.route_id);
+        Launcher *const launcher = find_launcher(launchers, pending->second.scope.route_id);
+        if (enrollment == nullptr || launcher == nullptr ||
+            !launcher
+                 ->matches_admission_context(instance, enrollment->route,
+                                             enrollment->requester_broker)
+                 .has_value()) {
+            return std::unexpected{Error::denied};
+        }
+        const auto deadline = launcher->target_deadline(request_id);
+        if (!deadline.has_value()) {
+            pending = pending_requests_.erase(pending);
+            continue;
+        }
+        const auto outcome = launcher->query_outcome(request_id);
+        const bool terminal =
+            outcome.has_value() && (std::holds_alternative<NotStarted>(outcome->outcome) ||
+                                    std::holds_alternative<Finished>(outcome->outcome));
+        if (terminal) {
+            pending = pending_requests_.erase(pending);
+            continue;
+        }
+        if (now >= *deadline || !verify_scope(pending->second.scope).has_value()) {
+            const auto cancelled = launcher->cancel_job(request_id);
+            const bool cancelled_before_commit =
+                cancelled.has_value() && std::holds_alternative<NotStarted>(cancelled->outcome);
+            if (cancelled_before_commit) {
+                pending = pending_requests_.erase(pending);
+                continue;
+            }
+        }
+        ++pending;
+    }
+    return {};
 }
 
 auto Broker::open(KernelPeer &peer, const OpenRequest &request) -> Result<Response> {
@@ -1360,37 +1417,46 @@ auto Broker::list(const KernelPeer &peer) -> Result<Response> {
 }
 
 auto Broker::prepare_internal(KernelPeer &peer, const PrepareRequest &request,
-                              const AuthorityInstance &instance, Launcher &launcher)
+                              const AuthorityInstance &instance,
+                              const std::span<const BrokerLauncherBinding> launchers)
     -> Result<OwnedJob> {
     const auto current = std::chrono::steady_clock::now();
     const auto classification = classify_caller(peer);
     if (peer.pidfd() < 0 || peer.transferred_descriptor_count() != 0U ||
         !classification.has_value() || classification->disposition != ScopeDisposition::remote ||
         !classification->route_id.has_value() || !nonzero_id(request.request_id) ||
-        !verify_instance(instance).has_value() || !policy_matches_authority(policy_, instance) ||
-        !launcher.matches_authority(instance).has_value()) {
+        !verify_instance(instance).has_value() || !policy_matches_authority(policy_, instance)) {
         return std::unexpected{Error::denied};
     }
     const RouteId classified_route = classification->route_id.value_or(RouteId{});
 
     std::scoped_lock const guard{mutex_};
     discard_expired(current);
+    const auto retired = retire_pending(launchers, instance, current);
+    if (!retired.has_value()) {
+        return std::unexpected{retired.error()};
+    }
     const auto lease = leases_.find(classified_route.value);
     const auto *const enrollment = policy_.find_route(classified_route);
+    Launcher *const launcher = find_launcher(launchers, classified_route);
     if (lease == leases_.end() || enrollment == nullptr || !lease->second.scope.has_value() ||
-        lease->second.deadline <= current || lease->second.scope->state != ScopeState::active ||
+        launcher == nullptr || lease->second.deadline <= current ||
+        lease->second.scope->state != ScopeState::active ||
         lease->second.scope->route_id.value != classified_route.value ||
         lease->second.scope->cgroup_identity != peer.cgroup_identity() ||
         !route_enrollment_allows(*enrollment, peer.process().uid,
                                  lease->second.route.selected_key) ||
         !verify_scope(*lease->second.scope).has_value() ||
-        pending_request_uids_.contains(request.request_id.value)) {
+        !launcher
+             ->matches_admission_context(instance, enrollment->route, enrollment->requester_broker)
+             .has_value() ||
+        pending_requests_.contains(request.request_id.value)) {
         return std::unexpected{Error::denied};
     }
     const Scope scope = lease->second.scope.value_or(Scope{});
     const auto pending_for_uid =
-        std::ranges::count_if(pending_request_uids_, [&peer](const auto &entry) {
-            return entry.second == peer.process().uid;
+        std::ranges::count_if(pending_requests_, [&peer](const auto &entry) {
+            return entry.second.caller_uid == peer.process().uid;
         });
     if (std::cmp_greater_equal(pending_for_uid, policy_.limits().maximum_pending_jobs_per_uid)) {
         return std::unexpected{Error::denied};
@@ -1406,12 +1472,13 @@ auto Broker::prepare_internal(KernelPeer &peer, const PrepareRequest &request,
             .original_caller = peer.process(),
         },
     };
-    auto job = launcher.prepare_job(request.invocation, scope, request.request_id, owner);
+    auto job = launcher->prepare_job(request.invocation, scope, request.request_id, owner);
     if (!job.has_value()) {
         return std::unexpected{job.error()};
     }
-    const auto [unused, inserted] =
-        pending_request_uids_.emplace(request.request_id.value, peer.process().uid);
+    const auto [unused, inserted] = pending_requests_.emplace(
+        request.request_id.value,
+        PendingAdmission{.caller_uid = peer.process().uid, .scope = scope});
     if (!inserted) {
         return std::unexpected{Error::unavailable};
     }

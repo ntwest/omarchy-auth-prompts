@@ -137,6 +137,16 @@ auto same_authority_instance(const AuthorityInstance &left, const AuthorityInsta
            left.policy_snapshot_inode == right.policy_snapshot_inode;
 }
 
+auto same_route(const Route &left, const Route &right) -> bool {
+    return left.id.value == right.id.value && left.profile.value == right.profile.value &&
+           left.requester.pinned_key == right.requester.pinned_key &&
+           left.target.pinned_key == right.target.pinned_key &&
+           left.seat.pinned_key == right.seat.pinned_key &&
+           left.selected_key.value == right.selected_key.value &&
+           left.policy_generation == right.policy_generation &&
+           left.remaining_lifetime == right.remaining_lifetime;
+}
+
 auto precommit_sources_live(const JobRecord &record, const LauncherOptions &options) -> bool {
     if (!record.precommit_sources.has_value()) {
         return options.controller_requirement ==
@@ -1110,9 +1120,12 @@ auto Launcher::prepare_job(const Invocation &invocation, const Scope &scope,
     };
 }
 
-auto Launcher::matches_authority(const AuthorityInstance &instance) const -> Result<void> {
+auto Launcher::matches_admission_context(const AuthorityInstance &instance, const Route &route,
+                                         const MachineIdentity &requester_broker) const
+    -> Result<void> {
     if (!verify_instance(instance).has_value() || !verify_instance(impl_->instance).has_value() ||
-        !same_authority_instance(instance, impl_->instance)) {
+        !same_authority_instance(instance, impl_->instance) || !same_route(route, impl_->route) ||
+        requester_broker.pinned_key != impl_->requester_broker.pinned_key) {
         return std::unexpected{Error::denied};
     }
     return {};

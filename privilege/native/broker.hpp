@@ -11,12 +11,20 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <variant>
 #include <vector>
 
 namespace omarchy::privilege {
 
 class Launcher;
+
+// Borrowed only for a single broker admission call. The root service owns every Launcher for the
+// whole call, and this object deliberately stores no launcher pointer beyond that call.
+struct BrokerLauncherBinding final {
+    RouteId route_id;
+    Launcher &launcher;
+};
 
 enum class BrokerOperation : std::uint8_t {
     open,
@@ -172,13 +180,22 @@ class Broker final {
     [[nodiscard]] auto handle(KernelPeer &peer, const Request &request) -> Result<Response>;
 
     // This is a root-internal admission boundary, not an RPC operation. Its caller supplies the
-    // stock-polkit authority snapshot and launcher retained by the root service bootstrap.
+    // stock-polkit authority snapshot and every route launcher retained by root bootstrap.
     [[nodiscard]] auto prepare_internal(KernelPeer &peer, const PrepareRequest &request,
-                                        const AuthorityInstance &instance, Launcher &launcher)
+                                        const AuthorityInstance &instance,
+                                        std::span<const BrokerLauncherBinding> launchers)
         -> Result<OwnedJob>;
 
   private:
+    struct PendingAdmission final {
+        UserId caller_uid{};
+        Scope scope;
+    };
+
     auto discard_expired(std::chrono::steady_clock::time_point now) -> void;
+    [[nodiscard]] auto retire_pending(std::span<const BrokerLauncherBinding> launchers,
+                                      const AuthorityInstance &instance,
+                                      std::chrono::steady_clock::time_point now) -> Result<void>;
     [[nodiscard]] auto open(KernelPeer &peer, const OpenRequest &request) -> Result<Response>;
     [[nodiscard]] auto launch(KernelPeer &peer, const LaunchRequest &request) -> Result<Response>;
     [[nodiscard]] auto close(KernelPeer &peer, const CloseRequest &request) -> Result<Response>;
@@ -187,7 +204,7 @@ class Broker final {
     RootPolicy policy_;
     std::mutex mutex_;
     std::map<std::array<std::byte, 16>, RouteLease> leases_;
-    std::map<std::array<std::byte, 16>, UserId> pending_request_uids_;
+    std::map<std::array<std::byte, 16>, PendingAdmission> pending_requests_;
 };
 
 struct OriginAttestation final {

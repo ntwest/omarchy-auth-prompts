@@ -17,7 +17,9 @@
 #include <fstream>
 #include <iostream>
 #include <iterator>
+#include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <sys/mount.h>
@@ -37,7 +39,7 @@ namespace privilege = omarchy::privilege;
 
 using InternalPrepare = privilege::Result<privilege::OwnedJob> (privilege::Broker::*)(
     privilege::KernelPeer &, const privilege::PrepareRequest &,
-    const privilege::AuthorityInstance &, privilege::Launcher &);
+    const privilege::AuthorityInstance &, std::span<const privilege::BrokerLauncherBinding>);
 static_assert(std::is_same_v<decltype(&privilege::Broker::prepare_internal), InternalPrepare>);
 
 namespace {
@@ -1206,6 +1208,23 @@ matches_signed_challenge(const privilege::Result<privilege::SignedChallenge> &si
     std::filesystem::remove_all(root, remove_error);
     return waited && status == 0 && !remove_error;
 }
+
+[[nodiscard]] auto internal_prepare_refuses_unverified_local_caller() -> bool {
+    const auto policy = privilege::RootPolicy::create(configuration());
+    auto broker = policy.has_value() ? privilege::Broker::create(*policy)
+                                     : privilege::Result<std::unique_ptr<privilege::Broker>>{
+                                           std::unexpected{privilege::Error::denied}};
+    auto peer = local_kernel_peer();
+    if (!broker.has_value() || !peer.has_value()) {
+        return false;
+    }
+    const privilege::PrepareRequest request{};
+    const privilege::AuthorityInstance authority{};
+    const std::span<const privilege::BrokerLauncherBinding> no_launchers;
+    const auto prepared = (*broker)->prepare_internal(*peer, request, authority, no_launchers);
+    return check(!prepared.has_value(),
+                 "internal prepare refuses a local peer without a verified scope and authority");
+}
 } // namespace
 
 auto main() -> int {
@@ -1216,6 +1235,7 @@ auto main() -> int {
                    broker_accepts_each_enrolled_key_for_each_route() &&
                    broker_reclaims_routes_and_refuses_privileged_operations() &&
                    broker_scope_launch_refuses_without_root_scope_environment() &&
+                   internal_prepare_refuses_unverified_local_caller() &&
                    target_challenge_signing_is_policy_bound() &&
                    target_challenge_signer_isolated_fixture()
                ? 0
