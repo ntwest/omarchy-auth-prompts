@@ -242,7 +242,8 @@ auto BrokerExecutorSupervisor::active_count() const noexcept -> std::size_t {
 
 auto BrokerExecutorSupervisor::spawn(const RequestId &request_id) -> Result<void> {
     const auto key = id_key(request_id);
-    if (impl_->jobs.contains(key) || active_count() >= impl_->maximum_workers) {
+    if (impl_->jobs.contains(key) || impl_->jobs.size() >= impl_->maximum_workers ||
+        active_count() >= impl_->maximum_workers) {
         return std::unexpected{Error::denied};
     }
     const auto [job_iterator, inserted] = impl_->jobs.try_emplace(key);
@@ -267,8 +268,8 @@ auto BrokerExecutorSupervisor::spawn(const RequestId &request_id) -> Result<void
         child_main(child.get());
     }
     child.reset();
-    if (spawned < 0 || spawned > std::numeric_limits<ProcessId>::max() ||
-        pidfd_storage.front() < 0) {
+    Descriptor pidfd{std::exchange(pidfd_storage.front(), -1)};
+    if (spawned < 0 || spawned > std::numeric_limits<ProcessId>::max() || !pidfd.valid()) {
         parent.reset();
         if (spawned > 0) {
             int ignored{};
@@ -278,15 +279,14 @@ auto BrokerExecutorSupervisor::spawn(const RequestId &request_id) -> Result<void
         return std::unexpected{Error::unavailable};
     }
     if (!set_nonblocking(parent.get())) {
-        (void)::syscall(SYS_pidfd_send_signal, pidfd_storage.front(), forced_termination_signal,
-                        nullptr, 0U);
+        (void)::syscall(SYS_pidfd_send_signal, pidfd.get(), forced_termination_signal, nullptr, 0U);
         int ignored{};
         (void)::waitpid(static_cast<int>(spawned), &ignored, 0);
         impl_->jobs.erase(job_iterator);
         return std::unexpected{Error::unavailable};
     }
     job_iterator->second.control = std::move(parent);
-    job_iterator->second.pidfd = Descriptor{pidfd_storage.front()};
+    job_iterator->second.pidfd = std::move(pidfd);
     job_iterator->second.child = static_cast<ProcessId>(spawned);
     return {};
 }
@@ -334,6 +334,16 @@ auto BrokerExecutorSupervisor::status(const RequestId &request_id) -> Result<Exe
     Impl::drain_notices(job);
     static_cast<void>(Impl::collect_exit(job));
     return job.status;
+}
+
+auto BrokerExecutorSupervisor::retire_after_outcome_persisted(const RequestId &request_id)
+    -> Result<void> {
+    const auto found = impl_->jobs.find(id_key(request_id));
+    if (found == impl_->jobs.end() || active_status(found->second.status)) {
+        return std::unexpected{Error::denied};
+    }
+    impl_->jobs.erase(found);
+    return {};
 }
 
 } // namespace omarchy::privilege

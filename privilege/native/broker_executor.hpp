@@ -39,6 +39,9 @@ class BrokerExecutorSupervisor final {
     // Terminate a worker that cannot acknowledge cancellation. This never uses a numeric PID.
     [[nodiscard]] auto terminate_unresponsive(const RequestId &request_id) -> Result<void>;
     [[nodiscard]] auto status(const RequestId &request_id) -> Result<ExecutorStatus>;
+    // Call only after the terminal status has been persisted durably. Retiring releases this
+    // supervisor's bounded request record and permits a later request with the same ID.
+    [[nodiscard]] auto retire_after_outcome_persisted(const RequestId &request_id) -> Result<void>;
     [[nodiscard]] auto active_count() const noexcept -> std::size_t;
 
   private:
