@@ -35,14 +35,11 @@ auto wipe(Bytes &value) noexcept -> void { std::ranges::fill(value, std::byte{})
 
 } // namespace
 
-auto SeatPopupAdmissionService::create(SeatPopupAdmissionPolicy policy,
-                                       SeatPopupRequestVerifier &request_verifier,
-                                       SeatPopupLockSource &lock_source, SeatPopupClock &clock,
-                                       SeatPopupNonceSource &nonces,
-                                       RootPopupReplyListener &reply_listener,
-                                       PopupAdmissionIssuer &issuer,
-                                       const PopupAdmissionKeyResolver &key_resolver)
-    -> Result<std::unique_ptr<SeatPopupAdmissionService>> {
+auto SeatPopupAdmissionService::create(
+    SeatPopupAdmissionPolicy policy, SeatPopupRequestVerifier &request_verifier,
+    SeatPopupLockSource &lock_source, SeatPopupClock &clock, SeatPopupNonceSource &nonces,
+    RootPopupReplyListener &reply_listener, PopupAdmissionIssuer &issuer,
+    PopupAdmissionKeyResolver &key_resolver) -> Result<std::unique_ptr<SeatPopupAdmissionService>> {
     if (policy.maximum_active == 0U || policy.maximum_tracked_requests == 0U ||
         policy.maximum_active > policy.maximum_tracked_requests ||
         policy.lifetime <= std::chrono::nanoseconds{} || policy.lifetime > maximum_lifetime) {
@@ -95,8 +92,8 @@ auto SeatPopupAdmissionService::admit(const SeatPopupAdmissionRequest &request)
     return *completed;
 }
 
-auto SeatPopupAdmissionService::valid_verified_request(
-    const SeatPopupAdmissionRequest &request, const VerifiedSeatPopupAdmission &verified) const
+auto SeatPopupAdmissionService::valid_verified_request(const SeatPopupAdmissionRequest &request,
+                                                       const VerifiedSeatPopupAdmission &verified)
     -> Result<void> {
     if (!is_nonzero(verified.request_id.value) ||
         verified.route_id.value != request.route_id.value || verified.request_key.empty() ||
@@ -191,9 +188,10 @@ auto SeatPopupAdmissionService::store_pending(const RequestId &request_id, Pendi
     {
         const std::scoped_lock lock{mutex_};
         expired = prune_expired_locked(now);
-        if (pending_.size() >= policy_.maximum_active ||
-            tracked_requests_.size() >= policy_.maximum_tracked_requests ||
-            !reservations_.contains(key)) {
+        if (!reservations_.contains(key) || reservations_.size() > policy_.maximum_active ||
+            pending_.size() > policy_.maximum_active - reservations_.size() ||
+            reservations_.size() > policy_.maximum_tracked_requests ||
+            tracked_requests_.size() > policy_.maximum_tracked_requests - reservations_.size()) {
             return std::unexpected{Error::unavailable};
         }
         const auto [tracked, tracked_inserted] = tracked_requests_.emplace(key, pending.deadline);
@@ -250,6 +248,8 @@ auto SeatPopupAdmissionService::claim_pin(const RequestId &request_id) -> Result
     }
     const auto key = request_key(request_id);
     Pending pending{};
+    std::unique_ptr<RootPopupReplyEndpoint> expired_endpoint;
+    bool expired{};
     {
         const std::scoped_lock lock{mutex_};
         const auto found = pending_.find(key);
@@ -257,11 +257,16 @@ auto SeatPopupAdmissionService::claim_pin(const RequestId &request_id) -> Result
             return std::unexpected{Error::denied};
         }
         if (clock_.now() >= found->second.deadline) {
+            expired_endpoint = std::move(found->second.endpoint);
             pending_.erase(found);
-            return std::unexpected{Error::expired};
+            expired = true;
+        } else {
+            pending = std::move(found->second);
+            pending_.erase(found);
         }
-        pending = std::move(found->second);
-        pending_.erase(found);
+    }
+    if (expired) {
+        return std::unexpected{Error::expired};
     }
     auto pin = pending.endpoint->receive_pin(request_id, pending.admission.admission.one_use_nonce,
                                              pending.deadline);
@@ -293,8 +298,10 @@ auto SeatPopupAdmissionService::reserve(const RequestId &request_id) -> Result<v
         const std::scoped_lock lock{mutex_};
         expired = prune_expired_locked(now);
         if (tracked_requests_.contains(key) || reservations_.contains(key) ||
-            pending_.size() >= policy_.maximum_active ||
-            tracked_requests_.size() >= policy_.maximum_tracked_requests) {
+            reservations_.size() >= policy_.maximum_active ||
+            pending_.size() >= policy_.maximum_active - reservations_.size() ||
+            reservations_.size() >= policy_.maximum_tracked_requests ||
+            tracked_requests_.size() >= policy_.maximum_tracked_requests - reservations_.size()) {
             return std::unexpected{Error::denied};
         }
         reservations_.insert(key);

@@ -3,14 +3,19 @@
 #include "popup_admission.hpp"
 #include "types.hpp"
 
+#include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <expected>
 #include <iostream>
 #include <memory>
-#include <ranges>
+#include <mutex>
+#include <optional>
 #include <string_view>
+#include <thread>
 #include <utility>
 
 namespace privilege = omarchy::privilege;
@@ -87,6 +92,10 @@ class FixtureVerifier final : public privilege::SeatPopupRequestVerifier {
         -> privilege::Result<privilege::VerifiedSeatPopupAdmission> override {
         ++calls;
         seen = value;
+        if (alternate.has_value() &&
+            std::ranges::equal(value.target_challenge_record, alternate_record)) {
+            return *alternate;
+        }
         if (result.has_value()) {
             return *result;
         }
@@ -94,6 +103,8 @@ class FixtureVerifier final : public privilege::SeatPopupRequestVerifier {
     }
 
     privilege::Result<privilege::VerifiedSeatPopupAdmission> result{verified()};
+    std::optional<privilege::VerifiedSeatPopupAdmission> alternate;
+    privilege::Bytes alternate_record;
     privilege::SeatPopupAdmissionRequest seen{};
     unsigned int calls{};
 };
@@ -115,7 +126,7 @@ class FixtureLock final : public privilege::SeatPopupLockSource {
 
 class FixtureKeyResolver final : public privilege::PopupAdmissionKeyResolver {
   public:
-    [[nodiscard]] auto resolve_displayed_key(const privilege::ByteView label) const
+    [[nodiscard]] auto resolve_displayed_key(const privilege::ByteView label)
         -> privilege::Result<privilege::HardwareKeyFingerprint> override {
         ++calls;
         if (!std::ranges::equal(label, bytes("0406"))) {
@@ -127,7 +138,7 @@ class FixtureKeyResolver final : public privilege::PopupAdmissionKeyResolver {
     privilege::HardwareKeyFingerprint result{
         .value = bytes("SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"),
     };
-    mutable unsigned int calls{};
+    unsigned int calls{};
 };
 
 class FixtureNonces final : public privilege::SeatPopupNonceSource {
@@ -142,10 +153,25 @@ class FixtureNonces final : public privilege::SeatPopupNonceSource {
     unsigned int calls{};
 };
 
+class EndpointDestructionCounter final {
+  public:
+    explicit EndpointDestructionCounter(std::atomic<unsigned int> &counter) noexcept
+        : counter_{counter} {}
+    ~EndpointDestructionCounter() { ++counter_; }
+    EndpointDestructionCounter(const EndpointDestructionCounter &) = delete;
+    auto operator=(const EndpointDestructionCounter &) -> EndpointDestructionCounter & = delete;
+    EndpointDestructionCounter(EndpointDestructionCounter &&) = delete;
+    auto operator=(EndpointDestructionCounter &&) -> EndpointDestructionCounter & = delete;
+
+  private:
+    std::atomic<unsigned int> &counter_;
+};
+
 class FixtureEndpoint final : public privilege::RootPopupReplyEndpoint {
   public:
-    explicit FixtureEndpoint(privilege::RootPopupReplyIdentity identity)
-        : identity_{std::move(identity)} {}
+    explicit FixtureEndpoint(privilege::RootPopupReplyIdentity identity,
+                             std::atomic<unsigned int> &destructions)
+        : identity_{std::move(identity)}, destruction_counter_{destructions} {}
 
     [[nodiscard]] auto identity() const -> const privilege::RootPopupReplyIdentity & override {
         return identity_;
@@ -165,6 +191,7 @@ class FixtureEndpoint final : public privilege::RootPopupReplyEndpoint {
     }
 
     privilege::RootPopupReplyIdentity identity_;
+    EndpointDestructionCounter destruction_counter_;
     privilege::Bytes pin{bytes("123456")};
     privilege::RequestId seen_request{};
     privilege::Nonce seen_nonce{};
@@ -183,7 +210,7 @@ class FixtureListener final : public privilege::RootPopupReplyListener {
         if (!result.has_value()) {
             return std::unexpected{result.error()};
         }
-        endpoint = std::make_unique<FixtureEndpoint>(*result);
+        endpoint = std::make_unique<FixtureEndpoint>(*result, destructions);
         returned = endpoint.get();
         return std::move(endpoint);
     }
@@ -208,14 +235,23 @@ class FixtureListener final : public privilege::RootPopupReplyListener {
     FixtureEndpoint *returned{};
     privilege::RequestId seen_request{};
     unsigned int calls{};
+    std::atomic<unsigned int> destructions;
 };
 
 class FixtureIssuer final : public privilege::PopupAdmissionIssuer {
   public:
     [[nodiscard]] auto issue(const privilege::PopupAdmission &admission)
         -> privilege::Result<privilege::SignedPopupAdmission> override {
-        ++calls;
-        seen = admission;
+        {
+            std::unique_lock lock{mutex};
+            ++calls;
+            seen = admission;
+            if (block_first_issue && !first_issue_entered) {
+                first_issue_entered = true;
+                ready.notify_one();
+                ready.wait(lock, [this] { return allow_first_issue; });
+            }
+        }
         auto issued = admission;
         if (mutate) {
             issued.reply_server_pid += 1;
@@ -229,12 +265,28 @@ class FixtureIssuer final : public privilege::PopupAdmissionIssuer {
     privilege::PopupAdmission seen{};
     bool mutate{};
     unsigned int calls{};
+    bool block_first_issue{};
+    bool first_issue_entered{};
+    bool allow_first_issue{};
+    std::mutex mutex;
+    std::condition_variable ready;
+
+    auto wait_for_first_issue() -> void {
+        std::unique_lock lock{mutex};
+        ready.wait(lock, [this] { return first_issue_entered; });
+    }
+
+    auto release_first_issue() -> void {
+        const std::scoped_lock lock{mutex};
+        allow_first_issue = true;
+        ready.notify_one();
+    }
 };
 
 [[nodiscard]] auto
 make_service(FixtureVerifier &verifier, FixtureLock &lock, FixtureClock &clock,
              FixtureNonces &nonces, FixtureListener &listener, FixtureIssuer &issuer,
-             const FixtureKeyResolver &key_resolver,
+             FixtureKeyResolver &key_resolver,
              const privilege::SeatPopupAdmissionPolicy policy = {
                  .maximum_active = 2U,
                  .maximum_tracked_requests = 4U,
@@ -402,6 +454,7 @@ make_service(FixtureVerifier &verifier, FixtureLock &lock, FixtureClock &clock,
     const auto blocked_replay = (*service)->admit(request());
     clock.value += std::chrono::seconds{3};
     const auto after_expiry = (*service)->admit(request());
+    const unsigned int destroyed_after_expiry = listener.destructions.load();
     const auto cancelled = (*service)->cancel(verified().request_id);
     const auto blocked_cancelled_replay = (*service)->admit(request());
     clock.value += std::chrono::seconds{3};
@@ -411,12 +464,58 @@ make_service(FixtureVerifier &verifier, FixtureLock &lock, FixtureClock &clock,
            check(first.has_value() && !blocked_replay.has_value(),
                  "active request cannot replay before its deadline") &&
            check(after_expiry.has_value(), "expired endpoint frees active capacity") &&
+           check(destroyed_after_expiry == 1U, "expired endpoint is released during pruning") &&
            check(cancelled.has_value() && !blocked_cancelled_replay.has_value(),
                  "cancelled request remains one-use through its deadline") &&
            check(after_tombstone_expiry.has_value(),
                  "expired request tombstone frees tracked capacity") &&
            check(key_resolver.calls >= 6U, "each admission checks root enrollment") &&
            check(listener.calls == 3U, "key and replay denials never open a root endpoint");
+}
+
+[[nodiscard]] auto reservation_capacity_blocks_concurrent_admission() -> bool {
+    FixtureVerifier verifier;
+    FixtureLock lock;
+    FixtureClock clock;
+    FixtureNonces nonces;
+    FixtureListener listener;
+    FixtureIssuer issuer;
+    FixtureKeyResolver key_resolver;
+    const privilege::SeatPopupAdmissionPolicy capacity_one{
+        .maximum_active = 1U,
+        .maximum_tracked_requests = 1U,
+        .lifetime = std::chrono::seconds{2},
+    };
+    const auto service =
+        make_service(verifier, lock, clock, nonces, listener, issuer, key_resolver, capacity_one);
+    if (!service.has_value()) {
+        return false;
+    }
+    auto alternate = verified();
+    alternate.request_id.value = filled<16U>(std::byte{9});
+    alternate.card.request_id = alternate.request_id;
+    verifier.alternate = alternate;
+    verifier.alternate_record = bytes("target-challenge-two");
+    auto second_input = request();
+    second_input.target_challenge_record = verifier.alternate_record;
+    issuer.block_first_issue = true;
+    privilege::Result<privilege::SeatPopupAdmissionReply> first_result{
+        std::unexpected{privilege::Error::unavailable},
+    };
+    const auto first_input = request();
+    auto *const service_ptr = service->get();
+    std::thread first{[service_ptr, first_input, &first_result] {
+        first_result = service_ptr->admit(first_input);
+    }};
+    issuer.wait_for_first_issue();
+    const auto second_result = (*service)->admit(second_input);
+    issuer.release_first_issue();
+    first.join();
+    return check(first_result.has_value(), "first reserved admission completes") &&
+           check(!second_result.has_value() && second_result.error() == privilege::Error::denied,
+                 "reservation consumes active and tracked capacity") &&
+           check(listener.calls == 1U && issuer.calls == 1U,
+                 "blocked concurrent admission opens no endpoint or signer");
 }
 
 } // namespace
@@ -427,5 +526,7 @@ auto main() -> int {
     const bool expired = expires_and_cancels_without_releasing_a_pin();
     const bool bindings_and_reclamation =
         binds_selected_key_to_root_enrollment_and_reclaims_expired_state();
-    return admitted && refused && expired && bindings_and_reclamation ? 0 : 1;
+    const bool reservation_capacity = reservation_capacity_blocks_concurrent_admission();
+    return admitted && refused && expired && bindings_and_reclamation && reservation_capacity ? 0
+                                                                                              : 1;
 }

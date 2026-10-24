@@ -140,15 +140,14 @@ class SeatPopupAdmissionService final {
     create(SeatPopupAdmissionPolicy policy, SeatPopupRequestVerifier &request_verifier,
            SeatPopupLockSource &lock_source, SeatPopupClock &clock, SeatPopupNonceSource &nonces,
            RootPopupReplyListener &reply_listener, PopupAdmissionIssuer &issuer,
-           const PopupAdmissionKeyResolver &key_resolver)
+           PopupAdmissionKeyResolver &key_resolver)
         -> Result<std::unique_ptr<SeatPopupAdmissionService>>;
 
     SeatPopupAdmissionService(SeatPopupAdmissionPolicy policy,
                               SeatPopupRequestVerifier &request_verifier,
                               SeatPopupLockSource &lock_source, SeatPopupClock &clock,
                               SeatPopupNonceSource &nonces, RootPopupReplyListener &reply_listener,
-                              PopupAdmissionIssuer &issuer,
-                              const PopupAdmissionKeyResolver &key_resolver,
+                              PopupAdmissionIssuer &issuer, PopupAdmissionKeyResolver &key_resolver,
                               ConstructionToken) noexcept
         : policy_{policy}, request_verifier_{request_verifier}, lock_source_{lock_source},
           clock_{clock}, nonces_{nonces}, reply_listener_{reply_listener}, issuer_{issuer},
@@ -168,7 +167,7 @@ class SeatPopupAdmissionService final {
   private:
     [[nodiscard]] auto lock_is_unlocked() const -> Result<void>;
     [[nodiscard]] auto valid_verified_request(const SeatPopupAdmissionRequest &request,
-                                              const VerifiedSeatPopupAdmission &verified) const
+                                              const VerifiedSeatPopupAdmission &verified)
         -> Result<void>;
     [[nodiscard]] auto issue_pending(const VerifiedSeatPopupAdmission &verified) -> Result<Pending>;
     [[nodiscard]] auto store_pending(const RequestId &request_id, Pending pending) -> Result<void>;
@@ -188,7 +187,7 @@ class SeatPopupAdmissionService final {
     SeatPopupNonceSource &nonces_;
     RootPopupReplyListener &reply_listener_;
     PopupAdmissionIssuer &issuer_;
-    const PopupAdmissionKeyResolver &key_resolver_;
+    PopupAdmissionKeyResolver &key_resolver_;
     std::mutex mutex_;
     std::map<std::array<std::byte, 16>, Pending> pending_;
     std::map<std::array<std::byte, 16>, std::chrono::nanoseconds> tracked_requests_;
