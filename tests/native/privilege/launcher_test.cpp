@@ -51,6 +51,11 @@ concept EnrolledBrokerLauncherCreation =
 
 static_assert(!LegacyLauncherCreation<privilege::Launcher>);
 static_assert(EnrolledBrokerLauncherCreation<privilege::Launcher>);
+static_assert(requires(const privilege::ChallengeV2 &challenge, const privilege::Approval &approval,
+                       const privilege::Route &route, const privilege::ByteView key,
+                       const std::chrono::steady_clock::time_point deadline) {
+    privilege::OfflineApprovalVerifier::verify(challenge, approval, key, route, deadline);
+});
 
 namespace {
 auto check(const bool condition, const std::string_view name) -> bool {
@@ -114,6 +119,83 @@ auto wire_challenge() -> privilege::Challenge {
     result.invocation = valid_invocation();
     result.invocation.executable.file_identity = bytes("1:2:3");
     return result;
+}
+
+auto wire_challenge_v2() -> privilege::ChallengeV2 {
+    privilege::ChallengeV2 result;
+    result.protocol_version = 2U;
+    result.purpose = privilege::SignedPurpose::challenge_v2;
+    result.request_id.value[0] = std::byte{1};
+    result.target_nonce.value[0] = std::byte{2};
+    result.route_id.value[0] = std::byte{3};
+    result.policy_generation = 1U;
+    result.attested_original_caller = {.uid = 1000U, .pid = 100, .start_identity = 1U};
+    result.approval_deadline = std::chrono::seconds{120};
+    result.broker_boot_identity.value = bytes("boot");
+    result.requester.pinned_key = bytes("requester");
+    result.target.pinned_key = bytes("target");
+    result.seat.pinned_key = bytes("seat");
+    result.selected_key.value = bytes("SHA256:fixture");
+    result.administrator_policy.digest = bytes("1000");
+    result.origin_proof_binding.value.assign(32U, std::byte{0x24});
+    result.invocation = valid_invocation();
+    result.invocation.executable.file_identity = bytes("1:2:3");
+    return result;
+}
+
+auto v2_verifier_boundary_test() -> bool {
+    const auto challenge = wire_challenge_v2();
+    const auto expected = privilege::approval_record_v2_for_challenge(challenge);
+    const privilege::Route route{
+        .id = challenge.route_id,
+        .profile = {.value = bytes("fixture-profile")},
+        .requester = challenge.requester,
+        .target = challenge.target,
+        .seat = challenge.seat,
+        .selected_key = challenge.selected_key,
+        .policy_generation = challenge.policy_generation,
+    };
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{1};
+    privilege::Approval legacy_approval{};
+    legacy_approval.protocol_version = 1U;
+    legacy_approval.purpose = privilege::SignedPurpose::approval;
+    const bool v1_refused =
+        !privilege::OfflineApprovalVerifier::verify(challenge, legacy_approval, {}, route, deadline)
+             .has_value();
+    privilege::Approval v2_approval{};
+    v2_approval.protocol_version = 2U;
+    v2_approval.purpose = privilege::SignedPurpose::approval_v2;
+    v2_approval.request_id = challenge.request_id;
+    v2_approval.route_id = challenge.route_id;
+    v2_approval.nonce = challenge.target_nonce;
+    v2_approval.selected_key = challenge.selected_key;
+    v2_approval.user_present = true;
+    v2_approval.user_verified = true;
+    if (!expected.has_value()) {
+        return check(false, "PAP2 record encodes from a valid V2 challenge");
+    }
+    v2_approval.challenge_digest = expected->challenge_digest;
+    const bool missing_signature_refused =
+        !privilege::OfflineApprovalVerifier::verify(challenge, v2_approval, {}, route, deadline)
+             .has_value();
+    v2_approval.signature = bytes("not-a-signature");
+    v2_approval.user_verified = false;
+    const bool missing_uv_refused =
+        !privilege::OfflineApprovalVerifier::verify(challenge, v2_approval, {}, route, deadline)
+             .has_value();
+    return check(v1_refused, "V1 approval cannot pass V2 verifier") &&
+           check(missing_signature_refused, "unsigned PAP2 approval refused") &&
+           check(missing_uv_refused, "PAP2 approval without UV refused");
+}
+
+auto approval_verifier_boundary_tests() -> bool {
+    const privilege::Challenge unsigned_challenge{};
+    const privilege::Route unsigned_route{};
+    const privilege::Approval no_approval{};
+    const auto unsigned_receipt = privilege::OfflineApprovalVerifier::verify(
+        unsigned_challenge, no_approval, {}, unsigned_route, std::chrono::steady_clock::now());
+    return check(!unsigned_receipt.has_value(), "unsigned approval rejected") &&
+           v2_verifier_boundary_test();
 }
 
 auto fingerprint_wire_test() -> bool {
@@ -279,12 +361,7 @@ auto resource_boundary_test() -> bool {
 
 auto main() -> int {
     bool valid = true;
-    const privilege::Challenge unsigned_challenge{};
-    const privilege::Route unsigned_route{};
-    const privilege::Approval no_approval{};
-    const auto unsigned_receipt = privilege::OfflineApprovalVerifier::verify(
-        unsigned_challenge, no_approval, {}, unsigned_route, std::chrono::steady_clock::now());
-    valid = check(!unsigned_receipt.has_value(), "unsigned approval rejected") && valid;
+    valid = approval_verifier_boundary_tests() && valid;
     valid = fingerprint_wire_test() && valid;
     valid = resource_boundary_test() && valid;
     auto invocation = valid_invocation();

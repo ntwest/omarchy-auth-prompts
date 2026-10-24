@@ -70,6 +70,12 @@ class OfflineApprovalVerifier final {
                                      ByteView enrolled_public_key, const Route &route,
                                      std::chrono::steady_clock::time_point target_deadline)
         -> Result<ApprovalReceipt>;
+    // Onward approvals use only PAP2 and the approval-v2 helper namespace. The separate
+    // overload prevents a caller from passing a V2 challenge through the V1 verification path.
+    [[nodiscard]] static auto verify(const ChallengeV2 &target_challenge, const Approval &approval,
+                                     ByteView enrolled_public_key, const Route &route,
+                                     std::chrono::steady_clock::time_point target_deadline)
+        -> Result<ApprovalReceipt>;
 };
 
 // OpenSSH public-key fingerprint over the raw SSH wire blob, in canonical SHA256: form.
