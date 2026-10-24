@@ -210,6 +210,7 @@ def test_activation_bundle_role_catalogue_covers_every_install_boundary() -> Non
         "policy_image_snapshot": "policy/profile.squashfs",
         "root_policy": "root/root-policy-v1.json",
         "root_lifecycle_executor": "root/install-root.py",
+        "privilege_popup_verify": "root/privilege-popup-verify",
         "privilege_popup_reply": "root/privilege-popup-reply",
         "polkit_profile_config": "systemd/polkit-profile.conf",
         "policy_maintenance_hook": "packaging/privilege-policy-maintenance.hook",

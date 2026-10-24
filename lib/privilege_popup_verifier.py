@@ -140,7 +140,7 @@ class PopupAdmissionVerifier:
             admission = decode_popup_admission(envelope.admission_record)
             card = decode_popup_admission_card(envelope.card_record)
             self._check_bindings(admission, card)
-            self._check_deadline(admission)
+            self._check_admission_open_deadline(admission)
             if not self._receiver_identity.matches(
                 socket_address=admission.reply_socket_address,
                 uid=admission.reply_server_uid,
@@ -164,7 +164,7 @@ class PopupAdmissionVerifier:
                 raise PopupAdmissionVerificationError(
                     "native verifier returned substituted popup admission data"
                 )
-            self._check_deadline(admission)
+            self._check_admission_open_deadline(admission)
         except (
             CryptoError,
             PopupAdmissionCardWireError,
@@ -198,16 +198,18 @@ class PopupAdmissionVerifier:
             or card.selected_key_label != expectation.selected_key_label
             or card.key_fingerprint != expectation.selected_key_fingerprint
             or admission.displayed_card_digest != popup_admission_card_digest(card)
+            or admission.reply_expires_at_ns - admission.issued_at_ns
+            > card.target_remaining_lifetime_ns
         ):
             raise PopupAdmissionVerificationError(
                 "popup admission fields do not match enrollment"
             )
 
-    def _check_deadline(self, admission: PopupAdmissionRecord) -> None:
+    def _check_admission_open_deadline(self, admission: PopupAdmissionRecord) -> None:
         now = self._monotonic_nanoseconds()
         if (
             type(now) is not int
             or now < admission.issued_at_ns
-            or now >= admission.expires_at_ns
+            or now >= admission.admission_open_expires_at_ns
         ):
-            raise PopupAdmissionVerificationError("popup admission expired")
+            raise PopupAdmissionVerificationError("popup admission opening expired")

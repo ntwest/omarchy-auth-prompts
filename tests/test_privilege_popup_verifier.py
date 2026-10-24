@@ -109,7 +109,8 @@ def _record(
         reply_server_pid=123,
         reply_server_start=456,
         issued_at_ns=1_000,
-        expires_at_ns=2_000,
+        admission_open_expires_at_ns=2_000,
+        reply_expires_at_ns=120_000_001_000,
         issuer_broker=expectation.issuer_broker.value,
         issuer_boot_identity=expectation.issuer_boot_identity,
         approval_seat=expectation.approval_seat.value,
@@ -211,7 +212,9 @@ def test_verifier_refuses_unavailable_root_listener_before_signature() -> None:
     assert native.calls == 0
 
 
-def test_verifier_refuses_expiry_before_and_after_native_verification() -> None:
+def test_verifier_refuses_admission_open_expiry_before_and_after_native_verification() -> (
+    None
+):
     before, before_envelope, before_native = _verified(now=[2_000])
     after, after_envelope, after_native = _verified(advance_to=2_000)
 
@@ -222,6 +225,16 @@ def test_verifier_refuses_expiry_before_and_after_native_verification() -> None:
 
     assert before_native.calls == 0
     assert after_native.calls == 1
+
+
+def test_verifier_refuses_a_reply_deadline_past_the_signed_target_lifetime() -> None:
+    record = replace(_record(_card()), reply_expires_at_ns=120_000_001_001)
+    checked, envelope, native = _verified(record=record)
+
+    with pytest.raises(verifier.PopupAdmissionVerificationError, match="enrollment"):
+        checked.verify(envelope)
+
+    assert native.calls == 0
 
 
 def test_verifier_rejects_json_like_readiness_claims_and_substituted_native_output() -> (

@@ -22,6 +22,7 @@ _MAX_SOCKET_ADDRESS_BYTES = 108
 _MAX_MACHINE_IDENTITY_BYTES = 512
 _FINGERPRINT_BYTES = 50
 _MAX_LIFETIME_NS = 2_000_000_000
+_MAX_REPLY_LIFETIME_NS = 600_000_000_000
 _MAX_PROCESS_ID = 0x7FFF_FFFF
 _FINGERPRINT = re.compile(rb"SHA256:[A-Za-z0-9+/]{43}\Z")
 
@@ -43,7 +44,8 @@ class PopupAdmissionRecord:
     reply_server_pid: int
     reply_server_start: int
     issued_at_ns: int
-    expires_at_ns: int
+    admission_open_expires_at_ns: int
+    reply_expires_at_ns: int
     issuer_broker: bytes
     issuer_boot_identity: bytes
     approval_seat: bytes
@@ -128,12 +130,24 @@ def _u64(value: object, *, label: str) -> int:
     return value
 
 
-def _times(issued_at_ns: object, expires_at_ns: object) -> tuple[int, int]:
+def _times(
+    issued_at_ns: object,
+    admission_open_expires_at_ns: object,
+    reply_expires_at_ns: object,
+) -> tuple[int, int, int]:
     issued = _u64(issued_at_ns, label="issue time")
-    expires = _u64(expires_at_ns, label="expiry time")
-    if expires <= issued or expires - issued > _MAX_LIFETIME_NS:
+    admission_open_expires = _u64(
+        admission_open_expires_at_ns, label="admission-open expiry time"
+    )
+    reply_expires = _u64(reply_expires_at_ns, label="reply expiry time")
+    if (
+        admission_open_expires <= issued
+        or admission_open_expires - issued > _MAX_LIFETIME_NS
+        or reply_expires <= admission_open_expires
+        or reply_expires - issued > _MAX_REPLY_LIFETIME_NS
+    ):
         raise PopupAdmissionWireError("popup admission lifetime is invalid")
-    return issued, expires
+    return issued, admission_open_expires, reply_expires
 
 
 def _fingerprint(value: object) -> bytes:
@@ -147,7 +161,11 @@ def _fingerprint(value: object) -> bytes:
 def _validated(value: object) -> PopupAdmissionRecord:
     if not isinstance(value, PopupAdmissionRecord):
         raise PopupAdmissionWireError("popup admission record type is invalid")
-    issued_at_ns, expires_at_ns = _times(value.issued_at_ns, value.expires_at_ns)
+    issued_at_ns, admission_open_expires_at_ns, reply_expires_at_ns = _times(
+        value.issued_at_ns,
+        value.admission_open_expires_at_ns,
+        value.reply_expires_at_ns,
+    )
     return PopupAdmissionRecord(
         request_id=_fixed(value.request_id, size=_REQUEST_ID_BYTES, label="request ID"),
         request_key=_field(
@@ -170,7 +188,8 @@ def _validated(value: object) -> PopupAdmissionRecord:
         reply_server_pid=_pid(value.reply_server_pid),
         reply_server_start=_u64(value.reply_server_start, label="reply server start"),
         issued_at_ns=issued_at_ns,
-        expires_at_ns=expires_at_ns,
+        admission_open_expires_at_ns=admission_open_expires_at_ns,
+        reply_expires_at_ns=reply_expires_at_ns,
         issuer_broker=_field(
             value.issuer_broker,
             maximum=_MAX_MACHINE_IDENTITY_BYTES,
@@ -213,7 +232,8 @@ def encode_popup_admission(value: object) -> bytes:
             admission.reply_server_pid.to_bytes(8, "big"),
             admission.reply_server_start.to_bytes(8, "big"),
             admission.issued_at_ns.to_bytes(8, "big"),
-            admission.expires_at_ns.to_bytes(8, "big"),
+            admission.admission_open_expires_at_ns.to_bytes(8, "big"),
+            admission.reply_expires_at_ns.to_bytes(8, "big"),
             _field_frame(admission.issuer_broker),
             _field_frame(admission.issuer_boot_identity),
             _field_frame(admission.approval_seat),
@@ -249,7 +269,8 @@ def decode_popup_admission(value: object) -> PopupAdmissionRecord:
         reply_server_pid=reader.u64(),
         reply_server_start=reader.u64(),
         issued_at_ns=reader.u64(),
-        expires_at_ns=reader.u64(),
+        admission_open_expires_at_ns=reader.u64(),
+        reply_expires_at_ns=reader.u64(),
         issuer_broker=reader.field(
             maximum=_MAX_MACHINE_IDENTITY_BYTES,
             label="issuer broker",

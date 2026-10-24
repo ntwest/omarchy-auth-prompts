@@ -27,7 +27,8 @@ target-version = "py314"
 extend-include = ["bin/yk-has-cred", "bin/auth-turn", "bin/omarchy-ssh-askpass", "bin/auth-turn-pam",
                   "bin/auth-prompts-apply", "bin/ssh-seat-job", "bin/ssh-seat-remote",
                   "bin/ssh-seat-session", "bin/auth-prompts-pin-off", "bin/privilege-seat",
-                  "bin/privilege-broker-relay", "bin/privilege-scoped-relay-launch"]
+                  "bin/privilege-broker-relay", "bin/privilege-scoped-relay-launch",
+                  "bin/privilege-popup-verify"]
 extend-exclude = [
     # Not in the gate, each for a reason (see README "Python and the gate"):
     "polkit-dialog/fido-wait-free.py",        # replaced by the PAM turn waiter in project C

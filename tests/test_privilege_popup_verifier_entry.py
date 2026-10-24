@@ -1,0 +1,263 @@
+"""Contracts for the fixed stdio privilege-popup verifier entrypoint."""
+
+from __future__ import annotations
+
+import base64
+import io
+import json
+from dataclasses import dataclass
+
+import privilege_popup_admission_wire as admission_wire
+import privilege_popup_card_wire as card_wire
+import privilege_popup_verifier as verifier_core
+import privilege_popup_verifier_entry as entry
+import pytest
+from privilege_protocol import BrokerPurpose, PublicKey, VerifiedBrokerRecord
+
+
+@dataclass
+class _Receiver:
+    """Fixture for the live root listener identity check."""
+
+    accepted: bool = True
+
+    def matches(
+        self,
+        *,
+        socket_address: bytes,
+        uid: int,
+        pid: int,
+        start_identity: int,
+    ) -> bool:
+        return (
+            self.accepted
+            and socket_address == b"\0omarchy-privilege-root-123"
+            and uid == 0
+            and pid == 123
+            and start_identity == 456
+        )
+
+
+@dataclass
+class _NativeVerifier:
+    """Fixture for the fixed native broker-signature verifier."""
+
+    expected_record: bytes
+    expected_key: PublicKey
+
+    def __call__(
+        self,
+        record: bytes,
+        signature: bytes,
+        key: PublicKey,
+        purpose: BrokerPurpose,
+    ) -> VerifiedBrokerRecord:
+        if (
+            record != self.expected_record
+            or signature != b"signature"
+            or key != self.expected_key
+            or purpose is not BrokerPurpose.POPUP_ADMISSION
+        ):
+            raise ValueError("unexpected native verification request")
+        return VerifiedBrokerRecord(record=record, key=key, purpose=purpose)
+
+
+@dataclass
+class _Installed:
+    """Fixture for a checked, installed root verifier."""
+
+    verifier: verifier_core.PopupAdmissionVerifier
+
+    def load(self) -> verifier_core.PopupAdmissionVerifier:
+        return self.verifier
+
+
+def _card() -> card_wire.PopupAdmissionCardRecord:
+    return card_wire.PopupAdmissionCardRecord(
+        request_id=b"\x01" * 16,
+        target_boot_identity=b"\x02" * 32,
+        target_remaining_lifetime_ns=120_000_000_000,
+        requester_label=b"omarchy-main",
+        target_label=b"omarchy-basement",
+        seat_label=b"omarchy-legion-laptop",
+        requesting_account=b"ntw",
+        execution_account=b"root",
+        selected_key_label=b"0406",
+        key_fingerprint=b"SHA256:" + b"A" * 43,
+        argv=(b"/usr/bin/id", b"--user"),
+    )
+
+
+def _expectation() -> verifier_core.PopupAdmissionExpectation:
+    return verifier_core.PopupAdmissionExpectation(
+        request_id=b"\x01" * 16,
+        request_key=b"a" * 32,
+        target_challenge_digest=b"\x03" * 32,
+        issuer_broker=PublicKey(b"issuer-broker-key"),
+        issuer_boot_identity=b"\x04" * 32,
+        approval_seat=PublicKey(b"seat-broker-key"),
+        selected_key_label=b"0406",
+        selected_key_fingerprint=b"SHA256:" + b"A" * 43,
+    )
+
+
+def _admission(
+    card: card_wire.PopupAdmissionCardRecord,
+) -> admission_wire.PopupAdmissionRecord:
+    expectation = _expectation()
+    return admission_wire.PopupAdmissionRecord(
+        request_id=expectation.request_id,
+        request_key=expectation.request_key,
+        target_challenge_digest=expectation.target_challenge_digest,
+        displayed_card_digest=card_wire.popup_admission_card_digest(card),
+        reply_socket_address=b"\0omarchy-privilege-root-123",
+        reply_server_uid=0,
+        reply_server_pid=123,
+        reply_server_start=456,
+        issued_at_ns=1_000,
+        admission_open_expires_at_ns=2_000_000,
+        reply_expires_at_ns=90_001_000_000,
+        issuer_broker=expectation.issuer_broker.value,
+        issuer_boot_identity=expectation.issuer_boot_identity,
+        approval_seat=expectation.approval_seat.value,
+        selected_key_fingerprint=expectation.selected_key_fingerprint,
+        one_use_nonce=b"\x05" * 32,
+    )
+
+
+def _raw_frame() -> bytes:
+    card = _card()
+    record = admission_wire.encode_popup_admission(_admission(card))
+    document: dict[str, str] = {
+        "admissionRecord": base64.b64encode(record).decode("ascii"),
+        "signature": base64.b64encode(b"signature").decode("ascii"),
+        "cardRecord": base64.b64encode(
+            card_wire.encode_popup_admission_card(card)
+        ).decode("ascii"),
+    }
+    return json.dumps(document, separators=(",", ":")).encode("ascii")
+
+
+def _entry(
+    *, receiver: _Receiver | None = None
+) -> tuple[entry.PopupVerifierEntrypoint, verifier_core.PopupAdmissionVerifier]:
+    raw = _raw_frame()
+    decoded = entry.decode_raw_envelope(raw)
+    checked = verifier_core.PopupAdmissionVerifier(
+        expectation=_expectation(),
+        receiver_identity=_Receiver() if receiver is None else receiver,
+        monotonic_nanoseconds=lambda: 1_000_000,
+        native_verify=_NativeVerifier(
+            expected_record=decoded.admission_record,
+            expected_key=_expectation().issuer_broker,
+        ),
+    )
+    return (
+        entry.PopupVerifierEntrypoint(
+            verifier=checked,
+            monotonic_nanoseconds=lambda: 1_000_000,
+            epoch_milliseconds=lambda: 10_000,
+        ),
+        checked,
+    )
+
+
+def test_entrypoint_normalizes_only_one_verified_root_bound_open_card() -> None:
+    checked, _ = _entry()
+    normalized = checked.verify_raw(_raw_frame())
+
+    document = json.loads(normalized)
+
+    assert document == {
+        "action": "open",
+        "admission": {
+            "version": 1,
+            "requestId": "01" * 16,
+            "nonce": "05" * 32,
+        },
+        "card": {
+            "capability": {
+                "version": 2,
+                "completeContext": True,
+                "requestCleanup": True,
+                "combinedApproval": True,
+                "boundInvocation": True,
+                "boundReplySocket": True,
+                "ready": False,
+            },
+            "verified": True,
+            "phase": "approval",
+            "requestId": "01" * 16,
+            "requester": "omarchy-main",
+            "target": "omarchy-basement",
+            "seat": "omarchy-legion-laptop",
+            "requesterUser": "ntw",
+            "executionUser": "root",
+            "keyLabel": "0406",
+            "keyFingerprint": "SHA256:" + "A" * 43,
+            "expiresInSeconds": 120,
+            "expiresLabel": "within 120 seconds",
+            "argv": [list(b"/usr/bin/id"), list(b"--user")],
+            "preview": False,
+        },
+        "deadlineEpochMs": 130_000,
+        "replyDeadlineEpochMs": 100_000,
+        "reply": "@omarchy-privilege-root-123",
+        "replyServerUid": 0,
+        "replyServerPid": 123,
+        "replyServerStart": 456,
+        "requestId": "01" * 16,
+        "requestKey": "a" * 32,
+    }
+    assert json.dumps(document, separators=(",", ":")) == normalized
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        b'{"verified":true,"ready":true}',
+        b'{"admissionRecord":"x","signature":"x","cardRecord":"x","ready":true}',
+        b"{}",
+        b"not-json",
+        _raw_frame() + b"\n",
+    ],
+)
+def test_entrypoint_refuses_forged_or_noncanonical_input(raw: bytes) -> None:
+    with pytest.raises(entry.PopupVerifierEntryError):
+        _entry()[0].verify_raw(raw)
+
+
+def test_entrypoint_refuses_a_mismatched_root_receiver() -> None:
+    with pytest.raises(verifier_core.PopupAdmissionVerificationError, match="endpoint"):
+        _entry(receiver=_Receiver(accepted=False))[0].verify_raw(_raw_frame())
+
+
+def test_run_once_writes_nothing_when_the_root_verifier_is_unavailable() -> None:
+    output = io.BytesIO()
+
+    status = entry.run_once(
+        io.BytesIO(_raw_frame()),
+        output,
+        installed=entry.UnavailableInstalledPopupVerifier(),
+        monotonic_nanoseconds=lambda: 1_000_000,
+        epoch_milliseconds=lambda: 10_000,
+    )
+
+    assert status == 1
+    assert output.getvalue() == b""
+
+
+def test_run_once_writes_one_result_only_after_successful_verification() -> None:
+    checked, installed_verifier = _entry()
+    output = io.BytesIO()
+
+    status = entry.run_once(
+        io.BytesIO(_raw_frame()),
+        output,
+        installed=_Installed(installed_verifier),
+        monotonic_nanoseconds=lambda: 1_000_000,
+        epoch_milliseconds=lambda: 10_000,
+    )
+
+    assert status == 0
+    assert output.getvalue() == checked.verify_raw(_raw_frame()).encode("ascii")

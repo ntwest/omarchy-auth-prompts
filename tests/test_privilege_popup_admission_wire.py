@@ -11,20 +11,21 @@ import pytest
 def _record() -> wire.PopupAdmissionRecord:
     return wire.PopupAdmissionRecord(
         request_id=b"\x01" * 16,
-        request_key=b"a" * 32,
-        target_challenge_digest=b"\x02" * 32,
-        displayed_card_digest=b"\x03" * 32,
-        reply_socket_address=b"\0omarchy-privilege-root-reply",
+        request_key=b"0123456789abcdef0123456789abcdef",
+        target_challenge_digest=b"\x09" * 32,
+        displayed_card_digest=b"\x02" * 32,
+        reply_socket_address=b"\0reply",
         reply_server_uid=0,
-        reply_server_pid=123,
-        reply_server_start=456,
-        issued_at_ns=1_000_000_000,
-        expires_at_ns=2_000_000_000,
-        issuer_broker=b"issuer-broker-key",
-        issuer_boot_identity=b"\x04" * 32,
-        approval_seat=b"seat-broker-key",
+        reply_server_pid=77,
+        reply_server_start=88,
+        issued_at_ns=10_000_000_000,
+        admission_open_expires_at_ns=12_000_000_000,
+        reply_expires_at_ns=130_000_000_000,
+        issuer_broker=b"issuer",
+        issuer_boot_identity=b"\x03" * 32,
+        approval_seat=b"seat",
         selected_key_fingerprint=b"SHA256:" + b"A" * 43,
-        one_use_nonce=b"\x05" * 32,
+        one_use_nonce=b"\x04" * 32,
     )
 
 
@@ -48,7 +49,8 @@ def test_popup_admission_record_uses_the_native_pua_v1_field_order() -> None:
             record.reply_server_pid.to_bytes(8, "big"),
             record.reply_server_start.to_bytes(8, "big"),
             record.issued_at_ns.to_bytes(8, "big"),
-            record.expires_at_ns.to_bytes(8, "big"),
+            record.admission_open_expires_at_ns.to_bytes(8, "big"),
+            record.reply_expires_at_ns.to_bytes(8, "big"),
             field(record.issuer_broker),
             field(record.issuer_boot_identity),
             field(record.approval_seat),
@@ -58,7 +60,7 @@ def test_popup_admission_record_uses_the_native_pua_v1_field_order() -> None:
     )
     assert encoded == expected
     assert encoded.hex() == (
-        "50554101b7010101010101010101010101010101010000002061616161616161616161616161616161616161616161616161616161616161610000002002020202020202020202020202020202020202020202020202020202020202020000002003030303030303030303030303030303030303030303030303030303030303030000001d006f6d61726368792d70726976696c6567652d726f6f742d7265706c7900000000000000000000007b00000000000001c8000000003b9aca000000000077359400000000116973737565722d62726f6b65722d6b65790000002004040404040404040404040404040404040404040404040404040404040404040000000f736561742d62726f6b65722d6b6579000000325348413235363a414141414141414141414141414141414141414141414141414141414141414141414141414141414141410505050505050505050505050505050505050505050505050505050505050505"
+        "50554101b70101010101010101010101010101010100000020303132333435363738396162636465663031323334353637383961626364656600000020090909090909090909090909090909090909090909090909090909090909090900000020020202020202020202020202020202020202020202020202020202020202020200000006007265706c7900000000000000000000004d000000000000005800000002540be40000000002cb4178000000001e449a9400000000066973737565720000002003030303030303030303030303030303030303030303030303030303030303030000000473656174000000325348413235363a414141414141414141414141414141414141414141414141414141414141414141414141414141414141410404040404040404040404040404040404040404040404040404040404040404"
     )
     assert wire.decode_popup_admission(encoded) == record
 
@@ -68,7 +70,8 @@ def test_popup_admission_record_uses_the_native_pua_v1_field_order() -> None:
     [
         replace(_record(), reply_server_uid=1_000),
         replace(_record(), reply_socket_address=b"/tmp/not-abstract"),
-        replace(_record(), expires_at_ns=3_000_000_001),
+        replace(_record(), admission_open_expires_at_ns=12_000_000_001),
+        replace(_record(), reply_expires_at_ns=610_000_000_001),
         replace(_record(), target_challenge_digest=b"\0" * 32),
         replace(_record(), selected_key_fingerprint=b"SHA256:" + b"?" * 43),
     ],
