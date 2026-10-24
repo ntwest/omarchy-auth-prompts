@@ -8,6 +8,7 @@ import stat
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
+import privilege_install
 import pytest
 from privilege_install import PrivilegeBundleError, stage_privilege_bundle
 
@@ -15,6 +16,7 @@ import install
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from os import PathLike
 
 
 def _digest(value: bytes) -> str:
@@ -31,38 +33,35 @@ def _bundle(tmp_path: Path) -> Path:
     bundle = tmp_path / "bundle"
     bundle.mkdir(mode=0o700)
     files = {
-        "helpers/privilege-sign": b"signer\n",
         "helpers/privilege-verify": b"verifier\n",
-        "helpers/privilege-broker-sign": b"broker signer\n",
         "helpers/manifest.json": json.dumps({
             "schema": 1, "mode": "production", "proof_provider": False,
         }).encode(),
-        "protocol/protocol-v1.json": b'{"version":1}\n',
-        "ui/manifest.json": b'{"schemaVersion":1,"id":"ntw.privilege-seat"}\n',
-        "ui/shell.qml": b"// root-owned production panel pending\n",
-        "ui/TransportModel.js": b"// exact request model\n",
     }
     roles = {
-        "helper_sign": "helpers/privilege-sign",
         "helper_verify": "helpers/privilege-verify",
-        "helper_broker_sign": "helpers/privilege-broker-sign",
         "helper_manifest": "helpers/manifest.json",
-        "protocol": "protocol/protocol-v1.json",
-        "ui_manifest": "ui/manifest.json",
-        "ui_shell": "ui/shell.qml",
-        "ui_transport": "ui/TransportModel.js",
     }
     for relative, contents in files.items():
         _write(bundle / relative, contents)
     keys = {
-        "0406": "sk-ssh-ed25519@openssh.com AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
-        "0407": "sk-ssh-ed25519@openssh.com AAAAC3NzaC1lZDI1NTE5AAAAIBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
+        "0406": "sk-ssh-ed25519@openssh.com AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAAAAIFeaWb7JplXw887WzS6P6buVRlvnqoYjpmlWe+eb5yLXAAAAB3NzaDpudHc=",
+        "0407": "sk-ssh-ed25519@openssh.com AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAAAAICOLfb8sDuYqE/H0ERmDpaRCLkGql1pgt1OEtSS/LEV9AAAAB3NzaDpudHc=",
     }
     manifest = {
         "version": 1,
         "state": "inactive-unavailable",
         "protocol_version": 1,
         "proof_provider": False,
+        "unavailable_roles": [
+            "helper_broker_sign",
+            "helper_sign",
+            "native_broker",
+            "protocol",
+            "ui_manifest",
+            "ui_shell",
+            "ui_transport",
+        ],
         "artifacts": {
             role: {"path": relative, "sha256": _digest(files[relative])}
             for role, relative in roles.items()
@@ -74,6 +73,23 @@ def _bundle(tmp_path: Path) -> Path:
     }
     _write(bundle / "manifest.json", json.dumps(manifest, sort_keys=True).encode())
     return bundle
+
+
+def _trust_fixture(monkeypatch: pytest.MonkeyPatch, bundle: Path) -> None:
+    manifest = _manifest(bundle)
+    artifacts = manifest["artifacts"]
+    assert isinstance(artifacts, dict)
+    artifact_values = cast("dict[str, object]", artifacts)
+    pins: dict[str, privilege_install.ArtifactPin] = {}
+    for role in ("helper_verify", "helper_manifest"):
+        entry = artifact_values[role]
+        assert isinstance(entry, dict)
+        values = cast("dict[str, object]", entry)
+        path, digest = values["path"], values["sha256"]
+        assert isinstance(path, str)
+        assert isinstance(digest, str)
+        pins[role] = privilege_install.ArtifactPin(path=path, sha256=digest)
+    monkeypatch.setattr(privilege_install, "_reviewed_artifact_pins", lambda: pins)
 
 
 def _manifest(bundle: Path) -> dict[str, object]:
@@ -104,12 +120,15 @@ def _add_extra_file(bundle: Path) -> None:
     _write(bundle / "extra", b"unreviewed")
 
 
-def _remove_ui_shell(bundle: Path) -> None:
-    (bundle / "ui/shell.qml").unlink()
+def _remove_helper_verifier(bundle: Path) -> None:
+    (bundle / "helpers/privilege-verify").unlink()
 
 
-def test_stage_copies_exact_inactive_bundle_and_never_activates(tmp_path: Path) -> None:
+def test_stage_copies_exact_inactive_bundle_and_never_activates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     bundle = _bundle(tmp_path)
+    _trust_fixture(monkeypatch, bundle)
     destination = tmp_path / "release/privilege/inactive"
 
     staged = stage_privilege_bundle(destination, bundle)
@@ -123,6 +142,13 @@ def test_stage_copies_exact_inactive_bundle_and_never_activates(tmp_path: Path) 
     assert not (destination / "native/privilege-broker").exists()
 
 
+def test_stage_refuses_artifact_hashes_declared_only_by_candidate(tmp_path: Path) -> None:
+    bundle = _bundle(tmp_path)
+
+    with pytest.raises(PrivilegeBundleError, match="independently reviewed"):
+        stage_privilege_bundle(tmp_path / "release/privilege/inactive", bundle)
+
+
 @pytest.mark.parametrize(
     "mutate",
     [
@@ -130,7 +156,7 @@ def test_stage_copies_exact_inactive_bundle_and_never_activates(tmp_path: Path) 
         _set_ready,
         _make_verifier_writable,
         _add_extra_file,
-        _remove_ui_shell,
+        _remove_helper_verifier,
     ],
 )
 def test_stage_refuses_nonproduction_unsafe_or_extra_bundle_files(
@@ -143,7 +169,9 @@ def test_stage_refuses_nonproduction_unsafe_or_extra_bundle_files(
         stage_privilege_bundle(tmp_path / "release/privilege/inactive", bundle)
 
 
-def test_stage_refuses_proof_helper_even_if_top_level_manifest_lies(tmp_path: Path) -> None:
+def test_stage_refuses_proof_helper_even_if_top_level_manifest_lies(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     bundle = _bundle(tmp_path)
     helper = bundle / "helpers/manifest.json"
     _write(helper, b'{"schema":1,"mode":"proof","proof_provider":true}')
@@ -156,13 +184,17 @@ def test_stage_refuses_proof_helper_even_if_top_level_manifest_lies(tmp_path: Pa
     entry_values = cast("dict[str, object]", entry)
     entry_values["sha256"] = _digest(helper.read_bytes())
     _save_manifest(bundle, manifest)
+    _trust_fixture(monkeypatch, bundle)
 
     with pytest.raises(PrivilegeBundleError, match="proof"):
         stage_privilege_bundle(tmp_path / "release/privilege/inactive", bundle)
 
 
-def test_stage_refuses_substituted_selected_key(tmp_path: Path) -> None:
+def test_stage_refuses_substituted_selected_key(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     bundle = _bundle(tmp_path)
+    _trust_fixture(monkeypatch, bundle)
     manifest = _manifest(bundle)
     keys = manifest["selected_keys"]
     assert isinstance(keys, dict)
@@ -185,10 +217,53 @@ def test_stage_refuses_duplicate_manifest_fields(tmp_path: Path) -> None:
         stage_privilege_bundle(tmp_path / "release/privilege/inactive", bundle)
 
 
+def test_artifacts_refuse_top_level_manifest_path_alias(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bundle = _bundle(tmp_path)
+    _trust_fixture(monkeypatch, bundle)
+    manifest = _manifest(bundle)
+    artifacts = manifest["artifacts"]
+    assert isinstance(artifacts, dict)
+    artifact_values = cast("dict[str, object]", artifacts)
+    verifier = artifact_values["helper_verify"]
+    assert isinstance(verifier, dict)
+    verifier_values = cast("dict[str, object]", verifier)
+    verifier_values["path"] = "helpers/./manifest.json"
+    verifier_values["sha256"] = _digest((bundle / "helpers/manifest.json").read_bytes())
+    _save_manifest(bundle, manifest)
+
+    with pytest.raises(PrivilegeBundleError, match="dedicated"):
+        stage_privilege_bundle(tmp_path / "release/privilege/inactive", bundle)
+
+
+def test_stage_copies_validated_manifest_bytes_after_source_swaps(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bundle = _bundle(tmp_path)
+    _trust_fixture(monkeypatch, bundle)
+    validated_manifest = (bundle / "manifest.json").read_bytes()
+    copyfile = privilege_install.shutil.copyfile
+
+    def replace_source_manifest(
+        source: str | PathLike[str], target: str | PathLike[str], *, follow_symlinks: bool = True,
+    ) -> str:
+        if Path(source) == bundle / "manifest.json":
+            (bundle / "manifest.json").write_bytes(validated_manifest + b" ")
+        return str(copyfile(source, target, follow_symlinks=follow_symlinks))
+
+    monkeypatch.setattr(privilege_install.shutil, "copyfile", replace_source_manifest)
+
+    staged = stage_privilege_bundle(tmp_path / "release/privilege/inactive", bundle)
+
+    assert (staged.destination / "manifest.json").read_bytes() == validated_manifest
+
+
 def test_build_stages_privilege_bundle_without_current_ssh_or_plugin_changes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     bundle = _bundle(tmp_path)
+    _trust_fixture(monkeypatch, bundle)
     home = tmp_path / "home"
     source = Path(install.__file__).resolve().parent
     monkeypatch.setenv("OMARCHY_AUTH_PROMPTS_TEST", "1")

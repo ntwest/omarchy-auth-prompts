@@ -12,28 +12,45 @@ import json
 import re
 import shutil
 import stat
+from base64 import b64decode, b64encode
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Final, cast
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
+    from typing import TypeIs
 
 
 _SHA256: Final = re.compile(r"[0-9a-f]{64}\Z")
 _PUBLIC_KEY: Final = re.compile(r"(?:sk-)?ssh-ed25519(?:@openssh\.com)? [A-Za-z0-9+/]+={0,2}\Z")
-_ARTIFACT_ROLES: Final = frozenset(
+_UNAVAILABLE_ROLES: Final = frozenset(
     {
-        "helper_sign",
-        "helper_verify",
         "helper_broker_sign",
-        "helper_manifest",
+        "helper_sign",
+        "native_broker",
         "protocol",
         "ui_manifest",
         "ui_shell",
         "ui_transport",
     }
 )
+_REVIEWED_LOCK: Final = "privilege/lab/reviewed-artifacts.lock.json"
+_REVIEWED_LOCK_SHA256: Final = "6b76ab30657b172f72424260129b9b69cc1aa9c2edf3ab3b274902171831553c"
+_TRUSTED_ROSTER: Final = "ssh/authorized_keys"
+_TRUSTED_ROSTER_SHA256: Final = "fe63d0da4d2b593a326a4a7427f9622276c307d464292c826f94eb93d47fa2d3"
+_TRUSTED_KEY_FINGERPRINTS: Final = {
+    "0406": "SHA256:v+/v9gjS6ojgZdvD/fMO6HsSeo0zeiCJMvLKPseVetA",
+    "0407": "SHA256:Zu4xqFPW8D4nZh+bDX30Jvh7zZHDeGxiX3E9EQwRScw",
+}
+_REVIEWED_LOCK_NAMES: Final = {
+    "helper_verify": ".privilege-build/crypto/review18-production/privilege-verify",
+    "helper_manifest": ".privilege-build/crypto/review18-production/manifest.json",
+}
+_REVIEWED_PATHS: Final = {
+    "helper_verify": "helpers/privilege-verify",
+    "helper_manifest": "helpers/manifest.json",
+}
 
 
 class PrivilegeBundleError(ValueError):
@@ -45,6 +62,14 @@ class Artifact:
     """One closed-role file copied into an inactive release."""
 
     role: str
+    path: str
+    sha256: str
+
+
+@dataclass(frozen=True, slots=True)
+class ArtifactPin:
+    """A bundle path and digest that are fixed by the reviewed artifact lock."""
+
     path: str
     sha256: str
 
@@ -75,12 +100,19 @@ def _unique_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
     return value
 
 
+def _json_bytes(data: bytes, label: str) -> dict[str, object]:
+    try:
+        decoded: object = json.loads(data.decode("utf-8"), object_pairs_hook=_unique_object)
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise PrivilegeBundleError(f"invalid bundle JSON: {label}") from error
+    return _mapping(decoded, f"bundle JSON is not an object: {label}")
+
+
 def _json(path: Path) -> dict[str, object]:
     try:
-        decoded: object = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_unique_object)
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
+        return _json_bytes(path.read_bytes(), path.name)
+    except OSError as error:
         raise PrivilegeBundleError(f"invalid bundle JSON: {path.name}") from error
-    return _mapping(decoded, f"bundle JSON is not an object: {path.name}")
 
 
 def _mapping(value: object, message: str) -> dict[str, object]:
@@ -90,6 +122,16 @@ def _mapping(value: object, message: str) -> dict[str, object]:
     if any(not isinstance(key, str) for key in untyped):
         raise PrivilegeBundleError(message)
     return {key: item for key, item in untyped.items() if isinstance(key, str)}
+
+
+def _is_object_list(value: object) -> TypeIs[list[object]]:
+    return isinstance(value, list)
+
+
+def _objects(value: object, message: str) -> list[object]:
+    if not _is_object_list(value):
+        raise PrivilegeBundleError(message)
+    return value
 
 
 def _safe_relative(value: object) -> str:
@@ -110,6 +152,14 @@ def _safe_regular(path: Path) -> None:
         raise PrivilegeBundleError(f"unsafe bundle artifact: {path}")
 
 
+def _read_regular(path: Path) -> bytes:
+    _safe_regular(path)
+    try:
+        return path.read_bytes()
+    except OSError as error:
+        raise PrivilegeBundleError(f"cannot read bundle artifact: {path}") from error
+
+
 def _safe_directory(path: Path) -> None:
     try:
         details = path.lstat()
@@ -119,29 +169,100 @@ def _safe_directory(path: Path) -> None:
         raise PrivilegeBundleError(f"unsafe bundle directory: {path}")
 
 
+def _reviewed_artifact_pins() -> dict[str, ArtifactPin]:
+    """Load the immutable review pins for the only artifacts ready to stage."""
+    root = Path(__file__).resolve().parent.parent
+    lock_path = root / _REVIEWED_LOCK
+    lock_bytes = _read_regular(lock_path)
+    if hashlib.sha256(lock_bytes).hexdigest() != _REVIEWED_LOCK_SHA256:
+        raise PrivilegeBundleError("reviewed artifact lock differs from its trusted pin")
+    lock = _json_bytes(lock_bytes, lock_path.name)
+    if lock.get("version") != 1:
+        raise PrivilegeBundleError("reviewed artifact lock version differs")
+    entries = _mapping(lock.get("artifacts"), "reviewed artifact lock is invalid")
+    result: dict[str, ArtifactPin] = {}
+    for role, name in _REVIEWED_LOCK_NAMES.items():
+        digest = entries.get(name)
+        path = _REVIEWED_PATHS[role]
+        if not isinstance(digest, str) or _SHA256.fullmatch(digest) is None:
+            raise PrivilegeBundleError("reviewed artifact lock is invalid")
+        result[role] = ArtifactPin(path=path, sha256=digest)
+    return result
+
+
 def _artifacts(value: object) -> tuple[Artifact, ...]:
     mapping = _mapping(value, "bundle does not have the exact required artifacts")
-    if frozenset(mapping) != _ARTIFACT_ROLES:
+    trusted = _reviewed_artifact_pins()
+    if frozenset(mapping) != frozenset(trusted):
         raise PrivilegeBundleError("bundle does not have the exact required artifacts")
     result: list[Artifact] = []
     seen_paths: set[str] = set()
-    for role in sorted(_ARTIFACT_ROLES):
+    for role in sorted(trusted):
         entry = _mapping(mapping[role], f"invalid bundle artifact: {role}")
         if frozenset(entry) != frozenset({"path", "sha256"}):
             raise PrivilegeBundleError(f"invalid bundle artifact: {role}")
         path = _safe_relative(entry["path"])
         digest = entry["sha256"]
+        pin = trusted[role]
         if not isinstance(digest, str) or _SHA256.fullmatch(digest) is None or path in seen_paths:
             raise PrivilegeBundleError(f"invalid bundle artifact: {role}")
+        if path != pin.path:
+            raise PrivilegeBundleError(f"bundle artifact must use a dedicated path: {role}")
+        if digest != pin.sha256:
+            raise PrivilegeBundleError(f"bundle artifact is not independently reviewed: {role}")
         seen_paths.add(path)
         result.append(Artifact(role=role, path=path, sha256=digest))
     return tuple(result)
+
+
+def _fingerprint(public_key: str) -> str:
+    parts = public_key.split(" ")
+    if len(parts) != 2:
+        raise PrivilegeBundleError("trusted SSH key is invalid")
+    try:
+        wire = b64decode(parts[1], validate=True)
+    except ValueError as error:
+        raise PrivilegeBundleError("trusted SSH key is invalid") from error
+    digest = hashlib.sha256(wire).digest()
+    return "SHA256:" + b64encode(digest).decode("ascii").rstrip("=")
+
+
+def _trusted_selected_keys() -> dict[str, str]:
+    """Read the reviewed roster only after pinning it and its raw key fingerprints."""
+    root = Path(__file__).resolve().parent.parent
+    roster_path = root / _TRUSTED_ROSTER
+    roster = _read_regular(roster_path)
+    if hashlib.sha256(roster).hexdigest() != _TRUSTED_ROSTER_SHA256:
+        raise PrivilegeBundleError("trusted SSH roster differs from its reviewed pin")
+    records: dict[str, str] = {}
+    try:
+        lines = roster.decode("utf-8").splitlines()
+    except UnicodeDecodeError as error:
+        raise PrivilegeBundleError("trusted SSH roster is invalid") from error
+    for line in lines:
+        fields = line.split()
+        if len(fields) != 4 or fields[0] != "verify-required":
+            continue
+        public_key = " ".join(fields[1:3])
+        comment = fields[3]
+        if not comment.startswith("ntw@yk-"):
+            continue
+        label = comment.removeprefix("ntw@yk-")
+        if label in records or label not in _TRUSTED_KEY_FINGERPRINTS or _PUBLIC_KEY.fullmatch(public_key) is None:
+            raise PrivilegeBundleError("trusted SSH roster is invalid")
+        if _fingerprint(public_key) != _TRUSTED_KEY_FINGERPRINTS[label]:
+            raise PrivilegeBundleError("trusted SSH roster key fingerprint differs")
+        records[label] = public_key
+    if frozenset(records) != frozenset(_TRUSTED_KEY_FINGERPRINTS):
+        raise PrivilegeBundleError("trusted SSH roster is incomplete")
+    return records
 
 
 def _keys(value: object) -> dict[str, str]:
     mapping = _mapping(value, "bundle must bind exactly keys 0406 and 0407")
     if frozenset(mapping) != frozenset({"0406", "0407"}):
         raise PrivilegeBundleError("bundle must bind exactly keys 0406 and 0407")
+    trusted = _trusted_selected_keys()
     keys: dict[str, str] = {}
     for label in ("0406", "0407"):
         entry = _mapping(mapping[label], f"invalid selected key record: {label}")
@@ -154,6 +275,7 @@ def _keys(value: object) -> dict[str, str]:
             or not isinstance(digest, str)
             or _SHA256.fullmatch(digest) is None
             or hashlib.sha256(public_key.encode()).hexdigest() != digest
+            or public_key != trusted[label]
         ):
             raise PrivilegeBundleError(f"selected key binding differs: {label}")
         keys[label] = public_key
@@ -171,12 +293,17 @@ def _check_semantic_artifacts(bundle: Path, artifacts: Mapping[str, Artifact]) -
     }
     if any(helper.get(key) != expected for key, expected in required_helper.items()):
         raise PrivilegeBundleError("bundle contains a proof or non-production helper")
-    protocol = _json(bundle / artifacts["protocol"].path)
-    if protocol.get("version") != 1:
-        raise PrivilegeBundleError("bundle protocol version differs")
-    ui = _json(bundle / artifacts["ui_manifest"].path)
-    if ui.get("schemaVersion") != 1 or ui.get("id") != "ntw.privilege-seat":
-        raise PrivilegeBundleError("bundle UI manifest differs")
+
+
+def _unavailable_roles(value: object) -> None:
+    values = _objects(value, "bundle unavailable roles are invalid")
+    roles: list[str] = []
+    for role in values:
+        if not isinstance(role, str):
+            raise PrivilegeBundleError("bundle unavailable roles are invalid")
+        roles.append(role)
+    if len(roles) != len(set(roles)) or frozenset(roles) != _UNAVAILABLE_ROLES:
+        raise PrivilegeBundleError("bundle unavailable roles differ")
 
 
 def _exact_bundle_files(bundle: Path, artifacts: tuple[Artifact, ...]) -> None:
@@ -205,10 +332,12 @@ def stage_privilege_bundle(destination: Path, bundle: Path) -> StagedPrivilegeBu
     """
     _safe_directory(bundle)
     manifest_path = bundle / "manifest.json"
-    _safe_regular(manifest_path)
-    manifest = _json(manifest_path)
+    manifest_bytes = _read_regular(manifest_path)
+    manifest_digest = hashlib.sha256(manifest_bytes).hexdigest()
+    manifest = _json_bytes(manifest_bytes, manifest_path.name)
     expected_fields = frozenset({
-        "version", "state", "protocol_version", "proof_provider", "artifacts", "selected_keys",
+        "version", "state", "protocol_version", "proof_provider", "unavailable_roles", "artifacts",
+        "selected_keys",
     })
     if (
         frozenset(manifest) != expected_fields
@@ -218,6 +347,7 @@ def stage_privilege_bundle(destination: Path, bundle: Path) -> StagedPrivilegeBu
         or manifest.get("proof_provider") is not False
     ):
         raise PrivilegeBundleError("bundle is not an inactive unavailable version-one bundle")
+    _unavailable_roles(manifest["unavailable_roles"])
     artifact_list = _artifacts(manifest["artifacts"])
     artifacts = {artifact.role: artifact for artifact in artifact_list}
     keys = _keys(manifest["selected_keys"])
@@ -241,9 +371,9 @@ def stage_privilege_bundle(destination: Path, bundle: Path) -> StagedPrivilegeBu
             if _sha256(target) != artifact.sha256:
                 raise PrivilegeBundleError(f"staged privilege artifact changed: {artifact.role}")
         copied_manifest = destination / "manifest.json"
-        shutil.copyfile(manifest_path, copied_manifest)
+        copied_manifest.write_bytes(manifest_bytes)
         copied_manifest.chmod(0o600)
-        if _sha256(copied_manifest) != _sha256(manifest_path):
+        if _sha256(copied_manifest) != manifest_digest:
             raise PrivilegeBundleError("staged privilege manifest changed")
     except BaseException:
         # Destination is created by this call and sits under an inactive release stage.
