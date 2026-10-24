@@ -1,10 +1,9 @@
 // Lifecycle rules for the separate root-approval panel. The controller authenticates the broker
 // challenge before it constructs card data and owns the bound socket and final deadline check.
-var CARD_FIELDS = ["action", "admission", "card", "deadlineEpochMs", "reply", "replyServerPid", "replyServerStart", "requestId", "requestKey"]
+var CARD_FIELDS = ["action", "admission", "card", "deadlineEpochMs", "reply", "replyServerUid", "replyServerPid", "replyServerStart", "requestId", "requestKey"]
 var CLOSE_FIELDS = ["action", "requestId", "requestKey"]
 var MAX_LIFETIME_MS = 600000
-var BOUND_FIELDS = ["capability", "verified", "requestId", "requester", "target", "seat",
-  "requesterUser", "executionUser", "keyLabel", "keyFingerprint", "expiresLabel", "argv", "preview"]
+var MAX_VERIFIER_FRAME_BYTES = 262144
 
 function record(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value)
@@ -17,18 +16,18 @@ function exactKeys(value, wanted) {
   })
 }
 
-function replySocketOk(path, key, pid) {
+function replySocketOk(path) {
   return typeof path === "string" &&
-    /^@omarchy-privilege-[1-9][0-9]*-[1-9][0-9]*-[0-9a-f]{32}$/.test(path) &&
-    path.length <= 107 && path.endsWith("-" + pid + "-" + key)
+    /^@omarchy-privilege-[A-Za-z0-9_-]+$/.test(path) && path.length <= 107
 }
 
 function validEnvelope(envelope, now, validateCard, verifyAdmission) {
   if (!record(envelope) || !exactKeys(envelope, CARD_FIELDS) ||
-      (envelope.action !== "open" && envelope.action !== "update") ||
+      envelope.action !== "open" ||
       !/^[0-9a-f]{32}$/.test(envelope.requestId) ||
       !/^[0-9a-f]{32}$/.test(envelope.requestKey) ||
       !Number.isSafeInteger(now) || !Number.isSafeInteger(envelope.deadlineEpochMs) ||
+      envelope.replyServerUid !== 0 ||
       !Number.isSafeInteger(envelope.replyServerPid) || envelope.replyServerPid <= 0 ||
       !Number.isSafeInteger(envelope.replyServerStart) || envelope.replyServerStart <= 0 ||
       envelope.deadlineEpochMs <= now || envelope.deadlineEpochMs > now + MAX_LIFETIME_MS ||
@@ -37,13 +36,33 @@ function validEnvelope(envelope, now, validateCard, verifyAdmission) {
       verifyAdmission(envelope) !== true ||
       envelope.card.requestId !== envelope.requestId) return false
   return envelope.card.preview === true ? envelope.reply === "" :
-    replySocketOk(envelope.reply, envelope.requestKey, envelope.replyServerPid)
+    replySocketOk(envelope.reply)
 }
 
-function sameBoundContext(left, right) {
-  return BOUND_FIELDS.every(function(field) {
-    return JSON.stringify(left[field]) === JSON.stringify(right[field])
-  })
+// IPC payloads are passed to the fixed verifier as raw bytes. JSON flags from the caller are
+// never inspected by the card model. This gate remains off until the installed helper is ready.
+function prepareVerification(raw, current, pending, enabled) {
+  return enabled === true && !current && !pending && typeof raw === "string" &&
+    raw.length > 0 && raw.length <= MAX_VERIFIER_FRAME_BYTES &&
+    /^[\x20-\x7e]+$/.test(raw)
+}
+
+// Only the fixed verifier process may supply this normalized result to QML. It must be one
+// canonical ASCII JSON envelope, with no extra bytes, and can only open a fresh request.
+function fromVerifiedProcess(output, exitCode, exitStatus, current, now, validateCard, enabled) {
+  if (enabled !== true || current || exitCode !== 0 || exitStatus !== 0 ||
+      typeof output !== "string" || output.length === 0 ||
+      output.length > MAX_VERIFIER_FRAME_BYTES || !/^[\x20-\x7e]+$/.test(output))
+    return {state: current, effect: "none"}
+  var envelope
+  try {
+    envelope = JSON.parse(output)
+  } catch (e) {
+    return {state: current, effect: "none"}
+  }
+  if (!record(envelope) || envelope.action !== "open" || JSON.stringify(envelope) !== output)
+    return {state: current, effect: "none"}
+  return transition(current, envelope, now, validateCard, function() { return true })
 }
 
 function transition(current, envelope, now, validateCard, verifyAdmission) {
@@ -56,23 +75,17 @@ function transition(current, envelope, now, validateCard, verifyAdmission) {
     return {state: current, effect: "none"}
   }
   if (!validEnvelope(envelope, now, validateCard, verifyAdmission)) return {state: current, effect: "none"}
-  if (envelope.action === "update" && (!current ||
-      current.requestId !== envelope.requestId || current.requestKey !== envelope.requestKey ||
-      current.reply !== envelope.reply ||
-      current.replyServerPid !== envelope.replyServerPid ||
-      current.replyServerStart !== envelope.replyServerStart || current.deadlineEpochMs !== envelope.deadlineEpochMs ||
-      !sameBoundContext(current.card, envelope.card)))
-    return {state: current, effect: "none"}
   // The controller queues requests. A second summon cannot replace a visible approval.
-  if (envelope.action === "open" && current)
+  if (current)
     return {state: current, effect: "none"}
   return {state: {
     requestId: envelope.requestId, requestKey: envelope.requestKey,
     deadlineEpochMs: envelope.deadlineEpochMs, reply: envelope.reply,
+    replyServerUid: envelope.replyServerUid,
     replyServerPid: envelope.replyServerPid, replyServerStart: envelope.replyServerStart,
     card: envelope.card,
-    submitted: envelope.action === "update" && envelope.card.phase !== "retry" ? current.submitted : false
-  }, effect: envelope.action}
+    submitted: false
+  }, effect: "open"}
 }
 
 function submit(current, pin, now) {
@@ -94,5 +107,6 @@ function cancelMessage(current) {
 
 if (typeof module !== "undefined" && module.exports) {
   module.exports = {replySocketOk: replySocketOk, validEnvelope: validEnvelope,
-    transition: transition, submit: submit, cancelMessage: cancelMessage}
+    transition: transition, submit: submit, cancelMessage: cancelMessage,
+    prepareVerification: prepareVerification, fromVerifiedProcess: fromVerifiedProcess}
 }

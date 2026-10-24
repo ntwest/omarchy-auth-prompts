@@ -7,8 +7,12 @@ const requestKey = "fedcba9876543210fedcba9876543210"
 const now = 1_000_000
 const replyServerPid = 1234
 const replyServerStart = 5678
-const reply = "@omarchy-privilege-1000-" + replyServerPid + "-" + requestKey
-const verifyAdmission = value => value.admission.testOnly === "approved"
+const reply = "@omarchy-privilege-root-" + replyServerPid + "-" + requestKey
+const verifyAdmission = value => value.admission.testOnly === "approved" &&
+  value.admission.reply === value.reply &&
+  value.admission.replyServerPid === value.replyServerPid &&
+  value.admission.replyServerStart === value.replyServerStart &&
+  value.admission.requestKey === value.requestKey
 const change = (state, event, time) => model.transition(state, event, time, card.validate, verifyAdmission)
 
 function context(phase = "approval") {
@@ -23,14 +27,16 @@ function context(phase = "approval") {
 }
 
 function envelope(action = "open", phase = "approval") {
-  return {action, admission: {testOnly: "approved"}, card: context(phase), deadlineEpochMs: now + 90_000,
-    requestId, requestKey, reply, replyServerPid, replyServerStart}
+  return {action, admission: {testOnly: "approved", reply, replyServerPid, replyServerStart,
+    requestKey}, card: context(phase), deadlineEpochMs: now + 90_000,
+    requestId, requestKey, reply, replyServerUid: 0, replyServerPid, replyServerStart}
 }
 
 let result = change(null, envelope(), now)
 assert.equal(result.effect, "open")
 assert.equal(result.state.card.requestId, requestId)
 assert.equal(result.state.reply, reply)
+assert.equal(result.state.replyServerUid, 0)
 assert.equal(model.transition(null, envelope(), now, card.validate).effect, "none")
 assert.equal(change(null, {...envelope(), admission: {testOnly: "forged"}}, now).effect, "none")
 
@@ -41,8 +47,8 @@ assert.equal(input.state.submitted, true)
 assert.equal(model.submit(input.state, "another", now + 2).effect, "none")
 
 result = change(input.state, envelope("update", "touch"), now + 2)
-assert.equal(result.effect, "update")
-assert.equal(result.state.card.phase, "touch")
+assert.equal(result.effect, "none")
+assert.equal(result.state.card.phase, "approval")
 assert.equal(result.state.submitted, true)
 
 const wrongClose = {action: "close", requestId, requestKey: "0".repeat(32)}
@@ -52,6 +58,7 @@ assert.equal(change(result.state, {action: "close", requestId, requestKey}, now 
 assert.equal(change(null, {...envelope(), reply: "/tmp/stolen"}, now).effect, "none")
 assert.equal(change(null, {...envelope(), reply: reply + "/../../stolen"}, now).effect, "none")
 assert.equal(change(null, {...envelope(), replyServerPid: 1235}, now).effect, "none")
+assert.equal(change(null, {...envelope(), replyServerUid: 1000}, now).effect, "none")
 assert.equal(change(null, {...envelope(), replyServerStart: 0}, now).effect, "none")
 assert.equal(model.cancelMessage(result.state), "C" + requestId + requestKey)
 assert.equal(change(null, {...envelope(), card: {...context(), verified: false}}, now).effect, "none")
@@ -64,7 +71,7 @@ assert.equal(change(result.state, {...envelope("update"), card: {...context("tou
 const secondKey = "a".repeat(32)
 const secondId = "b".repeat(32)
 assert.equal(change(result.state, {...envelope(), requestId: secondId, requestKey: secondKey,
-  reply: "@omarchy-privilege-1000-" + replyServerPid + "-" + secondKey,
+  reply: "@omarchy-privilege-root-" + replyServerPid + "-" + secondKey,
   card: {...context(), requestId: secondId}}, now + 3).effect, "none")
 assert.equal(model.submit(result.state, "bad\nPIN", now + 1).effect, "none")
 assert.equal(model.submit(result.state, "1234", now + 90_000).effect, "expired")

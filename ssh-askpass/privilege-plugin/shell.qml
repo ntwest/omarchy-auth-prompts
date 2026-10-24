@@ -1,5 +1,5 @@
-// Separate root-approval panel. Only the seat controller may claim broker verification; this
-// shell validates presentation and request lifecycle, then returns input over a bound socket.
+// Separate root-approval panel. Raw IPC requests pass through the fixed installed verifier
+// before any card state is accepted. Input remains disabled until the full root path is ready.
 import QtQuick
 import Quickshell
 import Quickshell.Io
@@ -13,6 +13,7 @@ Item {
     property var shell: null
     property var manifest: null
     property var activeState: null
+    property var pendingVerification: null
     property var displayCard: ({})
     readonly property bool opened: activeState !== null
 
@@ -24,24 +25,19 @@ Item {
     }
 
     function open(payloadJson) {
-        var envelope
-        try {
-            envelope = JSON.parse(payloadJson)
-        } catch (e) {
-            console.warn("ntw.privilege-seat: malformed request envelope")
-            return
-        }
-        var result = TransportModel.transition(activeState, envelope, Date.now(), PrivilegeModel.validate)
-        if (result.effect === "none") {
-            console.warn("ntw.privilege-seat: refused invalid or stale request")
-            return
-        }
-        if (result.effect === "close") {
-            activeState = null
-            displayCard = ({})
-            hidePanel()
-            return
-        }
+        if (!TransportModel.prepareVerification(payloadJson, activeState,
+                pendingVerification, PrivilegeModel.CAPABILITY.ready)) return
+        var verifier = verifierProcess.createObject(root, {rawEnvelope: payloadJson})
+        if (!verifier) return
+        pendingVerification = verifier
+        verificationTimeout.restart()
+        verifier.running = true
+    }
+
+    function acceptVerified(output, exitCode, exitStatus) {
+        var result = TransportModel.fromVerifiedProcess(output, exitCode, exitStatus,
+            activeState, Date.now(), PrivilegeModel.validate, PrivilegeModel.CAPABILITY.ready)
+        if (result.effect !== "open") return
         activeState = result.state
         displayCard = result.state.card
         Qt.callLater(function() { if (root.opened) card.focusInput() })
@@ -49,6 +45,13 @@ Item {
 
     // The shell host can tear a plugin down without a request token. Treat that as cancellation.
     function close() {
+        if (pendingVerification) {
+            var verifier = pendingVerification
+            pendingVerification = null
+            verificationTimeout.stop()
+            verifier.running = false
+            verifier.destroy()
+        }
         if (activeState) sendCancel(activeState)
         activeState = null
         displayCard = ({})
@@ -92,6 +95,63 @@ Item {
         // The target still decides the result. This local phase only removes the editable field.
         displayCard = Object.assign({}, result.state.card, {phase: "touch"})
         Qt.callLater(function() { if (root.opened) card.focusInput() })
+    }
+
+    Timer {
+        id: verificationTimeout
+        interval: 2000
+        repeat: false
+        onTriggered: {
+            if (!root.pendingVerification) return
+            var verifier = root.pendingVerification
+            root.pendingVerification = null
+            verifier.running = false
+            verifier.destroy()
+        }
+    }
+
+    Component {
+        id: verifierProcess
+        Process {
+            id: verifier
+            property string rawEnvelope: ""
+            property string verifiedOutput: ""
+            property bool outputComplete: false
+            property bool processExited: false
+            property int exitCodeValue: -1
+            property int exitStatusValue: -1
+            command: ["/usr/libexec/omarchy-privilege/privilege-popup-verify"]
+            clearEnvironment: true
+            stdinEnabled: true
+            stdout: StdioCollector {
+                waitForEnd: true
+                onStreamFinished: {
+                    verifier.verifiedOutput = text
+                    verifier.outputComplete = true
+                    verifier.finishIfReady()
+                }
+            }
+            function finishIfReady() {
+                if (!processExited || !outputComplete) return
+                if (root.pendingVerification === verifier) {
+                    verificationTimeout.stop()
+                    root.pendingVerification = null
+                    root.acceptVerified(verifiedOutput, exitCodeValue, exitStatusValue)
+                }
+                destroy()
+            }
+            onStarted: {
+                write(rawEnvelope)
+                rawEnvelope = ""
+                stdinEnabled = false
+            }
+            onExited: function(exitCode, exitStatus) {
+                exitCodeValue = exitCode
+                exitStatusValue = exitStatus
+                processExited = true
+                finishIfReady()
+            }
+        }
     }
 
     Component {
