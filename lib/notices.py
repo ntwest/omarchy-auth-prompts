@@ -16,7 +16,7 @@ import os
 import secrets
 import threading
 import time
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal, override
 
 import events
 import procs
@@ -81,10 +81,35 @@ def pkexec_line(v: Verdict) -> str:
     return f"pkexec-queued: waiting for another authentication to finish: {what}"
 
 
-def waiting_summary(entry: AnyEntry, place: int) -> str:
+def waiting_summary(entry: AnyEntry, place: int, *, ahead: AnyEntry | None = None) -> str:
     head = f"{WORD[entry['kind']]} waiting · {ordinal(place)}"
+    if ahead is not None and connection_pending(ahead):
+        head += " · SSH connection pending"
     token = entry.get("token", "")
     return f"{head} · {token}" if token else head
+
+
+def connection_pending(entry: AnyEntry) -> bool:
+    """True only when this live SSH process has a TCP connect still in SYN_SENT.
+
+    Check the start time before inspecting its file descriptors. A reused PID must never make a
+    queued request claim that an unrelated program's connection is unavailable.
+    """
+    if entry["kind"] != "ssh" or not procs.alive(entry["pid"], entry["pid_start"]):
+        return False
+    connecting = procs.connecting(entry["pid"])
+    return connecting and procs.alive(entry["pid"], entry["pid_start"])
+
+
+def connection_summary(entry: AnyEntry) -> str:
+    """The stable, dismissible summary for an active SSH connection status."""
+    token = entry.get("token", "")
+    return f"SSH connection pending · {token}" if token else "SSH connection pending"
+
+
+def connection_body(entry: AnyEntry) -> str:
+    """Explain that an SSH connection, rather than authentication, is currently blocking work."""
+    return f"{clean(describe(entry), 240)} is waiting for SSH to respond. No authentication prompt is open."
 
 
 def waiting_body(entry: AnyEntry, v: Verdict) -> str:
@@ -93,7 +118,11 @@ def waiting_body(entry: AnyEntry, v: Verdict) -> str:
     if v.busy is not None:
         head = f"Security key in use by {clean(v.busy.name, 160)}. Click to cancel."
     elif v.ahead is not None:
-        head = f"Waiting for {clean(describe(v.ahead), 240)} to finish. Click to cancel."
+        if connection_pending(v.ahead):
+            head = (f"Waiting for {clean(describe(v.ahead), 240)}. SSH is not responding yet. "
+                    "No authentication prompt is open. Click to cancel.")
+        else:
+            head = f"Waiting for {clean(describe(v.ahead), 240)} to finish. Click to cancel."
     else:
         head = "Waiting for its turn. Click to cancel."
     return f"{head}\n{clean(action(entry), 240)}"
@@ -186,13 +215,15 @@ class WaitingNotice:
     def __init__(self, token: str, click: Sequence[str], *, grace: float | None = None,
                  send: Callable[..., int | None] = events.send,
                  dismiss: Callable[[str], bool] = events.dismiss,
-                 sleep: Callable[[float], None] = time.sleep) -> None:
+                 sleep: Callable[[float], None] = time.sleep,
+                 urgency: Literal["critical", "normal"] = "critical") -> None:
         self.token: str = token
         self.click: list[str] = list(click)
         self.grace: float = settings.seconds("notice_grace") if grace is None else grace
         self.send: Callable[..., int | None] = send
         self.dismiss: Callable[[str], bool] = dismiss
         self.sleep: Callable[[float], None] = sleep
+        self.urgency: Literal["critical", "normal"] = urgency
         self.shown: tuple[str, str] | None = None
         self.attempted: bool = False    # a send was tried: a toast may be up
         self.failed: bool = False       # a send failed (logged once)
@@ -232,7 +263,7 @@ class WaitingNotice:
             self._mark()
         self.attempted = True
         limits = {} if body_max == 400 else {"body_max": body_max}
-        if self.send(summary, body, urgency="critical", click=self.click, **limits) is None:
+        if self.send(summary, body, urgency=self.urgency, click=self.click, **limits) is None:
             if not self.failed:
                 events.record("notify-failed", summary, "", "the waiting notification could not be sent")
             self.failed = True
@@ -248,3 +279,19 @@ class WaitingNotice:
                 self._pending.append(t)
         self.shown = None
         self.attempted = False
+
+
+class ConnectionNotice(WaitingNotice):
+    """One normal-urgency status toast for an active SSH TCP connection.
+
+    The status says no authentication prompt exists, so it never offers cancellation. Its token
+    lets the watchdog dismiss the toast when the connection progresses or exits. A delayed dismiss
+    must finish before a later reconnect posts with the same token.
+    """
+
+    @override
+    def __init__(self, token: str, *, grace: float | None = None,
+                 send: Callable[..., int | None] = events.send,
+                 dismiss: Callable[[str], bool] = events.dismiss,
+                 sleep: Callable[[float], None] = time.sleep) -> None:
+        super().__init__(token, [], grace=grace, send=send, dismiss=dismiss, sleep=sleep, urgency="normal")

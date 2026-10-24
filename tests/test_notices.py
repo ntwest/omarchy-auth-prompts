@@ -17,6 +17,8 @@ import turns
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
+    from conftest import FakeSystem
+
 BRAVE = turns.KeyBusy("Brave", "Brave (brave, pid 4120)", browser=True)
 TOKEN = turns.KeyBusy("fido2-token", "fido2-token (fido2-token, pid 7)")
 BIN = Path(__file__).resolve().parent.parent / "bin" / "auth-turn"
@@ -55,6 +57,61 @@ def test_waiting_wording() -> None:
         "Waiting for its turn. Click to cancel.\nAuthorize running '/usr/bin/true'")
     assert notices.blocker(behind) == "SSH login to root@old-tower (claude (pid 4711) in foot)"
     assert notices.blocker(turns.Verdict(ready=False, place=1, busy=BRAVE)) == "Brave (brave, pid 4120)"
+
+
+def _syn_sent(fake: FakeSystem, inode: int) -> None:
+    net = fake.proc / "net"
+    net.mkdir(exist_ok=True)
+    row = f"   0: 0100007F:9C40 0200007F:0016 02 00000000:00000000 00:00000000 00000000  1000        0 {inode} 1 0 0 10 0"
+    (net / "tcp").write_text("header\n" + row + "\n")
+    (net / "tcp6").write_text("header\n")
+
+
+def test_connection_wait_wording_names_the_live_first_request(fake: FakeSystem) -> None:
+    first = ssh(3, "ntw@omarchy-basement")
+    first["pid"] = 1440858
+    first["pid_start"] = 42
+    _syn_sent(fake, 4242)
+    fake.process(1440858, "ssh", start_ticks=42, fds={"3": "socket:[4242]"})
+    queued = ssh(4, "ntw@omarchy-basement")
+    queued["requester"] = "bun (pid 3216787)"
+    verdict = turns.Verdict(ready=False, place=2, ahead=first)
+    assert notices.connection_pending(first)
+    assert notices.waiting_summary(queued, verdict.place, ahead=verdict.ahead) == "SSH login waiting · 2nd in line · SSH connection pending · auth-7f3a"
+    assert notices.waiting_body(queued, verdict) == (
+        "Waiting for SSH login to ntw@omarchy-basement (claude (pid 4711) in foot). SSH is not responding yet. "
+        "No authentication prompt is open. Click to cancel.\nSSH login to ntw@omarchy-basement")
+    assert notices.connection_summary(first) == "SSH connection pending · auth-7f3a"
+    assert notices.connection_body(first) == (
+        "SSH login to ntw@omarchy-basement (claude (pid 4711) in foot) is waiting for SSH to respond. "
+        "No authentication prompt is open.")
+
+
+def test_connection_wait_does_not_trust_a_reused_pid(fake: FakeSystem, monkeypatch: pytest.MonkeyPatch) -> None:
+    first = ssh(3, "ntw@omarchy-basement")
+    first["pid"] = 1440858
+    first["pid_start"] = 42
+    _syn_sent(fake, 4242)
+    fake.process(1440858, "ssh", start_ticks=43, fds={"3": "socket:[4242]"})
+
+    def unexpected_connecting(pid: int) -> bool:
+        raise AssertionError(pid)
+
+    monkeypatch.setattr(procs, "connecting", unexpected_connecting)
+    assert not notices.connection_pending(first)
+    verdict = turns.Verdict(ready=False, place=2, ahead=first)
+    assert notices.waiting_summary(ssh(), verdict.place, ahead=verdict.ahead) == "SSH login waiting · 2nd in line · auth-7f3a"
+
+
+def test_connection_notice_waits_then_closes_without_a_cancel_action() -> None:
+    t = Toasts()
+    n = notices.ConnectionNotice("auth-7f3a", grace=1.5, send=t.send, dismiss=t.dismiss, sleep=no_sleep)
+    n.update(1.0, "s", "b")
+    assert t.sent == []
+    n.update(1.5, "s", "b")
+    assert t.sent == [("s", "b", "normal", [])]
+    n.close()
+    assert t.dismissed == ["auth-7f3a"]
 
 
 def test_result_wording() -> None:

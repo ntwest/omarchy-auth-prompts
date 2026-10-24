@@ -26,8 +26,8 @@ if TYPE_CHECKING:
 T = Timings(grace=10, idle=2, cap=600, kill_cap=180, poll=0.1)
 
 
-def obs(alive: bool = True, helper: bool = False, prompt: bool = False) -> Observation:
-    return Observation(ssh_alive=alive, helpers=(9,) if helper else (), prompt_open=prompt)
+def obs(alive: bool = True, helper: bool = False, prompt: bool = False, connecting: bool = False) -> Observation:
+    return Observation(ssh_alive=alive, helpers=(9,) if helper else (), prompt_open=prompt, connecting=connecting)
 
 
 def drive(s: WatchState, phases: list[tuple[float, Observation]], step: float = 0.1) -> tuple[str, float]:
@@ -192,6 +192,43 @@ def test_a_connect_is_not_a_prompt_but_pauses_the_grace(fake: FakeSystem) -> Non
     assert (action, at) == ("release", pytest.approx(48.0))             # 2 s before, 8 s after
     action, at = drive(WatchState(started=0), [(700, connect)], step=1)
     assert (action, at) == ("release", pytest.approx(600.0))            # within the cap
+
+
+def test_connecting_ssh_posts_status_then_clears_when_the_prompt_opens(monkeypatch: pytest.MonkeyPatch) -> None:
+    tl = turns.TurnList()
+    entry = tl.register("ssh", os.getpid(), "ntw@omarchy-basement", "herdr (pid 67883) in foot")
+    assert tl.update(entry["seq"], token="auth-1234")
+    script = iter([obs(connecting=True), obs(prompt=True), obs(alive=False)])
+    posted: list[tuple[float, str, str]] = []
+    closed: list[bool] = []
+    times = iter([0.0, 2.0, 2.1, 3.0, 3.1, 4.0, 4.1])
+
+    class Notice:
+        def __init__(self, token: str, **kwargs: object) -> None:
+            assert token == "auth-1234"
+            assert kwargs
+
+        def update(self, waited: float, summary: str, body: str) -> None:
+            posted.append((waited, summary, body))
+
+        def close(self, *, wait: bool = True) -> None:
+            closed.append(wait)
+
+    def observed(table: procs.Table, pid: int, start: int) -> Observation:
+        return next(script)
+
+    def no_takers() -> list[turns.KeyBusy]:
+        return []
+
+    monkeypatch.setattr(watchdog, "observe", observed)
+    monkeypatch.setattr(watchdog.notices, "ConnectionNotice", Notice)
+    assert watchdog.run(tl, entry["seq"], os.getpid(), 1, Timings(grace=1.0),
+                        clock=lambda: next(times), sleep=lambda _: None, taken=no_takers,
+                        watch=FakeWatch()) == "release"
+    assert posted == [(2.1, "SSH connection pending · auth-1234",
+                       "SSH login to ntw@omarchy-basement (herdr (pid 67883) in foot) is waiting for SSH to respond. "
+                       "No authentication prompt is open.")]
+    assert closed == [False]
 
 
 def test_terminal_read_with_an_established_socket_is_a_prompt(fake: FakeSystem) -> None:
