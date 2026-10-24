@@ -1,10 +1,18 @@
 #include "status_runtime.hpp"
 
+#include "broker.hpp"
+#include "status_protocol.hpp"
+#include "status_session.hpp"
+#include "types.hpp"
+
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstddef>
+#include <expected>
 #include <iostream>
 #include <string_view>
+#include <utility>
 
 namespace privilege = omarchy::privilege;
 
@@ -18,12 +26,8 @@ namespace {
 }
 
 [[nodiscard]] auto nonzero(const privilege::Nonce &nonce) -> bool {
-    for (const std::byte value : nonce.value) {
-        if (value != std::byte{}) {
-            return true;
-        }
-    }
-    return false;
+    return std::ranges::any_of(nonce.value,
+                               [](const std::byte value) { return value != std::byte{}; });
 }
 
 [[nodiscard]] auto system_nonce_is_full_length_and_nonzero() -> bool {
@@ -38,7 +42,7 @@ namespace {
 }
 
 [[nodiscard]] auto steady_clock_is_monotonic_and_nonnegative() -> bool {
-    privilege::SteadyStatusClock clock;
+    const privilege::SteadyStatusClock clock;
     const auto before = clock.now();
     const auto after = clock.now();
     return check(before >= std::chrono::nanoseconds{0}, "status clock is nonnegative") &&
@@ -87,6 +91,7 @@ namespace {
 }
 
 [[nodiscard]] auto policy_with_two_target_pins() -> privilege::Result<privilege::RootPolicy> {
+    const privilege::BrokerLimits limits{};
     const auto route = [](const std::byte id, const std::byte target_pin) {
         const privilege::Route value{
             .id = route_id(id),
@@ -112,14 +117,15 @@ namespace {
         .boot_identity = {.value = privilege::Bytes(32U, std::byte{6})},
         .profile = {.value = bytes("profile")},
         .policy_generation = 1U,
-        .limits = {},
+        .limits = limits,
         .routes = {route(std::byte{7}, std::byte{8}), route(std::byte{9}, std::byte{10})},
     });
 }
 
 class FixturePolicyReader final : public privilege::StatusRuntimePolicyReader {
   public:
-    explicit FixturePolicyReader(privilege::RootPolicy source) noexcept : value{std::move(source)} {}
+    explicit FixturePolicyReader(privilege::RootPolicy source) noexcept
+        : value{std::move(source)} {}
 
     [[nodiscard]] auto load() const -> privilege::Result<privilege::RootPolicy> override {
         return value;
@@ -137,11 +143,11 @@ class FixturePolicyReader final : public privilege::StatusRuntimePolicyReader {
         .policy_path = "/etc/omarchy-privilege/policy.json",
         .signing_key = "/var/lib/omarchy-privilege/status-key",
     };
-    const auto first = privilege::status_runtime_session_policy(*policy, route_id(std::byte{7}),
-                                                                 configuration);
-    const auto second = privilege::status_runtime_session_policy(*policy, route_id(std::byte{9}),
-                                                                  configuration);
-    privilege::StatusProof proof{
+    const auto first =
+        privilege::status_runtime_session_policy(*policy, route_id(std::byte{7}), configuration);
+    const auto second =
+        privilege::status_runtime_session_policy(*policy, route_id(std::byte{9}), configuration);
+    const privilege::StatusProof proof{
         .request_id = {.value = {std::byte{1}}},
         .route_id = route_id(std::byte{9}),
         .target_nonce = {.value = {std::byte{2}}},
@@ -150,14 +156,13 @@ class FixturePolicyReader final : public privilege::StatusRuntimePolicyReader {
         .requester_uid = 1000U,
     };
     const auto proof_bytes = privilege::encode_status_proof(proof);
-    const auto decoded_proof =
-        proof_bytes.has_value() ? privilege::decode_status_proof(*proof_bytes)
-                                : privilege::Result<privilege::StatusProof>{
-                                      std::unexpected{privilege::Error::invalid_input}};
+    const auto decoded_proof = proof_bytes.has_value()
+                                   ? privilege::decode_status_proof(*proof_bytes)
+                                   : privilege::Result<privilege::StatusProof>{
+                                         std::unexpected{privilege::Error::invalid_input}};
     const auto proof_session = decoded_proof.has_value()
-                                   ? privilege::status_runtime_session_policy(*policy,
-                                                                             decoded_proof->route_id,
-                                                                             configuration)
+                                   ? privilege::status_runtime_session_policy(
+                                         *policy, decoded_proof->route_id, configuration)
                                    : privilege::Result<privilege::StatusSessionPolicy>{
                                          std::unexpected{privilege::Error::invalid_input}};
     auto changed_routes = policy->routes();
@@ -177,14 +182,16 @@ class FixturePolicyReader final : public privilege::StatusRuntimePolicyReader {
     const auto before_drift = gate.ready();
     reader.value = *changed;
     const auto after_drift = gate.ready();
-    return check(first.has_value() && second.has_value(), "both enrolled routes produce sessions") &&
-           check(first->target_broker.pinned_key == policy->routes().front().target_broker.pinned_key,
+    return check(first.has_value() && second.has_value(),
+                 "both enrolled routes produce sessions") &&
+           check(first->target_broker.pinned_key ==
+                     policy->routes().front().target_broker.pinned_key,
                  "first route keeps its own target broker pin") &&
-           check(second->target_broker.pinned_key == policy->routes().back().target_broker.pinned_key,
+           check(second->target_broker.pinned_key ==
+                     policy->routes().back().target_broker.pinned_key,
                  "second route keeps its own target broker pin") &&
-           check(proof_session.has_value() &&
-                     proof_session->target_broker.pinned_key ==
-                         policy->routes().back().target_broker.pinned_key,
+           check(proof_session.has_value() && proof_session->target_broker.pinned_key ==
+                                                  policy->routes().back().target_broker.pinned_key,
                  "decoded proof selects its enrolled route session") &&
            check(first->target_broker.pinned_key != second->target_broker.pinned_key,
                  "route target pins cannot be borrowed") &&
@@ -195,14 +202,15 @@ class FixturePolicyReader final : public privilege::StatusRuntimePolicyReader {
                  "injected root policy drift blocks recovery") &&
            check(!privilege::status_runtime_session_policy(*policy, route_id(std::byte{12}),
                                                            configuration)
-                       .has_value(),
+                      .has_value(),
                  "unknown proof route has no session");
 }
 
 } // namespace
 
 auto main() -> int {
-    return system_nonce_is_full_length_and_nonzero() && steady_clock_is_monotonic_and_nonnegative() &&
+    return system_nonce_is_full_length_and_nonzero() &&
+                   steady_clock_is_monotonic_and_nonnegative() &&
                    route_pins_and_policy_drift_are_not_interchangeable()
                ? 0
                : 1;

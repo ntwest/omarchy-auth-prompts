@@ -7,8 +7,8 @@
 #include "status_owner_adapter.hpp"
 #include "status_session.hpp"
 
-#include <chrono>
 #include <array>
+#include <chrono>
 #include <filesystem>
 #include <map>
 #include <memory>
@@ -56,8 +56,7 @@ class RootOwnedStatusRuntimePolicyReader final : public StatusRuntimePolicyReade
 // route is denial, and a route session always uses that route's enrolled target broker identity.
 [[nodiscard]] auto status_runtime_policy_matches(const RootPolicy &expected,
                                                  const RootPolicy &current) -> bool;
-[[nodiscard]] auto status_runtime_session_policy(const RootPolicy &policy,
-                                                 const RouteId &route_id,
+[[nodiscard]] auto status_runtime_session_policy(const RootPolicy &policy, const RouteId &route_id,
                                                  const StatusRuntimeConfiguration &configuration)
     -> Result<StatusSessionPolicy>;
 
@@ -86,7 +85,8 @@ class StatusRuntime final {
     };
 
     [[nodiscard]] static auto create(RootPolicy policy, AuthorityInstance authority,
-                                     OutcomeStore &outcomes, StatusRuntimeConfiguration configuration)
+                                     OutcomeStore &outcomes,
+                                     StatusRuntimeConfiguration configuration)
         -> Result<std::unique_ptr<StatusRuntime>>;
 
     StatusRuntime(const StatusRuntime &) = delete;

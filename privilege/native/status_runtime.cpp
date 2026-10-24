@@ -1,9 +1,22 @@
 #include "status_runtime.hpp"
 
+#include "authority_instance.hpp"
+#include "broker.hpp"
+#include "outcomes.hpp"
+#include "scope.hpp"
+#include "status_helper_crypto.hpp"
+#include "status_owner_adapter.hpp"
+#include "status_protocol.hpp"
+#include "status_session.hpp"
+#include "types.hpp"
+
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <expected>
+#include <memory>
 #include <sys/random.h>
+#include <sys/types.h>
 #include <unistd.h>
 #include <utility>
 
@@ -36,7 +49,8 @@ auto status_runtime_policy_matches(const RootPolicy &expected, const RootPolicy 
     const BrokerLimits &left = expected.limits();
     const BrokerLimits &right = current.limits();
     const auto same_route = [](const RouteEnrollment &a, const RouteEnrollment &b) {
-        return a.route.id.value == b.route.id.value && a.route.profile.value == b.route.profile.value &&
+        return a.route.id.value == b.route.id.value &&
+               a.route.profile.value == b.route.profile.value &&
                a.route.requester.pinned_key == b.route.requester.pinned_key &&
                a.route.target.pinned_key == b.route.target.pinned_key &&
                a.route.seat.pinned_key == b.route.seat.pinned_key &&
@@ -47,13 +61,12 @@ auto status_runtime_policy_matches(const RootPolicy &expected, const RootPolicy 
                a.target_broker.pinned_key == b.target_broker.pinned_key &&
                a.seat_broker.pinned_key == b.seat_broker.pinned_key &&
                a.allowed_keys.size() == b.allowed_keys.size() &&
-               std::ranges::equal(a.allowed_keys, b.allowed_keys,
-                                  [](const HardwareKeyFingerprint &left,
-                                     const HardwareKeyFingerprint &right) {
-                                      return left.value == right.value;
-                                  }) &&
-               a.caller_uids == b.caller_uids &&
-               a.administrator_uids == b.administrator_uids;
+               std::ranges::equal(
+                   a.allowed_keys, b.allowed_keys,
+                   [](const HardwareKeyFingerprint &left, const HardwareKeyFingerprint &right) {
+                       return left.value == right.value;
+                   }) &&
+               a.caller_uids == b.caller_uids && a.administrator_uids == b.administrator_uids;
     };
     return expected.boot_identity().value == current.boot_identity().value &&
            expected.profile().value == current.profile().value &&
@@ -67,7 +80,7 @@ auto status_runtime_policy_matches(const RootPolicy &expected, const RootPolicy 
 }
 
 auto status_runtime_session_policy(const RootPolicy &policy, const RouteId &route_id,
-                                  const StatusRuntimeConfiguration &configuration)
+                                   const StatusRuntimeConfiguration &configuration)
     -> Result<StatusSessionPolicy> {
     const RouteEnrollment *const route = policy.find_route(route_id);
     if (route == nullptr || !valid_configuration(configuration)) {
@@ -92,6 +105,7 @@ auto StatusRuntimePolicyGate::ready() const -> Result<void> {
 auto SystemStatusNonceSource::next() -> Result<Nonce> {
     Nonce nonce{};
     if (::getrandom(nonce.value.data(), nonce.value.size(), 0U) !=
+        // INVARIANT: A nonce has 32 bytes, which fits in the platform's signed byte-count type.
         static_cast<ssize_t>(nonce.value.size())) {
         return std::unexpected{Error::unavailable};
     }
@@ -123,19 +137,20 @@ auto StatusRuntime::create(RootPolicy policy, AuthorityInstance authority, Outco
     if (!crypto.has_value()) {
         return std::unexpected{crypto.error()};
     }
-    auto policy_reader = std::make_unique<RootOwnedStatusRuntimePolicyReader>(configuration.policy_path);
+    auto policy_reader =
+        std::make_unique<RootOwnedStatusRuntimePolicyReader>(configuration.policy_path);
     auto runtime = std::make_unique<StatusRuntime>(
         std::move(policy), std::move(authority), outcomes, std::move(*crypto),
         std::move(policy_reader), std::move(configuration), ConstructionToken{});
     for (const RouteEnrollment &enrollment : runtime->policy_.routes()) {
         const auto session_policy = status_runtime_session_policy(
             runtime->policy_, enrollment.route.id, runtime->configuration_);
-        auto session = session_policy.has_value()
-                           ? StatusSession::create(*session_policy, runtime->owner_authority_,
-                                             runtime->nonces_, *runtime->crypto_, *runtime->crypto_,
-                                             runtime->clock_)
-                           : Result<std::unique_ptr<StatusSession>>{
-                                 std::unexpected{session_policy.error()}};
+        auto session =
+            session_policy.has_value()
+                ? StatusSession::create(*session_policy, runtime->owner_authority_,
+                                        runtime->nonces_, *runtime->crypto_, *runtime->crypto_,
+                                        runtime->clock_)
+                : Result<std::unique_ptr<StatusSession>>{std::unexpected{session_policy.error()}};
         if (!session.has_value() ||
             !runtime->sessions_.emplace(enrollment.route.id.value, std::move(*session)).second) {
             return std::unexpected{Error::denied};
