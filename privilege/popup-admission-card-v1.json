@@ -1,0 +1,43 @@
+{
+  "record": "PUC\\u0001",
+  "hash": "SHA-256 of the complete canonical PUC record, with no additional prefix",
+  "field_order": [
+    "request_id: 16 raw bytes",
+    "target_boot_identity: u32 big-endian length then 32 bytes",
+    "target_remaining_lifetime_ns: u64 big-endian",
+    "requester_label: u32 big-endian length then bytes",
+    "target_label: u32 big-endian length then bytes",
+    "seat_label: u32 big-endian length then bytes",
+    "requesting_account: u32 big-endian length then bytes",
+    "execution_account: u32 big-endian length then bytes",
+    "selected_key_label: u32 big-endian length then bytes",
+    "key_fingerprint: u32 big-endian length then bytes",
+    "argv_count: u32 big-endian",
+    "argv: argv_count repetitions of u32 big-endian length then raw bytes"
+  ],
+  "golden_vector": {
+    "request_id_hex": "01010101010101010101010101010101",
+    "target_boot_identity_hex": "0505050505050505050505050505050505050505050505050505050505050505",
+    "target_remaining_lifetime_ns": 120000000000,
+    "requester_label": "omarchy-main",
+    "target_label": "omarchy-basement",
+    "seat_label": "omarchy-legion-laptop",
+    "requesting_account": "ntw",
+    "execution_account": "root",
+    "selected_key_label": "0406",
+    "key_fingerprint": "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+    "argv_hex": ["2f7573722f62696e2f6964", "2d2d75736572", ""],
+    "record_hex": "50554301010101010101010101010101010101010000002005050505050505050505050505050505050505050505050505050505050505050000001bf08eb0000000000c6f6d61726368792d6d61696e000000106f6d61726368792d626173656d656e74000000156f6d61726368792d6c6567696f6e2d6c6170746f70000000036e747700000004726f6f740000000430343036000000325348413235363a41414141414141414141414141414141414141414141414141414141414141414141414141414141414141000000030000000b2f7573722f62696e2f6964000000062d2d7573657200000000",
+    "sha256_hex": "22c01397f70cc2af23015286ec83a32f46d7c4e41fd41a4d196089ce2a071f2c"
+  },
+  "validation": {
+    "target_boot_identity_bytes": 32,
+    "target_remaining_lifetime_ns": "positive and no more than 600000000000",
+    "labels": "1 to 80 printable ASCII bytes, no leading or trailing space, no case-insensitive unknown",
+    "requesting_account": "ntw",
+    "execution_account": "root",
+    "selected_key_label": ["0406", "0407"],
+    "key_fingerprint": "SHA256: followed by exactly 43 ASCII base64 characters",
+    "argv": "1 to 64 arguments; argv[0] nonempty; each at most 4096 bytes with no NUL; aggregate at most 16384 bytes"
+  }
+}

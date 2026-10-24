@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <expected>
 #include <iostream>
+#include <string>
 #include <string_view>
 
 namespace privilege = omarchy::privilege;
@@ -54,6 +55,45 @@ template <std::size_t Size>
     result.approval_seat.pinned_key = bytes("seat");
     result.selected_key.value = bytes("0406");
     result.one_use_nonce.value = filled<32U>(std::byte{4});
+    return result;
+}
+
+[[nodiscard]] auto fingerprint() -> privilege::Bytes {
+    privilege::Bytes result(50U, std::byte{'A'});
+    constexpr std::string_view prefix{"SHA256:"};
+    for (std::size_t index{}; index < prefix.size(); ++index) {
+        result[index] = static_cast<std::byte>(static_cast<unsigned char>(prefix[index]));
+    }
+    return result;
+}
+
+[[nodiscard]] auto card() -> privilege::PopupAdmissionCard {
+    privilege::PopupAdmissionCard result{};
+    result.request_id.value = filled<16U>(std::byte{1});
+    result.target_boot_identity.value = privilege::Bytes(32U, std::byte{5});
+    result.target_remaining_lifetime = std::chrono::seconds{120};
+    result.requester_label = bytes("omarchy-main");
+    result.target_label = bytes("omarchy-basement");
+    result.seat_label = bytes("omarchy-legion-laptop");
+    result.requesting_account = bytes("ntw");
+    result.execution_account = bytes("root");
+    result.selected_key_label = bytes("0406");
+    result.key_fingerprint.value = fingerprint();
+    result.argv = {bytes("/usr/bin/id"), bytes("--user"), privilege::Bytes{}};
+    return result;
+}
+
+[[nodiscard]] auto hex(const privilege::Bytes &value) -> std::string {
+    constexpr std::array digits{
+        '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f',
+    };
+    std::string result;
+    result.reserve(value.size() * 2U);
+    for (const std::byte byte : value) {
+        const auto number = std::to_integer<unsigned int>(byte);
+        result.push_back(digits[number >> 4U]);
+        result.push_back(digits[number & 0x0FU]);
+    }
     return result;
 }
 
@@ -137,6 +177,41 @@ class FixtureVerifier final : public privilege::PopupAdmissionVerifier {
                  "over-two-second record refuses");
 }
 
+[[nodiscard]] auto canonical_card_binds_displayed_context() -> bool {
+    constexpr std::string_view record_golden{
+        "505543010101010101010101010101010101010100000020050505050505050505050505050505050505050505"
+        "05050505050505050505050000001bf08eb0000000000c6f6d61726368792d6d61696e000000106f6d61726368"
+        "792d626173656d656e74000000156f6d61726368792d6c6567696f6e2d6c6170746f70000000036e7477000000"
+        "04726f6f740000000430343036000000325348413235363a414141414141414141414141414141414141414141"
+        "41414141414141414141414141414141414141414141000000030000000b2f7573722f62696e2f696400000006"
+        "2d2d7573657200000000"};
+    constexpr std::string_view digest_golden{
+        "22c01397f70cc2af23015286ec83a32f46d7c4e41fd41a4d196089ce2a071f2c"};
+    const auto value = card();
+    const auto encoded = privilege::encode_popup_admission_card(value);
+    const auto digest = privilege::popup_admission_card_digest(value);
+    if (!encoded.has_value() || !digest.has_value()) {
+        return false;
+    }
+    const auto decoded = privilege::decode_popup_admission_card(*encoded);
+    auto changed = value;
+    changed.argv.at(1U) = bytes("--group");
+    const auto changed_digest = privilege::popup_admission_card_digest(changed);
+    auto changed_label = value;
+    changed_label.target_label = bytes("omarchy-main");
+    const auto changed_label_digest = privilege::popup_admission_card_digest(changed_label);
+    return check(decoded.has_value() && decoded->argv == value.argv &&
+                     decoded->target_boot_identity.value == value.target_boot_identity.value &&
+                     decoded->target_remaining_lifetime == value.target_remaining_lifetime,
+                 "canonical card decodes") &&
+           check(changed_digest.has_value() && changed_digest->value != digest->value,
+                 "changed command changes card digest") &&
+           check(changed_label_digest.has_value() && changed_label_digest->value != digest->value,
+                 "changed target label changes card digest") &&
+           check(hex(*encoded) == record_golden, "card record matches cross-language vector") &&
+           check(hex(digest->value) == digest_golden, "card digest matches cross-language vector");
+}
+
 [[nodiscard]] auto root_signed_record_consumes_once() -> bool {
     const FixtureClock clock;
     FixtureVerifier verifier;
@@ -215,7 +290,8 @@ class FixtureVerifier final : public privilege::PopupAdmissionVerifier {
 } // namespace
 
 auto main() -> int {
-    return canonical_record_refuses_changed_bindings() && root_signed_record_consumes_once() &&
+    return canonical_record_refuses_changed_bindings() &&
+                   canonical_card_binds_displayed_context() && root_signed_record_consumes_once() &&
                    rejects_expiry_and_issuer_changes() &&
                    rejects_expiry_during_signature_verification()
                ? 0

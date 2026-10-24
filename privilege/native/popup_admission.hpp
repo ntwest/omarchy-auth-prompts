@@ -43,6 +43,24 @@ struct SignedPopupAdmission final {
     Bytes signature;
 };
 
+// PUC\x01 is the card contract between the root admission service and the user-session panel.
+// The target lifetime is a signed duration from the target's boot epoch. It is descriptive only:
+// the seat never compares that duration to its own monotonic clock. The panel's live countdown is
+// derived solely from PopupAdmission::expires_at after its signature is verified.
+struct PopupAdmissionCard final {
+    RequestId request_id;
+    BootIdentity target_boot_identity;
+    std::chrono::nanoseconds target_remaining_lifetime{};
+    Bytes requester_label;
+    Bytes target_label;
+    Bytes seat_label;
+    Bytes requesting_account;
+    Bytes execution_account;
+    Bytes selected_key_label;
+    HardwareKeyFingerprint key_fingerprint;
+    Argv argv;
+};
+
 // The caller supplies every field it independently obtained while preparing the UI. Equality is
 // exact so a valid record cannot be replayed for another card, listener, process, key, or seat.
 struct PopupAdmissionBinding final {
@@ -110,5 +128,13 @@ class PopupAdmissionUseRegistry final {
 // a polkit cookie, a target challenge, or a route capability.
 [[nodiscard]] auto encode_popup_admission_record(const PopupAdmission &admission) -> Result<Bytes>;
 [[nodiscard]] auto decode_popup_admission_record(ByteView record) -> Result<PopupAdmission>;
+
+// PUC\x01 serializes every fixed user-visible approval field. The fixed `numbered-argv-v1`
+// renderer consumes argv directly. Dynamic countdown/status strings are derived from the verified
+// PUA record and are therefore not independently accepted from panel IPC.
+[[nodiscard]] auto encode_popup_admission_card(const PopupAdmissionCard &card) -> Result<Bytes>;
+[[nodiscard]] auto decode_popup_admission_card(ByteView record) -> Result<PopupAdmissionCard>;
+[[nodiscard]] auto popup_admission_card_digest(const PopupAdmissionCard &card)
+    -> Result<ChallengeDigest>;
 
 } // namespace omarchy::privilege

@@ -11,7 +11,10 @@
 #include <memory>
 #include <mutex>
 #include <span>
+#include <string_view>
 #include <utility>
+
+#include <openssl/evp.h>
 
 namespace omarchy::privilege {
 namespace {
@@ -22,6 +25,12 @@ constexpr std::array record_magic{
     std::byte{'A'},
     std::byte{1},
 };
+constexpr std::array card_magic{
+    std::byte{'P'},
+    std::byte{'U'},
+    std::byte{'C'},
+    std::byte{1},
+};
 constexpr std::size_t digest_bytes{32U};
 constexpr std::size_t boot_identity_bytes{32U};
 constexpr std::size_t maximum_machine_identity_bytes{512U};
@@ -29,6 +38,8 @@ constexpr std::size_t maximum_socket_address_bytes{108U};
 constexpr std::size_t maximum_request_key_bytes{64U};
 constexpr auto maximum_lifetime = std::chrono::seconds{2};
 constexpr UserId root_uid{0U};
+constexpr std::size_t maximum_card_label_bytes{80U};
+constexpr std::size_t maximum_key_fingerprint_bytes{50U};
 
 class Writer final {
   public:
@@ -69,6 +80,13 @@ class Writer final {
     [[nodiscard]] auto blob(const ByteView value, const std::size_t maximum) -> bool {
         if (value.empty() || value.size() > maximum ||
             value.size() > std::numeric_limits<std::uint32_t>::max()) {
+            return false;
+        }
+        return u32(static_cast<std::uint32_t>(value.size())) && bytes(value);
+    }
+
+    [[nodiscard]] auto field(const ByteView value, const std::size_t maximum) -> bool {
+        if (value.size() > maximum || value.size() > std::numeric_limits<std::uint32_t>::max()) {
             return false;
         }
         return u32(static_cast<std::uint32_t>(value.size())) && bytes(value);
@@ -130,6 +148,14 @@ class Reader final {
         const auto size = u32();
         if (!size.has_value() || *size == 0U || *size > maximum ||
             *size > input_.size() - offset_) {
+            return std::unexpected{Error::invalid_input};
+        }
+        return fixed(static_cast<std::size_t>(*size));
+    }
+
+    [[nodiscard]] auto field(const std::size_t maximum) -> Result<Bytes> {
+        const auto size = u32();
+        if (!size.has_value() || *size > maximum || *size > input_.size() - offset_) {
             return std::unexpected{Error::invalid_input};
         }
         return fixed(static_cast<std::size_t>(*size));
@@ -198,9 +224,99 @@ template <std::size_t Size>
            !binding.selected_key.value.empty() && binding.selected_key.value.size() <= digest_bytes;
 }
 
-[[nodiscard]] auto frame_has_header(const ByteView frame) noexcept -> bool {
-    return frame.size() >= record_magic.size() && frame.size() <= Limits::maximum_frame_bytes &&
-           std::ranges::equal(frame.first(record_magic.size()), record_magic);
+[[nodiscard]] auto safe_label(const ByteView value) noexcept -> bool {
+    if (value.empty() || value.size() > maximum_card_label_bytes ||
+        value.front() == std::byte{' '} || value.back() == std::byte{' '}) {
+        return false;
+    }
+    bool unknown{};
+    constexpr std::array unknown_text{
+        std::byte{'u'}, std::byte{'n'}, std::byte{'k'}, std::byte{'n'},
+        std::byte{'o'}, std::byte{'w'}, std::byte{'n'},
+    };
+    for (const std::byte byte : value) {
+        const auto character = std::to_integer<unsigned char>(byte);
+        if (character < 32U || character > 126U) {
+            return false;
+        }
+    }
+    for (std::size_t start{}; start + unknown_text.size() <= value.size(); ++start) {
+        bool match{true};
+        for (std::size_t index{}; index < unknown_text.size(); ++index) {
+            const auto character = std::to_integer<unsigned char>(value[start + index]);
+            const auto lower = character >= static_cast<unsigned char>('A') &&
+                                       character <= static_cast<unsigned char>('Z')
+                                   ? static_cast<unsigned char>(character + 32U)
+                                   : character;
+            if (static_cast<std::byte>(lower) != unknown_text[index]) {
+                match = false;
+                break;
+            }
+        }
+        unknown = unknown || match;
+    }
+    return !unknown;
+}
+
+[[nodiscard]] auto bytes_are(const ByteView value, const std::string_view expected) noexcept
+    -> bool {
+    return value.size() == expected.size() &&
+           std::ranges::equal(value, expected, [](const std::byte byte, const char character) {
+               return std::to_integer<unsigned char>(byte) == static_cast<unsigned char>(character);
+           });
+}
+
+[[nodiscard]] auto valid_fingerprint(const ByteView value) noexcept -> bool {
+    return value.size() == maximum_key_fingerprint_bytes && bytes_are(value.first(7U), "SHA256:") &&
+           std::ranges::all_of(value.subspan(7U), [](const std::byte byte) {
+               const auto character = std::to_integer<unsigned char>(byte);
+               return (character >= static_cast<unsigned char>('A') &&
+                       character <= static_cast<unsigned char>('Z')) ||
+                      (character >= static_cast<unsigned char>('a') &&
+                       character <= static_cast<unsigned char>('z')) ||
+                      (character >= static_cast<unsigned char>('0') &&
+                       character <= static_cast<unsigned char>('9')) ||
+                      character == static_cast<unsigned char>('+') ||
+                      character == static_cast<unsigned char>('/');
+           });
+}
+
+[[nodiscard]] auto valid_argv(const Argv &argv) noexcept -> bool {
+    if (argv.empty() || argv.size() > Limits::maximum_arguments || argv.front().empty()) {
+        return false;
+    }
+    std::size_t total{};
+    for (const Bytes &argument : argv) {
+        if (argument.size() > Limits::maximum_argument_bytes ||
+            std::ranges::contains(argument, std::byte{})) {
+            return false;
+        }
+        if (argument.size() > Limits::maximum_aggregate_argument_bytes - total) {
+            return false;
+        }
+        total += argument.size();
+    }
+    return true;
+}
+
+[[nodiscard]] auto valid_card(const PopupAdmissionCard &card) noexcept -> bool {
+    return nonzero(card.request_id.value) &&
+           card.target_boot_identity.value.size() == boot_identity_bytes &&
+           card.target_remaining_lifetime.count() > 0 &&
+           card.target_remaining_lifetime <= Limits::maximum_approval_duration &&
+           safe_label(card.requester_label) && safe_label(card.target_label) &&
+           safe_label(card.seat_label) && bytes_are(card.requesting_account, "ntw") &&
+           bytes_are(card.execution_account, "root") &&
+           (bytes_are(card.selected_key_label, "0406") ||
+            bytes_are(card.selected_key_label, "0407")) &&
+           valid_fingerprint(card.key_fingerprint.value) && valid_argv(card.argv);
+}
+
+template <std::size_t Size>
+[[nodiscard]] auto frame_has_header(const ByteView frame,
+                                    const std::array<std::byte, Size> &magic) noexcept -> bool {
+    return frame.size() >= magic.size() && frame.size() <= Limits::maximum_frame_bytes &&
+           std::ranges::equal(frame.first(magic.size()), magic);
 }
 
 [[nodiscard]] auto write_time(Writer &writer, const std::chrono::nanoseconds value) -> bool {
@@ -318,7 +434,7 @@ auto encode_popup_admission_record(const PopupAdmission &admission) -> Result<By
 }
 
 auto decode_popup_admission_record(const ByteView record) -> Result<PopupAdmission> {
-    if (!frame_has_header(record)) {
+    if (!frame_has_header(record, record_magic)) {
         return std::unexpected{Error::invalid_input};
     }
     Reader reader{record.subspan(record_magic.size())};
@@ -385,6 +501,120 @@ auto decode_popup_admission_record(const ByteView record) -> Result<PopupAdmissi
     return canonical.has_value() && std::ranges::equal(*canonical, record)
                ? Result<PopupAdmission>{std::move(admission)}
                : Result<PopupAdmission>{std::unexpected{Error::invalid_input}};
+}
+
+auto encode_popup_admission_card(const PopupAdmissionCard &card) -> Result<Bytes> {
+    Writer writer;
+    if (!valid_card(card) || !writer.bytes(card_magic) || !writer.bytes(card.request_id.value) ||
+        !writer.blob(card.target_boot_identity.value, boot_identity_bytes) ||
+        !write_time(writer, card.target_remaining_lifetime) ||
+        !writer.blob(card.requester_label, maximum_card_label_bytes) ||
+        !writer.blob(card.target_label, maximum_card_label_bytes) ||
+        !writer.blob(card.seat_label, maximum_card_label_bytes) ||
+        !writer.blob(card.requesting_account, maximum_card_label_bytes) ||
+        !writer.blob(card.execution_account, maximum_card_label_bytes) ||
+        !writer.blob(card.selected_key_label, maximum_card_label_bytes) ||
+        !writer.blob(card.key_fingerprint.value, maximum_key_fingerprint_bytes) ||
+        !writer.u32(static_cast<std::uint32_t>(card.argv.size()))) {
+        return std::unexpected{Error::invalid_input};
+    }
+    for (const Bytes &argument : card.argv) {
+        if (!writer.field(argument, Limits::maximum_argument_bytes)) {
+            return std::unexpected{Error::invalid_input};
+        }
+    }
+    return std::move(writer).release();
+}
+
+auto decode_popup_admission_card(const ByteView record) -> Result<PopupAdmissionCard> {
+    if (!frame_has_header(record, card_magic)) {
+        return std::unexpected{Error::invalid_input};
+    }
+    Reader reader{record.subspan(card_magic.size())};
+    const auto request = reader.fixed(16U);
+    const auto boot = request.has_value() ? reader.blob(boot_identity_bytes)
+                                          : Result<Bytes>{std::unexpected{request.error()}};
+    const auto lifetime = boot.has_value()
+                              ? read_time(reader)
+                              : Result<std::chrono::nanoseconds>{std::unexpected{boot.error()}};
+    const auto requester = lifetime.has_value() ? reader.blob(maximum_card_label_bytes)
+                                                : Result<Bytes>{std::unexpected{lifetime.error()}};
+    const auto target = requester.has_value() ? reader.blob(maximum_card_label_bytes)
+                                              : Result<Bytes>{std::unexpected{requester.error()}};
+    const auto seat = target.has_value() ? reader.blob(maximum_card_label_bytes)
+                                         : Result<Bytes>{std::unexpected{target.error()}};
+    const auto requester_user = seat.has_value() ? reader.blob(maximum_card_label_bytes)
+                                                 : Result<Bytes>{std::unexpected{seat.error()}};
+    const auto execution_user = requester_user.has_value()
+                                    ? reader.blob(maximum_card_label_bytes)
+                                    : Result<Bytes>{std::unexpected{requester_user.error()}};
+    const auto selected_key = execution_user.has_value()
+                                  ? reader.blob(maximum_card_label_bytes)
+                                  : Result<Bytes>{std::unexpected{execution_user.error()}};
+    const auto fingerprint = selected_key.has_value()
+                                 ? reader.blob(maximum_key_fingerprint_bytes)
+                                 : Result<Bytes>{std::unexpected{selected_key.error()}};
+    const auto argc = fingerprint.has_value()
+                          ? reader.u32()
+                          : Result<std::uint32_t>{std::unexpected{fingerprint.error()}};
+    if (!request.has_value() || !boot.has_value() || !lifetime.has_value() ||
+        !requester.has_value() || !target.has_value() || !seat.has_value() ||
+        !requester_user.has_value() || !execution_user.has_value() || !selected_key.has_value() ||
+        !fingerprint.has_value() || !argc.has_value() || *argc == 0U ||
+        *argc > Limits::maximum_arguments) {
+        return std::unexpected{Error::invalid_input};
+    }
+    Argv argv;
+    argv.reserve(*argc);
+    for (std::uint32_t index{}; index < *argc; ++index) {
+        const auto argument = reader.field(Limits::maximum_argument_bytes);
+        if (!argument.has_value()) {
+            return std::unexpected{argument.error()};
+        }
+        argv.push_back(*argument);
+    }
+    if (!reader.at_end()) {
+        return std::unexpected{Error::invalid_input};
+    }
+    PopupAdmissionCard card{};
+    card.target_boot_identity.value = *boot;
+    card.target_remaining_lifetime = *lifetime;
+    card.requester_label = *requester;
+    card.target_label = *target;
+    card.seat_label = *seat;
+    card.requesting_account = *requester_user;
+    card.execution_account = *execution_user;
+    card.selected_key_label = *selected_key;
+    card.key_fingerprint.value = *fingerprint;
+    card.argv = std::move(argv);
+    std::ranges::copy(*request, card.request_id.value.begin());
+    if (!valid_card(card)) {
+        return std::unexpected{Error::invalid_input};
+    }
+    const auto canonical = encode_popup_admission_card(card);
+    return canonical.has_value() && std::ranges::equal(*canonical, record)
+               ? Result<PopupAdmissionCard>{std::move(card)}
+               : Result<PopupAdmissionCard>{std::unexpected{Error::invalid_input}};
+}
+
+auto popup_admission_card_digest(const PopupAdmissionCard &card) -> Result<ChallengeDigest> {
+    const auto record = encode_popup_admission_card(card);
+    if (!record.has_value()) {
+        return std::unexpected{record.error()};
+    }
+    std::array<unsigned char, EVP_MAX_MD_SIZE> digest{};
+    unsigned int digest_size{};
+    if (EVP_Digest(record->data(), record->size(), digest.data(), &digest_size, EVP_sha256(),
+                   nullptr) != 1 ||
+        digest_size != digest_bytes) {
+        return std::unexpected{Error::unavailable};
+    }
+    ChallengeDigest result{};
+    result.value.reserve(digest_size);
+    for (std::size_t index{}; index < digest_size; ++index) {
+        result.value.push_back(static_cast<std::byte>(digest[index]));
+    }
+    return result;
 }
 
 } // namespace omarchy::privilege

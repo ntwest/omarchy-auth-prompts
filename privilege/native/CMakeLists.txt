@@ -292,6 +292,7 @@ find_package(PkgConfig REQUIRED)
 find_package(OpenSSL REQUIRED COMPONENTS Crypto)
 target_link_libraries(omarchy_privilege_protocol PRIVATE OpenSSL::Crypto)
 target_link_libraries(omarchy_privilege_status_protocol PRIVATE OpenSSL::Crypto)
+target_link_libraries(omarchy_privilege_popup_admission PRIVATE OpenSSL::Crypto)
 pkg_check_modules(SYSTEMD REQUIRED IMPORTED_TARGET libsystemd)
 add_library(omarchy_privilege_launcher
     "${CMAKE_CURRENT_SOURCE_DIR}/launcher.cpp"
