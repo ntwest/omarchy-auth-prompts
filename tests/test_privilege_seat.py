@@ -64,6 +64,7 @@ class _SoftwareBrokerPin:
 
 
 _TARGET_BROKER = _SoftwareBrokerPin("SHA256:target-broker")
+_BROKER_SIGNATURE = b"software-broker-signature"
 
 
 @dataclass(frozen=True)
@@ -72,6 +73,7 @@ class _SignedChallenge:
 
     challenge: Challenge
     signed_frame: bytes
+    signature: bytes | None
     broker_pin: _SoftwareBrokerPin
     purpose: BrokerPurpose
     presentation_verified: bool
@@ -84,6 +86,7 @@ class _NativeChallengeVerifier:
     expected_challenge: Challenge
     expected_broker_pin: _SoftwareBrokerPin = _TARGET_BROKER
     expected_purpose: BrokerPurpose = BrokerPurpose.CHALLENGE
+    expected_signature: bytes = _BROKER_SIGNATURE
     calls: list[object] = field(default_factory=list)
 
     def verify(
@@ -102,6 +105,7 @@ class _NativeChallengeVerifier:
             or envelope.purpose is not self.expected_purpose
             or envelope.challenge.protocol_version != 1
             or envelope.signed_frame != encode_challenge(self.expected_challenge)
+            or envelope.signature != self.expected_signature
         ):
             return None
         return self.expected_challenge
@@ -202,11 +206,13 @@ def _signed_challenge(
     purpose: BrokerPurpose = BrokerPurpose.CHALLENGE,
     presentation_verified: bool = True,
     signed_frame: bytes | None = None,
+    signature: bytes | None = _BROKER_SIGNATURE,
 ) -> _SignedChallenge:
     """Build a transport fixture with exact bytes from the canonical frame encoder."""
     return _SignedChallenge(
         challenge=challenge,
         signed_frame=encode_challenge(challenge) if signed_frame is None else signed_frame,
+        signature=signature,
         broker_pin=broker_pin,
         purpose=purpose,
         presentation_verified=presentation_verified,
@@ -284,17 +290,25 @@ def test_seat_requires_exact_target_broker_verification_before_popup_or_pin() ->
         turns=_Turns(),
         verifier=verifier,
     )
-    valid = _signed_challenge(canonical)
-
-    assert controller.run(valid).signature == b"software-signature"
-    assert verifier.calls == [valid]
-    assert len(popup.contexts) == 1
-    assert len(signer.calls) == 1
-
     modified_invocation = replace(
         canonical,
         invocation=replace(canonical.invocation, argv=(b"/usr/bin/whoami",)),
     )
+    altered_envelope = _signed_challenge(
+        modified_invocation,
+        signed_frame=encode_challenge(canonical),
+        signature=_BROKER_SIGNATURE,
+    )
+
+    assert controller.run(altered_envelope).signature == b"software-signature"
+    assert verifier.calls == [altered_envelope]
+    assert len(popup.contexts) == 1
+    context = popup.contexts[0]
+    assert isinstance(context, _CardContext)
+    assert context.command == ("/usr/bin/id", "-u")
+    assert len(signer.calls) == 1
+    assert signer.calls[0][0] is canonical
+
     unsupported_version = replace(canonical, protocol_version=2)
     rejected = (
         canonical,
@@ -304,7 +318,8 @@ def test_seat_requires_exact_target_broker_verification_before_popup_or_pin() ->
             presentation_verified=True,
         ),
         _signed_challenge(canonical, purpose=BrokerPurpose.ORIGIN, presentation_verified=True),
-        _signed_challenge(modified_invocation, presentation_verified=True),
+        _signed_challenge(canonical, signature=None, presentation_verified=True),
+        _signed_challenge(canonical, signature=b"forged-broker-signature", presentation_verified=True),
         _signed_challenge(
             unsupported_version,
             presentation_verified=True,
