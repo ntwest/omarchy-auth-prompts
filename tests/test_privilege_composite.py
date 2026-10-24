@@ -586,7 +586,7 @@ def test_crypto_installed_binary_recheck_refuses_substitution(tmp_path: Path) ->
         for name in names:
             (output / name).write_bytes(f"{mode}-{name}".encode())
         (output / "artifacts.sha256").write_text(
-            "".join(f"{_hash(output / name)}  {output / name}\n" for name in names)
+            "".join(f"{_hash(output / name)}  {name}\n" for name in names)
         )
     command = 'source "$1"; crypto_verify_built_artifacts "$2"'
     accepted = subprocess.run(
@@ -602,7 +602,7 @@ def test_crypto_installed_binary_recheck_refuses_substitution(tmp_path: Path) ->
     assert rejected.returncode != 0
     production = root / ".privilege-build/crypto/guest-production"
     (production / "privilege-verify").write_bytes(b"production-privilege-verify")
-    duplicate = f"{_hash(production / 'privilege-sign')}  {production / 'privilege-sign'}\n"
+    duplicate = f"{_hash(production / 'privilege-sign')}  privilege-sign\n"
     (production / "artifacts.sha256").write_text(duplicate * 4)
     rejected_duplicate = subprocess.run(
         ["bash", "-c", command, "bash", str(functions), str(root)],

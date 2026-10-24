@@ -57,9 +57,11 @@ if [[ $mode == proof ]]; then proof_cppflags=(CPPFLAGS=-DPRIVILEGE_PROOF_PROVIDE
 )
 for name in privilege-sign privilege-verify privilege-broker-sign; do cp "$output/source/$name" "$output/$name"; done
 if [[ $mode == production ]] && "$output/privilege-verify" --capabilities | grep -q '"proof_provider":true'; then printf 'production helper contains proof provider\n' >&2; exit 65; fi
-sha256sum "$output"/privilege-sign "$output"/privilege-verify "$output"/privilege-broker-sign >"$output/artifacts.sha256"
-recipe=$({ printf '%s\n' "$mode"; sha256sum "$crypto_dir/build.sh" "$crypto_dir/upstream.lock" "$crypto_dir/approval-helper.patch" "$crypto_dir/approval-helper.c"; } | sha256sum | awk '{print $1}')
+(cd "$output" && sha256sum privilege-sign privilege-verify privilege-broker-sign >artifacts.sha256)
+# shellcheck source=recipe.sh
+source "$crypto_dir/recipe.sh"
+recipe=$(privilege_crypto_recipe_digest "$crypto_dir" "$mode")
 proof=false
 if [[ $mode == proof ]]; then proof=true; fi
 printf '{"schema":1,"mode":"%s","version":"%s","proof_provider":%s,"source_tree_sha256":"%s","archive_sha256":"%s","recipe_sha256":"%s"}\n' "$mode" "$VERSION" "$proof" "$SOURCE_TREE_SHA256" "$ARCHIVE_SHA256" "$recipe" >"$output/manifest.json"
-sha256sum "$output/manifest.json" >>"$output/artifacts.sha256"
+(cd "$output" && sha256sum manifest.json >>artifacts.sha256)

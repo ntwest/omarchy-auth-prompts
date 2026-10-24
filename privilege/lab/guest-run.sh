@@ -1194,17 +1194,13 @@ crypto_verify_built_artifacts() {
         count=0
         seen=()
         while IFS= read -r line; do
-            [[ $line =~ ^([0-9a-f]{64})\ \ (/[^[:space:]]+)$ ]] || return 1
+            [[ $line =~ ^([0-9a-f]{64})\ \ (privilege-sign|privilege-verify|privilege-broker-sign|manifest\.json)$ ]] || return 1
             digest=${BASH_REMATCH[1]}
             name=${BASH_REMATCH[2]}
-            case $name in
-                "$output"/privilege-sign|"$output"/privilege-verify|"$output"/privilege-broker-sign|"$output"/manifest.json) ;;
-                *) return 1 ;;
-            esac
             [[ ! ${seen[$name]+present} ]] || return 1
             seen[$name]=1
-            test -f "$name" && test ! -L "$name"
-            test "$(sha256sum "$name" | awk '{print $1}')" = "$digest"
+            test -f "$output/$name" && test ! -L "$output/$name"
+            test "$(sha256sum "$output/$name" | awk '{print $1}')" = "$digest"
             ((count += 1))
         done <"$manifest"
         test "$count" -eq 4 && test "${#seen[@]}" -eq 4

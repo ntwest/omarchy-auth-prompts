@@ -29,7 +29,7 @@ make_private_dir() {
 
 make_private_dir "$build/reports"
 if [[ $suite == authority || $suite == authority-one || $suite == authority-lifecycle || $suite == authority-timing || $suite == authority-seat-loss || $suite == authority-multiple || $suite == authority-seat-death || $suite == authority-reverse ]]; then
-    lab_verify_task4_production "$repo" review18-production || {
+    lab_verify_task4_production "$repo" review19-production || {
         printf 'reviewed Task 4 production verifier is stale or unauthenticated\n' >&2
         exit 70
     }
@@ -309,7 +309,7 @@ verify_proof_inputs() {
         lab_verify_inputs "$suite" "$repo" "$input_manifest" || return 1
         lab_verify_seed "$suite" "$seed_dir" "$seed_dir/$suite-seed.sha256" || return 1
         if [[ $suite == authority || $suite == authority-one || $suite == authority-lifecycle || $suite == authority-timing || $suite == authority-seat-loss || $suite == authority-multiple || $suite == authority-seat-death || $suite == authority-reverse ]]; then
-            lab_verify_task4_production "$repo" review18-production || return 1
+            lab_verify_task4_production "$repo" review19-production || return 1
         fi
     else
         return 0

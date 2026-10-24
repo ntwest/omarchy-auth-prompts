@@ -44,8 +44,8 @@ _TRUSTED_KEY_FINGERPRINTS: Final = {
     "0407": "SHA256:Zu4xqFPW8D4nZh+bDX30Jvh7zZHDeGxiX3E9EQwRScw",
 }
 _REVIEWED_LOCK_NAMES: Final = {
-    "helper_verify": ".privilege-build/crypto/review18-production/privilege-verify",
-    "helper_manifest": ".privilege-build/crypto/review18-production/manifest.json",
+    "helper_verify": ".privilege-build/crypto/review19-production/privilege-verify",
+    "helper_manifest": ".privilege-build/crypto/review19-production/manifest.json",
 }
 _REVIEWED_PATHS: Final = {
     "helper_verify": "helpers/privilege-verify",

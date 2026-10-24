@@ -1216,8 +1216,8 @@ _PROVENANCE_PREFIXES = {
     "authority-seat-death": "seat_death",
     "authority-reverse": "reverse",
 }
-_PRODUCTION_VERIFIER_SHA256 = "4e84c76c345cd5b79191cdf9ad2ad5dc92de7cf516b439e0f6eec9975b76ca58"
-_PROOF_SIGNER_SHA256 = "7eb3fdf40f3457947c225674c4751071576cae922fc0ec9fc0463d9bd8ff4079"
+_PRODUCTION_VERIFIER_SHA256 = "e647577c5513022cf409ce20f0fc7d50ca659502946a1973e92b1cfb36a10fc6"
+_PROOF_SIGNER_SHA256 = "f2146eaa5215a21103ade347800dcdae6b8a326544cc3f57aeaf6e4a652802fc"
 _COMPOSITE_LIMITS = (
     "Uses a disposable fake SK provider and no physical authenticator.",
     "Reverse routes use two queues in one guest and one stock polkit service; cross-host transport is untested.",
@@ -1379,8 +1379,8 @@ def _required_composite_inputs(inputs: ProofSuiteInputs) -> None:
             required_seed.update({"policy-suite", "policy-transition", "admission-public-blob"})
         else:
             required_source.update({
-                ".privilege-build/crypto/review18-production/privilege-verify",
-                ".privilege-build/crypto/review17-proof/privilege-sign",
+                ".privilege-build/crypto/review19-production/privilege-verify",
+                ".privilege-build/crypto/review19-proof/privilege-sign",
             })
             required_seed.update({"policy-suite", "policy-transition", "production-verifier", "proof-signer", "sk-dummy.so", "authority-one-sign"})
     if not required_source <= source or not required_seed <= seed:
@@ -1481,8 +1481,8 @@ def validate_composite_proof(repository: Path, frozen_revision: str) -> Composit
             previous_source = observed_sources.setdefault(name, digest)
             if previous_source != digest:
                 raise ValidationError(f"guest suites disagree on frozen source: {name}")
-        verifier = source_entries.get(".privilege-build/crypto/review18-production/privilege-verify")
-        signer = source_entries.get(".privilege-build/crypto/review17-proof/privilege-sign")
+        verifier = source_entries.get(".privilege-build/crypto/review19-production/privilege-verify")
+        signer = source_entries.get(".privilege-build/crypto/review19-proof/privilege-sign")
         if verifier is not None and verifier != _PRODUCTION_VERIFIER_SHA256:
             raise ValidationError("reviewed production verifier hash differs")
         if signer is not None and signer != _PROOF_SIGNER_SHA256:
@@ -1525,9 +1525,9 @@ def _capture_frozen_proof(repository: Path) -> FrozenProofRun:
     inputs = tuple(_current_provenance_inputs(repository, suite) for suite in _COMPOSITE_SUITES)
     locked = validate_artifact_lock(repository, inputs)
     if (
-        locked.get(".privilege-build/crypto/review18-production/privilege-verify")
+        locked.get(".privilege-build/crypto/review19-production/privilege-verify")
         != _PRODUCTION_VERIFIER_SHA256
-        or locked.get(".privilege-build/crypto/review17-proof/privilege-sign")
+        or locked.get(".privilege-build/crypto/review19-proof/privilege-sign")
         != _PROOF_SIGNER_SHA256
     ):
         raise ValidationError("proof helper differs from reviewed artifact")

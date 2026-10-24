@@ -381,8 +381,8 @@ def test_fake_sk_signature_verifies_with_reviewed_production_helper(tmp_path: Pa
     """The proof signer and shipped offline verifier agree on key, frame, and SK flags."""
     (tmp_path / ".nobackup").touch()
     repository = Path(__file__).resolve().parent.parent
-    proof = repository / ".privilege-build/crypto/review17-proof"
-    production = repository / ".privilege-build/crypto/review18-production/privilege-verify"
+    proof = repository / ".privilege-build/crypto/review19-proof"
+    production = repository / ".privilege-build/crypto/review19-production/privilege-verify"
     old_production = repository / ".privilege-build/crypto/production/privilege-verify"
     if not all(path.is_file() for path in (proof / "privilege-sign", production, old_production)):
         pytest.skip("Task 4 private proof artifacts are unavailable")
@@ -940,12 +940,12 @@ def test_lifecycle_seed_closes_over_task4_without_scope_test_binaries() -> None:
     )
     source = {line.removeprefix("source:") for line in listed.stdout.splitlines() if line.startswith("source:")}
     seed = {line.removeprefix("seed:") for line in listed.stdout.splitlines() if line.startswith("seed:")}
-    assert {".privilege-build/native/privilege_authority_suite", ".privilege-build/crypto/review18-production/privilege-verify",
-            ".privilege-build/crypto/review17-proof/privilege-sign"} <= source
+    assert {".privilege-build/native/privilege_authority_suite", ".privilege-build/crypto/review19-production/privilege-verify",
+            ".privilege-build/crypto/review19-proof/privilege-sign"} <= source
     assert {"authority-suite", "policy-suite", "production-verifier", "proof-signer", "sk-dummy.so"} <= seed
     assert "scope-suite" not in seed
     assert "outcomes-test" not in seed
-    assert "pair:.privilege-build/crypto/review18-production/privilege-verify|production-verifier" in listed.stdout
+    assert "pair:.privilege-build/crypto/review19-production/privilege-verify|production-verifier" in listed.stdout
 
 
 def test_timing_report_requires_exact_two_native_checks(tmp_path: Path) -> None:
@@ -1010,12 +1010,12 @@ def test_timing_fd3_and_source_seed_contract(tmp_path: Path) -> None:
     assert listed.returncode == 0, listed.stderr
     source = {line.removeprefix("source:") for line in listed.stdout.splitlines() if line.startswith("source:")}
     seed = {line.removeprefix("seed:") for line in listed.stdout.splitlines() if line.startswith("seed:")}
-    assert {".privilege-build/native/privilege_authority_suite", ".privilege-build/crypto/review18-production/privilege-verify",
-            ".privilege-build/crypto/review17-proof/privilege-sign"} <= source
+    assert {".privilege-build/native/privilege_authority_suite", ".privilege-build/crypto/review19-production/privilege-verify",
+            ".privilege-build/crypto/review19-proof/privilege-sign"} <= source
     assert {"authority-suite", "policy-suite", "production-verifier", "proof-signer", "sk-dummy.so"} <= seed
     assert "scope-suite" not in seed
     assert "outcomes-test" not in seed
-    assert "pair:.privilege-build/crypto/review18-production/privilege-verify|production-verifier" in listed.stdout
+    assert "pair:.privilege-build/crypto/review19-production/privilege-verify|production-verifier" in listed.stdout
 
 
 def test_seat_loss_report_requires_exact_two_native_checks(tmp_path: Path) -> None:
@@ -1085,12 +1085,12 @@ def test_seat_loss_source_seed_contract() -> None:
     assert listed.returncode == 0, listed.stderr
     source = {line.removeprefix("source:") for line in listed.stdout.splitlines() if line.startswith("source:")}
     seed = {line.removeprefix("seed:") for line in listed.stdout.splitlines() if line.startswith("seed:")}
-    assert {".privilege-build/native/privilege_authority_suite", ".privilege-build/crypto/review18-production/privilege-verify",
-            ".privilege-build/crypto/review17-proof/privilege-sign"} <= source
+    assert {".privilege-build/native/privilege_authority_suite", ".privilege-build/crypto/review19-production/privilege-verify",
+            ".privilege-build/crypto/review19-proof/privilege-sign"} <= source
     assert {"authority-suite", "policy-suite", "production-verifier", "proof-signer", "sk-dummy.so"} <= seed
     assert "scope-suite" not in seed
     assert "outcomes-test" not in seed
-    assert "pair:.privilege-build/crypto/review18-production/privilege-verify|production-verifier" in listed.stdout
+    assert "pair:.privilege-build/crypto/review19-production/privilege-verify|production-verifier" in listed.stdout
 
 
 def test_multiple_report_requires_exact_three_native_checks(tmp_path: Path) -> None:
@@ -1165,12 +1165,12 @@ def test_multiple_source_seed_contract() -> None:
     assert listed.returncode == 0, listed.stderr
     source = {line.removeprefix("source:") for line in listed.stdout.splitlines() if line.startswith("source:")}
     seed = {line.removeprefix("seed:") for line in listed.stdout.splitlines() if line.startswith("seed:")}
-    assert {".privilege-build/native/privilege_authority_suite", ".privilege-build/crypto/review18-production/privilege-verify",
-            ".privilege-build/crypto/review17-proof/privilege-sign"} <= source
+    assert {".privilege-build/native/privilege_authority_suite", ".privilege-build/crypto/review19-production/privilege-verify",
+            ".privilege-build/crypto/review19-proof/privilege-sign"} <= source
     assert {"authority-suite", "policy-suite", "production-verifier", "proof-signer", "sk-dummy.so"} <= seed
     assert "scope-suite" not in seed
     assert "outcomes-test" not in seed
-    assert "pair:.privilege-build/crypto/review18-production/privilege-verify|production-verifier" in listed.stdout
+    assert "pair:.privilege-build/crypto/review19-production/privilege-verify|production-verifier" in listed.stdout
 
 
 def test_seat_death_report_requires_exact_three_native_checks(tmp_path: Path) -> None:
@@ -1245,12 +1245,12 @@ def test_seat_death_source_seed_contract() -> None:
     assert listed.returncode == 0, listed.stderr
     source = {line.removeprefix("source:") for line in listed.stdout.splitlines() if line.startswith("source:")}
     seed = {line.removeprefix("seed:") for line in listed.stdout.splitlines() if line.startswith("seed:")}
-    assert {".privilege-build/native/privilege_authority_suite", ".privilege-build/crypto/review18-production/privilege-verify",
-            ".privilege-build/crypto/review17-proof/privilege-sign"} <= source
+    assert {".privilege-build/native/privilege_authority_suite", ".privilege-build/crypto/review19-production/privilege-verify",
+            ".privilege-build/crypto/review19-proof/privilege-sign"} <= source
     assert {"authority-suite", "policy-suite", "production-verifier", "proof-signer", "sk-dummy.so"} <= seed
     assert "scope-suite" not in seed
     assert "outcomes-test" not in seed
-    assert "pair:.privilege-build/crypto/review18-production/privilege-verify|production-verifier" in listed.stdout
+    assert "pair:.privilege-build/crypto/review19-production/privilege-verify|production-verifier" in listed.stdout
 
 
 def test_reverse_route_report_requires_one_exact_native_check(tmp_path: Path) -> None:
@@ -1315,12 +1315,12 @@ def test_reverse_route_source_seed_contract() -> None:
     assert listed.returncode == 0, listed.stderr
     source = {line.removeprefix("source:") for line in listed.stdout.splitlines() if line.startswith("source:")}
     seed = {line.removeprefix("seed:") for line in listed.stdout.splitlines() if line.startswith("seed:")}
-    assert {".privilege-build/native/privilege_authority_suite", ".privilege-build/crypto/review18-production/privilege-verify",
-            ".privilege-build/crypto/review17-proof/privilege-sign"} <= source
+    assert {".privilege-build/native/privilege_authority_suite", ".privilege-build/crypto/review19-production/privilege-verify",
+            ".privilege-build/crypto/review19-proof/privilege-sign"} <= source
     assert {"authority-suite", "policy-suite", "production-verifier", "proof-signer", "sk-dummy.so"} <= seed
     assert "scope-suite" not in seed
     assert "outcomes-test" not in seed
-    assert "pair:.privilege-build/crypto/review18-production/privilege-verify|production-verifier" in listed.stdout
+    assert "pair:.privilege-build/crypto/review19-production/privilege-verify|production-verifier" in listed.stdout
 
 
 def test_lifecycle_profile_hash_requires_one_clean_guest_record(tmp_path: Path) -> None:

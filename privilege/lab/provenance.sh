@@ -162,16 +162,16 @@ authority_input_paths=(
     privilege/native/offline_verifier.cpp
     privilege/lab/authority-one-sign privilege/lab/authority-one-askpass
     privilege/crypto/upstream.lock privilege/crypto/approval-helper.patch
-    privilege/crypto/approval-helper.c privilege/crypto/build.sh
-    .privilege-build/crypto/review18-production/privilege-verify
-    .privilege-build/crypto/review18-production/manifest.json
-    .privilege-build/crypto/review18-production/artifacts.sha256
-    .privilege-build/crypto/review17-proof/privilege-sign
-    .privilege-build/crypto/review17-proof/manifest.json
-    .privilege-build/crypto/review17-proof/artifacts.sha256
-    .privilege-build/crypto/review17-proof/source/ssh-keygen
-    .privilege-build/crypto/review17-proof/source/ssh-sk-helper
-    .privilege-build/crypto/review17-proof/source/regress/misc/sk-dummy/sk-dummy.so
+    privilege/crypto/approval-helper.c privilege/crypto/build.sh privilege/crypto/recipe.sh
+    .privilege-build/crypto/review19-production/privilege-verify
+    .privilege-build/crypto/review19-production/manifest.json
+    .privilege-build/crypto/review19-production/artifacts.sha256
+    .privilege-build/crypto/review19-proof/privilege-sign
+    .privilege-build/crypto/review19-proof/manifest.json
+    .privilege-build/crypto/review19-proof/artifacts.sha256
+    .privilege-build/crypto/review19-proof/source/ssh-keygen
+    .privilege-build/crypto/review19-proof/source/ssh-sk-helper
+    .privilege-build/crypto/review19-proof/source/regress/misc/sk-dummy/sk-dummy.so
 )
 authority_one_input_paths=("${authority_input_paths[@]}")
 callback_input_paths=(
@@ -277,15 +277,15 @@ authority_stage_pairs=(
     .privilege-build/native/privilege_authority_suite\|authority-suite
     .privilege-build/native/privilege_policy_suite\|policy-suite
     privilege/lab/policy-transition\|policy-transition
-    .privilege-build/crypto/review18-production/privilege-verify\|production-verifier
-    .privilege-build/crypto/review18-production/manifest.json\|production-manifest.json
-    .privilege-build/crypto/review18-production/artifacts.sha256\|production-artifacts.sha256
-    .privilege-build/crypto/review17-proof/privilege-sign\|proof-signer
-    .privilege-build/crypto/review17-proof/manifest.json\|proof-manifest.json
-    .privilege-build/crypto/review17-proof/artifacts.sha256\|proof-artifacts.sha256
-    .privilege-build/crypto/review17-proof/source/ssh-keygen\|ssh-keygen
-    .privilege-build/crypto/review17-proof/source/ssh-sk-helper\|ssh-sk-helper
-    .privilege-build/crypto/review17-proof/source/regress/misc/sk-dummy/sk-dummy.so\|sk-dummy.so
+    .privilege-build/crypto/review19-production/privilege-verify\|production-verifier
+    .privilege-build/crypto/review19-production/manifest.json\|production-manifest.json
+    .privilege-build/crypto/review19-production/artifacts.sha256\|production-artifacts.sha256
+    .privilege-build/crypto/review19-proof/privilege-sign\|proof-signer
+    .privilege-build/crypto/review19-proof/manifest.json\|proof-manifest.json
+    .privilege-build/crypto/review19-proof/artifacts.sha256\|proof-artifacts.sha256
+    .privilege-build/crypto/review19-proof/source/ssh-keygen\|ssh-keygen
+    .privilege-build/crypto/review19-proof/source/ssh-sk-helper\|ssh-sk-helper
+    .privilege-build/crypto/review19-proof/source/regress/misc/sk-dummy/sk-dummy.so\|sk-dummy.so
     privilege/lab/authority-one-sign\|authority-one-sign
     privilege/lab/authority-one-askpass\|authority-one-askpass
 )
@@ -325,13 +325,11 @@ lab_verify_task4_production() (
     test -f "$artifact_dir/artifacts.sha256" && test ! -L "$artifact_dir/artifacts.sha256"
     # The reviewed binary digest and current source recipe both have to match.
     actual=$(sha256sum "$artifact_dir/privilege-verify" | awk '{print $1}')
-    test "$actual" = 4e84c76c345cd5b79191cdf9ad2ad5dc92de7cf516b439e0f6eec9975b76ca58
-    sha256sum --check --status "$artifact_dir/artifacts.sha256"
-    recipe=$({
-        printf 'production\n'
-        sha256sum "$repo/privilege/crypto/build.sh" "$repo/privilege/crypto/upstream.lock" \
-            "$repo/privilege/crypto/approval-helper.patch" "$repo/privilege/crypto/approval-helper.c"
-    } | sha256sum | awk '{print $1}')
+    test "$actual" = e647577c5513022cf409ce20f0fc7d50ca659502946a1973e92b1cfb36a10fc6
+    (cd "$artifact_dir" && sha256sum --check --status artifacts.sha256)
+    # shellcheck source=privilege/crypto/recipe.sh
+    source "$repo/privilege/crypto/recipe.sh"
+    recipe=$(privilege_crypto_recipe_digest "$repo/privilege/crypto" production)
     # shellcheck source=privilege/crypto/upstream.lock
     source "$repo/privilege/crypto/upstream.lock"
     python3 - "$artifact_dir/manifest.json" "$VERSION" "$recipe" "$SOURCE_TREE_SHA256" "$ARCHIVE_SHA256" <<'PY'
