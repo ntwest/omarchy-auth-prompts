@@ -1,5 +1,6 @@
 #pragma once
 
+#include "scope.hpp"
 #include "types.hpp"
 
 #include <chrono>
@@ -7,6 +8,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <variant>
@@ -127,6 +129,50 @@ using RequestPayload =
 struct Request final {
     BrokerOperation operation{BrokerOperation::status};
     RequestPayload payload;
+};
+
+// An in-memory lease is an admission record only. It is not a kernel scope and cannot authorize
+// a root invocation until a later broker checkpoint binds it to a verified Scope and Launcher.
+struct RouteLease final {
+    Route route;
+    ProcessIdentity owner;
+    std::chrono::steady_clock::time_point deadline;
+};
+
+struct RouteList final {
+    std::vector<RouteLease> leases;
+};
+
+using Response = std::variant<RouteLease, RouteList, ScopeClassification, ExecutionResult>;
+
+// The route-lease broker is deliberately fail closed for launch, prepare, approve and cancel.
+// Those operations require an actual root-owned scope, durable outcomes, a target-turn FD and an
+// OfflineApprovalVerifier receipt, none of which an untrusted RPC payload may substitute.
+class Broker final {
+  public:
+    [[nodiscard]] static auto create(RootPolicy policy) -> Result<std::unique_ptr<Broker>>;
+
+    // RootPolicy has no public unchecked constructor; this accepts only a policy already admitted
+    // by RootPolicy::create() or RootPolicy::load_root_owned().
+    explicit Broker(RootPolicy policy) noexcept;
+
+    Broker(const Broker &) = delete;
+    auto operator=(const Broker &) -> Broker & = delete;
+    Broker(Broker &&) = delete;
+    auto operator=(Broker &&) -> Broker & = delete;
+    ~Broker() = default;
+
+    [[nodiscard]] auto handle(KernelPeer &peer, const Request &request) -> Result<Response>;
+
+  private:
+    auto discard_expired(std::chrono::steady_clock::time_point now) -> void;
+    [[nodiscard]] auto open(KernelPeer &peer, const OpenRequest &request) -> Result<Response>;
+    [[nodiscard]] auto close(KernelPeer &peer, const CloseRequest &request) -> Result<Response>;
+    [[nodiscard]] auto list(const KernelPeer &peer) -> Result<Response>;
+
+    RootPolicy policy_;
+    std::mutex mutex_;
+    std::map<std::array<std::byte, 16>, RouteLease> leases_;
 };
 
 struct OriginAttestation final {

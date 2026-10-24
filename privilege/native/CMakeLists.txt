@@ -56,7 +56,8 @@ set_target_properties(omarchy_privilege_scope PROPERTIES CXX_EXTENSIONS OFF)
 
 add_library(omarchy_privilege_broker "${CMAKE_CURRENT_SOURCE_DIR}/broker.cpp")
 add_library(omarchy::privilege_broker ALIAS omarchy_privilege_broker)
-target_link_libraries(omarchy_privilege_broker PUBLIC omarchy::privilege_types)
+target_link_libraries(omarchy_privilege_broker PUBLIC omarchy::privilege_scope
+    omarchy::privilege_types)
 target_include_directories(omarchy_privilege_broker PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
 target_compile_features(omarchy_privilege_broker PUBLIC cxx_std_23)
 set_target_properties(omarchy_privilege_broker PROPERTIES CXX_EXTENSIONS OFF)

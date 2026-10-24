@@ -1,6 +1,8 @@
 #include "broker.hpp"
+#include "scope.hpp"
 #include "types.hpp"
 
+#include <array>
 #include <cerrno>
 #include <chrono>
 #include <csignal>
@@ -14,6 +16,7 @@
 #include <string>
 #include <string_view>
 #include <sys/mount.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
@@ -403,7 +406,8 @@ extern "C" long wrapped_syscall(long number, ...) {
            check(!excessive_duration.has_value(), "raw duration cap enforced before conversion") &&
            check(!untrusted.has_value(), "non-root policy file refused") &&
            check(isolated_file_and_verifier_fixture(),
-                 "root-owned writable and symlink policy paths and verifier trickle refused");
+                 "root-owned writable and symlink policy paths and verifier "
+                 "trickle refused");
 }
 
 [[nodiscard]] auto origin_and_commit_ordering() -> bool {
@@ -456,12 +460,120 @@ extern "C" long wrapped_syscall(long number, ...) {
                      std::holds_alternative<privilege::Committed>(late_cancel->outcome),
                  "postcommit event never promises nonexecution");
 }
+
+[[nodiscard]] auto local_kernel_peer() -> privilege::Result<privilege::KernelPeer> {
+    std::array<int, 2> sockets{};
+    if (::socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sockets.data()) != 0) {
+        return std::unexpected{privilege::Error::unavailable};
+    }
+    if (!privilege::KernelPeer::enable_capture(sockets[1]).has_value()) {
+        (void)::close(sockets[0]);
+        (void)::close(sockets[1]);
+        return std::unexpected{privilege::Error::unavailable};
+    }
+    const char marker{'B'};
+    std::array<std::byte, 1> payload{};
+    const bool sent = ::send(sockets[0], &marker, 1U, MSG_NOSIGNAL) == 1;
+    auto received = sent ? privilege::KernelPeer::receive(sockets[1], payload)
+                         : privilege::Result<std::pair<privilege::KernelPeer, std::size_t>>{
+                               std::unexpected{privilege::Error::unavailable}};
+    (void)::close(sockets[0]);
+    (void)::close(sockets[1]);
+    if (!received.has_value() || received->second != 1U || payload.front() != std::byte{'B'}) {
+        return std::unexpected{privilege::Error::denied};
+    }
+    return std::move(received->first);
+}
+
+[[nodiscard]] auto contains_one_route_lease(const privilege::Result<privilege::Response> &response)
+    -> bool {
+    const auto *const routes =
+        response.has_value() ? std::get_if<privilege::RouteList>(&*response) : nullptr;
+    return routes != nullptr && routes->leases.size() == 1U;
+}
+
+[[nodiscard]] auto contains_no_route_leases(const privilege::Result<privilege::Response> &response)
+    -> bool {
+    const auto *const routes =
+        response.has_value() ? std::get_if<privilege::RouteList>(&*response) : nullptr;
+    return routes != nullptr && routes->leases.empty();
+}
+
+[[nodiscard]] auto broker_route_lifecycle_is_fail_closed() -> bool {
+    const auto policy = privilege::RootPolicy::create(configuration());
+    if (!policy.has_value()) {
+        return check(false, "policy for broker lifecycle");
+    }
+    auto broker = privilege::Broker::create(*policy);
+    auto peer = local_kernel_peer();
+    if (!broker.has_value() || !peer.has_value()) {
+        return check(false, "broker and kernel peer created");
+    }
+    const privilege::Request open{
+        .operation = privilege::BrokerOperation::open,
+        .payload =
+            privilege::OpenRequest{
+                .route_id = route_id(std::byte{0x01}),
+                .requested_lifetime = std::chrono::seconds{60},
+                .selected_key = key("SHA256:fixture-0406"),
+            },
+    };
+    const auto opened = (*broker)->handle(*peer, open);
+    const auto duplicate = (*broker)->handle(*peer, open);
+    const privilege::Request substituted_key{
+        .operation = privilege::BrokerOperation::open,
+        .payload =
+            privilege::OpenRequest{
+                .route_id = route_id(std::byte{0x02}),
+                .requested_lifetime = std::chrono::seconds{60},
+                .selected_key = key("SHA256:fixture-0407"),
+            },
+    };
+    const auto substituted = (*broker)->handle(*peer, substituted_key);
+    const privilege::Request listed{
+        .operation = privilege::BrokerOperation::list,
+        .payload = privilege::ListRequest{},
+    };
+    const auto list_before_close = (*broker)->handle(*peer, listed);
+    const privilege::Request status{
+        .operation = privilege::BrokerOperation::status,
+        .payload = privilege::StatusRequest{.request_id = {}},
+    };
+    const auto unknown_status = (*broker)->handle(*peer, status);
+    const privilege::Request launch{
+        .operation = privilege::BrokerOperation::launch,
+        .payload = privilege::LaunchRequest{.route_id = route_id(std::byte{0x01}), .argv = {}},
+    };
+    const auto unavailable_launch = (*broker)->handle(*peer, launch);
+    const privilege::Request closed{
+        .operation = privilege::BrokerOperation::close,
+        .payload = privilege::CloseRequest{.route_id = route_id(std::byte{0x01})},
+    };
+    const auto closed_result = (*broker)->handle(*peer, closed);
+    const auto list_after_close = (*broker)->handle(*peer, listed);
+    return check(opened.has_value() && std::holds_alternative<privilege::RouteLease>(*opened),
+                 "enrolled route opens for kernel peer") &&
+           check(!duplicate.has_value(), "duplicate route lease refused") &&
+           check(!substituted.has_value(), "active route key is immutable") &&
+           check(contains_one_route_lease(list_before_close),
+                 "list returns only the caller's open route") &&
+           check(!unknown_status.has_value() &&
+                     unknown_status.error() == privilege::Error::unavailable,
+                 "status cannot synthesize an unseen outcome") &&
+           check(!unavailable_launch.has_value() &&
+                     unavailable_launch.error() == privilege::Error::unavailable,
+                 "launch is fail closed before scope binding") &&
+           check(closed_result.has_value() &&
+                     std::holds_alternative<privilege::RouteLease>(*closed_result),
+                 "same kernel peer closes its route") &&
+           check(contains_no_route_leases(list_after_close), "closed lease leaves no active route");
+}
 } // namespace
 
 auto main() -> int {
     return policy_accepts_enrolled_routes() && policy_refuses_invalid_enrollment() &&
                    request_operation_is_closed() && policy_parser_and_secure_file_admission() &&
-                   origin_and_commit_ordering()
+                   origin_and_commit_ordering() && broker_route_lifecycle_is_fail_closed()
                ? 0
                : 1;
 }

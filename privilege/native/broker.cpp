@@ -1,4 +1,5 @@
 #include "broker.hpp"
+#include "scope.hpp"
 #include "types.hpp"
 
 #include <algorithm>
@@ -16,6 +17,7 @@
 #include <initializer_list>
 #include <limits>
 #include <linux/sched.h>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -939,6 +941,135 @@ auto CommitmentSequencer::commit(const RequestId &id) -> Result<ExecutionResult>
                                          ? ExecutionOutcome{NotStarted{}}
                                          : ExecutionOutcome{Committed{}};
     return ExecutionResult{.request_id = id, .outcome = outcome};
+}
+
+namespace {
+[[nodiscard]] auto local_peer_is_admitted(const KernelPeer &peer) -> bool {
+    const auto classification = classify_caller(peer);
+    return classification.has_value() && classification->disposition == ScopeDisposition::local;
+}
+
+[[nodiscard]] auto unavailable_response() -> Result<Response> {
+    return std::unexpected{Error::unavailable};
+}
+} // namespace
+
+Broker::Broker(RootPolicy policy) noexcept : policy_{std::move(policy)} {}
+
+auto Broker::create(RootPolicy policy) -> Result<std::unique_ptr<Broker>> {
+    if (policy.routes().empty()) {
+        return std::unexpected{Error::denied};
+    }
+    return std::make_unique<Broker>(std::move(policy));
+}
+
+auto Broker::discard_expired(const std::chrono::steady_clock::time_point now) -> void {
+    std::erase_if(leases_, [now](const auto &entry) { return entry.second.deadline <= now; });
+}
+
+auto Broker::open(KernelPeer &peer, const OpenRequest &request) -> Result<Response> {
+    const auto *const enrollment = policy_.find_route(request.route_id);
+    const auto now = std::chrono::steady_clock::now();
+    if (enrollment == nullptr || peer.pidfd() < 0 || peer.process().uid == 0U ||
+        !local_peer_is_admitted(peer) ||
+        request.requested_lifetime <= std::chrono::nanoseconds{0} ||
+        request.requested_lifetime > enrollment->route.remaining_lifetime ||
+        request.requested_lifetime > policy_.limits().maximum_route_lifetime ||
+        request.selected_key.value != enrollment->route.selected_key.value ||
+        !route_enrollment_allows(*enrollment, peer.process().uid, request.selected_key)) {
+        return std::unexpected{Error::denied};
+    }
+
+    std::scoped_lock const guard{mutex_};
+    discard_expired(now);
+    if (leases_.contains(request.route_id.value)) {
+        return std::unexpected{Error::denied};
+    }
+    const auto owned_count = std::ranges::count_if(leases_, [&peer](const auto &entry) {
+        return entry.second.owner.uid == peer.process().uid;
+    });
+    if (std::cmp_greater_equal(owned_count, policy_.limits().maximum_active_routes_per_uid)) {
+        return std::unexpected{Error::denied};
+    }
+    Route route = enrollment->route;
+    route.remaining_lifetime = request.requested_lifetime;
+    RouteLease lease{
+        .route = std::move(route),
+        .owner = peer.process(),
+        .deadline = now + request.requested_lifetime,
+    };
+    const auto [inserted, added] = leases_.emplace(request.route_id.value, std::move(lease));
+    if (!added) {
+        return std::unexpected{Error::unavailable};
+    }
+    return Response{inserted->second};
+}
+
+auto Broker::close(KernelPeer &peer, const CloseRequest &request) -> Result<Response> {
+    if (!local_peer_is_admitted(peer)) {
+        return std::unexpected{Error::denied};
+    }
+    std::scoped_lock const guard{mutex_};
+    discard_expired(std::chrono::steady_clock::now());
+    const auto found = leases_.find(request.route_id.value);
+    if (found == leases_.end() || found->second.owner.uid != peer.process().uid ||
+        found->second.owner.pid != peer.process().pid ||
+        found->second.owner.start_identity != peer.process().start_identity) {
+        return std::unexpected{Error::denied};
+    }
+    RouteLease closed = std::move(found->second);
+    leases_.erase(found);
+    return Response{std::move(closed)};
+}
+
+auto Broker::list(const KernelPeer &peer) -> Result<Response> {
+    if (!local_peer_is_admitted(peer)) {
+        return std::unexpected{Error::denied};
+    }
+    std::scoped_lock const guard{mutex_};
+    discard_expired(std::chrono::steady_clock::now());
+    RouteList result;
+    result.leases.reserve(leases_.size());
+    for (const auto &[unused, lease] : leases_) {
+        (void)unused;
+        if (lease.owner.uid == peer.process().uid && lease.owner.pid == peer.process().pid &&
+            lease.owner.start_identity == peer.process().start_identity) {
+            result.leases.push_back(lease);
+        }
+    }
+    return Response{std::move(result)};
+}
+
+auto Broker::handle(KernelPeer &peer, const Request &request) -> Result<Response> {
+    if (!request_payload_matches_operation(request) || peer.pidfd() < 0) {
+        return std::unexpected{Error::denied};
+    }
+    switch (request.operation) {
+    case BrokerOperation::open:
+        return open(peer, std::get<OpenRequest>(request.payload));
+    case BrokerOperation::close:
+        return close(peer, std::get<CloseRequest>(request.payload));
+    case BrokerOperation::list:
+        return list(peer);
+    case BrokerOperation::classify: {
+        const auto classification = classify_caller(peer);
+        if (!classification.has_value()) {
+            return std::unexpected{classification.error()};
+        }
+        return Response{*classification};
+    }
+    case BrokerOperation::status:
+        // No request-to-scope ownership has been established in this checkpoint. Returning an
+        // unavailable result prevents an arbitrary local caller from observing another job.
+    case BrokerOperation::launch:
+    case BrokerOperation::prepare:
+    case BrokerOperation::approve:
+    case BrokerOperation::cancel:
+        // These require a verified Scope, origin, target turn and receipt; never infer them from
+        // an RPC payload or from an in-memory route lease.
+        return unavailable_response();
+    }
+    return std::unexpected{Error::unsupported_operation};
 }
 
 } // namespace omarchy::privilege
