@@ -199,6 +199,10 @@ def _nonzero(value: bytes, *, size: int, label: str) -> None:
         raise StatusProtocolError(f"PST {label} has an invalid value")
 
 
+def _nonempty_bytes(value: object) -> bool:
+    return isinstance(value, bytes) and bool(value)
+
+
 def _u32(value: int, *, label: str) -> bytes:
     if not 0 <= value <= 0xFFFF_FFFF:
         raise StatusProtocolError(f"PST {label} is outside uint32")
@@ -405,8 +409,8 @@ class StatusRecoveryVerifier:
             or broker_pin != self._enrollment.target_broker
             or not isinstance(request_id, bytes)
             or len(request_id) != 16
-            or not envelope.record
-            or not envelope.signature
+            or not _nonempty_bytes(envelope.record)
+            or not _nonempty_bytes(envelope.signature)
         ):
             return None
         try:
@@ -425,7 +429,7 @@ class StatusRecoveryVerifier:
             record = decode_status_challenge(verified.record)
             if record.request_id != request_id or not self._challenge_matches_enrollment(record):
                 return None
-        except (StatusProtocolError, ValueError):
+        except (StatusProtocolError, TypeError, ValueError):
             return None
         challenge = VerifiedStatusChallenge(
             record=record,
@@ -459,7 +463,7 @@ class StatusRecoveryVerifier:
             or not isinstance(envelope, SignedStatusEnvelope)
         ):
             return self.unknown()
-        if not envelope.record or not envelope.signature:
+        if not _nonempty_bytes(envelope.record) or not _nonempty_bytes(envelope.signature):
             return self.unknown()
         try:
             verified = self._native_verify(
@@ -475,7 +479,7 @@ class StatusRecoveryVerifier:
             ):
                 return self.unknown()
             return _decode_status_outcome(verified.record, challenge=challenge)
-        except (StatusProtocolError, ValueError):
+        except (StatusProtocolError, TypeError, ValueError):
             return self.unknown()
 
     def _challenge_matches_enrollment(self, record: StatusChallengeRecord) -> bool:

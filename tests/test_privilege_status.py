@@ -102,6 +102,13 @@ def _challenge_envelope(record: bytes | None = None) -> SignedStatusEnvelope:
     return SignedStatusEnvelope(record=_challenge_record() if record is None else record, signature=b"sig")
 
 
+def _malformed_envelope(*, record: object, signature: object) -> SignedStatusEnvelope:
+    envelope = object.__new__(SignedStatusEnvelope)
+    object.__setattr__(envelope, "record", record)
+    object.__setattr__(envelope, "signature", signature)
+    return envelope
+
+
 def test_verified_target_challenge_binds_the_recovery_request() -> None:
     native = _NativeVerifier()
     verifier = _verifier(native)
@@ -218,6 +225,31 @@ def test_challenge_for_a_different_request_is_refused_before_it_can_bind_an_outc
 
 
 @pytest.mark.parametrize(
+    ("record", "signature"),
+    [
+        (object(), b"signature"),
+        (b"challenge", object()),
+        (bytearray(b"challenge"), b"signature"),
+        (b"challenge", bytearray(b"signature")),
+    ],
+)
+def test_malformed_challenge_envelope_fields_refuse_before_native_verification(
+    record: object, signature: object
+) -> None:
+    native = _NativeVerifier()
+
+    assert (
+        _verifier(native).verify_challenge(
+            _malformed_envelope(record=record, signature=signature),
+            broker_pin=_TARGET,
+            request_id=_REQUEST,
+        )
+        is None
+    )
+    assert native.calls == []
+
+
+@pytest.mark.parametrize(
     ("kind", "code"),
     [
         (RecoveryStatusKind.NOT_STARTED, None),
@@ -254,6 +286,31 @@ def test_unsigned_or_mismatched_outcome_is_unknown_without_retry() -> None:
 
     assert unsigned == verifier.unknown()
     assert mismatched == verifier.unknown()
+
+
+@pytest.mark.parametrize(
+    ("record", "signature"),
+    [
+        (object(), b"signature"),
+        (b"outcome", object()),
+        (bytearray(b"outcome"), b"signature"),
+        (b"outcome", bytearray(b"signature")),
+    ],
+)
+def test_malformed_outcome_envelope_fields_return_unknown_without_native_verification(
+    record: object, signature: object
+) -> None:
+    native = _NativeVerifier()
+    verifier = _verifier(native)
+    challenge = verifier.verify_challenge(_challenge_envelope(), broker_pin=_TARGET, request_id=_REQUEST)
+    assert challenge is not None
+
+    assert verifier.verify_outcome(
+        _malformed_envelope(record=record, signature=signature), challenge=challenge
+    ) == verifier.unknown()
+    assert native.calls == [
+        (_challenge_record(), b"sig", _TARGET, StatusSignaturePurpose.RECOVERY_STATUS_V1)
+    ]
 
 
 def test_outcome_rejects_substituted_native_record_and_replayed_challenge() -> None:
