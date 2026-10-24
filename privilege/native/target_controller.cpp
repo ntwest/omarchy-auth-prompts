@@ -1,11 +1,13 @@
 #include "target_controller.hpp"
 
 #include "launcher.hpp"
+#include "scope.hpp"
 #include "types.hpp"
 
 #include <array>
 #include <chrono>
 #include <cstdint>
+#include <exception>
 #include <expected>
 #include <fcntl.h>
 #include <memory>
@@ -20,21 +22,6 @@
 
 namespace omarchy::privilege {
 namespace {
-
-[[nodiscard]] auto duplicate_descriptor(const int descriptor) -> Result<int> {
-    if (descriptor < 0) {
-        return std::unexpected{Error::invalid_input};
-    }
-    const int copy = ::fcntl(descriptor, F_DUPFD_CLOEXEC, 3);
-    return copy >= 0 ? Result<int>{copy} : Result<int>{std::unexpected{Error::unavailable}};
-}
-
-[[nodiscard]] auto valid_relay(const TargetControllerRelay &relay) noexcept -> bool {
-    return relay.process.pid > 0 && relay.process.start_identity != 0U && relay.pidfd >= 0 &&
-           relay.input_stream >= 0 && relay.output_stream >= 0 &&
-           relay.pidfd != relay.input_stream && relay.pidfd != relay.output_stream &&
-           relay.input_stream != relay.output_stream;
-}
 
 [[nodiscard]] auto terminal_state(const ExecutionResult &result) noexcept -> TargetControllerState {
     if (std::holds_alternative<NotStarted>(result.outcome)) {
@@ -57,27 +44,84 @@ namespace {
 
 } // namespace
 
-TargetController::Descriptor::Descriptor(const int descriptor) noexcept : descriptor_{descriptor} {}
+TargetControllerRelay::Descriptor::Descriptor(const int descriptor) noexcept
+    : descriptor_{descriptor} {}
 
-TargetController::Descriptor::Descriptor(Descriptor &&other) noexcept
+TargetControllerRelay::Descriptor::Descriptor(Descriptor &&other) noexcept
     : descriptor_{std::exchange(other.descriptor_, -1)} {}
 
-auto TargetController::Descriptor::operator=(Descriptor &&other) noexcept -> Descriptor & {
+auto TargetControllerRelay::Descriptor::operator=(Descriptor &&other) noexcept -> Descriptor & {
     if (this != &other) {
         reset(std::exchange(other.descriptor_, -1));
     }
     return *this;
 }
 
-TargetController::Descriptor::~Descriptor() { reset(); }
+TargetControllerRelay::Descriptor::~Descriptor() { reset(); }
 
-auto TargetController::Descriptor::get() const noexcept -> int { return descriptor_; }
+auto TargetControllerRelay::Descriptor::get() const noexcept -> int { return descriptor_; }
 
-auto TargetController::Descriptor::reset(const int next) noexcept -> void {
+auto TargetControllerRelay::Descriptor::release() noexcept -> int {
+    return std::exchange(descriptor_, -1);
+}
+
+auto TargetControllerRelay::Descriptor::reset(const int next) noexcept -> void {
     if (descriptor_ >= 0) {
         (void)::close(descriptor_);
     }
     descriptor_ = next;
+}
+
+TargetControllerRelay::TargetControllerRelay(ProcessIdentity process, Descriptor pidfd,
+                                             Descriptor input_stream,
+                                             Descriptor output_stream) noexcept
+    : process_{process}, pidfd_{std::move(pidfd)}, input_stream_{std::move(input_stream)},
+      output_stream_{std::move(output_stream)} {}
+
+auto TargetControllerRelay::duplicate(const int descriptor) -> Result<Descriptor> {
+    if (descriptor < 0) {
+        return std::unexpected{Error::invalid_input};
+    }
+    const int copy = ::fcntl(descriptor, F_DUPFD_CLOEXEC, 3);
+    return copy >= 0 ? Result<Descriptor>{Descriptor{copy}}
+                     : Result<Descriptor>{std::unexpected{Error::unavailable}};
+}
+
+auto TargetControllerRelay::create(KernelPeer relay_peer) -> Result<TargetControllerRelay> {
+    const ProcessIdentity process = relay_peer.process();
+    if (process.uid == 0U || process.pid <= 0 || process.start_identity == 0U ||
+        relay_peer.cgroup_identity() == 0U || relay_peer.pidfd() < 0) {
+        return std::unexpected{Error::denied};
+    }
+    auto streams = relay_peer.take_transferred_descriptors();
+    if (!validate_relay_stdio(streams).has_value()) {
+        return std::unexpected{Error::denied};
+    }
+    auto pidfd = duplicate(relay_peer.pidfd());
+    if (!pidfd.has_value()) {
+        return std::unexpected{pidfd.error()};
+    }
+    auto input = duplicate(streams[0].get());
+    if (!input.has_value()) {
+        return std::unexpected{input.error()};
+    }
+    auto output = duplicate(streams[1].get());
+    if (!output.has_value()) {
+        return std::unexpected{output.error()};
+    }
+    return TargetControllerRelay{process, std::move(*pidfd), std::move(*input), std::move(*output)};
+}
+
+auto TargetControllerRelay::process() const noexcept -> const ProcessIdentity & { return process_; }
+
+auto TargetControllerRelay::release_pidfd() noexcept -> int { return pidfd_.release(); }
+
+auto TargetControllerRelay::release_input_stream() noexcept -> int {
+    return input_stream_.release();
+}
+
+auto TargetControllerRelay::release_output_stream() noexcept -> int {
+    return output_stream_.release();
 }
 
 auto LauncherTargetControllerOperations::bind_precommit_sources(const OwnedJob &job,
@@ -96,17 +140,17 @@ auto LauncherTargetControllerOperations::poll_committed_job(OwnedJob &job)
     return launcher_.poll_committed_job(job);
 }
 
-auto LauncherTargetControllerOperations::begin_commit(OwnedJob &job, const ApprovalReceipt &receipt)
-    -> Result<ExecutionResult> {
-    return launcher_.begin_commit(job, receipt);
+auto LauncherTargetControllerCommitter::begin_commit(OwnedJob &job) -> Result<ExecutionResult> {
+    return launcher_.begin_commit(job, receipt_);
 }
 
-TargetController::TargetController(const ProcessIdentity relay_process, Descriptor pidfd,
-                                   Descriptor input_stream, Descriptor output_stream,
-                                   Descriptor seat_loss_event, Descriptor precommit_peer,
-                                   PrecommitSources sources, OwnedJob job,
-                                   const std::chrono::steady_clock::time_point deadline,
-                                   TargetControllerOperations &operations) noexcept
+TargetController::TargetController(
+    const ProcessIdentity relay_process, TargetControllerRelay::Descriptor pidfd,
+    TargetControllerRelay::Descriptor input_stream, TargetControllerRelay::Descriptor output_stream,
+    TargetControllerRelay::Descriptor seat_loss_event,
+    TargetControllerRelay::Descriptor precommit_peer, PrecommitSources sources, OwnedJob job,
+    const std::chrono::steady_clock::time_point deadline, TargetControllerOperations &operations,
+    ConstructionToken) noexcept
     : relay_process_{relay_process}, pidfd_{std::move(pidfd)},
       input_stream_{std::move(input_stream)}, output_stream_{std::move(output_stream)},
       seat_loss_event_{std::move(seat_loss_event)}, precommit_peer_{std::move(precommit_peer)},
@@ -116,37 +160,40 @@ auto TargetController::create(TargetControllerRelay relay, OwnedJob job,
                               const std::chrono::steady_clock::time_point deadline,
                               TargetControllerOperations &operations)
     -> Result<std::unique_ptr<TargetController>> {
-    if (!valid_relay(relay) || job.state != ExecutionState::not_started) {
+    if (job.state != ExecutionState::not_started) {
         return std::unexpected{Error::invalid_input};
     }
-    const auto pidfd = duplicate_descriptor(relay.pidfd);
-    const auto input = duplicate_descriptor(relay.input_stream);
-    const auto output = duplicate_descriptor(relay.output_stream);
-    if (!pidfd.has_value() || !input.has_value() || !output.has_value()) {
-        return std::unexpected{Error::unavailable};
-    }
-    Descriptor seat_loss{::eventfd(0U, EFD_CLOEXEC | EFD_NONBLOCK)};
+    TargetControllerRelay::Descriptor pidfd{relay.release_pidfd()};
+    TargetControllerRelay::Descriptor input{relay.release_input_stream()};
+    TargetControllerRelay::Descriptor output{relay.release_output_stream()};
+    TargetControllerRelay::Descriptor seat_loss{::eventfd(0U, EFD_CLOEXEC | EFD_NONBLOCK)};
     std::array<int, 2> sockets{-1, -1};
-    if (seat_loss.get() < 0 ||
-        ::socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sockets.data()) != 0) {
+    if (seat_loss.get() < 0) {
         return std::unexpected{Error::unavailable};
     }
-    const Descriptor source_socket{sockets[0]};
-    Descriptor controller_peer{sockets[1]};
+    if (::socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sockets.data()) != 0) {
+        for (const int descriptor : sockets) {
+            if (descriptor >= 0) {
+                static_cast<void>(::close(descriptor));
+            }
+        }
+        return std::unexpected{Error::unavailable};
+    }
+    const TargetControllerRelay::Descriptor source_socket{sockets[0]};
+    TargetControllerRelay::Descriptor controller_peer{sockets[1]};
     auto sources = PrecommitSources::create(seat_loss.get(), source_socket.get());
     if (!sources.has_value()) {
         return std::unexpected{sources.error()};
     }
-    return std::unique_ptr<TargetController>{
-        new TargetController(relay.process, Descriptor{*pidfd}, Descriptor{*input},
-                             Descriptor{*output}, std::move(seat_loss), std::move(controller_peer),
-                             std::move(*sources), job, deadline, operations)};
+    return std::make_unique<TargetController>(relay.process(), std::move(pidfd), std::move(input),
+                                              std::move(output), std::move(seat_loss),
+                                              std::move(controller_peer), std::move(*sources), job,
+                                              deadline, operations, ConstructionToken{});
 }
 
 TargetController::~TargetController() {
-    if (state_ == TargetControllerState::precommit || state_ == TargetControllerState::cancelling) {
-        const auto cancellation = cancel_precommit();
-        static_cast<void>(cancellation);
+    if (!closed_) {
+        std::terminate();
     }
 }
 
@@ -243,8 +290,8 @@ auto TargetController::tick() -> Result<TargetControllerState> {
     return state_;
 }
 
-auto TargetController::begin_commit(const ApprovalReceipt &receipt,
-                                    const TargetControllerSeatFreshness &freshness)
+auto TargetController::begin_commit(const TargetControllerSeatFreshness &freshness,
+                                    TargetControllerCommitter &committer)
     -> Result<ExecutionResult> {
     const auto current = tick();
     if (!current.has_value()) {
@@ -259,17 +306,52 @@ auto TargetController::begin_commit(const ApprovalReceipt &receipt,
         return cancelled.has_value() ? Result<ExecutionResult>{std::unexpected{fresh.error()}}
                                      : Result<ExecutionResult>{std::unexpected{cancelled.error()}};
     }
-    const auto committed = operations_.begin_commit(job_, receipt);
+    // Single-threaded callers cannot run a cancellation callback between the freshness decision
+    // and this recheck. A relay or deadline change observed here cancels before commitment.
+    const auto rechecked = tick();
+    if (!rechecked.has_value()) {
+        return std::unexpected{rechecked.error()};
+    }
+    if (*rechecked != TargetControllerState::precommit) {
+        return std::unexpected{Error::denied};
+    }
+    const auto committed = committer.begin_commit(job_);
     if (!committed.has_value()) {
-        signal_loss();
-        state_ = TargetControllerState::unknown;
-        return std::unexpected{committed.error()};
+        // The committer did not prove durable commitment. Cancellation races safely with a
+        // possible late commitment: Launcher then returns Committed rather than NotStarted.
+        const auto cancelled = cancel_precommit();
+        return cancelled.has_value() ? Result<ExecutionResult>{std::unexpected{committed.error()}}
+                                     : Result<ExecutionResult>{std::unexpected{cancelled.error()}};
     }
     update_state(*committed);
     if (state_ != TargetControllerState::committed) {
         return std::unexpected{Error::denied};
     }
     return *committed;
+}
+
+auto TargetController::close() -> Result<void> {
+    if (closed_) {
+        return {};
+    }
+    if (state_ == TargetControllerState::precommit || state_ == TargetControllerState::cancelling) {
+        const auto cancelled = cancel_precommit();
+        if (!cancelled.has_value()) {
+            return std::unexpected{cancelled.error()};
+        }
+    }
+    if (state_ == TargetControllerState::committed) {
+        const auto current = tick();
+        if (!current.has_value()) {
+            return std::unexpected{current.error()};
+        }
+    }
+    if (state_ == TargetControllerState::precommit || state_ == TargetControllerState::cancelling ||
+        state_ == TargetControllerState::committed) {
+        return std::unexpected{Error::unavailable};
+    }
+    closed_ = true;
+    return {};
 }
 
 } // namespace omarchy::privilege

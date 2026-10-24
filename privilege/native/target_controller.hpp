@@ -1,6 +1,7 @@
 #pragma once
 
 #include "launcher.hpp"
+#include "scope.hpp"
 #include "types.hpp"
 
 #include <chrono>
@@ -22,8 +23,6 @@ class TargetControllerOperations {
         -> Result<ExecutionResult> = 0;
     [[nodiscard]] virtual auto poll_committed_job(OwnedJob &job)
         -> Result<std::optional<ExecutionResult>> = 0;
-    [[nodiscard]] virtual auto begin_commit(OwnedJob &job, const ApprovalReceipt &receipt)
-        -> Result<ExecutionResult> = 0;
 };
 
 // The production adapter binds a controller to exactly one launcher retained by the root server.
@@ -37,11 +36,29 @@ class LauncherTargetControllerOperations final : public TargetControllerOperatio
     [[nodiscard]] auto cancel_job(const RequestId &request_id) -> Result<ExecutionResult> override;
     [[nodiscard]] auto poll_committed_job(OwnedJob &job)
         -> Result<std::optional<ExecutionResult>> override;
-    [[nodiscard]] auto begin_commit(OwnedJob &job, const ApprovalReceipt &receipt)
-        -> Result<ExecutionResult> override;
 
   private:
     Launcher &launcher_;
+};
+
+// A committer exists only after the root broker has verified an approval receipt. Splitting this
+// boundary lets the controller test and serialize the freshness-to-commit transition directly.
+class TargetControllerCommitter {
+  public:
+    virtual ~TargetControllerCommitter() = default;
+    [[nodiscard]] virtual auto begin_commit(OwnedJob &job) -> Result<ExecutionResult> = 0;
+};
+
+class LauncherTargetControllerCommitter final : public TargetControllerCommitter {
+  public:
+    LauncherTargetControllerCommitter(Launcher &launcher, const ApprovalReceipt &receipt) noexcept
+        : launcher_{launcher}, receipt_{receipt} {}
+
+    [[nodiscard]] auto begin_commit(OwnedJob &job) -> Result<ExecutionResult> override;
+
+  private:
+    Launcher &launcher_;
+    const ApprovalReceipt &receipt_;
 };
 
 // The production seat adapter delegates to SeatObservationSession::is_fresh(). That session
@@ -52,13 +69,52 @@ class TargetControllerSeatFreshness {
     [[nodiscard]] virtual auto is_fresh(const RequestId &request_id) const -> Result<void> = 0;
 };
 
-struct TargetControllerRelay final {
-    ProcessIdentity process;
-    int pidfd{-1};
-    // Validated stream ends retained from the scoped SSH relay. They are only observed for
-    // loss; the controller never parses or writes relay payloads.
-    int input_stream{-1};
-    int output_stream{-1};
+// The only construction path takes one KernelPeer receive. KernelPeer authenticates the sender
+// and pidfd, and validate_relay_stdio checks the two transferred stream descriptors. The object
+// retains independent duplicates, so the source receive may be released immediately.
+class TargetControllerRelay final {
+  public:
+    [[nodiscard]] static auto create(KernelPeer relay_peer) -> Result<TargetControllerRelay>;
+
+    TargetControllerRelay(const TargetControllerRelay &) = delete;
+    auto operator=(const TargetControllerRelay &) -> TargetControllerRelay & = delete;
+    TargetControllerRelay(TargetControllerRelay &&) noexcept = default;
+    auto operator=(TargetControllerRelay &&) noexcept -> TargetControllerRelay & = default;
+    ~TargetControllerRelay() = default;
+
+  private:
+    class Descriptor final {
+      public:
+        explicit Descriptor(int descriptor = -1) noexcept;
+        Descriptor(const Descriptor &) = delete;
+        auto operator=(const Descriptor &) -> Descriptor & = delete;
+        Descriptor(Descriptor &&other) noexcept;
+        auto operator=(Descriptor &&other) noexcept -> Descriptor &;
+        ~Descriptor();
+
+        [[nodiscard]] auto get() const noexcept -> int;
+        [[nodiscard]] auto release() noexcept -> int;
+        auto reset(int next = -1) noexcept -> void;
+
+      private:
+        int descriptor_;
+    };
+
+    TargetControllerRelay(ProcessIdentity process, Descriptor pidfd, Descriptor input_stream,
+                          Descriptor output_stream) noexcept;
+    [[nodiscard]] static auto duplicate(int descriptor) -> Result<Descriptor>;
+
+    [[nodiscard]] auto process() const noexcept -> const ProcessIdentity &;
+    [[nodiscard]] auto release_pidfd() noexcept -> int;
+    [[nodiscard]] auto release_input_stream() noexcept -> int;
+    [[nodiscard]] auto release_output_stream() noexcept -> int;
+
+    ProcessIdentity process_;
+    Descriptor pidfd_;
+    Descriptor input_stream_;
+    Descriptor output_stream_;
+
+    friend class TargetController;
 };
 
 enum class TargetControllerState : std::uint8_t {
@@ -88,48 +144,48 @@ class TargetController final {
     [[nodiscard]] auto bind_precommit_sources() -> Result<void>;
     // Checks loss and expiry without blocking. A precommit loss cancels the held job.
     [[nodiscard]] auto tick() -> Result<TargetControllerState>;
-    // The freshness check is the final operation before the launcher releases its startup gate.
-    [[nodiscard]] auto begin_commit(const ApprovalReceipt &receipt,
-                                    const TargetControllerSeatFreshness &freshness)
+    // The freshness check and committer run as one single-threaded controller transition. No
+    // tick(), cancellation callback, or seat observation callback may interleave this call.
+    [[nodiscard]] auto begin_commit(const TargetControllerSeatFreshness &freshness,
+                                    TargetControllerCommitter &committer)
         -> Result<ExecutionResult>;
+    // The owner must call close() until it succeeds. It cancels precommit work and refuses to
+    // release a still-committed job. Destroying an unclosed controller terminates the process.
+    [[nodiscard]] auto close() -> Result<void>;
 
     [[nodiscard]] auto state() const noexcept -> TargetControllerState { return state_; }
     [[nodiscard]] auto job() const noexcept -> const OwnedJob & { return job_; }
 
   private:
-    class Descriptor final {
-      public:
-        explicit Descriptor(int descriptor = -1) noexcept;
-        Descriptor(const Descriptor &) = delete;
-        auto operator=(const Descriptor &) -> Descriptor & = delete;
-        Descriptor(Descriptor &&other) noexcept;
-        auto operator=(Descriptor &&other) noexcept -> Descriptor &;
-        ~Descriptor();
-
-        [[nodiscard]] auto get() const noexcept -> int;
-        auto reset(int next = -1) noexcept -> void;
-
+    class ConstructionToken final {
       private:
-        int descriptor_;
+        friend class TargetController;
+        ConstructionToken() = default;
     };
 
-    TargetController(ProcessIdentity relay_process, Descriptor pidfd, Descriptor input_stream,
-                     Descriptor output_stream, Descriptor seat_loss_event,
-                     Descriptor precommit_peer, PrecommitSources sources, OwnedJob job,
-                     std::chrono::steady_clock::time_point deadline,
-                     TargetControllerOperations &operations) noexcept;
+  public:
+    // Public only so std::make_unique can retain sole ownership. Its private descriptor and token
+    // parameters prevent unvalidated construction by callers.
+    TargetController(ProcessIdentity relay_process, TargetControllerRelay::Descriptor pidfd,
+                     TargetControllerRelay::Descriptor input_stream,
+                     TargetControllerRelay::Descriptor output_stream,
+                     TargetControllerRelay::Descriptor seat_loss_event,
+                     TargetControllerRelay::Descriptor precommit_peer, PrecommitSources sources,
+                     OwnedJob job, std::chrono::steady_clock::time_point deadline,
+                     TargetControllerOperations &operations, ConstructionToken) noexcept;
 
+  private:
     [[nodiscard]] auto relay_lost() const noexcept -> bool;
     [[nodiscard]] auto cancel_precommit() -> Result<void>;
     auto signal_loss() noexcept -> void;
     auto update_state(const ExecutionResult &result) noexcept -> void;
 
     ProcessIdentity relay_process_;
-    Descriptor pidfd_;
-    Descriptor input_stream_;
-    Descriptor output_stream_;
-    Descriptor seat_loss_event_;
-    Descriptor precommit_peer_;
+    TargetControllerRelay::Descriptor pidfd_;
+    TargetControllerRelay::Descriptor input_stream_;
+    TargetControllerRelay::Descriptor output_stream_;
+    TargetControllerRelay::Descriptor seat_loss_event_;
+    TargetControllerRelay::Descriptor precommit_peer_;
     PrecommitSources sources_;
     OwnedJob job_;
     std::chrono::steady_clock::time_point deadline_;
@@ -137,6 +193,7 @@ class TargetController final {
     TargetControllerState state_{TargetControllerState::precommit};
     bool sources_bound_{};
     bool loss_signalled_{};
+    bool closed_{};
 };
 
 } // namespace omarchy::privilege
