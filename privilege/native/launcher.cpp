@@ -18,6 +18,7 @@
 #include <climits>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <expected>
 #include <fcntl.h>
@@ -29,6 +30,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <poll.h>
 #include <string>
 #include <string_view>
@@ -52,6 +54,7 @@ namespace {
 
 constexpr char authentication_lock_path[] = "/run/omarchy-privilege/authentication.lock";
 constexpr char target_turn_path[] = "/run/user/1000/omarchy-auth-prompts/pkexec.lock";
+constexpr char guest_marker_path[] = "/etc/omarchy-privilege-lab-guest";
 constexpr UserId managed_requester_uid = 1000U;
 constexpr int forced_termination_signal = 9;
 
@@ -99,6 +102,7 @@ struct JobRecord final {
     Descriptor child_pidfd;
     Descriptor start_barrier;
     Descriptor status_channel;
+    std::optional<PrecommitSources> precommit_sources;
     ProcessIdentity parent;
     ProcessIdentity child;
     std::unique_ptr<PolkitAgent> agent;
@@ -115,6 +119,14 @@ auto same_invocation(const Invocation &left, const Invocation &right) -> bool {
            left.stdin_policy == right.stdin_policy &&
            left.output_recipient.machine.pinned_key == right.output_recipient.machine.pinned_key &&
            left.output_recipient.uid == right.output_recipient.uid;
+}
+
+auto precommit_sources_live(const JobRecord &record, const LauncherOptions &options) -> bool {
+    if (!record.precommit_sources.has_value()) {
+        return options.controller_requirement ==
+               LauncherOptions::ControllerRequirement::disposable_guest_compatibility;
+    }
+    return record.precommit_sources->live();
 }
 
 auto process_start(const ProcessId pid) -> ProcessStartIdentity {
@@ -187,6 +199,22 @@ auto outside_logind_session() -> bool {
         }
     }
     return input.eof();
+}
+
+auto disposable_guest_origin() -> bool {
+    struct stat marker_status{};
+    if (::lstat(guest_marker_path, &marker_status) != 0 || !S_ISREG(marker_status.st_mode) ||
+        marker_status.st_uid != 0U || (marker_status.st_mode & static_cast<mode_t>(022)) != 0 ||
+        marker_status.st_nlink != 1U) {
+        return false;
+    }
+    std::ifstream product{"/sys/class/dmi/id/product_name"};
+    std::ifstream marker{guest_marker_path};
+    std::string product_name;
+    std::string sentinel;
+    std::getline(product, product_name);
+    std::getline(marker, sentinel);
+    return product_name == "PrivilegeLab" && sentinel == "omarchy-privilege-lab-v1";
 }
 
 auto load_administrator_enrollment(const std::filesystem::path &path)
@@ -677,6 +705,112 @@ auto drive_committed(JobRecord &record, OutcomeStore &outcomes, const RequestId 
 
 } // namespace
 
+auto PrecommitSources::create(const int seat_lock_eventfd, const int transport_socket) noexcept
+    -> Result<PrecommitSources> {
+    std::array<char, 64> link_path{};
+    const int path_size =
+        std::snprintf(link_path.data(), link_path.size(), "/proc/self/fd/%d", seat_lock_eventfd);
+    std::array<char, 64> target{};
+    const auto target_size = path_size > 0 && std::cmp_less(path_size, link_path.size())
+                                 ? ::readlink(link_path.data(), target.data(), target.size())
+                                 : -1;
+    constexpr std::string_view eventfd_name{"anon_inode:[eventfd]"};
+    int socket_type{};
+    socklen_t type_size = sizeof(socket_type);
+    int domain{};
+    socklen_t domain_size = sizeof(domain);
+    ucred peer{};
+    socklen_t peer_size = sizeof(peer);
+    if (!std::cmp_equal(target_size, eventfd_name.size()) ||
+        std::string_view{target.data(), eventfd_name.size()} != eventfd_name ||
+        ::getsockopt(transport_socket, SOL_SOCKET, SO_TYPE, &socket_type, &type_size) != 0 ||
+        type_size != sizeof(socket_type) || socket_type != SOCK_SEQPACKET ||
+        ::getsockopt(transport_socket, SOL_SOCKET, SO_DOMAIN, &domain, &domain_size) != 0 ||
+        domain_size != sizeof(domain) || domain != AF_UNIX ||
+        ::getsockopt(transport_socket, SOL_SOCKET, SO_PEERCRED, &peer, &peer_size) != 0 ||
+        peer_size != sizeof(peer) || peer.uid != ::geteuid()) {
+        return std::unexpected{Error::denied};
+    }
+    const int seat_copy = ::fcntl(seat_lock_eventfd, F_DUPFD_CLOEXEC, 3);
+    if (seat_copy < 0) {
+        return std::unexpected{Error::unavailable};
+    }
+    const int transport_copy = ::fcntl(transport_socket, F_DUPFD_CLOEXEC, 3);
+    if (transport_copy < 0) {
+        (void)::close(seat_copy);
+        return std::unexpected{Error::unavailable};
+    }
+    PrecommitSources source{seat_copy, transport_copy};
+    if (!source.live()) {
+        return std::unexpected{Error::denied};
+    }
+    return source;
+}
+
+PrecommitSources::PrecommitSources(PrecommitSources &&other) noexcept
+    : seat_lock_eventfd_{std::exchange(other.seat_lock_eventfd_, -1)},
+      transport_socket_{std::exchange(other.transport_socket_, -1)} {}
+
+auto PrecommitSources::operator=(PrecommitSources &&other) noexcept -> PrecommitSources & {
+    if (this != &other) {
+        if (seat_lock_eventfd_ >= 0) {
+            (void)::close(seat_lock_eventfd_);
+        }
+        if (transport_socket_ >= 0) {
+            (void)::close(transport_socket_);
+        }
+        seat_lock_eventfd_ = std::exchange(other.seat_lock_eventfd_, -1);
+        transport_socket_ = std::exchange(other.transport_socket_, -1);
+    }
+    return *this;
+}
+
+PrecommitSources::~PrecommitSources() {
+    if (seat_lock_eventfd_ >= 0) {
+        (void)::close(seat_lock_eventfd_);
+    }
+    if (transport_socket_ >= 0) {
+        (void)::close(transport_socket_);
+    }
+}
+
+auto PrecommitSources::live() const noexcept -> bool {
+    if (seat_lock_eventfd_ < 0 || transport_socket_ < 0) {
+        return false;
+    }
+    std::array<pollfd, 2> watched{
+        pollfd{.fd = seat_lock_eventfd_, .events = POLLIN, .revents = 0},
+        pollfd{.fd = transport_socket_, .events = POLLRDHUP, .revents = 0},
+    };
+    if (::poll(watched.data(), watched.size(), 0) < 0) {
+        return false;
+    }
+    constexpr auto transport_loss =
+        static_cast<unsigned int>(POLLRDHUP | POLLHUP | POLLERR | POLLNVAL);
+    return watched[0].revents == 0 &&
+           (static_cast<unsigned int>(watched[1].revents) & transport_loss) == 0U;
+}
+
+auto PrecommitSources::duplicate() const noexcept -> Result<PrecommitSources> {
+    if (!live()) {
+        return std::unexpected{Error::denied};
+    }
+    const int seat_copy = ::fcntl(seat_lock_eventfd_, F_DUPFD_CLOEXEC, 3);
+    if (seat_copy < 0) {
+        return std::unexpected{Error::unavailable};
+    }
+    const int transport_copy = ::fcntl(transport_socket_, F_DUPFD_CLOEXEC, 3);
+    if (transport_copy < 0) {
+        (void)::close(seat_copy);
+        return std::unexpected{Error::unavailable};
+    }
+    PrecommitSources copy{seat_copy, transport_copy};
+    if (!copy.live()) {
+        return std::unexpected{Error::denied};
+    }
+    return copy;
+}
+
 auto ProcessHandoff::create(const int socket) noexcept -> Result<ProcessHandoff> {
     int type{};
     socklen_t type_size = sizeof(type);
@@ -798,6 +932,9 @@ auto Launcher::create(const AuthorityInstance &instance, const Route &route, Out
         route.remaining_lifetime > Limits::maximum_route_duration ||
         options.pending_approval_timeout <= std::chrono::nanoseconds{0} ||
         options.pending_approval_timeout > Limits::maximum_approval_duration ||
+        (options.controller_requirement ==
+             LauncherOptions::ControllerRequirement::disposable_guest_compatibility &&
+         !disposable_guest_origin()) ||
         !verify_instance(instance).has_value()) {
         return std::unexpected{Error::denied};
     }
@@ -934,6 +1071,25 @@ auto Launcher::attach_authentication_turn(const OwnedJob &job, KernelPeer &sende
     return {};
 }
 
+auto Launcher::bind_precommit_sources(const OwnedJob &job, const PrecommitSources &sources)
+    -> Result<void> {
+    std::scoped_lock const guard{impl_->mutex};
+    const auto found = impl_->jobs.find(job.request_id.value);
+    if (found == impl_->jobs.end() || found->second->committed ||
+        found->second->precommit_sources.has_value() ||
+        job.scope.request_id.value != found->second->scope.request_id.value ||
+        job.route_id.value != found->second->scope.route_id.value ||
+        !verify_scope(found->second->scope).has_value()) {
+        return std::unexpected{Error::denied};
+    }
+    auto pinned = sources.duplicate();
+    if (!pinned.has_value()) {
+        return std::unexpected{pinned.error()};
+    }
+    found->second->precommit_sources.emplace(std::move(*pinned));
+    return {};
+}
+
 auto Launcher::commit_job(OwnedJob &job, const ApprovalReceipt &receipt,
                           const ProcessHandoff *const handoff) -> Result<ExecutionResult> {
     std::shared_ptr<JobRecord> record;
@@ -957,6 +1113,7 @@ auto Launcher::commit_job(OwnedJob &job, const ApprovalReceipt &receipt,
             receipt.deadline_ != record->deadline ||
             std::chrono::steady_clock::now() >= receipt.deadline_ ||
             std::chrono::steady_clock::now() >= record->deadline || !record->executable.valid() ||
+            !precommit_sources_live(*record, impl_->options) ||
             !verify_scope(record->scope).has_value() ||
             !verify_instance(impl_->instance).has_value()) {
             const auto refused = refuse_precommit(impl_->outcomes, job.request_id, Error::denied);
@@ -1015,6 +1172,7 @@ auto Launcher::commit_job(OwnedJob &job, const ApprovalReceipt &receipt,
         }
         record->agent = std::move(*agent);
         if (std::chrono::steady_clock::now() >= record->deadline ||
+            !precommit_sources_live(*record, impl_->options) ||
             !verify_scope(record->scope).has_value() ||
             !verify_instance(impl_->instance).has_value() ||
             !pidfd_alive(record->parent_pidfd.get()) || !pidfd_alive(record->child_pidfd.get())) {
@@ -1105,6 +1263,11 @@ auto Launcher::approval_challenge(const RequestId &request_id) -> Result<Challen
     const auto &record = *found->second;
     if (record.committed) {
         return std::unexpected{Error::denied};
+    }
+    if (!precommit_sources_live(record, impl_->options)) {
+        const auto refused = refuse_precommit(impl_->outcomes, request_id, Error::denied);
+        impl_->jobs.erase(found);
+        return std::unexpected{refused.error()};
     }
     const auto measured =
         measure_executable_identity(record.invocation.executable.path, managed_requester_uid);

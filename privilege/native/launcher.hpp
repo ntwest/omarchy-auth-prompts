@@ -71,6 +71,30 @@ class OfflineApprovalVerifier final {
 
 struct LauncherOptions final {
     std::chrono::nanoseconds pending_approval_timeout{Limits::default_approval_deadline};
+    enum class ControllerRequirement { required, disposable_guest_compatibility };
+    ControllerRequirement controller_requirement{ControllerRequirement::required};
+};
+
+// Pinned root-controller state: a seat-lock eventfd and a live local transport peer.
+class PrecommitSources final {
+  public:
+    [[nodiscard]] static auto create(int seat_lock_eventfd, int transport_socket) noexcept
+        -> Result<PrecommitSources>;
+    PrecommitSources(const PrecommitSources &) = delete;
+    auto operator=(const PrecommitSources &) -> PrecommitSources & = delete;
+    PrecommitSources(PrecommitSources &&other) noexcept;
+    auto operator=(PrecommitSources &&other) noexcept -> PrecommitSources &;
+    ~PrecommitSources();
+
+    [[nodiscard]] auto live() const noexcept -> bool;
+
+  private:
+    friend class Launcher;
+    PrecommitSources(int seat_lock_eventfd, int transport_socket) noexcept
+        : seat_lock_eventfd_{seat_lock_eventfd}, transport_socket_{transport_socket} {}
+    [[nodiscard]] auto duplicate() const noexcept -> Result<PrecommitSources>;
+    int seat_lock_eventfd_;
+    int transport_socket_;
 };
 
 struct HeldProcessPair final {
@@ -128,6 +152,8 @@ class Launcher final {
     [[nodiscard]] auto prepare_job(const Invocation &invocation, const Scope &scope,
                                    const RequestId &job_request_id) -> Result<OwnedJob>;
     [[nodiscard]] auto attach_authentication_turn(const OwnedJob &job, KernelPeer &sender)
+        -> Result<void>;
+    [[nodiscard]] auto bind_precommit_sources(const OwnedJob &job, const PrecommitSources &sources)
         -> Result<void>;
     // A failed data-only handoff refuses the job before the startup barrier opens.
     [[nodiscard]] auto commit_job(OwnedJob &job, const ApprovalReceipt &receipt,

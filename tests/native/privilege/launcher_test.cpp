@@ -6,6 +6,7 @@
 #include <array>
 #include <chrono>
 #include <cstddef>
+#include <cstdint>
 #include <fcntl.h>
 #include <filesystem>
 #include <fstream>
@@ -13,10 +14,12 @@
 #include <iostream>
 #include <string>
 #include <string_view>
+#include <sys/eventfd.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
 #include <type_traits>
 #include <unistd.h>
+#include <utility>
 
 namespace privilege = omarchy::privilege;
 
@@ -187,6 +190,67 @@ auto process_handoff_test() -> bool {
     }
     return valid;
 }
+
+auto precommit_sources_test() -> bool {
+    const int seat = ::eventfd(0U, EFD_CLOEXEC | EFD_NONBLOCK);
+    std::array<int, 2> transport{};
+    if (seat < 0 ||
+        ::socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, transport.data()) != 0) {
+        if (seat >= 0) {
+            (void)::close(seat);
+        }
+        return false;
+    }
+    auto sources = privilege::PrecommitSources::create(seat, transport[0]);
+    bool valid = check(sources.has_value() && sources->live(), "live seat and transport admitted");
+    valid = check(!privilege::PrecommitSources::create(STDIN_FILENO, transport[0]).has_value(),
+                  "non-eventfd seat refused") &&
+            valid;
+    const std::uint64_t locked = 1U;
+    valid = check(std::cmp_equal(::write(seat, &locked, sizeof(locked)), sizeof(locked)),
+                  "seat lock signaled") &&
+            valid;
+    valid = check(sources.has_value() && !sources->live(), "seat lock closes precommit window") &&
+            valid;
+    valid = check(!privilege::PrecommitSources::create(seat, transport[0]).has_value(),
+                  "already locked seat cannot bind") &&
+            valid;
+    (void)::close(seat);
+    (void)::close(transport[0]);
+    (void)::close(transport[1]);
+
+    const int fresh_seat = ::eventfd(0U, EFD_CLOEXEC | EFD_NONBLOCK);
+    std::array<int, 2> disconnected{};
+    if (fresh_seat < 0 ||
+        ::socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, disconnected.data()) != 0) {
+        if (fresh_seat >= 0) {
+            (void)::close(fresh_seat);
+        }
+        return false;
+    }
+    auto transport_sources = privilege::PrecommitSources::create(fresh_seat, disconnected[0]);
+    valid =
+        check(transport_sources.has_value() && transport_sources->live(), "fresh transport live") &&
+        valid;
+    (void)::close(disconnected[1]);
+    valid = check(transport_sources.has_value() && !transport_sources->live(),
+                  "peer disconnect closes precommit window") &&
+            valid;
+    valid = check(!privilege::PrecommitSources::create(fresh_seat, disconnected[0]).has_value(),
+                  "disconnected peer cannot bind") &&
+            valid;
+    (void)::close(disconnected[0]);
+    (void)::close(fresh_seat);
+    return valid;
+}
+
+auto resource_boundary_test() -> bool {
+    const bool required_by_default =
+        check(privilege::LauncherOptions{}.controller_requirement ==
+                  privilege::LauncherOptions::ControllerRequirement::required,
+              "managed remote controllers required by default");
+    return process_handoff_test() && precommit_sources_test() && required_by_default;
+}
 } // namespace
 
 auto main() -> int {
@@ -197,7 +261,7 @@ auto main() -> int {
         unsigned_challenge, {}, {}, unsigned_route, std::chrono::steady_clock::now());
     valid = check(!unsigned_receipt.has_value(), "unsigned approval rejected") && valid;
     valid = fingerprint_wire_test() && valid;
-    valid = process_handoff_test() && valid;
+    valid = resource_boundary_test() && valid;
     auto invocation = valid_invocation();
     valid =
         check(privilege::validate_invocation_form(invocation).has_value(), "valid invocation") &&
