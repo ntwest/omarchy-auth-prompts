@@ -1,7 +1,6 @@
 #pragma once
 
 #include "broker.hpp"
-#include "origin_preflight.hpp"
 #include "requester_submissions.hpp"
 
 #include <filesystem>
@@ -37,6 +36,17 @@ class RootOwnedOriginProofPolicySource final : public OriginProofPolicySource {
     std::filesystem::path path_;
 };
 
+// Exact public fields in the target's PRAA preflight reply. The target keeps its lease and
+// relay-process details private; the requester derives its own caller identity from KernelPeer.
+struct OriginPreflightNotice final {
+    RequestId request_id;
+    RouteId route_id;
+    Nonce target_nonce;
+    BootIdentity target_boot_identity;
+    PolicyGeneration target_policy_generation{};
+    ChallengeDigest invocation_digest;
+};
+
 // Root-only requester authority for one POR. It has no local transport and cannot be created by
 // an unprivileged process. A later broker RPC must capture KernelPeer before calling issue().
 class RequesterOriginProofService final {
@@ -61,15 +71,16 @@ class RequesterOriginProofService final {
     ~RequesterOriginProofService() = default;
 
     RequesterOriginProofService(RequesterSubmissionStore &submissions,
-                                OriginProofPolicySource &policy_source,
-                                OriginProofSigner &signer, ConstructionToken) noexcept
+                                OriginProofPolicySource &policy_source, OriginProofSigner &signer,
+                                ConstructionToken) noexcept
         : submissions_{submissions}, policy_source_{policy_source}, signer_{signer} {}
 
-    // The peer must be the originally admitted process, still live with the same kernel identity.
-    // A replacement same-account process is deliberately refused here; it is allowed only for
-    // detached status recovery.
-    [[nodiscard]] auto issue(const KernelPeer &peer, const OriginPreflight &preflight)
-        -> Result<OriginAttestation>;
+    // Captures one live remote caller, writes its immutable submission record, and releases one
+    // POR. The caller never supplies a UID, process identity, cgroup, broker key, or key path.
+    // Target and requester route policies must retain the same enrolled generation until this
+    // exchange completes; a generation mismatch fails closed.
+    [[nodiscard]] auto submit_and_issue(const KernelPeer &peer, const OriginPreflightNotice &notice,
+                                        const Invocation &invocation) -> Result<OriginAttestation>;
 
   private:
     RequesterSubmissionStore &submissions_;

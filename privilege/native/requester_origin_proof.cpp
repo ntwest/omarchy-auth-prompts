@@ -1,12 +1,13 @@
 #include "requester_origin_proof.hpp"
 
 #include "broker.hpp"
-#include "origin_preflight.hpp"
+#include "protocol.hpp"
 #include "requester_submissions.hpp"
 #include "scope.hpp"
 #include "types.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <expected>
 #include <memory>
@@ -16,41 +17,28 @@
 namespace omarchy::privilege {
 namespace {
 
-[[nodiscard]] auto same_process(const ProcessIdentity &left, const ProcessIdentity &right) noexcept
-    -> bool {
-    return left.uid == right.uid && left.pid == right.pid &&
-           left.start_identity == right.start_identity;
+template <std::size_t Size>
+[[nodiscard]] auto nonzero(const std::array<std::byte, Size> &value) noexcept -> bool {
+    return std::ranges::any_of(value, [](const std::byte byte) { return byte != std::byte{}; });
 }
 
-[[nodiscard]] auto peer_is_original_caller(const KernelPeer &peer,
-                                           const RequesterSubmission &submission) -> bool {
+[[nodiscard]] auto valid_notice(const OriginPreflightNotice &notice) noexcept -> bool {
+    return nonzero(notice.request_id.value) && nonzero(notice.route_id.value) &&
+           nonzero(notice.target_nonce.value) && notice.target_boot_identity.value.size() == 32U &&
+           notice.target_policy_generation != 0U && notice.invocation_digest.value.size() == 32U &&
+           std::ranges::any_of(notice.invocation_digest.value,
+                               [](const std::byte byte) { return byte != std::byte{}; });
+}
+
+[[nodiscard]] auto peer_is_admitted_caller(const KernelPeer &peer, const RouteId &route_id)
+    -> bool {
     const auto classification = classify_caller(peer);
     return classification.has_value() && classification->disposition == ScopeDisposition::remote &&
            classification->route_id.has_value() &&
-           classification->route_id->value == submission.route_id.value && peer.pidfd() >= 0 &&
-           peer.transferred_descriptor_count() == 0U &&
-           peer.cgroup_identity() == submission.requester_cgroup_identity &&
-           same_process(peer.process(), submission.original_caller);
-}
-
-[[nodiscard]] auto preflight_matches_submission(const OriginPreflight &preflight,
-                                                const RequesterSubmission &submission,
-                                                const RootPolicy &policy,
-                                                const RouteEnrollment &enrollment) -> bool {
-    return preflight.request_id.value == submission.request_id.value &&
-           preflight.route_id.value == submission.route_id.value &&
-           preflight.lease.route_id.value == submission.route_id.value &&
-           preflight.lease.cgroup_identity != 0U && preflight.lease.generation != 0U &&
-           std::ranges::any_of(preflight.target_nonce.value,
-                               [](const std::byte value) { return value != std::byte{}; }) &&
-           preflight.invocation_digest.value == submission.invocation_digest.value &&
-           preflight.target_boot_identity.value == submission.target_boot_identity.value &&
-           preflight.policy_generation == submission.policy_generation &&
-           preflight.policy_generation == policy.policy_generation() &&
-           enrollment.route.id.value == submission.route_id.value &&
-           enrollment.target_broker.pinned_key == submission.target_broker.pinned_key &&
-           std::ranges::find(enrollment.caller_uids, submission.requester_uid) !=
-               enrollment.caller_uids.end();
+           classification->route_id->value == route_id.value && peer.pidfd() >= 0 &&
+           peer.transferred_descriptor_count() == 0U && peer.cgroup_identity() != 0U &&
+           peer.process().uid != 0U && peer.process().pid > 0 &&
+           peer.process().start_identity != 0U;
 }
 
 } // namespace
@@ -74,33 +62,50 @@ auto RequesterOriginProofService::create(RequesterSubmissionStore &submissions,
                                                          ConstructionToken{});
 }
 
-auto RequesterOriginProofService::issue(const KernelPeer &peer, const OriginPreflight &preflight)
+auto RequesterOriginProofService::submit_and_issue(const KernelPeer &peer,
+                                                   const OriginPreflightNotice &notice,
+                                                   const Invocation &invocation)
     -> Result<OriginAttestation> {
     if (!is_available_to_current_process()) {
+        return std::unexpected{Error::denied};
+    }
+    if (!valid_notice(notice) || !peer_is_admitted_caller(peer, notice.route_id)) {
         return std::unexpected{Error::denied};
     }
     const auto policy = policy_source_.load_current();
     if (!policy.has_value()) {
         return std::unexpected{policy.error()};
     }
-    const auto admission = submissions_.lookup(preflight.request_id);
-    if (!admission.has_value()) {
-        return std::unexpected{admission.error()};
-    }
-    if (!admission->has_value() || !peer_is_original_caller(peer, **admission)) {
+    const RouteEnrollment *const enrollment = policy->find_route(notice.route_id);
+    const auto digest = invocation_digest(invocation);
+    if (enrollment == nullptr || !digest.has_value() ||
+        digest->value != notice.invocation_digest.value ||
+        notice.target_policy_generation != policy->policy_generation() ||
+        std::ranges::find(enrollment->caller_uids, peer.process().uid) ==
+            enrollment->caller_uids.end()) {
         return std::unexpected{Error::denied};
     }
-    const RouteEnrollment *const enrollment = policy->find_route((*admission)->route_id);
-    if (enrollment == nullptr ||
-        !preflight_matches_submission(preflight, **admission, *policy, *enrollment)) {
-        return std::unexpected{Error::denied};
+    const RequesterSubmission submission{
+        .request_id = notice.request_id,
+        .route_id = notice.route_id,
+        .requester_uid = peer.process().uid,
+        .target_broker = enrollment->target_broker,
+        .original_caller = peer.process(),
+        .requester_cgroup_identity = peer.cgroup_identity(),
+        .invocation_digest = *digest,
+        .target_boot_identity = notice.target_boot_identity,
+        .policy_generation = notice.target_policy_generation,
+    };
+    const auto recorded = submissions_.record(submission);
+    if (!recorded.has_value()) {
+        return std::unexpected{recorded.error()};
     }
     const OriginAttestation unsigned_attestation{
-        .route_id = preflight.route_id,
-        .request_id = preflight.request_id,
-        .target_nonce = preflight.target_nonce,
-        .requester_caller = (*admission)->original_caller,
-        .invocation_digest = (*admission)->invocation_digest,
+        .route_id = notice.route_id,
+        .request_id = notice.request_id,
+        .target_nonce = notice.target_nonce,
+        .requester_caller = peer.process(),
+        .invocation_digest = *digest,
         .requester_broker = enrollment->requester_broker,
         .signature = {},
     };
@@ -108,7 +113,7 @@ auto RequesterOriginProofService::issue(const KernelPeer &peer, const OriginPref
     if (!record.has_value()) {
         return std::unexpected{record.error()};
     }
-    const auto reserved = submissions_.reserve_origin_proof(preflight.request_id);
+    const auto reserved = submissions_.reserve_origin_proof(notice.request_id);
     if (!reserved.has_value()) {
         return std::unexpected{reserved.error()};
     }

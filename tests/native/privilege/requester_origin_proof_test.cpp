@@ -1,5 +1,5 @@
 #include "broker.hpp"
-#include "origin_preflight.hpp"
+#include "protocol.hpp"
 #include "requester_origin_proof.hpp"
 #include "requester_submissions.hpp"
 #include "scope.hpp"
@@ -40,7 +40,8 @@ constexpr privilege::UserId requester_uid{1000U};
 
 class HeldPeer final {
   public:
-    HeldPeer(privilege::KernelPeer peer, const int release, const decltype(::getpid()) child) noexcept
+    HeldPeer(privilege::KernelPeer peer, const int release,
+             const decltype(::getpid()) child) noexcept
         : peer_{std::move(peer)}, release_{release}, child_{child} {}
     HeldPeer(const HeldPeer &) = delete;
     auto operator=(const HeldPeer &) -> HeldPeer & = delete;
@@ -87,7 +88,9 @@ class FixtureSigner final : public privilege::OriginProofSigner {
     [[nodiscard]] static auto requester_key() -> privilege::Bytes {
         return {std::byte{'r'}, std::byte{'e'}, std::byte{'q'}};
     }
-    [[nodiscard]] auto calls() const noexcept -> unsigned int { return sign_calls_ + verify_calls_; }
+    [[nodiscard]] auto calls() const noexcept -> unsigned int {
+        return sign_calls_ + verify_calls_;
+    }
 
   private:
     mutable unsigned int sign_calls_{};
@@ -200,26 +203,46 @@ class FixturePolicySource final : public privilege::OriginProofPolicySource {
     };
 }
 
-[[nodiscard]] auto preflight() -> privilege::OriginPreflight {
-    const privilege::Nonce target_nonce{};
-    privilege::OriginPreflight result{
-        .request_id = {.value = id(std::byte{1})},
-        .route_id = {.value = id(std::byte{2})},
-        .lease = {.route_id = {.value = id(std::byte{2})}, .cgroup_identity = 7U, .generation = 1U},
-        .target_nonce = target_nonce,
-        .relay_peer = {.uid = requester_uid, .pid = 99, .start_identity = 7U},
-        .relay_cgroup = 7U,
-        .invocation_digest = {.value = privilege::Bytes(32U, std::byte{6})},
-        .target_boot_identity = {.value = bytes("target-boot")},
-        .policy_generation = 9U,
-    };
-    result.target_nonce.value.front() = std::byte{4};
+[[nodiscard]] auto target_nonce() -> privilege::Nonce {
+    privilege::Nonce result{};
+    result.value.front() = std::byte{4};
     return result;
 }
 
+[[nodiscard]] auto notice() -> privilege::OriginPreflightNotice {
+    privilege::OriginPreflightNotice result{
+        .request_id = {.value = id(std::byte{1})},
+        .route_id = {.value = id(std::byte{2})},
+        .target_nonce = target_nonce(),
+        .target_boot_identity = {.value = privilege::Bytes(32U, std::byte{5})},
+        .target_policy_generation = 9U,
+        .invocation_digest = {.value = privilege::Bytes(32U, std::byte{6})},
+    };
+    return result;
+}
+
+[[nodiscard]] auto invocation() -> privilege::Invocation {
+    return {
+        .argv = {bytes("/usr/bin/true")},
+        .executable =
+            {
+                .path = bytes("/usr/bin/true"),
+                .file_identity = bytes("fixture-file"),
+            },
+        .working_directory = bytes("/"),
+        .environment_policy = {.digest = bytes("fixture-environment")},
+        .stdin_policy = privilege::StdinPolicy::closed,
+        .output_recipient =
+            {
+                .machine = {.pinned_key = bytes("output")},
+                .uid = requester_uid,
+            },
+    };
+}
+
 [[nodiscard]] auto root_case() -> bool {
-    const auto directory = std::filesystem::path{"/tmp"} /
-                           ("requester-origin-proof-" + std::to_string(::getpid()));
+    const auto directory =
+        std::filesystem::path{"/tmp"} / ("requester-origin-proof-" + std::to_string(::getpid()));
     if (::mkdir(directory.c_str(), 0700) != 0) {
         return false;
     }
@@ -237,17 +260,32 @@ class FixturePolicySource final : public privilege::OriginProofPolicySource {
     }
     FixtureSigner signer;
     FixturePolicySource policy_source;
-    const auto service = privilege::RequesterOriginProofService::create(
-        **store, policy_source, signer);
+    const auto service =
+        privilege::RequesterOriginProofService::create(**store, policy_source, signer);
     if (!service.has_value()) {
         cleanup();
         return false;
     }
+    auto malformed = notice();
+    malformed.target_boot_identity.value = privilege::Bytes(31U, std::byte{5});
+    const auto malformed_refused =
+        (*service)->submit_and_issue((*captured)->peer(), malformed, invocation());
     // This binary does not create a root-owned route scope. A captured process alone must never
     // reach the signer. The positive path belongs to the authority guest, which creates the
     // enrolled remote scope before calling this inactive service.
-    const auto refused = (*service)->issue((*captured)->peer(), preflight());
-    const bool passed = check(!refused.has_value(), "unscoped caller is refused") &&
+    auto request = notice();
+    const auto digest = privilege::invocation_digest(invocation());
+    if (!digest.has_value()) {
+        cleanup();
+        return false;
+    }
+    request.invocation_digest = *digest;
+    const auto refused = (*service)->submit_and_issue((*captured)->peer(), request, invocation());
+    const auto admission = (*store)->lookup(request.request_id);
+    const bool passed = check(!malformed_refused.has_value(), "malformed notice is refused") &&
+                        check(!refused.has_value(), "unscoped caller is refused") &&
+                        check(admission.has_value() && !admission->has_value(),
+                              "refusal does not record an admission") &&
                         check(signer.calls() == 0U, "refusal does not open signer seam");
     cleanup();
     return passed;
