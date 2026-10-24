@@ -6,12 +6,14 @@
 #include <cerrno>
 #include <chrono>
 #include <cstddef>
+#include <cstdint>
 #include <cstdlib>
 #include <expected>
 #include <fcntl.h>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <optional>
 #include <poll.h>
 #include <string>
 #include <string_view>
@@ -120,6 +122,63 @@ auto emit(const std::string_view name) -> void {
     privilege::RequestId id{};
     id.value.front() = static_cast<std::byte>(first);
     return id;
+}
+
+[[nodiscard]] auto owner_for(const privilege::RequestId &scope_id) -> privilege::RequestOwner {
+    return {
+        .route_id = {.value = {std::byte{0x19}}},
+        .scope_id = scope_id,
+        .scope_cgroup = 7U,
+        .requester_broker = {.pinned_key = {std::byte{'r'}, std::byte{'e'}, std::byte{'q'}}},
+        .caller_uid = 1000U,
+        .original_caller = {.uid = 1000U, .pid = 42, .start_identity = 99U},
+    };
+}
+
+[[nodiscard]] auto same_owner(const privilege::RequestOwner &left,
+                              const privilege::RequestOwner &right) -> bool {
+    return left.route_id.value == right.route_id.value &&
+           left.scope_id.value == right.scope_id.value && left.scope_cgroup == right.scope_cgroup &&
+           left.requester_broker.pinned_key == right.requester_broker.pinned_key &&
+           left.caller_uid == right.caller_uid &&
+           left.original_caller.uid == right.original_caller.uid &&
+           left.original_caller.pid == right.original_caller.pid &&
+           left.original_caller.start_identity == right.original_caller.start_identity;
+}
+
+[[nodiscard]] auto outcome_file_name(const privilege::RequestId &id) -> std::string {
+    constexpr std::string_view digits{"0123456789abcdef"};
+    std::string result{"o-"};
+    result.reserve(34U);
+    for (const std::byte value : id.value) {
+        const auto byte = std::to_integer<unsigned int>(value);
+        result.push_back(digits[byte >> 4U]);
+        result.push_back(digits[byte & 0x0fU]);
+    }
+    return result;
+}
+
+[[nodiscard]] auto old_v1_record(const privilege::RequestId &id) -> std::array<unsigned char, 30U> {
+    std::array<unsigned char, 30U> result{};
+    result[0] = 'O';
+    result[1] = 'A';
+    result[2] = 'P';
+    result[3] = 'R';
+    result[4] = 1U;
+    result[5] = 3U;
+    for (std::size_t index{}; index < id.value.size(); ++index) {
+        result[index + 6U] = std::to_integer<unsigned char>(id.value[index]);
+    }
+    std::uint32_t checksum{2'166'136'261U};
+    for (std::size_t index{}; index < 26U; ++index) {
+        checksum ^= result[index];
+        checksum *= 16'777'619U;
+    }
+    result[26] = static_cast<unsigned char>(checksum >> 24U);
+    result[27] = static_cast<unsigned char>((checksum >> 16U) & 0xffU);
+    result[28] = static_cast<unsigned char>((checksum >> 8U) & 0xffU);
+    result[29] = static_cast<unsigned char>(checksum & 0xffU);
+    return result;
 }
 
 [[nodiscard]] auto is_guest() -> bool {
@@ -611,6 +670,57 @@ enum class CrashStage { prepared, committed, executed };
     return persisted;
 }
 
+[[nodiscard]] auto owner_persistence_case(const std::filesystem::path &root) -> bool {
+    auto store = privilege::OutcomeStore::open(root);
+    if (!store.has_value()) {
+        return false;
+    }
+    const auto scope_id = request(21U);
+    const auto owner = owner_for(scope_id);
+    const auto committed_id = request(22U);
+    if (!(*store)->record_prepared(committed_id, owner).has_value() ||
+        !(*store)->commit(committed_id).has_value() ||
+        !(*store)->finish(committed_id, privilege::Exited{.status = 0}).has_value()) {
+        return false;
+    }
+    const auto finished_owner = (*store)->request_owner(committed_id);
+    const auto cancelled_id = request(23U);
+    if (!(*store)->record_prepared(cancelled_id, owner).has_value() ||
+        !(*store)->cancel(cancelled_id).has_value()) {
+        return false;
+    }
+    const auto cancelled_owner = (*store)->request_owner(cancelled_id);
+    auto wrong_owner = owner;
+    wrong_owner.caller_uid = 1001U;
+    const auto rejected = (*store)->record_prepared(request(24U), wrong_owner);
+    const auto old_id = request(25U);
+    const auto old_record = old_v1_record(old_id);
+    const std::filesystem::path old_path = root / outcome_file_name(old_id);
+    const int old_file = ::open(old_path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    if (old_file < 0) {
+        return false;
+    }
+    const bool old_written = ::write(old_file, old_record.data(), old_record.size()) ==
+                             static_cast<ssize_t>(old_record.size());
+    const bool old_closed = ::close(old_file) == 0;
+    const auto old_outcome = (*store)->query(old_id);
+    const auto old_owner = (*store)->request_owner(old_id);
+    store->reset();
+    auto reopened = privilege::OutcomeStore::open(root);
+    const auto durable_owner = reopened.has_value()
+                                   ? (*reopened)->request_owner(committed_id)
+                                   : privilege::Result<std::optional<privilege::RequestOwner>>{
+                                         std::unexpected{privilege::Error::unavailable}};
+    return finished_owner.has_value() && finished_owner->has_value() &&
+           same_owner(**finished_owner, owner) && cancelled_owner.has_value() &&
+           cancelled_owner->has_value() && same_owner(**cancelled_owner, owner) &&
+           !rejected.has_value() && rejected.error() == privilege::Error::denied && old_written &&
+           old_closed && old_outcome.has_value() &&
+           std::holds_alternative<privilege::Unknown>(old_outcome->outcome) &&
+           old_owner.has_value() && !old_owner->has_value() && durable_owner.has_value() &&
+           durable_owner->has_value() && same_owner(**durable_owner, owner);
+}
+
 [[nodiscard]] auto test_guest_store() -> bool {
     if (::geteuid() != 0 || !is_guest()) {
         return false;
@@ -627,8 +737,8 @@ enum class CrashStage { prepared, committed, executed };
     }
     const Cleanup cleanup{root};
     std::ofstream const nobackup{root / ".nobackup"};
-    if (!nobackup || !lifecycle(root) || !publication_case() || !inherited_methods_case(root) ||
-        !concurrent_stores_case(root)) {
+    if (!nobackup || !lifecycle(root) || !owner_persistence_case(root) || !publication_case() ||
+        !inherited_methods_case(root) || !concurrent_stores_case(root)) {
         std::cerr << "outcome_stage publication failed\n";
         return false;
     }

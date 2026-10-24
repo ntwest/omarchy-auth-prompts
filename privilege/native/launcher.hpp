@@ -13,6 +13,25 @@ namespace omarchy::privilege {
 class OutcomeStore;
 class KernelPeer;
 class OfflineApprovalVerifier;
+class Broker;
+
+// The enrolled broker creates this only after authenticating the origin. Launcher consumes the
+// proof but cannot derive it from an RPC route name, PID or machine label.
+class VerifiedRequestOwner final {
+  public:
+    VerifiedRequestOwner(const VerifiedRequestOwner &) = default;
+    auto operator=(const VerifiedRequestOwner &) -> VerifiedRequestOwner & = default;
+    VerifiedRequestOwner(VerifiedRequestOwner &&) noexcept = default;
+    auto operator=(VerifiedRequestOwner &&) noexcept -> VerifiedRequestOwner & = default;
+    ~VerifiedRequestOwner() = default;
+
+  private:
+    friend class Broker;
+    friend class Launcher;
+    explicit VerifiedRequestOwner(RequestOwner owner) : owner_{std::move(owner)} {}
+
+    RequestOwner owner_;
+};
 
 // Only the fixed native offline signature verifier may create a receipt.
 class ApprovalReceipt final {
@@ -161,6 +180,11 @@ class Launcher final {
         -> Result<OwnedJob>;
     [[nodiscard]] auto prepare_job(const Invocation &invocation, const Scope &scope,
                                    const RequestId &job_request_id) -> Result<OwnedJob>;
+    [[nodiscard]] auto prepare_job(const Invocation &invocation, const Scope &scope,
+                                   const VerifiedRequestOwner &owner) -> Result<OwnedJob>;
+    [[nodiscard]] auto prepare_job(const Invocation &invocation, const Scope &scope,
+                                   const RequestId &job_request_id,
+                                   const VerifiedRequestOwner &owner) -> Result<OwnedJob>;
     [[nodiscard]] auto attach_authentication_turn(const OwnedJob &job, KernelPeer &sender)
         -> Result<void>;
     [[nodiscard]] auto bind_precommit_sources(const OwnedJob &job, const PrecommitSources &sources)

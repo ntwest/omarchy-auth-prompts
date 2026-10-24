@@ -242,6 +242,17 @@ struct Scope final {
     ScopeState state{ScopeState::active};
 };
 
+// This is derived inside the root launcher from its enrolled route and verified kernel scope.
+// It is durable audit metadata, never a caller-supplied status credential.
+struct RequestOwner final {
+    RouteId route_id;
+    RequestId scope_id;
+    CgroupIdentity scope_cgroup{};
+    MachineIdentity requester_broker;
+    UserId caller_uid{};
+    ProcessIdentity original_caller;
+};
+
 struct OwnedJob final {
     RequestId request_id;
     RouteId route_id;

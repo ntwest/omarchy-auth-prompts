@@ -7,6 +7,7 @@
 #include <filesystem>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <sys/types.h>
 
@@ -33,12 +34,19 @@ class OutcomeStore final {
 
     // An instance belongs to the process that opened it. Only its own successful prepare() IDs
     // may transition state; inherited mutating calls return Error::denied.
+    // The legacy overload creates an explicitly unowned v2 record for isolated executor tests.
+    // It cannot satisfy a future authenticated status lookup.
     [[nodiscard]] auto record_prepared(const RequestId &id) -> Result<void>;
+    [[nodiscard]] auto record_prepared(const RequestId &id, const RequestOwner &owner)
+        -> Result<void>;
     [[nodiscard]] auto commit(const RequestId &id) -> Result<ExecutionResult>;
     [[nodiscard]] auto cancel(const RequestId &id) -> Result<ExecutionResult>;
     [[nodiscard]] auto finish(const RequestId &id, const TerminalStatus &status)
         -> Result<ExecutionResult>;
     [[nodiscard]] auto query(const RequestId &id) -> Result<ExecutionResult>;
+    // An absent value includes old v1, corrupt and intentionally unowned records. A status
+    // service must still authenticate a requester against this value before revealing outcome.
+    [[nodiscard]] auto request_owner(const RequestId &id) -> Result<std::optional<RequestOwner>>;
 
   private:
     [[nodiscard]] auto owned_by_current_process() const noexcept -> bool;

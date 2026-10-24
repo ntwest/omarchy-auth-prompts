@@ -966,12 +966,52 @@ auto Launcher::prepare_job(const Invocation &invocation, const Scope &scope) -> 
 
 auto Launcher::prepare_job(const Invocation &invocation, const Scope &scope,
                            const RequestId &job_request_id) -> Result<OwnedJob> {
+    // Production admission requires an owner proof made by Broker after authenticated origin
+    // verification. The isolated guest still exercises the launcher state machine without an
+    // RPC broker.
+    if (impl_->options.controller_requirement !=
+            LauncherOptions::ControllerRequirement::disposable_guest_compatibility ||
+        !disposable_guest_origin()) {
+        return std::unexpected{Error::unavailable};
+    }
+    const RequestOwner guest_owner{
+        .route_id = impl_->route.id,
+        .scope_id = scope.request_id,
+        .scope_cgroup = scope.cgroup_identity,
+        .requester_broker = impl_->route.requester,
+        .caller_uid = scope.launcher.uid,
+        .original_caller = scope.launcher,
+    };
+    return prepare_job(invocation, scope, job_request_id, VerifiedRequestOwner{guest_owner});
+}
+
+auto Launcher::prepare_job(const Invocation &invocation, const Scope &scope,
+                           const VerifiedRequestOwner &owner) -> Result<OwnedJob> {
+    RequestId job_request_id;
+    if (::getrandom(job_request_id.value.data(), job_request_id.value.size(), 0U) !=
+        static_cast<ssize_t>(job_request_id.value.size())) {
+        return std::unexpected{Error::unavailable};
+    }
+    return prepare_job(invocation, scope, job_request_id, owner);
+}
+
+auto Launcher::prepare_job(const Invocation &invocation, const Scope &scope,
+                           const RequestId &job_request_id, const VerifiedRequestOwner &owner)
+    -> Result<OwnedJob> {
     std::scoped_lock const guard{impl_->mutex};
     const auto now = std::chrono::steady_clock::now();
     auto deadline = derive_target_deadline(now, scope.deadline, impl_->route_deadline,
                                            impl_->options.pending_approval_timeout);
     if (::geteuid() != 0 || !one_thread_only() || scope.route_id.value != impl_->route.id.value ||
         scope.state != ScopeState::active || scope.launcher.uid != managed_requester_uid ||
+        owner.owner_.route_id.value != impl_->route.id.value ||
+        owner.owner_.scope_id.value != scope.request_id.value ||
+        owner.owner_.scope_cgroup != scope.cgroup_identity ||
+        owner.owner_.requester_broker.pinned_key != impl_->route.requester.pinned_key ||
+        owner.owner_.caller_uid != scope.launcher.uid ||
+        owner.owner_.original_caller.uid != scope.launcher.uid ||
+        owner.owner_.original_caller.pid != scope.launcher.pid ||
+        owner.owner_.original_caller.start_identity != scope.launcher.start_identity ||
         !deadline.has_value() || !verify_scope(scope).has_value() ||
         job_request_id.value == scope.request_id.value ||
         std::ranges::all_of(job_request_id.value,
@@ -1036,7 +1076,7 @@ auto Launcher::prepare_job(const Invocation &invocation, const Scope &scope,
     record->deadline = *deadline;
     record->executable = std::move(executable);
     impl_->jobs.emplace(job_request_id.value, record);
-    const auto prepared = impl_->outcomes.record_prepared(job_request_id);
+    const auto prepared = impl_->outcomes.record_prepared(job_request_id, owner.owner_);
     if (!prepared.has_value()) {
         impl_->jobs.erase(job_request_id.value);
         return std::unexpected{prepared.error()};
