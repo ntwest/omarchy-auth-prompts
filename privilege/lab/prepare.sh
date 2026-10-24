@@ -143,25 +143,43 @@ fi
 chmod 0400 "$image" "$image_signature"
 
 overlay="$build/images/privilege-lab-overlay.qcow2"
-if [[ ! -e $overlay ]]; then
-    "$qemu_img" create -f qcow2 -F qcow2 -b "$image" "$overlay" >/dev/null
-fi
 data_disk="$build/images/privilege-lab-data.raw"
-if [[ ! -e $data_disk ]]; then
-    "$qemu_img" create -f raw "$data_disk" 256M >/dev/null
-fi
-if ! "$qemu_img" info --output=json "$overlay" | grep -q 'qcow2'; then
-    printf 'disposable overlay is invalid\n' >&2
-    exit 65
-fi
+prepared_disks="$build/images/prepared-disks.sha256"
+disk_digests() (
+    cd -- "$build/images"
+    test -f privilege-lab-overlay.qcow2 && test ! -L privilege-lab-overlay.qcow2
+    test -f privilege-lab-data.raw && test ! -L privilege-lab-data.raw
+    sha256sum -- privilege-lab-overlay.qcow2 privilege-lab-data.raw
+)
 guest_source_sha256=$(sha256sum "$lab/guest-run.sh" | awk '{print $1}')
-if grep -q 'OMARCHY_PRIVILEGE_LAB prepare passed' "$build/serial/prepare.log" \
+if test -f "$build/serial/prepare.log" \
+    && grep -q 'OMARCHY_PRIVILEGE_LAB prepare passed' "$build/serial/prepare.log" \
     && grep -q 'OMARCHY_PRIVILEGE_LAB package_source https://archive.archlinux.org/packages/p/polkit/polkit-127-3-x86_64.pkg.tar.zst' "$build/serial/prepare.log" \
     && grep -q 'OMARCHY_PRIVILEGE_LAB package_signature verified' "$build/serial/prepare.log" \
     && grep -Eq 'OMARCHY_PRIVILEGE_LAB package_signer [0-9A-F]{40}' "$build/serial/prepare.log" \
     && grep -q 'OMARCHY_PRIVILEGE_LAB offline_waits masked' "$build/serial/prepare.log" \
     && grep -q "OMARCHY_PRIVILEGE_LAB guest_source_sha256=$guest_source_sha256" "$build/serial/prepare.log"; then
+    if [[ ! -f $prepared_disks || -L $prepared_disks ]] ||
+        ! cmp --silent -- "$prepared_disks" <(disk_digests); then
+        printf 'prepared guest disks differ from their recorded clean baseline; rebuild them before proof\n' >&2
+        exit 70
+    fi
+    if ! "$qemu_img" info --output=json "$overlay" | grep -q 'qcow2'; then
+        printf 'disposable overlay is invalid\n' >&2
+        exit 65
+    fi
     exit 0
+fi
+if [[ -e $overlay || -L $overlay || -e $data_disk || -L $data_disk ||
+      -e $prepared_disks || -L $prepared_disks ]]; then
+    printf 'old prepared guest disks exist; move them aside before a fresh preparation\n' >&2
+    exit 70
+fi
+"$qemu_img" create -f qcow2 -F qcow2 -b "$image" "$overlay" >/dev/null
+"$qemu_img" create -f raw "$data_disk" 256M >/dev/null
+if ! "$qemu_img" info --output=json "$overlay" | grep -q 'qcow2'; then
+    printf 'disposable overlay is invalid\n' >&2
+    exit 65
 fi
 
 prepare_seed="$build/seed/prepare.iso"
@@ -220,3 +238,8 @@ grep -q "OMARCHY_PRIVILEGE_LAB guest_source_sha256=$guest_source_sha256" "$seria
     printf 'guest source evidence is missing\n' >&2
     exit 70
 }
+prepared_disks_temp=$(mktemp "$build/images/prepared-disks.XXXXXXXX")
+trap 'rm -rf -- "$seed_dir"; rm -f -- "$prepared_disks_temp"' EXIT
+disk_digests >"$prepared_disks_temp"
+chmod 0400 "$prepared_disks_temp"
+mv -- "$prepared_disks_temp" "$prepared_disks"

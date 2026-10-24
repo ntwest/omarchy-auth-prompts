@@ -254,11 +254,12 @@ else
                 if [[ $path != guest-run.sh ]]; then local_inputs+=("$seed_dir/$path"); fi
             done
         else
-            local_inputs+=("$seed_dir/scope-suite" "$seed_dir/outcomes-test" "$seed_dir/requester-submissions-test")
+            local_inputs+=("$seed_dir/scope-suite" "$seed_dir/outcomes-test"
+                "$seed_dir/requester-submissions-test" "$seed_dir/requester-status-proof-test")
         fi
         if [[ $suite == authority || $suite == authority-one ]]; then
             for path in "${authority_seed_paths[@]}"; do
-                if [[ $path != guest-run.sh && $path != scope-suite && $path != outcomes-test && $path != requester-submissions-test ]]; then
+                if [[ $path != guest-run.sh && $path != scope-suite && $path != outcomes-test && $path != requester-submissions-test && $path != requester-status-proof-test ]]; then
                     local_inputs+=("$seed_dir/$path")
                 fi
             done
@@ -324,12 +325,21 @@ boot_proof() {
         printf '%s frozen proof input changed before guest boot\n' "$suite" >&2
         exit 70
     fi
-    timeout --foreground 600 qemu-system-x86_64 -machine q35,usb=off -smbios type=1,manufacturer=Omarchy,product=PrivilegeLab,serial=omarchy-privilege-lab-v1 "${accel[@]}" -m 4096 -smp 2 -display none -monitor none -no-reboot -serial "file:$serial" -drive "file=$build/images/privilege-lab-overlay.qcow2,format=qcow2,if=none,id=lab_root" -device virtio-blk-pci,drive=lab_root,bootindex=0 -drive "file=$build/images/privilege-lab-data.raw,format=raw,if=none,id=lab_data" -device virtio-blk-pci,drive=lab_data,serial=omarchy-lab-data -drive "file=$seed,format=raw,media=cdrom,readonly=on" -nic none
+    timeout --foreground 600 qemu-system-x86_64 -machine q35,usb=off -smbios type=1,manufacturer=Omarchy,product=PrivilegeLab,serial=omarchy-privilege-lab-v1 "${accel[@]}" -m 4096 -smp 2 -display none -monitor none -no-reboot -serial "file:$serial" -drive "file=$guest_root_disk,format=qcow2,if=none,id=lab_root" -device virtio-blk-pci,drive=lab_root,bootindex=0 -drive "file=$guest_data_disk,format=qcow2,if=none,id=lab_data" -device virtio-blk-pci,drive=lab_data,serial=omarchy-lab-data -drive "file=$seed,format=raw,media=cdrom,readonly=on" -nic none
     if ! verify_proof_inputs; then
         printf '%s frozen proof input changed during guest boot\n' "$suite" >&2
         exit 70
     fi
 }
+guest_disk_dir=$(mktemp --directory "$build/images/proof-$suite.XXXXXX")
+trap 'rm -rf -- "$seed_dir" "$guest_disk_dir"' EXIT
+guest_root_disk="$guest_disk_dir/root.qcow2"
+guest_data_disk="$guest_disk_dir/data.qcow2"
+private_qemu_img="$build/tools/qemu-img-11.1.2-1/usr/bin/qemu-img"
+"$private_qemu_img" create -q -f qcow2 -F qcow2 \
+    -b "$build/images/privilege-lab-overlay.qcow2" "$guest_root_disk"
+"$private_qemu_img" create -q -f qcow2 -F raw \
+    -b "$build/images/privilege-lab-data.raw" "$guest_data_disk"
 boot_proof "$serial"
 if [[ $suite == policy ]] && grep -q 'OMARCHY_PRIVILEGE_LAB policy reboot_required' "$serial"; then
     reboot_serial="$build/serial/policy-after-reboot.log"

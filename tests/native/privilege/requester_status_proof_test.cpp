@@ -152,6 +152,18 @@ class Cleanup final {
     return result;
 }
 
+[[nodiscard]] auto broker_key(const std::byte fill) -> privilege::Bytes {
+    constexpr std::array<std::byte, 19> prefix{
+        std::byte{0},   std::byte{0},   std::byte{0},   std::byte{11},  std::byte{'s'},
+        std::byte{'s'}, std::byte{'h'}, std::byte{'-'}, std::byte{'e'}, std::byte{'d'},
+        std::byte{'2'}, std::byte{'5'}, std::byte{'5'}, std::byte{'1'}, std::byte{'9'},
+        std::byte{0},   std::byte{0},   std::byte{0},   std::byte{32},
+    };
+    privilege::Bytes result{prefix.begin(), prefix.end()};
+    result.insert(result.end(), 32U, fill);
+    return result;
+}
+
 [[nodiscard]] auto identifier(const std::byte first) -> std::array<std::byte, 16> {
     std::array<std::byte, 16> result{};
     result.front() = first;
@@ -237,7 +249,7 @@ class Cleanup final {
         .route = std::move(route),
         .requester_broker = requester,
         .target_broker = target,
-        .seat_broker = {.pinned_key = bytes("seat-broker")},
+        .seat_broker = {.pinned_key = broker_key(std::byte{3})},
         .allowed_keys = {{.value = bytes("key")}},
         .caller_uids = {requester_uid},
         .administrator_uids = {1U},
@@ -316,8 +328,8 @@ class Cleanup final {
     }
     const Cleanup cleanup{directory};
     privilege::MachineIdentity requester;
-    requester.pinned_key = bytes("requester-broker");
-    const privilege::MachineIdentity target{.pinned_key = bytes("target-broker")};
+    requester.pinned_key = broker_key(std::byte{1});
+    const privilege::MachineIdentity target{.pinned_key = broker_key(std::byte{2})};
     const auto current_policy = policy(requester, target);
     const auto store = privilege::RequesterSubmissionStore::open(directory);
     const auto admission = submission(target);
@@ -366,9 +378,9 @@ class Cleanup final {
                !(*service)->sign_proof((*peer)->peer(), signed_candidate).has_value();
     };
     auto wrong_target = target_challenge;
-    wrong_target.target_broker.pinned_key = bytes("other-target");
+    wrong_target.target_broker.pinned_key = broker_key(std::byte{4});
     auto wrong_requester = target_challenge;
-    wrong_requester.requester_broker.pinned_key = bytes("other-requester");
+    wrong_requester.requester_broker.pinned_key = broker_key(std::byte{5});
     auto wrong_generation = target_challenge;
     wrong_generation.policy_generation = 10U;
     auto wrong_uid = target_challenge;
