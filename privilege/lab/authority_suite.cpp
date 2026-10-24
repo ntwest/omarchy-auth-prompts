@@ -2415,6 +2415,14 @@ class FixedBrokerAvailability final {
     return false;
 }
 
+[[nodiscard]] auto serve_route_rpc_step(privilege::BrokerStatusServer &server,
+                                        const std::string_view stage) -> bool {
+    std::cerr << "authority route rpc stage=" << stage << " begin\n";
+    const bool served = serve_next_rpc(server);
+    std::cerr << "authority route rpc stage=" << stage << " served=" << served << '\n';
+    return served;
+}
+
 [[nodiscard]] auto serve_rpc_route_sequence(privilege::BrokerStatusServer &server,
                                             const char *const policy_path,
                                             Descriptor &maintenance_write,
@@ -2437,7 +2445,7 @@ class FixedBrokerAvailability final {
                  ::write(maintenance_write.get(), &token, 1) == 1;
     }
     for (unsigned int index{first_index}; index < 13U; ++index) {
-        served = serve_next_rpc(server) && served;
+        served = serve_route_rpc_step(server, "maintenance") && served;
         if (!served) {
             break;
         }
@@ -2552,10 +2560,13 @@ struct ServicePrepareProof final {
     if (child < 0) {
         return false;
     }
-    const bool opened = serve_next_rpc(**server);
-    const bool launched = opened && serve_next_rpc(**server) && serve_next_rpc(**server) &&
-                          serve_next_rpc(**server) && serve_next_rpc(**server) &&
-                          serve_next_rpc(**server) && serve_next_rpc(**server);
+    const bool opened = serve_route_rpc_step(**server, "open");
+    const bool launched = opened && serve_route_rpc_step(**server, "launch") &&
+                          serve_route_rpc_step(**server, "list") &&
+                          serve_route_rpc_step(**server, "duplicate_launch") &&
+                          serve_route_rpc_step(**server, "open_second") &&
+                          serve_route_rpc_step(**server, "launch_second") &&
+                          serve_route_rpc_step(**server, "open_third");
     const ServicePrepareProof proof =
         launched ? service_prepare_proof(**server, peer_listener.get()) : ServicePrepareProof{};
     bool maintenance_entered = false;
@@ -2675,8 +2686,13 @@ auto receive_broker_peer(int listener)
 
 auto service_prepare_proof(privilege::BrokerStatusServer &server, const int peer_listener)
     -> ServicePrepareProof {
+    std::cerr << "authority route rpc stage=first_peer begin\n";
     auto peer = receive_broker_peer(peer_listener);
+    std::cerr << "authority route rpc stage=first_peer received=" << peer.has_value() << '\n';
+    std::cerr << "authority route rpc stage=second_peer begin\n";
     auto second_peer = receive_broker_peer(peer_listener);
+    std::cerr << "authority route rpc stage=second_peer received=" << second_peer.has_value()
+              << '\n';
     const auto first_invocation = invocation_for(random_id());
     const auto second_invocation = invocation_for(random_id());
     if (!peer.has_value() || !second_peer.has_value() || !first_invocation.has_value() ||
