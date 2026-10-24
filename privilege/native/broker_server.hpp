@@ -1,6 +1,7 @@
 #pragma once
 
 #include "broker.hpp"
+#include "status_runtime.hpp"
 #include "types.hpp"
 
 #include <filesystem>
@@ -8,6 +9,8 @@
 #include <sys/types.h>
 
 namespace omarchy::privilege {
+
+class BrokerStatusServerTestAccess;
 
 struct BrokerSocketEndpoint final {
     std::filesystem::path path;
@@ -60,6 +63,14 @@ class BrokerStatusServer final {
         -> Result<Response>;
 
   private:
+    // Test-only seam. Production enters through create_with_routes(), which constructs its own
+    // StatusRuntime from root-owned inputs and never accepts a runtime from an RPC caller.
+    [[nodiscard]] static auto
+    create_with_status_runtime_for_test(const BrokerSocketEndpoint &endpoint,
+                                        std::unique_ptr<StatusWireRuntime> runtime)
+        -> Result<std::unique_ptr<BrokerStatusServer>>;
+
+    friend class BrokerStatusServerTestAccess;
     std::unique_ptr<Impl> impl_;
 };
 

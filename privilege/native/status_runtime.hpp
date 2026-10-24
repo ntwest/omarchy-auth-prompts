@@ -74,9 +74,22 @@ class StatusRuntimePolicyGate final {
     const StatusRuntimePolicyReader &reader_;
 };
 
+// The broker only passes captured kernel peer credentials to this root-internal status boundary.
+// The production implementation is StatusRuntime; native integration tests may compose a real
+// StatusSession behind the same narrow interface without admitting a second production path.
+class StatusWireRuntime {
+  public:
+    virtual ~StatusWireRuntime() = default;
+    [[nodiscard]] virtual auto issue(const KernelPeer &peer, const RequestId &request_id)
+        -> Result<SignedStatusChallenge> = 0;
+    [[nodiscard]] virtual auto answer(const KernelPeer &peer,
+                                      const StatusProofSubmission &submission)
+        -> Result<SignedStatusOutcome> = 0;
+};
+
 // This owns every status-session dependency for the root service lifetime. Each enrolled route
 // has its own session so a target broker pin can never be borrowed from another route.
-class StatusRuntime final {
+class StatusRuntime final : public StatusWireRuntime {
   public:
     class ConstructionToken final {
       private:
@@ -93,7 +106,7 @@ class StatusRuntime final {
     auto operator=(const StatusRuntime &) -> StatusRuntime & = delete;
     StatusRuntime(StatusRuntime &&) = delete;
     auto operator=(StatusRuntime &&) -> StatusRuntime & = delete;
-    ~StatusRuntime() = default;
+    ~StatusRuntime() override = default;
 
     // Public only so std::make_unique retains sole ownership. ConstructionToken confines
     // construction to create(), which admits the authority and root-only helper inputs.
@@ -104,9 +117,9 @@ class StatusRuntime final {
 
     // Root-internal calls only. Neither method exposes a socket, transport, invocation, or retry.
     [[nodiscard]] auto issue(const KernelPeer &peer, const RequestId &request_id)
-        -> Result<SignedStatusChallenge>;
+        -> Result<SignedStatusChallenge> override;
     [[nodiscard]] auto answer(const KernelPeer &peer, const StatusProofSubmission &submission)
-        -> Result<SignedStatusOutcome>;
+        -> Result<SignedStatusOutcome> override;
 
   private:
     [[nodiscard]] auto ready() const -> Result<void>;

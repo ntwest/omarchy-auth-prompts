@@ -2,6 +2,9 @@
 #include "broker_server.hpp"
 #include "broker_wire.hpp"
 #include "scope.hpp"
+#include "status_protocol.hpp"
+#include "status_runtime.hpp"
+#include "status_session.hpp"
 #include "status_wire.hpp"
 #include "types.hpp"
 
@@ -11,16 +14,21 @@
 #include <chrono>
 #include <cstddef>
 #include <cstring>
+#include <expected>
 #include <fcntl.h>
 #include <filesystem>
 #include <iostream>
 #include <limits>
+#include <memory>
+#include <openssl/evp.h>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/un.h>
+#include <sys/wait.h>
 #include <system_error>
 #include <thread>
 #include <type_traits>
@@ -29,6 +37,20 @@
 #include <variant>
 
 namespace privilege = omarchy::privilege;
+
+namespace omarchy::privilege {
+
+class BrokerStatusServerTestAccess final {
+  public:
+    [[nodiscard]] static auto create_with_status_runtime(const BrokerSocketEndpoint &endpoint,
+                                                         std::unique_ptr<StatusWireRuntime> runtime)
+        -> Result<std::unique_ptr<BrokerStatusServer>> {
+        return BrokerStatusServer::create_with_status_runtime_for_test(endpoint,
+                                                                       std::move(runtime));
+    }
+};
+
+} // namespace omarchy::privilege
 
 namespace {
 
@@ -148,6 +170,258 @@ class TemporaryDirectory final {
     return encoded.has_value() ? *encoded : privilege::Bytes{};
 }
 
+[[nodiscard]] auto status_wire_answer_packet(const privilege::StatusProofSubmission &proof)
+    -> privilege::Bytes {
+    const privilege::StatusWireRequest request{privilege::StatusAnswerWireRequest{.proof = proof}};
+    const auto encoded = privilege::encode_status_wire_request(request);
+    return encoded.has_value() ? *encoded : privilege::Bytes{};
+}
+
+class Key final {
+  public:
+    Key() {
+        EVP_PKEY_CTX *const context = EVP_PKEY_CTX_new_id(EVP_PKEY_ED25519, nullptr);
+        if (context == nullptr || EVP_PKEY_keygen_init(context) != 1 ||
+            EVP_PKEY_keygen(context, &key_) != 1) {
+            EVP_PKEY_CTX_free(context);
+            EVP_PKEY_free(key_);
+            key_ = nullptr;
+        }
+        EVP_PKEY_CTX_free(context);
+    }
+    Key(const Key &) = delete;
+    auto operator=(const Key &) -> Key & = delete;
+    Key(Key &&) = delete;
+    auto operator=(Key &&) -> Key & = delete;
+    ~Key() { EVP_PKEY_free(key_); }
+
+    [[nodiscard]] auto valid() const noexcept -> bool { return key_ != nullptr; }
+
+    [[nodiscard]] auto identity() const -> privilege::MachineIdentity {
+        std::array<unsigned char, 32U> public_key{};
+        std::size_t length = public_key.size();
+        if (key_ == nullptr || EVP_PKEY_get_raw_public_key(key_, public_key.data(), &length) != 1 ||
+            length != public_key.size()) {
+            return {};
+        }
+        privilege::Bytes bytes;
+        bytes.reserve(length);
+        for (const unsigned char byte : public_key) {
+            bytes.push_back(static_cast<std::byte>(byte));
+        }
+        return {.pinned_key = std::move(bytes)};
+    }
+
+    [[nodiscard]] auto sign(const privilege::ByteView record) const
+        -> privilege::Result<privilege::Bytes> {
+        EVP_MD_CTX *const context = EVP_MD_CTX_new();
+        if (key_ == nullptr || context == nullptr ||
+            EVP_DigestSignInit(context, nullptr, nullptr, nullptr, key_) != 1) {
+            EVP_MD_CTX_free(context);
+            return std::unexpected{privilege::Error::unavailable};
+        }
+        std::size_t length{};
+        // INVARIANT: std::byte input has the byte representation OpenSSL requires.
+        const auto *const input = reinterpret_cast<const unsigned char *>(record.data());
+        if (EVP_DigestSign(context, nullptr, &length, input, record.size()) != 1) {
+            EVP_MD_CTX_free(context);
+            return std::unexpected{privilege::Error::unavailable};
+        }
+        privilege::Bytes signature(length);
+        // INVARIANT: signature is writable byte storage for OpenSSL output.
+        auto *const output = reinterpret_cast<unsigned char *>(signature.data());
+        if (EVP_DigestSign(context, output, &length, input, record.size()) != 1) {
+            EVP_MD_CTX_free(context);
+            return std::unexpected{privilege::Error::unavailable};
+        }
+        EVP_MD_CTX_free(context);
+        signature.resize(length);
+        return signature;
+    }
+
+    [[nodiscard]] auto verify(const privilege::ByteView record,
+                              const privilege::ByteView signature) const
+        -> privilege::Result<void> {
+        EVP_MD_CTX *const context = EVP_MD_CTX_new();
+        // INVARIANT: std::byte input has the byte representation OpenSSL requires.
+        const auto *const input = reinterpret_cast<const unsigned char *>(record.data());
+        // INVARIANT: std::byte signature has the byte representation OpenSSL
+        // requires.
+        const auto *const signed_bytes = reinterpret_cast<const unsigned char *>(signature.data());
+        if (key_ == nullptr || context == nullptr ||
+            EVP_DigestVerifyInit(context, nullptr, nullptr, nullptr, key_) != 1 ||
+            EVP_DigestVerify(context, signed_bytes, signature.size(), input, record.size()) != 1) {
+            EVP_MD_CTX_free(context);
+            return std::unexpected{privilege::Error::denied};
+        }
+        EVP_MD_CTX_free(context);
+        return {};
+    }
+
+  private:
+    EVP_PKEY *key_{};
+};
+
+class FixtureSigner final : public privilege::StatusRecordSigner {
+  public:
+    explicit FixtureSigner(const Key &key) : key_{key} {}
+
+    [[nodiscard]] auto sign_status(const privilege::StatusSignaturePurpose purpose,
+                                   const privilege::ByteView record) const
+        -> privilege::Result<privilege::Bytes> override {
+        return purpose == privilege::StatusSignaturePurpose::recovery_status_v1
+                   ? key_.sign(record)
+                   : privilege::Result<privilege::Bytes>{std::unexpected{privilege::Error::denied}};
+    }
+
+  private:
+    const Key &key_;
+};
+
+class FixtureVerifier final : public privilege::StatusRecordVerifier {
+  public:
+    FixtureVerifier(const Key &target, const Key &requester)
+        : target_{target}, requester_{requester} {}
+
+    [[nodiscard]] auto verify_status(const privilege::StatusSignaturePurpose purpose,
+                                     const privilege::MachineIdentity &identity,
+                                     const privilege::ByteView record,
+                                     const privilege::ByteView signature) const
+        -> privilege::Result<void> override {
+        if (purpose != privilege::StatusSignaturePurpose::recovery_status_v1) {
+            return std::unexpected{privilege::Error::denied};
+        }
+        const Key *const key = identity.pinned_key == target_.identity().pinned_key ? &target_
+                               : identity.pinned_key == requester_.identity().pinned_key
+                                   ? &requester_
+                                   : nullptr;
+        return key == nullptr ? privilege::Result<void>{std::unexpected{privilege::Error::denied}}
+                              : key->verify(record, signature);
+    }
+
+  private:
+    const Key &target_;
+    const Key &requester_;
+};
+
+class SocketOwnerAuthority final : public privilege::StatusOwnerAuthority {
+  public:
+    SocketOwnerAuthority(const Key &requester, const privilege::RequestId &request)
+        : requester_{requester}, request_{request} {}
+
+    [[nodiscard]] auto verify_owner(const privilege::KernelPeer &peer,
+                                    const privilege::RequestId &request)
+        -> privilege::Result<privilege::RequestOwner> override {
+        if (request.value != request_.value) {
+            return std::unexpected{privilege::Error::denied};
+        }
+        if (owner_.has_value()) {
+            return peer.process().pid == owner_->original_caller.pid &&
+                           peer.process().start_identity ==
+                               owner_->original_caller.start_identity &&
+                           peer.cgroup_identity() == owner_->scope_cgroup
+                       ? privilege::Result<privilege::RequestOwner>{*owner_}
+                       : privilege::Result<privilege::RequestOwner>{
+                             std::unexpected{privilege::Error::denied}};
+        }
+        privilege::RouteId route{};
+        route.value.front() = std::byte{0x71};
+        owner_ = privilege::RequestOwner{
+            .route_id = route,
+            .scope_id = request,
+            .scope_cgroup = peer.cgroup_identity(),
+            .requester_broker = requester_.identity(),
+            .caller_uid = peer.process().uid,
+            .original_caller = peer.process(),
+        };
+        return *owner_;
+    }
+
+    [[nodiscard]] auto verify_owner_and_read_outcome(const privilege::KernelPeer &peer,
+                                                     const privilege::RequestId &request)
+        -> privilege::Result<privilege::VerifiedStatusOutcome> override {
+        if (!owner_.has_value() || request.value != request_.value ||
+            peer.process().pid != owner_->original_caller.pid ||
+            peer.process().start_identity != owner_->original_caller.start_identity ||
+            peer.cgroup_identity() != owner_->scope_cgroup) {
+            return std::unexpected{privilege::Error::denied};
+        }
+        return privilege::VerifiedStatusOutcome{
+            .owner = *owner_,
+            .execution = {.request_id = request, .outcome = privilege::Unknown{}},
+        };
+    }
+
+  private:
+    const Key &requester_;
+    privilege::RequestId request_;
+    std::optional<privilege::RequestOwner> owner_;
+};
+
+class FixtureNonces final : public privilege::StatusNonceSource {
+  public:
+    [[nodiscard]] auto next() -> privilege::Result<privilege::Nonce> override {
+        privilege::Nonce nonce{};
+        nonce.value.front() = std::byte{1};
+        return nonce;
+    }
+};
+
+class FixtureClock final : public privilege::StatusClock {
+  public:
+    [[nodiscard]] auto now() const noexcept -> std::chrono::nanoseconds override {
+        return std::chrono::seconds{1};
+    }
+};
+
+class SessionStatusWireRuntime final : public privilege::StatusWireRuntime {
+  public:
+    explicit SessionStatusWireRuntime(std::unique_ptr<privilege::StatusSession> session)
+        : session_{std::move(session)} {}
+
+    [[nodiscard]] auto issue(const privilege::KernelPeer &peer, const privilege::RequestId &request)
+        -> privilege::Result<privilege::SignedStatusChallenge> override {
+        return session_->issue(peer, request);
+    }
+
+    [[nodiscard]] auto answer(const privilege::KernelPeer &peer,
+                              const privilege::StatusProofSubmission &proof)
+        -> privilege::Result<privilege::SignedStatusOutcome> override {
+        return session_->answer(peer, proof);
+    }
+
+  private:
+    std::unique_ptr<privilege::StatusSession> session_;
+};
+
+[[nodiscard]] auto proof_for(const Key &requester,
+                             const privilege::SignedStatusChallenge &challenge)
+    -> privilege::Result<privilege::StatusProofSubmission> {
+    const auto digest = privilege::status_challenge_digest(challenge.challenge);
+    if (!digest.has_value()) {
+        return std::unexpected{digest.error()};
+    }
+    const privilege::StatusProof proof{
+        .request_id = challenge.challenge.request_id,
+        .route_id = challenge.challenge.route_id,
+        .target_nonce = challenge.challenge.target_nonce,
+        .challenge_digest = *digest,
+        .requester_broker = challenge.challenge.requester_broker,
+        .requester_uid = challenge.challenge.requester_uid,
+    };
+    const auto record = privilege::encode_status_proof(proof);
+    const auto signature =
+        record.has_value() ? requester.sign(*record)
+                           : privilege::Result<privilege::Bytes>{std::unexpected{record.error()}};
+    return record.has_value() && signature.has_value()
+               ? privilege::Result<privilege::StatusProofSubmission>{{
+                     .record = *record,
+                     .signature = *signature,
+                 }}
+               : privilege::Result<privilege::StatusProofSubmission>{
+                     std::unexpected{record.has_value() ? signature.error() : record.error()}};
+}
+
 [[nodiscard]] auto address(const std::filesystem::path &path) -> sockaddr_un {
     sockaddr_un result{};
     result.sun_family = AF_UNIX;
@@ -162,7 +436,8 @@ class TemporaryDirectory final {
     const sockaddr_un peer = address(path);
     if (client.get() < 0 ||
         ::connect(client.get(),
-                  // INVARIANT: sockaddr_un begins with sa_family_t and peer is fully initialized.
+                  // INVARIANT: sockaddr_un begins with sa_family_t and peer is
+                  // fully initialized.
                   reinterpret_cast<const sockaddr *>(&peer), sizeof(peer)) != 0) {
         return Descriptor{};
     }
@@ -202,6 +477,136 @@ class TemporaryDirectory final {
         .group = ::getegid(),
         .mode = 0660U,
     };
+}
+
+class EnabledStatusRuntimeFixture final {
+  public:
+    EnabledStatusRuntimeFixture() : authority_{requester_, request_} {}
+
+    [[nodiscard]] auto valid() const noexcept -> bool {
+        return target_.valid() && requester_.valid();
+    }
+
+    [[nodiscard]] auto create_server(const privilege::BrokerSocketEndpoint &endpoint)
+        -> privilege::Result<std::unique_ptr<privilege::BrokerStatusServer>> {
+        const privilege::StatusSessionPolicy policy{
+            .target_boot_identity = {.value = privilege::Bytes(32U, std::byte{0x72})},
+            .policy_generation = 1U,
+            .target_broker = target_.identity(),
+            .proof_lifetime = std::chrono::seconds{5},
+            .maximum_pending = 1U,
+        };
+        auto session = privilege::StatusSession::create(policy, authority_, nonces_, signer_,
+                                                        verifier_, clock_);
+        if (!session.has_value()) {
+            return std::unexpected{session.error()};
+        }
+        return privilege::BrokerStatusServerTestAccess::create_with_status_runtime(
+            endpoint, std::make_unique<SessionStatusWireRuntime>(std::move(*session)));
+    }
+
+    [[nodiscard]] auto request() const -> const privilege::RequestId & { return request_; }
+    [[nodiscard]] auto requester() const -> const Key & { return requester_; }
+    [[nodiscard]] auto target() const -> const Key & { return target_; }
+
+  private:
+    privilege::RequestId request_{request_id(std::byte{0x61})};
+    Key target_;
+    Key requester_;
+    SocketOwnerAuthority authority_;
+    FixtureNonces nonces_;
+    FixtureClock clock_;
+    FixtureSigner signer_{target_};
+    FixtureVerifier verifier_{target_, requester_};
+};
+
+[[nodiscard]] auto issue_and_prove(privilege::BrokerStatusServer &server, const int client,
+                                   const EnabledStatusRuntimeFixture &fixture)
+    -> privilege::Result<privilege::Bytes> {
+    const auto issue_packet = status_wire_issue_packet(fixture.request().value.front());
+    if (issue_packet.empty() || !write_packet(client, issue_packet) ||
+        !server.serve_request().has_value()) {
+        return std::unexpected{privilege::Error::unavailable};
+    }
+    const auto response = privilege::decode_status_wire_response(
+        read_response(client), privilege::StatusWireOperation::issue);
+    const auto *const issued = response.has_value()
+                                   ? std::get_if<privilege::StatusIssueWireResponse>(&*response)
+                                   : nullptr;
+    if (issued == nullptr || !fixture.target()
+                                  .verify(issued->challenge.record, issued->challenge.signature)
+                                  .has_value()) {
+        return std::unexpected{privilege::Error::denied};
+    }
+    const auto proof = proof_for(fixture.requester(), issued->challenge);
+    if (!proof.has_value()) {
+        return std::unexpected{proof.error()};
+    }
+    auto answer_packet = status_wire_answer_packet(*proof);
+    return answer_packet.empty() ? privilege::Result<privilege::Bytes>{std::unexpected{
+                                       privilege::Error::invalid_input}}
+                                 : privilege::Result<privilege::Bytes>{std::move(answer_packet)};
+}
+
+[[nodiscard]] auto answer_with_target_signature(privilege::BrokerStatusServer &server,
+                                                const int client, const privilege::Bytes &packet,
+                                                const Key &target) -> privilege::Result<void> {
+    if (!write_packet(client, packet) || !server.serve_request().has_value()) {
+        return std::unexpected{privilege::Error::unavailable};
+    }
+    const auto response = privilege::decode_status_wire_response(
+        read_response(client), privilege::StatusWireOperation::answer);
+    const auto *const answered = response.has_value()
+                                     ? std::get_if<privilege::StatusAnswerWireResponse>(&*response)
+                                     : nullptr;
+    return answered != nullptr &&
+                   target.verify(answered->outcome.record, answered->outcome.signature).has_value()
+               ? privilege::Result<void>{}
+               : privilege::Result<void>{std::unexpected{privilege::Error::denied}};
+}
+
+[[nodiscard]] auto clear_client(privilege::BrokerStatusServer &server, Descriptor &client) -> bool {
+    client.reset();
+    return !server.serve_request().has_value() && !server.has_client();
+}
+
+[[nodiscard]] auto foreign_peer_is_denied(privilege::BrokerStatusServer &server,
+                                          const privilege::BrokerSocketEndpoint &endpoint,
+                                          const privilege::Bytes &packet) -> bool {
+    std::array<int, 2> ready{};
+    if (::pipe2(ready.data(), O_CLOEXEC) != 0) {
+        return false;
+    }
+    const auto child = ::fork();
+    if (child < 0) {
+        (void)::close(ready[0]);
+        (void)::close(ready[1]);
+        return false;
+    }
+    if (child == 0) {
+        (void)::close(ready[0]);
+        const Descriptor foreign = connect_client(endpoint.path);
+        const bool sent = foreign.get() >= 0 && write_packet(foreign.get(), packet);
+        const std::byte signal = sent ? std::byte{1} : std::byte{};
+        (void)::write(ready[1], &signal, 1U);
+        (void)::close(ready[1]);
+        if (!sent) {
+            _exit(1);
+        }
+        const auto response = privilege::decode_status_wire_response(
+            read_response(foreign.get()), privilege::StatusWireOperation::answer);
+        const auto *const refusal =
+            response.has_value() ? std::get_if<privilege::StatusWireRefusal>(&*response) : nullptr;
+        _exit(refusal != nullptr && refusal->error == privilege::Error::denied ? 0 : 1);
+    }
+    (void)::close(ready[1]);
+    std::byte child_sent{};
+    const bool child_ready = ::read(ready[0], &child_sent, 1U) == 1 && child_sent == std::byte{1};
+    (void)::close(ready[0]);
+    const bool served =
+        child_ready && server.accept_client().has_value() && server.serve_request().has_value();
+    int child_status{};
+    return served && ::waitpid(child, &child_status, 0) == child && child_status == 0;
 }
 
 [[nodiscard]] auto server_accepts_two_status_messages() -> bool {
@@ -264,6 +669,42 @@ class TemporaryDirectory final {
                      refusal->error == privilege::Error::denied,
                  "status wire is typed denial without a root runtime") &&
            check((*server)->has_client(), "status wire refusal preserves the single connection");
+}
+
+[[nodiscard]] auto enabled_status_runtime_signs_and_binds_the_captured_peer() -> bool {
+    const TemporaryDirectory directory;
+    const auto endpoint = endpoint_for(directory);
+    EnabledStatusRuntimeFixture fixture;
+    auto server = fixture.create_server(endpoint);
+    Descriptor client = connect_client(endpoint.path);
+    if (!check(directory.valid() && fixture.valid() && server.has_value() && client.get() >= 0,
+               "enabled status runtime fixture creates") ||
+        !check((*server)->accept_client().has_value(), "enabled runtime accepts owner")) {
+        return false;
+    }
+    const auto owner_answer = issue_and_prove(**server, client.get(), fixture);
+    if (!check(owner_answer.has_value(), "PSRQ produces a target-signed challenge and proof") ||
+        !check(answer_with_target_signature(**server, client.get(), *owner_answer, fixture.target())
+                   .has_value(),
+               "PSRS returns a target-signed outcome")) {
+        return false;
+    }
+    const auto foreign_answer = issue_and_prove(**server, client.get(), fixture);
+    if (!check(foreign_answer.has_value(), "second PSRQ produces a valid proof") ||
+        !check(clear_client(**server, client), "owner disconnect clears the first client") ||
+        !check(foreign_peer_is_denied(**server, endpoint, *foreign_answer),
+               "foreign kernel peer receives PSRS denial") ||
+        !check(!(*server)->serve_request().has_value() && !(*server)->has_client(),
+               "foreign client disconnect clears the server")) {
+        return false;
+    }
+    const Descriptor recovered = connect_client(endpoint.path);
+    const auto status_id = request_id(std::byte{0x62});
+    return check(recovered.get() >= 0 && (*server)->accept_client().has_value() &&
+                     write_packet(recovered.get(), status_packet(std::byte{0x62})) &&
+                     (*server)->serve_request().has_value() &&
+                     unknown_response_matches(read_response(recovered.get()), status_id),
+                 "enabled status runtime preserves PRPC ID-only unknown");
 }
 
 [[nodiscard]] auto unsupported_operation_is_closed() -> bool {
@@ -373,7 +814,8 @@ class TemporaryDirectory final {
     header->cmsg_type = SCM_CREDENTIALS;
     header->cmsg_len = CMSG_LEN(sizeof(ucred));
     const ucred forged{.pid = ::getpid() + 1, .uid = ::getuid(), .gid = ::getgid()};
-    // INVARIANT: control stores a CMSG_LEN(sizeof(ucred)) SCM_CREDENTIALS payload.
+    // INVARIANT: control stores a CMSG_LEN(sizeof(ucred)) SCM_CREDENTIALS
+    // payload.
     std::memcpy(CMSG_DATA(header), &forged, sizeof(forged));
     errno = 0;
     const ssize_t sent = ::sendmsg(sender.get(), &message, MSG_NOSIGNAL);
@@ -544,12 +986,14 @@ class TemporaryDirectory final {
 auto main() -> int {
     const bool passed =
         server_accepts_two_status_messages() &&
-        detached_status_wire_refuses_without_root_runtime() && unsupported_operation_is_closed() &&
-        transferred_descriptor_is_closed() && truncated_packet_is_closed() &&
-        absent_capture_is_refused() && forged_credentials_are_rejected_by_kernel() &&
-        preexisting_target_is_refused() && writable_socket_parent_is_refused() &&
-        bound_socket_is_removed_for_restart() && post_bind_failure_removes_socket() &&
-        silent_client_cannot_block_next_accept() && delayed_first_packet_is_served() &&
-        empty_probe_does_not_delay_next_client() && unread_client_cannot_block_response();
+        detached_status_wire_refuses_without_root_runtime() &&
+        enabled_status_runtime_signs_and_binds_the_captured_peer() &&
+        unsupported_operation_is_closed() && transferred_descriptor_is_closed() &&
+        truncated_packet_is_closed() && absent_capture_is_refused() &&
+        forged_credentials_are_rejected_by_kernel() && preexisting_target_is_refused() &&
+        writable_socket_parent_is_refused() && bound_socket_is_removed_for_restart() &&
+        post_bind_failure_removes_socket() && silent_client_cannot_block_next_accept() &&
+        delayed_first_packet_is_served() && empty_probe_does_not_delay_next_client() &&
+        unread_client_cannot_block_response();
     return passed ? 0 : 1;
 }

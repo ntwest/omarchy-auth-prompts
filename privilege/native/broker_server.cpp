@@ -322,7 +322,7 @@ struct BrokerStatusServer::Impl final {
     // Launchers borrow this store, so it is declared before them and outlives their destruction.
     std::unique_ptr<OutcomeStore> outcomes;
     // The runtime borrows outcomes and must be destroyed before it.
-    std::unique_ptr<StatusRuntime> status_runtime;
+    std::unique_ptr<StatusWireRuntime> status_runtime;
     std::vector<std::unique_ptr<Launcher>> launchers;
     std::filesystem::path policy_path;
 };
@@ -418,6 +418,20 @@ auto BrokerStatusServer::create_with_routes(const BrokerSocketEndpoint &endpoint
     (*server)->impl_->status_runtime = std::move(status_runtime);
     (*server)->impl_->launchers = std::move(launchers);
     (*server)->impl_->policy_path = std::move(paths.policy);
+    return server;
+}
+
+auto BrokerStatusServer::create_with_status_runtime_for_test(
+    const BrokerSocketEndpoint &endpoint, std::unique_ptr<StatusWireRuntime> runtime)
+    -> Result<std::unique_ptr<BrokerStatusServer>> {
+    if (runtime == nullptr) {
+        return std::unexpected{Error::invalid_input};
+    }
+    auto server = create(endpoint);
+    if (!server.has_value()) {
+        return std::unexpected{server.error()};
+    }
+    (*server)->impl_->status_runtime = std::move(runtime);
     return server;
 }
 

@@ -307,6 +307,7 @@ add_executable(privilege_broker_server_test
     "${CMAKE_CURRENT_SOURCE_DIR}/../../tests/native/privilege/broker_server_test.cpp"
 )
 target_link_libraries(privilege_broker_server_test PRIVATE omarchy::privilege_broker_server)
+target_link_libraries(privilege_broker_server_test PRIVATE OpenSSL::Crypto)
 set_target_properties(privilege_broker_server_test PROPERTIES CXX_EXTENSIONS OFF)
 
 add_executable(privilege_broker_executor_test
