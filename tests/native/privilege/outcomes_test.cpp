@@ -1413,10 +1413,42 @@ enum class CrashStage { prepared, committed, executed };
     const auto first_outcome = (*restarted)->query(first);
     const auto second_outcome = (*restarted)->query(second);
     const auto full = (*restarted)->record_prepared(third);
-    return nobackup && first_outcome.has_value() && second_outcome.has_value() &&
+    const std::filesystem::path control_root = root / "cross-boot-rollback-control";
+    if (::mkdir(control_root.c_str(), 0700) != 0) {
+        return false;
+    }
+    const Cleanup control_cleanup{control_root};
+    std::ofstream const control_nobackup{control_root / ".nobackup"};
+    const privilege::OutcomeRetentionPolicy control_policy{
+        .maximum_records = 1U,
+        .retention = std::chrono::hours{24 * 30},
+        .verified_boot_identity = std::nullopt,
+    };
+    const auto control_first = request(40U);
+    const auto control_second = request(41U);
+    auto control_store = privilege::OutcomeStore::open(control_root, control_policy);
+    if (!control_store.has_value() ||
+        !(*control_store)->record_prepared(control_first).has_value() ||
+        !(*control_store)->cancel(control_first).has_value()) {
+        return false;
+    }
+    control_store->reset();
+    if (!force_cross_boot_terminal_expiry(control_root / outcome_file_name(control_first))) {
+        return false;
+    }
+    auto control_restarted = privilege::OutcomeStore::open(control_root, control_policy);
+    if (!control_restarted.has_value()) {
+        return false;
+    }
+    const auto reclaimed = (*control_restarted)->record_prepared(control_second);
+    const auto control_first_outcome = (*control_restarted)->query(control_first);
+    return nobackup && control_nobackup && first_outcome.has_value() &&
+           second_outcome.has_value() &&
            std::holds_alternative<privilege::NotStarted>(first_outcome->outcome) &&
            std::holds_alternative<privilege::NotStarted>(second_outcome->outcome) &&
-           !full.has_value() && full.error() == privilege::Error::unavailable;
+           !full.has_value() && full.error() == privilege::Error::unavailable &&
+           reclaimed.has_value() && control_first_outcome.has_value() &&
+           std::holds_alternative<privilege::Unknown>(control_first_outcome->outcome);
 }
 
 [[nodiscard]] auto test_guest_store() -> bool {
