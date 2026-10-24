@@ -5,6 +5,7 @@
 #include <array>
 #include <asm-generic/socket.h>
 #include <bits/types/struct_iovec.h>
+#include <cerrno>
 #include <charconv>
 #include <chrono>
 #include <csignal>
@@ -16,6 +17,7 @@
 #include <filesystem>
 #include <fstream>
 #include <grp.h>
+#include <linux/prctl.h>
 #include <mutex>
 #include <optional>
 #include <poll.h>
@@ -1448,9 +1450,16 @@ PendingScopedRelayLaunch::PendingScopedRelayLaunch(const Scope &scope_value, Rec
 
 PendingScopedRelayLaunch::PendingScopedRelayLaunch(PendingScopedRelayLaunch &&other) noexcept
     : scope_{other.scope_}, launcher_pidfd_{std::move(other.launcher_pidfd_)},
-      release_gate_{std::move(other.release_gate_)}, pending_{std::exchange(other.pending_, false)} {}
+      release_gate_{std::move(other.release_gate_)},
+      pending_{std::exchange(other.pending_, false)} {}
 
-PendingScopedRelayLaunch::~PendingScopedRelayLaunch() { (void)cancel(); }
+PendingScopedRelayLaunch::~PendingScopedRelayLaunch() {
+    // The destructor cannot return a cancellation error. cancel() already closes the gate and
+    // attempts durable scope closure before reporting that error to an explicit caller.
+    if (!cancel().has_value()) {
+        return;
+    }
+}
 
 auto PendingScopedRelayLaunch::release() -> Result<void> {
     if (!pending_ || release_gate_.get() < 0) {

@@ -83,8 +83,8 @@ class PendingScopedRelayLaunch final {
     [[nodiscard]] auto launcher_pidfd() const noexcept -> int;
 
   private:
-    PendingScopedRelayLaunch(const Scope &scope, ReceivedFd launcher_pidfd, ReceivedFd release_gate)
-        noexcept;
+    PendingScopedRelayLaunch(const Scope &scope, ReceivedFd launcher_pidfd,
+                             ReceivedFd release_gate) noexcept;
 
     Scope scope_;
     ReceivedFd launcher_pidfd_;
