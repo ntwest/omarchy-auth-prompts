@@ -174,6 +174,7 @@ _SEAT_DEATH_CHECKS = frozenset(
         "post_commit_cancel_never_promises_nonexecution",
     }
 )
+_REVERSE_CHECKS = frozenset({"simultaneous_reverse_routes_no_deadlock"})
 _SUITE = re.compile(r"[a-z0-9][a-z0-9-]{0,31}\Z")
 _EVENT_TEXT = re.compile(r"[A-Za-z0-9_.:-]{1,128}\Z")
 _SHA256 = re.compile(r"[0-9a-f]{64}\Z")
@@ -284,6 +285,12 @@ _SEAT_DEATH_EVIDENCE_FIELDS = _EVIDENCE_FIELDS | {
     "authority_seat_death_seed_iso_sha256",
     "authority_seat_death_public_key_sha256",
 }
+_REVERSE_EVIDENCE_FIELDS = _EVIDENCE_FIELDS | {
+    "authority_reverse_source_manifest_sha256",
+    "authority_reverse_seed_manifest_sha256",
+    "authority_reverse_seed_iso_sha256",
+    "authority_reverse_public_key_sha256",
+}
 _PROOF_EVIDENCE_HASH_FIELDS = {
     "authority_source_manifest_sha256",
     "authority_seed_manifest_sha256",
@@ -329,6 +336,10 @@ _PROOF_EVIDENCE_HASH_FIELDS = {
     "authority_seat_death_seed_manifest_sha256",
     "authority_seat_death_seed_iso_sha256",
     "authority_seat_death_public_key_sha256",
+    "authority_reverse_source_manifest_sha256",
+    "authority_reverse_seed_manifest_sha256",
+    "authority_reverse_seed_iso_sha256",
+    "authority_reverse_public_key_sha256",
 }
 _SUITE_CHECKS = {
     "bootstrap": _BOOTSTRAP_CHECKS,
@@ -343,6 +354,7 @@ _SUITE_CHECKS = {
     "authority-seat-loss": _SEAT_LOSS_CHECKS,
     "authority-multiple": _MULTIPLE_CHECKS,
     "authority-seat-death": _SEAT_DEATH_CHECKS,
+    "authority-reverse": _REVERSE_CHECKS,
     "scope": _SCOPE_CHECKS,
     "scope-attacks": _SCOPE_ATTACKS_CHECKS,
 }
@@ -359,6 +371,7 @@ _SUITE_EVIDENCE_FIELDS = {
     "authority-seat-loss": _SEAT_LOSS_EVIDENCE_FIELDS,
     "authority-multiple": _MULTIPLE_EVIDENCE_FIELDS,
     "authority-seat-death": _SEAT_DEATH_EVIDENCE_FIELDS,
+    "authority-reverse": _REVERSE_EVIDENCE_FIELDS,
     "scope": _SCOPE_EVIDENCE_FIELDS,
     "scope-attacks": _SCOPE_ATTACKS_EVIDENCE_FIELDS,
 }

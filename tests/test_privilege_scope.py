@@ -296,6 +296,9 @@ def test_serial_marker_requires_complete_line_tail(tmp_path: Path) -> None:
         ("authority-seat-death", "authority-suite"),
         ("authority-seat-death", "production-verifier"),
         ("authority-seat-death", ""),
+        ("authority-reverse", "authority-suite"),
+        ("authority-reverse", "production-verifier"),
+        ("authority-reverse", ""),
         ("policy", ""),
     ],
 )
@@ -324,6 +327,7 @@ def test_frozen_source_hash_matches_and_refuses_substituted_seed(
         'authority-seat-loss) pairs=("${seat_loss_stage_pairs[@]}") ;; '
         'authority-multiple) pairs=("${multiple_stage_pairs[@]}") ;; '
         'authority-seat-death) pairs=("${seat_death_stage_pairs[@]}") ;; '
+        'authority-reverse) pairs=("${reverse_stage_pairs[@]}") ;; '
         'policy) pairs=("privilege/lab/guest-run.sh|guest-run.sh" '
         '".privilege-build/native/privilege_policy_suite|policy-suite" '
         '".privilege-build/native/privilege_pending_auth_agent|pending-auth-agent" '

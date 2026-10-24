@@ -41,7 +41,7 @@ def test_guest_authority_rule_matches_launchers_stock_pkexec_action() -> None:
     assert 'action.id == "org.freedesktop.policykit.exec"' in authority
     assert 'action.lookup("program") == "/usr/local/libexec/privilege_authority_suite"' in authority
     assert 'return polkit.Result.$policy_result' in authority
-    assert "false|admission|lifecycle-death|timing|seat-loss|multiple|seat-death) printf '%s\\n' AUTH_ADMIN" in guest
+    assert "false|admission|lifecycle-death|timing|seat-loss|multiple|seat-death|reverse) printf '%s\\n' AUTH_ADMIN" in guest
     assert 'return ["unix-user:root"]' in authority
 
 
@@ -566,6 +566,17 @@ class SeatDeathTransport:
 
     def run_suite(self, name: str) -> Path:
         assert name == "authority-seat-death"
+        return self.report
+
+
+class ReverseRouteTransport:
+    """Return a saved same-guest reverse-route report without starting a guest."""
+
+    def __init__(self, report: Path) -> None:
+        self.report: Path = report
+
+    def run_suite(self, name: str) -> Path:
+        assert name == "authority-reverse"
         return self.report
 
 
@@ -1205,6 +1216,77 @@ def test_seat_death_source_seed_contract() -> None:
         ["bash", "-c", 'source "$1"; printf "source:%s\n" "${seat_death_input_paths[@]}"; '
          'printf "seed:%s\n" "${seat_death_seed_paths[@]}"; '
          'printf "pair:%s\n" "${seat_death_stage_pairs[@]}"',
+         "bash", str(provenance)],
+        capture_output=True, check=False, text=True,
+    )
+    assert listed.returncode == 0, listed.stderr
+    source = {line.removeprefix("source:") for line in listed.stdout.splitlines() if line.startswith("source:")}
+    seed = {line.removeprefix("seed:") for line in listed.stdout.splitlines() if line.startswith("seed:")}
+    assert {".privilege-build/native/privilege_authority_suite", ".privilege-build/crypto/review18-production/privilege-verify",
+            ".privilege-build/crypto/review17-proof/privilege-sign"} <= source
+    assert {"authority-suite", "policy-suite", "production-verifier", "proof-signer", "sk-dummy.so"} <= seed
+    assert "scope-suite" not in seed
+    assert "outcomes-test" not in seed
+    assert "pair:.privilege-build/crypto/review18-production/privilege-verify|production-verifier" in listed.stdout
+
+
+def test_reverse_route_report_requires_one_exact_native_check(tmp_path: Path) -> None:
+    """A saved same-guest two-target result has one specific runtime assertion."""
+    report = tmp_path / "authority-reverse.json"
+    _fixture_report(report, {"simultaneous_reverse_routes_no_deadlock": True})
+    contents = json.loads(report.read_text())
+    contents["events"][0]["phase"] = "authority-reverse"
+    contents["events"][0]["request_id"] = "authority-reverse-v1"
+    for field in ("source_manifest_sha256", "seed_manifest_sha256", "seed_iso_sha256"):
+        contents["evidence"][f"authority_reverse_{field}"] = contents["evidence"].pop(f"authority_{field}")
+    contents["evidence"]["authority_reverse_public_key_sha256"] = contents["evidence"].pop(
+        "authority_public_key_sha256"
+    )
+    report.write_text(json.dumps(contents))
+    assert PrivilegeVM(ReverseRouteTransport(report)).run_suite("authority-reverse").passed
+    contents["checks"]["second_route_also_passed"] = True
+    report.write_text(json.dumps(contents))
+    with pytest.raises(ValidationError, match="checks"):
+        PrivilegeVM(ReverseRouteTransport(report)).run_suite("authority-reverse")
+
+
+def test_reverse_route_fd3_requires_exact_record(tmp_path: Path) -> None:
+    """A forged diagnostic or duplicate cannot certify two simultaneous routes."""
+    repository = Path(__file__).resolve().parent.parent
+    guest = (repository / "privilege/lab/guest-run.sh").read_text()
+    functions = tmp_path / "guest-functions.sh"
+    functions.write_text(guest.split('\ncase "${1:-}" in\n', maxsplit=1)[0])
+    marker_file = tmp_path / "reverse-markers"
+    record = "OMARCHY_PRIVILEGE_LAB simultaneous_reverse_routes_no_deadlock passed\n"
+    command = 'source "$1"; lab_relay_native_assertions authority-reverse "$2"'
+    marker_file.write_text(record)
+    accepted = subprocess.run(
+        ["bash", "-c", command, "bash", str(functions), str(marker_file)],
+        capture_output=True, check=False, text=True,
+    )
+    assert accepted.returncode == 0, accepted.stderr
+    assert accepted.stdout.splitlines() == [
+        "OMARCHY_PRIVILEGE_LAB native_assertion_relay_begin",
+        "OMARCHY_PRIVILEGE_LAB native_assertion simultaneous_reverse_routes_no_deadlock passed",
+    ]
+    for damaged in ("", record * 2, "diagnostic " + record):
+        marker_file.write_text(damaged)
+        rejected = subprocess.run(
+            ["bash", "-c", command, "bash", str(functions), str(marker_file)],
+            capture_output=True, check=False, text=True,
+        )
+        assert rejected.returncode != 0
+        assert rejected.stdout == ""
+
+
+def test_reverse_route_source_seed_contract() -> None:
+    """The simulation binds the native binary and reviewed proof artifacts."""
+    repository = Path(__file__).resolve().parent.parent
+    provenance = repository / "privilege/lab/provenance.sh"
+    listed = subprocess.run(
+        ["bash", "-c", 'source "$1"; printf "source:%s\n" "${reverse_input_paths[@]}"; '
+         'printf "seed:%s\n" "${reverse_seed_paths[@]}"; '
+         'printf "pair:%s\n" "${reverse_stage_pairs[@]}"',
          "bash", str(provenance)],
         capture_output=True, check=False, text=True,
     )
