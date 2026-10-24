@@ -8,15 +8,18 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
+from contextlib import contextmanager
 from dataclasses import dataclass
+from fcntl import LOCK_EX, LOCK_NB, LOCK_SH, LOCK_UN, flock
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Generator, Mapping, Sequence
 
 MAX_REPORT_BYTES = 65_536
 MAX_EVENTS = 128
@@ -1493,6 +1496,48 @@ def _proof_archive(repository: Path) -> Path:
     return archive
 
 
+@contextmanager
+def _proof_output_lock(repository: Path, *, shared: bool = False) -> Generator[None]:
+    reports = repository / ".privilege-build/reports"
+    if shared:
+        if not reports.is_dir() or reports.is_symlink():
+            raise ValidationError("proof report directory is unavailable")
+    else:
+        reports.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if reports.is_symlink():
+            raise ValidationError("proof report directory is unsafe")
+        (reports / ".nobackup").touch()
+    lock = reports / "proof-run.lock"
+    flags = os.O_RDWR | os.O_NOFOLLOW
+    if not shared:
+        flags |= os.O_CREAT
+    try:
+        descriptor = os.open(lock, flags, 0o600)
+    except OSError as exc:
+        raise ValidationError("proof output lock cannot be opened") from exc
+    try:
+        details = os.fstat(descriptor)
+        current = lock.lstat()
+        if (
+            not stat.S_ISREG(details.st_mode)
+            or details.st_uid != os.getuid()
+            or stat.S_IMODE(details.st_mode) != 0o600
+            or details.st_nlink != 1
+            or (details.st_dev, details.st_ino) != (current.st_dev, current.st_ino)
+        ):
+            raise ValidationError("proof output lock has unsafe metadata")
+        try:
+            flock(descriptor, (LOCK_SH if shared else LOCK_EX) | LOCK_NB)
+        except BlockingIOError as exc:
+            raise LabExecutionError("proof output lock is busy") from exc
+        try:
+            yield
+        finally:
+            flock(descriptor, LOCK_UN)
+    finally:
+        os.close(descriptor)
+
+
 def _archive_proof_output(path: Path, archive: Path) -> None:
     if not path.exists() and not path.is_symlink():
         return
@@ -1542,10 +1587,49 @@ def _publish_composite(repository: Path, composite: CompositeProof) -> Path:
     return output
 
 
+def _validate_published_proof_unlocked(
+    repository: Path, *, expected_revision: str | None = None,
+    expected_body: bytes | None = None,
+) -> CompositeProof:
+    output = repository / ".privilege-build/reports/proof.json"
+    if not _is_regular_file(output):
+        raise ValidationError("published proof is missing")
+    try:
+        body = output.read_bytes()
+    except OSError as exc:
+        raise ValidationError("published proof cannot be read") from exc
+    if len(body) > MAX_REPORT_BYTES:
+        raise ValidationError("published proof exceeds the bounded schema")
+    revision = expected_revision if expected_revision is not None else _head_revision(repository)
+    current = validate_composite_proof(repository, revision)
+    canonical = current.to_json().encode("utf-8")
+    if not hmac.compare_digest(body, canonical) or (
+        expected_body is not None and not hmac.compare_digest(body, expected_body)
+    ):
+        raise ValidationError("published proof differs from current guest evidence")
+    try:
+        if not hmac.compare_digest(output.read_bytes(), body):
+            raise ValidationError("published proof changed during validation")
+    except OSError as exc:
+        raise ValidationError("published proof cannot be reread") from exc
+    return current
+
+
+def validate_published_proof(repository: Path) -> CompositeProof:
+    """Validate the saved aggregate against all current evidence under the reader lock."""
+    with _proof_output_lock(repository, shared=True):
+        return _validate_published_proof_unlocked(repository)
+
+
 def run_sequential_proof(repository: Path, transport: LabTransport) -> Path:
     """Run the thirteen offline mini-suites once under one frozen source closure."""
     if os.environ.get("OMARCHY_PRIVILEGE_LAB") != "1":
         raise LabExecutionError("proof runner requires OMARCHY_PRIVILEGE_LAB=1")
+    with _proof_output_lock(repository):
+        return _run_sequential_proof_locked(repository, transport)
+
+
+def _run_sequential_proof_locked(repository: Path, transport: LabTransport) -> Path:
     archive = _proof_archive(repository)
     output = repository / ".privilege-build/reports/proof.json"
     _archive_proof_output(output, archive)
@@ -1573,6 +1657,12 @@ def run_sequential_proof(repository: Path, transport: LabTransport) -> Path:
         _verify_frozen_proof(repository, frozen)
         _publish_composite(repository, composite)
         published = True
+        current = _validate_published_proof_unlocked(
+            repository, expected_revision=frozen.revision,
+            expected_body=composite.to_json().encode("utf-8"),
+        )
+        if current != composite or current.suites != tuple(snapshots):
+            raise ValidationError("published proof differs from sequential guest snapshots")
         _verify_frozen_proof(repository, frozen)
         return output
     except (LabExecutionError, ValidationError, OSError):
@@ -1582,12 +1672,16 @@ def run_sequential_proof(repository: Path, transport: LabTransport) -> Path:
 
 
 def _main(arguments: Sequence[str]) -> int:
-    if len(arguments) != 3 or arguments[1] != "run-proof":
-        print("usage: privilege_lab.py run-proof <repository>", file=sys.stderr)
+    if len(arguments) != 3 or arguments[1] not in {"run-proof", "verify-proof"}:
+        print("usage: privilege_lab.py run-proof|verify-proof <repository>", file=sys.stderr)
         return 64
     repository = Path(arguments[2]).resolve()
     try:
-        report = run_sequential_proof(repository, ShellLabTransport(repository))
+        if arguments[1] == "run-proof":
+            report = run_sequential_proof(repository, ShellLabTransport(repository))
+        else:
+            validate_published_proof(repository)
+            report = repository / ".privilege-build/reports/proof.json"
     except (LabExecutionError, ValidationError, OSError) as exc:
         print(f"offline proof stopped: {exc}", file=sys.stderr)
         return 70

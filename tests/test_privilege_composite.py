@@ -7,6 +7,7 @@ import json
 import os
 import shutil
 import subprocess
+from fcntl import LOCK_EX, LOCK_NB, LOCK_UN, flock
 from pathlib import Path
 
 import privilege_lab as lab
@@ -680,11 +681,17 @@ def _proof_run_fixture(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple
         return snapshots[COMPOSITE_SUITES.index(suite_inputs.suite)]
 
     def finish(repo: Path, revision: str) -> CompositeProof:
-        if revision != frozen.revision or any(
-            not (repo / ".privilege-build/reports" / f"{suite}.json").is_file()
-            for suite in COMPOSITE_SUITES
-        ):
+        if revision != frozen.revision:
             raise ValidationError("skipped suite")
+        for suite in COMPOSITE_SUITES:
+            report = repo / ".privilege-build/reports" / f"{suite}.json"
+            iso = repo / ".privilege-build/seed" / f"{suite}.iso"
+            if not report.is_file() or not iso.is_file():
+                raise ValidationError("skipped suite")
+            if json.loads(report.read_text()) != {"passed": True, "seed": "reviewed"}:
+                raise ValidationError("substituted suite report")
+            if iso.read_bytes() != b"reviewed-iso":
+                raise ValidationError("substituted suite ISO")
         return composite
 
     def capture(_repo: Path) -> lab.FrozenProofRun:
@@ -692,6 +699,9 @@ def _proof_run_fixture(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple
 
     def frozen_revision(_repo: Path, revision: str) -> str:
         return revision
+
+    def head_revision(_repo: Path) -> str:
+        return frozen.revision
 
     def provenance(_repo: Path, suite: str) -> ProofSuiteInputs:
         return inputs[COMPOSITE_SUITES.index(suite)]
@@ -702,6 +712,7 @@ def _proof_run_fixture(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple
     monkeypatch.setenv("OMARCHY_PRIVILEGE_LAB", "1")
     monkeypatch.setattr(lab, "_capture_frozen_proof", capture)
     monkeypatch.setattr(lab, "_frozen_revision", frozen_revision)
+    monkeypatch.setattr(lab, "_head_revision", head_revision)
     monkeypatch.setattr(lab, "_current_provenance_inputs", provenance)
     monkeypatch.setattr(lab, "validate_artifact_lock", artifact_lock)
     monkeypatch.setattr(lab, "validate_suite_snapshot", verify_suite)
@@ -728,6 +739,9 @@ class _ProofTransport:
         if name == self.at and self.behavior == "substituted":
             payload["seed"] = "substituted"
         report.write_text(json.dumps(payload))
+        iso = self.repository / ".privilege-build/seed" / f"{name}.iso"
+        iso.parent.mkdir(parents=True, exist_ok=True)
+        iso.write_bytes(b"reviewed-iso")
         if name == self.at and self.behavior == "drift":
             self.source.write_bytes(b"changed-during-proof")
         return report
@@ -793,6 +807,92 @@ def test_proof_runner_checks_reviewed_lock_before_first_suite(
         lab.run_sequential_proof(repository, transport)
     assert transport.calls == []
     assert not (repository / ".privilege-build/reports/proof.json").exists()
+
+
+@pytest.mark.parametrize("target", ["report", "iso", "proof"])
+def test_proof_runner_revalidates_outputs_after_publication(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, target: str,
+) -> None:
+    repository, source = _proof_run_fixture(tmp_path, monkeypatch)
+    transport = _ProofTransport(repository, source)
+
+    def substitute_after_publish(repo: Path, composite: CompositeProof) -> Path:
+        output = repo / ".privilege-build/reports/proof.json"
+        output.write_text(composite.to_json())
+        if target == "report":
+            (repo / ".privilege-build/reports/policy.json").write_text('{"passed":true,"seed":"forged"}')
+        elif target == "iso":
+            (repo / ".privilege-build/seed/policy.iso").write_bytes(b"forged-iso")
+        else:
+            output.write_text('{"passed":true}')
+        return output
+
+    monkeypatch.setattr(lab, "_publish_composite", substitute_after_publish)
+    with pytest.raises(ValidationError, match=r"substituted|published proof"):
+        lab.run_sequential_proof(repository, transport)
+    assert transport.calls == list(COMPOSITE_SUITES)
+    assert not (repository / ".privilege-build/reports/proof.json").exists()
+
+
+def test_proof_runner_rejects_aggregate_changed_during_final_validation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repository, source = _proof_run_fixture(tmp_path, monkeypatch)
+    finish = lab.validate_composite_proof
+    calls = 0
+
+    def substitute_during_validation(repo: Path, revision: str) -> CompositeProof:
+        nonlocal calls
+        calls += 1
+        composite = finish(repo, revision)
+        if calls == 2:
+            (repo / ".privilege-build/reports/proof.json").write_text('{"passed":true}')
+        return composite
+
+    monkeypatch.setattr(lab, "validate_composite_proof", substitute_during_validation)
+    with pytest.raises(ValidationError, match="published proof changed during validation"):
+        lab.run_sequential_proof(repository, _ProofTransport(repository, source))
+    assert calls == 2
+    assert not (repository / ".privilege-build/reports/proof.json").exists()
+
+
+@pytest.mark.parametrize("target", ["report", "iso", "proof"])
+def test_published_proof_reader_rejects_changed_evidence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, target: str,
+) -> None:
+    repository, source = _proof_run_fixture(tmp_path, monkeypatch)
+    output = lab.run_sequential_proof(repository, _ProofTransport(repository, source))
+    assert lab.validate_published_proof(repository).source_revision == "a" * 40
+    if target == "report":
+        (repository / ".privilege-build/reports/policy.json").write_text(
+            '{"passed":true,"seed":"forged"}',
+        )
+    elif target == "iso":
+        (repository / ".privilege-build/seed/policy.iso").write_bytes(b"forged-iso")
+    else:
+        output.write_text('{"passed":true}')
+    with pytest.raises(ValidationError, match=r"substituted|published proof"):
+        lab.validate_published_proof(repository)
+
+
+def test_proof_output_lock_blocks_reader_and_second_runner(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repository, source = _proof_run_fixture(tmp_path, monkeypatch)
+    transport = _ProofTransport(repository, source)
+    lab.run_sequential_proof(repository, transport)
+    lock = repository / ".privilege-build/reports/proof-run.lock"
+    with lock.open("r+b") as held:
+        flock(held.fileno(), LOCK_EX | LOCK_NB)
+        try:
+            with pytest.raises(lab.LabExecutionError, match="proof output lock is busy"):
+                lab.validate_published_proof(repository)
+            second = _ProofTransport(repository, source)
+            with pytest.raises(lab.LabExecutionError, match="proof output lock is busy"):
+                lab.run_sequential_proof(repository, second)
+            assert second.calls == []
+        finally:
+            flock(held.fileno(), LOCK_UN)
 
 
 def test_proof_shell_entry_requires_explicit_opt_in() -> None:
