@@ -110,7 +110,7 @@ class FixtureVerifier final : public privilege::SeatObservationVerifier {
     std::chrono::nanoseconds advance_by_{};
 };
 
-[[nodiscard]] auto make_session(FixtureNonces &nonces, FixtureVerifier &verifier,
+[[nodiscard]] auto make_session(FixtureNonces &nonces, privilege::SeatObservationVerifier &verifier,
                                 const FixtureClock &clock, const std::size_t maximum_pending = 4U,
                                 const std::size_t maximum_tracked_requests = 64U)
     -> privilege::Result<std::unique_ptr<privilege::SeatObservationSession>> {
@@ -136,6 +136,64 @@ observation(const privilege::SeatFreshnessChallenge &challenge,
             },
         .signature = bytes('v'),
     };
+}
+
+class ReentrantVerifier final : public privilege::SeatObservationVerifier {
+  public:
+    [[nodiscard]] auto verify_seat_observation(privilege::SeatObservationSignaturePurpose,
+                                               const privilege::MachineIdentity &,
+                                               const privilege::SeatObservation &,
+                                               privilege::ByteView) const
+        -> privilege::Result<void> override {
+        ++calls;
+        if (calls == 1U && session != nullptr) {
+            nested_result = session->accept(submission);
+        }
+        return {};
+    }
+
+    privilege::SeatObservationSession *session{};
+    privilege::SignedSeatObservation submission{};
+    mutable privilege::Result<void> nested_result;
+    mutable unsigned int calls{};
+};
+
+[[nodiscard]] auto concurrent_verification_reserves_the_nonce() -> bool {
+    FixtureNonces nonces;
+    ReentrantVerifier verifier;
+    const FixtureClock clock;
+    const auto session = make_session(nonces, verifier, clock);
+    if (!session.has_value()) {
+        return false;
+    }
+    const auto challenge = (*session)->begin(context(std::byte{1}));
+    if (!challenge.has_value()) {
+        return false;
+    }
+    verifier.session = session->get();
+    verifier.submission = observation(*challenge);
+    const auto accepted = (*session)->accept(verifier.submission);
+    return check(accepted.has_value() && !verifier.nested_result.has_value() &&
+                     verifier.nested_result.error() == privilege::Error::denied &&
+                     verifier.calls == 1U,
+                 "a pending verification prevents a second submission reaching "
+                 "the verifier");
+}
+
+[[nodiscard]] auto unbound_seat_boot_cannot_start_a_request() -> bool {
+    FixtureNonces nonces;
+    FixtureVerifier verifier;
+    const FixtureClock clock;
+    const auto session = make_session(nonces, verifier, clock);
+    if (!session.has_value()) {
+        return false;
+    }
+    auto unbound = context(std::byte{1});
+    unbound.seat_boot_identity.value.assign(32U, std::byte{});
+    const auto denied = (*session)->begin(unbound);
+    return check(!denied.has_value() && denied.error() == privilege::Error::invalid_input &&
+                     nonces.issued == 0U,
+                 "target refuses an unbound seat boot before issuing a freshness nonce");
 }
 
 [[nodiscard]] auto basic_acceptance_and_replay() -> bool {
@@ -418,7 +476,8 @@ observation(const privilege::SeatFreshnessChallenge &challenge,
 } // namespace
 
 auto main() -> int {
-    return basic_acceptance_and_replay() && rejects_wrong_binding() &&
+    return basic_acceptance_and_replay() && concurrent_verification_reserves_the_nonce() &&
+                   unbound_seat_boot_cannot_start_a_request() && rejects_wrong_binding() &&
                    expires_and_cancels_on_locked_state() &&
                    handles_uncertain_and_independent_requests() &&
                    freshness_has_two_second_bound() && delayed_reply_does_not_extend_freshness() &&

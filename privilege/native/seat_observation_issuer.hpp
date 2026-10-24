@@ -25,6 +25,12 @@ class SeatObservationRecordSigner {
         -> Result<Bytes> = 0;
 };
 
+class SeatBootIdentitySource {
+  public:
+    virtual ~SeatBootIdentitySource() = default;
+    [[nodiscard]] virtual auto current() const -> Result<BootIdentity> = 0;
+};
+
 // Root-only adapter for signed SOB v1 records. Production construction fixes the root-owned
 // helper and key. The testing factory exists only to verify purpose, issuer, and canonical-record
 // binding without starting a helper.
@@ -33,7 +39,8 @@ class RootSeatObservationIssuer final : public SeatObservationIssuer {
     [[nodiscard]] static auto create_root_owned(SeatObservationIssuerConfiguration configuration)
         -> Result<std::unique_ptr<RootSeatObservationIssuer>>;
     [[nodiscard]] static auto
-    create_for_testing(MachineIdentity issuer, std::unique_ptr<SeatObservationRecordSigner> signer)
+    create_for_testing(MachineIdentity issuer, std::unique_ptr<SeatObservationRecordSigner> signer,
+                       std::unique_ptr<SeatBootIdentitySource> boot_source)
         -> Result<std::unique_ptr<RootSeatObservationIssuer>>;
 
     RootSeatObservationIssuer(const RootSeatObservationIssuer &) = delete;
@@ -45,8 +52,11 @@ class RootSeatObservationIssuer final : public SeatObservationIssuer {
     // Public only so std::make_unique can retain sole ownership. Factories validate the issuer and
     // production root-owned configuration before constructing this adapter.
     RootSeatObservationIssuer(MachineIdentity issuer,
-                              std::unique_ptr<SeatObservationRecordSigner> signer) noexcept
-        : issuer_{std::move(issuer)}, signer_{std::move(signer)} {}
+                              std::unique_ptr<SeatObservationRecordSigner> signer,
+                              std::unique_ptr<SeatBootIdentitySource> boot_source,
+                              BootIdentity boot_at_start) noexcept
+        : issuer_{std::move(issuer)}, signer_{std::move(signer)},
+          boot_source_{std::move(boot_source)}, boot_at_start_{std::move(boot_at_start)} {}
 
     [[nodiscard]] auto sign(SeatObservationSignaturePurpose purpose, const MachineIdentity &issuer,
                             ByteView record) -> Result<Bytes> override;
@@ -54,6 +64,8 @@ class RootSeatObservationIssuer final : public SeatObservationIssuer {
   private:
     MachineIdentity issuer_;
     std::unique_ptr<SeatObservationRecordSigner> signer_;
+    std::unique_ptr<SeatBootIdentitySource> boot_source_;
+    BootIdentity boot_at_start_;
 };
 
 } // namespace omarchy::privilege

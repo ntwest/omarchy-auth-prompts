@@ -29,7 +29,9 @@ template <std::size_t Size>
     return nonzero(context.request_id.value) && nonzero(context.route_id.value) &&
            nonzero(context.target_preflight_nonce.value) &&
            !context.seat_broker.pinned_key.empty() &&
-           context.seat_boot_identity.value.size() == 32U;
+           context.seat_boot_identity.value.size() == 32U &&
+           std::ranges::any_of(context.seat_boot_identity.value,
+                               [](const std::byte value) { return value != std::byte{}; });
 }
 
 [[nodiscard]] auto same_context(const SeatObservationContext &left,
@@ -174,7 +176,8 @@ auto SeatObservationSession::accept(const SignedSeatObservation &submission) -> 
     {
         const std::scoped_lock lock{mutex_};
         const auto found = pending_.find(submission.observation.context.request_id.value);
-        if (found == pending_.end() || found->second.terminal || !found->second.nonce_outstanding) {
+        if (found == pending_.end() || found->second.terminal || !found->second.nonce_outstanding ||
+            found->second.verification_in_flight) {
             return std::unexpected{Error::denied};
         }
         const auto now = clock_.now();
@@ -188,16 +191,20 @@ auto SeatObservationSession::accept(const SignedSeatObservation &submission) -> 
             found->second.expected_sequence != submission.observation.sequence) {
             return std::unexpected{Error::denied};
         }
+        found->second.verification_in_flight = true;
         pending = found->second;
     }
     const auto verified = verifier_.verify_seat_observation(
         SeatObservationSignaturePurpose::seat_observation_v1, pending.context.seat_broker,
         submission.observation, submission.signature);
+    const std::scoped_lock lock{mutex_};
+    const auto found = pending_.find(submission.observation.context.request_id.value);
+    if (found != pending_.end()) {
+        found->second.verification_in_flight = false;
+    }
     if (!verified.has_value()) {
         return std::unexpected{verified.error()};
     }
-    const std::scoped_lock lock{mutex_};
-    const auto found = pending_.find(submission.observation.context.request_id.value);
     if (found == pending_.end() || found->second.terminal || !found->second.nonce_outstanding ||
         !same_context(found->second.context, submission.observation.context) ||
         found->second.freshness_nonce.value != submission.observation.freshness_nonce.value ||

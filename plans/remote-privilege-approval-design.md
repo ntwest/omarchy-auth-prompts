@@ -103,7 +103,19 @@ The controller watches the relay process, both stream directions and the deadlin
 
 Stream descriptors supplied by a same-user SSH helper do not authenticate the approval seat. For each pending request ID, the target allows one outstanding freshness nonce and expires it on its own monotonic clock. The seat's root broker answers that nonce only while unlocked. It signs the observation under a separate signature namespace.
 
-Each observation binds the request ID, route ID, target preflight nonce, one-use freshness nonce, enrolled seat broker identity, seat boot identity and that request's increasing sequence. The target checks the enrolled seat broker key, consumes that request's outstanding nonce and records its arrival time and original target-issued expiry. It issues that request's next nonce only after accepting the prior answer.
+Before starting an observation session or issuing its first freshness nonce, the target verifies a boot proof signed by the seat broker. The seat broker first verifies the target's signed invocation challenge.
+
+The broker then signs a canonical, length-prefixed `seat-boot-proof-v1` record under its own signature purpose. That purpose is distinct from challenges, observations, admission, results, and hardware approvals. The record binds the enrolled target and seat broker identities, route ID, request ID, target boot identity, target preflight nonce, and the seat's nonzero boot identity.
+
+The target verifies the enrolled seat key and its outstanding preflight nonce, then consumes that nonce once. It takes the seat boot identity from the proof, never from the relay. The production proof exchange and verifier are still to be built, so the target must keep approval closed until they exist.
+
+The root-only seat issuer captures the current kernel boot identity when it starts. It checks that identity again before every observation signature. This guard exists in inactive source; production seat service wiring remains pending.
+
+If the approval seat reboots after its boot proof, it cannot sign an observation for the old boot. A new request and boot proof are required.
+
+Before signing an observation, the seat broker verifies the target's signed invocation challenge. Each signed observation binds the request ID, route ID, target preflight nonce, one-use freshness nonce, enrolled seat broker identity, pre-bound seat boot identity, and that request's increasing sequence.
+
+The target allows only one signature verification at a time for an outstanding nonce. After verification, it consumes the nonce and records the arrival time and original target-issued expiry. It issues the next nonce only after accepting the prior answer.
 
 The target rejects repeated, mismatched, expired or locked observations. Separate requests and reverse routes keep independent nonce, sequence, expiry and observation state. The relay can delay or omit an observation, which only causes refusal.
 

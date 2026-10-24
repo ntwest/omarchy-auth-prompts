@@ -83,20 +83,76 @@ class FixtureSigner final : public privilege::SeatObservationRecordSigner {
     privilege::Result<privilege::Bytes> result{bytes("signature")};
 };
 
+class FixtureBootSource final : public privilege::SeatBootIdentitySource {
+  public:
+    [[nodiscard]] auto current() const -> privilege::Result<privilege::BootIdentity> override {
+        return boot;
+    }
+
+    privilege::BootIdentity boot{.value = privilege::Bytes(32U, std::byte{4})};
+};
+
 struct FixtureIssuer final {
     FixtureSigner *signer{};
+    FixtureBootSource *boot_source{};
     std::unique_ptr<privilege::RootSeatObservationIssuer> issuer;
 };
 
 [[nodiscard]] auto make_issuer() -> privilege::Result<FixtureIssuer> {
     auto signer = std::make_unique<FixtureSigner>();
+    auto boot_source = std::make_unique<FixtureBootSource>();
     FixtureSigner *const signer_view = signer.get();
-    auto issuer = privilege::RootSeatObservationIssuer::create_for_testing(broker_identity(),
-                                                                           std::move(signer));
+    FixtureBootSource *const boot_view = boot_source.get();
+    auto issuer = privilege::RootSeatObservationIssuer::create_for_testing(
+        broker_identity(), std::move(signer), std::move(boot_source));
     if (!issuer.has_value()) {
         return std::unexpected{issuer.error()};
     }
-    return FixtureIssuer{.signer = signer_view, .issuer = std::move(*issuer)};
+    return FixtureIssuer{
+        .signer = signer_view,
+        .boot_source = boot_view,
+        .issuer = std::move(*issuer),
+    };
+}
+
+[[nodiscard]] auto refuses_stale_or_mismatched_boot_before_signing() -> bool {
+    auto fixture = make_issuer();
+    if (!fixture.has_value()) {
+        return false;
+    }
+    auto wrong = observation();
+    wrong.context.seat_boot_identity.value.assign(32U, std::byte{9});
+    const auto wrong_record = privilege::encode_seat_observation_record(wrong);
+    const auto expected_record = privilege::encode_seat_observation_record(observation());
+    if (!wrong_record.has_value() || !expected_record.has_value()) {
+        return false;
+    }
+    const auto mismatch =
+        fixture->issuer->sign(privilege::SeatObservationSignaturePurpose::seat_observation_v1,
+                              broker_identity(), *wrong_record);
+    fixture->boot_source->boot.value.assign(32U, std::byte{9});
+    const auto rebooted =
+        fixture->issuer->sign(privilege::SeatObservationSignaturePurpose::seat_observation_v1,
+                              broker_identity(), *expected_record);
+    return check(!mismatch.has_value() && !rebooted.has_value() && fixture->signer->calls == 0U,
+                 "issuer refuses a mismatched record and a changed kernel boot");
+}
+
+[[nodiscard]] auto refuses_a_missing_boot_source() -> bool {
+    auto signer = std::make_unique<FixtureSigner>();
+    const FixtureSigner *const signer_view = signer.get();
+    privilege::RootSeatObservationIssuer issuer{
+        broker_identity(), std::move(signer), nullptr,
+        privilege::BootIdentity{.value = privilege::Bytes(32U, std::byte{4})}};
+    const auto record = privilege::encode_seat_observation_record(observation());
+    if (!record.has_value()) {
+        return false;
+    }
+    const auto result = issuer.sign(privilege::SeatObservationSignaturePurpose::seat_observation_v1,
+                                    broker_identity(), *record);
+    return check(!result.has_value() && result.error() == privilege::Error::denied &&
+                     signer_view->calls == 0U,
+                 "issuer refuses a missing boot source before helper signing");
 }
 
 [[nodiscard]] auto signs_only_canonical_sob_for_its_fixed_issuer() -> bool {
@@ -186,7 +242,8 @@ struct FixtureIssuer final {
 } // namespace
 
 auto main() -> int {
-    return signs_only_canonical_sob_for_its_fixed_issuer() &&
+    return signs_only_canonical_sob_for_its_fixed_issuer() && refuses_a_missing_boot_source() &&
+                   refuses_stale_or_mismatched_boot_before_signing() &&
                    refuses_other_purposes_issuers_and_noncanonical_records() &&
                    propagates_a_signer_failure_without_a_signature() &&
                    refuses_an_empty_helper_signature()

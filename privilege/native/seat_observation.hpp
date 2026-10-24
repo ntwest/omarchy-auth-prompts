@@ -23,8 +23,9 @@ enum class SeatObservationState : std::uint8_t {
     uncertain,
 };
 
-// The target creates this context from its root-owned route policy and held job. It is never
-// decoded from a seat response or accepted from a requester transport.
+// The target creates this context from its root-owned route policy and held job. It obtains the
+// seat boot identity from an authenticated seat proof before the request starts. The context is
+// never decoded from a seat response or accepted from a requester transport.
 struct SeatObservationContext final {
     RequestId request_id;
     RouteId route_id;
@@ -101,6 +102,7 @@ class SeatObservationSession final {
         std::chrono::nanoseconds last_unlocked_fresh_until{};
         bool has_unlocked_observation{};
         bool nonce_outstanding{};
+        bool verification_in_flight{};
         bool terminal{};
     };
 

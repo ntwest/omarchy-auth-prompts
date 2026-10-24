@@ -155,7 +155,7 @@ add_library(omarchy_privilege_seat_observation_issuer
 add_library(omarchy::privilege_seat_observation_issuer ALIAS
     omarchy_privilege_seat_observation_issuer)
 target_link_libraries(omarchy_privilege_seat_observation_issuer PUBLIC
-    omarchy::privilege_seat_observation_signer)
+    omarchy::privilege_seat_observation_signer omarchy::privilege_policy)
 target_include_directories(omarchy_privilege_seat_observation_issuer PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}")
 target_compile_features(omarchy_privilege_seat_observation_issuer PUBLIC cxx_std_23)

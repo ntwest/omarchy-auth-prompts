@@ -1,5 +1,6 @@
 #include "seat_observation_issuer.hpp"
 
+#include "policy_image.hpp"
 #include "seat_observation.hpp"
 #include "seat_observation_wire.hpp"
 #include "types.hpp"
@@ -29,6 +30,19 @@
 
 namespace omarchy::privilege {
 namespace {
+
+class KernelSeatBootIdentitySource final : public SeatBootIdentitySource {
+  public:
+    [[nodiscard]] auto current() const -> Result<BootIdentity> override {
+        return current_boot_identity();
+    }
+};
+
+[[nodiscard]] auto valid_boot(const BootIdentity &boot) -> bool {
+    return boot.value.size() == 32U && std::ranges::any_of(boot.value, [](const std::byte value) {
+               return value != std::byte{};
+           });
+}
 
 constexpr char signer_path[] = "/usr/libexec/omarchy-privilege/privilege-broker-sign";
 constexpr auto helper_timeout = std::chrono::seconds{5};
@@ -339,30 +353,47 @@ auto RootSeatObservationIssuer::create_root_owned(SeatObservationIssuerConfigura
         !secure_root_file(configuration.private_key, true)) {
         return std::unexpected{Error::denied};
     }
+    auto boot_source = std::make_unique<KernelSeatBootIdentitySource>();
+    const auto boot = boot_source->current();
+    if (!boot.has_value() || !valid_boot(*boot)) {
+        return std::unexpected{boot.has_value() ? Error::denied : boot.error()};
+    }
     return std::make_unique<RootSeatObservationIssuer>(
         std::move(configuration.issuer),
-        std::make_unique<FixedSeatObservationRecordSigner>(std::move(configuration.private_key)));
+        std::make_unique<FixedSeatObservationRecordSigner>(std::move(configuration.private_key)),
+        std::move(boot_source), *boot);
 }
 
 auto RootSeatObservationIssuer::create_for_testing(
-    MachineIdentity issuer, std::unique_ptr<SeatObservationRecordSigner> signer)
+    MachineIdentity issuer, std::unique_ptr<SeatObservationRecordSigner> signer,
+    std::unique_ptr<SeatBootIdentitySource> boot_source)
     -> Result<std::unique_ptr<RootSeatObservationIssuer>> {
-    if (!valid_broker_identity(issuer) || !signer) {
+    if (!valid_broker_identity(issuer) || !signer || !boot_source) {
         return std::unexpected{Error::invalid_input};
     }
-    return std::make_unique<RootSeatObservationIssuer>(std::move(issuer), std::move(signer));
+    const auto boot = boot_source->current();
+    if (!boot.has_value() || !valid_boot(*boot)) {
+        return std::unexpected{boot.has_value() ? Error::invalid_input : boot.error()};
+    }
+    return std::make_unique<RootSeatObservationIssuer>(std::move(issuer), std::move(signer),
+                                                       std::move(boot_source), *boot);
 }
 
 auto RootSeatObservationIssuer::sign(const SeatObservationSignaturePurpose purpose,
                                      const MachineIdentity &issuer, const ByteView record)
     -> Result<Bytes> {
     if (purpose != SeatObservationSignaturePurpose::seat_observation_v1 || !signer_ ||
-        issuer.pinned_key != issuer_.pinned_key) {
+        !boot_source_ || issuer.pinned_key != issuer_.pinned_key) {
         return std::unexpected{Error::denied};
     }
     const auto decoded = decode_seat_observation_record(record);
     if (!decoded.has_value()) {
         return std::unexpected{decoded.error()};
+    }
+    const auto current_boot = boot_source_->current();
+    if (!current_boot.has_value() || current_boot->value != boot_at_start_.value ||
+        decoded->context.seat_boot_identity.value != boot_at_start_.value) {
+        return std::unexpected{Error::denied};
     }
     const auto canonical = encode_seat_observation_record(*decoded);
     if (!canonical.has_value() || !std::ranges::equal(*canonical, record)) {
