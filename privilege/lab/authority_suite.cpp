@@ -1432,6 +1432,7 @@ auto v2_pap2_receipt_commits(privilege::Launcher &launcher, const privilege::Sco
                              const privilege::ByteView public_key) -> bool {
     auto job = launcher.prepare_onward_job(invocation, scope, preflight);
     if (!job.has_value()) {
+        std::cerr << "admission pap2 stage=prepare error=" << static_cast<int>(job.error()) << '\n';
         return false;
     }
     const auto challenge = launcher.approval_challenge_v2(job->request_id);
@@ -1440,6 +1441,7 @@ auto v2_pap2_receipt_commits(privilege::Launcher &launcher, const privilege::Sco
     if (!challenge.has_value() || !sidecar.has_value() || !deadline.has_value() ||
         sidecar->record != preflight.origin_record() ||
         sidecar->signature != preflight.attestation().signature) {
+        std::cerr << "admission pap2 stage=challenge_sidecar_deadline\n";
         return false;
     }
     const auto binding =
@@ -1447,15 +1449,21 @@ auto v2_pap2_receipt_commits(privilege::Launcher &launcher, const privilege::Sco
     const auto approval = signed_approval_v2(*challenge);
     if (!binding.has_value() || binding->value != challenge->origin_proof_binding.value ||
         !approval.has_value()) {
+        std::cerr << "admission pap2 stage=binding_approval\n";
         return false;
     }
     const auto receipt = privilege::OfflineApprovalVerifier::verify(*challenge, *approval,
                                                                     public_key, route, *deadline);
     if (!receipt.has_value() || !attach_guest_turn(launcher, *job)) {
+        std::cerr << "admission pap2 stage=receipt_or_turn receipt=" << receipt.has_value() << '\n';
         return false;
     }
     const auto committed = launcher.commit_job(*job, *receipt);
     const auto owner = outcomes.request_owner(job->request_id);
+    if (!committed.has_value() || !owner.has_value() || !owner->has_value()) {
+        std::cerr << "admission pap2 stage=commit_or_owner commit=" << committed.has_value()
+                  << " owner=" << owner.has_value() << '\n';
+    }
     return committed.has_value() && finished_zero(*committed) && owner.has_value() &&
            owner->has_value() && (*owner)->original_caller.pid == peer.process().pid &&
            (*owner)->original_caller.start_identity == peer.process().start_identity;
