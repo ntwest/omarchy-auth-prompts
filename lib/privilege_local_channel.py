@@ -147,6 +147,23 @@ def _validate_packet(packet: bytes, *, label: str) -> None:
         raise LocalBrokerChannelError(f"{label} packet has an invalid length")
 
 
+def _close_received_file_descriptors(ancillary: list[tuple[int, int, bytes]]) -> None:
+    """Close every descriptor delivered in SCM_RIGHTS before rejecting control data."""
+    close_error: OSError | None = None
+    for level, control_type, control_data in ancillary:
+        if level != socket.SOL_SOCKET or control_type != socket.SCM_RIGHTS:
+            continue
+        descriptor_bytes = len(control_data) - (len(control_data) % struct.calcsize("i"))
+        for (descriptor,) in struct.iter_unpack("i", control_data[:descriptor_bytes]):
+            try:
+                os.close(descriptor)
+            except OSError as error:
+                if close_error is None:
+                    close_error = error
+    if close_error is not None:
+        raise LocalBrokerChannelError("broker control descriptor could not be closed") from close_error
+
+
 def verify_peer_uid(peer_uid: int, endpoint: BrokerSocketEndpoint) -> None:
     """Reject a connected peer whose kernel-reported UID differs from the endpoint owner."""
     if peer_uid != endpoint.owner_uid:
@@ -190,6 +207,7 @@ class LocalBrokerChannel:
         except OSError as error:
             raise LocalBrokerChannelError("broker socket exchange failed") from error
 
+        _close_received_file_descriptors(ancillary)
         if flags & socket.MSG_TRUNC:
             raise LocalBrokerChannelError("broker reply packet was truncated")
         if flags & socket.MSG_CTRUNC:

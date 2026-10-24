@@ -26,6 +26,10 @@ if TYPE_CHECKING:
 MAX_FRAME_BYTES = 65_536
 
 
+def _open_descriptor_count() -> int:
+    return sum(1 for _ in Path("/proc/self/fd").iterdir())
+
+
 @dataclass(slots=True)
 class _Server:
     listener: socket.socket
@@ -142,18 +146,42 @@ def test_exchange_refuses_control_data_in_reply(endpoint: BrokerSocketEndpoint) 
     descriptor = os.open(os.devnull, os.O_RDONLY)
 
     def send_control(peer: socket.socket) -> None:
-        try:
-            peer.sendmsg(
-                [b"reply"],
-                [(socket.SOL_SOCKET, socket.SCM_RIGHTS, struct.pack("i", descriptor))],
-            )
-        finally:
-            os.close(descriptor)
+        peer.sendmsg(
+            [b"reply"],
+            [(socket.SOL_SOCKET, socket.SCM_RIGHTS, struct.pack("i", descriptor))],
+        )
 
-    server = _serve_once(endpoint, send_control)
-    with pytest.raises(LocalBrokerChannelError, match="control"):
-        LocalBrokerChannel(endpoint=endpoint).exchange(b"PRPC\x01\x03")
-    server.stop()
+    descriptor_count_before = _open_descriptor_count()
+    try:
+        server = _serve_once(endpoint, send_control)
+        with pytest.raises(LocalBrokerChannelError, match="control"):
+            LocalBrokerChannel(endpoint=endpoint).exchange(b"PRPC\x01\x03")
+        server.stop()
+        assert _open_descriptor_count() == descriptor_count_before
+    finally:
+        os.close(descriptor)
+
+
+def test_exchange_closes_control_descriptors_before_rejecting_a_truncated_reply(
+    endpoint: BrokerSocketEndpoint,
+) -> None:
+    descriptor = os.open(os.devnull, os.O_RDONLY)
+
+    def send_truncated_control(peer: socket.socket) -> None:
+        peer.sendmsg(
+            [b"x" * (MAX_FRAME_BYTES + 1)],
+            [(socket.SOL_SOCKET, socket.SCM_RIGHTS, struct.pack("i", descriptor))],
+        )
+
+    descriptor_count_before = _open_descriptor_count()
+    try:
+        server = _serve_once(endpoint, send_truncated_control)
+        with pytest.raises(LocalBrokerChannelError, match="truncated"):
+            LocalBrokerChannel(endpoint=endpoint).exchange(b"PRPC\x01\x03")
+        server.stop()
+        assert _open_descriptor_count() == descriptor_count_before
+    finally:
+        os.close(descriptor)
 
 
 def test_exchange_refuses_late_close_without_retry(endpoint: BrokerSocketEndpoint) -> None:
