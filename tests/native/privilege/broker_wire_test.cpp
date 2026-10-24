@@ -410,6 +410,123 @@ namespace {
                  "scoped relay truncated control refused");
 }
 
+[[nodiscard]] auto scoped_relay_launch_acknowledges_one_checked_pidfd() -> bool {
+    const privilege::ScopedRelayLaunchSuccess success{
+        .route_id = route_id(std::byte{0x75}),
+        .scope_id = request_id(std::byte{0x76}),
+    };
+    const privilege::ScopedRelayLaunchReply reply{success};
+    const auto encoded = privilege::encode_scoped_relay_launch_response(reply);
+    if (!check(encoded.has_value(), "scoped relay success acknowledgement encodes")) {
+        return false;
+    }
+    privilege::Bytes expected{
+        std::byte{'P'}, std::byte{'R'}, std::byte{'L'}, std::byte{'A'}, std::byte{1}, std::byte{0},
+    };
+    expected.insert(expected.end(), success.route_id.value.begin(), success.route_id.value.end());
+    expected.insert(expected.end(), success.scope_id.value.begin(), success.scope_id.value.end());
+    const auto decoded = privilege::decode_scoped_relay_launch_response(
+        *encoded, {.received_file_descriptors = 1U});
+    const auto *const received = decoded.has_value()
+                                     ? std::get_if<privilege::ScopedRelayLaunchSuccess>(&*decoded)
+                                     : nullptr;
+    return check(*encoded == expected, "scoped relay acknowledgement has exact success wire") &&
+           check(privilege::is_scoped_relay_launch_response(*encoded),
+                 "scoped relay acknowledgement is identifiable") &&
+           check(received != nullptr && received->route_id.value == success.route_id.value &&
+                     received->scope_id.value == success.scope_id.value,
+                 "scoped relay acknowledgement preserves route and scope") &&
+           check(!privilege::decode_scoped_relay_launch_response(*encoded, {}).has_value(),
+                 "scoped relay acknowledgement requires one pidfd") &&
+           check(!privilege::decode_scoped_relay_launch_response(
+                      *encoded, {.received_file_descriptors = 2U})
+                      .has_value(),
+                 "scoped relay acknowledgement rejects extra descriptors");
+}
+
+[[nodiscard]] auto scoped_relay_launch_acknowledgement_refusals_are_descriptor_free() -> bool {
+    const privilege::ScopedRelayLaunchReply refusal{
+        privilege::ScopedRelayLaunchRefusal{.error = privilege::Error::expired}};
+    const auto encoded = privilege::encode_scoped_relay_launch_response(refusal);
+    if (!check(encoded.has_value(), "scoped relay refusal acknowledgement encodes")) {
+        return false;
+    }
+    const auto decoded = privilege::decode_scoped_relay_launch_response(*encoded, {});
+    const auto *const received = decoded.has_value()
+                                     ? std::get_if<privilege::ScopedRelayLaunchRefusal>(&*decoded)
+                                     : nullptr;
+    privilege::Bytes trailing = *encoded;
+    trailing.push_back(std::byte{});
+    privilege::Bytes invalid_error = *encoded;
+    invalid_error.back() = std::byte{0xff};
+    privilege::Bytes invalid_tag = *encoded;
+    invalid_tag[5] = std::byte{1};
+    privilege::Bytes wrong_magic = *encoded;
+    wrong_magic[3] = std::byte{'X'};
+    const privilege::ScopedRelayLaunchReply invalid{
+        privilege::ScopedRelayLaunchRefusal{.error = static_cast<privilege::Error>(255U)}};
+    return check(received != nullptr && received->error == privilege::Error::expired,
+                 "scoped relay refusal preserves typed error") &&
+           check(!privilege::decode_scoped_relay_launch_response(
+                      *encoded, {.received_file_descriptors = 1U})
+                      .has_value(),
+                 "scoped relay refusal rejects pidfd") &&
+           check(!privilege::decode_scoped_relay_launch_response(trailing, {}).has_value(),
+                 "scoped relay refusal rejects trailing bytes") &&
+           check(!privilege::decode_scoped_relay_launch_response(invalid_error, {}).has_value(),
+                 "scoped relay refusal rejects unknown error") &&
+           check(!privilege::decode_scoped_relay_launch_response(invalid_tag, {}).has_value(),
+                 "scoped relay acknowledgement rejects unknown tag") &&
+           check(!privilege::decode_scoped_relay_launch_response(wrong_magic, {}).has_value(),
+                 "scoped relay acknowledgement rejects wrong magic") &&
+           check(!privilege::encode_scoped_relay_launch_response(invalid).has_value(),
+                 "scoped relay acknowledgement refuses invalid error");
+}
+
+[[nodiscard]] auto scoped_relay_launch_acknowledgement_refuses_noncanonical_success() -> bool {
+    const privilege::ScopedRelayLaunchSuccess success{
+        .route_id = route_id(std::byte{0x77}),
+        .scope_id = request_id(std::byte{0x78}),
+    };
+    const auto encoded =
+        privilege::encode_scoped_relay_launch_response(privilege::ScopedRelayLaunchReply{success});
+    if (!encoded.has_value()) {
+        return false;
+    }
+    privilege::Bytes zero_route = *encoded;
+    std::fill(zero_route.begin() + 6, zero_route.begin() + 22, std::byte{});
+    privilege::Bytes zero_scope = *encoded;
+    std::fill(zero_scope.begin() + 22, zero_scope.end(), std::byte{});
+    privilege::Bytes short_frame = *encoded;
+    short_frame.pop_back();
+    const privilege::BrokerPacketMetadata packet_truncated{
+        .received_file_descriptors = 1U,
+        .packet_truncated = true,
+    };
+    const privilege::BrokerPacketMetadata control_truncated{
+        .received_file_descriptors = 1U,
+        .control_truncated = true,
+    };
+    return check(!privilege::decode_scoped_relay_launch_response(
+                      zero_route, {.received_file_descriptors = 1U})
+                      .has_value(),
+                 "scoped relay acknowledgement rejects zero route") &&
+           check(!privilege::decode_scoped_relay_launch_response(
+                      zero_scope, {.received_file_descriptors = 1U})
+                      .has_value(),
+                 "scoped relay acknowledgement rejects zero scope") &&
+           check(!privilege::decode_scoped_relay_launch_response(
+                      short_frame, {.received_file_descriptors = 1U})
+                      .has_value(),
+                 "scoped relay acknowledgement rejects short success") &&
+           check(!privilege::decode_scoped_relay_launch_response(*encoded, packet_truncated)
+                      .has_value(),
+                 "scoped relay acknowledgement rejects truncated packet") &&
+           check(!privilege::decode_scoped_relay_launch_response(*encoded, control_truncated)
+                      .has_value(),
+                 "scoped relay acknowledgement rejects truncated control");
+}
+
 [[nodiscard]] auto status_outcomes_use_canonical_response_wire() -> bool {
     const auto id = request_id(std::byte{0x20});
     const auto unknown = privilege::encode_broker_status_response(
@@ -590,6 +707,9 @@ auto main() -> int {
                    mismatched_request_refused_before_encoding() &&
                    scoped_relay_launch_has_a_separate_exact_wire() &&
                    scoped_relay_launch_refuses_noncanonical_frames() &&
+                   scoped_relay_launch_acknowledges_one_checked_pidfd() &&
+                   scoped_relay_launch_acknowledgement_refusals_are_descriptor_free() &&
+                   scoped_relay_launch_acknowledgement_refuses_noncanonical_success() &&
                    status_outcomes_use_canonical_response_wire() &&
                    route_replies_are_canonical_and_operation_bound()
                ? 0

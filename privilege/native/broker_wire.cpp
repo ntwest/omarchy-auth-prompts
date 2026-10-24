@@ -27,10 +27,19 @@ constexpr std::array<std::byte, 5> response_magic{
 constexpr std::array<std::byte, 5> scoped_relay_magic{
     std::byte{'P'}, std::byte{'R'}, std::byte{'L'}, std::byte{'R'}, std::byte{1},
 };
+constexpr std::array<std::byte, 5> scoped_relay_response_magic{
+    std::byte{'P'}, std::byte{'R'}, std::byte{'L'}, std::byte{'A'}, std::byte{1},
+};
 constexpr std::size_t operation_offset{request_magic.size()};
 constexpr std::size_t header_size{operation_offset + 1U};
 constexpr std::size_t route_id_bytes{16U};
 constexpr std::size_t scoped_relay_frame_size{scoped_relay_magic.size() + route_id_bytes};
+constexpr std::size_t scoped_relay_success_frame_size{
+    scoped_relay_response_magic.size() + 1U + route_id_bytes + route_id_bytes,
+};
+constexpr std::size_t scoped_relay_refusal_frame_size{scoped_relay_response_magic.size() + 2U};
+constexpr std::byte scoped_relay_success_tag{0};
+constexpr std::byte scoped_relay_refusal_tag{0xff};
 
 [[nodiscard]] auto has_nul(const ByteView value) -> bool {
     return std::ranges::find(value, std::byte{0}) != value.end();
@@ -43,6 +52,15 @@ constexpr std::size_t scoped_relay_frame_size{scoped_relay_magic.size() + route_
 [[nodiscard]] auto valid_route_id(const RouteId &route_id) -> bool {
     return std::ranges::any_of(route_id.value,
                                [](const std::byte value) { return value != std::byte{}; });
+}
+
+[[nodiscard]] auto valid_request_id(const RequestId &request_id) -> bool {
+    return std::ranges::any_of(request_id.value,
+                               [](const std::byte value) { return value != std::byte{}; });
+}
+
+[[nodiscard]] auto valid_error(const Error error) noexcept -> bool {
+    return error <= Error::unknown_execution_outcome;
 }
 
 [[nodiscard]] auto valid_operation(const BrokerOperation operation) -> bool {
@@ -815,6 +833,77 @@ auto decode_scoped_relay_launch_request(const ByteView frame, const BrokerPacket
         return std::unexpected{Error::invalid_input};
     }
     return request;
+}
+
+auto is_scoped_relay_launch_response(const ByteView frame) -> bool {
+    return frame.size() >= scoped_relay_response_magic.size() &&
+           std::ranges::equal(frame.first(scoped_relay_response_magic.size()),
+                              scoped_relay_response_magic);
+}
+
+auto encode_scoped_relay_launch_response(const ScopedRelayLaunchReply &reply) -> Result<Bytes> {
+    Writer writer;
+    if (!writer.append_bytes(scoped_relay_response_magic)) {
+        return std::unexpected{Error::invalid_input};
+    }
+    if (const auto *const success = std::get_if<ScopedRelayLaunchSuccess>(&reply);
+        success != nullptr) {
+        if (!valid_route_id(success->route_id) || !valid_request_id(success->scope_id) ||
+            !writer.append_byte(scoped_relay_success_tag) ||
+            !writer.append_identifier(success->route_id.value) ||
+            !writer.append_identifier(success->scope_id.value)) {
+            return std::unexpected{Error::invalid_input};
+        }
+        return std::move(writer).release();
+    }
+    const auto *const refusal = std::get_if<ScopedRelayLaunchRefusal>(&reply);
+    if (refusal == nullptr || !valid_error(refusal->error) ||
+        !writer.append_byte(scoped_relay_refusal_tag) ||
+        !writer.append_byte(static_cast<std::byte>(refusal->error))) {
+        return std::unexpected{Error::invalid_input};
+    }
+    return std::move(writer).release();
+}
+
+auto decode_scoped_relay_launch_response(const ByteView frame,
+                                         const BrokerPacketMetadata &metadata)
+    -> Result<ScopedRelayLaunchReply> {
+    if (metadata.packet_truncated || metadata.control_truncated ||
+        !is_scoped_relay_launch_response(frame) ||
+        frame.size() < scoped_relay_response_magic.size() + 1U) {
+        return std::unexpected{Error::invalid_input};
+    }
+    const std::byte tag = frame[scoped_relay_response_magic.size()];
+    if (tag == scoped_relay_success_tag) {
+        if (metadata.received_file_descriptors != 1U ||
+            frame.size() != scoped_relay_success_frame_size) {
+            return std::unexpected{Error::invalid_input};
+        }
+        Reader reader{frame.subspan(scoped_relay_response_magic.size() + 1U)};
+        const auto route_id = reader.read_identifier<16>();
+        const auto scope_id = reader.read_identifier<16>();
+        if (!route_id.has_value() || !scope_id.has_value() || !reader.at_end()) {
+            return std::unexpected{Error::invalid_input};
+        }
+        ScopedRelayLaunchSuccess success{
+            .route_id = {.value = *route_id},
+            .scope_id = {.value = *scope_id},
+        };
+        if (!valid_route_id(success.route_id) || !valid_request_id(success.scope_id)) {
+            return std::unexpected{Error::invalid_input};
+        }
+        return ScopedRelayLaunchReply{success};
+    }
+    if (tag != scoped_relay_refusal_tag || metadata.received_file_descriptors != 0U ||
+        frame.size() != scoped_relay_refusal_frame_size) {
+        return std::unexpected{Error::invalid_input};
+    }
+    const auto error = static_cast<Error>(
+        std::to_integer<std::uint8_t>(frame[scoped_relay_response_magic.size() + 1U]));
+    if (!valid_error(error)) {
+        return std::unexpected{Error::invalid_input};
+    }
+    return ScopedRelayLaunchReply{ScopedRelayLaunchRefusal{.error = error}};
 }
 
 auto encode_broker_status_response(const ExecutionResult &result) -> Result<Bytes> {

@@ -29,6 +29,25 @@ struct ScopedRelayLaunchRequest final {
                                                       const BrokerPacketMetadata &metadata)
     -> Result<ScopedRelayLaunchRequest>;
 
+// PRLA v1 is the dedicated local acknowledgement for PRLR v1. A successful launch carries the
+// immutable route and newly-created scope identities, plus one pidfd sent separately. A refusal
+// carries only the typed failure and never transfers a descriptor.
+struct ScopedRelayLaunchSuccess final {
+    RouteId route_id;
+    RequestId scope_id;
+};
+struct ScopedRelayLaunchRefusal final {
+    Error error{Error::denied};
+};
+using ScopedRelayLaunchReply = std::variant<ScopedRelayLaunchSuccess, ScopedRelayLaunchRefusal>;
+
+[[nodiscard]] auto is_scoped_relay_launch_response(ByteView frame) -> bool;
+[[nodiscard]] auto encode_scoped_relay_launch_response(const ScopedRelayLaunchReply &reply)
+    -> Result<Bytes>;
+[[nodiscard]] auto decode_scoped_relay_launch_response(ByteView frame,
+                                                        const BrokerPacketMetadata &metadata)
+    -> Result<ScopedRelayLaunchReply>;
+
 // The caller supplies kernel-reported packet metadata. Credential and process identity data are
 // deliberately absent: the broker obtains those from SO_PASSCRED and pidfds, never this frame.
 [[nodiscard]] auto decode_broker_request(ByteView frame, const BrokerPacketMetadata &metadata)
