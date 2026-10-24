@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+import socket
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -46,6 +48,37 @@ class _Runner:
         if not self.results:
             raise AssertionError("test supplied too few SSH results")
         return self.results.pop(0)
+
+
+@dataclass
+class _SocketStarter:
+    control: Path
+    calls: list[tuple[tuple[str, ...], dict[str, str]]] = field(default_factory=list)
+    listener: socket.socket | None = None
+    stopped: list[int] = field(default_factory=list)
+
+    def start(self, argv: Sequence[str], *, environment: Mapping[str, str]) -> int:
+        self.calls.append((tuple(argv), dict(environment)))
+        self.listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.listener.bind(str(self.control))
+        self.control.chmod(0o600)
+        return os.getpid()
+
+    def stop(self, pid: int) -> None:
+        self.stopped.append(pid)
+
+
+@dataclass
+class _StalledStarter:
+    calls: list[tuple[tuple[str, ...], dict[str, str]]] = field(default_factory=list)
+    stopped: list[int] = field(default_factory=list)
+
+    def start(self, argv: Sequence[str], *, environment: Mapping[str, str]) -> int:
+        self.calls.append((tuple(argv), dict(environment)))
+        return os.getpid()
+
+    def stop(self, pid: int) -> None:
+        self.stopped.append(pid)
 
 
 def _enrollment() -> module.HostEnrollment:
@@ -375,3 +408,139 @@ def test_host_or_command_injection_is_refused_before_control_check() -> None:
             environment={},
         )
     assert runner.calls == []
+
+
+def test_open_master_creates_a_private_runtime_and_forces_contextual_askpass(
+    tmp_path: Path,
+) -> None:
+    runtime_parent = tmp_path / "runtime"
+    runtime_parent.mkdir(mode=0o700)
+    runtime_parent.chmod(0o700)
+    paths = module.PrivilegeSshPaths.for_runtime(runtime_parent / "privilege-master")
+    lease = module.PrivilegeSshLease.open(
+        paths=paths,
+        host=_enrollment(),
+        now=1_000.0,
+        lifetime_seconds=600,
+    )
+    starter = _SocketStarter(paths.control)
+
+    bound = module.open_master(
+        lease=lease,
+        clock=lambda: 1_000.0,
+        inspector=module.LocalRuntimeInspector(),
+        uid=os.getuid(),
+        starter=starter,
+        ssh="/usr/bin/ssh",
+        environment={
+            "SSH_AUTH_SOCK": "/tmp/general-agent",
+            "SSH_ASKPASS": "/home/ntw/.local/bin/omarchy-ssh-askpass",
+            "SSH_ASKPASS_REQUIRE": "never",
+            "LANG": "C",
+        },
+        sleep=lambda _seconds: None,
+    )
+    assert starter.listener is not None
+    try:
+        assert bound.owner is not None
+        assert bound.owner.pid == os.getpid()
+        assert paths.config.read_text(encoding="utf-8") == module.render_config(lease)
+        assert paths.known_hosts.read_text(encoding="utf-8") == module.render_known_hosts(_enrollment())
+        assert paths.root.stat().st_mode & 0o777 == 0o700
+        assert paths.config.stat().st_mode & 0o777 == 0o600
+        assert paths.known_hosts.stat().st_mode & 0o777 == 0o600
+        argv, environment = starter.calls[0]
+        assert "ForwardAgent=no" in argv
+        assert "IdentityAgent=none" in argv
+        assert environment["SSH_ASKPASS_REQUIRE"] == "force"
+        assert environment["SSH_ASKPASS"] == "/home/ntw/.local/bin/omarchy-ssh-askpass"
+        assert "SSH_AUTH_SOCK" not in environment
+    finally:
+        starter.listener.close()
+
+
+def test_open_master_refuses_a_missing_contextual_askpass_before_start(tmp_path: Path) -> None:
+    runtime_parent = tmp_path / "runtime"
+    runtime_parent.mkdir(mode=0o700)
+    runtime_parent.chmod(0o700)
+    paths = module.PrivilegeSshPaths.for_runtime(runtime_parent / "privilege-master")
+    lease = module.PrivilegeSshLease.open(
+        paths=paths,
+        host=_enrollment(),
+        now=1_000.0,
+        lifetime_seconds=600,
+    )
+    starter = _SocketStarter(paths.control)
+
+    with pytest.raises(module.PrivilegeSshError):
+        module.open_master(
+            lease=lease,
+            clock=lambda: 1_000.0,
+            inspector=module.LocalRuntimeInspector(),
+            uid=os.getuid(),
+            starter=starter,
+            ssh="/usr/bin/ssh",
+            environment={},
+            sleep=lambda _seconds: None,
+        )
+    assert starter.calls == []
+    assert not paths.root.exists()
+
+
+def test_open_master_refuses_an_expired_lease_before_creating_runtime(tmp_path: Path) -> None:
+    runtime_parent = tmp_path / "runtime"
+    runtime_parent.mkdir(mode=0o700)
+    runtime_parent.chmod(0o700)
+    paths = module.PrivilegeSshPaths.for_runtime(runtime_parent / "privilege-master")
+    lease = module.PrivilegeSshLease.open(
+        paths=paths,
+        host=_enrollment(),
+        now=1_000.0,
+        lifetime_seconds=600,
+    )
+    starter = _SocketStarter(paths.control)
+
+    with pytest.raises(module.ColdPrivilegeConnection):
+        module.open_master(
+            lease=lease,
+            clock=lambda: 1_600.0,
+            inspector=module.LocalRuntimeInspector(),
+            uid=os.getuid(),
+            starter=starter,
+            ssh="/usr/bin/ssh",
+            environment={"SSH_ASKPASS": "/home/ntw/.local/bin/omarchy-ssh-askpass"},
+            sleep=lambda _seconds: None,
+        )
+    assert starter.calls == []
+    assert not paths.root.exists()
+
+
+def test_open_master_stops_a_master_that_never_creates_the_private_socket(tmp_path: Path) -> None:
+    runtime_parent = tmp_path / "runtime"
+    runtime_parent.mkdir(mode=0o700)
+    runtime_parent.chmod(0o700)
+    paths = module.PrivilegeSshPaths.for_runtime(runtime_parent / "privilege-master")
+    lease = module.PrivilegeSshLease.open(
+        paths=paths,
+        host=_enrollment(),
+        now=1_000.0,
+        lifetime_seconds=600,
+    )
+    clock_values = iter((1_000.0, 1_000.0, 1_000.1))
+    starter = _StalledStarter()
+
+    with pytest.raises(module.ColdPrivilegeConnection):
+        module.open_master(
+            lease=lease,
+            clock=lambda: next(clock_values),
+            inspector=module.LocalRuntimeInspector(),
+            uid=os.getuid(),
+            starter=starter,
+            ssh="/usr/bin/ssh",
+            environment={"SSH_ASKPASS": "/home/ntw/.local/bin/omarchy-ssh-askpass"},
+            sleep=lambda _seconds: None,
+            startup_timeout_seconds=0.05,
+        )
+
+    assert starter.stopped == [os.getpid()]
+    assert not paths.control.exists()

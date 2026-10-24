@@ -1,14 +1,18 @@
 """Dedicated, non-forwarding SSH transport primitives for privilege RPC.
 
-This module only renders configuration and asks an injected runner to use an
-already-open control master. It never creates a master, authenticates, or
-opens a security key. The caller must create the finite master separately.
+This module creates and binds an explicitly requested finite control master,
+then permits only no-auth passengers on that private master. It never forwards
+a general agent or silently opens a fallback connection.
 """
 
 from __future__ import annotations
 
 import math
+import os
 import re
+import signal
+import stat
+import subprocess
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol, final
@@ -37,6 +41,18 @@ class SshRunner(Protocol):
 
     def run(self, argv: Sequence[str], *, environment: Mapping[str, str]) -> int:
         """Run one SSH command without retrying or adding authentication state."""
+        ...
+
+
+class MasterStarter(Protocol):
+    """Start one dedicated SSH master without a shell or a controlling terminal."""
+
+    def start(self, argv: Sequence[str], *, environment: Mapping[str, str]) -> int:
+        """Return the direct SSH child PID, or raise when it could not be started."""
+        ...
+
+    def stop(self, pid: int) -> None:
+        """Stop a just-started master that never became its private bound socket."""
         ...
 
 
@@ -70,6 +86,76 @@ class RuntimeInspector(Protocol):
     def inspect_process(self, pid: int) -> ProcessEntry | None:
         """Return the current process identity, or None when the PID is absent."""
         ...
+
+
+@final
+class LocalRuntimeInspector:
+    """Read local file and process identity without following runtime symlinks."""
+
+    def inspect(self, path: Path) -> RuntimeEntry:
+        try:
+            metadata = os.lstat(path)
+        except OSError as error:
+            raise LookupError(path) from error
+        if stat.S_ISDIR(metadata.st_mode):
+            kind: Literal["directory", "regular", "socket"] = "directory"
+        elif stat.S_ISREG(metadata.st_mode):
+            kind = "regular"
+        elif stat.S_ISSOCK(metadata.st_mode):
+            kind = "socket"
+        else:
+            raise LookupError(path)
+        return RuntimeEntry(
+            kind=kind,
+            uid=metadata.st_uid,
+            mode=stat.S_IMODE(metadata.st_mode),
+            device=metadata.st_dev,
+            inode=metadata.st_ino,
+        )
+
+    def inspect_process(self, pid: int) -> ProcessEntry | None:
+        if pid <= 0:
+            return None
+        try:
+            metadata = Path(f"/proc/{pid}").stat()
+            fields = Path(f"/proc/{pid}/stat").read_text(encoding="ascii").rsplit(")", maxsplit=1
+            )
+        except (OSError, UnicodeDecodeError):
+            return None
+        if len(fields) != 2:
+            return None
+        values = fields[1].split()
+        if len(values) < 20 or not values[19].isdigit():
+            return None
+        return ProcessEntry(pid=pid, start_time=int(values[19]), uid=metadata.st_uid)
+
+
+@final
+class SubprocessMasterStarter:
+    """The narrow production launcher for an explicitly requested finite master."""
+
+    def start(self, argv: Sequence[str], *, environment: Mapping[str, str]) -> int:
+        try:
+            child = subprocess.Popen(
+                list(argv),
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                env=dict(environment),
+                start_new_session=True,
+                close_fds=True,
+            )
+        except OSError as error:
+            raise ColdPrivilegeConnection("could not start the dedicated privilege SSH connection") from error
+        return child.pid
+
+    def stop(self, pid: int) -> None:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except ProcessLookupError:
+            return
+        except OSError:
+            return
 
 
 def _host_text(value: str, label: str) -> str:
@@ -158,7 +244,10 @@ class PrivilegeSshLease:
     ) -> PrivilegeSshLease:
         if not math.isfinite(now) or not 0 < lifetime_seconds <= MAX_LIFETIME_SECONDS:
             raise PrivilegeSshError("privilege SSH lifetime must be finite and bounded")
-        return cls(paths=paths, host=host, deadline_monotonic=now + float(lifetime_seconds))
+        deadline = now + float(lifetime_seconds)
+        if not math.isfinite(deadline) or deadline <= now:
+            raise PrivilegeSshError("privilege SSH lifetime cannot produce a finite deadline")
+        return cls(paths=paths, host=host, deadline_monotonic=deadline)
 
     def bind_master(
         self, *, inspector: RuntimeInspector, uid: int, owner_pid: int
@@ -229,6 +318,72 @@ def validate_private_runtime(
             raise PrivilegeSshError("privilege SSH runtime must be private and owned")
 
 
+def _validate_runtime_parent(paths: PrivilegeSshPaths, uid: int) -> None:
+    try:
+        parent = LocalRuntimeInspector().inspect(paths.root.parent)
+    except LookupError as error:
+        raise PrivilegeSshError("privilege SSH runtime parent is unavailable") from error
+    if parent.kind != "directory" or parent.uid != uid or parent.mode & 0o077:
+        raise PrivilegeSshError("privilege SSH runtime parent must be private and owned")
+
+
+def _write_private_file(path: Path, contents: str) -> None:
+    try:
+        descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC, 0o600)
+    except OSError as error:
+        raise PrivilegeSshError("could not create dedicated privilege SSH runtime file") from error
+    try:
+        encoded = contents.encode("utf-8")
+        position = 0
+        while position < len(encoded):
+            written = os.write(descriptor, encoded[position:])
+            if written <= 0:
+                raise OSError("short runtime-file write")
+            position += written
+        os.fsync(descriptor)
+    except OSError as error:
+        raise PrivilegeSshError("could not write dedicated privilege SSH runtime file") from error
+    finally:
+        os.close(descriptor)
+
+
+def create_private_runtime(*, paths: PrivilegeSshPaths, host: HostEnrollment, uid: int) -> None:
+    """Create one empty private master runtime before an opt-in master starts."""
+    if uid < 0:
+        raise PrivilegeSshError("invalid privilege SSH runtime user")
+    _validate_runtime_parent(paths, uid)
+    try:
+        paths.root.mkdir(mode=0o700)
+    except FileExistsError as error:
+        raise PrivilegeSshError("dedicated privilege SSH runtime already exists") from error
+    except OSError as error:
+        raise PrivilegeSshError("could not create dedicated privilege SSH runtime") from error
+    try:
+        _write_private_file(paths.config, render_config(PrivilegeSshLease(
+            paths=paths,
+            host=host,
+            deadline_monotonic=0.0,
+        )))
+        _write_private_file(paths.known_hosts, render_known_hosts(host))
+        root = LocalRuntimeInspector().inspect(paths.root)
+        config = LocalRuntimeInspector().inspect(paths.config)
+        known_hosts = LocalRuntimeInspector().inspect(paths.known_hosts)
+    except (LookupError, PrivilegeSshError) as error:
+        raise PrivilegeSshError("created privilege SSH runtime is not private") from error
+    if (
+        root.kind != "directory"
+        or root.uid != uid
+        or root.mode != 0o700
+        or config.kind != "regular"
+        or config.uid != uid
+        or config.mode != 0o600
+        or known_hosts.kind != "regular"
+        or known_hosts.uid != uid
+        or known_hosts.mode != 0o600
+    ):
+        raise PrivilegeSshError("created privilege SSH runtime is not private")
+
+
 def _validate_bound_master(
     *, lease: PrivilegeSshLease, inspector: RuntimeInspector, uid: int
 ) -> None:
@@ -255,6 +410,19 @@ def _sterile_environment(environment: Mapping[str, str]) -> dict[str, str]:
         if key not in {"SSH_AUTH_SOCK", "SSH_ASKPASS", "SSH_ASKPASS_REQUIRE"}
     }
     result["SSH_ASKPASS_REQUIRE"] = "never"
+    return result
+
+
+def _master_environment(environment: Mapping[str, str]) -> dict[str, str]:
+    askpass = environment.get("SSH_ASKPASS")
+    if askpass is None or _ssh_path(askpass) != askpass:
+        raise PrivilegeSshError("a contextual SSH askpass executable is required to open the master")
+    result = {
+        key: value
+        for key, value in environment.items()
+        if key not in {"SSH_AUTH_SOCK", "SSH_ASKPASS_REQUIRE"}
+    }
+    result["SSH_ASKPASS_REQUIRE"] = "force"
     return result
 
 
@@ -337,6 +505,47 @@ def master_argv(*, lease: PrivilegeSshLease, ssh: str) -> tuple[str, ...]:
         "-N",
         lease.host.host_id,
     )
+
+
+def open_master(
+    *,
+    lease: PrivilegeSshLease,
+    clock: Callable[[], float],
+    inspector: RuntimeInspector,
+    uid: int,
+    starter: MasterStarter,
+    ssh: str,
+    environment: Mapping[str, str],
+    sleep: Callable[[float], None],
+    startup_timeout_seconds: float = 120.0,
+) -> PrivilegeSshLease:
+    """Start and bind exactly one finite master using the contextual askpass program."""
+    started_at = clock()
+    live = _LiveLease(lease=lease, now=started_at)
+    if not math.isfinite(startup_timeout_seconds) or not 0.0 < startup_timeout_seconds <= 120.0:
+        raise PrivilegeSshError("privilege SSH startup timeout must be finite and bounded")
+    _validate_runtime_parent(lease.paths, uid)
+    master_environment = _master_environment(environment)
+    create_private_runtime(paths=lease.paths, host=lease.host, uid=uid)
+    try:
+        owner_pid = starter.start(master_argv(lease=lease, ssh=ssh), environment=master_environment)
+    except (OSError, PrivilegeSshError) as error:
+        raise ColdPrivilegeConnection("could not open the dedicated privilege SSH connection") from error
+    startup_deadline = min(lease.deadline_monotonic, started_at + startup_timeout_seconds)
+    while True:
+        now = clock()
+        live.require_current(now)
+        if now >= startup_deadline:
+            starter.stop(owner_pid)
+            raise ColdPrivilegeConnection("dedicated privilege SSH master did not become ready")
+        owner = inspector.inspect_process(owner_pid)
+        if owner is None or owner.pid != owner_pid or owner.uid != uid:
+            starter.stop(owner_pid)
+            raise ColdPrivilegeConnection("dedicated privilege SSH master stopped before becoming ready")
+        try:
+            return lease.bind_master(inspector=inspector, uid=uid, owner_pid=owner_pid)
+        except (LookupError, PrivilegeSshError):
+            sleep(0.05)
 
 
 def passenger_argv(
