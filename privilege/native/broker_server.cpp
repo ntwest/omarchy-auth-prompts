@@ -1,17 +1,21 @@
 #include "broker_server.hpp"
 
+#include "authority_instance.hpp"
 #include "broker.hpp"
 #include "broker_wire.hpp"
 #include "scope.hpp"
 #include "types.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cerrno>
+#include <chrono>
 #include <cstddef>
 #include <cstring>
 #include <expected>
 #include <filesystem>
 #include <memory>
+#include <ranges>
 #include <string>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -131,6 +135,48 @@ class BoundSocketPath final {
         {.request_id = status->request_id, .outcome = ExecutionOutcome{Unknown{}}});
 }
 
+[[nodiscard]] auto same_route(const RouteEnrollment &left, const RouteEnrollment &right) -> bool {
+    const Route &a = left.route;
+    const Route &b = right.route;
+    return a.id.value == b.id.value && a.profile.value == b.profile.value &&
+           a.requester.pinned_key == b.requester.pinned_key &&
+           a.target.pinned_key == b.target.pinned_key && a.seat.pinned_key == b.seat.pinned_key &&
+           a.selected_key.value == b.selected_key.value &&
+           a.policy_generation == b.policy_generation &&
+           a.remaining_lifetime == b.remaining_lifetime &&
+           left.requester_broker.pinned_key == right.requester_broker.pinned_key &&
+           left.target_broker.pinned_key == right.target_broker.pinned_key &&
+           left.seat_broker.pinned_key == right.seat_broker.pinned_key &&
+           left.caller_uids == right.caller_uids &&
+           left.administrator_uids == right.administrator_uids &&
+           left.allowed_keys.size() == right.allowed_keys.size() &&
+           std::ranges::equal(left.allowed_keys, right.allowed_keys,
+                              [](const HardwareKeyFingerprint &x, const HardwareKeyFingerprint &y) {
+                                  return x.value == y.value;
+                              });
+}
+
+[[nodiscard]] auto same_policy(const RootPolicy &left, const RootPolicy &right) -> bool {
+    const BrokerLimits &a = left.limits();
+    const BrokerLimits &b = right.limits();
+    return left.boot_identity().value == right.boot_identity().value &&
+           left.profile().value == right.profile().value &&
+           left.policy_generation() == right.policy_generation() &&
+           a.maximum_route_lifetime == b.maximum_route_lifetime &&
+           a.maximum_approval_lifetime == b.maximum_approval_lifetime &&
+           a.maximum_pending_jobs_per_uid == b.maximum_pending_jobs_per_uid &&
+           a.maximum_active_routes_per_uid == b.maximum_active_routes_per_uid &&
+           left.routes().size() == right.routes().size() &&
+           std::ranges::equal(left.routes(), right.routes(), same_route);
+}
+
+[[nodiscard]] auto policy_matches_authority(const RootPolicy &policy,
+                                            const AuthorityInstance &authority) -> bool {
+    return policy.profile().value == authority.profile.value &&
+           policy.policy_generation() == authority.policy_generation &&
+           policy.boot_identity().value == authority.broker_boot_identity.value;
+}
+
 } // namespace
 
 struct BrokerStatusServer::Impl final {
@@ -140,6 +186,10 @@ struct BrokerStatusServer::Impl final {
     BoundSocketPath socket;
     Descriptor listener;
     Descriptor client;
+    std::unique_ptr<Broker> broker;
+    std::unique_ptr<RootPolicy> policy;
+    std::unique_ptr<AuthorityInstance> authority;
+    std::filesystem::path policy_path;
 };
 
 BrokerStatusServer::BrokerStatusServer(std::unique_ptr<Impl> impl) : impl_{std::move(impl)} {}
@@ -181,6 +231,33 @@ auto BrokerStatusServer::create(const BrokerSocketEndpoint &endpoint)
     return std::make_unique<BrokerStatusServer>(std::move(impl));
 }
 
+auto BrokerStatusServer::create_with_routes(const BrokerSocketEndpoint &endpoint, RootPolicy policy,
+                                            AuthorityInstance authority,
+                                            std::filesystem::path policy_path)
+    -> Result<std::unique_ptr<BrokerStatusServer>> {
+    if (policy_path.empty() || !policy_matches_authority(policy, authority) ||
+        !verify_instance(authority).has_value()) {
+        return std::unexpected{Error::denied};
+    }
+    const auto current_policy = RootPolicy::load_root_owned(policy_path);
+    if (!current_policy.has_value() || !same_policy(policy, *current_policy)) {
+        return std::unexpected{Error::denied};
+    }
+    auto broker = Broker::create(policy);
+    if (!broker.has_value()) {
+        return std::unexpected{broker.error()};
+    }
+    auto server = create(endpoint);
+    if (!server.has_value()) {
+        return std::unexpected{server.error()};
+    }
+    (*server)->impl_->broker = std::move(*broker);
+    (*server)->impl_->policy = std::make_unique<RootPolicy>(std::move(policy));
+    (*server)->impl_->authority = std::make_unique<AuthorityInstance>(std::move(authority));
+    (*server)->impl_->policy_path = std::move(policy_path);
+    return server;
+}
+
 auto BrokerStatusServer::accept_client() -> Result<void> {
     if (impl_->client.valid()) {
         return std::unexpected{Error::denied};
@@ -219,7 +296,35 @@ auto BrokerStatusServer::serve_request() -> Result<void> {
         impl_->client.reset();
         return std::unexpected{request.error()};
     }
-    auto response = status_response(*request);
+    Result<Bytes> response = std::unexpected{Error::unsupported_operation};
+    if (request->operation == BrokerOperation::status) {
+        response = status_response(*request);
+    } else if (impl_->broker != nullptr && impl_->policy != nullptr &&
+               impl_->authority != nullptr) {
+        const bool changing_route = request->operation == BrokerOperation::open ||
+                                    request->operation == BrokerOperation::launch;
+        bool authority_ok = true;
+        if (changing_route) {
+            const auto current_policy = RootPolicy::load_root_owned(impl_->policy_path);
+            authority_ok = current_policy.has_value() &&
+                           same_policy(*impl_->policy, *current_policy) &&
+                           verify_instance(*impl_->authority).has_value();
+        }
+        if (authority_ok) {
+            auto handled = impl_->broker->handle(peer, *request);
+            if (handled.has_value()) {
+                response = encode_broker_route_response(request->operation, *handled,
+                                                        std::chrono::steady_clock::now());
+            } else {
+                response = std::unexpected{handled.error()};
+            }
+        } else {
+            response = std::unexpected{Error::denied};
+        }
+    }
+    if (!response.has_value() && impl_->broker != nullptr) {
+        response = encode_broker_error_response(request->operation, response.error());
+    }
     if (!response.has_value() ||
         ::send(impl_->client.get(), response->data(), response->size(),
                MSG_NOSIGNAL | MSG_DONTWAIT) != static_cast<ssize_t>(response->size())) {

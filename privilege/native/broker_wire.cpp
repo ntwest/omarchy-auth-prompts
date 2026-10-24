@@ -1,5 +1,6 @@
 #include "broker_wire.hpp"
 #include "broker.hpp"
+#include "scope.hpp"
 #include "types.hpp"
 
 #include <algorithm>
@@ -9,6 +10,7 @@
 #include <cstdint>
 #include <expected>
 #include <limits>
+#include <optional>
 #include <span>
 #include <utility>
 #include <variant>
@@ -490,7 +492,268 @@ class Reader final {
     }
 }
 
+[[nodiscard]] auto route_reply_operation(const BrokerOperation operation) -> bool {
+    return operation == BrokerOperation::open || operation == BrokerOperation::launch ||
+           operation == BrokerOperation::classify || operation == BrokerOperation::list ||
+           operation == BrokerOperation::close;
+}
+
+[[nodiscard]] auto lifetime_count(const std::chrono::nanoseconds value) -> std::uint64_t {
+    return value.count() > 0 ? static_cast<std::uint64_t>(value.count()) : 0U;
+}
+
+[[nodiscard]] auto write_lease(Writer &writer, const RouteLease &lease,
+                               const std::chrono::steady_clock::time_point now, const bool closed)
+    -> bool {
+    const auto remaining =
+        closed ? std::chrono::nanoseconds{0}
+               : std::chrono::duration_cast<std::chrono::nanoseconds>(lease.deadline - now);
+    return writer.append_identifier(lease.route.id.value) &&
+           writer.append_u64(lifetime_count(remaining)) &&
+           writer.append_blob(lease.route.selected_key.value);
+}
+
+[[nodiscard]] auto read_lease(Reader &reader) -> Result<BrokerRouteLeaseInfo> {
+    const auto id = reader.read_identifier<16>();
+    const auto lifetime = reader.read_u64();
+    auto key = reader.read_blob();
+    if (!id.has_value() || !lifetime.has_value() ||
+        *lifetime > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()) ||
+        !key.has_value()) {
+        return std::unexpected{Error::invalid_input};
+    }
+    return BrokerRouteLeaseInfo{
+        .route_id = {.value = *id},
+        .remaining_lifetime = std::chrono::nanoseconds{static_cast<std::int64_t>(*lifetime)},
+        .selected_key = {.value = std::move(*key)},
+    };
+}
+
+[[nodiscard]] auto write_route_payload(Writer &writer, const BrokerOperation operation,
+                                       const Response &response,
+                                       const std::chrono::steady_clock::time_point now) -> bool {
+    switch (operation) {
+    case BrokerOperation::open:
+    case BrokerOperation::close: {
+        const auto *const lease = std::get_if<RouteLease>(&response);
+        return lease != nullptr &&
+               write_lease(writer, *lease, now, operation == BrokerOperation::close);
+    }
+    case BrokerOperation::launch: {
+        const auto *const scope = std::get_if<Scope>(&response);
+        if (scope == nullptr) {
+            return false;
+        }
+        const auto now_ns =
+            std::chrono::duration_cast<std::chrono::nanoseconds>(now.time_since_epoch());
+        return writer.append_identifier(scope->route_id.value) &&
+               writer.append_identifier(scope->request_id.value) &&
+               writer.append_u64(lifetime_count(scope->deadline - now_ns));
+    }
+    case BrokerOperation::classify: {
+        const auto *const classification = std::get_if<ScopeClassification>(&response);
+        if (classification == nullptr) {
+            return false;
+        }
+        switch (classification->disposition) {
+        case ScopeDisposition::local:
+            return !classification->route_id.has_value() && writer.append_byte(std::byte{0});
+        case ScopeDisposition::remote:
+            return classification->route_id.has_value() && writer.append_byte(std::byte{1}) &&
+                   writer.append_identifier(classification->route_id->value);
+        case ScopeDisposition::refuse:
+            return writer.append_byte(std::byte{2}) &&
+                   (!classification->route_id.has_value() ||
+                    writer.append_identifier(classification->route_id->value));
+        }
+        return false;
+    }
+    case BrokerOperation::list: {
+        const auto *const list = std::get_if<RouteList>(&response);
+        if (list == nullptr || list->leases.size() > Limits::maximum_active_routes_per_uid ||
+            !writer.append_u32(static_cast<std::uint32_t>(list->leases.size()))) {
+            return false;
+        }
+        for (const RouteLease &lease : list->leases) {
+            if (!write_lease(writer, lease, now, false)) {
+                return false;
+            }
+        }
+        return true;
+    }
+    case BrokerOperation::prepare:
+    case BrokerOperation::approve:
+    case BrokerOperation::cancel:
+    case BrokerOperation::status:
+        return false;
+    }
+    return false;
+}
+
+[[nodiscard]] auto read_classification(Reader &reader) -> Result<BrokerRouteReply> {
+    const auto disposition = reader.read_byte();
+    if (!disposition.has_value()) {
+        return std::unexpected{Error::invalid_input};
+    }
+    if (*disposition == std::byte{1}) {
+        const auto route = reader.read_identifier<16>();
+        if (!route.has_value()) {
+            return std::unexpected{Error::invalid_input};
+        }
+        return BrokerRouteReply{ScopeClassification{
+            .disposition = ScopeDisposition::remote,
+            .route_id = RouteId{.value = *route},
+        }};
+    }
+    if (*disposition == std::byte{0}) {
+        return BrokerRouteReply{ScopeClassification{
+            .disposition = ScopeDisposition::local,
+            .route_id = std::nullopt,
+        }};
+    }
+    if (*disposition == std::byte{2}) {
+        if (reader.at_end()) {
+            return BrokerRouteReply{ScopeClassification{
+                .disposition = ScopeDisposition::refuse,
+                .route_id = std::nullopt,
+            }};
+        }
+        const auto route = reader.read_identifier<16>();
+        if (!route.has_value()) {
+            return std::unexpected{Error::invalid_input};
+        }
+        return BrokerRouteReply{ScopeClassification{
+            .disposition = ScopeDisposition::refuse,
+            .route_id = RouteId{.value = *route},
+        }};
+    }
+    return std::unexpected{Error::invalid_input};
+}
+
+[[nodiscard]] auto read_route_list(Reader &reader) -> Result<BrokerRouteReply> {
+    const auto count = reader.read_u32();
+    if (!count.has_value() || *count > Limits::maximum_active_routes_per_uid) {
+        return std::unexpected{Error::invalid_input};
+    }
+    BrokerRouteList list;
+    list.leases.reserve(*count);
+    for (std::uint32_t index{}; index < *count; ++index) {
+        auto lease = read_lease(reader);
+        if (!lease.has_value()) {
+            return std::unexpected{Error::invalid_input};
+        }
+        list.leases.push_back(std::move(*lease));
+    }
+    return BrokerRouteReply{std::move(list)};
+}
+
+[[nodiscard]] auto read_route_payload(Reader &reader, const BrokerOperation operation)
+    -> Result<BrokerRouteReply> {
+    switch (operation) {
+    case BrokerOperation::open:
+    case BrokerOperation::close: {
+        auto lease = read_lease(reader);
+        if (!lease.has_value() ||
+            (operation == BrokerOperation::close && lease->remaining_lifetime.count() != 0)) {
+            return std::unexpected{Error::invalid_input};
+        }
+        return BrokerRouteReply{std::move(*lease)};
+    }
+    case BrokerOperation::launch: {
+        const auto route = reader.read_identifier<16>();
+        const auto scope = reader.read_identifier<16>();
+        const auto lifetime = reader.read_u64();
+        if (!route.has_value() || !scope.has_value() || !lifetime.has_value() ||
+            *lifetime > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) {
+            return std::unexpected{Error::invalid_input};
+        }
+        return BrokerRouteReply{BrokerScopeRef{
+            .route_id = {.value = *route},
+            .scope_id = {.value = *scope},
+            .remaining_lifetime = std::chrono::nanoseconds{static_cast<std::int64_t>(*lifetime)},
+        }};
+    }
+    case BrokerOperation::classify:
+        return read_classification(reader);
+    case BrokerOperation::list:
+        return read_route_list(reader);
+    case BrokerOperation::prepare:
+    case BrokerOperation::approve:
+    case BrokerOperation::cancel:
+    case BrokerOperation::status:
+        return std::unexpected{Error::unsupported_operation};
+    }
+    return std::unexpected{Error::invalid_input};
+}
+
 } // namespace
+
+auto encode_broker_route_response(const BrokerOperation operation, const Response &response,
+                                  const std::chrono::steady_clock::time_point now)
+    -> Result<Bytes> {
+    if (!route_reply_operation(operation)) {
+        return std::unexpected{Error::unsupported_operation};
+    }
+    const auto wire = operation_to_wire(operation);
+    Writer payload;
+    if (!wire.has_value() || !write_route_payload(payload, operation, response, now)) {
+        return std::unexpected{Error::invalid_input};
+    }
+    Bytes contents = std::move(payload).release();
+    Writer writer;
+    if (!writer.append_bytes(response_magic) || !writer.append_byte(*wire) ||
+        !writer.append_u32(static_cast<std::uint32_t>(contents.size())) ||
+        !writer.append_bytes(contents)) {
+        return std::unexpected{Error::invalid_input};
+    }
+    return std::move(writer).release();
+}
+
+auto decode_broker_route_response(const ByteView frame, const BrokerOperation expected)
+    -> Result<BrokerRouteReply> {
+    if (!route_reply_operation(expected) || frame.size() < header_size + 4U ||
+        frame.size() > Limits::maximum_frame_bytes ||
+        !std::ranges::equal(frame.first(response_magic.size()), response_magic)) {
+        return std::unexpected{Error::invalid_input};
+    }
+    const auto operation = operation_from_wire(frame[operation_offset]);
+    if (!operation.has_value() || *operation != expected) {
+        return std::unexpected{Error::invalid_input};
+    }
+    Reader length_reader{frame.subspan(header_size)};
+    const auto length = length_reader.read_u32();
+    if (!length.has_value() || *length != frame.size() - header_size - 4U) {
+        return std::unexpected{Error::invalid_input};
+    }
+    if (*length == 2U && frame[header_size + 4U] == std::byte{0xff}) {
+        const auto code = std::to_integer<std::uint8_t>(frame[header_size + 5U]);
+        if (code <= static_cast<std::uint8_t>(Error::unknown_execution_outcome)) {
+            return std::unexpected{static_cast<Error>(code)};
+        }
+        return std::unexpected{Error::invalid_input};
+    }
+    Reader reader{frame.subspan(header_size + 4U)};
+    auto reply = read_route_payload(reader, expected);
+    if (!reply.has_value() || !reader.at_end()) {
+        return std::unexpected{Error::invalid_input};
+    }
+    return reply;
+}
+
+auto encode_broker_error_response(const BrokerOperation operation, const Error error)
+    -> Result<Bytes> {
+    const auto wire = operation_to_wire(operation);
+    if (!wire.has_value() || error > Error::unknown_execution_outcome) {
+        return std::unexpected{Error::invalid_input};
+    }
+    Writer writer;
+    if (!writer.append_bytes(response_magic) || !writer.append_byte(*wire) ||
+        !writer.append_u32(2U) || !writer.append_byte(std::byte{0xff}) ||
+        !writer.append_byte(static_cast<std::byte>(error))) {
+        return std::unexpected{Error::invalid_input};
+    }
+    return std::move(writer).release();
+}
 
 auto encode_broker_request(const Request &request) -> Result<Bytes> {
     if (!request_payload_matches_operation(request) || !valid_operation(request.operation)) {

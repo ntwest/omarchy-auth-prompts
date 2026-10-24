@@ -46,7 +46,7 @@ namespace privilege = omarchy::privilege;
 
 namespace {
 
-constexpr std::string_view socket_path{"/run/omarchy-privilege/broker.sock"};
+constexpr std::string_view socket_path{"/run/omarchy-privilege-broker/broker.sock"};
 constexpr std::string_view self_path{"/usr/local/libexec/privilege_scope_suite"};
 constexpr int private_broker_descriptor{198};
 constexpr int marker_descriptor{3};
@@ -532,7 +532,7 @@ enum class ReuseAttempt {
 [[nodiscard]] auto install_fixture() -> int {
     const std::filesystem::path state{"/var/lib/omarchy-privilege"};
     const std::filesystem::path config{"/etc/omarchy-privilege"};
-    const std::filesystem::path runtime{"/run/omarchy-privilege"};
+    const std::filesystem::path runtime{"/run/omarchy-privilege-broker"};
     const std::filesystem::path cgroup{"/sys/fs/cgroup/omarchy-privilege"};
     std::filesystem::create_directories(state / "scopes");
     std::filesystem::create_directories(config);

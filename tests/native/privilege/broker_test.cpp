@@ -352,6 +352,67 @@ extern "C" long wrapped_syscall(long number, ...) {
         R"json({"version":1,"boot_identity":"boot","profile":"profile-v1","policy_generation":1,"limits":{"maximum_route_seconds":600,"maximum_approval_seconds":120,"maximum_pending_jobs_per_uid":16,"maximum_active_routes_per_uid":8},"routes":[{"id":"01000000000000000000000000000000","requester":"requester-host","target":"target-host","seat":"seat-host","requester_broker":"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8g","target_broker":"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8g","seat_broker":"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8g","selected_key":"SHA256:fixture-0406","allowed_keys":["SHA256:fixture-0406","SHA256:fixture-0407"],"caller_uids":[1000],"administrator_uids":[1000],"route_seconds":600}]})json");
 }
 
+[[nodiscard]] auto binary_identity_policy_text() -> privilege::Bytes {
+    const auto source = policy_text();
+    std::string document;
+    document.reserve(source.size() + 200U);
+    for (const std::byte value : source) {
+        document.push_back(static_cast<char>(std::to_integer<unsigned char>(value)));
+    }
+    const auto replace_field = [&document](const std::string_view old_value,
+                                           const std::string &new_value) {
+        const auto position = document.find(old_value);
+        if (position != std::string::npos) {
+            document.replace(position, old_value.size(), new_value);
+        }
+    };
+    replace_field(R"("boot_identity":"boot")",
+                  R"("boot_identity":")" + std::string(64U, '1') + '"');
+    replace_field(R"("profile":"profile-v1")", R"("profile":")" + std::string(128U, '2') + '"');
+    privilege::Bytes result;
+    result.reserve(document.size());
+    for (const char character : document) {
+        result.push_back(static_cast<std::byte>(character));
+    }
+    return result;
+}
+
+[[nodiscard]] auto binary_identity_policy_string() -> std::string {
+    const auto policy_bytes = binary_identity_policy_text();
+    std::string result;
+    result.reserve(policy_bytes.size());
+    for (const std::byte value : policy_bytes) {
+        result.push_back(static_cast<char>(std::to_integer<unsigned char>(value)));
+    }
+    return result;
+}
+
+[[nodiscard]] auto binary_policy_ids_require_canonical_hex() -> bool {
+    const auto canonical = binary_identity_policy_text();
+    const auto parsed = privilege::parse_root_policy_document(canonical);
+    auto uppercase = canonical;
+    const auto first_hex = std::ranges::search(uppercase, bytes("11111111"));
+    if (first_hex.begin() != uppercase.end()) {
+        *first_hex.begin() = std::byte{'A'};
+    }
+    auto truncated = canonical;
+    const auto truncated_hex = std::ranges::search(truncated, bytes("11111111"));
+    if (truncated_hex.begin() != truncated.end()) {
+        truncated.erase(truncated_hex.begin());
+    }
+    return check(parsed.has_value() && parsed->boot_identity().value.size() == 32U &&
+                     parsed->profile().value.size() == 64U &&
+                     parsed->boot_identity().value.front() == std::byte{0x11} &&
+                     parsed->profile().value.front() == std::byte{0x22},
+                 "binary authority IDs parse canonical lowercase hex") &&
+           check(!privilege::parse_root_policy_document(uppercase).has_value(),
+                 "uppercase authority ID rejected") &&
+           check(!privilege::parse_root_policy_document(truncated).has_value(),
+                 "short authority ID rejected") &&
+           check(!privilege::parse_root_policy_document(policy_text()).has_value(),
+                 "legacy text authority ID rejected");
+}
+
 [[nodiscard]] auto write_text_file(const std::filesystem::path &path,
                                    const std::string_view contents) -> bool {
     std::ofstream output{path};
@@ -436,8 +497,7 @@ extern "C" long wrapped_syscall(long number, ...) {
         if (!enter_isolated_root(root)) {
             _exit(1);
         }
-        constexpr std::string_view valid_policy =
-            R"json({"version":1,"boot_identity":"boot","profile":"profile-v1","policy_generation":1,"limits":{"maximum_route_seconds":600,"maximum_approval_seconds":120,"maximum_pending_jobs_per_uid":16,"maximum_active_routes_per_uid":8},"routes":[{"id":"01000000000000000000000000000000","requester":"requester-host","target":"target-host","seat":"seat-host","requester_broker":"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8g","target_broker":"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8g","seat_broker":"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8g","selected_key":"SHA256:fixture-0406","allowed_keys":["SHA256:fixture-0406","SHA256:fixture-0407"],"caller_uids":[1000],"administrator_uids":[1000],"route_seconds":600}]})json";
+        const std::string valid_policy = binary_identity_policy_string();
         const bool fixture_files = write_text_file("/policy.json", valid_policy) &&
                                    ::chmod("/policy.json", 0644) == 0 &&
                                    write_text_file("/writable.json", valid_policy) &&
@@ -519,8 +579,8 @@ extern "C" long wrapped_syscall(long number, ...) {
 }
 
 [[nodiscard]] auto policy_parser_and_secure_file_admission() -> bool {
-    const auto parsed = privilege::parse_root_policy_document(policy_text());
-    auto malformed_broker_key = policy_text();
+    const auto parsed = privilege::parse_root_policy_document(binary_identity_policy_text());
+    auto malformed_broker_key = binary_identity_policy_text();
     const privilege::Bytes encoded_broker_key =
         bytes("AAAAC3NzaC1lZDI1NTE5AAAAIAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8g");
     const auto broker_key_position = std::ranges::search(malformed_broker_key, encoded_broker_key);
@@ -1229,7 +1289,8 @@ matches_signed_challenge(const privilege::Result<privilege::SignedChallenge> &si
 
 auto main() -> int {
     return policy_accepts_enrolled_routes() && policy_refuses_invalid_enrollment() &&
-                   request_operation_is_closed() && policy_parser_and_secure_file_admission() &&
+                   binary_policy_ids_require_canonical_hex() && request_operation_is_closed() &&
+                   policy_parser_and_secure_file_admission() &&
                    origin_record_matches_protocol_vector() && origin_and_commit_ordering() &&
                    broker_route_lifecycle_is_fail_closed() &&
                    broker_accepts_each_enrolled_key_for_each_route() &&

@@ -1,5 +1,6 @@
 #include "broker.hpp"
 #include "broker_wire.hpp"
+#include "scope.hpp"
 #include "types.hpp"
 
 #include <algorithm>
@@ -8,6 +9,7 @@
 #include <cstddef>
 #include <iostream>
 #include <string_view>
+#include <utility>
 #include <variant>
 
 namespace privilege = omarchy::privilege;
@@ -387,13 +389,115 @@ namespace {
                  "oversized signal refused");
 }
 
+[[nodiscard]] auto route_replies_are_canonical_and_operation_bound() -> bool {
+    const auto id = route_id(std::byte{0x52});
+    const auto scope = request_id(std::byte{0x67});
+    const auto now = std::chrono::steady_clock::now();
+    privilege::Route route{};
+    route.id = id;
+    route.selected_key = key();
+    privilege::RouteLease lease{};
+    lease.route = std::move(route);
+    lease.deadline = now + std::chrono::seconds{30};
+    privilege::Scope launched{};
+    launched.route_id = id;
+    launched.request_id = scope;
+    launched.deadline = std::chrono::duration_cast<std::chrono::nanoseconds>(
+        (now + std::chrono::seconds{20}).time_since_epoch());
+    const privilege::ScopeClassification classification{
+        .disposition = privilege::ScopeDisposition::remote,
+        .route_id = id,
+    };
+    const privilege::ScopeClassification refused_classification{
+        .disposition = privilege::ScopeDisposition::refuse,
+        .route_id = id,
+    };
+    const auto open = privilege::encode_broker_route_response(privilege::BrokerOperation::open,
+                                                              privilege::Response{lease}, now);
+    const auto launch = privilege::encode_broker_route_response(privilege::BrokerOperation::launch,
+                                                                privilege::Response{launched}, now);
+    const auto classify = privilege::encode_broker_route_response(
+        privilege::BrokerOperation::classify, privilege::Response{classification}, now);
+    const auto refused = privilege::encode_broker_route_response(
+        privilege::BrokerOperation::classify, privilege::Response{refused_classification}, now);
+    const auto listed = privilege::encode_broker_route_response(
+        privilege::BrokerOperation::list,
+        privilege::Response{privilege::RouteList{.leases = {lease}}}, now);
+    const auto closed = privilege::encode_broker_route_response(privilege::BrokerOperation::close,
+                                                                privilege::Response{lease}, now);
+    if (!open.has_value() || !launch.has_value() || !classify.has_value() || !refused.has_value() ||
+        !listed.has_value() || !closed.has_value()) {
+        return false;
+    }
+    const auto open_reply =
+        privilege::decode_broker_route_response(*open, privilege::BrokerOperation::open);
+    const auto launch_reply =
+        privilege::decode_broker_route_response(*launch, privilege::BrokerOperation::launch);
+    const auto classification_reply =
+        privilege::decode_broker_route_response(*classify, privilege::BrokerOperation::classify);
+    const auto refused_reply =
+        privilege::decode_broker_route_response(*refused, privilege::BrokerOperation::classify);
+    const auto list_reply =
+        privilege::decode_broker_route_response(*listed, privilege::BrokerOperation::list);
+    const auto close_reply =
+        privilege::decode_broker_route_response(*closed, privilege::BrokerOperation::close);
+    if (!open_reply.has_value() || !launch_reply.has_value() || !classification_reply.has_value() ||
+        !refused_reply.has_value() || !list_reply.has_value() || !close_reply.has_value()) {
+        return false;
+    }
+    const auto *const opened = std::get_if<privilege::BrokerRouteLeaseInfo>(&*open_reply);
+    const auto *const scope_ref = std::get_if<privilege::BrokerScopeRef>(&*launch_reply);
+    const auto *const remote = std::get_if<privilege::ScopeClassification>(&*classification_reply);
+    const auto *const denied_scope = std::get_if<privilege::ScopeClassification>(&*refused_reply);
+    const auto *const routes = std::get_if<privilege::BrokerRouteList>(&*list_reply);
+    const auto *const removed = std::get_if<privilege::BrokerRouteLeaseInfo>(&*close_reply);
+    privilege::Bytes trailing = *open;
+    trailing.push_back(std::byte{0});
+    privilege::Bytes wrong_tag = *open;
+    wrong_tag[5] = std::byte{9};
+    return check(opened != nullptr && opened->route_id.value == id.value &&
+                     opened->remaining_lifetime == std::chrono::seconds{30} &&
+                     opened->selected_key.value == key().value,
+                 "open route reply keeps root-selected lease") &&
+           check(scope_ref != nullptr && scope_ref->route_id.value == id.value &&
+                     scope_ref->scope_id.value == scope.value &&
+                     scope_ref->remaining_lifetime == std::chrono::seconds{20},
+                 "launch reply keeps scope and deadline") &&
+           check(remote != nullptr && remote->disposition == privilege::ScopeDisposition::remote &&
+                     remote->route_id.has_value() && remote->route_id->value == id.value,
+                 "classify reply keeps remote route") &&
+           check(denied_scope != nullptr &&
+                     denied_scope->disposition == privilege::ScopeDisposition::refuse &&
+                     denied_scope->route_id.has_value() &&
+                     denied_scope->route_id->value == id.value,
+                 "refused scope keeps route for caller classification") &&
+           check(routes != nullptr && routes->leases.size() == 1U &&
+                     routes->leases.front().route_id.value == id.value,
+                 "list reply is bounded and exact") &&
+           check(removed != nullptr && removed->remaining_lifetime.count() == 0,
+                 "close reply records no live lease") &&
+           check(
+               !privilege::decode_broker_route_response(trailing, privilege::BrokerOperation::open)
+                    .has_value(),
+               "trailing response byte refused") &&
+           check(
+               !privilege::decode_broker_route_response(wrong_tag, privilege::BrokerOperation::open)
+                    .has_value(),
+               "wrong operation response refused") &&
+           check(!privilege::encode_broker_route_response(privilege::BrokerOperation::prepare,
+                                                          privilege::Response{lease}, now)
+                      .has_value(),
+                 "prepare remains unavailable on route codec");
+}
+
 } // namespace
 
 auto main() -> int {
     return all_operations_round_trip() && status_mapping_matches_existing_client() &&
                    malformed_or_unsafe_packets_refused() && noncanonical_fields_refused() &&
                    mismatched_request_refused_before_encoding() &&
-                   status_outcomes_use_canonical_response_wire()
+                   status_outcomes_use_canonical_response_wire() &&
+                   route_replies_are_canonical_and_operation_bound()
                ? 0
                : 1;
 }

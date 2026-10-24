@@ -2,6 +2,8 @@
 // production.
 #include "authority_instance.hpp"
 #include "broker.hpp"
+#include "broker_server.hpp"
+#include "broker_wire.hpp"
 #include "launcher.hpp"
 #include "outcomes.hpp"
 #include "policy_image.hpp"
@@ -1176,6 +1178,365 @@ auto broker_policy(const privilege::AuthorityInstance &instance, const privilege
         .limits = {.maximum_pending_jobs_per_uid = pending_limit},
         .routes = {enrollment},
     });
+}
+
+[[nodiscard]] auto wire_text(const privilege::ByteView value) -> std::string {
+    std::string result;
+    result.reserve(value.size());
+    for (const std::byte character : value) {
+        result.push_back(static_cast<char>(std::to_integer<unsigned char>(character)));
+    }
+    return result;
+}
+
+[[nodiscard]] auto hex_bytes(const privilege::ByteView value) -> std::string {
+    constexpr std::string_view digits{"0123456789abcdef"};
+    std::string result;
+    result.reserve(value.size() * 2U);
+    for (const std::byte character : value) {
+        const auto number = std::to_integer<unsigned char>(character);
+        result.push_back(digits[number >> 4U]);
+        result.push_back(digits[number & 0x0fU]);
+    }
+    return result;
+}
+
+[[nodiscard]] auto write_rpc_policy(const std::filesystem::path &path,
+                                    const privilege::AuthorityInstance &instance,
+                                    const privilege::Route &route) -> bool {
+    constexpr std::string_view broker_key{
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8g"};
+    const privilege::RequestId route_as_request{.value = route.id.value};
+    std::ofstream output{path, std::ios::trunc};
+    output
+        << R"json({"version":1,"boot_identity":")json"
+        << hex_bytes(instance.broker_boot_identity.value) << R"json(","profile":")json"
+        << hex_bytes(instance.profile.value) << R"json(","policy_generation":)json"
+        << instance.policy_generation
+        << R"json(,"limits":{"maximum_route_seconds":86400,"maximum_approval_seconds":600,"maximum_pending_jobs_per_uid":2,"maximum_active_routes_per_uid":8},"routes":[{"id":")json"
+        << hex(route_as_request)
+        << R"json(","requester":"guest-requester","target":"guest-target","seat":"guest-seat","requester_broker":")json"
+        << broker_key << R"json(","target_broker":")json" << broker_key
+        << R"json(","seat_broker":")json" << broker_key << R"json(","selected_key":")json"
+        << wire_text(route.selected_key.value) << R"json(","allowed_keys":[")json"
+        << wire_text(route.selected_key.value)
+        << R"json("],"caller_uids":[1000],"administrator_uids":[1000],"route_seconds":600}]})json"
+        << '\n';
+    output.close();
+    return output.good() && ::chmod(path.c_str(), 0600) == 0;
+}
+
+[[nodiscard]] auto rpc_exchange(const char *const socket_path, const privilege::Request &request)
+    -> privilege::Result<privilege::Bytes> {
+    Descriptor const client{::socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0)};
+    sockaddr_un address{};
+    address.sun_family = AF_UNIX;
+    std::ranges::copy(std::string_view{socket_path}, address.sun_path);
+    // INVARIANT: the fixed fixture socket path fits the zero-initialized sockaddr_un.
+    const auto *const socket_address = reinterpret_cast<const sockaddr *>(&address);
+    if (!client.valid() || ::connect(client.get(), socket_address, sizeof(address)) != 0) {
+        return std::unexpected{privilege::Error::unavailable};
+    }
+    const auto encoded = privilege::encode_broker_request(request);
+    if (!encoded.has_value() || ::send(client.get(), encoded->data(), encoded->size(),
+                                       MSG_NOSIGNAL) != static_cast<ssize_t>(encoded->size())) {
+        return std::unexpected{privilege::Error::unavailable};
+    }
+    std::array<std::byte, privilege::Limits::maximum_frame_bytes> frame{};
+    const auto received = ::recv(client.get(), frame.data(), frame.size(), 0);
+    if (received <= 0) {
+        return std::unexpected{privilege::Error::unavailable};
+    }
+    return privilege::Bytes{frame.begin(), frame.begin() + received};
+}
+
+[[nodiscard]] auto rpc_status_and_prepare(const char *const socket_path) -> bool {
+    const auto id = random_id();
+    const privilege::Request status{
+        .operation = privilege::BrokerOperation::status,
+        .payload = privilege::StatusRequest{.request_id = id},
+    };
+    const privilege::Request prepare{
+        .operation = privilege::BrokerOperation::prepare,
+        .payload =
+            privilege::PrepareRequest{
+                .request_id = id,
+                .invocation =
+                    {
+                        .argv = {bytes("/usr/bin/true")},
+                        .executable =
+                            {
+                                .path = bytes("/usr/bin/true"),
+                                .file_identity = bytes("fixture-identity"),
+                            },
+                        .working_directory = bytes("/"),
+                        .environment_policy = {.digest = bytes("fixture-environment")},
+                        .stdin_policy = privilege::StdinPolicy::closed,
+                        .output_recipient =
+                            {
+                                .machine = {.pinned_key = bytes("guest-output")},
+                                .uid = 1000U,
+                            },
+                    },
+            },
+    };
+    const auto status_reply = rpc_exchange(socket_path, status);
+    const auto prepare_reply = rpc_exchange(socket_path, prepare);
+    privilege::Bytes expected_status{
+        std::byte{'P'}, std::byte{'R'}, std::byte{'P'}, std::byte{'S'}, std::byte{1}, std::byte{8},
+    };
+    expected_status.insert(expected_status.end(), id.value.begin(), id.value.end());
+    expected_status.insert(expected_status.end(),
+                           {std::byte{0}, std::byte{0}, std::byte{0}, std::byte{1}, std::byte{0}});
+    const privilege::Bytes expected_prepare{
+        std::byte{'P'}, std::byte{'R'},  std::byte{'P'},
+        std::byte{'S'}, std::byte{1},    std::byte{4},
+        std::byte{0},   std::byte{0},    std::byte{0},
+        std::byte{2},   std::byte{0xff}, static_cast<std::byte>(privilege::Error::unavailable),
+    };
+    return status_reply.has_value() && *status_reply == expected_status &&
+           prepare_reply.has_value() && *prepare_reply == expected_prepare;
+}
+
+[[nodiscard]] auto rpc_route_client(const char *const socket_path, const privilege::Route &route)
+    -> bool {
+    const group *const wheel = ::getgrnam("wheel");
+    if (wheel == nullptr) {
+        std::cerr << "authority broker route client descriptor or wheel missing\n";
+        return false;
+    }
+    if (::setgid(wheel->gr_gid) != 0 || ::setuid(1000U) != 0) {
+        std::cerr << "authority broker route client identity errno=" << errno << '\n';
+        return false;
+    }
+    const privilege::Request open{
+        .operation = privilege::BrokerOperation::open,
+        .payload =
+            privilege::OpenRequest{
+                .route_id = route.id,
+                .requested_lifetime = std::chrono::seconds{30},
+                .selected_key = route.selected_key,
+            },
+    };
+    const privilege::Request launch{
+        .operation = privilege::BrokerOperation::launch,
+        .payload =
+            privilege::LaunchRequest{
+                .route_id = route.id,
+                .argv = {bytes("/usr/bin/true")},
+            },
+    };
+    const privilege::Request listed{
+        .operation = privilege::BrokerOperation::list,
+        .payload = privilege::ListRequest{},
+    };
+    const privilege::Request close{
+        .operation = privilege::BrokerOperation::close,
+        .payload = privilege::CloseRequest{.route_id = route.id},
+    };
+    const auto opened = rpc_exchange(socket_path, open);
+    const auto open_reply =
+        opened.has_value()
+            ? privilege::decode_broker_route_response(*opened, privilege::BrokerOperation::open)
+            : privilege::Result<privilege::BrokerRouteReply>{
+                  std::unexpected{privilege::Error::unavailable}};
+    const auto launched = rpc_exchange(socket_path, launch);
+    const auto launch_reply =
+        launched.has_value()
+            ? privilege::decode_broker_route_response(*launched, privilege::BrokerOperation::launch)
+            : privilege::Result<privilege::BrokerRouteReply>{
+                  std::unexpected{privilege::Error::unavailable}};
+    const auto routes = rpc_exchange(socket_path, listed);
+    const auto list_reply =
+        routes.has_value()
+            ? privilege::decode_broker_route_response(*routes, privilege::BrokerOperation::list)
+            : privilege::Result<privilege::BrokerRouteReply>{
+                  std::unexpected{privilege::Error::unavailable}};
+    const auto first_close = rpc_exchange(socket_path, close);
+    const auto closed = first_close.has_value()
+                            ? privilege::decode_broker_route_response(
+                                  *first_close, privilege::BrokerOperation::close)
+                            : privilege::Result<privilege::BrokerRouteReply>{
+                                  std::unexpected{privilege::Error::unavailable}};
+    const auto reopened = rpc_exchange(socket_path, open);
+    const auto second_open =
+        reopened.has_value()
+            ? privilege::decode_broker_route_response(*reopened, privilege::BrokerOperation::open)
+            : privilege::Result<privilege::BrokerRouteReply>{
+                  std::unexpected{privilege::Error::unavailable}};
+    const auto refused_launch = rpc_exchange(socket_path, launch);
+    const auto denied = refused_launch.has_value()
+                            ? privilege::decode_broker_route_response(
+                                  *refused_launch, privilege::BrokerOperation::launch)
+                            : privilege::Result<privilege::BrokerRouteReply>{
+                                  std::unexpected{privilege::Error::unavailable}};
+    const auto final_close = rpc_exchange(socket_path, close);
+    const auto cleaned = final_close.has_value()
+                             ? privilege::decode_broker_route_response(
+                                   *final_close, privilege::BrokerOperation::close)
+                             : privilege::Result<privilege::BrokerRouteReply>{
+                                   std::unexpected{privilege::Error::unavailable}};
+    const auto *const lease = open_reply.has_value()
+                                  ? std::get_if<privilege::BrokerRouteLeaseInfo>(&*open_reply)
+                                  : nullptr;
+    const auto *const scope =
+        launch_reply.has_value() ? std::get_if<privilege::BrokerScopeRef>(&*launch_reply) : nullptr;
+    const auto *const visible =
+        list_reply.has_value() ? std::get_if<privilege::BrokerRouteList>(&*list_reply) : nullptr;
+    const bool unavailable_operations = rpc_status_and_prepare(socket_path);
+    return lease != nullptr && lease->route_id.value == route.id.value &&
+           lease->selected_key.value == route.selected_key.value && scope != nullptr &&
+           scope->route_id.value == route.id.value && visible != nullptr &&
+           visible->leases.size() == 1U && closed.has_value() && second_open.has_value() &&
+           !denied.has_value() && denied.error() == privilege::Error::denied &&
+           cleaned.has_value() && unavailable_operations;
+}
+
+[[nodiscard]] auto rpc_fixture_directory(const char *const directory,
+                                         const privilege::BrokerSocketEndpoint &endpoint,
+                                         const char *const policy_path) -> bool {
+    bool created = false;
+    if (::mkdir(directory, 0700U) == 0) {
+        created = true;
+    } else if (errno != EEXIST) {
+        return false;
+    }
+    if (created && (::chown(directory, 0, endpoint.group) != 0 || ::chmod(directory, 0750U) != 0)) {
+        return false;
+    }
+    struct stat metadata{};
+    if (::lstat(directory, &metadata) != 0 || !S_ISDIR(metadata.st_mode) || metadata.st_uid != 0 ||
+        metadata.st_gid != endpoint.group || (metadata.st_mode & 0777U) != 0750U) {
+        return false;
+    }
+    const bool symlink_planted = ::symlink(policy_path, endpoint.path.c_str()) == 0;
+    const bool socket_symlink_refused =
+        symlink_planted && !privilege::BrokerStatusServer::create(endpoint).has_value();
+    if (symlink_planted) {
+        (void)::unlink(endpoint.path.c_str());
+    }
+    const bool mode_changed = ::chmod(directory, 0770U) == 0;
+    const bool writable_directory_refused =
+        mode_changed && !privilege::BrokerStatusServer::create(endpoint).has_value();
+    return ::chmod(directory, 0750U) == 0 &&
+           check(socket_symlink_refused && writable_directory_refused,
+                 "broker_route_rpc_socket_tamper_refused");
+}
+
+[[nodiscard]] auto rpc_excluded_group_refused(const char *const socket_path) -> bool {
+    const int excluded = ::fork();
+    if (excluded == 0) {
+        Descriptor const outsider{::socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0)};
+        sockaddr_un address{};
+        address.sun_family = AF_UNIX;
+        std::ranges::copy(std::string_view{socket_path}, address.sun_path);
+        // INVARIANT: the fixed socket path fits the zero-initialized sockaddr_un.
+        const auto *const socket_address = reinterpret_cast<const sockaddr *>(&address);
+        const bool rejected = outsider.valid() && ::setgid(65534U) == 0 && ::setuid(1001U) == 0 &&
+                              ::connect(outsider.get(), socket_address, sizeof(address)) != 0 &&
+                              errno == EACCES;
+        _exit(rejected ? 0 : 1);
+    }
+    int excluded_status{};
+    return check(excluded > 0 && ::waitpid(excluded, &excluded_status, 0) == excluded &&
+                     excluded_status == 0,
+                 "broker_route_rpc_unauthorized_group_refused");
+}
+
+[[nodiscard]] auto rpc_takeover_fake_socket(const privilege::BrokerSocketEndpoint &endpoint)
+    -> bool {
+    struct stat metadata{};
+    return ::lstat(endpoint.path.c_str(), &metadata) == 0 && S_ISSOCK(metadata.st_mode) &&
+           metadata.st_uid == endpoint.owner && metadata.st_gid == endpoint.group &&
+           (metadata.st_mode & 0777U) == endpoint.mode && ::unlink(endpoint.path.c_str()) == 0;
+}
+
+[[nodiscard]] auto serve_next_rpc(privilege::BrokerStatusServer &server) -> bool {
+    if (server.has_client()) {
+        const auto previous = server.serve_request();
+        if (previous.has_value() || server.has_client()) {
+            return false;
+        }
+    }
+    for (unsigned int attempt{}; attempt < 64U; ++attempt) {
+        if (!server.accept_client().has_value()) {
+            return false;
+        }
+        const auto handled = server.serve_request();
+        if (handled.has_value()) {
+            return true;
+        }
+        if (server.has_client()) {
+            return false;
+        }
+    }
+    return false;
+}
+
+[[nodiscard]] auto broker_route_rpc_matrix(const privilege::AuthorityInstance &instance,
+                                           const privilege::Route &route) -> bool {
+    constexpr char policy_path[]{"/run/omarchy-privilege-lab/broker-route-policy.json"};
+    constexpr char socket_directory[]{"/run/omarchy-privilege-broker"};
+    constexpr char socket_path[]{"/run/omarchy-privilege-broker/broker.sock"};
+    const auto policy = broker_policy(instance, route, 2U);
+    const group *const wheel = ::getgrnam("wheel");
+    if (!policy.has_value() || wheel == nullptr ||
+        !write_rpc_policy(policy_path, instance, route)) {
+        return false;
+    }
+    const privilege::BrokerSocketEndpoint endpoint{
+        .path = socket_path,
+        .owner = 0,
+        .group = wheel->gr_gid,
+        .mode = 0660U,
+    };
+    if (!rpc_takeover_fake_socket(endpoint)) {
+        return false;
+    }
+    if (!rpc_fixture_directory(socket_directory, endpoint, policy_path)) {
+        return false;
+    }
+    auto server = privilege::BrokerStatusServer::create_with_routes(
+        {.path = socket_path, .owner = 0, .group = wheel->gr_gid, .mode = 0660U}, *policy, instance,
+        policy_path);
+    if (!server.has_value()) {
+        std::cerr << "authority broker route server error=" << static_cast<int>(server.error())
+                  << '\n';
+        return false;
+    }
+    if (!rpc_excluded_group_refused(socket_path)) {
+        return false;
+    }
+    const int child = ::fork();
+    if (child == 0) {
+        _exit(rpc_route_client(socket_path, route) ? 0 : 1);
+    }
+    (void)::alarm(30U);
+    if (child < 0) {
+        return false;
+    }
+    bool served = true;
+    for (unsigned int index{}; index < 9U; ++index) {
+        served = serve_next_rpc(**server) && served;
+        if (!served) {
+            break;
+        }
+        if (index == 4U) {
+            std::ofstream changed{policy_path, std::ios::trunc};
+            changed << "{\n";
+            changed.close();
+            served = served && changed.good();
+        }
+    }
+    int status{};
+    const bool child_exited = served && ::waitpid(child, &status, 0) == child && status == 0;
+    (void)::alarm(0U);
+    (void)::unlink(policy_path);
+    (*server).reset();
+    (void)::rmdir(socket_directory);
+    return check(served && child_exited, "broker_route_rpc_open_launch_and_close") &&
+           check(served && child_exited, "broker_route_rpc_policy_drift_refuses_launch") &&
+           check(served && child_exited, "broker_route_rpc_status_unknown_and_prepare_unavailable");
 }
 
 auto receive_broker_peer(const int listener)
@@ -2557,12 +2918,13 @@ auto run(const std::filesystem::path &image, const std::filesystem::path &enroll
         return 1;
     }
 
-    const bool broker_admission =
-        mode != RunMode::admission ||
-        broker_admission_matrix(*instance, *route, **outcomes, administrator_enrollment);
     const int selected =
         run_selected_mode(mode, **launcher, *instance, **outcomes, *route, held_scope.get(),
                           public_key, death_report_descriptor, death_process_socket);
+    const bool broker_admission =
+        mode != RunMode::admission ||
+        (broker_admission_matrix(*instance, *route, **outcomes, administrator_enrollment) &&
+         broker_route_rpc_matrix(*instance, *route));
     return broker_admission && selected == 0 ? 0 : 1;
 }
 

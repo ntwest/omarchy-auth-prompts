@@ -1,5 +1,6 @@
 #pragma once
 
+#include "broker.hpp"
 #include "types.hpp"
 
 #include <filesystem>
@@ -15,14 +16,17 @@ struct BrokerSocketEndpoint final {
     mode_t mode{};
 };
 
-// This is intentionally a status-only admission boundary. It authenticates each packet with
-// kernel credentials but publishes only Unknown until durable request ownership is available.
+// Status is deliberately ID-only Unknown. Route operations require a verified active authority.
 class BrokerStatusServer final {
   private:
     struct Impl;
 
   public:
     [[nodiscard]] static auto create(const BrokerSocketEndpoint &endpoint)
+        -> Result<std::unique_ptr<BrokerStatusServer>>;
+    [[nodiscard]] static auto create_with_routes(const BrokerSocketEndpoint &endpoint,
+                                                 RootPolicy policy, AuthorityInstance authority,
+                                                 std::filesystem::path policy_path)
         -> Result<std::unique_ptr<BrokerStatusServer>>;
 
     BrokerStatusServer(const BrokerStatusServer &) = delete;

@@ -658,6 +658,9 @@ lab_relay_native_assertions() {
                 broker_invalid_authority_refused broker_second_pending_job_accepted
                 broker_pending_cap_refused broker_fixture_cancels_prepared_request
                 broker_fixture_cancels_second_request broker_terminal_pending_request_retires
+            broker_route_rpc_open_launch_and_close broker_route_rpc_policy_drift_refuses_launch
+            broker_route_rpc_socket_tamper_refused broker_route_rpc_unauthorized_group_refused
+            broker_route_rpc_status_unknown_and_prepare_unavailable
             )
             ;;
         lifecycle-death) checks=(agent_death_has_no_fallback) ;;
@@ -761,9 +764,10 @@ authority() {
     if [[ $one_request == true ]]; then
         install --directory --mode 0700 /var/lib/omarchy-privilege /var/lib/omarchy-privilege/scopes
         install --directory --mode 0700 /etc/omarchy-privilege
-        install --directory --mode 0750 /run/omarchy-privilege
+        install --directory --mode 0700 /run/omarchy-privilege
+        install --directory --mode 0750 /run/omarchy-privilege-broker
         install --directory --mode 0700 /run/omarchy-privilege-lab
-        chown root:wheel /run/omarchy-privilege
+        chown root:wheel /run/omarchy-privilege-broker
         install --directory --mode 0700 /sys/fs/cgroup/omarchy-privilege
         printf 'installed\n' >/etc/omarchy-privilege/installed
         chmod 0600 /etc/omarchy-privilege/installed
@@ -869,13 +873,13 @@ EOF
     printf 'version=1\nsource_tree_sha256=%s\nreview_evidence_sha256=%s\nmapping=/usr/local/libexec/privilege_authority_suite|org.freedesktop.policykit.exec|observe-command\n' "$source_digest" "$review_digest" >"$enrollment"
     printf 'version=1\nuid=0\nuid=1000\n' >"$administrator_enrollment"
     chmod 0600 "$administrator_enrollment"
-    rm -f -- /run/omarchy-privilege/broker.sock
+    rm -f -- /run/omarchy-privilege-broker/broker.sock
     /usr/bin/python3 - <<'PY' >/run/omarchy-privilege-lab/broker.log 2>&1 &
 import grp
 import os
 import socket
 
-path = "/run/omarchy-privilege/broker.sock"
+path = "/run/omarchy-privilege-broker/broker.sock"
 with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as listener:
     listener.bind(path)
     os.chown(path, 0, grp.getgrnam("wheel").gr_gid)
@@ -887,11 +891,11 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as listener:
 PY
     listener_pid=$!
     for _ in {1..400}; do
-        test -S /run/omarchy-privilege/broker.sock && break
+        test -S /run/omarchy-privilege-broker/broker.sock && break
         kill -0 "$listener_pid"
         sleep 0.025
     done
-    test -S /run/omarchy-privilege/broker.sock
+    test -S /run/omarchy-privilege-broker/broker.sock
     if [[ $one_request == true ]]; then authority_one_phase native_started; fi
     local run_mode=run
     if [[ $one_request == true ]]; then run_mode=run-one; fi
@@ -915,7 +919,11 @@ PY
     if ((native_status != 0)); then
         exec 3>&-
         printf 'authority_one_native exit=%s\n' "$native_status" >&2
-        sed -n '1,32p' /run/omarchy-privilege-lab/authority.log >&2
+        if [[ $admission == admission ]]; then
+            tail -n 50 /run/omarchy-privilege-lab/authority.log >&2
+        else
+            sed -n '1,32p' /run/omarchy-privilege-lab/authority.log >&2
+        fi
         if [[ $lifecycle_phase == lifecycle-* ]]; then lifecycle_polkit_start_diagnostics; fi
         kill "$listener_pid" || true
         wait "$listener_pid" || true

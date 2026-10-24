@@ -45,7 +45,7 @@ constexpr std::string_view scope_path{"/var/lib/omarchy-privilege/scopes"};
 constexpr std::string_view cgroup_path{"/sys/fs/cgroup/omarchy-privilege"};
 constexpr std::string_view installed_path{"/etc/omarchy-privilege/installed"};
 constexpr std::string_view mode_path{"/var/lib/omarchy-privilege/mode"};
-constexpr std::string_view broker_path{"/run/omarchy-privilege/broker.sock"};
+constexpr std::string_view broker_path{"/run/omarchy-privilege-broker/broker.sock"};
 
 class Descriptor final {
   public:

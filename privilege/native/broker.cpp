@@ -379,24 +379,44 @@ auto only_fields(const JsonObject &object, const std::initializer_list<std::stri
                              : Result<std::uint64_t>{*number};
 }
 
+[[nodiscard]] auto lowercase_hex_digit(const std::byte byte) -> unsigned int {
+    const auto value = std::to_integer<unsigned char>(byte);
+    if (value >= static_cast<unsigned char>('0') && value <= static_cast<unsigned char>('9')) {
+        return value - static_cast<unsigned char>('0');
+    }
+    if (value >= static_cast<unsigned char>('a') && value <= static_cast<unsigned char>('f')) {
+        return value - static_cast<unsigned char>('a') + 10U;
+    }
+    return 16U;
+}
+
+[[nodiscard]] auto required_hex_identity(const JsonObject &object, const std::string_view name,
+                                         const std::size_t byte_count) -> Result<Bytes> {
+    const auto text = required_string(object, name);
+    if (!text.has_value() || text->size() != byte_count * 2U) {
+        return std::unexpected{Error::invalid_input};
+    }
+    Bytes result;
+    result.reserve(byte_count);
+    for (std::size_t index{}; index < byte_count; ++index) {
+        const unsigned int high = lowercase_hex_digit((*text)[index * 2U]);
+        const unsigned int low = lowercase_hex_digit((*text)[index * 2U + 1U]);
+        if (high > 15U || low > 15U) {
+            return std::unexpected{Error::invalid_input};
+        }
+        result.push_back(static_cast<std::byte>((high << 4U) | low));
+    }
+    return result;
+}
+
 [[nodiscard]] auto parse_route_id(const Bytes &text) -> Result<RouteId> {
     if (text.size() != 32U) {
         return std::unexpected{Error::invalid_input};
     }
     RouteId id;
-    const auto digit = [](const std::byte byte) -> unsigned int {
-        const auto value = std::to_integer<unsigned char>(byte);
-        if (value >= static_cast<unsigned char>('0') && value <= static_cast<unsigned char>('9')) {
-            return value - static_cast<unsigned char>('0');
-        }
-        if (value >= static_cast<unsigned char>('a') && value <= static_cast<unsigned char>('f')) {
-            return value - static_cast<unsigned char>('a') + 10U;
-        }
-        return 16U;
-    };
     for (std::size_t index{}; index < id.value.size(); ++index) {
-        const unsigned int high = digit(text[index * 2U]);
-        const unsigned int low = digit(text[index * 2U + 1U]);
+        const unsigned int high = lowercase_hex_digit(text[index * 2U]);
+        const unsigned int low = lowercase_hex_digit(text[index * 2U + 1U]);
         if (high > 15U || low > 15U) {
             return std::unexpected{Error::invalid_input};
         }
@@ -956,8 +976,8 @@ auto parse_root_policy_document(const ByteView document) -> Result<RootPolicy> {
         return std::unexpected{Error::invalid_input};
     }
     const auto version = required_number(*root, "version");
-    const auto boot = required_string(*root, "boot_identity");
-    const auto profile = required_string(*root, "profile");
+    const auto boot = required_hex_identity(*root, "boot_identity", 32U);
+    const auto profile = required_hex_identity(*root, "profile", 64U);
     const auto generation = required_number(*root, "policy_generation");
     const JsonValue *const limits_value = member(*root, "limits");
     const JsonObject *const limits_object =
