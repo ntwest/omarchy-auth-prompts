@@ -327,11 +327,14 @@ class BlockingPeerClassifier final : public privilege::OriginPreflightPeerClassi
         .pid = 123,
         .start_identity = 456U,
     };
-    const auto accepted = (*state)->claim(*peer, *policy, attestation_for(*issued, caller));
+    const auto signed_origin = attestation_for(*issued, caller);
+    const auto accepted = (*state)->claim(*peer, *policy, signed_origin);
     const auto replay = (*state)->claim(*peer, *policy, attestation_for(*issued, caller));
     return check(issued->target_nonce.value != privilege::Nonce{}.value, "fresh target nonce") &&
            check(accepted.has_value(), "valid attestation claimed") &&
            check(accepted->original_caller.pid == caller.pid, "attested caller retained") &&
+           check(accepted->attestation.signature == signed_origin.signature,
+                 "exact signed POR sidecar retained for v2 challenge binding") &&
            check(!replay.has_value(), "successful attestation is one use") &&
            check(verifier.calls == 1U, "replay does not reverify removed preflight");
 }

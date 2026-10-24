@@ -291,6 +291,7 @@ auto OriginPreflightState::claim(const KernelPeer &peer, const RootPolicy &polic
         .preflight = pending.preflight,
         .original_caller = attestation.requester_caller,
         .requester_broker = pending.requester_broker,
+        .attestation = attestation,
     };
 }
 

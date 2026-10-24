@@ -102,6 +102,8 @@ struct VerifiedOriginPreflight final {
     OriginPreflight preflight;
     ProcessIdentity original_caller;
     MachineIdentity requester_broker;
+    // Retain the exact verified POR and signature for the later POB v2 challenge binding.
+    OriginAttestation attestation;
 };
 
 // Root-internal state only. It neither creates an owned job nor exposes an RPC operation. A
