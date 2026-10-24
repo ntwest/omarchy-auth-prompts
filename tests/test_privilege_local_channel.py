@@ -184,6 +184,35 @@ def test_exchange_closes_control_descriptors_before_rejecting_a_truncated_reply(
         os.close(descriptor)
 
 
+def test_exchange_closes_delivered_descriptors_before_rejecting_truncated_control_data(
+    endpoint: BrokerSocketEndpoint,
+) -> None:
+    descriptors = [os.open(os.devnull, os.O_RDONLY) for _ in range(5)]
+
+    def send_truncated_control(peer: socket.socket) -> None:
+        peer.sendmsg(
+            [b"reply"],
+            [
+                (
+                    socket.SOL_SOCKET,
+                    socket.SCM_RIGHTS,
+                    struct.pack(f"{len(descriptors)}i", *descriptors),
+                ),
+            ],
+        )
+
+    descriptor_count_before = _open_descriptor_count()
+    try:
+        server = _serve_once(endpoint, send_truncated_control)
+        with pytest.raises(LocalBrokerChannelError, match="control data was truncated"):
+            LocalBrokerChannel(endpoint=endpoint).exchange(b"PRPC\x01\x03")
+        server.stop()
+        assert _open_descriptor_count() == descriptor_count_before
+    finally:
+        for descriptor in descriptors:
+            os.close(descriptor)
+
+
 def test_exchange_refuses_late_close_without_retry(endpoint: BrokerSocketEndpoint) -> None:
     server = _serve_once(endpoint, lambda _peer: None)
 
