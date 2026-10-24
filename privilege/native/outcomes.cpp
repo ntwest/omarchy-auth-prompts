@@ -147,7 +147,9 @@ class Descriptor final {
         identity[output++] = static_cast<std::byte>((*high << 4U) | nibble);
         high.reset();
     }
-    if (high.has_value() || output != identity.size()) {
+    if (high.has_value() || output != identity.size() ||
+        !std::ranges::any_of(identity,
+                             [](const std::byte value) { return value != std::byte{}; })) {
         return std::unexpected{Error::unknown_execution_outcome};
     }
     return identity;
@@ -756,6 +758,12 @@ auto OutcomeStore::prune_expired_locked(const std::array<std::byte, 16> &boot_id
     if (!records.has_value()) {
         return std::unexpected{records.error()};
     }
+    std::uint64_t latest_recorded_wall_ns{};
+    for (const ScannedRecord &scanned : *records) {
+        latest_recorded_wall_ns =
+            std::max(latest_recorded_wall_ns, scanned.record.recorded_wall_ns);
+    }
+    const bool cross_boot_clock_safe = clock_synchronized() && wall_ns >= latest_recorded_wall_ns;
     std::size_t retained{};
     bool removed{};
     for (const ScannedRecord &scanned : *records) {
@@ -763,7 +771,7 @@ auto OutcomeStore::prune_expired_locked(const std::array<std::byte, 16> &boot_id
         bool expired{};
         if (record.boot_identity == boot_identity) {
             expired = monotonic_ns >= record.expiry_monotonic_ns;
-        } else if (clock_synchronized() && wall_ns >= record.recorded_wall_ns) {
+        } else if (cross_boot_clock_safe) {
             expired = wall_ns >= record.expiry_wall_ns;
         }
         // A prepared or committed record might still have a live child. The launcher must pass

@@ -180,7 +180,8 @@ auto store_u64(std::array<unsigned char, 79U> &record, const std::size_t offset,
     }
 }
 
-[[nodiscard]] auto force_cross_boot_backward_clock(const std::filesystem::path &path) -> bool {
+template <typename Modifier>
+[[nodiscard]] auto rewrite_v3_record(const std::filesystem::path &path, Modifier modifier) -> bool {
     std::array<unsigned char, 79U> record{};
     std::ifstream input{path, std::ios::binary};
     // INVARIANT: unsigned-char storage has no padding and is a byte-compatible stream buffer.
@@ -189,9 +190,7 @@ auto store_u64(std::array<unsigned char, 79U> &record, const std::size_t offset,
     if (!input || input.peek() != std::char_traits<char>::eof()) {
         return false;
     }
-    record[26U] ^= 1U;
-    store_u64(record, 58U, std::numeric_limits<std::uint64_t>::max() - 1U);
-    store_u64(record, 66U, std::numeric_limits<std::uint64_t>::max());
+    modifier(record);
     std::uint32_t checksum{2'166'136'261U};
     for (std::size_t index{}; index < record.size() - 4U; ++index) {
         checksum ^= record[index];
@@ -206,6 +205,25 @@ auto store_u64(std::array<unsigned char, 79U> &record, const std::size_t offset,
     output.write(reinterpret_cast<const char *>(record.data()),
                  static_cast<std::streamsize>(record.size()));
     return output.good();
+}
+
+[[nodiscard]] auto force_cross_boot_identity(const std::filesystem::path &path) -> bool {
+    return rewrite_v3_record(path,
+                             [](std::array<unsigned char, 79U> &record) { record[26U] ^= 1U; });
+}
+
+[[nodiscard]] auto force_cross_boot_backward_clock(const std::filesystem::path &path) -> bool {
+    return rewrite_v3_record(path, [](std::array<unsigned char, 79U> &record) {
+        record[26U] ^= 1U;
+        store_u64(record, 58U, std::numeric_limits<std::uint64_t>::max() - 1U);
+        store_u64(record, 66U, std::numeric_limits<std::uint64_t>::max());
+    });
+}
+
+[[nodiscard]] auto force_zero_boot_identity(const std::filesystem::path &path) -> bool {
+    return rewrite_v3_record(path, [](std::array<unsigned char, 79U> &record) {
+        std::fill(record.begin() + 26, record.begin() + 42, 0U);
+    });
 }
 
 [[nodiscard]] auto is_guest() -> bool {
@@ -811,6 +829,68 @@ enum class CrashStage { prepared, committed, executed };
            full.error() == privilege::Error::unavailable;
 }
 
+[[nodiscard]] auto zero_boot_identity_case(const std::filesystem::path &root) -> bool {
+    const std::filesystem::path retained_root = root / "zero-boot";
+    if (::mkdir(retained_root.c_str(), 0700) != 0) {
+        return false;
+    }
+    const Cleanup cleanup{retained_root};
+    std::ofstream const nobackup{retained_root / ".nobackup"};
+    const auto id = request(30U);
+    auto store = privilege::OutcomeStore::open(retained_root);
+    if (!store.has_value() || !(*store)->record_prepared(id).has_value() ||
+        !(*store)->cancel(id).has_value()) {
+        return false;
+    }
+    store->reset();
+    if (!force_zero_boot_identity(retained_root / outcome_file_name(id))) {
+        return false;
+    }
+    const auto reopened = privilege::OutcomeStore::open(retained_root);
+    return nobackup && !reopened.has_value() &&
+           reopened.error() == privilege::Error::unknown_execution_outcome;
+}
+
+[[nodiscard]] auto cross_boot_rollback_case(const std::filesystem::path &root) -> bool {
+    const std::filesystem::path retained_root = root / "cross-boot-rollback";
+    if (::mkdir(retained_root.c_str(), 0700) != 0) {
+        return false;
+    }
+    const Cleanup cleanup{retained_root};
+    std::ofstream const nobackup{retained_root / ".nobackup"};
+    const privilege::OutcomeRetentionPolicy policy{
+        .maximum_records = 2U,
+        .retention = std::chrono::milliseconds{1},
+        .verified_boot_identity = std::nullopt,
+    };
+    const auto first = request(31U);
+    const auto second = request(32U);
+    const auto third = request(33U);
+    auto store = privilege::OutcomeStore::open(retained_root, policy);
+    if (!store.has_value() || !(*store)->record_prepared(first).has_value() ||
+        !(*store)->cancel(first).has_value() || !(*store)->record_prepared(second).has_value() ||
+        !(*store)->cancel(second).has_value()) {
+        return false;
+    }
+    store->reset();
+    if (!force_cross_boot_identity(retained_root / outcome_file_name(first)) ||
+        !force_cross_boot_backward_clock(retained_root / outcome_file_name(second))) {
+        return false;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds{5});
+    auto restarted = privilege::OutcomeStore::open(retained_root, policy);
+    if (!restarted.has_value()) {
+        return false;
+    }
+    const auto first_outcome = (*restarted)->query(first);
+    const auto second_outcome = (*restarted)->query(second);
+    const auto full = (*restarted)->record_prepared(third);
+    return nobackup && first_outcome.has_value() && second_outcome.has_value() &&
+           std::holds_alternative<privilege::NotStarted>(first_outcome->outcome) &&
+           std::holds_alternative<privilege::NotStarted>(second_outcome->outcome) &&
+           !full.has_value() && full.error() == privilege::Error::unavailable;
+}
+
 [[nodiscard]] auto test_guest_store() -> bool {
     if (::geteuid() != 0 || !is_guest()) {
         return false;
@@ -829,7 +909,8 @@ enum class CrashStage { prepared, committed, executed };
     std::ofstream const nobackup{root / ".nobackup"};
     if (!nobackup || !lifecycle(root) || !owner_persistence_case(root) || !publication_case() ||
         !inherited_methods_case(root) || !concurrent_stores_case(root) || !retention_case(root) ||
-        !cross_boot_clock_uncertainty_case(root)) {
+        !cross_boot_clock_uncertainty_case(root) || !zero_boot_identity_case(root) ||
+        !cross_boot_rollback_case(root)) {
         std::cerr << "outcome_stage publication failed\n";
         return false;
     }
