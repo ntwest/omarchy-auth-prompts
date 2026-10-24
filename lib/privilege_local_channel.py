@@ -170,6 +170,41 @@ def verify_peer_uid(peer_uid: int, endpoint: BrokerSocketEndpoint) -> None:
         raise LocalBrokerChannelError("broker peer does not have the enrolled UID")
 
 
+def open_verified_broker_socket(
+    endpoint: BrokerSocketEndpoint, *, timeout_seconds: float = _REQUEST_TIMEOUT_SECONDS
+) -> socket.socket:
+    """Open one verified connection to the fixed local root-broker endpoint.
+
+    The caller owns the returned socket and must close it.  This function does
+    not send packets, retry a connection, or accept broker control data.
+    """
+    parent = _open_parent(endpoint)
+    try:
+        _check_socket(parent, endpoint)
+    finally:
+        os.close(parent)
+
+    try:
+        client = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    except OSError as error:
+        raise LocalBrokerChannelError("broker socket exchange failed") from error
+    try:
+        client.settimeout(timeout_seconds)
+        client.connect(os.fspath(endpoint.path))
+        _peer_pid, peer_uid, _peer_gid = struct.unpack(
+            "3i",
+            client.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, _CREDENTIAL_BYTES),
+        )
+        verify_peer_uid(peer_uid, endpoint)
+    except LocalBrokerChannelError:
+        client.close()
+        raise
+    except OSError as error:
+        client.close()
+        raise LocalBrokerChannelError("broker socket exchange failed") from error
+    return client
+
+
 @final
 class LocalBrokerChannel:
     """Open one checked seqpacket connection for one route broker exchange."""
@@ -180,21 +215,8 @@ class LocalBrokerChannel:
     def exchange(self, message: bytes) -> bytes:
         """Send exactly one packet and return exactly one checked reply without retrying."""
         _validate_packet(message, label="outbound")
-        parent = _open_parent(self._endpoint)
         try:
-            _check_socket(parent, self._endpoint)
-        finally:
-            os.close(parent)
-
-        try:
-            with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as client:
-                client.settimeout(_REQUEST_TIMEOUT_SECONDS)
-                client.connect(os.fspath(self._endpoint.path))
-                _peer_pid, peer_uid, _peer_gid = struct.unpack(
-                    "3i",
-                    client.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, _CREDENTIAL_BYTES),
-                )
-                verify_peer_uid(peer_uid, self._endpoint)
+            with open_verified_broker_socket(self._endpoint) as client:
                 sent = client.send(message)
                 if sent != len(message):
                     raise LocalBrokerChannelError("broker accepted only part of the request packet")
