@@ -1,7 +1,7 @@
 #pragma once
 
+#include "protocol.hpp"
 #include "scope.hpp"
-#include "types.hpp"
 
 #include <chrono>
 #include <cstddef>
@@ -242,6 +242,11 @@ struct TargetChallengeSigningRequest final {
     std::filesystem::path private_key;
 };
 
+struct OriginAttestationSigningRequest final {
+    OriginAttestation attestation;
+    std::filesystem::path private_key;
+};
+
 // Signs an exact canonical target challenge using the root-only enrolled broker key. The local
 // broker validates its policy snapshot before invoking the fixed helper. The seat independently
 // verifies the signature against the enrolled target broker public key; a wrong private key can
@@ -249,6 +254,12 @@ struct TargetChallengeSigningRequest final {
 [[nodiscard]] auto sign_target_challenge(const RootPolicy &policy,
                                          const TargetChallengeSigningRequest &request)
     -> Result<SignedChallenge>;
+
+// The requester broker signs only a canonical POR record under the separate origin namespace.
+// This function does not open a route, create an owned job, or expose a public RPC operation.
+[[nodiscard]] auto sign_origin_attestation(const RootPolicy &policy,
+                                           const OriginAttestationSigningRequest &request)
+    -> Result<OriginAttestation>;
 
 // Encodes the unframed POR\x01 record authenticated by the requester broker. This is pure so
 // protocol fixtures can verify the broker's signed bytes without loading a key or checking route

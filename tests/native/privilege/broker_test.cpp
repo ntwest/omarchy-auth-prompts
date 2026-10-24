@@ -1141,6 +1141,59 @@ auto wait_for_child(const int child) -> void {
                  "selected key outside enrollment refused before signer");
 }
 
+[[nodiscard]] auto origin_attestation_signing_is_policy_bound() -> bool {
+    const auto policy = privilege::RootPolicy::create(configuration());
+    if (!policy.has_value()) {
+        return check(false, "policy for origin attestation signing");
+    }
+    const privilege::RouteEnrollment *const route = policy->find_route(route_id(std::byte{0x01}));
+    if (route == nullptr) {
+        return check(false, "route for origin attestation signing");
+    }
+    const auto challenge = challenge_for(*route);
+    const auto digest = privilege::invocation_digest(challenge.invocation);
+    if (!digest.has_value()) {
+        return check(false, "origin invocation digest");
+    }
+    const privilege::OriginAttestationSigningRequest request{
+        .attestation =
+            {
+                .route_id = route->route.id,
+                .request_id = challenge.request_id,
+                .target_nonce = challenge.nonce,
+                .requester_caller = challenge.caller,
+                .invocation_digest = *digest,
+                .requester_broker = route->requester_broker,
+                .signature = {},
+            },
+        .private_key = "/var/lib/omarchy-privilege/requester-broker",
+    };
+    auto wrong_route = request;
+    wrong_route.attestation.route_id = route_id(std::byte{0x7f});
+    auto zero_request = request;
+    zero_request.attestation.request_id.value = {};
+    auto zero_nonce = request;
+    zero_nonce.attestation.target_nonce.value = {};
+    auto wrong_digest = request;
+    wrong_digest.attestation.invocation_digest.value.pop_back();
+    auto wrong_caller = request;
+    wrong_caller.attestation.requester_caller.uid = 1'001U;
+    auto wrong_key = request;
+    wrong_key.attestation.requester_broker = identity("untrusted-broker");
+    return check(!privilege::sign_origin_attestation(*policy, wrong_route).has_value(),
+                 "origin route outside enrollment refused before signer") &&
+           check(!privilege::sign_origin_attestation(*policy, zero_request).has_value(),
+                 "origin zero request ID refused before signer") &&
+           check(!privilege::sign_origin_attestation(*policy, zero_nonce).has_value(),
+                 "origin zero target nonce refused before signer") &&
+           check(!privilege::sign_origin_attestation(*policy, wrong_digest).has_value(),
+                 "origin malformed invocation digest refused before signer") &&
+           check(!privilege::sign_origin_attestation(*policy, wrong_caller).has_value(),
+                 "origin caller outside enrollment refused before signer") &&
+           check(!privilege::sign_origin_attestation(*policy, wrong_key).has_value(),
+                 "origin requester broker outside enrollment refused before signer");
+}
+
 [[nodiscard]] auto
 matches_signed_challenge(const privilege::Result<privilege::SignedChallenge> &signed_challenge,
                          const privilege::Result<privilege::Bytes> &expected,
@@ -1155,6 +1208,45 @@ matches_signed_challenge(const privilege::Result<privilege::SignedChallenge> &si
            std::ranges::equal(signature.first(prefix.size()), prefix) &&
            std::ranges::equal(signature.subspan(prefix.size()), *expected) &&
            signed_challenge->signer.pinned_key == signer.pinned_key;
+}
+
+[[nodiscard]] auto
+origin_signer_matches_fixture(const privilege::Result<privilege::RootPolicy> &policy,
+                              const privilege::RouteEnrollment *route) -> bool {
+    if (!policy.has_value() || route == nullptr) {
+        return false;
+    }
+    const auto challenge = challenge_for(*route);
+    const auto digest = privilege::invocation_digest(challenge.invocation);
+    if (!digest.has_value()) {
+        return false;
+    }
+    const privilege::OriginAttestation origin{
+        .route_id = route->route.id,
+        .request_id = challenge.request_id,
+        .target_nonce = challenge.nonce,
+        .requester_caller = challenge.caller,
+        .invocation_digest = *digest,
+        .requester_broker = route->requester_broker,
+        .signature = {},
+    };
+    const auto signed_origin = privilege::sign_origin_attestation(
+        *policy, privilege::OriginAttestationSigningRequest{
+                     .attestation = origin,
+                     .private_key = "/var/lib/omarchy-privilege/target-broker",
+                 });
+    const auto record = privilege::encode_origin_attestation_record(origin);
+    const privilege::Bytes prefix = bytes("fixture-origin-signature:");
+    if (!signed_origin.has_value() || !record.has_value() ||
+        signed_origin->signature.size() != prefix.size() + record->size()) {
+        return false;
+    }
+    return std::ranges::equal(std::span{signed_origin->signature}.first(prefix.size()), prefix) &&
+           std::ranges::equal(std::span{signed_origin->signature}.subspan(prefix.size()),
+                              *record) &&
+           privilege::verify_origin_attestation(*signed_origin, *route, origin.target_nonce,
+                                                *digest)
+               .has_value();
 }
 
 [[nodiscard]] auto target_challenge_signer_isolated_fixture() -> bool {
@@ -1175,15 +1267,25 @@ matches_signed_challenge(const privilege::Result<privilege::SignedChallenge> &si
             std::filesystem::create_directories("/var/lib/omarchy-privilege", error) && !error;
         constexpr std::string_view helper =
             "#!/bin/sh\n"
-            "[ \"$1\" = --purpose ] && [ \"$2\" = challenge ] && [ \"$3\" = --key ] || exit 64\n"
+            "[ \"$1\" = --purpose ] && [ \"$3\" = --key ] || exit 64\n"
             "[ \"$4\" = /var/lib/omarchy-privilege/target-broker ] || exit 64\n"
-            "printf fixture-signature:; /bin/cat\n";
+            "case \"$2\" in challenge|origin) ;; *) exit 64 ;; esac\n"
+            "printf fixture-$2-signature:; /bin/cat\n";
         constexpr std::string_view verifier =
             "#!/bin/python3\n"
             "import sys\n"
             "request = sys.stdin.buffer.read()\n"
-            "if not request.startswith(b'PVRQ\\x01\\x01'):\n"
+            "if not request.startswith(b'PVRQ\\x01') or request[5] not in (1, 2):\n"
             "    sys.exit(64)\n"
+            "purpose = b'challenge' if request[5] == 1 else b'origin'\n"
+            "expected_key = bytes.fromhex(\n"
+            "    "
+            "'0000000b7373682d65643235353139000000202122232425262728292a2b2c2d2e2f30313233343536373"
+            "8393a3b3c3d3e3f40' if request[5] == 1 else\n"
+            "    "
+            "'0000000b7373682d65643235353139000000200102030405060708090a0b0c0d0e0f10111213141516171"
+            "8191a"
+            "1b1c1d1e1f20')\n"
             "offset = 6\n"
             "def field():\n"
             "    global offset\n"
@@ -1199,12 +1301,11 @@ matches_signed_challenge(const privilege::Result<privilege::SignedChallenge> &si
             "key = field()\n"
             "record = field()\n"
             "signature = field()\n"
-            "if offset != len(request) or key != bytes.fromhex("
-            "'0000000b7373682d65643235353139000000202122232425262728292a2b2c2d2e2f30313233343536373"
-            "8393a3b3c3d3e3f40') or "
-            "signature != b'fixture-signature:' + record:\n"
+            "if offset != len(request) or key != expected_key or "
+            "signature != b'fixture-' + purpose + b'-signature:' + record:\n"
             "    sys.exit(64)\n"
-            "sys.stdout.buffer.write(b'PVFY\\x01\\x01' + len(key).to_bytes(4, 'big') + key + "
+            "sys.stdout.buffer.write(b'PVFY\\x01' + bytes([request[5]]) + len(key).to_bytes(4, "
+            "'big') + key + "
             "len(record).to_bytes(4, 'big') + record)\n";
         const bool files =
             directories && write_text_file("/var/lib/omarchy-privilege/target-broker", "fixture") &&
@@ -1229,10 +1330,11 @@ matches_signed_challenge(const privilege::Result<privilege::SignedChallenge> &si
                                   ? privilege::encode_challenge(challenge_for(*route))
                                   : privilege::Result<privilege::Bytes>{
                                         std::unexpected{privilege::Error::unavailable}};
-        const privilege::Bytes prefix = bytes("fixture-signature:");
         const bool exact_frame =
             route != nullptr &&
-            matches_signed_challenge(signed_challenge, expected, prefix, route->target_broker);
+            matches_signed_challenge(signed_challenge, expected,
+                                     bytes("fixture-challenge-signature:"), route->target_broker);
+        const bool exact_origin = origin_signer_matches_fixture(policy, route);
         bool boot_identity_refused{};
         if (route != nullptr) {
             auto stale_boot = challenge_for(*route);
@@ -1260,7 +1362,10 @@ matches_signed_challenge(const privilege::Result<privilege::SignedChallenge> &si
                       })
                 : privilege::Result<privilege::SignedChallenge>{
                       std::unexpected{privilege::Error::unavailable}};
-        _exit(files && exact_frame && boot_identity_refused && !wrong_signer.has_value() ? 0 : 1);
+        _exit(files && exact_frame && exact_origin && boot_identity_refused &&
+                      !wrong_signer.has_value()
+                  ? 0
+                  : 1);
     }
     int status{};
     const bool waited = child > 0 && ::waitpid(child, &status, 0) == child;
@@ -1298,6 +1403,7 @@ auto main() -> int {
                    broker_scope_launch_refuses_without_root_scope_environment() &&
                    internal_prepare_refuses_unverified_local_caller() &&
                    target_challenge_signing_is_policy_bound() &&
+                   origin_attestation_signing_is_policy_bound() &&
                    target_challenge_signer_isolated_fixture()
                ? 0
                : 1;

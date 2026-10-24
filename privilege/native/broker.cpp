@@ -733,11 +733,15 @@ template <std::size_t Size>
 }
 
 [[nodiscard]] auto invoke_broker_signer(const std::filesystem::path &private_key,
-                                        const ByteView frame) -> Result<Bytes> {
+                                        const ByteView frame, const SignedPurpose purpose)
+    -> Result<Bytes> {
     constexpr char helper[] = "/usr/libexec/omarchy-privilege/privilege-broker-sign";
     constexpr auto signing_timeout = std::chrono::seconds{5};
+    const char *const purpose_text = purpose == SignedPurpose::origin      ? "origin"
+                                     : purpose == SignedPurpose::challenge ? "challenge"
+                                                                           : nullptr;
     if (::geteuid() != 0 || !secure_root_file(helper, false) ||
-        !secure_root_file(private_key, true)) {
+        !secure_root_file(private_key, true) || purpose_text == nullptr) {
         return std::unexpected{Error::denied};
     }
     const auto deadline = MonotonicClock::now() + signing_timeout;
@@ -753,11 +757,11 @@ template <std::size_t Size>
     }
     char executable[] = "/usr/libexec/omarchy-privilege/privilege-broker-sign";
     char purpose_option[] = "--purpose";
-    char purpose[] = "challenge";
     char key_option[] = "--key";
     std::string key_path = private_key.string();
+    std::string purpose_argument{purpose_text};
     char *const arguments[]{
-        executable, purpose_option, purpose, key_option, key_path.data(), nullptr,
+        executable, purpose_option, purpose_argument.data(), key_option, key_path.data(), nullptr,
     };
     char *const environment[]{nullptr};
     std::array<int, 1> child_pidfd_storage{-1};
@@ -1137,7 +1141,8 @@ auto sign_target_challenge(const RootPolicy &policy, const TargetChallengeSignin
     if (!frame.has_value()) {
         return std::unexpected{frame.error()};
     }
-    const auto signature = invoke_broker_signer(request.private_key, *frame);
+    const auto signature =
+        invoke_broker_signer(request.private_key, *frame, SignedPurpose::challenge);
     if (!signature.has_value()) {
         return std::unexpected{signature.error()};
     }
@@ -1152,6 +1157,43 @@ auto sign_target_challenge(const RootPolicy &policy, const TargetChallengeSignin
         .signature = *signature,
         .signer = enrollment->target_broker,
     };
+}
+
+auto sign_origin_attestation(const RootPolicy &policy,
+                             const OriginAttestationSigningRequest &request)
+    -> Result<OriginAttestation> {
+    const RouteEnrollment *const enrollment = policy.find_route(request.attestation.route_id);
+    if (enrollment == nullptr ||
+        request.attestation.requester_broker.pinned_key !=
+            enrollment->requester_broker.pinned_key ||
+        request.attestation.requester_caller.uid == 0U ||
+        request.attestation.requester_caller.pid <= 0 ||
+        request.attestation.requester_caller.start_identity == 0U ||
+        std::ranges::find(enrollment->caller_uids, request.attestation.requester_caller.uid) ==
+            enrollment->caller_uids.end() ||
+        request.attestation.invocation_digest.value.size() != 32U ||
+        all_zero(request.attestation.request_id.value) ||
+        all_zero(request.attestation.target_nonce.value) ||
+        !request.attestation.signature.empty()) {
+        return std::unexpected{Error::denied};
+    }
+    const auto record = encode_origin_attestation_record(request.attestation);
+    if (!record.has_value()) {
+        return std::unexpected{record.error()};
+    }
+    const auto signature =
+        invoke_broker_signer(request.private_key, *record, SignedPurpose::origin);
+    if (!signature.has_value()) {
+        return std::unexpected{signature.error()};
+    }
+    const auto verified = verify_broker_signature(enrollment->requester_broker.pinned_key, *record,
+                                                  *signature, SignedPurpose::origin);
+    if (!verified.has_value()) {
+        return std::unexpected{verified.error()};
+    }
+    OriginAttestation signed_attestation = request.attestation;
+    signed_attestation.signature = *signature;
+    return signed_attestation;
 }
 
 auto encode_origin_attestation_record(const OriginAttestation &attestation) -> Result<Bytes> {

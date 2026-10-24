@@ -198,6 +198,25 @@ auto main() -> int {
         empty_decoded->invocation.argv != empty_argument.invocation.argv) {
         return 1;
     }
+    constexpr std::string_view invocation_digest_golden{
+        "5a1b74b836bce0492478c71b105ca5a0783cd1999a7efcb8fcdbd71b5e1740b5"};
+    const auto invocation_digest = privilege::invocation_digest(original.invocation);
+    if (!invocation_digest.has_value() ||
+        hex(invocation_digest->value) != invocation_digest_golden) {
+        return 1;
+    }
+    auto changed_invocation = original.invocation;
+    changed_invocation.output_recipient.uid = 1'001U;
+    const auto changed_invocation_digest = privilege::invocation_digest(changed_invocation);
+    if (!changed_invocation_digest.has_value() ||
+        changed_invocation_digest->value == invocation_digest->value) {
+        return 1;
+    }
+    auto malformed_invocation = original.invocation;
+    malformed_invocation.executable.path.clear();
+    if (privilege::invocation_digest(malformed_invocation).has_value()) {
+        return 1;
+    }
 
     privilege::ApprovalRecord approval{};
     approval.protocol_version = 1U;

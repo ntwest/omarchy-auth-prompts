@@ -23,6 +23,12 @@ constexpr std::array approval_magic{
     std::byte{'P'},
     std::byte{0x01},
 };
+constexpr std::array invocation_magic{
+    std::byte{'P'},
+    std::byte{'I'},
+    std::byte{'V'},
+    std::byte{0x01},
+};
 
 class Reader final {
   public:
@@ -143,23 +149,8 @@ void append_u64(Bytes &output, std::uint64_t value) {
     return false;
 }
 
-[[nodiscard]] auto challenge_is_valid(const Challenge &challenge) -> bool {
-    if (challenge.protocol_version != version || !purpose_is_valid(challenge.purpose) ||
-        challenge.caller.pid <= 0 || challenge.approval_deadline.count() < 0) {
-        return false;
-    }
-    const auto deadline = static_cast<std::uint64_t>(challenge.approval_deadline.count());
-    if (deadline > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) {
-        return false;
-    }
-    const auto &invocation = challenge.invocation;
+[[nodiscard]] auto invocation_is_valid(const Invocation &invocation) -> bool {
     if (invocation.argv.empty() || invocation.argv.size() > Limits::maximum_arguments ||
-        !field_is_valid(challenge.broker_boot_identity.value) ||
-        !field_is_valid(challenge.requester.pinned_key) ||
-        !field_is_valid(challenge.target.pinned_key) ||
-        !field_is_valid(challenge.seat.pinned_key) ||
-        !field_is_valid(challenge.selected_key.value) ||
-        !field_is_valid(challenge.administrator_policy.digest) ||
         !field_is_valid(invocation.executable.path) ||
         !field_is_valid(invocation.executable.file_identity) ||
         !field_is_valid(invocation.working_directory) ||
@@ -179,6 +170,22 @@ void append_u64(Bytes &output, std::uint64_t value) {
         }
     }
     return true;
+}
+
+[[nodiscard]] auto challenge_is_valid(const Challenge &challenge) -> bool {
+    if (challenge.protocol_version != version || !purpose_is_valid(challenge.purpose) ||
+        challenge.caller.pid <= 0 || challenge.approval_deadline.count() < 0) {
+        return false;
+    }
+    const auto deadline = static_cast<std::uint64_t>(challenge.approval_deadline.count());
+    return deadline <= static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()) &&
+           field_is_valid(challenge.broker_boot_identity.value) &&
+           field_is_valid(challenge.requester.pinned_key) &&
+           field_is_valid(challenge.target.pinned_key) &&
+           field_is_valid(challenge.seat.pinned_key) &&
+           field_is_valid(challenge.selected_key.value) &&
+           field_is_valid(challenge.administrator_policy.digest) &&
+           invocation_is_valid(challenge.invocation);
 }
 
 void append_view(Bytes &output, ByteView value) {
@@ -468,6 +475,42 @@ auto approval_record_for_challenge(const Challenge &challenge) -> Result<Approva
         record.challenge_digest.value.push_back(static_cast<std::byte>(digest[index]));
     }
     return record;
+}
+
+auto invocation_digest(const Invocation &invocation) -> Result<ChallengeDigest> {
+    if (!invocation_is_valid(invocation)) {
+        return std::unexpected{Error::invalid_input};
+    }
+    Bytes record;
+    record.reserve(Limits::maximum_frame_bytes);
+    append_view(record, ByteView{invocation_magic});
+    append_u32(record, static_cast<std::uint32_t>(invocation.argv.size()));
+    for (const Bytes &argument : invocation.argv) {
+        append_field(record, argument);
+    }
+    append_field(record, invocation.executable.path);
+    append_field(record, invocation.executable.file_identity);
+    append_field(record, invocation.working_directory);
+    append_field(record, invocation.environment_policy.digest);
+    append_u8(record, static_cast<std::uint8_t>(invocation.stdin_policy));
+    append_field(record, invocation.output_recipient.machine.pinned_key);
+    append_u32(record, invocation.output_recipient.uid);
+    if (record.size() > Limits::maximum_frame_bytes) {
+        return std::unexpected{Error::invalid_input};
+    }
+    std::array<unsigned char, EVP_MAX_MD_SIZE> digest{};
+    unsigned int digest_size{};
+    if (EVP_Digest(record.data(), record.size(), digest.data(), &digest_size, EVP_sha256(),
+                   nullptr) != 1 ||
+        digest_size != 32U) {
+        return std::unexpected{Error::unavailable};
+    }
+    ChallengeDigest result{};
+    result.value.reserve(digest_size);
+    for (std::size_t index{}; index < digest_size; ++index) {
+        result.value.push_back(static_cast<std::byte>(digest[index]));
+    }
+    return result;
 }
 
 } // namespace omarchy::privilege
