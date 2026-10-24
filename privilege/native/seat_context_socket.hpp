@@ -61,8 +61,10 @@ class SeatContextSocket final {
     [[nodiscard]] static auto create(UserId expected_popup_uid, SeatPopupAdmissionService &service)
         -> Result<std::unique_ptr<SeatContextSocket>>;
 
-    // Handles at most one connected verifier. A caller must arrange readiness polling; this
-    // inactive component neither starts a daemon nor opens PIN input.
+    // Handles at most one connected verifier. It waits at most one second for that verifier's
+    // packet. A refused or timed-out connection is handled locally and leaves the listener open
+    // for the next call. A caller must arrange listener readiness polling. This inactive
+    // component never starts a daemon or opens PIN input.
     [[nodiscard]] auto serve_once() -> Result<void>;
 
   private:

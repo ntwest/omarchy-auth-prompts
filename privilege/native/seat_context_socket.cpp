@@ -20,6 +20,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <sys/poll.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -48,6 +49,7 @@ constexpr std::size_t maximum_request_key_bytes{64U};
 constexpr std::size_t maximum_machine_identity_bytes{512U};
 constexpr std::size_t maximum_socket_address_bytes{108U};
 constexpr std::size_t fingerprint_bytes{50U};
+constexpr int context_packet_wait_milliseconds{1'000};
 
 class Descriptor final {
   public:
@@ -344,7 +346,26 @@ class Reader final {
     };
 }
 
+[[nodiscard]] auto wait_for_packet(const int descriptor) -> Result<void> {
+    pollfd poll_descriptor{.fd = descriptor, .events = POLLIN, .revents = 0};
+    const int waited = ::poll(&poll_descriptor, 1U, context_packet_wait_milliseconds);
+    if (waited == 0) {
+        return std::unexpected{Error::expired};
+    }
+    if (waited < 0) {
+        return std::unexpected{Error::unavailable};
+    }
+    if (std::bit_and<short>{}(poll_descriptor.revents, POLLIN) == 0) {
+        return std::unexpected{Error::unavailable};
+    }
+    return {};
+}
+
 [[nodiscard]] auto receive_packet(const int descriptor) -> Result<Bytes> {
+    const auto ready = wait_for_packet(descriptor);
+    if (!ready.has_value()) {
+        return std::unexpected{ready.error()};
+    }
     std::array<std::byte, Limits::maximum_frame_bytes + 1U> packet{};
     iovec payload{.iov_base = packet.data(), .iov_len = packet.size()};
     msghdr message{};
@@ -641,8 +662,14 @@ auto SeatContextSocket::serve_once() -> Result<void> {
     };
     // The helper compares the complete listener address returned by the service and the immutable
     // PUA, then compares these root process facts before replying.
-    return detail::serve_verifier_context_connection_for_test(
+    const auto handled = detail::serve_verifier_context_connection_for_test(
         peer.get(), impl_->expected_popup_uid_, server_identity, lookup);
+    if (!handled.has_value()) {
+        // The accepted packet was refused or unavailable. It is not a listener failure, so a
+        // composed server loop can continue accepting later verifier connections.
+        return {};
+    }
+    return {};
 }
 
 } // namespace omarchy::privilege

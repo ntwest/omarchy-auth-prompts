@@ -3,12 +3,15 @@
 #include "types.hpp"
 
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <iostream>
 #include <limits>
+#include <optional>
 #include <span>
 #include <string_view>
 #include <sys/socket.h>
+#include <thread>
 #include <unistd.h>
 #include <utility>
 
@@ -163,13 +166,13 @@ class Lookup final : public privilege::detail::VerifierContextLookup {
     const privilege::Bytes card = bytes("PUC\x01record");
     const auto packet = privilege::encode_verifier_context_request(
         {.admission_record = admission, .signature = signature, .card_record = card});
-    const auto sent = packet.has_value() ? ::send(pair[0], packet->data(), packet->size(), 0) : -1;
-    if (!packet.has_value() || !std::cmp_equal(sent, packet->size())) {
+    if (!packet.has_value()) {
         (void)::close(pair[0]);
         (void)::close(pair[1]);
-        return check(false, "context request sends");
+        return check(false, "context request encodes");
     }
     const auto uid = ::getuid();
+    const auto expected_uid = static_cast<privilege::UserId>(uid);
     Lookup lookup;
     const privilege::RootPopupReplyIdentity server_identity{
         .abstract_socket_address = lookup.value.reply_receiver.abstract_socket_address,
@@ -178,13 +181,23 @@ class Lookup final : public privilege::detail::VerifierContextLookup {
         .start_identity = 1U,
     };
     lookup.value.reply_receiver = server_identity;
-    const auto handled = privilege::detail::serve_verifier_context_connection_for_test(
-        pair[1], static_cast<privilege::UserId>(uid), server_identity, lookup);
+    std::optional<privilege::Result<void>> handled;
+    std::thread server{
+        [server_descriptor = pair[1], expected_uid, server_identity, &lookup, &handled] {
+            handled = privilege::detail::serve_verifier_context_connection_for_test(
+                server_descriptor, expected_uid, server_identity, lookup);
+        }};
+    // The SOCK_SEQPACKET endpoints are already connected. This lets the root side accept first
+    // and wait for a later first packet rather than rejecting an EAGAIN receive.
+    std::this_thread::sleep_for(std::chrono::milliseconds{10});
+    const auto sent = ::send(pair[0], packet->data(), packet->size(), 0);
+    server.join();
     std::array<std::byte, privilege::Limits::maximum_frame_bytes + 1U> response{};
     const auto count = ::recv(pair[0], response.data(), response.size(), MSG_DONTWAIT);
     const bool closed_first = ::close(pair[0]) == 0;
     const bool closed_second = ::close(pair[1]) == 0;
-    return check(handled.has_value(), "actual kernel peer is accepted") &&
+    return check(std::cmp_equal(sent, packet->size()), "context request sends") &&
+           check(handled.has_value() && handled->has_value(), "actual kernel peer is accepted") &&
            check(lookup.calls == 1U, "one service lookup") &&
            check(lookup.seen_admission == admission && lookup.seen_signature == signature &&
                      lookup.seen_card == card,
