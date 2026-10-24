@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import json
 import os
 import re
+import shutil
 import subprocess
 import tempfile
 from dataclasses import dataclass
@@ -822,3 +824,466 @@ class PrivilegeVM:
         if _SUITE.fullmatch(name) is None or name not in _SUITE_CHECKS:
             raise ValidationError("guest suite name is invalid")
         return _read_report(self._transport.run_suite(name), name)
+
+
+@dataclass(frozen=True, slots=True)
+class ProofSuiteInputs:
+    """The current source, seed, and stage mapping for one guest suite."""
+
+    suite: str
+    source_paths: tuple[str, ...]
+    seed_paths: tuple[str, ...]
+    stage_pairs: tuple[tuple[str, str], ...]
+
+
+@dataclass(frozen=True, slots=True)
+class SuiteSnapshot:
+    """Verified public facts from one source-bound guest run."""
+
+    suite: str
+    checks: tuple[str, ...]
+    report_sha256: str
+    source_manifest_sha256: str
+    seed_manifest_sha256: str
+    seed_iso_sha256: str
+
+
+def _safe_manifest_name(name: str) -> bool:
+    return (
+        name != ""
+        and not name.startswith("/")
+        and all(part not in ("", ".", "..") for part in name.split("/"))
+        and re.fullmatch(r"[A-Za-z0-9_./-]+", name) is not None
+    )
+
+
+def _manifest_entries(path: Path, names: tuple[str, ...], label: str) -> dict[str, str]:
+    if not _is_regular_file(path):
+        raise ValidationError(f"{label} manifest is missing")
+    if len(names) == 0 or len(set(names)) != len(names) or not all(map(_safe_manifest_name, names)):
+        raise ValidationError(f"{label} paths are invalid")
+    try:
+        lines = path.read_text(encoding="ascii").splitlines()
+    except (OSError, UnicodeError) as exc:
+        raise ValidationError(f"{label} manifest cannot be read") from exc
+    if len(lines) != len(names):
+        raise ValidationError(f"{label} manifest has invalid paths")
+    entries: dict[str, str] = {}
+    for line, name in zip(lines, names, strict=True):
+        match = re.fullmatch(r"([0-9a-f]{64})  ([A-Za-z0-9_./-]+)", line)
+        if match is None or match.group(2) != name:
+            raise ValidationError(f"{label} manifest has invalid paths")
+        entries[name] = match.group(1)
+    return entries
+
+
+def _guest_records(path: Path) -> list[tuple[str, str]]:
+    if not _is_regular_file(path):
+        raise ValidationError("guest serial is missing")
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError as exc:
+        raise ValidationError("guest serial cannot be read") from exc
+    records: list[tuple[str, str]] = []
+    prefix = re.compile(
+        r"^\[[ \t]*[0-9]+\.[0-9]+\] omarchy-privilege-lab-guest\[([0-9]+)\]: "
+        r"OMARCHY_PRIVILEGE_LAB (.+)$"
+    )
+    for line in lines:
+        match = prefix.fullmatch(line)
+        if match is not None:
+            records.append((match.group(1), match.group(2)))
+    return records
+
+
+def _verify_guest_records(path: Path, suite: str, checks: tuple[str, ...],
+                          source_hash: str, seed_hash: str) -> None:
+    records = _guest_records(path)
+    beginnings = [pid for pid, item in records if item == "proof_seed begin"]
+    boots = 2 if suite == "policy" else 1
+    if len(beginnings) != boots or len(set(beginnings)) != boots:
+        raise ValidationError("guest boot attestation is missing or duplicated")
+    selected = [item for pid, item in records if pid in beginnings]
+    prefix = suite.replace("-", "_")
+    expected = {
+        f"{prefix}_source_manifest_sha256={source_hash}": boots,
+        f"{prefix}_seed_manifest_sha256={seed_hash}": boots,
+        f"{prefix}_seed_installed_verified": boots if suite == "policy" else 1,
+        f"{suite} passed": 1,
+    }
+    if suite != "policy":
+        expected[f"{prefix}_seed_installed_reverified"] = 1
+        expected["native_assertion_relay_begin"] = 2 if suite == "scope" else 1
+        expected.update({f"native_assertion {check} passed": 1 for check in checks})
+    if any(selected.count(item) != count for item, count in expected.items()):
+        raise ValidationError("guest installed or native attestation is incomplete")
+    if suite != "policy":
+        native = [item for item in selected if item.startswith("native_assertion ")]
+        if set(native) != {f"native_assertion {check} passed" for check in checks}:
+            raise ValidationError("guest native assertion set is invalid")
+
+
+def _verify_iso_files(iso: Path, expected: Mapping[str, str]) -> None:
+    if not _is_regular_file(iso):
+        raise ValidationError("seed ISO is missing")
+    with tempfile.TemporaryDirectory(prefix="proof-iso-", dir=iso.parent) as temporary:
+        for name, digest in expected.items():
+            destination = Path(temporary) / name.replace("/", "_")
+            try:
+                result = subprocess.run(
+                    ["xorriso", "-osirrox", "on", "-indev", str(iso),
+                     "-extract", f"/{name}", str(destination)],
+                    capture_output=True, check=False, timeout=30,
+                )
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                raise ValidationError("seed ISO extraction is unavailable") from exc
+            if result.returncode != 0 or not _is_regular_file(destination) or _digest(destination) != digest:
+                raise ValidationError(f"seed ISO differs from frozen seed: {name}")
+
+
+def validate_suite_snapshot(repository: Path, inputs: ProofSuiteInputs) -> SuiteSnapshot:
+    """Recheck one saved guest run against current source, ISO, and guest attestations."""
+    suite = inputs.suite
+    if suite not in _SUITE_CHECKS or suite in ("bootstrap", "crypto", "authority"):
+        raise ValidationError("suite has no composite snapshot contract")
+    reports = repository / ".privilege-build/reports"
+    report_path = reports / f"{suite}.json"
+    report = _read_report(report_path, suite)
+    if not report.passed or not all(report.checks.values()):
+        raise ValidationError("guest report did not pass every check")
+    source_manifest = reports / f"{suite}-inputs.sha256"
+    seed_manifest = reports / f"{suite}-seed.sha256"
+    source_hash = _digest(source_manifest) if _is_regular_file(source_manifest) else ""
+    seed_hash = _digest(seed_manifest) if _is_regular_file(seed_manifest) else ""
+    prefix = suite.replace("-", "_")
+    if report.evidence[f"{prefix}_source_manifest_sha256"] != source_hash:
+        raise ValidationError("source manifest hash differs from guest report")
+    if report.evidence[f"{prefix}_seed_manifest_sha256"] != seed_hash:
+        raise ValidationError("seed manifest hash differs from guest report")
+    source_entries = _manifest_entries(source_manifest, inputs.source_paths, "source")
+    seed_entries = _manifest_entries(seed_manifest, inputs.seed_paths, "seed")
+    for name, digest in source_entries.items():
+        path = repository / name
+        if not _is_regular_file(path) or _digest(path) != digest:
+            raise ValidationError(f"current source differs from frozen source: {name}")
+    guest_source = source_entries.get("privilege/lab/guest-run.sh")
+    if guest_source is None or report.evidence["guest_source_sha256"] != guest_source:
+        raise ValidationError("guest source differs from frozen source")
+    if len(inputs.stage_pairs) != len(seed_entries) or {staged for _, staged in inputs.stage_pairs} != set(seed_entries):
+        raise ValidationError("stage mapping does not cover exact seed paths")
+    for original, staged in inputs.stage_pairs:
+        if source_entries.get(original) != seed_entries[staged]:
+            raise ValidationError(f"staged source differs from frozen source: {staged}")
+    iso = repository / ".privilege-build/seed" / f"{suite}.iso"
+    iso_hash = _digest(iso) if _is_regular_file(iso) else ""
+    if report.evidence[f"{prefix}_seed_iso_sha256"] != iso_hash:
+        raise ValidationError("seed ISO hash differs from guest report")
+    iso_entries = dict(seed_entries)
+    iso_entries[f"{suite}-source.sha256"] = source_hash
+    iso_entries[f"{suite}-seed.sha256"] = seed_hash
+    _verify_iso_files(iso, iso_entries)
+    _verify_guest_records(
+        repository / ".privilege-build/serial" / f"{suite}.log",
+        suite, tuple(sorted(report.checks)), source_hash, seed_hash,
+    )
+    return SuiteSnapshot(
+        suite=suite, checks=tuple(sorted(report.checks)), report_sha256=_digest(report_path),
+        source_manifest_sha256=source_hash, seed_manifest_sha256=seed_hash,
+        seed_iso_sha256=iso_hash,
+    )
+
+
+_COMPOSITE_SUITES = (
+    "policy", "crypto", "scope", "scope-attacks", "authority-one",
+    "authority-callbacks", "authority-admission", "authority-lifecycle",
+    "authority-timing", "authority-seat-loss", "authority-multiple",
+    "authority-seat-death", "authority-reverse",
+)
+COMPOSITE_SUITES = _COMPOSITE_SUITES
+COMPOSITE_SUITE_CHECKS = {suite: _SUITE_CHECKS[suite] for suite in _COMPOSITE_SUITES}
+AUTHORITY_REQUIRED_CHECKS = _AUTHORITY_CHECKS
+_PROVENANCE_PREFIXES = {
+    "policy": "policy",
+    "scope": "scope",
+    "scope-attacks": "scope_attacks",
+    "authority-one": "authority_one",
+    "authority-callbacks": "callback",
+    "authority-admission": "admission",
+    "authority-lifecycle": "lifecycle",
+    "authority-timing": "timing",
+    "authority-seat-loss": "seat_loss",
+    "authority-multiple": "multiple",
+    "authority-seat-death": "seat_death",
+    "authority-reverse": "reverse",
+}
+_PRODUCTION_VERIFIER_SHA256 = "52d7177a2ad03824a5bba80915fa4f763c5836b4448da70c25d9356c403874bc"
+_PROOF_SIGNER_SHA256 = "496f1db67c4bfc919541c42ecefcbbb756bcaf311c37b73010c5f7c11589d743"
+_COMPOSITE_LIMITS = (
+    "Uses a disposable fake SK provider and no physical authenticator.",
+    "Reverse routes use two queues in one guest and one stock polkit service; cross-host transport is untested.",
+    "Timing and seat loss prove ordered precommit refusal; concurrent startup races need separate evidence.",
+    "Seat death after commitment is ordered and does not promise nonexecution.",
+    "This composite combines small suites; it is not an integrated full-authority guest run.",
+)
+_COMPOSITE_COMMON_FIELDS = frozenset({
+    "image_sha256", "guest_source_sha256", "qemu_sha256",
+    "qemu_package_sha256", "polkit_package_sha256", "polkit_package_signer",
+})
+_PID_REUSE_INTERPRETATION = (
+    "A captured kernel pidfd from the departed sender was refused after numeric PID reuse "
+    "while a live grandchild remained remote. This is the observed scope-side meaning "
+    "of the full-authority pid_reuse_refused requirement."
+)
+
+
+@dataclass(frozen=True, slots=True)
+class CoveredAuthorityCheck:
+    """One full-authority requirement and the actual small-suite observation."""
+
+    suite: str
+    observed_check: str
+    interpretation: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class CompositeProof:
+    """A report emitted only after all frozen small-suite evidence validates."""
+
+    source_revision: str
+    suites: tuple[SuiteSnapshot, ...]
+    coverage: dict[str, CoveredAuthorityCheck]
+    common_evidence: dict[str, str]
+
+    def to_json(self) -> str:
+        """Return the bounded, versioned composite report schema."""
+        if (
+            re.fullmatch(r"[0-9a-f]{40}", self.source_revision) is None
+            or len(self.suites) != len(_COMPOSITE_SUITES)
+            or {entry.suite for entry in self.suites} != set(_COMPOSITE_SUITES)
+            or set(self.coverage) != set(_AUTHORITY_CHECKS)
+            or frozenset(self.common_evidence) != _COMPOSITE_COMMON_FIELDS
+        ):
+            raise ValidationError("composite report is incomplete")
+        return json.dumps(
+            {
+                "version": 1,
+                "passed": True,
+                "kind": "composite-small-suites",
+                "source_revision": self.source_revision,
+                "suites": {
+                    entry.suite: {
+                        "checks": list(entry.checks),
+                        "report_sha256": entry.report_sha256,
+                        "source_manifest_sha256": entry.source_manifest_sha256,
+                        "seed_manifest_sha256": entry.seed_manifest_sha256,
+                        "seed_iso_sha256": entry.seed_iso_sha256,
+                    }
+                    for entry in self.suites
+                },
+                "authority_coverage": {
+                    name: {
+                        "suite": item.suite,
+                        "observed_check": item.observed_check,
+                        "interpretation": item.interpretation,
+                    }
+                    for name, item in sorted(self.coverage.items())
+                },
+                "common_evidence": self.common_evidence,
+                "limits": list(_COMPOSITE_LIMITS),
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        ) + "\n"
+
+
+def _current_provenance_inputs(repository: Path, suite: str) -> ProofSuiteInputs:
+    prefix = _PROVENANCE_PREFIXES[suite]
+    script = (
+        'source "$1"; '
+        f'for item in "${{{prefix}_input_paths[@]}}"; do printf "source:%s\\n" "$item"; done; '
+        f'for item in "${{{prefix}_seed_paths[@]}}"; do printf "seed:%s\\n" "$item"; done; '
+        f'for item in "${{{prefix}_stage_pairs[@]}}"; do printf "pair:%s\\n" "$item"; done'
+    )
+    try:
+        result = subprocess.run(
+            ["bash", "-c", script, "bash", str(repository / "privilege/lab/provenance.sh")],
+            capture_output=True, check=False, text=True, timeout=10,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise ValidationError("current provenance contract is unavailable") from exc
+    if result.returncode != 0:
+        raise ValidationError("current provenance contract failed")
+    source: list[str] = []
+    seed: list[str] = []
+    pairs: list[tuple[str, str]] = []
+    for line in result.stdout.splitlines():
+        kind, separator, value = line.partition(":")
+        if separator == "" or value == "":
+            raise ValidationError("current provenance contract is malformed")
+        if kind == "source":
+            source.append(value)
+        elif kind == "seed":
+            seed.append(value)
+        elif kind == "pair":
+            original, bar, staged = value.partition("|")
+            if bar != "|" or not _safe_manifest_name(original) or not _safe_manifest_name(staged):
+                raise ValidationError("current provenance stage mapping is malformed")
+            pairs.append((original, staged))
+        else:
+            raise ValidationError("current provenance contract is malformed")
+    inputs = ProofSuiteInputs(suite, tuple(source), tuple(seed), tuple(pairs))
+    _required_composite_inputs(inputs)
+    return inputs
+
+
+def _required_composite_inputs(inputs: ProofSuiteInputs) -> None:
+    common = {
+        "privilege/lab/guest-run.sh", "privilege/lab/run.sh", "privilege/lab/prepare.sh",
+        "privilege/lab/provenance.sh",
+    }
+    source = set(inputs.source_paths)
+    seed = set(inputs.seed_paths)
+    if not common <= source or "guest-run.sh" not in seed:
+        raise ValidationError("current provenance omits the common lab closure")
+    if inputs.suite == "policy":
+        required_source = {".privilege-build/native/privilege_policy_suite"}
+        required_seed = {"policy-suite", "pending-auth-agent", "policy-transition"}
+    elif inputs.suite in ("scope", "scope-attacks"):
+        required_source = {".privilege-build/native/privilege_scope_suite"}
+        required_seed = {"scope-suite"}
+        if inputs.suite == "scope":
+            required_source.add(".privilege-build/native/privilege_outcomes_test")
+            required_seed.add("outcomes-test")
+    else:
+        required_source = {".privilege-build/native/privilege_authority_suite"}
+        required_seed = {"authority-suite"}
+        if inputs.suite == "authority-callbacks":
+            required_source.add(".privilege-build/native/privilege_callback_suite")
+            required_seed.add("callback-suite")
+        elif inputs.suite == "authority-admission":
+            required_seed.update({"policy-suite", "policy-transition", "admission-public-blob"})
+        else:
+            required_source.update({
+                ".privilege-build/crypto/review18-production/privilege-verify",
+                ".privilege-build/crypto/review17-proof/privilege-sign",
+            })
+            required_seed.update({"policy-suite", "policy-transition", "production-verifier", "proof-signer", "sk-dummy.so", "authority-one-sign"})
+    if not required_source <= source or not required_seed <= seed:
+        raise ValidationError("current provenance omits a required native or proof artifact")
+
+
+def _authority_coverage(snapshots: tuple[SuiteSnapshot, ...]) -> dict[str, CoveredAuthorityCheck]:
+    coverage: dict[str, CoveredAuthorityCheck] = {}
+    for snapshot in snapshots:
+        for check in snapshot.checks:
+            if check in _AUTHORITY_CHECKS:
+                if check in coverage:
+                    raise ValidationError(f"authority requirement has duplicate evidence: {check}")
+                coverage[check] = CoveredAuthorityCheck(snapshot.suite, check)
+    stale_check = "stale_pidfd_cannot_impersonate_scope"
+    if not any(item.suite == "scope-attacks" and stale_check in item.checks for item in snapshots):
+        raise ValidationError("pid reuse observation is missing")
+    coverage["pid_reuse_refused"] = CoveredAuthorityCheck(
+        "scope-attacks", stale_check, _PID_REUSE_INTERPRETATION,
+    )
+    if set(coverage) != set(_AUTHORITY_CHECKS):
+        raise ValidationError("full-authority requirements lack small-suite evidence")
+    return coverage
+
+
+def authority_coverage(snapshots: tuple[SuiteSnapshot, ...]) -> dict[str, CoveredAuthorityCheck]:
+    """Map actual mini-suite markers to full-authority requirements explicitly."""
+    return _authority_coverage(snapshots)
+
+
+def _frozen_revision(repository: Path, expected: str) -> str:
+    if re.fullmatch(r"[0-9a-f]{40}", expected) is None:
+        raise ValidationError("frozen revision is invalid")
+    try:
+        head = subprocess.run(
+            ["git", "rev-parse", "HEAD"], cwd=repository,
+            capture_output=True, check=False, text=True, timeout=10,
+        )
+        dirty = subprocess.run(
+            ["git", "status", "--porcelain", "--untracked-files=no"], cwd=repository,
+            capture_output=True, check=False, text=True, timeout=10,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise ValidationError("frozen source revision is unavailable") from exc
+    if head.returncode != 0 or dirty.returncode != 0 or head.stdout.strip() != expected or dirty.stdout:
+        raise ValidationError("source revision is stale or dirty")
+    return expected
+
+
+def _tracked_source_paths(repository: Path) -> set[str]:
+    try:
+        result = subprocess.run(
+            ["git", "ls-files", "-z"], cwd=repository,
+            capture_output=True, check=False, timeout=10,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise ValidationError("tracked source inventory is unavailable") from exc
+    if result.returncode != 0:
+        raise ValidationError("tracked source inventory failed")
+    try:
+        return {name for name in result.stdout.decode("utf-8").split("\x00") if name}
+    except UnicodeDecodeError as exc:
+        raise ValidationError("tracked source inventory is malformed") from exc
+
+
+def validate_composite_proof(repository: Path, frozen_revision: str) -> CompositeProof:
+    """Require every small suite against one current reviewed source revision."""
+    reports = repository / ".privilege-build/reports"
+    for suite in _COMPOSITE_SUITES:
+        if not _is_regular_file(reports / f"{suite}.json"):
+            raise ValidationError(f"required guest report is missing: {suite}")
+    revision = _frozen_revision(repository, frozen_revision)
+    tracked = _tracked_source_paths(repository)
+    snapshots: list[SuiteSnapshot] = []
+    common: dict[str, str] = {}
+    observed_sources: dict[str, str] = {}
+    for suite in _COMPOSITE_SUITES:
+        report = _read_report(reports / f"{suite}.json", suite)
+        if not report.passed or not all(report.checks.values()):
+            raise ValidationError(f"required guest report did not pass: {suite}")
+        for field in _COMPOSITE_COMMON_FIELDS:
+            previous = common.setdefault(field, report.evidence[field])
+            if previous != report.evidence[field]:
+                raise ValidationError(f"guest runs disagree on common evidence: {field}")
+        if suite == "crypto":
+            # The Task 2 crypto report has no source/seed/ISO or installed binding.
+            # A future crypto-provenance checkpoint must produce those observations.
+            raise ValidationError("crypto report lacks source-to-seed and installed provenance")
+        inputs = _current_provenance_inputs(repository, suite)
+        if any(name not in tracked for name in inputs.source_paths if not name.startswith(".privilege-build/")):
+            raise ValidationError("source closure contains a file outside the frozen revision")
+        snapshot = validate_suite_snapshot(repository, inputs)
+        source_manifest = reports / f"{suite}-inputs.sha256"
+        source_entries = _manifest_entries(source_manifest, inputs.source_paths, "source")
+        for name, digest in source_entries.items():
+            previous_source = observed_sources.setdefault(name, digest)
+            if previous_source != digest:
+                raise ValidationError(f"guest suites disagree on frozen source: {name}")
+        verifier = source_entries.get(".privilege-build/crypto/review18-production/privilege-verify")
+        signer = source_entries.get(".privilege-build/crypto/review17-proof/privilege-sign")
+        if verifier is not None and verifier != _PRODUCTION_VERIFIER_SHA256:
+            raise ValidationError("reviewed production verifier hash differs")
+        if signer is not None and signer != _PROOF_SIGNER_SHA256:
+            raise ValidationError("reviewed proof signer hash differs")
+        snapshots.append(snapshot)
+    image = ImageLock.from_file(repository / "privilege/lab/image.lock")
+    if common["image_sha256"] != image.sha256:
+        raise ValidationError("guest image hash differs from reviewed image lock")
+    verify_image(repository / ".privilege-build/images" / image.filename, image)
+    qemu = shutil.which("qemu-system-x86_64")
+    if qemu is None or _digest(Path(qemu)) != common["qemu_sha256"]:
+        raise ValidationError("QEMU binary differs from guest evidence")
+    package = repository / ".privilege-build/downloads/qemu-img-11.1.2-1-x86_64.pkg.tar.zst"
+    if not _is_regular_file(package) or _digest(package) != common["qemu_package_sha256"]:
+        raise ValidationError("QEMU package differs from guest evidence")
+    for name, digest in observed_sources.items():
+        path = repository / name
+        if not _is_regular_file(path) or _digest(path) != digest:
+            raise ValidationError(f"source changed during composite validation: {name}")
+    _frozen_revision(repository, revision)
+    return CompositeProof(revision, tuple(snapshots), _authority_coverage(tuple(snapshots)), common)
