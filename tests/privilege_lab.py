@@ -181,6 +181,22 @@ _SEAT_DEATH_CHECKS = frozenset(
     }
 )
 _REVERSE_CHECKS = frozenset({"simultaneous_reverse_routes_no_deadlock"})
+_BROKER_CHECKS = frozenset(
+    {
+        "root_policy_rejects_duplicate_writable_or_symlink",
+        "enrolled_route_pins_requester_target_and_seat",
+        "caller_uid_spoofing_refused",
+        "origin_attestation_binds_route_nonce_and_invocation",
+        "replayed_nonce_cannot_execute",
+        "duplicate_request_id_refused",
+        "implicit_auth_still_requires_fresh_signature",
+        "status_does_not_resubmit",
+        "crash_invalidates_pending_and_preserves_committed",
+        "maintenance_refuses_new_remote_requests",
+        "processed_precommit_event_is_not_started",
+        "processed_postcommit_event_preserves_possible_execution",
+    }
+)
 _SUITE = re.compile(r"[a-z0-9][a-z0-9-]{0,31}\Z")
 _EVENT_TEXT = re.compile(r"[A-Za-z0-9_.:-]{1,128}\Z")
 _SHA256 = re.compile(r"[0-9a-f]{64}\Z")
@@ -302,6 +318,11 @@ _REVERSE_EVIDENCE_FIELDS = _EVIDENCE_FIELDS | {
     "authority_reverse_seed_iso_sha256",
     "authority_reverse_public_key_sha256",
 }
+_BROKER_EVIDENCE_FIELDS = _EVIDENCE_FIELDS | {
+    "broker_source_manifest_sha256",
+    "broker_seed_manifest_sha256",
+    "broker_seed_iso_sha256",
+}
 _PROOF_EVIDENCE_HASH_FIELDS = {
     "crypto_source_manifest_sha256",
     "crypto_seed_manifest_sha256",
@@ -354,6 +375,9 @@ _PROOF_EVIDENCE_HASH_FIELDS = {
     "authority_reverse_seed_manifest_sha256",
     "authority_reverse_seed_iso_sha256",
     "authority_reverse_public_key_sha256",
+    "broker_source_manifest_sha256",
+    "broker_seed_manifest_sha256",
+    "broker_seed_iso_sha256",
 }
 _SUITE_CHECKS = {
     "bootstrap": _BOOTSTRAP_CHECKS,
@@ -369,6 +393,7 @@ _SUITE_CHECKS = {
     "authority-multiple": _MULTIPLE_CHECKS,
     "authority-seat-death": _SEAT_DEATH_CHECKS,
     "authority-reverse": _REVERSE_CHECKS,
+    "broker": _BROKER_CHECKS,
     "scope": _SCOPE_CHECKS,
     "scope-attacks": _SCOPE_ATTACKS_CHECKS,
 }
@@ -386,6 +411,7 @@ _SUITE_EVIDENCE_FIELDS = {
     "authority-multiple": _MULTIPLE_EVIDENCE_FIELDS,
     "authority-seat-death": _SEAT_DEATH_EVIDENCE_FIELDS,
     "authority-reverse": _REVERSE_EVIDENCE_FIELDS,
+    "broker": _BROKER_EVIDENCE_FIELDS,
     "scope": _SCOPE_EVIDENCE_FIELDS,
     "scope-attacks": _SCOPE_ATTACKS_EVIDENCE_FIELDS,
 }
