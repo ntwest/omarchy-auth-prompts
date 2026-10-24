@@ -11,6 +11,7 @@
 #include <memory>
 #include <mutex>
 #include <set>
+#include <vector>
 
 namespace omarchy::privilege {
 
@@ -138,16 +139,20 @@ class SeatPopupAdmissionService final {
     [[nodiscard]] static auto
     create(SeatPopupAdmissionPolicy policy, SeatPopupRequestVerifier &request_verifier,
            SeatPopupLockSource &lock_source, SeatPopupClock &clock, SeatPopupNonceSource &nonces,
-           RootPopupReplyListener &reply_listener, PopupAdmissionIssuer &issuer)
+           RootPopupReplyListener &reply_listener, PopupAdmissionIssuer &issuer,
+           const PopupAdmissionKeyResolver &key_resolver)
         -> Result<std::unique_ptr<SeatPopupAdmissionService>>;
 
     SeatPopupAdmissionService(SeatPopupAdmissionPolicy policy,
                               SeatPopupRequestVerifier &request_verifier,
                               SeatPopupLockSource &lock_source, SeatPopupClock &clock,
                               SeatPopupNonceSource &nonces, RootPopupReplyListener &reply_listener,
-                              PopupAdmissionIssuer &issuer, ConstructionToken) noexcept
+                              PopupAdmissionIssuer &issuer,
+                              const PopupAdmissionKeyResolver &key_resolver,
+                              ConstructionToken) noexcept
         : policy_{policy}, request_verifier_{request_verifier}, lock_source_{lock_source},
-          clock_{clock}, nonces_{nonces}, reply_listener_{reply_listener}, issuer_{issuer} {}
+          clock_{clock}, nonces_{nonces}, reply_listener_{reply_listener}, issuer_{issuer},
+          key_resolver_{key_resolver} {}
 
     // Serializes one request ID. A lock transition, nonce failure, endpoint mismatch, or signer
     // refusal leaves no active endpoint. The verifier is called before any root reply endpoint
@@ -162,15 +167,17 @@ class SeatPopupAdmissionService final {
 
   private:
     [[nodiscard]] auto lock_is_unlocked() const -> Result<void>;
-    [[nodiscard]] static auto valid_verified_request(const SeatPopupAdmissionRequest &request,
-                                                     const VerifiedSeatPopupAdmission &verified)
-        -> bool;
+    [[nodiscard]] auto valid_verified_request(const SeatPopupAdmissionRequest &request,
+                                              const VerifiedSeatPopupAdmission &verified) const
+        -> Result<void>;
     [[nodiscard]] auto issue_pending(const VerifiedSeatPopupAdmission &verified) -> Result<Pending>;
     [[nodiscard]] auto store_pending(const RequestId &request_id, Pending pending) -> Result<void>;
     [[nodiscard]] auto complete_reserved(const VerifiedSeatPopupAdmission &verified)
         -> Result<SeatPopupAdmissionReply>;
     [[nodiscard]] auto reserve(const RequestId &request_id) -> Result<void>;
     auto release_reservation(const RequestId &request_id) noexcept -> void;
+    auto prune_expired_locked(std::chrono::nanoseconds now)
+        -> std::vector<std::unique_ptr<RootPopupReplyEndpoint>>;
     [[nodiscard]] static auto request_key(const RequestId &request_id) noexcept
         -> std::array<std::byte, 16>;
 
@@ -181,9 +188,10 @@ class SeatPopupAdmissionService final {
     SeatPopupNonceSource &nonces_;
     RootPopupReplyListener &reply_listener_;
     PopupAdmissionIssuer &issuer_;
+    const PopupAdmissionKeyResolver &key_resolver_;
     std::mutex mutex_;
     std::map<std::array<std::byte, 16>, Pending> pending_;
-    std::set<std::array<std::byte, 16>> tracked_requests_;
+    std::map<std::array<std::byte, 16>, std::chrono::nanoseconds> tracked_requests_;
     std::set<std::array<std::byte, 16>> reservations_;
 };
 

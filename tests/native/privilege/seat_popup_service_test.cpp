@@ -9,6 +9,7 @@
 #include <expected>
 #include <iostream>
 #include <memory>
+#include <ranges>
 #include <string_view>
 #include <utility>
 
@@ -69,7 +70,7 @@ template <std::size_t Size>
     result.issuer_broker.pinned_key = bytes("seat-broker");
     result.issuer_boot_identity.value = privilege::Bytes(32U, std::byte{5});
     result.approval_seat.pinned_key = bytes("laptop");
-    result.selected_key.value = bytes("selected-key-fingerprint");
+    result.selected_key = result.card.key_fingerprint;
     return result;
 }
 
@@ -109,6 +110,23 @@ class FixtureLock final : public privilege::SeatPopupLockSource {
 
     privilege::SeatPopupLockState value{privilege::SeatPopupLockState::unlocked};
     bool lock_after_first{};
+    mutable unsigned int calls{};
+};
+
+class FixtureKeyResolver final : public privilege::PopupAdmissionKeyResolver {
+  public:
+    [[nodiscard]] auto resolve_displayed_key(const privilege::ByteView label) const
+        -> privilege::Result<privilege::HardwareKeyFingerprint> override {
+        ++calls;
+        if (!std::ranges::equal(label, bytes("0406"))) {
+            return std::unexpected{privilege::Error::denied};
+        }
+        return result;
+    }
+
+    privilege::HardwareKeyFingerprint result{
+        .value = bytes("SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"),
+    };
     mutable unsigned int calls{};
 };
 
@@ -213,13 +231,17 @@ class FixtureIssuer final : public privilege::PopupAdmissionIssuer {
     unsigned int calls{};
 };
 
-[[nodiscard]] auto make_service(FixtureVerifier &verifier, FixtureLock &lock, FixtureClock &clock,
-                                FixtureNonces &nonces, FixtureListener &listener,
-                                FixtureIssuer &issuer)
-    -> privilege::Result<std::unique_ptr<privilege::SeatPopupAdmissionService>> {
-    return privilege::SeatPopupAdmissionService::create(
-        {.maximum_active = 2U, .maximum_tracked_requests = 4U, .lifetime = std::chrono::seconds{2}},
-        verifier, lock, clock, nonces, listener, issuer);
+[[nodiscard]] auto
+make_service(FixtureVerifier &verifier, FixtureLock &lock, FixtureClock &clock,
+             FixtureNonces &nonces, FixtureListener &listener, FixtureIssuer &issuer,
+             const FixtureKeyResolver &key_resolver,
+             const privilege::SeatPopupAdmissionPolicy policy = {
+                 .maximum_active = 2U,
+                 .maximum_tracked_requests = 4U,
+                 .lifetime = std::chrono::seconds{2},
+             }) -> privilege::Result<std::unique_ptr<privilege::SeatPopupAdmissionService>> {
+    return privilege::SeatPopupAdmissionService::create(policy, verifier, lock, clock, nonces,
+                                                        listener, issuer, key_resolver);
 }
 
 [[nodiscard]] auto admits_one_root_bound_endpoint_and_claims_once() -> bool {
@@ -229,7 +251,9 @@ class FixtureIssuer final : public privilege::PopupAdmissionIssuer {
     FixtureNonces nonces;
     FixtureListener listener;
     FixtureIssuer issuer;
-    const auto service = make_service(verifier, lock, clock, nonces, listener, issuer);
+    FixtureKeyResolver key_resolver;
+    const auto service =
+        make_service(verifier, lock, clock, nonces, listener, issuer, key_resolver);
     if (!service.has_value()) {
         return false;
     }
@@ -249,8 +273,11 @@ class FixtureIssuer final : public privilege::PopupAdmissionIssuer {
                  "root listener opens for exact request") &&
            check(admitted->card.argv == trusted.card.argv &&
                      admitted->admission.admission.reply_server_uid == 0U &&
-                     admitted->admission.admission.reply_server_pid == 77,
-                 "reply binds root endpoint and verified card") &&
+                     admitted->admission.admission.reply_server_pid == 77 &&
+                     admitted->admission.admission.target_challenge_digest.value ==
+                         trusted.target_challenge_digest.value,
+                 "reply binds root endpoint, verified card, and target challenge") &&
+           check(key_resolver.calls == 1U, "root enrollment resolves the displayed key") &&
            check(pin.has_value() && *pin == bytes("123456"), "root endpoint releases one pin") &&
            check(listener.returned->calls == 1U &&
                      listener.returned->seen_nonce.value ==
@@ -267,7 +294,9 @@ class FixtureIssuer final : public privilege::PopupAdmissionIssuer {
     FixtureNonces nonces;
     FixtureListener listener;
     FixtureIssuer issuer;
-    const auto service = make_service(verifier, lock, clock, nonces, listener, issuer);
+    FixtureKeyResolver key_resolver;
+    const auto service =
+        make_service(verifier, lock, clock, nonces, listener, issuer, key_resolver);
     if (!service.has_value()) {
         return false;
     }
@@ -322,7 +351,9 @@ class FixtureIssuer final : public privilege::PopupAdmissionIssuer {
     FixtureNonces nonces;
     FixtureListener listener;
     FixtureIssuer issuer;
-    const auto service = make_service(verifier, lock, clock, nonces, listener, issuer);
+    FixtureKeyResolver key_resolver;
+    const auto service =
+        make_service(verifier, lock, clock, nonces, listener, issuer, key_resolver);
     if (!service.has_value()) {
         return false;
     }
@@ -341,8 +372,51 @@ class FixtureIssuer final : public privilege::PopupAdmissionIssuer {
                  "deadline after endpoint receipt refuses pin") &&
            check(!cancelled.has_value() && cancelled.error() == privilege::Error::denied,
                  "consumed request cannot cancel again") &&
-           check(!replay.has_value() && replay.error() == privilege::Error::denied,
-                 "tracked request never reopens after expiry");
+           check(replay.has_value(), "expired request tombstone permits a fresh admission");
+}
+
+[[nodiscard]] auto binds_selected_key_to_root_enrollment_and_reclaims_expired_state() -> bool {
+    FixtureVerifier verifier;
+    FixtureLock lock;
+    FixtureClock clock;
+    FixtureNonces nonces;
+    FixtureListener listener;
+    FixtureIssuer issuer;
+    FixtureKeyResolver key_resolver;
+    const privilege::SeatPopupAdmissionPolicy capacity_one{
+        .maximum_active = 1U,
+        .maximum_tracked_requests = 1U,
+        .lifetime = std::chrono::seconds{2},
+    };
+    const auto service =
+        make_service(verifier, lock, clock, nonces, listener, issuer, key_resolver, capacity_one);
+    if (!service.has_value()) {
+        return false;
+    }
+    auto invalid_key = verified();
+    invalid_key.selected_key.value = bytes("SHA256:BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB");
+    verifier.result = invalid_key;
+    const auto wrong_key = (*service)->admit(request());
+    verifier.result = verified();
+    const auto first = (*service)->admit(request());
+    const auto blocked_replay = (*service)->admit(request());
+    clock.value += std::chrono::seconds{3};
+    const auto after_expiry = (*service)->admit(request());
+    const auto cancelled = (*service)->cancel(verified().request_id);
+    const auto blocked_cancelled_replay = (*service)->admit(request());
+    clock.value += std::chrono::seconds{3};
+    const auto after_tombstone_expiry = (*service)->admit(request());
+    return check(!wrong_key.has_value() && wrong_key.error() == privilege::Error::denied,
+                 "selected key must match root enrollment and displayed card") &&
+           check(first.has_value() && !blocked_replay.has_value(),
+                 "active request cannot replay before its deadline") &&
+           check(after_expiry.has_value(), "expired endpoint frees active capacity") &&
+           check(cancelled.has_value() && !blocked_cancelled_replay.has_value(),
+                 "cancelled request remains one-use through its deadline") &&
+           check(after_tombstone_expiry.has_value(),
+                 "expired request tombstone frees tracked capacity") &&
+           check(key_resolver.calls >= 6U, "each admission checks root enrollment") &&
+           check(listener.calls == 3U, "key and replay denials never open a root endpoint");
 }
 
 } // namespace
@@ -351,5 +425,7 @@ auto main() -> int {
     const bool admitted = admits_one_root_bound_endpoint_and_claims_once();
     const bool refused = refuses_lock_and_non_root_or_mutated_endpoint();
     const bool expired = expires_and_cancels_without_releasing_a_pin();
-    return admitted && refused && expired ? 0 : 1;
+    const bool bindings_and_reclamation =
+        binds_selected_key_to_root_enrollment_and_reclaims_expired_state();
+    return admitted && refused && expired && bindings_and_reclamation ? 0 : 1;
 }
