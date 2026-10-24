@@ -69,6 +69,14 @@ struct TargetExecutionResult final {
     StatusOutcome outcome;
 };
 
+// Construct an operation-bound result only from the root-retained prepared challenge and a
+// durable execution state for that request. This checks structural binding; callers must first
+// authenticate the peer and retain the challenge returned by target preparation.
+[[nodiscard]] auto target_execution_result_for_challenge(TargetExchangeOperation operation,
+                                                         const SignedChallengeV2 &prepared,
+                                                         const ExecutionResult &execution)
+    -> Result<TargetExecutionResult>;
+
 // A target-signed, operation-bound execution state gives a relay a durable result without
 // trusting a relayed label. The consumer verifies signer against its enrolled target broker.
 struct SignedTargetExecutionResult final {

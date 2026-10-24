@@ -415,6 +415,31 @@ template <std::size_t Size>
 
 } // namespace
 
+auto target_execution_result_for_challenge(const TargetExchangeOperation operation,
+                                           const SignedChallengeV2 &prepared,
+                                           const ExecutionResult &execution)
+    -> Result<TargetExecutionResult> {
+    if (!valid_result_operation(operation) || !canonical_signed_challenge(prepared) ||
+        execution.request_id.value != prepared.challenge.request_id.value) {
+        return std::unexpected{Error::denied};
+    }
+    const auto approval_record = approval_record_v2_for_challenge(prepared.challenge);
+    if (!approval_record.has_value()) {
+        return std::unexpected{approval_record.error()};
+    }
+    return TargetExecutionResult{
+        .operation = operation,
+        .outcome =
+            {
+                .request_id = prepared.challenge.request_id,
+                .route_id = prepared.challenge.route_id,
+                .target_nonce = prepared.challenge.target_nonce,
+                .challenge_digest = approval_record->challenge_digest,
+                .outcome = execution.outcome,
+            },
+    };
+}
+
 auto encode_target_execution_result_record(const TargetExecutionResult &result) -> Result<Bytes> {
     const auto operation = operation_to_byte(result.operation);
     const auto outcome = encode_status_outcome(result.outcome);

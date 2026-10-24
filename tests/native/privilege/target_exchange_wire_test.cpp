@@ -171,6 +171,40 @@ struct Fixture final {
     };
 }
 
+[[nodiscard]] auto result_requires_exact_prepared_challenge() -> bool {
+    const auto source = fixture();
+    if (!source.has_value()) {
+        return false;
+    }
+    const privilege::ExecutionResult execution{
+        .request_id = source->challenge.request_id,
+        .outcome = privilege::Committed{},
+    };
+    const auto bound = privilege::target_execution_result_for_challenge(
+        privilege::TargetExchangeOperation::active_result, source->signed_challenge, execution);
+    auto changed_frame = source->signed_challenge;
+    changed_frame.frame.back() ^= std::byte{1};
+    auto changed_request = execution;
+    changed_request.request_id.value[0] ^= std::byte{1};
+    const auto wrong_frame = privilege::target_execution_result_for_challenge(
+        privilege::TargetExchangeOperation::active_result, changed_frame, execution);
+    const auto wrong_request = privilege::target_execution_result_for_challenge(
+        privilege::TargetExchangeOperation::active_result, source->signed_challenge,
+        changed_request);
+    const auto wrong_operation = privilege::target_execution_result_for_challenge(
+        privilege::TargetExchangeOperation::prepare, source->signed_challenge, execution);
+    return check(bound.has_value() &&
+                     bound->outcome.request_id.value == source->challenge.request_id.value &&
+                     bound->outcome.route_id.value == source->challenge.route_id.value &&
+                     bound->outcome.target_nonce.value == source->challenge.target_nonce.value &&
+                     bound->outcome.challenge_digest.value ==
+                         source->approval.challenge_digest.value,
+                 "result derives immutable challenge binding") &&
+           check(!wrong_frame.has_value() && !wrong_request.has_value() &&
+                     !wrong_operation.has_value(),
+                 "result rejects changed challenge, request, and operation");
+}
+
 [[nodiscard]] auto decode_request_if_present(const privilege::Result<privilege::Bytes> &frame)
     -> privilege::Result<privilege::TargetExchangeWireRequest> {
     if (!frame.has_value()) {
@@ -438,7 +472,8 @@ struct Fixture final {
                  "operation confusion refuses") &&
            check(!wrong_operation_response.has_value() &&
                      !wrong_operation_response_inverse.has_value(),
-                 "success envelope refuses a result signed for another operation") &&
+                 "success envelope refuses a result signed for another "
+                 "operation") &&
            check(!privilege::decode_target_exchange_wire_response(
                       mismatched_inner_result, no_descriptors,
                       privilege::TargetExchangeOperation::cancel)
@@ -454,8 +489,10 @@ struct Fixture final {
 
 auto main() noexcept -> int {
     try {
-        return round_trips_closed_operation_set() && rejects_untrusted_or_malformed_transport() ? 0
-                                                                                                : 1;
+        return round_trips_closed_operation_set() && rejects_untrusted_or_malformed_transport() &&
+                       result_requires_exact_prepared_challenge()
+                   ? 0
+                   : 1;
     } catch (const std::exception &error) {
         std::cerr << "unexpected exception: " << error.what() << '\n';
         return 1;
