@@ -269,7 +269,13 @@ assert seat.checks["one_pin_claim_one_signature"]
 
 ### Task 7: Add the shared-layout remote privilege popup
 
-The seat broker must own the PIN reply endpoint before this task enables input. Add a separate signed, one-use UI admission record. It binds the canonical card, verified target challenge, requester proof, root reply endpoint, receiver UID/PID/start, seat, key, and a deadline of at most two seconds.
+The seat broker must own the PIN reply endpoint before this task enables input.
+
+Add a separate signed, one-use UI admission record. It binds the canonical card, verified target challenge, requester proof, root reply endpoint, receiver UID/PID/start, seat, and key.
+
+It has an admission-open deadline of at most two seconds and a separate reply deadline. Capture the seat’s local receipt time before verifying the target challenge. Cap reply time by receipt plus the target’s signed remaining duration and by a configurable seat limit. A slow verifier cannot restart that duration.
+
+The root endpoint stays live to the reply deadline unless cancelled or claimed once. The target independently enforces its own deadline. Never compare host monotonic readings.
 
 Shell IPC accepts only the raw signed envelope. A fixed installed verifier checks the enrolled seat-broker signature and every bound field before showing PIN input. A caller-supplied `ready` value is ignored.
 
@@ -285,7 +291,7 @@ A separate `cancel_popup` operation revokes that request. A later `claim_pin` ar
 
 Install a root-owned verifier executable at `/usr/libexec/omarchy-privilege/privilege-popup-verify`. The QML shell starts that exact executable with no caller-selected arguments. It writes one bounded raw signed envelope to stdin and waits for exit zero plus one canonical normalized envelope on stdout.
 
-Only that output may enter `TransportModel.transition`. A failure, extra output, or timeout closes the card. The verifier checks the enrolled broker pin, canonical card digest and signature, expiry, request binding, and root receiver UID/PID/start. It never accepts caller-provided `verified` or `ready` claims.
+Only that output may enter `TransportModel.transition`. A failure, extra output, or timeout closes the card. The verifier checks the enrolled broker pin, canonical card digest and signature, both signed deadlines, request binding, and root receiver UID/PID/start. It never accepts caller-provided `verified` or `ready` claims. The shell uses the verified reply deadline for its PIN countdown and submission gate, not the two-second admission-open deadline.
 
 The shell’s IPC method may receive an envelope from any same-UID caller. Tests must inject forged JSON with both flags set and prove that no PIN field appears. They must also test verifier timeout, malformed output, and a substituted executable path.
 
@@ -295,7 +301,7 @@ Keep `/usr/libexec/omarchy-privilege/privilege-popup-reply` fixed and root-owned
 
 **Interfaces:** Produce `PrivilegeModel.validate(payload)`, `PrivilegeModel.rows(payload)` and `PrivilegeModel.afterSubmit(payload)`. The separate `privilege-seat` endpoint reports the exact shared-contract capability. Controller input comes only from a verified Task 4 challenge and its request-specific cleanup channel.
 
-- [ ] **Step 1: Write failing model and UI wiring tests.** Require target/root heading, requester, seat, exact selected key, full reversible numbered argv, expiry and request ID in approval, PIN, touch, queue, cancellation and failure states. Require initially amber third accent, non-colour labels, bounded plain-text rendering and full inspection. Use a 16,384-byte rendered command to prove queue/wait inspection remains complete while the queue entry stays within its existing size limits. Escape/control rendering must never hide the actual argument boundaries. Reject missing/unknown context, stale capability, forged cleanup path and unsupported payload. Preserve SSH `Submitted description` and version-3 capability exactly.
+- [ ] **Step 1: Write failing model and UI wiring tests.** Require target/root heading, requester, seat, exact selected key, full reversible numbered argv, expiry and request ID in approval, PIN, touch, queue, cancellation and failure states. Require initially amber third accent, non-colour labels, bounded plain-text rendering and full inspection. Use a 16,384-byte rendered command to prove queue/wait inspection remains complete while the queue entry stays within its existing size limits. Escape/control rendering must never hide the actual argument boundaries. Reject missing/unknown context, stale capability, forged cleanup path and unsupported payload. Test card opening just before and after two seconds. Test PIN submission after opening but before reply expiry, slow verification consuming the target’s remaining time, and refusal after reply expiry. Preserve SSH `Submitted description` and version-3 capability exactly.
 ```javascript
 assert.equal(capabilities.boundInvocation, true);
 assert.equal(sshCapabilities.version, 3);

@@ -302,7 +302,15 @@ A fixed numbered-argument renderer builds the command view from those bytes. The
 
 The admission uses a signature namespace separate from challenges, seat observations, and hardware approvals. Its signed record binds the request ID, challenge digest, reply endpoint identity, root receiver UID, PID, start identity, seat identity, selected key, expiry, and a fresh nonce.
 
-The admission expires within two seconds on the seat’s monotonic clock. Shell IPC accepts only the raw signed envelope. A fixed installed verifier checks the enrolled seat-broker signature, canonical card digest, and every endpoint field before the shell shows PIN input. Caller-supplied `verified` and `ready` flags grant nothing.
+The signed admission has two seat-clock deadlines.
+
+The shell must open it within two seconds of issue. A separate reply deadline gives the owner the configured time to read the command, enter a PIN, and touch the key.
+
+The seat records its local receipt time before verifying the target challenge. It caps the reply deadline by that time plus the target’s signed remaining approval duration and by the seat’s local cap. Slow verification cannot restart the target’s remaining time.
+
+The root reply endpoint stays live until the reply deadline, cancellation, or one accepted reply. The target still enforces its own earlier deadline. Hosts never compare monotonic clock values.
+
+Shell IPC accepts only the raw signed envelope. A fixed installed verifier checks the enrolled seat-broker signature, canonical card digest, both deadlines, and every endpoint field before the shell shows PIN input. Caller-supplied `verified` and `ready` flags grant nothing.
 
 The fixed installed popup reply helper checks the root receiver’s Unix peer credentials, process start identity, and admission before sending a PIN. The broker accepts one reply for the admitted request, consumes its nonce, and gives PIN data only to its own one-use signer.
 
