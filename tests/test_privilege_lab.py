@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING
 
 import pytest
 from privilege_lab import (
+    COMPOSITE_SUITE_CHECKS,
     ImageLock,
     LabReport,
     PrivilegeVM,
@@ -554,6 +555,30 @@ def test_guest_report_rejects_missing_or_unexpected_checks(
 
     with pytest.raises(ValidationError, match="checks"):
         PrivilegeVM(transport=FixtureTransport(report_path)).run_suite("bootstrap")
+
+
+def test_admission_contract_covers_requester_and_scoped_relay_proofs() -> None:
+    """The host accepts every admission check emitted by the reviewed guest proof."""
+    requester_and_relay_checks = frozenset(
+        {
+            "broker_onward_precommit_binds_before_challenge",
+            "broker_requester_proof_rpc_invalid_policy_refused_before_submission",
+            "broker_requester_proof_rpc_success_and_replay_refused",
+            "broker_requester_status_proof_rpc_modified_target_signature_refused",
+            "broker_requester_status_proof_rpc_recovers_after_original_caller_exits",
+            "broker_requester_status_proof_rpc_scoped_requester_refused",
+            "broker_scoped_relay_rpc_close_reaps_unclaimed_relay",
+            "broker_scoped_relay_rpc_expiry_reaps_unclaimed_relay",
+            "broker_scoped_relay_rpc_launches_after_ack",
+            "broker_scoped_relay_rpc_returns_exactly_one_pidfd_and_streams",
+            "broker_scoped_relay_rpc_socket_tamper_refused",
+            "controller_invalid_capability_reaps_relay_before_return",
+            "requester_origin_proof_root_path",
+            "requester_origin_proof_scoped_once",
+        }
+    )
+
+    assert requester_and_relay_checks <= COMPOSITE_SUITE_CHECKS["authority-admission"]
 
 
 @pytest.mark.parametrize(
