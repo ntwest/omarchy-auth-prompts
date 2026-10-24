@@ -12,6 +12,7 @@
 #include <cstddef>
 #include <cstdlib>
 #include <cstring>
+#include <dirent.h>
 #include <expected>
 #include <fcntl.h>
 #include <filesystem>
@@ -19,6 +20,7 @@
 #include <grp.h>
 #include <iostream>
 #include <iterator>
+#include <linux/capability.h>
 #include <optional>
 #include <poll.h>
 #include <pwd.h>
@@ -27,6 +29,7 @@
 #include <string>
 #include <string_view>
 #include <sys/poll.h>
+#include <sys/prctl.h>
 #include <sys/ptrace.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -36,6 +39,7 @@
 #include <sys/un.h>
 #include <sys/user.h>
 #include <sys/wait.h>
+#include <sys/xattr.h>
 #include <system_error>
 #include <thread>
 #include <unistd.h>
@@ -1033,8 +1037,27 @@ enum class ReuseAttempt {
         ::getgid() != 1000U) {
         return EXIT_FAILURE;
     }
-    errno = 0;
-    if (::fcntl(marker_descriptor, F_GETFD) != -1 || errno != EBADF) {
+    if (::prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) != 1) {
+        return EXIT_FAILURE;
+    }
+    DIR *const descriptors{::opendir("/proc/self/fd")};
+    if (descriptors == nullptr) {
+        return EXIT_FAILURE;
+    }
+    const int enumeration_descriptor = ::dirfd(descriptors);
+    bool only_stdio{true};
+    while (const dirent *const entry = ::readdir(descriptors)) {
+        int descriptor{};
+        const std::string_view name{entry->d_name};
+        const auto parsed = std::from_chars(name.data(), name.data() + name.size(), descriptor);
+        if (parsed.ec == std::errc{} && parsed.ptr == name.data() + name.size() && descriptor > 2 &&
+            descriptor != enumeration_descriptor) {
+            only_stdio = false;
+            break;
+        }
+    }
+    (void)::closedir(descriptors);
+    if (!only_stdio) {
         return EXIT_FAILURE;
     }
     std::ifstream cgroups{"/proc/self/cgroup"};
@@ -1057,12 +1080,16 @@ enum class ReuseAttempt {
 
 [[nodiscard]] auto scoped_relay_launch_proof() -> bool {
     constexpr char relay_path[]{"/usr/libexec/omarchy-privilege/privilege-scoped-relay"};
+    const auto failed = [](const std::string_view stage) {
+        emit("scoped_relay_" + std::string{stage} + "_failed");
+        return false;
+    };
     privilege::Route route{};
     route.id.value.front() = std::byte{0x7a};
     route.remaining_lifetime = std::chrono::seconds{30};
     std::array<int, 2> missing{-1, -1};
     if (::pipe2(missing.data(), O_CLOEXEC) != 0) {
-        return false;
+        return failed("missing_pipe");
     }
     std::vector<privilege::ReceivedFd> only_input;
     only_input.emplace_back(missing[0]);
@@ -1071,7 +1098,7 @@ enum class ReuseAttempt {
         !privilege::launch_scoped_relay(route, std::move(only_input)).has_value();
     (void)::close(missing[1]);
     if (::chmod(relay_path, 0775U) != 0) {
-        return false;
+        return failed("unsafe_chmod");
     }
     std::array<int, 2> unsafe_input{-1, -1};
     std::array<int, 2> unsafe_output{-1, -1};
@@ -1084,7 +1111,7 @@ enum class ReuseAttempt {
         for (const int descriptor : unsafe_output) {
             (void)::close(descriptor);
         }
-        return false;
+        return failed("unsafe_pipes");
     }
     std::vector<privilege::ReceivedFd> unsafe_descriptors;
     unsafe_descriptors.emplace_back(unsafe_input[0]);
@@ -1096,7 +1123,61 @@ enum class ReuseAttempt {
     (void)::close(unsafe_input[1]);
     (void)::close(unsafe_output[0]);
     if (::chmod(relay_path, 0755U) != 0) {
-        return false;
+        return failed("unsafe_restore");
+    }
+    std::array<int, 2> privileged_input{-1, -1};
+    std::array<int, 2> privileged_output{-1, -1};
+    if (::pipe2(privileged_input.data(), O_CLOEXEC) != 0 ||
+        ::pipe2(privileged_output.data(), O_CLOEXEC) != 0 || ::chmod(relay_path, 04755U) != 0) {
+        (void)::chmod(relay_path, 0755U);
+        for (const int descriptor : privileged_input) {
+            (void)::close(descriptor);
+        }
+        for (const int descriptor : privileged_output) {
+            (void)::close(descriptor);
+        }
+        return failed("privileged_pipes");
+    }
+    std::vector<privilege::ReceivedFd> privileged_descriptors;
+    privileged_descriptors.emplace_back(privileged_input[0]);
+    privileged_descriptors.emplace_back(privileged_output[1]);
+    privileged_input[0] = -1;
+    privileged_output[1] = -1;
+    const bool privileged_refused =
+        !privilege::launch_scoped_relay(route, std::move(privileged_descriptors)).has_value();
+    (void)::close(privileged_input[1]);
+    (void)::close(privileged_output[0]);
+    if (::chmod(relay_path, 0755U) != 0) {
+        return failed("privileged_restore");
+    }
+    struct vfs_cap_data capabilities {};
+    capabilities.magic_etc = VFS_CAP_REVISION_2 | VFS_CAP_FLAGS_EFFECTIVE;
+    capabilities.data[0].permitted = 1U << CAP_NET_RAW;
+    std::array<int, 2> capability_input{-1, -1};
+    std::array<int, 2> capability_output{-1, -1};
+    if (::pipe2(capability_input.data(), O_CLOEXEC) != 0 ||
+        ::pipe2(capability_output.data(), O_CLOEXEC) != 0 ||
+        ::setxattr(relay_path, "security.capability", &capabilities, sizeof(capabilities), 0) !=
+            0) {
+        for (const int descriptor : capability_input) {
+            (void)::close(descriptor);
+        }
+        for (const int descriptor : capability_output) {
+            (void)::close(descriptor);
+        }
+        return failed("capability_setup");
+    }
+    std::vector<privilege::ReceivedFd> capability_descriptors;
+    capability_descriptors.emplace_back(capability_input[0]);
+    capability_descriptors.emplace_back(capability_output[1]);
+    capability_input[0] = -1;
+    capability_output[1] = -1;
+    const bool capability_refused =
+        !privilege::launch_scoped_relay(route, std::move(capability_descriptors)).has_value();
+    (void)::close(capability_input[1]);
+    (void)::close(capability_output[0]);
+    if (::removexattr(relay_path, "security.capability") != 0) {
+        return failed("capability_restore");
     }
     std::array<int, 2> input{-1, -1};
     std::array<int, 2> output{-1, -1};
@@ -1107,35 +1188,68 @@ enum class ReuseAttempt {
         for (const int descriptor : output) {
             (void)::close(descriptor);
         }
-        return false;
+        return failed("stream_pipes");
     }
-    std::vector<privilege::ReceivedFd> descriptors;
-    descriptors.emplace_back(input[0]);
-    descriptors.emplace_back(output[1]);
+    const int saved_stdin = ::fcntl(STDIN_FILENO, F_DUPFD_CLOEXEC, marker_descriptor + 1);
+    const int saved_stdout = ::fcntl(STDOUT_FILENO, F_DUPFD_CLOEXEC, marker_descriptor + 1);
+    if (saved_stdin < 0 || saved_stdout < 0 ||
+        ::dup2(input[0], STDOUT_FILENO) != STDOUT_FILENO ||
+        ::dup2(output[1], STDIN_FILENO) != STDIN_FILENO) {
+        (void)::close(saved_stdin);
+        (void)::close(saved_stdout);
+        for (const int descriptor : input) {
+            (void)::close(descriptor);
+        }
+        for (const int descriptor : output) {
+            (void)::close(descriptor);
+        }
+        return failed("stream_remap");
+    }
+    (void)::close(input[0]);
+    (void)::close(output[1]);
     input[0] = -1;
     output[1] = -1;
+    std::vector<privilege::ReceivedFd> descriptors;
+    descriptors.emplace_back(STDOUT_FILENO);
+    descriptors.emplace_back(STDIN_FILENO);
+    if (!privilege::validate_relay_stdio(descriptors).has_value()) {
+        (void)::close(input[1]);
+        (void)::close(output[0]);
+        return failed("stream_revalidation");
+    }
     const char request{'R'};
     if (::write(input[1], &request, 1U) != 1) {
         (void)::close(input[1]);
         (void)::close(output[0]);
-        return false;
+        return failed("stream_write");
     }
     auto launch = privilege::launch_scoped_relay(route, std::move(descriptors));
+    const bool restored = ::dup2(saved_stdin, STDIN_FILENO) == STDIN_FILENO &&
+                          ::dup2(saved_stdout, STDOUT_FILENO) == STDOUT_FILENO;
+    (void)::close(saved_stdin);
+    (void)::close(saved_stdout);
     (void)::close(input[1]);
-    if (!launch.has_value()) {
+    if (!restored || !launch.has_value()) {
         (void)::close(output[0]);
-        return false;
+        return failed("stream_launch");
+    }
+    pollfd before_release{.fd = output[0], .events = POLLIN, .revents = 0};
+    const bool held_before_release = ::poll(&before_release, 1, 0) == 0;
+    const auto released = launch->release();
+    if (!held_before_release || !released.has_value()) {
+        (void)::close(output[0]);
+        return failed("stream_release");
     }
     std::array<char, 160> response{};
     const auto count = ::read(output[0], response.data(), response.size());
     (void)::close(output[0]);
-    pollfd event{.fd = launch->launcher_pidfd.get(), .events = POLLIN, .revents = 0};
+    pollfd event{.fd = launch->launcher_pidfd(), .events = POLLIN, .revents = 0};
     const int poll_result = ::poll(&event, 1, 3000);
     const auto events = static_cast<unsigned short>(event.revents);
     const bool exited = poll_result == 1 && (events & static_cast<unsigned short>(POLLIN)) != 0U;
     int status{};
     const bool reaped =
-        ::waitpid(launch->scope.launcher.pid, &status, 0) == launch->scope.launcher.pid &&
+        ::waitpid(launch->scope().launcher.pid, &status, 0) == launch->scope().launcher.pid &&
         status == 0;
     const std::string_view reply{response.data(), count > 0 ? static_cast<std::size_t>(count) : 0U};
     constexpr std::string_view prefix{"relay /omarchy-privilege/s-"};
@@ -1144,16 +1258,58 @@ enum class ReuseAttempt {
         reply_valid ? "/sys/fs/cgroup" + std::string{reply.substr(6U, reply.size() - 7U)} : "";
     struct stat metadata{};
     const bool same_cgroup = reply_valid && ::stat(path.c_str(), &metadata) == 0 &&
-                             metadata.st_ino == launch->scope.cgroup_identity;
-    const auto closed = privilege::close_scope(launch->scope.request_id);
-    return missing_refused && unsafe_refused && exited && reaped && same_cgroup &&
-           closed.has_value();
+                             metadata.st_ino == launch->scope().cgroup_identity;
+    const auto closed = privilege::close_scope(launch->scope().request_id);
+    std::array<int, 2> cancelled_input{-1, -1};
+    std::array<int, 2> cancelled_output{-1, -1};
+    if (::pipe2(cancelled_input.data(), O_CLOEXEC) != 0 ||
+        ::pipe2(cancelled_output.data(), O_CLOEXEC) != 0) {
+        for (const int descriptor : cancelled_input) {
+            (void)::close(descriptor);
+        }
+        for (const int descriptor : cancelled_output) {
+            (void)::close(descriptor);
+        }
+        return failed("cancel_pipes");
+    }
+    std::vector<privilege::ReceivedFd> cancelled_descriptors;
+    cancelled_descriptors.emplace_back(cancelled_input[0]);
+    cancelled_descriptors.emplace_back(cancelled_output[1]);
+    cancelled_input[0] = -1;
+    cancelled_output[1] = -1;
+    auto cancelled = privilege::launch_scoped_relay(route, std::move(cancelled_descriptors));
+    (void)::close(cancelled_input[1]);
+    (void)::close(cancelled_output[1]);
+    if (!cancelled.has_value()) {
+        (void)::close(cancelled_output[0]);
+        return failed("cancel_launch");
+    }
+    pollfd cancelled_output_event{
+        .fd = cancelled_output[0], .events = POLLIN, .revents = 0};
+    const bool cancelled_held = ::poll(&cancelled_output_event, 1, 0) == 0;
+    const auto cancelled_scope = cancelled->cancel();
+    pollfd cancelled_pid_event{
+        .fd = cancelled->launcher_pidfd(), .events = POLLIN, .revents = 0};
+    const bool cancelled_exited = ::poll(&cancelled_pid_event, 1, 3000) == 1;
+    (void)::close(cancelled_output[0]);
+    const bool relay_proof = missing_refused && unsafe_refused && privileged_refused &&
+                             capability_refused && exited && reaped && same_cgroup &&
+                             closed.has_value() && cancelled_held && cancelled_scope.has_value() &&
+                             cancelled_exited;
+    if (!relay_proof) {
+        emit("scoped_relay_launch_failed");
+    }
+    return relay_proof;
 }
 
 [[nodiscard]] auto run() -> bool {
     const int listener = prepared_listener();
     if (listener < 0) {
         return false;
+    }
+    if (!scoped_relay_launch_proof()) {
+        (void)::close(listener);
+        return fail("scoped_relay_launch");
     }
     if (!restart_refusal(listener)) {
         (void)::close(listener);
@@ -1234,8 +1390,8 @@ auto main(const int argc, char *const *const argv) -> int {
         return sender();
     }
     if (argc != 2 || std::string_view{argv[1]} != "run" || !guest_root() ||
-        !activate_marker_channel(0) || !relay_stdio_descriptor_proof() ||
-        !scoped_relay_launch_proof() || !run() || marker_write_failed()) {
+        !activate_marker_channel(0) || !relay_stdio_descriptor_proof() || !run() ||
+        marker_write_failed()) {
         std::cerr << "scope guest proof failed\n";
         return EXIT_FAILURE;
     }

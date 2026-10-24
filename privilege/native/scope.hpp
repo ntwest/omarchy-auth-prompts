@@ -63,12 +63,37 @@ class KernelPeer final {
 // takes ownership nor changes descriptor state.
 [[nodiscard]] auto validate_relay_stdio(std::span<const ReceivedFd> descriptors) -> Result<void>;
 
-// The returned pidfd is a duplicate of the root-held launcher pidfd.  It identifies the exact
-// child recorded in scope and lets the local SSH helper wait for that child without accepting a
-// caller-supplied PID.  The caller owns it and must close it when no longer needed.
-struct ScopedRelayLaunch final {
-    Scope scope;
-    ReceivedFd launcher_pidfd;
+// A pending launch holds the relay behind a root-held gate.  Its duplicate pidfd identifies the
+// exact recorded child without accepting a caller-supplied PID.  The broker sends this pidfd in
+// its success response, then calls release().  Destroying or cancelling a pending launch closes
+// the scope before the child can exec.
+class PendingScopedRelayLaunch final {
+  public:
+    PendingScopedRelayLaunch(const PendingScopedRelayLaunch &) = delete;
+    auto operator=(const PendingScopedRelayLaunch &) -> PendingScopedRelayLaunch & = delete;
+    PendingScopedRelayLaunch(PendingScopedRelayLaunch &&other) noexcept;
+    auto operator=(PendingScopedRelayLaunch &&) -> PendingScopedRelayLaunch & = delete;
+    ~PendingScopedRelayLaunch();
+
+    // Opens the gate after the broker has sent the success response and PIDFD.
+    [[nodiscard]] auto release() -> Result<void>;
+    // Closes the gate and durably closes the recorded scope before the relay can exec.
+    [[nodiscard]] auto cancel() -> Result<void>;
+    [[nodiscard]] auto scope() const noexcept -> const Scope &;
+    [[nodiscard]] auto launcher_pidfd() const noexcept -> int;
+
+  private:
+    PendingScopedRelayLaunch(const Scope &scope, ReceivedFd launcher_pidfd, ReceivedFd release_gate)
+        noexcept;
+
+    Scope scope_;
+    ReceivedFd launcher_pidfd_;
+    ReceivedFd release_gate_;
+    bool pending_{true};
+
+    friend auto launch_scoped_relay(const Route &route, std::vector<ReceivedFd> descriptors,
+                                    std::optional<std::chrono::nanoseconds> deadline)
+        -> Result<PendingScopedRelayLaunch>;
 };
 
 enum class ScopeDisposition {
@@ -101,7 +126,7 @@ struct ScopeClassification final {
 [[nodiscard]] auto
 launch_scoped_relay(const Route &route, std::vector<ReceivedFd> descriptors,
                     std::optional<std::chrono::nanoseconds> deadline = std::nullopt)
-    -> Result<ScopedRelayLaunch>;
+    -> Result<PendingScopedRelayLaunch>;
 [[nodiscard]] auto verify_scope(const Scope &scope) -> Result<void>;
 [[nodiscard]] auto classify_caller(const KernelPeer &peer) -> Result<ScopeClassification>;
 [[nodiscard]] auto close_scope(const RequestId &id) -> Result<void>;

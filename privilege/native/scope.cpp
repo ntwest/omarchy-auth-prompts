@@ -25,6 +25,7 @@
 #include <string>
 #include <string_view>
 #include <sys/poll.h>
+#include <sys/prctl.h>
 #include <sys/random.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -32,6 +33,7 @@
 #include <sys/types.h>
 #include <sys/un.h>
 #include <sys/wait.h>
+#include <sys/xattr.h>
 #include <system_error>
 #include <unistd.h>
 #include <unordered_map>
@@ -582,6 +584,15 @@ auto terminate_process(const ProcessId pid) -> void {
     (void)::syscall(SYS_kill, pid, terminate_signal);
 }
 
+[[nodiscard]] auto wait_for_child_exit(const ProcessId pid) -> bool {
+    while (::waitpid(pid, nullptr, 0) < 0) {
+        if (errno != EINTR) {
+            return errno == ECHILD;
+        }
+    }
+    return true;
+}
+
 [[nodiscard]] auto release_child(const int gate, const ProcessId pid) -> bool {
     // The broker was checked to be single-threaded before fork; ignore EPIPE's signal only
     // around this one pipe write so a dead held child cannot kill the broker before cleanup.
@@ -669,9 +680,15 @@ auto cleanup_failed_release(const RequestId &request, const std::string &name) -
     Descriptor const executable{
         ::openat(directory->get(), path.filename().c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW)};
     struct stat metadata{};
-    return executable.get() >= 0 && ::fstat(executable.get(), &metadata) == 0 &&
-           S_ISREG(metadata.st_mode) && metadata.st_uid == 0 && metadata.st_gid == 0 &&
-           (metadata.st_mode & 0022U) == 0U && (metadata.st_mode & 0100U) != 0U;
+    if (executable.get() < 0 || ::fstat(executable.get(), &metadata) != 0 ||
+        !S_ISREG(metadata.st_mode) || metadata.st_uid != 0 || metadata.st_gid != 0 ||
+        (metadata.st_mode & (S_ISUID | S_ISGID | 0022U)) != 0U ||
+        (metadata.st_mode & 0100U) == 0U) {
+        return false;
+    }
+    errno = 0;
+    return ::fgetxattr(executable.get(), "security.capability", nullptr, 0U) < 0 &&
+           errno == ENODATA;
 }
 
 [[nodiscard]] auto scoped_relay_launch_is_admissible(const Route &route,
@@ -770,13 +787,17 @@ enum class RelayDescriptorDirection {
     -> void {
     (void)::close(gate_write);
     (void)::close(ready_read);
-    if (::setgroups(groups.size(), groups.data()) != 0 || ::setgid(gid) != 0 ||
+    if (::prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 ||
+        ::setgroups(groups.size(), groups.data()) != 0 || ::setgid(gid) != 0 ||
         ::setuid(uid) != 0 || ::chdir("/") != 0) {
         _exit(125);
     }
+    Descriptor const relay_input{::fcntl(input, F_DUPFD_CLOEXEC, STDERR_FILENO + 1)};
+    Descriptor const relay_output{::fcntl(output, F_DUPFD_CLOEXEC, STDERR_FILENO + 1)};
     Descriptor const null_output{::open("/dev/null", O_WRONLY | O_CLOEXEC | O_NOFOLLOW)};
-    if (null_output.get() < 0 || ::dup2(input, STDIN_FILENO) != STDIN_FILENO ||
-        ::dup2(output, STDOUT_FILENO) != STDOUT_FILENO ||
+    if (relay_input.get() < 0 || relay_output.get() < 0 || null_output.get() < 0 ||
+        ::dup2(relay_input.get(), STDIN_FILENO) != STDIN_FILENO ||
+        ::dup2(relay_output.get(), STDOUT_FILENO) != STDOUT_FILENO ||
         ::dup2(null_output.get(), STDERR_FILENO) != STDERR_FILENO) {
         _exit(125);
     }
@@ -1140,7 +1161,7 @@ auto launch_scope(const Route &route, const Argv &argv,
 
 auto launch_scoped_relay(const Route &route, std::vector<ReceivedFd> descriptors,
                          const std::optional<std::chrono::nanoseconds> requested_deadline)
-    -> Result<ScopedRelayLaunch> {
+    -> Result<PendingScopedRelayLaunch> {
     const auto launch_started = now();
     const auto deadline = scope_launch_deadline(route, requested_deadline, launch_started);
     if (!scoped_relay_launch_is_admissible(route, descriptors, deadline, launch_started)) {
@@ -1180,7 +1201,7 @@ auto launch_scoped_relay(const Route &route, std::vector<ReceivedFd> descriptors
         return std::unexpected{Error::unavailable};
     }
     Descriptor gate_read{gate[0]};
-    const Descriptor gate_write{gate[1]};
+    Descriptor gate_write{gate[1]};
     std::array<int, 2> ready{};
     if (::pipe2(ready.data(), O_CLOEXEC) != 0) {
         return std::unexpected{Error::unavailable};
@@ -1265,15 +1286,9 @@ auto launch_scoped_relay(const Route &route, std::vector<ReceivedFd> descriptors
                                         .launcher = *identity,
                                     });
     }
-    if (!release_child(gate_write.get(), child)) {
-        cleanup_failed_release(request, name);
-        return std::unexpected{Error::unknown_execution_outcome};
-    }
     created_cgroup.publish();
-    return ScopedRelayLaunch{
-        .scope = scope,
-        .launcher_pidfd = ReceivedFd{delivered_pidfd.release()},
-    };
+    return PendingScopedRelayLaunch{scope, ReceivedFd{delivered_pidfd.release()},
+                                    ReceivedFd{gate_write.release()}};
 }
 
 auto verify_scope(const Scope &scope) -> Result<void> {
@@ -1424,6 +1439,55 @@ auto close_scope(const RequestId &id) -> Result<void> {
     const std::scoped_lock lock{registry.mutex};
     registry.held.erase(scope_name(id));
     return {};
+}
+
+PendingScopedRelayLaunch::PendingScopedRelayLaunch(const Scope &scope_value, ReceivedFd pidfd,
+                                                   ReceivedFd release_gate) noexcept
+    : scope_{scope_value}, launcher_pidfd_{std::move(pidfd)},
+      release_gate_{std::move(release_gate)} {}
+
+PendingScopedRelayLaunch::PendingScopedRelayLaunch(PendingScopedRelayLaunch &&other) noexcept
+    : scope_{other.scope_}, launcher_pidfd_{std::move(other.launcher_pidfd_)},
+      release_gate_{std::move(other.release_gate_)}, pending_{std::exchange(other.pending_, false)} {}
+
+PendingScopedRelayLaunch::~PendingScopedRelayLaunch() { (void)cancel(); }
+
+auto PendingScopedRelayLaunch::release() -> Result<void> {
+    if (!pending_ || release_gate_.get() < 0) {
+        return std::unexpected{Error::denied};
+    }
+    if (!release_child(release_gate_.get(), scope_.launcher.pid)) {
+        release_gate_ = ReceivedFd{};
+        pending_ = false;
+        const auto closed = close_scope(scope_.request_id);
+        return std::unexpected{closed.has_value() ? Error::unknown_execution_outcome
+                                                  : closed.error()};
+    }
+    release_gate_ = ReceivedFd{};
+    pending_ = false;
+    return {};
+}
+
+auto PendingScopedRelayLaunch::cancel() -> Result<void> {
+    if (!pending_) {
+        return {};
+    }
+    release_gate_ = ReceivedFd{};
+    pending_ = false;
+    terminate_process(scope_.launcher.pid);
+    const bool reaped = wait_for_child_exit(scope_.launcher.pid);
+    const auto closed = close_scope(scope_.request_id);
+    if (!reaped) {
+        return std::unexpected{closed.has_value() ? Error::unknown_execution_outcome
+                                                  : closed.error()};
+    }
+    return closed;
+}
+
+auto PendingScopedRelayLaunch::scope() const noexcept -> const Scope & { return scope_; }
+
+auto PendingScopedRelayLaunch::launcher_pidfd() const noexcept -> int {
+    return launcher_pidfd_.get();
 }
 
 } // namespace omarchy::privilege
