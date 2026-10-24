@@ -42,6 +42,9 @@ readonly outcomes_test="${repository_dir}/tests/native/privilege/outcomes_test.c
 readonly requester_submissions_header="${source_dir}/requester_submissions.hpp"
 readonly requester_submissions="${source_dir}/requester_submissions.cpp"
 readonly requester_submissions_test="${repository_dir}/tests/native/privilege/requester_submissions_test.cpp"
+readonly requester_status_proof_header="${source_dir}/requester_status_proof.hpp"
+readonly requester_status_proof="${source_dir}/requester_status_proof.cpp"
+readonly requester_status_proof_test="${repository_dir}/tests/native/privilege/requester_status_proof_test.cpp"
 readonly scope="${source_dir}/scope.cpp"
 readonly scope_suite="${repository_dir}/privilege/lab/scope_suite.cpp"
 readonly scope_test="${repository_dir}/tests/native/privilege/scope_test.cpp"
@@ -87,6 +90,7 @@ run_format() {
         "${origin_preflight_header}" "${origin_preflight}" "${origin_preflight_test}" \
         "${protocol_test}" "${source_dir}/outcomes.hpp" "${outcomes}" "${outcomes_test}" \
         "${requester_submissions_header}" "${requester_submissions}" "${requester_submissions_test}" \
+        "${requester_status_proof_header}" "${requester_status_proof}" "${requester_status_proof_test}" \
         "${source_dir}/scope.hpp" "${scope}" "${scope_suite}" "${scope_test}" \
         "${authority_suite}" "${callback_suite}" "${authority_marker_test}" "${scope_outcome_marker_test}" \
         "${source_dir}/launcher.hpp" "${launcher}" "${offline_verifier}" "${launcher_test}" \
@@ -108,6 +112,7 @@ run_lint() {
         "${status_wire_test}" "${status_session}" \
         "${status_session_test}" "${status_owner_adapter}" "${status_owner_adapter_test}" "${outcomes}" \
         "${requester_submissions}" "${requester_submissions_test}" \
+        "${requester_status_proof}" "${requester_status_proof_test}" \
         "${status_helper_crypto}" "${status_helper_crypto_test}" \
         "${status_runtime}" "${status_runtime_test}" \
         "${origin_preflight}" "${origin_preflight_test}" \
