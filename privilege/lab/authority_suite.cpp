@@ -2190,9 +2190,8 @@ struct ReverseWorkerContext final {
     std::unique_ptr<privilege::Launcher> launcher;
 };
 
-auto reverse_worker_context(const char direction, const std::filesystem::path &image,
-                            const std::filesystem::path &enrollment,
-                            const std::filesystem::path &review,
+auto reverse_worker_context(const char direction,
+                            const privilege::AuthorityInstance &shared_instance,
                             const std::filesystem::path &administrator_enrollment,
                             const privilege::ByteView public_key)
     -> std::optional<ReverseWorkerContext> {
@@ -2200,15 +2199,11 @@ auto reverse_worker_context(const char direction, const std::filesystem::path &i
         std::cerr << "authority reverse stage=mount direction=" << direction << '\n';
         return std::nullopt;
     }
-    auto profile = privilege::capture_profile(sources(image, enrollment, review));
-    auto instance = profile.has_value() ? privilege::activate_profile(*profile)
-                                        : privilege::Result<privilege::AuthorityInstance>{
-                                              std::unexpected{privilege::Error::denied}};
-    if (!instance.has_value()) {
+    if (!privilege::verify_instance(shared_instance).has_value()) {
         std::cerr << "authority reverse stage=profile direction=" << direction << '\n';
         return std::nullopt;
     }
-    auto route = route_for(*instance, public_key);
+    auto route = route_for(shared_instance, public_key);
     if (!route.has_value()) {
         return std::nullopt;
     }
@@ -2233,14 +2228,14 @@ auto reverse_worker_context(const char direction, const std::filesystem::path &i
     privilege::LauncherOptions options;
     options.controller_requirement =
         privilege::LauncherOptions::ControllerRequirement::disposable_guest_compatibility;
-    auto launcher = privilege::Launcher::create(*instance, *route, **outcomes,
+    auto launcher = privilege::Launcher::create(shared_instance, *route, **outcomes,
                                                 administrator_enrollment, options);
     if (!launcher.has_value()) {
         std::cerr << "authority reverse stage=launcher direction=" << direction << '\n';
         return std::nullopt;
     }
     return ReverseWorkerContext{
-        .instance = std::move(*instance),
+        .instance = shared_instance,
         .route = std::move(*route),
         .outcomes = std::move(*outcomes),
         .scope = std::move(owned_scope),
@@ -2253,12 +2248,12 @@ auto reverse_worker_failure(const char direction, const std::string_view stage) 
     return 1;
 }
 
-auto reverse_worker(const char direction, const int channel, const std::filesystem::path &image,
-                    const std::filesystem::path &enrollment, const std::filesystem::path &review,
+auto reverse_worker(const char direction, const int channel,
+                    const privilege::AuthorityInstance &shared_instance,
                     const std::filesystem::path &administrator_enrollment,
                     const privilege::ByteView public_key) -> int {
-    auto context = reverse_worker_context(direction, image, enrollment, review,
-                                          administrator_enrollment, public_key);
+    auto context =
+        reverse_worker_context(direction, shared_instance, administrator_enrollment, public_key);
     if (!context.has_value()) {
         return 1;
     }
@@ -2428,6 +2423,14 @@ auto run_reverse_supervised(const std::filesystem::path &image,
         std::cerr << "authority reverse stage=setup\n";
         return 1;
     }
+    auto profile = privilege::capture_profile(sources(image, enrollment, review));
+    auto instance = profile.has_value() ? privilege::activate_profile(*profile)
+                                        : privilege::Result<privilege::AuthorityInstance>{
+                                              std::unexpected{privilege::Error::denied}};
+    if (!instance.has_value()) {
+        std::cerr << "authority reverse stage=profile_once\n";
+        return 1;
+    }
     std::array<int, 2> first_channel{};
     std::array<int, 2> second_channel{};
     if (::socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, first_channel.data()) != 0) {
@@ -2452,8 +2455,8 @@ auto run_reverse_supervised(const std::filesystem::path &image,
         first_receiver.reset();
         second_receiver.reset();
         second_sender.reset();
-        _exit(reverse_worker('A', first_sender.get(), image, enrollment, review,
-                             administrator_enrollment, *public_key));
+        _exit(reverse_worker('A', first_sender.get(), *instance, administrator_enrollment,
+                             *public_key));
     }
     first_sender.reset();
     if (first <= 0) {
@@ -2464,8 +2467,8 @@ auto run_reverse_supervised(const std::filesystem::path &image,
         (void)::close(marker_descriptor);
         first_receiver.reset();
         second_receiver.reset();
-        _exit(reverse_worker('B', second_sender.get(), image, enrollment, review,
-                             administrator_enrollment, *public_key));
+        _exit(reverse_worker('B', second_sender.get(), *instance, administrator_enrollment,
+                             *public_key));
     }
     second_sender.reset();
     if (second <= 0) {
@@ -2578,6 +2581,75 @@ auto reverse_barrier_probe() -> int {
     const auto first_status = wait_for_death_worker(first);
     const auto second_status = wait_for_death_worker(second);
     return released && first_status == 0 && second_status == 0 ? 0 : 1;
+}
+
+auto reverse_shared_profile_worker(const int channel, const char direction,
+                                   const privilege::AuthorityInstance &instance) -> int {
+    ReverseProof proof{};
+    proof.direction = direction;
+    proof.mount_namespace = instance.mount_namespace;
+    proof.frame = instance.profile.value;
+    proof.job.value.front() = direction == 'A' ? std::byte{0x41} : std::byte{0x42};
+    return reverse_send_proof(channel, proof) ? 0 : 1;
+}
+
+auto reverse_shared_profile_probe() -> int {
+    privilege::AuthorityInstance activated{};
+    activated.profile.value = bytes("one-activated-profile");
+    activated.mount_namespace = 123U;
+    std::array<int, 2> first_channel{};
+    std::array<int, 2> second_channel{};
+    if (::socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, first_channel.data()) != 0) {
+        return 1;
+    }
+    Descriptor first_receiver{first_channel[0]};
+    Descriptor first_sender{first_channel[1]};
+    if (::socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, second_channel.data()) != 0) {
+        return 1;
+    }
+    Descriptor second_receiver{second_channel[0]};
+    Descriptor second_sender{second_channel[1]};
+    const auto first = ::fork();
+    if (first == 0) {
+        (void)::close(marker_descriptor);
+        first_receiver.reset();
+        second_receiver.reset();
+        second_sender.reset();
+        _exit(reverse_shared_profile_worker(first_sender.get(), 'A', activated));
+    }
+    first_sender.reset();
+    if (first <= 0) {
+        return 1;
+    }
+    const auto second = ::fork();
+    if (second == 0) {
+        (void)::close(marker_descriptor);
+        first_receiver.reset();
+        second_receiver.reset();
+        _exit(reverse_shared_profile_worker(second_sender.get(), 'B', activated));
+    }
+    second_sender.reset();
+    if (second <= 0) {
+        first_receiver.reset();
+        (void)wait_for_death_worker(first);
+        return 1;
+    }
+    auto first_proof = reverse_receive_proof(first_receiver.get());
+    auto second_proof = reverse_receive_proof(second_receiver.get());
+    first_receiver.reset();
+    second_receiver.reset();
+    const auto first_status = wait_for_death_worker(first);
+    const auto second_status = wait_for_death_worker(second);
+    return first_proof.has_value() && second_proof.has_value() && first_status == 0 &&
+                   second_status == 0 && first_proof->direction == 'A' &&
+                   second_proof->direction == 'B' &&
+                   first_proof->job.value != second_proof->job.value &&
+                   first_proof->frame == activated.profile.value &&
+                   second_proof->frame == activated.profile.value &&
+                   first_proof->mount_namespace == activated.mount_namespace &&
+                   second_proof->mount_namespace == activated.mount_namespace
+               ? 0
+               : 1;
 }
 
 auto wait_for_death_worker(const int worker) -> std::optional<int> {
@@ -2711,6 +2783,9 @@ auto guarded_probe(const std::string_view command, char *const executable) -> st
     }
     if (command == "reverse-barrier-probe") {
         return reverse_barrier_probe();
+    }
+    if (command == "reverse-shared-profile-probe") {
+        return reverse_shared_profile_probe();
     }
     return std::nullopt;
 }
