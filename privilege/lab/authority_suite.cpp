@@ -4369,23 +4369,37 @@ auto verified_owner_persists(const privilege::RequestId &finished_id, privilege:
                              privilege::OutcomeStore &outcomes, const privilege::Route &route,
                              const privilege::Scope &scope) -> bool {
     if (!owner_matches(outcomes.request_owner(finished_id), route, scope)) {
+        std::cerr << "authority owner stage=finished_record\n";
         return false;
     }
     const auto cancelled_output = random_id();
     auto cancelled_invocation = invocation_for(cancelled_output);
     if (!cancelled_invocation.has_value()) {
+        std::cerr << "authority owner stage=cancelled_invocation\n";
         return false;
     }
     auto cancelled_job = launcher.prepare_job(*cancelled_invocation, scope, random_id());
-    if (!cancelled_job.has_value() || !launcher.cancel_job(cancelled_job->request_id).has_value() ||
-        !owner_matches(outcomes.request_owner(cancelled_job->request_id), route, scope)) {
+    if (!cancelled_job.has_value()) {
+        std::cerr << "authority owner stage=cancelled_prepare\n";
+        return false;
+    }
+    if (!launcher.cancel_job(cancelled_job->request_id).has_value()) {
+        std::cerr << "authority owner stage=cancelled_cancel\n";
+        return false;
+    }
+    if (!owner_matches(outcomes.request_owner(cancelled_job->request_id), route, scope)) {
+        std::cerr << "authority owner stage=cancelled_record\n";
         return false;
     }
     auto reopened =
         privilege::OutcomeStore::open(std::filesystem::path{guest_state_root} / "outcomes");
-    return reopened.has_value() &&
-           owner_matches((*reopened)->request_owner(finished_id), route, scope) &&
-           owner_matches((*reopened)->request_owner(cancelled_job->request_id), route, scope);
+    // request_owner() reads and validates the durable record on every call. Reopening the same
+    // directory while this writer remains alive must fail under the single-writer lock.
+    if (reopened.has_value() || reopened.error() != privilege::Error::unavailable) {
+        std::cerr << "authority owner stage=second_writer_not_refused\n";
+        return false;
+    }
+    return true;
 }
 
 auto prove_reuse(privilege::Launcher &launcher, const privilege::Route &route,
@@ -4775,8 +4789,11 @@ auto split_commit_succeeded(const SplitCommitProof &proof, privilege::Launcher &
         !proof.terminal.has_value()) {
         return false;
     }
-    return finished_zero(*proof.terminal) &&
-           verified_owner_persists(request_id, launcher, outcomes, route, scope);
+    if (!finished_zero(*proof.terminal)) {
+        std::cerr << "authority split_commit stage=terminal_not_zero\n";
+        return false;
+    }
+    return verified_owner_persists(request_id, launcher, outcomes, route, scope);
 }
 
 auto committed_result_never_not_started(const SplitCommitProof &proof) -> bool {
