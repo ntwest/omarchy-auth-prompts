@@ -52,7 +52,8 @@ template <std::size_t Size>
     result.reply_server_pid = 77;
     result.reply_server_start = 88U;
     result.issued_at = std::chrono::seconds{10};
-    result.expires_at = result.issued_at + std::chrono::seconds{2};
+    result.admission_open_expires_at = result.issued_at + std::chrono::seconds{2};
+    result.reply_expires_at = result.issued_at + std::chrono::seconds{120};
     result.issuer_broker.pinned_key = bytes("issuer");
     result.issuer_boot_identity.value = privilege::Bytes(32U, std::byte{3});
     result.approval_seat.pinned_key = bytes("seat");
@@ -194,8 +195,14 @@ class FixtureKeyResolver final : public privilege::PopupAdmissionKeyResolver {
     trailing.push_back(std::byte{});
     auto non_root = value;
     non_root.reply_server_uid = 1000U;
-    auto overlong = value;
-    overlong.expires_at += std::chrono::nanoseconds{1};
+    auto overlong_open = value;
+    overlong_open.admission_open_expires_at += std::chrono::nanoseconds{1};
+    auto overlong_reply = value;
+    overlong_reply.reply_expires_at = overlong_reply.issued_at +
+                                      privilege::Limits::maximum_approval_duration +
+                                      std::chrono::nanoseconds{1};
+    auto reply_before_open = value;
+    reply_before_open.reply_expires_at = reply_before_open.admission_open_expires_at;
     return check(decoded.has_value(), "canonical record decodes") &&
            check(privilege::encode_popup_admission_record(*decoded).has_value() &&
                      *privilege::encode_popup_admission_record(*decoded) == *encoded,
@@ -204,8 +211,37 @@ class FixtureKeyResolver final : public privilege::PopupAdmissionKeyResolver {
                  "trailing record refuses") &&
            check(!privilege::encode_popup_admission_record(non_root).has_value(),
                  "non-root reply endpoint refuses") &&
-           check(!privilege::encode_popup_admission_record(overlong).has_value(),
-                 "over-two-second record refuses");
+           check(!privilege::encode_popup_admission_record(overlong_open).has_value(),
+                 "over-two-second admission opening refuses") &&
+           check(!privilege::encode_popup_admission_record(overlong_reply).has_value(),
+                 "overlong reply lifetime refuses") &&
+           check(!privilege::encode_popup_admission_record(reply_before_open).has_value(),
+                 "reply deadline must follow admission opening");
+}
+
+[[nodiscard]] auto canonical_admission_record_matches_cross_language_vector() -> bool {
+    constexpr std::string_view record_golden{
+        "50554101b70101010101010101010101010101010100000020303132333435363738396162636465"
+        "66303132333435363738396162636465660000002009090909090909090909090909090909090909"
+        "09090909090909090909090909000000200202020202020202020202020202020202020202020202"
+        "02020202020202020200000006007265706c7900000000000000000000004d000000000000005800"
+        "000002540be40000000002cb4178000000001e449a94000000000669737375657200000020030303"
+        "03030303030303030303030303030303030303030303030303030303030000000473656174000000"
+        "325348413235363a4141414141414141414141414141414141414141414141414141414141414141"
+        "41414141414141414141410404040404040404040404040404040404040404040404040404040404"
+        "040404"};
+    const auto value = admission();
+    const auto encoded = privilege::encode_popup_admission_record(value);
+    if (!encoded.has_value()) {
+        return false;
+    }
+    const auto decoded = privilege::decode_popup_admission_record(*encoded);
+    return check(hex(*encoded) == record_golden,
+                 "admission record matches cross-language vector") &&
+           check(decoded.has_value() &&
+                     decoded->admission_open_expires_at == value.admission_open_expires_at &&
+                     decoded->reply_expires_at == value.reply_expires_at,
+                 "admission record preserves distinct deadlines");
 }
 
 [[nodiscard]] auto canonical_card_binds_displayed_context() -> bool {
@@ -369,6 +405,64 @@ class FixtureKeyResolver final : public privilege::PopupAdmissionKeyResolver {
            check(verifier.calls() == 0U, "wrong card request ID does not reach verifier");
 }
 
+[[nodiscard]] auto root_signed_record_enforces_target_reply_lifetime() -> bool {
+    const FixtureClock clock;
+    FixtureVerifier verifier;
+    FixtureKeyResolver key_resolver;
+    const auto registry =
+        privilege::PopupAdmissionUseRegistry::create(2U, verifier, key_resolver, clock);
+    if (!registry.has_value()) {
+        return false;
+    }
+    auto value = admission();
+    const auto displayed_card = card();
+    const auto card_digest = privilege::popup_admission_card_digest(displayed_card);
+    if (!card_digest.has_value()) {
+        return false;
+    }
+    value.displayed_card_digest = *card_digest;
+    value.reply_expires_at += std::chrono::nanoseconds{1};
+    const privilege::SignedPopupAdmission signed_value{
+        .admission = value,
+        .signature = bytes("signature"),
+    };
+    const auto result = (*registry)->consume(signed_value, binding(value, displayed_card),
+                                             value.issuer_broker, value.issuer_boot_identity);
+    return check(!result.has_value() && result.error() == privilege::Error::invalid_input,
+                 "reply deadline cannot exceed target signed remaining lifetime") &&
+           check(verifier.calls() == 0U, "overlong target reply lifetime does not reach verifier");
+}
+
+[[nodiscard]] auto admission_open_window_expires_before_reply_window() -> bool {
+    FixtureClock clock;
+    FixtureVerifier verifier;
+    FixtureKeyResolver key_resolver;
+    const auto registry =
+        privilege::PopupAdmissionUseRegistry::create(2U, verifier, key_resolver, clock);
+    if (!registry.has_value()) {
+        return false;
+    }
+    auto value = admission();
+    const auto displayed_card = card();
+    const auto card_digest = privilege::popup_admission_card_digest(displayed_card);
+    if (!card_digest.has_value()) {
+        return false;
+    }
+    value.displayed_card_digest = *card_digest;
+    clock.value = value.admission_open_expires_at;
+    const privilege::SignedPopupAdmission signed_value{
+        .admission = value,
+        .signature = bytes("signature"),
+    };
+    const auto result = (*registry)->consume(signed_value, binding(value, displayed_card),
+                                             value.issuer_broker, value.issuer_boot_identity);
+    return check(!result.has_value() && result.error() == privilege::Error::expired,
+                 "card opening refuses after its short admission window") &&
+           check(clock.value < value.reply_expires_at,
+                 "reply window remains distinct from expired admission opening") &&
+           check(verifier.calls() == 0U, "expired opening does not reach verifier");
+}
+
 [[nodiscard]] auto root_signed_record_consumes_once() -> bool {
     const FixtureClock clock;
     FixtureVerifier verifier;
@@ -430,7 +524,7 @@ class FixtureKeyResolver final : public privilege::PopupAdmissionKeyResolver {
     wrong_issuer.pinned_key = bytes("other");
     const auto issuer = (*registry)->consume(signed_value, binding(value, displayed_card),
                                              wrong_issuer, value.issuer_boot_identity);
-    clock.value = value.expires_at;
+    clock.value = value.admission_open_expires_at;
     const auto expired = (*registry)->consume(signed_value, binding(value, displayed_card),
                                               value.issuer_broker, value.issuer_boot_identity);
     return check(!issuer.has_value() && issuer.error() == privilege::Error::invalid_input,
@@ -472,11 +566,14 @@ class FixtureKeyResolver final : public privilege::PopupAdmissionKeyResolver {
 
 auto main() -> int {
     return canonical_record_refuses_changed_bindings() &&
+                   canonical_admission_record_matches_cross_language_vector() &&
                    canonical_card_binds_displayed_context() &&
                    root_signed_record_refuses_key_not_shown_on_card() &&
                    root_signed_record_refuses_key_label_not_in_root_enrollment() &&
                    root_signed_record_refuses_changed_target_challenge() &&
                    root_signed_record_refuses_card_for_another_request() &&
+                   root_signed_record_enforces_target_reply_lifetime() &&
+                   admission_open_window_expires_before_reply_window() &&
                    root_signed_record_consumes_once() && rejects_expiry_and_issuer_changes() &&
                    rejects_expiry_during_signature_verification()
                ? 0

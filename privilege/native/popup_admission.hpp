@@ -37,7 +37,13 @@ struct PopupAdmission final {
     ProcessId reply_server_pid{};
     ProcessStartIdentity reply_server_start{};
     std::chrono::nanoseconds issued_at{};
-    std::chrono::nanoseconds expires_at{};
+    // The shell must begin presenting this signed card within this short local window. It is
+    // distinct from the reply deadline so normal PIN entry and touch do not inherit the 2s
+    // freshness window used to admit the card.
+    std::chrono::nanoseconds admission_open_expires_at{};
+    // The root reply listener accepts one PIN only before this deadline. Its duration is bounded
+    // by the target-signed remaining approval lifetime and by root seat policy.
+    std::chrono::nanoseconds reply_expires_at{};
     MachineIdentity issuer_broker;
     BootIdentity issuer_boot_identity;
     MachineIdentity approval_seat;
@@ -53,7 +59,8 @@ struct SignedPopupAdmission final {
 // PUC\x01 is the card contract between the root admission service and the user-session panel.
 // The target lifetime is a signed duration from the target's boot epoch. It is descriptive only:
 // the seat never compares that duration to its own monotonic clock. The panel's live countdown is
-// derived solely from PopupAdmission::expires_at after its signature is verified.
+// derived from PopupAdmission::reply_expires_at after its signature is verified. The short
+// PopupAdmission::admission_open_expires_at deadline only controls the initial card opening.
 struct PopupAdmissionCard final {
     RequestId request_id;
     BootIdentity target_boot_identity;

@@ -1,4 +1,29 @@
 {
+  "admission_record": {
+    "record": "PUA\\u0001",
+    "signature_purpose": "0xb7 omarchy-privilege-popup-admission-v1",
+    "field_order": [
+      "request_id: 16 raw bytes",
+      "request_key: u32 big-endian length then bytes",
+      "target_challenge_digest: u32 big-endian length then 32 bytes",
+      "displayed_card_digest: u32 big-endian length then 32 bytes",
+      "reply_socket_address: u32 big-endian length then abstract AF_UNIX bytes",
+      "reply_server_uid: u32 big-endian, zero",
+      "reply_server_pid: u64 big-endian",
+      "reply_server_start: u64 big-endian",
+      "issued_at_ns: u64 big-endian",
+      "admission_open_expires_at_ns: u64 big-endian",
+      "reply_expires_at_ns: u64 big-endian",
+      "issuer_broker, issuer_boot_identity, approval_seat, selected_key, one_use_nonce"
+    ],
+    "time_rules": {
+      "admission_open": "strictly after issued_at and no more than 2 seconds later; checked only before the fixed verifier opens the card",
+      "reply": "strictly after admission_open; bounded by the target-signed PUC remaining lifetime and the root seat policy, never more than 600 seconds after issued_at"
+    },
+    "golden_vector": {
+      "record_hex": "50554101b70101010101010101010101010101010100000020303132333435363738396162636465663031323334353637383961626364656600000020090909090909090909090909090909090909090909090909090909090909090900000020020202020202020202020202020202020202020202020202020202020202020200000006007265706c7900000000000000000000004d000000000000005800000002540be40000000002cb4178000000001e449a9400000000066973737565720000002003030303030303030303030303030303030303030303030303030303030303030000000473656174000000325348413235363a414141414141414141414141414141414141414141414141414141414141414141414141414141414141410404040404040404040404040404040404040404040404040404040404040404"
+    }
+  },
   "record": "PUC\\u0001",
   "hash": "SHA-256 of the complete canonical PUC record, with no additional prefix",
   "field_order": [

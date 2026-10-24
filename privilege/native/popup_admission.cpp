@@ -37,7 +37,7 @@ constexpr std::size_t boot_identity_bytes{32U};
 constexpr std::size_t maximum_machine_identity_bytes{512U};
 constexpr std::size_t maximum_socket_address_bytes{108U};
 constexpr std::size_t maximum_request_key_bytes{64U};
-constexpr auto maximum_lifetime = std::chrono::seconds{2};
+constexpr auto maximum_admission_open_lifetime = std::chrono::seconds{2};
 constexpr UserId root_uid{0U};
 constexpr std::size_t maximum_card_label_bytes{80U};
 constexpr std::size_t maximum_key_fingerprint_bytes{50U};
@@ -189,7 +189,8 @@ template <std::size_t Size>
         !valid_abstract_socket_address(admission.reply_socket_address) ||
         admission.reply_server_uid != root_uid || admission.reply_server_pid <= 0 ||
         admission.reply_server_start == 0U || admission.issued_at.count() < 0 ||
-        admission.expires_at.count() < admission.issued_at.count() ||
+        admission.admission_open_expires_at.count() <= admission.issued_at.count() ||
+        admission.reply_expires_at <= admission.admission_open_expires_at ||
         admission.issuer_broker.pinned_key.empty() ||
         admission.issuer_broker.pinned_key.size() > maximum_machine_identity_bytes ||
         admission.issuer_boot_identity.value.size() != boot_identity_bytes ||
@@ -199,12 +200,15 @@ template <std::size_t Size>
         !nonzero(admission.one_use_nonce.value)) {
         return false;
     }
-    const auto lifetime = admission.expires_at - admission.issued_at;
-    return lifetime > std::chrono::nanoseconds{} && lifetime <= maximum_lifetime;
+    const auto admission_open_lifetime = admission.admission_open_expires_at - admission.issued_at;
+    const auto reply_lifetime = admission.reply_expires_at - admission.issued_at;
+    return admission_open_lifetime <= maximum_admission_open_lifetime &&
+           reply_lifetime <= Limits::maximum_approval_duration;
 }
 
 [[nodiscard]] auto matches(const PopupAdmission &admission, const PopupAdmissionBinding &expected,
                            const PopupCardDigest &card_digest) noexcept -> bool {
+    const auto reply_lifetime = admission.reply_expires_at - admission.issued_at;
     return admission.request_id.value == expected.request_id.value &&
            admission.request_key == expected.request_key &&
            admission.target_challenge_digest.value == expected.target_challenge_digest.value &&
@@ -213,6 +217,8 @@ template <std::size_t Size>
            admission.reply_server_uid == expected.reply_server_uid &&
            admission.reply_server_pid == expected.reply_server_pid &&
            admission.reply_server_start == expected.reply_server_start &&
+           reply_lifetime > std::chrono::nanoseconds{} &&
+           reply_lifetime <= expected.displayed_card.target_remaining_lifetime &&
            admission.approval_seat.pinned_key == expected.approval_seat.pinned_key &&
            admission.selected_key.value == expected.selected_key.value;
 }
@@ -475,7 +481,8 @@ auto PopupAdmissionUseRegistry::consume(const SignedPopupAdmission &submission,
     }
     const std::scoped_lock lock{mutex_};
     const auto now = clock_.now();
-    if (now < submission.admission.issued_at || now >= submission.admission.expires_at ||
+    if (now < submission.admission.issued_at ||
+        now >= submission.admission.admission_open_expires_at ||
         consumed_nonces_.contains(submission.admission.one_use_nonce.value)) {
         return std::unexpected{Error::expired};
     }
@@ -491,7 +498,7 @@ auto PopupAdmissionUseRegistry::consume(const SignedPopupAdmission &submission,
     }
     const auto verified_at = clock_.now();
     if (verified_at < submission.admission.issued_at ||
-        verified_at >= submission.admission.expires_at) {
+        verified_at >= submission.admission.admission_open_expires_at) {
         return std::unexpected{Error::expired};
     }
     if (consumed_nonces_.size() == maximum_consumed_) {
@@ -514,7 +521,8 @@ auto encode_popup_admission_record(const PopupAdmission &admission) -> Result<By
         !write_uid(writer, admission.reply_server_uid) ||
         !write_pid(writer, admission.reply_server_pid) ||
         !writer.u64(admission.reply_server_start) || !write_time(writer, admission.issued_at) ||
-        !write_time(writer, admission.expires_at) ||
+        !write_time(writer, admission.admission_open_expires_at) ||
+        !write_time(writer, admission.reply_expires_at) ||
         !writer.blob(admission.issuer_broker.pinned_key, maximum_machine_identity_bytes) ||
         !writer.blob(admission.issuer_boot_identity.value, boot_identity_bytes) ||
         !writer.blob(admission.approval_seat.pinned_key, maximum_machine_identity_bytes) ||
@@ -552,11 +560,16 @@ auto decode_popup_admission_record(const ByteView record) -> Result<PopupAdmissi
     const auto issued = start.has_value()
                             ? read_time(reader)
                             : Result<std::chrono::nanoseconds>{std::unexpected{start.error()}};
-    const auto expires = issued.has_value()
-                             ? read_time(reader)
-                             : Result<std::chrono::nanoseconds>{std::unexpected{issued.error()}};
-    const auto issuer = expires.has_value() ? reader.blob(maximum_machine_identity_bytes)
-                                            : Result<Bytes>{std::unexpected{expires.error()}};
+    const auto admission_open_expires =
+        issued.has_value() ? read_time(reader)
+                           : Result<std::chrono::nanoseconds>{std::unexpected{issued.error()}};
+    const auto reply_expires =
+        admission_open_expires.has_value()
+            ? read_time(reader)
+            : Result<std::chrono::nanoseconds>{std::unexpected{admission_open_expires.error()}};
+    const auto issuer = reply_expires.has_value()
+                            ? reader.blob(maximum_machine_identity_bytes)
+                            : Result<Bytes>{std::unexpected{reply_expires.error()}};
     const auto boot = issuer.has_value() ? reader.blob(boot_identity_bytes)
                                          : Result<Bytes>{std::unexpected{issuer.error()}};
     const auto seat = boot.has_value() ? reader.blob(maximum_machine_identity_bytes)
@@ -570,8 +583,9 @@ auto decode_popup_admission_record(const ByteView record) -> Result<PopupAdmissi
     if (!purpose.has_value() || *purpose != expected_purpose || !request.has_value() ||
         !request_key.has_value() || !target_digest.has_value() || !digest.has_value() ||
         !socket.has_value() || !uid.has_value() || !pid.has_value() || !start.has_value() ||
-        !issued.has_value() || !expires.has_value() || !issuer.has_value() || !boot.has_value() ||
-        !seat.has_value() || !key.has_value() || !nonce.has_value() || !reader.at_end()) {
+        !issued.has_value() || !admission_open_expires.has_value() || !reply_expires.has_value() ||
+        !issuer.has_value() || !boot.has_value() || !seat.has_value() || !key.has_value() ||
+        !nonce.has_value() || !reader.at_end()) {
         return std::unexpected{Error::invalid_input};
     }
     PopupAdmission admission{};
@@ -583,7 +597,8 @@ auto decode_popup_admission_record(const ByteView record) -> Result<PopupAdmissi
     admission.reply_server_pid = *pid;
     admission.reply_server_start = *start;
     admission.issued_at = *issued;
-    admission.expires_at = *expires;
+    admission.admission_open_expires_at = *admission_open_expires;
+    admission.reply_expires_at = *reply_expires;
     admission.issuer_broker.pinned_key = *issuer;
     admission.issuer_boot_identity.value = *boot;
     admission.approval_seat.pinned_key = *seat;
