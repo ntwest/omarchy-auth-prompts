@@ -77,11 +77,11 @@ auto TargetControllerRelay::Descriptor::reset(const int next) noexcept -> void {
     descriptor_ = next;
 }
 
-TargetControllerRelay::TargetControllerRelay(ProcessIdentity process, Descriptor pidfd,
-                                             Descriptor input_stream,
-                                             Descriptor output_stream) noexcept
+TargetControllerRelay::TargetControllerRelay(
+    ProcessIdentity process, Descriptor pidfd, Descriptor input_stream, Descriptor output_stream,
+    std::optional<RootValidatedRelayCapability> capability) noexcept
     : process_{process}, pidfd_{std::move(pidfd)}, input_stream_{std::move(input_stream)},
-      output_stream_{std::move(output_stream)} {}
+      output_stream_{std::move(output_stream)}, capability_{std::move(capability)} {}
 
 auto TargetControllerRelay::duplicate(const int descriptor) -> Result<Descriptor> {
     if (descriptor < 0) {
@@ -92,29 +92,20 @@ auto TargetControllerRelay::duplicate(const int descriptor) -> Result<Descriptor
                      : Result<Descriptor>{std::unexpected{Error::unavailable}};
 }
 
-auto TargetControllerRelay::create(KernelPeer relay_peer) -> Result<TargetControllerRelay> {
-    const ProcessIdentity process = relay_peer.process();
-    if (process.uid == 0U || process.pid <= 0 || process.start_identity == 0U ||
-        relay_peer.cgroup_identity() == 0U || relay_peer.pidfd() < 0) {
+auto TargetControllerRelay::create(RootValidatedRelayCapability capability)
+    -> Result<TargetControllerRelay> {
+    if (!capability.verify_live().has_value()) {
         return std::unexpected{Error::denied};
     }
-    auto streams = relay_peer.take_transferred_descriptors();
-    if (!validate_relay_stdio(streams).has_value()) {
-        return std::unexpected{Error::denied};
+    const ProcessIdentity process = capability.scope().launcher;
+    auto pidfd = duplicate(capability.pidfd());
+    auto input = duplicate(capability.input_stream());
+    auto output = duplicate(capability.output_stream());
+    if (!pidfd.has_value() || !input.has_value() || !output.has_value()) {
+        return std::unexpected{Error::unavailable};
     }
-    auto pidfd = duplicate(relay_peer.pidfd());
-    if (!pidfd.has_value()) {
-        return std::unexpected{pidfd.error()};
-    }
-    auto input = duplicate(streams[0].get());
-    if (!input.has_value()) {
-        return std::unexpected{input.error()};
-    }
-    auto output = duplicate(streams[1].get());
-    if (!output.has_value()) {
-        return std::unexpected{output.error()};
-    }
-    return TargetControllerRelay{process, std::move(*pidfd), std::move(*input), std::move(*output)};
+    return TargetControllerRelay{process, std::move(*pidfd), std::move(*input), std::move(*output),
+                                 std::move(capability)};
 }
 
 auto TargetControllerRelay::process() const noexcept -> const ProcessIdentity & { return process_; }
@@ -153,13 +144,15 @@ TargetController::TargetController(
     const ProcessIdentity relay_process, TargetControllerRelay::Descriptor pidfd,
     TargetControllerRelay::Descriptor input_stream, TargetControllerRelay::Descriptor output_stream,
     TargetControllerRelay::Descriptor seat_loss_event,
-    TargetControllerRelay::Descriptor precommit_peer, PrecommitSources sources, OwnedJob job,
+    TargetControllerRelay::Descriptor precommit_peer, PrecommitSources sources,
+    std::optional<RootValidatedRelayCapability> capability, OwnedJob job,
     const std::chrono::steady_clock::time_point deadline, TargetControllerOperations &operations,
     ConstructionToken) noexcept
     : relay_process_{relay_process}, pidfd_{std::move(pidfd)},
       input_stream_{std::move(input_stream)}, output_stream_{std::move(output_stream)},
       seat_loss_event_{std::move(seat_loss_event)}, precommit_peer_{std::move(precommit_peer)},
-      sources_{std::move(sources)}, job_{job}, deadline_{deadline}, operations_{operations} {}
+      sources_{std::move(sources)}, capability_{std::move(capability)}, job_{job},
+      deadline_{deadline}, operations_{operations} {}
 
 auto TargetController::create(TargetControllerRelay relay, const OwnedJob &job,
                               const std::chrono::steady_clock::time_point deadline,
@@ -175,6 +168,21 @@ auto TargetController::create(TargetControllerRelay relay, const OwnedJob &job,
                    ? Result<std::unique_ptr<TargetController>>{std::unexpected{failure}}
                    : Result<std::unique_ptr<TargetController>>{std::unexpected{cancelled.error()}};
     };
+    if (relay.capability_.has_value()) {
+        const Scope &scope = relay.capability_->scope();
+        const auto scope_deadline = std::chrono::steady_clock::time_point{scope.deadline};
+        if (job.route_id.value != scope.route_id.value ||
+            job.scope.route_id.value != scope.route_id.value ||
+            job.scope.request_id.value != scope.request_id.value ||
+            job.scope.cgroup_identity != scope.cgroup_identity ||
+            job.scope.deadline != scope.deadline || job.scope.state != scope.state ||
+            job.scope.launcher.uid != scope.launcher.uid ||
+            job.scope.launcher.pid != scope.launcher.pid ||
+            job.scope.launcher.start_identity != scope.launcher.start_identity ||
+            deadline > scope_deadline || !relay.capability_->verify_live().has_value()) {
+            return cancel_after_failure(Error::denied);
+        }
+    }
     TargetControllerRelay::Descriptor pidfd{relay.release_pidfd()};
     TargetControllerRelay::Descriptor input{relay.release_input_stream()};
     TargetControllerRelay::Descriptor output{relay.release_output_stream()};
@@ -197,10 +205,10 @@ auto TargetController::create(TargetControllerRelay relay, const OwnedJob &job,
     if (!sources.has_value()) {
         return cancel_after_failure(sources.error());
     }
-    return std::make_unique<TargetController>(relay.process(), std::move(pidfd), std::move(input),
-                                              std::move(output), std::move(seat_loss),
-                                              std::move(controller_peer), std::move(*sources), job,
-                                              deadline, operations, ConstructionToken{});
+    return std::make_unique<TargetController>(
+        relay.process(), std::move(pidfd), std::move(input), std::move(output),
+        std::move(seat_loss), std::move(controller_peer), std::move(*sources),
+        std::move(relay.capability_), job, deadline, operations, ConstructionToken{});
 }
 
 auto TargetController::cancel_held_job(const OwnedJob &job, TargetControllerOperations &operations)
@@ -228,6 +236,11 @@ TargetController::~TargetController() {
 auto TargetController::bind_precommit_sources() -> Result<void> {
     if (state_ != TargetControllerState::precommit || sources_bound_) {
         return std::unexpected{Error::denied};
+    }
+    if (capability_.has_value() && !capability_->verify_live().has_value()) {
+        const auto cancelled = cancel_precommit();
+        return cancelled.has_value() ? Result<void>{std::unexpected{Error::denied}}
+                                     : Result<void>{std::unexpected{cancelled.error()}};
     }
     const auto bound = operations_.bind_precommit_sources(job_, sources_);
     if (!bound.has_value()) {
@@ -286,7 +299,8 @@ auto TargetController::cancel_precommit() -> Result<void> {
 
 auto TargetController::tick() -> Result<TargetControllerState> {
     if (state_ == TargetControllerState::precommit) {
-        if (std::chrono::steady_clock::now() >= deadline_ || relay_lost()) {
+        if (std::chrono::steady_clock::now() >= deadline_ || relay_lost() ||
+            (capability_.has_value() && !capability_->verify_live().has_value())) {
             const auto cancelled = cancel_precommit();
             if (!cancelled.has_value()) {
                 return std::unexpected{cancelled.error()};

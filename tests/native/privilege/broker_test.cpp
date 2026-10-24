@@ -65,6 +65,8 @@ using PrepareAndSignOnward = privilege::Result<privilege::PreparedOnwardChalleng
                           std::span<const privilege::BrokerLauncherBinding>);
 static_assert(std::is_same_v<decltype(&privilege::Broker::prepare_and_sign_onward_internal),
                              PrepareAndSignOnward>);
+static_assert(!std::is_default_constructible_v<privilege::RootValidatedRelayCapability>);
+static_assert(!std::is_copy_constructible_v<privilege::RootValidatedRelayCapability>);
 
 namespace {
 [[nodiscard]] auto fail_child_pidfd_acquisition() -> bool & {
@@ -1926,9 +1928,12 @@ template <typename Mutator>
     const std::span<const privilege::BrokerLauncherBinding> no_launchers;
     const auto result =
         (*broker)->prepare_and_sign_onward_internal(*peer, request, authority, no_launchers);
+    const auto capability = (*broker)->claim_relay_capability_internal(*peer);
     return check(!result.has_value(), "onward admission refuses local peer before claim or job") &&
            check(::geteuid() == 0 || result.error() == privilege::Error::denied,
-                 "onward admission requires target root");
+                 "onward admission requires target root") &&
+           check(!capability.has_value() && capability.error() == privilege::Error::denied,
+                 "local peer cannot claim a scoped relay capability");
 }
 } // namespace
 

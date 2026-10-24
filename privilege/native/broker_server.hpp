@@ -71,6 +71,8 @@ class BrokerStatusServer final {
     // nonblocking, so a client that disconnects before acceptance cannot hold the event loop.
     [[nodiscard]] auto accept_client_for(std::chrono::milliseconds timeout) -> Result<void>;
     [[nodiscard]] auto serve_request() -> Result<void>;
+    // Advances deadline, relay-loss and held-job cleanup even without a new client.
+    [[nodiscard]] auto tick() -> Result<void>;
     [[nodiscard]] auto has_client() const noexcept -> bool;
 
     // Root-internal only: PRPC has no prepare operation. KernelPeer must come from a live,
@@ -83,6 +85,8 @@ class BrokerStatusServer final {
     [[nodiscard]] auto prepare_onward_internal(KernelPeer &peer, const Invocation &invocation,
                                                const OriginAttestation &attestation)
         -> Result<PreparedOnwardChallenge>;
+    [[nodiscard]] auto claim_relay_capability_internal(const KernelPeer &peer)
+        -> Result<RootValidatedRelayCapability>;
     // Root-internal only: cancels a prepared, uncommitted job before its route scope closes.
     [[nodiscard]] auto close_internal(KernelPeer &peer, const CloseRequest &request)
         -> Result<Response>;

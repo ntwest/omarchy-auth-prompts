@@ -670,6 +670,32 @@ auto terminate_and_reap(const int child_pidfd, const int child) -> void {
     (void)reap_child_until(child_pidfd, child, MonotonicClock::now() + cleanup_timeout);
 }
 
+[[nodiscard]] auto terminate_and_reap_relay(const RootValidatedRelayCapability &capability)
+    -> Result<void> {
+    constexpr int kill_signal = 9; // SIGKILL, checked by CMake for this target.
+    const long signalled =
+        ::syscall(SYS_pidfd_send_signal, capability.pidfd(), kill_signal, nullptr, 0U);
+    if (signalled != 0 && errno != ESRCH) {
+        return std::unexpected{Error::unavailable};
+    }
+    constexpr auto cleanup_timeout = std::chrono::milliseconds{250};
+    const auto deadline = MonotonicClock::now() + cleanup_timeout;
+    for (;;) {
+        int status{};
+        constexpr int do_not_block = 1; // Linux WNOHANG ABI value.
+        const int reaped = ::waitpid(capability.scope().launcher.pid, &status, do_not_block);
+        if (reaped == capability.scope().launcher.pid || (reaped < 0 && errno == ECHILD)) {
+            return {};
+        }
+        if (reaped < 0 && errno == EINTR) {
+            continue;
+        }
+        if (reaped < 0 || !wait_for_descriptor(capability.pidfd(), POLLIN, deadline)) {
+            return std::unexpected{Error::unavailable};
+        }
+    }
+}
+
 auto read_all(const int descriptor, const MonotonicClock::time_point deadline) -> Result<Bytes> {
     constexpr std::size_t maximum_response_bytes = Limits::maximum_frame_bytes + 8'192U;
     Bytes contents;
@@ -1601,8 +1627,41 @@ auto Broker::create(RootPolicy policy) -> Result<std::unique_ptr<Broker>> {
 
 auto Broker::discard_expired(const std::chrono::steady_clock::time_point now) -> void {
     std::erase_if(leases_, [now](const auto &entry) {
-        return entry.second.deadline <= now && !entry.second.scope.has_value();
+        return entry.second.deadline <= now &&
+               (!entry.second.scope.has_value() || entry.second.scope->state == ScopeState::closed);
     });
+}
+
+auto Broker::reap_relay_capabilities() -> Result<void> {
+    for (auto pending = relay_capabilities_.begin(); pending != relay_capabilities_.end();) {
+        if (!pending->second.scope_closed && pending->second.capability.verify_live().has_value()) {
+            ++pending;
+            continue;
+        }
+        const Scope scope = pending->second.capability.scope();
+        if (!pending->second.scope_closed) {
+            const auto closed = close_scope(scope.request_id);
+            if (!closed.has_value()) {
+                return std::unexpected{closed.error()};
+            }
+            pending->second.scope_closed = true;
+        }
+        pending->second.capability.close_streams();
+        const auto lease = leases_.find(scope.route_id.value);
+        if (lease != leases_.end()) {
+            auto &lease_scope = lease->second.scope;
+            if (lease_scope.has_value() &&
+                lease_scope.value().request_id.value == scope.request_id.value) {
+                lease_scope.value().state = ScopeState::closed;
+            }
+        }
+        const auto reaped = terminate_and_reap_relay(pending->second.capability);
+        if (!reaped.has_value()) {
+            return std::unexpected{reaped.error()};
+        }
+        pending = relay_capabilities_.erase(pending);
+    }
+    return {};
 }
 
 auto Broker::retire_pending(const std::span<const BrokerLauncherBinding> launchers,
@@ -2008,8 +2067,37 @@ auto Broker::launch_scoped_relay_internal(KernelPeer &peer, const RouteId &route
     if (!relay.has_value()) {
         return std::unexpected{relay.error()};
     }
+    auto capability = relay->take_capability();
+    if (!capability.has_value()) {
+        return std::unexpected{capability.error()};
+    }
+    const auto [stored, inserted] = relay_capabilities_.emplace(
+        relay->scope().request_id.value, RetainedRelay{std::move(*capability), false});
+    (void)stored;
+    if (!inserted) {
+        return std::unexpected{Error::denied};
+    }
     found->second.scope = relay->scope();
     return relay;
+}
+
+auto Broker::claim_relay_capability_internal(const KernelPeer &peer)
+    -> Result<RootValidatedRelayCapability> {
+    const auto active = active_scope_for_remote_peer_internal(peer);
+    if (!active.has_value() || peer.process().uid != active->launcher.uid ||
+        peer.process().pid != active->launcher.pid ||
+        peer.process().start_identity != active->launcher.start_identity) {
+        return std::unexpected{Error::denied};
+    }
+    std::scoped_lock const guard{mutex_};
+    const auto found = relay_capabilities_.find(active->request_id.value);
+    if (found == relay_capabilities_.end() || found->second.scope_closed ||
+        !found->second.capability.verify_live().has_value()) {
+        return std::unexpected{Error::denied};
+    }
+    RootValidatedRelayCapability claimed{std::move(found->second.capability)};
+    relay_capabilities_.erase(found);
+    return claimed;
 }
 
 auto Broker::revoke_scoped_relay_internal(const RouteId &route_id, const RequestId &scope_id)
@@ -2024,7 +2112,16 @@ auto Broker::revoke_scoped_relay_internal(const RouteId &route_id, const Request
     if (!closed.has_value()) {
         return std::unexpected{closed.error()};
     }
+    if (const auto capability = relay_capabilities_.find(scope_id.value);
+        capability != relay_capabilities_.end()) {
+        capability->second.scope_closed = true;
+        capability->second.capability.close_streams();
+    }
     leases_.erase(found);
+    const auto reaped = reap_relay_capabilities();
+    if (!reaped.has_value()) {
+        return std::unexpected{reaped.error()};
+    }
     return {};
 }
 
@@ -2040,14 +2137,23 @@ auto Broker::close(KernelPeer &peer, const CloseRequest &request) -> Result<Resp
         !lease_is_managed_by(found->second, *enrollment, peer)) {
         return std::unexpected{Error::denied};
     }
-    if (found->second.scope.has_value()) {
+    if (found->second.scope.has_value() && found->second.scope->state != ScopeState::closed) {
         const auto closed = close_scope(found->second.scope->request_id);
         if (!closed.has_value()) {
             return std::unexpected{closed.error()};
         }
+        if (const auto capability = relay_capabilities_.find(found->second.scope->request_id.value);
+            capability != relay_capabilities_.end()) {
+            capability->second.scope_closed = true;
+            capability->second.capability.close_streams();
+        }
     }
     RouteLease closed = std::move(found->second);
     leases_.erase(found);
+    const auto reaped = reap_relay_capabilities();
+    if (!reaped.has_value()) {
+        return std::unexpected{reaped.error()};
+    }
     return Response{std::move(closed)};
 }
 
@@ -2074,14 +2180,23 @@ auto Broker::close_internal(KernelPeer &peer, const CloseRequest &request,
             return std::unexpected{cancelled.error()};
         }
     }
-    if (found->second.scope.has_value()) {
+    if (found->second.scope.has_value() && found->second.scope->state != ScopeState::closed) {
         const auto closed = close_scope(found->second.scope->request_id);
         if (!closed.has_value()) {
             return std::unexpected{closed.error()};
         }
+        if (const auto capability = relay_capabilities_.find(found->second.scope->request_id.value);
+            capability != relay_capabilities_.end()) {
+            capability->second.scope_closed = true;
+            capability->second.capability.close_streams();
+        }
     }
     RouteLease closed = std::move(found->second);
     leases_.erase(found);
+    const auto reaped = reap_relay_capabilities();
+    if (!reaped.has_value()) {
+        return std::unexpected{reaped.error()};
+    }
     return Response{std::move(closed)};
 }
 
@@ -2090,6 +2205,10 @@ auto Broker::retire_internal(const std::span<const BrokerLauncherBinding> launch
     std::scoped_lock const guard{mutex_};
     const auto current = std::chrono::steady_clock::now();
     discard_expired(current);
+    const auto reaped = reap_relay_capabilities();
+    if (!reaped.has_value()) {
+        return std::unexpected{reaped.error()};
+    }
     return retire_pending(launchers, current);
 }
 

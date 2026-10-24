@@ -237,6 +237,9 @@ class Broker final {
     // state; neither comes from the relay request.
     [[nodiscard]] auto launch_scoped_relay_internal(KernelPeer &peer, const RouteId &route_id)
         -> Result<PendingScopedRelayLaunch>;
+    // Only the exact live scoped relay child may claim the root-captured launch streams.
+    [[nodiscard]] auto claim_relay_capability_internal(const KernelPeer &peer)
+        -> Result<RootValidatedRelayCapability>;
     // Root-internal teardown for a relay whose acknowledgement could not be delivered. The
     // exact scope identity prevents a disconnected caller from selecting another route or scope.
     [[nodiscard]] auto revoke_scoped_relay_internal(const RouteId &route_id,
@@ -251,11 +254,17 @@ class Broker final {
         bool rollback_only{};
     };
 
+    struct RetainedRelay final {
+        RootValidatedRelayCapability capability;
+        bool scope_closed{};
+    };
+
     struct OriginPreflightRuntime;
 
     auto discard_expired(std::chrono::steady_clock::time_point now) -> void;
     [[nodiscard]] auto retire_pending(std::span<const BrokerLauncherBinding> launchers,
                                       std::chrono::steady_clock::time_point now) -> Result<void>;
+    [[nodiscard]] auto reap_relay_capabilities() -> Result<void>;
     [[nodiscard]] auto cancel_tracked_job(Launcher &launcher, const RequestId &request_id)
         -> Result<void>;
     [[nodiscard]] auto cancel_route_pending(const RouteId &route_id,
@@ -270,6 +279,7 @@ class Broker final {
     RootPolicy policy_;
     std::mutex mutex_;
     std::map<std::array<std::byte, 16>, RouteLease> leases_;
+    std::map<std::array<std::byte, 16>, RetainedRelay> relay_capabilities_;
     std::map<std::array<std::byte, 16>, PendingAdmission> pending_requests_;
     std::unique_ptr<OriginPreflightRuntime> origin_preflight_;
 };

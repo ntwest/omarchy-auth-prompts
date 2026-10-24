@@ -70,12 +70,11 @@ class TargetControllerSeatFreshness {
     [[nodiscard]] virtual auto is_fresh(const RequestId &request_id) const -> Result<void> = 0;
 };
 
-// The only construction path takes one KernelPeer receive. KernelPeer authenticates the sender
-// and pidfd, and validate_relay_stdio checks the two transferred stream descriptors. The object
-// retains independent duplicates, so the source receive may be released immediately.
+// Production construction consumes a root-minted capability for the exact scoped relay launch.
 class TargetControllerRelay final {
   public:
-    [[nodiscard]] static auto create(KernelPeer relay_peer) -> Result<TargetControllerRelay>;
+    [[nodiscard]] static auto create(RootValidatedRelayCapability capability)
+        -> Result<TargetControllerRelay>;
 
     TargetControllerRelay(const TargetControllerRelay &) = delete;
     auto operator=(const TargetControllerRelay &) -> TargetControllerRelay & = delete;
@@ -102,7 +101,8 @@ class TargetControllerRelay final {
     };
 
     TargetControllerRelay(ProcessIdentity process, Descriptor pidfd, Descriptor input_stream,
-                          Descriptor output_stream) noexcept;
+                          Descriptor output_stream,
+                          std::optional<RootValidatedRelayCapability> capability) noexcept;
     [[nodiscard]] static auto duplicate(int descriptor) -> Result<Descriptor>;
 
     [[nodiscard]] auto process() const noexcept -> const ProcessIdentity &;
@@ -114,8 +114,12 @@ class TargetControllerRelay final {
     Descriptor pidfd_;
     Descriptor input_stream_;
     Descriptor output_stream_;
+    std::optional<RootValidatedRelayCapability> capability_;
 
     friend class TargetController;
+#ifdef OMARCHY_PRIVILEGE_TARGET_CONTROLLER_TEST_ACCESS
+    friend class TargetControllerRelayTestFactory;
+#endif
 };
 
 enum class TargetControllerState : std::uint8_t {
@@ -178,7 +182,8 @@ class TargetController final {
                      TargetControllerRelay::Descriptor output_stream,
                      TargetControllerRelay::Descriptor seat_loss_event,
                      TargetControllerRelay::Descriptor precommit_peer, PrecommitSources sources,
-                     OwnedJob job, std::chrono::steady_clock::time_point deadline,
+                     std::optional<RootValidatedRelayCapability> capability, OwnedJob job,
+                     std::chrono::steady_clock::time_point deadline,
                      TargetControllerOperations &operations, ConstructionToken) noexcept;
 
   private:
@@ -194,6 +199,7 @@ class TargetController final {
     TargetControllerRelay::Descriptor seat_loss_event_;
     TargetControllerRelay::Descriptor precommit_peer_;
     PrecommitSources sources_;
+    std::optional<RootValidatedRelayCapability> capability_;
     OwnedJob job_;
     std::chrono::steady_clock::time_point deadline_;
     TargetControllerOperations &operations_;

@@ -749,6 +749,8 @@ lab_relay_native_assertions() {
             broker_scoped_relay_rpc_launches_after_ack
             broker_scoped_relay_rpc_returns_exactly_one_pidfd_and_streams
             broker_scoped_relay_rpc_socket_tamper_refused
+            broker_scoped_relay_rpc_close_reaps_unclaimed_relay
+            broker_scoped_relay_rpc_expiry_reaps_unclaimed_relay
             requester_origin_proof_scoped_once
             broker_requester_proof_rpc_success_and_replay_refused
             broker_requester_status_proof_rpc_recovers_after_original_caller_exits

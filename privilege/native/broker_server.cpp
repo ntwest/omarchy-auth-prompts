@@ -975,6 +975,22 @@ auto BrokerStatusServer::serve_request() -> Result<void> {
 
 auto BrokerStatusServer::has_client() const noexcept -> bool { return impl_->client.valid(); }
 
+auto BrokerStatusServer::tick() -> Result<void> {
+    if (impl_->broker == nullptr || impl_->policy == nullptr || impl_->authority == nullptr) {
+        return std::unexpected{Error::denied};
+    }
+    const auto current_policy = RootPolicy::load_root_owned(impl_->policy_path);
+    if (!current_policy.has_value() || !same_policy(*impl_->policy, *current_policy) ||
+        !verify_instance(*impl_->authority).has_value()) {
+        return std::unexpected{Error::denied};
+    }
+    auto bindings = impl_->bindings();
+    if (!bindings.has_value()) {
+        return std::unexpected{bindings.error()};
+    }
+    return impl_->broker->retire_internal(*bindings);
+}
+
 auto BrokerStatusServer::prepare_internal(KernelPeer &peer, const PrepareRequest &request)
     -> Result<OwnedJob> {
     if (impl_->broker == nullptr || impl_->policy == nullptr || impl_->authority == nullptr ||
@@ -1022,6 +1038,19 @@ auto BrokerStatusServer::prepare_onward_internal(KernelPeer &peer, const Invocat
             .private_key = impl_->target_challenge_signing_key,
         },
         *impl_->authority, *bindings);
+}
+
+auto BrokerStatusServer::claim_relay_capability_internal(const KernelPeer &peer)
+    -> Result<RootValidatedRelayCapability> {
+    if (impl_->broker == nullptr || impl_->policy == nullptr || impl_->authority == nullptr) {
+        return std::unexpected{Error::denied};
+    }
+    const auto current_policy = RootPolicy::load_root_owned(impl_->policy_path);
+    if (!current_policy.has_value() || !same_policy(*impl_->policy, *current_policy) ||
+        !verify_instance(*impl_->authority).has_value()) {
+        return std::unexpected{Error::denied};
+    }
+    return impl_->broker->claim_relay_capability_internal(peer);
 }
 
 auto BrokerStatusServer::close_internal(KernelPeer &peer, const CloseRequest &request)

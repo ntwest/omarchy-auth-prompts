@@ -24,6 +24,33 @@
 
 namespace privilege = omarchy::privilege;
 
+namespace omarchy::privilege {
+
+class TargetControllerRelayTestFactory final {
+  public:
+    [[nodiscard]] static auto create(KernelPeer peer) -> Result<TargetControllerRelay> {
+        const ProcessIdentity process = peer.process();
+        if (process.uid == 0U || process.pid <= 0 || process.start_identity == 0U ||
+            peer.cgroup_identity() == 0U || peer.pidfd() < 0) {
+            return std::unexpected{Error::denied};
+        }
+        auto streams = peer.take_transferred_descriptors();
+        if (!validate_relay_stdio(streams).has_value()) {
+            return std::unexpected{Error::denied};
+        }
+        auto pidfd = TargetControllerRelay::duplicate(peer.pidfd());
+        auto input = TargetControllerRelay::duplicate(streams[0].get());
+        auto output = TargetControllerRelay::duplicate(streams[1].get());
+        if (!pidfd.has_value() || !input.has_value() || !output.has_value()) {
+            return std::unexpected{Error::unavailable};
+        }
+        return TargetControllerRelay{process, std::move(*pidfd), std::move(*input),
+                                     std::move(*output), std::nullopt};
+    }
+};
+
+} // namespace omarchy::privilege
+
 namespace {
 
 [[nodiscard]] auto check(const bool condition, const std::string_view name) -> bool {
@@ -201,7 +228,8 @@ class RelayFixture final {
         if (!received.has_value() || received->second != 1U || payload.front() != marker) {
             return std::unexpected{privilege::Error::unavailable};
         }
-        auto relay = privilege::TargetControllerRelay::create(std::move(received->first));
+        auto relay =
+            privilege::TargetControllerRelayTestFactory::create(std::move(received->first));
         if (!relay.has_value()) {
             return std::unexpected{relay.error()};
         }

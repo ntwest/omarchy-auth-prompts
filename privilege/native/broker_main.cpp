@@ -86,6 +86,9 @@ auto main() -> int {
         return 1;
     }
     for (;;) {
+        if (!(*server)->tick().has_value()) {
+            return 1;
+        }
         const auto accepted = (*server)->accept_client_for(std::chrono::seconds{1});
         if (!accepted.has_value()) {
             if (accepted.error() == omarchy::privilege::Error::unavailable) {
@@ -94,6 +97,9 @@ auto main() -> int {
             return 1;
         }
         while ((*server)->serve_request().has_value()) {
+            if (!(*server)->tick().has_value()) {
+                return 1;
+            }
         }
     }
 }

@@ -702,6 +702,21 @@ auto cleanup_failed_release(const RequestId &request, const std::string &name) -
            scoped_relay_is_root_owned() && deadline > current;
 }
 
+[[nodiscard]] auto duplicate_relay_streams(const std::span<const ReceivedFd> descriptors)
+    -> Result<std::array<ReceivedFd, 2>> {
+    if (descriptors.size() != 2U) {
+        return std::unexpected{Error::invalid_input};
+    }
+    std::array<ReceivedFd, 2> retained{
+        ReceivedFd{::fcntl(descriptors[0].get(), F_DUPFD_CLOEXEC, 3)},
+        ReceivedFd{::fcntl(descriptors[1].get(), F_DUPFD_CLOEXEC, 3)},
+    };
+    if (retained[0].get() < 0 || retained[1].get() < 0) {
+        return std::unexpected{Error::unavailable};
+    }
+    return retained;
+}
+
 [[nodiscard]] auto open_scoped_relay_cgroups() -> Result<Descriptor> {
     const auto current_mode = mode();
     const auto scopes = secure_directory(std::filesystem::path{scope_path}, true);
@@ -751,6 +766,17 @@ enum class RelayDescriptorDirection {
     return ::getsockopt(descriptor, SOL_SOCKET, SO_TYPE, &socket_type, &type_length) == 0 &&
            type_length == sizeof(socket_type) && socket_type == SOCK_STREAM &&
            ::getpeername(descriptor, peer_address, &peer_length) == 0;
+}
+
+[[nodiscard]] auto relay_child_still_owns_stream(const ProcessId pid, const int standard_fd,
+                                                 const struct stat &expected) -> bool {
+    if (pid <= 0 || (standard_fd != STDIN_FILENO && standard_fd != STDOUT_FILENO)) {
+        return false;
+    }
+    const std::string path = "/proc/" + std::to_string(pid) + "/fd/" + std::to_string(standard_fd);
+    struct stat observed{};
+    return ::stat(path.c_str(), &observed) == 0 && observed.st_dev == expected.st_dev &&
+           observed.st_ino == expected.st_ino;
 }
 
 [[noreturn]] auto exec_scoped_child(const int gate_read, const int gate_write, const int ready_read,
@@ -1169,6 +1195,10 @@ auto launch_scoped_relay(const Route &route, std::vector<ReceivedFd> descriptors
     if (!scoped_relay_launch_is_admissible(route, descriptors, deadline, launch_started)) {
         return std::unexpected{Error::denied};
     }
+    auto retained = duplicate_relay_streams(descriptors);
+    if (!retained.has_value()) {
+        return std::unexpected{retained.error()};
+    }
     auto cgroups = open_scoped_relay_cgroups();
     if (!cgroups.has_value()) {
         return std::unexpected{cgroups.error()};
@@ -1290,7 +1320,8 @@ auto launch_scoped_relay(const Route &route, std::vector<ReceivedFd> descriptors
     }
     created_cgroup.publish();
     return PendingScopedRelayLaunch{scope, ReceivedFd{delivered_pidfd.release()},
-                                    ReceivedFd{gate_write.release()}};
+                                    ReceivedFd{gate_write.release()}, std::move((*retained)[0]),
+                                    std::move((*retained)[1])};
 }
 
 auto verify_scope(const Scope &scope) -> Result<void> {
@@ -1443,15 +1474,55 @@ auto close_scope(const RequestId &id) -> Result<void> {
     return {};
 }
 
+RootValidatedRelayCapability::RootValidatedRelayCapability(Scope scope, ReceivedFd pidfd,
+                                                           ReceivedFd input,
+                                                           ReceivedFd output) noexcept
+    : scope_{scope}, pidfd_{std::move(pidfd)}, input_{std::move(input)},
+      output_{std::move(output)} {}
+
+auto RootValidatedRelayCapability::verify_live() const -> Result<void> {
+    struct stat input_metadata{};
+    struct stat output_metadata{};
+    if (!verify_scope(scope_).has_value() || !pidfd_alive(pidfd_.get(), scope_.launcher.pid) ||
+        !valid_relay_descriptor(input_.get(), RelayDescriptorDirection::input, input_metadata) ||
+        !valid_relay_descriptor(output_.get(), RelayDescriptorDirection::output, output_metadata) ||
+        !relay_child_still_owns_stream(scope_.launcher.pid, STDIN_FILENO, input_metadata) ||
+        !relay_child_still_owns_stream(scope_.launcher.pid, STDOUT_FILENO, output_metadata) ||
+        (input_metadata.st_dev == output_metadata.st_dev &&
+         input_metadata.st_ino == output_metadata.st_ino)) {
+        return std::unexpected{Error::denied};
+    }
+    return {};
+}
+
+auto RootValidatedRelayCapability::close_streams() noexcept -> void {
+    input_ = ReceivedFd{};
+    output_ = ReceivedFd{};
+}
+
 PendingScopedRelayLaunch::PendingScopedRelayLaunch(const Scope &scope_value, ReceivedFd pidfd,
-                                                   ReceivedFd release_gate) noexcept
+                                                   ReceivedFd release_gate, ReceivedFd input,
+                                                   ReceivedFd output) noexcept
     : scope_{scope_value}, launcher_pidfd_{std::move(pidfd)},
-      release_gate_{std::move(release_gate)} {}
+      release_gate_{std::move(release_gate)}, input_{std::move(input)}, output_{std::move(output)} {
+}
 
 PendingScopedRelayLaunch::PendingScopedRelayLaunch(PendingScopedRelayLaunch &&other) noexcept
     : scope_{other.scope_}, launcher_pidfd_{std::move(other.launcher_pidfd_)},
-      release_gate_{std::move(other.release_gate_)},
-      pending_{std::exchange(other.pending_, false)} {}
+      release_gate_{std::move(other.release_gate_)}, input_{std::move(other.input_)},
+      output_{std::move(other.output_)}, pending_{std::exchange(other.pending_, false)} {}
+
+auto PendingScopedRelayLaunch::take_capability() -> Result<RootValidatedRelayCapability> {
+    if (!pending_ || launcher_pidfd_.get() < 0 || input_.get() < 0 || output_.get() < 0) {
+        return std::unexpected{Error::denied};
+    }
+    const int copy = ::fcntl(launcher_pidfd_.get(), F_DUPFD_CLOEXEC, 3);
+    if (copy < 0) {
+        return std::unexpected{Error::unavailable};
+    }
+    return RootValidatedRelayCapability{scope_, ReceivedFd{copy}, std::move(input_),
+                                        std::move(output_)};
+}
 
 PendingScopedRelayLaunch::~PendingScopedRelayLaunch() {
     // The destructor cannot return a cancellation error. cancel() already closes the gate and

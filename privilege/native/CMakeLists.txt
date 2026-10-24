@@ -464,6 +464,8 @@ add_executable(privilege_target_controller_test
     "${CMAKE_CURRENT_SOURCE_DIR}/../../tests/native/privilege/target_controller_test.cpp"
 )
 target_link_libraries(privilege_target_controller_test PRIVATE omarchy::privilege_target_controller)
+target_compile_definitions(privilege_target_controller_test PRIVATE
+    OMARCHY_PRIVILEGE_TARGET_CONTROLLER_TEST_ACCESS=1)
 set_target_properties(privilege_target_controller_test PROPERTIES CXX_EXTENSIONS OFF)
 
 add_executable(privilege_polkit_agent_test

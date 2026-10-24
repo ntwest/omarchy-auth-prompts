@@ -63,6 +63,36 @@ class KernelPeer final {
 // takes ownership nor changes descriptor state.
 [[nodiscard]] auto validate_relay_stdio(std::span<const ReceivedFd> descriptors) -> Result<void>;
 
+// Only a root-created PendingScopedRelayLaunch can mint this move-only proof. It retains the
+// exact scope, child pidfd and stream endpoints captured before that child was released.
+class RootValidatedRelayCapability final {
+  public:
+    RootValidatedRelayCapability(const RootValidatedRelayCapability &) = delete;
+    auto operator=(const RootValidatedRelayCapability &) -> RootValidatedRelayCapability & = delete;
+    RootValidatedRelayCapability(RootValidatedRelayCapability &&) noexcept = default;
+    auto operator=(RootValidatedRelayCapability &&) noexcept
+        -> RootValidatedRelayCapability & = default;
+    ~RootValidatedRelayCapability() = default;
+
+    [[nodiscard]] auto verify_live() const -> Result<void>;
+    [[nodiscard]] auto scope() const noexcept -> const Scope & { return scope_; }
+    [[nodiscard]] auto pidfd() const noexcept -> int { return pidfd_.get(); }
+    [[nodiscard]] auto input_stream() const noexcept -> int { return input_.get(); }
+    [[nodiscard]] auto output_stream() const noexcept -> int { return output_.get(); }
+    auto close_streams() noexcept -> void;
+
+  private:
+    RootValidatedRelayCapability(Scope scope, ReceivedFd pidfd, ReceivedFd input,
+                                 ReceivedFd output) noexcept;
+
+    Scope scope_;
+    ReceivedFd pidfd_;
+    ReceivedFd input_;
+    ReceivedFd output_;
+
+    friend class PendingScopedRelayLaunch;
+};
+
 // A pending launch holds the relay behind a root-held gate.  Its duplicate pidfd identifies the
 // exact recorded child without accepting a caller-supplied PID.  The broker sends this pidfd in
 // its success response, then calls release().  Destroying or cancelling a pending launch closes
@@ -81,14 +111,18 @@ class PendingScopedRelayLaunch final {
     [[nodiscard]] auto cancel() -> Result<void>;
     [[nodiscard]] auto scope() const noexcept -> const Scope &;
     [[nodiscard]] auto launcher_pidfd() const noexcept -> int;
+    // Called once by the root broker while the child remains behind its release gate.
+    [[nodiscard]] auto take_capability() -> Result<RootValidatedRelayCapability>;
 
   private:
-    PendingScopedRelayLaunch(const Scope &scope, ReceivedFd launcher_pidfd,
-                             ReceivedFd release_gate) noexcept;
+    PendingScopedRelayLaunch(const Scope &scope, ReceivedFd launcher_pidfd, ReceivedFd release_gate,
+                             ReceivedFd input, ReceivedFd output) noexcept;
 
     Scope scope_;
     ReceivedFd launcher_pidfd_;
     ReceivedFd release_gate_;
+    ReceivedFd input_;
+    ReceivedFd output_;
     bool pending_{true};
 
     friend auto launch_scoped_relay(const Route &route, std::vector<ReceivedFd> descriptors,
