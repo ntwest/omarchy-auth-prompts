@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <fcntl.h>
@@ -13,6 +14,7 @@
 #include <fstream>
 #include <functional>
 #include <iostream>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <sys/eventfd.h>
@@ -34,6 +36,19 @@ concept PublicCommitNoticeSender =
     requires(T &handoff, const privilege::RequestId &job) { handoff.send_committed(job); };
 static_assert(!PublicCommitNoticeSender<privilege::ProcessHandoff>);
 static_assert(std::is_trivially_copyable_v<privilege::DurableCommitNotice>);
+
+template <typename T>
+concept SplitCommitLauncher =
+    requires(T &launcher, privilege::OwnedJob &job, const privilege::ApprovalReceipt &receipt) {
+        {
+            launcher.begin_commit(job, receipt)
+        } -> std::same_as<privilege::Result<privilege::ExecutionResult>>;
+        {
+            launcher.poll_committed_job(job)
+        } -> std::same_as<privilege::Result<std::optional<privilege::ExecutionResult>>>;
+    };
+
+static_assert(SplitCommitLauncher<privilege::Launcher>);
 
 template <typename T>
 concept LegacyLauncherCreation =

@@ -25,6 +25,7 @@
 #include <fcntl.h>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <grp.h>
 #include <limits>
 #include <linux/prctl.h>
@@ -46,8 +47,10 @@
 #include <sys/wait.h>
 #include <sys/xattr.h>
 #include <system_error>
+#include <thread>
 #include <unistd.h>
 #include <utility>
+#include <variant>
 #include <vector>
 
 namespace omarchy::privilege {
@@ -105,6 +108,8 @@ struct JobRecord final {
     Descriptor child_pidfd;
     Descriptor start_barrier;
     Descriptor status_channel;
+    std::array<std::byte, sizeof(int)> status_bytes{};
+    std::size_t status_bytes_received{};
     std::optional<PrecommitSources> precommit_sources;
     ProcessIdentity parent;
     ProcessIdentity child;
@@ -338,6 +343,17 @@ auto read_exact(const int descriptor, void *bytes, std::size_t remaining) -> boo
     return true;
 }
 
+[[nodiscard]] auto make_nonblocking(const int descriptor) noexcept -> bool {
+    const int flags = ::fcntl(descriptor, F_GETFL);
+    if (flags < 0) {
+        return false;
+    }
+    const auto requested = std::bit_or<unsigned int>{}(static_cast<unsigned int>(flags),
+                                                       static_cast<unsigned int>(O_NONBLOCK));
+    return requested <= static_cast<unsigned int>(std::numeric_limits<int>::max()) &&
+           ::fcntl(descriptor, F_SETFL, static_cast<int>(requested)) == 0;
+}
+
 auto open_maintenance_lease() -> Descriptor {
     Descriptor lease{::open(authentication_lock_path, O_RDWR | O_CLOEXEC | O_NOFOLLOW)};
     struct stat metadata{};
@@ -549,8 +565,9 @@ auto start_held_pair(JobRecord &record) -> bool {
     };
     record.child_pidfd = open_pidfd(child);
     if (record.child.start_identity == 0U || !record.child_pidfd.valid() ||
-        !pidfd_alive(record.child_pidfd.get())) {
+        !pidfd_alive(record.child_pidfd.get()) || !make_nonblocking(status_read.get())) {
         kill_pidfd(record.parent_pidfd.get());
+        kill_pidfd(record.child_pidfd.get());
         return false;
     }
     record.start_barrier = std::move(barrier_write);
@@ -697,39 +714,112 @@ auto terminal_from_linux_wait_status(const int status) -> Result<TerminalStatus>
     return std::unexpected{Error::unknown_execution_outcome};
 }
 
-auto drive_committed(JobRecord &record, OutcomeStore &outcomes, const RequestId &id)
-    -> Result<ExecutionResult> {
-    while (pidfd_alive(record.child_pidfd.get())) {
-        if (process_executable_is(record.child.pid, text_of(record.invocation.executable.path))) {
-            record.command_started.store(true);
+enum class StatusChannelState { pending, complete, lost };
+
+[[nodiscard]] auto consume_status_channel(JobRecord &record) -> Result<StatusChannelState> {
+    while (record.status_bytes_received < record.status_bytes.size()) {
+        const std::size_t remaining = record.status_bytes.size() - record.status_bytes_received;
+        const auto received =
+            ::read(record.status_channel.get(),
+                   record.status_bytes.data() + record.status_bytes_received, remaining);
+        if (received > 0) {
+            record.status_bytes_received += static_cast<std::size_t>(received);
+            continue;
         }
-        if (!record.command_started.load() && std::chrono::steady_clock::now() >= record.deadline) {
-            record.stop_authentication.store(true);
-            if (process_executable_is(record.child.pid, "/usr/bin/pkexec")) {
-                kill_pidfd(record.child_pidfd.get());
-            }
+        if (received == 0) {
+            return StatusChannelState::lost;
         }
-        if (!record.stop_authentication.load()) {
-            const auto polled = record.agent->poll(std::chrono::milliseconds{20});
-            if (!polled.has_value()) {
-                record.stop_authentication.store(true);
-            }
-        } else {
-            struct pollfd item{.fd = record.child_pidfd.get(), .events = POLLIN, .revents = 0};
-            (void)::poll(&item, 1U, 20);
+        if (errno == EINTR) {
+            continue;
         }
+        if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            return StatusChannelState::pending;
+        }
+        return std::unexpected{Error::unavailable};
+    }
+    return StatusChannelState::complete;
+}
+
+[[nodiscard]] auto reap_parent_nonblocking(const JobRecord &record) -> Result<bool> {
+    int status{};
+    constexpr int do_not_block = 1; // Linux WNOHANG ABI value.
+    const auto reaped = ::waitpid(record.parent.pid, &status, do_not_block);
+    if (reaped == record.parent.pid || (reaped < 0 && errno == ECHILD)) {
+        return true;
+    }
+    if (reaped == 0) {
+        return false;
+    }
+    return std::unexpected{Error::unavailable};
+}
+
+[[nodiscard]] auto terminal_status_from_channel(const JobRecord &record) -> Result<TerminalStatus> {
+    if (record.status_bytes_received != record.status_bytes.size()) {
+        return std::unexpected{Error::invalid_input};
     }
     int status{};
-    if (!read_exact(record.status_channel.get(), &status, sizeof(status))) {
-        kill_pidfd(record.parent_pidfd.get());
-        return outcomes.query(id);
+    // INVARIANT: status_bytes contains exactly the parent process's one native int wait status.
+    std::memcpy(&status, record.status_bytes.data(), sizeof(status));
+    return terminal_from_linux_wait_status(status);
+}
+
+auto drive_active_committed_job(JobRecord &record) -> void {
+    if (process_executable_is(record.child.pid, text_of(record.invocation.executable.path))) {
+        record.command_started.store(true);
     }
-    (void)::waitpid(record.parent.pid, nullptr, 0);
-    auto terminal = terminal_from_linux_wait_status(status);
+    if (!record.command_started.load() && std::chrono::steady_clock::now() >= record.deadline) {
+        record.stop_authentication.store(true);
+        if (process_executable_is(record.child.pid, "/usr/bin/pkexec")) {
+            kill_pidfd(record.child_pidfd.get());
+        }
+    }
+    if (!record.stop_authentication.load() && record.agent != nullptr &&
+        !record.agent->poll(std::chrono::milliseconds{0}).has_value()) {
+        record.stop_authentication.store(true);
+    }
+}
+
+[[nodiscard]] auto durable_outcome(OutcomeStore &outcomes, const RequestId &request_id)
+    -> Result<std::optional<ExecutionResult>> {
+    const auto outcome = outcomes.query(request_id);
+    if (!outcome.has_value()) {
+        return std::unexpected{outcome.error()};
+    }
+    return std::optional{*outcome};
+}
+
+[[nodiscard]] auto resolve_stopped_committed_job(JobRecord &record, OutcomeStore &outcomes,
+                                                 const RequestId &request_id)
+    -> Result<std::optional<ExecutionResult>> {
+    const auto channel = consume_status_channel(record);
+    if (!channel.has_value()) {
+        return std::unexpected{channel.error()};
+    }
+    if (*channel == StatusChannelState::pending) {
+        return std::nullopt;
+    }
+    const auto parent_reaped = reap_parent_nonblocking(record);
+    if (!parent_reaped.has_value()) {
+        return std::unexpected{parent_reaped.error()};
+    }
+    if (!*parent_reaped) {
+        if (*channel == StatusChannelState::lost) {
+            kill_pidfd(record.parent_pidfd.get());
+        }
+        return std::nullopt;
+    }
+    if (*channel == StatusChannelState::lost) {
+        return durable_outcome(outcomes, request_id);
+    }
+    const auto terminal = terminal_status_from_channel(record);
     if (!terminal.has_value()) {
-        return outcomes.query(id);
+        return durable_outcome(outcomes, request_id);
     }
-    return outcomes.finish(id, *terminal);
+    const auto finished = outcomes.finish(request_id, *terminal);
+    if (!finished.has_value()) {
+        return std::unexpected{finished.error()};
+    }
+    return std::optional{*finished};
 }
 
 } // namespace
@@ -957,6 +1047,30 @@ struct Launcher::Impl final {
           route_deadline{std::chrono::steady_clock::now() + source_route.remaining_lifetime},
           outcomes{source_outcomes}, options{source_options},
           administrator_uids{std::move(administrators)} {}
+
+    auto retain_authentication_and_erase(const RequestId &request_id,
+                                         const std::shared_ptr<JobRecord> &record) -> void {
+        std::scoped_lock const guard{mutex};
+        const auto found = jobs.find(request_id.value);
+        if (found == jobs.end() || found->second != record) {
+            return;
+        }
+        if (record->agent != nullptr) {
+            authentications.insert_or_assign(request_id.value, record->agent->authenticated());
+            authentication_callbacks.insert_or_assign(request_id.value,
+                                                      record->agent->callback_observed());
+            authentication_times.insert_or_assign(request_id.value,
+                                                  record->agent->authenticated_at());
+            identity_refusals.insert_or_assign(request_id.value, record->agent->identity_refused());
+        }
+        if (authentications.size() > 64U) {
+            authentications.erase(authentications.begin());
+            authentication_callbacks.erase(authentication_callbacks.begin());
+            authentication_times.erase(authentication_times.begin());
+            identity_refusals.erase(identity_refusals.begin());
+        }
+        jobs.erase(found);
+    }
 };
 
 Launcher::Launcher(std::unique_ptr<Impl> impl) : impl_{std::move(impl)} {}
@@ -1313,8 +1427,8 @@ auto Launcher::bind_precommit_sources(const OwnedJob &job, const PrecommitSource
     return {};
 }
 
-auto Launcher::commit_job(OwnedJob &job, const ApprovalReceipt &receipt,
-                          const ProcessHandoff *const handoff) -> Result<ExecutionResult> {
+auto Launcher::begin_commit(OwnedJob &job, const ApprovalReceipt &receipt,
+                            const ProcessHandoff *const handoff) -> Result<ExecutionResult> {
     std::shared_ptr<JobRecord> record;
     {
         std::scoped_lock const guard{impl_->mutex};
@@ -1443,26 +1557,58 @@ auto Launcher::commit_job(OwnedJob &job, const ApprovalReceipt &receipt,
         }
         record->start_barrier.reset();
     }
-    auto finished = drive_committed(*record, impl_->outcomes, job.request_id);
-    if (finished.has_value()) {
-        job.state = ExecutionState::finished;
+    return impl_->outcomes.query(job.request_id);
+}
+
+auto Launcher::poll_committed_job(OwnedJob &job) -> Result<std::optional<ExecutionResult>> {
+    std::shared_ptr<JobRecord> record;
+    {
+        std::scoped_lock const guard{impl_->mutex};
+        const auto found = impl_->jobs.find(job.request_id.value);
+        if (found == impl_->jobs.end()) {
+            const auto result = impl_->outcomes.query(job.request_id);
+            return result.has_value()
+                       ? Result<std::optional<ExecutionResult>>{std::optional{*result}}
+                       : Result<std::optional<ExecutionResult>>{std::unexpected{result.error()}};
+        }
+        record = found->second;
+        if (!record->committed || job.state != ExecutionState::committed ||
+            job.route_id.value != impl_->route.id.value ||
+            job.scope.request_id.value != record->scope.request_id.value) {
+            return std::unexpected{Error::denied};
+        }
     }
-    std::scoped_lock const guard{impl_->mutex};
-    impl_->authentications.insert_or_assign(job.request_id.value, record->agent->authenticated());
-    impl_->authentication_callbacks.insert_or_assign(job.request_id.value,
-                                                     record->agent->callback_observed());
-    impl_->authentication_times.insert_or_assign(job.request_id.value,
-                                                 record->agent->authenticated_at());
-    impl_->identity_refusals.insert_or_assign(job.request_id.value,
-                                              record->agent->identity_refused());
-    if (impl_->authentications.size() > 64U) {
-        impl_->authentications.erase(impl_->authentications.begin());
-        impl_->authentication_callbacks.erase(impl_->authentication_callbacks.begin());
-        impl_->authentication_times.erase(impl_->authentication_times.begin());
-        impl_->identity_refusals.erase(impl_->identity_refusals.begin());
+
+    if (pidfd_alive(record->child_pidfd.get())) {
+        drive_active_committed_job(*record);
+        return std::nullopt;
     }
-    impl_->jobs.erase(job.request_id.value);
-    return finished;
+    const auto outcome = resolve_stopped_committed_job(*record, impl_->outcomes, job.request_id);
+    if (!outcome.has_value() || !outcome->has_value()) {
+        return outcome;
+    }
+    job.state = std::holds_alternative<Finished>((*outcome)->outcome) ? ExecutionState::finished
+                                                                      : ExecutionState::unknown;
+    impl_->retain_authentication_and_erase(job.request_id, record);
+    return outcome;
+}
+
+auto Launcher::commit_job(OwnedJob &job, const ApprovalReceipt &receipt,
+                          const ProcessHandoff *const handoff) -> Result<ExecutionResult> {
+    const auto committed = begin_commit(job, receipt, handoff);
+    if (!committed.has_value()) {
+        return std::unexpected{committed.error()};
+    }
+    for (;;) {
+        const auto polled = poll_committed_job(job);
+        if (!polled.has_value()) {
+            return std::unexpected{polled.error()};
+        }
+        if (polled->has_value()) {
+            return **polled;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds{20});
+    }
 }
 
 auto Launcher::cancel_job(const RequestId &request_id) -> Result<ExecutionResult> {

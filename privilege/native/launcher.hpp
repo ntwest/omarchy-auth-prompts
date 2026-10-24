@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <memory>
+#include <optional>
 #include <utility>
 
 namespace omarchy::privilege {
@@ -220,7 +221,16 @@ class Launcher final {
         -> Result<void>;
     [[nodiscard]] auto bind_precommit_sources(const OwnedJob &job, const PrecommitSources &sources)
         -> Result<void>;
-    // A failed data-only handoff refuses the job before the startup barrier opens.
+    // A failed data-only handoff refuses the job before the startup barrier opens. A successful
+    // return records commitment and releases the held child, but does not wait for execution.
+    [[nodiscard]] auto begin_commit(OwnedJob &job, const ApprovalReceipt &receipt,
+                                    const ProcessHandoff *handoff = nullptr)
+        -> Result<ExecutionResult>;
+    // Returns no value while the committed child can still publish a terminal outcome. A value
+    // is either that terminal outcome or the durable Committed state after terminal evidence was
+    // lost; neither case can become NotStarted.
+    [[nodiscard]] auto poll_committed_job(OwnedJob &job) -> Result<std::optional<ExecutionResult>>;
+    // Compatibility wrapper for callers that still intentionally wait for terminal execution.
     [[nodiscard]] auto commit_job(OwnedJob &job, const ApprovalReceipt &receipt,
                                   const ProcessHandoff *handoff = nullptr)
         -> Result<ExecutionResult>;
