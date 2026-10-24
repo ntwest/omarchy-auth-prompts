@@ -154,6 +154,14 @@ class Descriptor final {
     int value_;
 };
 
+auto close_descriptors(const std::span<const int> descriptors) noexcept -> void {
+    for (const int descriptor : descriptors) {
+        if (descriptor >= 0) {
+            (void)::close(descriptor);
+        }
+    }
+}
+
 class HeldPeer final {
   public:
     HeldPeer(privilege::KernelPeer peer, Descriptor release, const int child) noexcept
@@ -870,24 +878,15 @@ class RequesterProofSocketClient final {
         std::array<int, 2> capture{-1, -1};
         std::array<int, 2> commands{-1, -1};
         std::array<int, 2> replies{-1, -1};
+        std::array<int, 2> dispatched{-1, -1};
         if (::socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, capture.data()) != 0 ||
             ::pipe2(commands.data(), O_CLOEXEC) != 0 || ::pipe2(replies.data(), O_CLOEXEC) != 0 ||
+            ::pipe2(dispatched.data(), O_CLOEXEC) != 0 ||
             !privilege::KernelPeer::enable_capture(capture[1]).has_value()) {
-            for (const int descriptor : capture) {
-                if (descriptor >= 0) {
-                    (void)::close(descriptor);
-                }
-            }
-            for (const int descriptor : commands) {
-                if (descriptor >= 0) {
-                    (void)::close(descriptor);
-                }
-            }
-            for (const int descriptor : replies) {
-                if (descriptor >= 0) {
-                    (void)::close(descriptor);
-                }
-            }
+            close_descriptors(capture);
+            close_descriptors(commands);
+            close_descriptors(replies);
+            close_descriptors(dispatched);
             return {};
         }
         const int child = ::fork();
@@ -895,14 +894,18 @@ class RequesterProofSocketClient final {
             (void)::close(capture[1]);
             (void)::close(commands[1]);
             (void)::close(replies[0]);
-            run_child(socket_path, wheel_gid, cgroup_procs, capture[0], commands[0], replies[1]);
+            (void)::close(dispatched[0]);
+            run_child(socket_path, wheel_gid, cgroup_procs, capture[0], commands[0], replies[1],
+                      dispatched[1]);
         }
         Descriptor const capture_parent{capture[1]};
         Descriptor command_parent{commands[1]};
         Descriptor reply_parent{replies[0]};
+        Descriptor dispatched_parent{dispatched[0]};
         (void)::close(capture[0]);
         (void)::close(commands[0]);
         (void)::close(replies[1]);
+        (void)::close(dispatched[1]);
         std::array<std::byte, 1> payload{};
         pollfd ready{.fd = capture_parent.get(), .events = POLLIN, .revents = 0};
         const bool available =
@@ -915,6 +918,7 @@ class RequesterProofSocketClient final {
         if (!captured.has_value() || payload.front() != std::byte{'O'}) {
             command_parent.reset();
             reply_parent.reset();
+            dispatched_parent.reset();
             if (child > 0) {
                 (void)::syscall(SYS_kill, child, 9);
                 (void)::waitpid(child, nullptr, 0);
@@ -922,7 +926,8 @@ class RequesterProofSocketClient final {
             return {};
         }
         return std::make_unique<RequesterProofSocketClient>(
-            std::move(captured->first), std::move(command_parent), std::move(reply_parent), child);
+            std::move(captured->first), std::move(command_parent), std::move(reply_parent),
+            std::move(dispatched_parent), child);
     }
 
     RequesterProofSocketClient(const RequesterProofSocketClient &) = delete;
@@ -933,6 +938,7 @@ class RequesterProofSocketClient final {
     ~RequesterProofSocketClient() {
         command_.reset();
         reply_.reset();
+        dispatched_.reset();
         if (child_ > 0) {
             (void)::syscall(SYS_kill, child_, 9);
             (void)::waitpid(child_, nullptr, 0);
@@ -942,7 +948,27 @@ class RequesterProofSocketClient final {
     [[nodiscard]] auto peer() const noexcept -> const privilege::KernelPeer & { return peer_; }
 
     [[nodiscard]] auto send(const privilege::ByteView request) const -> bool {
-        return write_frame(command_.get(), request);
+        if (!write_frame(command_.get(), request)) {
+            return false;
+        }
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{5};
+        while (std::chrono::steady_clock::now() < deadline) {
+            pollfd ready{.fd = dispatched_.get(), .events = POLLIN, .revents = 0};
+            const int polled = ::poll(&ready, 1U, 100);
+            if (polled < 0 && errno != EINTR) {
+                return false;
+            }
+            if (polled == 0) {
+                continue;
+            }
+            if ((static_cast<unsigned int>(ready.revents) & static_cast<unsigned int>(POLLIN)) ==
+                0U) {
+                return false;
+            }
+            char marker{};
+            return ::read(dispatched_.get(), &marker, 1U) == 1 && marker == 'S';
+        }
+        return false;
     }
 
     [[nodiscard]] auto receive() const -> std::optional<privilege::Bytes> {
@@ -978,17 +1004,19 @@ class RequesterProofSocketClient final {
     }
 
     RequesterProofSocketClient(privilege::KernelPeer peer, Descriptor command, Descriptor reply,
-                               const int child) noexcept
+                               Descriptor dispatched, const int child) noexcept
         : peer_{std::move(peer)}, command_{std::move(command)}, reply_{std::move(reply)},
-          child_{child} {}
+          dispatched_{std::move(dispatched)}, child_{child} {}
 
   private:
     [[noreturn]] static auto run_child(const char *const socket_path, const gid_t wheel_gid,
                                        const std::string_view cgroup_procs, const int capture,
-                                       const int command, const int reply) -> void {
+                                       const int command, const int reply, const int dispatched)
+        -> void {
         Descriptor const capture_socket{capture};
         Descriptor const command_pipe{command};
         Descriptor const reply_pipe{reply};
+        Descriptor const dispatched_pipe{dispatched};
         Descriptor cgroup;
         if (!cgroup_procs.empty()) {
             cgroup = Descriptor{::open(std::string{cgroup_procs}.c_str(), O_WRONLY | O_CLOEXEC)};
@@ -999,9 +1027,17 @@ class RequesterProofSocketClient final {
             cgroup_procs.empty() ||
             (cgroup.valid() &&
              ::write(cgroup.get(), pid.data(), pid.size()) == static_cast<ssize_t>(pid.size()));
-        if (!cgroup_ready || ::setresgid(wheel_gid, wheel_gid, wheel_gid) != 0 ||
-            ::setresuid(1000U, 1000U, 1000U) != 0 ||
-            ::send(capture_socket.get(), &marker, 1U, MSG_NOSIGNAL) != 1) {
+        if (!cgroup_ready) {
+            std::cerr << "requester proof rpc child stage=cgroup errno=" << errno << '\n';
+            _exit(1);
+        }
+        if (::setresgid(wheel_gid, wheel_gid, wheel_gid) != 0 ||
+            ::setresuid(1000U, 1000U, 1000U) != 0) {
+            std::cerr << "requester proof rpc child stage=credentials errno=" << errno << '\n';
+            _exit(1);
+        }
+        if (::send(capture_socket.get(), &marker, 1U, MSG_NOSIGNAL) != 1) {
+            std::cerr << "requester proof rpc child stage=capture errno=" << errno << '\n';
             _exit(1);
         }
         const auto first = read_frame(command_pipe.get());
@@ -1018,7 +1054,7 @@ class RequesterProofSocketClient final {
             std::cerr << "requester proof rpc child stage=connect errno=" << errno << '\n';
             _exit(1);
         }
-        if (!exchange(client.get(), *first, reply_pipe.get())) {
+        if (!exchange(client.get(), *first, reply_pipe.get(), dispatched_pipe.get())) {
             std::cerr << "requester proof rpc child stage=first_exchange errno=" << errno << '\n';
             _exit(1);
         }
@@ -1027,16 +1063,20 @@ class RequesterProofSocketClient final {
             if (!next.has_value()) {
                 _exit(0);
             }
-            if (!exchange(client.get(), *next, reply_pipe.get())) {
+            if (!exchange(client.get(), *next, reply_pipe.get(), dispatched_pipe.get())) {
                 _exit(1);
             }
         }
     }
 
     [[nodiscard]] static auto exchange(const int client, const privilege::ByteView request,
-                                       const int reply) -> bool {
+                                       const int reply, const int dispatched) -> bool {
         if (::send(client, request.data(), request.size(), MSG_NOSIGNAL) !=
             static_cast<ssize_t>(request.size())) {
+            return false;
+        }
+        constexpr char sent{'S'};
+        if (::write(dispatched, &sent, 1U) != 1) {
             return false;
         }
         std::array<std::byte, privilege::Limits::maximum_frame_bytes> frame{};
@@ -1048,6 +1088,7 @@ class RequesterProofSocketClient final {
     privilege::KernelPeer peer_;
     Descriptor command_;
     Descriptor reply_;
+    Descriptor dispatched_;
     int child_{};
 };
 
@@ -2334,8 +2375,8 @@ auto v2_onward_lifecycle(privilege::Launcher &launcher,
     return output.good() && ::chmod(path.c_str(), 0600) == 0;
 }
 
-[[nodiscard]] auto rpc_exchange(const char *const socket_path, const privilege::Request &request)
-    -> privilege::Result<privilege::Bytes> {
+[[nodiscard]] auto rpc_exchange(const char *const socket_path, const privilege::Request &request,
+                                const int dispatched = -1) -> privilege::Result<privilege::Bytes> {
     Descriptor const client{::socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0)};
     sockaddr_un address{};
     address.sun_family = AF_UNIX;
@@ -2349,6 +2390,12 @@ auto v2_onward_lifecycle(privilege::Launcher &launcher,
     if (!encoded.has_value() || ::send(client.get(), encoded->data(), encoded->size(),
                                        MSG_NOSIGNAL) != static_cast<ssize_t>(encoded->size())) {
         return std::unexpected{privilege::Error::unavailable};
+    }
+    if (dispatched >= 0) {
+        constexpr char sent{'S'};
+        if (::write(dispatched, &sent, 1U) != 1) {
+            return std::unexpected{privilege::Error::unavailable};
+        }
     }
     std::array<std::byte, privilege::Limits::maximum_frame_bytes> frame{};
     const auto received = ::recv(client.get(), frame.data(), frame.size(), 0);
@@ -2605,69 +2652,39 @@ struct RelayPipes final {
 }
 
 auto log_scoped_relay_open_failure(const privilege::Result<privilege::Bytes> &transport,
-                                   const privilege::Result<privilege::BrokerRouteReply> &reply)
-    -> void {
+                                   const privilege::Result<privilege::BrokerRouteReply> &reply,
+                                   const int transport_errno) -> void {
     const int transport_error = transport.has_value() ? -1 : static_cast<int>(transport.error());
     const int reply_error = reply.has_value() ? -1 : static_cast<int>(reply.error());
     std::cerr << "authority scoped relay client stage=first_open_refused transport="
               << transport_error << " reply=" << reply_error << " uid=" << ::getuid()
-              << " gid=" << ::getgid() << '\n'
+              << " gid=" << ::getgid() << " errno=" << transport_errno << '\n'
               << std::flush;
 }
 
-[[nodiscard]] auto scoped_relay_client(const char *const socket_path, const privilege::Route &route)
-    -> bool {
-    const group *const wheel = ::getgrnam("wheel");
-    if (wheel == nullptr) {
-        std::cerr << "authority scoped relay client stage=wheel_lookup_failed\n" << std::flush;
-        return false;
-    }
-    if (::setgid(wheel->gr_gid) != 0) {
-        std::cerr << "authority scoped relay client stage=setgid_failed errno=" << errno << '\n'
-                  << std::flush;
-        return false;
-    }
-    if (::setuid(1000U) != 0) {
-        std::cerr << "authority scoped relay client stage=setuid_failed errno=" << errno << '\n'
-                  << std::flush;
-        return false;
-    }
-    const privilege::Request open{
-        .operation = privilege::BrokerOperation::open,
-        .payload =
-            privilege::OpenRequest{
-                .route_id = route.id,
-                .requested_lifetime = std::chrono::seconds{30},
-                .selected_key = route.selected_key,
-            },
-    };
-    const privilege::Request close{
-        .operation = privilege::BrokerOperation::close,
-        .payload = privilege::CloseRequest{.route_id = route.id},
-    };
-    const auto opened = rpc_exchange(socket_path, open);
-    const auto open_reply =
-        opened.has_value()
-            ? privilege::decode_broker_route_response(*opened, privilege::BrokerOperation::open)
-            : privilege::Result<privilege::BrokerRouteReply>{
-                  std::unexpected{privilege::Error::unavailable}};
-    const auto *const lease = open_reply.has_value()
-                                  ? std::get_if<privilege::BrokerRouteLeaseInfo>(&*open_reply)
-                                  : nullptr;
-    if (lease == nullptr || lease->route_id.value != route.id.value) {
-        log_scoped_relay_open_failure(opened, open_reply);
-        return false;
-    }
+enum class ScopedRelayCompletion : std::uint8_t {
+    release_then_close,
+    close_while_live,
+    wait_for_expiry,
+};
 
+struct ScopedRelaySession final {
+    Descriptor input_write;
+    Descriptor output_read;
+    Descriptor launcher_pidfd;
+};
+
+[[nodiscard]] auto launch_scoped_relay(const char *const socket_path, const privilege::Route &route,
+                                       const int dispatched) -> std::optional<ScopedRelaySession> {
     auto pipes = relay_pipes();
     if (!pipes.has_value()) {
-        return false;
+        return std::nullopt;
     }
     Descriptor input_read{std::move(pipes->input_read)};
-    const Descriptor input_write{std::move(pipes->input_write)};
-    const Descriptor output_read{std::move(pipes->output_read)};
+    Descriptor input_write{std::move(pipes->input_write)};
+    Descriptor output_read{std::move(pipes->output_read)};
     Descriptor output_write{std::move(pipes->output_write)};
-    Descriptor client{::socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0)};
+    Descriptor const client{::socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0)};
     sockaddr_un address{};
     address.sun_family = AF_UNIX;
     std::ranges::copy(std::string_view{socket_path}, address.sun_path);
@@ -2677,7 +2694,7 @@ auto log_scoped_relay_open_failure(const privilege::Result<privilege::Bytes> &tr
     auto request = privilege::encode_scoped_relay_launch_request({.route_id = route.id});
     if (!client.valid() || !request.has_value() ||
         ::connect(client.get(), socket_address, sizeof(address)) != 0) {
-        return false;
+        return std::nullopt;
     }
     iovec payload{.iov_base = request->data(), .iov_len = request->size()};
     alignas(cmsghdr) std::array<std::byte, CMSG_SPACE(sizeof(std::array<int, 2>))> control{};
@@ -2688,7 +2705,7 @@ auto log_scoped_relay_open_failure(const privilege::Result<privilege::Bytes> &tr
     message.msg_controllen = control.size();
     cmsghdr *const header = CMSG_FIRSTHDR(&message);
     if (header == nullptr) {
-        return false;
+        return std::nullopt;
     }
     header->cmsg_level = SOL_SOCKET;
     header->cmsg_type = SCM_RIGHTS;
@@ -2697,7 +2714,11 @@ auto log_scoped_relay_open_failure(const privilege::Result<privilege::Bytes> &tr
     // INVARIANT: the SCM_RIGHTS payload reserves exactly the two pipe descriptors it names.
     std::memcpy(CMSG_DATA(header), descriptors.data(), sizeof(descriptors));
     if (::sendmsg(client.get(), &message, MSG_NOSIGNAL) != static_cast<ssize_t>(request->size())) {
-        return false;
+        return std::nullopt;
+    }
+    constexpr char sent{'S'};
+    if (::write(dispatched, &sent, 1U) != 1) {
+        return std::nullopt;
     }
     input_read.reset();
     output_write.reset();
@@ -2719,12 +2740,12 @@ auto log_scoped_relay_open_failure(const privilege::Result<privilege::Bytes> &tr
         CMSG_NXTHDR(&response_message, response_header) != nullptr ||
         response_header->cmsg_level != SOL_SOCKET || response_header->cmsg_type != SCM_RIGHTS ||
         response_header->cmsg_len != CMSG_LEN(sizeof(int))) {
-        return false;
+        return std::nullopt;
     }
     int received_pidfd{-1};
     // INVARIANT: the checked SCM_RIGHTS record contains exactly one int pidfd.
     std::memcpy(&received_pidfd, CMSG_DATA(response_header), sizeof(received_pidfd));
-    Descriptor const launcher_pidfd{received_pidfd};
+    Descriptor launcher_pidfd{received_pidfd};
     const privilege::ByteView response{frame.data(), static_cast<std::size_t>(received)};
     const auto relay_reply =
         privilege::decode_scoped_relay_launch_response(response, {.received_file_descriptors = 1U});
@@ -2733,30 +2754,115 @@ auto log_scoped_relay_open_failure(const privilege::Result<privilege::Bytes> &tr
                                 : nullptr;
     if (success == nullptr || success->route_id.value != route.id.value ||
         !launcher_pidfd.valid()) {
+        return std::nullopt;
+    }
+    return ScopedRelaySession{
+        .input_write = std::move(input_write),
+        .output_read = std::move(output_read),
+        .launcher_pidfd = std::move(launcher_pidfd),
+    };
+}
+
+[[nodiscard]] auto close_live_scoped_relay(const char *const socket_path,
+                                           const privilege::Request &close, const int pidfd,
+                                           const int dispatched) -> bool {
+    const auto closed = rpc_exchange(socket_path, close, dispatched);
+    const auto close_reply =
+        closed.has_value()
+            ? privilege::decode_broker_route_response(*closed, privilege::BrokerOperation::close)
+            : privilege::Result<privilege::BrokerRouteReply>{
+                  std::unexpected{privilege::Error::unavailable}};
+    pollfd launcher_exited{.fd = pidfd, .events = POLLIN, .revents = 0};
+    const bool exited = ::poll(&launcher_exited, 1, 3000) == 1 &&
+                        (static_cast<unsigned int>(launcher_exited.revents) &
+                         static_cast<unsigned int>(POLLIN)) != 0U;
+    if (!close_reply.has_value() || !exited) {
+        std::cerr << "authority scoped relay close reply="
+                  << (close_reply.has_value() ? -1 : static_cast<int>(close_reply.error()))
+                  << " pidfd_exited=" << exited << '\n';
+    }
+    return close_reply.has_value() && exited;
+}
+
+[[nodiscard]] auto scoped_relay_client(const char *const socket_path, const privilege::Route &route,
+                                       const ScopedRelayCompletion completion,
+                                       const std::chrono::nanoseconds lifetime,
+                                       const int dispatched) -> bool {
+    const group *const wheel = ::getgrnam("wheel");
+    if (wheel == nullptr) {
+        std::cerr << "authority scoped relay client stage=wheel_lookup_failed\n" << std::flush;
         return false;
     }
-    // The server owns one accepted client at a time. Close the launch socket
-    // before the relay stream reaches its close RPC, while retaining the
-    // separately received pidfd.
-    client.reset();
+    if (::setgid(wheel->gr_gid) != 0) {
+        std::cerr << "authority scoped relay client stage=setgid_failed errno=" << errno << '\n'
+                  << std::flush;
+        return false;
+    }
+    if (::setuid(1000U) != 0) {
+        std::cerr << "authority scoped relay client stage=setuid_failed errno=" << errno << '\n'
+                  << std::flush;
+        return false;
+    }
+    const privilege::Request open{
+        .operation = privilege::BrokerOperation::open,
+        .payload =
+            privilege::OpenRequest{
+                .route_id = route.id,
+                .requested_lifetime = lifetime,
+                .selected_key = route.selected_key,
+            },
+    };
+    const privilege::Request close{
+        .operation = privilege::BrokerOperation::close,
+        .payload = privilege::CloseRequest{.route_id = route.id},
+    };
+    const auto opened = rpc_exchange(socket_path, open, dispatched);
+    const int open_errno = errno;
+    const auto open_reply =
+        opened.has_value()
+            ? privilege::decode_broker_route_response(*opened, privilege::BrokerOperation::open)
+            : privilege::Result<privilege::BrokerRouteReply>{
+                  std::unexpected{privilege::Error::unavailable}};
+    const auto *const lease = open_reply.has_value()
+                                  ? std::get_if<privilege::BrokerRouteLeaseInfo>(&*open_reply)
+                                  : nullptr;
+    if (lease == nullptr || lease->route_id.value != route.id.value) {
+        log_scoped_relay_open_failure(opened, open_reply, open_errno);
+        return false;
+    }
+
+    auto relay = launch_scoped_relay(socket_path, route, dispatched);
+    if (!relay.has_value()) {
+        return false;
+    }
+    if (completion == ScopedRelayCompletion::close_while_live) {
+        return close_live_scoped_relay(socket_path, close, relay->launcher_pidfd.get(), dispatched);
+    }
+    if (completion == ScopedRelayCompletion::wait_for_expiry) {
+        pollfd launcher_exited{.fd = relay->launcher_pidfd.get(), .events = POLLIN, .revents = 0};
+        return ::poll(&launcher_exited, 1, 3000) == 1 &&
+               (static_cast<unsigned int>(launcher_exited.revents) &
+                static_cast<unsigned int>(POLLIN)) != 0U;
+    }
     constexpr char release{'R'};
-    if (::write(input_write.get(), &release, 1U) != 1) {
+    if (::write(relay->input_write.get(), &release, 1U) != 1) {
         return false;
     }
-    pollfd output_ready{.fd = output_read.get(), .events = POLLIN, .revents = 0};
+    pollfd output_ready{.fd = relay->output_read.get(), .events = POLLIN, .revents = 0};
     if (::poll(&output_ready, 1, 3000) != 1 || (static_cast<unsigned int>(output_ready.revents) &
                                                 static_cast<unsigned int>(POLLIN)) == 0U) {
         return false;
     }
     std::array<char, 160> relay_output{};
-    const auto output_count = ::read(output_read.get(), relay_output.data(), relay_output.size());
+    const auto output_count =
+        ::read(relay->output_read.get(), relay_output.data(), relay_output.size());
     const std::string_view output_text{
         relay_output.data(), output_count > 0 ? static_cast<std::size_t>(output_count) : 0U};
-    pollfd launcher_exited{.fd = launcher_pidfd.get(), .events = POLLIN, .revents = 0};
+    pollfd launcher_exited{.fd = relay->launcher_pidfd.get(), .events = POLLIN, .revents = 0};
     const bool exited = ::poll(&launcher_exited, 1, 3000) == 1 &&
                         (static_cast<unsigned int>(launcher_exited.revents) &
                          static_cast<unsigned int>(POLLIN)) != 0U;
-    const auto closed = rpc_exchange(socket_path, close);
+    const auto closed = rpc_exchange(socket_path, close, dispatched);
     const auto close_reply =
         closed.has_value()
             ? privilege::decode_broker_route_response(*closed, privilege::BrokerOperation::close)
@@ -2764,6 +2870,12 @@ auto log_scoped_relay_open_failure(const privilege::Result<privilege::Bytes> &tr
                   std::unexpected{privilege::Error::unavailable}};
     const bool output_valid = output_text.starts_with("relay /omarchy-privilege/s-");
     const bool close_valid = close_reply.has_value();
+    if (!output_valid || !exited || !close_valid) {
+        std::cerr << "authority scoped relay release output=" << output_valid
+                  << " pidfd_exited=" << exited << " close=" << close_valid
+                  << " close_error=" << (close_valid ? -1 : static_cast<int>(close_reply.error()))
+                  << '\n';
+    }
     return output_valid && exited && close_valid;
 }
 
@@ -2974,6 +3086,80 @@ auto terminate_unreaped_child(const int child, const std::string_view label) -> 
     (void)::syscall(SYS_kill, child, linux_sigkill);
     while (::waitpid(child, nullptr, 0) < 0 && errno == EINTR) {
     }
+}
+
+struct ScopedRelayRun final {
+    bool opened{};
+    bool launched{};
+    bool completed{};
+    bool child_succeeded{};
+};
+
+[[nodiscard]] auto serve_scoped_relay_dispatch(privilege::BrokerStatusServer &server,
+                                               const int dispatched) -> bool {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{5};
+    while (std::chrono::steady_clock::now() < deadline) {
+        pollfd ready{.fd = dispatched, .events = POLLIN, .revents = 0};
+        const int polled = ::poll(&ready, 1U, 100);
+        if (polled < 0 && errno != EINTR) {
+            return false;
+        }
+        if (polled == 0) {
+            continue;
+        }
+        if ((static_cast<unsigned int>(ready.revents) & static_cast<unsigned int>(POLLIN)) == 0U) {
+            return false;
+        }
+        char marker{};
+        return ::read(dispatched, &marker, 1U) == 1 && marker == 'S' && serve_next_rpc(server);
+    }
+    return false;
+}
+
+[[nodiscard]] auto
+run_scoped_relay_case(privilege::BrokerStatusServer &server, const char *const socket_path,
+                      const privilege::Route &route, const ScopedRelayCompletion completion,
+                      const std::chrono::nanoseconds lifetime, const std::string_view label)
+    -> ScopedRelayRun {
+    std::array<int, 2> dispatched{-1, -1};
+    if (::pipe2(dispatched.data(), O_CLOEXEC) != 0) {
+        return {};
+    }
+    Descriptor dispatch_read{dispatched[0]};
+    Descriptor dispatch_write{dispatched[1]};
+    const int child = ::fork();
+    if (child == 0) {
+        dispatch_read.reset();
+        _exit(scoped_relay_client(socket_path, route, completion, lifetime, dispatch_write.get())
+                  ? 0
+                  : 1);
+    }
+    dispatch_write.reset();
+    const bool opened = child > 0 && serve_scoped_relay_dispatch(server, dispatch_read.get());
+    const bool launched = opened && serve_scoped_relay_dispatch(server, dispatch_read.get());
+    bool completed{};
+    if (completion == ScopedRelayCompletion::wait_for_expiry) {
+        std::this_thread::sleep_for(std::chrono::milliseconds{200});
+        completed = launched && server.tick().has_value();
+    } else {
+        completed = launched && serve_scoped_relay_dispatch(server, dispatch_read.get());
+    }
+    const ChildExit exit =
+        completed ? wait_for_child_exit(child, std::chrono::seconds{4}) : ChildExit{};
+    if (!exit.reaped) {
+        terminate_unreaped_child(child, label);
+    }
+    if (!opened || !launched || !completed || !exit.succeeded) {
+        std::cerr << label << " opened=" << opened << " launched=" << launched
+                  << " completed=" << completed << " reaped=" << exit.reaped
+                  << " child_succeeded=" << exit.succeeded << '\n';
+    }
+    return {
+        .opened = opened,
+        .launched = launched,
+        .completed = completed,
+        .child_succeeded = exit.succeeded,
+    };
 }
 
 [[nodiscard]] auto serve_route_rpc_step(privilege::BrokerStatusServer &server,
@@ -3590,28 +3776,34 @@ broker_scoped_relay_rpc_matrix(const privilege::AuthorityInstance &instance,
     if (!server.has_value()) {
         return false;
     }
-    const int child = ::fork();
-    if (child == 0) {
-        _exit(scoped_relay_client(socket_path, route) ? 0 : 1);
-    }
     (void)::alarm(30U);
-    const bool opened = child > 0 && serve_next_rpc(**server);
-    const bool launched = opened && serve_next_rpc(**server);
-    const ChildExit early_exit = wait_for_child_exit(child, std::chrono::seconds{1});
-    const bool closed = launched && !early_exit.reaped && serve_next_rpc(**server);
-    const bool served = opened && launched && closed;
-    const ChildExit final_exit =
-        early_exit.reaped ? early_exit : wait_for_child_exit(child, std::chrono::seconds{2});
-    if (!final_exit.reaped) {
-        terminate_unreaped_child(child, "authority scoped relay rpc client");
-    }
+    const auto completed = run_scoped_relay_case(
+        **server, socket_path, route, ScopedRelayCompletion::release_then_close,
+        std::chrono::seconds{30}, "authority scoped relay rpc client");
+    const auto live =
+        completed.child_succeeded
+            ? run_scoped_relay_case(**server, socket_path, route,
+                                    ScopedRelayCompletion::close_while_live,
+                                    std::chrono::seconds{30}, "authority scoped relay close client")
+            : ScopedRelayRun{};
+    const auto expiry = live.child_succeeded
+                            ? run_scoped_relay_case(**server, socket_path, route,
+                                                    ScopedRelayCompletion::wait_for_expiry,
+                                                    std::chrono::milliseconds{100},
+                                                    "authority scoped relay expiry client")
+                            : ScopedRelayRun{};
     (void)::alarm(0U);
     (void)::unlink(policy_path);
     (*server).reset();
     (void)::rmdir(socket_directory);
-    return check(served && final_exit.succeeded, "broker_scoped_relay_rpc_launches_after_ack") &&
-           check(served && final_exit.succeeded,
-                 "broker_scoped_relay_rpc_returns_exactly_one_pidfd_and_streams");
+    return check(completed.completed && completed.child_succeeded,
+                 "broker_scoped_relay_rpc_launches_after_ack") &&
+           check(completed.completed && completed.child_succeeded,
+                 "broker_scoped_relay_rpc_returns_exactly_one_pidfd_and_streams") &&
+           check(live.completed && live.child_succeeded,
+                 "broker_scoped_relay_rpc_close_reaps_unclaimed_relay") &&
+           check(expiry.completed && expiry.child_succeeded,
+                 "broker_scoped_relay_rpc_expiry_reaps_unclaimed_relay");
 }
 
 auto receive_broker_peer(int listener)
