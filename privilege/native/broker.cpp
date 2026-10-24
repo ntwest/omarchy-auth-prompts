@@ -105,6 +105,8 @@ constexpr UserId version_one_requester_uid{1000U};
            valid_broker_identity(enrollment.seat_broker) && valid_key(route.selected_key) &&
            !enrollment.allowed_keys.empty() && !enrollment.caller_uids.empty() &&
            !enrollment.administrator_uids.empty() &&
+           std::ranges::all_of(enrollment.caller_uids,
+                               [](const UserId uid) { return uid == version_one_requester_uid; }) &&
            route.remaining_lifetime > std::chrono::nanoseconds{0} &&
            route.remaining_lifetime <= configuration.limits.maximum_route_lifetime &&
            std::ranges::any_of(enrollment.allowed_keys,

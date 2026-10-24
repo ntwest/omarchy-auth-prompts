@@ -344,6 +344,8 @@ extern "C" long wrapped_syscall(long number, ...) {
     auto excessive_pending = configuration();
     excessive_pending.limits.maximum_pending_jobs_per_uid =
         privilege::Limits::maximum_pending_jobs_per_uid + 1U;
+    auto unsupported_route_caller = configuration();
+    unsupported_route_caller.routes[0].caller_uids = {1'000U, 1'001U};
     return check(!privilege::RootPolicy::create(std::move(duplicate)).has_value(),
                  "duplicate route IDs refused") &&
            check(!privilege::RootPolicy::create(std::move(excess_route_lifetime)).has_value(),
@@ -353,7 +355,9 @@ extern "C" long wrapped_syscall(long number, ...) {
            check(!privilege::RootPolicy::create(std::move(mismatched_profile)).has_value(),
                  "route profile replacement refused") &&
            check(!privilege::RootPolicy::create(std::move(excessive_pending)).has_value(),
-                 "pending cap enforced");
+                 "pending cap enforced") &&
+           check(!privilege::RootPolicy::create(std::move(unsupported_route_caller)).has_value(),
+                 "version one route policy rejects non-ntw caller");
 }
 
 [[nodiscard]] auto request_operation_is_closed() -> bool {

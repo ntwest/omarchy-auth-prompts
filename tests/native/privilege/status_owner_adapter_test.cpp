@@ -58,8 +58,7 @@ namespace {
     return result;
 }
 
-[[nodiscard]] auto policy_for(const privilege::UserId uid)
-    -> privilege::Result<privilege::RootPolicy> {
+[[nodiscard]] auto policy_for() -> privilege::Result<privilege::RootPolicy> {
     const privilege::Route route{
         .id = route_id(std::byte{1}),
         .profile = {.value = bytes("status-profile")},
@@ -76,8 +75,8 @@ namespace {
         .target_broker = broker_identity(33U),
         .seat_broker = broker_identity(65U),
         .allowed_keys = {route.selected_key},
-        .caller_uids = {uid},
-        .administrator_uids = {uid},
+        .caller_uids = {1'000U},
+        .administrator_uids = {1'000U},
     };
     const privilege::BrokerLimits limits{};
     return privilege::RootPolicy::create({
@@ -165,7 +164,7 @@ class FixtureClassifier final : public privilege::StatusPeerClassifier {
     if (!kernel.has_value()) {
         return false;
     }
-    auto policy = policy_for(kernel->process().uid);
+    auto policy = policy_for();
     if (!policy.has_value()) {
         return false;
     }
@@ -195,7 +194,7 @@ class FixtureClassifier final : public privilege::StatusPeerClassifier {
         kernel->process().uid == std::numeric_limits<privilege::UserId>::max()
             ? kernel->process().uid - 1U
             : kernel->process().uid + 1U;
-    auto policy = policy_for(spoofed);
+    auto policy = policy_for();
     if (!policy.has_value()) {
         return false;
     }
@@ -210,7 +209,7 @@ class FixtureClassifier final : public privilege::StatusPeerClassifier {
     FixtureClassifier classifier;
     privilege::StatusOwnerAuthorityAdapter adapter{records, *policy, classifier};
     const auto spoofed_result = adapter.verify_owner(*kernel, request_id(std::byte{4}));
-    auto admitted_policy = policy_for(kernel->process().uid);
+    auto admitted_policy = policy_for();
     if (!admitted_policy.has_value()) {
         return false;
     }
@@ -250,7 +249,7 @@ class FixtureClassifier final : public privilege::StatusPeerClassifier {
     if (!kernel.has_value()) {
         return false;
     }
-    auto policy = policy_for(kernel->process().uid);
+    auto policy = policy_for();
     if (!policy.has_value()) {
         return false;
     }
