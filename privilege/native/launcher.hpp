@@ -14,7 +14,7 @@ class OutcomeStore;
 class KernelPeer;
 class OfflineApprovalVerifier;
 class Broker;
-class VerifiedOriginPreflight;
+struct VerifiedOriginPreflight;
 
 // Exact signed POR bytes accompany a V2 challenge to the approval seat. The launcher creates
 // this only from a preflight already verified and consumed by the target broker.

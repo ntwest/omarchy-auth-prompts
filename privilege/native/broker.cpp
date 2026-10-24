@@ -753,10 +753,10 @@ template <std::size_t Size>
     -> const RouteEnrollment * {
     const RouteEnrollment *const enrollment = policy.find_route(challenge.route_id);
     const auto invocation = invocation_digest(challenge.invocation);
-    const auto origin_record = encode_origin_attestation_record(claim.attestation);
+    const auto origin_record = encode_origin_attestation_record(claim.attestation());
     const auto origin_binding =
         origin_record.has_value()
-            ? origin_proof_binding_digest(*origin_record, claim.attestation.signature)
+            ? origin_proof_binding_digest(*origin_record, claim.attestation().signature)
             : Result<OriginProofBindingDigest>{std::unexpected{Error::invalid_input}};
     const Bytes administrators =
         enrollment == nullptr ? Bytes{} : administrator_policy_for(*enrollment);
@@ -783,27 +783,29 @@ template <std::size_t Size>
         !std::ranges::any_of(
             enrollment->allowed_keys,
             [&challenge](const auto &key) { return key.value == challenge.selected_key.value; }) ||
-        claim.preflight.request_id.value != challenge.request_id.value ||
-        claim.preflight.route_id.value != challenge.route_id.value ||
-        claim.preflight.target_nonce.value != challenge.target_nonce.value ||
-        claim.preflight.target_boot_identity.value != challenge.broker_boot_identity.value ||
-        claim.preflight.policy_generation != challenge.policy_generation ||
-        claim.preflight.invocation_digest.value != invocation->value ||
-        claim.original_caller.uid != challenge.attested_original_caller.uid ||
-        claim.original_caller.pid != challenge.attested_original_caller.pid ||
-        claim.original_caller.start_identity != challenge.attested_original_caller.start_identity ||
-        claim.requester_broker.pinned_key != enrollment->requester_broker.pinned_key ||
-        claim.attestation.route_id.value != claim.preflight.route_id.value ||
-        claim.attestation.request_id.value != claim.preflight.request_id.value ||
-        claim.attestation.target_nonce.value != claim.preflight.target_nonce.value ||
-        claim.attestation.requester_caller.uid != claim.original_caller.uid ||
-        claim.attestation.requester_caller.pid != claim.original_caller.pid ||
-        claim.attestation.requester_caller.start_identity != claim.original_caller.start_identity ||
-        claim.attestation.invocation_digest.value != claim.preflight.invocation_digest.value ||
-        claim.attestation.requester_broker.pinned_key != claim.requester_broker.pinned_key ||
-        claim.attestation.signature.empty() || claim.origin_record != *origin_record ||
-        claim.origin_proof_binding.value != origin_binding->value ||
-        challenge.origin_proof_binding.value != claim.origin_proof_binding.value) {
+        claim.preflight().request_id.value != challenge.request_id.value ||
+        claim.preflight().route_id.value != challenge.route_id.value ||
+        claim.preflight().target_nonce.value != challenge.target_nonce.value ||
+        claim.preflight().target_boot_identity.value != challenge.broker_boot_identity.value ||
+        claim.preflight().policy_generation != challenge.policy_generation ||
+        claim.preflight().invocation_digest.value != invocation->value ||
+        claim.original_caller().uid != challenge.attested_original_caller.uid ||
+        claim.original_caller().pid != challenge.attested_original_caller.pid ||
+        claim.original_caller().start_identity !=
+            challenge.attested_original_caller.start_identity ||
+        claim.requester_broker().pinned_key != enrollment->requester_broker.pinned_key ||
+        claim.attestation().route_id.value != claim.preflight().route_id.value ||
+        claim.attestation().request_id.value != claim.preflight().request_id.value ||
+        claim.attestation().target_nonce.value != claim.preflight().target_nonce.value ||
+        claim.attestation().requester_caller.uid != claim.original_caller().uid ||
+        claim.attestation().requester_caller.pid != claim.original_caller().pid ||
+        claim.attestation().requester_caller.start_identity !=
+            claim.original_caller().start_identity ||
+        claim.attestation().invocation_digest.value != claim.preflight().invocation_digest.value ||
+        claim.attestation().requester_broker.pinned_key != claim.requester_broker().pinned_key ||
+        claim.attestation().signature.empty() || claim.origin_record() != *origin_record ||
+        claim.origin_proof_binding().value != origin_binding->value ||
+        challenge.origin_proof_binding.value != claim.origin_proof_binding().value) {
         return nullptr;
     }
     return enrollment;
@@ -1273,9 +1275,9 @@ auto sign_target_challenge_v2(const RootPolicy &policy,
         .frame = *frame,
         .signature = *signature,
         .signer = enrollment->target_broker,
-        .origin_record = request.origin_preflight.origin_record,
-        .origin_signature = request.origin_preflight.attestation.signature,
-        .origin_signer = request.origin_preflight.requester_broker,
+        .origin_record = request.origin_preflight.origin_record(),
+        .origin_signature = request.origin_preflight.attestation().signature,
+        .origin_signer = request.origin_preflight.requester_broker(),
     };
 }
 

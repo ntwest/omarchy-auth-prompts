@@ -857,8 +857,8 @@ claim_for_v2_challenge(const privilege::RootPolicy &policy, const privilege::Rou
     return {
         .protocol_version = 2U,
         .purpose = privilege::SignedPurpose::challenge_v2,
-        .request_id = claim.preflight.request_id,
-        .target_nonce = claim.preflight.target_nonce,
+        .request_id = claim.preflight().request_id,
+        .target_nonce = claim.preflight().target_nonce,
         .broker_boot_identity = policy.boot_identity(),
         .policy_generation = policy.policy_generation(),
         .route_id = route.route.id,
@@ -866,11 +866,11 @@ claim_for_v2_challenge(const privilege::RootPolicy &policy, const privilege::Rou
         .requester = route.route.requester,
         .target = route.route.target,
         .seat = route.route.seat,
-        .attested_original_caller = claim.original_caller,
+        .attested_original_caller = claim.original_caller(),
         .execution_uid = 0U,
         .selected_key = route.route.selected_key,
         .administrator_policy = {.digest = administrator_policy_for(route)},
-        .origin_proof_binding = claim.origin_proof_binding,
+        .origin_proof_binding = claim.origin_proof_binding(),
         .invocation = source.invocation,
     };
 }
@@ -1678,10 +1678,10 @@ origin_signer_matches_fixture(const privilege::Result<privilege::RootPolicy> &po
                                prefix) &&
             std::ranges::equal(std::span{signed_challenge->signature}.subspan(prefix.size()),
                                *expected) &&
-            signed_challenge->origin_record == (*claim)->claim->origin_record &&
-            signed_challenge->origin_signature == (*claim)->claim->attestation.signature &&
+            signed_challenge->origin_record == (*claim)->claim->origin_record() &&
+            signed_challenge->origin_signature == (*claim)->claim->attestation().signature &&
             signed_challenge->origin_signer.pinned_key ==
-                (*claim)->claim->requester_broker.pinned_key;
+                (*claim)->claim->requester_broker().pinned_key;
         auto wrong_purpose = challenge;
         wrong_purpose.purpose = privilege::SignedPurpose::challenge;
         auto wrong_nonce = challenge;

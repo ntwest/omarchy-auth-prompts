@@ -72,7 +72,7 @@ namespace {
 }
 
 [[nodiscard]] auto new_signing_token() -> Result<std::array<std::byte, 16>> {
-    std::array<std::byte, 16> token;
+    std::array<std::byte, 16> token{};
     std::size_t offset{};
     while (offset < token.size()) {
         const ssize_t received =
@@ -345,20 +345,20 @@ auto OriginPreflightState::claim(const KernelPeer &peer, const RootPolicy &polic
 auto OriginPreflightState::acquire_signing_lease(const RootPolicy &policy,
                                                  const VerifiedOriginPreflight &claim)
     -> Result<OriginPreflightSigningLease> {
-    const RouteEnrollment *const enrollment = policy.find_route(claim.preflight.route_id);
+    const RouteEnrollment *const enrollment = policy.find_route(claim.preflight().route_id);
     if (!policy_matches(policy, policy_) || enrollment == nullptr ||
-        claim.preflight.target_boot_identity.value != policy.boot_identity().value ||
-        claim.preflight.policy_generation != policy.policy_generation() ||
-        enrollment->requester_broker.pinned_key != claim.requester_broker.pinned_key) {
+        claim.preflight().target_boot_identity.value != policy.boot_identity().value ||
+        claim.preflight().policy_generation != policy.policy_generation() ||
+        enrollment->requester_broker.pinned_key != claim.requester_broker().pinned_key) {
         return std::unexpected{Error::denied};
     }
     std::unique_lock lock{mutex_};
     prune_expired(clock_.now());
-    const auto found = verified_.find(claim.preflight.request_id.value);
+    const auto found = verified_.find(claim.preflight().request_id.value);
     if (found == verified_.end() ||
-        found->second.preflight.route_id.value != claim.preflight.route_id.value ||
-        found->second.preflight.target_nonce.value != claim.preflight.target_nonce.value ||
-        !same_lease(found->second.preflight.lease, claim.preflight.lease) ||
+        found->second.preflight.route_id.value != claim.preflight().route_id.value ||
+        found->second.preflight.target_nonce.value != claim.preflight().target_nonce.value ||
+        !same_lease(found->second.preflight.lease, claim.preflight().lease) ||
         found->second.signing_token != claim.signing_token_) {
         return std::unexpected{Error::denied};
     }

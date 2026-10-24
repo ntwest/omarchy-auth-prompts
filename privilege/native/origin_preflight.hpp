@@ -100,15 +100,21 @@ struct OriginPreflight final {
     PolicyGeneration policy_generation{};
 };
 
-class VerifiedOriginPreflight final {
-  public:
-    const OriginPreflight preflight;
-    const ProcessIdentity original_caller;
-    const MachineIdentity requester_broker;
-    // Retain the exact verified POR and signature for the later POB v2 challenge binding.
-    const OriginAttestation attestation;
-    const Bytes origin_record;
-    const OriginProofBindingDigest origin_proof_binding;
+struct VerifiedOriginPreflight final {
+    [[nodiscard]] auto preflight() const noexcept -> const OriginPreflight & { return preflight_; }
+    [[nodiscard]] auto original_caller() const noexcept -> const ProcessIdentity & {
+        return original_caller_;
+    }
+    [[nodiscard]] auto requester_broker() const noexcept -> const MachineIdentity & {
+        return requester_broker_;
+    }
+    [[nodiscard]] auto attestation() const noexcept -> const OriginAttestation & {
+        return attestation_;
+    }
+    [[nodiscard]] auto origin_record() const noexcept -> const Bytes & { return origin_record_; }
+    [[nodiscard]] auto origin_proof_binding() const noexcept -> const OriginProofBindingDigest & {
+        return origin_proof_binding_;
+    }
 
   private:
     friend class OriginPreflightState;
@@ -118,11 +124,17 @@ class VerifiedOriginPreflight final {
                             MachineIdentity broker_value, OriginAttestation attestation_value,
                             Bytes record_value, OriginProofBindingDigest binding_value,
                             SigningToken signing_token) noexcept
-        : preflight{std::move(preflight_value)}, original_caller{caller_value},
-          requester_broker{std::move(broker_value)}, attestation{std::move(attestation_value)},
-          origin_record{std::move(record_value)}, origin_proof_binding{std::move(binding_value)},
+        : preflight_{std::move(preflight_value)}, original_caller_{caller_value},
+          requester_broker_{std::move(broker_value)}, attestation_{std::move(attestation_value)},
+          origin_record_{std::move(record_value)}, origin_proof_binding_{std::move(binding_value)},
           signing_token_{signing_token} {}
 
+    OriginPreflight preflight_;
+    ProcessIdentity original_caller_;
+    MachineIdentity requester_broker_;
+    OriginAttestation attestation_;
+    Bytes origin_record_;
+    OriginProofBindingDigest origin_proof_binding_;
     SigningToken signing_token_;
 };
 
@@ -205,7 +217,7 @@ class OriginPreflightState final {
     struct VerifiedPending final {
         OriginPreflight preflight;
         std::chrono::steady_clock::time_point expires_at;
-        VerifiedOriginPreflight::SigningToken signing_token;
+        VerifiedOriginPreflight::SigningToken signing_token{};
     };
 
     auto prune_expired(std::chrono::steady_clock::time_point now) -> void;

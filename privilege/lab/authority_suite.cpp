@@ -1343,8 +1343,8 @@ auto v2_pap2_receipt_commits(privilege::Launcher &launcher, const privilege::Sco
     const auto sidecar = launcher.origin_proof_sidecar(job->request_id);
     const auto deadline = launcher.target_deadline(job->request_id);
     if (!challenge.has_value() || !sidecar.has_value() || !deadline.has_value() ||
-        sidecar->record != preflight.origin_record ||
-        sidecar->signature != preflight.attestation.signature) {
+        sidecar->record != preflight.origin_record() ||
+        sidecar->signature != preflight.attestation().signature) {
         return false;
     }
     const auto binding =

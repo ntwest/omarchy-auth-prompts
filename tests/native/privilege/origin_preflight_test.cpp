@@ -355,13 +355,13 @@ class BlockingPeerClassifier final : public privilege::OriginPreflightPeerClassi
                                    std::unexpected{privilege::Error::denied}};
     return check(issued->target_nonce.value != privilege::Nonce{}.value, "fresh target nonce") &&
            check(accepted.has_value(), "valid attestation claimed") &&
-           check(accepted->original_caller.pid == caller.pid, "attested caller retained") &&
-           check(accepted->attestation.signature == signed_origin.signature,
+           check(accepted->original_caller().pid == caller.pid, "attested caller retained") &&
+           check(accepted->attestation().signature == signed_origin.signature,
                  "exact signed POR sidecar retained for v2 challenge binding") &&
-           check(origin_record.has_value() && accepted->origin_record == *origin_record,
+           check(origin_record.has_value() && accepted->origin_record() == *origin_record,
                  "canonical signed POR record retained for seat transfer") &&
            check(expected_binding.has_value() &&
-                     accepted->origin_proof_binding.value == expected_binding->value,
+                     accepted->origin_proof_binding().value == expected_binding->value,
                  "verified POR signature determines the v2 binding") &&
            check(signing_lease_accepted, "verified claim receives one signing lease") &&
            check(!signing_lease_replay.has_value(),

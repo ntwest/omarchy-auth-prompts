@@ -1130,10 +1130,10 @@ auto Launcher::prepare_onward_job(const Invocation &invocation, const Scope &sco
     const auto deadline = derive_target_deadline(now, scope.deadline, impl_->route_deadline,
                                                  impl_->options.pending_approval_timeout);
     const auto invocation_hash = invocation_digest(invocation);
-    const auto &origin = preflight.preflight;
-    const auto &attestation = preflight.attestation;
+    const auto &origin = preflight.preflight();
+    const auto &attestation = preflight.attestation();
     const auto recomputed_origin_binding =
-        origin_proof_binding_digest(preflight.origin_record, attestation.signature);
+        origin_proof_binding_digest(preflight.origin_record(), attestation.signature);
     if (::geteuid() != 0 || !one_thread_only() || !deadline.has_value() ||
         !invocation_hash.has_value() || scope.route_id.value != impl_->route.id.value ||
         scope.state != ScopeState::active || scope.launcher.uid != managed_requester_uid ||
@@ -1149,21 +1149,21 @@ auto Launcher::prepare_onward_job(const Invocation &invocation, const Scope &sco
         origin.relay_peer.uid != managed_requester_uid || origin.relay_peer.pid <= 0 ||
         origin.relay_peer.start_identity == 0U ||
         origin.invocation_digest.value != invocation_hash->value ||
-        preflight.requester_broker.pinned_key != impl_->requester_broker.pinned_key ||
-        preflight.original_caller.uid != managed_requester_uid ||
-        preflight.original_caller.pid <= 0 || preflight.original_caller.start_identity == 0U ||
+        preflight.requester_broker().pinned_key != impl_->requester_broker.pinned_key ||
+        preflight.original_caller().uid != managed_requester_uid ||
+        preflight.original_caller().pid <= 0 || preflight.original_caller().start_identity == 0U ||
         attestation.route_id.value != origin.route_id.value ||
         attestation.request_id.value != origin.request_id.value ||
         attestation.target_nonce.value != origin.target_nonce.value ||
-        attestation.requester_caller.uid != preflight.original_caller.uid ||
-        attestation.requester_caller.pid != preflight.original_caller.pid ||
-        attestation.requester_caller.start_identity != preflight.original_caller.start_identity ||
+        attestation.requester_caller.uid != preflight.original_caller().uid ||
+        attestation.requester_caller.pid != preflight.original_caller().pid ||
+        attestation.requester_caller.start_identity != preflight.original_caller().start_identity ||
         attestation.invocation_digest.value != origin.invocation_digest.value ||
-        attestation.requester_broker.pinned_key != preflight.requester_broker.pinned_key ||
-        attestation.signature.empty() || preflight.origin_record.empty() ||
-        preflight.origin_proof_binding.value.size() != 32U ||
+        attestation.requester_broker.pinned_key != preflight.requester_broker().pinned_key ||
+        attestation.signature.empty() || preflight.origin_record().empty() ||
+        preflight.origin_proof_binding().value.size() != 32U ||
         !recomputed_origin_binding.has_value() ||
-        recomputed_origin_binding->value != preflight.origin_proof_binding.value ||
+        recomputed_origin_binding->value != preflight.origin_proof_binding().value ||
         !validate_invocation_form(invocation).has_value() || !verify_scope(scope).has_value() ||
         !verify_instance(impl_->instance).has_value() ||
         impl_->jobs.contains(origin.request_id.value)) {
@@ -1202,8 +1202,8 @@ auto Launcher::prepare_onward_job(const Invocation &invocation, const Scope &sco
             .scope_id = scope.request_id,
             .scope_cgroup = scope.cgroup_identity,
             .requester_broker = impl_->requester_broker,
-            .caller_uid = preflight.original_caller.uid,
-            .original_caller = preflight.original_caller,
+            .caller_uid = preflight.original_caller().uid,
+            .original_caller = preflight.original_caller(),
         },
     };
     ChallengeV2 challenge_v2{
@@ -1218,7 +1218,7 @@ auto Launcher::prepare_onward_job(const Invocation &invocation, const Scope &sco
         .requester = impl_->route.requester,
         .target = impl_->route.target,
         .seat = impl_->route.seat,
-        .attested_original_caller = preflight.original_caller,
+        .attested_original_caller = preflight.original_caller(),
         .execution_uid = 0U,
         .selected_key = impl_->route.selected_key,
         .administrator_policy = {.digest = std::move(administrator_policy)},
@@ -1232,7 +1232,7 @@ auto Launcher::prepare_onward_job(const Invocation &invocation, const Scope &sco
     record->invocation = invocation;
     record->challenge_v2 = std::move(challenge_v2);
     record->origin_proof = OriginProofSidecar{
-        .record = preflight.origin_record,
+        .record = preflight.origin_record(),
         .signature = attestation.signature,
     };
     record->scope = scope;
