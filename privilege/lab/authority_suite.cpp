@@ -582,15 +582,31 @@ auto send_owned_turn(const int socket) -> void {
     if (socket != marker_descriptor) {
         (void)::close(marker_descriptor);
     }
-    if (socket < 3 || ::close_range(3U, static_cast<unsigned int>(socket - 1), 0) != 0 ||
-        ::close_range(static_cast<unsigned int>(socket + 1), UINT_MAX, 0) != 0 ||
-        ::setgroups(0U, nullptr) != 0 || ::setgid(1000) != 0 || ::setuid(1000) != 0) {
+    if (socket < 3 ||
+        (socket > 3 && ::close_range(3U, static_cast<unsigned int>(socket - 1), 0) != 0)) {
+        std::cerr << "authority unrelated turn child stage=close_low errno=" << errno << '\n';
+        _exit(1);
+    }
+    if (::close_range(static_cast<unsigned int>(socket + 1), UINT_MAX, 0) != 0) {
+        std::cerr << "authority unrelated turn child stage=close_high errno=" << errno << '\n';
+        _exit(1);
+    }
+    if (::setgroups(0U, nullptr) != 0 || ::setgid(1000) != 0 || ::setuid(1000) != 0) {
+        std::cerr << "authority unrelated turn child stage=drop_privileges errno=" << errno << '\n';
         _exit(1);
     }
     Descriptor const turn{
         ::open(target_turn_path, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600)};
-    if (!turn.valid() || ::flock(turn.get(), LOCK_EX | LOCK_NB) != 0 ||
-        !send_turn_descriptor(socket, turn.get())) {
+    if (!turn.valid()) {
+        std::cerr << "authority unrelated turn child stage=open_lock errno=" << errno << '\n';
+        _exit(1);
+    }
+    if (::flock(turn.get(), LOCK_EX | LOCK_NB) != 0) {
+        std::cerr << "authority unrelated turn child stage=flock errno=" << errno << '\n';
+        _exit(1);
+    }
+    if (!send_turn_descriptor(socket, turn.get())) {
+        std::cerr << "authority unrelated turn child stage=send_fd errno=" << errno << '\n';
         _exit(1);
     }
     char acknowledgment{};
@@ -621,15 +637,28 @@ auto reject_unrelated_turn(privilege::Launcher &launcher, const privilege::Owned
     }
     std::array<std::byte, 8> payload{};
     auto peer = privilege::KernelPeer::receive(receiver.get(), payload);
-    const bool rejected = peer.has_value() && peer->second == 1U &&
-                          payload.front() == std::byte{'T'} &&
-                          !launcher.attach_authentication_turn(job, peer->first).has_value() &&
-                          peer->first.transferred_descriptor_count() == 1U;
+    const bool valid_frame =
+        peer.has_value() && peer->second == 1U && payload.front() == std::byte{'T'};
+    const auto attach = valid_frame
+                            ? launcher.attach_authentication_turn(job, peer->first)
+                            : privilege::Result<void>{std::unexpected{privilege::Error::denied}};
+    const bool rejected =
+        valid_frame && !attach.has_value() && peer->first.transferred_descriptor_count() == 1U;
     const char acknowledge = rejected ? 'A' : 'N';
     (void)::write(receiver.get(), &acknowledge, 1U);
     int status{};
     if (::waitpid(child, &status, 0) != child || status != 0) {
+        std::cerr << "authority unrelated turn parent stage=child_exit status=" << status
+                  << " received=" << peer.has_value() << '\n';
         return false;
+    }
+    if (!rejected) {
+        std::cerr << "authority unrelated turn parent stage=reject received=" << peer.has_value()
+                  << " frame=" << valid_frame << " attach=" << attach.has_value()
+                  << " attach_error="
+                  << (attach.has_value() ? -1 : static_cast<int>(attach.error()))
+                  << " descriptor_count="
+                  << (peer.has_value() ? peer->first.transferred_descriptor_count() : 0U) << '\n';
     }
     return rejected;
 }

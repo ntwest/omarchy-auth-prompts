@@ -676,6 +676,26 @@ PY
     esac
 }
 
+authority_runtime_parent_ready() {
+    local parent=$1
+    test -d "$parent" && test ! -L "$parent" &&
+        test "$(stat -c '%u:%g:%a' "$parent")" = 0:0:755
+}
+
+authority_runtime_parent_adversarial_test() {
+    local scratch
+    scratch=$(mktemp -d /run/omarchy-privilege-runtime-parent.XXXXXXXX)
+    chmod 0755 "$scratch"
+    chown ntw:ntw "$scratch"
+    if authority_runtime_parent_ready "$scratch"; then return 1; fi
+    chown root:root "$scratch"
+    authority_runtime_parent_ready "$scratch"
+    rmdir -- "$scratch"
+    ln -s /run/user "$scratch"
+    if authority_runtime_parent_ready "$scratch"; then return 1; fi
+    rm -- "$scratch"
+}
+
 lab_relay_native_assertions() {
     local suite=$1 source=$2 check count
     local -a checks
@@ -841,6 +861,7 @@ authority() {
     local public_blob=/var/lib/omarchy-privilege-lab/crypto/public-key.blob
     require_lab_guest
     test "$(id -u ntw)" = 1000
+    authority_runtime_parent_adversarial_test
     policy_result=$(authority_policy_result "$lifecycle_phase") || return 1
     if [[ $one_request == true ]]; then
         install --directory --mode 0700 /var/lib/omarchy-privilege /var/lib/omarchy-privilege/scopes
@@ -862,7 +883,9 @@ authority() {
         ! mountpoint -q /run/omarchy-policy-image
         printf 'enabled\n' >/var/lib/omarchy-privilege/mode
         chmod 0600 /var/lib/omarchy-privilege/mode
+        test ! -L /run/user
         install --directory --mode 0755 /run/user
+        authority_runtime_parent_ready /run/user
         install --directory --owner ntw --group ntw --mode 0700 /run/user/1000
         install --directory --owner ntw --group ntw --mode 0700 /run/user/1000/omarchy-auth-prompts
         lifecycle_queue_turn_ready /run/user/1000/omarchy-auth-prompts/pkexec.lock "$lifecycle_phase" 1000
@@ -880,6 +903,12 @@ authority() {
     else
         scope
         authority_fake_key authority
+        test ! -L /run/user
+        install --directory --mode 0755 /run/user
+        authority_runtime_parent_ready /run/user
+        install --directory --owner ntw --group ntw --mode 0700 /run/user/1000
+        install --directory --owner ntw --group ntw --mode 0700 /run/user/1000/omarchy-auth-prompts
+        lifecycle_queue_turn_ready /run/user/1000/omarchy-auth-prompts/pkexec.lock false 1000
     fi
     printf 'enabled\n' >/var/lib/omarchy-privilege/mode
     chmod 0600 /var/lib/omarchy-privilege/mode
