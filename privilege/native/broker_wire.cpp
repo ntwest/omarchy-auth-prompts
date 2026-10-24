@@ -19,6 +19,9 @@ namespace {
 constexpr std::array<std::byte, 5> request_magic{
     std::byte{'P'}, std::byte{'R'}, std::byte{'P'}, std::byte{'C'}, std::byte{1},
 };
+constexpr std::array<std::byte, 5> response_magic{
+    std::byte{'P'}, std::byte{'R'}, std::byte{'P'}, std::byte{'S'}, std::byte{1},
+};
 constexpr std::size_t operation_offset{request_magic.size()};
 constexpr std::size_t header_size{operation_offset + 1U};
 
@@ -500,6 +503,43 @@ auto encode_broker_request(const Request &request) -> Result<Bytes> {
     Writer writer;
     if (!writer.append_bytes(request_magic) || !writer.append_byte(*operation) ||
         !encode_payload(writer, request)) {
+        return std::unexpected{Error::invalid_input};
+    }
+    return std::move(writer).release();
+}
+
+auto encode_broker_status_response(const ExecutionResult &result) -> Result<Bytes> {
+    std::byte tag{};
+    std::int32_t code{};
+    bool has_code{false};
+    if (std::holds_alternative<Unknown>(result.outcome)) {
+        tag = std::byte{0};
+    } else if (std::holds_alternative<NotStarted>(result.outcome)) {
+        tag = std::byte{1};
+    } else if (std::holds_alternative<Committed>(result.outcome)) {
+        tag = std::byte{2};
+    } else if (const auto *const finished = std::get_if<Finished>(&result.outcome);
+               finished != nullptr) {
+        has_code = true;
+        if (const auto *const exited = std::get_if<Exited>(&finished->termination());
+            exited != nullptr) {
+            tag = std::byte{3};
+            code = exited->status;
+        } else if (const auto *const signaled = std::get_if<Signaled>(&finished->termination());
+                   signaled != nullptr) {
+            tag = std::byte{4};
+            code = signaled->signal;
+        } else {
+            return std::unexpected{Error::invalid_input};
+        }
+    } else {
+        return std::unexpected{Error::invalid_input};
+    }
+    Writer writer;
+    if (!writer.append_bytes(response_magic) || !writer.append_byte(std::byte{8}) ||
+        !writer.append_identifier(result.request_id.value) ||
+        !writer.append_u32(has_code ? 5U : 1U) || !writer.append_byte(tag) ||
+        (has_code && !writer.append_u32(static_cast<std::uint32_t>(code)))) {
         return std::unexpected{Error::invalid_input};
     }
     return std::move(writer).release();

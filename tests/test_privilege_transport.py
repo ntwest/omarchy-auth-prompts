@@ -49,6 +49,35 @@ def _status_reply(request_id: bytes, payload: bytes = b"ok") -> bytes:
     return struct.pack(">I", len(inner)) + inner
 
 
+@pytest.mark.parametrize(
+    ("payload", "kind", "code"),
+    [
+        (b"\x00", "unknown", None),
+        (b"\x01", "not-started", None),
+        (b"\x02", "committed", None),
+        (b"\x03\x00\x00\x00\x2a", "exited", 42),
+        (b"\x04\x00\x00\x00\x09", "signaled", 9),
+    ],
+)
+def test_status_outcome_payload_matches_native_wire(
+    payload: bytes, kind: str, code: int | None,
+) -> None:
+    module = _transport_module()
+
+    parsed = module.decode_status_outcome(payload)
+
+    assert parsed.kind == kind
+    assert parsed.code == code
+
+
+@pytest.mark.parametrize("payload", [b"", b"\x05", b"\x00x", b"\x03", b"\x04\x00\x00\x00\x01x"])
+def test_status_outcome_rejects_noncanonical_payload(payload: bytes) -> None:
+    module = _transport_module()
+
+    with pytest.raises(module.MalformedBrokerFrame):
+        module.decode_status_outcome(payload)
+
+
 def test_private_transport_frames_one_request_and_response_after_pin_verification() -> None:
     """A pinned peer exchanges explicit length-prefixed bytes, not an agent socket."""
     module = _transport_module()

@@ -316,12 +316,50 @@ namespace {
                  "mismatched operation and payload refused");
 }
 
+[[nodiscard]] auto status_outcomes_use_canonical_response_wire() -> bool {
+    const auto id = request_id(std::byte{0x20});
+    const auto unknown = privilege::encode_broker_status_response(
+        {.request_id = id, .outcome = privilege::Unknown{}});
+    const auto exited = privilege::encode_broker_status_response(
+        {.request_id = id, .outcome = privilege::Finished{privilege::Exited{.status = 42}}});
+    privilege::Bytes expected_unknown = bytes("PRPS");
+    expected_unknown.push_back(std::byte{1});
+    expected_unknown.push_back(std::byte{8});
+    expected_unknown.insert(expected_unknown.end(), id.value.begin(), id.value.end());
+    expected_unknown.insert(expected_unknown.end(), {
+                                                        std::byte{0},
+                                                        std::byte{0},
+                                                        std::byte{0},
+                                                        std::byte{1},
+                                                        std::byte{0},
+                                                    });
+    privilege::Bytes expected_exited = bytes("PRPS");
+    expected_exited.push_back(std::byte{1});
+    expected_exited.push_back(std::byte{8});
+    expected_exited.insert(expected_exited.end(), id.value.begin(), id.value.end());
+    expected_exited.insert(expected_exited.end(), {
+                                                      std::byte{0},
+                                                      std::byte{0},
+                                                      std::byte{0},
+                                                      std::byte{5},
+                                                      std::byte{3},
+                                                      std::byte{0},
+                                                      std::byte{0},
+                                                      std::byte{0},
+                                                      std::byte{42},
+                                                  });
+    return check(unknown.has_value() && *unknown == expected_unknown,
+                 "unknown status exact response") &&
+           check(exited.has_value() && *exited == expected_exited, "exited status exact response");
+}
+
 } // namespace
 
 auto main() -> int {
     return all_operations_round_trip() && status_mapping_matches_existing_client() &&
                    malformed_or_unsafe_packets_refused() && noncanonical_fields_refused() &&
-                   mismatched_request_refused_before_encoding()
+                   mismatched_request_refused_before_encoding() &&
+                   status_outcomes_use_canonical_response_wire()
                ? 0
                : 1;
 }

@@ -18,5 +18,7 @@ struct BrokerPacketMetadata final {
 [[nodiscard]] auto decode_broker_request(ByteView frame, const BrokerPacketMetadata &metadata)
     -> Result<Request>;
 [[nodiscard]] auto encode_broker_request(const Request &request) -> Result<Bytes>;
+// PRPS v1 status replies retain the request ID and encode one canonical outcome tag.
+[[nodiscard]] auto encode_broker_status_response(const ExecutionResult &result) -> Result<Bytes>;
 
 } // namespace omarchy::privilege

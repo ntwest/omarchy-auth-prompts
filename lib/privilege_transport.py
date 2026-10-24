@@ -101,6 +101,31 @@ class Response:
     payload: bytes
 
 
+@dataclass(frozen=True, slots=True)
+class StatusOutcome:
+    """An observed durable result; unknown never permits a new execution attempt."""
+
+    kind: Literal["unknown", "not-started", "committed", "exited", "signaled"]
+    code: int | None = None
+
+
+def decode_status_outcome(payload: bytes) -> StatusOutcome:
+    """Decode the target's exact, one-byte-tag status result."""
+    if len(payload) == 1:
+        states: dict[int, Literal["unknown", "not-started", "committed"]] = {
+            0: "unknown", 1: "not-started", 2: "committed",
+        }
+        kind = states.get(payload[0])
+        if kind is not None:
+            return StatusOutcome(kind=kind)
+    if len(payload) == 5 and payload[0] in (3, 4):
+        return StatusOutcome(
+            kind="exited" if payload[0] == 3 else "signaled",
+            code=struct.unpack(">i", payload[1:])[0],
+        )
+    raise MalformedBrokerFrame("status response outcome is not canonical")
+
+
 @final
 class BrokerClient:
     """Dispatch one typed request through the authenticated packet transport."""
