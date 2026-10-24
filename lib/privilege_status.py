@@ -13,6 +13,7 @@ from privilege_protocol import PublicKey
 
 _MAGIC = b"PST\x01"
 _CHALLENGE_TAG = 1
+_PROOF_TAG = 2
 _OUTCOME_TAG = 3
 _MAX_RECORD_BYTES = 2_048
 _BOOT_IDENTITY_BYTES = 32
@@ -305,6 +306,42 @@ def decode_status_challenge(encoded: bytes) -> StatusChallengeRecord:
     ) != encoded:
         raise StatusProtocolError("PST status challenge is noncanonical")
     return record
+
+
+def encode_status_proof(challenge: VerifiedStatusChallenge) -> bytes:
+    """Encode the exact PST proof for a previously verified target challenge.
+
+    This only constructs bytes. A requester broker must sign them under the
+    dedicated recovery-status namespace after checking its live caller.
+    """
+    record = challenge.record
+    encoded = encode_status_challenge(
+        request_id=record.request_id,
+        route_id=record.route_id,
+        target_nonce=record.target_nonce,
+        target_boot_identity=record.target_boot_identity,
+        policy_generation=record.policy_generation,
+        target_broker=record.target_broker,
+        requester_broker=record.requester_broker,
+        requester_uid=record.requester_uid,
+        response_deadline_ns=record.response_deadline_ns,
+    )
+    digest = hashlib.sha256(encoded).digest()
+    if challenge.encoded != encoded or challenge.challenge_digest != digest:
+        raise StatusProtocolError("PST verified challenge bytes do not match its fields")
+    result = b"".join(
+        (
+            _MAGIC,
+            bytes((_PROOF_TAG,)),
+            _binding(record),
+            digest,
+            _field(record.requester_broker, maximum=_MAX_BROKER_BYTES, label="requester broker"),
+            _u32(record.requester_uid, label="requester UID"),
+        )
+    )
+    if len(result) > _MAX_RECORD_BYTES:
+        raise StatusProtocolError("PST status proof exceeds its record limit")
+    return result
 
 
 def encode_status_outcome(
