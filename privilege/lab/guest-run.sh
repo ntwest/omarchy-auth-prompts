@@ -876,7 +876,10 @@ authority() {
         printf '1\n' >/var/lib/omarchy-privilege/profile-epoch
         chmod 0600 /var/lib/omarchy-privilege/profile-epoch
     fi
-    test "$(cat /var/lib/omarchy-privilege/profile-epoch)" = 1
+    test "$(stat -c '%u:%a' /var/lib/omarchy-privilege/profile-epoch)" = 0:600
+    local profile_epoch
+    profile_epoch=$(cat /var/lib/omarchy-privilege/profile-epoch)
+    [[ $profile_epoch =~ ^[1-9][0-9]*$ ]]
     policy_result=$(authority_policy_result "$lifecycle_phase") || return 1
     if [[ $one_request == true ]]; then
         install --directory --mode 0700 /var/lib/omarchy-privilege /var/lib/omarchy-privilege/scopes
