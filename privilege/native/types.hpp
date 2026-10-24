@@ -79,10 +79,13 @@ enum class StdinPolicy {
 };
 
 enum class SignedPurpose {
-    challenge,
-    origin,
-    route,
-    approval,
+    challenge = 0,
+    origin = 1,
+    route = 2,
+    approval = 3,
+    // Purpose five belongs exclusively to the detached recovery-status protocol.
+    challenge_v2 = 5,
+    approval_v2 = 6,
 };
 
 enum class ScopeState {
@@ -205,6 +208,45 @@ struct ApprovalRecord final {
     RequestId request_id;
     RouteId route_id;
     Nonce nonce;
+    HardwareKeyFingerprint selected_key;
+    ChallengeDigest challenge_digest;
+};
+
+// This is SHA-256 over a domain-separated, length-prefixed exact POR record and its requester
+// broker signature. It is not the POR's invocation digest and cannot be substituted for one.
+struct OriginProofBindingDigest final {
+    Bytes value;
+};
+
+// V2 is an onward-request challenge only. The target copies target_nonce from a claimed origin
+// preflight, and attested_original_caller from the verified POR, before this record is signed.
+struct ChallengeV2 final {
+    ProtocolVersion protocol_version{};
+    SignedPurpose purpose{SignedPurpose::challenge_v2};
+    RequestId request_id;
+    Nonce target_nonce;
+    BootIdentity broker_boot_identity;
+    PolicyGeneration policy_generation{};
+    RouteId route_id;
+    std::chrono::nanoseconds approval_deadline{};
+    MachineIdentity requester;
+    MachineIdentity target;
+    MachineIdentity seat;
+    ProcessIdentity attested_original_caller;
+    UserId execution_uid{};
+    HardwareKeyFingerprint selected_key;
+    AdministratorPolicy administrator_policy;
+    OriginProofBindingDigest origin_proof_binding;
+    Invocation invocation;
+};
+
+// PAP\x02 has the same fixed identity binding as PAP\x01, but its digest is SHA-256 of the
+// framed ChallengeV2 bytes. Its magic and protocol version make cross-version reuse fail closed.
+struct ApprovalRecordV2 final {
+    ProtocolVersion protocol_version{};
+    RequestId request_id;
+    RouteId route_id;
+    Nonce target_nonce;
     HardwareKeyFingerprint selected_key;
     ChallengeDigest challenge_digest;
 };

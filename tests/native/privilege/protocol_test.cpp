@@ -4,6 +4,7 @@
 #include <array>
 #include <chrono>
 #include <cstddef>
+#include <cstdint>
 #include <expected>
 #include <filesystem>
 #include <fstream>
@@ -15,6 +16,9 @@
 namespace privilege = omarchy::privilege;
 
 namespace {
+
+static_assert(static_cast<std::uint8_t>(privilege::SignedPurpose::challenge_v2) + 1U == 6U);
+static_assert(static_cast<std::uint8_t>(privilege::SignedPurpose::approval_v2) + 1U == 7U);
 
 auto bytes(std::string_view text) -> privilege::Bytes {
     privilege::Bytes result;
@@ -140,6 +144,148 @@ auto hex(const privilege::Bytes &data) -> std::string {
     // INVARIANT: this fixture deliberately supplies a value outside StdinPolicy's supported domain.
     unsupported_stdin.stdin_policy = static_cast<privilege::StdinPolicy>(1U);
     return !privilege::invocation_digest(unsupported_stdin).has_value();
+}
+
+[[nodiscard]] auto v2_challenge() -> std::optional<privilege::ChallengeV2> {
+    const privilege::Challenge source = challenge();
+    const privilege::Bytes origin_record{
+        std::byte{'P'}, std::byte{'O'}, std::byte{'R'}, std::byte{1}, std::byte{0},
+        std::byte{1},   std::byte{2},   std::byte{3},   std::byte{4},
+    };
+    const privilege::Bytes origin_signature{
+        std::byte{0}, std::byte{0xF1}, std::byte{0x8A}, std::byte{0x42}, std::byte{0},
+    };
+    const auto binding = privilege::origin_proof_binding_digest(origin_record, origin_signature);
+    if (!binding.has_value()) {
+        return std::nullopt;
+    }
+    return privilege::ChallengeV2{
+        .protocol_version = 2U,
+        .purpose = privilege::SignedPurpose::challenge_v2,
+        .request_id = source.request_id,
+        .target_nonce = source.nonce,
+        .broker_boot_identity = source.broker_boot_identity,
+        .policy_generation = source.policy_generation,
+        .route_id = source.route_id,
+        .approval_deadline = source.approval_deadline,
+        .requester = source.requester,
+        .target = source.target,
+        .seat = source.seat,
+        .attested_original_caller = source.caller,
+        .execution_uid = source.execution_uid,
+        .selected_key = source.selected_key,
+        .administrator_policy = source.administrator_policy,
+        .origin_proof_binding = *binding,
+        .invocation = source.invocation,
+    };
+}
+
+[[nodiscard]] auto v2_records_are_canonical() -> bool {
+    constexpr std::string_view binding_golden{
+        "2938ec19a32c7045d0a8dcc48d3e4956a152396885fc75e540857794a6d70819"};
+    constexpr std::string_view challenge_golden{
+        "000001520000000206000102030405060708090a0b0c0d0e0f000102030405060708090a"
+        "0b0c0d0e0f101112131415161718191a1b1c1d1e1f0000000d626f6f742d6964656e746974"
+        "790000000000000007101112131415161718191a1b1c1d1e1f0000001bf08eb0000000000d72"
+        "65717565737465722d6b65790000000a7461726765742d6b657900000008736561742d6b6579"
+        "000003e800001092000000000001e240000000000000000f5348413235363a73656c6563746564"
+        "0000000c61646d696e2d706f6c6963792938ec19a32c7045d0a8dcc48d3e4956a152396885fc75"
+        "e540857794a6d70819000000020000000b2f7573722f62696e2f6964000000062d2d7573657200"
+        "00000b2f7573722f62696e2f69640000000c6465763a696e6f3a6d6f6465000000012f0000000f"
+        "73746f636b2d706b657865632d7631000000000d7265717565737465722d6b6579000003e8"};
+    constexpr std::string_view approval_golden{
+        "5041500200000002000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e"
+        "1f000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f0000000f5348"
+        "413235363a73656c6563746564c6c233e24db1af37508e41ee7a43145e6d6eca54357048d37a2b"
+        "8a8dc01f4dd2"};
+    const auto original = v2_challenge();
+    if (!original.has_value() || hex(original->origin_proof_binding.value) != binding_golden) {
+        return false;
+    }
+    const auto encoded = privilege::encode_challenge_v2(*original);
+    if (!encoded.has_value() || hex(*encoded) != challenge_golden) {
+        return false;
+    }
+    const auto decoded = privilege::decode_challenge_v2(*encoded);
+    if (!decoded.has_value() || decoded->protocol_version != original->protocol_version ||
+        decoded->purpose != original->purpose ||
+        decoded->request_id.value != original->request_id.value ||
+        decoded->target_nonce.value != original->target_nonce.value ||
+        decoded->broker_boot_identity.value != original->broker_boot_identity.value ||
+        decoded->policy_generation != original->policy_generation ||
+        decoded->route_id.value != original->route_id.value ||
+        decoded->approval_deadline != original->approval_deadline ||
+        decoded->requester.pinned_key != original->requester.pinned_key ||
+        decoded->target.pinned_key != original->target.pinned_key ||
+        decoded->seat.pinned_key != original->seat.pinned_key ||
+        decoded->attested_original_caller.uid != original->attested_original_caller.uid ||
+        decoded->attested_original_caller.pid != original->attested_original_caller.pid ||
+        decoded->attested_original_caller.start_identity !=
+            original->attested_original_caller.start_identity ||
+        decoded->origin_proof_binding.value != original->origin_proof_binding.value ||
+        decoded->invocation.argv != original->invocation.argv) {
+        return false;
+    }
+    auto trailing = *encoded;
+    trailing.push_back(std::byte{0});
+    if (privilege::decode_challenge_v2(trailing).has_value() ||
+        privilege::decode_challenge(*encoded).has_value()) {
+        return false;
+    }
+    auto wrong_v2_purpose = *encoded;
+    wrong_v2_purpose.at(8U) = std::byte{7};
+    if (privilege::decode_challenge_v2(wrong_v2_purpose).has_value()) {
+        return false;
+    }
+    const auto v1 = privilege::encode_challenge(challenge());
+    if (!v1.has_value() || privilege::decode_challenge_v2(*v1).has_value()) {
+        return false;
+    }
+    auto zero_nonce = *original;
+    zero_nonce.target_nonce = {};
+    if (privilege::encode_challenge_v2(zero_nonce).has_value()) {
+        return false;
+    }
+    auto oversized = *original;
+    oversized.invocation.executable.path =
+        privilege::Bytes{privilege::Limits::maximum_frame_bytes, std::byte{1}};
+    if (privilege::encode_challenge_v2(oversized).has_value()) {
+        return false;
+    }
+    auto changed_origin = *original;
+    changed_origin.origin_proof_binding.value.front() ^= std::byte{0x01};
+    const auto bound = privilege::approval_record_v2_for_challenge(*original);
+    const auto changed = privilege::approval_record_v2_for_challenge(changed_origin);
+    if (!bound.has_value() || !changed.has_value() ||
+        bound->challenge_digest.value == changed->challenge_digest.value) {
+        return false;
+    }
+    const auto approval = privilege::encode_approval_record_v2(*bound);
+    if (!approval.has_value() || hex(*approval) != approval_golden) {
+        return false;
+    }
+    const auto decoded_approval = privilege::decode_approval_record_v2(*approval);
+    if (!decoded_approval.has_value() ||
+        decoded_approval->request_id.value != bound->request_id.value ||
+        decoded_approval->route_id.value != bound->route_id.value ||
+        decoded_approval->target_nonce.value != bound->target_nonce.value ||
+        decoded_approval->selected_key.value != bound->selected_key.value ||
+        decoded_approval->challenge_digest.value != bound->challenge_digest.value ||
+        privilege::decode_approval_record(*approval).has_value()) {
+        return false;
+    }
+    auto trailing_approval = *approval;
+    trailing_approval.push_back(std::byte{0});
+    if (privilege::decode_approval_record_v2(trailing_approval).has_value()) {
+        return false;
+    }
+    const auto v1_approval = privilege::approval_record_for_challenge(challenge());
+    if (!v1_approval.has_value()) {
+        return false;
+    }
+    const auto v1_approval_bytes = privilege::encode_approval_record(*v1_approval);
+    return v1_approval_bytes.has_value() &&
+           !privilege::decode_approval_record_v2(*v1_approval_bytes).has_value();
 }
 
 } // namespace
@@ -269,5 +415,8 @@ auto main() -> int {
     }
     auto wrong_challenge_purpose = original;
     wrong_challenge_purpose.purpose = privilege::SignedPurpose::approval;
-    return privilege::approval_record_for_challenge(wrong_challenge_purpose).has_value() ? 1 : 0;
+    return privilege::approval_record_for_challenge(wrong_challenge_purpose).has_value() ||
+                   !v2_records_are_canonical()
+               ? 1
+               : 0;
 }
