@@ -28,6 +28,7 @@ class _Popup:
     contexts: list[object] = field(default_factory=list)
     on_request: Callable[[], None] | None = None
     closed: bool = False
+    close_failure: Exception | None = None
 
     def request_pin(self, context: object) -> bytearray | None:
         self.contexts.append(context)
@@ -37,6 +38,8 @@ class _Popup:
 
     def close(self) -> None:
         self.closed = True
+        if self.close_failure is not None:
+            raise self.close_failure
 
 
 @runtime_checkable
@@ -758,6 +761,7 @@ def test_seat_uses_its_local_monotonic_expiry_without_extending_target_lifetime(
     assert isinstance(context, _CardContext)
     assert context.approval_deadline_monotonic == 15.0
     assert popup.pin == bytearray(b"\0\0\0\0")
+    assert popup.closed
     assert signer.calls == []
 
 
@@ -773,6 +777,7 @@ def test_expiry_after_popup_refuses_before_signer_child_setup() -> None:
         controller.run(_signed_challenge(_challenge(remaining_nanoseconds=5_000_000_000)))
 
     assert popup.pin == bytearray(b"\0\0\0\0")
+    assert popup.closed
     assert signer.token_calls == 0
     assert signer.calls == []
 
@@ -788,6 +793,7 @@ def test_cancelled_popup_cleans_up_without_a_signature() -> None:
     with pytest.raises(module.SeatCancelled):
         controller.run(_signed_challenge(_challenge()))
     assert signer.calls == []
+    assert popup.closed
     assert turns.events == ["acquire:signer", "release:signer"]
 
 
@@ -831,6 +837,7 @@ def test_signer_failure_never_enters_the_target_turn_and_wipes_the_handoff() -> 
         controller.run(_signed_challenge(_challenge()))
 
     assert popup.pin == bytearray(b"\0\0\0\0")
+    assert popup.closed
     assert signer.calls == []
     assert turns.events == ["acquire:signer", "release:signer"]
 
@@ -839,10 +846,11 @@ def test_empty_signature_never_enters_the_target_turn() -> None:
     """Target authorization starts only after the signer returned an actual signature."""
     module = _seat_module()
     turns = _Turns()
+    popup = _Popup()
     controller = _controller(
         module,
         clock=_Clock(),
-        popup=_Popup(),
+        popup=popup,
         signer=_Signer(signature=b""),
         turns=turns,
     )
@@ -850,6 +858,7 @@ def test_empty_signature_never_enters_the_target_turn() -> None:
     with pytest.raises(module.SeatSignatureRejected):
         controller.run(_signed_challenge(_challenge()))
 
+    assert popup.closed
     assert turns.events == ["acquire:signer", "release:signer"]
 
 
@@ -870,4 +879,37 @@ def test_signer_child_setup_failure_wipes_the_popup_pin_without_target_turn() ->
         controller.run(_signed_challenge(_challenge()))
 
     assert popup.pin == bytearray(b"\0\0\0\0")
+    assert popup.closed
+    assert turns.events == ["acquire:signer", "release:signer"]
+
+
+def test_popup_close_failure_preserves_signer_failure() -> None:
+    module = _seat_module()
+    popup = _Popup(close_failure=RuntimeError("close failed"))
+    turns = _Turns()
+    controller = _controller(
+        module,
+        clock=_Clock(),
+        popup=popup,
+        signer=_Signer(failure=RuntimeError("signing failed")),
+        turns=turns,
+    )
+
+    with pytest.raises(RuntimeError, match="signing failed"):
+        controller.run(_signed_challenge(_challenge()))
+
+    assert popup.closed
+    assert turns.events == ["acquire:signer", "release:signer"]
+
+
+def test_popup_close_failure_after_signature_refuses_target_turn() -> None:
+    module = _seat_module()
+    popup = _Popup(close_failure=RuntimeError("close failed"))
+    turns = _Turns()
+    controller = _controller(module, clock=_Clock(), popup=popup, signer=_Signer(), turns=turns)
+
+    with pytest.raises(module.SeatCleanupFailed, match="approval card could not close"):
+        controller.run(_signed_challenge(_challenge()))
+
+    assert popup.closed
     assert turns.events == ["acquire:signer", "release:signer"]

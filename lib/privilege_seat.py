@@ -46,6 +46,10 @@ class SeatSignatureRejected(ValueError):
     """The signer did not complete exactly one nonempty handoff-backed signature."""
 
 
+class SeatCleanupFailed(RuntimeError):
+    """The approval UI or hardware turn could not be released safely."""
+
+
 class _Verifier(Protocol):
     def verify(
         self, envelope: object, *, broker_pin: object, purpose: BrokerPurpose
@@ -241,6 +245,7 @@ class SeatController:
         self._turns.acquire("signer")
         handoff: PrivilegePinHandoff | None = None
         pin: bytearray | None = None
+        primary_error: BaseException | None = None
         try:
             pin = self._popup.request_pin(context)
             if pin is None:
@@ -261,15 +266,26 @@ class SeatController:
             handoff.complete_delivery()
             if self._clock() >= deadline:
                 raise SeatExpired("privilege approval expired after signing")
+        except BaseException as exc:
+            primary_error = exc
+            raise
         finally:
             if pin is not None:
                 _wipe(pin)
             if handoff is not None and not handoff.delivered:
                 handoff.cancel()
+            cleanup_error: BaseException | None = None
             try:
                 self._popup.close()
-            finally:
+            except BaseException as exc:
+                cleanup_error = exc
+            try:
                 self._turns.release("signer")
+            except BaseException as exc:
+                if cleanup_error is None:
+                    cleanup_error = exc
+            if cleanup_error is not None and primary_error is None:
+                raise SeatCleanupFailed("approval card could not close or release its turn") from cleanup_error
         self._turns.acquire("target")
         try:
             return Approval(signature=signature)
