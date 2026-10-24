@@ -8,7 +8,7 @@ import re
 import stat
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, final
+from typing import TYPE_CHECKING, Final, final
 
 from privilege_protocol import PublicKey
 from privilege_ssh import HostEnrollment
@@ -25,6 +25,12 @@ _FINGERPRINT = re.compile(r"SHA256:[A-Za-z0-9+/]{43}\Z")
 _SSH_SK_PUBLIC_KEY = re.compile(
     r"sk-(?:ssh-ed25519|ecdsa-sha2-nistp256)@openssh\.com [A-Za-z0-9+/=]{16,}\Z"
 )
+_ROUTE_ID = re.compile(r"[0-9a-f]{32}\Z")
+_PRODUCTION_ENROLLMENT_ANCHOR: Final = Path("/")
+_PRODUCTION_ENROLLMENT_PATH: Final = Path(
+    "/etc/omarchy-privilege/public-enrollment-v2.json"
+)
+_PRODUCTION_OWNER_UID: Final = 0
 
 type JsonValue = bool | int | str | list[JsonValue] | dict[str, JsonValue] | None
 
@@ -181,6 +187,7 @@ class KeyEnrollment:
 class RouteEnrollment:
     """One exact seat/requester/target route and its dedicated SSH host pin."""
 
+    route_id: bytes
     requester: str
     target: str
     seat: str
@@ -200,6 +207,7 @@ class SelectedRoute:
     seat: MachineEnrollment
     key: KeyEnrollment
     host: HostEnrollment
+    route_id: bytes
 
 
 @final
@@ -212,10 +220,19 @@ class PrivilegeEnrollment:
         machines: Mapping[str, MachineEnrollment],
         keys: Mapping[str, KeyEnrollment],
         routes: Mapping[tuple[str, str, str], RouteEnrollment],
+        local_machine: str | None,
     ) -> None:
         self._machines = dict(machines)
         self._keys = dict(keys)
         self._routes = dict(routes)
+        self._local_machine = local_machine
+
+    @property
+    def local_machine(self) -> str:
+        """Return the v2 root-enrolled approval-seat identity."""
+        if self._local_machine is None:
+            raise EnrollmentError("enrollment v1 has no trusted local machine")
+        return self._local_machine
 
     def machine_label(self, broker_public_key: bytes) -> str | None:
         """Map only an enrolled raw broker wire key to its safe machine label."""
@@ -275,6 +292,35 @@ class PrivilegeEnrollment:
             seat=route_seat,
             key=key,
             host=host,
+            route_id=route.route_id,
+        )
+
+    def select_by_key_label(
+        self,
+        *,
+        requester: str,
+        target: str,
+        seat: str,
+        key_label: str,
+    ) -> SelectedRoute:
+        """Select one route by the exact root-enrolled CLI key label."""
+        matching_keys = tuple(key for key in self._keys.values() if key.label == key_label)
+        if len(matching_keys) != 1:
+            raise EnrollmentError("selected key label is not enrolled")
+        return self.select(
+            requester=requester,
+            target=target,
+            seat=seat,
+            key_fingerprint=matching_keys[0].fingerprint,
+        )
+
+    def local_route_ids(self, *, requester: str) -> frozenset[bytes]:
+        """Return only routes whose requester and approval seat are explicitly local."""
+        local_machine = self.local_machine
+        return frozenset(
+            route.route_id
+            for route in self._routes.values()
+            if route.requester == requester and route.seat == local_machine
         )
 
 
@@ -377,9 +423,12 @@ def _route(
     document = _object(value, "route")
     _exact_fields(
         document,
-        frozenset({"requester", "target", "seat", "selected_keys", "host"}),
+        frozenset({"route_id", "requester", "target", "seat", "selected_keys", "host"}),
         "route",
     )
+    route_id_text = _string(document["route_id"], "route ID")
+    if _ROUTE_ID.fullmatch(route_id_text) is None:
+        raise EnrollmentError("route ID is not canonical lowercase hexadecimal")
     requester = _machine_id(document["requester"], "requester")
     target = _machine_id(document["target"], "target")
     seat = _machine_id(document["seat"], "seat")
@@ -415,6 +464,7 @@ def _route(
     except ValueError as error:
         raise EnrollmentError("route host is invalid") from error
     return RouteEnrollment(
+        route_id=bytes.fromhex(route_id_text),
         requester=requester,
         target=target,
         seat=seat,
@@ -426,56 +476,98 @@ def _route(
     )
 
 
-def _read_root_owned(path: Path, owner_uid: int) -> bytes:
-    if not path.is_absolute() or owner_uid < 0:
-        raise EnrollmentError("enrollment path is invalid")
-    try:
-        parent = path.parent
-        parent_metadata = os.lstat(parent)
-        metadata = os.lstat(path)
-    except OSError as error:
-        raise EnrollmentError("enrollment cannot be inspected") from error
+def _normalized_absolute(path: Path) -> bool:
+    return path.is_absolute() and os.path.normpath(os.fspath(path)) == os.fspath(path)
+
+
+def _check_directory(descriptor: int, *, owner_uid: int) -> None:
+    metadata = os.fstat(descriptor)
     if (
-        stat.S_ISLNK(parent_metadata.st_mode)
-        or not stat.S_ISDIR(parent_metadata.st_mode)
-        or parent_metadata.st_uid != owner_uid
-        or parent_metadata.st_mode & 0o022
-        or stat.S_ISLNK(metadata.st_mode)
-        or not stat.S_ISREG(metadata.st_mode)
+        not stat.S_ISDIR(metadata.st_mode)
         or metadata.st_uid != owner_uid
         or metadata.st_mode & 0o022
-        or metadata.st_size < 1
-        or metadata.st_size > _MAX_DOCUMENT_BYTES
     ):
-        raise EnrollmentError("enrollment is not a secure root-owned regular file")
+        raise EnrollmentError("enrollment directory is not securely root-owned")
+
+
+def _read_root_owned_beneath(*, anchor: Path, path: Path, owner_uid: int) -> bytes:
+    if not _normalized_absolute(anchor) or not _normalized_absolute(path) or owner_uid < 0:
+        raise EnrollmentError("enrollment path is invalid")
     try:
-        descriptor = os.open(path, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
-    except OSError as error:
-        raise EnrollmentError("enrollment cannot be opened safely") from error
+        relative = path.relative_to(anchor)
+    except ValueError as error:
+        raise EnrollmentError("enrollment is outside its trusted anchor") from error
+    if not relative.parts or any(component in {"", ".", ".."} for component in relative.parts):
+        raise EnrollmentError("enrollment path is invalid")
+    directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW
     try:
-        opened = os.fstat(descriptor)
-        if (opened.st_dev, opened.st_ino) != (metadata.st_dev, metadata.st_ino):
-            raise EnrollmentError("enrollment changed while opening")
-        document = os.read(descriptor, _MAX_DOCUMENT_BYTES + 1)
+        parent = os.open(anchor, directory_flags)
     except OSError as error:
-        raise EnrollmentError("enrollment cannot be read") from error
+        raise EnrollmentError("enrollment cannot be inspected") from error
+    try:
+        _check_directory(parent, owner_uid=owner_uid)
+        for component in relative.parts[:-1]:
+            try:
+                child = os.open(component, directory_flags, dir_fd=parent)
+            except OSError as error:
+                raise EnrollmentError("enrollment directory cannot be opened safely") from error
+            os.close(parent)
+            parent = child
+            _check_directory(parent, owner_uid=owner_uid)
+        try:
+            before = os.stat(relative.name, dir_fd=parent, follow_symlinks=False)
+        except OSError as error:
+            raise EnrollmentError("enrollment cannot be inspected") from error
+        if (
+            not stat.S_ISREG(before.st_mode)
+            or before.st_uid != owner_uid
+            or before.st_mode & 0o022
+            or before.st_size < 1
+            or before.st_size > _MAX_DOCUMENT_BYTES
+        ):
+            raise EnrollmentError("enrollment is not a secure root-owned regular file")
+        try:
+            descriptor = os.open(
+                relative.name,
+                os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW,
+                dir_fd=parent,
+            )
+        except OSError as error:
+            raise EnrollmentError("enrollment cannot be opened safely") from error
+        try:
+            opened = os.fstat(descriptor)
+            if (opened.st_dev, opened.st_ino) != (before.st_dev, before.st_ino):
+                raise EnrollmentError("enrollment changed while opening")
+            document = os.read(descriptor, _MAX_DOCUMENT_BYTES + 1)
+        except OSError as error:
+            raise EnrollmentError("enrollment cannot be read") from error
+        finally:
+            os.close(descriptor)
     finally:
-        os.close(descriptor)
+        os.close(parent)
     if not document or len(document) > _MAX_DOCUMENT_BYTES:
         raise EnrollmentError("enrollment has an invalid size")
     return document
 
 
-def load_root_owned(path: Path, *, owner_uid: int = 0) -> PrivilegeEnrollment:
-    """Load one secure public enrollment before any master or signer is started."""
-    raw = _read_root_owned(path, owner_uid)
+def _load_document(raw: bytes, *, require_v2: bool) -> PrivilegeEnrollment:
     try:
         decoded = _EnrollmentDecoder(raw.decode("utf-8")).decode()
     except UnicodeDecodeError as error:
         raise EnrollmentError("enrollment is not valid UTF-8 JSON") from error
     document = _object(decoded, "enrollment")
-    _exact_fields(document, frozenset({"version", "machines", "keys", "routes"}), "enrollment")
-    if document["version"] != 1 or isinstance(document["version"], bool):
+    version = document.get("version")
+    if version == 1 and not isinstance(version, bool):
+        _exact_fields(document, frozenset({"version", "machines", "keys", "routes"}), "enrollment")
+        local_machine: str | None = None
+    elif version == 2 and not isinstance(version, bool):
+        _exact_fields(
+            document,
+            frozenset({"version", "machines", "keys", "routes", "local_machine"}),
+            "enrollment",
+        )
+        local_machine = _machine_id(document["local_machine"], "local machine")
+    else:
         raise EnrollmentError("enrollment version is unsupported")
     machines_list = [_machine(item) for item in _array(document["machines"], "machines")]
     machines = {item.machine_id: item for item in machines_list}
@@ -485,6 +577,10 @@ def load_root_owned(path: Path, *, owner_uid: int = 0) -> PrivilegeEnrollment:
         raise EnrollmentError("machine enrollment has duplicate display labels")
     if len({item.broker_public_key.value for item in machines_list}) != len(machines_list):
         raise EnrollmentError("machine enrollment has duplicate broker pins")
+    if local_machine is not None and local_machine not in machines:
+        raise EnrollmentError("local machine is not enrolled")
+    if require_v2 and local_machine is None:
+        raise EnrollmentError("production enrollment must use v2 with a local machine")
     keys_list = [_key(item) for item in _array(document["keys"], "keys")]
     keys = {item.fingerprint: item for item in keys_list}
     if not keys or len(keys) != len(keys_list):
@@ -497,4 +593,27 @@ def load_root_owned(path: Path, *, owner_uid: int = 0) -> PrivilegeEnrollment:
     routes = {(item.requester, item.target, item.seat): item for item in routes_list}
     if not routes or len(routes) != len(routes_list):
         raise EnrollmentError("route enrollment has duplicate or empty routes")
-    return PrivilegeEnrollment(machines=machines, keys=keys, routes=routes)
+    if len({item.route_id for item in routes_list}) != len(routes_list):
+        raise EnrollmentError("route enrollment has duplicate route IDs")
+    return PrivilegeEnrollment(
+        machines=machines,
+        keys=keys,
+        routes=routes,
+        local_machine=local_machine,
+    )
+
+
+def load_root_owned(path: Path, *, owner_uid: int = 0) -> PrivilegeEnrollment:
+    """Load a root-owned enrollment from an explicit fixture or installer-supplied path."""
+    raw = _read_root_owned_beneath(anchor=path.parent, path=path, owner_uid=owner_uid)
+    return _load_document(raw, require_v2=False)
+
+
+def load_production_enrollment() -> PrivilegeEnrollment:
+    """Load only the fixed v2 production enrollment through root-owned directories."""
+    raw = _read_root_owned_beneath(
+        anchor=_PRODUCTION_ENROLLMENT_ANCHOR,
+        path=_PRODUCTION_ENROLLMENT_PATH,
+        owner_uid=_PRODUCTION_OWNER_UID,
+    )
+    return _load_document(raw, require_v2=True)

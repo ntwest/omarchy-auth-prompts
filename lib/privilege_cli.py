@@ -6,6 +6,8 @@ import sys
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal, Protocol
 
+from privilege_enrollment import EnrollmentError, load_production_enrollment
+from privilege_local_channel import LocalBrokerChannel, LocalBrokerChannelError
 from privilege_protocol import (
     MAX_AGGREGATE_ARGUMENT_BYTES,
     MAX_ARGUMENT_BYTES,
@@ -13,6 +15,15 @@ from privilege_protocol import (
     MAX_RENDERED_COMMAND_BYTES,
     ProtocolError,
     validate_pkexec_strings,
+)
+from privilege_route_client import (
+    BrokerRouteRefusal,
+    LaunchRoute,
+    OpenRoute,
+    RouteClient,
+    RouteLease,
+    RouteProtocolError,
+    RouteScope,
 )
 
 if TYPE_CHECKING:
@@ -59,6 +70,82 @@ class BrokerClient(Protocol):
 
     def request(self, message: ParsedRequest) -> object:
         """Submit exactly one already-parsed request to the broker."""
+
+
+class _SelectedKey(Protocol):
+    """The exact selected key material from the root-owned enrollment."""
+
+    @property
+    def fingerprint(self) -> str:
+        """Return the root-enrolled selected-key fingerprint."""
+        ...
+
+    @property
+    def label(self) -> str:
+        """Return the root-enrolled selected-key display label."""
+        ...
+
+
+class _SelectedRoute(Protocol):
+    """The static broker route selected from the root-owned enrollment."""
+
+    @property
+    def route_id(self) -> bytes:
+        """Return the exact static native broker route identifier."""
+        ...
+
+    @property
+    def key(self) -> _SelectedKey:
+        """Return the exact selected hardware key enrollment."""
+        ...
+
+
+class RouteEnrollmentResolver(Protocol):
+    """The explicitly enrolled local-seat route resolver; never infer a hostname."""
+
+    @property
+    def local_machine(self) -> str:
+        """Return the root-enrolled local approval-seat identity."""
+        ...
+
+    def select_by_key_label(
+        self,
+        *,
+        requester: str,
+        target: str,
+        seat: str,
+        key_label: str,
+    ) -> _SelectedRoute:
+        """Return the one fully enrolled route for an exact user-facing key label."""
+        ...
+
+    def local_route_ids(self, *, requester: str) -> frozenset[bytes]:
+        """Return route identifiers whose requester and approval seat are explicitly local."""
+        ...
+
+    def key_label(self, fingerprint: bytes) -> str | None:
+        """Resolve an enrolled raw key fingerprint to a safe display label."""
+        ...
+
+
+class LocalRouteOperations(Protocol):
+    """The reviewed PRPC operations exposed through one local broker transport each."""
+
+    def open(self, request: OpenRoute) -> RouteLease:
+        """Open one exact static route."""
+        ...
+
+    def launch(self, request: LaunchRoute) -> RouteScope:
+        """Launch one fresh unprivileged tree on one exact active route."""
+        ...
+
+    def list_routes(self) -> tuple[RouteLease, ...]:
+        """List active route leases without reconnecting or retrying."""
+        ...
+
+    def close(self, route_id: bytes) -> RouteLease:
+        """Close one exact active route."""
+        ...
 
 
 def _value(tokens: tuple[str, ...], index: int, option: str) -> tuple[str, int]:
@@ -352,13 +439,138 @@ def dispatch(request: ParsedRequest, client: BrokerClient) -> object:
     return response
 
 
+type LocalRouteResult = RouteLease | RouteScope | tuple[RouteLease, ...]
+
+
+def _require_local_requester(request: ParsedRequest, enrollment: RouteEnrollmentResolver) -> str:
+    requester = _required(request.on, "--on")
+    if requester != enrollment.local_machine:
+        raise CLIError(
+            "this local broker can only operate on the root-enrolled local machine; "
+            "pinned remote transport is not installed"
+        )
+    return requester
+
+
+def _required_int(value: int | None, option: str) -> int:
+    if value is None:
+        raise CLIError(f"{option} is required")
+    return value
+
+
+def _active_local_route_id(
+    *, requester: str, enrollment: RouteEnrollmentResolver, routes: LocalRouteOperations
+) -> bytes:
+    enrolled_route_ids = enrollment.local_route_ids(requester=requester)
+    active_route_ids = tuple(
+        lease.route_id for lease in routes.list_routes() if lease.route_id in enrolled_route_ids
+    )
+    if len(active_route_ids) != 1:
+        raise CLIError("operation requires exactly one active enrolled local route")
+    return active_route_ids[0]
+
+
+def execute_local(
+    request: ParsedRequest,
+    *,
+    enrollment: RouteEnrollmentResolver,
+    routes: LocalRouteOperations,
+) -> LocalRouteResult:
+    """Execute one supported route operation over the local fixed broker endpoint."""
+    if request.operation in {"run", "status"}:
+        raise CLIError(f"{request.operation} is unavailable until the signed approval/status service exists")
+    if request.operation == "list":
+        return routes.list_routes()
+
+    requester = _require_local_requester(request, enrollment)
+    if request.operation == "open":
+        if request.replace_route:
+            raise CLIError("open --replace is unavailable until the route codec supports key replacement")
+        if len(request.allowed_targets) > 1:
+            raise CLIError(
+                "open supports one --allow target; atomic multi-route opening is not installed"
+            )
+        target = request.allowed_targets[0] if request.allowed_targets else requester
+        selected = enrollment.select_by_key_label(
+            requester=requester,
+            target=target,
+            seat=enrollment.local_machine,
+            key_label=_required(request.selected_key, "--key"),
+        )
+        try:
+            selected_key = selected.key.fingerprint.encode("ascii")
+        except UnicodeEncodeError as error:
+            raise CLIError("enrolled selected key fingerprint is not ASCII") from error
+        return routes.open(
+            OpenRoute(
+                route_id=selected.route_id,
+                requested_lifetime_ns=_required_int(request.route_ttl_seconds, "--ttl")
+                * 1_000_000_000,
+                selected_key=selected_key,
+            )
+        )
+
+    route_id = _active_local_route_id(
+        requester=requester,
+        enrollment=enrollment,
+        routes=routes,
+    )
+    if request.operation == "launch":
+        try:
+            argv = tuple(argument.encode("utf-8") for argument in request.argv)
+        except UnicodeEncodeError as error:
+            raise CLIError("command arguments must be valid UTF-8") from error
+        return routes.launch(LaunchRoute(route_id=route_id, argv=argv))
+    if request.operation == "close":
+        return routes.close(route_id)
+    raise CLIError(f"unsupported privilege-seat operation: {request.operation}")
+
+
+def _result_line(result: LocalRouteResult, enrollment: RouteEnrollmentResolver) -> str:
+    if isinstance(result, tuple):
+        if not result:
+            return "no active local routes"
+        lines = tuple(_result_line(lease, enrollment) for lease in result)
+        return "\n".join(lines)
+    if isinstance(result, RouteScope):
+        return f"launched scope {result.scope_id.hex()} on route {result.route_id.hex()}"
+    key_label = enrollment.key_label(result.selected_key)
+    if key_label is None:
+        raise CLIError("broker reported a selected key that is absent from the enrollment")
+    if result.remaining_lifetime_ns == 0:
+        return f"closed route {result.route_id.hex()} with {key_label}"
+    return (
+        f"route {result.route_id.hex()} with {key_label}, "
+        f"{result.remaining_lifetime_ns // 1_000_000_000}s remaining"
+    )
+
+
 def main(argv: Sequence[str] | None = None) -> int:
-    """Fail closed until a separately reviewed production broker client is installed."""
+    """Run only supported local PRPC route operations with a fixed root-owned enrollment."""
     arguments = tuple(sys.argv[1:] if argv is None else argv)
     try:
-        parse_request(arguments)
+        request = parse_request(arguments)
+        if request.operation in {"run", "status"}:
+            raise CLIError(
+                f"{request.operation} is unavailable until the signed approval/status service exists"
+            )
+        enrollment = load_production_enrollment()
+        result = execute_local(
+            request,
+            enrollment=enrollment,
+            routes=RouteClient(transport=LocalBrokerChannel()),
+        )
+        print(_result_line(result, enrollment))
     except CLIError as exc:
         print(f"privilege-seat: {exc}", file=sys.stderr)
         return 64
-    print("privilege-seat: no production broker client is configured", file=sys.stderr)
-    return 64
+    except EnrollmentError as exc:
+        print(f"privilege-seat: production enrollment refused: {exc}", file=sys.stderr)
+        return 1
+    except BrokerRouteRefusal as exc:
+        print(f"privilege-seat: {exc}", file=sys.stderr)
+        return 1
+    except (LocalBrokerChannelError, RouteProtocolError) as exc:
+        print(f"privilege-seat: local broker error: {exc}", file=sys.stderr)
+        return 1
+    return 0

@@ -7,6 +7,7 @@ from importlib import import_module
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
 import pytest
+from privilege_route_client import LaunchRoute, OpenRoute, RouteLease, RouteScope
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -68,6 +69,69 @@ class _ExistingRouteClient:
             raise _KeyReplacementRequired("explicit --replace is required for a selected-key change")
         self.selected_key = message.selected_key
         return self.reply
+
+
+@dataclass(frozen=True)
+class _EnrolledKey:
+    fingerprint: str
+    label: str
+
+
+@dataclass(frozen=True)
+class _ResolvedRoute:
+    route_id: bytes
+    key: _EnrolledKey
+
+
+@dataclass
+class _RouteResolver:
+    local_machine: str = "main"
+    selected: _ResolvedRoute = field(
+        default_factory=lambda: _ResolvedRoute(
+            route_id=b"r" * 16,
+            key=_EnrolledKey(fingerprint="SHA256:" + "A" * 43, label="0406"),
+        )
+    )
+    route_ids: frozenset[bytes] = frozenset((b"r" * 16,))
+    selections: list[tuple[str, str, str, str]] = field(default_factory=list)
+
+    def select_by_key_label(
+        self, *, requester: str, target: str, seat: str, key_label: str
+    ) -> _ResolvedRoute:
+        self.selections.append((requester, target, seat, key_label))
+        return self.selected
+
+    def local_route_ids(self, *, requester: str) -> frozenset[bytes]:
+        assert requester == self.local_machine
+        return self.route_ids
+
+    def key_label(self, fingerprint: bytes) -> str | None:
+        if fingerprint == self.selected.key.fingerprint.encode("ascii"):
+            return self.selected.key.label
+        return None
+
+
+@dataclass
+class _RouteOperations:
+    leases: tuple[RouteLease, ...] = ()
+    opened: list[OpenRoute] = field(default_factory=list)
+    launched: list[LaunchRoute] = field(default_factory=list)
+    closed: list[bytes] = field(default_factory=list)
+
+    def open(self, request: OpenRoute) -> RouteLease:
+        self.opened.append(request)
+        return RouteLease(b"r" * 16, remaining_lifetime_ns=600_000_000_000, selected_key=b"key")
+
+    def launch(self, request: LaunchRoute) -> RouteScope:
+        self.launched.append(request)
+        return RouteScope(b"r" * 16, scope_id=b"s" * 16, remaining_lifetime_ns=600_000_000_000)
+
+    def list_routes(self) -> tuple[RouteLease, ...]:
+        return self.leases
+
+    def close(self, route_id: bytes) -> RouteLease:
+        self.closed.append(route_id)
+        return RouteLease(route_id, remaining_lifetime_ns=0, selected_key=b"key")
 
 
 def _cli_module() -> ModuleType:
@@ -287,8 +351,108 @@ def test_unknown_or_self_target_is_refused_by_the_cli(argv: Sequence[str]) -> No
         module.parse_request(argv)
 
 
-def test_main_fails_closed_without_a_configured_production_client() -> None:
-    """Parsing a command never silently opens SSH or falls back to local pkexec."""
+def test_main_fails_closed_without_the_fixed_root_owned_production_enrollment() -> None:
+    """A missing enrollment never silently opens SSH or falls back to local pkexec."""
     module = _cli_module()
 
-    assert module.main(("list",)) == 64
+    assert module.main(("list",)) == 1
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ("run", "--on", "main", "--", "/usr/bin/id"),
+        ("status", "--on", "main", "--request", "0" * 32),
+    ],
+)
+def test_unimplemented_signed_approval_operations_stay_unavailable(argv: Sequence[str]) -> None:
+    module = _cli_module()
+
+    assert module.main(argv) == 64
+
+
+def test_local_open_resolves_one_root_enrolled_route_and_key_label() -> None:
+    module = _cli_module()
+    request = _parse(("open", "--on", "main", "--allow", "basement", "--key", "0406", "--ttl", "600s"))
+    resolver = _RouteResolver()
+    routes = _RouteOperations()
+
+    result = module.execute_local(request, enrollment=resolver, routes=routes)
+
+    assert result.route_id == b"r" * 16
+    assert resolver.selections == [("main", "basement", "main", "0406")]
+    assert len(routes.opened) == 1
+    opened = routes.opened[0]
+    assert opened.route_id == b"r" * 16
+    assert opened.requested_lifetime_ns == 600_000_000_000
+    assert opened.selected_key == ("SHA256:" + "A" * 43).encode("ascii")
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ("open", "--on", "laptop", "--key", "0406"),
+        ("open", "--on", "main", "--allow", "laptop", "--allow", "basement", "--key", "0406"),
+        ("open", "--on", "main", "--replace", "--key", "0406"),
+    ],
+)
+def test_local_open_refuses_remote_multi_route_or_unrepresentable_replacement(argv: Sequence[str]) -> None:
+    module = _cli_module()
+    resolver = _RouteResolver()
+    routes = _RouteOperations()
+
+    with pytest.raises(module.CLIError):
+        module.execute_local(_parse(argv), enrollment=resolver, routes=routes)
+
+    assert routes.opened == []
+    assert resolver.selections == []
+
+
+def test_local_launch_and_close_require_one_active_enrolled_local_route() -> None:
+    module = _cli_module()
+    resolver = _RouteResolver()
+    lease = RouteLease(
+        b"r" * 16,
+        remaining_lifetime_ns=600_000_000_000,
+        selected_key=("SHA256:" + "A" * 43).encode("ascii"),
+    )
+    routes = _RouteOperations(leases=(lease,))
+
+    launch_result = module.execute_local(
+        _parse(("launch", "--on", "main", "--", "/usr/bin/bash", "-l")),
+        enrollment=resolver,
+        routes=routes,
+    )
+    close_result = module.execute_local(
+        _parse(("close", "--on", "main")),
+        enrollment=resolver,
+        routes=routes,
+    )
+
+    assert launch_result.scope_id == b"s" * 16
+    assert len(routes.launched) == 1
+    launched = routes.launched[0]
+    assert launched.route_id == b"r" * 16
+    assert launched.argv == (b"/usr/bin/bash", b"-l")
+    assert close_result.route_id == b"r" * 16
+    assert routes.closed == [b"r" * 16]
+
+
+def test_local_launch_refuses_ambiguous_active_route_selection() -> None:
+    module = _cli_module()
+    resolver = _RouteResolver(route_ids=frozenset((b"r" * 16, b"s" * 16)))
+    routes = _RouteOperations(
+        leases=(
+            RouteLease(b"r" * 16, remaining_lifetime_ns=1, selected_key=b"key"),
+            RouteLease(b"s" * 16, remaining_lifetime_ns=1, selected_key=b"key"),
+        )
+    )
+
+    with pytest.raises(module.CLIError, match="exactly one active"):
+        module.execute_local(
+            _parse(("launch", "--on", "main", "--", "/usr/bin/bash")),
+            enrollment=resolver,
+            routes=routes,
+        )
+
+    assert routes.launched == []

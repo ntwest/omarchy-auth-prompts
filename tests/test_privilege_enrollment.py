@@ -32,13 +32,16 @@ def _security_key(seed: int) -> tuple[str, str]:
 
 _PUBLIC_0406, _KEY_0406 = _security_key(6)
 _PUBLIC_0407, _KEY_0407 = _security_key(7)
+_ROUTE_ID = "0123456789abcdef0123456789abcdef"
+
+type JsonValue = bool | int | str | list[JsonValue] | dict[str, JsonValue] | None
 
 
 def _broker_blob(value: bytes) -> str:
     return base64.b64encode(value).decode("ascii")
 
 
-def _document() -> dict[str, object]:
+def _document() -> dict[str, JsonValue]:
     return {
         "version": 1,
         "machines": [
@@ -72,6 +75,7 @@ def _document() -> dict[str, object]:
         ],
         "routes": [
             {
+                "route_id": _ROUTE_ID,
                 "requester": "main",
                 "target": "basement",
                 "seat": "laptop",
@@ -90,7 +94,19 @@ def _document() -> dict[str, object]:
     }
 
 
-def _write(path: Path, document: dict[str, object]) -> None:
+def _v2_document() -> dict[str, JsonValue]:
+    document = _document()
+    document["version"] = 2
+    document["local_machine"] = "main"
+    routes = document["routes"]
+    assert isinstance(routes, list)
+    route = routes[0]
+    assert isinstance(route, dict)
+    route["seat"] = "main"
+    return document
+
+
+def _write(path: Path, document: dict[str, JsonValue]) -> None:
     path.write_text(json.dumps(document), encoding="utf-8")
     path.chmod(0o644)
 
@@ -108,6 +124,7 @@ def test_loads_exact_public_pins_and_selects_one_enrolled_route(tmp_path: Path) 
     )
 
     assert selected.target.broker_public_key.value == b"b" * 51
+    assert selected.route_id == bytes.fromhex(_ROUTE_ID)
     assert selected.host.host_id == "basement"
     assert selected.host.identity_file == Path("/home/ntw/.ssh/id_ed25519_sk_0407")
     assert selected.key.label == "YubiKey 0407"
@@ -133,6 +150,116 @@ def test_rejects_unknown_or_malformed_enrollment(tmp_path: Path, old: str, new: 
 
     with pytest.raises(enrollment.EnrollmentError):
         enrollment.load_root_owned(path, owner_uid=os.getuid())
+
+
+@pytest.mark.parametrize(
+    "route_id",
+    [
+        "0123456789ABCDEF0123456789ABCDEF",
+        "0123456789abcdef0123456789abcde",
+        "g123456789abcdef0123456789abcdef",
+    ],
+)
+def test_rejects_noncanonical_route_identifier(tmp_path: Path, route_id: str) -> None:
+    """The root policy and public enrollment share one exact 16-byte route identifier."""
+    path = tmp_path / "enrollment.json"
+    document = _document()
+    routes = document["routes"]
+    assert isinstance(routes, list)
+    route = routes[0]
+    assert isinstance(route, dict)
+    route["route_id"] = route_id
+    _write(path, document)
+
+    with pytest.raises(enrollment.EnrollmentError):
+        enrollment.load_root_owned(path, owner_uid=os.getuid())
+
+
+def test_rejects_duplicate_route_identifier_across_distinct_routes(tmp_path: Path) -> None:
+    """A route ID has one immutable topology and cannot select a different route."""
+    path = tmp_path / "enrollment.json"
+    document = _document()
+    routes = document["routes"]
+    assert isinstance(routes, list)
+    route = routes[0]
+    assert isinstance(route, dict)
+    copied = dict(route)
+    copied["requester"] = "laptop"
+    copied["target"] = "main"
+    copied["seat"] = "basement"
+    routes.append(copied)
+    _write(path, document)
+
+    with pytest.raises(enrollment.EnrollmentError):
+        enrollment.load_root_owned(path, owner_uid=os.getuid())
+
+
+def test_v2_exposes_the_root_enrolled_local_machine_and_exact_key_label(tmp_path: Path) -> None:
+    path = tmp_path / "enrollment.json"
+    document = _v2_document()
+    keys = document["keys"]
+    assert isinstance(keys, list)
+    key = keys[0]
+    assert isinstance(key, dict)
+    key["label"] = "0406"
+    _write(path, document)
+
+    loaded = enrollment.load_root_owned(path, owner_uid=os.getuid())
+    selected = loaded.select_by_key_label(
+        requester="main",
+        target="basement",
+        seat=loaded.local_machine,
+        key_label="0406",
+    )
+
+    assert loaded.local_machine == "main"
+    assert loaded.local_route_ids(requester="main") == {bytes.fromhex(_ROUTE_ID)}
+    assert selected.route_id == bytes.fromhex(_ROUTE_ID)
+    assert selected.key.fingerprint == _KEY_0406
+
+
+@pytest.mark.parametrize(
+    "local_machine",
+    ["unknown"],
+)
+def test_v2_refuses_an_unknown_or_unenrolled_local_machine(tmp_path: Path, local_machine: str) -> None:
+    path = tmp_path / "enrollment.json"
+    document = _v2_document()
+    document["local_machine"] = local_machine
+    _write(path, document)
+
+    with pytest.raises(enrollment.EnrollmentError):
+        enrollment.load_root_owned(path, owner_uid=os.getuid())
+
+
+def test_production_reader_refuses_a_writable_or_symlinked_parent(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The fixed production path is opened descriptor-by-descriptor from its trusted anchor."""
+    anchor = tmp_path / "anchor"
+    directory = anchor / "omarchy-privilege"
+    directory.mkdir(parents=True)
+    anchor.chmod(0o700)
+    directory.chmod(0o700)
+    path = directory / "public-enrollment-v2.json"
+    _write(path, _v2_document())
+    monkeypatch.setattr(enrollment, "_PRODUCTION_ENROLLMENT_ANCHOR", anchor)
+    monkeypatch.setattr(enrollment, "_PRODUCTION_ENROLLMENT_PATH", path)
+    monkeypatch.setattr(enrollment, "_PRODUCTION_OWNER_UID", os.getuid())
+
+    assert enrollment.load_production_enrollment().local_machine == "main"
+
+    directory.chmod(0o722)
+    with pytest.raises(enrollment.EnrollmentError, match="directory"):
+        enrollment.load_production_enrollment()
+
+    directory.chmod(0o700)
+    target = anchor / "target"
+    target.mkdir()
+    target.chmod(0o700)
+    replacement = anchor / "replacement"
+    replacement.symlink_to(target, target_is_directory=True)
+    monkeypatch.setattr(enrollment, "_PRODUCTION_ENROLLMENT_PATH", replacement / path.name)
+    with pytest.raises(enrollment.EnrollmentError, match="directory"):
+        enrollment.load_production_enrollment()
 
 
 def test_rejects_duplicate_json_fields_before_route_selection(tmp_path: Path) -> None:
