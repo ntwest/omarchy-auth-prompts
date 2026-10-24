@@ -270,19 +270,35 @@ That status alone does not prove the root program ran: `pkexec` can refuse or fa
 
 The target keeps bounded, root-owned outcome records sufficient to recover commitment and recorded terminal results after a broker restart. These contain request IDs and permitted audit metadata, not full argument vectors or authentication secrets.
 
-Keep terminal status records for 30 days after the command ends.
+Keep terminal status records for 30 days after recording the outcome. This includes confirmed `not-started` cancellations.
 
-If a committed job has no terminal record and no live child after a crash, keep its committed-only record for 30 days after commitment.
+A failed preparation may release its slot only when it exposed no request ID or challenge and the broker confirmed nonexecution.
+
+Keep a committed-only record for 30 days after commitment when a crash leaves no terminal record and no live child.
+
+On restart, reconcile every exposed prepared record before admitting new work. Stop and reap its held child.
+
+Record `not-started` only when the startup barrier is proved never released. Otherwise, retain a durable `unknown` result.
+
+Once no child can still execute, retain either result for 30 days from preparation. If child liveness or the barrier cannot be established, keep the reservation and refuse at capacity rather than prune it.
 
 A running child keeps its slot until it ends, even after 30 days. Its terminal result then begins a new 30-day retention period.
 
-After a record expires, an unrecovered result remains unknown.
+After a record expires, an unrecovered result remains `unknown`.
 
 Cap records and count pending reservations against that cap. Before issuing a challenge, atomically reserve and durably record one outcome slot for that request.
 
-Keep that slot through commitment and terminal recording. Release it only after confirmed pre-commit cancellation or the applicable retained-record expiry.
+Only one root broker may own the outcome directory at a time. Hold a root-only process lock for its lifetime so two brokers cannot each admit up to the same cap.
 
-A failed reservation refuses the new request before PIN entry. Expiry never changes a committed or unknown outcome into `not-started`.
+Store a boot identity, monotonic timestamp, wall-clock timestamp, and checked per-record wall-clock expiry. Use monotonic time within one boot.
+
+Across boots, prune only when the system clock reports synchronization. Its current wall time must be at or after both that record’s 30-day expiry and the latest durable wall time.
+
+If time, record integrity, or child liveness is uncertain, do not prune that record. Refuse new requests at capacity instead.
+
+Keep each slot through commitment and terminal recording. Once a request ID is exposed, release its slot only after the applicable retained-record expiry.
+
+A failed reservation refuses the new request before PIN entry. Expiry never changes a committed or `unknown` outcome into `not-started`.
 
 `status` retrieves the target-authenticated result through the selected transport without resubmitting the invocation. A lost response or unavailable status record is an unknown outcome, never a confirmed `not-started` result. Neither clients nor reconnect logic automatically retry an invocation with an unknown or committed outcome.
 
