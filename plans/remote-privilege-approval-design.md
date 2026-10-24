@@ -65,6 +65,45 @@ Before choosing remote or local routing, `pkexec-queued` asks the broker to clas
 
 A Unix descriptor does not cross SSH. Supported onward requests use the scoped client and private transport, with a requester-broker attachment bound to the exact caller, route and invocation. The onward broker validates that attachment before creating its own local job descriptors. A missing or invalid attachment refuses the request before target authentication. Plain SSH does not propagate this scope and is not a supported substitute for the onward interface. No general agent socket is exported and ordinary SSH configuration is unchanged.
 
+### Keep one scoped relay alive for each approval exchange
+
+The broker changes its existing process-bound route lease to bind management to the enrolled requester UID and immutable route ID until its deadline. Later processes with that kernel-authenticated UID may list, launch, or close the lease. This allows separate `open` and `launch` commands.
+
+Version 1 admits only `ntw`, UID 1000. The broker rejects any route policy that would launch this helper for another UID. The scoped relay drops to UID 1000.
+
+For each new scope, the broker records the exact launcher process, cgroup, and deadline. Another process under the same account may interfere with a route, as the stated trust model allows. It cannot change the enrolled seat, target, or key, or approve a root command.
+
+The target's SSH command starts outside that scope. It may carry a stateless status request or create the route. It cannot submit a version 2 approval preflight itself.
+
+The preflight binds its nonce to one live process, including that process's PID, start identity, and cgroup. Issuing the nonce and claiming it from separate short-lived SSH commands fails that check.
+
+For an approval exchange, the target broker launches a fixed, root-owned relay executable as an unprivileged child inside the new scope. A dedicated launch operation accepts exactly the SSH helper's input and output descriptors over the broker's local Unix socket.
+
+The broker checks the sender's kernel credentials and descriptor types. It then gives those descriptors only to the child after dropping privileges. It never reads the SSH stream or accepts a scope name, process identity, relay executable, or signing-key path from the request.
+
+The scoped child sends the first framed response. After launch, the SSH helper writes no response to that stream. It stays alive until the child exits, using a checked process handle.
+
+The child carries the bounded preflight, requester-broker proof, and signed challenge on the same SSH connection. Each broker call captures the same live scoped child. A disconnect closes the stream and triggers target cancellation.
+
+Only a target-confirmed `not-started` result proves cancellation beat commitment. Otherwise, a signed status query must resolve an unknown result.
+
+A persistent SSH helper with a private socket to a scoped child was considered. It adds a discoverable local endpoint and cleanup state. Moving the SSH process into the scope or accepting an unscoped relay would weaken the kernel membership check.
+
+Passing the two existing stream descriptors keeps the checked process boundary and needs no general agent forwarding.
+
+Test:
+
+- Separate command processes using one account-bound lease.
+- Exact lease expiry.
+- Wrong or extra descriptors.
+- Terminal descriptors.
+- Relay exit before its first frame.
+- Disconnect on both sides of commitment.
+- Stale process identity.
+- Two simultaneous reverse routes.
+
+A one-shot SSH relay can carry independent status requests. It cannot substitute for the scoped child during a version 2 approval.
+
 An existing agent process cannot acquire scope membership merely because a connection was opened. Start a new agent through `launch`; do not attach an existing process tree in version 1. The native proof must reject sibling processes, copied descriptors or route names, unauthorized cgroup migration, stale descriptors and PID reuse. It must preserve remote routing after descriptor closure or reparenting, and refuse after disconnect or expiry without local fallback.
 
 A connection defaults to 600 seconds. A pending invocation defaults to a 120-second approval deadline. Both are configurable, finite and capped by root-owned policy. The effective deadline is the earliest remaining connection, request and policy deadline. Reuse never renews it. Only one approval route can own a given request scope; conflicting opens require explicit replacement.
