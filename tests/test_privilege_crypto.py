@@ -71,6 +71,120 @@ def _seat_observation_record(*, state: int = 0, sequence: int = 1) -> bytes:
     )
 
 
+def _seat_boot_proof_record(*, seat_boot: bytes = b"B" * 32) -> bytes:
+    def field(value: bytes) -> bytes:
+        return len(value).to_bytes(4, "big") + value
+
+    return (
+        b"SBP\x01\xb9"
+        + b"R" * 16
+        + b"T" * 16
+        + b"P" * 32
+        + field(b"target-broker")
+        + field(b"target-route")
+        + field(b"seat-broker")
+        + field(b"seat-route")
+        + field(b"A" * 32)
+        + field(seat_boot)
+    )
+
+
+def test_seat_boot_proof_has_its_own_broker_signature_domain(tmp_path: Path) -> None:
+    proof = _require_crypto_proof()
+    key = tmp_path / "seat-broker"
+    generated = subprocess.run(
+        ["/usr/bin/ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(key)],
+        capture_output=True,
+        check=False,
+    )
+    assert generated.returncode == 0, generated.stderr.decode(errors="replace")
+    public_key = base64.b64decode(key.with_suffix(".pub").read_text().split()[1])
+    record = _seat_boot_proof_record()
+    signer = [
+        str(proof / "privilege-broker-sign"),
+        "--purpose",
+        "seat-boot-proof-v1",
+        "--key",
+        str(key),
+    ]
+    signed = subprocess.run(signer, input=record, capture_output=True, check=False)
+    assert signed.returncode == 0, signed.stderr.decode(errors="replace")
+
+    def request(value: bytes, signature: bytes, purpose: int = 0xB9) -> bytes:
+        return b"PVRQ\x01" + bytes((purpose,)) + b"".join(
+            len(item).to_bytes(4, "big") + item
+            for item in (public_key, value, signature)
+        )
+
+    verifier = [
+        str(proof / "privilege-verify"),
+        "--role",
+        "broker",
+        "--purpose",
+        "seat-boot-proof-v1",
+    ]
+    accepted = subprocess.run(
+        verifier, input=request(record, signed.stdout), capture_output=True, check=False
+    )
+    assert accepted.returncode == 0, accepted.stderr.decode(errors="replace")
+    assert accepted.stdout == (
+        b"PVFY\x01\xb9"
+        + len(public_key).to_bytes(4, "big")
+        + public_key
+        + len(record).to_bytes(4, "big")
+        + record
+    )
+    for malformed in (
+        record[:-1],
+        record + b"x",
+        b"SBP\x01\xb6" + record[5:],
+        record[:5] + bytes(16) + record[21:],
+        record[:37] + bytes(32) + record[69:],
+        _seat_boot_proof_record(seat_boot=bytes(32)),
+    ):
+        assert subprocess.run(
+            signer, input=malformed, capture_output=True, check=False
+        ).returncode != 0
+    for label, malformed in enumerate(
+        (_seat_boot_proof_record(seat_boot=bytes(32)), record + b"x")
+    ):
+        forged_file = tmp_path / f"invalid-boot-proof-{label}"
+        forged_file.write_bytes(malformed)
+        external = subprocess.run(
+            [
+                "/usr/bin/ssh-keygen",
+                "-Y",
+                "sign",
+                "-f",
+                str(key),
+                "-n",
+                "omarchy-privilege-seat-boot-proof-v1",
+                str(forged_file),
+            ],
+            capture_output=True,
+            check=False,
+        )
+        assert external.returncode == 0, external.stderr.decode(errors="replace")
+        assert subprocess.run(
+            verifier,
+            input=request(malformed, _sshsig_raw(forged_file.with_suffix(".sig"))),
+            capture_output=True,
+            check=False,
+        ).returncode != 0
+    assert subprocess.run(
+        verifier,
+        input=request(record, signed.stdout, 0xB6),
+        capture_output=True,
+        check=False,
+    ).returncode != 0
+    assert subprocess.run(
+        [str(proof / "privilege-verify"), "--role", "approval", "--purpose", "seat-boot-proof-v1"],
+        input=request(record, signed.stdout),
+        capture_output=True,
+        check=False,
+    ).returncode != 0
+
+
 def test_seat_observation_broker_signer_uses_separate_canonical_purpose(
     tmp_path: Path,
 ) -> None:
