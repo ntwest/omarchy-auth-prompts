@@ -3,15 +3,14 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from importlib import import_module
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+import privilege_ssh as module
 import pytest
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
-    from types import ModuleType
+    from collections.abc import Callable, Mapping, Sequence
 
 
 @dataclass
@@ -23,45 +22,82 @@ class _Clock:
 
 
 @dataclass
+class _Runtime:
+    entries: dict[Path, module.RuntimeEntry]
+    processes: dict[int, module.ProcessEntry]
+
+    def inspect(self, path: Path) -> module.RuntimeEntry:
+        return self.entries[path]
+
+    def inspect_process(self, pid: int) -> module.ProcessEntry | None:
+        return self.processes.get(pid)
+
+
+@dataclass
 class _Runner:
     results: list[int] = field(default_factory=lambda: [0, 0])
     calls: list[tuple[tuple[str, ...], dict[str, str]]] = field(default_factory=list)
+    after_run: Callable[[], None] | None = None
 
     def run(self, argv: Sequence[str], *, environment: Mapping[str, str]) -> int:
         self.calls.append((tuple(argv), dict(environment)))
+        if self.after_run is not None:
+            self.after_run()
         if not self.results:
             raise AssertionError("test supplied too few SSH results")
         return self.results.pop(0)
 
 
-def _module() -> ModuleType:
-    return import_module("privilege_ssh")
-
-
-def _enrollment(module: ModuleType) -> object:
+def _enrollment() -> module.HostEnrollment:
     return module.HostEnrollment(
         host_id="basement",
         address="100.64.0.12",
         port=22,
         public_key="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFIXTUREKEYFORTESTINGONLY1234567890 basement",
+        identity_file=Path("/home/ntw/.ssh/id_ed25519_sk_privilege_basement"),
     )
 
 
-def _lease(module: ModuleType, clock: _Clock) -> object:
+def _lease(clock: _Clock) -> module.PrivilegeSshLease:
     return module.PrivilegeSshLease.open(
         paths=module.PrivilegeSshPaths.for_runtime(Path("/run/user/1000/omarchy-privilege/ssh-main")),
-        host=_enrollment(module),
+        host=_enrollment(),
         now=clock.monotonic(),
         lifetime_seconds=600,
     )
 
 
-def test_config_has_dedicated_host_pin_and_disables_forwarding() -> None:
-    module = _module()
-    clock = _Clock()
-    lease = _lease(module, clock)
+def _live_runtime(lease: module.PrivilegeSshLease) -> _Runtime:
+    paths = lease.paths
+    return _Runtime(
+        entries={
+            paths.root: module.RuntimeEntry("directory", 1000, 0o700, 1, 10),
+            paths.config: module.RuntimeEntry("regular", 1000, 0o600, 1, 11),
+            paths.known_hosts: module.RuntimeEntry("regular", 1000, 0o600, 1, 12),
+            paths.control: module.RuntimeEntry("socket", 1000, 0o600, 1, 13),
+        },
+        processes={4242: module.ProcessEntry(pid=4242, start_time=99, uid=1000)},
+    )
 
-    known_hosts = module.render_known_hosts(_enrollment(module))
+
+def _bound_lease(clock: _Clock) -> tuple[module.PrivilegeSshLease, _Runtime]:
+    lease = _lease(clock)
+    runtime = _live_runtime(lease)
+    return (
+        lease.bind_master(
+            inspector=runtime,
+            uid=1000,
+            owner_pid=4242,
+        ),
+        runtime,
+    )
+
+
+def test_config_has_dedicated_host_pin_and_disables_forwarding() -> None:
+    clock = _Clock()
+    lease = _lease(clock)
+
+    known_hosts = module.render_known_hosts(_enrollment())
     config = module.render_config(lease)
 
     assert known_hosts == (
@@ -84,7 +120,6 @@ def test_config_has_dedicated_host_pin_and_disables_forwarding() -> None:
 
 
 def test_runtime_paths_are_bounded_absolute_and_dedicated() -> None:
-    module = _module()
     paths = module.PrivilegeSshPaths.for_runtime(
         Path("/run/user/1000/omarchy-privilege/ssh-main")
     )
@@ -98,59 +133,46 @@ def test_runtime_paths_are_bounded_absolute_and_dedicated() -> None:
 
 
 def test_private_runtime_validation_requires_owned_private_files_and_socket() -> None:
-    module = _module()
     paths = module.PrivilegeSshPaths.for_runtime(
         Path("/run/user/1000/omarchy-privilege/ssh-main")
     )
 
-    @dataclass(frozen=True)
-    class Entry:
-        kind: str
-        uid: int
-        mode: int
-
-    @dataclass
-    class Inspector:
-        entries: dict[Path, Entry]
-
-        def inspect(self, path: Path) -> Entry:
-            return self.entries[path]
-
-    inspector = Inspector(
-        {
-            paths.root: Entry("directory", 1000, 0o700),
-            paths.config: Entry("regular", 1000, 0o600),
-            paths.known_hosts: Entry("regular", 1000, 0o600),
-            paths.control: Entry("socket", 1000, 0o600),
-        }
+    inspector = _Runtime(
+        entries={
+            paths.root: module.RuntimeEntry("directory", 1000, 0o700, 1, 10),
+            paths.config: module.RuntimeEntry("regular", 1000, 0o600, 1, 11),
+            paths.known_hosts: module.RuntimeEntry("regular", 1000, 0o600, 1, 12),
+            paths.control: module.RuntimeEntry("socket", 1000, 0o600, 1, 13),
+        },
+        processes={},
     )
     module.validate_private_runtime(paths=paths, inspector=inspector, uid=1000)
-    inspector.entries[paths.control] = Entry("socket", 1001, 0o600)
+    inspector.entries[paths.control] = module.RuntimeEntry("socket", 1001, 0o600, 1, 13)
     with pytest.raises(module.PrivilegeSshError):
         module.validate_private_runtime(paths=paths, inspector=inspector, uid=1000)
 
 
 @pytest.mark.parametrize("lifetime", [0, -1, 86_401])
 def test_lease_refuses_nonfinite_or_overlong_lifetime(lifetime: int) -> None:
-    module = _module()
     with pytest.raises(module.PrivilegeSshError):
         module.PrivilegeSshLease.open(
             paths=module.PrivilegeSshPaths.for_runtime(Path("/run/user/1000/omarchy-privilege/ssh")),
-            host=_enrollment(module),
+            host=_enrollment(),
             now=1.0,
             lifetime_seconds=lifetime,
         )
 
 
 def test_passenger_checks_live_master_then_forbids_every_fresh_auth_path() -> None:
-    module = _module()
     clock = _Clock()
     runner = _Runner()
-    lease = _lease(module, clock)
+    lease, runtime = _bound_lease(clock)
 
     result = module.execute_passenger(
         lease=lease,
         clock=clock.monotonic,
+        inspector=runtime,
+        uid=1000,
         runner=runner,
         ssh="/usr/bin/ssh",
         command=("/usr/lib/omarchy-privilege/broker-relay", "status"),
@@ -185,13 +207,11 @@ def test_passenger_checks_live_master_then_forbids_every_fresh_auth_path() -> No
 
 
 def test_master_argv_is_separate_finite_and_has_no_agent_forwarding() -> None:
-    module = _module()
-    lease = _lease(module, _Clock())
+    lease = _lease(_Clock())
 
     argv = module.master_argv(
         lease=lease,
         ssh="/usr/bin/ssh",
-        identity_file=Path("/home/ntw/.ssh/id_ed25519_sk_privilege"),
     )
 
     for option in (
@@ -199,11 +219,11 @@ def test_master_argv_is_separate_finite_and_has_no_agent_forwarding() -> None:
         "ControlPersist=no",
         "ForwardAgent=no",
         "ClearAllForwardings=yes",
-        "ProxyCommand=/usr/bin/false",
+        "ProxyCommand=none",
         "ProxyJump=none",
         "IdentityAgent=none",
         "IdentitiesOnly=yes",
-        "IdentityFile=/home/ntw/.ssh/id_ed25519_sk_privilege",
+        "IdentityFile=/home/ntw/.ssh/id_ed25519_sk_privilege_basement",
         "BatchMode=no",
     ):
         assert option in argv
@@ -211,15 +231,16 @@ def test_master_argv_is_separate_finite_and_has_no_agent_forwarding() -> None:
 
 
 def test_dead_or_expired_master_fails_before_passenger_without_a_retry() -> None:
-    module = _module()
     clock = _Clock()
-    lease = _lease(module, clock)
+    lease, runtime = _bound_lease(clock)
     runner = _Runner(results=[1])
 
     with pytest.raises(module.ColdPrivilegeConnection):
         module.execute_passenger(
             lease=lease,
             clock=clock.monotonic,
+            inspector=runtime,
+            uid=1000,
             runner=runner,
             ssh="/usr/bin/ssh",
             command=("true",),
@@ -232,6 +253,8 @@ def test_dead_or_expired_master_fails_before_passenger_without_a_retry() -> None
         module.execute_passenger(
             lease=lease,
             clock=clock.monotonic,
+            inspector=runtime,
+            uid=1000,
             runner=runner,
             ssh="/usr/bin/ssh",
             command=("true",),
@@ -241,13 +264,15 @@ def test_dead_or_expired_master_fails_before_passenger_without_a_retry() -> None
 
 
 def test_master_can_disappear_after_check_without_triggering_authentication() -> None:
-    module = _module()
     clock = _Clock()
     runner = _Runner(results=[0, 255])
 
+    lease, runtime = _bound_lease(clock)
     result = module.execute_passenger(
-        lease=_lease(module, clock),
+        lease=lease,
         clock=clock.monotonic,
+        inspector=runtime,
+        uid=1000,
         runner=runner,
         ssh="/usr/bin/ssh",
         command=("true",),
@@ -260,8 +285,74 @@ def test_master_can_disappear_after_check_without_triggering_authentication() ->
     assert "SSH_AUTH_SOCK" not in runner.calls[1][1]
 
 
+def test_replaced_socket_or_dead_owner_refuses_before_control_check() -> None:
+    clock = _Clock()
+    lease, runtime = _bound_lease(clock)
+    runtime.entries[lease.paths.control] = module.RuntimeEntry("socket", 1000, 0o600, 1, 14)
+
+    with pytest.raises(module.ColdPrivilegeConnection):
+        module.execute_passenger(
+            lease=lease,
+            clock=clock.monotonic,
+            inspector=runtime,
+            uid=1000,
+            runner=_Runner(),
+            ssh="/usr/bin/ssh",
+            command=("true",),
+            environment={},
+        )
+
+    lease, runtime = _bound_lease(clock)
+    del runtime.processes[4242]
+    runner = _Runner()
+    with pytest.raises(module.ColdPrivilegeConnection):
+        module.execute_passenger(
+            lease=lease,
+            clock=clock.monotonic,
+            inspector=runtime,
+            uid=1000,
+            runner=runner,
+            ssh="/usr/bin/ssh",
+            command=("true",),
+            environment={},
+        )
+    assert runner.calls == []
+
+    lease, runtime = _bound_lease(clock)
+    runtime.processes[4242] = module.ProcessEntry(pid=4242, start_time=100, uid=1000)
+    with pytest.raises(module.ColdPrivilegeConnection):
+        module.execute_passenger(
+            lease=lease,
+            clock=clock.monotonic,
+            inspector=runtime,
+            uid=1000,
+            runner=_Runner(),
+            ssh="/usr/bin/ssh",
+            command=("true",),
+            environment={},
+        )
+
+
+def test_deadline_is_checked_again_after_control_check() -> None:
+    clock = _Clock(value=1_000.0)
+    lease, runtime = _bound_lease(clock)
+    runner = _Runner(after_run=lambda: setattr(clock, "value", 1_600.0))
+
+    with pytest.raises(module.ColdPrivilegeConnection):
+        module.execute_passenger(
+            lease=lease,
+            clock=clock.monotonic,
+            inspector=runtime,
+            uid=1000,
+            runner=runner,
+            ssh="/usr/bin/ssh",
+            command=("true",),
+            environment={},
+        )
+    assert len(runner.calls) == 1
+
+
 def test_host_or_command_injection_is_refused_before_control_check() -> None:
-    module = _module()
     clock = _Clock()
     runner = _Runner()
     with pytest.raises(module.PrivilegeSshError):
@@ -270,11 +361,14 @@ def test_host_or_command_injection_is_refused_before_control_check() -> None:
             address="100.64.0.12",
             port=22,
             public_key="ssh-ed25519 key",
+            identity_file=Path("/home/ntw/.ssh/id_ed25519_sk_privilege_basement"),
         )
     with pytest.raises(module.PrivilegeSshError):
         module.execute_passenger(
-            lease=_lease(module, clock),
+            lease=_lease(clock),
             clock=clock.monotonic,
+            inspector=_live_runtime(_lease(clock)),
+            uid=1000,
             runner=runner,
             ssh="ssh with spaces",
             command=(),
