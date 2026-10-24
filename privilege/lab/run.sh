@@ -229,7 +229,12 @@ else
         elif [[ $suite == authority-admission ]]; then
             local_inputs+=("$seed_dir/authority-suite" "$seed_dir/policy-suite" \
                 "$seed_dir/policy-transition" "$seed_dir/admission-public-blob" \
-                "$seed_dir/production-verifier" "$seed_dir/production-broker-signer")
+                "$seed_dir/production-verifier" "$seed_dir/production-broker-signer" \
+                "$seed_dir/production-manifest.json" "$seed_dir/production-artifacts.sha256" \
+                "$seed_dir/proof-signer" "$seed_dir/proof-manifest.json" \
+                "$seed_dir/proof-artifacts.sha256" "$seed_dir/ssh-keygen" \
+                "$seed_dir/ssh-sk-helper" "$seed_dir/sk-dummy.so" \
+                "$seed_dir/authority-one-sign" "$seed_dir/authority-one-askpass")
         elif [[ $suite == authority-seat-death ]]; then
             for path in "${seat_death_seed_paths[@]}"; do
                 if [[ $path != guest-run.sh ]]; then local_inputs+=("$seed_dir/$path"); fi

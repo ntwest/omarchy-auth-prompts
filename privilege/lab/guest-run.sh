@@ -263,7 +263,7 @@ native_seed_entry_count() {
         scope) printf '%s\n' 5 ;;
         scope-attacks) printf '%s\n' 2 ;;
         authority | authority-one) printf '%s\n' 19 ;;
-        authority-admission) printf '%s\n' 7 ;;
+        authority-admission) printf '%s\n' 17 ;;
         authority-lifecycle | authority-timing | authority-seat-loss | authority-multiple | authority-seat-death | authority-reverse) printf '%s\n' 15 ;;
         authority-callbacks) printf '%s\n' 3 ;;
         *) return 1 ;;
@@ -290,8 +290,6 @@ stage_native_from_seed() {
         install --directory --mode 0755 /usr/lib/omarchy-privilege
         install --mode 0755 "$seed_mount/policy-transition" /usr/lib/omarchy-privilege/policy-transition
         install --directory --mode 0755 /usr/libexec/omarchy-privilege
-        install --owner root --group root --mode 0755 "$seed_mount/production-verifier" \
-            /usr/libexec/omarchy-privilege/privilege-verify
         install --owner root --group root --mode 0755 "$seed_mount/production-broker-signer" \
             /usr/libexec/omarchy-privilege/privilege-broker-sign
         install --directory --mode 0700 /var/lib/omarchy-privilege-lab
@@ -316,7 +314,7 @@ stage_native_from_seed() {
         install --directory --mode 0755 /usr/lib/omarchy-privilege
         install --mode 0755 "$seed_mount/policy-transition" /usr/lib/omarchy-privilege/policy-transition
     fi
-    if [[ $suite == authority || $suite == authority-one || $suite == authority-lifecycle || $suite == authority-timing || $suite == authority-seat-loss || $suite == authority-multiple || $suite == authority-seat-death || $suite == authority-reverse ]]; then
+    if [[ $suite == authority || $suite == authority-one || $suite == authority-admission || $suite == authority-lifecycle || $suite == authority-timing || $suite == authority-seat-loss || $suite == authority-multiple || $suite == authority-seat-death || $suite == authority-reverse ]]; then
         local proof_root=/var/lib/omarchy-privilege-lab/crypto
         install --directory --mode 0755 /usr/libexec/omarchy-privilege
         install --owner root --group root --mode 0755 "$seed_mount/production-verifier" \
@@ -351,7 +349,10 @@ native_verify_installed() {
         names=(guest-run.sh authority-suite callback-suite)
     elif [[ $suite == authority-admission ]]; then
         names=(guest-run.sh authority-suite policy-suite policy-transition admission-public-blob
-            production-verifier production-broker-signer)
+            production-verifier production-broker-signer
+            production-manifest.json production-artifacts.sha256
+            proof-signer proof-manifest.json proof-artifacts.sha256
+            ssh-keygen ssh-sk-helper sk-dummy.so authority-one-sign authority-one-askpass)
     elif [[ $suite == authority-lifecycle || $suite == authority-timing || $suite == authority-seat-loss || $suite == authority-multiple || $suite == authority-seat-death || $suite == authority-reverse ]]; then
         names=(guest-run.sh authority-suite policy-suite policy-transition
             production-verifier production-manifest.json production-artifacts.sha256
@@ -839,6 +840,8 @@ authority() {
             test "$(stat -c '%u:%a' "$public_blob")" = 0:600
             authority_broker_key
             emit "authority_admission_public_blob_sha256=$(sha256sum "$public_blob" | awk '{print $1}')"
+            authority_fake_key authority-admission
+            public_blob=/var/lib/omarchy-privilege-lab/crypto/public-key.blob
         elif [[ $lifecycle_phase == false ]]; then
             authority_fake_key authority-one
         fi
@@ -1004,7 +1007,8 @@ PY
     elif [[ $lifecycle_phase == timing || $lifecycle_phase == seat-loss || $lifecycle_phase == multiple || $lifecycle_phase == seat-death || $lifecycle_phase == reverse ]]; then
         :
     elif [[ $admission == admission ]]; then
-        test "$(sha256sum "$public_blob" | awk '{print $1}')" = "$(awk '$2 == "admission-public-blob" { print $1 }' /run/omarchy-privilege-lab-authority-admission-seed.sha256)"
+        test "$(sha256sum /var/lib/omarchy-privilege-lab/admission-public-blob | awk '{print $1}')" = "$(awk '$2 == "admission-public-blob" { print $1 }' /run/omarchy-privilege-lab-authority-admission-seed.sha256)"
+        (cd /var/lib/omarchy-privilege-lab/crypto && sha256sum --check --status key-inputs.sha256)
         emit "authority-admission passed"
     elif [[ $one_request == true ]]; then
         (cd /var/lib/omarchy-privilege-lab/crypto && sha256sum --check --status key-inputs.sha256)

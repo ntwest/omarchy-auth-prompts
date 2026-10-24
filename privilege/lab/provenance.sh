@@ -217,6 +217,13 @@ admission_input_paths=(
     .privilege-build/crypto/review19-production/privilege-verify
     .privilege-build/crypto/review19-production/privilege-broker-sign
 )
+for admission_path in "${authority_input_paths[@]}"; do
+    case $admission_path in
+        privilege/crypto/*|.privilege-build/crypto/review19-proof/*|.privilege-build/crypto/review19-production/manifest.json|.privilege-build/crypto/review19-production/artifacts.sha256|privilege/lab/authority-one-sign|privilege/lab/authority-one-askpass)
+            admission_input_paths+=("$admission_path") ;;
+    esac
+done
+unset admission_path
 lifecycle_input_paths=()
 for lifecycle_path in "${admission_input_paths[@]}"; do
     if [[ $lifecycle_path != privilege/lab/admission-public-blob ]]; then
@@ -226,10 +233,13 @@ done
 for lifecycle_path in "${authority_input_paths[@]}"; do
     case $lifecycle_path in
         privilege/crypto/*|.privilege-build/crypto/*|privilege/lab/authority-one-sign|privilege/lab/authority-one-askpass)
+            for existing_lifecycle_path in "${lifecycle_input_paths[@]}"; do
+                if [[ $existing_lifecycle_path == "$lifecycle_path" ]]; then continue 2; fi
+            done
             lifecycle_input_paths+=("$lifecycle_path") ;;
     esac
 done
-unset lifecycle_path
+unset lifecycle_path existing_lifecycle_path
 timing_input_paths=("${lifecycle_input_paths[@]}")
 seat_loss_input_paths=("${timing_input_paths[@]}")
 multiple_input_paths=("${seat_loss_input_paths[@]}")
@@ -241,6 +251,9 @@ callback_seed_paths=(guest-run.sh authority-suite callback-suite)
 admission_seed_paths=(
     guest-run.sh authority-suite policy-suite policy-transition admission-public-blob
     production-verifier production-broker-signer
+    production-manifest.json production-artifacts.sha256
+    proof-signer proof-manifest.json proof-artifacts.sha256
+    ssh-keygen ssh-sk-helper sk-dummy.so authority-one-sign authority-one-askpass
 )
 authority_seed_paths=(
     guest-run.sh scope-suite outcomes-test requester-submissions-test requester-status-proof-test authority-suite policy-suite policy-transition
@@ -308,6 +321,16 @@ admission_stage_pairs=(
     privilege/lab/admission-public-blob\|admission-public-blob
     .privilege-build/crypto/review19-production/privilege-verify\|production-verifier
     .privilege-build/crypto/review19-production/privilege-broker-sign\|production-broker-signer
+    .privilege-build/crypto/review19-production/manifest.json\|production-manifest.json
+    .privilege-build/crypto/review19-production/artifacts.sha256\|production-artifacts.sha256
+    .privilege-build/crypto/review19-proof/privilege-sign\|proof-signer
+    .privilege-build/crypto/review19-proof/manifest.json\|proof-manifest.json
+    .privilege-build/crypto/review19-proof/artifacts.sha256\|proof-artifacts.sha256
+    .privilege-build/crypto/review19-proof/source/ssh-keygen\|ssh-keygen
+    .privilege-build/crypto/review19-proof/source/ssh-sk-helper\|ssh-sk-helper
+    .privilege-build/crypto/review19-proof/source/regress/misc/sk-dummy/sk-dummy.so\|sk-dummy.so
+    privilege/lab/authority-one-sign\|authority-one-sign
+    privilege/lab/authority-one-askpass\|authority-one-askpass
 )
 lifecycle_stage_pairs=()
 for lifecycle_pair in "${authority_stage_pairs[@]}"; do

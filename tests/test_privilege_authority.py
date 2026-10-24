@@ -745,14 +745,15 @@ def test_admission_report_requires_path_denials_and_broker_proofs(tmp_path: Path
         PrivilegeVM(AdmissionTransport(report)).run_suite("authority-admission")
 
 
-def test_admission_seed_stages_reviewed_broker_signing_without_a_pin_wrapper() -> None:
-    """Admission uses reviewed software signing and never stages the proof PIN wrapper."""
+def test_admission_seed_stages_reviewed_signers_and_fake_sk_proof_assets() -> None:
+    """Admission pins the broker signer and the guest-only fake SK approval inputs."""
     repository = Path(__file__).resolve().parent.parent
     provenance = repository / "privilege/lab/provenance.sh"
     result = subprocess.run(
         ["bash", "-c", 'source "$1"; printf "source:%s\n" "${admission_input_paths[@]}"; '
          'printf "seed:%s\n" "${admission_seed_paths[@]}"; '
-         'printf "pair:%s\n" "${admission_stage_pairs[@]}"',
+         'printf "pair:%s\n" "${admission_stage_pairs[@]}"; '
+         'printf "lifecycle:%s\n" "${lifecycle_input_paths[@]}"',
          "bash", str(provenance)],
         capture_output=True,
         check=True,
@@ -760,11 +761,28 @@ def test_admission_seed_stages_reviewed_broker_signing_without_a_pin_wrapper() -
     )
     source = {line.removeprefix("source:") for line in result.stdout.splitlines() if line.startswith("source:")}
     seed = {line.removeprefix("seed:") for line in result.stdout.splitlines() if line.startswith("seed:")}
+    lifecycle = [
+        line.removeprefix("lifecycle:")
+        for line in result.stdout.splitlines() if line.startswith("lifecycle:")
+    ]
+    assert len(lifecycle) == len(set(lifecycle))
+    pairs = {
+        tuple(line.removeprefix("pair:").split("|", maxsplit=1))
+        for line in result.stdout.splitlines() if line.startswith("pair:")
+    }
+    assert {original for original, _ in pairs} <= source
+    assert {staged for _, staged in pairs} == seed
     assert {
         "privilege/lab/admission-public-blob",
         ".privilege-build/native/privilege_authority_suite",
         ".privilege-build/crypto/review19-production/privilege-verify",
         ".privilege-build/crypto/review19-production/privilege-broker-sign",
+        ".privilege-build/crypto/review19-proof/privilege-sign",
+        ".privilege-build/crypto/review19-proof/source/ssh-keygen",
+        ".privilege-build/crypto/review19-proof/source/ssh-sk-helper",
+        ".privilege-build/crypto/review19-proof/source/regress/misc/sk-dummy/sk-dummy.so",
+        "privilege/lab/authority-one-sign",
+        "privilege/lab/authority-one-askpass",
     } <= source
     assert seed == {
         "guest-run.sh",
@@ -774,15 +792,29 @@ def test_admission_seed_stages_reviewed_broker_signing_without_a_pin_wrapper() -
         "admission-public-blob",
         "production-verifier",
         "production-broker-signer",
+        "production-manifest.json",
+        "production-artifacts.sha256",
+        "proof-signer",
+        "proof-manifest.json",
+        "proof-artifacts.sha256",
+        "ssh-keygen",
+        "ssh-sk-helper",
+        "sk-dummy.so",
+        "authority-one-sign",
+        "authority-one-askpass",
     }
     assert "pair:privilege/lab/admission-public-blob|admission-public-blob" in result.stdout
-    assert "proof-signer" not in seed
     guest = (repository / "privilege/lab/guest-run.sh").read_text()
+    seed_count = re.search(r"authority-admission\) printf '%s\\n' (\d+) ;;", guest)
+    assert seed_count is not None
+    assert int(seed_count.group(1)) == len(seed)
     admission_branch = guest.split("if [[ $admission == admission ]]; then", maxsplit=1)[1].split(
         "elif [[ $lifecycle_phase == false ]]", maxsplit=1
     )[0]
-    assert "authority_fake_key" not in admission_branch
+    assert "authority_fake_key authority-admission" in admission_branch
     assert 'public_blob=/var/lib/omarchy-privilege-lab/admission-public-blob' in admission_branch
+    assert 'public_blob=/var/lib/omarchy-privilege-lab/crypto/public-key.blob' in admission_branch
+    assert 'sha256sum --check --status key-inputs.sha256' in guest
 
 
 def test_lifecycle_report_requires_exact_three_observed_paths(tmp_path: Path) -> None:
