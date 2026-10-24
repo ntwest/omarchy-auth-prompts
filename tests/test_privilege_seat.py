@@ -27,12 +27,16 @@ class _Popup:
     pin: bytearray | None = field(default_factory=lambda: bytearray(b"2468"))
     contexts: list[object] = field(default_factory=list)
     on_request: Callable[[], None] | None = None
+    closed: bool = False
 
     def request_pin(self, context: object) -> bytearray | None:
         self.contexts.append(context)
         if self.on_request is not None:
             self.on_request()
         return self.pin
+
+    def close(self) -> None:
+        self.closed = True
 
 
 @runtime_checkable
@@ -80,6 +84,7 @@ class _Signer:
     token_failure: Exception | None = None
     signature: bytes = b"software-signature"
     token_calls: int = 0
+    on_sign: Callable[[], None] | None = None
 
     def signer_child_token(self) -> object:
         self.token_calls += 1
@@ -88,6 +93,8 @@ class _Signer:
         return self.peer
 
     def sign(self, challenge: object, handoff: _PinHandoff) -> bytes:
+        if self.on_sign is not None:
+            self.on_sign()
         if self.failure is not None:
             raise self.failure
         pin = handoff.claim(self.peer)
@@ -356,18 +363,24 @@ def _controller(
     return controller
 
 
+def assert_popup_open(popup: _Popup) -> None:
+    assert not popup.closed
+
+
 def test_complete_verified_context_is_visible_before_one_pin_and_one_signature() -> None:
     """The signed requester, target, account, seat, key, command, expiry, and ID reach the card."""
     module = _seat_module()
     clock = _Clock()
     popup = _Popup()
     signer = _Signer()
+    signer.on_sign = lambda: assert_popup_open(popup)
     turns = _Turns()
     controller = _controller(module, clock=clock, popup=popup, signer=signer, turns=turns)
 
     approval = controller.run(_signed_challenge(_challenge()))
 
     assert approval.signature == b"software-signature"
+    assert popup.closed
     assert len(popup.contexts) == 1
     context = popup.contexts[0]
     assert isinstance(context, _CardContext)

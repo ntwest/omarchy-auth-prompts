@@ -77,6 +77,10 @@ class _Popup(Protocol):
         """Present complete verified context and return one mutable PIN buffer."""
         raise NotImplementedError
 
+    def close(self) -> None:
+        """Remove the approval card after signing or any refusal."""
+        raise NotImplementedError
+
 
 class _Signer(Protocol):
     def signer_child_token(self) -> object:
@@ -262,7 +266,10 @@ class SeatController:
                 _wipe(pin)
             if handoff is not None and not handoff.delivered:
                 handoff.cancel()
-            self._turns.release("signer")
+            try:
+                self._popup.close()
+            finally:
+                self._turns.release("signer")
         self._turns.acquire("target")
         try:
             return Approval(signature=signature)
