@@ -113,13 +113,22 @@ auto RequesterOriginProofService::submit_and_issue(const KernelPeer &peer,
     if (!record.has_value()) {
         return std::unexpected{record.error()};
     }
+    if (!peer_is_admitted_caller(peer, notice.route_id)) {
+        return std::unexpected{Error::denied};
+    }
     const auto reserved = submissions_.reserve_origin_proof(notice.request_id);
     if (!reserved.has_value()) {
         return std::unexpected{reserved.error()};
     }
+    if (!peer_is_admitted_caller(peer, notice.route_id)) {
+        return std::unexpected{Error::denied};
+    }
     const auto signature = signer_.sign_origin(*record);
     if (!signature.has_value() || signature->empty()) {
         return std::unexpected{signature.has_value() ? Error::denied : signature.error()};
+    }
+    if (!peer_is_admitted_caller(peer, notice.route_id)) {
+        return std::unexpected{Error::denied};
     }
     const auto verified = signer_.verify_origin(enrollment->requester_broker, *record, *signature);
     if (!verified.has_value()) {

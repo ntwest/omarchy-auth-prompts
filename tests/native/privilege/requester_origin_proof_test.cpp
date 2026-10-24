@@ -189,20 +189,6 @@ class FixturePolicySource final : public privilege::OriginProofPolicySource {
     }
 };
 
-[[nodiscard]] auto submission(const privilege::KernelPeer &peer) -> privilege::RequesterSubmission {
-    return {
-        .request_id = {.value = id(std::byte{1})},
-        .route_id = {.value = id(std::byte{2})},
-        .requester_uid = requester_uid,
-        .target_broker = {.pinned_key = bytes("target")},
-        .original_caller = peer.process(),
-        .requester_cgroup_identity = peer.cgroup_identity(),
-        .invocation_digest = {.value = privilege::Bytes(32U, std::byte{6})},
-        .target_boot_identity = {.value = bytes("target-boot")},
-        .policy_generation = 9U,
-    };
-}
-
 [[nodiscard]] auto target_nonce() -> privilege::Nonce {
     privilege::Nonce result{};
     result.value.front() = std::byte{4};
@@ -253,8 +239,7 @@ class FixturePolicySource final : public privilege::OriginProofPolicySource {
     const auto captured = capture_peer();
     const auto loaded_policy = policy();
     const auto store = privilege::RequesterSubmissionStore::open(directory);
-    if (!captured.has_value() || !loaded_policy.has_value() || !store.has_value() ||
-        !(*store)->record(submission((*captured)->peer())).has_value()) {
+    if (!captured.has_value() || !loaded_policy.has_value() || !store.has_value()) {
         cleanup();
         return false;
     }

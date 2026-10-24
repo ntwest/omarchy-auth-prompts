@@ -48,7 +48,8 @@ struct OriginPreflightNotice final {
 };
 
 // Root-only requester authority for one POR. It has no local transport and cannot be created by
-// an unprivileged process. A later broker RPC must capture KernelPeer before calling issue().
+// an unprivileged process. A later broker RPC must capture KernelPeer before calling
+// submit_and_issue().
 class RequesterOriginProofService final {
   private:
     class ConstructionToken final {
