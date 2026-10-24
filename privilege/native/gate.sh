@@ -22,6 +22,9 @@ readonly status_protocol_test="${repository_dir}/tests/native/privilege/status_p
 readonly status_session_header="${source_dir}/status_session.hpp"
 readonly status_session="${source_dir}/status_session.cpp"
 readonly status_session_test="${repository_dir}/tests/native/privilege/status_session_test.cpp"
+readonly status_owner_adapter_header="${source_dir}/status_owner_adapter.hpp"
+readonly status_owner_adapter="${source_dir}/status_owner_adapter.cpp"
+readonly status_owner_adapter_test="${repository_dir}/tests/native/privilege/status_owner_adapter_test.cpp"
 readonly outcomes="${source_dir}/outcomes.cpp"
 readonly outcomes_test="${repository_dir}/tests/native/privilege/outcomes_test.cpp"
 readonly scope="${source_dir}/scope.cpp"
@@ -61,7 +64,8 @@ run_format() {
         "${policy_suite}" "${pending_auth_agent}" \
         "${source_dir}/protocol.hpp" "${protocol}" "${source_dir}/status_protocol.hpp" \
         "${status_protocol}" "${status_protocol_test}" "${status_session_header}" \
-        "${status_session}" "${status_session_test}" "${types_test}" "${policy_test}" \
+        "${status_session}" "${status_session_test}" "${status_owner_adapter_header}" \
+        "${status_owner_adapter}" "${status_owner_adapter_test}" "${types_test}" "${policy_test}" \
         "${protocol_test}" "${source_dir}/outcomes.hpp" "${outcomes}" "${outcomes_test}" \
         "${source_dir}/scope.hpp" "${scope}" "${scope_suite}" "${scope_test}" \
         "${authority_suite}" "${callback_suite}" "${authority_marker_test}" "${scope_outcome_marker_test}" \
@@ -81,7 +85,7 @@ run_lint() {
         -warnings-as-errors='*' "${policy_image}" "${authority_instance}" "${types_test}" \
         "${policy_test}" "${policy_suite}" "${pending_auth_agent}" "${protocol}" \
         "${protocol_test}" "${status_protocol}" "${status_protocol_test}" "${status_session}" \
-        "${status_session_test}" "${outcomes}" \
+        "${status_session_test}" "${status_owner_adapter}" "${status_owner_adapter_test}" "${outcomes}" \
         "${outcomes_test}" "${scope}" "${scope_suite}" \
         "${scope_test}" "${authority_suite}" "${callback_suite}" "${authority_marker_test}" \
         "${scope_outcome_marker_test}" \

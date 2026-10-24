@@ -671,12 +671,14 @@ enum class CrashStage { prepared, committed, executed };
         return false;
     }
     const auto finished_owner = (*store)->request_owner(committed_id);
+    const auto finished_owner_and_outcome = (*store)->read_owner_and_outcome(committed_id);
     const auto cancelled_id = request(23U);
     if (!(*store)->record_prepared(cancelled_id).has_value() ||
         !(*store)->cancel(cancelled_id).has_value()) {
         return false;
     }
     const auto cancelled_owner = (*store)->request_owner(cancelled_id);
+    const auto cancelled_owner_and_outcome = (*store)->read_owner_and_outcome(cancelled_id);
     const auto old_id = request(25U);
     const auto old_record = old_v1_record(old_id);
     const std::filesystem::path old_path = root / outcome_file_name(old_id);
@@ -689,6 +691,7 @@ enum class CrashStage { prepared, committed, executed };
     const bool old_closed = ::close(old_file) == 0;
     const auto old_outcome = (*store)->query(old_id);
     const auto old_owner = (*store)->request_owner(old_id);
+    const auto old_owner_and_outcome = (*store)->read_owner_and_outcome(old_id);
     store->reset();
     auto reopened = privilege::OutcomeStore::open(root);
     const auto durable_owner = reopened.has_value()
@@ -696,11 +699,14 @@ enum class CrashStage { prepared, committed, executed };
                                    : privilege::Result<std::optional<privilege::RequestOwner>>{
                                          std::unexpected{privilege::Error::unavailable}};
     return finished_owner.has_value() && !finished_owner->has_value() &&
+           finished_owner_and_outcome.has_value() && !finished_owner_and_outcome->has_value() &&
            cancelled_owner.has_value() && !cancelled_owner->has_value() && old_written &&
            old_closed && old_outcome.has_value() &&
            std::holds_alternative<privilege::Unknown>(old_outcome->outcome) &&
            old_owner.has_value() && !old_owner->has_value() && durable_owner.has_value() &&
-           !durable_owner->has_value();
+           !durable_owner->has_value() && old_owner_and_outcome.has_value() &&
+           !old_owner_and_outcome->has_value() && cancelled_owner_and_outcome.has_value() &&
+           !cancelled_owner_and_outcome->has_value();
 }
 
 [[nodiscard]] auto test_guest_store() -> bool {

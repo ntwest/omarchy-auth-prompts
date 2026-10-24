@@ -15,6 +15,14 @@ namespace omarchy::privilege {
 
 class VerifiedRequestOwner;
 
+// This value is only returned after one decode of one OAPR v2 record under OutcomeStore's
+// mutex. It prevents a status authority from pairing an owner from one record version with an
+// outcome from another.
+struct DurableOwnedOutcome final {
+    RequestOwner owner;
+    ExecutionResult execution;
+};
+
 class OutcomeStore final {
   private:
     struct VerifiedDirectory final {
@@ -49,6 +57,10 @@ class OutcomeStore final {
     // An absent value includes old v1, corrupt and intentionally unowned records. A status
     // service must still authenticate a requester against this value before revealing outcome.
     [[nodiscard]] auto request_owner(const RequestId &id) -> Result<std::optional<RequestOwner>>;
+    // An absent value includes old v1, corrupt and intentionally unowned records. The owner and
+    // execution result originate in one decoded OAPR v2 record while mutex_ is held.
+    [[nodiscard]] auto read_owner_and_outcome(const RequestId &id)
+        -> Result<std::optional<DurableOwnedOutcome>>;
 
   private:
     [[nodiscard]] auto owned_by_current_process() const noexcept -> bool;

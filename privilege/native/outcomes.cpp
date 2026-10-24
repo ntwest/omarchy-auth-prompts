@@ -621,6 +621,25 @@ auto OutcomeStore::request_owner(const RequestId &id) -> Result<std::optional<Re
     return (**record).owner;
 }
 
+auto OutcomeStore::read_owner_and_outcome(const RequestId &id)
+    -> Result<std::optional<DurableOwnedOutcome>> {
+    if (!owned_by_current_process()) {
+        return std::unexpected{Error::denied};
+    }
+    if (!valid_id(id)) {
+        return std::nullopt;
+    }
+    const std::scoped_lock lock{mutex_};
+    auto record = read_record(directory_descriptor_, id);
+    if (!record.has_value() || !record->has_value() || !(**record).owner.has_value()) {
+        return std::nullopt;
+    }
+    return DurableOwnedOutcome{
+        .owner = *(**record).owner,
+        .execution = outcome(**record),
+    };
+}
+
 auto query_outcome(const RequestId &id) -> Result<ExecutionResult> {
     auto directory = secure_directory(std::filesystem::path{production_root});
     if (!directory.has_value() || !valid_id(id)) {
