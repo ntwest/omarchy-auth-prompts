@@ -41,7 +41,7 @@ def test_guest_authority_rule_matches_launchers_stock_pkexec_action() -> None:
     assert 'action.id == "org.freedesktop.policykit.exec"' in authority
     assert 'action.lookup("program") == "/usr/local/libexec/privilege_authority_suite"' in authority
     assert 'return polkit.Result.$policy_result' in authority
-    assert "false|admission|lifecycle-death|timing|seat-loss) printf '%s\\n' AUTH_ADMIN" in guest
+    assert "false|admission|lifecycle-death|timing|seat-loss|multiple) printf '%s\\n' AUTH_ADMIN" in guest
     assert 'return ["unix-user:root"]' in authority
 
 
@@ -547,6 +547,17 @@ class SeatLossTransport:
         return self.report
 
 
+class MultipleTransport:
+    """Return a saved multiple-job report without starting a guest."""
+
+    def __init__(self, report: Path) -> None:
+        self.report: Path = report
+
+    def run_suite(self, name: str) -> Path:
+        assert name == "authority-multiple"
+        return self.report
+
+
 def _fixture_report(path: Path, checks: dict[str, bool]) -> None:
     path.write_text(
         json.dumps(
@@ -1023,6 +1034,86 @@ def test_seat_loss_source_seed_contract() -> None:
         ["bash", "-c", 'source "$1"; printf "source:%s\n" "${seat_loss_input_paths[@]}"; '
          'printf "seed:%s\n" "${seat_loss_seed_paths[@]}"; '
          'printf "pair:%s\n" "${seat_loss_stage_pairs[@]}"',
+         "bash", str(provenance)],
+        capture_output=True, check=False, text=True,
+    )
+    assert listed.returncode == 0, listed.stderr
+    source = {line.removeprefix("source:") for line in listed.stdout.splitlines() if line.startswith("source:")}
+    seed = {line.removeprefix("seed:") for line in listed.stdout.splitlines() if line.startswith("seed:")}
+    assert {".privilege-build/native/privilege_authority_suite", ".privilege-build/crypto/review18-production/privilege-verify",
+            ".privilege-build/crypto/review17-proof/privilege-sign"} <= source
+    assert {"authority-suite", "policy-suite", "production-verifier", "proof-signer", "sk-dummy.so"} <= seed
+    assert "scope-suite" not in seed
+    assert "outcomes-test" not in seed
+    assert "pair:.privilege-build/crypto/review18-production/privilege-verify|production-verifier" in listed.stdout
+
+
+def test_multiple_report_requires_exact_three_native_checks(tmp_path: Path) -> None:
+    """Distinct jobs, receipt isolation, and fresh approval form one bounded proof."""
+    report = tmp_path / "authority-multiple.json"
+    checks = {
+        "two_jobs_one_scope_fresh_ids": True,
+        "old_receipt_refused_for_new_job": True,
+        "second_fresh_approval_required": True,
+    }
+    _fixture_report(report, checks)
+    contents = json.loads(report.read_text())
+    contents["events"][0]["phase"] = "authority-multiple"
+    contents["events"][0]["request_id"] = "authority-multiple-v1"
+    for field in ("source_manifest_sha256", "seed_manifest_sha256", "seed_iso_sha256"):
+        contents["evidence"][f"authority_multiple_{field}"] = contents["evidence"].pop(f"authority_{field}")
+    contents["evidence"]["authority_multiple_public_key_sha256"] = contents["evidence"].pop(
+        "authority_public_key_sha256"
+    )
+    report.write_text(json.dumps(contents))
+    assert PrivilegeVM(MultipleTransport(report)).run_suite("authority-multiple").passed
+    del contents["checks"]["second_fresh_approval_required"]
+    report.write_text(json.dumps(contents))
+    with pytest.raises(ValidationError, match="checks"):
+        PrivilegeVM(MultipleTransport(report)).run_suite("authority-multiple")
+
+
+def test_multiple_fd3_requires_exact_records(tmp_path: Path) -> None:
+    """The guest cannot infer a second approval from partial or duplicated output."""
+    repository = Path(__file__).resolve().parent.parent
+    guest = (repository / "privilege/lab/guest-run.sh").read_text()
+    functions = tmp_path / "guest-functions.sh"
+    functions.write_text(guest.split('\ncase "${1:-}" in\n', maxsplit=1)[0])
+    marker_file = tmp_path / "multiple-markers"
+    checks = (
+        "two_jobs_one_scope_fresh_ids",
+        "old_receipt_refused_for_new_job",
+        "second_fresh_approval_required",
+    )
+    lines = [f"OMARCHY_PRIVILEGE_LAB {check} passed\n" for check in checks]
+    command = 'source "$1"; lab_relay_native_assertions authority-multiple "$2"'
+    marker_file.write_text("".join(lines))
+    accepted = subprocess.run(
+        ["bash", "-c", command, "bash", str(functions), str(marker_file)],
+        capture_output=True, check=False, text=True,
+    )
+    assert accepted.returncode == 0, accepted.stderr
+    assert accepted.stdout.splitlines()[1:] == [
+        f"OMARCHY_PRIVILEGE_LAB native_assertion {check} passed" for check in checks
+    ]
+    for damaged in (lines[1:], [*lines, lines[0]]):
+        marker_file.write_text("".join(damaged))
+        rejected = subprocess.run(
+            ["bash", "-c", command, "bash", str(functions), str(marker_file)],
+            capture_output=True, check=False, text=True,
+        )
+        assert rejected.returncode != 0
+        assert rejected.stdout == ""
+
+
+def test_multiple_source_seed_contract() -> None:
+    """The two-job proof binds A and reviewed crypto without unrelated B binaries."""
+    repository = Path(__file__).resolve().parent.parent
+    provenance = repository / "privilege/lab/provenance.sh"
+    listed = subprocess.run(
+        ["bash", "-c", 'source "$1"; printf "source:%s\n" "${multiple_input_paths[@]}"; '
+         'printf "seed:%s\n" "${multiple_seed_paths[@]}"; '
+         'printf "pair:%s\n" "${multiple_stage_pairs[@]}"',
          "bash", str(provenance)],
         capture_output=True, check=False, text=True,
     )
