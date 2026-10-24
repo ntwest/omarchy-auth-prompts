@@ -8,12 +8,19 @@ from __future__ import annotations
 
 import struct
 from dataclasses import dataclass
-from typing import Literal, Protocol, final
+from typing import TYPE_CHECKING, Literal, Protocol, final
+
+from privilege_ssh import HostEnrollment, PrivilegeSshLease, master_argv, passenger_argv
+
+if TYPE_CHECKING:
+    from privilege_enrollment import SelectedRoute
+    from privilege_protocol import PublicKey
 
 MAX_PACKET_BYTES = 65_536
 _REQUEST_MAGIC = b"PRPC\x01"
 _RESPONSE_MAGIC = b"PRPS\x01"
 _STATUS_OPERATION = b"\x08"
+_REMOTE_RELAY_EXECUTABLE = "/usr/libexec/omarchy-privilege/privilege-broker-relay"
 
 
 class TransportError(ValueError):
@@ -34,6 +41,10 @@ class ForwardedAgentForbidden(TransportError):
 
 class ColdAuthenticationRequired(TransportError):
     """SSH authentication must complete separately before privilege approval."""
+
+
+class PrivateRouteMismatch(TransportError):
+    """A selected route cannot safely build the dedicated SSH broker command."""
 
 
 class BrokerIdentity(Protocol):
@@ -72,6 +83,65 @@ class BrokerTransport(Protocol):
         ...
 
 
+@dataclass(frozen=True, slots=True)
+class PrivateRoutePlan:
+    """One exact enrolled target, broker role pin, and non-forwarding relay command.
+
+    The plan is inert.  Opening its finite master remains a separately announced
+    operation through :mod:`privilege_ssh`, and callers must first prove that
+    the root broker service is installed and available.
+    """
+
+    route_id: bytes
+    target_machine: str
+    selected_key_fingerprint: str
+    host: HostEnrollment
+    target_broker_pin: PublicKey
+
+    @classmethod
+    def from_selected_route(cls, selected: SelectedRoute) -> PrivateRoutePlan:
+        """Derive every SSH and broker identity from root-owned enrollment only."""
+        host = selected.host
+        if (
+            len(selected.route_id) != 16
+            or not any(selected.route_id)
+            or selected.target.machine_id != host.host_id
+            or selected.key.fingerprint != host.identity_fingerprint
+            or selected.key.public_key != host.identity_public_key
+            or len(selected.target.broker_public_key.value) != 51
+        ):
+            raise PrivateRouteMismatch(
+                "selected privilege route has inconsistent enrollment"
+            )
+        return cls(
+            route_id=selected.route_id,
+            target_machine=selected.target.machine_id,
+            selected_key_fingerprint=selected.key.fingerprint,
+            host=host,
+            target_broker_pin=selected.target.broker_public_key,
+        )
+
+    def matches_target_broker(self, value: PublicKey) -> bool:
+        """Return true only for the role pin enrolled for this exact target."""
+        return value.value == self.target_broker_pin.value
+
+    def master_command(self, lease: PrivilegeSshLease, *, ssh: str) -> tuple[str, ...]:
+        """Build the separately announced no-agent control-master command."""
+        self._require_lease(lease)
+        return master_argv(lease=lease, ssh=ssh)
+
+    def relay_command(self, lease: PrivilegeSshLease, *, ssh: str) -> tuple[str, ...]:
+        """Build one no-auth passenger command for the fixed remote relay only."""
+        self._require_lease(lease)
+        return passenger_argv(lease, ssh, (_REMOTE_RELAY_EXECUTABLE,))
+
+    def _require_lease(self, lease: PrivilegeSshLease) -> None:
+        if lease.host != self.host:
+            raise PrivateRouteMismatch(
+                "private SSH lease does not match its enrolled target"
+            )
+
+
 def _validate_identity(channel: _AuthenticatedChannel, pinned_fingerprint: str) -> None:
     if channel.forwarded_agent:
         raise ForwardedAgentForbidden("a general SSH agent is present")
@@ -94,7 +164,9 @@ def _validate_message(message: bytes) -> None:
 class PrivateBrokerTransport:
     """Exchange raw bounded SOCK_SEQPACKET messages with the local native broker."""
 
-    def __init__(self, *, channel: PacketChannel, pinned_broker: BrokerIdentity) -> None:
+    def __init__(
+        self, *, channel: PacketChannel, pinned_broker: BrokerIdentity
+    ) -> None:
         self._channel = channel
         self._pinned_fingerprint = pinned_broker.fingerprint
         _validate_identity(channel, self._pinned_fingerprint)
@@ -126,7 +198,9 @@ def _read_exact(channel: StreamChannel, byte_count: int) -> bytes:
 class PrivateBrokerStreamTransport:
     """Length-frame an authenticated future SSH byte stream around broker packets."""
 
-    def __init__(self, *, channel: StreamChannel, pinned_broker: BrokerIdentity) -> None:
+    def __init__(
+        self, *, channel: StreamChannel, pinned_broker: BrokerIdentity
+    ) -> None:
         self._channel = channel
         self._pinned_fingerprint = pinned_broker.fingerprint
         _validate_identity(channel, self._pinned_fingerprint)
@@ -169,7 +243,9 @@ def decode_status_outcome(payload: bytes) -> StatusOutcome:
     """Decode the target's exact, one-byte-tag status result."""
     if len(payload) == 1:
         states: dict[int, Literal["unknown", "not-started", "committed"]] = {
-            0: "unknown", 1: "not-started", 2: "committed",
+            0: "unknown",
+            1: "not-started",
+            2: "committed",
         }
         kind = states.get(payload[0])
         if kind is not None:
@@ -197,12 +273,20 @@ class BrokerClient:
     def request(self, message: Request) -> Response:
         if message.operation != "status" or len(message.request_id) != 16:
             raise MalformedBrokerFrame("unsupported or malformed broker request")
-        frame = self._transport.exchange(_REQUEST_MAGIC + _STATUS_OPERATION + message.request_id)
-        if len(frame) < 26 or frame[:5] != _RESPONSE_MAGIC or frame[5:6] != _STATUS_OPERATION:
+        frame = self._transport.exchange(
+            _REQUEST_MAGIC + _STATUS_OPERATION + message.request_id
+        )
+        if (
+            len(frame) < 26
+            or frame[:5] != _RESPONSE_MAGIC
+            or frame[5:6] != _STATUS_OPERATION
+        ):
             raise MalformedBrokerFrame("wrong broker response operation")
         if frame[6:22] != message.request_id:
             raise MalformedBrokerFrame("broker response names a different request")
         payload_size = struct.unpack(">I", frame[22:26])[0]
         if payload_size == 0 or len(frame) != 26 + payload_size:
             raise MalformedBrokerFrame("broker response payload length is invalid")
-        return Response(operation="status", request_id=message.request_id, payload=frame[26:])
+        return Response(
+            operation="status", request_id=message.request_id, payload=frame[26:]
+        )

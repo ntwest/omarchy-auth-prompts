@@ -78,7 +78,9 @@ def _status_reply(request_id: bytes, payload: bytes = b"ok") -> bytes:
     ],
 )
 def test_status_outcome_payload_matches_native_wire(
-    payload: bytes, kind: str, code: int | None,
+    payload: bytes,
+    kind: str,
+    code: int | None,
 ) -> None:
     module = _transport_module()
 
@@ -91,9 +93,15 @@ def test_status_outcome_payload_matches_native_wire(
 @pytest.mark.parametrize(
     "payload",
     [
-        b"", b"\x05", b"\x00x", b"\x03", b"\x04\x00\x00\x00\x01x",
-        b"\x03\xff\xff\xff\xff", b"\x03\x00\x00\x01\x00",
-        b"\x04\x00\x00\x00\x00", b"\x04\x00\x00\x00\x41",
+        b"",
+        b"\x05",
+        b"\x00x",
+        b"\x03",
+        b"\x04\x00\x00\x00\x01x",
+        b"\x03\xff\xff\xff\xff",
+        b"\x03\x00\x00\x01\x00",
+        b"\x04\x00\x00\x00\x00",
+        b"\x04\x00\x00\x00\x41",
     ],
 )
 def test_status_outcome_rejects_noncanonical_payload(payload: bytes) -> None:
@@ -165,7 +173,9 @@ def test_packet_transport_refuses_empty_or_oversized_packets(reply: bytes) -> No
         [b"\x00\x00\x00\x01", b"too-long"],
     ],
 )
-def test_stream_transport_refuses_empty_oversized_or_truncated_frames(chunks: list[bytes]) -> None:
+def test_stream_transport_refuses_empty_oversized_or_truncated_frames(
+    chunks: list[bytes],
+) -> None:
     module = _transport_module()
     pin = _SoftwareIdentity("SHA256:target-broker")
     transport = module.PrivateBrokerStreamTransport(
@@ -188,7 +198,9 @@ def test_private_transport_refuses_any_forwarded_general_agent() -> None:
     assert channel.sent == []
 
 
-def test_cold_ssh_authentication_is_refused_separately_from_privilege_approval() -> None:
+def test_cold_ssh_authentication_is_refused_separately_from_privilege_approval() -> (
+    None
+):
     """A missing private channel may ask for cold SSH auth, never spend a privilege PIN."""
     module = _transport_module()
     pin = _SoftwareIdentity("SHA256:target-broker")
@@ -227,7 +239,9 @@ def test_broker_client_requests_a_typed_message_through_the_private_transport() 
         _status_reply(b"r" * 16) + b"extra",
     ],
 )
-def test_broker_client_rejects_unbound_or_noncanonical_status_reply(reply: bytes) -> None:
+def test_broker_client_rejects_unbound_or_noncanonical_status_reply(
+    reply: bytes,
+) -> None:
     module = _transport_module()
     pin = _SoftwareIdentity("SHA256:target-broker")
     channel = _PacketChannel(peer=pin, replies=[reply])

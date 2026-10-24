@@ -18,6 +18,7 @@ from privilege_enrollment import (
     PrivilegeEnrollment,
     SelectedRoute,
 )
+from privilege_transport import PrivateRoutePlan
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -58,6 +59,14 @@ class ResolvedOpenRoutes:
     def seat(self) -> MachineEnrollment:
         """Return the primary route, whose seat is common to every route."""
         return self.primary.seat
+
+
+@dataclass(frozen=True, slots=True)
+class ResolvedPrivateRoutes:
+    """Inert private-SSH plans for the exact routes selected by one open request."""
+
+    primary: PrivateRoutePlan
+    onward: tuple[PrivateRoutePlan, ...]
 
 
 def _require_open_fields(request: ParsedRequest) -> tuple[str, str, tuple[str, ...]]:
@@ -138,6 +147,19 @@ def resolve_open_routes(
             "enrollment maps requested routes to a duplicate route identity"
         )
     return ResolvedOpenRoutes(primary=primary, onward=onward)
+
+
+def resolve_private_routes(
+    request: ParsedRequest, *, enrollment: OpenRouteEnrollment
+) -> ResolvedPrivateRoutes:
+    """Bind every selected route to its host and target-broker pins before SSH exists."""
+    resolved = resolve_open_routes(request, enrollment=enrollment)
+    return ResolvedPrivateRoutes(
+        primary=PrivateRoutePlan.from_selected_route(resolved.primary),
+        onward=tuple(
+            PrivateRoutePlan.from_selected_route(route) for route in resolved.onward
+        ),
+    )
 
 
 @final

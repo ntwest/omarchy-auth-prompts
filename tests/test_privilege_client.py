@@ -13,7 +13,10 @@ from typing import TYPE_CHECKING, final
 import privilege_cli as cli
 import privilege_client as client
 import privilege_enrollment as enrollment
+import privilege_ssh
+import privilege_transport
 import pytest
+from privilege_protocol import PublicKey
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -194,6 +197,128 @@ def test_open_refuses_topology_or_key_substitution_even_when_the_cli_shape_is_va
 
     assert resolved.primary.key.fingerprint == _KEY_0406
     assert resolved.primary.route_id == bytes.fromhex("10" * 16)
+
+
+@pytest.mark.parametrize(
+    ("requester", "target", "key_label"),
+    [
+        ("main", "main", "0406"),
+        ("main", "main", "0407"),
+        ("main", "basement", "0406"),
+        ("main", "basement", "0407"),
+        ("laptop", "laptop", "0406"),
+        ("laptop", "laptop", "0407"),
+        ("laptop", "basement", "0406"),
+        ("laptop", "basement", "0407"),
+    ],
+)
+def test_private_route_plan_binds_every_enrolled_route_and_key_without_ssh(
+    tmp_path: Path, requester: str, target: str, key_label: str
+) -> None:
+    loaded = _write_enrollment(tmp_path / "enrollment.json")
+    selected = loaded.select_by_key_label(
+        requester=requester,
+        target=target,
+        seat="laptop",
+        key_label=key_label,
+    )
+
+    plan = client.PrivateRoutePlan.from_selected_route(selected)
+
+    assert plan.route_id == selected.route_id
+    assert plan.target_machine == target
+    assert plan.selected_key_fingerprint == selected.key.fingerprint
+    assert plan.host == selected.host
+    assert plan.matches_target_broker(selected.target.broker_public_key)
+    assert not plan.matches_target_broker(PublicKey(b"x" * 51))
+
+
+def test_private_route_resolver_preserves_exact_primary_onward_and_swapped_key(
+    tmp_path: Path,
+) -> None:
+    loaded = _write_enrollment(tmp_path / "enrollment.json")
+    request = cli.parse_request(
+        ("open", "--on", "main", "--key", "0406", "--allow", "basement")
+    )
+
+    routes = client.resolve_private_routes(request, enrollment=loaded)
+
+    assert routes.primary.target_machine == "main"
+    assert routes.primary.selected_key_fingerprint == _KEY_0406
+    assert routes.onward[0].target_machine == "basement"
+    assert routes.onward[0].selected_key_fingerprint == _KEY_0406
+    assert routes.primary.route_id != routes.onward[0].route_id
+
+
+def test_private_route_plan_rejects_a_substituted_host_or_role_pin(
+    tmp_path: Path,
+) -> None:
+    loaded = _write_enrollment(tmp_path / "enrollment.json")
+    selected = loaded.select_by_key_label(
+        requester="main", target="basement", seat="laptop", key_label="0407"
+    )
+    substituted_host = replace(selected.host, host_id="main")
+
+    with pytest.raises(privilege_transport.PrivateRouteMismatch, match="inconsistent"):
+        privilege_transport.PrivateRoutePlan.from_selected_route(
+            replace(selected, host=substituted_host)
+        )
+
+
+def test_private_route_plan_uses_only_the_existing_nonforwarding_ssh_builder(
+    tmp_path: Path,
+) -> None:
+    loaded = _write_enrollment(tmp_path / "enrollment.json")
+    selected = loaded.select_by_key_label(
+        requester="main", target="basement", seat="laptop", key_label="0406"
+    )
+    plan = client.PrivateRoutePlan.from_selected_route(selected)
+    lease = privilege_ssh.PrivilegeSshLease.open(
+        paths=privilege_ssh.PrivilegeSshPaths.for_runtime(
+            tmp_path / "runtime" / "private"
+        ),
+        host=selected.host,
+        now=10.0,
+        lifetime_seconds=60,
+    )
+
+    master = plan.master_command(lease, ssh="/usr/bin/ssh")
+    passenger = plan.relay_command(lease, ssh="/usr/bin/ssh")
+
+    assert "ForwardAgent=no" in master
+    assert "IdentityAgent=none" in master
+    assert "ForwardAgent=no" in passenger
+    assert "IdentityAgent=none" in passenger
+    assert passenger[-2:] == (
+        "basement",
+        "/usr/libexec/omarchy-privilege/privilege-broker-relay",
+    )
+
+
+def test_private_route_plan_refuses_a_lease_for_another_enrolled_target(
+    tmp_path: Path,
+) -> None:
+    loaded = _write_enrollment(tmp_path / "enrollment.json")
+    selected = loaded.select_by_key_label(
+        requester="main", target="basement", seat="laptop", key_label="0406"
+    )
+    other = loaded.select_by_key_label(
+        requester="main", target="main", seat="laptop", key_label="0406"
+    )
+    plan = client.PrivateRoutePlan.from_selected_route(selected)
+    lease = privilege_ssh.PrivilegeSshLease.open(
+        paths=privilege_ssh.PrivilegeSshPaths.for_runtime(
+            tmp_path / "runtime" / "other"
+        ),
+        host=other.host,
+        now=10.0,
+        lifetime_seconds=60,
+    )
+
+    with pytest.raises(
+        privilege_transport.PrivateRouteMismatch, match="does not match"
+    ):
+        plan.master_command(lease, ssh="/usr/bin/ssh")
 
 
 def test_inactive_client_checks_open_enrollment_then_refuses_before_ssh_or_approval(
