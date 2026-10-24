@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import base64
 import json
-import math
 import sys
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, BinaryIO, Protocol, final
@@ -196,7 +195,10 @@ def normalized_open_envelope(
         or reply_remaining_ns > target_remaining_ns
     ):
         raise PopupVerifierEntryError("popup verifier reply deadline is invalid")
-    reply_remaining_ms = math.ceil(reply_remaining_ns / 1_000_000)
+    reply_remaining_ms = reply_remaining_ns // 1_000_000
+    reply_seconds = reply_remaining_ns // 1_000_000_000
+    if reply_remaining_ms <= 0 or reply_seconds <= 0:
+        raise PopupVerifierEntryError("popup verifier reply deadline is too near")
     if not 0 < now_epoch_ms <= (1 << 53) - 1 - reply_remaining_ms:
         raise PopupVerifierEntryError("popup verifier clock is invalid")
     request_id = card.request_id.hex()
@@ -206,7 +208,6 @@ def normalized_open_envelope(
     seat = _text(card.seat_label, label="seat")
     selected_key = _text(card.selected_key_label, label="selected key")
     fingerprint = _text(card.key_fingerprint, label="key fingerprint")
-    reply_seconds = math.ceil(reply_remaining_ns / 1_000_000_000)
     output: dict[str, object] = {
         "action": "open",
         "admission": {
@@ -275,8 +276,8 @@ class PopupVerifierEntrypoint:
         verified = self._verifier.verify(envelope)
         return normalized_open_envelope(
             verified,
-            now_monotonic_ns=self._monotonic_nanoseconds(),
             now_epoch_ms=self._epoch_milliseconds(),
+            now_monotonic_ns=self._monotonic_nanoseconds(),
         )
 
 

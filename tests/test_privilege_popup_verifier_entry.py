@@ -238,6 +238,43 @@ def test_entrypoint_uses_the_remaining_reply_lifetime_for_the_live_card() -> Non
     assert document["replyDeadlineEpochMs"] == 100_000
 
 
+def test_entrypoint_floors_deadlines_and_samples_epoch_first() -> None:
+    raw = _raw_frame()
+    decoded = entry.decode_raw_envelope(raw)
+    checked = verifier_core.PopupAdmissionVerifier(
+        expectation=_expectation(),
+        receiver_identity=_Receiver(),
+        monotonic_nanoseconds=lambda: 1_000_000,
+        native_verify=_NativeVerifier(
+            expected_record=decoded.admission_record,
+            expected_key=_expectation().issuer_broker,
+        ),
+    )
+    samples: list[str] = []
+
+    def epoch_milliseconds() -> int:
+        samples.append("epoch")
+        return 30_000
+
+    def monotonic_nanoseconds() -> int:
+        samples.append("monotonic")
+        return 20_001_999_999
+
+    delayed = entry.PopupVerifierEntrypoint(
+        verifier=checked,
+        monotonic_nanoseconds=monotonic_nanoseconds,
+        epoch_milliseconds=epoch_milliseconds,
+    )
+
+    document = json.loads(delayed.verify_raw(raw))
+
+    assert samples == ["epoch", "monotonic"]
+    assert document["card"]["expiresInSeconds"] == 69
+    assert document["card"]["expiresLabel"] == "within 69 seconds"
+    assert document["deadlineEpochMs"] == 99_999
+    assert document["replyDeadlineEpochMs"] == 99_999
+
+
 @pytest.mark.parametrize(
     "raw",
     [
