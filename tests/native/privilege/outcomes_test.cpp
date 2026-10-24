@@ -2,6 +2,7 @@
 #include "outcomes.hpp"
 #include "types.hpp"
 
+#include <algorithm>
 #include <array>
 #include <barrier>
 #include <cerrno>
