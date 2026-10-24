@@ -1,5 +1,5 @@
 // Separate root-approval panel. Only the seat controller may claim broker verification; this
-// shell validates presentation and request lifecycle, then returns input over its private FIFO.
+// shell validates presentation and request lifecycle, then returns input over a bound socket.
 import QtQuick
 import Quickshell
 import Quickshell.Io
@@ -66,12 +66,17 @@ Item {
 
     function sendCancel(state) {
         var message = TransportModel.cancelMessage(state)
-        if (message) writeReply(state.reply, message)
+        if (message) writeReply(state, message)
     }
 
-    function writeReply(path, message) {
-        if (!path || !message) return
-        var writer = replyProcess.createObject(root, {replyPath: path, message: message})
+    function writeReply(state, message) {
+        if (!state || !state.reply || !message) return
+        var writer = replyProcess.createObject(root, {
+            replyAddress: state.reply,
+            replyServerPid: state.replyServerPid,
+            replyServerStart: state.replyServerStart,
+            message: message
+        })
         if (writer) writer.running = true
     }
 
@@ -83,7 +88,7 @@ Item {
         }
         if (result.effect !== "approve") return
         activeState = result.state
-        writeReply(result.state.reply, result.message)
+        writeReply(result.state, result.message)
         // The target still decides the result. This local phase only removes the editable field.
         displayCard = Object.assign({}, result.state.card, {phase: "touch"})
         Qt.callLater(function() { if (root.opened) card.focusInput() })
@@ -92,11 +97,12 @@ Item {
     Component {
         id: replyProcess
         Process {
-            property string replyPath: ""
+            property string replyAddress: ""
+            property int replyServerPid: 0
+            property double replyServerStart: 0
             property string message: ""
-            command: ["/usr/bin/timeout", "5", "/usr/bin/sh", "-c",
-                "[ -p \"$1\" ] && [ -O \"$1\" ] && /usr/bin/dd of=\"$1\" conv=nocreat status=none",
-                "sh", replyPath]
+            command: ["/usr/libexec/omarchy-privilege/privilege-popup-reply",
+                replyAddress, String(replyServerPid), String(replyServerStart)]
             stdinEnabled: true
             onStarted: {
                 write(message)

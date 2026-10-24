@@ -1,6 +1,6 @@
 // Lifecycle rules for the separate root-approval panel. The controller authenticates the broker
-// challenge before it constructs card data and owns the FIFO and final deadline check.
-var CARD_FIELDS = ["action", "card", "deadlineEpochMs", "reply", "requestId", "requestKey"]
+// challenge before it constructs card data and owns the bound socket and final deadline check.
+var CARD_FIELDS = ["action", "admission", "card", "deadlineEpochMs", "reply", "replyServerPid", "replyServerStart", "requestId", "requestKey"]
 var CLOSE_FIELDS = ["action", "requestId", "requestKey"]
 var MAX_LIFETIME_MS = 600000
 var BOUND_FIELDS = ["capability", "verified", "requestId", "requester", "target", "seat",
@@ -17,23 +17,27 @@ function exactKeys(value, wanted) {
   })
 }
 
-function replyPathOk(path, key) {
+function replySocketOk(path, key, pid) {
   return typeof path === "string" &&
-    /^\/run\/user\/[1-9][0-9]*\/omarchy-privilege\/seat\/r\.[0-9a-f]{32}$/.test(path) &&
-    path.endsWith("/r." + key)
+    /^@omarchy-privilege-[1-9][0-9]*-[1-9][0-9]*-[0-9a-f]{32}$/.test(path) &&
+    path.length <= 107 && path.endsWith("-" + pid + "-" + key)
 }
 
-function validEnvelope(envelope, now, validateCard) {
+function validEnvelope(envelope, now, validateCard, verifyAdmission) {
   if (!record(envelope) || !exactKeys(envelope, CARD_FIELDS) ||
       (envelope.action !== "open" && envelope.action !== "update") ||
       !/^[0-9a-f]{32}$/.test(envelope.requestId) ||
       !/^[0-9a-f]{32}$/.test(envelope.requestKey) ||
       !Number.isSafeInteger(now) || !Number.isSafeInteger(envelope.deadlineEpochMs) ||
+      !Number.isSafeInteger(envelope.replyServerPid) || envelope.replyServerPid <= 0 ||
+      !Number.isSafeInteger(envelope.replyServerStart) || envelope.replyServerStart <= 0 ||
       envelope.deadlineEpochMs <= now || envelope.deadlineEpochMs > now + MAX_LIFETIME_MS ||
       !record(envelope.card) || !validateCard(envelope.card) ||
+      !record(envelope.admission) || typeof verifyAdmission !== "function" ||
+      verifyAdmission(envelope) !== true ||
       envelope.card.requestId !== envelope.requestId) return false
   return envelope.card.preview === true ? envelope.reply === "" :
-    replyPathOk(envelope.reply, envelope.requestKey)
+    replySocketOk(envelope.reply, envelope.requestKey, envelope.replyServerPid)
 }
 
 function sameBoundContext(left, right) {
@@ -42,7 +46,7 @@ function sameBoundContext(left, right) {
   })
 }
 
-function transition(current, envelope, now, validateCard) {
+function transition(current, envelope, now, validateCard, verifyAdmission) {
   if (!record(envelope)) return {state: current, effect: "none"}
   if (envelope.action === "close") {
     if (current && exactKeys(envelope, CLOSE_FIELDS) &&
@@ -51,10 +55,12 @@ function transition(current, envelope, now, validateCard) {
       return {state: null, effect: "close"}
     return {state: current, effect: "none"}
   }
-  if (!validEnvelope(envelope, now, validateCard)) return {state: current, effect: "none"}
+  if (!validEnvelope(envelope, now, validateCard, verifyAdmission)) return {state: current, effect: "none"}
   if (envelope.action === "update" && (!current ||
       current.requestId !== envelope.requestId || current.requestKey !== envelope.requestKey ||
-      current.reply !== envelope.reply || current.deadlineEpochMs !== envelope.deadlineEpochMs ||
+      current.reply !== envelope.reply ||
+      current.replyServerPid !== envelope.replyServerPid ||
+      current.replyServerStart !== envelope.replyServerStart || current.deadlineEpochMs !== envelope.deadlineEpochMs ||
       !sameBoundContext(current.card, envelope.card)))
     return {state: current, effect: "none"}
   // The controller queues requests. A second summon cannot replace a visible approval.
@@ -63,6 +69,7 @@ function transition(current, envelope, now, validateCard) {
   return {state: {
     requestId: envelope.requestId, requestKey: envelope.requestKey,
     deadlineEpochMs: envelope.deadlineEpochMs, reply: envelope.reply,
+    replyServerPid: envelope.replyServerPid, replyServerStart: envelope.replyServerStart,
     card: envelope.card,
     submitted: envelope.action === "update" && envelope.card.phase !== "retry" ? current.submitted : false
   }, effect: envelope.action}
@@ -76,18 +83,16 @@ function submit(current, pin, now) {
       typeof pin !== "string" || pin.length === 0 || /[\r\n\x00]/.test(pin))
     return {state: current, effect: "none"}
   var next = Object.assign({}, current, {submitted: true})
-  var message = JSON.stringify({requestId: current.requestId, requestKey: current.requestKey,
-    action: "approve", pin: pin}) + "\n"
+  var message = "A" + current.requestId + current.requestKey + pin
   return {state: next, effect: "approve", message: message}
 }
 
 function cancelMessage(current) {
   if (!current || current.card.preview) return ""
-  return JSON.stringify({requestId: current.requestId, requestKey: current.requestKey,
-    action: "cancel"}) + "\n"
+  return "C" + current.requestId + current.requestKey
 }
 
 if (typeof module !== "undefined" && module.exports) {
-  module.exports = {replyPathOk: replyPathOk, validEnvelope: validEnvelope,
+  module.exports = {replySocketOk: replySocketOk, validEnvelope: validEnvelope,
     transition: transition, submit: submit, cancelMessage: cancelMessage}
 }

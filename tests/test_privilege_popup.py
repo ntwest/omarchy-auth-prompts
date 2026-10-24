@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import socket
 import subprocess
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -41,15 +42,17 @@ def test_verified_context_builds_card_accepted_by_real_ui_models() -> None:
         _context(),
         now_monotonic=20.0,
         now_epoch_ms=1_790_000_000_000,
-        reply=Path("/run/user/1000/omarchy-privilege/seat/r." + "a" * 32),
+        reply="@omarchy-privilege-1000-1234-" + "a" * 32,
         request_key="a" * 32,
+        reply_server_pid=1234,
+        reply_server_start=5678,
     )
     script = (
         "const fs=require('fs');"
         "const card=require(process.argv[1]);"
         "const wire=require(process.argv[2]);"
         "const value=JSON.parse(fs.readFileSync(0,'utf8'));"
-        "if(!card.validate(value.card)||!wire.validEnvelope(value,value.deadlineEpochMs-1,card.validate))"
+        "if(!card.validate(value.card)||wire.validEnvelope(value,value.deadlineEpochMs-1,card.validate))"
         "process.exit(1);"
         "process.stdout.write(card.rows(value.card).command);"
     )
@@ -92,8 +95,10 @@ def test_refuses_unpresentable_or_expired_context(
             context,
             now_monotonic=now,
             now_epoch_ms=1_790_000_000_000,
-            reply=Path("/run/user/1000/omarchy-privilege/seat/r." + "a" * 32),
+            reply="@omarchy-privilege-1000-1234-" + "a" * 32,
             request_key="a" * 32,
+            reply_server_pid=1234,
+            reply_server_start=5678,
         )
 
 
@@ -105,8 +110,10 @@ def test_reply_path_must_match_private_request_key() -> None:
             _context(),
             now_monotonic=20.0,
             now_epoch_ms=1_790_000_000_000,
-            reply=Path("/tmp/forged-fifo"),
+            reply="/tmp/forged-fifo",
             request_key="a" * 32,
+            reply_server_pid=1234,
+            reply_server_start=5678,
         )
 
 
@@ -135,11 +142,10 @@ class _Shell:
         self.summoned: list[dict[str, object]] = []
         self.closed: list[tuple[str, str]] = []
         self.on_summon: Callable[[], None] | None = None
-        self.after_reply: Callable[[Path], None] | None = None
         self.close_succeeds = True
         self.status_value = (
-            '{"boundInvocation":true,"combinedApproval":true,"completeContext":true,'
-            '"requestCleanup":true,"version":1}'
+            '{"boundInvocation":true,"boundReplySocket":true,"combinedApproval":true,'
+            '"completeContext":true,"ready":true,"requestCleanup":true,"version":2}'
         )
         self.trailing = ""
 
@@ -161,15 +167,23 @@ class _Shell:
             assert isinstance(reply_path, str)
             reply.setdefault("requestId", request_id)
             reply.setdefault("requestKey", request_key)
-            descriptor = os.open(reply_path, os.O_WRONLY | os.O_NONBLOCK)
-            try:
-                os.write(
-                    descriptor, (json.dumps(reply) + "\n" + self.trailing).encode()
-                )
-            finally:
-                os.close(descriptor)
-            if self.after_reply is not None:
-                self.after_reply(Path(reply_path))
+            assert reply_path.startswith("@omarchy-privilege-")
+            action = reply.get("action")
+            kind = b"A" if action == "approve" else b"C" if action == "cancel" else b"X"
+            pin = reply.get("pin", "")
+            frame = (
+                kind
+                + reply["requestId"].encode()
+                + reply["requestKey"].encode()
+                + pin.encode()
+            )
+            with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as channel:
+                channel.connect("\0" + reply_path[1:])
+                channel.sendall(frame)
+            if self.trailing:
+                with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as duplicate:
+                    duplicate.connect("\0" + reply_path[1:])
+                    duplicate.sendall(b"C" + request_id.encode() + request_key.encode())
         return True
 
     def close(self, request_id: str, request_key: str) -> bool:
@@ -195,7 +209,7 @@ def _adapter_context(*, deadline: float = 120.0) -> CardContextV2:
     )
 
 
-def test_adapter_uses_private_fifo_and_accepts_one_bound_pin(tmp_path: Path) -> None:
+def test_adapter_uses_bound_abstract_socket_and_accepts_one_pin(tmp_path: Path) -> None:
     from privilege_popup_adapter import PrivilegePopupAdapter
 
     shell = _Shell({"action": "approve", "pin": "2468"})
@@ -205,6 +219,7 @@ def test_adapter_uses_private_fifo_and_accepts_one_bound_pin(tmp_path: Path) -> 
         monotonic=lambda: 20.0,
         epoch_milliseconds=lambda: 1_790_000_000_000,
         request_key=lambda: "a" * 32,
+        peer_origin=lambda _pid: True,
     )
 
     pin = adapter.request_pin(_adapter_context())
@@ -212,9 +227,9 @@ def test_adapter_uses_private_fifo_and_accepts_one_bound_pin(tmp_path: Path) -> 
     assert pin == bytearray(b"2468")
     assert len(shell.summoned) == 1
     envelope = shell.summoned[0]
-    reply_path = tmp_path / "omarchy-privilege/seat" / ("r." + "a" * 32)
-    assert envelope["reply"] == str(reply_path)
-    assert not reply_path.exists()
+    assert isinstance(envelope["reply"], str)
+    assert envelope["reply"].startswith("@omarchy-privilege-")
+    assert not (tmp_path / "omarchy-privilege/seat" / ("r." + "a" * 32)).exists()
     adapter.close()
     assert shell.closed == [("1" * 32, "a" * 32)]
 
@@ -240,6 +255,7 @@ def test_adapter_refuses_unbound_or_invalid_popup_replies(
         monotonic=lambda: 20.0,
         epoch_milliseconds=lambda: 1_790_000_000_000,
         request_key=lambda: "a" * 32,
+        peer_origin=lambda _pid: True,
     )
 
     with pytest.raises(PopupReplyRejected):
@@ -249,20 +265,41 @@ def test_adapter_refuses_unbound_or_invalid_popup_replies(
     assert not (tmp_path / "omarchy-privilege/seat" / ("r." + "a" * 32)).exists()
 
 
-def test_adapter_refuses_incomplete_ui_capability_before_creating_a_fifo(
+def test_adapter_refuses_old_fifo_ui_capability_before_creating_a_socket(
     tmp_path: Path,
 ) -> None:
     from privilege_popup_adapter import PopupUnavailable, PrivilegePopupAdapter
 
     shell = _Shell({"action": "approve", "pin": "2468"})
-    shell.status_value = '{"version":1}'
+    shell.status_value = (
+        '{"boundInvocation":true,"combinedApproval":true,"completeContext":true,'
+        '"requestCleanup":true,"version":1}'
+    )
     adapter = PrivilegePopupAdapter(
         shell=shell,
         runtime_dir=tmp_path,
         monotonic=lambda: 20.0,
         epoch_milliseconds=lambda: 1_790_000_000_000,
         request_key=lambda: "a" * 32,
+        peer_origin=lambda _pid: True,
     )
+
+    with pytest.raises(PopupUnavailable):
+        adapter.request_pin(_adapter_context())
+
+    assert shell.summoned == []
+    assert not (tmp_path / "omarchy-privilege").exists()
+
+
+def test_adapter_refuses_inactive_ui_before_binding_a_socket(tmp_path: Path) -> None:
+    from privilege_popup_adapter import PopupUnavailable, PrivilegePopupAdapter
+
+    shell = _Shell({"action": "approve", "pin": "2468"})
+    shell.status_value = (
+        '{"boundInvocation":true,"boundReplySocket":true,"combinedApproval":true,'
+        '"completeContext":true,"ready":false,"requestCleanup":true,"version":2}'
+    )
+    adapter = PrivilegePopupAdapter(shell=shell, runtime_dir=tmp_path)
 
     with pytest.raises(PopupUnavailable):
         adapter.request_pin(_adapter_context())
@@ -285,6 +322,7 @@ def test_adapter_allows_bound_cancellation_and_refuses_a_second_reply(
         monotonic=lambda: 20.0,
         epoch_milliseconds=lambda: 1_790_000_000_000,
         request_key=lambda: "a" * 32,
+        peer_origin=lambda _pid: True,
     )
     assert adapter.request_pin(_adapter_context()) is None
     adapter.close()
@@ -300,6 +338,7 @@ def test_adapter_allows_bound_cancellation_and_refuses_a_second_reply(
         monotonic=lambda: 20.0,
         epoch_milliseconds=lambda: 1_790_000_000_000,
         request_key=lambda: "a" * 32,
+        peer_origin=lambda _pid: True,
     )
     with pytest.raises(PopupReplyRejected):
         adapter.request_pin(_adapter_context())
@@ -316,6 +355,7 @@ def test_adapter_refuses_a_second_request_while_one_is_active(tmp_path: Path) ->
         monotonic=lambda: 20.0,
         epoch_milliseconds=lambda: 1_790_000_000_000,
         request_key=lambda: "a" * 32,
+        peer_origin=lambda _pid: True,
     )
     second_request: list[PopupUnavailable] = []
 
@@ -343,6 +383,7 @@ def test_adapter_preserves_reply_failure_when_bound_close_fails(tmp_path: Path) 
         monotonic=lambda: 20.0,
         epoch_milliseconds=lambda: 1_790_000_000_000,
         request_key=lambda: "a" * 32,
+        peer_origin=lambda _pid: True,
     )
 
     with pytest.raises(PopupReplyRejected):
@@ -352,10 +393,10 @@ def test_adapter_preserves_reply_failure_when_bound_close_fails(tmp_path: Path) 
     assert not (tmp_path / "omarchy-privilege/seat" / ("r." + "a" * 32)).exists()
 
 
-def test_adapter_never_unlinks_a_reply_name_replaced_after_opening(
+def test_adapter_closes_abstract_reply_socket_after_receiving_pin(
     tmp_path: Path,
 ) -> None:
-    from privilege_popup_adapter import PopupUnavailable, PrivilegePopupAdapter
+    from privilege_popup_adapter import PrivilegePopupAdapter
 
     shell = _Shell({"action": "approve", "pin": "2468"})
     adapter = PrivilegePopupAdapter(
@@ -364,18 +405,79 @@ def test_adapter_never_unlinks_a_reply_name_replaced_after_opening(
         monotonic=lambda: 20.0,
         epoch_milliseconds=lambda: 1_790_000_000_000,
         request_key=lambda: "a" * 32,
+        peer_origin=lambda _pid: True,
     )
 
-    def replace_reply_fifo(path: Path) -> None:
-        path.unlink()
-        path.write_text("replacement")
-        path.chmod(0o600)
+    assert adapter.request_pin(_adapter_context()) == bytearray(b"2468")
+    address = shell.summoned[0]["reply"]
+    assert isinstance(address, str)
+    with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as channel, pytest.raises(OSError):
+        channel.connect("\0" + address[1:])
+    adapter.close()
 
-    shell.after_reply = replace_reply_fifo
 
-    with pytest.raises(PopupUnavailable, match="could not be cleaned up"):
-        adapter.request_pin(_adapter_context())
+def _process_start(pid: int) -> int:
+    fields = Path(f"/proc/{pid}/stat").read_text().rsplit(") ", 1)[1].split()
+    return int(fields[19])
 
-    replacement = tmp_path / "omarchy-privilege/seat" / ("r." + "a" * 32)
-    assert replacement.read_text() == "replacement"
-    assert shell.closed == [("1" * 32, "a" * 32)]
+
+def test_socket_reply_helper_checks_receiver_identity_before_pin_write(
+) -> None:
+    helper = Path(__file__).resolve().parent.parent / "bin/privilege-popup-reply"
+    assert helper.is_file(), "privilege popup socket reply helper is missing"
+    address = f"@omarchy-privilege-test-{os.getpid()}"
+    with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as listener:
+        listener.bind("\0" + address[1:])
+        listener.listen(1)
+        frame = b"A" + b"1" * 32 + b"a" * 32 + b"2468"
+        wrong = subprocess.run(
+            [str(helper), address, str(os.getpid() + 1), str(_process_start(os.getpid()))],
+            input=frame,
+            capture_output=True,
+            check=False,
+            timeout=2,
+        )
+        assert wrong.returncode != 0
+        listener.settimeout(0.1)
+        connection, _ = listener.accept()
+        with connection:
+            connection.settimeout(0.1)
+            assert connection.recv(1) == b""
+
+        wrong_start = subprocess.run(
+            [str(helper), address, str(os.getpid()), str(_process_start(os.getpid()) + 1)],
+            input=frame,
+            capture_output=True,
+            check=False,
+            timeout=2,
+        )
+        assert wrong_start.returncode != 0
+        connection, _ = listener.accept()
+        with connection:
+            connection.settimeout(0.1)
+            assert connection.recv(1) == b""
+
+        right = subprocess.run(
+            [str(helper), address, str(os.getpid()), str(_process_start(os.getpid()))],
+            input=frame,
+            capture_output=True,
+            check=False,
+            timeout=2,
+        )
+        assert right.returncode == 0
+        connection, _ = listener.accept()
+        with connection:
+            assert connection.recv(256) == frame
+
+        cancel = b"C" + b"1" * 32 + b"a" * 32
+        cancelled = subprocess.run(
+            [str(helper), address, str(os.getpid()), str(_process_start(os.getpid()))],
+            input=cancel,
+            capture_output=True,
+            check=False,
+            timeout=2,
+        )
+        assert cancelled.returncode == 0
+        connection, _ = listener.accept()
+        with connection:
+            assert connection.recv(256) == cancel

@@ -3,11 +3,13 @@ const assert = require("node:assert/strict")
 const model = require("./PrivilegeModel.js")
 
 const capability = {
-  version: 1,
+  version: 2,
   completeContext: true,
   requestCleanup: true,
   combinedApproval: true,
-  boundInvocation: true
+  boundInvocation: true,
+  boundReplySocket: true,
+  ready: false
 }
 
 function payload(phase = "approval") {

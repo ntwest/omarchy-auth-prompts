@@ -14,22 +14,20 @@ from privilege_protocol import (
 )
 
 if TYPE_CHECKING:
-    from pathlib import Path
-
     from privilege_seat import CardContext
     from privilege_seat_v2 import CardContextV2
 
 _HEX_ID = re.compile(r"[0-9a-f]{32}\Z")
 _FINGERPRINT = re.compile(r"SHA256:[A-Za-z0-9+/]{43}\Z")
-_REPLY_PATH = re.compile(
-    r"/run/user/[1-9][0-9]*/omarchy-privilege/seat/r\.([0-9a-f]{32})\Z"
-)
+_REPLY_SOCKET = re.compile(r"@omarchy-privilege-[1-9][0-9]*-[1-9][0-9]*-[0-9a-f]{32}\Z")
 _CAPABILITY = {
-    "version": 1,
+    "version": 2,
     "completeContext": True,
     "requestCleanup": True,
     "combinedApproval": True,
     "boundInvocation": True,
+    "boundReplySocket": True,
+    "ready": False,
 }
 _MAX_SAFE_INTEGER = (1 << 53) - 1
 
@@ -53,18 +51,17 @@ def build_open_envelope(
     *,
     now_monotonic: float,
     now_epoch_ms: int,
-    reply: Path,
+    reply: str,
     request_key: str,
-    reply_directory: Path | None = None,
+    reply_server_pid: int,
+    reply_server_start: int,
 ) -> str:
-    """Encode only controller-verified fields for one request-bound private FIFO."""
+    """Encode verified fields and one already-bound abstract reply socket."""
     remaining = context.approval_deadline_monotonic - now_monotonic
-    path = str(reply)
-    matched_path = _REPLY_PATH.fullmatch(path)
     reply_is_allowed = (
-        matched_path is not None and matched_path.group(1) == request_key
-        if reply_directory is None
-        else reply.parent == reply_directory and reply.name == f"r.{request_key}"
+        _REPLY_SOCKET.fullmatch(reply) is not None
+        and reply.endswith(f"-{reply_server_pid}-{request_key}")
+        and len(reply) <= 107
     )
     if (
         not math.isfinite(remaining)
@@ -73,6 +70,8 @@ def build_open_envelope(
         or _HEX_ID.fullmatch(context.request_id) is None
         or _HEX_ID.fullmatch(request_key) is None
         or not reply_is_allowed
+        or not 0 < reply_server_pid <= _MAX_SAFE_INTEGER
+        or not 0 < reply_server_start <= _MAX_SAFE_INTEGER
         or context.requesting_account != "ntw"
         or context.execution_account != "root"
         or context.selected_key not in {"0406", "0407"}
@@ -117,7 +116,9 @@ def build_open_envelope(
         "action": "open",
         "card": card,
         "deadlineEpochMs": now_epoch_ms + remaining_ms,
-        "reply": path,
+        "reply": reply,
+        "replyServerPid": reply_server_pid,
+        "replyServerStart": reply_server_start,
         "requestId": context.request_id,
         "requestKey": request_key,
     }
