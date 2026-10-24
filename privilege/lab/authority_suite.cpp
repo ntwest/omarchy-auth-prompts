@@ -1459,6 +1459,7 @@ auto claim_v2_origin(privilege::OriginPreflightState &state, const privilege::Ke
     }
     const auto issued = state.issue(peer, policy, request_id, lease, *digest);
     if (!issued.has_value()) {
+        std::cerr << "admission v2 stage=issue error=" << static_cast<int>(issued.error()) << '\n';
         return std::unexpected{issued.error()};
     }
     const privilege::OriginAttestation attestation{
@@ -1470,7 +1471,11 @@ auto claim_v2_origin(privilege::OriginPreflightState &state, const privilege::Ke
         .requester_broker = guest_requester_broker(),
         .signature = bytes("guest-v2-origin-signature"),
     };
-    return state.claim(peer, policy, attestation);
+    const auto claim = state.claim(peer, policy, attestation);
+    if (!claim.has_value()) {
+        std::cerr << "admission v2 stage=claim error=" << static_cast<int>(claim.error()) << '\n';
+    }
+    return claim;
 }
 
 [[nodiscard]] auto requester_origin_proof_matrix(
@@ -1720,8 +1725,6 @@ auto v2_onward_lifecycle(privilege::Launcher &launcher,
     if (!strict_launcher.has_value()) {
         return failed("strict_launcher");
     }
-    const bool requester_por = requester_origin_proof_matrix(
-        peer->peer(), *policy, *lease, *invocation, instance, clock, verifier, classifier);
     const auto unbound_claim =
         claim_v2_origin(**state, peer->peer(), *policy, *lease, *invocation, random_id());
     if (!unbound_claim.has_value()) {
@@ -1739,6 +1742,11 @@ auto v2_onward_lifecycle(privilege::Launcher &launcher,
         claim_v2_origin(**state, peer->peer(), *policy, *lease, *rejected_invocation, random_id());
     const auto claimed =
         claim_v2_origin(**state, peer->peer(), *policy, *lease, *invocation, random_id());
+    const bool pap2 =
+        claimed.has_value() && v2_pap2_receipt_commits(launcher, scope, outcomes, *invocation,
+                                                       *claimed, route, peer->peer(), public_key);
+    const bool requester_por = requester_origin_proof_matrix(
+        peer->peer(), *policy, *lease, *invocation, instance, clock, verifier, classifier);
     return check(!unbound_challenge.has_value() &&
                      unbound_challenge.error() == privilege::Error::denied &&
                      unbound_outcome.has_value() &&
@@ -1748,11 +1756,8 @@ auto v2_onward_lifecycle(privilege::Launcher &launcher,
                      v2_pap1_receipt_refused(launcher, scope, *rejected_invocation, *rejected_claim,
                                              route, public_key),
                  "v2_pap1_receipt_refused_at_commit") &&
-           check(claimed.has_value() &&
-                     v2_pap2_receipt_commits(launcher, scope, outcomes, *invocation, *claimed,
-                                             route, peer->peer(), public_key),
-                 "v2_claimed_origin_sidecar_bound_and_pap2_receipt_commits_"
-                 "attested_owner") &&
+           check(pap2, "v2_claimed_origin_sidecar_bound_and_pap2_receipt_commits_"
+                       "attested_owner") &&
            requester_por;
 }
 
