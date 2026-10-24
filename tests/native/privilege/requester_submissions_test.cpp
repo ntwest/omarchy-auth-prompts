@@ -1,0 +1,173 @@
+#include "requester_submissions.hpp"
+#include "types.hpp"
+
+#include <cstddef>
+#include <cstdlib>
+#include <expected>
+#include <fcntl.h>
+#include <filesystem>
+#include <iostream>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <system_error>
+#include <unistd.h>
+#include <utility>
+
+namespace privilege = omarchy::privilege;
+
+namespace {
+
+[[nodiscard]] auto unprivileged_refusal() -> bool {
+    const auto store = privilege::RequesterSubmissionStore::open("/tmp/requester-submissions");
+    return !store.has_value() && store.error() == privilege::Error::denied;
+}
+
+struct Cleanup final {
+    explicit Cleanup(std::filesystem::path path) : path_{std::move(path)} {}
+    Cleanup(const Cleanup &) = delete;
+    auto operator=(const Cleanup &) -> Cleanup & = delete;
+    Cleanup(Cleanup &&) = delete;
+    auto operator=(Cleanup &&) -> Cleanup & = delete;
+    ~Cleanup() {
+        std::error_code error;
+        std::filesystem::remove_all(path_, error);
+    }
+
+  private:
+    std::filesystem::path path_;
+};
+
+[[nodiscard]] auto submission(const unsigned char id) -> privilege::RequesterSubmission {
+    privilege::RequesterSubmission result{};
+    result.request_id.value.front() = static_cast<std::byte>(id);
+    result.route_id.value.front() = std::byte{9};
+    result.requester_uid = 1000U;
+    result.target_broker.pinned_key = {
+        std::byte{'t'}, std::byte{'a'}, std::byte{'r'},
+        std::byte{'g'}, std::byte{'e'}, std::byte{'t'},
+    };
+    result.original_caller = {.uid = 1000U, .pid = 1234, .start_identity = 99U};
+    result.policy_generation = 7U;
+    return result;
+}
+
+[[nodiscard]] auto same(const privilege::RequesterSubmission &left,
+                        const privilege::RequesterSubmission &right) -> bool {
+    return left.request_id.value == right.request_id.value &&
+           left.route_id.value == right.route_id.value &&
+           left.requester_uid == right.requester_uid &&
+           left.target_broker.pinned_key == right.target_broker.pinned_key &&
+           left.original_caller.uid == right.original_caller.uid &&
+           left.original_caller.pid == right.original_caller.pid &&
+           left.original_caller.start_identity == right.original_caller.start_identity &&
+           left.policy_generation == right.policy_generation;
+}
+
+[[nodiscard]] auto record_name(const unsigned char id) -> std::string {
+    constexpr std::string_view digits{"0123456789abcdef"};
+    std::string result{"s-"};
+    result.push_back(digits[id >> 4U]);
+    result.push_back(digits[id & 0x0fU]);
+    result.append(30U, '0');
+    return result;
+}
+
+[[nodiscard]] auto truncate_record(const std::filesystem::path &path) -> bool {
+    const int descriptor = ::open(path.c_str(), O_WRONLY | O_TRUNC | O_CLOEXEC | O_NOFOLLOW);
+    return descriptor >= 0 && ::close(descriptor) == 0;
+}
+
+[[nodiscard]] auto corrupt_record(const std::filesystem::path &path) -> bool {
+    const int descriptor = ::open(path.c_str(), O_WRONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (descriptor < 0) {
+        return false;
+    }
+    const unsigned char value{0x55U};
+    const bool written = ::pwrite(descriptor, &value, 1U, 0) == 1;
+    return ::close(descriptor) == 0 && written;
+}
+
+[[nodiscard]] auto guest_case() -> bool {
+    const std::filesystem::path parent{"/var/lib/omarchy-privilege-lab"};
+    if (::mkdir(parent.c_str(), 0700) != 0 && !std::filesystem::is_directory(parent)) {
+        return false;
+    }
+    const auto root = parent / ("requester-submissions-" + std::to_string(::getpid()));
+    if (::mkdir(root.c_str(), 0700) != 0) {
+        return false;
+    }
+    const Cleanup cleanup{root};
+    const auto first = submission(1U);
+    auto store = privilege::RequesterSubmissionStore::open(root);
+    if (!store.has_value() || !(*store)->record(first).has_value()) {
+        return false;
+    }
+    const auto duplicate = (*store)->record(first);
+    const auto loaded = (*store)->lookup(first.request_id);
+    auto invalid = submission(9U);
+    invalid.original_caller.pid = 0;
+    const auto invalid_result = (*store)->record(invalid);
+    const auto truncated = submission(3U);
+    const auto corrupt = submission(4U);
+    if (!(*store)->record(truncated).has_value() || !(*store)->record(corrupt).has_value() ||
+        !truncate_record(root / record_name(3U)) || !corrupt_record(root / record_name(4U))) {
+        return false;
+    }
+    const auto truncated_lookup = (*store)->lookup(truncated.request_id);
+    const auto corrupt_lookup = (*store)->lookup(corrupt.request_id);
+    store->reset();
+    auto reopened = privilege::RequesterSubmissionStore::open(root);
+    const auto durable = reopened.has_value()
+                             ? (*reopened)->lookup(first.request_id)
+                             : privilege::Result<std::optional<privilege::RequesterSubmission>>{
+                                   std::unexpected{privilege::Error::unavailable}};
+    const auto second = submission(2U);
+    const int symlinked =
+        ::symlink("/etc/passwd", (root / "s-02000000000000000000000000000000").c_str());
+    const auto symlink_lookup =
+        reopened.has_value() ? (*reopened)->lookup(second.request_id)
+                             : privilege::Result<std::optional<privilege::RequesterSubmission>>{
+                                   std::unexpected{privilege::Error::unavailable}};
+    const auto child = ::fork();
+    if (child < 0) {
+        return false;
+    }
+    if (child == 0) {
+        const auto inherited = (*reopened)->lookup(first.request_id);
+        _exit(!inherited.has_value() && inherited.error() == privilege::Error::denied ? 0 : 1);
+    }
+    int child_status{};
+    const bool inherited_denied = ::waitpid(child, &child_status, 0) == child && child_status == 0;
+    reopened->reset();
+    const int chmod_result = ::chmod(root.c_str(), 0770);
+    const auto writable = privilege::RequesterSubmissionStore::open(root);
+    return !duplicate.has_value() && duplicate.error() == privilege::Error::denied &&
+           !invalid_result.has_value() &&
+           invalid_result.error() == privilege::Error::invalid_input && loaded.has_value() &&
+           loaded->has_value() && same(**loaded, first) && durable.has_value() &&
+           durable->has_value() && same(**durable, first) && !truncated_lookup.has_value() &&
+           truncated_lookup.error() == privilege::Error::denied && !corrupt_lookup.has_value() &&
+           corrupt_lookup.error() == privilege::Error::denied && symlinked == 0 &&
+           !symlink_lookup.has_value() && symlink_lookup.error() == privilege::Error::denied &&
+           inherited_denied && chmod_result == 0 && !writable.has_value() &&
+           writable.error() == privilege::Error::denied;
+}
+
+} // namespace
+
+auto main(const int argc, char *const *const argv) -> int {
+    if (argc == 2 && std::string_view{argv[1]} == "--guest") {
+        return ::geteuid() == 0 && guest_case() ? EXIT_SUCCESS : EXIT_FAILURE;
+    }
+    if (argc != 1) {
+        return EXIT_FAILURE;
+    }
+    if (!unprivileged_refusal()) {
+        std::cerr << "unprivileged requester-submission store opened\n";
+        return EXIT_FAILURE;
+    }
+    return EXIT_SUCCESS;
+}
