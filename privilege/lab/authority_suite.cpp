@@ -12,8 +12,10 @@
 #include "requester_origin_proof.hpp"
 #include "requester_proof_wire.hpp"
 #include "requester_status_proof.hpp"
+#include "requester_status_proof_wire.hpp"
 #include "requester_submissions.hpp"
 #include "scope.hpp"
+#include "status_helper_crypto.hpp"
 #include "status_protocol.hpp"
 #include "status_session.hpp"
 #include "types.hpp"
@@ -958,12 +960,17 @@ class RequesterProofSocketClient final {
         Descriptor const capture_socket{capture};
         Descriptor const command_pipe{command};
         Descriptor const reply_pipe{reply};
-        Descriptor const cgroup{::open(std::string{cgroup_procs}.c_str(), O_WRONLY | O_CLOEXEC)};
+        Descriptor cgroup;
+        if (!cgroup_procs.empty()) {
+            cgroup = Descriptor{::open(std::string{cgroup_procs}.c_str(), O_WRONLY | O_CLOEXEC)};
+        }
         const std::string pid = std::to_string(::getpid());
         const char marker{'O'};
-        if (!cgroup.valid() ||
-            ::write(cgroup.get(), pid.data(), pid.size()) != static_cast<ssize_t>(pid.size()) ||
-            ::setresgid(wheel_gid, wheel_gid, wheel_gid) != 0 ||
+        const bool cgroup_ready =
+            cgroup_procs.empty() ||
+            (cgroup.valid() &&
+             ::write(cgroup.get(), pid.data(), pid.size()) == static_cast<ssize_t>(pid.size()));
+        if (!cgroup_ready || ::setresgid(wheel_gid, wheel_gid, wheel_gid) != 0 ||
             ::setresuid(1000U, 1000U, 1000U) != 0 ||
             ::send(capture_socket.get(), &marker, 1U, MSG_NOSIGNAL) != 1) {
             _exit(1);
@@ -2994,6 +3001,35 @@ struct ServicePrepareProof final {
     return refusal != nullptr && refusal->error == privilege::Error::denied;
 }
 
+[[nodiscard]] auto serve_requester_status_proof_rpc(privilege::BrokerStatusServer &server) -> bool {
+    return server.has_client() ? server.serve_request().has_value() : serve_next_rpc(server);
+}
+
+[[nodiscard]] auto release_finished_requester_client(privilege::BrokerStatusServer &server)
+    -> bool {
+    if (!server.has_client()) {
+        return true;
+    }
+    return !server.serve_request().has_value() && !server.has_client();
+}
+
+[[nodiscard]] auto requester_status_proof_refused(const RequesterProofSocketClient &client,
+                                                  privilege::BrokerStatusServer &server,
+                                                  const privilege::ByteView request) -> bool {
+    if (!client.send(request) || !serve_requester_status_proof_rpc(server)) {
+        return false;
+    }
+    const auto response = client.receive();
+    if (!response.has_value()) {
+        return false;
+    }
+    const auto decoded = privilege::decode_requester_status_proof_wire_response(*response, {});
+    const auto *const refusal =
+        decoded.has_value() ? std::get_if<privilege::RequesterStatusProofWireRefusal>(&*decoded)
+                            : nullptr;
+    return refusal != nullptr && refusal->error == privilege::Error::denied;
+}
+
 [[nodiscard]] auto
 issue_requester_proof_notice(const privilege::KernelPeer &peer, const privilege::RootPolicy &policy,
                              const privilege::AuthorityInstance &instance,
@@ -3052,17 +3088,46 @@ issue_requester_proof_notice(const privilege::KernelPeer &peer, const privilege:
            !success->record.empty() && !success->signature.empty();
 }
 
+[[nodiscard]] auto
+requester_status_proof_success_matches(const privilege::ByteView response,
+                                       const privilege::StatusChallenge &challenge,
+                                       const privilege::MachineIdentity &requester_broker,
+                                       const privilege::StatusRecordVerifier &verifier) -> bool {
+    const auto decoded = privilege::decode_requester_status_proof_wire_response(response, {});
+    const auto *const success =
+        decoded.has_value() ? std::get_if<privilege::RequesterStatusProofWireSuccess>(&*decoded)
+                            : nullptr;
+    if (success == nullptr) {
+        return false;
+    }
+    const auto proof = privilege::decode_status_proof(success->proof.record);
+    const auto digest = privilege::status_challenge_digest(challenge);
+    const auto verified =
+        verifier.verify_status(privilege::StatusSignaturePurpose::recovery_status_v1,
+                               requester_broker, success->proof.record, success->proof.signature);
+    return proof.has_value() && digest.has_value() && verified.has_value() &&
+           proof->request_id.value == challenge.request_id.value &&
+           proof->route_id.value == challenge.route_id.value &&
+           proof->target_nonce.value == challenge.target_nonce.value &&
+           proof->challenge_digest.value == digest->value &&
+           proof->requester_broker.pinned_key == requester_broker.pinned_key &&
+           proof->requester_uid == challenge.requester_uid;
+}
+
 struct RequesterProofRpcResult final {
     bool success_and_replay{};
-    bool invalid_policy_refused_before_submission{};
+    bool original_caller_exited{};
+    privilege::OriginPreflightNotice notice{};
+    privilege::ProcessIdentity original_caller{};
 };
 
-[[nodiscard]] auto requester_proof_rpc_exchange(
-    privilege::BrokerStatusServer &server, const privilege::RootPolicy &policy,
-    const privilege::AuthorityInstance &instance, const privilege::Route &route,
-    const privilege::Scope &scope, const privilege::MachineIdentity &broker_identity,
-    const std::filesystem::path &submissions, const char *const policy_path, const gid_t wheel_gid)
-    -> RequesterProofRpcResult {
+[[nodiscard]] auto requester_proof_rpc_exchange(privilege::BrokerStatusServer &server,
+                                                const privilege::RootPolicy &policy,
+                                                const privilege::AuthorityInstance &instance,
+                                                const privilege::Route &route,
+                                                const privilege::Scope &scope,
+                                                const privilege::MachineIdentity &broker_identity,
+                                                const gid_t wheel_gid) -> RequesterProofRpcResult {
     const std::string cgroup_procs =
         "/sys/fs/cgroup/omarchy-privilege/s-" + hex(scope.request_id) + "/cgroup.procs";
     auto client = RequesterProofSocketClient::create(
@@ -3115,31 +3180,135 @@ struct RequesterProofRpcResult final {
         std::cerr << "requester proof rpc stage=replay\n";
         return {};
     }
-    const privilege::RequestId invalid_request_id = random_id();
-    privilege::OriginPreflightNotice invalid_notice = *notice;
-    invalid_notice.request_id = invalid_request_id;
-    const auto invalid_request = privilege::encode_requester_proof_wire_request({
-        .notice = invalid_notice,
-        .invocation = *invocation,
+    return {
+        .success_and_replay = true,
+        .original_caller_exited = client->finish(),
+        .notice = *notice,
+        .original_caller = client->peer().process(),
+    };
+}
+
+struct RequesterStatusRpcResult final {
+    bool recovered_after_original_exit{};
+    bool modified_target_signature_refused{};
+    bool scoped_requester_refused{};
+};
+
+[[nodiscard]] auto requester_status_proof_rpc_exchange(
+    privilege::BrokerStatusServer &server, const privilege::OriginPreflightNotice &notice,
+    const privilege::ProcessIdentity &original_caller,
+    const privilege::MachineIdentity &broker_identity, const privilege::Scope &scope,
+    const gid_t wheel_gid) -> RequesterStatusRpcResult {
+    if (!release_finished_requester_client(server)) {
+        return {};
+    }
+    const auto crypto =
+        privilege::StatusHelperCrypto::create({.signing_key = broker_private_key_path});
+    const privilege::StatusChallenge challenge{
+        .request_id = notice.request_id,
+        .route_id = notice.route_id,
+        .target_nonce = notice.target_nonce,
+        .target_boot_identity = notice.target_boot_identity,
+        .policy_generation = notice.target_policy_generation,
+        .target_broker = broker_identity,
+        .requester_broker = broker_identity,
+        .requester_uid = 1000U,
+        .response_deadline = std::chrono::seconds{5},
+    };
+    const auto record = privilege::encode_status_challenge(challenge);
+    if (!crypto.has_value() || !record.has_value()) {
+        return {};
+    }
+    const auto signature =
+        (*crypto)->sign_status(privilege::StatusSignaturePurpose::recovery_status_v1, *record);
+    if (!signature.has_value() || signature->empty() ||
+        !(*crypto)
+             ->verify_status(privilege::StatusSignaturePurpose::recovery_status_v1,
+                             challenge.target_broker, *record, *signature)
+             .has_value()) {
+        return {};
+    }
+    const privilege::SignedTargetStatusChallenge signed_challenge{
+        .record = *record,
+        .signature = *signature,
+    };
+    const auto request = privilege::encode_requester_status_proof_wire_request({
+        .challenge = signed_challenge,
     });
+    auto local_client = RequesterProofSocketClient::create(
+        "/run/omarchy-privilege-requester-proof/broker.sock", wheel_gid, {});
+    if (!request.has_value() || local_client == nullptr ||
+        local_client->peer().process().pid == original_caller.pid ||
+        local_client->peer().process().uid != 1000U || !local_client->send(*request) ||
+        !serve_requester_status_proof_rpc(server)) {
+        return {};
+    }
+    const auto response = local_client->receive();
+    privilege::Bytes modified_signature = *signature;
+    modified_signature.front() ^= std::byte{1};
+    const auto modified_request = privilege::encode_requester_status_proof_wire_request({
+        .challenge = {.record = *record, .signature = modified_signature},
+    });
+    const bool modified_refused =
+        modified_request.has_value() &&
+        requester_status_proof_refused(*local_client, server, *modified_request);
+    const bool local_finished = local_client->finish();
+    if (!response.has_value() || !local_finished || !release_finished_requester_client(server)) {
+        return {};
+    }
+    const std::string cgroup_procs =
+        "/sys/fs/cgroup/omarchy-privilege/s-" + hex(scope.request_id) + "/cgroup.procs";
+    auto scoped_client = RequesterProofSocketClient::create(
+        "/run/omarchy-privilege-requester-proof/broker.sock", wheel_gid, cgroup_procs);
+    const bool scoped_refused = scoped_client != nullptr &&
+                                requester_status_proof_refused(*scoped_client, server, *request);
+    const bool scoped_finished = scoped_client != nullptr && scoped_client->finish();
+    const bool scoped_released = release_finished_requester_client(server);
+    return {
+        .recovered_after_original_exit = requester_status_proof_success_matches(
+            *response, challenge, challenge.requester_broker, **crypto),
+        .modified_target_signature_refused = modified_refused,
+        .scoped_requester_refused = scoped_refused && scoped_finished && scoped_released,
+    };
+}
+
+[[nodiscard]] auto requester_proof_invalid_policy_refusal(
+    privilege::BrokerStatusServer &server, const privilege::RootPolicy &policy,
+    const privilege::AuthorityInstance &instance, const privilege::Route &route,
+    const privilege::Scope &scope, const std::filesystem::path &submissions,
+    const char *const policy_path, const gid_t wheel_gid) -> bool {
+    const std::string cgroup_procs =
+        "/sys/fs/cgroup/omarchy-privilege/s-" + hex(scope.request_id) + "/cgroup.procs";
+    auto client = RequesterProofSocketClient::create(
+        "/run/omarchy-privilege-requester-proof/broker.sock", wheel_gid, cgroup_procs);
+    const auto invocation = invocation_for(random_id());
+    if (client == nullptr || !invocation.has_value()) {
+        return false;
+    }
+    const auto notice =
+        issue_requester_proof_notice(client->peer(), policy, instance, route, *invocation);
+    const auto request =
+        notice.has_value()
+            ? privilege::encode_requester_proof_wire_request({
+                  .notice = *notice,
+                  .invocation = *invocation,
+              })
+            : privilege::Result<privilege::Bytes>{std::unexpected{privilege::Error::invalid_input}};
+    const privilege::RequestId request_id = notice.has_value() ? notice->request_id : random_id();
     std::ofstream invalid_policy{policy_path, std::ios::trunc};
     invalid_policy << "{}\n";
     invalid_policy.close();
-    if (!invalid_request.has_value() || !invalid_policy.good() ||
-        ::chmod(policy_path, 0600U) != 0) {
-        return {};
+    if (!request.has_value() || !invalid_policy.good() || ::chmod(policy_path, 0600U) != 0) {
+        return false;
     }
-    const bool invalid_refused = requester_proof_refused(*client, server, *invalid_request);
+    const bool refused = requester_proof_refused(*client, server, *request);
     const auto store = privilege::RequesterSubmissionStore::open(submissions);
     const auto stored = store.has_value()
-                            ? (*store)->lookup(invalid_request_id)
+                            ? (*store)->lookup(request_id)
                             : privilege::Result<std::optional<privilege::RequesterSubmission>>{
                                   std::unexpected{privilege::Error::denied}};
-    return {
-        .success_and_replay = client->finish(),
-        .invalid_policy_refused_before_submission =
-            invalid_refused && stored.has_value() && !stored->has_value(),
-    };
+    const bool finished = client->finish();
+    return refused && finished && stored.has_value() && !stored->has_value();
 }
 
 [[nodiscard]] auto
@@ -3187,19 +3356,35 @@ broker_requester_proof_rpc_matrix(const privilege::AuthorityInstance &instance,
             .administrator_enrollment = administrator_enrollment,
             .requester_submissions = submissions,
             .requester_signing_key = broker_private_key_path,
+            .requester_status_signing_key = broker_private_key_path,
         });
     if (!server.has_value()) {
         return false;
     }
-    const auto result =
-        requester_proof_rpc_exchange(**server, *policy, instance, route, scope, *broker_identity,
-                                     submissions, policy_path, wheel->gr_gid);
+    const auto result = requester_proof_rpc_exchange(**server, *policy, instance, route, scope,
+                                                     *broker_identity, wheel->gr_gid);
+    const auto status_result =
+        result.success_and_replay && result.original_caller_exited
+            ? requester_status_proof_rpc_exchange(**server, result.notice, result.original_caller,
+                                                  *broker_identity, scope, wheel->gr_gid)
+            : RequesterStatusRpcResult{};
+    const bool invalid_policy_refused =
+        status_result.recovered_after_original_exit &&
+        status_result.modified_target_signature_refused && status_result.scoped_requester_refused &&
+        requester_proof_invalid_policy_refusal(**server, *policy, instance, route, scope,
+                                               submissions, policy_path, wheel->gr_gid);
     (*server).reset();
     (void)::unlink(policy_path);
     (void)::rmdir(socket_directory);
     return check(result.success_and_replay,
                  "broker_requester_proof_rpc_success_and_replay_refused") &&
-           check(result.invalid_policy_refused_before_submission,
+           check(status_result.recovered_after_original_exit,
+                 "broker_requester_status_proof_rpc_recovers_after_original_caller_exits") &&
+           check(status_result.modified_target_signature_refused,
+                 "broker_requester_status_proof_rpc_modified_target_signature_refused") &&
+           check(status_result.scoped_requester_refused,
+                 "broker_requester_status_proof_rpc_scoped_requester_refused") &&
+           check(invalid_policy_refused,
                  "broker_requester_proof_rpc_invalid_policy_refused_before_submission");
 }
 
