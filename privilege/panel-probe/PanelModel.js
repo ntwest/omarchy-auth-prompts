@@ -24,9 +24,11 @@ function escapeArgument(argument) {
   }).join("")
 }
 
-function rows(payload) {
+function rows(payload, interactive) {
+  if (interactive !== undefined && typeof interactive !== "boolean") return null
+  var acceptsInput = interactive === true
   if (!exactKeys(payload, FIELDS) || PHASES.indexOf(payload.phase) === -1 ||
-      payload.preview !== true || !/^[0-9a-f]{32}$/.test(payload.requestId) ||
+      payload.preview !== !acceptsInput || !/^[0-9a-f]{32}$/.test(payload.requestId) ||
       !label(payload.requester, 80) || !label(payload.target, 80) ||
       !label(payload.seat, 80) || payload.requesterUser !== "ntw" ||
       payload.executionUser !== "root" || !/^(0406|0407)$/.test(payload.keyLabel) ||

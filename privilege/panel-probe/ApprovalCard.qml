@@ -5,9 +5,14 @@ Item {
     id: root
     width: 540
     height: 620
+    property bool interactive: false
     property string payloadJson: "{}"
+    property string selectedDecision: ""
+    property string submittedPin: ""
     readonly property var payload: JSON.parse(payloadJson)
-    readonly property var details: PanelModel.rows(payload)
+    readonly property var details: PanelModel.rows(payload, interactive)
+    readonly property bool allowInput: interactive && details !== null &&
+                                       ["approval", "pin", "retry"].indexOf(phase) !== -1
     readonly property string phase: details ? details.phase : "failed"
     readonly property string heading: details ? details.heading : "Remote root approval unavailable"
     readonly property string routeLabel: details ? details.route : ""
@@ -21,6 +26,24 @@ Item {
     readonly property color background: "#17212b"
     readonly property color foreground: "#f3f5f7"
     readonly property int padding: 22
+    function submitPin() {
+        if (!allowInput || selectedDecision !== "" || pinInput.text.length === 0) return
+        let entered = pinInput.text
+        pinInput.text = ""
+        submittedPin = entered
+        selectedDecision = "pin"
+    }
+
+    function cancelApproval() {
+        if (!interactive || details === null || selectedDecision !== "") return
+        pinInput.text = ""
+        submittedPin = ""
+        selectedDecision = "cancel"
+    }
+
+    Component.onCompleted: {
+        if (allowInput) pinInput.forceActiveFocus()
+    }
 
     Rectangle {
         anchors.fill: parent
@@ -176,6 +199,7 @@ Item {
                     border.color: root.accent
                     border.width: 2
                     Text {
+                        visible: !root.interactive
                         anchors.left: parent.left
                         anchors.leftMargin: 9
                         anchors.verticalCenter: parent.verticalCenter
@@ -185,9 +209,66 @@ Item {
                         opacity: 0.5
                         font.pixelSize: 17
                     }
+                    TextInput {
+                        id: pinInput
+                        objectName: "pinInput"
+                        visible: root.allowInput
+                        anchors.fill: parent
+                        anchors.leftMargin: 9
+                        anchors.rightMargin: 9
+                        verticalAlignment: TextInput.AlignVCenter
+                        color: root.foreground
+                        font.pixelSize: 17
+                        echoMode: TextInput.Password
+                        maximumLength: 1024
+                        onAccepted: root.submitPin()
+                        Keys.onEscapePressed: root.cancelApproval()
+                    }
+                }
+                Row {
+                    width: parent.width
+                    spacing: 12
+                    visible: root.allowInput
+                    Rectangle {
+                        width: (parent.width - 12) / 2
+                        height: 44
+                        radius: 9
+                        color: root.accent
+                        Text {
+                            anchors.centerIn: parent
+                            text: "Approve and continue"
+                            textFormat: Text.PlainText
+                            color: root.background
+                            font.pixelSize: 15
+                            font.bold: true
+                        }
+                        MouseArea {
+                            anchors.fill: parent
+                            onClicked: root.submitPin()
+                        }
+                    }
+                    Rectangle {
+                        width: (parent.width - 12) / 2
+                        height: 44
+                        radius: 9
+                        color: root.background
+                        border.color: root.accent
+                        Text {
+                            anchors.centerIn: parent
+                            text: "Cancel"
+                            textFormat: Text.PlainText
+                            color: root.foreground
+                            font.pixelSize: 15
+                        }
+                        MouseArea {
+                            anchors.fill: parent
+                            onClicked: root.cancelApproval()
+                        }
+                    }
                 }
                 Text {
                     width: parent.width
+                    visible: !root.interactive
                     textFormat: Text.PlainText
                     text: "OFFSCREEN PROOF — no input accepted"
                     color: root.foreground

@@ -132,6 +132,7 @@ auto main(int argc, char *argv[]) -> int {
   const auto request_id = root->property("requestId").toString();
   const auto key = root->property("selectedKey").toString();
   const auto command = root->property("command").toString();
+  const auto input_allowed = root->property("allowInput").toBool();
   std::cout << "phase=" << phase.toStdString() << '\n'
             << "heading=" << heading.toStdString() << '\n'
             << "route=" << route.toStdString() << '\n'
@@ -140,6 +141,7 @@ auto main(int argc, char *argv[]) -> int {
             << "expiry=" << expiry.toStdString() << '\n'
             << "requestId=" << request_id.toStdString() << '\n'
             << "selectedKey=" << key.toStdString() << '\n'
+            << "inputAllowed=" << (input_allowed ? "true" : "false") << '\n'
             << "commandLength=" << command.size() << '\n'
             << "commandContainsLastArgument="
             << (command.contains(QStringLiteral("last-argument")) ? "true"
