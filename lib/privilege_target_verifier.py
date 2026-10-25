@@ -16,6 +16,12 @@ from privilege_protocol_v2 import (
     decode_challenge_v2,
     encode_challenge_v2,
 )
+from privilege_target_admission_probe import (
+    SignedTargetAdmissionProbe,
+    TargetAdmissionProbeError,
+    decode_target_admission_probe,
+    encode_target_admission_probe,
+)
 from privilege_target_exchange import (
     SignedTargetChallenge,
     SignedTargetExecutionResult,
@@ -126,4 +132,52 @@ class NativeTargetExchangeSignatureVerifier:
         return (
             result.outcome.route_id == route_id
             and result.outcome.request_id == request_id
+        )
+
+    def verify_admission_probe(
+        self,
+        value: SignedTargetAdmissionProbe,
+        *,
+        broker_pin: PublicKey,
+        route_id: bytes,
+        request_id: bytes,
+        seat_nonce: bytes,
+        challenge_digest: bytes,
+        target_boot_identity: bytes,
+    ) -> bool:
+        """Verify one pending-target proof under its separate broker purpose."""
+        if (
+            value.signer != broker_pin
+            or not _binding_is_valid(route_id, request_id)
+            or len(seat_nonce) != 32
+            or not any(seat_nonce)
+            or len(challenge_digest) != 32
+            or len(target_boot_identity) != 32
+        ):
+            return False
+        try:
+            verified = self._native_verify(
+                value.record,
+                value.signature,
+                broker_pin,
+                BrokerPurpose.TARGET_ADMISSION_PROBE_V1,
+            )
+            probe = decode_target_admission_probe(verified.record)
+            if (
+                verified.record != value.record
+                or verified.key != broker_pin
+                or verified.purpose is not BrokerPurpose.TARGET_ADMISSION_PROBE_V1
+                or probe != value.probe
+                or encode_target_admission_probe(probe) != value.record
+            ):
+                return False
+        except CryptoError, TargetAdmissionProbeError, TypeError, ValueError:
+            return False
+        return (
+            probe.request_id == request_id
+            and probe.route_id == route_id
+            and probe.seat_nonce == seat_nonce
+            and probe.challenge_digest == challenge_digest
+            and probe.target_boot_identity == target_boot_identity
+            and probe.remaining_lifetime_ns > 0
         )

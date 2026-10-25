@@ -8,14 +8,20 @@ against that broker's enrolled public key before it reaches the caller.
 
 from __future__ import annotations
 
+import hashlib
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Protocol, final
+from typing import TYPE_CHECKING, Protocol, final, runtime_checkable
 
+from privilege_target_admission_probe import (
+    SignedTargetAdmissionProbe,
+    TargetAdmissionProbeRequest,
+)
 from privilege_target_exchange import (
     SignedTargetChallenge,
     SignedTargetExecutionResult,
     TargetActiveResultRequest,
     TargetActiveResultSuccess,
+    TargetAdmissionProbeSuccess,
     TargetApproval,
     TargetApproveRequest,
     TargetApproveSuccess,
@@ -99,6 +105,25 @@ class TargetExchangeSignatureVerifier(Protocol):
         ...
 
 
+@runtime_checkable
+class TargetAdmissionProbeSignatureVerifier(Protocol):
+    """The optional, separately-versioned verifier capability for PTX probe 7."""
+
+    def verify_admission_probe(
+        self,
+        value: SignedTargetAdmissionProbe,
+        *,
+        broker_pin: PublicKey,
+        route_id: bytes,
+        request_id: bytes,
+        seat_nonce: bytes,
+        challenge_digest: bytes,
+        target_boot_identity: bytes,
+    ) -> bool:
+        """Return whether one live target proof binds the retained challenge."""
+        ...
+
+
 type _TargetExchangeSuccess = (
     TargetPrepareSuccess
     | TargetApproveSuccess
@@ -106,6 +131,7 @@ type _TargetExchangeSuccess = (
     | TargetActiveResultSuccess
     | TargetSeatBootProofSuccess
     | TargetSeatObservationSuccess
+    | TargetAdmissionProbeSuccess
 )
 type _TargetExecutionResultRequest = (
     TargetApproveRequest | TargetCancelRequest | TargetActiveResultRequest
@@ -137,6 +163,8 @@ def _request_operation(request: TargetExchangeRequest) -> TargetExchangeOperatio
         return TargetExchangeOperation.SEAT_BOOT_PROOF
     if isinstance(request, TargetSeatObservationRequest):
         return TargetExchangeOperation.SEAT_OBSERVATION
+    if isinstance(request, TargetAdmissionProbeRequest):
+        return TargetExchangeOperation.ADMISSION_PROBE
     if isinstance(request, TargetCancelRequest):
         return TargetExchangeOperation.CANCEL
     return TargetExchangeOperation.ACTIVE_RESULT
@@ -151,6 +179,8 @@ def _request_id(request: TargetExchangeRequest) -> bytes:
         return request.proof.proof.request_id
     if isinstance(request, TargetSeatObservationRequest):
         return request.observation.observation.context.request_id
+    if isinstance(request, TargetAdmissionProbeRequest):
+        return request.request_id
     return request.request_id
 
 
@@ -163,6 +193,8 @@ def _route_id(request: TargetExchangeRequest) -> bytes:
         return request.proof.proof.route_id
     if isinstance(request, TargetSeatObservationRequest):
         return request.observation.observation.context.route_id
+    if isinstance(request, TargetAdmissionProbeRequest):
+        return request.route_id
     return b""
 
 
@@ -316,6 +348,36 @@ class TargetExchangeClient:
             )
         return response.next_challenge
 
+    def admission_probe(
+        self, *, challenge: SignedTargetChallenge, seat_nonce: bytes
+    ) -> SignedTargetAdmissionProbe:
+        """Return one target-signed proof for the still-held challenge only."""
+        request = TargetAdmissionProbeRequest(
+            request_id=challenge.challenge.request_id,
+            route_id=challenge.challenge.route_id,
+            seat_nonce=seat_nonce,
+        )
+        response = self._exchange(request)
+        if not isinstance(response, TargetAdmissionProbeSuccess):
+            raise TargetExchangeUncertainOutcome(
+                "target returned the wrong admission proof response"
+            )
+        value = response.probe
+        if (
+            challenge.signer != self._route.target_broker_pin
+            or challenge.challenge.route_id != self._route.route_id
+            or value.probe.request_id != challenge.challenge.request_id
+            or value.probe.route_id != challenge.challenge.route_id
+            or value.probe.seat_nonce != seat_nonce
+            or not self._admission_probe_verifies(
+                value, challenge=challenge, seat_nonce=seat_nonce
+            )
+        ):
+            raise TargetExchangeUncertainOutcome(
+                "target admission proof did not verify for its pending challenge"
+            )
+        return value
+
     def _exchange(self, request: TargetExchangeRequest) -> _TargetExchangeSuccess:
         operation = _request_operation(request)
         try:
@@ -390,4 +452,28 @@ class TargetExchangeClient:
         except Exception as error:
             raise TargetExchangeUncertainOutcome(
                 "target execution-result verifier did not complete"
+            ) from error
+
+    def _admission_probe_verifies(
+        self,
+        value: SignedTargetAdmissionProbe,
+        *,
+        challenge: SignedTargetChallenge,
+        seat_nonce: bytes,
+    ) -> bool:
+        if not isinstance(self._verifier, TargetAdmissionProbeSignatureVerifier):
+            return False
+        try:
+            return self._verifier.verify_admission_probe(
+                value,
+                broker_pin=self._route.target_broker_pin,
+                route_id=self._route.route_id,
+                request_id=challenge.challenge.request_id,
+                seat_nonce=seat_nonce,
+                challenge_digest=hashlib.sha256(challenge.frame).digest(),
+                target_boot_identity=challenge.challenge.broker_boot_identity,
+            )
+        except Exception as error:
+            raise TargetExchangeUncertainOutcome(
+                "target admission-proof verifier did not complete"
             ) from error

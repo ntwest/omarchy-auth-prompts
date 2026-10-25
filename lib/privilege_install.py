@@ -130,6 +130,7 @@ PRODUCTION_ARTIFACT_PATHS: Final = {
     "privilege_stream_relay": "user/lib/privilege_stream_relay.py",
     "privilege_target_exchange": "user/lib/privilege_target_exchange.py",
     "privilege_target_client": "user/lib/privilege_target_client.py",
+    "privilege_target_admission_probe": "user/lib/privilege_target_admission_probe.py",
     "privilege_target_ssh": "user/lib/privilege_target_ssh.py",
     "privilege_target_verifier": "user/lib/privilege_target_verifier.py",
     "privilege_transport": "user/lib/privilege_transport.py",

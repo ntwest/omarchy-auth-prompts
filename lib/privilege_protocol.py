@@ -44,6 +44,7 @@ class BrokerPurpose(Enum):
     CHALLENGE_V2 = 6
     POPUP_ADMISSION = 0xB7
     TARGET_EXCHANGE_RESULT_V1 = 0xB8
+    TARGET_ADMISSION_PROBE_V1 = 0xBA
 
     @property
     def namespace(self) -> bytes:
@@ -56,6 +57,9 @@ class BrokerPurpose(Enum):
             BrokerPurpose.POPUP_ADMISSION: b"omarchy-privilege-popup-admission-v1",
             BrokerPurpose.TARGET_EXCHANGE_RESULT_V1: (
                 b"omarchy-privilege-target-exchange-result-v1"
+            ),
+            BrokerPurpose.TARGET_ADMISSION_PROBE_V1: (
+                b"omarchy-privilege-target-admission-probe-v1"
             ),
         }[self]
 
@@ -70,6 +74,7 @@ class BrokerPurpose(Enum):
             BrokerPurpose.CHALLENGE_V2: "challenge-v2",
             BrokerPurpose.POPUP_ADMISSION: "popup-admission-v1",
             BrokerPurpose.TARGET_EXCHANGE_RESULT_V1: "target-exchange-result-v1",
+            BrokerPurpose.TARGET_ADMISSION_PROBE_V1: "target-admission-probe-v1",
         }[self]
 
 
@@ -332,7 +337,10 @@ def encode_challenge(challenge: Challenge) -> bytes:
             _bytes(challenge.selected_key, "selected key"),
             _bytes(challenge.administrator_policy, "administrator policy"),
             _u32(len(invocation.argv), "argument count"),
-            *(_bytes(argument, "argument", nonempty=False) for argument in invocation.argv),
+            *(
+                _bytes(argument, "argument", nonempty=False)
+                for argument in invocation.argv
+            ),
             _bytes(invocation.executable_path, "executable path"),
             _bytes(invocation.executable_identity, "executable identity"),
             _bytes(invocation.working_directory, "working directory"),
@@ -421,9 +429,14 @@ def decode_challenge(data: bytes) -> Challenge:
 
 def numbered_argv(argv: Sequence[bytes]) -> tuple[str, ...]:
     """Render every command byte reversibly for the approval display."""
+
     def escaped(argument: bytes) -> str:
         return "".join(
-            "\\\\" if byte == 0x5C else chr(byte) if 0x20 <= byte <= 0x7E else f"\\x{byte:02x}"
+            "\\\\"
+            if byte == 0x5C
+            else chr(byte)
+            if 0x20 <= byte <= 0x7E
+            else f"\\x{byte:02x}"
             for byte in argument
         )
 
@@ -506,6 +519,12 @@ def verify_broker_record(
             raise CryptoError("native broker verifier returned trailing bytes")
     except ProtocolError as exc:
         raise CryptoError("native broker verifier returned malformed output") from exc
-    if verified_purpose is not purpose or verified_key != key.value or verified_record != record:
+    if (
+        verified_purpose is not purpose
+        or verified_key != key.value
+        or verified_record != record
+    ):
         raise CryptoError("native broker verifier returned substituted data")
-    return VerifiedBrokerRecord(record=verified_record, key=PublicKey(verified_key), purpose=verified_purpose)
+    return VerifiedBrokerRecord(
+        record=verified_record, key=PublicKey(verified_key), purpose=verified_purpose
+    )

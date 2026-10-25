@@ -43,6 +43,15 @@ from privilege_seat_wire import (
     encode_seat_freshness_challenge,
     encode_seat_observation_record,
 )
+from privilege_target_admission_probe import (
+    SignedTargetAdmissionProbe,
+    TargetAdmissionProbeError,
+    TargetAdmissionProbeRequest,
+    decode_target_admission_probe,
+    decode_target_admission_probe_request,
+    encode_target_admission_probe,
+    encode_target_admission_probe_request,
+)
 
 if TYPE_CHECKING:
     from typing import TypeGuard
@@ -79,6 +88,7 @@ class TargetExchangeOperation(IntEnum):
     ACTIVE_RESULT = 4
     SEAT_BOOT_PROOF = 5
     SEAT_OBSERVATION = 6
+    ADMISSION_PROBE = 7
 
 
 class TargetExchangeError(IntEnum):
@@ -120,6 +130,13 @@ class TargetPrepareRequest:
     attestation: OriginProof
     origin_record: bytes
     origin_signature: bytes
+
+
+@dataclass(frozen=True, slots=True)
+class TargetAdmissionProbeSuccess:
+    """A target-signed proof that the prepared request is still pre-commit."""
+
+    probe: SignedTargetAdmissionProbe
 
 
 @dataclass(frozen=True, slots=True)
@@ -267,6 +284,7 @@ type TargetExchangeRequest = (
     | TargetActiveResultRequest
     | TargetSeatBootProofRequest
     | TargetSeatObservationRequest
+    | TargetAdmissionProbeRequest
 )
 type TargetExchangeResponse = (
     TargetPrepareSuccess
@@ -275,6 +293,7 @@ type TargetExchangeResponse = (
     | TargetActiveResultSuccess
     | TargetSeatBootProofSuccess
     | TargetSeatObservationSuccess
+    | TargetAdmissionProbeSuccess
     | TargetExchangeRefusal
 )
 
@@ -882,6 +901,8 @@ def _request_operation(request: TargetExchangeRequest) -> TargetExchangeOperatio
         return TargetExchangeOperation.SEAT_BOOT_PROOF
     if isinstance(request, TargetSeatObservationRequest):
         return TargetExchangeOperation.SEAT_OBSERVATION
+    if isinstance(request, TargetAdmissionProbeRequest):
+        return TargetExchangeOperation.ADMISSION_PROBE
     if isinstance(request, TargetCancelRequest):
         return TargetExchangeOperation.CANCEL
     return TargetExchangeOperation.ACTIVE_RESULT
@@ -927,6 +948,13 @@ def encode_target_exchange_request(request: TargetExchangeRequest) -> bytes:
         contents += _seat_boot_blobs(request.proof)
     elif isinstance(request, TargetSeatObservationRequest):
         contents += _seat_observation_blobs(request.observation)
+    elif isinstance(request, TargetAdmissionProbeRequest):
+        try:
+            contents += encode_target_admission_probe_request(request)
+        except TargetAdmissionProbeError as error:
+            raise TargetExchangeProtocolError(
+                "PTXQ target admission probe is invalid"
+            ) from error
     else:
         contents += _identifier(request.request_id, label="PTX request ID", size=16)
     if len(contents) > MAX_FRAME_BYTES:
@@ -995,6 +1023,13 @@ def decode_target_exchange_request(
                 signature=_canonical_seat_signature(signature, label="SOB signature"),
             )
         )
+    elif operation is TargetExchangeOperation.ADMISSION_PROBE:
+        try:
+            request = decode_target_admission_probe_request(reader.take(64))
+        except TargetAdmissionProbeError as error:
+            raise TargetExchangeProtocolError(
+                "PTXQ target admission probe is invalid"
+            ) from error
     elif operation in {
         TargetExchangeOperation.CANCEL,
         TargetExchangeOperation.ACTIVE_RESULT,
@@ -1023,6 +1058,8 @@ def _response_operation(response: TargetExchangeResponse) -> TargetExchangeOpera
         return TargetExchangeOperation.SEAT_BOOT_PROOF
     if isinstance(response, TargetSeatObservationSuccess):
         return TargetExchangeOperation.SEAT_OBSERVATION
+    if isinstance(response, TargetAdmissionProbeSuccess):
+        return TargetExchangeOperation.ADMISSION_PROBE
     if isinstance(response, TargetCancelSuccess):
         return TargetExchangeOperation.CANCEL
     return TargetExchangeOperation.ACTIVE_RESULT
@@ -1075,6 +1112,37 @@ def _signed_result_blobs(value: SignedTargetExecutionResult) -> bytes:
     )
 
 
+def _signed_admission_probe_blobs(value: SignedTargetAdmissionProbe) -> bytes:
+    try:
+        record = encode_target_admission_probe(value.probe)
+    except TargetAdmissionProbeError as error:
+        raise TargetExchangeProtocolError(
+            "target admission proof is invalid"
+        ) from error
+    if (
+        value.record != record
+        or not value.signature
+        or len(value.signature) > MAX_FRAME_BYTES
+        or not value.signer.value
+    ):
+        raise TargetExchangeProtocolError("signed target admission proof is invalid")
+    return b"".join(
+        (
+            _blob(record, label="target admission proof", maximum=MAX_FRAME_BYTES),
+            _blob(
+                value.signature,
+                label="target admission signature",
+                maximum=MAX_FRAME_BYTES,
+            ),
+            _blob(
+                value.signer.value,
+                label="target admission signer",
+                maximum=_MAX_MACHINE_IDENTITY_BYTES,
+            ),
+        )
+    )
+
+
 def encode_target_exchange_response(response: TargetExchangeResponse) -> bytes:
     """Encode one bounded canonical PTXA response without doing any I/O."""
     operation = _response_operation(response)
@@ -1093,6 +1161,10 @@ def encode_target_exchange_response(response: TargetExchangeResponse) -> bytes:
         contents += bytes((_SUCCESS_TAG,)) + _freshness_blob(response.challenge)
     elif isinstance(response, TargetSeatObservationSuccess):
         contents += bytes((_SUCCESS_TAG,)) + _freshness_blob(response.next_challenge)
+    elif isinstance(response, TargetAdmissionProbeSuccess):
+        contents += bytes((_SUCCESS_TAG,)) + _signed_admission_probe_blobs(
+            response.probe
+        )
     elif isinstance(response, TargetCancelSuccess):
         if response.result.state.operation is not TargetExchangeOperation.CANCEL:
             raise TargetExchangeProtocolError(
@@ -1152,6 +1224,23 @@ def _read_signed_result(
     return value
 
 
+def _read_signed_admission_probe(reader: _Reader) -> SignedTargetAdmissionProbe:
+    record = reader.blob(maximum=MAX_FRAME_BYTES)
+    signature = reader.blob(maximum=MAX_FRAME_BYTES)
+    signer = PublicKey(reader.blob(maximum=_MAX_MACHINE_IDENTITY_BYTES))
+    try:
+        probe = decode_target_admission_probe(record)
+    except TargetAdmissionProbeError as error:
+        raise TargetExchangeProtocolError(
+            "PTXA target admission proof is invalid"
+        ) from error
+    value = SignedTargetAdmissionProbe(
+        probe=probe, record=record, signature=signature, signer=signer
+    )
+    _signed_admission_probe_blobs(value)
+    return value
+
+
 def _read_freshness(reader: _Reader) -> SeatFreshnessChallenge:
     record = reader.blob(maximum=_MAX_SEAT_RECORD_BYTES)
     try:
@@ -1197,6 +1286,10 @@ def decode_target_exchange_response(
         response = TargetSeatBootProofSuccess(challenge=_read_freshness(reader))
     elif tag == _SUCCESS_TAG and operation is TargetExchangeOperation.SEAT_OBSERVATION:
         response = TargetSeatObservationSuccess(next_challenge=_read_freshness(reader))
+    elif tag == _SUCCESS_TAG and operation is TargetExchangeOperation.ADMISSION_PROBE:
+        response = TargetAdmissionProbeSuccess(
+            probe=_read_signed_admission_probe(reader)
+        )
     elif tag == _SUCCESS_TAG:
         result = _read_signed_result(reader, operation)
         if operation is TargetExchangeOperation.APPROVE:
