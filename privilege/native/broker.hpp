@@ -81,6 +81,8 @@ struct RouteEnrollment final {
 struct DisplayedHardwareKeyEnrollment final {
     Bytes label;
     HardwareKeyFingerprint fingerprint;
+    // Exact decoded SSH SK public-key wire blob, enrolled by root with this fingerprint.
+    Bytes public_key;
 };
 
 struct RootPolicyConfiguration final {
@@ -117,6 +119,12 @@ class RootPolicy final {
     // The approval card uses only this enrolled label for a verified selected key.
     [[nodiscard]] auto label_for_displayed_key(const HardwareKeyFingerprint &fingerprint) const
         -> Result<Bytes>;
+    [[nodiscard]] auto public_key_for_selected(const HardwareKeyFingerprint &fingerprint) const
+        -> Result<Bytes>;
+    [[nodiscard]] auto displayed_keys() const noexcept
+        -> const std::vector<DisplayedHardwareKeyEnrollment> & {
+        return displayed_keys_;
+    }
 
   private:
     RootPolicy(BootIdentity boot_identity, ProfileId profile, PolicyGeneration policy_generation,

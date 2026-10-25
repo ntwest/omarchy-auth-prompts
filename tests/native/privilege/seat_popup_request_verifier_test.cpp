@@ -100,6 +100,7 @@ template <std::size_t Size>
                                         .value = bytes(
                                             "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"),
                                     },
+                                .public_key = {},
                             },
                             {
                                 .label = bytes("0407"),
@@ -109,6 +110,7 @@ template <std::size_t Size>
                                             bytes("SHA256:"
                                                   "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"),
                                     },
+                                .public_key = {},
                             },
                         },
                 });

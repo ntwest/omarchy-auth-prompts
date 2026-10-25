@@ -135,7 +135,33 @@ extern "C" long wrapped_syscall(long number, ...) {
     return result;
 }
 
+[[nodiscard]] auto synthetic_hardware_public_key(const unsigned char first) -> privilege::Bytes {
+    privilege::Bytes result;
+    const auto append = [&result](const privilege::ByteView field) {
+        const auto length = static_cast<std::uint32_t>(field.size());
+        result.push_back(static_cast<std::byte>(length >> 24U));
+        result.push_back(static_cast<std::byte>(length >> 16U));
+        result.push_back(static_cast<std::byte>(length >> 8U));
+        result.push_back(static_cast<std::byte>(length));
+        result.insert(result.end(), field.begin(), field.end());
+    };
+    append(bytes("sk-ssh-ed25519@openssh.com"));
+    privilege::Bytes key_bytes;
+    for (unsigned char offset{}; offset < 32U; ++offset) {
+        key_bytes.push_back(static_cast<std::byte>(first + offset));
+    }
+    append(key_bytes);
+    append(bytes("ssh:ntw"));
+    return result;
+}
+
 [[nodiscard]] auto key(const char *value) -> privilege::HardwareKeyFingerprint {
+    if (const std::string_view label{value};
+        label == "SHA256:fixture-0406" || label == "SHA256:fixture-0407") {
+        const auto blob = synthetic_hardware_public_key(label == "SHA256:fixture-0406" ? 1U : 33U);
+        return privilege::fingerprint_public_key_blob(blob).value_or(
+            privilege::HardwareKeyFingerprint{});
+    }
     return {.value = bytes(value)};
 }
 
@@ -194,8 +220,16 @@ extern "C" long wrapped_syscall(long number, ...) {
         enrollment(std::byte{0x04}),
     };
     result.displayed_keys = {
-        {.label = bytes("0406"), .fingerprint = key("SHA256:fixture-0406")},
-        {.label = bytes("0407"), .fingerprint = key("SHA256:fixture-0407")},
+        {
+            .label = bytes("0406"),
+            .fingerprint = key("SHA256:fixture-0406"),
+            .public_key = synthetic_hardware_public_key(1U),
+        },
+        {
+            .label = bytes("0407"),
+            .fingerprint = key("SHA256:fixture-0407"),
+            .public_key = synthetic_hardware_public_key(33U),
+        },
     };
     return result;
 }
@@ -333,6 +367,9 @@ extern "C" long wrapped_syscall(long number, ...) {
     const auto label_0406 = policy->label_for_displayed_key(key("SHA256:fixture-0406"));
     const auto label_0407 = policy->label_for_displayed_key(key("SHA256:fixture-0407"));
     const auto unknown_label = policy->label_for_displayed_key(key("SHA256:untrusted"));
+    const auto public_0406 = policy->public_key_for_selected(key("SHA256:fixture-0406"));
+    const auto public_0407 = policy->public_key_for_selected(key("SHA256:fixture-0407"));
+    const auto unknown_public = policy->public_key_for_selected(key("SHA256:untrusted"));
     return check(first != nullptr, "route lookup") &&
            check(missing == nullptr, "unknown route refused") &&
            check(privilege::route_enrollment_allows(*first, 1'000U, key("SHA256:fixture-0406")),
@@ -352,7 +389,12 @@ extern "C" long wrapped_syscall(long number, ...) {
                  "root policy reverses 0406") &&
            check(label_0407.has_value() && *label_0407 == bytes("0407"),
                  "root policy reverses 0407") &&
-           check(!unknown_label.has_value(), "unknown fingerprint has no display label");
+           check(!unknown_label.has_value(), "unknown fingerprint has no display label") &&
+           check(public_0406.has_value() && *public_0406 == synthetic_hardware_public_key(1U) &&
+                     public_0407.has_value() &&
+                     *public_0407 == synthetic_hardware_public_key(33U) &&
+                     !unknown_public.has_value(),
+                 "selected key resolves only to its root-enrolled public wire blob");
 }
 
 [[nodiscard]] auto policy_refuses_invalid_enrollment() -> bool {
@@ -379,6 +421,8 @@ extern "C" long wrapped_syscall(long number, ...) {
     route_mismatched_display_key.displayed_keys[0].fingerprint = key("SHA256:untrusted");
     auto route_missing_displayed_key = configuration();
     route_missing_displayed_key.routes[0].allowed_keys = {key("SHA256:fixture-0406")};
+    auto mismatched_public_key = configuration();
+    mismatched_public_key.displayed_keys[0].public_key = synthetic_hardware_public_key(33U);
     return check(!privilege::RootPolicy::create(std::move(duplicate)).has_value(),
                  "duplicate route IDs refused") &&
            check(!privilege::RootPolicy::create(std::move(excess_route_lifetime)).has_value(),
@@ -402,7 +446,9 @@ extern "C" long wrapped_syscall(long number, ...) {
                !privilege::RootPolicy::create(std::move(route_mismatched_display_key)).has_value(),
                "displayed key must be enrolled for a route") &&
            check(!privilege::RootPolicy::create(std::move(route_missing_displayed_key)).has_value(),
-                 "every route must admit both displayed keys");
+                 "every route must admit both displayed keys") &&
+           check(!privilege::RootPolicy::create(std::move(mismatched_public_key)).has_value(),
+                 "mismatched hardware public key refused");
 }
 
 [[nodiscard]] auto request_operation_is_closed() -> bool {
@@ -432,7 +478,7 @@ extern "C" long wrapped_syscall(long number, ...) {
 
 [[nodiscard]] auto policy_text() -> privilege::Bytes {
     return bytes(
-        R"json({"version":1,"boot_identity":"boot","profile":"profile-v1","policy_generation":1,"limits":{"maximum_route_seconds":600,"maximum_approval_seconds":120,"maximum_pending_jobs_per_uid":16,"maximum_active_routes_per_uid":8},"routes":[{"id":"01000000000000000000000000000000","requester":"requester-host","target":"target-host","seat":"seat-host","requester_broker":"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8g","target_broker":"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8g","seat_broker":"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8g","selected_key":"SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","allowed_keys":["SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","SHA256:BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"],"caller_uids":[1000],"administrator_uids":[1000],"route_seconds":600}],"displayed_keys":[{"label":"0406","fingerprint":"SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"},{"label":"0407","fingerprint":"SHA256:BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"}]})json");
+        R"json({"version":1,"boot_identity":"boot","profile":"profile-v1","policy_generation":1,"limits":{"maximum_route_seconds":600,"maximum_approval_seconds":120,"maximum_pending_jobs_per_uid":16,"maximum_active_routes_per_uid":8},"routes":[{"id":"01000000000000000000000000000000","requester":"requester-host","target":"target-host","seat":"seat-host","requester_broker":"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8g","target_broker":"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8g","seat_broker":"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8g","selected_key":"SHA256:NSsP0D2efcQ6gimZM7mZa71eiN8u76JkBjZZLFRZtm0","allowed_keys":["SHA256:NSsP0D2efcQ6gimZM7mZa71eiN8u76JkBjZZLFRZtm0","SHA256:GBmoDzK3NO7B87jSZsG6+XwJCo9E3SsrNkl6vsQ95WY"],"caller_uids":[1000],"administrator_uids":[1000],"route_seconds":600}],"displayed_keys":[{"label":"0406","fingerprint":"SHA256:NSsP0D2efcQ6gimZM7mZa71eiN8u76JkBjZZLFRZtm0","public_key":"sk-ssh-ed25519@openssh.com AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAAAAIAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8gAAAAB3NzaDpudHc="},{"label":"0407","fingerprint":"SHA256:GBmoDzK3NO7B87jSZsG6+XwJCo9E3SsrNkl6vsQ95WY","public_key":"sk-ssh-ed25519@openssh.com AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAAAAICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj9AAAAAB3NzaDpudHc="}]})json");
 }
 
 [[nodiscard]] auto binary_identity_policy_text() -> privilege::Bytes {
@@ -673,7 +719,7 @@ extern "C" long wrapped_syscall(long number, ...) {
     const auto malformed_broker = privilege::parse_root_policy_document(malformed_broker_key);
     auto malformed_displayed_fingerprint = binary_identity_policy_text();
     const privilege::Bytes first_displayed_fingerprint =
-        bytes("SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA");
+        bytes("SHA256:NSsP0D2efcQ6gimZM7mZa71eiN8u76JkBjZZLFRZtm0");
     const auto displayed_fingerprint_position =
         std::ranges::search(malformed_displayed_fingerprint, first_displayed_fingerprint);
     if (displayed_fingerprint_position.begin() != malformed_displayed_fingerprint.end()) {
@@ -681,6 +727,41 @@ extern "C" long wrapped_syscall(long number, ...) {
     }
     const auto malformed_displayed_key =
         privilege::parse_root_policy_document(malformed_displayed_fingerprint);
+    auto malformed_hardware_public_key = binary_identity_policy_text();
+    const privilege::Bytes first_public_key =
+        bytes("AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAAAAIAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwd"
+              "Hh8gAAAAB3NzaDpudHc=");
+    const auto public_key_position =
+        std::ranges::search(malformed_hardware_public_key, first_public_key);
+    if (public_key_position.begin() != malformed_hardware_public_key.end()) {
+        *public_key_position.begin() = std::byte{'!'};
+    }
+    const auto malformed_public_key =
+        privilege::parse_root_policy_document(malformed_hardware_public_key);
+    const privilege::Bytes second_public_key =
+        bytes("AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAAAAICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9"
+              "Pj9AAAAAB3NzaDpudHc=");
+    auto mismatched_hardware_public_key = binary_identity_policy_text();
+    const auto mismatch_position =
+        std::ranges::search(mismatched_hardware_public_key, first_public_key);
+    if (mismatch_position.begin() != mismatched_hardware_public_key.end()) {
+        std::ranges::copy(second_public_key, mismatch_position.begin());
+    }
+    const auto mismatched_public_key =
+        privilege::parse_root_policy_document(mismatched_hardware_public_key);
+    auto missing_hardware_public_key = binary_identity_policy_text();
+    const privilege::Bytes first_public_field = bytes(
+        R"(,"public_key":"sk-ssh-ed25519@openssh.com AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAAAAIAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8gAAAAB3NzaDpudHc=")");
+    const auto missing_field_position =
+        std::ranges::search(missing_hardware_public_key, first_public_field);
+    const bool found_missing_field =
+        missing_field_position.begin() != missing_hardware_public_key.end();
+    if (found_missing_field) {
+        missing_hardware_public_key.erase(missing_field_position.begin(),
+                                          missing_field_position.end());
+    }
+    const auto missing_public_key =
+        privilege::parse_root_policy_document(missing_hardware_public_key);
     auto duplicate_displayed_label = binary_identity_policy_text();
     const privilege::Bytes second_label = bytes(R"("label":"0407")");
     const auto second_label_position = std::ranges::search(duplicate_displayed_label, second_label);
@@ -691,7 +772,7 @@ extern "C" long wrapped_syscall(long number, ...) {
         privilege::parse_root_policy_document(duplicate_displayed_label);
     auto unmapped_route_key = binary_identity_policy_text();
     const privilege::Bytes second_route_key =
-        bytes("SHA256:BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB");
+        bytes("SHA256:GBmoDzK3NO7B87jSZsG6+XwJCo9E3SsrNkl6vsQ95WY");
     const auto second_route_key_position =
         std::ranges::search(unmapped_route_key, second_route_key);
     if (second_route_key_position.begin() != unmapped_route_key.end()) {
@@ -716,13 +797,21 @@ extern "C" long wrapped_syscall(long number, ...) {
     std::filesystem::remove(fixture, remove_error);
     const privilege::RouteEnrollment *const parsed_route =
         parsed.has_value() ? parsed->find_route(route_id(std::byte{0x01})) : nullptr;
-    return check(parsed.has_value(), "explicit enrolled policy parses") &&
+    return check(public_key_position.begin() != malformed_hardware_public_key.end() &&
+                     mismatch_position.begin() != mismatched_hardware_public_key.end() &&
+                     found_missing_field,
+                 "hardware public key mutation fixtures locate their fields") &&
+           check(parsed.has_value(), "explicit enrolled policy parses") &&
            check(parsed_route != nullptr &&
                      parsed_route->target_broker.pinned_key == broker_identity(1U).pinned_key,
                  "broker public key is decoded to the helper wire blob") &&
            check(!malformed_broker.has_value(), "broker label or malformed base64 is refused") &&
            check(!malformed_displayed_key.has_value(),
                  "displayed key fingerprint grammar is enforced") &&
+           check(!malformed_public_key.has_value(), "malformed hardware public key is refused") &&
+           check(!mismatched_public_key.has_value(),
+                 "hardware public key must match enrolled fingerprint") &&
+           check(!missing_public_key.has_value(), "hardware public key must be enrolled") &&
            check(!duplicate_displayed.has_value(), "duplicate displayed key label is refused") &&
            check(!unmapped_route.has_value(), "every route key has a displayed-key enrollment") &&
            check(!duplicate.has_value(), "duplicate policy field refused") &&

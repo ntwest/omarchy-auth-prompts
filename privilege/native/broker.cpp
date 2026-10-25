@@ -6,6 +6,8 @@
 #include "scope.hpp"
 #include "types.hpp"
 
+#include <openssl/evp.h>
+
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -76,6 +78,41 @@ constexpr UserId version_one_requester_uid{1000U};
 
 [[nodiscard]] auto valid_key(const HardwareKeyFingerprint &key) noexcept -> bool {
     return nonempty(key.value);
+}
+
+[[nodiscard]] auto valid_hardware_public_key(const ByteView wire) -> bool {
+    if (wire.size() < 4U * 3U + 26U + 32U + 7U || wire.size() > 512U) {
+        return false;
+    }
+    std::size_t offset{};
+    const auto next_field = [&wire, &offset] -> std::optional<ByteView> {
+        if (wire.size() - offset < 4U) {
+            return std::nullopt;
+        }
+        std::uint32_t length{};
+        for (unsigned int index{}; index < 4U; ++index) {
+            length = (length << 8U) | std::to_integer<std::uint8_t>(wire[offset++]);
+        }
+        if (length > wire.size() - offset) {
+            return std::nullopt;
+        }
+        const ByteView field = wire.subspan(offset, length);
+        offset += length;
+        return field;
+    };
+    const auto type = next_field();
+    const auto key = type.has_value() ? next_field() : std::nullopt;
+    const auto application = key.has_value() ? next_field() : std::nullopt;
+    const auto matches = [](const ByteView field, const std::string_view expected) {
+        return field.size() == expected.size() &&
+               std::ranges::equal(field, expected, [](const std::byte left, const char right) {
+                   return std::to_integer<unsigned char>(left) == static_cast<unsigned char>(right);
+               });
+    };
+    return type.has_value() && key.has_value() && application.has_value() &&
+           matches(*type, "sk-ssh-ed25519@openssh.com") && key->size() == 32U &&
+           std::ranges::any_of(*key, [](const std::byte byte) { return byte != std::byte{}; }) &&
+           matches(*application, "ssh:ntw") && offset == wire.size();
 }
 
 [[nodiscard]] auto valid_displayed_key_label(const ByteView label) noexcept -> bool {
@@ -171,6 +208,9 @@ displayed_keys_are_valid(const std::vector<DisplayedHardwareKeyEnrollment> &disp
     const bool entries_valid = std::ranges::all_of(
         displayed, [&displayed, &routes](const DisplayedHardwareKeyEnrollment &entry) {
             return valid_displayed_key_label(entry.label) && valid_key(entry.fingerprint) &&
+                   (entry.public_key.empty() ||
+                    (valid_hardware_public_key(entry.public_key) &&
+                     public_key_matches_fingerprint(entry.public_key, entry.fingerprint))) &&
                    displayed_key_is_used_by_a_route(entry, routes) &&
                    std::ranges::count_if(
                        displayed, [&entry](const DisplayedHardwareKeyEnrollment &other) {
@@ -452,6 +492,47 @@ auto only_fields(const JsonObject &object, const std::initializer_list<std::stri
                                            : Result<Bytes>{std::unexpected{Error::invalid_input}};
 }
 
+[[nodiscard]] auto required_hardware_public_key(const JsonObject &object,
+                                                const std::string_view name) -> Result<Bytes> {
+    constexpr std::string_view prefix{"sk-ssh-ed25519@openssh.com "};
+    const JsonValue *const value = member(object, name);
+    const std::string *const text = value == nullptr ? nullptr : as_string(*value);
+    if (text == nullptr || !text->starts_with(prefix)) {
+        return std::unexpected{Error::invalid_input};
+    }
+    const std::string_view encoded{text->data() + prefix.size(), text->size() - prefix.size()};
+    if (encoded.empty() || encoded.size() > 1'024U || encoded.size() % 4U != 0U) {
+        return std::unexpected{Error::invalid_input};
+    }
+    std::vector<unsigned char> input;
+    input.reserve(encoded.size());
+    for (const char character : encoded) {
+        input.push_back(static_cast<unsigned char>(character));
+    }
+    std::vector<unsigned char> decoded(encoded.size() * 3U / 4U);
+    const int length =
+        EVP_DecodeBlock(decoded.data(), input.data(), static_cast<int>(input.size()));
+    const std::size_t padding = encoded.ends_with("==") ? 2U : encoded.ends_with('=') ? 1U : 0U;
+    if (std::cmp_less(length, padding)) {
+        return std::unexpected{Error::invalid_input};
+    }
+    decoded.resize(static_cast<std::size_t>(length) - padding);
+    std::vector<unsigned char> canonical(4U * ((decoded.size() + 2U) / 3U) + 1U);
+    const int canonical_length =
+        EVP_EncodeBlock(canonical.data(), decoded.data(), static_cast<int>(decoded.size()));
+    if (std::cmp_not_equal(canonical_length, input.size()) ||
+        !std::ranges::equal(input, std::span{canonical.data(), input.size()})) {
+        return std::unexpected{Error::invalid_input};
+    }
+    Bytes wire;
+    wire.reserve(decoded.size());
+    for (const unsigned char byte : decoded) {
+        wire.push_back(static_cast<std::byte>(byte));
+    }
+    return valid_hardware_public_key(wire) ? Result<Bytes>{std::move(wire)}
+                                           : Result<Bytes>{std::unexpected{Error::invalid_input}};
+}
+
 [[nodiscard]] auto required_number(const JsonObject &object, const std::string_view name)
     -> Result<std::uint64_t> {
     const JsonValue *const value = member(object, name);
@@ -564,16 +645,20 @@ auto only_fields(const JsonObject &object, const std::initializer_list<std::stri
     result.reserve(values.size());
     for (const JsonValue &value : values) {
         const JsonObject *const displayed_key = as_object(value);
-        if (displayed_key == nullptr || !only_fields(*displayed_key, {"label", "fingerprint"})) {
+        if (displayed_key == nullptr ||
+            !only_fields(*displayed_key, {"label", "fingerprint", "public_key"})) {
             return std::unexpected{Error::invalid_input};
         }
         const auto label = required_string(*displayed_key, "label");
         const auto fingerprint = required_string(*displayed_key, "fingerprint");
-        if (!label.has_value() || !fingerprint.has_value() ||
-            !valid_fingerprint_text(*fingerprint)) {
+        const auto public_key = required_hardware_public_key(*displayed_key, "public_key");
+        if (!label.has_value() || !fingerprint.has_value() || !public_key.has_value() ||
+            !valid_fingerprint_text(*fingerprint) ||
+            !public_key_matches_fingerprint(*public_key, {.value = *fingerprint})) {
             return std::unexpected{Error::invalid_input};
         }
-        result.push_back({.label = *label, .fingerprint = {.value = *fingerprint}});
+        result.push_back(
+            {.label = *label, .fingerprint = {.value = *fingerprint}, .public_key = *public_key});
     }
     return result;
 }
@@ -1244,6 +1329,18 @@ auto RootPolicy::label_for_displayed_key(const HardwareKeyFingerprint &fingerpri
         return std::unexpected{Error::denied};
     }
     return found->label;
+}
+
+auto RootPolicy::public_key_for_selected(const HardwareKeyFingerprint &fingerprint) const
+    -> Result<Bytes> {
+    const auto found = std::ranges::find_if(
+        displayed_keys_, [&fingerprint](const DisplayedHardwareKeyEnrollment &entry) {
+            return entry.fingerprint.value == fingerprint.value;
+        });
+    return found != displayed_keys_.end() && valid_hardware_public_key(found->public_key) &&
+                   public_key_matches_fingerprint(found->public_key, fingerprint)
+               ? Result<Bytes>{found->public_key}
+               : Result<Bytes>{std::unexpected{Error::denied}};
 }
 
 auto request_payload_matches_operation(const Request &request) noexcept -> bool {

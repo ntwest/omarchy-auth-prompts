@@ -327,7 +327,15 @@ class BoundSocketPath final {
            a.maximum_pending_jobs_per_uid == b.maximum_pending_jobs_per_uid &&
            a.maximum_active_routes_per_uid == b.maximum_active_routes_per_uid &&
            left.routes().size() == right.routes().size() &&
-           std::ranges::equal(left.routes(), right.routes(), same_route);
+           std::ranges::equal(left.routes(), right.routes(), same_route) &&
+           left.displayed_keys().size() == right.displayed_keys().size() &&
+           std::ranges::equal(left.displayed_keys(), right.displayed_keys(),
+                              [](const DisplayedHardwareKeyEnrollment &a,
+                                 const DisplayedHardwareKeyEnrollment &b) {
+                                  return a.label == b.label &&
+                                         a.fingerprint.value == b.fingerprint.value &&
+                                         a.public_key == b.public_key;
+                              });
 }
 
 [[nodiscard]] auto policy_matches_authority(const RootPolicy &policy,

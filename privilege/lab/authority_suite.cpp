@@ -45,6 +45,7 @@
 #include <iterator>
 #include <limits>
 #include <memory>
+#include <openssl/evp.h>
 #include <optional>
 #include <sched.h>
 #include <span>
@@ -1554,13 +1555,42 @@ auto guest_requester_broker() -> privilege::MachineIdentity {
     return result;
 }
 
-[[nodiscard]] auto alternate_guest_key(const privilege::HardwareKeyFingerprint &selected)
-    -> privilege::HardwareKeyFingerprint {
-    const auto candidate = bytes(std::string{"SHA256:"} + std::string(43U, 'B'));
-    return {
-        .value = selected.value == candidate ? bytes(std::string{"SHA256:"} + std::string(43U, 'C'))
-                                             : candidate,
-    };
+[[nodiscard]] auto admission_public_blob() -> std::optional<privilege::Bytes> {
+    std::ifstream input{"/var/lib/omarchy-privilege-lab/crypto/public-key.blob", std::ios::binary};
+    const std::string value{std::istreambuf_iterator<char>{input},
+                            std::istreambuf_iterator<char>{}};
+    return input.is_open() && !value.empty() && value.size() <= 512U
+               ? std::optional<privilege::Bytes>{bytes(value)}
+               : std::nullopt;
+}
+
+[[nodiscard]] auto alternate_guest_public_blob(const privilege::ByteView primary)
+    -> privilege::Bytes {
+    privilege::Bytes alternate{primary.begin(), primary.end()};
+    constexpr std::size_t first_key_byte = 4U + 26U + 4U;
+    if (alternate.size() > first_key_byte) {
+        alternate[first_key_byte] ^= std::byte{0x40};
+    }
+    return alternate;
+}
+
+[[nodiscard]] auto printable_hardware_public_key(const privilege::ByteView wire)
+    -> std::optional<std::string> {
+    if (wire.empty() || wire.size() > 512U) {
+        return std::nullopt;
+    }
+    std::vector<unsigned char> input;
+    input.reserve(wire.size());
+    for (const std::byte value : wire) {
+        input.push_back(std::to_integer<unsigned char>(value));
+    }
+    std::vector<unsigned char> encoded(4U * ((input.size() + 2U) / 3U) + 1U);
+    const int length =
+        EVP_EncodeBlock(encoded.data(), input.data(), static_cast<int>(input.size()));
+    if (length <= 0) {
+        return std::nullopt;
+    }
+    return "sk-ssh-ed25519@openssh.com " + std::string{encoded.begin(), encoded.begin() + length};
 }
 
 auto broker_policy(const privilege::AuthorityInstance &instance,
@@ -1581,7 +1611,19 @@ auto broker_policy(const privilege::AuthorityInstance &instance,
     if (routes.empty()) {
         return std::unexpected{privilege::Error::invalid_input};
     }
-    const auto alternate = alternate_guest_key(routes.front().selected_key);
+    const auto primary = admission_public_blob();
+    if (!primary.has_value()) {
+        return std::unexpected{privilege::Error::denied};
+    }
+    const auto selected = privilege::fingerprint_public_key_blob(*primary);
+    if (!selected.has_value() || selected->value != routes.front().selected_key.value) {
+        return std::unexpected{privilege::Error::denied};
+    }
+    const auto alternate_public = alternate_guest_public_blob(*primary);
+    const auto alternate = privilege::fingerprint_public_key_blob(alternate_public);
+    if (!alternate.has_value()) {
+        return std::unexpected{alternate.error()};
+    }
     std::vector<privilege::RouteEnrollment> enrollments;
     enrollments.reserve(routes.size());
     for (const privilege::Route &route : routes) {
@@ -1590,7 +1632,7 @@ auto broker_policy(const privilege::AuthorityInstance &instance,
             .requester_broker = broker_identity,
             .target_broker = broker_identity,
             .seat_broker = broker_identity,
-            .allowed_keys = {route.selected_key, alternate},
+            .allowed_keys = {route.selected_key, *alternate},
             .caller_uids = {1000U},
             .administrator_uids = {0U, 1000U},
         });
@@ -1603,8 +1645,16 @@ auto broker_policy(const privilege::AuthorityInstance &instance,
         .routes = std::move(enrollments),
         .displayed_keys =
             {
-                {.label = bytes("0406"), .fingerprint = routes.front().selected_key},
-                {.label = bytes("0407"), .fingerprint = alternate},
+                {
+                    .label = bytes("0406"),
+                    .fingerprint = routes.front().selected_key,
+                    .public_key = *primary,
+                },
+                {
+                    .label = bytes("0407"),
+                    .fingerprint = *alternate,
+                    .public_key = alternate_public,
+                },
             },
     });
 }
@@ -2353,7 +2403,21 @@ auto v2_onward_lifecycle(privilege::Launcher &launcher,
     if (broker_identity.pinned_key.size() != 51U || routes.empty()) {
         return false;
     }
-    const auto alternate = alternate_guest_key(routes.front().selected_key);
+    const auto primary = admission_public_blob();
+    if (!primary.has_value()) {
+        return false;
+    }
+    const auto selected = privilege::fingerprint_public_key_blob(*primary);
+    if (!selected.has_value() || selected->value != routes.front().selected_key.value) {
+        return false;
+    }
+    const auto alternate_public = alternate_guest_public_blob(*primary);
+    const auto alternate = privilege::fingerprint_public_key_blob(alternate_public);
+    const auto primary_line = printable_hardware_public_key(*primary);
+    const auto alternate_line = printable_hardware_public_key(alternate_public);
+    if (!alternate.has_value() || !primary_line.has_value() || !alternate_line.has_value()) {
+        return false;
+    }
     std::string broker_key{"ssh-ed25519 "};
     broker_key.reserve(broker_key.size() + 68U);
     for (std::size_t index{}; index < broker_identity.pinned_key.size(); index += 3U) {
@@ -2380,8 +2444,9 @@ auto v2_onward_lifecycle(privilege::Launcher &launcher,
         << R"json(,"limits":{"maximum_route_seconds":86400,"maximum_approval_seconds":600,"maximum_pending_jobs_per_uid":)json"
         << pending_limit
         << R"json(,"maximum_active_routes_per_uid":8},"displayed_keys":[{"label":"0406","fingerprint":")json"
-        << wire_text(routes.front().selected_key.value)
-        << R"json("},{"label":"0407","fingerprint":")json" << wire_text(alternate.value)
+        << wire_text(routes.front().selected_key.value) << R"json(","public_key":")json"
+        << *primary_line << R"json("},{"label":"0407","fingerprint":")json"
+        << wire_text(alternate->value) << R"json(","public_key":")json" << *alternate_line
         << R"json("}],"routes":[)json";
     for (std::size_t index{}; index < routes.size(); ++index) {
         const privilege::Route &route = routes[index];
@@ -2392,7 +2457,8 @@ auto v2_onward_lifecycle(privilege::Launcher &launcher,
             << broker_key << R"json(","target_broker":")json" << broker_key
             << R"json(","seat_broker":")json" << broker_key << R"json(","selected_key":")json"
             << wire_text(route.selected_key.value) << R"json(","allowed_keys":[")json"
-            << wire_text(route.selected_key.value) << R"json(",")json" << wire_text(alternate.value)
+            << wire_text(route.selected_key.value) << R"json(",")json"
+            << wire_text(alternate->value)
             << R"json("],"caller_uids":[1000],"administrator_uids":[0,1000],"route_seconds":600})json";
     }
     output << R"json(]})json" << '\n';
@@ -3702,6 +3768,69 @@ broker_requester_proof_rpc_matrix(const privilege::AuthorityInstance &instance,
                  "broker_requester_proof_rpc_invalid_policy_refused_before_submission");
 }
 
+[[nodiscard]] auto replace_policy_text(std::string &value, const std::string_view old_text,
+                                       const std::string_view new_text) -> std::size_t {
+    std::size_t count{};
+    std::size_t offset{};
+    while ((offset = value.find(old_text, offset)) != std::string::npos) {
+        value.replace(offset, old_text.size(), new_text);
+        offset += new_text.size();
+        ++count;
+    }
+    return count;
+}
+
+[[nodiscard]] auto
+public_key_drift_refused_at_admission(const privilege::BrokerSocketEndpoint &endpoint,
+                                      const privilege::RootPolicy &policy,
+                                      const privilege::AuthorityInstance &instance,
+                                      const privilege::BrokerRuntimePaths &paths) -> bool {
+    std::ifstream input{paths.policy, std::ios::binary};
+    const std::string original{std::istreambuf_iterator<char>{input},
+                               std::istreambuf_iterator<char>{}};
+    if (!input.is_open() || policy.displayed_keys().size() != 2U) {
+        return false;
+    }
+    const auto &enrolled = policy.displayed_keys()[1];
+    auto changed_blob = enrolled.public_key;
+    constexpr std::size_t second_key_byte = 4U + 26U + 4U + 1U;
+    if (changed_blob.size() <= second_key_byte) {
+        return false;
+    }
+    changed_blob[second_key_byte] ^= std::byte{0x20};
+    const auto old_line = printable_hardware_public_key(enrolled.public_key);
+    const auto new_line = printable_hardware_public_key(changed_blob);
+    const auto new_fingerprint = privilege::fingerprint_public_key_blob(changed_blob);
+    if (!old_line.has_value() || !new_line.has_value() || !new_fingerprint.has_value()) {
+        return false;
+    }
+    std::string changed = original;
+    const auto line_replacements = replace_policy_text(changed, *old_line, *new_line);
+    const auto fingerprint_replacements = replace_policy_text(
+        changed, wire_text(enrolled.fingerprint.value), wire_text(new_fingerprint->value));
+    if (line_replacements != 1U || fingerprint_replacements < 2U) {
+        return false;
+    }
+    {
+        std::ofstream output{paths.policy, std::ios::trunc};
+        output << changed;
+        if (!output.good()) {
+            return false;
+        }
+    }
+    const auto changed_enrollment = privilege::RootPolicy::load_root_owned(paths.policy);
+    const auto refused =
+        privilege::BrokerStatusServer::create_with_routes(endpoint, policy, instance, paths);
+    {
+        std::ofstream output{paths.policy, std::ios::trunc};
+        output << original;
+        if (!output.good()) {
+            return false;
+        }
+    }
+    return changed_enrollment.has_value() && !refused.has_value();
+}
+
 [[nodiscard]] auto broker_route_rpc_matrix(const privilege::AuthorityInstance &instance,
                                            const privilege::Route &route,
                                            const std::filesystem::path &administrator_enrollment)
@@ -3727,6 +3856,13 @@ broker_requester_proof_rpc_matrix(const privilege::AuthorityInstance &instance,
         .group = wheel->gr_gid,
         .mode = 0660U,
     };
+    const bool public_key_drift_refused = public_key_drift_refused_at_admission(
+        endpoint, *policy, instance,
+        {
+            .policy = policy_path,
+            .outcomes = outcomes_path,
+            .administrator_enrollment = administrator_enrollment,
+        });
     struct stat existing_socket{};
     const int lookup_socket = ::lstat(endpoint.path.c_str(), &existing_socket);
     if ((lookup_socket == 0 && !rpc_takeover_fake_socket(endpoint)) ||
@@ -3808,6 +3944,8 @@ broker_requester_proof_rpc_matrix(const privilege::AuthorityInstance &instance,
     (void)::rmdir(socket_directory);
     const bool completed = served && child_exited;
     return check(completed, "broker_route_rpc_open_launch_and_close") &&
+           check(public_key_drift_refused,
+                 "broker_route_rpc_changed_enrolled_public_key_refused_at_admission") &&
            check(completed, "broker_route_rpc_policy_drift_refuses_launch") &&
            check(completed && maintenance_entered, "broker_route_rpc_maintenance_closes_scope") &&
            check(completed, "broker_route_rpc_status_unknown_and_prepare_unavailable") &&
