@@ -94,6 +94,7 @@ PRODUCTION_ARTIFACT_PATHS: Final = {
     "privilege_enrollment": "user/lib/privilege_enrollment.py",
     "privilege_install": "user/lib/privilege_install.py",
     "privilege_local_channel": "user/lib/privilege_local_channel.py",
+    "privilege_origin_relay_client": "user/lib/privilege_origin_relay_client.py",
     "privilege_origin_v2": "user/lib/privilege_origin_v2.py",
     "privilege_origin_wire": "user/lib/privilege_origin_wire.py",
     "privilege_pin": "user/lib/privilege_pin.py",
