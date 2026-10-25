@@ -121,6 +121,8 @@ PRODUCTION_ARTIFACT_PATHS: Final = {
     "privilege_scoped_relay": "user/lib/privilege_scoped_relay.py",
     "privilege_scoped_relay_client": "user/lib/privilege_scoped_relay_client.py",
     "privilege_seat": "user/lib/privilege_seat.py",
+    "privilege_seat_admission_client": "user/lib/privilege_seat_admission_client.py",
+    "privilege_seat_admission_wire": "user/lib/privilege_seat_admission_wire.py",
     "privilege_seat_wire": "user/lib/privilege_seat_wire.py",
     "privilege_seat_v2": "user/lib/privilege_seat_v2.py",
     "privilege_ssh": "user/lib/privilege_ssh.py",
@@ -738,9 +740,7 @@ def require_reviewed_activation_bundle(bundle: Path) -> None:
     directory = _open_activation_directory(bundle, required_uid)
     try:
         manifest = _json_bytes(
-            _read_activation_regular(
-                directory, "manifest.json", required_uid
-            ),
+            _read_activation_regular(directory, "manifest.json", required_uid),
             "manifest.json",
         )
         required_fields = frozenset(
@@ -765,12 +765,8 @@ def require_reviewed_activation_bundle(bundle: Path) -> None:
             )
         artifacts = _activation_artifacts(manifest["artifacts"])
         _keys(manifest["selected_keys"])
-        validate_activation_bundle_tree(
-            directory, artifacts, required_uid
-        )
-        _verify_activation_artifacts(
-            directory, artifacts, required_uid
-        )
+        validate_activation_bundle_tree(directory, artifacts, required_uid)
+        _verify_activation_artifacts(directory, artifacts, required_uid)
     finally:
         os.close(directory)
     raise PrivilegeLifecycleUnavailable(
