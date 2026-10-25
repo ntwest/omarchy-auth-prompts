@@ -3,6 +3,7 @@
 #include "broker.hpp"
 #include "protocol.hpp"
 #include "seat_popup_service.hpp"
+#include "target_exchange_wire.hpp"
 #include "types.hpp"
 
 #include <algorithm>
@@ -351,21 +352,24 @@ auto terminate_and_reap(const ChildProcessId child, HelperReaper::Reservation &r
 
 static_assert(wire_purpose(SignedPurpose::origin) == std::byte{2});
 static_assert(wire_purpose(SignedPurpose::challenge_v2) == std::byte{6});
+constexpr auto target_admission_probe_signature_purpose = std::byte{
+    std::to_underlying(TargetExchangeResultSignaturePurpose::target_admission_probe_v1),
+};
 
 [[nodiscard]] auto response_matches(const ByteView response, const ByteView key,
-                                    const ByteView record, const SignedPurpose purpose) -> bool {
+                                    const ByteView record, const std::byte purpose) -> bool {
     constexpr std::array<std::byte, 6U> prefix{
         std::byte{'P'}, std::byte{'V'}, std::byte{'F'}, std::byte{'Y'}, std::byte{1}, std::byte{},
     };
     const std::array<std::byte, 6U> expected{
-        prefix[0], prefix[1], prefix[2], prefix[3], prefix[4], wire_purpose(purpose),
+        prefix[0], prefix[1], prefix[2], prefix[3], prefix[4], purpose,
     };
     if (response.size() < prefix.size() ||
         !std::ranges::equal(response.first(prefix.size()), expected)) {
         return false;
     }
     std::size_t cursor = prefix.size();
-    const auto field_matches = [&response, &cursor](const ByteView expected) -> bool {
+    const auto field_matches = [&response, &cursor](const ByteView field) -> bool {
         if (response.size() - cursor < sizeof(std::uint32_t)) {
             return false;
         }
@@ -373,10 +377,10 @@ static_assert(wire_purpose(SignedPurpose::challenge_v2) == std::byte{6});
         for (unsigned int index{}; index < sizeof(length); ++index) {
             length = (length << 8U) | std::to_integer<std::uint8_t>(response[cursor++]);
         }
-        if (length != expected.size() || response.size() - cursor < length) {
+        if (length != field.size() || response.size() - cursor < length) {
             return false;
         }
-        const bool matches = std::ranges::equal(response.subspan(cursor, length), expected);
+        const bool matches = std::ranges::equal(response.subspan(cursor, length), field);
         cursor += length;
         return matches;
     };
@@ -385,14 +389,14 @@ static_assert(wire_purpose(SignedPurpose::challenge_v2) == std::byte{6});
 
 [[nodiscard]] auto verify_with_helper(const MachineIdentity &identity, const ByteView record,
                                       const ByteView signature, const char *const purpose,
-                                      const SignedPurpose signed_purpose) -> Result<void> {
+                                      const std::byte signed_purpose) -> Result<void> {
     if (::geteuid() != 0 || !secure_root_verifier() || identity.pinned_key.empty() ||
         record.empty() || signature.empty() || signature.size() > Limits::maximum_frame_bytes) {
         return std::unexpected{Error::denied};
     }
     Bytes request{
         std::byte{'P'}, std::byte{'V'}, std::byte{'R'},
-        std::byte{'Q'}, std::byte{1},   wire_purpose(signed_purpose),
+        std::byte{'Q'}, std::byte{1},   signed_purpose,
     };
     if (!append_field(request, identity.pinned_key) || !append_field(request, record) ||
         !append_field(request, signature)) {
@@ -467,12 +471,20 @@ class FixedPopupSignedRecordVerifier final : public PopupSignedRecordVerifier {
                                                const ByteView signature) const
         -> Result<void> override {
         return verify_with_helper(identity, record, signature, "challenge-v2",
-                                  SignedPurpose::challenge_v2);
+                                  wire_purpose(SignedPurpose::challenge_v2));
     }
     [[nodiscard]] auto verify_origin_proof(const MachineIdentity &identity, const ByteView record,
                                            const ByteView signature) const
         -> Result<void> override {
-        return verify_with_helper(identity, record, signature, "origin", SignedPurpose::origin);
+        return verify_with_helper(identity, record, signature, "origin",
+                                  wire_purpose(SignedPurpose::origin));
+    }
+    [[nodiscard]] auto verify_target_admission_probe(const MachineIdentity &identity,
+                                                     const ByteView record,
+                                                     const ByteView signature) const
+        -> Result<void> override {
+        return verify_with_helper(identity, record, signature, "target-admission-probe-v1",
+                                  target_admission_probe_signature_purpose);
     }
 };
 
@@ -528,19 +540,73 @@ class SystemPopupAccountResolver final : public PopupAccountResolver {
            route_allows(route, challenge.selected_key);
 }
 
+[[nodiscard]] auto retained_begin_is_valid(const RootPolicy &policy,
+                                           const RootRetainedPopupBegin &begin,
+                                           const PopupSignedRecordVerifier &signature_verifier)
+    -> Result<ChallengeV2> {
+    const RouteEnrollment *const route = policy.find_route(begin.route_id);
+    const auto challenge = decode_challenge_v2(begin.target_challenge_record);
+    const auto origin =
+        decode_origin_attestation_record(begin.origin_proof_record, begin.origin_proof_signature);
+    const SeatPopupAdmissionRequest request{
+        .route_id = begin.route_id,
+        .target_challenge_record = begin.target_challenge_record,
+        .target_challenge_signature = begin.target_challenge_signature,
+        .origin_proof_record = begin.origin_proof_record,
+        .origin_proof_signature = begin.origin_proof_signature,
+    };
+    if (route == nullptr || !challenge.has_value() || !origin.has_value() ||
+        !nonzero(begin.seat_nonce.value) || begin.receipt_at < std::chrono::nanoseconds{} ||
+        begin.target_challenge_signature.empty() ||
+        begin.target_challenge_signature.size() > Limits::maximum_frame_bytes ||
+        !challenge_matches(policy, *route, request, *challenge)) {
+        return std::unexpected{Error::denied};
+    }
+    const auto canonical_challenge = encode_challenge_v2(*challenge);
+    const auto canonical_origin = encode_origin_attestation_record(*origin);
+    const auto binding =
+        origin_proof_binding_digest(begin.origin_proof_record, begin.origin_proof_signature);
+    const auto invocation = invocation_digest(challenge->invocation);
+    if (!canonical_challenge.has_value() || *canonical_challenge != begin.target_challenge_record ||
+        !canonical_origin.has_value() || *canonical_origin != begin.origin_proof_record ||
+        !binding.has_value() || !invocation.has_value() ||
+        challenge->origin_proof_binding.value != binding->value ||
+        origin->route_id.value != challenge->route_id.value ||
+        origin->request_id.value != challenge->request_id.value ||
+        origin->target_nonce.value != challenge->target_nonce.value ||
+        origin->requester_caller.uid != challenge->attested_original_caller.uid ||
+        origin->requester_caller.pid != challenge->attested_original_caller.pid ||
+        origin->requester_caller.start_identity !=
+            challenge->attested_original_caller.start_identity ||
+        origin->requester_broker.pinned_key != route->requester_broker.pinned_key ||
+        origin->invocation_digest.value != invocation->value) {
+        return std::unexpected{Error::denied};
+    }
+    const auto target_verified = signature_verifier.verify_target_challenge(
+        route->target_broker, begin.target_challenge_record, begin.target_challenge_signature);
+    const auto origin_verified = signature_verifier.verify_origin_proof(
+        route->requester_broker, begin.origin_proof_record, begin.origin_proof_signature);
+    if (!target_verified.has_value() || !origin_verified.has_value()) {
+        return std::unexpected{Error::denied};
+    }
+    return *challenge;
+}
+
+[[nodiscard]] auto deadline_after(const std::chrono::nanoseconds receipt,
+                                  const std::chrono::nanoseconds lifetime)
+    -> Result<std::chrono::nanoseconds> {
+    if (receipt < std::chrono::nanoseconds{} || lifetime <= std::chrono::nanoseconds{} ||
+        receipt > std::chrono::nanoseconds::max() - lifetime) {
+        return std::unexpected{Error::expired};
+    }
+    return receipt + lifetime;
+}
+
 } // namespace
 
-RootSeatPopupRequestVerifier::RootSeatPopupRequestVerifier(
-    std::shared_ptr<const RootPolicy> policy, SeatPopupTrustedTargetSession target_session,
-    std::unique_ptr<PopupSignedRecordVerifier> signature_verifier,
-    std::unique_ptr<PopupAccountResolver> account_resolver) noexcept
-    : policy_{std::move(policy)}, target_session_{std::move(target_session)},
-      signature_verifier_{std::move(signature_verifier)},
-      account_resolver_{std::move(account_resolver)} {}
-
-auto RootSeatPopupRequestVerifier::create_root_owned(
-    const SeatPopupTrustedTargetSession &target_session)
-    -> Result<std::unique_ptr<RootSeatPopupRequestVerifier>> {
+auto AuthenticatedTargetExchange::create_root_owned(RootRetainedPopupBegin begin,
+                                                    SeatPopupClock &clock)
+    -> Result<std::unique_ptr<AuthenticatedTargetExchange>> {
     if (::geteuid() != 0 || !secure_root_verifier()) {
         return std::unexpected{Error::denied};
     }
@@ -549,14 +615,116 @@ auto RootSeatPopupRequestVerifier::create_root_owned(
         return std::unexpected{policy.error()};
     }
     return create_for_testing(std::make_shared<const RootPolicy>(std::move(*policy)),
-                              target_session.route_id(), target_session.target_boot_identity(),
-                              std::make_unique<FixedPopupSignedRecordVerifier>(),
-                              std::make_unique<SystemPopupAccountResolver>());
+                              std::move(begin), clock,
+                              std::make_unique<FixedPopupSignedRecordVerifier>());
+}
+
+auto AuthenticatedTargetExchange::create_for_testing(
+    std::shared_ptr<const RootPolicy> policy, RootRetainedPopupBegin begin, SeatPopupClock &clock,
+    std::unique_ptr<PopupSignedRecordVerifier> signature_verifier)
+    -> Result<std::unique_ptr<AuthenticatedTargetExchange>> {
+    if (!policy || !signature_verifier) {
+        return std::unexpected{Error::invalid_input};
+    }
+    const auto verified = retained_begin_is_valid(*policy, begin, *signature_verifier);
+    if (!verified.has_value()) {
+        return std::unexpected{verified.error()};
+    }
+    return std::make_unique<AuthenticatedTargetExchange>(ConstructionToken{}, std::move(policy),
+                                                         std::move(begin), clock,
+                                                         std::move(signature_verifier));
+}
+
+auto AuthenticatedTargetExchange::admit(const ByteView target_live_proof_record,
+                                        const ByteView target_live_proof_signature)
+    -> Result<SeatPopupTrustedTargetSession> {
+    if (consumed_.exchange(true)) {
+        return std::unexpected{Error::denied};
+    }
+    // The nonce is consumed before returning a session, including when a later caller repeats
+    // the same signed TAP record after an unsuccessful handoff attempt.
+    const auto challenge = retained_begin_is_valid(*policy_, begin_, *signature_verifier_);
+    const auto probe = decode_target_admission_probe_record(target_live_proof_record);
+    const RouteEnrollment *const route = policy_->find_route(begin_.route_id);
+    const auto approval = challenge.has_value()
+                              ? approval_record_v2_for_challenge(*challenge)
+                              : Result<ApprovalRecordV2>{std::unexpected{challenge.error()}};
+    if (!challenge.has_value() || !probe.has_value() || route == nullptr ||
+        target_live_proof_signature.empty() ||
+        target_live_proof_signature.size() > Limits::maximum_frame_bytes || !approval.has_value() ||
+        probe->request_id.value != challenge->request_id.value ||
+        probe->route_id.value != begin_.route_id.value ||
+        probe->seat_nonce.value != begin_.seat_nonce.value ||
+        probe->challenge_digest.value != approval->challenge_digest.value ||
+        probe->target_boot_identity.value != challenge->broker_boot_identity.value ||
+        probe->remaining_lifetime <= std::chrono::nanoseconds{} ||
+        probe->remaining_lifetime > challenge->approval_deadline ||
+        probe->remaining_lifetime > policy_->limits().maximum_approval_lifetime) {
+        return std::unexpected{Error::denied};
+    }
+    const auto canonical_probe = encode_target_admission_probe_record(*probe);
+    const auto probe_verified = signature_verifier_->verify_target_admission_probe(
+        route->target_broker, target_live_proof_record, target_live_proof_signature);
+    if (!canonical_probe.has_value() ||
+        !std::ranges::equal(*canonical_probe, target_live_proof_record) ||
+        !probe_verified.has_value()) {
+        return std::unexpected{Error::denied};
+    }
+    const auto probe_receipt = clock_.now();
+    const auto begin_deadline = deadline_after(begin_.receipt_at, challenge->approval_deadline);
+    const auto probe_deadline = deadline_after(probe_receipt, probe->remaining_lifetime);
+    constexpr auto maximum_begin_to_probe_age = std::chrono::seconds{2};
+    if (!begin_deadline.has_value() || !probe_deadline.has_value() ||
+        probe_receipt < begin_.receipt_at ||
+        probe_receipt - begin_.receipt_at > maximum_begin_to_probe_age) {
+        return std::unexpected{Error::expired};
+    }
+    const auto deadline = std::min(*begin_deadline, *probe_deadline);
+    if (deadline <= probe_receipt) {
+        return std::unexpected{Error::expired};
+    }
+    return SeatPopupTrustedTargetSession{
+        begin_.route_id,
+        challenge->broker_boot_identity,
+        deadline,
+        probe_receipt,
+        begin_.target_challenge_record,
+        begin_.target_challenge_signature,
+        begin_.origin_proof_record,
+        begin_.origin_proof_signature,
+    };
+}
+
+RootSeatPopupRequestVerifier::RootSeatPopupRequestVerifier(
+    std::shared_ptr<const RootPolicy> policy, SeatPopupTrustedTargetSession target_session,
+    SeatPopupClock &clock, std::unique_ptr<PopupSignedRecordVerifier> signature_verifier,
+    std::unique_ptr<PopupAccountResolver> account_resolver, ConstructionToken) noexcept
+    : policy_{std::move(policy)}, target_session_{std::move(target_session)}, clock_{clock},
+      signature_verifier_{std::move(signature_verifier)},
+      account_resolver_{std::move(account_resolver)} {}
+
+auto RootSeatPopupRequestVerifier::create_root_owned(
+    const SeatPopupTrustedTargetSession &target_session, SeatPopupClock &clock)
+    -> Result<std::unique_ptr<RootSeatPopupRequestVerifier>> {
+    if (::geteuid() != 0 || !secure_root_verifier()) {
+        return std::unexpected{Error::denied};
+    }
+    auto policy = RootPolicy::load_root_owned(policy_path);
+    if (!policy.has_value()) {
+        return std::unexpected{policy.error()};
+    }
+    if (!target_session.has_exact_begin_records()) {
+        return std::unexpected{Error::denied};
+    }
+    return std::make_unique<RootSeatPopupRequestVerifier>(
+        std::make_shared<const RootPolicy>(std::move(*policy)), target_session, clock,
+        std::make_unique<FixedPopupSignedRecordVerifier>(),
+        std::make_unique<SystemPopupAccountResolver>(), ConstructionToken{});
 }
 
 auto RootSeatPopupRequestVerifier::create_for_testing(
     std::shared_ptr<const RootPolicy> policy, RouteId target_route_id,
-    BootIdentity target_boot_identity,
+    BootIdentity target_boot_identity, SeatPopupClock &clock,
     std::unique_ptr<PopupSignedRecordVerifier> signature_verifier,
     std::unique_ptr<PopupAccountResolver> account_resolver)
     -> Result<std::unique_ptr<RootSeatPopupRequestVerifier>> {
@@ -564,10 +732,31 @@ auto RootSeatPopupRequestVerifier::create_for_testing(
         target_boot_identity.value.size() != 32U || !nonzero(target_boot_identity.value)) {
         return std::unexpected{Error::invalid_input};
     }
-    SeatPopupTrustedTargetSession target_session{target_route_id, std::move(target_boot_identity)};
+    SeatPopupTrustedTargetSession target_session{
+        target_route_id,
+        std::move(target_boot_identity),
+        std::chrono::nanoseconds{},
+        std::chrono::nanoseconds{},
+    };
     return std::make_unique<RootSeatPopupRequestVerifier>(
-        std::move(policy), std::move(target_session), std::move(signature_verifier),
-        std::move(account_resolver));
+        std::move(policy), std::move(target_session), clock, std::move(signature_verifier),
+        std::move(account_resolver), ConstructionToken{});
+}
+
+auto RootSeatPopupRequestVerifier::create_for_testing(
+    std::shared_ptr<const RootPolicy> policy, SeatPopupTrustedTargetSession target_session,
+    SeatPopupClock &clock, std::unique_ptr<PopupSignedRecordVerifier> signature_verifier,
+    std::unique_ptr<PopupAccountResolver> account_resolver)
+    -> Result<std::unique_ptr<RootSeatPopupRequestVerifier>> {
+    if (!policy || !signature_verifier || !account_resolver ||
+        target_session.target_boot_identity().value.size() != 32U ||
+        !nonzero(target_session.target_boot_identity().value) ||
+        target_session.target_deadline() <= std::chrono::nanoseconds{}) {
+        return std::unexpected{Error::invalid_input};
+    }
+    return std::make_unique<RootSeatPopupRequestVerifier>(
+        std::move(policy), std::move(target_session), clock, std::move(signature_verifier),
+        std::move(account_resolver), ConstructionToken{});
 }
 
 auto RootSeatPopupRequestVerifier::verify(const SeatPopupAdmissionRequest &request)
@@ -585,6 +774,13 @@ auto RootSeatPopupRequestVerifier::verify(const SeatPopupAdmissionRequest &reque
         challenge->invocation.output_recipient.machine.pinned_key !=
             route->route.requester.pinned_key ||
         challenge->invocation.output_recipient.uid != challenge->attested_original_caller.uid) {
+        return std::unexpected{Error::denied};
+    }
+    if (target_session_.has_exact_begin_records() &&
+        (request.target_challenge_record != target_session_.target_challenge_record() ||
+         request.target_challenge_signature != target_session_.target_challenge_signature() ||
+         request.origin_proof_record != target_session_.origin_proof_record() ||
+         request.origin_proof_signature != target_session_.origin_proof_signature())) {
         return std::unexpected{Error::denied};
     }
     const auto canonical_challenge = encode_challenge_v2(*challenge);
@@ -632,6 +828,18 @@ auto RootSeatPopupRequestVerifier::verify(const SeatPopupAdmissionRequest &reque
         policy_->boot_identity().value.size() != 32U || !nonzero(policy_->boot_identity().value)) {
         return std::unexpected{Error::denied};
     }
+    auto remaining = challenge->approval_deadline;
+    if (target_session_.has_exact_begin_records()) {
+        const auto now = clock_.now();
+        if (now < std::chrono::nanoseconds{} || now < target_session_.target_probe_receipt() ||
+            now >= target_session_.target_deadline()) {
+            return std::unexpected{Error::expired};
+        }
+        remaining = target_session_.target_deadline() - now;
+        if (remaining <= std::chrono::nanoseconds{} || remaining > challenge->approval_deadline) {
+            return std::unexpected{Error::expired};
+        }
+    }
     return VerifiedSeatPopupAdmission{
         .request_id = challenge->request_id,
         .route_id = challenge->route_id,
@@ -640,7 +848,7 @@ auto RootSeatPopupRequestVerifier::verify(const SeatPopupAdmissionRequest &reque
             {
                 .request_id = challenge->request_id,
                 .target_boot_identity = challenge->broker_boot_identity,
-                .target_remaining_lifetime = challenge->approval_deadline,
+                .target_remaining_lifetime = remaining,
                 .requester_label = route->route.requester.pinned_key,
                 .target_label = route->route.target.pinned_key,
                 .seat_label = route->route.seat.pinned_key,

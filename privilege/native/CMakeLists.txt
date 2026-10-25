@@ -316,6 +316,8 @@ add_library(omarchy_privilege_target_exchange_wire
     "${CMAKE_CURRENT_SOURCE_DIR}/target_exchange_wire.cpp"
 )
 add_library(omarchy::privilege_target_exchange_wire ALIAS omarchy_privilege_target_exchange_wire)
+target_link_libraries(omarchy_privilege_seat_popup_request_verifier PUBLIC
+    omarchy::privilege_target_exchange_wire)
 target_link_libraries(omarchy_privilege_target_exchange_wire PUBLIC omarchy::privilege_broker
     omarchy::privilege_seat_boot_proof omarchy::privilege_seat_observation_wire
     omarchy::privilege_status_protocol)

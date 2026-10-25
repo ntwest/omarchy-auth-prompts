@@ -3,16 +3,21 @@
 #include "broker.hpp"
 #include "protocol.hpp"
 #include "seat_popup_service.hpp"
+#include "target_exchange_wire.hpp"
 #include "types.hpp"
 
 #include <array>
 #include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
 #include <iostream>
 #include <memory>
+#include <mutex>
+#include <optional>
 #include <string_view>
+#include <thread>
 #include <utility>
 
 namespace privilege = omarchy::privilege;
@@ -183,16 +188,31 @@ class FixtureSignatureVerifier final : public privilege::PopupSignedRecordVerifi
         origin_signature.assign(signature.begin(), signature.end());
         return origin_result;
     }
+    [[nodiscard]] auto verify_target_admission_probe(const privilege::MachineIdentity &identity,
+                                                     const privilege::ByteView record,
+                                                     const privilege::ByteView signature) const
+        -> privilege::Result<void> override {
+        ++probe_calls;
+        probe_identity = identity;
+        probe_record.assign(record.begin(), record.end());
+        probe_signature.assign(signature.begin(), signature.end());
+        return probe_result;
+    }
     mutable unsigned int target_calls{};
     mutable unsigned int origin_calls{};
+    mutable unsigned int probe_calls{};
     mutable privilege::MachineIdentity target_identity{};
     mutable privilege::MachineIdentity origin_identity{};
     mutable privilege::Bytes target_record;
     mutable privilege::Bytes target_signature;
     mutable privilege::Bytes origin_record;
     mutable privilege::Bytes origin_signature;
+    mutable privilege::MachineIdentity probe_identity{};
+    mutable privilege::Bytes probe_record;
+    mutable privilege::Bytes probe_signature;
     privilege::Result<void> target_result;
     privilege::Result<void> origin_result;
+    privilege::Result<void> probe_result;
 };
 
 class FixtureAccounts final : public privilege::PopupAccountResolver {
@@ -203,6 +223,65 @@ class FixtureAccounts final : public privilege::PopupAccountResolver {
                             : privilege::Result<privilege::Bytes>{bytes("root")};
     }
 };
+
+class FixtureClock final : public privilege::SeatPopupClock {
+  public:
+    [[nodiscard]] auto now() const noexcept -> std::chrono::nanoseconds override { return value; }
+
+    std::chrono::nanoseconds value{std::chrono::seconds{10}};
+};
+
+class BlockingProbeVerifier final : public privilege::PopupSignedRecordVerifier {
+  public:
+    [[nodiscard]] auto verify_target_challenge(const privilege::MachineIdentity &,
+                                               const privilege::ByteView,
+                                               const privilege::ByteView) const
+        -> privilege::Result<void> override {
+        return {};
+    }
+    [[nodiscard]] auto verify_origin_proof(const privilege::MachineIdentity &,
+                                           const privilege::ByteView,
+                                           const privilege::ByteView) const
+        -> privilege::Result<void> override {
+        return {};
+    }
+    [[nodiscard]] auto verify_target_admission_probe(const privilege::MachineIdentity &,
+                                                     const privilege::ByteView,
+                                                     const privilege::ByteView) const
+        -> privilege::Result<void> override {
+        std::unique_lock lock{mutex_};
+        entered_ = true;
+        wake_.notify_all();
+        wake_.wait(lock, [this] { return released_; });
+        return {};
+    }
+
+    [[nodiscard]] auto wait_until_entered() const -> bool {
+        std::unique_lock lock{mutex_};
+        return wake_.wait_for(lock, std::chrono::seconds{1}, [this] { return entered_; });
+    }
+
+    void release() const {
+        {
+            const std::scoped_lock lock{mutex_};
+            released_ = true;
+        }
+        wake_.notify_all();
+    }
+
+  private:
+    mutable std::mutex mutex_;
+    mutable std::condition_variable wake_;
+    mutable bool entered_{};
+    mutable bool released_{};
+};
+
+void admit_on_thread(
+    privilege::AuthenticatedTargetExchange *const exchange, const privilege::Bytes *const proof,
+    const privilege::Bytes *const signature,
+    std::optional<privilege::Result<privilege::SeatPopupTrustedTargetSession>> *const result) {
+    result->emplace(exchange->admit(*proof, *signature));
+}
 
 [[nodiscard]] auto request(const privilege::RootPolicy &root)
     -> privilege::Result<privilege::SeatPopupAdmissionRequest> {
@@ -250,10 +329,11 @@ auto test_verified_records_derive_the_popup_card() -> bool {
     }
     auto signatures = std::make_unique<FixtureSignatureVerifier>();
     const FixtureSignatureVerifier *const seen = signatures.get();
+    FixtureClock clock;
     const auto verifier = privilege::RootSeatPopupRequestVerifier::create_for_testing(
-        root, target_route_id(), target_boot_identity(), std::move(signatures),
+        root, target_route_id(), target_boot_identity(), clock, std::move(signatures),
         std::make_unique<FixtureAccounts>());
-    const auto value = request(*root);
+    auto value = request(*root);
     if (!check(value.has_value(), "fixture request encodes") ||
         !check(verifier.has_value(), "fixture verifier constructs")) {
         return false;
@@ -296,8 +376,9 @@ auto test_origin_binding_mismatch_refuses_before_signature_helpers() -> bool {
     const auto root = policy();
     auto signatures = std::make_unique<FixtureSignatureVerifier>();
     const FixtureSignatureVerifier *const seen = signatures.get();
+    FixtureClock clock;
     const auto verifier = privilege::RootSeatPopupRequestVerifier::create_for_testing(
-        root, target_route_id(), target_boot_identity(), std::move(signatures),
+        root, target_route_id(), target_boot_identity(), clock, std::move(signatures),
         std::make_unique<FixtureAccounts>());
     auto value = request(*root);
     if (!value.has_value() || !verifier.has_value()) {
@@ -314,8 +395,9 @@ auto test_target_boot_and_output_recipient_must_match_trusted_session_and_route(
     const auto root = policy();
     auto signatures = std::make_unique<FixtureSignatureVerifier>();
     const FixtureSignatureVerifier *const seen = signatures.get();
+    FixtureClock clock;
     const auto verifier = privilege::RootSeatPopupRequestVerifier::create_for_testing(
-        root, target_route_id(), target_boot_identity(), std::move(signatures),
+        root, target_route_id(), target_boot_identity(), clock, std::move(signatures),
         std::make_unique<FixtureAccounts>());
     auto value = request(*root);
     if (!value.has_value() || !verifier.has_value()) {
@@ -355,12 +437,237 @@ auto test_target_boot_and_output_recipient_must_match_trusted_session_and_route(
                  "untrusted bindings reach no signature helper");
 }
 
+[[nodiscard]] auto retained_begin(const privilege::RootPolicy &root, const privilege::Nonce nonce)
+    -> privilege::Result<privilege::RootRetainedPopupBegin> {
+    const auto value = request(root);
+    if (!value.has_value()) {
+        return std::unexpected{value.error()};
+    }
+    return privilege::RootRetainedPopupBegin{
+        .route_id = value->route_id,
+        .target_challenge_record = value->target_challenge_record,
+        .target_challenge_signature = value->target_challenge_signature,
+        .origin_proof_record = value->origin_proof_record,
+        .origin_proof_signature = value->origin_proof_signature,
+        .seat_nonce = nonce,
+        .receipt_at = std::chrono::seconds{10},
+    };
+}
+
+[[nodiscard]] auto signed_probe(const privilege::RootPolicy &root, const privilege::Nonce nonce,
+                                const std::chrono::nanoseconds remaining)
+    -> privilege::Result<privilege::Bytes> {
+    const auto value = request(root);
+    if (!value.has_value()) {
+        return std::unexpected{value.error()};
+    }
+    const auto decoded = privilege::decode_challenge_v2(value->target_challenge_record);
+    const auto approval =
+        decoded.has_value()
+            ? privilege::approval_record_v2_for_challenge(*decoded)
+            : privilege::Result<privilege::ApprovalRecordV2>{std::unexpected{decoded.error()}};
+    if (!decoded.has_value() || !approval.has_value()) {
+        return std::unexpected{privilege::Error::invalid_input};
+    }
+    return privilege::encode_target_admission_probe_record({
+        .request_id = decoded->request_id,
+        .route_id = decoded->route_id,
+        .seat_nonce = nonce,
+        .challenge_digest = approval->challenge_digest,
+        .target_boot_identity = decoded->broker_boot_identity,
+        .remaining_lifetime = remaining,
+    });
+}
+
+auto test_live_target_proof_consumes_nonce_and_caps_popup_deadline() -> bool {
+    const auto root = policy();
+    const privilege::Nonce nonce{.value = id<32U>(std::byte{6})};
+    const auto begin = root == nullptr
+                           ? privilege::Result<privilege::RootRetainedPopupBegin>{std::unexpected{
+                                 privilege::Error::invalid_input}}
+                           : retained_begin(*root, nonce);
+    const auto proof =
+        root == nullptr
+            ? privilege::Result<privilege::Bytes>{std::unexpected{privilege::Error::invalid_input}}
+            : signed_probe(*root, nonce, std::chrono::seconds{12});
+    auto signatures = std::make_unique<FixtureSignatureVerifier>();
+    const FixtureSignatureVerifier *const seen = signatures.get();
+    FixtureClock clock;
+    clock.value = std::chrono::seconds{11};
+    const privilege::Bytes expected_challenge =
+        begin.has_value() ? begin->target_challenge_record : privilege::Bytes{};
+    const auto exchange =
+        (root != nullptr && begin.has_value())
+            ? privilege::AuthenticatedTargetExchange::create_for_testing(root, *begin, clock,
+                                                                         std::move(signatures))
+            : privilege::Result<std::unique_ptr<privilege::AuthenticatedTargetExchange>>{
+                  std::unexpected{privilege::Error::invalid_input}};
+    if (!check(proof.has_value() && exchange.has_value(), "target exchange fixture constructs")) {
+        return false;
+    }
+    const auto session = (*exchange)->admit(*proof, bytes("probe-signature"));
+    const auto replay = (*exchange)->admit(*proof, bytes("probe-signature"));
+    return check(session.has_value(), "verified live target proof creates trusted session") &&
+           check(session->target_deadline() == std::chrono::seconds{23},
+                 "probe receipt and remaining lifetime cap the target deadline") &&
+           check(session->has_exact_begin_records() &&
+                     session->target_challenge_record() == expected_challenge,
+                 "trusted session retains exact root begin bytes") &&
+           check(!replay.has_value(), "one seat nonce cannot admit twice") &&
+           check(seen->probe_calls == 1U &&
+                     seen->probe_identity.pinned_key ==
+                         root->find_route(target_route_id())->target_broker.pinned_key,
+                 "TAP verification uses the enrolled target broker");
+}
+
+auto test_exact_two_second_target_admission_is_accepted() -> bool {
+    const auto root = policy();
+    if (!check(root != nullptr, "fixture policy constructs")) {
+        return false;
+    }
+    const privilege::Nonce nonce{.value = id<32U>(std::byte{7})};
+    const auto begin = retained_begin(*root, nonce);
+    const auto proof = signed_probe(*root, nonce, std::chrono::seconds{12});
+    if (!check(begin.has_value() && proof.has_value(), "two-second TAP fixture encodes")) {
+        return false;
+    }
+    FixtureClock clock;
+    clock.value = std::chrono::seconds{12};
+    const auto exchange = privilege::AuthenticatedTargetExchange::create_for_testing(
+        root, *begin, clock, std::make_unique<FixtureSignatureVerifier>());
+    if (!check(exchange.has_value(), "two-second target exchange constructs")) {
+        return false;
+    }
+    const auto session = (*exchange)->admit(*proof, bytes("probe-signature"));
+    return check(session.has_value(), "TAP at exactly two seconds is accepted") &&
+           check(session->target_deadline() == std::chrono::seconds{24},
+                 "exact two-second TAP uses its local receipt deadline");
+}
+
+auto test_stale_or_regressed_probe_receipt_consumes_the_nonce() -> bool {
+    const auto root = policy();
+    if (!check(root != nullptr, "fixture policy constructs")) {
+        return false;
+    }
+    const privilege::Nonce stale_nonce{.value = id<32U>(std::byte{8})};
+    const auto stale_begin = retained_begin(*root, stale_nonce);
+    const auto stale_proof = signed_probe(*root, stale_nonce, std::chrono::seconds{12});
+    const privilege::Nonce regressed_nonce{.value = id<32U>(std::byte{9})};
+    const auto regressed_begin = retained_begin(*root, regressed_nonce);
+    const auto regressed_proof = signed_probe(*root, regressed_nonce, std::chrono::seconds{12});
+    if (!check(stale_begin.has_value() && stale_proof.has_value() && regressed_begin.has_value() &&
+                   regressed_proof.has_value(),
+               "stale and regressed TAP fixtures encode")) {
+        return false;
+    }
+    FixtureClock clock;
+    clock.value = std::chrono::seconds{13};
+    const auto stale_exchange = privilege::AuthenticatedTargetExchange::create_for_testing(
+        root, *stale_begin, clock, std::make_unique<FixtureSignatureVerifier>());
+    clock.value = std::chrono::seconds{9};
+    const auto regressed_exchange = privilege::AuthenticatedTargetExchange::create_for_testing(
+        root, *regressed_begin, clock, std::make_unique<FixtureSignatureVerifier>());
+    if (!check(stale_exchange.has_value() && regressed_exchange.has_value(),
+               "stale and regressed exchanges construct")) {
+        return false;
+    }
+    clock.value = std::chrono::seconds{13};
+    const auto stale = (*stale_exchange)->admit(*stale_proof, bytes("probe-signature"));
+    clock.value = std::chrono::seconds{9};
+    const auto regressed = (*regressed_exchange)->admit(*regressed_proof, bytes("probe-signature"));
+    clock.value = std::chrono::seconds{11};
+    const auto replay = (*regressed_exchange)->admit(*regressed_proof, bytes("probe-signature"));
+    return check(!stale.has_value(), "TAP older than two seconds is refused") &&
+           check(!regressed.has_value(), "regressed local receipt time is refused") &&
+           check(!replay.has_value(), "failed regressed TAP consumes its one-use nonce");
+}
+
+auto test_concurrent_target_admission_mints_only_one_session() -> bool {
+    const auto root = policy();
+    if (!check(root != nullptr, "fixture policy constructs")) {
+        return false;
+    }
+    const privilege::Nonce nonce{.value = id<32U>(std::byte{9})};
+    const auto begin = retained_begin(*root, nonce);
+    const auto proof = signed_probe(*root, nonce, std::chrono::seconds{12});
+    if (!check(begin.has_value() && proof.has_value(), "concurrent TAP fixture encodes")) {
+        return false;
+    }
+    auto signatures = std::make_unique<BlockingProbeVerifier>();
+    const BlockingProbeVerifier *const blocker = signatures.get();
+    FixtureClock clock;
+    clock.value = std::chrono::seconds{11};
+    const auto exchange = privilege::AuthenticatedTargetExchange::create_for_testing(
+        root, *begin, clock, std::move(signatures));
+    if (!check(exchange.has_value(), "concurrent target exchange constructs")) {
+        return false;
+    }
+    const privilege::Bytes signature = bytes("probe-signature");
+    std::optional<privilege::Result<privilege::SeatPopupTrustedTargetSession>> first;
+    std::thread first_admit{admit_on_thread, exchange->get(), &*proof, &signature, &first};
+    const bool entered = blocker->wait_until_entered();
+    const auto second = (*exchange)->admit(*proof, signature);
+    blocker->release();
+    first_admit.join();
+    return check(entered, "first TAP reaches its verifier") &&
+           check(first.has_value() && first->has_value(), "first TAP mints one session") &&
+           check(!second.has_value(), "concurrent replay cannot mint another session");
+}
+
+auto test_trusted_session_binds_exact_begin_bytes_and_reduces_card_lifetime() -> bool {
+    const auto root = policy();
+    if (!check(root != nullptr, "fixture policy constructs")) {
+        return false;
+    }
+    const privilege::Nonce nonce{.value = id<32U>(std::byte{8})};
+    const auto begin = retained_begin(*root, nonce);
+    const auto proof = signed_probe(*root, nonce, std::chrono::seconds{12});
+    if (!check(begin.has_value() && proof.has_value(), "trusted-session fixture encodes")) {
+        return false;
+    }
+    FixtureClock clock;
+    clock.value = std::chrono::seconds{11};
+    const auto exchange = privilege::AuthenticatedTargetExchange::create_for_testing(
+        root, *begin, clock, std::make_unique<FixtureSignatureVerifier>());
+    if (!check(exchange.has_value(), "trusted-session exchange constructs")) {
+        return false;
+    }
+    const auto session = (*exchange)->admit(*proof, bytes("probe-signature"));
+    if (!check(session.has_value(), "trusted-session TAP is accepted")) {
+        return false;
+    }
+    clock.value = std::chrono::seconds{12};
+    const auto verifier = privilege::RootSeatPopupRequestVerifier::create_for_testing(
+        root, *session, clock, std::make_unique<FixtureSignatureVerifier>(),
+        std::make_unique<FixtureAccounts>());
+    auto value = request(*root);
+    if (!check(verifier.has_value() && value.has_value(), "trusted popup verifier constructs")) {
+        return false;
+    }
+    const auto verified = (*verifier)->verify(*value);
+    clock.value = std::chrono::seconds{10};
+    const auto regressed = (*verifier)->verify(*value);
+    clock.value = std::chrono::seconds{12};
+    value->origin_proof_signature = bytes("different-origin-signature");
+    const auto substituted = (*verifier)->verify(*value);
+    return check(verified.has_value(), "trusted session admits its exact begin records") &&
+           check(verified->card.target_remaining_lifetime == std::chrono::seconds{11},
+                 "popup card uses target deadline minus current local time") &&
+           check(!regressed.has_value(), "post-TAP clock regression is refused") &&
+           check(!substituted.has_value(), "trusted session rejects substituted begin bytes");
+}
+
 } // namespace
 
 int main() {
     return test_verified_records_derive_the_popup_card() &&
                    test_origin_binding_mismatch_refuses_before_signature_helpers() &&
-                   test_target_boot_and_output_recipient_must_match_trusted_session_and_route()
+                   test_target_boot_and_output_recipient_must_match_trusted_session_and_route() &&
+                   test_live_target_proof_consumes_nonce_and_caps_popup_deadline() &&
+                   test_exact_two_second_target_admission_is_accepted() &&
+                   test_stale_or_regressed_probe_receipt_consumes_the_nonce() &&
+                   test_concurrent_target_admission_mints_only_one_session() &&
+                   test_trusted_session_binds_exact_begin_bytes_and_reduces_card_lifetime()
                ? 0
                : 1;
 }
