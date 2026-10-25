@@ -172,6 +172,9 @@ def _valid_freshness_frame(frame: bytes) -> bool:
         if not 0 < broker_size <= 512:
             return False
         seat_broker, offset = _take(frame, offset, broker_size)
+        boot_size_bytes, offset = _take(frame, offset, 4)
+        if int.from_bytes(boot_size_bytes, "big") != 32:
+            return False
         _boot_identity, offset = _take(frame, offset, 32)
         freshness_nonce, offset = _take(frame, offset, 32)
         sequence_bytes, offset = _take(frame, offset, 8)

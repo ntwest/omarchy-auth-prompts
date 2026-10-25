@@ -93,7 +93,7 @@ def _refusal(operation: int, error: int = 2) -> bytes:
     return _PTX_RESPONSE_MAGIC + bytes((operation, 0xFF, error))
 
 
-def _freshness_success(operation: int) -> bytes:
+def _freshness_success(operation: int, *, boot_size: int = 32) -> bytes:
     freshness = b"".join(
         (
             b"SOFQ\x01",
@@ -102,6 +102,7 @@ def _freshness_success(operation: int) -> bytes:
             b"n" * 32,
             (6).to_bytes(4, "big"),
             b"seat-k",
+            boot_size.to_bytes(4, "big"),
             b"b" * 32,
             b"f" * 32,
             (1).to_bytes(8, "big"),
@@ -219,6 +220,20 @@ def test_relay_refuses_truncated_wrong_magic_or_wrong_operation_reply(
 def test_relay_refuses_noncanonical_matching_seat_freshness_success() -> None:
     module = _module()
     malformed = _freshness_success(6)[:-1] + b"\0"
+    socket = _Socket(replies=[malformed])
+    writer = _Writer()
+
+    with pytest.raises(module.PrivilegeScopedRelayError):
+        module.relay(_Reader([_frame(_request(6))]), writer, connect=lambda: socket)
+
+    assert socket.sent == [_request(6)]
+    assert writer.writes == []
+    assert socket.close_count == 1
+
+
+def test_relay_refuses_seat_freshness_with_noncanonical_boot_identity_blob() -> None:
+    module = _module()
+    malformed = _freshness_success(6, boot_size=31)
     socket = _Socket(replies=[malformed])
     writer = _Writer()
 
