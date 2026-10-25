@@ -18,6 +18,17 @@ from privilege_local_channel import (
     LocalBrokerChannelError,
     open_verified_broker_socket,
 )
+from privilege_origin_wire import (
+    OriginRelayActivateRequest,
+    OriginRelayActivateSuccess,
+    OriginRelayOperation,
+    OriginRelayPreflightSuccess,
+    OriginRelayProtocolError,
+    OriginRelayRefusal,
+    OriginRelayRequest,
+    decode_origin_relay_request,
+    decode_origin_relay_response,
+)
 from privilege_target_exchange import (
     TargetExchangeOperation,
     TargetExchangePacketMetadata,
@@ -28,6 +39,7 @@ from privilege_target_exchange import (
 _LENGTH_BYTES = 4
 _REQUEST_MAGIC = b"PTXQ\x01"
 _RESPONSE_MAGIC = b"PTXA\x01"
+_ORIGIN_REQUEST_MAGIC = b"PRAQ\x01"
 _MINIMUM_REQUEST_BYTES = len(_REQUEST_MAGIC) + 1
 _MINIMUM_RESPONSE_BYTES = len(_RESPONSE_MAGIC) + 2
 _OPERATIONS = frozenset(range(1, 7))
@@ -131,6 +143,21 @@ def _request_operation(packet: bytes) -> int:
     ):
         raise PrivilegeScopedRelayError("scoped relay request is not a target exchange")
     return packet[len(_REQUEST_MAGIC)]
+
+
+def _origin_request(packet: bytes) -> OriginRelayRequest:
+    try:
+        return decode_origin_relay_request(packet)
+    except OriginRelayProtocolError as error:
+        raise PrivilegeScopedRelayError(
+            "scoped relay origin request is malformed"
+        ) from error
+
+
+def _origin_operation(request: OriginRelayRequest) -> OriginRelayOperation:
+    if isinstance(request, OriginRelayActivateRequest):
+        return OriginRelayOperation.activate
+    return OriginRelayOperation.preflight
 
 
 def _close_control_descriptors(control: list[tuple[int, int, bytes]]) -> None:
@@ -240,11 +267,47 @@ def _validate_response(response: bytes, operation: int) -> None:
         raise PrivilegeScopedRelayError("broker seat-freshness success is malformed")
 
 
-def _broker_exchange(channel: BrokerSocket, request: bytes, operation: int) -> bytes:
+def _validate_origin_response(response: bytes, request: OriginRelayRequest) -> None:
+    operation = _origin_operation(request)
+    try:
+        reply = decode_origin_relay_response(response)
+    except OriginRelayRefusal as refusal:
+        if refusal.operation is operation:
+            return
+        raise PrivilegeScopedRelayError(
+            "broker origin refusal does not match its request"
+        ) from refusal
+    except OriginRelayProtocolError as error:
+        raise PrivilegeScopedRelayError(
+            "broker origin response is malformed"
+        ) from error
+    if isinstance(request, OriginRelayActivateRequest):
+        if (
+            not isinstance(reply, OriginRelayActivateSuccess)
+            or reply.route_id != request.route_id
+        ):
+            raise PrivilegeScopedRelayError(
+                "broker origin activation does not match its request"
+            )
+        return
+    if (
+        not isinstance(reply, OriginRelayPreflightSuccess)
+        or reply.request_id != request.request_id
+        or reply.invocation_digest != request.invocation_digest
+    ):
+        raise PrivilegeScopedRelayError(
+            "broker origin preflight does not match its request"
+        )
+
+
+def _send_broker_request(channel: BrokerSocket, request: bytes) -> None:
     if channel.send(request) != len(request):
         raise PrivilegeScopedRelayError(
             "broker accepted only part of a scoped relay request"
         )
+
+
+def _receive_broker_response(channel: BrokerSocket) -> bytes:
     response, control, flags, _address = channel.recvmsg(
         MAX_PACKET_BYTES, socket.CMSG_SPACE(struct.calcsize("i"))
     )
@@ -255,7 +318,22 @@ def _broker_exchange(channel: BrokerSocket, request: bytes, operation: int) -> b
         raise PrivilegeScopedRelayError(
             "broker response carried unexpected control data"
         )
+    return response
+
+
+def _broker_exchange(channel: BrokerSocket, request: bytes, operation: int) -> bytes:
+    _send_broker_request(channel, request)
+    response = _receive_broker_response(channel)
     _validate_response(response, operation)
+    return response
+
+
+def _origin_exchange(
+    channel: BrokerSocket, request: OriginRelayRequest, packet: bytes
+) -> bytes:
+    _send_broker_request(channel, packet)
+    response = _receive_broker_response(channel)
+    _validate_origin_response(response, request)
     return response
 
 
@@ -278,21 +356,33 @@ def _write_frame(writer: BinaryWriter, packet: bytes) -> None:
 def relay(
     reader: BinaryReader, writer: BinaryWriter, *, connect: BrokerConnector
 ) -> None:
-    """Relay target-exchange frames until SSH EOF, using exactly one broker socket."""
-    request = _read_frame(reader)
-    if request is None:
-        return
-    operation = _request_operation(request)
-    channel = connect()
+    """Relay origin preflight then PTX frames until SSH EOF with fixed socket lifetimes."""
+    target_channel: BrokerSocket | None = None
     try:
         while True:
-            _write_frame(writer, _broker_exchange(channel, request, operation))
             request = _read_frame(reader)
             if request is None:
                 return
-            operation = _request_operation(request)
+            if request.startswith(_ORIGIN_REQUEST_MAGIC):
+                if target_channel is not None:
+                    raise PrivilegeScopedRelayError(
+                        "scoped relay origin request arrived after target exchange"
+                    )
+                origin_request = _origin_request(request)
+                origin_channel = connect()
+                try:
+                    response = _origin_exchange(origin_channel, origin_request, request)
+                finally:
+                    origin_channel.close()
+            else:
+                operation = _request_operation(request)
+                if target_channel is None:
+                    target_channel = connect()
+                response = _broker_exchange(target_channel, request, operation)
+            _write_frame(writer, response)
     finally:
-        channel.close()
+        if target_channel is not None:
+            target_channel.close()
 
 
 @final

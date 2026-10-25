@@ -14,6 +14,8 @@ if TYPE_CHECKING:
 
 _PTX_REQUEST_MAGIC = b"PTXQ\x01"
 _PTX_RESPONSE_MAGIC = b"PTXA\x01"
+_ORIGIN_REQUEST_MAGIC = b"PRAQ\x01"
+_ORIGIN_RESPONSE_MAGIC = b"PRAA\x01"
 
 
 @dataclass(slots=True)
@@ -116,6 +118,36 @@ def _freshness_success(operation: int, *, boot_size: int = 32) -> bytes:
     )
 
 
+def _origin_activate(route_id: bytes) -> bytes:
+    return _ORIGIN_REQUEST_MAGIC + b"\0" + route_id
+
+
+def _origin_preflight(request_id: bytes, digest: bytes) -> bytes:
+    return _ORIGIN_REQUEST_MAGIC + b"\x01" + request_id + digest
+
+
+def _origin_activate_success(route_id: bytes) -> bytes:
+    return _ORIGIN_RESPONSE_MAGIC + b"\0\0" + route_id
+
+
+def _origin_preflight_success(
+    request_id: bytes, route_id: bytes, digest: bytes
+) -> bytes:
+    return b"".join(
+        (
+            _ORIGIN_RESPONSE_MAGIC,
+            b"\x01\0",
+            request_id,
+            route_id,
+            b"n" * 32,
+            (4).to_bytes(4, "big"),
+            b"boot",
+            (7).to_bytes(8, "big"),
+            digest,
+        )
+    )
+
+
 def test_relay_does_not_open_a_broker_connection_for_clean_ssh_eof() -> None:
     module = _module()
     calls = 0
@@ -150,6 +182,107 @@ def test_relay_keeps_one_broker_socket_for_multiple_target_exchange_frames() -> 
     assert socket.close_count == 1
     assert writer.writes == [_frame(_refusal(1)), _frame(_freshness_success(6))]
     assert writer.flushes == 2
+
+
+def test_relay_reconnects_for_origin_then_holds_one_target_exchange_socket() -> None:
+    module = _module()
+    route_id = b"r" * 16
+    request_id = b"q" * 16
+    digest = b"d" * 32
+    activate = _origin_activate(route_id)
+    preflight = _origin_preflight(request_id, digest)
+    target = _request(1)
+    activate_socket = _Socket(replies=[_origin_activate_success(route_id)])
+    preflight_socket = _Socket(
+        replies=[_origin_preflight_success(request_id, route_id, digest)]
+    )
+    target_socket = _Socket(replies=[_refusal(1)])
+    sockets = [activate_socket, preflight_socket, target_socket]
+    writer = _Writer()
+
+    def connect() -> _Socket:
+        return sockets.pop(0)
+
+    module.relay(
+        _Reader([_frame(activate), _frame(preflight), _frame(target)]),
+        writer,
+        connect=connect,
+    )
+
+    assert sockets == []
+    assert activate_socket.sent == [activate]
+    assert activate_socket.close_count == 1
+    assert preflight_socket.sent == [preflight]
+    assert preflight_socket.close_count == 1
+    assert target_socket.sent == [target]
+    assert target_socket.close_count == 1
+    assert writer.writes == [
+        _frame(_origin_activate_success(route_id)),
+        _frame(_origin_preflight_success(request_id, route_id, digest)),
+        _frame(_refusal(1)),
+    ]
+
+
+def test_relay_forwards_a_matching_origin_refusal_and_closes_its_socket() -> None:
+    module = _module()
+    activate = _origin_activate(b"r" * 16)
+    response = _ORIGIN_RESPONSE_MAGIC + b"\0\xff\x02"
+    socket = _Socket(replies=[response])
+    writer = _Writer()
+
+    module.relay(_Reader([_frame(activate)]), writer, connect=lambda: socket)
+
+    assert socket.sent == [activate]
+    assert socket.close_count == 1
+    assert writer.writes == [_frame(response)]
+
+
+def test_relay_refuses_malformed_origin_before_contacting_broker() -> None:
+    module = _module()
+    socket = _Socket(replies=[])
+
+    with pytest.raises(module.PrivilegeScopedRelayError):
+        module.relay(
+            _Reader([_frame(_ORIGIN_REQUEST_MAGIC + b"\0")]),
+            _Writer(),
+            connect=lambda: socket,
+        )
+
+    assert socket.sent == []
+    assert socket.close_count == 0
+
+
+def test_relay_refuses_an_origin_reply_for_another_operation() -> None:
+    module = _module()
+    activate = _origin_activate(b"r" * 16)
+    socket = _Socket(
+        replies=[_origin_preflight_success(b"q" * 16, b"r" * 16, b"d" * 32)]
+    )
+    writer = _Writer()
+
+    with pytest.raises(module.PrivilegeScopedRelayError):
+        module.relay(_Reader([_frame(activate)]), writer, connect=lambda: socket)
+
+    assert socket.sent == [activate]
+    assert socket.close_count == 1
+    assert writer.writes == []
+
+
+def test_relay_refuses_origin_after_opening_the_persistent_target_socket() -> None:
+    module = _module()
+    target = _request(1)
+    origin = _origin_activate(b"r" * 16)
+    target_socket = _Socket(replies=[_refusal(1)])
+
+    with pytest.raises(module.PrivilegeScopedRelayError):
+        module.relay(
+            _Reader([_frame(target), _frame(origin)]),
+            _Writer(),
+            connect=lambda: target_socket,
+        )
+
+    assert target_socket.sent == [target]
+    assert target_socket.close_count == 1
 
 
 @pytest.mark.parametrize("operation", [0, 7, 255])
