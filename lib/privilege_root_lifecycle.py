@@ -107,6 +107,7 @@ class LifecyclePlan:
     operation: LifecycleOperation
     actions: tuple[LifecycleAction, ...]
 
+
 @dataclass(frozen=True, slots=True)
 class _ControlRead:
     value: bytes | None
@@ -146,7 +147,9 @@ def _open_directory(path: Path, required_uid: int) -> int:
         if not _safe_directory(os.fstat(descriptor), required_uid):
             raise LifecyclePlanError("lifecycle root path has unsafe ownership or mode")
     except OSError as error:
-        raise LifecyclePlanError("lifecycle root path could not be inspected") from error
+        raise LifecyclePlanError(
+            "lifecycle root path could not be inspected"
+        ) from error
     except LifecyclePlanError:
         os.close(descriptor)
         raise
@@ -163,12 +166,18 @@ def _open_child_directory(parent: int, component: str, required_uid: int) -> int
     except FileNotFoundError:
         return None
     except OSError as error:
-        raise LifecyclePlanError("lifecycle control path could not be opened") from error
+        raise LifecyclePlanError(
+            "lifecycle control path could not be opened"
+        ) from error
     try:
         if not _safe_directory(os.fstat(descriptor), required_uid):
-            raise LifecyclePlanError("lifecycle control path has unsafe ownership or mode")
+            raise LifecyclePlanError(
+                "lifecycle control path has unsafe ownership or mode"
+            )
     except OSError as error:
-        raise LifecyclePlanError("lifecycle control path could not be inspected") from error
+        raise LifecyclePlanError(
+            "lifecycle control path could not be inspected"
+        ) from error
     except LifecyclePlanError:
         os.close(descriptor)
         raise
@@ -177,11 +186,15 @@ def _open_child_directory(parent: int, component: str, required_uid: int) -> int
 
 def _read_regular(parent: int, name: str, required_uid: int) -> bytes | None:
     try:
-        descriptor = os.open(name, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW, dir_fd=parent)
+        descriptor = os.open(
+            name, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW, dir_fd=parent
+        )
     except FileNotFoundError:
         return None
     except OSError as error:
-        raise LifecyclePlanError("lifecycle control file could not be opened") from error
+        raise LifecyclePlanError(
+            "lifecycle control file could not be opened"
+        ) from error
     try:
         details = os.fstat(descriptor)
         if not _safe_regular(details, required_uid):
@@ -223,10 +236,8 @@ def _refuse(reason: str) -> LifecycleStatus:
     )
 
 
-def check_lifecycle(
-    *, root: Path, proof: RootPathProof, confirmation: LiveAuthorityConfirmation | None,
-) -> LifecycleStatus:
-    """Classify fixed control files without changing the root filesystem or services."""
+def inspect_lifecycle(*, root: Path, proof: RootPathProof) -> LifecycleStatus:
+    """Inspect fixed controls; an enabled record grants no route by itself."""
     if not _same_root(root, proof):
         return _refuse("root path proof is absent or unsafe")
     try:
@@ -234,7 +245,12 @@ def check_lifecycle(
         mode = _read_control(root, _MODE, proof)
     except LifecyclePlanError as error:
         return _refuse(str(error))
-    if installed.value is None and mode.value is None and not installed.parent_exists and not mode.parent_exists:
+    if (
+        installed.value is None
+        and mode.value is None
+        and not installed.parent_exists
+        and not mode.parent_exists
+    ):
         return LifecycleStatus(
             state=LifecycleState.NEVER_INSTALLED,
             routing=RoutingDecision.LOCAL,
@@ -256,6 +272,23 @@ def check_lifecycle(
         )
     if mode.value != b"enabled\n":
         return _refuse("lifecycle mode is malformed")
+    return LifecycleStatus(
+        state=LifecycleState.ENABLED,
+        routing=RoutingDecision.REFUSE,
+        reason="enabled lifecycle requires live broker and authority confirmation",
+    )
+
+
+def check_lifecycle(
+    *,
+    root: Path,
+    proof: RootPathProof,
+    confirmation: LiveAuthorityConfirmation | None,
+) -> LifecycleStatus:
+    """Admit enabled routing only after live broker and authority confirmation."""
+    candidate = inspect_lifecycle(root=root, proof=proof)
+    if candidate.state is not LifecycleState.ENABLED:
+        return candidate
     if confirmation is None or not confirmation.admitted:
         return _refuse("enabled lifecycle lacks live broker and authority confirmation")
     return LifecycleStatus(
@@ -269,8 +302,13 @@ def plan_lifecycle(*, operation: object, status: LifecycleStatus) -> LifecyclePl
     """Return a non-mutating, fail-closed sequence for a verified enabled lifecycle."""
     if not isinstance(operation, LifecycleOperation):
         raise LifecyclePlanError("lifecycle operation is unsupported")
-    if status.state is not LifecycleState.ENABLED or status.routing is not RoutingDecision.REMOTE:
-        raise LifecyclePlanError("lifecycle operation requires an admitted enabled lifecycle")
+    if (
+        status.state is not LifecycleState.ENABLED
+        or status.routing is not RoutingDecision.REMOTE
+    ):
+        raise LifecyclePlanError(
+            "lifecycle operation requires an admitted enabled lifecycle"
+        )
     actions: tuple[LifecycleAction, ...] = (
         LifecycleAction.PERSIST_MAINTENANCE_REFUSAL,
         LifecycleAction.CLOSE_SCOPES,

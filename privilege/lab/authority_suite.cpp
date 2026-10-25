@@ -2643,6 +2643,10 @@ auto v2_onward_lifecycle(privilege::Launcher &launcher,
         .operation = privilege::BrokerOperation::list,
         .payload = privilege::ListRequest{},
     };
+    const privilege::Request classify{
+        .operation = privilege::BrokerOperation::classify,
+        .payload = privilege::ClassifyRequest{},
+    };
     const privilege::Request close{
         .operation = privilege::BrokerOperation::close,
         .payload = privilege::CloseRequest{.route_id = route.id},
@@ -2716,6 +2720,15 @@ auto v2_onward_lifecycle(privilege::Launcher &launcher,
     const auto opened_second = rpc_exchange(socket_path, open_second);
     const auto launched_second = rpc_exchange(socket_path, launch_second);
     const auto opened_third = rpc_exchange(socket_path, open_third);
+    char drift_token{};
+    const bool policy_drift_ready =
+        ::read(maintenance_signal, &drift_token, 1) == 1 && drift_token == 'D';
+    const auto drifted_classify = rpc_exchange(socket_path, classify);
+    const auto drifted_classification =
+        drifted_classify.has_value() ? privilege::decode_broker_route_response(
+                                           *drifted_classify, privilege::BrokerOperation::classify)
+                                     : privilege::Result<privilege::BrokerRouteReply>{
+                                           std::unexpected{privilege::Error::unavailable}};
     char maintenance_token{};
     const bool maintenance_ready =
         ::read(maintenance_signal, &maintenance_token, 1) == 1 && maintenance_token == 'M';
@@ -2775,6 +2788,8 @@ auto v2_onward_lifecycle(privilege::Launcher &launcher,
            second_lease->route_id.value == second_route.id.value && second_scope != nullptr &&
            second_scope->route_id.value == second_route.id.value && third_lease != nullptr &&
            third_lease->route_id.value == third_route.id.value && !denied.has_value() &&
+           policy_drift_ready && !drifted_classification.has_value() &&
+           drifted_classification.error() == privilege::Error::denied &&
            !drifted_denial.has_value() && final_close_second.has_value() &&
            final_close_third.has_value() && denied.error() == privilege::Error::denied &&
            drifted_denial.error() == privilege::Error::denied && maintenance_ready &&
@@ -4670,6 +4685,43 @@ public_key_drift_refused_at_admission(const privilege::BrokerSocketEndpoint &end
     return changed_enrollment.has_value() && !refused.has_value();
 }
 
+[[nodiscard]] auto serve_policy_drift_classification(privilege::BrokerStatusServer &server,
+                                                     const char *const policy_path,
+                                                     const int signal_descriptor) -> bool {
+    std::ifstream policy_input{policy_path, std::ios::binary};
+    const std::string original_policy{std::istreambuf_iterator<char>{policy_input},
+                                      std::istreambuf_iterator<char>{}};
+    policy_input.close();
+    std::ofstream changed_policy{policy_path, std::ios::trunc};
+    changed_policy << "{\n";
+    changed_policy.close();
+    const char drift_token = 'D';
+    const bool served = !original_policy.empty() && changed_policy.good() &&
+                        ::write(signal_descriptor, &drift_token, 1) == 1 &&
+                        serve_route_rpc_step(server, "policy_drift_classify");
+    std::ofstream restored_policy{policy_path, std::ios::trunc};
+    restored_policy << original_policy;
+    restored_policy.close();
+    return served && restored_policy.good();
+}
+
+[[nodiscard]] auto report_broker_route_rpc_matrix(const bool completed,
+                                                  const bool public_key_drift_refused,
+                                                  const bool drift_classification_served,
+                                                  const bool maintenance_entered,
+                                                  const ServicePrepareProof &proof) -> bool {
+    return check(completed, "broker_route_rpc_open_launch_and_close") &&
+           check(public_key_drift_refused, "broker_route_rpc_changed_enrolled_"
+                                           "public_key_refused_at_admission") &&
+           check(completed, "broker_route_rpc_policy_drift_refuses_launch") &&
+           check(completed && drift_classification_served,
+                 "broker_route_rpc_policy_drift_refuses_classify") &&
+           check(completed && maintenance_entered, "broker_route_rpc_maintenance_closes_scope") &&
+           check(completed, "broker_route_rpc_status_unknown_and_prepare_unavailable") &&
+           check(proof.first_refused && proof.second_refused,
+                 "broker_service_legacy_prepare_refused");
+}
+
 [[nodiscard]] auto broker_route_rpc_matrix(const privilege::AuthorityInstance &instance,
                                            const privilege::Route &route,
                                            const std::filesystem::path &administrator_enrollment)
@@ -4770,9 +4822,12 @@ public_key_drift_refused_at_admission(const privilege::BrokerSocketEndpoint &end
                           serve_route_rpc_step(**server, "open_third");
     const ServicePrepareProof proof =
         launched ? service_prepare_proof(**server, peer_listener.get()) : ServicePrepareProof{};
+    const bool drift_classification_served =
+        launched &&
+        serve_policy_drift_classification(**server, policy_path, maintenance_write.get());
     bool maintenance_entered = false;
     const bool served =
-        launched &&
+        launched && drift_classification_served &&
         serve_rpc_route_sequence(**server, policy_path, maintenance_write, maintenance_entered, 7U);
     int status{};
     maintenance_write.reset();
@@ -4782,14 +4837,8 @@ public_key_drift_refused_at_admission(const privilege::BrokerSocketEndpoint &end
     (*server).reset();
     (void)::rmdir(socket_directory);
     const bool completed = served && child_exited;
-    return check(completed, "broker_route_rpc_open_launch_and_close") &&
-           check(public_key_drift_refused, "broker_route_rpc_changed_enrolled_"
-                                           "public_key_refused_at_admission") &&
-           check(completed, "broker_route_rpc_policy_drift_refuses_launch") &&
-           check(completed && maintenance_entered, "broker_route_rpc_maintenance_closes_scope") &&
-           check(completed, "broker_route_rpc_status_unknown_and_prepare_unavailable") &&
-           check(proof.first_refused && proof.second_refused,
-                 "broker_service_legacy_prepare_refused");
+    return report_broker_route_rpc_matrix(completed, public_key_drift_refused,
+                                          drift_classification_served, maintenance_entered, proof);
 }
 
 [[nodiscard]] auto root_relay_artifact_launches(privilege::BrokerStatusServer &server,

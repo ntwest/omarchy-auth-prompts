@@ -614,9 +614,10 @@ struct BrokerStatusServer::Impl final {
         if (broker == nullptr || policy == nullptr || authority == nullptr || outcomes == nullptr) {
             return std::unexpected{Error::unsupported_operation};
         }
-        const bool changing_route = request.operation == BrokerOperation::open ||
-                                    request.operation == BrokerOperation::launch;
-        if (changing_route) {
+        const bool requires_current_admission = request.operation == BrokerOperation::open ||
+                                                request.operation == BrokerOperation::launch ||
+                                                request.operation == BrokerOperation::classify;
+        if (requires_current_admission) {
             const auto current_policy = RootPolicy::load_root_owned(policy_path);
             if (!current_policy.has_value() || !same_policy(*policy, *current_policy) ||
                 !verify_instance(*authority).has_value()) {

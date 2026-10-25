@@ -752,6 +752,7 @@ lab_relay_native_assertions() {
             broker_route_rpc_open_launch_and_close
             broker_route_rpc_changed_enrolled_public_key_refused_at_admission
             broker_route_rpc_policy_drift_refuses_launch
+            broker_route_rpc_policy_drift_refuses_classify
             broker_route_rpc_maintenance_closes_scope
             broker_route_rpc_socket_tamper_refused broker_route_rpc_unauthorized_group_refused
             broker_route_rpc_status_unknown_and_prepare_unavailable

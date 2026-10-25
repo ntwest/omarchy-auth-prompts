@@ -176,6 +176,17 @@ def test_enabled_refuses_without_live_broker_and_authority_confirmation(tmp_path
     assert confirmed.routing is privilege_root_lifecycle.RoutingDecision.REMOTE
 
 
+def test_inspect_lifecycle_identifies_enabled_without_granting_a_route(tmp_path: Path) -> None:
+    _install(tmp_path, "enabled")
+
+    candidate = privilege_root_lifecycle.inspect_lifecycle(
+        root=tmp_path, proof=_proof(tmp_path)
+    )
+
+    assert candidate.state is privilege_root_lifecycle.LifecycleState.ENABLED
+    assert candidate.routing is privilege_root_lifecycle.RoutingDecision.REFUSE
+
+
 def test_proof_rejects_a_different_root_or_ownership_mismatch(tmp_path: Path) -> None:
     _install(tmp_path, "disabled")
 
