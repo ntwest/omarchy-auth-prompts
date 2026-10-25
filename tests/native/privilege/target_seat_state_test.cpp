@@ -5,6 +5,7 @@
 #include "seat_boot_proof.hpp"
 #include "seat_challenge_verifier.hpp"
 #include "seat_observation.hpp"
+#include "target_controller.hpp"
 #include "types.hpp"
 
 #include <array>
@@ -216,9 +217,10 @@ class FixtureChallengeVerifier final : public privilege::TargetChallengeRecordVe
         .signature = {std::byte{15}},
     };
     const auto accepted = (*state)->accept_observation(observation);
-    const auto fresh = (*state)->is_fresh(job().request_id);
+    const privilege::TargetControllerSeatFreshness &controller_freshness = **state;
+    const auto fresh = controller_freshness.is_fresh(job().request_id);
     clock.time = std::chrono::seconds{4};
-    const auto expired = (*state)->is_fresh(job().request_id);
+    const auto expired = controller_freshness.is_fresh(job().request_id);
     return check(!replay.has_value() && accepted.has_value() && fresh.has_value() &&
                      !expired.has_value(),
                  "boot proof is one-use and freshness expires on target clock");
