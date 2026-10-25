@@ -34,6 +34,7 @@
 #include <string_view>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/types.h>
 #include <sys/un.h>
 #include <sys/wait.h>
@@ -1714,6 +1715,82 @@ target_admission_probe_refused_without_root_services(privilege::BrokerStatusServ
                  "delayed packet gets canonical reply");
 }
 
+[[nodiscard]] auto concurrent_sender_child(const privilege::BrokerSocketEndpoint &endpoint,
+                                           const privilege::Bytes &packet, const int ready,
+                                           const int send_now) -> int {
+    const Descriptor client = connect_client(endpoint.path);
+    const char connected{'C'};
+    const bool ready_to_send = client.get() >= 0 && ::write(ready, &connected, 1U) == 1;
+    char release{};
+    const bool sent = ready_to_send && ::read(send_now, &release, 1U) == 1 && release == 'S' &&
+                      write_packet(client.get(), packet);
+    const bool replied =
+        sent && unknown_response_matches(read_response(client.get()), request_id(std::byte{0x5CU}));
+    return replied ? 0 : 1;
+}
+
+[[nodiscard]] auto concurrent_first_packet_attempt(privilege::BrokerStatusServer &server,
+                                                   const privilege::BrokerSocketEndpoint &endpoint,
+                                                   const privilege::Bytes &packet) -> bool {
+    std::array<int, 2> ready{-1, -1};
+    std::array<int, 2> send_now{-1, -1};
+    if (::pipe2(ready.data(), O_CLOEXEC) != 0) {
+        return false;
+    }
+    Descriptor ready_read{ready[0]};
+    Descriptor ready_write{ready[1]};
+    if (::pipe2(send_now.data(), O_CLOEXEC) != 0) {
+        return false;
+    }
+    Descriptor send_read{send_now[0]};
+    Descriptor send_write{send_now[1]};
+    const int child = ::fork();
+    if (child == 0) {
+        ready_read.reset();
+        send_write.reset();
+        _exit(concurrent_sender_child(endpoint, packet, ready_write.get(), send_read.get()));
+    }
+    if (child < 0) {
+        return false;
+    }
+    ready_write.reset();
+    send_read.reset();
+    char connected{};
+    const char release{'S'};
+    // Race the first send against accept. Waiting until the send completes misses the
+    // credential-capture window that produced PID 0 before the listener fix.
+    const bool released = ::read(ready_read.get(), &connected, 1U) == 1 && connected == 'C' &&
+                          ::write(send_write.get(), &release, 1U) == 1;
+    const bool accepted = released && server.accept_client_for(std::chrono::seconds{1}).has_value();
+    const bool served = accepted && server.serve_request().has_value();
+    if (!released || !accepted) {
+        constexpr int linux_sigkill{9};
+        (void)::syscall(SYS_kill, child, linux_sigkill);
+    }
+    int child_status{};
+    const bool exited = ::waitpid(child, &child_status, 0) == child && child_status == 0;
+    const bool cleared =
+        !server.has_client() || (!server.serve_request().has_value() && !server.has_client());
+    return released && accepted && served && exited && cleared;
+}
+
+[[nodiscard]] auto concurrent_first_packet_keeps_sender_identity() -> bool {
+    const TemporaryDirectory directory;
+    const auto endpoint = endpoint_for(directory);
+    const auto server = privilege::BrokerStatusServer::create(endpoint);
+    if (!check(directory.valid() && server.has_value(), "concurrent sender fixture creates")) {
+        return false;
+    }
+    const auto packet = status_packet(std::byte{0x5CU});
+    constexpr unsigned int attempts{64U};
+    for (unsigned int attempt{}; attempt < attempts; ++attempt) {
+        if (!concurrent_first_packet_attempt(**server, endpoint, packet)) {
+            return check(false, "concurrent first packet retains the live sender identity");
+        }
+    }
+    return check(true, "concurrent first packet retains the live sender identity");
+}
+
 [[nodiscard]] auto empty_probe_does_not_delay_next_client() -> bool {
     const TemporaryDirectory directory;
     const auto endpoint = endpoint_for(directory);
@@ -1955,6 +2032,7 @@ auto main() -> int {
         preexisting_target_is_refused() && writable_socket_parent_is_refused() &&
         bound_socket_is_removed_for_restart() && post_bind_failure_removes_socket() &&
         silent_client_cannot_block_next_accept() && delayed_first_packet_is_served() &&
+        concurrent_first_packet_keeps_sender_identity() &&
         empty_probe_does_not_delay_next_client() && clean_disconnect_is_discarded() &&
         zero_packet_is_retained_by_clean_disconnect_probe() &&
         malformed_packet_is_retained_by_clean_disconnect_probe() &&

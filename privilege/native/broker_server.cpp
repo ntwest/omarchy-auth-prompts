@@ -1412,7 +1412,9 @@ auto BrokerStatusServer::create(const BrokerSocketEndpoint &endpoint)
         return std::unexpected{Error::denied};
     }
     Descriptor listener{::socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | SOCK_NONBLOCK, 0)};
-    if (!listener.valid()) {
+    // A peer may send its first packet before accept4 returns. Enable capture on the listener
+    // before bind/listen so the accepted socket inherits both options from its first packet.
+    if (!listener.valid() || !KernelPeer::enable_capture(listener.get()).has_value()) {
         return std::unexpected{Error::unavailable};
     }
     const sockaddr_un address = socket_address(endpoint.path);
