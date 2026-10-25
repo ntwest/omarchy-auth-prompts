@@ -31,15 +31,32 @@ def native_assertion_records(output: str) -> list[str]:
 
 
 def test_authority_image_matches_transition_helper_admission() -> None:
-    """Capture must use the helper's pinned path after maintenance unmounts the old image."""
+    """The helper admits only the lab and installed paths used by its callers."""
     repository = Path(__file__).resolve().parent.parent
     guest = (repository / "privilege/lab/guest-run.sh").read_text()
     transition = (repository / "privilege/lab/policy-transition").read_text()
-    image = re.search(r"local image=(/mnt/omarchy-privilege-lab-data/[^\s]+)", guest)
-    accepted = re.search(r"\[\[ \$image == (/mnt/omarchy-privilege-lab-data/[^\s]+) \]\]", transition)
-    assert image is not None
+    native = (repository / "privilege/native/policy_image.cpp").read_text()
+    authority = guest.split("\nauthority() {\n", maxsplit=1)[1].split(
+        "\nbootstrap() {\n", maxsplit=1
+    )[0]
+    authority_image = re.search(r"local image=(/var/lib/omarchy-privilege/[^\s]+)", authority)
+    accepted = re.search(
+        r"case \$image in\n\s*(/mnt/omarchy-privilege-lab-data/[^|\s]+)\|"
+        r"(/var/lib/omarchy-privilege/[^)\s]+)\) ;;",
+        transition,
+    )
+    native_image = re.search(
+        r"constexpr char runtime_profile_image_path\[\]\{\n\s*\"([^\"]+)\",",
+        native,
+    )
+    assert authority_image is not None
     assert accepted is not None
-    assert image.group(1) == accepted.group(1)
+    assert native_image is not None
+    assert accepted.groups() == (
+        "/mnt/omarchy-privilege-lab-data/policy.squashfs",
+        "/var/lib/omarchy-privilege/policy/profile.squashfs",
+    )
+    assert authority_image.group(1) == accepted.group(2) == native_image.group(1)
     maintenance = guest.index("privilege_policy_suite maintenance")
     old_image_removal = guest.index('rm -f -- "$image"', maintenance)
     assert maintenance < guest.index("mountpoint -q /run/omarchy-policy-image") < old_image_removal

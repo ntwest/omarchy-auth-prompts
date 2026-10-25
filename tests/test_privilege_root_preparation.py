@@ -138,6 +138,94 @@ def _staging_root(tmp_path: Path) -> Path:
     return root
 
 
+def _derived_ssh_public(module: _RootPreparationModule, path: Path) -> str:
+    derive: object = module.__getattribute__("_ssh_public_key")
+    if not callable(derive):
+        raise RuntimeError("root preparation helper has no SSH public-key derivation")
+    public_key = derive(path)
+    if not isinstance(public_key, str):
+        raise RuntimeError("root preparation helper returned an invalid SSH public key")
+    return public_key
+
+
+def test_ssh_public_key_canonicalizes_ordinary_ssh_keygen_comment(
+    tmp_path: Path,
+) -> None:
+    module = _root_preparation()
+    key = tmp_path / "broker"
+    generated = subprocess.run(
+        (
+            "/usr/bin/ssh-keygen",
+            "-q",
+            "-t",
+            "ed25519",
+            "-N",
+            "",
+            "-C",
+            "root@omarchy-legion-laptop",
+            "-f",
+            str(key),
+        ),
+        check=False,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+    )
+
+    assert generated.returncode == 0, generated.stderr.decode("ascii")
+    public_line = key.with_suffix(".pub").read_text(encoding="ascii").strip()
+    expected_type, expected_blob, _ = public_line.split(" ", maxsplit=2)
+    assert _derived_ssh_public(module, key) == f"{expected_type} {expected_blob}"
+
+
+def test_ssh_public_key_canonicalizes_sk_fixture_comment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    module = _root_preparation()
+    key_type = "sk-ssh-ed25519@openssh.com"
+    blob = (
+        "AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAAAAIFeaWb7JplXw887WzS6P6buV"
+        "RlvnqoYjpmlWe+eb5yLXAAAAB3NzaDpudHc="
+    )
+
+    def _keygen(*args: object, **kwargs: object) -> subprocess.CompletedProcess[bytes]:
+        del args, kwargs
+        return subprocess.CompletedProcess(
+            args=("/usr/bin/ssh-keygen",),
+            returncode=0,
+            stdout=f"{key_type} {blob} owner-key-0406\n".encode("ascii"),
+        )
+
+    monkeypatch.setattr(subprocess, "run", _keygen)
+
+    assert _derived_ssh_public(module, tmp_path / "owner") == f"{key_type} {blob}"
+
+
+@pytest.mark.parametrize(
+    "output",
+    [
+        b"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFeaWb7JplXw887WzS6P6buVRlvnqoYjpmlWe+eb5yLX\n\n",
+        b"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFeaWb7JplXw887WzS6P6buVRlvnqoYjpmlWe+eb5yLX\n"
+        b"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFeaWb7JplXw887WzS6P6buVRlvnqoYjpmlWe+eb5yLX\n",
+        b"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFeaWb7JplXw887WzS6P6buVRlvnqoYjpmlWe+eb5yLX comment\r\n",
+    ],
+)
+def test_ssh_public_key_rejects_noncanonical_output(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, output: bytes
+) -> None:
+    module = _root_preparation()
+
+    def _keygen(*args: object, **kwargs: object) -> subprocess.CompletedProcess[bytes]:
+        del args, kwargs
+        return subprocess.CompletedProcess(
+            args=("/usr/bin/ssh-keygen",), returncode=0, stdout=output
+        )
+
+    monkeypatch.setattr(subprocess, "run", _keygen)
+
+    with pytest.raises(module.RootPreparationError, match="root key binding"):
+        _derived_ssh_public(module, tmp_path / "bootstrap")
+
+
 def test_check_is_read_only_and_stage_copies_the_exact_candidate(
     tmp_path: Path,
 ) -> None:

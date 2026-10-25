@@ -481,12 +481,30 @@ def _ssh_public_key(path: Path) -> str:
         completed.returncode != 0
         or len(completed.stdout) > _MAX_CHECKER_OUTPUT_BYTES
         or not completed.stdout.endswith(b"\n")
+        or completed.stdout.count(b"\n") != 1
     ):
         raise RootPreparationError("root key binding cannot be verified")
     try:
-        return completed.stdout.decode("ascii").removesuffix("\n")
+        public_line = completed.stdout.decode("ascii").removesuffix("\n")
     except UnicodeDecodeError as error:
         raise RootPreparationError("root key binding cannot be verified") from error
+    if "\r" in public_line:
+        raise RootPreparationError("root key binding cannot be verified")
+    fields = public_line.split(" ", maxsplit=2)
+    if (
+        len(fields) not in {2, 3}
+        or not fields[0]
+        or not fields[1]
+        or (len(fields) == 3 and not fields[2])
+    ):
+        raise RootPreparationError("root key binding cannot be verified")
+    try:
+        key_blob = base64.b64decode(fields[1], validate=True)
+    except ValueError as error:
+        raise RootPreparationError("root key binding cannot be verified") from error
+    if not key_blob or base64.b64encode(key_blob).decode("ascii") != fields[1]:
+        raise RootPreparationError("root key binding cannot be verified")
+    return f"{fields[0]} {fields[1]}"
 
 
 def _validate_root_policy(
