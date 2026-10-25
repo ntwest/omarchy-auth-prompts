@@ -63,7 +63,7 @@ activate() {
     snapshot_device=$(/usr/bin/stat --format='%d' "$image")
     snapshot_inode=$(/usr/bin/stat --format='%i' "$image")
     [[ $snapshot_device =~ ^[1-9][0-9]*$ && $snapshot_inode =~ ^[1-9][0-9]*$ ]]
-    /usr/bin/printf 'version=1\nprofile=%s\npid=%s\nstart=%s\nmount_namespace=%s\nbus_owner=%s\nsnapshot_sha256=%s\nsnapshot_verity_sha256=%s\nsnapshot_device=%s\nsnapshot_inode=%s\npolkit_package=127-3\nauthority_executable=/usr/lib/polkit-1/polkitd\nsnapshot_image=/mnt/omarchy-privilege-lab-data/policy.squashfs\nboot_sha256=%s\ngeneration=%s\n' "$profile" "$pid" "$start" "$mount_namespace" "$owner" "$image_digest" "$verity_digest" "$snapshot_device" "$snapshot_inode" "$boot" "$generation" >"$instance"
+    /usr/bin/printf 'version=1\nprofile=%s\npid=%s\nstart=%s\nmount_namespace=%s\nbus_owner=%s\nsnapshot_sha256=%s\nsnapshot_verity_sha256=%s\nsnapshot_device=%s\nsnapshot_inode=%s\npolkit_package=128-1\nauthority_executable=/usr/lib/polkit-1/polkitd\nsnapshot_image=/mnt/omarchy-privilege-lab-data/policy.squashfs\nboot_sha256=%s\ngeneration=%s\n' "$profile" "$pid" "$start" "$mount_namespace" "$owner" "$image_digest" "$verity_digest" "$snapshot_device" "$snapshot_inode" "$boot" "$generation" >"$instance"
     /usr/bin/chmod 0600 "$instance"
     /usr/bin/printf 'enabled\n' >"$mode"
     /usr/bin/chmod 0600 "$mode"

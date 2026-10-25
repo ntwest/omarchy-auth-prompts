@@ -23,12 +23,20 @@ from privilege_origin_wire import (
     OriginRelayActivateRequest,
     OriginRelayActivateSuccess,
     OriginRelayOperation,
+    OriginRelayPreflightRequest,
     OriginRelayPreflightSuccess,
     OriginRelayProtocolError,
     OriginRelayRefusal,
     OriginRelayRequest,
     decode_origin_relay_request,
     decode_origin_relay_response,
+)
+from privilege_requester_proof_wire import (
+    RequesterProofProtocolError,
+    RequesterProofRefusal,
+    RequesterProofRequest,
+    decode_requester_proof_request,
+    decode_requester_proof_response,
 )
 from privilege_target_exchange import (
     TargetExchangeOperation,
@@ -41,6 +49,7 @@ _LENGTH_BYTES = 4
 _REQUEST_MAGIC = b"PTXQ\x01"
 _RESPONSE_MAGIC = b"PTXA\x01"
 _ORIGIN_REQUEST_MAGIC = b"PRAQ\x01"
+_REQUESTER_PROOF_MAGIC = b"PRPQ\x01"
 _MINIMUM_REQUEST_BYTES = len(_REQUEST_MAGIC) + 1
 _MINIMUM_RESPONSE_BYTES = len(_RESPONSE_MAGIC) + 2
 _OPERATIONS = frozenset(range(1, 8))
@@ -159,6 +168,15 @@ def _origin_operation(request: OriginRelayRequest) -> OriginRelayOperation:
     if isinstance(request, OriginRelayActivateRequest):
         return OriginRelayOperation.activate
     return OriginRelayOperation.preflight
+
+
+def _requester_proof_request(packet: bytes) -> RequesterProofRequest:
+    try:
+        return decode_requester_proof_request(packet)
+    except RequesterProofProtocolError as error:
+        raise PrivilegeScopedRelayError(
+            "scoped relay requester proof request is malformed"
+        ) from error
 
 
 def _close_control_descriptors(control: list[tuple[int, int, bytes]]) -> None:
@@ -301,6 +319,32 @@ def _validate_origin_response(response: bytes, request: OriginRelayRequest) -> N
         )
 
 
+def _validate_requester_proof_response(
+    response: bytes, request: RequesterProofRequest
+) -> None:
+    try:
+        reply = decode_requester_proof_response(response)
+    except RequesterProofRefusal:
+        return
+    except RequesterProofProtocolError as error:
+        raise PrivilegeScopedRelayError(
+            "broker requester proof response is malformed"
+        ) from error
+    proof = reply.proof
+    notice = request.notice
+    if (
+        proof.route_id != notice.route_id
+        or proof.request_id != notice.request_id
+        or proof.target_preflight_nonce != notice.target_nonce
+        or proof.invocation_digest != notice.invocation_digest
+        or not reply.sidecar.record
+        or not reply.sidecar.signature
+    ):
+        raise PrivilegeScopedRelayError(
+            "broker requester proof response does not bind its request"
+        )
+
+
 def _send_broker_request(channel: BrokerSocket, request: bytes) -> None:
     if channel.send(request) != len(request):
         raise PrivilegeScopedRelayError(
@@ -338,6 +382,15 @@ def _origin_exchange(
     return response
 
 
+def _requester_proof_exchange(
+    channel: BrokerSocket, request: RequesterProofRequest, packet: bytes
+) -> bytes:
+    _send_broker_request(channel, packet)
+    response = _receive_broker_response(channel)
+    _validate_requester_proof_response(response, request)
+    return response
+
+
 def _write_all(writer: BinaryWriter, contents: bytes) -> None:
     offset = 0
     while offset < len(contents):
@@ -359,6 +412,8 @@ def relay(
 ) -> None:
     """Relay origin preflight then PTX frames until SSH EOF with one socket each."""
     target_exchange_started = False
+    origin_preflight: OriginRelayPreflightSuccess | None = None
+    requester_proof_sent = False
     while True:
         request = _read_frame(reader)
         if request is None:
@@ -374,6 +429,39 @@ def relay(
                 response = _origin_exchange(origin_channel, origin_request, request)
             finally:
                 origin_channel.close()
+            if isinstance(origin_request, OriginRelayPreflightRequest):
+                try:
+                    reply = decode_origin_relay_response(response)
+                except OriginRelayRefusal:
+                    pass
+                except OriginRelayProtocolError as error:
+                    raise PrivilegeScopedRelayError(
+                        "broker origin response is malformed"
+                    ) from error
+                else:
+                    if not isinstance(reply, OriginRelayPreflightSuccess):
+                        raise PrivilegeScopedRelayError(
+                            "broker origin preflight response is invalid"
+                        )
+                    origin_preflight = reply
+        elif request.startswith(_REQUESTER_PROOF_MAGIC):
+            if target_exchange_started or requester_proof_sent:
+                raise PrivilegeScopedRelayError(
+                    "scoped relay requester proof is out of order"
+                )
+            proof_request = _requester_proof_request(request)
+            if origin_preflight is None or proof_request.notice != origin_preflight:
+                raise PrivilegeScopedRelayError(
+                    "scoped relay requester proof does not bind the target preflight"
+                )
+            proof_channel = connect()
+            try:
+                response = _requester_proof_exchange(
+                    proof_channel, proof_request, request
+                )
+            finally:
+                proof_channel.close()
+            requester_proof_sent = True
         else:
             operation = _request_operation(request)
             target_exchange_started = True

@@ -95,6 +95,7 @@ RELEASE_FILES: list[str] = [
     "polkit-dialog/manifest.json",
     "bin/pkexec-queued",
     "bin/privilege-seat",
+    "bin/privilege-test-remote",
     "bin/privilege-scoped-relay",
     "bin/yk-has-cred",
     "bin/auth-turn",

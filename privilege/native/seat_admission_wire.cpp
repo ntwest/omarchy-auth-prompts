@@ -1,5 +1,7 @@
 #include "seat_admission_wire.hpp"
 
+#include "protocol.hpp"
+
 #include "types.hpp"
 
 #include <algorithm>
@@ -40,7 +42,17 @@ template <std::size_t Size>
     const auto operation = std::to_integer<std::uint8_t>(value);
     return operation == static_cast<std::uint8_t>(SeatAdmissionOperation::begin) ||
            operation == static_cast<std::uint8_t>(SeatAdmissionOperation::admit) ||
-           operation == static_cast<std::uint8_t>(SeatAdmissionOperation::cancel);
+           operation == static_cast<std::uint8_t>(SeatAdmissionOperation::cancel) ||
+           operation == static_cast<std::uint8_t>(SeatAdmissionOperation::approval);
+}
+
+[[nodiscard]] auto canonical_approval(const ByteView record) -> bool {
+    const auto decoded = decode_approval_record_v2(record);
+    if (!decoded.has_value()) {
+        return false;
+    }
+    const auto encoded = encode_approval_record_v2(*decoded);
+    return encoded.has_value() && std::ranges::equal(*encoded, record);
 }
 
 [[nodiscard]] auto valid_error(const Error value) noexcept -> bool {
@@ -194,6 +206,34 @@ class Reader final {
     };
 }
 
+[[nodiscard]] auto read_approval_success(Reader &reader)
+    -> Result<SeatAdmissionApprovalWireSuccess> {
+    auto record = reader.blob();
+    auto signature =
+        record.has_value() ? reader.blob() : Result<Bytes>{std::unexpected{record.error()}};
+    if (!record.has_value() || !signature.has_value() || !reader.at_end() ||
+        !canonical_approval(*record)) {
+        return std::unexpected{Error::invalid_input};
+    }
+    return SeatAdmissionApprovalWireSuccess{
+        .approval_record = std::move(*record),
+        .signature = std::move(*signature),
+    };
+}
+
+[[nodiscard]] auto read_refusal(Reader &reader, const SeatAdmissionOperation operation)
+    -> Result<SeatAdmissionWireRefusal> {
+    const auto error = reader.byte();
+    if (!error.has_value() || !reader.at_end()) {
+        return std::unexpected{Error::invalid_input};
+    }
+    const auto value = static_cast<Error>(std::to_integer<std::uint8_t>(*error));
+    if (!valid_error(value)) {
+        return std::unexpected{Error::invalid_input};
+    }
+    return SeatAdmissionWireRefusal{.operation = operation, .error = value};
+}
+
 } // namespace
 
 auto is_seat_admission_wire_request(const ByteView frame) -> bool {
@@ -230,6 +270,13 @@ auto encode_seat_admission_wire_request(const SeatAdmissionWireRequestMessage &r
         if (!nonzero(cancel->request_id.value) ||
             !writer.byte(static_cast<std::byte>(SeatAdmissionOperation::cancel)) ||
             !writer.bytes(cancel->request_id.value)) {
+            return std::unexpected{Error::invalid_input};
+        }
+    } else if (const auto *const approval = std::get_if<SeatAdmissionApprovalWireRequest>(&request);
+               approval != nullptr) {
+        if (!nonzero(approval->request_id.value) ||
+            !writer.byte(static_cast<std::byte>(SeatAdmissionOperation::approval)) ||
+            !writer.bytes(approval->request_id.value)) {
             return std::unexpected{Error::invalid_input};
         }
     } else {
@@ -277,6 +324,9 @@ auto decode_seat_admission_wire_request(ByteView frame, const SeatAdmissionPacke
     if (!request_id.has_value() || !reader.at_end() || !nonzero(*request_id)) {
         return std::unexpected{Error::invalid_input};
     }
+    if (type == SeatAdmissionOperation::approval) {
+        return SeatAdmissionApprovalWireRequest{.request_id = {.value = *request_id}};
+    }
     return SeatAdmissionCancelWireRequest{.request_id = {.value = *request_id}};
 }
 
@@ -305,6 +355,15 @@ auto encode_seat_admission_wire_response(const SeatAdmissionWireResponse &respon
         if (!nonzero(cancelled->request_id.value) ||
             !writer.byte(static_cast<std::byte>(SeatAdmissionOperation::cancel)) ||
             !writer.byte(success_tag) || !writer.bytes(cancelled->request_id.value)) {
+            return std::unexpected{Error::invalid_input};
+        }
+    } else if (const auto *const approved =
+                   std::get_if<SeatAdmissionApprovalWireSuccess>(&response);
+               approved != nullptr) {
+        if (!canonical_approval(approved->approval_record) ||
+            !writer.byte(static_cast<std::byte>(SeatAdmissionOperation::approval)) ||
+            !writer.byte(success_tag) || !writer.blob(approved->approval_record) ||
+            !writer.blob(approved->signature)) {
             return std::unexpected{Error::invalid_input};
         }
     } else if (const auto *const refusal = std::get_if<SeatAdmissionWireRefusal>(&response);
@@ -337,17 +396,11 @@ auto decode_seat_admission_wire_response(ByteView frame,
         return std::unexpected{Error::invalid_input};
     }
     if (*tag == refusal_tag) {
-        const auto error = reader.byte();
-        if (!error.has_value() || !reader.at_end()) {
-            return std::unexpected{Error::invalid_input};
+        const auto refusal = read_refusal(reader, expected);
+        if (!refusal.has_value()) {
+            return std::unexpected{refusal.error()};
         }
-        const auto value = static_cast<Error>(std::to_integer<std::uint8_t>(*error));
-        return valid_error(value)
-                   ? Result<SeatAdmissionWireResponse>{SeatAdmissionWireRefusal{
-                         .operation = expected,
-                         .error = value,
-                     }}
-                   : Result<SeatAdmissionWireResponse>{std::unexpected{Error::invalid_input}};
+        return *refusal;
     }
     if (*tag != success_tag) {
         return std::unexpected{Error::invalid_input};
@@ -365,6 +418,13 @@ auto decode_seat_admission_wire_response(ByteView frame,
             return std::unexpected{Error::invalid_input};
         }
         return SeatAdmissionCancelWireSuccess{.request_id = {.value = *request_id}};
+    }
+    if (expected == SeatAdmissionOperation::approval) {
+        auto approved = read_approval_success(reader);
+        if (!approved.has_value()) {
+            return std::unexpected{approved.error()};
+        }
+        return std::move(*approved);
     }
     if (expected != SeatAdmissionOperation::admit) {
         return std::unexpected{Error::invalid_input};

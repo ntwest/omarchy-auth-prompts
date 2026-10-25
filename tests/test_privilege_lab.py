@@ -72,7 +72,7 @@ def write_report(
                     "qemu_sha256": "2" * 64,
                     "qemu_package_sha256": "3" * 64,
                     "polkit_package_sha256": "4" * 64,
-                    "polkit_package_source_url": "https://archive.archlinux.org/packages/p/polkit/polkit-127-3-x86_64.pkg.tar.zst",
+                    "polkit_package_source_url": "https://archive.archlinux.org/packages/p/polkit/polkit-128-1-x86_64.pkg.tar.zst",
                     "polkit_package_signature_status": "verified",
                     "polkit_package_signer": "83BC8889351B5DEBBB68416EB8AC08600F108CDF",
                 },
@@ -224,6 +224,90 @@ def test_guest_runner_refuses_host_execution() -> None:
 
     assert result.returncode == 69
     assert "outside the disposable privilege lab guest" in result.stderr
+
+
+def test_install_prepare_runner_is_an_opt_in_disposable_guest_suite() -> None:
+    """The root-preparation acceptance suite must not fall through as unknown host work.
+
+    This fails if its runner entry is removed or if a misspelled suite can reach a
+    host-side execution path instead of the existing explicit lab gate.
+    """
+    result = subprocess.run(
+        ["/bin/bash", str(REPO / "privilege/lab/run.sh"), "install-prepare"],
+        capture_output=True,
+        check=False,
+        text=True,
+        timeout=10,
+    )
+
+    assert result.returncode == 69
+    assert "set OMARCHY_PRIVILEGE_LAB=1" in result.stderr
+    assert "unsupported privilege lab suite" not in result.stderr
+
+
+def test_install_prepare_report_requires_only_bounded_public_evidence(
+    tmp_path: Path,
+) -> None:
+    """The new root-preparation evidence accepts hashes, never paths or private material.
+
+    A report missing one of these fields must fail instead of being treated as a
+    complete inactive-staging acceptance.
+    """
+    checks = {
+        "tampered_candidate_refused_no_publication": True,
+        "candidate_checked_and_staged_read_only": True,
+        "software_ed25519_identity_is_public_and_idempotent": True,
+        "policy_collection_is_pending_review_only": True,
+        "no_live_install_pam_ssh_or_service_changes": True,
+        "guest_has_no_host_directory_usb_or_network": True,
+    }
+    evidence = {
+        "image_sha256": "0" * 64,
+        "guest_source_sha256": "1" * 64,
+        "qemu_sha256": "2" * 64,
+        "qemu_package_sha256": "3" * 64,
+        "polkit_package_sha256": "4" * 64,
+        "polkit_package_source_url": "https://archive.archlinux.org/packages/p/polkit/polkit-128-1-x86_64.pkg.tar.zst",
+        "polkit_package_signature_status": "verified",
+        "polkit_package_signer": "83BC8889351B5DEBBB68416EB8AC08600F108CDF",
+        "install_prepare_source_manifest_sha256": "5" * 64,
+        "install_prepare_seed_manifest_sha256": "6" * 64,
+        "install_prepare_seed_iso_sha256": "7" * 64,
+        "install_prepare_candidate_manifest_sha256": "8" * 64,
+        "install_prepare_staged_tree_sha256": "9" * 64,
+        "install_prepare_identity_public_facts_sha256": "a" * 64,
+        "install_prepare_policy_pending_review_sha256": "b" * 64,
+    }
+    report_path = tmp_path / "install-prepare.json"
+    write_report(
+        report_path,
+        checks=checks,
+        evidence=evidence,
+        events=[
+            {
+                "phase": "install-prepare",
+                "request_id": "install-prepare-v1",
+                "outcome": "passed",
+            }
+        ],
+    )
+
+    report = PrivilegeVM(transport=FixtureTransport(report_path)).run_suite(
+        "install-prepare"
+    )
+
+    assert report.passed
+    assert report.evidence["install_prepare_candidate_manifest_sha256"] == "8" * 64
+
+    evidence.pop("install_prepare_policy_pending_review_sha256")
+    write_report(
+        report_path,
+        checks=checks,
+        evidence=evidence,
+        events=[],
+    )
+    with pytest.raises(ValidationError, match="invalid evidence"):
+        PrivilegeVM(transport=FixtureTransport(report_path)).run_suite("install-prepare")
 
 
 def test_guest_preparation_identity_changes_with_source_or_attempt() -> None:
@@ -637,7 +721,7 @@ def test_admission_serial_attests_root_helper_outside_native_assertions(
                 "qemu_sha256": "2" * 64,
                 "qemu_package_sha256": "3" * 64,
                 "polkit_package_sha256": "4" * 64,
-                "polkit_package_source_url": "https://archive.archlinux.org/packages/p/polkit/polkit-127-3-x86_64.pkg.tar.zst",
+                "polkit_package_source_url": "https://archive.archlinux.org/packages/p/polkit/polkit-128-1-x86_64.pkg.tar.zst",
                 "polkit_package_signature_status": "verified",
                 "polkit_package_signer": "83BC8889351B5DEBBB68416EB8AC08600F108CDF",
             },

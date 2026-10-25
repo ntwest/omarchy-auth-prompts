@@ -42,8 +42,8 @@ guest_data_device() {
 
 prepare() {
     package_dir=/var/lib/omarchy-privilege-lab-package
-    package="$package_dir/polkit-127-3-x86_64.pkg.tar.zst"
-    package_url="https://archive.archlinux.org/packages/p/polkit/polkit-127-3-x86_64.pkg.tar.zst"
+    package="$package_dir/polkit-128-1-x86_64.pkg.tar.zst"
+    package_url="https://archive.archlinux.org/packages/p/polkit/polkit-128-1-x86_64.pkg.tar.zst"
     install --directory --mode 0700 "$package_dir"
     # The signed cloud image can ship without an initialized pacman keyring. Populate it only
     # from the Arch keyring packaged inside that verified image before installing anything.
@@ -71,7 +71,7 @@ prepare() {
     emit "package_signature verified"
     emit "package_signer $package_signer"
     pacman --upgrade --noconfirm "$package"
-    test "$(pacman -Q polkit | awk '{print $2}')" = "127-3"
+    test "$(pacman -Q polkit | awk '{print $2}')" = "128-1"
     pacman --sync --noconfirm gcc libfido2 make patch fsverity-utils python-pytest squashfs-tools
     command -v fsverity >/dev/null
     command -v mksquashfs >/dev/null
@@ -1445,7 +1445,7 @@ policy() {
     kernel_release=$(uname -r)
     emit "kernel_release=$kernel_release"
     test -f /var/lib/omarchy-privilege-lab-prepared
-    test "$(pacman -Q polkit | awk '{print $2}')" = 127-3
+    test "$(pacman -Q polkit | awk '{print $2}')" = 128-1
     test "$(id -u ntw)" = 1000
     # Observe the reboot state before any cleanup or service restart can hide it.
     if test -f /var/lib/omarchy-privilege-lab/resume-policy; then

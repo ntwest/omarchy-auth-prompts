@@ -1,5 +1,7 @@
 #include "seat_key_binding.hpp"
 
+#include "seat_popup_service.hpp"
+
 #include "types.hpp"
 
 #include <algorithm>
@@ -95,9 +97,12 @@ auto close_descriptor(const int descriptor) -> void {
     }
 }
 
-[[nodiscard]] auto wait_for_child_until(const int child, const MonotonicClock::time_point deadline)
-    -> std::optional<int> {
+[[nodiscard]] auto wait_for_child_until(const int child, const MonotonicClock::time_point deadline,
+                                        const SeatPopupReplyGuard *guard) -> std::optional<int> {
     for (;;) {
+        if (guard != nullptr && !guard->check().has_value()) {
+            return std::nullopt;
+        }
         int status{};
         const int waited = ::waitpid(child, &status, do_not_block);
         if (waited == child) {
@@ -153,7 +158,7 @@ auto terminate_child(const int child_pidfd, const int child, const int output_de
 }
 
 auto execute_ssh_keygen(const int null_descriptor, const int output_descriptor,
-                        const std::filesystem::path &private_key) -> void {
+                        char *private_key_argument) -> void {
     if (null_descriptor < 0 || ::dup2(null_descriptor, STDIN_FILENO) < 0 ||
         ::dup2(output_descriptor, STDOUT_FILENO) < 0 ||
         ::dup2(null_descriptor, STDERR_FILENO) < 0 || !close_inherited_descriptors()) {
@@ -162,9 +167,8 @@ auto execute_ssh_keygen(const int null_descriptor, const int output_descriptor,
     char executable[] = "/usr/bin/ssh-keygen";
     char public_option[] = "-y";
     char file_option[] = "-f";
-    std::string private_key_argument = private_key.string();
     char *const arguments[]{
-        executable, public_option, file_option, private_key_argument.data(), nullptr,
+        executable, public_option, file_option, private_key_argument, nullptr,
     };
     char *const environment[]{nullptr};
     ::execve(executable, arguments, environment);
@@ -193,6 +197,7 @@ struct RunningSshKeygen final {
         close_descriptor(pipe_descriptors[1]);
         return std::unexpected{Error::unavailable};
     }
+    std::string private_key_argument = private_key.string();
     const int child = ::fork();
     if (child < 0) {
         close_descriptor(pipe_descriptors[0]);
@@ -214,7 +219,7 @@ struct RunningSshKeygen final {
             _exit(127);
         }
         const int null_descriptor = ::open("/dev/null", O_RDWR | O_CLOEXEC);
-        execute_ssh_keygen(null_descriptor, pipe_descriptors[1], private_key);
+        execute_ssh_keygen(null_descriptor, pipe_descriptors[1], private_key_argument.data());
     }
     close_descriptor(pipe_descriptors[1]);
     close_descriptor(start_descriptors[0]);
@@ -264,9 +269,18 @@ struct RunningSshKeygen final {
     return false;
 }
 
+[[nodiscard]] auto check_binding_guard(const SeatPopupReplyGuard *guard) -> Result<void> {
+    return guard == nullptr ? Result<void>{} : guard->check();
+}
+
 [[nodiscard]] auto bounded_ssh_keygen_output(const std::filesystem::path &private_key,
-                                             const bool force_pidfd_open_failure = false)
+                                             const bool force_pidfd_open_failure = false,
+                                             const SeatPopupReplyGuard *guard = nullptr)
     -> Result<Bytes> {
+    const auto before = check_binding_guard(guard);
+    if (!before.has_value()) {
+        return std::unexpected{before.error()};
+    }
     const auto process = start_ssh_keygen(private_key, force_pidfd_open_failure);
     if (!process.has_value()) {
         return std::unexpected{process.error()};
@@ -275,6 +289,11 @@ struct RunningSshKeygen final {
     bool pipe_closed{};
     const auto deadline = MonotonicClock::now() + helper_timeout;
     while (!pipe_closed) {
+        const auto live = check_binding_guard(guard);
+        if (!live.has_value()) {
+            terminate_child(process->child_pidfd, process->child, process->output_descriptor);
+            return std::unexpected{live.error()};
+        }
         const auto remaining = deadline - MonotonicClock::now();
         if (remaining <= MonotonicClock::duration::zero()) {
             terminate_child(process->child_pidfd, process->child, process->output_descriptor);
@@ -285,7 +304,7 @@ struct RunningSshKeygen final {
                                 ? std::numeric_limits<int>::max()
                                 : static_cast<int>(milliseconds.count());
         pollfd ready{.fd = process->output_descriptor, .events = POLLIN, .revents = 0};
-        const int polled = ::poll(&ready, 1U, timeout);
+        const int polled = ::poll(&ready, 1U, guard == nullptr ? timeout : std::min(timeout, 50));
         if (polled < 0) {
             if (errno == EINTR) {
                 continue;
@@ -304,7 +323,7 @@ struct RunningSshKeygen final {
         pipe_closed = *read;
     }
     close_descriptor(process->output_descriptor);
-    const auto status = wait_for_child_until(process->child, deadline);
+    const auto status = wait_for_child_until(process->child, deadline, guard);
     if (!status.has_value()) {
         terminate_child(process->child_pidfd, process->child, -1);
         return std::unexpected{Error::unavailable};
@@ -397,15 +416,39 @@ struct RunningSshKeygen final {
     return std::equal(prefix.begin(), prefix.end(), decoded->begin()) ? decoded : std::nullopt;
 }
 
+[[nodiscard]] auto hardware_public_blob(const ByteView output) -> Result<Bytes> {
+    // INVARIANT: ByteView is contiguous byte storage, borrowed only during this call.
+    const std::string_view line{reinterpret_cast<const char *>(output.data()), output.size()};
+    constexpr std::string_view type{"sk-ssh-ed25519@openssh.com "};
+    if (!line.starts_with(type)) {
+        return std::unexpected{Error::denied};
+    }
+    const auto key = line.substr(type.size());
+    const auto decoded = decode_base64(key.substr(0U, key.find_first_of(" \t\r\n")));
+    if (!decoded.has_value() || decoded->size() != 77U) {
+        return std::unexpected{Error::denied};
+    }
+    // INVARIANT: decoded owns these bytes for the entire comparison; no view escapes.
+    const std::string_view blob{reinterpret_cast<const char *>(decoded->data()), decoded->size()};
+    constexpr std::string_view prefix{"\0\0\0\x1ask-ssh-ed25519@openssh.com\0\0\0\x20", 34U};
+    constexpr std::string_view application{"\0\0\0\x07ssh:ntw", 11U};
+    if (!blob.starts_with(prefix) || !blob.ends_with(application)) {
+        return std::unexpected{Error::denied};
+    }
+    return *decoded;
+}
+
 class SshKeygenSeatKeyBindingProof final : public SeatKeyBindingProof {
   public:
-    explicit SshKeygenSeatKeyBindingProof(const bool force_pidfd_open_failure = false)
-        : force_pidfd_open_failure_{force_pidfd_open_failure} {}
+    explicit SshKeygenSeatKeyBindingProof(const bool force_pidfd_open_failure = false,
+                                          const SeatPopupReplyGuard *guard = nullptr)
+        : force_pidfd_open_failure_{force_pidfd_open_failure}, guard_{guard} {}
 
     [[nodiscard]] auto prove(const std::filesystem::path &private_key,
                              const MachineIdentity &enrolled_identity) const
         -> Result<void> override {
-        const auto output = bounded_ssh_keygen_output(private_key, force_pidfd_open_failure_);
+        const auto output =
+            bounded_ssh_keygen_output(private_key, force_pidfd_open_failure_, guard_);
         if (!output.has_value()) {
             return std::unexpected{output.error()};
         }
@@ -418,9 +461,14 @@ class SshKeygenSeatKeyBindingProof final : public SeatKeyBindingProof {
 
   private:
     bool force_pidfd_open_failure_;
+    const SeatPopupReplyGuard *guard_;
 };
 
 } // namespace
+
+auto detail::decode_seat_hardware_public_key_for_testing(const ByteView output) -> Result<Bytes> {
+    return hardware_public_blob(output);
+}
 
 auto detail::verify_seat_key_binding_for_testing(const std::filesystem::path &private_key,
                                                  const MachineIdentity &enrolled_identity,
@@ -435,9 +483,9 @@ auto detail::verify_seat_key_binding_for_testing(const std::filesystem::path &pr
 
 auto detail::verify_seat_key_binding_with_ssh_keygen_for_testing(
     const std::filesystem::path &private_key, const MachineIdentity &enrolled_identity,
-    const SeatKeyBindingVerificationOptions &options, const bool force_pidfd_open_failure)
-    -> Result<void> {
-    const SshKeygenSeatKeyBindingProof proof{force_pidfd_open_failure};
+    const SeatKeyBindingVerificationOptions &options, const bool force_pidfd_open_failure,
+    const SeatPopupReplyGuard *guard) -> Result<void> {
+    const SshKeygenSeatKeyBindingProof proof{force_pidfd_open_failure, guard};
     return verify_seat_key_binding_for_testing(private_key, enrolled_identity, options, proof);
 }
 
@@ -446,6 +494,28 @@ auto verify_root_owned_seat_key_binding(const std::filesystem::path &private_key
     return detail::verify_seat_key_binding_with_ssh_keygen_for_testing(
         private_key, enrolled_identity,
         {.expected_owner = 0U, .require_root_caller = true, .require_secure_root_ancestors = true});
+}
+
+auto verify_root_owned_hardware_key_binding(const std::filesystem::path &handle,
+                                            const ByteView enrolled_public_key,
+                                            const SeatPopupReplyGuard &guard) -> Result<void> {
+    const detail::SeatKeyBindingVerificationOptions options{
+        .expected_owner = 0U,
+        .require_root_caller = true,
+        .require_secure_root_ancestors = true,
+    };
+    if (::geteuid() != 0 || !private_key_metadata_is_secure(handle, options)) {
+        return std::unexpected{Error::denied};
+    }
+    const auto output = bounded_ssh_keygen_output(handle, false, &guard);
+    if (!output.has_value()) {
+        return std::unexpected{output.error()};
+    }
+    const auto public_key = hardware_public_blob(*output);
+    if (!public_key.has_value() || !std::ranges::equal(*public_key, enrolled_public_key)) {
+        return std::unexpected{Error::denied};
+    }
+    return {};
 }
 
 } // namespace omarchy::privilege

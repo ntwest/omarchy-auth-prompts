@@ -9,9 +9,20 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+import privilege_run_driver
 import pytest
 from privilege_enrollment import KeyEnrollment, MachineEnrollment, SelectedRoute
+from privilege_origin_relay_client import OriginRelayPreflightSuccess
+from privilege_origin_v2 import OriginProof, OriginProofSidecar
 from privilege_protocol import Invocation, PublicKey
+from privilege_requester_proof_wire import (
+    RequesterProofRequest,
+    RequesterProofSuccess,
+    encode_origin_record,
+    encode_requester_proof_request,
+    encode_requester_proof_response,
+    invocation_digest,
+)
 from privilege_run_driver import PrivilegeRunDriver, PrivilegeRunDriverError
 from privilege_run_session import RunSessionUnknownOutcome
 from privilege_ssh import (
@@ -34,7 +45,6 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
 
     from privilege_origin_relay_client import OriginRelayChannel
-    from privilege_origin_v2 import OriginProofSidecar
     from privilege_run_session import (
         RequesterProofSession,
         SeatApprovalOperation,
@@ -140,15 +150,55 @@ def _invocation() -> Invocation:
     )
 
 
+def _notice(invocation: Invocation) -> OriginRelayPreflightSuccess:
+    return OriginRelayPreflightSuccess(
+        request_id=REQUEST_ID,
+        route_id=ROUTE_ID,
+        target_nonce=b"n" * 32,
+        target_boot_identity=b"b" * 32,
+        policy_generation=7,
+        invocation_digest=invocation_digest(invocation),
+    )
+
+
+def _requester_proof_response(
+    invocation: Invocation, *, requester_broker: PublicKey = REQUESTER_BROKER
+) -> bytes:
+    notice = _notice(invocation)
+    proof = OriginProof(
+        route_id=ROUTE_ID,
+        request_id=REQUEST_ID,
+        target_preflight_nonce=notice.target_nonce,
+        caller_uid=1_000,
+        caller_pid=77,
+        caller_start_identity=88,
+        invocation_digest=notice.invocation_digest,
+        requester_broker=requester_broker,
+    )
+    return encode_requester_proof_response(
+        RequesterProofSuccess(
+            proof=proof,
+            sidecar=OriginProofSidecar(
+                record=encode_origin_record(proof), signature=b"origin-signature"
+            ),
+        )
+    )
+
+
 @dataclass(slots=True)
 class _Relay:
     plan: PrivateRoutePlan
     lease: PrivilegeSshLease
+    requester_proof_response: bytes | None = None
+    exchanges: list[bytes] = field(default_factory=list)
     closed: bool = False
     close_failure: OSError | None = None
 
     def exchange(self, request: bytes) -> bytes:
-        raise AssertionError(f"unexpected remote exchange: {request!r}")
+        self.exchanges.append(request)
+        if self.requester_proof_response is None:
+            raise AssertionError(f"unexpected remote exchange: {request!r}")
+        return self.requester_proof_response
 
     def close(self) -> None:
         self.closed = True
@@ -202,11 +252,14 @@ class _RelayFactory:
 
 @dataclass(slots=True)
 class _RequesterBroker:
+    response: bytes | None = None
     exchanges: list[bytes] = field(default_factory=list)
 
     def exchange(self, request: bytes) -> bytes:
         self.exchanges.append(request)
-        raise AssertionError("the fixture session does not request a proof")
+        if self.response is None:
+            raise AssertionError("the fixture session does not request a proof")
+        return self.response
 
 
 @dataclass(slots=True)
@@ -226,6 +279,8 @@ class _Seat:
 class _Session:
     result: SignedTargetExecutionResult
     failure: BaseException | None = None
+    submit_proof: bool = False
+    requester_proofs: RequesterProofSession | None = None
     calls: int = 0
 
     def run(
@@ -236,6 +291,11 @@ class _Session:
         assert invocation == _invocation()
         if self.failure is not None:
             raise self.failure
+        if self.submit_proof:
+            assert self.requester_proofs is not None
+            self.requester_proofs.submit(
+                notice=_notice(invocation), invocation=invocation
+            )
         return self.result
 
 
@@ -267,6 +327,7 @@ class _SessionFactory:
         self.target_identity = target_identity
         self.target_broker = target_broker_pin
         self.requester_proofs = requester_proofs
+        self.session.requester_proofs = requester_proofs
         return self.session
 
 
@@ -303,6 +364,32 @@ def _driver(
     )
 
 
+def _unbrokered_driver(
+    *,
+    selected: SelectedRoute,
+    lease: PrivilegeSshLease,
+    relay: _Relay,
+    session: _Session,
+) -> tuple[PrivilegeRunDriver, _SessionFactory]:
+    factory = _SessionFactory(session=session)
+    return (
+        PrivilegeRunDriver(
+            selected_route=selected,
+            lease=lease,
+            ssh="/usr/bin/ssh",
+            clock=lambda: 10.0,
+            uid=1_000,
+            inspector=LocalRuntimeInspector(),
+            runner=_Runner(),
+            environment={"LANG": "C"},
+            seat=_Seat(),
+            session_factory=factory,
+            relay_factory=_RelayFactory(relay),
+        ),
+        factory,
+    )
+
+
 def test_driver_binds_the_selected_route_and_closes_the_relay(tmp_path: Path) -> None:
     driver, relay, factory, relay_factory = _driver(tmp_path)
 
@@ -320,6 +407,63 @@ def test_driver_binds_the_selected_route_and_closes_the_relay(tmp_path: Path) ->
     assert relay_factory.ssh == "/usr/bin/ssh"
     assert relay_factory.uid == 1_000
     assert relay_factory.environment == {"LANG": "C"}
+
+
+def test_direct_route_uses_the_same_target_relay_for_requester_proof(
+    tmp_path: Path,
+) -> None:
+    selected = _selected_route()
+    selected = replace(selected, requester=selected.target)
+    lease = _lease(tmp_path)
+    relay = _Relay(
+        plan=PrivateRoutePlan.from_selected_route(selected),
+        lease=lease,
+        requester_proof_response=_requester_proof_response(
+            _invocation(), requester_broker=TARGET_BROKER
+        ),
+    )
+    driver, factory = _unbrokered_driver(
+        selected=selected,
+        lease=lease,
+        relay=relay,
+        session=_Session(_result(), submit_proof=True),
+    )
+
+    assert driver.run(request_id=REQUEST_ID, invocation=_invocation()) == _result()
+
+    assert relay.exchanges == [
+        encode_requester_proof_request(
+            RequesterProofRequest(notice=_notice(_invocation()), invocation=_invocation())
+        )
+    ]
+    assert factory.requester_proofs is not None
+
+
+def test_onward_route_without_an_injected_broker_keeps_local_requester_proof(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    selected = _selected_route()
+    lease = _lease(tmp_path)
+    relay = _Relay(plan=PrivateRoutePlan.from_selected_route(selected), lease=lease)
+    local = _RequesterBroker(response=_requester_proof_response(_invocation()))
+    monkeypatch.setattr(
+        privilege_run_driver, "_LocalRequesterProofChannel", lambda: local
+    )
+    driver, _factory = _unbrokered_driver(
+        selected=selected,
+        lease=lease,
+        relay=relay,
+        session=_Session(_result(), submit_proof=True),
+    )
+
+    assert driver.run(request_id=REQUEST_ID, invocation=_invocation()) == _result()
+
+    assert relay.exchanges == []
+    assert local.exchanges == [
+        encode_requester_proof_request(
+            RequesterProofRequest(notice=_notice(_invocation()), invocation=_invocation())
+        )
+    ]
 
 
 def test_driver_refuses_an_unbound_lease_before_constructing_a_session(

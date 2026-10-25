@@ -407,8 +407,33 @@ auto TargetController::cancel_precommit() -> Result<void> {
     return {};
 }
 
+auto TargetController::request_committed_auth_stop() -> Result<void> {
+    if (committed_auth_stop_requested_) {
+        return {};
+    }
+    const auto cancelled = operations_.cancel_job(job_.request_id);
+    if (!cancelled.has_value()) {
+        return std::unexpected{cancelled.error()};
+    }
+    if (!result_matches(*cancelled, job_.request_id)) {
+        return std::unexpected{Error::unknown_execution_outcome};
+    }
+    committed_auth_stop_requested_ = true;
+    return {};
+}
+
 auto TargetController::revoke_relay() -> Result<void> {
-    return capability_.has_value() ? revoke_capability(*capability_) : Result<void>{};
+    if (relay_revoked_) {
+        return {};
+    }
+    if (capability_.has_value()) {
+        const auto revoked = revoke_capability(*capability_);
+        if (!revoked.has_value()) {
+            return std::unexpected{revoked.error()};
+        }
+    }
+    relay_revoked_ = true;
+    return {};
 }
 
 auto TargetController::tick() -> Result<TargetControllerState> {
@@ -464,6 +489,30 @@ auto TargetController::cancel_for_reply() -> Result<TargetControllerState> {
         }
     }
     return state_;
+}
+
+auto TargetController::quiesce_for_maintenance() -> Result<void> {
+    if (closed_) {
+        return {};
+    }
+    if (state_ == TargetControllerState::precommit || state_ == TargetControllerState::cancelling) {
+        const auto cancelled = cancel_precommit();
+        if (!cancelled.has_value()) {
+            return std::unexpected{cancelled.error()};
+        }
+    }
+    if (state_ != TargetControllerState::committed) {
+        return close();
+    }
+    const auto stopped = request_committed_auth_stop();
+    if (!stopped.has_value()) {
+        return std::unexpected{stopped.error()};
+    }
+    const auto revoked = revoke_relay();
+    if (!revoked.has_value()) {
+        return std::unexpected{revoked.error()};
+    }
+    return {};
 }
 
 auto TargetController::ready_for_terminal_cleanup() const noexcept -> bool {

@@ -5,9 +5,15 @@ from __future__ import annotations
 from typing import cast
 
 import pytest
+from privilege_protocol_v2 import (
+    ApprovalRecordV2,
+    encode_approval_record_v2,
+)
 from privilege_seat_admission_wire import (
     SeatAdmissionAdmitRequest,
     SeatAdmissionAdmitSuccess,
+    SeatAdmissionApprovalRequest,
+    SeatAdmissionApprovalSuccess,
     SeatAdmissionBeginRequest,
     SeatAdmissionBeginSuccess,
     SeatAdmissionCancelRequest,
@@ -45,8 +51,26 @@ def _admit() -> SeatAdmissionAdmitRequest:
     )
 
 
+def _approval_record(request_id: bytes = REQUEST_ID) -> bytes:
+    return encode_approval_record_v2(
+        ApprovalRecordV2(
+            protocol_version=2,
+            request_id=request_id,
+            route_id=ROUTE_ID,
+            target_preflight_nonce=NONCE,
+            selected_key=b"selected-key",
+            challenge_digest=b"d" * 32,
+        )
+    )
+
+
 def test_native_layout_round_trips_every_request_variant() -> None:
-    for request in (_begin(), _admit(), SeatAdmissionCancelRequest(REQUEST_ID)):
+    for request in (
+        _begin(),
+        _admit(),
+        SeatAdmissionCancelRequest(REQUEST_ID),
+        SeatAdmissionApprovalRequest(REQUEST_ID),
+    ):
         encoded = encode_seat_admission_request(request)
 
         assert encoded.startswith(b"SAQ\x01")
@@ -85,6 +109,12 @@ def test_native_layout_round_trips_every_success_variant() -> None:
             SeatAdmissionOperation.ADMIT,
         ),
         (SeatAdmissionCancelSuccess(REQUEST_ID), SeatAdmissionOperation.CANCEL),
+        (
+            SeatAdmissionApprovalSuccess(
+                approval_record=_approval_record(), signature=b"signature"
+            ),
+            SeatAdmissionOperation.APPROVAL,
+        ),
     )
 
     for response, operation in cases:
@@ -126,6 +156,37 @@ def test_cancel_acknowledgement_uses_the_native_fixed_identifier_layout() -> Non
     assert encode_seat_admission_response(SeatAdmissionCancelSuccess(REQUEST_ID)) == (
         b"SAA\x01\x03\x00" + REQUEST_ID
     )
+
+
+def test_approval_request_contains_only_its_nonzero_request_identifier() -> None:
+    request = SeatAdmissionApprovalRequest(REQUEST_ID)
+
+    assert encode_seat_admission_request(request) == b"SAQ\x01\x04" + REQUEST_ID
+    assert decode_seat_admission_request(b"SAQ\x01\x04" + REQUEST_ID) == request
+
+
+def test_approval_success_uses_two_length_prefixed_binary_fields() -> None:
+    approval_record = _approval_record()
+    response = SeatAdmissionApprovalSuccess(
+        approval_record=approval_record, signature=b"signature"
+    )
+
+    assert encode_seat_admission_response(response) == b"".join(
+        (
+            b"SAA\x01\x04\x00",
+            len(approval_record).to_bytes(4, "big"),
+            approval_record,
+            len(b"signature").to_bytes(4, "big"),
+            b"signature",
+        )
+    )
+
+
+def test_approval_success_rejects_noncanonical_pap2_bytes() -> None:
+    with pytest.raises(SeatAdmissionProtocolError, match="approval record"):
+        SeatAdmissionApprovalSuccess(
+            approval_record=_approval_record() + b"\0", signature=b"signature"
+        )
 
 
 @pytest.mark.parametrize(

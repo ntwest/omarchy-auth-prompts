@@ -18,6 +18,15 @@
 #include <thread>
 #include <utility>
 
+namespace omarchy::privilege::detail {
+struct SeatPopupAdmissionTestAccess final {
+    [[nodiscard]] static auto claim_pin(SeatPopupAdmissionService &service,
+                                        const RequestId &request) -> Result<Bytes> {
+        return service.claim_pin(request, nullptr);
+    }
+};
+} // namespace omarchy::privilege::detail
+
 namespace privilege = omarchy::privilege;
 
 namespace {
@@ -372,7 +381,8 @@ struct ContextRecords final {
     }
     const auto context = (*service)->verifier_context(context_request(*records));
     const auto repeated = (*service)->verifier_context(context_request(*records));
-    const auto pin = (*service)->claim_pin(verified().request_id);
+    const auto pin = privilege::detail::SeatPopupAdmissionTestAccess::claim_pin(
+        **service, verified().request_id);
     const auto trusted = verified();
     return check(
                context.has_value() && context->request_id.value == trusted.request_id.value &&
@@ -434,7 +444,8 @@ struct ContextRecords final {
             }
         }};
     }
-    const auto pin = (*service)->claim_pin(verified().request_id);
+    const auto pin = privilege::detail::SeatPopupAdmissionTestAccess::claim_pin(
+        **service, verified().request_id);
     return check(contexts.load() == 1U, "concurrent context lookups issue exactly once") &&
            check(pin.has_value(), "the one context lookup leaves the root PIN reply available");
 }
@@ -490,7 +501,8 @@ struct ContextRecords final {
     const auto refused_signature = (*service)->verifier_context(wrong_signature);
     const auto refused_card = (*service)->verifier_context(wrong_card);
     const auto valid = (*service)->verifier_context(context_request(*records));
-    const auto pin = (*service)->claim_pin(verified().request_id);
+    const auto pin = privilege::detail::SeatPopupAdmissionTestAccess::claim_pin(
+        **service, verified().request_id);
     return check(!refused_admission.has_value() &&
                      refused_admission.error() == privilege::Error::denied &&
                      !refused_signature.has_value() &&
@@ -524,7 +536,8 @@ struct ContextRecords final {
     }
     clock.value += std::chrono::seconds{2};
     const auto expired = (*service)->verifier_context(context_request(*records));
-    const auto pin = (*service)->claim_pin(verified().request_id);
+    const auto pin = privilege::detail::SeatPopupAdmissionTestAccess::claim_pin(
+        **service, verified().request_id);
     return check(!expired.has_value() && expired.error() == privilege::Error::expired,
                  "context refuses after the signed card opening deadline") &&
            check(!pin.has_value() && pin.error() == privilege::Error::denied,
@@ -556,7 +569,8 @@ struct ContextRecords final {
     }
     lock.value = privilege::SeatPopupLockState::locked;
     const auto refused = (*service)->verifier_context(context_request(*records));
-    const auto pin = (*service)->claim_pin(verified().request_id);
+    const auto pin = privilege::detail::SeatPopupAdmissionTestAccess::claim_pin(
+        **service, verified().request_id);
     return check(!refused.has_value() && refused.error() == privilege::Error::cancelled,
                  "locked seat refuses a verifier context after admission") &&
            check(!pin.has_value() && pin.error() == privilege::Error::denied,
@@ -588,7 +602,8 @@ struct ContextRecords final {
     }
     lock.value = privilege::SeatPopupLockState::uncertain;
     const auto refused = (*service)->verifier_context(context_request(*records));
-    const auto pin = (*service)->claim_pin(verified().request_id);
+    const auto pin = privilege::detail::SeatPopupAdmissionTestAccess::claim_pin(
+        **service, verified().request_id);
     return check(!refused.has_value() && refused.error() == privilege::Error::cancelled,
                  "uncertain seat refuses a verifier context after admission") &&
            check(!pin.has_value() && pin.error() == privilege::Error::denied,
@@ -616,8 +631,10 @@ struct ContextRecords final {
     if (!admitted.has_value() || listener.returned == nullptr) {
         return false;
     }
-    const auto pin = (*service)->claim_pin(trusted.request_id);
-    const auto repeated = (*service)->claim_pin(trusted.request_id);
+    const auto pin =
+        privilege::detail::SeatPopupAdmissionTestAccess::claim_pin(**service, trusted.request_id);
+    const auto repeated =
+        privilege::detail::SeatPopupAdmissionTestAccess::claim_pin(**service, trusted.request_id);
     return check(verifier.calls == 1U && verifier.seen.route_id.value == input.route_id.value &&
                      verifier.seen.target_challenge_record == input.target_challenge_record &&
                      verifier.seen.origin_proof_record == input.origin_proof_record,
@@ -668,7 +685,8 @@ struct ContextRecords final {
         return false;
     }
     clock.value += std::chrono::seconds{3};
-    const auto pin = (*service)->claim_pin(verified().request_id);
+    const auto pin = privilege::detail::SeatPopupAdmissionTestAccess::claim_pin(
+        **service, verified().request_id);
     return check(admitted->admission_open_deadline == std::chrono::seconds{12} &&
                      admitted->reply_deadline == std::chrono::seconds{70},
                  "local reply cap stays separate from two-second card opening") &&
@@ -747,8 +765,10 @@ struct ContextRecords final {
         return false;
     }
     lock.value = privilege::SeatPopupLockState::locked;
-    const auto denied = (*service)->claim_pin(verified().request_id);
-    const auto repeated = (*service)->claim_pin(verified().request_id);
+    const auto denied = privilege::detail::SeatPopupAdmissionTestAccess::claim_pin(
+        **service, verified().request_id);
+    const auto repeated = privilege::detail::SeatPopupAdmissionTestAccess::claim_pin(
+        **service, verified().request_id);
     return check(!denied.has_value() && denied.error() == privilege::Error::cancelled,
                  "lock before claim refuses the pin") &&
            check(!repeated.has_value() && repeated.error() == privilege::Error::denied,
@@ -834,7 +854,8 @@ struct ContextRecords final {
     }
     listener.returned->advance_clock = &clock;
     listener.returned->advance_by = std::chrono::seconds{121};
-    const auto late = (*service)->claim_pin(trusted.request_id);
+    const auto late =
+        privilege::detail::SeatPopupAdmissionTestAccess::claim_pin(**service, trusted.request_id);
     const auto cancelled = (*service)->cancel(trusted.request_id);
     const auto replay = (*service)->admit(input);
     return check(!late.has_value() && late.error() == privilege::Error::expired,
@@ -972,7 +993,8 @@ struct ContextRecords final {
         return false;
     }
     const auto admitted = (*service)->admit(request());
-    const auto pin = (*service)->claim_pin(verified().request_id);
+    const auto pin = privilege::detail::SeatPopupAdmissionTestAccess::claim_pin(
+        **service, verified().request_id);
     const auto expected = bytes("01010101010101010101010101010101");
     return check(admitted.has_value() && admitted->admission.admission.request_key == expected,
                  "root derives the reply key from its first fresh nonce") &&

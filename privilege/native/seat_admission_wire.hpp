@@ -21,6 +21,7 @@ enum class SeatAdmissionOperation : std::uint8_t {
     begin = 1U,
     admit = 2U,
     cancel = 3U,
+    approval = 4U,
 };
 
 struct SeatAdmissionBeginWireRequest final {
@@ -44,9 +45,13 @@ struct SeatAdmissionCancelWireRequest final {
     RequestId request_id;
 };
 
+struct SeatAdmissionApprovalWireRequest final {
+    RequestId request_id;
+};
+
 using SeatAdmissionWireRequestMessage =
     std::variant<SeatAdmissionBeginWireRequest, SeatAdmissionWireRequest,
-                 SeatAdmissionCancelWireRequest>;
+                 SeatAdmissionCancelWireRequest, SeatAdmissionApprovalWireRequest>;
 
 struct SeatAdmissionBeginWireSuccess final {
     Nonce nonce;
@@ -66,6 +71,11 @@ struct SeatAdmissionCancelWireSuccess final {
     RequestId request_id;
 };
 
+struct SeatAdmissionApprovalWireSuccess final {
+    Bytes approval_record;
+    Bytes signature;
+};
+
 struct SeatAdmissionWireRefusal final {
     SeatAdmissionOperation operation{SeatAdmissionOperation::admit};
     Error error{Error::denied};
@@ -73,7 +83,8 @@ struct SeatAdmissionWireRefusal final {
 
 using SeatAdmissionWireResponse =
     std::variant<SeatAdmissionBeginWireSuccess, SeatAdmissionWireSuccess,
-                 SeatAdmissionCancelWireSuccess, SeatAdmissionWireRefusal>;
+                 SeatAdmissionCancelWireSuccess, SeatAdmissionApprovalWireSuccess,
+                 SeatAdmissionWireRefusal>;
 
 [[nodiscard]] auto is_seat_admission_wire_request(ByteView frame) -> bool;
 [[nodiscard]] auto is_seat_admission_wire_response(ByteView frame) -> bool;

@@ -402,6 +402,7 @@ auto SeatPopupAdmissionService::verifier_context(const PopupVerifierContextReque
                     failure = Error::denied;
                 } else {
                     found->second.verifier_context_claimed = true;
+                    context_changed_.notify_all();
                     context = {
                         .request_id = admission.request_id,
                         .request_key = admission.request_key,
@@ -430,7 +431,42 @@ auto SeatPopupAdmissionService::verifier_context(const PopupVerifierContextReque
     return context;
 }
 
-auto SeatPopupAdmissionService::claim_pin(const RequestId &request_id) -> Result<Bytes> {
+auto SeatPopupAdmissionService::await_verifier_context(const RequestId &request_id,
+                                                       const SeatPopupReplyGuard &guard)
+    -> Result<void> {
+    for (;;) {
+        const auto live = guard.check();
+        if (!live.has_value()) {
+            return std::unexpected{live.error()};
+        }
+        std::unique_lock lock{mutex_};
+        const auto found = pending_.find(request_key(request_id));
+        if (found == pending_.end()) {
+            return std::unexpected{Error::denied};
+        }
+        if (clock_.now() >= found->second.reply_deadline) {
+            return std::unexpected{Error::expired};
+        }
+        if (found->second.verifier_context_claimed) {
+            return {};
+        }
+        context_changed_.wait_for(lock, std::chrono::milliseconds{50}, [this, &request_id] {
+            const auto pending = pending_.find(request_key(request_id));
+            return pending == pending_.end() || pending->second.verifier_context_claimed;
+        });
+    }
+}
+
+auto SeatPopupAdmissionService::claim_pin(const RequestId &request_id,
+                                          const SeatPopupReplyGuard *guard) -> Result<Bytes> {
+    if (guard != nullptr) {
+        const auto context = await_verifier_context(request_id, *guard);
+        if (!context.has_value()) {
+            const auto cancelled = cancel(request_id);
+            static_cast<void>(cancelled);
+            return std::unexpected{context.error()};
+        }
+    }
     const auto key = request_key(request_id);
     Pending pending{};
     std::unique_ptr<RootPopupReplyEndpoint> expired_endpoint;
@@ -457,8 +493,8 @@ auto SeatPopupAdmissionService::claim_pin(const RequestId &request_id) -> Result
     if (!before_lock.has_value()) {
         return std::unexpected{before_lock.error()};
     }
-    auto pin =
-        pending.endpoint->receive_pin(request_id, pending.request_key, pending.reply_deadline);
+    auto pin = pending.endpoint->receive_pin_guarded(request_id, pending.request_key,
+                                                     pending.reply_deadline, guard);
     wipe(pending.request_key);
     wipe(pending.admission.admission.request_key);
     const auto after_lock = lock_is_unlocked();

@@ -271,7 +271,9 @@ def holds(entry: AnyEntry, polkit_live: bool) -> bool:
     """The entry holds the key's turn for everyone else. A locked pkexec entry does not while a
     polkit request is live: its key use happens only through a polkit flow, and that flow is (or,
     Quickshell running one flow at a time, waits behind) the live polkit request."""
-    return has_turn(entry) and not (entry["kind"] == "pkexec" and polkit_live)
+    return has_turn(entry) and not (
+        entry["kind"] == "pkexec" and entry["state"] == "locked" and polkit_live
+    )
 
 
 def places(live: Sequence[AnyEntry]) -> dict[int, tuple[int, int]]:

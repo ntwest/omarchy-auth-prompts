@@ -1,5 +1,7 @@
 #include "seat_key_binding.hpp"
 
+#include "seat_popup_service.hpp"
+
 #include "types.hpp"
 
 #include <cstddef>
@@ -317,12 +319,53 @@ auto remove_fixture(const Fixture &fixture) -> void {
     return passed;
 }
 
+class BindingCancellation final : public privilege::SeatPopupReplyGuard {
+  public:
+    [[nodiscard]] auto check() const -> privilege::Result<void> override {
+        return ++calls < 2U ? privilege::Result<void>{}
+                            : privilege::Result<void>{std::unexpected{privilege::Error::cancelled}};
+    }
+    mutable unsigned int calls{};
+};
+
+[[nodiscard]] auto binding_helper_observes_cancellation() -> bool {
+    const auto fixture = create_fixture();
+    const BindingCancellation guard;
+    const auto result = privilege::detail::verify_seat_key_binding_with_ssh_keygen_for_testing(
+        fixture.key, identity("test"), testing_options(), false, &guard);
+    remove_fixture(fixture);
+    return check(!result.has_value() && result.error() == privilege::Error::cancelled &&
+                     guard.calls == 2U,
+                 "binding helper is killed and reaped when approval is cancelled");
+}
+
+[[nodiscard]] auto hardware_public_line_keeps_exact_application() -> bool {
+    const auto valid = bytes(
+        "sk-ssh-ed25519@openssh.com "
+        "AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAAAAICOLfb8sDuYqE/H0ERmDpaRCLkGql1pgt1OEtSS/LEV9"
+        "AAAAB3NzaDpudHc= comment\n");
+    const auto decoded = privilege::detail::decode_seat_hardware_public_key_for_testing(valid);
+    auto wrong_application = valid;
+    // Change the final application bytes without changing base64 syntax or key length.
+    wrong_application[wrong_application.size() - 11U] = std::byte{'A'};
+    const auto wrong =
+        privilege::detail::decode_seat_hardware_public_key_for_testing(wrong_application);
+    const auto software = privilege::detail::decode_seat_hardware_public_key_for_testing(bytes(
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n"));
+    return check(decoded.has_value() && decoded->size() == 77U,
+                 "hardware handle public output preserves exact SK blob and ssh:ntw application") &&
+           check(!wrong.has_value() && !software.has_value(),
+                 "wrong application and software keys cannot bind a hardware handle");
+}
+
 } // namespace
 
 auto main() -> int {
     return match_reaches_proof_with_exact_enrollment() && mismatched_enrollment_is_denied() &&
                    unsafe_files_are_refused_before_proof() &&
-                   production_ssh_keygen_proof_matches_only_its_key()
+                   production_ssh_keygen_proof_matches_only_its_key() &&
+                   hardware_public_line_keeps_exact_application() &&
+                   binding_helper_observes_cancellation()
                ? 0
                : 1;
 }

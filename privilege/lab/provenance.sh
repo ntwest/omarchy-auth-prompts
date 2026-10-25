@@ -29,6 +29,52 @@ policy_seed_paths=(
     "policy-transition"
 )
 
+# This acceptance run stages a frozen inactive candidate into the disposable
+# guest.  Its candidate inventory, rather than a live installation, is the
+# object under test.
+install_prepare_input_paths=(
+    "privilege/lab/run.sh"
+    "privilege/lab/prepare.sh"
+    "privilege/lab/provenance.sh"
+    "privilege/lab/install-prepare-guest.sh"
+    "privilege/lab/reviewed-artifacts.lock.json"
+    "privilege/packaging/build-production-candidate.py"
+    "privilege/packaging/build-scoped-relay.py"
+    "privilege/packaging/build-scoped-relay-launch.py"
+    "privilege/packaging/build-broker-relay.py"
+    "privilege/packaging/build-popup-verifier.py"
+    "privilege/packaging/build-popup-reply.py"
+    "privilege/packaging/install-root.py"
+    "privilege/packaging/prepare-identity.py"
+    "privilege/packaging/prepare-policy.py"
+    "lib/privilege_candidate_builder.py"
+    "lib/privilege_install.py"
+    "tests/privilege_lab.py"
+    "tests/test_privilege_lab.py"
+)
+install_prepare_stage_pairs=(
+    "privilege/lab/install-prepare-guest.sh|install-prepare-guest.sh"
+)
+
+install_prepare_record_seed() (
+    set -euo pipefail
+    cd -- "$1"
+    test -f install-prepare-guest.sh && test ! -L install-prepare-guest.sh
+    test -f candidate-manifest.sha256 && test ! -L candidate-manifest.sha256
+    test -d candidate && test ! -L candidate
+    find candidate -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum \
+        | { sha256sum -- install-prepare-guest.sh candidate-manifest.sha256; cat; } >"$2"
+)
+
+install_prepare_verify_seed() (
+    set -euo pipefail
+    local directory=$1 manifest=$2 actual
+    actual=$(mktemp "$directory/.install-prepare-seed.XXXXXXXX")
+    trap 'rm -f -- "$actual"' EXIT
+    install_prepare_record_seed "$directory" "$actual"
+    cmp --silent -- "$manifest" "$actual"
+)
+
 crypto_input_paths=()
 crypto_seed_paths=()
 crypto_stage_pairs=()
@@ -423,6 +469,7 @@ lab_record_inputs() (
     local -a paths
     case $suite in
         crypto) lab_init_crypto_paths; paths=("${crypto_input_paths[@]}") ;;
+        install-prepare) paths=("${install_prepare_input_paths[@]}") ;;
         scope) paths=("${scope_input_paths[@]}") ;;
         scope-attacks) paths=("${scope_attacks_input_paths[@]}") ;;
         authority) paths=("${authority_input_paths[@]}") ;;
@@ -450,6 +497,7 @@ lab_verify_inputs() (
     local -a paths
     case $suite in
         crypto) lab_init_crypto_paths; paths=("${crypto_input_paths[@]}") ;;
+        install-prepare) paths=("${install_prepare_input_paths[@]}") ;;
         scope) paths=("${scope_input_paths[@]}") ;;
         scope-attacks) paths=("${scope_attacks_input_paths[@]}") ;;
         authority) paths=("${authority_input_paths[@]}") ;;
@@ -477,6 +525,7 @@ lab_record_seed() (
     local -a paths
     case $suite in
         crypto) paths=("${crypto_seed_paths[@]}") ;;
+        install-prepare) install_prepare_record_seed "$directory" "$output"; exit 0 ;;
         scope) paths=("${scope_seed_paths[@]}") ;;
         scope-attacks) paths=("${scope_attacks_seed_paths[@]}") ;;
         authority) paths=("${authority_seed_paths[@]}") ;;
@@ -504,6 +553,7 @@ lab_verify_seed() (
     local -a paths
     case $suite in
         crypto) paths=("${crypto_seed_paths[@]}") ;;
+        install-prepare) install_prepare_verify_seed "$directory" "$manifest"; exit 0 ;;
         scope) paths=("${scope_seed_paths[@]}") ;;
         scope-attacks) paths=("${scope_attacks_seed_paths[@]}") ;;
         authority) paths=("${authority_seed_paths[@]}") ;;
@@ -531,6 +581,7 @@ lab_verify_staged() (
     local -a pairs
     case $suite in
         crypto) pairs=("${crypto_stage_pairs[@]}") ;;
+        install-prepare) pairs=("${install_prepare_stage_pairs[@]}") ;;
         policy) pairs=("${policy_stage_pairs[@]}") ;;
         scope) pairs=("${scope_stage_pairs[@]}") ;;
         scope-attacks) pairs=("${scope_attacks_stage_pairs[@]}") ;;

@@ -290,6 +290,30 @@ def test_channel_uses_one_checked_scoped_relay_for_multiple_framed_exchanges(
     assert process.closed
 
 
+def test_channel_refuses_a_malformed_requester_proof_before_writing_it(
+    tmp_path: Path,
+) -> None:
+    process = _Process(chunks=[])
+    channel = TargetExchangeSshChannel(
+        plan=_plan(),
+        lease=_lease(tmp_path),
+        ssh="/usr/bin/ssh",
+        clock=lambda: 10.0,
+        uid=1_000,
+        inspector=_UnusedRuntime(),
+        runner=_UnusedRunner(),
+        environment={},
+        preparer=_Preparer(),
+        starter=_Starter(process),
+    )
+
+    with pytest.raises(TargetExchangeSshUnknownOutcome, match="requester proof"):
+        channel.exchange(b"PRPQ\x01malformed")
+
+    assert process.writes == []
+    channel.close()
+
+
 def test_concurrent_exchanges_do_not_interleave_relay_frames(tmp_path: Path) -> None:
     @final
     class BlockingProcess:

@@ -21,7 +21,13 @@ from privilege_protocol_v2 import (
     encode_challenge_v2,
     origin_proof_binding_digest,
 )
-from privilege_requester_proof_wire import invocation_digest
+from privilege_requester_proof_client import RequesterProofClient, RequesterProofRoute
+from privilege_requester_proof_wire import (
+    RequesterProofSuccess,
+    decode_requester_proof_request,
+    encode_requester_proof_response,
+    invocation_digest,
+)
 from privilege_run_session import PrivilegeRunSession, RunSessionUnknownOutcome
 from privilege_target_exchange import (
     SignedTargetChallenge,
@@ -47,6 +53,7 @@ TARGET_NONCE = bytes(range(33, 65))
 TARGET_BROKER = PublicKey(b"target-broker")
 TARGET_IDENTITY = b"target-route"
 REQUESTER_BROKER = PublicKey(b"requester-broker")
+TARGET_BOOT_IDENTITY = b"b" * 32
 
 
 def _invocation() -> Invocation:
@@ -134,6 +141,8 @@ class _Relay:
     def exchange(self, request: bytes) -> bytes:
         if request.startswith(b"PRAQ\x01"):
             return self._origin(request)
+        if request.startswith(b"PRPQ\x01"):
+            return self._requester_proof(request)
         return self._target(request)
 
     def _origin(self, packet: bytes) -> bytes:
@@ -151,10 +160,35 @@ class _Relay:
                 request_id=REQUEST_ID,
                 route_id=ROUTE_ID,
                 target_nonce=TARGET_NONCE,
-                target_boot_identity=b"target-boot-identity",
+                target_boot_identity=TARGET_BOOT_IDENTITY,
                 policy_generation=7,
                 invocation_digest=self.digest,
             )
+        )
+
+    def _requester_proof(self, packet: bytes) -> bytes:
+        request = decode_requester_proof_request(packet)
+        self.events.append("requester-proof")
+        assert request.notice.request_id == REQUEST_ID
+        assert request.notice.route_id == ROUTE_ID
+        assert request.notice.target_nonce == TARGET_NONCE
+        assert request.notice.target_boot_identity == TARGET_BOOT_IDENTITY
+        assert request.notice.invocation_digest == self.digest
+        proof = OriginProof(
+            route_id=ROUTE_ID,
+            request_id=REQUEST_ID,
+            target_preflight_nonce=TARGET_NONCE,
+            caller_uid=1_000,
+            caller_pid=4_242,
+            caller_start_identity=99,
+            invocation_digest=self.digest,
+            requester_broker=REQUESTER_BROKER,
+        )
+        sidecar = OriginProofSidecar(
+            record=_origin_record(proof), signature=b"origin-signature"
+        )
+        return encode_requester_proof_response(
+            RequesterProofSuccess(proof=proof, sidecar=sidecar)
         )
 
     def _target(self, packet: bytes) -> bytes:
@@ -201,7 +235,7 @@ class _Relay:
             purpose=SignaturePurposeV2.CHALLENGE_V2,
             request_id=REQUEST_ID,
             target_preflight_nonce=TARGET_NONCE,
-            broker_boot_identity=b"target-boot-identity",
+            broker_boot_identity=TARGET_BOOT_IDENTITY,
             policy_generation=7,
             route_id=ROUTE_ID,
             approval_deadline_ns=120_000_000_000,
@@ -314,6 +348,27 @@ def _session(
     return session, relay, events
 
 
+def _direct_session() -> tuple[PrivilegeRunSession, _Relay, list[str]]:
+    invocation = _invocation()
+    events: list[str] = []
+    relay = _Relay(events=events, digest=invocation_digest(invocation))
+    session = PrivilegeRunSession(
+        relay_channel=relay,
+        route_id=ROUTE_ID,
+        target_identity=TARGET_IDENTITY,
+        target_broker_pin=TARGET_BROKER,
+        target_verifier=_Verifier(),
+        requester_proofs=RequesterProofClient(
+            route=RequesterProofRoute(
+                route_id=ROUTE_ID, requester_broker=REQUESTER_BROKER
+            ),
+            channel=relay,
+        ),
+        seat=_Seat(events=events),
+    )
+    return session, relay, events
+
+
 def test_run_uses_one_shared_relay_before_one_approval() -> None:
     session, relay, events = _session()
 
@@ -331,6 +386,15 @@ def test_run_uses_one_shared_relay_before_one_approval() -> None:
         "approve",
         "seat-finish",
     ]
+
+
+def test_direct_run_keeps_origin_proof_and_prepare_on_the_same_relay() -> None:
+    session, relay, events = _direct_session()
+
+    result = session.run(request_id=REQUEST_ID, invocation=_invocation())
+
+    assert result == relay.result
+    assert events[:4] == ["activate", "preflight", "requester-proof", "prepare"]
 
 
 def test_seat_failure_does_not_approve_or_cancel_automatically() -> None:

@@ -1,0 +1,318 @@
+"""Inactive root candidate validation and isolated staging contracts."""
+
+from __future__ import annotations
+
+import hashlib
+import importlib.util
+import json
+import os
+import stat
+import subprocess
+import sys
+from importlib.machinery import SourceFileLoader
+from pathlib import Path
+from typing import TYPE_CHECKING, Protocol, TypeGuard
+
+import pytest
+from privilege_candidate_builder import UNAVAILABLE_ROLES
+from privilege_install import (
+    PRODUCTION_ARTIFACT_MODES,
+    PRODUCTION_ARTIFACT_OWNERS,
+    PRODUCTION_ARTIFACT_PATHS,
+    PRODUCTION_ARTIFACT_PAYLOADS,
+)
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping
+    from types import ModuleType
+
+
+class _RootPreparationModule(Protocol):
+    RootPreparationError: type[Exception]
+
+    def check(self, candidate: Path, manifest_sha256: str) -> None: ...
+
+    def stage(
+        self,
+        candidate: Path,
+        manifest_sha256: str,
+        *,
+        destination_root: Path,
+        required_uid: int,
+        effective_uid: int,
+    ) -> Path: ...
+
+
+def _is_root_preparation_module(
+    module: ModuleType,
+) -> TypeGuard[_RootPreparationModule]:
+    return all(
+        callable(getattr(module, name, None))
+        for name in ("check", "stage", "RootPreparationError")
+    )
+
+
+def _root_preparation() -> _RootPreparationModule:
+    path = (
+        Path(__file__).resolve().parent.parent / "privilege/packaging/install-root.py"
+    )
+    loader = SourceFileLoader("privilege_root_preparation", str(path))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    assert spec is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[loader.name] = module
+    loader.exec_module(module)
+    if not _is_root_preparation_module(module):
+        raise RuntimeError("root preparation helper has an invalid test interface")
+    return module
+
+
+def _root_preparation_path() -> Path:
+    return (
+        Path(__file__).resolve().parent.parent / "privilege/packaging/install-root.py"
+    )
+
+
+def _manifest(artifacts: Mapping[str, Mapping[str, object]]) -> bytes:
+    return (
+        json.dumps(
+            {
+                "version": 1,
+                "state": "inactive-unavailable",
+                "proof_provider": False,
+                "artifacts": artifacts,
+                "unavailable_roles": sorted(UNAVAILABLE_ROLES),
+                "required_local_inputs": [
+                    "root-owned policy/profile snapshot and manifest",
+                    "root-owned route enrollment and selected-key review evidence",
+                ],
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        + "\n"
+    ).encode()
+
+
+def _candidate(tmp_path: Path) -> tuple[Path, str, dict[str, dict[str, object]]]:
+    candidate = (tmp_path / "candidate").resolve()
+    candidate.mkdir(mode=0o700)
+    artifacts: dict[str, dict[str, object]] = {}
+    for role, relative in PRODUCTION_ARTIFACT_PATHS.items():
+        if role in UNAVAILABLE_ROLES:
+            continue
+        contents = f"artifact:{role}\n".encode()
+        artifact = candidate / relative
+        artifact.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        artifact.write_bytes(contents)
+        artifact.chmod(0o600)
+        artifacts[role] = {
+            "path": relative,
+            "sha256": hashlib.sha256(contents).hexdigest(),
+            "payload": PRODUCTION_ARTIFACT_PAYLOADS[role],
+            "owner": PRODUCTION_ARTIFACT_OWNERS[role],
+            "mode": PRODUCTION_ARTIFACT_MODES[role],
+        }
+    manifest = _manifest(artifacts)
+    (candidate / "manifest.json").write_bytes(manifest)
+    (candidate / "manifest.json").chmod(0o600)
+    return candidate, hashlib.sha256(manifest).hexdigest(), artifacts
+
+
+def _staging_root(tmp_path: Path) -> Path:
+    parent = tmp_path / "staging-parent"
+    parent.mkdir(mode=0o700)
+    root = parent / "staging"
+    root.mkdir(mode=0o700)
+    return root
+
+
+def test_check_is_read_only_and_stage_copies_the_exact_candidate(
+    tmp_path: Path,
+) -> None:
+    module = _root_preparation()
+    candidate, manifest_sha256, artifacts = _candidate(tmp_path)
+    before = {
+        path.relative_to(candidate): path.read_bytes()
+        for path in candidate.rglob("*")
+        if path.is_file()
+    }
+
+    checked = subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            str(_root_preparation_path()),
+            "check",
+            "--candidate",
+            str(candidate),
+            "--manifest-sha256",
+            manifest_sha256,
+        ],
+        capture_output=True,
+        check=False,
+        text=True,
+    )
+    staged = module.stage(
+        candidate,
+        manifest_sha256,
+        destination_root=_staging_root(tmp_path),
+        required_uid=os.getuid(),
+        effective_uid=os.getuid(),
+    )
+
+    after = {
+        path.relative_to(candidate): path.read_bytes()
+        for path in candidate.rglob("*")
+        if path.is_file()
+    }
+    assert checked.returncode == 0, checked.stderr
+    assert after == before
+    assert (staged / "manifest.json").read_bytes() == before[Path("manifest.json")]
+    for artifact in artifacts.values():
+        path = artifact["path"]
+        mode = artifact["mode"]
+        assert isinstance(path, str)
+        assert isinstance(mode, int)
+        assert (staged / path).read_bytes() == before[Path(path)]
+        assert stat.S_IMODE((staged / path).stat().st_mode) == (
+            0o700 if mode == 0o755 else 0o600
+        )
+    assert (staged / ".nobackup").is_file()
+
+
+def test_stage_tampered_input_never_publishes_a_partial_directory(
+    tmp_path: Path,
+) -> None:
+    module = _root_preparation()
+    candidate, manifest_sha256, artifacts = _candidate(tmp_path)
+    first = next(iter(artifacts.values()))
+    path = first["path"]
+    assert isinstance(path, str)
+    (candidate / path).write_bytes(b"tampered\n")
+    staging_root = _staging_root(tmp_path)
+
+    with pytest.raises(module.RootPreparationError, match="SHA-256 differs"):
+        module.stage(
+            candidate,
+            manifest_sha256,
+            destination_root=staging_root,
+            required_uid=os.getuid(),
+            effective_uid=os.getuid(),
+        )
+
+    assert not (staging_root / manifest_sha256).exists()
+    assert not list(staging_root.glob(f".{manifest_sha256}.*"))
+
+
+def test_stage_rejects_a_symlinked_source_artifact(tmp_path: Path) -> None:
+    module = _root_preparation()
+    candidate, manifest_sha256, artifacts = _candidate(tmp_path)
+    first = next(iter(artifacts.values()))
+    path = first["path"]
+    assert isinstance(path, str)
+    source = candidate / path
+    outside = tmp_path / "outside"
+    outside.write_bytes(source.read_bytes())
+    source.unlink()
+    source.symlink_to(outside)
+    staging_root = _staging_root(tmp_path)
+
+    with pytest.raises(module.RootPreparationError, match="symbolic link"):
+        module.stage(
+            candidate,
+            manifest_sha256,
+            destination_root=staging_root,
+            required_uid=os.getuid(),
+            effective_uid=os.getuid(),
+        )
+
+    assert not (staging_root / manifest_sha256).exists()
+
+
+def test_stage_refuses_an_existing_tampered_digest_directory(tmp_path: Path) -> None:
+    module = _root_preparation()
+    candidate, manifest_sha256, _ = _candidate(tmp_path)
+    staging_root = _staging_root(tmp_path)
+    staged = module.stage(
+        candidate,
+        manifest_sha256,
+        destination_root=staging_root,
+        required_uid=os.getuid(),
+        effective_uid=os.getuid(),
+    )
+    (staged / "manifest.json").write_bytes(b"tampered\n")
+
+    with pytest.raises(module.RootPreparationError, match="already exists"):
+        module.stage(
+            candidate,
+            manifest_sha256,
+            destination_root=staging_root,
+            required_uid=os.getuid(),
+            effective_uid=os.getuid(),
+        )
+
+
+def test_stage_ignores_allowed_payload_metadata_and_restricts_file_modes(
+    tmp_path: Path,
+) -> None:
+    module = _root_preparation()
+    candidate, _, artifacts = _candidate(tmp_path)
+    escaped = tmp_path / "must-not-be-written"
+    record = artifacts["root_lifecycle_executor"]
+    record["payload"] = str(escaped)
+    source = candidate / "root/install-root.py"
+    source.chmod(0o7777)
+    manifest = _manifest(artifacts)
+    (candidate / "manifest.json").write_bytes(manifest)
+
+    staged = module.stage(
+        candidate,
+        hashlib.sha256(manifest).hexdigest(),
+        destination_root=_staging_root(tmp_path),
+        required_uid=os.getuid(),
+        effective_uid=os.getuid(),
+    )
+
+    assert not escaped.exists()
+    assert stat.S_IMODE((staged / "root/install-root.py").stat().st_mode) == 0o700
+
+
+def test_check_refuses_a_noncanonical_artifact_path(tmp_path: Path) -> None:
+    module = _root_preparation()
+    candidate, _, artifacts = _candidate(tmp_path)
+    record = artifacts["root_lifecycle_executor"]
+    record["path"] = "root//install-root.py"
+    manifest = _manifest(artifacts)
+    (candidate / "manifest.json").write_bytes(manifest)
+
+    with pytest.raises(module.RootPreparationError, match="not canonical"):
+        module.check(candidate, hashlib.sha256(manifest).hexdigest())
+
+
+def test_check_refuses_duplicate_json_keys_even_when_the_last_value_is_valid(
+    tmp_path: Path,
+) -> None:
+    module = _root_preparation()
+    candidate, _, artifacts = _candidate(tmp_path)
+    valid = _manifest(artifacts).decode().removesuffix("\n")
+    duplicate = valid.replace(
+        '"state":"inactive-unavailable"',
+        '"state":"inactive-unavailable","state":"inactive-unavailable"',
+    )
+    contents = (duplicate + "\n").encode()
+    (candidate / "manifest.json").write_bytes(contents)
+
+    with pytest.raises(module.RootPreparationError, match="duplicate keys"):
+        module.check(candidate, hashlib.sha256(contents).hexdigest())
+
+
+def test_check_refuses_a_relative_payload_path(tmp_path: Path) -> None:
+    module = _root_preparation()
+    candidate, _, artifacts = _candidate(tmp_path)
+    artifacts["root_lifecycle_executor"]["payload"] = "relative/unsafe"
+    manifest = _manifest(artifacts)
+    (candidate / "manifest.json").write_bytes(manifest)
+
+    with pytest.raises(module.RootPreparationError, match="payload"):
+        module.check(candidate, hashlib.sha256(manifest).hexdigest())

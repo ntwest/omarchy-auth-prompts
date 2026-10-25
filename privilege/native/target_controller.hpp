@@ -165,6 +165,10 @@ class TargetController final {
     // Cancels a held job without revoking the relay. The broker sends the signed result before
     // tick()/close() performs terminal cleanup on the next event-loop turn.
     [[nodiscard]] auto cancel_for_reply() -> Result<TargetControllerState>;
+    // Stops precommit work and closes it normally. For committed work, requests authentication
+    // stop and revokes the scoped relay without claiming a terminal authorization result; callers
+    // retain the committed job and use normal polling before close().
+    [[nodiscard]] auto quiesce_for_maintenance() -> Result<void>;
     // Terminal cleanup waits for the scoped relay to release its stream after reading a result,
     // or for the original bounded scope deadline. A queued local socket reply alone is not an
     // acknowledgement that the relay received it.
@@ -203,6 +207,7 @@ class TargetController final {
   private:
     [[nodiscard]] auto relay_lost() const noexcept -> bool;
     [[nodiscard]] auto cancel_precommit() -> Result<void>;
+    [[nodiscard]] auto request_committed_auth_stop() -> Result<void>;
     [[nodiscard]] auto revoke_relay() -> Result<void>;
     auto signal_loss() noexcept -> void;
     auto update_state(const ExecutionResult &result) noexcept -> void;
@@ -223,6 +228,8 @@ class TargetController final {
     bool sources_bound_{};
     bool seat_proof_claimed_{};
     bool loss_signalled_{};
+    bool committed_auth_stop_requested_{};
+    bool relay_revoked_{};
     bool closed_{};
 };
 

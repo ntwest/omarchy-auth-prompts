@@ -214,18 +214,25 @@ template <std::size_t Size>
     return static_cast<int>(milliseconds.count());
 }
 
-[[nodiscard]] auto wait_readable(const int descriptor, const std::chrono::nanoseconds deadline)
-    -> Result<void> {
+[[nodiscard]] auto wait_readable(const int descriptor, const std::chrono::nanoseconds deadline,
+                                 const SeatPopupReplyGuard *guard) -> Result<void> {
     constexpr auto failure_events = static_cast<short>(POLLERR | POLLHUP | POLLNVAL);
     for (;;) {
+        if (guard != nullptr) {
+            const auto live = guard->check();
+            if (!live.has_value()) {
+                return std::unexpected{live.error()};
+            }
+        }
         const auto timeout = poll_timeout(deadline);
         if (!timeout.has_value()) {
             return std::unexpected{timeout.error()};
         }
         pollfd waiting{.fd = descriptor, .events = POLLIN, .revents = 0};
-        const int result = ::poll(&waiting, 1U, *timeout);
+        const int result =
+            ::poll(&waiting, 1U, guard == nullptr ? *timeout : std::min(*timeout, 50));
         if (result == 0) {
-            return std::unexpected{Error::expired};
+            continue;
         }
         if (result < 0) {
             if (errno == EINTR) {
@@ -247,9 +254,9 @@ template <std::size_t Size>
 
 namespace detail {
 
-auto wait_for_popup_reply(const int descriptor, const std::chrono::nanoseconds deadline)
-    -> Result<void> {
-    return wait_readable(descriptor, deadline);
+auto wait_for_popup_reply(const int descriptor, const std::chrono::nanoseconds deadline,
+                          const SeatPopupReplyGuard *guard) -> Result<void> {
+    return wait_readable(descriptor, deadline, guard);
 }
 
 auto accepts_popup_reply_flags(const int flags) noexcept -> bool {
@@ -275,12 +282,19 @@ class RootPopupReplySocketEndpoint final : public RootPopupReplyEndpoint {
     [[nodiscard]] auto receive_pin(const RequestId &request_id, const ByteView request_key,
                                    const std::chrono::nanoseconds deadline)
         -> Result<Bytes> override {
+        return receive_pin_guarded(request_id, request_key, deadline, nullptr);
+    }
+
+    [[nodiscard]] auto receive_pin_guarded(const RequestId &request_id, const ByteView request_key,
+                                           const std::chrono::nanoseconds deadline,
+                                           const SeatPopupReplyGuard *guard)
+        -> Result<Bytes> override {
         if (consumed_ || !listener_.valid() || !nonzero(request_id)) {
             return std::unexpected{Error::denied};
         }
         consumed_ = true;
         const Descriptor listener{std::move(listener_)};
-        const auto listener_ready = detail::wait_for_popup_reply(listener.get(), deadline);
+        const auto listener_ready = detail::wait_for_popup_reply(listener.get(), deadline, guard);
         if (!listener_ready.has_value()) {
             return std::unexpected{listener_ready.error()};
         }
@@ -309,7 +323,7 @@ class RootPopupReplySocketEndpoint final : public RootPopupReplyEndpoint {
         message.msg_iovlen = 1U;
         ssize_t count{};
         for (;;) {
-            const auto peer_ready = detail::wait_for_popup_reply(peer.get(), deadline);
+            const auto peer_ready = detail::wait_for_popup_reply(peer.get(), deadline, guard);
             if (!peer_ready.has_value()) {
                 return std::unexpected{peer_ready.error()};
             }

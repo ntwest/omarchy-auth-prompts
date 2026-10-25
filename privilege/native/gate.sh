@@ -15,6 +15,15 @@ readonly policy_suite="${repository_dir}/privilege/lab/policy_suite.cpp"
 readonly pending_auth_agent="${repository_dir}/privilege/lab/pending_auth_agent.cpp"
 readonly policy_image="${source_dir}/policy_image.cpp"
 readonly authority_instance="${source_dir}/authority_instance.cpp"
+readonly authority_instance_version_test="${repository_dir}/tests/native/privilege/authority_instance_version_test.cpp"
+readonly profile_preparer_header="${source_dir}/profile_preparer.hpp"
+readonly profile_preparer="${source_dir}/profile_preparer.cpp"
+readonly profile_preparer_main="${source_dir}/profile_preparer_main.cpp"
+readonly profile_preparer_test="${repository_dir}/tests/native/privilege/profile_preparer_test.cpp"
+readonly invocation_inspect_header="${source_dir}/invocation_inspect.hpp"
+readonly invocation_inspect="${source_dir}/invocation_inspect.cpp"
+readonly invocation_inspect_main="${source_dir}/invocation_inspect_main.cpp"
+readonly invocation_inspect_test="${repository_dir}/tests/native/privilege/invocation_inspect_test.cpp"
 readonly protocol_test="${repository_dir}/tests/native/privilege/protocol_test.cpp"
 readonly protocol="${source_dir}/protocol.cpp"
 readonly status_protocol="${source_dir}/status_protocol.cpp"
@@ -156,8 +165,13 @@ touch "${build_dir}/.nobackup"
 
 run_format() {
     clang-format --dry-run -Werror --style="file:${source_dir}/.clang-format" \
+        "${profile_preparer_header}" "${profile_preparer}" "${profile_preparer_main}" \
+        "${profile_preparer_test}" \
+        "${invocation_inspect_header}" "${invocation_inspect}" "${invocation_inspect_main}" \
+        "${invocation_inspect_test}" \
         "${source_dir}/types.hpp" "${source_dir}/policy_image.hpp" \
         "${source_dir}/authority_instance.hpp" "${policy_image}" "${authority_instance}" \
+        "${authority_instance_version_test}" \
         "${policy_suite}" "${pending_auth_agent}" \
         "${source_dir}/protocol.hpp" "${protocol}" "${source_dir}/status_protocol.hpp" \
         "${status_protocol}" "${status_protocol_test}" "${status_wire_header}" "${status_wire}" \
@@ -212,7 +226,10 @@ run_lint() {
     cmake --preset gate
     cmake --build --preset gate
     run-clang-tidy -p "${build_dir}" -quiet -config-file "${tidy_config}" \
-        -warnings-as-errors='*' "${policy_image}" "${authority_instance}" "${types_test}" \
+        -warnings-as-errors='*' "${policy_image}" "${authority_instance}" \
+        "${authority_instance_version_test}" "${profile_preparer}" "${profile_preparer_main}" \
+        "${profile_preparer_test}" "${types_test}" "${invocation_inspect}" \
+        "${invocation_inspect_main}" "${invocation_inspect_test}" \
         "${policy_test}" "${policy_suite}" "${pending_auth_agent}" "${protocol}" \
         "${protocol_test}" "${status_protocol}" "${status_protocol_test}" "${status_wire}" \
         "${status_wire_test}" "${status_session}" \

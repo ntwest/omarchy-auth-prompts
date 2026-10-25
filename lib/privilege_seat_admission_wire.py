@@ -11,6 +11,11 @@ from dataclasses import dataclass
 from enum import IntEnum
 
 from privilege_protocol import MAX_FRAME_BYTES
+from privilege_protocol_v2 import (
+    ProtocolV2Error,
+    decode_approval_record_v2,
+    encode_approval_record_v2,
+)
 
 _REQUEST_MAGIC = b"SAQ\x01"
 _RESPONSE_MAGIC = b"SAA\x01"
@@ -31,6 +36,7 @@ class SeatAdmissionOperation(IntEnum):
     BEGIN = 1
     ADMIT = 2
     CANCEL = 3
+    APPROVAL = 4
 
 
 class SeatAdmissionError(IntEnum):
@@ -59,6 +65,20 @@ def _blob(value: object, *, label: str) -> bytes:
             f"{label} is not a bounded nonempty byte field"
         )
     return value
+
+
+def _approval_record(value: object) -> bytes:
+    if not isinstance(value, bytes):
+        raise SeatAdmissionProtocolError("approval record is not canonical PAP2")
+    try:
+        canonical = encode_approval_record_v2(decode_approval_record_v2(value))
+    except ProtocolV2Error as error:
+        raise SeatAdmissionProtocolError(
+            "approval record is not canonical PAP2"
+        ) from error
+    if canonical != value:
+        raise SeatAdmissionProtocolError("approval record is not canonical PAP2")
+    return canonical
 
 
 @dataclass(frozen=True, slots=True)
@@ -104,8 +124,21 @@ class SeatAdmissionCancelRequest:
         _identifier(self.request_id, label="request ID", size=_IDENTIFIER_BYTES)
 
 
+@dataclass(frozen=True, slots=True)
+class SeatAdmissionApprovalRequest:
+    """Request one hardware approval for an already retained challenge."""
+
+    request_id: bytes
+
+    def __post_init__(self) -> None:
+        _identifier(self.request_id, label="request ID", size=_IDENTIFIER_BYTES)
+
+
 SeatAdmissionRequest = (
-    SeatAdmissionBeginRequest | SeatAdmissionAdmitRequest | SeatAdmissionCancelRequest
+    SeatAdmissionBeginRequest
+    | SeatAdmissionAdmitRequest
+    | SeatAdmissionCancelRequest
+    | SeatAdmissionApprovalRequest
 )
 
 
@@ -144,6 +177,18 @@ class SeatAdmissionCancelSuccess:
 
 
 @dataclass(frozen=True, slots=True)
+class SeatAdmissionApprovalSuccess:
+    """Canonical hardware-signed PAP2 bytes for one retained challenge."""
+
+    approval_record: bytes
+    signature: bytes
+
+    def __post_init__(self) -> None:
+        _approval_record(self.approval_record)
+        _blob(self.signature, label="approval signature")
+
+
+@dataclass(frozen=True, slots=True)
 class SeatAdmissionRefusal:
     """A typed refusal for exactly one requested seat operation."""
 
@@ -163,6 +208,7 @@ SeatAdmissionResponse = (
     SeatAdmissionBeginSuccess
     | SeatAdmissionAdmitSuccess
     | SeatAdmissionCancelSuccess
+    | SeatAdmissionApprovalSuccess
     | SeatAdmissionRefusal
 )
 
@@ -281,7 +327,8 @@ def encode_seat_admission_request(value: object) -> bytes:
         value,
         SeatAdmissionBeginRequest
         | SeatAdmissionAdmitRequest
-        | SeatAdmissionCancelRequest,
+        | SeatAdmissionCancelRequest
+        | SeatAdmissionApprovalRequest,
     ):
         raise SeatAdmissionProtocolError("seat admission request is invalid")
     if isinstance(value, SeatAdmissionBeginRequest):
@@ -308,7 +355,13 @@ def encode_seat_admission_request(value: object) -> bytes:
     else:
         encoded = (
             _REQUEST_MAGIC
-            + bytes((SeatAdmissionOperation.CANCEL,))
+            + bytes(
+                (
+                    SeatAdmissionOperation.CANCEL
+                    if isinstance(value, SeatAdmissionCancelRequest)
+                    else SeatAdmissionOperation.APPROVAL,
+                )
+            )
             + _identifier(value.request_id, label="request ID", size=_IDENTIFIER_BYTES)
         )
     return _bound(encoded, label="seat admission request")
@@ -333,10 +386,14 @@ def decode_seat_admission_request(value: object) -> SeatAdmissionRequest:
                 target_live_proof_record=proof,
                 target_live_proof_signature=signature,
             )
-    else:
+    elif selected is SeatAdmissionOperation.CANCEL:
         request_id, reader = reader.take(_IDENTIFIER_BYTES)
         if reader.done():
             return SeatAdmissionCancelRequest(request_id=request_id)
+    else:
+        request_id, reader = reader.take(_IDENTIFIER_BYTES)
+        if reader.done():
+            return SeatAdmissionApprovalRequest(request_id=request_id)
     raise SeatAdmissionProtocolError(
         "seat admission request has trailing or missing data"
     )
@@ -349,6 +406,7 @@ def encode_seat_admission_response(value: object) -> bytes:
         SeatAdmissionBeginSuccess
         | SeatAdmissionAdmitSuccess
         | SeatAdmissionCancelSuccess
+        | SeatAdmissionApprovalSuccess
         | SeatAdmissionRefusal,
     ):
         raise SeatAdmissionProtocolError("seat admission response is invalid")
@@ -375,6 +433,15 @@ def encode_seat_admission_response(value: object) -> bytes:
             _RESPONSE_MAGIC
             + bytes((SeatAdmissionOperation.CANCEL, _SUCCESS_TAG))
             + value.request_id
+        )
+    elif isinstance(value, SeatAdmissionApprovalSuccess):
+        encoded = b"".join(
+            (
+                _RESPONSE_MAGIC,
+                bytes((SeatAdmissionOperation.APPROVAL, _SUCCESS_TAG)),
+                _encoded_blob(value.approval_record, label="approval record"),
+                _encoded_blob(value.signature, label="approval signature"),
+            )
         )
     else:
         encoded = _RESPONSE_MAGIC + bytes((value.operation, _REFUSAL_TAG, value.error))
@@ -411,10 +478,18 @@ def decode_seat_admission_response(
                     admission_signature=signature,
                     card_record=card,
                 )
-        else:
+        elif expected is SeatAdmissionOperation.CANCEL:
             request_id, reader = reader.take(_IDENTIFIER_BYTES)
             if reader.done():
                 return SeatAdmissionCancelSuccess(request_id=request_id)
+        else:
+            approval_record, reader = reader.blob()
+            signature, reader = reader.blob()
+            if reader.done():
+                return SeatAdmissionApprovalSuccess(
+                    approval_record=approval_record,
+                    signature=signature,
+                )
     raise SeatAdmissionProtocolError(
         "seat admission response has trailing or invalid data"
     )

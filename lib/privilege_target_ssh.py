@@ -12,6 +12,10 @@ from threading import Lock, Timer
 from typing import TYPE_CHECKING, Protocol, final
 
 from privilege_protocol import MAX_FRAME_BYTES
+from privilege_requester_proof_wire import (
+    RequesterProofProtocolError,
+    decode_requester_proof_request,
+)
 from privilege_ssh import (
     ColdPrivilegeConnection,
     PreparedPassenger,
@@ -27,6 +31,7 @@ if TYPE_CHECKING:
 
 _IO_TIMEOUT_SECONDS = 5.0
 _MAX_RELAY_LIFETIME_SECONDS = 600
+_REQUESTER_PROOF_MAGIC = b"PRPQ\x01"
 
 
 class TargetExchangeSshError(ValueError):
@@ -246,6 +251,20 @@ def _relay_lifetime(lease: PrivilegeSshLease, *, now: float) -> int:
     return min(remaining, _MAX_RELAY_LIFETIME_SECONDS)
 
 
+def _validate_relay_request(request: bytes) -> None:
+    if not request or len(request) > MAX_FRAME_BYTES:
+        raise TargetExchangeSshUnknownOutcome(
+            "target-exchange request has invalid length"
+        )
+    if request.startswith(_REQUESTER_PROOF_MAGIC):
+        try:
+            decode_requester_proof_request(request)
+        except RequesterProofProtocolError as error:
+            raise TargetExchangeSshUnknownOutcome(
+                "requester proof request is malformed"
+            ) from error
+
+
 @dataclass(slots=True)
 class TargetExchangeSshChannel:
     """One persistent, checked SSH stream for a multi-step target-exchange session.
@@ -315,10 +334,7 @@ class TargetExchangeSshChannel:
                     )
                 process = self._process
             self._require_current_lease()
-            if not request or len(request) > MAX_FRAME_BYTES:
-                raise TargetExchangeSshUnknownOutcome(
-                    "target-exchange request has invalid length"
-                )
+            _validate_relay_request(request)
             try:
                 process.write(
                     len(request).to_bytes(4, "big") + request,

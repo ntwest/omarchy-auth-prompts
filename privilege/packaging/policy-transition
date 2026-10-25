@@ -1,0 +1,576 @@
+#!/usr/bin/python3 -I
+"""Root-owned, inactive policy snapshot transition helper.
+
+The native authority service opens this fixed-path executable and invokes it
+with an empty environment. This entrypoint deliberately offers no runtime
+path, command, socket, or environment configuration.
+"""
+
+from __future__ import annotations
+
+import fcntl
+import hashlib
+import os
+import re
+import secrets
+import stat
+import struct
+import subprocess
+import sys
+from contextlib import contextmanager
+from dataclasses import dataclass
+from pathlib import Path
+from typing import TYPE_CHECKING, Final, Protocol
+
+if TYPE_CHECKING:
+    from collections.abc import Generator, Sequence
+    from contextlib import AbstractContextManager
+
+
+_FS_IOC_MEASURE_VERITY = 0xC0046686
+_BOOT_ID = re.compile(
+    rb"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\n\Z"
+)
+_HEX_32 = re.compile(r"[0-9a-f]{64}\Z")
+_HEX_64 = re.compile(r"[0-9a-f]{128}\Z")
+_UNSIGNED = re.compile(r"[0-9]+\Z")
+_MAX_EPOCH = 9_223_372_036_854_775_806
+_MAX_PID = 2_147_483_647
+_POLKIT_TARGETS = (
+    "/etc/polkit-1/actions",
+    "/etc/polkit-1/rules.d",
+    "/run/polkit-1/actions",
+    "/run/polkit-1/rules.d",
+    "/usr/local/share/polkit-1/actions",
+    "/usr/local/share/polkit-1/rules.d",
+    "/usr/share/polkit-1/actions",
+    "/usr/share/polkit-1/rules.d",
+)
+_POLKIT_QUERY: Final = ("/usr/bin/pacman", "-Q", "polkit")
+_POLKIT_QUERY_OUTPUT: Final = re.compile(r"polkit (127-3|128-1)\n\Z")
+_SUPPORTED_POLKIT_PACKAGES: Final = frozenset({"127-3", "128-1"})
+
+
+class TransitionError(ValueError):
+    """The authority snapshot could not make a safe state transition."""
+
+
+@dataclass(frozen=True, slots=True)
+class Paths:
+    """Fixed production paths, with test-only construction alternatives."""
+
+    image: Path = Path("/var/lib/omarchy-privilege/policy/profile.squashfs")
+    image_root: Path = Path("/run/omarchy-policy-image")
+    state_root: Path = Path("/var/lib/omarchy-privilege")
+    runtime_root: Path = Path("/run/omarchy-privilege")
+    dropin: Path = Path(
+        "/run/systemd/system/polkit.service.d/50-omarchy-policy-snapshot.conf"
+    )
+
+    @property
+    def mode(self) -> Path:
+        return self.state_root / "mode"
+
+    @property
+    def epoch(self) -> Path:
+        return self.state_root / "profile-epoch"
+
+    @property
+    def instance(self) -> Path:
+        return self.runtime_root / "authority-instance-v1"
+
+    @property
+    def authentication_lock(self) -> Path:
+        return self.runtime_root / "authentication.lock"
+
+
+@dataclass(frozen=True, slots=True)
+class ImageMeasurement:
+    sha256: str
+    verity_sha256: str
+    device: int
+    inode: int
+
+
+@dataclass(frozen=True, slots=True)
+class Authority:
+    owner: str
+    pid: int
+    start: int
+    mount_namespace: int
+
+
+class Backend(Protocol):
+    """Narrow operations boundary used by the fixed transition state machine."""
+
+    def ensure_directory(self, path: Path, mode: int) -> None: ...
+
+    def secure_regular(self, path: Path) -> None: ...
+
+    def image_measurement(self, path: Path) -> ImageMeasurement: ...
+
+    def boot_sha256(self) -> str: ...
+
+    def read_epoch(self, path: Path) -> int: ...
+
+    def polkit_package(self) -> str: ...
+
+    def write_atomic(self, path: Path, contents: bytes) -> None: ...
+
+    def remove(self, path: Path) -> None: ...
+
+    def run(self, argv: Sequence[str]) -> str: ...
+
+    def mount(self, image: Path, root: Path) -> None: ...
+
+    def is_mounted(self, root: Path) -> bool: ...
+
+    def unmount(self, root: Path) -> None: ...
+
+    def authority(self) -> Authority: ...
+
+    def lock(self, path: Path) -> AbstractContextManager[None]: ...
+
+
+def _secure_ancestors(path: Path) -> bool:
+    current = path.parent
+    while True:
+        details = os.lstat(current)
+        if (
+            not stat.S_ISDIR(details.st_mode)
+            or details.st_uid != 0
+            or details.st_mode & 0o022
+        ):
+            return False
+        if current == current.parent:
+            return True
+        current = current.parent
+
+
+def _record(
+    *,
+    profile: str,
+    image: ImageMeasurement,
+    authority: Authority,
+    boot: str,
+    generation: int,
+    polkit_package: str,
+    paths: Paths,
+) -> bytes:
+    return (
+        "version=1\n"
+        f"profile={profile}\n"
+        f"pid={authority.pid}\n"
+        f"start={authority.start}\n"
+        f"mount_namespace={authority.mount_namespace}\n"
+        f"bus_owner={authority.owner}\n"
+        f"snapshot_sha256={image.sha256}\n"
+        f"snapshot_verity_sha256={image.verity_sha256}\n"
+        f"snapshot_device={image.device}\n"
+        f"snapshot_inode={image.inode}\n"
+        f"polkit_package={polkit_package}\n"
+        "authority_executable=/usr/lib/polkit-1/polkitd\n"
+        f"snapshot_image={paths.image}\n"
+        f"boot_sha256={boot}\n"
+        f"generation={generation}\n"
+    ).encode("ascii")
+
+
+@dataclass(slots=True)
+class SystemBackend:
+    """The fixed production backend; every child runs with an empty environment."""
+
+    def _require_root(self) -> None:
+        if os.geteuid() != 0:
+            raise TransitionError("policy transition requires root")
+
+    def ensure_directory(self, path: Path, mode: int) -> None:
+        self._require_root()
+        try:
+            path.mkdir(mode=mode, parents=True, exist_ok=True)
+            details = os.lstat(path)
+        except OSError as error:
+            raise TransitionError("required directory is unavailable") from error
+        if (
+            not stat.S_ISDIR(details.st_mode)
+            or details.st_uid != 0
+            or details.st_mode & 0o022
+            or not _secure_ancestors(path)
+        ):
+            raise TransitionError("required directory is unsafe")
+        try:
+            path.chmod(mode)
+        except OSError as error:
+            raise TransitionError("required directory mode cannot be set") from error
+
+    def secure_regular(self, path: Path) -> None:
+        self._require_root()
+        try:
+            details = os.lstat(path)
+        except OSError as error:
+            raise TransitionError("root-owned file is unavailable") from error
+        if (
+            not stat.S_ISREG(details.st_mode)
+            or details.st_uid != 0
+            or details.st_mode & 0o022
+            or not _secure_ancestors(path)
+        ):
+            raise TransitionError("root-owned file is unsafe")
+
+    def image_measurement(self, path: Path) -> ImageMeasurement:
+        self._require_root()
+        self.secure_regular(path)
+        expected = os.lstat(path)
+        try:
+            descriptor = os.open(path, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
+        except OSError as error:
+            raise TransitionError("policy image is unavailable") from error
+        try:
+            before = os.fstat(descriptor)
+            if before.st_dev != expected.st_dev or before.st_ino != expected.st_ino:
+                raise TransitionError("policy image changed during measurement")
+            hasher = hashlib.sha256()
+            while chunk := os.read(descriptor, 65_536):
+                hasher.update(chunk)
+            measurement = bytearray(4 + 64)
+            struct.pack_into("=HH", measurement, 0, 0, 64)
+            fcntl.ioctl(descriptor, _FS_IOC_MEASURE_VERITY, measurement, True)
+            _algorithm, digest_size = struct.unpack_from("=HH", measurement)
+            if digest_size != 32:
+                raise TransitionError("fs-verity measurement is invalid")
+            return ImageMeasurement(
+                sha256=hasher.hexdigest(),
+                verity_sha256=measurement[4:36].hex(),
+                device=before.st_dev,
+                inode=before.st_ino,
+            )
+        except OSError as error:
+            raise TransitionError("fs-verity measurement is unavailable") from error
+        finally:
+            os.close(descriptor)
+
+    def boot_sha256(self) -> str:
+        self._require_root()
+        try:
+            contents = Path("/proc/sys/kernel/random/boot_id").read_bytes()
+        except OSError as error:
+            raise TransitionError("boot identity is unavailable") from error
+        if _BOOT_ID.fullmatch(contents) is None:
+            raise TransitionError("boot identity is invalid")
+        return hashlib.sha256(contents).hexdigest()
+
+    def read_epoch(self, path: Path) -> int:
+        self._require_root()
+        try:
+            path.lstat()
+        except FileNotFoundError:
+            return 0
+        except OSError as error:
+            raise TransitionError("profile epoch is unavailable") from error
+        self.secure_regular(path)
+        try:
+            contents = path.read_text(encoding="ascii")
+        except OSError as error:
+            raise TransitionError("profile epoch is unavailable") from error
+        if not contents.endswith("\n") or not contents[:-1].isdecimal():
+            raise TransitionError("profile epoch is invalid")
+        value = int(contents[:-1])
+        if value > _MAX_EPOCH:
+            raise TransitionError("profile epoch is invalid")
+        return value
+
+    def polkit_package(self) -> str:
+        """Return the single approved version reported by the fixed package query."""
+        output = self.run(_POLKIT_QUERY)
+        match = _POLKIT_QUERY_OUTPUT.fullmatch(output)
+        if match is None:
+            raise TransitionError("polkit package query is invalid or unsupported")
+        return match.group(1)
+
+    def write_atomic(self, path: Path, contents: bytes) -> None:
+        self._require_root()
+        if not _secure_ancestors(path):
+            raise TransitionError("state parent is unsafe")
+        try:
+            existing = os.lstat(path)
+        except FileNotFoundError:
+            existing = None
+        except OSError as error:
+            raise TransitionError("state path is unavailable") from error
+        if existing is not None and (
+            not stat.S_ISREG(existing.st_mode)
+            or existing.st_uid != 0
+            or existing.st_mode & 0o022
+        ):
+            raise TransitionError("state path is unsafe")
+        try:
+            descriptor = os.open(
+                path.parent,
+                os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW,
+            )
+        except OSError as error:
+            raise TransitionError("state parent is unavailable") from error
+        temporary = f".{path.name}.{os.getpid()}.{secrets.token_hex(16)}"
+        created = False
+        try:
+            file_descriptor = os.open(
+                temporary,
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                0o600,
+                dir_fd=descriptor,
+            )
+            created = True
+            try:
+                offset = 0
+                while offset < len(contents):
+                    offset += os.write(file_descriptor, contents[offset:])
+                os.fsync(file_descriptor)
+            finally:
+                os.close(file_descriptor)
+            os.replace(
+                temporary,
+                path.name,
+                src_dir_fd=descriptor,
+                dst_dir_fd=descriptor,
+            )
+            created = False
+            os.fsync(descriptor)
+        except OSError as error:
+            raise TransitionError("state write failed") from error
+        finally:
+            if created:
+                try:
+                    os.unlink(temporary, dir_fd=descriptor)
+                except OSError as error:
+                    active_error = sys.exception()
+                    if active_error is None:
+                        raise TransitionError(
+                            "temporary state cleanup failed"
+                        ) from error
+                    active_error.add_note(
+                        "policy-transition temporary state cleanup failed"
+                    )
+            os.close(descriptor)
+
+    def remove(self, path: Path) -> None:
+        self._require_root()
+        try:
+            existing = os.lstat(path)
+        except FileNotFoundError:
+            return
+        except OSError as error:
+            raise TransitionError("feature state is unavailable") from error
+        if (
+            not stat.S_ISREG(existing.st_mode)
+            or existing.st_uid != 0
+            or existing.st_mode & 0o022
+            or not _secure_ancestors(path)
+        ):
+            raise TransitionError("feature state is unsafe")
+        try:
+            path.unlink()
+        except OSError as error:
+            raise TransitionError("feature state cannot be removed") from error
+
+    def run(self, argv: Sequence[str]) -> str:
+        self._require_root()
+        try:
+            return subprocess.run(
+                argv,
+                check=True,
+                env={},
+                capture_output=True,
+                text=True,
+                timeout=10,
+            ).stdout
+        except (OSError, subprocess.SubprocessError) as error:
+            raise TransitionError("fixed system command failed") from error
+
+    def mount(self, image: Path, root: Path) -> None:
+        self._require_root()
+        self.run(("/usr/bin/mount", "-o", "ro,loop", str(image), str(root)))
+
+    def is_mounted(self, root: Path) -> bool:
+        self._require_root()
+        try:
+            result = subprocess.run(
+                ("/usr/bin/mountpoint", "-q", str(root)),
+                env={},
+                check=False,
+                timeout=10,
+            )
+        except OSError as error:
+            raise TransitionError("mount state is unavailable") from error
+        return result.returncode == 0
+
+    def unmount(self, root: Path) -> None:
+        self._require_root()
+        self.run(("/usr/bin/umount", str(root)))
+
+    def authority(self) -> Authority:
+        self._require_root()
+        bus_call = (
+            "/usr/bin/busctl",
+            "--system",
+            "--no-pager",
+            "--no-legend",
+            "call",
+            "org.freedesktop.DBus",
+            "/org/freedesktop/DBus",
+            "org.freedesktop.DBus",
+        )
+        owner_output = self.run(
+            (*bus_call, "GetNameOwner", "s", "org.freedesktop.PolicyKit1")
+        )
+        quotes = re.fullmatch(r's "(:1\.[^"]{1,124})"\n', owner_output)
+        if quotes is None:
+            raise TransitionError("polkit bus owner is invalid")
+        owner = quotes.group(1)
+        pid_output = self.run((*bus_call, "GetConnectionUnixProcessID", "s", owner))
+        pid_match = re.fullmatch(r"u ([1-9][0-9]*)\n", pid_output)
+        if pid_match is None:
+            raise TransitionError("polkit process identifier is invalid")
+        pid = int(pid_match.group(1))
+        if pid > _MAX_PID:
+            raise TransitionError("polkit process identifier is invalid")
+        try:
+            stat_contents = Path(f"/proc/{pid}/stat").read_text(encoding="ascii")
+            remainder = stat_contents.rsplit(") ", 1)[1]
+            start = int(remainder.split()[19])
+            namespace = Path(f"/proc/{pid}/ns/mnt").stat().st_ino
+        except (IndexError, OSError, ValueError) as error:
+            raise TransitionError("polkit process identity is unavailable") from error
+        if start <= 0 or namespace <= 0:
+            raise TransitionError("polkit process identity is invalid")
+        return Authority(owner=owner, pid=pid, start=start, mount_namespace=namespace)
+
+    @contextmanager
+    def lock(self, path: Path) -> Generator[None]:
+        self._require_root()
+        self.secure_regular(path)
+        descriptor = os.open(path, os.O_RDWR | os.O_CLOEXEC | os.O_NOFOLLOW)
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX)
+            yield
+        finally:
+            os.close(descriptor)
+
+
+@dataclass(slots=True)
+class Transition:
+    """Exact state order shared by activation and maintenance operations."""
+
+    backend: Backend
+    paths: Paths = Paths()
+
+    def _polkit_package(self) -> str:
+        package = self.backend.polkit_package()
+        if package not in _SUPPORTED_POLKIT_PACKAGES:
+            raise TransitionError("polkit package is invalid or unsupported")
+        return package
+
+    def activate(self, arguments: Sequence[str]) -> None:
+        if len(arguments) != 6:
+            raise TransitionError("activate arguments are invalid")
+        image, image_sha, verity_sha, profile, boot, generation_text = arguments
+        if (
+            image != str(self.paths.image)
+            or _HEX_32.fullmatch(image_sha) is None
+            or _HEX_32.fullmatch(verity_sha) is None
+            or _HEX_64.fullmatch(profile) is None
+            or _HEX_32.fullmatch(boot) is None
+            or _UNSIGNED.fullmatch(generation_text) is None
+        ):
+            raise TransitionError("activate arguments are invalid")
+        generation = int(generation_text)
+        if generation > _MAX_EPOCH or (
+            len(generation_text) > 1 and generation_text.startswith("0")
+        ):
+            raise TransitionError("activate arguments are invalid")
+        self._maintenance_mode()
+        package_before_transition = self._polkit_package()
+        measurement = self.backend.image_measurement(self.paths.image)
+        if (
+            measurement.sha256 != image_sha
+            or measurement.verity_sha256 != verity_sha
+            or profile != image_sha + verity_sha
+            or self.backend.boot_sha256() != boot
+            or self.backend.read_epoch(self.paths.epoch) != generation
+        ):
+            raise TransitionError("activation input does not match the current policy")
+        with self.backend.lock(self.paths.authentication_lock):
+            self.backend.ensure_directory(self.paths.image_root, 0o700)
+            self.backend.ensure_directory(self.paths.dropin.parent, 0o755)
+            self.backend.mount(self.paths.image, self.paths.image_root)
+            if self._polkit_package() != package_before_transition:
+                raise TransitionError("polkit package changed during image transition")
+            self.backend.write_atomic(self.paths.dropin, self._dropin())
+            self.backend.run(("/usr/bin/systemctl", "daemon-reload"))
+            self.backend.run(("/usr/bin/systemctl", "restart", "polkit.service"))
+            package_after_restart = self._polkit_package()
+            if package_after_restart != package_before_transition:
+                raise TransitionError("polkit package changed during restart")
+            authority = self.backend.authority()
+            self.backend.write_atomic(
+                self.paths.instance,
+                _record(
+                    profile=profile,
+                    image=measurement,
+                    authority=authority,
+                    boot=boot,
+                    generation=generation,
+                    polkit_package=package_after_restart,
+                    paths=self.paths,
+                ),
+            )
+            self.backend.write_atomic(self.paths.mode, b"enabled\n")
+
+    def maintenance(self) -> None:
+        self._maintenance_mode()
+        epoch = self.backend.read_epoch(self.paths.epoch)
+        if epoch >= _MAX_EPOCH:
+            raise TransitionError("profile epoch cannot advance")
+        self.backend.write_atomic(self.paths.epoch, f"{epoch + 1}\n".encode("ascii"))
+        with self.backend.lock(self.paths.authentication_lock):
+            self.backend.remove(self.paths.dropin)
+            self.backend.remove(self.paths.instance)
+            self.backend.run(("/usr/bin/systemctl", "daemon-reload"))
+            self.backend.run(("/usr/bin/systemctl", "restart", "polkit.service"))
+            if self.backend.is_mounted(self.paths.image_root):
+                self.backend.unmount(self.paths.image_root)
+
+    def _maintenance_mode(self) -> None:
+        self.backend.ensure_directory(self.paths.state_root, 0o700)
+        self.backend.ensure_directory(self.paths.runtime_root, 0o700)
+        self.backend.write_atomic(self.paths.mode, b"maintenance\n")
+
+    def _dropin(self) -> bytes:
+        lines = ["[Service]", "PrivateMounts=yes", "MountFlags=private"]
+        lines.extend(
+            f"BindReadOnlyPaths={self.paths.image_root}{target}:{target}"
+            for target in _POLKIT_TARGETS
+        )
+        return ("\n".join(lines) + "\n").encode("ascii")
+
+
+def main(arguments: Sequence[str] | None = None) -> int:
+    """Run the fixed native-operation command line, refusing non-root callers."""
+
+    argv = sys.argv[1:] if arguments is None else arguments
+    if os.geteuid() != 0:
+        return 1
+    transition = Transition(SystemBackend())
+    try:
+        if argv[:1] == ["activate"]:
+            transition.activate(argv[1:])
+        elif argv == ["maintenance"]:
+            transition.maintenance()
+        else:
+            return 1
+    except OSError, TransitionError:
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -15,6 +15,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <expected>
+#include <future>
 #include <iostream>
 #include <memory>
 #include <optional>
@@ -337,6 +338,7 @@ struct Fixture final {
     Issuer *issuer{};
     std::shared_ptr<const privilege::RootPolicy> policy;
     std::unique_ptr<privilege::RootSeatAdmissionController> controller;
+    std::optional<privilege::SeatAdmissionWireSuccess> admitted;
 };
 
 [[nodiscard]] auto fixture(const std::size_t capacity = 2U) -> Fixture {
@@ -383,6 +385,29 @@ struct Fixture final {
                               : std::optional<privilege::SeatAdmissionBeginWireSuccess>{*success};
 }
 
+[[nodiscard]] auto claim_popup_context(Fixture &value,
+                                       const privilege::SeatAdmissionWireSuccess &admitted)
+    -> bool {
+    return value.controller->popup_service()
+        .verifier_context({
+            .admission_record = admitted.admission_record,
+            .signature = admitted.admission_signature,
+            .card_record = admitted.card_record,
+        })
+        .has_value();
+}
+
+class FixtureHardwareSigner final : public privilege::SeatHardwareApprovalSigner {
+  public:
+    [[nodiscard]] auto sign(const privilege::ApprovalRecordV2 &, privilege::ByteView pin,
+                            const privilege::SeatHardwareApprovalGuard &)
+        -> privilege::Result<privilege::Bytes> override {
+        return std::ranges::equal(pin, bytes("123456"))
+                   ? privilege::Result<privilege::Bytes>{bytes("hardware-signature")}
+                   : privilege::Result<privilege::Bytes>{std::unexpected{privilege::Error::denied}};
+    }
+};
+
 [[nodiscard]] auto test_exact_begin_admit_cancel_and_replay_refusal() -> bool {
     auto value = fixture(1U);
     const auto request = value.policy ? popup_request(*value.policy)
@@ -408,12 +433,17 @@ struct Fixture final {
         .target_live_proof_signature = bytes("probe-signature"),
     };
     const auto approved = value.controller->handle(admit);
+    const auto *const admitted = std::get_if<privilege::SeatAdmissionWireSuccess>(&approved);
+    if (admitted == nullptr || !claim_popup_context(value, *admitted)) {
+        return false;
+    }
     const auto replay = value.controller->handle(admit);
     const auto decoded = privilege::decode_challenge_v2(request->target_challenge_record);
     if (!check(decoded.has_value(), "request ID decodes")) {
         return false;
     }
-    const auto pin = value.controller->claim_pin(decoded->request_id);
+    FixtureHardwareSigner signer;
+    const auto pin = value.controller->sign_approval(decoded->request_id, signer);
     const auto held = begin(value, *request);
     value.clock->value += std::chrono::seconds{13};
     value.controller->tick();
@@ -443,7 +473,7 @@ struct Fixture final {
                  "exact TAP issues popup admission") &&
            check(std::get_if<privilege::SeatAdmissionWireRefusal>(&replay) != nullptr,
                  "admit replay is refused") &&
-           check(pin.has_value() && *pin == bytes("123456"),
+           check(pin.has_value() && pin->signature == bytes("hardware-signature"),
                  "PIN consumption removes the live popup endpoint") &&
            check(!held.has_value(), "completed request remains denied until its signed deadline") &&
            check(recovered.has_value(), "expiry frees bounded controller capacity") &&
@@ -520,11 +550,145 @@ struct Fixture final {
                  "refusal paths do not open popup reply endpoints");
 }
 
+class HardwareSigner final : public privilege::SeatHardwareApprovalSigner {
+  public:
+    [[nodiscard]] auto sign(const privilege::ApprovalRecordV2 &record, privilege::ByteView pin,
+                            const privilege::SeatHardwareApprovalGuard &guard)
+        -> privilege::Result<privilege::Bytes> override {
+        ++calls;
+        seen = record;
+        correct_pin = std::ranges::equal(pin, bytes("123456"));
+        if (lock_after != nullptr) {
+            lock_after->value = privilege::SeatPopupLockState::locked;
+        }
+        if (advance_clock != nullptr) {
+            advance_clock->value += std::chrono::seconds{60};
+        }
+        if (cancel_controller != nullptr) {
+            const auto cancelled = cancel_controller->handle(
+                privilege::SeatAdmissionCancelWireRequest{.request_id = record.request_id});
+            static_cast<void>(cancelled);
+        }
+        const auto live = guard.check();
+        return live.has_value() && !fail
+                   ? privilege::Result<privilege::Bytes>{bytes("hardware-signature")}
+                   : privilege::Result<privilege::Bytes>{
+                         std::unexpected{privilege::Error::cancelled}};
+    }
+    unsigned int calls{};
+    bool correct_pin{};
+    bool fail{};
+    Lock *lock_after{};
+    Clock *advance_clock{};
+    privilege::RootSeatAdmissionController *cancel_controller{};
+    privilege::ApprovalRecordV2 seen;
+};
+
+[[nodiscard]] auto admit_for_signing(Fixture &value, const bool context_ready = true)
+    -> privilege::Result<privilege::ChallengeV2> {
+    const auto request = popup_request(*value.policy);
+    if (!request.has_value()) {
+        return std::unexpected{request.error()};
+    }
+    const auto started = begin(value, *request);
+    if (!started.has_value()) {
+        return std::unexpected{privilege::Error::denied};
+    }
+    const auto proof = proof_for(*request, started->nonce);
+    if (!proof.has_value()) {
+        return std::unexpected{proof.error()};
+    }
+    const auto response = value.controller->handle(privilege::SeatAdmissionWireRequest{
+        .begin = *request,
+        .target_live_proof_record = *proof,
+        .target_live_proof_signature = bytes("probe-signature"),
+    });
+    const auto *const admitted = std::get_if<privilege::SeatAdmissionWireSuccess>(&response);
+    if (admitted == nullptr) {
+        return std::unexpected{privilege::Error::denied};
+    }
+    value.admitted = *admitted;
+    if (context_ready && !claim_popup_context(value, *admitted)) {
+        return std::unexpected{privilege::Error::denied};
+    }
+    return privilege::decode_challenge_v2(request->target_challenge_record);
+}
+
+[[nodiscard]] auto test_retained_challenge_signs_once() -> bool {
+    auto value = fixture();
+    const auto challenge = admit_for_signing(value);
+    if (!check(challenge.has_value(), "signing fixture admits target challenge")) {
+        return false;
+    }
+    HardwareSigner signer;
+    auto unknown = challenge->request_id;
+    unknown.value.front() ^= std::byte{1};
+    const auto refused = value.controller->sign_approval(unknown, signer);
+    const auto signed_approval = value.controller->sign_approval(challenge->request_id, signer);
+    const auto replay = value.controller->sign_approval(challenge->request_id, signer);
+    const auto expected = privilege::approval_record_v2_for_challenge(*challenge);
+    if (!check(signed_approval.has_value() && expected.has_value(),
+               "one admitted PIN produces a hardware approval")) {
+        return false;
+    }
+    const auto encoded = privilege::encode_approval_record_v2(*expected);
+    const auto seen = privilege::encode_approval_record_v2(signer.seen);
+    return check(!refused.has_value() && !replay.has_value() && signer.calls == 1U,
+                 "unknown and replayed requests never reach the hardware signer") &&
+           check(signer.correct_pin, "only the root signer receives the admitted PIN") &&
+           check(encoded.has_value() && seen == encoded && signed_approval->record == *encoded &&
+                     signed_approval->signature == bytes("hardware-signature"),
+                 "PAP2 and selected key derive from the retained verified challenge");
+}
+
+[[nodiscard]] auto test_signing_loss_and_failure_consume_approval() -> bool {
+    for (unsigned int scenario{}; scenario < 4U; ++scenario) {
+        auto value = fixture();
+        const auto challenge = admit_for_signing(value);
+        if (!challenge.has_value()) {
+            return false;
+        }
+        HardwareSigner signer;
+        signer.lock_after = scenario == 0U ? value.lock : nullptr;
+        signer.advance_clock = scenario == 1U ? value.clock : nullptr;
+        signer.cancel_controller = scenario == 2U ? value.controller.get() : nullptr;
+        signer.fail = scenario == 3U;
+        const auto result = value.controller->sign_approval(challenge->request_id, signer);
+        const auto replay = value.controller->sign_approval(challenge->request_id, signer);
+        if (!check(!result.has_value() && !replay.has_value() && signer.calls == 1U,
+                   "lock, expiry, cancellation and helper failure consume the PIN and refuse")) {
+            return false;
+        }
+    }
+    return true;
+}
+
+[[nodiscard]] auto signing_waits_for_the_fixed_popup_verifier() -> bool {
+    auto value = fixture();
+    const auto challenge = admit_for_signing(value, false);
+    if (!challenge.has_value() || !value.admitted.has_value()) {
+        return false;
+    }
+    HardwareSigner signer;
+    auto signing = std::async(std::launch::async, [&value, &challenge, &signer] {
+        return value.controller->sign_approval(challenge->request_id, signer);
+    });
+    const bool waited =
+        signing.wait_for(std::chrono::milliseconds{20}) == std::future_status::timeout;
+    const bool claimed = claim_popup_context(value, *value.admitted);
+    const auto result = signing.get();
+    return check(waited && claimed && result.has_value() && signer.calls == 1U,
+                 "signing preserves the root context until the fixed verifier claims it");
+}
+
 } // namespace
 
 int main() {
     return test_exact_begin_admit_cancel_and_replay_refusal() &&
-                   test_lock_expiry_and_substitution_refuse()
+                   test_lock_expiry_and_substitution_refuse() &&
+                   test_retained_challenge_signs_once() &&
+                   test_signing_loss_and_failure_consume_approval() &&
+                   signing_waits_for_the_fixed_popup_verifier()
                ? 0
                : 1;
 }

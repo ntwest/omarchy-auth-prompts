@@ -26,9 +26,8 @@ if TYPE_CHECKING:
 
 
 _REQUIRED_ROOT_ARTIFACTS = {
-    "helper_broker_popup_admission_sign": "crypto/privilege-broker-popup-admission-sign",
-    "native_seat_observation_signer": "native/privilege-seat-observation-signer",
     "root_scoped_relay": "root/privilege-scoped-relay",
+    "root_scoped_relay_launch": "root/privilege-scoped-relay-launch",
     "root_broker_relay": "root/privilege-broker-relay",
     "root_seat_popup_service": "root/privilege-seat-popup-service",
 }
@@ -37,48 +36,48 @@ _ROOT_PAYLOADS = {
     "helper_manifest": "/usr/lib/omarchy-privilege/manifest.json",
     "helper_sign": "/usr/libexec/omarchy-privilege/privilege-sign",
     "helper_broker_sign": "/usr/libexec/omarchy-privilege/privilege-broker-sign",
-    "helper_broker_popup_admission_sign": (
-        "/usr/libexec/omarchy-privilege/privilege-broker-popup-admission-sign"
-    ),
     "native_broker": "/usr/libexec/omarchy-privilege/privilege-broker",
     "native_protocol": "/usr/share/omarchy-privilege/protocol-v2.json",
-    "native_seat_observation_signer": (
-        "/usr/libexec/omarchy-privilege/privilege-seat-observation-signer"
-    ),
     "root_scoped_relay": "/usr/libexec/omarchy-privilege/privilege-scoped-relay",
+    "root_scoped_relay_launch": "/usr/libexec/omarchy-privilege/privilege-scoped-relay-launch",
     "root_broker_relay": "/usr/libexec/omarchy-privilege/privilege-broker-relay",
     "policy_image_preparer": "/usr/libexec/omarchy-privilege/policy-image-preparer",
+    "native_invocation_inspector": "/usr/libexec/omarchy-privilege/privilege-invocation-inspect",
     "policy_image_manifest": "/var/lib/omarchy-privilege/policy/profile-manifest.json",
     "policy_image_snapshot": "/var/lib/omarchy-privilege/policy/profile.squashfs",
     "root_policy": "/etc/omarchy-privilege/root-policy-v1.json",
     "root_lifecycle_executor": "/usr/libexec/omarchy-privilege/install-root.py",
+    "root_identity_preparer": "/usr/libexec/omarchy-privilege/prepare-identity.py",
+    "root_policy_preparer": "/usr/libexec/omarchy-privilege/prepare-policy.py",
     "privilege_popup_verify": "/usr/libexec/omarchy-privilege/privilege-popup-verify",
     "privilege_popup_reply": "/usr/libexec/omarchy-privilege/privilege-popup-reply",
     "root_seat_popup_service": (
         "/usr/libexec/omarchy-privilege/privilege-seat-popup-service"
     ),
-    "polkit_profile_config": (
-        "/etc/systemd/system/polkit.service.d/omarchy-privilege-profile.conf"
-    ),
     "policy_maintenance_hook": (
         "/usr/share/libalpm/hooks/privilege-policy-maintenance.hook"
     ),
+    "policy_transition": "/usr/lib/omarchy-privilege/policy-transition",
 }
 _EXECUTABLE_ROLES = frozenset(
     {
         "helper_verify",
         "helper_sign",
         "helper_broker_sign",
-        "helper_broker_popup_admission_sign",
         "native_broker",
-        "native_seat_observation_signer",
         "root_scoped_relay",
+        "root_scoped_relay_launch",
         "policy_image_preparer",
+        "native_invocation_inspector",
         "root_lifecycle_executor",
+        "root_identity_preparer",
+        "root_policy_preparer",
+        "policy_transition",
         "privilege_popup_verify",
         "privilege_popup_reply",
         "root_seat_popup_service",
         "privilege_seat_entrypoint",
+        "privilege_test_remote_entrypoint",
     }
 )
 
@@ -194,7 +193,9 @@ def _trust_fixture(monkeypatch: pytest.MonkeyPatch, bundle: Path) -> None:
         assert isinstance(path, str)
         assert isinstance(digest, str)
         pins[role] = privilege_install.ArtifactPin(path=path, sha256=digest)
-    monkeypatch.setattr(privilege_install, "reviewed_inactive_artifact_pins", lambda: pins)
+    monkeypatch.setattr(
+        privilege_install, "reviewed_inactive_artifact_pins", lambda: pins
+    )
 
 
 def _manifest(bundle: Path) -> dict[str, object]:
@@ -280,7 +281,8 @@ def _installed_privilege_payload_paths(root: Path) -> set[str]:
     release_files = set(install.RELEASE_FILES)
     assert "lib/*.py" in release_files
     assert "bin/privilege-seat" in release_files
-    payload = {"bin/privilege-seat"}
+    assert "bin/privilege-test-remote" in release_files
+    payload = {"bin/privilege-seat", "bin/privilege-test-remote"}
     payload.update(
         str(path.relative_to(root)) for path in (root / "lib").glob("privilege_*.py")
     )
@@ -312,17 +314,20 @@ def test_activation_bundle_role_catalogue_covers_every_install_boundary() -> Non
         "policy_image_snapshot": "policy/profile.squashfs",
         "root_policy": "root/root-policy-v1.json",
         "root_lifecycle_executor": "root/install-root.py",
+        "root_identity_preparer": "root/prepare-identity.py",
+        "root_policy_preparer": "root/prepare-policy.py",
         "privilege_popup_verify": "root/privilege-popup-verify",
         "privilege_popup_reply": "root/privilege-popup-reply",
         **_REQUIRED_ROOT_ARTIFACTS,
-        "polkit_profile_config": "systemd/polkit-profile.conf",
         "policy_maintenance_hook": "packaging/privilege-policy-maintenance.hook",
     }
 
     assert (
         expected_non_user.items() <= privilege_install.PRODUCTION_ARTIFACT_PATHS.items()
     )
-    assert _ROOT_PAYLOADS.items() <= privilege_install.PRODUCTION_ARTIFACT_PAYLOADS.items()
+    assert (
+        _ROOT_PAYLOADS.items() <= privilege_install.PRODUCTION_ARTIFACT_PAYLOADS.items()
+    )
     assert "broker_service" not in privilege_install.PRODUCTION_ARTIFACT_PATHS
     user_paths = {
         path
@@ -686,7 +691,9 @@ def test_activation_bundle_rejects_a_user_owned_candidate_before_reading_it(
     bundle = _production_activation_bundle(tmp_path)
     monkeypatch.setattr(privilege_install, "_activation_owner_uid", lambda: 0)
 
-    with pytest.raises(PrivilegeBundleError, match="activation bundle directory is unsafe"):
+    with pytest.raises(
+        PrivilegeBundleError, match="activation bundle directory is unsafe"
+    ):
         require_reviewed_activation_bundle(bundle)
 
 
@@ -696,7 +703,9 @@ def test_activation_bundle_rejects_a_source_checkout_before_reading_it(
     checkout = Path(__file__).resolve().parent.parent
     monkeypatch.setattr(privilege_install, "_activation_owner_uid", lambda: 0)
 
-    with pytest.raises(PrivilegeBundleError, match="activation bundle directory is unsafe"):
+    with pytest.raises(
+        PrivilegeBundleError, match="activation bundle directory is unsafe"
+    ):
         require_reviewed_activation_bundle(checkout)
 
 

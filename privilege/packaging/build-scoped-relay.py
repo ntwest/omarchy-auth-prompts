@@ -33,10 +33,12 @@ _ENTRYPOINT_SOURCE: Final = (
 # missing local dependency instead of silently shipping an incomplete root app.
 RELAY_MODULES: Final = (
     "privilege_local_channel",
+    "privilege_origin_relay_client",
     "privilege_origin_v2",
     "privilege_origin_wire",
     "privilege_protocol",
     "privilege_protocol_v2",
+    "privilege_requester_proof_wire",
     "privilege_scoped_relay",
     "privilege_seat_wire",
     "privilege_target_admission_probe",

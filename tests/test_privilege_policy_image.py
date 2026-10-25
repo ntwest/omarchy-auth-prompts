@@ -57,7 +57,7 @@ def write_policy_report(path: Path, checks: Mapping[str, bool]) -> None:
         "qemu_sha256": "2" * 64,
         "qemu_package_sha256": "3" * 64,
         "polkit_package_sha256": "4" * 64,
-        "polkit_package_source_url": "https://archive.archlinux.org/packages/p/polkit/polkit-127-3-x86_64.pkg.tar.zst",
+        "polkit_package_source_url": "https://archive.archlinux.org/packages/p/polkit/polkit-128-1-x86_64.pkg.tar.zst",
         "polkit_package_signature_status": "verified",
         "polkit_package_signer": "83BC8889351B5DEBBB68416EB8AC08600F108CDF",
         "profile_image_digest": "5" * 64,

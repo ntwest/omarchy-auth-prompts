@@ -5,6 +5,10 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 import pytest
+from privilege_protocol_v2 import (
+    ApprovalRecordV2,
+    encode_approval_record_v2,
+)
 from privilege_seat_admission_client import (
     SeatAdmissionClient,
     SeatAdmissionClientRefused,
@@ -13,6 +17,7 @@ from privilege_seat_admission_client import (
 from privilege_seat_admission_wire import (
     SeatAdmissionAdmitRequest,
     SeatAdmissionAdmitSuccess,
+    SeatAdmissionApprovalSuccess,
     SeatAdmissionBeginRequest,
     SeatAdmissionBeginSuccess,
     SeatAdmissionCancelSuccess,
@@ -43,6 +48,19 @@ def _admit() -> SeatAdmissionAdmitRequest:
         begin=_begin(),
         target_live_proof_record=b"tap",
         target_live_proof_signature=b"tap-signature",
+    )
+
+
+def _approval_record(request_id: bytes = REQUEST_ID) -> bytes:
+    return encode_approval_record_v2(
+        ApprovalRecordV2(
+            protocol_version=2,
+            request_id=request_id,
+            route_id=ROUTE_ID,
+            target_preflight_nonce=NONCE,
+            selected_key=b"selected-key",
+            challenge_digest=b"d" * 32,
+        )
     )
 
 
@@ -113,5 +131,68 @@ def test_client_preserves_unknown_for_malformed_or_wrong_operation_reply() -> No
 
     with pytest.raises(SeatAdmissionClientUnknown, match="without a bound response"):
         SeatAdmissionClient(channel=channel).admit(_admit())
+
+    assert channel.calls == 1
+
+
+def test_client_returns_one_bound_hardware_approval_without_retrying() -> None:
+    success = SeatAdmissionApprovalSuccess(
+        approval_record=_approval_record(), signature=b"signature"
+    )
+    channel = _Channel([encode_seat_admission_response(success)])
+
+    assert SeatAdmissionClient(channel=channel).approval(REQUEST_ID) == success
+    assert channel.calls == 1
+
+
+def test_client_reports_an_explicit_approval_refusal_without_retrying() -> None:
+    channel = _Channel(
+        [
+            encode_seat_admission_response(
+                SeatAdmissionRefusal(
+                    operation=SeatAdmissionOperation.APPROVAL,
+                    error=SeatAdmissionError.DENIED,
+                )
+            )
+        ]
+    )
+
+    with pytest.raises(SeatAdmissionClientRefused, match="approval: denied"):
+        SeatAdmissionClient(channel=channel).approval(REQUEST_ID)
+
+    assert channel.calls == 1
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        b"not an SAA response",
+        encode_seat_admission_response(SeatAdmissionBeginSuccess(NONCE)),
+    ],
+)
+def test_client_preserves_unknown_for_malformed_or_wrong_approval_reply(
+    response: bytes,
+) -> None:
+    channel = _Channel([response])
+
+    with pytest.raises(SeatAdmissionClientUnknown, match="without a bound response"):
+        SeatAdmissionClient(channel=channel).approval(REQUEST_ID)
+
+    assert channel.calls == 1
+
+
+def test_client_preserves_unknown_when_approval_record_changes_request_id() -> None:
+    channel = _Channel(
+        [
+            encode_seat_admission_response(
+                SeatAdmissionApprovalSuccess(
+                    approval_record=_approval_record(ROUTE_ID), signature=b"signature"
+                )
+            )
+        ]
+    )
+
+    with pytest.raises(SeatAdmissionClientUnknown, match="request ID"):
+        SeatAdmissionClient(channel=channel).approval(REQUEST_ID)
 
     assert channel.calls == 1

@@ -12,6 +12,26 @@
 
 namespace omarchy::privilege {
 
+class SeatHardwareApprovalGuard : public SeatPopupReplyGuard {
+  public:
+    ~SeatHardwareApprovalGuard() override = default;
+    [[nodiscard]] auto check() const -> Result<void> override = 0;
+};
+
+// Root supplies this dependency. Neither its key selection nor its PIN comes from the
+// user-side control wire. The implementation must check the guard while hardware is pending.
+class SeatHardwareApprovalSigner {
+  public:
+    virtual ~SeatHardwareApprovalSigner() = default;
+    [[nodiscard]] virtual auto sign(const ApprovalRecordV2 &record, ByteView pin,
+                                    const SeatHardwareApprovalGuard &guard) -> Result<Bytes> = 0;
+};
+
+struct SignedSeatHardwareApproval final {
+    Bytes record;
+    Bytes signature;
+};
+
 // This factory is the only authority boundary between the root control wire and the two
 // independently checked target-proof stages. Production uses the fixed root-owned factory;
 // tests may use the existing checked test factories with deterministic signatures.
@@ -51,6 +71,7 @@ class RootSeatAdmissionController final {
   private:
     struct Pending;
     class DispatchVerifier;
+    class ApprovalGuard;
     struct ConstructionToken final {
       private:
         friend class RootSeatAdmissionController;
@@ -80,9 +101,11 @@ class RootSeatAdmissionController final {
     // only from a PUA/PUC issued by handle(), never from the control-wire caller.
     [[nodiscard]] auto popup_service() noexcept -> SeatPopupAdmissionService &;
 
-    // The root signer claims a PIN only through this method. Completion removes the live target
-    // verifier but retains a bounded request tombstone until the signed reply deadline.
-    [[nodiscard]] auto claim_pin(const RequestId &request_id) -> Result<Bytes>;
+    // Produces PAP2 from the retained verified challenge, consumes one PIN and returns no PIN
+    // to the client. Cancellation, lock, expiry or helper failure consumes the attempt too.
+    [[nodiscard]] auto sign_approval(const RequestId &request_id,
+                                     SeatHardwareApprovalSigner &signer)
+        -> Result<SignedSeatHardwareApproval>;
     // The root socket event loop calls this without a client request. It closes stale endpoints,
     // removes expired one-use state, and bounds retained begin records and tombstones.
     auto tick() -> void;

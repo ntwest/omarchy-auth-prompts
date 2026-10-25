@@ -21,6 +21,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <string.h> // NOLINT(modernize-deprecated-headers): explicit_bzero has no C++ header.
 #include <unistd.h>
 #include <utility>
 #include <variant>
@@ -55,6 +56,19 @@ namespace {
 
 constexpr char root_policy_path[] = "/etc/omarchy-privilege/root-policy-v1.json";
 constexpr auto maximum_begin_lifetime = std::chrono::seconds{2};
+
+class WipePin final {
+  public:
+    explicit WipePin(Bytes &pin) noexcept : pin_{pin} {}
+    WipePin(const WipePin &) = delete;
+    auto operator=(const WipePin &) -> WipePin & = delete;
+    WipePin(WipePin &&) = delete;
+    auto operator=(WipePin &&) -> WipePin & = delete;
+    ~WipePin() { ::explicit_bzero(pin_.data(), pin_.size()); }
+
+  private:
+    Bytes &pin_;
+};
 
 class RootPolicyKeyResolver final : public PopupAdmissionKeyResolver {
   public:
@@ -102,7 +116,58 @@ struct RootSeatAdmissionController::Pending final {
     RootRetainedPopupBegin begin;
     std::unique_ptr<AuthenticatedTargetExchange> exchange;
     bool admitted{};
+    bool signing{};
     std::chrono::nanoseconds deadline{};
+};
+
+class RootSeatAdmissionController::ApprovalGuard final : public SeatHardwareApprovalGuard {
+  public:
+    ApprovalGuard(RootSeatAdmissionController &controller, RequestId request_id,
+                  const std::chrono::nanoseconds deadline, Nonce nonce) noexcept
+        : controller_{controller}, request_id_{request_id}, deadline_{deadline}, nonce_{nonce} {}
+    ~ApprovalGuard() override {
+        const std::scoped_lock lock{controller_.mutex_};
+        const auto pending = controller_.pending_.find(request_id_.value);
+        if (pending != controller_.pending_.end() &&
+            pending->second.begin.seat_nonce.value == nonce_.value) {
+            controller_.retire_locked(request_id_, deadline_);
+        }
+    }
+    ApprovalGuard(const ApprovalGuard &) = delete;
+    auto operator=(const ApprovalGuard &) -> ApprovalGuard & = delete;
+    ApprovalGuard(ApprovalGuard &&) = delete;
+    auto operator=(ApprovalGuard &&) -> ApprovalGuard & = delete;
+
+    [[nodiscard]] auto check() const -> Result<void> override {
+        const auto before = current_attempt();
+        if (!before.has_value()) {
+            return std::unexpected{before.error()};
+        }
+        const auto state = controller_.dependencies_.lock_source->state();
+        if (!state.has_value() || *state != SeatPopupLockState::unlocked) {
+            return std::unexpected{Error::cancelled};
+        }
+        return current_attempt();
+    }
+
+  private:
+    [[nodiscard]] auto current_attempt() const -> Result<void> {
+        const std::scoped_lock lock{controller_.mutex_};
+        const auto found = controller_.pending_.find(request_id_.value);
+        if (found == controller_.pending_.end() || !found->second.signing ||
+            found->second.begin.seat_nonce.value != nonce_.value) {
+            return std::unexpected{Error::cancelled};
+        }
+        if (controller_.dependencies_.clock->now() >= deadline_) {
+            return std::unexpected{Error::expired};
+        }
+        return {};
+    }
+
+    RootSeatAdmissionController &controller_;
+    RequestId request_id_;
+    std::chrono::nanoseconds deadline_;
+    Nonce nonce_;
 };
 
 class RootSeatAdmissionController::DispatchVerifier final : public SeatPopupRequestVerifier {
@@ -238,21 +303,62 @@ auto RootSeatAdmissionController::prune_locked(const std::chrono::nanoseconds no
     }
 }
 
-auto RootSeatAdmissionController::claim_pin(const RequestId &request_id) -> Result<Bytes> {
+auto RootSeatAdmissionController::sign_approval(const RequestId &request_id,
+                                                SeatHardwareApprovalSigner &signer)
+    -> Result<SignedSeatHardwareApproval> {
+    ApprovalRecordV2 record;
+    std::chrono::nanoseconds deadline{};
+    Nonce nonce;
     {
         const std::scoped_lock lock{mutex_};
-        const auto pending = pending_.find(request_id.value);
-        if (pending == pending_.end() || !pending->second.admitted) {
+        const auto found = pending_.find(request_id.value);
+        if (found == pending_.end() || !found->second.admitted || found->second.signing) {
             return std::unexpected{Error::denied};
         }
+        const auto challenge = decode_challenge_v2(found->second.begin.target_challenge_record);
+        if (!challenge.has_value()) {
+            return std::unexpected{Error::denied};
+        }
+        const auto derived = approval_record_v2_for_challenge(*challenge);
+        if (!derived.has_value()) {
+            return std::unexpected{derived.error()};
+        }
+        record = *derived;
+        deadline = found->second.deadline;
+        nonce = found->second.begin.seat_nonce;
+        found->second.signing = true;
     }
-    const auto pin = popup_service_->claim_pin(request_id);
-    const std::scoped_lock lock{mutex_};
-    const auto pending = pending_.find(request_id.value);
-    if (pending != pending_.end() && pending->second.admitted) {
-        retire_locked(request_id, pending->second.deadline);
+    const ApprovalGuard guard{*this, request_id, deadline, nonce};
+    const auto live = guard.check();
+    if (!live.has_value()) {
+        const auto cancelled = popup_service_->cancel(request_id);
+        static_cast<void>(cancelled);
+        return std::unexpected{live.error()};
     }
-    return pin;
+    auto pin = popup_service_->claim_pin(request_id, &guard);
+    if (!pin.has_value()) {
+        return std::unexpected{pin.error()};
+    }
+    const WipePin wipe{*pin};
+    // The root endpoint bounds and validates the PIN. Always erase its only returned buffer,
+    // including when cancellation arrives between receiving the PIN and starting the helper.
+    const auto before_signing = guard.check();
+    auto signature = before_signing.has_value()
+                         ? signer.sign(record, *pin, guard)
+                         : Result<Bytes>{std::unexpected{before_signing.error()}};
+    const auto after_signing = guard.check();
+    if (!after_signing.has_value()) {
+        return std::unexpected{after_signing.error()};
+    }
+    if (!signature.has_value() || signature->empty() ||
+        signature->size() > Limits::maximum_frame_bytes) {
+        return std::unexpected{signature.has_value() ? Error::denied : signature.error()};
+    }
+    const auto encoded = encode_approval_record_v2(record);
+    if (!encoded.has_value()) {
+        return std::unexpected{encoded.error()};
+    }
+    return SignedSeatHardwareApproval{.record = *encoded, .signature = std::move(*signature)};
 }
 
 auto RootSeatAdmissionController::tick() -> void {
@@ -279,6 +385,12 @@ auto RootSeatAdmissionController::handle(const SeatAdmissionWireRequestMessage &
                                         .operation = SeatAdmissionOperation::admit,
                                         .error = result.error(),
                                     }};
+    }
+    if (std::holds_alternative<SeatAdmissionApprovalWireRequest>(request)) {
+        return SeatAdmissionWireRefusal{
+            .operation = SeatAdmissionOperation::approval,
+            .error = Error::unsupported_operation,
+        };
     }
     const auto &value = std::get<SeatAdmissionCancelWireRequest>(request);
     const auto result = cancel(value);

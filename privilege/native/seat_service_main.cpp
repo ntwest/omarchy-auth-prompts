@@ -4,6 +4,7 @@
 #include "root_seat_signing_controller.hpp"
 #include "seat_admission_socket.hpp"
 #include "seat_context_socket.hpp"
+#include "seat_hardware_signer.hpp"
 #include "seat_key_binding.hpp"
 #include "seat_service_configuration.hpp"
 #include "seat_signing_socket.hpp"
@@ -84,7 +85,9 @@ auto main() -> int {
     if (!controller.has_value() || !signing_controller.has_value()) {
         return 1;
     }
-    auto admission = privilege::SeatAdmissionSocket::create(*popup_uid, **controller);
+    privilege::RootSeatHardwareSigner hardware_signer{*policy};
+    auto admission =
+        privilege::SeatAdmissionSocket::create(*popup_uid, **controller, &hardware_signer);
     auto context = privilege::SeatContextSocket::create(*popup_uid, (*controller)->popup_service());
     auto signing = privilege::SeatSigningSocket::create(*popup_uid, **signing_controller);
     if (!admission.has_value() || !context.has_value() || !signing.has_value()) {

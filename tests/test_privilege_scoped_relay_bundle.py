@@ -80,17 +80,19 @@ def test_build_is_deterministic_and_contains_only_the_reviewed_sources(
     assert initial.stdout == repeated.stdout
     assert (
         initial.stdout
-        == "d46ead4ba47a8e60d0e788415e6824771607a9f3c2e3625c41d33cdda46b43d8\n"
+        == "da10482a5cba29c77eb9b132675aa0c65dd07bf24475524f9157478725f5daf1\n"
     )
     assert first.read_bytes().startswith(b"#!/usr/bin/python3 -I\n")
     with zipfile.ZipFile(first) as archive:
         assert archive.namelist() == [
             "__main__.py",
             "privilege_local_channel.py",
+            "privilege_origin_relay_client.py",
             "privilege_origin_v2.py",
             "privilege_origin_wire.py",
             "privilege_protocol.py",
             "privilege_protocol_v2.py",
+            "privilege_requester_proof_wire.py",
             "privilege_scoped_relay.py",
             "privilege_seat_wire.py",
             "privilege_target_admission_probe.py",

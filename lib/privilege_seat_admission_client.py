@@ -4,9 +4,12 @@ from __future__ import annotations
 
 from typing import Protocol, final
 
+from privilege_protocol_v2 import ProtocolV2Error, decode_approval_record_v2
 from privilege_seat_admission_wire import (
     SeatAdmissionAdmitRequest,
     SeatAdmissionAdmitSuccess,
+    SeatAdmissionApprovalRequest,
+    SeatAdmissionApprovalSuccess,
     SeatAdmissionBeginRequest,
     SeatAdmissionBeginSuccess,
     SeatAdmissionCancelRequest,
@@ -92,17 +95,41 @@ class SeatAdmissionClient:
             )
         return response
 
+    def approval(self, request_id: bytes) -> SeatAdmissionApprovalSuccess:
+        """Obtain one hardware approval for one exact retained challenge."""
+        response = self._exchange(
+            SeatAdmissionApprovalRequest(request_id=request_id),
+            operation=SeatAdmissionOperation.APPROVAL,
+        )
+        if not isinstance(response, SeatAdmissionApprovalSuccess):
+            raise SeatAdmissionClientUnknown(
+                "seat approval response had the wrong success type"
+            )
+        try:
+            approval = decode_approval_record_v2(response.approval_record)
+        except ProtocolV2Error as error:
+            raise SeatAdmissionClientUnknown(
+                "seat approval response carried invalid PAP2"
+            ) from error
+        if approval.request_id != request_id:
+            raise SeatAdmissionClientUnknown(
+                "seat approval response changed its request ID"
+            )
+        return response
+
     def _exchange(
         self,
         request: SeatAdmissionBeginRequest
         | SeatAdmissionAdmitRequest
-        | SeatAdmissionCancelRequest,
+        | SeatAdmissionCancelRequest
+        | SeatAdmissionApprovalRequest,
         *,
         operation: SeatAdmissionOperation,
     ) -> (
         SeatAdmissionBeginSuccess
         | SeatAdmissionAdmitSuccess
         | SeatAdmissionCancelSuccess
+        | SeatAdmissionApprovalSuccess
     ):
         try:
             response = decode_seat_admission_response(

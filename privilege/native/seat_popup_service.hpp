@@ -5,8 +5,10 @@
 
 #include <array>
 #include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <expected>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -14,6 +16,10 @@
 #include <vector>
 
 namespace omarchy::privilege {
+
+namespace detail {
+struct SeatPopupAdmissionTestAccess;
+}
 
 // A production adapter verifies the exact target challenge, requester origin proof, and enrolled
 // route before returning this value. It must derive the card, key, broker identities, and target
@@ -62,6 +68,12 @@ class SeatPopupClock {
     [[nodiscard]] virtual auto now() const noexcept -> std::chrono::nanoseconds = 0;
 };
 
+class SeatPopupReplyGuard {
+  public:
+    virtual ~SeatPopupReplyGuard() = default;
+    [[nodiscard]] virtual auto check() const -> Result<void> = 0;
+};
+
 class SeatPopupNonceSource {
   public:
     virtual ~SeatPopupNonceSource() = default;
@@ -84,6 +96,18 @@ class RootPopupReplyEndpoint {
     [[nodiscard]] virtual auto identity() const -> const RootPopupReplyIdentity & = 0;
     [[nodiscard]] virtual auto receive_pin(const RequestId &request_id, ByteView request_key,
                                            std::chrono::nanoseconds deadline) -> Result<Bytes> = 0;
+    [[nodiscard]] virtual auto
+    receive_pin_guarded(const RequestId &request_id, ByteView request_key,
+                        std::chrono::nanoseconds deadline, const SeatPopupReplyGuard *guard)
+        -> Result<Bytes> {
+        if (guard != nullptr) {
+            const auto live = guard->check();
+            if (!live.has_value()) {
+                return std::unexpected{live.error()};
+            }
+        }
+        return receive_pin(request_id, request_key, deadline);
+    }
 };
 
 class RootPopupReplyListener {
@@ -200,9 +224,6 @@ class SeatPopupAdmissionService final {
         -> Result<SeatPopupAdmissionReply>;
     // Cancels the exact pending request. Endpoint destruction closes the root listener.
     [[nodiscard]] auto cancel(const RequestId &request_id) -> Result<void>;
-    // Takes exactly one reply from the root-owned endpoint. The request is consumed whether that
-    // endpoint succeeds or fails, so a captured PIN cannot be replayed after an I/O failure.
-    [[nodiscard]] auto claim_pin(const RequestId &request_id) -> Result<Bytes>;
     // Matches the exact raw PUA, signature, and PUC against a live pending admission, then
     // returns its root-derived verifier expectation once. A successful context lookup does not
     // consume the pending PIN reply. There is no production socket in this inactive component.
@@ -210,6 +231,15 @@ class SeatPopupAdmissionService final {
         -> Result<PopupVerifierContext>;
 
   private:
+    friend class RootSeatAdmissionController;
+    friend struct detail::SeatPopupAdmissionTestAccess;
+    // Only the root controller's hardware operation consumes the PIN in production. Deterministic
+    // service tests define the otherwise incomplete test-access friend in their own translation
+    // unit.
+    [[nodiscard]] auto claim_pin(const RequestId &request_id, const SeatPopupReplyGuard *guard)
+        -> Result<Bytes>;
+    [[nodiscard]] auto await_verifier_context(const RequestId &request_id,
+                                              const SeatPopupReplyGuard &guard) -> Result<void>;
     [[nodiscard]] auto lock_is_unlocked() const -> Result<void>;
     [[nodiscard]] auto valid_verified_request(const SeatPopupAdmissionRequest &request,
                                               const VerifiedSeatPopupAdmission &verified)
@@ -236,6 +266,7 @@ class SeatPopupAdmissionService final {
     PopupAdmissionIssuer &issuer_;
     PopupAdmissionKeyResolver &key_resolver_;
     std::mutex mutex_;
+    std::condition_variable context_changed_;
     std::map<std::array<std::byte, 16>, Pending> pending_;
     std::map<std::array<std::byte, 16>, std::chrono::nanoseconds> tracked_requests_;
     std::set<std::array<std::byte, 16>> reservations_;

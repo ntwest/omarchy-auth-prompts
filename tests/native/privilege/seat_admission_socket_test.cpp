@@ -13,6 +13,7 @@
 #include <filesystem>
 #include <iostream>
 #include <limits>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -391,6 +392,93 @@ class Pair final {
            check(removed, "starvation listener path cleans up");
 }
 
+class DeferredReply final : public privilege::detail::SeatAdmissionResponseTask {
+  public:
+    explicit DeferredReply(bool &ready) noexcept : ready_{ready} {}
+    [[nodiscard]] auto poll() -> std::optional<privilege::SeatAdmissionWireResponse> override {
+        if (!ready_) {
+            return std::nullopt;
+        }
+        return privilege::SeatAdmissionWireRefusal{
+            .operation = privilege::SeatAdmissionOperation::approval,
+            .error = privilege::Error::cancelled,
+        };
+    }
+
+  private:
+    bool &ready_;
+};
+
+class DeferredEndpoint final : public privilege::detail::SeatAdmissionControlEndpoint {
+  public:
+    [[nodiscard]] auto handle(const privilege::SeatAdmissionWireRequestMessage &)
+        -> privilege::SeatAdmissionWireResponse override {
+        ready = true;
+        return privilege::SeatAdmissionCancelWireSuccess{.request_id = request_id()};
+    }
+    [[nodiscard]] auto start(const privilege::SeatAdmissionWireRequestMessage &request)
+        -> std::unique_ptr<privilege::detail::SeatAdmissionResponseTask> override {
+        if (std::holds_alternative<privilege::SeatAdmissionApprovalWireRequest>(request)) {
+            return std::make_unique<DeferredReply>(ready);
+        }
+        return SeatAdmissionControlEndpoint::start(request);
+    }
+    auto tick() -> void override {}
+    bool ready{};
+};
+
+[[nodiscard]] auto pending_approval_does_not_block_cancellation() -> bool {
+    const auto uid = current_uid();
+    const std::filesystem::path directory =
+        std::filesystem::path{"/tmp"} / ("seat-approval-pending-" + std::to_string(::getpid()));
+    std::error_code error;
+    if (!uid.has_value() || !std::filesystem::create_directory(directory, error)) {
+        return false;
+    }
+    const int marker = ::open((directory / ".nobackup").c_str(), O_WRONLY | O_CREAT | O_EXCL, 0600);
+    if (marker >= 0) {
+        static_cast<void>(::close(marker));
+    }
+    DeferredEndpoint endpoint;
+    const auto path = directory / "admission.sock";
+    auto socket = privilege::SeatAdmissionSocket::create_for_testing(path, *uid, endpoint);
+    sockaddr_un address{};
+    address.sun_family = AF_UNIX;
+    const auto &native = path.native();
+    if (!socket.has_value() || native.size() >= sizeof(address.sun_path)) {
+        std::filesystem::remove_all(directory, error);
+        return false;
+    }
+    // INVARIANT: checked path length fits the zero-initialized Unix address.
+    std::memcpy(address.sun_path, native.data(), native.size());
+    // INVARIANT: sockaddr_un starts with the initialized address family.
+    const auto *const peer = reinterpret_cast<const sockaddr *>(&address);
+    const int approval = ::socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+    const int cancel = ::socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+    const auto packet = privilege::encode_seat_admission_wire_request(
+        privilege::SeatAdmissionApprovalWireRequest{.request_id = request_id()});
+    bool passed = approval >= 0 && cancel >= 0 && packet.has_value() &&
+                  ::connect(approval, peer, sizeof(address)) == 0 &&
+                  ::send(approval, packet->data(), packet->size(), MSG_NOSIGNAL) ==
+                      static_cast<ssize_t>(packet->size());
+    const auto first = (*socket)->progress();
+    passed = passed && first.has_value() && ::connect(cancel, peer, sizeof(address)) == 0 &&
+             send_cancel(cancel);
+    const auto second = (*socket)->progress();
+    const auto third = (*socket)->progress();
+    passed = passed && second.has_value() && third.has_value() &&
+             read_cancel_success(cancel, MSG_DONTWAIT) && endpoint.ready;
+    if (approval >= 0) {
+        static_cast<void>(::close(approval));
+    }
+    if (cancel >= 0) {
+        static_cast<void>(::close(cancel));
+    }
+    socket->reset();
+    std::filesystem::remove_all(directory, error);
+    return check(passed, "PIN/touch wait leaves the root listener responsive to cancellation");
+}
+
 } // namespace
 
 auto main() -> int {
@@ -399,7 +487,8 @@ auto main() -> int {
                    ancillary_descriptor_is_refused_before_handle() &&
                    oversized_and_truncated_packets_are_refused_before_handle() &&
                    temporary_listener_path_serves_one_client() &&
-                   saturated_flood_preserves_ready_client()
+                   saturated_flood_preserves_ready_client() &&
+                   pending_approval_does_not_block_cancellation()
                ? 0
                : 1;
 }

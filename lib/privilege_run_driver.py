@@ -44,7 +44,9 @@ class PrivilegeRunDriverError(ValueError):
     """The supplied route, private SSH lease, or target relay is not bound."""
 
 
-class BoundTargetExchangeRelay(OriginRelayChannel, TargetExchangeChannel, Protocol):
+class BoundTargetExchangeRelay(
+    OriginRelayChannel, RequesterProofChannel, TargetExchangeChannel, Protocol
+):
     """A persistent target relay that remains tied to one checked private lease."""
 
     plan: PrivateRoutePlan
@@ -158,7 +160,7 @@ def _close_while_preserving_process_control(relay: BoundTargetExchangeRelay) -> 
 
 @final
 class PrivilegeRunDriver:
-    """Run one invocation through a bound target relay and local requester broker."""
+    """Run one invocation through a bound target relay and enrolled requester broker."""
 
     def __init__(
         self,
@@ -185,11 +187,7 @@ class PrivilegeRunDriver:
         self._inspector = inspector
         self._runner = runner
         self._environment = dict(environment)
-        self._requester_broker = (
-            _LocalRequesterProofChannel()
-            if requester_broker is None
-            else requester_broker
-        )
+        self._requester_broker = requester_broker
         self._seat = seat
         self._target_verifier = (
             NativeTargetExchangeSignatureVerifier()
@@ -220,12 +218,13 @@ class PrivilegeRunDriver:
                 raise PrivilegeRunDriverError(
                     "target relay does not match the enrolled route and bound SSH lease"
                 )
+            requester_channel = self._requester_proof_channel(relay)
             requester_proofs = RequesterProofClient(
                 route=RequesterProofRoute(
                     route_id=plan.route_id,
                     requester_broker=self._selected_route.requester.broker_public_key,
                 ),
-                channel=self._requester_broker,
+                channel=requester_channel,
             )
             session = self._session_factory(
                 relay_channel=relay,
@@ -253,3 +252,15 @@ class PrivilegeRunDriver:
             raise
         _close_after_final_result(relay)
         return result
+
+    def _requester_proof_channel(
+        self, relay: BoundTargetExchangeRelay
+    ) -> RequesterProofChannel:
+        if self._requester_broker is not None:
+            return self._requester_broker
+        if (
+            self._selected_route.requester.machine_id
+            == self._selected_route.target.machine_id
+        ):
+            return relay
+        return _LocalRequesterProofChannel()

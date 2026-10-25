@@ -6,10 +6,17 @@
 
 #include <filesystem>
 #include <memory>
+#include <optional>
 
 namespace omarchy::privilege {
 
 namespace detail {
+
+class SeatAdmissionResponseTask {
+  public:
+    virtual ~SeatAdmissionResponseTask() = default;
+    [[nodiscard]] virtual auto poll() -> std::optional<SeatAdmissionWireResponse> = 0;
+};
 
 // This narrow seam exists only to exercise the real Unix-packet boundary. Production adapts the
 // root-owned controller below; it does not expose a caller-selected controller over the socket.
@@ -18,6 +25,8 @@ class SeatAdmissionControlEndpoint {
     virtual ~SeatAdmissionControlEndpoint() = default;
     [[nodiscard]] virtual auto handle(const SeatAdmissionWireRequestMessage &request)
         -> SeatAdmissionWireResponse = 0;
+    [[nodiscard]] virtual auto start(const SeatAdmissionWireRequestMessage &request)
+        -> std::unique_ptr<SeatAdmissionResponseTask>;
     virtual auto tick() -> void = 0;
 };
 
@@ -41,7 +50,8 @@ class SeatAdmissionSocket final {
     auto operator=(SeatAdmissionSocket &&) -> SeatAdmissionSocket & = delete;
     ~SeatAdmissionSocket();
 
-    [[nodiscard]] static auto create(UserId expected_uid, RootSeatAdmissionController &controller)
+    [[nodiscard]] static auto create(UserId expected_uid, RootSeatAdmissionController &controller,
+                                     SeatHardwareApprovalSigner *signer = nullptr)
         -> Result<std::unique_ptr<SeatAdmissionSocket>>;
 
     // Test-only path injection. Production can create only the fixed root-owned listener.

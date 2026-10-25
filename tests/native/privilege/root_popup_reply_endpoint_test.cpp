@@ -1,4 +1,5 @@
 #include "root_popup_reply_endpoint.hpp"
+#include "seat_popup_service.hpp"
 #include "types.hpp"
 
 #include <array>
@@ -7,6 +8,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstring>
+#include <expected>
 #include <fcntl.h>
 #include <functional>
 #include <iostream>
@@ -198,13 +200,41 @@ auto append_hex(privilege::Bytes &output, const std::array<std::byte, Size> &val
                  "ancillary-rights test descriptors close");
 }
 
+class CancellingReplyGuard final : public privilege::SeatPopupReplyGuard {
+  public:
+    [[nodiscard]] auto check() const -> privilege::Result<void> override {
+        return ++calls < 2U ? privilege::Result<void>{}
+                            : privilege::Result<void>{std::unexpected{privilege::Error::cancelled}};
+    }
+    mutable unsigned int calls{};
+};
+
+[[nodiscard]] auto cancellation_interrupts_missing_pin() -> bool {
+    std::array<int, 2U> pipe{};
+    if (::pipe2(pipe.data(), O_CLOEXEC) != 0) {
+        return false;
+    }
+    const CancellingReplyGuard guard;
+    const auto started = std::chrono::steady_clock::now();
+    const auto deadline = std::chrono::duration_cast<std::chrono::nanoseconds>(
+        (started + std::chrono::seconds{30}).time_since_epoch());
+    const auto result = privilege::detail::wait_for_popup_reply(pipe[0], deadline, &guard);
+    const bool closed_first = ::close(pipe[0]) == 0;
+    const bool closed_second = ::close(pipe[1]) == 0;
+    return check(!result.has_value() && result.error() == privilege::Error::cancelled &&
+                     std::chrono::steady_clock::now() - started < std::chrono::seconds{1} &&
+                     closed_first && closed_second,
+                 "cancellation interrupts an admitted endpoint without waiting for its PIN");
+}
+
 } // namespace
 
 auto main() -> int {
     return decoder_accepts_exact_bound_reply() && decoder_accepts_exact_bound_cancel() &&
                    decoder_refuses_mismatches_and_malformed_pin() &&
                    listener_refuses_unprivileged_or_root_popup_uid() &&
-                   connected_peer_without_a_frame_expires() && ancillary_rights_are_refused()
+                   connected_peer_without_a_frame_expires() && ancillary_rights_are_refused() &&
+                   cancellation_interrupts_missing_pin()
                ? 0
                : 1;
 }

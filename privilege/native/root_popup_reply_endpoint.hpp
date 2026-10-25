@@ -12,8 +12,8 @@ namespace detail {
 
 // This bounded receive primitive is separate so its no-frame timeout is testable without
 // creating a root listener. It is not a user-session IPC API.
-[[nodiscard]] auto wait_for_popup_reply(int descriptor, std::chrono::nanoseconds deadline)
-    -> Result<void>;
+[[nodiscard]] auto wait_for_popup_reply(int descriptor, std::chrono::nanoseconds deadline,
+                                        const SeatPopupReplyGuard *guard = nullptr) -> Result<void>;
 [[nodiscard]] auto accepts_popup_reply_flags(int flags) noexcept -> bool;
 
 } // namespace detail

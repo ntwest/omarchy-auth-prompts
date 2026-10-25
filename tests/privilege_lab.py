@@ -58,6 +58,16 @@ _CRYPTO_CHECKS = frozenset(
         "verifier_never_opens_authenticator",
     }
 )
+_INSTALL_PREPARE_CHECKS = frozenset(
+    {
+        "tampered_candidate_refused_no_publication",
+        "candidate_checked_and_staged_read_only",
+        "software_ed25519_identity_is_public_and_idempotent",
+        "policy_collection_is_pending_review_only",
+        "no_live_install_pam_ssh_or_service_changes",
+        "guest_has_no_host_directory_usb_or_network",
+    }
+)
 _OUTCOME_CHECKS = frozenset(
     {
         "committed_result_never_becomes_not_started",
@@ -299,6 +309,15 @@ _CRYPTO_EVIDENCE_FIELDS = _EVIDENCE_FIELDS | {
     "crypto_seed_manifest_sha256",
     "crypto_seed_iso_sha256",
 }
+_INSTALL_PREPARE_EVIDENCE_FIELDS = _EVIDENCE_FIELDS | {
+    "install_prepare_source_manifest_sha256",
+    "install_prepare_seed_manifest_sha256",
+    "install_prepare_seed_iso_sha256",
+    "install_prepare_candidate_manifest_sha256",
+    "install_prepare_staged_tree_sha256",
+    "install_prepare_identity_public_facts_sha256",
+    "install_prepare_policy_pending_review_sha256",
+}
 _AUTHORITY_EVIDENCE_FIELDS = _EVIDENCE_FIELDS | {
     "authority_source_manifest_sha256",
     "authority_seed_manifest_sha256",
@@ -378,6 +397,13 @@ _BROKER_EVIDENCE_FIELDS = _EVIDENCE_FIELDS | {
     "broker_seed_iso_sha256",
 }
 _PROOF_EVIDENCE_HASH_FIELDS = {
+    "install_prepare_source_manifest_sha256",
+    "install_prepare_seed_manifest_sha256",
+    "install_prepare_seed_iso_sha256",
+    "install_prepare_candidate_manifest_sha256",
+    "install_prepare_staged_tree_sha256",
+    "install_prepare_identity_public_facts_sha256",
+    "install_prepare_policy_pending_review_sha256",
     "crypto_source_manifest_sha256",
     "crypto_seed_manifest_sha256",
     "crypto_seed_iso_sha256",
@@ -436,6 +462,7 @@ _PROOF_EVIDENCE_HASH_FIELDS = {
 _SUITE_CHECKS = {
     "bootstrap": _BOOTSTRAP_CHECKS,
     "crypto": _CRYPTO_CHECKS,
+    "install-prepare": _INSTALL_PREPARE_CHECKS,
     "policy": _POLICY_CHECKS,
     "authority": _AUTHORITY_CHECKS,
     "authority-one": _AUTHORITY_ONE_CHECKS,
@@ -454,6 +481,7 @@ _SUITE_CHECKS = {
 _SUITE_EVIDENCE_FIELDS = {
     "bootstrap": _EVIDENCE_FIELDS,
     "crypto": _CRYPTO_EVIDENCE_FIELDS,
+    "install-prepare": _INSTALL_PREPARE_EVIDENCE_FIELDS,
     "policy": _POLICY_EVIDENCE_FIELDS,
     "authority": _AUTHORITY_EVIDENCE_FIELDS,
     "authority-one": _AUTHORITY_ONE_EVIDENCE_FIELDS,
@@ -469,7 +497,7 @@ _SUITE_EVIDENCE_FIELDS = {
     "scope": _SCOPE_EVIDENCE_FIELDS,
     "scope-attacks": _SCOPE_ATTACKS_EVIDENCE_FIELDS,
 }
-_POLKIT_PACKAGE_URL = "https://archive.archlinux.org/packages/p/polkit/polkit-127-3-x86_64.pkg.tar.zst"
+_POLKIT_PACKAGE_URL = "https://archive.archlinux.org/packages/p/polkit/polkit-128-1-x86_64.pkg.tar.zst"
 
 type JsonValue = str | int | bool | list[JsonValue] | dict[str, JsonValue] | None
 

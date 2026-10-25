@@ -11,10 +11,12 @@
 #include <chrono>
 #include <cstddef>
 #include <cstring>
+#include <exception>
 #include <expected>
 #include <fcntl.h>
 #include <filesystem>
 #include <functional>
+#include <future>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -27,6 +29,7 @@
 #include <sys/un.h>
 #include <unistd.h>
 #include <utility>
+#include <variant>
 #include <vector>
 
 namespace omarchy::privilege {
@@ -324,10 +327,78 @@ auto close_received_descriptors(msghdr &message) noexcept -> void {
     return std::pair{std::move(listener), std::move(bound_path)};
 }
 
+class CompletedResponse final : public detail::SeatAdmissionResponseTask {
+  public:
+    explicit CompletedResponse(SeatAdmissionWireResponse response) noexcept
+        : response_{std::move(response)} {}
+    [[nodiscard]] auto poll() -> std::optional<SeatAdmissionWireResponse> override {
+        return std::exchange(response_, std::nullopt);
+    }
+
+  private:
+    std::optional<SeatAdmissionWireResponse> response_;
+};
+
+class HardwareResponse final : public detail::SeatAdmissionResponseTask {
+  public:
+    HardwareResponse(RootSeatAdmissionController &controller, SeatHardwareApprovalSigner &signer,
+                     RequestId request_id)
+        : controller_{controller}, request_id_{request_id},
+          result_{
+              std::async(std::launch::async,
+                         [&controller, &signer, request_id] {
+                             return controller.sign_approval(request_id, signer);
+                         }),
+          } {}
+    HardwareResponse(const HardwareResponse &) = delete;
+    auto operator=(const HardwareResponse &) -> HardwareResponse & = delete;
+    HardwareResponse(HardwareResponse &&) = delete;
+    auto operator=(HardwareResponse &&) -> HardwareResponse & = delete;
+    ~HardwareResponse() override {
+        if (result_.valid()) {
+            const auto cancelled =
+                controller_.handle(SeatAdmissionCancelWireRequest{.request_id = request_id_});
+            static_cast<void>(cancelled);
+            result_.wait();
+        }
+    }
+
+    [[nodiscard]] auto poll() -> std::optional<SeatAdmissionWireResponse> override {
+        if (!result_.valid() ||
+            result_.wait_for(std::chrono::seconds{0}) != std::future_status::ready) {
+            return std::nullopt;
+        }
+        try {
+            auto value = result_.get();
+            if (!value.has_value()) {
+                return SeatAdmissionWireRefusal{
+                    .operation = SeatAdmissionOperation::approval,
+                    .error = value.error(),
+                };
+            }
+            return SeatAdmissionApprovalWireSuccess{
+                .approval_record = std::move(value->record),
+                .signature = std::move(value->signature),
+            };
+        } catch (const std::exception &) {
+            return SeatAdmissionWireRefusal{
+                .operation = SeatAdmissionOperation::approval,
+                .error = Error::unavailable,
+            };
+        }
+    }
+
+  private:
+    RootSeatAdmissionController &controller_;
+    RequestId request_id_;
+    std::future<Result<SignedSeatHardwareApproval>> result_;
+};
+
 class RootControllerEndpoint final : public detail::SeatAdmissionControlEndpoint {
   public:
-    explicit RootControllerEndpoint(RootSeatAdmissionController &controller) noexcept
-        : controller_{controller} {}
+    explicit RootControllerEndpoint(RootSeatAdmissionController &controller,
+                                    SeatHardwareApprovalSigner *signer) noexcept
+        : controller_{controller}, signer_{signer} {}
 
     [[nodiscard]] auto handle(const SeatAdmissionWireRequestMessage &request)
         -> SeatAdmissionWireResponse override {
@@ -335,8 +406,18 @@ class RootControllerEndpoint final : public detail::SeatAdmissionControlEndpoint
     }
     auto tick() -> void override { controller_.tick(); }
 
+    [[nodiscard]] auto start(const SeatAdmissionWireRequestMessage &request)
+        -> std::unique_ptr<detail::SeatAdmissionResponseTask> override {
+        const auto *const approval = std::get_if<SeatAdmissionApprovalWireRequest>(&request);
+        if (approval != nullptr && signer_ != nullptr) {
+            return std::make_unique<HardwareResponse>(controller_, *signer_, approval->request_id);
+        }
+        return SeatAdmissionControlEndpoint::start(request);
+    }
+
   private:
     RootSeatAdmissionController &controller_;
+    SeatHardwareApprovalSigner *signer_;
 };
 
 } // namespace
@@ -348,6 +429,7 @@ class SeatAdmissionSocket::Impl final {
         ProcessIdentity identity;
         std::chrono::steady_clock::time_point deadline;
         std::optional<Bytes> response;
+        std::unique_ptr<detail::SeatAdmissionResponseTask> task;
 
         PendingPeer(Descriptor accepted, ProcessIdentity peer,
                     std::chrono::steady_clock::time_point expires_at) noexcept
@@ -401,7 +483,13 @@ auto SeatAdmissionSocket::Impl::advance(PendingPeer &pending) -> bool {
     if (std::chrono::steady_clock::now() >= pending.deadline) {
         return false;
     }
-    if (!pending.response.has_value()) {
+    pollfd peer_state{.fd = pending.descriptor.get(), .events = POLLRDHUP, .revents = 0};
+    constexpr auto closed_events = static_cast<short>(POLLERR | POLLHUP | POLLNVAL | POLLRDHUP);
+    if (::poll(&peer_state, 1U, 0) < 0 ||
+        std::bit_and<short>{}(peer_state.revents, closed_events) != 0) {
+        return false;
+    }
+    if (!pending.response.has_value() && !pending.task) {
         const auto packet = try_receive_packet(pending.descriptor.get());
         const auto after = peer_identity(pending.descriptor.get(), expected_uid_);
         if (!packet.has_value() || !after.has_value() || after->pid != pending.identity.pid ||
@@ -414,11 +502,21 @@ auto SeatAdmissionSocket::Impl::advance(PendingPeer &pending) -> bool {
             if (!request.has_value()) {
                 return false;
             }
-            const auto response = encode_seat_admission_wire_response(endpoint_.handle(*request));
+            if (std::holds_alternative<SeatAdmissionApprovalWireRequest>(*request)) {
+                pending.deadline =
+                    std::chrono::steady_clock::now() + Limits::maximum_approval_duration;
+            }
+            pending.task = endpoint_.start(*request);
+        }
+    }
+    if (!pending.response.has_value() && pending.task) {
+        const auto value = pending.task->poll();
+        if (value.has_value()) {
+            auto response = encode_seat_admission_wire_response(*value);
             if (!response.has_value()) {
                 return false;
             }
-            pending.response = *response;
+            pending.response = std::move(*response);
         }
     }
     if (!pending.response.has_value()) {
@@ -440,6 +538,11 @@ auto SeatAdmissionSocket::Impl::advance_pending() -> void {
 }
 
 namespace detail {
+
+auto SeatAdmissionControlEndpoint::start(const SeatAdmissionWireRequestMessage &request)
+    -> std::unique_ptr<SeatAdmissionResponseTask> {
+    return std::make_unique<CompletedResponse>(handle(request));
+}
 
 auto serve_seat_admission_connection_for_test(const int descriptor, const UserId expected_uid,
                                               SeatAdmissionControlEndpoint &endpoint)
@@ -485,7 +588,8 @@ SeatAdmissionSocket::SeatAdmissionSocket(const int listener, const UserId expect
 
 SeatAdmissionSocket::~SeatAdmissionSocket() = default;
 
-auto SeatAdmissionSocket::create(const UserId expected_uid, RootSeatAdmissionController &controller)
+auto SeatAdmissionSocket::create(const UserId expected_uid, RootSeatAdmissionController &controller,
+                                 SeatHardwareApprovalSigner *signer)
     -> Result<std::unique_ptr<SeatAdmissionSocket>> {
     if (::geteuid() != root_uid || expected_uid == root_uid) {
         return std::unexpected{Error::denied};
@@ -503,7 +607,7 @@ auto SeatAdmissionSocket::create(const UserId expected_uid, RootSeatAdmissionCon
     if (!bound.has_value()) {
         return std::unexpected{bound.error()};
     }
-    auto endpoint = std::make_unique<RootControllerEndpoint>(controller);
+    auto endpoint = std::make_unique<RootControllerEndpoint>(controller, signer);
     auto socket = std::make_unique<SeatAdmissionSocket>(bound->first.release(), expected_uid,
                                                         *endpoint, creator_pid, *creator_start,
                                                         true, ConstructionToken{});

@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "stockPolkitPackage": "127-3",
+  "stockPolkitPackage": "128-1",
   "sourceDirectories": [
     "/etc/polkit-1/actions",
     "/etc/polkit-1/rules.d",

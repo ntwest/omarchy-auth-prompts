@@ -630,6 +630,124 @@ class RelayFixture final {
                  "relay liveness is rechecked after freshness and before commit");
 }
 
+[[nodiscard]] auto maintenance_quiesce_keeps_committed_job_pollable() -> bool {
+    auto relay = RelayFixture::create();
+    Operations operations;
+    std::string trace;
+    Freshness freshness;
+    freshness.trace = &trace;
+    Committer committer;
+    committer.trace = &trace;
+    if (!relay.has_value()) {
+        return false;
+    }
+    const auto controller = create_controller(
+        **relay, operations, std::chrono::steady_clock::now() + std::chrono::seconds{1});
+    if (!controller.has_value() || !(*controller)->bind_precommit_sources().has_value() ||
+        !(*controller)->begin_commit(freshness, committer).has_value()) {
+        return false;
+    }
+    const auto first = (*controller)->quiesce_for_maintenance();
+    const auto second = (*controller)->quiesce_for_maintenance();
+    const auto pending = (*controller)->tick();
+    operations.poll_result = execution_result(request_id(std::byte{1}),
+                                              privilege::Finished{privilege::Exited{.status = 0}});
+    const auto finished = (*controller)->tick();
+    const auto closed = (*controller)->close();
+    return check(
+        first.has_value() && second.has_value() && pending.has_value() &&
+            *pending == privilege::TargetControllerState::committed && finished.has_value() &&
+            *finished == privilege::TargetControllerState::finished && closed.has_value() &&
+            operations.cancel_calls == 1U && operations.poll_calls == 2U,
+        "maintenance quiesce stops authorization once while committed work remains pollable");
+}
+
+[[nodiscard]] auto maintenance_quiesce_refuses_unbound_cancellation_result() -> bool {
+    auto relay = RelayFixture::create();
+    Operations operations;
+    std::string trace;
+    Freshness freshness;
+    freshness.trace = &trace;
+    Committer committer;
+    committer.trace = &trace;
+    operations.cancel_result = execution_result(request_id(std::byte{9}), privilege::NotStarted{});
+    if (!relay.has_value()) {
+        return false;
+    }
+    const auto controller = create_controller(
+        **relay, operations, std::chrono::steady_clock::now() + std::chrono::seconds{1});
+    if (!controller.has_value() || !(*controller)->bind_precommit_sources().has_value() ||
+        !(*controller)->begin_commit(freshness, committer).has_value()) {
+        return false;
+    }
+    const auto refused = (*controller)->quiesce_for_maintenance();
+    const bool still_committed =
+        (*controller)->state() == privilege::TargetControllerState::committed;
+    operations.cancel_result = execution_result(request_id(std::byte{1}), privilege::NotStarted{});
+    const auto quiesced = (*controller)->quiesce_for_maintenance();
+    operations.poll_result = execution_result(request_id(std::byte{1}),
+                                              privilege::Finished{privilege::Exited{.status = 0}});
+    const auto finished = (*controller)->tick();
+    const auto closed = (*controller)->close();
+    return check(!refused.has_value() &&
+                     refused.error() == privilege::Error::unknown_execution_outcome &&
+                     still_committed && quiesced.has_value() && finished.has_value() &&
+                     closed.has_value() && operations.cancel_calls == 2U,
+                 "maintenance refuses a cancellation result for another job");
+}
+
+[[nodiscard]] auto maintenance_quiesce_retries_failed_stop_without_fake_closure() -> bool {
+    auto relay = RelayFixture::create();
+    Operations operations;
+    std::string trace;
+    Freshness freshness;
+    freshness.trace = &trace;
+    Committer committer;
+    committer.trace = &trace;
+    operations.cancel_error = privilege::Error::unavailable;
+    if (!relay.has_value()) {
+        return false;
+    }
+    const auto controller = create_controller(
+        **relay, operations, std::chrono::steady_clock::now() + std::chrono::seconds{1});
+    if (!controller.has_value() || !(*controller)->bind_precommit_sources().has_value() ||
+        !(*controller)->begin_commit(freshness, committer).has_value()) {
+        return false;
+    }
+    const auto first = (*controller)->quiesce_for_maintenance();
+    const bool still_committed =
+        (*controller)->state() == privilege::TargetControllerState::committed;
+    operations.cancel_error.reset();
+    const auto second = (*controller)->quiesce_for_maintenance();
+    operations.poll_result = execution_result(request_id(std::byte{1}),
+                                              privilege::Finished{privilege::Exited{.status = 0}});
+    const auto finished = (*controller)->tick();
+    const auto closed = (*controller)->close();
+    return check(!first.has_value() && first.error() == privilege::Error::unavailable &&
+                     still_committed && second.has_value() && finished.has_value() &&
+                     closed.has_value() && operations.cancel_calls == 2U,
+                 "maintenance stop failures leave the scope unclosed until a retry succeeds");
+}
+
+[[nodiscard]] auto maintenance_quiesce_cancels_and_closes_precommit_work() -> bool {
+    auto relay = RelayFixture::create();
+    Operations operations;
+    if (!relay.has_value()) {
+        return false;
+    }
+    const auto controller = create_controller(
+        **relay, operations, std::chrono::steady_clock::now() + std::chrono::seconds{1});
+    if (!controller.has_value()) {
+        return false;
+    }
+    const auto first = (*controller)->quiesce_for_maintenance();
+    const auto second = (*controller)->quiesce_for_maintenance();
+    return check(first.has_value() && second.has_value() &&
+                     (*controller)->state() == privilege::TargetControllerState::cancelled &&
+                     operations.cancel_calls == 1U,
+                 "maintenance cancels and closes precommit work");
+}
+
 } // namespace
 
 auto main() -> int {
@@ -645,7 +763,11 @@ auto main() -> int {
                    fresh_commit_calls_committer_after_freshness() &&
                    stale_freshness_refuses_before_commit() && fast_finished_commit_is_a_success() &&
                    committer_error_keeps_cancellation_retriable() &&
-                   relay_loss_after_freshness_refuses_before_commit()
+                   relay_loss_after_freshness_refuses_before_commit() &&
+                   maintenance_quiesce_keeps_committed_job_pollable() &&
+                   maintenance_quiesce_refuses_unbound_cancellation_result() &&
+                   maintenance_quiesce_retries_failed_stop_without_fake_closure() &&
+                   maintenance_quiesce_cancels_and_closes_precommit_work()
                ? 0
                : 1;
 }

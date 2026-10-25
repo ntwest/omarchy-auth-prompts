@@ -1,3 +1,4 @@
+#include "protocol.hpp"
 #include "seat_admission_wire.hpp"
 #include "types.hpp"
 
@@ -266,6 +267,63 @@ template <std::size_t Size>
                  "truncated packet response error");
 }
 
+[[nodiscard]] auto approval_round_trip_is_command_bound() -> bool {
+    const privilege::SeatAdmissionApprovalWireRequest request{
+        .request_id = {.value = identifier<16U>(1U)},
+    };
+    const auto encoded = privilege::encode_seat_admission_wire_request(request);
+    if (!check(encoded.has_value() && encoded->size() == 21U,
+               "approval request contains only its nonzero request ID")) {
+        return false;
+    }
+    const auto decoded = privilege::decode_seat_admission_wire_request(*encoded, {});
+    const privilege::ApprovalRecordV2 record{
+        .protocol_version = 2U,
+        .request_id = request.request_id,
+        .route_id = {.value = identifier<16U>(2U)},
+        .target_nonce = {.value = identifier<32U>(3U)},
+        .selected_key = {.value = bytes("SHA256:BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB")},
+        .challenge_digest = {.value = privilege::Bytes(32U, std::byte{4})},
+    };
+    const auto canonical = privilege::encode_approval_record_v2(record);
+    if (!canonical.has_value()) {
+        return false;
+    }
+    const auto response =
+        privilege::encode_seat_admission_wire_response(privilege::SeatAdmissionApprovalWireSuccess{
+            .approval_record = *canonical,
+            .signature = bytes("hardware-signature"),
+        });
+    if (!response.has_value()) {
+        return false;
+    }
+    const privilege::SeatAdmissionPacketMetadata metadata{};
+    const auto round_trip = privilege::decode_seat_admission_wire_response(
+        *response, metadata, privilege::SeatAdmissionOperation::approval);
+    if (!round_trip.has_value()) {
+        return false;
+    }
+    const auto *const signed_record =
+        std::get_if<privilege::SeatAdmissionApprovalWireSuccess>(&*round_trip);
+    return check(decoded.has_value() &&
+                     std::get_if<privilege::SeatAdmissionApprovalWireRequest>(&*decoded) != nullptr,
+                 "approval operation decodes with no caller-provided signing fields") &&
+           check(signed_record != nullptr && signed_record->approval_record == *canonical &&
+                     signed_record->signature == bytes("hardware-signature"),
+                 "approval response preserves exact canonical PAP2 and signature") &&
+           check(!privilege::decode_seat_admission_wire_response(
+                      *response, metadata, privilege::SeatAdmissionOperation::admit)
+                      .has_value(),
+                 "approval cannot be mistaken for popup admission") &&
+           check(!privilege::encode_seat_admission_wire_response(
+                      privilege::SeatAdmissionApprovalWireSuccess{
+                          .approval_record = bytes("not-PAP2"),
+                          .signature = bytes("signature"),
+                      })
+                      .has_value(),
+                 "noncanonical approval records are refused");
+}
+
 } // namespace
 
 auto main() -> int {
@@ -273,7 +331,8 @@ auto main() -> int {
                    cancellation_round_trip_is_exact() &&
                    response_round_trip_preserves_only_popup_records() &&
                    refusal_binds_its_operation() && invalid_refusal_operation_is_not_encoded() &&
-                   malformed_or_socket_metadata_messages_refuse()
+                   malformed_or_socket_metadata_messages_refuse() &&
+                   approval_round_trip_is_command_bound()
                ? 0
                : 1;
 }

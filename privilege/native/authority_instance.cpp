@@ -353,13 +353,15 @@ auto parse_instance(const std::string &contents) -> Result<RecordedInstance> {
     const std::string_view package_version = fields[10].substr(prefixes[9].size());
     const std::filesystem::path authority_executable{fields[11].substr(prefixes[10].size())};
     const std::filesystem::path snapshot_image{fields[12].substr(prefixes[11].size())};
+    const auto supported_package = supported_stock_polkit_package(package_version);
     if (!boot.has_value() || boot->size() != 32U || !generation.has_value() ||
         !profile.has_value() || !pid.has_value() || !start.has_value() ||
         !mount_namespace.has_value() || !snapshot.has_value() || !snapshot_verity.has_value() ||
         !snapshot_device.has_value() || !snapshot_inode.has_value() || snapshot->size() != 32U ||
         snapshot_verity->size() != 32U || *snapshot_device == 0U || *snapshot_inode == 0U ||
-        owner.size() < 4U || !owner.starts_with(":1.") || package_version != "127-3" ||
-        authority_executable != "/usr/lib/polkit-1/polkitd" || !snapshot_image.is_absolute()) {
+        owner.size() < 4U || !owner.starts_with(":1.") || !supported_package.has_value() ||
+        authority_executable != supported_package->authority_executable ||
+        !snapshot_image.is_absolute()) {
         return std::unexpected{Error::invalid_input};
     }
     if (*pid == 0U || *pid > static_cast<std::uint64_t>(INT32_MAX)) {
@@ -430,15 +432,20 @@ auto observed_mount_namespace(const ProcessId pid) -> Result<NamespaceIdentity> 
 
 auto stock_polkit_identity(const ProcessId pid, const std::filesystem::path &expected_executable,
                            const std::string &expected_version) -> Result<void> {
+    const auto supported_package = supported_stock_polkit_package(expected_version);
     std::error_code error;
     const std::filesystem::path observed = std::filesystem::read_symlink(
         std::filesystem::path{"/proc"} / std::to_string(pid) / "exe", error);
-    if (error || observed != expected_executable || expected_version != "127-3") {
+    if (!supported_package.has_value() || error || observed != expected_executable ||
+        expected_executable != supported_package->authority_executable) {
         return std::unexpected{Error::denied};
     }
-    auto package = read_root_file("/var/lib/pacman/local/polkit-127-3/desc");
+    auto package = read_root_file(supported_package->package_description);
+    std::string expected_version_field{"%VERSION%\n"};
+    expected_version_field += supported_package->version;
+    expected_version_field += '\n';
     if (!package.has_value() || !package->contains("%NAME%\npolkit\n") ||
-        !package->contains("%VERSION%\n127-3\n")) {
+        !package->contains(expected_version_field)) {
         return std::unexpected{Error::denied};
     }
     return {};
@@ -756,6 +763,27 @@ auto verify_bus_binding(const RecordedInstance &record, const AuthorityInstance 
 }
 
 } // namespace
+
+auto supported_stock_polkit_package(const std::string_view version)
+    -> std::optional<StockPolkitPackage> {
+    if (version == "127-3") {
+        return StockPolkitPackage{
+            .release = StockPolkitVersion::version_127_3,
+            .version = "127-3",
+            .authority_executable = "/usr/lib/polkit-1/polkitd",
+            .package_description = "/var/lib/pacman/local/polkit-127-3/desc",
+        };
+    }
+    if (version == "128-1") {
+        return StockPolkitPackage{
+            .release = StockPolkitVersion::version_128_1,
+            .version = "128-1",
+            .authority_executable = "/usr/lib/polkit-1/polkitd",
+            .package_description = "/var/lib/pacman/local/polkit-128-1/desc",
+        };
+    }
+    return std::nullopt;
+}
 
 auto activate_profile(const ProfileManifest &manifest) -> Result<AuthorityInstance> {
     if (!valid_manifest(manifest)) {

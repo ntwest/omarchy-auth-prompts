@@ -11,7 +11,17 @@ from typing import TYPE_CHECKING, override
 
 import pytest
 from privilege_local_channel import BrokerSocketEndpoint, open_verified_broker_socket
-from privilege_protocol import PublicKey
+from privilege_origin_relay_client import OriginRelayPreflightSuccess
+from privilege_origin_v2 import OriginProof, OriginProofSidecar
+from privilege_protocol import Invocation, PublicKey
+from privilege_requester_proof_wire import (
+    RequesterProofRequest,
+    RequesterProofSuccess,
+    encode_origin_record,
+    encode_requester_proof_request,
+    encode_requester_proof_response,
+    invocation_digest,
+)
 from privilege_target_admission_probe import (
     SignedTargetAdmissionProbe,
     TargetAdmissionProbe,
@@ -146,7 +156,7 @@ def _origin_activate_success(route_id: bytes) -> bytes:
 
 
 def _origin_preflight_success(
-    request_id: bytes, route_id: bytes, digest: bytes
+    request_id: bytes, route_id: bytes, digest: bytes, *, boot_identity: bytes = b"boot"
 ) -> bytes:
     return b"".join(
         (
@@ -155,24 +165,73 @@ def _origin_preflight_success(
             request_id,
             route_id,
             b"n" * 32,
-            (4).to_bytes(4, "big"),
-            b"boot",
+            len(boot_identity).to_bytes(4, "big"),
+            boot_identity,
             (7).to_bytes(8, "big"),
             digest,
         )
     )
 
 
+def _invocation() -> Invocation:
+    return Invocation(
+        argv=(b"/usr/bin/id",),
+        executable_path=b"/usr/bin/id",
+        executable_identity=b"dev:ino:mode",
+        working_directory=b"/",
+        environment_policy=b"environment-policy-v1",
+        output_machine=b"requester",
+        output_uid=1_000,
+    )
+
+
+def _proof_packet(
+    request_id: bytes, route_id: bytes
+) -> tuple[bytes, bytes, bytes]:
+    invocation = _invocation()
+    digest = invocation_digest(invocation)
+    notice = OriginRelayPreflightSuccess(
+        request_id=request_id,
+        route_id=route_id,
+        target_nonce=b"n" * 32,
+        target_boot_identity=b"b" * 32,
+        policy_generation=7,
+        invocation_digest=digest,
+    )
+    request = RequesterProofRequest(notice=notice, invocation=invocation)
+    proof = OriginProof(
+        route_id=route_id,
+        request_id=request_id,
+        target_preflight_nonce=notice.target_nonce,
+        caller_uid=1_000,
+        caller_pid=77,
+        caller_start_identity=88,
+        invocation_digest=digest,
+        requester_broker=PublicKey(b"requester-broker"),
+    )
+    response = RequesterProofSuccess(
+        proof=proof,
+        sidecar=OriginProofSidecar(
+            record=encode_origin_record(proof), signature=b"origin-signature"
+        ),
+    )
+    return (
+        encode_requester_proof_request(request),
+        encode_requester_proof_response(response),
+        digest,
+    )
+
+
 def _local_endpoint(tmp_path: Path) -> BrokerSocketEndpoint:
-    runtime = tmp_path / "run"
-    parent = runtime / "omarchy-privilege-broker"
+    runtime = tmp_path / "r"
+    parent = runtime / "b"
     runtime.mkdir(mode=0o755)
     parent.mkdir(mode=0o750)
     runtime.chmod(0o755)
     parent.chmod(0o750)
     return BrokerSocketEndpoint.for_test(
         anchor=tmp_path,
-        path=parent / "broker.sock",
+        path=parent / "s",
         owner_uid=os.getuid(),
         group_gid=os.getgid(),
     )
@@ -256,6 +315,134 @@ def test_relay_reconnects_for_each_origin_and_target_exchange_frame() -> None:
         _frame(_origin_preflight_success(request_id, route_id, digest)),
         _frame(_refusal(1)),
     ]
+
+
+def test_relay_forwards_one_bound_requester_proof_before_target_prepare() -> None:
+    module = _module()
+    route_id = b"r" * 16
+    request_id = b"q" * 16
+    proof, proof_response, digest = _proof_packet(request_id, route_id)
+    activate = _origin_activate(route_id)
+    preflight = _origin_preflight(request_id, digest)
+    prepare = _request(1)
+    activate_socket = _Socket(replies=[_origin_activate_success(route_id)])
+    preflight_socket = _Socket(
+        replies=[
+            _origin_preflight_success(
+                request_id, route_id, digest, boot_identity=b"b" * 32
+            )
+        ]
+    )
+    proof_socket = _Socket(replies=[proof_response])
+    prepare_socket = _Socket(replies=[_refusal(1)])
+    sockets = [activate_socket, preflight_socket, proof_socket, prepare_socket]
+    writer = _Writer()
+
+    def connect() -> _Socket:
+        return sockets.pop(0)
+
+    module.relay(
+        _Reader([_frame(activate), _frame(preflight), _frame(proof), _frame(prepare)]),
+        writer,
+        connect=connect,
+    )
+
+    assert sockets == []
+    assert [socket.sent for socket in (activate_socket, preflight_socket, proof_socket, prepare_socket)] == [
+        [activate],
+        [preflight],
+        [proof],
+        [prepare],
+    ]
+    assert [socket.close_count for socket in (activate_socket, preflight_socket, proof_socket, prepare_socket)] == [
+        1,
+        1,
+        1,
+        1,
+    ]
+    assert writer.writes == [
+        _frame(_origin_activate_success(route_id)),
+        _frame(
+            _origin_preflight_success(
+                request_id, route_id, digest, boot_identity=b"b" * 32
+            )
+        ),
+        _frame(proof_response),
+        _frame(_refusal(1)),
+    ]
+
+
+def test_relay_refuses_malformed_requester_proof_before_contacting_broker() -> None:
+    module = _module()
+    socket = _Socket(replies=[])
+
+    with pytest.raises(module.PrivilegeScopedRelayError, match="requester proof"):
+        module.relay(
+            _Reader([_frame(b"PRPQ\x01malformed")]),
+            _Writer(),
+            connect=lambda: socket,
+        )
+
+    assert socket.sent == []
+    assert socket.close_count == 0
+
+
+def test_relay_refuses_duplicate_or_after_prepare_requester_proof() -> None:
+    module = _module()
+    route_id = b"r" * 16
+    request_id = b"q" * 16
+    proof, proof_response, digest = _proof_packet(request_id, route_id)
+    activate = _origin_activate(route_id)
+    preflight = _origin_preflight(request_id, digest)
+    activate_socket = _Socket(replies=[_origin_activate_success(route_id)])
+    preflight_socket = _Socket(
+        replies=[
+            _origin_preflight_success(
+                request_id, route_id, digest, boot_identity=b"b" * 32
+            )
+        ]
+    )
+    proof_socket = _Socket(replies=[proof_response])
+    sockets = [activate_socket, preflight_socket, proof_socket]
+
+    def connect() -> _Socket:
+        return sockets.pop(0)
+
+    with pytest.raises(module.PrivilegeScopedRelayError, match="requester proof"):
+        module.relay(
+            _Reader(
+                [
+                    _frame(activate),
+                    _frame(preflight),
+                    _frame(proof),
+                    _frame(proof),
+                ]
+            ),
+            _Writer(),
+            connect=connect,
+        )
+
+    assert sockets == []
+    assert proof_socket.sent == [proof]
+    assert proof_socket.close_count == 1
+
+
+def test_relay_refuses_requester_proof_after_a_target_exchange() -> None:
+    module = _module()
+    route_id = b"r" * 16
+    request_id = b"q" * 16
+    proof, _proof_response, _digest = _proof_packet(request_id, route_id)
+    target_socket = _Socket(replies=[_refusal(1)])
+
+    with pytest.raises(module.PrivilegeScopedRelayError, match="requester proof"):
+        module.relay(
+            _Reader([_frame(_request(1)), _frame(proof)]),
+            _Writer(),
+            connect=lambda: target_socket,
+        )
+
+    assert target_socket.sent == [_request(1)]
+    assert target_socket.close_count == 1
 
 
 def test_relay_uses_three_checked_seqpacket_connections_for_origin_then_prepare(
