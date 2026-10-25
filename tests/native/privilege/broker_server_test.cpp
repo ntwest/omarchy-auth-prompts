@@ -677,6 +677,10 @@ class SessionStatusWireRuntime final : public privilege::StatusWireRuntime {
                                   static_cast<ssize_t>(packet.size());
 }
 
+[[nodiscard]] auto write_empty_packet(const int client) -> bool {
+    return client >= 0 && ::send(client, nullptr, 0U, MSG_NOSIGNAL) == 0;
+}
+
 [[nodiscard]] auto write_packet_with_descriptors(const int client, privilege::Bytes &packet,
                                                  const std::span<const int> descriptors) -> bool {
     if (client < 0 || packet.empty() || descriptors.empty() || descriptors.size() > 2U) {
@@ -1737,6 +1741,66 @@ target_admission_probe_refused_without_root_services(privilege::BrokerStatusServ
                  "next client gets canonical reply");
 }
 
+[[nodiscard]] auto clean_disconnect_is_the_only_discardable_probe() -> bool {
+    const TemporaryDirectory directory;
+    const auto endpoint = endpoint_for(directory);
+    const auto server = privilege::BrokerStatusServer::create(endpoint);
+    if (!check(directory.valid() && server.has_value(), "clean-disconnect fixture creates")) {
+        return false;
+    }
+    Descriptor clean = connect_client(endpoint.path);
+    if (!check(clean.get() >= 0, "clean probe connects") ||
+        !check((*server)->accept_client().has_value(), "clean probe accepts")) {
+        return false;
+    }
+    clean.reset();
+    const auto discarded = (*server)->discard_clean_disconnect();
+    if (!check(discarded.has_value() && *discarded && !(*server)->has_client(),
+               "clean close is discarded")) {
+        return false;
+    }
+
+    const Descriptor empty = connect_client(endpoint.path);
+    if (!check(empty.get() >= 0 && write_empty_packet(empty.get()), "zero-byte packet sends") ||
+        !check((*server)->accept_client().has_value(), "zero-byte packet accepts")) {
+        return false;
+    }
+    const auto zero_packet = (*server)->discard_clean_disconnect();
+    if (!check(zero_packet.has_value() && !*zero_packet && (*server)->has_client(),
+               "zero-byte packet is retained") ||
+        !check(!(*server)->serve_request().has_value() && !(*server)->has_client(),
+               "zero-byte packet follows normal refusal")) {
+        return false;
+    }
+
+    const Descriptor malformed = connect_client(endpoint.path);
+    if (!check(malformed.get() >= 0 && write_packet(malformed.get(), bytes("malformed")),
+               "malformed packet sends") ||
+        !check((*server)->accept_client().has_value(), "malformed packet accepts")) {
+        return false;
+    }
+    const auto malformed_packet = (*server)->discard_clean_disconnect();
+    if (!check(malformed_packet.has_value() && !*malformed_packet && (*server)->has_client(),
+               "malformed packet is retained") ||
+        !check(!(*server)->serve_request().has_value() && !(*server)->has_client(),
+               "malformed packet follows normal refusal")) {
+        return false;
+    }
+
+    const Descriptor valid = connect_client(endpoint.path);
+    if (!check(valid.get() >= 0 && write_packet(valid.get(), status_packet(std::byte{0x5AU})),
+               "valid packet sends") ||
+        !check((*server)->accept_client().has_value(), "valid packet accepts")) {
+        return false;
+    }
+    const auto valid_packet = (*server)->discard_clean_disconnect();
+    return check(valid_packet.has_value() && !*valid_packet && (*server)->has_client(),
+                 "valid packet is retained") &&
+           check((*server)->serve_request().has_value(), "valid packet still serves") &&
+           check(unknown_response_matches(read_response(valid.get()), request_id(std::byte{0x5AU})),
+                 "valid packet keeps canonical reply");
+}
+
 [[nodiscard]] auto bounded_accept_does_not_wait_for_an_absent_client() -> bool {
     const TemporaryDirectory directory;
     const auto endpoint = endpoint_for(directory);
@@ -1824,6 +1888,7 @@ auto main() -> int {
         bound_socket_is_removed_for_restart() && post_bind_failure_removes_socket() &&
         silent_client_cannot_block_next_accept() && delayed_first_packet_is_served() &&
         empty_probe_does_not_delay_next_client() &&
+        clean_disconnect_is_the_only_discardable_probe() &&
         bounded_accept_does_not_wait_for_an_absent_client() &&
         unread_client_cannot_block_response();
     return passed ? 0 : 1;

@@ -70,6 +70,11 @@ class BrokerStatusServer final {
     // Returns unavailable when no client arrives by the bounded deadline. The listener is
     // nonblocking, so a client that disconnects before acceptance cannot hold the event loop.
     [[nodiscard]] auto accept_client_for(std::chrono::milliseconds timeout) -> Result<void>;
+    // Inspects the accepted peer without consuming a packet. It returns true and releases that
+    // peer only for a clean connect-and-close with no data or ancillary records. A packet,
+    // incomplete peer, or receive error is retained for the normal request path or caller
+    // failure handling.
+    [[nodiscard]] auto discard_clean_disconnect() -> Result<bool>;
     [[nodiscard]] auto serve_request() -> Result<void>;
     // Advances deadline, relay-loss and held-job cleanup even without a new client.
     [[nodiscard]] auto tick() -> Result<void>;

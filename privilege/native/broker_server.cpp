@@ -1560,6 +1560,34 @@ auto BrokerStatusServer::accept_client_for(const std::chrono::milliseconds timeo
     }
 }
 
+auto BrokerStatusServer::discard_clean_disconnect() -> Result<bool> {
+    if (!impl_->client.valid()) {
+        return std::unexpected{Error::denied};
+    }
+    std::byte byte{};
+    iovec payload{.iov_base = &byte, .iov_len = sizeof(byte)};
+    msghdr message{};
+    message.msg_iov = &payload;
+    message.msg_iovlen = 1U;
+    // Leave msg_control empty. A zero-byte SOCK_SEQPACKET packet from this credential-capturing
+    // socket sets MSG_CTRUNC, while a clean peer close has no ancillary data. This also avoids
+    // installing an attacker-supplied descriptor while peeking.
+    const ssize_t received = ::recvmsg(impl_->client.get(), &message, MSG_PEEK | MSG_DONTWAIT);
+    if (received < 0) {
+        if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            return false;
+        }
+        return std::unexpected{Error::unavailable};
+    }
+    const unsigned int disallowed_flags =
+        static_cast<unsigned int>(MSG_CTRUNC) | static_cast<unsigned int>(MSG_TRUNC);
+    if (received != 0 || (static_cast<unsigned int>(message.msg_flags) & disallowed_flags) != 0U) {
+        return false;
+    }
+    impl_->client.reset();
+    return true;
+}
+
 auto BrokerStatusServer::serve_request() -> Result<void> {
     if (!impl_->client.valid()) {
         return std::unexpected{Error::denied};

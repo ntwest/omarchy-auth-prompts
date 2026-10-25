@@ -107,7 +107,7 @@ struct Fixture final {
         .route_id = attestation.route_id,
         .approval_deadline = std::chrono::seconds{120},
         .requester = attestation.requester_broker,
-        .target = {.pinned_key = bytes("target-broker")},
+        .target = {.pinned_key = bytes("target-route")},
         .seat = {.pinned_key = bytes("seat-broker")},
         .attested_original_caller = attestation.requester_caller,
         .execution_uid = 0U,
@@ -125,7 +125,7 @@ struct Fixture final {
         .challenge = challenge,
         .frame = *frame,
         .signature = bytes("target-challenge-signature"),
-        .signer = challenge.target,
+        .signer = {.pinned_key = bytes("target-broker")},
         .origin_record = *origin_record,
         .origin_signature = attestation.signature,
         .origin_signer = attestation.requester_broker,
@@ -209,6 +209,53 @@ struct Fixture final {
            check(!wrong_frame.has_value() && !wrong_request.has_value() &&
                      !wrong_operation.has_value(),
                  "result rejects changed challenge, request, and operation");
+}
+
+[[nodiscard]] auto prepare_response_binds_distinct_target_and_broker_identities() -> bool {
+    const auto source = fixture();
+    if (!source.has_value()) {
+        return false;
+    }
+    const privilege::TargetExchangePacketMetadata metadata{};
+    const auto response =
+        privilege::encode_target_exchange_wire_response(privilege::TargetExchangeWireResponse{
+            privilege::TargetPrepareWireSuccess{.challenge = source->signed_challenge}});
+    const auto decoded = response.has_value()
+                             ? privilege::decode_target_exchange_wire_response(
+                                   *response, metadata, privilege::TargetExchangeOperation::prepare)
+                             : privilege::Result<privilege::TargetExchangeWireResponse>{
+                                   std::unexpected{response.error()}};
+    const auto *const prepared =
+        decoded.has_value() ? std::get_if<privilege::TargetPrepareWireSuccess>(&*decoded) : nullptr;
+
+    auto wrong_origin_signer = source->signed_challenge;
+    wrong_origin_signer.origin_signer = {.pinned_key = bytes("other-requester-broker")};
+    const auto wrong_origin_signer_response =
+        privilege::encode_target_exchange_wire_response(privilege::TargetExchangeWireResponse{
+            privilege::TargetPrepareWireSuccess{.challenge = wrong_origin_signer}});
+
+    auto wrong_binding = source->signed_challenge;
+    if (wrong_binding.challenge.origin_proof_binding.value.empty()) {
+        return false;
+    }
+    wrong_binding.challenge.origin_proof_binding.value.front() ^= std::byte{1};
+    const auto changed_frame = privilege::encode_challenge_v2(wrong_binding.challenge);
+    if (!changed_frame.has_value()) {
+        return false;
+    }
+    wrong_binding.frame = *changed_frame;
+    const auto wrong_binding_response =
+        privilege::encode_target_exchange_wire_response(privilege::TargetExchangeWireResponse{
+            privilege::TargetPrepareWireSuccess{.challenge = wrong_binding}});
+
+    return check(prepared != nullptr &&
+                     prepared->challenge.challenge.target.pinned_key == bytes("target-route") &&
+                     prepared->challenge.signer.pinned_key == bytes("target-broker"),
+                 "prepare response retains distinct route and broker identities") &&
+           check(!wrong_origin_signer_response.has_value(),
+                 "prepare response rejects a mismatched requester-broker identity") &&
+           check(!wrong_binding_response.has_value(),
+                 "prepare response rejects a mismatched POR binding");
 }
 
 [[nodiscard]] auto round_trips_seat_proof_and_observation() -> bool {
@@ -671,7 +718,8 @@ auto main() noexcept -> int {
         return round_trips_seat_proof_and_observation() && round_trips_closed_operation_set() &&
                        round_trips_target_admission_probe() &&
                        rejects_untrusted_or_malformed_transport() &&
-                       result_requires_exact_prepared_challenge()
+                       result_requires_exact_prepared_challenge() &&
+                       prepare_response_binds_distinct_target_and_broker_identities()
                    ? 0
                    : 1;
     } catch (const std::exception &error) {

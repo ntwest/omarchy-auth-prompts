@@ -335,7 +335,6 @@ template <std::size_t Size>
            decoded_origin->target_nonce.value == value.challenge.target_nonce.value &&
            decoded_origin->invocation_digest.value == invocation->value &&
            decoded_origin->requester_broker.pinned_key == value.origin_signer.pinned_key &&
-           value.challenge.target.pinned_key == value.signer.pinned_key &&
            !value.signature.empty() && !value.origin_signature.empty() &&
            value.signature.size() <= Limits::maximum_frame_bytes &&
            value.origin_signature.size() <= Limits::maximum_frame_bytes &&
