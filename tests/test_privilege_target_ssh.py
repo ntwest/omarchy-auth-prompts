@@ -110,6 +110,7 @@ class _Process:
     writes: list[bytes] = field(default_factory=list)
     closed: bool = False
     failure: OSError | None = None
+    after_read: Callable[[], None] | None = None
 
     def write(self, data: bytes, *, timeout_seconds: float) -> None:
         assert timeout_seconds > 0
@@ -125,9 +126,15 @@ class _Process:
             return b""
         chunk = self.chunks[0]
         if len(chunk) <= maximum_bytes:
-            return self.chunks.pop(0)
-        self.chunks[0] = chunk[maximum_bytes:]
-        return chunk[:maximum_bytes]
+            result = self.chunks.pop(0)
+        else:
+            self.chunks[0] = chunk[maximum_bytes:]
+            result = chunk[:maximum_bytes]
+        if self.after_read is not None:
+            callback = self.after_read
+            self.after_read = None
+            callback()
+        return result
 
     def close(self) -> None:
         self.closed = True
@@ -146,6 +153,30 @@ class _Starter:
         if self.after_start is not None:
             self.after_start()
         return self.process
+
+
+@dataclass(slots=True)
+class _DeadlineWatcher:
+    callback: Callable[[], None]
+    cancelled: bool = False
+
+    def cancel(self) -> None:
+        self.cancelled = True
+
+    def fire(self) -> None:
+        self.callback()
+
+
+@dataclass(slots=True)
+class _DeadlineWatcherFactory:
+    watchers: list[tuple[float, _DeadlineWatcher]] = field(default_factory=list)
+
+    def arm(
+        self, *, timeout_seconds: float, callback: Callable[[], None]
+    ) -> _DeadlineWatcher:
+        watcher = _DeadlineWatcher(callback)
+        self.watchers.append((timeout_seconds, watcher))
+        return watcher
 
 
 @dataclass(slots=True)
@@ -333,6 +364,68 @@ def test_delayed_relay_start_is_closed_when_the_lease_expires(tmp_path: Path) ->
         )
 
     assert len(starter.calls) == 1
+    assert process.closed
+
+
+def test_deadline_watcher_closes_an_idle_relay_at_lease_expiry(
+    tmp_path: Path,
+) -> None:
+    clock = _Clock(10.0)
+    process = _Process(chunks=[])
+    watcher_factory = _DeadlineWatcherFactory()
+    channel = TargetExchangeSshChannel(
+        plan=_plan(),
+        lease=_lease(tmp_path),
+        ssh="/usr/bin/ssh",
+        clock=clock.now,
+        uid=1_000,
+        inspector=_UnusedRuntime(),
+        runner=_UnusedRunner(),
+        environment={},
+        preparer=_Preparer(),
+        starter=_Starter(process),
+        watcher_factory=watcher_factory,
+    )
+
+    assert watcher_factory.watchers[0][0] == 120.0
+    clock.value = 130.0
+    watcher_factory.watchers[0][1].fire()
+
+    assert process.closed
+    assert watcher_factory.watchers[0][1].cancelled
+    with pytest.raises(TargetExchangeSshUnknownOutcome):
+        channel.exchange(b"prepare")
+
+
+def test_exchange_never_accepts_a_response_after_deadline_expiry(
+    tmp_path: Path,
+) -> None:
+    clock = _Clock(10.0)
+    watcher_factory = _DeadlineWatcherFactory()
+    process = _Process(chunks=_reply(b"late"))
+    channel = TargetExchangeSshChannel(
+        plan=_plan(),
+        lease=_lease(tmp_path),
+        ssh="/usr/bin/ssh",
+        clock=clock.now,
+        uid=1_000,
+        inspector=_UnusedRuntime(),
+        runner=_UnusedRunner(),
+        environment={},
+        preparer=_Preparer(),
+        starter=_Starter(process),
+        watcher_factory=watcher_factory,
+    )
+
+    def expire_lease() -> None:
+        clock.value = 130.0
+        watcher_factory.watchers[0][1].fire()
+
+    process.after_read = expire_lease
+
+    with pytest.raises(TargetExchangeSshUnknownOutcome):
+        channel.exchange(b"prepare")
+
     assert process.closed
 
 
