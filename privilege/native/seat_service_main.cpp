@@ -1,10 +1,12 @@
 // Inactive root seat service. Installation and activation are deliberately separate.
 #include "broker.hpp"
 #include "root_seat_admission_controller.hpp"
+#include "root_seat_signing_controller.hpp"
 #include "seat_admission_socket.hpp"
 #include "seat_context_socket.hpp"
 #include "seat_key_binding.hpp"
 #include "seat_service_configuration.hpp"
+#include "seat_signing_socket.hpp"
 #include "types.hpp"
 
 #include <array>
@@ -66,35 +68,47 @@ auto main() -> int {
     if (!configuration.has_value()) {
         return 1;
     }
+    const auto signing_configuration = privilege::build_seat_signing_startup_configuration(
+        policy->routes(), *configuration, *expiry);
+    if (!signing_configuration.has_value()) {
+        return 1;
+    }
     if (!privilege::verify_root_owned_seat_key_binding(configuration->issuer.private_key,
                                                        configuration->issuer.issuer)
              .has_value()) {
         return 1;
     }
     auto controller = privilege::RootSeatAdmissionController::create_root_owned(*configuration);
-    if (!controller.has_value()) {
+    auto signing_controller =
+        privilege::RootSeatSigningController::create_root_owned(*signing_configuration);
+    if (!controller.has_value() || !signing_controller.has_value()) {
         return 1;
     }
     auto admission = privilege::SeatAdmissionSocket::create(*popup_uid, **controller);
     auto context = privilege::SeatContextSocket::create(*popup_uid, (*controller)->popup_service());
-    if (!admission.has_value() || !context.has_value()) {
+    auto signing = privilege::SeatSigningSocket::create(*popup_uid, **signing_controller);
+    if (!admission.has_value() || !context.has_value() || !signing.has_value()) {
         return 1;
     }
     const auto admission_fd = (*admission)->listener_fd();
     const auto context_fd = (*context)->listener_fd();
-    if (!admission_fd.has_value() || !context_fd.has_value()) {
+    const auto signing_fd = (*signing)->listener_fd();
+    if (!admission_fd.has_value() || !context_fd.has_value() || !signing_fd.has_value()) {
         return 1;
     }
 
     while (stop_requested() == 0) {
         (*controller)->tick();
-        if (!(*admission)->progress().has_value() || !(*context)->progress().has_value()) {
+        (*signing_controller)->tick();
+        if (!(*admission)->progress().has_value() || !(*context)->progress().has_value() ||
+            !(*signing)->progress().has_value()) {
             return 1;
         }
-        std::array<pollfd, 2U> ready{
+        std::array<pollfd, 3U> ready{
             {
                 {.fd = *admission_fd, .events = POLLIN, .revents = 0},
                 {.fd = *context_fd, .events = POLLIN, .revents = 0},
+                {.fd = *signing_fd, .events = POLLIN, .revents = 0},
             },
         };
         if (::poll(ready.data(), ready.size(), loop_wait_milliseconds) < 0 && errno != EINTR) {

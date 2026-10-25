@@ -1,6 +1,7 @@
 #include "seat_service_configuration.hpp"
 #include "broker.hpp"
 #include "root_seat_admission_controller.hpp"
+#include "root_seat_signing_controller.hpp"
 #include "seat_challenge_verifier.hpp"
 #include "types.hpp"
 
@@ -207,6 +208,35 @@ auto build_seat_service_startup_configuration(const std::vector<RouteEnrollment>
             {
                 .private_key = std::filesystem::path{seat_private_key_path},
                 .issuer = *identity,
+            },
+    };
+}
+
+auto build_seat_signing_startup_configuration(
+    const std::vector<RouteEnrollment> &routes,
+    const RootSeatAdmissionControllerConfiguration &admission,
+    const SeatServiceExpiryConfiguration &expiry)
+    -> Result<RootSeatSigningControllerConfiguration> {
+    const auto enrolled = enrolled_seat_identity(routes);
+    if (!valid_expiry(expiry) || !enrolled.has_value() || admission.popup_uid != managed_uid ||
+        admission.lock_source.uid != managed_uid || admission.lock_source.seat != seat_name ||
+        admission.lock_source.omarchy_path != omarchy_path ||
+        admission.issuer.issuer.pinned_key != enrolled->pinned_key ||
+        admission.issuer.private_key != seat_private_key_path) {
+        return std::unexpected{Error::denied};
+    }
+    return RootSeatSigningControllerConfiguration{
+        .routes = routes,
+        .lock_source = admission.lock_source,
+        .issuer =
+            {
+                .private_key = admission.issuer.private_key,
+                .issuer = admission.issuer.issuer,
+            },
+        .policy =
+            {
+                .maximum_active = Limits::maximum_pending_jobs_per_uid,
+                .retention_lifetime = expiry.maximum_reply_lifetime,
             },
     };
 }

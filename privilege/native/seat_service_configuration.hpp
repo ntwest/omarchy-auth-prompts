@@ -2,6 +2,7 @@
 
 #include "broker.hpp"
 #include "root_seat_admission_controller.hpp"
+#include "root_seat_signing_controller.hpp"
 #include "seat_challenge_verifier.hpp"
 #include "types.hpp"
 
@@ -53,6 +54,13 @@ build_seat_service_startup_configuration(const std::vector<RouteEnrollment> &rou
                                          UserId popup_uid,
                                          const SeatServiceExpiryConfiguration &expiry)
     -> Result<RootSeatAdmissionControllerConfiguration>;
+
+// The signing listener shares the checked seat, key, and lock configuration with admission.
+[[nodiscard]] auto
+build_seat_signing_startup_configuration(const std::vector<RouteEnrollment> &routes,
+                                         const RootSeatAdmissionControllerConfiguration &admission,
+                                         const SeatServiceExpiryConfiguration &expiry)
+    -> Result<RootSeatSigningControllerConfiguration>;
 
 // Build the exact enrolled route binding for the existing root-owned challenge verifier.
 // The target boot is taken from the unsigned decoded challenge only as a value to verify;

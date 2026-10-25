@@ -213,6 +213,47 @@ short_read_and_post_read_mutation_are_refused() -> bool {
                  "another local seat refuses");
 }
 
+[[nodiscard]] auto signing_startup_uses_same_enrolled_seat_and_expiry() -> bool {
+    const privilege::SeatServiceExpiryConfiguration expiry{
+        .admission_open_lifetime = std::chrono::milliseconds{100},
+        .maximum_reply_lifetime = std::chrono::seconds{600},
+    };
+    const std::vector routes{route("seat-key", 1000U)};
+    const auto admission =
+        privilege::build_seat_service_startup_configuration(routes, 1000U, expiry);
+    if (!check(admission.has_value(), "admission startup for signing builds")) {
+        return false;
+    }
+    const auto signing =
+        privilege::build_seat_signing_startup_configuration(routes, *admission, expiry);
+    auto wrong_admission = *admission;
+    wrong_admission.issuer.issuer.pinned_key = bytes("wrong-seat");
+    const auto wrong =
+        privilege::build_seat_signing_startup_configuration(routes, wrong_admission, expiry);
+    auto wrong_lock_seat = *admission;
+    wrong_lock_seat.lock_source.seat = "seat1";
+    auto wrong_lock_path = *admission;
+    wrong_lock_path.lock_source.omarchy_path = "/tmp/omarchy";
+    return check(signing.has_value() && signing->routes.size() == 1U,
+                 "signing retains the enrolled routes") &&
+           check(signing->issuer.issuer.pinned_key == admission->issuer.issuer.pinned_key &&
+                     signing->issuer.private_key == admission->issuer.private_key &&
+                     signing->lock_source.uid == admission->lock_source.uid,
+                 "signing uses the same seat key and lock source") &&
+           check(signing->policy.maximum_active == 16U &&
+                     signing->policy.retention_lifetime == std::chrono::seconds{600},
+                 "signing retains the configured bounded reply lifetime") &&
+           check(!wrong.has_value(), "different signing seat is refused") &&
+           check(
+               !privilege::build_seat_signing_startup_configuration(routes, wrong_lock_seat, expiry)
+                    .has_value(),
+               "different lock seat is refused") &&
+           check(
+               !privilege::build_seat_signing_startup_configuration(routes, wrong_lock_path, expiry)
+                    .has_value(),
+               "different Omarchy path is refused");
+}
+
 } // namespace
 
 auto main() -> int {
@@ -220,7 +261,8 @@ auto main() -> int {
                    short_read_and_post_read_mutation_are_refused() &&
                    startup_configuration_is_built_from_enrolled_seat() &&
                    startup_configuration_refuses_untrusted_inputs() &&
-                   observation_route_uses_enrollment_and_rejects_other_seats()
+                   observation_route_uses_enrollment_and_rejects_other_seats() &&
+                   signing_startup_uses_same_enrolled_seat_and_expiry()
                ? 0
                : 1;
 }

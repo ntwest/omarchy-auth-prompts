@@ -506,7 +506,9 @@ set_target_properties(omarchy_privilege_broker_service PROPERTIES CXX_EXTENSIONS
 add_executable(omarchy_privilege_seat_service "${CMAKE_CURRENT_SOURCE_DIR}/seat_service_main.cpp")
 target_link_libraries(omarchy_privilege_seat_service PRIVATE
     omarchy::privilege_root_seat_admission_controller
+    omarchy::privilege_root_seat_signing_controller
     omarchy::privilege_seat_admission_socket
+    omarchy::privilege_seat_signing_socket
     omarchy::privilege_seat_context_socket omarchy::privilege_seat_service_configuration
     omarchy::privilege_seat_key_binding)
 set_target_properties(omarchy_privilege_seat_service PROPERTIES CXX_EXTENSIONS OFF)
