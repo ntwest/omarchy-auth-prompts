@@ -1,0 +1,304 @@
+"""Verified, one-shot target-exchange requests over an injected channel.
+
+This client does not establish SSH, access a security key, or retry an uncertain
+exchange.  The supplied channel must already authenticate the selected target
+broker.  Every successful signed challenge or execution result is verified
+against that broker's enrolled public key before it reaches the caller.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Protocol, final
+
+from privilege_target_exchange import (
+    SignedTargetChallenge,
+    SignedTargetExecutionResult,
+    TargetActiveResultRequest,
+    TargetActiveResultSuccess,
+    TargetApproval,
+    TargetApproveRequest,
+    TargetApproveSuccess,
+    TargetCancelRequest,
+    TargetCancelSuccess,
+    TargetExchangeError,
+    TargetExchangeOperation,
+    TargetExchangePacketMetadata,
+    TargetExchangeProtocolError,
+    TargetExchangeRefusal,
+    TargetExchangeRequest,
+    TargetOutcomeKind,
+    TargetPrepareRequest,
+    TargetPrepareSuccess,
+    decode_target_exchange_response,
+    encode_target_exchange_request,
+)
+
+if TYPE_CHECKING:
+    from privilege_protocol import PublicKey
+
+
+class TargetExchangeClientError(ValueError):
+    """The caller supplied an invalid route or request binding."""
+
+
+class TargetExchangeUncertainOutcome(TargetExchangeClientError):
+    """The exchange cannot prove a verified result and must not be retried here."""
+
+
+class TargetExchangeRefused(TargetExchangeClientError):
+    """The target explicitly refused one completed target-exchange request."""
+
+    error: TargetExchangeError
+
+    def __init__(self, error: TargetExchangeError) -> None:
+        super().__init__(f"target exchange refused ({error.name.lower()})")
+        self.error = error
+
+
+class TargetExchangeChannel(Protocol):
+    """An already authenticated, one-request target-exchange transport."""
+
+    def exchange(self, request: bytes) -> bytes:
+        """Return one target response without reconnecting or retrying."""
+        ...
+
+
+class TargetExchangeSignatureVerifier(Protocol):
+    """Verify the detached target-broker signatures in canonical PTX records."""
+
+    def verify_challenge(
+        self,
+        value: SignedTargetChallenge,
+        *,
+        broker_pin: PublicKey,
+        route_id: bytes,
+        request_id: bytes,
+    ) -> bool:
+        """Return whether ``value`` has a valid target-broker challenge signature."""
+        ...
+
+    def verify_result(
+        self,
+        value: SignedTargetExecutionResult,
+        *,
+        broker_pin: PublicKey,
+        route_id: bytes,
+        request_id: bytes,
+    ) -> bool:
+        """Return whether ``value`` has a valid target-broker result signature."""
+        ...
+
+
+type _TargetExchangeSuccess = (
+    TargetPrepareSuccess
+    | TargetApproveSuccess
+    | TargetCancelSuccess
+    | TargetActiveResultSuccess
+)
+
+
+@dataclass(frozen=True, slots=True)
+class TargetExchangeRoute:
+    """The fixed target route and broker signing key chosen from enrollment."""
+
+    route_id: bytes
+    target_broker_pin: PublicKey
+
+    def __post_init__(self) -> None:
+        if (
+            len(self.route_id) != 16
+            or not any(self.route_id)
+            or not self.target_broker_pin.value
+        ):
+            raise TargetExchangeClientError("target exchange route is not enrolled")
+
+
+def _request_operation(request: TargetExchangeRequest) -> TargetExchangeOperation:
+    if isinstance(request, TargetPrepareRequest):
+        return TargetExchangeOperation.PREPARE
+    if isinstance(request, TargetApproveRequest):
+        return TargetExchangeOperation.APPROVE
+    if isinstance(request, TargetCancelRequest):
+        return TargetExchangeOperation.CANCEL
+    return TargetExchangeOperation.ACTIVE_RESULT
+
+
+def _request_id(request: TargetExchangeRequest) -> bytes:
+    if isinstance(request, TargetPrepareRequest):
+        return request.attestation.request_id
+    if isinstance(request, TargetApproveRequest):
+        return request.approval.record.request_id
+    return request.request_id
+
+
+def _route_id(request: TargetExchangeRequest) -> bytes:
+    if isinstance(request, TargetPrepareRequest):
+        return request.attestation.route_id
+    if isinstance(request, TargetApproveRequest):
+        return request.approval.record.route_id
+    return b""
+
+
+def _approved_bindings_match(
+    result: SignedTargetExecutionResult, approval: TargetApproval
+) -> bool:
+    outcome = result.state.outcome
+    return (
+        outcome.target_preflight_nonce == approval.record.target_preflight_nonce
+        and outcome.challenge_digest == approval.record.challenge_digest
+    )
+
+
+@final
+class TargetExchangeClient:
+    """Send exactly one verified target-exchange request on an injected channel."""
+
+    def __init__(
+        self,
+        *,
+        route: TargetExchangeRoute,
+        channel: TargetExchangeChannel,
+        verifier: TargetExchangeSignatureVerifier,
+    ) -> None:
+        self._route = route
+        self._channel = channel
+        self._verifier = verifier
+
+    def prepare(self, request: TargetPrepareRequest) -> SignedTargetChallenge:
+        """Prepare one route-bound invocation and return its verified target challenge."""
+        response = self._exchange(request)
+        if not isinstance(response, TargetPrepareSuccess):
+            raise TargetExchangeUncertainOutcome(
+                "target returned the wrong prepare response"
+            )
+        challenge = response.challenge
+        if (
+            challenge.signer != self._route.target_broker_pin
+            or challenge.challenge.target != self._route.target_broker_pin.value
+            or challenge.challenge.route_id != self._route.route_id
+            or challenge.challenge.route_id != request.attestation.route_id
+            or challenge.challenge.request_id != request.attestation.request_id
+            or (
+                challenge.challenge.target_preflight_nonce
+                != request.attestation.target_preflight_nonce
+            )
+            or challenge.challenge.requester
+            != request.attestation.requester_broker.value
+            or challenge.challenge.invocation != request.invocation
+            or challenge.origin_signer != request.attestation.requester_broker
+            or challenge.origin_record != request.origin_record
+            or challenge.origin_signature != request.origin_signature
+            or not self._challenge_verifies(
+                challenge,
+                request_id=request.attestation.request_id,
+            )
+        ):
+            raise TargetExchangeUncertainOutcome(
+                "target challenge did not verify for this route"
+            )
+        return challenge
+
+    def approve(self, approval: TargetApproval) -> SignedTargetExecutionResult:
+        """Submit one hardware approval and return a verified execution result."""
+        request = TargetApproveRequest(approval=approval)
+        result = self._result(self._exchange(request), request)
+        if not _approved_bindings_match(result, approval):
+            raise TargetExchangeUncertainOutcome(
+                "approval result changed its challenge binding"
+            )
+        if result.state.outcome.kind not in (
+            TargetOutcomeKind.COMMITTED,
+            TargetOutcomeKind.EXITED,
+            TargetOutcomeKind.SIGNALED,
+        ):
+            raise TargetExchangeUncertainOutcome(
+                "approval result does not establish target execution"
+            )
+        return result
+
+    def cancel(self, request_id: bytes) -> SignedTargetExecutionResult:
+        """Cancel one request and return its verified terminal target result."""
+        request = TargetCancelRequest(request_id=request_id)
+        return self._result(self._exchange(request), request)
+
+    def active_result(self, request_id: bytes) -> SignedTargetExecutionResult:
+        """Retrieve the verified active state of one exact request."""
+        request = TargetActiveResultRequest(request_id=request_id)
+        return self._result(self._exchange(request), request)
+
+    def _exchange(self, request: TargetExchangeRequest) -> _TargetExchangeSuccess:
+        operation = _request_operation(request)
+        try:
+            frame = encode_target_exchange_request(request)
+            response = self._channel.exchange(frame)
+            decoded = decode_target_exchange_response(
+                response, TargetExchangePacketMetadata(), operation
+            )
+        except (OSError, TypeError, ValueError, TargetExchangeProtocolError) as error:
+            raise TargetExchangeUncertainOutcome(
+                "target exchange ended without a verified response"
+            ) from error
+        if isinstance(decoded, TargetExchangeRefusal):
+            raise TargetExchangeRefused(decoded.error)
+        return decoded
+
+    def _result(
+        self, response: _TargetExchangeSuccess, request: TargetExchangeRequest
+    ) -> SignedTargetExecutionResult:
+        if isinstance(
+            response,
+            TargetApproveSuccess | TargetCancelSuccess | TargetActiveResultSuccess,
+        ):
+            result = response.result
+        else:
+            raise TargetExchangeUncertainOutcome(
+                "target returned a non-result response"
+            )
+        operation = _request_operation(request)
+        outcome = result.state.outcome
+        if (
+            result.signer != self._route.target_broker_pin
+            or result.state.operation is not operation
+            or outcome.route_id != self._route.route_id
+            or outcome.request_id != _request_id(request)
+            or (_route_id(request) and _route_id(request) != self._route.route_id)
+            or not self._result_verifies(
+                result,
+                request_id=_request_id(request),
+            )
+        ):
+            raise TargetExchangeUncertainOutcome(
+                "target execution result did not verify"
+            )
+        return result
+
+    def _challenge_verifies(
+        self, challenge: SignedTargetChallenge, *, request_id: bytes
+    ) -> bool:
+        try:
+            return self._verifier.verify_challenge(
+                challenge,
+                broker_pin=self._route.target_broker_pin,
+                route_id=self._route.route_id,
+                request_id=request_id,
+            )
+        except Exception as error:
+            raise TargetExchangeUncertainOutcome(
+                "target challenge verifier did not complete"
+            ) from error
+
+    def _result_verifies(
+        self, result: SignedTargetExecutionResult, *, request_id: bytes
+    ) -> bool:
+        try:
+            return self._verifier.verify_result(
+                result,
+                broker_pin=self._route.target_broker_pin,
+                route_id=self._route.route_id,
+                request_id=request_id,
+            )
+        except Exception as error:
+            raise TargetExchangeUncertainOutcome(
+                "target execution-result verifier did not complete"
+            ) from error
