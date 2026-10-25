@@ -74,7 +74,7 @@ def test_crypto_recipe_digest_uses_stable_relative_names(tmp_path: Path) -> None
 
 def test_helper_checksums_verify_only_their_own_directory(tmp_path: Path) -> None:
     """A copied checksum file must reject a changed local verifier."""
-    source = REPO / ".privilege-build/crypto/review21-production"
+    source = REPO / ".privilege-build/crypto/review22-production"
     destination = tmp_path / "copied-build"
     destination.mkdir()
     for name in (
@@ -200,9 +200,9 @@ def test_one_request_source_and_seed_closure_includes_real_crypto_artifacts() ->
     seed = {line.removeprefix("seed:") for line in result.stdout.splitlines() if line.startswith("seed:")}
     assert {
         "privilege/crypto/recipe.sh",
-        ".privilege-build/crypto/review21-production/privilege-verify",
-        ".privilege-build/crypto/review21-proof/privilege-sign",
-        ".privilege-build/crypto/review21-proof/source/regress/misc/sk-dummy/sk-dummy.so",
+        ".privilege-build/crypto/review22-production/privilege-verify",
+        ".privilege-build/crypto/review22-proof/privilege-sign",
+        ".privilege-build/crypto/review22-proof/source/regress/misc/sk-dummy/sk-dummy.so",
         "privilege/lab/authority-one-sign",
         "privilege/lab/authority-one-askpass",
     } <= source
@@ -226,11 +226,11 @@ def test_full_authority_seals_its_fake_sk_artifacts() -> None:
     source = {line.removeprefix("source:") for line in result.stdout.splitlines() if line.startswith("source:")}
     seed = {line.removeprefix("seed:") for line in result.stdout.splitlines() if line.startswith("seed:")}
     pairs = {line.removeprefix("pair:") for line in result.stdout.splitlines() if line.startswith("pair:")}
-    assert ".privilege-build/crypto/review21-production/privilege-verify" in source
-    assert ".privilege-build/crypto/review21-proof/privilege-sign" in source
+    assert ".privilege-build/crypto/review22-production/privilege-verify" in source
+    assert ".privilege-build/crypto/review22-proof/privilege-sign" in source
     assert "privilege/crypto/recipe.sh" in source
     assert {"production-verifier", "proof-signer", "ssh-keygen", "sk-dummy.so"} <= seed
-    assert ".privilege-build/crypto/review21-production/privilege-verify|production-verifier" in pairs
+    assert ".privilege-build/crypto/review22-production/privilege-verify|production-verifier" in pairs
 
 
 def test_lifecycle_stage_pairs_match_source_and_seed_closure() -> None:
@@ -366,8 +366,14 @@ def test_one_request_rejects_stale_task4_production_artifact() -> None:
         capture_output=True,
         text=True,
     )
-    reviewed = subprocess.run(
+    prior = subprocess.run(
         ["bash", "-c", command, "bash", str(PROVENANCE), str(REPO), "review21-production"],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    reviewed = subprocess.run(
+        ["bash", "-c", command, "bash", str(PROVENANCE), str(REPO), "review22-production"],
         check=False,
         capture_output=True,
         text=True,
@@ -375,6 +381,7 @@ def test_one_request_rejects_stale_task4_production_artifact() -> None:
     assert stale.returncode != 0
     assert previously_reviewed.returncode != 0
     assert former.returncode != 0
+    assert prior.returncode != 0
     assert reviewed.returncode == 0, reviewed.stderr
 
 

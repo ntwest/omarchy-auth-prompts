@@ -96,6 +96,20 @@ def _payload_path(role: str, source_path: str) -> str:
     return _ROOT_PAYLOADS[role]
 
 
+def test_inactive_staging_pins_review22_production_helpers() -> None:
+    """Inactive staging uses the current reviewed production helper pair."""
+    assert privilege_install.reviewed_inactive_artifact_pins() == {
+        "helper_verify": privilege_install.ArtifactPin(
+            path="helpers/privilege-verify",
+            sha256="361cc1287760687120140983d9fd05e817cc485e9d85c30bb0c8254f5dbe6d0f",
+        ),
+        "helper_manifest": privilege_install.ArtifactPin(
+            path="helpers/manifest.json",
+            sha256="9063aa373d2f19d53e50d0077404774f8cdab2de21020b26ac9f0ba5b2a848a4",
+        ),
+    }
+
+
 def _require_activation_bundle(bundle: Path) -> None:
     require_reviewed_activation_bundle(bundle)
 
@@ -180,7 +194,7 @@ def _trust_fixture(monkeypatch: pytest.MonkeyPatch, bundle: Path) -> None:
         assert isinstance(path, str)
         assert isinstance(digest, str)
         pins[role] = privilege_install.ArtifactPin(path=path, sha256=digest)
-    monkeypatch.setattr(privilege_install, "_reviewed_artifact_pins", lambda: pins)
+    monkeypatch.setattr(privilege_install, "reviewed_inactive_artifact_pins", lambda: pins)
 
 
 def _manifest(bundle: Path) -> dict[str, object]:

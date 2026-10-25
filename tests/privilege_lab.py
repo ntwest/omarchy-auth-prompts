@@ -192,6 +192,7 @@ _ADMISSION_CHECKS = frozenset(
         "broker_scoped_relay_rpc_close_reaps_unclaimed_relay",
         "broker_scoped_relay_rpc_expiry_reaps_unclaimed_relay",
         "broker_scoped_relay_rpc_root_artifact_launches",
+        "broker_target_admission_probe_live_scoped_precommit",
         "controller_invalid_capability_reaps_relay_before_return",
         "broker_route_rpc_open_launch_and_close",
         "broker_route_rpc_policy_drift_refuses_launch",
@@ -1262,9 +1263,9 @@ _PROVENANCE_PREFIXES = {
     "authority-seat-death": "seat_death",
     "authority-reverse": "reverse",
 }
-_PRODUCTION_VERIFIER_SHA256 = "fd20a03dbe010de21efb38bf037fec8f85dedbdde6c4f49119848710e1503c1e"
-_PRODUCTION_BROKER_SIGNER_SHA256 = "1ac36755132a7745e8383793e6edf829cbf0224f9101a35dffdf5fa8aab8fa1e"
-_PROOF_SIGNER_SHA256 = "e2ecde0e45d491a30cc9bc55ec828002a145dd238bc5b14b23f383b972217818"
+_PRODUCTION_VERIFIER_SHA256 = "361cc1287760687120140983d9fd05e817cc485e9d85c30bb0c8254f5dbe6d0f"
+_PRODUCTION_BROKER_SIGNER_SHA256 = "17f36d689896c3b38dca8a99a679d637be4be60d6cb91ecd1bb85e500d868767"
+_PROOF_SIGNER_SHA256 = "343e3176f33fcfafab451430ea40787632799fabeeafb7ee50f714511dcf0800"
 _COMPOSITE_LIMITS = (
     "Uses a disposable fake SK provider and no physical authenticator.",
     "Reverse routes use two queues in one guest and one stock polkit service; cross-host transport is untested.",
@@ -1434,8 +1435,8 @@ def _required_composite_inputs(inputs: ProofSuiteInputs) -> None:
         elif inputs.suite == "authority-admission":
             required_source.update(
                 {
-                    ".privilege-build/crypto/review21-production/privilege-verify",
-                    ".privilege-build/crypto/review21-production/privilege-broker-sign",
+                    ".privilege-build/crypto/review22-production/privilege-verify",
+                    ".privilege-build/crypto/review22-production/privilege-broker-sign",
                 }
             )
             required_seed.update(
@@ -1449,8 +1450,8 @@ def _required_composite_inputs(inputs: ProofSuiteInputs) -> None:
             )
         else:
             required_source.update({
-                ".privilege-build/crypto/review21-production/privilege-verify",
-                ".privilege-build/crypto/review21-proof/privilege-sign",
+                ".privilege-build/crypto/review22-production/privilege-verify",
+                ".privilege-build/crypto/review22-proof/privilege-sign",
             })
             required_seed.update({"policy-suite", "policy-transition", "production-verifier", "proof-signer", "sk-dummy.so", "authority-one-sign"})
     if not required_source <= source or not required_seed <= seed:
@@ -1558,11 +1559,11 @@ def validate_composite_proof(repository: Path, frozen_revision: str) -> Composit
             previous_source = observed_sources.setdefault(name, digest)
             if previous_source != digest:
                 raise ValidationError(f"guest suites disagree on frozen source: {name}")
-        verifier = source_entries.get(".privilege-build/crypto/review21-production/privilege-verify")
+        verifier = source_entries.get(".privilege-build/crypto/review22-production/privilege-verify")
         broker_signer = source_entries.get(
-            ".privilege-build/crypto/review21-production/privilege-broker-sign"
+            ".privilege-build/crypto/review22-production/privilege-broker-sign"
         )
-        signer = source_entries.get(".privilege-build/crypto/review21-proof/privilege-sign")
+        signer = source_entries.get(".privilege-build/crypto/review22-proof/privilege-sign")
         if verifier is not None and verifier != _PRODUCTION_VERIFIER_SHA256:
             raise ValidationError("reviewed production verifier hash differs")
         if broker_signer is not None and broker_signer != _PRODUCTION_BROKER_SIGNER_SHA256:
@@ -1607,11 +1608,11 @@ def _capture_frozen_proof(repository: Path) -> FrozenProofRun:
     inputs = tuple(_current_provenance_inputs(repository, suite) for suite in _COMPOSITE_SUITES)
     locked = validate_artifact_lock(repository, inputs)
     if (
-        locked.get(".privilege-build/crypto/review21-production/privilege-verify")
+        locked.get(".privilege-build/crypto/review22-production/privilege-verify")
         != _PRODUCTION_VERIFIER_SHA256
-        or locked.get(".privilege-build/crypto/review21-production/privilege-broker-sign")
+        or locked.get(".privilege-build/crypto/review22-production/privilege-broker-sign")
         != _PRODUCTION_BROKER_SIGNER_SHA256
-        or locked.get(".privilege-build/crypto/review21-proof/privilege-sign")
+        or locked.get(".privilege-build/crypto/review22-proof/privilege-sign")
         != _PROOF_SIGNER_SHA256
     ):
         raise ValidationError("proof helper differs from reviewed artifact")

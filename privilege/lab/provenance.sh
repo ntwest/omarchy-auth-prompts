@@ -164,15 +164,15 @@ authority_input_paths=(
     privilege/crypto/upstream.lock privilege/crypto/approval-helper.patch
     privilege/crypto/approval-helper.c privilege/crypto/build.sh
     privilege/crypto/build-reviewed.sh privilege/crypto/recipe.sh
-    .privilege-build/crypto/review21-production/privilege-verify
-    .privilege-build/crypto/review21-production/manifest.json
-    .privilege-build/crypto/review21-production/artifacts.sha256
-    .privilege-build/crypto/review21-proof/privilege-sign
-    .privilege-build/crypto/review21-proof/manifest.json
-    .privilege-build/crypto/review21-proof/artifacts.sha256
-    .privilege-build/crypto/review21-proof/source/ssh-keygen
-    .privilege-build/crypto/review21-proof/source/ssh-sk-helper
-    .privilege-build/crypto/review21-proof/source/regress/misc/sk-dummy/sk-dummy.so
+    .privilege-build/crypto/review22-production/privilege-verify
+    .privilege-build/crypto/review22-production/manifest.json
+    .privilege-build/crypto/review22-production/artifacts.sha256
+    .privilege-build/crypto/review22-proof/privilege-sign
+    .privilege-build/crypto/review22-proof/manifest.json
+    .privilege-build/crypto/review22-proof/artifacts.sha256
+    .privilege-build/crypto/review22-proof/source/ssh-keygen
+    .privilege-build/crypto/review22-proof/source/ssh-sk-helper
+    .privilege-build/crypto/review22-proof/source/regress/misc/sk-dummy/sk-dummy.so
 )
 authority_one_input_paths=("${authority_input_paths[@]}")
 callback_input_paths=(
@@ -209,6 +209,16 @@ admission_input_paths=(
     privilege/native/broker.hpp privilege/native/broker.cpp privilege/native/broker_wire.hpp
     privilege/native/broker_wire.cpp privilege/native/broker_server.hpp
     privilege/native/broker_server.cpp tests/native/privilege/broker_server_test.cpp
+    privilege/native/target_exchange_wire.hpp privilege/native/target_exchange_wire.cpp
+    tests/native/privilege/target_exchange_wire_test.cpp
+    privilege/native/status_helper_crypto.hpp privilege/native/status_helper_crypto.cpp
+    tests/native/privilege/status_helper_crypto_test.cpp
+    privilege/native/target_controller.hpp privilege/native/target_controller.cpp
+    tests/native/privilege/target_controller_test.cpp
+    privilege/native/origin_preflight.hpp privilege/native/origin_preflight.cpp
+    tests/native/privilege/origin_preflight_test.cpp
+    privilege/native/seat_challenge_verifier.hpp privilege/native/seat_challenge_verifier.cpp
+    tests/native/privilege/seat_challenge_verifier_test.cpp
     privilege/native/requester_submissions.hpp privilege/native/requester_submissions.cpp
     privilege/native/requester_origin_proof.hpp privilege/native/requester_origin_proof.cpp
     tests/native/privilege/requester_origin_proof_test.cpp
@@ -227,18 +237,19 @@ admission_input_paths=(
     .privilege-build/native/privilege_authority_suite
     .privilege-build/native/privilege_requester_origin_proof_test
     .privilege-build/native/privilege_policy_suite
-    .privilege-build/crypto/review21-production/privilege-verify
-    .privilege-build/crypto/review21-production/privilege-broker-sign
+    .privilege-build/crypto/review22-production/privilege-verify
+    .privilege-build/crypto/review22-production/privilege-broker-sign
     Makefile privilege/packaging/build-scoped-relay.py
     lib/privilege_local_channel.py lib/privilege_origin_v2.py
     lib/privilege_origin_wire.py lib/privilege_protocol.py
     lib/privilege_protocol_v2.py lib/privilege_scoped_relay.py
-    lib/privilege_seat_wire.py lib/privilege_target_exchange.py
+    lib/privilege_seat_wire.py lib/privilege_target_admission_probe.py
+    lib/privilege_target_exchange.py
     .privilege-build/root-candidate/root/privilege-scoped-relay
 )
 for admission_path in "${authority_input_paths[@]}"; do
     case $admission_path in
-        privilege/crypto/*|.privilege-build/crypto/review21-proof/*|.privilege-build/crypto/review21-production/manifest.json|.privilege-build/crypto/review21-production/artifacts.sha256|privilege/lab/authority-one-sign|privilege/lab/authority-one-askpass)
+        privilege/crypto/*|.privilege-build/crypto/review22-proof/*|.privilege-build/crypto/review22-production/manifest.json|.privilege-build/crypto/review22-production/artifacts.sha256|privilege/lab/authority-one-sign|privilege/lab/authority-one-askpass)
             admission_input_paths+=("$admission_path") ;;
     esac
 done
@@ -314,15 +325,15 @@ authority_stage_pairs=(
     .privilege-build/native/privilege_authority_suite\|authority-suite
     .privilege-build/native/privilege_policy_suite\|policy-suite
     privilege/lab/policy-transition\|policy-transition
-    .privilege-build/crypto/review21-production/privilege-verify\|production-verifier
-    .privilege-build/crypto/review21-production/manifest.json\|production-manifest.json
-    .privilege-build/crypto/review21-production/artifacts.sha256\|production-artifacts.sha256
-    .privilege-build/crypto/review21-proof/privilege-sign\|proof-signer
-    .privilege-build/crypto/review21-proof/manifest.json\|proof-manifest.json
-    .privilege-build/crypto/review21-proof/artifacts.sha256\|proof-artifacts.sha256
-    .privilege-build/crypto/review21-proof/source/ssh-keygen\|ssh-keygen
-    .privilege-build/crypto/review21-proof/source/ssh-sk-helper\|ssh-sk-helper
-    .privilege-build/crypto/review21-proof/source/regress/misc/sk-dummy/sk-dummy.so\|sk-dummy.so
+    .privilege-build/crypto/review22-production/privilege-verify\|production-verifier
+    .privilege-build/crypto/review22-production/manifest.json\|production-manifest.json
+    .privilege-build/crypto/review22-production/artifacts.sha256\|production-artifacts.sha256
+    .privilege-build/crypto/review22-proof/privilege-sign\|proof-signer
+    .privilege-build/crypto/review22-proof/manifest.json\|proof-manifest.json
+    .privilege-build/crypto/review22-proof/artifacts.sha256\|proof-artifacts.sha256
+    .privilege-build/crypto/review22-proof/source/ssh-keygen\|ssh-keygen
+    .privilege-build/crypto/review22-proof/source/ssh-sk-helper\|ssh-sk-helper
+    .privilege-build/crypto/review22-proof/source/regress/misc/sk-dummy/sk-dummy.so\|sk-dummy.so
     privilege/lab/authority-one-sign\|authority-one-sign
     privilege/lab/authority-one-askpass\|authority-one-askpass
 )
@@ -341,16 +352,16 @@ admission_stage_pairs=(
     .privilege-build/native/privilege_policy_suite\|policy-suite
     privilege/lab/policy-transition\|policy-transition
     privilege/lab/admission-public-blob\|admission-public-blob
-    .privilege-build/crypto/review21-production/privilege-verify\|production-verifier
-    .privilege-build/crypto/review21-production/privilege-broker-sign\|production-broker-signer
-    .privilege-build/crypto/review21-production/manifest.json\|production-manifest.json
-    .privilege-build/crypto/review21-production/artifacts.sha256\|production-artifacts.sha256
-    .privilege-build/crypto/review21-proof/privilege-sign\|proof-signer
-    .privilege-build/crypto/review21-proof/manifest.json\|proof-manifest.json
-    .privilege-build/crypto/review21-proof/artifacts.sha256\|proof-artifacts.sha256
-    .privilege-build/crypto/review21-proof/source/ssh-keygen\|ssh-keygen
-    .privilege-build/crypto/review21-proof/source/ssh-sk-helper\|ssh-sk-helper
-    .privilege-build/crypto/review21-proof/source/regress/misc/sk-dummy/sk-dummy.so\|sk-dummy.so
+    .privilege-build/crypto/review22-production/privilege-verify\|production-verifier
+    .privilege-build/crypto/review22-production/privilege-broker-sign\|production-broker-signer
+    .privilege-build/crypto/review22-production/manifest.json\|production-manifest.json
+    .privilege-build/crypto/review22-production/artifacts.sha256\|production-artifacts.sha256
+    .privilege-build/crypto/review22-proof/privilege-sign\|proof-signer
+    .privilege-build/crypto/review22-proof/manifest.json\|proof-manifest.json
+    .privilege-build/crypto/review22-proof/artifacts.sha256\|proof-artifacts.sha256
+    .privilege-build/crypto/review22-proof/source/ssh-keygen\|ssh-keygen
+    .privilege-build/crypto/review22-proof/source/ssh-sk-helper\|ssh-sk-helper
+    .privilege-build/crypto/review22-proof/source/regress/misc/sk-dummy/sk-dummy.so\|sk-dummy.so
     privilege/lab/authority-one-sign\|authority-one-sign
     privilege/lab/authority-one-askpass\|authority-one-askpass
 )
@@ -377,7 +388,7 @@ lab_verify_task4_production() (
     test -f "$artifact_dir/artifacts.sha256" && test ! -L "$artifact_dir/artifacts.sha256"
     # The reviewed binary digest and current source recipe both have to match.
     actual=$(sha256sum "$artifact_dir/privilege-verify" | awk '{print $1}')
-    test "$actual" = fd20a03dbe010de21efb38bf037fec8f85dedbdde6c4f49119848710e1503c1e
+    test "$actual" = 361cc1287760687120140983d9fd05e817cc485e9d85c30bb0c8254f5dbe6d0f
     (cd "$artifact_dir" && sha256sum --check --status artifacts.sha256)
     # shellcheck source=privilege/crypto/recipe.sh
     source "$repo/privilege/crypto/recipe.sh"

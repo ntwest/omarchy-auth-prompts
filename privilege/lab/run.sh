@@ -32,7 +32,7 @@ if [[ $suite == authority-admission ]]; then
     make --no-print-directory -C "$repo" build-privilege-root-relay >/dev/null
 fi
 if [[ $suite == authority || $suite == authority-one || $suite == authority-admission || $suite == authority-lifecycle || $suite == authority-timing || $suite == authority-seat-loss || $suite == authority-multiple || $suite == authority-seat-death || $suite == authority-reverse ]]; then
-    lab_verify_task4_production "$repo" review21-production || {
+    lab_verify_task4_production "$repo" review22-production || {
         printf 'reviewed Task 4 production verifier is stale or unauthenticated\n' >&2
         exit 70
     }
@@ -320,7 +320,7 @@ verify_proof_inputs() {
         lab_verify_inputs "$suite" "$repo" "$input_manifest" || return 1
         lab_verify_seed "$suite" "$seed_dir" "$seed_dir/$suite-seed.sha256" || return 1
         if [[ $suite == authority || $suite == authority-one || $suite == authority-admission || $suite == authority-lifecycle || $suite == authority-timing || $suite == authority-seat-loss || $suite == authority-multiple || $suite == authority-seat-death || $suite == authority-reverse ]]; then
-            lab_verify_task4_production "$repo" review21-production || return 1
+            lab_verify_task4_production "$repo" review22-production || return 1
         fi
     else
         return 0
@@ -532,6 +532,7 @@ if [[ $suite == scope || $suite == scope-attacks || $suite == authority || $suit
             broker_scoped_relay_rpc_close_reaps_unclaimed_relay
             broker_scoped_relay_rpc_expiry_reaps_unclaimed_relay
             broker_scoped_relay_rpc_root_artifact_launches
+            broker_target_admission_probe_live_scoped_precommit
             controller_invalid_capability_reaps_relay_before_return
             requester_origin_proof_scoped_once
             broker_requester_proof_rpc_success_and_replay_refused

@@ -15,10 +15,12 @@
 #include "requester_status_proof_wire.hpp"
 #include "requester_submissions.hpp"
 #include "scope.hpp"
+#include "seat_challenge_verifier.hpp"
 #include "status_helper_crypto.hpp"
 #include "status_protocol.hpp"
 #include "status_session.hpp"
 #include "target_controller.hpp"
+#include "target_exchange_wire.hpp"
 #include "types.hpp"
 
 #include <algorithm>
@@ -850,6 +852,27 @@ auto read_exact(const int descriptor, void *target, std::size_t remaining) -> bo
     return true;
 }
 
+[[nodiscard]] auto read_relay_exact(const int descriptor, void *target, std::size_t remaining)
+    -> bool {
+    auto *cursor = static_cast<char *>(target);
+    while (remaining > 0U) {
+        struct pollfd ready{.fd = descriptor, .events = POLLIN, .revents = 0};
+        if (::poll(&ready, 1U, 7'000) <= 0) {
+            return false;
+        }
+        const auto count = ::read(descriptor, cursor, remaining);
+        if (count < 0 && errno == EINTR) {
+            continue;
+        }
+        if (count <= 0) {
+            return false;
+        }
+        cursor += count;
+        remaining -= static_cast<std::size_t>(count);
+    }
+    return true;
+}
+
 [[nodiscard]] auto write_frame(const int descriptor, const privilege::ByteView frame) -> bool {
     if (frame.empty() || frame.size() > privilege::Limits::maximum_frame_bytes ||
         frame.size() > std::numeric_limits<std::uint32_t>::max()) {
@@ -868,6 +891,43 @@ auto read_exact(const int descriptor, void *target, std::size_t remaining) -> bo
     }
     privilege::Bytes frame(length);
     if (!read_exact(descriptor, frame.data(), frame.size())) {
+        return std::nullopt;
+    }
+    return frame;
+}
+
+// The root-scoped relay is an SSH stream endpoint. Its framing is explicitly network byte order,
+// unlike the native-only fixture frames above.
+[[nodiscard]] auto write_relay_frame(const int descriptor, const privilege::ByteView frame)
+    -> bool {
+    if (frame.empty() || frame.size() > privilege::Limits::maximum_frame_bytes ||
+        frame.size() > std::numeric_limits<std::uint32_t>::max()) {
+        return false;
+    }
+    const auto length = static_cast<std::uint32_t>(frame.size());
+    const std::array<std::byte, 4> header{
+        static_cast<std::byte>((length >> 24U) & 0xffU),
+        static_cast<std::byte>((length >> 16U) & 0xffU),
+        static_cast<std::byte>((length >> 8U) & 0xffU),
+        static_cast<std::byte>(length & 0xffU),
+    };
+    return write_bytes(descriptor, header) && write_bytes(descriptor, frame);
+}
+
+[[nodiscard]] auto read_relay_frame(const int descriptor) -> std::optional<privilege::Bytes> {
+    std::array<std::byte, 4> header{};
+    if (!read_relay_exact(descriptor, header.data(), header.size())) {
+        return std::nullopt;
+    }
+    const std::uint32_t length = (std::to_integer<std::uint32_t>(header[0]) << 24U) |
+                                 (std::to_integer<std::uint32_t>(header[1]) << 16U) |
+                                 (std::to_integer<std::uint32_t>(header[2]) << 8U) |
+                                 std::to_integer<std::uint32_t>(header[3]);
+    if (length == 0U || length > privilege::Limits::maximum_frame_bytes) {
+        return std::nullopt;
+    }
+    privilege::Bytes frame(length);
+    if (!read_relay_exact(descriptor, frame.data(), frame.size())) {
         return std::nullopt;
     }
     return frame;
@@ -2813,6 +2873,7 @@ struct ScopedRelaySession final {
     Descriptor input_write;
     Descriptor output_read;
     Descriptor launcher_pidfd;
+    privilege::RequestId scope_id;
 };
 
 [[nodiscard]] auto launch_scoped_relay(const char *const socket_path, const privilege::Route &route,
@@ -2883,6 +2944,9 @@ struct ScopedRelaySession final {
         CMSG_NXTHDR(&response_message, response_header) != nullptr ||
         response_header->cmsg_level != SOL_SOCKET || response_header->cmsg_type != SCM_RIGHTS ||
         response_header->cmsg_len != CMSG_LEN(sizeof(int))) {
+        std::cerr << "authority scoped relay launch stage=response_shape count=" << received
+                  << " flags=" << response_flags << " control=" << (response_header != nullptr)
+                  << '\n';
         return std::nullopt;
     }
     int received_pidfd{-1};
@@ -2897,12 +2961,17 @@ struct ScopedRelaySession final {
                                 : nullptr;
     if (success == nullptr || success->route_id.value != route.id.value ||
         !launcher_pidfd.valid()) {
+        std::cerr << "authority scoped relay launch stage=response_decode decoded="
+                  << relay_reply.has_value() << " success=" << (success != nullptr) << " error="
+                  << (relay_reply.has_value() ? -1 : std::to_underlying(relay_reply.error()))
+                  << '\n';
         return std::nullopt;
     }
     return ScopedRelaySession{
         .input_write = std::move(input_write),
         .output_read = std::move(output_read),
         .launcher_pidfd = std::move(launcher_pidfd),
+        .scope_id = success->scope_id,
     };
 }
 
@@ -2932,6 +3001,7 @@ struct ScopedRelaySession final {
                                                  ScopedRelaySession &relay, const int dispatched)
     -> bool {
     relay.input_write.reset();
+    const auto *const close_request = std::get_if<privilege::CloseRequest>(&close.payload);
     pollfd launcher_exited{.fd = relay.launcher_pidfd.get(), .events = POLLIN, .revents = 0};
     const bool exited = ::poll(&launcher_exited, 1, 3000) == 1 &&
                         (static_cast<unsigned int>(launcher_exited.revents) &
@@ -2942,20 +3012,82 @@ struct ScopedRelaySession final {
             ? privilege::decode_broker_route_response(*closed, privilege::BrokerOperation::close)
             : privilege::Result<privilege::BrokerRouteReply>{
                   std::unexpected{privilege::Error::unavailable}};
+    const auto *const closed_lease =
+        close_reply.has_value() ? std::get_if<privilege::BrokerRouteLeaseInfo>(&*close_reply)
+                                : nullptr;
+    const bool close_valid = close.operation == privilege::BrokerOperation::close &&
+                             close_request != nullptr && closed_lease != nullptr &&
+                             closed_lease->route_id.value == close_request->route_id.value &&
+                             closed_lease->remaining_lifetime == std::chrono::nanoseconds{};
     pollfd output_event{.fd = relay.output_read.get(), .events = POLLIN, .revents = 0};
     const bool output_ready =
-        close_reply.has_value() && ::poll(&output_event, 1, 3000) == 1 &&
+        close_valid && ::poll(&output_event, 1, 3000) == 1 &&
         (static_cast<unsigned int>(output_event.revents) &
          (static_cast<unsigned int>(POLLIN) | static_cast<unsigned int>(POLLHUP))) != 0U;
     char unexpected_output{};
     const bool output_closed =
         output_ready && ::read(relay.output_read.get(), &unexpected_output, 1U) == 0;
-    if (!exited || !close_reply.has_value() || !output_closed) {
-        std::cerr << "authority root relay eof exited=" << exited
-                  << " closed=" << close_reply.has_value() << " output_closed=" << output_closed
+    if (!exited || !close_valid || !output_closed) {
+        std::cerr << "authority root relay eof exited=" << exited << " closed=" << close_valid
+                  << " output_closed=" << output_closed << '\n';
+    }
+    return exited && output_closed && close_valid;
+}
+
+[[nodiscard]] auto release_scoped_relay_and_close(const char *const socket_path,
+                                                  const privilege::Request &close,
+                                                  const ScopedRelaySession &relay,
+                                                  const int dispatched) -> bool {
+    constexpr char release{'R'};
+    const auto released = ::write(relay.input_write.get(), &release, 1U);
+    const int release_errno = released == 1 ? 0 : errno;
+    if (released != 1) {
+        std::cerr << "authority scoped relay release stage=write count=" << released
+                  << " errno=" << release_errno << '\n';
+        return false;
+    }
+    pollfd output_ready{.fd = relay.output_read.get(), .events = POLLIN, .revents = 0};
+    const int output_polled = ::poll(&output_ready, 1, 3000);
+    const int output_poll_errno = output_polled < 0 ? errno : 0;
+    if (output_polled != 1 || (static_cast<unsigned int>(output_ready.revents) &
+                               static_cast<unsigned int>(POLLIN)) == 0U) {
+        std::cerr << "authority scoped relay release stage=output_poll result=" << output_polled
+                  << " revents=" << output_ready.revents << " errno=" << output_poll_errno << '\n';
+        return false;
+    }
+    std::array<char, 160> relay_output{};
+    const auto output_count =
+        ::read(relay.output_read.get(), relay_output.data(), relay_output.size());
+    const int output_read_errno = output_count < 0 ? errno : 0;
+    if (output_count <= 0) {
+        std::cerr << "authority scoped relay release stage=output_read count=" << output_count
+                  << " errno=" << output_read_errno << '\n';
+        return false;
+    }
+    const std::string_view output_text{relay_output.data(), static_cast<std::size_t>(output_count)};
+    pollfd launcher_exited{.fd = relay.launcher_pidfd.get(), .events = POLLIN, .revents = 0};
+    const int launcher_polled = ::poll(&launcher_exited, 1, 3000);
+    const int launcher_poll_errno = launcher_polled < 0 ? errno : 0;
+    const bool exited =
+        launcher_polled == 1 && (static_cast<unsigned int>(launcher_exited.revents) &
+                                 static_cast<unsigned int>(POLLIN)) != 0U;
+    const auto closed = rpc_exchange(socket_path, close, dispatched);
+    const auto close_reply =
+        closed.has_value()
+            ? privilege::decode_broker_route_response(*closed, privilege::BrokerOperation::close)
+            : privilege::Result<privilege::BrokerRouteReply>{
+                  std::unexpected{privilege::Error::unavailable}};
+    const bool output_valid = output_text.starts_with("relay /omarchy-privilege/s-");
+    const bool close_valid = close_reply.has_value();
+    if (!output_valid || !exited || !close_valid) {
+        std::cerr << "authority scoped relay release output=" << output_valid
+                  << " pidfd_exited=" << exited << " pidfd_poll=" << launcher_polled
+                  << " pidfd_revents=" << launcher_exited.revents
+                  << " pidfd_errno=" << launcher_poll_errno << " close=" << close_valid
+                  << " close_error=" << (close_valid ? -1 : static_cast<int>(close_reply.error()))
                   << '\n';
     }
-    return exited && output_closed && close_reply.has_value();
+    return output_valid && exited && close_valid;
 }
 
 [[nodiscard]] auto scoped_relay_client(const char *const socket_path, const privilege::Route &route,
@@ -3021,39 +3153,7 @@ struct ScopedRelaySession final {
     if (completion == ScopedRelayCompletion::production_eof) {
         return close_production_relay_on_eof(socket_path, close, *relay, dispatched);
     }
-    constexpr char release{'R'};
-    if (::write(relay->input_write.get(), &release, 1U) != 1) {
-        return false;
-    }
-    pollfd output_ready{.fd = relay->output_read.get(), .events = POLLIN, .revents = 0};
-    if (::poll(&output_ready, 1, 3000) != 1 || (static_cast<unsigned int>(output_ready.revents) &
-                                                static_cast<unsigned int>(POLLIN)) == 0U) {
-        return false;
-    }
-    std::array<char, 160> relay_output{};
-    const auto output_count =
-        ::read(relay->output_read.get(), relay_output.data(), relay_output.size());
-    const std::string_view output_text{
-        relay_output.data(), output_count > 0 ? static_cast<std::size_t>(output_count) : 0U};
-    pollfd launcher_exited{.fd = relay->launcher_pidfd.get(), .events = POLLIN, .revents = 0};
-    const bool exited = ::poll(&launcher_exited, 1, 3000) == 1 &&
-                        (static_cast<unsigned int>(launcher_exited.revents) &
-                         static_cast<unsigned int>(POLLIN)) != 0U;
-    const auto closed = rpc_exchange(socket_path, close, dispatched);
-    const auto close_reply =
-        closed.has_value()
-            ? privilege::decode_broker_route_response(*closed, privilege::BrokerOperation::close)
-            : privilege::Result<privilege::BrokerRouteReply>{
-                  std::unexpected{privilege::Error::unavailable}};
-    const bool output_valid = output_text.starts_with("relay /omarchy-privilege/s-");
-    const bool close_valid = close_reply.has_value();
-    if (!output_valid || !exited || !close_valid) {
-        std::cerr << "authority scoped relay release output=" << output_valid
-                  << " pidfd_exited=" << exited << " close=" << close_valid
-                  << " close_error=" << (close_valid ? -1 : static_cast<int>(close_reply.error()))
-                  << '\n';
-    }
-    return output_valid && exited && close_valid;
+    return release_scoped_relay_and_close(socket_path, close, *relay, dispatched);
 }
 
 [[nodiscard]] auto rpc_fixture_directory(const char *const directory,
@@ -3279,6 +3379,123 @@ struct ScopedRelayRun final {
         pollfd ready{.fd = dispatched, .events = POLLIN, .revents = 0};
         const int polled = ::poll(&ready, 1U, 100);
         if (polled < 0 && errno != EINTR) {
+            std::cerr << "authority scoped relay dispatch stage=poll_error errno=" << errno << '\n';
+            return false;
+        }
+        if (polled == 0) {
+            continue;
+        }
+        if ((static_cast<unsigned int>(ready.revents) & static_cast<unsigned int>(POLLIN)) == 0U) {
+            std::cerr << "authority scoped relay dispatch stage=non_input result=" << polled
+                      << " revents=" << ready.revents << '\n';
+            return false;
+        }
+        char marker{};
+        const auto read_count = ::read(dispatched, &marker, 1U);
+        const int read_errno = read_count == 1 ? 0 : errno;
+        if (read_count != 1 || marker != 'S') {
+            std::cerr << "authority scoped relay dispatch stage=marker count=" << read_count
+                      << " marker=" << static_cast<int>(marker) << " errno=" << read_errno << '\n';
+            return false;
+        }
+        const bool served = serve_next_rpc(server);
+        if (!served) {
+            std::cerr << "authority scoped relay dispatch stage=serve_request\n";
+        }
+        return served;
+    }
+    std::cerr << "authority scoped relay dispatch stage=timeout\n";
+    return false;
+}
+
+[[nodiscard]] auto serve_target_admission_relay_request(privilege::BrokerStatusServer &server)
+    -> bool {
+    constexpr unsigned int maximum_accepted_clients{64U};
+    constexpr auto peer_probe_lifetime = std::chrono::milliseconds{100};
+    constexpr auto peer_probe_interval = std::chrono::milliseconds{1};
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{5};
+    unsigned int accepted_count{};
+    unsigned int clean_disconnect_count{};
+
+    const auto wait_for_peer =
+        [&](const std::chrono::steady_clock::time_point peer_deadline) -> std::optional<bool> {
+        while (std::chrono::steady_clock::now() < peer_deadline) {
+            const auto discarded = server.discard_clean_disconnect();
+            if (!discarded.has_value()) {
+                std::cerr << "authority target admission dispatch=clean_disconnect_error accepted="
+                          << accepted_count << " error=" << std::to_underlying(discarded.error())
+                          << '\n';
+                return std::nullopt;
+            }
+            if (discarded->has_value()) {
+                return *discarded;
+            }
+            std::this_thread::sleep_for(peer_probe_interval);
+        }
+        std::cerr << "authority target admission dispatch=pending_peer_timeout accepted="
+                  << accepted_count << " clean_disconnects=" << clean_disconnect_count << '\n';
+        return std::nullopt;
+    };
+
+    const auto serve_packet = [&] -> bool {
+        const auto handled = server.serve_request();
+        if (handled.has_value()) {
+            return true;
+        }
+        std::cerr << "authority target admission dispatch=non_clean_client_error accepted="
+                  << accepted_count << " clean_disconnects=" << clean_disconnect_count
+                  << " error=" << std::to_underlying(handled.error())
+                  << " still_open=" << server.has_client() << '\n';
+        return false;
+    };
+
+    if (server.has_client()) {
+        const auto existing_deadline =
+            std::min(deadline, std::chrono::steady_clock::now() + peer_probe_lifetime);
+        const auto existing = wait_for_peer(existing_deadline);
+        if (!existing.has_value()) {
+            return false;
+        }
+        if (*existing) {
+            ++clean_disconnect_count;
+        } else {
+            return serve_packet();
+        }
+    }
+
+    while (accepted_count < maximum_accepted_clients &&
+           std::chrono::steady_clock::now() < deadline) {
+        const auto accepted = server.accept_client_for(std::chrono::milliseconds{10});
+        if (!accepted.has_value()) {
+            continue;
+        }
+        ++accepted_count;
+
+        const auto peer_deadline =
+            std::min(deadline, std::chrono::steady_clock::now() + peer_probe_lifetime);
+        const auto disconnected = wait_for_peer(peer_deadline);
+        if (!disconnected.has_value()) {
+            return false;
+        }
+        if (*disconnected) {
+            ++clean_disconnect_count;
+            continue;
+        }
+        return serve_packet();
+    }
+    std::cerr << "authority target admission dispatch=accept_limit accepted=" << accepted_count
+              << " clean_disconnects=" << clean_disconnect_count
+              << " maximum=" << maximum_accepted_clients << '\n';
+    return false;
+}
+
+[[nodiscard]] auto serve_target_admission_relay_dispatch(privilege::BrokerStatusServer &server,
+                                                         const int dispatched) -> bool {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{5};
+    while (std::chrono::steady_clock::now() < deadline) {
+        pollfd ready{.fd = dispatched, .events = POLLIN, .revents = 0};
+        const int polled = ::poll(&ready, 1U, 100);
+        if (polled < 0 && errno != EINTR) {
             return false;
         }
         if (polled == 0) {
@@ -3288,8 +3505,10 @@ struct ScopedRelayRun final {
             return false;
         }
         char marker{};
-        return ::read(dispatched, &marker, 1U) == 1 && marker == 'S' && serve_next_rpc(server);
+        return ::read(dispatched, &marker, 1U) == 1 && marker == 'S' &&
+               serve_target_admission_relay_request(server);
     }
+    std::cerr << "authority target admission dispatch=marker_timeout\n";
     return false;
 }
 
@@ -3321,8 +3540,8 @@ run_scoped_relay_case(privilege::BrokerStatusServer &server, const char *const s
     } else {
         completed = launched && serve_scoped_relay_dispatch(server, dispatch_read.get());
     }
-    const ChildExit exit =
-        completed ? wait_for_child_exit(child, std::chrono::seconds{4}) : ChildExit{};
+    const auto child_wait = completed ? std::chrono::seconds{4} : std::chrono::milliseconds{100};
+    const ChildExit exit = wait_for_child_exit(child, child_wait);
     if (!exit.reaped) {
         terminate_unreaped_child(child, label);
     }
@@ -3337,6 +3556,582 @@ run_scoped_relay_case(privilege::BrokerStatusServer &server, const char *const s
         .completed = completed,
         .child_succeeded = exit.succeeded,
     };
+}
+
+[[nodiscard]] auto process_start_identity(const privilege::ProcessId pid)
+    -> std::optional<privilege::ProcessStartIdentity> {
+    if (pid <= 0) {
+        return std::nullopt;
+    }
+    std::ifstream input{"/proc/" + std::to_string(pid) + "/stat"};
+    std::string stat_line;
+    if (!std::getline(input, stat_line) || stat_line.size() > 16'384U) {
+        return std::nullopt;
+    }
+    const auto executable_end = stat_line.rfind(')');
+    if (executable_end == std::string::npos || executable_end + 2U >= stat_line.size()) {
+        return std::nullopt;
+    }
+    std::string_view fields{stat_line};
+    fields.remove_prefix(executable_end + 2U);
+    for (unsigned int field{3U}; field < 22U; ++field) {
+        const auto separator = fields.find(' ');
+        if (separator == std::string_view::npos) {
+            return std::nullopt;
+        }
+        fields.remove_prefix(separator + 1U);
+    }
+    const auto separator = fields.find(' ');
+    const std::string_view start_text = fields.substr(0U, separator);
+    privilege::ProcessStartIdentity start{};
+    const auto [end, error] =
+        std::from_chars(start_text.data(), start_text.data() + start_text.size(), start);
+    if (error != std::errc{} || end != start_text.data() + start_text.size() || start == 0U) {
+        return std::nullopt;
+    }
+    return start;
+}
+
+[[nodiscard]] auto scoped_relay_process(const privilege::RequestId &scope_id)
+    -> std::optional<privilege::ProcessIdentity> {
+    const std::filesystem::path processes =
+        "/sys/fs/cgroup/omarchy-privilege/s-" + hex(scope_id) + "/cgroup.procs";
+    std::ifstream input{processes};
+    std::string process_text;
+    if (!std::getline(input, process_text) || process_text.empty()) {
+        return std::nullopt;
+    }
+    privilege::ProcessId pid{};
+    const auto [end, error] =
+        std::from_chars(process_text.data(), process_text.data() + process_text.size(), pid);
+    if (error != std::errc{} || end != process_text.data() + process_text.size() || pid <= 0) {
+        return std::nullopt;
+    }
+    struct stat metadata{};
+    if (::stat(("/proc/" + std::to_string(pid)).c_str(), &metadata) != 0 ||
+        metadata.st_uid != 1000U) {
+        return std::nullopt;
+    }
+    const auto start = process_start_identity(pid);
+    return start.has_value() ? std::optional<privilege::ProcessIdentity>{{
+                                   .uid = 1000U,
+                                   .pid = pid,
+                                   .start_identity = *start,
+                               }}
+                             : std::nullopt;
+}
+
+[[nodiscard]] auto random_nonce() -> std::optional<privilege::Nonce> {
+    privilege::Nonce nonce;
+    const auto count = ::getrandom(nonce.value.data(), nonce.value.size(), 0U);
+    return std::cmp_equal(count, nonce.value.size()) ? std::optional<privilege::Nonce>{nonce}
+                                                     : std::nullopt;
+}
+
+[[nodiscard]] auto scoped_relay_exited(const Descriptor &launcher_pidfd) -> bool {
+    pollfd event{.fd = launcher_pidfd.get(), .events = POLLIN, .revents = 0};
+    return ::poll(&event, 1U, 0) == 1 &&
+           (static_cast<unsigned int>(event.revents) & static_cast<unsigned int>(POLLIN)) != 0U;
+}
+
+[[nodiscard]] auto scoped_relay_pidfd(const privilege::ProcessId pid) -> Descriptor {
+    if (pid <= 0) {
+        return Descriptor{};
+    }
+    const auto descriptor = ::syscall(SYS_pidfd_open, pid, 0U);
+    return descriptor >= 0 && descriptor <= INT_MAX ? Descriptor{static_cast<int>(descriptor)}
+                                                    : Descriptor{};
+}
+
+struct LiveScopedRelay final {
+    privilege::ProcessIdentity process;
+    Descriptor pidfd;
+};
+
+[[nodiscard]] auto live_scoped_relay(const privilege::RequestId &scope_id)
+    -> std::optional<LiveScopedRelay> {
+    const auto process = scoped_relay_process(scope_id);
+    if (!process.has_value()) {
+        return std::nullopt;
+    }
+    Descriptor pidfd = scoped_relay_pidfd(process->pid);
+    if (!pidfd.valid()) {
+        return std::nullopt;
+    }
+    return LiveScopedRelay{.process = *process, .pidfd = std::move(pidfd)};
+}
+
+[[nodiscard]] auto target_admission_probe_relay_client(const char *const socket_path,
+                                                       const privilege::Route &route,
+                                                       const std::chrono::nanoseconds lifetime,
+                                                       const int command, const int response,
+                                                       const int dispatched) -> bool {
+    const group *const wheel = ::getgrnam("wheel");
+    if (wheel == nullptr || ::setgid(wheel->gr_gid) != 0 || ::setuid(1000U) != 0) {
+        return false;
+    }
+    const privilege::Request open{
+        .operation = privilege::BrokerOperation::open,
+        .payload =
+            privilege::OpenRequest{
+                .route_id = route.id,
+                .requested_lifetime = lifetime,
+                .selected_key = route.selected_key,
+            },
+    };
+    const privilege::Request close{
+        .operation = privilege::BrokerOperation::close,
+        .payload = privilege::CloseRequest{.route_id = route.id},
+    };
+    const auto opened = rpc_exchange(socket_path, open, dispatched);
+    const auto open_reply =
+        opened.has_value()
+            ? privilege::decode_broker_route_response(*opened, privilege::BrokerOperation::open)
+            : privilege::Result<privilege::BrokerRouteReply>{
+                  std::unexpected{privilege::Error::unavailable}};
+    const auto *const lease = open_reply.has_value()
+                                  ? std::get_if<privilege::BrokerRouteLeaseInfo>(&*open_reply)
+                                  : nullptr;
+    if (lease == nullptr || lease->route_id.value != route.id.value) {
+        return false;
+    }
+    auto relay = launch_scoped_relay(socket_path, route, dispatched);
+    if (!relay.has_value() ||
+        !write_bytes(response, std::span<const std::byte>{relay->scope_id.value})) {
+        return false;
+    }
+    bool exchanged = true;
+    while (true) {
+        const auto request = read_relay_frame(command);
+        if (!request.has_value()) {
+            break;
+        }
+        constexpr char sent{'S'};
+        if (!write_relay_frame(relay->input_write.get(), *request) ||
+            ::write(dispatched, &sent, 1U) != 1) {
+            std::cerr << "authority target admission relay write=failed\n";
+            exchanged = false;
+            break;
+        }
+        const auto relay_response = read_relay_frame(relay->output_read.get());
+        if (!relay_response.has_value() || !write_relay_frame(response, *relay_response)) {
+            std::cerr << "authority target admission relay response="
+                      << (relay_response.has_value() ? "forward_failed" : "missing")
+                      << " launcher_exited=" << scoped_relay_exited(relay->launcher_pidfd) << '\n';
+            exchanged = false;
+            break;
+        }
+    }
+    return exchanged && close_production_relay_on_eof(socket_path, close, *relay, dispatched);
+}
+
+class TargetAdmissionProbePump final {
+  public:
+    TargetAdmissionProbePump(Descriptor command_write, Descriptor response_read,
+                             Descriptor dispatch_read, const int child,
+                             privilege::RequestId scope_id) noexcept
+        : command_write_{std::move(command_write)}, response_read_{std::move(response_read)},
+          dispatch_read_{std::move(dispatch_read)}, child_{child}, scope_id_{scope_id} {}
+
+    TargetAdmissionProbePump(const TargetAdmissionProbePump &) = delete;
+    auto operator=(const TargetAdmissionProbePump &) -> TargetAdmissionProbePump & = delete;
+    TargetAdmissionProbePump(TargetAdmissionProbePump &&) noexcept = default;
+    auto operator=(TargetAdmissionProbePump &&) noexcept -> TargetAdmissionProbePump & = default;
+    ~TargetAdmissionProbePump() = default;
+
+    [[nodiscard]] static auto start(privilege::BrokerStatusServer &server, const char *socket_path,
+                                    const privilege::Route &route)
+        -> std::optional<TargetAdmissionProbePump>;
+    [[nodiscard]] auto exchange(privilege::BrokerStatusServer &server, privilege::ByteView request)
+        -> std::optional<privilege::Bytes>;
+    [[nodiscard]] auto finish(privilege::BrokerStatusServer &server) -> bool;
+    [[nodiscard]] auto scope_id() const noexcept -> const privilege::RequestId & {
+        return scope_id_;
+    }
+
+  private:
+    Descriptor command_write_;
+    Descriptor response_read_;
+    Descriptor dispatch_read_;
+    int child_{};
+    privilege::RequestId scope_id_;
+};
+
+auto TargetAdmissionProbePump::start(privilege::BrokerStatusServer &server, const char *socket_path,
+                                     const privilege::Route &route)
+    -> std::optional<TargetAdmissionProbePump> {
+    std::array<int, 2> command{-1, -1};
+    std::array<int, 2> response{-1, -1};
+    std::array<int, 2> dispatched{-1, -1};
+    if (::pipe2(command.data(), O_CLOEXEC) != 0 || ::pipe2(response.data(), O_CLOEXEC) != 0 ||
+        ::pipe2(dispatched.data(), O_CLOEXEC) != 0) {
+        close_descriptors(command);
+        close_descriptors(response);
+        close_descriptors(dispatched);
+        return std::nullopt;
+    }
+    Descriptor command_read{command[0]};
+    Descriptor command_write{command[1]};
+    Descriptor response_read{response[0]};
+    Descriptor response_write{response[1]};
+    Descriptor dispatch_read{dispatched[0]};
+    Descriptor dispatch_write{dispatched[1]};
+    const int child = ::fork();
+    if (child == 0) {
+        command_write.reset();
+        response_read.reset();
+        dispatch_read.reset();
+        _exit(target_admission_probe_relay_client(socket_path, route, std::chrono::seconds{30},
+                                                  command_read.get(), response_write.get(),
+                                                  dispatch_write.get())
+                  ? 0
+                  : 1);
+    }
+    command_read.reset();
+    response_write.reset();
+    dispatch_write.reset();
+    if (child <= 0 || !serve_scoped_relay_dispatch(server, dispatch_read.get()) ||
+        !serve_scoped_relay_dispatch(server, dispatch_read.get())) {
+        if (child > 0) {
+            terminate_unreaped_child(child, "authority target admission probe startup");
+        }
+        return std::nullopt;
+    }
+    privilege::RequestId scope_id;
+    if (!read_exact(response_read.get(), scope_id.value.data(), scope_id.value.size())) {
+        command_write.reset();
+        (void)serve_scoped_relay_dispatch(server, dispatch_read.get());
+        terminate_unreaped_child(child, "authority target admission probe scope");
+        return std::nullopt;
+    }
+    return TargetAdmissionProbePump{std::move(command_write), std::move(response_read),
+                                    std::move(dispatch_read), child, scope_id};
+}
+
+auto TargetAdmissionProbePump::exchange(privilege::BrokerStatusServer &server,
+                                        const privilege::ByteView request)
+    -> std::optional<privilege::Bytes> {
+    if (!write_relay_frame(command_write_.get(), request) ||
+        !serve_target_admission_relay_dispatch(server, dispatch_read_.get())) {
+        return std::nullopt;
+    }
+    return read_relay_frame(response_read_.get());
+}
+
+auto TargetAdmissionProbePump::finish(privilege::BrokerStatusServer &server) -> bool {
+    command_write_.reset();
+    const bool closed = serve_scoped_relay_dispatch(server, dispatch_read_.get());
+    const ChildExit exit = wait_for_child_exit(child_, std::chrono::seconds{4});
+    if (!exit.reaped) {
+        terminate_unreaped_child(child_, "authority target admission probe relay client");
+    }
+    child_ = -1;
+    return closed && exit.succeeded;
+}
+
+[[nodiscard]] auto finish_target_admission_probe_failure(TargetAdmissionProbePump &pump,
+                                                         privilege::BrokerStatusServer &server,
+                                                         const std::string_view stage) -> bool {
+    std::cerr << "authority target admission stage=" << stage << '\n';
+    (void)pump.finish(server);
+    return false;
+}
+
+void log_target_admission_probe_finish(const bool verified, const bool finished) {
+    if (!verified || !finished) {
+        std::cerr << "authority target admission stage=finish verified=" << verified
+                  << " finished=" << finished << '\n';
+    }
+}
+
+[[nodiscard]] auto target_admission_probe_preflight(TargetAdmissionProbePump &pump,
+                                                    privilege::BrokerStatusServer &server,
+                                                    const privilege::Route &route,
+                                                    const privilege::Invocation &invocation)
+    -> std::optional<privilege::OriginRelayPreflightSuccess> {
+    const auto digest = privilege::invocation_digest(invocation);
+    if (!digest.has_value()) {
+        return std::nullopt;
+    }
+    const privilege::BrokerPacketMetadata metadata{};
+    const auto activate_request = privilege::encode_origin_relay_request(
+        privilege::OriginRelayRequest{privilege::OriginRelayActivateRequest{.route_id = route.id}});
+    if (!activate_request.has_value()) {
+        return std::nullopt;
+    }
+    const auto activate_response = pump.exchange(server, *activate_request);
+    if (!activate_response.has_value()) {
+        return std::nullopt;
+    }
+    const auto activated = privilege::decode_origin_relay_response(*activate_response, metadata);
+    if (!activated.has_value()) {
+        return std::nullopt;
+    }
+    const auto *const activation = std::get_if<privilege::OriginRelayActivateSuccess>(&*activated);
+    if (activation == nullptr || activation->route_id.value != route.id.value) {
+        return std::nullopt;
+    }
+    const privilege::RequestId request_id = random_id();
+    const auto preflight_request = privilege::encode_origin_relay_request(
+        privilege::OriginRelayRequest{privilege::OriginRelayPreflightRequest{
+            .request_id = request_id,
+            .invocation_digest = *digest,
+        }});
+    if (!preflight_request.has_value()) {
+        return std::nullopt;
+    }
+    const auto preflight_response = pump.exchange(server, *preflight_request);
+    if (!preflight_response.has_value()) {
+        return std::nullopt;
+    }
+    const auto preflight_reply =
+        privilege::decode_origin_relay_response(*preflight_response, metadata);
+    if (!preflight_reply.has_value()) {
+        return std::nullopt;
+    }
+    const auto *const preflight =
+        std::get_if<privilege::OriginRelayPreflightSuccess>(&*preflight_reply);
+    if (preflight == nullptr || preflight->request_id.value != request_id.value ||
+        preflight->route_id.value != route.id.value) {
+        return std::nullopt;
+    }
+    return *preflight;
+}
+
+[[nodiscard]] auto target_admission_preflight_ready(TargetAdmissionProbePump &pump,
+                                                    privilege::BrokerStatusServer &server,
+                                                    const privilege::Route &route,
+                                                    const privilege::Invocation &invocation,
+                                                    const Descriptor &relay_pidfd)
+    -> std::optional<privilege::OriginRelayPreflightSuccess> {
+    auto preflight = target_admission_probe_preflight(pump, server, route, invocation);
+    if (!preflight.has_value()) {
+        std::cerr << "authority target admission stage=preflight\n";
+        return std::nullopt;
+    }
+    if (scoped_relay_exited(relay_pidfd)) {
+        std::cerr << "authority target admission stage=relay_post_preflight_dead\n";
+        return std::nullopt;
+    }
+    return preflight;
+}
+
+[[nodiscard]] auto
+retire_target_admission_probe(TargetAdmissionProbePump &pump, privilege::BrokerStatusServer &server,
+                              const privilege::TargetExchangePacketMetadata &metadata,
+                              const privilege::RouteEnrollment &enrollment,
+                              const privilege::SignedChallengeV2 &prepared,
+                              const privilege::StatusHelperCrypto &crypto) -> bool {
+    const auto approval = privilege::approval_record_v2_for_challenge(prepared.challenge);
+    if (!approval.has_value()) {
+        return false;
+    }
+    const auto cancel_request = privilege::encode_target_exchange_wire_request(
+        privilege::TargetExchangeWireRequest{privilege::TargetCancelWireRequest{
+            .request_id = prepared.challenge.request_id,
+        }});
+    if (!cancel_request.has_value()) {
+        return false;
+    }
+    const auto cancel_response = pump.exchange(server, *cancel_request);
+    if (!cancel_response.has_value()) {
+        return false;
+    }
+    const auto decoded = privilege::decode_target_exchange_wire_response(
+        *cancel_response, metadata, privilege::TargetExchangeOperation::cancel);
+    const auto *const cancelled =
+        decoded.has_value() ? std::get_if<privilege::TargetCancelWireSuccess>(&*decoded) : nullptr;
+    return cancelled != nullptr &&
+           cancelled->result.state.operation == privilege::TargetExchangeOperation::cancel &&
+           cancelled->result.state.outcome.request_id.value ==
+               prepared.challenge.request_id.value &&
+           cancelled->result.state.outcome.route_id.value == prepared.challenge.route_id.value &&
+           cancelled->result.state.outcome.target_nonce.value ==
+               prepared.challenge.target_nonce.value &&
+           cancelled->result.state.outcome.challenge_digest.value ==
+               approval->challenge_digest.value &&
+           std::holds_alternative<privilege::NotStarted>(cancelled->result.state.outcome.outcome) &&
+           crypto.verify_target_result(cancelled->result, enrollment.target_broker).has_value();
+}
+
+[[nodiscard]] auto cancel_and_retire_target_admission_probe(
+    TargetAdmissionProbePump &pump, privilege::BrokerStatusServer &server,
+    const privilege::TargetExchangePacketMetadata &metadata,
+    const privilege::RouteEnrollment &enrollment, const privilege::SignedChallengeV2 &prepared,
+    const privilege::StatusHelperCrypto &crypto) -> bool {
+    if (!retire_target_admission_probe(pump, server, metadata, enrollment, prepared, crypto)) {
+        std::cerr << "authority target admission stage=cancel\n";
+        (void)pump.finish(server);
+        return false;
+    }
+    if (!pump.finish(server)) {
+        std::cerr << "authority target admission stage=relay_close\n";
+        return false;
+    }
+    const bool retired = server.tick().has_value();
+    if (!retired) {
+        std::cerr << "authority target admission stage=retire\n";
+    }
+    return retired;
+}
+
+[[nodiscard]] auto target_admission_probe_response(
+    const privilege::Result<privilege::TargetExchangeWireResponse> &probed,
+    const privilege::RequestId &request_id, const privilege::RouteId &route_id,
+    const privilege::Nonce &seat_nonce) -> const privilege::SignedTargetAdmissionProbe * {
+    const auto *const proof =
+        probed.has_value() ? std::get_if<privilege::TargetAdmissionProbeWireSuccess>(&*probed)
+                           : nullptr;
+    if (proof != nullptr && proof->proof.probe.request_id.value == request_id.value &&
+        proof->proof.probe.route_id.value == route_id.value &&
+        proof->proof.probe.seat_nonce.value == seat_nonce.value &&
+        !proof->proof.signature.empty()) {
+        return &proof->proof;
+    }
+    const auto *const refusal =
+        probed.has_value() ? std::get_if<privilege::TargetExchangeWireRefusal>(&*probed) : nullptr;
+    const int error = refusal != nullptr
+                          ? std::to_underlying(refusal->error)
+                          : (probed.has_value() ? -1 : std::to_underlying(probed.error()));
+    std::cerr << "authority target admission probe result decoded=" << probed.has_value()
+              << " refused=" << (refusal != nullptr) << " error=" << error << '\n';
+    return nullptr;
+}
+
+[[nodiscard]] auto target_admission_probe_live_scoped(privilege::BrokerStatusServer &server,
+                                                      const char *const socket_path,
+                                                      const privilege::RootPolicy &policy,
+                                                      const privilege::Route &route) -> bool {
+    auto pump = TargetAdmissionProbePump::start(server, socket_path, route);
+    if (!pump.has_value()) {
+        std::cerr << "authority target admission stage=pump_start\n";
+        return false;
+    }
+    auto relay = live_scoped_relay(pump->scope_id());
+    const auto requester_identity = admission_broker_identity();
+    const auto invocation = invocation_for(random_id());
+    if (!relay.has_value() || !requester_identity.has_value() || !invocation.has_value()) {
+        return finish_target_admission_probe_failure(*pump, server, "preflight_inputs");
+    }
+    const privilege::TargetExchangePacketMetadata target_metadata{};
+    const auto preflight =
+        target_admission_preflight_ready(*pump, server, route, *invocation, relay->pidfd);
+    if (!preflight.has_value()) {
+        return finish_target_admission_probe_failure(*pump, server, "preflight_sequence");
+    }
+    // This root-lab signer represents the remote requester broker response. The target still
+    // checks the enrolled requester signature and the live scoped relay's kernel identity.
+    const auto attestation = privilege::sign_origin_attestation(
+        policy, {
+                    .attestation =
+                        {
+                            .route_id = preflight->route_id,
+                            .request_id = preflight->request_id,
+                            .target_nonce = preflight->target_nonce,
+                            .requester_caller = relay->process,
+                            .invocation_digest = preflight->invocation_digest,
+                            .requester_broker = *requester_identity,
+                            .signature = {},
+                        },
+                    .private_key = broker_private_key_path,
+                });
+    if (!attestation.has_value()) {
+        return finish_target_admission_probe_failure(*pump, server, "origin_attestation");
+    }
+    const auto origin_record = privilege::encode_origin_attestation_record(*attestation);
+    if (!origin_record.has_value()) {
+        return finish_target_admission_probe_failure(*pump, server, "origin_record");
+    }
+    const auto prepare_request = privilege::encode_target_exchange_wire_request(
+        privilege::TargetExchangeWireRequest{privilege::TargetPrepareWireRequest{
+            .invocation = *invocation,
+            .attestation = *attestation,
+            .origin_record = *origin_record,
+            .origin_signature = attestation->signature,
+        }});
+    if (!prepare_request.has_value()) {
+        return finish_target_admission_probe_failure(*pump, server, "prepare_encode");
+    }
+    const auto prepare_response = pump->exchange(server, *prepare_request);
+    if (!prepare_response.has_value()) {
+        return finish_target_admission_probe_failure(*pump, server, "prepare_exchange");
+    }
+    const auto prepared = privilege::decode_target_exchange_wire_response(
+        *prepare_response, target_metadata, privilege::TargetExchangeOperation::prepare);
+    const auto *const challenge = prepared.has_value()
+                                      ? std::get_if<privilege::TargetPrepareWireSuccess>(&*prepared)
+                                      : nullptr;
+    if (challenge == nullptr ||
+        challenge->challenge.challenge.request_id.value != preflight->request_id.value ||
+        challenge->challenge.challenge.route_id.value != route.id.value) {
+        return finish_target_admission_probe_failure(*pump, server, "prepare_decode");
+    }
+    const privilege::RouteEnrollment *const enrollment = policy.find_route(route.id);
+    const auto verified_challenge =
+        enrollment != nullptr &&
+                challenge->challenge.signer.pinned_key == enrollment->target_broker.pinned_key
+            ? privilege::verify_target_challenge_record_root_owned(enrollment->target_broker,
+                                                                   challenge->challenge.frame,
+                                                                   challenge->challenge.signature)
+            : privilege::Result<void>{std::unexpected{privilege::Error::denied}};
+    if (!verified_challenge.has_value()) {
+        return finish_target_admission_probe_failure(*pump, server, "prepare_signature");
+    }
+    const auto seat_nonce = random_nonce();
+    if (!seat_nonce.has_value()) {
+        return finish_target_admission_probe_failure(*pump, server, "seat_nonce");
+    }
+    const auto probe_request = privilege::encode_target_exchange_wire_request(
+        privilege::TargetExchangeWireRequest{privilege::TargetAdmissionProbeWireRequest{
+            .request_id = preflight->request_id,
+            .route_id = route.id,
+            .seat_nonce = *seat_nonce,
+        }});
+    if (!probe_request.has_value()) {
+        return finish_target_admission_probe_failure(*pump, server, "probe_encode");
+    }
+    const auto probe_response = pump->exchange(server, *probe_request);
+    if (!probe_response.has_value()) {
+        return finish_target_admission_probe_failure(*pump, server, "probe_exchange");
+    }
+    const auto probed = privilege::decode_target_exchange_wire_response(
+        *probe_response, target_metadata, privilege::TargetExchangeOperation::admission_probe);
+    const auto *const proof =
+        target_admission_probe_response(probed, preflight->request_id, route.id, *seat_nonce);
+    if (proof == nullptr) {
+        return finish_target_admission_probe_failure(*pump, server, "probe_decode");
+    }
+    if (proof->signer.pinned_key != enrollment->target_broker.pinned_key) {
+        return finish_target_admission_probe_failure(*pump, server, "probe_signer");
+    }
+    const auto approval =
+        privilege::approval_record_v2_for_challenge(challenge->challenge.challenge);
+    const auto challenge_wire_boot =
+        privilege::canonical_wire_boot_identity(policy.boot_identity());
+    if (!approval.has_value() || !challenge_wire_boot.has_value() ||
+        proof->probe.challenge_digest.value != approval->challenge_digest.value ||
+        proof->probe.target_boot_identity.value != policy.boot_identity().value ||
+        challenge->challenge.challenge.broker_boot_identity.value != challenge_wire_boot->value ||
+        proof->probe.remaining_lifetime <= std::chrono::nanoseconds{0} ||
+        proof->probe.remaining_lifetime > challenge->challenge.challenge.approval_deadline) {
+        return finish_target_admission_probe_failure(*pump, server, "probe_challenge");
+    }
+    const auto canonical_probe = privilege::encode_target_admission_probe_record(proof->probe);
+    const auto crypto =
+        privilege::StatusHelperCrypto::create({.signing_key = broker_private_key_path});
+    if (!canonical_probe.has_value() || proof->record != *canonical_probe || !crypto.has_value()) {
+        return finish_target_admission_probe_failure(*pump, server, "probe_canonical");
+    }
+    const bool relay_alive_before_cancel = !scoped_relay_exited(relay->pidfd);
+    const bool retired = cancel_and_retire_target_admission_probe(
+        *pump, server, target_metadata, *enrollment, challenge->challenge, **crypto);
+    const bool verified =
+        (*crypto)->verify_target_admission_probe(*proof, enrollment->target_broker).has_value();
+    if (!relay_alive_before_cancel) {
+        std::cerr << "authority target admission stage=relay_dead_before_cancel\n";
+    }
+    log_target_admission_probe_finish(verified, retired);
+    return relay_alive_before_cancel && retired && verified;
 }
 
 [[nodiscard]] auto serve_route_rpc_step(privilege::BrokerStatusServer &server,
@@ -4035,6 +4830,36 @@ public_key_drift_refused_at_admission(const privilege::BrokerSocketEndpoint &end
     return copied && !copy_error && proof.completed && proof.child_succeeded && restored;
 }
 
+[[nodiscard]] auto root_relay_artifact_target_admission_probe(privilege::BrokerStatusServer &server,
+                                                              const char *const socket_path,
+                                                              const privilege::RootPolicy &policy,
+                                                              const privilege::Route &route)
+    -> bool {
+    constexpr char launcher_path[]{"/usr/libexec/omarchy-privilege/privilege-scoped-relay"};
+    constexpr char candidate_path[] =
+        "/usr/libexec/omarchy-privilege/privilege-scoped-relay-candidate";
+    constexpr char backup_path[] =
+        "/usr/libexec/omarchy-privilege/privilege-scoped-relay-fixture-backup";
+    struct stat backup{};
+    const int backup_lookup = ::lstat(backup_path, &backup);
+    const int backup_errno = errno;
+    if (backup_lookup == 0 || backup_errno != ENOENT ||
+        std::rename(launcher_path, backup_path) != 0) {
+        return false;
+    }
+    std::error_code copy_error;
+    const bool copied = std::filesystem::copy_file(candidate_path, launcher_path,
+                                                   std::filesystem::copy_options::none, copy_error);
+    const bool proved = copied && !copy_error &&
+                        target_admission_probe_live_scoped(server, socket_path, policy, route);
+    const bool restored = std::rename(backup_path, launcher_path) == 0;
+    if (!proved || !restored) {
+        std::cerr << "authority root relay admission copied=" << copied
+                  << " copy_error=" << copy_error.value() << " restored=" << restored << '\n';
+    }
+    return proved && restored;
+}
+
 [[nodiscard]] auto
 broker_scoped_relay_rpc_matrix(const privilege::AuthorityInstance &instance,
                                const privilege::Route &route,
@@ -4044,10 +4869,14 @@ broker_scoped_relay_rpc_matrix(const privilege::AuthorityInstance &instance,
     constexpr char socket_directory[]{"/run/omarchy-privilege-broker"};
     constexpr char socket_path[]{"/run/omarchy-privilege-broker/broker.sock"};
     const std::array routes{route};
-    const auto policy = broker_policy(instance, routes, 2U);
+    const auto broker_identity = admission_broker_identity();
+    if (!broker_identity.has_value()) {
+        return false;
+    }
+    const auto policy = broker_policy(instance, routes, 2U, *broker_identity);
     const group *const wheel = ::getgrnam("wheel");
     if (!policy.has_value() || wheel == nullptr || !make_directory(outcomes_path) ||
-        !write_rpc_policy(policy_path, instance, routes, 2U, enrolled_broker())) {
+        !write_rpc_policy(policy_path, instance, routes, 2U, *broker_identity)) {
         return false;
     }
     const privilege::BrokerSocketEndpoint endpoint{
@@ -4067,6 +4896,7 @@ broker_scoped_relay_rpc_matrix(const privilege::AuthorityInstance &instance,
             .policy = policy_path,
             .outcomes = outcomes_path,
             .administrator_enrollment = administrator_enrollment,
+            .target_challenge_signing_key = broker_private_key_path,
         });
     if (!server.has_value()) {
         return false;
@@ -4091,9 +4921,46 @@ broker_scoped_relay_rpc_matrix(const privilege::AuthorityInstance &instance,
         expiry.child_succeeded && controller_rejects_invalid_capability_and_reaps_relay(route);
     const bool production_relay =
         invalid_capability_reaped && root_relay_artifact_launches(**server, socket_path, route);
-    (void)::alarm(0U);
-    (void)::unlink(policy_path);
     (*server).reset();
+    (void)::unlink(socket_path);
+    (void)::alarm(0U);
+    const int admission_child = ::fork();
+    if (admission_child == 0) {
+        auto admission_server = privilege::BrokerStatusServer::create_with_routes(
+            endpoint, *policy, instance,
+            {
+                .policy = policy_path,
+                .outcomes = outcomes_path,
+                .administrator_enrollment = administrator_enrollment,
+                .target_challenge_signing_key = broker_private_key_path,
+            });
+        const bool proved = admission_server.has_value() &&
+                            root_relay_artifact_target_admission_probe(**admission_server,
+                                                                       socket_path, *policy, route);
+        if (admission_server.has_value()) {
+            (*admission_server).reset();
+        }
+        (void)::unlink(socket_path);
+        _exit(proved ? 0 : 1);
+    }
+    const ChildExit admission_exit = wait_for_child_exit(admission_child, std::chrono::seconds{20});
+    if (admission_child > 0 && !admission_exit.reaped) {
+        terminate_unreaped_child(admission_child, "authority target admission probe");
+    }
+    constexpr char launcher_path[]{"/usr/libexec/omarchy-privilege/privilege-scoped-relay"};
+    constexpr char backup_path[]{
+        "/usr/libexec/omarchy-privilege/privilege-scoped-relay-fixture-backup",
+    };
+    struct stat backup{};
+    const int backup_lookup = ::lstat(backup_path, &backup);
+    const int backup_errno = errno;
+    const bool original_restored = backup_lookup == 0
+                                       ? S_ISREG(backup.st_mode) && backup.st_uid == 0U &&
+                                             ::rename(backup_path, launcher_path) == 0
+                                       : backup_errno == ENOENT;
+    const bool target_admission_probe = admission_exit.succeeded && original_restored;
+    (void)::unlink(socket_path);
+    (void)::unlink(policy_path);
     (void)::rmdir(socket_directory);
     return check(completed.completed && completed.child_succeeded,
                  "broker_scoped_relay_rpc_launches_after_ack") &&
@@ -4104,6 +4971,7 @@ broker_scoped_relay_rpc_matrix(const privilege::AuthorityInstance &instance,
            check(expiry.completed && expiry.child_succeeded,
                  "broker_scoped_relay_rpc_expiry_reaps_unclaimed_relay") &&
            check(production_relay, "broker_scoped_relay_rpc_root_artifact_launches") &&
+           check(target_admission_probe, "broker_target_admission_probe_live_scoped_precommit") &&
            check(invalid_capability_reaped,
                  "controller_invalid_capability_reaps_relay_before_return");
 }

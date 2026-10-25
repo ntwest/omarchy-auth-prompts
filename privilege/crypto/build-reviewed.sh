@@ -11,13 +11,13 @@ repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd -P)
 source_dir=$(realpath -e -- "$1")
 
 "$repo/privilege/crypto/build.sh" --mode proof --source "$source_dir" \
-    --output "$repo/.privilege-build/crypto/review21-proof"
+    --output "$repo/.privilege-build/crypto/review22-proof"
 "$repo/privilege/crypto/build.sh" --mode production --source "$source_dir" \
-    --output "$repo/.privilege-build/crypto/review21-production"
+    --output "$repo/.privilege-build/crypto/review22-production"
 
 # shellcheck source=privilege/lab/provenance.sh
 source "$repo/privilege/lab/provenance.sh"
-lab_verify_task4_production "$repo" review21-production
+lab_verify_task4_production "$repo" review22-production
 
 python3 - "$repo" <<'PY'
 import hashlib
@@ -30,7 +30,7 @@ lock = json.loads((repo / "privilege/lab/reviewed-artifacts.lock.json").read_tex
 reviewed = {
     path: digest
     for path, digest in lock["artifacts"].items()
-    if path.startswith(".privilege-build/crypto/review21-")
+    if path.startswith(".privilege-build/crypto/review22-")
 }
 if len(reviewed) != 10:
     raise SystemExit("reviewed helper lock does not cover ten crypto artifacts")

@@ -45,7 +45,7 @@ _UNAVAILABLE_ROLES: Final = frozenset(
 )
 _REVIEWED_LOCK: Final = "privilege/lab/reviewed-artifacts.lock.json"
 _REVIEWED_LOCK_SHA256: Final = (
-    "25747ecaef27261879603b535b359e2af13bcd739bd2af2cc8f39c4eaea34ad0"
+    "9248e445e3c3b8e336bd0868f554c24b325b8e02feea64d9264228154b768d72"
 )
 _TRUSTED_ROSTER: Final = "ssh/authorized_keys"
 _TRUSTED_ROSTER_SHA256: Final = (
@@ -56,8 +56,8 @@ _TRUSTED_KEY_FINGERPRINTS: Final = {
     "0407": "SHA256:Zu4xqFPW8D4nZh+bDX30Jvh7zZHDeGxiX3E9EQwRScw",
 }
 _REVIEWED_LOCK_NAMES: Final = {
-    "helper_verify": ".privilege-build/crypto/review21-production/privilege-verify",
-    "helper_manifest": ".privilege-build/crypto/review21-production/manifest.json",
+    "helper_verify": ".privilege-build/crypto/review22-production/privilege-verify",
+    "helper_manifest": ".privilege-build/crypto/review22-production/manifest.json",
 }
 _REVIEWED_PATHS: Final = {
     "helper_verify": "helpers/privilege-verify",
@@ -345,7 +345,7 @@ def _safe_directory(path: Path) -> None:
         raise PrivilegeBundleError(f"unsafe bundle directory: {path}")
 
 
-def _reviewed_artifact_pins() -> dict[str, ArtifactPin]:
+def reviewed_inactive_artifact_pins() -> dict[str, ArtifactPin]:
     """Load the immutable review pins for the only artifacts ready to stage."""
     root = Path(__file__).resolve().parent.parent
     lock_path = root / _REVIEWED_LOCK
@@ -370,7 +370,7 @@ def _reviewed_artifact_pins() -> dict[str, ArtifactPin]:
 
 def _artifacts(value: object) -> tuple[Artifact, ...]:
     mapping = _mapping(value, "bundle does not have the exact required artifacts")
-    trusted = _reviewed_artifact_pins()
+    trusted = reviewed_inactive_artifact_pins()
     if frozenset(mapping) != frozenset(trusted):
         raise PrivilegeBundleError("bundle does not have the exact required artifacts")
     result: list[Artifact] = []

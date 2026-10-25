@@ -763,6 +763,7 @@ lab_relay_native_assertions() {
             broker_scoped_relay_rpc_close_reaps_unclaimed_relay
             broker_scoped_relay_rpc_expiry_reaps_unclaimed_relay
             broker_scoped_relay_rpc_root_artifact_launches
+            broker_target_admission_probe_live_scoped_precommit
             controller_invalid_capability_reaps_relay_before_return
             requester_origin_proof_scoped_once
             broker_requester_proof_rpc_success_and_replay_refused
