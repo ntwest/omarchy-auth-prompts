@@ -7,7 +7,8 @@ import hashlib
 import struct
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import TYPE_CHECKING
+from threading import Event, Lock, Thread
+from typing import TYPE_CHECKING, final
 
 import privilege_ssh
 import privilege_transport
@@ -287,6 +288,177 @@ def test_channel_uses_one_checked_scoped_relay_for_multiple_framed_exchanges(
         b"\x00\x00\x00\x07approve",
     ]
     assert process.closed
+
+
+def test_concurrent_exchanges_do_not_interleave_relay_frames(tmp_path: Path) -> None:
+    @final
+    class BlockingProcess:
+        def __init__(self) -> None:
+            self.first_read_started = Event()
+            self.release_first_read = Event()
+            self.second_write = Event()
+            self.overlap = False
+            self.closed = False
+            self._read_lock = Lock()
+            self._first_read = True
+            self._chunks = [*_reply(b"first"), *_reply(b"second")]
+
+        def write(self, data: bytes, *, timeout_seconds: float) -> None:
+            assert timeout_seconds > 0
+            if data.endswith(b"second"):
+                self.overlap = not self.release_first_read.is_set()
+                self.second_write.set()
+
+        def read(self, maximum_bytes: int, *, timeout_seconds: float) -> bytes:
+            assert timeout_seconds > 0
+            with self._read_lock:
+                if self._first_read:
+                    self._first_read = False
+                    self.first_read_started.set()
+                    assert self.release_first_read.wait(1.0)
+                if not self._chunks:
+                    return b""
+                chunk = self._chunks[0]
+                if len(chunk) <= maximum_bytes:
+                    return self._chunks.pop(0)
+                self._chunks[0] = chunk[maximum_bytes:]
+                return chunk[:maximum_bytes]
+
+        def close(self) -> None:
+            self.closed = True
+
+    @final
+    class BlockingStarter:
+        def __init__(self, process: BlockingProcess) -> None:
+            self.process = process
+
+        def start(
+            self, argv: tuple[str, ...], *, environment: Mapping[str, str]
+        ) -> BlockingProcess:
+            del argv, environment
+            return self.process
+
+    process = BlockingProcess()
+    channel = TargetExchangeSshChannel(
+        plan=_plan(),
+        lease=_lease(tmp_path),
+        ssh="/usr/bin/ssh",
+        clock=lambda: 10.0,
+        uid=1_000,
+        inspector=_UnusedRuntime(),
+        runner=_UnusedRunner(),
+        environment={},
+        preparer=_Preparer(),
+        starter=BlockingStarter(process),
+    )
+    results: dict[str, bytes] = {}
+    errors: list[Exception] = []
+    second_started = Event()
+
+    def first_exchange() -> None:
+        try:
+            results["first"] = channel.exchange(b"first")
+        except Exception as error:
+            errors.append(error)
+
+    def second_exchange() -> None:
+        second_started.set()
+        try:
+            results["second"] = channel.exchange(b"second")
+        except Exception as error:
+            errors.append(error)
+
+    first = Thread(target=first_exchange)
+    second = Thread(target=second_exchange)
+    first.start()
+    assert process.first_read_started.wait(1.0)
+    second.start()
+    assert second_started.wait(1.0)
+    try:
+        assert not process.second_write.wait(0.2)
+    finally:
+        process.release_first_read.set()
+    first.join(timeout=2.0)
+    second.join(timeout=2.0)
+    channel.close()
+
+    assert not first.is_alive()
+    assert not second.is_alive()
+    assert not process.overlap
+    assert not errors
+    assert results == {"first": b"first", "second": b"second"}
+
+
+def test_deadline_close_can_interrupt_an_in_flight_exchange(tmp_path: Path) -> None:
+    @final
+    class BlockingProcess:
+        def __init__(self) -> None:
+            self.read_started = Event()
+            self.release_read = Event()
+            self.closed = Event()
+
+        def write(self, data: bytes, *, timeout_seconds: float) -> None:
+            assert data
+            assert timeout_seconds > 0
+
+        def read(self, maximum_bytes: int, *, timeout_seconds: float) -> bytes:
+            assert maximum_bytes > 0
+            assert timeout_seconds > 0
+            self.read_started.set()
+            self.release_read.wait(1.0)
+            return b""
+
+        def close(self) -> None:
+            self.closed.set()
+            self.release_read.set()
+
+    @final
+    class BlockingStarter:
+        def __init__(self, process: BlockingProcess) -> None:
+            self.process = process
+
+        def start(
+            self, argv: tuple[str, ...], *, environment: Mapping[str, str]
+        ) -> BlockingProcess:
+            del argv, environment
+            return self.process
+
+    process = BlockingProcess()
+    channel = TargetExchangeSshChannel(
+        plan=_plan(),
+        lease=_lease(tmp_path),
+        ssh="/usr/bin/ssh",
+        clock=lambda: 10.0,
+        uid=1_000,
+        inspector=_UnusedRuntime(),
+        runner=_UnusedRunner(),
+        environment={},
+        preparer=_Preparer(),
+        starter=BlockingStarter(process),
+    )
+    errors: list[Exception] = []
+
+    def exchange() -> None:
+        try:
+            channel.exchange(b"prepare")
+        except Exception as error:
+            errors.append(error)
+
+    request = Thread(target=exchange)
+    request.start()
+    assert process.read_started.wait(1.0)
+    closer = Thread(target=channel.close)
+    closer.start()
+    closed_before_read_finished = process.closed.wait(0.1)
+    process.release_read.set()
+    request.join(timeout=2.0)
+    closer.join(timeout=2.0)
+
+    assert closed_before_read_finished
+    assert not request.is_alive()
+    assert not closer.is_alive()
+    assert errors
+    assert isinstance(errors[0], TargetExchangeSshUnknownOutcome)
 
 
 def test_channel_does_not_retry_a_lost_stream_or_reopen_cold_ssh(

@@ -8,7 +8,7 @@ import select
 import subprocess
 from _thread import RLock
 from dataclasses import dataclass, field
-from threading import Timer
+from threading import Lock, Timer
 from typing import TYPE_CHECKING, Protocol, final
 
 from privilege_protocol import MAX_FRAME_BYTES
@@ -272,6 +272,7 @@ class TargetExchangeSshChannel:
         default=None, init=False, repr=False
     )
     _state_lock: RLock = field(default_factory=RLock, init=False, repr=False)
+    _exchange_lock: Lock = field(default_factory=Lock, init=False, repr=False)
 
     def __post_init__(self) -> None:
         active_preparer = (
@@ -306,47 +307,48 @@ class TargetExchangeSshChannel:
 
     def exchange(self, request: bytes) -> bytes:
         """Exchange one bounded opaque PTX frame without reconnecting or retrying."""
-        with self._state_lock:
-            if self._closed or self._process is None:
-                raise TargetExchangeSshUnknownOutcome(
-                    "target-exchange SSH relay is closed"
-                )
-            process = self._process
-        self._require_current_lease()
-        if not request or len(request) > MAX_FRAME_BYTES:
-            raise TargetExchangeSshUnknownOutcome(
-                "target-exchange request has invalid length"
-            )
-        try:
-            process.write(
-                len(request).to_bytes(4, "big") + request,
-                timeout_seconds=_IO_TIMEOUT_SECONDS,
-            )
-            response_size = int.from_bytes(_read_exact(process, 4), "big")
-            if not 0 < response_size <= MAX_FRAME_BYTES:
-                raise TargetExchangeSshUnknownOutcome(
-                    "target-exchange SSH relay response length is invalid"
-                )
-            response = _read_exact(process, response_size)
+        with self._exchange_lock:
             with self._state_lock:
-                now = self.clock()
-                accepted = (
-                    not self._closed
-                    and self._process is process
-                    and math.isfinite(now)
-                    and now < self.lease.deadline_monotonic
+                if self._closed or self._process is None:
+                    raise TargetExchangeSshUnknownOutcome(
+                        "target-exchange SSH relay is closed"
+                    )
+                process = self._process
+            self._require_current_lease()
+            if not request or len(request) > MAX_FRAME_BYTES:
+                raise TargetExchangeSshUnknownOutcome(
+                    "target-exchange request has invalid length"
                 )
-            if not accepted:
+            try:
+                process.write(
+                    len(request).to_bytes(4, "big") + request,
+                    timeout_seconds=_IO_TIMEOUT_SECONDS,
+                )
+                response_size = int.from_bytes(_read_exact(process, 4), "big")
+                if not 0 < response_size <= MAX_FRAME_BYTES:
+                    raise TargetExchangeSshUnknownOutcome(
+                        "target-exchange SSH relay response length is invalid"
+                    )
+                response = _read_exact(process, response_size)
+                with self._state_lock:
+                    now = self.clock()
+                    accepted = (
+                        not self._closed
+                        and self._process is process
+                        and math.isfinite(now)
+                        and now < self.lease.deadline_monotonic
+                    )
+                if not accepted:
+                    self.close()
+                    raise TargetExchangeSshUnknownOutcome(
+                        "target-exchange SSH relay expired before its response was accepted"
+                    )
+                return response
+            except (OSError, ValueError, TargetExchangeSshUnknownOutcome) as error:
                 self.close()
                 raise TargetExchangeSshUnknownOutcome(
-                    "target-exchange SSH relay expired before its response was accepted"
-                )
-            return response
-        except (OSError, ValueError, TargetExchangeSshUnknownOutcome) as error:
-            self.close()
-            raise TargetExchangeSshUnknownOutcome(
-                "target-exchange SSH relay ended without a verified response"
-            ) from error
+                    "target-exchange SSH relay ended without a verified response"
+                ) from error
 
     def _arm_deadline_watcher(self) -> None:
         now = self.clock()
