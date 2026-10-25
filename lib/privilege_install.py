@@ -97,6 +97,8 @@ PRODUCTION_ARTIFACT_PATHS: Final = {
     "privilege_origin_relay_client": "user/lib/privilege_origin_relay_client.py",
     "privilege_origin_v2": "user/lib/privilege_origin_v2.py",
     "privilege_origin_wire": "user/lib/privilege_origin_wire.py",
+    "privilege_requester_proof_client": "user/lib/privilege_requester_proof_client.py",
+    "privilege_requester_proof_wire": "user/lib/privilege_requester_proof_wire.py",
     "privilege_pin": "user/lib/privilege_pin.py",
     "privilege_popup": "user/lib/privilege_popup.py",
     "privilege_popup_admission_wire": "user/lib/privilege_popup_admission_wire.py",

@@ -1,0 +1,96 @@
+"""Canonical PRPQ and PRPA codec contracts."""
+
+from __future__ import annotations
+
+import hashlib
+from dataclasses import replace
+
+import pytest
+from privilege_origin_relay_client import OriginRelayPreflightSuccess
+from privilege_protocol import Invocation
+from privilege_requester_proof_wire import (
+    RequesterProofProtocolError,
+    RequesterProofRequest,
+    decode_requester_proof_request,
+    decode_requester_proof_response,
+    encode_invocation_record,
+    encode_requester_proof_request,
+)
+
+
+def _invocation() -> Invocation:
+    return Invocation(
+        argv=(b"/usr/bin/id", b"--user"),
+        executable_path=b"/usr/bin/id",
+        executable_identity=b"dev:ino:mode",
+        working_directory=b"/",
+        environment_policy=b"environment-policy-v1",
+        output_machine=b"requester-broker",
+        output_uid=1_000,
+    )
+
+
+def _request() -> RequesterProofRequest:
+    invocation = _invocation()
+    return RequesterProofRequest(
+        notice=OriginRelayPreflightSuccess(
+            request_id=bytes(range(1, 17)),
+            route_id=bytes(range(17, 33)),
+            target_nonce=bytes(range(33, 65)),
+            target_boot_identity=bytes(range(65, 97)),
+            policy_generation=7,
+            invocation_digest=hashlib.sha256(encode_invocation_record(invocation)).digest(),
+        ),
+        invocation=invocation,
+    )
+
+
+def test_prpq_round_trip_preserves_the_complete_target_notice_and_invocation() -> None:
+    request = _request()
+
+    assert decode_requester_proof_request(encode_requester_proof_request(request)) == request
+
+
+def test_prpq_rejects_an_invocation_record_with_a_nul_in_a_signed_field() -> None:
+    invocation = _invocation()
+    broken = Invocation(
+        argv=invocation.argv,
+        executable_path=invocation.executable_path,
+        executable_identity=invocation.executable_identity,
+        working_directory=invocation.working_directory,
+        environment_policy=b"invalid\0policy",
+        output_machine=invocation.output_machine,
+        output_uid=invocation.output_uid,
+    )
+
+    with pytest.raises(RequesterProofProtocolError):
+        encode_invocation_record(broken)
+
+
+@pytest.mark.parametrize(
+    "notice",
+    [
+        pytest.param(
+            replace(_request().notice, target_boot_identity=b"too-short"),
+            id="short-boot-identity",
+        ),
+        pytest.param(
+            replace(_request().notice, policy_generation=0),
+            id="zero-policy-generation",
+        ),
+    ],
+)
+def test_prpq_rejects_a_target_notice_outside_the_native_bounds(
+    notice: OriginRelayPreflightSuccess,
+) -> None:
+    request = _request()
+
+    with pytest.raises(RequesterProofProtocolError):
+        encode_requester_proof_request(
+            RequesterProofRequest(notice=notice, invocation=request.invocation)
+        )
+
+
+def test_prpa_rejects_an_unknown_refusal_value() -> None:
+    with pytest.raises(RequesterProofProtocolError):
+        decode_requester_proof_response(b"PRPA\x01\xff\x7f")
