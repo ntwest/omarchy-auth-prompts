@@ -18,6 +18,12 @@ from privilege_local_channel import (
     LocalBrokerChannelError,
     open_verified_broker_socket,
 )
+from privilege_target_exchange import (
+    TargetExchangeOperation,
+    TargetExchangePacketMetadata,
+    TargetExchangeProtocolError,
+    decode_target_exchange_response,
+)
 
 _LENGTH_BYTES = 4
 _REQUEST_MAGIC = b"PTXQ\x01"
@@ -25,6 +31,11 @@ _RESPONSE_MAGIC = b"PTXA\x01"
 _MINIMUM_REQUEST_BYTES = len(_REQUEST_MAGIC) + 1
 _MINIMUM_RESPONSE_BYTES = len(_RESPONSE_MAGIC) + 2
 _OPERATIONS = frozenset(range(1, 7))
+_REFUSAL_TAG = 0xFF
+_SUCCESS_TAG = 0
+_ERRORS = frozenset(range(7))
+_MAX_SEAT_RECORD_BYTES = 2_048
+_FRESHNESS_MAGIC = b"SOFQ\x01"
 
 
 class PrivilegeScopedRelayError(ValueError):
@@ -136,6 +147,96 @@ def _close_control_descriptors(control: list[tuple[int, int, bytes]]) -> None:
                 ) from error
 
 
+def _nonzero(value: bytes) -> bool:
+    return any(value)
+
+
+def _take(value: bytes, offset: int, size: int) -> tuple[bytes, int]:
+    end = offset + size
+    if end > len(value):
+        raise PrivilegeScopedRelayError("scoped relay freshness response is truncated")
+    return value[offset:end], end
+
+
+def _valid_freshness_frame(frame: bytes) -> bool:
+    """Match the fixed SOFQ v1 freshness-request grammar used inside PTXA."""
+    if not frame.startswith(_FRESHNESS_MAGIC):
+        return False
+    try:
+        offset = len(_FRESHNESS_MAGIC)
+        request_id, offset = _take(frame, offset, 16)
+        route_id, offset = _take(frame, offset, 16)
+        preflight_nonce, offset = _take(frame, offset, 32)
+        size_bytes, offset = _take(frame, offset, 4)
+        broker_size = int.from_bytes(size_bytes, "big")
+        if not 0 < broker_size <= 512:
+            return False
+        seat_broker, offset = _take(frame, offset, broker_size)
+        _boot_identity, offset = _take(frame, offset, 32)
+        freshness_nonce, offset = _take(frame, offset, 32)
+        sequence_bytes, offset = _take(frame, offset, 8)
+    except PrivilegeScopedRelayError:
+        return False
+    return (
+        offset == len(frame)
+        and _nonzero(request_id)
+        and _nonzero(route_id)
+        and _nonzero(preflight_nonce)
+        and _nonzero(seat_broker)
+        and _nonzero(freshness_nonce)
+        and int.from_bytes(sequence_bytes, "big") != 0
+    )
+
+
+def _valid_seat_success(payload: bytes) -> bool:
+    if len(payload) < 4:
+        return False
+    size = int.from_bytes(payload[:4], "big")
+    frame = payload[4:]
+    return (
+        0 < size <= _MAX_SEAT_RECORD_BYTES
+        and len(frame) == size
+        and _valid_freshness_frame(frame)
+    )
+
+
+def _validate_response(response: bytes, operation: int) -> None:
+    if (
+        len(response) < _MINIMUM_RESPONSE_BYTES
+        or len(response) > MAX_PACKET_BYTES
+        or response[: len(_RESPONSE_MAGIC)] != _RESPONSE_MAGIC
+        or response[len(_RESPONSE_MAGIC)] != operation
+    ):
+        raise PrivilegeScopedRelayError(
+            "broker response does not match its target exchange"
+        )
+    tag = response[len(_RESPONSE_MAGIC) + 1]
+    if tag == _REFUSAL_TAG:
+        if len(response) != _MINIMUM_RESPONSE_BYTES + 1 or response[-1] not in _ERRORS:
+            raise PrivilegeScopedRelayError(
+                "broker target-exchange refusal is malformed"
+            )
+        return
+    if tag != _SUCCESS_TAG:
+        raise PrivilegeScopedRelayError(
+            "broker target-exchange response tag is invalid"
+        )
+    if operation in range(1, 5):
+        try:
+            decode_target_exchange_response(
+                response,
+                TargetExchangePacketMetadata(),
+                TargetExchangeOperation(operation),
+            )
+        except (TargetExchangeProtocolError, ValueError) as error:
+            raise PrivilegeScopedRelayError(
+                "broker target-exchange success is malformed"
+            ) from error
+        return
+    if not _valid_seat_success(response[_MINIMUM_RESPONSE_BYTES:]):
+        raise PrivilegeScopedRelayError("broker seat-freshness success is malformed")
+
+
 def _broker_exchange(channel: BrokerSocket, request: bytes, operation: int) -> bytes:
     if channel.send(request) != len(request):
         raise PrivilegeScopedRelayError(
@@ -151,15 +252,7 @@ def _broker_exchange(channel: BrokerSocket, request: bytes, operation: int) -> b
         raise PrivilegeScopedRelayError(
             "broker response carried unexpected control data"
         )
-    if (
-        len(response) < _MINIMUM_RESPONSE_BYTES
-        or len(response) > MAX_PACKET_BYTES
-        or response[: len(_RESPONSE_MAGIC)] != _RESPONSE_MAGIC
-        or response[len(_RESPONSE_MAGIC)] != operation
-    ):
-        raise PrivilegeScopedRelayError(
-            "broker response does not match its target exchange"
-        )
+    _validate_response(response, operation)
     return response
 
 

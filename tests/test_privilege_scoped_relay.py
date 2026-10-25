@@ -89,6 +89,32 @@ def _response(operation: int) -> bytes:
     return _PTX_RESPONSE_MAGIC + bytes((operation, 0)) + b"payload"
 
 
+def _refusal(operation: int, error: int = 2) -> bytes:
+    return _PTX_RESPONSE_MAGIC + bytes((operation, 0xFF, error))
+
+
+def _freshness_success(operation: int) -> bytes:
+    freshness = b"".join(
+        (
+            b"SOFQ\x01",
+            b"r" * 16,
+            b"t" * 16,
+            b"n" * 32,
+            (6).to_bytes(4, "big"),
+            b"seat-k",
+            b"b" * 32,
+            b"f" * 32,
+            (1).to_bytes(8, "big"),
+        )
+    )
+    return (
+        _PTX_RESPONSE_MAGIC
+        + bytes((operation, 0))
+        + len(freshness).to_bytes(4, "big")
+        + freshness
+    )
+
+
 def test_relay_does_not_open_a_broker_connection_for_clean_ssh_eof() -> None:
     module = _module()
     calls = 0
@@ -107,7 +133,7 @@ def test_relay_keeps_one_broker_socket_for_multiple_target_exchange_frames() -> 
     module = _module()
     first = _request(1)
     second = _request(6)
-    socket = _Socket(replies=[_response(1), _response(6)])
+    socket = _Socket(replies=[_refusal(1), _freshness_success(6)])
     writer = _Writer()
     calls = 0
 
@@ -121,7 +147,7 @@ def test_relay_keeps_one_broker_socket_for_multiple_target_exchange_frames() -> 
     assert calls == 1
     assert socket.sent == [first, second]
     assert socket.close_count == 1
-    assert writer.writes == [_frame(_response(1)), _frame(_response(6))]
+    assert writer.writes == [_frame(_refusal(1)), _frame(_freshness_success(6))]
     assert writer.flushes == 2
 
 
@@ -167,6 +193,11 @@ def test_relay_refuses_malformed_target_exchange_frame(frame: bytes) -> None:
         b"PTXA\x01",
         b"PRPS\x01\x01\x00",
         _response(2),
+        _response(1),
+        _PTX_RESPONSE_MAGIC + bytes((1, 0x7F)),
+        _PTX_RESPONSE_MAGIC + bytes((1, 0xFF, 7)),
+        _PTX_RESPONSE_MAGIC + bytes((1, 0xFF, 2, 0)),
+        _PTX_RESPONSE_MAGIC + bytes((6, 0)) + (4).to_bytes(4, "big") + b"SOFQ",
     ],
 )
 def test_relay_refuses_truncated_wrong_magic_or_wrong_operation_reply(
@@ -181,6 +212,20 @@ def test_relay_refuses_truncated_wrong_magic_or_wrong_operation_reply(
         module.relay(_Reader([_frame(request)]), writer, connect=lambda: socket)
 
     assert socket.sent == [request]
+    assert writer.writes == []
+    assert socket.close_count == 1
+
+
+def test_relay_refuses_noncanonical_matching_seat_freshness_success() -> None:
+    module = _module()
+    malformed = _freshness_success(6)[:-1] + b"\0"
+    socket = _Socket(replies=[malformed])
+    writer = _Writer()
+
+    with pytest.raises(module.PrivilegeScopedRelayError):
+        module.relay(_Reader([_frame(_request(6))]), writer, connect=lambda: socket)
+
+    assert socket.sent == [_request(6)]
     assert writer.writes == []
     assert socket.close_count == 1
 
