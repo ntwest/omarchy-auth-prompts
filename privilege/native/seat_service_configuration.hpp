@@ -2,6 +2,7 @@
 
 #include "broker.hpp"
 #include "root_seat_admission_controller.hpp"
+#include "seat_challenge_verifier.hpp"
 #include "types.hpp"
 
 #include <chrono>
@@ -52,5 +53,13 @@ build_seat_service_startup_configuration(const std::vector<RouteEnrollment> &rou
                                          UserId popup_uid,
                                          const SeatServiceExpiryConfiguration &expiry)
     -> Result<RootSeatAdmissionControllerConfiguration>;
+
+// Build the exact enrolled route binding for the existing root-owned challenge verifier.
+// The target boot is taken from the unsigned decoded challenge only as a value to verify;
+// callers must then verify the target's signature before issuing any proof or observation.
+[[nodiscard]] auto build_seat_observation_route_configuration(
+    const RouteEnrollment &enrolled, const ChallengeV2 &challenge,
+    const MachineIdentity &local_seat_broker, const BootIdentity &local_seat_boot)
+    -> Result<SeatChallengeVerifierConfiguration>;
 
 } // namespace omarchy::privilege

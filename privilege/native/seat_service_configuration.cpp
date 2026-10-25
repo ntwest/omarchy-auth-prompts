@@ -1,6 +1,7 @@
 #include "seat_service_configuration.hpp"
 #include "broker.hpp"
 #include "root_seat_admission_controller.hpp"
+#include "seat_challenge_verifier.hpp"
 #include "types.hpp"
 
 #include <algorithm>
@@ -207,6 +208,38 @@ auto build_seat_service_startup_configuration(const std::vector<RouteEnrollment>
                 .private_key = std::filesystem::path{seat_private_key_path},
                 .issuer = *identity,
             },
+    };
+}
+
+auto build_seat_observation_route_configuration(const RouteEnrollment &enrolled,
+                                                const ChallengeV2 &challenge,
+                                                const MachineIdentity &local_seat_broker,
+                                                const BootIdentity &local_seat_boot)
+    -> Result<SeatChallengeVerifierConfiguration> {
+    const auto nonzero_boot = [](const BootIdentity &boot) {
+        return boot.value.size() == 32U &&
+               std::ranges::any_of(boot.value,
+                                   [](const std::byte value) { return value != std::byte{}; });
+    };
+    if (enrolled.route.id.value != challenge.route_id.value ||
+        !std::ranges::any_of(enrolled.route.id.value,
+                             [](const std::byte value) { return value != std::byte{}; }) ||
+        enrolled.route.target.pinned_key.empty() || enrolled.route.seat.pinned_key.empty() ||
+        enrolled.target_broker.pinned_key.empty() || enrolled.seat_broker.pinned_key.empty() ||
+        enrolled.seat_broker.pinned_key != local_seat_broker.pinned_key ||
+        enrolled.route.target.pinned_key != challenge.target.pinned_key ||
+        enrolled.route.seat.pinned_key != challenge.seat.pinned_key ||
+        !nonzero_boot(challenge.broker_boot_identity) || !nonzero_boot(local_seat_boot)) {
+        return std::unexpected{Error::denied};
+    }
+    return SeatChallengeVerifierConfiguration{
+        .target_broker = enrolled.target_broker,
+        .target_boot_identity = challenge.broker_boot_identity,
+        .seat_broker = enrolled.seat_broker,
+        .route_target = enrolled.route.target,
+        .route_seat = enrolled.route.seat,
+        .route_id = enrolled.route.id,
+        .seat_boot_identity = local_seat_boot,
     };
 }
 

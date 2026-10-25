@@ -136,8 +136,8 @@ short_read_and_post_read_mutation_are_refused() -> bool {
                      configuration->lock_source.seat == "seat0" &&
                      configuration->lock_source.omarchy_path == "/usr/share/omarchy/bin/omarchy",
                  "startup fixes the local approval seat") &&
-           check(configuration->issuer.private_key ==
-                         "/var/lib/omarchy-privilege/identity/seat-broker-ed25519" &&
+           check(configuration->issuer.private_key == "/var/lib/omarchy-privilege/identity/"
+                                                      "seat-broker-ed25519" &&
                      configuration->issuer.issuer.pinned_key == bytes("seat-key"),
                  "startup fixes the enrolled issuer and key path");
 }
@@ -176,13 +176,51 @@ short_read_and_post_read_mutation_are_refused() -> bool {
                  "startup refuses an unchecked expiry");
 }
 
+[[nodiscard]] auto observation_route_uses_enrollment_and_rejects_other_seats() -> bool {
+    privilege::RouteEnrollment enrolled{};
+    enrolled.route.id.value[0] = std::byte{1};
+    enrolled.route.target.pinned_key = bytes("target-route");
+    enrolled.route.seat.pinned_key = bytes("seat-route");
+    enrolled.target_broker.pinned_key = bytes("target-broker");
+    enrolled.seat_broker.pinned_key = bytes("seat-broker");
+    privilege::ChallengeV2 challenge{};
+    challenge.route_id = enrolled.route.id;
+    challenge.target = enrolled.route.target;
+    challenge.seat = enrolled.route.seat;
+    challenge.broker_boot_identity.value = privilege::Bytes(32U, std::byte{2});
+    const privilege::BootIdentity local_boot{.value = privilege::Bytes(32U, std::byte{3})};
+    const auto configuration = privilege::build_seat_observation_route_configuration(
+        enrolled, challenge, enrolled.seat_broker, local_boot);
+    if (!check(configuration.has_value(), "enrolled observation route builds")) {
+        return false;
+    }
+    const privilege::MachineIdentity other_seat{.pinned_key = bytes("other-seat")};
+    challenge.target.pinned_key = bytes("different-target");
+    const bool wrong_target_refused = !privilege::build_seat_observation_route_configuration(
+                                           enrolled, challenge, enrolled.seat_broker, local_boot)
+                                           .has_value();
+    challenge.target = enrolled.route.target;
+    return check(configuration->target_broker.pinned_key == enrolled.target_broker.pinned_key &&
+                     configuration->seat_broker.pinned_key == enrolled.seat_broker.pinned_key &&
+                     configuration->target_boot_identity.value ==
+                         privilege::Bytes(32U, std::byte{2}) &&
+                     configuration->seat_boot_identity.value == local_boot.value,
+                 "configuration binds enrolled brokers and both boots") &&
+           check(wrong_target_refused, "mismatched target route refuses") &&
+           check(!privilege::build_seat_observation_route_configuration(enrolled, challenge,
+                                                                        other_seat, local_boot)
+                      .has_value(),
+                 "another local seat refuses");
+}
+
 } // namespace
 
 auto main() -> int {
     return explicit_bounded_expiry_is_accepted() && missing_or_out_of_bound_expiry_is_refused() &&
                    short_read_and_post_read_mutation_are_refused() &&
                    startup_configuration_is_built_from_enrolled_seat() &&
-                   startup_configuration_refuses_untrusted_inputs()
+                   startup_configuration_refuses_untrusted_inputs() &&
+                   observation_route_uses_enrollment_and_rejects_other_seats()
                ? 0
                : 1;
 }
