@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import os
+import socket
+import threading
 from dataclasses import dataclass, field
 from importlib import import_module
 from typing import TYPE_CHECKING, override
 
 import pytest
+from privilege_local_channel import BrokerSocketEndpoint, open_verified_broker_socket
 from privilege_protocol import PublicKey
 from privilege_target_admission_probe import (
     SignedTargetAdmissionProbe,
@@ -19,6 +23,7 @@ from privilege_target_exchange import (
 )
 
 if TYPE_CHECKING:
+    from pathlib import Path
     from types import ModuleType
 
 
@@ -158,6 +163,21 @@ def _origin_preflight_success(
     )
 
 
+def _local_endpoint(tmp_path: Path) -> BrokerSocketEndpoint:
+    runtime = tmp_path / "run"
+    parent = runtime / "omarchy-privilege-broker"
+    runtime.mkdir(mode=0o755)
+    parent.mkdir(mode=0o750)
+    runtime.chmod(0o755)
+    parent.chmod(0o750)
+    return BrokerSocketEndpoint.for_test(
+        anchor=tmp_path,
+        path=parent / "broker.sock",
+        owner_uid=os.getuid(),
+        group_gid=os.getgid(),
+    )
+
+
 def test_relay_does_not_open_a_broker_connection_for_clean_ssh_eof() -> None:
     module = _module()
     calls = 0
@@ -236,6 +256,64 @@ def test_relay_reconnects_for_each_origin_and_target_exchange_frame() -> None:
         _frame(_origin_preflight_success(request_id, route_id, digest)),
         _frame(_refusal(1)),
     ]
+
+
+def test_relay_uses_three_checked_seqpacket_connections_for_origin_then_prepare(
+    tmp_path: Path,
+) -> None:
+    """The real local connector remains usable after both origin exchanges."""
+    module = _module()
+    endpoint = _local_endpoint(tmp_path)
+    route_id = b"r" * 16
+    request_id = b"q" * 16
+    digest = b"d" * 32
+    requests = [
+        _origin_activate(route_id),
+        _origin_preflight(request_id, digest),
+        _request(1),
+    ]
+    replies = [
+        _origin_activate_success(route_id),
+        _origin_preflight_success(request_id, route_id, digest),
+        _refusal(1),
+    ]
+    listener = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    listener.bind(os.fspath(endpoint.path))
+    endpoint.path.chmod(0o660)
+    listener.listen(len(requests))
+    listener.settimeout(3)
+    received: list[bytes] = []
+    failure: list[BaseException] = []
+
+    def serve() -> None:
+        try:
+            for reply in replies:
+                with listener.accept()[0] as peer:
+                    packet, ancillary, flags, _address = peer.recvmsg(65_536, 0)
+                    if ancillary or flags:
+                        raise AssertionError("relay sent malformed control data")
+                    received.append(packet)
+                    peer.sendall(reply)
+        except BaseException as error:
+            failure.append(error)
+
+    server = threading.Thread(target=serve)
+    server.start()
+    writer = _Writer()
+    try:
+        module.relay(
+            _Reader([*(_frame(request) for request in requests)]),
+            writer,
+            connect=lambda: open_verified_broker_socket(endpoint),
+        )
+    finally:
+        listener.close()
+        server.join(timeout=4)
+
+    assert not server.is_alive()
+    assert failure == []
+    assert received == requests
+    assert writer.writes == [*(_frame(reply) for reply in replies)]
 
 
 def test_relay_forwards_a_matching_origin_refusal_and_closes_its_socket() -> None:
