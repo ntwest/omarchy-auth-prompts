@@ -882,6 +882,53 @@ struct BrokerStatusServer::Impl final {
                    : Result<SeatFreshnessChallenge>{std::unexpected{accepted.error()}};
     }
 
+    [[nodiscard]] auto approve_target(KernelPeer &peer, const Approval &approval)
+        -> Result<SignedTargetExecutionResult> {
+        if (target_result_crypto == nullptr || !has_current_policy_and_authority()) {
+            return std::unexpected{Error::denied};
+        }
+        auto found = seat_entry(peer, approval.request_id, approval.route_id);
+        if (!found.has_value() || (*found)->seat_state == nullptr) {
+            return std::unexpected{found.has_value() ? Error::denied : found.error()};
+        }
+        const SignedChallengeV2 *const challenge =
+            (*found)
+                ->challenge.transform([](const SignedChallengeV2 &value) { return &value; })
+                .value_or(nullptr);
+        if (challenge == nullptr) {
+            return std::unexpected{Error::denied};
+        }
+        const RouteEnrollment *const enrollment = policy->find_route(approval.route_id);
+        auto launcher = launcher_for(approval.route_id);
+        const auto public_key = policy->public_key_for_selected(approval.selected_key);
+        if (enrollment == nullptr || !launcher.has_value() || !public_key.has_value()) {
+            return std::unexpected{Error::denied};
+        }
+        const auto deadline = (*launcher)->target_deadline(approval.request_id);
+        if (!deadline.has_value()) {
+            return std::unexpected{deadline.error()};
+        }
+        auto receipt = OfflineApprovalVerifier::verify(challenge->challenge, approval, *public_key,
+                                                       enrollment->route, *deadline);
+        if (!receipt.has_value()) {
+            return std::unexpected{receipt.error()};
+        }
+        if (!has_current_policy_and_authority()) {
+            const auto cancelled = (*found)->controller->cancel_for_reply();
+            return std::unexpected{cancelled.has_value() ? Error::denied : cancelled.error()};
+        }
+        LauncherTargetControllerCommitter committer{**launcher, std::move(*receipt)};
+        const auto committed = (*found)->controller->begin_commit(*(*found)->seat_state, committer);
+        if (!committed.has_value()) {
+            return std::unexpected{committed.error()};
+        }
+        const auto result = target_execution_result_for_challenge(TargetExchangeOperation::approve,
+                                                                  *challenge, *committed);
+        return result.has_value()
+                   ? target_result_crypto->sign_target_result(*result, enrollment->target_broker)
+                   : Result<SignedTargetExecutionResult>{std::unexpected{result.error()}};
+    }
+
     [[nodiscard]] auto target_result(KernelPeer &peer, const RequestId &request_id,
                                      const TargetExchangeOperation operation)
         -> Result<SignedTargetExecutionResult> {
@@ -1026,17 +1073,18 @@ struct BrokerStatusServer::Impl final {
                                  .error = result.error(),
                              }});
         }
-        if (!std::holds_alternative<TargetApproveWireRequest>(*request)) {
+        const auto *const approve = std::get_if<TargetApproveWireRequest>(&*request);
+        if (approve == nullptr) {
             return std::unexpected{Error::invalid_input};
         }
-        // Approval remains closed until the root-owned verifier and seat observation are
-        // connected to this held controller.
-        return encode_target_exchange_wire_response(TargetExchangeWireResponse{
-            TargetExchangeWireRefusal{
-                .operation = TargetExchangeOperation::approve,
-                .error = Error::unsupported_operation,
-            },
-        });
+        const auto result = approve_target(peer, approve->approval);
+        return result.has_value() ? encode_target_exchange_wire_response(TargetExchangeWireResponse{
+                                        TargetApproveWireSuccess{.result = *result}})
+                                  : encode_target_exchange_wire_response(
+                                        TargetExchangeWireResponse{TargetExchangeWireRefusal{
+                                            .operation = TargetExchangeOperation::approve,
+                                            .error = result.error(),
+                                        }});
     }
 
     [[nodiscard]] auto serve_broker_packet(KernelPeer &peer, const ByteView input) const

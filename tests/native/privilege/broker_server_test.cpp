@@ -339,6 +339,24 @@ template <std::size_t Size>
     return frame.value_or(privilege::Bytes{});
 }
 
+[[nodiscard]] auto target_approve_packet() -> privilege::Bytes {
+    const privilege::Approval approval{
+        .protocol_version = 2U,
+        .purpose = privilege::SignedPurpose::approval_v2,
+        .request_id = {.value = filled<16U>(21U)},
+        .route_id = {.value = filled<16U>(1U)},
+        .nonce = {.value = filled<32U>(41U)},
+        .challenge_digest = {.value = bytes(std::string(32U, 'A'))},
+        .selected_key = {.value = bytes("SHA256:fixture")},
+        .signature = bytes("hardware-signature"),
+        .user_present = true,
+        .user_verified = true,
+    };
+    const auto frame = privilege::encode_target_exchange_wire_request(
+        privilege::TargetApproveWireRequest{.approval = approval});
+    return frame.value_or(privilege::Bytes{});
+}
+
 [[nodiscard]] auto target_cancel_packet(const privilege::RequestId &request_id)
     -> privilege::Bytes {
     const auto encoded =
@@ -1019,6 +1037,24 @@ class EnabledStatusRuntimeFixture final {
                  "signer lookup");
 }
 
+[[nodiscard]] auto
+target_approve_refused_without_root_services(privilege::BrokerStatusServer &server,
+                                             const int client, const privilege::Bytes &frame)
+    -> bool {
+    if (!check(write_packet(client, frame), "target approval sends") ||
+        !check(server.serve_request().has_value(), "target approval receives refusal")) {
+        return false;
+    }
+    const privilege::TargetExchangePacketMetadata metadata{};
+    const auto response = privilege::decode_target_exchange_wire_response(
+        read_response(client), metadata, privilege::TargetExchangeOperation::approve);
+    const auto *const refusal = response.has_value()
+                                    ? std::get_if<privilege::TargetExchangeWireRefusal>(&*response)
+                                    : nullptr;
+    return check(refusal != nullptr && refusal->error == privilege::Error::denied,
+                 "target approval denies without root policy and a held observed job");
+}
+
 [[nodiscard]] auto target_exchange_refuses_without_root_services_and_closes_on_loss() -> bool {
     const TemporaryDirectory directory;
     const auto endpoint = endpoint_for(directory);
@@ -1026,13 +1062,14 @@ class EnabledStatusRuntimeFixture final {
     const auto prepare = target_prepare_packet();
     const auto boot = target_seat_boot_packet();
     const auto observation = target_seat_observation_packet();
+    const auto approve = target_approve_packet();
     const auto id = request_id(std::byte{0x3a});
     const auto cancel = target_cancel_packet(id);
     const auto active_result = target_active_result_packet(id);
     Descriptor client = connect_client(endpoint.path);
     if (!check(directory.valid() && server.has_value() && !prepare.empty() && !boot.empty() &&
-                   !observation.empty() && !cancel.empty() && !active_result.empty() &&
-                   client.get() >= 0,
+                   !observation.empty() && !approve.empty() && !cancel.empty() &&
+                   !active_result.empty() && client.get() >= 0,
                "target exchange fixture creates") ||
         !check((*server)->accept_client().has_value(), "target exchange client accepts") ||
         !check(write_packet(client.get(), prepare), "target prepare sends") ||
@@ -1078,6 +1115,7 @@ class EnabledStatusRuntimeFixture final {
     if (!check(observation_refusal != nullptr &&
                    observation_refusal->error == privilege::Error::denied,
                "seat observation denies without a root-held job") ||
+        !target_approve_refused_without_root_services(**server, client.get(), approve) ||
         !check(write_packet(client.get(), cancel), "target cancel sends") ||
         !check((*server)->serve_request().has_value(),
                "target cancel receives an explicit refusal")) {

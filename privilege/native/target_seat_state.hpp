@@ -18,7 +18,7 @@ namespace omarchy::privilege {
 // One held target job owns one boot-proof nonce and one observation session. The root broker
 // supplies its retained signed challenge, enrolled route, held job, and current target boot;
 // none of these values come from the seat proof or a requester frame.
-class TargetSeatProofState final {
+class TargetSeatProofState final : public TargetControllerSeatFreshness {
   private:
     class ConstructionToken final {
       private:
@@ -43,7 +43,7 @@ class TargetSeatProofState final {
     auto operator=(const TargetSeatProofState &) -> TargetSeatProofState & = delete;
     TargetSeatProofState(TargetSeatProofState &&) = delete;
     auto operator=(TargetSeatProofState &&) -> TargetSeatProofState & = delete;
-    ~TargetSeatProofState() = default;
+    ~TargetSeatProofState() override = default;
 
     TargetSeatProofState(std::unique_ptr<RetainedSeatBootPreflight> preflight,
                          std::unique_ptr<SeatBootProofAdmission> admission,
@@ -58,7 +58,7 @@ class TargetSeatProofState final {
         -> Result<SeatFreshnessChallenge>;
     [[nodiscard]] auto accept_observation(const SignedSeatObservation &submission) -> Result<void>;
     [[nodiscard]] auto issue_next() -> Result<SeatFreshnessChallenge>;
-    [[nodiscard]] auto is_fresh(const RequestId &request_id) const -> Result<void>;
+    [[nodiscard]] auto is_fresh(const RequestId &request_id) const -> Result<void> override;
     [[nodiscard]] auto retire() -> Result<void>;
 
   private:
