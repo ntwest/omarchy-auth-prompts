@@ -1,6 +1,6 @@
 .DEFAULT_GOAL := help
 
-.PHONY: help gate test test-py test-js test-shell test-serial build install uninstall gate-privilege test-privilege-native
+.PHONY: help gate test test-py test-js test-shell test-serial build install uninstall gate-privilege test-privilege-native build-privilege-root-relay
 
 help: ## Show this help
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | sort | awk 'BEGIN{FS=":.*?## "}{printf "  %-12s %s\n",$$1,$$2}'
@@ -50,6 +50,12 @@ test-seat-agent: ## Opt-in private agent proof; requires authenticated upstream 
 
 gate-privilege: ## Format, build, lint and test the unprivileged native privilege foundation
 	privilege/native/gate.sh all
+
+PRIVILEGE_ROOT_CANDIDATE ?= $(CURDIR)/.privilege-build/root-candidate
+
+build-privilege-root-relay: ## Stage the isolated relay in an inactive root candidate
+	install --directory --mode 0700 "$(PRIVILEGE_ROOT_CANDIDATE)/root"
+	/usr/bin/python3 -I privilege/packaging/build-scoped-relay.py "$(PRIVILEGE_ROOT_CANDIDATE)/root/privilege-scoped-relay"
 
 test-privilege-native: ## Opt-in isolated QEMU bootstrap proof (OMARCHY_PRIVILEGE_LAB=1)
 	@test "$(OMARCHY_PRIVILEGE_LAB)" = 1 || { echo "set OMARCHY_PRIVILEGE_LAB=1 to boot the disposable privilege lab" >&2; exit 2; }

@@ -76,6 +76,7 @@ PRODUCTION_ARTIFACT_PATHS: Final = {
     "native_broker": "native/privilege-broker",
     "native_protocol": "native/protocol-v2.json",
     "native_seat_observation_signer": "native/privilege-seat-observation-signer",
+    "root_scoped_relay": "root/privilege-scoped-relay",
     "policy_image_preparer": "native/policy-image-preparer",
     "policy_image_manifest": "policy/profile-manifest.json",
     "policy_image_snapshot": "policy/profile.squashfs",
@@ -148,6 +149,7 @@ _ROOT_PAYLOADS: Final = {
     "native_seat_observation_signer": (
         "/usr/libexec/omarchy-privilege/privilege-seat-observation-signer"
     ),
+    "root_scoped_relay": "/usr/libexec/omarchy-privilege/privilege-scoped-relay",
     "policy_image_preparer": "/usr/libexec/omarchy-privilege/policy-image-preparer",
     "policy_image_manifest": "/var/lib/omarchy-privilege/policy/profile-manifest.json",
     "policy_image_snapshot": "/var/lib/omarchy-privilege/policy/profile.squashfs",
@@ -176,6 +178,7 @@ _EXECUTABLE_ROLES: Final = frozenset(
         "helper_broker_popup_admission_sign",
         "native_broker",
         "native_seat_observation_signer",
+        "root_scoped_relay",
         "policy_image_preparer",
         "root_lifecycle_executor",
         "privilege_popup_verify",

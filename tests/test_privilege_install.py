@@ -28,6 +28,7 @@ if TYPE_CHECKING:
 _REQUIRED_ROOT_ARTIFACTS = {
     "helper_broker_popup_admission_sign": "crypto/privilege-broker-popup-admission-sign",
     "native_seat_observation_signer": "native/privilege-seat-observation-signer",
+    "root_scoped_relay": "root/privilege-scoped-relay",
     "root_seat_popup_service": "root/privilege-seat-popup-service",
 }
 _ROOT_PAYLOADS = {
@@ -43,6 +44,7 @@ _ROOT_PAYLOADS = {
     "native_seat_observation_signer": (
         "/usr/libexec/omarchy-privilege/privilege-seat-observation-signer"
     ),
+    "root_scoped_relay": "/usr/libexec/omarchy-privilege/privilege-scoped-relay",
     "policy_image_preparer": "/usr/libexec/omarchy-privilege/policy-image-preparer",
     "policy_image_manifest": "/var/lib/omarchy-privilege/policy/profile-manifest.json",
     "policy_image_snapshot": "/var/lib/omarchy-privilege/policy/profile.squashfs",
@@ -68,6 +70,7 @@ _EXECUTABLE_ROLES = frozenset(
         "helper_broker_popup_admission_sign",
         "native_broker",
         "native_seat_observation_signer",
+        "root_scoped_relay",
         "policy_image_preparer",
         "root_lifecycle_executor",
         "privilege_popup_verify",

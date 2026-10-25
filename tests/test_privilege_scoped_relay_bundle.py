@@ -38,6 +38,34 @@ def _build(*, source_root: Path, destination: Path) -> subprocess.CompletedProce
     )
 
 
+def test_root_candidate_build_stages_the_isolated_relay_at_its_catalogue_path(
+    tmp_path: Path,
+) -> None:
+    repository = Path(__file__).resolve().parent.parent
+    candidate = tmp_path / "candidate"
+    built = subprocess.run(
+        [
+            "make",
+            "--silent",
+            "build-privilege-root-relay",
+            f"PRIVILEGE_ROOT_CANDIDATE={candidate}",
+        ],
+        cwd=repository,
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+
+    assert built.returncode == 0, built.stderr
+    artifact = candidate / "root/privilege-scoped-relay"
+    reference = tmp_path / "reference"
+    assert _build(source_root=_source_root(), destination=reference).returncode == 0
+    assert artifact.read_bytes() == reference.read_bytes()
+    assert artifact.stat().st_mode & 0o777 == 0o755
+    assert not (candidate / "user").exists()
+
+
 def test_build_is_deterministic_and_contains_only_the_reviewed_sources(
     tmp_path: Path,
 ) -> None:
