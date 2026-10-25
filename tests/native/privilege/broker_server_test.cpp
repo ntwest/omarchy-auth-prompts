@@ -374,6 +374,17 @@ template <std::size_t Size>
     return encoded.has_value() ? *encoded : privilege::Bytes{};
 }
 
+[[nodiscard]] auto target_admission_probe_packet(const privilege::RequestId &request_id)
+    -> privilege::Bytes {
+    const auto encoded = privilege::encode_target_exchange_wire_request(
+        privilege::TargetExchangeWireRequest{privilege::TargetAdmissionProbeWireRequest{
+            .request_id = request_id,
+            .route_id = {.value = filled<16U>(1U)},
+            .seat_nonce = {.value = filled<32U>(71U)},
+        }});
+    return encoded.has_value() ? *encoded : privilege::Bytes{};
+}
+
 [[nodiscard]] auto status_wire_issue_packet(const std::byte first) -> privilege::Bytes {
     const privilege::StatusWireRequest request{
         privilege::StatusIssueWireRequest{.request_id = request_id(first)},
@@ -1055,6 +1066,25 @@ target_approve_refused_without_root_services(privilege::BrokerStatusServer &serv
                  "target approval denies without root policy and a held observed job");
 }
 
+[[nodiscard]] auto
+target_admission_probe_refused_without_root_services(privilege::BrokerStatusServer &server,
+                                                     const int client,
+                                                     const privilege::Bytes &frame) -> bool {
+    if (!check(write_packet(client, frame), "target admission probe sends") ||
+        !check(server.serve_request().has_value(),
+               "target admission probe receives an explicit refusal")) {
+        return false;
+    }
+    const privilege::TargetExchangePacketMetadata metadata{};
+    const auto response = privilege::decode_target_exchange_wire_response(
+        read_response(client), metadata, privilege::TargetExchangeOperation::admission_probe);
+    const auto *const refusal = response.has_value()
+                                    ? std::get_if<privilege::TargetExchangeWireRefusal>(&*response)
+                                    : nullptr;
+    return check(refusal != nullptr && refusal->error == privilege::Error::denied,
+                 "target admission probe denies without a live held precommit request");
+}
+
 [[nodiscard]] auto target_exchange_refuses_without_root_services_and_closes_on_loss() -> bool {
     const TemporaryDirectory directory;
     const auto endpoint = endpoint_for(directory);
@@ -1066,10 +1096,11 @@ target_approve_refused_without_root_services(privilege::BrokerStatusServer &serv
     const auto id = request_id(std::byte{0x3a});
     const auto cancel = target_cancel_packet(id);
     const auto active_result = target_active_result_packet(id);
+    const auto admission_probe = target_admission_probe_packet(id);
     Descriptor client = connect_client(endpoint.path);
     if (!check(directory.valid() && server.has_value() && !prepare.empty() && !boot.empty() &&
                    !observation.empty() && !approve.empty() && !cancel.empty() &&
-                   !active_result.empty() && client.get() >= 0,
+                   !active_result.empty() && !admission_probe.empty() && client.get() >= 0,
                "target exchange fixture creates") ||
         !check((*server)->accept_client().has_value(), "target exchange client accepts") ||
         !check(write_packet(client.get(), prepare), "target prepare sends") ||
@@ -1129,6 +1160,8 @@ target_approve_refused_without_root_services(privilege::BrokerStatusServer &serv
             : nullptr;
     if (!check(cancel_refusal != nullptr && cancel_refusal->error == privilege::Error::denied,
                "target cancel denies without root policy and result signer") ||
+        !target_admission_probe_refused_without_root_services(**server, client.get(),
+                                                              admission_probe) ||
         !check(write_packet(client.get(), active_result), "target active-result sends") ||
         !check((*server)->serve_request().has_value(),
                "target active-result receives an explicit refusal")) {

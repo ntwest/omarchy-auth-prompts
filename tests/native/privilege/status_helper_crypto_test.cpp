@@ -4,6 +4,8 @@
 #include "target_exchange_wire.hpp"
 #include "types.hpp"
 
+#include <array>
+#include <chrono>
 #include <cstddef>
 #include <expected>
 #include <filesystem>
@@ -136,6 +138,39 @@ namespace {
            !changed_signature.has_value() && changed_signature.error() == privilege::Error::denied;
 }
 
+[[nodiscard]] auto
+target_admission_probe_uses_distinct_domain(const privilege::StatusHelperCrypto &adapter,
+                                            const privilege::MachineIdentity &identity) -> bool {
+    const privilege::TargetAdmissionProbe probe{
+        .request_id = {.value = {std::byte{1}}},
+        .route_id = {.value = {std::byte{2}}},
+        .seat_nonce = {.value = std::array<std::byte, 32>{std::byte{3}}},
+        .challenge_digest = {.value = privilege::Bytes(32U, std::byte{4})},
+        .target_boot_identity = {.value = privilege::Bytes(32U, std::byte{5})},
+        .remaining_lifetime = std::chrono::seconds{9},
+    };
+    const auto started = std::chrono::steady_clock::now();
+    const auto signed_probe = adapter.sign_target_admission_probe(probe, identity);
+    const auto elapsed = std::chrono::steady_clock::now() - started;
+    if (!signed_probe.has_value() || signed_probe->record.size() != 140U ||
+        signed_probe->record[3] != std::byte{1} ||
+        !adapter.verify_target_admission_probe(*signed_probe, identity)) {
+        return false;
+    }
+    privilege::SignedTargetExecutionResult wrong_result;
+    wrong_result.record = signed_probe->record;
+    wrong_result.signature = signed_probe->signature;
+    wrong_result.signer = identity;
+    const auto wrong_domain = adapter.verify_target_result(wrong_result, identity);
+    auto changed = *signed_probe;
+    changed.probe.seat_nonce.value[0] = std::byte{6};
+    const auto changed_nonce = adapter.verify_target_admission_probe(changed, identity);
+    return !wrong_domain.has_value() && wrong_domain.error() == privilege::Error::denied &&
+           !changed_nonce.has_value() && changed_nonce.error() == privilege::Error::denied &&
+           elapsed >= std::chrono::seconds{1} &&
+           elapsed < privilege::StatusHelperCrypto::target_admission_signing_reserve();
+}
+
 [[nodiscard]] auto adapter_uses_status_domain_in_isolated_root() -> bool {
     const std::filesystem::path root =
         std::filesystem::current_path() / ("status-helper-fixture-" + std::to_string(::getpid()));
@@ -155,14 +190,17 @@ namespace {
         constexpr std::string_view signer =
             "#!/bin/sh\n"
             "[ \"$1\" = --purpose ] && [ \"$3\" = --key ] || exit 64\n"
-            "[ \"$2\" = status ] || [ \"$2\" = target-exchange-result-v1 ] || exit 64\n"
+            "[ \"$2\" = status ] || [ \"$2\" = target-exchange-result-v1 ] || [ \"$2\" = "
+            "target-admission-probe-v1 ] || exit 64\n"
+            "[ \"$2\" != target-admission-probe-v1 ] || /bin/sleep 1\n"
             "[ \"$4\" = /var/lib/omarchy-privilege/target-status ] || exit 64\n"
             "printf 'fixture-%s-signature:' \"$2\"; /bin/cat\n";
         constexpr std::string_view verifier =
             "#!/bin/python3\n"
             "import sys\n"
             "request = sys.stdin.buffer.read()\n"
-            "purpose = {'status': 5, 'target-exchange-result-v1': 184}.get(sys.argv[4])\n"
+            "purpose = {'status': 5, 'target-exchange-result-v1': 184, "
+            "'target-admission-probe-v1': 186}.get(sys.argv[4])\n"
             "if purpose is None or not request.startswith(b'PVRQ\\x01' + bytes([purpose])):\n"
             "    sys.exit(64)\n"
             "offset = 6\n"
@@ -180,7 +218,8 @@ namespace {
             "key = field()\n"
             "record = field()\n"
             "signature = field()\n"
-            "if record.startswith(b'PTXR\\x01\\xb8') != (purpose == 184):\n"
+            "if (purpose == 184 and not record.startswith(b'PTXR\\x01\\xb8')) or (purpose == 186 "
+            "and not record.startswith(b'TAP\\x01')):\n"
             "    sys.exit(64)\n"
             "if offset != len(request) or key != b'fixture-broker-key' or "
             "signature != b'fixture-' + sys.argv[4].encode() + b'-signature:' + record:\n"
@@ -220,9 +259,11 @@ namespace {
                 : privilege::Result<void>{std::unexpected{privilege::Error::unavailable}};
         const bool target_result_valid =
             adapter.has_value() && target_result_uses_distinct_domain(**adapter, identity);
+        const bool target_probe_valid =
+            adapter.has_value() && target_admission_probe_uses_distinct_domain(**adapter, identity);
         _exit(files && adapter.has_value() && signature.has_value() && verified.has_value() &&
                       !modified.has_value() && modified.error() == privilege::Error::denied &&
-                      target_result_valid
+                      target_result_valid && target_probe_valid
                   ? 0
                   : 1);
     }

@@ -417,4 +417,42 @@ auto StatusHelperCrypto::verify_target_result(const SignedTargetExecutionResult 
                          "target-exchange-result-v1", std::byte{0xB8});
 }
 
+auto StatusHelperCrypto::sign_target_admission_probe(const TargetAdmissionProbe &probe,
+                                                     const MachineIdentity &target_broker) const
+    -> Result<SignedTargetAdmissionProbe> {
+    const auto record = encode_target_admission_probe_record(probe);
+    if (!record.has_value() || target_broker.pinned_key.empty()) {
+        return std::unexpected{Error::invalid_input};
+    }
+    const auto signature =
+        sign_record(configuration_.signing_key, *record, "target-admission-probe-v1");
+    if (!signature.has_value()) {
+        return std::unexpected{signature.error()};
+    }
+    SignedTargetAdmissionProbe result{
+        .probe = probe,
+        .record = *record,
+        .signature = *signature,
+        .signer = target_broker,
+    };
+    const auto verified = verify_target_admission_probe(result, target_broker);
+    return verified.has_value()
+               ? Result<SignedTargetAdmissionProbe>{std::move(result)}
+               : Result<SignedTargetAdmissionProbe>{std::unexpected{verified.error()}};
+}
+
+auto StatusHelperCrypto::verify_target_admission_probe(const SignedTargetAdmissionProbe &probe,
+                                                       const MachineIdentity &target_broker) const
+    -> Result<void> {
+    if (target_broker.pinned_key.empty() || probe.signer.pinned_key != target_broker.pinned_key) {
+        return std::unexpected{Error::denied};
+    }
+    const auto canonical = encode_target_admission_probe_record(probe.probe);
+    if (!canonical.has_value() || *canonical != probe.record) {
+        return std::unexpected{Error::denied};
+    }
+    return verify_record(target_broker, probe.record, probe.signature, "target-admission-probe-v1",
+                         std::byte{0xBA});
+}
+
 } // namespace omarchy::privilege

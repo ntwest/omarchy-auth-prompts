@@ -6,6 +6,7 @@
 #include "status_protocol.hpp"
 #include "types.hpp"
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <variant>
@@ -31,6 +32,7 @@ enum class TargetExchangeOperation : std::uint8_t {
     active_result = 4U,
     seat_boot_proof = 5U,
     seat_observation = 6U,
+    admission_probe = 7U,
 };
 
 // The POR is retained as exact record and signature bytes. Its decoded attestation is only a
@@ -64,15 +66,40 @@ struct TargetActiveResultWireRequest final {
     RequestId request_id;
 };
 
+// A seat-created nonce asks the target to prove that this exact request remains in its held
+// precommit state. The target derives every other field from its retained challenge.
+struct TargetAdmissionProbeWireRequest final {
+    RequestId request_id;
+    RouteId route_id;
+    Nonce seat_nonce;
+};
+
 using TargetExchangeWireRequest =
     std::variant<TargetPrepareWireRequest, TargetApproveWireRequest, TargetSeatBootProofWireRequest,
                  TargetSeatObservationWireRequest, TargetCancelWireRequest,
-                 TargetActiveResultWireRequest>;
+                 TargetActiveResultWireRequest, TargetAdmissionProbeWireRequest>;
 
 // PTXR records use a dedicated signing namespace. An enrolled target verifier must verify this
 // purpose, rather than accepting a recovery-status signature for an active exchange result.
 enum class TargetExchangeResultSignaturePurpose : std::uint8_t {
     target_exchange_result_v1 = 0xB8U,
+    target_admission_probe_v1 = 0xBAU,
+};
+
+struct TargetAdmissionProbe final {
+    RequestId request_id;
+    RouteId route_id;
+    Nonce seat_nonce;
+    ChallengeDigest challenge_digest;
+    BootIdentity target_boot_identity;
+    std::chrono::nanoseconds remaining_lifetime{};
+};
+
+struct SignedTargetAdmissionProbe final {
+    TargetAdmissionProbe probe;
+    Bytes record;
+    Bytes signature;
+    MachineIdentity signer;
 };
 
 // The outer operation prevents a signed result for one exchange action from serving another.
@@ -123,6 +150,10 @@ struct TargetActiveResultWireSuccess final {
     SignedTargetExecutionResult result;
 };
 
+struct TargetAdmissionProbeWireSuccess final {
+    SignedTargetAdmissionProbe proof;
+};
+
 struct TargetExchangeWireRefusal final {
     TargetExchangeOperation operation{TargetExchangeOperation::prepare};
     Error error{Error::denied};
@@ -131,12 +162,17 @@ struct TargetExchangeWireRefusal final {
 using TargetExchangeWireResponse =
     std::variant<TargetPrepareWireSuccess, TargetApproveWireSuccess, TargetSeatBootProofWireSuccess,
                  TargetSeatObservationWireSuccess, TargetCancelWireSuccess,
-                 TargetActiveResultWireSuccess, TargetExchangeWireRefusal>;
+                 TargetActiveResultWireSuccess, TargetAdmissionProbeWireSuccess,
+                 TargetExchangeWireRefusal>;
 
 [[nodiscard]] auto encode_target_execution_result_record(const TargetExecutionResult &result)
     -> Result<Bytes>;
 [[nodiscard]] auto decode_target_execution_result_record(ByteView record)
     -> Result<TargetExecutionResult>;
+[[nodiscard]] auto encode_target_admission_probe_record(const TargetAdmissionProbe &probe)
+    -> Result<Bytes>;
+[[nodiscard]] auto decode_target_admission_probe_record(ByteView record)
+    -> Result<TargetAdmissionProbe>;
 [[nodiscard]] auto is_target_exchange_wire_request(ByteView frame) -> bool;
 [[nodiscard]] auto is_target_exchange_wire_response(ByteView frame) -> bool;
 [[nodiscard]] auto encode_target_exchange_wire_request(const TargetExchangeWireRequest &request)

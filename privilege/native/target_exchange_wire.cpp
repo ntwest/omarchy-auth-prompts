@@ -16,6 +16,7 @@
 #include <limits>
 #include <optional>
 #include <span>
+#include <type_traits>
 #include <utility>
 #include <variant>
 
@@ -30,6 +31,12 @@ constexpr std::array response_magic{
 };
 constexpr std::array result_magic{
     std::byte{'P'}, std::byte{'T'}, std::byte{'X'}, std::byte{'R'}, std::byte{1},
+};
+constexpr std::array admission_probe_magic{
+    std::byte{'T'},
+    std::byte{'A'},
+    std::byte{'P'},
+    std::byte{1},
 };
 constexpr std::byte success_tag{0U};
 constexpr std::byte refusal_tag{0xFFU};
@@ -67,6 +74,15 @@ class Writer final {
         return true;
     }
 
+    [[nodiscard]] auto u64(const std::uint64_t value) -> bool {
+        for (int shift{56}; shift >= 0; shift -= 8) {
+            if (!byte(static_cast<std::byte>(value >> static_cast<unsigned int>(shift)))) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     [[nodiscard]] auto blob(const ByteView value, const std::size_t maximum) -> bool {
         if (value.empty() || value.size() > maximum ||
             value.size() > std::numeric_limits<std::uint32_t>::max()) {
@@ -97,6 +113,18 @@ class Reader final {
     [[nodiscard]] auto u32() -> Result<std::uint32_t> {
         std::uint32_t value{};
         for (unsigned int index{}; index < 4U; ++index) {
+            const auto item = byte();
+            if (!item.has_value()) {
+                return std::unexpected{item.error()};
+            }
+            value = (value << 8U) | std::to_integer<std::uint8_t>(*item);
+        }
+        return value;
+    }
+
+    [[nodiscard]] auto u64() -> Result<std::uint64_t> {
+        std::uint64_t value{};
+        for (unsigned int index{}; index < 8U; ++index) {
             const auto item = byte();
             if (!item.has_value()) {
                 return std::unexpected{item.error()};
@@ -159,6 +187,8 @@ template <std::size_t Size>
         return TargetExchangeOperation::seat_boot_proof;
     case 6U:
         return TargetExchangeOperation::seat_observation;
+    case 7U:
+        return TargetExchangeOperation::admission_probe;
     default:
         return std::nullopt;
     }
@@ -179,6 +209,8 @@ template <std::size_t Size>
         return std::byte{5U};
     case TargetExchangeOperation::seat_observation:
         return std::byte{6U};
+    case TargetExchangeOperation::admission_probe:
+        return std::byte{7U};
     }
     return std::nullopt;
 }
@@ -329,6 +361,9 @@ template <std::size_t Size>
     if (std::holds_alternative<TargetCancelWireRequest>(request)) {
         return TargetExchangeOperation::cancel;
     }
+    if (std::holds_alternative<TargetAdmissionProbeWireRequest>(request)) {
+        return TargetExchangeOperation::admission_probe;
+    }
     return TargetExchangeOperation::active_result;
 }
 
@@ -355,6 +390,9 @@ template <std::size_t Size>
     }
     if (std::holds_alternative<TargetActiveResultWireSuccess>(response)) {
         return TargetExchangeOperation::active_result;
+    }
+    if (std::holds_alternative<TargetAdmissionProbeWireSuccess>(response)) {
+        return TargetExchangeOperation::admission_probe;
     }
     return std::nullopt;
 }
@@ -437,6 +475,48 @@ template <std::size_t Size>
                : Result<SignedTargetExecutionResult>{std::unexpected{Error::invalid_input}};
 }
 
+[[nodiscard]] auto canonical_signed_admission_probe(const SignedTargetAdmissionProbe &value)
+    -> bool {
+    const auto record = encode_target_admission_probe_record(value.probe);
+    return record.has_value() && *record == value.record && !value.signature.empty() &&
+           value.signature.size() <= Limits::maximum_frame_bytes &&
+           !value.signer.pinned_key.empty() &&
+           value.signer.pinned_key.size() <= maximum_machine_identity_bytes;
+}
+
+[[nodiscard]] auto write_signed_admission_probe(Writer &writer,
+                                                const SignedTargetAdmissionProbe &value) -> bool {
+    return canonical_signed_admission_probe(value) &&
+           writer.blob(value.record, Limits::maximum_frame_bytes) &&
+           writer.blob(value.signature, Limits::maximum_frame_bytes) &&
+           writer.blob(value.signer.pinned_key, maximum_machine_identity_bytes);
+}
+
+[[nodiscard]] auto read_signed_admission_probe(Reader &reader)
+    -> Result<SignedTargetAdmissionProbe> {
+    const auto record = reader.blob(Limits::maximum_frame_bytes);
+    const auto signature = record.has_value() ? reader.blob(Limits::maximum_frame_bytes)
+                                              : Result<Bytes>{std::unexpected{record.error()}};
+    const auto signer = signature.has_value() ? reader.blob(maximum_machine_identity_bytes)
+                                              : Result<Bytes>{std::unexpected{signature.error()}};
+    const auto probe = record.has_value()
+                           ? decode_target_admission_probe_record(*record)
+                           : Result<TargetAdmissionProbe>{std::unexpected{record.error()}};
+    if (!record.has_value() || !signature.has_value() || !signer.has_value() ||
+        !probe.has_value()) {
+        return std::unexpected{Error::invalid_input};
+    }
+    SignedTargetAdmissionProbe decoded{
+        .probe = *probe,
+        .record = *record,
+        .signature = *signature,
+        .signer = {.pinned_key = *signer},
+    };
+    return canonical_signed_admission_probe(decoded)
+               ? Result<SignedTargetAdmissionProbe>{std::move(decoded)}
+               : Result<SignedTargetAdmissionProbe>{std::unexpected{Error::invalid_input}};
+}
+
 [[nodiscard]] auto write_freshness(Writer &writer, const SeatFreshnessChallenge &challenge)
     -> bool {
     const auto frame = encode_seat_observation_wire_request({.challenge = challenge});
@@ -460,22 +540,21 @@ template <std::size_t Size>
            writer.blob(request.proof.signature, Limits::maximum_frame_bytes);
 }
 
+[[nodiscard]] auto write_prepare_request(Writer &writer, const TargetPrepareWireRequest &request)
+    -> bool {
+    const auto invocation = encode_invocation_record(request.invocation);
+    return invocation.has_value() && canonical_prepare(request) &&
+           writer.blob(*invocation, Limits::maximum_frame_bytes) &&
+           writer.blob(request.origin_record, maximum_origin_record_bytes) &&
+           writer.blob(request.origin_signature, Limits::maximum_frame_bytes);
+}
+
 [[nodiscard]] auto write_seat_observation_request(Writer &writer,
                                                   const TargetSeatObservationWireRequest &request)
     -> bool {
     const auto record = encode_seat_observation_record(request.observation.observation);
     return record.has_value() && writer.blob(*record, maximum_seat_record_bytes) &&
            writer.blob(request.observation.signature, Limits::maximum_frame_bytes);
-}
-
-[[nodiscard]] auto write_seat_success(Writer &writer, const TargetExchangeWireResponse &response)
-    -> bool {
-    if (const auto *const boot = std::get_if<TargetSeatBootProofWireSuccess>(&response);
-        boot != nullptr) {
-        return write_freshness(writer, boot->challenge);
-    }
-    const auto *const observation = std::get_if<TargetSeatObservationWireSuccess>(&response);
-    return observation != nullptr && write_freshness(writer, observation->next_challenge);
 }
 
 [[nodiscard]] auto read_seat_success(Reader &reader, const TargetExchangeOperation operation)
@@ -565,6 +644,73 @@ auto decode_target_execution_result_record(const ByteView record) -> Result<Targ
                : Result<TargetExecutionResult>{std::unexpected{Error::invalid_input}};
 }
 
+auto encode_target_admission_probe_record(const TargetAdmissionProbe &probe) -> Result<Bytes> {
+    const auto remaining = probe.remaining_lifetime.count();
+    if (!valid_request_id(probe.request_id) || !nonzero(probe.route_id.value) ||
+        !nonzero(probe.seat_nonce.value) || probe.challenge_digest.value.size() != 32U ||
+        !std::ranges::any_of(probe.challenge_digest.value,
+                             [](const std::byte value) { return value != std::byte{}; }) ||
+        probe.target_boot_identity.value.size() != 32U ||
+        !std::ranges::any_of(probe.target_boot_identity.value,
+                             [](const std::byte value) { return value != std::byte{}; }) ||
+        remaining <= 0) {
+        return std::unexpected{Error::invalid_input};
+    }
+    Writer writer;
+    if (!writer.bytes(admission_probe_magic) || !writer.bytes(probe.request_id.value) ||
+        !writer.bytes(probe.route_id.value) || !writer.bytes(probe.seat_nonce.value) ||
+        !writer.bytes(probe.challenge_digest.value) ||
+        !writer.bytes(probe.target_boot_identity.value) ||
+        !writer.u64(static_cast<std::uint64_t>(remaining))) {
+        return std::unexpected{Error::invalid_input};
+    }
+    return std::move(writer).release();
+}
+
+auto decode_target_admission_probe_record(const ByteView record) -> Result<TargetAdmissionProbe> {
+    constexpr std::size_t expected_bytes{140U};
+    if (record.size() != expected_bytes ||
+        !std::ranges::equal(record.first(admission_probe_magic.size()), admission_probe_magic)) {
+        return std::unexpected{Error::invalid_input};
+    }
+    Reader reader{record.subspan(admission_probe_magic.size())};
+    const auto request = reader.identifier<16U>();
+    const auto route = request.has_value()
+                           ? reader.identifier<16U>()
+                           : Result<std::array<std::byte, 16>>{std::unexpected{request.error()}};
+    const auto nonce = route.has_value()
+                           ? reader.identifier<32U>()
+                           : Result<std::array<std::byte, 32>>{std::unexpected{route.error()}};
+    const auto digest = nonce.has_value()
+                            ? reader.identifier<32U>()
+                            : Result<std::array<std::byte, 32>>{std::unexpected{nonce.error()}};
+    const auto boot = digest.has_value()
+                          ? reader.identifier<32U>()
+                          : Result<std::array<std::byte, 32>>{std::unexpected{digest.error()}};
+    const auto lifetime =
+        boot.has_value() ? reader.u64() : Result<std::uint64_t>{std::unexpected{boot.error()}};
+    if (!request.has_value() || !route.has_value() || !nonce.has_value() || !digest.has_value() ||
+        !boot.has_value() || !lifetime.has_value() || !reader.at_end() || !nonzero(*request) ||
+        !nonzero(*route) || !nonzero(*nonce) ||
+        !std::ranges::any_of(*digest, [](const std::byte value) { return value != std::byte{}; }) ||
+        !nonzero(*boot) || *lifetime == 0U ||
+        *lifetime > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) {
+        return std::unexpected{Error::invalid_input};
+    }
+    TargetAdmissionProbe decoded{
+        .request_id = {.value = *request},
+        .route_id = {.value = *route},
+        .seat_nonce = {.value = *nonce},
+        .challenge_digest = {.value = Bytes{digest->begin(), digest->end()}},
+        .target_boot_identity = {.value = Bytes{boot->begin(), boot->end()}},
+        .remaining_lifetime = std::chrono::nanoseconds{static_cast<std::int64_t>(*lifetime)},
+    };
+    const auto canonical = encode_target_admission_probe_record(decoded);
+    return canonical.has_value() && std::ranges::equal(*canonical, record)
+               ? Result<TargetAdmissionProbe>{std::move(decoded)}
+               : Result<TargetAdmissionProbe>{std::unexpected{Error::invalid_input}};
+}
+
 auto is_target_exchange_wire_request(const ByteView frame) -> bool {
     return frame_has_header(frame, request_magic);
 }
@@ -573,53 +719,42 @@ auto is_target_exchange_wire_response(const ByteView frame) -> bool {
     return frame_has_header(frame, response_magic);
 }
 
+namespace {
+[[nodiscard]] auto write_request_payload(Writer &writer, const TargetExchangeWireRequest &request)
+    -> bool {
+    return std::visit(
+        [&writer](const auto &value) -> bool {
+            using Value = std::decay_t<decltype(value)>;
+            if constexpr (std::is_same_v<Value, TargetPrepareWireRequest>) {
+                return write_prepare_request(writer, value);
+            } else if constexpr (std::is_same_v<Value, TargetApproveWireRequest>) {
+                const auto record = encode_approval_record_v2(approval_record_for(value.approval));
+                return record.has_value() && canonical_approval(value.approval) &&
+                       writer.blob(*record, maximum_approval_record_bytes) &&
+                       writer.byte(std::byte{0x03U}) &&
+                       writer.blob(value.approval.signature, Limits::maximum_frame_bytes);
+            } else if constexpr (std::is_same_v<Value, TargetSeatBootProofWireRequest>) {
+                return write_seat_boot_request(writer, value);
+            } else if constexpr (std::is_same_v<Value, TargetSeatObservationWireRequest>) {
+                return write_seat_observation_request(writer, value);
+            } else if constexpr (std::is_same_v<Value, TargetAdmissionProbeWireRequest>) {
+                return valid_request_id(value.request_id) && nonzero(value.route_id.value) &&
+                       nonzero(value.seat_nonce.value) && writer.bytes(value.request_id.value) &&
+                       writer.bytes(value.route_id.value) && writer.bytes(value.seat_nonce.value);
+            } else {
+                return valid_request_id(value.request_id) && writer.bytes(value.request_id.value);
+            }
+        },
+        request);
+}
+} // namespace
+
 auto encode_target_exchange_wire_request(const TargetExchangeWireRequest &request)
     -> Result<Bytes> {
     Writer writer;
     const auto operation = operation_to_byte(request_operation(request));
-    if (!operation.has_value() || !writer.bytes(request_magic) || !writer.byte(*operation)) {
-        return std::unexpected{Error::invalid_input};
-    }
-    if (const auto *const prepare = std::get_if<TargetPrepareWireRequest>(&request);
-        prepare != nullptr) {
-        const auto invocation = encode_invocation_record(prepare->invocation);
-        if (!invocation.has_value() || !canonical_prepare(*prepare) ||
-            !writer.blob(*invocation, Limits::maximum_frame_bytes) ||
-            !writer.blob(prepare->origin_record, maximum_origin_record_bytes) ||
-            !writer.blob(prepare->origin_signature, Limits::maximum_frame_bytes)) {
-            return std::unexpected{Error::invalid_input};
-        }
-    } else if (const auto *const approve = std::get_if<TargetApproveWireRequest>(&request);
-               approve != nullptr) {
-        const auto record = encode_approval_record_v2(approval_record_for(approve->approval));
-        if (!record.has_value() || !canonical_approval(approve->approval) ||
-            !writer.blob(*record, maximum_approval_record_bytes) ||
-            !writer.byte(std::byte{0x03U}) ||
-            !writer.blob(approve->approval.signature, Limits::maximum_frame_bytes)) {
-            return std::unexpected{Error::invalid_input};
-        }
-    } else if (const auto *const boot = std::get_if<TargetSeatBootProofWireRequest>(&request);
-               boot != nullptr) {
-        if (!write_seat_boot_request(writer, *boot)) {
-            return std::unexpected{Error::invalid_input};
-        }
-    } else if (const auto *const observation =
-                   std::get_if<TargetSeatObservationWireRequest>(&request);
-               observation != nullptr) {
-        if (!write_seat_observation_request(writer, *observation)) {
-            return std::unexpected{Error::invalid_input};
-        }
-    } else if (const auto *const cancel = std::get_if<TargetCancelWireRequest>(&request);
-               cancel != nullptr) {
-        if (!valid_request_id(cancel->request_id) || !writer.bytes(cancel->request_id.value)) {
-            return std::unexpected{Error::invalid_input};
-        }
-    } else if (const auto *const active = std::get_if<TargetActiveResultWireRequest>(&request);
-               active != nullptr) {
-        if (!valid_request_id(active->request_id) || !writer.bytes(active->request_id.value)) {
-            return std::unexpected{Error::invalid_input};
-        }
-    } else {
+    if (!operation.has_value() || !writer.bytes(request_magic) || !writer.byte(*operation) ||
+        !write_request_payload(writer, request)) {
         return std::unexpected{Error::invalid_input};
     }
     return std::move(writer).release();
@@ -693,6 +828,67 @@ namespace {
     return TargetSeatObservationWireRequest{.observation = std::move(signed_observation)};
 }
 
+[[nodiscard]] auto decode_approve_request(Reader &reader) -> Result<TargetExchangeWireRequest> {
+    const auto record = reader.blob(maximum_approval_record_bytes);
+    const auto flags =
+        record.has_value() ? reader.byte() : Result<std::byte>{std::unexpected{record.error()}};
+    const auto signature = flags.has_value() ? reader.blob(Limits::maximum_frame_bytes)
+                                             : Result<Bytes>{std::unexpected{flags.error()}};
+    const auto approval_record = record.has_value()
+                                     ? decode_approval_record_v2(*record)
+                                     : Result<ApprovalRecordV2>{std::unexpected{record.error()}};
+    if (!record.has_value() || !flags.has_value() || *flags != std::byte{0x03U} ||
+        !signature.has_value() || !approval_record.has_value() || !reader.at_end()) {
+        return std::unexpected{Error::invalid_input};
+    }
+    Approval approval{
+        .protocol_version = approval_record->protocol_version,
+        .purpose = SignedPurpose::approval_v2,
+        .request_id = approval_record->request_id,
+        .route_id = approval_record->route_id,
+        .nonce = approval_record->target_nonce,
+        .challenge_digest = approval_record->challenge_digest,
+        .selected_key = approval_record->selected_key,
+        .signature = *signature,
+        .user_present = true,
+        .user_verified = true,
+    };
+    return canonical_approval(approval)
+               ? Result<TargetExchangeWireRequest>{TargetApproveWireRequest{
+                     .approval = std::move(approval),
+                 }}
+               : Result<TargetExchangeWireRequest>{std::unexpected{Error::invalid_input}};
+}
+
+[[nodiscard]] auto decode_admission_probe_request(Reader &reader, const RequestId &id)
+    -> Result<TargetExchangeWireRequest> {
+    const auto route = reader.identifier<16U>();
+    const auto nonce = route.has_value()
+                           ? reader.identifier<32U>()
+                           : Result<std::array<std::byte, 32>>{std::unexpected{route.error()}};
+    if (!route.has_value() || !nonce.has_value() || !reader.at_end() || !nonzero(*route) ||
+        !nonzero(*nonce)) {
+        return std::unexpected{Error::invalid_input};
+    }
+    return TargetAdmissionProbeWireRequest{
+        .request_id = id,
+        .route_id = {.value = *route},
+        .seat_nonce = {.value = *nonce},
+    };
+}
+
+[[nodiscard]] auto decode_id_only_request(const Reader &reader,
+                                          const TargetExchangeOperation operation,
+                                          const RequestId &id)
+    -> Result<TargetExchangeWireRequest> {
+    if (!reader.at_end()) {
+        return std::unexpected{Error::invalid_input};
+    }
+    return operation == TargetExchangeOperation::cancel
+               ? Result<TargetExchangeWireRequest>{TargetCancelWireRequest{.request_id = id}}
+               : Result<TargetExchangeWireRequest>{TargetActiveResultWireRequest{.request_id = id}};
+}
+
 } // namespace
 
 auto decode_target_exchange_wire_request(const ByteView frame,
@@ -712,35 +908,7 @@ auto decode_target_exchange_wire_request(const ByteView frame,
         return decode_prepare_request(reader);
     }
     if (*operation == TargetExchangeOperation::approve) {
-        const auto record = reader.blob(maximum_approval_record_bytes);
-        const auto flags =
-            record.has_value() ? reader.byte() : Result<std::byte>{std::unexpected{record.error()}};
-        const auto signature = flags.has_value() ? reader.blob(Limits::maximum_frame_bytes)
-                                                 : Result<Bytes>{std::unexpected{flags.error()}};
-        const auto approval_record =
-            record.has_value() ? decode_approval_record_v2(*record)
-                               : Result<ApprovalRecordV2>{std::unexpected{record.error()}};
-        if (!record.has_value() || !flags.has_value() || *flags != std::byte{0x03U} ||
-            !signature.has_value() || !approval_record.has_value() || !reader.at_end()) {
-            return std::unexpected{Error::invalid_input};
-        }
-        Approval approval{
-            .protocol_version = approval_record->protocol_version,
-            .purpose = SignedPurpose::approval_v2,
-            .request_id = approval_record->request_id,
-            .route_id = approval_record->route_id,
-            .nonce = approval_record->target_nonce,
-            .challenge_digest = approval_record->challenge_digest,
-            .selected_key = approval_record->selected_key,
-            .signature = *signature,
-            .user_present = true,
-            .user_verified = true,
-        };
-        return canonical_approval(approval)
-                   ? Result<TargetExchangeWireRequest>{TargetApproveWireRequest{
-                         .approval = std::move(approval),
-                     }}
-                   : Result<TargetExchangeWireRequest>{std::unexpected{Error::invalid_input}};
+        return decode_approve_request(reader);
     }
     if (*operation == TargetExchangeOperation::seat_boot_proof) {
         return decode_seat_boot_request(reader);
@@ -749,14 +917,92 @@ auto decode_target_exchange_wire_request(const ByteView frame,
         return decode_seat_observation_request(reader);
     }
     const auto request_id = reader.identifier<16U>();
-    if (!request_id.has_value() || !reader.at_end() || !nonzero(*request_id)) {
+    if (!request_id.has_value() || !nonzero(*request_id)) {
         return std::unexpected{Error::invalid_input};
     }
     const RequestId id{.value = *request_id};
-    return *operation == TargetExchangeOperation::cancel
-               ? Result<TargetExchangeWireRequest>{TargetCancelWireRequest{.request_id = id}}
-               : Result<TargetExchangeWireRequest>{TargetActiveResultWireRequest{.request_id = id}};
+    return *operation == TargetExchangeOperation::admission_probe
+               ? decode_admission_probe_request(reader, id)
+               : decode_id_only_request(reader, *operation, id);
 }
+
+namespace {
+[[nodiscard]] auto write_response_payload(Writer &writer,
+                                          const TargetExchangeWireResponse &response) -> bool {
+    return std::visit(
+        [&writer](const auto &value) -> bool {
+            using Value = std::decay_t<decltype(value)>;
+            if constexpr (std::is_same_v<Value, TargetExchangeWireRefusal>) {
+                return valid_error(value.error) && writer.byte(refusal_tag) &&
+                       writer.byte(static_cast<std::byte>(value.error));
+            } else if constexpr (std::is_same_v<Value, TargetPrepareWireSuccess>) {
+                return writer.byte(success_tag) && write_signed_challenge(writer, value.challenge);
+            } else if constexpr (std::is_same_v<Value, TargetSeatBootProofWireSuccess>) {
+                return writer.byte(success_tag) && write_freshness(writer, value.challenge);
+            } else if constexpr (std::is_same_v<Value, TargetSeatObservationWireSuccess>) {
+                return writer.byte(success_tag) && write_freshness(writer, value.next_challenge);
+            } else if constexpr (std::is_same_v<Value, TargetAdmissionProbeWireSuccess>) {
+                return writer.byte(success_tag) &&
+                       write_signed_admission_probe(writer, value.proof);
+            } else if constexpr (std::is_same_v<Value, TargetApproveWireSuccess>) {
+                return value.result.state.operation == TargetExchangeOperation::approve &&
+                       writer.byte(success_tag) && write_signed_result(writer, value.result);
+            } else if constexpr (std::is_same_v<Value, TargetCancelWireSuccess>) {
+                return value.result.state.operation == TargetExchangeOperation::cancel &&
+                       writer.byte(success_tag) && write_signed_result(writer, value.result);
+            } else {
+                return value.result.state.operation == TargetExchangeOperation::active_result &&
+                       writer.byte(success_tag) && write_signed_result(writer, value.result);
+            }
+        },
+        response);
+}
+
+[[nodiscard]] auto decode_refusal_response(Reader &reader, const TargetExchangeOperation operation)
+    -> Result<TargetExchangeWireResponse> {
+    const auto error_byte = reader.byte();
+    const auto error = error_byte.has_value() ? error_from_byte(*error_byte) : std::nullopt;
+    if (!error.has_value() || !reader.at_end()) {
+        return std::unexpected{Error::invalid_input};
+    }
+    return TargetExchangeWireRefusal{.operation = operation, .error = *error};
+}
+
+[[nodiscard]] auto decode_success_response(Reader &reader, const TargetExchangeOperation operation)
+    -> Result<TargetExchangeWireResponse> {
+    if (operation == TargetExchangeOperation::prepare) {
+        const auto challenge = read_signed_challenge(reader);
+        return challenge.has_value() && reader.at_end()
+                   ? Result<TargetExchangeWireResponse>{TargetPrepareWireSuccess{
+                         .challenge = *challenge,
+                     }}
+                   : Result<TargetExchangeWireResponse>{std::unexpected{Error::invalid_input}};
+    }
+    if (operation == TargetExchangeOperation::seat_boot_proof ||
+        operation == TargetExchangeOperation::seat_observation) {
+        return read_seat_success(reader, operation);
+    }
+    if (operation == TargetExchangeOperation::admission_probe) {
+        const auto proof = read_signed_admission_probe(reader);
+        return proof.has_value() && reader.at_end()
+                   ? Result<TargetExchangeWireResponse>{TargetAdmissionProbeWireSuccess{
+                         .proof = *proof,
+                     }}
+                   : Result<TargetExchangeWireResponse>{std::unexpected{Error::invalid_input}};
+    }
+    const auto result = read_signed_result(reader, operation);
+    if (!result.has_value() || !reader.at_end()) {
+        return std::unexpected{Error::invalid_input};
+    }
+    if (operation == TargetExchangeOperation::approve) {
+        return TargetApproveWireSuccess{.result = *result};
+    }
+    if (operation == TargetExchangeOperation::cancel) {
+        return TargetCancelWireSuccess{.result = *result};
+    }
+    return TargetActiveResultWireSuccess{.result = *result};
+}
+} // namespace
 
 auto encode_target_exchange_wire_response(const TargetExchangeWireResponse &response)
     -> Result<Bytes> {
@@ -765,41 +1011,8 @@ auto encode_target_exchange_wire_response(const TargetExchangeWireResponse &resp
         operation.has_value() ? operation_to_byte(*operation) : std::nullopt;
     Writer writer;
     if (!operation_byte.has_value() || !writer.bytes(response_magic) ||
-        !writer.byte(*operation_byte)) {
+        !writer.byte(*operation_byte) || !write_response_payload(writer, response)) {
         return std::unexpected{Error::invalid_input};
-    }
-    if (const auto *const refusal = std::get_if<TargetExchangeWireRefusal>(&response);
-        refusal != nullptr) {
-        if (!valid_error(refusal->error) || !writer.byte(refusal_tag) ||
-            !writer.byte(static_cast<std::byte>(refusal->error))) {
-            return std::unexpected{Error::invalid_input};
-        }
-    } else if (const auto *const prepare = std::get_if<TargetPrepareWireSuccess>(&response);
-               prepare != nullptr) {
-        if (!writer.byte(success_tag) || !write_signed_challenge(writer, prepare->challenge)) {
-            return std::unexpected{Error::invalid_input};
-        }
-    } else if (std::holds_alternative<TargetSeatBootProofWireSuccess>(response) ||
-               std::holds_alternative<TargetSeatObservationWireSuccess>(response)) {
-        if (!writer.byte(success_tag) || !write_seat_success(writer, response)) {
-            return std::unexpected{Error::invalid_input};
-        }
-    } else {
-        const SignedTargetExecutionResult *result{};
-        if (const auto *const approve = std::get_if<TargetApproveWireSuccess>(&response);
-            approve != nullptr) {
-            result = &approve->result;
-        } else if (const auto *const cancel = std::get_if<TargetCancelWireSuccess>(&response);
-                   cancel != nullptr) {
-            result = &cancel->result;
-        } else if (const auto *const active = std::get_if<TargetActiveResultWireSuccess>(&response);
-                   active != nullptr) {
-            result = &active->result;
-        }
-        if (result == nullptr || result->state.operation != *operation ||
-            !writer.byte(success_tag) || !write_signed_result(writer, *result)) {
-            return std::unexpected{Error::invalid_input};
-        }
     }
     return std::move(writer).release();
 }
@@ -822,38 +1035,11 @@ auto decode_target_exchange_wire_response(const ByteView frame,
         return std::unexpected{Error::invalid_input};
     }
     if (*tag == refusal_tag) {
-        const auto error_byte = reader.byte();
-        const auto error = error_byte.has_value() ? error_from_byte(*error_byte) : std::nullopt;
-        if (!error.has_value() || !reader.at_end()) {
-            return std::unexpected{Error::invalid_input};
-        }
-        return TargetExchangeWireRefusal{.operation = *operation, .error = *error};
+        return decode_refusal_response(reader, *operation);
     }
-    if (*tag != success_tag) {
-        return std::unexpected{Error::invalid_input};
-    }
-    if (*operation == TargetExchangeOperation::prepare) {
-        const auto challenge = read_signed_challenge(reader);
-        if (!challenge.has_value() || !reader.at_end()) {
-            return std::unexpected{Error::invalid_input};
-        }
-        return TargetPrepareWireSuccess{.challenge = *challenge};
-    }
-    if (*operation == TargetExchangeOperation::seat_boot_proof ||
-        *operation == TargetExchangeOperation::seat_observation) {
-        return read_seat_success(reader, *operation);
-    }
-    const auto result = read_signed_result(reader, *operation);
-    if (!result.has_value() || !reader.at_end()) {
-        return std::unexpected{Error::invalid_input};
-    }
-    if (*operation == TargetExchangeOperation::approve) {
-        return TargetApproveWireSuccess{.result = *result};
-    }
-    if (*operation == TargetExchangeOperation::cancel) {
-        return TargetCancelWireSuccess{.result = *result};
-    }
-    return TargetActiveResultWireSuccess{.result = *result};
+    return *tag == success_tag
+               ? decode_success_response(reader, *operation)
+               : Result<TargetExchangeWireResponse>{std::unexpected{Error::invalid_input}};
 }
 
 } // namespace omarchy::privilege

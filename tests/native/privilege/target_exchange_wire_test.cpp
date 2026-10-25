@@ -6,6 +6,7 @@
 #include "target_exchange_wire.hpp"
 #include "types.hpp"
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstddef>
@@ -25,6 +26,9 @@ namespace {
 static_assert(static_cast<std::uint8_t>(
                   privilege::TargetExchangeResultSignaturePurpose::target_exchange_result_v1) ==
               0xB8U);
+static_assert(static_cast<std::uint8_t>(
+                  privilege::TargetExchangeResultSignaturePurpose::target_admission_probe_v1) ==
+              0xBAU);
 
 [[nodiscard]] auto check(const bool condition, const std::string_view label) -> bool {
     if (!condition) {
@@ -440,6 +444,83 @@ struct Fixture final {
                  "active-result response round trips an operation-bound result");
 }
 
+[[nodiscard]] auto round_trips_target_admission_probe() -> bool {
+    const privilege::TargetExchangePacketMetadata metadata{};
+    const privilege::TargetAdmissionProbe probe{
+        .request_id = {.value = filled<16U>(1U)},
+        .route_id = {.value = filled<16U>(21U)},
+        .seat_nonce = {.value = filled<32U>(41U)},
+        .challenge_digest = {.value = bytes("01234567890123456789012345678901")},
+        .target_boot_identity =
+            {
+                .value =
+                    [&] {
+                        const auto value = filled<32U>(81U);
+                        return privilege::Bytes{value.begin(), value.end()};
+                    }(),
+            },
+        .remaining_lifetime = std::chrono::seconds{19},
+    };
+    const auto record = privilege::encode_target_admission_probe_record(probe);
+    const auto decoded_record =
+        record.has_value()
+            ? privilege::decode_target_admission_probe_record(*record)
+            : privilege::Result<privilege::TargetAdmissionProbe>{std::unexpected{record.error()}};
+    const privilege::SignedTargetAdmissionProbe signed_probe{
+        .probe = probe,
+        .record = record.value_or(privilege::Bytes{}),
+        .signature = bytes("probe-signature"),
+        .signer = {.pinned_key = bytes("target-broker")},
+    };
+    const privilege::TargetAdmissionProbeWireRequest request{
+        .request_id = probe.request_id,
+        .route_id = probe.route_id,
+        .seat_nonce = probe.seat_nonce,
+    };
+    const auto request_frame = privilege::encode_target_exchange_wire_request(request);
+    const auto response =
+        privilege::encode_target_exchange_wire_response(privilege::TargetExchangeWireResponse{
+            privilege::TargetAdmissionProbeWireSuccess{.proof = signed_probe}});
+    const auto decoded_request =
+        request_frame.has_value()
+            ? privilege::decode_target_exchange_wire_request(*request_frame, metadata)
+            : privilege::Result<privilege::TargetExchangeWireRequest>{
+                  std::unexpected{request_frame.error()}};
+    const auto decoded_response =
+        response.has_value()
+            ? privilege::decode_target_exchange_wire_response(
+                  *response, metadata, privilege::TargetExchangeOperation::admission_probe)
+            : privilege::Result<privilege::TargetExchangeWireResponse>{
+                  std::unexpected{response.error()}};
+    const auto *const decoded_success =
+        decoded_response.has_value()
+            ? std::get_if<privilege::TargetAdmissionProbeWireSuccess>(&*decoded_response)
+            : nullptr;
+    auto malformed = record.value_or(privilege::Bytes{});
+    if (malformed.size() >= 8U) {
+        std::fill(malformed.end() - 8, malformed.end(), std::byte{});
+    }
+    auto zero_digest = record.value_or(privilege::Bytes{});
+    if (zero_digest.size() >= 100U) {
+        std::fill(zero_digest.begin() + 68, zero_digest.begin() + 100, std::byte{});
+    }
+    return check(record.has_value() && record->size() == 140U && decoded_record.has_value() &&
+                     decoded_record->remaining_lifetime == probe.remaining_lifetime,
+                 "TAP record is canonical and fixed length") &&
+           check(decoded_request.has_value() &&
+                     std::get<privilege::TargetAdmissionProbeWireRequest>(*decoded_request)
+                             .seat_nonce.value == probe.seat_nonce.value,
+                 "admission probe request retains fresh seat nonce") &&
+           check(decoded_success != nullptr &&
+                     decoded_success->proof.record == signed_probe.record &&
+                     decoded_success->proof.signer.pinned_key == signed_probe.signer.pinned_key,
+                 "admission probe response retains separately signed proof") &&
+           check(!privilege::decode_target_admission_probe_record(malformed).has_value(),
+                 "TAP record refuses zero remaining lifetime") &&
+           check(!privilege::decode_target_admission_probe_record(zero_digest).has_value(),
+                 "TAP record refuses a zero challenge digest");
+}
+
 [[nodiscard]] auto rejects_untrusted_or_malformed_transport() -> bool {
     const auto source = fixture();
     const privilege::TargetExchangePacketMetadata no_descriptors{};
@@ -588,6 +669,7 @@ struct Fixture final {
 auto main() noexcept -> int {
     try {
         return round_trips_seat_proof_and_observation() && round_trips_closed_operation_set() &&
+                       round_trips_target_admission_probe() &&
                        rejects_untrusted_or_malformed_transport() &&
                        result_requires_exact_prepared_challenge()
                    ? 0

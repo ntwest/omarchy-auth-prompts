@@ -3,6 +3,7 @@
 #include "status_session.hpp"
 #include "target_exchange_wire.hpp"
 
+#include <chrono>
 #include <filesystem>
 #include <memory>
 #include <utility>
@@ -17,6 +18,14 @@ struct StatusHelperCryptoConfiguration final {
 // installed, root-owned helpers and never accepts a helper path from an RPC caller.
 class StatusHelperCrypto final : public StatusRecordSigner, public StatusRecordVerifier {
   public:
+    // The helper permits five seconds of signing plus bounded termination cleanup. Keep this
+    // conservative reserve in a target admission proof so its declared lifetime remains valid
+    // when the helper returns.
+    [[nodiscard]] static constexpr auto target_admission_signing_reserve() noexcept
+        -> std::chrono::seconds {
+        return std::chrono::seconds{6};
+    }
+
     [[nodiscard]] static auto create(StatusHelperCryptoConfiguration configuration)
         -> Result<std::unique_ptr<StatusHelperCrypto>>;
 
@@ -41,6 +50,12 @@ class StatusHelperCrypto final : public StatusRecordSigner, public StatusRecordV
         -> Result<SignedTargetExecutionResult>;
     [[nodiscard]] auto verify_target_result(const SignedTargetExecutionResult &result,
                                             const MachineIdentity &target_broker) const
+        -> Result<void>;
+    [[nodiscard]] auto sign_target_admission_probe(const TargetAdmissionProbe &probe,
+                                                   const MachineIdentity &target_broker) const
+        -> Result<SignedTargetAdmissionProbe>;
+    [[nodiscard]] auto verify_target_admission_probe(const SignedTargetAdmissionProbe &probe,
+                                                     const MachineIdentity &target_broker) const
         -> Result<void>;
 
   private:

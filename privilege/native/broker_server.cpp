@@ -1,5 +1,7 @@
 #include "broker_server.hpp"
 
+#include "protocol.hpp"
+
 #include "authority_instance.hpp"
 #include "broker.hpp"
 #include "broker_wire.hpp"
@@ -993,6 +995,74 @@ struct BrokerStatusServer::Impl final {
                    : Result<SignedTargetExecutionResult>{std::unexpected{result.error()}};
     }
 
+    [[nodiscard]] auto target_admission_probe(KernelPeer &peer,
+                                              const TargetAdmissionProbeWireRequest &request)
+        -> Result<SignedTargetAdmissionProbe> {
+        if (target_result_crypto == nullptr || policy == nullptr ||
+            !has_current_policy_and_authority()) {
+            return std::unexpected{Error::denied};
+        }
+        auto found = seat_entry(peer, request.request_id, request.route_id);
+        if (!found.has_value()) {
+            return std::unexpected{found.error()};
+        }
+        const SignedChallengeV2 *const retained =
+            (*found)
+                ->challenge.transform([](const SignedChallengeV2 &value) { return &value; })
+                .value_or(nullptr);
+        const RouteEnrollment *const enrollment = policy->find_route(request.route_id);
+        auto launcher = launcher_for(request.route_id);
+        if (retained == nullptr || enrollment == nullptr || !launcher.has_value() ||
+            retained->challenge.request_id.value != request.request_id.value ||
+            retained->challenge.route_id.value != request.route_id.value) {
+            return std::unexpected{Error::denied};
+        }
+        const auto deadline = (*launcher)->target_deadline(request.request_id);
+        const auto issued_at = std::chrono::steady_clock::now();
+        if (!deadline.has_value() || issued_at >= *deadline) {
+            return std::unexpected{deadline.has_value() ? Error::expired : deadline.error()};
+        }
+        const auto total_remaining =
+            std::chrono::duration_cast<std::chrono::nanoseconds>(*deadline - issued_at);
+        const auto signer_reserve = std::chrono::duration_cast<std::chrono::nanoseconds>(
+            StatusHelperCrypto::target_admission_signing_reserve());
+        if (total_remaining <= signer_reserve) {
+            return std::unexpected{Error::expired};
+        }
+        const auto remaining = total_remaining - signer_reserve;
+        const auto approval = approval_record_v2_for_challenge(retained->challenge);
+        if (!approval.has_value() || remaining <= std::chrono::nanoseconds{0} ||
+            remaining > retained->challenge.approval_deadline ||
+            remaining > policy->limits().maximum_approval_lifetime) {
+            return std::unexpected{Error::denied};
+        }
+        const auto proof = target_result_crypto->sign_target_admission_probe(
+            {
+                .request_id = request.request_id,
+                .route_id = request.route_id,
+                .seat_nonce = request.seat_nonce,
+                .challenge_digest = approval->challenge_digest,
+                .target_boot_identity = retained->challenge.broker_boot_identity,
+                .remaining_lifetime = remaining,
+            },
+            enrollment->target_broker);
+        if (!proof.has_value()) {
+            return std::unexpected{proof.error()};
+        }
+        const auto still_live = seat_entry(peer, request.request_id, request.route_id);
+        if (!still_live.has_value()) {
+            return std::unexpected{still_live.error()};
+        }
+        const auto emitted_deadline = (*launcher)->target_deadline(request.request_id);
+        const auto emitted_at = std::chrono::steady_clock::now();
+        if (!emitted_deadline.has_value() || emitted_at >= *emitted_deadline ||
+            proof->probe.remaining_lifetime > std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                                  *emitted_deadline - emitted_at)) {
+            return std::unexpected{Error::expired};
+        }
+        return *proof;
+    }
+
     [[nodiscard]] auto serve_target_exchange(BrokerStatusServer &server, KernelPeer &peer,
                                              const ByteView input) -> Result<Bytes> {
         const TargetExchangePacketMetadata metadata{
@@ -1071,6 +1141,18 @@ struct BrokerStatusServer::Impl final {
                              TargetExchangeWireResponse{TargetExchangeWireRefusal{
                                  .operation = TargetExchangeOperation::active_result,
                                  .error = result.error(),
+                             }});
+        }
+        if (const auto *const probe = std::get_if<TargetAdmissionProbeWireRequest>(&*request);
+            probe != nullptr) {
+            const auto proof = target_admission_probe(peer, *probe);
+            return proof.has_value()
+                       ? encode_target_exchange_wire_response(TargetExchangeWireResponse{
+                             TargetAdmissionProbeWireSuccess{.proof = *proof}})
+                       : encode_target_exchange_wire_response(
+                             TargetExchangeWireResponse{TargetExchangeWireRefusal{
+                                 .operation = TargetExchangeOperation::admission_probe,
+                                 .error = proof.error(),
                              }});
         }
         const auto *const approve = std::get_if<TargetApproveWireRequest>(&*request);
