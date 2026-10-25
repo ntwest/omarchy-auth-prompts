@@ -162,29 +162,34 @@ def test_relay_does_not_open_a_broker_connection_for_clean_ssh_eof() -> None:
     assert calls == 0
 
 
-def test_relay_keeps_one_broker_socket_for_multiple_target_exchange_frames() -> None:
+def test_relay_releases_each_broker_socket_after_a_target_exchange_frame() -> None:
     module = _module()
     first = _request(1)
     second = _request(6)
-    socket = _Socket(replies=[_refusal(1), _freshness_success(6)])
+    first_socket = _Socket(replies=[_refusal(1)])
+    second_socket = _Socket(replies=[_freshness_success(6)])
+    sockets = [first_socket, second_socket]
     writer = _Writer()
     calls = 0
 
     def connect() -> _Socket:
         nonlocal calls
         calls += 1
-        return socket
+        return sockets.pop(0)
 
     module.relay(_Reader([_frame(first), _frame(second)]), writer, connect=connect)
 
-    assert calls == 1
-    assert socket.sent == [first, second]
-    assert socket.close_count == 1
+    assert calls == 2
+    assert sockets == []
+    assert first_socket.sent == [first]
+    assert first_socket.close_count == 1
+    assert second_socket.sent == [second]
+    assert second_socket.close_count == 1
     assert writer.writes == [_frame(_refusal(1)), _frame(_freshness_success(6))]
     assert writer.flushes == 2
 
 
-def test_relay_reconnects_for_origin_then_holds_one_target_exchange_socket() -> None:
+def test_relay_reconnects_for_each_origin_and_target_exchange_frame() -> None:
     module = _module()
     route_id = b"r" * 16
     request_id = b"q" * 16
@@ -268,7 +273,7 @@ def test_relay_refuses_an_origin_reply_for_another_operation() -> None:
     assert writer.writes == []
 
 
-def test_relay_refuses_origin_after_opening_the_persistent_target_socket() -> None:
+def test_relay_refuses_origin_after_starting_a_target_exchange() -> None:
     module = _module()
     target = _request(1)
     origin = _origin_activate(b"r" * 16)

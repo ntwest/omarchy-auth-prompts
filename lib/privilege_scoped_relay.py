@@ -1,8 +1,9 @@
 """Persistent target-exchange relay for the root-owned scoped child.
 
 The native scope launcher gives this process only SSH standard input and output.
-It keeps one checked local broker connection for that stream's lifetime, carrying
-only bounded PTX requests.  It neither opens SSH nor retries any request.
+It opens one checked local broker connection for each bounded request, while the
+same scoped process owns the full SSH stream. It neither opens SSH nor retries
+any request.
 """
 
 from __future__ import annotations
@@ -75,7 +76,7 @@ class BinaryWriter(Protocol):
 
 
 class BrokerSocket(Protocol):
-    """The one verified local SOCK_SEQPACKET connection held by this child."""
+    """One verified local SOCK_SEQPACKET connection for exactly one exchange."""
 
     def send(self, data: bytes, /) -> int:
         """Send exactly one target-exchange packet."""
@@ -93,7 +94,7 @@ class BrokerSocket(Protocol):
 
 
 class BrokerConnector(Protocol):
-    """Open the one local broker connection used for an entire SSH stream."""
+    """Open a local broker connection for one bounded relay exchange."""
 
     def __call__(self) -> BrokerSocket:
         """Return the already authenticated local broker socket."""
@@ -356,33 +357,32 @@ def _write_frame(writer: BinaryWriter, packet: bytes) -> None:
 def relay(
     reader: BinaryReader, writer: BinaryWriter, *, connect: BrokerConnector
 ) -> None:
-    """Relay origin preflight then PTX frames until SSH EOF with fixed socket lifetimes."""
-    target_channel: BrokerSocket | None = None
-    try:
-        while True:
-            request = _read_frame(reader)
-            if request is None:
-                return
-            if request.startswith(_ORIGIN_REQUEST_MAGIC):
-                if target_channel is not None:
-                    raise PrivilegeScopedRelayError(
-                        "scoped relay origin request arrived after target exchange"
-                    )
-                origin_request = _origin_request(request)
-                origin_channel = connect()
-                try:
-                    response = _origin_exchange(origin_channel, origin_request, request)
-                finally:
-                    origin_channel.close()
-            else:
-                operation = _request_operation(request)
-                if target_channel is None:
-                    target_channel = connect()
+    """Relay origin preflight then PTX frames until SSH EOF with one socket each."""
+    target_exchange_started = False
+    while True:
+        request = _read_frame(reader)
+        if request is None:
+            return
+        if request.startswith(_ORIGIN_REQUEST_MAGIC):
+            if target_exchange_started:
+                raise PrivilegeScopedRelayError(
+                    "scoped relay origin request arrived after target exchange"
+                )
+            origin_request = _origin_request(request)
+            origin_channel = connect()
+            try:
+                response = _origin_exchange(origin_channel, origin_request, request)
+            finally:
+                origin_channel.close()
+        else:
+            operation = _request_operation(request)
+            target_exchange_started = True
+            target_channel = connect()
+            try:
                 response = _broker_exchange(target_channel, request, operation)
-            _write_frame(writer, response)
-    finally:
-        if target_channel is not None:
-            target_channel.close()
+            finally:
+                target_channel.close()
+        _write_frame(writer, response)
 
 
 @final
