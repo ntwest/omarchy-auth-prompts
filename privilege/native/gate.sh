@@ -87,6 +87,9 @@ readonly popup_admission_issuer_test="${repository_dir}/tests/native/privilege/p
 readonly seat_popup_service_header="${source_dir}/seat_popup_service.hpp"
 readonly seat_popup_service="${source_dir}/seat_popup_service.cpp"
 readonly seat_popup_service_test="${repository_dir}/tests/native/privilege/seat_popup_service_test.cpp"
+readonly seat_admission_wire_header="${source_dir}/seat_admission_wire.hpp"
+readonly seat_admission_wire="${source_dir}/seat_admission_wire.cpp"
+readonly seat_admission_wire_test="${repository_dir}/tests/native/privilege/seat_admission_wire_test.cpp"
 readonly seat_popup_request_verifier_header="${source_dir}/seat_popup_request_verifier.hpp"
 readonly seat_popup_request_verifier="${source_dir}/seat_popup_request_verifier.cpp"
 readonly seat_popup_request_verifier_test="${repository_dir}/tests/native/privilege/seat_popup_request_verifier_test.cpp"
@@ -165,6 +168,7 @@ run_format() {
         "${popup_admission_header}" "${popup_admission}" "${popup_admission_test}" \
         "${popup_admission_issuer_header}" "${popup_admission_issuer}" "${popup_admission_issuer_test}" \
         "${seat_popup_service_header}" "${seat_popup_service}" "${seat_popup_service_test}" \
+        "${seat_admission_wire_header}" "${seat_admission_wire}" "${seat_admission_wire_test}" \
         "${seat_popup_request_verifier_header}" "${seat_popup_request_verifier}" "${seat_popup_request_verifier_test}" \
         "${root_popup_reply_endpoint_header}" "${root_popup_reply_endpoint}" "${root_popup_reply_endpoint_test}" \
         "${seat_context_socket_header}" "${seat_context_socket}" "${seat_context_socket_test}" \
@@ -207,6 +211,7 @@ run_lint() {
         "${popup_admission}" "${popup_admission_test}" \
         "${popup_admission_issuer}" "${popup_admission_issuer_test}" \
         "${seat_popup_service}" "${seat_popup_service_test}" \
+        "${seat_admission_wire}" "${seat_admission_wire_test}" \
         "${seat_popup_request_verifier}" "${seat_popup_request_verifier_test}" \
         "${root_popup_reply_endpoint}" "${root_popup_reply_endpoint_test}" \
         "${seat_context_socket}" "${seat_context_socket_test}" \
