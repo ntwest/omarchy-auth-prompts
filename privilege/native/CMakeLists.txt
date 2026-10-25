@@ -543,6 +543,21 @@ target_include_directories(omarchy_privilege_seat_lock_source PUBLIC "${CMAKE_CU
 target_compile_features(omarchy_privilege_seat_lock_source PUBLIC cxx_std_23)
 set_target_properties(omarchy_privilege_seat_lock_source PROPERTIES CXX_EXTENSIONS OFF)
 
+add_library(omarchy_privilege_root_seat_signing_controller
+    "${CMAKE_CURRENT_SOURCE_DIR}/root_seat_signing_controller.cpp"
+)
+add_library(omarchy::privilege_root_seat_signing_controller ALIAS
+    omarchy_privilege_root_seat_signing_controller)
+target_link_libraries(omarchy_privilege_root_seat_signing_controller PUBLIC
+    omarchy::privilege_seat_signing_wire omarchy::privilege_seat_service_configuration
+    omarchy::privilege_seat_observation_issuer omarchy::privilege_seat_challenge_verifier
+    omarchy::privilege_seat_lock_source omarchy::privilege_seat_runtime_sources
+    omarchy::privilege_protocol omarchy::privilege_policy)
+target_include_directories(omarchy_privilege_root_seat_signing_controller PUBLIC
+    "${CMAKE_CURRENT_SOURCE_DIR}")
+target_compile_features(omarchy_privilege_root_seat_signing_controller PUBLIC cxx_std_23)
+set_target_properties(omarchy_privilege_root_seat_signing_controller PROPERTIES CXX_EXTENSIONS OFF)
+
 add_library(omarchy_privilege_launcher
     "${CMAKE_CURRENT_SOURCE_DIR}/launcher.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/offline_verifier.cpp"
@@ -674,6 +689,13 @@ add_executable(privilege_seat_signing_wire_test
 )
 target_link_libraries(privilege_seat_signing_wire_test PRIVATE omarchy::privilege_seat_signing_wire)
 set_target_properties(privilege_seat_signing_wire_test PROPERTIES CXX_EXTENSIONS OFF)
+
+add_executable(privilege_root_seat_signing_controller_test
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../tests/native/privilege/root_seat_signing_controller_test.cpp"
+)
+target_link_libraries(privilege_root_seat_signing_controller_test PRIVATE
+    omarchy::privilege_root_seat_signing_controller)
+set_target_properties(privilege_root_seat_signing_controller_test PROPERTIES CXX_EXTENSIONS OFF)
 
 add_executable(privilege_seat_observation_signer_test
     "${CMAKE_CURRENT_SOURCE_DIR}/../../tests/native/privilege/seat_observation_signer_test.cpp"
@@ -1009,6 +1031,8 @@ if(BUILD_TESTING)
     add_test(NAME privilege_seat_boot_proof_test COMMAND privilege_seat_boot_proof_test)
     add_test(NAME privilege_seat_observation_wire_test COMMAND privilege_seat_observation_wire_test)
     add_test(NAME privilege_seat_signing_wire_test COMMAND privilege_seat_signing_wire_test)
+    add_test(NAME privilege_root_seat_signing_controller_test
+             COMMAND privilege_root_seat_signing_controller_test)
     add_test(NAME privilege_seat_observation_signer_test COMMAND privilege_seat_observation_signer_test)
     add_test(NAME privilege_seat_observation_issuer_test COMMAND privilege_seat_observation_issuer_test)
     add_test(NAME privilege_seat_observation_verifier_test COMMAND privilege_seat_observation_verifier_test)
