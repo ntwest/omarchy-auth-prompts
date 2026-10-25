@@ -1276,8 +1276,10 @@ auto wait_for_child(const int child) -> void {
     const auto listed = (*broker)->handle(later->peer(), list);
     const auto closed = (*broker)->handle(later->peer(), close);
     const std::span<const privilege::BrokerLauncherBinding> no_launchers;
+    const privilege::BrokerRouteCloseCleanup no_controller_cleanup =
+        [](const privilege::RouteId &) -> privilege::Result<void> { return {}; };
     const auto internally_closed =
-        (*broker)->close_internal(later->peer(), second_close, no_launchers);
+        (*broker)->close_internal(later->peer(), second_close, no_launchers, no_controller_cleanup);
     const auto *const routes =
         listed.has_value() ? std::get_if<privilege::RouteList>(&*listed) : nullptr;
     return check(routes != nullptr && routes->leases.size() == 2U,
@@ -1288,6 +1290,55 @@ auto wait_for_child(const int child) -> void {
                      std::holds_alternative<privilege::RouteLease>(*internally_closed),
                  "later enrolled UID process closes opener route through root "
                  "lifecycle");
+}
+
+[[nodiscard]] auto broker_internal_close_authenticates_before_controller_cleanup() -> bool {
+    const auto policy = privilege::RootPolicy::create(configuration());
+    auto broker = policy.has_value() ? privilege::Broker::create(*policy)
+                                     : privilege::Result<std::unique_ptr<privilege::Broker>>{
+                                           std::unexpected{privilege::Error::denied}};
+    auto peer = local_kernel_peer();
+    if (!broker.has_value() || !peer.has_value()) {
+        return check(false, "broker and peer for authenticated internal close");
+    }
+    const privilege::RouteId managed_route = route_id(std::byte{0x01});
+    const privilege::Request open{
+        .operation = privilege::BrokerOperation::open,
+        .payload =
+            privilege::OpenRequest{
+                .route_id = managed_route,
+                .requested_lifetime = std::chrono::seconds{60},
+                .selected_key = key("SHA256:fixture-0406"),
+            },
+    };
+    const auto opened = (*broker)->handle(*peer, open);
+    const std::span<const privilege::BrokerLauncherBinding> no_launchers;
+    bool cleanup_called{};
+    const privilege::BrokerRouteCloseCleanup cleanup =
+        [&cleanup_called](const privilege::RouteId &) -> privilege::Result<void> {
+        cleanup_called = true;
+        return {};
+    };
+    const privilege::CloseRequest unmanaged_close{.route_id = route_id(std::byte{0x02})};
+    const auto unmanaged = (*broker)->close_internal(*peer, unmanaged_close, no_launchers, cleanup);
+    const bool cleanup_called_for_unmanaged = cleanup_called;
+    const privilege::BrokerRouteCloseCleanup refusing_cleanup =
+        [](const privilege::RouteId &) -> privilege::Result<void> {
+        return std::unexpected{privilege::Error::unavailable};
+    };
+    const privilege::CloseRequest managed_close{.route_id = managed_route};
+    const auto refused_cleanup =
+        (*broker)->close_internal(*peer, managed_close, no_launchers, refusing_cleanup);
+    const auto closed = (*broker)->close_internal(*peer, managed_close, no_launchers, cleanup);
+    return check(opened.has_value(), "managed route opens before internal close") &&
+           check(!unmanaged.has_value() && unmanaged.error() == privilege::Error::denied &&
+                     !cleanup_called_for_unmanaged,
+                 "unmanaged internal close never reaches controller cleanup") &&
+           check(!refused_cleanup.has_value() &&
+                     refused_cleanup.error() == privilege::Error::unavailable,
+                 "controller cleanup failure refuses before lease removal") &&
+           check(closed.has_value() && cleanup_called,
+                 "authenticated internal close runs controller cleanup then closes route");
 }
 
 [[nodiscard]] auto broker_route_lifecycle_is_fail_closed() -> bool {
@@ -2123,6 +2174,7 @@ auto main() -> int {
                    origin_record_matches_protocol_vector() &&
                    origin_record_decoder_is_canonical() && origin_and_commit_ordering() &&
                    broker_route_lifecycle_allows_later_enrolled_process() &&
+                   broker_internal_close_authenticates_before_controller_cleanup() &&
                    broker_route_lifecycle_is_fail_closed() &&
                    broker_accepts_each_enrolled_key_for_each_route() &&
                    broker_reclaims_routes_and_refuses_privileged_operations() &&

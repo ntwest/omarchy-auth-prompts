@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -36,6 +37,10 @@ struct BrokerLauncherBinding final {
     RouteId route_id;
     Launcher &launcher;
 };
+
+// The root server supplies this synchronous cleanup only after Broker has authenticated the
+// local peer and confirmed that it owns the route lease. The callback must not call Broker.
+using BrokerRouteCloseCleanup = std::function<Result<void>(const RouteId &)>;
 
 // The root server supplies the one-shot binding from a prepared job to the exact relay it
 // already claimed. Broker admission calls this before requesting the launcher challenge. A
@@ -263,10 +268,11 @@ class Broker final {
         -> Result<void>;
 
     // Root-internal lifecycle boundary. The server invokes it only after the caller's local
-    // peer proves ownership of the route lease; it cancels uncommitted jobs before closing scope.
+    // peer proves ownership of the route lease. The synchronous cleanup closes target
+    // controllers while the lease remains available for relay-capability revocation.
     [[nodiscard]] auto close_internal(KernelPeer &peer, const CloseRequest &request,
-                                      std::span<const BrokerLauncherBinding> launchers)
-        -> Result<Response>;
+                                      std::span<const BrokerLauncherBinding> launchers,
+                                      const BrokerRouteCloseCleanup &cleanup) -> Result<Response>;
     // Root-internal only: starts the fixed scoped SSH relay after the server captured the
     // caller's two stream descriptors. The route deadline and executable come from root-held
     // state; neither comes from the relay request.

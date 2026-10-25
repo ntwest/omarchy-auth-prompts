@@ -41,6 +41,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <sys/poll.h>
 #include <sys/socket.h>
@@ -596,8 +597,20 @@ struct BrokerStatusServer::Impl final {
                verify_instance(*authority).has_value();
     }
 
-    [[nodiscard]] auto handle_route(KernelPeer &peer, const Request &request) const
+    [[nodiscard]] auto
+    close_authenticated_route(KernelPeer &peer, const CloseRequest &request,
+                              const std::span<const BrokerLauncherBinding> current_bindings)
         -> Result<Response> {
+        if (broker == nullptr) {
+            return std::unexpected{Error::denied};
+        }
+        const BrokerRouteCloseCleanup cleanup = [this](const RouteId &route_id) -> Result<void> {
+            return close_controller_for_route(route_id);
+        };
+        return broker->close_internal(peer, request, current_bindings, cleanup);
+    }
+
+    [[nodiscard]] auto handle_route(KernelPeer &peer, const Request &request) -> Result<Response> {
         if (broker == nullptr || policy == nullptr || authority == nullptr || outcomes == nullptr) {
             return std::unexpected{Error::unsupported_operation};
         }
@@ -623,7 +636,7 @@ struct BrokerStatusServer::Impl final {
             if (close == nullptr) {
                 return std::unexpected{Error::denied};
             }
-            return broker->close_internal(peer, *close, *current_bindings);
+            return close_authenticated_route(peer, *close, *current_bindings);
         }
         return broker->handle(peer, request);
     }
@@ -1174,7 +1187,7 @@ struct BrokerStatusServer::Impl final {
                                         }});
     }
 
-    [[nodiscard]] auto serve_broker_packet(KernelPeer &peer, const ByteView input) const
+    [[nodiscard]] auto serve_broker_packet(KernelPeer &peer, const ByteView input)
         -> Result<Bytes> {
         const BrokerPacketMetadata metadata{
             .received_file_descriptors = peer.transferred_descriptor_count(),
@@ -1770,11 +1783,7 @@ auto BrokerStatusServer::close_internal(KernelPeer &peer, const CloseRequest &re
     if (!bindings.has_value()) {
         return std::unexpected{bindings.error()};
     }
-    const auto controllers = impl_->close_controller_for_route(request.route_id);
-    if (!controllers.has_value()) {
-        return std::unexpected{controllers.error()};
-    }
-    return impl_->broker->close_internal(peer, request, *bindings);
+    return impl_->close_authenticated_route(peer, request, *bindings);
 }
 
 } // namespace omarchy::privilege

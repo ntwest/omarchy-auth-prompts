@@ -2391,9 +2391,9 @@ auto Broker::close(KernelPeer &peer, const CloseRequest &request) -> Result<Resp
 }
 
 auto Broker::close_internal(KernelPeer &peer, const CloseRequest &request,
-                            const std::span<const BrokerLauncherBinding> launchers)
-    -> Result<Response> {
-    if (!local_peer_is_admitted(peer)) {
+                            const std::span<const BrokerLauncherBinding> launchers,
+                            const BrokerRouteCloseCleanup &cleanup) -> Result<Response> {
+    if (!local_peer_is_admitted(peer) || !cleanup) {
         return std::unexpected{Error::denied};
     }
     std::scoped_lock const guard{mutex_};
@@ -2412,6 +2412,12 @@ auto Broker::close_internal(KernelPeer &peer, const CloseRequest &request,
         if (!cancelled.has_value()) {
             return std::unexpected{cancelled.error()};
         }
+    }
+    // This runs only after peer and lease authentication under mutex_. The controller must close
+    // while this lease still exists because its relay-capability cleanup closes the same scope.
+    const auto cleaned = cleanup(request.route_id);
+    if (!cleaned.has_value()) {
+        return std::unexpected{cleaned.error()};
     }
     if (found->second.scope.has_value() && found->second.scope->state != ScopeState::closed) {
         const auto closed = close_scope(found->second.scope->request_id);
