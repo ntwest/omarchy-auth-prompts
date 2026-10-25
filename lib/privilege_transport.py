@@ -21,6 +21,10 @@ _REQUEST_MAGIC = b"PRPC\x01"
 _RESPONSE_MAGIC = b"PRPS\x01"
 _STATUS_OPERATION = b"\x08"
 _REMOTE_RELAY_EXECUTABLE = "/usr/libexec/omarchy-privilege/privilege-broker-relay"
+_REMOTE_SCOPED_RELAY_LAUNCHER = (
+    "/usr/libexec/omarchy-privilege/privilege-scoped-relay-launch"
+)
+_MAX_SCOPED_RELAY_LIFETIME_SECONDS = 600
 
 
 class TransportError(ValueError):
@@ -157,6 +161,23 @@ class PrivateRoutePlan:
         """Build one no-auth passenger command for the fixed remote relay only."""
         self._require_lease(lease)
         return passenger_argv(lease, ssh, (_REMOTE_RELAY_EXECUTABLE,))
+
+    def scoped_relay_command(
+        self, lease: PrivilegeSshLease, *, ssh: str, lifetime_seconds: int
+    ) -> tuple[str, ...]:
+        """Build the persistent checked-scoped-relay command for target exchange only."""
+        self._require_lease(lease)
+        if not 0 < lifetime_seconds <= _MAX_SCOPED_RELAY_LIFETIME_SECONDS:
+            raise PrivateRouteMismatch("scoped relay lifetime exceeds root policy")
+        return passenger_argv(
+            lease,
+            ssh,
+            (
+                _REMOTE_SCOPED_RELAY_LAUNCHER,
+                self.route_id.hex(),
+                str(lifetime_seconds),
+            ),
+        )
 
     def _require_lease(self, lease: PrivilegeSshLease) -> None:
         if lease.host != self.host:

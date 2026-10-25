@@ -907,6 +907,87 @@ class _LiveLease:
             raise ColdPrivilegeConnection("privilege SSH connection is expired")
 
 
+@dataclass(frozen=True, slots=True)
+class PreparedPassenger:
+    """A checked no-auth SSH passenger command and its sterile environment."""
+
+    argv: tuple[str, ...]
+    environment: dict[str, str]
+
+
+def prepare_passenger(
+    *,
+    lease: PrivilegeSshLease,
+    clock: Callable[[], float],
+    inspector: RuntimeInspector,
+    uid: int,
+    runner: SshRunner,
+    ssh: str,
+    command: Sequence[str],
+    environment: Mapping[str, str],
+) -> PreparedPassenger:
+    """Check a bound master once and return its only permitted no-auth passenger."""
+    live, sterile_environment = _checked_passenger(
+        lease=lease,
+        clock=clock,
+        inspector=inspector,
+        uid=uid,
+        runner=runner,
+        ssh=ssh,
+        environment=environment,
+    )
+    return PreparedPassenger(
+        argv=passenger_argv(live.lease, ssh, command), environment=sterile_environment
+    )
+
+
+def _checked_passenger(
+    *,
+    lease: PrivilegeSshLease,
+    clock: Callable[[], float],
+    inspector: RuntimeInspector,
+    uid: int,
+    runner: SshRunner,
+    ssh: str,
+    environment: Mapping[str, str],
+) -> tuple[_LiveLease, dict[str, str]]:
+    live = _LiveLease(lease=lease, now=clock())
+    _validate_bound_master(lease=live.lease, inspector=inspector, uid=uid)
+    sterile_environment = _sterile_environment(environment)
+    if runner.run(check_master_argv(live.lease, ssh), environment=sterile_environment) != 0:
+        raise ColdPrivilegeConnection("open the dedicated privilege SSH connection first")
+    live.require_current(clock())
+    return live, sterile_environment
+
+
+def prepare_passenger_after_check(
+    *,
+    lease: PrivilegeSshLease,
+    clock: Callable[[], float],
+    inspector: RuntimeInspector,
+    uid: int,
+    runner: SshRunner,
+    ssh: str,
+    command_factory: Callable[[float], Sequence[str]],
+    environment: Mapping[str, str],
+) -> PreparedPassenger:
+    """Build a deadline-dependent passenger only after its master check succeeds."""
+    live, sterile_environment = _checked_passenger(
+        lease=lease,
+        clock=clock,
+        inspector=inspector,
+        uid=uid,
+        runner=runner,
+        ssh=ssh,
+        environment=environment,
+    )
+    command = command_factory(clock())
+    live.require_current(clock())
+    return PreparedPassenger(
+        argv=passenger_argv(live.lease, ssh, command), environment=sterile_environment
+    )
+
+
 def execute_passenger(
     *,
     lease: PrivilegeSshLease,
@@ -919,12 +1000,14 @@ def execute_passenger(
     environment: Mapping[str, str],
 ) -> int:
     """Check the finite master once, then issue one passenger with no fallback auth."""
-    live = _LiveLease(lease=lease, now=clock())
-    _validate_bound_master(lease=live.lease, inspector=inspector, uid=uid)
-    sterile_environment = _sterile_environment(environment)
-    if runner.run(check_master_argv(live.lease, ssh), environment=sterile_environment) != 0:
-        raise ColdPrivilegeConnection("open the dedicated privilege SSH connection first")
-    live.require_current(clock())
-    return runner.run(
-        passenger_argv(live.lease, ssh, command), environment=sterile_environment
+    prepared = prepare_passenger(
+        lease=lease,
+        clock=clock,
+        inspector=inspector,
+        uid=uid,
+        runner=runner,
+        ssh=ssh,
+        command=command,
+        environment=environment,
     )
+    return runner.run(prepared.argv, environment=prepared.environment)

@@ -9,6 +9,7 @@ import threading
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
+import privilege_scoped_relay_client as scoped_module
 import pytest
 from privilege_local_channel import BrokerSocketEndpoint
 from privilege_scoped_relay_client import (
@@ -169,6 +170,42 @@ def test_launch_closes_broker_socket_before_waiting_for_the_checked_pidfd(
     assert broker_closed.is_set()
 
 
+def test_launch_waits_for_the_bounded_relay_lifetime_not_the_short_setup_timeout(
+    endpoint: BrokerSocketEndpoint, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    child, release_child = _pidfd_for_waiting_child()
+    pidfd = os.pidfd_open(child)
+    observed: list[float] = []
+
+    def wait_for_relay(pidfd_value: int, *, timeout_seconds: float) -> None:
+        assert pidfd_value >= 0
+        observed.append(timeout_seconds)
+        os.close(release_child)
+
+    monkeypatch.setattr(scoped_module, "_wait_for_exit", wait_for_relay)
+
+    def action(peer: socket.socket, _server: _Server) -> None:
+        _send_success(peer, pidfd)
+
+    server = _serve(endpoint, action)
+    input_read, input_write, output_read, output_write = _stream_fds()
+    try:
+        result = ScopedRelayClient(
+            endpoint=endpoint, timeout_seconds=5.0, relay_lifetime_seconds=120.0
+        ).launch_and_wait(_ROUTE, input_fd=input_read, output_fd=output_write)
+    finally:
+        for descriptor in (input_read, input_write, output_read, output_write, pidfd):
+            try:
+                os.close(descriptor)
+            except OSError:
+                continue
+        os.waitpid(child, 0)
+    server.stop()
+
+    assert result.route_id == _ROUTE
+    assert observed == [120.0]
+
+
 @pytest.mark.parametrize(
     "reply",
     [
@@ -321,6 +358,9 @@ def test_main_writes_no_standard_output_on_a_refusal(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     class RefusingClient:
+        def __init__(self, *, relay_lifetime_seconds: float) -> None:
+            assert relay_lifetime_seconds == 120.0
+
         def launch_and_wait(
             self, route_id: bytes, *, input_fd: int, output_fd: int
         ) -> ScopedRelayLaunch:
@@ -333,6 +373,6 @@ def test_main_writes_no_standard_output_on_a_refusal(
 
     from privilege_scoped_relay_client import main
 
-    assert main([_ROUTE.hex()]) == 1
+    assert main([_ROUTE.hex(), "120"]) == 1
     captured = capsys.readouterr()
     assert captured.out == ""

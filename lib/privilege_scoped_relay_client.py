@@ -27,6 +27,8 @@ _SUCCESS_TAG: Final = 0
 _REFUSAL_TAG: Final = 0xFF
 _ERROR_VALUES: Final = frozenset(range(7))
 _REQUEST_TIMEOUT_SECONDS: Final = 5.0
+_DEFAULT_RELAY_LIFETIME_SECONDS: Final = 120.0
+_MAX_RELAY_LIFETIME_SECONDS: Final = 600.0
 
 
 class ScopedRelayLaunchError(ValueError):
@@ -183,13 +185,17 @@ class ScopedRelayClient:
         *,
         endpoint: BrokerSocketEndpoint | None = None,
         timeout_seconds: float = _REQUEST_TIMEOUT_SECONDS,
+        relay_lifetime_seconds: float = _DEFAULT_RELAY_LIFETIME_SECONDS,
     ) -> None:
         if not 0.0 < timeout_seconds <= _REQUEST_TIMEOUT_SECONDS:
             raise ValueError("scoped relay timeout must be positive and bounded")
+        if not 0.0 < relay_lifetime_seconds <= _MAX_RELAY_LIFETIME_SECONDS:
+            raise ValueError("scoped relay lifetime must be positive and bounded")
         self._endpoint = (
             BrokerSocketEndpoint.production() if endpoint is None else endpoint
         )
         self._timeout_seconds = timeout_seconds
+        self._relay_lifetime_seconds = relay_lifetime_seconds
 
     def launch_and_wait(
         self, route_id: bytes, *, input_fd: int, output_fd: int
@@ -239,7 +245,7 @@ class ScopedRelayClient:
         finally:
             client.close()
         try:
-            _wait_for_exit(pidfd, timeout_seconds=self._timeout_seconds)
+            _wait_for_exit(pidfd, timeout_seconds=self._relay_lifetime_seconds)
         finally:
             if pidfd >= 0:
                 os.close(pidfd)
@@ -249,11 +255,14 @@ class ScopedRelayClient:
 def main(argv: Sequence[str] | None = None) -> int:
     """Run the fixed SSH helper without writing protocol data to standard output."""
     arguments: Sequence[str] = () if argv is None else argv
-    if len(arguments) != 1:
+    if len(arguments) != 2:
         return 64
     try:
         route_id = bytes.fromhex(arguments[0])
-        ScopedRelayClient().launch_and_wait(route_id, input_fd=0, output_fd=1)
+        lifetime_seconds = float(arguments[1])
+        ScopedRelayClient(relay_lifetime_seconds=lifetime_seconds).launch_and_wait(
+            route_id, input_fd=0, output_fd=1
+        )
     except ScopedRelayLaunchError, ValueError, OSError:
         return 1
     return 0
