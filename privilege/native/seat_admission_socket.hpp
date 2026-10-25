@@ -31,8 +31,8 @@ class SeatAdmissionControlEndpoint {
 } // namespace detail
 
 // Root owns the fixed local SAQ listener. It has no PIN, reply endpoint, SSH transport, or key
-// material. The later root daemon supplies its enrolled unprivileged UID and calls serve_once()
-// from its readiness loop.
+// material. The later root daemon supplies its enrolled unprivileged UID and calls progress()
+// from its readiness loop. Accepted peers are bounded and advanced without waiting for a packet.
 class SeatAdmissionSocket final {
   public:
     SeatAdmissionSocket(const SeatAdmissionSocket &) = delete;
@@ -50,8 +50,15 @@ class SeatAdmissionSocket final {
                                                  detail::SeatAdmissionControlEndpoint &endpoint)
         -> Result<std::unique_ptr<SeatAdmissionSocket>>;
 
-    // Serves one accepted connection. A refused client is isolated from later clients. No daemon
-    // loop, PIN input, or arbitrary endpoint is created here.
+    // The borrowed listener descriptor is valid only until this socket is destroyed. It is for
+    // readiness polling; callers must advance accepted peers through progress().
+    [[nodiscard]] auto listener_fd() const -> Result<int>;
+
+    // Accepts and advances ready local peers without blocking. An incomplete or refused peer is
+    // isolated from later peers; accepted-peer storage and its deadline are fixed and bounded.
+    [[nodiscard]] auto progress() -> Result<void>;
+
+    // Compatibility spelling for a single nonblocking progress pass.
     [[nodiscard]] auto serve_once() -> Result<void>;
 
   private:

@@ -1,0 +1,188 @@
+#include "broker.hpp"
+#include "seat_service_configuration.hpp"
+#include "types.hpp"
+
+#include <cstddef>
+#include <iostream>
+#include <string_view>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <vector>
+
+namespace privilege = omarchy::privilege;
+
+namespace {
+
+[[nodiscard]] auto check(const bool value, const std::string_view name) -> bool {
+    if (!value) {
+        std::cerr << "failed: " << name << '\n';
+    }
+    return value;
+}
+
+[[nodiscard]] auto bytes(const std::string_view value) -> privilege::Bytes {
+    privilege::Bytes result;
+    result.reserve(value.size());
+    for (const char character : value) {
+        result.push_back(static_cast<std::byte>(static_cast<unsigned char>(character)));
+    }
+    return result;
+}
+
+[[nodiscard]] auto explicit_bounded_expiry_is_accepted() -> bool {
+    const auto parsed = privilege::parse_seat_service_expiry_configuration(
+        bytes("admission_open_milliseconds=2000\nmaximum_reply_milliseconds=120000\n"));
+    return check(parsed.has_value(), "complete explicit expiry parses") &&
+           check(parsed->admission_open_lifetime == std::chrono::seconds{2},
+                 "two second admission bound is retained") &&
+           check(parsed->maximum_reply_lifetime == std::chrono::seconds{120},
+                 "configured reply bound is retained");
+}
+
+[[nodiscard]] auto missing_or_out_of_bound_expiry_is_refused() -> bool {
+    return check(!privilege::parse_seat_service_expiry_configuration(
+                      bytes("admission_open_milliseconds=2\n"))
+                      .has_value(),
+                 "missing reply expiry is refused") &&
+           check(!privilege::parse_seat_service_expiry_configuration(
+                      bytes("admission_open_milliseconds=2001\nmaximum_reply_"
+                            "milliseconds=3000\n"))
+                      .has_value(),
+                 "admission longer than two seconds is refused") &&
+           check(!privilege::parse_seat_service_expiry_configuration(
+                      bytes("admission_open_milliseconds=100\nmaximum_reply_"
+                            "milliseconds=99\n"))
+                      .has_value(),
+                 "reply shorter than admission is refused");
+}
+
+[[nodiscard]] auto secure_metadata(const std::size_t size, const ino_t inode) -> struct stat {
+    struct stat metadata{};
+    metadata.st_mode = S_IFREG | S_IRUSR | S_IWUSR;
+    metadata.st_uid = 0U;
+    metadata.st_size = static_cast<off_t>(size);
+    metadata.st_dev = 17;
+    metadata.st_ino = inode;
+    metadata.st_mtim = {.tv_sec = 3, .tv_nsec = 4};
+    metadata.st_ctim = {.tv_sec = 5, .tv_nsec = 6};
+    return metadata;
+}
+
+[[nodiscard]] auto
+short_read_and_post_read_mutation_are_refused() -> bool {
+    const privilege::Bytes document =
+        bytes("admission_open_milliseconds=100\nmaximum_reply_milliseconds=200\n");
+    const struct stat opened = secure_metadata(document.size(), 19);
+    const privilege::detail::SeatServiceConfigurationSnapshot complete_read{
+        .contents = privilege::ByteView{document.data(), document.size()},
+        .opened = opened,
+        .after_read = opened,
+        .bytes_read = static_cast<ssize_t>(document.size()),
+    };
+    const privilege::detail::SeatServiceConfigurationSnapshot short_read{
+        .contents = privilege::ByteView{document.data(), document.size() - 1U},
+        .opened = opened,
+        .after_read = opened,
+        .bytes_read = static_cast<ssize_t>(document.size() - 1U),
+    };
+    struct stat mutated = opened;
+    ++mutated.st_ctim.tv_nsec;
+    const privilege::detail::SeatServiceConfigurationSnapshot post_read_mutation{
+        .contents = privilege::ByteView{document.data(), document.size()},
+        .opened = opened,
+        .after_read = mutated,
+        .bytes_read = static_cast<ssize_t>(document.size()),
+    };
+    return check(privilege::detail::validate_root_owned_seat_service_configuration_snapshot(
+                     complete_read)
+                     .has_value(),
+                 "complete unchanged root-owned snapshot is accepted") &&
+           check(!privilege::detail::validate_root_owned_seat_service_configuration_snapshot(
+                      short_read)
+                      .has_value(),
+                 "short read is refused") &&
+           check(!privilege::detail::validate_root_owned_seat_service_configuration_snapshot(
+                      post_read_mutation)
+                      .has_value(),
+                 "post-read configuration mutation is refused");
+}
+
+[[nodiscard]] auto route(const std::string_view seat_key, const privilege::UserId caller_uid)
+    -> privilege::RouteEnrollment {
+    privilege::RouteEnrollment result{};
+    result.seat_broker.pinned_key = bytes(seat_key);
+    result.caller_uids = {caller_uid};
+    return result;
+}
+
+[[nodiscard]] auto startup_configuration_is_built_from_enrolled_seat() -> bool {
+    const privilege::SeatServiceExpiryConfiguration expiry{
+        .admission_open_lifetime = std::chrono::milliseconds{100},
+        .maximum_reply_lifetime = std::chrono::seconds{10},
+    };
+    const auto configuration = privilege::build_seat_service_startup_configuration(
+        std::vector<privilege::RouteEnrollment>{route("seat-key", 1000U)}, 1000U, expiry);
+    return check(configuration.has_value(), "enrolled startup configuration builds") &&
+           check(configuration->admission_policy.maximum_active == 1U,
+                 "startup fixes one active admission") &&
+           check(configuration->admission_policy.maximum_tracked_requests == 64U,
+                 "startup fixes bounded retained requests") &&
+           check(configuration->admission_policy.admission_open_lifetime ==
+                         expiry.admission_open_lifetime &&
+                     configuration->admission_policy.maximum_reply_lifetime ==
+                         expiry.maximum_reply_lifetime,
+                 "startup retains checked expiry") &&
+           check(configuration->lock_source.uid == 1000U &&
+                     configuration->lock_source.seat == "seat0" &&
+                     configuration->lock_source.omarchy_path == "/usr/share/omarchy/bin/omarchy",
+                 "startup fixes the local approval seat") &&
+           check(configuration->issuer.private_key ==
+                         "/var/lib/omarchy-privilege/identity/seat-broker-ed25519" &&
+                     configuration->issuer.issuer.pinned_key == bytes("seat-key"),
+                 "startup fixes the enrolled issuer and key path");
+}
+
+[[nodiscard]] auto startup_configuration_refuses_untrusted_inputs() -> bool {
+    const privilege::SeatServiceExpiryConfiguration valid_expiry{
+        .admission_open_lifetime = std::chrono::milliseconds{100},
+        .maximum_reply_lifetime = std::chrono::seconds{10},
+    };
+    const privilege::SeatServiceExpiryConfiguration invalid_expiry{
+        .admission_open_lifetime = std::chrono::seconds{3},
+        .maximum_reply_lifetime = std::chrono::seconds{10},
+    };
+    return check(!privilege::build_seat_service_startup_configuration(
+                      std::vector<privilege::RouteEnrollment>{route("seat-key", 1001U)}, 1000U,
+                      valid_expiry)
+                      .has_value(),
+                 "startup refuses an unenrolled approval seat") &&
+           check(!privilege::build_seat_service_startup_configuration(
+                      std::vector<privilege::RouteEnrollment>{
+                          route("seat-one", 1000U),
+                          route("seat-two", 1000U),
+                      },
+                      1000U, valid_expiry)
+                      .has_value(),
+                 "startup refuses conflicting enrolled seats") &&
+           check(!privilege::build_seat_service_startup_configuration(
+                      std::vector<privilege::RouteEnrollment>{route("seat-key", 1000U)}, 0U,
+                      valid_expiry)
+                      .has_value(),
+                 "startup refuses a root popup user") &&
+           check(!privilege::build_seat_service_startup_configuration(
+                      std::vector<privilege::RouteEnrollment>{route("seat-key", 1000U)}, 1000U,
+                      invalid_expiry)
+                      .has_value(),
+                 "startup refuses an unchecked expiry");
+}
+
+} // namespace
+
+auto main() -> int {
+    return explicit_bounded_expiry_is_accepted() && missing_or_out_of_bound_expiry_is_refused() &&
+                   short_read_and_post_read_mutation_are_refused() &&
+                   startup_configuration_is_built_from_enrolled_seat() &&
+                   startup_configuration_refuses_untrusted_inputs()
+               ? 0
+               : 1;
+}

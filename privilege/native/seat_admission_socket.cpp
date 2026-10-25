@@ -8,6 +8,7 @@
 #include <asm-generic/socket.h>
 #include <bits/types/struct_iovec.h>
 #include <cerrno>
+#include <chrono>
 #include <cstddef>
 #include <cstring>
 #include <expected>
@@ -26,6 +27,7 @@
 #include <sys/un.h>
 #include <unistd.h>
 #include <utility>
+#include <vector>
 
 namespace omarchy::privilege {
 namespace {
@@ -36,6 +38,8 @@ constexpr char socket_path[]{"/run/omarchy-privilege-seat/admission.sock"};
 constexpr mode_t directory_mode{0711U};
 constexpr mode_t socket_mode{0666U};
 constexpr int packet_wait_milliseconds{1'000};
+constexpr std::size_t maximum_pending_clients{16U};
+constexpr std::size_t maximum_accepts_per_progress{8U};
 
 class Descriptor final {
   public:
@@ -228,9 +232,37 @@ auto close_received_descriptors(msghdr &message) noexcept -> void {
     return Bytes(packet.begin(), packet.begin() + count);
 }
 
+// An empty value means that this accepted peer has not yet supplied its one packet. The caller
+// retains the descriptor and polls it again before its fixed deadline.
+[[nodiscard]] auto try_receive_packet(const int descriptor) -> Result<std::optional<Bytes>> {
+    std::array<std::byte, Limits::maximum_frame_bytes + 1U> packet{};
+    std::array<std::byte, CMSG_SPACE(sizeof(int) * 4U)> control{};
+    iovec payload{.iov_base = packet.data(), .iov_len = packet.size()};
+    msghdr message{};
+    message.msg_iov = &payload;
+    message.msg_iovlen = 1U;
+    message.msg_control = control.data();
+    message.msg_controllen = control.size();
+    const ssize_t count = ::recvmsg(descriptor, &message, MSG_CMSG_CLOEXEC | MSG_DONTWAIT);
+    if (count < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+        return std::optional<Bytes>{};
+    }
+    const bool unsafe =
+        count <= 0 || std::bit_and<int>{}(message.msg_flags, MSG_TRUNC | MSG_CTRUNC) != 0 ||
+        CMSG_FIRSTHDR(&message) != nullptr || std::cmp_greater(count, Limits::maximum_frame_bytes);
+    close_received_descriptors(message);
+    if (count < 0) {
+        return std::unexpected{Error::unavailable};
+    }
+    if (unsafe) {
+        return std::unexpected{Error::denied};
+    }
+    return std::optional<Bytes>{Bytes(packet.begin(), packet.begin() + count)};
+}
+
 [[nodiscard]] auto send_packet(const int descriptor, const ByteView packet) -> Result<void> {
     if (packet.empty() || packet.size() > Limits::maximum_frame_bytes ||
-        ::send(descriptor, packet.data(), packet.size(), MSG_NOSIGNAL) !=
+        ::send(descriptor, packet.data(), packet.size(), MSG_NOSIGNAL | MSG_DONTWAIT) !=
             static_cast<ssize_t>(packet.size())) {
         return std::unexpected{Error::unavailable};
     }
@@ -311,6 +343,17 @@ class RootControllerEndpoint final : public detail::SeatAdmissionControlEndpoint
 
 class SeatAdmissionSocket::Impl final {
   public:
+    struct PendingPeer final {
+        Descriptor descriptor;
+        ProcessIdentity identity;
+        std::chrono::steady_clock::time_point deadline;
+        std::optional<Bytes> response;
+
+        PendingPeer(Descriptor accepted, ProcessIdentity peer,
+                    std::chrono::steady_clock::time_point expires_at) noexcept
+            : descriptor{std::move(accepted)}, identity{peer}, deadline{expires_at} {}
+    };
+
     Impl(Descriptor listener, const UserId expected_uid,
          detail::SeatAdmissionControlEndpoint &endpoint, const ProcessId creator_pid,
          const ProcessStartIdentity creator_start, const bool root_owned) noexcept
@@ -325,7 +368,76 @@ class SeatAdmissionSocket::Impl final {
     ProcessStartIdentity creator_start_{};
     bool root_owned_{};
     std::unique_ptr<RootControllerEndpoint> production_endpoint_;
+    std::vector<PendingPeer> pending_;
+
+    [[nodiscard]] auto accept_pending(int listener) -> Result<void>;
+    [[nodiscard]] auto advance(PendingPeer &pending) -> bool;
+    auto advance_pending() -> void;
 };
+
+auto SeatAdmissionSocket::Impl::accept_pending(const int listener) -> Result<void> {
+    for (std::size_t accepted_count{}; accepted_count < maximum_accepts_per_progress;
+         ++accepted_count) {
+        if (pending_.size() >= maximum_pending_clients) {
+            return {};
+        }
+        Descriptor accepted{::accept4(listener, nullptr, nullptr, SOCK_CLOEXEC | SOCK_NONBLOCK)};
+        if (!accepted.valid()) {
+            return (errno == EAGAIN || errno == EWOULDBLOCK)
+                       ? Result<void>{}
+                       : Result<void>{std::unexpected{Error::unavailable}};
+        }
+        const auto identity = peer_identity(accepted.get(), expected_uid_);
+        if (identity.has_value() && pending_.size() < maximum_pending_clients) {
+            pending_.emplace_back(std::move(accepted), *identity,
+                                  std::chrono::steady_clock::now() +
+                                      std::chrono::milliseconds{packet_wait_milliseconds});
+        }
+    }
+    return {};
+}
+
+auto SeatAdmissionSocket::Impl::advance(PendingPeer &pending) -> bool {
+    if (std::chrono::steady_clock::now() >= pending.deadline) {
+        return false;
+    }
+    if (!pending.response.has_value()) {
+        const auto packet = try_receive_packet(pending.descriptor.get());
+        const auto after = peer_identity(pending.descriptor.get(), expected_uid_);
+        if (!packet.has_value() || !after.has_value() || after->pid != pending.identity.pid ||
+            after->start_identity != pending.identity.start_identity) {
+            return false;
+        }
+        if (packet->has_value()) {
+            const SeatAdmissionPacketMetadata metadata{};
+            const auto request = decode_seat_admission_wire_request(**packet, metadata);
+            if (!request.has_value()) {
+                return false;
+            }
+            const auto response = encode_seat_admission_wire_response(endpoint_.handle(*request));
+            if (!response.has_value()) {
+                return false;
+            }
+            pending.response = *response;
+        }
+    }
+    if (!pending.response.has_value()) {
+        return true;
+    }
+    const auto sent = send_packet(pending.descriptor.get(), *pending.response);
+    return !sent.has_value() && sent.error() == Error::unavailable && errno == EAGAIN;
+}
+
+auto SeatAdmissionSocket::Impl::advance_pending() -> void {
+    for (auto pending = pending_.begin(); pending != pending_.end();) {
+        if (advance(*pending)) {
+            ++pending;
+        } else {
+            endpoint_.tick();
+            pending = pending_.erase(pending);
+        }
+    }
+}
 
 namespace detail {
 
@@ -417,25 +529,31 @@ auto SeatAdmissionSocket::create_for_testing(const std::filesystem::path &path,
     return socket;
 }
 
-auto SeatAdmissionSocket::serve_once() -> Result<void> {
+auto SeatAdmissionSocket::serve_once() -> Result<void> { return progress(); }
+
+auto SeatAdmissionSocket::listener_fd() const -> Result<int> {
     if (impl_ == nullptr || impl_->expected_uid_ == root_uid ||
         (impl_->root_owned_ &&
          (::geteuid() != root_uid ||
           !is_creating_root_process(impl_->creator_pid_, impl_->creator_start_)))) {
         return std::unexpected{Error::denied};
     }
-    const Descriptor peer{
-        ::accept4(impl_->listener_.get(), nullptr, nullptr, SOCK_CLOEXEC | SOCK_NONBLOCK)};
-    if (!peer.valid()) {
-        return std::unexpected{Error::unavailable};
+    return impl_->listener_.valid() ? Result<int>{impl_->listener_.get()}
+                                    : Result<int>{std::unexpected{Error::unavailable}};
+}
+
+auto SeatAdmissionSocket::progress() -> Result<void> {
+    const auto listener = listener_fd();
+    if (!listener.has_value()) {
+        return std::unexpected{listener.error()};
     }
-    const auto handled = detail::serve_seat_admission_connection_for_test(
-        peer.get(), impl_->expected_uid_, impl_->endpoint_);
-    if (!handled.has_value()) {
-        // The peer descriptor closes on this return. A fresh tick lets the root controller retire
-        // stale state before the outer readiness loop accepts the next independent client.
-        impl_->endpoint_.tick();
+
+    impl_->advance_pending();
+    const auto accepted = impl_->accept_pending(*listener);
+    if (!accepted.has_value()) {
+        return std::unexpected{accepted.error()};
     }
+    impl_->advance_pending();
     return {};
 }
 

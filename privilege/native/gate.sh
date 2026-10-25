@@ -99,6 +99,13 @@ readonly root_popup_reply_endpoint_test="${repository_dir}/tests/native/privileg
 readonly seat_context_socket_header="${source_dir}/seat_context_socket.hpp"
 readonly seat_context_socket="${source_dir}/seat_context_socket.cpp"
 readonly seat_context_socket_test="${repository_dir}/tests/native/privilege/seat_context_socket_test.cpp"
+readonly seat_key_binding_header="${source_dir}/seat_key_binding.hpp"
+readonly seat_key_binding="${source_dir}/seat_key_binding.cpp"
+readonly seat_key_binding_test="${repository_dir}/tests/native/privilege/seat_key_binding_test.cpp"
+readonly seat_service_configuration_header="${source_dir}/seat_service_configuration.hpp"
+readonly seat_service_configuration="${source_dir}/seat_service_configuration.cpp"
+readonly seat_service_configuration_test="${repository_dir}/tests/native/privilege/seat_service_configuration_test.cpp"
+readonly seat_service_main="${source_dir}/seat_service_main.cpp"
 readonly target_exchange_wire_header="${source_dir}/target_exchange_wire.hpp"
 readonly target_exchange_wire="${source_dir}/target_exchange_wire.cpp"
 readonly target_exchange_wire_test="${repository_dir}/tests/native/privilege/target_exchange_wire_test.cpp"
@@ -172,6 +179,9 @@ run_format() {
         "${seat_popup_request_verifier_header}" "${seat_popup_request_verifier}" "${seat_popup_request_verifier_test}" \
         "${root_popup_reply_endpoint_header}" "${root_popup_reply_endpoint}" "${root_popup_reply_endpoint_test}" \
         "${seat_context_socket_header}" "${seat_context_socket}" "${seat_context_socket_test}" \
+        "${seat_key_binding_header}" "${seat_key_binding}" "${seat_key_binding_test}" \
+        "${seat_service_configuration_header}" "${seat_service_configuration}" \
+        "${seat_service_configuration_test}" "${seat_service_main}" \
         "${target_exchange_wire_header}" "${target_exchange_wire}" "${target_exchange_wire_test}" \
         "${source_dir}/scope.hpp" "${scope}" "${scope_suite}" "${scope_test}" \
         "${authority_suite}" "${callback_suite}" "${authority_marker_test}" "${scope_outcome_marker_test}" \
@@ -215,6 +225,8 @@ run_lint() {
         "${seat_popup_request_verifier}" "${seat_popup_request_verifier_test}" \
         "${root_popup_reply_endpoint}" "${root_popup_reply_endpoint_test}" \
         "${seat_context_socket}" "${seat_context_socket_test}" \
+        "${seat_key_binding}" "${seat_key_binding_test}" \
+        "${seat_service_configuration}" "${seat_service_configuration_test}" "${seat_service_main}" \
         "${target_exchange_wire}" "${target_exchange_wire_test}" \
         "${status_helper_crypto}" "${status_helper_crypto_test}" \
         "${status_runtime}" "${status_runtime_test}" \

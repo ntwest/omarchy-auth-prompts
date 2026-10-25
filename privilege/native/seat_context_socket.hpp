@@ -3,6 +3,7 @@
 #include "seat_popup_service.hpp"
 #include "types.hpp"
 
+#include <filesystem>
 #include <memory>
 
 namespace omarchy::privilege {
@@ -61,10 +62,23 @@ class SeatContextSocket final {
     [[nodiscard]] static auto create(UserId expected_popup_uid, SeatPopupAdmissionService &service)
         -> Result<std::unique_ptr<SeatContextSocket>>;
 
-    // Handles at most one connected verifier. It waits at most one second for that verifier's
-    // packet. A refused or timed-out connection is handled locally and leaves the listener open
-    // for the next call. A caller must arrange listener readiness polling. This inactive
-    // component never starts a daemon or opens PIN input.
+    // Test-only path and lookup injection. Production can create only the fixed root-owned
+    // listener and adapts the root seat-popup service.
+    [[nodiscard]] static auto create_for_testing(const std::filesystem::path &path,
+                                                 UserId expected_popup_uid,
+                                                 const RootPopupReplyIdentity &server_identity,
+                                                 detail::VerifierContextLookup &lookup)
+        -> Result<std::unique_ptr<SeatContextSocket>>;
+
+    // The borrowed listener descriptor is valid only until this socket is destroyed. It is for
+    // readiness polling; callers must advance accepted peers through progress().
+    [[nodiscard]] auto listener_fd() const -> Result<int>;
+
+    // Accepts and advances ready verifiers without blocking. Incomplete or refused peers are
+    // isolated from later peers; accepted-peer storage and the deadline are fixed and bounded.
+    [[nodiscard]] auto progress() -> Result<void>;
+
+    // Compatibility spelling for a single nonblocking progress pass.
     [[nodiscard]] auto serve_once() -> Result<void>;
 
   private:
@@ -77,6 +91,9 @@ class SeatContextSocket final {
   public:
     SeatContextSocket(int listener, UserId expected_popup_uid, ProcessId server_pid,
                       ProcessStartIdentity server_start, SeatPopupAdmissionService &service,
+                      ConstructionToken) noexcept;
+    SeatContextSocket(int listener, UserId expected_popup_uid,
+                      RootPopupReplyIdentity server_identity, detail::VerifierContextLookup &lookup,
                       ConstructionToken) noexcept;
 
   private:

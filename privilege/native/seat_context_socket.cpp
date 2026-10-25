@@ -8,6 +8,7 @@
 #include <asm-generic/socket.h>
 #include <bits/types/struct_iovec.h>
 #include <cerrno>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -15,6 +16,7 @@
 #include <fcntl.h>
 #include <filesystem>
 #include <functional>
+#include <iterator>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -27,6 +29,7 @@
 #include <sys/un.h>
 #include <unistd.h>
 #include <utility>
+#include <vector>
 
 namespace omarchy::privilege {
 namespace {
@@ -50,6 +53,8 @@ constexpr std::size_t maximum_machine_identity_bytes{512U};
 constexpr std::size_t maximum_socket_address_bytes{108U};
 constexpr std::size_t fingerprint_bytes{50U};
 constexpr int context_packet_wait_milliseconds{1'000};
+constexpr std::size_t maximum_pending_clients{16U};
+constexpr std::size_t maximum_accepts_per_progress{8U};
 
 class Descriptor final {
   public:
@@ -324,6 +329,23 @@ class Reader final {
                                         static_cast<unsigned int>(MSG_TRUNC | MSG_CTRUNC)) == 0U;
 }
 
+auto close_received_descriptors(msghdr &message) noexcept -> void {
+    for (cmsghdr *header = CMSG_FIRSTHDR(&message); header != nullptr;
+         header = CMSG_NXTHDR(&message, header)) {
+        if (header->cmsg_level != SOL_SOCKET || header->cmsg_type != SCM_RIGHTS ||
+            header->cmsg_len < CMSG_LEN(0U)) {
+            continue;
+        }
+        const std::size_t payload_bytes = header->cmsg_len - CMSG_LEN(0U);
+        for (std::size_t index{}; index < payload_bytes / sizeof(int); ++index) {
+            int received{};
+            // INVARIANT: SCM_RIGHTS carries a contiguous sequence of complete int descriptors.
+            std::memcpy(&received, CMSG_DATA(header) + index * sizeof(int), sizeof(received));
+            static_cast<void>(::close(received));
+        }
+    }
+}
+
 [[nodiscard]] auto peer_identity(const int descriptor, const UserId expected_popup_uid)
     -> Result<ProcessIdentity> {
     ucred credentials{};
@@ -382,9 +404,37 @@ class Reader final {
     return Bytes(packet.begin(), packet.begin() + count);
 }
 
+// An empty value means the accepted verifier has not supplied its one packet yet. The caller
+// retains it for a later nonblocking progression pass.
+[[nodiscard]] auto try_receive_packet(const int descriptor) -> Result<std::optional<Bytes>> {
+    std::array<std::byte, Limits::maximum_frame_bytes + 1U> packet{};
+    std::array<std::byte, CMSG_SPACE(sizeof(int) * 4U)> control{};
+    iovec payload{.iov_base = packet.data(), .iov_len = packet.size()};
+    msghdr message{};
+    message.msg_iov = &payload;
+    message.msg_iovlen = 1U;
+    message.msg_control = control.data();
+    message.msg_controllen = control.size();
+    const ssize_t count = ::recvmsg(descriptor, &message, MSG_CMSG_CLOEXEC | MSG_DONTWAIT);
+    if (count < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+        return std::optional<Bytes>{};
+    }
+    const bool unsafe = count <= 0 || !packet_flags_are_safe(message.msg_flags) ||
+                        CMSG_FIRSTHDR(&message) != nullptr ||
+                        std::cmp_greater(count, Limits::maximum_frame_bytes);
+    close_received_descriptors(message);
+    if (count < 0) {
+        return std::unexpected{Error::unavailable};
+    }
+    if (unsafe) {
+        return std::unexpected{Error::denied};
+    }
+    return std::optional<Bytes>{Bytes(packet.begin(), packet.begin() + count)};
+}
+
 [[nodiscard]] auto send_packet(const int descriptor, const ByteView packet) -> Result<void> {
     if (packet.empty() || packet.size() > Limits::maximum_frame_bytes ||
-        ::send(descriptor, packet.data(), packet.size(), MSG_NOSIGNAL) !=
+        ::send(descriptor, packet.data(), packet.size(), MSG_NOSIGNAL | MSG_DONTWAIT) !=
             static_cast<ssize_t>(packet.size())) {
         return std::unexpected{Error::unavailable};
     }
@@ -401,12 +451,49 @@ class Reader final {
            (directory.st_mode & 0777U) == directory_mode;
 }
 
-[[nodiscard]] auto socket_address() -> sockaddr_un {
+[[nodiscard]] auto address_for(const std::filesystem::path &path) -> std::optional<sockaddr_un> {
+    const std::string &native = path.native();
+    if (native.empty() || native.size() >= sizeof(sockaddr_un::sun_path)) {
+        return std::nullopt;
+    }
     sockaddr_un result{};
     result.sun_family = AF_UNIX;
-    // INVARIANT: socket_path fits sun_path and result is zero initialized.
-    std::memcpy(result.sun_path, socket_path, sizeof(socket_path) - 1U);
+    // INVARIANT: native has been checked to fit the zero-initialized sun_path.
+    std::memcpy(result.sun_path, native.data(), native.size());
     return result;
+}
+
+[[nodiscard]] auto bind_listener(const std::filesystem::path &path, const bool root_owned)
+    -> Result<std::pair<Descriptor, BoundSocketPath>> {
+    if (path.empty() || (root_owned && !safe_directory())) {
+        return std::unexpected{Error::denied};
+    }
+    const auto address = address_for(path);
+    if (!address.has_value()) {
+        return std::unexpected{Error::invalid_input};
+    }
+    struct stat existing{};
+    if (::lstat(path.c_str(), &existing) == 0 || errno != ENOENT) {
+        return std::unexpected{Error::denied};
+    }
+    Descriptor listener{::socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | SOCK_NONBLOCK, 0)};
+    if (!listener.valid() ||
+        ::bind(listener.get(),
+               // INVARIANT: sockaddr_un begins with sa_family_t and is fully initialized.
+               reinterpret_cast<const sockaddr *>(&*address), sizeof(*address)) != 0) {
+        return std::unexpected{Error::unavailable};
+    }
+    struct stat bound{};
+    if (::lstat(path.c_str(), &bound) != 0 || !S_ISSOCK(bound.st_mode)) {
+        return std::unexpected{Error::unavailable};
+    }
+    BoundSocketPath bound_path{path, bound};
+    if ((root_owned && (::chown(path.c_str(), root_uid, root_uid) != 0 ||
+                        ::chmod(path.c_str(), socket_mode) != 0)) ||
+        ::listen(listener.get(), 16) != 0) {
+        return std::unexpected{Error::denied};
+    }
+    return std::pair{std::move(listener), std::move(bound_path)};
 }
 
 class SeatServiceLookup final : public detail::VerifierContextLookup {
@@ -426,18 +513,103 @@ class SeatServiceLookup final : public detail::VerifierContextLookup {
 
 class SeatContextSocket::Impl final {
   public:
-    Impl(Descriptor listener, const UserId expected_popup_uid, const ProcessId server_pid,
-         const ProcessStartIdentity server_start, SeatPopupAdmissionService &service) noexcept
+    struct PendingPeer final {
+        Descriptor descriptor;
+        ProcessIdentity identity;
+        std::chrono::steady_clock::time_point deadline;
+        std::optional<Bytes> response;
+
+        PendingPeer(Descriptor accepted, ProcessIdentity peer,
+                    std::chrono::steady_clock::time_point expires_at) noexcept
+            : descriptor{std::move(accepted)}, identity{peer}, deadline{expires_at} {}
+    };
+
+    Impl(Descriptor listener, const UserId expected_popup_uid,
+         RootPopupReplyIdentity server_identity, detail::VerifierContextLookup &lookup) noexcept
         : listener_{std::move(listener)}, expected_popup_uid_{expected_popup_uid},
-          server_pid_{server_pid}, server_start_{server_start}, service_{service} {}
+          server_identity_{std::move(server_identity)}, lookup_{lookup} {}
 
     Descriptor listener_;
     std::unique_ptr<BoundSocketPath> path_;
     UserId expected_popup_uid_{};
-    ProcessId server_pid_{};
-    ProcessStartIdentity server_start_{};
-    SeatPopupAdmissionService &service_;
+    RootPopupReplyIdentity server_identity_;
+    detail::VerifierContextLookup &lookup_;
+    std::unique_ptr<SeatServiceLookup> production_lookup_;
+    std::vector<PendingPeer> pending_;
+
+    [[nodiscard]] auto accept_pending(int listener) -> Result<void>;
+    [[nodiscard]] auto advance(PendingPeer &pending) -> bool;
+    auto advance_pending() -> void;
 };
+
+auto SeatContextSocket::Impl::accept_pending(const int listener) -> Result<void> {
+    for (std::size_t accepted_count{}; accepted_count < maximum_accepts_per_progress;
+         ++accepted_count) {
+        if (pending_.size() >= maximum_pending_clients) {
+            return {};
+        }
+        Descriptor accepted{::accept4(listener, nullptr, nullptr, SOCK_CLOEXEC | SOCK_NONBLOCK)};
+        if (!accepted.valid()) {
+            return (errno == EAGAIN || errno == EWOULDBLOCK)
+                       ? Result<void>{}
+                       : Result<void>{std::unexpected{Error::unavailable}};
+        }
+        const auto identity = peer_identity(accepted.get(), expected_popup_uid_);
+        if (identity.has_value() && pending_.size() < maximum_pending_clients) {
+            pending_.emplace_back(std::move(accepted), *identity,
+                                  std::chrono::steady_clock::now() +
+                                      std::chrono::milliseconds{context_packet_wait_milliseconds});
+        }
+    }
+    return {};
+}
+
+auto SeatContextSocket::Impl::advance(PendingPeer &pending) -> bool {
+    if (std::chrono::steady_clock::now() >= pending.deadline) {
+        return false;
+    }
+    if (!pending.response.has_value()) {
+        const auto packet = try_receive_packet(pending.descriptor.get());
+        const auto after = peer_identity(pending.descriptor.get(), expected_popup_uid_);
+        if (!packet.has_value() || !after.has_value() || after->pid != pending.identity.pid ||
+            after->start_identity != pending.identity.start_identity) {
+            return false;
+        }
+        if (packet->has_value()) {
+            const auto request = decode_verifier_context_request(**packet);
+            if (!request.has_value()) {
+                return false;
+            }
+            const auto context = lookup_.verifier_context({
+                .admission_record = request->admission_record,
+                .signature = request->signature,
+                .card_record = request->card_record,
+            });
+            if (!context.has_value() || !valid_reply_identity(context->reply_receiver) ||
+                context->reply_receiver.uid != server_identity_.uid ||
+                context->reply_receiver.pid != server_identity_.pid ||
+                context->reply_receiver.start_identity != server_identity_.start_identity) {
+                return false;
+            }
+            const auto response = encode_verifier_context_response(*context);
+            if (!response.has_value()) {
+                return false;
+            }
+            pending.response = *response;
+        }
+    }
+    if (!pending.response.has_value()) {
+        return true;
+    }
+    const auto sent = send_packet(pending.descriptor.get(), *pending.response);
+    return !sent.has_value() && sent.error() == Error::unavailable && errno == EAGAIN;
+}
+
+auto SeatContextSocket::Impl::advance_pending() -> void {
+    for (auto pending = pending_.begin(); pending != pending_.end();) {
+        pending = advance(*pending) ? std::next(pending) : pending_.erase(pending);
+    }
+}
 
 auto encode_verifier_context_request(const PopupVerifierContextRequest &request) -> Result<Bytes> {
     Writer writer{request_magic};
@@ -593,15 +765,31 @@ SeatContextSocket::SeatContextSocket(const int listener, const UserId expected_p
                                      const ProcessStartIdentity server_start,
                                      SeatPopupAdmissionService &service,
                                      ConstructionToken) noexcept {
-    impl_ = std::make_unique<Impl>(Descriptor{listener}, expected_popup_uid, server_pid,
-                                   server_start, service);
+    auto lookup = std::make_unique<SeatServiceLookup>(service);
+    impl_ = std::make_unique<Impl>(Descriptor{listener}, expected_popup_uid,
+                                   RootPopupReplyIdentity{
+                                       .abstract_socket_address = {},
+                                       .uid = root_uid,
+                                       .pid = server_pid,
+                                       .start_identity = server_start,
+                                   },
+                                   *lookup);
+    impl_->production_lookup_ = std::move(lookup);
+}
+
+SeatContextSocket::SeatContextSocket(const int listener, const UserId expected_popup_uid,
+                                     RootPopupReplyIdentity server_identity,
+                                     detail::VerifierContextLookup &lookup,
+                                     ConstructionToken) noexcept {
+    impl_ = std::make_unique<Impl>(Descriptor{listener}, expected_popup_uid,
+                                   std::move(server_identity), lookup);
 }
 
 SeatContextSocket::~SeatContextSocket() = default;
 
 auto SeatContextSocket::create(const UserId expected_popup_uid, SeatPopupAdmissionService &service)
     -> Result<std::unique_ptr<SeatContextSocket>> {
-    if (::geteuid() != root_uid || expected_popup_uid == root_uid || !safe_directory()) {
+    if (::geteuid() != root_uid || expected_popup_uid == root_uid) {
         return std::unexpected{Error::denied};
     }
     const auto kernel_pid = ::getpid();
@@ -613,63 +801,63 @@ auto SeatContextSocket::create(const UserId expected_popup_uid, SeatPopupAdmissi
     if (!start.has_value()) {
         return std::unexpected{Error::unavailable};
     }
-    struct stat existing{};
-    if (::lstat(socket_path, &existing) == 0 || errno != ENOENT) {
+    auto bound = bind_listener(std::filesystem::path{socket_path}, true);
+    if (!bound.has_value()) {
+        return std::unexpected{bound.error()};
+    }
+    struct stat verified{};
+    if (::lstat(socket_path, &verified) != 0 || verified.st_uid != root_uid ||
+        verified.st_gid != root_uid || (verified.st_mode & 0777U) != socket_mode) {
         return std::unexpected{Error::denied};
     }
-    Descriptor listener{::socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | SOCK_NONBLOCK, 0)};
-    if (!listener.valid()) {
-        return std::unexpected{Error::unavailable};
-    }
-    const sockaddr_un address = socket_address();
-    if (::bind(listener.get(),
-               // INVARIANT: sockaddr_un begins with sa_family_t and is fully initialized.
-               reinterpret_cast<const sockaddr *>(&address), sizeof(address)) != 0) {
-        return std::unexpected{Error::unavailable};
-    }
-    struct stat bound{};
-    if (::lstat(socket_path, &bound) != 0 || !S_ISSOCK(bound.st_mode)) {
-        return std::unexpected{Error::unavailable};
-    }
-    BoundSocketPath bound_path{std::filesystem::path{socket_path}, bound};
-    if (::chown(socket_path, root_uid, root_uid) != 0 || ::chmod(socket_path, socket_mode) != 0 ||
-        ::lstat(socket_path, &bound) != 0 || bound.st_uid != root_uid || bound.st_gid != root_uid ||
-        (bound.st_mode & 0777U) != socket_mode || ::listen(listener.get(), 16) != 0) {
-        return std::unexpected{Error::denied};
-    }
-    auto socket = std::make_unique<SeatContextSocket>(listener.release(), expected_popup_uid, pid,
-                                                      *start, service, ConstructionToken{});
-    socket->impl_->path_ = std::make_unique<BoundSocketPath>(std::move(bound_path));
+    auto socket = std::make_unique<SeatContextSocket>(bound->first.release(), expected_popup_uid,
+                                                      pid, *start, service, ConstructionToken{});
+    socket->impl_->path_ = std::make_unique<BoundSocketPath>(std::move(bound->second));
     return socket;
 }
 
-auto SeatContextSocket::serve_once() -> Result<void> {
-    if (impl_ == nullptr || ::geteuid() != root_uid ||
-        process_start_identity(impl_->server_pid_) != std::optional{impl_->server_start_}) {
+auto SeatContextSocket::create_for_testing(const std::filesystem::path &path,
+                                           const UserId expected_popup_uid,
+                                           const RootPopupReplyIdentity &server_identity,
+                                           detail::VerifierContextLookup &lookup)
+    -> Result<std::unique_ptr<SeatContextSocket>> {
+    if (path.empty() || expected_popup_uid == root_uid || !valid_reply_identity(server_identity)) {
         return std::unexpected{Error::denied};
     }
-    const Descriptor peer{
-        ::accept4(impl_->listener_.get(), nullptr, nullptr, SOCK_CLOEXEC | SOCK_NONBLOCK)};
-    if (!peer.valid()) {
-        return std::unexpected{Error::unavailable};
+    auto bound = bind_listener(path, false);
+    if (!bound.has_value()) {
+        return std::unexpected{bound.error()};
     }
-    SeatServiceLookup lookup{impl_->service_};
-    const RootPopupReplyIdentity server_identity{
-        .abstract_socket_address = {},
-        .uid = root_uid,
-        .pid = impl_->server_pid_,
-        .start_identity = impl_->server_start_,
-    };
-    // The helper compares the complete listener address returned by the service and the immutable
-    // PUA, then compares these root process facts before replying.
-    const auto handled = detail::serve_verifier_context_connection_for_test(
-        peer.get(), impl_->expected_popup_uid_, server_identity, lookup);
-    if (!handled.has_value()) {
-        // The accepted packet was refused or unavailable. It is not a listener failure, so a
-        // composed server loop can continue accepting later verifier connections.
-        return {};
+    auto socket = std::make_unique<SeatContextSocket>(bound->first.release(), expected_popup_uid,
+                                                      server_identity, lookup, ConstructionToken{});
+    socket->impl_->path_ = std::make_unique<BoundSocketPath>(std::move(bound->second));
+    return socket;
+}
+
+auto SeatContextSocket::listener_fd() const -> Result<int> {
+    if (impl_ == nullptr || impl_->expected_popup_uid_ == root_uid || !impl_->listener_.valid() ||
+        ::getpid() != impl_->server_identity_.pid ||
+        (::geteuid() == root_uid && process_start_identity(impl_->server_identity_.pid) !=
+                                        std::optional{impl_->server_identity_.start_identity})) {
+        return std::unexpected{Error::denied};
     }
+    return impl_->listener_.get();
+}
+
+auto SeatContextSocket::progress() -> Result<void> {
+    const auto listener = listener_fd();
+    if (!listener.has_value()) {
+        return std::unexpected{listener.error()};
+    }
+    impl_->advance_pending();
+    const auto accepted = impl_->accept_pending(*listener);
+    if (!accepted.has_value()) {
+        return std::unexpected{accepted.error()};
+    }
+    impl_->advance_pending();
     return {};
 }
+
+auto SeatContextSocket::serve_once() -> Result<void> { return progress(); }
 
 } // namespace omarchy::privilege
