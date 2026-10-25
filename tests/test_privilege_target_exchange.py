@@ -16,6 +16,21 @@ from privilege_protocol_v2 import (
     encode_challenge_v2,
     origin_proof_binding_digest,
 )
+from privilege_seat_wire import (
+    SeatBootProof,
+    SeatFreshnessChallenge,
+    SeatObservation,
+    SeatObservationContext,
+    SeatObservationState,
+    SeatWireProtocolError,
+    SignedSeatBootProof,
+    SignedSeatObservation,
+    decode_seat_boot_proof_record,
+    decode_seat_freshness_challenge,
+    decode_seat_observation_record,
+    encode_seat_freshness_challenge,
+    encode_seat_observation_record,
+)
 from privilege_target_exchange import (
     SignedTargetChallenge,
     SignedTargetExecutionResult,
@@ -36,6 +51,10 @@ from privilege_target_exchange import (
     TargetOutcomeKind,
     TargetPrepareRequest,
     TargetPrepareSuccess,
+    TargetSeatBootProofRequest,
+    TargetSeatBootProofSuccess,
+    TargetSeatObservationRequest,
+    TargetSeatObservationSuccess,
     decode_target_exchange_request,
     decode_target_exchange_response,
     decode_target_execution_result_record,
@@ -198,6 +217,195 @@ def test_cancel_and_refusal_match_native_golden_vectors() -> None:
     assert is_target_exchange_response(b"PTXA\x01\x03")
 
 
+def _seat_context() -> SeatObservationContext:
+    return SeatObservationContext(
+        request_id=b"r" * 16,
+        route_id=b"q" * 16,
+        target_preflight_nonce=b"n" * 32,
+        seat_broker=PublicKey(b"seat-broker"),
+        seat_boot_identity=b"b" * 32,
+    )
+
+
+def _freshness() -> SeatFreshnessChallenge:
+    return SeatFreshnessChallenge(
+        context=_seat_context(), freshness_nonce=b"f" * 32, sequence=7
+    )
+
+
+def test_seat_operations_match_native_sbp_sob_sofq_golden_vectors() -> None:
+    """Operations five and six retain the native seat records byte-for-byte."""
+    context = _seat_context()
+    freshness = _freshness()
+    proof = SeatBootProof(
+        request_id=context.request_id,
+        route_id=context.route_id,
+        target_preflight_nonce=context.target_preflight_nonce,
+        target_broker=PublicKey(b"target-broker"),
+        target_route=PublicKey(b"target-route"),
+        seat_broker=context.seat_broker,
+        seat_route=PublicKey(b"seat-route"),
+        target_boot_identity=b"t" * 32,
+        seat_boot_identity=context.seat_boot_identity,
+    )
+    observation = SeatObservation(
+        context=context,
+        freshness_nonce=freshness.freshness_nonce,
+        sequence=freshness.sequence,
+        state=SeatObservationState.UNLOCKED,
+    )
+    sbp = b"".join(
+        (
+            b"SBP\x01\xb9",
+            context.request_id,
+            context.route_id,
+            context.target_preflight_nonce,
+            *(
+                len(value).to_bytes(4, "big") + value
+                for value in (
+                    b"target-broker",
+                    b"target-route",
+                    b"seat-broker",
+                    b"seat-route",
+                    b"t" * 32,
+                    b"b" * 32,
+                )
+            ),
+        )
+    )
+    sofq = b"".join(
+        (
+            b"SOFQ\x01",
+            context.request_id,
+            context.route_id,
+            context.target_preflight_nonce,
+            len(b"seat-broker").to_bytes(4, "big"),
+            b"seat-broker",
+            (32).to_bytes(4, "big"),
+            b"b" * 32,
+            b"f" * 32,
+            (7).to_bytes(8, "big"),
+        )
+    )
+    sob = b"SOB\x01\xb6" + sofq[len(b"SOFQ\x01") :] + b"\0"
+
+    boot_request = TargetSeatBootProofRequest(
+        proof=SignedSeatBootProof(proof=proof, signature=b"boot-signature")
+    )
+    observation_request = TargetSeatObservationRequest(
+        observation=SignedSeatObservation(
+            observation=observation, signature=b"observation-signature"
+        )
+    )
+    boot_response = TargetSeatBootProofSuccess(challenge=freshness)
+    observation_response = TargetSeatObservationSuccess(next_challenge=freshness)
+
+    assert encode_target_exchange_request(boot_request) == (
+        b"PTXQ\x01\x05"
+        + len(sbp).to_bytes(4, "big")
+        + sbp
+        + len(b"boot-signature").to_bytes(4, "big")
+        + b"boot-signature"
+    )
+    assert encode_target_exchange_request(observation_request) == (
+        b"PTXQ\x01\x06"
+        + len(sob).to_bytes(4, "big")
+        + sob
+        + len(b"observation-signature").to_bytes(4, "big")
+        + b"observation-signature"
+    )
+    assert encode_target_exchange_response(boot_response) == (
+        b"PTXA\x01\x05\0" + len(sofq).to_bytes(4, "big") + sofq
+    )
+    assert encode_target_exchange_response(observation_response) == (
+        b"PTXA\x01\x06\0" + len(sofq).to_bytes(4, "big") + sofq
+    )
+
+    metadata = TargetExchangePacketMetadata()
+    assert (
+        decode_target_exchange_request(
+            encode_target_exchange_request(boot_request), metadata
+        )
+        == boot_request
+    )
+    assert (
+        decode_target_exchange_request(
+            encode_target_exchange_request(observation_request), metadata
+        )
+        == observation_request
+    )
+    assert (
+        decode_target_exchange_response(
+            encode_target_exchange_response(boot_response),
+            metadata,
+            TargetExchangeOperation.SEAT_BOOT_PROOF,
+        )
+        == boot_response
+    )
+    assert (
+        decode_target_exchange_response(
+            encode_target_exchange_response(observation_response),
+            metadata,
+            TargetExchangeOperation.SEAT_OBSERVATION,
+        )
+        == observation_response
+    )
+
+
+def test_seat_operations_refuse_noncanonical_sbp_sob_sofq_and_ptx_trailing_bytes() -> (
+    None
+):
+    """Structural seat records and their PTX wrappers reject alternate byte strings."""
+    context = _seat_context()
+    freshness = _freshness()
+    proof = SeatBootProof(
+        request_id=context.request_id,
+        route_id=context.route_id,
+        target_preflight_nonce=context.target_preflight_nonce,
+        target_broker=PublicKey(b"target-broker"),
+        target_route=PublicKey(b"target-route"),
+        seat_broker=context.seat_broker,
+        seat_route=PublicKey(b"seat-route"),
+        target_boot_identity=b"t" * 32,
+        seat_boot_identity=context.seat_boot_identity,
+    )
+    observation = SeatObservation(
+        context=context,
+        freshness_nonce=freshness.freshness_nonce,
+        sequence=freshness.sequence,
+        state=SeatObservationState.UNLOCKED,
+    )
+    request = TargetSeatBootProofRequest(
+        proof=SignedSeatBootProof(proof=proof, signature=b"boot-signature")
+    )
+    response = TargetSeatObservationSuccess(next_challenge=freshness)
+    encoded_request = encode_target_exchange_request(request)
+    encoded_response = encode_target_exchange_response(response)
+    record_size = int.from_bytes(encoded_request[6:10], "big")
+    sbp = encoded_request[10 : 10 + record_size]
+
+    with pytest.raises(SeatWireProtocolError):
+        decode_seat_boot_proof_record(sbp + b"x")
+    with pytest.raises(SeatWireProtocolError):
+        decode_seat_observation_record(
+            encode_seat_observation_record(observation)[:-1] + b"\x03"
+        )
+    with pytest.raises(SeatWireProtocolError):
+        decode_seat_freshness_challenge(
+            encode_seat_freshness_challenge(freshness) + b"x"
+        )
+    with pytest.raises(TargetExchangeProtocolError):
+        decode_target_exchange_request(
+            encoded_request + b"x", TargetExchangePacketMetadata()
+        )
+    with pytest.raises(TargetExchangeProtocolError):
+        decode_target_exchange_response(
+            encoded_response + b"x",
+            TargetExchangePacketMetadata(),
+            TargetExchangeOperation.SEAT_OBSERVATION,
+        )
+
+
 def test_committed_result_record_matches_native_golden_vector() -> None:
     """PTXR embeds the native PST committed-outcome grammar without translation."""
     outcome = TargetExecutionOutcome(
@@ -343,7 +551,16 @@ def test_all_closed_operations_and_successes_round_trip_canonically() -> None:
             decode_target_exchange_request(encoded, TargetExchangePacketMetadata())
             == request
         )
-    for expected, response in zip(TargetExchangeOperation, responses, strict=True):
+    for expected, response in zip(
+        (
+            TargetExchangeOperation.PREPARE,
+            TargetExchangeOperation.APPROVE,
+            TargetExchangeOperation.CANCEL,
+            TargetExchangeOperation.ACTIVE_RESULT,
+        ),
+        responses,
+        strict=True,
+    ):
         encoded = encode_target_exchange_response(response)
         assert (
             decode_target_exchange_response(
@@ -394,7 +611,10 @@ def test_prepare_retains_an_empty_argument_from_the_native_piv_grammar() -> None
 
     encoded = encode_target_exchange_request(request)
 
-    assert decode_target_exchange_request(encoded, TargetExchangePacketMetadata()) == request
+    assert (
+        decode_target_exchange_request(encoded, TargetExchangePacketMetadata())
+        == request
+    )
 
 
 def test_approve_rejects_flags_other_than_user_presence_and_verification() -> None:

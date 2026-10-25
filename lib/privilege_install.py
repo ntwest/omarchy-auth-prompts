@@ -112,6 +112,7 @@ PRODUCTION_ARTIFACT_PATHS: Final = {
     "privilege_scoped_relay": "user/lib/privilege_scoped_relay.py",
     "privilege_scoped_relay_client": "user/lib/privilege_scoped_relay_client.py",
     "privilege_seat": "user/lib/privilege_seat.py",
+    "privilege_seat_wire": "user/lib/privilege_seat_wire.py",
     "privilege_seat_v2": "user/lib/privilege_seat_v2.py",
     "privilege_ssh": "user/lib/privilege_ssh.py",
     "privilege_status": "user/lib/privilege_status.py",

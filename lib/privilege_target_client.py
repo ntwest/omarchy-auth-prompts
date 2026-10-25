@@ -30,12 +30,21 @@ from privilege_target_exchange import (
     TargetOutcomeKind,
     TargetPrepareRequest,
     TargetPrepareSuccess,
+    TargetSeatBootProofRequest,
+    TargetSeatBootProofSuccess,
+    TargetSeatObservationRequest,
+    TargetSeatObservationSuccess,
     decode_target_exchange_response,
     encode_target_exchange_request,
 )
 
 if TYPE_CHECKING:
     from privilege_protocol import PublicKey
+    from privilege_seat_wire import (
+        SeatFreshnessChallenge,
+        SignedSeatBootProof,
+        SignedSeatObservation,
+    )
 
 
 class TargetExchangeClientError(ValueError):
@@ -95,6 +104,11 @@ type _TargetExchangeSuccess = (
     | TargetApproveSuccess
     | TargetCancelSuccess
     | TargetActiveResultSuccess
+    | TargetSeatBootProofSuccess
+    | TargetSeatObservationSuccess
+)
+type _TargetExecutionResultRequest = (
+    TargetApproveRequest | TargetCancelRequest | TargetActiveResultRequest
 )
 
 
@@ -119,6 +133,10 @@ def _request_operation(request: TargetExchangeRequest) -> TargetExchangeOperatio
         return TargetExchangeOperation.PREPARE
     if isinstance(request, TargetApproveRequest):
         return TargetExchangeOperation.APPROVE
+    if isinstance(request, TargetSeatBootProofRequest):
+        return TargetExchangeOperation.SEAT_BOOT_PROOF
+    if isinstance(request, TargetSeatObservationRequest):
+        return TargetExchangeOperation.SEAT_OBSERVATION
     if isinstance(request, TargetCancelRequest):
         return TargetExchangeOperation.CANCEL
     return TargetExchangeOperation.ACTIVE_RESULT
@@ -129,6 +147,10 @@ def _request_id(request: TargetExchangeRequest) -> bytes:
         return request.attestation.request_id
     if isinstance(request, TargetApproveRequest):
         return request.approval.record.request_id
+    if isinstance(request, TargetSeatBootProofRequest):
+        return request.proof.proof.request_id
+    if isinstance(request, TargetSeatObservationRequest):
+        return request.observation.observation.context.request_id
     return request.request_id
 
 
@@ -137,6 +159,10 @@ def _route_id(request: TargetExchangeRequest) -> bytes:
         return request.attestation.route_id
     if isinstance(request, TargetApproveRequest):
         return request.approval.record.route_id
+    if isinstance(request, TargetSeatBootProofRequest):
+        return request.proof.proof.route_id
+    if isinstance(request, TargetSeatObservationRequest):
+        return request.observation.observation.context.route_id
     return b""
 
 
@@ -147,6 +173,31 @@ def _approved_bindings_match(
     return (
         outcome.target_preflight_nonce == approval.record.target_preflight_nonce
         and outcome.challenge_digest == approval.record.challenge_digest
+    )
+
+
+def _boot_proof_challenge_matches(
+    challenge: SeatFreshnessChallenge, proof: SignedSeatBootProof
+) -> bool:
+    context = challenge.context
+    submitted = proof.proof
+    return (
+        context.request_id == submitted.request_id
+        and context.route_id == submitted.route_id
+        and context.target_preflight_nonce == submitted.target_preflight_nonce
+        and context.seat_broker == submitted.seat_broker
+        and context.seat_boot_identity == submitted.seat_boot_identity
+    )
+
+
+def _observation_next_challenge_matches(
+    challenge: SeatFreshnessChallenge, observation: SignedSeatObservation
+) -> bool:
+    submitted = observation.observation
+    return (
+        challenge.context == submitted.context
+        and challenge.sequence == submitted.sequence + 1
+        and challenge.freshness_nonce != submitted.freshness_nonce
     )
 
 
@@ -227,6 +278,44 @@ class TargetExchangeClient:
         request = TargetActiveResultRequest(request_id=request_id)
         return self._result(self._exchange(request), request)
 
+    def seat_boot_proof(self, proof: SignedSeatBootProof) -> SeatFreshnessChallenge:
+        """Submit one SBP v1 proof and return its route-bound SOFQ challenge."""
+        request = TargetSeatBootProofRequest(proof=proof)
+        response = self._exchange(request)
+        if not isinstance(response, TargetSeatBootProofSuccess):
+            raise TargetExchangeUncertainOutcome(
+                "target returned the wrong seat boot-proof response"
+            )
+        if (
+            request.proof.proof.route_id != self._route.route_id
+            or not _boot_proof_challenge_matches(response.challenge, request.proof)
+        ):
+            raise TargetExchangeUncertainOutcome(
+                "target freshness challenge did not bind the seat boot proof"
+            )
+        return response.challenge
+
+    def seat_observation(
+        self, observation: SignedSeatObservation
+    ) -> SeatFreshnessChallenge:
+        """Submit one SOB v1 observation and return its exact next SOFQ challenge."""
+        request = TargetSeatObservationRequest(observation=observation)
+        response = self._exchange(request)
+        if not isinstance(response, TargetSeatObservationSuccess):
+            raise TargetExchangeUncertainOutcome(
+                "target returned the wrong seat observation response"
+            )
+        if (
+            observation.observation.context.route_id != self._route.route_id
+            or not _observation_next_challenge_matches(
+                response.next_challenge, request.observation
+            )
+        ):
+            raise TargetExchangeUncertainOutcome(
+                "target freshness challenge did not bind the seat observation"
+            )
+        return response.next_challenge
+
     def _exchange(self, request: TargetExchangeRequest) -> _TargetExchangeSuccess:
         operation = _request_operation(request)
         try:
@@ -244,7 +333,7 @@ class TargetExchangeClient:
         return decoded
 
     def _result(
-        self, response: _TargetExchangeSuccess, request: TargetExchangeRequest
+        self, response: _TargetExchangeSuccess, request: _TargetExecutionResultRequest
     ) -> SignedTargetExecutionResult:
         if isinstance(
             response,

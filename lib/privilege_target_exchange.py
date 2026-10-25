@@ -31,6 +31,18 @@ from privilege_protocol_v2 import (
     encode_challenge_v2,
     origin_proof_binding_digest,
 )
+from privilege_seat_wire import (
+    SeatFreshnessChallenge,
+    SeatWireProtocolError,
+    SignedSeatBootProof,
+    SignedSeatObservation,
+    decode_seat_boot_proof_record,
+    decode_seat_freshness_challenge,
+    decode_seat_observation_record,
+    encode_seat_boot_proof_record,
+    encode_seat_freshness_challenge,
+    encode_seat_observation_record,
+)
 
 if TYPE_CHECKING:
     from typing import TypeGuard
@@ -50,6 +62,7 @@ _MAX_ORIGIN_RECORD_BYTES = 2_048
 _MAX_APPROVAL_RECORD_BYTES = 2_048
 _MAX_STATUS_OUTCOME_RECORD_BYTES = 2_048
 _MAX_RESULT_RECORD_BYTES = 4_096
+_MAX_SEAT_RECORD_BYTES = 4_096
 _DIGEST_BYTES = hashlib.sha256().digest_size
 
 
@@ -64,6 +77,8 @@ class TargetExchangeOperation(IntEnum):
     APPROVE = 2
     CANCEL = 3
     ACTIVE_RESULT = 4
+    SEAT_BOOT_PROOF = 5
+    SEAT_OBSERVATION = 6
 
 
 class TargetExchangeError(IntEnum):
@@ -139,6 +154,20 @@ class TargetActiveResultRequest:
 
 
 @dataclass(frozen=True, slots=True)
+class TargetSeatBootProofRequest:
+    """A signed canonical SBP v1 proof submitted by the approval seat."""
+
+    proof: SignedSeatBootProof
+
+
+@dataclass(frozen=True, slots=True)
+class TargetSeatObservationRequest:
+    """A signed canonical SOB v1 observation submitted by the approval seat."""
+
+    observation: SignedSeatObservation
+
+
+@dataclass(frozen=True, slots=True)
 class TargetExecutionOutcome:
     """The exact PST outcome bindings retained by a target execution result."""
 
@@ -210,6 +239,20 @@ class TargetActiveResultSuccess:
 
 
 @dataclass(frozen=True, slots=True)
+class TargetSeatBootProofSuccess:
+    """The next SOFQ challenge after a verified seat boot proof."""
+
+    challenge: SeatFreshnessChallenge
+
+
+@dataclass(frozen=True, slots=True)
+class TargetSeatObservationSuccess:
+    """The next SOFQ challenge after a verified unlocked observation."""
+
+    next_challenge: SeatFreshnessChallenge
+
+
+@dataclass(frozen=True, slots=True)
 class TargetExchangeRefusal:
     """An unsigned target-exchange refusal whose operation stays explicit."""
 
@@ -222,12 +265,16 @@ type TargetExchangeRequest = (
     | TargetApproveRequest
     | TargetCancelRequest
     | TargetActiveResultRequest
+    | TargetSeatBootProofRequest
+    | TargetSeatObservationRequest
 )
 type TargetExchangeResponse = (
     TargetPrepareSuccess
     | TargetApproveSuccess
     | TargetCancelSuccess
     | TargetActiveResultSuccess
+    | TargetSeatBootProofSuccess
+    | TargetSeatObservationSuccess
     | TargetExchangeRefusal
 )
 
@@ -242,7 +289,7 @@ class _Reader:
         if count < 0 or count > len(self._contents) - self._offset:
             raise TargetExchangeProtocolError("truncated target-exchange record")
         end = self._offset + count
-        result = self._contents[self._offset:end]
+        result = self._contents[self._offset : end]
         self._offset = end
         return result
 
@@ -258,13 +305,17 @@ class _Reader:
     def blob(self, *, maximum: int) -> bytes:
         length = self.u32()
         if not 0 < length <= maximum:
-            raise TargetExchangeProtocolError("target-exchange blob has an invalid length")
+            raise TargetExchangeProtocolError(
+                "target-exchange blob has an invalid length"
+            )
         return self.take(length)
 
     def field(self, *, maximum: int, nonempty: bool = True) -> bytes:
         length = self.u32()
         if length > maximum or (nonempty and length == 0):
-            raise TargetExchangeProtocolError("target-exchange field has an invalid length")
+            raise TargetExchangeProtocolError(
+                "target-exchange field has an invalid length"
+            )
         return self.take(length)
 
     def done(self) -> bool:
@@ -277,19 +328,28 @@ def _is_integer(value: object) -> TypeGuard[int]:
 
 def _bounded_bytes(value: object, *, label: str, maximum: int) -> bytes:
     if not isinstance(value, bytes) or not value or len(value) > maximum:
-        raise TargetExchangeProtocolError(f"{label} is not a bounded nonempty byte string")
+        raise TargetExchangeProtocolError(
+            f"{label} is not a bounded nonempty byte string"
+        )
     return value
 
 
 def _identifier(value: object, *, label: str, size: int) -> bytes:
     identifier = _bounded_bytes(value, label=label, maximum=size)
     if len(identifier) != size or not any(identifier):
-        raise TargetExchangeProtocolError(f"{label} is not a nonzero {size}-byte identifier")
+        raise TargetExchangeProtocolError(
+            f"{label} is not a nonzero {size}-byte identifier"
+        )
     return identifier
 
 
 def _field(value: object, *, label: str, maximum: int, nonempty: bool = True) -> bytes:
-    if not isinstance(value, bytes) or len(value) > maximum or (nonempty and not value) or b"\0" in value:
+    if (
+        not isinstance(value, bytes)
+        or len(value) > maximum
+        or (nonempty and not value)
+        or b"\0" in value
+    ):
         raise TargetExchangeProtocolError(f"{label} is not a bounded non-NUL field")
     return value
 
@@ -299,7 +359,9 @@ def _blob(value: object, *, label: str, maximum: int) -> bytes:
     return len(field).to_bytes(4, "big") + field
 
 
-def _length_field(value: object, *, label: str, maximum: int, nonempty: bool = True) -> bytes:
+def _length_field(
+    value: object, *, label: str, maximum: int, nonempty: bool = True
+) -> bytes:
     field = _field(value, label=label, maximum=maximum, nonempty=nonempty)
     return len(field).to_bytes(4, "big") + field
 
@@ -406,12 +468,28 @@ def _encode_invocation_record(invocation: object) -> bytes:
                 )
                 for argument in arguments
             ),
-            _length_field(executable_path, label="PIV executable path", maximum=MAX_FRAME_BYTES),
-            _length_field(executable_identity, label="PIV executable identity", maximum=MAX_FRAME_BYTES),
-            _length_field(working_directory, label="PIV working directory", maximum=MAX_FRAME_BYTES),
-            _length_field(environment_policy, label="PIV environment policy", maximum=MAX_FRAME_BYTES),
+            _length_field(
+                executable_path, label="PIV executable path", maximum=MAX_FRAME_BYTES
+            ),
+            _length_field(
+                executable_identity,
+                label="PIV executable identity",
+                maximum=MAX_FRAME_BYTES,
+            ),
+            _length_field(
+                working_directory,
+                label="PIV working directory",
+                maximum=MAX_FRAME_BYTES,
+            ),
+            _length_field(
+                environment_policy,
+                label="PIV environment policy",
+                maximum=MAX_FRAME_BYTES,
+            ),
             b"\0",
-            _length_field(output_machine, label="PIV output machine", maximum=MAX_FRAME_BYTES),
+            _length_field(
+                output_machine, label="PIV output machine", maximum=MAX_FRAME_BYTES
+            ),
             _u32(invocation.output_uid, label="PIV output UID"),
         )
     )
@@ -432,7 +510,10 @@ def _decode_invocation_record(record: bytes) -> Invocation:
     arguments = tuple(
         reader.field(maximum=MAX_ARGUMENT_BYTES, nonempty=False) for _ in range(count)
     )
-    if any(b"\0" in argument for argument in arguments) or sum(map(len, arguments)) > MAX_AGGREGATE_ARGUMENT_BYTES:
+    if (
+        any(b"\0" in argument for argument in arguments)
+        or sum(map(len, arguments)) > MAX_AGGREGATE_ARGUMENT_BYTES
+    ):
         raise TargetExchangeProtocolError("PIV arguments are invalid")
     invocation = Invocation(
         argv=arguments,
@@ -508,10 +589,16 @@ def _encode_origin_record(proof: OriginProof) -> bytes:
         raise TargetExchangeProtocolError("POR caller PID is invalid")
     if not _is_integer(proof.caller_start_identity) or proof.caller_start_identity <= 0:
         raise TargetExchangeProtocolError("POR caller start identity is invalid")
-    digest = _bounded_bytes(proof.invocation_digest, label="POR invocation digest", maximum=MAX_FRAME_BYTES)
+    digest = _bounded_bytes(
+        proof.invocation_digest, label="POR invocation digest", maximum=MAX_FRAME_BYTES
+    )
     if len(digest) != _DIGEST_BYTES:
         raise TargetExchangeProtocolError("POR invocation digest is invalid")
-    broker = _bounded_bytes(proof.requester_broker.value, label="POR requester broker", maximum=MAX_FRAME_BYTES)
+    broker = _bounded_bytes(
+        proof.requester_broker.value,
+        label="POR requester broker",
+        maximum=MAX_FRAME_BYTES,
+    )
     encoded = b"".join(
         (
             _ORIGIN_MAGIC,
@@ -526,21 +613,27 @@ def _encode_origin_record(proof: OriginProof) -> bytes:
         )
     )
     if len(encoded) > _MAX_ORIGIN_RECORD_BYTES:
-        raise TargetExchangeProtocolError("POR record exceeds the target-exchange bound")
+        raise TargetExchangeProtocolError(
+            "POR record exceeds the target-exchange bound"
+        )
     return encoded
 
 
 def _canonical_prepare(request: TargetPrepareRequest) -> None:
     invocation_record = _encode_invocation_record(request.invocation)
     attestation = _decode_origin_record(request.origin_record)
-    signature = _bounded_bytes(request.origin_signature, label="POR signature", maximum=MAX_FRAME_BYTES)
+    signature = _bounded_bytes(
+        request.origin_signature, label="POR signature", maximum=MAX_FRAME_BYTES
+    )
     if (
         attestation != request.attestation
         or attestation.invocation_digest != hashlib.sha256(invocation_record).digest()
         or _encode_origin_record(attestation) != request.origin_record
         or not signature
     ):
-        raise TargetExchangeProtocolError("prepare request has noncanonical or mismatched POR data")
+        raise TargetExchangeProtocolError(
+            "prepare request has noncanonical or mismatched POR data"
+        )
 
 
 def _canonical_approval(approval: TargetApproval) -> None:
@@ -549,20 +642,70 @@ def _canonical_approval(approval: TargetApproval) -> None:
     except ProtocolV2Error as error:
         raise TargetExchangeProtocolError("approval record is invalid") from error
     if len(encoded) > _MAX_APPROVAL_RECORD_BYTES:
-        raise TargetExchangeProtocolError("approval record exceeds the target-exchange bound")
-    _bounded_bytes(approval.signature, label="approval signature", maximum=MAX_FRAME_BYTES)
+        raise TargetExchangeProtocolError(
+            "approval record exceeds the target-exchange bound"
+        )
+    _bounded_bytes(
+        approval.signature, label="approval signature", maximum=MAX_FRAME_BYTES
+    )
     if approval.user_present is not True or approval.user_verified is not True:
-        raise TargetExchangeProtocolError("approval lacks required user-presence and verification flags")
+        raise TargetExchangeProtocolError(
+            "approval lacks required user-presence and verification flags"
+        )
+
+
+def _canonical_seat_signature(value: object, *, label: str) -> bytes:
+    if not isinstance(value, bytes) or not value or len(value) > MAX_FRAME_BYTES:
+        raise TargetExchangeProtocolError(
+            f"{label} is not a bounded nonempty signature"
+        )
+    return value
+
+
+def _seat_boot_blobs(value: SignedSeatBootProof) -> bytes:
+    try:
+        record = encode_seat_boot_proof_record(value.proof)
+    except SeatWireProtocolError as error:
+        raise TargetExchangeProtocolError("SBP record is invalid") from error
+    signature = _canonical_seat_signature(value.signature, label="SBP signature")
+    return _blob(record, label="SBP record", maximum=_MAX_SEAT_RECORD_BYTES) + _blob(
+        signature, label="SBP signature", maximum=MAX_FRAME_BYTES
+    )
+
+
+def _seat_observation_blobs(value: SignedSeatObservation) -> bytes:
+    try:
+        record = encode_seat_observation_record(value.observation)
+    except SeatWireProtocolError as error:
+        raise TargetExchangeProtocolError("SOB record is invalid") from error
+    signature = _canonical_seat_signature(value.signature, label="SOB signature")
+    return _blob(record, label="SOB record", maximum=_MAX_SEAT_RECORD_BYTES) + _blob(
+        signature, label="SOB signature", maximum=MAX_FRAME_BYTES
+    )
+
+
+def _freshness_blob(value: SeatFreshnessChallenge) -> bytes:
+    try:
+        record = encode_seat_freshness_challenge(value)
+    except SeatWireProtocolError as error:
+        raise TargetExchangeProtocolError("SOFQ freshness record is invalid") from error
+    return _blob(record, label="SOFQ freshness record", maximum=_MAX_SEAT_RECORD_BYTES)
 
 
 def _encode_status_outcome(outcome: TargetExecutionOutcome) -> bytes:
     request_id = _identifier(outcome.request_id, label="PST request ID", size=16)
     route_id = _identifier(outcome.route_id, label="PST route ID", size=16)
     nonce = _identifier(outcome.target_preflight_nonce, label="PST nonce", size=32)
-    digest = _bounded_bytes(outcome.challenge_digest, label="PST challenge digest", maximum=_DIGEST_BYTES)
+    digest = _bounded_bytes(
+        outcome.challenge_digest, label="PST challenge digest", maximum=_DIGEST_BYTES
+    )
     if len(digest) != _DIGEST_BYTES:
         raise TargetExchangeProtocolError("PST outcome binding or kind is invalid")
-    if outcome.kind in {TargetOutcomeKind.UNKNOWN, TargetOutcomeKind.NOT_STARTED, TargetOutcomeKind.COMMITTED}:
+    if outcome.kind in {
+        TargetOutcomeKind.UNKNOWN,
+        TargetOutcomeKind.NOT_STARTED,
+        TargetOutcomeKind.COMMITTED,
+    }:
         if outcome.code is not None:
             raise TargetExchangeProtocolError("PST nonterminal outcome carries a code")
         terminal = bytes((int(outcome.kind),))
@@ -578,9 +721,19 @@ def _encode_status_outcome(outcome: TargetExecutionOutcome) -> bytes:
         terminal = bytes((int(outcome.kind),)) + _u32(code, label="PST signal")
     else:
         raise TargetExchangeProtocolError("PST outcome kind is invalid")
-    encoded = _STATUS_MAGIC + bytes((_STATUS_OUTCOME_TAG,)) + request_id + route_id + nonce + digest + terminal
+    encoded = (
+        _STATUS_MAGIC
+        + bytes((_STATUS_OUTCOME_TAG,))
+        + request_id
+        + route_id
+        + nonce
+        + digest
+        + terminal
+    )
     if len(encoded) > _MAX_STATUS_OUTCOME_RECORD_BYTES:
-        raise TargetExchangeProtocolError("PST outcome exceeds the target-exchange bound")
+        raise TargetExchangeProtocolError(
+            "PST outcome exceeds the target-exchange bound"
+        )
     return encoded
 
 
@@ -588,7 +741,10 @@ def _decode_status_outcome(record: bytes) -> TargetExecutionOutcome:
     if not 5 <= len(record) <= _MAX_STATUS_OUTCOME_RECORD_BYTES:
         raise TargetExchangeProtocolError("PST outcome has an invalid length")
     reader = _Reader(record)
-    if reader.take(len(_STATUS_MAGIC)) != _STATUS_MAGIC or reader.byte() != _STATUS_OUTCOME_TAG:
+    if (
+        reader.take(len(_STATUS_MAGIC)) != _STATUS_MAGIC
+        or reader.byte() != _STATUS_OUTCOME_TAG
+    ):
         raise TargetExchangeProtocolError("PTXR does not contain a PST outcome")
     request_id = reader.take(16)
     route_id = reader.take(16)
@@ -600,7 +756,11 @@ def _decode_status_outcome(record: bytes) -> TargetExecutionOutcome:
     except ValueError as error:
         raise TargetExchangeProtocolError("PST outcome kind is invalid") from error
     code: int | None
-    if kind in {TargetOutcomeKind.UNKNOWN, TargetOutcomeKind.NOT_STARTED, TargetOutcomeKind.COMMITTED}:
+    if kind in {
+        TargetOutcomeKind.UNKNOWN,
+        TargetOutcomeKind.NOT_STARTED,
+        TargetOutcomeKind.COMMITTED,
+    }:
         code = None
     else:
         code = reader.u32()
@@ -621,10 +781,14 @@ def encode_target_execution_result_record(result: TargetExecutionResult) -> byte
     """Encode one canonical operation-bound PTXR result record."""
     operation = _result_operation(_operation(result.operation))
     outcome = _encode_status_outcome(result.outcome)
-    encoded = _RESULT_MAGIC + bytes((_RESULT_PURPOSE, int(operation))) + _blob(
-        outcome,
-        label="PTXR status outcome",
-        maximum=_MAX_STATUS_OUTCOME_RECORD_BYTES,
+    encoded = (
+        _RESULT_MAGIC
+        + bytes((_RESULT_PURPOSE, int(operation)))
+        + _blob(
+            outcome,
+            label="PTXR status outcome",
+            maximum=_MAX_STATUS_OUTCOME_RECORD_BYTES,
+        )
     )
     if len(encoded) > _MAX_RESULT_RECORD_BYTES:
         raise TargetExchangeProtocolError("PTXR result exceeds the record bound")
@@ -636,14 +800,21 @@ def decode_target_execution_result_record(record: bytes) -> TargetExecutionResul
     if not 11 <= len(record) <= _MAX_RESULT_RECORD_BYTES:
         raise TargetExchangeProtocolError("PTXR result has an invalid length")
     reader = _Reader(record)
-    if reader.take(len(_RESULT_MAGIC)) != _RESULT_MAGIC or reader.byte() != _RESULT_PURPOSE:
+    if (
+        reader.take(len(_RESULT_MAGIC)) != _RESULT_MAGIC
+        or reader.byte() != _RESULT_PURPOSE
+    ):
         raise TargetExchangeProtocolError("PTXR result has the wrong magic or purpose")
     try:
         operation = TargetExchangeOperation(reader.byte())
     except ValueError as error:
         raise TargetExchangeProtocolError("PTXR result operation is invalid") from error
-    outcome = _decode_status_outcome(reader.blob(maximum=_MAX_STATUS_OUTCOME_RECORD_BYTES))
-    result = TargetExecutionResult(operation=_result_operation(operation), outcome=outcome)
+    outcome = _decode_status_outcome(
+        reader.blob(maximum=_MAX_STATUS_OUTCOME_RECORD_BYTES)
+    )
+    result = TargetExecutionResult(
+        operation=_result_operation(operation), outcome=outcome
+    )
     if not reader.done() or encode_target_execution_result_record(result) != record:
         raise TargetExchangeProtocolError("PTXR result is noncanonical")
     return result
@@ -653,7 +824,9 @@ def _canonical_signed_result(value: SignedTargetExecutionResult) -> None:
     if encode_target_execution_result_record(value.state) != value.record:
         raise TargetExchangeProtocolError("signed PTXR record does not match its state")
     _bounded_bytes(value.signature, label="PTXR signature", maximum=MAX_FRAME_BYTES)
-    _bounded_bytes(value.signer.value, label="PTXR signer", maximum=_MAX_MACHINE_IDENTITY_BYTES)
+    _bounded_bytes(
+        value.signer.value, label="PTXR signer", maximum=_MAX_MACHINE_IDENTITY_BYTES
+    )
 
 
 def _canonical_signed_challenge(value: SignedTargetChallenge) -> None:
@@ -662,12 +835,26 @@ def _canonical_signed_challenge(value: SignedTargetChallenge) -> None:
     except ProtocolV2Error as error:
         raise TargetExchangeProtocolError("signed challenge is invalid") from error
     origin = _decode_origin_record(value.origin_record)
-    _bounded_bytes(value.signature, label="challenge signature", maximum=MAX_FRAME_BYTES)
-    _bounded_bytes(value.origin_signature, label="origin signature", maximum=MAX_FRAME_BYTES)
-    _bounded_bytes(value.signer.value, label="challenge signer", maximum=_MAX_MACHINE_IDENTITY_BYTES)
-    _bounded_bytes(value.origin_signer.value, label="origin signer", maximum=_MAX_MACHINE_IDENTITY_BYTES)
+    _bounded_bytes(
+        value.signature, label="challenge signature", maximum=MAX_FRAME_BYTES
+    )
+    _bounded_bytes(
+        value.origin_signature, label="origin signature", maximum=MAX_FRAME_BYTES
+    )
+    _bounded_bytes(
+        value.signer.value,
+        label="challenge signer",
+        maximum=_MAX_MACHINE_IDENTITY_BYTES,
+    )
+    _bounded_bytes(
+        value.origin_signer.value,
+        label="origin signer",
+        maximum=_MAX_MACHINE_IDENTITY_BYTES,
+    )
     try:
-        binding = origin_proof_binding_digest(value.origin_record, value.origin_signature)
+        binding = origin_proof_binding_digest(
+            value.origin_record, value.origin_signature
+        )
     except ProtocolV2Error as error:
         raise TargetExchangeProtocolError("origin proof binding is invalid") from error
     if (
@@ -675,7 +862,10 @@ def _canonical_signed_challenge(value: SignedTargetChallenge) -> None:
         or origin.request_id != value.challenge.request_id
         or origin.route_id != value.challenge.route_id
         or origin.target_preflight_nonce != value.challenge.target_preflight_nonce
-        or origin.invocation_digest != hashlib.sha256(_encode_invocation_record(value.challenge.invocation)).digest()
+        or origin.invocation_digest
+        != hashlib.sha256(
+            _encode_invocation_record(value.challenge.invocation)
+        ).digest()
         or origin.requester_broker != value.origin_signer
         or value.challenge.target != value.signer.value
         or value.challenge.origin_proof_binding != binding
@@ -688,6 +878,10 @@ def _request_operation(request: TargetExchangeRequest) -> TargetExchangeOperatio
         return TargetExchangeOperation.PREPARE
     if isinstance(request, TargetApproveRequest):
         return TargetExchangeOperation.APPROVE
+    if isinstance(request, TargetSeatBootProofRequest):
+        return TargetExchangeOperation.SEAT_BOOT_PROOF
+    if isinstance(request, TargetSeatObservationRequest):
+        return TargetExchangeOperation.SEAT_OBSERVATION
     if isinstance(request, TargetCancelRequest):
         return TargetExchangeOperation.CANCEL
     return TargetExchangeOperation.ACTIVE_RESULT
@@ -700,9 +894,19 @@ def encode_target_exchange_request(request: TargetExchangeRequest) -> bytes:
     if isinstance(request, TargetPrepareRequest):
         _canonical_prepare(request)
         contents += (
-            _blob(_encode_invocation_record(request.invocation), label="PIV record", maximum=MAX_FRAME_BYTES)
-            + _blob(request.origin_record, label="POR record", maximum=_MAX_ORIGIN_RECORD_BYTES)
-            + _blob(request.origin_signature, label="POR signature", maximum=MAX_FRAME_BYTES)
+            _blob(
+                _encode_invocation_record(request.invocation),
+                label="PIV record",
+                maximum=MAX_FRAME_BYTES,
+            )
+            + _blob(
+                request.origin_record,
+                label="POR record",
+                maximum=_MAX_ORIGIN_RECORD_BYTES,
+            )
+            + _blob(
+                request.origin_signature, label="POR signature", maximum=MAX_FRAME_BYTES
+            )
         )
     elif isinstance(request, TargetApproveRequest):
         _canonical_approval(request.approval)
@@ -713,8 +917,16 @@ def encode_target_exchange_request(request: TargetExchangeRequest) -> bytes:
                 maximum=_MAX_APPROVAL_RECORD_BYTES,
             )
             + b"\x03"
-            + _blob(request.approval.signature, label="approval signature", maximum=MAX_FRAME_BYTES)
+            + _blob(
+                request.approval.signature,
+                label="approval signature",
+                maximum=MAX_FRAME_BYTES,
+            )
         )
+    elif isinstance(request, TargetSeatBootProofRequest):
+        contents += _seat_boot_blobs(request.proof)
+    elif isinstance(request, TargetSeatObservationRequest):
+        contents += _seat_observation_blobs(request.observation)
     else:
         contents += _identifier(request.request_id, label="PTX request ID", size=16)
     if len(contents) > MAX_FRAME_BYTES:
@@ -751,11 +963,42 @@ def decode_target_exchange_request(
         try:
             approval_record = decode_approval_record_v2(record)
         except ProtocolV2Error as error:
-            raise TargetExchangeProtocolError("PTXQ approval record is invalid") from error
+            raise TargetExchangeProtocolError(
+                "PTXQ approval record is invalid"
+            ) from error
         request = TargetApproveRequest(
             approval=TargetApproval(record=approval_record, signature=signature),
         )
-    elif operation in {TargetExchangeOperation.CANCEL, TargetExchangeOperation.ACTIVE_RESULT}:
+    elif operation is TargetExchangeOperation.SEAT_BOOT_PROOF:
+        record = reader.blob(maximum=_MAX_SEAT_RECORD_BYTES)
+        signature = reader.blob(maximum=MAX_FRAME_BYTES)
+        try:
+            proof = decode_seat_boot_proof_record(record)
+        except SeatWireProtocolError as error:
+            raise TargetExchangeProtocolError("PTXQ SBP record is invalid") from error
+        request = TargetSeatBootProofRequest(
+            proof=SignedSeatBootProof(
+                proof=proof,
+                signature=_canonical_seat_signature(signature, label="SBP signature"),
+            )
+        )
+    elif operation is TargetExchangeOperation.SEAT_OBSERVATION:
+        record = reader.blob(maximum=_MAX_SEAT_RECORD_BYTES)
+        signature = reader.blob(maximum=MAX_FRAME_BYTES)
+        try:
+            observation = decode_seat_observation_record(record)
+        except SeatWireProtocolError as error:
+            raise TargetExchangeProtocolError("PTXQ SOB record is invalid") from error
+        request = TargetSeatObservationRequest(
+            observation=SignedSeatObservation(
+                observation=observation,
+                signature=_canonical_seat_signature(signature, label="SOB signature"),
+            )
+        )
+    elif operation in {
+        TargetExchangeOperation.CANCEL,
+        TargetExchangeOperation.ACTIVE_RESULT,
+    }:
         request_id = reader.take(16)
         request = (
             TargetCancelRequest(request_id=request_id)
@@ -776,6 +1019,10 @@ def _response_operation(response: TargetExchangeResponse) -> TargetExchangeOpera
         return TargetExchangeOperation.PREPARE
     if isinstance(response, TargetApproveSuccess):
         return TargetExchangeOperation.APPROVE
+    if isinstance(response, TargetSeatBootProofSuccess):
+        return TargetExchangeOperation.SEAT_BOOT_PROOF
+    if isinstance(response, TargetSeatObservationSuccess):
+        return TargetExchangeOperation.SEAT_OBSERVATION
     if isinstance(response, TargetCancelSuccess):
         return TargetExchangeOperation.CANCEL
     return TargetExchangeOperation.ACTIVE_RESULT
@@ -786,11 +1033,29 @@ def _signed_challenge_blobs(value: SignedTargetChallenge) -> bytes:
     return b"".join(
         (
             _blob(value.frame, label="challenge frame", maximum=MAX_FRAME_BYTES),
-            _blob(value.signature, label="challenge signature", maximum=MAX_FRAME_BYTES),
-            _blob(value.signer.value, label="challenge signer", maximum=_MAX_MACHINE_IDENTITY_BYTES),
-            _blob(value.origin_record, label="origin record", maximum=_MAX_ORIGIN_RECORD_BYTES),
-            _blob(value.origin_signature, label="origin signature", maximum=MAX_FRAME_BYTES),
-            _blob(value.origin_signer.value, label="origin signer", maximum=_MAX_MACHINE_IDENTITY_BYTES),
+            _blob(
+                value.signature, label="challenge signature", maximum=MAX_FRAME_BYTES
+            ),
+            _blob(
+                value.signer.value,
+                label="challenge signer",
+                maximum=_MAX_MACHINE_IDENTITY_BYTES,
+            ),
+            _blob(
+                value.origin_record,
+                label="origin record",
+                maximum=_MAX_ORIGIN_RECORD_BYTES,
+            ),
+            _blob(
+                value.origin_signature,
+                label="origin signature",
+                maximum=MAX_FRAME_BYTES,
+            ),
+            _blob(
+                value.origin_signer.value,
+                label="origin signer",
+                maximum=_MAX_MACHINE_IDENTITY_BYTES,
+            ),
         )
     )
 
@@ -801,7 +1066,11 @@ def _signed_result_blobs(value: SignedTargetExecutionResult) -> bytes:
         (
             _blob(value.record, label="PTXR record", maximum=_MAX_RESULT_RECORD_BYTES),
             _blob(value.signature, label="PTXR signature", maximum=MAX_FRAME_BYTES),
-            _blob(value.signer.value, label="PTXR signer", maximum=_MAX_MACHINE_IDENTITY_BYTES),
+            _blob(
+                value.signer.value,
+                label="PTXR signer",
+                maximum=_MAX_MACHINE_IDENTITY_BYTES,
+            ),
         )
     )
 
@@ -816,15 +1085,25 @@ def encode_target_exchange_response(response: TargetExchangeResponse) -> bytes:
         contents += bytes((_SUCCESS_TAG,)) + _signed_challenge_blobs(response.challenge)
     elif isinstance(response, TargetApproveSuccess):
         if response.result.state.operation is not TargetExchangeOperation.APPROVE:
-            raise TargetExchangeProtocolError("PTXA approval result has the wrong operation")
+            raise TargetExchangeProtocolError(
+                "PTXA approval result has the wrong operation"
+            )
         contents += bytes((_SUCCESS_TAG,)) + _signed_result_blobs(response.result)
+    elif isinstance(response, TargetSeatBootProofSuccess):
+        contents += bytes((_SUCCESS_TAG,)) + _freshness_blob(response.challenge)
+    elif isinstance(response, TargetSeatObservationSuccess):
+        contents += bytes((_SUCCESS_TAG,)) + _freshness_blob(response.next_challenge)
     elif isinstance(response, TargetCancelSuccess):
         if response.result.state.operation is not TargetExchangeOperation.CANCEL:
-            raise TargetExchangeProtocolError("PTXA cancellation result has the wrong operation")
+            raise TargetExchangeProtocolError(
+                "PTXA cancellation result has the wrong operation"
+            )
         contents += bytes((_SUCCESS_TAG,)) + _signed_result_blobs(response.result)
     else:
         if response.result.state.operation is not TargetExchangeOperation.ACTIVE_RESULT:
-            raise TargetExchangeProtocolError("PTXA active-result has the wrong operation")
+            raise TargetExchangeProtocolError(
+                "PTXA active-result has the wrong operation"
+            )
         contents += bytes((_SUCCESS_TAG,)) + _signed_result_blobs(response.result)
     if len(contents) > MAX_FRAME_BYTES:
         raise TargetExchangeProtocolError("PTXA response exceeds the frame bound")
@@ -863,10 +1142,24 @@ def _read_signed_result(
     signer = PublicKey(reader.blob(maximum=_MAX_MACHINE_IDENTITY_BYTES))
     state = decode_target_execution_result_record(record)
     if state.operation is not expected:
-        raise TargetExchangeProtocolError("PTXA result operation does not match its wrapper")
-    value = SignedTargetExecutionResult(state=state, record=record, signature=signature, signer=signer)
+        raise TargetExchangeProtocolError(
+            "PTXA result operation does not match its wrapper"
+        )
+    value = SignedTargetExecutionResult(
+        state=state, record=record, signature=signature, signer=signer
+    )
     _canonical_signed_result(value)
     return value
+
+
+def _read_freshness(reader: _Reader) -> SeatFreshnessChallenge:
+    record = reader.blob(maximum=_MAX_SEAT_RECORD_BYTES)
+    try:
+        return decode_seat_freshness_challenge(record)
+    except SeatWireProtocolError as error:
+        raise TargetExchangeProtocolError(
+            "PTXA SOFQ freshness record is invalid"
+        ) from error
 
 
 def decode_target_exchange_response(
@@ -884,7 +1177,9 @@ def decode_target_exchange_response(
     except ValueError as error:
         raise TargetExchangeProtocolError("PTXA operation is invalid") from error
     if operation is not expected_operation:
-        raise TargetExchangeProtocolError("PTXA operation does not match the pending request")
+        raise TargetExchangeProtocolError(
+            "PTXA operation does not match the pending request"
+        )
     tag = reader.byte()
     if tag == _REFUSAL_TAG:
         try:
@@ -893,9 +1188,15 @@ def decode_target_exchange_response(
                 error=TargetExchangeError(reader.byte()),
             )
         except ValueError as error:
-            raise TargetExchangeProtocolError("PTXA refusal error is invalid") from error
+            raise TargetExchangeProtocolError(
+                "PTXA refusal error is invalid"
+            ) from error
     elif tag == _SUCCESS_TAG and operation is TargetExchangeOperation.PREPARE:
         response = TargetPrepareSuccess(challenge=_read_signed_challenge(reader))
+    elif tag == _SUCCESS_TAG and operation is TargetExchangeOperation.SEAT_BOOT_PROOF:
+        response = TargetSeatBootProofSuccess(challenge=_read_freshness(reader))
+    elif tag == _SUCCESS_TAG and operation is TargetExchangeOperation.SEAT_OBSERVATION:
+        response = TargetSeatObservationSuccess(next_challenge=_read_freshness(reader))
     elif tag == _SUCCESS_TAG:
         result = _read_signed_result(reader, operation)
         if operation is TargetExchangeOperation.APPROVE:

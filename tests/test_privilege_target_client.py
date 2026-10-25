@@ -17,6 +17,15 @@ from privilege_protocol_v2 import (
     encode_challenge_v2,
     origin_proof_binding_digest,
 )
+from privilege_seat_wire import (
+    SeatBootProof,
+    SeatFreshnessChallenge,
+    SeatObservation,
+    SeatObservationContext,
+    SeatObservationState,
+    SignedSeatBootProof,
+    SignedSeatObservation,
+)
 from privilege_target_client import (
     TargetExchangeClient,
     TargetExchangeRefused,
@@ -38,6 +47,8 @@ from privilege_target_exchange import (
     TargetOutcomeKind,
     TargetPrepareRequest,
     TargetPrepareSuccess,
+    TargetSeatBootProofSuccess,
+    TargetSeatObservationSuccess,
     encode_target_exchange_response,
     encode_target_execution_result_record,
 )
@@ -282,6 +293,92 @@ def _client(
         channel=Channel(response),
         verifier=Verifier() if verifier is None else verifier,
     )
+
+
+def _seat_boot_proof(fixture: Fixture) -> SignedSeatBootProof:
+    attestation = fixture.prepare.attestation
+    return SignedSeatBootProof(
+        proof=SeatBootProof(
+            request_id=attestation.request_id,
+            route_id=attestation.route_id,
+            target_preflight_nonce=attestation.target_preflight_nonce,
+            target_broker=fixture.route.target_broker_pin,
+            target_route=PublicKey(b"target-route"),
+            seat_broker=PublicKey(b"seat-broker"),
+            seat_route=PublicKey(b"seat-route"),
+            target_boot_identity=b"t" * 32,
+            seat_boot_identity=b"b" * 32,
+        ),
+        signature=b"seat-boot-signature",
+    )
+
+
+def _freshness_for_proof(
+    proof: SignedSeatBootProof, *, nonce: bytes = b"f" * 32, sequence: int = 1
+) -> SeatFreshnessChallenge:
+    value = proof.proof
+    return SeatFreshnessChallenge(
+        context=SeatObservationContext(
+            request_id=value.request_id,
+            route_id=value.route_id,
+            target_preflight_nonce=value.target_preflight_nonce,
+            seat_broker=value.seat_broker,
+            seat_boot_identity=value.seat_boot_identity,
+        ),
+        freshness_nonce=nonce,
+        sequence=sequence,
+    )
+
+
+def test_seat_boot_proof_returns_only_a_route_and_proof_bound_freshness_challenge() -> (
+    None
+):
+    fixture = _fixture()
+    proof = _seat_boot_proof(fixture)
+    expected = _freshness_for_proof(proof)
+    response = encode_target_exchange_response(
+        TargetSeatBootProofSuccess(challenge=expected)
+    )
+
+    assert _client(response, fixture).seat_boot_proof(proof) == expected
+
+
+def test_seat_observation_requires_next_route_bound_freshness_challenge() -> None:
+    fixture = _fixture()
+    proof = _seat_boot_proof(fixture)
+    current = _freshness_for_proof(proof, sequence=3)
+    observation = SignedSeatObservation(
+        observation=SeatObservation(
+            context=current.context,
+            freshness_nonce=current.freshness_nonce,
+            sequence=current.sequence,
+            state=SeatObservationState.UNLOCKED,
+        ),
+        signature=b"seat-observation-signature",
+    )
+    expected = _freshness_for_proof(proof, nonce=b"g" * 32, sequence=4)
+    response = encode_target_exchange_response(
+        TargetSeatObservationSuccess(next_challenge=expected)
+    )
+
+    assert _client(response, fixture).seat_observation(observation) == expected
+
+
+def test_seat_boot_proof_rejects_a_freshness_challenge_for_another_route() -> None:
+    fixture = _fixture()
+    proof = _seat_boot_proof(fixture)
+    expected = _freshness_for_proof(proof)
+    response = encode_target_exchange_response(
+        TargetSeatBootProofSuccess(
+            challenge=replace(
+                expected,
+                context=replace(expected.context, route_id=b"z" * 16),
+            )
+        )
+    )
+
+    with pytest.raises(TargetExchangeUncertainOutcome):
+        _client(response, fixture).seat_boot_proof(proof)
 
 
 def test_prepare_returns_only_a_verified_route_and_request_bound_challenge() -> None:
