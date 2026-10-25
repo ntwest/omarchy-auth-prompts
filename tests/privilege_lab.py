@@ -98,6 +98,18 @@ _INSTALL_ACTIVATE_CHECKS = frozenset(
         "guest_has_no_host_directory_usb_or_network",
     }
 )
+_INSTALL_DISABLE_CHECKS = frozenset(
+    {
+        "guest_var_lib_hardlink_probe",
+        "bad_candidate_hash_refused_without_publication",
+        "initial_activation_starts_broker_and_seat",
+        "explicit_disable_closes_services_and_publishes_disabled",
+        "postboot_kernel_boot_id_differs",
+        "postboot_guard_keeps_disabled_and_services_manual",
+        "postboot_local_classification_for_uid1000",
+        "guest_has_no_host_directory_usb_or_network",
+    }
+)
 _OUTCOME_CHECKS = frozenset(
     {
         "committed_result_never_becomes_not_started",
@@ -380,6 +392,17 @@ _INSTALL_ACTIVATE_EVIDENCE_FIELDS = _EVIDENCE_FIELDS | {
     "install_activate_profile_id_sha256",
     "install_activate_profile_manifest_sha256",
 }
+_INSTALL_DISABLE_EVIDENCE_FIELDS = _EVIDENCE_FIELDS | {
+    "install_disable_source_manifest_sha256",
+    "install_disable_seed_manifest_sha256",
+    "install_disable_seed_iso_sha256",
+    "install_disable_candidate_manifest_sha256",
+    "install_disable_wrapper_manifest_sha256",
+    "install_disable_fixture_sha256",
+    "install_disable_plan_sha256",
+    "install_disable_profile_id_sha256",
+    "install_disable_profile_manifest_sha256",
+}
 _AUTHORITY_EVIDENCE_FIELDS = _EVIDENCE_FIELDS | {
     "authority_source_manifest_sha256",
     "authority_seed_manifest_sha256",
@@ -459,6 +482,15 @@ _BROKER_EVIDENCE_FIELDS = _EVIDENCE_FIELDS | {
     "broker_seed_iso_sha256",
 }
 _PROOF_EVIDENCE_HASH_FIELDS = {
+    "install_disable_source_manifest_sha256",
+    "install_disable_seed_manifest_sha256",
+    "install_disable_seed_iso_sha256",
+    "install_disable_candidate_manifest_sha256",
+    "install_disable_wrapper_manifest_sha256",
+    "install_disable_fixture_sha256",
+    "install_disable_plan_sha256",
+    "install_disable_profile_id_sha256",
+    "install_disable_profile_manifest_sha256",
     "install_enroll_source_manifest_sha256",
     "install_enroll_seed_manifest_sha256",
     "install_enroll_seed_iso_sha256",
@@ -535,6 +567,7 @@ _SUITE_CHECKS = {
     "install-image": _INSTALL_IMAGE_CHECKS,
     "install-enroll": _INSTALL_ENROLL_CHECKS,
     "install-activate": _INSTALL_ACTIVATE_CHECKS,
+    "install-disable": _INSTALL_DISABLE_CHECKS,
     "install-prepare": _INSTALL_PREPARE_CHECKS,
     "policy": _POLICY_CHECKS,
     "authority": _AUTHORITY_CHECKS,
@@ -557,6 +590,7 @@ _SUITE_EVIDENCE_FIELDS = {
     "install-image": _INSTALL_IMAGE_EVIDENCE_FIELDS,
     "install-enroll": _INSTALL_ENROLL_EVIDENCE_FIELDS,
     "install-activate": _INSTALL_ACTIVATE_EVIDENCE_FIELDS,
+    "install-disable": _INSTALL_DISABLE_EVIDENCE_FIELDS,
     "install-prepare": _INSTALL_PREPARE_EVIDENCE_FIELDS,
     "policy": _POLICY_EVIDENCE_FIELDS,
     "authority": _AUTHORITY_EVIDENCE_FIELDS,

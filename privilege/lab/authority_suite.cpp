@@ -2204,9 +2204,9 @@ auto claim_v2_origin(privilege::OriginPreflightState &state, const privilege::Ke
 auto v2_pap1_receipt_refused(privilege::Launcher &launcher, const privilege::Scope &scope,
                              const privilege::Invocation &invocation,
                              const privilege::VerifiedOriginPreflight &preflight,
-                             const privilege::Route &route, const privilege::ByteView public_key)
-    -> bool {
-    auto job = launcher.prepare_onward_job(invocation, scope, preflight);
+                             const privilege::Route &route, const privilege::ByteView public_key,
+                             const privilege::VerifiedRuntimeEligibility &eligibility) -> bool {
+    auto job = launcher.prepare_onward_job(invocation, scope, preflight, &eligibility);
     if (!job.has_value()) {
         std::cerr << "admission pap1 stage=prepare error=" << static_cast<int>(job.error()) << '\n';
         return false;
@@ -2263,8 +2263,9 @@ auto v2_pap2_receipt_commits(privilege::Launcher &launcher, const privilege::Sco
                              const privilege::Invocation &invocation,
                              const privilege::VerifiedOriginPreflight &preflight,
                              const privilege::Route &route, const privilege::KernelPeer &peer,
-                             const privilege::ByteView public_key) -> bool {
-    auto job = launcher.prepare_onward_job(invocation, scope, preflight);
+                             const privilege::ByteView public_key,
+                             const privilege::VerifiedRuntimeEligibility &eligibility) -> bool {
+    auto job = launcher.prepare_onward_job(invocation, scope, preflight, &eligibility);
     if (!job.has_value()) {
         std::cerr << "admission pap2 stage=prepare error=" << static_cast<int>(job.error()) << '\n';
         return false;
@@ -2331,7 +2332,8 @@ auto v2_onward_lifecycle(privilege::Launcher &launcher,
                          const privilege::AuthorityInstance &instance,
                          const privilege::Route &route, const privilege::Scope &scope,
                          privilege::OutcomeStore &outcomes, const privilege::ByteView public_key,
-                         const std::filesystem::path &administrator_enrollment) -> bool {
+                         const std::filesystem::path &administrator_enrollment,
+                         const privilege::VerifiedRuntimeEligibility &eligibility) -> bool {
     const auto failed = [](const std::string_view stage) {
         std::cerr << "admission onward stage=" << stage << '\n';
         return false;
@@ -2406,7 +2408,7 @@ auto v2_onward_lifecycle(privilege::Launcher &launcher,
         return failed("unbound_claim");
     }
     const auto unbound_job =
-        (*strict_launcher)->prepare_onward_job(*invocation, scope, *unbound_claim);
+        (*strict_launcher)->prepare_onward_job(*invocation, scope, *unbound_claim, &eligibility);
     if (!unbound_job.has_value()) {
         return failed("unbound_job");
     }
@@ -2417,9 +2419,9 @@ auto v2_onward_lifecycle(privilege::Launcher &launcher,
         claim_v2_origin(**state, peer->peer(), *policy, *lease, *rejected_invocation, random_id());
     const auto claimed =
         claim_v2_origin(**state, peer->peer(), *policy, *lease, *invocation, random_id());
-    const bool pap2 =
-        claimed.has_value() && v2_pap2_receipt_commits(launcher, scope, outcomes, *invocation,
-                                                       *claimed, route, peer->peer(), public_key);
+    const bool pap2 = claimed.has_value() &&
+                      v2_pap2_receipt_commits(launcher, scope, outcomes, *invocation, *claimed,
+                                              route, peer->peer(), public_key, eligibility);
     const bool requester_por = requester_origin_proof_matrix(
         peer->peer(), *policy, *lease, scope, *invocation, instance, clock, verifier, classifier);
     return check(!unbound_challenge.has_value() &&
@@ -2429,7 +2431,7 @@ auto v2_onward_lifecycle(privilege::Launcher &launcher,
                  "v2_unbound_controller_refused") &&
            check(rejected_claim.has_value() &&
                      v2_pap1_receipt_refused(launcher, scope, *rejected_invocation, *rejected_claim,
-                                             route, public_key),
+                                             route, public_key, eligibility),
                  "v2_pap1_receipt_refused_at_commit") &&
            check(pap2, "v2_claimed_origin_sidecar_bound_and_pap2_receipt_commits_"
                        "attested_owner") &&
@@ -5275,7 +5277,8 @@ class FixtureOnwardPrecommitBinder final : public privilege::OnwardPrecommitBind
 
 auto broker_admission_matrix(const privilege::AuthorityInstance &instance, privilege::Route route,
                              privilege::OutcomeStore &outcomes,
-                             const std::filesystem::path &administrator_enrollment) -> bool {
+                             const std::filesystem::path &administrator_enrollment,
+                             const privilege::VerifiedRuntimeEligibility &eligibility) -> bool {
     const auto failed = [](const std::string_view stage) {
         std::cerr << "admission broker stage=" << stage << '\n';
         return false;
@@ -5394,7 +5397,7 @@ auto broker_admission_matrix(const privilege::AuthorityInstance &instance, privi
     const auto wrong_route_refused =
         !(*broker)
              ->prepare_and_sign_onward_internal(received->second, first, instance, wrong_bindings,
-                                                binder)
+                                                &eligibility, binder)
              .has_value();
     const auto root_cgroup_procs =
         "/sys/fs/cgroup/omarchy-privilege/s-" + hex(leased_scope->request_id) + "/cgroup.procs";
@@ -5402,10 +5405,11 @@ auto broker_admission_matrix(const privilege::AuthorityInstance &instance, privi
     if (!wrong_uid.has_value()) {
         return failed("wrong_uid_peer");
     }
-    const auto wrong_uid_refused = !(*broker)
-                                        ->prepare_and_sign_onward_internal(
-                                            wrong_uid->peer(), first, instance, bindings, binder)
-                                        .has_value();
+    const auto wrong_uid_refused =
+        !(*broker)
+             ->prepare_and_sign_onward_internal(wrong_uid->peer(), first, instance, bindings,
+                                                &eligibility, binder)
+             .has_value();
     auto other_scope = privilege::launch_scope(route, {bytes(guest_program), bytes("broker-peer")});
     if (!other_scope.has_value()) {
         return failed("other_scope");
@@ -5417,7 +5421,8 @@ auto broker_admission_matrix(const privilege::AuthorityInstance &instance, privi
     }
     const auto wrong_cgroup_refused =
         !(*broker)
-             ->prepare_and_sign_onward_internal(other->second, first, instance, bindings, binder)
+             ->prepare_and_sign_onward_internal(other->second, first, instance, bindings,
+                                                &eligibility, binder)
              .has_value();
     const auto legacy_refused =
         !(*broker)
@@ -5425,13 +5430,13 @@ auto broker_admission_matrix(const privilege::AuthorityInstance &instance, privi
                                 {.request_id = random_id(), .invocation = *invocation}, instance,
                                 bindings)
              .has_value();
-    const auto accepted = (*broker)->prepare_and_sign_onward_internal(received->second, first,
-                                                                      instance, bindings, binder);
-    const auto duplicate = (*broker)->prepare_and_sign_onward_internal(received->second, first,
-                                                                       instance, bindings, binder);
+    const auto accepted = (*broker)->prepare_and_sign_onward_internal(
+        received->second, first, instance, bindings, &eligibility, binder);
+    const auto duplicate = (*broker)->prepare_and_sign_onward_internal(
+        received->second, first, instance, bindings, &eligibility, binder);
     const privilege::AuthorityInstance stale{};
     const auto authority_refused = (*broker)->prepare_and_sign_onward_internal(
-        received->second, first, stale, bindings, binder);
+        received->second, first, stale, bindings, &eligibility, binder);
     const auto second_origin = signed_origin_attestation(*(*broker), *policy, received->second,
                                                          *invocation, random_id(), identity);
     if (!accepted.has_value()) {
@@ -5463,7 +5468,7 @@ auto broker_admission_matrix(const privilege::AuthorityInstance &instance, privi
         .private_key = broker_private_key_path,
     };
     const auto second_accepted = (*broker)->prepare_and_sign_onward_internal(
-        received->second, second, instance, bindings, binder);
+        received->second, second, instance, bindings, &eligibility, binder);
     const auto cap_origin = signed_origin_attestation(*(*broker), *policy, received->second,
                                                       *invocation, random_id(), identity);
     if (!second_accepted.has_value() || !cap_origin.has_value()) {
@@ -5476,7 +5481,7 @@ auto broker_admission_matrix(const privilege::AuthorityInstance &instance, privi
         .private_key = broker_private_key_path,
     };
     const auto cap_refused = (*broker)->prepare_and_sign_onward_internal(
-        received->second, capped, instance, bindings, binder);
+        received->second, capped, instance, bindings, &eligibility, binder);
     const auto cancelled = (*launcher)->cancel_job(accepted->job.request_id);
     const auto second_cancelled = (*launcher)->cancel_job(second_accepted->job.request_id);
     const auto retired_origin = signed_origin_attestation(*(*broker), *policy, received->second,
@@ -5491,7 +5496,7 @@ auto broker_admission_matrix(const privilege::AuthorityInstance &instance, privi
         .private_key = broker_private_key_path,
     };
     const auto retired = (*broker)->prepare_and_sign_onward_internal(
-        received->second, retired_request, instance, bindings, binder);
+        received->second, retired_request, instance, bindings, &eligibility, binder);
     if (!retired.has_value()) {
         return failed("retired");
     }
@@ -6795,6 +6800,29 @@ auto parse_run_mode(const std::string_view command) -> std::optional<RunMode> {
     return found->second;
 }
 
+struct ActivatedRuntimeEligibility final {
+    privilege::AuthorityInstance instance;
+    privilege::VerifiedRuntimeEligibility eligibility;
+};
+
+auto activate_runtime_eligibility(const privilege::ProfileManifest &profile)
+    -> privilege::Result<ActivatedRuntimeEligibility> {
+    auto instance = privilege::activate_profile(profile);
+    if (!instance.has_value()) {
+        std::cerr << "activation error=" << static_cast<int>(instance.error()) << '\n';
+        return std::unexpected{instance.error()};
+    }
+    auto eligibility = privilege::VerifiedRuntimeEligibility::capture_active(*instance);
+    if (!eligibility.has_value()) {
+        std::cerr << "eligibility error=" << static_cast<int>(eligibility.error()) << '\n';
+        return std::unexpected{eligibility.error()};
+    }
+    return ActivatedRuntimeEligibility{
+        .instance = std::move(*instance),
+        .eligibility = std::move(*eligibility),
+    };
+}
+
 auto run(const std::filesystem::path &image, const std::filesystem::path &enrollment,
          const std::filesystem::path &review, const std::filesystem::path &administrator_enrollment,
          const std::filesystem::path &public_key_file, const RunMode mode,
@@ -6832,11 +6860,12 @@ auto run(const std::filesystem::path &image, const std::filesystem::path &enroll
         std::cerr << "capture error=" << static_cast<int>(profile.error()) << '\n';
         return 1;
     }
-    auto instance = privilege::activate_profile(*profile);
-    if (!instance.has_value()) {
-        std::cerr << "activation error=" << static_cast<int>(instance.error()) << '\n';
+    auto active = activate_runtime_eligibility(*profile);
+    if (!active.has_value()) {
         return 1;
     }
+    const privilege::AuthorityInstance &instance = active->instance;
+    const privilege::VerifiedRuntimeEligibility &eligibility = active->eligibility;
     auto outcomes =
         privilege::OutcomeStore::open(std::filesystem::path{guest_state_root} / "outcomes");
     if (!outcomes.has_value()) {
@@ -6844,7 +6873,7 @@ auto run(const std::filesystem::path &image, const std::filesystem::path &enroll
                   << '\n';
         return 1;
     }
-    auto route = route_for(*instance, public_key);
+    auto route = route_for(instance, public_key);
     if (!route.has_value()) {
         std::cerr << "authority stage=route error=" << static_cast<int>(route.error()) << '\n';
         return 1;
@@ -6863,7 +6892,7 @@ auto run(const std::filesystem::path &image, const std::filesystem::path &enroll
     if (mode == RunMode::timing) {
         options.pending_approval_timeout = std::chrono::seconds{5};
     }
-    auto launcher = privilege::Launcher::create(*instance, *route, guest_requester_broker(),
+    auto launcher = privilege::Launcher::create(instance, *route, guest_requester_broker(),
                                                 **outcomes, administrator_enrollment, options);
     if (!launcher.has_value()) {
         std::cerr << "launcher error=" << static_cast<int>(launcher.error()) << '\n';
@@ -6871,25 +6900,26 @@ auto run(const std::filesystem::path &image, const std::filesystem::path &enroll
     }
 
     const int selected =
-        run_selected_mode(mode, **launcher, *instance, **outcomes, *route, held_scope.get(),
+        run_selected_mode(mode, **launcher, instance, **outcomes, *route, held_scope.get(),
                           public_key, death_report_descriptor, death_process_socket);
     // The route RPC proof deliberately enters maintenance, so exercise the live
     // authority first.
-    const bool v2_onward = (mode != RunMode::full && mode != RunMode::admission) ||
-                           v2_onward_lifecycle(**launcher, *instance, *route, held_scope.get(),
-                                               **outcomes, public_key, administrator_enrollment);
-    const bool broker_admission =
-        mode != RunMode::admission ||
-        (broker_route_management_matrix(*instance, *route) &&
-         broker_expiry_matrix(*instance, *route) &&
-         broker_admission_matrix(*instance, *route, **outcomes, administrator_enrollment));
+    const bool v2_onward =
+        (mode != RunMode::full && mode != RunMode::admission) ||
+        v2_onward_lifecycle(**launcher, instance, *route, held_scope.get(), **outcomes, public_key,
+                            administrator_enrollment, eligibility);
+    const bool broker_admission = mode != RunMode::admission ||
+                                  (broker_route_management_matrix(instance, *route) &&
+                                   broker_expiry_matrix(instance, *route) &&
+                                   broker_admission_matrix(instance, *route, **outcomes,
+                                                           administrator_enrollment, eligibility));
     const bool broker_rpc =
         mode != RunMode::admission ||
         (broker_admission &&
-         broker_requester_proof_rpc_matrix(*instance, *route, held_scope.get(),
+         broker_requester_proof_rpc_matrix(instance, *route, held_scope.get(),
                                            administrator_enrollment) &&
-         broker_scoped_relay_rpc_matrix(*instance, *route, administrator_enrollment) &&
-         broker_route_rpc_matrix(*instance, *route, administrator_enrollment));
+         broker_scoped_relay_rpc_matrix(instance, *route, administrator_enrollment) &&
+         broker_route_rpc_matrix(instance, *route, administrator_enrollment));
     if (mode == RunMode::admission &&
         (selected != 0 || !broker_admission || !broker_rpc || !v2_onward)) {
         std::cerr << "admission selected=" << selected << " broker=" << broker_admission

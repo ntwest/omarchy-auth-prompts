@@ -63,8 +63,10 @@ using PrepareAndSignOnward = privilege::Result<privilege::PreparedOnwardChalleng
     privilege::Broker::*)(privilege::KernelPeer &, const privilege::OnwardPrepareAndSignRequest &,
                           const privilege::AuthorityInstance &,
                           std::span<const privilege::BrokerLauncherBinding>,
+                          const privilege::VerifiedRuntimeEligibility *,
                           privilege::OnwardPrecommitBinder &);
-static_assert(std::is_same_v<decltype(&privilege::Broker::prepare_and_sign_onward_internal),
+static_assert(std::is_same_v<decltype(static_cast<PrepareAndSignOnward>(
+                                 &privilege::Broker::prepare_and_sign_onward_internal)),
                              PrepareAndSignOnward>);
 static_assert(!std::is_default_constructible_v<privilege::RootValidatedRelayCapability>);
 static_assert(!std::is_copy_constructible_v<privilege::RootValidatedRelayCapability>);
@@ -2158,8 +2160,8 @@ class RefusingOnwardPrecommitBinder final : public privilege::OnwardPrecommitBin
     const privilege::AuthorityInstance authority{};
     const std::span<const privilege::BrokerLauncherBinding> no_launchers;
     RefusingOnwardPrecommitBinder binder;
-    const auto prepared = (*broker)->prepare_and_sign_onward_internal(*peer, request, authority,
-                                                                      no_launchers, binder);
+    const auto prepared = (*broker)->prepare_and_sign_onward_internal(
+        *peer, request, authority, no_launchers, nullptr, binder);
     return check(!prepared.has_value(), "onward admission refuses local peer before binding") &&
            check(!binder.invoked(), "onward admission never binds a local peer") &&
            check(::geteuid() == 0 || prepared.error() == privilege::Error::denied,

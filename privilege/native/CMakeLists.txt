@@ -33,6 +33,28 @@ target_include_directories(omarchy_privilege_policy PUBLIC "${CMAKE_CURRENT_SOUR
 target_compile_features(omarchy_privilege_policy PUBLIC cxx_std_23)
 set_target_properties(omarchy_privilege_policy PROPERTIES CXX_EXTENSIONS OFF)
 
+if(BUILD_TESTING)
+    # This distinct, uninstalled target exposes only a fixture seam for runtime-attestation tests.
+    # Production never accepts caller-supplied metadata, review, enrollment, or image measurements.
+    add_library(omarchy_privilege_policy_image_test_harness
+        "${CMAKE_CURRENT_SOURCE_DIR}/authority_instance.cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/policy_image.cpp"
+    )
+    target_compile_definitions(omarchy_privilege_policy_image_test_harness
+        PUBLIC OMARCHY_PRIVILEGE_POLICY_IMAGE_TEST_HARNESS=1
+    )
+    target_link_libraries(omarchy_privilege_policy_image_test_harness PUBLIC
+        omarchy::privilege_types
+    )
+    target_include_directories(omarchy_privilege_policy_image_test_harness PUBLIC
+        "${CMAKE_CURRENT_SOURCE_DIR}"
+    )
+    target_compile_features(omarchy_privilege_policy_image_test_harness PUBLIC cxx_std_23)
+    set_target_properties(omarchy_privilege_policy_image_test_harness PROPERTIES
+        CXX_EXTENSIONS OFF
+    )
+endif()
+
 add_library(omarchy_privilege_profile_preparer_core
     "${CMAKE_CURRENT_SOURCE_DIR}/profile_preparer.cpp"
 )
@@ -584,7 +606,13 @@ set_target_properties(privilege_types_test PROPERTIES CXX_EXTENSIONS OFF)
 add_executable(privilege_policy_image_test
     "${CMAKE_CURRENT_SOURCE_DIR}/../../tests/native/privilege/policy_image_test.cpp"
 )
-target_link_libraries(privilege_policy_image_test PRIVATE omarchy::privilege_policy)
+if(BUILD_TESTING)
+    target_link_libraries(privilege_policy_image_test PRIVATE
+        omarchy_privilege_policy_image_test_harness
+    )
+else()
+    target_link_libraries(privilege_policy_image_test PRIVATE omarchy::privilege_policy)
+endif()
 set_target_properties(privilege_policy_image_test PROPERTIES CXX_EXTENSIONS OFF)
 
 add_executable(privilege_authority_instance_version_test

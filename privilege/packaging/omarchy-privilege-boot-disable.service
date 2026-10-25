@@ -1,0 +1,14 @@
+[Unit]
+Description=Disable remote privilege approval before login after boot
+ConditionPathExists=/etc/omarchy-privilege/installed
+Wants=polkit.service
+After=polkit.service
+Before=graphical.target
+
+[Service]
+Type=oneshot
+User=root
+ExecStart=/usr/libexec/omarchy-privilege/install-root.py disable
+
+[Install]
+WantedBy=multi-user.target

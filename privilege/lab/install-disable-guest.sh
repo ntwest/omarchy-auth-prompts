@@ -1,0 +1,283 @@
+#!/usr/bin/env bash
+# Guest-only proof of explicit disable followed by the enabled boot cleanup unit.
+set -Eeuo pipefail
+
+emit() { printf 'OMARCHY_PRIVILEGE_LAB %s\n' "$1"; }
+
+require_lab_guest() {
+    test "$(cat /etc/omarchy-privilege-lab-guest 2>/dev/null)" = omarchy-privilege-lab-v1
+    test "$(cat /sys/class/dmi/id/product_name 2>/dev/null)" = PrivilegeLab
+    test "$(cat /sys/class/dmi/id/product_serial 2>/dev/null)" = omarchy-privilege-lab-v1
+    test "$(id -u)" = 0
+}
+
+require_isolated_guest() {
+    test ! -e /sys/bus/usb/devices/usb1
+    test -z "$(find /sys/class/net -mindepth 1 -maxdepth 1 ! -name lo -print -quit)"
+}
+
+seed_device() {
+    local candidate label filesystem_type read_only
+    for candidate in /dev/sr*; do
+        test -b "$candidate" || continue
+        label=$(blkid --output value --match-tag LABEL "$candidate" || true)
+        [[ $label == cidata ]] || continue
+        filesystem_type=$(blkid --output value --match-tag TYPE "$candidate" || true)
+        read_only=$(blockdev --getro "$candidate" || true)
+        [[ $filesystem_type == iso9660 && $read_only == 1 ]] || continue
+        printf '%s\n' "$candidate"
+        return 0
+    done
+    return 1
+}
+
+write_postboot_verifier() {
+    local verifier_unit=/etc/systemd/system/omarchy-privilege-lab-postboot-verify.service
+    install --directory --mode 0755 /etc/systemd/system
+    printf '%s\n' \
+        '[Unit]' \
+        'Description=Verify disposable privilege boot cleanup' \
+        'Requires=omarchy-privilege-boot-disable.service' \
+        'After=omarchy-privilege-boot-disable.service' \
+        'RequiresMountsFor=/var/lib' \
+        '' \
+        '[Service]' \
+        'Type=oneshot' \
+        'User=root' \
+        'StandardOutput=journal+console' \
+        'ExecStart=/usr/local/libexec/omarchy-privilege-lab-install-disable --postboot' \
+        '' \
+        '[Install]' \
+        'WantedBy=multi-user.target' >"$verifier_unit"
+    chmod 0644 "$verifier_unit"
+    systemctl daemon-reload
+    systemctl enable omarchy-privilege-lab-postboot-verify.service
+}
+
+configure_persistent_var_lib() {
+    local data_mount=/mnt/omarchy-privilege-lab-install-enroll-data
+    local data_device=/dev/disk/by-id/virtio-omarchy-lab-data
+    test -b "$data_device"
+    test -d "$data_mount/var-lib"
+    test "$(stat -c '%d:%i' /var/lib)" = "$(stat -c '%d:%i' "$data_mount/var-lib")"
+    printf '%s\n' \
+        "$data_device $data_mount auto defaults,nofail,x-systemd.device-timeout=30 0 2" \
+        "$data_mount/var-lib /var/lib none bind,x-systemd.requires-mounts-for=$data_mount 0 0" \
+        >/etc/fstab
+    chmod 0644 /etc/fstab
+}
+
+record_stage1_boot_id() {
+    local boot_id boot_hash record=/var/lib/omarchy-privilege-lab-install-disable-boot-id.sha256
+    boot_id=$(cat /proc/sys/kernel/random/boot_id)
+    [[ $boot_id =~ ^[0-9a-f-]{36}$ ]]
+    boot_hash=$(printf '%s' "$boot_id" | sha256sum | awk '{print $1}')
+    test ! -e "$record"
+    (umask 077; printf '%s\n' "$boot_hash" >"$record")
+    chmod 0600 "$record"
+    test "$(stat -c '%a:%u:%g' "$record")" = 600:0:0
+    emit "install_disable_stage1_boot_id_sha256=$boot_hash"
+}
+
+stage_production_wrapper() {
+    local device mount release path wrapper_hash
+    device=$(seed_device)
+    mount=/run/omarchy-privilege-lab-install-disable-wrapper
+    install --directory --mode 0700 "$mount"
+    mount --read-only "$device" "$mount"
+    (cd "$mount" && sha256sum --check --status install-disable-wrapper.sha256)
+    wrapper_hash=$(sha256sum "$mount/install-disable-wrapper.sha256" | awk '{print $1}')
+    release=/home/ntw/.local/share/omarchy-auth-prompts/releases/lab-wrapper
+    install --directory --owner 1000 --group 1000 --mode 0755 \
+        "$release/bin" "$release/lib"
+    for path in pkexec-queued auth-turn; do
+        install --owner 1000 --group 1000 --mode 0755 \
+            "$mount/wrapper/bin/$path" "$release/bin/$path"
+    done
+    for path in "$mount"/wrapper/lib/*.py; do
+        install --owner 1000 --group 1000 --mode 0644 "$path" "$release/lib/"
+    done
+    test "$(find "$release/lib" -type f -name '*.py' | wc -l)" -gt 0
+    umount "$mount"
+    emit "install_disable_wrapper_manifest_sha256=$wrapper_hash"
+}
+
+prepare_uid_runtime() {
+    install --directory --owner 1000 --group 1000 --mode 0700 /run/user/1000
+}
+
+assert_production_wrapper_local_dispatch() {
+    local expected actual expected_status actual_status wrapper
+    wrapper=/home/ntw/.local/share/omarchy-auth-prompts/releases/lab-wrapper/bin/pkexec-queued
+    prepare_uid_runtime
+    set +e
+    expected=$(/usr/bin/pkexec --version 2>&1)
+    expected_status=$?
+    actual=$(setpriv --reuid=1000 --regid=1000 --clear-groups -- \
+        env -u OMARCHY_AUTH_PROMPTS_TEST -u OMARCHY_AUTH_PROMPTS_RUNTIME \
+        -u OMARCHY_PRIVILEGE_TEST_ROUTER -u OMARCHY_PRIVILEGE_TEST_DISPATCHER \
+        HOME=/home/ntw XDG_RUNTIME_DIR=/run/user/1000 PATH=/usr/bin:/bin \
+        "$wrapper" --version 2>&1)
+    actual_status=$?
+    set -e
+    test "$expected_status" -eq 0
+    test "$actual_status" -eq 0
+    test "$actual" = "$expected"
+}
+
+prepare_enrollment() {
+    local device mount runtime
+    device=$(seed_device)
+    mount=/run/omarchy-privilege-lab-install-disable-source
+    install --directory --mode 0700 "$mount"
+    mount --read-only "$device" "$mount"
+    (cd "$mount" && sha256sum --check --status install-disable-seed.sha256)
+    runtime=/run/omarchy-privilege-lab-install-disable-runtime.sh
+    sed \
+        -e 's/install-activate-seed/install-disable-seed/g' \
+        -e 's/install-activate-guest.sh/install-disable-guest.sh/g' \
+        -e 's/install_activate/install_disable/g' \
+        -e '/^main() {/,$d' "$mount/install-activate-guest.sh" >"$runtime"
+    chmod 0700 "$runtime"
+    bash -n "$runtime"
+    grep -q '^prepare_enrollment() {' "$runtime"
+    grep -q '^assert_fixture_route() {' "$runtime"
+    grep -q '^assert_polkit_private_image_view() {' "$runtime"
+    umount "$mount"
+    # shellcheck source=/run/omarchy-privilege-lab-install-disable-runtime.sh
+    source "$runtime"
+    declare -F prepare_enrollment assert_fixture_route assert_polkit_private_image_view >/dev/null
+    prepare_enrollment
+    trap - RETURN
+}
+
+postboot() {
+    local previous_boot_hash current_boot_id current_boot_hash
+    require_lab_guest
+    require_isolated_guest
+    test "$(cat /var/lib/omarchy-privilege/mode)" = disabled
+    test "$(cat /var/lib/omarchy-privilege/profile-epoch)" = 3
+    systemctl is-enabled --quiet omarchy-privilege-boot-disable.service
+    ! systemctl is-active --quiet omarchy-privilege-broker.service
+    ! systemctl is-active --quiet omarchy-privilege-seat.service
+    systemctl is-active --quiet polkit.service
+    ! test -e /run/systemd/system/polkit.service.d/50-omarchy-policy-snapshot.conf
+    ! findmnt --target /run/omarchy-policy-image >/dev/null 2>&1
+    test "$(stat -c '%a:%u:%g' /run/omarchy-privilege/authentication.lock)" = 600:0:0
+    setpriv --reuid=1000 --regid=1000 --clear-groups -- test -r /etc/omarchy-privilege/public-enrollment-v2.json
+    assert_production_wrapper_local_dispatch
+    previous_boot_hash=$(cat /var/lib/omarchy-privilege-lab-install-disable-boot-id.sha256)
+    [[ $previous_boot_hash =~ ^[0-9a-f]{64}$ ]]
+    current_boot_id=$(cat /proc/sys/kernel/random/boot_id)
+    [[ $current_boot_id =~ ^[0-9a-f-]{36}$ ]]
+    current_boot_hash=$(printf '%s' "$current_boot_id" | sha256sum | awk '{print $1}')
+    test "$previous_boot_hash" != "$current_boot_hash"
+    emit "install_disable_postboot_boot_id_sha256=$current_boot_hash"
+    emit 'postboot_kernel_boot_id_differs passed'
+    emit 'postboot_guard_keeps_disabled_and_services_manual passed'
+    emit 'postboot_local_classification_for_uid1000 passed'
+    emit 'guest_has_no_host_directory_usb_or_network passed'
+    sync
+    systemctl poweroff
+}
+
+main() {
+    local plan_sha profile_id manifest_hash
+    require_lab_guest
+    require_isolated_guest
+    test -f /var/lib/omarchy-privilege-lab-prepared
+    prepare_enrollment
+    test "$(cat /etc/omarchy-privilege/installed)" = installed
+    stage_production_wrapper
+    assert_fixture_route
+    plan_sha=$(sha256sum /var/lib/omarchy-privilege/enrollment-plan.json | awk '{print $1}')
+    profile_id=$(/usr/bin/python3 -B -I - <<'PY'
+import json
+from pathlib import Path
+
+print(json.loads(Path('/var/lib/omarchy-privilege/policy/profile-manifest.json').read_text())['profile']['profile_id'])
+PY
+)
+    manifest_hash=$(sha256sum /var/lib/omarchy-privilege/policy/profile-manifest.json | awk '{print $1}')
+
+    activation_started=true
+    /usr/libexec/omarchy-privilege/install-root.py activate-profile
+    test "$(cat /var/lib/omarchy-privilege/mode)" = enabled
+    test "$(cat /var/lib/omarchy-privilege/profile-epoch)" = 1
+    /usr/libexec/omarchy-privilege/policy-image-preparer status | grep -Fx "profile=active profile_id=$profile_id"
+    systemctl is-active --quiet omarchy-privilege-broker.service
+    systemctl is-active --quiet omarchy-privilege-seat.service
+    systemctl is-enabled --quiet omarchy-privilege-boot-disable.service
+    test -e /run/omarchy-privilege/authority-instance-v1
+    assert_polkit_private_image_view
+    emit 'initial_activation_starts_broker_and_seat passed'
+    activation_started=false
+
+    assert_broker_closed
+    /usr/libexec/omarchy-privilege/install-root.py disable | grep -Fx '{"active_committed_jobs":0}'
+    test "$(cat /var/lib/omarchy-privilege/mode)" = disabled
+    test "$(cat /var/lib/omarchy-privilege/profile-epoch)" = 2
+    test "$(cat /etc/omarchy-privilege/installed)" = installed
+    systemctl is-enabled --quiet omarchy-privilege-boot-disable.service
+    ! test -e /run/omarchy-privilege/authority-instance-v1
+    systemctl is-active --quiet omarchy-privilege-broker.service
+    ! systemctl is-active --quiet omarchy-privilege-seat.service
+    ! test -e /run/systemd/system/polkit.service.d/50-omarchy-policy-snapshot.conf
+    systemctl is-active --quiet polkit.service
+    assert_production_wrapper_local_dispatch
+    emit 'explicit_disable_closes_services_and_publishes_disabled passed'
+
+    record_stage1_boot_id
+    configure_persistent_var_lib
+    write_postboot_verifier
+    emit "install_disable_plan_sha256=$plan_sha"
+    emit "install_disable_profile_id_sha256=$(printf '%s' "$profile_id" | sha256sum | awk '{print $1}')"
+    emit "install_disable_profile_manifest_sha256=$manifest_hash"
+    emit 'install-disable stage1 passed'
+    sync
+    systemctl reboot
+}
+
+if [[ ${1:-} == --postboot ]]; then
+    trap 'emit "install_disable_postboot error line=$LINENO"; sync; systemctl poweroff' ERR
+    postboot
+    exit 0
+fi
+
+failure_diagnostics() {
+    local directory details
+    if declare -F activation_diagnostics >/dev/null; then
+        activation_diagnostics
+    fi
+    /usr/libexec/omarchy-privilege/policy-image-preparer measure-sources 2>&1 \
+        | sed -n '1,2p' \
+        | while IFS= read -r line; do emit "activation_measure_sources=$line"; done || true
+    /usr/bin/python3 -B -I - <<'PY' 2>/dev/null | while IFS= read -r line; do
+import json
+from pathlib import Path
+
+try:
+    document = json.loads(Path('/var/lib/omarchy-privilege/policy/profile-manifest.json').read_text())
+    source = document['profile']['source_tree_sha256']
+    if isinstance(source, str):
+        print(source)
+except (KeyError, OSError, json.JSONDecodeError):
+    pass
+PY
+        emit "activation_manifest_source_sha256=$line"
+    done || true
+    for directory in \
+        /etc/polkit-1/actions /etc/polkit-1/rules.d \
+        /run/polkit-1/actions /run/polkit-1/rules.d \
+        /usr/local/share/polkit-1/actions /usr/local/share/polkit-1/rules.d \
+        /usr/share/polkit-1/actions /usr/share/polkit-1/rules.d; do
+        if details=$(stat -c '%a:%g' "$directory" 2>/dev/null); then
+            emit "activation_source_directory=$directory:$details"
+        else
+            emit "activation_source_directory=$directory:absent"
+        fi
+    done
+}
+
+trap 'failure_diagnostics; emit "install_disable error line=$LINENO"; sync; systemctl poweroff' ERR
+main

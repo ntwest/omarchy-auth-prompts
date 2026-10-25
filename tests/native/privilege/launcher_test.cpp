@@ -77,8 +77,9 @@ template <typename T>
 concept V2OnwardLauncher =
     requires(T &launcher, const privilege::Invocation &invocation, const privilege::Scope &scope,
              const privilege::VerifiedOriginPreflight &preflight,
+             const privilege::VerifiedRuntimeEligibility *eligibility,
              const privilege::RequestId &request_id) {
-        launcher.prepare_onward_job(invocation, scope, preflight);
+        launcher.prepare_onward_job(invocation, scope, preflight, eligibility);
         launcher.approval_challenge_v2(request_id);
         launcher.origin_proof_sidecar(request_id);
     };

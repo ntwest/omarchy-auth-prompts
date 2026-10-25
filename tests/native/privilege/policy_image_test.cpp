@@ -1,7 +1,28 @@
 #include "authority_instance.hpp"
 #include "policy_image.hpp"
 #include "types.hpp"
+#include <cstddef>
 #include <filesystem>
+#include <string>
+#include <string_view>
+
+#ifdef OMARCHY_PRIVILEGE_POLICY_IMAGE_TEST_HARNESS
+namespace omarchy::privilege {
+
+class PolicyImageTestAccess final {
+  public:
+    [[nodiscard]] static auto
+    runtime_eligibility_is_allowed(const Bytes &metadata, const Bytes &enrollment,
+                                   const Bytes &review, const ImageMeasurement &image,
+                                   const AuthorityInstance &authority, const Invocation &invocation)
+        -> Result<bool> {
+        return VerifiedRuntimeEligibility::runtime_eligibility_is_allowed_for_test(
+            metadata, enrollment, review, image, authority, invocation);
+    }
+};
+
+} // namespace omarchy::privilege
+#endif
 
 namespace privilege = omarchy::privilege;
 
@@ -28,6 +49,113 @@ auto profile_sources() -> privilege::ProfileSources {
         .review_evidence_path = std::filesystem::path{"/etc/omarchy-privilege/policy.review"},
     };
 }
+
+#ifdef OMARCHY_PRIVILEGE_POLICY_IMAGE_TEST_HARNESS
+auto bytes(const std::string_view value) -> privilege::Bytes {
+    privilege::Bytes result;
+    result.reserve(value.size());
+    for (const char character : value) {
+        result.push_back(static_cast<std::byte>(static_cast<unsigned char>(character)));
+    }
+    return result;
+}
+
+auto repeated_hex(const char value, const std::size_t count) -> std::string {
+    auto result = std::string(count, value);
+    return result;
+}
+
+[[nodiscard]] auto runtime_metadata_binds_frozen_reviewed_mapping() -> bool {
+    const std::string image_hex = repeated_hex('1', 64U);
+    const std::string verity_hex = repeated_hex('2', 64U);
+    const std::string source_hex = repeated_hex('3', 64U);
+    const std::string inventory_hex = repeated_hex('4', 64U);
+    const std::string review_hex{
+        "a0b3677fc4be05d51f326fc472ef1094e39fda812a4cd25fb84d0882812b8d9c"};
+    const std::string profile_hex = image_hex + verity_hex;
+    const std::string review =
+        R"({"version":1,"inventory_sha256":")" + inventory_hex + R"(","source_tree_sha256":")" +
+        source_hex +
+        R"(","complete_dependency_review":true,"no_retained_authorization":true,"reviewed_mappings":[{"executable_path":"/usr/bin/true","action_id":"org.freedesktop.policykit.exec","argv1":"/usr/bin/true"}]})";
+    const std::string metadata =
+        R"({"inventory_sha256":")" + inventory_hex + R"(","profile":{"image_sha256":")" +
+        image_hex + R"(","profile":"verified","profile_id":")" + profile_hex +
+        R"(","source_tree_sha256":")" + source_hex + R"(","verity_sha256":")" + verity_hex +
+        R"("},"review_sha256":")" + review_hex + R"(","source_tree_sha256":")" + source_hex +
+        R"(","state":"pending-activation"})";
+    const std::string enrollment =
+        "version=1\nsource_tree_sha256=" + source_hex + "\nreview_evidence_sha256=" + review_hex +
+        "\nmapping=/usr/bin/true|org.freedesktop.policykit.exec|/usr/bin/true\n";
+    const privilege::Bytes image(32U, std::byte{0x11});
+    const privilege::Bytes verity(32U, std::byte{0x22});
+    privilege::Bytes profile = image;
+    profile.insert(profile.end(), verity.begin(), verity.end());
+    const privilege::AuthorityInstance authority{
+        .profile = {.value = profile},
+        .broker_boot_identity = {.value = privilege::Bytes(32U, std::byte{0x55})},
+        .policy_generation = 7U,
+        .authority_process = {.uid = 0U, .pid = 1, .start_identity = 1U},
+        .mount_namespace = 1U,
+        .system_bus_owner = privilege::Bytes{std::byte{0x66}},
+        .policy_snapshot_digest = image,
+        .policy_snapshot_verity_digest = verity,
+        .policy_snapshot_device = 1U,
+        .policy_snapshot_inode = 1U,
+    };
+    const privilege::ImageMeasurement measurement{
+        .digest = image,
+        .verity_digest = verity,
+        .device = authority.policy_snapshot_device,
+        .inode = authority.policy_snapshot_inode,
+    };
+    const privilege::Invocation invocation{
+        .argv = {bytes("/usr/bin/true")},
+        .executable =
+            {
+                .path = bytes("/usr/bin/true"),
+                .file_identity = privilege::Bytes{std::byte{0x77}},
+            },
+        .working_directory = bytes("/"),
+        .environment_policy = {.digest = privilege::Bytes{std::byte{0x88}}},
+        .stdin_policy = privilege::StdinPolicy::closed,
+        .output_recipient =
+            {
+                .machine = {.pinned_key = privilege::Bytes{std::byte{0x99}}},
+                .uid = 0U,
+            },
+    };
+    const auto allowed = privilege::PolicyImageTestAccess::runtime_eligibility_is_allowed(
+        bytes(metadata), bytes(enrollment), bytes(review), measurement, authority, invocation);
+    // Runtime eligibility consumes the attested documents and image measurement
+    // only; no mutable policy-source directory is an input after activation.
+    const auto attested_documents_reloaded =
+        privilege::PolicyImageTestAccess::runtime_eligibility_is_allowed(
+            bytes(metadata), bytes(enrollment), bytes(review), measurement, authority, invocation);
+    std::string altered_metadata = metadata;
+    altered_metadata.replace(altered_metadata.find(review_hex), review_hex.size(),
+                             repeated_hex('0', 64U));
+    const auto manifest_tampered = privilege::PolicyImageTestAccess::runtime_eligibility_is_allowed(
+        bytes(altered_metadata), bytes(enrollment), bytes(review), measurement, authority,
+        invocation);
+    std::string altered_review = review;
+    altered_review.replace(altered_review.find("/usr/bin/true"),
+                           std::string{"/usr/bin/true"}.size(), "/usr/bin/false");
+    const auto review_tampered = privilege::PolicyImageTestAccess::runtime_eligibility_is_allowed(
+        bytes(metadata), bytes(enrollment), bytes(altered_review), measurement, authority,
+        invocation);
+    std::string altered_enrollment = enrollment;
+    altered_enrollment.replace(altered_enrollment.find("/usr/bin/true"),
+                               std::string{"/usr/bin/true"}.size(), "/usr/bin/false");
+    const auto enrollment_tampered =
+        privilege::PolicyImageTestAccess::runtime_eligibility_is_allowed(
+            bytes(metadata), bytes(altered_enrollment), bytes(review), measurement, authority,
+            invocation);
+    return allowed.has_value() && *allowed && attested_documents_reloaded.has_value() &&
+           *attested_documents_reloaded && manifest_tampered.has_value() && !*manifest_tampered &&
+           review_tampered.has_value() && !*review_tampered && enrollment_tampered.has_value() &&
+           !*enrollment_tampered;
+}
+#endif
 
 } // namespace
 
@@ -76,6 +204,12 @@ auto main() -> int {
     if (privilege::enter_maintenance().has_value()) {
         return 1;
     }
+
+#ifdef OMARCHY_PRIVILEGE_POLICY_IMAGE_TEST_HARNESS
+    if (!runtime_metadata_binds_frozen_reviewed_mapping()) {
+        return 1;
+    }
+#endif
 
     return 0;
 }

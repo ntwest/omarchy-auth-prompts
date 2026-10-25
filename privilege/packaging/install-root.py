@@ -59,6 +59,7 @@ _RUNTIME_DESTINATIONS: Final = {
     "root_runtime_lifecycle": "/usr/libexec/omarchy-privilege/lifecycle.py",
     "root_broker_unit": "/usr/lib/systemd/system/omarchy-privilege-broker.service",
     "root_seat_unit": "/usr/lib/systemd/system/omarchy-privilege-seat.service",
+    "root_boot_guard_unit": "/usr/lib/systemd/system/omarchy-privilege-boot-disable.service",
     "policy_maintenance_hook": "/usr/share/libalpm/hooks/privilege-policy-maintenance.hook",
     "privilege_popup_verify": "/usr/libexec/omarchy-privilege/privilege-popup-verify",
     "privilege_popup_reply": "/usr/libexec/omarchy-privilege/privilege-popup-reply",
@@ -1365,7 +1366,7 @@ def stage(
 
 
 def _execute_runtime_lifecycle(
-    operation: Literal["initial-activate", "maintenance"],
+    operation: Literal["initial-activate", "maintenance", "disable"],
 ) -> None:
     marker = Path("/etc/omarchy-privilege/installed")
     try:
@@ -1438,13 +1439,16 @@ def main(argv: Sequence[str] | None = None) -> int:
                 f"omarchy-privilege-root: inactive template accepts {arguments.command}; no root lifecycle action was performed"
             )
             return 0
-        if arguments.command in ("activate-profile", "maintenance"):
+        if arguments.command in ("activate-profile", "maintenance", "disable"):
             try:
-                _execute_runtime_lifecycle(
-                    "initial-activate"
-                    if arguments.command == "activate-profile"
-                    else "maintenance"
-                )
+                operation: Literal["initial-activate", "maintenance", "disable"]
+                if arguments.command == "activate-profile":
+                    operation = "initial-activate"
+                elif arguments.command == "maintenance":
+                    operation = "maintenance"
+                else:
+                    operation = "disable"
+                _execute_runtime_lifecycle(operation)
             except RootPreparationError as error:
                 print(f"omarchy-privilege-root: {error}", file=sys.stderr)
                 return 2

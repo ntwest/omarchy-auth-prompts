@@ -118,6 +118,7 @@ PRODUCTION_ARTIFACT_PATHS: Final = {
     "root_runtime_lifecycle": "root/lifecycle.py",
     "root_broker_unit": "packaging/omarchy-privilege-broker.service",
     "root_seat_unit": "packaging/omarchy-privilege-seat.service",
+    "root_boot_guard_unit": "packaging/omarchy-privilege-boot-disable.service",
     "privilege_popup_verify": "root/privilege-popup-verify",
     "privilege_popup_reply": "root/privilege-popup-reply",
     "root_seat_popup_service": "root/privilege-seat-popup-service",
@@ -217,6 +218,7 @@ _ROOT_PAYLOADS: Final = {
     "root_runtime_lifecycle": "/usr/libexec/omarchy-privilege/lifecycle.py",
     "root_broker_unit": "/usr/lib/systemd/system/omarchy-privilege-broker.service",
     "root_seat_unit": "/usr/lib/systemd/system/omarchy-privilege-seat.service",
+    "root_boot_guard_unit": "/usr/lib/systemd/system/omarchy-privilege-boot-disable.service",
     "privilege_popup_verify": "/usr/libexec/omarchy-privilege/privilege-popup-verify",
     "privilege_popup_reply": "/usr/libexec/omarchy-privilege/privilege-popup-reply",
     "root_seat_popup_service": (

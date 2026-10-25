@@ -290,6 +290,21 @@ def test_install_activate_runner_is_an_opt_in_disposable_guest_suite() -> None:
     assert "unsupported privilege lab suite" not in result.stderr
 
 
+def test_install_disable_runner_is_an_opt_in_disposable_guest_suite() -> None:
+    """Disable and post-boot cleanup have no host-side execution path."""
+    result = subprocess.run(
+        ["/bin/bash", str(REPO / "privilege/lab/run.sh"), "install-disable"],
+        capture_output=True,
+        check=False,
+        text=True,
+        timeout=10,
+    )
+
+    assert result.returncode == 69
+    assert "set OMARCHY_PRIVILEGE_LAB=1" in result.stderr
+    assert "unsupported privilege lab suite" not in result.stderr
+
+
 def test_install_enroll_binds_its_private_var_lib_after_mounting_guest_data() -> None:
     """Enrollment must use one guest-data mount for source and policy hard links."""
     guest = (REPO / "privilege/lab/install-enroll-guest.sh").read_text()
@@ -577,6 +592,65 @@ def test_install_activate_report_requires_lifecycle_evidence(tmp_path: Path) -> 
         )
 
 
+def test_install_disable_report_requires_two_boot_lifecycle_evidence(
+    tmp_path: Path,
+) -> None:
+    """A disable report binds explicit closure and the following real boot."""
+    checks = {
+        "guest_var_lib_hardlink_probe": True,
+        "bad_candidate_hash_refused_without_publication": True,
+        "initial_activation_starts_broker_and_seat": True,
+        "explicit_disable_closes_services_and_publishes_disabled": True,
+        "postboot_kernel_boot_id_differs": True,
+        "postboot_guard_keeps_disabled_and_services_manual": True,
+        "postboot_local_classification_for_uid1000": True,
+        "guest_has_no_host_directory_usb_or_network": True,
+    }
+    evidence = {
+        "image_sha256": "0" * 64,
+        "guest_source_sha256": "1" * 64,
+        "qemu_sha256": "2" * 64,
+        "qemu_package_sha256": "3" * 64,
+        "polkit_package_sha256": "4" * 64,
+        "polkit_package_source_url": "https://archive.archlinux.org/packages/p/polkit/polkit-128-1-x86_64.pkg.tar.zst",
+        "polkit_package_signature_status": "verified",
+        "polkit_package_signer": "83BC8889351B5DEBBB68416EB8AC08600F108CDF",
+        "install_disable_source_manifest_sha256": "5" * 64,
+        "install_disable_seed_manifest_sha256": "6" * 64,
+        "install_disable_seed_iso_sha256": "7" * 64,
+        "install_disable_candidate_manifest_sha256": "8" * 64,
+        "install_disable_wrapper_manifest_sha256": "d" * 64,
+        "install_disable_fixture_sha256": "9" * 64,
+        "install_disable_plan_sha256": "a" * 64,
+        "install_disable_profile_id_sha256": "b" * 64,
+        "install_disable_profile_manifest_sha256": "c" * 64,
+    }
+    report_path = tmp_path / "install-disable.json"
+    write_report(
+        report_path,
+        checks=checks,
+        evidence=evidence,
+        events=[
+            {
+                "phase": "install-disable",
+                "request_id": "install-disable-v1",
+                "outcome": "passed",
+            }
+        ],
+    )
+
+    assert PrivilegeVM(transport=FixtureTransport(report_path)).run_suite(
+        "install-disable"
+    ).passed
+
+    evidence.pop("install_disable_profile_manifest_sha256")
+    write_report(report_path, checks=checks, evidence=evidence, events=[])
+    with pytest.raises(ValidationError, match="invalid evidence"):
+        PrivilegeVM(transport=FixtureTransport(report_path)).run_suite(
+            "install-disable"
+        )
+
+
 def test_guest_preparation_identity_changes_with_source_or_attempt() -> None:
     """Each actual setup request gets a cloud-init identity that cannot be cached."""
     identities: list[str] = []
@@ -783,6 +857,33 @@ def test_policy_transition_advances_the_root_owned_profile_epoch() -> None:
     assert '/usr/bin/chmod 0600 "$profile_epoch"' in transition
     assert 'if /usr/bin/mountpoint -q "$image_root"; then' in transition
     assert '/usr/bin/mountpoint -q "$image_root" && /usr/bin/umount "$image_root"' not in transition
+
+
+def test_policy_transition_reports_public_activation_binding_failures() -> None:
+    """The lab helper exposes only fixed activation diagnostics on failure."""
+    transition = (REPO / "privilege/lab/policy-transition").read_text(encoding="utf-8")
+
+    assert "set -Eeuo pipefail" in transition
+    assert "policy_transition_fixture_error phase=%s line=%s status=%s\\n" in transition
+    assert "transition_phase=activate_boot_generation" in transition
+    assert "expected_boot=%s observed_boot=%s expected_generation=%s observed_generation=%s" in transition
+    assert "transition_phase=activate_fixed_image_path" in transition
+    assert "/mnt/omarchy-privilege-lab-data/policy.squashfs" in transition
+    assert "/var/lib/omarchy-privilege/policy/profile.squashfs" in transition
+    assert "transition_phase=activate_digest_shape" in transition
+    assert "snapshot_image=%s" in transition
+
+
+def test_authority_failure_prints_the_bounded_transition_diagnostic() -> None:
+    """An authority activation refusal retains its lifecycle-helper evidence."""
+    guest = GUEST_RUN.read_text(encoding="utf-8")
+
+    authority_start = guest.index("authority() {")
+    authority_failure = guest.index("if ((native_status != 0)); then", authority_start)
+    authority_success = guest.index("marker_suite=authority", authority_failure)
+    failure_branch = guest[authority_failure:authority_success]
+    assert "tail -n 50 /run/omarchy-privilege-policy-transition.log >&2" in failure_branch
+    assert "tail -n 50 /run/omarchy-privilege-policy-transition.log >/dev/ttyS0" in failure_branch
 
 
 @pytest.mark.parametrize(

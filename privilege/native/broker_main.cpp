@@ -7,6 +7,8 @@
 #include <chrono>
 #include <fcntl.h>
 #include <grp.h>
+#include <iostream>
+#include <string_view>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <unistd.h>
@@ -23,6 +25,11 @@ constexpr char broker_signing_key_path[]{
 constexpr char requester_submissions_path[]{"/var/lib/omarchy-privilege/requester-submissions"};
 constexpr char socket_directory[]{"/run/omarchy-privilege-broker"};
 constexpr char socket_path[]{"/run/omarchy-privilege-broker/broker.sock"};
+
+auto report_startup_failure(const std::string_view stage, const omarchy::privilege::Error error)
+    -> void {
+    std::cerr << "broker startup stage=" << stage << " error=" << static_cast<int>(error) << '\n';
+}
 
 [[nodiscard]] auto prepare_socket_directory(const gid_t wheel_group) -> bool {
     bool created = false;
@@ -59,14 +66,30 @@ constexpr char socket_path[]{"/run/omarchy-privilege-broker/broker.sock"};
 
 auto main() -> int {
     if (::geteuid() != 0) {
+        report_startup_failure("euid", omarchy::privilege::Error::denied);
         return 1;
     }
     const auto policy = omarchy::privilege::RootPolicy::load_root_owned(policy_path);
+    if (!policy.has_value()) {
+        report_startup_failure("policy", policy.error());
+        return 1;
+    }
     const auto authority = omarchy::privilege::load_active_instance();
+    if (!authority.has_value()) {
+        report_startup_failure("authority", authority.error());
+        return 1;
+    }
     const group *const wheel = ::getgrnam("wheel");
-    if (!policy.has_value() || !authority.has_value() || wheel == nullptr ||
-        !policy_matches_authority(*policy, *authority) ||
-        !prepare_socket_directory(wheel->gr_gid)) {
+    if (wheel == nullptr) {
+        report_startup_failure("wheel-group", omarchy::privilege::Error::unavailable);
+        return 1;
+    }
+    if (!policy_matches_authority(*policy, *authority)) {
+        report_startup_failure("policy-authority", omarchy::privilege::Error::denied);
+        return 1;
+    }
+    if (!prepare_socket_directory(wheel->gr_gid)) {
+        report_startup_failure("socket-directory", omarchy::privilege::Error::denied);
         return 1;
     }
     auto server = omarchy::privilege::BrokerStatusServer::create_with_routes(
@@ -83,6 +106,7 @@ auto main() -> int {
             .requester_status_signing_key = broker_signing_key_path,
         });
     if (!server.has_value()) {
+        report_startup_failure("server", server.error());
         return 1;
     }
     for (;;) {

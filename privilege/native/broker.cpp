@@ -2,6 +2,7 @@
 #include "authority_instance.hpp"
 #include "launcher.hpp"
 #include "origin_preflight.hpp"
+#include "policy_image.hpp"
 #include "protocol.hpp"
 #include "scope.hpp"
 #include "types.hpp"
@@ -2070,7 +2071,8 @@ auto Broker::claim_origin_preflight_internal(KernelPeer &peer, const OriginAttes
 
 auto Broker::prepare_and_sign_onward_internal(
     KernelPeer &peer, const OnwardPrepareAndSignRequest &request, const AuthorityInstance &instance,
-    const std::span<const BrokerLauncherBinding> launchers, OnwardPrecommitBinder &binder)
+    const std::span<const BrokerLauncherBinding> launchers,
+    const VerifiedRuntimeEligibility *const eligibility, OnwardPrecommitBinder &binder)
     -> Result<PreparedOnwardChallenge> {
     const auto classification = classify_caller(peer);
     const auto *const enrollment = policy_.find_route(request.attestation.route_id);
@@ -2086,10 +2088,12 @@ auto Broker::prepare_and_sign_onward_internal(
             return std::unexpected{Error::denied};
         }
     }
-    if (::geteuid() != 0 || peer.pidfd() < 0 || peer.transferred_descriptor_count() != 0U ||
-        origin_preflight_ == nullptr || enrollment == nullptr || launcher == nullptr ||
-        !verify_instance(instance).has_value() || !authority_matches_policy ||
-        !classification.has_value() || classification->disposition != ScopeDisposition::remote ||
+    if (eligibility == nullptr || !eligibility->matches(instance) ||
+        !eligibility->allows(request.invocation) || ::geteuid() != 0 || peer.pidfd() < 0 ||
+        peer.transferred_descriptor_count() != 0U || origin_preflight_ == nullptr ||
+        enrollment == nullptr || launcher == nullptr || !verify_instance(instance).has_value() ||
+        !authority_matches_policy || !classification.has_value() ||
+        classification->disposition != ScopeDisposition::remote ||
         !classification->route_id.has_value() ||
         classification->route_id->value != request.attestation.route_id.value ||
         request.scope.route_id.value != request.attestation.route_id.value ||
@@ -2144,7 +2148,8 @@ auto Broker::prepare_and_sign_onward_internal(
     if (!tracked) {
         return std::unexpected{Error::unavailable};
     }
-    auto job = launcher->prepare_onward_job(request.invocation, request.scope, *claimed);
+    auto job =
+        launcher->prepare_onward_job(request.invocation, request.scope, *claimed, eligibility);
     if (!job.has_value()) {
         pending_requests_.erase(preflight.request_id.value);
         return std::unexpected{job.error()};

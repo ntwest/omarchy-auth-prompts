@@ -3,7 +3,7 @@
 set -euo pipefail
 
 suite=${1:-${SUITE:-bootstrap}}
-if [[ $suite != bootstrap && $suite != proof && $suite != policy && $suite != crypto && $suite != install-prepare && $suite != install-image && $suite != install-enroll && $suite != install-activate && $suite != install-activate-diagnostic && $suite != scope && $suite != scope-attacks && $suite != authority && $suite != authority-one && $suite != authority-callbacks && $suite != authority-admission && $suite != authority-lifecycle && $suite != authority-timing && $suite != authority-seat-loss && $suite != authority-multiple && $suite != authority-seat-death && $suite != authority-reverse ]]; then
+if [[ $suite != bootstrap && $suite != proof && $suite != policy && $suite != crypto && $suite != install-prepare && $suite != install-image && $suite != install-enroll && $suite != install-activate && $suite != install-disable && $suite != install-activate-diagnostic && $suite != scope && $suite != scope-attacks && $suite != authority && $suite != authority-one && $suite != authority-callbacks && $suite != authority-admission && $suite != authority-lifecycle && $suite != authority-timing && $suite != authority-seat-loss && $suite != authority-multiple && $suite != authority-seat-death && $suite != authority-reverse ]]; then
     printf 'unsupported privilege lab suite: %s\n' "$suite" >&2
     exit 64
 fi
@@ -46,6 +46,8 @@ elif [[ $suite == install-enroll ]]; then
     rm -f -- "$build/reports/install-enroll-inputs.sha256" "$build/reports/install-enroll-seed.sha256"
 elif [[ $suite == install-activate ]]; then
     rm -f -- "$build/reports/install-activate-inputs.sha256" "$build/reports/install-activate-seed.sha256"
+elif [[ $suite == install-disable ]]; then
+    rm -f -- "$build/reports/install-disable-inputs.sha256" "$build/reports/install-disable-seed.sha256"
 elif [[ $suite == install-activate-diagnostic ]]; then
     rm -f -- "$build/reports/install-activate-diagnostic-inputs.sha256" "$build/reports/install-activate-diagnostic-seed.sha256"
 elif [[ $suite == policy ]]; then
@@ -58,7 +60,7 @@ fi
 make_private_dir "$build/seed"
 seed_dir=$(mktemp --directory "$build/seed/$suite.XXXXXX")
 trap 'rm -rf -- "$seed_dir"' EXIT
-if [[ $suite == install-prepare || $suite == install-image || $suite == install-enroll || $suite == install-activate || $suite == install-activate-diagnostic ]]; then
+if [[ $suite == install-prepare || $suite == install-image || $suite == install-enroll || $suite == install-activate || $suite == install-disable || $suite == install-activate-diagnostic ]]; then
     input_manifest="$seed_dir/$suite-inputs.sha256"
     lab_record_inputs "$suite" "$repo" "$input_manifest"
     chmod 0400 "$input_manifest"
@@ -96,7 +98,7 @@ if [[ $suite == policy ]]; then
         exit 70
     }
 fi
-if [[ $suite == install-image || $suite == install-enroll || $suite == install-activate || $suite == install-activate-diagnostic ]]; then
+if [[ $suite == install-image || $suite == install-enroll || $suite == install-activate || $suite == install-disable || $suite == install-activate-diagnostic ]]; then
     lab_verify_inputs "$suite" "$repo" "$input_manifest" && test "$input_hash" = "$(sha256sum "$input_manifest" | awk '{print $1}')" || {
         printf '%s input changed during preparation; refusing stale proof\n' "$suite" >&2
         exit 70
@@ -219,7 +221,7 @@ EOF
     cmp -- "$input_manifest" "$seed_dir/install-enroll-source.sha256"
     seed_manifest_hash=$(sha256sum "$seed_dir/install-enroll-seed.sha256" | awk '{print $1}')
 fi
-if [[ $suite == install-activate || $suite == install-activate-diagnostic ]]; then
+if [[ $suite == install-activate || $suite == install-disable || $suite == install-activate-diagnostic ]]; then
     candidate="$seed_dir/candidate"
     /usr/bin/python3 -I "$repo/privilege/packaging/build-production-candidate.py" "$candidate"
     test -d "$candidate" && test ! -L "$candidate"
@@ -227,6 +229,7 @@ if [[ $suite == install-activate || $suite == install-activate-diagnostic ]]; th
     printf '%s  %s\n' "$candidate_manifest_hash" candidate/manifest.json >"$seed_dir/candidate-manifest.sha256"
     chmod 0400 "$seed_dir/candidate-manifest.sha256"
     install_guest=$lab/install-activate-guest.sh
+    if [[ $suite == install-disable ]]; then install_guest=$lab/install-disable-guest.sh; fi
     if [[ $suite == install-activate-diagnostic ]]; then install_guest=$lab/install-activate-diagnostic-guest.sh; fi
     install_guest_base64=$(base64 --wrap=0 "$install_guest")
     cat >"$seed_dir/user-data" <<EOF
@@ -240,6 +243,20 @@ runcmd:
   - [ /usr/local/libexec/omarchy-privilege-lab-$suite ]
 EOF
     cp -- "$lab/install-activate-guest.sh" "$lab/install-activate-diagnostic-guest.sh" "$lab/install-activate-fixture.py" "$lab/install-enroll-guest.sh" "$lab/install-enroll-fixture.py" "$lab/install-image-fixture.py" "$seed_dir/"
+    if [[ $suite == install-disable ]]; then
+        cp -- "$lab/install-disable-guest.sh" "$seed_dir/"
+        chmod 0700 "$seed_dir/install-disable-guest.sh"
+        install --directory --mode 0700 "$seed_dir/wrapper/bin" "$seed_dir/wrapper/lib"
+        cp -- "$repo/bin/pkexec-queued" "$repo/bin/auth-turn" "$seed_dir/wrapper/bin/"
+        cp -- "$repo"/lib/*.py "$seed_dir/wrapper/lib/"
+        chmod 0755 "$seed_dir/wrapper/bin/pkexec-queued" "$seed_dir/wrapper/bin/auth-turn"
+        chmod 0644 "$seed_dir/wrapper/lib"/*.py
+        (
+            cd -- "$seed_dir"
+            find wrapper -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum
+        ) >"$seed_dir/install-disable-wrapper.sha256"
+        chmod 0400 "$seed_dir/install-disable-wrapper.sha256"
+    fi
     cp -- "$lab/install-enroll-fixture.py" "$seed_dir/install_enroll_fixture.py"
     chmod 0700 "$seed_dir/install-activate-guest.sh"
     chmod 0600 "$seed_dir/install-activate-fixture.py" "$seed_dir/install-enroll-fixture.py" "$seed_dir/install-image-fixture.py"
@@ -361,6 +378,15 @@ if [[ $suite == scope || $suite == scope-attacks || $suite == authority || $suit
     cmp -- "$input_manifest" "$seed_dir/$suite-source.sha256"
     seed_manifest_hash=$(sha256sum "$seed_dir/$suite-seed.sha256" | awk '{print $1}')
 fi
+install_disable_seed_inputs=()
+if [[ $suite == install-disable ]]; then
+    install_disable_seed_inputs=(
+        "install-disable-guest.sh=$seed_dir/install-disable-guest.sh"
+        "install-disable-wrapper.sha256=$seed_dir/install-disable-wrapper.sha256"
+        "wrapper=$seed_dir/wrapper"
+    )
+    wrapper_manifest_hash=$(sha256sum "$seed_dir/install-disable-wrapper.sha256" | awk '{print $1}')
+fi
 touch "$seed_dir/omarchy-privilege-lab-$suite"
 seed="$build/seed/$suite.iso"
 if [[ $suite == install-prepare ]]; then
@@ -393,11 +419,12 @@ elif [[ $suite == install-enroll ]]; then
         "install-enroll-source.sha256=$seed_dir/install-enroll-source.sha256" \
         "install-enroll-seed.sha256=$seed_dir/install-enroll-seed.sha256" \
         "omarchy-privilege-lab-$suite=$seed_dir/omarchy-privilege-lab-$suite"
-elif [[ $suite == install-activate || $suite == install-activate-diagnostic ]]; then
+elif [[ $suite == install-activate || $suite == install-disable || $suite == install-activate-diagnostic ]]; then
     xorriso -as mkisofs -quiet -graft-points -volid cidata -joliet -rock -output "$seed" \
         "meta-data=$seed_dir/meta-data" "user-data=$seed_dir/user-data" \
         "candidate=$seed_dir/candidate" \
         "candidate-manifest.sha256=$seed_dir/candidate-manifest.sha256" \
+        "${install_disable_seed_inputs[@]}" \
         "install-activate-guest.sh=$seed_dir/install-activate-guest.sh" \
         "install-activate-diagnostic-guest.sh=$seed_dir/install-activate-diagnostic-guest.sh" \
         "install-activate-fixture.py=$seed_dir/install-activate-fixture.py" \
@@ -500,7 +527,7 @@ elif [[ $suite == install-enroll ]]; then
         printf 'install-enroll input or seed changed before guest boot; refusing stale proof\n' >&2
         exit 70
     }
-elif [[ $suite == install-activate || $suite == install-activate-diagnostic ]]; then
+elif [[ $suite == install-activate || $suite == install-disable || $suite == install-activate-diagnostic ]]; then
     seed_iso_hash=$(sha256sum "$seed" | awk '{print $1}')
     lab_verify_inputs "$suite" "$repo" "$input_manifest" &&
         lab_verify_seed "$suite" "$seed_dir" "$seed_dir/$suite-seed.sha256" &&
@@ -548,7 +575,7 @@ verify_proof_inputs() {
     elif [[ $suite == install-enroll ]]; then
         lab_verify_inputs "$suite" "$repo" "$input_manifest" || return 1
         lab_verify_seed "$suite" "$seed_dir" "$seed_dir/install-enroll-seed.sha256" || return 1
-    elif [[ $suite == install-activate || $suite == install-activate-diagnostic ]]; then
+    elif [[ $suite == install-activate || $suite == install-disable || $suite == install-activate-diagnostic ]]; then
         lab_verify_inputs "$suite" "$repo" "$input_manifest" || return 1
         lab_verify_seed "$suite" "$seed_dir" "$seed_dir/$suite-seed.sha256" || return 1
     elif [[ $suite == policy ]]; then
@@ -592,6 +619,23 @@ private_qemu_img="$build/tools/qemu-img-11.1.2-1/usr/bin/qemu-img"
 "$private_qemu_img" create -q -f qcow2 -F raw \
     -b "$build/images/privilege-lab-data.raw" "$guest_data_disk"
 boot_proof "$serial"
+if [[ $suite == install-disable ]]; then
+    for marker in \
+        'guest_var_lib_hardlink_probe passed' \
+        'bad_candidate_hash_refused_without_publication passed' \
+        'initial_activation_starts_broker_and_seat passed' \
+        'explicit_disable_closes_services_and_publishes_disabled passed' \
+        'install-disable stage1 passed'; do
+        if [[ $(marker_count "$serial" "$marker") -ne 1 ]]; then
+            printf 'install-disable first boot did not prove required phase: %s\n' "$marker" >&2
+            exit 70
+        fi
+    done
+    reboot_serial="$build/serial/install-disable-after-reboot.log"
+    : >"$reboot_serial"
+    boot_proof "$reboot_serial"
+    cat "$reboot_serial" >>"$serial"
+fi
 if [[ $suite == install-activate-diagnostic ]]; then
     printf 'install-activate-diagnostic completed without acceptance report; inspect %s\n' "$serial" >&2
     exit 71
@@ -734,6 +778,71 @@ elif [[ $suite == install-enroll ]]; then
     printf '{"version":1,"passed":%s,"checks":{%s},"events":[{"phase":"install-enroll","request_id":"install-enroll-v1","outcome":"%s"}],"evidence":{"image_sha256":"%s","guest_source_sha256":"%s","qemu_sha256":"%s","qemu_package_sha256":"%s","polkit_package_sha256":"%s","polkit_package_source_url":"https://archive.archlinux.org/packages/p/polkit/polkit-128-1-x86_64.pkg.tar.zst","polkit_package_signature_status":"verified","polkit_package_signer":"%s","install_enroll_source_manifest_sha256":"%s","install_enroll_seed_manifest_sha256":"%s","install_enroll_seed_iso_sha256":"%s","install_enroll_candidate_manifest_sha256":"%s","install_enroll_fixture_sha256":"%s","install_enroll_plan_sha256":"%s","install_enroll_profile_id_sha256":"%s","install_enroll_profile_manifest_sha256":"%s"}}\n' "$install_passed" "$install_json" "$install_outcome" "$image_hash" "$install_guest_hash" "$qemu_hash" "$qemu_package_hash" "$package_hash" "$package_signer" "$input_hash" "$seed_manifest_hash" "$seed_iso_hash" "$candidate_manifest_hash" "$fixture_hash" "$plan_hash" "$profile_id_hash" "$profile_manifest_hash" >"$build/reports/install-enroll.json"
     if [[ $install_passed != true ]]; then
         printf 'install-enroll proof failed; inspect %s\n' "$serial" >&2
+        exit 70
+    fi
+    exit 0
+elif [[ $suite == install-disable ]]; then
+    lab_verify_inputs "$suite" "$repo" "$input_manifest" &&
+        test "$input_hash" = "$(sha256sum "$input_manifest" | awk '{print $1}')" &&
+        lab_verify_seed "$suite" "$seed_dir" "$seed_dir/install-disable-seed.sha256" &&
+        lab_verify_staged "$suite" "$input_manifest" "$seed_dir" &&
+        test "$seed_iso_hash" = "$(sha256sum "$seed" | awk '{print $1}')" || {
+        printf 'install-disable input or seed changed during proof; report not accepted\n' >&2
+        exit 70
+    }
+    install_guest_hash=$(sha256sum "$lab/install-disable-guest.sh" | awk '{print $1}')
+    fixture_hash=$(sha256sum "$lab/install-activate-fixture.py" | awk '{print $1}')
+    install_checks=(
+        guest_var_lib_hardlink_probe
+        bad_candidate_hash_refused_without_publication
+        initial_activation_starts_broker_and_seat
+        explicit_disable_closes_services_and_publishes_disabled
+        postboot_kernel_boot_id_differs
+        postboot_guard_keeps_disabled_and_services_manual
+        postboot_local_classification_for_uid1000
+        guest_has_no_host_directory_usb_or_network
+    )
+    install_passed=true
+    install_json=''
+    for check in "${install_checks[@]}"; do
+        expected_markers=1
+        if [[ $check == guest_has_no_host_directory_usb_or_network ]]; then
+            expected_markers=2
+        fi
+        value=false
+        if [[ $(marker_count "$serial" "$check passed") -eq $expected_markers ]]; then value=true; fi
+        if [[ $value != true ]]; then install_passed=false; fi
+        if [[ -n $install_json ]]; then install_json+=','; fi
+        install_json+="\"$check\":$value"
+    done
+    for marker in \
+        "install_disable_source_manifest_sha256=$install_guest_hash" \
+        "install_disable_seed_manifest_sha256=$seed_manifest_hash" \
+        "install_disable_candidate_manifest_sha256=$candidate_manifest_hash" \
+        "install_disable_wrapper_manifest_sha256=$wrapper_manifest_hash" \
+        'install-disable stage1 passed'; do
+        if [[ $(marker_count "$serial" "$marker") -ne 1 ]]; then
+            printf 'install-disable guest did not attest expected record: %s\n' "$marker" >&2
+            exit 70
+        fi
+    done
+    plan_hash=$(sed -n 's/.*OMARCHY_PRIVILEGE_LAB install_disable_plan_sha256=\([0-9a-f]\{64\}\).*/\1/p' "$serial")
+    profile_id_hash=$(sed -n 's/.*OMARCHY_PRIVILEGE_LAB install_disable_profile_id_sha256=\([0-9a-f]\{64\}\).*/\1/p' "$serial")
+    profile_manifest_hash=$(sed -n 's/.*OMARCHY_PRIVILEGE_LAB install_disable_profile_manifest_sha256=\([0-9a-f]\{64\}\).*/\1/p' "$serial")
+    for value in "$plan_hash" "$profile_id_hash" "$profile_manifest_hash"; do
+        [[ $value =~ ^[0-9a-f]{64}$ ]] || {
+            printf 'install-disable public evidence is missing or malformed\n' >&2
+            exit 70
+        }
+    done
+    install_outcome=failed
+    if [[ $install_passed == true ]]; then install_outcome=passed; fi
+    cp -- "$input_manifest" "$build/reports/install-disable-inputs.sha256"
+    cp -- "$seed_dir/install-disable-seed.sha256" "$build/reports/install-disable-seed.sha256"
+    chmod 0400 "$build/reports/install-disable-inputs.sha256" "$build/reports/install-disable-seed.sha256"
+    printf '{"version":1,"passed":%s,"checks":{%s},"events":[{"phase":"install-disable","request_id":"install-disable-v1","outcome":"%s"}],"evidence":{"image_sha256":"%s","guest_source_sha256":"%s","qemu_sha256":"%s","qemu_package_sha256":"%s","polkit_package_sha256":"%s","polkit_package_source_url":"https://archive.archlinux.org/packages/p/polkit/polkit-128-1-x86_64.pkg.tar.zst","polkit_package_signature_status":"verified","polkit_package_signer":"%s","install_disable_source_manifest_sha256":"%s","install_disable_seed_manifest_sha256":"%s","install_disable_seed_iso_sha256":"%s","install_disable_candidate_manifest_sha256":"%s","install_disable_wrapper_manifest_sha256":"%s","install_disable_fixture_sha256":"%s","install_disable_plan_sha256":"%s","install_disable_profile_id_sha256":"%s","install_disable_profile_manifest_sha256":"%s"}}\n' "$install_passed" "$install_json" "$install_outcome" "$image_hash" "$install_guest_hash" "$qemu_hash" "$qemu_package_hash" "$package_hash" "$package_signer" "$input_hash" "$seed_manifest_hash" "$seed_iso_hash" "$candidate_manifest_hash" "$wrapper_manifest_hash" "$fixture_hash" "$plan_hash" "$profile_id_hash" "$profile_manifest_hash" >"$build/reports/install-disable.json"
+    if [[ $install_passed != true ]]; then
+        printf 'install-disable proof failed; inspect %s\n' "$serial" >&2
         exit 70
     fi
     exit 0

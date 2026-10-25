@@ -22,6 +22,7 @@ _MAX_DOCUMENT_BYTES: Final = 1_000_000
 _HEX: Final = frozenset("0123456789abcdef")
 _BROKER_UNIT: Final = "omarchy-privilege-broker.service"
 _SEAT_UNIT: Final = "omarchy-privilege-seat.service"
+_BOOT_GUARD_UNIT: Final = "omarchy-privilege-boot-disable.service"
 _POLICY_PREPARER: Final = "/usr/libexec/omarchy-privilege/policy-image-preparer"
 _BROKER_CONTROL: Final = "/usr/libexec/omarchy-privilege/broker-control.py"
 _SYSTEMCTL: Final = "/usr/bin/systemctl"
@@ -46,6 +47,9 @@ class Paths:
     seat: Path = Path("/usr/libexec/omarchy-privilege/privilege-seat-popup-service")
     broker_unit: Path = Path("/usr/lib/systemd/system/omarchy-privilege-broker.service")
     seat_unit: Path = Path("/usr/lib/systemd/system/omarchy-privilege-seat.service")
+    boot_guard_unit: Path = Path(
+        "/usr/lib/systemd/system/omarchy-privilege-boot-disable.service"
+    )
 
     @property
     def installed(self) -> Path:
@@ -128,6 +132,8 @@ class Backend(Protocol):
 
     def write_maintenance(self, path: Path) -> None: ...
 
+    def write_disabled(self, path: Path) -> None: ...
+
     def run(self, argv: Sequence[str]) -> str: ...
 
     def daemon_reload(self) -> None: ...
@@ -137,6 +143,8 @@ class Backend(Protocol):
     def stop(self, unit: str) -> None: ...
 
     def active(self, unit: str) -> bool: ...
+
+    def enable_boot_guard(self) -> None: ...
 
     def broker_status(self) -> BrokerStatus | None: ...
 
@@ -247,7 +255,7 @@ class SystemBackend:
             return False
         return True
 
-    def write_maintenance(self, path: Path) -> None:
+    def _write_mode(self, path: Path, *, disabled: bool) -> None:
         if not _secure_ancestors(path):
             raise LifecycleError("mode parent is unsafe")
         try:
@@ -269,6 +277,7 @@ class SystemBackend:
             )
         except OSError as error:
             raise LifecycleError("mode parent is unavailable") from error
+        contents = b"disabled\n" if disabled else b"maintenance\n"
         temporary = f".{path.name}.{os.getpid()}.{secrets.token_hex(16)}"
         created = False
         try:
@@ -281,7 +290,6 @@ class SystemBackend:
             created = True
             try:
                 os.fchmod(descriptor, 0o644)
-                contents = b"maintenance\n"
                 offset = 0
                 while offset < len(contents):
                     offset += os.write(descriptor, contents[offset:])
@@ -304,6 +312,12 @@ class SystemBackend:
                     active.add_note("temporary mode cleanup failed")
             os.close(parent)
 
+    def write_maintenance(self, path: Path) -> None:
+        self._write_mode(path, disabled=False)
+
+    def write_disabled(self, path: Path) -> None:
+        self._write_mode(path, disabled=True)
+
     def _run(self, argv: Sequence[str]) -> str:
         if not argv:
             raise LifecycleError("fixed command is invalid")
@@ -324,6 +338,8 @@ class SystemBackend:
             (_SYSTEMCTL, "start", _BROKER_UNIT),
             (_SYSTEMCTL, "start", _SEAT_UNIT),
             (_SYSTEMCTL, "stop", _SEAT_UNIT),
+            (_SYSTEMCTL, "enable", _BOOT_GUARD_UNIT),
+            (_SYSTEMCTL, "is-enabled", "--quiet", _BOOT_GUARD_UNIT),
         }
         if command not in allowed:
             raise LifecycleError("command is not approved")
@@ -383,6 +399,10 @@ class SystemBackend:
         except (OSError, subprocess.SubprocessError) as error:
             raise LifecycleError("fixed service status command failed") from error
         return completed.returncode == 0
+
+    def enable_boot_guard(self) -> None:
+        self._run((_SYSTEMCTL, "enable", _BOOT_GUARD_UNIT))
+        self._run((_SYSTEMCTL, "is-enabled", "--quiet", _BOOT_GUARD_UNIT))
 
     def broker_status(self) -> BrokerStatus | None:
         self.secure_regular(Path(_BROKER_CONTROL))
@@ -506,6 +526,7 @@ class Lifecycle:
                 activation.starts_seat and not self.backend.active(_SEAT_UNIT)
             ):
                 raise LifecycleError("manually started privilege service is not active")
+            self.backend.enable_boot_guard()
         except BaseException as error:
             if activation_attempted:
                 self._preserve_primary_after_activation(error)
@@ -531,6 +552,12 @@ class Lifecycle:
         self._enter_native_maintenance(before)
         return jobs
 
+    def disable(self) -> int:
+        """Publish disabled only after the full maintenance settlement succeeds."""
+        jobs = self.maintenance()
+        self.backend.write_disabled(self.paths.mode)
+        return jobs
+
     def _validate_initial_activation(self) -> _Activation:
         for path in (
             self.paths.installed,
@@ -548,6 +575,7 @@ class Lifecycle:
             self.paths.seat,
             self.paths.broker_unit,
             self.paths.seat_unit,
+            self.paths.boot_guard_unit,
         ):
             self.backend.secure_regular(path)
         if self.backend.read(self.paths.installed) != b"installed\n":
@@ -628,16 +656,25 @@ class Lifecycle:
 def main(arguments: Sequence[str] | None = None) -> int:
     """Run one fixed lifecycle transition with no environment or path configuration."""
     parser = argparse.ArgumentParser(prog="omarchy-privilege-lifecycle")
-    parser.add_argument("operation", choices=("initial-activate", "maintenance"))
+    parser.add_argument(
+        "operation", choices=("initial-activate", "maintenance", "disable")
+    )
     parsed = parser.parse_args(arguments)
     lifecycle = Lifecycle(SystemBackend())
     try:
         if parsed.operation == "initial-activate":
             lifecycle.initial_activate()
-        else:
+        elif parsed.operation == "maintenance":
             print(
                 json.dumps(
                     {"active_committed_jobs": lifecycle.maintenance()},
+                    separators=(",", ":"),
+                )
+            )
+        else:
+            print(
+                json.dumps(
+                    {"active_committed_jobs": lifecycle.disable()},
                     separators=(",", ":"),
                 )
             )

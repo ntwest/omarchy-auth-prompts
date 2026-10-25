@@ -15,6 +15,7 @@ class OutcomeStore;
 class KernelPeer;
 class OfflineApprovalVerifier;
 class Broker;
+class VerifiedRuntimeEligibility;
 struct VerifiedOriginPreflight;
 
 // Exact signed POR bytes accompany a V2 challenge to the approval seat. The launcher creates
@@ -209,7 +210,8 @@ class Launcher final {
     // Onward preparation consumes a broker-claimed origin preflight. It never makes a nonce or
     // owner from relay data, and it always creates a ChallengeV2/PAP2 job.
     [[nodiscard]] auto prepare_onward_job(const Invocation &invocation, const Scope &scope,
-                                          const VerifiedOriginPreflight &preflight)
+                                          const VerifiedOriginPreflight &preflight,
+                                          const VerifiedRuntimeEligibility *eligibility)
         -> Result<OwnedJob>;
     // The root broker must present the exact authority, route and requester-broker enrollment
     // used when this launcher was made. Any replacement invalidates pending admission.

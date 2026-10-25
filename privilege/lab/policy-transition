@@ -1,12 +1,23 @@
 #!/bin/bash
 # Guest-only lifecycle adapter for privilege_policy_suite. Its argv is fixed by fexecve.
-set -euo pipefail
+set -Eeuo pipefail
 
 test "$(/usr/bin/id -u)" = 0
 test "$(/usr/bin/cat /sys/class/dmi/id/product_name)" = PrivilegeLab
 test "$(/usr/bin/cat /etc/omarchy-privilege-lab-guest)" = omarchy-privilege-lab-v1
 
 exec >/run/omarchy-privilege-policy-transition.log 2>&1
+
+transition_phase=initial
+
+transition_failure() {
+    local status=$?
+    /usr/bin/printf 'policy_transition_fixture_error phase=%s line=%s status=%s\n' \
+        "$transition_phase" "$1" "$status"
+    exit "$status"
+}
+
+trap 'transition_failure "$LINENO"' ERR
 
 readonly image_root=/run/omarchy-policy-image
 readonly dropin=/run/systemd/system/polkit.service.d/50-omarchy-policy-snapshot.conf
@@ -45,25 +56,41 @@ EOF
 activate() {
     local image=$1 image_digest=$2 verity_digest=$3 profile=$4 owner pid start mount_namespace
     local snapshot_device snapshot_inode boot=$5 generation=$6 current_boot current_generation=0
+    transition_phase=activate_identity
     test "$(/usr/bin/id -u)" = 0
     current_boot=$(/usr/bin/sha256sum /proc/sys/kernel/random/boot_id)
     current_boot=${current_boot%% *}
     if test -e "$profile_epoch"; then read -r current_generation <"$profile_epoch"; fi
+    transition_phase=activate_boot_generation
+    /usr/bin/printf 'policy_transition_activate_binding expected_boot=%s observed_boot=%s expected_generation=%s observed_generation=%s\n' \
+        "$boot" "$current_boot" "$generation" "$current_generation"
     [[ $boot == "$current_boot" && $generation == "$current_generation" ]]
-    [[ $image == /mnt/omarchy-privilege-lab-data/policy.squashfs ]]
+    transition_phase=activate_fixed_image_path
+    case $image in
+        /mnt/omarchy-privilege-lab-data/policy.squashfs|/var/lib/omarchy-privilege/policy/profile.squashfs) ;;
+        *) return 1 ;;
+    esac
+    transition_phase=activate_digest_shape
+    /usr/bin/printf 'policy_transition_activate_digests image_sha256=%s verity_sha256=%s profile_sha512=%s\n' \
+        "$image_digest" "$verity_digest" "$profile"
     [[ $image_digest =~ ^[0-9a-f]{64}$ && $verity_digest =~ ^[0-9a-f]{64}$ && $profile =~ ^[0-9a-f]{128}$ ]]
+    transition_phase=activate_runtime_setup
     /usr/bin/install --directory --mode 0700 "$image_root" /run/omarchy-privilege /var/lib/omarchy-privilege
     touch "$auth_lock"
     /usr/bin/chmod 0600 "$auth_lock"
     /usr/bin/mountpoint -q "$image_root" || /usr/bin/mount -o ro,loop "$image" "$image_root"
+    transition_phase=activate_snapshot_dropin
     write_snapshot_dropin
+    transition_phase=activate_polkit_restart
     /usr/bin/systemctl daemon-reload
     /usr/bin/systemctl restart polkit.service
+    transition_phase=activate_authority_values
     read -r owner pid start mount_namespace < <(authority_values)
+    transition_phase=activate_snapshot_identity
     snapshot_device=$(/usr/bin/stat --format='%d' "$image")
     snapshot_inode=$(/usr/bin/stat --format='%i' "$image")
     [[ $snapshot_device =~ ^[1-9][0-9]*$ && $snapshot_inode =~ ^[1-9][0-9]*$ ]]
-    /usr/bin/printf 'version=1\nprofile=%s\npid=%s\nstart=%s\nmount_namespace=%s\nbus_owner=%s\nsnapshot_sha256=%s\nsnapshot_verity_sha256=%s\nsnapshot_device=%s\nsnapshot_inode=%s\npolkit_package=128-1\nauthority_executable=/usr/lib/polkit-1/polkitd\nsnapshot_image=/mnt/omarchy-privilege-lab-data/policy.squashfs\nboot_sha256=%s\ngeneration=%s\n' "$profile" "$pid" "$start" "$mount_namespace" "$owner" "$image_digest" "$verity_digest" "$snapshot_device" "$snapshot_inode" "$boot" "$generation" >"$instance"
+    /usr/bin/printf 'version=1\nprofile=%s\npid=%s\nstart=%s\nmount_namespace=%s\nbus_owner=%s\nsnapshot_sha256=%s\nsnapshot_verity_sha256=%s\nsnapshot_device=%s\nsnapshot_inode=%s\npolkit_package=128-1\nauthority_executable=/usr/lib/polkit-1/polkitd\nsnapshot_image=%s\nboot_sha256=%s\ngeneration=%s\n' "$profile" "$pid" "$start" "$mount_namespace" "$owner" "$image_digest" "$verity_digest" "$snapshot_device" "$snapshot_inode" "$image" "$boot" "$generation" >"$instance"
     /usr/bin/chmod 0600 "$instance"
     /usr/bin/printf 'enabled\n' >"$mode"
     /usr/bin/chmod 0600 "$mode"

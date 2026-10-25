@@ -870,9 +870,10 @@ authority() {
     local lifecycle_phase=${2:-false} policy_result
     local data_device data_mount=/mnt/omarchy-privilege-lab-data
     local snapshot_root=/mnt/omarchy-privilege-lab-data/authority-root
-    local image=/mnt/omarchy-privilege-lab-data/policy.squashfs
-    local enrollment=/etc/omarchy-privilege/authority-enrollment-v1
-    local review=/etc/omarchy-privilege/authority-review-v1
+    local image=/var/lib/omarchy-privilege/policy/profile.squashfs
+    local enrollment=/var/lib/omarchy-privilege/policy/policy.enrollment
+    local review=/var/lib/omarchy-privilege/policy/policy.review
+    local manifest=/var/lib/omarchy-privilege/policy/profile-manifest.json
     local administrator_enrollment=/etc/omarchy-privilege/administrator-enrollment-v1
     local directory target relative symlink target_path source_digest review_digest listener_pid native_status marker_file marker_suite requester_origin_marker requester_origin_reader requester_origin_contents requester_origin_status
     local public_blob=/var/lib/omarchy-privilege-lab/crypto/public-key.blob
@@ -882,6 +883,7 @@ authority() {
     # Remote broker policy requires a positive generation. The root enrollment phase creates
     # this file before capturing the first profile; the disposable guest does the same.
     install --directory --owner root --group root --mode 0700 /var/lib/omarchy-privilege
+    install --directory --owner root --group root --mode 0700 /var/lib/omarchy-privilege/policy
     if [[ ! -e /var/lib/omarchy-privilege/profile-epoch ]]; then
         printf '1\n' >/var/lib/omarchy-privilege/profile-epoch
         chmod 0600 /var/lib/omarchy-privilege/profile-epoch
@@ -992,7 +994,7 @@ EOF
     fi
     if [[ $one_request == true ]]; then authority_one_phase verity_enabled; fi
     install --directory --mode 0700 /etc/omarchy-privilege
-    printf 'reviewed disposable authority profile\n' >"$review"
+    : >"$review"
     chmod 0600 "$review"
     : >"$enrollment"
     chmod 0600 "$enrollment"
@@ -1008,10 +1010,19 @@ EOF
         return 1
     fi
     source_digest=$(printf '%s\n' "$measure_output" | sed -n 's/^source_tree_sha256=\([0-9a-f]\{64\}\)$/\1/p')
+    printf '{"version":1,"inventory_sha256":"0000000000000000000000000000000000000000000000000000000000000000","source_tree_sha256":"%s","complete_dependency_review":true,"no_retained_authorization":true,"reviewed_mappings":[{"executable_path":"/usr/local/libexec/privilege_authority_suite","action_id":"org.freedesktop.policykit.exec","argv1":"/usr/local/libexec/privilege_authority_suite"}]}\n' "$source_digest" >"$review"
     review_digest=$(sha256sum "$review" | awk '{print $1}')
     [[ $source_digest =~ ^[0-9a-f]{64}$ && $review_digest =~ ^[0-9a-f]{64}$ ]]
     if [[ $one_request == true ]]; then authority_one_phase profile_measured; fi
-    printf 'version=1\nsource_tree_sha256=%s\nreview_evidence_sha256=%s\nmapping=/usr/local/libexec/privilege_authority_suite|org.freedesktop.policykit.exec|observe-command\n' "$source_digest" "$review_digest" >"$enrollment"
+    printf 'version=1\nsource_tree_sha256=%s\nreview_evidence_sha256=%s\nmapping=/usr/local/libexec/privilege_authority_suite|org.freedesktop.policykit.exec|/usr/local/libexec/privilege_authority_suite\n' "$source_digest" "$review_digest" >"$enrollment"
+    local capture_output profile_id image_digest verity_digest
+    capture_output=$(/usr/local/libexec/privilege_policy_suite capture "$image" "$enrollment" "$review")
+    profile_id=$(printf '%s\n' "$capture_output" | sed -n 's/.* profile_sha256=\([0-9a-f]\{128\}\)$/\1/p')
+    image_digest=$(printf '%s\n' "$capture_output" | sed -n 's/.* image_sha256=\([0-9a-f]\{64\}\) .*/\1/p')
+    verity_digest=$(printf '%s\n' "$capture_output" | sed -n 's/.* verity_sha256=\([0-9a-f]\{64\}\) .*/\1/p')
+    [[ $profile_id =~ ^[0-9a-f]{128}$ && $image_digest =~ ^[0-9a-f]{64}$ && $verity_digest =~ ^[0-9a-f]{64}$ ]]
+    printf '{"inventory_sha256":"0000000000000000000000000000000000000000000000000000000000000000","profile":{"image_sha256":"%s","profile":"verified","profile_id":"%s","source_tree_sha256":"%s","verity_sha256":"%s"},"review_sha256":"%s","source_tree_sha256":"%s","state":"pending-activation"}\n' "$image_digest" "$profile_id" "$source_digest" "$verity_digest" "$review_digest" "$source_digest" >"$manifest"
+    chmod 0600 "$manifest"
     printf 'version=1\nuid=0\nuid=1000\n' >"$administrator_enrollment"
     chmod 0600 "$administrator_enrollment"
     rm -f -- /run/omarchy-privilege-broker/broker.sock
@@ -1108,6 +1119,8 @@ PY
         else
             tail -n 50 /run/omarchy-privilege-lab/authority.log >&2
             tail -n 50 /run/omarchy-privilege-lab/authority.log >/dev/ttyS0
+            tail -n 50 /run/omarchy-privilege-policy-transition.log >&2
+            tail -n 50 /run/omarchy-privilege-policy-transition.log >/dev/ttyS0
         fi
         if [[ $lifecycle_phase == lifecycle-* ]]; then lifecycle_polkit_start_diagnostics; fi
         kill "$listener_pid" || true

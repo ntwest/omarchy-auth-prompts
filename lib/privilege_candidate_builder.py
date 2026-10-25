@@ -146,7 +146,7 @@ def _source_path(
         return source_root / "privilege/packaging/policy-transition"
     if path == "packaging/privilege-policy-maintenance.hook":
         return source_root / "privilege/packaging/privilege-policy-maintenance.hook"
-    if role in {"root_broker_unit", "root_seat_unit"}:
+    if role in {"root_broker_unit", "root_seat_unit", "root_boot_guard_unit"}:
         return source_root / "privilege/packaging" / Path(path).name
     if role in {"privilege_card", "privilege_card_model"}:
         return source_root / "ssh-askpass/plugin" / Path(path).name

@@ -9,6 +9,7 @@
 #include "maintenance_wire.hpp"
 #include "origin_preflight.hpp"
 #include "outcomes.hpp"
+#include "policy_image.hpp"
 #include "requester_origin_proof.hpp"
 #include "requester_proof_wire.hpp"
 #include "requester_status_proof.hpp"
@@ -39,6 +40,7 @@
 #include <exception>
 #include <expected>
 #include <filesystem>
+#include <iostream>
 #include <map>
 #include <memory>
 #include <optional>
@@ -1407,6 +1409,7 @@ struct BrokerStatusServer::Impl final {
     std::unique_ptr<Broker> broker;
     std::unique_ptr<RootPolicy> policy;
     std::unique_ptr<AuthorityInstance> authority;
+    std::unique_ptr<VerifiedRuntimeEligibility> eligibility;
     // The requester service borrows its policy source, signer, and submission store. These
     // declarations ensure it is destroyed before every borrowed root-owned dependency.
     std::unique_ptr<RequesterSubmissionStore> requester_submissions;
@@ -1490,8 +1493,14 @@ auto BrokerStatusServer::create_with_routes(const BrokerSocketEndpoint &endpoint
     if (!current_policy.has_value() || !same_policy(policy, *current_policy)) {
         return std::unexpected{Error::denied};
     }
+    auto eligibility = VerifiedRuntimeEligibility::capture_active(authority);
+    if (!eligibility.has_value()) {
+        return std::unexpected{eligibility.error()};
+    }
     auto outcomes = OutcomeStore::open(paths.outcomes);
     if (!outcomes.has_value()) {
+        std::cerr << "broker startup stage=outcomes error=" << static_cast<int>(outcomes.error())
+                  << '\n';
         return std::unexpected{outcomes.error()};
     }
     auto broker = Broker::create(policy);
@@ -1504,6 +1513,8 @@ auto BrokerStatusServer::create_with_routes(const BrokerSocketEndpoint &endpoint
         auto launcher = Launcher::create(authority, enrollment.route, enrollment.requester_broker,
                                          **outcomes, paths.administrator_enrollment);
         if (!launcher.has_value()) {
+            std::cerr << "broker startup stage=launcher error="
+                      << static_cast<int>(launcher.error()) << '\n';
             return std::unexpected{launcher.error()};
         }
         launchers.push_back(std::move(*launcher));
@@ -1516,6 +1527,8 @@ auto BrokerStatusServer::create_with_routes(const BrokerSocketEndpoint &endpoint
                                                  .signing_key = paths.status_signing_key,
                                              });
         if (!runtime.has_value()) {
+            std::cerr << "broker startup stage=status-runtime error="
+                      << static_cast<int>(runtime.error()) << '\n';
             return std::unexpected{runtime.error()};
         }
         status_runtime = std::move(*runtime);
@@ -1525,17 +1538,23 @@ auto BrokerStatusServer::create_with_routes(const BrokerSocketEndpoint &endpoint
         auto crypto =
             StatusHelperCrypto::create({.signing_key = paths.target_challenge_signing_key});
         if (!crypto.has_value()) {
+            std::cerr << "broker startup stage=target-crypto error="
+                      << static_cast<int>(crypto.error()) << '\n';
             return std::unexpected{crypto.error()};
         }
         target_result_crypto = std::move(*crypto);
     }
     auto server = create(endpoint);
     if (!server.has_value()) {
+        std::cerr << "broker startup stage=socket error=" << static_cast<int>(server.error())
+                  << '\n';
         return std::unexpected{server.error()};
     }
     (*server)->impl_->broker = std::move(*broker);
     (*server)->impl_->policy = std::make_unique<RootPolicy>(std::move(policy));
     (*server)->impl_->authority = std::make_unique<AuthorityInstance>(std::move(authority));
+    (*server)->impl_->eligibility =
+        std::make_unique<VerifiedRuntimeEligibility>(std::move(*eligibility));
     (*server)->impl_->outcomes = std::move(*outcomes);
     (*server)->impl_->target_result_crypto = std::move(target_result_crypto);
     (*server)->impl_->status_runtime = std::move(status_runtime);
@@ -1543,10 +1562,15 @@ auto BrokerStatusServer::create_with_routes(const BrokerSocketEndpoint &endpoint
     (*server)->impl_->policy_path = std::move(paths.policy);
     (*server)->impl_->target_challenge_signing_key = std::move(paths.target_challenge_signing_key);
     const auto origin_configured = (*server)->impl_->configure_requester_origin_proof(paths);
-    const auto status_configured = origin_configured.has_value()
-                                       ? (*server)->impl_->configure_requester_status_proof(paths)
-                                       : Result<void>{std::unexpected{origin_configured.error()}};
+    if (!origin_configured.has_value()) {
+        std::cerr << "broker startup stage=origin-config error="
+                  << static_cast<int>(origin_configured.error()) << '\n';
+        return std::unexpected{origin_configured.error()};
+    }
+    const auto status_configured = (*server)->impl_->configure_requester_status_proof(paths);
     if (!status_configured.has_value()) {
+        std::cerr << "broker startup stage=status-config error="
+                  << static_cast<int>(status_configured.error()) << '\n';
         return std::unexpected{status_configured.error()};
     }
     return server;
@@ -1565,6 +1589,14 @@ auto BrokerStatusServer::create_with_status_runtime_for_test(
     }
     (*server)->impl_->status_runtime = std::move(runtime);
     return server;
+}
+
+auto BrokerStatusServer::reviewed_invocation_is_eligible_for_test(
+    const ProfileManifest &manifest, const AuthorityInstance &authority,
+    const Invocation &invocation) -> Result<bool> {
+    const auto eligibility = VerifiedRuntimeEligibility::bind_captured_profile(manifest, authority);
+    return eligibility.has_value() ? Result<bool>{eligibility->allows(invocation)}
+                                   : Result<bool>{false};
 }
 #endif
 
@@ -1768,12 +1800,14 @@ auto BrokerStatusServer::prepare_onward_internal(KernelPeer &peer, const Invocat
     -> Result<PreparedOnwardChallenge> {
     if (impl_->admission_closed || impl_->broker == nullptr || impl_->policy == nullptr ||
         impl_->authority == nullptr || impl_->outcomes == nullptr ||
-        impl_->target_challenge_signing_key.empty()) {
+        impl_->eligibility == nullptr || impl_->target_challenge_signing_key.empty()) {
         return std::unexpected{Error::denied};
     }
     const auto current_policy = RootPolicy::load_root_owned(impl_->policy_path);
     if (!current_policy.has_value() || !same_policy(*impl_->policy, *current_policy) ||
-        !verify_instance(*impl_->authority).has_value()) {
+        !verify_instance(*impl_->authority).has_value() ||
+        !impl_->eligibility->matches(*impl_->authority) ||
+        !impl_->eligibility->allows(invocation)) {
         return std::unexpected{Error::denied};
     }
     auto bindings = impl_->bindings();
@@ -1812,7 +1846,7 @@ auto BrokerStatusServer::prepare_onward_internal(KernelPeer &peer, const Invocat
             .attestation = attestation,
             .private_key = impl_->target_challenge_signing_key,
         },
-        *impl_->authority, *bindings, binder);
+        *impl_->authority, *bindings, impl_->eligibility.get(), binder);
     if (!prepared.has_value()) {
         return impl_->fail_onward_prepare(operations, controller, scope->route_id,
                                           scope->request_id, prepared.error());

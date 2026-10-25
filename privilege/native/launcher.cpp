@@ -3,6 +3,7 @@
 #include "authority_instance.hpp"
 #include "origin_preflight.hpp"
 #include "outcomes.hpp"
+#include "policy_image.hpp"
 #include "polkit_agent.hpp"
 #include "protocol.hpp"
 #include "scope.hpp"
@@ -1238,7 +1239,9 @@ auto Launcher::prepare_job(const Invocation &invocation, const Scope &scope,
 }
 
 auto Launcher::prepare_onward_job(const Invocation &invocation, const Scope &scope,
-                                  const VerifiedOriginPreflight &preflight) -> Result<OwnedJob> {
+                                  const VerifiedOriginPreflight &preflight,
+                                  const VerifiedRuntimeEligibility *const eligibility)
+    -> Result<OwnedJob> {
     std::scoped_lock const guard{impl_->mutex};
     const auto now = std::chrono::steady_clock::now();
     const auto deadline = derive_target_deadline(now, scope.deadline, impl_->route_deadline,
@@ -1248,9 +1251,11 @@ auto Launcher::prepare_onward_job(const Invocation &invocation, const Scope &sco
     const auto &attestation = preflight.attestation();
     const auto recomputed_origin_binding =
         origin_proof_binding_digest(preflight.origin_record(), attestation.signature);
-    if (::geteuid() != 0 || !one_thread_only() || !deadline.has_value() ||
-        !invocation_hash.has_value() || scope.route_id.value != impl_->route.id.value ||
-        scope.state != ScopeState::active || scope.launcher.uid != managed_requester_uid ||
+    if (eligibility == nullptr || !eligibility->matches(impl_->instance) ||
+        !eligibility->allows(invocation) || ::geteuid() != 0 || !one_thread_only() ||
+        !deadline.has_value() || !invocation_hash.has_value() ||
+        scope.route_id.value != impl_->route.id.value || scope.state != ScopeState::active ||
+        scope.launcher.uid != managed_requester_uid ||
         origin.route_id.value != impl_->route.id.value ||
         origin.target_boot_identity.value != impl_->instance.broker_boot_identity.value ||
         origin.policy_generation != impl_->route.policy_generation ||

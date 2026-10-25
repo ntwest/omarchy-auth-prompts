@@ -2,6 +2,7 @@
 #include "broker_server.hpp"
 #include "broker_wire.hpp"
 #include "maintenance_wire.hpp"
+#include "policy_image.hpp"
 #include "protocol.hpp"
 #include "requester_proof_wire.hpp"
 #include "requester_status_proof_wire.hpp"
@@ -57,6 +58,14 @@ class BrokerStatusServerTestAccess final {
         -> Result<std::unique_ptr<BrokerStatusServer>> {
         return BrokerStatusServer::create_with_status_runtime_for_test(endpoint,
                                                                        std::move(runtime));
+    }
+
+    [[nodiscard]] static auto reviewed_invocation_is_eligible(const ProfileManifest &manifest,
+                                                              const AuthorityInstance &authority,
+                                                              const Invocation &invocation)
+        -> Result<bool> {
+        return BrokerStatusServer::reviewed_invocation_is_eligible_for_test(manifest, authority,
+                                                                            invocation);
     }
 };
 
@@ -2064,6 +2073,110 @@ target_admission_probe_refused_without_root_services(privilege::BrokerStatusServ
                  "a nonroot maintenance frame is denied without latching admission");
 }
 
+[[nodiscard]] auto reviewed_profile_mapping_allows_only_the_exact_program() -> bool {
+    const privilege::ProfileManifest manifest{
+        .id = {.value = privilege::Bytes(64U, std::byte{0x11})},
+        .source_directories = {std::filesystem::path{"/etc/polkit-1/actions"}},
+        .compiled_action_directory = "/usr/share/polkit-1/actions",
+        .compiled_rules_directory = "/usr/share/polkit-1/rules.d",
+        .source_build_path = "/usr/lib/polkit-1/polkitd",
+        .image_path = "/var/lib/omarchy-privilege/policy/profile.squashfs",
+        .enrollment_path = "/var/lib/omarchy-privilege/policy/policy.enrollment",
+        .review_evidence_path = "/var/lib/omarchy-privilege/policy/policy.review",
+        .source_tree_digest = privilege::Bytes{std::byte{0x33}},
+        .image_digest = privilege::Bytes{std::byte{0x44}},
+        .verity_digest = privilege::Bytes{std::byte{0x55}},
+        .reviewed_non_retention_evidence = privilege::Bytes{std::byte{0x66}},
+        .mappings =
+            {
+                {
+                    .executable_path = "/usr/bin/true",
+                    .action_id = "org.freedesktop.policykit.exec",
+                    .argv1 = "/usr/bin/true",
+                    .reviewed = true,
+                },
+            },
+        .capture_epoch = 7U,
+        .capture_boot_identity = {.value = privilege::Bytes(32U, std::byte{0x22})},
+    };
+    const privilege::AuthorityInstance authority{
+        .profile = manifest.id,
+        .broker_boot_identity = manifest.capture_boot_identity,
+        .policy_generation = manifest.capture_epoch,
+        .authority_process = {.uid = 0U, .pid = 1, .start_identity = 1U},
+        .mount_namespace = 1U,
+        .system_bus_owner = privilege::Bytes{std::byte{0x77}},
+        .policy_snapshot_digest = privilege::Bytes{std::byte{0x88}},
+        .policy_snapshot_verity_digest = privilege::Bytes{std::byte{0x99}},
+        .policy_snapshot_device = 1U,
+        .policy_snapshot_inode = 1U,
+    };
+    const privilege::Invocation reviewed{
+        .argv = {bytes("/usr/bin/true")},
+        .executable =
+            {
+                .path = bytes("/usr/bin/true"),
+                .file_identity = privilege::Bytes{std::byte{0xaa}},
+            },
+        .working_directory = bytes("/"),
+        .environment_policy = {.digest = privilege::Bytes{std::byte{0xbb}}},
+        .stdin_policy = privilege::StdinPolicy::closed,
+        .output_recipient =
+            {
+                .machine = {.pinned_key = privilege::Bytes{std::byte{0xcc}}},
+                .uid = 0U,
+            },
+    };
+    privilege::Invocation unreviewed = reviewed;
+    unreviewed.argv.front() = bytes("/usr/bin/id");
+    unreviewed.executable.path = bytes("/usr/bin/id");
+
+    const auto allowed = privilege::BrokerStatusServerTestAccess::reviewed_invocation_is_eligible(
+        manifest, authority, reviewed);
+    const auto denied = privilege::BrokerStatusServerTestAccess::reviewed_invocation_is_eligible(
+        manifest, authority, unreviewed);
+
+    auto custom_action = manifest;
+    custom_action.mappings.front().action_id = "org.omarchy.privilege.custom";
+    const auto custom_denied =
+        privilege::BrokerStatusServerTestAccess::reviewed_invocation_is_eligible(
+            custom_action, authority, reviewed);
+
+    auto ambiguous = manifest;
+    ambiguous.mappings.push_back(ambiguous.mappings.front());
+    const auto ambiguous_denied =
+        privilege::BrokerStatusServerTestAccess::reviewed_invocation_is_eligible(
+            ambiguous, authority, reviewed);
+
+    auto wrong_boot = authority;
+    wrong_boot.broker_boot_identity.value.front() ^= std::byte{0x01};
+    const auto boot_binding_denied =
+        privilege::BrokerStatusServerTestAccess::reviewed_invocation_is_eligible(
+            manifest, wrong_boot, reviewed);
+    auto wrong_profile = authority;
+    wrong_profile.profile.value.front() ^= std::byte{0x01};
+    const auto profile_binding_denied =
+        privilege::BrokerStatusServerTestAccess::reviewed_invocation_is_eligible(
+            manifest, wrong_profile, reviewed);
+    auto wrong_generation = authority;
+    ++wrong_generation.policy_generation;
+    const auto generation_binding_denied =
+        privilege::BrokerStatusServerTestAccess::reviewed_invocation_is_eligible(
+            manifest, wrong_generation, reviewed);
+    auto empty = manifest;
+    empty.mappings.clear();
+    const auto empty_denied =
+        privilege::BrokerStatusServerTestAccess::reviewed_invocation_is_eligible(empty, authority,
+                                                                                 reviewed);
+    return check(allowed.has_value() && *allowed && denied.has_value() && !*denied &&
+                     custom_denied.has_value() && !*custom_denied && ambiguous_denied.has_value() &&
+                     !*ambiguous_denied && boot_binding_denied.has_value() &&
+                     !*boot_binding_denied && profile_binding_denied.has_value() &&
+                     !*profile_binding_denied && generation_binding_denied.has_value() &&
+                     !*generation_binding_denied && empty_denied.has_value() && !*empty_denied,
+                 "a captured reviewed profile admits only its exact generic execution mapping");
+}
+
 } // namespace
 
 auto main() -> int {
@@ -2095,6 +2208,7 @@ auto main() -> int {
         bounded_accept_does_not_wait_for_an_absent_client() &&
         unread_client_cannot_block_response() &&
         maintenance_status_latches_admission_before_empty_cleanup() &&
-        maintenance_wire_refuses_nonroot_without_latching();
+        maintenance_wire_refuses_nonroot_without_latching() &&
+        reviewed_profile_mapping_allows_only_the_exact_program();
     return passed ? 0 : 1;
 }

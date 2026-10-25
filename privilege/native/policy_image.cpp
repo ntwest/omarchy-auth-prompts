@@ -1,4 +1,6 @@
 #include "policy_image.hpp"
+
+#include "authority_instance.hpp"
 #include "types.hpp"
 #include <algorithm>
 #include <array>
@@ -8,6 +10,8 @@
 #include <expected>
 #include <fcntl.h>
 #include <filesystem>
+#include <initializer_list>
+#include <iostream>
 #include <limits>
 #include <linux/fsverity.h>
 #include <string>
@@ -17,6 +21,7 @@
 #include <system_error>
 #include <unistd.h>
 #include <utility>
+#include <variant>
 #include <vector>
 
 namespace omarchy::privilege {
@@ -34,6 +39,18 @@ constexpr std::array<std::string_view, policy_source_directory_count> expected_s
 };
 
 constexpr char profile_epoch_path[] = "/var/lib/omarchy-privilege/profile-epoch";
+constexpr char runtime_profile_image_path[]{
+    "/var/lib/omarchy-privilege/policy/profile.squashfs",
+};
+constexpr char runtime_profile_enrollment_path[]{
+    "/var/lib/omarchy-privilege/policy/policy.enrollment",
+};
+constexpr char runtime_profile_review_path[]{
+    "/var/lib/omarchy-privilege/policy/policy.review",
+};
+constexpr char runtime_profile_manifest_path[]{
+    "/var/lib/omarchy-privilege/policy/profile-manifest.json",
+};
 
 constexpr std::array<std::string_view, 7> unsupported_rule_tokens{
     "_KEEP", "polkit.spawn", "polkit.spawnSync", "require(", "load(", "eval(", "readFile(",
@@ -230,7 +247,9 @@ struct Enrollment final {
     std::vector<ExecutableActionMapping> mappings;
 };
 
-auto read_regular_file(const std::filesystem::path &path, const bool root_owned) -> Result<Bytes> {
+auto read_regular_file(const std::filesystem::path &path, const bool root_owned,
+                       const std::size_t maximum_bytes = std::numeric_limits<std::size_t>::max())
+    -> Result<Bytes> {
     struct stat metadata{};
     if (::lstat(path.c_str(), &metadata) != 0 || !S_ISREG(metadata.st_mode) ||
         (root_owned && !secure_root_ancestors(path))) {
@@ -264,6 +283,10 @@ auto read_regular_file(const std::filesystem::path &path, const bool root_owned)
             break;
         }
         const auto byte_count = static_cast<std::size_t>(count);
+        if (byte_count > maximum_bytes - result.size()) {
+            (void)::close(descriptor);
+            return std::unexpected{Error::denied};
+        }
         result.reserve(result.size() + byte_count);
         for (std::size_t index = 0U; index < byte_count; ++index) {
             result.push_back(static_cast<std::byte>(buffer[index]));
@@ -285,12 +308,12 @@ auto hex_value(const char value) -> unsigned char {
     return 0xffU;
 }
 
-auto decode_digest(const std::string_view value) -> Result<Bytes> {
-    if (value.size() != 64U) {
+auto decode_hex(const std::string_view value, const std::size_t expected_bytes) -> Result<Bytes> {
+    if (value.size() != expected_bytes * 2U) {
         return std::unexpected{Error::invalid_input};
     }
     Bytes result;
-    result.reserve(32U);
+    result.reserve(expected_bytes);
     for (std::size_t index = 0U; index < value.size(); index += 2U) {
         const unsigned char high = hex_value(value[index]);
         const unsigned char low = hex_value(value[index + 1U]);
@@ -303,6 +326,8 @@ auto decode_digest(const std::string_view value) -> Result<Bytes> {
     }
     return result;
 }
+
+auto decode_digest(const std::string_view value) -> Result<Bytes> { return decode_hex(value, 32U); }
 
 auto parse_mapping(const std::string_view value) -> Result<ExecutableActionMapping> {
     const std::size_t first = value.find('|');
@@ -385,6 +410,510 @@ auto parse_enrollment(const Bytes &contents) -> Result<Enrollment> {
         return std::unexpected{Error::unsupported_operation};
     }
     return enrollment;
+}
+
+struct RuntimeJsonValue;
+using RuntimeJsonArray = std::vector<RuntimeJsonValue>;
+using RuntimeJsonObject = std::vector<std::pair<std::string, RuntimeJsonValue>>;
+
+struct RuntimeJsonValue final {
+    std::variant<std::string, std::uint64_t, bool, RuntimeJsonArray, RuntimeJsonObject> value;
+};
+
+class RuntimeJsonParser final {
+  public:
+    explicit RuntimeJsonParser(const ByteView input) : input_{input} {}
+
+    [[nodiscard]] auto parse() -> Result<RuntimeJsonValue> {
+        skip_space();
+        auto value = parse_value();
+        skip_space();
+        if (!value.has_value() || position_ != input_.size()) {
+            return std::unexpected{Error::invalid_input};
+        }
+        return value;
+    }
+
+  private:
+    [[nodiscard]] auto peek() const noexcept -> char {
+        return position_ < input_.size()
+                   ? static_cast<char>(std::to_integer<unsigned char>(input_[position_]))
+                   : '\0';
+    }
+
+    auto skip_space() noexcept -> void {
+        while (position_ < input_.size() &&
+               (peek() == ' ' || peek() == '\n' || peek() == '\r' || peek() == '\t')) {
+            ++position_;
+        }
+    }
+
+    [[nodiscard]] auto consume(const char expected) noexcept -> bool {
+        if (peek() != expected) {
+            return false;
+        }
+        ++position_;
+        return true;
+    }
+
+    [[nodiscard]] auto consume_literal(const std::string_view expected) noexcept -> bool {
+        if (input_.size() - position_ < expected.size()) {
+            return false;
+        }
+        for (std::size_t index{}; index < expected.size(); ++index) {
+            if (static_cast<char>(std::to_integer<unsigned char>(input_[position_ + index])) !=
+                expected[index]) {
+                return false;
+            }
+        }
+        position_ += expected.size();
+        return true;
+    }
+
+    [[nodiscard]] auto parse_string() -> Result<std::string> {
+        if (!consume('"')) {
+            return std::unexpected{Error::invalid_input};
+        }
+        std::string value;
+        while (position_ < input_.size()) {
+            const char character = peek();
+            ++position_;
+            if (character == '"') {
+                return value;
+            }
+            if (character == '\\' || static_cast<unsigned char>(character) < 0x20U) {
+                return std::unexpected{Error::invalid_input};
+            }
+            if (value.size() == maximum_string_bytes) {
+                return std::unexpected{Error::invalid_input};
+            }
+            value.push_back(character);
+        }
+        return std::unexpected{Error::invalid_input};
+    }
+
+    [[nodiscard]] auto parse_number() -> Result<std::uint64_t> {
+        std::uint64_t result{};
+        const std::size_t start = position_;
+        if (peek() == '0') {
+            ++position_;
+            return peek() >= '0' && peek() <= '9'
+                       ? Result<std::uint64_t>{std::unexpected{Error::invalid_input}}
+                       : Result<std::uint64_t>{result};
+        }
+        while (peek() >= '0' && peek() <= '9') {
+            const auto digit = static_cast<std::uint64_t>(peek() - '0');
+            if (result > (std::numeric_limits<std::uint64_t>::max() - digit) / 10U) {
+                return std::unexpected{Error::invalid_input};
+            }
+            result = result * 10U + digit;
+            ++position_;
+        }
+        return position_ == start ? Result<std::uint64_t>{std::unexpected{Error::invalid_input}}
+                                  : Result<std::uint64_t>{result};
+    }
+
+    [[nodiscard]] auto parse_array() -> Result<RuntimeJsonValue> {
+        if (!consume('[')) {
+            return std::unexpected{Error::invalid_input};
+        }
+        if (depth_ == maximum_depth) {
+            return std::unexpected{Error::invalid_input};
+        }
+        ++depth_;
+        RuntimeJsonArray values;
+        skip_space();
+        if (consume(']')) {
+            --depth_;
+            return RuntimeJsonValue{.value = std::move(values)};
+        }
+        for (;;) {
+            skip_space();
+            auto item = parse_value();
+            if (!item.has_value()) {
+                --depth_;
+                return std::unexpected{item.error()};
+            }
+            if (values.size() == maximum_collection_members) {
+                --depth_;
+                return std::unexpected{Error::invalid_input};
+            }
+            values.push_back(std::move(*item));
+            skip_space();
+            if (consume(']')) {
+                --depth_;
+                return RuntimeJsonValue{.value = std::move(values)};
+            }
+            if (!consume(',')) {
+                --depth_;
+                return std::unexpected{Error::invalid_input};
+            }
+        }
+    }
+
+    [[nodiscard]] auto parse_object() -> Result<RuntimeJsonValue> {
+        if (!consume('{')) {
+            return std::unexpected{Error::invalid_input};
+        }
+        if (depth_ == maximum_depth) {
+            return std::unexpected{Error::invalid_input};
+        }
+        ++depth_;
+        RuntimeJsonObject members;
+        skip_space();
+        if (consume('}')) {
+            --depth_;
+            return RuntimeJsonValue{.value = std::move(members)};
+        }
+        for (;;) {
+            skip_space();
+            auto key = parse_string();
+            skip_space();
+            if (!key.has_value() || !consume(':')) {
+                --depth_;
+                return std::unexpected{Error::invalid_input};
+            }
+            skip_space();
+            auto value = parse_value();
+            if (!value.has_value()) {
+                --depth_;
+                return std::unexpected{value.error()};
+            }
+            if (members.size() == maximum_collection_members ||
+                std::ranges::any_of(members,
+                                    [&key](const auto &member) { return member.first == *key; })) {
+                --depth_;
+                return std::unexpected{Error::invalid_input};
+            }
+            members.emplace_back(std::move(*key), std::move(*value));
+            skip_space();
+            if (consume('}')) {
+                --depth_;
+                return RuntimeJsonValue{.value = std::move(members)};
+            }
+            if (!consume(',')) {
+                --depth_;
+                return std::unexpected{Error::invalid_input};
+            }
+        }
+    }
+
+    [[nodiscard]] auto parse_value() -> Result<RuntimeJsonValue> {
+        switch (peek()) {
+        case '"': {
+            auto value = parse_string();
+            return value.has_value()
+                       ? Result<RuntimeJsonValue>{RuntimeJsonValue{.value = std::move(*value)}}
+                       : Result<RuntimeJsonValue>{std::unexpected{value.error()}};
+        }
+        case '{':
+            return parse_object();
+        case '[':
+            return parse_array();
+        case 't':
+            return consume_literal("true")
+                       ? Result<RuntimeJsonValue>{RuntimeJsonValue{.value = true}}
+                       : Result<RuntimeJsonValue>{std::unexpected{Error::invalid_input}};
+        case 'f':
+            return consume_literal("false")
+                       ? Result<RuntimeJsonValue>{RuntimeJsonValue{.value = false}}
+                       : Result<RuntimeJsonValue>{std::unexpected{Error::invalid_input}};
+        default: {
+            auto value = parse_number();
+            return value.has_value() ? Result<RuntimeJsonValue>{RuntimeJsonValue{.value = *value}}
+                                     : Result<RuntimeJsonValue>{std::unexpected{value.error()}};
+        }
+        }
+    }
+
+    static constexpr std::size_t maximum_depth{16U};
+    static constexpr std::size_t maximum_string_bytes{4'096U};
+    static constexpr std::size_t maximum_collection_members{128U};
+
+    ByteView input_;
+    std::size_t position_{};
+    std::size_t depth_{};
+};
+
+[[nodiscard]] auto runtime_object(const RuntimeJsonValue &value) -> const RuntimeJsonObject * {
+    return std::get_if<RuntimeJsonObject>(&value.value);
+}
+
+[[nodiscard]] auto runtime_array(const RuntimeJsonValue &value) -> const RuntimeJsonArray * {
+    return std::get_if<RuntimeJsonArray>(&value.value);
+}
+
+[[nodiscard]] auto runtime_string(const RuntimeJsonValue &value) -> const std::string * {
+    return std::get_if<std::string>(&value.value);
+}
+
+[[nodiscard]] auto runtime_number(const RuntimeJsonValue &value) -> const std::uint64_t * {
+    return std::get_if<std::uint64_t>(&value.value);
+}
+
+[[nodiscard]] auto runtime_boolean(const RuntimeJsonValue &value) -> const bool * {
+    return std::get_if<bool>(&value.value);
+}
+
+[[nodiscard]] auto runtime_member(const RuntimeJsonObject &object, const std::string_view name)
+    -> const RuntimeJsonValue * {
+    const auto found = std::ranges::find_if(
+        object, [name](const auto &entry) { return std::string_view{entry.first} == name; });
+    return found == object.end() ? nullptr : &found->second;
+}
+
+auto runtime_exact_fields(const RuntimeJsonObject &object,
+                          const std::initializer_list<std::string_view> expected) -> bool {
+    if (object.size() != expected.size()) {
+        return false;
+    }
+    for (const std::string_view field : expected) {
+        const auto count = std::ranges::count_if(
+            object, [field](const auto &entry) { return std::string_view{entry.first} == field; });
+        if (count != 1) {
+            return false;
+        }
+    }
+    return true;
+}
+
+[[nodiscard]] auto runtime_required_string(const RuntimeJsonObject &object,
+                                           const std::string_view field) -> const std::string * {
+    const RuntimeJsonValue *const value = runtime_member(object, field);
+    const std::string *const text = value == nullptr ? nullptr : runtime_string(*value);
+    return text == nullptr || text->empty() ? nullptr : text;
+}
+
+struct RuntimeProfileMetadata final {
+    ProfileId profile;
+    Bytes inventory_digest;
+    Bytes source_digest;
+    Bytes review_digest;
+    Bytes image_digest;
+    Bytes verity_digest;
+};
+
+auto parse_runtime_profile_metadata(const Bytes &contents) -> Result<RuntimeProfileMetadata> {
+    const auto parsed = RuntimeJsonParser{contents}.parse();
+    const RuntimeJsonObject *const root = parsed.has_value() ? runtime_object(*parsed) : nullptr;
+    if (root == nullptr || !runtime_exact_fields(*root, {
+                                                            "state",
+                                                            "inventory_sha256",
+                                                            "source_tree_sha256",
+                                                            "review_sha256",
+                                                            "profile",
+                                                        })) {
+        return std::unexpected{Error::invalid_input};
+    }
+    const RuntimeJsonValue *const profile_value = runtime_member(*root, "profile");
+    const RuntimeJsonObject *const profile =
+        profile_value == nullptr ? nullptr : runtime_object(*profile_value);
+    if (profile == nullptr || !runtime_exact_fields(*profile, {
+                                                                  "profile",
+                                                                  "profile_id",
+                                                                  "source_tree_sha256",
+                                                                  "image_sha256",
+                                                                  "verity_sha256",
+                                                              })) {
+        return std::unexpected{Error::invalid_input};
+    }
+    const std::string *const state = runtime_required_string(*root, "state");
+    const std::string *const inventory = runtime_required_string(*root, "inventory_sha256");
+    const std::string *const source = runtime_required_string(*root, "source_tree_sha256");
+    const std::string *const review = runtime_required_string(*root, "review_sha256");
+    const std::string *const status = runtime_required_string(*profile, "profile");
+    const std::string *const identifier = runtime_required_string(*profile, "profile_id");
+    const std::string *const profile_source =
+        runtime_required_string(*profile, "source_tree_sha256");
+    const std::string *const image = runtime_required_string(*profile, "image_sha256");
+    const std::string *const verity = runtime_required_string(*profile, "verity_sha256");
+    if (state == nullptr || inventory == nullptr || source == nullptr || review == nullptr ||
+        status == nullptr || identifier == nullptr || profile_source == nullptr ||
+        image == nullptr || verity == nullptr || *state != "pending-activation" ||
+        *status != "verified" || *source != *profile_source) {
+        return std::unexpected{Error::invalid_input};
+    }
+    auto inventory_digest = decode_digest(*inventory);
+    auto source_digest = decode_digest(*source);
+    auto review_digest = decode_digest(*review);
+    auto profile_identifier = decode_hex(*identifier, 64U);
+    auto image_digest = decode_digest(*image);
+    auto verity_digest = decode_digest(*verity);
+    if (!inventory_digest.has_value() || !source_digest.has_value() || !review_digest.has_value() ||
+        !profile_identifier.has_value() || !image_digest.has_value() ||
+        !verity_digest.has_value()) {
+        return std::unexpected{Error::invalid_input};
+    }
+    return RuntimeProfileMetadata{
+        .profile = {.value = std::move(*profile_identifier)},
+        .inventory_digest = std::move(*inventory_digest),
+        .source_digest = std::move(*source_digest),
+        .review_digest = std::move(*review_digest),
+        .image_digest = std::move(*image_digest),
+        .verity_digest = std::move(*verity_digest),
+    };
+}
+
+auto parse_runtime_review(const Bytes &contents, const RuntimeProfileMetadata &metadata)
+    -> Result<std::vector<ExecutableActionMapping>> {
+    const auto parsed = RuntimeJsonParser{contents}.parse();
+    const RuntimeJsonObject *const root = parsed.has_value() ? runtime_object(*parsed) : nullptr;
+    if (root == nullptr || !runtime_exact_fields(*root, {
+                                                            "version",
+                                                            "inventory_sha256",
+                                                            "source_tree_sha256",
+                                                            "complete_dependency_review",
+                                                            "no_retained_authorization",
+                                                            "reviewed_mappings",
+                                                        })) {
+        return std::unexpected{Error::invalid_input};
+    }
+    const RuntimeJsonValue *const version_value = runtime_member(*root, "version");
+    const RuntimeJsonValue *const complete_value =
+        runtime_member(*root, "complete_dependency_review");
+    const RuntimeJsonValue *const retained_value =
+        runtime_member(*root, "no_retained_authorization");
+    const RuntimeJsonValue *const mappings_value = runtime_member(*root, "reviewed_mappings");
+    const std::uint64_t *const version =
+        version_value == nullptr ? nullptr : runtime_number(*version_value);
+    const bool *const complete =
+        complete_value == nullptr ? nullptr : runtime_boolean(*complete_value);
+    const bool *const no_retained =
+        retained_value == nullptr ? nullptr : runtime_boolean(*retained_value);
+    const RuntimeJsonArray *const mappings =
+        mappings_value == nullptr ? nullptr : runtime_array(*mappings_value);
+    const std::string *const inventory = runtime_required_string(*root, "inventory_sha256");
+    const std::string *const source = runtime_required_string(*root, "source_tree_sha256");
+    auto inventory_digest = inventory == nullptr
+                                ? Result<Bytes>{std::unexpected{Error::invalid_input}}
+                                : decode_digest(*inventory);
+    auto source_digest = source == nullptr ? Result<Bytes>{std::unexpected{Error::invalid_input}}
+                                           : decode_digest(*source);
+    if (version == nullptr || *version != 1U || complete == nullptr || !*complete ||
+        no_retained == nullptr || !*no_retained || mappings == nullptr || mappings->empty() ||
+        !inventory_digest.has_value() || !source_digest.has_value() ||
+        *inventory_digest != metadata.inventory_digest ||
+        *source_digest != metadata.source_digest) {
+        return std::unexpected{Error::invalid_input};
+    }
+    std::vector<ExecutableActionMapping> result;
+    result.reserve(mappings->size());
+    for (const RuntimeJsonValue &value : *mappings) {
+        const RuntimeJsonObject *const mapping = runtime_object(value);
+        if (mapping == nullptr ||
+            !runtime_exact_fields(*mapping, {"executable_path", "action_id", "argv1"})) {
+            return std::unexpected{Error::invalid_input};
+        }
+        const std::string *const executable = runtime_required_string(*mapping, "executable_path");
+        const std::string *const action = runtime_required_string(*mapping, "action_id");
+        const std::string *const argv1 = runtime_required_string(*mapping, "argv1");
+        if (executable == nullptr || action == nullptr || argv1 == nullptr) {
+            return std::unexpected{Error::invalid_input};
+        }
+        ExecutableActionMapping entry{
+            .executable_path = std::filesystem::path{*executable},
+            .action_id = *action,
+            .argv1 = *argv1,
+            .reviewed = true,
+        };
+        if (!valid_path(entry.executable_path) ||
+            entry.action_id != "org.freedesktop.policykit.exec" || contains_nul(entry.action_id) ||
+            contains_nul(entry.argv1) || entry.executable_path.native().contains('|') ||
+            entry.argv1.contains('|')) {
+            return std::unexpected{Error::invalid_input};
+        }
+        result.push_back(std::move(entry));
+    }
+    std::ranges::sort(
+        result, [](const ExecutableActionMapping &left, const ExecutableActionMapping &right) {
+            if (left.executable_path != right.executable_path) {
+                return left.executable_path.native() < right.executable_path.native();
+            }
+            return left.argv1 < right.argv1;
+        });
+    if (duplicate_mapping(result)) {
+        return std::unexpected{Error::invalid_input};
+    }
+    return result;
+}
+
+// The root-owned runtime manifest, enrollment, and review are the same trusted configuration
+// boundary as RootPolicy. The manifest binds the frozen image to the source/review digests; the
+// review digest and exact mapping set bind the review decision to that manifest. The image alone
+// never authorizes an executable mapping.
+[[nodiscard]] auto profile_id(const Bytes &image, const Bytes &verity) -> ProfileId;
+
+auto runtime_eligibility_manifest_from_documents(
+    const Bytes &metadata_contents, const Bytes &enrollment_contents, const Bytes &review_contents,
+    const ImageMeasurement &image, const AuthorityInstance &authority) -> Result<ProfileManifest> {
+    const auto metadata = parse_runtime_profile_metadata(metadata_contents);
+    const auto enrollment = parse_enrollment(enrollment_contents);
+    if (!metadata.has_value() || !enrollment.has_value()) {
+        return std::unexpected{Error::denied};
+    }
+    Sha256 review_hasher;
+    review_hasher.update(review_contents);
+    const Bytes review_digest = review_hasher.finish();
+    const auto review = parse_runtime_review(review_contents, *metadata);
+    if (!review.has_value() || review_digest != metadata->review_digest ||
+        enrollment->source_tree_digest != metadata->source_digest ||
+        enrollment->review_evidence_digest != metadata->review_digest ||
+        enrollment->mappings != *review) {
+        return std::unexpected{Error::denied};
+    }
+    if (image.digest != metadata->image_digest || image.verity_digest != metadata->verity_digest ||
+        profile_id(image.digest, image.verity_digest).value != metadata->profile.value ||
+        metadata->profile.value != authority.profile.value ||
+        image.digest != authority.policy_snapshot_digest ||
+        image.verity_digest != authority.policy_snapshot_verity_digest ||
+        image.device != authority.policy_snapshot_device ||
+        image.inode != authority.policy_snapshot_inode) {
+        return std::unexpected{Error::denied};
+    }
+    return ProfileManifest{
+        .id = metadata->profile,
+        .source_directories =
+            {
+                std::filesystem::path{expected_sources[0]},
+                std::filesystem::path{expected_sources[1]},
+                std::filesystem::path{expected_sources[2]},
+                std::filesystem::path{expected_sources[3]},
+                std::filesystem::path{expected_sources[4]},
+                std::filesystem::path{expected_sources[5]},
+                std::filesystem::path{expected_sources[6]},
+                std::filesystem::path{expected_sources[7]},
+            },
+        .compiled_action_directory = std::filesystem::path{expected_sources[6]},
+        .compiled_rules_directory = std::filesystem::path{expected_sources[7]},
+        .source_build_path = "/usr/lib/polkit-1/polkitd",
+        .image_path = runtime_profile_image_path,
+        .enrollment_path = runtime_profile_enrollment_path,
+        .review_evidence_path = runtime_profile_review_path,
+        .source_tree_digest = metadata->source_digest,
+        .image_digest = image.digest,
+        .verity_digest = image.verity_digest,
+        .reviewed_non_retention_evidence = review_digest,
+        .mappings = enrollment->mappings,
+        .capture_epoch = authority.policy_generation,
+        .capture_boot_identity = authority.broker_boot_identity,
+    };
+}
+
+auto load_runtime_eligibility_manifest(const AuthorityInstance &authority)
+    -> Result<ProfileManifest> {
+    const auto metadata_contents =
+        read_regular_file(runtime_profile_manifest_path, true, Limits::maximum_frame_bytes);
+    const auto enrollment_contents =
+        read_regular_file(runtime_profile_enrollment_path, true, Limits::maximum_frame_bytes);
+    const auto review_contents =
+        read_regular_file(runtime_profile_review_path, true, Limits::maximum_frame_bytes);
+    const auto image = measure_profile_image(runtime_profile_image_path);
+    if (!metadata_contents.has_value() || !enrollment_contents.has_value() ||
+        !review_contents.has_value() || !image.has_value()) {
+        return std::unexpected{Error::denied};
+    }
+    return runtime_eligibility_manifest_from_documents(*metadata_contents, *enrollment_contents,
+                                                       *review_contents, *image, authority);
 }
 
 auto collect_entries(const std::filesystem::path &source)
@@ -647,6 +1176,103 @@ auto current_profile_epoch() -> Result<PolicyGeneration> {
         return std::unexpected{Error::denied};
     }
     return profile_epoch();
+}
+
+VerifiedRuntimeEligibility::VerifiedRuntimeEligibility(
+    ProfileId profile, BootIdentity boot, const PolicyGeneration generation,
+    std::vector<ExecutableActionMapping> mappings) noexcept
+    : profile_{std::move(profile)}, boot_{std::move(boot)}, generation_{generation},
+      mappings_{std::move(mappings)} {}
+
+auto VerifiedRuntimeEligibility::capture_active(const AuthorityInstance &authority)
+    -> Result<VerifiedRuntimeEligibility> {
+    if (!verify_instance(authority).has_value()) {
+        std::cerr << "broker startup stage=eligibility-authority error="
+                  << static_cast<int>(Error::denied) << '\n';
+        return std::unexpected{Error::denied};
+    }
+    const auto manifest = load_runtime_eligibility_manifest(authority);
+    if (!manifest.has_value()) {
+        std::cerr << "broker startup stage=eligibility-metadata error="
+                  << static_cast<int>(manifest.error()) << '\n';
+        return std::unexpected{manifest.error()};
+    }
+    auto eligibility = bind_captured_profile(*manifest, authority);
+    if (!eligibility.has_value()) {
+        std::cerr << "broker startup stage=eligibility-binding error="
+                  << static_cast<int>(eligibility.error()) << '\n';
+        return std::unexpected{eligibility.error()};
+    }
+    return eligibility;
+}
+
+#ifdef OMARCHY_PRIVILEGE_POLICY_IMAGE_TEST_HARNESS
+auto VerifiedRuntimeEligibility::runtime_eligibility_is_allowed_for_test(
+    const Bytes &metadata, const Bytes &enrollment, const Bytes &review,
+    const ImageMeasurement &image, const AuthorityInstance &authority, const Invocation &invocation)
+    -> Result<bool> {
+    const auto manifest =
+        runtime_eligibility_manifest_from_documents(metadata, enrollment, review, image, authority);
+    if (!manifest.has_value()) {
+        return false;
+    }
+    const auto eligibility = bind_captured_profile(*manifest, authority);
+    return eligibility.has_value() ? Result<bool>{eligibility->allows(invocation)}
+                                   : Result<bool>{false};
+}
+#endif
+
+auto VerifiedRuntimeEligibility::bind_captured_profile(const ProfileManifest &manifest,
+                                                       const AuthorityInstance &authority)
+    -> Result<VerifiedRuntimeEligibility> {
+    if (manifest.id.value.size() != 64U || manifest.capture_boot_identity.value.size() != 32U ||
+        manifest.mappings.empty() || manifest.id.value != authority.profile.value ||
+        manifest.capture_boot_identity.value != authority.broker_boot_identity.value ||
+        manifest.capture_epoch != authority.policy_generation) {
+        return std::unexpected{Error::denied};
+    }
+    for (std::size_t index{}; index < manifest.mappings.size(); ++index) {
+        const ExecutableActionMapping &mapping = manifest.mappings[index];
+        if (!mapping.reviewed || !valid_path(mapping.executable_path) ||
+            mapping.action_id != "org.freedesktop.policykit.exec" || mapping.argv1.empty() ||
+            contains_nul(mapping.action_id) || contains_nul(mapping.argv1)) {
+            return std::unexpected{Error::denied};
+        }
+        for (std::size_t other = index + 1U; other < manifest.mappings.size(); ++other) {
+            if (mapping.executable_path == manifest.mappings[other].executable_path &&
+                mapping.argv1 == manifest.mappings[other].argv1) {
+                return std::unexpected{Error::denied};
+            }
+        }
+    }
+    return VerifiedRuntimeEligibility{manifest.id, manifest.capture_boot_identity,
+                                      manifest.capture_epoch, manifest.mappings};
+}
+
+auto VerifiedRuntimeEligibility::allows(const Invocation &invocation) const noexcept -> bool {
+    if (invocation.argv.empty() || invocation.argv.front() != invocation.executable.path) {
+        return false;
+    }
+    return std::ranges::any_of(mappings_, [&invocation](const ExecutableActionMapping &mapping) {
+        const std::string path = mapping.executable_path.native();
+        const auto matches = [](const ByteView value, const std::string_view expected) {
+            return value.size() == expected.size() &&
+                   std::ranges::equal(value, expected, [](const std::byte byte, const char text) {
+                       return std::to_integer<unsigned char>(byte) ==
+                              static_cast<unsigned char>(text);
+                   });
+        };
+        return matches(invocation.executable.path, path) &&
+               matches(invocation.argv.front(), path) &&
+               matches(invocation.argv.front(), mapping.argv1);
+    });
+}
+
+auto VerifiedRuntimeEligibility::matches(const AuthorityInstance &authority) const noexcept
+    -> bool {
+    return profile_.value == authority.profile.value &&
+           boot_.value == authority.broker_boot_identity.value &&
+           generation_ == authority.policy_generation;
 }
 
 } // namespace omarchy::privilege

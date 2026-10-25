@@ -56,6 +56,7 @@ _ROOT_PAYLOADS = {
     "root_runtime_lifecycle": "/usr/libexec/omarchy-privilege/lifecycle.py",
     "root_broker_unit": "/usr/lib/systemd/system/omarchy-privilege-broker.service",
     "root_seat_unit": "/usr/lib/systemd/system/omarchy-privilege-seat.service",
+    "root_boot_guard_unit": "/usr/lib/systemd/system/omarchy-privilege-boot-disable.service",
     "privilege_popup_verify": "/usr/libexec/omarchy-privilege/privilege-popup-verify",
     "privilege_popup_reply": "/usr/libexec/omarchy-privilege/privilege-popup-reply",
     "root_seat_popup_service": (
@@ -775,12 +776,13 @@ def test_inactive_root_command_template_never_performs_a_lifecycle_action(
     assert "no root lifecycle action was performed" in result.stdout
 
 
-def test_root_command_refuses_without_the_explicit_inactive_template_flag() -> None:
+@pytest.mark.parametrize("command", ["maintenance", "disable", "activate-profile"])
+def test_uninstalled_root_command_refuses_lifecycle_execution(command: str) -> None:
     root = Path(__file__).resolve().parent.parent
     command_path = root / "privilege/packaging/install-root.py"
 
     result = subprocess.run(
-        ["python3", str(command_path), "maintenance"],
+        ["python3", str(command_path), command],
         capture_output=True,
         check=False,
         text=True,
@@ -796,7 +798,7 @@ def test_maintenance_hook_covers_reviewed_sources_and_aborts_on_failure() -> Non
 
     assert not list((root / "privilege/systemd").glob("*.service"))
     assert "--inactive-template" not in hook
-    assert "install-root.py maintenance" in hook
+    assert "install-root.py disable" in hook
     assert "AbortOnFail" in hook
     assert "When = PreTransaction" in hook
     source_directories = json.loads(

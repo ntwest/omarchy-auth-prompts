@@ -18,6 +18,7 @@ namespace omarchy::privilege {
 #ifdef OMARCHY_PRIVILEGE_BROKER_SERVER_TEST_HARNESS
 class BrokerStatusServerTestAccess;
 #endif
+struct ProfileManifest;
 
 struct BrokerSocketEndpoint final {
     std::filesystem::path path;
@@ -108,6 +109,13 @@ class BrokerStatusServer final {
     create_with_status_runtime_for_test(const BrokerSocketEndpoint &endpoint,
                                         std::unique_ptr<StatusWireRuntime> runtime)
         -> Result<std::unique_ptr<BrokerStatusServer>>;
+
+    // This exists only in the distinct test harness. Production captures its own active profile
+    // and cannot provide an arbitrary manifest to the eligibility binder.
+    [[nodiscard]] static auto
+    reviewed_invocation_is_eligible_for_test(const ProfileManifest &manifest,
+                                             const AuthorityInstance &authority,
+                                             const Invocation &invocation) -> Result<bool>;
 
     friend class BrokerStatusServerTestAccess;
 #endif

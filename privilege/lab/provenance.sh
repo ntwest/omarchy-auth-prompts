@@ -144,6 +144,52 @@ install_activate_stage_pairs=(
     "privilege/lab/install-enroll-fixture.py|install_enroll_fixture.py"
     "privilege/lab/install-image-fixture.py|install-image-fixture.py"
 )
+
+install_disable_input_paths=(
+    "privilege/lab/run.sh"
+    "privilege/lab/prepare.sh"
+    "privilege/lab/provenance.sh"
+    "privilege/lab/install-disable-guest.sh"
+    "privilege/lab/install-activate-guest.sh"
+    "privilege/lab/install-activate-fixture.py"
+    "privilege/lab/install-enroll-guest.sh"
+    "privilege/lab/install-enroll-fixture.py"
+    "privilege/lab/install-image-fixture.py"
+    "privilege/lab/reviewed-artifacts.lock.json"
+    "privilege/packaging/build-production-candidate.py"
+    "privilege/packaging/install-root.py"
+    "privilege/packaging/lifecycle.py"
+    "privilege/packaging/broker-control.py"
+    "privilege/packaging/omarchy-privilege-broker.service"
+    "privilege/packaging/omarchy-privilege-seat.service"
+    "privilege/packaging/omarchy-privilege-boot-disable.service"
+    "privilege/packaging/policy-transition"
+    "privilege/packaging/build-policy-image.py"
+    "privilege/packaging/prepare-policy.py"
+    "lib/privilege_candidate_builder.py"
+    "lib/privilege_install.py"
+    "lib/privilege_enrollment_builder.py"
+    "tests/privilege_lab.py"
+    "tests/test_privilege_lab.py"
+)
+
+install_disable_wrapper_input_paths() {
+    local repo=$1 path
+    printf '%s\n' bin/pkexec-queued bin/auth-turn
+    for path in "$repo"/lib/*.py; do
+        test -f "$path" && test ! -L "$path"
+        printf '%s\n' "${path#"$repo"/}"
+    done
+}
+install_disable_stage_pairs=(
+    "privilege/lab/install-disable-guest.sh|install-disable-guest.sh"
+    "privilege/lab/install-activate-guest.sh|install-activate-guest.sh"
+    "privilege/lab/install-activate-fixture.py|install-activate-fixture.py"
+    "privilege/lab/install-enroll-guest.sh|install-enroll-guest.sh"
+    "privilege/lab/install-enroll-fixture.py|install-enroll-fixture.py"
+    "privilege/lab/install-enroll-fixture.py|install_enroll_fixture.py"
+    "privilege/lab/install-image-fixture.py|install-image-fixture.py"
+)
 install_activate_diagnostic_input_paths=(
     "privilege/lab/run.sh" "privilege/lab/prepare.sh" "privilege/lab/provenance.sh"
     "privilege/lab/install-activate-diagnostic-guest.sh" "privilege/lab/install-activate-guest.sh"
@@ -222,6 +268,28 @@ install_activate_verify_seed() (
     actual=$(mktemp "$directory/.install-activate-seed.XXXXXXXX")
     trap 'rm -f -- "$actual"' EXIT
     install_activate_record_seed "$directory" "$actual"
+    cmp --silent -- "$manifest" "$actual"
+)
+
+install_disable_record_seed() (
+    set -euo pipefail
+    cd -- "$1"
+    for path in install-disable-guest.sh install-disable-wrapper.sha256 install-activate-guest.sh install-activate-fixture.py install-enroll-guest.sh install-enroll-fixture.py install_enroll_fixture.py install-image-fixture.py candidate-manifest.sha256; do
+        test -f "$path" && test ! -L "$path"
+    done
+    test -d candidate && test ! -L candidate
+    test -d wrapper && test ! -L wrapper
+    sha256sum --check --status install-disable-wrapper.sha256
+    { find candidate -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum; find wrapper -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum; } \
+        | { sha256sum -- install-disable-guest.sh install-disable-wrapper.sha256 install-activate-guest.sh install-activate-fixture.py install-enroll-guest.sh install-enroll-fixture.py install_enroll_fixture.py install-image-fixture.py candidate-manifest.sha256; cat; } >"$2"
+)
+
+install_disable_verify_seed() (
+    set -euo pipefail
+    local directory=$1 manifest=$2 actual
+    actual=$(mktemp "$directory/.install-disable-seed.XXXXXXXX")
+    trap 'rm -f -- "$actual"' EXIT
+    install_disable_record_seed "$directory" "$actual"
     cmp --silent -- "$manifest" "$actual"
 )
 
@@ -659,6 +727,7 @@ lab_record_inputs() (
         install-image) paths=("${install_image_input_paths[@]}") ;;
         install-enroll) paths=("${install_enroll_input_paths[@]}") ;;
         install-activate) paths=("${install_activate_input_paths[@]}") ;;
+        install-disable) paths=("${install_disable_input_paths[@]}") ;;
         install-activate-diagnostic) paths=("${install_activate_diagnostic_input_paths[@]}") ;;
         scope) paths=("${scope_input_paths[@]}") ;;
         scope-attacks) paths=("${scope_attacks_input_paths[@]}") ;;
@@ -674,6 +743,11 @@ lab_record_inputs() (
         authority-reverse) paths=("${reverse_input_paths[@]}") ;;
         *) return 1 ;;
     esac
+    if [[ $suite == install-disable ]]; then
+        while IFS= read -r path; do paths+=("$path"); done < <(
+            install_disable_wrapper_input_paths "$repo"
+        )
+    fi
     cd -- "$repo"
     for path in "${paths[@]}"; do
         test -f "$path" && test ! -L "$path"
@@ -691,6 +765,7 @@ lab_verify_inputs() (
         install-image) paths=("${install_image_input_paths[@]}") ;;
         install-enroll) paths=("${install_enroll_input_paths[@]}") ;;
         install-activate) paths=("${install_activate_input_paths[@]}") ;;
+        install-disable) paths=("${install_disable_input_paths[@]}") ;;
         install-activate-diagnostic) paths=("${install_activate_diagnostic_input_paths[@]}") ;;
         scope) paths=("${scope_input_paths[@]}") ;;
         scope-attacks) paths=("${scope_attacks_input_paths[@]}") ;;
@@ -706,6 +781,11 @@ lab_verify_inputs() (
         authority-reverse) paths=("${reverse_input_paths[@]}") ;;
         *) return 1 ;;
     esac
+    if [[ $suite == install-disable ]]; then
+        while IFS= read -r path; do paths+=("$path"); done < <(
+            install_disable_wrapper_input_paths "$repo"
+        )
+    fi
     cd -- "$repo"
     for path in "${paths[@]}"; do
         test -f "$path" && test ! -L "$path"
@@ -723,6 +803,7 @@ lab_record_seed() (
         install-image) install_image_record_seed "$directory" "$output"; exit 0 ;;
         install-enroll) install_enroll_record_seed "$directory" "$output"; exit 0 ;;
         install-activate) install_activate_record_seed "$directory" "$output"; exit 0 ;;
+        install-disable) install_disable_record_seed "$directory" "$output"; exit 0 ;;
         install-activate-diagnostic) install_activate_diagnostic_record_seed "$directory" "$output"; exit 0 ;;
         scope) paths=("${scope_seed_paths[@]}") ;;
         scope-attacks) paths=("${scope_attacks_seed_paths[@]}") ;;
@@ -755,6 +836,7 @@ lab_verify_seed() (
         install-image) install_image_verify_seed "$directory" "$manifest"; exit 0 ;;
         install-enroll) install_enroll_verify_seed "$directory" "$manifest"; exit 0 ;;
         install-activate) install_activate_verify_seed "$directory" "$manifest"; exit 0 ;;
+        install-disable) install_disable_verify_seed "$directory" "$manifest"; exit 0 ;;
         install-activate-diagnostic) install_activate_diagnostic_verify_seed "$directory" "$manifest"; exit 0 ;;
         scope) paths=("${scope_seed_paths[@]}") ;;
         scope-attacks) paths=("${scope_attacks_seed_paths[@]}") ;;
@@ -787,6 +869,7 @@ lab_verify_staged() (
         install-image) pairs=("${install_image_stage_pairs[@]}") ;;
         install-enroll) pairs=("${install_enroll_stage_pairs[@]}") ;;
         install-activate) pairs=("${install_activate_stage_pairs[@]}") ;;
+        install-disable) pairs=("${install_disable_stage_pairs[@]}") ;;
         install-activate-diagnostic) pairs=("${install_activate_diagnostic_stage_pairs[@]}") ;;
         policy) pairs=("${policy_stage_pairs[@]}") ;;
         scope) pairs=("${scope_stage_pairs[@]}") ;;

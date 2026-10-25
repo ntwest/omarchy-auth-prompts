@@ -9,6 +9,11 @@
 
 namespace omarchy::privilege {
 
+class BrokerStatusServer;
+#ifdef OMARCHY_PRIVILEGE_POLICY_IMAGE_TEST_HARNESS
+class PolicyImageTestAccess;
+#endif
+
 inline constexpr std::size_t policy_source_directory_count{8U};
 
 struct ExecutableActionMapping final {
@@ -53,6 +58,39 @@ struct ImageMeasurement final {
     Bytes verity_digest;
     std::uint64_t device{};
     std::uint64_t inode{};
+};
+
+// An immutable admission record derived only from a freshly captured active profile. It retains
+// the reviewed generic-exec mappings together with the authority tuple they were verified for.
+class VerifiedRuntimeEligibility final {
+  public:
+    [[nodiscard]] static auto capture_active(const AuthorityInstance &authority)
+        -> Result<VerifiedRuntimeEligibility>;
+
+    [[nodiscard]] auto allows(const Invocation &invocation) const noexcept -> bool;
+    [[nodiscard]] auto matches(const AuthorityInstance &authority) const noexcept -> bool;
+
+  private:
+    friend class BrokerStatusServer;
+#ifdef OMARCHY_PRIVILEGE_POLICY_IMAGE_TEST_HARNESS
+    friend class PolicyImageTestAccess;
+    [[nodiscard]] static auto
+    runtime_eligibility_is_allowed_for_test(const Bytes &metadata, const Bytes &enrollment,
+                                            const Bytes &review, const ImageMeasurement &image,
+                                            const AuthorityInstance &authority,
+                                            const Invocation &invocation) -> Result<bool>;
+#endif
+
+    VerifiedRuntimeEligibility(ProfileId profile, BootIdentity boot, PolicyGeneration generation,
+                               std::vector<ExecutableActionMapping> mappings) noexcept;
+    [[nodiscard]] static auto bind_captured_profile(const ProfileManifest &manifest,
+                                                    const AuthorityInstance &authority)
+        -> Result<VerifiedRuntimeEligibility>;
+
+    ProfileId profile_;
+    BootIdentity boot_;
+    PolicyGeneration generation_{};
+    std::vector<ExecutableActionMapping> mappings_;
 };
 
 [[nodiscard]] auto capture_profile(const ProfileSources &sources) -> Result<ProfileManifest>;

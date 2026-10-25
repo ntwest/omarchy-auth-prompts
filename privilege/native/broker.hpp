@@ -20,6 +20,7 @@ namespace omarchy::privilege {
 
 class Launcher;
 class BrokerStatusServer;
+class VerifiedRuntimeEligibility;
 class OriginPreflightState;
 class OriginPreflightClock;
 class OriginAttestationVerifier;
@@ -264,7 +265,8 @@ class Broker final {
     [[nodiscard]] auto prepare_and_sign_onward_internal(
         KernelPeer &peer, const OnwardPrepareAndSignRequest &request,
         const AuthorityInstance &instance, std::span<const BrokerLauncherBinding> launchers,
-        OnwardPrecommitBinder &binder) -> Result<PreparedOnwardChallenge>;
+        const VerifiedRuntimeEligibility *eligibility, OnwardPrecommitBinder &binder)
+        -> Result<PreparedOnwardChallenge>;
     // Finds the sole live root-owned scope for a captured remote peer. The route and scope never
     // come from a relay frame; they come from cgroup classification and the private lease table.
     [[nodiscard]] auto active_scope_for_remote_peer_internal(const KernelPeer &peer)
