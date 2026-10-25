@@ -44,6 +44,7 @@ NATIVE_SOURCES = {
     "root_seat_popup_service": "omarchy_privilege_seat_service",
     "policy_image_preparer": "policy-image-preparer",
     "native_invocation_inspector": "privilege-invocation-inspect",
+    "native_policy_checker": "privilege-policy-check",
 }
 CRYPTO_SOURCES = {
     "helper_verify": "privilege-verify",
@@ -135,10 +136,18 @@ def _source_path(
         return source_root / "privilege/packaging/prepare-identity.py"
     if path == "root/prepare-policy.py":
         return source_root / "privilege/packaging/prepare-policy.py"
+    if path == "root/build-policy-image.py":
+        return source_root / "privilege/packaging/build-policy-image.py"
+    if path == "root/broker-control.py":
+        return source_root / "privilege/packaging/broker-control.py"
+    if path == "root/lifecycle.py":
+        return source_root / "privilege/packaging/lifecycle.py"
     if path == "packaging/policy-transition":
         return source_root / "privilege/packaging/policy-transition"
     if path == "packaging/privilege-policy-maintenance.hook":
         return source_root / "privilege/packaging/privilege-policy-maintenance.hook"
+    if role in {"root_broker_unit", "root_seat_unit"}:
+        return source_root / "privilege/packaging" / Path(path).name
     if role in {"privilege_card", "privilege_card_model"}:
         return source_root / "ssh-askpass/plugin" / Path(path).name
     if not path.startswith("user/"):

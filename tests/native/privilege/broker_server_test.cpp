@@ -1,6 +1,7 @@
 #include "broker.hpp"
 #include "broker_server.hpp"
 #include "broker_wire.hpp"
+#include "maintenance_wire.hpp"
 #include "protocol.hpp"
 #include "requester_proof_wire.hpp"
 #include "requester_status_proof_wire.hpp"
@@ -76,6 +77,15 @@ using PrepareOnwardInternal = privilege::Result<privilege::PreparedOnwardChallen
                                       const privilege::OriginAttestation &);
 static_assert(std::is_same_v<decltype(&privilege::BrokerStatusServer::prepare_onward_internal),
                              PrepareOnwardInternal>);
+using QuiesceForMaintenance =
+    privilege::Result<privilege::BrokerMaintenanceStatus> (privilege::BrokerStatusServer::*)();
+static_assert(
+    std::is_same_v<decltype(&privilege::BrokerStatusServer::quiesce_for_maintenance_internal),
+                   QuiesceForMaintenance>);
+using MaintenanceStatus =
+    privilege::BrokerMaintenanceStatus (privilege::BrokerStatusServer::*)() const noexcept;
+static_assert(std::is_same_v<decltype(&privilege::BrokerStatusServer::maintenance_status_internal),
+                             MaintenanceStatus>);
 
 class Descriptor final {
   public:
@@ -2010,6 +2020,50 @@ target_admission_probe_refused_without_root_services(privilege::BrokerStatusServ
     return check(false, "unread client eventually exhausts response queue");
 }
 
+[[nodiscard]] auto maintenance_status_latches_admission_before_empty_cleanup() -> bool {
+    const TemporaryDirectory directory;
+    const auto endpoint = endpoint_for(directory);
+    const auto server = privilege::BrokerStatusServer::create(endpoint);
+    if (!directory.valid() || !server.has_value()) {
+        return false;
+    }
+    const auto initial = (*server)->maintenance_status_internal();
+    const auto first = (*server)->quiesce_for_maintenance_internal();
+    const auto second = (*server)->quiesce_for_maintenance_internal();
+    const auto current = (*server)->maintenance_status_internal();
+    return check(!initial.admission_closed && !initial.scopes_closed &&
+                     initial.active_committed_jobs == 0U && first.has_value() &&
+                     first->admission_closed && first->scopes_closed &&
+                     first->active_committed_jobs == 0U && second.has_value() &&
+                     current.admission_closed && current.scopes_closed &&
+                     current.active_committed_jobs == 0U,
+                 "maintenance closes admission before an idempotent empty cleanup");
+}
+
+[[nodiscard]] auto maintenance_wire_refuses_nonroot_without_latching() -> bool {
+    const TemporaryDirectory directory;
+    const auto endpoint = endpoint_for(directory);
+    const auto server = privilege::BrokerStatusServer::create(endpoint);
+    const auto request = privilege::encode_maintenance_wire_request();
+    if (!directory.valid() || !server.has_value() || !request.has_value()) {
+        return false;
+    }
+    const Descriptor client = connect_client(endpoint.path);
+    if (client.get() < 0 || !(*server)->accept_client().has_value() ||
+        !write_packet(client.get(), *request) || !(*server)->serve_request().has_value()) {
+        return false;
+    }
+    const auto response =
+        privilege::decode_maintenance_wire_response(read_response(client.get()), {});
+    const auto *const refusal =
+        response.has_value() ? std::get_if<privilege::MaintenanceWireRefusal>(&*response) : nullptr;
+    const auto status = (*server)->maintenance_status_internal();
+    return check(refusal != nullptr && refusal->error == privilege::Error::denied &&
+                     !status.admission_closed && !status.scopes_closed &&
+                     status.active_committed_jobs == 0U,
+                 "a nonroot maintenance frame is denied without latching admission");
+}
+
 } // namespace
 
 auto main() -> int {
@@ -2039,6 +2093,8 @@ auto main() -> int {
         valid_packet_is_retained_by_clean_disconnect_probe() &&
         pending_peer_is_retained_until_close_or_packet() &&
         bounded_accept_does_not_wait_for_an_absent_client() &&
-        unread_client_cannot_block_response();
+        unread_client_cannot_block_response() &&
+        maintenance_status_latches_admission_before_empty_cleanup() &&
+        maintenance_wire_refuses_nonroot_without_latching();
     return passed ? 0 : 1;
 }

@@ -33,6 +33,10 @@ from privilege_master_provider import (
     PrivateMasterProvider,
     SubprocessPrivilegeSshRunner,
 )
+from privilege_remote_broker import (
+    RemoteBrokerRouteLifecycle,
+    RemoteBrokerSshExchange,
+)
 from privilege_root_seat_session import RootSeatApprovalSession
 from privilege_route_client import RouteClient
 from privilege_run_driver import PrivilegeRunDriver
@@ -132,6 +136,24 @@ class _RouteClientFactory(Protocol):
 class ExactRouteCloser(Protocol):
     def __call__(self, opened: OpenedPrivilegeRoute) -> None:
         """Close only the exact broker route identity returned by open."""
+        ...
+
+
+class _RemoteRouteLifecycle(Protocol):
+    def open(self) -> None:
+        """Open the target broker's exact counterpart route before launch."""
+        ...
+
+    def close(self) -> None:
+        """Close the target broker's exact counterpart route."""
+        ...
+
+
+class _RemoteRouteLifecycleFactory(Protocol):
+    def __call__(
+        self, route: SelectedRoute, opened: OpenedPrivilegeRoute
+    ) -> _RemoteRouteLifecycle:
+        """Bind the remote broker lifecycle to one local route and verified master."""
         ...
 
 
@@ -235,6 +257,31 @@ def _production_close_exact_route(opened: OpenedPrivilegeRoute) -> None:
         raise BasicRemoteTestError("root broker closed a different direct test route")
 
 
+def _production_remote_route_lifecycle(
+    route: SelectedRoute, opened: OpenedPrivilegeRoute
+) -> _RemoteRouteLifecycle:
+    def exchange_factory(
+        *, plan: PrivateRoutePlan, lease: PrivilegeSshLease
+    ) -> RemoteBrokerSshExchange:
+        return RemoteBrokerSshExchange(
+            plan=plan,
+            lease=lease,
+            clock=time.monotonic,
+            uid=os.getuid(),
+            inspector=LocalRuntimeInspector(),
+            runner=SubprocessPrivilegeSshRunner(),
+            environment={"PATH": "/usr/bin:/bin", "SSH_ASKPASS_REQUIRE": "never"},
+        )
+
+    return RemoteBrokerRouteLifecycle(
+        route=route,
+        local_lease=opened.route_lease,
+        plan=opened.plan,
+        ssh_lease=opened.ssh_lease,
+        exchange_factory=exchange_factory,
+    )
+
+
 def _production_invocation_inspector(
     route: SelectedRoute, lease: PrivilegeSshLease
 ) -> _InvocationInspector:
@@ -311,6 +358,7 @@ class BasicRemoteTestRuntime:
         master_provider_factory: _MasterProviderFactory = _production_master_provider,
         route_client_factory: _RouteClientFactory = _production_route_client,
         exact_route_closer: ExactRouteCloser = _production_close_exact_route,
+        remote_route_lifecycle_factory: _RemoteRouteLifecycleFactory = _production_remote_route_lifecycle,
         invocation_inspector_factory: _InvocationInspectorFactory = _production_invocation_inspector,
         turns_factory: _TurnsFactory = _production_turns,
         seat_factory: _SeatFactory = _production_seat,
@@ -321,6 +369,7 @@ class BasicRemoteTestRuntime:
         self._master_provider_factory = master_provider_factory
         self._route_client_factory = route_client_factory
         self._exact_route_closer = exact_route_closer
+        self._remote_route_lifecycle_factory = remote_route_lifecycle_factory
         self._invocation_inspector_factory = invocation_inspector_factory
         self._turns_factory = turns_factory
         self._seat_factory = seat_factory
@@ -333,7 +382,7 @@ class BasicRemoteTestRuntime:
         *,
         report_request_id: Callable[[bytes], None],
     ) -> BasicRemoteTestResult:
-        """Run one direct true invocation and always close its exact broker route."""
+        """Run one direct true invocation and always close both exact broker routes."""
         enrollment = self._enrollment_loader()
         if enrollment.local_machine == request.requester:
             raise BasicRemoteTestError(
@@ -348,6 +397,7 @@ class BasicRemoteTestRuntime:
         provider = self._master_provider_factory(route)
         client = self._route_client_factory(provider)
         opened: OpenedPrivilegeRoutes | None = None
+        remote_route: _RemoteRouteLifecycle | None = None
         primary_error: BaseException | None = None
         try:
             opened_value = client.request(_open_request(request))
@@ -357,6 +407,8 @@ class BasicRemoteTestRuntime:
                 )
             opened = opened_value
             self._require_direct_open(route, opened)
+            remote_route = self._remote_route_lifecycle_factory(route, opened.primary)
+            remote_route.open()
             invocation = self._invocation_inspector_factory(
                 route, opened.primary.ssh_lease
             ).inspect((b"/usr/bin/true",))
@@ -377,10 +429,24 @@ class BasicRemoteTestRuntime:
             primary_error = error
             raise
         finally:
+            if remote_route is not None:
+                try:
+                    remote_route.close()
+                except BaseException:
+                    if primary_error is not None:
+                        primary_error.add_note(
+                            "direct test remote route close also failed after the primary result"
+                        )
+                    else:
+                        print(
+                            "privilege-test-remote: exact remote route close failed after "
+                            "the signed target result; do not retry the command",
+                            file=sys.stderr,
+                        )
             if opened is not None:
                 try:
                     self._exact_route_closer(opened.primary)
-                except Exception:
+                except BaseException:
                     if primary_error is not None:
                         primary_error.add_note(
                             "direct test route close also failed after the primary result"

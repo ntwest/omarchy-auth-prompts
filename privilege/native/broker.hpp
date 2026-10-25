@@ -70,6 +70,14 @@ struct BrokerLimits final {
     std::size_t maximum_active_routes_per_uid{Limits::maximum_active_routes_per_uid};
 };
 
+// This records lifecycle progress only. Neither field proves that an authenticator settled; the
+// root lifecycle caller must retain its exclusive authentication lock until that is established.
+struct BrokerMaintenanceStatus final {
+    bool admission_closed{};
+    bool scopes_closed{};
+    std::size_t active_committed_jobs{};
+};
+
 struct RouteEnrollment final {
     Route route;
     // Canonical decoded `ssh-ed25519` public-key wire blobs. They are not host labels or hashes.
@@ -282,6 +290,9 @@ class Broker final {
     // exact scope identity prevents a disconnected caller from selecting another route or scope.
     [[nodiscard]] auto revoke_scoped_relay_internal(const RouteId &route_id,
                                                     const RequestId &scope_id) -> Result<void>;
+    // Root-internal lifecycle transition. It closes scope and origin admission state while
+    // retaining pending outcome reservations; it never rewrites a committed job outcome.
+    [[nodiscard]] auto enter_maintenance_internal() -> Result<void>;
     [[nodiscard]] auto retire_internal(std::span<const BrokerLauncherBinding> launchers)
         -> Result<void>;
 
@@ -302,6 +313,9 @@ class Broker final {
     auto discard_expired(std::chrono::steady_clock::time_point now) -> void;
     [[nodiscard]] auto retire_pending(std::span<const BrokerLauncherBinding> launchers,
                                       std::chrono::steady_clock::time_point now) -> Result<void>;
+    [[nodiscard]] auto
+    reap_terminal_pending_after_maintenance(std::span<const BrokerLauncherBinding> launchers)
+        -> Result<void>;
     [[nodiscard]] auto reap_relay_capabilities() -> Result<void>;
     [[nodiscard]] auto cancel_tracked_job(Launcher &launcher, const RequestId &request_id)
         -> Result<void>;
@@ -326,6 +340,7 @@ class Broker final {
     std::map<std::array<std::byte, 16>, RetainedRelay> relay_capabilities_;
     std::map<std::array<std::byte, 16>, PendingAdmission> pending_requests_;
     std::unique_ptr<OriginPreflightRuntime> origin_preflight_;
+    bool admission_closed_{};
 };
 
 struct OriginAttestation final {

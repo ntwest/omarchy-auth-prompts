@@ -1,0 +1,651 @@
+#!/usr/bin/python3 -I
+"""Fixed, root-only activation and maintenance for remote privilege approval."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import secrets
+import stat
+import subprocess
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+from typing import TYPE_CHECKING, Final, Protocol
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
+
+
+_MAX_DOCUMENT_BYTES: Final = 1_000_000
+_HEX: Final = frozenset("0123456789abcdef")
+_BROKER_UNIT: Final = "omarchy-privilege-broker.service"
+_SEAT_UNIT: Final = "omarchy-privilege-seat.service"
+_POLICY_PREPARER: Final = "/usr/libexec/omarchy-privilege/policy-image-preparer"
+_BROKER_CONTROL: Final = "/usr/libexec/omarchy-privilege/broker-control.py"
+_SYSTEMCTL: Final = "/usr/bin/systemctl"
+
+
+class LifecycleError(ValueError):
+    """The lifecycle cannot make the requested safety-preserving transition."""
+
+
+@dataclass(frozen=True, slots=True)
+class Paths:
+    """Production paths; alternate paths are available only through the Python API."""
+
+    etc: Path = Path("/etc/omarchy-privilege")
+    state: Path = Path("/var/lib/omarchy-privilege")
+    policy: Path = Path("/var/lib/omarchy-privilege/policy")
+    runtime: Path = Path("/run/omarchy-privilege-broker")
+    cgroup: Path = Path("/sys/fs/cgroup/omarchy-privilege")
+    preparer: Path = Path(_POLICY_PREPARER)
+    broker_control: Path = Path(_BROKER_CONTROL)
+    broker: Path = Path("/usr/libexec/omarchy-privilege/privilege-broker")
+    seat: Path = Path("/usr/libexec/omarchy-privilege/privilege-seat-popup-service")
+    broker_unit: Path = Path("/usr/lib/systemd/system/omarchy-privilege-broker.service")
+    seat_unit: Path = Path("/usr/lib/systemd/system/omarchy-privilege-seat.service")
+
+    @property
+    def installed(self) -> Path:
+        return self.etc / "installed"
+
+    @property
+    def mode(self) -> Path:
+        return self.state / "mode"
+
+    @property
+    def epoch(self) -> Path:
+        return self.state / "profile-epoch"
+
+    @property
+    def root_policy(self) -> Path:
+        return self.etc / "root-policy-v1.json"
+
+    @property
+    def public(self) -> Path:
+        return self.etc / "public-enrollment-v2.json"
+
+    @property
+    def image(self) -> Path:
+        return self.policy / "profile.squashfs"
+
+    @property
+    def enrollment(self) -> Path:
+        return self.policy / "policy.enrollment"
+
+    @property
+    def review(self) -> Path:
+        return self.policy / "policy.review"
+
+    @property
+    def manifest(self) -> Path:
+        return self.policy / "profile-manifest.json"
+
+    @property
+    def broker_socket(self) -> Path:
+        return self.runtime / "broker.sock"
+
+    @property
+    def seat_runtime(self) -> Path:
+        return Path("/run/omarchy-privilege-seat")
+
+    @property
+    def seat_admission_socket(self) -> Path:
+        return self.seat_runtime / "admission.sock"
+
+    @property
+    def seat_signing_socket(self) -> Path:
+        return self.seat_runtime / "signing.sock"
+
+    @property
+    def seat_context_socket(self) -> Path:
+        return self.seat_runtime / "verifier-context.sock"
+
+
+@dataclass(frozen=True, slots=True)
+class BrokerStatus:
+    """The exact PMNT acknowledgement returned by the root broker peer."""
+
+    admission_closed: bool
+    scopes_closed: bool
+    active_committed_jobs: int
+
+
+class Backend(Protocol):
+    """Narrow system boundary; alternative implementations are test-only Python API inputs."""
+
+    def require_execution_context(self) -> None: ...
+
+    def secure_regular(self, path: Path) -> None: ...
+
+    def read(self, path: Path) -> bytes: ...
+
+    def boot_sha256(self) -> str: ...
+
+    def fresh_runtime_absent(self, paths: Paths) -> bool: ...
+
+    def write_maintenance(self, path: Path) -> None: ...
+
+    def run(self, argv: Sequence[str]) -> str: ...
+
+    def daemon_reload(self) -> None: ...
+
+    def start(self, unit: str) -> None: ...
+
+    def stop(self, unit: str) -> None: ...
+
+    def active(self, unit: str) -> bool: ...
+
+    def broker_status(self) -> BrokerStatus | None: ...
+
+
+def _secure_ancestors(path: Path) -> bool:
+    current = path.parent
+    while True:
+        try:
+            details = os.lstat(current)
+        except OSError:
+            return False
+        if (
+            not stat.S_ISDIR(details.st_mode)
+            or details.st_uid != 0
+            or details.st_mode & 0o022
+        ):
+            return False
+        if current == current.parent:
+            return True
+        current = current.parent
+
+
+@dataclass(slots=True)
+class SystemBackend:
+    """Production implementation with fixed commands, an empty environment, and no retries."""
+
+    def require_execution_context(self) -> None:
+        if os.getuid() != 0 or os.geteuid() != 0:
+            raise LifecycleError("real and effective UID 0 are required")
+        for name in ("mnt", "cgroup"):
+            try:
+                current = (Path("/proc/self/ns") / name).stat().st_ino
+                initial = (Path("/proc/1/ns") / name).stat().st_ino
+            except OSError as error:
+                raise LifecycleError("PID 1 namespaces are unavailable") from error
+            if current != initial:
+                raise LifecycleError(
+                    "lifecycle must run in PID 1 mount and cgroup namespaces"
+                )
+
+    def secure_regular(self, path: Path) -> None:
+        try:
+            details = os.lstat(path)
+        except OSError as error:
+            raise LifecycleError("root-owned runtime file is unavailable") from error
+        if (
+            not stat.S_ISREG(details.st_mode)
+            or details.st_uid != 0
+            or details.st_mode & 0o022
+            or not _secure_ancestors(path)
+        ):
+            raise LifecycleError("root-owned runtime file is unsafe")
+
+    def read(self, path: Path) -> bytes:
+        self.secure_regular(path)
+        try:
+            descriptor = os.open(path, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
+        except OSError as error:
+            raise LifecycleError("root-owned lifecycle input is unavailable") from error
+        try:
+            opened = os.fstat(descriptor)
+            expected = os.lstat(path)
+            if (
+                not stat.S_ISREG(opened.st_mode)
+                or opened.st_dev != expected.st_dev
+                or opened.st_ino != expected.st_ino
+                or opened.st_size > _MAX_DOCUMENT_BYTES
+            ):
+                raise LifecycleError("root-owned lifecycle input changed")
+            contents = bytearray()
+            while chunk := os.read(descriptor, 65_536):
+                contents.extend(chunk)
+                if len(contents) > _MAX_DOCUMENT_BYTES:
+                    raise LifecycleError("root-owned lifecycle input is too large")
+            return bytes(contents)
+        except OSError as error:
+            raise LifecycleError("root-owned lifecycle input is unreadable") from error
+        finally:
+            os.close(descriptor)
+
+    def boot_sha256(self) -> str:
+        import hashlib
+
+        try:
+            contents = Path("/proc/sys/kernel/random/boot_id").read_bytes()
+        except OSError as error:
+            raise LifecycleError("boot identity is unavailable") from error
+        if len(contents) != 37 or not contents.endswith(b"\n"):
+            raise LifecycleError("boot identity is invalid")
+        return hashlib.sha256(contents).hexdigest()
+
+    def fresh_runtime_absent(self, paths: Paths) -> bool:
+        for path in (
+            paths.broker_socket,
+            paths.seat_admission_socket,
+            paths.seat_signing_socket,
+            paths.seat_context_socket,
+            paths.cgroup,
+        ):
+            try:
+                os.lstat(path)
+            except FileNotFoundError:
+                continue
+            except OSError as error:
+                raise LifecycleError(
+                    "privilege runtime state is unavailable"
+                ) from error
+            return False
+        return True
+
+    def write_maintenance(self, path: Path) -> None:
+        if not _secure_ancestors(path):
+            raise LifecycleError("mode parent is unsafe")
+        try:
+            previous = os.lstat(path)
+        except FileNotFoundError:
+            previous = None
+        except OSError as error:
+            raise LifecycleError("mode file is unavailable") from error
+        if previous is not None and (
+            not stat.S_ISREG(previous.st_mode)
+            or previous.st_uid != 0
+            or previous.st_mode & 0o022
+        ):
+            raise LifecycleError("mode file is unsafe")
+        try:
+            parent = os.open(
+                path.parent,
+                os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW,
+            )
+        except OSError as error:
+            raise LifecycleError("mode parent is unavailable") from error
+        temporary = f".{path.name}.{os.getpid()}.{secrets.token_hex(16)}"
+        created = False
+        try:
+            descriptor = os.open(
+                temporary,
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC | os.O_NOFOLLOW,
+                0o644,
+                dir_fd=parent,
+            )
+            created = True
+            try:
+                os.fchmod(descriptor, 0o644)
+                contents = b"maintenance\n"
+                offset = 0
+                while offset < len(contents):
+                    offset += os.write(descriptor, contents[offset:])
+                os.fsync(descriptor)
+            finally:
+                os.close(descriptor)
+            os.replace(temporary, path.name, src_dir_fd=parent, dst_dir_fd=parent)
+            created = False
+            os.fsync(parent)
+        except OSError as error:
+            raise LifecycleError("maintenance mode cannot be persisted") from error
+        finally:
+            if created:
+                try:
+                    os.unlink(temporary, dir_fd=parent)
+                except OSError as error:
+                    active = sys.exception()
+                    if active is None:
+                        raise LifecycleError("temporary mode cleanup failed") from error
+                    active.add_note("temporary mode cleanup failed")
+            os.close(parent)
+
+    def _run(self, argv: Sequence[str]) -> str:
+        if not argv:
+            raise LifecycleError("fixed command is invalid")
+        command = tuple(argv)
+        preparer_activate = (
+            _POLICY_PREPARER,
+            "activate",
+            "/var/lib/omarchy-privilege/policy/profile.squashfs",
+            "/var/lib/omarchy-privilege/policy/policy.enrollment",
+            "/var/lib/omarchy-privilege/policy/policy.review",
+        )
+        allowed = {
+            (_POLICY_PREPARER, "status"),
+            (_POLICY_PREPARER, "maintenance"),
+            preparer_activate,
+            (_BROKER_CONTROL,),
+            (_SYSTEMCTL, "daemon-reload"),
+            (_SYSTEMCTL, "start", _BROKER_UNIT),
+            (_SYSTEMCTL, "start", _SEAT_UNIT),
+            (_SYSTEMCTL, "stop", _SEAT_UNIT),
+        }
+        if command not in allowed:
+            raise LifecycleError("command is not approved")
+        self.secure_regular(Path(command[0]))
+        try:
+            completed = subprocess.run(
+                command,
+                check=True,
+                capture_output=True,
+                env={},
+                text=True,
+                timeout=240,
+            )
+        except subprocess.CalledProcessError as error:
+            raw = error.stderr if isinstance(error.stderr, str) else ""
+            diagnostic = "".join(
+                character if 0x20 <= ord(character) <= 0x7E else " "
+                for character in raw[:1024]
+            ).strip()
+            operation = command[1] if len(command) > 1 else "request"
+            raise LifecycleError(
+                f"{Path(command[0]).name} {operation} exited {error.returncode}: {diagnostic}"
+            ) from error
+        except (OSError, subprocess.SubprocessError) as error:
+            raise LifecycleError("fixed lifecycle command failed") from error
+        return completed.stdout
+
+    def run(self, argv: Sequence[str]) -> str:
+        return self._run(argv)
+
+    def daemon_reload(self) -> None:
+        self._run((_SYSTEMCTL, "daemon-reload"))
+
+    def start(self, unit: str) -> None:
+        if unit not in {_BROKER_UNIT, _SEAT_UNIT}:
+            raise LifecycleError("service is not approved")
+        self._run((_SYSTEMCTL, "start", unit))
+
+    def stop(self, unit: str) -> None:
+        if unit != _SEAT_UNIT:
+            raise LifecycleError("service is not approved")
+        self._run((_SYSTEMCTL, "stop", unit))
+
+    def active(self, unit: str) -> bool:
+        if unit not in {_BROKER_UNIT, _SEAT_UNIT}:
+            raise LifecycleError("service is not approved")
+        self.secure_regular(Path(_SYSTEMCTL))
+        try:
+            completed = subprocess.run(
+                (_SYSTEMCTL, "is-active", "--quiet", unit),
+                check=False,
+                capture_output=True,
+                env={},
+                text=True,
+                timeout=240,
+            )
+        except (OSError, subprocess.SubprocessError) as error:
+            raise LifecycleError("fixed service status command failed") from error
+        return completed.returncode == 0
+
+    def broker_status(self) -> BrokerStatus | None:
+        self.secure_regular(Path(_BROKER_CONTROL))
+        try:
+            completed = subprocess.run(
+                (_BROKER_CONTROL,),
+                check=False,
+                capture_output=True,
+                env={},
+                text=True,
+                timeout=240,
+            )
+        except (OSError, subprocess.SubprocessError) as error:
+            raise LifecycleError("broker control command failed") from error
+        if completed.returncode != 0:
+            if completed.stderr in {
+                "broker-control: broker socket is unavailable\n",
+                "broker-control: broker socket ancestor is unavailable\n",
+            }:
+                return None
+            raise LifecycleError("broker control command failed")
+        try:
+            value: object = json.loads(completed.stdout)
+        except json.JSONDecodeError as error:
+            raise LifecycleError("broker control output is invalid") from error
+        if not isinstance(value, dict) or set(value) != {
+            "admission_closed",
+            "scopes_closed",
+            "active_committed_jobs",
+        }:
+            raise LifecycleError("broker control output is invalid")
+        admission = value["admission_closed"]
+        scopes = value["scopes_closed"]
+        jobs = value["active_committed_jobs"]
+        if (
+            type(admission) is not bool
+            or type(scopes) is not bool
+            or type(jobs) is not int
+        ):
+            raise LifecycleError("broker control output is invalid")
+        if jobs < 0 or jobs > 16:
+            raise LifecycleError("broker control output is invalid")
+        return BrokerStatus(admission, scopes, jobs)
+
+
+def _document(contents: bytes, *, label: str) -> dict[str, object]:
+    try:
+        value: object = json.loads(contents)
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise LifecycleError(f"{label} is invalid") from error
+    if not isinstance(value, dict):
+        raise LifecycleError(f"{label} is invalid")
+    return value
+
+
+def _hex(value: object, length: int, *, label: str) -> str:
+    if (
+        not isinstance(value, str)
+        or len(value) != length
+        or any(character not in _HEX for character in value)
+    ):
+        raise LifecycleError(f"{label} is invalid")
+    return value
+
+
+def _epoch(contents: bytes) -> int:
+    try:
+        text = contents.decode("ascii")
+    except UnicodeDecodeError as error:
+        raise LifecycleError("profile epoch is invalid") from error
+    if (
+        not text.endswith("\n")
+        or not text[:-1].isdecimal()
+        or text[:-1].startswith("0")
+    ):
+        raise LifecycleError("profile epoch is invalid")
+    return int(text[:-1])
+
+
+@dataclass(frozen=True, slots=True)
+class _Activation:
+    profile: str
+    image: str
+    verity: str
+    boot: str
+    starts_seat: bool
+
+
+@dataclass(slots=True)
+class Lifecycle:
+    """State machine for the installed helper; CLI construction has no configurable paths."""
+
+    backend: Backend
+    paths: Paths = Paths()
+
+    def initial_activate(self) -> None:
+        self.backend.require_execution_context()
+        activation = self._validate_initial_activation()
+        activation_attempted = False
+        try:
+            activation_attempted = True
+            output = self.backend.run(
+                (
+                    str(self.paths.preparer),
+                    "activate",
+                    str(self.paths.image),
+                    str(self.paths.enrollment),
+                    str(self.paths.review),
+                )
+            )
+            self._expect_profile(output, activation.profile)
+            self._expect_profile(
+                self.backend.run((str(self.paths.preparer), "status")),
+                activation.profile,
+            )
+            self.backend.daemon_reload()
+            self.backend.start(_BROKER_UNIT)
+            if activation.starts_seat:
+                self.backend.start(_SEAT_UNIT)
+            if not self.backend.active(_BROKER_UNIT) or (
+                activation.starts_seat and not self.backend.active(_SEAT_UNIT)
+            ):
+                raise LifecycleError("manually started privilege service is not active")
+        except BaseException as error:
+            if activation_attempted:
+                self._preserve_primary_after_activation(error)
+            raise
+
+    def maintenance(self) -> int:
+        self.backend.require_execution_context()
+        self.backend.write_maintenance(self.paths.mode)
+        self.backend.secure_regular(self.paths.seat_unit)
+        self.backend.stop(_SEAT_UNIT)
+        before = _epoch(self.backend.read(self.paths.epoch))
+        status = self.backend.broker_status()
+        if status is None:
+            if not self.backend.fresh_runtime_absent(self.paths):
+                raise LifecycleError(
+                    "broker is unavailable after privilege runtime started"
+                )
+            jobs = 0
+        else:
+            if not status.admission_closed or not status.scopes_closed:
+                raise LifecycleError("broker did not close admission and scopes")
+            jobs = status.active_committed_jobs
+        self._enter_native_maintenance(before)
+        return jobs
+
+    def _validate_initial_activation(self) -> _Activation:
+        for path in (
+            self.paths.installed,
+            self.paths.mode,
+            self.paths.epoch,
+            self.paths.root_policy,
+            self.paths.public,
+            self.paths.image,
+            self.paths.enrollment,
+            self.paths.review,
+            self.paths.manifest,
+            self.paths.preparer,
+            self.paths.broker_control,
+            self.paths.broker,
+            self.paths.seat,
+            self.paths.broker_unit,
+            self.paths.seat_unit,
+        ):
+            self.backend.secure_regular(path)
+        if self.backend.read(self.paths.installed) != b"installed\n":
+            raise LifecycleError("installed marker is invalid")
+        if self.backend.read(self.paths.mode) != b"maintenance\n":
+            raise LifecycleError("lifecycle mode is not maintenance")
+        if _epoch(self.backend.read(self.paths.epoch)) != 1:
+            raise LifecycleError("initial activation requires profile epoch 1")
+        if not self.backend.fresh_runtime_absent(self.paths):
+            raise LifecycleError(
+                "initial activation requires an absent privilege runtime"
+            )
+        manifest = _document(
+            self.backend.read(self.paths.manifest), label="profile manifest"
+        )
+        profile_record = manifest.get("profile")
+        if (
+            manifest.get("state") != "pending-activation"
+            or not isinstance(profile_record, dict)
+            or profile_record.get("profile") != "verified"
+        ):
+            raise LifecycleError("profile manifest is invalid")
+        profile = _hex(profile_record.get("profile_id"), 128, label="profile")
+        image = _hex(profile_record.get("image_sha256"), 64, label="profile image")
+        verity = _hex(profile_record.get("verity_sha256"), 64, label="profile verity")
+        root_policy = _document(
+            self.backend.read(self.paths.root_policy), label="root policy"
+        )
+        generation = root_policy.get("policy_generation")
+        current_boot = self.backend.boot_sha256()
+        if (
+            root_policy.get("version") != 1
+            or type(generation) is not int
+            or generation != 1
+            or root_policy.get("profile") != profile
+            or root_policy.get("boot_identity") != current_boot
+        ):
+            raise LifecycleError(
+                "root policy does not match the current profile and boot"
+            )
+        public = _document(
+            self.backend.read(self.paths.public), label="public enrollment"
+        )
+        local = public.get("local_machine")
+        routes = public.get("routes")
+        if (
+            public.get("version") != 2
+            or not isinstance(local, str)
+            or not isinstance(routes, list)
+        ):
+            raise LifecycleError("public enrollment is invalid")
+        starts_seat = any(
+            isinstance(route, dict) and route.get("seat") == local for route in routes
+        )
+        return _Activation(profile, image, verity, current_boot, starts_seat)
+
+    def _expect_profile(self, output: str, profile: str) -> None:
+        if output != f"profile=active profile_id={profile}\n":
+            raise LifecycleError(
+                "native profile activation did not verify the expected profile"
+            )
+
+    def _enter_native_maintenance(self, before: int) -> None:
+        output = self.backend.run((str(self.paths.preparer), "maintenance"))
+        if output != "maintenance=entered\n":
+            raise LifecycleError("native policy maintenance did not verify")
+        after = _epoch(self.backend.read(self.paths.epoch))
+        if after != before + 1:
+            raise LifecycleError("policy transition did not advance the profile epoch")
+
+    def _preserve_primary_after_activation(self, primary: BaseException) -> None:
+        try:
+            self.maintenance()
+        except BaseException as error:
+            primary.add_note(f"post-activation quiesce failed: {error}")
+
+
+def main(arguments: Sequence[str] | None = None) -> int:
+    """Run one fixed lifecycle transition with no environment or path configuration."""
+    parser = argparse.ArgumentParser(prog="omarchy-privilege-lifecycle")
+    parser.add_argument("operation", choices=("initial-activate", "maintenance"))
+    parsed = parser.parse_args(arguments)
+    lifecycle = Lifecycle(SystemBackend())
+    try:
+        if parsed.operation == "initial-activate":
+            lifecycle.initial_activate()
+        else:
+            print(
+                json.dumps(
+                    {"active_committed_jobs": lifecycle.maintenance()},
+                    separators=(",", ":"),
+                )
+            )
+    except LifecycleError as error:
+        print(f"omarchy-privilege-lifecycle: {error}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

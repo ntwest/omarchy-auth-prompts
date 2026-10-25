@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import hashlib
 import json
 import os
@@ -43,12 +44,18 @@ _ROOT_PAYLOADS = {
     "root_broker_relay": "/usr/libexec/omarchy-privilege/privilege-broker-relay",
     "policy_image_preparer": "/usr/libexec/omarchy-privilege/policy-image-preparer",
     "native_invocation_inspector": "/usr/libexec/omarchy-privilege/privilege-invocation-inspect",
+    "native_policy_checker": "/usr/libexec/omarchy-privilege/privilege-policy-check",
     "policy_image_manifest": "/var/lib/omarchy-privilege/policy/profile-manifest.json",
     "policy_image_snapshot": "/var/lib/omarchy-privilege/policy/profile.squashfs",
     "root_policy": "/etc/omarchy-privilege/root-policy-v1.json",
     "root_lifecycle_executor": "/usr/libexec/omarchy-privilege/install-root.py",
     "root_identity_preparer": "/usr/libexec/omarchy-privilege/prepare-identity.py",
     "root_policy_preparer": "/usr/libexec/omarchy-privilege/prepare-policy.py",
+    "root_policy_image_builder": "/usr/libexec/omarchy-privilege/build-policy-image.py",
+    "root_broker_control": "/usr/libexec/omarchy-privilege/broker-control.py",
+    "root_runtime_lifecycle": "/usr/libexec/omarchy-privilege/lifecycle.py",
+    "root_broker_unit": "/usr/lib/systemd/system/omarchy-privilege-broker.service",
+    "root_seat_unit": "/usr/lib/systemd/system/omarchy-privilege-seat.service",
     "privilege_popup_verify": "/usr/libexec/omarchy-privilege/privilege-popup-verify",
     "privilege_popup_reply": "/usr/libexec/omarchy-privilege/privilege-popup-reply",
     "root_seat_popup_service": (
@@ -69,9 +76,13 @@ _EXECUTABLE_ROLES = frozenset(
         "root_scoped_relay_launch",
         "policy_image_preparer",
         "native_invocation_inspector",
+        "native_policy_checker",
         "root_lifecycle_executor",
         "root_identity_preparer",
         "root_policy_preparer",
+        "root_policy_image_builder",
+        "root_broker_control",
+        "root_runtime_lifecycle",
         "policy_transition",
         "privilege_popup_verify",
         "privilege_popup_reply",
@@ -283,9 +294,25 @@ def _installed_privilege_payload_paths(root: Path) -> set[str]:
     assert "bin/privilege-seat" in release_files
     assert "bin/privilege-test-remote" in release_files
     payload = {"bin/privilege-seat", "bin/privilege-test-remote"}
-    payload.update(
-        str(path.relative_to(root)) for path in (root / "lib").glob("privilege_*.py")
-    )
+    pending = list((root / "lib").glob("privilege_*.py"))
+    visited: set[Path] = set()
+    while pending:
+        module = pending.pop()
+        if module in visited:
+            continue
+        visited.add(module)
+        for node in ast.walk(ast.parse(module.read_text())):
+            if isinstance(node, ast.Import):
+                names = [alias.name.split(".")[0] for alias in node.names]
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                names = [node.module.split(".")[0]]
+            else:
+                continue
+            for name in names:
+                dependency = root / "lib" / f"{name}.py"
+                if dependency.is_file() and dependency not in visited:
+                    pending.append(dependency)
+    payload.update(str(path.relative_to(root)) for path in visited)
     payload.update(
         path
         for path in release_files
@@ -316,6 +343,7 @@ def test_activation_bundle_role_catalogue_covers_every_install_boundary() -> Non
         "root_lifecycle_executor": "root/install-root.py",
         "root_identity_preparer": "root/prepare-identity.py",
         "root_policy_preparer": "root/prepare-policy.py",
+        "root_policy_image_builder": "root/build-policy-image.py",
         "privilege_popup_verify": "root/privilege-popup-verify",
         "privilege_popup_reply": "root/privilege-popup-reply",
         **_REQUIRED_ROOT_ARTIFACTS,
@@ -762,10 +790,28 @@ def test_root_command_refuses_without_the_explicit_inactive_template_flag() -> N
     assert "not installed" in result.stderr
 
 
-def test_static_service_and_maintenance_hook_are_fail_closed_templates() -> None:
+def test_maintenance_hook_covers_reviewed_sources_and_aborts_on_failure() -> None:
     root = Path(__file__).resolve().parent.parent
     hook = (root / "privilege/packaging/privilege-policy-maintenance.hook").read_text()
 
     assert not list((root / "privilege/systemd").glob("*.service"))
     assert "--inactive-template" not in hook
     assert "install-root.py maintenance" in hook
+    assert "AbortOnFail" in hook
+    assert "When = PreTransaction" in hook
+    source_directories = json.loads(
+        (root / "privilege/policy-profile-v1.json").read_text()
+    )["sourceDirectories"]
+    for directory in source_directories:
+        assert f"Target = {directory.lstrip('/')}/*\n" in hook
+    for operation in ("Install", "Upgrade", "Remove"):
+        assert f"Operation = {operation}\n" in hook
+    for unit in ("omarchy-privilege-broker", "omarchy-privilege-seat"):
+        contents = (root / f"privilege/packaging/{unit}.service").read_text()
+        assert "UMask=0022" in contents
+        assert "[Install]" not in contents
+    broker_unit = (
+        root / "privilege/packaging/omarchy-privilege-broker.service"
+    ).read_text()
+    assert "Requires=polkit.service" not in broker_unit
+    assert "Wants=polkit.service" in broker_unit

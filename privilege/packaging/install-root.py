@@ -1,26 +1,28 @@
 #!/usr/bin/python3 -I
-"""Prepare an inactive privilege candidate; lifecycle remains unavailable."""
+"""Stage pinned candidates and install the initial root privilege service."""
 
 from __future__ import annotations
 
 import argparse
+import base64
 import hashlib
 import json
 import os
 import shutil
 import stat
+import subprocess
 import sys
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING, Final, Literal
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Callable, Sequence
     from typing import TypeIs
 
 _ROOT: Final = Path("/var/lib/omarchy-privilege-staging")
-_LIFECYCLE: Final = ("enroll", "activate-profile", "maintenance", "disable", "rollback")
+_LIFECYCLE: Final = ("activate-profile", "maintenance", "disable", "rollback")
 _MAX_ARTIFACT_BYTES: Final = 64 * 1024 * 1024
 _MAX_MANIFEST_BYTES: Final = 1_000_000
 _USER_PAYLOAD_PREFIX: Final = (
@@ -28,16 +30,916 @@ _USER_PAYLOAD_PREFIX: Final = (
 )
 _DIRECTORY_FLAGS: Final = os.O_RDONLY | os.O_CLOEXEC | os.O_DIRECTORY | os.O_NOFOLLOW
 _REGULAR_FLAGS: Final = os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK
+_MACHINE_HOSTNAMES: Final = {
+    "main": "omarchy-main",
+    "laptop": "omarchy-legion-laptop",
+}
+_PLAN_FILES: Final = (
+    "public-enrollment-v2.json",
+    "administrator-enrollment-v1",
+    "root-policy-v1.json",
+    "owner-0406",
+    "owner-0407",
+)
+_RUNTIME_DESTINATIONS: Final = {
+    "helper_verify": "/usr/libexec/omarchy-privilege/privilege-verify",
+    "helper_manifest": "/usr/lib/omarchy-privilege/manifest.json",
+    "helper_sign": "/usr/libexec/omarchy-privilege/privilege-sign",
+    "helper_broker_sign": "/usr/libexec/omarchy-privilege/privilege-broker-sign",
+    "native_broker": "/usr/libexec/omarchy-privilege/privilege-broker",
+    "native_protocol": "/usr/share/omarchy-privilege/protocol-v2.json",
+    "root_scoped_relay": "/usr/libexec/omarchy-privilege/privilege-scoped-relay",
+    "root_scoped_relay_launch": "/usr/libexec/omarchy-privilege/privilege-scoped-relay-launch",
+    "root_broker_relay": "/usr/libexec/omarchy-privilege/privilege-broker-relay",
+    "policy_image_preparer": "/usr/libexec/omarchy-privilege/policy-image-preparer",
+    "native_invocation_inspector": "/usr/libexec/omarchy-privilege/privilege-invocation-inspect",
+    "native_policy_checker": "/usr/libexec/omarchy-privilege/privilege-policy-check",
+    "root_lifecycle_executor": "/usr/libexec/omarchy-privilege/install-root.py",
+    "root_broker_control": "/usr/libexec/omarchy-privilege/broker-control.py",
+    "root_runtime_lifecycle": "/usr/libexec/omarchy-privilege/lifecycle.py",
+    "root_broker_unit": "/usr/lib/systemd/system/omarchy-privilege-broker.service",
+    "root_seat_unit": "/usr/lib/systemd/system/omarchy-privilege-seat.service",
+    "policy_maintenance_hook": "/usr/share/libalpm/hooks/privilege-policy-maintenance.hook",
+    "privilege_popup_verify": "/usr/libexec/omarchy-privilege/privilege-popup-verify",
+    "privilege_popup_reply": "/usr/libexec/omarchy-privilege/privilege-popup-reply",
+    "root_seat_popup_service": "/usr/libexec/omarchy-privilege/privilege-seat-popup-service",
+    "policy_transition": "/usr/lib/omarchy-privilege/policy-transition",
+}
+_PLAN_DESTINATIONS: Final = {
+    "public-enrollment-v2.json": "/etc/omarchy-privilege/public-enrollment-v2.json",
+    "administrator-enrollment-v1": "/etc/omarchy-privilege/administrator-enrollment-v1",
+    "root-policy-v1.json": "/etc/omarchy-privilege/root-policy-v1.json",
+}
+_IDENTITY_DESTINATIONS: Final = (
+    "/var/lib/omarchy-privilege/identity/target-broker-ed25519",
+    "/var/lib/omarchy-privilege/identity/seat-broker-ed25519",
+)
+_POLICY_CHECKER_OUTPUT: Final = b"policy=verified\n"
+_MAX_CHECKER_OUTPUT_BYTES: Final = 4096
+_SEAT_SERVICE_CONFIGURATION: Final = (
+    b"admission_open_milliseconds=2000\nmaximum_reply_milliseconds=120000\n"
+)
+
+
+def runtime_roles() -> tuple[str, ...]:
+    """Return the fixed root artifact roles required for initial enrollment."""
+    return tuple(_RUNTIME_DESTINATIONS)
+
+
+@dataclass(frozen=True, slots=True)
+class _EnrollmentPlan:
+    candidate_sha256: str
+    profile_source_sha256: str
+    profile_review_sha256: str
+    public_enrollment_sha256: str
+    administrator_enrollment_sha256: str
+    root_policy_sha256: str
+    bootstrap_private_key_sha256: str
+    owner_0406_sha256: str
+    owner_0407_sha256: str
 
 
 class RootPreparationError(ValueError):
     """A candidate cannot be checked or staged safely."""
 
 
+def _required_sha256(value: object) -> str:
+    if not _is_sha256(value):
+        raise RootPreparationError("enrollment plan SHA-256 is invalid")
+    return value
+
+
+def _read_path_regular(path: Path, maximum: int, *, label: str) -> bytes:
+    try:
+        descriptor = os.open(path, _REGULAR_FLAGS)
+    except OSError as error:
+        raise RootPreparationError(f"{label} is unavailable") from error
+    try:
+        details = os.fstat(descriptor)
+        if not stat.S_ISREG(details.st_mode) or details.st_size > maximum:
+            raise RootPreparationError(f"{label} is unsafe")
+        return _read_limited(descriptor, maximum, label=label)
+    finally:
+        os.close(descriptor)
+
+
+def _read_enrollment_plan(
+    root: Path, expected: str, machine: Literal["main", "laptop"]
+) -> _EnrollmentPlan:
+    if not _is_sha256(expected):
+        raise RootPreparationError("enrollment plan SHA-256 is invalid")
+    directory = root / "enrollment" / machine / expected
+    contents = _read_path_regular(
+        directory / "plan.json", _MAX_MANIFEST_BYTES, label="enrollment plan"
+    )
+    if hashlib.sha256(contents).hexdigest() != expected:
+        raise RootPreparationError("enrollment plan SHA-256 differs")
+    try:
+        value: object = json.loads(contents, object_pairs_hook=_decode_object)
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise RootPreparationError("enrollment plan is invalid") from error
+    required = {
+        "version",
+        "operation",
+        "candidate_sha256",
+        "profile_source_sha256",
+        "profile_review_sha256",
+        "public_enrollment_sha256",
+        "administrator_enrollment_sha256",
+        "root_policy_sha256",
+        "bootstrap_private_key_sha256",
+        "owner_handles",
+    }
+    if (
+        not _is_object(value)
+        or set(value) != required
+        or type(value.get("version")) is not int
+        or value.get("version") != 1
+        or value.get("operation") != "initial-enrollment"
+    ):
+        raise RootPreparationError("enrollment plan is invalid")
+    owner_handles = value.get("owner_handles")
+    if not _is_object(owner_handles) or set(owner_handles) != {"0406", "0407"}:
+        raise RootPreparationError("enrollment owner handles are invalid")
+    candidate = value.get("candidate_sha256")
+    profile_source = value.get("profile_source_sha256")
+    profile_review = value.get("profile_review_sha256")
+    public_enrollment = value.get("public_enrollment_sha256")
+    administrator_enrollment = value.get("administrator_enrollment_sha256")
+    root_policy = value.get("root_policy_sha256")
+    bootstrap_private_key = value.get("bootstrap_private_key_sha256")
+    owner_0406 = owner_handles.get("0406")
+    owner_0407 = owner_handles.get("0407")
+    plan = _EnrollmentPlan(
+        candidate_sha256=_required_sha256(candidate),
+        profile_source_sha256=_required_sha256(profile_source),
+        profile_review_sha256=_required_sha256(profile_review),
+        public_enrollment_sha256=_required_sha256(public_enrollment),
+        administrator_enrollment_sha256=_required_sha256(administrator_enrollment),
+        root_policy_sha256=_required_sha256(root_policy),
+        bootstrap_private_key_sha256=_required_sha256(bootstrap_private_key),
+        owner_0406_sha256=_required_sha256(owner_0406),
+        owner_0407_sha256=_required_sha256(owner_0407),
+    )
+    expected_files = {
+        "public-enrollment-v2.json": plan.public_enrollment_sha256,
+        "administrator-enrollment-v1": plan.administrator_enrollment_sha256,
+        "root-policy-v1.json": plan.root_policy_sha256,
+        "owner-0406": plan.owner_0406_sha256,
+        "owner-0407": plan.owner_0407_sha256,
+    }
+    for name, digest in expected_files.items():
+        if (
+            hashlib.sha256(
+                _read_path_regular(
+                    directory / name, _MAX_ARTIFACT_BYTES, label="enrollment input"
+                )
+            ).hexdigest()
+            != digest
+        ):
+            raise RootPreparationError("enrollment input SHA-256 differs")
+    return plan
+
+
+def preflight_enrollment(
+    candidate_sha256: str,
+    plan_sha256: str,
+    *,
+    machine: Literal["main", "laptop"] = "main",
+    root_path: Path = _ROOT,
+) -> _EnrollmentPlan:
+    """Validate fixed initial-enrollment inputs without changing host state."""
+    plan = _read_enrollment_plan(root_path, plan_sha256, machine)
+    if plan.candidate_sha256 != candidate_sha256:
+        raise RootPreparationError("enrollment plan candidate differs")
+    profile = (
+        root_path
+        / "profiles"
+        / machine
+        / (f"{plan.profile_source_sha256}-{plan.profile_review_sha256}")
+        / "manifest.json"
+    )
+    _read_path_regular(profile, _MAX_MANIFEST_BYTES, label="staged profile")
+    key = root_path / "bootstrap" / machine / "broker_ed25519"
+    if not key.exists():
+        key = root_path / "bootstrap" / machine / "key"
+    if (
+        hashlib.sha256(
+            _read_path_regular(key, _MAX_ARTIFACT_BYTES, label="bootstrap key")
+        ).hexdigest()
+        != plan.bootstrap_private_key_sha256
+    ):
+        raise RootPreparationError("bootstrap private key SHA-256 differs")
+    return plan
+
+
+def _destination(root: Path, absolute: str) -> Path:
+    return root / absolute.removeprefix("/")
+
+
+def _open_enrollment_directory(
+    path: Path, *, required_uid: int, create_mode: int | None = None
+) -> int:
+    if not path.is_absolute():
+        raise RootPreparationError("enrollment directory must be absolute")
+    descriptor = os.open("/", _DIRECTORY_FLAGS)
+    try:
+        for index, component in enumerate(path.parts[1:]):
+            final = index == len(path.parts) - 2
+            mode = create_mode if final and create_mode is not None else 0o755
+            created = False
+            try:
+                child = os.open(component, _DIRECTORY_FLAGS, dir_fd=descriptor)
+            except FileNotFoundError:
+                if create_mode is None:
+                    raise
+                os.mkdir(component, mode=mode, dir_fd=descriptor)
+                created = True
+                child = os.open(component, _DIRECTORY_FLAGS, dir_fd=descriptor)
+            try:
+                if created:
+                    os.fchmod(child, mode)
+                details = os.fstat(child)
+                temporary_root = (
+                    required_uid != 0
+                    and path.parts[: index + 2] == ("/", "tmp")
+                    and details.st_uid == 0
+                    and bool(details.st_mode & stat.S_ISVTX)
+                )
+                if (
+                    not stat.S_ISDIR(details.st_mode)
+                    or details.st_uid not in {0, required_uid}
+                    or (details.st_mode & 0o022 and not temporary_root)
+                    or (
+                        final
+                        and create_mode is not None
+                        and (
+                            details.st_uid != required_uid
+                            or stat.S_IMODE(details.st_mode) != create_mode
+                        )
+                    )
+                ):
+                    raise RootPreparationError("enrollment directory is unsafe")
+                if created:
+                    os.fsync(child)
+                    os.fsync(descriptor)
+            except BaseException:
+                os.close(child)
+                raise
+            os.close(descriptor)
+            descriptor = child
+        result = descriptor
+        descriptor = -1
+        return result
+    except OSError as error:
+        raise RootPreparationError("enrollment directory is unavailable") from error
+    finally:
+        if descriptor >= 0:
+            os.close(descriptor)
+
+
+def _ensure_directory(path: Path, mode: int, required_uid: int) -> None:
+    descriptor = _open_enrollment_directory(
+        path, required_uid=required_uid, create_mode=mode
+    )
+    os.close(descriptor)
+
+
+def _copy_pinned(source: Path, destination: Path, digest: str, mode: int) -> None:
+    contents = _read_path_regular(
+        source, _MAX_ARTIFACT_BYTES, label="enrollment source"
+    )
+    if hashlib.sha256(contents).hexdigest() != digest:
+        raise RootPreparationError("enrollment source SHA-256 differs")
+    _write_initial(destination, contents, mode)
+
+
+def _write_initial(destination: Path, contents: bytes, mode: int) -> None:
+    parent = _open_enrollment_directory(destination.parent, required_uid=os.getuid())
+    descriptor = -1
+    try:
+        descriptor = os.open(
+            destination.name,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+            mode,
+            dir_fd=parent,
+        )
+        os.fchmod(descriptor, mode)
+        with os.fdopen(descriptor, "wb", closefd=False) as output:
+            output.write(contents)
+            output.flush()
+            os.fsync(descriptor)
+        os.fsync(parent)
+    except FileExistsError as error:
+        raise RootPreparationError(
+            "initial enrollment destination already exists"
+        ) from error
+    except OSError as error:
+        raise RootPreparationError(
+            "initial enrollment destination cannot be written"
+        ) from error
+    finally:
+        if descriptor >= 0:
+            os.close(descriptor)
+        os.close(parent)
+
+
+def _document_object(contents: bytes, *, label: str) -> dict[str, object]:
+    try:
+        value: object = json.loads(contents, object_pairs_hook=_decode_object)
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise RootPreparationError(f"{label} is invalid") from error
+    if not _is_object(value):
+        raise RootPreparationError(f"{label} is invalid")
+    return value
+
+
+def _exact_object(value: object, keys: set[str], *, label: str) -> dict[str, object]:
+    if not _is_object(value) or set(value) != keys:
+        raise RootPreparationError(f"{label} is invalid")
+    return value
+
+
+def _required_text(value: object, *, label: str) -> str:
+    if not isinstance(value, str) or not value:
+        raise RootPreparationError(f"{label} is invalid")
+    return value
+
+
+def _required_sha_text(value: object, *, label: str) -> str:
+    if not _is_sha256(value):
+        raise RootPreparationError(f"{label} is invalid")
+    return value
+
+
+def _required_hex(value: object, length: int, *, label: str) -> str:
+    if (
+        not isinstance(value, str)
+        or len(value) != length
+        or any(character not in "0123456789abcdef" for character in value)
+    ):
+        raise RootPreparationError(f"{label} is invalid")
+    return value
+
+
+def _required_array(value: object, *, label: str) -> list[object]:
+    if not _is_list(value) or not value:
+        raise RootPreparationError(f"{label} is invalid")
+    return value
+
+
+def _machine_pins(public: dict[str, object], machine: str) -> dict[str, str]:
+    if public.get("version") != 2 or public.get("local_machine") != machine:
+        raise RootPreparationError("public enrollment machine is invalid")
+    pins: dict[str, str] = {}
+    for item in _required_array(
+        public.get("machines"), label="public enrollment machines"
+    ):
+        record = _exact_object(
+            item,
+            {"id", "label", "broker_public_key"},
+            label="public enrollment machine",
+        )
+        machine_id = _required_text(record.get("id"), label="public enrollment machine")
+        pin = _required_text(
+            record.get("broker_public_key"), label="public enrollment machine"
+        )
+        try:
+            raw = base64.b64decode(pin, validate=True)
+        except ValueError as error:
+            raise RootPreparationError(
+                "public enrollment machine is invalid"
+            ) from error
+        if (
+            base64.b64encode(raw).decode("ascii") != pin
+            or len(raw) != 51
+            or not raw.startswith(b"\x00\x00\x00\x0bssh-ed25519\x00\x00\x00\x20")
+            or machine_id in pins
+        ):
+            raise RootPreparationError("public enrollment machine is invalid")
+        pins[machine_id] = pin
+    if machine not in pins:
+        raise RootPreparationError("public enrollment local machine is missing")
+    return pins
+
+
+def _public_keys(public: dict[str, object]) -> dict[str, tuple[str, str]]:
+    keys: dict[str, tuple[str, str]] = {}
+    for item in _required_array(public.get("keys"), label="public enrollment keys"):
+        record = _exact_object(
+            item,
+            {"fingerprint", "label", "public_key"},
+            label="public enrollment key",
+        )
+        label = _required_text(record.get("label"), label="public enrollment key")
+        fingerprint = _required_text(
+            record.get("fingerprint"), label="public enrollment key"
+        )
+        public_key = _required_text(
+            record.get("public_key"), label="public enrollment key"
+        )
+        if label not in {"0406", "0407"} or label in keys:
+            raise RootPreparationError("public enrollment key is invalid")
+        keys[label] = (fingerprint, public_key)
+    if set(keys) != {"0406", "0407"}:
+        raise RootPreparationError("public enrollment keys are incomplete")
+    return keys
+
+
+def _ssh_ed25519_public_blob(value: str) -> str:
+    fields = value.split(" ")
+    if len(fields) != 2 or fields[0] != "ssh-ed25519":
+        raise RootPreparationError("software broker public key is invalid")
+    try:
+        raw = base64.b64decode(fields[1], validate=True)
+    except ValueError as error:
+        raise RootPreparationError("software broker public key is invalid") from error
+    if (
+        len(raw) != 51
+        or not raw.startswith(b"\x00\x00\x00\x0bssh-ed25519\x00\x00\x00\x20")
+        or base64.b64encode(raw).decode("ascii") != fields[1]
+    ):
+        raise RootPreparationError("software broker public key is invalid")
+    return fields[1]
+
+
+def _ssh_public_key(path: Path) -> str:
+    try:
+        completed = subprocess.run(
+            ("/usr/bin/ssh-keygen", "-y", "-f", str(path)),
+            check=False,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            env={},
+            timeout=5,
+        )
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise RootPreparationError("root key binding cannot be verified") from error
+    if (
+        completed.returncode != 0
+        or len(completed.stdout) > _MAX_CHECKER_OUTPUT_BYTES
+        or not completed.stdout.endswith(b"\n")
+    ):
+        raise RootPreparationError("root key binding cannot be verified")
+    try:
+        return completed.stdout.decode("ascii").removesuffix("\n")
+    except UnicodeDecodeError as error:
+        raise RootPreparationError("root key binding cannot be verified") from error
+
+
+def _validate_root_policy(
+    policy: dict[str, object],
+    *,
+    public: dict[str, object],
+    profile: dict[str, object],
+    plan: _EnrollmentPlan,
+    machine: str,
+    bootstrap: Path,
+    ssh_public_key: Callable[[Path], str],
+) -> str:
+    _exact_object(
+        public,
+        {"version", "local_machine", "machines", "keys", "routes"},
+        label="public enrollment",
+    )
+    expected = {
+        "version",
+        "boot_identity",
+        "profile",
+        "policy_generation",
+        "limits",
+        "routes",
+        "displayed_keys",
+    }
+    _exact_object(policy, expected, label="root policy")
+    if policy.get("version") != 1 or policy.get("policy_generation") != 1:
+        raise RootPreparationError("root policy initial generation is invalid")
+    boot = _required_sha_text(policy.get("boot_identity"), label="root policy boot")
+    if boot != _boot_sha256():
+        raise RootPreparationError("root policy boot differs")
+    pending = _exact_object(
+        profile,
+        {
+            "state",
+            "inventory_sha256",
+            "source_tree_sha256",
+            "review_sha256",
+            "profile",
+        },
+        label="staged profile",
+    )
+    profile_record = _exact_object(
+        pending.get("profile"),
+        {
+            "profile",
+            "profile_id",
+            "source_tree_sha256",
+            "image_sha256",
+            "verity_sha256",
+        },
+        label="staged profile",
+    )
+    profile_id = _required_text(
+        profile_record.get("profile_id"), label="staged profile"
+    )
+    image_sha256 = _required_sha_text(
+        profile_record.get("image_sha256"), label="staged profile"
+    )
+    _required_sha_text(profile_record.get("verity_sha256"), label="staged profile")
+    if (
+        pending.get("state") != "pending-activation"
+        or pending.get("source_tree_sha256") != plan.profile_source_sha256
+        or pending.get("review_sha256") != plan.profile_review_sha256
+        or profile_record.get("profile") != "verified"
+        or profile_record.get("source_tree_sha256") != plan.profile_source_sha256
+        or len(profile_id) != 128
+        or any(character not in "0123456789abcdef" for character in profile_id)
+        or policy.get("profile") != profile_id
+    ):
+        raise RootPreparationError("root policy profile differs")
+    pins = _machine_pins(public, machine)
+    public_keys = _public_keys(public)
+    if _ssh_ed25519_public_blob(ssh_public_key(bootstrap)) != pins[machine]:
+        raise RootPreparationError("bootstrap broker key differs from enrollment")
+    displayed: dict[str, tuple[str, str]] = {}
+    for item in _required_array(policy.get("displayed_keys"), label="root policy keys"):
+        record = _exact_object(
+            item,
+            {"label", "fingerprint", "public_key"},
+            label="root policy key",
+        )
+        label = _required_text(record.get("label"), label="root policy key")
+        fingerprint = _required_text(record.get("fingerprint"), label="root policy key")
+        public_key = _required_text(record.get("public_key"), label="root policy key")
+        if label in displayed:
+            raise RootPreparationError("root policy keys are duplicated")
+        displayed[label] = (fingerprint, public_key)
+    if displayed != public_keys:
+        raise RootPreparationError("root policy keys differ from public enrollment")
+    public_routes: dict[str, tuple[str, str, str, tuple[str, ...]]] = {}
+    for item in _required_array(public.get("routes"), label="public enrollment routes"):
+        record = _exact_object(
+            item,
+            {"route_id", "requester", "target", "seat", "selected_keys", "host"},
+            label="public enrollment route",
+        )
+        route_id = _required_hex(
+            record.get("route_id"), 32, label="public enrollment route"
+        )
+        selected = tuple(
+            _required_text(value, label="public enrollment route")
+            for value in _required_array(
+                record.get("selected_keys"), label="public enrollment route"
+            )
+        )
+        if len(selected) != len(set(selected)) or route_id in public_routes:
+            raise RootPreparationError("public enrollment route is invalid")
+        public_routes[route_id] = (
+            _required_text(record.get("requester"), label="public enrollment route"),
+            _required_text(record.get("target"), label="public enrollment route"),
+            _required_text(record.get("seat"), label="public enrollment route"),
+            selected,
+        )
+    seen_routes: set[str] = set()
+    for item in _required_array(policy.get("routes"), label="root policy routes"):
+        record = _exact_object(
+            item,
+            {
+                "id",
+                "requester",
+                "target",
+                "seat",
+                "requester_broker",
+                "target_broker",
+                "seat_broker",
+                "selected_key",
+                "allowed_keys",
+                "caller_uids",
+                "administrator_uids",
+                "route_seconds",
+            },
+            label="root policy route",
+        )
+        route_id = _required_hex(record.get("id"), 32, label="root policy route")
+        public_route = public_routes.get(route_id)
+        if route_id in seen_routes or public_route is None:
+            raise RootPreparationError(
+                "root policy route differs from public enrollment"
+            )
+        requester, target, seat, selected = public_route
+        if (
+            (record.get("requester"), record.get("target"), record.get("seat"))
+            != (requester, target, seat)
+            or record.get("requester_broker") != "ssh-ed25519 " + pins[requester]
+            or record.get("target_broker") != "ssh-ed25519 " + pins[target]
+            or record.get("seat_broker") != "ssh-ed25519 " + pins[seat]
+            or record.get("selected_key") != public_keys["0407"][0]
+            or record.get("allowed_keys") != list(selected)
+            or record.get("caller_uids") != [1000]
+            or record.get("administrator_uids") != [1000]
+            or record.get("route_seconds") != 600
+        ):
+            raise RootPreparationError(
+                "root policy route differs from public enrollment"
+            )
+        seen_routes.add(route_id)
+    if set(public_routes) != seen_routes:
+        raise RootPreparationError("root policy routes differ from public enrollment")
+    return image_sha256
+
+
+def _boot_sha256() -> str:
+    return hashlib.sha256(
+        _read_path_regular(
+            Path("/proc/sys/kernel/random/boot_id"), 128, label="boot identity"
+        )
+    ).hexdigest()
+
+
+def _run_policy_checker(path: Path, document: bytes) -> None:
+    try:
+        completed = subprocess.run(
+            (str(path),),
+            check=False,
+            input=document,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            env={},
+            timeout=5,
+        )
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise RootPreparationError("native root policy check failed") from error
+    if (
+        completed.returncode != 0
+        or len(completed.stdout) > _MAX_CHECKER_OUTPUT_BYTES
+        or completed.stdout != _POLICY_CHECKER_OUTPUT
+    ):
+        raise RootPreparationError("native root policy check failed")
+
+
+def _hash_regular(path: Path, *, label: str) -> str:
+    try:
+        descriptor = os.open(path, _REGULAR_FLAGS)
+    except OSError as error:
+        raise RootPreparationError(f"{label} is unavailable") from error
+    try:
+        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+            raise RootPreparationError(f"{label} is unsafe")
+        digest = hashlib.sha256()
+        while chunk := os.read(descriptor, 65_536):
+            digest.update(chunk)
+        return digest.hexdigest()
+    except OSError as error:
+        raise RootPreparationError(f"{label} is unreadable") from error
+    finally:
+        os.close(descriptor)
+
+
+def _link_profile(
+    source: Path, policy: Path, manifest: bytes, image_sha256: str
+) -> None:
+    image = source / "policy.squashfs"
+    try:
+        details = image.lstat()
+    except OSError as error:
+        raise RootPreparationError("staged policy image is unavailable") from error
+    if image.is_symlink() or not stat.S_ISREG(details.st_mode) or details.st_size == 0:
+        raise RootPreparationError("staged policy image is unsafe")
+    if _hash_regular(image, label="staged policy image") != image_sha256:
+        raise RootPreparationError("staged policy image differs from profile")
+    target = policy / "profile.squashfs"
+    if target.exists() or target.is_symlink():
+        raise RootPreparationError("initial enrollment destination already exists")
+    try:
+        os.link(image, target, follow_symlinks=False)
+        descriptor = _open_enrollment_directory(policy, required_uid=os.getuid())
+        try:
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
+    except OSError as error:
+        raise RootPreparationError(
+            "staged policy image cannot retain fs-verity"
+        ) from error
+    _write_initial(policy / "profile-manifest.json", manifest, 0o600)
+
+
+def _profile_evidence(source: Path, plan: _EnrollmentPlan) -> tuple[bytes, bytes]:
+    enrollment = _read_path_regular(
+        source / "policy.enrollment", _MAX_MANIFEST_BYTES, label="policy enrollment"
+    )
+    review = _read_path_regular(
+        source / "policy.review", _MAX_MANIFEST_BYTES, label="policy review"
+    )
+    if hashlib.sha256(review).hexdigest() != plan.profile_review_sha256:
+        raise RootPreparationError("policy review differs from profile")
+    try:
+        lines = enrollment.decode("utf-8").splitlines()
+    except UnicodeDecodeError as error:
+        raise RootPreparationError("policy enrollment is invalid") from error
+    if (
+        len(lines) < 4
+        or lines[0] != "version=1"
+        or lines[1] != "source_tree_sha256=" + plan.profile_source_sha256
+        or lines[2] != "review_evidence_sha256=" + plan.profile_review_sha256
+        or any(
+            not line.startswith("mapping=") or len(line) == len("mapping=")
+            for line in lines[3:]
+        )
+        or enrollment.count(b"\n") != len(lines)
+    ):
+        raise RootPreparationError("policy enrollment is invalid")
+    return enrollment, review
+
+
+def enroll(
+    candidate_sha256: str,
+    plan_sha256: str,
+    *,
+    staging_root: Path = _ROOT,
+    destination_root: Path = Path("/"),
+    required_uid: int = 0,
+    effective_uid: int | None = None,
+    ssh_public_key: Callable[[Path], str] | None = None,
+    machine: Literal["main", "laptop"] = "main",
+    hostname: str | None = None,
+) -> None:
+    """Perform one no-overwrite initial enrollment while remaining in maintenance."""
+    if (
+        os.getuid() != required_uid
+        or (os.geteuid() if effective_uid is None else effective_uid) != required_uid
+    ):
+        raise RootPreparationError(
+            "initial enrollment requires real and effective UID 0"
+        )
+    staging_descriptor = _open_staging_root(staging_root, required_uid)
+    directory: int | None = None
+    try:
+        if _MACHINE_HOSTNAMES.get(machine) != (
+            os.uname().nodename if hostname is None else hostname
+        ):
+            raise RootPreparationError(
+                "initial enrollment machine does not match hostname"
+            )
+        plan = preflight_enrollment(
+            candidate_sha256, plan_sha256, machine=machine, root_path=staging_root
+        )
+        candidate = staging_root / candidate_sha256
+        directory = _open_candidate_directory(candidate)
+        manifest = _validate_candidate(directory, candidate_sha256)
+        artifacts = {artifact.role: artifact for artifact in manifest.artifacts}
+        if not set(_RUNTIME_DESTINATIONS).issubset(artifacts):
+            raise RootPreparationError("candidate lacks required runtime artifacts")
+        plan_directory = staging_root / "enrollment" / machine / plan_sha256
+        administrator_bytes = _read_path_regular(
+            plan_directory / "administrator-enrollment-v1",
+            _MAX_MANIFEST_BYTES,
+            label="administrator enrollment",
+        )
+        if administrator_bytes != b"version=1\nuid=1000\n":
+            raise RootPreparationError(
+                "administrator enrollment differs from root policy"
+            )
+        public_bytes = _read_path_regular(
+            plan_directory / "public-enrollment-v2.json",
+            _MAX_MANIFEST_BYTES,
+            label="public enrollment",
+        )
+        policy_bytes = _read_path_regular(
+            plan_directory / "root-policy-v1.json",
+            _MAX_MANIFEST_BYTES,
+            label="root policy",
+        )
+        profile_directory = (
+            staging_root
+            / "profiles"
+            / machine
+            / f"{plan.profile_source_sha256}-{plan.profile_review_sha256}"
+        )
+        profile_bytes = _read_path_regular(
+            profile_directory / "manifest.json",
+            _MAX_MANIFEST_BYTES,
+            label="staged profile",
+        )
+        bootstrap = staging_root / "bootstrap" / machine / "broker_ed25519"
+        if not bootstrap.exists():
+            bootstrap = staging_root / "bootstrap" / machine / "key"
+        public = _document_object(public_bytes, label="public enrollment")
+        policy = _document_object(policy_bytes, label="root policy")
+        profile = _document_object(profile_bytes, label="staged profile")
+        enrollment_evidence, review_evidence = _profile_evidence(
+            profile_directory, plan
+        )
+        derive_public = _ssh_public_key if ssh_public_key is None else ssh_public_key
+        image_sha256 = _validate_root_policy(
+            policy,
+            public=public,
+            profile=profile,
+            plan=plan,
+            machine=machine,
+            bootstrap=bootstrap,
+            ssh_public_key=derive_public,
+        )
+        for label, expected in _public_keys(public).items():
+            handle = plan_directory / f"owner-{label}"
+            if derive_public(handle) != expected[1]:
+                raise RootPreparationError("owner hardware key differs from enrollment")
+        checker = artifacts.get("native_policy_checker")
+        if checker is None:
+            raise RootPreparationError("candidate lacks native policy checker")
+        _run_policy_checker(candidate / checker.path, policy_bytes)
+        etc = _destination(destination_root, "/etc/omarchy-privilege")
+        state = _destination(destination_root, "/var/lib/omarchy-privilege")
+        identity = state / "identity"
+        policy_directory = state / "policy"
+        handles = etc / "handles"
+        _ensure_directory(etc, 0o755, required_uid)
+        _ensure_directory(state, 0o755, required_uid)
+        _ensure_directory(identity, 0o700, required_uid)
+        _ensure_directory(policy_directory, 0o700, required_uid)
+        _ensure_directory(state / "outcomes", 0o700, required_uid)
+        _ensure_directory(state / "requester-submissions", 0o700, required_uid)
+        _ensure_directory(handles, 0o700, required_uid)
+        mode = state / "mode"
+        _write_initial(mode, b"maintenance\n", 0o644)
+        _write_initial(state / "profile-epoch", b"1\n", 0o600)
+        runtime = _destination(destination_root, "/run/omarchy-privilege")
+        _ensure_directory(runtime, 0o700, required_uid)
+        _write_initial(runtime / "authentication.lock", b"", 0o600)
+        _copy_pinned(
+            plan_directory / "root-policy-v1.json",
+            etc / "root-policy-v1.json",
+            plan.root_policy_sha256,
+            0o600,
+        )
+        _copy_pinned(
+            plan_directory / "administrator-enrollment-v1",
+            etc / "administrator-enrollment-v1",
+            plan.administrator_enrollment_sha256,
+            0o600,
+        )
+        _copy_pinned(
+            plan_directory / "public-enrollment-v2.json",
+            etc / "public-enrollment-v2.json",
+            plan.public_enrollment_sha256,
+            0o644,
+        )
+        _write_initial(etc / "seat-service-v1.conf", _SEAT_SERVICE_CONFIGURATION, 0o600)
+        _copy_pinned(
+            bootstrap,
+            identity / "target-broker-ed25519",
+            plan.bootstrap_private_key_sha256,
+            0o600,
+        )
+        _copy_pinned(
+            bootstrap,
+            identity / "seat-broker-ed25519",
+            plan.bootstrap_private_key_sha256,
+            0o600,
+        )
+        for role, destination in _RUNTIME_DESTINATIONS.items():
+            artifact = artifacts[role]
+            target = _destination(destination_root, destination)
+            _ensure_directory(target.parent, 0o755, required_uid)
+            _copy_pinned(
+                candidate / artifact.path, target, artifact.sha256, artifact.mode
+            )
+        _link_profile(profile_directory, policy_directory, profile_bytes, image_sha256)
+        _write_initial(
+            policy_directory / "policy.enrollment", enrollment_evidence, 0o600
+        )
+        _write_initial(policy_directory / "policy.review", review_evidence, 0o600)
+        _copy_pinned(
+            plan_directory / "owner-0406",
+            handles / "0406",
+            plan.owner_0406_sha256,
+            0o600,
+        )
+        _copy_pinned(
+            plan_directory / "owner-0407",
+            handles / "0407",
+            plan.owner_0407_sha256,
+            0o600,
+        )
+        _copy_pinned(
+            plan_directory / "plan.json",
+            state / "enrollment-plan.json",
+            plan_sha256,
+            0o600,
+        )
+        _write_initial(etc / "installed", b"installed\n", 0o644)
+    finally:
+        if directory is not None:
+            os.close(directory)
+        os.close(staging_descriptor)
+
+
 @dataclass(frozen=True, slots=True)
 class _Artifact:
     """One validated source file copied into the inert staging tree."""
 
+    role: str
     path: str
     sha256: str
     mode: int
@@ -250,7 +1152,7 @@ def _read_manifest(directory: int, expected: str) -> _Manifest:
             raise RootPreparationError("candidate artifact metadata is invalid")
         _payload(record.get("payload"), owner)
         paths.add(path)
-        artifacts.append(_Artifact(path=path, sha256=digest, mode=mode))
+        artifacts.append(_Artifact(role=role, path=path, sha256=digest, mode=mode))
     return _Manifest(contents=contents, artifacts=tuple(artifacts))
 
 
@@ -285,6 +1187,10 @@ def _validate_candidate_tree(directory: int, manifest: _Manifest) -> None:
                 continue
             if not stat.S_ISREG(details.st_mode):
                 raise RootPreparationError("candidate tree contains an unsafe entry")
+            if relative == ".nobackup":
+                if details.st_size != 0:
+                    raise RootPreparationError("candidate backup marker must be empty")
+                continue
             observed.add(relative)
 
     walk(directory, "")
@@ -458,8 +1364,58 @@ def stage(
         os.close(staging_directory)
 
 
+def _execute_runtime_lifecycle(
+    operation: Literal["initial-activate", "maintenance"],
+) -> None:
+    marker = Path("/etc/omarchy-privilege/installed")
+    try:
+        metadata = marker.lstat()
+    except OSError as error:
+        raise RootPreparationError(
+            "not installed; root lifecycle remains unavailable"
+        ) from error
+    if (
+        not stat.S_ISREG(metadata.st_mode)
+        or metadata.st_uid != 0
+        or metadata.st_mode & 0o022
+        or _read_path_regular(marker, 128, label="installed marker") != b"installed\n"
+    ):
+        raise RootPreparationError("installed marker is unsafe")
+    if os.getuid() != 0 or os.geteuid() != 0:
+        raise RootPreparationError("root lifecycle requires real and effective UID 0")
+    helper = Path("/usr/libexec/omarchy-privilege/lifecycle.py")
+    parent = _open_enrollment_directory(helper.parent, required_uid=0)
+    try:
+        descriptor = os.open(helper.name, _REGULAR_FLAGS, dir_fd=parent)
+        try:
+            details = os.fstat(descriptor)
+            if (
+                not stat.S_ISREG(details.st_mode)
+                or details.st_uid != 0
+                or stat.S_IMODE(details.st_mode) != 0o755
+            ):
+                raise RootPreparationError("installed lifecycle helper is unsafe")
+        finally:
+            os.close(descriptor)
+        result = subprocess.run(
+            (str(helper), operation),
+            env={},
+            stdin=subprocess.DEVNULL,
+            check=False,
+            timeout=480,
+        )
+        if result.returncode != 0:
+            raise RootPreparationError("installed lifecycle transition failed")
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise RootPreparationError(
+            "installed lifecycle transition is unavailable"
+        ) from error
+    finally:
+        os.close(parent)
+
+
 def main(argv: Sequence[str] | None = None) -> int:
-    """Check or stage only an inactive candidate; lifecycle actions remain inert."""
+    """Prepare pinned input or invoke the installed fixed lifecycle helper."""
     parser = argparse.ArgumentParser(prog="omarchy-privilege-root")
     parser.add_argument("--inactive-template", action="store_true")
     subcommands = parser.add_subparsers(dest="command", required=True)
@@ -469,12 +1425,29 @@ def main(argv: Sequence[str] | None = None) -> int:
         command = subcommands.add_parser(name)
         command.add_argument("--candidate", type=Path, required=True)
         command.add_argument("--manifest-sha256", required=True)
+    enroll_command = subcommands.add_parser("enroll")
+    enroll_command.add_argument("--candidate-sha256")
+    enroll_command.add_argument("--plan-sha256")
+    enroll_command.add_argument("--machine", choices=("main", "laptop"))
     arguments = parser.parse_args(argv)
-    if arguments.command in _LIFECYCLE:
+    if arguments.command in _LIFECYCLE or (
+        arguments.command == "enroll" and arguments.inactive_template
+    ):
         if arguments.inactive_template:
             print(
                 f"omarchy-privilege-root: inactive template accepts {arguments.command}; no root lifecycle action was performed"
             )
+            return 0
+        if arguments.command in ("activate-profile", "maintenance"):
+            try:
+                _execute_runtime_lifecycle(
+                    "initial-activate"
+                    if arguments.command == "activate-profile"
+                    else "maintenance"
+                )
+            except RootPreparationError as error:
+                print(f"omarchy-privilege-root: {error}", file=sys.stderr)
+                return 2
             return 0
         print(
             "omarchy-privilege-root: not installed; lifecycle remains unavailable; no root lifecycle action was performed",
@@ -482,7 +1455,20 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         return 2
     try:
-        if arguments.command == "check":
+        if arguments.command == "enroll":
+            if (
+                not isinstance(arguments.candidate_sha256, str)
+                or not isinstance(arguments.plan_sha256, str)
+                or arguments.machine not in ("main", "laptop")
+            ):
+                raise RootPreparationError("initial enrollment arguments are required")
+            enroll(
+                arguments.candidate_sha256,
+                arguments.plan_sha256,
+                machine=arguments.machine,
+            )
+            print("omarchy-privilege-root: initial enrollment completed in maintenance")
+        elif arguments.command == "check":
             check(arguments.candidate, arguments.manifest_sha256)
             print(
                 "omarchy-privilege-root: candidate is inactive; lifecycle remains unavailable"

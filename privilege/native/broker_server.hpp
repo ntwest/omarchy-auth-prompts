@@ -80,6 +80,10 @@ class BrokerStatusServer final {
     // Advances deadline, relay-loss and held-job cleanup even without a new client.
     [[nodiscard]] auto tick() -> Result<void>;
     [[nodiscard]] auto has_client() const noexcept -> bool;
+    // Root-internal lifecycle boundary. It closes new admission before cleanup, leaves committed
+    // work pollable, and does not prove that any authenticator has settled.
+    [[nodiscard]] auto quiesce_for_maintenance_internal() -> Result<BrokerMaintenanceStatus>;
+    [[nodiscard]] auto maintenance_status_internal() const noexcept -> BrokerMaintenanceStatus;
 
     // Root-internal only: PRPC has no prepare operation. KernelPeer must come from a live,
     // captured Unix peer after the broker opened and launched its scope.

@@ -1,5 +1,6 @@
 #include "authority_instance.hpp"
 
+#include <algorithm>
 #include <filesystem>
 #include <string_view>
 
@@ -25,12 +26,9 @@ namespace {
     constexpr std::string_view rejected_versions[]{
         "", "128-2", "1291", "/var/lib/pacman/local/polkit-128-1/desc", "128-1\n",
     };
-    for (const std::string_view version : rejected_versions) {
-        if (privilege::supported_stock_polkit_package(version).has_value()) {
-            return false;
-        }
-    }
-    return true;
+    return std::ranges::all_of(rejected_versions, [](const std::string_view version) {
+        return !privilege::supported_stock_polkit_package(version).has_value();
+    });
 }
 
 } // namespace

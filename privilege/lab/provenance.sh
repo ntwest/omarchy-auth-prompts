@@ -56,6 +56,192 @@ install_prepare_stage_pairs=(
     "privilege/lab/install-prepare-guest.sh|install-prepare-guest.sh"
 )
 
+install_image_input_paths=(
+    "privilege/lab/run.sh"
+    "privilege/lab/prepare.sh"
+    "privilege/lab/provenance.sh"
+    "privilege/lab/install-image-guest.sh"
+    "privilege/lab/install-image-fixture.py"
+    "privilege/lab/reviewed-artifacts.lock.json"
+    "privilege/packaging/build-production-candidate.py"
+    "privilege/packaging/install-root.py"
+    "privilege/packaging/prepare-policy.py"
+    "privilege/packaging/build-policy-image.py"
+    "lib/privilege_candidate_builder.py"
+    "lib/privilege_install.py"
+    "privilege/native/CMakeLists.txt"
+    "privilege/native/policy_image.cpp"
+    "privilege/native/policy_image.hpp"
+    "privilege/native/types.hpp"
+    "tests/privilege_lab.py"
+    "tests/test_privilege_lab.py"
+)
+install_image_stage_pairs=(
+    "privilege/lab/install-image-guest.sh|install-image-guest.sh"
+    "privilege/lab/install-image-fixture.py|install-image-fixture.py"
+)
+
+install_enroll_input_paths=(
+    "privilege/lab/run.sh"
+    "privilege/lab/prepare.sh"
+    "privilege/lab/provenance.sh"
+    "privilege/lab/install-enroll-guest.sh"
+    "privilege/lab/install-enroll-fixture.py"
+    "privilege/lab/install-image-fixture.py"
+    "privilege/lab/reviewed-artifacts.lock.json"
+    "privilege/packaging/build-production-candidate.py"
+    "privilege/packaging/install-root.py"
+    "privilege/packaging/prepare-policy.py"
+    "privilege/packaging/build-policy-image.py"
+    "lib/privilege_candidate_builder.py"
+    "lib/privilege_enrollment_builder.py"
+    "lib/privilege_install.py"
+    "privilege/native/CMakeLists.txt"
+    "privilege/native/policy_check_main.cpp"
+    "privilege/native/policy_check_entry.cpp"
+    "privilege/native/policy_check.hpp"
+    "tests/privilege_lab.py"
+    "tests/test_privilege_lab.py"
+)
+install_enroll_stage_pairs=(
+    "privilege/lab/install-enroll-guest.sh|install-enroll-guest.sh"
+    "privilege/lab/install-enroll-fixture.py|install-enroll-fixture.py"
+    "privilege/lab/install-image-fixture.py|install-image-fixture.py"
+)
+
+install_activate_input_paths=(
+    "privilege/lab/run.sh"
+    "privilege/lab/prepare.sh"
+    "privilege/lab/provenance.sh"
+    "privilege/lab/install-activate-guest.sh"
+    "privilege/lab/install-activate-diagnostic-guest.sh"
+    "privilege/lab/install-activate-fixture.py"
+    "privilege/lab/install-enroll-guest.sh"
+    "privilege/lab/install-enroll-fixture.py"
+    "privilege/lab/install-image-fixture.py"
+    "privilege/lab/reviewed-artifacts.lock.json"
+    "privilege/packaging/build-production-candidate.py"
+    "privilege/packaging/install-root.py"
+    "privilege/packaging/lifecycle.py"
+    "privilege/packaging/broker-control.py"
+    "privilege/packaging/omarchy-privilege-broker.service"
+    "privilege/packaging/omarchy-privilege-seat.service"
+    "privilege/packaging/policy-transition"
+    "privilege/packaging/build-policy-image.py"
+    "privilege/packaging/prepare-policy.py"
+    "lib/privilege_candidate_builder.py"
+    "lib/privilege_install.py"
+    "lib/privilege_enrollment_builder.py"
+    "tests/privilege_lab.py"
+    "tests/test_privilege_lab.py"
+)
+install_activate_stage_pairs=(
+    "privilege/lab/install-activate-guest.sh|install-activate-guest.sh"
+    "privilege/lab/install-activate-diagnostic-guest.sh|install-activate-diagnostic-guest.sh"
+    "privilege/lab/install-activate-fixture.py|install-activate-fixture.py"
+    "privilege/lab/install-enroll-guest.sh|install-enroll-guest.sh"
+    "privilege/lab/install-enroll-fixture.py|install-enroll-fixture.py"
+    "privilege/lab/install-enroll-fixture.py|install_enroll_fixture.py"
+    "privilege/lab/install-image-fixture.py|install-image-fixture.py"
+)
+install_activate_diagnostic_input_paths=(
+    "privilege/lab/run.sh" "privilege/lab/prepare.sh" "privilege/lab/provenance.sh"
+    "privilege/lab/install-activate-diagnostic-guest.sh" "privilege/lab/install-activate-guest.sh"
+    "privilege/lab/install-activate-fixture.py" "privilege/lab/install-enroll-guest.sh"
+    "privilege/lab/install-enroll-fixture.py" "privilege/lab/install-image-fixture.py"
+    "privilege/packaging/build-production-candidate.py" "privilege/packaging/install-root.py"
+    "privilege/packaging/lifecycle.py" "privilege/packaging/policy-transition"
+    "privilege/packaging/build-policy-image.py" "privilege/packaging/prepare-policy.py"
+    "lib/privilege_candidate_builder.py" "lib/privilege_install.py" "lib/privilege_enrollment_builder.py"
+)
+install_activate_diagnostic_stage_pairs=(
+    "privilege/lab/install-activate-diagnostic-guest.sh|install-activate-diagnostic-guest.sh"
+    "privilege/lab/install-activate-guest.sh|install-activate-guest.sh"
+    "privilege/lab/install-activate-fixture.py|install-activate-fixture.py"
+    "privilege/lab/install-enroll-guest.sh|install-enroll-guest.sh"
+    "privilege/lab/install-enroll-fixture.py|install-enroll-fixture.py"
+    "privilege/lab/install-enroll-fixture.py|install_enroll_fixture.py"
+    "privilege/lab/install-image-fixture.py|install-image-fixture.py"
+)
+
+install_image_record_seed() (
+    set -euo pipefail
+    cd -- "$1"
+    test -f install-image-guest.sh && test ! -L install-image-guest.sh
+    test -f install-image-fixture.py && test ! -L install-image-fixture.py
+    test -f candidate-manifest.sha256 && test ! -L candidate-manifest.sha256
+    test -d candidate && test ! -L candidate
+    find candidate -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum \
+        | { sha256sum -- install-image-guest.sh install-image-fixture.py candidate-manifest.sha256; cat; } >"$2"
+)
+
+install_image_verify_seed() (
+    set -euo pipefail
+    local directory=$1 manifest=$2 actual
+    actual=$(mktemp "$directory/.install-image-seed.XXXXXXXX")
+    trap 'rm -f -- "$actual"' EXIT
+    install_image_record_seed "$directory" "$actual"
+    cmp --silent -- "$manifest" "$actual"
+)
+
+install_enroll_record_seed() (
+    set -euo pipefail
+    cd -- "$1"
+    test -f install-enroll-guest.sh && test ! -L install-enroll-guest.sh
+    test -f install-enroll-fixture.py && test ! -L install-enroll-fixture.py
+    test -f install-image-fixture.py && test ! -L install-image-fixture.py
+    test -f candidate-manifest.sha256 && test ! -L candidate-manifest.sha256
+    test -d candidate && test ! -L candidate
+    find candidate -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum \
+        | { sha256sum -- install-enroll-guest.sh install-enroll-fixture.py install-image-fixture.py candidate-manifest.sha256; cat; } >"$2"
+)
+
+install_enroll_verify_seed() (
+    set -euo pipefail
+    local directory=$1 manifest=$2 actual
+    actual=$(mktemp "$directory/.install-enroll-seed.XXXXXXXX")
+    trap 'rm -f -- "$actual"' EXIT
+    install_enroll_record_seed "$directory" "$actual"
+    cmp --silent -- "$manifest" "$actual"
+)
+
+install_activate_record_seed() (
+    set -euo pipefail
+    cd -- "$1"
+    for path in install-activate-guest.sh install-activate-diagnostic-guest.sh install-activate-fixture.py install-enroll-guest.sh install-enroll-fixture.py install_enroll_fixture.py install-image-fixture.py candidate-manifest.sha256; do
+        test -f "$path" && test ! -L "$path"
+    done
+    test -d candidate && test ! -L candidate
+    find candidate -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum \
+        | { sha256sum -- install-activate-guest.sh install-activate-diagnostic-guest.sh install-activate-fixture.py install-enroll-guest.sh install-enroll-fixture.py install_enroll_fixture.py install-image-fixture.py candidate-manifest.sha256; cat; } >"$2"
+)
+
+install_activate_verify_seed() (
+    set -euo pipefail
+    local directory=$1 manifest=$2 actual
+    actual=$(mktemp "$directory/.install-activate-seed.XXXXXXXX")
+    trap 'rm -f -- "$actual"' EXIT
+    install_activate_record_seed "$directory" "$actual"
+    cmp --silent -- "$manifest" "$actual"
+)
+
+install_activate_diagnostic_record_seed() (
+    set -euo pipefail
+    cd -- "$1"
+    for path in install-activate-diagnostic-guest.sh install-activate-guest.sh install-activate-fixture.py install-enroll-guest.sh install-enroll-fixture.py install_enroll_fixture.py install-image-fixture.py candidate-manifest.sha256; do test -f "$path" && test ! -L "$path"; done
+    test -d candidate && test ! -L candidate
+    find candidate -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | { sha256sum -- install-activate-diagnostic-guest.sh install-activate-guest.sh install-activate-fixture.py install-enroll-guest.sh install-enroll-fixture.py install_enroll_fixture.py install-image-fixture.py candidate-manifest.sha256; cat; } >"$2"
+)
+
+install_activate_diagnostic_verify_seed() (
+    set -euo pipefail
+    local directory=$1 manifest=$2 actual
+    actual=$(mktemp "$directory/.install-activate-diagnostic-seed.XXXXXXXX")
+    trap 'rm -f -- "$actual"' EXIT
+    install_activate_diagnostic_record_seed "$directory" "$actual"
+    cmp --silent -- "$manifest" "$actual"
+)
+
 install_prepare_record_seed() (
     set -euo pipefail
     cd -- "$1"
@@ -470,6 +656,10 @@ lab_record_inputs() (
     case $suite in
         crypto) lab_init_crypto_paths; paths=("${crypto_input_paths[@]}") ;;
         install-prepare) paths=("${install_prepare_input_paths[@]}") ;;
+        install-image) paths=("${install_image_input_paths[@]}") ;;
+        install-enroll) paths=("${install_enroll_input_paths[@]}") ;;
+        install-activate) paths=("${install_activate_input_paths[@]}") ;;
+        install-activate-diagnostic) paths=("${install_activate_diagnostic_input_paths[@]}") ;;
         scope) paths=("${scope_input_paths[@]}") ;;
         scope-attacks) paths=("${scope_attacks_input_paths[@]}") ;;
         authority) paths=("${authority_input_paths[@]}") ;;
@@ -498,6 +688,10 @@ lab_verify_inputs() (
     case $suite in
         crypto) lab_init_crypto_paths; paths=("${crypto_input_paths[@]}") ;;
         install-prepare) paths=("${install_prepare_input_paths[@]}") ;;
+        install-image) paths=("${install_image_input_paths[@]}") ;;
+        install-enroll) paths=("${install_enroll_input_paths[@]}") ;;
+        install-activate) paths=("${install_activate_input_paths[@]}") ;;
+        install-activate-diagnostic) paths=("${install_activate_diagnostic_input_paths[@]}") ;;
         scope) paths=("${scope_input_paths[@]}") ;;
         scope-attacks) paths=("${scope_attacks_input_paths[@]}") ;;
         authority) paths=("${authority_input_paths[@]}") ;;
@@ -526,6 +720,10 @@ lab_record_seed() (
     case $suite in
         crypto) paths=("${crypto_seed_paths[@]}") ;;
         install-prepare) install_prepare_record_seed "$directory" "$output"; exit 0 ;;
+        install-image) install_image_record_seed "$directory" "$output"; exit 0 ;;
+        install-enroll) install_enroll_record_seed "$directory" "$output"; exit 0 ;;
+        install-activate) install_activate_record_seed "$directory" "$output"; exit 0 ;;
+        install-activate-diagnostic) install_activate_diagnostic_record_seed "$directory" "$output"; exit 0 ;;
         scope) paths=("${scope_seed_paths[@]}") ;;
         scope-attacks) paths=("${scope_attacks_seed_paths[@]}") ;;
         authority) paths=("${authority_seed_paths[@]}") ;;
@@ -554,6 +752,10 @@ lab_verify_seed() (
     case $suite in
         crypto) paths=("${crypto_seed_paths[@]}") ;;
         install-prepare) install_prepare_verify_seed "$directory" "$manifest"; exit 0 ;;
+        install-image) install_image_verify_seed "$directory" "$manifest"; exit 0 ;;
+        install-enroll) install_enroll_verify_seed "$directory" "$manifest"; exit 0 ;;
+        install-activate) install_activate_verify_seed "$directory" "$manifest"; exit 0 ;;
+        install-activate-diagnostic) install_activate_diagnostic_verify_seed "$directory" "$manifest"; exit 0 ;;
         scope) paths=("${scope_seed_paths[@]}") ;;
         scope-attacks) paths=("${scope_attacks_seed_paths[@]}") ;;
         authority) paths=("${authority_seed_paths[@]}") ;;
@@ -582,6 +784,10 @@ lab_verify_staged() (
     case $suite in
         crypto) pairs=("${crypto_stage_pairs[@]}") ;;
         install-prepare) pairs=("${install_prepare_stage_pairs[@]}") ;;
+        install-image) pairs=("${install_image_stage_pairs[@]}") ;;
+        install-enroll) pairs=("${install_enroll_stage_pairs[@]}") ;;
+        install-activate) pairs=("${install_activate_stage_pairs[@]}") ;;
+        install-activate-diagnostic) pairs=("${install_activate_diagnostic_stage_pairs[@]}") ;;
         policy) pairs=("${policy_stage_pairs[@]}") ;;
         scope) pairs=("${scope_stage_pairs[@]}") ;;
         scope-attacks) pairs=("${scope_attacks_stage_pairs[@]}") ;;

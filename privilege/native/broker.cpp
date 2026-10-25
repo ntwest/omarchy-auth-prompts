@@ -1945,6 +1945,28 @@ auto Broker::retire_pending(const std::span<const BrokerLauncherBinding> launche
     return {};
 }
 
+auto Broker::reap_terminal_pending_after_maintenance(
+    const std::span<const BrokerLauncherBinding> launchers) -> Result<void> {
+    for (auto pending = pending_requests_.begin(); pending != pending_requests_.end();) {
+        const RequestId request_id{.value = pending->first};
+        Launcher *const launcher = find_launcher(launchers, pending->second.scope.route_id);
+        if (launcher == nullptr) {
+            return std::unexpected{Error::denied};
+        }
+        const auto outcome = launcher->query_outcome(request_id);
+        if (!outcome.has_value()) {
+            return std::unexpected{outcome.error()};
+        }
+        if (std::holds_alternative<NotStarted>(outcome->outcome) ||
+            std::holds_alternative<Finished>(outcome->outcome)) {
+            pending = pending_requests_.erase(pending);
+            continue;
+        }
+        ++pending;
+    }
+    return {};
+}
+
 auto Broker::cancel_tracked_job(Launcher &launcher, const RequestId &request_id) -> Result<void> {
     const auto cancelled = launcher.cancel_job(request_id);
     if (!cancelled.has_value()) {
@@ -2006,7 +2028,7 @@ auto Broker::close_origin_route_if_active(const RouteId &route_id) -> Result<voi
 auto Broker::activate_origin_route_internal(KernelPeer &peer, const RouteId &route_id)
     -> Result<OriginPreflightLease> {
     std::scoped_lock const guard{mutex_};
-    if (::geteuid() != 0 || origin_preflight_ == nullptr) {
+    if (::geteuid() != 0 || admission_closed_ || origin_preflight_ == nullptr) {
         return std::unexpected{Error::denied};
     }
     const auto lease = origin_preflight_->state->activate_route(peer, policy_, route_id);
@@ -2021,7 +2043,7 @@ auto Broker::issue_origin_preflight_internal(KernelPeer &peer, const RequestId &
                                              const ChallengeDigest &invocation_digest)
     -> Result<OriginPreflight> {
     std::scoped_lock const guard{mutex_};
-    if (::geteuid() != 0 || origin_preflight_ == nullptr) {
+    if (::geteuid() != 0 || admission_closed_ || origin_preflight_ == nullptr) {
         return std::unexpected{Error::denied};
     }
     const auto classification = classify_caller(peer);
@@ -2040,7 +2062,7 @@ auto Broker::issue_origin_preflight_internal(KernelPeer &peer, const RequestId &
 auto Broker::claim_origin_preflight_internal(KernelPeer &peer, const OriginAttestation &attestation)
     -> Result<VerifiedOriginPreflight> {
     std::scoped_lock const guard{mutex_};
-    if (::geteuid() != 0 || origin_preflight_ == nullptr) {
+    if (::geteuid() != 0 || admission_closed_ || origin_preflight_ == nullptr) {
         return std::unexpected{Error::denied};
     }
     return origin_preflight_->state->claim(peer, policy_, attestation);
@@ -2058,6 +2080,12 @@ auto Broker::prepare_and_sign_onward_internal(
         instance.profile.value == policy_.profile().value &&
         instance.broker_boot_identity.value == policy_.boot_identity().value &&
         instance.policy_generation == policy_.policy_generation();
+    {
+        const std::scoped_lock guard{mutex_};
+        if (admission_closed_) {
+            return std::unexpected{Error::denied};
+        }
+    }
     if (::geteuid() != 0 || peer.pidfd() < 0 || peer.transferred_descriptor_count() != 0U ||
         origin_preflight_ == nullptr || enrollment == nullptr || launcher == nullptr ||
         !verify_instance(instance).has_value() || !authority_matches_policy ||
@@ -2283,8 +2311,8 @@ auto Broker::launch_scoped_relay_internal(KernelPeer &peer, const RouteId &route
     discard_expired(current);
     const auto found = leases_.find(route_id.value);
     const auto *const enrollment = policy_.find_route(route_id);
-    if (found == leases_.end() || enrollment == nullptr || found->second.scope.has_value() ||
-        !lease_is_managed_by(found->second, *enrollment, peer) ||
+    if (admission_closed_ || found == leases_.end() || enrollment == nullptr ||
+        found->second.scope.has_value() || !lease_is_managed_by(found->second, *enrollment, peer) ||
         found->second.deadline <= current) {
         return std::unexpected{Error::denied};
     }
@@ -2356,6 +2384,47 @@ auto Broker::revoke_scoped_relay_internal(const RouteId &route_id, const Request
         return std::unexpected{reaped.error()};
     }
     return {};
+}
+
+auto Broker::enter_maintenance_internal() -> Result<void> {
+    std::scoped_lock const guard{mutex_};
+    admission_closed_ = true;
+    if (::geteuid() != 0) {
+        return std::unexpected{Error::denied};
+    }
+    if (origin_preflight_ != nullptr) {
+        for (auto active = origin_preflight_->active_routes.begin();
+             active != origin_preflight_->active_routes.end();) {
+            const auto closed = origin_preflight_->state->close_route(active->second);
+            if (!closed.has_value()) {
+                return std::unexpected{closed.error()};
+            }
+            active = origin_preflight_->active_routes.erase(active);
+        }
+    }
+    for (auto &[unused, lease] : leases_) {
+        (void)unused;
+        if (!lease.scope.has_value() || lease.scope->state == ScopeState::closed) {
+            continue;
+        }
+        const auto closed = close_scope(lease.scope->request_id);
+        if (!closed.has_value()) {
+            return std::unexpected{closed.error()};
+        }
+        lease.scope->state = ScopeState::closed;
+    }
+    for (auto &[unused, relay] : relay_capabilities_) {
+        (void)unused;
+        if (!relay.scope_closed) {
+            const auto closed = close_scope(relay.capability.scope().request_id);
+            if (!closed.has_value()) {
+                return std::unexpected{closed.error()};
+            }
+            relay.scope_closed = true;
+        }
+        relay.capability.close_streams();
+    }
+    return reap_relay_capabilities();
 }
 
 auto Broker::close(KernelPeer &peer, const CloseRequest &request) -> Result<Response> {
@@ -2448,7 +2517,8 @@ auto Broker::retire_internal(const std::span<const BrokerLauncherBinding> launch
     if (!reaped.has_value()) {
         return std::unexpected{reaped.error()};
     }
-    return retire_pending(launchers, current);
+    return admission_closed_ ? reap_terminal_pending_after_maintenance(launchers)
+                             : retire_pending(launchers, current);
 }
 
 auto Broker::list(const KernelPeer &peer) -> Result<Response> {
@@ -2480,6 +2550,14 @@ auto Broker::prepare_internal(KernelPeer &, const PrepareRequest &, const Author
 auto Broker::handle(KernelPeer &peer, const Request &request) -> Result<Response> {
     if (!request_payload_matches_operation(request) || peer.pidfd() < 0) {
         return std::unexpected{Error::denied};
+    }
+    {
+        const std::scoped_lock guard{mutex_};
+        if (admission_closed_ && (request.operation == BrokerOperation::open ||
+                                  request.operation == BrokerOperation::launch ||
+                                  request.operation == BrokerOperation::classify)) {
+            return std::unexpected{Error::denied};
+        }
     }
     switch (request.operation) {
     case BrokerOperation::open:

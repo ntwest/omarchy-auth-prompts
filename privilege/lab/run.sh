@@ -3,7 +3,7 @@
 set -euo pipefail
 
 suite=${1:-${SUITE:-bootstrap}}
-if [[ $suite != bootstrap && $suite != proof && $suite != policy && $suite != crypto && $suite != install-prepare && $suite != scope && $suite != scope-attacks && $suite != authority && $suite != authority-one && $suite != authority-callbacks && $suite != authority-admission && $suite != authority-lifecycle && $suite != authority-timing && $suite != authority-seat-loss && $suite != authority-multiple && $suite != authority-seat-death && $suite != authority-reverse ]]; then
+if [[ $suite != bootstrap && $suite != proof && $suite != policy && $suite != crypto && $suite != install-prepare && $suite != install-image && $suite != install-enroll && $suite != install-activate && $suite != install-activate-diagnostic && $suite != scope && $suite != scope-attacks && $suite != authority && $suite != authority-one && $suite != authority-callbacks && $suite != authority-admission && $suite != authority-lifecycle && $suite != authority-timing && $suite != authority-seat-loss && $suite != authority-multiple && $suite != authority-seat-death && $suite != authority-reverse ]]; then
     printf 'unsupported privilege lab suite: %s\n' "$suite" >&2
     exit 64
 fi
@@ -40,6 +40,14 @@ fi
 rm -f -- "$build/reports/$suite.json"
 if [[ $suite == install-prepare ]]; then
     rm -f -- "$build/reports/install-prepare-inputs.sha256" "$build/reports/install-prepare-seed.sha256"
+elif [[ $suite == install-image ]]; then
+    rm -f -- "$build/reports/install-image-inputs.sha256" "$build/reports/install-image-seed.sha256"
+elif [[ $suite == install-enroll ]]; then
+    rm -f -- "$build/reports/install-enroll-inputs.sha256" "$build/reports/install-enroll-seed.sha256"
+elif [[ $suite == install-activate ]]; then
+    rm -f -- "$build/reports/install-activate-inputs.sha256" "$build/reports/install-activate-seed.sha256"
+elif [[ $suite == install-activate-diagnostic ]]; then
+    rm -f -- "$build/reports/install-activate-diagnostic-inputs.sha256" "$build/reports/install-activate-diagnostic-seed.sha256"
 elif [[ $suite == policy ]]; then
     rm -f -- "$build/reports/policy-inputs.sha256" "$build/reports/policy-seed.sha256"
 elif [[ $suite == crypto ]]; then
@@ -50,8 +58,8 @@ fi
 make_private_dir "$build/seed"
 seed_dir=$(mktemp --directory "$build/seed/$suite.XXXXXX")
 trap 'rm -rf -- "$seed_dir"' EXIT
-if [[ $suite == install-prepare ]]; then
-    input_manifest="$seed_dir/install-prepare-inputs.sha256"
+if [[ $suite == install-prepare || $suite == install-image || $suite == install-enroll || $suite == install-activate || $suite == install-activate-diagnostic ]]; then
+    input_manifest="$seed_dir/$suite-inputs.sha256"
     lab_record_inputs "$suite" "$repo" "$input_manifest"
     chmod 0400 "$input_manifest"
     input_hash=$(sha256sum "$input_manifest" | awk '{print $1}')
@@ -85,6 +93,12 @@ grep -q "OMARCHY_PRIVILEGE_LAB guest_source_sha256=$source_hash" "$build/serial/
 if [[ $suite == policy ]]; then
     policy_verify_inputs "$repo" "$input_manifest" && test "$input_hash" = "$(sha256sum "$input_manifest" | awk '{print $1}')" || {
         printf 'policy input changed during preparation; refusing stale proof\n' >&2
+        exit 70
+    }
+fi
+if [[ $suite == install-image || $suite == install-enroll || $suite == install-activate || $suite == install-activate-diagnostic ]]; then
+    lab_verify_inputs "$suite" "$repo" "$input_manifest" && test "$input_hash" = "$(sha256sum "$input_manifest" | awk '{print $1}')" || {
+        printf '%s input changed during preparation; refusing stale proof\n' "$suite" >&2
         exit 70
     }
 fi
@@ -140,6 +154,105 @@ EOF
     cp -- "$input_manifest" "$seed_dir/install-prepare-source.sha256"
     cmp -- "$input_manifest" "$seed_dir/install-prepare-source.sha256"
     seed_manifest_hash=$(sha256sum "$seed_dir/install-prepare-seed.sha256" | awk '{print $1}')
+fi
+if [[ $suite == install-image ]]; then
+    candidate="$seed_dir/candidate"
+    /usr/bin/python3 -I "$repo/privilege/packaging/build-production-candidate.py" "$candidate"
+    test -d "$candidate" && test ! -L "$candidate"
+    candidate_manifest_hash=$(sha256sum "$candidate/manifest.json" | awk '{print $1}')
+    printf '%s  %s\n' "$candidate_manifest_hash" candidate/manifest.json >"$seed_dir/candidate-manifest.sha256"
+    chmod 0400 "$seed_dir/candidate-manifest.sha256"
+    install_guest_base64=$(base64 --wrap=0 "$lab/install-image-guest.sh")
+    cat >"$seed_dir/user-data" <<EOF
+#cloud-config
+write_files:
+  - path: /usr/local/libexec/omarchy-privilege-lab-install-image
+    permissions: '0700'
+    encoding: b64
+    content: $install_guest_base64
+runcmd:
+  - [ /usr/local/libexec/omarchy-privilege-lab-install-image ]
+EOF
+    cp -- "$lab/install-image-guest.sh" "$lab/install-image-fixture.py" "$seed_dir/"
+    chmod 0700 "$seed_dir/install-image-guest.sh"
+    chmod 0600 "$seed_dir/install-image-fixture.py"
+    lab_verify_staged "$suite" "$input_manifest" "$seed_dir"
+    lab_verify_inputs "$suite" "$repo" "$input_manifest" || {
+        printf 'install-image input changed while staging seed; refusing stale proof\n' >&2
+        exit 70
+    }
+    lab_record_seed "$suite" "$seed_dir" "$seed_dir/install-image-seed.sha256"
+    lab_verify_seed "$suite" "$seed_dir" "$seed_dir/install-image-seed.sha256"
+    cp -- "$input_manifest" "$seed_dir/install-image-source.sha256"
+    cmp -- "$input_manifest" "$seed_dir/install-image-source.sha256"
+    seed_manifest_hash=$(sha256sum "$seed_dir/install-image-seed.sha256" | awk '{print $1}')
+fi
+if [[ $suite == install-enroll ]]; then
+    candidate="$seed_dir/candidate"
+    /usr/bin/python3 -I "$repo/privilege/packaging/build-production-candidate.py" "$candidate"
+    test -d "$candidate" && test ! -L "$candidate"
+    candidate_manifest_hash=$(sha256sum "$candidate/manifest.json" | awk '{print $1}')
+    printf '%s  %s\n' "$candidate_manifest_hash" candidate/manifest.json >"$seed_dir/candidate-manifest.sha256"
+    chmod 0400 "$seed_dir/candidate-manifest.sha256"
+    install_guest_base64=$(base64 --wrap=0 "$lab/install-enroll-guest.sh")
+    cat >"$seed_dir/user-data" <<EOF
+#cloud-config
+write_files:
+  - path: /usr/local/libexec/omarchy-privilege-lab-install-enroll
+    permissions: '0700'
+    encoding: b64
+    content: $install_guest_base64
+runcmd:
+  - [ /usr/local/libexec/omarchy-privilege-lab-install-enroll ]
+EOF
+    cp -- "$lab/install-enroll-guest.sh" "$lab/install-enroll-fixture.py" "$lab/install-image-fixture.py" "$seed_dir/"
+    chmod 0700 "$seed_dir/install-enroll-guest.sh"
+    chmod 0600 "$seed_dir/install-enroll-fixture.py" "$seed_dir/install-image-fixture.py"
+    lab_verify_staged "$suite" "$input_manifest" "$seed_dir"
+    lab_verify_inputs "$suite" "$repo" "$input_manifest" || {
+        printf 'install-enroll input changed while staging seed; refusing stale proof\n' >&2
+        exit 70
+    }
+    lab_record_seed "$suite" "$seed_dir" "$seed_dir/install-enroll-seed.sha256"
+    lab_verify_seed "$suite" "$seed_dir" "$seed_dir/install-enroll-seed.sha256"
+    cp -- "$input_manifest" "$seed_dir/install-enroll-source.sha256"
+    cmp -- "$input_manifest" "$seed_dir/install-enroll-source.sha256"
+    seed_manifest_hash=$(sha256sum "$seed_dir/install-enroll-seed.sha256" | awk '{print $1}')
+fi
+if [[ $suite == install-activate || $suite == install-activate-diagnostic ]]; then
+    candidate="$seed_dir/candidate"
+    /usr/bin/python3 -I "$repo/privilege/packaging/build-production-candidate.py" "$candidate"
+    test -d "$candidate" && test ! -L "$candidate"
+    candidate_manifest_hash=$(sha256sum "$candidate/manifest.json" | awk '{print $1}')
+    printf '%s  %s\n' "$candidate_manifest_hash" candidate/manifest.json >"$seed_dir/candidate-manifest.sha256"
+    chmod 0400 "$seed_dir/candidate-manifest.sha256"
+    install_guest=$lab/install-activate-guest.sh
+    if [[ $suite == install-activate-diagnostic ]]; then install_guest=$lab/install-activate-diagnostic-guest.sh; fi
+    install_guest_base64=$(base64 --wrap=0 "$install_guest")
+    cat >"$seed_dir/user-data" <<EOF
+#cloud-config
+write_files:
+  - path: /usr/local/libexec/omarchy-privilege-lab-$suite
+    permissions: '0700'
+    encoding: b64
+    content: $install_guest_base64
+runcmd:
+  - [ /usr/local/libexec/omarchy-privilege-lab-$suite ]
+EOF
+    cp -- "$lab/install-activate-guest.sh" "$lab/install-activate-diagnostic-guest.sh" "$lab/install-activate-fixture.py" "$lab/install-enroll-guest.sh" "$lab/install-enroll-fixture.py" "$lab/install-image-fixture.py" "$seed_dir/"
+    cp -- "$lab/install-enroll-fixture.py" "$seed_dir/install_enroll_fixture.py"
+    chmod 0700 "$seed_dir/install-activate-guest.sh"
+    chmod 0600 "$seed_dir/install-activate-fixture.py" "$seed_dir/install-enroll-fixture.py" "$seed_dir/install-image-fixture.py"
+    lab_verify_staged "$suite" "$input_manifest" "$seed_dir"
+    lab_verify_inputs "$suite" "$repo" "$input_manifest" || {
+        printf 'install-activate input changed while staging seed; refusing stale proof\n' >&2
+        exit 70
+    }
+    lab_record_seed "$suite" "$seed_dir" "$seed_dir/$suite-seed.sha256"
+    lab_verify_seed "$suite" "$seed_dir" "$seed_dir/$suite-seed.sha256"
+    cp -- "$input_manifest" "$seed_dir/$suite-source.sha256"
+    cmp -- "$input_manifest" "$seed_dir/$suite-source.sha256"
+    seed_manifest_hash=$(sha256sum "$seed_dir/$suite-seed.sha256" | awk '{print $1}')
 fi
 if [[ $suite == crypto ]]; then
     crypto_source="$repo/.seat-agent-build/upstream/openssh-10.6p1"
@@ -259,6 +372,42 @@ if [[ $suite == install-prepare ]]; then
         "install-prepare-source.sha256=$seed_dir/install-prepare-source.sha256" \
         "install-prepare-seed.sha256=$seed_dir/install-prepare-seed.sha256" \
         "omarchy-privilege-lab-$suite=$seed_dir/omarchy-privilege-lab-$suite"
+elif [[ $suite == install-image ]]; then
+    xorriso -as mkisofs -quiet -graft-points -volid cidata -joliet -rock -output "$seed" \
+        "meta-data=$seed_dir/meta-data" "user-data=$seed_dir/user-data" \
+        "candidate=$seed_dir/candidate" \
+        "candidate-manifest.sha256=$seed_dir/candidate-manifest.sha256" \
+        "install-image-guest.sh=$seed_dir/install-image-guest.sh" \
+        "install-image-fixture.py=$seed_dir/install-image-fixture.py" \
+        "install-image-source.sha256=$seed_dir/install-image-source.sha256" \
+        "install-image-seed.sha256=$seed_dir/install-image-seed.sha256" \
+        "omarchy-privilege-lab-$suite=$seed_dir/omarchy-privilege-lab-$suite"
+elif [[ $suite == install-enroll ]]; then
+    xorriso -as mkisofs -quiet -graft-points -volid cidata -joliet -rock -output "$seed" \
+        "meta-data=$seed_dir/meta-data" "user-data=$seed_dir/user-data" \
+        "candidate=$seed_dir/candidate" \
+        "candidate-manifest.sha256=$seed_dir/candidate-manifest.sha256" \
+        "install-enroll-guest.sh=$seed_dir/install-enroll-guest.sh" \
+        "install-enroll-fixture.py=$seed_dir/install-enroll-fixture.py" \
+        "install-image-fixture.py=$seed_dir/install-image-fixture.py" \
+        "install-enroll-source.sha256=$seed_dir/install-enroll-source.sha256" \
+        "install-enroll-seed.sha256=$seed_dir/install-enroll-seed.sha256" \
+        "omarchy-privilege-lab-$suite=$seed_dir/omarchy-privilege-lab-$suite"
+elif [[ $suite == install-activate || $suite == install-activate-diagnostic ]]; then
+    xorriso -as mkisofs -quiet -graft-points -volid cidata -joliet -rock -output "$seed" \
+        "meta-data=$seed_dir/meta-data" "user-data=$seed_dir/user-data" \
+        "candidate=$seed_dir/candidate" \
+        "candidate-manifest.sha256=$seed_dir/candidate-manifest.sha256" \
+        "install-activate-guest.sh=$seed_dir/install-activate-guest.sh" \
+        "install-activate-diagnostic-guest.sh=$seed_dir/install-activate-diagnostic-guest.sh" \
+        "install-activate-fixture.py=$seed_dir/install-activate-fixture.py" \
+        "install-enroll-guest.sh=$seed_dir/install-enroll-guest.sh" \
+        "install-enroll-fixture.py=$seed_dir/install-enroll-fixture.py" \
+        "install_enroll_fixture.py=$seed_dir/install_enroll_fixture.py" \
+        "install-image-fixture.py=$seed_dir/install-image-fixture.py" \
+        "$suite-source.sha256=$seed_dir/$suite-source.sha256" \
+        "$suite-seed.sha256=$seed_dir/$suite-seed.sha256" \
+        "omarchy-privilege-lab-$suite=$seed_dir/omarchy-privilege-lab-$suite"
 elif [[ $suite == crypto ]]; then
     xorriso -as mkisofs -quiet -graft-points -volid cidata -joliet -rock -output "$seed" \
         "meta-data=$seed_dir/meta-data" "user-data=$seed_dir/user-data" \
@@ -335,6 +484,30 @@ if [[ $suite == install-prepare ]]; then
         printf 'install-prepare input or seed changed before guest boot; refusing stale proof\n' >&2
         exit 70
     }
+elif [[ $suite == install-image ]]; then
+    seed_iso_hash=$(sha256sum "$seed" | awk '{print $1}')
+    lab_verify_inputs "$suite" "$repo" "$input_manifest" &&
+        lab_verify_seed "$suite" "$seed_dir" "$seed_dir/install-image-seed.sha256" &&
+        lab_verify_staged "$suite" "$input_manifest" "$seed_dir" || {
+        printf 'install-image input or seed changed before guest boot; refusing stale proof\n' >&2
+        exit 70
+    }
+elif [[ $suite == install-enroll ]]; then
+    seed_iso_hash=$(sha256sum "$seed" | awk '{print $1}')
+    lab_verify_inputs "$suite" "$repo" "$input_manifest" &&
+        lab_verify_seed "$suite" "$seed_dir" "$seed_dir/install-enroll-seed.sha256" &&
+        lab_verify_staged "$suite" "$input_manifest" "$seed_dir" || {
+        printf 'install-enroll input or seed changed before guest boot; refusing stale proof\n' >&2
+        exit 70
+    }
+elif [[ $suite == install-activate || $suite == install-activate-diagnostic ]]; then
+    seed_iso_hash=$(sha256sum "$seed" | awk '{print $1}')
+    lab_verify_inputs "$suite" "$repo" "$input_manifest" &&
+        lab_verify_seed "$suite" "$seed_dir" "$seed_dir/$suite-seed.sha256" &&
+        lab_verify_staged "$suite" "$input_manifest" "$seed_dir" || {
+        printf 'install-activate input or seed changed before guest boot; refusing stale proof\n' >&2
+        exit 70
+    }
 elif [[ $suite == policy ]]; then
     seed_iso_hash=$(sha256sum "$seed" | awk '{print $1}')
     policy_verify_inputs "$repo" "$input_manifest" && test "$input_hash" = "$(sha256sum "$input_manifest" | awk '{print $1}')" || {
@@ -369,6 +542,15 @@ verify_proof_inputs() {
     if [[ $suite == install-prepare ]]; then
         lab_verify_inputs "$suite" "$repo" "$input_manifest" || return 1
         lab_verify_seed "$suite" "$seed_dir" "$seed_dir/install-prepare-seed.sha256" || return 1
+    elif [[ $suite == install-image ]]; then
+        lab_verify_inputs "$suite" "$repo" "$input_manifest" || return 1
+        lab_verify_seed "$suite" "$seed_dir" "$seed_dir/install-image-seed.sha256" || return 1
+    elif [[ $suite == install-enroll ]]; then
+        lab_verify_inputs "$suite" "$repo" "$input_manifest" || return 1
+        lab_verify_seed "$suite" "$seed_dir" "$seed_dir/install-enroll-seed.sha256" || return 1
+    elif [[ $suite == install-activate || $suite == install-activate-diagnostic ]]; then
+        lab_verify_inputs "$suite" "$repo" "$input_manifest" || return 1
+        lab_verify_seed "$suite" "$seed_dir" "$seed_dir/$suite-seed.sha256" || return 1
     elif [[ $suite == policy ]]; then
         policy_verify_inputs "$repo" "$input_manifest" || return 1
         policy_verify_seed "$seed_dir" "$seed_dir/policy-seed.sha256" || return 1
@@ -410,6 +592,10 @@ private_qemu_img="$build/tools/qemu-img-11.1.2-1/usr/bin/qemu-img"
 "$private_qemu_img" create -q -f qcow2 -F raw \
     -b "$build/images/privilege-lab-data.raw" "$guest_data_disk"
 boot_proof "$serial"
+if [[ $suite == install-activate-diagnostic ]]; then
+    printf 'install-activate-diagnostic completed without acceptance report; inspect %s\n' "$serial" >&2
+    exit 71
+fi
 if [[ $suite == policy ]] && grep -q 'OMARCHY_PRIVILEGE_LAB policy reboot_required' "$serial"; then
     reboot_serial="$build/serial/policy-after-reboot.log"
     : >"$reboot_serial"
@@ -490,6 +676,183 @@ if [[ $suite == install-prepare ]]; then
     printf '{"version":1,"passed":%s,"checks":{%s},"events":[{"phase":"install-prepare","request_id":"install-prepare-v1","outcome":"%s"}],"evidence":{"image_sha256":"%s","guest_source_sha256":"%s","qemu_sha256":"%s","qemu_package_sha256":"%s","polkit_package_sha256":"%s","polkit_package_source_url":"https://archive.archlinux.org/packages/p/polkit/polkit-128-1-x86_64.pkg.tar.zst","polkit_package_signature_status":"verified","polkit_package_signer":"%s","install_prepare_source_manifest_sha256":"%s","install_prepare_seed_manifest_sha256":"%s","install_prepare_seed_iso_sha256":"%s","install_prepare_candidate_manifest_sha256":"%s","install_prepare_staged_tree_sha256":"%s","install_prepare_identity_public_facts_sha256":"%s","install_prepare_policy_pending_review_sha256":"%s"}}\n' "$install_passed" "$install_json" "$install_outcome" "$image_hash" "$install_guest_hash" "$qemu_hash" "$qemu_package_hash" "$package_hash" "$package_signer" "$input_hash" "$seed_manifest_hash" "$seed_iso_hash" "$candidate_manifest_hash" "$staged_tree_hash" "$identity_facts_hash" "$policy_inventory_hash" >"$build/reports/install-prepare.json"
     if [[ $install_passed != true ]]; then
         printf 'install-prepare proof failed; inspect %s\n' "$serial" >&2
+        exit 70
+    fi
+    exit 0
+elif [[ $suite == install-enroll ]]; then
+    lab_verify_inputs "$suite" "$repo" "$input_manifest" &&
+        test "$input_hash" = "$(sha256sum "$input_manifest" | awk '{print $1}')" &&
+        lab_verify_seed "$suite" "$seed_dir" "$seed_dir/install-enroll-seed.sha256" &&
+        lab_verify_staged "$suite" "$input_manifest" "$seed_dir" &&
+        test "$seed_iso_hash" = "$(sha256sum "$seed" | awk '{print $1}')" || {
+        printf 'install-enroll input or seed changed during proof; report not accepted\n' >&2
+        exit 70
+    }
+    install_guest_hash=$(sha256sum "$lab/install-enroll-guest.sh" | awk '{print $1}')
+    fixture_hash=$(sha256sum "$lab/install-enroll-fixture.py" | awk '{print $1}')
+    install_checks=(
+        guest_var_lib_hardlink_probe
+        bad_candidate_hash_refused_without_publication
+        fixed_paths_bound_private_and_profile_verity_preserved
+        no_overwrite_and_maintenance_until_activation
+        no_pam_ssh_or_service_activation
+        guest_has_no_host_directory_usb_or_network
+    )
+    install_passed=true
+    install_json=''
+    for check in "${install_checks[@]}"; do
+        value=false
+        if [[ $(marker_count "$serial" "$check passed") -eq 1 ]]; then value=true; fi
+        if [[ $value != true ]]; then install_passed=false; fi
+        if [[ -n $install_json ]]; then install_json+=','; fi
+        install_json+="\"$check\":$value"
+    done
+    for marker in \
+        "install_enroll_source_manifest_sha256=$install_guest_hash" \
+        "install_enroll_seed_manifest_sha256=$seed_manifest_hash" \
+        "install_enroll_candidate_manifest_sha256=$candidate_manifest_hash" \
+        'install-enroll passed'; do
+        if [[ $(marker_count "$serial" "$marker") -ne 1 ]]; then
+            printf 'install-enroll guest did not attest expected record: %s\n' "$marker" >&2
+            exit 70
+        fi
+    done
+    plan_hash=$(sed -n 's/.*OMARCHY_PRIVILEGE_LAB install_enroll_plan_sha256=\([0-9a-f]\{64\}\).*/\1/p' "$serial")
+    profile_id_hash=$(sed -n 's/.*OMARCHY_PRIVILEGE_LAB install_enroll_profile_id_sha256=\([0-9a-f]\{64\}\).*/\1/p' "$serial")
+    profile_manifest_hash=$(sed -n 's/.*OMARCHY_PRIVILEGE_LAB install_enroll_profile_manifest_sha256=\([0-9a-f]\{64\}\).*/\1/p' "$serial")
+    for value in "$plan_hash" "$profile_id_hash" "$profile_manifest_hash"; do
+        [[ $value =~ ^[0-9a-f]{64}$ ]] || {
+            printf 'install-enroll public evidence is missing or malformed\n' >&2
+            exit 70
+        }
+    done
+    install_outcome=failed
+    if [[ $install_passed == true ]]; then install_outcome=passed; fi
+    cp -- "$input_manifest" "$build/reports/install-enroll-inputs.sha256"
+    cp -- "$seed_dir/install-enroll-seed.sha256" "$build/reports/install-enroll-seed.sha256"
+    chmod 0400 "$build/reports/install-enroll-inputs.sha256" "$build/reports/install-enroll-seed.sha256"
+    printf '{"version":1,"passed":%s,"checks":{%s},"events":[{"phase":"install-enroll","request_id":"install-enroll-v1","outcome":"%s"}],"evidence":{"image_sha256":"%s","guest_source_sha256":"%s","qemu_sha256":"%s","qemu_package_sha256":"%s","polkit_package_sha256":"%s","polkit_package_source_url":"https://archive.archlinux.org/packages/p/polkit/polkit-128-1-x86_64.pkg.tar.zst","polkit_package_signature_status":"verified","polkit_package_signer":"%s","install_enroll_source_manifest_sha256":"%s","install_enroll_seed_manifest_sha256":"%s","install_enroll_seed_iso_sha256":"%s","install_enroll_candidate_manifest_sha256":"%s","install_enroll_fixture_sha256":"%s","install_enroll_plan_sha256":"%s","install_enroll_profile_id_sha256":"%s","install_enroll_profile_manifest_sha256":"%s"}}\n' "$install_passed" "$install_json" "$install_outcome" "$image_hash" "$install_guest_hash" "$qemu_hash" "$qemu_package_hash" "$package_hash" "$package_signer" "$input_hash" "$seed_manifest_hash" "$seed_iso_hash" "$candidate_manifest_hash" "$fixture_hash" "$plan_hash" "$profile_id_hash" "$profile_manifest_hash" >"$build/reports/install-enroll.json"
+    if [[ $install_passed != true ]]; then
+        printf 'install-enroll proof failed; inspect %s\n' "$serial" >&2
+        exit 70
+    fi
+    exit 0
+elif [[ $suite == install-activate ]]; then
+    lab_verify_inputs "$suite" "$repo" "$input_manifest" &&
+        test "$input_hash" = "$(sha256sum "$input_manifest" | awk '{print $1}')" &&
+        lab_verify_seed "$suite" "$seed_dir" "$seed_dir/install-activate-seed.sha256" &&
+        lab_verify_staged "$suite" "$input_manifest" "$seed_dir" &&
+        test "$seed_iso_hash" = "$(sha256sum "$seed" | awk '{print $1}')" || {
+        printf 'install-activate input or seed changed during proof; report not accepted\n' >&2
+        exit 70
+    }
+    install_guest_hash=$(sha256sum "$lab/install-activate-guest.sh" | awk '{print $1}')
+    fixture_hash=$(sha256sum "$lab/install-activate-fixture.py" | awk '{print $1}')
+    install_checks=(
+        guest_var_lib_hardlink_probe
+        bad_candidate_hash_refused_without_publication
+        initial_activation_starts_broker_and_seat
+        root_broker_control_closed_with_zero_jobs
+        maintenance_stops_seat_and_preserves_broker
+        guest_has_no_host_directory_usb_or_network
+    )
+    install_passed=true
+    install_json=''
+    for check in "${install_checks[@]}"; do
+        value=false
+        if [[ $(marker_count "$serial" "$check passed") -eq 1 ]]; then value=true; fi
+        if [[ $value != true ]]; then install_passed=false; fi
+        if [[ -n $install_json ]]; then install_json+=','; fi
+        install_json+="\"$check\":$value"
+    done
+    for marker in \
+        "install_activate_source_manifest_sha256=$install_guest_hash" \
+        "install_activate_seed_manifest_sha256=$seed_manifest_hash" \
+        "install_activate_candidate_manifest_sha256=$candidate_manifest_hash" \
+        'install-activate passed'; do
+        if [[ $(marker_count "$serial" "$marker") -ne 1 ]]; then
+            printf 'install-activate guest did not attest expected record: %s\n' "$marker" >&2
+            exit 70
+        fi
+    done
+    plan_hash=$(sed -n 's/.*OMARCHY_PRIVILEGE_LAB install_activate_plan_sha256=\([0-9a-f]\{64\}\).*/\1/p' "$serial")
+    profile_id_hash=$(sed -n 's/.*OMARCHY_PRIVILEGE_LAB install_activate_profile_id_sha256=\([0-9a-f]\{64\}\).*/\1/p' "$serial")
+    profile_manifest_hash=$(sed -n 's/.*OMARCHY_PRIVILEGE_LAB install_activate_profile_manifest_sha256=\([0-9a-f]\{64\}\).*/\1/p' "$serial")
+    for value in "$plan_hash" "$profile_id_hash" "$profile_manifest_hash"; do
+        [[ $value =~ ^[0-9a-f]{64}$ ]] || {
+            printf 'install-activate public evidence is missing or malformed\n' >&2
+            exit 70
+        }
+    done
+    install_outcome=failed
+    if [[ $install_passed == true ]]; then install_outcome=passed; fi
+    cp -- "$input_manifest" "$build/reports/install-activate-inputs.sha256"
+    cp -- "$seed_dir/install-activate-seed.sha256" "$build/reports/install-activate-seed.sha256"
+    chmod 0400 "$build/reports/install-activate-inputs.sha256" "$build/reports/install-activate-seed.sha256"
+    printf '{"version":1,"passed":%s,"checks":{%s},"events":[{"phase":"install-activate","request_id":"install-activate-v1","outcome":"%s"}],"evidence":{"image_sha256":"%s","guest_source_sha256":"%s","qemu_sha256":"%s","qemu_package_sha256":"%s","polkit_package_sha256":"%s","polkit_package_source_url":"https://archive.archlinux.org/packages/p/polkit/polkit-128-1-x86_64.pkg.tar.zst","polkit_package_signature_status":"verified","polkit_package_signer":"%s","install_activate_source_manifest_sha256":"%s","install_activate_seed_manifest_sha256":"%s","install_activate_seed_iso_sha256":"%s","install_activate_candidate_manifest_sha256":"%s","install_activate_fixture_sha256":"%s","install_activate_plan_sha256":"%s","install_activate_profile_id_sha256":"%s","install_activate_profile_manifest_sha256":"%s"}}\n' "$install_passed" "$install_json" "$install_outcome" "$image_hash" "$install_guest_hash" "$qemu_hash" "$qemu_package_hash" "$package_hash" "$package_signer" "$input_hash" "$seed_manifest_hash" "$seed_iso_hash" "$candidate_manifest_hash" "$fixture_hash" "$plan_hash" "$profile_id_hash" "$profile_manifest_hash" >"$build/reports/install-activate.json"
+    if [[ $install_passed != true ]]; then
+        printf 'install-activate proof failed; inspect %s\n' "$serial" >&2
+        exit 70
+    fi
+    exit 0
+elif [[ $suite == install-image ]]; then
+    lab_verify_inputs "$suite" "$repo" "$input_manifest" &&
+        test "$input_hash" = "$(sha256sum "$input_manifest" | awk '{print $1}')" &&
+        lab_verify_seed "$suite" "$seed_dir" "$seed_dir/install-image-seed.sha256" &&
+        lab_verify_staged "$suite" "$input_manifest" "$seed_dir" &&
+        test "$seed_iso_hash" = "$(sha256sum "$seed" | awk '{print $1}')" || {
+        printf 'install-image input or seed changed during proof; report not accepted\n' >&2
+        exit 70
+    }
+    install_guest_hash=$(sha256sum "$lab/install-image-guest.sh" | awk '{print $1}')
+    install_fixture_hash=$(sha256sum "$lab/install-image-fixture.py" | awk '{print $1}')
+    install_checks=(
+        reviewed_fixture_inventory_and_source_bound
+        generic_defaults_and_all_javascript_fixture_reviewed
+        real_squashfs_fsverity_and_native_profile_match
+        tampered_inventory_and_unsupported_review_refused
+        pending_profile_not_activated_and_live_state_unchanged
+        guest_has_no_host_directory_usb_or_network
+    )
+    install_passed=true
+    install_json=''
+    for check in "${install_checks[@]}"; do
+        value=false
+        if [[ $(marker_count "$serial" "$check passed") -eq 1 ]]; then value=true; fi
+        if [[ $value != true ]]; then install_passed=false; fi
+        if [[ -n $install_json ]]; then install_json+=','; fi
+        install_json+="\"$check\":$value"
+    done
+    for marker in \
+        "install_image_source_manifest_sha256=$install_guest_hash" \
+        "install_image_seed_manifest_sha256=$seed_manifest_hash" \
+        "install_image_candidate_manifest_sha256=$candidate_manifest_hash" \
+        "install_image_fixture_script_sha256=$install_fixture_hash" \
+        'install-image passed'; do
+        if [[ $(marker_count "$serial" "$marker") -ne 1 ]]; then
+            printf 'install-image guest did not attest expected record: %s\n' "$marker" >&2
+            exit 70
+        fi
+    done
+    native_profile_id_hash=$(sed -n 's/.*OMARCHY_PRIVILEGE_LAB install_image_native_profile_id_sha256=\([0-9a-f]\{64\}\).*/\1/p' "$serial")
+    verity_measurement_hash=$(sed -n 's/.*OMARCHY_PRIVILEGE_LAB install_image_fsverity_measurement_sha256=\([0-9a-f]\{64\}\).*/\1/p' "$serial")
+    image_manifest_hash=$(sed -n 's/.*OMARCHY_PRIVILEGE_LAB install_image_manifest_sha256=\([0-9a-f]\{64\}\).*/\1/p' "$serial")
+    collected_source_hash=$(sed -n 's/.*OMARCHY_PRIVILEGE_LAB install_image_collected_source_sha256=\([0-9a-f]\{64\}\).*/\1/p' "$serial")
+    fixture_review_hash=$(sed -n 's/.*OMARCHY_PRIVILEGE_LAB install_image_fixture_review_sha256=\([0-9a-f]\{64\}\).*/\1/p' "$serial")
+    for value in "$collected_source_hash" "$fixture_review_hash" "$native_profile_id_hash" "$verity_measurement_hash" "$image_manifest_hash"; do
+        [[ $value =~ ^[0-9a-f]{64}$ ]] || {
+            printf 'install-image public evidence is missing or malformed\n' >&2
+            exit 70
+        }
+    done
+    install_outcome=failed
+    if [[ $install_passed == true ]]; then install_outcome=passed; fi
+    cp -- "$input_manifest" "$build/reports/install-image-inputs.sha256"
+    cp -- "$seed_dir/install-image-seed.sha256" "$build/reports/install-image-seed.sha256"
+    chmod 0400 "$build/reports/install-image-inputs.sha256" "$build/reports/install-image-seed.sha256"
+    printf '{"version":1,"passed":%s,"checks":{%s},"events":[{"phase":"install-image","request_id":"install-image-v1","outcome":"%s"}],"evidence":{"image_sha256":"%s","guest_source_sha256":"%s","qemu_sha256":"%s","qemu_package_sha256":"%s","polkit_package_sha256":"%s","polkit_package_source_url":"https://archive.archlinux.org/packages/p/polkit/polkit-128-1-x86_64.pkg.tar.zst","polkit_package_signature_status":"verified","polkit_package_signer":"%s","install_image_source_manifest_sha256":"%s","install_image_seed_manifest_sha256":"%s","install_image_seed_iso_sha256":"%s","install_image_candidate_manifest_sha256":"%s","install_image_fixture_script_sha256":"%s","install_image_collected_source_sha256":"%s","install_image_fixture_review_sha256":"%s","install_image_native_profile_id_sha256":"%s","install_image_fsverity_measurement_sha256":"%s","install_image_manifest_sha256":"%s"}}\n' "$install_passed" "$install_json" "$install_outcome" "$image_hash" "$install_guest_hash" "$qemu_hash" "$qemu_package_hash" "$package_hash" "$package_signer" "$input_hash" "$seed_manifest_hash" "$seed_iso_hash" "$candidate_manifest_hash" "$install_fixture_hash" "$collected_source_hash" "$fixture_review_hash" "$native_profile_id_hash" "$verity_measurement_hash" "$image_manifest_hash" >"$build/reports/install-image.json"
+    if [[ $install_passed != true ]]; then
+        printf 'install-image proof failed; inspect %s\n' "$serial" >&2
         exit 70
     fi
     exit 0

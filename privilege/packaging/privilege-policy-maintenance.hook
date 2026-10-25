@@ -1,10 +1,33 @@
 [Trigger]
+Operation = Install
 Operation = Upgrade
+Operation = Remove
 Type = Package
 Target = polkit
+Target = glibc
+Target = openssh
+Target = openssl
+Target = libfido2
+
+[Trigger]
+Operation = Install
+Operation = Upgrade
+Operation = Remove
+Type = Path
+Target = etc/polkit-1/actions/*
+Target = etc/polkit-1/rules.d/*
+Target = run/polkit-1/actions/*
+Target = run/polkit-1/rules.d/*
+Target = usr/local/share/polkit-1/actions/*
+Target = usr/local/share/polkit-1/rules.d/*
+Target = usr/share/polkit-1/actions/*
+Target = usr/share/polkit-1/rules.d/*
+Target = usr/lib/polkit-1/*
+Target = usr/bin/pkexec
+Target = usr/lib/*.so*
 
 [Action]
 Description = Keep remote privilege approval inactive during policy maintenance
 When = PreTransaction
 Exec = /usr/libexec/omarchy-privilege/install-root.py maintenance
-NeedsTargets
+AbortOnFail

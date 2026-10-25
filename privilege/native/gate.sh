@@ -151,9 +151,16 @@ readonly broker_test="${repository_dir}/tests/native/privilege/broker_test.cpp"
 readonly broker_wire_header="${source_dir}/broker_wire.hpp"
 readonly broker_wire="${source_dir}/broker_wire.cpp"
 readonly broker_wire_test="${repository_dir}/tests/native/privilege/broker_wire_test.cpp"
+readonly maintenance_wire_header="${source_dir}/maintenance_wire.hpp"
+readonly maintenance_wire="${source_dir}/maintenance_wire.cpp"
+readonly maintenance_wire_test="${repository_dir}/tests/native/privilege/maintenance_wire_test.cpp"
 readonly broker_server_header="${source_dir}/broker_server.hpp"
 readonly broker_server="${source_dir}/broker_server.cpp"
 readonly broker_main="${source_dir}/broker_main.cpp"
+readonly policy_check_main="${source_dir}/policy_check_main.cpp"
+readonly policy_check_entry="${source_dir}/policy_check_entry.cpp"
+readonly policy_check_header="${source_dir}/policy_check.hpp"
+readonly policy_check_test="${repository_dir}/tests/native/privilege/policy_check_test.cpp"
 readonly broker_server_test="${repository_dir}/tests/native/privilege/broker_server_test.cpp"
 readonly broker_executor_header="${source_dir}/broker_executor.hpp"
 readonly broker_executor="${source_dir}/broker_executor.cpp"
@@ -217,7 +224,8 @@ run_format() {
         "${source_dir}/polkit_agent.hpp" "${polkit_agent}" "${polkit_agent_test}" \
         "${broker_header}" "${broker}" "${broker_test}" \
         "${broker_wire_header}" "${broker_wire}" "${broker_wire_test}" \
-        "${broker_server_header}" "${broker_server}" "${broker_main}" "${broker_server_test}" \
+        "${maintenance_wire_header}" "${maintenance_wire}" "${maintenance_wire_test}" \
+        "${broker_server_header}" "${broker_server}" "${broker_main}" "${policy_check_header}" "${policy_check_main}" "${policy_check_entry}" "${policy_check_test}" "${broker_server_test}" \
         "${broker_executor_header}" "${broker_executor}" "${broker_executor_test}"
 }
 
@@ -270,7 +278,8 @@ run_lint() {
         "${target_controller}" "${target_controller_test}" \
         "${target_seat_state}" "${target_seat_state_test}" \
         "${broker}" "${broker_test}" "${broker_wire}" "${broker_wire_test}" \
-        "${broker_server}" "${broker_main}" "${broker_server_test}" \
+        "${maintenance_wire}" "${maintenance_wire_test}" \
+        "${broker_server}" "${broker_main}" "${policy_check_main}" "${policy_check_entry}" "${policy_check_test}" "${broker_server_test}" \
         "${broker_executor}" "${broker_executor_test}"
 }
 

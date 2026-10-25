@@ -68,6 +68,36 @@ _INSTALL_PREPARE_CHECKS = frozenset(
         "guest_has_no_host_directory_usb_or_network",
     }
 )
+_INSTALL_IMAGE_CHECKS = frozenset(
+    {
+        "reviewed_fixture_inventory_and_source_bound",
+        "generic_defaults_and_all_javascript_fixture_reviewed",
+        "real_squashfs_fsverity_and_native_profile_match",
+        "tampered_inventory_and_unsupported_review_refused",
+        "pending_profile_not_activated_and_live_state_unchanged",
+        "guest_has_no_host_directory_usb_or_network",
+    }
+)
+_INSTALL_ENROLL_CHECKS = frozenset(
+    {
+        "guest_var_lib_hardlink_probe",
+        "bad_candidate_hash_refused_without_publication",
+        "fixed_paths_bound_private_and_profile_verity_preserved",
+        "no_overwrite_and_maintenance_until_activation",
+        "no_pam_ssh_or_service_activation",
+        "guest_has_no_host_directory_usb_or_network",
+    }
+)
+_INSTALL_ACTIVATE_CHECKS = frozenset(
+    {
+        "guest_var_lib_hardlink_probe",
+        "bad_candidate_hash_refused_without_publication",
+        "initial_activation_starts_broker_and_seat",
+        "root_broker_control_closed_with_zero_jobs",
+        "maintenance_stops_seat_and_preserves_broker",
+        "guest_has_no_host_directory_usb_or_network",
+    }
+)
 _OUTCOME_CHECKS = frozenset(
     {
         "committed_result_never_becomes_not_started",
@@ -318,6 +348,38 @@ _INSTALL_PREPARE_EVIDENCE_FIELDS = _EVIDENCE_FIELDS | {
     "install_prepare_identity_public_facts_sha256",
     "install_prepare_policy_pending_review_sha256",
 }
+_INSTALL_IMAGE_EVIDENCE_FIELDS = _EVIDENCE_FIELDS | {
+    "install_image_source_manifest_sha256",
+    "install_image_seed_manifest_sha256",
+    "install_image_seed_iso_sha256",
+    "install_image_candidate_manifest_sha256",
+    "install_image_fixture_script_sha256",
+    "install_image_collected_source_sha256",
+    "install_image_fixture_review_sha256",
+    "install_image_native_profile_id_sha256",
+    "install_image_fsverity_measurement_sha256",
+    "install_image_manifest_sha256",
+}
+_INSTALL_ENROLL_EVIDENCE_FIELDS = _EVIDENCE_FIELDS | {
+    "install_enroll_source_manifest_sha256",
+    "install_enroll_seed_manifest_sha256",
+    "install_enroll_seed_iso_sha256",
+    "install_enroll_candidate_manifest_sha256",
+    "install_enroll_fixture_sha256",
+    "install_enroll_plan_sha256",
+    "install_enroll_profile_id_sha256",
+    "install_enroll_profile_manifest_sha256",
+}
+_INSTALL_ACTIVATE_EVIDENCE_FIELDS = _EVIDENCE_FIELDS | {
+    "install_activate_source_manifest_sha256",
+    "install_activate_seed_manifest_sha256",
+    "install_activate_seed_iso_sha256",
+    "install_activate_candidate_manifest_sha256",
+    "install_activate_fixture_sha256",
+    "install_activate_plan_sha256",
+    "install_activate_profile_id_sha256",
+    "install_activate_profile_manifest_sha256",
+}
 _AUTHORITY_EVIDENCE_FIELDS = _EVIDENCE_FIELDS | {
     "authority_source_manifest_sha256",
     "authority_seed_manifest_sha256",
@@ -397,6 +459,14 @@ _BROKER_EVIDENCE_FIELDS = _EVIDENCE_FIELDS | {
     "broker_seed_iso_sha256",
 }
 _PROOF_EVIDENCE_HASH_FIELDS = {
+    "install_enroll_source_manifest_sha256",
+    "install_enroll_seed_manifest_sha256",
+    "install_enroll_seed_iso_sha256",
+    "install_enroll_candidate_manifest_sha256",
+    "install_enroll_fixture_sha256",
+    "install_enroll_plan_sha256",
+    "install_enroll_profile_id_sha256",
+    "install_enroll_profile_manifest_sha256",
     "install_prepare_source_manifest_sha256",
     "install_prepare_seed_manifest_sha256",
     "install_prepare_seed_iso_sha256",
@@ -462,6 +532,9 @@ _PROOF_EVIDENCE_HASH_FIELDS = {
 _SUITE_CHECKS = {
     "bootstrap": _BOOTSTRAP_CHECKS,
     "crypto": _CRYPTO_CHECKS,
+    "install-image": _INSTALL_IMAGE_CHECKS,
+    "install-enroll": _INSTALL_ENROLL_CHECKS,
+    "install-activate": _INSTALL_ACTIVATE_CHECKS,
     "install-prepare": _INSTALL_PREPARE_CHECKS,
     "policy": _POLICY_CHECKS,
     "authority": _AUTHORITY_CHECKS,
@@ -481,6 +554,9 @@ _SUITE_CHECKS = {
 _SUITE_EVIDENCE_FIELDS = {
     "bootstrap": _EVIDENCE_FIELDS,
     "crypto": _CRYPTO_EVIDENCE_FIELDS,
+    "install-image": _INSTALL_IMAGE_EVIDENCE_FIELDS,
+    "install-enroll": _INSTALL_ENROLL_EVIDENCE_FIELDS,
+    "install-activate": _INSTALL_ACTIVATE_EVIDENCE_FIELDS,
     "install-prepare": _INSTALL_PREPARE_EVIDENCE_FIELDS,
     "policy": _POLICY_EVIDENCE_FIELDS,
     "authority": _AUTHORITY_EVIDENCE_FIELDS,

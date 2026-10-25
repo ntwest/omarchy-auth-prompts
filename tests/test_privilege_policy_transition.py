@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fcntl
 import importlib.util
 import os
 import sys
@@ -11,6 +12,7 @@ from importlib.machinery import SourceFileLoader
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol, TypeGuard
 
+import privilege_root_lifecycle
 import pytest
 
 if TYPE_CHECKING:
@@ -68,7 +70,9 @@ class _BackendContract(Protocol):
 
     def polkit_package(self) -> str: ...
 
-    def write_atomic(self, path: Path, contents: bytes) -> None: ...
+    def write_atomic(
+        self, path: Path, contents: bytes, *, mode: int = 0o600
+    ) -> None: ...
 
     def remove(self, path: Path) -> None: ...
 
@@ -92,9 +96,17 @@ class _Transition(Protocol):
 
 
 class _SystemBackend(Protocol):
+    def _require_root(self) -> None: ...
+
     def polkit_package(self) -> str: ...
 
     def run(self, argv: Sequence[str]) -> str: ...
+
+    def lock(self, path: Path) -> AbstractContextManager[None]: ...
+
+    def write_atomic(
+        self, path: Path, contents: bytes, *, mode: int = 0o600
+    ) -> None: ...
 
 
 class _HelperModule(Protocol):
@@ -103,6 +115,7 @@ class _HelperModule(Protocol):
     Transition: Callable[[_BackendContract, _Paths], _Transition]
     SystemBackend: Callable[[], _SystemBackend]
     TransitionError: type[Exception]
+    _secure_ancestors: Callable[[Path], bool]
 
 
 def _is_helper_module(module: ModuleType) -> TypeGuard[_HelperModule]:
@@ -172,6 +185,101 @@ def test_system_backend_refuses_noncanonical_polkit_query_output(
         backend.polkit_package()
 
 
+def test_system_backend_writes_public_mode_and_private_controls(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    module = _module()
+    backend = module.SystemBackend()
+    state_root = tmp_path / "var/lib/omarchy-privilege"
+    state_root.mkdir(parents=True)
+    state_root.chmod(0o755)
+
+    def ignore_root(_backend: _SystemBackend) -> None:
+        return None
+
+    def allow_ancestors(_path: Path) -> bool:
+        return True
+
+    monkeypatch.setattr(type(backend), "_require_root", ignore_root)
+    monkeypatch.setattr(module, "_secure_ancestors", allow_ancestors)
+
+    mode = state_root / "mode"
+    epoch = state_root / "epoch"
+    backend.write_atomic(mode, b"maintenance\n", mode=0o644)
+    backend.write_atomic(epoch, b"8\n")
+
+    assert mode.read_bytes() == b"maintenance\n"
+    assert mode.stat().st_mode & 0o777 == 0o644
+    assert epoch.stat().st_mode & 0o777 == 0o600
+
+
+def test_runtime_authentication_lock_is_created_reused_and_recreated_after_boot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    module = _module()
+    backend = module.SystemBackend()
+    def ignore_root(_backend: _SystemBackend) -> None:
+        return None
+
+    def allow_ancestors(_path: Path) -> bool:
+        return True
+
+    monkeypatch.setattr(type(backend), "_require_root", ignore_root)
+    monkeypatch.setattr(module, "_secure_ancestors", allow_ancestors)
+    runtime = tmp_path / "runtime"
+    runtime.mkdir(mode=0o700)
+    lock = runtime / "authentication.lock"
+    with backend.lock(lock):
+        first_inode = lock.stat().st_ino
+        assert lock.stat().st_mode & 0o777 == 0o600
+        with lock.open("rb") as observer, pytest.raises(BlockingIOError):
+            fcntl.flock(observer.fileno(), fcntl.LOCK_SH | fcntl.LOCK_NB)
+    with backend.lock(lock):
+        assert lock.stat().st_ino == first_inode
+    lock.unlink()
+    runtime.rmdir()
+    runtime.mkdir(mode=0o700)
+    with backend.lock(lock):
+        assert lock.read_bytes() == b""
+        assert lock.stat().st_mode & 0o777 == 0o600
+
+
+def test_authentication_lock_refuses_effective_root_with_an_untrusted_real_uid(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    module = _module()
+    backend = module.SystemBackend()
+    monkeypatch.setattr(os, "getuid", lambda: 1000)
+    monkeypatch.setattr(os, "geteuid", lambda: 0)
+    lock = tmp_path / "authentication.lock"
+    with pytest.raises(module.TransitionError, match="requires root"), backend.lock(lock):
+        pytest.fail("untrusted real UID acquired the root authentication lock")
+    assert not lock.exists()
+
+
+def test_router_reads_public_lifecycle_mode_but_rejects_writable_control(
+    tmp_path: Path,
+) -> None:
+    installed = tmp_path / "etc/omarchy-privilege/installed"
+    mode = tmp_path / "var/lib/omarchy-privilege/mode"
+    installed.parent.mkdir(parents=True)
+    mode.parent.mkdir(parents=True)
+    installed.write_bytes(b"installed\n")
+    installed.chmod(0o644)
+    mode.write_bytes(b"maintenance\n")
+    mode.chmod(0o644)
+    proof = privilege_root_lifecycle.RootPathProof(
+        root=tmp_path, required_uid=os.getuid()
+    )
+
+    readable = privilege_root_lifecycle.inspect_lifecycle(root=tmp_path, proof=proof)
+    mode.chmod(0o664)
+    writable = privilege_root_lifecycle.inspect_lifecycle(root=tmp_path, proof=proof)
+
+    assert readable.state is privilege_root_lifecycle.LifecycleState.MAINTENANCE
+    assert writable.state is privilege_root_lifecycle.LifecycleState.REFUSE
+
+
 @dataclass
 class _Backend:
     image_sha: str = "a" * 64
@@ -211,8 +319,10 @@ class _Backend:
         self.events.append(f"polkit-package:{version}")
         return version
 
-    def write_atomic(self, path: Path, contents: bytes) -> None:
-        self.events.append(f"write:{path}:{contents.decode('ascii').splitlines()[0]}")
+    def write_atomic(self, path: Path, contents: bytes, *, mode: int = 0o600) -> None:
+        self.events.append(
+            f"write:{path}:{mode:o}:{contents.decode('ascii').splitlines()[0]}"
+        )
         self.writes[path] = contents
 
     def remove(self, path: Path) -> None:
@@ -425,7 +535,7 @@ def test_maintenance_disables_then_locks_and_removes_only_feature_state(
     assert backend.writes[paths.epoch] == b"8\n"
     assert backend.removed == [paths.dropin, paths.instance]
     lock_index = backend.events.index(f"lock:{paths.authentication_lock}")
-    assert backend.events.index(f"write:{paths.epoch}:8") < lock_index
+    assert backend.events.index(f"write:{paths.epoch}:600:8") < lock_index
     assert lock_index < backend.events.index(f"remove:{paths.dropin}")
     assert backend.events.index(f"mounted:{paths.image_root}") < backend.events.index(
         f"unmount:{paths.image_root}"

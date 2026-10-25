@@ -6,6 +6,7 @@
 #include "broker.hpp"
 #include "broker_wire.hpp"
 #include "launcher.hpp"
+#include "maintenance_wire.hpp"
 #include "origin_preflight.hpp"
 #include "outcomes.hpp"
 #include "requester_origin_proof.hpp"
@@ -549,43 +550,47 @@ struct BrokerStatusServer::Impl final {
         return {};
     }
 
-    [[nodiscard]] auto drain_uncommitted_controllers() -> Result<void> {
+    [[nodiscard]] auto maintenance_status() const noexcept -> BrokerMaintenanceStatus {
+        const auto active_committed_jobs =
+            static_cast<std::size_t>(std::ranges::count_if(controllers, [](const auto &entry) {
+                return entry.second.controller->state() == TargetControllerState::committed;
+            }));
+        return {
+            .admission_closed = admission_closed,
+            .scopes_closed = scopes_closed,
+            .active_committed_jobs = active_committed_jobs,
+        };
+    }
+
+    [[nodiscard]] auto quiesce_for_maintenance() -> Result<BrokerMaintenanceStatus> {
+        admission_closed = true;
+        scopes_closed = false;
         for (auto found = controllers.begin(); found != controllers.end();) {
             TargetController &controller = *found->second.controller;
+            const auto quiesced = controller.quiesce_for_maintenance();
+            if (!quiesced.has_value()) {
+                return std::unexpected{quiesced.error()};
+            }
             if (controller.state() == TargetControllerState::committed) {
                 ++found;
                 continue;
             }
-            const RouteId route_id = controller.job().route_id;
-            const RequestId scope_id = controller.job().scope.request_id;
-            const auto closed = controller.close();
+            found = controllers.erase(found);
+        }
+        if (broker != nullptr) {
+            const auto closed = broker->enter_maintenance_internal();
             if (!closed.has_value()) {
                 return std::unexpected{closed.error()};
             }
-            if (broker != nullptr) {
-                const auto revoked = broker->revoke_scoped_relay_internal(route_id, scope_id);
-                if (!revoked.has_value()) {
-                    return std::unexpected{revoked.error()};
-                }
-            }
-            found = controllers.erase(found);
         }
-        return {};
-    }
-
-    [[nodiscard]] auto has_committed_controller() const noexcept -> bool {
-        return std::ranges::any_of(controllers, [](const auto &entry) {
-            return entry.second.controller->state() == TargetControllerState::committed;
-        });
+        scopes_closed = true;
+        return maintenance_status();
     }
 
     [[nodiscard]] auto refuse_after_runtime_drift() -> Result<void> {
-        const auto drained = drain_uncommitted_controllers();
-        if (!drained.has_value()) {
-            return std::unexpected{drained.error()};
-        }
-        return has_committed_controller() ? Result<void>{}
-                                          : Result<void>{std::unexpected{Error::denied}};
+        const auto quiesced = quiesce_for_maintenance();
+        return quiesced.has_value() ? Result<void>{}
+                                    : Result<void>{std::unexpected{quiesced.error()}};
     }
 
     [[nodiscard]] auto has_current_policy_and_authority() const -> bool {
@@ -617,6 +622,9 @@ struct BrokerStatusServer::Impl final {
         const bool requires_current_admission = request.operation == BrokerOperation::open ||
                                                 request.operation == BrokerOperation::launch ||
                                                 request.operation == BrokerOperation::classify;
+        if (admission_closed && requires_current_admission) {
+            return std::unexpected{Error::denied};
+        }
         if (requires_current_admission) {
             const auto current_policy = RootPolicy::load_root_owned(policy_path);
             if (!current_policy.has_value() || !same_policy(*policy, *current_policy) ||
@@ -645,7 +653,8 @@ struct BrokerStatusServer::Impl final {
     [[nodiscard]] auto handle_scoped_relay(KernelPeer &peer,
                                            const ScopedRelayLaunchRequest &request) const
         -> Result<PendingScopedRelayLaunch> {
-        if (broker == nullptr || policy == nullptr || authority == nullptr || outcomes == nullptr) {
+        if (admission_closed || broker == nullptr || policy == nullptr || authority == nullptr ||
+            outcomes == nullptr) {
             return std::unexpected{Error::unsupported_operation};
         }
         const auto current_policy = RootPolicy::load_root_owned(policy_path);
@@ -667,7 +676,8 @@ struct BrokerStatusServer::Impl final {
     [[nodiscard]] auto handle_origin_relay(KernelPeer &peer,
                                            const OriginRelayRequest &request) const
         -> Result<OriginRelayReply> {
-        if (broker == nullptr || policy == nullptr || authority == nullptr || outcomes == nullptr) {
+        if (admission_closed || broker == nullptr || policy == nullptr || authority == nullptr ||
+            outcomes == nullptr) {
             return std::unexpected{Error::unsupported_operation};
         }
         const auto current_policy = RootPolicy::load_root_owned(policy_path);
@@ -742,7 +752,7 @@ struct BrokerStatusServer::Impl final {
             return encode_requester_proof_wire_response(
                 RequesterProofWireRefusal{.error = request.error()});
         }
-        if (requester_origin_proof == nullptr) {
+        if (admission_closed || requester_origin_proof == nullptr) {
             return encode_requester_proof_wire_response(
                 RequesterProofWireRefusal{.error = Error::unsupported_operation});
         }
@@ -814,7 +824,8 @@ struct BrokerStatusServer::Impl final {
 
     [[nodiscard]] auto seat_entry(KernelPeer &peer, const RequestId &request_id,
                                   const RouteId &route_id) -> Result<ControllerEntry *> {
-        if (broker == nullptr || policy == nullptr || !has_current_policy_and_authority()) {
+        if (admission_closed || broker == nullptr || policy == nullptr ||
+            !has_current_policy_and_authority()) {
             return std::unexpected{Error::denied};
         }
         const auto scope = broker->active_scope_for_remote_peer_internal(peer);
@@ -1012,7 +1023,7 @@ struct BrokerStatusServer::Impl final {
     [[nodiscard]] auto target_admission_probe(KernelPeer &peer,
                                               const TargetAdmissionProbeWireRequest &request)
         -> Result<SignedTargetAdmissionProbe> {
-        if (target_result_crypto == nullptr || policy == nullptr ||
+        if (admission_closed || target_result_crypto == nullptr || policy == nullptr ||
             !has_current_policy_and_authority()) {
             return std::unexpected{Error::denied};
         }
@@ -1212,6 +1223,32 @@ struct BrokerStatusServer::Impl final {
                    : encode_broker_error_response(request->operation, handled.error());
     }
 
+    [[nodiscard]] auto serve_maintenance_wire(KernelPeer &peer, const ByteView input)
+        -> Result<Bytes> {
+        const BrokerPacketMetadata metadata{
+            .received_file_descriptors = peer.transferred_descriptor_count(),
+            .packet_truncated = false,
+            .control_truncated = false,
+        };
+        const auto request = decode_maintenance_wire_request(input, metadata);
+        if (!request.has_value()) {
+            return encode_maintenance_wire_response(
+                MaintenanceWireRefusal{.error = request.error()});
+        }
+        if (peer.process().uid != 0U) {
+            return encode_maintenance_wire_response(MaintenanceWireRefusal{.error = Error::denied});
+        }
+        const auto status = quiesce_for_maintenance();
+        if (!status.has_value()) {
+            return encode_maintenance_wire_response(
+                MaintenanceWireRefusal{.error = status.error()});
+        }
+        const auto response = encode_maintenance_wire_response(*status);
+        return response.has_value() ? response
+                                    : encode_maintenance_wire_response(
+                                          MaintenanceWireRefusal{.error = response.error()});
+    }
+
     [[nodiscard]] auto configure_requester_origin_proof(const BrokerRuntimePaths &paths)
         -> Result<void> {
         if (paths.requester_submissions.empty() && paths.requester_signing_key.empty()) {
@@ -1391,6 +1428,8 @@ struct BrokerStatusServer::Impl final {
     // Each controller borrows exactly one launcher through its operations adapter. This map is
     // declared after launchers so controllers are destroyed before the launchers they borrow.
     std::map<std::array<std::byte, 16>, ControllerEntry> controllers;
+    bool admission_closed{};
+    bool scopes_closed{};
     std::filesystem::path policy_path;
     std::filesystem::path target_challenge_signing_key;
 };
@@ -1627,7 +1666,9 @@ auto BrokerStatusServer::serve_request() -> Result<void> {
     Result<Bytes> response = std::unexpected{Error::unsupported_operation};
     bool close_after_response{false};
     const ByteView input{frame.data(), length};
-    if (is_status_wire_request(input)) {
+    if (is_maintenance_wire_candidate(input)) {
+        response = impl_->serve_maintenance_wire(peer, input);
+    } else if (is_status_wire_request(input)) {
         response = impl_->handle_status_wire(peer, input);
     } else if (is_requester_status_proof_wire_request(input)) {
         response = impl_->serve_requester_status_proof(peer, input);
@@ -1657,6 +1698,14 @@ auto BrokerStatusServer::serve_request() -> Result<void> {
 
 auto BrokerStatusServer::has_client() const noexcept -> bool { return impl_->client.valid(); }
 
+auto BrokerStatusServer::quiesce_for_maintenance_internal() -> Result<BrokerMaintenanceStatus> {
+    return impl_->quiesce_for_maintenance();
+}
+
+auto BrokerStatusServer::maintenance_status_internal() const noexcept -> BrokerMaintenanceStatus {
+    return impl_->maintenance_status();
+}
+
 auto BrokerStatusServer::tick() -> Result<void> {
     if (impl_->broker == nullptr) {
         const auto closed = impl_->close_all_controllers();
@@ -1668,6 +1717,16 @@ auto BrokerStatusServer::tick() -> Result<void> {
     const auto controllers = impl_->tick_controllers();
     if (!controllers.has_value()) {
         return std::unexpected{controllers.error()};
+    }
+    if (impl_->admission_closed) {
+        if (impl_->broker == nullptr) {
+            return {};
+        }
+        const auto bindings = impl_->bindings();
+        if (!bindings.has_value()) {
+            return std::unexpected{bindings.error()};
+        }
+        return impl_->broker->retire_internal(*bindings);
     }
     if (impl_->policy == nullptr || impl_->authority == nullptr) {
         return impl_->refuse_after_runtime_drift();
@@ -1687,8 +1746,9 @@ auto BrokerStatusServer::tick() -> Result<void> {
 
 auto BrokerStatusServer::prepare_internal(KernelPeer &peer, const PrepareRequest &request)
     -> Result<OwnedJob> {
-    if (impl_->broker == nullptr || impl_->policy == nullptr || impl_->authority == nullptr ||
-        impl_->outcomes == nullptr || impl_->launchers.size() != impl_->policy->routes().size()) {
+    if (impl_->admission_closed || impl_->broker == nullptr || impl_->policy == nullptr ||
+        impl_->authority == nullptr || impl_->outcomes == nullptr ||
+        impl_->launchers.size() != impl_->policy->routes().size()) {
         return std::unexpected{Error::denied};
     }
     const auto current_policy = RootPolicy::load_root_owned(impl_->policy_path);
@@ -1706,8 +1766,9 @@ auto BrokerStatusServer::prepare_internal(KernelPeer &peer, const PrepareRequest
 auto BrokerStatusServer::prepare_onward_internal(KernelPeer &peer, const Invocation &invocation,
                                                  const OriginAttestation &attestation)
     -> Result<PreparedOnwardChallenge> {
-    if (impl_->broker == nullptr || impl_->policy == nullptr || impl_->authority == nullptr ||
-        impl_->outcomes == nullptr || impl_->target_challenge_signing_key.empty()) {
+    if (impl_->admission_closed || impl_->broker == nullptr || impl_->policy == nullptr ||
+        impl_->authority == nullptr || impl_->outcomes == nullptr ||
+        impl_->target_challenge_signing_key.empty()) {
         return std::unexpected{Error::denied};
     }
     const auto current_policy = RootPolicy::load_root_owned(impl_->policy_path);

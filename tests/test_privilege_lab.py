@@ -245,6 +245,165 @@ def test_install_prepare_runner_is_an_opt_in_disposable_guest_suite() -> None:
     assert "unsupported privilege lab suite" not in result.stderr
 
 
+def test_install_image_runner_is_an_opt_in_disposable_guest_suite() -> None:
+    """The image-construction acceptance suite must not reach host-side work."""
+    result = subprocess.run(
+        ["/bin/bash", str(REPO / "privilege/lab/run.sh"), "install-image"],
+        capture_output=True,
+        check=False,
+        text=True,
+        timeout=10,
+    )
+
+    assert result.returncode == 69
+    assert "set OMARCHY_PRIVILEGE_LAB=1" in result.stderr
+    assert "unsupported privilege lab suite" not in result.stderr
+
+
+def test_install_enroll_runner_is_an_opt_in_disposable_guest_suite() -> None:
+    """Initial enrollment has no host-side execution path."""
+    result = subprocess.run(
+        ["/bin/bash", str(REPO / "privilege/lab/run.sh"), "install-enroll"],
+        capture_output=True,
+        check=False,
+        text=True,
+        timeout=10,
+    )
+
+    assert result.returncode == 69
+    assert "set OMARCHY_PRIVILEGE_LAB=1" in result.stderr
+    assert "unsupported privilege lab suite" not in result.stderr
+
+
+def test_install_activate_runner_is_an_opt_in_disposable_guest_suite() -> None:
+    """Activation has no host-side execution path."""
+    result = subprocess.run(
+        ["/bin/bash", str(REPO / "privilege/lab/run.sh"), "install-activate"],
+        capture_output=True,
+        check=False,
+        text=True,
+        timeout=10,
+    )
+
+    assert result.returncode == 69
+    assert "set OMARCHY_PRIVILEGE_LAB=1" in result.stderr
+    assert "unsupported privilege lab suite" not in result.stderr
+
+
+def test_install_enroll_binds_its_private_var_lib_after_mounting_guest_data() -> None:
+    """Enrollment must use one guest-data mount for source and policy hard links."""
+    guest = (REPO / "privilege/lab/install-enroll-guest.sh").read_text()
+
+    mount_index = guest.index('mount "$data_device" "$data_mount"')
+    var_lib_index = guest.index('prepare_guest_var_lib "$data_mount"')
+    staging_index = guest.index('install --directory --mode 0700 /var/lib/omarchy-privilege-staging')
+    assert mount_index < var_lib_index < staging_index
+    assert 'cp --archive --one-file-system /var/lib/. "$guest_var_lib/"' in guest
+    assert 'mount --bind "$guest_var_lib" /var/lib' in guest
+    assert "guest_var_lib_hardlink_probe passed" in guest
+
+
+def test_install_enroll_never_writes_bytecode_into_the_immutable_candidate() -> None:
+    guest = (REPO / "privilege/lab/install-enroll-guest.sh").read_text()
+
+    assert "/usr/bin/python3 -B -I \"$mount/candidate/root/install-root.py\"" in guest
+    assert "/usr/bin/python3 -B -I \"/var/lib/omarchy-privilege-staging/$candidate_hash/root/prepare-policy.py\"" in guest
+    assert "/usr/bin/python3 -B -I \"/var/lib/omarchy-privilege-staging/$candidate_hash/root/build-policy-image.py\"" in guest
+    assert "/usr/bin/python3 -B -I \"$mount/install-enroll-fixture.py\"" in guest
+    assert "/usr/bin/python3 -B -I \"/var/lib/omarchy-privilege-staging/$candidate_hash/root/install-root.py\"" in guest
+    assert 'validate_staged_candidate "/var/lib/omarchy-privilege-staging/$candidate_hash" "$candidate_hash" staged' in guest
+    assert 'validate_staged_candidate "/var/lib/omarchy-privilege-staging/$candidate_hash" "$candidate_hash" plan-rendered' in guest
+
+
+def test_install_enroll_fixture_generates_canonical_two_field_broker_keys() -> None:
+    fixture = (REPO / "privilege/lab/install-enroll-fixture.py").read_text()
+
+    assert '"-C",\n            "",' in fixture
+    assert 'if _derived_public(main_private) != "ssh-ed25519 "' in fixture
+    assert 'if _derived_public(handle_0406) != public_0406:' in fixture
+    assert 'if _derived_public(handle_0407) != public_0407:' in fixture
+    assert 'b"\\x00",\n            _string(b"omarchy-lab-nonresident-handle-"' in fixture
+    assert "bytes(range(1, 1 + (-len(private) % 8)))" in fixture
+    assert fixture.count('_string(b"")') >= 2
+
+
+def test_install_image_uses_the_native_collector_source_not_fixture_bytes() -> None:
+    """The fixture review must bind the staged collector's live-source digest."""
+    guest = (REPO / "privilege/lab/install-image-guest.sh").read_text()
+
+    assert "prepare-policy.py" in guest
+    assert "collect --candidate-sha256" in guest
+    assert "install_image_fixture_script_sha256=" in guest
+    assert "install_image_collected_source_sha256=" in guest
+    assert 'fixture_script_sha=$(sha256sum "$mount/install-image-fixture.py"' in guest
+    assert 'fixture_source=$(sha256sum "$mount/install-image-fixture.py"' not in guest
+    fixture = (REPO / "privilege/lab/install-image-fixture.py").read_text()
+    assert "def _require_lab_guest()" in fixture
+    assert 'Path("/sys/class/dmi/id/product_name")' in fixture
+    assert "unknown reviewed JavaScript" in fixture
+    assert "s/^sha256:" in guest
+    assert "grep -Eo '[0-9a-f]{64}' | tail -n 1" not in guest
+
+
+def test_install_image_report_requires_bounded_construction_evidence(
+    tmp_path: Path,
+) -> None:
+    """Removing a construction measurement must reject the pending-only report."""
+    checks = {
+        "reviewed_fixture_inventory_and_source_bound": True,
+        "generic_defaults_and_all_javascript_fixture_reviewed": True,
+        "real_squashfs_fsverity_and_native_profile_match": True,
+        "tampered_inventory_and_unsupported_review_refused": True,
+        "pending_profile_not_activated_and_live_state_unchanged": True,
+        "guest_has_no_host_directory_usb_or_network": True,
+    }
+    evidence = {
+        "image_sha256": "0" * 64,
+        "guest_source_sha256": "1" * 64,
+        "qemu_sha256": "2" * 64,
+        "qemu_package_sha256": "3" * 64,
+        "polkit_package_sha256": "4" * 64,
+        "polkit_package_source_url": "https://archive.archlinux.org/packages/p/polkit/polkit-128-1-x86_64.pkg.tar.zst",
+        "polkit_package_signature_status": "verified",
+        "polkit_package_signer": "83BC8889351B5DEBBB68416EB8AC08600F108CDF",
+        "install_image_source_manifest_sha256": "5" * 64,
+        "install_image_seed_manifest_sha256": "6" * 64,
+        "install_image_seed_iso_sha256": "7" * 64,
+        "install_image_candidate_manifest_sha256": "8" * 64,
+        "install_image_fixture_script_sha256": "9" * 64,
+        "install_image_collected_source_sha256": "a" * 64,
+        "install_image_fixture_review_sha256": "b" * 64,
+        "install_image_native_profile_id_sha256": "c" * 64,
+        "install_image_fsverity_measurement_sha256": "d" * 64,
+        "install_image_manifest_sha256": "e" * 64,
+    }
+    report_path = tmp_path / "install-image.json"
+    write_report(
+        report_path,
+        checks=checks,
+        evidence=evidence,
+        events=[
+            {
+                "phase": "install-image",
+                "request_id": "install-image-v1",
+                "outcome": "passed",
+            }
+        ],
+    )
+
+    report = PrivilegeVM(transport=FixtureTransport(report_path)).run_suite(
+        "install-image"
+    )
+
+    assert report.passed
+    assert report.evidence["install_image_native_profile_id_sha256"] == "c" * 64
+
+    evidence.pop("install_image_fsverity_measurement_sha256")
+    write_report(report_path, checks=checks, evidence=evidence, events=[])
+    with pytest.raises(ValidationError, match="invalid evidence"):
+        PrivilegeVM(transport=FixtureTransport(report_path)).run_suite("install-image")
+
+
 def test_install_prepare_report_requires_only_bounded_public_evidence(
     tmp_path: Path,
 ) -> None:
@@ -308,6 +467,114 @@ def test_install_prepare_report_requires_only_bounded_public_evidence(
     )
     with pytest.raises(ValidationError, match="invalid evidence"):
         PrivilegeVM(transport=FixtureTransport(report_path)).run_suite("install-prepare")
+
+
+def test_install_enroll_report_requires_maintenance_only_evidence(
+    tmp_path: Path,
+) -> None:
+    """A real enrollment report cannot omit its bound profile or plan evidence."""
+    checks = {
+        "guest_var_lib_hardlink_probe": True,
+        "bad_candidate_hash_refused_without_publication": True,
+        "fixed_paths_bound_private_and_profile_verity_preserved": True,
+        "no_overwrite_and_maintenance_until_activation": True,
+        "no_pam_ssh_or_service_activation": True,
+        "guest_has_no_host_directory_usb_or_network": True,
+    }
+    evidence = {
+        "image_sha256": "0" * 64,
+        "guest_source_sha256": "1" * 64,
+        "qemu_sha256": "2" * 64,
+        "qemu_package_sha256": "3" * 64,
+        "polkit_package_sha256": "4" * 64,
+        "polkit_package_source_url": "https://archive.archlinux.org/packages/p/polkit/polkit-128-1-x86_64.pkg.tar.zst",
+        "polkit_package_signature_status": "verified",
+        "polkit_package_signer": "83BC8889351B5DEBBB68416EB8AC08600F108CDF",
+        "install_enroll_source_manifest_sha256": "5" * 64,
+        "install_enroll_seed_manifest_sha256": "6" * 64,
+        "install_enroll_seed_iso_sha256": "7" * 64,
+        "install_enroll_candidate_manifest_sha256": "8" * 64,
+        "install_enroll_fixture_sha256": "9" * 64,
+        "install_enroll_plan_sha256": "a" * 64,
+        "install_enroll_profile_id_sha256": "b" * 64,
+        "install_enroll_profile_manifest_sha256": "c" * 64,
+    }
+    report_path = tmp_path / "install-enroll.json"
+    write_report(
+        report_path,
+        checks=checks,
+        evidence=evidence,
+        events=[
+            {
+                "phase": "install-enroll",
+                "request_id": "install-enroll-v1",
+                "outcome": "passed",
+            }
+        ],
+    )
+
+    assert PrivilegeVM(transport=FixtureTransport(report_path)).run_suite(
+        "install-enroll"
+    ).passed
+
+    evidence.pop("install_enroll_profile_manifest_sha256")
+    write_report(report_path, checks=checks, evidence=evidence, events=[])
+    with pytest.raises(ValidationError, match="invalid evidence"):
+        PrivilegeVM(transport=FixtureTransport(report_path)).run_suite("install-enroll")
+
+
+def test_install_activate_report_requires_lifecycle_evidence(tmp_path: Path) -> None:
+    """An activation report must bind the real lifecycle and its quiesce result."""
+    checks = {
+        "guest_var_lib_hardlink_probe": True,
+        "bad_candidate_hash_refused_without_publication": True,
+        "initial_activation_starts_broker_and_seat": True,
+        "root_broker_control_closed_with_zero_jobs": True,
+        "maintenance_stops_seat_and_preserves_broker": True,
+        "guest_has_no_host_directory_usb_or_network": True,
+    }
+    evidence = {
+        "image_sha256": "0" * 64,
+        "guest_source_sha256": "1" * 64,
+        "qemu_sha256": "2" * 64,
+        "qemu_package_sha256": "3" * 64,
+        "polkit_package_sha256": "4" * 64,
+        "polkit_package_source_url": "https://archive.archlinux.org/packages/p/polkit/polkit-128-1-x86_64.pkg.tar.zst",
+        "polkit_package_signature_status": "verified",
+        "polkit_package_signer": "83BC8889351B5DEBBB68416EB8AC08600F108CDF",
+        "install_activate_source_manifest_sha256": "5" * 64,
+        "install_activate_seed_manifest_sha256": "6" * 64,
+        "install_activate_seed_iso_sha256": "7" * 64,
+        "install_activate_candidate_manifest_sha256": "8" * 64,
+        "install_activate_fixture_sha256": "9" * 64,
+        "install_activate_plan_sha256": "a" * 64,
+        "install_activate_profile_id_sha256": "b" * 64,
+        "install_activate_profile_manifest_sha256": "c" * 64,
+    }
+    report_path = tmp_path / "install-activate.json"
+    write_report(
+        report_path,
+        checks=checks,
+        evidence=evidence,
+        events=[
+            {
+                "phase": "install-activate",
+                "request_id": "install-activate-v1",
+                "outcome": "passed",
+            }
+        ],
+    )
+
+    assert PrivilegeVM(transport=FixtureTransport(report_path)).run_suite(
+        "install-activate"
+    ).passed
+
+    evidence.pop("install_activate_profile_manifest_sha256")
+    write_report(report_path, checks=checks, evidence=evidence, events=[])
+    with pytest.raises(ValidationError, match="invalid evidence"):
+        PrivilegeVM(transport=FixtureTransport(report_path)).run_suite(
+            "install-activate"
+        )
 
 
 def test_guest_preparation_identity_changes_with_source_or_attempt() -> None:

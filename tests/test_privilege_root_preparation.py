@@ -42,6 +42,17 @@ class _RootPreparationModule(Protocol):
         effective_uid: int,
     ) -> Path: ...
 
+    def enroll(
+        self,
+        candidate_sha256: str,
+        plan_sha256: str,
+        *,
+        staging_root: Path,
+        destination_root: Path,
+        required_uid: int,
+        effective_uid: int,
+    ) -> None: ...
+
 
 def _is_root_preparation_module(
     module: ModuleType,
@@ -179,6 +190,10 @@ def test_check_is_read_only_and_stage_copies_the_exact_candidate(
             0o700 if mode == 0o755 else 0o600
         )
     assert (staged / ".nobackup").is_file()
+    module.check(staged, manifest_sha256)
+    (staged / ".nobackup").write_bytes(b"not a backup marker")
+    with pytest.raises(module.RootPreparationError, match="backup marker must be empty"):
+        module.check(staged, manifest_sha256)
 
 
 def test_stage_tampered_input_never_publishes_a_partial_directory(

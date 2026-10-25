@@ -12,6 +12,7 @@
 #include <fcntl.h>
 #include <filesystem>
 #include <linux/loop.h>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <sys/ioctl.h>

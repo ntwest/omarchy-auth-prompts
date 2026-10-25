@@ -1,0 +1,10 @@
+[Unit]
+Description=Local security-key approval service
+
+[Service]
+Type=simple
+User=root
+ExecStart=/usr/libexec/omarchy-privilege/privilege-seat-popup-service
+UMask=0022
+Restart=no
+TimeoutStopSec=150

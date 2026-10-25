@@ -171,10 +171,13 @@ class _Provider:
 class _Client:
     opened: OpenedPrivilegeRoutes
     events: list[str]
+    state: _BrokerLeaseState
 
     def request(self, message: ParsedRequest) -> object:
         self.events.append(message.operation)
         if message.operation == "open":
+            assert self.state.local is None
+            self.state.local = self.opened.primary.route_lease
             return self.opened
         raise AssertionError(f"unexpected request operation: {message.operation}")
 
@@ -216,15 +219,52 @@ class _Seat:
 
 
 @dataclass
+class _BrokerLeaseState:
+    local: RouteLease | None = None
+    remote: RouteLease | None = None
+
+
+@dataclass
+class _RemoteRoute:
+    route: SelectedRoute
+    local_lease: RouteLease
+    events: list[str]
+    state: _BrokerLeaseState
+    close_failure: BaseException | None = None
+
+    def open(self) -> None:
+        assert self.state.local is self.local_lease
+        assert self.state.remote is None
+        self.state.remote = RouteLease(
+            self.route.route_id,
+            119_000_000_000,
+            self.route.key.fingerprint.encode(),
+        )
+        self.events.append("remote-open")
+
+    def close(self) -> None:
+        assert self.state.remote is not None
+        self.events.append("remote-close")
+        self.state.remote = None
+        if self.close_failure is not None:
+            raise self.close_failure
+
+
+@dataclass
 class _Driver:
     route: SelectedRoute
     events: list[str]
+    state: _BrokerLeaseState
     result_factory: Callable[[bytes], SignedTargetExecutionResult]
 
     def run(
         self, *, request_id: bytes, invocation: Invocation
     ) -> SignedTargetExecutionResult:
         assert invocation == _invocation()
+        assert self.state.local is not None
+        assert self.state.remote is not None
+        assert self.state.remote is not self.state.local
+        assert self.state.remote.route_id == self.state.local.route_id
         self.events.append("run")
         return self.result_factory(request_id)
 
@@ -236,7 +276,8 @@ def _runtime(
     result_factory: Callable[
         [SelectedRoute, bytes], SignedTargetExecutionResult
     ] = _result,
-    close_failure: OSError | None = None,
+    close_failure: BaseException | None = None,
+    remote_close_failure: BaseException | None = None,
 ) -> BasicRemoteTestRuntime:
     enrollment = _enrollment()
     route = _route(enrollment)
@@ -254,7 +295,8 @@ def _runtime(
     selected_route = route
     bound_lease = lease
     opened_route = opened.primary
-    client = _Client(opened, events)
+    state = _BrokerLeaseState()
+    client = _Client(opened, events, state)
 
     def provider_factory(route: SelectedRoute) -> _Provider:
         assert route == selected_route
@@ -270,9 +312,25 @@ def _runtime(
 
     def close_exact(opened: OpenedPrivilegeRoute) -> None:
         assert opened == opened_route
+        assert state.remote is None
+        assert state.local is opened.route_lease
         events.append("close")
+        state.local = None
         if close_failure is not None:
             raise close_failure
+
+    def remote_route_lifecycle_factory(
+        route: SelectedRoute, opened: OpenedPrivilegeRoute
+    ) -> _RemoteRoute:
+        assert route == selected_route
+        assert opened == opened_route
+        return _RemoteRoute(
+            selected_route,
+            opened.route_lease,
+            events,
+            state,
+            remote_close_failure,
+        )
 
     def inspector_factory(route: SelectedRoute, lease: PrivilegeSshLease) -> _Inspector:
         assert route == selected_route
@@ -299,6 +357,7 @@ def _runtime(
         return _Driver(
             selected_route,
             events,
+            state,
             lambda request_id: result_factory(selected_route, request_id),
         )
 
@@ -307,6 +366,7 @@ def _runtime(
         master_provider_factory=provider_factory,
         route_client_factory=client_factory,
         exact_route_closer=close_exact,
+        remote_route_lifecycle_factory=remote_route_lifecycle_factory,
         invocation_inspector_factory=inspector_factory,
         turns_factory=turns_factory,
         seat_factory=seat_factory,
@@ -348,7 +408,7 @@ def test_entrypoint_invalid_arguments_refuse_before_enrollment(
     assert "enrollment" not in completed.stderr
 
 
-def test_runtime_uses_normal_open_then_bound_inspection_approval_and_exact_close(
+def test_runtime_opens_distinct_remote_route_before_bound_inspection_and_exact_close(
     tmp_path: Path,
 ) -> None:
     events: list[str] = []
@@ -363,11 +423,13 @@ def test_runtime_uses_normal_open_then_bound_inspection_approval_and_exact_close
         "provider",
         "client",
         "open",
+        "remote-open",
         "inspect",
         "turns",
         "seat",
         "driver",
         "run",
+        "remote-close",
         "close",
     ]
 
@@ -417,6 +479,67 @@ def test_runtime_preserves_unknown_outcome_when_exact_route_close_also_fails(
     assert events[-1] == "close"
 
 
+def test_runtime_preserves_unknown_outcome_when_remote_route_close_also_fails(
+    tmp_path: Path,
+) -> None:
+    events: list[str] = []
+
+    def unknown_result(
+        route: SelectedRoute, request_id: bytes
+    ) -> SignedTargetExecutionResult:
+        del route, request_id
+        raise RunSessionUnknownOutcome("unknown")
+
+    runtime = _runtime(
+        tmp_path,
+        events=events,
+        result_factory=unknown_result,
+        remote_close_failure=OSError("remote close failed"),
+    )
+    with pytest.raises(RunSessionUnknownOutcome) as raised:
+        runtime.run(
+            BasicRemoteTestRequest("main", "0406"), report_request_id=lambda value: None
+        )
+    assert raised.value.__notes__ == [
+        "direct test remote route close also failed after the primary result"
+    ]
+    assert events[-2:] == ["remote-close", "close"]
+
+
+@pytest.mark.parametrize(
+    "cleanup_error", [KeyboardInterrupt(), SystemExit(9)], ids=["interrupt", "exit"]
+)
+def test_runtime_retains_primary_unknown_across_process_control_cleanup(
+    tmp_path: Path, cleanup_error: BaseException
+) -> None:
+    events: list[str] = []
+    primary = RunSessionUnknownOutcome("unknown")
+
+    def unknown_result(
+        route: SelectedRoute, request_id: bytes
+    ) -> SignedTargetExecutionResult:
+        del route, request_id
+        raise primary
+
+    runtime = _runtime(
+        tmp_path,
+        events=events,
+        result_factory=unknown_result,
+        remote_close_failure=cleanup_error,
+        close_failure=cleanup_error,
+    )
+    with pytest.raises(RunSessionUnknownOutcome) as raised:
+        runtime.run(
+            BasicRemoteTestRequest("main", "0406"), report_request_id=lambda value: None
+        )
+    assert raised.value is primary
+    assert raised.value.__notes__ == [
+        "direct test remote route close also failed after the primary result",
+        "direct test route close also failed after the primary result",
+    ]
+    assert events[-2:] == ["remote-close", "close"]
+
+
 def test_runtime_preserves_signed_success_when_exact_route_close_fails(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -428,6 +551,46 @@ def test_runtime_preserves_signed_success_when_exact_route_close_fails(
     assert result.request_id == b"q" * 16
     assert events[-1] == "close"
     assert "do not retry" in capsys.readouterr().err
+
+
+def test_runtime_preserves_signed_success_when_remote_route_close_fails(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    events: list[str] = []
+    runtime = _runtime(
+        tmp_path,
+        events=events,
+        remote_close_failure=OSError("remote close failed"),
+    )
+    result = runtime.run(
+        BasicRemoteTestRequest("main", "0406"), report_request_id=lambda value: None
+    )
+    assert result.request_id == b"q" * 16
+    assert events[-2:] == ["remote-close", "close"]
+    assert "do not retry" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    "cleanup_error", [KeyboardInterrupt(), SystemExit(9)], ids=["interrupt", "exit"]
+)
+def test_runtime_retains_signed_success_across_process_control_cleanup(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], cleanup_error: BaseException
+) -> None:
+    events: list[str] = []
+    runtime = _runtime(
+        tmp_path,
+        events=events,
+        remote_close_failure=cleanup_error,
+        close_failure=cleanup_error,
+    )
+
+    result = runtime.run(
+        BasicRemoteTestRequest("main", "0406"), report_request_id=lambda value: None
+    )
+
+    assert result.request_id == b"q" * 16
+    assert events[-2:] == ["remote-close", "close"]
+    assert capsys.readouterr().err.count("do not retry") == 2
 
 
 def test_runtime_refuses_a_nonzero_or_unbound_target_status_and_closes(
