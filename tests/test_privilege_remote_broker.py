@@ -432,4 +432,3 @@ def test_lifecycle_retains_unknown_open_when_cleanup_is_process_control(
         f"remote broker unknown-open cleanup also failed: {cleanup_error}"
     ]
     assert cleanup_exchange.requests == [b"PRPC\x01\x09" + route.route_id]
-

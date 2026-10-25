@@ -324,4 +324,3 @@ class RemoteBrokerRouteLifecycle:
             primary_error.add_note(
                 f"remote broker unknown-open cleanup also failed: {cleanup_error}"
             )
-
