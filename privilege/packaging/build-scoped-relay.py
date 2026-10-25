@@ -39,6 +39,7 @@ RELAY_MODULES: Final = (
     "privilege_protocol_v2",
     "privilege_scoped_relay",
     "privilege_seat_wire",
+    "privilege_target_admission_probe",
     "privilege_target_exchange",
 )
 
