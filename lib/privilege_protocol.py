@@ -43,6 +43,7 @@ class BrokerPurpose(Enum):
     APPROVAL = 4
     CHALLENGE_V2 = 6
     POPUP_ADMISSION = 0xB7
+    TARGET_EXCHANGE_RESULT_V1 = 0xB8
 
     @property
     def namespace(self) -> bytes:
@@ -53,6 +54,9 @@ class BrokerPurpose(Enum):
             BrokerPurpose.APPROVAL: b"omarchy-privilege-approval-v1",
             BrokerPurpose.CHALLENGE_V2: b"omarchy-privilege-challenge-v2",
             BrokerPurpose.POPUP_ADMISSION: b"omarchy-privilege-popup-admission-v1",
+            BrokerPurpose.TARGET_EXCHANGE_RESULT_V1: (
+                b"omarchy-privilege-target-exchange-result-v1"
+            ),
         }[self]
 
     @property
@@ -65,6 +69,7 @@ class BrokerPurpose(Enum):
             BrokerPurpose.APPROVAL: "approval",
             BrokerPurpose.CHALLENGE_V2: "challenge-v2",
             BrokerPurpose.POPUP_ADMISSION: "popup-admission-v1",
+            BrokerPurpose.TARGET_EXCHANGE_RESULT_V1: "target-exchange-result-v1",
         }[self]
 
 
