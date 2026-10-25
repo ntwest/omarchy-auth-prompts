@@ -7,6 +7,16 @@ from importlib import import_module
 from typing import TYPE_CHECKING, override
 
 import pytest
+from privilege_protocol import PublicKey
+from privilege_target_admission_probe import (
+    SignedTargetAdmissionProbe,
+    TargetAdmissionProbe,
+    encode_target_admission_probe,
+)
+from privilege_target_exchange import (
+    TargetAdmissionProbeSuccess,
+    encode_target_exchange_response,
+)
 
 if TYPE_CHECKING:
     from types import ModuleType
@@ -290,7 +300,7 @@ def test_relay_refuses_origin_after_starting_a_target_exchange() -> None:
     assert target_socket.close_count == 1
 
 
-@pytest.mark.parametrize("operation", [0, 7, 255])
+@pytest.mark.parametrize("operation", [0, 255])
 def test_relay_refuses_non_target_exchange_operations_before_contacting_broker(
     operation: int,
 ) -> None:
@@ -304,6 +314,65 @@ def test_relay_refuses_non_target_exchange_operations_before_contacting_broker(
 
     assert socket.sent == []
     assert socket.close_count == 0
+
+
+def test_relay_passes_admission_probe_refusal_through_scoped_broker() -> None:
+    module = _module()
+    request = _request(7)
+    response = _refusal(7)
+    socket = _Socket(replies=[response])
+    writer = _Writer()
+
+    module.relay(_Reader([_frame(request)]), writer, connect=lambda: socket)
+
+    assert socket.sent == [request]
+    assert socket.close_count == 1
+    assert writer.writes == [_frame(response)]
+
+
+def test_relay_passes_canonical_admission_probe_success_unchanged() -> None:
+    module = _module()
+    request = _request(7)
+    probe = TargetAdmissionProbe(
+        request_id=b"r" * 16,
+        route_id=b"t" * 16,
+        seat_nonce=b"n" * 32,
+        challenge_digest=b"d" * 32,
+        target_boot_identity=b"b" * 32,
+        remaining_lifetime_ns=1_000_000_000,
+    )
+    response = encode_target_exchange_response(
+        TargetAdmissionProbeSuccess(
+            probe=SignedTargetAdmissionProbe(
+                probe=probe,
+                record=encode_target_admission_probe(probe),
+                signature=b"detached-target-signature",
+                signer=PublicKey(b"target-broker"),
+            )
+        )
+    )
+    socket = _Socket(replies=[response])
+    writer = _Writer()
+
+    module.relay(_Reader([_frame(request)]), writer, connect=lambda: socket)
+
+    assert socket.sent == [request]
+    assert socket.close_count == 1
+    assert writer.writes == [_frame(response)]
+
+
+def test_relay_refuses_malformed_admission_probe_success() -> None:
+    module = _module()
+    request = _request(7)
+    socket = _Socket(replies=[_response(7)])
+    writer = _Writer()
+
+    with pytest.raises(module.PrivilegeScopedRelayError):
+        module.relay(_Reader([_frame(request)]), writer, connect=lambda: socket)
+
+    assert socket.sent == [request]
+    assert socket.close_count == 1
+    assert writer.writes == []
 
 
 @pytest.mark.parametrize(

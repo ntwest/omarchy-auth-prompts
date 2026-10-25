@@ -43,7 +43,7 @@ _RESPONSE_MAGIC = b"PTXA\x01"
 _ORIGIN_REQUEST_MAGIC = b"PRAQ\x01"
 _MINIMUM_REQUEST_BYTES = len(_REQUEST_MAGIC) + 1
 _MINIMUM_RESPONSE_BYTES = len(_RESPONSE_MAGIC) + 2
-_OPERATIONS = frozenset(range(1, 7))
+_OPERATIONS = frozenset(range(1, 8))
 _REFUSAL_TAG = 0xFF
 _SUCCESS_TAG = 0
 _ERRORS = frozenset(range(7))
@@ -252,7 +252,7 @@ def _validate_response(response: bytes, operation: int) -> None:
         raise PrivilegeScopedRelayError(
             "broker target-exchange response tag is invalid"
         )
-    if operation in range(1, 5):
+    if operation in range(1, 5) or operation == TargetExchangeOperation.ADMISSION_PROBE:
         try:
             decode_target_exchange_response(
                 response,
