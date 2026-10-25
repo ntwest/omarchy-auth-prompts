@@ -749,6 +749,7 @@ def test_admission_report_requires_path_denials_and_broker_proofs(tmp_path: Path
         "broker_scoped_relay_rpc_returns_exactly_one_pidfd_and_streams": True,
         "broker_scoped_relay_rpc_close_reaps_unclaimed_relay": True,
         "broker_scoped_relay_rpc_expiry_reaps_unclaimed_relay": True,
+        "broker_scoped_relay_rpc_root_artifact_launches": True,
         "controller_invalid_capability_reaps_relay_before_return": True,
         "broker_route_rpc_open_launch_and_close": True,
         "broker_route_rpc_policy_drift_refuses_launch": True,
@@ -813,12 +814,15 @@ def test_admission_seed_stages_reviewed_signers_and_fake_sk_proof_assets() -> No
         ".privilege-build/crypto/review21-proof/source/regress/misc/sk-dummy/sk-dummy.so",
         "privilege/lab/authority-one-sign",
         "privilege/lab/authority-one-askpass",
+        "privilege/packaging/build-scoped-relay.py",
+        ".privilege-build/root-candidate/root/privilege-scoped-relay",
     } <= source
     assert seed == {
         "guest-run.sh",
         "authority-suite",
         "requester-origin-proof-test",
         "scope-suite",
+        "root-scoped-relay",
         "policy-suite",
         "policy-transition",
         "admission-public-blob",
@@ -847,6 +851,7 @@ def test_admission_seed_stages_reviewed_signers_and_fake_sk_proof_assets() -> No
     assert 'public_blob=/var/lib/omarchy-privilege-lab/admission-public-blob' in admission_branch
     assert 'public_blob=/var/lib/omarchy-privilege-lab/crypto/public-key.blob' in admission_branch
     assert 'sha256sum --check --status key-inputs.sha256' in guest
+    assert 'runuser -u ntw -- /usr/libexec/omarchy-privilege/privilege-scoped-relay-candidate' in guest
 
 
 def test_lifecycle_report_requires_exact_three_observed_paths(tmp_path: Path) -> None:

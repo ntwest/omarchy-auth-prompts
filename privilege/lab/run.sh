@@ -28,6 +28,9 @@ make_private_dir() {
 }
 
 make_private_dir "$build/reports"
+if [[ $suite == authority-admission ]]; then
+    make --no-print-directory -C "$repo" build-privilege-root-relay >/dev/null
+fi
 if [[ $suite == authority || $suite == authority-one || $suite == authority-admission || $suite == authority-lifecycle || $suite == authority-timing || $suite == authority-seat-loss || $suite == authority-multiple || $suite == authority-seat-death || $suite == authority-reverse ]]; then
     lab_verify_task4_production "$repo" review21-production || {
         printf 'reviewed Task 4 production verifier is stale or unauthenticated\n' >&2
@@ -227,7 +230,7 @@ else
         elif [[ $suite == authority-callbacks ]]; then
             local_inputs+=("$seed_dir/authority-suite" "$seed_dir/callback-suite")
         elif [[ $suite == authority-admission ]]; then
-            local_inputs+=("$seed_dir/scope-suite" "$seed_dir/authority-suite" \
+            local_inputs+=("$seed_dir/scope-suite" "$seed_dir/root-scoped-relay" "$seed_dir/authority-suite" \
                 "$seed_dir/requester-origin-proof-test" "$seed_dir/policy-suite" \
                 "$seed_dir/policy-transition" "$seed_dir/admission-public-blob" \
                 "$seed_dir/production-verifier" "$seed_dir/production-broker-signer" \
@@ -528,6 +531,7 @@ if [[ $suite == scope || $suite == scope-attacks || $suite == authority || $suit
             broker_scoped_relay_rpc_socket_tamper_refused
             broker_scoped_relay_rpc_close_reaps_unclaimed_relay
             broker_scoped_relay_rpc_expiry_reaps_unclaimed_relay
+            broker_scoped_relay_rpc_root_artifact_launches
             controller_invalid_capability_reaps_relay_before_return
             requester_origin_proof_scoped_once
             broker_requester_proof_rpc_success_and_replay_refused

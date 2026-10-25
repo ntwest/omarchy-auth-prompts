@@ -265,7 +265,7 @@ native_seed_entry_count() {
         scope) printf '%s\n' 5 ;;
         scope-attacks) printf '%s\n' 2 ;;
         authority | authority-one) printf '%s\n' 19 ;;
-        authority-admission) printf '%s\n' 19 ;;
+        authority-admission) printf '%s\n' 20 ;;
         authority-lifecycle | authority-timing | authority-seat-loss | authority-multiple | authority-seat-death | authority-reverse) printf '%s\n' 15 ;;
         authority-callbacks) printf '%s\n' 3 ;;
         *) return 1 ;;
@@ -296,6 +296,10 @@ stage_native_from_seed() {
         install --directory --mode 0755 /usr/libexec/omarchy-privilege
         install --owner root --group root --mode 0755 "$seed_mount/scope-suite" \
             /usr/libexec/omarchy-privilege/privilege-scoped-relay
+        install --owner root --group root --mode 0755 "$seed_mount/root-scoped-relay" \
+            /usr/libexec/omarchy-privilege/privilege-scoped-relay-candidate
+        runuser -u ntw -- /usr/libexec/omarchy-privilege/privilege-scoped-relay-candidate \
+            </dev/null >/dev/null
         install --owner root --group root --mode 0755 "$seed_mount/production-broker-signer" \
             /usr/libexec/omarchy-privilege/privilege-broker-sign
         install --directory --mode 0700 /var/lib/omarchy-privilege-lab
@@ -360,7 +364,7 @@ native_verify_installed() {
     elif [[ $suite == authority-callbacks ]]; then
         names=(guest-run.sh authority-suite callback-suite)
     elif [[ $suite == authority-admission ]]; then
-        names=(guest-run.sh scope-suite authority-suite policy-suite policy-transition admission-public-blob
+        names=(guest-run.sh scope-suite root-scoped-relay authority-suite policy-suite policy-transition admission-public-blob
             production-verifier production-broker-signer
             production-manifest.json production-artifacts.sha256
             proof-signer proof-manifest.json proof-artifacts.sha256
@@ -389,6 +393,7 @@ native_verify_installed() {
                     path=/usr/local/libexec/privilege_scope_suite
                 fi
                 ;;
+            root-scoped-relay) path=/usr/libexec/omarchy-privilege/privilege-scoped-relay-candidate ;;
             outcomes-test) path=/usr/local/libexec/privilege_outcomes_test ;;
             requester-submissions-test) path=/usr/local/libexec/privilege_requester_submissions_test ;;
             requester-status-proof-test) path=/usr/local/libexec/privilege_requester_status_proof_test ;;
@@ -757,6 +762,7 @@ lab_relay_native_assertions() {
             broker_scoped_relay_rpc_socket_tamper_refused
             broker_scoped_relay_rpc_close_reaps_unclaimed_relay
             broker_scoped_relay_rpc_expiry_reaps_unclaimed_relay
+            broker_scoped_relay_rpc_root_artifact_launches
             controller_invalid_capability_reaps_relay_before_return
             requester_origin_proof_scoped_once
             broker_requester_proof_rpc_success_and_replay_refused

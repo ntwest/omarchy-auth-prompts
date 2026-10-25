@@ -191,6 +191,7 @@ _ADMISSION_CHECKS = frozenset(
         "broker_scoped_relay_rpc_returns_exactly_one_pidfd_and_streams",
         "broker_scoped_relay_rpc_close_reaps_unclaimed_relay",
         "broker_scoped_relay_rpc_expiry_reaps_unclaimed_relay",
+        "broker_scoped_relay_rpc_root_artifact_launches",
         "controller_invalid_capability_reaps_relay_before_return",
         "broker_route_rpc_open_launch_and_close",
         "broker_route_rpc_policy_drift_refuses_launch",

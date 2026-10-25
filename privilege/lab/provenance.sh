@@ -229,6 +229,12 @@ admission_input_paths=(
     .privilege-build/native/privilege_policy_suite
     .privilege-build/crypto/review21-production/privilege-verify
     .privilege-build/crypto/review21-production/privilege-broker-sign
+    Makefile privilege/packaging/build-scoped-relay.py
+    lib/privilege_local_channel.py lib/privilege_origin_v2.py
+    lib/privilege_origin_wire.py lib/privilege_protocol.py
+    lib/privilege_protocol_v2.py lib/privilege_scoped_relay.py
+    lib/privilege_seat_wire.py lib/privilege_target_exchange.py
+    .privilege-build/root-candidate/root/privilege-scoped-relay
 )
 for admission_path in "${authority_input_paths[@]}"; do
     case $admission_path in
@@ -262,7 +268,7 @@ scope_seed_paths=(guest-run.sh scope-suite outcomes-test requester-submissions-t
 scope_attacks_seed_paths=(guest-run.sh scope-suite)
 callback_seed_paths=(guest-run.sh authority-suite callback-suite)
 admission_seed_paths=(
-    guest-run.sh scope-suite authority-suite requester-origin-proof-test policy-suite policy-transition admission-public-blob
+    guest-run.sh scope-suite root-scoped-relay authority-suite requester-origin-proof-test policy-suite policy-transition admission-public-blob
     production-verifier production-broker-signer
     production-manifest.json production-artifacts.sha256
     proof-signer proof-manifest.json proof-artifacts.sha256
@@ -329,6 +335,7 @@ callback_stage_pairs=(
 admission_stage_pairs=(
     privilege/lab/guest-run.sh\|guest-run.sh
     .privilege-build/native/privilege_scope_suite\|scope-suite
+    .privilege-build/root-candidate/root/privilege-scoped-relay\|root-scoped-relay
     .privilege-build/native/privilege_authority_suite\|authority-suite
     .privilege-build/native/privilege_requester_origin_proof_test\|requester-origin-proof-test
     .privilege-build/native/privilege_policy_suite\|policy-suite

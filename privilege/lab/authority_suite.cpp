@@ -34,6 +34,7 @@
 #include <csignal>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <expected>
@@ -995,7 +996,8 @@ class RequesterProofSocketClient final {
             std::this_thread::sleep_for(std::chrono::milliseconds{10});
         }
         if (child_ > 0) {
-            std::cerr << "requester proof rpc child did not exit; terminating fixture child\n";
+            std::cerr << "requester proof rpc child did not exit; terminating "
+                         "fixture child\n";
             constexpr int linux_sigkill{9};
             (void)::syscall(SYS_kill, child_, linux_sigkill);
             while (::waitpid(child_, nullptr, 0) < 0 && errno == EINTR) {
@@ -1050,7 +1052,8 @@ class RequesterProofSocketClient final {
         sockaddr_un address{};
         address.sun_family = AF_UNIX;
         std::ranges::copy(std::string_view{socket_path}, address.sun_path);
-        // INVARIANT: the fixed fixture socket path fits the zero-initialized sockaddr_un.
+        // INVARIANT: the fixed fixture socket path fits the zero-initialized
+        // sockaddr_un.
         const auto *const socket_address = reinterpret_cast<const sockaddr *>(&address);
         if (!client.valid() || ::connect(client.get(), socket_address, sizeof(address)) != 0) {
             std::cerr << "requester proof rpc child stage=connect errno=" << errno << '\n';
@@ -1151,8 +1154,9 @@ auto append_fixture_u64(privilege::Bytes &record, const std::uint64_t value) -> 
     return true;
 }
 
-// Kept independent from encode_origin_attestation_record so this disposable-guest signer rejects
-// an implementation that changes the POR wire format.
+// Kept independent from encode_origin_attestation_record so this
+// disposable-guest signer rejects an implementation that changes the POR wire
+// format.
 [[nodiscard]] auto fixture_por_record(const privilege::OriginAttestation &attestation)
     -> std::optional<privilege::Bytes> {
     if (attestation.requester_caller.uid == 0U || attestation.requester_caller.pid <= 0 ||
@@ -2472,7 +2476,8 @@ auto v2_onward_lifecycle(privilege::Launcher &launcher,
     sockaddr_un address{};
     address.sun_family = AF_UNIX;
     std::ranges::copy(std::string_view{socket_path}, address.sun_path);
-    // INVARIANT: the fixed fixture socket path fits the zero-initialized sockaddr_un.
+    // INVARIANT: the fixed fixture socket path fits the zero-initialized
+    // sockaddr_un.
     const auto *const socket_address = reinterpret_cast<const sockaddr *>(&address);
     if (!client.valid() || ::connect(client.get(), socket_address, sizeof(address)) != 0) {
         return std::unexpected{privilege::Error::unavailable};
@@ -2801,6 +2806,7 @@ enum class ScopedRelayCompletion : std::uint8_t {
     release_then_close,
     close_while_live,
     wait_for_expiry,
+    production_eof,
 };
 
 struct ScopedRelaySession final {
@@ -2824,7 +2830,8 @@ struct ScopedRelaySession final {
     address.sun_family = AF_UNIX;
     std::ranges::copy(std::string_view{socket_path}, address.sun_path);
     // The fixed fixture socket path fits the zero-initialized sockaddr_un.
-    // INVARIANT: sockaddr_un starts with sa_family_t and has sockaddr-compatible layout.
+    // INVARIANT: sockaddr_un starts with sa_family_t and has sockaddr-compatible
+    // layout.
     const auto *const socket_address = reinterpret_cast<const sockaddr *>(&address);
     auto request = privilege::encode_scoped_relay_launch_request({.route_id = route.id});
     if (!client.valid() || !request.has_value() ||
@@ -2846,7 +2853,8 @@ struct ScopedRelaySession final {
     header->cmsg_type = SCM_RIGHTS;
     header->cmsg_len = CMSG_LEN(sizeof(std::array<int, 2>));
     const std::array descriptors{input_read.get(), output_write.get()};
-    // INVARIANT: the SCM_RIGHTS payload reserves exactly the two pipe descriptors it names.
+    // INVARIANT: the SCM_RIGHTS payload reserves exactly the two pipe descriptors
+    // it names.
     std::memcpy(CMSG_DATA(header), descriptors.data(), sizeof(descriptors));
     if (::sendmsg(client.get(), &message, MSG_NOSIGNAL) != static_cast<ssize_t>(request->size())) {
         return std::nullopt;
@@ -2919,6 +2927,37 @@ struct ScopedRelaySession final {
     return close_reply.has_value() && exited;
 }
 
+[[nodiscard]] auto close_production_relay_on_eof(const char *const socket_path,
+                                                 const privilege::Request &close,
+                                                 ScopedRelaySession &relay, const int dispatched)
+    -> bool {
+    relay.input_write.reset();
+    pollfd launcher_exited{.fd = relay.launcher_pidfd.get(), .events = POLLIN, .revents = 0};
+    const bool exited = ::poll(&launcher_exited, 1, 3000) == 1 &&
+                        (static_cast<unsigned int>(launcher_exited.revents) &
+                         static_cast<unsigned int>(POLLIN)) != 0U;
+    const auto closed = rpc_exchange(socket_path, close, dispatched);
+    const auto close_reply =
+        closed.has_value()
+            ? privilege::decode_broker_route_response(*closed, privilege::BrokerOperation::close)
+            : privilege::Result<privilege::BrokerRouteReply>{
+                  std::unexpected{privilege::Error::unavailable}};
+    pollfd output_event{.fd = relay.output_read.get(), .events = POLLIN, .revents = 0};
+    const bool output_ready =
+        close_reply.has_value() && ::poll(&output_event, 1, 3000) == 1 &&
+        (static_cast<unsigned int>(output_event.revents) &
+         (static_cast<unsigned int>(POLLIN) | static_cast<unsigned int>(POLLHUP))) != 0U;
+    char unexpected_output{};
+    const bool output_closed =
+        output_ready && ::read(relay.output_read.get(), &unexpected_output, 1U) == 0;
+    if (!exited || !close_reply.has_value() || !output_closed) {
+        std::cerr << "authority root relay eof exited=" << exited
+                  << " closed=" << close_reply.has_value() << " output_closed=" << output_closed
+                  << '\n';
+    }
+    return exited && output_closed && close_reply.has_value();
+}
+
 [[nodiscard]] auto scoped_relay_client(const char *const socket_path, const privilege::Route &route,
                                        const ScopedRelayCompletion completion,
                                        const std::chrono::nanoseconds lifetime,
@@ -2978,6 +3017,9 @@ struct ScopedRelaySession final {
         return ::poll(&launcher_exited, 1, 3000) == 1 &&
                (static_cast<unsigned int>(launcher_exited.revents) &
                 static_cast<unsigned int>(POLLIN)) != 0U;
+    }
+    if (completion == ScopedRelayCompletion::production_eof) {
+        return close_production_relay_on_eof(socket_path, close, *relay, dispatched);
     }
     constexpr char release{'R'};
     if (::write(relay->input_write.get(), &release, 1U) != 1) {
@@ -3759,13 +3801,15 @@ broker_requester_proof_rpc_matrix(const privilege::AuthorityInstance &instance,
     return check(result.success_and_replay,
                  "broker_requester_proof_rpc_success_and_replay_refused") &&
            check(status_result.recovered_after_original_exit,
-                 "broker_requester_status_proof_rpc_recovers_after_original_caller_exits") &&
+                 "broker_requester_status_proof_rpc_recovers_after_original_"
+                 "caller_exits") &&
            check(status_result.modified_target_signature_refused,
-                 "broker_requester_status_proof_rpc_modified_target_signature_refused") &&
+                 "broker_requester_status_proof_rpc_modified_target_signature_"
+                 "refused") &&
            check(status_result.scoped_requester_refused,
                  "broker_requester_status_proof_rpc_scoped_requester_refused") &&
-           check(invalid_policy_refused,
-                 "broker_requester_proof_rpc_invalid_policy_refused_before_submission");
+           check(invalid_policy_refused, "broker_requester_proof_rpc_invalid_"
+                                         "policy_refused_before_submission");
 }
 
 [[nodiscard]] auto replace_policy_text(std::string &value, const std::string_view old_text,
@@ -3944,13 +3988,51 @@ public_key_drift_refused_at_admission(const privilege::BrokerSocketEndpoint &end
     (void)::rmdir(socket_directory);
     const bool completed = served && child_exited;
     return check(completed, "broker_route_rpc_open_launch_and_close") &&
-           check(public_key_drift_refused,
-                 "broker_route_rpc_changed_enrolled_public_key_refused_at_admission") &&
+           check(public_key_drift_refused, "broker_route_rpc_changed_enrolled_"
+                                           "public_key_refused_at_admission") &&
            check(completed, "broker_route_rpc_policy_drift_refuses_launch") &&
            check(completed && maintenance_entered, "broker_route_rpc_maintenance_closes_scope") &&
            check(completed, "broker_route_rpc_status_unknown_and_prepare_unavailable") &&
            check(proof.first_refused && proof.second_refused,
                  "broker_service_legacy_prepare_refused");
+}
+
+[[nodiscard]] auto root_relay_artifact_launches(privilege::BrokerStatusServer &server,
+                                                const char *const socket_path,
+                                                const privilege::Route &route) -> bool {
+    constexpr char launcher_path[]{"/usr/libexec/omarchy-privilege/privilege-scoped-relay"};
+    constexpr char candidate_path[] =
+        "/usr/libexec/omarchy-privilege/privilege-scoped-relay-candidate";
+    constexpr char backup_path[] =
+        "/usr/libexec/omarchy-privilege/privilege-scoped-relay-fixture-backup";
+    struct stat backup{};
+    const int backup_lookup = ::lstat(backup_path, &backup);
+    const int backup_errno = errno;
+    if (backup_lookup == 0 || backup_errno != ENOENT) {
+        std::cerr << "authority root relay backup exists or lookup failed errno=" << backup_errno
+                  << '\n';
+        return false;
+    }
+    if (std::rename(launcher_path, backup_path) != 0) {
+        std::cerr << "authority root relay backup rename failed errno=" << errno << '\n';
+        return false;
+    }
+    std::error_code copy_error;
+    const bool copied = std::filesystem::copy_file(candidate_path, launcher_path,
+                                                   std::filesystem::copy_options::none, copy_error);
+    const auto proof = copied && !copy_error
+                           ? run_scoped_relay_case(
+                                 server, socket_path, route, ScopedRelayCompletion::production_eof,
+                                 std::chrono::seconds{30}, "authority root relay artifact client")
+                           : ScopedRelayRun{};
+    const bool restored = std::rename(backup_path, launcher_path) == 0;
+    if (!copied || copy_error || !proof.completed || !proof.child_succeeded || !restored) {
+        std::cerr << "authority root relay artifact copied=" << copied
+                  << " copy_error=" << copy_error.value() << " launched=" << proof.launched
+                  << " completed=" << proof.completed << " child=" << proof.child_succeeded
+                  << " restored=" << restored << '\n';
+    }
+    return copied && !copy_error && proof.completed && proof.child_succeeded && restored;
 }
 
 [[nodiscard]] auto
@@ -4007,6 +4089,8 @@ broker_scoped_relay_rpc_matrix(const privilege::AuthorityInstance &instance,
                             : ScopedRelayRun{};
     const bool invalid_capability_reaped =
         expiry.child_succeeded && controller_rejects_invalid_capability_and_reaps_relay(route);
+    const bool production_relay =
+        invalid_capability_reaped && root_relay_artifact_launches(**server, socket_path, route);
     (void)::alarm(0U);
     (void)::unlink(policy_path);
     (*server).reset();
@@ -4019,6 +4103,7 @@ broker_scoped_relay_rpc_matrix(const privilege::AuthorityInstance &instance,
                  "broker_scoped_relay_rpc_close_reaps_unclaimed_relay") &&
            check(expiry.completed && expiry.child_succeeded,
                  "broker_scoped_relay_rpc_expiry_reaps_unclaimed_relay") &&
+           check(production_relay, "broker_scoped_relay_rpc_root_artifact_launches") &&
            check(invalid_capability_reaped,
                  "controller_invalid_capability_reaps_relay_before_return");
 }
@@ -4257,9 +4342,10 @@ auto broker_expiry_matrix(const privilege::AuthorityInstance &instance, privileg
     return expired_route_lease_refuses_captured_scope(**broker, *owner, route, listener.get());
 }
 
-// This disposable guest exercises broker admission without a production relay capability. The
-// production BrokerStatusServer always supplies a controller-backed binder before challenge
-// retrieval; this fixture proves that the Broker calls its mandatory seam on every accepted job.
+// This disposable guest exercises broker admission without a production relay
+// capability. The production BrokerStatusServer always supplies a
+// controller-backed binder before challenge retrieval; this fixture proves that
+// the Broker calls its mandatory seam on every accepted job.
 class FixtureOnwardPrecommitBinder final : public privilege::OnwardPrecommitBinder {
   public:
     [[nodiscard]] auto bind(const privilege::OwnedJob &) -> privilege::Result<void> override {
@@ -4559,8 +4645,9 @@ auto verified_owner_persists(const privilege::RequestId &finished_id, privilege:
     }
     auto reopened =
         privilege::OutcomeStore::open(std::filesystem::path{guest_state_root} / "outcomes");
-    // request_owner() reads and validates the durable record on every call. Reopening the same
-    // directory while this writer remains alive must fail under the single-writer lock.
+    // request_owner() reads and validates the durable record on every call.
+    // Reopening the same directory while this writer remains alive must fail
+    // under the single-writer lock.
     if (reopened.has_value() || reopened.error() != privilege::Error::unavailable) {
         std::cerr << "authority owner stage=second_writer_not_refused\n";
         return false;
