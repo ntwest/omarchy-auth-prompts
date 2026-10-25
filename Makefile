@@ -56,6 +56,7 @@ PRIVILEGE_ROOT_CANDIDATE ?= $(CURDIR)/.privilege-build/root-candidate
 build-privilege-root-relay: ## Stage the isolated relay in an inactive root candidate
 	install --directory --mode 0700 "$(PRIVILEGE_ROOT_CANDIDATE)/root"
 	/usr/bin/python3 -I privilege/packaging/build-scoped-relay.py "$(PRIVILEGE_ROOT_CANDIDATE)/root/privilege-scoped-relay"
+	/usr/bin/python3 -I privilege/packaging/build-broker-relay.py "$(PRIVILEGE_ROOT_CANDIDATE)/root/privilege-broker-relay"
 
 test-privilege-native: ## Opt-in isolated QEMU bootstrap proof (OMARCHY_PRIVILEGE_LAB=1)
 	@test "$(OMARCHY_PRIVILEGE_LAB)" = 1 || { echo "set OMARCHY_PRIVILEGE_LAB=1 to boot the disposable privilege lab" >&2; exit 2; }
