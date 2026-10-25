@@ -1741,7 +1741,7 @@ target_admission_probe_refused_without_root_services(privilege::BrokerStatusServ
                  "next client gets canonical reply");
 }
 
-[[nodiscard]] auto clean_disconnect_is_the_only_discardable_probe() -> bool {
+[[nodiscard]] auto clean_disconnect_is_discarded() -> bool {
     const TemporaryDirectory directory;
     const auto endpoint = endpoint_for(directory);
     const auto server = privilege::BrokerStatusServer::create(endpoint);
@@ -1753,26 +1753,48 @@ target_admission_probe_refused_without_root_services(privilege::BrokerStatusServ
         !check((*server)->accept_client().has_value(), "clean probe accepts")) {
         return false;
     }
-    clean.reset();
-    const auto discarded = (*server)->discard_clean_disconnect();
-    if (!check(discarded.has_value() && *discarded && !(*server)->has_client(),
-               "clean close is discarded")) {
+    const auto pending_close = (*server)->discard_clean_disconnect();
+    if (!check(pending_close.has_value() && !pending_close->has_value() && (*server)->has_client(),
+               "connected probe remains pending before it closes")) {
         return false;
     }
+    clean.reset();
+    const auto discarded = (*server)->discard_clean_disconnect();
+    if (!check(discarded.has_value() && discarded->has_value(), "closed probe has a final state")) {
+        return false;
+    }
+    return check(discarded->value_or(false) && !(*server)->has_client(),
+                 "clean close is discarded");
+}
 
+[[nodiscard]] auto zero_packet_is_retained_by_clean_disconnect_probe() -> bool {
+    const TemporaryDirectory directory;
+    const auto endpoint = endpoint_for(directory);
+    const auto server = privilege::BrokerStatusServer::create(endpoint);
+    if (!check(directory.valid() && server.has_value(), "zero-packet fixture creates")) {
+        return false;
+    }
     const Descriptor empty = connect_client(endpoint.path);
     if (!check(empty.get() >= 0 && write_empty_packet(empty.get()), "zero-byte packet sends") ||
         !check((*server)->accept_client().has_value(), "zero-byte packet accepts")) {
         return false;
     }
     const auto zero_packet = (*server)->discard_clean_disconnect();
-    if (!check(zero_packet.has_value() && !*zero_packet && (*server)->has_client(),
-               "zero-byte packet is retained") ||
-        !check(!(*server)->serve_request().has_value() && !(*server)->has_client(),
-               "zero-byte packet follows normal refusal")) {
+    return check(zero_packet.has_value() && zero_packet->has_value(),
+                 "zero-byte packet has a final state") &&
+           check(!zero_packet->value_or(true) && (*server)->has_client(),
+                 "zero-byte packet is retained") &&
+           check(!(*server)->serve_request().has_value() && !(*server)->has_client(),
+                 "zero-byte packet follows normal refusal");
+}
+
+[[nodiscard]] auto malformed_packet_is_retained_by_clean_disconnect_probe() -> bool {
+    const TemporaryDirectory directory;
+    const auto endpoint = endpoint_for(directory);
+    const auto server = privilege::BrokerStatusServer::create(endpoint);
+    if (!check(directory.valid() && server.has_value(), "malformed-packet fixture creates")) {
         return false;
     }
-
     const Descriptor malformed = connect_client(endpoint.path);
     if (!check(malformed.get() >= 0 && write_packet(malformed.get(), bytes("malformed")),
                "malformed packet sends") ||
@@ -1780,25 +1802,71 @@ target_admission_probe_refused_without_root_services(privilege::BrokerStatusServ
         return false;
     }
     const auto malformed_packet = (*server)->discard_clean_disconnect();
-    if (!check(malformed_packet.has_value() && !*malformed_packet && (*server)->has_client(),
-               "malformed packet is retained") ||
-        !check(!(*server)->serve_request().has_value() && !(*server)->has_client(),
-               "malformed packet follows normal refusal")) {
+    return check(malformed_packet.has_value() && malformed_packet->has_value(),
+                 "malformed packet has a final state") &&
+           check(!malformed_packet->value_or(true) && (*server)->has_client(),
+                 "malformed packet is retained") &&
+           check(!(*server)->serve_request().has_value() && !(*server)->has_client(),
+                 "malformed packet follows normal refusal");
+}
+
+[[nodiscard]] auto valid_packet_is_retained_by_clean_disconnect_probe() -> bool {
+    const TemporaryDirectory directory;
+    const auto endpoint = endpoint_for(directory);
+    const auto server = privilege::BrokerStatusServer::create(endpoint);
+    if (!check(directory.valid() && server.has_value(), "valid-packet fixture creates")) {
         return false;
     }
-
-    const Descriptor valid = connect_client(endpoint.path);
+    Descriptor valid = connect_client(endpoint.path);
     if (!check(valid.get() >= 0 && write_packet(valid.get(), status_packet(std::byte{0x5AU})),
                "valid packet sends") ||
         !check((*server)->accept_client().has_value(), "valid packet accepts")) {
         return false;
     }
     const auto valid_packet = (*server)->discard_clean_disconnect();
-    return check(valid_packet.has_value() && !*valid_packet && (*server)->has_client(),
-                 "valid packet is retained") &&
-           check((*server)->serve_request().has_value(), "valid packet still serves") &&
-           check(unknown_response_matches(read_response(valid.get()), request_id(std::byte{0x5AU})),
-                 "valid packet keeps canonical reply");
+    if (!check(valid_packet.has_value() && valid_packet->has_value(),
+               "valid packet has a final state") ||
+        !check(!valid_packet->value_or(true) && (*server)->has_client(),
+               "valid packet is retained") ||
+        !check((*server)->serve_request().has_value(), "valid packet still serves") ||
+        !check(unknown_response_matches(read_response(valid.get()), request_id(std::byte{0x5AU})),
+               "valid packet keeps canonical reply")) {
+        return false;
+    }
+    valid.reset();
+    return check(!(*server)->serve_request().has_value() && !(*server)->has_client(),
+                 "served packet close clears the peer");
+}
+
+[[nodiscard]] auto pending_peer_is_retained_until_close_or_packet() -> bool {
+    const TemporaryDirectory directory;
+    const auto endpoint = endpoint_for(directory);
+    const auto server = privilege::BrokerStatusServer::create(endpoint);
+    if (!check(directory.valid() && server.has_value(), "pending peer fixture creates")) {
+        return false;
+    }
+    const Descriptor delayed = connect_client(endpoint.path);
+    if (!check(delayed.get() >= 0 && (*server)->accept_client().has_value(),
+               "delayed packet accepts")) {
+        return false;
+    }
+    const auto pending_packet = (*server)->discard_clean_disconnect();
+    if (!check(pending_packet.has_value() && !pending_packet->has_value() &&
+                   (*server)->has_client(),
+               "connected packet sender remains pending before it writes") ||
+        !check(write_packet(delayed.get(), status_packet(std::byte{0x5BU})),
+               "delayed packet sends")) {
+        return false;
+    }
+    const auto ready_packet = (*server)->discard_clean_disconnect();
+    return check(ready_packet.has_value() && ready_packet->has_value(),
+                 "delayed packet has a final state") &&
+           check(!ready_packet->value_or(true) && (*server)->has_client(),
+                 "delayed packet remains retained after it writes") &&
+           check((*server)->serve_request().has_value(), "delayed packet still serves") &&
+           check(
+               unknown_response_matches(read_response(delayed.get()), request_id(std::byte{0x5BU})),
+               "delayed packet keeps canonical reply");
 }
 
 [[nodiscard]] auto bounded_accept_does_not_wait_for_an_absent_client() -> bool {
@@ -1887,8 +1955,11 @@ auto main() -> int {
         preexisting_target_is_refused() && writable_socket_parent_is_refused() &&
         bound_socket_is_removed_for_restart() && post_bind_failure_removes_socket() &&
         silent_client_cannot_block_next_accept() && delayed_first_packet_is_served() &&
-        empty_probe_does_not_delay_next_client() &&
-        clean_disconnect_is_the_only_discardable_probe() &&
+        empty_probe_does_not_delay_next_client() && clean_disconnect_is_discarded() &&
+        zero_packet_is_retained_by_clean_disconnect_probe() &&
+        malformed_packet_is_retained_by_clean_disconnect_probe() &&
+        valid_packet_is_retained_by_clean_disconnect_probe() &&
+        pending_peer_is_retained_until_close_or_packet() &&
         bounded_accept_does_not_wait_for_an_absent_client() &&
         unread_client_cannot_block_response();
     return passed ? 0 : 1;

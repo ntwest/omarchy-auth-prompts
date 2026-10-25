@@ -1036,13 +1036,18 @@ struct BrokerStatusServer::Impl final {
             remaining > policy->limits().maximum_approval_lifetime) {
             return std::unexpected{Error::denied};
         }
+        const auto wire_boot = canonical_wire_boot_identity(policy->boot_identity());
+        if (!wire_boot.has_value() ||
+            wire_boot->value != retained->challenge.broker_boot_identity.value) {
+            return std::unexpected{Error::denied};
+        }
         const auto proof = target_result_crypto->sign_target_admission_probe(
             {
                 .request_id = request.request_id,
                 .route_id = request.route_id,
                 .seat_nonce = request.seat_nonce,
                 .challenge_digest = approval->challenge_digest,
-                .target_boot_identity = retained->challenge.broker_boot_identity,
+                .target_boot_identity = policy->boot_identity(),
                 .remaining_lifetime = remaining,
             },
             enrollment->target_broker);
@@ -1560,7 +1565,7 @@ auto BrokerStatusServer::accept_client_for(const std::chrono::milliseconds timeo
     }
 }
 
-auto BrokerStatusServer::discard_clean_disconnect() -> Result<bool> {
+auto BrokerStatusServer::discard_clean_disconnect() -> Result<std::optional<bool>> {
     if (!impl_->client.valid()) {
         return std::unexpected{Error::denied};
     }
@@ -1575,17 +1580,17 @@ auto BrokerStatusServer::discard_clean_disconnect() -> Result<bool> {
     const ssize_t received = ::recvmsg(impl_->client.get(), &message, MSG_PEEK | MSG_DONTWAIT);
     if (received < 0) {
         if (errno == EAGAIN || errno == EWOULDBLOCK) {
-            return false;
+            return std::optional<bool>{};
         }
         return std::unexpected{Error::unavailable};
     }
     const unsigned int disallowed_flags =
         static_cast<unsigned int>(MSG_CTRUNC) | static_cast<unsigned int>(MSG_TRUNC);
     if (received != 0 || (static_cast<unsigned int>(message.msg_flags) & disallowed_flags) != 0U) {
-        return false;
+        return std::optional<bool>{false};
     }
     impl_->client.reset();
-    return true;
+    return std::optional<bool>{true};
 }
 
 auto BrokerStatusServer::serve_request() -> Result<void> {

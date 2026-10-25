@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import hashlib
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 
 import pytest
 from privilege_protocol import (
@@ -44,6 +44,7 @@ _ROUTE = bytes(range(17, 33))
 _SEAT_NONCE = b"s" * 32
 _DIGEST = b"d" * 32
 _BOOT = b"b" * 32
+_WIRE_BOOT = _BOOT.hex().encode("ascii")
 _TARGET = PublicKey(b"target-broker")
 
 
@@ -184,7 +185,7 @@ def _challenge() -> SignedTargetChallenge:
         purpose=SignaturePurposeV2.CHALLENGE_V2,
         request_id=_REQUEST,
         target_preflight_nonce=b"n" * 32,
-        broker_boot_identity=_BOOT,
+        broker_boot_identity=_WIRE_BOOT,
         policy_generation=1,
         route_id=_ROUTE,
         approval_deadline_ns=120_000_000_000,
@@ -224,6 +225,7 @@ class _Channel:
 @dataclass(slots=True)
 class _ClientVerifier:
     accepted: bool = True
+    target_boot_identities: list[bytes] = field(default_factory=list)
 
     def verify_challenge(
         self,
@@ -258,6 +260,7 @@ class _ClientVerifier:
         challenge_digest: bytes,
         target_boot_identity: bytes,
     ) -> bool:
+        self.target_boot_identities.append(target_boot_identity)
         return self.accepted and (
             value.signer == broker_pin
             and value.probe.route_id == route_id
@@ -296,6 +299,7 @@ def test_client_binds_the_signed_probe_to_the_exact_retained_challenge() -> None
     channel = _Channel(
         encode_target_exchange_response(TargetAdmissionProbeSuccess(signed))
     )
+    verifier = _ClientVerifier()
     client = TargetExchangeClient(
         route=TargetExchangeRoute(
             route_id=_ROUTE,
@@ -303,10 +307,49 @@ def test_client_binds_the_signed_probe_to_the_exact_retained_challenge() -> None
             target_broker_pin=_TARGET,
         ),
         channel=channel,
-        verifier=_ClientVerifier(),
+        verifier=verifier,
     )
     assert client.admission_probe(challenge=challenge, seat_nonce=_SEAT_NONCE) == signed
     assert channel.request == b"PTXQ\x01\x07" + _REQUEST + _ROUTE + _SEAT_NONCE
+    assert verifier.target_boot_identities == [_BOOT]
+
+
+@pytest.mark.parametrize(
+    "wire_boot_identity",
+    [
+        b"g" * 64,
+        b"AB" * 32,
+        b"62" * 31,
+        b"\xff" * 64,
+    ],
+)
+def test_client_refuses_noncanonical_challenge_boot_identity(
+    wire_boot_identity: bytes,
+) -> None:
+    challenge = _challenge()
+    malformed = replace(
+        challenge,
+        challenge=replace(
+            challenge.challenge,
+            broker_boot_identity=wire_boot_identity,
+        ),
+    )
+    verifier = _ClientVerifier()
+    client = TargetExchangeClient(
+        route=TargetExchangeRoute(
+            route_id=_ROUTE,
+            target_identity=b"target-route",
+            target_broker_pin=_TARGET,
+        ),
+        channel=_Channel(
+            encode_target_exchange_response(TargetAdmissionProbeSuccess(_signed()))
+        ),
+        verifier=verifier,
+    )
+
+    with pytest.raises(TargetExchangeUncertainOutcome, match="did not verify"):
+        client.admission_probe(challenge=malformed, seat_nonce=_SEAT_NONCE)
+    assert verifier.target_boot_identities == []
 
 
 def test_client_refuses_a_probe_that_the_signature_boundary_rejects() -> None:

@@ -10,6 +10,7 @@
 #include <chrono>
 #include <filesystem>
 #include <memory>
+#include <optional>
 #include <sys/types.h>
 
 namespace omarchy::privilege {
@@ -71,10 +72,10 @@ class BrokerStatusServer final {
     // nonblocking, so a client that disconnects before acceptance cannot hold the event loop.
     [[nodiscard]] auto accept_client_for(std::chrono::milliseconds timeout) -> Result<void>;
     // Inspects the accepted peer without consuming a packet. It returns true and releases that
-    // peer only for a clean connect-and-close with no data or ancillary records. A packet,
-    // incomplete peer, or receive error is retained for the normal request path or caller
-    // failure handling.
-    [[nodiscard]] auto discard_clean_disconnect() -> Result<bool>;
+    // peer only for a clean connect-and-close with no data or ancillary records. It returns false
+    // when a packet is ready, and nullopt while the peer has not sent or closed yet. Packets and
+    // pending peers remain retained for the normal request path or caller failure handling.
+    [[nodiscard]] auto discard_clean_disconnect() -> Result<std::optional<bool>>;
     [[nodiscard]] auto serve_request() -> Result<void>;
     // Advances deadline, relay-loss and held-job cleanup even without a new client.
     [[nodiscard]] auto tick() -> Result<void>;
