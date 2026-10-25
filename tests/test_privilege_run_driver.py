@@ -35,10 +35,13 @@ if TYPE_CHECKING:
 
     from privilege_origin_relay_client import OriginRelayChannel
     from privilege_origin_v2 import OriginProofSidecar
-    from privilege_run_session import RequesterProofSession, SeatApprovalSession
+    from privilege_run_session import (
+        RequesterProofSession,
+        SeatApprovalOperation,
+        SeatApprovalSession,
+    )
     from privilege_ssh import RuntimeInspector, SshRunner
     from privilege_target_client import (
-        TargetApproval,
         TargetExchangeClient,
         TargetExchangeSignatureVerifier,
     )
@@ -208,13 +211,13 @@ class _RequesterBroker:
 
 @dataclass(slots=True)
 class _Seat:
-    def approve(
+    def open(
         self,
         *,
         challenge: SignedTargetChallenge,
         origin: OriginProofSidecar,
         target: TargetExchangeClient,
-    ) -> TargetApproval:
+    ) -> SeatApprovalOperation:
         del challenge, origin, target
         raise AssertionError("the fixture session does not request approval")
 

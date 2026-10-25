@@ -231,30 +231,59 @@ class _Relay:
 
 
 @dataclass(slots=True)
+class _SeatOperation:
+    challenge: SignedTargetChallenge
+    events: list[str]
+    fail: bool = False
+    cleanup_error: bool = False
+
+    def approve(self) -> TargetApproval:
+        self.events.append("seat")
+        if self.fail:
+            raise RuntimeError("seat cancelled")
+        return TargetApproval(
+            record=approval_record_v2_for_challenge(self.challenge.challenge),
+            signature=b"hardware-approval-signature",
+        )
+
+    def check(self) -> None:
+        self.events.append("seat-check")
+
+    def close_after_failure(self) -> Exception | None:
+        self.events.append("seat-close-failure")
+        return RuntimeError("cleanup failed") if self.cleanup_error else None
+
+    def finish_after_target(self) -> Exception | None:
+        self.events.append("seat-finish")
+        return RuntimeError("cleanup failed") if self.cleanup_error else None
+
+
+@dataclass(slots=True)
 class _Seat:
     events: list[str]
     fail: bool = False
+    cleanup_error: bool = False
 
-    def approve(
+    def open(
         self,
         *,
         challenge: SignedTargetChallenge,
         origin: OriginProofSidecar,
         target: object,
-    ) -> TargetApproval:
-        self.events.append("seat")
+    ) -> _SeatOperation:
+        self.events.append("seat-open")
         del target
         assert origin.record == challenge.origin_record
-        if self.fail:
-            raise RuntimeError("seat cancelled")
-        return TargetApproval(
-            record=approval_record_v2_for_challenge(challenge.challenge),
-            signature=b"hardware-approval-signature",
+        return _SeatOperation(
+            events=self.events,
+            fail=self.fail,
+            cleanup_error=self.cleanup_error,
+            challenge=challenge,
         )
 
 
 def _session(
-    *, seat_fails: bool = False
+    *, seat_fails: bool = False, cleanup_error: bool = False
 ) -> tuple[PrivilegeRunSession, _Relay, list[str]]:
     invocation = _invocation()
     digest = invocation_digest(invocation)
@@ -280,7 +309,7 @@ def _session(
         target_broker_pin=TARGET_BROKER,
         target_verifier=_Verifier(),
         requester_proofs=_RequesterProofs(events=events, sidecar=sidecar),
-        seat=_Seat(events=events, fail=seat_fails),
+        seat=_Seat(events=events, fail=seat_fails, cleanup_error=cleanup_error),
     )
     return session, relay, events
 
@@ -296,8 +325,11 @@ def test_run_uses_one_shared_relay_before_one_approval() -> None:
         "preflight",
         "requester-proof",
         "prepare",
+        "seat-open",
         "seat",
+        "seat-check",
         "approve",
+        "seat-finish",
     ]
 
 
@@ -307,4 +339,21 @@ def test_seat_failure_does_not_approve_or_cancel_automatically() -> None:
     with pytest.raises(RunSessionUnknownOutcome, match="seat approval"):
         session.run(request_id=REQUEST_ID, invocation=_invocation())
 
-    assert events == ["activate", "preflight", "requester-proof", "prepare", "seat"]
+    assert events == [
+        "activate",
+        "preflight",
+        "requester-proof",
+        "prepare",
+        "seat-open",
+        "seat",
+        "seat-close-failure",
+    ]
+
+
+def test_signed_target_result_survives_late_seat_cleanup_failure() -> None:
+    session, relay, events = _session(cleanup_error=True)
+
+    result = session.run(request_id=REQUEST_ID, invocation=_invocation())
+
+    assert result == relay.result
+    assert events[-2:] == ["approve", "seat-finish"]

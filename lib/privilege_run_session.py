@@ -7,6 +7,7 @@ does not retry, cancel, or resubmit after a failed exchange.
 
 from __future__ import annotations
 
+import sys
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Protocol, final
 
@@ -51,18 +52,63 @@ class RequesterProofSession(Protocol):
         ...
 
 
-class SeatApprovalSession(Protocol):
-    """The seat-owned boot proof, freshness, and one-hardware-approval step."""
+class SeatApprovalOperation(Protocol):
+    """A live freshness chain held through the target's final approval reply."""
 
-    def approve(
+    def approve(self) -> TargetApproval:
+        """Return one bound hardware approval while the chain remains live."""
+        ...
+
+    def check(self) -> None:
+        """Refuse if observation failed before sending the approval."""
+        ...
+
+    def close_after_failure(self) -> Exception | None:
+        """Stop after an error without replacing the existing outcome."""
+        ...
+
+    def finish_after_target(self) -> Exception | None:
+        """Stop after a signed result without replacing that result."""
+        ...
+
+
+class SeatApprovalSession(Protocol):
+    """Open one seat-owned boot proof and continuing freshness chain."""
+
+    def open(
         self,
         *,
         challenge: SignedTargetChallenge,
         origin: OriginProofSidecar,
         target: TargetExchangeClient,
-    ) -> TargetApproval:
-        """Complete seat proof and observations, then return one approval only."""
+    ) -> SeatApprovalOperation:
+        """Start one bound approval operation before displaying its popup."""
         ...
+
+
+def _close_after_failure(
+    operation: SeatApprovalOperation, error: BaseException
+) -> None:
+    """Keep the first failure authoritative even if observation cleanup fails."""
+    try:
+        cleanup = operation.close_after_failure()
+    except BaseException as cleanup_error:
+        cleanup = cleanup_error
+    if cleanup is not None:
+        error.add_note("seat observation cleanup also failed")
+
+
+def _finish_after_result(operation: SeatApprovalOperation) -> None:
+    """Report cleanup trouble without discarding a signed target result."""
+    try:
+        cleanup = operation.finish_after_target()
+    except BaseException as cleanup_error:
+        cleanup = cleanup_error
+    if cleanup is not None:
+        print(
+            "privilege-seat: seat observation cleanup incomplete after signed target result",
+            file=sys.stderr,
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -225,7 +271,7 @@ class PrivilegeRunSession:
                 "remote preparation ended without a final signed result"
             ) from error
         try:
-            approval = self._seat.approve(
+            operation = self._seat.open(
                 challenge=challenge, origin=sidecar, target=self._target
             )
         except Exception as error:
@@ -233,11 +279,26 @@ class PrivilegeRunSession:
                 "seat approval ended without a final signed result"
             ) from error
         try:
-            return self._target.approve(approval)
-        except ValueError as error:
+            approval = operation.approve()
+            operation.check()
+        except BaseException as error:
+            _close_after_failure(operation, error)
+            if not isinstance(error, Exception):
+                raise
+            raise RunSessionUnknownOutcome(
+                "seat approval ended without a final signed result"
+            ) from error
+        try:
+            result = self._target.approve(approval)
+        except BaseException as error:
+            _close_after_failure(operation, error)
+            if not isinstance(error, Exception):
+                raise
             raise RunSessionUnknownOutcome(
                 "target approval ended without a final signed result"
             ) from error
+        _finish_after_result(operation)
+        return result
 
     def cancel(self, *, request_id: bytes) -> SignedTargetExecutionResult:
         """Send one explicit cancellation; this class never cancels automatically."""
