@@ -69,6 +69,9 @@ readonly seat_signing_wire_test="${repository_dir}/tests/native/privilege/seat_s
 readonly root_seat_signing_controller_header="${source_dir}/root_seat_signing_controller.hpp"
 readonly root_seat_signing_controller="${source_dir}/root_seat_signing_controller.cpp"
 readonly root_seat_signing_controller_test="${repository_dir}/tests/native/privilege/root_seat_signing_controller_test.cpp"
+readonly seat_signing_socket_header="${source_dir}/seat_signing_socket.hpp"
+readonly seat_signing_socket="${source_dir}/seat_signing_socket.cpp"
+readonly seat_signing_socket_test="${repository_dir}/tests/native/privilege/seat_signing_socket_test.cpp"
 readonly seat_observation_issuer_header="${source_dir}/seat_observation_issuer.hpp"
 readonly seat_observation_issuer="${source_dir}/seat_observation_issuer.cpp"
 readonly seat_observation_issuer_test="${repository_dir}/tests/native/privilege/seat_observation_issuer_test.cpp"
@@ -175,6 +178,7 @@ run_format() {
         "${seat_observation_wire_header}" "${seat_observation_wire}" "${seat_observation_wire_test}" \
         "${seat_signing_wire_header}" "${seat_signing_wire}" "${seat_signing_wire_test}" \
         "${root_seat_signing_controller_header}" "${root_seat_signing_controller}" "${root_seat_signing_controller_test}" \
+        "${seat_signing_socket_header}" "${seat_signing_socket}" "${seat_signing_socket_test}" \
         "${seat_observation_issuer_header}" "${seat_observation_issuer}" "${seat_observation_issuer_test}" \
         "${seat_observation_verifier_header}" "${seat_observation_verifier}" "${seat_observation_verifier_test}" \
         "${seat_challenge_verifier_header}" "${seat_challenge_verifier}" "${seat_challenge_verifier_test}" \
@@ -223,6 +227,7 @@ run_lint() {
         "${seat_observation_wire}" "${seat_observation_wire_test}" \
         "${seat_signing_wire}" "${seat_signing_wire_test}" \
         "${root_seat_signing_controller}" "${root_seat_signing_controller_test}" \
+        "${seat_signing_socket}" "${seat_signing_socket_test}" \
         "${seat_observation_issuer}" "${seat_observation_issuer_test}" \
         "${seat_observation_verifier}" "${seat_observation_verifier_test}" \
         "${seat_challenge_verifier}" "${seat_challenge_verifier_test}" \
