@@ -236,11 +236,12 @@ def _validate(challenge: Challenge) -> None:
         invocation.executable_path,
         invocation.executable_identity,
         invocation.working_directory,
-        invocation.environment_policy,
         invocation.output_machine,
     ):
         if not field or b"\0" in field:
             raise ProtocolError("invalid NUL or empty signed field")
+    if not invocation.environment_policy:
+        raise ProtocolError("environment policy must be nonempty")
 
 
 def _validate_approval_record(record: ApprovalRecord) -> None:

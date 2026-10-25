@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <array>
 #include <cerrno>
+#include <charconv>
 #include <chrono>
 #include <csignal>
 #include <cstdarg>
@@ -15,12 +16,14 @@
 #include <cstdint>
 #include <cstdlib>
 #include <expected>
+#include <fcntl.h>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <iterator>
 #include <memory>
 #include <optional>
+#include <pwd.h>
 #include <span>
 #include <string>
 #include <string_view>
@@ -585,6 +588,115 @@ extern "C" long wrapped_syscall(long number, ...) {
         ::mount("/dev/null", null_device.c_str(), nullptr, MS_BIND, nullptr) != 0 ||
         ::chroot(root.c_str()) != 0 || ::chdir("/") != 0;
     return !setup_failed;
+}
+
+[[nodiscard]] auto mount_observation_view(const std::filesystem::path &source,
+                                          const std::filesystem::path &target) -> bool {
+    return ::mount(source.c_str(), target.c_str(), nullptr, MS_BIND | MS_REC, nullptr) == 0;
+}
+
+[[nodiscard]] auto enter_isolated_disabled_runtime(const std::filesystem::path &root) -> bool {
+    if (::geteuid() != 0 || ::unshare(CLONE_NEWNS) != 0 ||
+        ::mount(nullptr, "/", nullptr, MS_REC | MS_PRIVATE, nullptr) != 0 ||
+        ::mount("tmpfs", root.c_str(), "tmpfs", MS_NOSUID | MS_NODEV, "mode=0755") != 0) {
+        return false;
+    }
+    const std::filesystem::path bin = root / "bin";
+    const std::filesystem::path dev = root / "dev";
+    const std::filesystem::path etc = root / "etc";
+    const std::filesystem::path proc = root / "proc";
+    const std::filesystem::path sys = root / "sys";
+    const std::filesystem::path usr = root / "usr";
+    const std::filesystem::path usr_lib = usr / "lib";
+    const std::filesystem::path var = root / "var/lib/omarchy-privilege";
+    const std::filesystem::path null_device = dev / "null";
+    std::error_code error;
+    const bool directories =
+        std::filesystem::create_directories(var, error) && !error &&
+        std::filesystem::create_directories(etc / "omarchy-privilege", error) && !error &&
+        std::filesystem::create_directories(usr_lib, error) && !error &&
+        std::filesystem::create_directory(bin, error) && !error &&
+        std::filesystem::create_directory(dev, error) && !error &&
+        std::filesystem::create_directory(proc, error) && !error &&
+        std::filesystem::create_directory(sys, error) && !error;
+    const bool mounted = directories && write_text_file(null_device, "") &&
+                         ::symlink("usr/lib", (root / "lib64").c_str()) == 0 &&
+                         ::mount("/usr/bin", bin.c_str(), nullptr, MS_BIND, nullptr) == 0 &&
+                         ::mount("/usr/lib", usr_lib.c_str(), nullptr, MS_BIND, nullptr) == 0 &&
+                         mount_observation_view("/proc", proc) &&
+                         mount_observation_view("/sys", sys) &&
+                         ::mount("/dev/null", null_device.c_str(), nullptr, MS_BIND, nullptr) == 0;
+    if (!mounted || ::chroot(root.c_str()) != 0 || ::chdir("/") != 0) {
+        return false;
+    }
+    return write_text_file("/etc/omarchy-privilege/installed", "installed\n") &&
+           ::chmod("/etc/omarchy-privilege/installed", 0644) == 0 &&
+           write_text_file("/var/lib/omarchy-privilege/mode", "disabled\n") &&
+           ::chmod("/var/lib/omarchy-privilege/mode", 0644) == 0;
+}
+
+[[nodiscard]] auto subordinate_identifier(const std::filesystem::path &path,
+                                          const std::string_view account)
+    -> std::optional<unsigned long> {
+    std::ifstream input{path};
+    std::string line;
+    while (std::getline(input, line)) {
+        const std::size_t first = line.find(':');
+        const std::size_t second =
+            first == std::string::npos ? std::string::npos : line.find(':', first + 1U);
+        if (first == std::string::npos || second == std::string::npos ||
+            std::string_view{line}.substr(0U, first) != account) {
+            continue;
+        }
+        unsigned long identifier{};
+        const std::string_view number{line.data() + first + 1U, second - first - 1U};
+        const auto parsed =
+            std::from_chars(number.data(), number.data() + number.size(), identifier);
+        if (parsed.ec == std::errc{} && parsed.ptr == number.data() + number.size()) {
+            return identifier;
+        }
+    }
+    return std::nullopt;
+}
+
+[[nodiscard]] auto map_namespace_ids(const char *const mapper, const int target,
+                                     const unsigned long subordinate, const unsigned long current)
+    -> bool {
+    std::array<std::string, 8> arguments{
+        mapper, std::to_string(target),  "0", std::to_string(subordinate), "1",
+        "1000", std::to_string(current), "1",
+    };
+    const int child = ::fork();
+    if (child < 0) {
+        return false;
+    }
+    if (child == 0) {
+        std::array<char *, arguments.size() + 1U> argv{};
+        for (std::size_t index{}; index < arguments.size(); ++index) {
+            argv[index] = arguments[index].data();
+        }
+        ::execv(mapper, argv.data());
+        _exit(127);
+    }
+    int status{};
+    auto waited = ::waitpid(child, &status, 0);
+    while (waited < 0 && errno == EINTR) {
+        waited = ::waitpid(child, &status, 0);
+    }
+    return waited == child && status == 0;
+}
+
+[[nodiscard]] auto map_isolated_namespace(const int target) -> bool {
+    const passwd *const account = ::getpwuid(::getuid());
+    if (account == nullptr || account->pw_name == nullptr) {
+        return false;
+    }
+    const std::string_view name{account->pw_name};
+    const auto subuid = subordinate_identifier("/etc/subuid", name);
+    const auto subgid = subordinate_identifier("/etc/subgid", name);
+    return subuid.has_value() && subgid.has_value() &&
+           map_namespace_ids("/usr/bin/newuidmap", target, *subuid, ::getuid()) &&
+           map_namespace_ids("/usr/bin/newgidmap", target, *subgid, ::getgid());
 }
 
 [[nodiscard]] auto verifier_spawn_failures_refused(const privilege::OriginAttestation &attestation,
@@ -1164,7 +1276,8 @@ auto wait_for_child(const int child) -> void {
     }
 }
 
-[[nodiscard]] auto child_kernel_peer() -> privilege::Result<ChildKernelPeer> {
+[[nodiscard]] auto child_kernel_peer(const privilege::UserId peer_uid = 1000U)
+    -> privilege::Result<ChildKernelPeer> {
     std::array<int, 2> sockets{-1, -1};
     std::array<int, 2> release{-1, -1};
     if (::socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sockets.data()) != 0) {
@@ -1185,6 +1298,10 @@ auto wait_for_child(const int child) -> void {
     if (child == 0) {
         (void)::close(sockets[1]);
         (void)::close(release[1]);
+        if (::setresgid(peer_uid, peer_uid, peer_uid) != 0 ||
+            ::setresuid(peer_uid, peer_uid, peer_uid) != 0) {
+            _exit(1);
+        }
         const char marker{'C'};
         char ignored{};
         const bool sent = ::send(sockets[0], &marker, 1U, MSG_NOSIGNAL) == 1;
@@ -1250,7 +1367,7 @@ auto wait_for_child(const int child) -> void {
             },
     };
     {
-        auto opener = child_kernel_peer();
+        auto opener = child_kernel_peer(1000U);
         if (!opener.has_value()) {
             return check(false, "opener kernel peer created");
         }
@@ -1262,7 +1379,7 @@ auto wait_for_child(const int child) -> void {
             return check(false, "opener creates route lease");
         }
     }
-    auto later = child_kernel_peer();
+    auto later = child_kernel_peer(1000U);
     if (!later.has_value()) {
         return check(false, "later kernel peer created");
     }
@@ -1299,7 +1416,7 @@ auto wait_for_child(const int child) -> void {
     auto broker = policy.has_value() ? privilege::Broker::create(*policy)
                                      : privilege::Result<std::unique_ptr<privilege::Broker>>{
                                            std::unexpected{privilege::Error::denied}};
-    auto peer = local_kernel_peer();
+    auto peer = child_kernel_peer(1000U);
     if (!broker.has_value() || !peer.has_value()) {
         return check(false, "broker and peer for authenticated internal close");
     }
@@ -1313,7 +1430,7 @@ auto wait_for_child(const int child) -> void {
                 .selected_key = key("SHA256:fixture-0406"),
             },
     };
-    const auto opened = (*broker)->handle(*peer, open);
+    const auto opened = (*broker)->handle(peer->peer(), open);
     const std::span<const privilege::BrokerLauncherBinding> no_launchers;
     bool cleanup_called{};
     const privilege::BrokerRouteCloseCleanup cleanup =
@@ -1322,7 +1439,8 @@ auto wait_for_child(const int child) -> void {
         return {};
     };
     const privilege::CloseRequest unmanaged_close{.route_id = route_id(std::byte{0x02})};
-    const auto unmanaged = (*broker)->close_internal(*peer, unmanaged_close, no_launchers, cleanup);
+    const auto unmanaged =
+        (*broker)->close_internal(peer->peer(), unmanaged_close, no_launchers, cleanup);
     const bool cleanup_called_for_unmanaged = cleanup_called;
     const privilege::BrokerRouteCloseCleanup refusing_cleanup =
         [](const privilege::RouteId &) -> privilege::Result<void> {
@@ -1330,8 +1448,9 @@ auto wait_for_child(const int child) -> void {
     };
     const privilege::CloseRequest managed_close{.route_id = managed_route};
     const auto refused_cleanup =
-        (*broker)->close_internal(*peer, managed_close, no_launchers, refusing_cleanup);
-    const auto closed = (*broker)->close_internal(*peer, managed_close, no_launchers, cleanup);
+        (*broker)->close_internal(peer->peer(), managed_close, no_launchers, refusing_cleanup);
+    const auto closed =
+        (*broker)->close_internal(peer->peer(), managed_close, no_launchers, cleanup);
     return check(opened.has_value(), "managed route opens before internal close") &&
            check(!unmanaged.has_value() && unmanaged.error() == privilege::Error::denied &&
                      !cleanup_called_for_unmanaged,
@@ -1349,7 +1468,7 @@ auto wait_for_child(const int child) -> void {
         return check(false, "policy for broker lifecycle");
     }
     auto broker = privilege::Broker::create(*policy);
-    auto peer = local_kernel_peer();
+    auto peer = child_kernel_peer(1000U);
     if (!broker.has_value() || !peer.has_value()) {
         return check(false, "broker and kernel peer created");
     }
@@ -1362,8 +1481,8 @@ auto wait_for_child(const int child) -> void {
                 .selected_key = key("SHA256:fixture-0406"),
             },
     };
-    const auto opened = (*broker)->handle(*peer, open);
-    const auto duplicate = (*broker)->handle(*peer, open);
+    const auto opened = (*broker)->handle(peer->peer(), open);
+    const auto duplicate = (*broker)->handle(peer->peer(), open);
     const privilege::Request substituted_key{
         .operation = privilege::BrokerOperation::open,
         .payload =
@@ -1373,28 +1492,28 @@ auto wait_for_child(const int child) -> void {
                 .selected_key = key("SHA256:fixture-0407"),
             },
     };
-    const auto substituted = (*broker)->handle(*peer, substituted_key);
+    const auto substituted = (*broker)->handle(peer->peer(), substituted_key);
     const privilege::Request listed{
         .operation = privilege::BrokerOperation::list,
         .payload = privilege::ListRequest{},
     };
-    const auto list_before_close = (*broker)->handle(*peer, listed);
+    const auto list_before_close = (*broker)->handle(peer->peer(), listed);
     const privilege::Request status{
         .operation = privilege::BrokerOperation::status,
         .payload = privilege::StatusRequest{.request_id = {}},
     };
-    const auto unknown_status = (*broker)->handle(*peer, status);
+    const auto unknown_status = (*broker)->handle(peer->peer(), status);
     const privilege::Request launch{
         .operation = privilege::BrokerOperation::launch,
         .payload = privilege::LaunchRequest{.route_id = route_id(std::byte{0x01}), .argv = {}},
     };
-    const auto invalid_launch = (*broker)->handle(*peer, launch);
+    const auto invalid_launch = (*broker)->handle(peer->peer(), launch);
     const privilege::Request closed{
         .operation = privilege::BrokerOperation::close,
         .payload = privilege::CloseRequest{.route_id = route_id(std::byte{0x01})},
     };
-    const auto closed_result = (*broker)->handle(*peer, closed);
-    const auto list_after_close = (*broker)->handle(*peer, listed);
+    const auto closed_result = (*broker)->handle(peer->peer(), closed);
+    const auto list_after_close = (*broker)->handle(peer->peer(), listed);
     return check(opened.has_value() && std::holds_alternative<privilege::RouteLease>(*opened),
                  "enrolled route opens for kernel peer") &&
            check(!duplicate.has_value(), "duplicate route lease refused") &&
@@ -1417,7 +1536,7 @@ auto wait_for_child(const int child) -> void {
         return check(false, "policy for enrolled key choices");
     }
     auto broker = privilege::Broker::create(*policy);
-    auto peer = local_kernel_peer();
+    auto peer = child_kernel_peer(1000U);
     if (!broker.has_value() || !peer.has_value()) {
         return check(false, "broker and peer for enrolled key choices");
     }
@@ -1441,7 +1560,7 @@ auto wait_for_child(const int child) -> void {
                         .selected_key = selected_key,
                     },
             };
-            const auto opened = (*broker)->handle(*peer, open);
+            const auto opened = (*broker)->handle(peer->peer(), open);
             const auto *const lease =
                 opened.has_value() ? std::get_if<privilege::RouteLease>(&*opened) : nullptr;
             all_choices_opened = all_choices_opened && lease != nullptr &&
@@ -1450,7 +1569,7 @@ auto wait_for_child(const int child) -> void {
                 .operation = privilege::BrokerOperation::close,
                 .payload = privilege::CloseRequest{.route_id = route_id(identifier)},
             };
-            const auto closed = (*broker)->handle(*peer, close);
+            const auto closed = (*broker)->handle(peer->peer(), close);
             all_choices_opened = all_choices_opened && closed.has_value();
         }
     }
@@ -1463,7 +1582,7 @@ auto wait_for_child(const int child) -> void {
                 .selected_key = key("SHA256:untrusted"),
             },
     };
-    const auto refused = (*broker)->handle(*peer, unknown_key);
+    const auto refused = (*broker)->handle(peer->peer(), unknown_key);
     return check(all_choices_opened, "each enrolled key opens and is recorded for every route") &&
            check(!refused.has_value() && refused.error() == privilege::Error::denied,
                  "unenrolled route key is refused");
@@ -1477,8 +1596,8 @@ auto wait_for_child(const int child) -> void {
         return check(false, "policy for broker reclamation");
     }
     auto broker = privilege::Broker::create(*policy);
-    auto local = local_kernel_peer();
-    auto foreign = child_kernel_peer();
+    auto local = child_kernel_peer(1000U);
+    auto foreign = child_kernel_peer(1000U);
     if (!broker.has_value() || !local.has_value() || !foreign.has_value()) {
         return check(false, "broker and independent kernel peers created");
     }
@@ -1508,10 +1627,10 @@ auto wait_for_child(const int child) -> void {
         .operation = privilege::BrokerOperation::close,
         .payload = privilege::CloseRequest{.route_id = route_id(std::byte{0x01})},
     };
-    const auto opened = (*broker)->handle(*local, first_open);
+    const auto opened = (*broker)->handle(local->peer(), first_open);
     const auto foreign_list = (*broker)->handle(foreign->peer(), listed);
-    const auto saturated = (*broker)->handle(*local, second_open);
-    const auto closed = (*broker)->handle(*local, close_first);
+    const auto saturated = (*broker)->handle(local->peer(), second_open);
+    const auto closed = (*broker)->handle(local->peer(), close_first);
     const privilege::Request short_open{
         .operation = privilege::BrokerOperation::open,
         .payload =
@@ -1521,8 +1640,8 @@ auto wait_for_child(const int child) -> void {
                 .selected_key = key("SHA256:fixture-0406"),
             },
     };
-    const auto short_lived = (*broker)->handle(*local, short_open);
-    const auto reclaimed = (*broker)->handle(*local, first_open);
+    const auto short_lived = (*broker)->handle(local->peer(), short_open);
+    const auto reclaimed = (*broker)->handle(local->peer(), first_open);
     const privilege::PrepareRequest preparation{};
     const privilege::Request prepare{
         .operation = privilege::BrokerOperation::prepare,
@@ -1536,9 +1655,9 @@ auto wait_for_child(const int child) -> void {
         .operation = privilege::BrokerOperation::cancel,
         .payload = privilege::CancelRequest{.request_id = {}},
     };
-    const auto unavailable_prepare = (*broker)->handle(*local, prepare);
-    const auto unavailable_approve = (*broker)->handle(*local, approve);
-    const auto unavailable_cancel = (*broker)->handle(*local, cancel);
+    const auto unavailable_prepare = (*broker)->handle(local->peer(), prepare);
+    const auto unavailable_approve = (*broker)->handle(local->peer(), approve);
+    const auto unavailable_cancel = (*broker)->handle(local->peer(), cancel);
     return check(opened.has_value(), "local peer opens first route") &&
            check(contains_one_route_lease(foreign_list),
                  "later process with the enrolled UID lists route") &&
@@ -1564,8 +1683,8 @@ auto wait_for_child(const int child) -> void {
         return check(false, "policy for scope launch refusal");
     }
     auto broker = privilege::Broker::create(*policy);
-    auto peer = local_kernel_peer();
-    auto sibling = child_kernel_peer();
+    auto peer = child_kernel_peer(1000U);
+    auto sibling = child_kernel_peer(1000U);
     if (!broker.has_value() || !peer.has_value() || !sibling.has_value()) {
         return check(false, "broker and peers for scope launch refusal");
     }
@@ -1590,12 +1709,12 @@ auto wait_for_child(const int child) -> void {
         .operation = privilege::BrokerOperation::close,
         .payload = privilege::CloseRequest{.route_id = route_id(std::byte{0x01})},
     };
-    const auto opened = (*broker)->handle(*peer, open);
+    const auto opened = (*broker)->handle(peer->peer(), open);
     const auto sibling_launch = (*broker)->handle(sibling->peer(), launch);
-    const auto launched = (*broker)->handle(*peer, launch);
+    const auto launched = (*broker)->handle(peer->peer(), launch);
     const auto *const scope =
         launched.has_value() ? std::get_if<privilege::Scope>(&*launched) : nullptr;
-    const auto closed = (*broker)->handle(*peer, close);
+    const auto closed = (*broker)->handle(peer->peer(), close);
     return check(opened.has_value() && std::holds_alternative<privilege::RouteLease>(*opened),
                  "route lease opens before scope launch") &&
            check(scope == nullptr, "unconfigured host never reports a launched scope") &&
@@ -1603,6 +1722,75 @@ auto wait_for_child(const int child) -> void {
                  "same-UID sibling cannot launch an owned route") &&
            check(!launched.has_value(), "scope launch fails closed without root environment") &&
            check(closed.has_value(), "lease remains explicitly closable after failed launch");
+}
+
+[[nodiscard]] auto broker_operations_in_disabled_runtime() -> bool {
+    return broker_route_lifecycle_allows_later_enrolled_process() &&
+           broker_internal_close_authenticates_before_controller_cleanup() &&
+           broker_route_lifecycle_is_fail_closed() &&
+           broker_accepts_each_enrolled_key_for_each_route() &&
+           broker_reclaims_routes_and_refuses_privileged_operations() &&
+           broker_scope_launch_refuses_without_root_scope_environment();
+}
+
+[[nodiscard]] auto isolated_disabled_runtime_broker_operations() -> bool {
+    const std::filesystem::path root =
+        std::filesystem::current_path() / ("broker-disabled-runtime-" + std::to_string(::getpid()));
+    std::error_code error;
+    if (!std::filesystem::create_directory(root, error) || error ||
+        !write_text_file(root / ".nobackup", "")) {
+        return check(false, "isolated broker runtime root created");
+    }
+    std::array<int, 2> ready{-1, -1};
+    std::array<int, 2> mapped{-1, -1};
+    if (::pipe2(ready.data(), O_CLOEXEC) != 0 || ::pipe2(mapped.data(), O_CLOEXEC) != 0) {
+        close_descriptors(ready);
+        close_descriptors(mapped);
+        std::filesystem::remove_all(root, error);
+        return check(false, "isolated broker runtime pipes created");
+    }
+    const int child = ::fork();
+    if (child < 0) {
+        close_descriptors(ready);
+        close_descriptors(mapped);
+        std::filesystem::remove_all(root, error);
+        return check(false, "isolated broker runtime child created");
+    }
+    if (child == 0) {
+        (void)::close(ready[0]);
+        (void)::close(mapped[1]);
+        const char ready_signal{'R'};
+        char mapped_signal{};
+        const bool prepared = ::unshare(CLONE_NEWUSER) == 0 &&
+                              write_text_file("/proc/self/setgroups", "deny\n") &&
+                              ::write(ready[1], &ready_signal, 1U) == 1 &&
+                              ::read(mapped[0], &mapped_signal, 1U) == 1 && mapped_signal == 'M';
+        (void)::close(ready[1]);
+        (void)::close(mapped[0]);
+        const bool namespace_root =
+            prepared && ::setresgid(0U, 0U, 0U) == 0 && ::setresuid(0U, 0U, 0U) == 0;
+        _exit(namespace_root && enter_isolated_disabled_runtime(root) &&
+                      broker_operations_in_disabled_runtime()
+                  ? 0
+                  : 1);
+    }
+    (void)::close(ready[1]);
+    (void)::close(mapped[0]);
+    char ready_signal{};
+    const bool prepared = ::read(ready[0], &ready_signal, 1U) == 1 && ready_signal == 'R';
+    const bool mapped_ids = prepared && map_isolated_namespace(child);
+    const char mapped_signal{'M'};
+    const bool released = mapped_ids && ::write(mapped[1], &mapped_signal, 1U) == 1;
+    (void)::close(ready[0]);
+    (void)::close(mapped[1]);
+    int status{};
+    auto waited = ::waitpid(child, &status, 0);
+    while (waited < 0 && errno == EINTR) {
+        waited = ::waitpid(child, &status, 0);
+    }
+    std::filesystem::remove_all(root, error);
+    return check(released && waited == child && status == 0 && !error,
+                 "isolated disabled runtime broker operations");
 }
 
 [[nodiscard]] auto target_challenge_signing_is_policy_bound() -> bool {
@@ -2175,12 +2363,7 @@ auto main() -> int {
                    policy_parser_and_secure_file_admission() &&
                    origin_record_matches_protocol_vector() &&
                    origin_record_decoder_is_canonical() && origin_and_commit_ordering() &&
-                   broker_route_lifecycle_allows_later_enrolled_process() &&
-                   broker_internal_close_authenticates_before_controller_cleanup() &&
-                   broker_route_lifecycle_is_fail_closed() &&
-                   broker_accepts_each_enrolled_key_for_each_route() &&
-                   broker_reclaims_routes_and_refuses_privileged_operations() &&
-                   broker_scope_launch_refuses_without_root_scope_environment() &&
+                   isolated_disabled_runtime_broker_operations() &&
                    internal_prepare_refuses_unverified_local_caller() &&
                    origin_preflight_refuses_local_peer_before_owner_creation() &&
                    onward_prepare_and_sign_refuses_local_peer() &&

@@ -80,7 +80,7 @@ def test_build_is_deterministic_and_contains_only_the_reviewed_sources(
     assert initial.stdout == repeated.stdout
     assert (
         initial.stdout
-        == "da10482a5cba29c77eb9b132675aa0c65dd07bf24475524f9157478725f5daf1\n"
+        == "48caf21b1619ead1468d75995c1f0da28c41591b27412a77ac4a2949f939ffb2\n"
     )
     assert first.read_bytes().startswith(b"#!/usr/bin/python3 -I\n")
     with zipfile.ZipFile(first) as archive:

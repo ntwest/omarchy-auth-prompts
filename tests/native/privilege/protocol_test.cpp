@@ -29,6 +29,18 @@ auto bytes(std::string_view text) -> privilege::Bytes {
     return result;
 }
 
+auto stock_pkexec_environment_digest() -> privilege::Bytes {
+    return {
+        std::byte{0x3b}, std::byte{0xd2}, std::byte{0x8f}, std::byte{0xfc}, std::byte{0x33},
+        std::byte{0xf5}, std::byte{0x78}, std::byte{0x29}, std::byte{0x61}, std::byte{0x16},
+        std::byte{0xb2}, std::byte{0x80}, std::byte{0x92}, std::byte{0x00}, std::byte{0x79},
+        std::byte{0x31}, std::byte{0x3b}, std::byte{0x69}, std::byte{0x21}, std::byte{0x22},
+        std::byte{0x46}, std::byte{0xcc}, std::byte{0xb3}, std::byte{0x7b}, std::byte{0xc4},
+        std::byte{0xa2}, std::byte{0x43}, std::byte{0x8e}, std::byte{0x6c}, std::byte{0x78},
+        std::byte{0x99}, std::byte{0xbb},
+    };
+}
+
 auto challenge() -> privilege::Challenge {
     privilege::RequestId request_id{};
     privilege::RouteId route_id{};
@@ -94,6 +106,8 @@ auto hex(const privilege::Bytes &data) -> std::string {
     }
     return result;
 }
+
+[[nodiscard]] auto v2_challenge() -> std::optional<privilege::ChallengeV2>;
 
 [[nodiscard]] auto approval_vector_from_schema() -> std::optional<std::string> {
     const std::filesystem::path test_source{__FILE__};
@@ -170,6 +184,41 @@ auto hex(const privilege::Bytes &data) -> std::string {
     wrong_magic.front() = std::byte{};
     return !privilege::decode_invocation_record(trailing).has_value() &&
            !privilege::decode_invocation_record(wrong_magic).has_value();
+}
+
+[[nodiscard]] auto binary_environment_digest_round_trips() -> bool {
+    auto v1 = challenge();
+    v1.invocation.environment_policy.digest = stock_pkexec_environment_digest();
+    const auto invocation = privilege::encode_invocation_record(v1.invocation);
+    const auto decoded_invocation = invocation.has_value()
+                                        ? privilege::decode_invocation_record(*invocation)
+                                        : privilege::Result<privilege::Invocation>{
+                                              std::unexpected{privilege::Error::invalid_input}};
+    const auto v1_frame = privilege::encode_challenge(v1);
+    const auto decoded_v1 = v1_frame.has_value()
+                                ? privilege::decode_challenge(*v1_frame)
+                                : privilege::Result<privilege::Challenge>{
+                                      std::unexpected{privilege::Error::invalid_input}};
+    const auto v2 = v2_challenge();
+    if (!v2.has_value()) {
+        return false;
+    }
+    auto target = *v2;
+    target.invocation.environment_policy.digest = stock_pkexec_environment_digest();
+    const auto target_frame = privilege::encode_challenge_v2(target);
+    const auto decoded_target = target_frame.has_value()
+                                    ? privilege::decode_challenge_v2(*target_frame)
+                                    : privilege::Result<privilege::ChallengeV2>{
+                                          std::unexpected{privilege::Error::invalid_input}};
+    return decoded_invocation.has_value() &&
+           decoded_invocation->environment_policy.digest ==
+               v1.invocation.environment_policy.digest &&
+           decoded_v1.has_value() &&
+           decoded_v1->invocation.environment_policy.digest ==
+               v1.invocation.environment_policy.digest &&
+           decoded_target.has_value() &&
+           decoded_target->invocation.environment_policy.digest ==
+               target.invocation.environment_policy.digest;
 }
 
 [[nodiscard]] auto v2_challenge() -> std::optional<privilege::ChallengeV2> {
@@ -395,6 +444,9 @@ auto main() -> int {
         return 1;
     }
     if (!invocation_digest_is_canonical(original.invocation)) {
+        return 1;
+    }
+    if (!binary_environment_digest_round_trips()) {
         return 1;
     }
 

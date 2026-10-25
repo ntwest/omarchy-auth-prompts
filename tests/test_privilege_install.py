@@ -8,6 +8,7 @@ import json
 import os
 import stat
 import subprocess
+import sys
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
@@ -75,6 +76,7 @@ _EXECUTABLE_ROLES = frozenset(
         "native_broker",
         "root_scoped_relay",
         "root_scoped_relay_launch",
+        "root_broker_relay",
         "policy_image_preparer",
         "native_invocation_inspector",
         "native_policy_checker",
@@ -382,6 +384,7 @@ def test_activation_bundle_role_catalogue_covers_every_install_boundary() -> Non
         frozenset(privilege_install.PRODUCTION_ARTIFACT_MODES)
         == privilege_install.PRODUCTION_ARTIFACT_ROLES
     )
+    assert privilege_install.PRODUCTION_ARTIFACT_MODES["root_broker_relay"] == 0o755
 
 
 def test_activation_bundle_rejects_a_symlinked_parent_before_hashing(
@@ -780,9 +783,31 @@ def test_inactive_root_command_template_never_performs_a_lifecycle_action(
 def test_uninstalled_root_command_refuses_lifecycle_execution(command: str) -> None:
     root = Path(__file__).resolve().parent.parent
     command_path = root / "privilege/packaging/install-root.py"
+    child = """
+import sys
+from pathlib import Path
+
+source = Path(sys.argv[1])
+namespace = {"__file__": str(source), "__name__": "install_root_under_test"}
+exec(compile(source.read_bytes(), str(source), "exec"), namespace)
+marker = Path("/etc/omarchy-privilege/installed")
+original_lstat = Path.lstat
+
+def missing_marker(path):
+    if path == marker:
+        raise FileNotFoundError(path)
+    return original_lstat(path)
+
+def unexpected_subprocess(*args, **kwargs):
+    raise AssertionError("lifecycle helper must not run when the marker is absent")
+
+Path.lstat = missing_marker
+namespace["subprocess"].run = unexpected_subprocess
+raise SystemExit(namespace["main"]([sys.argv[2]]))
+"""
 
     result = subprocess.run(
-        ["python3", str(command_path), command],
+        [sys.executable, "-I", "-c", child, str(command_path), command],
         capture_output=True,
         check=False,
         text=True,

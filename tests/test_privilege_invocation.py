@@ -17,6 +17,7 @@ from privilege_invocation import (
     decode_executable_inspection,
 )
 from privilege_protocol import PublicKey
+from privilege_requester_proof_wire import encode_invocation_record, invocation_digest
 from privilege_ssh import (
     HostEnrollment,
     LocalRuntimeInspector,
@@ -176,7 +177,11 @@ def test_inspection_uses_only_the_bound_private_ssh_passenger(tmp_path: Path) ->
     assert invocation.output_machine == b"main"
     assert invocation.output_uid == 1000
     assert invocation.working_directory == b"/"
-    assert len(invocation.environment_policy) == 32
+    assert invocation.environment_policy == bytes.fromhex(
+        "3bd28ffc33f578296116b280920079313b69212246ccb37bc4a2438e6c7899bb"
+    )
+    invocation_record = encode_invocation_record(invocation)
+    assert invocation_digest(invocation) == hashlib.sha256(invocation_record).digest()
     assert preparer.calls == [
         ("/usr/libexec/omarchy-privilege/privilege-invocation-inspect", "/usr/bin/true")
     ]

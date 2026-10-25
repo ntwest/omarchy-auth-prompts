@@ -385,6 +385,11 @@ def _length_field(
     return len(field).to_bytes(4, "big") + field
 
 
+def _binary_length_field(value: object, *, label: str, maximum: int) -> bytes:
+    field = _bounded_bytes(value, label=label, maximum=maximum)
+    return len(field).to_bytes(4, "big") + field
+
+
 def _u32(value: object, *, label: str) -> bytes:
     if not _is_integer(value) or not 0 <= value <= 0xFFFF_FFFF:
         raise TargetExchangeProtocolError(f"{label} is outside uint32")
@@ -464,7 +469,7 @@ def _encode_invocation_record(invocation: object) -> bytes:
         label="PIV working directory",
         maximum=MAX_FRAME_BYTES,
     )
-    environment_policy = _field(
+    environment_policy = _bounded_bytes(
         invocation.environment_policy,
         label="PIV environment policy",
         maximum=MAX_FRAME_BYTES,
@@ -500,7 +505,7 @@ def _encode_invocation_record(invocation: object) -> bytes:
                 label="PIV working directory",
                 maximum=MAX_FRAME_BYTES,
             ),
-            _length_field(
+            _binary_length_field(
                 environment_policy,
                 label="PIV environment policy",
                 maximum=MAX_FRAME_BYTES,

@@ -236,6 +236,7 @@ def _staging(
     module = _module()
     artifacts: dict[str, dict[str, object]] = {}
     for role in module.runtime_roles():
+        executable = role in {"native_policy_checker", "root_broker_relay"}
         path = f"native/{role}"
         contents = (
             b"#!/bin/sh\nprintf 'policy=verified\\n'\n"
@@ -245,14 +246,14 @@ def _staging(
         _write(
             candidate / path,
             contents,
-            0o755 if role == "native_policy_checker" else 0o600,
+            0o755 if executable else 0o600,
         )
         artifacts[role] = {
             "path": path,
             "sha256": _sha(contents),
             "payload": "/fixed",
             "owner": "root",
-            "mode": 0o755 if role == "native_policy_checker" else 0o644,
+            "mode": 0o755 if executable else 0o644,
         }
     manifest = {
         "version": 1,
@@ -334,6 +335,8 @@ def test_initial_enrollment_publishes_only_bound_fixed_artifacts(
     staged = profile_directory / "policy.squashfs"
     installed = state / "policy/profile.squashfs"
     assert installed.stat().st_ino == staged.stat().st_ino
+    broker_relay = destination / "usr/libexec/omarchy-privilege/privilege-broker-relay"
+    assert stat.S_IMODE(broker_relay.stat().st_mode) == 0o755
 
 
 def test_initial_enrollment_failure_leaves_only_maintenance_state(

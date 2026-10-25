@@ -154,6 +154,13 @@ void append_u64(Bytes &output, std::uint64_t value) {
            fits_u32(bytes.size());
 }
 
+[[nodiscard]] auto environment_policy_digest_is_valid(const ByteView digest) -> bool {
+    // This opaque field is binary, unlike the adjacent textual invocation fields. Length and
+    // presence remain framed here; the Launcher separately requires its SHA-256-sized value.
+    return !digest.empty() && digest.size() <= Limits::maximum_frame_bytes &&
+           fits_u32(digest.size());
+}
+
 [[nodiscard]] auto v1_purpose_is_valid(SignedPurpose purpose) -> bool {
     switch (purpose) {
     case SignedPurpose::challenge:
@@ -177,7 +184,7 @@ void append_u64(Bytes &output, std::uint64_t value) {
         !field_is_valid(invocation.executable.path) ||
         !field_is_valid(invocation.executable.file_identity) ||
         !field_is_valid(invocation.working_directory) ||
-        !field_is_valid(invocation.environment_policy.digest) ||
+        !environment_policy_digest_is_valid(invocation.environment_policy.digest) ||
         !field_is_valid(invocation.output_recipient.machine.pinned_key)) {
         return false;
     }

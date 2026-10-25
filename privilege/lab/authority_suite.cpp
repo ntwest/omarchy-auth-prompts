@@ -1577,7 +1577,20 @@ auto invocation_for(const privilege::RequestId &id, const std::string_view progr
             },
         .executable = *executable,
         .working_directory = bytes("/"),
-        .environment_policy = {.digest = privilege::Bytes(32U, std::byte{0x42})},
+        .environment_policy =
+            {
+                .digest =
+                    {
+                        std::byte{0x3b}, std::byte{0xd2}, std::byte{0x8f}, std::byte{0xfc},
+                        std::byte{0x33}, std::byte{0xf5}, std::byte{0x78}, std::byte{0x29},
+                        std::byte{0x61}, std::byte{0x16}, std::byte{0xb2}, std::byte{0x80},
+                        std::byte{0x92}, std::byte{0x00}, std::byte{0x79}, std::byte{0x31},
+                        std::byte{0x3b}, std::byte{0x69}, std::byte{0x21}, std::byte{0x22},
+                        std::byte{0x46}, std::byte{0xcc}, std::byte{0xb3}, std::byte{0x7b},
+                        std::byte{0xc4}, std::byte{0xa2}, std::byte{0x43}, std::byte{0x8e},
+                        std::byte{0x6c}, std::byte{0x78}, std::byte{0x99}, std::byte{0xbb},
+                    },
+            },
         .stdin_policy = privilege::StdinPolicy::closed,
         .output_recipient =
             {

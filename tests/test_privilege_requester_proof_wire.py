@@ -17,6 +17,10 @@ from privilege_requester_proof_wire import (
     encode_requester_proof_request,
 )
 
+_RAW_ENVIRONMENT_POLICY = bytes.fromhex(
+    "3bd28ffc33f578296116b280920079313b69212246ccb37bc4a2438e6c7899bb"
+)
+
 
 def _invocation() -> Invocation:
     return Invocation(
@@ -51,14 +55,37 @@ def test_prpq_round_trip_preserves_the_complete_target_notice_and_invocation() -
     assert decode_requester_proof_request(encode_requester_proof_request(request)) == request
 
 
-def test_prpq_rejects_an_invocation_record_with_a_nul_in_a_signed_field() -> None:
+def test_prpq_accepts_a_binary_environment_policy_and_rejects_nul_text_fields() -> None:
     invocation = _invocation()
-    broken = Invocation(
+    binary_environment = Invocation(
         argv=invocation.argv,
         executable_path=invocation.executable_path,
         executable_identity=invocation.executable_identity,
         working_directory=invocation.working_directory,
-        environment_policy=b"invalid\0policy",
+        environment_policy=_RAW_ENVIRONMENT_POLICY,
+        output_machine=invocation.output_machine,
+        output_uid=invocation.output_uid,
+    )
+    assert decode_requester_proof_request(
+        encode_requester_proof_request(
+            RequesterProofRequest(
+                notice=replace(
+                    _request().notice,
+                    invocation_digest=hashlib.sha256(
+                        encode_invocation_record(binary_environment)
+                    ).digest(),
+                ),
+                invocation=binary_environment,
+            )
+        )
+    ).invocation == binary_environment
+
+    broken = Invocation(
+        argv=invocation.argv,
+        executable_path=b"/usr/bin/\0id",
+        executable_identity=invocation.executable_identity,
+        working_directory=invocation.working_directory,
+        environment_policy=invocation.environment_policy,
         output_machine=invocation.output_machine,
         output_uid=invocation.output_uid,
     )

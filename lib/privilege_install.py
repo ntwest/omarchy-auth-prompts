@@ -45,7 +45,7 @@ _UNAVAILABLE_ROLES: Final = frozenset(
 )
 _REVIEWED_LOCK: Final = "privilege/lab/reviewed-artifacts.lock.json"
 _REVIEWED_LOCK_SHA256: Final = (
-    "8d163bd9e26ff7fa58e10dd14ac08a779bbe9f2644c4d7d54fee73872e780a66"
+    "e3de7a35229c8130fb86c13c8819a2286981f0d85d4326a48737cd75eeed55f0"
 )
 _TRUSTED_ROSTER: Final = "ssh/authorized_keys"
 _TRUSTED_ROSTER_SHA256: Final = (
@@ -240,6 +240,7 @@ _EXECUTABLE_ROLES: Final = frozenset(
         "native_broker",
         "root_scoped_relay",
         "root_scoped_relay_launch",
+        "root_broker_relay",
         "policy_image_preparer",
         "native_invocation_inspector",
         "native_policy_checker",

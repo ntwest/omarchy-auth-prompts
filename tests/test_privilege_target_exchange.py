@@ -65,6 +65,10 @@ from privilege_target_exchange import (
     is_target_exchange_response,
 )
 
+_RAW_ENVIRONMENT_POLICY = bytes.fromhex(
+    "3bd28ffc33f578296116b280920079313b69212246ccb37bc4a2438e6c7899bb"
+)
+
 
 def _invocation() -> Invocation:
     return Invocation(
@@ -72,7 +76,7 @@ def _invocation() -> Invocation:
         executable_path=b"/usr/bin/id",
         executable_identity=b"dev:ino:mode",
         working_directory=b"/",
-        environment_policy=b"environment-policy-v1",
+        environment_policy=_RAW_ENVIRONMENT_POLICY,
         output_machine=b"requester-broker",
         output_uid=1_000,
     )

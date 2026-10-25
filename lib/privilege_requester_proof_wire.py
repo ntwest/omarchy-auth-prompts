@@ -188,11 +188,15 @@ def encode_invocation_record(invocation: object) -> bytes:
         invocation.executable_path,
         invocation.executable_identity,
         invocation.working_directory,
-        invocation.environment_policy,
         invocation.output_machine,
     )
     if any(b"\0" in field for field in invocation_fields):
         raise RequesterProofProtocolError("PIV field contains NUL")
+    environment_policy = _bounded_bytes(
+        invocation.environment_policy,
+        label="PIV environment policy",
+        maximum=MAX_FRAME_BYTES,
+    )
     encoded = b"".join(
         (
             _INVOCATION_MAGIC,
@@ -218,7 +222,7 @@ def encode_invocation_record(invocation: object) -> bytes:
                 maximum=MAX_FRAME_BYTES,
             ),
             _blob(
-                invocation.environment_policy,
+                environment_policy,
                 label="PIV environment policy",
                 maximum=MAX_FRAME_BYTES,
             ),

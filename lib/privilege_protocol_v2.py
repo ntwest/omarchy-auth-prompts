@@ -117,6 +117,12 @@ class _Reader:
         _field(value, label=label, nonempty=nonempty)
         return value, following
 
+    def binary_field(self, *, label: str) -> tuple[bytes, _Reader]:
+        size, following = self.u32()
+        value, following = following.take(size)
+        _binary_field(value, label=label)
+        return value, following
+
     def done(self) -> bool:
         return self.offset == len(self.contents)
 
@@ -175,6 +181,11 @@ def _length_field(value: object, *, label: str, nonempty: bool = True) -> bytes:
     return _u32(len(field), label=f"{label} length") + field
 
 
+def _binary_length_field(value: object, *, label: str) -> bytes:
+    field = _binary_field(value, label=label)
+    return _u32(len(field), label=f"{label} length") + field
+
+
 def _validate_invocation(invocation: object) -> Invocation:
     if not isinstance(invocation, Invocation) or type(invocation.argv) is not tuple:
         raise ProtocolV2Error("invocation is invalid")
@@ -191,7 +202,7 @@ def _validate_invocation(invocation: object) -> Invocation:
     _field(invocation.executable_path, label="executable path")
     _field(invocation.executable_identity, label="executable identity")
     _field(invocation.working_directory, label="working directory")
-    _field(invocation.environment_policy, label="environment policy")
+    _binary_field(invocation.environment_policy, label="environment policy")
     _field(invocation.output_machine, label="output machine")
     _u32(invocation.output_uid, label="output UID")
     return invocation
@@ -287,7 +298,7 @@ def encode_challenge_v2(challenge: object) -> bytes:
             _length_field(invocation.executable_path, label="executable path"),
             _length_field(invocation.executable_identity, label="executable identity"),
             _length_field(invocation.working_directory, label="working directory"),
-            _length_field(invocation.environment_policy, label="environment policy"),
+            _binary_length_field(invocation.environment_policy, label="environment policy"),
             b"\x00",
             _length_field(invocation.output_machine, label="output machine"),
             _u32(invocation.output_uid, label="output UID"),
@@ -339,7 +350,7 @@ def decode_challenge_v2(frame: object) -> ChallengeV2:
     executable_path, reader = reader.field(label="executable path")
     executable_identity, reader = reader.field(label="executable identity")
     working_directory, reader = reader.field(label="working directory")
-    environment_policy, reader = reader.field(label="environment policy")
+    environment_policy, reader = reader.binary_field(label="environment policy")
     stdin_policy, reader = reader.take(1)
     output_machine, reader = reader.field(label="output machine")
     output_uid, reader = reader.u32()

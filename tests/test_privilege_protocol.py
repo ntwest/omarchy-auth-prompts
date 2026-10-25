@@ -23,6 +23,10 @@ from privilege_protocol import (
     validate_pkexec_strings,
 )
 
+_RAW_ENVIRONMENT_POLICY = bytes.fromhex(
+    "3bd28ffc33f578296116b280920079313b69212246ccb37bc4a2438e6c7899bb"
+)
+
 if TYPE_CHECKING:
     from collections.abc import Callable
 
@@ -63,6 +67,18 @@ def test_round_trip_preserves_every_signed_field() -> None:
     challenge = _challenge()
 
     assert decode_challenge(encode_challenge(challenge)) == challenge
+
+
+def test_round_trip_preserves_a_binary_environment_policy() -> None:
+    challenge = _challenge()
+    binary_environment = replace(
+        challenge,
+        invocation=replace(
+            challenge.invocation, environment_policy=_RAW_ENVIRONMENT_POLICY
+        ),
+    )
+
+    assert decode_challenge(encode_challenge(binary_environment)) == binary_environment
 
 
 def _drop_last(data: bytes) -> bytes:
