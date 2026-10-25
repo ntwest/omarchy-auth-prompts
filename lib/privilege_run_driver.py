@@ -72,6 +72,7 @@ class PrivilegeRunSessionFactory(Protocol):
         *,
         relay_channel: OriginRelayChannel,
         route_id: bytes,
+        target_identity: bytes,
         target_broker_pin: PublicKey,
         target_verifier: TargetExchangeSignatureVerifier,
         requester_proofs: RequesterProofSession,
@@ -229,6 +230,7 @@ class PrivilegeRunDriver:
             session = self._session_factory(
                 relay_channel=relay,
                 route_id=plan.route_id,
+                target_identity=plan.target_machine.encode("utf-8"),
                 target_broker_pin=plan.target_broker_pin,
                 target_verifier=self._target_verifier,
                 requester_proofs=requester_proofs,

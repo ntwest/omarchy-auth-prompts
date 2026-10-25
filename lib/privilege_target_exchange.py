@@ -886,7 +886,6 @@ def _canonical_signed_challenge(value: SignedTargetChallenge) -> None:
             _encode_invocation_record(value.challenge.invocation)
         ).digest()
         or origin.requester_broker != value.origin_signer
-        or value.challenge.target != value.signer.value
         or value.challenge.origin_proof_binding != binding
     ):
         raise TargetExchangeProtocolError("signed challenge fields do not bind its POR")

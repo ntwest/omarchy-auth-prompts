@@ -242,6 +242,7 @@ class _SessionFactory:
     calls: int = 0
     relay: OriginRelayChannel | None = None
     route_id: bytes | None = None
+    target_identity: bytes | None = None
     target_broker: PublicKey | None = None
     requester_proofs: RequesterProofSession | None = None
 
@@ -250,6 +251,7 @@ class _SessionFactory:
         *,
         relay_channel: OriginRelayChannel,
         route_id: bytes,
+        target_identity: bytes,
         target_broker_pin: PublicKey,
         target_verifier: TargetExchangeSignatureVerifier,
         requester_proofs: RequesterProofSession,
@@ -259,6 +261,7 @@ class _SessionFactory:
         self.calls += 1
         self.relay = relay_channel
         self.route_id = route_id
+        self.target_identity = target_identity
         self.target_broker = target_broker_pin
         self.requester_proofs = requester_proofs
         return self.session
@@ -305,6 +308,7 @@ def test_driver_binds_the_selected_route_and_closes_the_relay(tmp_path: Path) ->
     assert factory.calls == 1
     assert factory.relay is relay
     assert factory.route_id == ROUTE_ID
+    assert factory.target_identity == b"basement"
     assert factory.target_broker == TARGET_BROKER
     assert factory.requester_proofs is not None
     assert relay_factory.calls == 1

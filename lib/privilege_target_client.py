@@ -140,15 +140,17 @@ type _TargetExecutionResultRequest = (
 
 @dataclass(frozen=True, slots=True)
 class TargetExchangeRoute:
-    """The fixed target route and broker signing key chosen from enrollment."""
+    """The fixed route, target identity, and broker signing key from enrollment."""
 
     route_id: bytes
+    target_identity: bytes
     target_broker_pin: PublicKey
 
     def __post_init__(self) -> None:
         if (
             len(self.route_id) != 16
             or not any(self.route_id)
+            or not self.target_identity
             or not self.target_broker_pin.value
         ):
             raise TargetExchangeClientError("target exchange route is not enrolled")
@@ -258,7 +260,7 @@ class TargetExchangeClient:
         challenge = response.challenge
         if (
             challenge.signer != self._route.target_broker_pin
-            or challenge.challenge.target != self._route.target_broker_pin.value
+            or challenge.challenge.target != self._route.target_identity
             or challenge.challenge.route_id != self._route.route_id
             or challenge.challenge.route_id != request.attestation.route_id
             or challenge.challenge.request_id != request.attestation.request_id

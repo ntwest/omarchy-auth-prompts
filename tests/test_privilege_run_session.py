@@ -45,6 +45,7 @@ ROUTE_ID = bytes(range(1, 17))
 REQUEST_ID = bytes(range(17, 33))
 TARGET_NONCE = bytes(range(33, 65))
 TARGET_BROKER = PublicKey(b"target-broker")
+TARGET_IDENTITY = b"target-route"
 REQUESTER_BROKER = PublicKey(b"requester-broker")
 
 
@@ -205,7 +206,7 @@ class _Relay:
             route_id=ROUTE_ID,
             approval_deadline_ns=120_000_000_000,
             requester=REQUESTER_BROKER.value,
-            target=TARGET_BROKER.value,
+            target=TARGET_IDENTITY,
             seat=b"seat-broker",
             attested_original_caller_uid=proof.caller_uid,
             attested_original_caller_pid=proof.caller_pid,
@@ -275,6 +276,7 @@ def _session(
     session = PrivilegeRunSession(
         relay_channel=relay,
         route_id=ROUTE_ID,
+        target_identity=TARGET_IDENTITY,
         target_broker_pin=TARGET_BROKER,
         target_verifier=_Verifier(),
         requester_proofs=_RequesterProofs(events=events, sidecar=sidecar),

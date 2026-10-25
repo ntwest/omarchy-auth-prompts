@@ -147,7 +147,7 @@ def _fixture() -> tuple[
         route_id=proof.route_id,
         approval_deadline_ns=120_000_000_000,
         requester=proof.requester_broker.value,
-        target=b"target-broker",
+        target=b"target-route",
         seat=b"seat-broker",
         attested_original_caller_uid=proof.caller_uid,
         attested_original_caller_pid=proof.caller_pid,

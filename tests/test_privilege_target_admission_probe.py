@@ -297,7 +297,11 @@ def test_client_binds_the_signed_probe_to_the_exact_retained_challenge() -> None
         encode_target_exchange_response(TargetAdmissionProbeSuccess(signed))
     )
     client = TargetExchangeClient(
-        route=TargetExchangeRoute(route_id=_ROUTE, target_broker_pin=_TARGET),
+        route=TargetExchangeRoute(
+            route_id=_ROUTE,
+            target_identity=b"target-route",
+            target_broker_pin=_TARGET,
+        ),
         channel=channel,
         verifier=_ClientVerifier(),
     )
@@ -312,7 +316,11 @@ def test_client_refuses_a_probe_that_the_signature_boundary_rejects() -> None:
         encode_target_exchange_response(TargetAdmissionProbeSuccess(signed))
     )
     client = TargetExchangeClient(
-        route=TargetExchangeRoute(route_id=_ROUTE, target_broker_pin=_TARGET),
+        route=TargetExchangeRoute(
+            route_id=_ROUTE,
+            target_identity=b"target-route",
+            target_broker_pin=_TARGET,
+        ),
         channel=channel,
         verifier=_ClientVerifier(accepted=False),
     )

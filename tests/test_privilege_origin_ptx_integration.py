@@ -62,6 +62,7 @@ ROUTE_ID = bytes(range(1, 17))
 REQUEST_ID = bytes(range(17, 33))
 TARGET_NONCE = bytes(range(32, 64))
 TARGET_BROKER = PublicKey(b"target-broker")
+TARGET_IDENTITY = b"target-route"
 REQUESTER_BROKER = PublicKey(b"requester-broker")
 
 
@@ -181,7 +182,7 @@ def _challenge_for(request: TargetPrepareRequest) -> SignedTargetChallenge:
         route_id=proof.route_id,
         approval_deadline_ns=120_000_000_000,
         requester=proof.requester_broker.value,
-        target=TARGET_BROKER.value,
+        target=TARGET_IDENTITY,
         seat=b"seat-broker",
         attested_original_caller_uid=proof.caller_uid,
         attested_original_caller_pid=proof.caller_pid,
@@ -403,7 +404,11 @@ class _Verifier:
 def _target_client(channel: _PersistentRelayChannel) -> TargetExchangeClient:
     verifier: TargetExchangeSignatureVerifier = _Verifier()
     return TargetExchangeClient(
-        route=TargetExchangeRoute(route_id=ROUTE_ID, target_broker_pin=TARGET_BROKER),
+        route=TargetExchangeRoute(
+            route_id=ROUTE_ID,
+            target_identity=TARGET_IDENTITY,
+            target_broker_pin=TARGET_BROKER,
+        ),
         channel=channel,
         verifier=verifier,
     )

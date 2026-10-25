@@ -149,7 +149,7 @@ def _challenge_for_prepare(
             if requester_identity is None
             else requester_identity
         ),
-        target=b"target-broker",
+        target=b"target-route",
         seat=b"seat-broker",
         attested_original_caller_uid=attestation.caller_uid,
         attested_original_caller_pid=attestation.caller_pid,
@@ -190,7 +190,9 @@ def _fixture() -> Fixture:
     approval_record = approval_record_v2_for_challenge(challenge.challenge)
     return Fixture(
         route=TargetExchangeRoute(
-            route_id=proof.route_id, target_broker_pin=PublicKey(b"target-broker")
+            route_id=proof.route_id,
+            target_identity=b"target-route",
+            target_broker_pin=PublicKey(b"target-broker"),
         ),
         prepare=prepare,
         approval=TargetApproval(
@@ -381,12 +383,13 @@ def test_seat_boot_proof_rejects_a_freshness_challenge_for_another_route() -> No
         _client(response, fixture).seat_boot_proof(proof)
 
 
-def test_prepare_returns_only_a_verified_route_and_request_bound_challenge() -> None:
+def test_prepare_accepts_distinct_target_identity_and_broker_signer() -> None:
     fixture = _fixture()
     verifier = Verifier()
     response = encode_target_exchange_response(TargetPrepareSuccess(fixture.challenge))
     client = _client(response, fixture, verifier)
 
+    assert fixture.challenge.challenge.target != fixture.challenge.signer.value
     assert client.prepare(fixture.prepare) == fixture.challenge
     assert verifier.challenge_pins == [fixture.route.target_broker_pin]
     assert verifier.challenge_bindings == [
@@ -414,6 +417,17 @@ def test_prepare_rejects_a_different_target_preflight_nonce() -> None:
     )
 
     _assert_prepare_is_uncertain(fixture, _challenge_for_prepare(foreign_prepare))
+
+
+def test_prepare_rejects_a_different_enrolled_target_identity() -> None:
+    fixture = _fixture()
+    foreign = replace(
+        fixture.challenge,
+        challenge=replace(fixture.challenge.challenge, target=b"other-target-route"),
+    )
+    foreign = replace(foreign, frame=encode_challenge_v2(foreign.challenge))
+
+    _assert_prepare_is_uncertain(fixture, foreign)
 
 
 def test_prepare_rejects_a_different_requester_broker_identity() -> None:
