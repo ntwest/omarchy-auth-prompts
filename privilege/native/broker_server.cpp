@@ -143,14 +143,23 @@ class ControllerBinder final : public OnwardPrecommitBinder {
 
     [[nodiscard]] auto bind(const OwnedJob &job) -> Result<void> override {
         if (controller_ != nullptr) {
+            std::cerr << "broker target-prepare stage=controller_present error="
+                      << static_cast<int>(Error::denied) << '\n';
             return std::unexpected{Error::denied};
         }
         auto created = TargetController::create(std::move(relay_), job, deadline_, operations_);
         if (!created.has_value()) {
+            std::cerr << "broker target-prepare stage=controller_create error="
+                      << static_cast<int>(created.error()) << '\n';
             return std::unexpected{created.error()};
         }
         controller_ = std::move(*created);
-        return controller_->bind_precommit_sources();
+        const auto bound = controller_->bind_precommit_sources();
+        if (!bound.has_value()) {
+            std::cerr << "broker target-prepare stage=bind_precommit_sources error="
+                      << static_cast<int>(bound.error()) << '\n';
+        }
+        return bound;
     }
 
   private:
@@ -1124,11 +1133,17 @@ struct BrokerStatusServer::Impl final {
             const auto prepared =
                 server.prepare_onward_internal(peer, prepare->invocation, prepare->attestation);
             if (prepared.has_value()) {
-                return encode_target_exchange_wire_response(TargetExchangeWireResponse{
-                    TargetPrepareWireSuccess{
-                        .challenge = prepared->challenge,
-                    },
-                });
+                const auto response =
+                    encode_target_exchange_wire_response(TargetExchangeWireResponse{
+                        TargetPrepareWireSuccess{
+                            .challenge = prepared->challenge,
+                        },
+                    });
+                if (!response.has_value()) {
+                    std::cerr << "broker target-prepare stage=encode_response error="
+                              << static_cast<int>(response.error()) << '\n';
+                }
+                return response;
             }
             return encode_target_exchange_wire_response(TargetExchangeWireResponse{
                 TargetExchangeWireRefusal{
@@ -1872,10 +1887,14 @@ auto BrokerStatusServer::prepare_onward_internal(KernelPeer &peer, const Invocat
         },
         *impl_->authority, *bindings, impl_->eligibility.get(), binder);
     if (!prepared.has_value()) {
+        std::cerr << "broker target-prepare stage=broker_prepare error="
+                  << static_cast<int>(prepared.error()) << '\n';
         return impl_->fail_onward_prepare(operations, controller, scope->route_id,
                                           scope->request_id, prepared.error());
     }
     if (controller == nullptr) {
+        std::cerr << "broker target-prepare stage=controller_missing error="
+                  << static_cast<int>(Error::denied) << '\n';
         return impl_->fail_onward_prepare(operations, controller, scope->route_id,
                                           scope->request_id, Error::denied);
     }
@@ -1884,12 +1903,16 @@ auto BrokerStatusServer::prepare_onward_internal(KernelPeer &peer, const Invocat
                                     ? controller->bind_approval_deadline(*job_deadline)
                                     : Result<void>{std::unexpected{job_deadline.error()}};
     if (!bound_deadline.has_value()) {
+        std::cerr << "broker target-prepare stage=approval_deadline error="
+                  << static_cast<int>(bound_deadline.error()) << '\n';
         return impl_->fail_onward_prepare(operations, controller, scope->route_id,
                                           scope->request_id, bound_deadline.error());
     }
     const auto retained =
         impl_->retain_controller(std::move(operations), std::move(controller), prepared->challenge);
     if (!retained.has_value()) {
+        std::cerr << "broker target-prepare stage=retain_controller error="
+                  << static_cast<int>(retained.error()) << '\n';
         return std::unexpected{retained.error()};
     }
     return *prepared;

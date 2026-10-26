@@ -22,6 +22,7 @@
 #include <fcntl.h>
 #include <filesystem>
 #include <initializer_list>
+#include <iostream>
 #include <limits>
 #include <linux/sched.h>
 #include <map>
@@ -44,6 +45,14 @@
 namespace omarchy::privilege {
 namespace {
 constexpr UserId version_one_requester_uid{1000U};
+
+template <typename Value>
+[[nodiscard]] auto target_prepare_failure(const std::string_view stage, const Error error)
+    -> Result<Value> {
+    std::cerr << "broker target-prepare stage=" << stage << " error=" << static_cast<int>(error)
+              << '\n';
+    return std::unexpected{error};
+}
 
 [[nodiscard]] auto nonempty(const Bytes &value) noexcept -> bool { return !value.empty(); }
 
@@ -1587,7 +1596,7 @@ auto sign_target_challenge_v2(const RootPolicy &policy,
     const RouteEnrollment *const enrollment =
         challenge_v2_matches_claim(policy, request.challenge, request.origin_preflight);
     if (enrollment == nullptr) {
-        return std::unexpected{Error::denied};
+        return target_prepare_failure<SignedChallengeV2>("claim_match", Error::denied);
     }
     // Acquiring this one-use guard atomically checks the retained claim's deadline and active
     // route lease. It remains alive through helper signing and verification, so close_route()
@@ -1595,21 +1604,21 @@ auto sign_target_challenge_v2(const RootPolicy &policy,
     const auto signing_lease =
         request.origin_state.acquire_signing_lease(policy, request.origin_preflight);
     if (!signing_lease.has_value()) {
-        return std::unexpected{signing_lease.error()};
+        return target_prepare_failure<SignedChallengeV2>("acquire_lease", signing_lease.error());
     }
     const auto frame = encode_challenge_v2(request.challenge);
     if (!frame.has_value()) {
-        return std::unexpected{frame.error()};
+        return target_prepare_failure<SignedChallengeV2>("encode", frame.error());
     }
     const auto signature =
         invoke_broker_signer(request.private_key, *frame, SignedPurpose::challenge_v2);
     if (!signature.has_value()) {
-        return std::unexpected{signature.error()};
+        return target_prepare_failure<SignedChallengeV2>("invoke_signer", signature.error());
     }
     const auto verified = verify_broker_signature(enrollment->target_broker.pinned_key, *frame,
                                                   *signature, SignedPurpose::challenge_v2);
     if (!verified.has_value()) {
-        return std::unexpected{verified.error()};
+        return target_prepare_failure<SignedChallengeV2>("verify", verified.error());
     }
     return SignedChallengeV2{
         .challenge = request.challenge,
@@ -2146,23 +2155,25 @@ auto Broker::prepare_and_sign_onward_internal(
                                                               });
     (void)recovery;
     if (!tracked) {
-        return std::unexpected{Error::unavailable};
+        return target_prepare_failure<PreparedOnwardChallenge>("pending_insert",
+                                                               Error::unavailable);
     }
     auto job =
         launcher->prepare_onward_job(request.invocation, request.scope, *claimed, eligibility);
     if (!job.has_value()) {
         pending_requests_.erase(preflight.request_id.value);
-        return std::unexpected{job.error()};
+        return target_prepare_failure<PreparedOnwardChallenge>("launcher_prepare", job.error());
     }
     const auto bound = binder.bind(*job);
     if (!bound.has_value()) {
         pending_requests_.erase(job->request_id.value);
-        return std::unexpected{bound.error()};
+        return target_prepare_failure<PreparedOnwardChallenge>("binder_bind", bound.error());
     }
     const auto challenge = launcher->approval_challenge_v2(job->request_id);
     if (!challenge.has_value()) {
         pending_requests_.erase(job->request_id.value);
-        return std::unexpected{challenge.error()};
+        return target_prepare_failure<PreparedOnwardChallenge>("approval_challenge",
+                                                               challenge.error());
     }
     const auto signed_challenge =
         sign_target_challenge_v2(policy_, TargetChallengeV2SigningRequest{
@@ -2173,11 +2184,13 @@ auto Broker::prepare_and_sign_onward_internal(
                                           });
     if (!signed_challenge.has_value()) {
         pending_requests_.erase(job->request_id.value);
-        return std::unexpected{signed_challenge.error()};
+        return target_prepare_failure<PreparedOnwardChallenge>("target_challenge",
+                                                               signed_challenge.error());
     }
     const auto pending = pending_requests_.find(job->request_id.value);
     if (pending == pending_requests_.end()) {
-        return std::unexpected{Error::unavailable};
+        return target_prepare_failure<PreparedOnwardChallenge>("pending_lookup",
+                                                               Error::unavailable);
     }
     pending->second.rollback_only = false;
     return PreparedOnwardChallenge{
