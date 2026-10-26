@@ -120,8 +120,15 @@ exec 4>&-
 printf 'OMARCHY_PRIVILEGE_LAB production_builtin_provider_is_internal passed\n'
 exec 3<<<'A'
 exec 4<<<'1234'
-if "$production_output/privilege-sign" --purpose approval --handle /nonexistent --provider /tmp/sk-dummy.so --admission-fd 3 --pin-fd 4 <"$root/production-frame"; then
+: >"$provider_fixture/diagnostic"
+exec 5>"$provider_fixture/diagnostic"
+if "$production_output/privilege-sign" --purpose approval --handle /nonexistent --provider /tmp/sk-dummy.so --admission-fd 3 --pin-fd 4 --diagnostic-fd 5 <"$root/production-frame"; then
     printf 'production helper accepted an arbitrary provider\n' >&2
+    exit 65
+fi
+exec 5>&-
+if ! cmp -s <(printf 'PHD\001\002\000\000\000\000') "$provider_fixture/diagnostic"; then
+    printf 'production helper did not emit the fixed provider diagnostic\n' >&2
     exit 65
 fi
 admission_remaining=

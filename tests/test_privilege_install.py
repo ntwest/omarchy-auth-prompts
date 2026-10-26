@@ -114,11 +114,11 @@ def test_inactive_staging_pins_review22_production_helpers() -> None:
     assert privilege_install.reviewed_inactive_artifact_pins() == {
         "helper_verify": privilege_install.ArtifactPin(
             path="helpers/privilege-verify",
-            sha256="f13b4e40681c7f100da6cc359567cb10eb2a2edaf1d20e8f88101320e4555b00",
+            sha256="210161ec9f3cc852bed4b589c46f098c62c18337d991ab78b131bddd964d7cfc",
         ),
         "helper_manifest": privilege_install.ArtifactPin(
             path="helpers/manifest.json",
-            sha256="fe89f68c909c3523be602beb1382d757ba39ab12cc2ee2ffec6c35dc11cd50cf",
+            sha256="6a180c1a09e932a1acf2483cb44ae768fbc8951860a116543c89c239d1e1e72c",
         ),
     }
 

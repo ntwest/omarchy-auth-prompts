@@ -9,6 +9,7 @@
 #include "authfile.h"
 #include "misc.h"
 #include "ssh-sk.h"
+#include "ssherr.h"
 #include "sk-api.h"
 #include "sshbuf.h"
 #include "sshkey.h"
@@ -401,37 +402,75 @@ done: sshkey_sig_details_free(details); sshkey_free(actual); sshkey_free(expecte
 #endif
 
 #if defined(PRIVILEGE_BINARY_SIGN) || defined(PRIVILEGE_BINARY_BROKER)
-static int sign_message(const char *key_path, const char *provider, const char *pin, const u_char *frame, size_t frame_len, uint8_t purpose, int approval) {
-	struct sshkey *key = NULL; struct sshbuf *message = NULL, *signature = NULL; int result = -1;
-	if (sshkey_load_private(key_path, pin, &key, NULL)) goto done;
-	if ((approval && (!sshkey_is_sk(key) || key->sk_application == NULL || strcmp(key->sk_application, APPROVAL_SK_APPLICATION))) || (!approval && sshkey_is_sk(key))) goto done;
+enum diagnostic_stage {
+	DIAGNOSTIC_PARSE = 1,
+	DIAGNOSTIC_PROVIDER = 2,
+	DIAGNOSTIC_ADMISSION = 3,
+	DIAGNOSTIC_PIN = 4,
+	DIAGNOSTIC_KEY_LOAD = 5,
+	DIAGNOSTIC_KEY_TYPE = 6,
+	DIAGNOSTIC_SIGN = 7,
+	DIAGNOSTIC_OUTPUT = 8,
+};
+
+static void emit_diagnostic(int fd, uint8_t stage, int error) {
+	u_char record[9];
+	uint32_t encoded = (uint32_t)error;
+	if (fd != 5) return;
+	record[0] = 'P'; record[1] = 'H'; record[2] = 'D'; record[3] = 1; record[4] = stage;
+	record[5] = (u_char)(encoded >> 24); record[6] = (u_char)(encoded >> 16);
+	record[7] = (u_char)(encoded >> 8); record[8] = (u_char)encoded;
+	(void)write(fd, record, sizeof(record));
+}
+
+static int sign_message(const char *key_path, const char *provider, const char *pin,
+    const u_char *frame, size_t frame_len, uint8_t purpose, int approval, int diagnostic) {
+	struct sshkey *key = NULL; struct sshbuf *message = NULL, *signature = NULL; int error, result = -1;
+	if ((error = sshkey_load_private(key_path, pin, &key, NULL)) != 0) {
+		emit_diagnostic(diagnostic, DIAGNOSTIC_KEY_LOAD, error); goto done;
+	}
+	if ((approval && (!sshkey_is_sk(key) || key->sk_application == NULL ||
+	    strcmp(key->sk_application, APPROVAL_SK_APPLICATION))) || (!approval && sshkey_is_sk(key))) {
+		emit_diagnostic(diagnostic, DIAGNOSTIC_KEY_TYPE, SSH_ERR_INVALID_ARGUMENT); goto done;
+	}
 	if (approval) key->sk_flags = SSH_SK_USER_PRESENCE_REQD | SSH_SK_USER_VERIFICATION_REQD;
-	if ((message = sshbuf_from(frame, frame_len)) == NULL || sshsig_signb(key, NULL, provider, pin, message, namespace_for(purpose), &signature, NULL, NULL)) goto done;
-	result = write_all(sshbuf_ptr(signature), sshbuf_len(signature));
+	if ((message = sshbuf_from(frame, frame_len)) == NULL) {
+		emit_diagnostic(diagnostic, DIAGNOSTIC_SIGN, SSH_ERR_ALLOC_FAIL); goto done;
+	}
+	if ((error = sshsig_signb(key, NULL, provider, pin, message, namespace_for(purpose),
+	    &signature, NULL, NULL)) != 0) {
+		emit_diagnostic(diagnostic, DIAGNOSTIC_SIGN, error); goto done;
+	}
+	if (write_all(sshbuf_ptr(signature), sshbuf_len(signature))) {
+		emit_diagnostic(diagnostic, DIAGNOSTIC_OUTPUT, SSH_ERR_SYSTEM_ERROR); goto done;
+	}
+	result = 0;
 done: sshbuf_free(signature); sshbuf_free(message); sshkey_free(key); return result;
 }
 #endif
 #ifdef PRIVILEGE_BINARY_SIGN
 static int parse_fd(const char *text, int *out) { const char *error = NULL; long long value = strtonum(text, 3, INT_MAX, &error); if (error != NULL) return -1; *out = (int)value; return 0; }
+static int parse_diagnostic_fd(const char *text, int *out) { return parse_fd(text, out) || *out != 5 ? -1 : 0; }
 static int consume_admission(int fd) { u_char value[2]; ssize_t count; if (fd < 3) return -1; do { count = read(fd, value, 2); } while (count == -1 && errno == EINTR); return count == 1 && value[0] == 'A' ? 0 : -1; }
 static int read_pin(int fd, char **out) { char *pin; ssize_t count; if (fd < 3 || (pin = calloc(1, 1026)) == NULL) return -1; do { count = read(fd, pin, 1025); } while (count == -1 && errno == EINTR); if (count <= 0 || count > 1024 || memchr(pin, '\0', (size_t)count) != NULL) { freezero(pin, 1026); return -1; } pin[count] = '\0'; *out = pin; return 0; }
 #ifdef PRIVILEGE_PROOF_PROVIDER
 static int ends_dummy(const char *value) { const char suffix[] = "/regress/misc/sk-dummy/sk-dummy.so"; size_t len = strlen(value); return len >= sizeof(suffix) - 1 && !strcmp(value + len - (sizeof(suffix) - 1), suffix); }
 #endif
-static int sign_approval(const char *name, const char *key, const char *requested, int admission, int pin_fd) { u_char *frame = NULL, purpose; size_t frame_len = 0; char *pin = NULL; const char *provider = NULL; int result = -1; if (!strcmp(name, "approval")) purpose = 4; else if (!strcmp(name, "approval-v2")) purpose = 7; else goto done; if (read_all(&frame, &frame_len, MAX_WIRE) || parse_approval(frame, frame_len, purpose)) goto done;
+static int sign_approval(const char *name, const char *key, const char *requested, int admission, int pin_fd, int diagnostic) { u_char *frame = NULL, purpose; size_t frame_len = 0; char *pin = NULL; const char *provider = NULL; int result = -1; if (!strcmp(name, "approval")) purpose = 4; else if (!strcmp(name, "approval-v2")) purpose = 7; else { emit_diagnostic(diagnostic, DIAGNOSTIC_PARSE, 0); goto done; } if (read_all(&frame, &frame_len, MAX_WIRE) || parse_approval(frame, frame_len, purpose)) { emit_diagnostic(diagnostic, DIAGNOSTIC_PARSE, 0); goto done; }
 #ifdef PRIVILEGE_PROOF_PROVIDER
-	if (!ends_dummy(requested)) goto done;
+	if (!ends_dummy(requested)) { emit_diagnostic(diagnostic, DIAGNOSTIC_PROVIDER, 0); goto done; }
 	provider = requested;
 #else
-	if (strcmp(requested, "builtin")) goto done;
+	if (strcmp(requested, "builtin")) { emit_diagnostic(diagnostic, DIAGNOSTIC_PROVIDER, 0); goto done; }
 	provider = "internal";
 #endif
-	if (consume_admission(admission) || read_pin(pin_fd, &pin)) goto done;
-	result = sign_message(key, provider, pin, frame, frame_len, purpose, 1);
+	if (consume_admission(admission)) { emit_diagnostic(diagnostic, DIAGNOSTIC_ADMISSION, 0); goto done; }
+	if (read_pin(pin_fd, &pin)) { emit_diagnostic(diagnostic, DIAGNOSTIC_PIN, 0); goto done; }
+	result = sign_message(key, provider, pin, frame, frame_len, purpose, 1, diagnostic);
 done: if (pin != NULL) freezero(pin, strlen(pin)); if (frame != NULL) freezero(frame, frame_len); return result; }
 #endif
 #ifdef PRIVILEGE_BINARY_BROKER
-static int sign_broker(const char *name, const char *key) { u_char *frame = NULL, purpose; size_t frame_len = 0; int result = -1; if (purpose_for(name, &purpose) || purpose == 4 || purpose == 7 || read_all(&frame, &frame_len, MAX_WIRE) || (purpose == 2 ? parse_origin(frame, frame_len) : purpose == 5 ? parse_status(frame, frame_len) : purpose == 0xb6 ? parse_seat_observation(frame, frame_len) : purpose == 0xb7 ? parse_popup_admission(frame, frame_len) : purpose == 0xb8 ? parse_target_exchange_result(frame, frame_len) : purpose == 0xb9 ? parse_seat_boot_proof(frame, frame_len) : purpose == 0xba ? parse_target_admission_probe(frame, frame_len) : parse_challenge(frame, frame_len, purpose))) goto done; result = sign_message(key, NULL, NULL, frame, frame_len, purpose, 0); done: if (frame != NULL) freezero(frame, frame_len); return result; }
+static int sign_broker(const char *name, const char *key) { u_char *frame = NULL, purpose; size_t frame_len = 0; int result = -1; if (purpose_for(name, &purpose) || purpose == 4 || purpose == 7 || read_all(&frame, &frame_len, MAX_WIRE) || (purpose == 2 ? parse_origin(frame, frame_len) : purpose == 5 ? parse_status(frame, frame_len) : purpose == 0xb6 ? parse_seat_observation(frame, frame_len) : purpose == 0xb7 ? parse_popup_admission(frame, frame_len) : purpose == 0xb8 ? parse_target_exchange_result(frame, frame_len) : purpose == 0xb9 ? parse_seat_boot_proof(frame, frame_len) : purpose == 0xba ? parse_target_admission_probe(frame, frame_len) : parse_challenge(frame, frame_len, purpose))) goto done; result = sign_message(key, NULL, NULL, frame, frame_len, purpose, 0, -1); done: if (frame != NULL) freezero(frame, frame_len); return result; }
 #endif
 
 int main(int argc, char **argv) {
@@ -449,7 +488,8 @@ int main(int argc, char **argv) {
 	if (argc == 5 && !strcmp(argv[1], "--purpose") && !strcmp(argv[3], "--key")) return sign_broker(argv[2], argv[4]) ? 1 : 0;
 #endif
 #ifdef PRIVILEGE_BINARY_SIGN
-	if (argc == 11 && !strcmp(argv[1], "--purpose") && !strcmp(argv[3], "--handle") && !strcmp(argv[5], "--provider") && !strcmp(argv[7], "--admission-fd") && !strcmp(argv[9], "--pin-fd")) { int admission, pin; if (parse_fd(argv[8], &admission) || parse_fd(argv[10], &pin)) return 64; return sign_approval(argv[2], argv[4], argv[6], admission, pin) ? 1 : 0; }
+	if (argc == 11 && !strcmp(argv[1], "--purpose") && !strcmp(argv[3], "--handle") && !strcmp(argv[5], "--provider") && !strcmp(argv[7], "--admission-fd") && !strcmp(argv[9], "--pin-fd")) { int admission, pin; if (parse_fd(argv[8], &admission) || parse_fd(argv[10], &pin)) return 64; return sign_approval(argv[2], argv[4], argv[6], admission, pin, -1) ? 1 : 0; }
+	if (argc == 13 && !strcmp(argv[1], "--purpose") && !strcmp(argv[3], "--handle") && !strcmp(argv[5], "--provider") && !strcmp(argv[7], "--admission-fd") && !strcmp(argv[9], "--pin-fd") && !strcmp(argv[11], "--diagnostic-fd")) { int admission, pin, diagnostic; if (parse_fd(argv[8], &admission) || parse_fd(argv[10], &pin) || parse_diagnostic_fd(argv[12], &diagnostic)) return 64; return sign_approval(argv[2], argv[4], argv[6], admission, pin, diagnostic) ? 1 : 0; }
 #endif
 	return 64;
 }

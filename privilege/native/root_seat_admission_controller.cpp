@@ -17,6 +17,7 @@
 #include <chrono>
 #include <cstddef>
 #include <expected>
+#include <iostream>
 #include <iterator>
 #include <map>
 #include <memory>
@@ -28,6 +29,14 @@
 
 namespace omarchy::privilege {
 namespace {
+
+constexpr unsigned int claim_pin_stage{13U};
+constexpr unsigned int before_signing_stage{14U};
+
+auto log_admission_failure(const unsigned int stage, const Error error) -> void {
+    std::cerr << "omarchy-privilege seat-hardware stage=" << stage
+              << " error=" << static_cast<int>(error) << " exit=0\n";
+}
 
 [[nodiscard]] auto request_key(const Bytes &challenge_record) -> Result<std::array<std::byte, 16>> {
     const auto challenge = decode_challenge_v2(challenge_record);
@@ -337,12 +346,16 @@ auto RootSeatAdmissionController::sign_approval(const RequestId &request_id,
     }
     auto pin = popup_service_->claim_pin(request_id, &guard);
     if (!pin.has_value()) {
+        log_admission_failure(claim_pin_stage, pin.error());
         return std::unexpected{pin.error()};
     }
     const WipePin wipe{*pin};
     // The root endpoint bounds and validates the PIN. Always erase its only returned buffer,
     // including when cancellation arrives between receiving the PIN and starting the helper.
     const auto before_signing = guard.check();
+    if (!before_signing.has_value()) {
+        log_admission_failure(before_signing_stage, before_signing.error());
+    }
     auto signature = before_signing.has_value()
                          ? signer.sign(record, *pin, guard)
                          : Result<Bytes>{std::unexpected{before_signing.error()}};

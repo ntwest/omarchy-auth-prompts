@@ -30,6 +30,9 @@ _MAX_FRAME_BYTES = _FRAME_HEADER_BYTES + _MAX_PIN_BYTES
 _MAX_SOCKET_TEXT_BYTES = 107
 _MAX_PID = 0x7FFF_FFFF
 _MAX_U64 = 0xFFFF_FFFF_FFFF_FFFF
+_ACKNOWLEDGEMENT = b"PRA1"
+_ACK_READ_BYTES = len(_ACKNOWLEDGEMENT) + 1
+_ACK_TIMEOUT_SECONDS = 5.0
 _HEX = frozenset(b"0123456789abcdef")
 _CREDENTIAL_SIZE = struct.calcsize("3i")
 
@@ -66,6 +69,10 @@ class ReplySocket(Protocol):
 
     def send(self, data: ReplyFrame, /) -> int:
         """Write one complete sequenced-packet reply."""
+        ...
+
+    def recv(self, buffer_size: int, /) -> bytes:
+        """Read one sequenced-packet acknowledgement from the root listener."""
         ...
 
     def close(self) -> None:
@@ -220,7 +227,7 @@ def deliver_reply(
     socket_factory: ReplySocketFactory = _socket_factory,
     process_start: Callable[[int], int | None] = process_start_identity,
 ) -> None:
-    """Connect, authenticate the root endpoint, and send exactly one reply frame."""
+    """Connect, authenticate the root endpoint, send, and require delivery ACK."""
     checked = validate_frame(frame)
     connection = socket_factory()
     try:
@@ -238,6 +245,18 @@ def deliver_reply(
             )
         if connection.send(checked) != len(checked):
             raise PopupReplyError("popup reply write was incomplete")
+        connection.settimeout(_ACK_TIMEOUT_SECONDS)
+        if connection.recv(_ACK_READ_BYTES) != _ACKNOWLEDGEMENT:
+            raise PopupReplyError("popup reply acknowledgement is invalid")
+        if not _expected_root_peer(
+            credentials,
+            expected_pid=endpoint.pid,
+            expected_start=endpoint.start_identity,
+            peer_start=process_start(credentials[0]),
+        ):
+            raise PopupReplyError(
+                "popup reply root peer identity differs from admission"
+            )
     except OSError as error:
         raise PopupReplyError("popup reply root listener is unavailable") from error
     finally:

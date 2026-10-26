@@ -144,6 +144,28 @@ auto append_hex(privilege::Bytes &output, const std::array<std::byte, Size> &val
            check(closed_first && closed_second, "test sockets close");
 }
 
+[[nodiscard]] auto accepted_reply_receipt_is_exact() -> bool {
+    std::array<int, 2U> pair{-1, -1};
+    if (::socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair.data()) != 0) {
+        return check(false, "receipt test socket pair opens");
+    }
+    std::array<std::byte, 4U> receipt{};
+    const ssize_t received = privilege::detail::send_popup_reply_receipt(pair[0])
+                                 ? ::recv(pair[1], receipt.data(), receipt.size(), 0)
+                                 : -1;
+    const bool closed_first = ::close(pair[0]) == 0;
+    const bool closed_second = ::close(pair[1]) == 0;
+    constexpr std::array expected{
+        std::byte{'P'},
+        std::byte{'R'},
+        std::byte{'A'},
+        std::byte{'1'},
+    };
+    return check(std::cmp_equal(received, receipt.size()) && receipt == expected,
+                 "accepted reply receives the exact receipt") &&
+           check(closed_first && closed_second, "receipt test sockets close");
+}
+
 [[nodiscard]] auto ancillary_rights_are_refused() -> bool {
     std::array<int, 2U> pair{-1, -1};
     std::array<int, 2U> pipe{-1, -1};
@@ -178,7 +200,8 @@ auto append_hex(privilege::Bytes &output, const std::array<std::byte, Size> &val
     header->cmsg_level = SOL_SOCKET;
     header->cmsg_type = SCM_RIGHTS;
     header->cmsg_len = CMSG_LEN(sizeof(int));
-    // INVARIANT: CMSG_DATA points at the aligned SCM_RIGHTS payload of exactly one int.
+    // INVARIANT: CMSG_DATA points at the aligned SCM_RIGHTS payload of exactly
+    // one int.
     std::memcpy(CMSG_DATA(header), pipe.data(), sizeof(pipe[0]));
     const bool sent = ::sendmsg(pair[0], &outgoing, 0) == static_cast<ssize_t>(payload.size());
     std::array<std::byte, 1U> received{};
@@ -224,7 +247,8 @@ class CancellingReplyGuard final : public privilege::SeatPopupReplyGuard {
     return check(!result.has_value() && result.error() == privilege::Error::cancelled &&
                      std::chrono::steady_clock::now() - started < std::chrono::seconds{1} &&
                      closed_first && closed_second,
-                 "cancellation interrupts an admitted endpoint without waiting for its PIN");
+                 "cancellation interrupts an admitted endpoint without waiting "
+                 "for its PIN");
 }
 
 } // namespace
@@ -234,7 +258,7 @@ auto main() -> int {
                    decoder_refuses_mismatches_and_malformed_pin() &&
                    listener_refuses_unprivileged_or_root_popup_uid() &&
                    connected_peer_without_a_frame_expires() && ancillary_rights_are_refused() &&
-                   cancellation_interrupts_missing_pin()
+                   accepted_reply_receipt_is_exact() && cancellation_interrupts_missing_pin()
                ? 0
                : 1;
 }

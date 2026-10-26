@@ -49,14 +49,16 @@ class Guard final : public privilege::SeatHardwareApprovalGuard {
 // A subprocess fixture, never an authenticator. It checks the actual dedicated descriptor
 // protocol and the sterile environment before returning a recognisable response.
 [[nodiscard]] auto child(const int count, char *const *arguments) -> int {
-    if (count != 11 || std::string_view{arguments[1]} != "--purpose" ||
+    if (count != 13 || std::string_view{arguments[1]} != "--purpose" ||
         std::string_view{arguments[2]} != "approval-v2" ||
         std::string_view{arguments[3]} != "--handle" ||
         std::string_view{arguments[5]} != "--provider" ||
         std::string_view{arguments[6]} != "builtin" ||
         std::string_view{arguments[7]} != "--admission-fd" ||
         std::string_view{arguments[8]} != "3" || std::string_view{arguments[9]} != "--pin-fd" ||
-        std::string_view{arguments[10]} != "4" || ::getenv("HOME") != nullptr ||
+        std::string_view{arguments[10]} != "4" ||
+        std::string_view{arguments[11]} != "--diagnostic-fd" ||
+        std::string_view{arguments[12]} != "5" || ::getenv("HOME") != nullptr ||
         ::getenv("SSH_AUTH_SOCK") != nullptr || ::getenv("SSH_SK_HELPER") == nullptr ||
         std::string_view{::getenv("SSH_SK_HELPER")} != "/usr/lib/ssh/ssh-sk-helper") {
         return 64;
@@ -80,6 +82,12 @@ class Guard final : public privilege::SeatHardwareApprovalGuard {
         static_cast<void>(::poll(nullptr, 0U, 10'000));
     }
     if (mode == "refuse") {
+        constexpr std::array<char, 9U> diagnostic_record{'P',  'H',  'D',  '\x01', '\x07',
+                                                         '\0', '\0', '\0', '\x01'};
+        if (::write(5, diagnostic_record.data(), diagnostic_record.size()) !=
+            static_cast<ssize_t>(diagnostic_record.size())) {
+            return 67;
+        }
         return 1;
     }
     if (mode == "oversized") {

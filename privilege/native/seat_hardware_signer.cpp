@@ -16,6 +16,7 @@
 #include <fcntl.h>
 #include <filesystem>
 #include <functional>
+#include <iostream>
 #include <limits>
 #include <linux/sched.h>
 #include <mutex>
@@ -40,6 +41,13 @@ constexpr std::size_t maximum_pipe_record_bytes{4'096U};
 constexpr int poll_interval_milliseconds{50};
 constexpr int child_exit_signal{17}; // SIGCHLD, checked by CMake.
 constexpr int kill_signal{9};        // SIGKILL, checked by CMake.
+constexpr std::size_t helper_diagnostic_size{9U};
+constexpr unsigned int maximum_helper_diagnostic_stage{8U};
+constexpr unsigned int maximum_helper_diagnostic_error{10'000U};
+constexpr unsigned int signer_precheck_stage{9U};
+constexpr unsigned int signer_label_stage{10U};
+constexpr unsigned int signer_binding_stage{11U};
+constexpr unsigned int signer_helper_stage{12U};
 
 class Descriptor final {
   public:
@@ -69,6 +77,11 @@ class Descriptor final {
 struct Pipe final {
     Descriptor input;
     Descriptor output;
+};
+
+struct HelperDiagnostic final {
+    unsigned int stage{};
+    int error{};
 };
 
 [[nodiscard]] auto make_pipe() -> Result<Pipe> {
@@ -173,6 +186,49 @@ class Child final {
     return false;
 }
 
+[[nodiscard]] auto read_helper_diagnostic(const int descriptor) -> std::optional<HelperDiagnostic> {
+    std::array<std::byte, helper_diagnostic_size> record{};
+    const ssize_t count = ::read(descriptor, record.data(), record.size());
+    if (count != static_cast<ssize_t>(record.size()) || record[0] != std::byte{'P'} ||
+        record[1] != std::byte{'H'} || record[2] != std::byte{'D'} || record[3] != std::byte{1}) {
+        return std::nullopt;
+    }
+    const unsigned int stage = std::to_integer<unsigned int>(record[4]);
+    const unsigned int encoded_error = (std::to_integer<unsigned int>(record[5]) << 24U) |
+                                       (std::to_integer<unsigned int>(record[6]) << 16U) |
+                                       (std::to_integer<unsigned int>(record[7]) << 8U) |
+                                       std::to_integer<unsigned int>(record[8]);
+    if (stage == 0U || stage > maximum_helper_diagnostic_stage) {
+        return std::nullopt;
+    }
+    if (encoded_error <= maximum_helper_diagnostic_error) {
+        return HelperDiagnostic{.stage = stage, .error = static_cast<int>(encoded_error)};
+    }
+    const unsigned int magnitude = ~encoded_error + 1U;
+    if (magnitude > maximum_helper_diagnostic_error) {
+        return std::nullopt;
+    }
+    return HelperDiagnostic{.stage = stage, .error = -static_cast<int>(magnitude)};
+}
+
+[[nodiscard]] auto child_exit_code(const int status) -> int {
+    return WIFEXITED(status) ? WEXITSTATUS(status)
+                             : (WIFSIGNALED(status) ? 128 + WTERMSIG(status) : -1);
+}
+
+auto log_helper_failure(const std::optional<HelperDiagnostic> diagnostic, const int status)
+    -> void {
+    const unsigned int stage = diagnostic.has_value() ? diagnostic->stage : 0U;
+    const int error = diagnostic.has_value() ? diagnostic->error : 0;
+    std::cerr << "omarchy-privilege seat-hardware stage=" << stage << " error=" << error
+              << " exit=" << child_exit_code(status) << '\n';
+}
+
+auto log_signer_failure(const unsigned int stage, const Error error) -> void {
+    std::cerr << "omarchy-privilege seat-hardware stage=" << stage
+              << " error=" << static_cast<int>(error) << " exit=0\n";
+}
+
 [[nodiscard]] auto wait_output(const int output, const bool ended,
                                const std::chrono::steady_clock::time_point deadline) -> bool {
     pollfd ready{.fd = ended ? -1 : output, .events = POLLIN, .revents = 0};
@@ -185,7 +241,8 @@ class Child final {
     return ::poll(&ready, 1U, wait) >= 0 || errno == EINTR;
 }
 
-[[nodiscard]] auto collect(Child &child, const int output, const SeatHardwareApprovalGuard &guard,
+[[nodiscard]] auto collect(Child &child, const int output, const int diagnostic,
+                           const SeatHardwareApprovalGuard &guard,
                            const std::chrono::steady_clock::time_point deadline) -> Result<Bytes> {
     Bytes signature;
     bool ended{};
@@ -209,6 +266,7 @@ class Child final {
             return std::unexpected{status.error()};
         }
         if (status->has_value() && **status != 0) {
+            log_helper_failure(read_helper_diagnostic(diagnostic), **status);
             return std::unexpected{Error::denied};
         }
         if (ended && status->has_value()) {
@@ -240,8 +298,11 @@ class Child final {
     constexpr std::array admission_byte{std::byte{'A'}};
     auto admission = input_pipe(admission_byte);
     auto output = make_pipe();
+    auto diagnostic = make_pipe();
     if (!input.has_value() || !pin_input.has_value() || !admission.has_value() ||
-        !output.has_value() || ::fcntl(output->input.get(), F_SETFL, O_NONBLOCK) != 0) {
+        !output.has_value() || !diagnostic.has_value() ||
+        ::fcntl(output->input.get(), F_SETFL, O_NONBLOCK) != 0 ||
+        ::fcntl(diagnostic->input.get(), F_SETFL, O_NONBLOCK) != 0) {
         return std::unexpected{Error::unavailable};
     }
     const Descriptor original_null{::open("/dev/null", O_WRONLY | O_CLOEXEC)};
@@ -261,11 +322,14 @@ class Child final {
     char admission_fd[]{"3"};
     char pin_option[]{"--pin-fd"};
     char pin_fd[]{"4"};
+    char diagnostic_option[]{"--diagnostic-fd"};
+    char diagnostic_fd[]{"5"};
     // Strings and argv are prepared before clone; the child performs only syscalls until exec.
     char *const arguments[]{
         executable.data(),  purpose_option,  purpose,  handle_option,
         handle_path.data(), provider_option, provider, admission_option,
-        admission_fd,       pin_option,      pin_fd,   nullptr,
+        admission_fd,       pin_option,      pin_fd,   diagnostic_option,
+        diagnostic_fd,      nullptr,
     };
     char ssh_sk_helper[] = "SSH_SK_HELPER=/usr/lib/ssh/ssh-sk-helper";
     char *const environment[]{ssh_sk_helper, nullptr};
@@ -279,8 +343,8 @@ class Child final {
         if (::setsid() < 0 || ::dup2(input->input.get(), STDIN_FILENO) < 0 ||
             ::dup2(output->output.get(), STDOUT_FILENO) < 0 ||
             ::dup2(null.get(), STDERR_FILENO) < 0 || ::dup2(admission->input.get(), 3) < 0 ||
-            ::dup2(pin_input->input.get(), 4) < 0 ||
-            ::syscall(SYS_close_range, 5U, std::numeric_limits<unsigned int>::max(), 0U) != 0) {
+            ::dup2(pin_input->input.get(), 4) < 0 || ::dup2(diagnostic->output.get(), 5) < 0 ||
+            ::syscall(SYS_close_range, 6U, std::numeric_limits<unsigned int>::max(), 0U) != 0) {
             _exit(127);
         }
         ::execve(executable.c_str(), arguments, environment);
@@ -294,7 +358,8 @@ class Child final {
     pin_input->input.reset();
     admission->input.reset();
     output->output.reset();
-    return collect(child, output->input.get(), guard, deadline);
+    diagnostic->output.reset();
+    return collect(child, output->input.get(), diagnostic->input.get(), guard, deadline);
 }
 
 [[nodiscard]] auto secure_root_executable(const std::filesystem::path &path) -> bool {
@@ -332,20 +397,30 @@ auto RootSeatHardwareSigner::sign(const ApprovalRecordV2 &record, const ByteView
                                   const SeatHardwareApprovalGuard &guard) -> Result<Bytes> {
     const std::unique_lock lock{hardware_mutex_, std::try_to_lock};
     if (!lock.owns_lock()) {
+        log_signer_failure(signer_precheck_stage, Error::denied);
         return std::unexpected{Error::denied};
     }
     if (::geteuid() != 0 || !secure_root_executable(helper_path) ||
         !secure_root_executable(ssh_sk_helper_path)) {
+        log_signer_failure(signer_precheck_stage, Error::denied);
         return std::unexpected{Error::denied};
     }
     const auto label = policy_.label_for_displayed_key(record.selected_key);
     const auto enrolled = policy_.public_key_for_selected(record.selected_key);
     const auto canonical = encode_approval_record_v2(record);
-    if (!label.has_value() || !enrolled.has_value() || !canonical.has_value() ||
-        (!std::ranges::equal(
-             *label, std::array{std::byte{'0'}, std::byte{'4'}, std::byte{'0'}, std::byte{'6'}}) &&
-         !std::ranges::equal(
-             *label, std::array{std::byte{'0'}, std::byte{'4'}, std::byte{'0'}, std::byte{'7'}}))) {
+    if (!label.has_value() || !enrolled.has_value()) {
+        log_signer_failure(signer_label_stage, Error::denied);
+        return std::unexpected{Error::denied};
+    }
+    if (!canonical.has_value()) {
+        log_signer_failure(signer_label_stage, canonical.error());
+        return std::unexpected{canonical.error()};
+    }
+    if (!std::ranges::equal(
+            *label, std::array{std::byte{'0'}, std::byte{'4'}, std::byte{'0'}, std::byte{'6'}}) &&
+        !std::ranges::equal(
+            *label, std::array{std::byte{'0'}, std::byte{'4'}, std::byte{'0'}, std::byte{'7'}})) {
+        log_signer_failure(signer_label_stage, Error::denied);
         return std::unexpected{Error::denied};
     }
     std::string name;
@@ -356,9 +431,15 @@ auto RootSeatHardwareSigner::sign(const ApprovalRecordV2 &record, const ByteView
         std::filesystem::path{"/etc/omarchy-privilege/handles"} / name;
     const auto binding = verify_root_owned_hardware_key_binding(handle, *enrolled, guard);
     if (!binding.has_value()) {
+        log_signer_failure(signer_binding_stage, binding.error());
         return std::unexpected{binding.error()};
     }
-    return run_helper(helper_path, handle, *canonical, pin, guard, maximum_signing_time);
+    const auto signature =
+        run_helper(helper_path, handle, *canonical, pin, guard, maximum_signing_time);
+    if (!signature.has_value()) {
+        log_signer_failure(signer_helper_stage, signature.error());
+    }
+    return signature;
 }
 
 } // namespace omarchy::privilege

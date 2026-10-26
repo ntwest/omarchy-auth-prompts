@@ -264,6 +264,25 @@ auto accepts_popup_reply_flags(const int flags) noexcept -> bool {
     return std::bit_and<int>{}(flags, forbidden) == 0;
 }
 
+auto send_popup_reply_receipt(const int descriptor) noexcept -> bool {
+    constexpr std::array receipt{
+        std::byte{'P'},
+        std::byte{'R'},
+        std::byte{'A'},
+        std::byte{'1'},
+    };
+    for (;;) {
+        const ssize_t sent = ::send(descriptor, receipt.data(), receipt.size(), MSG_NOSIGNAL);
+        if (std::cmp_equal(sent, receipt.size())) {
+            return true;
+        }
+        if (sent < 0 && errno == EINTR) {
+            continue;
+        }
+        return false;
+    }
+}
+
 } // namespace detail
 
 namespace {
@@ -346,8 +365,14 @@ class RootPopupReplySocketEndpoint final : public RootPopupReplyEndpoint {
         }
         frame.resize(static_cast<std::size_t>(count));
         auto decoded = decode_root_popup_reply_frame(frame, request_id, request_key);
-        if (!decoded.has_value() || !decoded->has_value()) {
-            return std::unexpected{decoded.has_value() ? Error::denied : decoded.error()};
+        if (!decoded.has_value()) {
+            return std::unexpected{decoded.error()};
+        }
+        if (!detail::send_popup_reply_receipt(peer.get())) {
+            return std::unexpected{Error::denied};
+        }
+        if (!decoded->has_value()) {
+            return std::unexpected{Error::denied};
         }
         return std::move(*decoded.value());
     }

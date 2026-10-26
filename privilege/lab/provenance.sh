@@ -688,7 +688,7 @@ lab_verify_task4_production() (
     test -f "$artifact_dir/artifacts.sha256" && test ! -L "$artifact_dir/artifacts.sha256"
     # The reviewed binary digest and current source recipe both have to match.
     actual=$(sha256sum "$artifact_dir/privilege-verify" | awk '{print $1}')
-    test "$actual" = f13b4e40681c7f100da6cc359567cb10eb2a2edaf1d20e8f88101320e4555b00
+    test "$actual" = 210161ec9f3cc852bed4b589c46f098c62c18337d991ab78b131bddd964d7cfc
     (cd "$artifact_dir" && sha256sum --check --status artifacts.sha256)
     # shellcheck source=privilege/crypto/recipe.sh
     source "$repo/privilege/crypto/recipe.sh"

@@ -15,6 +15,7 @@ namespace detail {
 [[nodiscard]] auto wait_for_popup_reply(int descriptor, std::chrono::nanoseconds deadline,
                                         const SeatPopupReplyGuard *guard = nullptr) -> Result<void>;
 [[nodiscard]] auto accepts_popup_reply_flags(int flags) noexcept -> bool;
+[[nodiscard]] auto send_popup_reply_receipt(int descriptor) noexcept -> bool;
 
 } // namespace detail
 
