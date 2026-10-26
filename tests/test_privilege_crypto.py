@@ -354,6 +354,15 @@ def _challenge_frame(
     )
 
 
+def _challenge_frame_with_empty_environment_policy() -> bytes:
+    """Return an otherwise canonical challenge with its environment field structurally empty."""
+    frame = _challenge_frame(BrokerPurpose.CHALLENGE)
+    encoded_policy = len(b"stock-pkexec-v1").to_bytes(4, "big") + b"stock-pkexec-v1"
+    offset = frame.index(encoded_policy)
+    payload = frame[4:offset] + bytes(4) + frame[offset + len(encoded_policy) :]
+    return len(payload).to_bytes(4, "big") + payload
+
+
 def _origin_record() -> bytes:
     """Fixed POR v1 vector matching the broker's origin_record layout."""
     return (
@@ -440,14 +449,70 @@ def _approval_record() -> bytes:
     )
 
 
-def _challenge_v2_frame() -> bytes:
+def _challenge_v2_frame(*, environment_policy: bytes = b"stock-pkexec-v1") -> bytes:
     """V1 invocation grammar with only the specified v2 origin binding added."""
-    old = _challenge_frame(BrokerPurpose.CHALLENGE)
+    old = _challenge_frame(
+        BrokerPurpose.CHALLENGE, environment_policy=environment_policy
+    )
     administrator_policy = b"\x00\x00\x00\x06policy"
     offset = old.index(administrator_policy) + len(administrator_policy)
     binding = bytes(range(32, 64))
     payload = (2).to_bytes(4, "big") + b"\x06" + old[9:offset] + binding + old[offset:]
     return len(payload).to_bytes(4, "big") + payload
+
+
+@pytest.mark.parametrize(
+    ("purpose", "purpose_code", "frame"),
+    [
+        pytest.param(
+            "challenge",
+            1,
+            _challenge_frame(
+                BrokerPurpose.CHALLENGE,
+                environment_policy=b"\x00\xff" + bytes(range(1, 31)),
+            ),
+            id="v1",
+        ),
+        pytest.param(
+            "challenge-v2",
+            6,
+            _challenge_v2_frame(
+                environment_policy=b"\x00\xff" + bytes(range(1, 31)),
+            ),
+            id="v2",
+        ),
+    ],
+)
+def test_broker_challenge_signer_and_verifier_accept_binary_environment_hash(
+    tmp_path: Path, purpose: str, purpose_code: int, frame: bytes
+) -> None:
+    """A binary environment hash, including NUL and invalid UTF-8, is signed byte-for-byte."""
+    proof = _require_crypto_proof()
+    key = tmp_path / "broker"
+    generated = subprocess.run(
+        ["/usr/bin/ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(key)],
+        capture_output=True,
+        check=False,
+    )
+    assert generated.returncode == 0, generated.stderr.decode(errors="replace")
+    signed = subprocess.run(
+        [str(proof / "privilege-broker-sign"), "--purpose", purpose, "--key", str(key)],
+        input=frame,
+        capture_output=True,
+        check=False,
+    )
+    assert signed.returncode == 0, signed.stderr.decode(errors="replace")
+    public_key = base64.b64decode(key.with_suffix(".pub").read_text().split()[1])
+    request = b"PVRQ\x01" + bytes((purpose_code,)) + b"".join(
+        len(value).to_bytes(4, "big") + value for value in (public_key, frame, signed.stdout)
+    )
+    verified = subprocess.run(
+        [str(proof / "privilege-verify"), "--role", "broker", "--purpose", purpose],
+        input=request,
+        capture_output=True,
+        check=False,
+    )
+    assert verified.returncode == 0, verified.stderr.decode(errors="replace")
 
 
 def _approval_v2_record(challenge: bytes) -> bytes:
@@ -1396,17 +1461,17 @@ def test_verifier_refuses_wrong_sk_application(tmp_path: Path, application: str)
         pytest.param((b"/usr/bin/id", b"\xed\xa0\x80"), b"/usr/bin/id", b"/", b"stock-pkexec-v1", id="argv-surrogate"),
         pytest.param((b"/usr/bin/id",), b"/usr/bin/\xc0\x80", b"/", b"stock-pkexec-v1", id="executable-path-overlong"),
         pytest.param((b"/usr/bin/id",), b"/usr/bin/id", b"/\xed\xa0\x80", b"stock-pkexec-v1", id="working-directory-surrogate"),
-        pytest.param((b"/usr/bin/id",), b"/usr/bin/id", b"/", b"stock-pkexec-v1-\xff", id="environment-policy-invalid"),
+        pytest.param((b"/usr/bin/id",), b"/usr/bin/id", b"/", None, id="environment-policy-empty"),
     ],
 )
-def test_broker_challenge_signer_refuses_invalid_stock_pkexec_text(
+def test_broker_challenge_signer_refuses_invalid_invocation_or_environment(
     tmp_path: Path,
     argv: tuple[bytes, ...],
     executable_path: bytes,
     working_directory: bytes,
-    environment_policy: bytes,
+    environment_policy: bytes | None,
 ) -> None:
-    """The broker cannot sign an invalid invocation as a target challenge."""
+    """The broker cannot sign invalid invocation text or an empty environment policy."""
     proof = _require_crypto_proof()
     key = tmp_path / "broker"
     generated = subprocess.run(
@@ -1422,12 +1487,16 @@ def test_broker_challenge_signer_refuses_invalid_stock_pkexec_text(
         check=False,
     )
     assert valid.returncode == 0
-    invalid = _challenge_frame(
-        BrokerPurpose.CHALLENGE,
-        argv,
-        executable_path=executable_path,
-        working_directory=working_directory,
-        environment_policy=environment_policy,
+    invalid = (
+        _challenge_frame_with_empty_environment_policy()
+        if environment_policy is None
+        else _challenge_frame(
+            BrokerPurpose.CHALLENGE,
+            argv,
+            executable_path=executable_path,
+            working_directory=working_directory,
+            environment_policy=environment_policy,
+        )
     )
     refused = subprocess.run(
         [

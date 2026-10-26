@@ -373,7 +373,7 @@ static int parse_challenge(const u_char *frame, size_t frame_len, uint8_t expect
 	if (take_field(&at, &left, &field, &field_len) || !text_field_ok(field, field_len) ||
 	    take_field(&at, &left, &field, &field_len) || !field_ok(field, field_len, 1) ||
 	    take_field(&at, &left, &field, &field_len) || !text_field_ok(field, field_len) ||
-	    take_field(&at, &left, &field, &field_len) || !text_field_ok(field, field_len)) return -1;
+	    take_field(&at, &left, &field, &field_len) || field_len == 0 || field_len > MAX_PAYLOAD) return -1;
 	if (left < 1 || *at++ != 0) return -1;
 	--left;
 	if (take_field(&at, &left, &field, &field_len) || !field_ok(field, field_len, 1) || take_u32(&at, &left, &value) || left != 0) return -1;
