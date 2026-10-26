@@ -427,6 +427,33 @@ class JsonCursor final {
     return static_cast<std::uint32_t>(entry->pw_gid);
 }
 
+[[nodiscard]] auto hyprland_session_binding(const ProcessId process)
+    -> detail::HyprlandSessionBinding {
+    char *candidate_raw{};
+    const int session_result = ::sd_pid_get_session(process, &candidate_raw);
+    const CString candidate{candidate_raw, &std::free};
+    detail::HyprlandSessionBinding binding{};
+    if (session_result >= 0 && candidate != nullptr) {
+        binding.session = std::string{candidate.get()};
+        return binding;
+    }
+    if (session_result != -ENODATA || candidate != nullptr) {
+        return binding;
+    }
+    binding.has_no_process_session = true;
+    uid_t owner{};
+    if (::sd_pid_get_owner_uid(process, &owner) >= 0 && std::in_range<UserId>(owner)) {
+        binding.owner_uid = static_cast<UserId>(owner);
+    }
+    char *unit_raw{};
+    const int unit_result = ::sd_pid_get_user_unit(process, &unit_raw);
+    const CString unit{unit_raw, &std::free};
+    if (unit_result >= 0 && unit != nullptr) {
+        binding.user_unit = std::string{unit.get()};
+    }
+    return binding;
+}
+
 [[nodiscard]] auto hyprland_process_for_session(const std::string_view session, const UserId uid)
     -> Result<ProcessId> {
     DIR *const directory = ::opendir("/proc");
@@ -447,12 +474,8 @@ class JsonCursor final {
             !root_owned_hyprland(process)) {
             continue;
         }
-        char *candidate_raw{};
-        const int session_result = ::sd_pid_get_session(process, &candidate_raw);
-        const CString candidate{candidate_raw, &std::free};
-        const bool belongs = session_result >= 0 && candidate != nullptr &&
-                             std::string_view{candidate.get()} == session;
-        if (!belongs) {
+        const detail::HyprlandSessionBinding binding = hyprland_session_binding(process);
+        if (!detail::hyprland_matches_active_session(session, uid, binding)) {
             continue;
         }
         if (selected.has_value()) {
@@ -923,3 +946,14 @@ auto SystemSeatLockSource::popup_state() const -> Result<SeatPopupLockState> {
 }
 
 } // namespace omarchy::privilege
+
+auto omarchy::privilege::detail::hyprland_matches_active_session(
+    const std::string_view active_session, const UserId active_uid,
+    const HyprlandSessionBinding &binding) -> bool {
+    constexpr std::string_view uwsm_hyprland_unit{"wayland-wm@hyprland.desktop.service"};
+    if (binding.session.has_value()) {
+        return *binding.session == active_session;
+    }
+    return binding.has_no_process_session && binding.owner_uid == active_uid &&
+           binding.user_unit == uwsm_hyprland_unit;
+}

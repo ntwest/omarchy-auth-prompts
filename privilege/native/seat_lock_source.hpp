@@ -6,7 +6,9 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
+#include <string_view>
 
 namespace omarchy::privilege {
 
@@ -39,6 +41,17 @@ struct SeatLockProbeResult final {
     int exit_status{};
     std::string standard_output;
 };
+
+struct HyprlandSessionBinding final {
+    std::optional<std::string> session;
+    bool has_no_process_session{};
+    std::optional<UserId> owner_uid;
+    std::optional<std::string> user_unit;
+};
+
+[[nodiscard]] auto hyprland_matches_active_session(std::string_view active_session,
+                                                   UserId active_uid,
+                                                   const HyprlandSessionBinding &binding) -> bool;
 
 // The production system finds exactly one active, local Wayland logind session and invokes
 // fixed helpers in its explicitly reconstructed environment. Tests provide deterministic data.

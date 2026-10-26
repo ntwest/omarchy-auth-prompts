@@ -6,6 +6,7 @@
 #include <expected>
 #include <iostream>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -189,13 +190,74 @@ auto test_missing_active_wayland_session_is_uncertain() -> bool {
                  "missing active session is uncertain");
 }
 
+auto test_uwsm_hyprland_binding_requires_owner_and_exact_unit() -> bool {
+    constexpr std::string_view active_session{"8"};
+    constexpr privilege::UserId active_uid{1000U};
+    constexpr std::string_view uwsm_unit{"wayland-wm@hyprland.desktop.service"};
+    const privilege::detail::HyprlandSessionBinding direct{
+        .session = std::string{active_session},
+        .has_no_process_session = false,
+        .owner_uid = std::nullopt,
+        .user_unit = std::nullopt,
+    };
+    const privilege::detail::HyprlandSessionBinding uwsm{
+        .session = std::nullopt,
+        .has_no_process_session = true,
+        .owner_uid = active_uid,
+        .user_unit = std::string{uwsm_unit},
+    };
+    const privilege::detail::HyprlandSessionBinding foreign_owner{
+        .session = std::nullopt,
+        .has_no_process_session = true,
+        .owner_uid = 1001U,
+        .user_unit = std::string{uwsm_unit},
+    };
+    const privilege::detail::HyprlandSessionBinding wrong_unit{
+        .session = std::nullopt,
+        .has_no_process_session = true,
+        .owner_uid = active_uid,
+        .user_unit = std::string{"app-foreign.service"},
+    };
+    const privilege::detail::HyprlandSessionBinding lookup_error{
+        .session = std::nullopt,
+        .has_no_process_session = false,
+        .owner_uid = active_uid,
+        .user_unit = std::string{uwsm_unit},
+    };
+    const privilege::detail::HyprlandSessionBinding mismatched_session{
+        .session = std::string{"other"},
+        .has_no_process_session = false,
+        .owner_uid = active_uid,
+        .user_unit = std::string{uwsm_unit},
+    };
+    return check(privilege::detail::hyprland_matches_active_session(active_session, active_uid,
+                                                                    direct),
+                 "direct Hyprland session remains accepted") &&
+           check(
+               privilege::detail::hyprland_matches_active_session(active_session, active_uid, uwsm),
+               "UWSM Hyprland binds through its managed user unit") &&
+           check(!privilege::detail::hyprland_matches_active_session(active_session, active_uid,
+                                                                     foreign_owner),
+                 "foreign UWSM owner is refused") &&
+           check(!privilege::detail::hyprland_matches_active_session(active_session, active_uid,
+                                                                     wrong_unit),
+                 "wrong UWSM unit is refused") &&
+           check(!privilege::detail::hyprland_matches_active_session(active_session, active_uid,
+                                                                     lookup_error),
+                 "session lookup errors cannot use UWSM fallback") &&
+           check(!privilege::detail::hyprland_matches_active_session(active_session, active_uid,
+                                                                     mismatched_session),
+                 "nonempty mismatched session cannot use UWSM fallback");
+}
+
 } // namespace
 
 auto main() -> int {
     return test_both_authorities_must_report_unlocked() &&
                    test_any_untrusted_result_is_uncertain() &&
                    test_invalid_configuration_refuses_before_session_lookup() &&
-                   test_missing_active_wayland_session_is_uncertain()
+                   test_missing_active_wayland_session_is_uncertain() &&
+                   test_uwsm_hyprland_binding_requires_owner_and_exact_unit()
                ? 0
                : 1;
 }
