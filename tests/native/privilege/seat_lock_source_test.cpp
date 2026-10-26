@@ -168,6 +168,33 @@ auto test_any_untrusted_result_is_uncertain() -> bool {
                  "compositor uncertainty is uncertain");
 }
 
+auto test_shell_status_accepts_trailing_json_whitespace_and_rejects_extra_document() -> bool {
+    constexpr std::string_view status =
+        R"({"locked":false,"requested":false,"pending":false,"sessionLocked":false,"secure":false})";
+    const auto state_for = [](const std::string_view output)
+        -> privilege::Result<privilege::SeatObservationSeatLockState> {
+        auto fixture = std::make_unique<FixtureSystem>();
+        fixture->shell.standard_output = output;
+        const auto source = privilege::SystemSeatLockSource::create_for_testing(configuration(),
+                                                                                std::move(fixture));
+        return source.has_value() ? (*source)->state()
+                                  : privilege::Result<privilege::SeatObservationSeatLockState>{
+                                        std::unexpected{source.error()}};
+    };
+    const auto newline = state_for(std::string{status} + "\n");
+    const auto json_whitespace = state_for(std::string{status} + "\r\n\t");
+    const auto extra_document = state_for(std::string{status} + "\n{} ");
+    return check(newline.has_value() &&
+                     *newline == privilege::SeatObservationSeatLockState::unlocked,
+                 "shell JSON ending in newline is unlocked") &&
+           check(json_whitespace.has_value() &&
+                     *json_whitespace == privilege::SeatObservationSeatLockState::unlocked,
+                 "shell JSON ending in JSON whitespace is unlocked") &&
+           check(extra_document.has_value() &&
+                     *extra_document == privilege::SeatObservationSeatLockState::uncertain,
+                 "shell JSON followed by another document is uncertain");
+}
+
 auto test_invalid_configuration_refuses_before_session_lookup() -> bool {
     auto fixture = std::make_unique<FixtureSystem>();
     const auto source = privilege::SystemSeatLockSource::create_for_testing(
@@ -255,6 +282,7 @@ auto test_uwsm_hyprland_binding_requires_owner_and_exact_unit() -> bool {
 auto main() -> int {
     return test_both_authorities_must_report_unlocked() &&
                    test_any_untrusted_result_is_uncertain() &&
+                   test_shell_status_accepts_trailing_json_whitespace_and_rejects_extra_document() &&
                    test_invalid_configuration_refuses_before_session_lookup() &&
                    test_missing_active_wayland_session_is_uncertain() &&
                    test_uwsm_hyprland_binding_requires_owner_and_exact_unit()

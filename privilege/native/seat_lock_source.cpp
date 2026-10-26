@@ -83,7 +83,11 @@ class JsonCursor final {
 
     [[nodiscard]] auto object_end() noexcept -> bool {
         whitespace();
-        return consume('}') && at_end();
+        if (!consume('}')) {
+            return false;
+        }
+        whitespace();
+        return at_end();
     }
 
     [[nodiscard]] auto separator() noexcept -> bool {
