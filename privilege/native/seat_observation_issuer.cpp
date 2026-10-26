@@ -57,6 +57,12 @@ auto log_boot_issuer_failure(const char *const stage, const Error error) -> void
               << '\n';
 }
 
+auto log_signer_failure(const bool boot_proof, const char *const stage, const Error error) -> void {
+    if (boot_proof) {
+        log_boot_issuer_failure(stage, error);
+    }
+}
+
 using MonotonicClock = std::chrono::steady_clock;
 
 [[nodiscard]] auto valid_broker_identity(const MachineIdentity &identity) noexcept -> bool {
@@ -321,30 +327,22 @@ auto terminate_and_reap(const int child_pidfd, const int child) -> void {
     if (!output.has_value()) {
         terminate_and_reap(child_pidfd, child);
         (void)::close(child_pidfd);
-        if (boot_proof) {
-            log_boot_issuer_failure("helper_io", output.error());
-        }
+        log_signer_failure(boot_proof, "helper_io", output.error());
         return std::unexpected{Error::unavailable};
     }
     if (!status.has_value()) {
         terminate_and_reap(child_pidfd, child);
         (void)::close(child_pidfd);
-        if (boot_proof) {
-            log_boot_issuer_failure("helper_wait", Error::unavailable);
-        }
+        log_signer_failure(boot_proof, "helper_wait", Error::unavailable);
         return std::unexpected{Error::unavailable};
     }
     (void)::close(child_pidfd);
     if (*status != 0) {
-        if (boot_proof) {
-            log_boot_issuer_failure("helper_status", Error::denied);
-        }
+        log_signer_failure(boot_proof, "helper_status", Error::denied);
         return std::unexpected{Error::denied};
     }
     if (output->empty() || output->size() > Limits::maximum_frame_bytes) {
-        if (boot_proof) {
-            log_boot_issuer_failure("helper_response", Error::denied);
-        }
+        log_signer_failure(boot_proof, "helper_response", Error::denied);
         return std::unexpected{Error::denied};
     }
     return output;

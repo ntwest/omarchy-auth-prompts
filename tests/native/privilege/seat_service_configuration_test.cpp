@@ -134,7 +134,7 @@ short_read_and_post_read_mutation_are_refused() -> bool {
                  "startup retains checked expiry") &&
            check(configuration->lock_source.uid == 1000U &&
                      configuration->lock_source.seat == "seat0" &&
-                     configuration->lock_source.omarchy_path == "/usr/share/omarchy/bin/omarchy",
+                     configuration->lock_source.omarchy_path == "/usr/share/omarchy",
                  "startup fixes the local approval seat") &&
            check(configuration->issuer.private_key == "/var/lib/omarchy-privilege/identity/"
                                                       "seat-broker-ed25519" &&

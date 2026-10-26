@@ -226,16 +226,30 @@ class FixtureChallengeVerifier final : public privilege::TargetChallengeRecordVe
                  "boot proof is one-use and freshness expires on target clock");
 }
 
-[[nodiscard]] auto rejects_wrong_held_job_boot_and_expired_preflight() -> bool {
+[[nodiscard]] auto permits_distinct_scope_and_job_ids() -> bool {
+    const FixtureClock clock;
+    FixtureNonceSource nonces;
+    FixtureVerifier verifier;
+    FixtureChallengeVerifier challenge_verifier;
+    auto retained_job = job();
+    retained_job.scope.request_id.value.front() ^= std::byte{1};
+    const auto distinct_ids = privilege::TargetSeatProofState::create_for_testing(
+        challenge(), enrollment(), retained_job, challenge().challenge.broker_boot_identity,
+        std::chrono::seconds{6}, challenge_verifier, verifier, verifier, nonces, clock);
+    auto swapped_job = retained_job;
+    swapped_job.request_id.value.front() ^= std::byte{1};
+    const auto wrong_job = privilege::TargetSeatProofState::create_for_testing(
+        challenge(), enrollment(), swapped_job, challenge().challenge.broker_boot_identity,
+        std::chrono::seconds{6}, challenge_verifier, verifier, verifier, nonces, clock);
+    return check(distinct_ids.has_value() && !wrong_job.has_value(),
+                 "scope identity is distinct while the signed job identity remains exact");
+}
+
+[[nodiscard]] auto rejects_wrong_boot_and_expired_preflight() -> bool {
     FixtureClock clock;
     FixtureNonceSource nonces;
     FixtureVerifier verifier;
     FixtureChallengeVerifier challenge_verifier;
-    auto mismatched_job = job();
-    mismatched_job.scope.request_id.value.front() ^= std::byte{1};
-    const auto wrong_job = privilege::TargetSeatProofState::create_for_testing(
-        challenge(), enrollment(), mismatched_job, challenge().challenge.broker_boot_identity,
-        std::chrono::seconds{6}, challenge_verifier, verifier, verifier, nonces, clock);
     const privilege::BootIdentity wrong_boot{.value = privilege::Bytes(32U, std::byte{7})};
     const auto boot = privilege::TargetSeatProofState::create_for_testing(
         challenge(), enrollment(), job(), wrong_boot, std::chrono::seconds{6}, challenge_verifier,
@@ -244,8 +258,8 @@ class FixtureChallengeVerifier final : public privilege::TargetChallengeRecordVe
     const auto expired = privilege::TargetSeatProofState::create_for_testing(
         challenge(), enrollment(), job(), challenge().challenge.broker_boot_identity,
         std::chrono::seconds{6}, challenge_verifier, verifier, verifier, nonces, clock);
-    return check(!wrong_job.has_value() && !boot.has_value() && !expired.has_value(),
-                 "wrong held scope, target boot, or deadline refuses before proof admission");
+    return check(!boot.has_value() && !expired.has_value(),
+                 "wrong target boot or deadline refuses before proof admission");
 }
 
 [[nodiscard]] auto rejects_tampered_challenge_and_inactive_job() -> bool {
@@ -359,7 +373,8 @@ class FixtureChallengeVerifier final : public privilege::TargetChallengeRecordVe
 
 auto main() -> int {
     return requires_one_proof_before_observation_and_freshness() &&
-                   rejects_wrong_held_job_boot_and_expired_preflight() &&
+                   permits_distinct_scope_and_job_ids() &&
+                   rejects_wrong_boot_and_expired_preflight() &&
                    rejects_tampered_challenge_and_inactive_job() &&
                    delayed_construction_keeps_original_target_deadline() &&
                    retirement_revokes_an_unanswered_boot_proof() &&

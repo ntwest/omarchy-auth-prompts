@@ -33,7 +33,7 @@ constexpr std::string_view reply_name{"maximum_reply_milliseconds"};
 constexpr auto maximum_admission = std::chrono::seconds{2};
 constexpr UserId managed_uid{1000U};
 constexpr char seat_private_key_path[]{"/var/lib/omarchy-privilege/identity/seat-broker-ed25519"};
-constexpr char omarchy_path[]{"/usr/share/omarchy/bin/omarchy"};
+constexpr char omarchy_path[]{"/usr/share/omarchy"};
 constexpr char seat_name[]{"seat0"};
 
 [[nodiscard]] auto is_secure_root_configuration(const struct stat &metadata) -> bool {

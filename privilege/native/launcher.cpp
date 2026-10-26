@@ -1051,10 +1051,10 @@ struct Launcher::Impl final {
     std::map<std::array<std::byte, 16>, std::chrono::steady_clock::time_point> authentication_times;
     std::map<std::array<std::byte, 16>, bool> identity_refusals;
 
-    Impl(AuthorityInstance source_instance, const Route &source_route,
+    Impl(AuthorityInstance source_instance, Route source_route,
          MachineIdentity source_requester_broker, OutcomeStore &source_outcomes,
          std::vector<UserId> administrators, const LauncherOptions source_options)
-        : instance{std::move(source_instance)}, route{source_route},
+        : instance{std::move(source_instance)}, route{std::move(source_route)},
           requester_broker{std::move(source_requester_broker)}, outcomes{source_outcomes},
           options{source_options}, administrator_uids{std::move(administrators)} {}
 

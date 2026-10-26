@@ -30,7 +30,6 @@ namespace {
            job.scope.state == ScopeState::active && job.state == ExecutionState::not_started &&
            challenge.broker_boot_identity.value == target_boot.value &&
            challenge.request_id.value == job.request_id.value &&
-           challenge.request_id.value == job.scope.request_id.value &&
            challenge.route_id.value == job.route_id.value &&
            challenge.route_id.value == job.scope.route_id.value &&
            challenge.route_id.value == enrollment.route.id.value &&
