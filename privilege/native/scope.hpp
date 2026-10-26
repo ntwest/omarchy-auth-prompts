@@ -3,12 +3,15 @@
 #include "types.hpp"
 
 #include <cstddef>
+#include <cstdint>
 #include <optional>
 #include <span>
 #include <utility>
 #include <vector>
 
 namespace omarchy::privilege {
+
+class BrokerStatusServer;
 
 class ReceivedFd final {
   public:
@@ -56,6 +59,29 @@ class KernelPeer final {
     ProcessIdentity process_;
     CgroupIdentity cgroup_identity_;
     std::vector<ReceivedFd> transferred_;
+};
+
+// The broker server creates this only after it owns and listens on the fixed root endpoint.
+// While the witness remains live, scope checks inspect its duplicated listening descriptor instead
+// of connecting back into the single-threaded broker's own accept queue.
+class BrokerListenerWitness final {
+  public:
+    BrokerListenerWitness(const BrokerListenerWitness &) = delete;
+    auto operator=(const BrokerListenerWitness &) -> BrokerListenerWitness & = delete;
+    BrokerListenerWitness(BrokerListenerWitness &&other) noexcept;
+    auto operator=(BrokerListenerWitness &&other) noexcept -> BrokerListenerWitness &;
+    ~BrokerListenerWitness();
+
+  private:
+    BrokerListenerWitness(std::uint64_t registration, ProcessId owner) noexcept;
+    [[nodiscard]] static auto register_owned_listener(int listener)
+        -> Result<BrokerListenerWitness>;
+    auto reset() noexcept -> void;
+
+    std::uint64_t registration_{};
+    ProcessId owner_{};
+
+    friend class BrokerStatusServer;
 };
 
 // A future relay-launch request supplies SSH standard input first and standard output second.

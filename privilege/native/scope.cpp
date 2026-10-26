@@ -126,8 +126,28 @@ struct ScopeRegistry final {
     std::unordered_map<std::string, HeldResources> held;
 };
 
+struct OwnedBrokerListener final {
+    Descriptor listener;
+    dev_t device{};
+    ino_t inode{};
+    ProcessId owner{};
+    UserId owner_uid{};
+    std::uint64_t registration{};
+};
+
+struct BrokerListenerRegistry final {
+    std::mutex mutex;
+    std::optional<OwnedBrokerListener> listener;
+    std::uint64_t next_registration{1U};
+};
+
 [[nodiscard]] auto scope_registry() -> ScopeRegistry & {
     static ScopeRegistry registry;
+    return registry;
+}
+
+[[nodiscard]] auto broker_listener_registry() -> BrokerListenerRegistry & {
+    static BrokerListenerRegistry registry;
     return registry;
 }
 
@@ -252,19 +272,70 @@ template <typename Id>
     return data;
 }
 
-[[nodiscard]] auto broker_available() -> bool {
+[[nodiscard]] auto broker_socket_metadata() -> std::optional<struct stat> {
     auto parent = secure_directory(std::filesystem::path{broker_path}.parent_path(), false);
     if (!parent.has_value()) {
-        return false;
+        return std::nullopt;
     }
     struct stat metadata{};
     if (::fstatat(parent->get(), "broker.sock", &metadata, AT_SYMLINK_NOFOLLOW) != 0 ||
         !S_ISSOCK(metadata.st_mode) || metadata.st_uid != 0 ||
         (metadata.st_mode & 0777U) != 0660U) {
-        return false;
+        return std::nullopt;
     }
     const auto *const wheel = ::getgrnam("wheel");
     if (wheel == nullptr || metadata.st_gid != wheel->gr_gid) {
+        return std::nullopt;
+    }
+    return metadata;
+}
+
+[[nodiscard]] auto fixed_broker_listener(const int listener) -> bool {
+    if (listener < 0) {
+        return false;
+    }
+    int type{};
+    socklen_t type_size{sizeof(type)};
+    int accepting{};
+    socklen_t accepting_size{sizeof(accepting)};
+    sockaddr_un address{};
+    socklen_t address_size{sizeof(address)};
+    return ::getsockopt(listener, SOL_SOCKET, SO_TYPE, &type, &type_size) == 0 &&
+           type_size == sizeof(type) && type == SOCK_SEQPACKET &&
+           ::getsockopt(listener, SOL_SOCKET, SO_ACCEPTCONN, &accepting, &accepting_size) == 0 &&
+           accepting_size == sizeof(accepting) && accepting == 1 &&
+           ::getsockname(
+               listener,
+               // INVARIANT: sockaddr_un begins with sa_family_t and address has full storage.
+               reinterpret_cast<sockaddr *>(&address), &address_size) == 0 &&
+           address.sun_family == AF_UNIX &&
+           std::string_view{address.sun_path}.size() == broker_path.size() &&
+           std::string_view{address.sun_path} == broker_path;
+}
+
+[[nodiscard]] auto owned_broker_available() -> std::optional<bool> {
+    auto &registry = broker_listener_registry();
+    const std::scoped_lock lock{registry.mutex};
+    if (!registry.listener.has_value()) {
+        return std::nullopt;
+    }
+    const OwnedBrokerListener &listener = *registry.listener;
+    if (::geteuid() != 0 || listener.owner_uid != 0U ||
+        listener.owner != static_cast<ProcessId>(::getpid()) ||
+        !fixed_broker_listener(listener.listener.get())) {
+        return false;
+    }
+    const auto metadata = broker_socket_metadata();
+    return metadata.has_value() && metadata->st_dev == listener.device &&
+           metadata->st_ino == listener.inode;
+}
+
+[[nodiscard]] auto broker_available() -> bool {
+    const auto owned = owned_broker_available();
+    if (owned.has_value()) {
+        return *owned;
+    }
+    if (!broker_socket_metadata().has_value()) {
         return false;
     }
     Descriptor const socket{::socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | SOCK_NONBLOCK, 0)};
@@ -906,6 +977,79 @@ enum class RelayDescriptorDirection {
 }
 
 } // namespace
+
+namespace {
+auto unregister_owned_broker_listener(const std::uint64_t registration,
+                                      const ProcessId owner) noexcept -> void {
+    if (registration == 0U || owner != static_cast<ProcessId>(::getpid())) {
+        return;
+    }
+    auto &registry = broker_listener_registry();
+    const std::scoped_lock lock{registry.mutex};
+    if (registry.listener.has_value() && registry.listener->registration == registration &&
+        registry.listener->owner == owner) {
+        registry.listener.reset();
+    }
+}
+} // namespace
+
+BrokerListenerWitness::BrokerListenerWitness(const std::uint64_t registration,
+                                             const ProcessId owner) noexcept
+    : registration_{registration}, owner_{owner} {}
+
+BrokerListenerWitness::BrokerListenerWitness(BrokerListenerWitness &&other) noexcept
+    : registration_{std::exchange(other.registration_, 0U)}, owner_{other.owner_} {}
+
+auto BrokerListenerWitness::operator=(BrokerListenerWitness &&other) noexcept
+    -> BrokerListenerWitness & {
+    if (this != &other) {
+        reset();
+        registration_ = std::exchange(other.registration_, 0U);
+        owner_ = other.owner_;
+    }
+    return *this;
+}
+
+BrokerListenerWitness::~BrokerListenerWitness() { reset(); }
+
+auto BrokerListenerWitness::reset() noexcept -> void {
+    unregister_owned_broker_listener(registration_, owner_);
+    registration_ = 0U;
+}
+
+auto BrokerListenerWitness::register_owned_listener(const int listener)
+    -> Result<BrokerListenerWitness> {
+    if (::geteuid() != 0 || !fixed_broker_listener(listener)) {
+        return std::unexpected{Error::denied};
+    }
+    const auto metadata = broker_socket_metadata();
+    if (!metadata.has_value()) {
+        return std::unexpected{Error::denied};
+    }
+    Descriptor duplicate{::fcntl(listener, F_DUPFD_CLOEXEC, 3)};
+    if (duplicate.get() < 0) {
+        return std::unexpected{Error::unavailable};
+    }
+    const auto owner = static_cast<ProcessId>(::getpid());
+    auto &registry = broker_listener_registry();
+    const std::scoped_lock lock{registry.mutex};
+    if (registry.listener.has_value()) {
+        return std::unexpected{Error::denied};
+    }
+    const std::uint64_t registration = registry.next_registration++;
+    if (registration == 0U) {
+        return std::unexpected{Error::unavailable};
+    }
+    registry.listener.emplace(OwnedBrokerListener{
+        .listener = std::move(duplicate),
+        .device = metadata->st_dev,
+        .inode = metadata->st_ino,
+        .owner = owner,
+        .owner_uid = 0U,
+        .registration = registration,
+    });
+    return BrokerListenerWitness{registration, owner};
+}
 
 ReceivedFd::ReceivedFd(const int descriptor) noexcept : descriptor_{descriptor} {}
 

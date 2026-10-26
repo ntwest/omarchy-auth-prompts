@@ -26,14 +26,17 @@
 #include <expected>
 #include <fcntl.h>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <limits>
 #include <memory>
 #include <openssl/evp.h>
 #include <optional>
+#include <sched.h>
 #include <span>
 #include <string>
 #include <string_view>
+#include <sys/mount.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -720,7 +723,8 @@ class SessionStatusWireRuntime final : public privilege::StatusWireRuntime {
     header->cmsg_level = SOL_SOCKET;
     header->cmsg_type = SCM_RIGHTS;
     header->cmsg_len = CMSG_LEN(descriptors.size() * sizeof(int));
-    // INVARIANT: control reserves exactly the descriptor payload selected by the bounded span.
+    // INVARIANT: control reserves exactly the descriptor payload selected by the
+    // bounded span.
     std::memcpy(CMSG_DATA(header), descriptors.data(), descriptors.size() * sizeof(int));
     return ::sendmsg(client, &message, MSG_NOSIGNAL) == static_cast<ssize_t>(packet.size());
 }
@@ -778,7 +782,8 @@ struct RelayResponse final {
         const std::size_t count = (header->cmsg_len - CMSG_LEN(0U)) / sizeof(int);
         for (std::size_t index{}; index < count; ++index) {
             int descriptor{-1};
-            // INVARIANT: the validated SCM_RIGHTS payload contains count complete int values.
+            // INVARIANT: the validated SCM_RIGHTS payload contains count complete int
+            // values.
             std::memcpy(&descriptor, CMSG_DATA(header) + index * sizeof(int), sizeof(descriptor));
             if (descriptor >= 0) {
                 (void)::close(descriptor);
@@ -797,6 +802,160 @@ struct RelayResponse final {
         .group = ::getegid(),
         .mode = 0660U,
     };
+}
+
+[[nodiscard]] auto write_text_file(const std::filesystem::path &path,
+                                   const std::string_view contents) -> bool {
+    std::ofstream output{path};
+    output << contents;
+    return output.good();
+}
+
+[[nodiscard]] auto enter_root_scope_fixture(const std::filesystem::path &root) -> bool {
+    const unsigned long uid = ::getuid();
+    const unsigned long gid = ::getgid();
+    if (::unshare(CLONE_NEWUSER) != 0 || !write_text_file("/proc/self/setgroups", "deny\n") ||
+        !write_text_file("/proc/self/uid_map", "0 " + std::to_string(uid) + " 1\n") ||
+        !write_text_file("/proc/self/gid_map", "0 " + std::to_string(gid) + " 1\n") ||
+        ::unshare(CLONE_NEWNS) != 0 ||
+        ::mount(nullptr, "/", nullptr, MS_REC | MS_PRIVATE, nullptr) != 0 ||
+        ::mount("tmpfs", root.c_str(), "tmpfs", MS_NOSUID | MS_NODEV, "mode=0755") != 0) {
+        return false;
+    }
+    std::error_code error;
+    const bool directories =
+        std::filesystem::create_directories(root / "etc/omarchy-privilege", error) && !error &&
+        std::filesystem::create_directories(root / "proc", error) && !error &&
+        std::filesystem::create_directories(root / "run/omarchy-privilege-broker", error) &&
+        !error && std::filesystem::create_directories(root / "sys", error) && !error &&
+        std::filesystem::create_directories(root / "var/lib/omarchy-privilege", error) && !error;
+    if (!directories || ::chmod((root / "run/omarchy-privilege-broker").c_str(), 0700U) != 0 ||
+        ::mount("/proc", (root / "proc").c_str(), nullptr, MS_BIND | MS_REC, nullptr) != 0 ||
+        ::mount("/sys", (root / "sys").c_str(), nullptr, MS_BIND | MS_REC, nullptr) != 0 ||
+        ::chroot(root.c_str()) != 0 || ::chdir("/") != 0) {
+        return false;
+    }
+    return write_text_file("/etc/group", "wheel:x:0:\n") &&
+           write_text_file("/etc/nsswitch.conf", "group: files\n") &&
+           write_text_file("/etc/omarchy-privilege/installed", "installed\n") &&
+           write_text_file("/var/lib/omarchy-privilege/mode", "enabled\n") &&
+           ::chmod("/etc/omarchy-privilege/installed", 0644U) == 0 &&
+           ::chmod("/var/lib/omarchy-privilege/mode", 0644U) == 0;
+}
+
+[[nodiscard]] auto classify_repeatedly(const std::size_t count,
+                                       const privilege::ScopeDisposition expected) -> bool {
+    std::array<int, 2> peers{-1, -1};
+    std::array<int, 2> release{-1, -1};
+    if (::socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, peers.data()) != 0 ||
+        ::pipe2(release.data(), O_CLOEXEC) != 0 ||
+        !privilege::KernelPeer::enable_capture(peers[1]).has_value()) {
+        for (const int descriptor : {peers[0], peers[1], release[0], release[1]}) {
+            if (descriptor >= 0) {
+                (void)::close(descriptor);
+            }
+        }
+        return false;
+    }
+    const int child = ::fork();
+    if (child < 0) {
+        for (const int descriptor : {peers[0], peers[1], release[0], release[1]}) {
+            if (descriptor >= 0) {
+                (void)::close(descriptor);
+            }
+        }
+        return false;
+    }
+    if (child == 0) {
+        (void)::close(peers[1]);
+        (void)::close(release[1]);
+        const char message{'P'};
+        char signal{};
+        const bool held = ::send(peers[0], &message, 1U, MSG_NOSIGNAL) == 1 &&
+                          ::read(release[0], &signal, 1U) == 1;
+        (void)::close(peers[0]);
+        (void)::close(release[0]);
+        _exit(held ? 0 : 1);
+    }
+    (void)::close(peers[0]);
+    (void)::close(release[0]);
+    std::array<std::byte, 1> payload{};
+    auto received = privilege::KernelPeer::receive(peers[1], payload);
+    bool classified = received.has_value() && received->second == 1U;
+    if (classified) {
+        const auto peer = std::move(received->first);
+        for (std::size_t index{}; index < count; ++index) {
+            const auto result = privilege::classify_caller(peer);
+            classified = classified && result.has_value() && result->disposition == expected;
+        }
+    }
+    const char signal{'R'};
+    const bool released = ::write(release[1], &signal, 1U) == 1;
+    (void)::close(peers[1]);
+    (void)::close(release[1]);
+    int status{};
+    auto waited = ::waitpid(child, &status, 0);
+    while (waited < 0 && errno == EINTR) {
+        waited = ::waitpid(child, &status, 0);
+    }
+    return classified && released && waited == child && status == 0;
+}
+
+[[nodiscard]] auto owned_listener_witness_prevents_self_probe_backlog() -> bool {
+    const std::filesystem::path root =
+        std::filesystem::current_path() / ("broker-listener-witness-" + std::to_string(::getpid()));
+    std::error_code error;
+    if (!std::filesystem::create_directory(root, error) || error ||
+        !write_text_file(root / ".nobackup", "")) {
+        return false;
+    }
+    const int child = ::fork();
+    if (child < 0) {
+        std::filesystem::remove_all(root, error);
+        return false;
+    }
+    if (child == 0) {
+        if (!enter_root_scope_fixture(root)) {
+            _exit(2);
+        }
+        constexpr std::string_view path{"/run/omarchy-privilege-broker/broker.sock"};
+        const privilege::BrokerSocketEndpoint endpoint{
+            .path = std::filesystem::path{path},
+            .owner = 0U,
+            .group = 0U,
+            .mode = 0660U,
+        };
+        auto created = privilege::BrokerStatusServer::create(endpoint);
+        std::unique_ptr<privilege::BrokerStatusServer> server =
+            created.has_value() ? std::move(*created) : nullptr;
+        const bool repeated =
+            server != nullptr && classify_repeatedly(64U, privilege::ScopeDisposition::local);
+        const int replacement_fd = ::socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+        const sockaddr_un replacement_address = address(endpoint.path);
+        const bool replaced =
+            repeated && ::unlink(endpoint.path.c_str()) == 0 && replacement_fd >= 0 &&
+            ::bind(replacement_fd,
+                   // INVARIANT: replacement_address is initialized.
+                   reinterpret_cast<const sockaddr *>(&replacement_address),
+                   sizeof(replacement_address)) == 0 &&
+            ::chown(endpoint.path.c_str(), 0U, 0U) == 0 &&
+            ::chmod(endpoint.path.c_str(), 0660U) == 0 && ::listen(replacement_fd, 16) == 0 &&
+            classify_repeatedly(1U, privilege::ScopeDisposition::refuse);
+        server.reset();
+        const bool external_listener =
+            replaced && classify_repeatedly(1U, privilege::ScopeDisposition::local);
+        (void)::close(replacement_fd);
+        const bool dead_listener =
+            external_listener && classify_repeatedly(1U, privilege::ScopeDisposition::refuse);
+        _exit(dead_listener ? 0 : 1);
+    }
+    int status{};
+    auto waited = ::waitpid(child, &status, 0);
+    while (waited < 0 && errno == EINTR) {
+        waited = ::waitpid(child, &status, 0);
+    }
+    std::filesystem::remove_all(root, error);
+    return waited == child && status == 0 && !error;
 }
 
 class EnabledStatusRuntimeFixture final {
@@ -1199,7 +1358,8 @@ target_admission_probe_refused_without_root_services(privilege::BrokerStatusServ
             ? std::get_if<privilege::TargetExchangeWireRefusal>(&*active_response)
             : nullptr;
     return check(active_refusal != nullptr && active_refusal->error == privilege::Error::denied,
-                 "target active-result denies without root policy and result signer") &&
+                 "target active-result denies without root policy and result "
+                 "signer") &&
            check((*server)->has_client(), "target exchange remains open before transport loss") &&
            check(clear_client(**server, client), "target exchange is discarded on transport loss");
 }
@@ -1432,7 +1592,8 @@ target_admission_probe_refused_without_root_services(privilege::BrokerStatusServ
         decoded.has_value() ? std::get_if<privilege::RequesterStatusProofWireRefusal>(&*decoded)
                             : nullptr;
     return check(refusal != nullptr && refusal->error == privilege::Error::unsupported_operation,
-                 "unconfigured requester status proof is a typed unsupported refusal") &&
+                 "unconfigured requester status proof is a typed unsupported "
+                 "refusal") &&
            check((*server)->has_client(),
                  "requester status proof refusal preserves the connection");
 }
@@ -1461,7 +1622,8 @@ target_admission_probe_refused_without_root_services(privilege::BrokerStatusServ
             : nullptr;
     if (!check(malformed_refusal != nullptr &&
                    malformed_refusal->error == privilege::Error::invalid_input,
-               "malformed requester status proof has a typed invalid-input refusal") ||
+               "malformed requester status proof has a typed invalid-input "
+               "refusal") ||
         !check((*server)->has_client(),
                "malformed requester status proof preserves the connection") ||
         !check(clear_client(**server, malformed_client),
@@ -1498,9 +1660,10 @@ target_admission_probe_refused_without_root_services(privilege::BrokerStatusServ
             : nullptr;
     return check(descriptor_refusal != nullptr &&
                      descriptor_refusal->error == privilege::Error::invalid_input,
-                 "descriptor requester status proof has a typed invalid-input refusal") &&
-           check((*server)->has_client(),
-                 "descriptor requester status proof refusal preserves the connection");
+                 "descriptor requester status proof has a typed invalid-input "
+                 "refusal") &&
+           check((*server)->has_client(), "descriptor requester status proof "
+                                          "refusal preserves the connection");
 }
 
 [[nodiscard]] auto scoped_relay_requires_exactly_two_descriptors() -> bool {
@@ -1776,8 +1939,8 @@ target_admission_probe_refused_without_root_services(privilege::BrokerStatusServ
     send_read.reset();
     char connected{};
     const char release{'S'};
-    // Race the first send against accept. Waiting until the send completes misses the
-    // credential-capture window that produced PID 0 before the listener fix.
+    // Race the first send against accept. Waiting until the send completes misses
+    // the credential-capture window that produced PID 0 before the listener fix.
     const bool released = ::read(ready_read.get(), &connected, 1U) == 1 && connected == 'C' &&
                           ::write(send_write.get(), &release, 1U) == 1;
     const bool accepted = released && server.accept_client_for(std::chrono::seconds{1}).has_value();
@@ -2174,7 +2337,8 @@ target_admission_probe_refused_without_root_services(privilege::BrokerStatusServ
                      !*boot_binding_denied && profile_binding_denied.has_value() &&
                      !*profile_binding_denied && generation_binding_denied.has_value() &&
                      !*generation_binding_denied && empty_denied.has_value() && !*empty_denied,
-                 "a captured reviewed profile admits only its exact generic execution mapping");
+                 "a captured reviewed profile admits only its exact generic "
+                 "execution mapping");
 }
 
 } // namespace
@@ -2198,6 +2362,7 @@ auto main() -> int {
         absent_capture_is_refused() && forged_credentials_are_rejected_by_kernel() &&
         preexisting_target_is_refused() && writable_socket_parent_is_refused() &&
         bound_socket_is_removed_for_restart() && post_bind_failure_removes_socket() &&
+        owned_listener_witness_prevents_self_probe_backlog() &&
         silent_client_cannot_block_next_accept() && delayed_first_packet_is_served() &&
         concurrent_first_packet_keeps_sender_identity() &&
         empty_probe_does_not_delay_next_client() && clean_disconnect_is_discarded() &&

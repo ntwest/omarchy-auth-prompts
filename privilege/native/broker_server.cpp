@@ -46,6 +46,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <sys/poll.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -64,6 +65,10 @@ using BrokerStatusRuntime = StatusWireRuntime;
 #else
 using BrokerStatusRuntime = StatusRuntime;
 #endif
+
+constexpr std::string_view root_broker_socket_path{
+    "/run/omarchy-privilege-broker/broker.sock",
+};
 
 // This adapter has no transport input. It reloads the root-owned policy for every operation, so
 // a policy change between the service's admission check and signature verification refuses.
@@ -390,8 +395,10 @@ class BoundSocketPath final {
 } // namespace
 
 struct BrokerStatusServer::Impl final {
-    Impl(Descriptor source_listener, BoundSocketPath source_socket)
-        : socket{std::move(source_socket)}, listener{std::move(source_listener)} {}
+    Impl(Descriptor source_listener, BoundSocketPath source_socket,
+         std::optional<BrokerListenerWitness> source_witness)
+        : socket{std::move(source_socket)}, listener{std::move(source_listener)},
+          listener_witness{std::move(source_witness)} {}
 
     [[nodiscard]] auto bindings() const -> Result<std::vector<BrokerLauncherBinding>> {
         if (policy == nullptr || launchers.size() != policy->routes().size()) {
@@ -1435,6 +1442,8 @@ struct BrokerStatusServer::Impl final {
     bool scopes_closed{};
     std::filesystem::path policy_path;
     std::filesystem::path target_challenge_signing_key;
+    // Destroy this before listener and socket so the scope registry cannot retain a dead server.
+    std::optional<BrokerListenerWitness> listener_witness;
 };
 
 BrokerStatusServer::BrokerStatusServer(std::unique_ptr<Impl> impl) : impl_{std::move(impl)} {}
@@ -1478,7 +1487,16 @@ auto BrokerStatusServer::create(const BrokerSocketEndpoint &endpoint)
         (bound.st_mode & 0777U) != endpoint.mode || ::listen(listener.get(), 16) != 0) {
         return std::unexpected{Error::denied};
     }
-    auto impl = std::make_unique<Impl>(std::move(listener), std::move(socket_path));
+    std::optional<BrokerListenerWitness> witness;
+    if (endpoint.path == root_broker_socket_path) {
+        auto registered = BrokerListenerWitness::register_owned_listener(listener.get());
+        if (!registered.has_value()) {
+            return std::unexpected{registered.error()};
+        }
+        witness.emplace(std::move(*registered));
+    }
+    auto impl =
+        std::make_unique<Impl>(std::move(listener), std::move(socket_path), std::move(witness));
     return std::make_unique<BrokerStatusServer>(std::move(impl));
 }
 
