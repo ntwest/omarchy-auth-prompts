@@ -252,6 +252,20 @@ if(BUILD_TESTING)
     target_compile_features(omarchy_privilege_seat_observation_verifier_test_harness PUBLIC cxx_std_23)
     set_target_properties(omarchy_privilege_seat_observation_verifier_test_harness PROPERTIES
         CXX_EXTENSIONS OFF)
+
+    add_library(omarchy_privilege_seat_challenge_verifier_test_harness
+        "${CMAKE_CURRENT_SOURCE_DIR}/seat_challenge_verifier.cpp"
+    )
+    target_compile_definitions(omarchy_privilege_seat_challenge_verifier_test_harness
+        PUBLIC OMARCHY_PRIVILEGE_SEAT_CHALLENGE_VERIFIER_TEST_ACCESS=1)
+    target_link_libraries(omarchy_privilege_seat_challenge_verifier_test_harness PUBLIC
+        omarchy::privilege_seat_observation_signer omarchy::privilege_seat_boot_proof
+        omarchy::privilege_protocol)
+    target_include_directories(omarchy_privilege_seat_challenge_verifier_test_harness PUBLIC
+        "${CMAKE_CURRENT_SOURCE_DIR}")
+    target_compile_features(omarchy_privilege_seat_challenge_verifier_test_harness PUBLIC cxx_std_23)
+    set_target_properties(omarchy_privilege_seat_challenge_verifier_test_harness PROPERTIES
+        CXX_EXTENSIONS OFF)
 endif()
 
 add_library(omarchy_privilege_seat_runtime_sources
@@ -868,7 +882,7 @@ add_executable(privilege_seat_challenge_verifier_test
     "${CMAKE_CURRENT_SOURCE_DIR}/../../tests/native/privilege/seat_challenge_verifier_test.cpp"
 )
 target_link_libraries(privilege_seat_challenge_verifier_test PRIVATE
-    omarchy::privilege_seat_challenge_verifier)
+    omarchy_privilege_seat_challenge_verifier_test_harness)
 set_target_properties(privilege_seat_challenge_verifier_test PROPERTIES CXX_EXTENSIONS OFF)
 
 add_executable(privilege_seat_lock_source_test
@@ -1152,6 +1166,11 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
             -Wnon-virtual-dtor -Woverloaded-virtual -Wnull-dereference -Wdouble-promotion
             -Wformat=2 -Wcast-align
         )
+        target_compile_options(omarchy_privilege_seat_challenge_verifier_test_harness PRIVATE
+            -Wall -Wextra -Wpedantic -Wconversion -Wsign-conversion -Wshadow -Wold-style-cast
+            -Wnon-virtual-dtor -Woverloaded-virtual -Wnull-dereference -Wdouble-promotion
+            -Wformat=2 -Wcast-align
+        )
         target_compile_options(omarchy_privilege_broker_server_test_harness PRIVATE
             -Wall -Wextra -Wpedantic -Wconversion -Wsign-conversion -Wshadow -Wold-style-cast
             -Wnon-virtual-dtor -Woverloaded-virtual -Wnull-dereference -Wdouble-promotion
@@ -1182,6 +1201,9 @@ if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
     endforeach()
     if(BUILD_TESTING)
         target_compile_options(omarchy_privilege_seat_observation_verifier_test_harness PRIVATE
+            -Wimplicit-fallthrough
+        )
+        target_compile_options(omarchy_privilege_seat_challenge_verifier_test_harness PRIVATE
             -Wimplicit-fallthrough
         )
         target_compile_options(omarchy_privilege_broker_server_test_harness PRIVATE

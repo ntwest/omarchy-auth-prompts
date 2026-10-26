@@ -76,4 +76,12 @@ class RootSeatObservationChallengeVerifier final : public SeatObservationChallen
     std::unique_ptr<TargetChallengeRecordVerifier> record_verifier_;
 };
 
+#if defined(OMARCHY_PRIVILEGE_SEAT_CHALLENGE_VERIFIER_TEST_ACCESS)
+// This test-only seam proves a normal helper reservation does not make the launcher multithreaded.
+[[nodiscard]] auto seat_challenge_reaper_reservation_is_threadless_for_test() -> bool;
+[[nodiscard]] auto seat_challenge_reaper_adoption_starts_worker_for_test(int child) -> bool;
+[[nodiscard]] auto seat_challenge_reaper_worker_start_failure_retains_child_for_test(int child)
+    -> bool;
+#endif
+
 } // namespace omarchy::privilege

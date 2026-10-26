@@ -13,6 +13,7 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <expected>
 #include <fcntl.h>
 #include <filesystem>
@@ -30,6 +31,7 @@
 #include <sys/syscall.h>
 #include <sys/types.h>
 #include <sys/wait.h>
+#include <system_error>
 #include <thread>
 #include <unistd.h>
 #include <utility>
@@ -70,9 +72,10 @@ class HelperReaper final {
             }
         }
 
-        auto hand_off(const ProcessId child) noexcept -> void {
-            owner_.adopt_reserved(child);
+        [[nodiscard]] auto hand_off(const ProcessId child) noexcept -> bool {
+            const bool adopted = owner_.adopt_reserved(child);
             active_ = false;
+            return adopted;
         }
 
         // std::optional performs in-place construction after HelperReaper has reserved capacity.
@@ -88,22 +91,41 @@ class HelperReaper final {
     HelperReaper(HelperReaper &&) = delete;
     auto operator=(HelperReaper &&) -> HelperReaper & = delete;
 
-    HelperReaper() : worker_{[this](const std::stop_token &stop) { reap(stop); }} {}
+    HelperReaper() = default;
     ~HelperReaper() {
         // The worker performs only WNOHANG waits. Waking it before jthread joins keeps static
         // destruction bounded even when a child remains uninterruptible until process exit.
-        worker_.request_stop();
-        wake_.notify_all();
+        if (worker_.joinable()) {
+            worker_.request_stop();
+            wake_.notify_all();
+        }
     }
 
     [[nodiscard]] auto reserve() -> std::optional<Reservation> {
         const std::scoped_lock lock{mutex_};
-        if (reservations_ + child_count_ >= maximum_reaped_helpers) {
+        if (reaper_start_unavailable_ || reservations_ + child_count_ >= maximum_reaped_helpers) {
             return std::nullopt;
         }
         ++reservations_;
         return std::optional<Reservation>{std::in_place, *this};
     }
+
+#if defined(OMARCHY_PRIVILEGE_SEAT_CHALLENGE_VERIFIER_TEST_ACCESS)
+    [[nodiscard]] auto worker_running_for_test() const noexcept -> bool {
+        return worker_.joinable();
+    }
+
+    auto fail_next_worker_start_for_test() noexcept -> void {
+        const std::scoped_lock lock{mutex_};
+        fail_next_worker_start_ = true;
+    }
+
+    [[nodiscard]] auto
+    retains_child_and_blocks_reservations_for_test(const ProcessId child) const noexcept -> bool {
+        return reaper_start_unavailable_ && child_count_ == 1U && children_.front() == child &&
+               reservations_ == 0U;
+    }
+#endif
 
   private:
     auto release_reservation() noexcept -> void {
@@ -111,12 +133,34 @@ class HelperReaper final {
         --reservations_;
     }
 
-    auto adopt_reserved(const ProcessId child) noexcept -> void {
-        const std::scoped_lock lock{mutex_};
+    [[nodiscard]] auto start_worker() -> std::jthread {
+#if defined(OMARCHY_PRIVILEGE_SEAT_CHALLENGE_VERIFIER_TEST_ACCESS)
+        if (fail_next_worker_start_) {
+            fail_next_worker_start_ = false;
+            throw std::system_error{
+                std::make_error_code(std::errc::resource_unavailable_try_again)};
+        }
+#endif
+        return std::jthread{[this](const std::stop_token &stop) { reap(stop); }};
+    }
+
+    [[nodiscard]] auto adopt_reserved(const ProcessId child) noexcept -> bool {
+        std::unique_lock lock{mutex_};
         --reservations_;
         children_[child_count_] = child;
         ++child_count_;
+        if (!worker_.joinable()) {
+            try {
+                worker_ = start_worker();
+            } catch (const std::exception &) {
+                // The caller killed this helper before handoff. Retain ownership and refuse
+                // every later helper reservation rather than leaving an unreaped child behind.
+                reaper_start_unavailable_ = true;
+                return false;
+            }
+        }
         wake_.notify_one();
+        return true;
     }
 
     auto reap(const std::stop_token &stop) -> void {
@@ -150,6 +194,10 @@ class HelperReaper final {
     std::size_t child_count_{};
     std::size_t reservations_{};
     std::jthread worker_;
+    bool reaper_start_unavailable_{};
+#if defined(OMARCHY_PRIVILEGE_SEAT_CHALLENGE_VERIFIER_TEST_ACCESS)
+    bool fail_next_worker_start_{};
+#endif
 };
 
 [[nodiscard]] auto helper_reaper() -> HelperReaper & {
@@ -370,7 +418,7 @@ auto terminate_and_reap(const ProcessId child, HelperReaper::Reservation &reserv
     if (!wait_for_child(child, MonotonicClock::now() + cleanup_timeout).has_value()) {
         // A failed kill can leave an uninterruptible child alive. The single bounded reaper keeps
         // ownership for an eventual waitpid without making this privileged request block.
-        reservation.hand_off(child);
+        (void)reservation.hand_off(child);
     }
 }
 
@@ -512,6 +560,32 @@ class FixedTargetChallengeRecordVerifier final : public TargetChallengeRecordVer
 };
 
 } // namespace
+
+#if defined(OMARCHY_PRIVILEGE_SEAT_CHALLENGE_VERIFIER_TEST_ACCESS)
+auto seat_challenge_reaper_reservation_is_threadless_for_test() -> bool {
+    const auto reservation = helper_reaper().reserve();
+    return reservation.has_value() && !helper_reaper().worker_running_for_test();
+}
+
+auto seat_challenge_reaper_adoption_starts_worker_for_test(const int child) -> bool {
+    auto reservation = helper_reaper().reserve();
+    if (!reservation.has_value()) {
+        return false;
+    }
+    return reservation->hand_off(child) && helper_reaper().worker_running_for_test();
+}
+
+auto seat_challenge_reaper_worker_start_failure_retains_child_for_test(const int child) -> bool {
+    auto reservation = helper_reaper().reserve();
+    if (!reservation.has_value()) {
+        return false;
+    }
+    helper_reaper().fail_next_worker_start_for_test();
+    return !reservation->hand_off(child) && !helper_reaper().worker_running_for_test() &&
+           helper_reaper().retains_child_and_blocks_reservations_for_test(child) &&
+           !helper_reaper().reserve().has_value();
+}
+#endif
 
 auto verify_target_challenge_record_root_owned(const MachineIdentity &target_broker,
                                                const ByteView record, const ByteView signature)

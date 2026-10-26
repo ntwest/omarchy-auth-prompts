@@ -68,6 +68,7 @@ auto text_of(const Bytes &bytes) -> std::string;
 auto one_thread_only() -> bool;
 auto components(const std::string &path) -> std::vector<std::string>;
 auto read_exact(int descriptor, void *bytes, std::size_t remaining) -> bool;
+auto identity_bytes(const struct stat &metadata) -> Bytes;
 
 class Descriptor final {
   public:
@@ -167,6 +168,10 @@ auto precommit_sources_live(const JobRecord &record, const LauncherOptions &opti
 
 auto report_launcher_commit_stage(const char *const stage, const Error error) -> void {
     std::cerr << "launcher commit stage=" << stage << " error=" << static_cast<int>(error) << '\n';
+}
+
+auto report_launcher_start_stage(const char *const stage, const int error_number) -> void {
+    std::cerr << "launcher start stage=" << stage << " errno=" << error_number << '\n';
 }
 
 auto process_start(const ProcessId pid) -> ProcessStartIdentity {
@@ -362,10 +367,21 @@ auto read_exact(const int descriptor, void *bytes, std::size_t remaining) -> boo
 
 auto open_maintenance_lease() -> Descriptor {
     Descriptor lease{::open(authentication_lock_path, O_RDWR | O_CLOEXEC | O_NOFOLLOW)};
+    if (!lease.valid()) {
+        report_launcher_start_stage("maintenance_lease_open", errno);
+        return {};
+    }
     struct stat metadata{};
-    if (!lease.valid() || ::fstat(lease.get(), &metadata) != 0 || !S_ISREG(metadata.st_mode) ||
-        metadata.st_uid != 0 || (metadata.st_mode & 0077U) != 0U ||
-        ::flock(lease.get(), LOCK_SH | LOCK_NB) != 0) {
+    if (::fstat(lease.get(), &metadata) != 0) {
+        report_launcher_start_stage("maintenance_lease_fstat", errno);
+        return {};
+    }
+    if (!S_ISREG(metadata.st_mode) || metadata.st_uid != 0 || (metadata.st_mode & 0077U) != 0U) {
+        report_launcher_start_stage("maintenance_lease_metadata", 0);
+        return {};
+    }
+    if (::flock(lease.get(), LOCK_SH | LOCK_NB) != 0) {
+        report_launcher_start_stage("maintenance_lease_flock", errno);
         return {};
     }
     return lease;
@@ -457,10 +473,32 @@ auto run_pkexec_child(const int barrier, const int turn, const int lease,
 
 auto run_owned_parent(const int status_channel, const int barrier, const int turn, const int lease,
                       char *const *const arguments) -> void {
-    if (!close_except_four(status_channel, barrier, turn, lease) ||
-        ::prctl(PR_SET_PDEATHSIG, forced_termination_signal) != 0 || ::setsid() < 0 ||
-        ::setgroups(0U, nullptr) != 0 || ::setgid(managed_requester_uid) != 0 ||
-        ::setuid(managed_requester_uid) != 0 || ::prctl(PR_SET_DUMPABLE, 0) != 0) {
+    if (!close_except_four(status_channel, barrier, turn, lease)) {
+        report_launcher_start_stage("owned_parent_close", errno);
+        _exit(127);
+    }
+    if (::prctl(PR_SET_PDEATHSIG, forced_termination_signal) != 0) {
+        report_launcher_start_stage("owned_parent_pdeathsig", errno);
+        _exit(127);
+    }
+    if (::setsid() < 0) {
+        report_launcher_start_stage("owned_parent_setsid", errno);
+        _exit(127);
+    }
+    if (::setgroups(0U, nullptr) != 0) {
+        report_launcher_start_stage("owned_parent_setgroups", errno);
+        _exit(127);
+    }
+    if (::setgid(managed_requester_uid) != 0) {
+        report_launcher_start_stage("owned_parent_setgid", errno);
+        _exit(127);
+    }
+    if (::setuid(managed_requester_uid) != 0) {
+        report_launcher_start_stage("owned_parent_setuid", errno);
+        _exit(127);
+    }
+    if (::prctl(PR_SET_DUMPABLE, 0) != 0) {
+        report_launcher_start_stage("owned_parent_dumpable", errno);
         _exit(127);
     }
     const auto child = ::fork();
@@ -472,10 +510,12 @@ auto run_owned_parent(const int status_channel, const int barrier, const int tur
     (void)::close(turn);
     (void)::close(lease);
     if (child <= 0 || child > INT32_MAX) {
+        report_launcher_start_stage("owned_child_fork", child < 0 ? errno : 0);
         _exit(127);
     }
     const auto child_pid = static_cast<ProcessId>(child);
     if (!write_exact(status_channel, &child_pid, sizeof(child_pid))) {
+        report_launcher_start_stage("owned_child_pid_send", errno);
         (void)::syscall(SYS_kill, child, forced_termination_signal);
         _exit(127);
     }
@@ -510,30 +550,53 @@ auto start_held_pair(JobRecord &record) -> bool {
     std::vector<std::string> words;
     std::vector<char *> arguments;
     if (!build_pkexec_arguments(record.invocation, words, arguments)) {
+        report_launcher_start_stage("arguments", 0);
         return false;
     }
     Descriptor lease = open_maintenance_lease();
-    if (!lease.valid() || !record.authentication_turn.valid()) {
+    if (!lease.valid()) {
+        return false;
+    }
+    if (!record.authentication_turn.valid()) {
+        report_launcher_start_stage("authentication_turn", 0);
         return false;
     }
     std::array<int, 2> barrier{};
     std::array<int, 2> status{};
     if (::pipe2(barrier.data(), O_CLOEXEC) != 0) {
+        report_launcher_start_stage("barrier_pipe", errno);
         return false;
     }
     Descriptor barrier_read{barrier[0]};
     Descriptor barrier_write{barrier[1]};
     if (::pipe2(status.data(), O_CLOEXEC) != 0) {
+        report_launcher_start_stage("status_pipe", errno);
         return false;
     }
     Descriptor status_read{status[0]};
     Descriptor status_write{status[1]};
     Descriptor child_status{::fcntl(status_write.get(), F_DUPFD_CLOEXEC, 10)};
+    if (!child_status.valid()) {
+        report_launcher_start_stage("status_duplicate", errno);
+        return false;
+    }
     Descriptor child_barrier{::fcntl(barrier_read.get(), F_DUPFD_CLOEXEC, 10)};
+    if (!child_barrier.valid()) {
+        report_launcher_start_stage("barrier_duplicate", errno);
+        return false;
+    }
     Descriptor child_turn{::fcntl(record.authentication_turn.get(), F_DUPFD_CLOEXEC, 10)};
+    if (!child_turn.valid()) {
+        report_launcher_start_stage("turn_duplicate", errno);
+        return false;
+    }
     Descriptor child_lease{::fcntl(lease.get(), F_DUPFD_CLOEXEC, 10)};
-    if (!child_status.valid() || !child_barrier.valid() || !child_turn.valid() ||
-        !child_lease.valid() || !one_thread_only()) {
+    if (!child_lease.valid()) {
+        report_launcher_start_stage("lease_duplicate", errno);
+        return false;
+    }
+    if (!one_thread_only()) {
+        report_launcher_start_stage("thread_count", 0);
         return false;
     }
     const auto parent = ::fork();
@@ -550,6 +613,7 @@ auto start_held_pair(JobRecord &record) -> bool {
     lease.reset();
     record.authentication_turn.reset();
     if (parent <= 0 || parent > INT32_MAX) {
+        report_launcher_start_stage("parent_fork", parent < 0 ? errno : 0);
         return false;
     }
     record.parent = {
@@ -558,9 +622,24 @@ auto start_held_pair(JobRecord &record) -> bool {
         .start_identity = process_start(static_cast<ProcessId>(parent)),
     };
     record.parent_pidfd = open_pidfd(record.parent.pid);
+    if (!record.parent_pidfd.valid()) {
+        report_launcher_start_stage("parent_pidfd", errno);
+        return false;
+    }
+    if (record.parent.start_identity == 0U) {
+        report_launcher_start_stage("parent_start_identity", 0);
+        kill_pidfd(record.parent_pidfd.get());
+        return false;
+    }
     ProcessId child{};
-    if (record.parent.start_identity == 0U || !record.parent_pidfd.valid() ||
-        !read_exact(status_read.get(), &child, sizeof(child)) || child <= 0) {
+    errno = 0;
+    if (!read_exact(status_read.get(), &child, sizeof(child))) {
+        report_launcher_start_stage("child_pid_receive", errno);
+        kill_pidfd(record.parent_pidfd.get());
+        return false;
+    }
+    if (child <= 0) {
+        report_launcher_start_stage("child_pid_value", 0);
         kill_pidfd(record.parent_pidfd.get());
         return false;
     }
@@ -570,14 +649,60 @@ auto start_held_pair(JobRecord &record) -> bool {
         .start_identity = process_start(child),
     };
     record.child_pidfd = open_pidfd(child);
-    if (record.child.start_identity == 0U || !record.child_pidfd.valid() ||
-        !pidfd_alive(record.child_pidfd.get()) || !make_nonblocking(status_read.get())) {
+    if (!record.child_pidfd.valid()) {
+        report_launcher_start_stage("child_pidfd", errno);
+        kill_pidfd(record.parent_pidfd.get());
+        return false;
+    }
+    if (record.child.start_identity == 0U) {
+        report_launcher_start_stage("child_start_identity", 0);
+        kill_pidfd(record.parent_pidfd.get());
+        kill_pidfd(record.child_pidfd.get());
+        return false;
+    }
+    errno = 0;
+    if (!pidfd_alive(record.child_pidfd.get())) {
+        report_launcher_start_stage("child_liveness", errno);
+        kill_pidfd(record.parent_pidfd.get());
+        kill_pidfd(record.child_pidfd.get());
+        return false;
+    }
+    errno = 0;
+    if (!make_nonblocking(status_read.get())) {
+        report_launcher_start_stage("status_nonblocking", errno);
         kill_pidfd(record.parent_pidfd.get());
         kill_pidfd(record.child_pidfd.get());
         return false;
     }
     record.start_barrier = std::move(barrier_write);
     record.status_channel = std::move(status_read);
+    return true;
+}
+
+auto executable_and_held_pair_ready(JobRecord &record) -> bool {
+    const auto measured =
+        measure_executable_identity(record.invocation.executable.path, managed_requester_uid);
+    if (!measured.has_value()) {
+        report_launcher_commit_stage("executable_measure", measured.error());
+        return false;
+    }
+    if (measured->file_identity != record.invocation.executable.file_identity) {
+        report_launcher_commit_stage("executable_identity", Error::denied);
+        return false;
+    }
+    struct stat pinned{};
+    if (::fstat(record.executable.get(), &pinned) != 0) {
+        report_launcher_start_stage("pinned_executable_fstat", errno);
+        return false;
+    }
+    if (identity_bytes(pinned) != measured->file_identity) {
+        report_launcher_commit_stage("pinned_executable_identity", Error::denied);
+        return false;
+    }
+    if (!start_held_pair(record)) {
+        report_launcher_commit_stage("held_pair_start", Error::denied);
+        return false;
+    }
     return true;
 }
 
@@ -1493,14 +1618,7 @@ auto Launcher::begin_commit(OwnedJob &job, const ApprovalReceipt &receipt,
             impl_->jobs.erase(found);
             return refused;
         }
-        auto measured =
-            measure_executable_identity(record->invocation.executable.path, managed_requester_uid);
-        struct stat pinned{};
-        if (!measured.has_value() ||
-            measured->file_identity != record->invocation.executable.file_identity ||
-            ::fstat(record->executable.get(), &pinned) != 0 ||
-            identity_bytes(pinned) != measured->file_identity || !start_held_pair(*record)) {
-            report_launcher_commit_stage("executable_or_held_pair", Error::denied);
+        if (!executable_and_held_pair_ready(*record)) {
             const auto refused = refuse_precommit(impl_->outcomes, job.request_id, Error::denied);
             impl_->jobs.erase(found);
             return refused;

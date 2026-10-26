@@ -7,12 +7,15 @@
 #include "types.hpp"
 
 #include <array>
+#include <cerrno>
 #include <chrono>
 #include <cstddef>
 #include <expected>
 #include <iostream>
 #include <memory>
 #include <string_view>
+#include <sys/wait.h>
+#include <unistd.h>
 #include <utility>
 
 namespace privilege = omarchy::privilege;
@@ -340,6 +343,51 @@ auto test_root_configuration_requires_canonical_broker_keys_and_target_boot_iden
            check(!nul_route_seat_result.has_value(), "route seat containing NUL refuses");
 }
 
+auto test_helper_reaper_defers_worker_until_an_unreaped_helper_is_adopted() -> bool {
+    const bool reserved_without_worker =
+        privilege::seat_challenge_reaper_reservation_is_threadless_for_test();
+    const auto child = ::fork();
+    if (child == 0) {
+        _exit(0);
+    }
+    if (child < 0) {
+        return false;
+    }
+    const bool worker_after_adoption =
+        privilege::seat_challenge_reaper_adoption_starts_worker_for_test(child);
+    int status{};
+    const auto waited = ::waitpid(child, &status, 0);
+    return check(reserved_without_worker,
+                 "normal helper reservation does not start a persistent worker") &&
+           check(worker_after_adoption, "unreaped helper adoption starts the bounded worker") &&
+           check(waited == child || (waited < 0 && errno == ECHILD),
+                 "adopted helper remains owned by either reaper or test");
+}
+
+auto test_helper_reaper_worker_start_failure_retains_the_owned_child_and_blocks_new_helpers()
+    -> bool {
+    const auto test_process = ::fork();
+    if (test_process == 0) {
+        const auto helper = ::fork();
+        if (helper == 0) {
+            _exit(0);
+        }
+        if (helper < 0) {
+            _exit(1);
+        }
+        _exit(privilege::seat_challenge_reaper_worker_start_failure_retains_child_for_test(helper)
+                  ? 0
+                  : 1);
+    }
+    if (test_process < 0) {
+        return false;
+    }
+    int status{};
+    const auto waited = ::waitpid(test_process, &status, 0);
+    return check(waited == test_process && WIFEXITED(status) && WEXITSTATUS(status) == 0,
+                 "worker-start failure retains its helper and blocks later helper reservations");
+}
+
 } // namespace
 
 auto main() -> int {
@@ -347,7 +395,9 @@ auto main() -> int {
                    test_boot_preflight_derives_only_verified_challenge_bindings() &&
                    test_mismatches_refuse_before_or_after_helper_verification() &&
                    test_root_configuration_requires_a_nonzero_seat_boot_identity() &&
-                   test_root_configuration_requires_canonical_broker_keys_and_target_boot_identity()
+                   test_root_configuration_requires_canonical_broker_keys_and_target_boot_identity() &&
+                   test_helper_reaper_worker_start_failure_retains_the_owned_child_and_blocks_new_helpers() &&
+                   test_helper_reaper_defers_worker_until_an_unreaped_helper_is_adopted()
                ? 0
                : 1;
 }
