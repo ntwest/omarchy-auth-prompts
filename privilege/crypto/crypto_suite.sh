@@ -42,14 +42,82 @@ run_proof_check proof_provider_manifest_accepted \
 
 "$root/privilege/crypto/build.sh" --mode production --source "$source" --output "$production_output"
 "$production_output/privilege-verify" --capabilities | grep -Fx '{"version":1,"proof_provider":false,"offline_verify":true}'
-PYTHONPATH="$root/lib:$root/tests" python3 - "$root/production-frame" <<'PY'
+PYTHONPATH="$root/lib" python3 - "$root/production-frame" <<'PY'
 from pathlib import Path
 import sys
-from privilege_protocol import BrokerPurpose
-from test_privilege_crypto import _challenge_frame
+from privilege_protocol import ApprovalRecord, encode_approval_record
 
-Path(sys.argv[1]).write_bytes(_challenge_frame(BrokerPurpose.APPROVAL))
+Path(sys.argv[1]).write_bytes(
+    encode_approval_record(
+        ApprovalRecord(
+            protocol_version=1,
+            request_id=bytes(range(16)),
+            route_id=bytes(range(16, 32)),
+            nonce=bytes(range(32)),
+            selected_key=b"SHA256:selected",
+            challenge_digest=bytes(range(32, 64)),
+        )
+    )
+)
 PY
+provider_fixture=$(mktemp -d "$root/production-provider.XXXXXXXX")
+touch "$provider_fixture/.nobackup"
+trap 'rm -rf -- "$provider_fixture"' EXIT
+cat >"$provider_fixture/ssh-sk-helper" <<'PY'
+#!/usr/bin/env python3
+import os
+from pathlib import Path
+import struct
+import sys
+
+
+def read_exact(count: int) -> bytes:
+    chunks: list[bytes] = []
+    remaining = count
+    while remaining:
+        chunk = sys.stdin.buffer.read(remaining)
+        if not chunk:
+            raise ValueError("truncated helper request")
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    return b"".join(chunks)
+
+
+def read_string() -> bytes:
+    length = struct.unpack("!I", read_exact(4))[0]
+    return read_exact(length)
+
+
+try:
+    if struct.unpack("!I", read_exact(4))[0] < 10:
+        raise ValueError("short helper request")
+    read_exact(10)
+    read_string()
+    Path(os.environ["PROVIDER_RESULT"]).write_bytes(read_string())
+except (KeyError, ValueError, struct.error):
+    raise SystemExit(64)
+PY
+chmod 700 "$provider_fixture/ssh-sk-helper"
+SSH_SK_HELPER="$output/source/ssh-sk-helper" "$output/source/ssh-keygen" -q -t ed25519-sk \
+    -w "$output/source/regress/misc/sk-dummy/sk-dummy.so" -O verify-required \
+    -O application=ssh:ntw -N '' -f "$provider_fixture/approval"
+printf A >"$provider_fixture/admission"
+printf 1234 >"$provider_fixture/pin"
+exec 3<"$provider_fixture/admission"
+exec 4<"$provider_fixture/pin"
+if PROVIDER_RESULT="$provider_fixture/provider" SSH_SK_HELPER="$provider_fixture/ssh-sk-helper" \
+    "$production_output/privilege-sign" --purpose approval --handle "$provider_fixture/approval" \
+    --provider builtin --admission-fd 3 --pin-fd 4 <"$root/production-frame"; then
+    printf 'production helper unexpectedly signed with the probe helper\n' >&2
+    exit 65
+fi
+if [[ $(<"$provider_fixture/provider") != internal ]]; then
+    printf 'production helper did not send the internal provider\n' >&2
+    exit 65
+fi
+exec 3>&-
+exec 4>&-
+printf 'OMARCHY_PRIVILEGE_LAB production_builtin_provider_is_internal passed\n'
 exec 3<<<'A'
 exec 4<<<'1234'
 if "$production_output/privilege-sign" --purpose approval --handle /nonexistent --provider /tmp/sk-dummy.so --admission-fd 3 --pin-fd 4 <"$root/production-frame"; then

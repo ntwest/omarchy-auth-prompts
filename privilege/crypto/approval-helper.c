@@ -424,6 +424,7 @@ static int sign_approval(const char *name, const char *key, const char *requeste
 	provider = requested;
 #else
 	if (strcmp(requested, "builtin")) goto done;
+	provider = "internal";
 #endif
 	if (consume_admission(admission) || read_pin(pin_fd, &pin)) goto done;
 	result = sign_message(key, provider, pin, frame, frame_len, purpose, 1);
