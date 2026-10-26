@@ -1,17 +1,20 @@
 ---
-kind: handoff
-status: "active"
-created: "2026-10-25"
+kind: archive
+status: retired
 created_at: "2026-10-25T10:48:39Z"
 owner: "ntw"
 branch: "ssh-seat-signing-design"
 scope: "remote-privilege-approval"
 worktree: "/mnt/work/worktrees/omarchy-auth-prompts/ssh-seat-signing-design"
 base_commit: "3c53d6e9fb45ae9ea589a31121773a3969100796"
-supersedes: ""
 handoff_reason: "user_requested"
 host: "codex"
+created: "2026-10-25"
+last_verified: "2026-10-26"
 ---
+
+> **Retired — superseded by `docs/handoff/2026-10-26-194454-remote-privilege-approval.md`.**
+
 
 # Remote privilege approval: paused before production signing
 
