@@ -8,10 +8,17 @@ any request.
 
 from __future__ import annotations
 
+import fcntl
+import os
 import socket
+import stat
 import struct
 import sys
-from typing import Protocol, final
+from pathlib import Path
+from typing import TYPE_CHECKING, Protocol, final
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 from privilege_local_channel import (
     MAX_PACKET_BYTES,
@@ -39,9 +46,12 @@ from privilege_requester_proof_wire import (
     decode_requester_proof_response,
 )
 from privilege_target_exchange import (
+    TargetApproveSuccess,
+    TargetCancelSuccess,
     TargetExchangeOperation,
     TargetExchangePacketMetadata,
     TargetExchangeProtocolError,
+    TargetPrepareSuccess,
     decode_target_exchange_response,
 )
 
@@ -58,6 +68,12 @@ _SUCCESS_TAG = 0
 _ERRORS = frozenset(range(7))
 _MAX_SEAT_RECORD_BYTES = 2_048
 _FRESHNESS_MAGIC = b"SOFQ\x01"
+_TURN_ATTACHMENT_REQUEST_MAGIC = b"TATQ\x01"
+_TURN_ATTACHMENT_RESPONSE_MAGIC = b"TATA\x01"
+_TURN_ATTACHMENT_SUCCESS = _TURN_ATTACHMENT_RESPONSE_MAGIC + b"\0"
+_TURN_LOCK_PATH = Path("/run/user/1000/omarchy-auth-prompts/pkexec.lock")
+_TURN_LOCK_OWNER_UID = 1000
+_IDENTIFIER_BYTES = 16
 
 
 class PrivilegeScopedRelayError(ValueError):
@@ -91,6 +107,12 @@ class BrokerSocket(Protocol):
         """Send exactly one target-exchange packet."""
         ...
 
+    def sendmsg(
+        self, buffers: list[bytes], ancillary: list[tuple[int, int, bytes]], /
+    ) -> int:
+        """Send one local control packet and its descriptors."""
+        ...
+
     def recvmsg(
         self, buffer_size: int, ancillary_buffer_size: int, /
     ) -> tuple[bytes, list[tuple[int, int, bytes]], int, object]:
@@ -108,6 +130,120 @@ class BrokerConnector(Protocol):
     def __call__(self) -> BrokerSocket:
         """Return the already authenticated local broker socket."""
         ...
+
+
+@final
+class AuthenticationTurnLock:
+    """One locally held authenticated-turn OFD, released exactly once."""
+
+    def __init__(self, descriptor: int) -> None:
+        self._descriptor = descriptor
+
+    @property
+    def descriptor(self) -> int:
+        return self._descriptor
+
+    def close(self) -> None:
+        if self._descriptor >= 0:
+            descriptor = self._descriptor
+            self._descriptor = -1
+            os.close(descriptor)
+
+
+def acquire_authentication_turn_lock(
+    path: Path = _TURN_LOCK_PATH, *, owner_uid: int = _TURN_LOCK_OWNER_UID
+) -> AuthenticationTurnLock:
+    """Open and exclusively hold the fixed authenticated-turn lock without following links."""
+    if not path.is_absolute() or owner_uid < 0:
+        raise PrivilegeScopedRelayError("authentication turn lock configuration is invalid")
+    try:
+        parent = os.open(
+            path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW
+        )
+    except OSError as error:
+        raise PrivilegeScopedRelayError("authentication turn lock directory is unsafe") from error
+    try:
+        parent_details = os.fstat(parent)
+        if (
+            not stat.S_ISDIR(parent_details.st_mode)
+            or parent_details.st_uid != owner_uid
+            or stat.S_IMODE(parent_details.st_mode) != 0o700
+        ):
+            raise PrivilegeScopedRelayError("authentication turn lock directory is unsafe")
+        try:
+            descriptor = os.open(
+                path.name, os.O_RDWR | os.O_CLOEXEC | os.O_NOFOLLOW, dir_fd=parent
+            )
+        except FileNotFoundError:
+            descriptor = os.open(
+                path.name,
+                os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC | os.O_NOFOLLOW,
+                0o600,
+                dir_fd=parent,
+            )
+    except OSError as error:
+        raise PrivilegeScopedRelayError("authentication turn lock cannot be opened") from error
+    finally:
+        os.close(parent)
+    try:
+        details = os.fstat(descriptor)
+        if (
+            not stat.S_ISREG(details.st_mode)
+            or details.st_uid != owner_uid
+            or stat.S_IMODE(details.st_mode) != 0o600
+        ):
+            raise PrivilegeScopedRelayError("authentication turn lock is unsafe")
+        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BaseException:
+        os.close(descriptor)
+        raise
+    return AuthenticationTurnLock(descriptor)
+
+
+def attach_authentication_turn(
+    request_id: bytes,
+    route_id: bytes,
+    lock: AuthenticationTurnLock,
+    *,
+    connect: BrokerConnector,
+) -> None:
+    """Attach one already-held local lock OFD to exactly one prepared target job."""
+    if (
+        len(request_id) != _IDENTIFIER_BYTES
+        or not any(request_id)
+        or len(route_id) != _IDENTIFIER_BYTES
+        or not any(route_id)
+        or lock.descriptor < 0
+    ):
+        raise PrivilegeScopedRelayError("authentication turn attachment is invalid")
+    packet = _TURN_ATTACHMENT_REQUEST_MAGIC + request_id + route_id
+    channel = connect()
+    try:
+        sent = channel.sendmsg(
+            [packet],
+            [(socket.SOL_SOCKET, socket.SCM_RIGHTS, struct.pack("i", lock.descriptor))],
+        )
+        if sent != len(packet):
+            raise PrivilegeScopedRelayError("broker accepted only part of a turn attachment")
+        response, control, flags, _address = channel.recvmsg(
+            MAX_PACKET_BYTES, socket.CMSG_SPACE(struct.calcsize("i"))
+        )
+    except OSError as error:
+        raise PrivilegeScopedRelayError("authentication turn attachment failed") from error
+    finally:
+        channel.close()
+    _close_control_descriptors(control)
+    if flags & (socket.MSG_TRUNC | socket.MSG_CTRUNC) or control:
+        raise PrivilegeScopedRelayError("authentication turn attachment response is malformed")
+    if response == _TURN_ATTACHMENT_SUCCESS:
+        return
+    if (
+        len(response) == len(_TURN_ATTACHMENT_RESPONSE_MAGIC) + 2
+        and response.startswith(_TURN_ATTACHMENT_RESPONSE_MAGIC + b"\xff")
+        and response[-1] in _ERRORS
+    ):
+        raise PrivilegeScopedRelayError("authentication turn attachment was refused")
+    raise PrivilegeScopedRelayError("authentication turn attachment response is malformed")
 
 
 def _production_connector() -> BrokerSocket:
@@ -373,6 +509,34 @@ def _broker_exchange(channel: BrokerSocket, request: bytes, operation: int) -> b
     return response
 
 
+def _prepared_challenge_identifiers(response: bytes) -> tuple[bytes, bytes] | None:
+    """Return the exact prepared job identifiers, never inferring them from SSH input."""
+    try:
+        decoded = decode_target_exchange_response(
+            response,
+            TargetExchangePacketMetadata(),
+            TargetExchangeOperation.PREPARE,
+        )
+    except TargetExchangeProtocolError as error:
+        raise PrivilegeScopedRelayError("broker prepare response is malformed") from error
+    if not isinstance(decoded, TargetPrepareSuccess):
+        return None
+    challenge = decoded.challenge.challenge
+    return challenge.request_id, challenge.route_id
+
+
+def _terminal_turn_response(response: bytes, operation: int) -> bool:
+    """Return whether a forwarded reply proves that approval or cancellation reached terminal state."""
+    try:
+        expected = TargetExchangeOperation(operation)
+        decoded = decode_target_exchange_response(
+            response, TargetExchangePacketMetadata(), expected
+        )
+    except (TargetExchangeProtocolError, ValueError) as error:
+        raise PrivilegeScopedRelayError("broker terminal response is malformed") from error
+    return isinstance(decoded, (TargetApproveSuccess, TargetCancelSuccess))
+
+
 def _origin_exchange(
     channel: BrokerSocket, request: OriginRelayRequest, packet: bytes
 ) -> bytes:
@@ -408,69 +572,101 @@ def _write_frame(writer: BinaryWriter, packet: bytes) -> None:
 
 
 def relay(
-    reader: BinaryReader, writer: BinaryWriter, *, connect: BrokerConnector
+    reader: BinaryReader,
+    writer: BinaryWriter,
+    *,
+    connect: BrokerConnector,
+    acquire_turn: Callable[[], AuthenticationTurnLock] = acquire_authentication_turn_lock,
 ) -> None:
     """Relay origin preflight then PTX frames until SSH EOF with one socket each."""
     target_exchange_started = False
     origin_preflight: OriginRelayPreflightSuccess | None = None
     requester_proof_sent = False
-    while True:
-        request = _read_frame(reader)
-        if request is None:
-            return
-        if request.startswith(_ORIGIN_REQUEST_MAGIC):
-            if target_exchange_started:
-                raise PrivilegeScopedRelayError(
-                    "scoped relay origin request arrived after target exchange"
-                )
-            origin_request = _origin_request(request)
-            origin_channel = connect()
-            try:
-                response = _origin_exchange(origin_channel, origin_request, request)
-            finally:
-                origin_channel.close()
-            if isinstance(origin_request, OriginRelayPreflightRequest):
-                try:
-                    reply = decode_origin_relay_response(response)
-                except OriginRelayRefusal:
-                    pass
-                except OriginRelayProtocolError as error:
+    held_turn: AuthenticationTurnLock | None = None
+    try:
+        while True:
+            request = _read_frame(reader)
+            if request is None:
+                return
+            release_turn = False
+            if request.startswith(_ORIGIN_REQUEST_MAGIC):
+                if target_exchange_started:
                     raise PrivilegeScopedRelayError(
-                        "broker origin response is malformed"
-                    ) from error
-                else:
-                    if not isinstance(reply, OriginRelayPreflightSuccess):
+                        "scoped relay origin request arrived after target exchange"
+                    )
+                origin_request = _origin_request(request)
+                origin_channel = connect()
+                try:
+                    response = _origin_exchange(origin_channel, origin_request, request)
+                finally:
+                    origin_channel.close()
+                if isinstance(origin_request, OriginRelayPreflightRequest):
+                    try:
+                        reply = decode_origin_relay_response(response)
+                    except OriginRelayRefusal:
+                        pass
+                    except OriginRelayProtocolError as error:
                         raise PrivilegeScopedRelayError(
-                            "broker origin preflight response is invalid"
-                        )
-                    origin_preflight = reply
-        elif request.startswith(_REQUESTER_PROOF_MAGIC):
-            if target_exchange_started or requester_proof_sent:
-                raise PrivilegeScopedRelayError(
-                    "scoped relay requester proof is out of order"
-                )
-            proof_request = _requester_proof_request(request)
-            if origin_preflight is None or proof_request.notice != origin_preflight:
-                raise PrivilegeScopedRelayError(
-                    "scoped relay requester proof does not bind the target preflight"
-                )
-            proof_channel = connect()
-            try:
-                response = _requester_proof_exchange(
-                    proof_channel, proof_request, request
-                )
-            finally:
-                proof_channel.close()
-            requester_proof_sent = True
-        else:
-            operation = _request_operation(request)
-            target_exchange_started = True
-            target_channel = connect()
-            try:
-                response = _broker_exchange(target_channel, request, operation)
-            finally:
-                target_channel.close()
-        _write_frame(writer, response)
+                            "broker origin response is malformed"
+                        ) from error
+                    else:
+                        if not isinstance(reply, OriginRelayPreflightSuccess):
+                            raise PrivilegeScopedRelayError(
+                                "broker origin preflight response is invalid"
+                            )
+                        origin_preflight = reply
+            elif request.startswith(_REQUESTER_PROOF_MAGIC):
+                if target_exchange_started or requester_proof_sent:
+                    raise PrivilegeScopedRelayError(
+                        "scoped relay requester proof is out of order"
+                    )
+                proof_request = _requester_proof_request(request)
+                if origin_preflight is None or proof_request.notice != origin_preflight:
+                    raise PrivilegeScopedRelayError(
+                        "scoped relay requester proof does not bind the target preflight"
+                    )
+                proof_channel = connect()
+                try:
+                    response = _requester_proof_exchange(
+                        proof_channel, proof_request, request
+                    )
+                finally:
+                    proof_channel.close()
+                requester_proof_sent = True
+            else:
+                operation = _request_operation(request)
+                target_exchange_started = True
+                target_channel = connect()
+                try:
+                    response = _broker_exchange(target_channel, request, operation)
+                finally:
+                    target_channel.close()
+                if operation == TargetExchangeOperation.PREPARE:
+                    identifiers = _prepared_challenge_identifiers(response)
+                    if identifiers is not None:
+                        if held_turn is not None:
+                            raise PrivilegeScopedRelayError(
+                                "scoped relay cannot attach a second authentication turn"
+                            )
+                        lock = acquire_turn()
+                        try:
+                            attach_authentication_turn(*identifiers, lock, connect=connect)
+                        except BaseException:
+                            lock.close()
+                            raise
+                        held_turn = lock
+                elif held_turn is not None and operation in (
+                    TargetExchangeOperation.APPROVE,
+                    TargetExchangeOperation.CANCEL,
+                ):
+                    release_turn = _terminal_turn_response(response, operation)
+            _write_frame(writer, response)
+            if release_turn and held_turn is not None:
+                held_turn.close()
+                held_turn = None
+    finally:
+        if held_turn is not None:
+            held_turn.close()
 
 
 @final

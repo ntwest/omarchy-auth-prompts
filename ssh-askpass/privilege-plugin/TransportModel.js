@@ -4,6 +4,7 @@ var CARD_FIELDS = ["action", "admission", "card", "deadlineEpochMs", "replyDeadl
 var CLOSE_FIELDS = ["action", "requestId", "requestKey"]
 var MAX_LIFETIME_MS = 600000
 var MAX_VERIFIER_FRAME_BYTES = 262144
+var MAX_CLOSE_FRAME_BYTES = 256
 
 function record(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value)
@@ -48,6 +49,27 @@ function prepareVerification(raw, current, pending, enabled) {
   return enabled === true && !current && !pending && typeof raw === "string" &&
     raw.length > 0 && raw.length <= MAX_VERIFIER_FRAME_BYTES &&
     /^[\x20-\x7e]+$/.test(raw)
+}
+
+// Root teardown carries only the bound request tokens. It has no card data and never shares
+// the verifier-only open path, so a compact close cannot open or replace an approval.
+function closeFromRaw(raw, current) {
+  if (!current || typeof raw !== "string" || raw.length === 0 ||
+      raw.length > MAX_CLOSE_FRAME_BYTES || !/^[\x20-\x7e]+$/.test(raw))
+    return {state: current, effect: "none"}
+  var envelope
+  try {
+    envelope = JSON.parse(raw)
+  } catch (e) {
+    return {state: current, effect: "none"}
+  }
+  if (!record(envelope) || JSON.stringify(envelope) !== raw ||
+      !exactKeys(envelope, CLOSE_FIELDS) || envelope.action !== "close" ||
+      !/^[0-9a-f]{32}$/.test(envelope.requestId) ||
+      !/^[0-9a-f]{32}$/.test(envelope.requestKey) ||
+      envelope.requestId !== current.requestId || envelope.requestKey !== current.requestKey)
+    return {state: current, effect: "none"}
+  return {state: null, effect: "close"}
 }
 
 // Only the fixed verifier process may supply this normalized result to QML. It must be one
@@ -112,5 +134,6 @@ function cancelMessage(current) {
 if (typeof module !== "undefined" && module.exports) {
   module.exports = {replySocketOk: replySocketOk, validEnvelope: validEnvelope,
     transition: transition, submit: submit, cancelMessage: cancelMessage,
-    prepareVerification: prepareVerification, fromVerifiedProcess: fromVerifiedProcess}
+    prepareVerification: prepareVerification, closeFromRaw: closeFromRaw,
+    fromVerifiedProcess: fromVerifiedProcess}
 }

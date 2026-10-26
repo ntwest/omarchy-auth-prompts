@@ -34,6 +34,8 @@ class LauncherTargetControllerOperations final : public TargetControllerOperatio
 
     [[nodiscard]] auto bind_precommit_sources(const OwnedJob &job, const PrecommitSources &sources)
         -> Result<void> override;
+    [[nodiscard]] auto attach_authentication_turn(const OwnedJob &job, KernelPeer &sender)
+        -> Result<void>;
     [[nodiscard]] auto cancel_job(const RequestId &request_id) -> Result<ExecutionResult> override;
     [[nodiscard]] auto poll_committed_job(OwnedJob &job)
         -> Result<std::optional<ExecutionResult>> override;

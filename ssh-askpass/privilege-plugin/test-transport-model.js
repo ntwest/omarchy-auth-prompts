@@ -1,4 +1,6 @@
 const assert = require("node:assert/strict")
+const fs = require("node:fs")
+const path = require("node:path")
 const model = require("./TransportModel.js")
 const card = require("../plugin/PrivilegeModel.js")
 
@@ -56,6 +58,31 @@ assert.equal(result.state.submitted, true)
 const wrongClose = {action: "close", requestId, requestKey: "0".repeat(32)}
 assert.equal(change(result.state, wrongClose, now + 3).effect, "none")
 assert.equal(change(result.state, {action: "close", requestId, requestKey}, now + 3).effect, "close")
+
+const closeState = change(null, envelope(), now).state
+const rawClose = JSON.stringify({action: "close", requestId, requestKey})
+assert.equal(model.closeFromRaw(rawClose, closeState).effect, "close")
+for (const raw of [
+  rawClose + "\n",
+  JSON.stringify({action: "close", requestId, requestKey, extra: true}),
+  JSON.stringify({action: "open", requestId, requestKey}),
+  JSON.stringify({action: "close", requestId, requestKey: "0".repeat(32)}),
+  "{bad json}",
+]) {
+  assert.equal(model.closeFromRaw(raw, closeState).effect, "none")
+}
+
+const shell = fs.readFileSync(path.join(__dirname, "shell.qml"), "utf8")
+const closeDispatch = shell.indexOf("if (closeFromRaw(payloadJson)) return")
+const verifyGate = shell.indexOf("TransportModel.prepareVerification(payloadJson")
+assert.ok(closeDispatch >= 0 && closeDispatch < verifyGate)
+const rootClose = shell.slice(shell.indexOf("function closeFromRaw(payloadJson)"),
+  shell.indexOf("function acceptVerified"))
+assert.match(rootClose, /expiryTimeout\.stop\(\)/)
+assert.match(rootClose, /activeState = null/)
+assert.match(rootClose, /displayCard = \(\{\}\)/)
+assert.match(rootClose, /hidePanel\(\)/)
+assert.doesNotMatch(rootClose, /sendCancel/)
 
 assert.equal(change(null, {...envelope(), reply: "/tmp/stolen"}, now).effect, "none")
 assert.equal(change(null, {...envelope(), reply: reply + "/../../stolen"}, now).effect, "none")

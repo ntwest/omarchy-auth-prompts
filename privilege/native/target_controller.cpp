@@ -206,6 +206,12 @@ auto LauncherTargetControllerOperations::bind_precommit_sources(const OwnedJob &
     return launcher_.bind_precommit_sources(job, sources);
 }
 
+auto LauncherTargetControllerOperations::attach_authentication_turn(const OwnedJob &job,
+                                                                    KernelPeer &sender)
+    -> Result<void> {
+    return launcher_.attach_authentication_turn(job, sender);
+}
+
 auto LauncherTargetControllerOperations::cancel_job(const RequestId &request_id)
     -> Result<ExecutionResult> {
     return launcher_.cancel_job(request_id);

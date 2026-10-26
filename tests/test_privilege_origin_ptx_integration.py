@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import hashlib
 import os
+import socket
+import struct
 import threading
 import time
 from dataclasses import dataclass, field
@@ -36,7 +38,11 @@ from privilege_protocol_v2 import (
     encode_challenge_v2,
     origin_proof_binding_digest,
 )
-from privilege_scoped_relay import PrivilegeScopedRelayError, relay
+from privilege_scoped_relay import (
+    AuthenticationTurnLock,
+    PrivilegeScopedRelayError,
+    relay,
+)
 from privilege_target_client import (
     TargetExchangeClient,
     TargetExchangeRoute,
@@ -254,7 +260,12 @@ class _PersistentRelayChannel:
 
     def _run(self) -> None:
         try:
-            relay(self.reader, self.writer, connect=self.connector.connect)
+            relay(
+                self.reader,
+                self.writer,
+                connect=self.connector.connect,
+                acquire_turn=self.connector.acquire_turn,
+            )
         except Exception as error:
             self.relay_error = error
             self.writer.outgoing.put(OSError("scoped relay stopped before replying"))
@@ -292,6 +303,21 @@ class _BrokerSocket:
         self.request = data
         return len(data)
 
+    def sendmsg(
+        self, buffers: list[bytes], ancillary: list[tuple[int, int, bytes]], /
+    ) -> int:
+        if self.request is not None or len(buffers) != 1 or len(ancillary) != 1:
+            raise OSError("fixture broker received malformed turn attachment")
+        level, control_type, descriptors = ancillary[0]
+        if (
+            level != socket.SOL_SOCKET
+            or control_type != socket.SCM_RIGHTS
+            or len(descriptors) != struct.calcsize("i")
+        ):
+            raise OSError("fixture broker received malformed turn attachment control")
+        self.request = buffers[0]
+        return len(self.request)
+
     def recvmsg(
         self, buffer_size: int, ancillary_buffer_size: int, /
     ) -> tuple[bytes, list[tuple[int, int, bytes]], int, object]:
@@ -315,6 +341,11 @@ class _FixtureBroker:
     preflight_count: int = 0
     active_socket: _BrokerSocket | None = None
 
+    def acquire_turn(self) -> AuthenticationTurnLock:
+        descriptor, peer = os.pipe()
+        os.close(peer)
+        return AuthenticationTurnLock(descriptor)
+
     def connect(self) -> _BrokerSocket:
         if self.active_socket is not None:
             raise OSError("fixture broker is still serving its previous client")
@@ -334,6 +365,10 @@ class _FixtureBroker:
         if not self.identities or identity != self.identities[0]:
             raise OSError("broker saw a different scoped relay process")
         self.requests.append(packet)
+        if packet.startswith(b"TATQ\x01"):
+            if packet != b"TATQ\x01" + REQUEST_ID + ROUTE_ID:
+                raise OSError("fixture broker received a turn attachment for another job")
+            return b"TATA\x01\0"
         if packet.startswith(b"PRAQ\x01"):
             return self._origin_response(decode_origin_relay_request(packet))
         try:
@@ -435,7 +470,8 @@ def test_one_scoped_relay_stream_binds_origin_preflight_before_ptx_prepare() -> 
     assert broker.requests[0].startswith(b"PRAQ\x01")
     assert broker.requests[1].startswith(b"PRAQ\x01")
     assert broker.requests[2].startswith(b"PTXQ\x01")
-    assert len(broker.identities) == 3
+    assert broker.requests[3] == b"TATQ\x01" + REQUEST_ID + ROUTE_ID
+    assert len(broker.identities) == 4
     assert len(set(broker.identities)) == 1
     assert all(socket.close_count == 1 for socket in broker.sockets)
     assert channel.relay_error is None
@@ -481,7 +517,7 @@ def test_origin_interleaving_after_ptx_is_refused_without_a_new_broker_socket() 
     finally:
         channel.close()
 
-    assert len(broker.identities) == 3
+    assert len(broker.identities) == 4
     assert isinstance(channel.relay_error, PrivilegeScopedRelayError)
     assert all(socket.close_count == 1 for socket in broker.sockets)
 

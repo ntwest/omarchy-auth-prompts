@@ -318,6 +318,17 @@ template <std::size_t Size>
     return encoded.has_value() ? *encoded : privilege::Bytes{};
 }
 
+[[nodiscard]] auto target_authentication_turn_packet(const privilege::RequestId &request_id,
+                                                     const privilege::RouteId &route_id)
+    -> privilege::Bytes {
+    privilege::Bytes result{
+        std::byte{'T'}, std::byte{'A'}, std::byte{'T'}, std::byte{'Q'}, std::byte{1},
+    };
+    result.insert(result.end(), request_id.value.begin(), request_id.value.end());
+    result.insert(result.end(), route_id.value.begin(), route_id.value.end());
+    return result;
+}
+
 [[nodiscard]] auto target_seat_boot_packet() -> privilege::Bytes {
     const privilege::SignedSeatBootProof proof{
         .proof =
@@ -1413,6 +1424,50 @@ target_admission_probe_refused_without_root_services(privilege::BrokerStatusServ
            check(!(*server)->has_client(), "descriptor target exchange drops its connection");
 }
 
+[[nodiscard]] auto target_authentication_turn_is_typed_refusal_without_a_prepared_job() -> bool {
+    const TemporaryDirectory directory;
+    const auto endpoint = endpoint_for(directory);
+    const auto server = privilege::BrokerStatusServer::create(endpoint);
+    std::array<int, 2> pipe_descriptors{-1, -1};
+    if (!directory.valid() || !server.has_value() ||
+        ::pipe2(pipe_descriptors.data(), O_CLOEXEC) != 0) {
+        for (const int descriptor : pipe_descriptors) {
+            if (descriptor >= 0) {
+                (void)::close(descriptor);
+            }
+        }
+        return false;
+    }
+    const Descriptor pipe_read{pipe_descriptors[0]};
+    const Descriptor pipe_write{pipe_descriptors[1]};
+    const Descriptor client = connect_client(endpoint.path);
+    privilege::RouteId route{};
+    route.value.front() = std::byte{0x52};
+    privilege::Bytes packet = target_authentication_turn_packet(request_id(std::byte{0x51}), route);
+    const std::array descriptors{pipe_read.get()};
+    const std::array<std::byte, 7> expected{
+        std::byte{'T'},
+        std::byte{'A'},
+        std::byte{'T'},
+        std::byte{'A'},
+        std::byte{1},
+        std::byte{0xff},
+        static_cast<std::byte>(privilege::Error::denied),
+    };
+    return check(client.get() >= 0 && packet.size() == 37U,
+                 "target authentication-turn fixture creates") &&
+           check((*server)->accept_client().has_value(),
+                 "target authentication-turn client accepts") &&
+           check(write_packet_with_descriptors(client.get(), packet, descriptors),
+                 "target authentication-turn sends one descriptor") &&
+           check((*server)->serve_request().has_value(),
+                 "target authentication-turn receives a typed refusal") &&
+           check(read_response(client.get()) == privilege::Bytes{expected.begin(), expected.end()},
+                 "target authentication-turn refusal has the fixed TATA grammar") &&
+           check((*server)->has_client(), "target authentication-turn refusal "
+                                          "preserves the local connection");
+}
+
 [[nodiscard]] auto scoped_relay_is_typed_refusal_without_route_runtime() -> bool {
     const TemporaryDirectory directory;
     const auto endpoint = endpoint_for(directory);
@@ -2352,6 +2407,7 @@ auto main() -> int {
         onward_prepare_is_closed_without_route_runtime() &&
         target_exchange_refuses_without_root_services_and_closes_on_loss() &&
         target_exchange_rejects_malformed_unknown_and_descriptor_frames() &&
+        target_authentication_turn_is_typed_refusal_without_a_prepared_job() &&
         scoped_relay_is_typed_refusal_without_route_runtime() &&
         origin_relay_is_typed_refusal_without_route_runtime() &&
         requester_proof_refuses_without_requester_runtime() &&

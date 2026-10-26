@@ -23,6 +23,7 @@
 #include "status_helper_crypto.hpp"
 #include "status_runtime.hpp"
 #include "status_wire.hpp"
+#include "target_authentication_turn_wire.hpp"
 #include "target_controller.hpp"
 #include "target_exchange_wire.hpp"
 #include "target_seat_state.hpp"
@@ -1251,6 +1252,43 @@ struct BrokerStatusServer::Impl final {
                                         }});
     }
 
+    [[nodiscard]] auto attach_target_authentication_turn(
+        KernelPeer &peer, const TargetAuthenticationTurnWireRequest &request) -> Result<void> {
+        if (admission_closed || broker == nullptr) {
+            return std::unexpected{Error::denied};
+        }
+        const auto found = controllers.find(request.request_id.value);
+        if (found == controllers.end() || found->second.operations == nullptr ||
+            found->second.controller == nullptr) {
+            return std::unexpected{Error::denied};
+        }
+        const TargetController &controller = *found->second.controller;
+        const OwnedJob &job = controller.job();
+        if (controller.state() != TargetControllerState::precommit ||
+            job.state != ExecutionState::not_started ||
+            job.request_id.value != request.request_id.value ||
+            job.route_id.value != request.route_id.value) {
+            return std::unexpected{Error::denied};
+        }
+        // The adapter delegates to Launcher, which verifies the exact captured remote peer,
+        // prepared scope, cgroup, route, deadline, and held descriptor before taking ownership.
+        return found->second.operations->attach_authentication_turn(job, peer);
+    }
+
+    [[nodiscard]] auto serve_target_authentication_turn(KernelPeer &peer, const ByteView input)
+        -> Result<Bytes> {
+        const BrokerPacketMetadata metadata{
+            .received_file_descriptors = peer.transferred_descriptor_count(),
+            .packet_truncated = false,
+            .control_truncated = false,
+        };
+        const auto request = decode_target_authentication_turn_wire_request(input, metadata);
+        const Result<void> attached = request.has_value()
+                                          ? attach_target_authentication_turn(peer, *request)
+                                          : Result<void>{std::unexpected{request.error()}};
+        return encode_target_authentication_turn_wire_response(attached);
+    }
+
     [[nodiscard]] auto serve_broker_packet(KernelPeer &peer, const ByteView input)
         -> Result<Bytes> {
         const BrokerPacketMetadata metadata{
@@ -1772,6 +1810,8 @@ auto BrokerStatusServer::serve_request() -> Result<void> {
         close_after_response = true;
     } else if (is_scoped_relay_launch_request(input)) {
         return impl_->serve_scoped_relay(peer, input);
+    } else if (is_target_authentication_turn_wire_candidate(input)) {
+        response = impl_->serve_target_authentication_turn(peer, input);
     } else if (is_target_exchange_wire_request(input)) {
         response = impl_->serve_target_exchange(*this, peer, input);
     } else {

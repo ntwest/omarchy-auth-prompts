@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import fcntl
 import os
 import socket
+import struct
 import threading
 from dataclasses import dataclass, field
 from importlib import import_module
@@ -249,6 +251,206 @@ def test_relay_does_not_open_a_broker_connection_for_clean_ssh_eof() -> None:
     module.relay(_Reader([]), _Writer(), connect=connect)
 
     assert calls == 0
+
+
+def test_turn_attachment_transports_one_locked_ofd_over_a_real_seqpacket_socket(
+    tmp_path: Path,
+) -> None:
+    module = _module()
+    endpoint = _local_endpoint(tmp_path)
+    lock_path = tmp_path / "pkexec.lock"
+    lock_path.touch(mode=0o600)
+    lock_path.chmod(0o600)
+    listener = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    listener.bind(os.fspath(endpoint.path))
+    endpoint.path.chmod(0o660)
+    listener.listen(1)
+    received: list[bytes] = []
+    received_descriptor: list[int] = []
+    failure: list[BaseException] = []
+
+    def serve() -> None:
+        try:
+            with listener.accept()[0] as peer:
+                packet, ancillary, flags, _address = peer.recvmsg(
+                    128, socket.CMSG_SPACE(struct.calcsize("i"))
+                )
+                if flags or len(ancillary) != 1:
+                    raise AssertionError("turn attachment did not carry one complete control record")
+                descriptors = [
+                    value[0]
+                    for _level, _kind, data in ancillary
+                    for value in struct.iter_unpack(
+                        "i", data[: len(data) - len(data) % struct.calcsize("i")]
+                    )
+                ]
+                if len(descriptors) != 1:
+                    raise AssertionError("turn attachment did not carry exactly one descriptor")
+                received.append(packet)
+                received_descriptor.append(descriptors[0])
+                peer.sendall(b"TATA\x01\0")
+        except BaseException as error:
+            failure.append(error)
+
+    server = threading.Thread(target=serve)
+    server.start()
+    lock = module.acquire_authentication_turn_lock(lock_path, owner_uid=os.getuid())
+    try:
+        module.attach_authentication_turn(
+            b"q" * 16,
+            b"r" * 16,
+            lock,
+            connect=lambda: open_verified_broker_socket(endpoint),
+        )
+        challenger = os.open(lock_path, os.O_RDWR | os.O_CLOEXEC | os.O_NOFOLLOW)
+        try:
+            with pytest.raises(BlockingIOError):
+                fcntl.flock(challenger, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        finally:
+            os.close(challenger)
+    finally:
+        lock.close()
+        listener.close()
+        server.join(timeout=3)
+        for descriptor in received_descriptor:
+            os.close(descriptor)
+
+    assert not server.is_alive()
+    assert failure == []
+    assert received == [b"TATQ\x01" + b"q" * 16 + b"r" * 16]
+
+
+@pytest.mark.parametrize("reply", [b"TATA\x01\0x", b"TATA\x01\xff\x7f", b"wrong"])
+def test_turn_attachment_refuses_malformed_or_unknown_responses(
+    tmp_path: Path, reply: bytes
+) -> None:
+    module = _module()
+    endpoint = _local_endpoint(tmp_path)
+    lock_path = tmp_path / "pkexec.lock"
+    lock_path.touch(mode=0o600)
+    lock_path.chmod(0o600)
+    listener = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    listener.bind(os.fspath(endpoint.path))
+    endpoint.path.chmod(0o660)
+    listener.listen(1)
+
+    def serve() -> None:
+        with listener.accept()[0] as peer:
+            _packet, ancillary, _flags, _address = peer.recvmsg(
+                128, socket.CMSG_SPACE(struct.calcsize("i"))
+            )
+            for _level, _kind, data in ancillary:
+                for (descriptor,) in struct.iter_unpack(
+                    "i", data[: len(data) - len(data) % struct.calcsize("i")]
+                ):
+                    os.close(descriptor)
+            peer.sendall(reply)
+
+    server = threading.Thread(target=serve)
+    server.start()
+    lock = module.acquire_authentication_turn_lock(lock_path, owner_uid=os.getuid())
+    try:
+        with pytest.raises(module.PrivilegeScopedRelayError):
+            module.attach_authentication_turn(
+                b"q" * 16,
+                b"r" * 16,
+                lock,
+                connect=lambda: open_verified_broker_socket(endpoint),
+            )
+    finally:
+        lock.close()
+        listener.close()
+        server.join(timeout=3)
+
+    assert not server.is_alive()
+
+
+def test_turn_attachment_refuses_a_response_descriptor(tmp_path: Path) -> None:
+    module = _module()
+    endpoint = _local_endpoint(tmp_path)
+    lock_path = tmp_path / "pkexec.lock"
+    lock_path.touch(mode=0o600)
+    lock_path.chmod(0o600)
+    listener = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    listener.bind(os.fspath(endpoint.path))
+    endpoint.path.chmod(0o660)
+    listener.listen(1)
+
+    def serve() -> None:
+        with listener.accept()[0] as peer:
+            _packet, ancillary, _flags, _address = peer.recvmsg(
+                128, socket.CMSG_SPACE(struct.calcsize("i"))
+            )
+            for _level, _kind, data in ancillary:
+                for (descriptor,) in struct.iter_unpack(
+                    "i", data[: len(data) - len(data) % struct.calcsize("i")]
+                ):
+                    os.close(descriptor)
+            read_end, write_end = os.pipe()
+            try:
+                peer.sendmsg(
+                    [b"TATA\x01\0"],
+                    [(socket.SOL_SOCKET, socket.SCM_RIGHTS, struct.pack("i", read_end))],
+                )
+            finally:
+                os.close(read_end)
+                os.close(write_end)
+
+    server = threading.Thread(target=serve)
+    server.start()
+    lock = module.acquire_authentication_turn_lock(lock_path, owner_uid=os.getuid())
+    try:
+        with pytest.raises(module.PrivilegeScopedRelayError):
+            module.attach_authentication_turn(
+                b"q" * 16,
+                b"r" * 16,
+                lock,
+                connect=lambda: open_verified_broker_socket(endpoint),
+            )
+    finally:
+        lock.close()
+        listener.close()
+        server.join(timeout=3)
+
+    assert not server.is_alive()
+
+
+def test_turn_attachment_failure_prevents_prepare_response_forwarding(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    module = _module()
+    target = _request(1)
+    socket = _Socket(replies=[_response(1)])
+    writer = _Writer()
+    read_end, write_end = os.pipe()
+    lock = module.AuthenticationTurnLock(read_end)
+
+    def accept_target_response(_response: bytes, _operation: int) -> None:
+        return None
+
+    def prepared_identifiers(_response: bytes) -> tuple[bytes, bytes]:
+        return b"q" * 16, b"r" * 16
+
+    monkeypatch.setattr(module, "_validate_response", accept_target_response)
+    monkeypatch.setattr(module, "_prepared_challenge_identifiers", prepared_identifiers)
+    def refuse(*_args: object, **_kwargs: object) -> None:
+        raise module.PrivilegeScopedRelayError("control refused")
+
+    monkeypatch.setattr(module, "attach_authentication_turn", refuse)
+    try:
+        with pytest.raises(module.PrivilegeScopedRelayError, match="control refused"):
+            module.relay(
+                _Reader([_frame(target)]),
+                writer,
+                connect=lambda: socket,
+                acquire_turn=lambda: lock,
+            )
+    finally:
+        os.close(write_end)
+
+    assert socket.sent == [target]
+    assert socket.close_count == 1
+    assert writer.writes == []
 
 
 def test_relay_releases_each_broker_socket_after_a_target_exchange_frame() -> None:

@@ -24,7 +24,18 @@ Item {
         }
     }
 
+    function closeFromRaw(payloadJson) {
+        var result = TransportModel.closeFromRaw(payloadJson, activeState)
+        if (result.effect !== "close") return false
+        expiryTimeout.stop()
+        activeState = null
+        displayCard = ({})
+        hidePanel()
+        return true
+    }
+
     function open(payloadJson) {
+        if (closeFromRaw(payloadJson)) return
         if (!TransportModel.prepareVerification(payloadJson, activeState,
                 pendingVerification, PrivilegeModel.CAPABILITY.ready)) return
         var verifier = verifierProcess.createObject(root, {rawEnvelope: payloadJson})
