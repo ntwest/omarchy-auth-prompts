@@ -754,8 +754,11 @@ auto stop_probe(const SpawnedProbe probe) noexcept -> void {
         nullptr,
     };
     char path[] = "PATH=/usr/bin:/bin";
+    char language[] = "LANG=C.UTF-8";
+    char locale[] = "LC_ALL=C.UTF-8";
     char *const environment[] = {
-        runtime.data(), display.data(), signature.data(), omarchy.data(), path, nullptr,
+        runtime.data(), display.data(), signature.data(), omarchy.data(),
+        path,           language,       locale,           nullptr,
     };
     posix_spawn_file_actions_t actions{};
     const bool initialized = ::posix_spawn_file_actions_init(&actions) == 0;
