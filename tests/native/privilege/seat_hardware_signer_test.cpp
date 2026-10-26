@@ -57,7 +57,8 @@ class Guard final : public privilege::SeatHardwareApprovalGuard {
         std::string_view{arguments[7]} != "--admission-fd" ||
         std::string_view{arguments[8]} != "3" || std::string_view{arguments[9]} != "--pin-fd" ||
         std::string_view{arguments[10]} != "4" || ::getenv("HOME") != nullptr ||
-        ::getenv("SSH_AUTH_SOCK") != nullptr) {
+        ::getenv("SSH_AUTH_SOCK") != nullptr || ::getenv("SSH_SK_HELPER") == nullptr ||
+        std::string_view{::getenv("SSH_SK_HELPER")} != "/usr/lib/ssh/ssh-sk-helper") {
         return 64;
     }
     char admission{};

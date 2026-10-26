@@ -33,6 +33,7 @@ namespace omarchy::privilege {
 namespace {
 
 constexpr char helper_path[]{"/usr/libexec/omarchy-privilege/privilege-sign"};
+constexpr char ssh_sk_helper_path[]{"/usr/lib/ssh/ssh-sk-helper"};
 constexpr auto maximum_signing_time = std::chrono::seconds{120};
 constexpr std::size_t maximum_pin_bytes{1'024U};
 constexpr std::size_t maximum_pipe_record_bytes{4'096U};
@@ -266,7 +267,8 @@ class Child final {
         handle_path.data(), provider_option, provider, admission_option,
         admission_fd,       pin_option,      pin_fd,   nullptr,
     };
-    char *const environment[]{nullptr};
+    char ssh_sk_helper[] = "SSH_SK_HELPER=/usr/lib/ssh/ssh-sk-helper";
+    char *const environment[]{ssh_sk_helper, nullptr};
     std::array<int, 1U> pidfd{-1};
     clone_args settings{};
     settings.flags = CLONE_PIDFD;
@@ -295,9 +297,12 @@ class Child final {
     return collect(child, output->input.get(), guard, deadline);
 }
 
-[[nodiscard]] auto secure_helper() -> bool {
+[[nodiscard]] auto secure_root_executable(const std::filesystem::path &path) -> bool {
+    if (!path.is_absolute()) {
+        return false;
+    }
     std::filesystem::path current{"/"};
-    for (const auto &component : std::filesystem::path{helper_path}.parent_path().relative_path()) {
+    for (const auto &component : path.parent_path().relative_path()) {
         current /= component;
         struct stat parent{};
         if (::lstat(current.c_str(), &parent) != 0 || !S_ISDIR(parent.st_mode) ||
@@ -306,7 +311,7 @@ class Child final {
         }
     }
     struct stat metadata{};
-    return ::lstat(helper_path, &metadata) == 0 && S_ISREG(metadata.st_mode) &&
+    return ::lstat(path.c_str(), &metadata) == 0 && S_ISREG(metadata.st_mode) &&
            metadata.st_uid == 0 &&
            std::bit_and<mode_t>{}(metadata.st_mode, S_IWGRP | S_IWOTH) == 0U &&
            std::bit_and<mode_t>{}(metadata.st_mode, S_IXUSR) != 0U;
@@ -329,7 +334,8 @@ auto RootSeatHardwareSigner::sign(const ApprovalRecordV2 &record, const ByteView
     if (!lock.owns_lock()) {
         return std::unexpected{Error::denied};
     }
-    if (::geteuid() != 0 || !secure_helper()) {
+    if (::geteuid() != 0 || !secure_root_executable(helper_path) ||
+        !secure_root_executable(ssh_sk_helper_path)) {
         return std::unexpected{Error::denied};
     }
     const auto label = policy_.label_for_displayed_key(record.selected_key);
