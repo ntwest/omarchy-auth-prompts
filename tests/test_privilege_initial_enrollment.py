@@ -324,7 +324,7 @@ def test_initial_enrollment_publishes_only_bound_fixed_artifacts(
     assert authentication_lock.read_bytes() == b""
     assert stat.S_IMODE(authentication_lock.stat().st_mode) == 0o600
     assert stat.S_IMODE((state / "identity").stat().st_mode) == 0o700
-    for name in ("outcomes", "requester-submissions"):
+    for name in ("outcomes", "requester-submissions", "scopes"):
         assert stat.S_IMODE((state / name).stat().st_mode) == 0o700
     assert (
         stat.S_IMODE((destination / "etc/omarchy-privilege/handles").stat().st_mode)

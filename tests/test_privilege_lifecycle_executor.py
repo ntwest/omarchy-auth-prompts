@@ -133,6 +133,9 @@ class _Backend:
         self.events.append("fresh-runtime")
         return self.runtime_absent
 
+    def prepare_scope_runtime(self, _path: Path) -> None:
+        self.events.append("prepare-scope-runtime")
+
     def write_maintenance(self, _path: Path) -> None:
         self.events.append("write-maintenance")
         self.mode = b"maintenance\n"
@@ -219,6 +222,24 @@ def test_initial_activation_orders_the_verified_profile_before_manual_services()
         event.startswith("run:") and "policy-transition" in event
         for event in backend.events
     )
+
+
+def test_initial_activation_prepares_the_scope_runtime_before_the_broker() -> None:
+    module = _module()
+    backend = _Backend(module)
+
+    _lifecycle(module, backend).initial_activate()
+
+    activated = next(
+        index
+        for index, event in enumerate(backend.events)
+        if event.startswith(
+            "run:/usr/libexec/omarchy-privilege/policy-image-preparer activate"
+        )
+    )
+    runtime = backend.events.index("prepare-scope-runtime")
+    broker = backend.events.index("start:omarchy-privilege-broker.service")
+    assert activated < runtime < broker
 
 
 def test_initial_activation_refuses_a_current_profile_mismatch_before_commands() -> (
@@ -373,7 +394,9 @@ def test_disable_leaves_maintenance_when_native_settlement_fails() -> None:
         fail="policy-image-preparer maintenance",
     )
 
-    with pytest.raises(module.LifecycleError, match="policy-image-preparer maintenance"):
+    with pytest.raises(
+        module.LifecycleError, match="policy-image-preparer maintenance"
+    ):
         _lifecycle(module, backend).disable()
 
     assert backend.mode == b"maintenance\n"

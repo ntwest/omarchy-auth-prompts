@@ -130,6 +130,8 @@ class Backend(Protocol):
 
     def fresh_runtime_absent(self, paths: Paths) -> bool: ...
 
+    def prepare_scope_runtime(self, path: Path) -> None: ...
+
     def write_maintenance(self, path: Path) -> None: ...
 
     def write_disabled(self, path: Path) -> None: ...
@@ -165,6 +167,26 @@ def _secure_ancestors(path: Path) -> bool:
         if current == current.parent:
             return True
         current = current.parent
+
+
+def _cgroup2_root_mount() -> bool:
+    try:
+        lines = Path("/proc/1/mountinfo").read_text(encoding="ascii").splitlines()
+    except OSError as error:
+        raise LifecycleError("cgroup mount information is unavailable") from error
+    for line in lines:
+        before, separator, after = line.partition(" - ")
+        fields = before.split()
+        filesystem = after.split()
+        if (
+            separator
+            and len(fields) > 4
+            and fields[4] == "/sys/fs/cgroup"
+            and filesystem
+            and filesystem[0] == "cgroup2"
+        ):
+            return True
+    return False
 
 
 @dataclass(slots=True)
@@ -254,6 +276,67 @@ class SystemBackend:
                 ) from error
             return False
         return True
+
+    def prepare_scope_runtime(self, path: Path) -> None:
+        if path != Path("/sys/fs/cgroup/omarchy-privilege"):
+            raise LifecycleError("scope runtime path is not fixed")
+        if not _cgroup2_root_mount():
+            raise LifecycleError("scope runtime requires the cgroup2 root")
+        if not _secure_ancestors(path):
+            raise LifecycleError("scope runtime parent is unsafe")
+        try:
+            parent = os.open(
+                path.parent,
+                os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW,
+            )
+        except OSError as error:
+            raise LifecycleError("scope runtime parent is unavailable") from error
+        created = False
+        try:
+            parent_details = os.fstat(parent)
+            if (
+                not stat.S_ISDIR(parent_details.st_mode)
+                or parent_details.st_uid != 0
+                or parent_details.st_gid != 0
+                or parent_details.st_mode & 0o022
+            ):
+                raise LifecycleError("scope runtime parent is unsafe")
+            try:
+                expected = os.stat(path.name, dir_fd=parent, follow_symlinks=False)
+            except FileNotFoundError:
+                try:
+                    os.mkdir(path.name, 0o700, dir_fd=parent)
+                except FileExistsError:
+                    pass
+                else:
+                    created = True
+                expected = os.stat(path.name, dir_fd=parent, follow_symlinks=False)
+            descriptor = os.open(
+                path.name,
+                os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW,
+                dir_fd=parent,
+            )
+            try:
+                details = os.fstat(descriptor)
+                if (
+                    details.st_dev != expected.st_dev
+                    or details.st_ino != expected.st_ino
+                    or not stat.S_ISDIR(details.st_mode)
+                    or details.st_uid != 0
+                    or details.st_gid != 0
+                ):
+                    raise LifecycleError("scope runtime changed")
+                if created:
+                    os.fchmod(descriptor, 0o700)
+                    details = os.fstat(descriptor)
+                if stat.S_IMODE(details.st_mode) != 0o700:
+                    raise LifecycleError("scope runtime is unsafe")
+            finally:
+                os.close(descriptor)
+        except OSError as error:
+            raise LifecycleError("scope runtime cannot be prepared") from error
+        finally:
+            os.close(parent)
 
     def _write_mode(self, path: Path, *, disabled: bool) -> None:
         if not _secure_ancestors(path):
@@ -518,6 +601,7 @@ class Lifecycle:
                 self.backend.run((str(self.paths.preparer), "status")),
                 activation.profile,
             )
+            self.backend.prepare_scope_runtime(self.paths.cgroup)
             self.backend.daemon_reload()
             self.backend.start(_BROKER_UNIT)
             if activation.starts_seat:

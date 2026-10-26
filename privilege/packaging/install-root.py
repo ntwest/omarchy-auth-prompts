@@ -879,6 +879,7 @@ def enroll(
         _ensure_directory(policy_directory, 0o700, required_uid)
         _ensure_directory(state / "outcomes", 0o700, required_uid)
         _ensure_directory(state / "requester-submissions", 0o700, required_uid)
+        _ensure_directory(state / "scopes", 0o700, required_uid)
         _ensure_directory(handles, 0o700, required_uid)
         mode = state / "mode"
         _write_initial(mode, b"maintenance\n", 0o644)
