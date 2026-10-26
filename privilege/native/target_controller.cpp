@@ -11,6 +11,7 @@
 #include <exception>
 #include <expected>
 #include <fcntl.h>
+#include <iostream>
 #include <memory>
 #include <optional>
 #include <poll.h>
@@ -48,6 +49,11 @@ namespace {
 [[nodiscard]] auto result_matches(const ExecutionResult &result,
                                   const RequestId &request_id) noexcept -> bool {
     return result.request_id.value == request_id.value;
+}
+
+auto report_target_commit_stage(const char *const stage, const Error error) -> void {
+    std::cerr << "target-controller commit stage=" << stage << " error=" << static_cast<int>(error)
+              << '\n';
 }
 
 [[nodiscard]] auto revoke_capability(RootValidatedRelayCapability &capability) -> Result<void> {
@@ -527,24 +533,29 @@ auto TargetController::begin_commit(const TargetControllerSeatFreshness &freshne
     -> Result<ExecutionResult> {
     const auto current = tick();
     if (!current.has_value()) {
+        report_target_commit_stage("tick_before_freshness", current.error());
         return std::unexpected{current.error()};
     }
     if (*current != TargetControllerState::precommit || !sources_bound_) {
+        report_target_commit_stage("precommit_sources", Error::denied);
         return std::unexpected{Error::denied};
     }
     const auto fresh = freshness.is_fresh(job_.request_id);
     if (!fresh.has_value()) {
         const auto cancelled = cancel_precommit();
-        return cancelled.has_value() ? Result<ExecutionResult>{std::unexpected{fresh.error()}}
-                                     : Result<ExecutionResult>{std::unexpected{cancelled.error()}};
+        const Error error = cancelled.has_value() ? fresh.error() : cancelled.error();
+        report_target_commit_stage("freshness", error);
+        return std::unexpected{error};
     }
     // Single-threaded callers cannot run a cancellation callback between the freshness decision
     // and this recheck. A relay or deadline change observed here cancels before commitment.
     const auto rechecked = tick();
     if (!rechecked.has_value()) {
+        report_target_commit_stage("tick_after_freshness", rechecked.error());
         return std::unexpected{rechecked.error()};
     }
     if (*rechecked != TargetControllerState::precommit) {
+        report_target_commit_stage("relay_or_capability", Error::denied);
         return std::unexpected{Error::denied};
     }
     const auto committed = committer.begin_commit(job_);
@@ -552,11 +563,13 @@ auto TargetController::begin_commit(const TargetControllerSeatFreshness &freshne
         // The committer did not prove durable commitment. Cancellation races safely with a
         // possible late commitment: Launcher then returns Committed rather than NotStarted.
         const auto cancelled = cancel_precommit();
-        return cancelled.has_value() ? Result<ExecutionResult>{std::unexpected{committed.error()}}
-                                     : Result<ExecutionResult>{std::unexpected{cancelled.error()}};
+        const Error error = cancelled.has_value() ? committed.error() : cancelled.error();
+        report_target_commit_stage("launcher", error);
+        return std::unexpected{error};
     }
     update_state(*committed);
     if (state_ != TargetControllerState::committed && state_ != TargetControllerState::finished) {
+        report_target_commit_stage("committed_state", Error::denied);
         return std::unexpected{Error::denied};
     }
     return *committed;

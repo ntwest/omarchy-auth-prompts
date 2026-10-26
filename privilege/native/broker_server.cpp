@@ -70,6 +70,11 @@ constexpr std::string_view root_broker_socket_path{
     "/run/omarchy-privilege-broker/broker.sock",
 };
 
+auto report_target_approve_stage(const std::string_view stage, const Error error) -> void {
+    std::cerr << "broker target-approve stage=" << stage << " error=" << static_cast<int>(error)
+              << '\n';
+}
+
 // This adapter has no transport input. It reloads the root-owned policy for every operation, so
 // a policy change between the service's admission check and signature verification refuses.
 class BrokerOriginProofSigner final : public OriginProofSigner {
@@ -936,48 +941,65 @@ struct BrokerStatusServer::Impl final {
     [[nodiscard]] auto approve_target(KernelPeer &peer, const Approval &approval)
         -> Result<SignedTargetExecutionResult> {
         if (target_result_crypto == nullptr || !has_current_policy_and_authority()) {
+            report_target_approve_stage("authority_before_verify", Error::denied);
             return std::unexpected{Error::denied};
         }
         auto found = seat_entry(peer, approval.request_id, approval.route_id);
         if (!found.has_value() || (*found)->seat_state == nullptr) {
-            return std::unexpected{found.has_value() ? Error::denied : found.error()};
+            const Error error = found.has_value() ? Error::denied : found.error();
+            report_target_approve_stage("seat_entry", error);
+            return std::unexpected{error};
         }
         const SignedChallengeV2 *const challenge =
             (*found)
                 ->challenge.transform([](const SignedChallengeV2 &value) { return &value; })
                 .value_or(nullptr);
         if (challenge == nullptr) {
+            report_target_approve_stage("retained_challenge", Error::denied);
             return std::unexpected{Error::denied};
         }
         const RouteEnrollment *const enrollment = policy->find_route(approval.route_id);
         auto launcher = launcher_for(approval.route_id);
         const auto public_key = policy->public_key_for_selected(approval.selected_key);
         if (enrollment == nullptr || !launcher.has_value() || !public_key.has_value()) {
+            report_target_approve_stage("route_launcher_key", Error::denied);
             return std::unexpected{Error::denied};
         }
         const auto deadline = (*launcher)->target_deadline(approval.request_id);
         if (!deadline.has_value()) {
+            report_target_approve_stage("deadline", deadline.error());
             return std::unexpected{deadline.error()};
         }
         auto receipt = OfflineApprovalVerifier::verify(challenge->challenge, approval, *public_key,
                                                        enrollment->route, *deadline);
         if (!receipt.has_value()) {
+            report_target_approve_stage("receipt_verify", receipt.error());
             return std::unexpected{receipt.error()};
         }
         if (!has_current_policy_and_authority()) {
             const auto cancelled = (*found)->controller->cancel_for_reply();
-            return std::unexpected{cancelled.has_value() ? Error::denied : cancelled.error()};
+            const Error error = cancelled.has_value() ? Error::denied : cancelled.error();
+            report_target_approve_stage("authority_after_verify", error);
+            return std::unexpected{error};
         }
         LauncherTargetControllerCommitter committer{**launcher, std::move(*receipt)};
         const auto committed = (*found)->controller->begin_commit(*(*found)->seat_state, committer);
         if (!committed.has_value()) {
+            report_target_approve_stage("controller_commit", committed.error());
             return std::unexpected{committed.error()};
         }
         const auto result = target_execution_result_for_challenge(TargetExchangeOperation::approve,
                                                                   *challenge, *committed);
-        return result.has_value()
-                   ? target_result_crypto->sign_target_result(*result, enrollment->target_broker)
-                   : Result<SignedTargetExecutionResult>{std::unexpected{result.error()}};
+        if (!result.has_value()) {
+            report_target_approve_stage("result_encode", result.error());
+            return std::unexpected{result.error()};
+        }
+        const auto signed_result =
+            target_result_crypto->sign_target_result(*result, enrollment->target_broker);
+        if (!signed_result.has_value()) {
+            report_target_approve_stage("result_sign", signed_result.error());
+        }
+        return signed_result;
     }
 
     [[nodiscard]] auto target_result(KernelPeer &peer, const RequestId &request_id,

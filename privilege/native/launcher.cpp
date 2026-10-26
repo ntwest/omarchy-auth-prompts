@@ -28,6 +28,7 @@
 #include <fstream>
 #include <functional>
 #include <grp.h>
+#include <iostream>
 #include <limits>
 #include <linux/prctl.h>
 #include <map>
@@ -162,6 +163,10 @@ auto precommit_sources_live(const JobRecord &record, const LauncherOptions &opti
                LauncherOptions::ControllerRequirement::disposable_guest_compatibility;
     }
     return record.precommit_sources->live();
+}
+
+auto report_launcher_commit_stage(const char *const stage, const Error error) -> void {
+    std::cerr << "launcher commit stage=" << stage << " error=" << static_cast<int>(error) << '\n';
 }
 
 auto process_start(const ProcessId pid) -> ProcessStartIdentity {
@@ -1448,7 +1453,11 @@ auto Launcher::begin_commit(OwnedJob &job, const ApprovalReceipt &receipt,
         std::scoped_lock const guard{impl_->mutex};
         const auto found = impl_->jobs.find(job.request_id.value);
         if (found == impl_->jobs.end()) {
-            return impl_->outcomes.query(job.request_id);
+            const auto outcome = impl_->outcomes.query(job.request_id);
+            if (!outcome.has_value()) {
+                report_launcher_commit_stage("outcome_lookup", outcome.error());
+            }
+            return outcome;
         }
         record = found->second;
         const auto held_approval_frame = [&record] -> Result<Bytes> {
@@ -1479,6 +1488,7 @@ auto Launcher::begin_commit(OwnedJob &job, const ApprovalReceipt &receipt,
             !precommit_sources_live(*record, impl_->options) ||
             !verify_scope(record->scope).has_value() ||
             !verify_instance(impl_->instance).has_value()) {
+            report_launcher_commit_stage("precommit_guard", Error::denied);
             const auto refused = refuse_precommit(impl_->outcomes, job.request_id, Error::denied);
             impl_->jobs.erase(found);
             return refused;
@@ -1490,6 +1500,7 @@ auto Launcher::begin_commit(OwnedJob &job, const ApprovalReceipt &receipt,
             measured->file_identity != record->invocation.executable.file_identity ||
             ::fstat(record->executable.get(), &pinned) != 0 ||
             identity_bytes(pinned) != measured->file_identity || !start_held_pair(*record)) {
+            report_launcher_commit_stage("executable_or_held_pair", Error::denied);
             const auto refused = refuse_precommit(impl_->outcomes, job.request_id, Error::denied);
             impl_->jobs.erase(found);
             return refused;
@@ -1505,6 +1516,7 @@ auto Launcher::begin_commit(OwnedJob &job, const ApprovalReceipt &receipt,
             kill_pidfd(record->parent_pidfd.get());
             const auto refused =
                 refuse_precommit(impl_->outcomes, job.request_id, Error::unavailable);
+            report_launcher_commit_stage("handoff", Error::unavailable);
             impl_->jobs.erase(found);
             return refused;
         }
@@ -1530,6 +1542,7 @@ auto Launcher::begin_commit(OwnedJob &job, const ApprovalReceipt &receipt,
             kill_pidfd(record->child_pidfd.get());
             kill_pidfd(record->parent_pidfd.get());
             const auto refused = refuse_precommit(impl_->outcomes, job.request_id, agent.error());
+            report_launcher_commit_stage("polkit_agent", agent.error());
             impl_->jobs.erase(found);
             return refused;
         }
@@ -1539,6 +1552,7 @@ auto Launcher::begin_commit(OwnedJob &job, const ApprovalReceipt &receipt,
             !verify_scope(record->scope).has_value() ||
             !verify_instance(impl_->instance).has_value() ||
             !pidfd_alive(record->parent_pidfd.get()) || !pidfd_alive(record->child_pidfd.get())) {
+            report_launcher_commit_stage("post_agent_liveness", Error::denied);
             kill_pidfd(record->child_pidfd.get());
             kill_pidfd(record->parent_pidfd.get());
             const auto refused = refuse_precommit(impl_->outcomes, job.request_id, Error::denied);
@@ -1547,6 +1561,7 @@ auto Launcher::begin_commit(OwnedJob &job, const ApprovalReceipt &receipt,
         }
         auto committed = impl_->outcomes.commit(job.request_id, record->child);
         if (!committed.has_value()) {
+            report_launcher_commit_stage("outcome_commit", committed.error());
             kill_pidfd(record->child_pidfd.get());
             kill_pidfd(record->parent_pidfd.get());
             impl_->jobs.erase(found);
@@ -1557,6 +1572,7 @@ auto Launcher::begin_commit(OwnedJob &job, const ApprovalReceipt &receipt,
         job.child = record->child;
         job.state = ExecutionState::committed;
         if (handoff != nullptr && !handoff->send_committed(job.request_id)) {
+            report_launcher_commit_stage("committed_handoff", Error::unavailable);
             kill_pidfd(record->child_pidfd.get());
             kill_pidfd(record->parent_pidfd.get());
             record->stop_authentication.store(true);
@@ -1565,6 +1581,7 @@ auto Launcher::begin_commit(OwnedJob &job, const ApprovalReceipt &receipt,
         }
         const char release = 'G';
         if (!write_exact(record->start_barrier.get(), &release, 1U)) {
+            report_launcher_commit_stage("start_release", Error::unavailable);
             kill_pidfd(record->child_pidfd.get());
             kill_pidfd(record->parent_pidfd.get());
             return impl_->outcomes.query(job.request_id);
