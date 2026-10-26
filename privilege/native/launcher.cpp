@@ -1012,6 +1012,16 @@ auto canonical_wire_boot_identity(const BootIdentity &raw_boot_identity) -> Resu
     if (raw_boot_identity.value.size() != 32U) {
         return std::unexpected{Error::invalid_input};
     }
+    return raw_boot_identity;
+}
+
+namespace {
+
+auto canonical_v1_wire_boot_identity(const BootIdentity &raw_boot_identity)
+    -> Result<BootIdentity> {
+    if (raw_boot_identity.value.size() != 32U) {
+        return std::unexpected{Error::invalid_input};
+    }
     constexpr std::string_view digits{"0123456789abcdef"};
     BootIdentity result;
     result.value.reserve(64U);
@@ -1025,11 +1035,12 @@ auto canonical_wire_boot_identity(const BootIdentity &raw_boot_identity) -> Resu
     return result;
 }
 
+} // namespace
+
 struct Launcher::Impl final {
     AuthorityInstance instance;
     Route route;
     MachineIdentity requester_broker;
-    std::chrono::steady_clock::time_point route_deadline;
     OutcomeStore &outcomes;
     LauncherOptions options;
     std::vector<UserId> administrator_uids;
@@ -1044,10 +1055,8 @@ struct Launcher::Impl final {
          MachineIdentity source_requester_broker, OutcomeStore &source_outcomes,
          std::vector<UserId> administrators, const LauncherOptions source_options)
         : instance{std::move(source_instance)}, route{source_route},
-          requester_broker{std::move(source_requester_broker)},
-          route_deadline{std::chrono::steady_clock::now() + source_route.remaining_lifetime},
-          outcomes{source_outcomes}, options{source_options},
-          administrator_uids{std::move(administrators)} {}
+          requester_broker{std::move(source_requester_broker)}, outcomes{source_outcomes},
+          options{source_options}, administrator_uids{std::move(administrators)} {}
 
     auto retain_authentication_and_erase(const RequestId &request_id,
                                          const std::shared_ptr<JobRecord> &record) -> void {
@@ -1147,8 +1156,8 @@ auto Launcher::prepare_job(const Invocation &invocation, const Scope &scope,
     -> Result<OwnedJob> {
     std::scoped_lock const guard{impl_->mutex};
     const auto now = std::chrono::steady_clock::now();
-    auto deadline = derive_target_deadline(now, scope.deadline, impl_->route_deadline,
-                                           impl_->options.pending_approval_timeout);
+    auto deadline =
+        derive_target_deadline(now, scope.deadline, impl_->options.pending_approval_timeout);
     if (::geteuid() != 0 || !one_thread_only() || scope.route_id.value != impl_->route.id.value ||
         scope.state != ScopeState::active || scope.launcher.uid != managed_requester_uid ||
         owner.owner_.route_id.value != impl_->route.id.value ||
@@ -1180,7 +1189,7 @@ auto Launcher::prepare_job(const Invocation &invocation, const Scope &scope,
     }
     auto record = std::make_shared<JobRecord>();
     record->invocation = invocation;
-    auto wire_boot = canonical_wire_boot_identity(impl_->instance.broker_boot_identity);
+    auto wire_boot = canonical_v1_wire_boot_identity(impl_->instance.broker_boot_identity);
     if (!wire_boot.has_value()) {
         return std::unexpected{wire_boot.error()};
     }
@@ -1244,8 +1253,8 @@ auto Launcher::prepare_onward_job(const Invocation &invocation, const Scope &sco
     -> Result<OwnedJob> {
     std::scoped_lock const guard{impl_->mutex};
     const auto now = std::chrono::steady_clock::now();
-    const auto deadline = derive_target_deadline(now, scope.deadline, impl_->route_deadline,
-                                                 impl_->options.pending_approval_timeout);
+    const auto deadline =
+        derive_target_deadline(now, scope.deadline, impl_->options.pending_approval_timeout);
     const auto invocation_hash = invocation_digest(invocation);
     const auto &origin = preflight.preflight();
     const auto &attestation = preflight.attestation();
@@ -1786,16 +1795,14 @@ auto validate_invocation_form(const Invocation &invocation) -> Result<void> {
 
 auto derive_target_deadline(const std::chrono::steady_clock::time_point now,
                             const std::chrono::nanoseconds absolute_scope_deadline,
-                            const std::chrono::steady_clock::time_point route_deadline,
                             const std::chrono::nanoseconds approval_duration)
     -> Result<std::chrono::steady_clock::time_point> {
     const std::chrono::steady_clock::time_point scope_deadline{absolute_scope_deadline};
-    if (scope_deadline <= now || route_deadline <= now ||
-        approval_duration <= std::chrono::nanoseconds{0} ||
+    if (scope_deadline <= now || approval_duration <= std::chrono::nanoseconds{0} ||
         approval_duration > Limits::maximum_approval_duration) {
         return std::unexpected{Error::expired};
     }
-    return std::min({scope_deadline, route_deadline, now + approval_duration});
+    return std::min(scope_deadline, now + approval_duration);
 }
 
 auto measure_executable_identity(const Bytes &path, const UserId requester_uid)

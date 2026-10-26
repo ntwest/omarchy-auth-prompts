@@ -164,6 +164,14 @@ def test_challenge_round_trip_matches_the_cross_language_vector() -> None:
     assert decode_challenge_v2(encoded) == challenge
 
 
+def test_challenge_round_trip_preserves_a_raw_binary_boot_identity() -> None:
+    boot_identity = b"\x00\xff" + bytes(range(30))
+    challenge = replace(_challenge(), broker_boot_identity=boot_identity)
+
+    assert len(boot_identity) == 32
+    assert decode_challenge_v2(encode_challenge_v2(challenge)) == challenge
+
+
 def test_approval_record_matches_the_cross_language_vector() -> None:
     """PAP v2 signs the SHA-256 digest of the complete framed V2 challenge."""
     schema = _schema()

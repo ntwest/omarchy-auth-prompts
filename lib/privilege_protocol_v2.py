@@ -215,7 +215,7 @@ def _validate_challenge(challenge: object) -> ChallengeV2:
         raise ProtocolV2Error("challenge has an unsupported version or purpose")
     _identifier(challenge.request_id, size=16, label="request ID")
     _identifier(challenge.target_preflight_nonce, size=32, label="target preflight nonce")
-    _field(challenge.broker_boot_identity, label="broker boot identity")
+    _binary_field(challenge.broker_boot_identity, label="broker boot identity")
     _u64(challenge.policy_generation, label="policy generation")
     _identifier(challenge.route_id, size=16, label="route ID")
     if not _is_integer(challenge.approval_deadline_ns) or not 0 <= challenge.approval_deadline_ns <= MAX_APPROVAL_DEADLINE_NS:
@@ -279,7 +279,7 @@ def encode_challenge_v2(challenge: object) -> bytes:
             bytes((int(value.purpose),)),
             value.request_id,
             value.target_preflight_nonce,
-            _length_field(value.broker_boot_identity, label="broker boot identity"),
+            _binary_length_field(value.broker_boot_identity, label="broker boot identity"),
             _u64(value.policy_generation, label="policy generation"),
             value.route_id,
             _u64(value.approval_deadline_ns, label="approval deadline"),
@@ -326,7 +326,7 @@ def decode_challenge_v2(frame: object) -> ChallengeV2:
         raise ProtocolV2Error("challenge has an unsupported version or purpose")
     request_id, reader = reader.take(16)
     nonce, reader = reader.take(32)
-    boot, reader = reader.field(label="broker boot identity")
+    boot, reader = reader.binary_field(label="broker boot identity")
     policy_generation, reader = reader.u64()
     route_id, reader = reader.take(16)
     deadline, reader = reader.u64()

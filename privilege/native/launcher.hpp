@@ -106,7 +106,6 @@ class OfflineApprovalVerifier final {
     -> Result<ExecutableIdentity>;
 [[nodiscard]] auto derive_target_deadline(std::chrono::steady_clock::time_point now,
                                           std::chrono::nanoseconds absolute_scope_deadline,
-                                          std::chrono::steady_clock::time_point route_deadline,
                                           std::chrono::nanoseconds approval_duration)
     -> Result<std::chrono::steady_clock::time_point>;
 

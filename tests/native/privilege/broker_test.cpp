@@ -2241,9 +2241,7 @@ template <typename Mutator>
                                                 "/var/lib/omarchy-privilege/not-a-broker-key");
     const auto helper_failure_replay = sign_v2_fixture(*policy, *helper_challenge, helper_fixture,
                                                        "/var/lib/omarchy-privilege/target-broker");
-    const privilege::Bytes expected_wire_boot_bytes =
-        bytes("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f");
-    return challenge->broker_boot_identity.value == expected_wire_boot_bytes &&
+    return challenge->broker_boot_identity.value == policy->boot_identity().value &&
            !claim_replay.has_value() && !helper_failure.has_value() &&
            !helper_failure_replay.has_value() &&
            v2_mutation_refused(

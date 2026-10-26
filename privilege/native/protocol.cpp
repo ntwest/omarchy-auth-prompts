@@ -351,7 +351,7 @@ template <std::size_t Size>
     }
     const auto deadline = static_cast<std::uint64_t>(challenge.approval_deadline.count());
     return deadline <= static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()) &&
-           field_is_valid(challenge.broker_boot_identity.value) &&
+           binary_field_is_valid(challenge.broker_boot_identity.value) &&
            field_is_valid(challenge.requester.pinned_key) &&
            field_is_valid(challenge.target.pinned_key) &&
            field_is_valid(challenge.seat.pinned_key) &&

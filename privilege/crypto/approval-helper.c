@@ -358,7 +358,7 @@ static int parse_challenge(const u_char *frame, size_t frame_len, uint8_t expect
 	    take_bytes(&at, &left, 32, &field) ||
 	    (expected == 6 && !bytes_nonzero(field, 32)) ||
 	    take_field(&at, &left, &field, &field_len) ||
-	    !field_ok(field, field_len, 1) || take_u64(&at, &left, &ignored) ||
+	    (expected == 6 ? field_len == 0 || field_len > MAX_PAYLOAD : !field_ok(field, field_len, 1)) || take_u64(&at, &left, &ignored) ||
 	    take_bytes(&at, &left, 16, &field) ||
 	    (expected == 6 && !bytes_nonzero(field, 16)) ||
 	    take_u64(&at, &left, &ignored) || ignored > INT64_MAX) return -1;

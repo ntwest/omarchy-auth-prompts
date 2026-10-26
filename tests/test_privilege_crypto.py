@@ -449,16 +449,49 @@ def _approval_record() -> bytes:
     )
 
 
-def _challenge_v2_frame(*, environment_policy: bytes = b"stock-pkexec-v1") -> bytes:
+def _challenge_frame_with_boot_identity(
+    *,
+    purpose: BrokerPurpose,
+    broker_boot_identity: bytes,
+    environment_policy: bytes = b"stock-pkexec-v1",
+) -> bytes:
+    """Replace only the V1/V2-shared boot field while retaining canonical framing."""
+    old = _challenge_frame(purpose, environment_policy=environment_policy)
+    boot_offset = 4 + 4 + 1 + 16 + 32
+    original_boot_length = int.from_bytes(old[boot_offset : boot_offset + 4], "big")
+    payload = (
+        old[4:boot_offset]
+        + len(broker_boot_identity).to_bytes(4, "big")
+        + broker_boot_identity
+        + old[boot_offset + 4 + original_boot_length :]
+    )
+    return len(payload).to_bytes(4, "big") + payload
+
+
+def _challenge_v2_frame(
+    *,
+    environment_policy: bytes = b"stock-pkexec-v1",
+    broker_boot_identity: bytes = b"boot",
+) -> bytes:
     """V1 invocation grammar with only the specified v2 origin binding added."""
-    old = _challenge_frame(
-        BrokerPurpose.CHALLENGE, environment_policy=environment_policy
+    old = _challenge_frame_with_boot_identity(
+        purpose=BrokerPurpose.CHALLENGE,
+        broker_boot_identity=broker_boot_identity,
+        environment_policy=environment_policy,
     )
     administrator_policy = b"\x00\x00\x00\x06policy"
     offset = old.index(administrator_policy) + len(administrator_policy)
     binding = bytes(range(32, 64))
     payload = (2).to_bytes(4, "big") + b"\x06" + old[9:offset] + binding + old[offset:]
     return len(payload).to_bytes(4, "big") + payload
+
+
+def _challenge_v1_with_raw_boot_identity(boot_identity: bytes) -> bytes:
+    """Return a structurally canonical V1 frame that only violates V1 boot text."""
+    return _challenge_frame_with_boot_identity(
+        purpose=BrokerPurpose.CHALLENGE,
+        broker_boot_identity=boot_identity,
+    )
 
 
 @pytest.mark.parametrize(
@@ -531,14 +564,19 @@ def _replace_bytes(record: bytes, offset: int, size: int, value: bytes) -> bytes
 
 
 def _v2_challenge_zero_identifiers(frame: bytes) -> tuple[bytes, ...]:
-    caller_uid_offset = 97
+    boot_length_offset = 4 + 4 + 1 + 16 + 32
+    boot_length = int.from_bytes(
+        frame[boot_length_offset : boot_length_offset + 4], "big"
+    )
+    route_id_offset = boot_length_offset + 4 + boot_length + 8
+    caller_uid_offset = route_id_offset + 16 + 8
     for _ in range(3):
         size = int.from_bytes(frame[caller_uid_offset:caller_uid_offset + 4], "big")
         caller_uid_offset += 4 + size
     return (
         _replace_bytes(frame, 9, 16, bytes(16)),
         _replace_bytes(frame, 25, 32, bytes(32)),
-        _replace_bytes(frame, 73, 16, bytes(16)),
+        _replace_bytes(frame, route_id_offset, 16, bytes(16)),
         _replace_bytes(frame, caller_uid_offset, 4, bytes(4)),
     )
 
@@ -874,7 +912,9 @@ def test_target_exchange_result_broker_signer_has_its_own_canonical_purpose(
     ).returncode != 0
 
 
-def test_v2_broker_challenge_is_bound_to_exact_schema_and_namespace(tmp_path: Path) -> None:
+def test_v2_broker_challenge_with_raw_boot_identity_uses_exact_schema_and_namespace(
+    tmp_path: Path,
+) -> None:
     proof = _require_crypto_proof()
     key = tmp_path / "broker"
     generated = subprocess.run(
@@ -882,7 +922,8 @@ def test_v2_broker_challenge_is_bound_to_exact_schema_and_namespace(tmp_path: Pa
         capture_output=True, check=False,
     )
     assert generated.returncode == 0, generated.stderr.decode(errors="replace")
-    frame = _challenge_v2_frame()
+    boot_identity = b"\x00\xff" + bytes(range(30))
+    frame = _challenge_v2_frame(broker_boot_identity=boot_identity)
     public_key = base64.b64decode(key.with_suffix(".pub").read_text().split()[1])
     signer = [str(proof / "privilege-broker-sign"), "--purpose", "challenge-v2", "--key", str(key)]
     signed = subprocess.run(signer, input=frame, capture_output=True, check=False)
@@ -912,11 +953,17 @@ def test_v2_broker_challenge_is_bound_to_exact_schema_and_namespace(tmp_path: Pa
         [str(proof / "privilege-broker-sign"), "--purpose", "challenge", "--key", str(key)],
         input=frame, capture_output=True, check=False,
     ).returncode != 0
+    assert subprocess.run(
+        [str(proof / "privilege-broker-sign"), "--purpose", "challenge", "--key", str(key)],
+        input=_challenge_v1_with_raw_boot_identity(boot_identity),
+        capture_output=True,
+        check=False,
+    ).returncode != 0
     binding_start = frame.index(bytes(range(32, 64)))
     argc_offset = binding_start + 32
     short_binding = frame[4:binding_start] + frame[binding_start + 1:]
     stdin_offset = frame.rindex(b"\x00\x00\x00\x00\x09requester")
-    for malformed in (
+    for index, malformed in enumerate((
         frame[:8] + b"\x01" + frame[9:],  # v2 version with v1 purpose
         frame[:4] + (1).to_bytes(4, "big") + frame[8:],  # v1 version with v2 purpose
         frame[:-1],
@@ -925,9 +972,9 @@ def test_v2_broker_challenge_is_bound_to_exact_schema_and_namespace(tmp_path: Pa
         frame[:argc_offset] + (65).to_bytes(4, "big") + frame[argc_offset + 4:],
         frame[:stdin_offset] + b"\x01" + frame[stdin_offset + 1:],
         *_v2_challenge_zero_identifiers(frame),
-    ):
+    )):
         refused = subprocess.run(signer, input=malformed, capture_output=True, check=False)
-        assert refused.returncode != 0
+        assert refused.returncode != 0, index
     for index, malformed in enumerate((
         frame[:4] + (1).to_bytes(4, "big") + frame[8:],
         *_v2_challenge_zero_identifiers(frame),

@@ -363,6 +363,32 @@ auto hex(const privilege::Bytes &data) -> std::string {
            !privilege::decode_approval_record_v2(*v1_approval_bytes).has_value();
 }
 
+[[nodiscard]] auto binary_v2_boot_identity_round_trips() -> bool {
+    auto source = v2_challenge();
+    if (!source.has_value()) {
+        return false;
+    }
+    source->broker_boot_identity.value = {
+        std::byte{0x00}, std::byte{0xff}, std::byte{0x80}, std::byte{0x01}, std::byte{0x02},
+        std::byte{0x03}, std::byte{0x04}, std::byte{0x05}, std::byte{0x06}, std::byte{0x07},
+        std::byte{0x08}, std::byte{0x09}, std::byte{0x0a}, std::byte{0x0b}, std::byte{0x0c},
+        std::byte{0x0d}, std::byte{0x0e}, std::byte{0x0f}, std::byte{0x10}, std::byte{0x11},
+        std::byte{0x12}, std::byte{0x13}, std::byte{0x14}, std::byte{0x15}, std::byte{0x16},
+        std::byte{0x17}, std::byte{0x18}, std::byte{0x19}, std::byte{0x1a}, std::byte{0x1b},
+        std::byte{0x1c}, std::byte{0x1d},
+    };
+    const auto encoded = privilege::encode_challenge_v2(*source);
+    const auto decoded = encoded.has_value()
+                             ? privilege::decode_challenge_v2(*encoded)
+                             : privilege::Result<privilege::ChallengeV2>{
+                                   std::unexpected{privilege::Error::invalid_input}};
+    auto v1 = challenge();
+    v1.broker_boot_identity = source->broker_boot_identity;
+    return encoded.has_value() && decoded.has_value() &&
+           decoded->broker_boot_identity.value == source->broker_boot_identity.value &&
+           !privilege::encode_challenge(v1).has_value();
+}
+
 } // namespace
 
 auto main() -> int {
@@ -494,7 +520,7 @@ auto main() -> int {
     auto wrong_challenge_purpose = original;
     wrong_challenge_purpose.purpose = privilege::SignedPurpose::approval;
     return privilege::approval_record_for_challenge(wrong_challenge_purpose).has_value() ||
-                   !v2_records_are_canonical()
+                   !v2_records_are_canonical() || !binary_v2_boot_identity_round_trips()
                ? 1
                : 0;
 }

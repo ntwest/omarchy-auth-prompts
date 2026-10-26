@@ -300,7 +300,18 @@ auto fingerprint_wire_test() -> bool {
                       "measured executable identity encodes in Challenge") &&
                 valid;
     }
-    const privilege::BootIdentity raw_boot{.value = privilege::Bytes(32U, std::byte{})};
+    const privilege::BootIdentity raw_boot{
+        .value =
+            {
+                std::byte{0x00}, std::byte{0xff}, std::byte{0x80}, std::byte{0x01}, std::byte{0x02},
+                std::byte{0x03}, std::byte{0x04}, std::byte{0x05}, std::byte{0x06}, std::byte{0x07},
+                std::byte{0x08}, std::byte{0x09}, std::byte{0x0a}, std::byte{0x0b}, std::byte{0x0c},
+                std::byte{0x0d}, std::byte{0x0e}, std::byte{0x0f}, std::byte{0x10}, std::byte{0x11},
+                std::byte{0x12}, std::byte{0x13}, std::byte{0x14}, std::byte{0x15}, std::byte{0x16},
+                std::byte{0x17}, std::byte{0x18}, std::byte{0x19}, std::byte{0x1a}, std::byte{0x1b},
+                std::byte{0x1c}, std::byte{0x1d},
+            },
+    };
     wire.broker_boot_identity = raw_boot;
     valid = check(!privilege::encode_challenge(wire).has_value(),
                   "raw boot digest cannot be a Challenge field") &&
@@ -308,15 +319,17 @@ auto fingerprint_wire_test() -> bool {
     const auto wire_boot = privilege::canonical_wire_boot_identity(raw_boot);
     valid = check(wire_boot.has_value(), "canonical boot digest exists") && valid;
     if (wire_boot.has_value()) {
-        wire.broker_boot_identity = *wire_boot;
-        valid =
-            check(
-                wire.broker_boot_identity.value ==
-                        bytes("0000000000000000000000000000000000000000000000000000000000000000") &&
-                    privilege::encode_challenge(wire).has_value(),
-                "canonical boot digest encodes in Challenge") &&
-            valid;
+        auto v2 = wire_challenge_v2();
+        v2.broker_boot_identity = *wire_boot;
+        valid = check(wire_boot->value == raw_boot.value &&
+                          privilege::encode_challenge_v2(v2).has_value(),
+                      "canonical raw boot digest encodes in ChallengeV2") &&
+                valid;
     }
+    wire.broker_boot_identity.value =
+        bytes("0000000000000000000000000000000000000000000000000000000000000000");
+    valid = check(privilege::encode_challenge(wire).has_value(), "V1 boot identity remains text") &&
+            valid;
     return valid;
 }
 
@@ -478,39 +491,34 @@ auto main() -> int {
 
     const auto now = std::chrono::steady_clock::time_point{std::chrono::seconds{10'000}};
     const auto scope = now + std::chrono::seconds{100};
-    const auto route = now + std::chrono::seconds{500};
-    const auto deadline = privilege::derive_target_deadline(now, scope.time_since_epoch(), route,
-                                                            std::chrono::seconds{120});
+    const auto deadline =
+        privilege::derive_target_deadline(now, scope.time_since_epoch(), std::chrono::seconds{120});
     valid = check(deadline.has_value() && *deadline == scope, "absolute uptime over 600 seconds") &&
             valid;
-    const auto short_route = privilege::derive_target_deadline(
-        now, (now + std::chrono::seconds{300}).time_since_epoch(), now + std::chrono::seconds{45},
-        std::chrono::seconds{120});
-    valid = check(short_route.has_value() && *short_route == now + std::chrono::seconds{45},
-                  "shorter route expiry") &&
+    const auto short_scope = privilege::derive_target_deadline(
+        now, (now + std::chrono::seconds{45}).time_since_epoch(), std::chrono::seconds{120});
+    valid = check(short_scope.has_value() && *short_scope == now + std::chrono::seconds{45},
+                  "current route lease expiry") &&
             valid;
     const auto configured = privilege::derive_target_deadline(
-        now, (now + std::chrono::seconds{500}).time_since_epoch(), now + std::chrono::seconds{500},
-        std::chrono::seconds{300});
+        now, (now + std::chrono::seconds{500}).time_since_epoch(), std::chrono::seconds{300});
     valid = check(configured.has_value() && *configured == now + std::chrono::seconds{300},
                   "configured pending approval timeout") &&
             valid;
-    const auto zero_policy = privilege::derive_target_deadline(now, scope.time_since_epoch(), route,
+    const auto zero_policy = privilege::derive_target_deadline(now, scope.time_since_epoch(),
                                                                std::chrono::nanoseconds{0});
     valid = check(!zero_policy.has_value(), "zero pending timeout") && valid;
-    const auto excessive_policy = privilege::derive_target_deadline(
-        now, scope.time_since_epoch(), route, std::chrono::seconds{601});
+    const auto excessive_policy =
+        privilege::derive_target_deadline(now, scope.time_since_epoch(), std::chrono::seconds{601});
     valid = check(!excessive_policy.has_value(), "pending timeout above cap") && valid;
     const auto expired = privilege::derive_target_deadline(
-        now, (now - std::chrono::nanoseconds{1}).time_since_epoch(), route,
-        std::chrono::seconds{120});
+        now, (now - std::chrono::nanoseconds{1}).time_since_epoch(), std::chrono::seconds{120});
     valid = check(!expired.has_value(), "expired absolute scope") && valid;
-    const auto at_boundary = privilege::derive_target_deadline(now, now.time_since_epoch(), route,
-                                                               std::chrono::seconds{120});
+    const auto at_boundary =
+        privilege::derive_target_deadline(now, now.time_since_epoch(), std::chrono::seconds{120});
     valid = check(!at_boundary.has_value(), "scope expiry at exact monotonic boundary") && valid;
     const auto one_tick = privilege::derive_target_deadline(
-        now, (now + std::chrono::nanoseconds{1}).time_since_epoch(), route,
-        std::chrono::seconds{120});
+        now, (now + std::chrono::nanoseconds{1}).time_since_epoch(), std::chrono::seconds{120});
     valid = check(one_tick.has_value() && *one_tick == now + std::chrono::nanoseconds{1},
                   "one nanosecond of scope lifetime remains") &&
             valid;
