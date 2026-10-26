@@ -407,6 +407,7 @@ def _target_client(channel: _PersistentRelayChannel) -> TargetExchangeClient:
         route=TargetExchangeRoute(
             route_id=ROUTE_ID,
             target_identity=TARGET_IDENTITY,
+            requester_identity=REQUESTER_BROKER.value,
             target_broker_pin=TARGET_BROKER,
         ),
         channel=channel,

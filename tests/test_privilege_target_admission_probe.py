@@ -304,6 +304,7 @@ def test_client_binds_the_signed_probe_to_the_exact_retained_challenge() -> None
         route=TargetExchangeRoute(
             route_id=_ROUTE,
             target_identity=b"target-route",
+            requester_identity=b"requester-machine",
             target_broker_pin=_TARGET,
         ),
         channel=channel,
@@ -339,6 +340,7 @@ def test_client_refuses_noncanonical_challenge_boot_identity(
         route=TargetExchangeRoute(
             route_id=_ROUTE,
             target_identity=b"target-route",
+            requester_identity=b"requester-machine",
             target_broker_pin=_TARGET,
         ),
         channel=_Channel(
@@ -362,6 +364,7 @@ def test_client_refuses_a_probe_that_the_signature_boundary_rejects() -> None:
         route=TargetExchangeRoute(
             route_id=_ROUTE,
             target_identity=b"target-route",
+            requester_identity=b"requester-machine",
             target_broker_pin=_TARGET,
         ),
         channel=channel,

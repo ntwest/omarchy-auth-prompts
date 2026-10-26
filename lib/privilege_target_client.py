@@ -144,6 +144,7 @@ class TargetExchangeRoute:
 
     route_id: bytes
     target_identity: bytes
+    requester_identity: bytes
     target_broker_pin: PublicKey
 
     def __post_init__(self) -> None:
@@ -151,6 +152,7 @@ class TargetExchangeRoute:
             len(self.route_id) != 16
             or not any(self.route_id)
             or not self.target_identity
+            or not self.requester_identity
             or not self.target_broker_pin.value
         ):
             raise TargetExchangeClientError("target exchange route is not enrolled")
@@ -280,7 +282,7 @@ class TargetExchangeClient:
                 != request.attestation.target_preflight_nonce
             )
             or challenge.challenge.requester
-            != request.attestation.requester_broker.value
+            != self._route.requester_identity
             or challenge.challenge.invocation != request.invocation
             or challenge.origin_signer != request.attestation.requester_broker
             or challenge.origin_record != request.origin_record

@@ -53,6 +53,7 @@ TARGET_NONCE = bytes(range(33, 65))
 TARGET_BROKER = PublicKey(b"target-broker")
 TARGET_IDENTITY = b"target-route"
 REQUESTER_BROKER = PublicKey(b"requester-broker")
+REQUESTER_IDENTITY = b"requester-machine"
 TARGET_BOOT_IDENTITY = b"b" * 32
 
 
@@ -239,7 +240,7 @@ class _Relay:
             policy_generation=7,
             route_id=ROUTE_ID,
             approval_deadline_ns=120_000_000_000,
-            requester=REQUESTER_BROKER.value,
+            requester=REQUESTER_IDENTITY,
             target=TARGET_IDENTITY,
             seat=b"seat-broker",
             attested_original_caller_uid=proof.caller_uid,
@@ -340,6 +341,7 @@ def _session(
         relay_channel=relay,
         route_id=ROUTE_ID,
         target_identity=TARGET_IDENTITY,
+        requester_identity=REQUESTER_IDENTITY,
         target_broker_pin=TARGET_BROKER,
         target_verifier=_Verifier(),
         requester_proofs=_RequesterProofs(events=events, sidecar=sidecar),
@@ -356,6 +358,7 @@ def _direct_session() -> tuple[PrivilegeRunSession, _Relay, list[str]]:
         relay_channel=relay,
         route_id=ROUTE_ID,
         target_identity=TARGET_IDENTITY,
+        requester_identity=REQUESTER_IDENTITY,
         target_broker_pin=TARGET_BROKER,
         target_verifier=_Verifier(),
         requester_proofs=RequesterProofClient(

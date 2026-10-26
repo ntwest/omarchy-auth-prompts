@@ -95,8 +95,7 @@ class NativeTargetExchangeSignatureVerifier:
         except CryptoError, ProtocolV2Error, TypeError, ValueError:
             return False
         return (
-            challenge.target == broker_pin.value
-            and challenge.route_id == route_id
+            challenge.route_id == route_id
             and challenge.request_id == request_id
         )
 

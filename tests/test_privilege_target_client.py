@@ -145,7 +145,7 @@ def _challenge_for_prepare(
         route_id=attestation.route_id,
         approval_deadline_ns=120_000_000_000,
         requester=(
-            attestation.requester_broker.value
+            b"requester-machine"
             if requester_identity is None
             else requester_identity
         ),
@@ -192,6 +192,7 @@ def _fixture() -> Fixture:
         route=TargetExchangeRoute(
             route_id=proof.route_id,
             target_identity=b"target-route",
+            requester_identity=b"requester-machine",
             target_broker_pin=PublicKey(b"target-broker"),
         ),
         prepare=prepare,
@@ -397,6 +398,52 @@ def test_prepare_accepts_distinct_target_identity_and_broker_signer() -> None:
     ]
 
 
+def test_prepare_accepts_machine_requester_identity_and_preserves_origin_broker() -> None:
+    fixture = _fixture()
+    requester_identity = b"requester-machine"
+    route = replace(fixture.route, requester_identity=requester_identity)
+    challenge = replace(
+        fixture.challenge,
+        challenge=replace(fixture.challenge.challenge, requester=requester_identity),
+    )
+    challenge = replace(challenge, frame=encode_challenge_v2(challenge.challenge))
+    response = encode_target_exchange_response(TargetPrepareSuccess(challenge))
+
+    assert challenge.challenge.requester != fixture.prepare.attestation.requester_broker.value
+    assert challenge.origin_signer == fixture.prepare.attestation.requester_broker
+    assert (
+        TargetExchangeClient(
+            route=route,
+            channel=Channel(response),
+            verifier=Verifier(),
+        ).prepare(fixture.prepare)
+        == challenge
+    )
+
+
+def test_prepare_rejects_swapped_target_and_requester_machine_identities() -> None:
+    fixture = _fixture()
+    requester_identity = b"requester-machine"
+    route = replace(fixture.route, requester_identity=requester_identity)
+    swapped = replace(
+        fixture.challenge,
+        challenge=replace(
+            fixture.challenge.challenge,
+            target=requester_identity,
+            requester=fixture.route.target_identity,
+        ),
+    )
+    swapped = replace(swapped, frame=encode_challenge_v2(swapped.challenge))
+    response = encode_target_exchange_response(TargetPrepareSuccess(swapped))
+
+    with pytest.raises(TargetExchangeUncertainOutcome):
+        TargetExchangeClient(
+            route=route,
+            channel=Channel(response),
+            verifier=Verifier(),
+        ).prepare(fixture.prepare)
+
+
 def _assert_prepare_is_uncertain(
     fixture: Fixture, challenge: SignedTargetChallenge
 ) -> None:
@@ -490,13 +537,10 @@ def test_prepare_rejects_a_different_origin_signer() -> None:
         ),
     )
 
-    _assert_prepare_is_uncertain(
-        fixture,
-        _challenge_for_prepare(
-            foreign_prepare,
-            requester_identity=fixture.prepare.attestation.requester_broker.value,
-        ),
+    challenge = _challenge_for_prepare(
+        foreign_prepare, requester_identity=fixture.route.requester_identity
     )
+    _assert_prepare_is_uncertain(fixture, challenge)
 
 
 @pytest.mark.parametrize(

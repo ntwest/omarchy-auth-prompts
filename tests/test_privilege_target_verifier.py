@@ -56,7 +56,7 @@ def _challenge() -> ChallengeV2:
         route_id=_ROUTE,
         approval_deadline_ns=120_000_000_000,
         requester=b"requester",
-        target=_TARGET.value,
+        target=b"target-machine",
         seat=b"seat",
         attested_original_caller_uid=1_000,
         attested_original_caller_pid=42,

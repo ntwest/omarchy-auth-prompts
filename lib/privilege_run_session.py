@@ -208,6 +208,7 @@ class PrivilegeRunSession:
         relay_channel: OriginRelayChannel,
         route_id: bytes,
         target_identity: bytes,
+        requester_identity: bytes,
         target_broker_pin: PublicKey,
         target_verifier: TargetExchangeSignatureVerifier,
         requester_proofs: RequesterProofSession,
@@ -222,6 +223,7 @@ class PrivilegeRunSession:
             route=TargetExchangeRoute(
                 route_id=route_id,
                 target_identity=target_identity,
+                requester_identity=requester_identity,
                 target_broker_pin=target_broker_pin,
             ),
             channel=relay_channel,
