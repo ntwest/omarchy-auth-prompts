@@ -80,6 +80,8 @@ class PrivilegeRunSessionFactory(Protocol):
         target_verifier: TargetExchangeSignatureVerifier,
         requester_proofs: RequesterProofSession,
         seat: SeatApprovalSession,
+        deadline_monotonic: float,
+        clock: Callable[[], float],
     ) -> PrivilegeRunSessionResult:
         """Return one session for the supplied fixed identities."""
         ...
@@ -238,6 +240,8 @@ class PrivilegeRunDriver:
                 target_verifier=self._target_verifier,
                 requester_proofs=requester_proofs,
                 seat=self._seat,
+                deadline_monotonic=self._lease.deadline_monotonic,
+                clock=self._clock,
             )
             result = session.run(request_id=request_id, invocation=invocation)
         except PrivilegeRunDriverError, RunSessionUnknownOutcome:

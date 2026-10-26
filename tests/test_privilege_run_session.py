@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from typing import TYPE_CHECKING
 
 import pytest
 from privilege_origin_v2 import OriginProof, OriginProofSidecar
@@ -32,6 +33,8 @@ from privilege_run_session import PrivilegeRunSession, RunSessionUnknownOutcome
 from privilege_target_exchange import (
     SignedTargetChallenge,
     SignedTargetExecutionResult,
+    TargetActiveResultRequest,
+    TargetActiveResultSuccess,
     TargetApproval,
     TargetApproveRequest,
     TargetApproveSuccess,
@@ -46,6 +49,9 @@ from privilege_target_exchange import (
     encode_target_exchange_response,
     encode_target_execution_result_record,
 )
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 ROUTE_ID = bytes(range(1, 17))
 REQUEST_ID = bytes(range(17, 33))
@@ -138,6 +144,12 @@ class _Relay:
     digest: bytes
     latest_challenge: SignedTargetChallenge | None = field(default=None, init=False)
     result: SignedTargetExecutionResult | None = field(default=None, init=False)
+    active_result: SignedTargetExecutionResult | None = field(default=None, init=False)
+    active_kinds: list[TargetOutcomeKind] = field(
+        default_factory=lambda: [TargetOutcomeKind.EXITED]
+    )
+    foreign_active_result: bool = False
+    active_transport_failure: bool = False
 
     def exchange(self, request: bytes) -> bytes:
         if request.startswith(b"PRAQ\x01"):
@@ -200,6 +212,35 @@ class _Relay:
             return encode_target_exchange_response(
                 TargetPrepareSuccess(challenge=self.latest_challenge)
             )
+        if isinstance(request, TargetActiveResultRequest):
+            self.events.append("active-result")
+            assert request.request_id == REQUEST_ID
+            assert self.result is not None
+            if self.active_transport_failure:
+                raise ValueError("active result transport failed")
+            kind = self.active_kinds.pop(0)
+            outcome = replace(
+                self.result.state.outcome,
+                kind=kind,
+                code=(
+                    0
+                    if kind is TargetOutcomeKind.EXITED
+                    else 15 if kind is TargetOutcomeKind.SIGNALED else None
+                ),
+                route_id=b"f" * 16 if self.foreign_active_result else ROUTE_ID,
+            )
+            state = TargetExecutionResult(
+                operation=TargetExchangeOperation.ACTIVE_RESULT,
+                outcome=outcome,
+            )
+            result = SignedTargetExecutionResult(
+                state=state,
+                record=encode_target_execution_result_record(state),
+                signature=b"target-active-result-signature",
+                signer=TARGET_BROKER,
+            )
+            self.active_result = result
+            return encode_target_exchange_response(TargetActiveResultSuccess(result))
         if not isinstance(request, TargetApproveRequest):
             raise AssertionError("relay received an unexpected target operation")
         self.events.append("approve")
@@ -317,8 +358,23 @@ class _Seat:
         )
 
 
+def _zero_clock() -> float:
+    return 0.0
+
+
+def _noop_sleep(_seconds: float) -> None:
+    return None
+
+
 def _session(
-    *, seat_fails: bool = False, cleanup_error: bool = False
+    *,
+    seat_fails: bool = False,
+    cleanup_error: bool = False,
+    active_kinds: list[TargetOutcomeKind] | None = None,
+    foreign_active_result: bool = False,
+    active_transport_failure: bool = False,
+    clock: Callable[[], float] = _zero_clock,
+    sleeper: Callable[[float], None] = _noop_sleep,
 ) -> tuple[PrivilegeRunSession, _Relay, list[str]]:
     invocation = _invocation()
     digest = invocation_digest(invocation)
@@ -336,7 +392,17 @@ def _session(
         record=_origin_record(proof), signature=b"origin-signature"
     )
     events: list[str] = []
-    relay = _Relay(events=events, digest=digest)
+    relay = _Relay(
+        events=events,
+        digest=digest,
+        active_kinds=(
+            [TargetOutcomeKind.EXITED]
+            if active_kinds is None
+            else list(active_kinds)
+        ),
+        foreign_active_result=foreign_active_result,
+        active_transport_failure=active_transport_failure,
+    )
     session = PrivilegeRunSession(
         relay_channel=relay,
         route_id=ROUTE_ID,
@@ -346,6 +412,9 @@ def _session(
         target_verifier=_Verifier(),
         requester_proofs=_RequesterProofs(events=events, sidecar=sidecar),
         seat=_Seat(events=events, fail=seat_fails, cleanup_error=cleanup_error),
+        deadline_monotonic=10.0,
+        clock=clock,
+        sleeper=sleeper,
     )
     return session, relay, events
 
@@ -368,6 +437,8 @@ def _direct_session() -> tuple[PrivilegeRunSession, _Relay, list[str]]:
             channel=relay,
         ),
         seat=_Seat(events=events),
+        deadline_monotonic=10.0,
+        clock=lambda: 0.0,
     )
     return session, relay, events
 
@@ -377,7 +448,7 @@ def test_run_uses_one_shared_relay_before_one_approval() -> None:
 
     result = session.run(request_id=REQUEST_ID, invocation=_invocation())
 
-    assert result == relay.result
+    assert result == relay.active_result
     assert events == [
         "activate",
         "preflight",
@@ -387,6 +458,7 @@ def test_run_uses_one_shared_relay_before_one_approval() -> None:
         "seat",
         "seat-check",
         "approve",
+        "active-result",
         "seat-finish",
     ]
 
@@ -396,7 +468,7 @@ def test_direct_run_keeps_origin_proof_and_prepare_on_the_same_relay() -> None:
 
     result = session.run(request_id=REQUEST_ID, invocation=_invocation())
 
-    assert result == relay.result
+    assert result == relay.active_result
     assert events[:4] == ["activate", "preflight", "requester-proof", "prepare"]
 
 
@@ -422,5 +494,61 @@ def test_signed_target_result_survives_late_seat_cleanup_failure() -> None:
 
     result = session.run(request_id=REQUEST_ID, invocation=_invocation())
 
-    assert result == relay.result
-    assert events[-2:] == ["approve", "seat-finish"]
+    assert result == relay.active_result
+    assert events[-3:] == ["approve", "active-result", "seat-finish"]
+
+
+def test_committed_approval_polls_the_same_request_until_exit() -> None:
+    sleeps: list[float] = []
+    session, _relay, events = _session(
+        active_kinds=[TargetOutcomeKind.COMMITTED, TargetOutcomeKind.EXITED],
+        sleeper=sleeps.append,
+    )
+
+    result = session.run(request_id=REQUEST_ID, invocation=_invocation())
+
+    assert result.state.operation is TargetExchangeOperation.ACTIVE_RESULT
+    assert result.state.outcome.kind is TargetOutcomeKind.EXITED
+    assert result.state.outcome.code == 0
+    assert events.count("approve") == 1
+    assert events.count("active-result") == 2
+    assert events[-1] == "seat-finish"
+    assert sleeps == [0.05]
+
+
+def test_committed_approval_returns_a_signed_signal_result() -> None:
+    session, _relay, events = _session(active_kinds=[TargetOutcomeKind.SIGNALED])
+
+    result = session.run(request_id=REQUEST_ID, invocation=_invocation())
+
+    assert result.state.operation is TargetExchangeOperation.ACTIVE_RESULT
+    assert result.state.outcome.kind is TargetOutcomeKind.SIGNALED
+    assert result.state.outcome.code == 15
+    assert events.count("approve") == 1
+    assert events[-1] == "seat-finish"
+
+
+@pytest.mark.parametrize(
+    ("foreign_active_result", "active_transport_failure", "clock"),
+    [
+        pytest.param(True, False, _zero_clock, id="foreign-binding"),
+        pytest.param(False, True, _zero_clock, id="active-transport-failure"),
+        pytest.param(False, False, lambda: 10.0, id="lease-deadline"),
+    ],
+)
+def test_committed_approval_without_a_bound_terminal_result_is_unknown(
+    foreign_active_result: bool,
+    active_transport_failure: bool,
+    clock: Callable[[], float],
+) -> None:
+    session, _relay, events = _session(
+        foreign_active_result=foreign_active_result,
+        active_transport_failure=active_transport_failure,
+        clock=clock,
+    )
+
+    with pytest.raises(RunSessionUnknownOutcome):
+        session.run(request_id=REQUEST_ID, invocation=_invocation())
+
+    assert events.count("approve") == 1
+    assert events[-1] == "seat-close-failure"

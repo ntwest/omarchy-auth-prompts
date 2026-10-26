@@ -482,7 +482,11 @@ class BasicRemoteTestRuntime:
     ) -> None:
         outcome = result.state.outcome
         if (
-            result.state.operation is not TargetExchangeOperation.APPROVE
+            result.state.operation
+            not in {
+                TargetExchangeOperation.APPROVE,
+                TargetExchangeOperation.ACTIVE_RESULT,
+            }
             or outcome.kind is not TargetOutcomeKind.EXITED
             or outcome.code != 0
             or outcome.request_id != request_id

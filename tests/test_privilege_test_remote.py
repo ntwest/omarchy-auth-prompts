@@ -615,3 +615,27 @@ def test_runtime_refuses_a_nonzero_or_unbound_target_status_and_closes(
             BasicRemoteTestRequest("main", "0406"), report_request_id=lambda value: None
         )
     assert events[-1] == "close"
+
+
+def test_runtime_accepts_a_verified_active_result_for_true(tmp_path: Path) -> None:
+    events: list[str] = []
+
+    def active_result(
+        route: SelectedRoute, request_id: bytes
+    ) -> SignedTargetExecutionResult:
+        return replace(
+            _result(route, request_id),
+            state=TargetExecutionResult(
+                TargetExchangeOperation.ACTIVE_RESULT,
+                _result(route, request_id).state.outcome,
+            ),
+        )
+
+    runtime = _runtime(tmp_path, events=events, result_factory=active_result)
+
+    result = runtime.run(
+        BasicRemoteTestRequest("main", "0406"), report_request_id=lambda value: None
+    )
+
+    assert result.result.state.operation is TargetExchangeOperation.ACTIVE_RESULT
+    assert events[-1] == "close"

@@ -7,7 +7,9 @@ does not retry, cancel, or resubmit after a failed exchange.
 
 from __future__ import annotations
 
+import math
 import sys
+import time
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Protocol, final
 
@@ -17,7 +19,11 @@ from privilege_requester_proof_wire import (
     invocation_digest as canonical_invocation_digest,
 )
 from privilege_target_client import TargetExchangeClient, TargetExchangeRoute
-from privilege_target_exchange import TargetPrepareRequest
+from privilege_target_exchange import (
+    TargetExchangeOperation,
+    TargetOutcomeKind,
+    TargetPrepareRequest,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -84,6 +90,9 @@ class SeatApprovalSession(Protocol):
     ) -> SeatApprovalOperation:
         """Start one bound approval operation before displaying its popup."""
         ...
+
+
+_RESULT_POLL_SECONDS = 0.05
 
 
 def _close_after_failure(
@@ -213,6 +222,9 @@ class PrivilegeRunSession:
         target_verifier: TargetExchangeSignatureVerifier,
         requester_proofs: RequesterProofSession,
         seat: SeatApprovalSession,
+        deadline_monotonic: float,
+        clock: Callable[[], float] = time.monotonic,
+        sleeper: Callable[[float], None] = time.sleep,
         invocation_digest: Callable[[Invocation], bytes] = canonical_invocation_digest,
     ) -> None:
         self._origin_relay = OriginRelayClient(
@@ -230,6 +242,9 @@ class PrivilegeRunSession:
             verifier=target_verifier,
         )
         self._seat = seat
+        self._deadline_monotonic = deadline_monotonic
+        self._clock = clock
+        self._sleeper = sleeper
         self._invocation_digest = invocation_digest
 
     def run(
@@ -292,6 +307,8 @@ class PrivilegeRunSession:
             ) from error
         try:
             result = self._target.approve(approval)
+            if result.state.outcome.kind is TargetOutcomeKind.COMMITTED:
+                result = self._wait_for_terminal_result(result)
         except BaseException as error:
             _close_after_failure(operation, error)
             if not isinstance(error, Exception):
@@ -301,6 +318,42 @@ class PrivilegeRunSession:
             ) from error
         _finish_after_result(operation)
         return result
+
+    def _wait_for_terminal_result(
+        self, committed: SignedTargetExecutionResult
+    ) -> SignedTargetExecutionResult:
+        """Poll one committed request on its existing relay until it reaches a terminal state."""
+        expected = committed.state.outcome
+        while True:
+            now = self._clock()
+            if (
+                not math.isfinite(now)
+                or not math.isfinite(self._deadline_monotonic)
+                or now >= self._deadline_monotonic
+            ):
+                raise RunSessionUnknownOutcome(
+                    "target execution did not reach a final signed result before the lease deadline"
+                )
+            result = self._target.active_result(expected.request_id)
+            outcome = result.state.outcome
+            if (
+                result.state.operation is not TargetExchangeOperation.ACTIVE_RESULT
+                or outcome.request_id != expected.request_id
+                or outcome.route_id != expected.route_id
+                or outcome.target_preflight_nonce != expected.target_preflight_nonce
+                or outcome.challenge_digest != expected.challenge_digest
+            ):
+                raise RunSessionUnknownOutcome(
+                    "target active result changed the committed execution binding"
+                )
+            if outcome.kind in {TargetOutcomeKind.EXITED, TargetOutcomeKind.SIGNALED}:
+                return result
+            if outcome.kind is not TargetOutcomeKind.COMMITTED:
+                raise RunSessionUnknownOutcome(
+                    "target active result did not retain the committed execution"
+                )
+            remaining = self._deadline_monotonic - now
+            self._sleeper(min(_RESULT_POLL_SECONDS, remaining))
 
     def cancel(self, *, request_id: bytes) -> SignedTargetExecutionResult:
         """Send one explicit cancellation; this class never cancels automatically."""

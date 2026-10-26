@@ -237,15 +237,11 @@ def _observation_next_challenge_matches(
     )
 
 
-def _decode_canonical_boot_identity(wire_boot_identity: bytes) -> bytes | None:
-    """Decode the lower-case hexadecimal boot ID carried by ChallengeV2."""
-    if len(wire_boot_identity) != 64:
+def _canonical_boot_identity(wire_boot_identity: bytes) -> bytes | None:
+    """Return the raw, nonzero 32-byte boot identity carried by ChallengeV2."""
+    if len(wire_boot_identity) != 32 or not any(wire_boot_identity):
         return None
-    try:
-        decoded = bytes.fromhex(wire_boot_identity.decode("ascii"))
-    except (UnicodeDecodeError, ValueError):
-        return None
-    return decoded if decoded.hex().encode("ascii") == wire_boot_identity else None
+    return wire_boot_identity
 
 
 @final
@@ -478,7 +474,7 @@ class TargetExchangeClient:
     ) -> bool:
         if not isinstance(self._verifier, TargetAdmissionProbeSignatureVerifier):
             return False
-        target_boot_identity = _decode_canonical_boot_identity(
+        target_boot_identity = _canonical_boot_identity(
             challenge.challenge.broker_boot_identity
         )
         if target_boot_identity is None:

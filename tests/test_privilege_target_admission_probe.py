@@ -43,8 +43,8 @@ _REQUEST = bytes(range(1, 17))
 _ROUTE = bytes(range(17, 33))
 _SEAT_NONCE = b"s" * 32
 _DIGEST = b"d" * 32
-_BOOT = b"b" * 32
-_WIRE_BOOT = _BOOT.hex().encode("ascii")
+_WIRE_BOOT = b"\x00\xff" + bytes(range(30))
+_BOOT = _WIRE_BOOT
 _TARGET = PublicKey(b"target-broker")
 
 
@@ -318,10 +318,10 @@ def test_client_binds_the_signed_probe_to_the_exact_retained_challenge() -> None
 @pytest.mark.parametrize(
     "wire_boot_identity",
     [
-        b"g" * 64,
-        b"AB" * 32,
-        b"62" * 31,
-        b"\xff" * 64,
+        b"62" * 32,
+        b"b" * 31,
+        b"b" * 33,
+        bytes(32),
     ],
 )
 def test_client_refuses_noncanonical_challenge_boot_identity(

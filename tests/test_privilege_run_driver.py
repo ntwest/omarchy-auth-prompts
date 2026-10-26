@@ -309,6 +309,8 @@ class _SessionFactory:
     requester_identity: bytes | None = None
     target_broker: PublicKey | None = None
     requester_proofs: RequesterProofSession | None = None
+    deadline_monotonic: float | None = None
+    clock: Callable[[], float] | None = None
 
     def __call__(
         self,
@@ -321,6 +323,8 @@ class _SessionFactory:
         target_verifier: TargetExchangeSignatureVerifier,
         requester_proofs: RequesterProofSession,
         seat: SeatApprovalSession,
+        deadline_monotonic: float,
+        clock: Callable[[], float],
     ) -> _Session:
         del target_verifier, seat
         self.calls += 1
@@ -330,6 +334,8 @@ class _SessionFactory:
         self.requester_identity = requester_identity
         self.target_broker = target_broker_pin
         self.requester_proofs = requester_proofs
+        self.deadline_monotonic = deadline_monotonic
+        self.clock = clock
         self.session.requester_proofs = requester_proofs
         return self.session
 
@@ -405,6 +411,8 @@ def test_driver_binds_the_selected_route_and_closes_the_relay(tmp_path: Path) ->
     assert factory.requester_identity == b"main"
     assert factory.target_broker == TARGET_BROKER
     assert factory.requester_proofs is not None
+    assert factory.deadline_monotonic == relay.lease.deadline_monotonic
+    assert factory.clock is relay_factory.clock
     assert relay_factory.calls == 1
     assert relay_factory.plan == relay.plan
     assert relay_factory.lease == relay.lease
