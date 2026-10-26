@@ -17,6 +17,7 @@
 #include <expected>
 #include <fcntl.h>
 #include <filesystem>
+#include <iostream>
 #include <limits>
 #include <linux/sched.h>
 #include <memory>
@@ -50,6 +51,11 @@ constexpr char signer_path[] = "/usr/libexec/omarchy-privilege/privilege-broker-
 constexpr auto helper_timeout = std::chrono::seconds{5};
 constexpr auto cleanup_timeout = std::chrono::milliseconds{250};
 constexpr std::size_t maximum_helper_response_bytes = Limits::maximum_frame_bytes + 8'192U;
+
+auto log_boot_issuer_failure(const char *const stage, const Error error) -> void {
+    std::cerr << "root-seat boot-issuer stage=" << stage << " error=" << static_cast<int>(error)
+              << '\n';
+}
 
 using MonotonicClock = std::chrono::steady_clock;
 
@@ -312,13 +318,33 @@ auto terminate_and_reap(const int child_pidfd, const int child) -> void {
     (void)::close(stdout_pipe[0]);
     const auto status =
         output.has_value() ? reap_child_until(child_pidfd, child, deadline) : std::nullopt;
-    if (!output.has_value() || !status.has_value()) {
+    if (!output.has_value()) {
         terminate_and_reap(child_pidfd, child);
         (void)::close(child_pidfd);
+        if (boot_proof) {
+            log_boot_issuer_failure("helper_io", output.error());
+        }
+        return std::unexpected{Error::unavailable};
+    }
+    if (!status.has_value()) {
+        terminate_and_reap(child_pidfd, child);
+        (void)::close(child_pidfd);
+        if (boot_proof) {
+            log_boot_issuer_failure("helper_wait", Error::unavailable);
+        }
         return std::unexpected{Error::unavailable};
     }
     (void)::close(child_pidfd);
-    if (*status != 0 || output->empty() || output->size() > Limits::maximum_frame_bytes) {
+    if (*status != 0) {
+        if (boot_proof) {
+            log_boot_issuer_failure("helper_status", Error::denied);
+        }
+        return std::unexpected{Error::denied};
+    }
+    if (output->empty() || output->size() > Limits::maximum_frame_bytes) {
+        if (boot_proof) {
+            log_boot_issuer_failure("helper_response", Error::denied);
+        }
         return std::unexpected{Error::denied};
     }
     return output;
@@ -355,15 +381,26 @@ class FixedSeatBootProofRecordSigner final : public SeatBootProofRecordSigner {
     [[nodiscard]] auto sign_seat_boot_proof_v1(const ByteView canonical_record)
         -> Result<Bytes> override {
         const auto decoded = decode_seat_boot_proof_record(canonical_record);
-        if (!decoded.has_value() || ::geteuid() != 0 || !secure_root_file(signer_path, false) ||
+        if (!decoded.has_value()) {
+            log_boot_issuer_failure("signer_decode", decoded.error());
+            return std::unexpected{Error::denied};
+        }
+        if (::geteuid() != 0 || !secure_root_file(signer_path, false) ||
             !secure_root_file(private_key_, true)) {
+            log_boot_issuer_failure("signer_security", Error::denied);
             return std::unexpected{Error::denied};
         }
         const auto reencoded = encode_seat_boot_proof_record(*decoded);
         if (!reencoded.has_value() || !std::ranges::equal(*reencoded, canonical_record)) {
+            const Error error = reencoded.has_value() ? Error::denied : reencoded.error();
+            log_boot_issuer_failure("signer_canonical", error);
             return std::unexpected{Error::denied};
         }
-        return run_signer(private_key_, canonical_record, true);
+        const auto signature = run_signer(private_key_, canonical_record, true);
+        if (!signature.has_value()) {
+            log_boot_issuer_failure("signer_helper", signature.error());
+        }
+        return signature;
     }
 
   private:
@@ -484,15 +521,19 @@ auto RootSeatBootProofIssuer::issue(const ByteView target_challenge_record,
                                     const ByteView target_challenge_signature)
     -> Result<SignedSeatBootProof> {
     if (!verifier_ || !signer_ || !boot_source_) {
+        log_boot_issuer_failure("dependencies", Error::denied);
         return std::unexpected{Error::denied};
     }
     const auto expected =
         verifier_->verify_boot_proof_challenge(target_challenge_record, target_challenge_signature);
     if (!expected.has_value()) {
+        log_boot_issuer_failure("challenge_verify", expected.error());
         return std::unexpected{expected.error()};
     }
     const auto current_boot = boot_source_->current();
     if (!current_boot.has_value() || current_boot->value != boot_at_start_.value) {
+        const Error error = current_boot.has_value() ? Error::denied : current_boot.error();
+        log_boot_issuer_failure("current_boot", error);
         return std::unexpected{Error::denied};
     }
     SeatBootProof proof{
@@ -508,12 +549,15 @@ auto RootSeatBootProofIssuer::issue(const ByteView target_challenge_record,
     };
     const auto record = encode_seat_boot_proof_record(proof);
     if (!record.has_value()) {
+        log_boot_issuer_failure("encode", record.error());
         return std::unexpected{record.error()};
     }
     const auto signature = signer_->sign_seat_boot_proof_v1(*record);
     if (!signature.has_value() || signature->empty() ||
         signature->size() > Limits::maximum_frame_bytes) {
-        return std::unexpected{signature.has_value() ? Error::denied : signature.error()};
+        const Error error = signature.has_value() ? Error::denied : signature.error();
+        log_boot_issuer_failure("sign", error);
+        return std::unexpected{error};
     }
     return SignedSeatBootProof{.proof = std::move(proof), .signature = *signature};
 }

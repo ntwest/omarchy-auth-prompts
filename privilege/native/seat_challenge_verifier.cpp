@@ -16,6 +16,7 @@
 #include <expected>
 #include <fcntl.h>
 #include <filesystem>
+#include <iostream>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -42,6 +43,11 @@ constexpr auto cleanup_timeout = std::chrono::milliseconds{250};
 constexpr std::size_t maximum_reaped_helpers = 8U;
 constexpr std::size_t maximum_signature_bytes = Limits::maximum_frame_bytes;
 constexpr std::size_t maximum_verifier_response_bytes = 2U * Limits::maximum_frame_bytes + 8'192U;
+
+auto log_target_challenge_failure(const char *const stage, const Error error) -> void {
+    std::cerr << "root-seat target-challenge stage=" << stage
+              << " error=" << static_cast<int>(error) << '\n';
+}
 
 using MonotonicClock = std::chrono::steady_clock;
 using ProcessId = decltype(::getpid());
@@ -416,10 +422,12 @@ class FixedTargetChallengeRecordVerifier final : public TargetChallengeRecordVer
                               const ByteView signature) const -> Result<void> override {
         if (::geteuid() != 0 || !secure_root_verifier() || !valid_broker_identity(target_broker) ||
             record.empty() || signature.empty() || signature.size() > maximum_signature_bytes) {
+            log_target_challenge_failure("precondition", Error::denied);
             return std::unexpected{Error::denied};
         }
         auto reservation = helper_reaper().reserve();
         if (!reservation.has_value()) {
+            log_target_challenge_failure("helper_reservation", Error::unavailable);
             return std::unexpected{Error::unavailable};
         }
         Bytes request{
@@ -428,16 +436,19 @@ class FixedTargetChallengeRecordVerifier final : public TargetChallengeRecordVer
         };
         if (!append_field(request, target_broker.pinned_key) || !append_field(request, record) ||
             !append_field(request, signature)) {
+            log_target_challenge_failure("helper_request", Error::denied);
             return std::unexpected{Error::denied};
         }
         std::array<int, 2U> input{-1, -1};
         std::array<int, 2U> output{-1, -1};
         if (::socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, input.data()) != 0) {
+            log_target_challenge_failure("helper_socket", Error::unavailable);
             return std::unexpected{Error::unavailable};
         }
         if (::pipe2(output.data(), O_CLOEXEC) != 0) {
             (void)::close(input[0]);
             (void)::close(input[1]);
+            log_target_challenge_failure("helper_pipe", Error::unavailable);
             return std::unexpected{Error::unavailable};
         }
         char executable[] = "/usr/libexec/omarchy-privilege/privilege-verify";
@@ -468,6 +479,7 @@ class FixedTargetChallengeRecordVerifier final : public TargetChallengeRecordVer
         if (spawned != 0) {
             (void)::close(input[1]);
             (void)::close(output[0]);
+            log_target_challenge_failure("helper_spawn", Error::unavailable);
             return std::unexpected{Error::unavailable};
         }
         const auto deadline = MonotonicClock::now() + helper_timeout;
@@ -477,11 +489,22 @@ class FixedTargetChallengeRecordVerifier final : public TargetChallengeRecordVer
                                    : Result<Bytes>{std::unexpected{Error::unavailable}};
         (void)::close(output[0]);
         const auto status = response.has_value() ? wait_for_child(child, deadline) : std::nullopt;
-        if (!response.has_value() || !status.has_value()) {
+        if (!response.has_value()) {
             terminate_and_reap(child, *reservation);
+            log_target_challenge_failure("helper_io", response.error());
             return std::unexpected{Error::unavailable};
         }
-        if (*status != 0 || !response_matches(*response, target_broker.pinned_key, record)) {
+        if (!status.has_value()) {
+            terminate_and_reap(child, *reservation);
+            log_target_challenge_failure("helper_wait", Error::unavailable);
+            return std::unexpected{Error::unavailable};
+        }
+        if (*status != 0) {
+            log_target_challenge_failure("helper_status", Error::denied);
+            return std::unexpected{Error::denied};
+        }
+        if (!response_matches(*response, target_broker.pinned_key, record)) {
+            log_target_challenge_failure("helper_response", Error::denied);
             return std::unexpected{Error::denied};
         }
         return {};
@@ -570,23 +593,31 @@ auto RootSeatObservationChallengeVerifier::verify_boot_proof_challenge(
     -> Result<SeatBootProofExpected> {
     if (target_challenge_record.empty() || target_challenge_signature.empty() ||
         target_challenge_signature.size() > maximum_signature_bytes) {
+        log_target_challenge_failure("boot_precondition", Error::denied);
         return std::unexpected{Error::denied};
     }
     const auto challenge = decode_challenge_v2(target_challenge_record);
-    if (!challenge.has_value() ||
-        challenge->broker_boot_identity.value != configuration_.target_boot_identity.value ||
+    if (!challenge.has_value()) {
+        log_target_challenge_failure("boot_decode", challenge.error());
+        return std::unexpected{Error::denied};
+    }
+    if (challenge->broker_boot_identity.value != configuration_.target_boot_identity.value ||
         challenge->target.pinned_key != configuration_.route_target.pinned_key ||
         challenge->seat.pinned_key != configuration_.route_seat.pinned_key ||
         challenge->route_id.value != configuration_.route_id.value) {
+        log_target_challenge_failure("boot_binding", Error::denied);
         return std::unexpected{Error::denied};
     }
     const auto canonical = encode_challenge_v2(*challenge);
     if (!canonical.has_value() || !std::ranges::equal(*canonical, target_challenge_record)) {
+        const Error error = canonical.has_value() ? Error::denied : canonical.error();
+        log_target_challenge_failure("boot_canonical", error);
         return std::unexpected{Error::denied};
     }
     const auto verified = record_verifier_->verify(
         configuration_.target_broker, target_challenge_record, target_challenge_signature);
     if (!verified.has_value()) {
+        log_target_challenge_failure("boot_helper_verify", verified.error());
         return std::unexpected{verified.error()};
     }
     return SeatBootProofExpected{

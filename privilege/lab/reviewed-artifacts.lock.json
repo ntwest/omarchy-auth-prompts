@@ -10,7 +10,7 @@
     ".privilege-build/crypto/review22-proof/source/regress/misc/sk-dummy/sk-dummy.so": "3a1eecb66520e13bd233fbea88439350f1f92b17cf969e046fd17c815f3dee25",
     ".privilege-build/crypto/review22-proof/source/ssh-keygen": "c133c3d171fb93eec6541f0d598c48bad66928d974b94fbef96b5f63e9d16ec5",
     ".privilege-build/crypto/review22-proof/source/ssh-sk-helper": "e1d33f38e06c76c76fc341b0e35569690bd04c74807a28853ad7e4fa99763fbc",
-    ".privilege-build/native/privilege_authority_suite": "99ec200e1c6971e36a44c230e5e8713f149981a8464a0ecfecec3e0c48c578fa",
+    ".privilege-build/native/privilege_authority_suite": "c682fabed33bfc89d6eab93e026e52c179dad38904797ad9f1aa378d33b650fe",
     ".privilege-build/native/privilege_callback_suite": "251c2acf1c3433c397547293fbdc8ef26fd8645fd0f925661af94d132f8b9b46",
     ".privilege-build/native/privilege_outcomes_test": "ba8b82c6b524bdc0ac7650c7e42684ef3abbabd15c2355bd825b974952bbaf0f",
     ".privilege-build/native/privilege_pending_auth_agent": "dc4f87822656fb3c920acabd1ddfeda6e5f997f77d61fa52334c7e924431384e",

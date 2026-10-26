@@ -19,6 +19,7 @@
 #include <chrono>
 #include <cstddef>
 #include <expected>
+#include <iostream>
 #include <iterator>
 #include <map>
 #include <memory>
@@ -33,6 +34,10 @@ namespace {
 
 constexpr std::size_t maximum_active_exchanges{64U};
 constexpr std::size_t maximum_observations_per_exchange{1'024U};
+
+auto log_boot_failure(const char *const stage, const Error error) -> void {
+    std::cerr << "root-seat boot stage=" << stage << " error=" << static_cast<int>(error) << '\n';
+}
 
 [[nodiscard]] auto nonzero(const std::array<std::byte, 16> &value) noexcept -> bool {
     return std::ranges::any_of(value, [](const std::byte byte) { return byte != std::byte{}; });
@@ -64,9 +69,16 @@ class RootSeatSigningExchange final : public SeatSigningExchange {
           request_{std::move(request)}, target_broker_{std::move(target_broker)} {}
 
     [[nodiscard]] auto issue_boot_proof() -> Result<SignedSeatBootProof> override {
-        return boot_issuer_ == nullptr ? Result<SignedSeatBootProof>{std::unexpected{Error::denied}}
-                                       : boot_issuer_->issue(request_.target_challenge_record,
-                                                             request_.target_challenge_signature);
+        if (boot_issuer_ == nullptr) {
+            log_boot_failure("issuer_missing", Error::denied);
+            return std::unexpected{Error::denied};
+        }
+        const auto proof = boot_issuer_->issue(request_.target_challenge_record,
+                                               request_.target_challenge_signature);
+        if (!proof.has_value()) {
+            log_boot_failure("issuer_issue", proof.error());
+        }
+        return proof;
     }
 
     [[nodiscard]] auto observe(const SeatFreshnessChallenge &challenge)
@@ -101,25 +113,32 @@ class RootSeatSigningExchangeFactory final : public SeatSigningExchangeFactory {
     [[nodiscard]] auto request_id(const SeatSigningBootProofWireRequest &request) const
         -> Result<RequestId> override {
         const auto challenge = canonical_challenge(request.target_challenge_record);
-        return challenge.has_value() ? Result<RequestId>{challenge->request_id}
-                                     : Result<RequestId>{std::unexpected{challenge.error()}};
+        if (!challenge.has_value()) {
+            log_boot_failure("factory_request_id", challenge.error());
+            return std::unexpected{challenge.error()};
+        }
+        return challenge->request_id;
     }
 
     [[nodiscard]] auto open(const SeatSigningBootProofWireRequest &request)
         -> Result<std::unique_ptr<SeatSigningExchange>> override {
         const auto challenge = canonical_challenge(request.target_challenge_record);
         if (!challenge.has_value() || request.target_challenge_signature.empty()) {
-            return std::unexpected{challenge.has_value() ? Error::denied : challenge.error()};
+            const Error error = challenge.has_value() ? Error::denied : challenge.error();
+            log_boot_failure("factory_challenge", error);
+            return std::unexpected{error};
         }
         const auto route = std::ranges::find_if(routes_, [&challenge](const RouteEnrollment &item) {
             return item.route.id.value == challenge->route_id.value;
         });
         if (route == routes_.end()) {
+            log_boot_failure("factory_route", Error::denied);
             return std::unexpected{Error::denied};
         }
         const auto verification = build_seat_observation_route_configuration(
             *route, *challenge, issuer_.issuer, boot_at_start_);
         if (!verification.has_value()) {
+            log_boot_failure("factory_route_config", verification.error());
             return std::unexpected{verification.error()};
         }
         auto boot_issuer =
@@ -128,8 +147,24 @@ class RootSeatSigningExchangeFactory final : public SeatSigningExchangeFactory {
             RootSeatObservationChallengeVerifier::create_root_owned(*verification);
         auto lock = SystemSeatLockSource::create_root_owned(lock_source_);
         auto observation_issuer = RootSeatObservationIssuer::create_root_owned(issuer_);
-        if (!boot_issuer.has_value() || !challenge_verifier.has_value() || !lock.has_value() ||
-            !observation_issuer.has_value()) {
+        bool factory_failed{};
+        if (!boot_issuer.has_value()) {
+            log_boot_failure("factory_boot_issuer", boot_issuer.error());
+            factory_failed = true;
+        }
+        if (!challenge_verifier.has_value()) {
+            log_boot_failure("factory_challenge_verifier", challenge_verifier.error());
+            factory_failed = true;
+        }
+        if (!lock.has_value()) {
+            log_boot_failure("factory_lock", lock.error());
+            factory_failed = true;
+        }
+        if (!observation_issuer.has_value()) {
+            log_boot_failure("factory_observation_issuer", observation_issuer.error());
+            factory_failed = true;
+        }
+        if (factory_failed) {
             return std::unexpected{Error::denied};
         }
         auto observations = SeatObservationSigningService::create(
@@ -142,6 +177,7 @@ class RootSeatSigningExchangeFactory final : public SeatSigningExchangeFactory {
             },
             std::move(*challenge_verifier), std::move(*lock), std::move(*observation_issuer));
         if (!observations.has_value()) {
+            log_boot_failure("factory_observation_service", observations.error());
             return std::unexpected{observations.error()};
         }
         return std::make_unique<RootSeatSigningExchange>(std::move(*boot_issuer),
@@ -229,23 +265,30 @@ auto RootSeatSigningController::boot(const SeatSigningBootProofWireRequest &requ
     -> Result<SeatSigningBootProofWireSuccess> {
     const auto request_id = dependencies_.factory->request_id(request);
     if (!request_id.has_value() || !nonzero(request_id->value)) {
-        return std::unexpected{request_id.has_value() ? Error::denied : request_id.error()};
+        const Error error = request_id.has_value() ? Error::denied : request_id.error();
+        log_boot_failure("request_id", error);
+        return std::unexpected{error};
     }
     const std::scoped_lock lock{mutex_};
     const auto now = dependencies_.clock->now();
     prune_locked(now);
     if (entries_.contains(request_id->value) || entries_.size() >= policy_.maximum_active ||
         now > std::chrono::nanoseconds::max() - policy_.retention_lifetime) {
+        log_boot_failure("retention", Error::denied);
         return std::unexpected{Error::denied};
     }
     auto exchange = dependencies_.factory->open(request);
     if (!exchange.has_value() || !*exchange) {
-        return std::unexpected{exchange.has_value() ? Error::denied : exchange.error()};
+        const Error error = exchange.has_value() ? Error::denied : exchange.error();
+        log_boot_failure("factory_open", error);
+        return std::unexpected{error};
     }
     const auto proof = (*exchange)->issue_boot_proof();
     if (!proof.has_value() || proof->signature.empty() ||
         proof->proof.request_id.value != request_id->value) {
-        return std::unexpected{proof.has_value() ? Error::denied : proof.error()};
+        const Error error = proof.has_value() ? Error::denied : proof.error();
+        log_boot_failure("proof", error);
+        return std::unexpected{error};
     }
     const auto [ignored, inserted] =
         entries_.emplace(request_id->value, Entry{
@@ -254,6 +297,7 @@ auto RootSeatSigningController::boot(const SeatSigningBootProofWireRequest &requ
                                             });
     static_cast<void>(ignored);
     if (!inserted) {
+        log_boot_failure("retain", Error::denied);
         return std::unexpected{Error::denied};
     }
     return SeatSigningBootProofWireSuccess{.proof = *proof};
