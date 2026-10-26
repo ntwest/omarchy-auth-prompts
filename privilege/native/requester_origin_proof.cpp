@@ -10,8 +10,10 @@
 #include <array>
 #include <cstddef>
 #include <expected>
+#include <iostream>
 #include <memory>
 #include <optional>
+#include <string_view>
 #include <unistd.h>
 
 namespace omarchy::privilege {
@@ -41,6 +43,13 @@ template <std::size_t Size>
            peer.process().start_identity != 0U;
 }
 
+[[nodiscard]] auto origin_proof_failure(const std::string_view stage, const Error error)
+    -> Result<OriginAttestation> {
+    std::cerr << "broker requester-origin-proof stage=" << stage
+              << " error=" << static_cast<int>(error) << '\n';
+    return std::unexpected{error};
+}
+
 } // namespace
 
 auto RequesterOriginProofService::is_available_to_current_process() noexcept -> bool {
@@ -67,14 +76,14 @@ auto RequesterOriginProofService::submit_and_issue(const KernelPeer &peer,
                                                    const Invocation &invocation)
     -> Result<OriginAttestation> {
     if (!is_available_to_current_process()) {
-        return std::unexpected{Error::denied};
+        return origin_proof_failure("availability", Error::denied);
     }
     if (!valid_notice(notice) || !peer_is_admitted_caller(peer, notice.route_id)) {
-        return std::unexpected{Error::denied};
+        return origin_proof_failure("peer_before_record", Error::denied);
     }
     const auto policy = policy_source_.load_current();
     if (!policy.has_value()) {
-        return std::unexpected{policy.error()};
+        return origin_proof_failure("policy_reload", policy.error());
     }
     const RouteEnrollment *const enrollment = policy->find_route(notice.route_id);
     const auto digest = invocation_digest(invocation);
@@ -83,7 +92,7 @@ auto RequesterOriginProofService::submit_and_issue(const KernelPeer &peer,
         notice.target_policy_generation != policy->policy_generation() ||
         std::ranges::find(enrollment->caller_uids, peer.process().uid) ==
             enrollment->caller_uids.end()) {
-        return std::unexpected{Error::denied};
+        return origin_proof_failure("policy_current", Error::denied);
     }
     const RequesterSubmission submission{
         .request_id = notice.request_id,
@@ -98,7 +107,7 @@ auto RequesterOriginProofService::submit_and_issue(const KernelPeer &peer,
     };
     const auto recorded = submissions_.record(submission);
     if (!recorded.has_value()) {
-        return std::unexpected{recorded.error()};
+        return origin_proof_failure("record", recorded.error());
     }
     const OriginAttestation unsigned_attestation{
         .route_id = notice.route_id,
@@ -111,33 +120,34 @@ auto RequesterOriginProofService::submit_and_issue(const KernelPeer &peer,
     };
     const auto record = encode_origin_attestation_record(unsigned_attestation);
     if (!record.has_value()) {
-        return std::unexpected{record.error()};
+        return origin_proof_failure("record_encode", record.error());
     }
     if (!peer_is_admitted_caller(peer, notice.route_id)) {
-        return std::unexpected{Error::denied};
+        return origin_proof_failure("peer_before_reserve", Error::denied);
     }
     const auto reserved = submissions_.reserve_origin_proof(notice.request_id);
     if (!reserved.has_value()) {
-        return std::unexpected{reserved.error()};
+        return origin_proof_failure("reserve", reserved.error());
     }
     if (!peer_is_admitted_caller(peer, notice.route_id)) {
-        return std::unexpected{Error::denied};
+        return origin_proof_failure("peer_before_sign", Error::denied);
     }
     const auto signature =
         signer_.sign_origin(notice.target_policy_generation, unsigned_attestation);
     if (!signature.has_value() || signature->empty()) {
-        return std::unexpected{signature.has_value() ? Error::denied : signature.error()};
+        return origin_proof_failure("sign",
+                                    signature.has_value() ? Error::denied : signature.error());
     }
     if (!peer_is_admitted_caller(peer, notice.route_id)) {
-        return std::unexpected{Error::denied};
+        return origin_proof_failure("peer_after_sign", Error::denied);
     }
     const auto verified = signer_.verify_origin(notice.target_policy_generation,
                                                 enrollment->requester_broker, *record, *signature);
     if (!verified.has_value()) {
-        return std::unexpected{verified.error()};
+        return origin_proof_failure("verify", verified.error());
     }
     if (!peer_is_admitted_caller(peer, notice.route_id)) {
-        return std::unexpected{Error::denied};
+        return origin_proof_failure("peer_after_verify", Error::denied);
     }
     OriginAttestation result = unsigned_attestation;
     result.signature = *signature;

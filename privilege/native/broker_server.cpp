@@ -770,6 +770,9 @@ struct BrokerStatusServer::Impl final {
                 RequesterProofWireRefusal{.error = Error::unsupported_operation});
         }
         if (!has_current_policy_and_authority()) {
+            std::cerr << "broker requester-origin-proof stage=current_authority_before_proof "
+                         "error="
+                      << static_cast<int>(Error::denied) << '\n';
             return encode_requester_proof_wire_response(
                 RequesterProofWireRefusal{.error = Error::denied});
         }
@@ -780,6 +783,9 @@ struct BrokerStatusServer::Impl final {
                 RequesterProofWireRefusal{.error = attestation.error()});
         }
         if (!has_current_policy_and_authority()) {
+            std::cerr << "broker requester-origin-proof stage=current_authority_after_proof "
+                         "error="
+                      << static_cast<int>(Error::denied) << '\n';
             return encode_requester_proof_wire_response(
                 RequesterProofWireRefusal{.error = Error::denied});
         }
