@@ -5,7 +5,9 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import subprocess
 from dataclasses import dataclass, field, replace
+from pathlib import Path
 
 import pytest
 from privilege_challenge_v2 import SignedChallengeV2Envelope
@@ -45,6 +47,17 @@ from privilege_target_exchange import SignedTargetChallenge
 REQUEST_ID = b"r" * 16
 ROUTE_ID = b"o" * 16
 NONCE = b"n" * 32
+_UI_CAPABILITY: dict[str, object] = {
+    "version": 3,
+    "completeContext": True,
+    "requestCleanup": True,
+    "combinedApproval": True,
+    "boundInvocation": True,
+    "boundReplySocket": True,
+    "signedEnvelope": True,
+    "ready": True,
+}
+_UI_MODEL = Path(__file__).resolve().parents[1] / "ssh-askpass/plugin/PrivilegeModel.js"
 
 
 def _challenge() -> SignedTargetChallenge:
@@ -95,18 +108,23 @@ def _origin() -> OriginProofSidecar:
 
 
 def _status() -> str:
-    return json.dumps(
-        {
-            "version": 2,
-            "completeContext": True,
-            "requestCleanup": True,
-            "combinedApproval": True,
-            "boundInvocation": True,
-            "boundReplySocket": True,
-            "ready": True,
-        },
-        separators=(",", ":"),
+    return json.dumps(_UI_CAPABILITY, separators=(",", ":"))
+
+
+def _ui_model_capability() -> str:
+    result = subprocess.run(
+        [
+            "node",
+            "-e",
+            "const model=require(process.argv[1]); process.stdout.write(JSON.stringify(model.CAPABILITY));",
+            str(_UI_MODEL),
+        ],
+        capture_output=True,
+        check=False,
+        text=True,
     )
+    assert result.returncode == 0, result.stderr
+    return result.stdout
 
 
 def _admission_record(challenge: SignedTargetChallenge) -> bytes:
@@ -245,6 +263,65 @@ def _controller(
         admission=admission,
         shell=shell,
     )
+
+
+def test_popup_capability_contract_matches_the_shipped_ui_model() -> None:
+    assert _ui_model_capability() == _status()
+
+
+def test_popup_capability_accepts_the_shipped_ui_model_contract() -> None:
+    challenge = _challenge()
+    origin = _origin()
+    admission = _admission(challenge)
+
+    _controller(challenge, origin, _Target(_probe(challenge)), admission, _Shell()).run(
+        SignedChallengeV2Envelope(challenge.frame, challenge.signature), origin
+    )
+
+
+@pytest.mark.parametrize(
+    "capability",
+    [
+        pytest.param(
+            json.dumps({**_UI_CAPABILITY, "version": 2}),
+            id="legacy-v2",
+        ),
+        pytest.param(
+            json.dumps(
+                {
+                    key: value
+                    for key, value in _UI_CAPABILITY.items()
+                    if key != "signedEnvelope"
+                }
+            ),
+            id="missing-signed-envelope",
+        ),
+        pytest.param(
+            json.dumps({**_UI_CAPABILITY, "signedEnvelope": 1}),
+            id="wrong-signed-envelope-type",
+        ),
+        pytest.param(
+            _status()[:-1] + ',"signedEnvelope":true}',
+            id="duplicate-signed-envelope",
+        ),
+        pytest.param(
+            json.dumps({**_UI_CAPABILITY, "unexpected": True}),
+            id="extra-field",
+        ),
+    ],
+)
+def test_popup_capability_rejects_nonexact_records(capability: str) -> None:
+    challenge = _challenge()
+    origin = _origin()
+    admission = _admission(challenge)
+    shell = _Shell(capability=capability)
+
+    with pytest.raises(RootSeatControllerError, match="capability"):
+        _controller(challenge, origin, _Target(_probe(challenge)), admission, shell).run(
+            SignedChallengeV2Envelope(challenge.frame, challenge.signature), origin
+        )
+
+    assert admission.begins == []
 
 
 def test_controller_runs_one_bound_root_hardware_approval() -> None:

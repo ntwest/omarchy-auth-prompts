@@ -58,12 +58,13 @@ class _Capability:
 
 
 _REQUIRED_CAPABILITY = (
-    ("version", 2),
+    ("version", 3),
     ("completeContext", True),
     ("requestCleanup", True),
     ("combinedApproval", True),
     ("boundInvocation", True),
     ("boundReplySocket", True),
+    ("signedEnvelope", True),
     ("ready", True),
 )
 
