@@ -526,8 +526,8 @@ class SystemPopupAccountResolver final : public PopupAccountResolver {
            challenge.approval_deadline > std::chrono::nanoseconds{} &&
            challenge.approval_deadline <= policy.limits().maximum_approval_lifetime &&
            challenge.approval_deadline <= route.route.remaining_lifetime &&
-           challenge.policy_generation == policy.policy_generation() &&
-           challenge.policy_generation == route.route.policy_generation &&
+           // The target signs its own nonzero generation. The seat's RootPolicy is local.
+           challenge.policy_generation != 0U &&
            challenge.requester.pinned_key == route.route.requester.pinned_key &&
            challenge.target.pinned_key == route.route.target.pinned_key &&
            challenge.seat.pinned_key == route.route.seat.pinned_key &&

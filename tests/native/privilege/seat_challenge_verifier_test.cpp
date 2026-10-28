@@ -384,7 +384,7 @@ auto test_helper_reaper_worker_start_failure_retains_the_owned_child_and_blocks_
     }
     int status{};
     const auto waited = ::waitpid(test_process, &status, 0);
-    return check(waited == test_process && WIFEXITED(status) && WEXITSTATUS(status) == 0,
+    return check(waited == test_process && status == 0,
                  "worker-start failure retains its helper and blocks later helper reservations");
 }
 

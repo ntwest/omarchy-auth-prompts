@@ -31,7 +31,9 @@
 #include <sys/syscall.h>
 #include <sys/types.h>
 #include <sys/wait.h>
+#if defined(OMARCHY_PRIVILEGE_SEAT_CHALLENGE_VERIFIER_TEST_ACCESS)
 #include <system_error>
+#endif
 #include <thread>
 #include <unistd.h>
 #include <utility>
@@ -145,7 +147,7 @@ class HelperReaper final {
     }
 
     [[nodiscard]] auto adopt_reserved(const ProcessId child) noexcept -> bool {
-        std::unique_lock lock{mutex_};
+        const std::unique_lock lock{mutex_};
         --reservations_;
         children_[child_count_] = child;
         ++child_count_;

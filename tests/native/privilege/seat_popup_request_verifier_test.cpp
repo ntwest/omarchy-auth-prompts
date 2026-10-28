@@ -60,7 +60,9 @@ template <std::size_t Size>
     return result;
 }
 
-[[nodiscard]] auto policy() -> std::shared_ptr<const privilege::RootPolicy> {
+[[nodiscard]] auto policy(const privilege::PolicyGeneration local_generation = 7U,
+                          const privilege::PolicyGeneration route_generation = 7U)
+    -> std::shared_ptr<const privilege::RootPolicy> {
     privilege::RouteEnrollment route{
         .route =
             {
@@ -73,7 +75,7 @@ template <std::size_t Size>
                     {
                         .value = bytes("SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"),
                     },
-                .policy_generation = 7U,
+                .policy_generation = route_generation,
                 .remaining_lifetime = std::chrono::seconds{60},
             },
         .requester_broker = broker(1U),
@@ -93,7 +95,7 @@ template <std::size_t Size>
                 {
                     .boot_identity = {.value = privilege::Bytes(32U, std::byte{9})},
                     .profile = {.value = bytes("profile")},
-                    .policy_generation = 7U,
+                    .policy_generation = local_generation,
                     .limits = {.maximum_approval_lifetime = std::chrono::seconds{120}},
                     .routes = {route},
                     .displayed_keys =
@@ -143,7 +145,9 @@ template <std::size_t Size>
     return {.value = privilege::Bytes(32U, std::byte{4})};
 }
 
-[[nodiscard]] auto challenge(const privilege::RootPolicy &root) -> privilege::ChallengeV2 {
+[[nodiscard]] auto challenge(const privilege::RootPolicy &root,
+                             const privilege::PolicyGeneration target_generation)
+    -> privilege::ChallengeV2 {
     const auto *const route = root.find_route({.value = id<16U>(std::byte{1})});
     return {
         .protocol_version = 2U,
@@ -151,7 +155,7 @@ template <std::size_t Size>
         .request_id = {.value = id<16U>(std::byte{2})},
         .target_nonce = {.value = id<32U>(std::byte{3})},
         .broker_boot_identity = {.value = privilege::Bytes(32U, std::byte{4})},
-        .policy_generation = root.policy_generation(),
+        .policy_generation = target_generation,
         .route_id = route->route.id,
         .approval_deadline = std::chrono::seconds{30},
         .requester = route->route.requester,
@@ -283,9 +287,10 @@ void admit_on_thread(
     result->emplace(exchange->admit(*proof, *signature));
 }
 
-[[nodiscard]] auto request(const privilege::RootPolicy &root)
+[[nodiscard]] auto request(const privilege::RootPolicy &root,
+                           const privilege::PolicyGeneration target_generation = 7U)
     -> privilege::Result<privilege::SeatPopupAdmissionRequest> {
-    auto signed_challenge = challenge(root);
+    auto signed_challenge = challenge(root, target_generation);
     const auto digest = privilege::invocation_digest(signed_challenge.invocation);
     if (!digest.has_value()) {
         return std::unexpected{digest.error()};
@@ -437,9 +442,10 @@ auto test_target_boot_and_output_recipient_must_match_trusted_session_and_route(
                  "untrusted bindings reach no signature helper");
 }
 
-[[nodiscard]] auto retained_begin(const privilege::RootPolicy &root, const privilege::Nonce nonce)
+[[nodiscard]] auto retained_begin(const privilege::RootPolicy &root, const privilege::Nonce nonce,
+                                  const privilege::PolicyGeneration target_generation = 7U)
     -> privilege::Result<privilege::RootRetainedPopupBegin> {
-    const auto value = request(root);
+    const auto value = request(root, target_generation);
     if (!value.has_value()) {
         return std::unexpected{value.error()};
     }
@@ -455,9 +461,10 @@ auto test_target_boot_and_output_recipient_must_match_trusted_session_and_route(
 }
 
 [[nodiscard]] auto signed_probe(const privilege::RootPolicy &root, const privilege::Nonce nonce,
-                                const std::chrono::nanoseconds remaining)
+                                const std::chrono::nanoseconds remaining,
+                                const privilege::PolicyGeneration target_generation = 7U)
     -> privilege::Result<privilege::Bytes> {
-    const auto value = request(root);
+    const auto value = request(root, target_generation);
     if (!value.has_value()) {
         return std::unexpected{value.error()};
     }
@@ -477,6 +484,109 @@ auto test_target_boot_and_output_recipient_must_match_trusted_session_and_route(
         .target_boot_identity = decoded->broker_boot_identity,
         .remaining_lifetime = remaining,
     });
+}
+
+auto test_target_generation_is_independent_but_signed() -> bool {
+    constexpr privilege::PolicyGeneration target_generation{1U};
+    const auto root = policy();
+    if (!check(root != nullptr, "fixture policy constructs")) {
+        return false;
+    }
+    auto signatures = std::make_unique<FixtureSignatureVerifier>();
+    const FixtureSignatureVerifier *const seen = signatures.get();
+    FixtureClock clock;
+    const auto verifier = privilege::RootSeatPopupRequestVerifier::create_for_testing(
+        root, target_route_id(), target_boot_identity(), clock, std::move(signatures),
+        std::make_unique<FixtureAccounts>());
+    const auto target_request = request(*root, target_generation);
+    const auto zero_generation_request = request(*root, 0U);
+    if (!check(verifier.has_value() && target_request.has_value() &&
+                   zero_generation_request.has_value(),
+               "independent-generation fixture encodes")) {
+        return false;
+    }
+    const auto accepted = (*verifier)->verify(*target_request);
+    const auto zero_generation = (*verifier)->verify(*zero_generation_request);
+
+    const auto decoded = privilege::decode_challenge_v2(target_request->target_challenge_record);
+    if (!check(decoded.has_value(), "target challenge decodes")) {
+        return false;
+    }
+    auto changed_generation = *decoded;
+    ++changed_generation.policy_generation;
+    const auto changed_record = privilege::encode_challenge_v2(changed_generation);
+    if (!check(changed_record.has_value(), "changed target generation encodes")) {
+        return false;
+    }
+    auto signature_rejecting = std::make_unique<FixtureSignatureVerifier>();
+    const FixtureSignatureVerifier *const rejecting_seen = signature_rejecting.get();
+    signature_rejecting->target_result = std::unexpected{privilege::Error::denied};
+    const auto signature_verifier = privilege::RootSeatPopupRequestVerifier::create_for_testing(
+        root, target_route_id(), target_boot_identity(), clock, std::move(signature_rejecting),
+        std::make_unique<FixtureAccounts>());
+    auto tampered_request = *target_request;
+    tampered_request.target_challenge_record = *changed_record;
+    const auto tampered = signature_verifier.has_value()
+                              ? (*signature_verifier)->verify(tampered_request)
+                              : privilege::Result<privilege::VerifiedSeatPopupAdmission>{
+                                    std::unexpected{privilege::Error::invalid_input}};
+    return check(accepted.has_value(),
+                 "target generation may differ from the approval seat generation") &&
+           check(!zero_generation.has_value() && seen->target_calls == 1U,
+                 "a target challenge still requires a nonzero generation") &&
+           check(!tampered.has_value() && rejecting_seen->target_calls == 1U &&
+                     rejecting_seen->target_record == *changed_record,
+                 "a changed target generation is refused by the target signature verifier");
+}
+
+auto test_target_generation_is_bound_to_live_probe() -> bool {
+    constexpr privilege::PolicyGeneration target_generation{1U};
+    const auto root = policy();
+    if (!check(root != nullptr, "fixture policy constructs")) {
+        return false;
+    }
+    const privilege::Nonce nonce{.value = id<32U>(std::byte{10})};
+    const auto begin = retained_begin(*root, nonce, target_generation);
+    const auto changed_generation_probe =
+        signed_probe(*root, nonce, std::chrono::seconds{12}, target_generation + 1U);
+    const auto matching_probe =
+        signed_probe(*root, nonce, std::chrono::seconds{12}, target_generation);
+    if (!check(begin.has_value() && changed_generation_probe.has_value() &&
+                   matching_probe.has_value(),
+               "target generation TAP fixtures encode")) {
+        return false;
+    }
+    FixtureClock clock;
+    clock.value = std::chrono::seconds{11};
+    auto digest_signatures = std::make_unique<FixtureSignatureVerifier>();
+    const FixtureSignatureVerifier *const digest_seen = digest_signatures.get();
+    const auto digest_exchange = privilege::AuthenticatedTargetExchange::create_for_testing(
+        root, *begin, clock, std::move(digest_signatures));
+    if (!check(digest_exchange.has_value(), "digest exchange constructs")) {
+        return false;
+    }
+    const auto wrong_digest =
+        (*digest_exchange)->admit(*changed_generation_probe, bytes("probe-signature"));
+
+    auto signature_rejecting = std::make_unique<FixtureSignatureVerifier>();
+    FixtureSignatureVerifier *const signature_seen = signature_rejecting.get();
+    const auto signature_exchange = privilege::AuthenticatedTargetExchange::create_for_testing(
+        root, *begin, clock, std::move(signature_rejecting));
+    if (!check(signature_exchange.has_value(), "signature exchange constructs")) {
+        return false;
+    }
+    signature_seen->probe_result = std::unexpected{privilege::Error::denied};
+    const auto wrong_signature =
+        (*signature_exchange)->admit(*matching_probe, bytes("probe-signature"));
+    return check(!wrong_digest.has_value() && digest_seen->probe_calls == 0U,
+                 "a TAP with a generation-derived wrong challenge digest is refused") &&
+           check(!wrong_signature.has_value() && signature_seen->probe_calls == 1U,
+                 "a target-signed TAP is required after its digest matches");
+}
+
+auto test_local_policy_generation_mismatch_is_rejected() -> bool {
+    return check(policy(7U, 6U) == nullptr,
+                 "the approval seat still rejects an invalid local route generation");
 }
 
 auto test_live_target_proof_consumes_nonce_and_caps_popup_deadline() -> bool {
@@ -663,6 +773,9 @@ int main() {
     return test_verified_records_derive_the_popup_card() &&
                    test_origin_binding_mismatch_refuses_before_signature_helpers() &&
                    test_target_boot_and_output_recipient_must_match_trusted_session_and_route() &&
+                   test_target_generation_is_independent_but_signed() &&
+                   test_target_generation_is_bound_to_live_probe() &&
+                   test_local_policy_generation_mismatch_is_rejected() &&
                    test_live_target_proof_consumes_nonce_and_caps_popup_deadline() &&
                    test_exact_two_second_target_admission_is_accepted() &&
                    test_stale_or_regressed_probe_receipt_consumes_the_nonce() &&
