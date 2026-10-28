@@ -1,7 +1,6 @@
 ---
-kind: handoff
-status: "active"
-created: "2026-10-26"
+kind: archive
+status: retired
 created_at: "2026-10-26T19:44:54Z"
 owner: "ntw"
 branch: "ssh-seat-signing-design"
@@ -11,7 +10,12 @@ base_commit: "495ab32c8a34f260953ff400832e0471c13925ee"
 supersedes: "2026-10-25-104810-remote-privilege-approval.md"
 handoff_reason: "material_resume_change"
 host: "codex"
+created: "2026-10-26"
+last_verified: "2026-10-28"
 ---
+
+> **Retired — superseded by `docs/handoff/2026-10-28-113500-remote-privilege-approval.md`.**
+
 
 # Remote approval: key signing works; command execution still needs a live test
 
