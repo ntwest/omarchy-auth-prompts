@@ -1,7 +1,6 @@
 ---
-kind: handoff
-status: "active"
-created: "2026-10-28"
+kind: archive
+status: retired
 created_at: "2026-10-28T11:35:00Z"
 owner: "ntw"
 branch: "ssh-seat-signing-design"
@@ -11,7 +10,12 @@ base_commit: "c5b7904f5f516c7368d2421da6eac87e52598509"
 supersedes: "2026-10-26-194454-remote-privilege-approval.md"
 handoff_reason: "material_resume_change"
 host: "codex"
+created: "2026-10-28"
+last_verified: "2026-10-28"
 ---
+
+> **Retired — superseded by `docs/handoff/2026-10-28-194922-reusable-connection-built.md`.**
+
 
 # Remote true succeeds with signed exit zero and confirmed route closure
 
