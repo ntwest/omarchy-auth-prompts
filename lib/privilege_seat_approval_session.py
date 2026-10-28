@@ -13,7 +13,10 @@ from privilege_protocol_v2 import (
 )
 from privilege_seat_signing_wire import SeatSigningBootProofRequest
 from privilege_seat_wire import SeatObservationState
-from privilege_target_client import TargetApproval
+from privilege_target_client import (
+    TargetApproval,
+    TargetExchangeCommitVerified,
+)
 
 if TYPE_CHECKING:
     from privilege_origin_v2 import OriginProofSidecar
@@ -149,6 +152,8 @@ class _FreshnessPump:
                 challenge = self._target.seat_observation(observation)
                 if self._stop.wait(self._interval_seconds):
                     return
+        except TargetExchangeCommitVerified:
+            return
         except Exception as error:
             with self._error_lock:
                 self._error = error

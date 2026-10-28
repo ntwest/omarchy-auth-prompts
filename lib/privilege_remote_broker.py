@@ -287,7 +287,14 @@ class RemoteBrokerRouteLifecycle:
         remote_lease = self._remote_lease
         if remote_lease is None:
             raise RemoteBrokerRouteError("remote broker route was not opened")
-        self._close_exact(route_id=remote_lease.route_id)
+        try:
+            self._close_exact(route_id=remote_lease.route_id)
+        except BrokerRouteRefusal:
+            if any(
+                lease.route_id == remote_lease.route_id
+                for lease in self._client().list_routes()
+            ):
+                raise
         self._remote_lease = None
 
     def _client(self) -> RouteClient:

@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import struct
 from dataclasses import dataclass, field, replace
+from threading import Event, Thread
 from typing import Literal
 
 import pytest
@@ -28,6 +29,7 @@ from privilege_seat_wire import (
 )
 from privilege_target_client import (
     TargetExchangeClient,
+    TargetExchangeCommitVerified,
     TargetExchangeRefused,
     TargetExchangeRoute,
     TargetExchangeUncertainOutcome,
@@ -209,6 +211,8 @@ def _result(
     *,
     request_id: bytes | None = None,
     route_id: bytes | None = None,
+    target_preflight_nonce: bytes | None = None,
+    challenge_digest: bytes | None = None,
     signer: PublicKey | None = None,
     kind: TargetOutcomeKind = TargetOutcomeKind.COMMITTED,
 ) -> SignedTargetExecutionResult:
@@ -217,9 +221,24 @@ def _result(
         if request_id is None
         else request_id,
         route_id=fixture.route.route_id if route_id is None else route_id,
-        target_preflight_nonce=fixture.approval.record.target_preflight_nonce,
-        challenge_digest=fixture.approval.record.challenge_digest,
+        target_preflight_nonce=(
+            fixture.approval.record.target_preflight_nonce
+            if target_preflight_nonce is None
+            else target_preflight_nonce
+        ),
+        challenge_digest=(
+            fixture.approval.record.challenge_digest
+            if challenge_digest is None
+            else challenge_digest
+        ),
         kind=kind,
+        code=(
+            0
+            if kind is TargetOutcomeKind.EXITED
+            else 15
+            if kind is TargetOutcomeKind.SIGNALED
+            else None
+        ),
     )
     state = TargetExecutionResult(operation=operation, outcome=outcome)
     return SignedTargetExecutionResult(
@@ -243,8 +262,49 @@ class Channel:
         return self.response
 
 
+@dataclass(slots=True)
+class _SequenceChannel:
+    responses: list[bytes]
+    sent: list[bytes] = field(default_factory=list)
+
+    def exchange(self, request: bytes) -> bytes:
+        self.sent.append(request)
+        if not self.responses:
+            raise AssertionError("target exchange received an unexpected request")
+        return self.responses.pop(0)
+
+
 class VerifierFailure(Exception):
     """A verifier-specific failure outside the standard operating-system errors."""
+
+
+@dataclass(slots=True)
+class _BlockingResultVerifier:
+    verification_started: Event = field(default_factory=Event)
+    release_verification: Event = field(default_factory=Event)
+
+    def verify_challenge(
+        self,
+        value: SignedTargetChallenge,
+        *,
+        broker_pin: PublicKey,
+        route_id: bytes,
+        request_id: bytes,
+    ) -> bool:
+        del value, broker_pin, route_id, request_id
+        return True
+
+    def verify_result(
+        self,
+        value: SignedTargetExecutionResult,
+        *,
+        broker_pin: PublicKey,
+        route_id: bytes,
+        request_id: bytes,
+    ) -> bool:
+        del value, broker_pin, route_id, request_id
+        self.verification_started.set()
+        return self.release_verification.wait(timeout=1.0)
 
 
 @dataclass(slots=True)
@@ -333,6 +393,18 @@ def _freshness_for_proof(
     )
 
 
+def _observation(challenge: SeatFreshnessChallenge) -> SignedSeatObservation:
+    return SignedSeatObservation(
+        observation=SeatObservation(
+            context=challenge.context,
+            freshness_nonce=challenge.freshness_nonce,
+            sequence=challenge.sequence,
+            state=SeatObservationState.UNLOCKED,
+        ),
+        signature=b"seat-observation-signature",
+    )
+
+
 def test_seat_boot_proof_returns_only_a_route_and_proof_bound_freshness_challenge() -> (
     None
 ):
@@ -350,21 +422,198 @@ def test_seat_observation_requires_next_route_bound_freshness_challenge() -> Non
     fixture = _fixture()
     proof = _seat_boot_proof(fixture)
     current = _freshness_for_proof(proof, sequence=3)
-    observation = SignedSeatObservation(
-        observation=SeatObservation(
-            context=current.context,
-            freshness_nonce=current.freshness_nonce,
-            sequence=current.sequence,
-            state=SeatObservationState.UNLOCKED,
-        ),
-        signature=b"seat-observation-signature",
-    )
+    observation = _observation(current)
     expected = _freshness_for_proof(proof, nonce=b"g" * 32, sequence=4)
     response = encode_target_exchange_response(
         TargetSeatObservationSuccess(next_challenge=expected)
     )
 
     assert _client(response, fixture).seat_observation(observation) == expected
+
+
+def test_signed_commit_verification_blocks_a_queued_observation() -> None:
+    fixture = _fixture()
+    proof = _seat_boot_proof(fixture)
+    observation = _observation(_freshness_for_proof(proof))
+    committed = _result(fixture, TargetExchangeOperation.APPROVE)
+    channel = _SequenceChannel(
+        [encode_target_exchange_response(TargetApproveSuccess(committed))]
+    )
+    verifier = _BlockingResultVerifier()
+    client = TargetExchangeClient(
+        route=fixture.route, channel=channel, verifier=verifier
+    )
+    approval_errors: list[BaseException] = []
+    observation_errors: list[BaseException] = []
+    observation_finished = Event()
+
+    def approve() -> None:
+        try:
+            client.approve(fixture.approval)
+        except BaseException as error:
+            approval_errors.append(error)
+
+    def send_observation() -> None:
+        try:
+            client.seat_observation(observation)
+        except BaseException as error:
+            observation_errors.append(error)
+        finally:
+            observation_finished.set()
+
+    approval_thread = Thread(target=approve)
+    observation_thread = Thread(target=send_observation)
+    approval_thread.start()
+    assert verifier.verification_started.wait(timeout=1.0)
+    observation_thread.start()
+    assert not observation_finished.wait(timeout=0.05)
+    assert len(channel.sent) == 1
+
+    verifier.release_verification.set()
+    approval_thread.join(timeout=1.0)
+    observation_thread.join(timeout=1.0)
+
+    assert not approval_thread.is_alive()
+    assert not observation_thread.is_alive()
+    assert approval_errors == []
+    assert len(observation_errors) == 1
+    assert isinstance(observation_errors[0], TargetExchangeCommitVerified)
+    assert len(channel.sent) == 1
+
+
+def test_verified_committed_result_stops_the_matching_observation() -> None:
+    fixture = _fixture()
+    proof = _seat_boot_proof(fixture)
+    current = _freshness_for_proof(proof)
+    committed = _result(fixture, TargetExchangeOperation.APPROVE)
+    channel = _SequenceChannel(
+        [encode_target_exchange_response(TargetApproveSuccess(committed))]
+    )
+    client = TargetExchangeClient(
+        route=fixture.route, channel=channel, verifier=Verifier()
+    )
+
+    assert client.approve(fixture.approval) == committed
+    with pytest.raises(TargetExchangeCommitVerified):
+        client.seat_observation(_observation(current))
+    assert len(channel.sent) == 1
+
+
+def test_unverified_signed_commit_does_not_stop_observations() -> None:
+    fixture = _fixture()
+    proof = _seat_boot_proof(fixture)
+    current = _freshness_for_proof(proof)
+    expected = _freshness_for_proof(proof, nonce=b"g" * 32, sequence=2)
+    committed = _result(fixture, TargetExchangeOperation.APPROVE)
+    channel = _SequenceChannel(
+        [
+            encode_target_exchange_response(TargetApproveSuccess(committed)),
+            encode_target_exchange_response(
+                TargetSeatObservationSuccess(next_challenge=expected)
+            ),
+        ]
+    )
+    client = TargetExchangeClient(
+        route=fixture.route, channel=channel, verifier=Verifier(results=False)
+    )
+
+    with pytest.raises(TargetExchangeUncertainOutcome):
+        client.approve(fixture.approval)
+    assert client.seat_observation(_observation(current)) == expected
+    assert len(channel.sent) == 2
+
+
+@pytest.mark.parametrize("binding", ["request", "nonce"])
+def test_signed_commit_does_not_stop_an_observation_with_another_binding(
+    binding: Literal["request", "nonce"],
+) -> None:
+    fixture = _fixture()
+    proof = _seat_boot_proof(fixture)
+    current = _freshness_for_proof(proof)
+    other_context = (
+        replace(current.context, request_id=b"x" * 16)
+        if binding == "request"
+        else replace(current.context, target_preflight_nonce=b"x" * 32)
+    )
+    other = replace(current, context=other_context)
+    expected = replace(other, freshness_nonce=b"g" * 32, sequence=2)
+    committed = _result(fixture, TargetExchangeOperation.APPROVE)
+    channel = _SequenceChannel(
+        [
+            encode_target_exchange_response(TargetApproveSuccess(committed)),
+            encode_target_exchange_response(
+                TargetSeatObservationSuccess(next_challenge=expected)
+            ),
+        ]
+    )
+    client = TargetExchangeClient(
+        route=fixture.route, channel=channel, verifier=Verifier()
+    )
+
+    assert client.approve(fixture.approval) == committed
+    assert client.seat_observation(_observation(other)) == expected
+    assert len(channel.sent) == 2
+
+
+def test_changed_signed_approval_result_binding_does_not_stop_observations() -> None:
+    fixture = _fixture()
+    proof = _seat_boot_proof(fixture)
+    current = _freshness_for_proof(proof)
+    expected = _freshness_for_proof(proof, nonce=b"g" * 32, sequence=2)
+    changed_committed = _result(
+        fixture,
+        TargetExchangeOperation.APPROVE,
+        target_preflight_nonce=b"n" * 32,
+        challenge_digest=b"d" * 32,
+    )
+    channel = _SequenceChannel(
+        [
+            encode_target_exchange_response(TargetApproveSuccess(changed_committed)),
+            encode_target_exchange_response(
+                TargetSeatObservationSuccess(next_challenge=expected)
+            ),
+        ]
+    )
+    client = TargetExchangeClient(
+        route=fixture.route, channel=channel, verifier=Verifier()
+    )
+
+    with pytest.raises(TargetExchangeUncertainOutcome, match="challenge binding"):
+        client.approve(fixture.approval)
+    assert client.seat_observation(_observation(current)) == expected
+    assert len(channel.sent) == 2
+
+
+def test_changed_active_result_binding_remains_uncertain_after_commit() -> None:
+    fixture = _fixture()
+    proof = _seat_boot_proof(fixture)
+    current = _freshness_for_proof(proof)
+    committed = _result(fixture, TargetExchangeOperation.APPROVE)
+    changed_result = _result(
+        fixture,
+        TargetExchangeOperation.ACTIVE_RESULT,
+        target_preflight_nonce=b"n" * 32,
+        challenge_digest=b"d" * 32,
+        kind=TargetOutcomeKind.EXITED,
+    )
+    channel = _SequenceChannel(
+        [
+            encode_target_exchange_response(TargetApproveSuccess(committed)),
+            encode_target_exchange_response(
+                TargetActiveResultSuccess(changed_result)
+            ),
+        ]
+    )
+    client = TargetExchangeClient(
+        route=fixture.route, channel=channel, verifier=Verifier()
+    )
+
+    assert client.approve(fixture.approval) == committed
+    with pytest.raises(TargetExchangeUncertainOutcome, match="approval binding"):
+        client.active_result(fixture.approval.record.request_id)
+    with pytest.raises(TargetExchangeCommitVerified):
+        client.seat_observation(_observation(current))
+    assert len(channel.sent) == 2
 
 
 def test_seat_boot_proof_rejects_a_freshness_challenge_for_another_route() -> None:

@@ -338,6 +338,29 @@ def test_finalization_never_replaces_a_signed_target_result_with_cleanup_failure
     operation.close_after_failure()
 
 
+def test_finalization_reports_a_preterminal_observation_failure() -> None:
+    challenge = _challenge()
+    proof = _proof(challenge)
+    failure_gate = Event()
+    target = _Target(
+        _freshness(proof, sequence=1),
+        fail_observation=True,
+        failure_gate=failure_gate,
+    )
+    session = SeatApprovalSession(
+        signer=_Signer(proof),
+        controller=_controller(challenge, wait_for=target.observation_seen),
+    )
+    operation = session.open(challenge=challenge, origin=_origin(), target=target)
+
+    approval = operation.approve()
+    failure_gate.set()
+    assert target.failure_seen.wait(timeout=1.0)
+
+    assert approval.signature == b"pap2-signature"
+    assert isinstance(operation.finish_after_target(), SeatApprovalSessionUncertainOutcome)
+
+
 def test_failure_cleanup_never_replaces_the_existing_unknown_outcome() -> None:
     challenge = _challenge()
     proof = _proof(challenge)

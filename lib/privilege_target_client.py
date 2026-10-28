@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 from dataclasses import dataclass
+from threading import Lock
 from typing import TYPE_CHECKING, Protocol, final, runtime_checkable
 
 from privilege_target_admission_probe import (
@@ -69,6 +70,10 @@ class TargetExchangeRefused(TargetExchangeClientError):
     def __init__(self, error: TargetExchangeError) -> None:
         super().__init__(f"target exchange refused ({error.name.lower()})")
         self.error = error
+
+
+class TargetExchangeCommitVerified(TargetExchangeClientError):
+    """A verified signed commit closed this exact request's observation chain."""
 
 
 class TargetExchangeChannel(Protocol):
@@ -136,6 +141,33 @@ type _TargetExchangeSuccess = (
 type _TargetExecutionResultRequest = (
     TargetApproveRequest | TargetCancelRequest | TargetActiveResultRequest
 )
+
+
+@dataclass(frozen=True, slots=True)
+class _ApprovedRequestContext:
+    """The approval bindings an active result must retain for one request."""
+
+    request_id: bytes
+    route_id: bytes
+    target_preflight_nonce: bytes
+    challenge_digest: bytes
+
+    def matches_result(self, result: SignedTargetExecutionResult) -> bool:
+        outcome = result.state.outcome
+        return (
+            outcome.request_id == self.request_id
+            and outcome.route_id == self.route_id
+            and outcome.target_preflight_nonce == self.target_preflight_nonce
+            and outcome.challenge_digest == self.challenge_digest
+        )
+
+    def matches_observation(self, observation: SignedSeatObservation) -> bool:
+        context = observation.observation.context
+        return (
+            context.request_id == self.request_id
+            and context.route_id == self.route_id
+            and context.target_preflight_nonce == self.target_preflight_nonce
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -258,6 +290,9 @@ class TargetExchangeClient:
         self._route = route
         self._channel = channel
         self._verifier = verifier
+        self._result_lock = Lock()
+        self._approved_request: _ApprovedRequestContext | None = None
+        self._committed_request: _ApprovedRequestContext | None = None
 
     def prepare(self, request: TargetPrepareRequest) -> SignedTargetChallenge:
         """Prepare one route-bound invocation and return its verified target challenge."""
@@ -296,20 +331,29 @@ class TargetExchangeClient:
     def approve(self, approval: TargetApproval) -> SignedTargetExecutionResult:
         """Submit one hardware approval and return a verified execution result."""
         request = TargetApproveRequest(approval=approval)
-        result = self._result(self._exchange(request), request)
-        if not _approved_bindings_match(result, approval):
-            raise TargetExchangeUncertainOutcome(
-                "approval result changed its challenge binding"
+        with self._result_lock:
+            result = self._result(self._exchange(request), request)
+            if not _approved_bindings_match(result, approval):
+                raise TargetExchangeUncertainOutcome(
+                    "approval result changed its challenge binding"
+                )
+            if result.state.outcome.kind not in (
+                TargetOutcomeKind.COMMITTED,
+                TargetOutcomeKind.EXITED,
+                TargetOutcomeKind.SIGNALED,
+            ):
+                raise TargetExchangeUncertainOutcome(
+                    "approval result does not establish target execution"
+                )
+            approved_request = _ApprovedRequestContext(
+                request_id=approval.record.request_id,
+                route_id=approval.record.route_id,
+                target_preflight_nonce=approval.record.target_preflight_nonce,
+                challenge_digest=approval.record.challenge_digest,
             )
-        if result.state.outcome.kind not in (
-            TargetOutcomeKind.COMMITTED,
-            TargetOutcomeKind.EXITED,
-            TargetOutcomeKind.SIGNALED,
-        ):
-            raise TargetExchangeUncertainOutcome(
-                "approval result does not establish target execution"
-            )
-        return result
+            self._approved_request = approved_request
+            self._committed_request = approved_request
+            return result
 
     def cancel(self, request_id: bytes) -> SignedTargetExecutionResult:
         """Cancel one request and return its verified terminal target result."""
@@ -319,7 +363,18 @@ class TargetExchangeClient:
     def active_result(self, request_id: bytes) -> SignedTargetExecutionResult:
         """Retrieve the verified active state of one exact request."""
         request = TargetActiveResultRequest(request_id=request_id)
-        return self._result(self._exchange(request), request)
+        with self._result_lock:
+            result = self._result(self._exchange(request), request)
+            approved_request = self._approved_request
+            if (
+                approved_request is not None
+                and approved_request.request_id == request_id
+                and not approved_request.matches_result(result)
+            ):
+                raise TargetExchangeUncertainOutcome(
+                    "target active result changed its approval binding"
+                )
+            return result
 
     def seat_boot_proof(self, proof: SignedSeatBootProof) -> SeatFreshnessChallenge:
         """Submit one SBP v1 proof and return its route-bound SOFQ challenge."""
@@ -342,22 +397,31 @@ class TargetExchangeClient:
         self, observation: SignedSeatObservation
     ) -> SeatFreshnessChallenge:
         """Submit one SOB v1 observation and return its exact next SOFQ challenge."""
-        request = TargetSeatObservationRequest(observation=observation)
-        response = self._exchange(request)
-        if not isinstance(response, TargetSeatObservationSuccess):
-            raise TargetExchangeUncertainOutcome(
-                "target returned the wrong seat observation response"
-            )
-        if (
-            observation.observation.context.route_id != self._route.route_id
-            or not _observation_next_challenge_matches(
-                response.next_challenge, request.observation
-            )
-        ):
-            raise TargetExchangeUncertainOutcome(
-                "target freshness challenge did not bind the seat observation"
-            )
-        return response.next_challenge
+        with self._result_lock:
+            committed_request = self._committed_request
+            if (
+                committed_request is not None
+                and committed_request.matches_observation(observation)
+            ):
+                raise TargetExchangeCommitVerified(
+                    "target approval was already verified as committed"
+                )
+            request = TargetSeatObservationRequest(observation=observation)
+            response = self._exchange(request)
+            if not isinstance(response, TargetSeatObservationSuccess):
+                raise TargetExchangeUncertainOutcome(
+                    "target returned the wrong seat observation response"
+                )
+            if (
+                observation.observation.context.route_id != self._route.route_id
+                or not _observation_next_challenge_matches(
+                    response.next_challenge, request.observation
+                )
+            ):
+                raise TargetExchangeUncertainOutcome(
+                    "target freshness challenge did not bind the seat observation"
+                )
+            return response.next_challenge
 
     def admission_probe(
         self, *, challenge: SignedTargetChallenge, seat_nonce: bytes

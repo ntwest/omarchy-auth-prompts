@@ -23,7 +23,12 @@ from privilege_remote_broker import (
     RemoteBrokerSshExchange,
     RemoteBrokerUnknownOutcome,
 )
-from privilege_route_client import OpenRoute, RouteLease, encode_open
+from privilege_route_client import (
+    BrokerRouteRefusal,
+    OpenRoute,
+    RouteLease,
+    encode_open,
+)
 from privilege_ssh import (
     PreparedPassenger,
     PrivilegeSshLease,
@@ -288,6 +293,16 @@ def _lease_payload(route: SelectedRoute, lifetime: int) -> bytes:
     )
 
 
+def _list_payload(*leases: RouteLease) -> bytes:
+    contents = bytearray(len(leases).to_bytes(4, "big"))
+    for lease in leases:
+        contents.extend(lease.route_id)
+        contents.extend(lease.remaining_lifetime_ns.to_bytes(8, "big"))
+        contents.extend(len(lease.selected_key).to_bytes(4, "big"))
+        contents.extend(lease.selected_key)
+    return bytes(contents)
+
+
 @dataclass
 class _RouteExchange:
     response: bytes
@@ -342,6 +357,196 @@ def test_lifecycle_opens_then_closes_the_remote_lease_with_the_same_plan_and_mas
         )
     ]
     assert close_exchange.requests == [b"PRPC\x01\x09" + route.route_id]
+
+
+def test_lifecycle_close_accepts_a_route_already_removed_by_final_state_cleanup(
+    tmp_path: Path,
+) -> None:
+    route = _route()
+    plan = PrivateRoutePlan.from_selected_route(route)
+    lease = _lease(route, tmp_path)
+    local_lease = RouteLease(
+        route.route_id, 120_000_000_000, route.key.fingerprint.encode("ascii")
+    )
+    open_exchange = _RouteExchange(_reply(1, _lease_payload(route, 119_000_000_000)))
+    refused_close_exchange = _RouteExchange(_reply(9, b"\xff\x02"))
+    empty_list_exchange = _RouteExchange(_reply(7, _list_payload()))
+    exchanges = [open_exchange, refused_close_exchange, empty_list_exchange]
+
+    def exchange_factory(
+        *, plan: PrivateRoutePlan, lease: PrivilegeSshLease
+    ) -> _RouteExchange:
+        assert plan == PrivateRoutePlan.from_selected_route(route)
+        assert lease == _lease(route, tmp_path)
+        return exchanges.pop(0)
+
+    lifecycle = RemoteBrokerRouteLifecycle(
+        route=route,
+        local_lease=local_lease,
+        plan=plan,
+        ssh_lease=lease,
+        exchange_factory=exchange_factory,
+    )
+
+    lifecycle.open()
+    lifecycle.close()
+
+    assert refused_close_exchange.requests == [b"PRPC\x01\x09" + route.route_id]
+    assert empty_list_exchange.requests == [b"PRPC\x01\x07"]
+
+
+def test_lifecycle_close_refuses_when_the_same_route_id_remains_active(
+    tmp_path: Path,
+) -> None:
+    route = _route()
+    plan = PrivateRoutePlan.from_selected_route(route)
+    lease = _lease(route, tmp_path)
+    local_lease = RouteLease(
+        route.route_id, 120_000_000_000, route.key.fingerprint.encode("ascii")
+    )
+    open_exchange = _RouteExchange(_reply(1, _lease_payload(route, 119_000_000_000)))
+    refused_close_exchange = _RouteExchange(_reply(9, b"\xff\x02"))
+    active_same_id = RouteLease(
+        route.route_id,
+        remaining_lifetime_ns=100_000_000_000,
+        selected_key=b"SHA256:another-enrolled-key",
+    )
+    active_list_exchange = _RouteExchange(_reply(7, _list_payload(active_same_id)))
+    exchanges = [open_exchange, refused_close_exchange, active_list_exchange]
+
+    def exchange_factory(
+        *, plan: PrivateRoutePlan, lease: PrivilegeSshLease
+    ) -> _RouteExchange:
+        assert plan == PrivateRoutePlan.from_selected_route(route)
+        assert lease == _lease(route, tmp_path)
+        return exchanges.pop(0)
+
+    lifecycle = RemoteBrokerRouteLifecycle(
+        route=route,
+        local_lease=local_lease,
+        plan=plan,
+        ssh_lease=lease,
+        exchange_factory=exchange_factory,
+    )
+
+    lifecycle.open()
+
+    with pytest.raises(BrokerRouteRefusal):
+        lifecycle.close()
+    assert active_list_exchange.requests == [b"PRPC\x01\x07"]
+
+
+def test_lifecycle_close_does_not_query_routes_after_an_unknown_close_failure(
+    tmp_path: Path,
+) -> None:
+    route = _route()
+    plan = PrivateRoutePlan.from_selected_route(route)
+    lease = _lease(route, tmp_path)
+    local_lease = RouteLease(
+        route.route_id, 120_000_000_000, route.key.fingerprint.encode("ascii")
+    )
+    open_exchange = _RouteExchange(_reply(1, _lease_payload(route, 119_000_000_000)))
+    close_exchange = _RouteExchange(b"", failure=OSError("relay disconnected"))
+    exchanges = [open_exchange, close_exchange]
+
+    def exchange_factory(
+        *, plan: PrivateRoutePlan, lease: PrivilegeSshLease
+    ) -> _RouteExchange:
+        assert plan == PrivateRoutePlan.from_selected_route(route)
+        assert lease == _lease(route, tmp_path)
+        return exchanges.pop(0)
+
+    lifecycle = RemoteBrokerRouteLifecycle(
+        route=route,
+        local_lease=local_lease,
+        plan=plan,
+        ssh_lease=lease,
+        exchange_factory=exchange_factory,
+    )
+
+    lifecycle.open()
+
+    with pytest.raises(OSError, match="relay disconnected"):
+        lifecycle.close()
+    assert exchanges == []
+
+
+def test_lifecycle_close_retains_an_unknown_authenticated_list_failure(
+    tmp_path: Path,
+) -> None:
+    route = _route()
+    plan = PrivateRoutePlan.from_selected_route(route)
+    lease = _lease(route, tmp_path)
+    local_lease = RouteLease(
+        route.route_id, 120_000_000_000, route.key.fingerprint.encode("ascii")
+    )
+    open_exchange = _RouteExchange(_reply(1, _lease_payload(route, 119_000_000_000)))
+    refused_close_exchange = _RouteExchange(_reply(9, b"\xff\x02"))
+    list_exchange = _RouteExchange(b"", failure=OSError("list disconnected"))
+    exchanges = [open_exchange, refused_close_exchange, list_exchange]
+
+    def exchange_factory(
+        *, plan: PrivateRoutePlan, lease: PrivilegeSshLease
+    ) -> _RouteExchange:
+        assert plan == PrivateRoutePlan.from_selected_route(route)
+        assert lease == _lease(route, tmp_path)
+        return exchanges.pop(0)
+
+    lifecycle = RemoteBrokerRouteLifecycle(
+        route=route,
+        local_lease=local_lease,
+        plan=plan,
+        ssh_lease=lease,
+        exchange_factory=exchange_factory,
+    )
+
+    lifecycle.open()
+
+    with pytest.raises(OSError, match="list disconnected"):
+        lifecycle.close()
+    assert list_exchange.requests == [b"PRPC\x01\x07"]
+
+
+def test_lifecycle_close_ignores_an_unrelated_active_route_after_refusal(
+    tmp_path: Path,
+) -> None:
+    route = _route()
+    plan = PrivateRoutePlan.from_selected_route(route)
+    lease = _lease(route, tmp_path)
+    local_lease = RouteLease(
+        route.route_id, 120_000_000_000, route.key.fingerprint.encode("ascii")
+    )
+    open_exchange = _RouteExchange(_reply(1, _lease_payload(route, 119_000_000_000)))
+    refused_close_exchange = _RouteExchange(_reply(9, b"\xff\x02"))
+    unrelated_lease = RouteLease(
+        b"u" * 16,
+        remaining_lifetime_ns=100_000_000_000,
+        selected_key=route.key.fingerprint.encode("ascii"),
+    )
+    unrelated_list_exchange = _RouteExchange(
+        _reply(7, _list_payload(unrelated_lease))
+    )
+    exchanges = [open_exchange, refused_close_exchange, unrelated_list_exchange]
+
+    def exchange_factory(
+        *, plan: PrivateRoutePlan, lease: PrivilegeSshLease
+    ) -> _RouteExchange:
+        assert plan == PrivateRoutePlan.from_selected_route(route)
+        assert lease == _lease(route, tmp_path)
+        return exchanges.pop(0)
+
+    lifecycle = RemoteBrokerRouteLifecycle(
+        route=route,
+        local_lease=local_lease,
+        plan=plan,
+        ssh_lease=lease,
+        exchange_factory=exchange_factory,
+    )
+
+    lifecycle.open()
+    lifecycle.close()
+
+    assert unrelated_list_exchange.requests == [b"PRPC\x01\x07"]
 
 
 def test_lifecycle_compensates_a_remote_open_with_a_mismatched_lease(
