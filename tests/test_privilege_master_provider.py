@@ -463,6 +463,19 @@ def test_ensure_retains_requested_lifetime_after_bounded_cold_start(
     assert lease.deadline_monotonic == 280.0
 
 
+def test_open_connection_keeps_its_exact_requested_lifetime(tmp_path: Path) -> None:
+    """A retained connection must not inherit the one-shot cold-start allowance."""
+    events: list[str] = []
+    provider, plan = _provider(
+        tmp_path, events, _Opener(events), _inspector(), _Runner()
+    )
+
+    lease = provider.open_connection(plan=plan, lifetime_seconds=3_600)
+
+    assert lease.deadline_monotonic == 3_610.0
+    assert events == ["announce", "open", "start", "ready", "release"]
+
+
 def test_ensure_opener_failure_releases_turn_without_retry(tmp_path: Path) -> None:
     events: list[str] = []
     opener = _Opener(events, fail=True)

@@ -278,6 +278,7 @@ def _runtime(
     ] = _result,
     close_failure: BaseException | None = None,
     remote_close_failure: BaseException | None = None,
+    request_id_factory: Callable[[], bytes] | None = None,
 ) -> BasicRemoteTestRuntime:
     enrollment = _enrollment()
     route = _route(enrollment)
@@ -371,8 +372,57 @@ def _runtime(
         turns_factory=turns_factory,
         seat_factory=seat_factory,
         driver_factory=driver_factory,
-        request_id_factory=lambda: b"q" * 16,
+        request_id_factory=(lambda: b"q" * 16) if request_id_factory is None else request_id_factory,
     )
+
+
+def test_default_runtime_selects_the_reusable_connection_provider(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    route = _route(_enrollment())
+    expected = _Provider([])
+    selected: list[SelectedRoute] = []
+
+    def manager_factory(*, selected_route: SelectedRoute, askpass: str) -> _Provider:
+        assert askpass == "/fixture/askpass"
+        selected.append(selected_route)
+        return expected
+
+    def askpass_tool(name: str) -> str:
+        assert name == "seat-askpass"
+        return "/fixture/askpass"
+
+    def observe_provider(provider: privilege_test_remote.PrivateMasterProviderProtocol) -> _Client:
+        assert provider is expected
+        raise RuntimeError("provider observed before route open")
+
+    monkeypatch.setattr(privilege_test_remote.settings, "tool", askpass_tool)
+    monkeypatch.setattr(privilege_test_remote, "ManagedMasterProvider", manager_factory, raising=False)
+
+    runtime = BasicRemoteTestRuntime(
+        enrollment_loader=_enrollment, route_client_factory=observe_provider
+    )
+    with pytest.raises(RuntimeError, match="provider observed"):
+        runtime.run(BasicRemoteTestRequest("main", "0406"), report_request_id=lambda _value: None)
+    assert selected == [route]
+
+
+def test_successive_commands_keep_distinct_requests_and_route_lifecycles(
+    tmp_path: Path,
+) -> None:
+    events: list[str] = []
+    identifiers = iter((b"a" * 16, b"b" * 16))
+    runtime = _runtime(tmp_path, events=events, request_id_factory=lambda: next(identifiers))
+    request = BasicRemoteTestRequest("main", "0406")
+    reported: list[bytes] = []
+
+    first = runtime.run(request, report_request_id=reported.append)
+    second = runtime.run(request, report_request_id=reported.append)
+
+    assert first.request_id != second.request_id
+    assert reported == [b"a" * 16, b"b" * 16]
+    for operation in ("open", "remote-open", "seat", "run", "remote-close", "close"):
+        assert events.count(operation) == 2
 
 
 def test_parser_accepts_only_the_explicit_direct_topology() -> None:

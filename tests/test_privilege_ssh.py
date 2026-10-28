@@ -100,7 +100,9 @@ class _StalledStarter:
 
 @dataclass
 class _Reaper:
-    calls: list[tuple[module.PrivilegeSshLease, module.ProcessEntry]] = field(default_factory=list)
+    calls: list[tuple[module.PrivilegeSshLease, module.ProcessEntry]] = field(
+        default_factory=list
+    )
 
     def arm(
         self,
@@ -160,7 +162,9 @@ def _security_key_public(seed: int) -> tuple[str, str]:
         )
     )
     public_key = f"{kind.decode('ascii')} {base64.b64encode(blob).decode('ascii')}"
-    fingerprint = "SHA256:" + base64.b64encode(hashlib.sha256(blob).digest()).decode("ascii").rstrip("=")
+    fingerprint = "SHA256:" + base64.b64encode(hashlib.sha256(blob).digest()).decode(
+        "ascii"
+    ).rstrip("=")
     return public_key, fingerprint
 
 
@@ -180,7 +184,9 @@ def _runtime_payload(path: Path, entry: module.RuntimeEntry) -> dict[str, str | 
 
 def _lease(clock: _Clock) -> module.PrivilegeSshLease:
     return module.PrivilegeSshLease.open(
-        paths=module.PrivilegeSshPaths.for_runtime(Path("/run/user/1000/omarchy-privilege/ssh-main")),
+        paths=module.PrivilegeSshPaths.for_runtime(
+            Path("/run/user/1000/omarchy-privilege/ssh-main")
+        ),
         host=_enrollment(),
         now=clock.monotonic(),
         lifetime_seconds=600,
@@ -224,7 +230,10 @@ def test_config_has_dedicated_host_pin_and_disables_forwarding() -> None:
     assert known_hosts == (
         "basement ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFIXTUREKEYFORTESTINGONLY1234567890 basement\n"
     )
-    assert "UserKnownHostsFile \"/run/user/1000/omarchy-privilege/ssh-main/known_hosts\"" in config
+    assert (
+        'UserKnownHostsFile "/run/user/1000/omarchy-privilege/ssh-main/known_hosts"'
+        in config
+    )
     assert "GlobalKnownHostsFile /dev/null" in config
     for setting in (
         "StrictHostKeyChecking yes",
@@ -237,7 +246,10 @@ def test_config_has_dedicated_host_pin_and_disables_forwarding() -> None:
         "ControlPersist no",
     ):
         assert setting in config
-    assert "Host basement\n  HostName 100.64.0.12\n  HostKeyAlias basement\n  Port 22\n" in config
+    assert (
+        "Host basement\n  HostName 100.64.0.12\n  HostKeyAlias basement\n  Port 22\n"
+        in config
+    )
 
 
 def test_runtime_paths_are_bounded_absolute_and_dedicated() -> None:
@@ -247,7 +259,9 @@ def test_runtime_paths_are_bounded_absolute_and_dedicated() -> None:
 
     assert paths.control == Path("/run/user/1000/omarchy-privilege/ssh-main/control")
     assert paths.config == Path("/run/user/1000/omarchy-privilege/ssh-main/config")
-    assert paths.known_hosts == Path("/run/user/1000/omarchy-privilege/ssh-main/known_hosts")
+    assert paths.known_hosts == Path(
+        "/run/user/1000/omarchy-privilege/ssh-main/known_hosts"
+    )
     for unsafe in (Path("relative"), Path("/run/user/1000/../evil"), Path("/")):
         with pytest.raises(module.PrivilegeSshError):
             module.PrivilegeSshPaths.for_runtime(unsafe)
@@ -278,7 +292,9 @@ def test_private_runtime_validation_requires_owned_private_files_and_socket() ->
 def test_lease_refuses_nonfinite_or_overlong_lifetime(lifetime: int) -> None:
     with pytest.raises(module.PrivilegeSshError):
         module.PrivilegeSshLease.open(
-            paths=module.PrivilegeSshPaths.for_runtime(Path("/run/user/1000/omarchy-privilege/ssh")),
+            paths=module.PrivilegeSshPaths.for_runtime(
+                Path("/run/user/1000/omarchy-privilege/ssh")
+            ),
             host=_enrollment(),
             now=1.0,
             lifetime_seconds=lifetime,
@@ -298,7 +314,11 @@ def test_passenger_checks_live_master_then_forbids_every_fresh_auth_path() -> No
         runner=runner,
         ssh="/usr/bin/ssh",
         command=("/usr/lib/omarchy-privilege/broker-relay", "status"),
-        environment={"SSH_AUTH_SOCK": "/tmp/agent", "SSH_ASKPASS": "/tmp/askpass", "LANG": "C"},
+        environment={
+            "SSH_AUTH_SOCK": "/tmp/agent",
+            "SSH_ASKPASS": "/tmp/askpass",
+            "LANG": "C",
+        },
     )
 
     assert result == 0
@@ -308,7 +328,11 @@ def test_passenger_checks_live_master_then_forbids_every_fresh_auth_path() -> No
     assert check_argv[-3:] == ("-O", "check", "basement")
     assert "SSH_AUTH_SOCK" not in check_environment
     assert "SSH_ASKPASS" not in check_environment
-    assert passenger_argv[-3:] == ("basement", "/usr/lib/omarchy-privilege/broker-relay", "status")
+    assert passenger_argv[-3:] == (
+        "basement",
+        "/usr/lib/omarchy-privilege/broker-relay",
+        "status",
+    )
     for option in (
         "ControlMaster=no",
         "ControlPersist=no",
@@ -410,7 +434,9 @@ def test_master_can_disappear_after_check_without_triggering_authentication() ->
 def test_replaced_socket_or_dead_owner_refuses_before_control_check() -> None:
     clock = _Clock()
     lease, runtime = _bound_lease(clock)
-    runtime.entries[lease.paths.control] = module.RuntimeEntry("socket", 1000, 0o600, 1, 14)
+    runtime.entries[lease.paths.control] = module.RuntimeEntry(
+        "socket", 1000, 0o600, 1, 14
+    )
 
     with pytest.raises(module.ColdPrivilegeConnection):
         module.execute_passenger(
@@ -537,8 +563,12 @@ def test_open_master_creates_a_private_runtime_and_forces_contextual_askpass(
     try:
         assert bound.owner is not None
         assert bound.owner.pid == os.getpid()
-        assert bound.paths.config.read_text(encoding="utf-8") == module.render_config(bound)
-        assert bound.paths.known_hosts.read_text(encoding="utf-8") == module.render_known_hosts(bound.host)
+        assert bound.paths.config.read_text(encoding="utf-8") == module.render_config(
+            bound
+        )
+        assert bound.paths.known_hosts.read_text(
+            encoding="utf-8"
+        ) == module.render_known_hosts(bound.host)
         assert bound.paths.root.stat().st_mode & 0o777 == 0o700
         assert bound.paths.config.stat().st_mode & 0o777 == 0o600
         assert bound.paths.known_hosts.stat().st_mode & 0o777 == 0o600
@@ -553,7 +583,9 @@ def test_open_master_creates_a_private_runtime_and_forces_contextual_askpass(
         starter.listener.close()
 
 
-def test_open_master_refuses_a_missing_contextual_askpass_before_start(tmp_path: Path) -> None:
+def test_open_master_refuses_a_missing_contextual_askpass_before_start(
+    tmp_path: Path,
+) -> None:
     runtime_parent = tmp_path / "runtime"
     runtime_parent.mkdir(mode=0o700)
     runtime_parent.chmod(0o700)
@@ -581,7 +613,9 @@ def test_open_master_refuses_a_missing_contextual_askpass_before_start(tmp_path:
     assert not paths.root.exists()
 
 
-def test_open_master_refuses_an_expired_lease_before_creating_runtime(tmp_path: Path) -> None:
+def test_open_master_refuses_an_expired_lease_before_creating_runtime(
+    tmp_path: Path,
+) -> None:
     runtime_parent = tmp_path / "runtime"
     runtime_parent.mkdir(mode=0o700)
     runtime_parent.chmod(0o700)
@@ -609,7 +643,9 @@ def test_open_master_refuses_an_expired_lease_before_creating_runtime(tmp_path: 
     assert not paths.root.exists()
 
 
-def test_open_master_stops_a_master_that_never_creates_the_private_socket(tmp_path: Path) -> None:
+def test_open_master_stops_a_master_that_never_creates_the_private_socket(
+    tmp_path: Path,
+) -> None:
     runtime_parent = tmp_path / "runtime"
     runtime_parent.mkdir(mode=0o700)
     runtime_parent.chmod(0o700)
@@ -640,7 +676,9 @@ def test_open_master_stops_a_master_that_never_creates_the_private_socket(tmp_pa
     assert not paths.control.exists()
 
 
-def test_open_master_stops_when_the_lease_expires_during_startup(tmp_path: Path) -> None:
+def test_open_master_stops_when_the_lease_expires_during_startup(
+    tmp_path: Path,
+) -> None:
     runtime_parent = tmp_path / "runtime"
     runtime_parent.mkdir(mode=0o700)
     runtime_parent.chmod(0o700)
@@ -717,7 +755,10 @@ def test_process_reaper_outlives_its_caller_and_cleans_only_after_master_exit(
         control = inspector.inspect(paths.control)
         created = module.CreatedRuntime(
             root=inspector.inspect(paths.root),
-            files=tuple((path, inspector.inspect(path)) for path in (paths.config, paths.known_hosts, paths.identity)),
+            files=tuple(
+                (path, inspector.inspect(path))
+                for path in (paths.config, paths.known_hosts, paths.identity)
+            ),
         )
         lease = module.PrivilegeSshLease.open(
             paths=paths,
@@ -799,7 +840,14 @@ ssh.ProcessMasterReaper().arm(
 )
 """
         completed = subprocess.run(
-            [sys.executable, "-I", "-c", driver, str(Path(__file__).parent.parent / "lib"), json.dumps(payload)],
+            [
+                sys.executable,
+                "-I",
+                "-c",
+                driver,
+                str(Path(__file__).parent.parent / "lib"),
+                json.dumps(payload),
+            ],
             check=False,
             stdin=subprocess.DEVNULL,
             capture_output=True,
@@ -855,7 +903,9 @@ def test_master_startup_failure_stops_the_bound_master_and_retains_its_runtime(
     starter.listener.close()
 
 
-def test_open_master_reconnects_with_a_fresh_runtime_after_reaper_failure(tmp_path: Path) -> None:
+def test_open_master_reconnects_with_a_fresh_runtime_after_reaper_failure(
+    tmp_path: Path,
+) -> None:
     runtime_parent = tmp_path / "runtime"
     runtime_parent.mkdir(mode=0o700)
     runtime_parent.chmod(0o700)
@@ -902,7 +952,9 @@ def test_open_master_reconnects_with_a_fresh_runtime_after_reaper_failure(tmp_pa
     retry_starter.listener.close()
 
 
-def test_open_master_reconnects_with_a_fresh_runtime_after_expiry(tmp_path: Path) -> None:
+def test_open_master_reconnects_with_a_fresh_runtime_after_expiry(
+    tmp_path: Path,
+) -> None:
     runtime_parent = tmp_path / "runtime"
     runtime_parent.mkdir(mode=0o700)
     runtime_parent.chmod(0o700)
@@ -961,7 +1013,9 @@ def test_open_master_reconnects_with_a_fresh_runtime_after_expiry(tmp_path: Path
     retry_starter.listener.close()
 
 
-def test_runtime_uses_a_verified_immutable_security_key_snapshot(tmp_path: Path) -> None:
+def test_runtime_uses_a_verified_immutable_security_key_snapshot(
+    tmp_path: Path,
+) -> None:
     from test_sshkey import ED25519_SK, write_sk
 
     source = write_sk(tmp_path / "source-handle", ED25519_SK, 0x05)
@@ -990,7 +1044,9 @@ def test_runtime_uses_a_verified_immutable_security_key_snapshot(tmp_path: Path)
         now=1_000.0,
         lifetime_seconds=600,
     )
-    assert f"IdentityFile={paths.identity}" in module.master_argv(lease=lease, ssh="/usr/bin/ssh")
+    assert f"IdentityFile={paths.identity}" in module.master_argv(
+        lease=lease, ssh="/usr/bin/ssh"
+    )
 
 
 def test_runtime_rejects_a_mismatched_identity_without_publishing_an_identity(
@@ -1048,7 +1104,9 @@ print("still alive")
     assert completed.stdout == "still alive\n"
 
 
-def test_reaper_keeps_runtime_when_pidfd_cannot_bind_the_verified_master(tmp_path: Path) -> None:
+def test_reaper_keeps_runtime_when_pidfd_cannot_bind_the_verified_master(
+    tmp_path: Path,
+) -> None:
     runtime_parent = tmp_path / "runtime"
     runtime_parent.mkdir(mode=0o700)
     runtime_parent.chmod(0o700)
@@ -1136,7 +1194,11 @@ def test_process_reaper_requires_a_verified_pidfd_readiness_handshake(
         root=runtime.entries[lease.paths.root],
         files=tuple(
             (path, runtime.entries[path])
-            for path in (lease.paths.identity, lease.paths.config, lease.paths.known_hosts)
+            for path in (
+                lease.paths.identity,
+                lease.paths.config,
+                lease.paths.known_hosts,
+            )
         ),
     )
     monkeypatch.setattr(module, "_REAPER_PROGRAM", "import time\ntime.sleep(0.2)\n")

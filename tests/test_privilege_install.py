@@ -92,6 +92,7 @@ _EXECUTABLE_ROLES = frozenset(
         "root_seat_popup_service",
         "privilege_seat_entrypoint",
         "privilege_test_remote_entrypoint",
+        "privilege_connection_entrypoint",
     }
 )
 
@@ -296,7 +297,12 @@ def _installed_privilege_payload_paths(root: Path) -> set[str]:
     assert "lib/*.py" in release_files
     assert "bin/privilege-seat" in release_files
     assert "bin/privilege-test-remote" in release_files
-    payload = {"bin/privilege-seat", "bin/privilege-test-remote"}
+    assert "bin/privilege-connection" in release_files
+    payload = {
+        "bin/privilege-seat",
+        "bin/privilege-test-remote",
+        "bin/privilege-connection",
+    }
     pending = list((root / "lib").glob("privilege_*.py"))
     visited: set[Path] = set()
     while pending:

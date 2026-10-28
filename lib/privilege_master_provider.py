@@ -21,8 +21,10 @@ from privilege_ssh import (
     PrivilegeSshPaths,
     ProcessEntry,
     ProcessMasterReaper,
+    SubprocessMasterStarter,
     check_master_argv,
     open_master,
+    validate_private_runtime,
 )
 from seat_context import OuterContext, outer_identity, prompt_ui_ready
 from seat_supervisor import close_prompt, seat_unlocked
@@ -391,13 +393,66 @@ class PrivateMasterProvider:
             raise PrivateMasterProviderError(
                 "private SSH lifetime must be finite and at most 600 seconds"
             )
+        return self._open(
+            plan=plan, lifetime_seconds=lifetime_seconds + _COLD_START_ALLOWANCE_SECONDS
+        )
+
+    def open_connection(
+        self, *, plan: PrivateRoutePlan, lifetime_seconds: int
+    ) -> PrivilegeSshLease:
+        """Open an explicitly retained finite transport without extending its deadline."""
+        self._require_plan(plan)
+        if not 0 < lifetime_seconds <= 86_400:
+            raise PrivateMasterProviderError(
+                "private SSH connection lifetime must be finite and at most 86400 seconds"
+            )
+        return self._open(plan=plan, lifetime_seconds=lifetime_seconds)
+
+    def close_connection(
+        self, *, plan: PrivateRoutePlan, lease: PrivilegeSshLease
+    ) -> None:
+        """Stop only this still-bound private master through the pidfd-backed starter."""
+        self._require_plan(plan)
+        if lease.host != plan.host or lease.owner is None:
+            raise PrivateMasterProviderError(
+                "private SSH master is not bound to this enrolled route"
+            )
+        try:
+            validate_private_runtime(
+                paths=lease.paths, inspector=self._inspector, uid=self._uid
+            )
+            owner = self._inspector.inspect_process(lease.owner.pid)
+            control = self._inspector.inspect(lease.paths.control)
+        except (LookupError, OSError, ValueError) as error:
+            raise PrivateMasterProviderError(
+                "private SSH master cannot be safely closed"
+            ) from error
+        if (
+            owner != lease.owner
+            or lease.control_device is None
+            or lease.control_inode is None
+            or control.device != lease.control_device
+            or control.inode != lease.control_inode
+        ):
+            raise PrivateMasterProviderError("private SSH master identity changed")
+        if not SubprocessMasterStarter().stop(lease.owner):
+            raise PrivateMasterProviderError(
+                "private SSH master could not be stopped safely"
+            )
+
+    def _open(
+        self, *, plan: PrivateRoutePlan, lifetime_seconds: int
+    ) -> PrivilegeSshLease:
         now = self._clock()
         paths = self._paths()
         lease = PrivilegeSshLease.open(
             paths=paths,
             host=plan.host,
             now=now,
-            lifetime_seconds=lifetime_seconds + _COLD_START_ALLOWANCE_SECONDS,
+            lifetime_seconds=lifetime_seconds,
+        )
+        admission_deadline = min(
+            lease.deadline_monotonic, now + _COLD_START_ALLOWANCE_SECONDS
         )
         context = OuterContext(
             0,
@@ -408,7 +463,7 @@ class PrivateMasterProvider:
             self._selected_route.key.label,
             self._selected_route.seat.label,
             secrets.token_hex(16),
-            lease.deadline_monotonic,
+            admission_deadline,
             f"Open private privilege connection to {self._selected_route.target.label}",
         )
         self._announcement.announce(context)

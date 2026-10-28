@@ -22,6 +22,7 @@ from privilege_client import (
     OpenedPrivilegeRoutes,
     ProductionPrivilegeClient,
 )
+from privilege_connection import ManagedMasterProvider
 from privilege_enrollment import (
     PrivilegeEnrollment,
     SelectedRoute,
@@ -30,7 +31,6 @@ from privilege_enrollment import (
 from privilege_invocation import TargetInvocationInspector
 from privilege_local_channel import LocalBrokerChannel
 from privilege_master_provider import (
-    PrivateMasterProvider,
     SubprocessPrivilegeSshRunner,
 )
 from privilege_remote_broker import (
@@ -229,13 +229,13 @@ def _request_id() -> bytes:
     return request_id
 
 
-def _production_master_provider(route: SelectedRoute) -> PrivateMasterProvider:
+def _production_master_provider(route: SelectedRoute) -> PrivateMasterProviderProtocol:
     askpass = settings.tool("seat-askpass")
     if askpass is None:
         raise BasicRemoteTestError(
             "the installed contextual SSH askpass is unavailable"
         )
-    return PrivateMasterProvider(selected_route=route, askpass=askpass)
+    return ManagedMasterProvider(selected_route=route, askpass=askpass)
 
 
 def _production_route_client(provider: PrivateMasterProviderProtocol) -> _RouteClient:

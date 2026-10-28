@@ -1,3 +1,9 @@
+---
+kind: process
+status: active
+last_verified: 2026-10-28
+---
+
 # omarchy-auth-prompts
 
 The YubiKey and authentication-prompt work for the user's two Omarchy towers: the custom polkit
@@ -9,6 +15,21 @@ machine's config repo records only what is installed there and points here.
 |---|---|---|
 | `omarchy-main` | New main desktop | [`machines/omarchy-main.md`](machines/omarchy-main.md) |
 | `office-tower-omarchy` | Basement server (Jellyfin, Immich) | [`machines/office-tower-omarchy.md`](machines/office-tower-omarchy.md) |
+
+## Reuse SSH for separate command approvals
+
+Use `privilege-connection` to keep one checked SSH login open as the ordinary user `ntw`. Authenticate SSH once, then approve each remote privileged command separately.
+
+```sh
+privilege-connection connect --on laptop --key 0407 --ttl 1h
+privilege-connection status --on laptop --key 0407
+privilege-connection status --on laptop --key 0407 --json
+privilege-connection disconnect --on laptop --key 0407
+```
+
+The default connection lifetime is one hour; the maximum is 24 hours. Calling Connect again reports the existing expiry without renewing it. Status may check the existing SSH control socket but never starts authentication. Disconnect closes only the checked connection and does not undo a committed command.
+
+The direct remote `true` test reuses this connection and still opens fresh approval routes for every request. Normal remote dispatch through `privilege-seat` and `pkexec-queued` remains under development. The [implementation plan](docs/superpowers/plans/2026-10-28-reusable-privilege-connection.md) records the connection checks and acceptance tests.
 
 ## What is here
 

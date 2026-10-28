@@ -126,6 +126,9 @@ PRODUCTION_ARTIFACT_PATHS: Final = {
     "policy_transition": "packaging/policy-transition",
     "privilege_seat_entrypoint": "user/bin/privilege-seat",
     "privilege_test_remote_entrypoint": "user/bin/privilege-test-remote",
+    "privilege_connection_entrypoint": "user/bin/privilege-connection",
+    "privilege_connection": "user/lib/privilege_connection.py",
+    "privilege_connection_cli": "user/lib/privilege_connection_cli.py",
     "privilege_broker_relay": "user/lib/privilege_broker_relay.py",
     "privilege_approval_turns": "user/lib/privilege_approval_turns.py",
     "privilege_challenge": "user/lib/privilege_challenge.py",
@@ -256,6 +259,7 @@ _EXECUTABLE_ROLES: Final = frozenset(
         "root_seat_popup_service",
         "privilege_seat_entrypoint",
         "privilege_test_remote_entrypoint",
+        "privilege_connection_entrypoint",
     }
 )
 PRODUCTION_ARTIFACT_PAYLOADS: Final = {
