@@ -87,6 +87,11 @@ class RequesterOriginProofService final {
     // exchange completes; a generation mismatch fails closed.
     [[nodiscard]] auto submit_and_issue(const KernelPeer &peer, const OriginPreflightNotice &notice,
                                         const Invocation &invocation) -> Result<OriginAttestation>;
+    // Broker-only queued path. The delegate carries retained wrapper evidence and is consumed
+    // before durable POR reservation; no proxy or relay KernelPeer is accepted here.
+    [[nodiscard]] auto issue_for_queued_owner(QueuedOriginalOwnerDelegate &delegate,
+                                              const OriginPreflightNotice &notice)
+        -> Result<OriginAttestation>;
 
   private:
     RequesterSubmissionStore &submissions_;

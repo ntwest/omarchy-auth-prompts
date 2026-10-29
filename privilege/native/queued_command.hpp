@@ -11,6 +11,9 @@
 
 namespace omarchy::privilege {
 
+class Broker;
+class RequesterOriginProofService;
+
 enum class QueuedCommandMode : std::uint8_t { direct = 0U, onward = 1U };
 
 struct QueueTicket final {
@@ -50,6 +53,38 @@ struct QueuedInteractiveCommandTerminal final {
     RouteId route_id;
     QueuedCommandStatus status{QueuedCommandStatus::unknown};
     std::optional<std::uint8_t> code;
+};
+
+// A move-only root-internal snapshot. Only Broker may mint it from a retained PIRQ record; the
+// service consumes it once and never learns the proxy peer that delivered PIRD.
+class QueuedOriginalOwnerDelegate final {
+  public:
+    QueuedOriginalOwnerDelegate(const QueuedOriginalOwnerDelegate &) = delete;
+    auto operator=(const QueuedOriginalOwnerDelegate &) -> QueuedOriginalOwnerDelegate & = delete;
+    QueuedOriginalOwnerDelegate(QueuedOriginalOwnerDelegate &&) noexcept = default;
+    auto operator=(QueuedOriginalOwnerDelegate &&) noexcept
+        -> QueuedOriginalOwnerDelegate & = default;
+    ~QueuedOriginalOwnerDelegate() = default;
+
+  private:
+    QueuedOriginalOwnerDelegate(RequestId request_id, RouteId route_id, ProcessIdentity owner,
+                                CgroupIdentity cgroup, ReceivedFd owner_pidfd,
+                                InvocationDigest digest, Invocation invocation) noexcept
+        : request_id_{request_id}, route_id_{route_id}, owner_{owner}, cgroup_{cgroup},
+          owner_pidfd_{std::move(owner_pidfd)}, digest_{digest},
+          invocation_{std::move(invocation)} {}
+
+    RequestId request_id_;
+    RouteId route_id_;
+    ProcessIdentity owner_;
+    CgroupIdentity cgroup_{};
+    ReceivedFd owner_pidfd_;
+    InvocationDigest digest_;
+    Invocation invocation_;
+    bool consumed_{};
+
+    friend class Broker;
+    friend class RequesterOriginProofService;
 };
 
 // The broker owns one descriptor for each PIRQ output role after admission. Both roles may refer

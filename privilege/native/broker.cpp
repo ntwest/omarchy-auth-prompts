@@ -7,6 +7,7 @@
 #include "policy_image.hpp"
 #include "protocol.hpp"
 #include "queued_command.hpp"
+#include "requester_origin_proof.hpp"
 #include "scope.hpp"
 #include "types.hpp"
 
@@ -2753,6 +2754,63 @@ auto Broker::read_queued_interactive_command_internal(KernelPeer &peer, const Ro
         .mode = queued->second.mode,
         .remaining_lifetime = remaining,
     };
+}
+
+auto Broker::claim_queued_original_owner_internal(KernelPeer &peer, const RequestId &request_id,
+                                                  const QueueTicket &ticket,
+                                                  const RouteId &route_id,
+                                                  const OriginPreflightNotice &notice)
+    -> Result<QueuedOriginalOwnerDelegate> {
+    if (::geteuid() != 0 || peer.pidfd() < 0 || !pidfd_is_live(peer.pidfd()) ||
+        peer.transferred_descriptor_count() != 0U || notice.request_id.value != request_id.value ||
+        notice.route_id.value != route_id.value ||
+        notice.target_policy_generation != policy_.policy_generation() ||
+        notice.target_boot_identity.value.size() != 32U ||
+        !std::ranges::any_of(notice.target_nonce.value,
+                             [](const std::byte value) { return value != std::byte{}; }) ||
+        notice.invocation_digest.value.size() != InvocationDigest{}.value.size()) {
+        return std::unexpected{Error::denied};
+    }
+    const auto current = std::chrono::steady_clock::now();
+    std::scoped_lock const guard{mutex_};
+    discard_expired(current);
+    const auto lease = leases_.find(route_id.value);
+    const auto queued = queued_commands_.find(request_id.value);
+    if (lease == leases_.end() || lease->second.deadline <= current ||
+        !lease->second.scope.has_value() || queued == queued_commands_.end()) {
+        return std::unexpected{Error::denied};
+    }
+    const Scope &scope = *lease->second.scope;
+    const auto controller = interactive_controllers_.find(scope.request_id.value);
+    if (scope.state != ScopeState::active ||
+        std::chrono::steady_clock::time_point{scope.deadline} <= current ||
+        controller == interactive_controllers_.end() ||
+        !same_process_identity(controller->second.peer, peer.process()) ||
+        !pidfd_is_live(controller->second.peer_pidfd.get()) ||
+        queued->second.ticket.value != ticket.value || queued->second.origin_proof_claimed ||
+        queued->second.state != QueuedInteractiveCommand::State::prepared ||
+        queued->second.scope.request_id.value != scope.request_id.value ||
+        queued->second.scope.route_id.value != route_id.value ||
+        queued->second.deadline <= current ||
+        !std::ranges::equal(queued->second.invocation_digest.value,
+                            notice.invocation_digest.value) ||
+        !pidfd_is_live(queued->second.original_owner_pidfd.get())) {
+        return std::unexpected{Error::denied};
+    }
+    const auto invocation = decode_invocation_record(queued->second.canonical_invocation);
+    const int duplicated =
+        ::fcntl(queued->second.original_owner_pidfd.get(), F_DUPFD_CLOEXEC, STDERR_FILENO + 1);
+    if (!invocation.has_value() || duplicated < 0) {
+        return std::unexpected{Error::denied};
+    }
+    queued->second.origin_proof_claimed = true;
+    return QueuedOriginalOwnerDelegate{request_id,
+                                       route_id,
+                                       queued->second.original_owner,
+                                       queued->second.original_cgroup,
+                                       ReceivedFd{duplicated},
+                                       queued->second.invocation_digest,
+                                       *invocation};
 }
 
 auto Broker::cancel_queued_interactive_command_internal(KernelPeer &peer,

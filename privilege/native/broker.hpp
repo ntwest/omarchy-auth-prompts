@@ -29,6 +29,7 @@ class OriginPreflightClock;
 class OriginAttestationVerifier;
 class OriginPreflightPeerClassifier;
 struct OriginPreflight;
+struct OriginPreflightNotice;
 struct OriginPreflightLease;
 struct VerifiedOriginPreflight;
 struct OriginAttestation;
@@ -319,6 +320,11 @@ class Broker final {
     query_queued_interactive_terminal_internal(KernelPeer &peer, const RequestId &request_id,
                                                const QueueTicket &ticket, const RouteId &route_id)
         -> Result<QueuedInteractiveCommandTerminal>;
+    [[nodiscard]] auto
+    claim_queued_original_owner_internal(KernelPeer &peer, const RequestId &request_id,
+                                         const QueueTicket &ticket, const RouteId &route_id,
+                                         const OriginPreflightNotice &notice)
+        -> Result<QueuedOriginalOwnerDelegate>;
     // This has no wire opcode. The later direct binding may call it only after its native
     // target/outcome association has verified the request and route; Python or a proxy cannot
     // supply an outcome. Until that binding exists, queries remain pending or unknown.
@@ -381,6 +387,7 @@ class Broker final {
         OutputWriterPair writers;
         std::chrono::steady_clock::time_point deadline;
         ProcessIdentity delivered_to;
+        bool origin_proof_claimed{};
         State state{State::queued};
         std::optional<ExecutionResult> verified_result;
     };
