@@ -203,8 +203,9 @@ class InteractiveTerminalProxy:
                 deadline=deadline,
             )
         except KeyboardInterrupt:
+            record = None if session is None else session.terminal_record
             return _result(
-                None if session is None else session.terminal_record,
+                record if record is not None and _is_terminal(record) else None,
                 output_complete=False,
                 diagnostic="interactive terminal relay interrupted",
             )
@@ -350,6 +351,12 @@ class InteractiveTerminalProxy:
         next_query = self._clock() + _QUERY_INTERVAL_SECONDS
         while True:
             now = self._clock()
+            if terminal is None and now >= deadline:
+                return _result(
+                    None,
+                    output_complete=False,
+                    diagnostic="interactive terminal state is unknown",
+                )
             if terminal is None and not query_pending and now >= next_query:
                 try:
                     session.begin_exit_query()
@@ -361,12 +368,6 @@ class InteractiveTerminalProxy:
                     )
                 query_pending = True
                 next_query = now + _QUERY_INTERVAL_SECONDS
-            if terminal is None and now >= deadline:
-                return _result(
-                    None,
-                    output_complete=False,
-                    diagnostic="interactive terminal state is unknown",
-                )
             if drain_until is not None and now >= drain_until:
                 if any(stream.source_open or stream.buffer for stream in streams):
                     output_complete = False
@@ -416,9 +417,9 @@ class InteractiveTerminalProxy:
                             diagnostic="interactive terminal state is unknown",
                         )
                     if result is not None:
-                        terminal = result
                         query_pending = False
-                        if _is_terminal(terminal):
+                        if _is_terminal(result):
+                            terminal = result
                             drain_until = self._clock() + _DRAIN_GRACE_SECONDS
                 if descriptor == stdin_fd:
                     data, stdin_open = self._read_input(

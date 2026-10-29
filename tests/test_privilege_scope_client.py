@@ -19,10 +19,12 @@ from privilege_scope_client import (
     InteractiveScopeClient,
     InteractiveScopeProtocolError,
     InteractiveScopeRefusal,
+    InteractiveScopeSession,
     InteractiveScopeUnknownOutcome,
 )
 from privilege_scope_launch import (
     InteractiveExitKind,
+    InteractiveLaunchPrepared,
     InteractiveLaunchRequest,
     InteractiveTopology,
     encode_interactive_acknowledgement,
@@ -567,6 +569,63 @@ def test_pending_exit_query_is_nonblocking_and_restores_the_socket_timeout(
         os.close(master)
         os.close(slave)
     server.stop()
+
+
+def test_begin_exit_query_does_not_block_when_the_owned_socket_send_queue_is_full() -> None:
+    """Setting nonblocking mode after PILQ would wait for the socket timeout here."""
+    client, peer = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    client.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4_096)
+    client.settimeout(0.2)
+    prepared = InteractiveLaunchPrepared(
+        route_id=_ROUTE,
+        scope_id=_SCOPE,
+        acknowledgement_nonce=_NONCE,
+        launcher_pid=1001,
+        launcher_start_identity=2,
+        remaining_lifetime_ns=1_000_000_000,
+    )
+    pidfd = os.open(os.devnull, os.O_RDONLY)
+    session = InteractiveScopeSession(client=client, pidfd=pidfd, prepared=prepared)
+    release_seen = threading.Event()
+    close_peer = threading.Event()
+
+    def release() -> None:
+        assert peer.recv(MAX_PACKET_BYTES) == encode_interactive_acknowledgement(prepared)
+        peer.sendall(
+            b"PILR\x01\0"
+            + _ROUTE
+            + _SCOPE
+            + _NONCE
+            + (1001).to_bytes(4, "big")
+            + (2).to_bytes(8, "big")
+        )
+        release_seen.set()
+        assert close_peer.wait(1.0)
+        peer.close()
+
+    thread = threading.Thread(target=release)
+    thread.start()
+    try:
+        session.release()
+        assert release_seen.wait(1.0)
+        client.setblocking(False)
+        for _ in range(1_000):
+            try:
+                client.send(b"x" * 1_024)
+            except BlockingIOError:
+                break
+        else:
+            raise AssertionError("fixture did not fill the owned seqpacket send queue")
+        client.settimeout(0.2)
+        started = time.monotonic()
+        with pytest.raises(InteractiveScopeUnknownOutcome, match="exit"):
+            session.begin_exit_query()
+        assert time.monotonic() - started < 0.05
+    finally:
+        close_peer.set()
+        thread.join(timeout=1.0)
+        if thread.is_alive():
+            raise AssertionError("fixture peer did not finish")
 
 
 @pytest.mark.parametrize("stdio_fds", [(), (3, 3), (-1,), (True,)])

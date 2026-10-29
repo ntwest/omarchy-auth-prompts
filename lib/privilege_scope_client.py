@@ -291,13 +291,13 @@ class InteractiveScopeSession:
             raise InteractiveScopeProtocolError("interactive scope exit query is already pending")
         client = self._checked_client(action="exit query", required_state=_SessionState.RELEASED)
         try:
+            timeout = client.gettimeout()
+            client.setblocking(False)
             _send_packet(
                 client,
                 encode_interactive_exit_query(self._prepared),
                 label="exit query",
             )
-            timeout = client.gettimeout()
-            client.setblocking(False)
         except InteractiveScopeProtocolError:
             self.close()
             raise
