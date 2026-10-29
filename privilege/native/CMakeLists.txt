@@ -1318,7 +1318,8 @@ set_target_properties(privilege_seat_key_binding_test PROPERTIES CXX_EXTENSIONS 
 add_executable(privilege_target_exchange_wire_test
     "${CMAKE_CURRENT_SOURCE_DIR}/../../tests/native/privilege/target_exchange_wire_test.cpp"
 )
-target_link_libraries(privilege_target_exchange_wire_test PRIVATE omarchy::privilege_target_exchange_wire)
+target_link_libraries(privilege_target_exchange_wire_test PRIVATE omarchy::privilege_target_exchange_wire
+    omarchy::privilege_interactive_command_wire)
 set_target_properties(privilege_target_exchange_wire_test PROPERTIES CXX_EXTENSIONS OFF)
 
 add_executable(privilege_target_authentication_turn_wire_test

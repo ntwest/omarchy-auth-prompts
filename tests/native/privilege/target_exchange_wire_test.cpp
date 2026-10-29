@@ -1,5 +1,7 @@
 #include "broker.hpp"
+#include "interactive_command_wire.hpp"
 #include "protocol.hpp"
+#include "queued_command.hpp"
 #include "seat_boot_proof.hpp"
 #include "seat_observation.hpp"
 #include "status_protocol.hpp"
@@ -282,6 +284,60 @@ struct Fixture final {
                  "shared PREPARE tuple rejects trailing bytes") &&
            check(response_embeds_tuple,
                  "PTXA PREPARE response uses the exact shared PREPARE tuple bytes");
+}
+
+[[nodiscard]] auto direct_prepare_bind_request_embeds_the_shared_tuple() -> bool {
+    const auto source = fixture();
+    if (!source.has_value()) {
+        return false;
+    }
+    const privilege::QueueTicket ticket{.value = filled<32U>(0x81U)};
+    const privilege::DirectQueuedPrepareBindRequest bind_request{
+        .route_id = source->challenge.route_id,
+        .request_id = source->challenge.request_id,
+        .ticket = ticket,
+        .challenge = source->signed_challenge,
+    };
+    const auto tuple = privilege::encode_target_prepare_success_tuple(source->signed_challenge);
+    const auto encoded = privilege::encode_direct_queued_prepare_bind_request(bind_request);
+    privilege::Bytes expected{
+        std::byte{'P'}, std::byte{'I'}, std::byte{'P'}, std::byte{'B'}, std::byte{1},
+    };
+    expected.insert(expected.end(), source->challenge.route_id.value.begin(),
+                    source->challenge.route_id.value.end());
+    expected.insert(expected.end(), source->challenge.request_id.value.begin(),
+                    source->challenge.request_id.value.end());
+    expected.insert(expected.end(), ticket.value.begin(), ticket.value.end());
+    if (tuple.has_value()) {
+        expected.insert(expected.end(), tuple->begin(), tuple->end());
+    }
+    const auto decoded = encoded.has_value()
+                             ? privilege::decode_direct_queued_prepare_bind_request(*encoded, {})
+                             : privilege::Result<privilege::DirectQueuedPrepareBindRequest>{
+                                   std::unexpected{privilege::Error::invalid_input}};
+    privilege::Bytes wrong_version = encoded.value_or(privilege::Bytes{});
+    privilege::Bytes trailing = encoded.value_or(privilege::Bytes{});
+    privilege::Bytes oversized = encoded.value_or(privilege::Bytes{});
+    if (wrong_version.size() > 4U) {
+        wrong_version[4U] = std::byte{2};
+    }
+    trailing.push_back(std::byte{});
+    oversized.resize(privilege::Limits::maximum_frame_bytes + 1U);
+    return check(tuple.has_value() && encoded.has_value() && *encoded == expected,
+                 "PIPB has fixed header, route, request, ticket, then exact shared tuple") &&
+           check(decoded.has_value() && decoded->ticket.value == ticket.value &&
+                     decoded->challenge.frame == source->signed_challenge.frame,
+                 "PIPB decodes its complete shared target tuple") &&
+           check(!privilege::decode_direct_queued_prepare_bind_request(wrong_version, {})
+                         .has_value() &&
+                     !privilege::decode_direct_queued_prepare_bind_request(trailing, {})
+                          .has_value() &&
+                     !privilege::decode_direct_queued_prepare_bind_request(oversized, {})
+                          .has_value() &&
+                     !privilege::decode_direct_queued_prepare_bind_request(
+                          *encoded, {.received_file_descriptors = 1U})
+                          .has_value(),
+                 "PIPB refuses wrong version, trailing bytes, oversized frames, and descriptors");
 }
 
 [[nodiscard]] auto round_trips_seat_proof_and_observation() -> bool {
@@ -746,7 +802,8 @@ auto main() noexcept -> int {
                        rejects_untrusted_or_malformed_transport() &&
                        result_requires_exact_prepared_challenge() &&
                        prepare_response_binds_distinct_target_and_broker_identities() &&
-                       prepare_success_tuple_is_shared_and_exact()
+                       prepare_success_tuple_is_shared_and_exact() &&
+                       direct_prepare_bind_request_embeds_the_shared_tuple()
                    ? 0
                    : 1;
     } catch (const std::exception &error) {
