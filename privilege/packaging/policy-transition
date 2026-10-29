@@ -628,7 +628,15 @@ def main(arguments: Sequence[str] | None = None) -> int:
         return 1
     transition = Transition(SystemBackend())
     try:
-        if argv[:1] == ["activate"]:
+        if argv[:1] == ["prepare"]:
+            prepared = transition.prepare_activate(argv[1:])
+            print(
+                f"prepared profile_id={prepared.profile_id} "
+                f"profile_epoch={prepared.profile_epoch} "
+                f"active_instance_generation={prepared.active_instance_generation} "
+                f"authority_instance_sha256={prepared.authority_instance_sha256}"
+            )
+        elif argv[:1] == ["activate"]:
             transition.activate(argv[1:])
         elif argv == ["maintenance"]:
             transition.maintenance()

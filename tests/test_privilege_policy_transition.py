@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import fcntl
+import hashlib
 import importlib.util
 import os
 import sys
@@ -591,4 +592,53 @@ def test_legacy_activate_refuses_without_publishing_enabled(tmp_path: Path) -> N
     with pytest.raises(module.TransitionError, match="lifecycle transaction"):
         module.Transition(backend, paths).activate(_activate_arguments(paths, backend))
 
+    assert paths.mode not in backend.writes
+
+
+def test_prepare_cli_returns_exact_inactive_authority_binding(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The native preparer needs an exact receipt without publishing enabled mode."""
+    module = _module()
+    backend = _Backend(epoch=2)
+    paths = _paths(module, tmp_path)
+    transition = module.Transition(backend, paths)
+    def fixed_transition(_backend: _BackendContract) -> _Transition:
+        return transition
+
+    monkeypatch.setattr(module, "Transition", fixed_transition)
+    monkeypatch.setattr(os, "getuid", lambda: 0)
+    monkeypatch.setattr(os, "geteuid", lambda: 0)
+
+    assert module.main(["prepare", *_activate_arguments(paths, backend)]) == 0
+
+    digest = hashlib.sha256(backend.writes[paths.instance]).hexdigest()
+    assert capsys.readouterr().out == (
+        f"prepared profile_id={backend.image_sha + backend.verity_sha} "
+        f"profile_epoch=2 active_instance_generation=2 "
+        f"authority_instance_sha256={digest}\n"
+    )
+    assert backend.writes[paths.mode] == b"maintenance\n"
+
+
+@pytest.mark.parametrize("operation", ["prepare", "activate", "publish", "publish-enabled"])
+def test_prepare_cli_refuses_incomplete_or_publication_operations(
+    operation: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    module = _module()
+    backend = _Backend(epoch=2)
+    paths = _paths(module, tmp_path)
+    transition = module.Transition(backend, paths)
+    def fixed_transition(_backend: _BackendContract) -> _Transition:
+        return transition
+
+    monkeypatch.setattr(module, "Transition", fixed_transition)
+    monkeypatch.setattr(os, "getuid", lambda: 0)
+    monkeypatch.setattr(os, "geteuid", lambda: 0)
+
+    assert module.main([operation]) == 1
+    assert capsys.readouterr().out == ""
     assert paths.mode not in backend.writes
