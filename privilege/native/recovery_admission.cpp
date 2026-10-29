@@ -6,18 +6,24 @@
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <charconv>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <expected>
 #include <fcntl.h>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <pwd.h>
 #include <string>
 #include <string_view>
+#include <sys/poll.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <system_error>
 #include <systemd/sd-bus-protocol.h>
@@ -43,6 +49,36 @@ constexpr std::array<std::byte, 6> refusal_frame{
     std::byte{'P'}, std::byte{'R'}, std::byte{'C'},
     std::byte{'R'}, std::byte{1},   static_cast<std::byte>(Error::denied),
 };
+constexpr std::chrono::seconds recovery_receive_timeout{5};
+
+[[nodiscard]] auto wait_for_recovery_request_until(const int socket,
+                                                   const std::chrono::milliseconds timeout)
+    -> bool {
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    pollfd event{.fd = socket, .events = POLLIN, .revents = 0};
+    for (;;) {
+        const auto current = std::chrono::steady_clock::now();
+        if (current >= deadline) {
+            return false;
+        }
+        const auto remaining =
+            std::chrono::duration_cast<std::chrono::milliseconds>(deadline - current);
+        const auto bounded =
+            std::min<std::int64_t>(remaining.count(), std::numeric_limits<int>::max());
+        const int poll_timeout = static_cast<int>(bounded);
+        const int result = ::poll(&event, 1U, poll_timeout);
+        if (result > 0) {
+            return (static_cast<unsigned short>(event.revents) &
+                    static_cast<unsigned short>(POLLIN)) != 0U;
+        }
+        if (result == 0) {
+            return false;
+        }
+        if (errno != EINTR) {
+            return false;
+        }
+    }
+}
 
 #if defined(OMARCHY_PRIVILEGE_RECOVERY_TEST_ACCESS)
 struct RecoveryAdmissionTestRegistry final {
@@ -106,6 +142,120 @@ class Descriptor final {
 
     int descriptor_;
 };
+
+class FixedRecoveryChildOperations {
+  public:
+    virtual ~FixedRecoveryChildOperations() = default;
+    [[nodiscard]] virtual auto wait_for(ProcessId child, int &status) -> ProcessId = 0;
+    // This only receives a child created by FixedRecoverySettler.  It must leave that fixed
+    // helper reaped before the caller returns a failure response.
+    virtual auto terminate_and_reap(ProcessId child, int pidfd) -> void = 0;
+};
+
+class LinuxFixedRecoveryChildOperations final : public FixedRecoveryChildOperations {
+  public:
+    auto wait_for(const ProcessId child, int &status) -> ProcessId override {
+        return ::waitpid(child, &status, 0);
+    }
+
+    auto terminate_and_reap(const ProcessId child, const int pidfd) -> void override {
+        constexpr int linux_sigkill{9};
+        if (pidfd >= 0) {
+            (void)::syscall(SYS_pidfd_send_signal, pidfd, linux_sigkill, nullptr, 0U);
+        } else {
+            (void)::syscall(SYS_kill, child, linux_sigkill);
+        }
+        int ignored_status{};
+        for (;;) {
+            const auto reaped = ::waitpid(child, &ignored_status, 0);
+            if (reaped == child || (reaped < 0 && errno == ECHILD)) {
+                return;
+            }
+        }
+    }
+};
+
+[[nodiscard]] auto open_fixed_recovery_child_pidfd(const ProcessId child) -> Descriptor {
+    const auto result = ::syscall(SYS_pidfd_open, child, 0U);
+    if (result < 0 || result > std::numeric_limits<int>::max()) {
+        return Descriptor{};
+    }
+    return Descriptor{static_cast<int>(result)};
+}
+
+[[nodiscard]] auto finish_fixed_recovery_child(const ProcessId child, const int pidfd,
+                                               FixedRecoveryChildOperations &operations)
+    -> Result<void> {
+    int status{};
+    for (;;) {
+        const auto waited = operations.wait_for(child, status);
+        if (waited == child) {
+            break;
+        }
+        if (waited < 0 && errno == EINTR) {
+            continue;
+        }
+        operations.terminate_and_reap(child, pidfd);
+        return std::unexpected{Error::denied};
+    }
+    constexpr unsigned int signal_mask{0x7fU}; // Linux wait-status signal field.
+    constexpr unsigned int exit_status_shift{8U};
+    constexpr unsigned int exit_status_mask{0xffU};
+    const auto unsigned_status = static_cast<unsigned int>(status);
+    if ((unsigned_status & signal_mask) != 0U ||
+        ((unsigned_status >> exit_status_shift) & exit_status_mask) != 0U) {
+        return std::unexpected{Error::denied};
+    }
+    return {};
+}
+
+#if defined(OMARCHY_PRIVILEGE_RECOVERY_TEST_ACCESS)
+enum class RecoveryWaitScenario : std::uint8_t {
+    interrupted,
+    failed,
+};
+
+class ScriptedFixedRecoveryChildOperations final : public FixedRecoveryChildOperations {
+  public:
+    explicit ScriptedFixedRecoveryChildOperations(const RecoveryWaitScenario scenario)
+        : scenario_{scenario} {}
+
+    auto wait_for(const ProcessId child, int &status) -> ProcessId override {
+        ++wait_calls_;
+        if (scenario_ == RecoveryWaitScenario::interrupted && wait_calls_ == 1U) {
+            errno = EINTR;
+            return -1;
+        }
+        if (scenario_ == RecoveryWaitScenario::failed) {
+            errno = EIO;
+            return -1;
+        }
+        status = 0;
+        return child;
+    }
+
+    auto terminate_and_reap(const ProcessId, const int) -> void override { ++cleanup_calls_; }
+
+    [[nodiscard]] auto wait_calls() const noexcept -> unsigned int { return wait_calls_; }
+    [[nodiscard]] auto cleanup_calls() const noexcept -> unsigned int { return cleanup_calls_; }
+
+  private:
+    RecoveryWaitScenario scenario_;
+    unsigned int wait_calls_{};
+    unsigned int cleanup_calls_{};
+};
+
+[[nodiscard]] auto scripted_helper_wait(const RecoveryWaitScenario scenario)
+    -> RecoveryHelperWaitTestResult {
+    ScriptedFixedRecoveryChildOperations operations{scenario};
+    const auto settled = finish_fixed_recovery_child(42, 9, operations);
+    return {
+        .settled = settled.has_value(),
+        .wait_calls = operations.wait_calls(),
+        .cleanup_calls = operations.cleanup_calls(),
+    };
+}
+#endif
 
 struct BusDeleter final {
     auto operator()(sd_bus *bus) const noexcept -> void { (void)sd_bus_unref(bus); }
@@ -351,19 +501,13 @@ class FixedRecoverySettler final : public RecoverySettler {
             ::execve(helper, argv, environment);
             _exit(127);
         }
-        int status{};
-        if (::waitpid(child, &status, 0) != child) {
+        LinuxFixedRecoveryChildOperations operations;
+        const Descriptor child_pidfd{open_fixed_recovery_child_pidfd(child)};
+        if (child_pidfd.get() < 0) {
+            operations.terminate_and_reap(child, -1);
             return std::unexpected{Error::unavailable};
         }
-        constexpr unsigned int signal_mask{0x7fU}; // Linux wait-status signal field.
-        constexpr unsigned int exit_status_shift{8U};
-        constexpr unsigned int exit_status_mask{0xffU};
-        const auto unsigned_status = static_cast<unsigned int>(status);
-        if ((unsigned_status & signal_mask) != 0U ||
-            ((unsigned_status >> exit_status_shift) & exit_status_mask) != 0U) {
-            return std::unexpected{Error::denied};
-        }
-        return {};
+        return finish_fixed_recovery_child(child, child_pidfd.get(), operations);
     }
 };
 
@@ -382,6 +526,17 @@ auto recovery_refusal_frame() -> ByteView { return refusal_frame; }
 auto is_recovery_request(const ByteView frame) -> bool {
     return frame.size() == request_frame.size() &&
            std::equal(frame.begin(), frame.end(), request_frame.begin());
+}
+
+auto wait_for_recovery_request(const int socket) -> bool {
+    return wait_for_recovery_request_until(
+        socket, std::chrono::duration_cast<std::chrono::milliseconds>(recovery_receive_timeout));
+}
+
+auto reject_timed_out_recovery_connection(const int socket) noexcept -> void {
+    const auto frame = recovery_refusal_frame();
+    (void)::send(socket, frame.data(), frame.size(), MSG_NOSIGNAL);
+    (void)::shutdown(socket, SHUT_RDWR);
 }
 
 auto classify_recovery_peer(const KernelPeer &peer) -> Result<RecoveryAdmission> {
@@ -425,6 +580,31 @@ auto RecoveryAdmissionTestAccess::install(RecoveryAdmissionTestEnvironment envir
 
 auto RecoveryAdmissionTestAccess::clear() -> void {
     recovery_admission_test_registry().environment.reset();
+}
+
+auto RecoveryAdmissionTestAccess::interrupted_helper_wait() -> RecoveryHelperWaitTestResult {
+    return scripted_helper_wait(RecoveryWaitScenario::interrupted);
+}
+
+auto RecoveryAdmissionTestAccess::failed_helper_wait() -> RecoveryHelperWaitTestResult {
+    return scripted_helper_wait(RecoveryWaitScenario::failed);
+}
+
+auto RecoveryAdmissionTestAccess::idle_receive_is_rejected() -> bool {
+    std::array<int, 2> sockets{-1, -1};
+    if (::socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sockets.data()) != 0) {
+        return false;
+    }
+    const Descriptor service{sockets[0]};
+    const Descriptor client{sockets[1]};
+    if (wait_for_recovery_request_until(service.get(), std::chrono::milliseconds{0})) {
+        return false;
+    }
+    reject_timed_out_recovery_connection(service.get());
+    std::array<std::byte, 6> reply{};
+    const auto received = ::recv(client.get(), reply.data(), reply.size(), 0);
+    return std::cmp_equal(received, recovery_refusal_frame().size()) &&
+           std::equal(reply.begin(), reply.end(), recovery_refusal_frame().begin());
 }
 #endif
 

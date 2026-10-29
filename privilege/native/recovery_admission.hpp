@@ -20,6 +20,11 @@ enum class RecoveryAdmission : std::uint8_t {
 [[nodiscard]] auto recovery_refusal_frame() -> ByteView;
 [[nodiscard]] auto is_recovery_request(ByteView frame) -> bool;
 
+// The systemd-activated service calls this before capturing the fixed request.  Its production
+// deadline is fixed so an idle peer cannot occupy the single-threaded service indefinitely.
+[[nodiscard]] auto wait_for_recovery_request(int socket) -> bool;
+auto reject_timed_out_recovery_connection(int socket) noexcept -> void;
+
 // This function reads only the fixed administrator enrollment, root NSS, procfs, and persisted
 // scope state.  It never falls back to the live broker or active caller classification.
 [[nodiscard]] auto classify_recovery_peer(const KernelPeer &peer) -> Result<RecoveryAdmission>;
@@ -52,10 +57,19 @@ struct RecoveryAdmissionTestEnvironment final {
     UserId ntw_uid{};
 };
 
+struct RecoveryHelperWaitTestResult final {
+    bool settled{};
+    unsigned int wait_calls{};
+    unsigned int cleanup_calls{};
+};
+
 class RecoveryAdmissionTestAccess final {
   public:
     static auto install(RecoveryAdmissionTestEnvironment environment) -> void;
     static auto clear() -> void;
+    [[nodiscard]] static auto interrupted_helper_wait() -> RecoveryHelperWaitTestResult;
+    [[nodiscard]] static auto failed_helper_wait() -> RecoveryHelperWaitTestResult;
+    [[nodiscard]] static auto idle_receive_is_rejected() -> bool;
 };
 #endif
 

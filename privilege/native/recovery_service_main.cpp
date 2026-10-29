@@ -34,6 +34,10 @@ auto serve_connection(const int socket) -> void {
         refuse();
         return;
     }
+    if (!omarchy::privilege::wait_for_recovery_request(socket)) {
+        omarchy::privilege::reject_timed_out_recovery_connection(socket);
+        return;
+    }
     std::array<std::byte, 5> request{};
     auto received = omarchy::privilege::KernelPeer::receive(socket, request);
     if (!received.has_value() || received->second != request.size() ||
