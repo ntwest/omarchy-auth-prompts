@@ -654,6 +654,134 @@ def test_scope_attacks_seed_binds_scope_binary_without_outcomes(tmp_path: Path) 
     assert result.returncode == 0, result.stderr
 
 
+def run_frozen_guard_harness(
+    tmp_path: Path, suite: str, *, mutate_during_boot: bool
+) -> tuple[subprocess.CompletedProcess[str], list[str]]:
+    """Run the runner's extracted boot guards with observable shell boundaries."""
+    (tmp_path / ".nobackup").touch()
+    runner = (REPO / "privilege/lab/run.sh").read_text(encoding="utf-8")
+    start = runner.index("verify_proof_inputs() {")
+    end = runner.index("\nguest_disk_dir=", start)
+    guard_functions = runner[start:end]
+    source_root = tmp_path / "source"
+    seed_root = tmp_path / "seed"
+    source_root.mkdir()
+    seed_root.mkdir()
+    input_manifest = tmp_path / "inputs.sha256"
+    seed_iso = tmp_path / "seed.iso"
+    trace = tmp_path / "trace"
+    mutation = tmp_path / "staged-mutation"
+    input_manifest.write_text("input\n", encoding="utf-8")
+    seed_iso.write_text("seed\n", encoding="utf-8")
+    (seed_root / f"{suite}-seed.sha256").write_text("seed manifest\n", encoding="utf-8")
+    driver = "\n".join(
+        (
+            "set -u",
+            guard_functions,
+            'suite="$1"',
+            'repo="$2"',
+            'seed_dir="$3"',
+            'input_manifest="$4"',
+            'seed="$5"',
+            'trace="$6"',
+            'mutation_path="$7"',
+            'mutate_during_boot="$8"',
+            'guest_root_disk="$seed_dir/root.qcow2"',
+            'guest_data_disk="$seed_dir/data.qcow2"',
+            "accel=()",
+            'input_hash=$(/usr/bin/sha256sum "$input_manifest" | awk \'{print $1}\')',
+            'seed_iso_hash=$(/usr/bin/sha256sum "$seed" | awk \'{print $1}\')',
+            "lab_verify_inputs() {",
+            '    printf "inputs:%s\\n" "$1" >>"$trace"',
+            '    test "$1" = "$suite" && test "$2" = "$repo" && test "$3" = "$input_manifest"',
+            "}",
+            "lab_verify_seed() {",
+            '    printf "seed:%s\\n" "$1" >>"$trace"',
+            '    test "$1" = "$suite" && test "$2" = "$seed_dir" && test "$3" = "$seed_dir/$suite-seed.sha256"',
+            "}",
+            "lab_verify_staged() {",
+            '    printf "staged:%s\\n" "$1" >>"$trace"',
+            '    test "$1" = "$suite" && test "$2" = "$input_manifest" && test "$3" = "$seed_dir" && test ! -e "$mutation_path"',
+            "}",
+            "sha256sum() {",
+            '    printf "hash:%s\\n" "$1" >>"$trace"',
+            '    command sha256sum "$@"',
+            "}",
+            "timeout() {",
+            '    printf "boot\\n" >>"$trace"',
+            '    if [[ $mutate_during_boot == 1 ]]; then printf changed >"$mutation_path"; fi',
+            "}",
+            'boot_proof "$seed_dir/serial.log"',
+            'printf "proof-completed\\n"',
+        )
+    )
+    result = subprocess.run(
+        [
+            "bash",
+            "-euc",
+            driver,
+            "bash",
+            suite,
+            str(source_root),
+            str(seed_root),
+            str(input_manifest),
+            str(seed_iso),
+            str(trace),
+            str(mutation),
+            "1" if mutate_during_boot else "0",
+        ],
+        capture_output=True,
+        check=False,
+        text=True,
+        timeout=10,
+    )
+    trace_lines = trace.read_text(encoding="utf-8").splitlines() if trace.exists() else []
+    return result, trace_lines
+
+
+@pytest.mark.parametrize("suite", ["interactive-scope", "recovery-scope"])
+def test_interactive_and_recovery_frozen_proof_guards_run_before_and_after_boot(
+    tmp_path: Path, suite: str
+) -> None:
+    """Both S2 suites must validate every frozen boundary on each side of boot."""
+    result, trace = run_frozen_guard_harness(tmp_path, suite, mutate_during_boot=False)
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == "proof-completed\n"
+    expected_guard_trace = [
+        f"inputs:{suite}",
+        f"seed:{suite}",
+        f"hash:{tmp_path / 'inputs.sha256'}",
+        f"staged:{suite}",
+        f"hash:{tmp_path / 'seed.iso'}",
+    ]
+    assert trace == [*expected_guard_trace, "boot", *expected_guard_trace]
+
+
+@pytest.mark.parametrize("suite", ["interactive-scope", "recovery-scope"])
+def test_interactive_and_recovery_frozen_proof_reject_staged_mutation_after_boot(
+    tmp_path: Path, suite: str
+) -> None:
+    """A post-boot staged mutation must suppress proof completion and exit 70."""
+    result, trace = run_frozen_guard_harness(tmp_path, suite, mutate_during_boot=True)
+
+    assert result.returncode == 70
+    assert result.stdout == ""
+    assert result.stderr == f"{suite} frozen proof input changed during guest boot\n"
+    assert trace == [
+        f"inputs:{suite}",
+        f"seed:{suite}",
+        f"hash:{tmp_path / 'inputs.sha256'}",
+        f"staged:{suite}",
+        f"hash:{tmp_path / 'seed.iso'}",
+        "boot",
+        f"inputs:{suite}",
+        f"seed:{suite}",
+        f"hash:{tmp_path / 'inputs.sha256'}",
+        f"staged:{suite}",
+    ]
+
+
 @pytest.fixture(scope="module")
 def scope() -> LabReport:
     """Run native scope assertions only with explicit guest opt-in."""

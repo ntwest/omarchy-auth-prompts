@@ -598,7 +598,7 @@ verify_proof_inputs() {
     elif [[ $suite == crypto ]]; then
         lab_verify_inputs crypto "$repo" "$input_manifest" || return 1
         lab_verify_seed crypto "$seed_dir" "$seed_dir/crypto-seed.sha256" || return 1
-    elif [[ $suite == scope || $suite == scope-attacks || $suite == authority || $suite == authority-one || $suite == authority-callbacks || $suite == authority-admission || $suite == authority-lifecycle || $suite == authority-timing || $suite == authority-seat-loss || $suite == authority-multiple || $suite == authority-seat-death || $suite == authority-reverse ]]; then
+    elif [[ $suite == scope || $suite == scope-attacks || $suite == authority || $suite == authority-one || $suite == interactive-scope || $suite == recovery-scope || $suite == authority-callbacks || $suite == authority-admission || $suite == authority-lifecycle || $suite == authority-timing || $suite == authority-seat-loss || $suite == authority-multiple || $suite == authority-seat-death || $suite == authority-reverse ]]; then
         lab_verify_inputs "$suite" "$repo" "$input_manifest" || return 1
         lab_verify_seed "$suite" "$seed_dir" "$seed_dir/$suite-seed.sha256" || return 1
         if [[ $suite == authority || $suite == authority-one || $suite == authority-admission || $suite == authority-lifecycle || $suite == authority-timing || $suite == authority-seat-loss || $suite == authority-multiple || $suite == authority-seat-death || $suite == authority-reverse ]]; then
