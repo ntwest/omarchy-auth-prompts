@@ -408,7 +408,7 @@ class BoundSocketPath final {
     const RootPolicy &retained, const RootPolicy &current, const ProfileId &prepared_profile,
     const PolicyGeneration prepared_generation, const Bytes &prepared_record_digest,
     const CurrentPolicyWitness &witness) -> bool {
-    return same_policy(retained, current) &&
+    return root_policies_equal(retained, current) &&
            closed_runtime_bindings_match(retained.profile(), retained.policy_generation(),
                                          retained.boot_identity(), prepared_record_digest,
                                          witness) &&
