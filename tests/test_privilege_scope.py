@@ -585,10 +585,10 @@ def test_scope_report_rejects_incomplete_marker_set(tmp_path: Path) -> None:
         PrivilegeVM(FixtureTransport(report)).run_suite("scope")
 
 
-def test_interactive_scope_report_rejects_missing_or_duplicate_queued_por_drift_marker(
+def test_interactive_scope_report_rejects_missing_or_duplicate_queued_por_expiry_marker(
     tmp_path: Path,
 ) -> None:
-    """The queued POR cgroup-drift refusal remains a mandatory, unique guest claim."""
+    """The queued POR borrowed-scope expiry refusal remains a mandatory, unique guest claim."""
     report = tmp_path / "interactive-scope.json"
     report.write_text(
         json.dumps({"version": 1, "passed": True, "checks": {}, "events": [], "evidence": {}})
@@ -601,8 +601,8 @@ def test_interactive_scope_report_rejects_missing_or_duplicate_queued_por_drift_
             "version": 1,
             "passed": true,
             "checks": {
-                "queued_por_cgroup_drifted_owner_refused": true,
-                "queued_por_cgroup_drifted_owner_refused": true
+                "queued_por_borrowed_scope_expired_owner_refused": true,
+                "queued_por_borrowed_scope_expired_owner_refused": true
             },
             "events": [],
             "evidence": {}
