@@ -75,6 +75,9 @@ class RecoveryAdmissionTestAccess final {
     // operations seam without touching the host cgroup hierarchy.
     [[nodiscard]] static auto containment_orders_gate_and_cleanup() -> bool;
     [[nodiscard]] static auto failed_containment_never_releases_or_targets_jobs() -> bool;
+    [[nodiscard]] static auto cleanup_failures_retry_before_the_channel_can_reply() -> bool;
+    [[nodiscard]] static auto unresolved_cleanup_blocks_the_channel_reply() -> bool;
+    [[nodiscard]] static auto populated_owned_cgroup_blocks_restart_release() -> bool;
     [[nodiscard]] static auto idle_receive_is_rejected() -> bool;
 };
 #endif

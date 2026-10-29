@@ -60,6 +60,13 @@ class CountingSettler final : public privilege::RecoverySettler {
     unsigned int calls_{};
 };
 
+class ChannelLossSettler final : public privilege::RecoverySettler {
+  public:
+    auto recover_to_disabled() -> privilege::Result<void> override {
+        return std::unexpected{privilege::Error::unknown_execution_outcome};
+    }
+};
+
 [[nodiscard]] auto equals(const privilege::Bytes &left, const privilege::ByteView right) -> bool {
     return left.size() == right.size() && std::equal(left.begin(), left.end(), right.begin());
 }
@@ -128,6 +135,15 @@ class CountingSettler final : public privilege::RecoverySettler {
            polkit.calls() == 1U && settler.calls() == 1U;
 }
 
+[[nodiscard]] auto unresolved_helper_cleanup_closes_the_channel() -> bool {
+    CountingAuthorization polkit{true};
+    ChannelLossSettler settler;
+    const auto result =
+        privilege::complete_recovery(privilege::RecoveryAdmission::admit, polkit, settler);
+    return !result.has_value() && result.error() == privilege::Error::unknown_execution_outcome &&
+           polkit.calls() == 1U;
+}
+
 #if defined(OMARCHY_PRIVILEGE_RECOVERY_TEST_ACCESS)
 [[nodiscard]] auto interrupted_helper_wait_retries_then_cleans_up() -> bool {
     const auto result = privilege::RecoveryAdmissionTestAccess::interrupted_helper_wait();
@@ -150,6 +166,19 @@ class CountingSettler final : public privilege::RecoverySettler {
 [[nodiscard]] auto failed_recovery_containment_cleans_up_without_touching_jobs() -> bool {
     return privilege::RecoveryAdmissionTestAccess::
         failed_containment_never_releases_or_targets_jobs();
+}
+
+[[nodiscard]] auto cleanup_failures_retry_before_the_channel_can_reply() -> bool {
+    return privilege::RecoveryAdmissionTestAccess::
+        cleanup_failures_retry_before_the_channel_can_reply();
+}
+
+[[nodiscard]] auto unresolved_cleanup_blocks_the_channel_reply() -> bool {
+    return privilege::RecoveryAdmissionTestAccess::unresolved_cleanup_blocks_the_channel_reply();
+}
+
+[[nodiscard]] auto populated_owned_cgroup_blocks_restart_release() -> bool {
+    return privilege::RecoveryAdmissionTestAccess::populated_owned_cgroup_blocks_restart_release();
 }
 
 [[nodiscard]] auto idle_receive_deadline_refuses_and_closes() -> bool {
@@ -337,12 +366,17 @@ class CountingSettler final : public privilege::RecoverySettler {
 auto main() -> int {
     if (!fixed_frames_are_exact() || !refusal_vectors_never_reach_polkit() ||
         !broker_down_unscoped_still_uses_stock_polkit() ||
-        !polkit_refusal_never_starts_the_settler() || !settler_failure_returns_the_fixed_refusal()
+        !polkit_refusal_never_starts_the_settler() ||
+        !settler_failure_returns_the_fixed_refusal() ||
+        !unresolved_helper_cleanup_closes_the_channel()
 #if defined(OMARCHY_PRIVILEGE_RECOVERY_TEST_ACCESS)
         || !interrupted_helper_wait_retries_then_cleans_up() ||
         !failed_helper_wait_terminates_and_reaps() || !failed_pidfd_cancels_unreleased_helper() ||
         !recovery_containment_releases_only_after_cgroup_enrollment() ||
         !failed_recovery_containment_cleans_up_without_touching_jobs() ||
+        !cleanup_failures_retry_before_the_channel_can_reply() ||
+        !unresolved_cleanup_blocks_the_channel_reply() ||
+        !populated_owned_cgroup_blocks_restart_release() ||
         !idle_receive_deadline_refuses_and_closes()
 #endif
 #if defined(OMARCHY_PRIVILEGE_RECOVERY_TEST_ACCESS)

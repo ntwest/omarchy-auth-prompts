@@ -55,7 +55,10 @@ auto serve_connection(const int socket) -> void {
     auto peer = std::move(received->first);
     const auto reply = omarchy::privilege::serve_recovery_connection(peer);
     if (!reply.has_value()) {
-        refuse();
+        // A released helper whose dedicated cgroup cannot be reconciled has an unknown outcome.
+        // Closing the channel avoids presenting a normal refusal while that durable evidence blocks
+        // another helper release.
+        (void)::shutdown(socket, SHUT_RDWR);
         return;
     }
     (void)send_frame(socket, *reply);

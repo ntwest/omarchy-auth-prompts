@@ -12,6 +12,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <dirent.h>
 #include <expected>
 #include <fcntl.h>
 #include <limits>
@@ -53,6 +54,7 @@ constexpr std::array<std::byte, 6> refusal_frame{
     std::byte{'R'}, std::byte{1},   static_cast<std::byte>(Error::denied),
 };
 constexpr std::chrono::seconds recovery_receive_timeout{5};
+constexpr std::chrono::seconds recovery_cleanup_timeout{5};
 constexpr char recovery_cgroup_root[]{"/sys/fs/cgroup"};
 constexpr char recovery_cgroup_prefix[]{"omarchy-privilege-recovery-"};
 constexpr long cgroup2_super_magic{0x63677270L};
@@ -154,6 +156,8 @@ class FixedRecoveryChildOperations {
   public:
     virtual ~FixedRecoveryChildOperations() = default;
     [[nodiscard]] virtual auto wait_for(ProcessId child, int &status) -> ProcessId = 0;
+    // Empty cgroups are reconciled; a populated or unreadable owned cgroup blocks any new helper.
+    [[nodiscard]] virtual auto reconcile_owned_cgroups() -> bool = 0;
     // The recovery cgroup is created and the pidfd-held child is moved into it while the child
     // still waits on the execution gate.
     [[nodiscard]] virtual auto prepare_containment(ProcessId child, int pidfd) -> bool = 0;
@@ -239,6 +243,19 @@ class FixedRecoveryChildOperations {
         name.push_back(hex_digits[byte & 0x0fU]);
     }
     return name;
+}
+
+[[nodiscard]] auto is_canonical_recovery_cgroup_name(const std::string_view name) -> bool {
+    constexpr std::size_t token_hex_bytes{32U};
+    const std::string_view prefix{recovery_cgroup_prefix};
+    if (!name.starts_with(prefix) || name.size() != prefix.size() + token_hex_bytes) {
+        return false;
+    }
+    return std::all_of(name.begin() + static_cast<std::ptrdiff_t>(prefix.size()), name.end(),
+                       [](const char character) {
+                           return (character >= '0' && character <= '9') ||
+                                  (character >= 'a' && character <= 'f');
+                       });
 }
 
 [[nodiscard]] auto is_secure_recovery_cgroup_directory(const int descriptor) -> bool {
@@ -328,30 +345,69 @@ struct RecoveryCgroup final {
            std::string_view{contents.data(), expected.size()} == expected;
 }
 
-[[nodiscard]] auto wait_for_recovery_cgroup_empty(const RecoveryCgroup &cgroup) -> bool {
+[[nodiscard]] auto recovery_cgroup_is_empty(const RecoveryCgroup &cgroup) -> std::optional<bool> {
     const Descriptor events{
         ::openat(cgroup.directory.get(), "cgroup.events", O_RDONLY | O_CLOEXEC | O_NOFOLLOW)};
     if (events.get() < 0) {
-        return false;
+        return std::nullopt;
     }
     constexpr std::string_view empty_marker{"populated 0\n"};
-    for (;;) {
-        std::array<char, 128> contents{};
-        const auto count = ::pread(events.get(), contents.data(), contents.size(), 0);
-        if (count > 0) {
-            const std::string_view state{contents.data(), static_cast<std::size_t>(count)};
-            if (state.contains(empty_marker)) {
-                return true;
-            }
-        } else if (count < 0 && errno != EINTR) {
-            return false;
+    std::array<char, 128> contents{};
+    const auto count = ::pread(events.get(), contents.data(), contents.size(), 0);
+    if (count <= 0) {
+        return std::nullopt;
+    }
+    const std::string_view state{contents.data(), static_cast<std::size_t>(count)};
+    return state.contains(empty_marker);
+}
+
+[[nodiscard]] auto reconcile_recovery_cgroup(const int root, const std::string_view name) -> bool {
+    const std::string entry_name{name};
+    Descriptor parent{::fcntl(root, F_DUPFD_CLOEXEC, STDERR_FILENO + 1)};
+    Descriptor directory{
+        ::openat(root, entry_name.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)};
+    if (parent.get() < 0 || !is_secure_recovery_cgroup_directory(directory.get())) {
+        return false;
+    }
+    const RecoveryCgroup cgroup{
+        .root = std::move(parent),
+        .directory = std::move(directory),
+        .name = entry_name,
+    };
+    const auto empty = recovery_cgroup_is_empty(cgroup);
+    return empty.has_value() && *empty &&
+           ::unlinkat(cgroup.root.get(), cgroup.name.c_str(), AT_REMOVEDIR) == 0;
+}
+
+[[nodiscard]] auto reconcile_owned_recovery_cgroups() -> bool {
+    const Descriptor root{
+        ::open(recovery_cgroup_root, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)};
+    if (!is_recovery_cgroup_root(root.get())) {
+        return false;
+    }
+    const int duplicate = ::fcntl(root.get(), F_DUPFD_CLOEXEC, STDERR_FILENO + 1);
+    if (duplicate < 0) {
+        return false;
+    }
+    DIR *const raw_entries = ::fdopendir(duplicate);
+    if (raw_entries == nullptr) {
+        (void)::close(duplicate);
+        return false;
+    }
+    const std::unique_ptr<DIR, decltype(&::closedir)> entries{raw_entries, &::closedir};
+    const std::string_view prefix{recovery_cgroup_prefix};
+    errno = 0;
+    while (dirent *const entry = ::readdir(entries.get())) {
+        const std::string_view name{entry->d_name};
+        if (name == "." || name == ".." || !name.starts_with(prefix)) {
+            continue;
         }
-        pollfd event{.fd = events.get(), .events = POLLPRI, .revents = 0};
-        const int waited = ::poll(&event, 1U, 10);
-        if (waited < 0 && errno != EINTR) {
+        if (!is_canonical_recovery_cgroup_name(name) ||
+            !reconcile_recovery_cgroup(root.get(), name)) {
             return false;
         }
     }
+    return errno == 0;
 }
 
 [[nodiscard]] auto reap_fixed_recovery_child(const ProcessId child) -> bool {
@@ -372,6 +428,8 @@ class LinuxFixedRecoveryChildOperations final : public FixedRecoveryChildOperati
     auto wait_for(const ProcessId child, int &status) -> ProcessId override {
         return ::waitpid(child, &status, 0);
     }
+
+    auto reconcile_owned_cgroups() -> bool override { return reconcile_owned_recovery_cgroups(); }
 
     auto prepare_containment(const ProcessId child, const int pidfd) -> bool override {
         if (child <= 0 || pidfd < 0 ||
@@ -397,22 +455,38 @@ class LinuxFixedRecoveryChildOperations final : public FixedRecoveryChildOperati
             return reap_fixed_recovery_child(child);
         }
         const bool killed = write_recovery_cgroup_value(*containment_, "cgroup.kill", "1");
-        const bool empty = killed && wait_for_recovery_cgroup_empty(*containment_);
-        const bool reaped = empty && reap_fixed_recovery_child(child);
+        const auto empty = killed ? recovery_cgroup_is_empty(*containment_) : std::nullopt;
+        const bool reaped = empty.has_value() && *empty && reap_fixed_recovery_child(child);
         const bool removed = reaped && ::unlinkat(containment_->root.get(),
                                                   containment_->name.c_str(), AT_REMOVEDIR) == 0;
         if (removed) {
             containment_.reset();
         }
-        return killed && empty && reaped && removed;
+        return killed && empty.has_value() && *empty && reaped && removed;
     }
 
   private:
     std::optional<RecoveryCgroup> containment_;
 };
 
+[[nodiscard]] auto settle_fixed_recovery_child(const ProcessId child, const int pidfd,
+                                               FixedRecoveryChildOperations &operations,
+                                               const std::chrono::milliseconds timeout) -> bool {
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    for (;;) {
+        if (operations.settle_and_reap(child, pidfd)) {
+            return true;
+        }
+        if (std::chrono::steady_clock::now() >= deadline) {
+            return false;
+        }
+        (void)::poll(nullptr, 0U, 10);
+    }
+}
+
 [[nodiscard]] auto finish_fixed_recovery_child(const ProcessId child, const int pidfd,
-                                               FixedRecoveryChildOperations &operations)
+                                               FixedRecoveryChildOperations &operations,
+                                               const std::chrono::milliseconds cleanup_timeout)
     -> Result<void> {
     int status{};
     for (;;) {
@@ -423,8 +497,9 @@ class LinuxFixedRecoveryChildOperations final : public FixedRecoveryChildOperati
         if (waited < 0 && errno == EINTR) {
             continue;
         }
-        (void)operations.settle_and_reap(child, pidfd);
-        return std::unexpected{Error::denied};
+        return settle_fixed_recovery_child(child, pidfd, operations, cleanup_timeout)
+                   ? Result<void>{std::unexpected{Error::denied}}
+                   : Result<void>{std::unexpected{Error::unknown_execution_outcome}};
     }
     constexpr unsigned int signal_mask{0x7fU}; // Linux wait-status signal field.
     constexpr unsigned int exit_status_shift{8U};
@@ -432,7 +507,10 @@ class LinuxFixedRecoveryChildOperations final : public FixedRecoveryChildOperati
     const auto unsigned_status = static_cast<unsigned int>(status);
     const bool succeeded = (unsigned_status & signal_mask) == 0U &&
                            ((unsigned_status >> exit_status_shift) & exit_status_mask) == 0U;
-    if (!operations.settle_and_reap(child, pidfd) || !succeeded) {
+    if (!settle_fixed_recovery_child(child, pidfd, operations, cleanup_timeout)) {
+        return std::unexpected{Error::unknown_execution_outcome};
+    }
+    if (!succeeded) {
         return std::unexpected{Error::denied};
     }
     return {};
@@ -440,14 +518,15 @@ class LinuxFixedRecoveryChildOperations final : public FixedRecoveryChildOperati
 
 [[nodiscard]] auto contain_release_and_settle_fixed_recovery_child(
     const ProcessId child, const int pidfd, Descriptor &release_gate,
-    const bool child_ready_and_valid, FixedRecoveryChildOperations &operations) -> Result<void> {
+    const bool child_ready_and_valid, FixedRecoveryChildOperations &operations,
+    const std::chrono::milliseconds cleanup_timeout) -> Result<void> {
     if (!child_ready_and_valid || !operations.prepare_containment(child, pidfd) ||
         !operations.release_execution(release_gate.get())) {
         release_gate.close();
-        (void)operations.settle_and_reap(child, pidfd);
+        (void)settle_fixed_recovery_child(child, pidfd, operations, cleanup_timeout);
         return std::unexpected{Error::unavailable};
     }
-    return finish_fixed_recovery_child(child, pidfd, operations);
+    return finish_fixed_recovery_child(child, pidfd, operations, cleanup_timeout);
 }
 
 #if defined(OMARCHY_PRIVILEGE_RECOVERY_TEST_ACCESS)
@@ -475,6 +554,8 @@ class ScriptedFixedRecoveryChildOperations final : public FixedRecoveryChildOper
         return child;
     }
 
+    auto reconcile_owned_cgroups() -> bool override { return true; }
+
     auto prepare_containment(const ProcessId, const int) -> bool override { return true; }
 
     auto release_execution(const int) -> bool override { return true; }
@@ -496,7 +577,9 @@ class ScriptedFixedRecoveryChildOperations final : public FixedRecoveryChildOper
 [[nodiscard]] auto scripted_helper_wait(const RecoveryWaitScenario scenario)
     -> RecoveryHelperWaitTestResult {
     ScriptedFixedRecoveryChildOperations operations{scenario};
-    const auto settled = finish_fixed_recovery_child(42, 9, operations);
+    const auto settled = finish_fixed_recovery_child(
+        42, 9, operations,
+        std::chrono::duration_cast<std::chrono::milliseconds>(recovery_cleanup_timeout));
     return {
         .settled = settled.has_value(),
         .wait_calls = operations.wait_calls(),
@@ -729,6 +812,10 @@ class StockPolkitAuthorization final : public RecoveryAuthorization {
 class FixedRecoverySettler final : public RecoverySettler {
   public:
     auto recover_to_disabled() -> Result<void> override {
+        LinuxFixedRecoveryChildOperations operations;
+        if (!operations.reconcile_owned_cgroups()) {
+            return std::unexpected{Error::unavailable};
+        }
         std::array<int, 2> release_descriptors{-1, -1};
         if (::pipe2(release_descriptors.data(), O_CLOEXEC) != 0) {
             return std::unexpected{Error::unavailable};
@@ -772,7 +859,6 @@ class FixedRecoverySettler final : public RecoverySettler {
             ::execve(helper, argv, environment);
             _exit(127);
         }
-        LinuxFixedRecoveryChildOperations operations;
         const Descriptor child_pidfd{open_fixed_recovery_child_pidfd(child)};
         if (child_pidfd.get() < 0) {
             (void)reap_unreleased_fixed_recovery_child(child, release_write);
@@ -783,7 +869,8 @@ class FixedRecoverySettler final : public RecoverySettler {
         const bool child_ready_and_valid = release_gate_is_ready(ready_read.get()) &&
                                            fixed_recovery_group_is_valid(child, child_pidfd.get());
         return contain_release_and_settle_fixed_recovery_child(
-            child, child_pidfd.get(), release_write, child_ready_and_valid, operations);
+            child, child_pidfd.get(), release_write, child_ready_and_valid, operations,
+            std::chrono::duration_cast<std::chrono::milliseconds>(recovery_cleanup_timeout));
     }
 };
 
@@ -829,9 +916,14 @@ auto classify_recovery_peer(const KernelPeer &peer) -> Result<RecoveryAdmission>
 
 auto complete_recovery(const RecoveryAdmission admission, RecoveryAuthorization &polkit,
                        RecoverySettler &settler) -> Result<Bytes> {
-    if (admission != RecoveryAdmission::admit || !polkit.authorize().has_value() ||
-        !settler.recover_to_disabled().has_value()) {
+    if (admission != RecoveryAdmission::admit || !polkit.authorize().has_value()) {
         return frame_as_bytes(recovery_refusal_frame());
+    }
+    const auto settled = settler.recover_to_disabled();
+    if (!settled.has_value()) {
+        return settled.error() == Error::unknown_execution_outcome
+                   ? Result<Bytes>{std::unexpected{settled.error()}}
+                   : Result<Bytes>{frame_as_bytes(recovery_refusal_frame())};
     }
     return frame_as_bytes(recovery_success_frame());
 }
@@ -889,6 +981,8 @@ auto RecoveryAdmissionTestAccess::failed_pidfd_cancels_unreleased_helper() -> bo
 namespace {
 
 struct RecoveryContainmentTestResult final {
+    bool preflight_checked{};
+    bool populated_leftover_blocked{};
     bool cgroup_created{};
     bool child_moved_before_release{};
     bool released{};
@@ -897,16 +991,35 @@ struct RecoveryContainmentTestResult final {
     bool child_reaped{};
     bool cgroup_removed{};
     bool unrelated_job_preserved{};
+    unsigned int cleanup_attempts{};
+    bool channel_lost{};
+};
+
+enum class ScriptedCleanupFailure : std::uint8_t {
+    none,
+    kill,
+    events,
+    reap,
+    persistent,
 };
 
 class ScriptedRecoveryContainmentOperations final : public FixedRecoveryChildOperations {
   public:
-    explicit ScriptedRecoveryContainmentOperations(const bool containment_succeeds)
-        : containment_succeeds_{containment_succeeds} {}
+    ScriptedRecoveryContainmentOperations(const bool containment_succeeds,
+                                          const ScriptedCleanupFailure cleanup_failure,
+                                          const bool populated_leftover)
+        : containment_succeeds_{containment_succeeds}, cleanup_failure_{cleanup_failure},
+          populated_leftover_{populated_leftover} {}
 
     auto wait_for(const ProcessId child, int &status) -> ProcessId override {
         status = 0;
         return child;
+    }
+
+    auto reconcile_owned_cgroups() -> bool override {
+        result_.preflight_checked = true;
+        result_.populated_leftover_blocked = populated_leftover_;
+        return !populated_leftover_;
     }
 
     auto prepare_containment(const ProcessId, const int) -> bool override {
@@ -924,6 +1037,11 @@ class ScriptedRecoveryContainmentOperations final : public FixedRecoveryChildOpe
     }
 
     auto settle_and_reap(const ProcessId, const int) -> bool override {
+        ++result_.cleanup_attempts;
+        if (cleanup_failure_ == ScriptedCleanupFailure::persistent ||
+            (result_.cleanup_attempts == 1U && cleanup_failure_ != ScriptedCleanupFailure::none)) {
+            return false;
+        }
         result_.cgroup_killed = result_.cgroup_created;
         result_.empty_waited = result_.cgroup_killed;
         result_.child_reaped = result_.empty_waited;
@@ -938,10 +1056,15 @@ class ScriptedRecoveryContainmentOperations final : public FixedRecoveryChildOpe
 
   private:
     bool containment_succeeds_;
+    ScriptedCleanupFailure cleanup_failure_;
+    bool populated_leftover_;
     RecoveryContainmentTestResult result_;
 };
 
-[[nodiscard]] auto scripted_recovery_containment(const bool containment_succeeds)
+[[nodiscard]] auto scripted_recovery_containment(const bool containment_succeeds,
+                                                 const ScriptedCleanupFailure cleanup_failure,
+                                                 const bool populated_leftover,
+                                                 const std::chrono::milliseconds cleanup_timeout)
     -> std::optional<RecoveryContainmentTestResult> {
     std::array<int, 2> release_descriptors{-1, -1};
     if (::pipe2(release_descriptors.data(), O_CLOEXEC) != 0) {
@@ -949,29 +1072,67 @@ class ScriptedRecoveryContainmentOperations final : public FixedRecoveryChildOpe
     }
     const Descriptor release_read{release_descriptors[0]};
     Descriptor release_write{release_descriptors[1]};
-    ScriptedRecoveryContainmentOperations operations{containment_succeeds};
-    const auto result =
-        contain_release_and_settle_fixed_recovery_child(42, 9, release_write, true, operations);
-    if (result.has_value() != containment_succeeds) {
-        return std::nullopt;
+    ScriptedRecoveryContainmentOperations operations{containment_succeeds, cleanup_failure,
+                                                     populated_leftover};
+    if (!operations.reconcile_owned_cgroups()) {
+        return operations.result();
     }
-    return operations.result();
+    const auto result = contain_release_and_settle_fixed_recovery_child(
+        42, 9, release_write, true, operations, cleanup_timeout);
+    auto scripted = operations.result();
+    scripted.channel_lost =
+        !result.has_value() && result.error() == Error::unknown_execution_outcome;
+    return scripted;
 }
 
 } // namespace
 
 auto RecoveryAdmissionTestAccess::containment_orders_gate_and_cleanup() -> bool {
-    const auto result = scripted_recovery_containment(true);
-    return result.has_value() && result->cgroup_created && result->child_moved_before_release &&
-           result->released && result->cgroup_killed && result->empty_waited &&
-           result->child_reaped && result->cgroup_removed && result->unrelated_job_preserved;
+    const auto result = scripted_recovery_containment(true, ScriptedCleanupFailure::none, false,
+                                                      std::chrono::milliseconds{0});
+    return result.has_value() && result->preflight_checked && result->cgroup_created &&
+           result->child_moved_before_release && result->released && result->cgroup_killed &&
+           result->empty_waited && result->child_reaped && result->cgroup_removed &&
+           result->unrelated_job_preserved && result->cleanup_attempts == 1U &&
+           !result->channel_lost;
 }
 
 auto RecoveryAdmissionTestAccess::failed_containment_never_releases_or_targets_jobs() -> bool {
-    const auto result = scripted_recovery_containment(false);
-    return result.has_value() && result->cgroup_created && !result->child_moved_before_release &&
-           !result->released && result->cgroup_killed && result->empty_waited &&
-           result->child_reaped && result->cgroup_removed && result->unrelated_job_preserved;
+    const auto result = scripted_recovery_containment(false, ScriptedCleanupFailure::none, false,
+                                                      std::chrono::milliseconds{0});
+    return result.has_value() && result->preflight_checked && result->cgroup_created &&
+           !result->child_moved_before_release && !result->released && result->cgroup_killed &&
+           result->empty_waited && result->child_reaped && result->cgroup_removed &&
+           result->unrelated_job_preserved && result->cleanup_attempts == 1U;
+}
+
+auto RecoveryAdmissionTestAccess::cleanup_failures_retry_before_the_channel_can_reply() -> bool {
+    constexpr std::array failures{
+        ScriptedCleanupFailure::kill,
+        ScriptedCleanupFailure::events,
+        ScriptedCleanupFailure::reap,
+    };
+    return std::ranges::all_of(failures, [](const ScriptedCleanupFailure failure) {
+        const auto result =
+            scripted_recovery_containment(true, failure, false, std::chrono::milliseconds{1});
+        return result.has_value() && result->released && !result->channel_lost &&
+               result->cleanup_attempts == 2U && result->cgroup_killed && result->empty_waited &&
+               result->child_reaped && result->cgroup_removed;
+    });
+}
+
+auto RecoveryAdmissionTestAccess::unresolved_cleanup_blocks_the_channel_reply() -> bool {
+    const auto result = scripted_recovery_containment(true, ScriptedCleanupFailure::persistent,
+                                                      false, std::chrono::milliseconds{0});
+    return result.has_value() && result->released && result->channel_lost &&
+           result->cleanup_attempts == 1U && !result->cgroup_removed;
+}
+
+auto RecoveryAdmissionTestAccess::populated_owned_cgroup_blocks_restart_release() -> bool {
+    const auto result = scripted_recovery_containment(true, ScriptedCleanupFailure::none, true,
+                                                      std::chrono::milliseconds{0});
+    return result.has_value() && result->preflight_checked && result->populated_leftover_blocked &&
+           !result->cgroup_created && !result->released && result->cleanup_attempts == 0U;
 }
 
 auto RecoveryAdmissionTestAccess::idle_receive_is_rejected() -> bool {
