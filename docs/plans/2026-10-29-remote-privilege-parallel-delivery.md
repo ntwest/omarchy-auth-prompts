@@ -130,7 +130,7 @@ This is a coordination plan. It defines ownership, dependencies, contracts and a
 
 ## Task F: Integrate, validate and release
 
-**Component plan:** [Prepared output](2026-10-29-privilege-prepared-output.md).
+**Component plans:** [Prepared output](2026-10-29-privilege-prepared-output.md); [native integration](2026-10-29-privilege-native-integration.md), phase one only.
 
 **Owner:** Integrator. Fixture preparation can run as worker slots free; physical execution is serial.
 
