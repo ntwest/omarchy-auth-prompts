@@ -149,6 +149,10 @@ class RootInteractivePolicyWitness final {
 [[nodiscard]] auto validate_interactive_environment(const std::vector<std::string> &environment)
     -> Result<void>;
 
+// The root broker uses this value when it mints RootValidatedInteractiveLaunch. It is the exact
+// per-process instance bound by native interactive scope launch, release, and verification.
+[[nodiscard]] auto current_interactive_broker_instance() -> Result<std::string>;
+
 class RootInteractiveLaunchContext final {
   public:
     RootInteractiveLaunchContext(const RootInteractiveLaunchContext &) = delete;

@@ -85,6 +85,16 @@ static_assert(!releases_interactive_scope<privilege::Nonce>);
     return !privilege::RootInteractivePolicyWitness::current().has_value();
 }
 
+[[nodiscard]] auto current_interactive_broker_instance_is_root_only() -> bool {
+    const auto current = privilege::current_interactive_broker_instance();
+    if (::geteuid() != 0) {
+        return !current.has_value() && current.error() == privilege::Error::denied;
+    }
+    const auto repeated = privilege::current_interactive_broker_instance();
+    return current.has_value() && repeated.has_value() && !current->empty() &&
+           *current == *repeated;
+}
+
 [[nodiscard]] auto kernel_sender_identity_and_separate_rights() -> bool {
     std::array<int, 2> sockets{};
     std::array<int, 2> pipe{};
@@ -500,16 +510,18 @@ auto main() -> int {
     const bool kernel = kernel_sender_identity_and_separate_rights();
     const bool deadline = explicit_scope_deadline_never_renews_a_route_lease();
     const bool policy_witness = interactive_policy_witness_refuses_without_server_installation();
+    const bool broker_instance = current_interactive_broker_instance_is_root_only();
     const bool interactive_stdio = interactive_stdio_accepts_a_pty_slave_or_ordered_pipes();
     const bool interactive_refusal = interactive_stdio_rejects_wrong_shape_and_unsafe_descriptors();
     const bool interactive_values = interactive_launch_values_are_bounded_and_allowlisted();
     const bool relay_stdio = relay_stdio_accepts_opposite_pipe_ends();
     const bool relay_path = relay_stdio_rejects_path_only_fifo();
     const bool relay_refusal = relay_stdio_rejects_wrong_type_direction_and_alias();
-    if (!kernel || !deadline || !policy_witness || !interactive_stdio || !interactive_refusal ||
-        !interactive_values || !relay_stdio || !relay_path || !relay_refusal) {
+    if (!kernel || !deadline || !policy_witness || !broker_instance || !interactive_stdio ||
+        !interactive_refusal || !interactive_values || !relay_stdio || !relay_path ||
+        !relay_refusal) {
         std::cerr << "scope validation failed: kernel=" << kernel << " deadline=" << deadline
-                  << " policy_witness=" << policy_witness
+                  << " policy_witness=" << policy_witness << " broker_instance=" << broker_instance
                   << " interactive_stdio=" << interactive_stdio
                   << " interactive_refusal=" << interactive_refusal
                   << " interactive_values=" << interactive_values << " relay_stdio=" << relay_stdio

@@ -1340,6 +1340,17 @@ struct InteractiveChildEnrollment final {
 
 } // namespace
 
+auto current_interactive_broker_instance() -> Result<std::string> {
+    if (::geteuid() != 0) {
+        return std::unexpected{Error::denied};
+    }
+    const auto instance = broker_instance();
+    if (!instance.has_value()) {
+        return std::unexpected{Error::unavailable};
+    }
+    return *instance;
+}
+
 namespace {
 auto unregister_owned_broker_listener(const std::uint64_t registration,
                                       const ProcessId owner) noexcept -> void {
