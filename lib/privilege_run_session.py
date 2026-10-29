@@ -48,6 +48,14 @@ class RunSessionUnknownOutcome(PrivilegeRunSessionError):
     """A request may remain prepared or committed, so it must not be retried."""
 
 
+class RunPreparationObserver(Protocol):
+    """Attach request-owned output after verification and before approval."""
+
+    def prepared(
+        self, *, challenge: SignedTargetChallenge, invocation_digest: bytes
+    ) -> None: ...
+
+
 class RequesterProofSession(Protocol):
     """The existing typed PRPQ/PRPA requester-proof client boundary."""
 
@@ -226,6 +234,7 @@ class PrivilegeRunSession:
         clock: Callable[[], float] = time.monotonic,
         sleeper: Callable[[float], None] = time.sleep,
         invocation_digest: Callable[[Invocation], bytes] = canonical_invocation_digest,
+        prepared_observer: RunPreparationObserver | None = None,
     ) -> None:
         self._origin_relay = OriginRelayClient(
             route=OriginRelayRoute(route_id=route_id), channel=relay_channel
@@ -246,6 +255,7 @@ class PrivilegeRunSession:
         self._clock = clock
         self._sleeper = sleeper
         self._invocation_digest = invocation_digest
+        self._prepared_observer = prepared_observer
 
     def run(
         self, *, request_id: bytes, invocation: Invocation
@@ -287,6 +297,15 @@ class PrivilegeRunSession:
             raise RunSessionUnknownOutcome(
                 "remote preparation ended without a final signed result"
             ) from error
+        if self._prepared_observer is not None:
+            try:
+                self._prepared_observer.prepared(
+                    challenge=challenge, invocation_digest=digest
+                )
+            except Exception as error:
+                raise RunSessionUnknownOutcome(
+                    "output attachment ended without a final signed result"
+                ) from error
         try:
             operation = self._seat.open(
                 challenge=challenge, origin=sidecar, target=self._target

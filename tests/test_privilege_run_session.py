@@ -29,7 +29,14 @@ from privilege_requester_proof_wire import (
     encode_requester_proof_response,
     invocation_digest,
 )
-from privilege_run_session import PrivilegeRunSession, RunSessionUnknownOutcome
+from privilege_requester_proof_wire import (
+    invocation_digest as canonical_invocation_digest,
+)
+from privilege_run_session import (
+    PrivilegeRunSession,
+    RunPreparationObserver,
+    RunSessionUnknownOutcome,
+)
 from privilege_target_exchange import (
     SignedTargetChallenge,
     SignedTargetExecutionResult,
@@ -225,7 +232,9 @@ class _Relay:
                 code=(
                     0
                     if kind is TargetOutcomeKind.EXITED
-                    else 15 if kind is TargetOutcomeKind.SIGNALED else None
+                    else 15
+                    if kind is TargetOutcomeKind.SIGNALED
+                    else None
                 ),
                 route_id=b"f" * 16 if self.foreign_active_result else ROUTE_ID,
             )
@@ -369,6 +378,7 @@ def _noop_sleep(_seconds: float) -> None:
 def _session(
     *,
     seat_fails: bool = False,
+    prepared_observer: RunPreparationObserver | None = None,
     cleanup_error: bool = False,
     active_kinds: list[TargetOutcomeKind] | None = None,
     foreign_active_result: bool = False,
@@ -396,9 +406,7 @@ def _session(
         events=events,
         digest=digest,
         active_kinds=(
-            [TargetOutcomeKind.EXITED]
-            if active_kinds is None
-            else list(active_kinds)
+            [TargetOutcomeKind.EXITED] if active_kinds is None else list(active_kinds)
         ),
         foreign_active_result=foreign_active_result,
         active_transport_failure=active_transport_failure,
@@ -415,6 +423,7 @@ def _session(
         deadline_monotonic=10.0,
         clock=clock,
         sleeper=sleeper,
+        prepared_observer=prepared_observer,
     )
     return session, relay, events
 
@@ -552,3 +561,84 @@ def test_committed_approval_without_a_bound_terminal_result_is_unknown(
 
     assert events.count("approve") == 1
     assert events[-1] == "seat-close-failure"
+
+
+@dataclass
+class _PreparationObserver:
+    events: list[str] = field(default_factory=list)
+    failure: BaseException | None = None
+    challenge: SignedTargetChallenge | None = None
+
+    def prepared(
+        self, *, challenge: SignedTargetChallenge, invocation_digest: bytes
+    ) -> None:
+        self.events.append("output-prepared")
+        assert invocation_digest == canonical_invocation_digest(_invocation())
+        self.challenge = challenge
+        if self.failure is not None:
+            raise self.failure
+
+
+def test_prepared_observer_runs_after_verification_before_seat() -> None:
+    observer = _PreparationObserver()
+    session, relay, events = _session(prepared_observer=observer)
+    observer.events = events
+    result = session.run(request_id=REQUEST_ID, invocation=_invocation())
+    assert result == relay.active_result
+    assert observer.challenge == relay.latest_challenge
+    assert (
+        events.index("prepare")
+        < events.index("output-prepared")
+        < events.index("seat-open")
+    )
+
+
+@pytest.mark.parametrize("failure", [ValueError("attach"), RuntimeError("start")])
+def test_prepared_observer_failure_never_opens_seat(failure: Exception) -> None:
+    observer = _PreparationObserver(failure=failure)
+    session, _relay, events = _session(prepared_observer=observer)
+    observer.events = events
+    with pytest.raises(RunSessionUnknownOutcome):
+        session.run(request_id=REQUEST_ID, invocation=_invocation())
+    assert events == [
+        "activate",
+        "preflight",
+        "requester-proof",
+        "prepare",
+        "output-prepared",
+    ]
+
+
+def test_prepared_observer_preserves_process_interrupt() -> None:
+    observer = _PreparationObserver(failure=KeyboardInterrupt())
+    session, _relay, events = _session(prepared_observer=observer)
+    observer.events = events
+    with pytest.raises(KeyboardInterrupt):
+        session.run(request_id=REQUEST_ID, invocation=_invocation())
+    assert "seat-open" not in events
+    assert "approve" not in events
+
+
+def test_rejected_challenge_never_reaches_observer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def reject(
+        self: _Verifier,
+        value: SignedTargetChallenge,
+        *,
+        broker_pin: PublicKey,
+        route_id: bytes,
+        request_id: bytes,
+    ) -> bool:
+        del self, value, broker_pin, route_id, request_id
+        return False
+
+    monkeypatch.setattr(_Verifier, "verify_challenge", reject)
+    observer = _PreparationObserver()
+    session, _relay, events = _session(prepared_observer=observer)
+    observer.events = events
+    with pytest.raises(RunSessionUnknownOutcome):
+        session.run(request_id=REQUEST_ID, invocation=_invocation())
+    assert observer.challenge is None
+    assert "output-prepared" not in events
+    assert "seat-open" not in events
