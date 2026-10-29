@@ -17,9 +17,17 @@ struct QueueTicket final {
 struct InvocationDigest final {
     std::array<std::byte, 32> value{};
 };
+struct QueueInteractiveCommandReceipt final {
+    RequestId request_id;
+    QueueTicket ticket;
+    RouteId route_id;
+    InvocationDigest invocation_digest;
+    QueuedCommandMode mode{QueuedCommandMode::direct};
+};
 
-// The broker owns this pair after PIRQ admission. No caller can recover the descriptors from the
-// queue record; later direct-output binding may only borrow them after revalidation.
+// The broker owns one descriptor for each PIRQ output role after admission. Both roles may refer
+// to one sink, such as a merged SSH pipe or fresh PTY. No caller can recover either descriptor
+// from the queue record; later direct-output binding may only borrow them after revalidation.
 class OutputWriterPair final {
   public:
     OutputWriterPair(ReceivedFd stdout_writer, ReceivedFd stderr_writer) noexcept;

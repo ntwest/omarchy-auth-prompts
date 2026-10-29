@@ -529,6 +529,7 @@ add_library(omarchy_privilege_broker_server "${CMAKE_CURRENT_SOURCE_DIR}/broker_
 add_library(omarchy::privilege_broker_server ALIAS omarchy_privilege_broker_server)
 target_link_libraries(omarchy_privilege_broker_server PUBLIC omarchy::privilege_broker_wire
     omarchy::privilege_maintenance_wire
+    omarchy::privilege_interactive_command_wire
     omarchy::privilege_scope omarchy::privilege_status_runtime omarchy::privilege_status_wire
     omarchy::privilege_requester_origin_proof omarchy::privilege_requester_proof_wire
     omarchy::privilege_requester_status_proof omarchy::privilege_requester_status_proof_wire
@@ -551,7 +552,7 @@ if(BUILD_TESTING)
         PUBLIC OMARCHY_PRIVILEGE_BROKER_SERVER_TEST_HARNESS=1
     )
     target_link_libraries(omarchy_privilege_broker_server_test_harness PUBLIC
-        omarchy::privilege_broker_wire omarchy::privilege_maintenance_wire omarchy::privilege_scope omarchy::privilege_status_runtime
+        omarchy::privilege_broker_wire omarchy::privilege_maintenance_wire omarchy::privilege_interactive_command_wire omarchy::privilege_scope omarchy::privilege_status_runtime
         omarchy::privilege_status_wire omarchy::privilege_requester_origin_proof
         omarchy::privilege_requester_proof_wire omarchy::privilege_requester_status_proof
         omarchy::privilege_requester_status_proof_wire omarchy::privilege_status_helper_crypto
@@ -700,6 +701,7 @@ target_link_libraries(omarchy_privilege_queued_command PUBLIC omarchy::privilege
 target_include_directories(omarchy_privilege_queued_command PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
 target_compile_features(omarchy_privilege_queued_command PUBLIC cxx_std_23)
 set_target_properties(omarchy_privilege_queued_command PROPERTIES CXX_EXTENSIONS OFF)
+target_link_libraries(omarchy_privilege_broker PUBLIC omarchy::privilege_queued_command)
 
 add_executable(privilege_types_test
     "${CMAKE_CURRENT_SOURCE_DIR}/../../tests/native/privilege/types_test.cpp"

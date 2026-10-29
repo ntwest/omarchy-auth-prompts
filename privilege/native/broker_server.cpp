@@ -5,6 +5,7 @@
 #include "authority_instance.hpp"
 #include "broker.hpp"
 #include "broker_wire.hpp"
+#include "interactive_command_wire.hpp"
 #include "interactive_launch_wire.hpp"
 #include "launcher.hpp"
 #include "maintenance_wire.hpp"
@@ -1945,6 +1946,46 @@ struct BrokerStatusServer::Impl final {
                    : encode_broker_error_response(request->operation, handled.error());
     }
 
+    [[nodiscard]] auto serve_queue_interactive_command(KernelPeer &peer, const ByteView input)
+        -> Result<Bytes> {
+        const BrokerPacketMetadata metadata{
+            .received_file_descriptors = peer.transferred_descriptor_count(),
+            .packet_truncated = false,
+            .control_truncated = false,
+        };
+        const auto request = decode_queue_interactive_command_request(input, metadata);
+        if (!request.has_value()) {
+            return encode_queue_interactive_command_reply(QueueInteractiveCommandReply{
+                InteractiveCommandWireRefusal{.error = request.error()}});
+        }
+        if (admission_closed || broker == nullptr) {
+            return encode_queue_interactive_command_reply(QueueInteractiveCommandReply{
+                InteractiveCommandWireRefusal{.error = Error::unsupported_operation}});
+        }
+        const auto invocation = decode_invocation_record(request->canonical_invocation);
+        if (!invocation.has_value()) {
+            return encode_queue_interactive_command_reply(QueueInteractiveCommandReply{
+                InteractiveCommandWireRefusal{.error = invocation.error()}});
+        }
+        auto descriptors = peer.take_transferred_descriptors();
+        if (descriptors.size() != 2U) {
+            return encode_queue_interactive_command_reply(QueueInteractiveCommandReply{
+                InteractiveCommandWireRefusal{.error = Error::denied}});
+        }
+        auto writers = OutputWriterPair::capture(
+            OutputWriterPair{std::move(descriptors[0]), std::move(descriptors[1])});
+        if (!writers.has_value()) {
+            return encode_queue_interactive_command_reply(QueueInteractiveCommandReply{
+                InteractiveCommandWireRefusal{.error = writers.error()}});
+        }
+        const auto queued = broker->enqueue_interactive_command_internal(
+            peer, request->route_id, *invocation, request->mode, std::move(*writers));
+        return encode_queue_interactive_command_reply(
+            queued.has_value() ? QueueInteractiveCommandReply{*queued}
+                               : QueueInteractiveCommandReply{
+                                     InteractiveCommandWireRefusal{.error = queued.error()}});
+    }
+
     [[nodiscard]] auto serve_maintenance_wire(KernelPeer &peer, const ByteView input)
         -> Result<Bytes> {
         const BrokerPacketMetadata metadata{
@@ -2470,6 +2511,8 @@ auto BrokerStatusServer::serve_request() -> Result<void> {
         close_after_response = true;
     } else if (is_scoped_relay_launch_request(input)) {
         return impl_->serve_scoped_relay(peer, input);
+    } else if (is_queue_interactive_command_request(input)) {
+        response = impl_->serve_queue_interactive_command(peer, input);
     } else if (is_target_authentication_turn_wire_candidate(input)) {
         response = impl_->serve_target_authentication_turn(peer, input);
     } else if (is_target_exchange_wire_request(input)) {

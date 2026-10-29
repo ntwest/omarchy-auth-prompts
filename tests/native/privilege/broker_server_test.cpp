@@ -1,6 +1,7 @@
 #include "broker.hpp"
 #include "broker_server.hpp"
 #include "broker_wire.hpp"
+#include "interactive_command_wire.hpp"
 #include "maintenance_wire.hpp"
 #include "policy_image.hpp"
 #include "protocol.hpp"
@@ -1610,6 +1611,65 @@ target_admission_probe_refused_without_root_services(privilege::BrokerStatusServ
            check((*server)->has_client(), "scoped relay refusal preserves the connection");
 }
 
+[[nodiscard]] auto queue_command_is_typed_refusal_without_route_runtime() -> bool {
+    const TemporaryDirectory directory;
+    const auto endpoint = endpoint_for(directory);
+    const auto server = privilege::BrokerStatusServer::create(endpoint);
+    std::array<int, 2> first{-1, -1};
+    std::array<int, 2> second{-1, -1};
+    const privilege::Invocation invocation{
+        .argv = {bytes("/usr/bin/id"), bytes("-u")},
+        .executable = {.path = bytes("/usr/bin/id"), .file_identity = bytes("fixture-id")},
+        .working_directory = bytes("/tmp"),
+        .environment_policy = {.digest = bytes("fixture-environment")},
+        .stdin_policy = privilege::StdinPolicy::closed,
+        .output_recipient =
+            {
+                .machine = {.pinned_key = bytes("recipient")},
+                .uid = 1'000U,
+            },
+    };
+    const auto canonical = privilege::encode_invocation_record(invocation);
+    const privilege::QueueInteractiveCommandRequest request{
+        .route_id = {.value = filled<16U>(0x41U)},
+        .canonical_invocation = canonical.value_or(privilege::Bytes{}),
+        .mode = privilege::QueuedCommandMode::direct,
+    };
+    auto packet = privilege::encode_queue_interactive_command_request(request);
+    if (!directory.valid() || !server.has_value() || !canonical.has_value() ||
+        !packet.has_value() || ::pipe2(first.data(), O_CLOEXEC) != 0 ||
+        ::pipe2(second.data(), O_CLOEXEC) != 0) {
+        for (const int descriptor : first) {
+            (void)::close(descriptor);
+        }
+        for (const int descriptor : second) {
+            (void)::close(descriptor);
+        }
+        return false;
+    }
+    const Descriptor first_read{first[0]};
+    const Descriptor first_write{first[1]};
+    const Descriptor second_read{second[0]};
+    const Descriptor second_write{second[1]};
+    const Descriptor client = connect_client(endpoint.path);
+    const std::array descriptors{first_write.get(), second_write.get()};
+    if (!check(client.get() >= 0, "queue command fixture creates") ||
+        !check((*server)->accept_client().has_value(), "queue command client accepts") ||
+        !check(write_packet_with_descriptors(client.get(), *packet, descriptors),
+               "queue command sends two output descriptors") ||
+        !check((*server)->serve_request().has_value(), "queue command receives a typed refusal")) {
+        return false;
+    }
+    const auto response = privilege::decode_queue_interactive_command_reply(
+        read_response(client.get()), {.received_file_descriptors = 0U});
+    const auto *const refusal =
+        response.has_value() ? std::get_if<privilege::InteractiveCommandWireRefusal>(&*response)
+                             : nullptr;
+    return check(refusal != nullptr && refusal->error == privilege::Error::unsupported_operation,
+                 "unconfigured queue command is a typed unsupported refusal") &&
+           check((*server)->has_client(), "queue command refusal preserves the connection");
+}
+
 [[nodiscard]] auto origin_relay_is_typed_refusal_without_route_runtime() -> bool {
     const TemporaryDirectory directory;
     const auto endpoint = endpoint_for(directory);
@@ -2510,6 +2570,7 @@ auto main() -> int {
         target_exchange_rejects_malformed_unknown_and_descriptor_frames() &&
         target_authentication_turn_is_typed_refusal_without_a_prepared_job() &&
         scoped_relay_is_typed_refusal_without_route_runtime() &&
+        queue_command_is_typed_refusal_without_route_runtime() &&
         origin_relay_is_typed_refusal_without_route_runtime() &&
         requester_proof_refuses_without_requester_runtime() &&
         requester_proof_rejects_malformed_and_descriptor_packets() &&

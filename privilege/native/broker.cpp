@@ -36,6 +36,7 @@
 #include <string>
 #include <string_view>
 #include <sys/poll.h>
+#include <sys/random.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -188,6 +189,29 @@ template <typename Value>
 
 [[nodiscard]] auto valid_key(const HardwareKeyFingerprint &key) noexcept -> bool {
     return nonempty(key.value);
+}
+
+template <std::size_t Size>
+[[nodiscard]] auto random_nonzero(std::array<std::byte, Size> &output) -> Result<void> {
+    for (unsigned int attempt{}; attempt < 8U; ++attempt) {
+        std::size_t offset{};
+        while (offset < output.size()) {
+            const ssize_t received =
+                ::getrandom(output.data() + offset, output.size() - offset, GRND_NONBLOCK);
+            if (received < 0 && errno == EINTR) {
+                continue;
+            }
+            if (received <= 0) {
+                return std::unexpected{Error::unavailable};
+            }
+            offset += static_cast<std::size_t>(received);
+        }
+        if (std::ranges::any_of(output,
+                                [](const std::byte value) { return value != std::byte{}; })) {
+            return {};
+        }
+    }
+    return std::unexpected{Error::unavailable};
 }
 
 [[nodiscard]] auto valid_hardware_public_key(const ByteView wire) -> bool {
@@ -1975,6 +1999,14 @@ auto Broker::discard_expired(const std::chrono::steady_clock::time_point now) ->
         return entry.second.deadline <= now &&
                (!entry.second.scope.has_value() || entry.second.scope->state == ScopeState::closed);
     });
+    std::erase_if(queued_commands_,
+                  [now](const auto &entry) { return entry.second.deadline <= now; });
+}
+
+auto Broker::discard_queued_for_route(const RouteId &route_id) noexcept -> void {
+    std::erase_if(queued_commands_, [&route_id](const auto &entry) {
+        return entry.second.scope.route_id.value == route_id.value;
+    });
 }
 
 auto Broker::reap_relay_capabilities() -> Result<void> {
@@ -2519,6 +2551,84 @@ auto Broker::launch_interactive_internal(KernelPeer &peer, const RouteId &route_
     return pending;
 }
 
+auto Broker::enqueue_interactive_command_internal(KernelPeer &peer, const RouteId &route_id,
+                                                  const Invocation &invocation,
+                                                  const QueuedCommandMode mode,
+                                                  OutputWriterPair writers)
+    -> Result<QueueInteractiveCommandReceipt> {
+    if (::geteuid() != 0 || peer.pidfd() < 0 ||
+        (mode != QueuedCommandMode::direct && mode != QueuedCommandMode::onward) ||
+        !writers.verify_live().has_value()) {
+        return std::unexpected{Error::denied};
+    }
+    const auto scope = active_scope_for_remote_peer_internal(peer);
+    const auto canonical_invocation = encode_invocation_record(invocation);
+    const auto digest = invocation_digest(invocation);
+    if (!scope || !canonical_invocation || !digest || scope->route_id.value != route_id.value ||
+        digest->value.size() != InvocationDigest{}.value.size() ||
+        !std::ranges::any_of(digest->value,
+                             [](const std::byte value) { return value != std::byte{}; })) {
+        return std::unexpected{Error::denied};
+    }
+    const int original_owner_pidfd = ::fcntl(peer.pidfd(), F_DUPFD_CLOEXEC, STDERR_FILENO + 1);
+    if (original_owner_pidfd < 0) {
+        return std::unexpected{Error::unavailable};
+    }
+    ReceivedFd owner_pidfd{original_owner_pidfd};
+    RequestId request_id;
+    QueueTicket ticket;
+    if (!random_nonzero(request_id.value).has_value() ||
+        !random_nonzero(ticket.value).has_value()) {
+        return std::unexpected{Error::unavailable};
+    }
+    InvocationDigest queued_digest;
+    std::ranges::copy(digest->value, queued_digest.value.begin());
+    const auto current = std::chrono::steady_clock::now();
+    std::scoped_lock const guard{mutex_};
+    discard_expired(current);
+    const auto found = leases_.find(route_id.value);
+    if (admission_closed_ || found == leases_.end() || found->second.deadline <= current ||
+        !found->second.scope.has_value() ||
+        found->second.scope->request_id.value != scope->request_id.value ||
+        found->second.scope->launcher.uid != scope->launcher.uid ||
+        found->second.scope->launcher.pid != scope->launcher.pid ||
+        found->second.scope->launcher.start_identity != scope->launcher.start_identity ||
+        queued_commands_.contains(request_id.value)) {
+        return std::unexpected{Error::denied};
+    }
+    const auto queued_for_owner =
+        std::ranges::count_if(queued_commands_, [&peer](const auto &entry) {
+            return entry.second.original_owner.uid == peer.process().uid;
+        });
+    if (std::cmp_greater_equal(queued_for_owner, Limits::maximum_pending_jobs_per_uid)) {
+        return std::unexpected{Error::denied};
+    }
+    const auto [stored, inserted] = queued_commands_.emplace(
+        request_id.value, QueuedInteractiveCommand{
+                              .scope = *scope,
+                              .original_owner = peer.process(),
+                              .original_cgroup = peer.cgroup_identity(),
+                              .original_owner_pidfd = std::move(owner_pidfd),
+                              .ticket = ticket,
+                              .invocation_digest = queued_digest,
+                              .canonical_invocation = *canonical_invocation,
+                              .mode = mode,
+                              .writers = std::move(writers),
+                              .deadline = found->second.deadline,
+                          });
+    (void)stored;
+    if (!inserted) {
+        return std::unexpected{Error::unavailable};
+    }
+    return QueueInteractiveCommandReceipt{
+        .request_id = request_id,
+        .ticket = ticket,
+        .route_id = route_id,
+        .invocation_digest = queued_digest,
+        .mode = mode,
+    };
+}
+
 auto Broker::retain_interactive_exit_internal(const Scope &scope, const int launcher_pidfd)
     -> Result<void> {
     std::scoped_lock const guard{mutex_};
@@ -2592,6 +2702,7 @@ auto Broker::revoke_interactive_internal(const RouteId &route_id, const RequestI
         return std::unexpected{closed.error()};
     }
     found->second.scope.reset();
+    discard_queued_for_route(route_id);
     return {};
 }
 
@@ -2631,6 +2742,7 @@ auto Broker::revoke_scoped_relay_internal(const RouteId &route_id, const Request
         capability->second.scope_closed = true;
         capability->second.capability.close_streams();
     }
+    discard_queued_for_route(route_id);
     leases_.erase(found);
     const auto reaped = reap_relay_capabilities();
     if (!reaped.has_value()) {
@@ -2645,6 +2757,7 @@ auto Broker::enter_maintenance_internal() -> Result<void> {
     if (::geteuid() != 0) {
         return std::unexpected{Error::denied};
     }
+    queued_commands_.clear();
     if (origin_preflight_ != nullptr) {
         for (auto active = origin_preflight_->active_routes.begin();
              active != origin_preflight_->active_routes.end();) {
@@ -2704,6 +2817,7 @@ auto Broker::close(KernelPeer &peer, const CloseRequest &request) -> Result<Resp
         }
     }
     RouteLease closed = std::move(found->second);
+    discard_queued_for_route(request.route_id);
     leases_.erase(found);
     const auto reaped = reap_relay_capabilities();
     if (!reaped.has_value()) {
@@ -2753,6 +2867,7 @@ auto Broker::close_internal(KernelPeer &peer, const CloseRequest &request,
         }
     }
     RouteLease closed = std::move(found->second);
+    discard_queued_for_route(request.route_id);
     leases_.erase(found);
     const auto reaped = reap_relay_capabilities();
     if (!reaped.has_value()) {

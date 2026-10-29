@@ -59,13 +59,6 @@ struct QueueInteractiveCommandRequest final {
     Bytes canonical_invocation;
     QueuedCommandMode mode{QueuedCommandMode::direct};
 };
-struct QueueInteractiveCommandReceipt final {
-    RequestId request_id;
-    QueueTicket ticket;
-    RouteId route_id;
-    InvocationDigest invocation_digest;
-    QueuedCommandMode mode{QueuedCommandMode::direct};
-};
 using QueueInteractiveCommandReply =
     std::variant<QueueInteractiveCommandReceipt, InteractiveCommandWireRefusal>;
 

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "protocol.hpp"
+#include "queued_command.hpp"
 #include "scope.hpp"
 
 #include <chrono>
@@ -295,6 +296,12 @@ class Broker final {
     [[nodiscard]] auto launch_interactive_internal(KernelPeer &peer, const RouteId &route_id,
                                                    const InteractiveLaunchRequest &request)
         -> Result<PendingInteractiveScopeLaunch>;
+    // Root-internal only: the caller has already decoded canonical PIV and transferred exactly
+    // two writers. The broker keeps the original kernel identity and writers; no relay receives
+    // either capability from this receipt.
+    [[nodiscard]] auto enqueue_interactive_command_internal(
+        KernelPeer &peer, const RouteId &route_id, const Invocation &invocation,
+        QueuedCommandMode mode, OutputWriterPair writers) -> Result<QueueInteractiveCommandReceipt>;
     [[nodiscard]] auto retain_interactive_exit_internal(const Scope &scope, int launcher_pidfd)
         -> Result<void>;
     // The server checks this immediately before releasing a held interactive child. It binds the
@@ -330,9 +337,23 @@ class Broker final {
         bool scope_closed{};
     };
 
+    struct QueuedInteractiveCommand final {
+        Scope scope;
+        ProcessIdentity original_owner;
+        CgroupIdentity original_cgroup{};
+        ReceivedFd original_owner_pidfd;
+        QueueTicket ticket;
+        InvocationDigest invocation_digest;
+        Bytes canonical_invocation;
+        QueuedCommandMode mode{QueuedCommandMode::direct};
+        OutputWriterPair writers;
+        std::chrono::steady_clock::time_point deadline;
+    };
+
     struct OriginPreflightRuntime;
 
     auto discard_expired(std::chrono::steady_clock::time_point now) -> void;
+    auto discard_queued_for_route(const RouteId &route_id) noexcept -> void;
     [[nodiscard]] auto retire_pending(std::span<const BrokerLauncherBinding> launchers,
                                       std::chrono::steady_clock::time_point now) -> Result<void>;
     [[nodiscard]] auto
@@ -361,6 +382,7 @@ class Broker final {
     std::mutex mutex_;
     std::map<std::array<std::byte, 16>, RouteLease> leases_;
     std::map<std::array<std::byte, 16>, RetainedRelay> relay_capabilities_;
+    std::map<std::array<std::byte, 16>, QueuedInteractiveCommand> queued_commands_;
     std::unique_ptr<InteractiveExitStore> interactive_exits_;
     std::map<std::array<std::byte, 16>, PendingAdmission> pending_requests_;
     std::unique_ptr<OriginPreflightRuntime> origin_preflight_;
