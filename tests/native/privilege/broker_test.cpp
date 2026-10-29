@@ -119,8 +119,12 @@ class BrokerTestAccess final {
         -> void {
         const std::scoped_lock guard{broker.mutex_};
         const auto lease = broker.leases_.find(route_id.value);
-        if (lease != broker.leases_.end() && lease->second.scope.has_value()) {
-            lease->second.scope->state = ScopeState::closed;
+        if (lease == broker.leases_.end()) {
+            return;
+        }
+        std::optional<Scope> &scope = lease->second.scope;
+        if (scope.has_value()) {
+            scope->state = ScopeState::closed;
         }
     }
 
@@ -2466,65 +2470,74 @@ auto wait_for_child(const int child) -> void {
         (*broker)->read_queued_interactive_command_internal(controller->peer(), route);
     std::error_code submission_cleanup_error;
     std::filesystem::remove_all(submission_directory, submission_cleanup_error);
-    return check(installed.has_value() && second_installed.has_value() &&
-                     expired_scope_installed.has_value() && dead_terminal_records_installed,
-                 "queued command read fixtures install") &&
-           check(capacity_before_dead_terminal_reap && dead_terminal_reaped.has_value() &&
-                     dead_terminal_reaped->status == privilege::QueuedCommandStatus::pending &&
-                     !capacity_after_dead_terminal_reap,
-                 "dead terminal records release later queued-command admission "
-                 "capacity") &&
-           check(read.has_value() && read->request_id.value == queued_request.value &&
-                     read->ticket.value == ticket.value && read->route_id.value == route.value &&
-                     read->canonical_invocation == *canonical &&
-                     std::ranges::equal(read->invocation_digest.value, digest->value) &&
-                     read->target_broker.pinned_key == enrolled->target_broker.pinned_key &&
-                     read->recipient_broker.pinned_key == enrolled->requester_broker.pinned_key &&
-                     read->mode == privilege::QueuedCommandMode::direct &&
-                     read->remaining_lifetime > std::chrono::nanoseconds::zero(),
-                 "saved controller reads only immutable queued metadata") &&
-           check(second_read.has_value() && second_read->request_id.value == second_request.value &&
-                     second_read->ticket.value == second_ticket.value,
-                 "same controller reads each queued command only once") &&
-           check(queued_claim.has_value() && !replayed_claim.has_value() &&
-                     !sibling_claim.has_value(),
-                 "only the delivered controller claims one queued original-owner "
-                 "delegate") &&
-           check(origin_service.has_value() && !issued_origin.has_value() &&
-                     origin_signer.sign_calls() == 0U && stored_origin.has_value() &&
-                     !stored_origin->has_value(),
-                 "queued POR refuses a fixture without a live scoped owner") &&
-           check(second_claim.has_value() && scope_expiring_service.has_value() &&
-                     !invalidated_origin.has_value() && !invalidated_replay.has_value() &&
-                     scope_expiring_signer.sign_calls() == 0U &&
-                     !reservation_after_failure.has_value(),
-                 "queued POR rejects an expired fixture before reserving a "
-                 "proof") &&
-           check(maintenance_root, "maintenance fixture runs as namespace root") &&
-           check(maintenance_guard_attached,
-                 "maintenance fixture attaches a prepared queued original-owner guard") &&
-           check(maintenance_removed_command,
-                 "maintenance removes the prepared queued command record") &&
-           check(maintenance_revoked_guard,
-                 "maintenance marks a queued original-owner guard revoked") &&
-           check(maintenance_revocation.has_value(), "maintenance closes the live fixture scope") &&
-           check(!revoked_finalization.has_value() &&
-                     revoked_finalization.error() == privilege::Error::denied,
-                 "queued POR finalization refuses after maintenance revocation") &&
-           check(!submission_cleanup_error, "queued POR submission fixture cleanup succeeds") &&
-           check(!expired_scope_current.has_value() &&
-                     expired_scope_current.error() == privilege::Error::denied,
-                 "expired active child scope refuses acknowledgement "
-                 "currentness") &&
-           check(!child_expired_read.has_value() &&
-                     child_expired_read.error() == privilege::Error::denied,
-                 "expired active child scope refuses queued dispatch") &&
-           check(!sibling_read.has_value() && sibling_read.error() == privilege::Error::denied,
-                 "same-UID sibling cannot read a queued command") &&
-           check(!expired_read.has_value() && expired_read.error() == privilege::Error::denied,
-                 "expired scope cannot read a queued command") &&
-           check(!reopened_read.has_value() && reopened_read.error() == privilege::Error::denied,
-                 "reopened route cannot reuse a saved controller binding");
+    const bool delivery_assertions = [&]() {
+        return check(installed.has_value() && second_installed.has_value() &&
+                         expired_scope_installed.has_value() && dead_terminal_records_installed,
+                     "queued command read fixtures install") &&
+               check(capacity_before_dead_terminal_reap && dead_terminal_reaped.has_value() &&
+                         dead_terminal_reaped->status == privilege::QueuedCommandStatus::pending &&
+                         !capacity_after_dead_terminal_reap,
+                     "dead terminal records release later queued-command admission "
+                     "capacity") &&
+               check(
+                   read.has_value() && read->request_id.value == queued_request.value &&
+                       read->ticket.value == ticket.value && read->route_id.value == route.value &&
+                       read->canonical_invocation == *canonical &&
+                       std::ranges::equal(read->invocation_digest.value, digest->value) &&
+                       read->target_broker.pinned_key == enrolled->target_broker.pinned_key &&
+                       read->recipient_broker.pinned_key == enrolled->requester_broker.pinned_key &&
+                       read->mode == privilege::QueuedCommandMode::direct &&
+                       read->remaining_lifetime > std::chrono::nanoseconds::zero(),
+                   "saved controller reads only immutable queued metadata") &&
+               check(second_read.has_value() &&
+                         second_read->request_id.value == second_request.value &&
+                         second_read->ticket.value == second_ticket.value,
+                     "same controller reads each queued command only once") &&
+               check(queued_claim.has_value() && !replayed_claim.has_value() &&
+                         !sibling_claim.has_value(),
+                     "only the delivered controller claims one queued original-owner "
+                     "delegate") &&
+               check(origin_service.has_value() && !issued_origin.has_value() &&
+                         origin_signer.sign_calls() == 0U && stored_origin.has_value() &&
+                         !stored_origin->has_value(),
+                     "queued POR refuses a fixture without a live scoped owner") &&
+               check(second_claim.has_value() && scope_expiring_service.has_value() &&
+                         !invalidated_origin.has_value() && !invalidated_replay.has_value() &&
+                         scope_expiring_signer.sign_calls() == 0U &&
+                         !reservation_after_failure.has_value(),
+                     "queued POR rejects an expired fixture before reserving a "
+                     "proof") &&
+               check(!sibling_read.has_value() && sibling_read.error() == privilege::Error::denied,
+                     "same-UID sibling cannot read a queued command") &&
+               check(!expired_read.has_value() && expired_read.error() == privilege::Error::denied,
+                     "expired scope cannot read a queued command") &&
+               check(!reopened_read.has_value() &&
+                         reopened_read.error() == privilege::Error::denied,
+                     "reopened route cannot reuse a saved controller binding");
+    }();
+    const bool revocation_assertions = [&]() {
+        return check(maintenance_root, "maintenance fixture runs as namespace root") &&
+               check(maintenance_guard_attached,
+                     "maintenance fixture attaches a prepared queued original-owner guard") &&
+               check(maintenance_removed_command,
+                     "maintenance removes the prepared queued command record") &&
+               check(maintenance_revoked_guard,
+                     "maintenance marks a queued original-owner guard revoked") &&
+               check(maintenance_revocation.has_value(),
+                     "maintenance closes the live fixture scope") &&
+               check(!revoked_finalization.has_value() &&
+                         revoked_finalization.error() == privilege::Error::denied,
+                     "queued POR finalization refuses after maintenance revocation") &&
+               check(!submission_cleanup_error, "queued POR submission fixture cleanup succeeds") &&
+               check(!expired_scope_current.has_value() &&
+                         expired_scope_current.error() == privilege::Error::denied,
+                     "expired active child scope refuses acknowledgement "
+                     "currentness") &&
+               check(!child_expired_read.has_value() &&
+                         child_expired_read.error() == privilege::Error::denied,
+                     "expired active child scope refuses queued dispatch");
+    }();
+    return delivery_assertions && revocation_assertions;
 }
 
 [[nodiscard]] auto queued_command_cancel_requires_the_delivered_live_controller() -> bool {

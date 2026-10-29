@@ -1,3 +1,4 @@
+#include "broker.hpp"
 #include "interactive_command_wire.hpp"
 #include "queued_command.hpp"
 #include "requester_origin_proof.hpp"
@@ -127,19 +128,26 @@ template <typename Decoder>
     const privilege::QueuedOriginProofRequest request{
         .route_id = route(),
         .request_id = scope(),
-        .ticket = {.value = nonce(0x41U).value},
+        .ticket =
+            {
+                .value = nonce(0x41U).value,
+            },
         .notice =
             {
                 .request_id = scope(),
                 .route_id = route(),
                 .target_nonce = nonce(0x61U),
                 .target_boot_identity =
-                    {.value = hex_bytes(
-                         "8182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0")},
+                    {
+                        .value = hex_bytes(
+                            "8182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0"),
+                    },
                 .target_policy_generation = 9U,
                 .invocation_digest =
-                    {.value = hex_bytes(
-                         "a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0")},
+                    {
+                        .value = hex_bytes(
+                            "a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0"),
+                    },
             },
     };
     const auto literal =
