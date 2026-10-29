@@ -54,9 +54,11 @@ This is a coordination plan. It defines ownership, dependencies, contracts and a
 
 ## Task A: Build the general command runtime
 
+**Component plan:** [Entry runtime](2026-10-29-privilege-entry-runtime.md).
+
 **Owner:** Python command worker. **Starts:** Wave 1, after Task 0.
 
-**Exclusive files:** Create `lib/privilege_entry_runtime.py` and `tests/test_privilege_entry_runtime.py`. Own focused changes to `lib/privilege_run_driver.py`, `lib/privilege_run_session.py` and their tests. Keep the fixed demo as a regression path.
+**Exclusive files:** Create `lib/privilege_entry_runtime.py` and `tests/test_privilege_entry_runtime.py`. Driver/session observer hooks and their tests belong to F; A consumes the released interfaces. Keep the fixed demo as a regression path.
 
 **Consumes:** `ManagedMasterProvider.ensure/verify`, root-selected enrollment, `TargetInvocationInspector.inspect`, and `PrivilegeRunDriver.run(*, request_id: bytes, invocation: Invocation) -> SignedTargetExecutionResult`.
 
@@ -67,6 +69,8 @@ This is a coordination plan. It defines ownership, dependencies, contracts and a
 - [ ] Pass the Python gate, focused execution tests and independent review. Commit an independently testable adapter.
 
 ## Task B: Build interactive scoped launch
+
+**Component plan:** [Interactive scope](2026-10-29-privilege-interactive-scope.md).
 
 **Owner:** Native scope worker. **Starts:** Wave 1, after Task 0; can run alongside A and C.
 
@@ -96,9 +100,11 @@ This is a coordination plan. It defines ownership, dependencies, contracts and a
 
 ## Task D: Wire detached status recovery
 
+**Component plan:** [Status recovery](2026-10-29-privilege-status-recovery.md).
+
 **Owner:** Python status worker in C's released slot. **Starts:** Wave 2 after C finishes; does not wait for live command rollout.
 
-**Exclusive files:** `lib/privilege_status_client.py`, `lib/privilege_status.py`, `lib/privilege_status_wire.py`, their tests; create `lib/privilege_status_transport.py` and `tests/test_privilege_status_transport.py`. Request changes to native status modules through the integrator if required.
+**Exclusive files:** `lib/privilege_status_client.py`, `lib/privilege_status.py`, `lib/privilege_status_wire.py`, their tests; create `lib/privilege_status_transport.py`, `lib/privilege_status_native.py`, `lib/privilege_requester_status_proof_wire.py`, and their tests. Request changes to native status modules through the integrator if required.
 
 **Consumes:** `StatusRecoveryClient(verifier, exchange, signer).recover(StatusRecoveryRequest) -> RecoveredStatus`. `StatusExchange(bytes) -> bytes` uses an already authenticated pinned channel; requester proof comes from the root requester broker.
 
@@ -126,7 +132,7 @@ This is a coordination plan. It defines ownership, dependencies, contracts and a
 
 **Owner:** Integrator. Fixture preparation can run as worker slots free; physical execution is serial.
 
-**Reserved shared files:** New `lib/privilege_scope_launch.py` and `tests/test_privilege_scope_launch.py`; `bin/privilege-seat`, `bin/pkexec-queued`, `lib/privilege_cli.py`, `lib/privilege_client.py`, `lib/privilege_router.py`, `lib/privilege_route_client.py`, `lib/privilege_install.py`, `install.py`, enrollment composition, `privilege/native/broker_main.cpp`, `privilege/native/broker_server.cpp`, native wire/build declarations, `privilege/packaging/install-root.py`, packaging manifests and machine notes.
+**Reserved shared files:** `lib/privilege_entry_contracts.py`, `lib/privilege_run_driver.py`, `lib/privilege_run_session.py` and their tests; new `lib/privilege_scope_launch.py` and `tests/test_privilege_scope_launch.py`; `bin/privilege-seat`, `bin/pkexec-queued`, `lib/privilege_cli.py`, `lib/privilege_client.py`, `lib/privilege_router.py`, `lib/privilege_route_client.py`, `lib/privilege_install.py`, `install.py`, enrollment composition, `privilege/native/broker_main.cpp`, `privilege/native/broker_server.cpp`, native wire/build declarations, `privilege/packaging/install-root.py`, packaging manifests and machine notes.
 
 - [ ] Integrate A and B first for a complete normal command and scoped-shell path. Wire the broker's complete authenticated classification into dispatch; do not discard the route identity or infer local routing from a missing descriptor.
 - [ ] Integrate C and D, then E. Commit each integration boundary. Run one full suite and the applicable native gate for the combined candidate. Resolve review findings before staging a release.
