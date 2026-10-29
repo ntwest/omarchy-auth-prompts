@@ -115,6 +115,110 @@ def _seat_inbox_controller_record(
     )
 
 
+def _seat_controller_role_record(
+    *,
+    subpurpose: int = 1,
+    ticket_tag: int | None = None,
+    controller_uid: int = 1_000,
+    route_id: bytes = b"R" * 16,
+    grant_nonce: bytes = b"N" * 32,
+    request_id: bytes = b"Q" * 16,
+    invocation_digest: bytes = b"D" * 32,
+) -> bytes:
+    def field(value: bytes) -> bytes:
+        return len(value).to_bytes(4, "big") + value
+
+    tag = (0 if subpurpose == 2 else 1) if ticket_tag is None else ticket_tag
+    record = (
+        b"SRC\x01\xbc"
+        + bytes((subpurpose,))
+        + route_id
+        + len(b"0407").to_bytes(2, "big")
+        + b"0407"
+        + (9).to_bytes(8, "big")
+        + field(b"seat-broker")
+        + field(b"requester-broker")
+        + field(b"target-broker")
+        + controller_uid.to_bytes(4, "big")
+        + (1001).to_bytes(4, "big")
+        + (2).to_bytes(8, "big")
+        + b"E" * 32
+        + grant_nonce
+        + request_id
+        + invocation_digest
+        + bytes((tag,))
+    )
+    return record if tag == 0 else record + b"T" * 32
+
+
+def test_seat_output_role_has_its_own_broker_signature_domain(tmp_path: Path) -> None:
+    proof = _require_crypto_proof()
+    key = tmp_path / "seat-output-broker"
+    generated = subprocess.run(
+        ["/usr/bin/ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(key)],
+        capture_output=True,
+        check=False,
+    )
+    assert generated.returncode == 0, generated.stderr.decode(errors="replace")
+    public_key = base64.b64decode(key.with_suffix(".pub").read_text().split()[1])
+    signer = [
+        str(proof / "privilege-broker-sign"),
+        "--purpose",
+        "seat-output-role-v1",
+        "--key",
+        str(key),
+    ]
+    verifier = [
+        str(proof / "privilege-verify"),
+        "--role",
+        "broker",
+        "--purpose",
+        "seat-output-role-v1",
+    ]
+
+    def request(value: bytes, signature: bytes, purpose: int = 0xBC) -> bytes:
+        return b"PVRQ\x01" + bytes((purpose,)) + b"".join(
+            len(item).to_bytes(4, "big") + item
+            for item in (public_key, value, signature)
+        )
+
+    for subpurpose in (1, 2, 3):
+        record = _seat_controller_role_record(subpurpose=subpurpose)
+        signed = subprocess.run(signer, input=record, capture_output=True, check=False)
+        assert signed.returncode == 0, signed.stderr.decode(errors="replace")
+        accepted = subprocess.run(
+            verifier, input=request(record, signed.stdout), capture_output=True, check=False
+        )
+        assert accepted.returncode == 0, accepted.stderr.decode(errors="replace")
+    for malformed in (
+        _seat_controller_role_record()[:-1],
+        _seat_controller_role_record() + b"x",
+        b"SRC\x01\xbb" + _seat_controller_role_record()[5:],
+        _seat_controller_role_record(subpurpose=4),
+        _seat_controller_role_record(subpurpose=1, ticket_tag=0),
+        _seat_controller_role_record(subpurpose=2, ticket_tag=1),
+        _seat_controller_role_record(subpurpose=3, ticket_tag=2),
+        _seat_controller_role_record(controller_uid=999),
+        _seat_controller_role_record(route_id=bytes(16)),
+        _seat_controller_role_record(grant_nonce=bytes(32)),
+        _seat_controller_role_record(request_id=bytes(16)),
+        _seat_controller_role_record(invocation_digest=bytes(32)),
+    ):
+        assert subprocess.run(signer, input=malformed, capture_output=True, check=False).returncode != 0
+    record = _seat_controller_role_record()
+    signed = subprocess.run(signer, input=record, capture_output=True, check=False)
+    assert signed.returncode == 0
+    assert subprocess.run(
+        verifier, input=request(record, signed.stdout, 0xBB), capture_output=True, check=False
+    ).returncode != 0
+    assert subprocess.run(
+        [str(proof / "privilege-verify"), "--role", "approval", "--purpose", "seat-output-role-v1"],
+        input=request(record, signed.stdout),
+        capture_output=True,
+        check=False,
+    ).returncode != 0
+
+
 def test_seat_inbox_controller_has_its_own_broker_signature_domain(
     tmp_path: Path,
 ) -> None:

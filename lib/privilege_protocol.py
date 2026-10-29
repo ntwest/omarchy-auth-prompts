@@ -46,6 +46,7 @@ class BrokerPurpose(Enum):
     TARGET_EXCHANGE_RESULT_V1 = 0xB8
     TARGET_ADMISSION_PROBE_V1 = 0xBA
     SEAT_INBOX_CONTROLLER_V1 = 0xBB
+    SEAT_OUTPUT_ROLE_V1 = 0xBC
 
     @property
     def namespace(self) -> bytes:
@@ -65,6 +66,9 @@ class BrokerPurpose(Enum):
             BrokerPurpose.SEAT_INBOX_CONTROLLER_V1: (
                 b"omarchy-privilege-seat-inbox-controller-v1"
             ),
+            BrokerPurpose.SEAT_OUTPUT_ROLE_V1: (
+                b"omarchy-privilege-seat-output-role-v1"
+            ),
         }[self]
 
     @property
@@ -80,6 +84,7 @@ class BrokerPurpose(Enum):
             BrokerPurpose.TARGET_EXCHANGE_RESULT_V1: "target-exchange-result-v1",
             BrokerPurpose.TARGET_ADMISSION_PROBE_V1: "target-admission-probe-v1",
             BrokerPurpose.SEAT_INBOX_CONTROLLER_V1: "seat-inbox-controller-v1",
+            BrokerPurpose.SEAT_OUTPUT_ROLE_V1: "seat-output-role-v1",
         }[self]
 
 

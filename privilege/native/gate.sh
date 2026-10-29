@@ -189,6 +189,9 @@ readonly interactive_exit="${source_dir}/interactive_exit.cpp"
 readonly interactive_exit_test="${repository_dir}/tests/native/privilege/interactive_exit_test.cpp"
 readonly seat_inbox_controller_header="${source_dir}/seat_inbox_controller.hpp"
 readonly seat_inbox_controller="${source_dir}/seat_inbox_controller.cpp"
+readonly seat_controller_role_header="${source_dir}/seat_controller_role.hpp"
+readonly seat_controller_role="${source_dir}/seat_controller_role.cpp"
+readonly seat_controller_role_test="${repository_dir}/tests/native/privilege/seat_controller_role_test.cpp"
 readonly interactive_command_wire_header="${source_dir}/interactive_command_wire.hpp"
 readonly interactive_command_wire="${source_dir}/interactive_command_wire.cpp"
 readonly interactive_command_wire_test="${repository_dir}/tests/native/privilege/interactive_command_wire_test.cpp"
@@ -274,6 +277,7 @@ run_format() {
         "${interactive_launch_wire_header}" "${interactive_launch_wire}" "${interactive_launch_wire_test}" \
         "${interactive_exit_header}" "${interactive_exit}" "${interactive_exit_test}" \
         "${seat_inbox_controller_header}" "${seat_inbox_controller}" \
+        "${seat_controller_role_header}" "${seat_controller_role}" "${seat_controller_role_test}" \
         "${interactive_command_wire_header}" "${interactive_command_wire}" "${interactive_command_wire_test}" \
         "${queued_command_header}" "${queued_command}" "${queued_command_test}" \
         "${interactive_broker_factory_test}" \
@@ -336,7 +340,8 @@ run_lint() {
         "${activation_transaction}" "${current_policy_witness}" "${lifecycle_records_test}" \
         "${interactive_launch_wire}" "${interactive_launch_wire_test}" \
         "${interactive_exit}" "${interactive_exit_test}" "${interactive_broker_factory_test}" \
-        "${seat_inbox_controller}" "${interactive_command_wire}" "${interactive_command_wire_test}" \
+        "${seat_inbox_controller}" "${seat_controller_role}" "${seat_controller_role_test}" \
+        "${interactive_command_wire}" "${interactive_command_wire_test}" \
         "${queued_command}" "${queued_command_test}" \
         "${broker_server}" "${broker_main}" "${policy_check_main}" "${policy_check_entry}" "${policy_check_test}" "${broker_server_test}" \
         "${broker_executor}" "${broker_executor_test}"
