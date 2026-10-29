@@ -1197,6 +1197,7 @@ if [[ $suite == scope || $suite == scope-attacks || $suite == authority || $suit
             queued_por_original_owner_submission
             queued_por_cancelled_owner_refused
             queued_por_scope_closed_owner_refused
+            queued_por_cgroup_drifted_owner_refused
         )
     elif [[ $suite == recovery-scope ]]; then
         native_checks=(recovery_helper_cgroup_contained)

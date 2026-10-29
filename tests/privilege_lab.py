@@ -162,6 +162,7 @@ _INTERACTIVE_SCOPE_CHECKS = frozenset(
         "queued_por_original_owner_submission",
         "queued_por_cancelled_owner_refused",
         "queued_por_scope_closed_owner_refused",
+        "queued_por_cgroup_drifted_owner_refused",
     }
 )
 _AUTHORITY_CHECKS = frozenset(

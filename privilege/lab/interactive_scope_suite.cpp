@@ -128,6 +128,7 @@ enum class InteractiveCase : std::uint8_t {
     queued_origin_proof,
     queued_origin_proof_cancelled,
     queued_origin_proof_scope_closed,
+    queued_origin_proof_cgroup_drifted,
 };
 
 // The unprivileged controller reports only values that the root fixture then observes again from
@@ -138,6 +139,7 @@ struct QueuedOwnerControl final {
     int pios_report{-1};
     int pird_ready{-1};
     int scope_closed{-1};
+    int cgroup_drifted{-1};
 };
 
 struct QueuedOwnerObservation final {
@@ -169,7 +171,8 @@ struct QueuedOwnerObservation final {
     }
     if (interactive_case == InteractiveCase::queued_origin_proof ||
         interactive_case == InteractiveCase::queued_origin_proof_cancelled ||
-        interactive_case == InteractiveCase::queued_origin_proof_scope_closed) {
+        interactive_case == InteractiveCase::queued_origin_proof_scope_closed ||
+        interactive_case == InteractiveCase::queued_origin_proof_cgroup_drifted) {
         return "/usr/local/libexec/privilege_interactive_scope_suite "
                "queued-owner-probe " +
                request_hex({.value = route_id.value});
@@ -1472,7 +1475,7 @@ auto close_prepared_interactive_client(const PreparedInteractiveClient &prepared
 [[nodiscard]] auto queued_origin_proof_uses_original_owner(
     const PreparedInteractiveClient &prepared, const privilege::Route &route,
     const QueuedOwnerControl *const owner_control, const bool cancel_before_proof,
-    const bool close_scope_before_proof) -> bool {
+    const bool close_scope_before_proof, const bool drift_cgroup_before_proof) -> bool {
     const privilege::InteractiveLaunchAcknowledgement acknowledgement{
         .scope_id = prepared.launch.scope_id,
         .route_id = prepared.launch.route_id,
@@ -1550,7 +1553,11 @@ auto close_prepared_interactive_client(const PreparedInteractiveClient &prepared
         !close_scope_before_proof || (dispatch != nullptr && owner_control != nullptr &&
                                       write_control_byte(owner_control->pird_ready, 'R') &&
                                       read_control_byte(owner_control->scope_closed, 'C'));
-    const bool owner_alive_before_proof = scope_closed &&
+    const bool cgroup_drifted =
+        !drift_cgroup_before_proof || (dispatch != nullptr && owner_control != nullptr &&
+                                       write_control_byte(owner_control->pird_ready, 'R') &&
+                                       read_control_byte(owner_control->cgroup_drifted, 'D'));
+    const bool owner_alive_before_proof = scope_closed && cgroup_drifted &&
                                           (!cancel_before_proof || owner_alive_after_cancel) &&
                                           pidfd_is_alive(prepared.launcher_pidfd);
     privilege::Nonce nonce{};
@@ -1610,6 +1617,16 @@ auto close_prepared_interactive_client(const PreparedInteractiveClient &prepared
                                          cancelled_refusal->error == privilege::Error::denied;
         close_prepared_interactive_client(prepared);
         std::cerr << "queued_por scope_closed=" << scope_closed
+                  << " owner_alive_before_proof=" << owner_alive_before_proof
+                  << " refused_without_por=" << refused_without_por << '\n';
+        return refused_without_por;
+    }
+    if (drift_cgroup_before_proof) {
+        const bool refused_without_por = cgroup_drifted && owner_alive_before_proof &&
+                                         success == nullptr && cancelled_refusal != nullptr &&
+                                         cancelled_refusal->error == privilege::Error::denied;
+        close_prepared_interactive_client(prepared);
+        std::cerr << "queued_por cgroup_drifted=" << cgroup_drifted
                   << " owner_alive_before_proof=" << owner_alive_before_proof
                   << " refused_without_por=" << refused_without_por << '\n';
         return refused_without_por;
@@ -1834,11 +1851,13 @@ released_controller_disconnect_closes_scope(const PreparedInteractiveClient &pre
     -> bool {
     if (interactive_case == InteractiveCase::queued_origin_proof ||
         interactive_case == InteractiveCase::queued_origin_proof_cancelled ||
-        interactive_case == InteractiveCase::queued_origin_proof_scope_closed) {
+        interactive_case == InteractiveCase::queued_origin_proof_scope_closed ||
+        interactive_case == InteractiveCase::queued_origin_proof_cgroup_drifted) {
         return queued_origin_proof_uses_original_owner(
             prepared, route, owner_control,
             interactive_case == InteractiveCase::queued_origin_proof_cancelled,
-            interactive_case == InteractiveCase::queued_origin_proof_scope_closed);
+            interactive_case == InteractiveCase::queued_origin_proof_scope_closed,
+            interactive_case == InteractiveCase::queued_origin_proof_cgroup_drifted);
     }
     if (interactive_case == InteractiveCase::held_wrong_operation) {
         return held_wrong_operation_is_refused(prepared);
@@ -2006,6 +2025,7 @@ struct QueuedOwnerPipes final {
     std::array<int, 2> pios_report{-1, -1};
     std::array<int, 2> pird_ready{-1, -1};
     std::array<int, 2> scope_closed{-1, -1};
+    std::array<int, 2> cgroup_drifted{-1, -1};
 };
 
 auto close_silent_slot_pipes(const SilentSlotPipes &pipes) -> void {
@@ -2033,6 +2053,8 @@ auto close_queued_owner_pipes(const QueuedOwnerPipes &pipes) -> void {
              pipes.pird_ready[1],
              pipes.scope_closed[0],
              pipes.scope_closed[1],
+             pipes.cgroup_drifted[0],
+             pipes.cgroup_drifted[1],
          }) {
         if (descriptor >= 0) {
             (void)::close(descriptor);
@@ -2056,7 +2078,8 @@ auto close_queued_owner_pipes(const QueuedOwnerPipes &pipes) -> void {
         ::pipe2(pipes.parent_release.data(), O_CLOEXEC) != 0 ||
         ::pipe2(pipes.pios_report.data(), O_CLOEXEC) != 0 ||
         ::pipe2(pipes.pird_ready.data(), O_CLOEXEC) != 0 ||
-        ::pipe2(pipes.scope_closed.data(), O_CLOEXEC) != 0) {
+        ::pipe2(pipes.scope_closed.data(), O_CLOEXEC) != 0 ||
+        ::pipe2(pipes.cgroup_drifted.data(), O_CLOEXEC) != 0) {
         close_queued_owner_pipes(pipes);
         return std::nullopt;
     }
@@ -2088,6 +2111,7 @@ auto terminate_child(const decltype(::getpid()) child) -> void {
         (void)::close(queued_owner_pipes->pios_report[0]);
         (void)::close(queued_owner_pipes->pird_ready[0]);
         (void)::close(queued_owner_pipes->scope_closed[1]);
+        (void)::close(queued_owner_pipes->cgroup_drifted[1]);
     }
     if (::setgid(wheel_group) != 0 || ::setuid(1000U) != 0) {
         _exit(125);
@@ -2103,6 +2127,8 @@ auto terminate_child(const decltype(::getpid()) child) -> void {
         .pios_report = queued_owner_pipes == nullptr ? -1 : queued_owner_pipes->pios_report[1],
         .pird_ready = queued_owner_pipes == nullptr ? -1 : queued_owner_pipes->pird_ready[1],
         .scope_closed = queued_owner_pipes == nullptr ? -1 : queued_owner_pipes->scope_closed[0],
+        .cgroup_drifted =
+            queued_owner_pipes == nullptr ? -1 : queued_owner_pipes->cgroup_drifted[0],
     };
     _exit(client_runs_interactive(route, interactive_case, pipes == nullptr ? nullptr : &control,
                                   queued_owner_pipes == nullptr ? nullptr : &queued_control)
@@ -2205,6 +2231,60 @@ auto terminate_child(const decltype(::getpid()) child) -> void {
         return request_from_file_name(view.substr(prefix.size()));
     }
     return std::nullopt;
+}
+
+[[nodiscard]] auto cgroup_drift_path(const privilege::RequestId &scope_id)
+    -> std::filesystem::path {
+    return std::filesystem::path{"/sys/fs/cgroup"} /
+           ("omarchy-privilege-lab-drift-" + request_hex(scope_id));
+}
+
+[[nodiscard]] auto move_owner_to_drift_cgroup(const QueuedOwnerObservation &owner,
+                                              const decltype(::getpid()) controller) -> bool {
+    const auto before_identity = observe_process_identity(owner.owner.pid);
+    const auto before_cgroup = cgroup_identity_for_pid(owner.owner.pid, true);
+    const auto controller_identity = observe_process_identity(controller);
+    const int owner_pidfd = static_cast<int>(::syscall(SYS_pidfd_open, owner.owner.pid, 0U));
+    const bool owner_alive = owner_pidfd >= 0 && pidfd_is_alive(owner_pidfd);
+    if (owner_pidfd >= 0) {
+        (void)::close(owner_pidfd);
+    }
+    const std::filesystem::path path = cgroup_drift_path(owner.scope_id);
+    std::error_code error;
+    const bool created = std::filesystem::create_directory(path, error) && !error;
+    const int procs =
+        created ? ::open((path / "cgroup.procs").c_str(), O_WRONLY | O_CLOEXEC | O_NOFOLLOW) : -1;
+    const std::string pid_text{std::to_string(owner.owner.pid) + "\n"};
+    const bool moved = procs >= 0 && ::write(procs, pid_text.data(), pid_text.size()) ==
+                                         static_cast<ssize_t>(pid_text.size());
+    if (procs >= 0) {
+        (void)::close(procs);
+    }
+    struct stat drift_metadata{};
+    const auto after_identity = moved ? observe_process_identity(owner.owner.pid)
+                                      : std::optional<privilege::ProcessIdentity>{};
+    const auto after_cgroup = moved ? cgroup_identity_for_pid(owner.owner.pid, false)
+                                    : std::optional<privilege::CgroupIdentity>{};
+    const auto after_scope =
+        moved ? scope_id_for_pid(owner.owner.pid) : std::optional<privilege::RequestId>{};
+    const auto current_controller =
+        moved ? observe_process_identity(controller) : std::optional<privilege::ProcessIdentity>{};
+    const bool drift_directory =
+        moved && ::stat(path.c_str(), &drift_metadata) == 0 && drift_metadata.st_ino != 0;
+    const bool drifted =
+        created && owner_alive && before_identity.has_value() && before_cgroup.has_value() &&
+        controller_identity.has_value() && moved && after_identity.has_value() &&
+        after_cgroup.has_value() && !after_scope.has_value() && current_controller.has_value() &&
+        same_process(*before_identity, owner.owner) && *before_cgroup == owner.cgroup &&
+        same_process(*controller_identity, owner.controller) &&
+        same_process(*current_controller, owner.controller) &&
+        same_process(*after_identity, owner.owner) && *after_cgroup != owner.cgroup &&
+        drift_directory &&
+        *after_cgroup == static_cast<privilege::CgroupIdentity>(drift_metadata.st_ino);
+    std::cerr << "queued_por root_cgroup_drifted=" << drifted
+              << " owner_alive_before_proof=" << owner_alive << " old_cgroup=" << owner.cgroup
+              << " new_cgroup=" << (after_cgroup.has_value() ? *after_cgroup : 0U) << '\n';
+    return drifted;
 }
 
 [[nodiscard]] auto read_queued_report(const int descriptor) -> std::optional<std::string> {
@@ -2394,6 +2474,14 @@ struct TreeSiblingState final {
                 return std::nullopt;
             }
         }
+        if (interactive_case == InteractiveCase::queued_origin_proof_cgroup_drifted &&
+            queued_owner_pipes != nullptr && queued_owner.has_value() &&
+            read_control_byte_now(queued_owner_pipes->pird_ready[0], 'R')) {
+            const bool drifted = move_owner_to_drift_cgroup(*queued_owner, child);
+            if (!drifted || !write_control_byte(queued_owner_pipes->cgroup_drifted[1], 'D')) {
+                return std::nullopt;
+            }
+        }
         if (interactive_case == InteractiveCase::queued_origin_proof &&
             queued_owner_pipes != nullptr && queued_owner.has_value() &&
             !queued_owner->pios_matches_owner) {
@@ -2427,7 +2515,8 @@ run_fair_interactive_client(privilege::BrokerStatusServer &server, const gid_t w
     const bool is_queued_por =
         interactive_case == InteractiveCase::queued_origin_proof ||
         interactive_case == InteractiveCase::queued_origin_proof_cancelled ||
-        interactive_case == InteractiveCase::queued_origin_proof_scope_closed;
+        interactive_case == InteractiveCase::queued_origin_proof_scope_closed ||
+        interactive_case == InteractiveCase::queued_origin_proof_cgroup_drifted;
     const auto queued_owner_pipes = is_queued_por
                                         ? open_queued_owner_pipes()
                                         : std::optional<QueuedOwnerPipes>{QueuedOwnerPipes{}};
@@ -2456,6 +2545,7 @@ run_fair_interactive_client(privilege::BrokerStatusServer &server, const gid_t w
         (void)::close(queued_owner_pipes->pios_report[1]);
         (void)::close(queued_owner_pipes->pird_ready[1]);
         (void)::close(queued_owner_pipes->scope_closed[0]);
+        (void)::close(queued_owner_pipes->cgroup_drifted[0]);
     }
     if (fills_fair_slots && !release_queued_critical_request(server, *pipes)) {
         terminate_child(child);
@@ -2471,6 +2561,7 @@ run_fair_interactive_client(privilege::BrokerStatusServer &server, const gid_t w
         (void)::close(queued_owner_pipes->pios_report[0]);
         (void)::close(queued_owner_pipes->pird_ready[0]);
         (void)::close(queued_owner_pipes->scope_closed[1]);
+        (void)::close(queued_owner_pipes->cgroup_drifted[1]);
     }
     return result;
 }
@@ -2566,7 +2657,8 @@ run_fair_interactive_client(privilege::BrokerStatusServer &server, const gid_t w
          durable_queued_submission_is_original(*child->queued_owner));
     const bool cancelled_submission_is_absent =
         (interactive_case != InteractiveCase::queued_origin_proof_cancelled &&
-         interactive_case != InteractiveCase::queued_origin_proof_scope_closed) ||
+         interactive_case != InteractiveCase::queued_origin_proof_scope_closed &&
+         interactive_case != InteractiveCase::queued_origin_proof_cgroup_drifted) ||
         (child->queued_owner.has_value() && durable_queued_submission_is_absent());
     std::cerr << "interactive_scope_server exchange served=" << child->served
               << " exited=" << exited_success << " status=" << child->information.si_status << '\n';
@@ -2639,6 +2731,8 @@ auto main(const int argc, char *const *const argv) -> int {
         real_fair_interactive_exchange(InteractiveCase::queued_origin_proof_cancelled);
     const bool queued_origin_proof_scope_closed =
         real_fair_interactive_exchange(InteractiveCase::queued_origin_proof_scope_closed);
+    const bool queued_origin_proof_cgroup_drifted =
+        real_fair_interactive_exchange(InteractiveCase::queued_origin_proof_cgroup_drifted);
     std::cerr << "interactive_scope_stage fair_pils_pila_pilr_exit42=" << exchange
               << " held_wrong_operation=" << wrong_operation
               << " held_mismatched_ack=" << mismatched_ack << " held_expiry=" << expiry
@@ -2646,7 +2740,8 @@ auto main(const int argc, char *const *const argv) -> int {
               << " tree=" << tree << " silent_slots=" << silent_slots
               << " queued_por=" << queued_origin_proof
               << " queued_por_cancelled=" << queued_origin_proof_cancelled
-              << " queued_por_scope_closed=" << queued_origin_proof_scope_closed << '\n';
+              << " queued_por_scope_closed=" << queued_origin_proof_scope_closed
+              << " queued_por_cgroup_drifted=" << queued_origin_proof_cgroup_drifted << '\n';
     const bool markers_written =
         write_marker("OMARCHY_PRIVILEGE_LAB "
                      "interactive_held_wrong_operation_refused passed\n") &&
@@ -2665,6 +2760,7 @@ auto main(const int argc, char *const *const argv) -> int {
                      "passed\n") &&
         write_marker("OMARCHY_PRIVILEGE_LAB queued_por_cancelled_owner_refused passed\n") &&
         write_marker("OMARCHY_PRIVILEGE_LAB queued_por_scope_closed_owner_refused passed\n") &&
+        write_marker("OMARCHY_PRIVILEGE_LAB queued_por_cgroup_drifted_owner_refused passed\n") &&
         write_marker("OMARCHY_PRIVILEGE_LAB interactive_kernel_peer passed\n") &&
         write_marker("OMARCHY_PRIVILEGE_LAB interactive_factory passed\n") &&
         write_marker("OMARCHY_PRIVILEGE_LAB "
@@ -2672,7 +2768,7 @@ auto main(const int argc, char *const *const argv) -> int {
     if (!exchange || !wrong_operation || !mismatched_ack || !expiry || !replayed_ack ||
         !disconnect || !tree || !silent_slots || !queued_origin_proof ||
         !queued_origin_proof_cancelled || !queued_origin_proof_scope_closed || !markers_written ||
-        !rewind_marker_channel()) {
+        !queued_origin_proof_cgroup_drifted || !rewind_marker_channel()) {
         return guest_unavailable;
     }
     return EXIT_SUCCESS;
