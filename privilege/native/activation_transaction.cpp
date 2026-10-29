@@ -1,15 +1,20 @@
 #include "activation_transaction.hpp"
+#include "current_policy_witness.hpp"
+#include "types.hpp"
 
 #include <array>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
+#include <expected>
 #include <fcntl.h>
 #include <filesystem>
 #include <string>
 #include <string_view>
 #include <sys/random.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
+#include <sys/types.h>
 #include <unistd.h>
 #include <utility>
 
@@ -121,7 +126,8 @@ class Descriptor final {
         return std::unexpected{Error::unavailable};
     }
     file.reset();
-    if (::renameat(directory, temporary->c_str(), directory, std::string{name}.c_str()) != 0) {
+    if (::syscall(SYS_renameat2, directory, temporary->c_str(), directory,
+                  std::string{name}.c_str(), 0U) != 0) {
         (void)::unlinkat(directory, temporary->c_str(), 0);
         return std::unexpected{Error::unavailable};
     }
@@ -131,7 +137,7 @@ class Descriptor final {
 
 [[nodiscard]] auto read_record(const int directory, const std::string_view name, const uid_t owner)
     -> Result<std::string> {
-    Descriptor file{
+    const Descriptor file{
         ::openat(directory, std::string{name}.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW)};
     struct stat metadata{};
     if (file.get() < 0 || ::fstat(file.get(), &metadata) != 0 || !S_ISREG(metadata.st_mode) ||
@@ -152,7 +158,7 @@ class Descriptor final {
         if (count == 0) {
             break;
         }
-        const std::size_t size = static_cast<std::size_t>(count);
+        const auto size = static_cast<std::size_t>(count);
         if (size > maximum_record_bytes - contents.size()) {
             return std::unexpected{Error::denied};
         }
@@ -245,8 +251,8 @@ auto LifecycleRecordTestAccess::write_transaction(const LifecycleRecordTestPaths
     if (!encoded.has_value() || paths.transaction.filename().empty()) {
         return std::unexpected{encoded.has_value() ? Error::invalid_input : encoded.error()};
     }
-    Descriptor directory{::open(paths.transaction.parent_path().c_str(),
-                                O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)};
+    const Descriptor directory{::open(paths.transaction.parent_path().c_str(),
+                                      O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)};
     if (directory.get() < 0) {
         return std::unexpected{Error::unavailable};
     }
@@ -258,8 +264,8 @@ auto LifecycleRecordTestAccess::read_transaction(const LifecycleRecordTestPaths 
     if (paths.transaction.filename().empty()) {
         return std::unexpected{Error::invalid_input};
     }
-    Descriptor directory{::open(paths.transaction.parent_path().c_str(),
-                                O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)};
+    const Descriptor directory{::open(paths.transaction.parent_path().c_str(),
+                                      O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)};
     if (directory.get() < 0) {
         return std::unexpected{Error::unavailable};
     }
