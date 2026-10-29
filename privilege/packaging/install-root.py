@@ -24,7 +24,7 @@ if TYPE_CHECKING:
 
 _ROOT: Final = Path("/var/lib/omarchy-privilege-staging")
 type RuntimeLifecycleOperation = Literal[
-    "reactivate", "maintenance", "disable", "rollback", "recover-to-disabled"
+    "reactivate", "maintenance", "disable", "rollback", "recover-to-disabled", "boot-guard"
 ]
 _RUNTIME_OPERATIONS: Final[Mapping[str, RuntimeLifecycleOperation]] = MappingProxyType(
     {
@@ -34,6 +34,7 @@ _RUNTIME_OPERATIONS: Final[Mapping[str, RuntimeLifecycleOperation]] = MappingPro
         "disable": "disable",
         "rollback": "rollback",
         "recover-to-disabled": "recover-to-disabled",
+        "boot-guard": "boot-guard",
     }
 )
 _LIFECYCLE: Final = tuple(_RUNTIME_OPERATIONS)

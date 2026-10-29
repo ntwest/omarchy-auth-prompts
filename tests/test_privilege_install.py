@@ -775,6 +775,7 @@ def test_activation_bundle_rejects_an_unpinned_selected_key_before_root_lifecycl
         "disable",
         "rollback",
         "recover-to-disabled",
+        "boot-guard",
     ],
 )
 def test_inactive_root_command_template_never_performs_a_lifecycle_action(
@@ -803,6 +804,7 @@ def test_inactive_root_command_template_never_performs_a_lifecycle_action(
         "reactivate",
         "rollback",
         "recover-to-disabled",
+        "boot-guard",
     ],
 )
 def test_uninstalled_root_command_refuses_lifecycle_execution(command: str) -> None:
@@ -878,6 +880,7 @@ def test_maintenance_hook_covers_reviewed_sources_and_aborts_on_failure() -> Non
         ("disable", "disable"),
         ("rollback", "rollback"),
         ("recover-to-disabled", "recover-to-disabled"),
+        ("boot-guard", "boot-guard"),
     ],
 )
 def test_installed_lifecycle_dispatch_is_fixed_and_argument_free(
