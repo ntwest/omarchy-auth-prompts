@@ -281,10 +281,9 @@ auto serve_saturated_listener(const std::filesystem::path &path, const int readi
     if (!saturated) {
         _exit(1);
     }
-    pollfd pending{.fd = stop_descriptor, .events = POLLIN, .revents = 0};
-    (void)::poll(&pending, 1U, static_cast<int>(fixture_timeout.count()));
+    const bool stopped = waits_for_parent_stop(stop_descriptor);
     (void)::close(stop_descriptor);
-    _exit(0);
+    _exit(stopped ? 0 : 1);
 }
 
 [[nodiscard]] auto wait_for_child(const int child) -> bool {
