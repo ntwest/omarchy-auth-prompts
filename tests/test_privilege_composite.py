@@ -152,6 +152,21 @@ def test_composite_snapshot_rejects_current_source_drift(tmp_path: Path) -> None
         validate_suite_snapshot(repo, spec)
 
 
+def test_composite_helper_pins_match_the_reviewed_lock() -> None:
+    repository = Path(__file__).resolve().parent.parent
+    lock = json.loads((repository / "privilege/lab/reviewed-artifacts.lock.json").read_text())
+    artifacts: dict[str, str] = lock["artifacts"]
+    lab.validate_proof_helper_pins(artifacts)
+    for path in (
+        ".privilege-build/crypto/review24-production/privilege-verify",
+        ".privilege-build/crypto/review24-production/privilege-broker-sign",
+        ".privilege-build/crypto/review24-proof/privilege-sign",
+    ):
+        changed = {**artifacts, path: "0" * 64}
+        with pytest.raises(ValidationError, match="proof helper differs"):
+            lab.validate_proof_helper_pins(changed)
+
+
 def test_reviewed_lock_rejects_self_consistent_ignored_binary_substitution(tmp_path: Path) -> None:
     """Regenerating all local proof files cannot rebase a reviewed binary digest."""
     repo, spec, report_path, source_manifest, seed = _proof_fixture(tmp_path)
@@ -733,7 +748,7 @@ def test_crypto_stage_mapping_binds_every_current_source_copy(tmp_path: Path) ->
     assert rejected.returncode != 0
 
 
-def test_crypto_relay_accepts_exact_ten_markers_including_sic(tmp_path: Path) -> None:
+def test_crypto_relay_accepts_exact_eleven_markers_including_sic_and_src(tmp_path: Path) -> None:
     repository = Path(__file__).resolve().parent.parent
     guest = (repository / "privilege/lab/guest-run.sh").read_text()
     functions = tmp_path / "guest-functions.sh"
@@ -756,6 +771,7 @@ def test_crypto_relay_accepts_exact_ten_markers_including_sic(tmp_path: Path) ->
             "only_up_and_uv_together_accepted", "invalid_shortened_utf8_before_pin",
             "enrolled_sk_application_verified", "modified_bound_invocation_refused",
             "broker_role_and_purpose_separated", "seat_inbox_controller_software_key_vectors",
+            "seat_output_role_software_key_vectors",
             "proof_provider_manifest_accepted", "production_builtin_provider_is_internal",
             "production_manifest_rejects_proof_provider", "verifier_never_opens_authenticator",
         ]),

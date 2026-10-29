@@ -1817,6 +1817,7 @@ crypto_relay_assertions() {
         only_up_and_uv_together_accepted invalid_shortened_utf8_before_pin
         enrolled_sk_application_verified modified_bound_invocation_refused
         broker_role_and_purpose_separated seat_inbox_controller_software_key_vectors
+        seat_output_role_software_key_vectors
         proof_provider_manifest_accepted
         production_builtin_provider_is_internal
         production_manifest_rejects_proof_provider verifier_never_opens_authenticator

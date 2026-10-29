@@ -117,16 +117,16 @@ def _payload_path(role: str, source_path: str) -> str:
     return _ROOT_PAYLOADS[role]
 
 
-def test_inactive_staging_pins_review23_production_helpers() -> None:
+def test_inactive_staging_pins_review24_production_helpers() -> None:
     """Inactive staging uses the current reviewed production helper pair."""
     assert privilege_install.reviewed_inactive_artifact_pins() == {
         "helper_verify": privilege_install.ArtifactPin(
             path="helpers/privilege-verify",
-            sha256="fe93fcf708217c75203db97b0d97aec9eba0a07999c9a6c60fd02784d8e35093",
+            sha256="34e79b6cc498e51eb28bd888ae5e9711b96ddc6cf98d901eb9617935f40a3b77",
         ),
         "helper_manifest": privilege_install.ArtifactPin(
             path="helpers/manifest.json",
-            sha256="7a6361d09cb69864ebfbb085d41e2a12ebfb51c36de961a2b71463ca184fe1a8",
+            sha256="53836090e85e0d60e8b3ba14501c0fe4273dd37d1dc18ca12c82627051e6e416",
         ),
     }
 
