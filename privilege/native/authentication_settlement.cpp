@@ -1,4 +1,5 @@
 #include "authentication_settlement.hpp"
+#include "lifecycle_lock.hpp"
 #include "types.hpp"
 
 #include <algorithm>
@@ -24,12 +25,15 @@
 #include <system_error>
 #include <unistd.h>
 #include <utility>
+#include <vector>
 
 namespace omarchy::privilege {
 namespace {
 
 constexpr char state_directory[]{"/var/lib/omarchy-privilege"};
 constexpr char ledger_name[]{"authentication-settlement-v1"};
+constexpr char initialized_name[]{".initialized-v1"};
+constexpr std::string_view initialized_contents{"version=1\n"};
 constexpr std::size_t maximum_record_bytes{1'024U};
 constexpr mode_t ledger_mode{0700U};
 constexpr mode_t record_mode{0600U};
@@ -403,6 +407,37 @@ struct Record final {
     return {};
 }
 
+[[nodiscard]] auto initialized_marker_is_valid(const int directory) -> Result<void> {
+    Descriptor marker{::openat(directory, initialized_name, O_RDONLY | O_CLOEXEC | O_NOFOLLOW)};
+    struct stat metadata{};
+    if (marker.get() < 0 || ::fstat(marker.get(), &metadata) != 0 || !S_ISREG(metadata.st_mode) ||
+        metadata.st_uid != 0U || metadata.st_nlink != 1 ||
+        (metadata.st_mode & 07777U) != record_mode ||
+        metadata.st_size != static_cast<off_t>(initialized_contents.size())) {
+        return std::unexpected{Error::denied};
+    }
+    std::array<char, initialized_contents.size()> contents{};
+    const ssize_t read = ::read(marker.get(), contents.data(), contents.size());
+    return read == static_cast<ssize_t>(contents.size()) &&
+                   std::string_view{contents.data(), contents.size()} == initialized_contents
+               ? Result<void>{}
+               : Result<void>{std::unexpected{Error::denied}};
+}
+
+[[nodiscard]] auto write_initialized_marker(const int directory) -> Result<void> {
+    Descriptor marker{::openat(directory, initialized_name,
+                               O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, record_mode)};
+    if (marker.get() < 0) {
+        return std::unexpected{errno == EEXIST ? Error::denied : Error::unavailable};
+    }
+    const auto written = write_all(marker.get(), initialized_contents);
+    if (!written.has_value() || ::fsync(marker.get()) != 0 || ::fsync(directory) != 0) {
+        return std::unexpected{written.has_value() ? Error::unknown_execution_outcome
+                                                   : written.error()};
+    }
+    return {};
+}
+
 [[nodiscard]] auto write_record(const int directory, const Record &record, const bool replace)
     -> Result<void> {
     const auto encoded = encode(record);
@@ -495,7 +530,7 @@ struct Record final {
                               : Result<std::size_t>{std::unexpected{Error::unavailable}};
         }
         const std::string_view name{entry->d_name};
-        if (name == "." || name == ".." || name == ".nobackup") {
+        if (name == "." || name == ".." || name == ".nobackup" || name == initialized_name) {
             continue;
         }
         const auto id = decode_hex_id(name);
@@ -511,6 +546,104 @@ struct Record final {
         }
         ++settled;
     }
+}
+
+[[nodiscard]] auto validate_existing_records(const int directory) -> Result<void> {
+    Descriptor copy{::openat(directory, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)};
+    if (copy.get() < 0) {
+        return std::unexpected{Error::unavailable};
+    }
+    DIR *const raw = ::fdopendir(copy.release());
+    if (raw == nullptr) {
+        return std::unexpected{Error::unavailable};
+    }
+    class Directory final {
+      public:
+        explicit Directory(DIR *value) noexcept : value_{value} {}
+        ~Directory() { static_cast<void>(::closedir(value_)); }
+        Directory(const Directory &) = delete;
+        auto operator=(const Directory &) -> Directory & = delete;
+
+      private:
+        DIR *value_;
+    } const opened{raw};
+    for (;;) {
+        errno = 0;
+        dirent *const entry = ::readdir(raw);
+        if (entry == nullptr) {
+            return errno == 0 ? Result<void>{} : Result<void>{std::unexpected{Error::unavailable}};
+        }
+        const std::string_view name{entry->d_name};
+        if (name == "." || name == ".." || name == ".nobackup" || name == initialized_name) {
+            continue;
+        }
+        const auto id = decode_hex_id(name);
+        if (!id.has_value() || !read_record(directory, *id).has_value()) {
+            return std::unexpected{Error::denied};
+        }
+    }
+}
+
+[[nodiscard]] auto retire_historical_records(const int directory, const BootIdentity &boot,
+                                             const PolicyGeneration profile_epoch,
+                                             const PolicyGeneration policy_generation)
+    -> Result<std::size_t> {
+    if (boot.value.size() != 32U || profile_epoch == 0U || policy_generation == 0U) {
+        return std::unexpected{Error::invalid_input};
+    }
+    Descriptor copy{::openat(directory, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)};
+    if (copy.get() < 0) {
+        return std::unexpected{Error::unavailable};
+    }
+    DIR *const raw = ::fdopendir(copy.release());
+    if (raw == nullptr) {
+        return std::unexpected{Error::unavailable};
+    }
+    class Directory final {
+      public:
+        explicit Directory(DIR *value) noexcept : value_{value} {}
+        ~Directory() { static_cast<void>(::closedir(value_)); }
+        Directory(const Directory &) = delete;
+        auto operator=(const Directory &) -> Directory & = delete;
+
+      private:
+        DIR *value_;
+    } const opened{raw};
+    std::vector<std::string> retired;
+    for (;;) {
+        errno = 0;
+        dirent *const entry = ::readdir(raw);
+        if (entry == nullptr) {
+            if (errno != 0) {
+                return std::unexpected{Error::unavailable};
+            }
+            break;
+        }
+        const std::string_view name{entry->d_name};
+        if (name == "." || name == ".." || name == ".nobackup" || name == initialized_name) {
+            continue;
+        }
+        const auto id = decode_hex_id(name);
+        const auto record = id.has_value() ? read_record(directory, *id)
+                                           : Result<Record>{std::unexpected{Error::denied}};
+        if (!record.has_value() || record->state != AuthenticationSettlementState::settled) {
+            return std::unexpected{Error::denied};
+        }
+        if (record->evidence.boot.value != boot.value ||
+            record->evidence.profile_epoch != profile_epoch ||
+            record->evidence.policy_generation != policy_generation) {
+            retired.emplace_back(name);
+        }
+    }
+    for (const std::string &name : retired) {
+        if (::unlinkat(directory, name.c_str(), 0) != 0) {
+            return std::unexpected{Error::unknown_execution_outcome};
+        }
+    }
+    if (!retired.empty() && ::fsync(directory) != 0) {
+        return std::unexpected{Error::unknown_execution_outcome};
+    }
+    return retired.size();
 }
 
 [[nodiscard]] auto transition(const int directory, const RequestId &request_id,
@@ -530,14 +663,30 @@ auto AuthenticationSettlementLedger::initialize_root_owned() -> Result<void> {
     if (!parent.has_value()) {
         return std::unexpected{parent.error()};
     }
-    if (::mkdirat(parent->get(), ledger_name, ledger_mode) != 0 && errno != EEXIST) {
+    const bool created = ::mkdirat(parent->get(), ledger_name, ledger_mode) == 0;
+    if (!created && errno != EEXIST) {
         return std::unexpected{Error::unavailable};
     }
     if (::fsync(parent->get()) != 0) {
         return std::unexpected{Error::unknown_execution_outcome};
     }
     const auto ledger = checked_ledger_directory(parent->get(), false);
-    return ledger.has_value() ? Result<void>{} : Result<void>{std::unexpected{ledger.error()}};
+    if (!ledger.has_value()) {
+        return std::unexpected{ledger.error()};
+    }
+    const auto lock = acquire_ledger_lock(ledger->get(), LOCK_EX);
+    if (!lock.has_value()) {
+        return std::unexpected{lock.error()};
+    }
+    if (created) {
+        const auto marker = write_initialized_marker(ledger->get());
+        if (!marker.has_value()) {
+            return std::unexpected{marker.error()};
+        }
+    }
+    const auto marker = initialized_marker_is_valid(ledger->get());
+    return marker.has_value() ? validate_existing_records(ledger->get())
+                              : Result<void>{std::unexpected{marker.error()}};
 }
 
 auto AuthenticationSettlementLedger::write_prepared(
@@ -549,8 +698,12 @@ auto AuthenticationSettlementLedger::write_prepared(
         return std::unexpected{ledger.error()};
     }
     const auto lock = acquire_ledger_lock(ledger->get(), LOCK_EX);
-    return lock.has_value() ? write_record(ledger->get(), Record{.evidence = evidence}, false)
-                            : Result<void>{std::unexpected{lock.error()}};
+    if (!lock.has_value()) {
+        return std::unexpected{lock.error()};
+    }
+    const auto marker = initialized_marker_is_valid(ledger->get());
+    return marker.has_value() ? write_record(ledger->get(), Record{.evidence = evidence}, false)
+                              : Result<void>{std::unexpected{marker.error()}};
 }
 
 auto AuthenticationSettlementLedger::transition(const RequestId &request_id,
@@ -565,6 +718,9 @@ auto AuthenticationSettlementLedger::transition(const RequestId &request_id,
     const auto lock = acquire_ledger_lock(ledger->get(), LOCK_EX);
     if (!lock.has_value()) {
         return std::unexpected{lock.error()};
+    }
+    if (!initialized_marker_is_valid(ledger->get()).has_value()) {
+        return std::unexpected{Error::denied};
     }
     if (state == AuthenticationSettlementState::authenticating) {
         return ::omarchy::privilege::transition(ledger->get(), request_id,
@@ -588,9 +744,33 @@ auto AuthenticationSettlementLedger::verify_settled(const BootIdentity &boot,
         return std::unexpected{ledger.error()};
     }
     const auto lock = acquire_ledger_lock(ledger->get(), LOCK_SH);
-    return lock.has_value()
-               ? ::omarchy::privilege::scan(ledger->get(), boot, profile_epoch, policy_generation)
-               : Result<std::size_t>{std::unexpected{lock.error()}};
+    if (!lock.has_value()) {
+        return std::unexpected{lock.error()};
+    }
+    if (!initialized_marker_is_valid(ledger->get()).has_value()) {
+        return std::unexpected{Error::denied};
+    }
+    return ::omarchy::privilege::scan(ledger->get(), boot, profile_epoch, policy_generation);
+}
+
+auto AuthenticationSettlementLedger::retire_historical_settled(
+    const LifecycleWriteLock &lifecycle_lock, const BootIdentity &boot,
+    const PolicyGeneration profile_epoch, const PolicyGeneration policy_generation)
+    -> Result<std::size_t> {
+    if (!lifecycle_lock.valid()) {
+        return std::unexpected{Error::denied};
+    }
+    const auto parent = root_owned_directory();
+    const auto ledger = parent.has_value() ? checked_ledger_directory(parent->get(), false)
+                                           : Result<Descriptor>{std::unexpected{parent.error()}};
+    if (!ledger.has_value()) {
+        return std::unexpected{ledger.error()};
+    }
+    const auto lock = acquire_ledger_lock(ledger->get(), LOCK_EX);
+    if (!lock.has_value() || !initialized_marker_is_valid(ledger->get()).has_value()) {
+        return std::unexpected{Error::denied};
+    }
+    return retire_historical_records(ledger->get(), boot, profile_epoch, policy_generation);
 }
 
 #ifdef OMARCHY_PRIVILEGE_AUTHENTICATION_SETTLEMENT_TEST_HARNESS
@@ -659,6 +839,20 @@ auto AuthenticationSettlementTestAccess::scan(const AuthenticationSettlementTest
     return lock.has_value() ? ::omarchy::privilege::scan(directory->get(), boot, profile_epoch,
                                                          policy_generation)
                             : Result<std::size_t>{std::unexpected{lock.error()}};
+}
+
+auto AuthenticationSettlementTestAccess::retire_historical_settled(
+    const AuthenticationSettlementTestPaths &paths, const BootIdentity &boot,
+    const PolicyGeneration profile_epoch, const PolicyGeneration policy_generation)
+    -> Result<std::size_t> {
+    const auto directory = checked_test_directory(paths.directory);
+    if (!directory.has_value()) {
+        return std::unexpected{directory.error()};
+    }
+    const auto lock = acquire_ledger_lock(directory->get(), LOCK_EX);
+    return lock.has_value()
+               ? retire_historical_records(directory->get(), boot, profile_epoch, policy_generation)
+               : Result<std::size_t>{std::unexpected{lock.error()}};
 }
 #endif
 

@@ -23,6 +23,15 @@ target_include_directories(omarchy_privilege_types INTERFACE "${CMAKE_CURRENT_SO
 target_compile_features(omarchy_privilege_types INTERFACE cxx_std_23)
 set_target_properties(omarchy_privilege_types PROPERTIES CXX_EXTENSIONS OFF)
 
+add_library(omarchy_privilege_lifecycle_lock
+    "${CMAKE_CURRENT_SOURCE_DIR}/lifecycle_lock.cpp"
+)
+add_library(omarchy::privilege_lifecycle_lock ALIAS omarchy_privilege_lifecycle_lock)
+target_link_libraries(omarchy_privilege_lifecycle_lock PUBLIC omarchy::privilege_types)
+target_include_directories(omarchy_privilege_lifecycle_lock PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
+target_compile_features(omarchy_privilege_lifecycle_lock PUBLIC cxx_std_23)
+set_target_properties(omarchy_privilege_lifecycle_lock PROPERTIES CXX_EXTENSIONS OFF)
+
 add_library(omarchy_privilege_policy
     "${CMAKE_CURRENT_SOURCE_DIR}/authority_instance.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/policy_image.cpp"
@@ -105,11 +114,15 @@ add_library(omarchy_privilege_authentication_settlement
 )
 add_library(omarchy::privilege_authentication_settlement ALIAS
     omarchy_privilege_authentication_settlement)
-target_link_libraries(omarchy_privilege_authentication_settlement PUBLIC omarchy::privilege_types)
+target_link_libraries(omarchy_privilege_authentication_settlement PUBLIC omarchy::privilege_types
+    omarchy::privilege_lifecycle_lock)
 target_include_directories(omarchy_privilege_authentication_settlement PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}")
 target_compile_features(omarchy_privilege_authentication_settlement PUBLIC cxx_std_23)
 set_target_properties(omarchy_privilege_authentication_settlement PROPERTIES CXX_EXTENSIONS OFF)
+
+target_link_libraries(omarchy_privilege_policy PUBLIC omarchy::privilege_lifecycle_lock
+    omarchy::privilege_authentication_settlement)
 
 if(BUILD_TESTING)
     add_library(omarchy_privilege_authentication_settlement_test_harness
@@ -118,12 +131,14 @@ if(BUILD_TESTING)
     target_compile_definitions(omarchy_privilege_authentication_settlement_test_harness PUBLIC
         OMARCHY_PRIVILEGE_AUTHENTICATION_SETTLEMENT_TEST_HARNESS=1)
     target_link_libraries(omarchy_privilege_authentication_settlement_test_harness PUBLIC
-        omarchy::privilege_types)
+        omarchy::privilege_types omarchy::privilege_lifecycle_lock)
     target_include_directories(omarchy_privilege_authentication_settlement_test_harness PUBLIC
         "${CMAKE_CURRENT_SOURCE_DIR}")
     target_compile_features(omarchy_privilege_authentication_settlement_test_harness PUBLIC cxx_std_23)
     set_target_properties(omarchy_privilege_authentication_settlement_test_harness PROPERTIES
         CXX_EXTENSIONS OFF)
+    target_link_libraries(omarchy_privilege_policy_image_test_harness PUBLIC
+        omarchy::privilege_lifecycle_lock omarchy_privilege_authentication_settlement_test_harness)
 endif()
 
 add_library(omarchy_privilege_seat_activation_gate
@@ -579,7 +594,7 @@ add_library(omarchy_privilege_lifecycle_records
 )
 add_library(omarchy::privilege_lifecycle_records ALIAS omarchy_privilege_lifecycle_records)
 target_link_libraries(omarchy_privilege_lifecycle_records PUBLIC omarchy::privilege_broker
-    omarchy::privilege_policy omarchy::privilege_closed_status_client)
+    omarchy::privilege_policy omarchy::privilege_closed_status_client omarchy::privilege_lifecycle_lock)
 target_include_directories(omarchy_privilege_lifecycle_records PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
 target_compile_features(omarchy_privilege_lifecycle_records PUBLIC cxx_std_23)
 set_target_properties(omarchy_privilege_lifecycle_records PROPERTIES CXX_EXTENSIONS OFF)
@@ -642,6 +657,7 @@ target_link_libraries(omarchy_privilege_broker_server PUBLIC omarchy::privilege_
     omarchy::privilege_maintenance_wire omarchy::privilege_closed_status_wire
     omarchy::privilege_admission_handoff_wire
     omarchy::privilege_lifecycle_records
+    omarchy::privilege_authentication_settlement
     omarchy::privilege_interactive_command_wire
     omarchy::privilege_scope omarchy::privilege_status_runtime omarchy::privilege_status_wire
     omarchy::privilege_requester_origin_proof omarchy::privilege_requester_proof_wire
@@ -667,7 +683,8 @@ if(BUILD_TESTING)
     target_link_libraries(omarchy_privilege_broker_server_test_harness PUBLIC
         omarchy::privilege_broker_wire omarchy::privilege_maintenance_wire
         omarchy::privilege_closed_status_wire omarchy::privilege_admission_handoff_wire
-        omarchy::privilege_lifecycle_records omarchy::privilege_interactive_command_wire omarchy::privilege_scope omarchy::privilege_status_runtime
+        omarchy::privilege_lifecycle_records omarchy::privilege_authentication_settlement
+        omarchy::privilege_interactive_command_wire omarchy::privilege_scope omarchy::privilege_status_runtime
         omarchy::privilege_status_wire omarchy::privilege_requester_origin_proof
         omarchy::privilege_requester_proof_wire omarchy::privilege_requester_status_proof
         omarchy::privilege_requester_status_proof_wire omarchy::privilege_status_helper_crypto
@@ -1580,7 +1597,7 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
             -Wcast-align
         )
     endforeach()
-    foreach(target omarchy_privilege_authentication_settlement
+    foreach(target omarchy_privilege_lifecycle_lock omarchy_privilege_authentication_settlement
                    omarchy_privilege_authentication_settlement_test_harness
                    omarchy_privilege_seat_activation_gate
                    omarchy_privilege_seat_activation_gate_test_harness
@@ -1648,7 +1665,7 @@ if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
 >>>>>>> 48baca6 (feat: gate seat activation on durable acknowledgement)
         target_compile_options(${target} PRIVATE -Wimplicit-fallthrough)
     endforeach()
-    foreach(target omarchy_privilege_authentication_settlement
+    foreach(target omarchy_privilege_lifecycle_lock omarchy_privilege_authentication_settlement
                    omarchy_privilege_authentication_settlement_test_harness
                    omarchy_privilege_seat_activation_gate
                    omarchy_privilege_seat_activation_gate_test_harness

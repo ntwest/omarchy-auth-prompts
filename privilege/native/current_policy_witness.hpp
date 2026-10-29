@@ -1,6 +1,6 @@
 #pragma once
 
-#include "types.hpp"
+#include "lifecycle_lock.hpp"
 
 #include <filesystem>
 #include <string>
@@ -10,24 +10,6 @@ namespace omarchy::privilege {
 
 class PreparedAuthorityInstance;
 class RootPolicy;
-
-class LifecycleWriteLock final {
-  public:
-    LifecycleWriteLock(const LifecycleWriteLock &) = delete;
-    auto operator=(const LifecycleWriteLock &) -> LifecycleWriteLock & = delete;
-    LifecycleWriteLock(LifecycleWriteLock &&other) noexcept;
-    auto operator=(LifecycleWriteLock &&other) noexcept -> LifecycleWriteLock &;
-    ~LifecycleWriteLock();
-
-    [[nodiscard]] auto valid() const noexcept -> bool;
-
-  private:
-    explicit LifecycleWriteLock(int descriptor) noexcept;
-
-    int descriptor_{-1};
-
-    friend auto acquire_lifecycle_write_lock() -> Result<LifecycleWriteLock>;
-};
 
 struct CurrentPolicyWitness final {
     ProfileId profile;
@@ -53,7 +35,12 @@ struct CurrentPolicyWitness final {
     -> Result<CurrentPolicyWitness>;
 [[nodiscard]] auto read_published_current_policy_witness_with_lock(const LifecycleWriteLock &lock)
     -> Result<CurrentPolicyWitness>;
-[[nodiscard]] auto acquire_lifecycle_write_lock() -> Result<LifecycleWriteLock>;
+// Revalidates the published closed-runtime witness against fresh enabled-only authority, root
+// policy, enrollment, boot, and epoch evidence while the caller retains the lifecycle write lock.
+// It returns no active capability and never opens admission.
+[[nodiscard]] auto
+verify_published_witness_for_active_handoff_with_lock(const LifecycleWriteLock &lock)
+    -> Result<CurrentPolicyWitness>;
 [[nodiscard]] auto current_policy_witnesses_match(const CurrentPolicyWitness &left,
                                                   const CurrentPolicyWitness &right) -> bool;
 // Publishes the captured witness at its fixed root-owned path. It does not admit requests.

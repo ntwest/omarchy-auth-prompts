@@ -200,6 +200,8 @@ readonly activation_transaction="${source_dir}/activation_transaction.cpp"
 readonly activation_transaction_begin_test="${repository_dir}/tests/native/privilege/activation_transaction_begin_test.cpp"
 readonly current_policy_witness_header="${source_dir}/current_policy_witness.hpp"
 readonly current_policy_witness="${source_dir}/current_policy_witness.cpp"
+readonly lifecycle_lock_header="${source_dir}/lifecycle_lock.hpp"
+readonly lifecycle_lock="${source_dir}/lifecycle_lock.cpp"
 readonly lifecycle_records_test="${repository_dir}/tests/native/privilege/lifecycle_records_test.cpp"
 readonly interactive_launch_wire_header="${source_dir}/interactive_launch_wire.hpp"
 readonly interactive_launch_wire="${source_dir}/interactive_launch_wire.cpp"
@@ -299,7 +301,7 @@ run_format() {
         "${closed_status_wire_header}" "${closed_status_wire}" "${closed_status_wire_test}" \
         "${closed_status_client_header}" "${closed_status_client}" "${closed_status_client_test}" \
         "${activation_transaction_header}" "${activation_transaction}" \
-        "${activation_transaction_begin_test}" "${current_policy_witness_header}" "${current_policy_witness}" "${lifecycle_records_test}" \
+        "${activation_transaction_begin_test}" "${current_policy_witness_header}" "${current_policy_witness}" "${lifecycle_lock_header}" "${lifecycle_lock}" "${lifecycle_records_test}" \
         "${interactive_launch_wire_header}" "${interactive_launch_wire}" "${interactive_launch_wire_test}" \
         "${interactive_exit_header}" "${interactive_exit}" "${interactive_exit_test}" \
         "${seat_inbox_controller_header}" "${seat_inbox_controller}" \
@@ -369,7 +371,7 @@ run_lint() {
         "${admission_handoff_wire}" "${admission_handoff_main}" "${admission_handoff_wire_test}" \
         "${closed_status_wire}" "${closed_status_wire_test}" \
         "${closed_status_client}" "${closed_status_client_test}" \
-        "${activation_transaction}" "${activation_transaction_begin_test}" "${current_policy_witness}" "${lifecycle_records_test}" \
+        "${activation_transaction}" "${activation_transaction_begin_test}" "${current_policy_witness}" "${lifecycle_lock}" "${lifecycle_records_test}" \
         "${interactive_launch_wire}" "${interactive_launch_wire_test}" \
         "${interactive_exit}" "${interactive_exit_test}" "${interactive_broker_factory_test}" \
         "${seat_inbox_controller}" "${seat_controller_role}" "${seat_controller_role_test}" \

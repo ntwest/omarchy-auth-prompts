@@ -271,6 +271,37 @@ class Descriptor final {
     const auto final_settled = privilege::AuthenticationSettlementTestAccess::transition(
         paths, privilege::RequestId{.value = {std::byte{5}}},
         privilege::AuthenticationSettlementState::settled);
+    auto historical = record;
+    historical.request_id.value.fill(std::byte{6});
+    historical.boot.value.assign(32U, std::byte{9});
+    const auto historical_prepared =
+        privilege::AuthenticationSettlementTestAccess::write_prepared(paths, historical);
+    const auto historical_authenticating =
+        privilege::AuthenticationSettlementTestAccess::transition(
+            paths, historical.request_id, privilege::AuthenticationSettlementState::authenticating);
+    const auto historical_settled = privilege::AuthenticationSettlementTestAccess::transition(
+        paths, historical.request_id, privilege::AuthenticationSettlementState::settled);
+    auto unresolved_historical = historical;
+    unresolved_historical.request_id.value.fill(std::byte{7});
+    const auto unresolved_historical_prepared =
+        privilege::AuthenticationSettlementTestAccess::write_prepared(paths, unresolved_historical);
+    const auto blocked_retirement =
+        privilege::AuthenticationSettlementTestAccess::retire_historical_settled(
+            paths, record.boot, record.profile_epoch, record.policy_generation);
+    const auto preserved_historical =
+        privilege::AuthenticationSettlementTestAccess::read_evidence(paths, historical.request_id);
+    const auto unresolved_historical_authenticating =
+        privilege::AuthenticationSettlementTestAccess::transition(
+            paths, unresolved_historical.request_id,
+            privilege::AuthenticationSettlementState::authenticating);
+    const auto unresolved_historical_settled =
+        privilege::AuthenticationSettlementTestAccess::transition(
+            paths, unresolved_historical.request_id,
+            privilege::AuthenticationSettlementState::settled);
+    const auto retired = privilege::AuthenticationSettlementTestAccess::retire_historical_settled(
+        paths, record.boot, record.profile_epoch, record.policy_generation);
+    const auto current_history = privilege::AuthenticationSettlementTestAccess::scan(
+        paths, record.boot, record.profile_epoch, record.policy_generation);
     const auto mismatched = privilege::AuthenticationSettlementTestAccess::scan(
         paths, record.boot, record.profile_epoch + 1U, record.policy_generation);
     const bool made_unsafe = ::chmod(directory.c_str(), 0755U) == 0;
@@ -288,6 +319,16 @@ class Descriptor final {
            check(!unresolved.has_value(), "unsettled record refuses handoff") &&
            check(second_settled.has_value() && final_settled.has_value(),
                  "second record reaches terminal authentication state") &&
+           check(historical_prepared.has_value() && historical_authenticating.has_value() &&
+                     historical_settled.has_value() && unresolved_historical_prepared.has_value(),
+                 "old-boot records are durable before retirement") &&
+           check(!blocked_retirement.has_value() && preserved_historical.has_value() &&
+                     same_evidence(*preserved_historical, historical),
+                 "unresolved history blocks retirement without partial deletion") &&
+           check(unresolved_historical_authenticating.has_value() &&
+                     unresolved_historical_settled.has_value() && retired.has_value() &&
+                     *retired == 2U && current_history.has_value() && *current_history == 2U,
+                 "fully settled old boot retires after complete validation") &&
            check(!mismatched.has_value(), "generation drift refuses handoff") &&
            check(made_unsafe && !unsafe.has_value() && restored_mode,
                  "unsafe ledger directory refuses handoff") &&

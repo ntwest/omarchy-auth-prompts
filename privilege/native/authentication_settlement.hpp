@@ -7,6 +7,8 @@
 
 namespace omarchy::privilege {
 
+class LifecycleWriteLock;
+
 enum class AuthenticationSettlementState {
     prepared,
     authenticating,
@@ -46,6 +48,12 @@ class AuthenticationSettlementLedger final {
                                              PolicyGeneration profile_epoch,
                                              PolicyGeneration policy_generation)
         -> Result<std::size_t>;
+    // An explicit lifecycle transition may retire only records that are already terminal and
+    // bind an older boot or generation. It validates the whole ledger before deleting anything.
+    [[nodiscard]] static auto
+    retire_historical_settled(const LifecycleWriteLock &lifecycle_lock, const BootIdentity &boot,
+                              PolicyGeneration profile_epoch, PolicyGeneration policy_generation)
+        -> Result<std::size_t>;
 };
 
 #ifdef OMARCHY_PRIVILEGE_AUTHENTICATION_SETTLEMENT_TEST_HARNESS
@@ -67,6 +75,10 @@ class AuthenticationSettlementTestAccess final {
     [[nodiscard]] static auto scan(const AuthenticationSettlementTestPaths &paths,
                                    const BootIdentity &boot, PolicyGeneration profile_epoch,
                                    PolicyGeneration policy_generation) -> Result<std::size_t>;
+    [[nodiscard]] static auto
+    retire_historical_settled(const AuthenticationSettlementTestPaths &paths,
+                              const BootIdentity &boot, PolicyGeneration profile_epoch,
+                              PolicyGeneration policy_generation) -> Result<std::size_t>;
 };
 #endif
 

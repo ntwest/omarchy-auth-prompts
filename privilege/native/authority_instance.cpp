@@ -1,4 +1,6 @@
 #include "authority_instance.hpp"
+#include "authentication_settlement.hpp"
+#include "lifecycle_lock.hpp"
 #include "policy_image.hpp"
 #include "types.hpp"
 
@@ -990,6 +992,18 @@ auto prepare_profile(const ProfileManifest &manifest) -> Result<PreparedAuthorit
         image->verity_digest != recaptured->verity_digest) {
         report_stage("prepare_image_measurement");
         return std::unexpected{Error::denied};
+    }
+    // This lock serializes prepared-state creation with witness publication and handoff.  The
+    // nested ledger lock is narrower and is always acquired after this lifecycle lock.
+    const auto lifecycle_lock = acquire_lifecycle_write_lock();
+    if (!lifecycle_lock.has_value()) {
+        report_stage("prepare_lifecycle_lock");
+        return std::unexpected{lifecycle_lock.error()};
+    }
+    const auto initialized = AuthenticationSettlementLedger::initialize_root_owned();
+    if (!initialized.has_value()) {
+        report_stage("prepare_authentication_ledger");
+        return std::unexpected{initialized.error()};
     }
     auto transition = run_transition("prepare", &*recaptured);
     if (!transition.has_value()) {
