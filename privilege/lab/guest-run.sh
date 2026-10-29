@@ -487,6 +487,9 @@ interactive_scope() {
     # polkit instance and profile snapshot; the staged signing material is guest-only proof
     # material, never a production broker signer.
     authority true
+    # The queued POR fixture uses the staged software broker signer with this disposable,
+    # root-owned Ed25519 key.  It is generated only inside the offline guest.
+    authority_broker_key
     run_marked_native_suite interactive-scope /run/omarchy-privilege-lab/interactive-scope.log \
         /usr/local/libexec/privilege_interactive_scope_suite run
     emit "interactive-scope passed"
