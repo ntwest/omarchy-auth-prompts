@@ -146,6 +146,23 @@ _SCOPE_ATTACKS_CHECKS = frozenset(
         "stale_pidfd_cannot_impersonate_scope",
     }
 )
+_INTERACTIVE_SCOPE_CHECKS = frozenset(
+    {
+        "interactive_master_pty_refused",
+        "interactive_held_wrong_operation_refused",
+        "interactive_held_mismatched_ack_refused",
+        "interactive_held_expiry_refused",
+        "interactive_replayed_ack_refused",
+        "interactive_released_disconnect_closes_scope",
+        "interactive_s2_tree_reparent_refuses_after_closure",
+        "interactive_silent_slots_expire_before_critical_response",
+        "interactive_kernel_peer",
+        "interactive_factory",
+        "interactive_fair_pils_pila_pilr_exit42",
+        "queued_por_original_owner_submission",
+        "queued_por_cancelled_owner_refused",
+    }
+)
 _AUTHORITY_CHECKS = frozenset(
     {
         "root_sender_subject_uid_accepted",
@@ -422,6 +439,11 @@ _SCOPE_ATTACKS_EVIDENCE_FIELDS = _EVIDENCE_FIELDS | {
     "scope_attacks_seed_manifest_sha256",
     "scope_attacks_seed_iso_sha256",
 }
+_INTERACTIVE_SCOPE_EVIDENCE_FIELDS = _EVIDENCE_FIELDS | {
+    "interactive_scope_source_manifest_sha256",
+    "interactive_scope_seed_manifest_sha256",
+    "interactive_scope_seed_iso_sha256",
+}
 _AUTHORITY_ONE_EVIDENCE_FIELDS = _EVIDENCE_FIELDS | {
     "authority_one_source_manifest_sha256",
     "authority_one_seed_manifest_sha256",
@@ -586,6 +608,7 @@ _SUITE_CHECKS = {
     "broker": _BROKER_CHECKS,
     "scope": _SCOPE_CHECKS,
     "scope-attacks": _SCOPE_ATTACKS_CHECKS,
+    "interactive-scope": _INTERACTIVE_SCOPE_CHECKS,
 }
 _SUITE_EVIDENCE_FIELDS = {
     "bootstrap": _EVIDENCE_FIELDS,
@@ -609,6 +632,7 @@ _SUITE_EVIDENCE_FIELDS = {
     "broker": _BROKER_EVIDENCE_FIELDS,
     "scope": _SCOPE_EVIDENCE_FIELDS,
     "scope-attacks": _SCOPE_ATTACKS_EVIDENCE_FIELDS,
+    "interactive-scope": _INTERACTIVE_SCOPE_EVIDENCE_FIELDS,
 }
 _POLKIT_PACKAGE_URL = "https://archive.archlinux.org/packages/p/polkit/polkit-128-1-x86_64.pkg.tar.zst"
 
