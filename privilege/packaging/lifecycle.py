@@ -318,7 +318,8 @@ def _canonical_fields(
 
 def _positive_u64(value: str, *, label: str) -> int:
     if (
-        not value.isdecimal()
+        not value.isascii()
+        or not value.isdecimal()
         or value.startswith("0")
         or len(value) > len(str(_MAX_U64))
         or (len(value) == len(str(_MAX_U64)) and value > str(_MAX_U64))

@@ -471,6 +471,21 @@ def test_prepared_activation_parser_refuses_noncanonical_receipts(receipt: str) 
         module.parse_prepared_activation(receipt)
 
 
+@pytest.mark.parametrize("decimal", ["\u0662", "\uff12", "2\u0662"])
+def test_prepared_activation_parser_refuses_nonascii_decimal(decimal: str) -> None:
+    module = _module()
+    receipt = (
+        "prepared profile_id="
+        + "3" * 128
+        + f" profile_epoch={decimal} active_instance_generation={decimal} "
+        + "authority_instance_sha256="
+        + "7" * 64
+        + "\n"
+    )
+    with pytest.raises(module.LifecycleError, match="prepared activation"):
+        module.parse_prepared_activation(receipt)
+
+
 def test_initial_activation_prepares_before_it_starts_closed_services() -> None:
     """A legacy active preparer could expose authority before the pending transaction exists."""
     module = _module()
