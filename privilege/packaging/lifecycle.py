@@ -904,6 +904,8 @@ class SystemBackend:
         ) = _parse_authority_instance(authority_instance_contents)
         if (
             witness.root_policy_generation != root_policy_generation
+            or witness.profile_epoch != root_policy_generation
+            or witness.active_instance_generation != root_policy_generation
             or witness.boot_sha256 != self.boot_sha256()
             or witness.root_policy_sha256
             != hashlib.sha256(root_policy_contents).hexdigest()
@@ -913,6 +915,7 @@ class SystemBackend:
             != hashlib.sha256(authority_instance_contents).hexdigest()
             or witness.profile_id != instance_profile
             or witness.active_instance_generation != instance_generation
+            or instance_generation != root_policy_generation
             or witness.boot_sha256 != instance_boot
         ):
             raise LifecycleError("current policy witness does not match root metadata")

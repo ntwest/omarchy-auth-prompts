@@ -112,11 +112,17 @@ def _allow_ancestors(_path: Path) -> bool:
     return True
 
 
-def _instance(*, generation: int = 23) -> bytes:
+def _instance(
+    *,
+    profile_id: str = _PROFILE,
+    generation: int = 23,
+    boot_sha256: str = _BOOT,
+    pid: int = 42,
+) -> bytes:
     return (
         "version=1\n"
-        f"profile={_PROFILE}\n"
-        "pid=42\n"
+        f"profile={profile_id}\n"
+        f"pid={pid}\n"
         "start=100\n"
         "mount_namespace=101\n"
         "bus_owner=:1.4\n"
@@ -127,18 +133,28 @@ def _instance(*, generation: int = 23) -> bytes:
         "polkit_package=127-3\n"
         "authority_executable=/usr/lib/polkit-1/polkitd\n"
         "snapshot_image=/var/lib/omarchy-privilege/policy/profile.squashfs\n"
-        f"boot_sha256={_BOOT}\n"
+        f"boot_sha256={boot_sha256}\n"
         f"generation={generation}\n"
     ).encode("ascii")
 
 
-def _witness(*, instance: bytes, root_policy: bytes, enrollment: bytes) -> bytes:
+def _witness(
+    *,
+    instance: bytes,
+    root_policy: bytes,
+    enrollment: bytes,
+    profile_id: str = _PROFILE,
+    profile_epoch: int = 23,
+    active_instance_generation: int = 23,
+    root_policy_generation: int = 23,
+    boot_sha256: str = _BOOT,
+) -> bytes:
     return (
-        f"profile_id={_PROFILE}\n"
-        "profile_epoch=23\n"
-        "active_instance_generation=23\n"
-        "root_policy_generation=41\n"
-        f"boot_sha256={_BOOT}\n"
+        f"profile_id={profile_id}\n"
+        f"profile_epoch={profile_epoch}\n"
+        f"active_instance_generation={active_instance_generation}\n"
+        f"root_policy_generation={root_policy_generation}\n"
+        f"boot_sha256={boot_sha256}\n"
         f"root_policy_sha256={_sha256(root_policy)}\n"
         f"public_enrollment_sha256={_sha256(enrollment)}\n"
         f"authority_instance_sha256={_sha256(instance)}\n"
@@ -149,11 +165,15 @@ def _transaction(*, witness: bytes, state: str = "pending") -> bytes:
     return b"version=1\nstate=" + state.encode("ascii") + b"\n" + witness
 
 
+def _root_policy(*, generation: int = 23, revision: int = 1) -> bytes:
+    return f'{{"policy_generation":{generation},"revision":{revision}}}'.encode()
+
+
 def test_current_policy_witness_parses_only_the_canonical_eight_lines() -> None:
     """Accepting reordered witness fields would let equivalent-looking stale data pass."""
     module = _module()
     instance = _instance()
-    root_policy = b'{"policy_generation":41}'
+    root_policy = _root_policy()
     enrollment = b'{"version":2}'
 
     parsed = module.parse_current_policy_witness(
@@ -167,6 +187,26 @@ def test_current_policy_witness_parses_only_the_canonical_eight_lines() -> None:
     assert parsed.profile_id == _PROFILE
     assert parsed.profile_epoch == 23
     assert parsed.active_instance_generation == 23
+    assert parsed.root_policy_generation == 23
+
+
+def test_current_policy_witness_parser_can_represent_separate_generations() -> None:
+    """The parser preserves fields; production validation decides their authority relation."""
+    module = _module()
+    instance = _instance()
+    root_policy = _root_policy()
+    enrollment = b'{"version":2}'
+
+    parsed = module.parse_current_policy_witness(
+        _witness(
+            instance=instance,
+            root_policy=root_policy,
+            enrollment=enrollment,
+            root_policy_generation=41,
+        )
+    )
+
+    assert parsed.profile_epoch == 23
     assert parsed.root_policy_generation == 41
 
 
@@ -186,11 +226,55 @@ def test_current_policy_witness_rejects_noncanonical_content(contents: bytes) ->
         module.parse_current_policy_witness(contents)
 
 
+@pytest.mark.parametrize("profile_id", ["a" * 64, "a" * 127, "a" * 129])
+def test_current_policy_witness_rejects_noncanonical_profile_width(
+    profile_id: str,
+) -> None:
+    """A non-64-byte profile ID could bind the witness to another profile encoding."""
+    module = _module()
+    instance = _instance()
+    root_policy = _root_policy()
+    enrollment = b'{"version":2}'
+
+    with pytest.raises(module.LifecycleError, match="current policy witness"):
+        module.parse_current_policy_witness(
+            _witness(
+                instance=instance,
+                root_policy=root_policy,
+                enrollment=enrollment,
+                profile_id=profile_id,
+            )
+        )
+
+
+def test_current_policy_witness_rejects_missing_duplicate_and_reordered_fields() -> None:
+    """Equivalent-looking witnesses must not omit, duplicate, or reorder sealed fields."""
+    module = _module()
+    instance = _instance()
+    root_policy = _root_policy()
+    enrollment = b'{"version":2}'
+    witness = _witness(
+        instance=instance,
+        root_policy=root_policy,
+        enrollment=enrollment,
+    )
+    lines = witness.splitlines(keepends=True)
+    invalid_records = [
+        b"".join(lines[:-1]),
+        lines[1] + lines[0] + b"".join(lines[2:]),
+        lines[0] + lines[0] + b"".join(lines[1:]),
+    ]
+
+    for contents in invalid_records:
+        with pytest.raises(module.LifecycleError, match="current policy witness"):
+            module.parse_current_policy_witness(contents)
+
+
 def test_activation_transaction_parses_only_pending_or_acknowledged_state() -> None:
     """An unrecognized durable state must not become an implicit admission state."""
     module = _module()
     instance = _instance()
-    root_policy = b'{"policy_generation":41}'
+    root_policy = _root_policy()
     enrollment = b'{"version":2}'
     witness = _witness(
         instance=instance,
@@ -211,7 +295,7 @@ def test_current_policy_witness_binds_all_current_root_metadata(
     """Changing one separately rooted input must make the witness unreadable."""
     module = _module()
     instance = _instance()
-    root_policy = b'{"policy_generation":41}'
+    root_policy = _root_policy()
     enrollment = b'{"version":2}'
     witness = _witness(
         instance=instance,
@@ -249,13 +333,140 @@ def test_current_policy_witness_binds_all_current_root_metadata(
         module.SystemBackend().current_policy_witness()
 
 
+def test_current_policy_witness_refuses_unequal_profile_and_policy_generations(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Accepting unequal generations would contradict the native authority contract."""
+    module = _module()
+    root_policy = _root_policy()
+    enrollment = b'{"version":2}'
+    instance = _instance(generation=24)
+    witness = _witness(
+        instance=instance,
+        root_policy=root_policy,
+        enrollment=enrollment,
+        profile_epoch=24,
+        active_instance_generation=24,
+    )
+    contents = {
+        _CURRENT_POLICY_WITNESS: witness,
+        _ROOT_POLICY: root_policy,
+        _PUBLIC_ENROLLMENT: enrollment,
+        _AUTHORITY_INSTANCE: instance,
+    }
+
+    def read_evidence(
+        _self: _SystemBackend, path: Path, *, require_private_parent: bool
+    ) -> bytes:
+        assert require_private_parent is False
+        return contents[path]
+
+    def read(_self: _SystemBackend, path: Path) -> bytes:
+        return contents[path]
+
+    def current_boot(_self: _SystemBackend) -> str:
+        return _BOOT
+
+    monkeypatch.setattr(module.SystemBackend, "read_evidence_record", read_evidence)
+    monkeypatch.setattr(module.SystemBackend, "read", read)
+    monkeypatch.setattr(module.SystemBackend, "boot_sha256", current_boot)
+
+    with pytest.raises(module.LifecycleError, match="current policy witness"):
+        module.SystemBackend().current_policy_witness()
+
+
+@pytest.mark.parametrize(
+    "changed_binding",
+    [
+        "profile_id",
+        "profile_epoch",
+        "active_instance_generation",
+        "root_policy_generation",
+        "boot_sha256",
+        "root_policy_sha256",
+        "authority_instance_sha256",
+    ],
+)
+def test_current_policy_witness_rejects_each_changed_root_binding(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    changed_binding: str,
+) -> None:
+    """Each witness field must match its independently rooted source."""
+    module = _module()
+    root_policy = _root_policy()
+    enrollment = b'{"version":2}'
+    instance = _instance()
+    witness = _witness(
+        instance=instance,
+        root_policy=root_policy,
+        enrollment=enrollment,
+    )
+    current_boot = _BOOT
+
+    if changed_binding == "profile_id":
+        instance = _instance(profile_id="c" * 128)
+    elif changed_binding == "profile_epoch":
+        instance = _instance(generation=24)
+        witness = _witness(
+            instance=instance,
+            root_policy=root_policy,
+            enrollment=enrollment,
+            profile_epoch=24,
+            active_instance_generation=24,
+        )
+    elif changed_binding == "active_instance_generation":
+        instance = _instance(generation=24)
+    elif changed_binding == "root_policy_generation":
+        root_policy = _root_policy(generation=24)
+        witness = _witness(
+            instance=instance,
+            root_policy=root_policy,
+            enrollment=enrollment,
+        )
+    elif changed_binding == "boot_sha256":
+        current_boot = "c" * 64
+    elif changed_binding == "root_policy_sha256":
+        root_policy = _root_policy(revision=2)
+    elif changed_binding == "authority_instance_sha256":
+        instance = _instance(pid=43)
+    else:
+        raise AssertionError(f"unexpected changed binding: {changed_binding}")
+
+    contents = {
+        _CURRENT_POLICY_WITNESS: witness,
+        _ROOT_POLICY: root_policy,
+        _PUBLIC_ENROLLMENT: enrollment,
+        _AUTHORITY_INSTANCE: instance,
+    }
+
+    def read_evidence(
+        _self: _SystemBackend, path: Path, *, require_private_parent: bool
+    ) -> bytes:
+        assert require_private_parent is False
+        return contents[path]
+
+    def read(_self: _SystemBackend, path: Path) -> bytes:
+        return contents[path]
+
+    def boot_sha256(_self: _SystemBackend) -> str:
+        return current_boot
+
+    monkeypatch.setattr(module.SystemBackend, "read_evidence_record", read_evidence)
+    monkeypatch.setattr(module.SystemBackend, "read", read)
+    monkeypatch.setattr(module.SystemBackend, "boot_sha256", boot_sha256)
+
+    with pytest.raises(module.LifecycleError, match="current policy witness"):
+        module.SystemBackend().current_policy_witness()
+
+
 def test_activation_transaction_requires_a_fresh_matching_witness(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A pending record from a changed policy must not be reused for activation."""
     module = _module()
     instance = _instance()
-    root_policy = b'{"policy_generation":41}'
+    root_policy = _root_policy()
     enrollment = b'{"version":2}'
     witness = _witness(
         instance=instance,
