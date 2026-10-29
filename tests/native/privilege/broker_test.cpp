@@ -2252,13 +2252,15 @@ struct QueuedCommandDeliveryEvidence final {
     const privilege::RouteEnrollment &enrolled;
 };
 
-[[nodiscard]] auto queued_command_delivery_assertions(
-    const QueuedCommandDeliveryEvidence &evidence) -> bool {
-    return check(evidence.installed && evidence.second_installed && evidence.expired_scope_installed &&
-                     evidence.dead_terminal_records_installed,
+[[nodiscard]] auto queued_command_delivery_assertions(const QueuedCommandDeliveryEvidence &evidence)
+    -> bool {
+    return check(evidence.installed && evidence.second_installed &&
+                     evidence.expired_scope_installed && evidence.dead_terminal_records_installed,
                  "queued command read fixtures install") &&
-           check(evidence.capacity_before_dead_terminal_reap && evidence.dead_terminal_reaped.has_value() &&
-                     evidence.dead_terminal_reaped->status == privilege::QueuedCommandStatus::pending &&
+           check(evidence.capacity_before_dead_terminal_reap &&
+                     evidence.dead_terminal_reaped.has_value() &&
+                     evidence.dead_terminal_reaped->status ==
+                         privilege::QueuedCommandStatus::pending &&
                      !evidence.capacity_after_dead_terminal_reap,
                  "dead terminal records release later queued-command admission capacity") &&
            check(evidence.read.has_value() &&
@@ -2266,8 +2268,10 @@ struct QueuedCommandDeliveryEvidence final {
                      evidence.read->ticket.value == evidence.ticket.value &&
                      evidence.read->route_id.value == evidence.route.value &&
                      evidence.read->canonical_invocation == evidence.canonical &&
-                     std::ranges::equal(evidence.read->invocation_digest.value, evidence.digest.value) &&
-                     evidence.read->target_broker.pinned_key == evidence.enrolled.target_broker.pinned_key &&
+                     std::ranges::equal(evidence.read->invocation_digest.value,
+                                        evidence.digest.value) &&
+                     evidence.read->target_broker.pinned_key ==
+                         evidence.enrolled.target_broker.pinned_key &&
                      evidence.read->recipient_broker.pinned_key ==
                          evidence.enrolled.requester_broker.pinned_key &&
                      evidence.read->mode == privilege::QueuedCommandMode::direct &&
@@ -2313,8 +2317,8 @@ struct QueuedCommandRevocationEvidence final {
     const privilege::Result<privilege::QueuedInteractiveCommandDispatch> &child_expired_read;
 };
 
-[[nodiscard]] auto queued_command_revocation_assertions(
-    const QueuedCommandRevocationEvidence &evidence) -> bool {
+[[nodiscard]] auto
+queued_command_revocation_assertions(const QueuedCommandRevocationEvidence &evidence) -> bool {
     return check(evidence.maintenance_root, "maintenance fixture runs as namespace root") &&
            check(evidence.maintenance_guard_attached,
                  "maintenance fixture attaches a prepared queued original-owner guard") &&
@@ -2322,7 +2326,8 @@ struct QueuedCommandRevocationEvidence final {
                  "maintenance removes the prepared queued command record") &&
            check(evidence.maintenance_revoked_guard,
                  "maintenance marks a queued original-owner guard revoked") &&
-           check(evidence.maintenance_revocation.has_value(), "maintenance closes the live fixture scope") &&
+           check(evidence.maintenance_revocation.has_value(),
+                 "maintenance closes the live fixture scope") &&
            check(!evidence.revoked_finalization.has_value() &&
                      evidence.revoked_finalization.error() == privilege::Error::denied,
                  "queued POR finalization refuses after maintenance revocation") &&
@@ -2336,9 +2341,10 @@ struct QueuedCommandRevocationEvidence final {
                  "expired active child scope refuses queued dispatch");
 }
 
-[[nodiscard]] auto read_queued_command_or_denied(
-    privilege::Broker &broker, const bool installed, privilege::KernelPeer &peer,
-    const privilege::RouteId &route) -> privilege::Result<privilege::QueuedInteractiveCommandDispatch> {
+[[nodiscard]] auto read_queued_command_or_denied(privilege::Broker &broker, const bool installed,
+                                                 privilege::KernelPeer &peer,
+                                                 const privilege::RouteId &route)
+    -> privilege::Result<privilege::QueuedInteractiveCommandDispatch> {
     if (!installed) {
         return std::unexpected{privilege::Error::denied};
     }
@@ -2349,8 +2355,8 @@ struct QueuedCommandRevocationEvidence final {
     privilege::Broker &broker, const bool fixture_ready, const privilege::RouteEnrollment &enrolled,
     const privilege::ProcessIdentity &owner, const std::chrono::steady_clock::time_point deadline,
     const privilege::Scope &scope, const privilege::KernelPeer &controller,
-    const privilege::KernelPeer &sibling,
-    const privilege::InvocationDigest &digest, const privilege::Bytes &canonical) -> bool {
+    const privilege::KernelPeer &sibling, const privilege::InvocationDigest &digest,
+    const privilege::Bytes &canonical) -> bool {
     std::array<privilege::RequestId, privilege::Limits::maximum_pending_jobs_per_uid> requests{};
     for (std::size_t index{}; fixture_ready && index < requests.size(); ++index) {
         const auto marker = static_cast<unsigned char>(0x80U + index);
@@ -2464,10 +2470,10 @@ struct QueuedCommandRevocationEvidence final {
         sibling->peer(), queued_request, ticket, route);
     const bool capacity_after_dead_terminal_reap =
         privilege::BrokerTestAccess::queued_owner_is_at_capacity(**broker, 1000U);
-    const auto read = read_queued_command_or_denied(**broker, installed.has_value(),
-                                                    controller->peer(), route);
-    const auto sibling_read = read_queued_command_or_denied(**broker, installed.has_value(),
-                                                            sibling->peer(), route);
+    const auto read =
+        read_queued_command_or_denied(**broker, installed.has_value(), controller->peer(), route);
+    const auto sibling_read =
+        read_queued_command_or_denied(**broker, installed.has_value(), sibling->peer(), route);
     const auto second_read = read_queued_command_or_denied(**broker, second_installed.has_value(),
                                                            controller->peer(), route);
     const privilege::OriginPreflightNotice origin_notice{
