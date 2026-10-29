@@ -70,6 +70,11 @@ static int take_u32(const u_char **at, size_t *left, uint32_t *out) {
 	*out = ((uint32_t)(*at)[0] << 24) | ((uint32_t)(*at)[1] << 16) | ((uint32_t)(*at)[2] << 8) | (*at)[3];
 	*at += 4; *left -= 4; return 0;
 }
+static int take_u16(const u_char **at, size_t *left, uint16_t *out) {
+	if (*left < 2) return -1;
+	*out = ((uint16_t)(*at)[0] << 8) | (*at)[1];
+	*at += 2; *left -= 2; return 0;
+}
 static int take_u64(const u_char **at, size_t *left, uint64_t *out) {
 	uint32_t high, low;
 	if (take_u32(at, left, &high) || take_u32(at, left, &low)) return -1;
@@ -179,6 +184,31 @@ static int parse_target_admission_probe(const u_char *record, size_t record_len)
 	    take_bytes(&at, &left, 32, &field) || !bytes_nonzero(field, 32) ||
 	    take_u64(&at, &left, &remaining) || remaining == 0 || remaining > INT64_MAX || left != 0)
 		return -1;
+	return 0;
+}
+
+/* SIC v1 authorizes only one checked inbox relay/controller binding. */
+static int parse_seat_inbox_controller(const u_char *record, size_t record_len) {
+	const u_char *at = record, *field;
+	size_t left = record_len, field_len;
+	uint16_t key_len;
+	uint32_t uid, pid;
+	uint64_t generation, start;
+	if (record_len < 5 || record_len > 4096 || memcmp(at, "SIC\001\273", 5) != 0) return -1;
+	at += 5; left -= 5;
+	if (take_bytes(&at, &left, 16, &field) || !bytes_nonzero(field, 16) ||
+	    take_bytes(&at, &left, 16, &field) || !bytes_nonzero(field, 16) ||
+	    take_bytes(&at, &left, 32, &field) || !bytes_nonzero(field, 32) ||
+	    take_bytes(&at, &left, 32, &field) || !bytes_nonzero(field, 32) ||
+	    take_u16(&at, &left, &key_len) || key_len == 0 || key_len > 512 ||
+	    take_bytes(&at, &left, key_len, &field) ||
+	    take_u64(&at, &left, &generation) || generation == 0 ||
+	    take_field(&at, &left, &field, &field_len) || field_len == 0 || field_len > 512 ||
+	    take_field(&at, &left, &field, &field_len) || field_len == 0 || field_len > 512 ||
+	    take_u32(&at, &left, &uid) || uid != 1000 ||
+	    take_u32(&at, &left, &pid) || pid == 0 || pid > INT_MAX ||
+	    take_u64(&at, &left, &start) || start == 0 ||
+	    take_bytes(&at, &left, 32, &field) || !bytes_nonzero(field, 32) || left != 0) return -1;
 	return 0;
 }
 
@@ -335,12 +365,14 @@ static int purpose_for(const char *name, uint8_t *out) {
 	else if (!strcmp(name, "popup-admission-v1")) *out = 0xb7;
 	else if (!strcmp(name, "target-exchange-result-v1")) *out = 0xb8;
 	else if (!strcmp(name, "seat-boot-proof-v1")) *out = 0xb9;
-	else if (!strcmp(name, "target-admission-probe-v1")) *out = 0xba; else return -1;
+	else if (!strcmp(name, "target-admission-probe-v1")) *out = 0xba;
+	else if (!strcmp(name, "seat-inbox-controller-v1")) *out = 0xbb;
+	else return -1;
 	return 0;
 }
 #endif
 static const char *namespace_for(uint8_t purpose) {
-	switch (purpose) { case 1: return "omarchy-privilege-challenge-v1"; case 2: return "omarchy-privilege-origin-v1"; case 3: return "omarchy-privilege-route-v1"; case 4: return "omarchy-privilege-approval-v1"; case 5: return "omarchy-privilege-status-v1"; case 6: return "omarchy-privilege-challenge-v2"; case 7: return "omarchy-privilege-approval-v2"; case 0xb6: return "omarchy-privilege-seat-observation-v1"; case 0xb7: return "omarchy-privilege-popup-admission-v1"; case 0xb8: return "omarchy-privilege-target-exchange-result-v1"; case 0xb9: return "omarchy-privilege-seat-boot-proof-v1"; case 0xba: return "omarchy-privilege-target-admission-probe-v1"; default: return NULL; }
+	switch (purpose) { case 1: return "omarchy-privilege-challenge-v1"; case 2: return "omarchy-privilege-origin-v1"; case 3: return "omarchy-privilege-route-v1"; case 4: return "omarchy-privilege-approval-v1"; case 5: return "omarchy-privilege-status-v1"; case 6: return "omarchy-privilege-challenge-v2"; case 7: return "omarchy-privilege-approval-v2"; case 0xb6: return "omarchy-privilege-seat-observation-v1"; case 0xb7: return "omarchy-privilege-popup-admission-v1"; case 0xb8: return "omarchy-privilege-target-exchange-result-v1"; case 0xb9: return "omarchy-privilege-seat-boot-proof-v1"; case 0xba: return "omarchy-privilege-target-admission-probe-v1"; case 0xbb: return "omarchy-privilege-seat-inbox-controller-v1"; default: return NULL; }
 }
 
 #if defined(PRIVILEGE_BINARY_SIGN) || defined(PRIVILEGE_BINARY_VERIFY) || defined(PRIVILEGE_BINARY_BROKER)
@@ -394,7 +426,7 @@ static int parse_input(const u_char *raw, size_t raw_len, struct input *out) {
 static int put_length(u_char output[4], size_t size) { if (size > UINT32_MAX) return -1; output[0] = size >> 24; output[1] = size >> 16; output[2] = size >> 8; output[3] = size; return 0; }
 static int verify(const char *role, const char *purpose_name) {
 	u_char *raw = NULL, length[4]; size_t raw_len = 0; struct input input; struct sshbuf *sig = NULL, *record = NULL; struct sshkey *expected = NULL, *actual = NULL; struct sshkey_sig_details *details = NULL; const char *space; uint8_t purpose; int result = -1;
-	if (purpose_for(purpose_name, &purpose) || read_all(&raw, &raw_len, MAX_VERIFY_REQUEST) || parse_input(raw, raw_len, &input) || input.purpose != purpose || (!strcmp(role, "broker") && purpose == 2 && parse_origin(input.record, input.record_len)) || (!strcmp(role, "broker") && purpose == 5 && parse_status(input.record, input.record_len)) || (!strcmp(role, "broker") && purpose == 6 && parse_challenge(input.record, input.record_len, purpose)) || (!strcmp(role, "broker") && purpose == 0xb6 && parse_seat_observation(input.record, input.record_len)) || (!strcmp(role, "broker") && purpose == 0xb7 && parse_popup_admission(input.record, input.record_len)) || (!strcmp(role, "broker") && purpose == 0xb8 && parse_target_exchange_result(input.record, input.record_len)) || (!strcmp(role, "broker") && purpose == 0xb9 && parse_seat_boot_proof(input.record, input.record_len)) || (!strcmp(role, "broker") && purpose == 0xba && parse_target_admission_probe(input.record, input.record_len)) || (!strcmp(role, "approval") && ((purpose != 4 && purpose != 7) || parse_approval(input.record, input.record_len, purpose))) || (space = namespace_for(purpose)) == NULL || (sig = sshbuf_from(input.signature, input.signature_len)) == NULL || (record = sshbuf_from(input.record, input.record_len)) == NULL || sshkey_from_blob(input.key, input.key_len, &expected) || sshsig_verifyb(sig, record, space, &actual, &details) || !sshkey_equal_public(expected, actual)) goto done;
+ if (purpose_for(purpose_name, &purpose) || read_all(&raw, &raw_len, MAX_VERIFY_REQUEST) || parse_input(raw, raw_len, &input) || input.purpose != purpose || (!strcmp(role, "broker") && purpose == 2 && parse_origin(input.record, input.record_len)) || (!strcmp(role, "broker") && purpose == 5 && parse_status(input.record, input.record_len)) || (!strcmp(role, "broker") && purpose == 6 && parse_challenge(input.record, input.record_len, purpose)) || (!strcmp(role, "broker") && purpose == 0xb6 && parse_seat_observation(input.record, input.record_len)) || (!strcmp(role, "broker") && purpose == 0xb7 && parse_popup_admission(input.record, input.record_len)) || (!strcmp(role, "broker") && purpose == 0xb8 && parse_target_exchange_result(input.record, input.record_len)) || (!strcmp(role, "broker") && purpose == 0xb9 && parse_seat_boot_proof(input.record, input.record_len)) || (!strcmp(role, "broker") && purpose == 0xba && parse_target_admission_probe(input.record, input.record_len)) || (!strcmp(role, "broker") && purpose == 0xbb && parse_seat_inbox_controller(input.record, input.record_len)) || (!strcmp(role, "approval") && ((purpose != 4 && purpose != 7) || parse_approval(input.record, input.record_len, purpose))) || (space = namespace_for(purpose)) == NULL || (sig = sshbuf_from(input.signature, input.signature_len)) == NULL || (record = sshbuf_from(input.record, input.record_len)) == NULL || sshkey_from_blob(input.key, input.key_len, &expected) || sshsig_verifyb(sig, record, space, &actual, &details) || !sshkey_equal_public(expected, actual)) goto done;
 	if ((!strcmp(role, "approval") && ((purpose != 4 && purpose != 7) || !sshkey_is_sk(expected) || expected->sk_application == NULL || strcmp(expected->sk_application, APPROVAL_SK_APPLICATION) || details == NULL || (details->sk_flags & (SSH_SK_USER_PRESENCE_REQD | SSH_SK_USER_VERIFICATION_REQD)) != (SSH_SK_USER_PRESENCE_REQD | SSH_SK_USER_VERIFICATION_REQD))) || (!strcmp(role, "broker") && (purpose == 4 || purpose == 7 || sshkey_is_sk(expected))) || (strcmp(role, "approval") && strcmp(role, "broker")) || put_length(length, input.key_len) || write_all((const u_char *)"PVFY\001", 5) || write_all(&purpose, 1) || write_all(length, 4) || write_all(input.key, input.key_len) || put_length(length, input.record_len) || write_all(length, 4) || write_all(input.record, input.record_len)) goto done;
 	result = 0;
 done: sshkey_sig_details_free(details); sshkey_free(actual); sshkey_free(expected); sshbuf_free(record); sshbuf_free(sig); if (raw != NULL) freezero(raw, raw_len); return result;
@@ -470,7 +502,7 @@ static int sign_approval(const char *name, const char *key, const char *requeste
 done: if (pin != NULL) freezero(pin, strlen(pin)); if (frame != NULL) freezero(frame, frame_len); return result; }
 #endif
 #ifdef PRIVILEGE_BINARY_BROKER
-static int sign_broker(const char *name, const char *key) { u_char *frame = NULL, purpose; size_t frame_len = 0; int result = -1; if (purpose_for(name, &purpose) || purpose == 4 || purpose == 7 || read_all(&frame, &frame_len, MAX_WIRE) || (purpose == 2 ? parse_origin(frame, frame_len) : purpose == 5 ? parse_status(frame, frame_len) : purpose == 0xb6 ? parse_seat_observation(frame, frame_len) : purpose == 0xb7 ? parse_popup_admission(frame, frame_len) : purpose == 0xb8 ? parse_target_exchange_result(frame, frame_len) : purpose == 0xb9 ? parse_seat_boot_proof(frame, frame_len) : purpose == 0xba ? parse_target_admission_probe(frame, frame_len) : parse_challenge(frame, frame_len, purpose))) goto done; result = sign_message(key, NULL, NULL, frame, frame_len, purpose, 0, -1); done: if (frame != NULL) freezero(frame, frame_len); return result; }
+static int sign_broker(const char *name, const char *key) { u_char *frame = NULL, purpose; size_t frame_len = 0; int result = -1; if (purpose_for(name, &purpose) || purpose == 4 || purpose == 7 || read_all(&frame, &frame_len, MAX_WIRE) || (purpose == 2 ? parse_origin(frame, frame_len) : purpose == 5 ? parse_status(frame, frame_len) : purpose == 0xb6 ? parse_seat_observation(frame, frame_len) : purpose == 0xb7 ? parse_popup_admission(frame, frame_len) : purpose == 0xb8 ? parse_target_exchange_result(frame, frame_len) : purpose == 0xb9 ? parse_seat_boot_proof(frame, frame_len) : purpose == 0xba ? parse_target_admission_probe(frame, frame_len) : purpose == 0xbb ? parse_seat_inbox_controller(frame, frame_len) : parse_challenge(frame, frame_len, purpose))) goto done; result = sign_message(key, NULL, NULL, frame, frame_len, purpose, 0, -1); done: if (frame != NULL) freezero(frame, frame_len); return result; }
 #endif
 
 int main(int argc, char **argv) {

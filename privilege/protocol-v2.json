@@ -20,10 +20,26 @@
     ],
     "golden_vector_hex": "5041500200000002000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f0000000f5348413235363a73656c6563746564c6c233e24db1af37508e41ee7a43145e6d6eca54357048d37a2b8a8dc01f4dd2"
   },
-  "purposes": {"challenge_v2": 6, "approval_v2": 7},
+  "purposes": {"challenge_v2": 6, "approval_v2": 7, "seat_inbox_controller_v1": 187},
   "namespaces": {
     "challenge_v2": "omarchy-privilege-challenge-v2",
-    "approval_v2": "omarchy-privilege-approval-v2"
+    "approval_v2": "omarchy-privilege-approval-v2",
+    "seat_inbox_controller_v1": "omarchy-privilege-seat-inbox-controller-v1"
+  },
+  "seat_inbox_controller_record": {
+    "magic_hex": "53494301bb",
+    "maximum_bytes": 4096,
+    "fields": [
+      "route_id:16-nonzero-bytes", "scope_id:16-nonzero-bytes",
+      "inbox_nonce:32-nonzero-bytes", "root_relay_nonce:32-nonzero-bytes",
+      "selected_key:nonempty-u16be-length-prefixed-at-most-512-bytes",
+      "common_generation:u64be-nonzero",
+      "requester_main_broker_pin:nonempty-u32be-length-prefixed-at-most-512-bytes",
+      "laptop_seat_broker_pin:nonempty-u32be-length-prefixed-at-most-512-bytes",
+      "controller_uid:u32be-exactly-1000", "controller_pid:u32be-nonzero",
+      "controller_start_identity:u64be-nonzero", "controller_executable_sha256:32-nonzero-bytes"
+    ],
+    "excludes": "ticket, invocation, output descriptor, target nonce, expiry, and remote pidfd"
   },
   "fields": [
     "protocol_version:u32be", "purpose:u8 exactly 6", "request_id:16-bytes",
