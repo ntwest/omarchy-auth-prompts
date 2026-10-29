@@ -3,6 +3,7 @@
 #include "broker.hpp"
 #include "policy_image.hpp"
 #include "protocol.hpp"
+#include "seat_activation_gate.hpp"
 #include "seat_boot_proof.hpp"
 #include "seat_challenge_verifier.hpp"
 #include "seat_lock_source.hpp"
@@ -122,6 +123,11 @@ class RootSeatSigningExchangeFactory final : public SeatSigningExchangeFactory {
 
     [[nodiscard]] auto open(const SeatSigningBootProofWireRequest &request)
         -> Result<std::unique_ptr<SeatSigningExchange>> override {
+        const auto active = SeatActivationGate::verify();
+        if (!active.has_value()) {
+            log_boot_failure("factory_activation_gate", active.error());
+            return std::unexpected{active.error()};
+        }
         const auto challenge = canonical_challenge(request.target_challenge_record);
         if (!challenge.has_value() || request.target_challenge_signature.empty()) {
             const Error error = challenge.has_value() ? Error::denied : challenge.error();

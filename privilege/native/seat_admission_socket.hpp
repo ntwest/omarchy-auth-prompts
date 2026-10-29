@@ -10,6 +10,8 @@
 
 namespace omarchy::privilege {
 
+class RootPolicy;
+
 namespace detail {
 
 class SeatAdmissionResponseTask {
@@ -51,7 +53,7 @@ class SeatAdmissionSocket final {
     ~SeatAdmissionSocket();
 
     [[nodiscard]] static auto create(UserId expected_uid, RootSeatAdmissionController &controller,
-                                     SeatHardwareApprovalSigner *signer = nullptr)
+                                     RootPolicy policy)
         -> Result<std::unique_ptr<SeatAdmissionSocket>>;
 
     // Test-only path injection. Production can create only the fixed root-owned listener.

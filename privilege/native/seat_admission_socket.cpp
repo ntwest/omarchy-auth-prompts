@@ -1,7 +1,9 @@
 #include "seat_admission_socket.hpp"
 
 #include "root_seat_admission_controller.hpp"
+#include "seat_activation_gate.hpp"
 #include "seat_admission_wire.hpp"
+#include "seat_hardware_signer.hpp"
 #include "types.hpp"
 
 #include <array>
@@ -396,9 +398,8 @@ class HardwareResponse final : public detail::SeatAdmissionResponseTask {
 
 class RootControllerEndpoint final : public detail::SeatAdmissionControlEndpoint {
   public:
-    explicit RootControllerEndpoint(RootSeatAdmissionController &controller,
-                                    SeatHardwareApprovalSigner *signer) noexcept
-        : controller_{controller}, signer_{signer} {}
+    explicit RootControllerEndpoint(RootSeatAdmissionController &controller, RootPolicy policy)
+        : controller_{controller}, policy_{std::move(policy)} {}
 
     [[nodiscard]] auto handle(const SeatAdmissionWireRequestMessage &request)
         -> SeatAdmissionWireResponse override {
@@ -409,7 +410,17 @@ class RootControllerEndpoint final : public detail::SeatAdmissionControlEndpoint
     [[nodiscard]] auto start(const SeatAdmissionWireRequestMessage &request)
         -> std::unique_ptr<detail::SeatAdmissionResponseTask> override {
         const auto *const approval = std::get_if<SeatAdmissionApprovalWireRequest>(&request);
-        if (approval != nullptr && signer_ != nullptr) {
+        if (approval != nullptr) {
+            const auto active = SeatActivationGate::verify();
+            if (!active.has_value()) {
+                return std::make_unique<CompletedResponse>(SeatAdmissionWireRefusal{
+                    .operation = SeatAdmissionOperation::approval,
+                    .error = active.error(),
+                });
+            }
+            if (signer_ == nullptr) {
+                signer_ = std::make_unique<RootSeatHardwareSigner>(policy_);
+            }
             return std::make_unique<HardwareResponse>(controller_, *signer_, approval->request_id);
         }
         return SeatAdmissionControlEndpoint::start(request);
@@ -417,7 +428,8 @@ class RootControllerEndpoint final : public detail::SeatAdmissionControlEndpoint
 
   private:
     RootSeatAdmissionController &controller_;
-    SeatHardwareApprovalSigner *signer_;
+    RootPolicy policy_;
+    std::unique_ptr<RootSeatHardwareSigner> signer_;
 };
 
 } // namespace
@@ -589,7 +601,7 @@ SeatAdmissionSocket::SeatAdmissionSocket(const int listener, const UserId expect
 SeatAdmissionSocket::~SeatAdmissionSocket() = default;
 
 auto SeatAdmissionSocket::create(const UserId expected_uid, RootSeatAdmissionController &controller,
-                                 SeatHardwareApprovalSigner *signer)
+                                 RootPolicy policy)
     -> Result<std::unique_ptr<SeatAdmissionSocket>> {
     if (::geteuid() != root_uid || expected_uid == root_uid) {
         return std::unexpected{Error::denied};
@@ -607,7 +619,7 @@ auto SeatAdmissionSocket::create(const UserId expected_uid, RootSeatAdmissionCon
     if (!bound.has_value()) {
         return std::unexpected{bound.error()};
     }
-    auto endpoint = std::make_unique<RootControllerEndpoint>(controller, signer);
+    auto endpoint = std::make_unique<RootControllerEndpoint>(controller, std::move(policy));
     auto socket = std::make_unique<SeatAdmissionSocket>(bound->first.release(), expected_uid,
                                                         *endpoint, creator_pid, *creator_start,
                                                         true, ConstructionToken{});

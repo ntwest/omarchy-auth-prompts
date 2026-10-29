@@ -48,6 +48,9 @@ readonly origin_preflight="${source_dir}/origin_preflight.cpp"
 readonly origin_preflight_test="${repository_dir}/tests/native/privilege/origin_preflight_test.cpp"
 readonly outcomes="${source_dir}/outcomes.cpp"
 readonly outcomes_test="${repository_dir}/tests/native/privilege/outcomes_test.cpp"
+readonly authentication_settlement_header="${source_dir}/authentication_settlement.hpp"
+readonly authentication_settlement="${source_dir}/authentication_settlement.cpp"
+readonly authentication_settlement_test="${repository_dir}/tests/native/privilege/authentication_settlement_test.cpp"
 readonly requester_submissions_header="${source_dir}/requester_submissions.hpp"
 readonly requester_submissions="${source_dir}/requester_submissions.cpp"
 readonly requester_submissions_test="${repository_dir}/tests/native/privilege/requester_submissions_test.cpp"
@@ -78,6 +81,12 @@ readonly seat_signing_wire_test="${repository_dir}/tests/native/privilege/seat_s
 readonly root_seat_signing_controller_header="${source_dir}/root_seat_signing_controller.hpp"
 readonly root_seat_signing_controller="${source_dir}/root_seat_signing_controller.cpp"
 readonly root_seat_signing_controller_test="${repository_dir}/tests/native/privilege/root_seat_signing_controller_test.cpp"
+readonly seat_activation_gate_header="${source_dir}/seat_activation_gate.hpp"
+readonly seat_activation_gate="${source_dir}/seat_activation_gate.cpp"
+readonly seat_activation_gate_test="${repository_dir}/tests/native/privilege/seat_activation_gate_test.cpp"
+readonly seat_admission_socket_header="${source_dir}/seat_admission_socket.hpp"
+readonly seat_admission_socket="${source_dir}/seat_admission_socket.cpp"
+readonly seat_admission_socket_test="${repository_dir}/tests/native/privilege/seat_admission_socket_test.cpp"
 readonly seat_signing_socket_header="${source_dir}/seat_signing_socket.hpp"
 readonly seat_signing_socket="${source_dir}/seat_signing_socket.cpp"
 readonly seat_signing_socket_test="${repository_dir}/tests/native/privilege/seat_signing_socket_test.cpp"
@@ -176,6 +185,10 @@ readonly broker_wire_test="${repository_dir}/tests/native/privilege/broker_wire_
 readonly maintenance_wire_header="${source_dir}/maintenance_wire.hpp"
 readonly maintenance_wire="${source_dir}/maintenance_wire.cpp"
 readonly maintenance_wire_test="${repository_dir}/tests/native/privilege/maintenance_wire_test.cpp"
+readonly admission_handoff_wire_header="${source_dir}/admission_handoff_wire.hpp"
+readonly admission_handoff_wire="${source_dir}/admission_handoff_wire.cpp"
+readonly admission_handoff_main="${source_dir}/admission_handoff_main.cpp"
+readonly admission_handoff_wire_test="${repository_dir}/tests/native/privilege/admission_handoff_wire_test.cpp"
 readonly closed_status_wire_header="${source_dir}/closed_status_wire.hpp"
 readonly closed_status_wire="${source_dir}/closed_status_wire.cpp"
 readonly closed_status_wire_test="${repository_dir}/tests/native/privilege/closed_status_wire_test.cpp"
@@ -241,6 +254,7 @@ run_format() {
         "${status_runtime_header}" "${status_runtime}" "${status_runtime_test}" \
         "${origin_preflight_header}" "${origin_preflight}" "${origin_preflight_test}" \
         "${protocol_test}" "${source_dir}/outcomes.hpp" "${outcomes}" "${outcomes_test}" \
+        "${authentication_settlement_header}" "${authentication_settlement}" "${authentication_settlement_test}" \
         "${requester_submissions_header}" "${requester_submissions}" "${requester_submissions_test}" \
         "${requester_status_proof_header}" "${requester_status_proof}" "${requester_status_proof_test}" \
         "${requester_status_proof_wire_header}" "${requester_status_proof_wire}" "${requester_status_proof_wire_test}" \
@@ -251,6 +265,8 @@ run_format() {
         "${seat_observation_wire_header}" "${seat_observation_wire}" "${seat_observation_wire_test}" \
         "${seat_signing_wire_header}" "${seat_signing_wire}" "${seat_signing_wire_test}" \
         "${root_seat_signing_controller_header}" "${root_seat_signing_controller}" "${root_seat_signing_controller_test}" \
+        "${seat_activation_gate_header}" "${seat_activation_gate}" "${seat_activation_gate_test}" \
+        "${seat_admission_socket_header}" "${seat_admission_socket}" "${seat_admission_socket_test}" \
         "${seat_signing_socket_header}" "${seat_signing_socket}" "${seat_signing_socket_test}" \
         "${seat_observation_issuer_header}" "${seat_observation_issuer}" "${seat_observation_issuer_test}" \
         "${seat_observation_verifier_header}" "${seat_observation_verifier}" "${seat_observation_verifier_test}" \
@@ -279,6 +295,7 @@ run_format() {
         "${broker_header}" "${broker}" "${broker_test}" \
         "${broker_wire_header}" "${broker_wire}" "${broker_wire_test}" \
         "${maintenance_wire_header}" "${maintenance_wire}" "${maintenance_wire_test}" \
+        "${admission_handoff_wire_header}" "${admission_handoff_wire}" "${admission_handoff_main}" "${admission_handoff_wire_test}" \
         "${closed_status_wire_header}" "${closed_status_wire}" "${closed_status_wire_test}" \
         "${closed_status_client_header}" "${closed_status_client}" "${closed_status_client_test}" \
         "${activation_transaction_header}" "${activation_transaction}" \
@@ -307,6 +324,7 @@ run_lint() {
         "${protocol_test}" "${status_protocol}" "${status_protocol_test}" "${status_wire}" \
         "${status_wire_test}" "${status_session}" \
         "${status_session_test}" "${status_owner_adapter}" "${status_owner_adapter_test}" "${outcomes}" \
+        "${authentication_settlement}" "${authentication_settlement_test}" \
         "${requester_submissions}" "${requester_submissions_test}" \
         "${requester_status_proof}" "${requester_status_proof_test}" \
         "${requester_status_proof_wire}" "${requester_status_proof_wire_test}" \
@@ -317,6 +335,8 @@ run_lint() {
         "${seat_observation_wire}" "${seat_observation_wire_test}" \
         "${seat_signing_wire}" "${seat_signing_wire_test}" \
         "${root_seat_signing_controller}" "${root_seat_signing_controller_test}" \
+        "${seat_activation_gate}" "${seat_activation_gate_test}" \
+        "${seat_admission_socket}" "${seat_admission_socket_test}" \
         "${seat_signing_socket}" "${seat_signing_socket_test}" \
         "${seat_observation_issuer}" "${seat_observation_issuer_test}" \
         "${seat_observation_verifier}" "${seat_observation_verifier_test}" \
@@ -346,6 +366,7 @@ run_lint() {
         "${target_seat_state}" "${target_seat_state_test}" \
         "${broker}" "${broker_test}" "${broker_wire}" "${broker_wire_test}" \
         "${maintenance_wire}" "${maintenance_wire_test}" \
+        "${admission_handoff_wire}" "${admission_handoff_main}" "${admission_handoff_wire_test}" \
         "${closed_status_wire}" "${closed_status_wire_test}" \
         "${closed_status_client}" "${closed_status_client_test}" \
         "${activation_transaction}" "${activation_transaction_begin_test}" "${current_policy_witness}" "${lifecycle_records_test}" \
