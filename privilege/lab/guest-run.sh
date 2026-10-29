@@ -271,7 +271,7 @@ bootstrap_from_seed() {
 native_seed_entry_count() {
     case $1 in
         scope) printf '%s\n' 5 ;;
-        interactive-scope) printf '%s\n' 20 ;;
+        interactive-scope) printf '%s\n' 21 ;;
         recovery-scope) printf '%s\n' 2 ;;
         scope-attacks) printf '%s\n' 2 ;;
         authority | authority-one) printf '%s\n' 19 ;;
@@ -346,6 +346,8 @@ stage_native_from_seed() {
     if [[ $suite == interactive-scope ]]; then
         install --mode 0755 "$seed_mount/interactive-scope-suite" \
             /usr/local/libexec/privilege_interactive_scope_suite
+        install --owner root --group root --mode 0755 "$seed_mount/production-broker-signer" \
+            /usr/libexec/omarchy-privilege/privilege-broker-sign
     fi
     if [[ $suite == authority || $suite == authority-one || $suite == interactive-scope || $suite == authority-admission || $suite == authority-lifecycle || $suite == authority-timing || $suite == authority-seat-loss || $suite == authority-multiple || $suite == authority-seat-death || $suite == authority-reverse ]]; then
         local proof_root=/var/lib/omarchy-privilege-lab/crypto
@@ -398,7 +400,7 @@ native_verify_installed() {
         names+=(authority-suite policy-suite policy-transition)
     fi
     if [[ $suite == interactive-scope ]]; then
-        names+=(interactive-scope-suite)
+        names+=(interactive-scope-suite production-broker-signer)
     fi
     if [[ $suite == authority || $suite == authority-one || $suite == interactive-scope ]]; then
         names+=(production-verifier production-manifest.json production-artifacts.sha256
@@ -778,7 +780,7 @@ lab_relay_native_assertions() {
         requester-submissions) checks=(requester_submission_ledger) ;;
         requester-status-proof) checks=(requester_status_proof) ;;
         interactive-scope)
-            checks=(interactive_master_pty_refused interactive_held_wrong_operation_refused interactive_held_mismatched_ack_refused interactive_held_expiry_refused interactive_replayed_ack_refused interactive_released_disconnect_closes_scope interactive_s2_tree_reparent_refuses_after_closure interactive_silent_slots_expire_before_critical_response interactive_kernel_peer interactive_factory interactive_fair_pils_pila_pilr_exit42)
+            checks=(interactive_master_pty_refused interactive_held_wrong_operation_refused interactive_held_mismatched_ack_refused interactive_held_expiry_refused interactive_replayed_ack_refused interactive_released_disconnect_closes_scope interactive_s2_tree_reparent_refuses_after_closure interactive_silent_slots_expire_before_critical_response interactive_kernel_peer interactive_factory interactive_fair_pils_pila_pilr_exit42 queued_por_original_owner_submission)
             ;;
         recovery-scope) checks=(recovery_helper_cgroup_contained) ;;
         authority-callbacks)

@@ -4,9 +4,11 @@
 #include "broker.hpp"
 #include "broker_server.hpp"
 #include "broker_wire.hpp"
+#include "interactive_command_wire.hpp"
 #include "interactive_launch_wire.hpp"
 #include "launcher.hpp"
 #include "policy_image.hpp"
+#include "requester_submissions.hpp"
 #include "scope.hpp"
 #include "types.hpp"
 
@@ -107,6 +109,10 @@ constexpr char tree_error_canary[]{
     "/tmp/omarchy-interactive-tree-error",
 };
 constexpr char scope_marker_path[]{"/run/omarchy-privilege-lab/scope-marker"};
+constexpr char queued_submissions_path[]{
+    "/run/omarchy-privilege-lab/queued-requester-submissions",
+};
+constexpr char broker_private_key_path[]{"/var/lib/omarchy-privilege-lab/crypto/broker-key"};
 
 enum class InteractiveCase : std::uint8_t {
     released_exit,
@@ -117,9 +123,13 @@ enum class InteractiveCase : std::uint8_t {
     released_disconnect,
     released_tree,
     released_after_silent_slots,
+    queued_origin_proof,
 };
 
-[[nodiscard]] auto command_for(const InteractiveCase interactive_case) -> std::string_view {
+[[nodiscard]] auto request_hex(const privilege::RequestId &id) -> std::string;
+
+[[nodiscard]] auto command_for(const InteractiveCase interactive_case,
+                               const privilege::RouteId &route_id) -> std::string {
     if (interactive_case == InteractiveCase::released_exit ||
         interactive_case == InteractiveCase::released_after_silent_slots) {
         return "exit 42";
@@ -133,6 +143,11 @@ enum class InteractiveCase : std::uint8_t {
     }
     if (interactive_case == InteractiveCase::released_tree) {
         return "/usr/local/libexec/privilege_interactive_scope_suite tree-probe";
+    }
+    if (interactive_case == InteractiveCase::queued_origin_proof) {
+        return "/usr/local/libexec/privilege_interactive_scope_suite "
+               "queued-owner-probe " +
+               request_hex({.value = route_id.value});
     }
     return "touch /tmp/omarchy-interactive-wrong-operation-canary";
 }
@@ -734,6 +749,30 @@ auto close_silent_slot_control(const SilentSlotControl &control) -> void {
     return ::sendmsg(socket, &message, MSG_NOSIGNAL) == static_cast<ssize_t>(frame.size());
 }
 
+[[nodiscard]] auto send_frame_with_writers(const int socket, const privilege::ByteView frame,
+                                           const int stdout_writer, const int stderr_writer)
+    -> bool {
+    privilege::Bytes outbound{frame.begin(), frame.end()};
+    const std::array descriptors{stdout_writer, stderr_writer};
+    iovec vector{.iov_base = outbound.data(), .iov_len = outbound.size()};
+    std::array<char, CMSG_SPACE(sizeof(descriptors))> control{};
+    msghdr message{};
+    message.msg_iov = &vector;
+    message.msg_iovlen = 1U;
+    message.msg_control = control.data();
+    message.msg_controllen = control.size();
+    cmsghdr *const header = CMSG_FIRSTHDR(&message);
+    if (header == nullptr) {
+        return false;
+    }
+    header->cmsg_level = SOL_SOCKET;
+    header->cmsg_type = SCM_RIGHTS;
+    header->cmsg_len = CMSG_LEN(sizeof(descriptors));
+    // INVARIANT: exactly two SCM_RIGHTS descriptor slots.
+    std::memcpy(CMSG_DATA(header), descriptors.data(), sizeof(descriptors));
+    return ::sendmsg(socket, &message, MSG_NOSIGNAL) == static_cast<ssize_t>(frame.size());
+}
+
 struct ClientFrame final {
     privilege::Bytes bytes;
     int descriptor{-1};
@@ -768,6 +807,135 @@ struct ClientFrame final {
         .bytes = privilege::Bytes{input.begin(), input.begin() + count},
         .descriptor = descriptor,
     };
+}
+
+[[nodiscard]] auto route_from_hex(const std::string_view text)
+    -> std::optional<privilege::RouteId> {
+    if (text.size() != 32U) {
+        return std::nullopt;
+    }
+    privilege::RouteId route{};
+    for (std::size_t index{}; index < route.value.size(); ++index) {
+        unsigned int value{};
+        const char *const begin = text.data() + (index * 2U);
+        const auto parsed = std::from_chars(begin, begin + 2, value, 16);
+        if (parsed.ec != std::errc{} || parsed.ptr != begin + 2 || value > 255U) {
+            return std::nullopt;
+        }
+        route.value[index] = static_cast<std::byte>(value);
+    }
+    return route;
+}
+
+[[nodiscard]] auto request_from_file_name(const std::string_view name)
+    -> std::optional<privilege::RequestId> {
+    constexpr std::string_view prefix{"s-"};
+    if (!name.starts_with(prefix)) {
+        return std::nullopt;
+    }
+    const auto route = route_from_hex(name.substr(prefix.size()));
+    return route.has_value()
+               ? std::optional<privilege::RequestId>{privilege::RequestId{.value = route->value}}
+               : std::nullopt;
+}
+
+[[nodiscard]] auto durable_queued_submission_is_original() -> bool {
+    std::error_code error;
+    std::optional<privilege::RequestId> request_id;
+    std::size_t proof_markers{};
+    for (const auto &entry : std::filesystem::directory_iterator{queued_submissions_path, error}) {
+        if (error || !entry.is_regular_file(error) || error) {
+            return false;
+        }
+        const std::string name = entry.path().filename().string();
+        if (const auto parsed = request_from_file_name(name); parsed.has_value()) {
+            if (request_id.has_value()) {
+                return false;
+            }
+            request_id = *parsed;
+        } else if (name.starts_with("p-")) {
+            ++proof_markers;
+        } else if (name != ".nobackup") {
+            return false;
+        }
+    }
+    const auto store =
+        request_id.has_value()
+            ? privilege::RequesterSubmissionStore::open(queued_submissions_path)
+            : privilege::Result<std::unique_ptr<privilege::RequesterSubmissionStore>>{
+                  std::unexpected{privilege::Error::denied}};
+    const auto record = store.has_value()
+                            ? (*store)->lookup(*request_id)
+                            : privilege::Result<std::optional<privilege::RequesterSubmission>>{
+                                  std::unexpected{privilege::Error::denied}};
+    return request_id.has_value() && proof_markers == 1U && record.has_value() &&
+           record->has_value() && (*record)->requester_uid == 1000U &&
+           (*record)->original_caller.uid == 1000U && (*record)->original_caller.pid > 0 &&
+           (*record)->original_caller.start_identity != 0U &&
+           (*record)->requester_cgroup_identity != 0U &&
+           (*record)->invocation_digest.value.size() == 32U;
+}
+
+[[nodiscard]] auto queued_invocation() -> privilege::Invocation {
+    return {
+        .argv = {bytes("/usr/bin/true")},
+        .executable = {.path = bytes("/usr/bin/true"), .file_identity = bytes("guest-queued")},
+        .working_directory = bytes("/"),
+        .environment_policy = {.digest = bytes("guest-queued-environment")},
+        .stdin_policy = privilege::StdinPolicy::closed,
+        .output_recipient = {.machine = {.pinned_key = bytes("guest-output")}, .uid = 1000U},
+    };
+}
+
+[[nodiscard]] auto queued_owner_probe(const std::string_view route_text) -> bool {
+    const auto route = route_from_hex(route_text);
+    const auto invocation = queued_invocation();
+    const auto canonical = privilege::encode_invocation_record(invocation);
+    const privilege::QueueInteractiveCommandRequest request{
+        .route_id = route.value_or(privilege::RouteId{}),
+        .canonical_invocation = canonical.value_or(privilege::Bytes{}),
+        .mode = privilege::QueuedCommandMode::direct,
+    };
+    const auto encoded =
+        route.has_value() && canonical.has_value()
+            ? privilege::encode_queue_interactive_command_request(request)
+            : privilege::Result<privilege::Bytes>{std::unexpected{privilege::Error::invalid_input}};
+    const int client = connect_client();
+    const bool sent = client >= 0 && encoded.has_value() &&
+                      send_frame_with_writers(client, *encoded, STDOUT_FILENO, STDERR_FILENO);
+    const auto frame = sent ? receive_frame(client) : std::optional<ClientFrame>{};
+    if (client >= 0) {
+        (void)::close(client);
+    }
+    const auto reply = frame.has_value()
+                           ? privilege::decode_queue_interactive_command_reply(
+                                 frame->bytes, {.received_file_descriptors = 0U})
+                           : privilege::Result<privilege::QueueInteractiveCommandReply>{
+                                 std::unexpected{privilege::Error::unavailable}};
+    const bool queued = reply.has_value() &&
+                        std::holds_alternative<privilege::QueueInteractiveCommandReceipt>(*reply);
+    if (!queued || ::write(STDOUT_FILENO, "queued-owner-ready\n", 19U) != 19) {
+        return false;
+    }
+    (void)::signal(SIGHUP, SIG_IGN);
+    for (;;) {
+        (void)::pause();
+    }
+}
+
+[[nodiscard]] auto queued_owner_ready(const int pty_master) -> bool {
+    std::array<char, 64> output{};
+    for (int attempt{}; attempt < 40; ++attempt) {
+        pollfd ready{.fd = pty_master, .events = POLLIN, .revents = 0};
+        if (::poll(&ready, 1U, 50) > 0 && (ready.revents & POLLIN) != 0) {
+            const ssize_t count = ::read(pty_master, output.data(), output.size());
+            if (count > 0 && std::string_view{output.data(), static_cast<std::size_t>(count)}.find(
+                                 "queued-owner-ready\n") != std::string_view::npos) {
+                return true;
+            }
+        }
+    }
+    return false;
 }
 
 [[nodiscard]] auto post_release_probe_observes_refused_scope() -> bool {
@@ -1084,6 +1252,8 @@ struct PreparedInteractiveClient final {
     privilege::BrokerRouteLeaseInfo route_lease;
 };
 
+[[nodiscard]] auto pidfd_is_alive(int pidfd) -> bool;
+
 auto close_prepared_interactive_client(const PreparedInteractiveClient &prepared) -> void {
     (void)::close(prepared.launcher_pidfd);
     (void)::close(prepared.client);
@@ -1207,6 +1377,104 @@ auto close_prepared_interactive_client(const PreparedInteractiveClient &prepared
     const auto *const exited =
         record == nullptr ? nullptr : std::get_if<privilege::InteractiveExitExited>(&record->state);
     return exited != nullptr && exited->exit_code == 42U;
+}
+
+[[nodiscard]] auto
+queued_origin_proof_uses_original_owner(const PreparedInteractiveClient &prepared,
+                                        const privilege::Route &route) -> bool {
+    const privilege::InteractiveLaunchAcknowledgement acknowledgement{
+        .scope_id = prepared.launch.scope_id,
+        .route_id = prepared.launch.route_id,
+        .acknowledgement_nonce = prepared.launch.acknowledgement_nonce,
+        .launcher = prepared.launch.launcher,
+    };
+    const auto encoded_ack = privilege::encode_interactive_launch_acknowledgement(acknowledgement);
+    const bool released = encoded_ack.has_value() && send_frame(prepared.client, *encoded_ack);
+    const auto release_frame =
+        released ? receive_frame(prepared.client) : std::optional<ClientFrame>{};
+    const auto release_reply = release_frame.has_value()
+                                   ? privilege::decode_interactive_release_reply(
+                                         release_frame->bytes, {.received_file_descriptors = 0U})
+                                   : privilege::Result<privilege::InteractiveReleaseReply>{
+                                         std::unexpected{privilege::Error::unavailable}};
+    if (!release_reply.has_value() ||
+        !std::holds_alternative<privilege::InteractiveReleaseConfirmed>(*release_reply) ||
+        !queued_owner_ready(prepared.pty_master) || !pidfd_is_alive(prepared.launcher_pidfd)) {
+        close_prepared_interactive_client(prepared);
+        return false;
+    }
+    const auto encoded_read = privilege::encode_read_queued_interactive_command_request({
+        .route_id = route.id,
+    });
+    const bool read_sent = encoded_read.has_value() && send_frame(prepared.client, *encoded_read);
+    const auto read_frame =
+        read_sent ? receive_frame(prepared.client) : std::optional<ClientFrame>{};
+    const auto read_reply = read_frame.has_value()
+                                ? privilege::decode_read_queued_interactive_command_reply(
+                                      read_frame->bytes, {.received_file_descriptors = 0U})
+                                : privilege::Result<privilege::ReadQueuedInteractiveCommandReply>{
+                                      std::unexpected{privilege::Error::unavailable}};
+    const auto *const dispatch =
+        read_reply.has_value()
+            ? std::get_if<privilege::QueuedInteractiveCommandDispatch>(&*read_reply)
+            : nullptr;
+    privilege::Nonce nonce{};
+    const bool nonce_ready = ::getrandom(nonce.value.data(), nonce.value.size(), 0) ==
+                             static_cast<ssize_t>(nonce.value.size());
+    const privilege::QueuedOriginProofRequest proof{
+        .route_id = route.id,
+        .request_id = dispatch == nullptr ? privilege::RequestId{} : dispatch->request_id,
+        .ticket = dispatch == nullptr ? privilege::QueueTicket{} : dispatch->ticket,
+        .notice =
+            {
+                .request_id = dispatch == nullptr ? privilege::RequestId{} : dispatch->request_id,
+                .route_id = route.id,
+                .target_nonce = nonce,
+                .target_boot_identity = {.value = privilege::Bytes(32U, std::byte{0x4b})},
+                .target_policy_generation = route.policy_generation,
+                .invocation_digest = {.value = dispatch == nullptr
+                                                   ? privilege::Bytes{}
+                                                   : privilege::Bytes(
+                                                         dispatch->invocation_digest.value.begin(),
+                                                         dispatch->invocation_digest.value.end())},
+            },
+    };
+    const auto encoded_proof =
+        dispatch != nullptr && nonce_ready
+            ? privilege::encode_queued_origin_proof_request(proof)
+            : privilege::Result<privilege::Bytes>{std::unexpected{privilege::Error::invalid_input}};
+    const bool proof_sent =
+        encoded_proof.has_value() && send_frame(prepared.client, *encoded_proof);
+    const auto proof_frame =
+        proof_sent ? receive_frame(prepared.client) : std::optional<ClientFrame>{};
+    const auto proof_reply = proof_frame.has_value()
+                                 ? privilege::decode_queued_origin_proof_reply(
+                                       proof_frame->bytes, {.received_file_descriptors = 0U})
+                                 : privilege::Result<privilege::QueuedOriginProofReply>{
+                                       std::unexpected{privilege::Error::unavailable}};
+    const auto *const success =
+        proof_reply.has_value() ? std::get_if<privilege::QueuedOriginProofSuccess>(&*proof_reply)
+                                : nullptr;
+    const bool original =
+        success != nullptr && success->attestation.requester_caller.uid == 1000U &&
+        success->attestation.requester_caller.pid > 0 &&
+        success->attestation.requester_caller.pid != ::getpid() && dispatch != nullptr &&
+        std::ranges::equal(success->attestation.invocation_digest.value,
+                           dispatch->invocation_digest.value);
+    const bool replay_sent = original && send_frame(prepared.client, *encoded_proof);
+    const auto replay_frame =
+        replay_sent ? receive_frame(prepared.client) : std::optional<ClientFrame>{};
+    const auto replay_reply = replay_frame.has_value()
+                                  ? privilege::decode_queued_origin_proof_reply(
+                                        replay_frame->bytes, {.received_file_descriptors = 0U})
+                                  : privilege::Result<privilege::QueuedOriginProofReply>{
+                                        std::unexpected{privilege::Error::unavailable}};
+    const auto *const refusal =
+        replay_reply.has_value()
+            ? std::get_if<privilege::InteractiveCommandWireRefusal>(&*replay_reply)
+            : nullptr;
+    close_prepared_interactive_client(prepared);
+    return original && refusal != nullptr && refusal->error == privilege::Error::denied;
 }
 
 [[nodiscard]] auto query_interactive_exit(const PreparedInteractiveClient &prepared)
@@ -1391,7 +1659,11 @@ released_controller_disconnect_closes_scope(const PreparedInteractiveClient &pre
 }
 
 [[nodiscard]] auto finish_prepared_interactive(const PreparedInteractiveClient &prepared,
+                                               const privilege::Route &route,
                                                const InteractiveCase interactive_case) -> bool {
+    if (interactive_case == InteractiveCase::queued_origin_proof) {
+        return queued_origin_proof_uses_original_owner(prepared, route);
+    }
     if (interactive_case == InteractiveCase::held_wrong_operation) {
         return held_wrong_operation_is_refused(prepared);
     }
@@ -1511,7 +1783,7 @@ released_controller_disconnect_closes_scope(const PreparedInteractiveClient &pre
             {
                 bytes("/bin/sh"),
                 bytes("-c"),
-                bytes(command_for(interactive_case)),
+                bytes(command_for(interactive_case, route.id)),
             },
         .working_directory = "/",
         .environment = {"PATH=/home/ntw/.local/bin:/usr/bin:/bin"},
@@ -1541,7 +1813,7 @@ released_controller_disconnect_closes_scope(const PreparedInteractiveClient &pre
         close_clients(silent_clients);
         return false;
     }
-    const bool completed = finish_prepared_interactive(*prepared, interactive_case);
+    const bool completed = finish_prepared_interactive(*prepared, route, interactive_case);
     close_clients(silent_clients);
     return completed;
 }
@@ -1730,6 +2002,20 @@ run_fair_interactive_client(privilege::BrokerStatusServer &server, const gid_t w
         !write_policy(*authority, *route, *public_key)) {
         return false;
     }
+    std::error_code cleanup_error;
+    std::filesystem::remove_all(queued_submissions_path, cleanup_error);
+    if (cleanup_error ||
+        !std::filesystem::create_directory(queued_submissions_path, cleanup_error) ||
+        cleanup_error || ::chmod(queued_submissions_path, 0700U) != 0) {
+        return false;
+    }
+    std::ofstream no_backup{std::filesystem::path{queued_submissions_path} / ".nobackup"};
+    no_backup.close();
+    if (!no_backup.good() ||
+        ::chmod((std::filesystem::path{queued_submissions_path} / ".nobackup").c_str(), 0600U) !=
+            0) {
+        return false;
+    }
     (void)::unlink(wrong_operation_canary);
     (void)::unlink(replayed_ack_canary);
     (void)::unlink(disconnect_canary);
@@ -1742,6 +2028,8 @@ run_fair_interactive_client(privilege::BrokerStatusServer &server, const gid_t w
             .policy = policy_path,
             .outcomes = outcomes_path,
             .administrator_enrollment = administrator_enrollment_path,
+            .requester_submissions = queued_submissions_path,
+            .requester_signing_key = broker_private_key_path,
         });
     if (!server.has_value()) {
         return false;
@@ -1753,10 +2041,14 @@ run_fair_interactive_client(privilege::BrokerStatusServer &server, const gid_t w
     }
     const bool exited_success =
         child->information.si_code == CLD_EXITED && child->information.si_status == EXIT_SUCCESS;
+    const bool queued_submission_is_original =
+        interactive_case != InteractiveCase::queued_origin_proof ||
+        durable_queued_submission_is_original();
     std::cerr << "interactive_scope_server exchange served=" << child->served
               << " exited=" << exited_success << " status=" << child->information.si_status << '\n';
     (*server).reset();
     (void)::unlink(socket_path);
+    std::filesystem::remove_all(queued_submissions_path, cleanup_error);
     const bool wrong_operation_absent =
         interactive_case == InteractiveCase::released_exit ||
         interactive_case == InteractiveCase::released_replayed_ack ||
@@ -1768,7 +2060,8 @@ run_fair_interactive_client(privilege::BrokerStatusServer &server, const gid_t w
     (void)::unlink(replayed_ack_canary);
     (void)::unlink(disconnect_canary);
     remove_tree_canaries();
-    return child->served && exited_success && wrong_operation_absent && replay_canary_exactly_once;
+    return child->served && exited_success && queued_submission_is_original &&
+           wrong_operation_absent && replay_canary_exactly_once;
 }
 
 } // namespace
@@ -1779,6 +2072,9 @@ auto main(const int argc, char *const *const argv) -> int {
     }
     if (argc == 2 && std::string_view{argv[1]} == "tree-probe") {
         return tree_probe() ? EXIT_SUCCESS : EXIT_FAILURE;
+    }
+    if (argc == 3 && std::string_view{argv[1]} == "queued-owner-probe") {
+        return queued_owner_probe(argv[2]) ? EXIT_SUCCESS : EXIT_FAILURE;
     }
     if (argc != 2 || std::string_view{argv[1]} != "run" || !require_disposable_guest()) {
         std::cerr << "interactive scope fixture refuses outside the disposable "
@@ -1813,11 +2109,14 @@ auto main(const int argc, char *const *const argv) -> int {
     const bool tree = real_fair_interactive_exchange(InteractiveCase::released_tree);
     const bool silent_slots =
         real_fair_interactive_exchange(InteractiveCase::released_after_silent_slots);
+    const bool queued_origin_proof =
+        real_fair_interactive_exchange(InteractiveCase::queued_origin_proof);
     std::cerr << "interactive_scope_stage fair_pils_pila_pilr_exit42=" << exchange
               << " held_wrong_operation=" << wrong_operation
               << " held_mismatched_ack=" << mismatched_ack << " held_expiry=" << expiry
               << " replayed_ack=" << replayed_ack << " released_disconnect=" << disconnect
-              << " tree=" << tree << " silent_slots=" << silent_slots << '\n';
+              << " tree=" << tree << " silent_slots=" << silent_slots
+              << " queued_por=" << queued_origin_proof << '\n';
     const bool markers_written =
         write_marker("OMARCHY_PRIVILEGE_LAB "
                      "interactive_held_wrong_operation_refused passed\n") &&
@@ -1830,13 +2129,17 @@ auto main(const int argc, char *const *const argv) -> int {
         write_marker("OMARCHY_PRIVILEGE_LAB "
                      "interactive_s2_tree_reparent_refuses_after_closure passed\n") &&
         write_marker("OMARCHY_PRIVILEGE_LAB "
-                     "interactive_silent_slots_expire_before_critical_response passed\n") &&
+                     "interactive_silent_slots_expire_before_critical_response "
+                     "passed\n") &&
+        write_marker("OMARCHY_PRIVILEGE_LAB queued_por_original_owner_submission "
+                     "passed\n") &&
         write_marker("OMARCHY_PRIVILEGE_LAB interactive_kernel_peer passed\n") &&
         write_marker("OMARCHY_PRIVILEGE_LAB interactive_factory passed\n") &&
         write_marker("OMARCHY_PRIVILEGE_LAB "
                      "interactive_fair_pils_pila_pilr_exit42 passed\n");
     if (!exchange || !wrong_operation || !mismatched_ack || !expiry || !replayed_ack ||
-        !disconnect || !tree || !silent_slots || !markers_written || !rewind_marker_channel()) {
+        !disconnect || !tree || !silent_slots || !queued_origin_proof || !markers_written ||
+        !rewind_marker_channel()) {
         return guest_unavailable;
     }
     return EXIT_SUCCESS;

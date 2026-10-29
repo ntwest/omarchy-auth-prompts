@@ -482,9 +482,15 @@ interactive_scope_input_paths=(
     privilege/lab/interactive_scope_suite.cpp
     privilege/native/interactive_launch_wire.hpp privilege/native/interactive_launch_wire.cpp
     privilege/native/interactive_exit.hpp privilege/native/interactive_exit.cpp
+    privilege/native/interactive_command_wire.hpp privilege/native/interactive_command_wire.cpp
+    privilege/native/queued_command.hpp privilege/native/queued_command.cpp
+    privilege/native/requester_origin_proof.hpp privilege/native/requester_origin_proof.cpp
+    privilege/native/requester_submissions.hpp privilege/native/requester_submissions.cpp
     tests/native/privilege/interactive_launch_wire_test.cpp
     tests/native/privilege/interactive_exit_test.cpp
+    tests/native/privilege/interactive_command_wire_test.cpp
     .privilege-build/native/privilege_interactive_scope_suite
+    .privilege-build/crypto/review22-production/privilege-broker-sign
 )
 recovery_scope_input_paths=(
     privilege/lab/guest-run.sh privilege/lab/run.sh privilege/lab/prepare.sh
@@ -614,7 +620,7 @@ authority_seed_paths=(
     ssh-keygen ssh-sk-helper sk-dummy.so authority-one-sign authority-one-askpass
 )
 authority_one_seed_paths=("${authority_seed_paths[@]}")
-interactive_scope_seed_paths=("${authority_seed_paths[@]}" interactive-scope-suite)
+interactive_scope_seed_paths=("${authority_seed_paths[@]}" interactive-scope-suite production-broker-signer)
 recovery_scope_seed_paths=(guest-run.sh recovery-scope-suite)
 lifecycle_seed_paths=(
     guest-run.sh authority-suite policy-suite policy-transition
@@ -665,6 +671,7 @@ authority_one_stage_pairs=("${authority_stage_pairs[@]}")
 interactive_scope_stage_pairs=(
     "${authority_stage_pairs[@]}"
     .privilege-build/native/privilege_interactive_scope_suite\|interactive-scope-suite
+    .privilege-build/crypto/review22-production/privilege-broker-sign\|production-broker-signer
 )
 recovery_scope_stage_pairs=(
     privilege/lab/guest-run.sh\|guest-run.sh
