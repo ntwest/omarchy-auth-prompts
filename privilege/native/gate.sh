@@ -185,10 +185,6 @@ readonly broker_wire_test="${repository_dir}/tests/native/privilege/broker_wire_
 readonly maintenance_wire_header="${source_dir}/maintenance_wire.hpp"
 readonly maintenance_wire="${source_dir}/maintenance_wire.cpp"
 readonly maintenance_wire_test="${repository_dir}/tests/native/privilege/maintenance_wire_test.cpp"
-readonly admission_handoff_wire_header="${source_dir}/admission_handoff_wire.hpp"
-readonly admission_handoff_wire="${source_dir}/admission_handoff_wire.cpp"
-readonly admission_handoff_main="${source_dir}/admission_handoff_main.cpp"
-readonly admission_handoff_wire_test="${repository_dir}/tests/native/privilege/admission_handoff_wire_test.cpp"
 readonly closed_status_wire_header="${source_dir}/closed_status_wire.hpp"
 readonly closed_status_wire="${source_dir}/closed_status_wire.cpp"
 readonly closed_status_wire_test="${repository_dir}/tests/native/privilege/closed_status_wire_test.cpp"
@@ -297,7 +293,6 @@ run_format() {
         "${broker_header}" "${broker}" "${broker_test}" \
         "${broker_wire_header}" "${broker_wire}" "${broker_wire_test}" \
         "${maintenance_wire_header}" "${maintenance_wire}" "${maintenance_wire_test}" \
-        "${admission_handoff_wire_header}" "${admission_handoff_wire}" "${admission_handoff_main}" "${admission_handoff_wire_test}" \
         "${closed_status_wire_header}" "${closed_status_wire}" "${closed_status_wire_test}" \
         "${closed_status_client_header}" "${closed_status_client}" "${closed_status_client_test}" \
         "${activation_transaction_header}" "${activation_transaction}" \
@@ -368,7 +363,6 @@ run_lint() {
         "${target_seat_state}" "${target_seat_state_test}" \
         "${broker}" "${broker_test}" "${broker_wire}" "${broker_wire_test}" \
         "${maintenance_wire}" "${maintenance_wire_test}" \
-        "${admission_handoff_wire}" "${admission_handoff_main}" "${admission_handoff_wire_test}" \
         "${closed_status_wire}" "${closed_status_wire_test}" \
         "${closed_status_client}" "${closed_status_client_test}" \
         "${activation_transaction}" "${activation_transaction_begin_test}" "${current_policy_witness}" "${lifecycle_lock}" "${lifecycle_records_test}" \

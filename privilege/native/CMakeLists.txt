@@ -549,14 +549,6 @@ target_include_directories(omarchy_privilege_maintenance_wire PUBLIC "${CMAKE_CU
 target_compile_features(omarchy_privilege_maintenance_wire PUBLIC cxx_std_23)
 set_target_properties(omarchy_privilege_maintenance_wire PROPERTIES CXX_EXTENSIONS OFF)
 
-add_library(omarchy_privilege_admission_handoff_wire
-    "${CMAKE_CURRENT_SOURCE_DIR}/admission_handoff_wire.cpp")
-add_library(omarchy::privilege_admission_handoff_wire ALIAS omarchy_privilege_admission_handoff_wire)
-target_link_libraries(omarchy_privilege_admission_handoff_wire PUBLIC omarchy::privilege_types)
-target_include_directories(omarchy_privilege_admission_handoff_wire PUBLIC
-    "${CMAKE_CURRENT_SOURCE_DIR}")
-target_compile_features(omarchy_privilege_admission_handoff_wire PUBLIC cxx_std_23)
-set_target_properties(omarchy_privilege_admission_handoff_wire PROPERTIES CXX_EXTENSIONS OFF)
 
 add_library(omarchy_privilege_closed_status_wire
     "${CMAKE_CURRENT_SOURCE_DIR}/closed_status_wire.cpp")
@@ -624,15 +616,6 @@ target_link_libraries(omarchy_privilege_activation_transaction_begin PRIVATE
     omarchy::privilege_lifecycle_records)
 set_target_properties(omarchy_privilege_activation_transaction_begin PROPERTIES CXX_EXTENSIONS OFF)
 
-add_executable(omarchy_privilege_admission_handoff
-    "${CMAKE_CURRENT_SOURCE_DIR}/admission_handoff_main.cpp"
-)
-target_link_libraries(omarchy_privilege_admission_handoff PRIVATE
-    omarchy::privilege_admission_handoff_wire)
-set_target_properties(omarchy_privilege_admission_handoff PROPERTIES
-    CXX_EXTENSIONS OFF
-    OUTPUT_NAME "privilege-admission-handoff"
-)
 
 if(BUILD_TESTING)
     add_library(omarchy_privilege_lifecycle_records_test_harness
@@ -655,7 +638,7 @@ add_library(omarchy_privilege_broker_server "${CMAKE_CURRENT_SOURCE_DIR}/broker_
 add_library(omarchy::privilege_broker_server ALIAS omarchy_privilege_broker_server)
 target_link_libraries(omarchy_privilege_broker_server PUBLIC omarchy::privilege_broker_wire
     omarchy::privilege_maintenance_wire omarchy::privilege_closed_status_wire
-    omarchy::privilege_admission_handoff_wire
+
     omarchy::privilege_lifecycle_records
     omarchy::privilege_authentication_settlement
     omarchy::privilege_interactive_command_wire
@@ -682,7 +665,7 @@ if(BUILD_TESTING)
     )
     target_link_libraries(omarchy_privilege_broker_server_test_harness PUBLIC
         omarchy::privilege_broker_wire omarchy::privilege_maintenance_wire
-        omarchy::privilege_closed_status_wire omarchy::privilege_admission_handoff_wire
+        omarchy::privilege_closed_status_wire
         omarchy::privilege_lifecycle_records omarchy::privilege_authentication_settlement
         omarchy::privilege_interactive_command_wire omarchy::privilege_scope omarchy::privilege_status_runtime
         omarchy::privilege_status_wire omarchy::privilege_requester_origin_proof
@@ -1463,12 +1446,6 @@ add_executable(privilege_maintenance_wire_test
 target_link_libraries(privilege_maintenance_wire_test PRIVATE omarchy::privilege_maintenance_wire)
 set_target_properties(privilege_maintenance_wire_test PROPERTIES CXX_EXTENSIONS OFF)
 
-add_executable(privilege_admission_handoff_wire_test
-    "${CMAKE_CURRENT_SOURCE_DIR}/../../tests/native/privilege/admission_handoff_wire_test.cpp"
-)
-target_link_libraries(privilege_admission_handoff_wire_test PRIVATE
-    omarchy::privilege_admission_handoff_wire)
-set_target_properties(privilege_admission_handoff_wire_test PROPERTIES CXX_EXTENSIONS OFF)
 
 add_executable(privilege_closed_status_wire_test
     "${CMAKE_CURRENT_SOURCE_DIR}/../../tests/native/privilege/closed_status_wire_test.cpp"
@@ -1559,14 +1536,8 @@ set_target_properties(privilege_broker_executor_test PROPERTIES CXX_EXTENSIONS O
 if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
     foreach(target omarchy_privilege_recovery_test_harness omarchy_privilege_offline_scope_admission omarchy_privilege_recovery_admission omarchy_privilege_recovery_service omarchy_privilege_recovery_client privilege_recovery_admission_test omarchy_privilege_policy omarchy_privilege_profile_preparer_core omarchy_privilege_invocation_inspect_core omarchy_privilege_protocol omarchy_privilege_status_protocol omarchy_privilege_status_wire omarchy_privilege_status_session omarchy_privilege_outcomes omarchy_privilege_requester_submissions omarchy_privilege_requester_status_proof omarchy_privilege_requester_status_proof_wire omarchy_privilege_requester_origin_proof omarchy_privilege_requester_proof_wire omarchy_privilege_seat_observation omarchy_privilege_seat_observation_wire omarchy_privilege_seat_signing_wire omarchy_privilege_seat_observation_signer omarchy_privilege_seat_observation_issuer omarchy_privilege_seat_observation_verifier omarchy_privilege_seat_challenge_verifier omarchy_privilege_seat_lock_source omarchy_privilege_seat_runtime_sources omarchy_privilege_popup_admission omarchy_privilege_popup_admission_issuer omarchy_privilege_seat_popup_service omarchy_privilege_seat_admission_wire omarchy_privilege_seat_popup_request_verifier omarchy_privilege_root_seat_admission_controller omarchy_privilege_seat_admission_socket omarchy_privilege_seat_signing_socket omarchy_privilege_root_popup_reply_endpoint omarchy_privilege_seat_context_socket omarchy_privilege_seat_service_configuration omarchy_privilege_seat_key_binding omarchy_privilege_target_exchange_wire omarchy_privilege_status_owner_adapter omarchy_privilege_status_helper_crypto omarchy_privilege_status_runtime omarchy_privilege_origin_preflight
                    omarchy_privilege_scope omarchy_privilege_broker omarchy_privilege_broker_wire omarchy_privilege_maintenance_wire omarchy_privilege_closed_status_wire omarchy_privilege_closed_status_client omarchy_privilege_target_authentication_turn_wire
-<<<<<<< HEAD
                    omarchy_privilege_broker_server omarchy_privilege_broker_executor omarchy_privilege_interactive_launch_wire omarchy_privilege_interactive_exit omarchy_privilege_seat_inbox_controller omarchy_privilege_seat_controller_role omarchy_privilege_interactive_command_wire omarchy_privilege_queued_command
-=======
-                   omarchy_privilege_admission_handoff_wire
-                   omarchy_privilege_broker_server omarchy_privilege_broker_executor omarchy_privilege_interactive_launch_wire omarchy_privilege_interactive_exit omarchy_privilege_seat_inbox_controller omarchy_privilege_interactive_command_wire omarchy_privilege_queued_command
->>>>>>> 48baca6 (feat: gate seat activation on durable acknowledgement)
                    omarchy_privilege_broker_service omarchy_privilege_policy_check_core omarchy_privilege_policy_check omarchy_privilege_profile_preparer omarchy_privilege_invocation_inspect omarchy_privilege_seat_service
-                   omarchy_privilege_admission_handoff
                    omarchy_privilege_launcher omarchy_privilege_target_controller omarchy_privilege_target_seat_state privilege_types_test
                    privilege_policy_image_test privilege_authority_instance_version_test privilege_profile_preparer_test privilege_policy_suite privilege_invocation_inspect_test privilege_protocol_test privilege_status_protocol_test privilege_status_wire_test privilege_status_session_test privilege_status_owner_adapter_test privilege_status_helper_crypto_test privilege_status_runtime_test privilege_origin_preflight_test
                    privilege_pending_auth_agent privilege_outcomes_test privilege_requester_submissions_test privilege_scope_suite privilege_recovery_scope_suite
@@ -1575,12 +1546,7 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
                    privilege_scope_test privilege_authority_suite privilege_callback_suite
                    privilege_launcher_test privilege_target_controller_test privilege_target_seat_state_test privilege_polkit_agent_test privilege_authority_marker_test
                    privilege_scope_outcome_marker_test privilege_broker_test privilege_policy_check_test privilege_broker_wire_test privilege_maintenance_wire_test privilege_closed_status_wire_test privilege_closed_status_client_test
-<<<<<<< HEAD
                    privilege_broker_executor_test privilege_interactive_launch_wire_test privilege_interactive_exit_test privilege_interactive_command_wire_test privilege_seat_controller_role_test privilege_queued_command_test privilege_interactive_broker_factory_test)
-=======
-                   privilege_admission_handoff_wire_test
-                   privilege_broker_executor_test privilege_interactive_launch_wire_test privilege_interactive_exit_test privilege_interactive_command_wire_test privilege_queued_command_test privilege_interactive_broker_factory_test)
->>>>>>> 48baca6 (feat: gate seat activation on durable acknowledgement)
         target_compile_options(${target} PRIVATE
             -Wall
             -Wextra
@@ -1641,14 +1607,8 @@ endif()
 if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
     foreach(target omarchy_privilege_recovery_test_harness omarchy_privilege_offline_scope_admission omarchy_privilege_recovery_admission omarchy_privilege_recovery_service omarchy_privilege_recovery_client privilege_recovery_admission_test omarchy_privilege_policy omarchy_privilege_profile_preparer_core omarchy_privilege_invocation_inspect_core omarchy_privilege_protocol omarchy_privilege_status_protocol omarchy_privilege_status_wire omarchy_privilege_status_session omarchy_privilege_outcomes omarchy_privilege_requester_submissions omarchy_privilege_requester_status_proof omarchy_privilege_requester_status_proof_wire omarchy_privilege_requester_origin_proof omarchy_privilege_requester_proof_wire omarchy_privilege_seat_observation omarchy_privilege_seat_observation_wire omarchy_privilege_seat_signing_wire omarchy_privilege_seat_observation_signer omarchy_privilege_seat_observation_issuer omarchy_privilege_seat_observation_verifier omarchy_privilege_seat_challenge_verifier omarchy_privilege_seat_lock_source omarchy_privilege_seat_runtime_sources omarchy_privilege_popup_admission omarchy_privilege_popup_admission_issuer omarchy_privilege_seat_popup_service omarchy_privilege_seat_admission_wire omarchy_privilege_seat_popup_request_verifier omarchy_privilege_root_seat_admission_controller omarchy_privilege_seat_admission_socket omarchy_privilege_seat_signing_socket omarchy_privilege_root_popup_reply_endpoint omarchy_privilege_seat_context_socket omarchy_privilege_seat_service_configuration omarchy_privilege_seat_key_binding omarchy_privilege_target_exchange_wire omarchy_privilege_status_owner_adapter omarchy_privilege_status_helper_crypto omarchy_privilege_status_runtime omarchy_privilege_origin_preflight
                    omarchy_privilege_scope omarchy_privilege_broker omarchy_privilege_broker_wire omarchy_privilege_maintenance_wire omarchy_privilege_closed_status_wire omarchy_privilege_closed_status_client omarchy_privilege_target_authentication_turn_wire
-<<<<<<< HEAD
                    omarchy_privilege_broker_server omarchy_privilege_broker_executor omarchy_privilege_interactive_launch_wire omarchy_privilege_interactive_exit omarchy_privilege_seat_inbox_controller omarchy_privilege_seat_controller_role omarchy_privilege_interactive_command_wire omarchy_privilege_queued_command
-=======
-                   omarchy_privilege_admission_handoff_wire
-                   omarchy_privilege_broker_server omarchy_privilege_broker_executor omarchy_privilege_interactive_launch_wire omarchy_privilege_interactive_exit omarchy_privilege_seat_inbox_controller omarchy_privilege_interactive_command_wire omarchy_privilege_queued_command
->>>>>>> 48baca6 (feat: gate seat activation on durable acknowledgement)
                    omarchy_privilege_broker_service omarchy_privilege_policy_check_core omarchy_privilege_policy_check omarchy_privilege_profile_preparer omarchy_privilege_invocation_inspect omarchy_privilege_seat_service
-                   omarchy_privilege_admission_handoff
                    omarchy_privilege_launcher omarchy_privilege_target_controller omarchy_privilege_target_seat_state privilege_types_test
                    privilege_policy_image_test privilege_authority_instance_version_test privilege_profile_preparer_test privilege_policy_suite privilege_invocation_inspect_test privilege_protocol_test privilege_status_protocol_test privilege_status_wire_test privilege_status_session_test privilege_status_owner_adapter_test privilege_status_helper_crypto_test privilege_status_runtime_test privilege_origin_preflight_test
                    privilege_pending_auth_agent privilege_outcomes_test privilege_requester_submissions_test privilege_scope_suite privilege_recovery_scope_suite
@@ -1657,12 +1617,7 @@ if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
                    privilege_scope_test privilege_authority_suite privilege_callback_suite
                    privilege_launcher_test privilege_target_controller_test privilege_target_seat_state_test privilege_polkit_agent_test privilege_authority_marker_test
                    privilege_scope_outcome_marker_test privilege_broker_test privilege_policy_check_test privilege_broker_wire_test privilege_maintenance_wire_test privilege_closed_status_wire_test privilege_closed_status_client_test
-<<<<<<< HEAD
                    privilege_broker_executor_test privilege_interactive_launch_wire_test privilege_interactive_exit_test privilege_interactive_command_wire_test privilege_seat_controller_role_test privilege_queued_command_test privilege_interactive_broker_factory_test)
-=======
-                   privilege_admission_handoff_wire_test
-                   privilege_broker_executor_test privilege_interactive_launch_wire_test privilege_interactive_exit_test privilege_interactive_command_wire_test privilege_queued_command_test privilege_interactive_broker_factory_test)
->>>>>>> 48baca6 (feat: gate seat activation on durable acknowledgement)
         target_compile_options(${target} PRIVATE -Wimplicit-fallthrough)
     endforeach()
     foreach(target omarchy_privilege_lifecycle_lock omarchy_privilege_authentication_settlement
@@ -1751,7 +1706,6 @@ if(BUILD_TESTING)
     add_test(NAME privilege_policy_check_test COMMAND privilege_policy_check_test)
     add_test(NAME privilege_broker_wire_test COMMAND privilege_broker_wire_test)
     add_test(NAME privilege_maintenance_wire_test COMMAND privilege_maintenance_wire_test)
-    add_test(NAME privilege_admission_handoff_wire_test COMMAND privilege_admission_handoff_wire_test)
     add_test(NAME privilege_closed_status_wire_test COMMAND privilege_closed_status_wire_test)
     add_test(NAME privilege_closed_status_client_test COMMAND privilege_closed_status_client_test)
     add_test(NAME privilege_lifecycle_records_test COMMAND privilege_lifecycle_records_test)
