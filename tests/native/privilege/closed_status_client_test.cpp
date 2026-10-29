@@ -16,6 +16,7 @@
 #include <fcntl.h>
 #include <filesystem>
 #include <fstream>
+#include <iostream>
 #include <sched.h>
 #include <string>
 #include <string_view>
@@ -144,6 +145,26 @@ enum class ReplyKind {
     return ::write(descriptor, ready.data(), ready.size()) == static_cast<ssize_t>(ready.size());
 }
 
+[[nodiscard]] auto fills_listener_backlog(const std::filesystem::path &path,
+                                          std::vector<Descriptor> &connections) -> bool {
+    const sockaddr_un address = address_for(path);
+    constexpr unsigned int maximum_connections{8U};
+    for (unsigned int attempt{}; attempt < maximum_connections; ++attempt) {
+        Descriptor connection{::socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | SOCK_NONBLOCK, 0)};
+        if (connection.get() < 0) {
+            return false;
+        }
+        if (::connect(connection.get(),
+                      // INVARIANT: address is initialized and sockaddr_un begins with sa_family_t.
+                      reinterpret_cast<const sockaddr *>(&address), sizeof(address)) == 0) {
+            connections.emplace_back(std::move(connection));
+            continue;
+        }
+        return errno == EAGAIN && !connections.empty();
+    }
+    return false;
+}
+
 [[nodiscard]] auto activation_witness() -> privilege::CurrentPolicyWitness {
     const auto bytes = [](const std::byte value, const std::size_t size) -> privilege::Bytes {
         return {size, value};
@@ -160,8 +181,15 @@ enum class ReplyKind {
     };
 }
 
+[[nodiscard]] auto waits_for_parent_stop(const int descriptor) -> bool {
+    pollfd pending{.fd = descriptor, .events = POLLIN, .revents = 0};
+    const int ready = ::poll(&pending, 1U, static_cast<int>(fixture_timeout.count()));
+    const auto stop_events = static_cast<unsigned int>(POLLIN | POLLHUP);
+    return ready == 1 && (static_cast<unsigned int>(pending.revents) & stop_events) != 0U;
+}
+
 auto serve_fixture(const std::filesystem::path &path, const ReplyKind kind,
-                   const int readiness_descriptor) -> void {
+                   const int readiness_descriptor, const int stop_descriptor) -> void {
     const Descriptor listener{::socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0)};
     const sockaddr_un address = address_for(path);
     const bool bound = listener.get() >= 0 &&
@@ -171,23 +199,19 @@ auto serve_fixture(const std::filesystem::path &path, const ReplyKind kind,
                        ::listen(listener.get(), 1) == 0 && notify_ready(readiness_descriptor);
     (void)::close(readiness_descriptor);
     if (!bound || kind == ReplyKind::dead) {
+        (void)::close(stop_descriptor);
         _exit(bound && kind == ReplyKind::dead ? 0 : 1);
     }
     const Descriptor client{::accept4(listener.get(), nullptr, nullptr, SOCK_CLOEXEC)};
     std::array<std::byte, 16U> request{};
-    const ssize_t received =
-        client.get() >= 0 ? ::recv(client.get(), request.data(), request.size(), 0) : -1;
+    const ssize_t received = ::recv(client.get(), request.data(), request.size(), 0);
     const auto expected = privilege::encode_closed_status_wire_request();
     constexpr std::size_t expected_request_size{5U};
     if (!std::cmp_equal(received, expected_request_size) || !expected.has_value() ||
         !std::equal(request.begin(), request.begin() + expected_request_size, expected->begin(),
                     expected->end())) {
+        (void)::close(stop_descriptor);
         _exit(1);
-    }
-    if (kind == ReplyKind::unresponsive) {
-        pollfd pending{.fd = client.get(), .events = 0, .revents = 0};
-        (void)::poll(&pending, 1U, 500);
-        _exit(0);
     }
     auto response =
         kind == ReplyKind::closed
@@ -196,35 +220,49 @@ auto serve_fixture(const std::filesystem::path &path, const ReplyKind kind,
                   .error = privilege::Error::denied,
               });
     if (!response.has_value()) {
+        (void)::close(stop_descriptor);
         _exit(1);
     }
-    if (kind != ReplyKind::with_descriptor) {
-        _exit(::send(client.get(), response->data(), response->size(), MSG_NOSIGNAL) ==
-                      static_cast<ssize_t>(response->size())
-                  ? 0
-                  : 1);
+    if (kind == ReplyKind::unresponsive) {
+        const bool stopped = waits_for_parent_stop(stop_descriptor);
+        (void)::close(stop_descriptor);
+        _exit(stopped ? 0 : 1);
     }
-    const Descriptor transferred{::open("/dev/null", O_RDONLY | O_CLOEXEC | O_NOFOLLOW)};
-    alignas(cmsghdr) std::array<std::byte, CMSG_SPACE(sizeof(int))> control{};
-    iovec payload{.iov_base = response->data(), .iov_len = response->size()};
-    msghdr message{};
-    message.msg_iov = &payload;
-    message.msg_iovlen = 1U;
-    message.msg_control = control.data();
-    message.msg_controllen = control.size();
-    cmsghdr *const header = CMSG_FIRSTHDR(&message);
-    if (transferred.get() < 0 || header == nullptr) {
+    if (kind != ReplyKind::with_descriptor &&
+        ::send(client.get(), response->data(), response->size(), MSG_NOSIGNAL) !=
+            static_cast<ssize_t>(response->size())) {
+        (void)::close(stop_descriptor);
         _exit(1);
     }
-    header->cmsg_level = SOL_SOCKET;
-    header->cmsg_type = SCM_RIGHTS;
-    header->cmsg_len = CMSG_LEN(sizeof(int));
-    const int transferred_descriptor = transferred.get();
-    // INVARIANT: control reserves one checked int descriptor payload.
-    std::memcpy(CMSG_DATA(header), &transferred_descriptor, sizeof(transferred_descriptor));
-    _exit(::sendmsg(client.get(), &message, MSG_NOSIGNAL) == static_cast<ssize_t>(response->size())
-              ? 0
-              : 1);
+    if (kind == ReplyKind::with_descriptor) {
+        const Descriptor transferred{::open("/dev/null", O_RDONLY | O_CLOEXEC | O_NOFOLLOW)};
+        alignas(cmsghdr) std::array<std::byte, CMSG_SPACE(sizeof(int))> control{};
+        iovec payload{.iov_base = response->data(), .iov_len = response->size()};
+        msghdr message{};
+        message.msg_iov = &payload;
+        message.msg_iovlen = 1U;
+        message.msg_control = control.data();
+        message.msg_controllen = control.size();
+        cmsghdr *const header = CMSG_FIRSTHDR(&message);
+        if (transferred.get() < 0 || header == nullptr) {
+            (void)::close(stop_descriptor);
+            _exit(1);
+        }
+        header->cmsg_level = SOL_SOCKET;
+        header->cmsg_type = SCM_RIGHTS;
+        header->cmsg_len = CMSG_LEN(sizeof(int));
+        const int transferred_descriptor = transferred.get();
+        // INVARIANT: control reserves one checked int descriptor payload.
+        std::memcpy(CMSG_DATA(header), &transferred_descriptor, sizeof(transferred_descriptor));
+        if (::sendmsg(client.get(), &message, MSG_NOSIGNAL) !=
+            static_cast<ssize_t>(response->size())) {
+            (void)::close(stop_descriptor);
+            _exit(1);
+        }
+    }
+    const bool stopped = waits_for_parent_stop(stop_descriptor);
+    (void)::close(stop_descriptor);
+    _exit(stopped ? 0 : 1);
 }
 
 auto serve_saturated_listener(const std::filesystem::path &path, const int readiness_descriptor,
@@ -235,9 +273,12 @@ auto serve_saturated_listener(const std::filesystem::path &path, const int readi
                        ::bind(listener.get(),
                               // INVARIANT: sockaddr_un begins with sa_family_t.
                               reinterpret_cast<const sockaddr *>(&address), sizeof(address)) == 0 &&
-                       ::listen(listener.get(), 1) == 0 && notify_ready(readiness_descriptor);
+                       ::listen(listener.get(), 1) == 0;
+    std::vector<Descriptor> queued_connections;
+    const bool saturated = bound && fills_listener_backlog(path, queued_connections) &&
+                           notify_ready(readiness_descriptor);
     (void)::close(readiness_descriptor);
-    if (!bound) {
+    if (!saturated) {
         _exit(1);
     }
     pollfd pending{.fd = stop_descriptor, .events = POLLIN, .revents = 0};
@@ -275,21 +316,39 @@ auto serve_saturated_listener(const std::filesystem::path &path, const int readi
 
 [[nodiscard]] auto run_fixture(const std::filesystem::path &path, const ReplyKind kind,
                                const std::filesystem::path &expected_executable) -> bool {
-    int pipe_descriptors[2]{};
-    if (::pipe2(pipe_descriptors, O_CLOEXEC) != 0) {
+    int ready_pipe[2]{-1, -1};
+    int stop_pipe[2]{-1, -1};
+    if (::pipe2(ready_pipe, O_CLOEXEC) != 0 || ::pipe2(stop_pipe, O_CLOEXEC) != 0) {
+        if (ready_pipe[0] >= 0) {
+            (void)::close(ready_pipe[0]);
+        }
+        if (ready_pipe[1] >= 0) {
+            (void)::close(ready_pipe[1]);
+        }
+        if (stop_pipe[0] >= 0) {
+            (void)::close(stop_pipe[0]);
+        }
+        if (stop_pipe[1] >= 0) {
+            (void)::close(stop_pipe[1]);
+        }
         return false;
     }
-    const Descriptor reader{pipe_descriptors[0]};
-    const int writer = pipe_descriptors[1];
+    const Descriptor reader{ready_pipe[0]};
+    const int ready_writer = ready_pipe[1];
+    const int stop_reader = stop_pipe[0];
+    Descriptor stop_writer{stop_pipe[1]};
     const int child = ::fork();
     if (child < 0) {
-        (void)::close(writer);
+        (void)::close(ready_writer);
+        (void)::close(stop_reader);
         return false;
     }
     if (child == 0) {
-        serve_fixture(path, kind, writer);
+        (void)::close(stop_writer.release());
+        serve_fixture(path, kind, ready_writer, stop_reader);
     }
-    (void)::close(writer);
+    (void)::close(ready_writer);
+    (void)::close(stop_reader);
     std::array<char, 1U> ready{};
     const bool listening =
         ::read(reader.get(), ready.data(), ready.size()) == static_cast<ssize_t>(ready.size());
@@ -297,27 +356,9 @@ auto serve_saturated_listener(const std::filesystem::path &path, const int readi
         listening ? privilege::ClosedStatusClientTestAccess::prove_closed_broker(
                         path, expected_executable)
                   : privilege::Result<void>{std::unexpected{privilege::Error::unavailable}};
-    return wait_for_child(child) && result.has_value();
-}
-
-[[nodiscard]] auto fills_listener_backlog(const std::filesystem::path &path,
-                                          std::vector<Descriptor> &connections) -> bool {
-    const sockaddr_un address = address_for(path);
-    constexpr unsigned int maximum_connections{8U};
-    for (unsigned int attempt{}; attempt < maximum_connections; ++attempt) {
-        Descriptor connection{::socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | SOCK_NONBLOCK, 0)};
-        if (connection.get() < 0) {
-            return false;
-        }
-        if (::connect(connection.get(),
-                      // INVARIANT: address is initialized and sockaddr_un begins with sa_family_t.
-                      reinterpret_cast<const sockaddr *>(&address), sizeof(address)) == 0) {
-            connections.emplace_back(std::move(connection));
-            continue;
-        }
-        return errno == EAGAIN && !connections.empty();
-    }
-    return false;
+    (void)::close(stop_writer.release());
+    const bool child_succeeded = wait_for_child(child);
+    return listening && result.has_value() && child_succeeded;
 }
 
 [[nodiscard]] auto reads_probe_outcome(const int descriptor, char &outcome) -> bool {
@@ -326,6 +367,14 @@ auto serve_saturated_listener(const std::filesystem::path &path, const int readi
     return ready == 1 &&
            (static_cast<unsigned int>(pending.revents) & static_cast<unsigned int>(POLLIN)) != 0U &&
            ::read(descriptor, &outcome, 1U) == 1;
+}
+
+[[nodiscard]] auto check_fixture_condition(const bool condition, const std::string_view name)
+    -> bool {
+    if (!condition) {
+        std::cerr << "closed status fixture failed: " << name << '\n';
+    }
+    return condition;
 }
 
 [[nodiscard]] auto
@@ -368,10 +417,8 @@ saturated_backlog_refuses_before_pending_write(const std::filesystem::path &path
     (void)::close(ready_writer);
     (void)::close(stop_reader);
     std::array<char, 1U> ready{};
-    std::vector<Descriptor> connections;
     const bool saturated = ::read(ready_reader.get(), ready.data(), ready.size()) ==
-                               static_cast<ssize_t>(ready.size()) &&
-                           fills_listener_backlog(path, connections);
+                           static_cast<ssize_t>(ready.size());
     int outcome_pipe[2]{};
     const bool made_outcome_pipe = saturated && ::pipe2(outcome_pipe, O_CLOEXEC) == 0;
     const Descriptor outcome_reader{made_outcome_pipe ? outcome_pipe[0] : -1};
@@ -394,13 +441,19 @@ saturated_backlog_refuses_before_pending_write(const std::filesystem::path &path
     char outcome{};
     const bool refused = probe > 0 && reads_probe_outcome(outcome_reader.get(), outcome) &&
                          wait_for_child(probe) && outcome == 'F';
-    connections.clear();
     (void)::close(stop_writer.release());
     const bool listener_stopped = wait_for_child(listener);
     const auto reread = privilege::LifecycleRecordTestAccess::read_transaction(records);
-    return saturated && made_outcome_pipe && refused && listener_stopped && reread.has_value() &&
-           reread->state == privilege::ActivationTransactionState::acknowledged &&
-           reread->witness.authority_record_digest == prior.witness.authority_record_digest;
+    const bool acknowledged =
+        reread.has_value() && reread->state == privilege::ActivationTransactionState::acknowledged;
+    const bool unchanged = reread.has_value() && reread->witness.authority_record_digest ==
+                                                     prior.witness.authority_record_digest;
+    return check_fixture_condition(saturated, "listener backlog saturated") &&
+           check_fixture_condition(made_outcome_pipe, "probe outcome pipe created") &&
+           check_fixture_condition(refused, "probe refused before pending write") &&
+           check_fixture_condition(listener_stopped, "listener stopped after parent signal") &&
+           check_fixture_condition(acknowledged, "prior acknowledgement retained") &&
+           check_fixture_condition(unchanged, "prior acknowledgement witness unchanged");
 }
 
 [[nodiscard]] auto fixture_cases_are_bounded_and_fail_closed() -> bool {
@@ -423,8 +476,13 @@ saturated_backlog_refuses_before_pending_write(const std::filesystem::path &path
         directory.path() / "missing.sock", executable);
     const auto saturated = saturated_backlog_refuses_before_pending_write(
         directory.path() / "saturated.sock", executable);
-    return positive && !wrong_peer && !open && !descriptor && !unresponsive && !dead &&
-           !missing.has_value() && saturated;
+    return check_fixture_condition(positive, "closed proof accepted") &&
+           check_fixture_condition(!wrong_peer, "wrong executable refused") &&
+           check_fixture_condition(!open, "open proof refused") &&
+           check_fixture_condition(!descriptor, "descriptor reply refused") &&
+           check_fixture_condition(!unresponsive, "unresponsive reply refused") &&
+           check_fixture_condition(!dead, "dead endpoint refused") &&
+           check_fixture_condition(!missing.has_value(), "missing endpoint refused") && saturated;
 }
 
 } // namespace
