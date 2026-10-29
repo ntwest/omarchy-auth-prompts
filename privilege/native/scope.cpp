@@ -826,7 +826,7 @@ auto cleanup_failed_release(const RequestId &request, const std::string &name) -
 
 [[nodiscard]] auto local_after_closure() -> bool {
     const auto current_mode = mode();
-    return current_mode.has_value() && (*current_mode == "disabled\n" || broker_available());
+    return current_mode.has_value() && *current_mode == "disabled\n";
 }
 
 [[nodiscard]] auto account_groups(const passwd &requester) -> Result<std::vector<gid_t>> {
