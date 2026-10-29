@@ -132,7 +132,7 @@ This is a coordination plan. It defines ownership, dependencies, contracts and a
 
 ## Task F: Integrate, validate and release
 
-**Component plans:** [Prepared output](2026-10-29-privilege-prepared-output.md); [native integration](2026-10-29-privilege-native-integration.md), phase one only.
+**Component plans:** [Prepared output](2026-10-29-privilege-prepared-output.md); [native integration](2026-10-29-privilege-native-integration.md), phase one only. The [native lifecycle plan](2026-10-29-privilege-native-lifecycle.md) is a draft awaiting contract review.
 
 **Owner:** Integrator. Fixture preparation can run as worker slots free; physical execution is serial.
 
