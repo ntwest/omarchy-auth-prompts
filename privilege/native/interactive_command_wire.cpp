@@ -1,7 +1,9 @@
 #include "interactive_command_wire.hpp"
+#include "broker.hpp"
 #include "broker_wire.hpp"
 #include "protocol.hpp"
 #include "queued_command.hpp"
+#include "requester_origin_proof.hpp"
 #include "seat_inbox_controller.hpp"
 #include "types.hpp"
 

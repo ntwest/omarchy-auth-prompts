@@ -54,6 +54,9 @@ class KernelPeer final {
     [[nodiscard]] auto transferred_descriptor_count() const noexcept -> std::size_t {
         return transferred_.size();
     }
+    // Retains the kernel-authenticated peer evidence for root-internal deferred checks without
+    // retaining or duplicating any caller-transferred descriptors.
+    [[nodiscard]] auto retain_without_descriptors() const -> Result<KernelPeer>;
     [[nodiscard]] auto take_transferred_descriptors() -> std::vector<ReceivedFd>;
 
   private:

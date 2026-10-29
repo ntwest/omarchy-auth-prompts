@@ -1987,7 +1987,15 @@ struct Broker::OriginPreflightRuntime final {
 Broker::Broker(RootPolicy policy) noexcept
     : policy_{std::move(policy)}, interactive_exits_{std::make_unique<InteractiveExitStore>()} {}
 
-Broker::~Broker() = default;
+Broker::~Broker() {
+    const std::scoped_lock guard{mutex_};
+    for (auto &[unused, queued] : queued_commands_) {
+        (void)unused;
+        if (queued.origin_proof_guard != nullptr) {
+            queued.origin_proof_guard->revoke();
+        }
+    }
+}
 
 auto Broker::bounded_interactive_deadline(
     const std::chrono::steady_clock::time_point parent_deadline,
@@ -2028,23 +2036,35 @@ auto Broker::discard_expired(const std::chrono::steady_clock::time_point now) ->
         return lease == leases_.end() || !lease->second.scope.has_value() ||
                lease->second.scope->request_id.value != entry.second.scope_id.value;
     });
-    std::erase_if(queued_commands_, [now](const auto &entry) {
-        return entry.second.deadline <= now &&
-               (entry.second.state == QueuedInteractiveCommand::State::queued ||
-                entry.second.state == QueuedInteractiveCommand::State::prepared);
+    std::erase_if(queued_commands_, [now](auto &entry) {
+        const bool expired = entry.second.deadline <= now &&
+                             (entry.second.state == QueuedInteractiveCommand::State::queued ||
+                              entry.second.state == QueuedInteractiveCommand::State::prepared);
+        if (expired && entry.second.origin_proof_guard != nullptr) {
+            entry.second.origin_proof_guard->revoke();
+        }
+        return expired;
     });
-    std::erase_if(queued_commands_, [](const auto &entry) {
+    std::erase_if(queued_commands_, [](auto &entry) {
         // Unknown remains accounted for until a durable native ledger can settle it.
-        return entry.second.state == QueuedInteractiveCommand::State::terminal &&
-               !pidfd_is_live(entry.second.original_owner_pidfd.get());
+        const bool discard = entry.second.state == QueuedInteractiveCommand::State::terminal &&
+                             !pidfd_is_live(entry.second.original_owner_pidfd.get());
+        if (discard && entry.second.origin_proof_guard != nullptr) {
+            entry.second.origin_proof_guard->revoke();
+        }
+        return discard;
     });
 }
 
 auto Broker::discard_queued_for_route(const RouteId &route_id) noexcept -> void {
-    std::erase_if(queued_commands_, [&route_id](const auto &entry) {
-        return entry.second.scope.route_id.value == route_id.value &&
-               (entry.second.state == QueuedInteractiveCommand::State::queued ||
-                entry.second.state == QueuedInteractiveCommand::State::prepared);
+    std::erase_if(queued_commands_, [&route_id](auto &entry) {
+        const bool discard = entry.second.scope.route_id.value == route_id.value &&
+                             (entry.second.state == QueuedInteractiveCommand::State::queued ||
+                              entry.second.state == QueuedInteractiveCommand::State::prepared);
+        if (discard && entry.second.origin_proof_guard != nullptr) {
+            entry.second.origin_proof_guard->revoke();
+        }
+        return discard;
     });
 }
 
@@ -2642,6 +2662,10 @@ auto Broker::enqueue_interactive_command_internal(KernelPeer &peer, const RouteI
         return std::unexpected{Error::unavailable};
     }
     ReceivedFd owner_pidfd{original_owner_pidfd};
+    auto original_owner_peer = peer.retain_without_descriptors();
+    if (!original_owner_peer.has_value()) {
+        return std::unexpected{original_owner_peer.error()};
+    }
     RequestId request_id;
     QueueTicket ticket;
     if (!random_nonzero(request_id.value).has_value() ||
@@ -2673,6 +2697,7 @@ auto Broker::enqueue_interactive_command_internal(KernelPeer &peer, const RouteI
             .original_owner = peer.process(),
             .original_cgroup = peer.cgroup_identity(),
             .original_owner_pidfd = std::move(owner_pidfd),
+            .original_owner_peer = std::move(*original_owner_peer),
             .ticket = ticket,
             .invocation_digest = queued_digest,
             .canonical_invocation = *canonical_invocation,
@@ -2681,6 +2706,7 @@ auto Broker::enqueue_interactive_command_internal(KernelPeer &peer, const RouteI
             .deadline = std::min(found->second.deadline,
                                  std::chrono::steady_clock::time_point{scope->deadline}),
             .delivered_to = {.uid = 0U, .pid = 0, .start_identity = 0U},
+            .origin_proof_guard = nullptr,
             .state = QueuedInteractiveCommand::State::queued,
             .verified_result = std::nullopt,
         });
@@ -2777,10 +2803,14 @@ auto Broker::claim_queued_original_owner_internal(KernelPeer &peer, const Reques
     const auto lease = leases_.find(route_id.value);
     const auto queued = queued_commands_.find(request_id.value);
     if (lease == leases_.end() || lease->second.deadline <= current ||
-        !lease->second.scope.has_value() || queued == queued_commands_.end()) {
+        queued == queued_commands_.end()) {
         return std::unexpected{Error::denied};
     }
-    const Scope &scope = *lease->second.scope;
+    const std::optional<Scope> &active_scope = lease->second.scope;
+    if (!active_scope.has_value()) {
+        return std::unexpected{Error::denied};
+    }
+    const Scope &scope = *active_scope;
     const auto controller = interactive_controllers_.find(scope.request_id.value);
     if (scope.state != ScopeState::active ||
         std::chrono::steady_clock::time_point{scope.deadline} <= current ||
@@ -2798,19 +2828,28 @@ auto Broker::claim_queued_original_owner_internal(KernelPeer &peer, const Reques
         return std::unexpected{Error::denied};
     }
     const auto invocation = decode_invocation_record(queued->second.canonical_invocation);
-    const int duplicated =
-        ::fcntl(queued->second.original_owner_pidfd.get(), F_DUPFD_CLOEXEC, STDERR_FILENO + 1);
-    if (!invocation.has_value() || duplicated < 0) {
+    auto controller_peer = peer.retain_without_descriptors();
+    auto owner_peer = queued->second.original_owner_peer.has_value()
+                          ? queued->second.original_owner_peer->retain_without_descriptors()
+                          : Result<KernelPeer>{std::unexpected{Error::denied}};
+    const RouteEnrollment *const enrollment = policy_.find_route(route_id);
+    if (!invocation.has_value() || !controller_peer.has_value() || !owner_peer.has_value() ||
+        enrollment == nullptr) {
         return std::unexpected{Error::denied};
     }
+    auto origin_guard = std::make_shared<QueuedOriginalOwnerGuard>(
+        QueuedOriginalOwnerGuard::ConstructionToken{}, request_id, route_id, ticket, scope,
+        std::move(*controller_peer), std::move(*owner_peer), queued->second.invocation_digest,
+        *invocation, lease->second.route.selected_key, policy_.profile(),
+        policy_.policy_generation(), enrollment->requester_broker, enrollment->target_broker,
+        queued->second.deadline);
+    const auto captured = origin_guard->capture_notice(notice);
+    if (!captured.has_value()) {
+        return std::unexpected{captured.error()};
+    }
     queued->second.origin_proof_claimed = true;
-    return QueuedOriginalOwnerDelegate{request_id,
-                                       route_id,
-                                       queued->second.original_owner,
-                                       queued->second.original_cgroup,
-                                       ReceivedFd{duplicated},
-                                       queued->second.invocation_digest,
-                                       *invocation};
+    queued->second.origin_proof_guard = origin_guard;
+    return QueuedOriginalOwnerDelegate{std::move(origin_guard)};
 }
 
 auto Broker::cancel_queued_interactive_command_internal(KernelPeer &peer,
@@ -2850,6 +2889,9 @@ auto Broker::cancel_queued_interactive_command_internal(KernelPeer &peer,
         (queued->second.state != QueuedInteractiveCommand::State::queued &&
          queued->second.state != QueuedInteractiveCommand::State::prepared)) {
         return std::unexpected{Error::denied};
+    }
+    if (queued->second.origin_proof_guard != nullptr) {
+        queued->second.origin_proof_guard->revoke();
     }
     queued_commands_.erase(queued);
     return {};
@@ -2950,6 +2992,9 @@ auto Broker::record_verified_queued_target_result_internal(const RequestId &requ
                            : result_is_unknown ? QueuedInteractiveCommand::State::unknown
                                                : QueuedInteractiveCommand::State::terminal;
     queued->second.verified_result = result;
+    if (queued->second.origin_proof_guard != nullptr) {
+        queued->second.origin_proof_guard->revoke();
+    }
     return {};
 }
 

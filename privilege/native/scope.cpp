@@ -1642,6 +1642,17 @@ KernelPeer::KernelPeer(KernelPeer &&other) noexcept
     : pidfd_{std::exchange(other.pidfd_, -1)}, process_{other.process_},
       cgroup_identity_{other.cgroup_identity_}, transferred_{std::move(other.transferred_)} {}
 
+auto KernelPeer::retain_without_descriptors() const -> Result<KernelPeer> {
+    if (pidfd_ < 0) {
+        return std::unexpected{Error::denied};
+    }
+    const int duplicated = ::fcntl(pidfd_, F_DUPFD_CLOEXEC, STDERR_FILENO + 1);
+    if (duplicated < 0) {
+        return std::unexpected{Error::unavailable};
+    }
+    return KernelPeer{duplicated, process_, cgroup_identity_, {}};
+}
+
 auto KernelPeer::operator=(KernelPeer &&other) noexcept -> KernelPeer & {
     if (this != &other) {
         if (pidfd_ >= 0) {

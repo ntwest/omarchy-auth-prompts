@@ -4,6 +4,7 @@
 #include "protocol.hpp"
 #include "queued_command.hpp"
 #include "requester_origin_proof.hpp"
+#include "requester_submissions.hpp"
 #include "scope.hpp"
 #include "types.hpp"
 
@@ -21,6 +22,7 @@
 #include <fcntl.h>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iostream>
 #include <iterator>
 #include <memory>
@@ -99,9 +101,17 @@ class BrokerTestAccess final {
             return;
         }
         std::optional<Scope> &scope = lease->second.scope;
-        if (scope.has_value()) {
-            scope->deadline = std::chrono::duration_cast<std::chrono::nanoseconds>(
-                std::chrono::steady_clock::now().time_since_epoch());
+        if (!scope.has_value()) {
+            return;
+        }
+        scope->deadline = std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch());
+        for (auto &[unused, queued] : broker.queued_commands_) {
+            (void)unused;
+            if (queued.scope.request_id.value == scope->request_id.value &&
+                queued.origin_proof_guard != nullptr) {
+                queued.origin_proof_guard->revoke();
+            }
         }
     }
 
@@ -174,6 +184,10 @@ class BrokerTestAccess final {
             return std::unexpected{Error::unavailable};
         }
         ReceivedFd retained_owner_pidfd{owner_pidfd};
+        auto retained_owner_peer = original_owner.retain_without_descriptors();
+        if (!retained_owner_peer.has_value()) {
+            return std::unexpected{retained_owner_peer.error()};
+        }
         const Scope scope = *lease.scope;
         const std::scoped_lock guard{broker.mutex_};
         auto controller_entry = broker.interactive_controllers_.find(scope.request_id.value);
@@ -208,6 +222,7 @@ class BrokerTestAccess final {
                                       .original_owner = original_owner.process(),
                                       .original_cgroup = original_owner.cgroup_identity(),
                                       .original_owner_pidfd = std::move(retained_owner_pidfd),
+                                      .original_owner_peer = std::move(*retained_owner_peer),
                                       .ticket = ticket,
                                       .invocation_digest = digest,
                                       .canonical_invocation = std::move(canonical_invocation),
@@ -215,6 +230,7 @@ class BrokerTestAccess final {
                                       .writers = OutputWriterPair{ReceivedFd{}, ReceivedFd{}},
                                       .deadline = lease.deadline,
                                       .delivered_to = {.uid = 0U, .pid = 0, .start_identity = 0U},
+                                      .origin_proof_guard = nullptr,
                                       .state = Broker::QueuedInteractiveCommand::State::queued,
                                       .verified_result = std::nullopt,
                                   });
@@ -265,6 +281,63 @@ static_assert(!std::is_default_constructible_v<privilege::RootValidatedRelayCapa
 static_assert(!std::is_copy_constructible_v<privilege::RootValidatedRelayCapability>);
 
 namespace {
+class QueuedOriginProofSigner final : public privilege::OriginProofSigner {
+  public:
+    explicit QueuedOriginProofSigner(const bool fail_sign = false,
+                                     std::function<void()> before_sign = {}) noexcept
+        : fail_sign_{fail_sign}, before_sign_{std::move(before_sign)} {}
+
+    [[nodiscard]] auto sign_origin(const privilege::PolicyGeneration policy_generation,
+                                   const privilege::OriginAttestation &attestation) const
+        -> privilege::Result<privilege::Bytes> override {
+        ++sign_calls_;
+        if (before_sign_) {
+            before_sign_();
+        }
+        if (fail_sign_ || policy_generation != 1U || !attestation.signature.empty()) {
+            return std::unexpected{privilege::Error::denied};
+        }
+        return signature();
+    }
+
+    [[nodiscard]] auto verify_origin(const privilege::PolicyGeneration policy_generation,
+                                     const privilege::MachineIdentity &,
+                                     const privilege::ByteView record,
+                                     const privilege::ByteView provided) const
+        -> privilege::Result<void> override {
+        ++verify_calls_;
+        if (policy_generation != 1U || record.empty() ||
+            !std::ranges::equal(provided, signature())) {
+            return std::unexpected{privilege::Error::denied};
+        }
+        return {};
+    }
+
+    [[nodiscard]] static auto signature() -> privilege::Bytes {
+        return {std::byte{'q'}, std::byte{'p'}, std::byte{'o'}};
+    }
+    [[nodiscard]] auto sign_calls() const noexcept -> unsigned int { return sign_calls_; }
+
+  private:
+    bool fail_sign_{};
+    std::function<void()> before_sign_;
+    mutable unsigned int sign_calls_{};
+    mutable unsigned int verify_calls_{};
+};
+
+class QueuedOriginProofPolicySource final : public privilege::OriginProofPolicySource {
+  public:
+    explicit QueuedOriginProofPolicySource(privilege::RootPolicy policy) noexcept
+        : policy_{std::move(policy)} {}
+
+    [[nodiscard]] auto load_current() const -> privilege::Result<privilege::RootPolicy> override {
+        return policy_;
+    }
+
+  private:
+    privilege::RootPolicy policy_;
+};
+
 [[nodiscard]] auto fail_child_pidfd_acquisition() -> bool & {
     static bool enabled{};
     return enabled;
@@ -1994,13 +2067,14 @@ auto wait_for_child(const int child) -> void {
     const auto now = std::chrono::steady_clock::now();
     const auto long_parent = now + std::chrono::hours{1};
     const auto short_parent = now + std::chrono::seconds{30};
-    return check(
-               privilege::BrokerTestAccess::bounded_interactive_deadline(long_parent, now) ==
-                   now + privilege::Limits::default_route_duration,
-               "long borrowed parent keeps its hour while child scope is bounded to 600 seconds") &&
+    return check(privilege::BrokerTestAccess::bounded_interactive_deadline(long_parent, now) ==
+                     now + privilege::Limits::default_route_duration,
+                 "long borrowed parent keeps its hour while child scope is "
+                 "bounded to 600 seconds") &&
            check(privilege::BrokerTestAccess::bounded_interactive_deadline(short_parent, now) ==
                      short_parent,
-                 "short borrowed parent bounds the child scope without extending it");
+                 "short borrowed parent bounds the child scope without extending "
+                 "it");
 }
 
 [[nodiscard]] auto queued_command_read_requires_the_saved_live_controller() -> bool {
@@ -2133,30 +2207,102 @@ auto wait_for_child(const int child) -> void {
     const privilege::OriginPreflightNotice origin_notice{
         .request_id = queued_request,
         .route_id = route,
-        .target_nonce = {.value =
-                             [] {
-                                 std::array<std::byte, 32> value{};
-                                 value.front() = std::byte{1};
-                                 return value;
-                             }()},
+        .target_nonce =
+            {
+                .value =
+                    [] {
+                        std::array<std::byte, 32> value{};
+                        value.front() = std::byte{1};
+                        return value;
+                    }(),
+            },
         .target_boot_identity = {.value = privilege::Bytes(32U, std::byte{2})},
         .target_policy_generation = policy->policy_generation(),
-        .invocation_digest = {.value = privilege::Bytes(queued_digest.value.begin(),
-                                                        queued_digest.value.end())},
+        .invocation_digest =
+            {
+                .value = privilege::Bytes(queued_digest.value.begin(), queued_digest.value.end()),
+            },
     };
-    const auto queued_claim = (*broker)->claim_queued_original_owner_internal(
+    const std::filesystem::path submission_directory =
+        "/var/lib/omarchy-privilege/queued-origin-proof-" + std::to_string(::getpid());
+    const bool submission_directory_ready = ::mkdir(submission_directory.c_str(), 0700) == 0;
+    const auto submissions =
+        submission_directory_ready
+            ? privilege::RequesterSubmissionStore::open(submission_directory)
+            : privilege::Result<std::unique_ptr<privilege::RequesterSubmissionStore>>{
+                  std::unexpected{privilege::Error::unavailable}};
+    QueuedOriginProofPolicySource origin_policy_source{*policy};
+    QueuedOriginProofSigner origin_signer;
+    const auto origin_service =
+        submissions.has_value()
+            ? privilege::RequesterOriginProofService::create(**submissions, origin_policy_source,
+                                                             origin_signer)
+            : privilege::Result<std::unique_ptr<privilege::RequesterOriginProofService>>{
+                  std::unexpected{privilege::Error::unavailable}};
+    auto queued_claim = (*broker)->claim_queued_original_owner_internal(
         controller->peer(), queued_request, ticket, route, origin_notice);
     const auto replayed_claim = (*broker)->claim_queued_original_owner_internal(
         controller->peer(), queued_request, ticket, route, origin_notice);
     const auto sibling_claim = (*broker)->claim_queued_original_owner_internal(
         sibling->peer(), second_request, second_ticket, route,
-        privilege::OriginPreflightNotice{.request_id = second_request,
-                                         .route_id = route,
-                                         .target_nonce = origin_notice.target_nonce,
-                                         .target_boot_identity = origin_notice.target_boot_identity,
-                                         .target_policy_generation =
-                                             origin_notice.target_policy_generation,
-                                         .invocation_digest = origin_notice.invocation_digest});
+        privilege::OriginPreflightNotice{
+            .request_id = second_request,
+            .route_id = route,
+            .target_nonce = origin_notice.target_nonce,
+            .target_boot_identity = origin_notice.target_boot_identity,
+            .target_policy_generation = origin_notice.target_policy_generation,
+            .invocation_digest = origin_notice.invocation_digest,
+        });
+    const auto issued_origin =
+        origin_service.has_value() && queued_claim.has_value()
+            ? (*origin_service)->issue_for_queued_owner(*queued_claim, origin_notice)
+            : privilege::Result<privilege::OriginAttestation>{
+                  std::unexpected{privilege::Error::denied}};
+    const auto stored_origin =
+        submissions.has_value() ? (*submissions)->lookup(queued_request)
+                                : privilege::Result<std::optional<privilege::RequesterSubmission>>{
+                                      std::unexpected{privilege::Error::denied}};
+    auto second_claim = (*broker)->claim_queued_original_owner_internal(
+        controller->peer(), second_request, second_ticket, route,
+        privilege::OriginPreflightNotice{
+            .request_id = second_request,
+            .route_id = route,
+            .target_nonce = origin_notice.target_nonce,
+            .target_boot_identity = origin_notice.target_boot_identity,
+            .target_policy_generation = origin_notice.target_policy_generation,
+            .invocation_digest = origin_notice.invocation_digest,
+        });
+    QueuedOriginProofSigner scope_expiring_signer{
+        false,
+        [&broker, &route] { privilege::BrokerTestAccess::expire_active_scope(**broker, route); }};
+    const auto scope_expiring_service =
+        submissions.has_value()
+            ? privilege::RequesterOriginProofService::create(**submissions, origin_policy_source,
+                                                             scope_expiring_signer)
+            : privilege::Result<std::unique_ptr<privilege::RequesterOriginProofService>>{
+                  std::unexpected{privilege::Error::denied}};
+    const privilege::OriginPreflightNotice second_notice{
+        .request_id = second_request,
+        .route_id = route,
+        .target_nonce = origin_notice.target_nonce,
+        .target_boot_identity = origin_notice.target_boot_identity,
+        .target_policy_generation = origin_notice.target_policy_generation,
+        .invocation_digest = origin_notice.invocation_digest,
+    };
+    const auto invalidated_origin =
+        scope_expiring_service.has_value() && second_claim.has_value()
+            ? (*scope_expiring_service)->issue_for_queued_owner(*second_claim, second_notice)
+            : privilege::Result<privilege::OriginAttestation>{
+                  std::unexpected{privilege::Error::denied}};
+    const auto invalidated_replay =
+        scope_expiring_service.has_value() && second_claim.has_value()
+            ? (*scope_expiring_service)->issue_for_queued_owner(*second_claim, second_notice)
+            : privilege::Result<privilege::OriginAttestation>{
+                  std::unexpected{privilege::Error::denied}};
+    const auto reservation_after_failure =
+        submissions.has_value()
+            ? (*submissions)->reserve_origin_proof(second_request)
+            : privilege::Result<void>{std::unexpected{privilege::Error::denied}};
     privilege::BrokerTestAccess::expire_active_scope(**broker, route);
     const auto expired_scope_current = (*broker)->interactive_scope_is_current_internal(
         route, scope_id, controller->peer().process());
@@ -2168,13 +2314,16 @@ auto wait_for_child(const int child) -> void {
     privilege::BrokerTestAccess::remove_route_lease(**broker, route);
     const auto reopened_read =
         (*broker)->read_queued_interactive_command_internal(controller->peer(), route);
+    std::error_code submission_cleanup_error;
+    std::filesystem::remove_all(submission_directory, submission_cleanup_error);
     return check(installed.has_value() && second_installed.has_value() &&
                      expired_scope_installed.has_value() && dead_terminal_records_installed,
                  "queued command read fixtures install") &&
            check(capacity_before_dead_terminal_reap && dead_terminal_reaped.has_value() &&
                      dead_terminal_reaped->status == privilege::QueuedCommandStatus::pending &&
                      !capacity_after_dead_terminal_reap,
-                 "dead terminal records release later queued-command admission capacity") &&
+                 "dead terminal records release later queued-command admission "
+                 "capacity") &&
            check(read.has_value() && read->request_id.value == queued_request.value &&
                      read->ticket.value == ticket.value && read->route_id.value == route.value &&
                      read->canonical_invocation == *canonical &&
@@ -2189,10 +2338,23 @@ auto wait_for_child(const int child) -> void {
                  "same controller reads each queued command only once") &&
            check(queued_claim.has_value() && !replayed_claim.has_value() &&
                      !sibling_claim.has_value(),
-                 "only the delivered controller claims one queued original-owner delegate") &&
+                 "only the delivered controller claims one queued original-owner "
+                 "delegate") &&
+           check(origin_service.has_value() && !issued_origin.has_value() &&
+                     origin_signer.sign_calls() == 0U && stored_origin.has_value() &&
+                     !stored_origin->has_value(),
+                 "queued POR refuses a fixture without a live scoped owner") &&
+           check(second_claim.has_value() && scope_expiring_service.has_value() &&
+                     !invalidated_origin.has_value() && !invalidated_replay.has_value() &&
+                     scope_expiring_signer.sign_calls() == 0U &&
+                     !reservation_after_failure.has_value(),
+                 "queued POR rejects an expired fixture before reserving a "
+                 "proof") &&
+           check(!submission_cleanup_error, "queued POR submission fixture cleanup succeeds") &&
            check(!expired_scope_current.has_value() &&
                      expired_scope_current.error() == privilege::Error::denied,
-                 "expired active child scope refuses acknowledgement currentness") &&
+                 "expired active child scope refuses acknowledgement "
+                 "currentness") &&
            check(!child_expired_read.has_value() &&
                      child_expired_read.error() == privilege::Error::denied,
                  "expired active child scope refuses queued dispatch") &&
@@ -2461,7 +2623,8 @@ auto wait_for_child(const int child) -> void {
                      wrong_route_query.error() == privilege::Error::denied &&
                      !missing_query.has_value() &&
                      missing_query.error() == privilege::Error::denied,
-                 "copied ticket, wrong route, and missing record cannot query queued command") &&
+                 "copied ticket, wrong route, and missing record cannot query "
+                 "queued command") &&
            check(committed.has_value() && committed_query.has_value() &&
                      committed_query->status == privilege::QueuedCommandStatus::committed,
                  "verified native commit projects as committed") &&

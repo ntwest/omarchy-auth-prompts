@@ -380,6 +380,7 @@ class Broker final {
         ProcessIdentity original_owner;
         CgroupIdentity original_cgroup{};
         ReceivedFd original_owner_pidfd;
+        std::optional<KernelPeer> original_owner_peer;
         QueueTicket ticket;
         InvocationDigest invocation_digest;
         Bytes canonical_invocation;
@@ -388,6 +389,7 @@ class Broker final {
         std::chrono::steady_clock::time_point deadline;
         ProcessIdentity delivered_to;
         bool origin_proof_claimed{};
+        std::shared_ptr<QueuedOriginalOwnerGuard> origin_proof_guard;
         State state{State::queued};
         std::optional<ExecutionResult> verified_result;
     };

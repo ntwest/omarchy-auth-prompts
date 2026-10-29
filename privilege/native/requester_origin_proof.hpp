@@ -94,6 +94,10 @@ class RequesterOriginProofService final {
         -> Result<OriginAttestation>;
 
   private:
+    [[nodiscard]] auto queued_guard_is_current(const QueuedOriginalOwnerGuard &guard,
+                                               const OriginPreflightNotice &notice) const
+        -> Result<void>;
+
     RequesterSubmissionStore &submissions_;
     OriginProofPolicySource &policy_source_;
     OriginProofSigner &signer_;

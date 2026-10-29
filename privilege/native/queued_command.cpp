@@ -1,7 +1,10 @@
 #include "queued_command.hpp"
+
+#include "requester_origin_proof.hpp"
 #include "scope.hpp"
 #include "types.hpp"
 
+#include <algorithm>
 #include <asm-generic/socket.h>
 #include <expected>
 #include <fcntl.h>
@@ -10,6 +13,66 @@
 #include <utility>
 
 namespace omarchy::privilege {
+QueuedOriginalOwnerGuard::QueuedOriginalOwnerGuard(
+    ConstructionToken, const RequestId request_id, const RouteId route_id, QueueTicket ticket,
+    Scope scope, KernelPeer controller_peer, KernelPeer owner_peer, const InvocationDigest digest,
+    Invocation invocation, HardwareKeyFingerprint selected_key, ProfileId profile,
+    const PolicyGeneration policy_generation, MachineIdentity requester_broker,
+    MachineIdentity target_broker, const std::chrono::steady_clock::time_point deadline) noexcept
+    : request_id_{request_id}, route_id_{route_id}, ticket_{std::move(ticket)},
+      scope_{std::move(scope)}, controller_peer_{std::move(controller_peer)},
+      owner_peer_{std::move(owner_peer)}, digest_{digest}, invocation_{std::move(invocation)},
+      selected_key_{std::move(selected_key)}, profile_{std::move(profile)},
+      policy_generation_{policy_generation}, requester_broker_{std::move(requester_broker)},
+      target_broker_{std::move(target_broker)}, deadline_{deadline} {}
+
+auto QueuedOriginalOwnerGuard::capture_notice(const OriginPreflightNotice &notice) -> Result<void> {
+    const std::scoped_lock guard{mutex_};
+    if (revoked_ || claimed_ || request_id_.value != notice.request_id.value ||
+        route_id_.value != notice.route_id.value ||
+        !std::ranges::equal(digest_.value, notice.invocation_digest.value)) {
+        return std::unexpected{Error::denied};
+    }
+    target_nonce_ = notice.target_nonce;
+    target_boot_identity_ = notice.target_boot_identity;
+    target_policy_generation_ = notice.target_policy_generation;
+    notice_digest_ = notice.invocation_digest;
+    claimed_ = true;
+    return {};
+}
+
+auto QueuedOriginalOwnerGuard::is_current(const OriginPreflightNotice &notice) const
+    -> Result<void> {
+    const auto current = std::chrono::steady_clock::now();
+    const std::scoped_lock guard{mutex_};
+    const auto owner = classify_caller(owner_peer_);
+    const auto controller = classify_caller(controller_peer_);
+    if (revoked_ || !claimed_ || current >= deadline_ || scope_.state != ScopeState::active ||
+        current >= std::chrono::steady_clock::time_point{scope_.deadline} ||
+        request_id_.value != notice.request_id.value || route_id_.value != notice.route_id.value ||
+        !target_nonce_.has_value() || !target_boot_identity_.has_value() ||
+        !target_policy_generation_.has_value() || !notice_digest_.has_value() ||
+        target_nonce_->value != notice.target_nonce.value ||
+        target_boot_identity_->value != notice.target_boot_identity.value ||
+        *target_policy_generation_ != notice.target_policy_generation ||
+        notice_digest_->value != notice.invocation_digest.value || !owner.has_value() ||
+        !controller.has_value() || owner->disposition != ScopeDisposition::remote ||
+        controller->disposition != ScopeDisposition::remote || !owner->route_id.has_value() ||
+        !controller->route_id.has_value() || owner->route_id->value != route_id_.value ||
+        controller->route_id->value != route_id_.value ||
+        controller_peer_.process().uid != scope_.launcher.uid ||
+        controller_peer_.process().pid != scope_.launcher.pid ||
+        controller_peer_.process().start_identity != scope_.launcher.start_identity) {
+        return std::unexpected{Error::denied};
+    }
+    return {};
+}
+
+auto QueuedOriginalOwnerGuard::revoke() noexcept -> void {
+    const std::scoped_lock guard{mutex_};
+    revoked_ = true;
+}
+
 OutputWriterPair::OutputWriterPair(ReceivedFd stdout_writer, ReceivedFd stderr_writer) noexcept
     : stdout_{std::move(stdout_writer)}, stderr_{std::move(stderr_writer)} {}
 

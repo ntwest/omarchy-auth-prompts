@@ -5,6 +5,8 @@
 #include <array>
 #include <chrono>
 #include <cstdint>
+#include <memory>
+#include <mutex>
 #include <optional>
 #include <sys/types.h>
 #include <utility>
@@ -12,7 +14,9 @@
 namespace omarchy::privilege {
 
 class Broker;
+class BrokerTestAccess;
 class RequesterOriginProofService;
+struct OriginPreflightNotice;
 
 enum class QueuedCommandMode : std::uint8_t { direct = 0U, onward = 1U };
 
@@ -55,8 +59,68 @@ struct QueuedInteractiveCommandTerminal final {
     std::optional<std::uint8_t> code;
 };
 
-// A move-only root-internal snapshot. Only Broker may mint it from a retained PIRQ record; the
-// service consumes it once and never learns the proxy peer that delivered PIRD.
+// This is the broker-owned liveness and binding guard for a claimed queued command. It keeps
+// durable duplicated pidfds and the exact immutable queue context, so a delegate can never
+// outlive a cancelled, expired, replaced, or otherwise revoked queue record.
+class QueuedOriginalOwnerGuard final {
+  public:
+    QueuedOriginalOwnerGuard(const QueuedOriginalOwnerGuard &) = delete;
+    auto operator=(const QueuedOriginalOwnerGuard &) -> QueuedOriginalOwnerGuard & = delete;
+    QueuedOriginalOwnerGuard(QueuedOriginalOwnerGuard &&) = delete;
+    auto operator=(QueuedOriginalOwnerGuard &&) -> QueuedOriginalOwnerGuard & = delete;
+    ~QueuedOriginalOwnerGuard() = default;
+
+  private:
+    class ConstructionToken final {
+      private:
+        ConstructionToken() = default;
+        friend class Broker;
+    };
+
+  public:
+    QueuedOriginalOwnerGuard(ConstructionToken, RequestId request_id, RouteId route_id,
+                             QueueTicket ticket, Scope scope, KernelPeer controller_peer,
+                             KernelPeer owner_peer, InvocationDigest digest, Invocation invocation,
+                             HardwareKeyFingerprint selected_key, ProfileId profile,
+                             PolicyGeneration policy_generation, MachineIdentity requester_broker,
+                             MachineIdentity target_broker,
+                             std::chrono::steady_clock::time_point deadline) noexcept;
+
+  private:
+    [[nodiscard]] auto capture_notice(const OriginPreflightNotice &notice) -> Result<void>;
+    [[nodiscard]] auto is_current(const OriginPreflightNotice &notice) const -> Result<void>;
+    auto revoke() noexcept -> void;
+
+    mutable std::mutex mutex_;
+    RequestId request_id_;
+    RouteId route_id_;
+    QueueTicket ticket_;
+    Scope scope_;
+    KernelPeer controller_peer_;
+    KernelPeer owner_peer_;
+    InvocationDigest digest_;
+    Invocation invocation_;
+    HardwareKeyFingerprint selected_key_;
+    ProfileId profile_;
+    PolicyGeneration policy_generation_{};
+    MachineIdentity requester_broker_;
+    MachineIdentity target_broker_;
+    std::chrono::steady_clock::time_point deadline_;
+    std::optional<Nonce> target_nonce_;
+    std::optional<BootIdentity> target_boot_identity_;
+    std::optional<PolicyGeneration> target_policy_generation_;
+    std::optional<ChallengeDigest> notice_digest_;
+    bool revoked_{};
+    bool claimed_{};
+
+    friend class Broker;
+    friend class BrokerTestAccess;
+    friend class RequesterOriginProofService;
+};
+
+// A move-only root-internal capability. Only Broker may mint it from a retained PIRQ record; the
+// service consumes it once and never learns the proxy peer that delivered PIRD. The guard remains
+// broker-owned and is rechecked around every durable and signing boundary.
 class QueuedOriginalOwnerDelegate final {
   public:
     QueuedOriginalOwnerDelegate(const QueuedOriginalOwnerDelegate &) = delete;
@@ -67,20 +131,10 @@ class QueuedOriginalOwnerDelegate final {
     ~QueuedOriginalOwnerDelegate() = default;
 
   private:
-    QueuedOriginalOwnerDelegate(RequestId request_id, RouteId route_id, ProcessIdentity owner,
-                                CgroupIdentity cgroup, ReceivedFd owner_pidfd,
-                                InvocationDigest digest, Invocation invocation) noexcept
-        : request_id_{request_id}, route_id_{route_id}, owner_{owner}, cgroup_{cgroup},
-          owner_pidfd_{std::move(owner_pidfd)}, digest_{digest},
-          invocation_{std::move(invocation)} {}
+    explicit QueuedOriginalOwnerDelegate(std::shared_ptr<QueuedOriginalOwnerGuard> guard) noexcept
+        : guard_{std::move(guard)} {}
 
-    RequestId request_id_;
-    RouteId route_id_;
-    ProcessIdentity owner_;
-    CgroupIdentity cgroup_{};
-    ReceivedFd owner_pidfd_;
-    InvocationDigest digest_;
-    Invocation invocation_;
+    std::shared_ptr<QueuedOriginalOwnerGuard> guard_;
     bool consumed_{};
 
     friend class Broker;
