@@ -130,6 +130,12 @@ struct TargetPrepareWireSuccess final {
     SignedChallengeV2 challenge;
 };
 
+// Shared exact tuple for PTXA PREPARE success and Main's PIPB bind request. It is a structural
+// codec only; callers must still verify the target signature before treating it as authority.
+[[nodiscard]] auto encode_target_prepare_success_tuple(const SignedChallengeV2 &challenge)
+    -> Result<Bytes>;
+[[nodiscard]] auto decode_target_prepare_success_tuple(ByteView tuple) -> Result<SignedChallengeV2>;
+
 struct TargetApproveWireSuccess final {
     SignedTargetExecutionResult result;
 };

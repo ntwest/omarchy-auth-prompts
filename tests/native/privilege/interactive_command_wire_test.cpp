@@ -216,6 +216,38 @@ template <typename Decoder>
                refusal, privilege::decode_queued_origin_proof_reply, "PIOS");
 }
 
+[[nodiscard]] auto pipb_pipv_literal_vectors() -> bool {
+    const privilege::Bytes malformed_pipb = hex_bytes(
+        "50495042010102030405060708090a0b0c0d0e0f2122232425262728292a2b2c2d2e2f4142434445464748"
+        "494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f60");
+    const privilege::Bytes success = hex_bytes(
+        "5049505601002122232425262728292a2b2c2d2e2f300102030405060708090a0b0c0d0e0f10414243444546"
+        "4748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f60a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2"
+        "b3b4b5b6b7b8b9babbbcbdbebfc0");
+    const auto decoded = privilege::decode_direct_queued_prepare_bind_reply(success, {});
+    const auto *const bound =
+        decoded.has_value() ? std::get_if<privilege::DirectQueuedPrepareBindSuccess>(&*decoded)
+                            : nullptr;
+    const auto refusal =
+        privilege::decode_direct_queued_prepare_bind_reply(hex_bytes("50495056010102"), {});
+    return check(!privilege::decode_direct_queued_prepare_bind_request(malformed_pipb, {}),
+                 "PIPB rejects a truncated shared target tuple") &&
+           rejects_zero_descriptor_frame_negatives(
+               malformed_pipb, privilege::decode_direct_queued_prepare_bind_request, "PIPB") &&
+           check(bound != nullptr && bound->request_id.value == scope().value &&
+                     bound->route_id.value == route().value &&
+                     bound->target_nonce.value == nonce(0x41U).value &&
+                     bound->challenge_digest.value ==
+                         hex_bytes(
+                             "a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc0"),
+                 "PIPV literal success decodes exact four facts") &&
+           check(refusal.has_value() &&
+                     std::holds_alternative<privilege::InteractiveCommandWireRefusal>(*refusal),
+                 "PIPV literal refusal decodes") &&
+           rejects_zero_descriptor_frame_negatives(
+               success, privilege::decode_direct_queued_prepare_bind_reply, "PIPV");
+}
+
 [[nodiscard]] auto pic_family_literal_vectors() -> bool {
     const auto claim = privilege::SeatInboxControllerClaim{
         .route_id = route(),
@@ -670,8 +702,9 @@ template <std::size_t Size>
 } // namespace
 
 int main() {
-    return canonical_inbox_vectors() && piro_literal_vectors() && sic_is_canonical_and_bound() &&
-                   pic_family_literal_vectors() && pirq_pira_literal_vectors()
+    return canonical_inbox_vectors() && piro_literal_vectors() && pipb_pipv_literal_vectors() &&
+                   sic_is_canonical_and_bound() && pic_family_literal_vectors() &&
+                   pirq_pira_literal_vectors()
                ? 0
                : 1;
 }

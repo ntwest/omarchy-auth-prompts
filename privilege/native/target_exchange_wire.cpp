@@ -102,6 +102,7 @@ class Reader final {
     explicit Reader(const ByteView input) : input_{input} {}
 
     [[nodiscard]] auto at_end() const noexcept -> bool { return offset_ == input_.size(); }
+    [[nodiscard]] auto remaining() const noexcept -> ByteView { return input_.subspan(offset_); }
 
     [[nodiscard]] auto byte() -> Result<std::byte> {
         if (offset_ == input_.size()) {
@@ -890,6 +891,21 @@ namespace {
 
 } // namespace
 
+auto encode_target_prepare_success_tuple(const SignedChallengeV2 &challenge) -> Result<Bytes> {
+    Writer writer;
+    return write_signed_challenge(writer, challenge)
+               ? Result<Bytes>{std::move(writer).release()}
+               : Result<Bytes>{std::unexpected{Error::invalid_input}};
+}
+
+auto decode_target_prepare_success_tuple(const ByteView tuple) -> Result<SignedChallengeV2> {
+    Reader reader{tuple};
+    auto challenge = read_signed_challenge(reader);
+    return challenge.has_value() && reader.at_end()
+               ? Result<SignedChallengeV2>{std::move(*challenge)}
+               : Result<SignedChallengeV2>{std::unexpected{Error::invalid_input}};
+}
+
 auto decode_target_exchange_wire_request(const ByteView frame,
                                          const TargetExchangePacketMetadata &metadata)
     -> Result<TargetExchangeWireRequest> {
@@ -935,7 +951,8 @@ namespace {
                 return valid_error(value.error) && writer.byte(refusal_tag) &&
                        writer.byte(static_cast<std::byte>(value.error));
             } else if constexpr (std::is_same_v<Value, TargetPrepareWireSuccess>) {
-                return writer.byte(success_tag) && write_signed_challenge(writer, value.challenge);
+                const auto tuple = encode_target_prepare_success_tuple(value.challenge);
+                return tuple.has_value() && writer.byte(success_tag) && writer.bytes(*tuple);
             } else if constexpr (std::is_same_v<Value, TargetSeatBootProofWireSuccess>) {
                 return writer.byte(success_tag) && write_freshness(writer, value.challenge);
             } else if constexpr (std::is_same_v<Value, TargetSeatObservationWireSuccess>) {
@@ -970,10 +987,10 @@ namespace {
 [[nodiscard]] auto decode_success_response(Reader &reader, const TargetExchangeOperation operation)
     -> Result<TargetExchangeWireResponse> {
     if (operation == TargetExchangeOperation::prepare) {
-        const auto challenge = read_signed_challenge(reader);
-        return challenge.has_value() && reader.at_end()
+        auto challenge = decode_target_prepare_success_tuple(reader.remaining());
+        return challenge.has_value()
                    ? Result<TargetExchangeWireResponse>{TargetPrepareWireSuccess{
-                         .challenge = *challenge,
+                         .challenge = std::move(*challenge),
                      }}
                    : Result<TargetExchangeWireResponse>{std::unexpected{Error::invalid_input}};
     }

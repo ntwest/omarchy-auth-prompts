@@ -859,7 +859,8 @@ add_library(omarchy::privilege_interactive_command_wire ALIAS omarchy_privilege_
 target_link_libraries(omarchy_privilege_interactive_command_wire PUBLIC
     omarchy::privilege_protocol
     omarchy::privilege_requester_origin_proof
-    omarchy::privilege_seat_inbox_controller)
+    omarchy::privilege_seat_inbox_controller
+    omarchy::privilege_target_exchange_wire)
 target_include_directories(omarchy_privilege_interactive_command_wire PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
 target_compile_features(omarchy_privilege_interactive_command_wire PUBLIC cxx_std_23)
 set_target_properties(omarchy_privilege_interactive_command_wire PROPERTIES CXX_EXTENSIONS OFF)

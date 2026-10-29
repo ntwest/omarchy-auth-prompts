@@ -4,6 +4,7 @@
 #include "queued_command.hpp"
 #include "requester_origin_proof.hpp"
 #include "seat_inbox_controller.hpp"
+#include "target_exchange_wire.hpp"
 #include "types.hpp"
 
 #include <cstdint>
@@ -101,6 +102,21 @@ struct QueuedOriginProofSuccess final {
 using QueuedOriginProofReply =
     std::variant<QueuedOriginProofSuccess, InteractiveCommandWireRefusal>;
 
+struct DirectQueuedPrepareBindRequest final {
+    RouteId route_id;
+    RequestId request_id;
+    QueueTicket ticket;
+    SignedChallengeV2 challenge;
+};
+struct DirectQueuedPrepareBindSuccess final {
+    RequestId request_id;
+    RouteId route_id;
+    Nonce target_nonce;
+    ChallengeDigest challenge_digest;
+};
+using DirectQueuedPrepareBindReply =
+    std::variant<DirectQueuedPrepareBindSuccess, InteractiveCommandWireRefusal>;
+
 [[nodiscard]] auto is_inbox_registration_request(ByteView frame) -> bool;
 [[nodiscard]] auto is_inbox_relay_query(ByteView frame) -> bool;
 [[nodiscard]] auto is_inbox_claim_submission(ByteView frame) -> bool;
@@ -110,6 +126,7 @@ using QueuedOriginProofReply =
 [[nodiscard]] auto is_cancel_queued_interactive_command_request(ByteView frame) -> bool;
 [[nodiscard]] auto is_query_queued_interactive_command_request(ByteView frame) -> bool;
 [[nodiscard]] auto is_queued_origin_proof_request(ByteView frame) -> bool;
+[[nodiscard]] auto is_direct_queued_prepare_bind_request(ByteView frame) -> bool;
 
 [[nodiscard]] auto encode_inbox_registration_request(const InboxRegistrationRequest &value)
     -> Result<Bytes>;
@@ -204,5 +221,16 @@ decode_query_queued_interactive_command_reply(ByteView frame, const BrokerPacket
 [[nodiscard]] auto decode_queued_origin_proof_reply(ByteView frame,
                                                     const BrokerPacketMetadata &metadata)
     -> Result<QueuedOriginProofReply>;
+[[nodiscard]] auto
+encode_direct_queued_prepare_bind_request(const DirectQueuedPrepareBindRequest &value)
+    -> Result<Bytes>;
+[[nodiscard]] auto decode_direct_queued_prepare_bind_request(ByteView frame,
+                                                             const BrokerPacketMetadata &metadata)
+    -> Result<DirectQueuedPrepareBindRequest>;
+[[nodiscard]] auto
+encode_direct_queued_prepare_bind_reply(const DirectQueuedPrepareBindReply &reply) -> Result<Bytes>;
+[[nodiscard]] auto decode_direct_queued_prepare_bind_reply(ByteView frame,
+                                                           const BrokerPacketMetadata &metadata)
+    -> Result<DirectQueuedPrepareBindReply>;
 
 } // namespace omarchy::privilege

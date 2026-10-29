@@ -5,6 +5,7 @@
 #include "queued_command.hpp"
 #include "requester_origin_proof.hpp"
 #include "seat_inbox_controller.hpp"
+#include "target_exchange_wire.hpp"
 #include "types.hpp"
 
 #include <algorithm>
@@ -67,6 +68,12 @@ constexpr std::array<std::byte, 5> piro{
 };
 constexpr std::array<std::byte, 5> pios{
     std::byte{'P'}, std::byte{'I'}, std::byte{'O'}, std::byte{'S'}, std::byte{1},
+};
+constexpr std::array<std::byte, 5> pipb{
+    std::byte{'P'}, std::byte{'I'}, std::byte{'P'}, std::byte{'B'}, std::byte{1},
+};
+constexpr std::array<std::byte, 5> pipv{
+    std::byte{'P'}, std::byte{'I'}, std::byte{'P'}, std::byte{'V'}, std::byte{1},
 };
 constexpr std::size_t maximum_field{65'536U};
 constexpr std::size_t maximum_key_or_pin{512U};
@@ -208,6 +215,7 @@ class Reader final {
         position_ += length;
         return result;
     }
+    [[nodiscard]] auto remaining() const noexcept -> ByteView { return value_.subspan(position_); }
 
   private:
     ByteView value_;
@@ -1095,6 +1103,115 @@ auto decode_queued_origin_proof_reply(const ByteView frame, const BrokerPacketMe
     return canonical_queued_origin_success(success)
                ? Result<QueuedOriginProofReply>{std::move(success)}
                : Result<QueuedOriginProofReply>{std::unexpected{Error::invalid_input}};
+}
+
+auto is_direct_queued_prepare_bind_request(const ByteView frame) -> bool {
+    return starts(frame, pipb);
+}
+
+auto encode_direct_queued_prepare_bind_request(const DirectQueuedPrepareBindRequest &value)
+    -> Result<Bytes> {
+    const auto tuple = encode_target_prepare_success_tuple(value.challenge);
+    if (!nonzero(value.route_id.value) || !nonzero(value.request_id.value) ||
+        !nonzero(value.ticket.value) || !tuple.has_value() ||
+        value.challenge.challenge.route_id.value != value.route_id.value ||
+        value.challenge.challenge.request_id.value != value.request_id.value) {
+        return std::unexpected{Error::invalid_input};
+    }
+    Writer writer{pipb};
+    if (!writer.bytes(value.route_id.value) || !writer.bytes(value.request_id.value) ||
+        !writer.bytes(value.ticket.value) || !writer.bytes(*tuple)) {
+        return std::unexpected{Error::invalid_input};
+    }
+    return std::move(writer).release();
+}
+
+auto decode_direct_queued_prepare_bind_request(const ByteView frame,
+                                               const BrokerPacketMetadata &metadata)
+    -> Result<DirectQueuedPrepareBindRequest> {
+    if (!valid_frame(frame, pipb, metadata)) {
+        return std::unexpected{Error::invalid_input};
+    }
+    Reader reader{frame.subspan(pipb.size())};
+    const auto route = reader.fixed<16U>();
+    const auto request = reader.fixed<16U>();
+    const auto ticket = reader.fixed<32U>();
+    auto challenge = route.has_value() && request.has_value() && ticket.has_value()
+                         ? decode_target_prepare_success_tuple(reader.remaining())
+                         : Result<SignedChallengeV2>{std::unexpected{Error::invalid_input}};
+    if (!route.has_value() || !request.has_value() || !ticket.has_value() ||
+        !challenge.has_value() || !nonzero(*route) || !nonzero(*request) || !nonzero(*ticket) ||
+        challenge->challenge.route_id.value != *route ||
+        challenge->challenge.request_id.value != *request) {
+        return std::unexpected{Error::invalid_input};
+    }
+    return DirectQueuedPrepareBindRequest{
+        .route_id = {.value = *route},
+        .request_id = {.value = *request},
+        .ticket = {.value = *ticket},
+        .challenge = std::move(*challenge),
+    };
+}
+
+auto encode_direct_queued_prepare_bind_reply(const DirectQueuedPrepareBindReply &reply)
+    -> Result<Bytes> {
+    Writer writer{pipv};
+    if (const auto *const refused = std::get_if<InteractiveCommandWireRefusal>(&reply);
+        refused != nullptr) {
+        return refusal(writer, *refused) ? Result<Bytes>{std::move(writer).release()}
+                                         : Result<Bytes>{std::unexpected{Error::invalid_input}};
+    }
+    const auto &value = std::get<DirectQueuedPrepareBindSuccess>(reply);
+    if (!nonzero(value.request_id.value) || !nonzero(value.route_id.value) ||
+        !nonzero(value.target_nonce.value) || value.challenge_digest.value.size() != 32U ||
+        !writer.byte(std::byte{0}) || !writer.bytes(value.request_id.value) ||
+        !writer.bytes(value.route_id.value) || !writer.bytes(value.target_nonce.value) ||
+        !writer.bytes(value.challenge_digest.value)) {
+        return std::unexpected{Error::invalid_input};
+    }
+    return std::move(writer).release();
+}
+
+auto decode_direct_queued_prepare_bind_reply(const ByteView frame,
+                                             const BrokerPacketMetadata &metadata)
+    -> Result<DirectQueuedPrepareBindReply> {
+    if (!valid_frame(frame, pipv, metadata)) {
+        return std::unexpected{Error::invalid_input};
+    }
+    Reader reader{frame.subspan(pipv.size())};
+    const auto tag = reader.fixed<1U>();
+    if (!tag) {
+        return std::unexpected{Error::invalid_input};
+    }
+    if ((*tag)[0] == std::byte{1}) {
+        const auto refused = decode_refusal(reader);
+        return refused ? Result<DirectQueuedPrepareBindReply>{*refused}
+                       : Result<DirectQueuedPrepareBindReply>{std::unexpected{refused.error()}};
+    }
+    const auto request =
+        (*tag)[0] == std::byte{0}
+            ? reader.fixed<16U>()
+            : Result<std::array<std::byte, 16>>{std::unexpected{Error::invalid_input}};
+    const auto route = request.has_value()
+                           ? reader.fixed<16U>()
+                           : Result<std::array<std::byte, 16>>{std::unexpected{request.error()}};
+    const auto nonce = route.has_value()
+                           ? reader.fixed<32U>()
+                           : Result<std::array<std::byte, 32>>{std::unexpected{route.error()}};
+    const auto digest = nonce.has_value()
+                            ? reader.fixed<32U>()
+                            : Result<std::array<std::byte, 32>>{std::unexpected{nonce.error()}};
+    if (!request.has_value() || !route.has_value() || !nonce.has_value() || !digest.has_value() ||
+        !reader.end() || !nonzero(*request) || !nonzero(*route) || !nonzero(*nonce) ||
+        !nonzero(*digest)) {
+        return std::unexpected{Error::invalid_input};
+    }
+    return DirectQueuedPrepareBindSuccess{
+        .request_id = {.value = *request},
+        .route_id = {.value = *route},
+        .target_nonce = {.value = *nonce},
+        .challenge_digest = {.value = Bytes{digest->begin(), digest->end()}},
+    };
 }
 
 } // namespace omarchy::privilege

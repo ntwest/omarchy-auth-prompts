@@ -258,6 +258,32 @@ struct Fixture final {
                  "prepare response rejects a mismatched POR binding");
 }
 
+[[nodiscard]] auto prepare_success_tuple_is_shared_and_exact() -> bool {
+    const auto source = fixture();
+    if (!source.has_value()) {
+        return false;
+    }
+    const auto tuple = privilege::encode_target_prepare_success_tuple(source->signed_challenge);
+    const auto decoded = tuple.has_value() ? privilege::decode_target_prepare_success_tuple(*tuple)
+                                           : privilege::Result<privilege::SignedChallengeV2>{
+                                                 std::unexpected{privilege::Error::invalid_input}};
+    privilege::Bytes trailing = tuple.value_or(privilege::Bytes{});
+    trailing.push_back(std::byte{});
+    const auto response =
+        privilege::encode_target_exchange_wire_response(privilege::TargetExchangeWireResponse{
+            privilege::TargetPrepareWireSuccess{.challenge = source->signed_challenge}});
+    const bool response_embeds_tuple =
+        tuple.has_value() && response.has_value() && response->size() == tuple->size() + 7U &&
+        std::ranges::equal(privilege::ByteView{response->data() + 7, tuple->size()}, *tuple);
+    return check(decoded.has_value() && decoded->frame == source->signed_challenge.frame &&
+                     decoded->origin_record == source->signed_challenge.origin_record,
+                 "shared PREPARE tuple round-trips complete signed challenge") &&
+           check(!privilege::decode_target_prepare_success_tuple(trailing).has_value(),
+                 "shared PREPARE tuple rejects trailing bytes") &&
+           check(response_embeds_tuple,
+                 "PTXA PREPARE response uses the exact shared PREPARE tuple bytes");
+}
+
 [[nodiscard]] auto round_trips_seat_proof_and_observation() -> bool {
     const privilege::SeatObservationContext context{
         .request_id = {.value = filled<16U>(1U)},
@@ -719,7 +745,8 @@ auto main() noexcept -> int {
                        round_trips_target_admission_probe() &&
                        rejects_untrusted_or_malformed_transport() &&
                        result_requires_exact_prepared_challenge() &&
-                       prepare_response_binds_distinct_target_and_broker_identities()
+                       prepare_response_binds_distinct_target_and_broker_identities() &&
+                       prepare_success_tuple_is_shared_and_exact()
                    ? 0
                    : 1;
     } catch (const std::exception &error) {
