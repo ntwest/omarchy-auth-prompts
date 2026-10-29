@@ -90,6 +90,9 @@ template <std::size_t N>
 template <std::size_t N> [[nodiscard]] auto nonzero(const std::array<std::byte, N> &value) -> bool {
     return std::ranges::any_of(value, [](std::byte byte) { return byte != std::byte{}; });
 }
+[[nodiscard]] auto nonzero(const ByteView value) -> bool {
+    return std::ranges::any_of(value, [](std::byte byte) { return byte != std::byte{}; });
+}
 [[nodiscard]] auto metadata_ok(const BrokerPacketMetadata &metadata,
                                const std::size_t descriptors = 0U) -> bool {
     return !metadata.packet_truncated && !metadata.control_truncated &&
@@ -1163,10 +1166,10 @@ auto encode_direct_queued_prepare_bind_reply(const DirectQueuedPrepareBindReply 
     }
     const auto &value = std::get<DirectQueuedPrepareBindSuccess>(reply);
     if (!nonzero(value.request_id.value) || !nonzero(value.route_id.value) ||
-        !nonzero(value.target_nonce.value) || value.challenge_digest.value.size() != 32U ||
-        !writer.byte(std::byte{0}) || !writer.bytes(value.request_id.value) ||
-        !writer.bytes(value.route_id.value) || !writer.bytes(value.target_nonce.value) ||
-        !writer.bytes(value.challenge_digest.value)) {
+        !nonzero(value.target_nonce.value) || !nonzero(value.challenge_digest.value) ||
+        value.challenge_digest.value.size() != 32U || !writer.byte(std::byte{0}) ||
+        !writer.bytes(value.request_id.value) || !writer.bytes(value.route_id.value) ||
+        !writer.bytes(value.target_nonce.value) || !writer.bytes(value.challenge_digest.value)) {
         return std::unexpected{Error::invalid_input};
     }
     return std::move(writer).release();

@@ -230,6 +230,13 @@ template <typename Decoder>
                             : nullptr;
     const auto refusal =
         privilege::decode_direct_queued_prepare_bind_reply(hex_bytes("50495056010102"), {});
+    const auto zero_digest = privilege::encode_direct_queued_prepare_bind_reply(
+        privilege::DirectQueuedPrepareBindReply{privilege::DirectQueuedPrepareBindSuccess{
+            .request_id = scope(),
+            .route_id = route(),
+            .target_nonce = nonce(0x41U),
+            .challenge_digest = {.value = privilege::Bytes(32U, std::byte{})},
+        }});
     return check(!privilege::decode_direct_queued_prepare_bind_request(malformed_pipb, {}),
                  "PIPB rejects a truncated shared target tuple") &&
            rejects_zero_descriptor_frame_negatives(
@@ -244,6 +251,7 @@ template <typename Decoder>
            check(refusal.has_value() &&
                      std::holds_alternative<privilege::InteractiveCommandWireRefusal>(*refusal),
                  "PIPV literal refusal decodes") &&
+           check(!zero_digest.has_value(), "PIPV refuses an all-zero challenge digest") &&
            rejects_zero_descriptor_frame_negatives(
                success, privilege::decode_direct_queued_prepare_bind_reply, "PIPV");
 }
