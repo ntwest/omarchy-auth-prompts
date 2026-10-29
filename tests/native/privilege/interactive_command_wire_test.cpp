@@ -1,4 +1,5 @@
 #include "interactive_command_wire.hpp"
+#include "queued_command.hpp"
 #include "seat_inbox_controller.hpp"
 #include "types.hpp"
 
@@ -332,6 +333,26 @@ template <std::size_t Size>
                   "303132333435363738393a3b3c3d3e3f000102030405060708090a0b0c0d0e0f606162636465"
                   "666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f00");
     const auto pira_refusal = hex_bytes("50495241010102");
+    const auto pirn_literal = hex_bytes("5049524e010102030405060708090a0b0c0d0e0f10");
+    const auto pird_literal =
+        hex_bytes("504952440100101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f"
+                  "303132333435363738393a3b3c3d3e3f000102030405060708090a0b0c0d0e0f0000002d504956"
+                  "0100000001000000022f61000000022f610000000169000000012f00000001650000000001720000"
+                  "03e8606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f00000002aabb"
+                  "00000002ccdd000000000000000001");
+    const privilege::ReadQueuedInteractiveCommandRequest read{.route_id = route()};
+    const privilege::ReadQueuedInteractiveCommandReply dispatch{
+        privilege::QueuedInteractiveCommandDispatch{
+            .request_id = receipt.request_id,
+            .ticket = receipt.ticket,
+            .route_id = receipt.route_id,
+            .canonical_invocation = piv,
+            .invocation_digest = receipt.invocation_digest,
+            .target_broker = {.pinned_key = {std::byte{0xaa}, std::byte{0xbb}}},
+            .recipient_broker = {.pinned_key = {std::byte{0xcc}, std::byte{0xdd}}},
+            .mode = privilege::QueuedCommandMode::direct,
+            .remaining_lifetime = std::chrono::nanoseconds{1},
+        }};
     const auto encoded_pirq = privilege::encode_queue_interactive_command_request(request);
     const auto encoded_pira = privilege::encode_queue_interactive_command_reply(receipt);
     const auto decoded_pirq = privilege::decode_queue_interactive_command_request(
@@ -339,6 +360,12 @@ template <std::size_t Size>
     const auto decoded_pira = privilege::decode_queue_interactive_command_reply(pira_literal, {});
     const auto decoded_pira_refusal =
         privilege::decode_queue_interactive_command_reply(pira_refusal, {});
+    const auto encoded_pirn = privilege::encode_read_queued_interactive_command_request(read);
+    const auto encoded_pird = privilege::encode_read_queued_interactive_command_reply(dispatch);
+    const auto decoded_pirn =
+        privilege::decode_read_queued_interactive_command_request(pirn_literal, {});
+    const auto decoded_pird =
+        privilege::decode_read_queued_interactive_command_reply(pird_literal, {});
     privilege::Bytes truncated_pirq = pirq_literal;
     truncated_pirq.pop_back();
     const auto noncanonical_piv = privilege::encode_queue_interactive_command_request({
@@ -360,6 +387,16 @@ template <std::size_t Size>
                      std::holds_alternative<privilege::InteractiveCommandWireRefusal>(
                          *decoded_pira_refusal),
                  "PIRA literal refusal decodes") &&
+           check(encoded_pirn.has_value() && *encoded_pirn == pirn_literal,
+                 "PIRN literal success vector") &&
+           check(encoded_pird.has_value() && *encoded_pird == pird_literal,
+                 "PIRD literal success vector") &&
+           check(decoded_pirn.has_value() && decoded_pirn->route_id.value == route().value,
+                 "PIRN literal success decodes") &&
+           check(decoded_pird.has_value() &&
+                     std::holds_alternative<privilege::QueuedInteractiveCommandDispatch>(
+                         *decoded_pird),
+                 "PIRD literal success decodes") &&
            check(!noncanonical_piv, "PIRQ rejects a noncanonical PIV record") &&
            check(!privilege::decode_queue_interactive_command_request(
                      truncated_pirq, {.received_file_descriptors = 2U}),
