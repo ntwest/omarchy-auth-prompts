@@ -60,7 +60,7 @@ Main runs user release `df471d8` with no drift. Root artifacts, policy, enrollme
 
 Command acceptance ran on `7e47086`; the cleanup correction and fresh connect/disconnect acceptance ran on `df471d8`. The two completed request IDs are `536b5b7cd4b9c024b4b4a8a084a65d12` and `13f488b7399e9adf466f759ac68913e2`. Do not replay either.
 
-The pre-existing untracked `privilege/native/build/` remains untouched. Prior root pins and recovery limits remain in the machine notes and predecessor archives.
+The pre-existing untracked `privilege/native/build/` remains untouched. Prior root pins and recovery limits remain in the machine notes and Git history.
 
 ## Verification
 
@@ -77,7 +77,7 @@ The pre-existing untracked `privilege/native/build/` remains untouched. Prior ro
 - `.privilege-build/reusable-connection-zombie-focused-pytest.log` — focused test count.
 - `machines/omarchy-main.md` and `machines/omarchy-legion-laptop.md` — dated installed-state snapshots.
 - `docs/superpowers/plans/2026-10-28-reusable-privilege-connection.md` — completed connection plan.
-- `docs/_archive/handoff/2026-10-28-194922-reusable-connection-built.md` — prior build boundary and retained history.
+- Earlier build and live-recovery history remains in Git at commit `cbc5cba`; consult it before historical recovery work.
 
 ## Resume steps
 
