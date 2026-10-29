@@ -102,6 +102,7 @@ PRODUCTION_ARTIFACT_PATHS: Final = {
     "native_broker": "native/privilege-broker",
     "native_recovery_service": "native/privilege-recovery-service",
     "native_recovery_client": "native/privilege-recover",
+    "native_activation_begin": "native/privilege-activation-transaction-begin",
     "native_protocol": "native/protocol-v2.json",
     "root_scoped_relay": "root/privilege-scoped-relay",
     "root_scoped_relay_launch": "root/privilege-scoped-relay-launch",
@@ -219,6 +220,9 @@ _ROOT_PAYLOADS: Final = {
     "native_broker": "/usr/libexec/omarchy-privilege/privilege-broker",
     "native_recovery_service": "/usr/libexec/omarchy-privilege/privilege-recovery-service",
     "native_recovery_client": "/usr/bin/privilege-recover",
+    "native_activation_begin": (
+        "/usr/libexec/omarchy-privilege/privilege-activation-transaction-begin"
+    ),
     "native_protocol": "/usr/share/omarchy-privilege/protocol-v2.json",
     "root_scoped_relay": "/usr/libexec/omarchy-privilege/privilege-scoped-relay",
     "root_scoped_relay_launch": "/usr/libexec/omarchy-privilege/privilege-scoped-relay-launch",
@@ -262,6 +266,7 @@ _EXECUTABLE_ROLES: Final = frozenset(
         "native_broker",
         "native_recovery_service",
         "native_recovery_client",
+        "native_activation_begin",
         "root_scoped_relay",
         "root_scoped_relay_launch",
         "root_broker_relay",

@@ -64,6 +64,9 @@ _RUNTIME_DESTINATIONS: Final = {
     "native_broker": "/usr/libexec/omarchy-privilege/privilege-broker",
     "native_recovery_service": "/usr/libexec/omarchy-privilege/privilege-recovery-service",
     "native_recovery_client": "/usr/bin/privilege-recover",
+    "native_activation_begin": (
+        "/usr/libexec/omarchy-privilege/privilege-activation-transaction-begin"
+    ),
     "native_protocol": "/usr/share/omarchy-privilege/protocol-v2.json",
     "root_scoped_relay": "/usr/libexec/omarchy-privilege/privilege-scoped-relay",
     "root_scoped_relay_launch": "/usr/libexec/omarchy-privilege/privilege-scoped-relay-launch",

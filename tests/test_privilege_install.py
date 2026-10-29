@@ -6,6 +6,7 @@ import ast
 import hashlib
 import json
 import os
+import runpy
 import stat
 import subprocess
 import sys
@@ -63,6 +64,9 @@ _ROOT_PAYLOADS = {
     "root_recovery_policy": "/usr/share/polkit-1/actions/org.omarchy.privilege.recovery.policy",
     "native_recovery_service": "/usr/libexec/omarchy-privilege/privilege-recovery-service",
     "native_recovery_client": "/usr/bin/privilege-recover",
+    "native_activation_begin": (
+        "/usr/libexec/omarchy-privilege/privilege-activation-transaction-begin"
+    ),
     "privilege_popup_verify": "/usr/libexec/omarchy-privilege/privilege-popup-verify",
     "privilege_popup_reply": "/usr/libexec/omarchy-privilege/privilege-popup-reply",
     "root_seat_popup_service": (
@@ -81,6 +85,7 @@ _EXECUTABLE_ROLES = frozenset(
         "native_broker",
         "native_recovery_service",
         "native_recovery_client",
+        "native_activation_begin",
         "root_scoped_relay",
         "root_scoped_relay_launch",
         "root_broker_relay",
@@ -353,6 +358,7 @@ def test_activation_bundle_role_catalogue_covers_every_install_boundary() -> Non
         "native_broker": "native/privilege-broker",
         "native_recovery_service": "native/privilege-recovery-service",
         "native_recovery_client": "native/privilege-recover",
+        "native_activation_begin": "native/privilege-activation-transaction-begin",
         "root_recovery_socket": "packaging/omarchy-privilege-recovery.socket",
         "root_recovery_unit": "packaging/omarchy-privilege-recovery.service",
         "root_recovery_policy": "packaging/org.omarchy.privilege.recovery.policy",
@@ -403,6 +409,18 @@ def test_activation_bundle_role_catalogue_covers_every_install_boundary() -> Non
         == privilege_install.PRODUCTION_ARTIFACT_ROLES
     )
     assert privilege_install.PRODUCTION_ARTIFACT_MODES["root_broker_relay"] == 0o755
+    assert privilege_install.PRODUCTION_ARTIFACT_OWNERS["native_activation_begin"] == "root"
+    assert privilege_install.PRODUCTION_ARTIFACT_MODES["native_activation_begin"] == 0o755
+    assert privilege_install.PRODUCTION_ARTIFACT_PAYLOADS["native_activation_begin"] == (
+        "/usr/libexec/omarchy-privilege/privilege-activation-transaction-begin"
+    )
+    installer = runpy.run_path(
+        str(Path(__file__).resolve().parent.parent / "privilege/packaging/install-root.py")
+    )
+    destinations = cast("Mapping[str, str]", installer["_RUNTIME_DESTINATIONS"])
+    assert destinations["native_activation_begin"] == (
+        "/usr/libexec/omarchy-privilege/privilege-activation-transaction-begin"
+    )
 
 
 def test_activation_bundle_rejects_a_symlinked_parent_before_hashing(
