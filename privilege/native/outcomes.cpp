@@ -46,6 +46,7 @@ enum class RecordState : std::uint8_t {
     committed = 3U,
     exited = 4U,
     signaled = 5U,
+    unknown = 7U,
 };
 
 struct PidNamespaceIdentity final {
@@ -547,7 +548,8 @@ auto append_array(std::vector<std::uint8_t> &data, const auto &value) -> void {
         }
     }
     if (data[5] < static_cast<std::uint8_t>(RecordState::prepared) ||
-        data[5] > static_cast<std::uint8_t>(RecordState::signaled)) {
+        (data[5] > static_cast<std::uint8_t>(RecordState::signaled) &&
+         data[5] != static_cast<std::uint8_t>(RecordState::unknown))) {
         return std::unexpected{Error::unknown_execution_outcome};
     }
     std::size_t offset{22U};
@@ -827,6 +829,45 @@ committed_child_cannot_run(const Record &record,
     return start.has_value() && *start != record.committed_child->start_identity;
 }
 
+enum class CommittedChildState {
+    live,
+    dead_or_reused,
+    ambiguous,
+};
+
+[[nodiscard]] auto
+committed_child_state(const Record &record,
+                      const std::array<std::byte, boot_identity_bytes> &current_boot)
+    -> CommittedChildState {
+    if (record.boot_identity != current_boot) {
+        return CommittedChildState::dead_or_reused;
+    }
+    if (!record.committed_child.has_value() || !valid_committed_child(*record.committed_child)) {
+        return CommittedChildState::ambiguous;
+    }
+    const auto current_namespace = current_pid_namespace_identity();
+    if (!record.committed_child->pid_namespace.has_value() || !current_namespace.has_value() ||
+        !valid_pid_namespace(*record.committed_child->pid_namespace) ||
+        *current_namespace != *record.committed_child->pid_namespace) {
+        return CommittedChildState::ambiguous;
+    }
+    const long raw_pidfd = ::syscall(SYS_pidfd_open, record.committed_child->pid, 0U);
+    if (raw_pidfd < 0) {
+        return errno == ESRCH ? CommittedChildState::dead_or_reused
+                              : CommittedChildState::ambiguous;
+    }
+    if (raw_pidfd > std::numeric_limits<int>::max()) {
+        return CommittedChildState::ambiguous;
+    }
+    Descriptor const pidfd{static_cast<int>(raw_pidfd)};
+    const auto start = observed_process_start(record.committed_child->pid);
+    if (!start.has_value()) {
+        return CommittedChildState::ambiguous;
+    }
+    return *start == record.committed_child->start_identity ? CommittedChildState::live
+                                                            : CommittedChildState::dead_or_reused;
+}
+
 [[nodiscard]] auto write_record(const int directory, const Record &record,
                                 const Publication publication) -> Result<void> {
     std::array<std::uint8_t, 8> nonce{};
@@ -896,6 +937,9 @@ committed_child_cannot_run(const Record &record,
         break;
     case RecordState::signaled:
         result = Finished{Signaled{.signal = record.code}};
+        break;
+    case RecordState::unknown:
+        result = Unknown{};
         break;
     }
     return ExecutionResult{.request_id = record.id, .outcome = result};
@@ -1297,6 +1341,60 @@ auto OutcomeStore::read_owner_and_outcome(const RequestId &id)
         .owner = *(**record).owner,
         .execution = outcome(**record),
     };
+}
+
+auto OutcomeStore::settle_for_lifecycle() -> Result<LifecycleOutcomeSettlement> {
+    if (!owned_by_current_process()) {
+        return std::unexpected{Error::denied};
+    }
+    const auto current = current_times(policy_.verified_boot_identity);
+    if (!current.has_value()) {
+        return std::unexpected{current.error()};
+    }
+    const std::scoped_lock lock{mutex_};
+    const auto records = scan_records(directory_descriptor_);
+    if (!records.has_value()) {
+        return std::unexpected{records.error()};
+    }
+    LifecycleOutcomeSettlement settlement;
+    for (const ScannedRecord &scanned : *records) {
+        const Record &record = scanned.record;
+        if (terminal(record.state)) {
+            continue;
+        }
+        if (record.state == RecordState::prepared || record.state == RecordState::unknown) {
+            return std::unexpected{Error::unknown_execution_outcome};
+        }
+        if (record.state != RecordState::committed) {
+            return std::unexpected{Error::unknown_execution_outcome};
+        }
+        switch (committed_child_state(record, current->boot_identity)) {
+        case CommittedChildState::live:
+            ++settlement.active_committed_jobs;
+            break;
+        case CommittedChildState::ambiguous:
+            return std::unexpected{Error::unknown_execution_outcome};
+        case CommittedChildState::dead_or_reused: {
+            Record unknown_record{
+                .id = record.id,
+                .state = RecordState::unknown,
+                .owner = record.owner,
+                .committed_child = std::nullopt,
+            };
+            const auto dated = assign_retention_times(unknown_record, policy_, *current);
+            if (!dated.has_value()) {
+                return std::unexpected{dated.error()};
+            }
+            const auto written =
+                write_record(directory_descriptor_, unknown_record, Publication::replace);
+            if (!written.has_value()) {
+                return std::unexpected{written.error()};
+            }
+            return std::unexpected{Error::unknown_execution_outcome};
+        }
+        }
+    }
+    return settlement;
 }
 
 auto query_outcome(const RequestId &id) -> Result<ExecutionResult> {

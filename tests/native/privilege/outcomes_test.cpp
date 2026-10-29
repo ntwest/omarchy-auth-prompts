@@ -523,12 +523,17 @@ enum class CrashStage { prepared, committed, executed };
         return false;
     }
     const auto result = (*store)->query(id);
-    if (!result.has_value()) {
+    const auto settlement = (*store)->settle_for_lifecycle();
+    const auto after_settlement = (*store)->query(id);
+    if (!result.has_value() || !after_settlement.has_value()) {
         return false;
     }
     return stage == CrashStage::prepared
-               ? std::holds_alternative<privilege::Unknown>(result->outcome)
-               : std::holds_alternative<privilege::Committed>(result->outcome);
+               ? std::holds_alternative<privilege::Unknown>(result->outcome) &&
+                     !settlement.has_value()
+               : std::holds_alternative<privilege::Committed>(result->outcome) &&
+                     !settlement.has_value() &&
+                     std::holds_alternative<privilege::Unknown>(after_settlement->outcome);
 }
 
 [[noreturn]] auto active_store_worker(const std::filesystem::path &root,

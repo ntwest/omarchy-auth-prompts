@@ -50,6 +50,10 @@ struct OutcomeRetentionPolicy final {
     std::optional<VerifiedBootIdentity> verified_boot_identity;
 };
 
+struct LifecycleOutcomeSettlement final {
+    std::size_t active_committed_jobs{};
+};
+
 class OutcomeStore final {
   private:
     struct VerifiedDirectory final {
@@ -97,6 +101,10 @@ class OutcomeStore final {
     // execution result originate in one decoded OAPR v3 record while mutex_ is held.
     [[nodiscard]] auto read_owner_and_outcome(const RequestId &id)
         -> Result<std::optional<DurableOwnedOutcome>>;
+    // Root lifecycle code scans every record under OutcomeStore's existing OFD lock. A prepared
+    // record is unresolved. A dead or changed committed child is durably rewritten as unknown,
+    // never as NotStarted; a matching live child contributes to the replacement block count.
+    [[nodiscard]] auto settle_for_lifecycle() -> Result<LifecycleOutcomeSettlement>;
 
   private:
     [[nodiscard]] auto owned_by_current_process() const noexcept -> bool;
