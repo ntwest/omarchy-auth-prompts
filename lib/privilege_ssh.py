@@ -117,7 +117,7 @@ class RuntimeInspector(Protocol):
         ...
 
     def inspect_process(self, pid: int) -> ProcessEntry | None:
-        """Return the current process identity, or None when the PID is absent."""
+        """Return None only for an absent or exited PID, else raise when unknown."""
         ...
 
 
@@ -147,21 +147,27 @@ class LocalRuntimeInspector:
         )
 
     def inspect_process(self, pid: int) -> ProcessEntry | None:
+        proc = Path(f"/proc/{pid}")
         if pid <= 0:
-            return None
+            raise LookupError(proc)
         try:
-            metadata = Path(f"/proc/{pid}").stat()
-            fields = (
-                Path(f"/proc/{pid}/stat")
-                .read_text(encoding="ascii")
-                .rsplit(")", maxsplit=1)
-            )
-        except OSError, UnicodeDecodeError:
+            metadata = proc.stat()
+        except FileNotFoundError:
             return None
+        except OSError as error:
+            raise LookupError(proc) from error
+        try:
+            fields = (proc / "stat").read_text(encoding="ascii").rsplit(")", maxsplit=1)
+        except FileNotFoundError:
+            return None
+        except (OSError, UnicodeDecodeError) as error:
+            raise LookupError(proc) from error
         if len(fields) != 2:
-            return None
+            raise LookupError(proc)
         values = fields[1].split()
         if len(values) < 20 or not values[19].isdigit():
+            raise LookupError(proc)
+        if values[0] == "Z":
             return None
         return ProcessEntry(pid=pid, start_time=int(values[19]), uid=metadata.st_uid)
 
@@ -204,7 +210,11 @@ def _verified_pidfd(owner: ProcessEntry) -> int | None:
         descriptor = os.pidfd_open(owner.pid)
     except AttributeError, OSError:
         return None
-    observed = LocalRuntimeInspector().inspect_process(owner.pid)
+    try:
+        observed = LocalRuntimeInspector().inspect_process(owner.pid)
+    except LookupError:
+        os.close(descriptor)
+        return None
     if observed == owner:
         return descriptor
     os.close(descriptor)
@@ -947,7 +957,12 @@ def open_master(
     )
     while True:
         now = clock()
-        owner = inspector.inspect_process(owner_pid)
+        try:
+            owner = inspector.inspect_process(owner_pid)
+        except LookupError as error:
+            raise ColdPrivilegeConnection(
+                "dedicated privilege SSH master process cannot be inspected"
+            ) from error
         if owner is None or owner.pid != owner_pid or owner.uid != uid:
             raise ColdPrivilegeConnection(
                 "dedicated privilege SSH master stopped before becoming ready"

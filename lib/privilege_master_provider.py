@@ -288,7 +288,10 @@ class GatedBarrierStarter:
             if reader >= 0:
                 os.close(reader)
         self.children[child.pid] = child
-        owner = self.inspector.inspect_process(child.pid)
+        try:
+            owner = self.inspector.inspect_process(child.pid)
+        except LookupError:
+            owner = None
         if owner is None or owner.pid != child.pid or owner.start_time <= 0:
             self._stop_child(child)
             raise ColdPrivilegeConnection(
@@ -523,12 +526,17 @@ class PrivateMasterProvider:
             raise PrivateMasterProviderError(
                 "private SSH master is not bound to this enrolled route"
             )
-        owner = self._inspector.inspect_process(lease.owner.pid)
+        try:
+            owner = self._inspector.inspect_process(lease.owner.pid)
+            control = self._inspector.inspect(lease.paths.control)
+        except LookupError as error:
+            raise PrivateMasterProviderError(
+                "private SSH master process cannot be inspected"
+            ) from error
         if owner != lease.owner:
             raise PrivateMasterProviderError(
                 "private SSH master process identity changed"
             )
-        control = self._inspector.inspect(lease.paths.control)
         if (
             control.device != lease.control_device
             or control.inode != lease.control_inode

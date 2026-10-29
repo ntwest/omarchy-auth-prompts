@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import errno
 import hashlib
 import json
 import os
@@ -1102,6 +1103,82 @@ print("still alive")
 
     assert completed.returncode == 0, completed.stderr
     assert completed.stdout == "still alive\n"
+
+
+def test_subprocess_starter_refuses_to_signal_when_process_inspection_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An unreadable proc record must prevent a pidfd-backed signal."""
+    owner = module.LocalRuntimeInspector().inspect_process(os.getpid())
+    assert owner is not None
+
+    def unavailable_process(
+        _self: module.LocalRuntimeInspector, _pid: int
+    ) -> module.ProcessEntry | None:
+        raise LookupError("injected proc inspection failure")
+
+    monkeypatch.setattr(
+        module.LocalRuntimeInspector,
+        "inspect_process",
+        unavailable_process,
+    )
+
+    assert not module.SubprocessMasterStarter().stop(owner)
+
+
+def test_local_runtime_inspector_treats_an_unreaped_zombie_as_stopped() -> None:
+    """A pidfd-confirmed exit can retain a zombie proc entry until its parent reaps."""
+    child = subprocess.Popen(["/usr/bin/true"], stdin=subprocess.DEVNULL)
+    try:
+        deadline = time.monotonic() + 1.0
+        state = ""
+        while time.monotonic() < deadline:
+            fields = (
+                Path(f"/proc/{child.pid}/stat")
+                .read_text(encoding="ascii")
+                .rsplit(")", maxsplit=1)[1]
+                .split()
+            )
+            state = fields[0]
+            if state == "Z":
+                break
+            time.sleep(0.01)
+
+        assert state == "Z"
+        assert module.LocalRuntimeInspector().inspect_process(child.pid) is None
+    finally:
+        child.wait(timeout=3)
+
+
+def test_local_runtime_inspector_refuses_an_unreadable_proc_stat(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An unreadable proc record is not proof that its process has exited."""
+    inspector = module.LocalRuntimeInspector()
+
+    def unreadable_stat(_path: Path, *, encoding: str) -> str:
+        raise OSError(errno.EIO, "injected proc read failure")
+
+    monkeypatch.setattr(module.Path, "read_text", unreadable_stat)
+
+    with pytest.raises(LookupError):
+        inspector.inspect_process(os.getpid())
+
+
+def test_local_runtime_inspector_refuses_a_malformed_proc_stat(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Malformed proc data is not proof that its process has exited."""
+    inspector = module.LocalRuntimeInspector()
+
+    def malformed_stat(_path: Path, *, encoding: str) -> str:
+        del encoding
+        return "bad"
+
+    monkeypatch.setattr(module.Path, "read_text", malformed_stat)
+
+    with pytest.raises(LookupError):
+        inspector.inspect_process(os.getpid())
 
 
 def test_reaper_keeps_runtime_when_pidfd_cannot_bind_the_verified_master(

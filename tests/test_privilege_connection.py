@@ -5,8 +5,13 @@ from __future__ import annotations
 import base64
 import hashlib
 import os
+import select
+import signal
+import socket
 import stat
 import struct
+import subprocess
+import tempfile
 from dataclasses import dataclass, field, replace
 from fcntl import LOCK_EX, LOCK_NB, LOCK_UN, flock
 from pathlib import Path
@@ -139,8 +144,11 @@ class _Inspector:
     control: RuntimeEntry = field(
         default_factory=lambda: RuntimeEntry("socket", 1000, 0o600, 5, 6)
     )
+    process_unavailable: bool = False
 
     def inspect_process(self, pid: int) -> ProcessEntry | None:
+        if self.process_unavailable:
+            raise LookupError("injected proc inspection failure")
         return self.owner if pid == 4321 else None
 
     def inspect(self, path: Path) -> RuntimeEntry:
@@ -249,6 +257,101 @@ class _FilesystemInspector:
             metadata.st_dev,
             metadata.st_ino,
         )
+
+
+@dataclass
+class _ZombieFilesystemProvider:
+    clock: Callable[[], float]
+    root: Path | None = None
+    child: subprocess.Popen[bytes] | None = None
+    listener: socket.socket | None = None
+    opens: int = 0
+
+    def open_connection(
+        self, *, plan: PrivateRoutePlan, lifetime_seconds: int
+    ) -> PrivilegeSshLease:
+        assert self.root is not None
+        self.opens += 1
+        self.root.mkdir(parents=True, mode=0o700)
+        self.root.chmod(0o700)
+        paths = privilege_connection.PrivilegeSshPaths(
+            root=self.root,
+            config=self.root / "config",
+            known_hosts=self.root / "known_hosts",
+            identity=self.root / "identity",
+            control=self.root / "control",
+        )
+        for path in (paths.config, paths.known_hosts, paths.identity):
+            path.write_text("fixture", encoding="ascii")
+            path.chmod(0o600)
+        self.listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.listener.bind(str(paths.control))
+        paths.control.chmod(0o600)
+        self.child = subprocess.Popen(
+            ["/usr/bin/sleep", "30"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        inspector = privilege_connection.LocalRuntimeInspector()
+        owner = inspector.inspect_process(self.child.pid)
+        assert owner is not None
+        control = inspector.inspect(paths.control)
+        return replace(
+            PrivilegeSshLease.open(
+                paths=paths,
+                host=plan.host,
+                now=self.clock(),
+                lifetime_seconds=lifetime_seconds,
+            ),
+            owner=owner,
+            control_device=control.device,
+            control_inode=control.inode,
+        )
+
+    def close_connection(
+        self, *, plan: PrivateRoutePlan, lease: PrivilegeSshLease
+    ) -> None:
+        del plan
+        self.stop_master(lease)
+
+    def stop_master(self, lease: PrivilegeSshLease) -> None:
+        assert lease.owner is not None
+        assert self.listener is not None
+        assert privilege_connection.LocalRuntimeInspector().inspect_process(
+            lease.owner.pid
+        ) == lease.owner
+        descriptor = os.pidfd_open(lease.owner.pid)
+        try:
+            signal.pidfd_send_signal(descriptor, signal.SIGTERM)
+            readable, _, _ = select.select([descriptor], [], [], 3.0)
+            assert readable
+        finally:
+            os.close(descriptor)
+        self.listener.close()
+        self.listener = None
+        lease.paths.control.unlink()
+
+    def ensure(
+        self, *, plan: PrivateRoutePlan, lifetime_seconds: int
+    ) -> PrivilegeSshLease:
+        return self.open_connection(plan=plan, lifetime_seconds=lifetime_seconds)
+
+    def verify(
+        self,
+        *,
+        plan: PrivateRoutePlan,
+        lease: PrivilegeSshLease,
+        minimum_lifetime_seconds: int,
+    ) -> None:
+        del plan, lease, minimum_lifetime_seconds
+
+    def reap_child(self) -> None:
+        if self.child is None:
+            return
+        if self.child.poll() is None:
+            self.child.kill()
+        self.child.wait(timeout=3)
 
 
 def _filesystem_manager(
@@ -390,6 +493,32 @@ def test_disconnect_expired_retires_without_opening_a_replacement(
     assert manager.status().state == "disconnected"
 
 
+def test_expired_connection_with_unreadable_proc_refuses_cleanup_and_reconnect(
+    tmp_path: Path,
+) -> None:
+    """Unknown process state leaves the expired manager runtime and record intact."""
+    clock = _Clock()
+    first_provider = _Provider(tmp_path / "runtime", clock, [], [], [])
+    first = _manager(tmp_path, clock, first_provider, _selected_route())
+    first.connect(lifetime_seconds=10)
+    clock.value = 110.0
+    unavailable_provider = _Provider(tmp_path / "runtime", clock, [], [], [])
+    unavailable = _manager(
+        tmp_path,
+        clock,
+        unavailable_provider,
+        _selected_route(),
+        inspector=_Inspector(process_unavailable=True),
+    )
+    store = privilege_connection.RuntimeConnectionStore(tmp_path / "runtime")
+
+    status = unavailable.disconnect()
+
+    assert status.state == "unavailable"
+    assert unavailable_provider.opened == []
+    assert store.record_path(unavailable.cache_key).exists()
+
+
 def test_status_expiry_is_read_only_and_ensure_reconnects_for_short_command(
     tmp_path: Path,
 ) -> None:
@@ -527,6 +656,79 @@ def test_disconnect_removes_only_a_confirmed_stopped_manager_runtime(
     assert status.state == "disconnected"
     assert not provider.root.exists()
     assert manager.status().state == "disconnected"
+
+
+def test_disconnect_retires_a_pidfd_confirmed_zombie_without_a_new_login() -> None:
+    """A just-exited master may remain a zombie until its parent reaps it."""
+    clock = _Clock()
+    with tempfile.TemporaryDirectory(prefix="privilege-connection-") as temporary:
+        runtime_root = Path(temporary) / "runtime"
+        provider = _ZombieFilesystemProvider(clock)
+        manager = privilege_connection.ManagedMasterProvider(
+            selected_route=_selected_route(),
+            askpass="/usr/bin/askpass",
+            provider=provider,
+            runtime_root=runtime_root,
+            clock=clock,
+            uid=os.getuid(),
+            boot_id=lambda: "boot-1",
+            validator=lambda plan, lease: None,
+        )
+        provider.root = runtime_root / "m" / manager.cache_key[:12] / "master"
+        try:
+            manager.connect()
+            status = manager.disconnect()
+
+            assert provider.child is not None
+            fields = (
+                Path(f"/proc/{provider.child.pid}/stat")
+                .read_text(encoding="ascii")
+                .rsplit(")", maxsplit=1)[1]
+                .split()
+            )
+            assert fields[0] == "Z"
+            assert status.state == "disconnected"
+            assert provider.opens == 1
+            assert provider.root is not None
+            assert not provider.root.exists()
+            assert manager.status().state == "disconnected"
+        finally:
+            provider.reap_child()
+
+
+def test_disconnect_retires_an_already_dead_verified_master_without_a_new_login() -> None:
+    """A dead recorded master is disconnected only after its original identity is absent."""
+    clock = _Clock()
+    with tempfile.TemporaryDirectory(prefix="privilege-connection-") as temporary:
+        runtime_root = Path(temporary) / "runtime"
+        provider = _ZombieFilesystemProvider(clock)
+        manager = privilege_connection.ManagedMasterProvider(
+            selected_route=_selected_route(),
+            askpass="/usr/bin/askpass",
+            provider=provider,
+            runtime_root=runtime_root,
+            clock=clock,
+            uid=os.getuid(),
+            boot_id=lambda: "boot-1",
+            validator=lambda plan, lease: None,
+        )
+        provider.root = runtime_root / "m" / manager.cache_key[:12] / "master"
+        try:
+            connected = manager.connect()
+            assert connected.lease is not None
+            provider.stop_master(connected.lease)
+
+            observed = manager.status()
+            disconnected = manager.disconnect()
+
+            assert observed.state == "disconnected"
+            assert disconnected.state == "disconnected"
+            assert provider.opens == 1
+            assert provider.root is not None
+            assert not provider.root.exists()
+            assert manager.status().state == "disconnected"
+        finally:
+            provider.reap_child()
 
 
 def test_dead_master_without_a_control_socket_can_be_reconnected(

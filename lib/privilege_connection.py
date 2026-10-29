@@ -364,11 +364,17 @@ class ManagedMasterProvider:
                 return ConnectionStatus("disconnected", 0, None)
             status = self._status_for_record(record)
             if status.state == "expired":
-                self._retire(record, status)
+                try:
+                    self._retire(record, status)
+                except ConnectionError as error:
+                    return ConnectionStatus("unavailable", 0, None, str(error))
                 self._store.remove(self._key)
                 return ConnectionStatus("disconnected", 0, None)
             if status.state == "disconnected":
-                self._retire(record, status)
+                try:
+                    self._retire(record, status)
+                except ConnectionError as error:
+                    return ConnectionStatus("unavailable", 0, None, str(error))
                 self._store.remove(self._key)
                 return status
             if status.state != "connected" or status.lease is None:
@@ -458,6 +464,8 @@ class ManagedMasterProvider:
             if now >= lease.deadline_monotonic:
                 return ConnectionStatus("expired", 0, lease)
             self._validate_lease(lease, 1)
+        except _DeadConnection:
+            return ConnectionStatus("disconnected", 0, None)
         except ConnectionError as error:
             return ConnectionStatus("unavailable", 0, None, str(error))
         return self._connected_status(lease)
@@ -475,19 +483,17 @@ class ManagedMasterProvider:
                 "retained SSH connection has insufficient remaining lifetime"
             )
         self._validator(self._plan, lease)
+        if lease.owner is None:
+            raise _DeadConnection("retained SSH master stopped")
         try:
-            owner = (
-                self._inspector.inspect_process(lease.owner.pid)
-                if lease.owner is not None
-                else None
-            )
+            self._require_live_owner(lease)
+        except LookupError as error:
+            raise ConnectionError("retained SSH master process is unavailable") from error
+        try:
             control = self._inspector.inspect(lease.paths.control)
         except LookupError as error:
-            raise _DeadConnection("retained SSH master stopped") from error
-        if owner is None:
-            raise _DeadConnection("retained SSH master stopped")
-        if owner != lease.owner:
-            raise ConnectionError("retained SSH master process identity changed")
+            self._require_live_owner(lease)
+            raise ConnectionError("retained SSH control socket is unavailable") from error
         if (
             lease.control_device is None
             or lease.control_inode is None
@@ -503,8 +509,20 @@ class ManagedMasterProvider:
             )
         except (PrivateMasterProviderError, ValueError) as error:
             if "not live" in str(error):
-                raise _DeadConnection("retained SSH master stopped") from error
+                self._require_live_owner(lease)
             raise ConnectionError("retained SSH connection is not usable") from error
+
+    def _require_live_owner(self, lease: PrivilegeSshLease) -> None:
+        if lease.owner is None:
+            raise _DeadConnection("retained SSH master stopped")
+        try:
+            owner = self._inspector.inspect_process(lease.owner.pid)
+        except LookupError as error:
+            raise ConnectionError("retained SSH master process is unavailable") from error
+        if owner is None:
+            raise _DeadConnection("retained SSH master stopped")
+        if owner != lease.owner:
+            raise ConnectionError("retained SSH master process identity changed")
 
     def _record_from_lease(self, lease: PrivilegeSshLease) -> _StoredConnection:
         if (
@@ -644,9 +662,19 @@ class ManagedMasterProvider:
     def _retire(self, record: _StoredConnection, status: ConnectionStatus) -> None:
         lease = self._lease_from_record(record)
         if status.state == "expired":
-            owner = self._inspector.inspect_process(record.owner.pid)
+            try:
+                owner = self._inspector.inspect_process(record.owner.pid)
+            except LookupError as error:
+                raise ConnectionError(
+                    "retained SSH master process is unavailable"
+                ) from error
             if owner == record.owner:
-                self._provider.close_connection(plan=self._plan, lease=lease)
+                try:
+                    self._provider.close_connection(plan=self._plan, lease=lease)
+                except PrivateMasterProviderError as error:
+                    raise ConnectionError(
+                        "retained SSH master could not be retired safely"
+                    ) from error
             elif owner is not None:
                 raise ConnectionError("retained SSH master process identity changed")
         self._runtime_cleanup(lease, record, self._confirm_stopped(lease))
@@ -654,7 +682,10 @@ class ManagedMasterProvider:
     def _confirm_stopped(self, lease: PrivilegeSshLease) -> bool:
         if lease.owner is None:
             raise ConnectionError("retained SSH master lacks an owner identity")
-        owner = self._inspector.inspect_process(lease.owner.pid)
+        try:
+            owner = self._inspector.inspect_process(lease.owner.pid)
+        except LookupError as error:
+            raise ConnectionError("retained SSH master process is unavailable") from error
         if owner is None:
             return True
         if owner != lease.owner:
