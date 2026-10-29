@@ -2763,6 +2763,7 @@ run_fair_interactive_client(privilege::BrokerStatusServer &server, const gid_t w
     const auto pipes = fills_fair_slots ? open_silent_slot_pipes()
                                         : std::optional<SilentSlotPipes>{SilentSlotPipes{}};
     if (!pipes.has_value()) {
+        std::cerr << "queued_por silent_pipe_open_failed errno=" << errno << '\n';
         return std::nullopt;
     }
     const bool is_queued_por =
@@ -2775,6 +2776,7 @@ run_fair_interactive_client(privilege::BrokerStatusServer &server, const gid_t w
                                         ? open_queued_owner_pipes()
                                         : std::optional<QueuedOwnerPipes>{QueuedOwnerPipes{}};
     if (!queued_owner_pipes.has_value()) {
+        std::cerr << "queued_por owner_pipe_open_failed errno=" << errno << '\n';
         if (fills_fair_slots) {
             close_silent_slot_pipes(*pipes);
         }
@@ -2785,6 +2787,7 @@ run_fair_interactive_client(privilege::BrokerStatusServer &server, const gid_t w
     const auto child =
         spawn_interactive_client(wheel_group, route, interactive_case, control, queued_control);
     if (child < 0) {
+        std::cerr << "queued_por client_fork_failed errno=" << errno << '\n';
         if (fills_fair_slots) {
             close_silent_slot_pipes(*pipes);
         }
@@ -2803,11 +2806,13 @@ run_fair_interactive_client(privilege::BrokerStatusServer &server, const gid_t w
         (void)::close(queued_owner_pipes->expiry_elapsed[0]);
     }
     if (fills_fair_slots && !release_queued_critical_request(server, *pipes)) {
+        std::cerr << "queued_por silent_release_failed\n";
         terminate_child(child);
         return std::nullopt;
     }
     const auto result = serve_until_child_exit(server, child, interactive_case, queued_control);
     if (!result.has_value()) {
+        std::cerr << "queued_por child_service_failed\n";
         terminate_child(child);
     }
     if (queued_control != nullptr) {
