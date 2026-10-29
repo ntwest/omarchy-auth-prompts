@@ -187,7 +187,8 @@ class PrivilegeEntryRuntime:
             raise
         try:
             observer.close()
-        except Exception:
+        except BaseException:
+            # A verified terminal result remains known after a cleanup interruption.
             completion = OutputCompletion(
                 output_complete=False,
                 diagnostic="authenticated output cleanup failed",
@@ -347,7 +348,8 @@ class PrivilegeEntryRuntime:
     ) -> OutputCompletion:
         try:
             completion = observer.completion(request_id=request_id, result=result)
-        except Exception:
+        except BaseException:
+            # Output teardown cannot revoke a result verified before this boundary.
             return OutputCompletion(
                 output_complete=False,
                 diagnostic="authenticated output completion failed",

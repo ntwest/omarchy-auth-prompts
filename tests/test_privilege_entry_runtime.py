@@ -1134,3 +1134,42 @@ def test_terminal_binding_failure_closes_output_without_draining(
 # Reuse these software-only scope fixtures in output-composition tests.
 command_route_fixture = _route
 checked_command_scope_fixture = _scope
+
+
+@pytest.mark.parametrize("failure", [KeyboardInterrupt(), SystemExit(3)])
+@pytest.mark.parametrize("phase", ["completion", "close"])
+def test_post_result_interrupt_retains_signed_outcome(
+    tmp_path: Path, failure: BaseException, phase: str
+) -> None:
+    events: list[str] = []
+
+    def result_factory(request_id: bytes) -> SignedTargetExecutionResult:
+        return _result(route, request_id, code=17)
+
+    def completion(
+        _request_id: bytes, _result: SignedTargetExecutionResult
+    ) -> OutputCompletion:
+        if phase == "completion":
+            raise failure
+        return OutputCompletion(True, None)
+
+    runtime, route, _factory, stdout, stderr = _live_runtime(
+        tmp_path,
+        events=events,
+        request_ids=lambda: b"a" * 16,
+        result_factory=result_factory,
+        completion_factory=completion,
+        close_failure=failure if phase == "close" else None,
+    )
+    result = runtime.run(
+        selected_route=route,
+        argv=(b"/usr/bin/true",),
+        stdout=stdout,
+        stderr=stderr,
+        report_request_id=lambda _request_id: None,
+    )
+    assert result.result.state.outcome.code == 17
+    assert result.command_exit_status == 17
+    assert result.client_exit_status == 74
+    assert not result.output_complete
+    assert events[-2:] == ["completion", "output-close"]
