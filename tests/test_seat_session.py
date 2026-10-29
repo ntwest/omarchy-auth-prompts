@@ -429,9 +429,17 @@ def test_full_diagnostics_and_blocked_output_expiry(lab: Lab) -> None:
 def test_cancelled_open_cleans_watchdog_owned_children(lab: Lab) -> None:
     (lab.path / 'pause').touch()
     started = time.monotonic()
+
+    def cancel_after_master_starts() -> bool:
+        try:
+            master = lab.pid('master')
+        except (OSError, ValueError):
+            return False
+        return master > 0 and time.monotonic() - started > 1
+
     with pytest.raises(TimeoutError):
         lab.manager().open(load_roster(lab.path / 'roster'), 'requester', '30s',
-                           lambda: time.monotonic() - started > 1)
+                           cancel_after_master_starts)
     master = lab.pid('master')
     assert wait_for(lambda: procs.stat(master) is None, 3)
     assert wait_for(lambda: not list(lab.manager().root.glob('*/key-handle')), 4)
