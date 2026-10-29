@@ -14,6 +14,15 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Final
 
 import pytest
+from privilege_inbox_wire import (
+    InboxRegistrationChallenge,
+    InboxRegistrationRequest,
+    InboxRegistrationVerification,
+    encode_inbox_registration_reply,
+    encode_inbox_registration_request,
+    encode_inbox_registration_verification,
+    encode_inbox_registration_verification_reply,
+)
 from privilege_local_channel import MAX_PACKET_BYTES, BrokerSocketEndpoint
 from privilege_scope_client import (
     InteractiveScopeClient,
@@ -241,6 +250,98 @@ def test_prepare_holds_then_release_and_query_use_one_verified_socket(
         assert result.code == 42
         session.close()
     finally:
+        os.close(master)
+        os.close(slave)
+    server.stop()
+
+
+def test_prepare_inbox_verifies_the_held_scope_before_pilk(
+    endpoint: BrokerSocketEndpoint,
+    child_identity: tuple[subprocess.Popen[bytes], int, ProcessEntry],
+) -> None:
+    _child, pidfd, identity = child_identity
+    challenge = InboxRegistrationChallenge(
+        route_id=_ROUTE,
+        scope_id=_SCOPE,
+        inbox_nonce=b"i" * 32,
+        selected_key=b"\x04\x07",
+        common_generation=9,
+    )
+    verified = InboxRegistrationVerification(
+        route_id=challenge.route_id,
+        scope_id=challenge.scope_id,
+        inbox_nonce=challenge.inbox_nonce,
+    )
+
+    def action(peer: socket.socket, _server: _Server) -> None:
+        peer.sendmsg(
+            [_prepared(identity)],
+            [(socket.SOL_SOCKET, socket.SCM_RIGHTS, struct.pack("i", pidfd))],
+        )
+        assert peer.recv(MAX_PACKET_BYTES) == encode_inbox_registration_request(
+            InboxRegistrationRequest(_ROUTE, _SCOPE)
+        )
+        peer.sendall(encode_inbox_registration_reply(challenge))
+        assert peer.recv(MAX_PACKET_BYTES) == encode_inbox_registration_verification(
+            verified
+        )
+        peer.sendall(encode_inbox_registration_verification_reply(verified))
+        assert peer.recv(MAX_PACKET_BYTES) == encode_interactive_acknowledgement(
+            session.prepared
+        )
+        peer.sendall(_release(identity))
+
+    server = _serve(endpoint, action)
+    master, slave = os.openpty()
+    try:
+        session = InteractiveScopeClient.for_test(endpoint).prepare_inbox(
+            _request(), stdio_fds=(slave,)
+        )
+        assert session.inbox_challenge == challenge
+        session.release()
+        session.close()
+    finally:
+        os.close(master)
+        os.close(slave)
+    server.stop()
+
+
+def test_inbox_fd_smuggling_closes_the_held_session_before_release(
+    endpoint: BrokerSocketEndpoint,
+    child_identity: tuple[subprocess.Popen[bytes], int, ProcessEntry],
+) -> None:
+    _child, pidfd, identity = child_identity
+    challenge = InboxRegistrationChallenge(
+        route_id=_ROUTE,
+        scope_id=_SCOPE,
+        inbox_nonce=b"i" * 32,
+        selected_key=b"\x04\x07",
+        common_generation=9,
+    )
+    leaked = os.open(os.devnull, os.O_RDONLY)
+
+    def action(peer: socket.socket, _server: _Server) -> None:
+        peer.sendmsg(
+            [_prepared(identity)],
+            [(socket.SOL_SOCKET, socket.SCM_RIGHTS, struct.pack("i", pidfd))],
+        )
+        assert peer.recv(MAX_PACKET_BYTES) == encode_inbox_registration_request(
+            InboxRegistrationRequest(_ROUTE, _SCOPE)
+        )
+        peer.sendmsg(
+            [encode_inbox_registration_reply(challenge)],
+            [(socket.SOL_SOCKET, socket.SCM_RIGHTS, struct.pack("i", leaked))],
+        )
+
+    server = _serve(endpoint, action)
+    master, slave = os.openpty()
+    try:
+        with pytest.raises(InteractiveScopeUnknownOutcome, match="inbox registration"):
+            InteractiveScopeClient.for_test(endpoint).prepare_inbox(
+                _request(), stdio_fds=(slave,)
+            )
+    finally:
+        os.close(leaked)
         os.close(master)
         os.close(slave)
     server.stop()

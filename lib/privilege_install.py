@@ -137,6 +137,7 @@ PRODUCTION_ARTIFACT_PATHS: Final = {
     "privilege_entry_contracts": "user/lib/privilege_entry_contracts.py",
     "privilege_entry_runtime": "user/lib/privilege_entry_runtime.py",
     "privilege_prepared_output": "user/lib/privilege_prepared_output.py",
+    "privilege_inbox_wire": "user/lib/privilege_inbox_wire.py",
     "privilege_scope_launch": "user/lib/privilege_scope_launch.py",
     "privilege_scope_client": "user/lib/privilege_scope_client.py",
     "privilege_terminal_proxy": "user/lib/privilege_terminal_proxy.py",

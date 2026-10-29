@@ -13,6 +13,17 @@ from enum import Enum, auto
 from pathlib import Path
 from typing import TYPE_CHECKING, Final, Never, Self, final
 
+from privilege_inbox_wire import (
+    InboxProtocolError,
+    InboxRefusal,
+    InboxRegistrationChallenge,
+    InboxRegistrationRequest,
+    InboxRegistrationVerification,
+    decode_inbox_registration_reply,
+    decode_inbox_registration_verification_reply,
+    encode_inbox_registration_request,
+    encode_inbox_registration_verification,
+)
 from privilege_local_channel import (
     MAX_PACKET_BYTES,
     BrokerSocketEndpoint,
@@ -218,6 +229,8 @@ class InteractiveScopeSession:
         self._exit_query_pending = False
         self._exit_query_timeout: float | None = None
         self._terminal_record: InteractiveExitRecord | None = None
+        self._inbox_challenge: InboxRegistrationChallenge | None = None
+        self._inbox_verified = False
 
     @property
     def prepared(self) -> InteractiveLaunchPrepared:
@@ -229,6 +242,11 @@ class InteractiveScopeSession:
         """Return a completed native terminal record without issuing another query."""
         return self._terminal_record
 
+    @property
+    def inbox_challenge(self) -> InboxRegistrationChallenge | None:
+        """Return held inbox data only after the native PICA response is bound."""
+        return self._inbox_challenge
+
     def _checked_client(self, *, action: str, required_state: _SessionState) -> socket.socket:
         if self._state is not required_state or self._client is None:
             raise InteractiveScopeProtocolError(
@@ -239,6 +257,11 @@ class InteractiveScopeSession:
     def release(self) -> None:
         """Acknowledge once and accept only the matching successful release confirmation."""
         client = self._checked_client(action="release", required_state=_SessionState.HELD)
+        if self._inbox_challenge is not None and not self._inbox_verified:
+            self.close()
+            raise InteractiveScopeProtocolError(
+                "interactive scope inbox verification is required before release"
+            )
         try:
             _send_packet(
                 client,
@@ -254,6 +277,83 @@ class InteractiveScopeSession:
             self.close()
             raise _unknown("release", error) from error
         self._state = _SessionState.RELEASED
+
+    def begin_inbox_registration(self) -> InboxRegistrationChallenge:
+        """Send PICH on the retained held socket and bind its PICA challenge."""
+        if self._inbox_challenge is not None:
+            raise InteractiveScopeProtocolError(
+                "interactive scope inbox registration already exists"
+            )
+        client = self._checked_client(
+            action="inbox registration", required_state=_SessionState.HELD
+        )
+        try:
+            _send_packet(
+                client,
+                encode_inbox_registration_request(
+                    InboxRegistrationRequest(
+                        route_id=self._prepared.route_id,
+                        scope_id=self._prepared.scope_id,
+                    )
+                ),
+                label="inbox registration",
+            )
+            packet = _receive_control_reply(client, label="inbox registration")
+            challenge = decode_inbox_registration_reply(packet)
+            if (
+                challenge.route_id != self._prepared.route_id
+                or challenge.scope_id != self._prepared.scope_id
+            ):
+                raise InboxProtocolError(
+                    "command inbox challenge does not match held scope"
+                )
+        except InboxRefusal as error:
+            self.close()
+            raise InteractiveScopeRefusal(error.code) from error
+        except (InboxProtocolError, InteractiveScopeProtocolError) as error:
+            self.close()
+            raise _unknown("inbox registration", error) from error
+        self._inbox_challenge = challenge
+        return challenge
+
+    def verify_inbox_registration(self) -> None:
+        """Require an exact zero-descriptor PICV echo before PILK can release scope."""
+        challenge = self._inbox_challenge
+        if challenge is None:
+            self.close()
+            raise InteractiveScopeProtocolError(
+                "interactive scope inbox registration is missing"
+            )
+        if self._inbox_verified:
+            raise InteractiveScopeProtocolError(
+                "interactive scope inbox registration is verified"
+            )
+        client = self._checked_client(
+            action="inbox verification", required_state=_SessionState.HELD
+        )
+        expected = InboxRegistrationVerification(
+            route_id=challenge.route_id,
+            scope_id=challenge.scope_id,
+            inbox_nonce=challenge.inbox_nonce,
+        )
+        try:
+            _send_packet(
+                client,
+                encode_inbox_registration_verification(expected),
+                label="inbox verification",
+            )
+            packet = _receive_control_reply(client, label="inbox verification")
+            if decode_inbox_registration_verification_reply(packet) != expected:
+                raise InboxProtocolError(
+                    "command inbox verification does not match held challenge"
+                )
+        except InboxRefusal as error:
+            self.close()
+            raise InteractiveScopeRefusal(error.code) from error
+        except (InboxProtocolError, InteractiveScopeProtocolError) as error:
+            self.close()
+            raise _unknown("inbox verification", error) from error
+        self._inbox_verified = True
 
     def query_exit(self) -> InteractiveExitRecord:
         """Return only a native ``PILX`` record bound to this released scope."""
@@ -430,3 +530,16 @@ class InteractiveScopeClient:
             client.close()
             raise
         return InteractiveScopeSession(client=client, pidfd=pidfd, prepared=prepared)
+
+    def prepare_inbox(
+        self, request: InteractiveLaunchRequest, *, stdio_fds: tuple[int, ...]
+    ) -> InteractiveScopeSession:
+        """Prepare, register, and verify an inbox before the caller can release scope."""
+        session = self.prepare(request, stdio_fds=stdio_fds)
+        try:
+            session.begin_inbox_registration()
+            session.verify_inbox_registration()
+        except InteractiveScopeProtocolError:
+            session.close()
+            raise
+        return session
