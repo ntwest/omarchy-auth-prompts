@@ -25,6 +25,7 @@
 #include <cerrno>
 #include <chrono>
 #include <cstddef>
+#include <cstdint>
 #include <cstring>
 #include <expected>
 #include <fcntl.h>
@@ -2928,8 +2929,8 @@ target_admission_probe_refused_without_root_services(privilege::BrokerStatusServ
     };
     const auto factory_server =
         factory_retained.has_value() && factory_current.has_value() && directory.valid()
-            ? actual_factory(endpoint, std::move(*factory_retained), std::move(*factory_current),
-                             factory_witness, true, true)
+            ? actual_factory(endpoint, *factory_retained, *factory_current, factory_witness, true,
+                             true)
             : privilege::Result<std::unique_ptr<privilege::BrokerStatusServer>>{
                   std::unexpected{privilege::Error::unavailable}};
     const TemporaryDirectory root_mismatch_directory;
@@ -2938,9 +2939,8 @@ target_admission_probe_refused_without_root_services(privilege::BrokerStatusServ
     const auto root_mismatch =
         root_mismatch_retained.has_value() && root_mismatch_current.has_value() &&
                 root_mismatch_directory.valid()
-            ? actual_factory(endpoint_for(root_mismatch_directory),
-                             std::move(*root_mismatch_retained), std::move(*root_mismatch_current),
-                             factory_witness, true, true)
+            ? actual_factory(endpoint_for(root_mismatch_directory), *root_mismatch_retained,
+                             *root_mismatch_current, factory_witness, true, true)
             : privilege::Result<std::unique_ptr<privilege::BrokerStatusServer>>{
                   std::unexpected{privilege::Error::unavailable}};
     const TemporaryDirectory authority_mismatch_directory;
@@ -2950,8 +2950,8 @@ target_admission_probe_refused_without_root_services(privilege::BrokerStatusServ
         authority_mismatch_retained.has_value() && authority_mismatch_current.has_value() &&
                 authority_mismatch_directory.valid()
             ? actual_factory(endpoint_for(authority_mismatch_directory),
-                             std::move(*authority_mismatch_retained),
-                             std::move(*authority_mismatch_current), factory_witness, false, true)
+                             *authority_mismatch_retained, *authority_mismatch_current,
+                             factory_witness, false, true)
             : privilege::Result<std::unique_ptr<privilege::BrokerStatusServer>>{
                   std::unexpected{privilege::Error::unavailable}};
     auto witness_mismatch = factory_witness;
@@ -2962,9 +2962,8 @@ target_admission_probe_refused_without_root_services(privilege::BrokerStatusServ
     const auto witness_rejected =
         witness_mismatch_retained.has_value() && witness_mismatch_current.has_value() &&
                 witness_mismatch_directory.valid()
-            ? actual_factory(
-                  endpoint_for(witness_mismatch_directory), std::move(*witness_mismatch_retained),
-                  std::move(*witness_mismatch_current), std::move(witness_mismatch), true, true)
+            ? actual_factory(endpoint_for(witness_mismatch_directory), *witness_mismatch_retained,
+                             *witness_mismatch_current, std::move(witness_mismatch), true, true)
             : privilege::Result<std::unique_ptr<privilege::BrokerStatusServer>>{
                   std::unexpected{privilege::Error::unavailable}};
     return check(retained.has_value() && current.has_value() && changed_route.has_value() &&
