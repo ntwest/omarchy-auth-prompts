@@ -1444,6 +1444,50 @@ auto RootPolicy::find_route(const RouteId &id) const noexcept -> const RouteEnro
     return found == routes_.end() ? nullptr : &*found;
 }
 
+auto root_policies_equal(const RootPolicy &left, const RootPolicy &right) noexcept -> bool {
+    const auto same_route = [](const RouteEnrollment &first, const RouteEnrollment &second) {
+        const Route &a = first.route;
+        const Route &b = second.route;
+        return a.id.value == b.id.value && a.profile.value == b.profile.value &&
+               a.requester.pinned_key == b.requester.pinned_key &&
+               a.target.pinned_key == b.target.pinned_key &&
+               a.seat.pinned_key == b.seat.pinned_key &&
+               a.selected_key.value == b.selected_key.value &&
+               a.policy_generation == b.policy_generation &&
+               a.remaining_lifetime == b.remaining_lifetime &&
+               first.requester_broker.pinned_key == second.requester_broker.pinned_key &&
+               first.target_broker.pinned_key == second.target_broker.pinned_key &&
+               first.seat_broker.pinned_key == second.seat_broker.pinned_key &&
+               first.caller_uids == second.caller_uids &&
+               first.administrator_uids == second.administrator_uids &&
+               first.allowed_keys.size() == second.allowed_keys.size() &&
+               std::ranges::equal(
+                   first.allowed_keys, second.allowed_keys,
+                   [](const HardwareKeyFingerprint &x, const HardwareKeyFingerprint &y) {
+                       return x.value == y.value;
+                   });
+    };
+    const BrokerLimits &a = left.limits();
+    const BrokerLimits &b = right.limits();
+    return left.boot_identity().value == right.boot_identity().value &&
+           left.profile().value == right.profile().value &&
+           left.policy_generation() == right.policy_generation() &&
+           a.maximum_route_lifetime == b.maximum_route_lifetime &&
+           a.maximum_approval_lifetime == b.maximum_approval_lifetime &&
+           a.maximum_pending_jobs_per_uid == b.maximum_pending_jobs_per_uid &&
+           a.maximum_active_routes_per_uid == b.maximum_active_routes_per_uid &&
+           left.routes().size() == right.routes().size() &&
+           std::ranges::equal(left.routes(), right.routes(), same_route) &&
+           left.displayed_keys().size() == right.displayed_keys().size() &&
+           std::ranges::equal(left.displayed_keys(), right.displayed_keys(),
+                              [](const DisplayedHardwareKeyEnrollment &first,
+                                 const DisplayedHardwareKeyEnrollment &second) {
+                                  return first.label == second.label &&
+                                         first.fingerprint.value == second.fingerprint.value &&
+                                         first.public_key == second.public_key;
+                              });
+}
+
 auto RootPolicy::resolve_displayed_key(const ByteView label) const
     -> Result<HardwareKeyFingerprint> {
     const auto found =
@@ -2842,7 +2886,7 @@ auto Broker::claim_queued_original_owner_internal(KernelPeer &peer, const Reques
         std::move(*controller_peer), std::move(*owner_peer), queued->second.invocation_digest,
         *invocation, lease->second.route.selected_key, policy_.profile(),
         policy_.policy_generation(), enrollment->requester_broker, enrollment->target_broker,
-        queued->second.deadline);
+        std::make_shared<RootPolicy>(policy_), queued->second.deadline);
     const auto captured = origin_guard->capture_notice(notice);
     if (!captured.has_value()) {
         return std::unexpected{captured.error()};
@@ -3128,9 +3172,13 @@ auto Broker::enter_maintenance_internal() -> Result<void> {
     if (::geteuid() != 0) {
         return std::unexpected{Error::denied};
     }
-    std::erase_if(queued_commands_, [](const auto &entry) {
-        return entry.second.state == QueuedInteractiveCommand::State::queued ||
-               entry.second.state == QueuedInteractiveCommand::State::prepared;
+    std::erase_if(queued_commands_, [](auto &entry) {
+        const bool discard = entry.second.state == QueuedInteractiveCommand::State::queued ||
+                             entry.second.state == QueuedInteractiveCommand::State::prepared;
+        if (discard && entry.second.origin_proof_guard != nullptr) {
+            entry.second.origin_proof_guard->revoke();
+        }
+        return discard;
     });
     interactive_controllers_.clear();
     if (origin_preflight_ != nullptr) {

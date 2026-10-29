@@ -386,49 +386,6 @@ class BoundSocketPath final {
                                                                    : StatusWireOperation::answer;
 }
 
-[[nodiscard]] auto same_route(const RouteEnrollment &left, const RouteEnrollment &right) -> bool {
-    const Route &a = left.route;
-    const Route &b = right.route;
-    return a.id.value == b.id.value && a.profile.value == b.profile.value &&
-           a.requester.pinned_key == b.requester.pinned_key &&
-           a.target.pinned_key == b.target.pinned_key && a.seat.pinned_key == b.seat.pinned_key &&
-           a.selected_key.value == b.selected_key.value &&
-           a.policy_generation == b.policy_generation &&
-           a.remaining_lifetime == b.remaining_lifetime &&
-           left.requester_broker.pinned_key == right.requester_broker.pinned_key &&
-           left.target_broker.pinned_key == right.target_broker.pinned_key &&
-           left.seat_broker.pinned_key == right.seat_broker.pinned_key &&
-           left.caller_uids == right.caller_uids &&
-           left.administrator_uids == right.administrator_uids &&
-           left.allowed_keys.size() == right.allowed_keys.size() &&
-           std::ranges::equal(left.allowed_keys, right.allowed_keys,
-                              [](const HardwareKeyFingerprint &x, const HardwareKeyFingerprint &y) {
-                                  return x.value == y.value;
-                              });
-}
-
-[[nodiscard]] auto same_policy(const RootPolicy &left, const RootPolicy &right) -> bool {
-    const BrokerLimits &a = left.limits();
-    const BrokerLimits &b = right.limits();
-    return left.boot_identity().value == right.boot_identity().value &&
-           left.profile().value == right.profile().value &&
-           left.policy_generation() == right.policy_generation() &&
-           a.maximum_route_lifetime == b.maximum_route_lifetime &&
-           a.maximum_approval_lifetime == b.maximum_approval_lifetime &&
-           a.maximum_pending_jobs_per_uid == b.maximum_pending_jobs_per_uid &&
-           a.maximum_active_routes_per_uid == b.maximum_active_routes_per_uid &&
-           left.routes().size() == right.routes().size() &&
-           std::ranges::equal(left.routes(), right.routes(), same_route) &&
-           left.displayed_keys().size() == right.displayed_keys().size() &&
-           std::ranges::equal(left.displayed_keys(), right.displayed_keys(),
-                              [](const DisplayedHardwareKeyEnrollment &a,
-                                 const DisplayedHardwareKeyEnrollment &b) {
-                                  return a.label == b.label &&
-                                         a.fingerprint.value == b.fingerprint.value &&
-                                         a.public_key == b.public_key;
-                              });
-}
-
 [[nodiscard]] auto policy_matches_authority(const RootPolicy &policy,
                                             const AuthorityInstance &authority) -> bool {
     return policy.profile().value == authority.profile.value &&
@@ -959,7 +916,7 @@ struct BrokerStatusServer::Impl final {
             return false;
         }
         const auto current_policy = RootPolicy::load_root_owned(policy_path);
-        return current_policy.has_value() && same_policy(*policy, *current_policy) &&
+        return current_policy.has_value() && root_policies_equal(*policy, *current_policy) &&
                verify_instance(*authority).has_value();
     }
 
@@ -988,7 +945,7 @@ struct BrokerStatusServer::Impl final {
         }
         if (requires_current_admission) {
             const auto current_policy = RootPolicy::load_root_owned(policy_path);
-            if (!current_policy.has_value() || !same_policy(*policy, *current_policy) ||
+            if (!current_policy.has_value() || !root_policies_equal(*policy, *current_policy) ||
                 !verify_instance(*authority).has_value()) {
                 return std::unexpected{Error::denied};
             }
@@ -1019,7 +976,7 @@ struct BrokerStatusServer::Impl final {
             return std::unexpected{Error::unsupported_operation};
         }
         const auto current_policy = RootPolicy::load_root_owned(policy_path);
-        if (!current_policy.has_value() || !same_policy(*policy, *current_policy) ||
+        if (!current_policy.has_value() || !root_policies_equal(*policy, *current_policy) ||
             !verify_instance(*authority).has_value()) {
             return std::unexpected{Error::denied};
         }
@@ -1042,7 +999,7 @@ struct BrokerStatusServer::Impl final {
             return std::unexpected{Error::denied};
         }
         const auto current_policy = RootPolicy::load_root_owned(policy_path);
-        if (!current_policy.has_value() || !same_policy(*policy, *current_policy) ||
+        if (!current_policy.has_value() || !root_policies_equal(*policy, *current_policy) ||
             !verify_instance(*authority).has_value()) {
             return std::unexpected{Error::denied};
         }
@@ -1371,7 +1328,7 @@ struct BrokerStatusServer::Impl final {
             return std::unexpected{Error::unsupported_operation};
         }
         const auto current_policy = RootPolicy::load_root_owned(policy_path);
-        if (!current_policy.has_value() || !same_policy(*policy, *current_policy) ||
+        if (!current_policy.has_value() || !root_policies_equal(*policy, *current_policy) ||
             !verify_instance(*authority).has_value()) {
             return std::unexpected{Error::denied};
         }
@@ -2485,7 +2442,7 @@ auto BrokerStatusServer::create_with_routes(const BrokerSocketEndpoint &endpoint
         return std::unexpected{Error::denied};
     }
     const auto current_policy = RootPolicy::load_root_owned(paths.policy);
-    if (!current_policy.has_value() || !same_policy(policy, *current_policy)) {
+    if (!current_policy.has_value() || !root_policies_equal(policy, *current_policy)) {
         return std::unexpected{Error::denied};
     }
     auto eligibility = VerifiedRuntimeEligibility::capture_active(authority);
@@ -2896,7 +2853,7 @@ auto BrokerStatusServer::tick() -> Result<void> {
         return impl_->refuse_after_runtime_drift();
     }
     const auto current_policy = RootPolicy::load_root_owned(impl_->policy_path);
-    if (!current_policy.has_value() || !same_policy(*impl_->policy, *current_policy) ||
+    if (!current_policy.has_value() || !root_policies_equal(*impl_->policy, *current_policy) ||
         !verify_instance(*impl_->authority).has_value()) {
         return impl_->refuse_after_runtime_drift();
     }
@@ -2916,7 +2873,7 @@ auto BrokerStatusServer::prepare_internal(KernelPeer &peer, const PrepareRequest
         return std::unexpected{Error::denied};
     }
     const auto current_policy = RootPolicy::load_root_owned(impl_->policy_path);
-    if (!current_policy.has_value() || !same_policy(*impl_->policy, *current_policy) ||
+    if (!current_policy.has_value() || !root_policies_equal(*impl_->policy, *current_policy) ||
         !verify_instance(*impl_->authority).has_value()) {
         return std::unexpected{Error::denied};
     }
@@ -2936,7 +2893,7 @@ auto BrokerStatusServer::prepare_onward_internal(KernelPeer &peer, const Invocat
         return std::unexpected{Error::denied};
     }
     const auto current_policy = RootPolicy::load_root_owned(impl_->policy_path);
-    if (!current_policy.has_value() || !same_policy(*impl_->policy, *current_policy) ||
+    if (!current_policy.has_value() || !root_policies_equal(*impl_->policy, *current_policy) ||
         !verify_instance(*impl_->authority).has_value() ||
         !impl_->eligibility->matches(*impl_->authority) ||
         !impl_->eligibility->allows(invocation)) {

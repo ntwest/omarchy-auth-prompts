@@ -152,6 +152,39 @@ template <typename Decoder>
     const auto decoded = privilege::decode_queued_origin_proof_request(literal, {});
     const auto refusal = hex_bytes("50494f53010102");
     const auto decoded_refusal = privilege::decode_queued_origin_proof_reply(refusal, {});
+    const privilege::OriginAttestation attestation{
+        .route_id = request.route_id,
+        .request_id = request.request_id,
+        .target_nonce = request.notice.target_nonce,
+        .requester_caller = {.uid = 1000U, .pid = 7, .start_identity = 9U},
+        .invocation_digest = request.notice.invocation_digest,
+        .requester_broker = {.pinned_key = {std::byte{1}, std::byte{2}}},
+        .signature = {std::byte{3}},
+    };
+    const auto attestation_record = privilege::encode_origin_attestation_record(attestation);
+    const privilege::QueuedOriginProofSuccess matching_outer_pin{
+        .attestation = attestation,
+        .record = attestation_record.has_value() ? *attestation_record : privilege::Bytes{},
+        .signature = attestation.signature,
+        .requester_broker = attestation.requester_broker,
+    };
+    const privilege::QueuedOriginProofSuccess mismatched_outer_pin{
+        .attestation = attestation,
+        .record = attestation_record.has_value() ? *attestation_record : privilege::Bytes{},
+        .signature = attestation.signature,
+        .requester_broker = {.pinned_key = {std::byte{4}, std::byte{5}}},
+    };
+    const auto mismatched_encoded =
+        privilege::encode_queued_origin_proof_reply(mismatched_outer_pin);
+    const auto matching_encoded = privilege::encode_queued_origin_proof_reply(matching_outer_pin);
+    privilege::Bytes mismatched_wire =
+        matching_encoded.has_value() ? *matching_encoded : privilege::Bytes{};
+    if (mismatched_wire.size() >= 2U) {
+        mismatched_wire[mismatched_wire.size() - 2U] = std::byte{4};
+        mismatched_wire.back() = std::byte{5};
+    }
+    const auto decoded_mismatched_outer_pin =
+        privilege::decode_queued_origin_proof_reply(mismatched_wire, {});
     return check(encoded.has_value() && *encoded == literal, "PIRO literal request vector") &&
            check(decoded.has_value() && decoded->route_id.value == request.route_id.value &&
                      decoded->request_id.value == request.request_id.value &&
@@ -164,6 +197,11 @@ template <typename Decoder>
                      std::holds_alternative<privilege::InteractiveCommandWireRefusal>(
                          *decoded_refusal),
                  "PIOS literal refusal decodes") &&
+           check(!mismatched_encoded.has_value(),
+                 "PIOS rejects an outer requester pin that differs from the signed POR record") &&
+           check(matching_encoded.has_value() && !decoded_mismatched_outer_pin.has_value(),
+                 "PIOS decoder rejects a wire requester pin that differs from the signed POR "
+                 "record") &&
            rejects_zero_descriptor_frame_negatives(
                literal, privilege::decode_queued_origin_proof_request, "PIRO") &&
            rejects_zero_descriptor_frame_negatives(

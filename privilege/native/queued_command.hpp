@@ -16,6 +16,7 @@ namespace omarchy::privilege {
 class Broker;
 class BrokerTestAccess;
 class RequesterOriginProofService;
+class RootPolicy;
 struct OriginPreflightNotice;
 
 enum class QueuedCommandMode : std::uint8_t { direct = 0U, onward = 1U };
@@ -84,12 +85,16 @@ class QueuedOriginalOwnerGuard final {
                              HardwareKeyFingerprint selected_key, ProfileId profile,
                              PolicyGeneration policy_generation, MachineIdentity requester_broker,
                              MachineIdentity target_broker,
+                             std::shared_ptr<const RootPolicy> policy_snapshot,
                              std::chrono::steady_clock::time_point deadline) noexcept;
 
   private:
     [[nodiscard]] auto capture_notice(const OriginPreflightNotice &notice) -> Result<void>;
     [[nodiscard]] auto is_current(const OriginPreflightNotice &notice) const -> Result<void>;
+    [[nodiscard]] auto finalize(const OriginPreflightNotice &notice) -> Result<void>;
     auto revoke() noexcept -> void;
+
+    [[nodiscard]] auto is_current_locked(const OriginPreflightNotice &notice) const -> Result<void>;
 
     mutable std::mutex mutex_;
     RequestId request_id_;
@@ -105,6 +110,7 @@ class QueuedOriginalOwnerGuard final {
     PolicyGeneration policy_generation_{};
     MachineIdentity requester_broker_;
     MachineIdentity target_broker_;
+    std::shared_ptr<const RootPolicy> policy_snapshot_;
     std::chrono::steady_clock::time_point deadline_;
     std::optional<Nonce> target_nonce_;
     std::optional<BootIdentity> target_boot_identity_;
@@ -112,6 +118,7 @@ class QueuedOriginalOwnerGuard final {
     std::optional<ChallengeDigest> notice_digest_;
     bool revoked_{};
     bool claimed_{};
+    bool released_{};
 
     friend class Broker;
     friend class BrokerTestAccess;
@@ -139,6 +146,7 @@ class QueuedOriginalOwnerDelegate final {
 
     friend class Broker;
     friend class RequesterOriginProofService;
+    friend class BrokerTestAccess;
 };
 
 // The broker owns one descriptor for each PIRQ output role after admission. Both roles may refer

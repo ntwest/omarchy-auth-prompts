@@ -115,6 +115,15 @@ class BrokerTestAccess final {
         }
     }
 
+    static auto close_scope_fixture_for_maintenance(Broker &broker, const RouteId &route_id)
+        -> void {
+        const std::scoped_lock guard{broker.mutex_};
+        const auto lease = broker.leases_.find(route_id.value);
+        if (lease != broker.leases_.end() && lease->second.scope.has_value()) {
+            lease->second.scope->state = ScopeState::closed;
+        }
+    }
+
     static auto mark_queued_command_prepared(Broker &broker, const RequestId &request_id) -> void {
         const std::scoped_lock guard{broker.mutex_};
         const auto queued = broker.queued_commands_.find(request_id.value);
@@ -169,6 +178,35 @@ class BrokerTestAccess final {
                 (void)::close(owner_pidfd);
             }
         }
+    }
+
+    [[nodiscard]] static auto
+    queued_origin_guard_is_revoked(const QueuedOriginalOwnerDelegate &delegate) -> bool {
+        return delegate.guard_ != nullptr && delegate.guard_->revoked_;
+    }
+
+    [[nodiscard]] static auto queued_origin_guard_is_attached(Broker &broker,
+                                                              const RequestId &request_id) -> bool {
+        const std::scoped_lock guard{broker.mutex_};
+        const auto queued = broker.queued_commands_.find(request_id.value);
+        return queued != broker.queued_commands_.end() &&
+               queued->second.origin_proof_guard != nullptr &&
+               queued->second.state == Broker::QueuedInteractiveCommand::State::prepared;
+    }
+
+    [[nodiscard]] static auto queued_command_is_absent(Broker &broker, const RequestId &request_id)
+        -> bool {
+        const std::scoped_lock guard{broker.mutex_};
+        return !broker.queued_commands_.contains(request_id.value);
+    }
+
+    [[nodiscard]] static auto finalize_queued_origin_guard(QueuedOriginalOwnerDelegate &delegate,
+                                                           const OriginPreflightNotice &notice)
+        -> Result<void> {
+        if (delegate.guard_ == nullptr) {
+            return std::unexpected{Error::denied};
+        }
+        return delegate.guard_->finalize(notice);
     }
 
     static auto
@@ -510,6 +548,60 @@ extern "C" long wrapped_syscall(long number, ...) {
         result.boot_identity.value.push_back(static_cast<std::byte>(value));
     }
     return result;
+}
+
+[[nodiscard]] auto check(bool condition, std::string_view name) -> bool;
+
+[[nodiscard]] auto root_policy_semantics_reject_same_generation_changes() -> bool {
+    const auto baseline_configuration = configuration();
+    const auto baseline = privilege::RootPolicy::create(baseline_configuration);
+    const auto differs_from_baseline = [&baseline](privilege::RootPolicyConfiguration changed) {
+        const auto policy = privilege::RootPolicy::create(std::move(changed));
+        return baseline.has_value() && policy.has_value() &&
+               !privilege::root_policies_equal(*baseline, *policy);
+    };
+
+    auto changed_limits = configuration();
+    --changed_limits.limits.maximum_active_routes_per_uid;
+    auto changed_route = configuration();
+    changed_route.routes.front().route.remaining_lifetime -= std::chrono::seconds{1};
+    auto changed_caller = configuration();
+    changed_caller.routes.front().caller_uids.push_back(1000U);
+    auto changed_administrator = configuration();
+    changed_administrator.routes.front().administrator_uids.push_back(1001U);
+    auto changed_displayed = configuration();
+    std::swap(changed_displayed.displayed_keys.front(), changed_displayed.displayed_keys.back());
+    auto changed_allowed_key = configuration();
+    std::swap(changed_allowed_key.routes.front().allowed_keys.front(),
+              changed_allowed_key.routes.front().allowed_keys.back());
+    auto changed_pin = configuration();
+    changed_pin.routes.front().requester_broker = broker_identity(2U);
+    auto changed_profile = configuration();
+    changed_profile.profile.value = bytes("profile-v2");
+    for (privilege::RouteEnrollment &route : changed_profile.routes) {
+        route.route.profile = changed_profile.profile;
+    }
+    auto changed_boot = configuration();
+    changed_boot.boot_identity.value.push_back(std::byte{0x01});
+
+    return check(differs_from_baseline(std::move(changed_limits)),
+                 "policy limits remain part of the authority binding") &&
+           check(differs_from_baseline(std::move(changed_route)),
+                 "policy route lifetime remains part of the authority binding") &&
+           check(differs_from_baseline(std::move(changed_caller)),
+                 "policy caller UIDs remain part of the authority binding") &&
+           check(differs_from_baseline(std::move(changed_administrator)),
+                 "policy administrator UIDs remain part of the authority binding") &&
+           check(differs_from_baseline(std::move(changed_displayed)),
+                 "displayed key enrollment remains part of the authority binding") &&
+           check(differs_from_baseline(std::move(changed_allowed_key)),
+                 "allowed keys remain part of the authority binding") &&
+           check(differs_from_baseline(std::move(changed_pin)),
+                 "broker pins remain part of the authority binding") &&
+           check(differs_from_baseline(std::move(changed_profile)),
+                 "profile remains part of the authority binding") &&
+           check(differs_from_baseline(std::move(changed_boot)),
+                 "boot identity remains part of the authority binding");
 }
 
 [[nodiscard]] auto challenge_for(const privilege::RouteEnrollment &enrollment)
@@ -2289,6 +2381,21 @@ auto wait_for_child(const int child) -> void {
         .target_policy_generation = origin_notice.target_policy_generation,
         .invocation_digest = origin_notice.invocation_digest,
     };
+    const bool maintenance_root = ::geteuid() == 0;
+    const bool maintenance_guard_attached =
+        privilege::BrokerTestAccess::queued_origin_guard_is_attached(**broker, second_request);
+    privilege::BrokerTestAccess::close_scope_fixture_for_maintenance(**broker, route);
+    const auto maintenance_revocation = (*broker)->enter_maintenance_internal();
+    const bool maintenance_removed_command =
+        privilege::BrokerTestAccess::queued_command_is_absent(**broker, second_request);
+    const bool maintenance_revoked_guard =
+        second_claim.has_value() &&
+        privilege::BrokerTestAccess::queued_origin_guard_is_revoked(*second_claim);
+    const auto revoked_finalization =
+        second_claim.has_value()
+            ? privilege::BrokerTestAccess::finalize_queued_origin_guard(*second_claim,
+                                                                        second_notice)
+            : privilege::Result<void>{std::unexpected{privilege::Error::denied}};
     const auto invalidated_origin =
         scope_expiring_service.has_value() && second_claim.has_value()
             ? (*scope_expiring_service)->issue_for_queued_owner(*second_claim, second_notice)
@@ -2350,6 +2457,17 @@ auto wait_for_child(const int child) -> void {
                      !reservation_after_failure.has_value(),
                  "queued POR rejects an expired fixture before reserving a "
                  "proof") &&
+           check(maintenance_root, "maintenance fixture runs as namespace root") &&
+           check(maintenance_guard_attached,
+                 "maintenance fixture attaches a prepared queued original-owner guard") &&
+           check(maintenance_removed_command,
+                 "maintenance removes the prepared queued command record") &&
+           check(maintenance_revoked_guard,
+                 "maintenance marks a queued original-owner guard revoked") &&
+           check(maintenance_revocation.has_value(), "maintenance closes the live fixture scope") &&
+           check(!revoked_finalization.has_value() &&
+                     revoked_finalization.error() == privilege::Error::denied,
+                 "queued POR finalization refuses after maintenance revocation") &&
            check(!submission_cleanup_error, "queued POR submission fixture cleanup succeeds") &&
            check(!expired_scope_current.has_value() &&
                      expired_scope_current.error() == privilege::Error::denied,
@@ -3282,7 +3400,9 @@ class RefusingOnwardPrecommitBinder final : public privilege::OnwardPrecommitBin
 } // namespace
 
 auto main() -> int {
-    return policy_accepts_enrolled_routes() && policy_refuses_invalid_enrollment() &&
+    return policy_accepts_enrolled_routes() &&
+                   root_policy_semantics_reject_same_generation_changes() &&
+                   policy_refuses_invalid_enrollment() &&
                    binary_policy_ids_require_canonical_hex() && request_operation_is_closed() &&
                    policy_parser_and_secure_file_admission() &&
                    origin_record_matches_protocol_vector() &&

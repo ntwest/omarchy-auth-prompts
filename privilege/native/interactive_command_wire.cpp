@@ -280,6 +280,7 @@ class Reader final {
                value.attestation.requester_caller.start_identity &&
            decoded->invocation_digest.value == value.attestation.invocation_digest.value &&
            decoded->requester_broker.pinned_key == value.attestation.requester_broker.pinned_key &&
+           value.requester_broker.pinned_key == decoded->requester_broker.pinned_key &&
            value.attestation.signature == value.signature && !value.signature.empty() &&
            !value.requester_broker.pinned_key.empty() &&
            value.requester_broker.pinned_key.size() <= maximum_key_or_pin;

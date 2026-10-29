@@ -161,6 +161,10 @@ class RootPolicy final {
 
 // Syntax and schema validation only. Production callers must use load_root_owned().
 [[nodiscard]] auto parse_root_policy_document(ByteView document) -> Result<RootPolicy>;
+// A complete semantic comparison used when a root-owned policy is reloaded at an authority
+// boundary. New policy fields must be added here before they can affect live authority.
+[[nodiscard]] auto root_policies_equal(const RootPolicy &left, const RootPolicy &right) noexcept
+    -> bool;
 
 struct OpenRequest final {
     RouteId route_id;

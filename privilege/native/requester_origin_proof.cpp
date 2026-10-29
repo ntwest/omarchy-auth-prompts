@@ -159,20 +159,9 @@ auto RequesterOriginProofService::queued_guard_is_current(const QueuedOriginalOw
                                                           const OriginPreflightNotice &notice) const
     -> Result<void> {
     const auto policy = policy_source_.load_current();
-    const RouteEnrollment *const enrollment =
-        policy.has_value() ? policy->find_route(notice.route_id) : nullptr;
-    const bool selected_key_is_allowed =
-        enrollment != nullptr &&
-        std::ranges::any_of(enrollment->allowed_keys, [&guard](const auto &key) {
-            return key.value == guard.selected_key_.value;
-        });
-    if (!policy.has_value() || !guard.is_current(notice).has_value() || enrollment == nullptr ||
-        policy->policy_generation() != guard.policy_generation_ ||
-        policy->profile().value != guard.profile_.value || !selected_key_is_allowed ||
-        std::ranges::find(enrollment->caller_uids, guard.owner_peer_.process().uid) ==
-            enrollment->caller_uids.end() ||
-        enrollment->requester_broker.pinned_key != guard.requester_broker_.pinned_key ||
-        enrollment->target_broker.pinned_key != guard.target_broker_.pinned_key) {
+    if (!policy.has_value() || guard.policy_snapshot_ == nullptr ||
+        !root_policies_equal(*guard.policy_snapshot_, *policy) ||
+        !guard.is_current(notice).has_value()) {
         return std::unexpected{Error::denied};
     }
     return {};
@@ -196,8 +185,11 @@ auto RequesterOriginProofService::issue_for_queued_owner(QueuedOriginalOwnerDele
         .target_broker = delegate.guard_->target_broker_,
         .original_caller = delegate.guard_->owner_peer_.process(),
         .requester_cgroup_identity = delegate.guard_->owner_peer_.cgroup_identity(),
-        .invocation_digest = {.value = Bytes(delegate.guard_->digest_.value.begin(),
-                                             delegate.guard_->digest_.value.end())},
+        .invocation_digest =
+            {
+                .value = Bytes(delegate.guard_->digest_.value.begin(),
+                               delegate.guard_->digest_.value.end()),
+            },
         .target_boot_identity = notice.target_boot_identity,
         .policy_generation = notice.target_policy_generation,
     };
@@ -216,8 +208,11 @@ auto RequesterOriginProofService::issue_for_queued_owner(QueuedOriginalOwnerDele
         .request_id = notice.request_id,
         .target_nonce = notice.target_nonce,
         .requester_caller = delegate.guard_->owner_peer_.process(),
-        .invocation_digest = {.value = Bytes(delegate.guard_->digest_.value.begin(),
-                                             delegate.guard_->digest_.value.end())},
+        .invocation_digest =
+            {
+                .value = Bytes(delegate.guard_->digest_.value.begin(),
+                               delegate.guard_->digest_.value.end()),
+            },
         .requester_broker = delegate.guard_->requester_broker_,
         .signature = {},
     };
@@ -232,7 +227,8 @@ auto RequesterOriginProofService::issue_for_queued_owner(QueuedOriginalOwnerDele
     }
     const auto verified = signer_.verify_origin(
         notice.target_policy_generation, delegate.guard_->requester_broker_, *record, *signature);
-    if (!verified.has_value() || !queued_guard_is_current(*delegate.guard_, notice).has_value()) {
+    if (!verified.has_value() || !queued_guard_is_current(*delegate.guard_, notice).has_value() ||
+        !delegate.guard_->finalize(notice).has_value()) {
         return origin_proof_failure("queued_verify",
                                     verified.has_value() ? Error::denied : verified.error());
     }
