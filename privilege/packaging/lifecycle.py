@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import secrets
@@ -19,6 +20,8 @@ if TYPE_CHECKING:
 
 
 _MAX_DOCUMENT_BYTES: Final = 1_000_000
+_MAX_EVIDENCE_BYTES: Final = 4_096
+_MAX_U64: Final = (1 << 64) - 1
 _HEX: Final = frozenset("0123456789abcdef")
 _BROKER_UNIT: Final = "omarchy-privilege-broker.service"
 _SEAT_UNIT: Final = "omarchy-privilege-seat.service"
@@ -32,6 +35,43 @@ _ACTIVATION_BEGIN: Final = (
 )
 _ADMISSION_HANDOFF: Final = "/usr/libexec/omarchy-privilege/privilege-admission-handoff"
 _SYSTEMCTL: Final = "/usr/bin/systemctl"
+_CURRENT_POLICY_WITNESS: Final = Path(
+    "/run/omarchy-privilege-broker/current-policy-witness-v1"
+)
+_ACTIVATION_TRANSACTION: Final = Path(
+    "/var/lib/omarchy-privilege/activation-transaction-v1"
+)
+_ROOT_POLICY: Final = Path("/etc/omarchy-privilege/root-policy-v1.json")
+_PUBLIC_ENROLLMENT: Final = Path("/etc/omarchy-privilege/public-enrollment-v2.json")
+_AUTHORITY_INSTANCE: Final = Path("/run/omarchy-privilege/authority-instance-v1")
+_WITNESS_FIELDS: Final = (
+    "profile_id",
+    "profile_epoch",
+    "active_instance_generation",
+    "root_policy_generation",
+    "boot_sha256",
+    "root_policy_sha256",
+    "public_enrollment_sha256",
+    "authority_instance_sha256",
+)
+_TRANSACTION_FIELDS: Final = ("version", "state", *_WITNESS_FIELDS)
+_AUTHORITY_INSTANCE_FIELDS: Final = (
+    "version",
+    "profile",
+    "pid",
+    "start",
+    "mount_namespace",
+    "bus_owner",
+    "snapshot_sha256",
+    "snapshot_verity_sha256",
+    "snapshot_device",
+    "snapshot_inode",
+    "polkit_package",
+    "authority_executable",
+    "snapshot_image",
+    "boot_sha256",
+    "generation",
+)
 
 
 class LifecycleError(ValueError):
@@ -221,7 +261,7 @@ class Backend(Protocol):
     def admission_handoff(self) -> None: ...
 
 
-def _secure_ancestors(path: Path) -> bool:
+def secure_ancestors(path: Path) -> bool:
     current = path.parent
     while True:
         try:
@@ -237,6 +277,155 @@ def _secure_ancestors(path: Path) -> bool:
         if current == current.parent:
             return True
         current = current.parent
+
+
+def _canonical_fields(
+    contents: bytes,
+    *,
+    fields: tuple[str, ...],
+    label: str,
+    maximum: int | None = None,
+) -> tuple[str, ...]:
+    if maximum is not None and len(contents) > maximum:
+        raise LifecycleError(f"{label} is too large")
+    try:
+        text = contents.decode("ascii")
+    except UnicodeDecodeError as error:
+        raise LifecycleError(f"{label} is invalid") from error
+    if any(character != "\n" and not (0x20 <= ord(character) <= 0x7E) for character in text):
+        raise LifecycleError(f"{label} is invalid")
+    lines = text.split("\n")
+    if not text.endswith("\n") or lines[-1] or len(lines) != len(fields) + 1:
+        raise LifecycleError(f"{label} is invalid")
+    values: list[str] = []
+    for line, field in zip(lines[:-1], fields, strict=True):
+        prefix = f"{field}="
+        if not line.startswith(prefix):
+            raise LifecycleError(f"{label} is invalid")
+        values.append(line.removeprefix(prefix))
+    return tuple(values)
+
+
+def _positive_u64(value: str, *, label: str) -> int:
+    if (
+        not value.isdecimal()
+        or value.startswith("0")
+        or len(value) > len(str(_MAX_U64))
+        or (len(value) == len(str(_MAX_U64)) and value > str(_MAX_U64))
+    ):
+        raise LifecycleError(f"{label} is invalid")
+    return int(value)
+
+
+def parse_current_policy_witness(contents: bytes) -> CurrentPolicyWitness:
+    """Parse the broker's canonical, root-owned current-policy witness."""
+    values = _canonical_fields(
+        contents,
+        fields=_WITNESS_FIELDS,
+        label="current policy witness",
+        maximum=_MAX_EVIDENCE_BYTES,
+    )
+    (
+        profile_id,
+        profile_epoch,
+        active_instance_generation,
+        root_policy_generation,
+        boot_sha256,
+        root_policy_sha256,
+        public_enrollment_sha256,
+        authority_instance_sha256,
+    ) = values
+    parsed_profile_epoch = _positive_u64(profile_epoch, label="current policy witness")
+    parsed_instance_generation = _positive_u64(
+        active_instance_generation, label="current policy witness"
+    )
+    if parsed_profile_epoch != parsed_instance_generation:
+        raise LifecycleError("current policy witness is invalid")
+    return CurrentPolicyWitness(
+        profile_id=_hex(profile_id, 128, label="current policy witness"),
+        profile_epoch=parsed_profile_epoch,
+        active_instance_generation=parsed_instance_generation,
+        root_policy_generation=_positive_u64(
+            root_policy_generation, label="current policy witness"
+        ),
+        boot_sha256=_hex(boot_sha256, 64, label="current policy witness"),
+        root_policy_sha256=_hex(root_policy_sha256, 64, label="current policy witness"),
+        public_enrollment_sha256=_hex(
+            public_enrollment_sha256, 64, label="current policy witness"
+        ),
+        authority_instance_sha256=_hex(
+            authority_instance_sha256, 64, label="current policy witness"
+        ),
+    )
+
+
+def parse_activation_transaction(contents: bytes) -> ActivationTransaction:
+    """Parse a canonical durable activation transaction without trusting its state."""
+    values = _canonical_fields(
+        contents,
+        fields=_TRANSACTION_FIELDS,
+        label="activation transaction",
+        maximum=_MAX_EVIDENCE_BYTES,
+    )
+    version, state, *witness_values = values
+    if version != "1":
+        raise LifecycleError("activation transaction is invalid")
+    witness = parse_current_policy_witness(
+        "".join(
+            f"{field}={value}\n"
+            for field, value in zip(_WITNESS_FIELDS, witness_values, strict=True)
+        ).encode("ascii")
+    )
+    if state == "pending":
+        return _transaction_from_witness("pending", witness)
+    if state == "acknowledged":
+        return _transaction_from_witness("acknowledged", witness)
+    raise LifecycleError("activation transaction is invalid")
+
+
+def _parse_authority_instance(contents: bytes) -> tuple[str, int, str]:
+    """Extract the lifecycle binding fields from the native authority record format."""
+    values = _canonical_fields(
+        contents,
+        fields=_AUTHORITY_INSTANCE_FIELDS,
+        label="authority instance",
+    )
+    if values[0] != "1":
+        raise LifecycleError("authority instance is invalid")
+    return (
+        _hex(values[1], 128, label="authority instance"),
+        _positive_u64(values[14], label="authority instance"),
+        _hex(values[13], 64, label="authority instance"),
+    )
+
+
+def _same_file_metadata(first: os.stat_result, second: os.stat_result) -> bool:
+    return (
+        first.st_dev == second.st_dev
+        and first.st_ino == second.st_ino
+        and first.st_mode == second.st_mode
+        and first.st_uid == second.st_uid
+        and first.st_gid == second.st_gid
+        and first.st_size == second.st_size
+        and first.st_mtime_ns == second.st_mtime_ns
+        and first.st_ctime_ns == second.st_ctime_ns
+    )
+
+
+def _transaction_from_witness(
+    state: Literal["pending", "acknowledged"], witness: CurrentPolicyWitness
+) -> ActivationTransaction:
+    return ActivationTransaction(
+        state=state,
+        profile_id=witness.profile_id,
+        profile_epoch=witness.profile_epoch,
+        active_instance_generation=witness.active_instance_generation,
+        root_policy_generation=witness.root_policy_generation,
+        boot_sha256=witness.boot_sha256,
+        root_policy_sha256=witness.root_policy_sha256,
+        public_enrollment_sha256=witness.public_enrollment_sha256,
+        authority_instance_sha256=witness.authority_instance_sha256,
+    )
 
 
 def _cgroup2_root_mount() -> bool:
@@ -286,7 +475,7 @@ class SystemBackend:
             not stat.S_ISREG(details.st_mode)
             or details.st_uid != 0
             or details.st_mode & 0o022
-            or not _secure_ancestors(path)
+            or not secure_ancestors(path)
         ):
             raise LifecycleError("root-owned runtime file is unsafe")
 
@@ -314,6 +503,59 @@ class SystemBackend:
             return bytes(contents)
         except OSError as error:
             raise LifecycleError("root-owned lifecycle input is unreadable") from error
+        finally:
+            os.close(descriptor)
+
+    def read_evidence_record(
+        self, path: Path, *, require_private_parent: bool
+    ) -> bytes:
+        if not secure_ancestors(path):
+            raise LifecycleError("evidence record parent is unsafe")
+        try:
+            initial = os.lstat(path)
+            parent = os.lstat(path.parent)
+        except OSError as error:
+            raise LifecycleError("evidence record is unavailable") from error
+        if (
+            not stat.S_ISREG(initial.st_mode)
+            or initial.st_uid != 0
+            or stat.S_IMODE(initial.st_mode) != 0o600
+        ):
+            raise LifecycleError("evidence record is unsafe")
+        if require_private_parent and (
+            not stat.S_ISDIR(parent.st_mode)
+            or parent.st_uid != 0
+            or stat.S_IMODE(parent.st_mode) != 0o700
+        ):
+            raise LifecycleError("activation transaction parent is unsafe")
+        try:
+            descriptor = os.open(path, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
+        except OSError as error:
+            raise LifecycleError("evidence record is unavailable") from error
+        try:
+            opened = os.fstat(descriptor)
+            if (
+                not stat.S_ISREG(opened.st_mode)
+                or opened.st_uid != 0
+                or stat.S_IMODE(opened.st_mode) != 0o600
+                or not _same_file_metadata(initial, opened)
+                or opened.st_size > _MAX_EVIDENCE_BYTES
+            ):
+                raise LifecycleError("evidence record changed")
+            contents = bytearray()
+            while chunk := os.read(descriptor, _MAX_EVIDENCE_BYTES + 1):
+                contents.extend(chunk)
+                if len(contents) > _MAX_EVIDENCE_BYTES:
+                    raise LifecycleError("evidence record is too large")
+            final = os.fstat(descriptor)
+            current = os.lstat(path)
+            if not _same_file_metadata(initial, final) or not _same_file_metadata(
+                initial, current
+            ):
+                raise LifecycleError("evidence record changed")
+            return bytes(contents)
+        except OSError as error:
+            raise LifecycleError("evidence record is unreadable") from error
         finally:
             os.close(descriptor)
 
@@ -352,7 +594,7 @@ class SystemBackend:
             raise LifecycleError("scope runtime path is not fixed")
         if not _cgroup2_root_mount():
             raise LifecycleError("scope runtime requires the cgroup2 root")
-        if not _secure_ancestors(path):
+        if not secure_ancestors(path):
             raise LifecycleError("scope runtime parent is unsafe")
         try:
             parent = os.open(
@@ -409,7 +651,7 @@ class SystemBackend:
             os.close(parent)
 
     def _write_mode(self, path: Path, *, mode: bytes) -> None:
-        if not _secure_ancestors(path):
+        if not secure_ancestors(path):
             raise LifecycleError("mode parent is unsafe")
         try:
             previous = os.lstat(path)
@@ -639,15 +881,63 @@ class SystemBackend:
         return ReactivationQuiescence(state == "ready", jobs)
 
     def current_policy_witness(self) -> CurrentPolicyWitness:
-        raise LifecycleError("native current-policy witness support is unavailable")
+        witness = parse_current_policy_witness(
+            self.read_evidence_record(
+                _CURRENT_POLICY_WITNESS, require_private_parent=False
+            )
+        )
+        root_policy_contents = self.read(_ROOT_POLICY)
+        root_policy = _document(root_policy_contents, label="root policy")
+        root_policy_generation = root_policy.get("policy_generation")
+        if (
+            type(root_policy_generation) is not int
+            or root_policy_generation <= 0
+            or root_policy_generation > _MAX_U64
+        ):
+            raise LifecycleError("root policy generation is invalid")
+        public_enrollment_contents = self.read(_PUBLIC_ENROLLMENT)
+        authority_instance_contents = self.read(_AUTHORITY_INSTANCE)
+        (
+            instance_profile,
+            instance_generation,
+            instance_boot,
+        ) = _parse_authority_instance(authority_instance_contents)
+        if (
+            witness.root_policy_generation != root_policy_generation
+            or witness.boot_sha256 != self.boot_sha256()
+            or witness.root_policy_sha256
+            != hashlib.sha256(root_policy_contents).hexdigest()
+            or witness.public_enrollment_sha256
+            != hashlib.sha256(public_enrollment_contents).hexdigest()
+            or witness.authority_instance_sha256
+            != hashlib.sha256(authority_instance_contents).hexdigest()
+            or witness.profile_id != instance_profile
+            or witness.active_instance_generation != instance_generation
+            or witness.boot_sha256 != instance_boot
+        ):
+            raise LifecycleError("current policy witness does not match root metadata")
+        return witness
 
     def begin_activation_transaction(self) -> ActivationTransaction:
         if self._run((_ACTIVATION_BEGIN,)) != "activation=pending\n":
             raise LifecycleError("activation transaction begin output is invalid")
-        return self.activation_transaction()
+        transaction = self.activation_transaction()
+        if transaction.state != "pending":
+            raise LifecycleError("activation transaction begin did not remain pending")
+        return transaction
 
     def activation_transaction(self) -> ActivationTransaction:
-        raise LifecycleError("native activation transaction support is unavailable")
+        transaction = parse_activation_transaction(
+            self.read_evidence_record(
+                _ACTIVATION_TRANSACTION, require_private_parent=True
+            )
+        )
+        witness = self.current_policy_witness()
+        if transaction != _transaction_from_witness(transaction.state, witness):
+            raise LifecycleError(
+                "activation transaction does not match the current policy witness"
+            )
+        return transaction
 
     def admission_handoff(self) -> None:
         if self._run((_ADMISSION_HANDOFF,)) != "admission=opened\n":
