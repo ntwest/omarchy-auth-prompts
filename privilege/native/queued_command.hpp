@@ -2,10 +2,21 @@
 
 #include "scope.hpp"
 
+#include <array>
+#include <cstdint>
 #include <sys/types.h>
 #include <utility>
 
 namespace omarchy::privilege {
+
+enum class QueuedCommandMode : std::uint8_t { direct = 0U, onward = 1U };
+
+struct QueueTicket final {
+    std::array<std::byte, 32> value{};
+};
+struct InvocationDigest final {
+    std::array<std::byte, 32> value{};
+};
 
 // The broker owns this pair after PIRQ admission. No caller can recover the descriptors from the
 // queue record; later direct-output binding may only borrow them after revalidation.

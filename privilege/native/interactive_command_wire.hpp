@@ -1,6 +1,7 @@
 #pragma once
 
 #include "broker_wire.hpp"
+#include "queued_command.hpp"
 #include "seat_inbox_controller.hpp"
 #include "types.hpp"
 
@@ -9,17 +10,6 @@
 #include <variant>
 
 namespace omarchy::privilege {
-
-// All Task 3 frames are bounded control traffic. Program bytes, stdin, and output descriptors
-// are deliberately absent except for PIRQ's exact two writable SCM_RIGHTS descriptors.
-enum class QueuedCommandMode : std::uint8_t { direct = 0U, onward = 1U };
-
-struct QueueTicket final {
-    std::array<std::byte, 32> value{};
-};
-struct InvocationDigest final {
-    std::array<std::byte, 32> value{};
-};
 
 struct InboxRegistrationRequest final {
     RouteId route_id;
