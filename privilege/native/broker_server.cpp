@@ -5,6 +5,7 @@
 #include "authority_instance.hpp"
 #include "broker.hpp"
 #include "broker_wire.hpp"
+#include "interactive_launch_wire.hpp"
 #include "launcher.hpp"
 #include "maintenance_wire.hpp"
 #include "origin_preflight.hpp"
@@ -40,6 +41,7 @@
 #include <cstring>
 #include <exception>
 #include <expected>
+#include <fcntl.h>
 #include <filesystem>
 #include <iostream>
 #include <map>
@@ -49,6 +51,7 @@
 #include <string>
 #include <string_view>
 #include <sys/poll.h>
+#include <sys/random.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -70,6 +73,57 @@ using BrokerStatusRuntime = StatusRuntime;
 constexpr std::string_view root_broker_socket_path{
     "/run/omarchy-privilege-broker/broker.sock",
 };
+constexpr std::size_t maximum_fair_clients{16U};
+constexpr auto maximum_unregistered_client_idle{std::chrono::seconds{1}};
+using FairPollSet = std::array<pollfd, maximum_fair_clients + 1U>;
+
+[[nodiscard]] auto held_pila_requires_acknowledgement(const ByteView input) -> bool {
+    return !is_interactive_launch_acknowledgement(input);
+}
+
+[[nodiscard]] auto held_pila_expired(const std::chrono::steady_clock::time_point prepared,
+                                     const std::chrono::steady_clock::time_point now) -> bool {
+    return now - prepared >= maximum_unregistered_client_idle;
+}
+
+class RootOwnedInteractivePolicySnapshotSource final : public InteractivePolicySnapshotSource {
+  public:
+    RootOwnedInteractivePolicySnapshotSource(AuthorityInstance authority,
+                                             std::filesystem::path policy_path) noexcept
+        : authority_{std::move(authority)}, policy_path_{std::move(policy_path)} {}
+
+    [[nodiscard]] auto current_snapshot() const -> Result<InteractivePolicySnapshot> override {
+        if (!verify_instance(authority_).has_value()) {
+            return std::unexpected{Error::denied};
+        }
+        const auto policy = RootPolicy::load_root_owned(policy_path_);
+        const auto epoch = current_profile_epoch();
+        if (!policy.has_value() || !epoch.has_value() || *epoch != authority_.policy_generation ||
+            policy->profile().value != authority_.profile.value ||
+            policy->policy_generation() != authority_.policy_generation ||
+            policy->boot_identity().value != authority_.broker_boot_identity.value) {
+            return std::unexpected{Error::denied};
+        }
+        return InteractivePolicySnapshot{
+            .profile = authority_.profile,
+            .profile_epoch = *epoch,
+            .policy_generation = policy->policy_generation(),
+        };
+    }
+
+  private:
+    AuthorityInstance authority_;
+    std::filesystem::path policy_path_;
+};
+
+[[nodiscard]] auto interactive_nonce() -> Result<Nonce> {
+    Nonce nonce{};
+    if (::getrandom(nonce.value.data(), nonce.value.size(), 0) !=
+        static_cast<ssize_t>(nonce.value.size())) {
+        return std::unexpected{Error::unavailable};
+    }
+    return nonce;
+}
 
 auto report_target_approve_stage(const std::string_view stage, const Error error) -> void {
     std::cerr << "broker target-approve stage=" << stage << " error=" << static_cast<int>(error)
@@ -415,6 +469,222 @@ struct BrokerStatusServer::Impl final {
         : socket{std::move(source_socket)}, listener{std::move(source_listener)},
           listener_witness{std::move(source_witness)} {}
 
+    [[nodiscard]] auto accept_fair_client() -> Result<void> {
+        const int accepted =
+            ::accept4(listener.get(), nullptr, nullptr, SOCK_CLOEXEC | SOCK_NONBLOCK);
+        if (accepted < 0) {
+            return std::unexpected{errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK
+                                       ? Error::unavailable
+                                       : Error::denied};
+        }
+        Descriptor candidate{accepted};
+        if (!KernelPeer::enable_capture(candidate.get()).has_value()) {
+            return std::unexpected{Error::unavailable};
+        }
+        auto free_slot = std::ranges::find_if(
+            fair_clients, [](const ClientSlot &slot) { return !slot.socket.valid(); });
+        if (free_slot == fair_clients.end()) {
+            const auto evicted = evict_oldest_idle_unregistered_client();
+            if (!evicted.has_value()) {
+                return std::unexpected{evicted.error()};
+            }
+            free_slot = std::ranges::find_if(
+                fair_clients, [](const ClientSlot &slot) { return !slot.socket.valid(); });
+            if (free_slot == fair_clients.end()) {
+                // The accepted descriptor is owned by candidate and is closed on return. Treat a
+                // full bounded set as a dropped connection, not as a server-fatal condition.
+                return std::unexpected{Error::unavailable};
+            }
+        }
+        free_slot->socket = std::move(candidate);
+        free_slot->accepted = std::chrono::steady_clock::now();
+        return {};
+    }
+
+    [[nodiscard]] auto load_fair_client(const std::size_t index) -> Result<void> {
+        if (index >= fair_clients.size() || client.valid() || interactive_controller.has_value()) {
+            return std::unexpected{Error::denied};
+        }
+        ClientSlot &slot = fair_clients[index];
+        if (!slot.socket.valid()) {
+            return std::unexpected{Error::denied};
+        }
+        client = std::move(slot.socket);
+        if (slot.interactive_controller.has_value()) {
+            interactive_controller.emplace(std::move(*slot.interactive_controller));
+            slot.interactive_controller.reset();
+        }
+        return {};
+    }
+
+    auto store_fair_client(const std::size_t index) -> void {
+        if (index >= fair_clients.size()) {
+            return;
+        }
+        ClientSlot &slot = fair_clients[index];
+        slot.socket = std::move(client);
+        if (interactive_controller.has_value()) {
+            slot.interactive_controller.emplace(std::move(*interactive_controller));
+            interactive_controller.reset();
+        }
+    }
+
+    auto erase_fair_client(const std::size_t index) -> void {
+        if (index < fair_clients.size()) {
+            fair_clients[index].interactive_controller.reset();
+            fair_clients[index].socket.reset();
+            fair_clients[index].accepted = {};
+        }
+    }
+
+    [[nodiscard]] auto evict_oldest_idle_unregistered_client() -> Result<void> {
+        const auto current = std::chrono::steady_clock::now();
+        std::optional<std::size_t> oldest;
+        for (std::size_t index{}; index < fair_clients.size(); ++index) {
+            const ClientSlot &slot = fair_clients[index];
+            if (!slot.socket.valid() || slot.interactive_controller.has_value() ||
+                current - slot.accepted < maximum_unregistered_client_idle) {
+                continue;
+            }
+            pollfd pending{.fd = slot.socket.get(), .events = POLLIN, .revents = 0};
+            if (::poll(&pending, 1U, 0) != 0) {
+                continue;
+            }
+            if (!oldest.has_value() || slot.accepted < fair_clients[oldest.value()].accepted) {
+                oldest = index;
+            }
+        }
+        if (!oldest.has_value()) {
+            return std::unexpected{Error::denied};
+        }
+        erase_fair_client(oldest.value());
+        return {};
+    }
+
+    [[nodiscard]] auto expire_unacknowledged_interactive_clients() -> Result<void> {
+        const auto current = std::chrono::steady_clock::now();
+        for (ClientSlot &slot : fair_clients) {
+            if (!slot.interactive_controller.has_value() || slot.interactive_controller->released ||
+                !held_pila_expired(slot.interactive_controller->prepared, current)) {
+                continue;
+            }
+            interactive_controller.emplace(std::move(slot.interactive_controller.value()));
+            slot.interactive_controller.reset();
+            const auto cancelled = cancel_interactive_controller();
+            if (!cancelled.has_value()) {
+                return std::unexpected{cancelled.error()};
+            }
+            slot.socket.reset();
+            slot.accepted = {};
+        }
+        return {};
+    }
+
+    [[nodiscard]] auto close_disconnected_fair_client(const std::size_t index) -> Result<void> {
+        if (index >= fair_clients.size()) {
+            return std::unexpected{Error::invalid_input};
+        }
+        ClientSlot &slot = fair_clients[index];
+        if (slot.interactive_controller.has_value()) {
+            interactive_controller.emplace(std::move(slot.interactive_controller.value()));
+            slot.interactive_controller.reset();
+            const auto cancelled = cancel_interactive_controller();
+            if (!cancelled.has_value()) {
+                return std::unexpected{cancelled.error()};
+            }
+        }
+        erase_fair_client(index);
+        return {};
+    }
+
+    [[nodiscard]] auto poll_fair_clients(const std::chrono::milliseconds timeout)
+        -> Result<std::optional<FairPollSet>> {
+        FairPollSet pending{};
+        pending[0] = pollfd{.fd = listener.get(), .events = POLLIN, .revents = 0};
+        for (std::size_t index{}; index < fair_clients.size(); ++index) {
+            pending[index + 1U] = pollfd{
+                .fd = fair_clients[index].socket.get(),
+                .events = POLLIN,
+                .revents = 0,
+            };
+        }
+        const int ready = ::poll(pending.data(), static_cast<nfds_t>(pending.size()),
+                                 static_cast<int>(timeout.count()));
+        if (ready < 0) {
+            return std::unexpected{errno == EINTR ? Error::unavailable : Error::denied};
+        }
+        if (ready == 0) {
+            return std::optional<FairPollSet>{};
+        }
+        return std::optional<FairPollSet>{pending};
+    }
+
+    [[nodiscard]] auto accept_ready_fair_client(const FairPollSet &pending) -> Result<void> {
+        const auto listener_events = static_cast<unsigned int>(pending[0].revents);
+        if ((listener_events & static_cast<unsigned int>(POLLIN)) == 0U) {
+            return {};
+        }
+        const auto accepted = accept_fair_client();
+        if (!accepted.has_value() && accepted.error() != Error::unavailable) {
+            return std::unexpected{accepted.error()};
+        }
+        return {};
+    }
+
+    [[nodiscard]] auto service_ready_fair_client(BrokerStatusServer &server,
+                                                 const std::size_t index, const unsigned int events)
+        -> Result<bool> {
+        if (!fair_clients[index].socket.valid()) {
+            return false;
+        }
+        const unsigned int closed_events = static_cast<unsigned int>(POLLERR) |
+                                           static_cast<unsigned int>(POLLHUP) |
+                                           static_cast<unsigned int>(POLLNVAL);
+        if ((events & closed_events) != 0U) {
+            const auto closed = close_disconnected_fair_client(index);
+            if (!closed.has_value()) {
+                return std::unexpected{closed.error()};
+            }
+            next_fair_client = (index + 1U) % fair_clients.size();
+            return true;
+        }
+        if ((events & static_cast<unsigned int>(POLLIN)) == 0U) {
+            return false;
+        }
+        const auto loaded = load_fair_client(index);
+        if (!loaded.has_value()) {
+            return std::unexpected{loaded.error()};
+        }
+        const auto served = server.serve_request();
+        store_fair_client(index);
+        if (!fair_clients[index].socket.valid()) {
+            const auto closed = close_disconnected_fair_client(index);
+            if (!closed.has_value()) {
+                return std::unexpected{closed.error()};
+            }
+        } else if (!fair_clients[index].interactive_controller.has_value()) {
+            // Fair-mode callers use one connection per noninteractive request. Keeping such a
+            // slot would let a silent client consume bounded fair-client capacity indefinitely.
+            erase_fair_client(index);
+        }
+        next_fair_client = (index + 1U) % fair_clients.size();
+        return served.has_value() ? Result<bool>{true}
+                                  : Result<bool>{std::unexpected{Error::unavailable}};
+    }
+
+    [[nodiscard]] auto service_one_ready_fair_client(BrokerStatusServer &server,
+                                                     const FairPollSet &pending) -> Result<bool> {
+        for (std::size_t offset{}; offset < fair_clients.size(); ++offset) {
+            const std::size_t index = (next_fair_client + offset) % fair_clients.size();
+            const auto events = static_cast<unsigned int>(pending[index + 1U].revents);
+            const auto served = service_ready_fair_client(server, index, events);
+            if (!served.has_value() || *served) {
+                return served;
+            }
+        }
+        return false;
+    }
+
     [[nodiscard]] auto bindings() const -> Result<std::vector<BrokerLauncherBinding>> {
         if (policy == nullptr || launchers.size() != policy->routes().size()) {
             return std::unexpected{Error::denied};
@@ -450,6 +720,23 @@ struct BrokerStatusServer::Impl final {
         std::optional<SignedChallengeV2> challenge;
         std::unique_ptr<RootSeatObservationVerifier> seat_verifier;
         std::unique_ptr<TargetSeatProofState> seat_state;
+    };
+
+    struct InteractiveController final {
+        RouteId route_id;
+        RequestId scope_id;
+        Nonce acknowledgement_nonce;
+        ProcessIdentity peer;
+        ReceivedFd peer_pidfd;
+        PendingInteractiveScopeLaunch pending;
+        bool released{};
+        std::chrono::steady_clock::time_point prepared;
+    };
+
+    struct ClientSlot final {
+        Descriptor socket{-1};
+        std::optional<InteractiveController> interactive_controller;
+        std::chrono::steady_clock::time_point accepted;
     };
 
     [[nodiscard]] auto
@@ -695,6 +982,330 @@ struct BrokerStatusServer::Impl final {
             return std::unexpected{retired.error()};
         }
         return broker->launch_scoped_relay_internal(peer, request.route_id);
+    }
+
+    [[nodiscard]] auto handle_interactive_launch(KernelPeer &peer, const RouteId &route_id,
+                                                 const InteractiveLaunchRequest &request) const
+        -> Result<PendingInteractiveScopeLaunch> {
+        if (admission_closed || broker == nullptr || policy == nullptr || authority == nullptr ||
+            outcomes == nullptr || interactive_controller.has_value()) {
+            return std::unexpected{Error::denied};
+        }
+        const auto current_policy = RootPolicy::load_root_owned(policy_path);
+        if (!current_policy.has_value() || !same_policy(*policy, *current_policy) ||
+            !verify_instance(*authority).has_value()) {
+            return std::unexpected{Error::denied};
+        }
+        auto current_bindings = bindings();
+        if (!current_bindings.has_value()) {
+            return std::unexpected{current_bindings.error()};
+        }
+        const auto retired = broker->retire_internal(*current_bindings);
+        if (!retired.has_value()) {
+            return std::unexpected{retired.error()};
+        }
+        return broker->launch_interactive_internal(peer, route_id, request);
+    }
+
+    [[nodiscard]] auto interactive_peer_matches(const KernelPeer &peer) const -> bool {
+        if (!interactive_controller.has_value()) {
+            return false;
+        }
+        const InteractiveController &controller = *interactive_controller;
+        if (controller.peer.uid != peer.process().uid ||
+            controller.peer.pid != peer.process().pid ||
+            controller.peer.start_identity != peer.process().start_identity ||
+            controller.peer_pidfd.get() < 0) {
+            return false;
+        }
+        pollfd pending{.fd = controller.peer_pidfd.get(), .events = POLLIN, .revents = 0};
+        return ::poll(&pending, 1U, 0) == 0;
+    }
+
+    [[nodiscard]] auto interactive_query_matches(const InteractiveExitQuery &query) const -> bool {
+        return interactive_controller.has_value() &&
+               query.route_id.value == interactive_controller->route_id.value &&
+               query.scope_id.value == interactive_controller->scope_id.value;
+    }
+
+    [[nodiscard]] auto cancel_interactive_controller() -> Result<void> {
+        if (!interactive_controller.has_value()) {
+            return {};
+        }
+        InteractiveController &controller = *interactive_controller;
+        if (controller.released) {
+            Result<void> revoked{};
+            if (broker != nullptr) {
+                revoked =
+                    broker->revoke_interactive_internal(controller.route_id, controller.scope_id);
+            }
+            interactive_controller.reset();
+            return revoked;
+        }
+        const auto cancelled = controller.pending.cancel();
+        Result<void> revoked{};
+        if (broker != nullptr) {
+            revoked = broker->revoke_interactive_internal(controller.route_id, controller.scope_id);
+        }
+        interactive_controller.reset();
+        if (!cancelled.has_value()) {
+            return std::unexpected{cancelled.error()};
+        }
+        if (!revoked.has_value()) {
+            return std::unexpected{revoked.error()};
+        }
+        return {};
+    }
+
+    [[nodiscard]] auto refuse_held_interactive_controller(const Error reason) -> Result<void> {
+        const auto cancelled = cancel_interactive_controller();
+        const auto delivered = send_interactive_release_reply(
+            InteractiveReleaseReply{InteractiveWireRefusal{.error = reason}});
+        if (!delivered.has_value()) {
+            client.reset();
+            return std::unexpected{delivered.error()};
+        }
+        return cancelled;
+    }
+
+    [[nodiscard]] auto cancel_interactive_pending(PendingInteractiveScopeLaunch &pending,
+                                                  const RouteId &route_id) const -> Result<void> {
+        if (broker == nullptr) {
+            return pending.cancel();
+        }
+        const RequestId scope_id = pending.scope().request_id;
+        const auto cancelled = pending.cancel();
+        const auto revoked = broker->revoke_interactive_internal(route_id, scope_id);
+        if (!cancelled.has_value()) {
+            return std::unexpected{cancelled.error()};
+        }
+        return revoked;
+    }
+
+    [[nodiscard]] auto send_interactive_launch_reply(const InteractiveLaunchReply &reply,
+                                                     const std::optional<int> launcher_pidfd) const
+        -> Result<void> {
+        auto response = encode_interactive_launch_reply(reply);
+        if (!response.has_value()) {
+            return std::unexpected{response.error()};
+        }
+        return send_scoped_relay_response(client.get(), *response, launcher_pidfd)
+                   ? Result<void>{}
+                   : Result<void>{std::unexpected{Error::unavailable}};
+    }
+
+    [[nodiscard]] auto send_interactive_release_reply(const InteractiveReleaseReply &reply) const
+        -> Result<void> {
+        auto response = encode_interactive_release_reply(reply);
+        if (!response.has_value()) {
+            return std::unexpected{response.error()};
+        }
+        return send_scoped_relay_response(client.get(), *response, {})
+                   ? Result<void>{}
+                   : Result<void>{std::unexpected{Error::unavailable}};
+    }
+
+    [[nodiscard]] auto send_interactive_exit_reply(const InteractiveExitReply &reply) const
+        -> Result<void> {
+        auto response = encode_interactive_exit_reply(reply);
+        if (!response.has_value()) {
+            return std::unexpected{response.error()};
+        }
+        return send_scoped_relay_response(client.get(), *response, {})
+                   ? Result<void>{}
+                   : Result<void>{std::unexpected{Error::unavailable}};
+    }
+
+    [[nodiscard]] auto serve_interactive_launch(KernelPeer &peer, const ByteView input)
+        -> Result<void> {
+        const BrokerPacketMetadata metadata{
+            .received_file_descriptors = peer.transferred_descriptor_count(),
+            .packet_truncated = false,
+            .control_truncated = false,
+        };
+        const auto request = decode_interactive_launch_request(input, metadata);
+        if (!request.has_value()) {
+            client.reset();
+            return std::unexpected{request.error()};
+        }
+        auto pending = handle_interactive_launch(peer, request->first, request->second);
+        if (!pending.has_value()) {
+            const auto delivered = send_interactive_launch_reply(
+                InteractiveLaunchReply{InteractiveWireRefusal{.error = pending.error()}}, {});
+            if (delivered.has_value()) {
+                return {};
+            }
+            client.reset();
+            return std::unexpected{delivered.error()};
+        }
+        if (broker == nullptr) {
+            const auto cancelled = pending->cancel();
+            client.reset();
+            return std::unexpected{cancelled.has_value() ? Error::denied : cancelled.error()};
+        }
+        const auto retained =
+            broker->retain_interactive_exit_internal(pending->scope(), pending->launcher_pidfd());
+        const auto nonce = interactive_nonce();
+        const int peer_pidfd = ::fcntl(peer.pidfd(), F_DUPFD_CLOEXEC, STDERR_FILENO + 1);
+        if (!retained.has_value() || !nonce.has_value() || peer_pidfd < 0) {
+            const Error reason = !retained.has_value() ? retained.error()
+                                 : !nonce.has_value()  ? nonce.error()
+                                                       : Error::unavailable;
+            const auto cancelled = cancel_interactive_pending(*pending, request->first);
+            const auto delivered = send_interactive_launch_reply(
+                InteractiveLaunchReply{InteractiveWireRefusal{.error = reason}}, {});
+            if (!delivered.has_value()) {
+                client.reset();
+                return std::unexpected{delivered.error()};
+            }
+            return cancelled;
+        }
+        const InteractiveLaunchReply reply{InteractiveLaunchPrepared{
+            .route_id = request->first,
+            .scope_id = pending->scope().request_id,
+            .acknowledgement_nonce = *nonce,
+            .uid = pending->scope().launcher.uid,
+            .launcher = pending->scope().launcher,
+            .remaining_lifetime = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::time_point{pending->scope().deadline} -
+                std::chrono::steady_clock::now()),
+        }};
+        const auto delivered = send_interactive_launch_reply(reply, pending->launcher_pidfd());
+        if (!delivered.has_value()) {
+            (void)::close(peer_pidfd);
+            const auto cancelled = cancel_interactive_pending(*pending, request->first);
+            client.reset();
+            return cancelled.has_value() ? Result<void>{std::unexpected{delivered.error()}}
+                                         : Result<void>{std::unexpected{cancelled.error()}};
+        }
+        interactive_controller.emplace(InteractiveController{
+            .route_id = request->first,
+            .scope_id = pending->scope().request_id,
+            .acknowledgement_nonce = *nonce,
+            .peer = peer.process(),
+            .peer_pidfd = ReceivedFd{peer_pidfd},
+            .pending = std::move(*pending),
+            .prepared = std::chrono::steady_clock::now(),
+        });
+        return {};
+    }
+
+    [[nodiscard]] auto serve_interactive_acknowledgement(KernelPeer &peer, const ByteView input)
+        -> Result<void> {
+        const BrokerPacketMetadata metadata{
+            .received_file_descriptors = peer.transferred_descriptor_count(),
+            .packet_truncated = false,
+            .control_truncated = false,
+        };
+        const auto request = decode_interactive_launch_acknowledgement(input, metadata);
+        if (!request.has_value() || !interactive_peer_matches(peer) || broker == nullptr ||
+            !interactive_controller.has_value()) {
+            return refuse_held_interactive_controller(request.has_value() ? Error::denied
+                                                                          : request.error());
+        }
+        InteractiveController &controller = interactive_controller.value();
+        if (request->route_id.value != controller.route_id.value ||
+            request->scope_id.value != controller.scope_id.value ||
+            request->acknowledgement_nonce.value != controller.acknowledgement_nonce.value ||
+            request->launcher.uid != controller.pending.scope().launcher.uid ||
+            request->launcher.pid != controller.pending.scope().launcher.pid ||
+            request->launcher.start_identity !=
+                controller.pending.scope().launcher.start_identity) {
+            return refuse_held_interactive_controller(Error::denied);
+        }
+        RootInteractiveLaunchAcknowledgement acknowledgement;
+        acknowledgement.scope_id_ = request->scope_id;
+        acknowledgement.acknowledgement_nonce_ = request->acknowledgement_nonce;
+        acknowledgement.launcher_ = request->launcher;
+        acknowledgement.route_id_ = request->route_id;
+        const auto instance = current_interactive_broker_instance();
+        if (!instance.has_value()) {
+            const auto cancelled = cancel_interactive_controller();
+            return std::unexpected{cancelled.has_value() ? instance.error() : cancelled.error()};
+        }
+        acknowledgement.broker_instance_ = *instance;
+        const auto released = controller.pending.release(std::move(acknowledgement));
+        if (!released.has_value()) {
+            const auto revoked =
+                broker->revoke_interactive_internal(controller.route_id, controller.scope_id);
+            interactive_controller.reset();
+            const auto delivered = send_interactive_release_reply(
+                InteractiveReleaseReply{InteractiveWireRefusal{.error = released.error()}});
+            if (!delivered.has_value()) {
+                client.reset();
+                return std::unexpected{delivered.error()};
+            }
+            return revoked;
+        }
+        const InteractiveReleaseReply reply{InteractiveReleaseConfirmed{
+            .route_id = controller.route_id,
+            .scope_id = controller.scope_id,
+            .acknowledgement_nonce = controller.acknowledgement_nonce,
+            .launcher = controller.pending.scope().launcher,
+        }};
+        controller.released = true;
+        const auto delivered = send_interactive_release_reply(reply);
+        if (!delivered.has_value()) {
+            client.reset();
+            return std::unexpected{delivered.error()};
+        }
+        return {};
+    }
+
+    [[nodiscard]] auto serve_interactive_exit_query(KernelPeer &peer, const ByteView input)
+        -> Result<void> {
+        const BrokerPacketMetadata metadata{
+            .received_file_descriptors = peer.transferred_descriptor_count(),
+            .packet_truncated = false,
+            .control_truncated = false,
+        };
+        const auto request = decode_interactive_exit_query(input, metadata);
+        if (!request.has_value() || !interactive_peer_matches(peer) || broker == nullptr ||
+            !interactive_query_matches(request.value())) {
+            const Error error = request.has_value() ? Error::denied : request.error();
+            const auto delivered = send_interactive_exit_reply(
+                InteractiveExitReply{InteractiveWireRefusal{.error = error}});
+            if (delivered.has_value()) {
+                return {};
+            }
+            client.reset();
+            const auto cancelled = cancel_interactive_controller();
+            return std::unexpected{!cancelled.has_value() ? cancelled.error() : delivered.error()};
+        }
+        const auto result =
+            broker->query_interactive_exit_internal(peer, request->route_id, request->scope_id);
+        const InteractiveExitReply reply = result.has_value()
+                                               ? InteractiveExitReply{*result}
+                                               : InteractiveExitReply{InteractiveWireRefusal{
+                                                     .error = result.error(),
+                                                 }};
+        const auto delivered = send_interactive_exit_reply(reply);
+        if (delivered.has_value()) {
+            return {};
+        }
+        client.reset();
+        const auto cancelled = cancel_interactive_controller();
+        return std::unexpected{!cancelled.has_value() ? cancelled.error() : delivered.error()};
+    }
+
+    [[nodiscard]] auto serve_interactive_packet(KernelPeer &peer, const ByteView input)
+        -> std::optional<Result<void>> {
+        if (interactive_controller.has_value() && !interactive_controller->released) {
+            if (held_pila_requires_acknowledgement(input)) {
+                return refuse_held_interactive_controller(Error::denied);
+            }
+            return serve_interactive_acknowledgement(peer, input);
+        }
+        if (is_interactive_launch_request(input)) {
+            return serve_interactive_launch(peer, input);
+        }
+        if (is_interactive_launch_acknowledgement(input)) {
+            return serve_interactive_acknowledgement(peer, input);
+        }
+        if (is_interactive_exit_query(input)) {
+            return serve_interactive_exit_query(peer, input);
+        }
+        return std::nullopt;
     }
 
     [[nodiscard]] auto handle_origin_relay(KernelPeer &peer,
@@ -1519,6 +2130,9 @@ struct BrokerStatusServer::Impl final {
     // Each controller borrows exactly one launcher through its operations adapter. This map is
     // declared after launchers so controllers are destroyed before the launchers they borrow.
     std::map<std::array<std::byte, 16>, ControllerEntry> controllers;
+    std::optional<InteractiveController> interactive_controller;
+    std::array<ClientSlot, maximum_fair_clients> fair_clients{};
+    std::size_t next_fair_client{};
     bool admission_closed{};
     bool scopes_closed{};
     std::filesystem::path policy_path;
@@ -1660,6 +2274,13 @@ auto BrokerStatusServer::create_with_routes(const BrokerSocketEndpoint &endpoint
     (*server)->impl_->launchers = std::move(launchers);
     (*server)->impl_->policy_path = std::move(paths.policy);
     (*server)->impl_->target_challenge_signing_key = std::move(paths.target_challenge_signing_key);
+    auto interactive_source = std::make_shared<RootOwnedInteractivePolicySnapshotSource>(
+        *(*server)->impl_->authority, (*server)->impl_->policy_path);
+    const auto witness = RootInteractivePolicyWitness::install(
+        RootInteractivePolicyWitness{std::move(interactive_source)});
+    if (!witness.has_value()) {
+        return std::unexpected{witness.error()};
+    }
     const auto origin_configured = (*server)->impl_->configure_requester_origin_proof(paths);
     if (!origin_configured.has_value()) {
         std::cerr << "broker startup stage=origin-config error="
@@ -1696,6 +2317,16 @@ auto BrokerStatusServer::reviewed_invocation_is_eligible_for_test(
     const auto eligibility = VerifiedRuntimeEligibility::bind_captured_profile(manifest, authority);
     return eligibility.has_value() ? Result<bool>{eligibility->allows(invocation)}
                                    : Result<bool>{false};
+}
+
+auto BrokerStatusServer::held_pila_requires_acknowledgement_for_test(const ByteView input) -> bool {
+    return held_pila_requires_acknowledgement(input);
+}
+
+auto BrokerStatusServer::held_pila_expired_for_test(
+    const std::chrono::steady_clock::time_point prepared,
+    const std::chrono::steady_clock::time_point now) -> bool {
+    return held_pila_expired(prepared, now);
 }
 #endif
 
@@ -1776,7 +2407,9 @@ auto BrokerStatusServer::discard_clean_disconnect() -> Result<std::optional<bool
         return std::optional<bool>{false};
     }
     impl_->client.reset();
-    return std::optional<bool>{true};
+    const auto cancelled = impl_->cancel_interactive_controller();
+    return cancelled.has_value() ? Result<std::optional<bool>>{std::optional<bool>{true}}
+                                 : Result<std::optional<bool>>{std::unexpected{cancelled.error()}};
 }
 
 auto BrokerStatusServer::serve_request() -> Result<void> {
@@ -1785,18 +2418,24 @@ auto BrokerStatusServer::serve_request() -> Result<void> {
     }
     if (!wait_for_packet(impl_->client.get())) {
         impl_->client.reset();
-        return std::unexpected{Error::unavailable};
+        const auto cancelled = impl_->cancel_interactive_controller();
+        return std::unexpected{cancelled.has_value() ? Error::unavailable : cancelled.error()};
     }
     std::array<std::byte, Limits::maximum_frame_bytes> frame{};
     auto received = KernelPeer::receive(impl_->client.get(), frame);
     if (!received.has_value()) {
         impl_->client.reset();
-        return std::unexpected{received.error()};
+        const auto cancelled = impl_->cancel_interactive_controller();
+        return std::unexpected{cancelled.has_value() ? received.error() : cancelled.error()};
     }
     auto [peer, length] = std::move(*received);
     Result<Bytes> response = std::unexpected{Error::unsupported_operation};
     bool close_after_response{false};
     const ByteView input{frame.data(), length};
+    auto interactive = impl_->serve_interactive_packet(peer, input);
+    if (interactive.has_value()) {
+        return *interactive;
+    }
     if (is_maintenance_wire_candidate(input)) {
         response = impl_->serve_maintenance_wire(peer, input);
     } else if (is_status_wire_request(input)) {
@@ -1821,10 +2460,42 @@ auto BrokerStatusServer::serve_request() -> Result<void> {
         ::send(impl_->client.get(), response->data(), response->size(),
                MSG_NOSIGNAL | MSG_DONTWAIT) != static_cast<ssize_t>(response->size())) {
         impl_->client.reset();
-        return std::unexpected{response.has_value() ? Error::unavailable : response.error()};
+        const auto cancelled = impl_->cancel_interactive_controller();
+        return std::unexpected{!cancelled.has_value() ? cancelled.error()
+                               : response.has_value() ? Error::unavailable
+                                                      : response.error()};
     }
     if (close_after_response) {
         impl_->client.reset();
+    }
+    return {};
+}
+
+auto BrokerStatusServer::serve_fair_once(const std::chrono::milliseconds timeout) -> Result<void> {
+    if (timeout < std::chrono::milliseconds::zero() || timeout > std::chrono::minutes{1} ||
+        impl_->client.valid() || impl_->interactive_controller.has_value()) {
+        return std::unexpected{Error::invalid_input};
+    }
+    if (impl_->broker != nullptr) {
+        const auto advanced = tick();
+        if (!advanced.has_value()) {
+            return std::unexpected{advanced.error()};
+        }
+    }
+    const auto pending = impl_->poll_fair_clients(timeout);
+    if (!pending.has_value()) {
+        return std::unexpected{pending.error()};
+    }
+    if (!pending->has_value()) {
+        return {};
+    }
+    const auto accepted = impl_->accept_ready_fair_client(**pending);
+    if (!accepted.has_value()) {
+        return std::unexpected{accepted.error()};
+    }
+    const auto served = impl_->service_one_ready_fair_client(*this, **pending);
+    if (!served.has_value()) {
+        return std::unexpected{served.error()};
     }
     return {};
 }
@@ -1840,6 +2511,10 @@ auto BrokerStatusServer::maintenance_status_internal() const noexcept -> BrokerM
 }
 
 auto BrokerStatusServer::tick() -> Result<void> {
+    const auto expired = impl_->expire_unacknowledged_interactive_clients();
+    if (!expired.has_value()) {
+        return std::unexpected{expired.error()};
+    }
     if (impl_->broker == nullptr) {
         const auto closed = impl_->close_all_controllers();
         if (!closed.has_value()) {

@@ -78,6 +78,9 @@ class BrokerStatusServer final {
     // pending peers remain retained for the normal request path or caller failure handling.
     [[nodiscard]] auto discard_clean_disconnect() -> Result<std::optional<bool>>;
     [[nodiscard]] auto serve_request() -> Result<void>;
+    // Processes at most one packet from one accepted connection and accepts at most one new
+    // connection. This keeps a parked interactive controller from monopolizing the broker.
+    [[nodiscard]] auto serve_fair_once(std::chrono::milliseconds timeout) -> Result<void>;
     // Advances deadline, relay-loss and held-job cleanup even without a new client.
     [[nodiscard]] auto tick() -> Result<void>;
     [[nodiscard]] auto has_client() const noexcept -> bool;
@@ -116,6 +119,11 @@ class BrokerStatusServer final {
     reviewed_invocation_is_eligible_for_test(const ProfileManifest &manifest,
                                              const AuthorityInstance &authority,
                                              const Invocation &invocation) -> Result<bool>;
+
+    [[nodiscard]] static auto held_pila_requires_acknowledgement_for_test(ByteView input) -> bool;
+    [[nodiscard]] static auto
+    held_pila_expired_for_test(std::chrono::steady_clock::time_point prepared,
+                               std::chrono::steady_clock::time_point now) -> bool;
 
     friend class BrokerStatusServerTestAccess;
 #endif

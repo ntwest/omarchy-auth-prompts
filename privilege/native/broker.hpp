@@ -20,6 +20,7 @@ namespace omarchy::privilege {
 
 class Launcher;
 class BrokerStatusServer;
+class InteractiveExitStore;
 class VerifiedRuntimeEligibility;
 class OriginPreflightState;
 class OriginPreflightClock;
@@ -31,6 +32,8 @@ struct VerifiedOriginPreflight;
 struct OriginAttestation;
 struct OnwardPrepareAndSignRequest;
 struct PreparedOnwardChallenge;
+struct InteractiveExitRecord;
+struct InteractiveLaunchRequest;
 
 // Borrowed only for a single broker admission call. The root service owns every Launcher for the
 // whole call, and this object deliberately stores no launcher pointer beyond that call.
@@ -288,6 +291,16 @@ class Broker final {
     // state; neither comes from the relay request.
     [[nodiscard]] auto launch_scoped_relay_internal(KernelPeer &peer, const RouteId &route_id)
         -> Result<PendingScopedRelayLaunch>;
+    [[nodiscard]] auto launch_interactive_internal(KernelPeer &peer, const RouteId &route_id,
+                                                   const InteractiveLaunchRequest &request)
+        -> Result<PendingInteractiveScopeLaunch>;
+    [[nodiscard]] auto retain_interactive_exit_internal(const Scope &scope, int launcher_pidfd)
+        -> Result<void>;
+    [[nodiscard]] auto query_interactive_exit_internal(KernelPeer &peer, const RouteId &route_id,
+                                                       const RequestId &scope_id)
+        -> Result<InteractiveExitRecord>;
+    [[nodiscard]] auto revoke_interactive_internal(const RouteId &route_id,
+                                                   const RequestId &scope_id) -> Result<void>;
     // Root-internal teardown for a relay whose acknowledgement could not be delivered. The
     // exact scope identity prevents a disconnected caller from selecting another route or scope.
     [[nodiscard]] auto revoke_scoped_relay_internal(const RouteId &route_id,
@@ -340,6 +353,7 @@ class Broker final {
     std::mutex mutex_;
     std::map<std::array<std::byte, 16>, RouteLease> leases_;
     std::map<std::array<std::byte, 16>, RetainedRelay> relay_capabilities_;
+    std::unique_ptr<InteractiveExitStore> interactive_exits_;
     std::map<std::array<std::byte, 16>, PendingAdmission> pending_requests_;
     std::unique_ptr<OriginPreflightRuntime> origin_preflight_;
     bool admission_closed_{};

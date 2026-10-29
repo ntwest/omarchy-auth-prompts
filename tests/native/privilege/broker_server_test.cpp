@@ -37,6 +37,7 @@
 #include <string>
 #include <string_view>
 #include <sys/mount.h>
+#include <sys/poll.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -49,6 +50,7 @@
 #include <unistd.h>
 #include <utility>
 #include <variant>
+#include <vector>
 
 namespace privilege = omarchy::privilege;
 
@@ -69,6 +71,16 @@ class BrokerStatusServerTestAccess final {
         -> Result<bool> {
         return BrokerStatusServer::reviewed_invocation_is_eligible_for_test(manifest, authority,
                                                                             invocation);
+    }
+
+    [[nodiscard]] static auto held_pila_requires_acknowledgement(const ByteView input) -> bool {
+        return BrokerStatusServer::held_pila_requires_acknowledgement_for_test(input);
+    }
+
+    [[nodiscard]] static auto
+    held_pila_expired(const std::chrono::steady_clock::time_point prepared,
+                      const std::chrono::steady_clock::time_point now) -> bool {
+        return BrokerStatusServer::held_pila_expired_for_test(prepared, now);
     }
 };
 
@@ -1133,6 +1145,91 @@ class EnabledStatusRuntimeFixture final {
            check(unknown_response_matches(read_response(client.get()), second),
                  "second is canonical unknown") &&
            check((*server)->has_client(), "connection remains after second message");
+}
+
+[[nodiscard]] auto fair_server_services_two_parked_clients() -> bool {
+    const TemporaryDirectory directory;
+    const auto endpoint = endpoint_for(directory);
+    const auto server = privilege::BrokerStatusServer::create(endpoint);
+    if (!check(directory.valid() && server.has_value(), "fair server creates")) {
+        return false;
+    }
+    const Descriptor first = connect_client(endpoint.path);
+    const Descriptor second = connect_client(endpoint.path);
+    if (!check(first.get() >= 0 && second.get() >= 0, "fair clients connect") ||
+        !check((*server)->serve_fair_once(std::chrono::seconds{1}).has_value(),
+               "fair server accepts first") ||
+        !check((*server)->serve_fair_once(std::chrono::seconds{1}).has_value(),
+               "fair server accepts second")) {
+        return false;
+    }
+    const auto first_id = request_id(std::byte{0x31});
+    const auto second_id = request_id(std::byte{0x32});
+    return check(write_packet(first.get(), status_packet(std::byte{0x31})) &&
+                     write_packet(second.get(), status_packet(std::byte{0x32})),
+                 "parked clients send status") &&
+           check((*server)->serve_fair_once(std::chrono::seconds{1}).has_value(),
+                 "fair server services one client") &&
+           check((*server)->serve_fair_once(std::chrono::seconds{1}).has_value(),
+                 "fair server services sibling") &&
+           check(unknown_response_matches(read_response(first.get()), first_id),
+                 "first parked client receives its response") &&
+           check(unknown_response_matches(read_response(second.get()), second_id),
+                 "second parked client receives its response");
+}
+
+[[nodiscard]] auto fair_server_evicts_idle_unregistered_clients() -> bool {
+    const TemporaryDirectory directory;
+    const auto endpoint = endpoint_for(directory);
+    const auto server = privilege::BrokerStatusServer::create(endpoint);
+    if (!check(directory.valid() && server.has_value(), "fair eviction server creates")) {
+        return false;
+    }
+    std::vector<Descriptor> silent_clients;
+    silent_clients.reserve(16U);
+    for (std::size_t index{}; index < 16U; ++index) {
+        silent_clients.push_back(connect_client(endpoint.path));
+        if (!check(silent_clients.back().get() >= 0, "silent fair client connects") ||
+            !check((*server)->serve_fair_once(std::chrono::seconds{1}).has_value(),
+                   "fair server accepts silent client")) {
+            return false;
+        }
+    }
+    (void)::poll(nullptr, 0, 1'100);
+    const Descriptor ready_client = connect_client(endpoint.path);
+    const auto ready_id = request_id(std::byte{0x33});
+    return check(ready_client.get() >= 0 &&
+                     write_packet(ready_client.get(), status_packet(std::byte{0x33})),
+                 "ready client connects after silent fill") &&
+           check((*server)->serve_fair_once(std::chrono::seconds{1}).has_value(),
+                 "fair server evicts one idle unregistered client") &&
+           check((*server)->serve_fair_once(std::chrono::seconds{1}).has_value(),
+                 "fair server services ready client") &&
+           check(unknown_response_matches(read_response(ready_client.get()), ready_id),
+                 "ready client receives response within fair bound");
+}
+
+[[nodiscard]] auto held_pila_requires_only_an_acknowledgement() -> bool {
+    const auto unrelated = status_packet(std::byte{0x34});
+    const privilege::Bytes acknowledgement_magic{
+        std::byte{'P'}, std::byte{'I'}, std::byte{'L'}, std::byte{'K'}, std::byte{1},
+    };
+    return check(privilege::BrokerStatusServerTestAccess::held_pila_requires_acknowledgement(
+                     unrelated),
+                 "held PILA blocks unrelated status dispatch") &&
+           check(!privilege::BrokerStatusServerTestAccess::held_pila_requires_acknowledgement(
+                     acknowledgement_magic),
+                 "held PILA permits only the PILK packet family");
+}
+
+[[nodiscard]] auto held_pila_expires_after_one_second() -> bool {
+    const auto prepared = std::chrono::steady_clock::time_point{};
+    return check(privilege::BrokerStatusServerTestAccess::held_pila_expired(
+                     prepared, prepared + std::chrono::seconds{1}),
+                 "held PILA expires at one second") &&
+           check(!privilege::BrokerStatusServerTestAccess::held_pila_expired(
+                     prepared, prepared + std::chrono::milliseconds{999}),
+                 "held PILA remains valid before one second");
 }
 
 [[nodiscard]] auto detached_status_wire_refuses_without_root_runtime() -> bool {
@@ -2400,7 +2497,9 @@ target_admission_probe_refused_without_root_services(privilege::BrokerStatusServ
 
 auto main() -> int {
     const bool passed =
-        server_accepts_two_status_messages() &&
+        server_accepts_two_status_messages() && fair_server_services_two_parked_clients() &&
+        fair_server_evicts_idle_unregistered_clients() &&
+        held_pila_requires_only_an_acknowledgement() && held_pila_expires_after_one_second() &&
         detached_status_wire_refuses_without_root_runtime() &&
         enabled_status_runtime_signs_and_binds_the_captured_peer() &&
         unsupported_operation_is_closed() && transferred_descriptor_is_closed() &&

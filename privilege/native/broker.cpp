@@ -1,5 +1,7 @@
 #include "broker.hpp"
 #include "authority_instance.hpp"
+#include "interactive_exit.hpp"
+#include "interactive_launch_wire.hpp"
 #include "launcher.hpp"
 #include "origin_preflight.hpp"
 #include "policy_image.hpp"
@@ -29,6 +31,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <pwd.h>
 #include <span>
 #include <string>
 #include <string_view>
@@ -45,6 +48,103 @@
 namespace omarchy::privilege {
 namespace {
 constexpr UserId version_one_requester_uid{1000U};
+constexpr char interactive_account_name[]{"ntw"};
+constexpr std::string_view interactive_path{"/home/ntw/.local/bin:/usr/bin:/bin"};
+
+struct InteractiveAccount final {
+    std::string home;
+    std::string shell;
+};
+
+[[nodiscard]] auto normalized_absolute_path(const std::string_view value) -> bool {
+    if (value.empty() || value.front() != '/' || value.contains('\0')) {
+        return false;
+    }
+    const std::filesystem::path path{value};
+    return path.is_absolute() && path == path.lexically_normal();
+}
+
+[[nodiscard]] auto interactive_account() -> Result<InteractiveAccount> {
+    constexpr std::size_t account_buffer_size{static_cast<std::size_t>(16U) * 1024U};
+    std::array<char, account_buffer_size> buffer{};
+    passwd record{};
+    passwd *result{};
+    const int lookup =
+        ::getpwnam_r(interactive_account_name, &record, buffer.data(), buffer.size(), &result);
+    if (lookup != 0 || result == nullptr || record.pw_uid != version_one_requester_uid ||
+        record.pw_name == nullptr || std::string_view{interactive_account_name} != record.pw_name ||
+        record.pw_dir == nullptr || record.pw_shell == nullptr ||
+        !normalized_absolute_path(record.pw_dir) || !normalized_absolute_path(record.pw_shell)) {
+        return std::unexpected{Error::denied};
+    }
+    return InteractiveAccount{
+        .home = record.pw_dir,
+        .shell = record.pw_shell,
+    };
+}
+
+[[nodiscard]] auto environment_name(const std::string_view entry) -> std::string_view {
+    const std::size_t separator = entry.find('=');
+    return separator == std::string_view::npos ? std::string_view{} : entry.substr(0U, separator);
+}
+
+[[nodiscard]] auto environment_value(const std::string_view entry) -> std::string_view {
+    const std::size_t separator = entry.find('=');
+    return separator == std::string_view::npos ? std::string_view{} : entry.substr(separator + 1U);
+}
+
+[[nodiscard]] auto root_environment(const InteractiveAccount &account,
+                                    const std::vector<std::string> &requested)
+    -> Result<std::vector<std::string>> {
+    const std::array<std::pair<std::string_view, std::string>, 5> fixed{
+        std::pair{"HOME", account.home},
+        std::pair{"USER", std::string{interactive_account_name}},
+        std::pair{"LOGNAME", std::string{interactive_account_name}},
+        std::pair{"SHELL", account.shell},
+        std::pair{"PATH", std::string{interactive_path}},
+    };
+    std::vector<std::string> expanded;
+    expanded.reserve(fixed.size() + requested.size());
+    std::vector<std::string_view> supplied_names;
+    supplied_names.reserve(requested.size());
+    for (const auto &[name, value] : fixed) {
+        expanded.push_back(std::string{name} + "=" + value);
+    }
+    for (const std::string &entry : requested) {
+        const std::string_view name = environment_name(entry);
+        const std::string_view value = environment_value(entry);
+        if (name.empty()) {
+            return std::unexpected{Error::invalid_input};
+        }
+        if (std::ranges::find(supplied_names, name) != supplied_names.end()) {
+            return std::unexpected{Error::invalid_input};
+        }
+        supplied_names.push_back(name);
+        const auto fixed_value = std::ranges::find_if(
+            fixed, [&name](const auto &candidate) { return candidate.first == name; });
+        if (fixed_value != fixed.end()) {
+            if (value != fixed_value->second) {
+                return std::unexpected{Error::denied};
+            }
+            continue;
+        }
+        if (name != "TERM" && name != "COLORTERM" && name != "LANG" && name != "TZ" &&
+            !name.starts_with("LC_")) {
+            return std::unexpected{Error::denied};
+        }
+        expanded.push_back(entry);
+    }
+    return expanded;
+}
+
+[[nodiscard]] auto shell_argv(const std::string_view shell) -> Argv {
+    Bytes argument;
+    argument.reserve(shell.size());
+    for (const char character : shell) {
+        argument.push_back(static_cast<std::byte>(static_cast<unsigned char>(character)));
+    }
+    return Argv{std::move(argument)};
+}
 
 template <typename Value>
 [[nodiscard]] auto target_prepare_failure(const std::string_view stage, const Error error)
@@ -1843,7 +1943,8 @@ struct Broker::OriginPreflightRuntime final {
     std::map<std::array<std::byte, 16>, OriginPreflightLease> active_routes;
 };
 
-Broker::Broker(RootPolicy policy) noexcept : policy_{std::move(policy)} {}
+Broker::Broker(RootPolicy policy) noexcept
+    : policy_{std::move(policy)}, interactive_exits_{std::make_unique<InteractiveExitStore>()} {}
 
 Broker::~Broker() = default;
 
@@ -2358,6 +2459,115 @@ auto Broker::launch_scoped_relay_internal(KernelPeer &peer, const RouteId &route
     }
     found->second.scope = relay->scope();
     return relay;
+}
+
+auto Broker::launch_interactive_internal(KernelPeer &peer, const RouteId &route_id,
+                                         const InteractiveLaunchRequest &request)
+    -> Result<PendingInteractiveScopeLaunch> {
+    const std::size_t expected_descriptors =
+        request.topology == InteractiveStdioTopology::pty ? 1U : 3U;
+    if (peer.transferred_descriptor_count() != expected_descriptors ||
+        !local_peer_is_admitted(peer)) {
+        return std::unexpected{Error::denied};
+    }
+    const auto snapshot = RootInteractivePolicyWitness::current();
+    const auto account = interactive_account();
+    const auto instance = current_interactive_broker_instance();
+    if (!snapshot.has_value() || !account.has_value() || !instance.has_value()) {
+        return std::unexpected{Error::denied};
+    }
+    auto environment = root_environment(*account, request.environment);
+    if (!environment.has_value()) {
+        return std::unexpected{environment.error()};
+    }
+    const auto current = std::chrono::steady_clock::now();
+    std::scoped_lock const guard{mutex_};
+    discard_expired(current);
+    const auto found = leases_.find(route_id.value);
+    const auto *const enrollment = policy_.find_route(route_id);
+    if (admission_closed_ || found == leases_.end() || enrollment == nullptr ||
+        found->second.scope.has_value() || !lease_is_managed_by(found->second, *enrollment, peer) ||
+        found->second.deadline <= current ||
+        found->second.route.profile.value != snapshot->profile.value ||
+        found->second.route.policy_generation != snapshot->policy_generation) {
+        return std::unexpected{Error::denied};
+    }
+    Route route = found->second.route;
+    route.remaining_lifetime =
+        std::chrono::duration_cast<std::chrono::nanoseconds>(found->second.deadline - current);
+    if (route.remaining_lifetime <= std::chrono::nanoseconds{0}) {
+        return std::unexpected{Error::denied};
+    }
+    RootValidatedInteractiveLaunch launch;
+    launch.topology_ = request.topology;
+    launch.stdio_ = peer.take_transferred_descriptors();
+    launch.argv_ = request.argv.empty() ? shell_argv(account->shell) : request.argv;
+    launch.working_directory_ = request.working_directory;
+    launch.environment_ = std::move(*environment);
+    launch.route_id_ = route_id;
+    launch.original_deadline_ = std::chrono::duration_cast<std::chrono::nanoseconds>(
+        found->second.deadline.time_since_epoch());
+    launch.broker_instance_ = *instance;
+    launch.profile_ = snapshot->profile;
+    launch.profile_epoch_ = snapshot->profile_epoch;
+    launch.policy_generation_ = snapshot->policy_generation;
+    auto pending = launch_interactive_scope(std::move(launch));
+    if (!pending.has_value()) {
+        return std::unexpected{pending.error()};
+    }
+    found->second.scope = pending->scope();
+    return pending;
+}
+
+auto Broker::retain_interactive_exit_internal(const Scope &scope, const int launcher_pidfd)
+    -> Result<void> {
+    std::scoped_lock const guard{mutex_};
+    const auto found = leases_.find(scope.route_id.value);
+    if (found == leases_.end() || !found->second.scope.has_value() ||
+        found->second.scope->request_id.value != scope.request_id.value ||
+        found->second.scope->launcher.pid != scope.launcher.pid ||
+        found->second.scope->launcher.start_identity != scope.launcher.start_identity) {
+        return std::unexpected{Error::denied};
+    }
+    return interactive_exits_->retain(scope.route_id, scope.request_id, scope.launcher,
+                                      launcher_pidfd);
+}
+
+auto Broker::query_interactive_exit_internal(KernelPeer &peer, const RouteId &route_id,
+                                             const RequestId &scope_id)
+    -> Result<InteractiveExitRecord> {
+    if (!local_peer_is_admitted(peer)) {
+        return std::unexpected{Error::denied};
+    }
+    std::scoped_lock const guard{mutex_};
+    const auto found = leases_.find(route_id.value);
+    const auto *const enrollment = policy_.find_route(route_id);
+    if (found == leases_.end() || enrollment == nullptr) {
+        return std::unexpected{Error::denied};
+    }
+    const std::optional<Scope> &active_scope = found->second.scope;
+    if (!active_scope.has_value() || active_scope->request_id.value != scope_id.value ||
+        !lease_is_managed_by(found->second, *enrollment, peer)) {
+        return std::unexpected{Error::denied};
+    }
+    const Scope &scope = active_scope.value();
+    return interactive_exits_->query(route_id, scope_id, scope.launcher);
+}
+
+auto Broker::revoke_interactive_internal(const RouteId &route_id, const RequestId &scope_id)
+    -> Result<void> {
+    std::scoped_lock const guard{mutex_};
+    const auto found = leases_.find(route_id.value);
+    if (found == leases_.end() || !found->second.scope.has_value() ||
+        found->second.scope->request_id.value != scope_id.value) {
+        return std::unexpected{Error::denied};
+    }
+    const auto closed = close_scope(scope_id);
+    if (!closed.has_value()) {
+        return std::unexpected{closed.error()};
+    }
+    found->second.scope.reset();
+    return {};
 }
 
 auto Broker::claim_relay_capability_internal(const KernelPeer &peer)
