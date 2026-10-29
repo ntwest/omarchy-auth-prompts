@@ -15,6 +15,7 @@ namespace omarchy::privilege {
 
 class Broker;
 class BrokerTestAccess;
+class Launcher;
 class RequesterOriginProofService;
 class RootPolicy;
 struct OriginPreflightNotice;
@@ -121,7 +122,7 @@ class QueuedOriginalOwnerGuard final {
     std::optional<ChallengeDigest> notice_digest_;
     bool revoked_{};
     bool claimed_{};
-    bool released_{};
+    bool por_finalized_{};
 
     friend class Broker;
     friend class BrokerTestAccess;
@@ -176,6 +177,7 @@ class OutputWriterPair final {
     OutputWriterPair(ReceivedFd stdout_writer, ReceivedFd stderr_writer, Identity stdout_identity,
                      Identity stderr_identity) noexcept;
     [[nodiscard]] static auto writable_identity(int descriptor) -> Result<Identity>;
+    [[nodiscard]] auto duplicate_for_binding() const -> Result<OutputWriterPair>;
     [[nodiscard]] auto stdout_descriptor() const noexcept -> int { return stdout_.get(); }
     [[nodiscard]] auto stderr_descriptor() const noexcept -> int { return stderr_.get(); }
 
@@ -185,6 +187,7 @@ class OutputWriterPair final {
     Identity stderr_identity_;
 
     friend class Broker;
+    friend class Launcher;
 };
 
 } // namespace omarchy::privilege

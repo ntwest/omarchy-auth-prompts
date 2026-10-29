@@ -9,6 +9,7 @@
 #include "queued_command.hpp"
 #include "requester_origin_proof.hpp"
 #include "scope.hpp"
+#include "seat_challenge_verifier.hpp"
 #include "types.hpp"
 
 #include <openssl/evp.h>
@@ -2028,6 +2029,17 @@ struct Broker::OriginPreflightRuntime final {
     std::map<std::array<std::byte, 16>, OriginPreflightLease> active_routes;
 };
 
+namespace {
+class DirectQueuedPrecommitBinder final : public OnwardPrecommitBinder {
+  public:
+    [[nodiscard]] auto bind(const OwnedJob &) -> Result<void> override {
+        // Direct Task 3 has no controller/UI bridge yet. The held job exists for PIPB output
+        // attachment, but cannot pass the later authentication/commit boundary without one.
+        return {};
+    }
+};
+} // namespace
+
 Broker::Broker(RootPolicy policy) noexcept
     : policy_{std::move(policy)}, interactive_exits_{std::make_unique<InteractiveExitStore>()} {}
 
@@ -2301,15 +2313,80 @@ auto Broker::issue_origin_preflight_internal(KernelPeer &peer, const RequestId &
         return std::unexpected{Error::denied};
     }
     const auto classification = classify_caller(peer);
-    if (!classification.has_value() || classification->disposition != ScopeDisposition::remote ||
-        !classification->route_id.has_value()) {
+    if (!classification.has_value()) {
         return std::unexpected{Error::denied};
     }
-    const auto active = origin_preflight_->active_routes.find(classification->route_id->value);
+    if (classification->disposition == ScopeDisposition::remote &&
+        classification->route_id.has_value()) {
+        const auto active = origin_preflight_->active_routes.find(classification->route_id->value);
+        if (active == origin_preflight_->active_routes.end()) {
+            return std::unexpected{Error::denied};
+        }
+        return origin_preflight_->state->issue(peer, policy_, request_id, active->second,
+                                               invocation_digest);
+    }
+    if (classification->disposition != ScopeDisposition::local ||
+        classification->route_id.has_value() || peer.transferred_descriptor_count() != 0U) {
+        return std::unexpected{Error::denied};
+    }
+    const auto current = std::chrono::steady_clock::now();
+    discard_expired(current);
+    const auto queued = queued_commands_.find(request_id.value);
+    if (queued == queued_commands_.end() || queued->second.mode != QueuedCommandMode::direct ||
+        queued->second.state != QueuedInteractiveCommand::State::prepared ||
+        queued->second.deadline <= current ||
+        !std::ranges::equal(queued->second.invocation_digest.value, invocation_digest.value) ||
+        !same_process_identity(queued->second.delivered_to, peer.process()) ||
+        !pidfd_is_live(queued->second.original_owner_pidfd.get())) {
+        return std::unexpected{Error::denied};
+    }
+    const auto lease = leases_.find(queued->second.scope.route_id.value);
+    const auto controller = interactive_controllers_.find(queued->second.scope.request_id.value);
+    if (lease == leases_.end() || !lease->second.scope.has_value() ||
+        lease->second.deadline <= current || controller == interactive_controllers_.end() ||
+        !same_process_identity(controller->second.peer, peer.process()) ||
+        !pidfd_is_live(controller->second.peer_pidfd.get()) ||
+        lease->second.scope->state != ScopeState::active ||
+        lease->second.scope->request_id.value != queued->second.scope.request_id.value ||
+        lease->second.scope->route_id.value != queued->second.scope.route_id.value ||
+        lease->second.scope->cgroup_identity != queued->second.scope.cgroup_identity ||
+        std::chrono::steady_clock::time_point{lease->second.scope->deadline} <= current) {
+        return std::unexpected{Error::denied};
+    }
+    auto owner = queued->second.original_owner_peer.has_value()
+                     ? queued->second.original_owner_peer->retain_without_descriptors()
+                     : Result<KernelPeer>{std::unexpected{Error::denied}};
+    if (!owner.has_value()) {
+        return std::unexpected{owner.error()};
+    }
+    const auto owner_classification = classify_caller(*owner);
+    if (!owner_classification.has_value() ||
+        owner_classification->disposition != ScopeDisposition::remote ||
+        !owner_classification->route_id.has_value() ||
+        owner_classification->route_id->value != queued->second.scope.route_id.value ||
+        !same_process_identity(owner->process(), queued->second.original_owner) ||
+        owner->cgroup_identity() != queued->second.original_cgroup ||
+        owner->cgroup_identity() != queued->second.scope.cgroup_identity) {
+        return std::unexpected{Error::denied};
+    }
+    auto active = origin_preflight_->active_routes.find(queued->second.scope.route_id.value);
     if (active == origin_preflight_->active_routes.end()) {
+        const auto activated = origin_preflight_->state->activate_route(
+            *owner, policy_, queued->second.scope.route_id);
+        if (!activated.has_value()) {
+            return std::unexpected{activated.error()};
+        }
+        const auto [inserted, added] = origin_preflight_->active_routes.emplace(
+            queued->second.scope.route_id.value, *activated);
+        if (!added) {
+            return std::unexpected{Error::unavailable};
+        }
+        active = inserted;
+    }
+    if (active->second.cgroup_identity != queued->second.scope.cgroup_identity) {
         return std::unexpected{Error::denied};
     }
-    return origin_preflight_->state->issue(peer, policy_, request_id, active->second,
+    return origin_preflight_->state->issue(*owner, policy_, request_id, active->second,
                                            invocation_digest);
 }
 
@@ -2751,6 +2828,7 @@ auto Broker::enqueue_interactive_command_internal(KernelPeer &peer, const RouteI
                                  std::chrono::steady_clock::time_point{scope->deadline}),
             .delivered_to = {.uid = 0U, .pid = 0, .start_identity = 0U},
             .origin_proof_guard = nullptr,
+            .origin_notice = std::nullopt,
             .state = QueuedInteractiveCommand::State::queued,
             .verified_result = std::nullopt,
         });
@@ -2894,7 +2972,316 @@ auto Broker::claim_queued_original_owner_internal(KernelPeer &peer, const Reques
     }
     queued->second.origin_proof_claimed = true;
     queued->second.origin_proof_guard = origin_guard;
+    queued->second.origin_notice = QueuedTargetNotice{
+        .request_id = notice.request_id,
+        .route_id = notice.route_id,
+        .target_nonce = notice.target_nonce,
+        .target_boot_identity = notice.target_boot_identity,
+        .target_policy_generation = notice.target_policy_generation,
+        .invocation_digest = notice.invocation_digest,
+    };
     return QueuedOriginalOwnerDelegate{std::move(origin_guard)};
+}
+
+auto Broker::verify_direct_queued_prepare_internal(KernelPeer &peer, const RequestId &request_id,
+                                                   const QueueTicket &ticket,
+                                                   const RouteId &route_id,
+                                                   const SignedChallengeV2 &challenge,
+                                                   Launcher &launcher)
+    -> Result<VerifiedDirectQueuedPrepare> {
+    if (::geteuid() != 0 || peer.pidfd() < 0 || !pidfd_is_live(peer.pidfd()) ||
+        peer.transferred_descriptor_count() != 0U) {
+        return std::unexpected{Error::denied};
+    }
+    const auto frontend = classify_caller(peer);
+    const RouteEnrollment *const enrollment = policy_.find_route(route_id);
+    const auto canonical_challenge = encode_challenge_v2(challenge.challenge);
+    const auto decoded_origin =
+        decode_origin_attestation_record(challenge.origin_record, challenge.origin_signature);
+    const auto canonical_origin = decoded_origin.has_value()
+                                      ? encode_origin_attestation_record(*decoded_origin)
+                                      : Result<Bytes>{std::unexpected{decoded_origin.error()}};
+    const auto origin_binding =
+        decoded_origin.has_value()
+            ? origin_proof_binding_digest(challenge.origin_record, challenge.origin_signature)
+            : Result<OriginProofBindingDigest>{std::unexpected{decoded_origin.error()}};
+    const auto target_verified =
+        enrollment == nullptr
+            ? Result<void>{std::unexpected{Error::denied}}
+            : verify_target_challenge_record_root_owned(enrollment->target_broker, challenge.frame,
+                                                        challenge.signature);
+    if (!frontend.has_value() || frontend->disposition != ScopeDisposition::local ||
+        frontend->route_id.has_value() || enrollment == nullptr ||
+        !canonical_challenge.has_value() || *canonical_challenge != challenge.frame ||
+        !decoded_origin.has_value() || !canonical_origin.has_value() ||
+        *canonical_origin != challenge.origin_record || !origin_binding.has_value() ||
+        !target_verified.has_value()) {
+        return std::unexpected{Error::denied};
+    }
+
+    std::shared_ptr<QueuedOriginalOwnerGuard> origin_guard;
+    OriginPreflightNotice notice{};
+    Scope queued_scope{};
+    {
+        const auto current = std::chrono::steady_clock::now();
+        std::scoped_lock const lock{mutex_};
+        discard_expired(current);
+        const auto lease = leases_.find(route_id.value);
+        const auto queued = queued_commands_.find(request_id.value);
+        if (lease == leases_.end() || queued == queued_commands_.end() ||
+            lease->second.deadline <= current || !lease->second.scope.has_value()) {
+            return std::unexpected{Error::denied};
+        }
+        const Scope &scope = *lease->second.scope;
+        const auto controller = interactive_controllers_.find(scope.request_id.value);
+        const auto &stored = queued->second;
+        if (scope.state != ScopeState::active ||
+            std::chrono::steady_clock::time_point{scope.deadline} <= current ||
+            controller == interactive_controllers_.end() ||
+            !same_process_identity(controller->second.peer, peer.process()) ||
+            !pidfd_is_live(controller->second.peer_pidfd.get()) || stored.direct_prepare_claimed ||
+            stored.mode != QueuedCommandMode::direct || stored.ticket.value != ticket.value ||
+            stored.state != QueuedInteractiveCommand::State::prepared ||
+            !same_process_identity(stored.delivered_to, peer.process()) ||
+            stored.scope.request_id.value != scope.request_id.value ||
+            stored.scope.route_id.value != route_id.value || stored.deadline <= current ||
+            stored.origin_proof_guard == nullptr || !stored.origin_notice.has_value() ||
+            challenge.signer.pinned_key != enrollment->target_broker.pinned_key ||
+            challenge.origin_signer.pinned_key != enrollment->requester_broker.pinned_key ||
+            challenge.challenge.request_id.value != request_id.value ||
+            challenge.challenge.route_id.value != route_id.value ||
+            challenge.challenge.broker_boot_identity.value != policy_.boot_identity().value ||
+            challenge.challenge.policy_generation != policy_.policy_generation() ||
+            challenge.challenge.selected_key.value != lease->second.route.selected_key.value ||
+            challenge.challenge.origin_proof_binding.value != origin_binding->value ||
+            decoded_origin->request_id.value != request_id.value ||
+            decoded_origin->route_id.value != route_id.value ||
+            decoded_origin->requester_broker.pinned_key !=
+                enrollment->requester_broker.pinned_key ||
+            !pidfd_is_live(stored.original_owner_pidfd.get())) {
+            return std::unexpected{Error::denied};
+        }
+        const auto queued_invocation = decode_invocation_record(stored.canonical_invocation);
+        const auto challenge_digest = invocation_digest(challenge.challenge.invocation);
+        notice = {
+            .request_id = stored.origin_notice->request_id,
+            .route_id = stored.origin_notice->route_id,
+            .target_nonce = stored.origin_notice->target_nonce,
+            .target_boot_identity = stored.origin_notice->target_boot_identity,
+            .target_policy_generation = stored.origin_notice->target_policy_generation,
+            .invocation_digest = stored.origin_notice->invocation_digest,
+        };
+        if (!queued_invocation.has_value() || !challenge_digest.has_value() ||
+            !std::ranges::equal(challenge_digest->value, stored.invocation_digest.value) ||
+            challenge.challenge.invocation.argv != queued_invocation->argv ||
+            challenge.challenge.invocation.executable.path != queued_invocation->executable.path ||
+            challenge.challenge.invocation.executable.file_identity !=
+                queued_invocation->executable.file_identity ||
+            challenge.challenge.invocation.working_directory !=
+                queued_invocation->working_directory ||
+            challenge.challenge.invocation.environment_policy.digest !=
+                queued_invocation->environment_policy.digest ||
+            challenge.challenge.invocation.stdin_policy != queued_invocation->stdin_policy ||
+            challenge.challenge.invocation.output_recipient.machine.pinned_key !=
+                queued_invocation->output_recipient.machine.pinned_key ||
+            challenge.challenge.invocation.output_recipient.uid !=
+                queued_invocation->output_recipient.uid ||
+            decoded_origin->target_nonce.value != challenge.challenge.target_nonce.value ||
+            decoded_origin->invocation_digest.value != challenge_digest->value ||
+            notice.request_id.value != request_id.value ||
+            notice.route_id.value != route_id.value ||
+            notice.target_nonce.value != challenge.challenge.target_nonce.value ||
+            notice.target_boot_identity.value != challenge.challenge.broker_boot_identity.value ||
+            notice.target_policy_generation != challenge.challenge.policy_generation ||
+            notice.invocation_digest.value != challenge_digest->value) {
+            return std::unexpected{Error::denied};
+        }
+        origin_guard = stored.origin_proof_guard;
+        queued_scope = stored.scope;
+    }
+
+    if (!origin_guard->is_current(notice).has_value()) {
+        return std::unexpected{Error::denied};
+    }
+    auto job = launcher.direct_queued_prepared_job(challenge, queued_scope);
+    if (!job.has_value()) {
+        return std::unexpected{job.error()};
+    }
+
+    bool claimed{};
+    {
+        std::scoped_lock const lock{mutex_};
+        const auto queued = queued_commands_.find(request_id.value);
+        claimed = queued != queued_commands_.end() && !queued->second.direct_prepare_claimed &&
+                  queued->second.state == QueuedInteractiveCommand::State::prepared &&
+                  queued->second.ticket.value == ticket.value &&
+                  queued->second.scope.request_id.value == queued_scope.request_id.value &&
+                  queued->second.origin_proof_guard == origin_guard;
+        if (claimed) {
+            queued->second.direct_prepare_claimed = true;
+        }
+    }
+    if (!claimed) {
+        const auto cancelled = launcher.cancel_job(job->request_id);
+        return std::unexpected{cancelled.has_value() ? Error::denied : cancelled.error()};
+    }
+    return VerifiedDirectQueuedPrepare{
+        request_id, ticket, route_id, std::move(origin_guard), challenge, std::move(*job)};
+}
+
+auto Broker::prepare_direct_queued_internal(KernelPeer &frontend, const Invocation &invocation,
+                                            const OriginAttestation &attestation,
+                                            const AuthorityInstance &instance,
+                                            const std::span<const BrokerLauncherBinding> launchers,
+                                            const VerifiedRuntimeEligibility *const eligibility,
+                                            const std::filesystem::path &private_key)
+    -> Result<PreparedOnwardChallenge> {
+    if (::geteuid() != 0 || frontend.pidfd() < 0 || !pidfd_is_live(frontend.pidfd()) ||
+        frontend.transferred_descriptor_count() != 0U || origin_preflight_ == nullptr) {
+        return std::unexpected{Error::denied};
+    }
+    const auto local = classify_caller(frontend);
+    if (!local.has_value() || local->disposition != ScopeDisposition::local ||
+        local->route_id.has_value()) {
+        return std::unexpected{Error::denied};
+    }
+
+    std::shared_ptr<QueuedOriginalOwnerGuard> guard;
+    OriginPreflightNotice notice{};
+    Scope scope{};
+    std::optional<KernelPeer> owner;
+    {
+        const auto current = std::chrono::steady_clock::now();
+        std::scoped_lock const lock{mutex_};
+        discard_expired(current);
+        const auto queued = queued_commands_.find(attestation.request_id.value);
+        const auto lease = leases_.find(attestation.route_id.value);
+        if (queued == queued_commands_.end() || lease == leases_.end() ||
+            !lease->second.scope.has_value() || queued->second.mode != QueuedCommandMode::direct ||
+            queued->second.state != QueuedInteractiveCommand::State::prepared ||
+            queued->second.deadline <= current || lease->second.deadline <= current ||
+            !same_process_identity(queued->second.delivered_to, frontend.process()) ||
+            queued->second.origin_proof_guard == nullptr ||
+            !queued->second.origin_notice.has_value() ||
+            !queued->second.original_owner_peer.has_value()) {
+            return std::unexpected{Error::denied};
+        }
+        scope = queued->second.scope;
+        if (scope.state != ScopeState::active ||
+            scope.request_id.value != lease->second.scope->request_id.value ||
+            scope.route_id.value != attestation.route_id.value ||
+            !same_process_identity(lease->second.scope->launcher, scope.launcher)) {
+            return std::unexpected{Error::denied};
+        }
+        const QueuedTargetNotice &stored = *queued->second.origin_notice;
+        notice = {.request_id = stored.request_id,
+                  .route_id = stored.route_id,
+                  .target_nonce = stored.target_nonce,
+                  .target_boot_identity = stored.target_boot_identity,
+                  .target_policy_generation = stored.target_policy_generation,
+                  .invocation_digest = stored.invocation_digest};
+        if (attestation.request_id.value != stored.request_id.value ||
+            attestation.route_id.value != stored.route_id.value ||
+            attestation.target_nonce.value != stored.target_nonce.value ||
+            attestation.invocation_digest.value != stored.invocation_digest.value ||
+            attestation.requester_caller.uid != queued->second.original_owner.uid ||
+            attestation.requester_caller.pid != queued->second.original_owner.pid ||
+            attestation.requester_caller.start_identity !=
+                queued->second.original_owner.start_identity) {
+            return std::unexpected{Error::denied};
+        }
+        auto retained = queued->second.original_owner_peer->retain_without_descriptors();
+        if (!retained.has_value()) {
+            return std::unexpected{retained.error()};
+        }
+        owner.emplace(std::move(*retained));
+        guard = queued->second.origin_proof_guard;
+    }
+    const RouteEnrollment *const enrollment = policy_.find_route(attestation.route_id);
+    const auto digest = invocation_digest(invocation);
+    if (enrollment == nullptr || !digest.has_value() ||
+        digest->value != notice.invocation_digest.value ||
+        !verify_origin_attestation(attestation, *enrollment, notice.target_nonce, *digest)
+             .has_value() ||
+        !guard->is_current(notice).has_value()) {
+        return std::unexpected{Error::denied};
+    }
+    DirectQueuedPrecommitBinder binder;
+    return prepare_and_sign_onward_internal(*owner,
+                                            {.scope = scope,
+                                             .invocation = invocation,
+                                             .attestation = attestation,
+                                             .private_key = private_key},
+                                            instance, launchers, eligibility, binder);
+}
+
+auto Broker::bind_direct_queued_output_after_prepare(VerifiedDirectQueuedPrepare &prepared,
+                                                     Launcher &launcher) -> Result<void> {
+    OriginPreflightNotice notice{};
+    Result<OutputWriterPair> writers{std::unexpected{Error::denied}};
+    {
+        std::scoped_lock const lock{mutex_};
+        const auto queued = queued_commands_.find(prepared.request_id_.value);
+        if (prepared.consumed_ || queued == queued_commands_.end() ||
+            queued->second.ticket.value != prepared.ticket_.value ||
+            queued->second.scope.route_id.value != prepared.route_id_.value ||
+            queued->second.state != QueuedInteractiveCommand::State::prepared ||
+            queued->second.origin_proof_guard == nullptr ||
+            queued->second.origin_proof_guard != prepared.guard_ ||
+            !queued->second.origin_notice.has_value() ||
+            prepared.job_.request_id.value != prepared.request_id_.value ||
+            prepared.job_.route_id.value != prepared.route_id_.value ||
+            prepared.job_.scope.request_id.value != queued->second.scope.request_id.value ||
+            prepared.job_.scope.cgroup_identity != queued->second.scope.cgroup_identity) {
+            return std::unexpected{Error::denied};
+        }
+        const QueuedTargetNotice &stored_notice = *queued->second.origin_notice;
+        notice = {
+            .request_id = stored_notice.request_id,
+            .route_id = stored_notice.route_id,
+            .target_nonce = stored_notice.target_nonce,
+            .target_boot_identity = stored_notice.target_boot_identity,
+            .target_policy_generation = stored_notice.target_policy_generation,
+            .invocation_digest = stored_notice.invocation_digest,
+        };
+        writers = queued->second.writers.duplicate_for_binding();
+    }
+
+    const bool challenge_matches =
+        prepared.challenge_.challenge.request_id.value == prepared.request_id_.value &&
+        prepared.challenge_.challenge.route_id.value == prepared.route_id_.value &&
+        prepared.challenge_.challenge.target_nonce.value == notice.target_nonce.value &&
+        prepared.challenge_.challenge.policy_generation == notice.target_policy_generation &&
+        prepared.challenge_.challenge.broker_boot_identity.value ==
+            notice.target_boot_identity.value;
+    if (!challenge_matches || !writers.has_value() ||
+        !prepared.guard_->is_current(notice).has_value()) {
+        const auto cancelled = launcher.cancel_job(prepared.job_.request_id);
+        return std::unexpected{cancelled.has_value() ? Error::denied : cancelled.error()};
+    }
+    const auto bound = launcher.bind_direct_output_writers(prepared.job_, *writers);
+    if (!bound.has_value()) {
+        const auto cancelled = launcher.cancel_job(prepared.job_.request_id);
+        return std::unexpected{cancelled.has_value() ? bound.error() : cancelled.error()};
+    }
+
+    bool finalized{};
+    {
+        std::scoped_lock const lock{mutex_};
+        const auto queued = queued_commands_.find(prepared.request_id_.value);
+        finalized = queued != queued_commands_.end() &&
+                    queued->second.origin_proof_guard == prepared.guard_ &&
+                    queued->second.state == QueuedInteractiveCommand::State::prepared &&
+                    queued->second.direct_prepare_claimed;
+        if (finalized) {
+            prepared.consumed_ = true;
+        }
+    }
+    if (!finalized || !prepared.guard_->is_current(notice).has_value()) {
+        const auto cancelled = launcher.cancel_job(prepared.job_.request_id);
+        return std::unexpected{cancelled.has_value() ? Error::denied : cancelled.error()};
+    }
+    return {};
 }
 
 auto Broker::cancel_queued_interactive_command_internal(KernelPeer &peer,

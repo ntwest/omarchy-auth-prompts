@@ -48,8 +48,7 @@ auto QueuedOriginalOwnerGuard::capture_notice(const OriginPreflightNotice &notic
 auto QueuedOriginalOwnerGuard::is_current_locked(const OriginPreflightNotice &notice) const
     -> Result<void> {
     const auto current = std::chrono::steady_clock::now();
-    if (revoked_ || released_ || !claimed_ || current >= deadline_ ||
-        scope_.state != ScopeState::active ||
+    if (revoked_ || !claimed_ || current >= deadline_ || scope_.state != ScopeState::active ||
         current >= std::chrono::steady_clock::time_point{scope_.deadline} ||
         request_id_.value != notice.request_id.value || route_id_.value != notice.route_id.value ||
         !target_nonce_.has_value() || !target_boot_identity_.has_value() ||
@@ -88,11 +87,14 @@ auto QueuedOriginalOwnerGuard::is_current(const OriginPreflightNotice &notice) c
 
 auto QueuedOriginalOwnerGuard::finalize(const OriginPreflightNotice &notice) -> Result<void> {
     const std::scoped_lock guard{mutex_};
+    if (por_finalized_) {
+        return std::unexpected{Error::denied};
+    }
     const auto current = is_current_locked(notice);
     if (!current.has_value()) {
         return std::unexpected{current.error()};
     }
-    released_ = true;
+    por_finalized_ = true;
     return {};
 }
 
@@ -137,6 +139,20 @@ auto OutputWriterPair::verify_live() const -> Result<void> {
         return std::unexpected{Error::denied};
     }
     return {};
+}
+
+auto OutputWriterPair::duplicate_for_binding() const -> Result<OutputWriterPair> {
+    const auto verified = verify_live();
+    if (!verified.has_value()) {
+        return std::unexpected{verified.error()};
+    }
+    ReceivedFd stdout_writer{::fcntl(stdout_.get(), F_DUPFD_CLOEXEC, 11)};
+    ReceivedFd stderr_writer{::fcntl(stderr_.get(), F_DUPFD_CLOEXEC, 11)};
+    if (stdout_writer.get() < 0 || stderr_writer.get() < 0) {
+        return std::unexpected{Error::unavailable};
+    }
+    return OutputWriterPair{std::move(stdout_writer), std::move(stderr_writer), stdout_identity_,
+                            stderr_identity_};
 }
 
 auto OutputWriterPair::writable_identity(const int descriptor) -> Result<Identity> {

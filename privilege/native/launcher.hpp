@@ -15,8 +15,10 @@ class OutcomeStore;
 class KernelPeer;
 class OfflineApprovalVerifier;
 class Broker;
+class OutputWriterPair;
 class VerifiedRuntimeEligibility;
 struct VerifiedOriginPreflight;
+struct SignedChallengeV2;
 
 // Exact signed POR bytes accompany a V2 challenge to the approval seat. The launcher creates
 // this only from a preflight already verified and consumed by the target broker.
@@ -253,6 +255,17 @@ class Launcher final {
     [[nodiscard]] auto identity_refusal_observed(const RequestId &request_id) -> Result<bool>;
 
   private:
+    // Broker invokes this only after it has verified the exact prepared target challenge against
+    // the retained queued record. The writers remain root-owned until the held child inherits
+    // them, and stdin is still supplied by run_pkexec_child as /dev/null.
+    [[nodiscard]] auto bind_direct_output_writers(const OwnedJob &job,
+                                                  const OutputWriterPair &writers) -> Result<void>;
+    // This returns only an already-held V2 job whose exact target tuple and POR sidecar match.
+    // Broker uses it before consuming a direct queued binding capability.
+    [[nodiscard]] auto direct_queued_prepared_job(const SignedChallengeV2 &challenge,
+                                                  const Scope &scope) -> Result<OwnedJob>;
+
+    friend class Broker;
     std::unique_ptr<Impl> impl_;
 };
 

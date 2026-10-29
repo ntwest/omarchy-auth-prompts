@@ -6,6 +6,7 @@
 #include "policy_image.hpp"
 #include "polkit_agent.hpp"
 #include "protocol.hpp"
+#include "queued_command.hpp"
 #include "scope.hpp"
 #include "types.hpp"
 
@@ -111,6 +112,9 @@ struct JobRecord final {
     Descriptor child_pidfd;
     Descriptor start_barrier;
     Descriptor status_channel;
+    Descriptor stdout_writer;
+    Descriptor stderr_writer;
+    bool direct_output_writers_bound{};
     std::array<std::byte, sizeof(int)> status_bytes{};
     std::size_t status_bytes_received{};
     std::optional<PrecommitSources> precommit_sources;
@@ -164,6 +168,15 @@ auto precommit_sources_live(const JobRecord &record, const LauncherOptions &opti
                LauncherOptions::ControllerRequirement::disposable_guest_compatibility;
     }
     return record.precommit_sources->live();
+}
+
+auto direct_output_writers_ready(const JobRecord &record) noexcept -> bool {
+    return record.stdout_writer.valid() && record.stderr_writer.valid();
+}
+
+auto held_pair_requirements_ready(const JobRecord &record) noexcept -> bool {
+    return record.authentication_turn.valid() &&
+           (!record.direct_output_writers_bound || direct_output_writers_ready(record));
 }
 
 auto report_launcher_commit_stage(const char *const stage, const Error error) -> void {
@@ -429,9 +442,9 @@ auto valid_target_turn(const int descriptor) -> bool {
     return ::flock(probe.get(), LOCK_EX | LOCK_NB) != 0 && errno == EWOULDBLOCK;
 }
 
-auto close_except_four(const int first, const int second, const int third, const int fourth)
-    -> bool {
-    std::array<int, 4> keep{first, second, third, fourth};
+auto close_except_six(const int first, const int second, const int third, const int fourth,
+                      const int fifth, const int sixth) -> bool {
+    std::array<int, 6> keep{first, second, third, fourth, fifth, sixth};
     std::ranges::sort(keep);
     unsigned int begin = 3U;
     for (const int descriptor : keep) {
@@ -447,11 +460,12 @@ auto close_except_four(const int first, const int second, const int third, const
     return ::close_range(begin, UINT_MAX, 0) == 0;
 }
 
-auto run_pkexec_child(const int barrier, const int turn, const int lease,
-                      char *const *const arguments) -> void {
+auto run_pkexec_child(const int barrier, const int turn, const int lease, const int stdout_writer,
+                      const int stderr_writer, char *const *const arguments) -> void {
     if (::prctl(PR_SET_PDEATHSIG, forced_termination_signal) != 0 ||
-        ::prctl(PR_SET_DUMPABLE, 0) != 0 || ::dup2(barrier, 8) != 8 || ::dup2(turn, 9) != 9 ||
-        ::dup2(lease, 10) != 10 || ::close_range(3U, 7U, 0) != 0 ||
+        ::prctl(PR_SET_DUMPABLE, 0) != 0 || ::dup2(stdout_writer, STDOUT_FILENO) != STDOUT_FILENO ||
+        ::dup2(stderr_writer, STDERR_FILENO) != STDERR_FILENO || ::dup2(barrier, 8) != 8 ||
+        ::dup2(turn, 9) != 9 || ::dup2(lease, 10) != 10 || ::close_range(3U, 7U, 0) != 0 ||
         ::close_range(11U, UINT_MAX, 0) != 0) {
         _exit(127);
     }
@@ -472,8 +486,9 @@ auto run_pkexec_child(const int barrier, const int turn, const int lease,
 }
 
 auto run_owned_parent(const int status_channel, const int barrier, const int turn, const int lease,
+                      const int stdout_writer, const int stderr_writer,
                       char *const *const arguments) -> void {
-    if (!close_except_four(status_channel, barrier, turn, lease)) {
+    if (!close_except_six(status_channel, barrier, turn, lease, stdout_writer, stderr_writer)) {
         report_launcher_start_stage("owned_parent_close", errno);
         _exit(127);
     }
@@ -504,11 +519,13 @@ auto run_owned_parent(const int status_channel, const int barrier, const int tur
     const auto child = ::fork();
     if (child == 0) {
         (void)::close(status_channel);
-        run_pkexec_child(barrier, turn, lease, arguments);
+        run_pkexec_child(barrier, turn, lease, stdout_writer, stderr_writer, arguments);
     }
     (void)::close(barrier);
     (void)::close(turn);
     (void)::close(lease);
+    (void)::close(stdout_writer);
+    (void)::close(stderr_writer);
     if (child <= 0 || child > INT32_MAX) {
         report_launcher_start_stage("owned_child_fork", child < 0 ? errno : 0);
         _exit(127);
@@ -557,7 +574,7 @@ auto start_held_pair(JobRecord &record) -> bool {
     if (!lease.valid()) {
         return false;
     }
-    if (!record.authentication_turn.valid()) {
+    if (!held_pair_requirements_ready(record)) {
         report_launcher_start_stage("authentication_turn", 0);
         return false;
     }
@@ -595,6 +612,16 @@ auto start_held_pair(JobRecord &record) -> bool {
         report_launcher_start_stage("lease_duplicate", errno);
         return false;
     }
+    Descriptor child_stdout{::fcntl(record.stdout_writer.get(), F_DUPFD_CLOEXEC, 11)};
+    if (!child_stdout.valid()) {
+        report_launcher_start_stage("stdout_duplicate", errno);
+        return false;
+    }
+    Descriptor child_stderr{::fcntl(record.stderr_writer.get(), F_DUPFD_CLOEXEC, 11)};
+    if (!child_stderr.valid()) {
+        report_launcher_start_stage("stderr_duplicate", errno);
+        return false;
+    }
     if (!one_thread_only()) {
         report_launcher_start_stage("thread_count", 0);
         return false;
@@ -602,12 +629,15 @@ auto start_held_pair(JobRecord &record) -> bool {
     const auto parent = ::fork();
     if (parent == 0) {
         run_owned_parent(child_status.get(), child_barrier.get(), child_turn.get(),
-                         child_lease.get(), arguments.data());
+                         child_lease.get(), child_stdout.get(), child_stderr.get(),
+                         arguments.data());
     }
     child_status.reset();
     child_barrier.reset();
     child_turn.reset();
     child_lease.reset();
+    child_stdout.reset();
+    child_stderr.reset();
     barrier_read.reset();
     status_write.reset();
     lease.reset();
@@ -1569,6 +1599,62 @@ auto Launcher::bind_precommit_sources(const OwnedJob &job, const PrecommitSource
     }
     found->second->precommit_sources.emplace(std::move(*pinned));
     return {};
+}
+
+auto Launcher::bind_direct_output_writers(const OwnedJob &job, const OutputWriterPair &writers)
+    -> Result<void> {
+    std::scoped_lock const guard{impl_->mutex};
+    const auto found = impl_->jobs.find(job.request_id.value);
+    if (found == impl_->jobs.end() || found->second->committed ||
+        found->second->stdout_writer.valid() || found->second->stderr_writer.valid() ||
+        job.route_id.value != found->second->scope.route_id.value ||
+        job.scope.request_id.value != found->second->scope.request_id.value ||
+        !verify_scope(found->second->scope).has_value() || !writers.verify_live().has_value()) {
+        return std::unexpected{Error::denied};
+    }
+    Descriptor stdout_writer{::fcntl(writers.stdout_descriptor(), F_DUPFD_CLOEXEC, 11)};
+    Descriptor stderr_writer{::fcntl(writers.stderr_descriptor(), F_DUPFD_CLOEXEC, 11)};
+    if (!stdout_writer.valid() || !stderr_writer.valid()) {
+        return std::unexpected{Error::unavailable};
+    }
+    found->second->stdout_writer = std::move(stdout_writer);
+    found->second->stderr_writer = std::move(stderr_writer);
+    found->second->direct_output_writers_bound = true;
+    return {};
+}
+
+auto Launcher::direct_queued_prepared_job(const SignedChallengeV2 &challenge, const Scope &scope)
+    -> Result<OwnedJob> {
+    std::scoped_lock const guard{impl_->mutex};
+    const auto found = impl_->jobs.find(challenge.challenge.request_id.value);
+    const auto canonical = encode_challenge_v2(challenge.challenge);
+    const auto held_canonical =
+        found != impl_->jobs.end() && found->second->challenge_v2.has_value()
+            ? encode_challenge_v2(*found->second->challenge_v2)
+            : Result<Bytes>{std::unexpected{Error::denied}};
+    if (found == impl_->jobs.end() || found->second->committed || !canonical.has_value() ||
+        *canonical != challenge.frame || !found->second->challenge_v2.has_value() ||
+        found->second->challenge_v2->request_id.value != challenge.challenge.request_id.value ||
+        found->second->challenge_v2->route_id.value != challenge.challenge.route_id.value ||
+        found->second->challenge_v2->target_nonce.value != challenge.challenge.target_nonce.value ||
+        !held_canonical.has_value() || *held_canonical != *canonical ||
+        !found->second->origin_proof.has_value() ||
+        found->second->origin_proof->record != challenge.origin_record ||
+        found->second->origin_proof->signature != challenge.origin_signature ||
+        found->second->scope.request_id.value != scope.request_id.value ||
+        found->second->scope.route_id.value != scope.route_id.value ||
+        found->second->scope.cgroup_identity != scope.cgroup_identity ||
+        !verify_scope(found->second->scope).has_value()) {
+        return std::unexpected{Error::denied};
+    }
+    return OwnedJob{
+        .request_id = challenge.challenge.request_id,
+        .route_id = challenge.challenge.route_id,
+        .scope = found->second->scope,
+        .parent = found->second->parent,
+        .child = found->second->child,
+        .state = ExecutionState::not_started,
+    };
 }
 
 auto Launcher::begin_commit(OwnedJob &job, const ApprovalReceipt &receipt,

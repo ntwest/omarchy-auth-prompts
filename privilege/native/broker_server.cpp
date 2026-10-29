@@ -1777,8 +1777,14 @@ struct BrokerStatusServer::Impl final {
         }
         if (const auto *const prepare = std::get_if<TargetPrepareWireRequest>(&*request);
             prepare != nullptr) {
-            const auto prepared =
-                server.prepare_onward_internal(peer, prepare->invocation, prepare->attestation);
+            const auto classification = classify_caller(peer);
+            const auto prepared = classification.has_value() &&
+                                          classification->disposition == ScopeDisposition::local &&
+                                          !classification->route_id.has_value()
+                                      ? server.prepare_direct_queued_internal(
+                                            peer, prepare->invocation, prepare->attestation)
+                                      : server.prepare_onward_internal(peer, prepare->invocation,
+                                                                       prepare->attestation);
             if (prepared.has_value()) {
                 const auto response =
                     encode_target_exchange_wire_response(TargetExchangeWireResponse{
@@ -1978,6 +1984,9 @@ struct BrokerStatusServer::Impl final {
         if (is_queued_origin_proof_request(input)) {
             return serve_queued_origin_proof(peer, input);
         }
+        if (is_direct_queued_prepare_bind_request(input)) {
+            return serve_direct_queued_prepare_bind(server, peer, input);
+        }
         if (is_target_authentication_turn_wire_candidate(input)) {
             return serve_target_authentication_turn(peer, input);
         }
@@ -2162,6 +2171,45 @@ struct BrokerStatusServer::Impl final {
             .signature = issued->signature,
             .requester_broker = issued->requester_broker,
         }});
+    }
+
+    [[nodiscard]] auto serve_direct_queued_prepare_bind(BrokerStatusServer &server,
+                                                        KernelPeer &peer, const ByteView input)
+        -> Result<Bytes> {
+        const BrokerPacketMetadata metadata{
+            .received_file_descriptors = peer.transferred_descriptor_count(),
+            .packet_truncated = false,
+            .control_truncated = false,
+        };
+        const auto request = decode_direct_queued_prepare_bind_request(input, metadata);
+        if (!request.has_value()) {
+            return encode_direct_queued_prepare_bind_reply(DirectQueuedPrepareBindReply{
+                InteractiveCommandWireRefusal{.error = request.error()}});
+        }
+        if (admission_closed || broker == nullptr || !interactive_controller.has_value() ||
+            !interactive_controller->released || !interactive_peer_matches(peer) ||
+            request->route_id.value != interactive_controller->route_id.value) {
+            return encode_direct_queued_prepare_bind_reply(DirectQueuedPrepareBindReply{
+                InteractiveCommandWireRefusal{.error = Error::denied}});
+        }
+        const auto bound = server.bind_direct_queued_output_after_prepare_internal(
+            peer, request->request_id, request->ticket, request->route_id, request->challenge);
+        if (!bound.has_value()) {
+            return encode_direct_queued_prepare_bind_reply(DirectQueuedPrepareBindReply{
+                InteractiveCommandWireRefusal{.error = bound.error()}});
+        }
+        const auto approval = approval_record_v2_for_challenge(request->challenge.challenge);
+        if (!approval.has_value()) {
+            return encode_direct_queued_prepare_bind_reply(DirectQueuedPrepareBindReply{
+                InteractiveCommandWireRefusal{.error = approval.error()}});
+        }
+        return encode_direct_queued_prepare_bind_reply(
+            DirectQueuedPrepareBindReply{DirectQueuedPrepareBindSuccess{
+                .request_id = request->request_id,
+                .route_id = request->route_id,
+                .target_nonce = request->challenge.challenge.target_nonce,
+                .challenge_digest = approval->challenge_digest,
+            }});
     }
 
     [[nodiscard]] auto serve_maintenance_wire(KernelPeer &peer, const ByteView input)
@@ -3000,6 +3048,49 @@ auto BrokerStatusServer::prepare_onward_internal(KernelPeer &peer, const Invocat
         return std::unexpected{retained.error()};
     }
     return *prepared;
+}
+
+auto BrokerStatusServer::prepare_direct_queued_internal(KernelPeer &peer,
+                                                        const Invocation &invocation,
+                                                        const OriginAttestation &attestation)
+    -> Result<PreparedOnwardChallenge> {
+    if (impl_->admission_closed || impl_->broker == nullptr || impl_->policy == nullptr ||
+        impl_->authority == nullptr || impl_->outcomes == nullptr ||
+        impl_->eligibility == nullptr || impl_->target_challenge_signing_key.empty() ||
+        !impl_->has_current_policy_and_authority() ||
+        !impl_->eligibility->matches(*impl_->authority) ||
+        !impl_->eligibility->allows(invocation)) {
+        return std::unexpected{Error::denied};
+    }
+    const auto bindings = impl_->bindings();
+    if (!bindings.has_value()) {
+        return std::unexpected{bindings.error()};
+    }
+    return impl_->broker->prepare_direct_queued_internal(
+        peer, invocation, attestation, *impl_->authority, *bindings, impl_->eligibility.get(),
+        impl_->target_challenge_signing_key);
+}
+
+auto BrokerStatusServer::bind_direct_queued_output_after_prepare_internal(
+    KernelPeer &peer, const RequestId &request_id, const QueueTicket &ticket,
+    const RouteId &route_id, const SignedChallengeV2 &challenge) -> Result<void> {
+    if (impl_->admission_closed || impl_->broker == nullptr || impl_->policy == nullptr ||
+        impl_->authority == nullptr || !impl_->has_current_policy_and_authority()) {
+        return std::unexpected{Error::denied};
+    }
+    auto launcher = impl_->launcher_for(route_id);
+    if (!launcher.has_value()) {
+        return std::unexpected{launcher.error()};
+    }
+    auto prepared = impl_->broker->verify_direct_queued_prepare_internal(
+        peer, request_id, ticket, route_id, challenge, **launcher);
+    if (!prepared.has_value()) {
+        return std::unexpected{prepared.error()};
+    }
+    if (!impl_->has_current_policy_and_authority()) {
+        return std::unexpected{Error::denied};
+    }
+    return impl_->broker->bind_direct_queued_output_after_prepare(*prepared, **launcher);
 }
 
 auto BrokerStatusServer::close_internal(KernelPeer &peer, const CloseRequest &request)

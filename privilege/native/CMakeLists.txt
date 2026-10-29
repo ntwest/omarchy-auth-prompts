@@ -529,7 +529,7 @@ add_library(omarchy_privilege_broker
 add_library(omarchy::privilege_broker ALIAS omarchy_privilege_broker)
 target_link_libraries(omarchy_privilege_broker PUBLIC omarchy::privilege_scope
     omarchy::privilege_protocol omarchy::privilege_types omarchy_privilege_launcher
-    omarchy::privilege_origin_preflight)
+    omarchy::privilege_origin_preflight omarchy::privilege_seat_challenge_verifier)
 target_link_libraries(omarchy_privilege_broker PRIVATE OpenSSL::Crypto)
 target_include_directories(omarchy_privilege_broker PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
 target_compile_features(omarchy_privilege_broker PUBLIC cxx_std_23)
@@ -1019,6 +1019,7 @@ target_link_libraries(omarchy_privilege_launcher PRIVATE PkgConfig::SYSTEMD Open
 target_include_directories(omarchy_privilege_launcher PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
 target_compile_features(omarchy_privilege_launcher PUBLIC cxx_std_23)
 set_target_properties(omarchy_privilege_launcher PROPERTIES CXX_EXTENSIONS OFF)
+target_link_libraries(omarchy_privilege_launcher PUBLIC omarchy::privilege_queued_command)
 
 add_library(omarchy_privilege_invocation_inspect_core
     "${CMAKE_CURRENT_SOURCE_DIR}/invocation_inspect.cpp"

@@ -47,6 +47,10 @@
 
 namespace privilege = omarchy::privilege;
 
+static_assert(!std::is_default_constructible_v<privilege::VerifiedDirectQueuedPrepare>);
+static_assert(!std::is_copy_constructible_v<privilege::VerifiedDirectQueuedPrepare>);
+static_assert(!std::is_aggregate_v<privilege::VerifiedDirectQueuedPrepare>);
+
 namespace omarchy::privilege {
 
 class BrokerTestAccess final {
@@ -280,6 +284,7 @@ class BrokerTestAccess final {
                                       .deadline = lease.deadline,
                                       .delivered_to = {.uid = 0U, .pid = 0, .start_identity = 0U},
                                       .origin_proof_guard = nullptr,
+                                      .origin_notice = std::nullopt,
                                       .state = Broker::QueuedInteractiveCommand::State::queued,
                                       .verified_result = std::nullopt,
                                   });

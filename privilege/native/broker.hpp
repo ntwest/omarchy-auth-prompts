@@ -35,6 +35,8 @@ struct VerifiedOriginPreflight;
 struct OriginAttestation;
 struct OnwardPrepareAndSignRequest;
 struct PreparedOnwardChallenge;
+struct SignedChallengeV2;
+class VerifiedDirectQueuedPrepare;
 struct InteractiveExitRecord;
 struct InteractiveLaunchRequest;
 
@@ -329,6 +331,24 @@ class Broker final {
                                          const QueueTicket &ticket, const RouteId &route_id,
                                          const OriginPreflightNotice &notice)
         -> Result<QueuedOriginalOwnerDelegate>;
+    // The target record is checked by the root-owned verifier before Broker returns this private
+    // capability. A decoded wire aggregate cannot stand in for the verified PREPARE state.
+    [[nodiscard]] auto
+    verify_direct_queued_prepare_internal(KernelPeer &peer, const RequestId &request_id,
+                                          const QueueTicket &ticket, const RouteId &route_id,
+                                          const SignedChallengeV2 &challenge, Launcher &launcher)
+        -> Result<VerifiedDirectQueuedPrepare>;
+    // Local F may prepare only the retained direct queue record. The method supplies the saved
+    // original remote peer to the shared V2 core; it never claims a relay capability.
+    [[nodiscard]] auto prepare_direct_queued_internal(
+        KernelPeer &frontend, const Invocation &invocation, const OriginAttestation &attestation,
+        const AuthorityInstance &instance, std::span<const BrokerLauncherBinding> launchers,
+        const VerifiedRuntimeEligibility *eligibility, const std::filesystem::path &private_key)
+        -> Result<PreparedOnwardChallenge>;
+    // This consumes the private verified capability and attaches only the retained writers.
+    [[nodiscard]] auto
+    bind_direct_queued_output_after_prepare(VerifiedDirectQueuedPrepare &prepared,
+                                            Launcher &launcher) -> Result<void>;
     // This has no wire opcode. The later direct binding may call it only after its native
     // target/outcome association has verified the request and route; Python or a proxy cannot
     // supply an outcome. Until that binding exists, queries remain pending or unknown.
@@ -371,6 +391,15 @@ class Broker final {
         bool scope_closed{};
     };
 
+    struct QueuedTargetNotice final {
+        RequestId request_id;
+        RouteId route_id;
+        Nonce target_nonce;
+        BootIdentity target_boot_identity;
+        PolicyGeneration target_policy_generation{};
+        ChallengeDigest invocation_digest;
+    };
+
     struct QueuedInteractiveCommand final {
         enum class State : std::uint8_t {
             queued,
@@ -393,7 +422,9 @@ class Broker final {
         std::chrono::steady_clock::time_point deadline;
         ProcessIdentity delivered_to;
         bool origin_proof_claimed{};
+        bool direct_prepare_claimed{};
         std::shared_ptr<QueuedOriginalOwnerGuard> origin_proof_guard;
+        std::optional<QueuedTargetNotice> origin_notice;
         State state{State::queued};
         std::optional<ExecutionResult> verified_result;
     };
@@ -495,6 +526,35 @@ struct SignedChallengeV2 final {
     Bytes origin_record;
     Bytes origin_signature;
     MachineIdentity origin_signer;
+};
+
+// This stays inside the requester root process between target PREPARE verification and direct
+// output binding. It is move-only and has neither a public constructor nor serializable fields.
+class VerifiedDirectQueuedPrepare final {
+  public:
+    VerifiedDirectQueuedPrepare(const VerifiedDirectQueuedPrepare &) = delete;
+    auto operator=(const VerifiedDirectQueuedPrepare &) -> VerifiedDirectQueuedPrepare & = delete;
+    VerifiedDirectQueuedPrepare(VerifiedDirectQueuedPrepare &&) noexcept = default;
+    auto operator=(VerifiedDirectQueuedPrepare &&) noexcept
+        -> VerifiedDirectQueuedPrepare & = default;
+    ~VerifiedDirectQueuedPrepare() = default;
+
+  private:
+    VerifiedDirectQueuedPrepare(RequestId request_id, QueueTicket ticket, RouteId route_id,
+                                std::shared_ptr<QueuedOriginalOwnerGuard> guard,
+                                SignedChallengeV2 challenge, OwnedJob job) noexcept
+        : request_id_{request_id}, ticket_{ticket}, route_id_{route_id}, guard_{std::move(guard)},
+          challenge_{std::move(challenge)}, job_{std::move(job)} {}
+
+    RequestId request_id_;
+    QueueTicket ticket_;
+    RouteId route_id_;
+    std::shared_ptr<QueuedOriginalOwnerGuard> guard_;
+    SignedChallengeV2 challenge_;
+    OwnedJob job_;
+    bool consumed_{};
+
+    friend class Broker;
 };
 
 // All inputs are root-internal values. `scope` originates from the target's existing root-owned

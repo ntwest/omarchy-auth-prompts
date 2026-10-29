@@ -1979,6 +1979,32 @@ target_admission_probe_refused_without_root_services(privilege::BrokerStatusServ
            check(!(*server)->has_client(), "origin relay reply closes its one-operation socket");
 }
 
+[[nodiscard]] auto direct_queued_bind_is_typed_refusal_without_route_runtime() -> bool {
+    const TemporaryDirectory directory;
+    const auto endpoint = endpoint_for(directory);
+    const auto server = privilege::BrokerStatusServer::create(endpoint);
+    const privilege::Bytes packet{
+        std::byte{'P'}, std::byte{'I'}, std::byte{'P'}, std::byte{'B'}, std::byte{1},
+    };
+    const Descriptor client = connect_client(endpoint.path);
+    if (!check(directory.valid() && server.has_value() && client.get() >= 0,
+               "direct queued bind fixture creates") ||
+        !check((*server)->accept_client().has_value(), "direct queued bind client accepts") ||
+        !check(write_packet(client.get(), packet), "direct queued bind sends PIPB") ||
+        !check((*server)->serve_request().has_value(),
+               "malformed direct queued bind receives typed refusal")) {
+        return false;
+    }
+    const auto response = privilege::decode_direct_queued_prepare_bind_reply(
+        read_response(client.get()), {.received_file_descriptors = 0U});
+    const auto *const refusal =
+        response.has_value() ? std::get_if<privilege::InteractiveCommandWireRefusal>(&*response)
+                             : nullptr;
+    return check(refusal != nullptr && refusal->error == privilege::Error::invalid_input,
+                 "direct queued bind malformed PIPB is a typed invalid refusal") &&
+           check((*server)->has_client(), "direct queued bind refusal preserves the connection");
+}
+
 [[nodiscard]] auto requester_proof_refuses_without_requester_runtime() -> bool {
     const TemporaryDirectory directory;
     const auto endpoint = endpoint_for(directory);
@@ -3155,6 +3181,7 @@ auto main() -> int {
         queued_command_cancel_is_typed_refusal_without_route_runtime() &&
         queued_command_query_is_typed_refusal_without_route_runtime() &&
         origin_relay_is_typed_refusal_without_route_runtime() &&
+        direct_queued_bind_is_typed_refusal_without_route_runtime() &&
         requester_proof_refuses_without_requester_runtime() &&
         requester_proof_rejects_malformed_and_descriptor_packets() &&
         requester_status_proof_refuses_without_requester_runtime() &&

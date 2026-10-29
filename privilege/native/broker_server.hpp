@@ -123,6 +123,15 @@ class BrokerStatusServer final {
     [[nodiscard]] auto prepare_onward_internal(KernelPeer &peer, const Invocation &invocation,
                                                const OriginAttestation &attestation)
         -> Result<PreparedOnwardChallenge>;
+    [[nodiscard]] auto prepare_direct_queued_internal(KernelPeer &peer,
+                                                      const Invocation &invocation,
+                                                      const OriginAttestation &attestation)
+        -> Result<PreparedOnwardChallenge>;
+    // Root-internal composition for Task 3's direct path. It verifies the target-signed PREPARE
+    // record, mints no wire-visible capability, and binds only the original queued writers.
+    [[nodiscard]] auto bind_direct_queued_output_after_prepare_internal(
+        KernelPeer &peer, const RequestId &request_id, const QueueTicket &ticket,
+        const RouteId &route_id, const SignedChallengeV2 &challenge) -> Result<void>;
     // Root-internal only: cancels a prepared, uncommitted job before its route scope closes.
     [[nodiscard]] auto close_internal(KernelPeer &peer, const CloseRequest &request)
         -> Result<Response>;
