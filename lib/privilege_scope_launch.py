@@ -10,7 +10,7 @@ import posixpath
 import re
 from dataclasses import dataclass
 from enum import IntEnum, StrEnum
-from typing import Final, final
+from typing import Final, final, override
 
 from privilege_route_client import BrokerErrorCode
 
@@ -40,6 +40,7 @@ class InteractiveScopeRefusal(InteractiveScopeProtocolError):
 
     code: BrokerErrorCode
 
+    @override
     def __init__(self, code: BrokerErrorCode) -> None:
         super().__init__(f"interactive scope refused: {code.value}")
         self.code = code
@@ -205,6 +206,8 @@ def _validate_prepared(reply: InteractiveLaunchPrepared) -> None:
     _identifier(reply.scope_id, 16)
     _identifier(reply.acknowledgement_nonce, 32)
     _unsigned(reply.launcher_pid, 4)
+    if reply.launcher_pid > 2_147_483_647:
+        raise InteractiveScopeProtocolError("interactive launcher PID is invalid")
     _unsigned(reply.launcher_start_identity, 8)
     if (
         type(reply.remaining_lifetime_ns) is not int
@@ -308,6 +311,6 @@ def decode_interactive_exit(
     )[tag]
     code = reader.integer(1) if tag in {1, 2} else None
     reader.finish()
-    if kind is InteractiveExitKind.SIGNALED and (code is None or not 0 < code <= 64):
+    if kind is InteractiveExitKind.SIGNALED and (code is None or not 0 < code <= 255):
         raise InteractiveScopeProtocolError("interactive signal is invalid")
     return InteractiveExitRecord(*identity, kind, code)

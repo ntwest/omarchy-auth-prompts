@@ -78,6 +78,7 @@ def test_prepared_reply_does_not_confirm_release() -> None:
         (b"\0", InteractiveExitKind.RUNNING, None),
         (b"\x01\x2a", InteractiveExitKind.EXITED, 42),
         (b"\x02\x0f", InteractiveExitKind.SIGNALED, 15),
+        (b"\x02\xff", InteractiveExitKind.SIGNALED, 255),
         (b"\x03", InteractiveExitKind.UNKNOWN, None),
     ],
 )
@@ -149,3 +150,12 @@ def test_unsafe_launch_inputs_refuse_before_transport(
 ) -> None:
     with pytest.raises(InteractiveScopeProtocolError):
         encode_interactive_launch(launch_request)
+
+
+def test_native_signed_pid_range_refuses_high_bit() -> None:
+    frame = PREPARED[:74] + b"\x80\0\0\0" + PREPARED[78:]
+    with pytest.raises(InteractiveScopeProtocolError):
+        decode_interactive_launch_prepared(frame, expected_route_id=ROUTE)
+    prepared = decode_interactive_launch_prepared(PREPARED, expected_route_id=ROUTE)
+    with pytest.raises(InteractiveScopeProtocolError):
+        encode_interactive_acknowledgement(replace(prepared, launcher_pid=1 << 31))
