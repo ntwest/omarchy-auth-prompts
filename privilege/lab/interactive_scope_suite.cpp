@@ -2044,6 +2044,9 @@ released_controller_disconnect_closes_scope(const PreparedInteractiveClient &pre
     const auto *const prepared =
         reply.has_value() ? std::get_if<privilege::InteractiveLaunchPrepared>(&*reply) : nullptr;
     if (client < 0 || descriptor < 0 || prepared == nullptr) {
+        std::cerr << "queued_por client_prepare client=" << client << " sent=" << sent
+                  << " frame=" << frame.has_value() << " descriptor=" << descriptor
+                  << " prepared=" << (prepared != nullptr) << '\n';
         if (descriptor >= 0) {
             (void)::close(descriptor);
         }
@@ -2068,11 +2071,15 @@ released_controller_disconnect_closes_scope(const PreparedInteractiveClient &pre
     std::vector<int> silent_clients;
     const bool fills_fair_slots = interactive_case == InteractiveCase::released_after_silent_slots;
     if (fills_fair_slots != (silent_slot_control != nullptr)) {
+        std::cerr << "queued_por client_case=" << static_cast<unsigned int>(interactive_case)
+                  << " stage=silent_control\n";
         return false;
     }
     if (interactive_case == InteractiveCase::released_after_silent_slots) {
         auto opened = open_silent_clients();
         if (!opened.has_value()) {
+            std::cerr << "queued_por client_case=" << static_cast<unsigned int>(interactive_case)
+                      << " stage=silent_open\n";
             return false;
         }
         silent_clients = std::move(*opened);
@@ -2080,6 +2087,8 @@ released_controller_disconnect_closes_scope(const PreparedInteractiveClient &pre
                                       read_control_byte(silent_slot_control->request_start, 'G');
         close_silent_slot_control(*silent_slot_control);
         if (!request_released) {
+            std::cerr << "queued_por client_case=" << static_cast<unsigned int>(interactive_case)
+                      << " stage=silent_release\n";
             close_clients(silent_clients);
             return false;
         }
@@ -2091,10 +2100,14 @@ released_controller_disconnect_closes_scope(const PreparedInteractiveClient &pre
     const bool waited_for_silent_slot_expiry =
         !fills_fair_slots || route_response_elapsed >= minimum_silent_slot_expiry_wait;
     if (!route_lease.has_value()) {
+        std::cerr << "queued_por client_case=" << static_cast<unsigned int>(interactive_case)
+                  << " stage=route_open\n";
         close_clients(silent_clients);
         return false;
     }
     if (!waited_for_silent_slot_expiry) {
+        std::cerr << "queued_por client_case=" << static_cast<unsigned int>(interactive_case)
+                  << " stage=silent_expiry\n";
         close_clients(silent_clients);
         return false;
     }
@@ -2112,6 +2125,9 @@ released_controller_disconnect_closes_scope(const PreparedInteractiveClient &pre
     };
     const auto encoded = privilege::encode_interactive_launch_request(route.id, request);
     if (!pty.has_value() || !encoded.has_value()) {
+        std::cerr << "queued_por client_case=" << static_cast<unsigned int>(interactive_case)
+                  << " stage=pty_or_encode pty=" << pty.has_value()
+                  << " encoded=" << encoded.has_value() << '\n';
         close_clients(silent_clients);
         return false;
     }
@@ -2124,6 +2140,9 @@ released_controller_disconnect_closes_scope(const PreparedInteractiveClient &pre
         interactive_case != InteractiveCase::released_exit ||
         write_marker("OMARCHY_PRIVILEGE_LAB interactive_master_pty_refused passed\n");
     if (!master_refused || !marked) {
+        std::cerr << "queued_por client_case=" << static_cast<unsigned int>(interactive_case)
+                  << " stage=master_refusal refused=" << master_refused << " marked=" << marked
+                  << '\n';
         (void)::close(pty_slave);
         (void)::close(pty_master);
         close_clients(silent_clients);
@@ -2131,6 +2150,8 @@ released_controller_disconnect_closes_scope(const PreparedInteractiveClient &pre
     }
     const auto prepared = prepare_interactive_client(*encoded, *pty, *route_lease);
     if (!prepared.has_value()) {
+        std::cerr << "queued_por client_case=" << static_cast<unsigned int>(interactive_case)
+                  << " stage=prepare\n";
         (void)::close(pty_master);
         close_clients(silent_clients);
         return false;
