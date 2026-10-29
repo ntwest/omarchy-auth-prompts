@@ -475,6 +475,15 @@ authority_input_paths=(
     .privilege-build/crypto/review22-proof/source/regress/misc/sk-dummy/sk-dummy.so
 )
 authority_one_input_paths=("${authority_input_paths[@]}")
+interactive_scope_input_paths=(
+    "${authority_input_paths[@]}"
+    privilege/lab/interactive_scope_suite.cpp
+    privilege/native/interactive_launch_wire.hpp privilege/native/interactive_launch_wire.cpp
+    privilege/native/interactive_exit.hpp privilege/native/interactive_exit.cpp
+    tests/native/privilege/interactive_launch_wire_test.cpp
+    tests/native/privilege/interactive_exit_test.cpp
+    .privilege-build/native/privilege_interactive_scope_suite
+)
 callback_input_paths=(
     privilege/lab/guest-run.sh privilege/lab/run.sh privilege/lab/prepare.sh
     privilege/lab/provenance.sh privilege/lab/reviewed-artifacts.lock.json
@@ -592,6 +601,7 @@ authority_seed_paths=(
     ssh-keygen ssh-sk-helper sk-dummy.so authority-one-sign authority-one-askpass
 )
 authority_one_seed_paths=("${authority_seed_paths[@]}")
+interactive_scope_seed_paths=("${authority_seed_paths[@]}" interactive-scope-suite)
 lifecycle_seed_paths=(
     guest-run.sh authority-suite policy-suite policy-transition
     production-verifier production-manifest.json production-artifacts.sha256
@@ -638,6 +648,10 @@ authority_stage_pairs=(
     privilege/lab/authority-one-askpass\|authority-one-askpass
 )
 authority_one_stage_pairs=("${authority_stage_pairs[@]}")
+interactive_scope_stage_pairs=(
+    "${authority_stage_pairs[@]}"
+    .privilege-build/native/privilege_interactive_scope_suite\|interactive-scope-suite
+)
 callback_stage_pairs=(
     privilege/lab/guest-run.sh\|guest-run.sh
     .privilege-build/native/privilege_authority_suite\|authority-suite
@@ -733,6 +747,7 @@ lab_record_inputs() (
         scope-attacks) paths=("${scope_attacks_input_paths[@]}") ;;
         authority) paths=("${authority_input_paths[@]}") ;;
         authority-one) paths=("${authority_one_input_paths[@]}") ;;
+        interactive-scope) paths=("${interactive_scope_input_paths[@]}") ;;
         authority-callbacks) paths=("${callback_input_paths[@]}") ;;
         authority-admission) paths=("${admission_input_paths[@]}") ;;
         authority-lifecycle) paths=("${lifecycle_input_paths[@]}") ;;
@@ -771,6 +786,7 @@ lab_verify_inputs() (
         scope-attacks) paths=("${scope_attacks_input_paths[@]}") ;;
         authority) paths=("${authority_input_paths[@]}") ;;
         authority-one) paths=("${authority_one_input_paths[@]}") ;;
+        interactive-scope) paths=("${interactive_scope_input_paths[@]}") ;;
         authority-callbacks) paths=("${callback_input_paths[@]}") ;;
         authority-admission) paths=("${admission_input_paths[@]}") ;;
         authority-lifecycle) paths=("${lifecycle_input_paths[@]}") ;;
@@ -809,6 +825,7 @@ lab_record_seed() (
         scope-attacks) paths=("${scope_attacks_seed_paths[@]}") ;;
         authority) paths=("${authority_seed_paths[@]}") ;;
         authority-one) paths=("${authority_one_seed_paths[@]}") ;;
+        interactive-scope) paths=("${interactive_scope_seed_paths[@]}") ;;
         authority-callbacks) paths=("${callback_seed_paths[@]}") ;;
         authority-admission) paths=("${admission_seed_paths[@]}") ;;
         authority-lifecycle) paths=("${lifecycle_seed_paths[@]}") ;;
@@ -842,6 +859,7 @@ lab_verify_seed() (
         scope-attacks) paths=("${scope_attacks_seed_paths[@]}") ;;
         authority) paths=("${authority_seed_paths[@]}") ;;
         authority-one) paths=("${authority_one_seed_paths[@]}") ;;
+        interactive-scope) paths=("${interactive_scope_seed_paths[@]}") ;;
         authority-callbacks) paths=("${callback_seed_paths[@]}") ;;
         authority-admission) paths=("${admission_seed_paths[@]}") ;;
         authority-lifecycle) paths=("${lifecycle_seed_paths[@]}") ;;
@@ -876,6 +894,7 @@ lab_verify_staged() (
         scope-attacks) pairs=("${scope_attacks_stage_pairs[@]}") ;;
         authority) pairs=("${authority_stage_pairs[@]}") ;;
         authority-one) pairs=("${authority_one_stage_pairs[@]}") ;;
+        interactive-scope) pairs=("${interactive_scope_stage_pairs[@]}") ;;
         authority-callbacks) pairs=("${callback_stage_pairs[@]}") ;;
         authority-admission) pairs=("${admission_stage_pairs[@]}") ;;
         authority-lifecycle) pairs=("${lifecycle_stage_pairs[@]}") ;;

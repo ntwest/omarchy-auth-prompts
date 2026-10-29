@@ -1049,6 +1049,12 @@ add_executable(privilege_scope_suite "${CMAKE_CURRENT_SOURCE_DIR}/../lab/scope_s
 target_link_libraries(privilege_scope_suite PRIVATE omarchy::privilege_scope)
 set_target_properties(privilege_scope_suite PROPERTIES CXX_EXTENSIONS OFF)
 
+add_executable(privilege_interactive_scope_suite
+    "${CMAKE_CURRENT_SOURCE_DIR}/../lab/interactive_scope_suite.cpp"
+)
+target_link_libraries(privilege_interactive_scope_suite PRIVATE omarchy::privilege_broker_server)
+set_target_properties(privilege_interactive_scope_suite PROPERTIES CXX_EXTENSIONS OFF)
+
 add_executable(privilege_authority_suite "${CMAKE_CURRENT_SOURCE_DIR}/../lab/authority_suite.cpp")
 target_link_libraries(privilege_authority_suite PRIVATE omarchy::privilege_broker_server
     omarchy::privilege_requester_origin_proof omarchy::privilege_requester_status_proof
@@ -1178,6 +1184,7 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
                    omarchy_privilege_launcher omarchy_privilege_target_controller omarchy_privilege_target_seat_state privilege_types_test
                    privilege_policy_image_test privilege_authority_instance_version_test privilege_profile_preparer_test privilege_policy_suite privilege_invocation_inspect_test privilege_protocol_test privilege_status_protocol_test privilege_status_wire_test privilege_status_session_test privilege_status_owner_adapter_test privilege_status_helper_crypto_test privilege_status_runtime_test privilege_origin_preflight_test
                    privilege_pending_auth_agent privilege_outcomes_test privilege_requester_submissions_test privilege_scope_suite
+                   privilege_interactive_scope_suite
                    privilege_requester_status_proof_test privilege_requester_status_proof_wire_test privilege_requester_origin_proof_test privilege_requester_proof_wire_test privilege_seat_observation_test privilege_seat_observation_wire_test privilege_seat_signing_wire_test privilege_seat_observation_signer_test privilege_seat_observation_issuer_test privilege_seat_observation_verifier_test privilege_seat_challenge_verifier_test privilege_seat_lock_source_test privilege_seat_runtime_sources_test privilege_popup_admission_test privilege_popup_admission_issuer_test privilege_seat_popup_service_test privilege_seat_admission_wire_test privilege_seat_popup_request_verifier_test privilege_root_seat_admission_controller_test privilege_seat_admission_socket_test privilege_seat_signing_socket_test privilege_root_popup_reply_endpoint_test privilege_seat_context_socket_test privilege_seat_service_configuration_test privilege_seat_key_binding_test privilege_target_exchange_wire_test privilege_target_authentication_turn_wire_test
                    privilege_scope_test privilege_authority_suite privilege_callback_suite
                    privilege_launcher_test privilege_target_controller_test privilege_target_seat_state_test privilege_polkit_agent_test privilege_authority_marker_test
@@ -1231,6 +1238,7 @@ if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
                    omarchy_privilege_launcher omarchy_privilege_target_controller omarchy_privilege_target_seat_state privilege_types_test
                    privilege_policy_image_test privilege_authority_instance_version_test privilege_profile_preparer_test privilege_policy_suite privilege_invocation_inspect_test privilege_protocol_test privilege_status_protocol_test privilege_status_wire_test privilege_status_session_test privilege_status_owner_adapter_test privilege_status_helper_crypto_test privilege_status_runtime_test privilege_origin_preflight_test
                    privilege_pending_auth_agent privilege_outcomes_test privilege_requester_submissions_test privilege_scope_suite
+                   privilege_interactive_scope_suite
                    privilege_requester_status_proof_test privilege_requester_status_proof_wire_test privilege_requester_origin_proof_test privilege_requester_proof_wire_test privilege_seat_observation_test privilege_seat_observation_wire_test privilege_seat_signing_wire_test privilege_seat_observation_signer_test privilege_seat_observation_issuer_test privilege_seat_observation_verifier_test privilege_seat_challenge_verifier_test privilege_seat_lock_source_test privilege_seat_runtime_sources_test privilege_popup_admission_test privilege_popup_admission_issuer_test privilege_seat_popup_service_test privilege_seat_admission_wire_test privilege_seat_popup_request_verifier_test privilege_root_seat_admission_controller_test privilege_seat_admission_socket_test privilege_seat_signing_socket_test privilege_root_popup_reply_endpoint_test privilege_seat_context_socket_test privilege_seat_service_configuration_test privilege_seat_key_binding_test privilege_target_exchange_wire_test privilege_target_authentication_turn_wire_test
                    privilege_scope_test privilege_authority_suite privilege_callback_suite
                    privilege_launcher_test privilege_target_controller_test privilege_target_seat_state_test privilege_polkit_agent_test privilege_authority_marker_test

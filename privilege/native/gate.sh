@@ -132,6 +132,7 @@ readonly target_authentication_turn_wire="${source_dir}/target_authentication_tu
 readonly target_authentication_turn_wire_test="${repository_dir}/tests/native/privilege/target_authentication_turn_wire_test.cpp"
 readonly scope="${source_dir}/scope.cpp"
 readonly scope_suite="${repository_dir}/privilege/lab/scope_suite.cpp"
+readonly interactive_scope_suite="${repository_dir}/privilege/lab/interactive_scope_suite.cpp"
 readonly scope_test="${repository_dir}/tests/native/privilege/scope_test.cpp"
 readonly authority_suite="${repository_dir}/privilege/lab/authority_suite.cpp"
 readonly callback_suite="${repository_dir}/privilege/lab/callback_suite.cpp"
@@ -227,7 +228,7 @@ run_format() {
         "${seat_service_configuration_test}" "${seat_service_main}" \
         "${target_exchange_wire_header}" "${target_exchange_wire}" "${target_exchange_wire_test}" \
         "${target_authentication_turn_wire_header}" "${target_authentication_turn_wire}" "${target_authentication_turn_wire_test}" \
-        "${source_dir}/scope.hpp" "${scope}" "${scope_suite}" "${scope_test}" \
+        "${source_dir}/scope.hpp" "${scope}" "${scope_suite}" "${interactive_scope_suite}" "${scope_test}" \
         "${authority_suite}" "${callback_suite}" "${authority_marker_test}" "${scope_outcome_marker_test}" \
         "${source_dir}/launcher.hpp" "${launcher}" "${offline_verifier}" "${launcher_test}" \
         "${target_controller_header}" "${target_controller}" "${target_controller_test}" \
@@ -286,7 +287,7 @@ run_lint() {
         "${status_helper_crypto}" "${status_helper_crypto_test}" \
         "${status_runtime}" "${status_runtime_test}" \
         "${origin_preflight}" "${origin_preflight_test}" \
-        "${outcomes_test}" "${scope}" "${scope_suite}" \
+        "${outcomes_test}" "${scope}" "${scope_suite}" "${interactive_scope_suite}" \
         "${scope_test}" "${authority_suite}" "${callback_suite}" "${authority_marker_test}" \
         "${scope_outcome_marker_test}" \
         "${launcher}" "${offline_verifier}" "${launcher_test}" "${polkit_agent}" "${polkit_agent_test}" \
