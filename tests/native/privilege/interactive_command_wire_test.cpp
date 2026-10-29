@@ -24,6 +24,17 @@ class RefusingGate final : public privilege::SeatInboxControllerAdmissionGate {
     }
 };
 
+[[nodiscard]] auto
+terminal_matches(const privilege::Result<privilege::QueryQueuedInteractiveCommandReply> &reply,
+                 const privilege::QueuedCommandStatus status,
+                 const std::optional<std::uint8_t> code = std::nullopt) -> bool {
+    if (!reply.has_value()) {
+        return false;
+    }
+    const auto *const terminal = std::get_if<privilege::QueuedInteractiveCommandTerminal>(&*reply);
+    return terminal != nullptr && terminal->status == status && terminal->code == code;
+}
+
 [[nodiscard]] auto check(const bool condition, const std::string_view name) -> bool {
     if (!condition) {
         std::cerr << "failed: " << name << '\n';
@@ -485,23 +496,18 @@ template <std::size_t Size>
            check(decoded_pirw.has_value() && decoded_pirw->ticket.value == receipt.ticket.value,
                  "PIRW literal success decodes") &&
            check(
-               decoded_pirx_pending.has_value() && decoded_pirx_not_started.has_value() &&
-                   decoded_pirx_committed.has_value() && decoded_pirx_unknown.has_value() &&
-                   std::get<privilege::QueuedInteractiveCommandTerminal>(*decoded_pirx_pending)
-                           .status == privilege::QueuedCommandStatus::pending &&
-                   std::get<privilege::QueuedInteractiveCommandTerminal>(*decoded_pirx_not_started)
-                           .status == privilege::QueuedCommandStatus::not_started &&
-                   std::get<privilege::QueuedInteractiveCommandTerminal>(*decoded_pirx_committed)
-                           .status == privilege::QueuedCommandStatus::committed &&
-                   std::get<privilege::QueuedInteractiveCommandTerminal>(*decoded_pirx_unknown)
-                           .status == privilege::QueuedCommandStatus::unknown,
+               terminal_matches(decoded_pirx_pending, privilege::QueuedCommandStatus::pending) &&
+                   terminal_matches(decoded_pirx_not_started,
+                                    privilege::QueuedCommandStatus::not_started) &&
+                   terminal_matches(decoded_pirx_committed,
+                                    privilege::QueuedCommandStatus::committed) &&
+                   terminal_matches(decoded_pirx_unknown, privilege::QueuedCommandStatus::unknown),
                "PIRX nonterminal literal vectors decode") &&
-           check(decoded_pirx_exited.has_value() && decoded_pirx_signaled.has_value() &&
-                     std::get<privilege::QueuedInteractiveCommandTerminal>(*decoded_pirx_exited)
-                             .code == std::optional<std::uint8_t>{42U} &&
-                     std::get<privilege::QueuedInteractiveCommandTerminal>(*decoded_pirx_signaled)
-                             .code == std::optional<std::uint8_t>{15U},
-                 "PIRX terminal literal vectors decode") &&
+           check(
+               terminal_matches(decoded_pirx_exited, privilege::QueuedCommandStatus::exited, 42U) &&
+                   terminal_matches(decoded_pirx_signaled, privilege::QueuedCommandStatus::signaled,
+                                    15U),
+               "PIRX terminal literal vectors decode") &&
            check(
                decoded_pirx_refusal.has_value() &&
                    std::holds_alternative<privilege::InteractiveCommandWireRefusal>(

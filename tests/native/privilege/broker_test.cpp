@@ -2334,12 +2334,16 @@ auto wait_for_child(const int child) -> void {
         owner->peer(), request_id, ticket, route);
     const auto exited = (*broker)->record_verified_queued_target_result_internal(
         request_id, route,
-        {.request_id = request_id,
-         .outcome = privilege::Finished{privilege::Exited{.status = 42}}});
+        {
+            .request_id = request_id,
+            .outcome = privilege::Finished{privilege::Exited{.status = 42}},
+        });
     const auto signaled = (*broker)->record_verified_queued_target_result_internal(
         signaled_request_id, route,
-        {.request_id = signaled_request_id,
-         .outcome = privilege::Finished{privilege::Signaled{.signal = 15}}});
+        {
+            .request_id = signaled_request_id,
+            .outcome = privilege::Finished{privilege::Signaled{.signal = 15}},
+        });
     const auto signaled_query = (*broker)->query_queued_interactive_terminal_internal(
         owner->peer(), signaled_request_id, signaled_ticket, route);
     privilege::BrokerTestAccess::expire_queued_command(**broker, request_id);
