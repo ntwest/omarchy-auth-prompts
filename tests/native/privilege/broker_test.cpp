@@ -2470,7 +2470,7 @@ auto wait_for_child(const int child) -> void {
         (*broker)->read_queued_interactive_command_internal(controller->peer(), route);
     std::error_code submission_cleanup_error;
     std::filesystem::remove_all(submission_directory, submission_cleanup_error);
-    const bool delivery_assertions = [&]() {
+    const bool delivery_assertions = [&] {
         return check(installed.has_value() && second_installed.has_value() &&
                          expired_scope_installed.has_value() && dead_terminal_records_installed,
                      "queued command read fixtures install") &&
@@ -2515,7 +2515,7 @@ auto wait_for_child(const int child) -> void {
                          reopened_read.error() == privilege::Error::denied,
                      "reopened route cannot reuse a saved controller binding");
     }();
-    const bool revocation_assertions = [&]() {
+    const bool revocation_assertions = [&] {
         return check(maintenance_root, "maintenance fixture runs as namespace root") &&
                check(maintenance_guard_attached,
                      "maintenance fixture attaches a prepared queued original-owner guard") &&
