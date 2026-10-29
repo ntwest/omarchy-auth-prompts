@@ -61,6 +61,9 @@ class AuthenticationSettlementTestAccess final {
     [[nodiscard]] static auto transition(const AuthenticationSettlementTestPaths &paths,
                                          const RequestId &request_id,
                                          AuthenticationSettlementState state) -> Result<void>;
+    [[nodiscard]] static auto read_evidence(const AuthenticationSettlementTestPaths &paths,
+                                            const RequestId &request_id)
+        -> Result<AuthenticationSettlementEvidence>;
     [[nodiscard]] static auto scan(const AuthenticationSettlementTestPaths &paths,
                                    const BootIdentity &boot, PolicyGeneration profile_epoch,
                                    PolicyGeneration policy_generation) -> Result<std::size_t>;

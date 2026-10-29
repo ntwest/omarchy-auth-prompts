@@ -11,10 +11,12 @@
 #include <expected>
 #include <fcntl.h>
 #include <filesystem>
+#include <linux/fs.h>
 #include <optional>
 #include <span>
 #include <string>
 #include <string_view>
+#include <sys/file.h>
 #include <sys/random.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -58,6 +60,50 @@ class Descriptor final {
   private:
     int descriptor_;
 };
+
+// Every mutation holds this lock from its state check through the durable rename.  The lock is
+// local to the authentication ledger so launcher hooks do not need the broader lifecycle lock;
+// callers that already hold that lock acquire it before this one. Readers hold a shared lock for
+// their complete directory snapshot, so they cannot accept a half-transitioned ledger.
+class LedgerLock final {
+  public:
+    LedgerLock(const LedgerLock &) = delete;
+    auto operator=(const LedgerLock &) -> LedgerLock & = delete;
+    LedgerLock(LedgerLock &&other) noexcept : descriptor_{std::exchange(other.descriptor_, -1)} {}
+    auto operator=(LedgerLock &&other) noexcept -> LedgerLock & {
+        if (this != &other) {
+            release();
+            descriptor_ = std::exchange(other.descriptor_, -1);
+        }
+        return *this;
+    }
+
+    ~LedgerLock() { release(); }
+
+  private:
+    explicit LedgerLock(const int descriptor) noexcept : descriptor_{descriptor} {}
+
+    auto release() noexcept -> void {
+        if (descriptor_ >= 0) {
+            static_cast<void>(::flock(descriptor_, LOCK_UN));
+            descriptor_ = -1;
+        }
+    }
+
+    int descriptor_;
+
+    friend auto acquire_ledger_lock(int directory, int operation) -> Result<LedgerLock>;
+};
+
+[[nodiscard]] auto acquire_ledger_lock(const int directory, const int operation)
+    -> Result<LedgerLock> {
+    while (::flock(directory, operation) != 0) {
+        if (errno != EINTR) {
+            return std::unexpected{Error::unavailable};
+        }
+    }
+    return LedgerLock{directory};
+}
 
 [[nodiscard]] auto valid_hex(const std::string_view value, const std::size_t length) noexcept
     -> bool {
@@ -314,6 +360,7 @@ struct Record final {
     return directory;
 }
 
+#ifdef OMARCHY_PRIVILEGE_AUTHENTICATION_SETTLEMENT_TEST_HARNESS
 [[nodiscard]] auto checked_test_directory(const std::filesystem::path &path) -> Result<Descriptor> {
     Descriptor directory{::open(path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)};
     struct stat metadata{};
@@ -324,6 +371,7 @@ struct Record final {
     }
     return directory;
 }
+#endif
 
 [[nodiscard]] auto random_temporary_name(const std::string_view id) -> Result<std::string> {
     std::array<std::uint8_t, 8U> random{};
@@ -374,12 +422,15 @@ struct Record final {
         return std::unexpected{written.has_value() ? Error::unavailable : written.error()};
     }
     file.reset();
-    if (!replace && ::faccessat(directory, id.c_str(), F_OK, AT_EACCESS) == 0) {
+    const unsigned int flags = replace ? 0U : RENAME_NOREPLACE;
+    if (::syscall(SYS_renameat2, directory, temporary->c_str(), directory, id.c_str(), flags) !=
+        0) {
+        const int error = errno;
         static_cast<void>(::unlinkat(directory, temporary->c_str(), 0));
-        return std::unexpected{Error::denied};
+        return std::unexpected{!replace && error == EEXIST ? Error::denied
+                                                           : Error::unknown_execution_outcome};
     }
-    if (::syscall(SYS_renameat2, directory, temporary->c_str(), directory, id.c_str(), 0U) != 0 ||
-        ::fsync(directory) != 0) {
+    if (::fsync(directory) != 0) {
         static_cast<void>(::unlinkat(directory, temporary->c_str(), 0));
         return std::unexpected{Error::unknown_execution_outcome};
     }
@@ -494,8 +545,12 @@ auto AuthenticationSettlementLedger::write_prepared(
     const auto parent = root_owned_directory();
     const auto ledger = parent.has_value() ? checked_ledger_directory(parent->get(), false)
                                            : Result<Descriptor>{std::unexpected{parent.error()}};
-    return ledger.has_value() ? write_record(ledger->get(), Record{.evidence = evidence}, false)
-                              : Result<void>{std::unexpected{ledger.error()}};
+    if (!ledger.has_value()) {
+        return std::unexpected{ledger.error()};
+    }
+    const auto lock = acquire_ledger_lock(ledger->get(), LOCK_EX);
+    return lock.has_value() ? write_record(ledger->get(), Record{.evidence = evidence}, false)
+                            : Result<void>{std::unexpected{lock.error()}};
 }
 
 auto AuthenticationSettlementLedger::transition(const RequestId &request_id,
@@ -506,6 +561,10 @@ auto AuthenticationSettlementLedger::transition(const RequestId &request_id,
                                            : Result<Descriptor>{std::unexpected{parent.error()}};
     if (!ledger.has_value()) {
         return std::unexpected{ledger.error()};
+    }
+    const auto lock = acquire_ledger_lock(ledger->get(), LOCK_EX);
+    if (!lock.has_value()) {
+        return std::unexpected{lock.error()};
     }
     if (state == AuthenticationSettlementState::authenticating) {
         return ::omarchy::privilege::transition(ledger->get(), request_id,
@@ -525,9 +584,13 @@ auto AuthenticationSettlementLedger::verify_settled(const BootIdentity &boot,
     const auto parent = root_owned_directory();
     const auto ledger = parent.has_value() ? checked_ledger_directory(parent->get(), false)
                                            : Result<Descriptor>{std::unexpected{parent.error()}};
-    return ledger.has_value()
+    if (!ledger.has_value()) {
+        return std::unexpected{ledger.error()};
+    }
+    const auto lock = acquire_ledger_lock(ledger->get(), LOCK_SH);
+    return lock.has_value()
                ? ::omarchy::privilege::scan(ledger->get(), boot, profile_epoch, policy_generation)
-               : Result<std::size_t>{std::unexpected{ledger.error()}};
+               : Result<std::size_t>{std::unexpected{lock.error()}};
 }
 
 #ifdef OMARCHY_PRIVILEGE_AUTHENTICATION_SETTLEMENT_TEST_HARNESS
@@ -535,9 +598,12 @@ auto AuthenticationSettlementTestAccess::write_prepared(
     const AuthenticationSettlementTestPaths &paths,
     const AuthenticationSettlementEvidence &evidence) -> Result<void> {
     const auto directory = checked_test_directory(paths.directory);
-    return directory.has_value()
-               ? write_record(directory->get(), Record{.evidence = evidence}, false)
-               : Result<void>{std::unexpected{directory.error()}};
+    if (!directory.has_value()) {
+        return std::unexpected{directory.error()};
+    }
+    const auto lock = acquire_ledger_lock(directory->get(), LOCK_EX);
+    return lock.has_value() ? write_record(directory->get(), Record{.evidence = evidence}, false)
+                            : Result<void>{std::unexpected{lock.error()}};
 }
 
 auto AuthenticationSettlementTestAccess::transition(const AuthenticationSettlementTestPaths &paths,
@@ -547,6 +613,10 @@ auto AuthenticationSettlementTestAccess::transition(const AuthenticationSettleme
     const auto directory = checked_test_directory(paths.directory);
     if (!directory.has_value()) {
         return std::unexpected{directory.error()};
+    }
+    const auto lock = acquire_ledger_lock(directory->get(), LOCK_EX);
+    if (!lock.has_value()) {
+        return std::unexpected{lock.error()};
     }
     if (state == AuthenticationSettlementState::authenticating) {
         return ::omarchy::privilege::transition(directory->get(), request_id,
@@ -559,15 +629,36 @@ auto AuthenticationSettlementTestAccess::transition(const AuthenticationSettleme
     return std::unexpected{Error::invalid_input};
 }
 
+auto AuthenticationSettlementTestAccess::read_evidence(
+    const AuthenticationSettlementTestPaths &paths, const RequestId &request_id)
+    -> Result<AuthenticationSettlementEvidence> {
+    const auto directory = checked_test_directory(paths.directory);
+    if (!directory.has_value()) {
+        return std::unexpected{directory.error()};
+    }
+    const auto lock = acquire_ledger_lock(directory->get(), LOCK_SH);
+    if (!lock.has_value()) {
+        return std::unexpected{lock.error()};
+    }
+    const auto record = read_record(directory->get(), request_id);
+    return record.has_value()
+               ? Result<AuthenticationSettlementEvidence>{record->evidence}
+               : Result<AuthenticationSettlementEvidence>{std::unexpected{record.error()}};
+}
+
 auto AuthenticationSettlementTestAccess::scan(const AuthenticationSettlementTestPaths &paths,
                                               const BootIdentity &boot,
                                               const PolicyGeneration profile_epoch,
                                               const PolicyGeneration policy_generation)
     -> Result<std::size_t> {
     const auto directory = checked_test_directory(paths.directory);
-    return directory.has_value() ? ::omarchy::privilege::scan(directory->get(), boot, profile_epoch,
-                                                              policy_generation)
-                                 : Result<std::size_t>{std::unexpected{directory.error()}};
+    if (!directory.has_value()) {
+        return std::unexpected{directory.error()};
+    }
+    const auto lock = acquire_ledger_lock(directory->get(), LOCK_SH);
+    return lock.has_value() ? ::omarchy::privilege::scan(directory->get(), boot, profile_epoch,
+                                                         policy_generation)
+                            : Result<std::size_t>{std::unexpected{lock.error()}};
 }
 #endif
 

@@ -1,14 +1,56 @@
 #include "authentication_settlement.hpp"
 
+#include <array>
+#include <cerrno>
+#include <chrono>
+#include <expected>
+#include <fcntl.h>
 #include <filesystem>
 #include <iostream>
 #include <string_view>
+#include <sys/poll.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 namespace privilege = omarchy::privilege;
 
 namespace {
+
+constexpr int linux_sigkill{9};
+constexpr auto child_timeout{std::chrono::seconds{1}};
+
+class Descriptor final {
+  public:
+    explicit Descriptor(const int descriptor = -1) noexcept : descriptor_{descriptor} {}
+    Descriptor(const Descriptor &) = delete;
+    auto operator=(const Descriptor &) -> Descriptor & = delete;
+    Descriptor(Descriptor &&other) noexcept : descriptor_{other.release()} {}
+    auto operator=(Descriptor &&other) noexcept -> Descriptor & {
+        if (this != &other) {
+            reset(other.release());
+        }
+        return *this;
+    }
+    ~Descriptor() { reset(); }
+
+    [[nodiscard]] auto get() const noexcept -> int { return descriptor_; }
+    auto release() noexcept -> int {
+        const int result = descriptor_;
+        descriptor_ = -1;
+        return result;
+    }
+    auto reset(const int replacement = -1) noexcept -> void {
+        if (descriptor_ >= 0) {
+            static_cast<void>(::close(descriptor_));
+        }
+        descriptor_ = replacement;
+    }
+
+  private:
+    int descriptor_;
+};
 
 [[nodiscard]] auto check(const bool condition, const std::string_view name) -> bool {
     if (!condition) {
@@ -37,6 +79,155 @@ namespace {
 [[nodiscard]] auto unique_directory() -> std::filesystem::path {
     return std::filesystem::temp_directory_path() /
            ("omarchy-authentication-settlement-" + std::to_string(::getpid()));
+}
+
+[[nodiscard]] auto wait_for_owned_child(const pid_t child) -> bool {
+    const Descriptor pidfd{static_cast<int>(::syscall(SYS_pidfd_open, child, 0U))};
+    if (pidfd.get() < 0) {
+        return false;
+    }
+    pollfd pending{.fd = pidfd.get(), .events = POLLIN, .revents = 0};
+    const int ready = ::poll(&pending, 1U, static_cast<int>(child_timeout.count() * 1'000));
+    if (ready != 1 ||
+        (static_cast<unsigned int>(pending.revents) & static_cast<unsigned int>(POLLIN)) == 0U) {
+        static_cast<void>(
+            ::syscall(SYS_pidfd_send_signal, pidfd.get(), linux_sigkill, nullptr, 0U));
+    }
+    int status{};
+    int waited{};
+    do {
+        waited = static_cast<int>(::waitpid(child, &status, 0));
+    } while (waited < 0 && errno == EINTR);
+    return ready == 1 && waited == child && WIFEXITED(status);
+}
+
+[[nodiscard]] auto read_child_result(const int descriptor, char &result) -> bool {
+    pollfd pending{.fd = descriptor, .events = POLLIN, .revents = 0};
+    const int ready = ::poll(&pending, 1U, static_cast<int>(child_timeout.count() * 1'000));
+    return ready == 1 &&
+           (static_cast<unsigned int>(pending.revents) & static_cast<unsigned int>(POLLIN)) != 0U &&
+           ::read(descriptor, &result, 1U) == 1;
+}
+
+[[nodiscard]] auto spawn_prepared_writer(const std::array<int, 8U> &descriptors,
+                                         const int start_descriptor, const int result_descriptor,
+                                         const privilege::AuthenticationSettlementTestPaths &paths,
+                                         const privilege::AuthenticationSettlementEvidence &record)
+    -> pid_t {
+    const pid_t child = ::fork();
+    if (child != 0) {
+        return child;
+    }
+    for (const int descriptor : descriptors) {
+        if (descriptor != start_descriptor && descriptor != result_descriptor) {
+            static_cast<void>(::close(descriptor));
+        }
+    }
+    char start{};
+    const bool started = ::read(start_descriptor, &start, 1U) == 1 && start == 'S';
+    const auto written =
+        started ? privilege::AuthenticationSettlementTestAccess::write_prepared(paths, record)
+                : privilege::Result<void>{std::unexpected{privilege::Error::denied}};
+    const char result = written.has_value() ? 'S' : 'F';
+    static_cast<void>(::write(result_descriptor, &result, 1U));
+    static_cast<void>(::close(start_descriptor));
+    static_cast<void>(::close(result_descriptor));
+    _exit(written.has_value() ? 0 : 1);
+}
+
+[[nodiscard]] auto same_evidence(const privilege::AuthenticationSettlementEvidence &left,
+                                 const privilege::AuthenticationSettlementEvidence &right) -> bool {
+    return left.request_id.value == right.request_id.value &&
+           left.route_id.value == right.route_id.value &&
+           left.scope_id.value == right.scope_id.value && left.caller_uid == right.caller_uid &&
+           left.caller_pid == right.caller_pid &&
+           left.caller_start_identity == right.caller_start_identity &&
+           left.caller_cgroup == right.caller_cgroup && left.broker_pid == right.broker_pid &&
+           left.broker_start_identity == right.broker_start_identity &&
+           left.boot.value == right.boot.value && left.profile_epoch == right.profile_epoch &&
+           left.policy_generation == right.policy_generation;
+}
+
+[[nodiscard]] auto racing_initial_writers_preserve_one_immutable_record() -> bool {
+    const auto directory = unique_directory();
+    std::error_code error;
+    std::filesystem::remove_all(directory, error);
+    std::filesystem::create_directory(directory, error);
+    if (error || ::chmod(directory.c_str(), 0700U) != 0) {
+        return check(false, "create racing fixture directory");
+    }
+    const privilege::AuthenticationSettlementTestPaths paths{.directory = directory};
+    const auto first = evidence();
+    auto second = first;
+    second.route_id.value.fill(std::byte{8});
+    int first_start[2]{-1, -1};
+    int second_start[2]{-1, -1};
+    int first_result[2]{-1, -1};
+    int second_result[2]{-1, -1};
+    const bool piped =
+        ::pipe2(first_start, O_CLOEXEC) == 0 && ::pipe2(second_start, O_CLOEXEC) == 0 &&
+        ::pipe2(first_result, O_CLOEXEC) == 0 && ::pipe2(second_result, O_CLOEXEC) == 0;
+    if (!piped) {
+        for (const int descriptor :
+             {first_start[0], first_start[1], second_start[0], second_start[1], first_result[0],
+              first_result[1], second_result[0], second_result[1]}) {
+            if (descriptor >= 0) {
+                static_cast<void>(::close(descriptor));
+            }
+        }
+        std::filesystem::remove_all(directory, error);
+        return check(false, "create racing fixture pipes");
+    }
+    Descriptor first_start_reader{first_start[0]};
+    Descriptor first_start_writer{first_start[1]};
+    Descriptor second_start_reader{second_start[0]};
+    Descriptor second_start_writer{second_start[1]};
+    Descriptor first_result_reader{first_result[0]};
+    Descriptor first_result_writer{first_result[1]};
+    Descriptor second_result_reader{second_result[0]};
+    Descriptor second_result_writer{second_result[1]};
+    const std::array descriptors{first_start_reader.get(),   first_start_writer.get(),
+                                 second_start_reader.get(),  second_start_writer.get(),
+                                 first_result_reader.get(),  first_result_writer.get(),
+                                 second_result_reader.get(), second_result_writer.get()};
+    const pid_t first_child = spawn_prepared_writer(descriptors, first_start_reader.get(),
+                                                    first_result_writer.get(), paths, first);
+    const pid_t second_child = spawn_prepared_writer(descriptors, second_start_reader.get(),
+                                                     second_result_writer.get(), paths, second);
+    first_start_reader.reset();
+    second_start_reader.reset();
+    first_result_writer.reset();
+    second_result_writer.reset();
+    const char start{'S'};
+    const bool started = first_child > 0 && second_child > 0 &&
+                         ::write(first_start_writer.get(), &start, 1U) == 1 &&
+                         ::write(second_start_writer.get(), &start, 1U) == 1;
+    first_start_writer.reset();
+    second_start_writer.reset();
+    char first_outcome{};
+    char second_outcome{};
+    const bool first_reported = read_child_result(first_result_reader.get(), first_outcome);
+    const bool second_reported = read_child_result(second_result_reader.get(), second_outcome);
+    const bool first_reaped = first_child > 0 && wait_for_owned_child(first_child);
+    const bool second_reaped = second_child > 0 && wait_for_owned_child(second_child);
+    const auto retained =
+        privilege::AuthenticationSettlementTestAccess::read_evidence(paths, first.request_id);
+    const auto duplicate =
+        privilege::AuthenticationSettlementTestAccess::write_prepared(paths, first);
+    const auto reread =
+        privilege::AuthenticationSettlementTestAccess::read_evidence(paths, first.request_id);
+    std::filesystem::remove_all(directory, error);
+    const bool exactly_one = (first_outcome == 'S') != (second_outcome == 'S');
+    const bool winner_retained = retained.has_value() && (same_evidence(*retained, first) ||
+                                                          same_evidence(*retained, second));
+    return check(started, "racing writers receive start signal") &&
+           check(first_reported && second_reported, "racing writers report bounded outcomes") &&
+           check(first_reaped && second_reaped, "racing writers are reaped") &&
+           check(exactly_one, "exactly one initial writer publishes") &&
+           check(winner_retained, "one writer's immutable evidence is retained") &&
+           check(!duplicate.has_value(), "occupied request identifier refuses replacement") &&
+           check(reread.has_value() && retained.has_value() && same_evidence(*reread, *retained),
+                 "occupied write cannot replace retained evidence");
 }
 
 [[nodiscard]] auto transitions_are_durable_and_generation_fenced() -> bool {
@@ -105,4 +296,9 @@ namespace {
 
 } // namespace
 
-auto main() -> int { return transitions_are_durable_and_generation_fenced() ? 0 : 1; }
+auto main() -> int {
+    return transitions_are_durable_and_generation_fenced() &&
+                   racing_initial_writers_preserve_one_immutable_record()
+               ? 0
+               : 1;
+}
