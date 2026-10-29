@@ -48,7 +48,7 @@ last_verified: 2026-10-29
 
 The following values are fixed. They are not configuration and are not supplied by Python or a caller.
 
-- Activation record: `/var/lib/omarchy-privilege/activation-transaction-v1`, root-owned `0600` regular non-symlink under a root-owned `0700` directory, at most 4096 bytes, with Task E's ten canonical lines and order.
+- Activation record: `/var/lib/omarchy-privilege/activation-transaction-v1`. It is a root-owned `0600` regular non-symlink under the root-owned `0755` shared state directory, is at most 4096 bytes, and uses Task E's ten canonical lines in that order. The parent permits no group or other writes and keeps public lifecycle routing controls readable by the ordinary-user wrapper. Private identity, outcome, and authentication subdirectories retain their `0700` modes.
 - Root executables: `privilege-maintenance-settle`, `privilege-reactivation-quiesce`, `privilege-activation-transaction-begin`, and `privilege-admission-handoff`; each takes no arguments.
 - Exact successful helper output remains Task E's `settlement=complete active_committed_jobs=<decimal>\n`, ready/blocked quiesce records, `activation=pending\n`, and `admission=opened\n`.
 - Recovery socket/service/client and policy action remain the Task E names and paths. The client sends only `PRCR\x01`; success is `PRCA\x01`; refusal is `PRCR\x01` plus the fixed typed refusal. Neither direction transfers descriptors.

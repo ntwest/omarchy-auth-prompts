@@ -1017,7 +1017,7 @@ if [[ $suite == crypto ]]; then
     cp -- "$seed_dir/crypto-seed.sha256" "$build/reports/crypto-seed.sha256"
     chmod 0400 "$build/reports/crypto-inputs.sha256" "$build/reports/crypto-seed.sha256"
 fi
-if [[ $suite == scope || $suite == scope-attacks || $suite == authority || $suite == authority-one || $suite == authority-callbacks || $suite == authority-admission || $suite == authority-lifecycle || $suite == authority-timing || $suite == authority-seat-loss || $suite == authority-multiple || $suite == authority-seat-death || $suite == authority-reverse ]]; then
+if [[ $suite == scope || $suite == scope-attacks || $suite == authority || $suite == authority-one || $suite == interactive-scope || $suite == authority-callbacks || $suite == authority-admission || $suite == authority-lifecycle || $suite == authority-timing || $suite == authority-seat-loss || $suite == authority-multiple || $suite == authority-seat-death || $suite == authority-reverse ]]; then
     lab_verify_inputs "$suite" "$repo" "$input_manifest" && test "$input_hash" = "$(sha256sum "$input_manifest" | awk '{print $1}')" \
         && lab_verify_seed "$suite" "$seed_dir" "$seed_dir/$suite-seed.sha256" \
         && lab_verify_staged "$suite" "$input_manifest" "$seed_dir" \
@@ -1080,7 +1080,7 @@ if [[ $suite == crypto ]]; then
     exit 0
 fi
 
-if [[ $suite == scope || $suite == scope-attacks || $suite == authority || $suite == authority-one || $suite == authority-callbacks || $suite == authority-admission || $suite == authority-lifecycle || $suite == authority-timing || $suite == authority-seat-loss || $suite == authority-multiple || $suite == authority-seat-death || $suite == authority-reverse ]]; then
+if [[ $suite == scope || $suite == scope-attacks || $suite == authority || $suite == authority-one || $suite == interactive-scope || $suite == authority-callbacks || $suite == authority-admission || $suite == authority-lifecycle || $suite == authority-timing || $suite == authority-seat-loss || $suite == authority-multiple || $suite == authority-seat-death || $suite == authority-reverse ]]; then
     native_checks=(
         committed_result_never_becomes_not_started
         crash_before_commit_is_unknown
@@ -1170,6 +1170,20 @@ if [[ $suite == scope || $suite == scope-attacks || $suite == authority || $suit
             committed_result_never_becomes_not_started
             unrelated_turn_sender_rejected
             mutated_or_reused_approval_refused_before_commit
+        )
+    elif [[ $suite == interactive-scope ]]; then
+        native_checks=(
+            interactive_master_pty_refused
+            interactive_held_wrong_operation_refused
+            interactive_held_mismatched_ack_refused
+            interactive_held_expiry_refused
+            interactive_replayed_ack_refused
+            interactive_released_disconnect_closes_scope
+            interactive_s2_tree_reparent_refuses_after_closure
+            interactive_silent_slots_expire_before_critical_response
+            interactive_kernel_peer
+            interactive_factory
+            interactive_fair_pils_pila_pilr_exit42
         )
     elif [[ $suite == scope ]]; then
         native_checks+=(

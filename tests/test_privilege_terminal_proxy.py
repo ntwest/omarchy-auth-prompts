@@ -63,7 +63,9 @@ class _Broker:
 
 
 @pytest.fixture
-def endpoint(tmp_path: Path) -> BrokerSocketEndpoint:
+def endpoint(tmp_path_factory: pytest.TempPathFactory) -> BrokerSocketEndpoint:
+    # Keep the Unix socket path short even when the test name is long.
+    tmp_path = tmp_path_factory.mktemp("proxy")
     runtime = tmp_path / "runtime"
     parent = runtime / "omarchy-privilege-broker"
     runtime.mkdir(mode=0o755)

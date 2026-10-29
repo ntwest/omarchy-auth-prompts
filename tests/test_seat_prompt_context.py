@@ -341,12 +341,15 @@ def test_supervisor_cancels_blocking_phases(tmp_path: Path, monkeypatch: pytest.
 
         monkeypatch.setattr(notices, "gate_line", record_wait)
 
+    triggered_at: list[float] = []
+
     def trigger() -> None:
         target = waiting if phase == "prepare" else reached
         until = time.monotonic() + 3
         while not target.exists() and time.monotonic() < until:
             time.sleep(0.005)
         time.sleep(0.1)
+        triggered_at.append(time.monotonic())
         if cause == "lock":
             status.write_text('{}')
         elif cause == "cancel":
@@ -377,7 +380,11 @@ def test_supervisor_cancels_blocking_phases(tmp_path: Path, monkeypatch: pytest.
     finally:
         triggering.join(timeout=4)
     assert reached.exists()
-    assert time.monotonic() - began < (5.8 if cause == "expiry" else 2)
+    assert not triggering.is_alive()
+    assert len(triggered_at) == 1
+    # Measure cancellation after its trigger, separately from agent startup.
+    timing_start = triggered_at[0] if cause in {"lock", "cancel", "disconnect"} else began
+    assert time.monotonic() - timing_start < (5.8 if cause == "expiry" else 2)
     assert not [entry for entry in tl.live() if entry["kind"] == "ssh"]
     assert transport.runtime is not None
     assert not transport.runtime.exists()

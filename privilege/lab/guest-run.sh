@@ -757,7 +757,7 @@ lab_relay_native_assertions() {
         requester-submissions) checks=(requester_submission_ledger) ;;
         requester-status-proof) checks=(requester_status_proof) ;;
         interactive-scope)
-            checks=(interactive_master_pty_refused interactive_kernel_peer interactive_factory interactive_fair_pils_pila_pilr_exit42)
+            checks=(interactive_master_pty_refused interactive_held_wrong_operation_refused interactive_held_mismatched_ack_refused interactive_held_expiry_refused interactive_replayed_ack_refused interactive_released_disconnect_closes_scope interactive_s2_tree_reparent_refuses_after_closure interactive_silent_slots_expire_before_critical_response interactive_kernel_peer interactive_factory interactive_fair_pils_pila_pilr_exit42)
             ;;
         authority-callbacks)
             checks=(

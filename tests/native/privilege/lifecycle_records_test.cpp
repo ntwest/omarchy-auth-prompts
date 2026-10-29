@@ -1,21 +1,24 @@
 #include "activation_transaction.hpp"
 #include "current_policy_witness.hpp"
+#include "types.hpp"
 
 #include <algorithm>
 #include <array>
 #include <cstddef>
+#include <expected>
 #include <filesystem>
+#include <fstream>
+#include <random>
 #include <string>
 #include <string_view>
 #include <sys/stat.h>
-#include <unistd.h>
 
 namespace privilege = omarchy::privilege;
 
 namespace {
 
 [[nodiscard]] auto bytes(const std::byte value, const std::size_t size) -> privilege::Bytes {
-    return privilege::Bytes(size, value);
+    return {size, value};
 }
 
 [[nodiscard]] auto witness() -> privilege::CurrentPolicyWitness {
@@ -50,7 +53,7 @@ namespace {
     if (!encoded.has_value()) {
         return false;
     }
-    const std::string canonical = *encoded;
+    const std::string &canonical = *encoded;
     const std::array<std::string, 7U> rejected{
         canonical + "extra=x\n",
         std::string{"profile_epoch=07\n"} + canonical.substr(canonical.find('\n') + 1U),
@@ -85,12 +88,18 @@ namespace {
 }
 
 [[nodiscard]] auto publishes_secure_records_in_a_test_directory() -> bool {
-    char template_path[]{"/tmp/omarchy-lifecycle-records-XXXXXX"};
-    char *const directory_name = ::mkdtemp(template_path);
-    if (directory_name == nullptr) {
+    std::random_device random;
+    const std::filesystem::path directory{"/tmp/omarchy-lifecycle-records-" +
+                                          std::to_string(random()) + "-" +
+                                          std::to_string(random())};
+    if (!std::filesystem::create_directory(directory)) {
         return false;
     }
-    const std::filesystem::path directory{directory_name};
+    std::ofstream marker{directory / ".nobackup"};
+    marker.close();
+    if (!marker.good() || ::chmod(directory.c_str(), 0755U) != 0) {
+        return false;
+    }
     const std::filesystem::path witness_path = directory / "current-policy-witness-v1";
     const std::filesystem::path transaction_path = directory / "activation-transaction-v1";
     const privilege::LifecycleRecordTestPaths paths{
@@ -116,20 +125,32 @@ namespace {
     struct stat directory_metadata{};
     const auto witness_read = privilege::LifecycleRecordTestAccess::read_witness(paths);
     const auto transaction_read = privilege::LifecycleRecordTestAccess::read_transaction(paths);
+    const bool writable_parent_refused =
+        ::chmod(directory.c_str(), 0777U) == 0 &&
+        !privilege::LifecycleRecordTestAccess::write_transaction(paths, transaction).has_value() &&
+        !privilege::LifecycleRecordTestAccess::read_transaction(paths).has_value();
+    const bool hidden_controls_refused =
+        ::chmod(directory.c_str(), 0700U) == 0 &&
+        !privilege::LifecycleRecordTestAccess::write_transaction(paths, transaction).has_value() &&
+        !privilege::LifecycleRecordTestAccess::read_transaction(paths).has_value();
+    if (::chmod(directory.c_str(), 0755U) != 0) {
+        return false;
+    }
     const bool metadata =
         ::lstat(directory.c_str(), &directory_metadata) == 0 &&
-        S_ISDIR(directory_metadata.st_mode) && (directory_metadata.st_mode & 0777U) == 0700U &&
+        S_ISDIR(directory_metadata.st_mode) && (directory_metadata.st_mode & 0777U) == 0755U &&
         ::lstat(witness_path.c_str(), &witness_metadata) == 0 &&
         ::lstat(transaction_path.c_str(), &transaction_metadata) == 0 &&
         S_ISREG(witness_metadata.st_mode) && S_ISREG(transaction_metadata.st_mode) &&
         (witness_metadata.st_mode & 0777U) == 0600U &&
         (transaction_metadata.st_mode & 0777U) == 0600U;
-    const bool removed = std::filesystem::remove(witness_path) &&
-                         std::filesystem::remove(transaction_path) &&
-                         std::filesystem::remove(directory);
+    const bool removed =
+        std::filesystem::remove(witness_path) && std::filesystem::remove(transaction_path) &&
+        std::filesystem::remove(directory / ".nobackup") && std::filesystem::remove(directory);
     return witness_write.has_value() && !stale_publication.has_value() &&
            stale_publication.error() == privilege::Error::denied && transaction_write.has_value() &&
-           metadata && witness_read.has_value() && witness_read->profile_epoch == 7U &&
+           writable_parent_refused && hidden_controls_refused && metadata &&
+           witness_read.has_value() && witness_read->profile_epoch == 7U &&
            transaction_read.has_value() && removed;
 }
 

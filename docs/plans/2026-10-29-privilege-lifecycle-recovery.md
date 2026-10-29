@@ -82,7 +82,7 @@ F also owns the native writer for the persistent activation transaction at:
 /var/lib/omarchy-privilege/activation-transaction-v1
 ```
 
-The root-owned parent directory is mode `0700`. The record is a root-owned, non-symlink regular file with mode `0600`, at most 4096 bytes, and exactly these canonical lines in this order:
+The root-owned parent `/var/lib/omarchy-privilege` stays mode `0755` so the ordinary-user wrapper can read its lifecycle controls. It permits no group or other write access. The transaction remains private through its file mode `0600`; changing the parent to `0700` would block those wrapper reads. The record is a root-owned, non-symlink regular file, at most 4096 bytes, and has exactly these canonical lines in this order:
 
 ```text
 version=1

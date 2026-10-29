@@ -4,19 +4,24 @@
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <cstddef>
 #include <expected>
 #include <fcntl.h>
 #include <filesystem>
 #include <iostream>
 #include <optional>
+#include <pwd.h>
 #include <span>
 #include <string>
 #include <string_view>
+#include <sys/random.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <system_error>
 #include <unistd.h>
 #include <utility>
+#include <vector>
 
 namespace privilege = omarchy::privilege;
 
@@ -187,6 +192,158 @@ class ChannelLossSettler final : public privilege::RecoverySettler {
 #endif
 
 #if defined(OMARCHY_PRIVILEGE_RECOVERY_TEST_ACCESS)
+class DirectoryDescriptor final {
+  public:
+    explicit DirectoryDescriptor(const int descriptor = -1) noexcept : descriptor_{descriptor} {}
+    DirectoryDescriptor(const DirectoryDescriptor &) = delete;
+    auto operator=(const DirectoryDescriptor &) -> DirectoryDescriptor & = delete;
+    DirectoryDescriptor(DirectoryDescriptor &&other) noexcept
+        : descriptor_{std::exchange(other.descriptor_, -1)} {}
+    auto operator=(DirectoryDescriptor &&other) noexcept -> DirectoryDescriptor & {
+        if (this != &other) {
+            reset(std::exchange(other.descriptor_, -1));
+        }
+        return *this;
+    }
+    ~DirectoryDescriptor() { reset(); }
+
+    [[nodiscard]] auto get() const noexcept -> int { return descriptor_; }
+
+  private:
+    auto reset(const int descriptor = -1) noexcept -> void {
+        if (descriptor_ >= 0) {
+            (void)::close(descriptor_);
+        }
+        descriptor_ = descriptor;
+    }
+
+    int descriptor_;
+};
+
+[[nodiscard]] auto secure_fixture_directory(const int descriptor, const uid_t secure_owner)
+    -> bool {
+    struct stat metadata{};
+    return descriptor >= 0 && ::fstat(descriptor, &metadata) == 0 && S_ISDIR(metadata.st_mode) &&
+           (metadata.st_uid == 0U || metadata.st_uid == secure_owner) &&
+           (metadata.st_mode & 0022U) == 0U;
+}
+
+[[nodiscard]] auto secure_fixture_path(const std::filesystem::path &path, const uid_t secure_owner,
+                                       const bool private_final) -> bool {
+    if (!path.is_absolute() || path != path.lexically_normal()) {
+        return false;
+    }
+    DirectoryDescriptor current{::open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)};
+    if (!secure_fixture_directory(current.get(), secure_owner)) {
+        return false;
+    }
+    for (const auto &component : path.relative_path()) {
+        if (component.empty() || component == "." || component == "..") {
+            return false;
+        }
+        DirectoryDescriptor next{::openat(current.get(), component.c_str(),
+                                          O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)};
+        if (!secure_fixture_directory(next.get(), secure_owner)) {
+            return false;
+        }
+        current = std::move(next);
+    }
+    if (!private_final) {
+        return true;
+    }
+    struct stat metadata{};
+    return ::fstat(current.get(), &metadata) == 0 && (metadata.st_mode & 0777U) == 0700U;
+}
+
+[[nodiscard]] auto current_user_home() -> std::optional<std::filesystem::path> {
+    constexpr std::size_t fallback_size{static_cast<std::size_t>(16U) * 1024U};
+    const long configured_size = ::sysconf(_SC_GETPW_R_SIZE_MAX);
+    const std::size_t storage_size =
+        configured_size > 0 ? static_cast<std::size_t>(configured_size) : fallback_size;
+    std::vector<char> storage(storage_size);
+    passwd entry{};
+    passwd *result{};
+    if (::getpwuid_r(::getuid(), &entry, storage.data(), storage.size(), &result) != 0 ||
+        result == nullptr || result->pw_dir == nullptr || result->pw_dir[0] == '\0') {
+        return std::nullopt;
+    }
+    const std::filesystem::path home{result->pw_dir};
+    return home.is_absolute() && home == home.lexically_normal()
+               ? std::optional<std::filesystem::path>{home}
+               : std::nullopt;
+}
+
+[[nodiscard]] auto random_fixture_leaf() -> std::optional<std::string> {
+    constexpr std::string_view digits{"0123456789abcdef"};
+    std::array<std::byte, 16> nonce{};
+    if (::getrandom(nonce.data(), nonce.size(), 0) != static_cast<ssize_t>(nonce.size())) {
+        return std::nullopt;
+    }
+    std::string leaf{".recovery-admission-"};
+    leaf.reserve(leaf.size() + nonce.size() * 2U);
+    for (const std::byte value : nonce) {
+        const auto number = std::to_integer<unsigned int>(value);
+        leaf.push_back(digits[number >> 4U]);
+        leaf.push_back(digits[number & 0x0fU]);
+    }
+    return leaf;
+}
+
+class SecureFixtureDirectory final {
+  public:
+    static auto create() -> std::optional<SecureFixtureDirectory> {
+        const auto home = current_user_home();
+        const uid_t secure_owner = ::getuid();
+        if (!home.has_value() || !secure_fixture_path(*home, secure_owner, false)) {
+            return std::nullopt;
+        }
+        for (unsigned int attempt{}; attempt != 64U; ++attempt) {
+            const auto leaf = random_fixture_leaf();
+            if (!leaf.has_value()) {
+                return std::nullopt;
+            }
+            SecureFixtureDirectory fixture{*home / *leaf};
+            if (::mkdir(fixture.path_.c_str(), 0700) == 0) {
+                return secure_fixture_path(fixture.path_, secure_owner, true)
+                           ? std::optional<SecureFixtureDirectory>{std::move(fixture)}
+                           : std::nullopt;
+            }
+            if (errno != EEXIST) {
+                return std::nullopt;
+            }
+        }
+        return std::nullopt;
+    }
+
+    SecureFixtureDirectory(const SecureFixtureDirectory &) = delete;
+    auto operator=(const SecureFixtureDirectory &) -> SecureFixtureDirectory & = delete;
+    SecureFixtureDirectory(SecureFixtureDirectory &&other) noexcept
+        : path_{std::exchange(other.path_, {})} {}
+    auto operator=(SecureFixtureDirectory &&other) noexcept -> SecureFixtureDirectory & {
+        if (this != &other) {
+            cleanup();
+            path_ = std::exchange(other.path_, {});
+        }
+        return *this;
+    }
+    ~SecureFixtureDirectory() { cleanup(); }
+
+    [[nodiscard]] auto path() const noexcept -> const std::filesystem::path & { return path_; }
+
+  private:
+    explicit SecureFixtureDirectory(std::filesystem::path path) : path_{std::move(path)} {}
+
+    auto cleanup() noexcept -> void {
+        if (!path_.empty()) {
+            std::error_code error;
+            std::filesystem::remove_all(path_, error);
+            path_.clear();
+        }
+    }
+
+    std::filesystem::path path_;
+};
+
 [[nodiscard]] auto write_file(const std::filesystem::path &path, const std::string_view contents)
     -> bool {
     const int descriptor = ::open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
@@ -200,11 +357,12 @@ class ChannelLossSettler final : public privilege::RecoverySettler {
 }
 
 [[nodiscard]] auto actual_reader_exercises_every_recovery_vector() -> bool {
-    const auto base = std::filesystem::absolute(
-        std::filesystem::path{"recovery-admission-" + std::to_string(::getpid())});
-    if (::mkdir(base.c_str(), 0700) != 0) {
+    auto fixture = SecureFixtureDirectory::create();
+    if (!fixture.has_value()) {
+        std::cerr << "recovery admission fixture requires a secure current-user home\n";
         return false;
     }
+    const auto &base = fixture->path();
     const auto no_backup = base / ".nobackup";
     const auto scopes = base / "scopes";
     const auto cgroups = base / "cgroups";

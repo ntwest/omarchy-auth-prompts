@@ -296,12 +296,22 @@ def _staging(
 
 
 def test_initial_enrollment_publishes_only_bound_fixed_artifacts(
-    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     module = _module()
     root, candidate_sha, plan_sha, keys, profile_directory = _staging(tmp_path)
     destination = tmp_path / "destination"
     destination.mkdir(mode=0o700)
+
+    def unexpected_recovery_socket_wiring() -> None:
+        raise AssertionError("temporary enrollment must not start the recovery socket")
+
+    monkeypatch.setattr(
+        module,
+        "_enable_recovery_socket",
+        unexpected_recovery_socket_wiring,
+        raising=False,
+    )
 
     module.enroll(
         candidate_sha,

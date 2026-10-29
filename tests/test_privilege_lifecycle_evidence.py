@@ -43,7 +43,7 @@ class _SystemBackend(Protocol):
     def read(self, path: Path) -> bytes: ...
 
     def read_evidence_record(
-        self, path: Path, *, require_private_parent: bool
+        self, path: Path, *, require_state_parent: bool
     ) -> bytes: ...
 
     def boot_sha256(self) -> str: ...
@@ -310,9 +310,9 @@ def test_current_policy_witness_binds_all_current_root_metadata(
     }
 
     def read_evidence(
-        _self: _SystemBackend, path: Path, *, require_private_parent: bool
+        _self: _SystemBackend, path: Path, *, require_state_parent: bool
     ) -> bytes:
-        assert require_private_parent is False
+        assert require_state_parent is False
         return contents[path]
 
     def read(_self: _SystemBackend, path: Path) -> bytes:
@@ -356,9 +356,9 @@ def test_current_policy_witness_refuses_unequal_profile_and_policy_generations(
     }
 
     def read_evidence(
-        _self: _SystemBackend, path: Path, *, require_private_parent: bool
+        _self: _SystemBackend, path: Path, *, require_state_parent: bool
     ) -> bytes:
-        assert require_private_parent is False
+        assert require_state_parent is False
         return contents[path]
 
     def read(_self: _SystemBackend, path: Path) -> bytes:
@@ -441,9 +441,9 @@ def test_current_policy_witness_rejects_each_changed_root_binding(
     }
 
     def read_evidence(
-        _self: _SystemBackend, path: Path, *, require_private_parent: bool
+        _self: _SystemBackend, path: Path, *, require_state_parent: bool
     ) -> bytes:
-        assert require_private_parent is False
+        assert require_state_parent is False
         return contents[path]
 
     def read(_self: _SystemBackend, path: Path) -> bytes:
@@ -483,9 +483,9 @@ def test_activation_transaction_requires_a_fresh_matching_witness(
     }
 
     def read_evidence(
-        _self: _SystemBackend, path: Path, *, require_private_parent: bool
+        _self: _SystemBackend, path: Path, *, require_state_parent: bool
     ) -> bytes:
-        assert require_private_parent is (path == _ACTIVATION_TRANSACTION)
+        assert require_state_parent is (path == _ACTIVATION_TRANSACTION)
         return contents[path]
 
     def read(_self: _SystemBackend, path: Path) -> bytes:
@@ -557,7 +557,7 @@ def test_evidence_read_rejects_a_file_changed_during_read(
     )
 
     with pytest.raises(module.LifecycleError, match="changed"):
-        backend.read_evidence_record(path, require_private_parent=False)
+        backend.read_evidence_record(path, require_state_parent=False)
 
 
 def test_evidence_read_rejects_an_absent_record(
@@ -571,7 +571,7 @@ def test_evidence_read_rejects_an_absent_record(
     monkeypatch.setattr(module, "secure_ancestors", _allow_ancestors)
 
     with pytest.raises(module.LifecycleError, match="unavailable"):
-        module.SystemBackend().read_evidence_record(path, require_private_parent=False)
+        module.SystemBackend().read_evidence_record(path, require_state_parent=False)
 
 
 def test_evidence_read_rejects_an_oversized_record(
@@ -597,18 +597,21 @@ def test_evidence_read_rejects_an_oversized_record(
     monkeypatch.setattr(os, "fstat", root_fstat)
 
     with pytest.raises(module.LifecycleError, match="changed"):
-        module.SystemBackend().read_evidence_record(path, require_private_parent=False)
+        module.SystemBackend().read_evidence_record(path, require_state_parent=False)
 
 
-def test_evidence_read_requires_a_0700_transaction_parent(
+@pytest.mark.parametrize("parent_mode", [0o755, 0o775, 0o777, 0o700])
+def test_evidence_read_requires_the_protected_shared_state_parent(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    parent_mode: int,
 ) -> None:
-    """A group-readable transaction parent would expose durable admission evidence."""
+    """The private file shares the public, nonwritable lifecycle-control directory."""
     module = _module()
     path = tmp_path / "activation-transaction-v1"
     path.write_bytes(b"evidence\n")
     original_lstat = os.lstat
+    original_fstat = os.fstat
 
     def transaction_lstat(candidate: Path) -> os.stat_result:
         details = original_lstat(candidate)
@@ -617,7 +620,7 @@ def test_evidence_read_requires_a_0700_transaction_parent(
         if candidate == path.parent:
             return os.stat_result(
                 (
-                    (details.st_mode & ~0o777) | 0o755,
+                    (details.st_mode & ~0o777) | parent_mode,
                     details.st_ino,
                     details.st_dev,
                     details.st_nlink,
@@ -634,8 +637,17 @@ def test_evidence_read_requires_a_0700_transaction_parent(
     monkeypatch.setattr(module, "secure_ancestors", _allow_ancestors)
     monkeypatch.setattr(os, "lstat", transaction_lstat)
 
-    with pytest.raises(module.LifecycleError, match="transaction parent"):
-        module.SystemBackend().read_evidence_record(path, require_private_parent=True)
+    def root_fstat(descriptor: int) -> os.stat_result:
+        return _root_metadata(original_fstat(descriptor))
+
+    monkeypatch.setattr(os, "fstat", root_fstat)
+    if parent_mode == 0o755:
+        assert module.SystemBackend().read_evidence_record(
+            path, require_state_parent=True
+        ) == b"evidence\n"
+    else:
+        with pytest.raises(module.LifecycleError, match="transaction parent"):
+            module.SystemBackend().read_evidence_record(path, require_state_parent=True)
 
 
 @pytest.mark.parametrize(
@@ -682,7 +694,7 @@ def test_evidence_read_requires_a_root_owned_0600_file(
     monkeypatch.setattr(os, "lstat", unsafe_lstat)
 
     with pytest.raises(module.LifecycleError, match="unsafe"):
-        module.SystemBackend().read_evidence_record(path, require_private_parent=False)
+        module.SystemBackend().read_evidence_record(path, require_state_parent=False)
 
 
 def test_evidence_read_uses_a_no_follow_open(
@@ -719,7 +731,7 @@ def test_evidence_read_uses_a_no_follow_open(
 
     assert (
         module.SystemBackend().read_evidence_record(
-            path, require_private_parent=False
+            path, require_state_parent=False
         )
         == b"evidence\n"
     )

@@ -56,6 +56,12 @@ class Descriptor final {
     int descriptor_;
 };
 
+[[nodiscard]] auto valid_state_parent(const struct stat &metadata, const uid_t expected_uid)
+    -> bool {
+    return S_ISDIR(metadata.st_mode) && metadata.st_uid == expected_uid &&
+           (metadata.st_mode & 07777U) == 0755U;
+}
+
 [[nodiscard]] auto root_owned_transaction_directory() -> Result<Descriptor> {
     if (::geteuid() != 0) {
         return std::unexpected{Error::denied};
@@ -76,7 +82,7 @@ class Descriptor final {
         current = std::move(next);
     }
     struct stat metadata{};
-    if (::fstat(current.get(), &metadata) != 0 || (metadata.st_mode & 0777U) != 0700U) {
+    if (::fstat(current.get(), &metadata) != 0 || !valid_state_parent(metadata, 0U)) {
         return std::unexpected{Error::denied};
     }
     return current;
@@ -256,6 +262,10 @@ auto LifecycleRecordTestAccess::write_transaction(const LifecycleRecordTestPaths
     if (directory.get() < 0) {
         return std::unexpected{Error::unavailable};
     }
+    struct stat metadata{};
+    if (::fstat(directory.get(), &metadata) != 0 || !valid_state_parent(metadata, ::geteuid())) {
+        return std::unexpected{Error::denied};
+    }
     return write_record(directory.get(), paths.transaction.filename().string(), *encoded);
 }
 
@@ -268,6 +278,10 @@ auto LifecycleRecordTestAccess::read_transaction(const LifecycleRecordTestPaths 
                                       O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)};
     if (directory.get() < 0) {
         return std::unexpected{Error::unavailable};
+    }
+    struct stat metadata{};
+    if (::fstat(directory.get(), &metadata) != 0 || !valid_state_parent(metadata, ::geteuid())) {
+        return std::unexpected{Error::denied};
     }
     const auto contents =
         read_record(directory.get(), paths.transaction.filename().string(), ::geteuid());

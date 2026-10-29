@@ -554,7 +554,7 @@ class SystemBackend:
             os.close(descriptor)
 
     def read_evidence_record(
-        self, path: Path, *, require_private_parent: bool
+        self, path: Path, *, require_state_parent: bool
     ) -> bytes:
         if not secure_ancestors(path):
             raise LifecycleError("evidence record parent is unsafe")
@@ -569,10 +569,10 @@ class SystemBackend:
             or stat.S_IMODE(initial.st_mode) != 0o600
         ):
             raise LifecycleError("evidence record is unsafe")
-        if require_private_parent and (
+        if require_state_parent and (
             not stat.S_ISDIR(parent.st_mode)
             or parent.st_uid != 0
-            or stat.S_IMODE(parent.st_mode) != 0o700
+            or stat.S_IMODE(parent.st_mode) != 0o755
         ):
             raise LifecycleError("activation transaction parent is unsafe")
         try:
@@ -929,7 +929,7 @@ class SystemBackend:
     def current_policy_witness(self) -> CurrentPolicyWitness:
         witness = parse_current_policy_witness(
             self.read_evidence_record(
-                _CURRENT_POLICY_WITNESS, require_private_parent=False
+                _CURRENT_POLICY_WITNESS, require_state_parent=False
             )
         )
         root_policy_contents = self.read(_ROOT_POLICY)
@@ -978,7 +978,7 @@ class SystemBackend:
     def activation_transaction(self) -> ActivationTransaction:
         transaction = parse_activation_transaction(
             self.read_evidence_record(
-                _ACTIVATION_TRANSACTION, require_private_parent=True
+                _ACTIVATION_TRANSACTION, require_state_parent=True
             )
         )
         witness = self.current_policy_witness()

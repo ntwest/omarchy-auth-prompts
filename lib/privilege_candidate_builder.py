@@ -41,6 +41,8 @@ RELAY_BUILDERS = {
 }
 NATIVE_SOURCES = {
     "native_broker": "omarchy_privilege_broker_service",
+    "native_recovery_service": "privilege-recovery-service",
+    "native_recovery_client": "privilege-recover",
     "root_seat_popup_service": "omarchy_privilege_seat_service",
     "policy_image_preparer": "policy-image-preparer",
     "native_invocation_inspector": "privilege-invocation-inspect",
@@ -146,7 +148,14 @@ def _source_path(
         return source_root / "privilege/packaging/policy-transition"
     if path == "packaging/privilege-policy-maintenance.hook":
         return source_root / "privilege/packaging/privilege-policy-maintenance.hook"
-    if role in {"root_broker_unit", "root_seat_unit", "root_boot_guard_unit"}:
+    if role in {
+        "root_broker_unit",
+        "root_seat_unit",
+        "root_boot_guard_unit",
+        "root_recovery_socket",
+        "root_recovery_unit",
+        "root_recovery_policy",
+    }:
         return source_root / "privilege/packaging" / Path(path).name
     if role in {"privilege_card", "privilege_card_model"}:
         return source_root / "ssh-askpass/plugin" / Path(path).name

@@ -62,6 +62,8 @@ _RUNTIME_DESTINATIONS: Final = {
     "helper_sign": "/usr/libexec/omarchy-privilege/privilege-sign",
     "helper_broker_sign": "/usr/libexec/omarchy-privilege/privilege-broker-sign",
     "native_broker": "/usr/libexec/omarchy-privilege/privilege-broker",
+    "native_recovery_service": "/usr/libexec/omarchy-privilege/privilege-recovery-service",
+    "native_recovery_client": "/usr/bin/privilege-recover",
     "native_protocol": "/usr/share/omarchy-privilege/protocol-v2.json",
     "root_scoped_relay": "/usr/libexec/omarchy-privilege/privilege-scoped-relay",
     "root_scoped_relay_launch": "/usr/libexec/omarchy-privilege/privilege-scoped-relay-launch",
@@ -75,6 +77,9 @@ _RUNTIME_DESTINATIONS: Final = {
     "root_broker_unit": "/usr/lib/systemd/system/omarchy-privilege-broker.service",
     "root_seat_unit": "/usr/lib/systemd/system/omarchy-privilege-seat.service",
     "root_boot_guard_unit": "/usr/lib/systemd/system/omarchy-privilege-boot-disable.service",
+    "root_recovery_socket": "/usr/lib/systemd/system/omarchy-privilege-recovery.socket",
+    "root_recovery_unit": "/usr/lib/systemd/system/omarchy-privilege-recovery.service",
+    "root_recovery_policy": "/usr/share/polkit-1/actions/org.omarchy.privilege.recovery.policy",
     "policy_maintenance_hook": "/usr/share/libalpm/hooks/privilege-policy-maintenance.hook",
     "privilege_popup_verify": "/usr/libexec/omarchy-privilege/privilege-popup-verify",
     "privilege_popup_reply": "/usr/libexec/omarchy-privilege/privilege-popup-reply",
@@ -92,6 +97,21 @@ _IDENTITY_DESTINATIONS: Final = (
 )
 _POLICY_CHECKER_OUTPUT: Final = b"policy=verified\n"
 _MAX_CHECKER_OUTPUT_BYTES: Final = 4096
+_SYSTEMCTL: Final = Path("/usr/bin/systemctl")
+_INSTALLED_MARKER: Final = Path("/etc/omarchy-privilege/installed")
+_RECOVERY_SOCKET_UNIT: Final = "omarchy-privilege-recovery.socket"
+_RECOVERY_SOCKET_UNIT_PATH: Final = Path(
+    "/usr/lib/systemd/system/omarchy-privilege-recovery.socket"
+)
+_RECOVERY_SERVICE_UNIT_PATH: Final = Path(
+    "/usr/lib/systemd/system/omarchy-privilege-recovery.service"
+)
+_RECOVERY_SERVICE_PATH: Final = Path(
+    "/usr/libexec/omarchy-privilege/privilege-recovery-service"
+)
+_RECOVERY_POLICY_PATH: Final = Path(
+    "/usr/share/polkit-1/actions/org.omarchy.privilege.recovery.policy"
+)
 _SEAT_SERVICE_CONFIGURATION: Final = (
     b"admission_open_milliseconds=2000\nmaximum_reply_milliseconds=120000\n"
 )
@@ -358,6 +378,75 @@ def _write_initial(destination: Path, contents: bytes, mode: int) -> None:
         if descriptor >= 0:
             os.close(descriptor)
         os.close(parent)
+
+
+def _require_root_regular(path: Path, *, mode: int, label: str) -> None:
+    """Require one fixed installed file without following any component symlink."""
+    parent = _open_enrollment_directory(path.parent, required_uid=0)
+    descriptor = -1
+    try:
+        descriptor = os.open(path.name, _REGULAR_FLAGS, dir_fd=parent)
+        details = os.fstat(descriptor)
+        if (
+            not stat.S_ISREG(details.st_mode)
+            or details.st_uid != 0
+            or stat.S_IMODE(details.st_mode) != mode
+        ):
+            raise RootPreparationError(f"{label} is unsafe")
+    except OSError as error:
+        raise RootPreparationError(f"{label} is unavailable") from error
+    finally:
+        if descriptor >= 0:
+            os.close(descriptor)
+        os.close(parent)
+
+
+def validate_recovery_socket_installation() -> None:
+    """Validate the marker and every fixed recovery artifact before systemd sees them."""
+    if os.getuid() != 0 or os.geteuid() != 0:
+        raise RootPreparationError(
+            "recovery socket wiring requires real and effective UID 0"
+        )
+    _require_root_regular(_INSTALLED_MARKER, mode=0o644, label="installed marker")
+    if (
+        _read_path_regular(_INSTALLED_MARKER, 128, label="installed marker")
+        != b"installed\n"
+    ):
+        raise RootPreparationError("installed marker is unsafe")
+    for path, mode, label in (
+        (_SYSTEMCTL, 0o755, "systemctl"),
+        (_RECOVERY_SOCKET_UNIT_PATH, 0o644, "recovery socket unit"),
+        (_RECOVERY_SERVICE_UNIT_PATH, 0o644, "recovery service unit"),
+        (_RECOVERY_SERVICE_PATH, 0o755, "recovery service"),
+        (_RECOVERY_POLICY_PATH, 0o644, "recovery policy"),
+    ):
+        _require_root_regular(path, mode=mode, label=label)
+
+
+def _enable_recovery_socket() -> None:
+    """Persist and start the fixed recovery listener without activating recovery itself."""
+    validate_recovery_socket_installation()
+    commands = (
+        (str(_SYSTEMCTL), "daemon-reload"),
+        (str(_SYSTEMCTL), "enable", "--now", _RECOVERY_SOCKET_UNIT),
+        (str(_SYSTEMCTL), "is-enabled", "--quiet", _RECOVERY_SOCKET_UNIT),
+        (str(_SYSTEMCTL), "is-active", "--quiet", _RECOVERY_SOCKET_UNIT),
+    )
+    for command in commands:
+        try:
+            completed = subprocess.run(
+                command,
+                check=False,
+                env={},
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=30,
+            )
+        except (OSError, subprocess.TimeoutExpired) as error:
+            raise RootPreparationError("recovery socket wiring is unavailable") from error
+        if completed.returncode != 0:
+            raise RootPreparationError("recovery socket wiring failed")
 
 
 def _document_object(contents: bytes, *, label: str) -> dict[str, object]:
@@ -1492,6 +1581,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 arguments.plan_sha256,
                 machine=arguments.machine,
             )
+            _enable_recovery_socket()
             print("omarchy-privilege-root: initial enrollment completed in maintenance")
         elif arguments.command == "check":
             check(arguments.candidate, arguments.manifest_sha256)
