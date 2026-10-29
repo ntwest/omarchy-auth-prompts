@@ -346,13 +346,14 @@ lab_init_crypto_paths() {
         privilege/lab/guest-run.sh privilege/lab/run.sh privilege/lab/prepare.sh
         privilege/lab/provenance.sh privilege/lab/reviewed-artifacts.lock.json
         privilege/lab/image.lock privilege/lab/arch-boxes.asc
-        privilege/protocol-v1.json lib/privilege_protocol.py
+        privilege/protocol-v1.json privilege/protocol-v2.json lib/privilege_protocol.py
         tests/test_privilege_protocol.py tests/test_privilege_crypto.py
         tests/privilege_lab.py tests/test_privilege_lab.py tests/test_privilege_composite.py
     )
     crypto_seed_paths=(
         guest-run.sh
         repository/privilege/protocol-v1.json
+        repository/privilege/protocol-v2.json
         repository/lib/privilege_protocol.py
         repository/tests/test_privilege_protocol.py
         repository/tests/test_privilege_crypto.py
@@ -360,6 +361,7 @@ lab_init_crypto_paths() {
     crypto_stage_pairs=(
         privilege/lab/guest-run.sh\|guest-run.sh
         privilege/protocol-v1.json\|repository/privilege/protocol-v1.json
+        privilege/protocol-v2.json\|repository/privilege/protocol-v2.json
         lib/privilege_protocol.py\|repository/lib/privilege_protocol.py
         tests/test_privilege_protocol.py\|repository/tests/test_privilege_protocol.py
         tests/test_privilege_crypto.py\|repository/tests/test_privilege_crypto.py

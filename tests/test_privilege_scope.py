@@ -183,6 +183,26 @@ def test_authority_and_scope_source_closures_are_distinct() -> None:
     assert ".privilege-build/native/privilege_authority_suite" in authority_paths - scope_paths
 
 
+def test_crypto_closure_seals_shared_seat_role_vectors() -> None:
+    if not (REPO / ".seat-agent-build/upstream/openssh-10.6p1").is_dir():
+        pytest.skip("authenticated OpenSSH crypto source is not staged")
+    result = subprocess.run(
+        [
+            "bash", "-c",
+            'source "$1"; lab_init_crypto_paths || exit; '
+            'printf "source:%s\\n" "${crypto_input_paths[@]}"; '
+            'printf "seed:%s\\n" "${crypto_seed_paths[@]}"; '
+            'printf "pair:%s\\n" "${crypto_stage_pairs[@]}"',
+            "bash", str(PROVENANCE),
+        ],
+        check=True, capture_output=True, text=True,
+    )
+    records = set(result.stdout.splitlines())
+    assert "source:privilege/protocol-v2.json" in records
+    assert "seed:repository/privilege/protocol-v2.json" in records
+    assert "pair:privilege/protocol-v2.json|repository/privilege/protocol-v2.json" in records
+
+
 def test_one_request_source_and_seed_closure_includes_real_crypto_artifacts() -> None:
     """The small checkpoint seals its verifier, signer, provider, and both guest wrappers."""
     result = subprocess.run(

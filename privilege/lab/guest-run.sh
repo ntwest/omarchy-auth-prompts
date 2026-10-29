@@ -1842,7 +1842,7 @@ crypto() {
     test -f /var/lib/omarchy-privilege-lab-prepared
     crypto_verify_installed before
     local output=/run/omarchy-privilege-lab-crypto-output
-    local status last_check=none
+    local status diagnostic last_check=none
     install --mode 0600 /dev/null "$output"
     status=0
     PYTHONDONTWRITEBYTECODE=1 PYTEST_ADDOPTS='-p no:cacheprovider' \
@@ -1853,6 +1853,9 @@ crypto() {
         last_check=$(sed -n 's/^OMARCHY_PRIVILEGE_LAB \([a-z0-9_]*\) passed$/\1/p' "$output" | tail -n 1)
         if [[ -z $last_check ]]; then last_check=none; fi
         printf 'crypto suite failed exit=%s last_check=%s\n' "$status" "$last_check" >&2
+        while IFS= read -r diagnostic; do
+            printf 'crypto diagnostic: %s\n' "$diagnostic" >&2
+        done < <(tail -n 100 -- "$output")
         return 1
     fi
     crypto_verify_built_artifacts /opt/omarchy-privilege-crypto

@@ -279,7 +279,8 @@ if [[ $suite == crypto ]]; then
     install --directory --mode 0700 "$seed_dir/repository/privilege" \
         "$seed_dir/repository/tests" "$seed_dir/repository/lib"
     cp -a "$repo/privilege/crypto" "$seed_dir/repository/privilege/crypto"
-    cp -- "$repo/privilege/protocol-v1.json" "$seed_dir/repository/privilege/"
+    cp -- "$repo/privilege/protocol-v1.json" "$repo/privilege/protocol-v2.json" \
+        "$seed_dir/repository/privilege/"
     cp -- "$repo/tests/test_privilege_protocol.py" "$repo/tests/test_privilege_crypto.py" \
         "$seed_dir/repository/tests/"
     cp -a "$repo/tests/fixtures" "$seed_dir/repository/tests/fixtures"
