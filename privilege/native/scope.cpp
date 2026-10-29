@@ -824,9 +824,10 @@ auto cleanup_failed_release(const RequestId &request, const std::string &name) -
     }
 }
 
-[[nodiscard]] auto local_after_closure() -> bool {
+[[nodiscard]] auto local_after_closure(const bool interactive) -> bool {
     const auto current_mode = mode();
-    return current_mode.has_value() && *current_mode == "disabled\n";
+    return current_mode.has_value() &&
+           (*current_mode == "disabled\n" || (!interactive && broker_available()));
 }
 
 [[nodiscard]] auto account_groups(const passwd &requester) -> Result<std::vector<gid_t>> {
@@ -2177,7 +2178,7 @@ auto classify_caller(const KernelPeer &peer) -> Result<ScopeClassification> {
         return result;
     }
     if (record->state == ScopeState::closed) {
-        if (local_after_closure()) {
+        if (local_after_closure(record->interactive)) {
             result.disposition = ScopeDisposition::local;
             result.route_id.reset();
         }
