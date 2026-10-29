@@ -22,7 +22,18 @@ if TYPE_CHECKING:
     from typing import TypeIs
 
 _ROOT: Final = Path("/var/lib/omarchy-privilege-staging")
-_LIFECYCLE: Final = ("activate-profile", "maintenance", "disable", "rollback")
+type RuntimeLifecycleOperation = Literal[
+    "reactivate", "maintenance", "disable", "rollback", "recover-to-disabled"
+]
+_RUNTIME_OPERATIONS: Final[dict[str, RuntimeLifecycleOperation]] = {
+    "activate-profile": "reactivate",
+    "reactivate": "reactivate",
+    "maintenance": "maintenance",
+    "disable": "disable",
+    "rollback": "rollback",
+    "recover-to-disabled": "recover-to-disabled",
+}
+_LIFECYCLE: Final = tuple(_RUNTIME_OPERATIONS)
 _MAX_ARTIFACT_BYTES: Final = 64 * 1024 * 1024
 _MAX_MANIFEST_BYTES: Final = 1_000_000
 _USER_PAYLOAD_PREFIX: Final = (
@@ -1385,7 +1396,7 @@ def stage(
 
 
 def _execute_runtime_lifecycle(
-    operation: Literal["initial-activate", "maintenance", "disable"],
+    operation: RuntimeLifecycleOperation,
 ) -> None:
     marker = Path("/etc/omarchy-privilege/installed")
     try:
@@ -1458,25 +1469,12 @@ def main(argv: Sequence[str] | None = None) -> int:
                 f"omarchy-privilege-root: inactive template accepts {arguments.command}; no root lifecycle action was performed"
             )
             return 0
-        if arguments.command in ("activate-profile", "maintenance", "disable"):
-            try:
-                operation: Literal["initial-activate", "maintenance", "disable"]
-                if arguments.command == "activate-profile":
-                    operation = "initial-activate"
-                elif arguments.command == "maintenance":
-                    operation = "maintenance"
-                else:
-                    operation = "disable"
-                _execute_runtime_lifecycle(operation)
-            except RootPreparationError as error:
-                print(f"omarchy-privilege-root: {error}", file=sys.stderr)
-                return 2
-            return 0
-        print(
-            "omarchy-privilege-root: not installed; lifecycle remains unavailable; no root lifecycle action was performed",
-            file=sys.stderr,
-        )
-        return 2
+        try:
+            _execute_runtime_lifecycle(_RUNTIME_OPERATIONS[arguments.command])
+        except RootPreparationError as error:
+            print(f"omarchy-privilege-root: {error}", file=sys.stderr)
+            return 2
+        return 0
     try:
         if arguments.command == "enroll":
             if (

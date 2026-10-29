@@ -766,7 +766,16 @@ def test_activation_bundle_rejects_an_unpinned_selected_key_before_root_lifecycl
 
 
 @pytest.mark.parametrize(
-    "command", ["enroll", "activate-profile", "maintenance", "disable", "rollback"]
+    "command",
+    [
+        "enroll",
+        "activate-profile",
+        "reactivate",
+        "maintenance",
+        "disable",
+        "rollback",
+        "recover-to-disabled",
+    ],
 )
 def test_inactive_root_command_template_never_performs_a_lifecycle_action(
     command: str,
@@ -785,7 +794,17 @@ def test_inactive_root_command_template_never_performs_a_lifecycle_action(
     assert "no root lifecycle action was performed" in result.stdout
 
 
-@pytest.mark.parametrize("command", ["maintenance", "disable", "activate-profile"])
+@pytest.mark.parametrize(
+    "command",
+    [
+        "maintenance",
+        "disable",
+        "activate-profile",
+        "reactivate",
+        "rollback",
+        "recover-to-disabled",
+    ],
+)
 def test_uninstalled_root_command_refuses_lifecycle_execution(command: str) -> None:
     root = Path(__file__).resolve().parent.parent
     command_path = root / "privilege/packaging/install-root.py"
@@ -829,7 +848,7 @@ def test_maintenance_hook_covers_reviewed_sources_and_aborts_on_failure() -> Non
 
     assert not list((root / "privilege/systemd").glob("*.service"))
     assert "--inactive-template" not in hook
-    assert "install-root.py disable" in hook
+    assert "install-root.py maintenance" in hook
     assert "AbortOnFail" in hook
     assert "When = PreTransaction" in hook
     source_directories = json.loads(
@@ -848,3 +867,40 @@ def test_maintenance_hook_covers_reviewed_sources_and_aborts_on_failure() -> Non
     ).read_text()
     assert "Requires=polkit.service" not in broker_unit
     assert "Wants=polkit.service" in broker_unit
+
+
+@pytest.mark.parametrize(
+    ("command", "operation"),
+    [
+        ("activate-profile", "reactivate"),
+        ("reactivate", "reactivate"),
+        ("maintenance", "maintenance"),
+        ("disable", "disable"),
+        ("rollback", "rollback"),
+        ("recover-to-disabled", "recover-to-disabled"),
+    ],
+)
+def test_installed_lifecycle_dispatch_is_fixed_and_argument_free(
+    command: str, operation: str
+) -> None:
+    root = Path(__file__).resolve().parent.parent
+    source = root / "privilege/packaging/install-root.py"
+    child = """
+import sys
+from pathlib import Path
+source = Path(sys.argv[1])
+namespace = {"__file__": str(source), "__name__": "root_dispatch_fixture"}
+exec(compile(source.read_bytes(), str(source), "exec"), namespace)
+calls = []
+namespace["_execute_runtime_lifecycle"] = calls.append
+result = namespace["main"]([sys.argv[2]])
+assert result == 0, result
+assert calls == [sys.argv[3]], calls
+"""
+    completed = subprocess.run(
+        [sys.executable, "-I", "-c", child, str(source), command, operation],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stderr
