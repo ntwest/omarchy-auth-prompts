@@ -12,6 +12,7 @@ import termios
 import threading
 import time
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import TYPE_CHECKING, Final
 
 import pytest
@@ -27,7 +28,7 @@ from privilege_terminal_proxy import InteractiveTerminalProxy
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator
-    from pathlib import Path
+    from types import FrameType
 
     from privilege_ssh import ProcessEntry
 
@@ -104,7 +105,7 @@ def _request(topology: InteractiveTopology) -> InteractiveLaunchRequest:
     )
 
 
-def _prepared(identity: ProcessEntry) -> bytes:
+def _prepared(identity: ProcessEntry, *, remaining_lifetime_ns: int = 2_000_000_000) -> bytes:
     return b"".join(
         (
             b"PILA\x01\0",
@@ -114,7 +115,7 @@ def _prepared(identity: ProcessEntry) -> bytes:
             (1000).to_bytes(4, "big"),
             identity.pid.to_bytes(4, "big"),
             identity.start_time.to_bytes(8, "big"),
-            (2_000_000_000).to_bytes(8, "big"),
+            remaining_lifetime_ns.to_bytes(8, "big"),
         )
     )
 
@@ -174,6 +175,8 @@ def _start_broker(
     identity: ProcessEntry,
     pidfd: int,
     action: Callable[[socket.socket, _Broker, ProcessEntry], None],
+    *,
+    remaining_lifetime_ns: int = 2_000_000_000,
 ) -> _Broker:
     listener = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
     listener.bind(os.fspath(endpoint.path))
@@ -191,7 +194,7 @@ def _start_broker(
                     raise AssertionError("fixture broker received a truncated launch")
                 broker.received_fds.extend(_received_descriptors(ancillary))
                 peer.sendmsg(
-                    [_prepared(identity)],
+                    [_prepared(identity, remaining_lifetime_ns=remaining_lifetime_ns)],
                     [(socket.SOL_SOCKET, socket.SCM_RIGHTS, struct.pack("i", pidfd))],
                 )
                 acknowledgement = peer.recv(MAX_PACKET_BYTES)
@@ -237,6 +240,10 @@ def test_pipe_proxy_relays_large_concurrent_output_and_closes_stdin_on_eof(
     observed_stderr = bytearray()
     stdout_reader = threading.Thread(target=_drain, args=(stdout_read, observed_stdout))
     stderr_reader = threading.Thread(target=_drain, args=(stderr_read, observed_stderr))
+    fcntl.fcntl(stdout_write, fcntl.F_SETPIPE_SZ, 4_096)
+    fcntl.fcntl(stderr_write, fcntl.F_SETPIPE_SZ, 4_096)
+    stdout_flags = fcntl.fcntl(stdout_write, fcntl.F_GETFL)
+    stderr_flags = fcntl.fcntl(stderr_write, fcntl.F_GETFL)
 
     def action(peer: socket.socket, broker: _Broker, current: ProcessEntry) -> None:
         child_stdin, child_stdout, child_stderr = broker.received_fds
@@ -274,6 +281,8 @@ def test_pipe_proxy_relays_large_concurrent_output_and_closes_stdin_on_eof(
             stdout_fd=stdout_write,
             stderr_fd=stderr_write,
         )
+        restored_stdout_flags = fcntl.fcntl(stdout_write, fcntl.F_GETFL)
+        restored_stderr_flags = fcntl.fcntl(stderr_write, fcntl.F_GETFL)
     finally:
         os.close(stdin_read)
         os.close(stdout_write)
@@ -294,6 +303,8 @@ def test_pipe_proxy_relays_large_concurrent_output_and_closes_stdin_on_eof(
     assert result.output_complete
     assert result.client_exit_status == 42
     assert result.diagnostic is None
+    assert restored_stdout_flags == stdout_flags
+    assert restored_stderr_flags == stderr_flags
 
 
 def test_pty_proxy_passes_a_fresh_slave_and_restores_the_caller_terminal(
@@ -444,5 +455,268 @@ def test_native_unknown_exit_never_invents_a_local_status(
     assert result.terminal is not None
     assert result.terminal.kind is InteractiveExitKind.UNKNOWN
     assert result.output_complete
+    assert result.client_exit_status == 74
+    assert result.diagnostic == "interactive terminal state is unknown"
+
+
+def test_withheld_native_exit_keeps_relaying_output_until_the_local_deadline(
+    endpoint: BrokerSocketEndpoint,
+    launcher_identity: tuple[subprocess.Popen[bytes], int, ProcessEntry],
+) -> None:
+    """Replacing the nonblocking query with a receive stalls output before deadline expiry."""
+    _child, pidfd, identity = launcher_identity
+    stdin_read, stdin_write = os.pipe()
+    stdout_read, stdout_write = os.pipe()
+    stderr_fd = os.open(os.devnull, os.O_WRONLY)
+    observed_stdout = bytearray()
+    stdout_reader = threading.Thread(target=_drain, args=(stdout_read, observed_stdout))
+    os.close(stdin_write)
+
+    def action(peer: socket.socket, broker: _Broker, _current: ProcessEntry) -> None:
+        child_stdin, child_stdout, child_stderr = broker.received_fds
+        broker.received_fds.clear()
+        os.close(child_stdin)
+        os.write(child_stdout, b"output before terminal record")
+        assert peer.recv(MAX_PACKET_BYTES).startswith(b"PILQ\x01")
+        assert peer.recv(1) == b""
+        os.close(child_stdout)
+        os.close(child_stderr)
+
+    broker = _start_broker(
+        endpoint,
+        identity,
+        pidfd,
+        action,
+        remaining_lifetime_ns=100_000_000,
+    )
+    stdout_reader.start()
+    started = time.monotonic()
+    try:
+        result = InteractiveTerminalProxy(InteractiveScopeClient.for_test(endpoint)).run(
+            _request(InteractiveTopology.PIPES),
+            stdin_fd=stdin_read,
+            stdout_fd=stdout_write,
+            stderr_fd=stderr_fd,
+        )
+    finally:
+        os.close(stdin_read)
+        os.close(stdout_write)
+        os.close(stderr_fd)
+    elapsed = time.monotonic() - started
+    stdout_reader.join(timeout=1.0)
+    os.close(stdout_read)
+    broker.close()
+    assert not stdout_reader.is_alive()
+    assert bytes(observed_stdout) == b"output before terminal record"
+    assert elapsed < 0.5
+    assert result.terminal is None
+    assert not result.output_complete
+    assert result.client_exit_status == 74
+    assert result.diagnostic == "interactive terminal state is unknown"
+
+
+def test_interrupt_after_native_exit_retains_the_known_exit_record(
+    endpoint: BrokerSocketEndpoint,
+    launcher_identity: tuple[subprocess.Popen[bytes], int, ProcessEntry],
+) -> None:
+    """Dropping a decoded PILX on interrupt would replace native evidence with unknown."""
+    _child, pidfd, identity = launcher_identity
+    stdin_read, stdin_write = os.pipe()
+    stdout_read, stdout_write = os.pipe()
+    stderr_fd = os.open(os.devnull, os.O_WRONLY)
+    os.close(stdin_write)
+
+    def action(peer: socket.socket, broker: _Broker, current: ProcessEntry) -> None:
+        child_stdin, child_stdout, child_stderr = broker.received_fds
+        broker.received_fds.clear()
+        os.close(child_stdin)
+        os.close(child_stderr)
+        assert peer.recv(MAX_PACKET_BYTES).startswith(b"PILQ\x01")
+        peer.sendall(_exited(current, 23))
+        time.sleep(0.05)
+        os.kill(os.getpid(), signal.SIGINT)
+        assert peer.recv(1) == b""
+        os.close(child_stdout)
+
+    broker = _start_broker(endpoint, identity, pidfd, action)
+    try:
+        result = InteractiveTerminalProxy(InteractiveScopeClient.for_test(endpoint)).run(
+            _request(InteractiveTopology.PIPES),
+            stdin_fd=stdin_read,
+            stdout_fd=stdout_write,
+            stderr_fd=stderr_fd,
+        )
+    finally:
+        os.close(stdin_read)
+        os.close(stdout_write)
+        os.close(stderr_fd)
+    assert os.read(stdout_read, 1) == b""
+    os.close(stdout_read)
+    broker.close()
+    assert result.terminal is not None
+    assert result.terminal.kind is InteractiveExitKind.EXITED
+    assert result.terminal.code == 23
+    assert not result.output_complete
+    assert result.client_exit_status == 74
+    assert result.diagnostic == "interactive terminal relay interrupted"
+
+
+def test_regular_file_sink_preserves_the_caller_offset_and_open_file_flags(
+    endpoint: BrokerSocketEndpoint,
+    launcher_identity: tuple[subprocess.Popen[bytes], int, ProcessEntry],
+    tmp_path: Path,
+) -> None:
+    """Reopening a regular file would reset its caller-owned offset or file description."""
+    _child, pidfd, identity = launcher_identity
+    stdin_read, stdin_write = os.pipe()
+    output_path = tmp_path / "output"
+    output_fd = os.open(output_path, os.O_RDWR | os.O_CREAT, 0o600)
+    stderr_fd = os.open(os.devnull, os.O_WRONLY)
+    os.write(output_fd, b"xxxxxxxx")
+    os.lseek(output_fd, 2, os.SEEK_SET)
+    original_flags = fcntl.fcntl(output_fd, fcntl.F_GETFL)
+    os.close(stdin_write)
+
+    def action(peer: socket.socket, broker: _Broker, current: ProcessEntry) -> None:
+        child_stdin, child_stdout, child_stderr = broker.received_fds
+        broker.received_fds.clear()
+        os.close(child_stdin)
+        os.write(child_stdout, b"regular")
+        os.close(child_stdout)
+        os.close(child_stderr)
+        assert peer.recv(MAX_PACKET_BYTES).startswith(b"PILQ\x01")
+        peer.sendall(_exited(current, 0))
+
+    broker = _start_broker(endpoint, identity, pidfd, action)
+    try:
+        result = InteractiveTerminalProxy(InteractiveScopeClient.for_test(endpoint)).run(
+            _request(InteractiveTopology.PIPES),
+            stdin_fd=stdin_read,
+            stdout_fd=output_fd,
+            stderr_fd=stderr_fd,
+        )
+        final_flags = fcntl.fcntl(output_fd, fcntl.F_GETFL)
+        final_offset = os.lseek(output_fd, 0, os.SEEK_CUR)
+        os.lseek(output_fd, 0, os.SEEK_SET)
+        contents = os.read(output_fd, 32)
+    finally:
+        os.close(stdin_read)
+        os.close(output_fd)
+        os.close(stderr_fd)
+    broker.close()
+    assert result.output_complete
+    assert result.client_exit_status == 0
+    assert contents == b"xxregular"
+    assert final_offset == len(b"xxregular")
+    assert final_flags == original_flags
+
+
+def test_fresh_descriptor_setup_failure_closes_every_allocated_endpoint(
+    endpoint: BrokerSocketEndpoint,
+) -> None:
+    """Failing sink validation after PTY creation must not leak the fresh master or slave."""
+    stdin_read, stdin_write = os.pipe()
+    stderr_fd = os.open(os.devnull, os.O_WRONLY)
+    baseline = len(tuple(Path("/proc/self/fd").iterdir()))
+    try:
+        result = InteractiveTerminalProxy(InteractiveScopeClient.for_test(endpoint)).run(
+            _request(InteractiveTopology.PTY),
+            stdin_fd=stdin_read,
+            stdout_fd=1_000_000_000,
+            stderr_fd=stderr_fd,
+        )
+        assert len(tuple(Path("/proc/self/fd").iterdir())) == baseline
+    finally:
+        os.close(stdin_read)
+        os.close(stdin_write)
+        os.close(stderr_fd)
+    assert result.terminal is None
+    assert not result.output_complete
+    assert result.diagnostic == "interactive terminal state is unknown"
+
+
+def test_partial_signal_handler_install_restores_the_first_handler(
+    endpoint: BrokerSocketEndpoint,
+    launcher_identity: tuple[subprocess.Popen[bytes], int, ProcessEntry],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A SIGTERM install failure must not leave the process with the proxy SIGINT handler."""
+    _child, pidfd, identity = launcher_identity
+    original_signal = signal.signal
+    original_sigint = signal.getsignal(signal.SIGINT)
+
+    def fail_sigterm(
+        watched: signal.Signals,
+        handler: signal.Handlers | int | Callable[[int, FrameType | None], None] | None,
+    ) -> signal.Handlers | int | Callable[[int, FrameType | None], None] | None:
+        if watched is signal.SIGTERM:
+            raise OSError("test signal install failure")
+        return original_signal(watched, handler)
+
+    stdin_read, stdin_write = os.pipe()
+    stdout_fd = os.open(os.devnull, os.O_WRONLY)
+    stderr_fd = os.open(os.devnull, os.O_WRONLY)
+    os.close(stdin_write)
+
+    def action(peer: socket.socket, broker: _Broker, _current: ProcessEntry) -> None:
+        for descriptor in broker.received_fds:
+            os.close(descriptor)
+        broker.received_fds.clear()
+        assert peer.recv(1) == b""
+
+    broker = _start_broker(endpoint, identity, pidfd, action)
+    monkeypatch.setattr(signal, "signal", fail_sigterm)
+    try:
+        result = InteractiveTerminalProxy(InteractiveScopeClient.for_test(endpoint)).run(
+            _request(InteractiveTopology.PIPES),
+            stdin_fd=stdin_read,
+            stdout_fd=stdout_fd,
+            stderr_fd=stderr_fd,
+        )
+    finally:
+        os.close(stdin_read)
+        os.close(stdout_fd)
+        os.close(stderr_fd)
+    broker.close()
+    assert signal.getsignal(signal.SIGINT) is original_sigint
+    assert result.terminal is None
+    assert result.diagnostic == "interactive terminal state is unknown"
+
+
+def test_exit_query_transport_loss_returns_unknown_without_closing_caller_streams(
+    endpoint: BrokerSocketEndpoint,
+    launcher_identity: tuple[subprocess.Popen[bytes], int, ProcessEntry],
+) -> None:
+    """A closed PILX socket must not manufacture status or close the caller's output pipe."""
+    _child, pidfd, identity = launcher_identity
+    stdin_read, stdin_write = os.pipe()
+    stdout_read, stdout_write = os.pipe()
+    stderr_fd = os.open(os.devnull, os.O_WRONLY)
+    os.close(stdin_write)
+
+    def action(peer: socket.socket, broker: _Broker, _current: ProcessEntry) -> None:
+        for descriptor in broker.received_fds:
+            os.close(descriptor)
+        broker.received_fds.clear()
+        assert peer.recv(MAX_PACKET_BYTES).startswith(b"PILQ\x01")
+
+    broker = _start_broker(endpoint, identity, pidfd, action)
+    try:
+        result = InteractiveTerminalProxy(InteractiveScopeClient.for_test(endpoint)).run(
+            _request(InteractiveTopology.PIPES),
+            stdin_fd=stdin_read,
+            stdout_fd=stdout_write,
+            stderr_fd=stderr_fd,
+        )
+        os.write(stdout_write, b"caller still owns this")
+    finally:
+        os.close(stdin_read)
+        os.close(stdout_write)
+        os.close(stderr_fd)
+    assert os.read(stdout_read, 64) == b"caller still owns this"
+    os.close(stdout_read)
+    broker.close()
+    assert result.terminal is None
+    assert not result.output_complete
     assert result.client_exit_status == 74
     assert result.diagnostic == "interactive terminal state is unknown"

@@ -95,6 +95,8 @@ def _receive_packet(
             socket.CMSG_SPACE(_RECEIVED_DESCRIPTOR_LIMIT * _DESCRIPTOR_BYTES),
             socket.MSG_CMSG_CLOEXEC,
         )
+    except BlockingIOError:
+        raise
     except OSError as error:
         raise _unknown(label, error) from error
     descriptors, ancillary_valid = _received_descriptors(ancillary)
@@ -213,11 +215,19 @@ class InteractiveScopeSession:
         self._pidfd: int | None = pidfd
         self._prepared = prepared
         self._state = _SessionState.HELD
+        self._exit_query_pending = False
+        self._exit_query_timeout: float | None = None
+        self._terminal_record: InteractiveExitRecord | None = None
 
     @property
     def prepared(self) -> InteractiveLaunchPrepared:
         """Return immutable packet data; it is not evidence that release occurred."""
         return self._prepared
+
+    @property
+    def terminal_record(self) -> InteractiveExitRecord | None:
+        """Return a completed native terminal record without issuing another query."""
+        return self._terminal_record
 
     def _checked_client(self, *, action: str, required_state: _SessionState) -> socket.socket:
         if self._state is not required_state or self._client is None:
@@ -247,6 +257,8 @@ class InteractiveScopeSession:
 
     def query_exit(self) -> InteractiveExitRecord:
         """Return only a native ``PILX`` record bound to this released scope."""
+        if self._exit_query_pending:
+            raise InteractiveScopeProtocolError("interactive scope exit query is already pending")
         client = self._checked_client(action="exit query", required_state=_SessionState.RELEASED)
         try:
             _send_packet(
@@ -255,13 +267,87 @@ class InteractiveScopeSession:
                 label="exit query",
             )
             packet = _receive_control_reply(client, label="exit")
-            return decode_interactive_exit(packet, expected=self._prepared)
+            result = decode_interactive_exit(packet, expected=self._prepared)
         except InteractiveScopeRefusal:
             self.close()
             raise
         except InteractiveScopeProtocolError as error:
             self.close()
             raise _unknown("exit", error) from error
+        self._terminal_record = result
+        return result
+
+    @property
+    def exit_query_fileno(self) -> int:
+        """Return the owned socket descriptor only while an exit reply is pending."""
+        if not self._exit_query_pending:
+            raise InteractiveScopeProtocolError("interactive scope exit query is not pending")
+        client = self._checked_client(action="exit query", required_state=_SessionState.RELEASED)
+        return client.fileno()
+
+    def begin_exit_query(self) -> None:
+        """Send one ``PILQ`` and make the owned socket nonblocking for polling."""
+        if self._exit_query_pending:
+            raise InteractiveScopeProtocolError("interactive scope exit query is already pending")
+        client = self._checked_client(action="exit query", required_state=_SessionState.RELEASED)
+        try:
+            _send_packet(
+                client,
+                encode_interactive_exit_query(self._prepared),
+                label="exit query",
+            )
+            timeout = client.gettimeout()
+            client.setblocking(False)
+        except InteractiveScopeProtocolError:
+            self.close()
+            raise
+        except OSError as error:
+            self.close()
+            raise _unknown("exit", error) from error
+        self._exit_query_timeout = timeout
+        self._exit_query_pending = True
+
+    def _restore_exit_query_timeout(self) -> None:
+        timeout = self._exit_query_timeout
+        self._exit_query_pending = False
+        self._exit_query_timeout = None
+        client = self._checked_client(action="exit query", required_state=_SessionState.RELEASED)
+        try:
+            client.settimeout(timeout)
+        except OSError as error:
+            self.close()
+            raise _unknown("exit", error) from error
+
+    def poll_exit_query(self) -> InteractiveExitRecord | None:
+        """Consume at most one pending native reply without blocking the relay."""
+        if not self._exit_query_pending:
+            raise InteractiveScopeProtocolError("interactive scope exit query is not pending")
+        client = self._checked_client(action="exit query", required_state=_SessionState.RELEASED)
+        try:
+            packet = _receive_control_reply(client, label="exit")
+        except BlockingIOError:
+            return None
+        except InteractiveScopeRefusal:
+            self._restore_exit_query_timeout()
+            self.close()
+            raise
+        except InteractiveScopeProtocolError as error:
+            self._restore_exit_query_timeout()
+            self.close()
+            raise _unknown("exit", error) from error
+        try:
+            result = decode_interactive_exit(packet, expected=self._prepared)
+        except InteractiveScopeRefusal:
+            self._restore_exit_query_timeout()
+            self.close()
+            raise
+        except InteractiveScopeProtocolError as error:
+            self._restore_exit_query_timeout()
+            self.close()
+            raise _unknown("exit", error) from error
+        self._restore_exit_query_timeout()
+        self._terminal_record = result
+        return result
 
     def close(self) -> None:
         """Close only the locally owned socket and pidfd; borrowed stdio stays open."""

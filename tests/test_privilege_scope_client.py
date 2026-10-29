@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import os
+import select
 import socket
 import struct
 import subprocess
 import threading
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Final
@@ -503,6 +505,64 @@ def test_close_is_idempotent_and_never_closes_borrowed_stdio(
         session.close()
         assert os.fstat(slave)
         assert closed.wait(1.0)
+    finally:
+        os.close(master)
+        os.close(slave)
+    server.stop()
+
+
+def test_pending_exit_query_is_nonblocking_and_restores_the_socket_timeout(
+    endpoint: BrokerSocketEndpoint,
+    child_identity: tuple[subprocess.Popen[bytes], int, ProcessEntry],
+) -> None:
+    """A delayed PILX must not stall the descriptor relay behind the client socket."""
+    _child, pidfd, identity = child_identity
+    query_seen = threading.Event()
+    send_reply = threading.Event()
+
+    def action(peer: socket.socket, _server: _Server) -> None:
+        peer.sendmsg(
+            [_prepared(identity)],
+            [(socket.SOL_SOCKET, socket.SCM_RIGHTS, struct.pack("i", pidfd))],
+        )
+        assert peer.recv(MAX_PACKET_BYTES)
+        peer.sendall(_release(identity))
+        assert peer.recv(MAX_PACKET_BYTES) == encode_interactive_exit_query(session.prepared)
+        query_seen.set()
+        assert send_reply.wait(1.0)
+        peer.sendall(_exit(identity, 1, 42))
+        assert peer.recv(MAX_PACKET_BYTES) == encode_interactive_exit_query(session.prepared)
+        time.sleep(0.02)
+        peer.sendall(_exit(identity, 1, 7))
+
+    server = _serve(endpoint, action)
+    master, slave = os.openpty()
+    try:
+        session = InteractiveScopeClient.for_test(endpoint).prepare(
+            _request(), stdio_fds=(slave,)
+        )
+        session.release()
+        session.begin_exit_query()
+        assert query_seen.wait(1.0)
+        with pytest.raises(InteractiveScopeProtocolError, match="already pending"):
+            session.query_exit()
+        started = time.monotonic()
+        assert session.poll_exit_query() is None
+        assert time.monotonic() - started < 0.1
+        assert session.exit_query_fileno >= 0
+        send_reply.set()
+        poller = select.poll()
+        poller.register(session.exit_query_fileno, select.POLLIN)
+        assert poller.poll(1_000)
+        result = session.poll_exit_query()
+        assert result is not None
+        assert result.kind is InteractiveExitKind.EXITED
+        assert result.code == 42
+        started = time.monotonic()
+        blocking_result = session.query_exit()
+        assert time.monotonic() - started >= 0.02
+        assert blocking_result.code == 7
+        session.close()
     finally:
         os.close(master)
         os.close(slave)

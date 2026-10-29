@@ -12,6 +12,7 @@ import fcntl
 import os
 import select
 import signal
+import stat
 import termios
 import threading
 import time
@@ -19,17 +20,14 @@ import tty
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Final, final
 
-from privilege_scope_client import (
-    InteractiveScopeClient,
-    InteractiveScopeProtocolError,
-    InteractiveScopeSession,
-)
+from privilege_scope_client import InteractiveScopeProtocolError
 from privilege_scope_launch import InteractiveExitKind, InteractiveTopology
 
 if TYPE_CHECKING:
     from collections.abc import Callable
     from types import FrameType
 
+    from privilege_scope_client import InteractiveScopeClient, InteractiveScopeSession
     from privilege_scope_launch import InteractiveExitRecord, InteractiveLaunchRequest
 
 _BUFFER_LIMIT: Final = 65_536
@@ -37,6 +35,7 @@ _QUERY_INTERVAL_SECONDS: Final = 0.05
 _DRAIN_GRACE_SECONDS: Final = 0.5
 _UNKNOWN_STATUS: Final = 74
 _POLL_MILLISECONDS: Final = 25
+_WRITE_CHUNK_BYTES: Final = 16_384
 
 
 @dataclass(frozen=True, slots=True)
@@ -70,6 +69,19 @@ def _close(descriptor: int | None) -> None:
 def _set_nonblocking(descriptor: int) -> None:
     flags = fcntl.fcntl(descriptor, fcntl.F_GETFL)
     fcntl.fcntl(descriptor, fcntl.F_SETFL, flags | os.O_NONBLOCK)
+
+
+def _nonblocking_sink(descriptor: int, owned: list[int]) -> int:
+    """Reopen pipe and terminal sinks without changing caller open-file flags."""
+    details = os.fstat(descriptor)
+    if not (stat.S_ISFIFO(details.st_mode) or stat.S_ISCHR(details.st_mode)):
+        return descriptor
+    access = fcntl.fcntl(descriptor, fcntl.F_GETFL) & os.O_ACCMODE
+    reopened = os.open(
+        f"/proc/self/fd/{descriptor}", access | os.O_NONBLOCK | os.O_CLOEXEC
+    )
+    owned.append(reopened)
+    return reopened
 
 
 def _copy_window_size(source: int, destination: int) -> None:
@@ -192,7 +204,7 @@ class InteractiveTerminalProxy:
             )
         except KeyboardInterrupt:
             return _result(
-                None,
+                None if session is None else session.terminal_record,
                 output_complete=False,
                 diagnostic="interactive terminal relay interrupted",
             )
@@ -239,33 +251,45 @@ class InteractiveTerminalProxy:
         stdout_fd: int,
         stderr_fd: int,
     ) -> tuple[tuple[int, ...], list[_RelayStream], int, list[int]]:
-        if request.topology is InteractiveTopology.PTY:
-            master, slave = os.openpty()
-            _set_nonblocking(master)
+        fresh: list[int] = []
+        try:
+            if request.topology is InteractiveTopology.PTY:
+                master, slave = os.openpty()
+                fresh.extend((master, slave))
+                _set_nonblocking(master)
+                sink = _nonblocking_sink(stdout_fd, fresh)
+                return (
+                    (slave,),
+                    [_RelayStream(master, sink, bytearray())],
+                    master,
+                    fresh,
+                )
+            if request.topology is not InteractiveTopology.PIPES:
+                raise InteractiveScopeProtocolError("interactive terminal topology is unsupported")
+            child_stdin, proxy_stdin = os.pipe2(os.O_CLOEXEC)
+            fresh.extend((child_stdin, proxy_stdin))
+            proxy_stdout, child_stdout = os.pipe2(os.O_CLOEXEC)
+            fresh.extend((proxy_stdout, child_stdout))
+            proxy_stderr, child_stderr = os.pipe2(os.O_CLOEXEC)
+            fresh.extend((proxy_stderr, child_stderr))
+            _set_nonblocking(proxy_stdin)
+            _set_nonblocking(proxy_stdout)
+            _set_nonblocking(proxy_stderr)
+            stdout_sink = _nonblocking_sink(stdout_fd, fresh)
+            stderr_sink = _nonblocking_sink(stderr_fd, fresh)
+            streams = [
+                _RelayStream(proxy_stdout, stdout_sink, bytearray()),
+                _RelayStream(proxy_stderr, stderr_sink, bytearray()),
+            ]
             return (
-                (slave,),
-                [_RelayStream(master, stdout_fd, bytearray())],
-                master,
-                [master, slave],
+                (child_stdin, child_stdout, child_stderr),
+                streams,
+                proxy_stdin,
+                fresh,
             )
-        if request.topology is not InteractiveTopology.PIPES:
-            raise InteractiveScopeProtocolError("interactive terminal topology is unsupported")
-        child_stdin, proxy_stdin = os.pipe2(os.O_CLOEXEC)
-        proxy_stdout, child_stdout = os.pipe2(os.O_CLOEXEC)
-        proxy_stderr, child_stderr = os.pipe2(os.O_CLOEXEC)
-        _set_nonblocking(proxy_stdin)
-        _set_nonblocking(proxy_stdout)
-        _set_nonblocking(proxy_stderr)
-        streams = [
-            _RelayStream(proxy_stdout, stdout_fd, bytearray()),
-            _RelayStream(proxy_stderr, stderr_fd, bytearray()),
-        ]
-        return (
-            (child_stdin, child_stdout, child_stderr),
-            streams,
-            proxy_stdin,
-            [child_stdin, proxy_stdin, proxy_stdout, child_stdout, proxy_stderr, child_stderr],
-        )
+        except BaseException:
+            self._close_many(fresh)
+            raise
 
     def _install_handlers(
         self,
@@ -287,8 +311,17 @@ class InteractiveTerminalProxy:
             if terminal_fd is not None:
                 _copy_window_size(stdin_fd, terminal_fd)
 
-        for watched, handler in ((signal.SIGINT, interrupt), (signal.SIGTERM, interrupt), (signal.SIGWINCH, resize)):
-            previous.append((watched, signal.signal(watched, handler)))
+        try:
+            for watched, handler in (
+                (signal.SIGINT, interrupt),
+                (signal.SIGTERM, interrupt),
+                (signal.SIGWINCH, resize),
+            ):
+                previous.append((watched, signal.signal(watched, handler)))
+        except BaseException:
+            for watched, handler in reversed(previous):
+                signal.signal(watched, handler)
+            raise
 
         def restore() -> None:
             for watched, handler in reversed(previous):
@@ -312,22 +345,22 @@ class InteractiveTerminalProxy:
         terminal: InteractiveExitRecord | None = None
         output_complete = True
         drain_until: float | None = None
+        query_pending = False
         # Give the fresh descriptors one poll turn before a socket query can block.
         next_query = self._clock() + _QUERY_INTERVAL_SECONDS
         while True:
             now = self._clock()
-            if terminal is None and now >= next_query:
+            if terminal is None and not query_pending and now >= next_query:
                 try:
-                    terminal = session.query_exit()
+                    session.begin_exit_query()
                 except InteractiveScopeProtocolError:
                     return _result(
                         None,
                         output_complete=False,
                         diagnostic="interactive terminal state is unknown",
                     )
+                query_pending = True
                 next_query = now + _QUERY_INTERVAL_SECONDS
-                if _is_terminal(terminal):
-                    drain_until = now + _DRAIN_GRACE_SECONDS
             if terminal is None and now >= deadline:
                 return _result(
                     None,
@@ -361,15 +394,46 @@ class InteractiveTerminalProxy:
                     poller.register(stream.sink, select.POLLOUT | select.POLLERR | select.POLLHUP)
             if input_target_open and stdin_buffer:
                 poller.register(input_target, select.POLLOUT | select.POLLERR | select.POLLHUP)
+            if query_pending:
+                poller.register(session.exit_query_fileno, select.POLLIN | select.POLLERR | select.POLLHUP)
 
-            for descriptor, events in poller.poll(_POLL_MILLISECONDS):
+            try:
+                ready_events = poller.poll(_POLL_MILLISECONDS)
+            except KeyboardInterrupt:
+                return _result(
+                    terminal,
+                    output_complete=False,
+                    diagnostic="interactive terminal relay interrupted",
+                )
+            for descriptor, events in ready_events:
+                if query_pending and descriptor == session.exit_query_fileno:
+                    try:
+                        result = session.poll_exit_query()
+                    except InteractiveScopeProtocolError:
+                        return _result(
+                            terminal,
+                            output_complete=False,
+                            diagnostic="interactive terminal state is unknown",
+                        )
+                    if result is not None:
+                        terminal = result
+                        query_pending = False
+                        if _is_terminal(terminal):
+                            drain_until = self._clock() + _DRAIN_GRACE_SECONDS
                 if descriptor == stdin_fd:
-                    data, stdin_open = self._read_input(stdin_fd, stdin_open)
+                    data, stdin_open = self._read_input(
+                        stdin_fd,
+                        stdin_open,
+                        maximum=_BUFFER_LIMIT - len(stdin_buffer),
+                    )
                     if data:
                         stdin_buffer.extend(data)
                 for stream in streams:
                     if descriptor == stream.source:
-                        data, stream.source_open = self._read_output(stream)
+                        data, stream.source_open = self._read_output(
+                            stream,
+                            maximum=_BUFFER_LIMIT - len(stream.buffer),
+                        )
                         if data:
                             stream.buffer.extend(data)
                     if descriptor == stream.sink and stream.buffer:
@@ -384,20 +448,24 @@ class InteractiveTerminalProxy:
             if not stdin_open and not stdin_buffer and close_input_on_eof and input_target_open:
                 _close(input_target)
                 input_target_open = False
-            if any(len(stream.buffer) >= _BUFFER_LIMIT for stream in streams):
+            if any(len(stream.buffer) > _BUFFER_LIMIT for stream in streams):
                 for stream in streams:
-                    if len(stream.buffer) >= _BUFFER_LIMIT:
+                    if len(stream.buffer) > _BUFFER_LIMIT:
                         stream.buffer.clear()
                         stream.source_open = False
                         output_complete = False
-            if len(stdin_buffer) >= _BUFFER_LIMIT:
+            if len(stdin_buffer) > _BUFFER_LIMIT:
                 stdin_buffer.clear()
                 stdin_open = False
 
     @staticmethod
-    def _read_input(descriptor: int, is_open: bool) -> tuple[bytes, bool]:
+    def _read_input(
+        descriptor: int, is_open: bool, *, maximum: int
+    ) -> tuple[bytes, bool]:
+        if maximum <= 0:
+            return b"", is_open
         try:
-            data = os.read(descriptor, 16_384)
+            data = os.read(descriptor, min(_WRITE_CHUNK_BYTES, maximum))
         except BlockingIOError:
             return b"", is_open
         except OSError:
@@ -405,9 +473,11 @@ class InteractiveTerminalProxy:
         return data, bool(data)
 
     @staticmethod
-    def _read_output(stream: _RelayStream) -> tuple[bytes, bool]:
+    def _read_output(stream: _RelayStream, *, maximum: int) -> tuple[bytes, bool]:
+        if maximum <= 0:
+            return b"", stream.source_open
         try:
-            data = os.read(stream.source, 16_384)
+            data = os.read(stream.source, min(_WRITE_CHUNK_BYTES, maximum))
         except BlockingIOError:
             return b"", stream.source_open
         except OSError as error:
@@ -417,7 +487,7 @@ class InteractiveTerminalProxy:
     @staticmethod
     def _write_stream(stream: _RelayStream) -> bool:
         try:
-            written = os.write(stream.sink, stream.buffer)
+            written = os.write(stream.sink, stream.buffer[:_WRITE_CHUNK_BYTES])
         except BlockingIOError:
             return True
         except OSError:
