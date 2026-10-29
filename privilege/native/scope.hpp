@@ -2,15 +2,18 @@
 
 #include "types.hpp"
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <span>
+#include <string>
 #include <utility>
 #include <vector>
 
 namespace omarchy::privilege {
 
+class Broker;
 class BrokerStatusServer;
 
 class ReceivedFd final {
@@ -88,6 +91,133 @@ class BrokerListenerWitness final {
 // The broker validates the descriptors before it forks the scoped child; this function neither
 // takes ownership nor changes descriptor state.
 [[nodiscard]] auto validate_relay_stdio(std::span<const ReceivedFd> descriptors) -> Result<void>;
+
+enum class InteractiveStdioTopology : std::uint8_t {
+    pty,
+    pipes,
+};
+
+struct InteractiveLaunchRequest final {
+    InteractiveStdioTopology topology;
+    Argv argv;
+    std::string working_directory;
+    std::vector<std::string> environment;
+};
+
+// These validators are pure schema checks. The broker factory separately authenticates the peer,
+// applies the root-owned command policy, and proves that a PTY was freshly allocated for its proxy.
+[[nodiscard]] auto validate_interactive_stdio(InteractiveStdioTopology topology,
+                                              std::span<const ReceivedFd> descriptors)
+    -> Result<void>;
+[[nodiscard]] auto validate_interactive_argv(const Argv &argv) -> Result<void>;
+[[nodiscard]] auto validate_interactive_environment(const std::vector<std::string> &environment)
+    -> Result<void>;
+
+class RootInteractiveLaunchContext final {
+  public:
+    RootInteractiveLaunchContext(const RootInteractiveLaunchContext &) = delete;
+    auto operator=(const RootInteractiveLaunchContext &) -> RootInteractiveLaunchContext & = delete;
+    RootInteractiveLaunchContext(RootInteractiveLaunchContext &&) = delete;
+    auto operator=(RootInteractiveLaunchContext &&) -> RootInteractiveLaunchContext & = delete;
+    ~RootInteractiveLaunchContext() = default;
+
+  private:
+    RootInteractiveLaunchContext() = default;
+
+    friend class Broker;
+};
+
+class RootValidatedInteractiveLaunch final {
+  public:
+    RootValidatedInteractiveLaunch(const RootValidatedInteractiveLaunch &) = delete;
+    auto operator=(const RootValidatedInteractiveLaunch &)
+        -> RootValidatedInteractiveLaunch & = delete;
+    RootValidatedInteractiveLaunch(RootValidatedInteractiveLaunch &&) noexcept;
+    auto operator=(RootValidatedInteractiveLaunch &&) noexcept -> RootValidatedInteractiveLaunch &;
+    ~RootValidatedInteractiveLaunch();
+
+  private:
+    RootValidatedInteractiveLaunch() = default;
+
+    InteractiveStdioTopology topology_{};
+    std::vector<ReceivedFd> stdio_;
+    Argv argv_;
+    std::string working_directory_;
+    std::vector<std::string> environment_;
+    RouteId route_id_;
+    std::chrono::nanoseconds original_deadline_{};
+    std::string broker_instance_;
+    ProfileId profile_;
+    std::uint64_t profile_epoch_{};
+    PolicyGeneration policy_generation_{};
+
+    friend class Broker;
+    friend auto launch_interactive_scope(RootValidatedInteractiveLaunch launch)
+        -> Result<class PendingInteractiveScopeLaunch>;
+};
+
+class RootInteractiveLaunchAcknowledgement final {
+  public:
+    RootInteractiveLaunchAcknowledgement(const RootInteractiveLaunchAcknowledgement &) = delete;
+    auto operator=(const RootInteractiveLaunchAcknowledgement &)
+        -> RootInteractiveLaunchAcknowledgement & = delete;
+    RootInteractiveLaunchAcknowledgement(RootInteractiveLaunchAcknowledgement &&) noexcept;
+    auto operator=(RootInteractiveLaunchAcknowledgement &&) noexcept
+        -> RootInteractiveLaunchAcknowledgement &;
+    ~RootInteractiveLaunchAcknowledgement();
+
+  private:
+    RootInteractiveLaunchAcknowledgement() = default;
+
+    RequestId scope_id_;
+    Nonce acknowledgement_nonce_;
+    ProcessIdentity launcher_;
+    RouteId route_id_;
+    std::string broker_instance_;
+    bool unused_{true};
+
+    friend class BrokerStatusServer;
+    friend class PendingInteractiveScopeLaunch;
+};
+
+class PendingInteractiveScopeLaunch final {
+  public:
+    PendingInteractiveScopeLaunch(const PendingInteractiveScopeLaunch &) = delete;
+    auto operator=(const PendingInteractiveScopeLaunch &)
+        -> PendingInteractiveScopeLaunch & = delete;
+    PendingInteractiveScopeLaunch(PendingInteractiveScopeLaunch &&) noexcept;
+    auto operator=(PendingInteractiveScopeLaunch &&) -> PendingInteractiveScopeLaunch & = delete;
+    ~PendingInteractiveScopeLaunch();
+
+    [[nodiscard]] auto release(RootInteractiveLaunchAcknowledgement acknowledgement)
+        -> Result<void>;
+    [[nodiscard]] auto cancel() -> Result<void>;
+    [[nodiscard]] auto scope() const noexcept -> const Scope &;
+    [[nodiscard]] auto launcher_pidfd() const noexcept -> int;
+
+  private:
+    PendingInteractiveScopeLaunch(Scope scope, ReceivedFd launcher_pidfd, ReceivedFd release_gate,
+                                  RouteId route_id, std::chrono::nanoseconds original_deadline,
+                                  std::string broker_instance, ProfileId profile,
+                                  std::uint64_t profile_epoch,
+                                  PolicyGeneration policy_generation) noexcept;
+
+    Scope scope_;
+    ReceivedFd launcher_pidfd_;
+    ReceivedFd release_gate_;
+    RouteId route_id_;
+    std::chrono::nanoseconds original_deadline_{};
+    std::string broker_instance_;
+    ProfileId profile_;
+    std::uint64_t profile_epoch_{};
+    PolicyGeneration policy_generation_{};
+    bool pending_{true};
+
+    auto cancel_unchecked() noexcept -> void;
+
+    friend auto launch_interactive_scope(RootValidatedInteractiveLaunch launch)
+        -> Result<PendingInteractiveScopeLaunch>;
+};
 
 // Only a root-created PendingScopedRelayLaunch can mint this move-only proof. It retains the
 // exact scope, child pidfd and stream endpoints captured before that child was released.
@@ -187,6 +317,8 @@ struct ScopeClassification final {
 launch_scoped_relay(const Route &route, std::vector<ReceivedFd> descriptors,
                     std::optional<std::chrono::nanoseconds> deadline = std::nullopt)
     -> Result<PendingScopedRelayLaunch>;
+[[nodiscard]] auto launch_interactive_scope(RootValidatedInteractiveLaunch launch)
+    -> Result<PendingInteractiveScopeLaunch>;
 [[nodiscard]] auto verify_scope(const Scope &scope) -> Result<void>;
 [[nodiscard]] auto classify_caller(const KernelPeer &peer) -> Result<ScopeClassification>;
 [[nodiscard]] auto close_scope(const RequestId &id) -> Result<void>;

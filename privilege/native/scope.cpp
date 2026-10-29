@@ -3,8 +3,10 @@
 
 #include <algorithm>
 #include <array>
+#include <asm-generic/ioctls.h>
 #include <asm-generic/socket.h>
 #include <bits/types/struct_iovec.h>
+#include <cctype>
 #include <cerrno>
 #include <charconv>
 #include <chrono>
@@ -26,6 +28,7 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <sys/ioctl.h>
 #include <sys/poll.h>
 #include <sys/prctl.h>
 #include <sys/random.h>
@@ -52,6 +55,8 @@ constexpr std::string_view mode_path{"/var/lib/omarchy-privilege/mode"};
 constexpr std::string_view broker_path{"/run/omarchy-privilege-broker/broker.sock"};
 constexpr std::string_view scoped_relay_path{
     "/usr/libexec/omarchy-privilege/privilege-scoped-relay"};
+constexpr int linux_sigkill{9};
+constexpr std::size_t maximum_scope_record_bytes{512U};
 
 class Descriptor final {
   public:
@@ -112,6 +117,10 @@ struct ScopeRecord final {
     std::chrono::nanoseconds deadline{};
     std::string boot_identity;
     std::string broker_instance;
+    ProfileId profile;
+    std::uint64_t profile_epoch{};
+    PolicyGeneration policy_generation{};
+    bool interactive{};
     ScopeState state{ScopeState::active};
 };
 
@@ -205,6 +214,24 @@ template <typename Id>
         }
         result.value[index] = static_cast<std::byte>((static_cast<unsigned int>(*high) << 4U) |
                                                      static_cast<unsigned int>(*low));
+    }
+    return result;
+}
+
+[[nodiscard]] auto parse_bytes(const std::string_view value) -> std::optional<Bytes> {
+    if (value.empty() || value.size() % 2U != 0U || value.size() > Limits::maximum_frame_bytes) {
+        return std::nullopt;
+    }
+    Bytes result;
+    result.reserve(value.size() / 2U);
+    for (std::size_t index{}; index < value.size(); index += 2U) {
+        const auto high = nibble(value[index]);
+        const auto low = nibble(value[index + 1U]);
+        if (!high.has_value() || !low.has_value()) {
+            return std::nullopt;
+        }
+        result.push_back(static_cast<std::byte>((static_cast<unsigned int>(*high) << 4U) |
+                                                static_cast<unsigned int>(*low)));
     }
     return result;
 }
@@ -478,26 +505,32 @@ template <typename Id>
 [[nodiscard]] auto scope_name(const RequestId &id) -> std::string { return "s-" + hex(id); }
 
 [[nodiscard]] auto serialize(const ScopeRecord &record) -> std::string {
-    return "OAPR-S1\n" + hex(record.request) + '\n' + hex(record.route) + '\n' +
-           std::to_string(record.cgroup) + '\n' + std::to_string(record.owner.uid) + '\n' +
-           std::to_string(record.owner.pid) + '\n' + std::to_string(record.owner.start_identity) +
-           '\n' + std::to_string(record.deadline.count()) + '\n' + record.boot_identity + '\n' +
-           record.broker_instance + '\n' + std::to_string(record.launcher.uid) + '\n' +
-           std::to_string(record.launcher.pid) + '\n' +
-           std::to_string(record.launcher.start_identity) + '\n' +
-           std::to_string(record.state == ScopeState::closed ? 2 : 1) + '\n';
+    const std::string common =
+        hex(record.request) + '\n' + hex(record.route) + '\n' + std::to_string(record.cgroup) +
+        '\n' + std::to_string(record.owner.uid) + '\n' + std::to_string(record.owner.pid) + '\n' +
+        std::to_string(record.owner.start_identity) + '\n' +
+        std::to_string(record.deadline.count()) + '\n' + record.boot_identity + '\n' +
+        record.broker_instance + '\n' + std::to_string(record.launcher.uid) + '\n' +
+        std::to_string(record.launcher.pid) + '\n' +
+        std::to_string(record.launcher.start_identity) + '\n' +
+        std::to_string(record.state == ScopeState::closed ? 2 : 1) + '\n';
+    if (!record.interactive) {
+        return "OAPR-S1\n" + common;
+    }
+    return "OAPR-S2\n" + common + "1\n" + hex(record.profile) + '\n' +
+           std::to_string(record.profile_epoch) + '\n' + std::to_string(record.policy_generation) +
+           '\n';
 }
 
 [[nodiscard]] auto parse_record(const std::string &data) -> std::optional<ScopeRecord> {
     std::istringstream input{data};
-    std::array<std::string, 14> lines{};
-    for (auto &line : lines) {
-        if (!std::getline(input, line)) {
-            return std::nullopt;
-        }
+    std::vector<std::string> lines;
+    for (std::string line; std::getline(input, line);) {
+        lines.push_back(std::move(line));
     }
-    std::string extra;
-    if (std::getline(input, extra) || lines[0] != "OAPR-S1") {
+    const bool interactive = !lines.empty() && lines.front() == "OAPR-S2";
+    if ((interactive && lines.size() != 18U) || (!interactive && lines.size() != 14U) ||
+        (!interactive && (lines.empty() || lines.front() != "OAPR-S1"))) {
         return std::nullopt;
     }
     auto request = parse_id<RequestId>(lines[1]);
@@ -520,6 +553,21 @@ template <typename Id>
         (*state != 1U && *state != 2U)) {
         return std::nullopt;
     }
+    ProfileId profile;
+    std::uint64_t profile_epoch{};
+    PolicyGeneration policy_generation{};
+    if (interactive) {
+        auto parsed_profile = parse_bytes(lines[15]);
+        auto parsed_epoch = numeric(lines[16]);
+        auto parsed_generation = numeric(lines[17]);
+        if (lines[14] != "1" || !parsed_profile.has_value() || !parsed_epoch.has_value() ||
+            !parsed_generation.has_value()) {
+            return std::nullopt;
+        }
+        profile.value = std::move(*parsed_profile);
+        profile_epoch = *parsed_epoch;
+        policy_generation = *parsed_generation;
+    }
     return ScopeRecord{
         .request = *request,
         .route = *route,
@@ -539,12 +587,17 @@ template <typename Id>
         .deadline = std::chrono::nanoseconds{static_cast<std::int64_t>(*deadline)},
         .boot_identity = lines[8],
         .broker_instance = lines[9],
+        .profile = std::move(profile),
+        .profile_epoch = profile_epoch,
+        .policy_generation = policy_generation,
+        .interactive = interactive,
         .state = *state == 1U ? ScopeState::active : ScopeState::closed,
     };
 }
 
 [[nodiscard]] auto read_scope(const RequestId &id) -> Result<ScopeRecord> {
-    auto data = root_file(std::filesystem::path{scope_path} / scope_name(id), 384U);
+    auto data =
+        root_file(std::filesystem::path{scope_path} / scope_name(id), maximum_scope_record_bytes);
     if (!data.has_value()) {
         return std::unexpected{Error::denied};
     }
@@ -653,8 +706,7 @@ template <typename Id>
 }
 
 auto terminate_process(const ProcessId pid) -> void {
-    constexpr int terminate_signal{9};
-    (void)::syscall(SYS_kill, pid, terminate_signal);
+    (void)::syscall(SYS_kill, pid, linux_sigkill);
 }
 
 [[nodiscard]] auto wait_for_child_exit(const ProcessId pid) -> bool {
@@ -804,6 +856,113 @@ enum class RelayDescriptorDirection {
     output,
 };
 
+enum class InteractiveDescriptorDirection {
+    input,
+    output,
+};
+
+constexpr std::size_t maximum_interactive_environment_entries{64U};
+constexpr std::size_t maximum_interactive_environment_bytes{16'384U};
+constexpr std::size_t maximum_interactive_profile_bytes{64U};
+constexpr std::size_t maximum_interactive_path_bytes{4'096U};
+constexpr std::string_view interactive_path{"/home/ntw/.local/bin:/usr/bin:/bin"};
+
+[[nodiscard]] auto same_file(const struct stat &left, const struct stat &right) noexcept -> bool {
+    return left.st_dev == right.st_dev && left.st_ino == right.st_ino;
+}
+
+[[nodiscard]] auto valid_interactive_pipe_descriptor(const int descriptor,
+                                                     const InteractiveDescriptorDirection direction,
+                                                     struct stat &metadata) noexcept -> bool {
+    if (descriptor < 0 || ::isatty(descriptor) != 0 || ::fstat(descriptor, &metadata) != 0) {
+        return false;
+    }
+    const int status_flags = ::fcntl(descriptor, F_GETFL);
+    if (status_flags < 0) {
+        return false;
+    }
+    const auto raw_flags = static_cast<unsigned int>(status_flags);
+    if ((raw_flags & static_cast<unsigned int>(O_PATH)) != 0U) {
+        return false;
+    }
+    const auto access = raw_flags & static_cast<unsigned int>(O_ACCMODE);
+    const auto expected = direction == InteractiveDescriptorDirection::input
+                              ? static_cast<unsigned int>(O_RDONLY)
+                              : static_cast<unsigned int>(O_WRONLY);
+    if (S_ISFIFO(metadata.st_mode)) {
+        return access == expected;
+    }
+    if (!S_ISSOCK(metadata.st_mode) || access != static_cast<unsigned int>(O_RDWR)) {
+        return false;
+    }
+    int socket_type{};
+    socklen_t type_length{sizeof(socket_type)};
+    sockaddr_storage peer{};
+    socklen_t peer_length{sizeof(peer)};
+    // INVARIANT: sockaddr_storage begins with sockaddr fields and is large enough for peer.
+    auto *const peer_address = reinterpret_cast<sockaddr *>(&peer);
+    return ::getsockopt(descriptor, SOL_SOCKET, SO_TYPE, &socket_type, &type_length) == 0 &&
+           type_length == sizeof(socket_type) && socket_type == SOCK_STREAM &&
+           ::getpeername(descriptor, peer_address, &peer_length) == 0;
+}
+
+[[nodiscard]] auto valid_interactive_pty_descriptor(const int descriptor,
+                                                    struct stat &metadata) noexcept -> bool {
+    if (descriptor < 0 || ::isatty(descriptor) == 0 || ::fstat(descriptor, &metadata) != 0) {
+        return false;
+    }
+    const int status_flags = ::fcntl(descriptor, F_GETFL);
+    if (status_flags < 0) {
+        return false;
+    }
+    const auto raw_flags = static_cast<unsigned int>(status_flags);
+    int pty_number{};
+    return (raw_flags & static_cast<unsigned int>(O_PATH)) == 0U &&
+           (raw_flags & static_cast<unsigned int>(O_ACCMODE)) ==
+               static_cast<unsigned int>(O_RDWR) &&
+           ::ioctl(descriptor, TIOCGPTN, &pty_number) != 0;
+}
+
+[[nodiscard]] auto valid_interactive_working_directory(const std::string_view working_directory)
+    -> bool {
+    if (working_directory.empty() || working_directory.size() > maximum_interactive_path_bytes ||
+        working_directory.front() != '/' || working_directory.contains('\0')) {
+        return false;
+    }
+    const std::filesystem::path path{working_directory};
+    return path.is_absolute() && path == path.lexically_normal();
+}
+
+[[nodiscard]] auto valid_environment_name(const std::string_view name) -> bool {
+    if (name.empty() ||
+        (std::isalpha(static_cast<unsigned char>(name.front())) == 0 && name.front() != '_')) {
+        return false;
+    }
+    return std::all_of(name.begin() + 1, name.end(), [](const char character) {
+        return std::isalnum(static_cast<unsigned char>(character)) != 0 || character == '_';
+    });
+}
+
+[[nodiscard]] auto allowed_interactive_environment_name(const std::string_view name) -> bool {
+    return name == "HOME" || name == "USER" || name == "LOGNAME" || name == "SHELL" ||
+           name == "TERM" || name == "COLORTERM" || name == "LANG" || name == "TZ" ||
+           name == "PATH" || name.starts_with("LC_");
+}
+
+[[nodiscard]] auto duplicate_interactive_streams(const std::span<const ReceivedFd> descriptors)
+    -> Result<std::vector<ReceivedFd>> {
+    std::vector<ReceivedFd> retained;
+    retained.reserve(descriptors.size());
+    for (const ReceivedFd &descriptor : descriptors) {
+        const int duplicate = ::fcntl(descriptor.get(), F_DUPFD_CLOEXEC, STDERR_FILENO + 1);
+        if (duplicate < 0) {
+            return std::unexpected{Error::unavailable};
+        }
+        retained.emplace_back(duplicate);
+    }
+    return retained;
+}
+
 [[nodiscard]] auto valid_relay_descriptor(const int descriptor,
                                           const RelayDescriptorDirection direction,
                                           struct stat &metadata) noexcept -> bool {
@@ -919,6 +1078,122 @@ enum class RelayDescriptorDirection {
     char *const environment[]{nullptr};
     (void)::execve(executable, arguments, environment);
     _exit(127);
+}
+
+[[noreturn]] auto
+exec_interactive_child(const InteractiveStdioTopology topology, const int gate_read,
+                       const int gate_write, const int ready_read, const int ready_write,
+                       const std::span<const ReceivedFd> stdio, const uid_t uid, const gid_t gid,
+                       const std::vector<gid_t> &groups, const std::string_view working_directory,
+                       const std::vector<char *> &arguments, const std::vector<char *> &environment)
+    -> void {
+    (void)::close(gate_write);
+    (void)::close(ready_read);
+    if (::prctl(PR_SET_PDEATHSIG, linux_sigkill, 0, 0, 0) != 0 ||
+        ::setgroups(groups.size(), groups.data()) != 0 || ::setgid(gid) != 0 ||
+        ::setuid(uid) != 0 || ::getppid() == 1) {
+        _exit(125);
+    }
+    if (topology == InteractiveStdioTopology::pty) {
+        if (::setsid() < 0 || ::ioctl(stdio.front().get(), TIOCSCTTY, 0) != 0 ||
+            ::dup2(stdio.front().get(), STDIN_FILENO) != STDIN_FILENO ||
+            ::dup2(stdio.front().get(), STDOUT_FILENO) != STDOUT_FILENO ||
+            ::dup2(stdio.front().get(), STDERR_FILENO) != STDERR_FILENO) {
+            _exit(125);
+        }
+    } else if (::setpgid(0, 0) != 0 || ::dup2(stdio[0].get(), STDIN_FILENO) != STDIN_FILENO ||
+               ::dup2(stdio[1].get(), STDOUT_FILENO) != STDOUT_FILENO ||
+               ::dup2(stdio[2].get(), STDERR_FILENO) != STDERR_FILENO) {
+        _exit(125);
+    }
+    if (::chdir(std::string{working_directory}.c_str()) != 0) {
+        _exit(125);
+    }
+    const char ready_byte{'Y'};
+    if (::write(ready_write, &ready_byte, 1U) != 1) {
+        _exit(125);
+    }
+    (void)::close(ready_write);
+    char release{};
+    if (::read(gate_read, &release, 1U) != 1 || release != 'R') {
+        _exit(125);
+    }
+    (void)::close(gate_read);
+    // INVARIANT: the validated standard descriptors are the only descriptors the child inherits.
+    if (::syscall(SYS_close_range, 3U, ~0U, 0U) != 0) {
+        _exit(125);
+    }
+    (void)::execve(arguments.front(), arguments.data(), environment.data());
+    _exit(127);
+}
+
+struct InteractiveChildEnrollment final {
+    Scope scope;
+    Descriptor held_pidfd;
+};
+
+[[nodiscard]] auto enroll_interactive_child(
+    const ProcessId child, const int ready_read, const Descriptor &cgroup,
+    const struct stat &cgroup_metadata, const UserId requester_uid, const RequestId &request,
+    const RouteId &route_id, const std::chrono::nanoseconds original_deadline,
+    const std::string &launch_broker_instance, const ProfileId &profile,
+    const std::uint64_t profile_epoch, const PolicyGeneration policy_generation)
+    -> Result<InteractiveChildEnrollment> {
+    char ready_byte{};
+    if (::read(ready_read, &ready_byte, 1U) != 1 || ready_byte != 'Y') {
+        terminate_process(child);
+        (void)::waitpid(child, nullptr, 0);
+        return std::unexpected{Error::unavailable};
+    }
+    auto identity = child_identity(child);
+    Descriptor held_pidfd = pidfd(child);
+    Descriptor const procs{
+        ::openat(cgroup.get(), "cgroup.procs", O_WRONLY | O_CLOEXEC | O_NOFOLLOW)};
+    const std::string pid_text = std::to_string(child);
+    if (!identity.has_value() || identity->uid != requester_uid || held_pidfd.get() < 0 ||
+        procs.get() < 0 ||
+        ::write(procs.get(), pid_text.data(), pid_text.size()) !=
+            static_cast<ssize_t>(pid_text.size())) {
+        terminate_process(child);
+        (void)::waitpid(child, nullptr, 0);
+        return std::unexpected{Error::unavailable};
+    }
+    const auto owner = child_identity(::getpid());
+    const auto boot = boot_identity();
+    if (!owner.has_value() || !boot.has_value() || now() >= original_deadline ||
+        broker_instance() != launch_broker_instance) {
+        terminate_process(child);
+        (void)::waitpid(child, nullptr, 0);
+        return std::unexpected{Error::expired};
+    }
+    Scope const scope{
+        .route_id = route_id,
+        .request_id = request,
+        .launcher = *identity,
+        .cgroup_identity = cgroup_metadata.st_ino,
+        .deadline = original_deadline,
+        .state = ScopeState::active,
+    };
+    ScopeRecord const record{
+        .request = request,
+        .route = route_id,
+        .cgroup = cgroup_metadata.st_ino,
+        .owner = *owner,
+        .launcher = *identity,
+        .deadline = original_deadline,
+        .boot_identity = *boot,
+        .broker_instance = launch_broker_instance,
+        .profile = profile,
+        .profile_epoch = profile_epoch,
+        .policy_generation = policy_generation,
+        .interactive = true,
+    };
+    if (!save_scope(record).has_value()) {
+        terminate_process(child);
+        (void)::waitpid(child, nullptr, 0);
+        return std::unexpected{Error::unavailable};
+    }
+    return InteractiveChildEnrollment{.scope = scope, .held_pidfd = std::move(held_pidfd)};
 }
 
 [[nodiscard]] auto socket_option_enabled(const int socket, const int option) -> bool {
@@ -1124,6 +1399,76 @@ auto validate_relay_stdio(const std::span<const ReceivedFd> descriptors) -> Resu
     return {};
 }
 
+auto validate_interactive_stdio(const InteractiveStdioTopology topology,
+                                const std::span<const ReceivedFd> descriptors) -> Result<void> {
+    if (topology == InteractiveStdioTopology::pty) {
+        struct stat metadata{};
+        if (descriptors.size() != 1U ||
+            !valid_interactive_pty_descriptor(descriptors.front().get(), metadata)) {
+            return std::unexpected{Error::denied};
+        }
+        return {};
+    }
+    if (topology != InteractiveStdioTopology::pipes || descriptors.size() != 3U) {
+        return std::unexpected{Error::denied};
+    }
+    std::array<struct stat, 3> metadata{};
+    if (!valid_interactive_pipe_descriptor(descriptors[0].get(),
+                                           InteractiveDescriptorDirection::input, metadata[0]) ||
+        !valid_interactive_pipe_descriptor(descriptors[1].get(),
+                                           InteractiveDescriptorDirection::output, metadata[1]) ||
+        !valid_interactive_pipe_descriptor(descriptors[2].get(),
+                                           InteractiveDescriptorDirection::output, metadata[2]) ||
+        same_file(metadata[0], metadata[1]) || same_file(metadata[0], metadata[2]) ||
+        same_file(metadata[1], metadata[2])) {
+        return std::unexpected{Error::denied};
+    }
+    return {};
+}
+
+auto validate_interactive_argv(const Argv &argv) -> Result<void> {
+    const auto command = argv_strings(argv);
+    if (!command.has_value() || command->front().size() > maximum_interactive_path_bytes ||
+        command->front().contains("/../") || command->front().ends_with("/..")) {
+        return std::unexpected{Error::invalid_input};
+    }
+    return {};
+}
+
+auto validate_interactive_environment(const std::vector<std::string> &environment) -> Result<void> {
+    if (environment.empty() || environment.size() > maximum_interactive_environment_entries) {
+        return std::unexpected{Error::invalid_input};
+    }
+    std::size_t total{};
+    bool has_path{};
+    for (auto current = environment.begin(); current != environment.end(); ++current) {
+        const std::string &entry = *current;
+        const auto separator = entry.find('=');
+        if (separator == std::string::npos || separator == 0U || entry.contains('\0') ||
+            entry.size() > maximum_interactive_path_bytes ||
+            total > maximum_interactive_environment_bytes - entry.size()) {
+            return std::unexpected{Error::invalid_input};
+        }
+        total += entry.size();
+        const std::string_view name{entry.data(), separator};
+        if (!valid_environment_name(name) || !allowed_interactive_environment_name(name)) {
+            return std::unexpected{Error::denied};
+        }
+        if (name == "PATH") {
+            if (entry.substr(separator + 1U) != interactive_path) {
+                return std::unexpected{Error::denied};
+            }
+            has_path = true;
+        }
+        if (std::any_of(environment.begin(), current, [&name](const std::string &previous) {
+                return previous.substr(0U, previous.find('=')) == name;
+            })) {
+            return std::unexpected{Error::invalid_input};
+        }
+    }
+    return has_path ? Result<void>{} : Result<void>{std::unexpected{Error::invalid_input}};
+}
+
 auto KernelPeer::enable_capture(const int socket) -> Result<void> {
     const int enabled{1};
     if (::setsockopt(socket, SOL_SOCKET, SO_PASSCRED, &enabled, sizeof(enabled)) != 0 ||
@@ -1301,6 +1646,10 @@ auto launch_scope(const Route &route, const Argv &argv,
         .deadline = deadline,
         .boot_identity = *boot,
         .broker_instance = *instance,
+        .profile = ProfileId(),
+        .profile_epoch = 0U,
+        .policy_generation = 0U,
+        .interactive = false,
     };
     if (!save_scope(record).has_value()) {
         terminate_process(child);
@@ -1439,6 +1788,10 @@ auto launch_scoped_relay(const Route &route, std::vector<ReceivedFd> descriptors
         .deadline = deadline,
         .boot_identity = *boot,
         .broker_instance = *instance,
+        .profile = ProfileId(),
+        .profile_epoch = 0U,
+        .policy_generation = 0U,
+        .interactive = false,
     };
     if (!save_scope(record).has_value()) {
         terminate_process(child);
@@ -1466,6 +1819,130 @@ auto launch_scoped_relay(const Route &route, std::vector<ReceivedFd> descriptors
     return PendingScopedRelayLaunch{scope, ReceivedFd{delivered_pidfd.release()},
                                     ReceivedFd{gate_write.release()}, std::move((*retained)[0]),
                                     std::move((*retained)[1])};
+}
+
+auto launch_interactive_scope(RootValidatedInteractiveLaunch launch)
+    -> Result<PendingInteractiveScopeLaunch> {
+    const auto launch_started = now();
+    if (::geteuid() != 0 || !valid_id(launch.route_id_) ||
+        launch.original_deadline_ <= launch_started || launch.broker_instance_.empty() ||
+        launch.profile_.value.empty() ||
+        launch.profile_.value.size() > maximum_interactive_profile_bytes ||
+        !validate_interactive_stdio(launch.topology_, launch.stdio_).has_value() ||
+        !validate_interactive_argv(launch.argv_).has_value() ||
+        !valid_interactive_working_directory(launch.working_directory_) ||
+        !validate_interactive_environment(launch.environment_).has_value() ||
+        broker_instance() != launch.broker_instance_) {
+        return std::unexpected{Error::denied};
+    }
+    auto retained = duplicate_interactive_streams(launch.stdio_);
+    if (!retained.has_value()) {
+        return std::unexpected{retained.error()};
+    }
+    auto command = argv_strings(launch.argv_);
+    if (!command.has_value()) {
+        return std::unexpected{command.error()};
+    }
+    auto cgroups = open_scoped_relay_cgroups();
+    if (!cgroups.has_value()) {
+        return std::unexpected{cgroups.error()};
+    }
+    const auto *const requester = ::getpwnam("ntw");
+    if (requester == nullptr || requester->pw_uid != 1000U) {
+        return std::unexpected{Error::denied};
+    }
+    auto groups = account_groups(*requester);
+    if (!groups.has_value() || !single_threaded()) {
+        return std::unexpected{Error::denied};
+    }
+    RequestId request{};
+    if (::getrandom(request.value.data(), request.value.size(), 0) !=
+        static_cast<ssize_t>(request.value.size())) {
+        return std::unexpected{Error::unavailable};
+    }
+    const std::string name = scope_name(request);
+    if (::mkdirat(cgroups->get(), name.c_str(), 0700) != 0) {
+        return std::unexpected{Error::unavailable};
+    }
+    CreatedCgroup created_cgroup{cgroups->get(), name};
+    Descriptor cgroup{
+        ::openat(cgroups->get(), name.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)};
+    struct stat cgroup_metadata{};
+    if (cgroup.get() < 0 || ::fstat(cgroup.get(), &cgroup_metadata) != 0 ||
+        cgroup_metadata.st_uid != 0 || (cgroup_metadata.st_mode & 0022U) != 0U) {
+        return std::unexpected{Error::denied};
+    }
+    std::array<int, 2> gate{};
+    if (::pipe2(gate.data(), O_CLOEXEC) != 0) {
+        return std::unexpected{Error::unavailable};
+    }
+    Descriptor gate_read{gate[0]};
+    Descriptor gate_write{gate[1]};
+    std::array<int, 2> ready{};
+    if (::pipe2(ready.data(), O_CLOEXEC) != 0) {
+        return std::unexpected{Error::unavailable};
+    }
+    const Descriptor ready_read{ready[0]};
+    Descriptor ready_write{ready[1]};
+    std::vector<char *> arguments;
+    arguments.reserve(command->size() + 1U);
+    for (std::string &argument : *command) {
+        arguments.push_back(argument.data());
+    }
+    arguments.push_back(nullptr);
+    std::vector<char *> environment;
+    environment.reserve(launch.environment_.size() + 1U);
+    for (std::string &entry : launch.environment_) {
+        environment.push_back(entry.data());
+    }
+    environment.push_back(nullptr);
+    const auto child = ::fork();
+    if (child < 0) {
+        return std::unexpected{Error::unavailable};
+    }
+    if (child == 0) {
+        exec_interactive_child(launch.topology_, gate_read.get(), gate_write.get(),
+                               ready_read.get(), ready_write.get(), *retained, requester->pw_uid,
+                               requester->pw_gid, *groups, launch.working_directory_, arguments,
+                               environment);
+    }
+    gate_read.reset();
+    ready_write.reset();
+    auto enrollment = enroll_interactive_child(
+        child, ready_read.get(), cgroup, cgroup_metadata, requester->pw_uid, request,
+        launch.route_id_, launch.original_deadline_, launch.broker_instance_, launch.profile_,
+        launch.profile_epoch_, launch.policy_generation_);
+    if (!enrollment.has_value()) {
+        return std::unexpected{enrollment.error()};
+    }
+    Descriptor delivered_pidfd{
+        ::fcntl(enrollment->held_pidfd.get(), F_DUPFD_CLOEXEC, STDERR_FILENO + 1)};
+    if (delivered_pidfd.get() < 0) {
+        terminate_process(child);
+        (void)::waitpid(child, nullptr, 0);
+        const auto closed = close_scope(request);
+        return std::unexpected{closed.has_value() ? Error::unavailable
+                                                  : Error::unknown_execution_outcome};
+    }
+    {
+        auto &registry = scope_registry();
+        const std::scoped_lock lock{registry.mutex};
+        registry.held.emplace(name, HeldResources{
+                                        .pidfd = std::move(enrollment->held_pidfd),
+                                        .cgroup = std::move(cgroup),
+                                        .launcher = enrollment->scope.launcher,
+                                    });
+    }
+    created_cgroup.publish();
+    return PendingInteractiveScopeLaunch{enrollment->scope,
+                                         ReceivedFd{delivered_pidfd.release()},
+                                         ReceivedFd{gate_write.release()},
+                                         launch.route_id_,
+                                         launch.original_deadline_,
+                                         std::move(launch.broker_instance_),
+                                         std::move(launch.profile_),
+                                         launch.profile_epoch_,
+                                         launch.policy_generation_};
 }
 
 auto verify_scope(const Scope &scope) -> Result<void> {
@@ -1616,6 +2093,116 @@ auto close_scope(const RequestId &id) -> Result<void> {
     const std::scoped_lock lock{registry.mutex};
     registry.held.erase(scope_name(id));
     return {};
+}
+
+RootValidatedInteractiveLaunch::RootValidatedInteractiveLaunch(
+    RootValidatedInteractiveLaunch &&) noexcept = default;
+
+auto RootValidatedInteractiveLaunch::operator=(RootValidatedInteractiveLaunch &&) noexcept
+    -> RootValidatedInteractiveLaunch & = default;
+
+RootValidatedInteractiveLaunch::~RootValidatedInteractiveLaunch() = default;
+
+RootInteractiveLaunchAcknowledgement::RootInteractiveLaunchAcknowledgement(
+    RootInteractiveLaunchAcknowledgement &&other) noexcept
+    : scope_id_{other.scope_id_}, acknowledgement_nonce_{other.acknowledgement_nonce_},
+      launcher_{other.launcher_}, route_id_{other.route_id_},
+      broker_instance_{std::move(other.broker_instance_)},
+      unused_{std::exchange(other.unused_, false)} {}
+
+auto RootInteractiveLaunchAcknowledgement::operator=(
+    RootInteractiveLaunchAcknowledgement &&other) noexcept
+    -> RootInteractiveLaunchAcknowledgement & {
+    if (this != &other) {
+        scope_id_ = other.scope_id_;
+        acknowledgement_nonce_ = other.acknowledgement_nonce_;
+        launcher_ = other.launcher_;
+        route_id_ = other.route_id_;
+        broker_instance_ = std::move(other.broker_instance_);
+        unused_ = std::exchange(other.unused_, false);
+    }
+    return *this;
+}
+
+RootInteractiveLaunchAcknowledgement::~RootInteractiveLaunchAcknowledgement() = default;
+
+PendingInteractiveScopeLaunch::PendingInteractiveScopeLaunch(
+    Scope scope, ReceivedFd launcher_pidfd, ReceivedFd release_gate, RouteId route_id,
+    const std::chrono::nanoseconds original_deadline, std::string broker_instance,
+    ProfileId profile, const std::uint64_t profile_epoch,
+    const PolicyGeneration policy_generation) noexcept
+    : scope_{scope}, launcher_pidfd_{std::move(launcher_pidfd)},
+      release_gate_{std::move(release_gate)}, route_id_{route_id},
+      original_deadline_{original_deadline}, broker_instance_{std::move(broker_instance)},
+      profile_{std::move(profile)}, profile_epoch_{profile_epoch},
+      policy_generation_{policy_generation} {}
+
+PendingInteractiveScopeLaunch::PendingInteractiveScopeLaunch(
+    PendingInteractiveScopeLaunch &&other) noexcept
+    : scope_{other.scope_}, launcher_pidfd_{std::move(other.launcher_pidfd_)},
+      release_gate_{std::move(other.release_gate_)}, route_id_{other.route_id_},
+      original_deadline_{other.original_deadline_},
+      broker_instance_{std::move(other.broker_instance_)}, profile_{std::move(other.profile_)},
+      profile_epoch_{other.profile_epoch_}, policy_generation_{other.policy_generation_},
+      pending_{std::exchange(other.pending_, false)} {}
+
+PendingInteractiveScopeLaunch::~PendingInteractiveScopeLaunch() { cancel_unchecked(); }
+
+auto PendingInteractiveScopeLaunch::release(RootInteractiveLaunchAcknowledgement acknowledgement)
+    -> Result<void> {
+    const bool unused = acknowledgement.unused_;
+    acknowledgement.unused_ = false;
+    if (!pending_ || release_gate_.get() < 0 || !unused ||
+        !valid_id(acknowledgement.acknowledgement_nonce_) ||
+        acknowledgement.scope_id_.value != scope_.request_id.value ||
+        acknowledgement.launcher_.uid != scope_.launcher.uid ||
+        acknowledgement.launcher_.pid != scope_.launcher.pid ||
+        acknowledgement.launcher_.start_identity != scope_.launcher.start_identity ||
+        acknowledgement.route_id_.value != route_id_.value ||
+        acknowledgement.broker_instance_ != broker_instance_ || now() >= original_deadline_ ||
+        broker_instance() != broker_instance_) {
+        const auto cancelled = cancel();
+        return std::unexpected{cancelled.has_value() ? Error::denied : cancelled.error()};
+    }
+    if (!release_child(release_gate_.get(), scope_.launcher.pid)) {
+        release_gate_ = ReceivedFd{};
+        pending_ = false;
+        const auto closed = close_scope(scope_.request_id);
+        return std::unexpected{closed.has_value() ? Error::unknown_execution_outcome
+                                                  : closed.error()};
+    }
+    release_gate_ = ReceivedFd{};
+    pending_ = false;
+    return {};
+}
+
+auto PendingInteractiveScopeLaunch::cancel() -> Result<void> {
+    if (!pending_) {
+        return {};
+    }
+    release_gate_ = ReceivedFd{};
+    pending_ = false;
+    terminate_process(scope_.launcher.pid);
+    const bool reaped = wait_for_child_exit(scope_.launcher.pid);
+    const auto closed = close_scope(scope_.request_id);
+    if (!reaped) {
+        return std::unexpected{closed.has_value() ? Error::unknown_execution_outcome
+                                                  : closed.error()};
+    }
+    return closed;
+}
+
+auto PendingInteractiveScopeLaunch::cancel_unchecked() noexcept -> void {
+    const auto cancelled = cancel();
+    if (!cancelled.has_value()) {
+        return;
+    }
+}
+
+auto PendingInteractiveScopeLaunch::scope() const noexcept -> const Scope & { return scope_; }
+
+auto PendingInteractiveScopeLaunch::launcher_pidfd() const noexcept -> int {
+    return launcher_pidfd_.get();
 }
 
 RootValidatedRelayCapability::RootValidatedRelayCapability(Scope scope, ReceivedFd pidfd,
