@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import json
+import os
+import stat
 import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+import privilege_status_native as status_native
 import pytest
 from privilege_protocol import PublicKey
 from privilege_status import StatusSignaturePurpose
@@ -201,6 +204,10 @@ def test_production_manifest_requires_the_actual_schema_one_contract() -> None:
     with pytest.raises(StatusNativeVerificationError):
         validate_production_manifest(json.dumps(invalid).encode())
 
+    invalid_schema = {**valid, "schema": True}
+    with pytest.raises(StatusNativeVerificationError):
+        validate_production_manifest(json.dumps(invalid_schema).encode())
+
 
 def test_production_manifest_rejects_duplicate_schema_fields() -> None:
     manifest = (
@@ -216,3 +223,68 @@ def test_production_manifest_rejects_duplicate_schema_fields() -> None:
 
     with pytest.raises(StatusNativeVerificationError):
         validate_production_manifest(manifest)
+
+
+def test_production_identity_accepts_a_large_executable_helper(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    helper = tmp_path / "privilege-verify"
+    helper.write_bytes(b"\x7fELF" + b"\0" * 2_089_452)
+    helper.chmod(0o755)
+    manifest = tmp_path / "manifest.json"
+    manifest.write_bytes(
+        json.dumps(
+            {
+                "schema": 1,
+                "mode": "production",
+                "version": "2026.10.29",
+                "proof_provider": False,
+                "source_tree_sha256": "a" * 64,
+                "archive_sha256": "b" * 64,
+                "recipe_sha256": "c" * 64,
+            }
+        ).encode()
+    )
+    manifest.chmod(0o644)
+
+    def root_owned(details: os.stat_result) -> os.stat_result:
+        mode = details.st_mode
+        if stat.S_ISDIR(mode):
+            mode &= ~0o022
+        return os.stat_result(
+            (
+                mode,
+                details.st_ino,
+                details.st_dev,
+                details.st_nlink,
+                0,
+                details.st_gid,
+                details.st_size,
+                details.st_atime,
+                details.st_mtime,
+                details.st_ctime,
+            )
+        )
+
+    real_lstat = os.lstat
+    real_fstat = os.fstat
+
+    def fake_lstat(
+        path: str | bytes | os.PathLike[str] | os.PathLike[bytes],
+    ) -> os.stat_result:
+        return root_owned(real_lstat(path))
+
+    def fake_fstat(descriptor: int) -> os.stat_result:
+        return root_owned(real_fstat(descriptor))
+
+    monkeypatch.setattr(status_native, "_HELPER", helper)
+    monkeypatch.setattr(status_native, "_MANIFEST", manifest)
+    monkeypatch.setattr(os, "lstat", fake_lstat)
+    monkeypatch.setattr(os, "fstat", fake_fstat)
+
+    assert ProductionStatusHelperIdentity().require_verified_helper() == helper
+
+    helper.chmod(0o644)
+    with pytest.raises(StatusNativeVerificationError):
+        ProductionStatusHelperIdentity().require_verified_helper()

@@ -34,8 +34,8 @@ _MAX_PACKET_BYTES: Final = 65_536
 _MAX_STATUS_RECORD_BYTES: Final = 2_048
 _MAX_MANIFEST_BYTES: Final = 16_384
 _SHA256: Final = re.compile(r"[0-9a-f]{64}\Z")
-_DIRECTORY_FLAGS: Final = os.O_RDONLY | os.O_CLOEXEC | os.O_DIRECTORY | os.O_NOFOLLOW
 _REGULAR_FLAGS: Final = os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW
+_METADATA_FLAGS: Final = os.O_PATH | os.O_CLOEXEC | os.O_NOFOLLOW
 
 
 class StatusNativeVerificationError(ValueError):
@@ -116,11 +116,12 @@ def _safe_directory(details: os.stat_result) -> bool:
     )
 
 
-def _safe_regular(details: os.stat_result) -> bool:
+def _safe_regular(details: os.stat_result, *, executable: bool) -> bool:
     return (
         stat.S_ISREG(details.st_mode)
         and details.st_uid == 0
         and not stat.S_IMODE(details.st_mode) & 0o022
+        and (not executable or bool(stat.S_IMODE(details.st_mode) & 0o111))
     )
 
 
@@ -138,8 +139,23 @@ def _require_secure_ancestors(path: Path) -> None:
             )
 
 
-def _read_secure_file(path: Path, *, maximum: int) -> bytes:
+def _require_secure_regular(path: Path, *, executable: bool) -> None:
     _require_secure_ancestors(path)
+    try:
+        descriptor = os.open(path, _METADATA_FLAGS)
+    except OSError as error:
+        raise StatusNativeVerificationError(
+            "fixed status helper file is unavailable"
+        ) from error
+    try:
+        if not _safe_regular(os.fstat(descriptor), executable=executable):
+            raise StatusNativeVerificationError("fixed status helper file is unsafe")
+    finally:
+        os.close(descriptor)
+
+
+def _read_secure_file(path: Path, *, maximum: int) -> bytes:
+    _require_secure_regular(path, executable=False)
     try:
         descriptor = os.open(path, _REGULAR_FLAGS)
     except OSError as error:
@@ -147,7 +163,7 @@ def _read_secure_file(path: Path, *, maximum: int) -> bytes:
             "fixed status helper file is unavailable"
         ) from error
     try:
-        if not _safe_regular(os.fstat(descriptor)):
+        if not _safe_regular(os.fstat(descriptor), executable=False):
             raise StatusNativeVerificationError("fixed status helper file is unsafe")
         chunks: list[bytes] = []
         remaining = maximum + 1
@@ -197,7 +213,8 @@ def validate_production_manifest(contents: bytes) -> None:
         decoded["recipe_sha256"],
     )
     if (
-        decoded["schema"] != 1
+        type(decoded["schema"]) is not int
+        or decoded["schema"] != 1
         or type(decoded["version"]) is not str
         or not decoded["version"]
         or decoded["mode"] != "production"
@@ -216,7 +233,7 @@ def validate_production_manifest(contents: bytes) -> None:
 class ProductionStatusHelperIdentity:
     def require_verified_helper(self) -> Path:
         """Verify the fixed release payload without accepting runtime configuration."""
-        _read_secure_file(_HELPER, maximum=_MAX_PACKET_BYTES)
+        _require_secure_regular(_HELPER, executable=True)
         validate_production_manifest(
             _read_secure_file(_MANIFEST, maximum=_MAX_MANIFEST_BYTES)
         )
