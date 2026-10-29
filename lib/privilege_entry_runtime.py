@@ -360,9 +360,11 @@ class PrivilegeEntryRuntime:
     def _client_exit_status(
         command_exit_status: int | None, completion: OutputCompletion
     ) -> int:
+        if command_exit_status is None:
+            return 69
         if not completion.output_complete:
             return 74
-        return 69 if command_exit_status is None else command_exit_status
+        return command_exit_status
 
     @staticmethod
     def _require_terminal_result(

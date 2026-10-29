@@ -879,14 +879,24 @@ def test_signed_signal_maps_only_at_process_boundary(tmp_path: Path) -> None:
     assert result.client_exit_status == 143
 
 
-def test_signed_not_started_is_confirmed_nonexecution(tmp_path: Path) -> None:
+@pytest.mark.parametrize("output_complete", [True, False])
+def test_signed_not_started_is_confirmed_nonexecution(
+    tmp_path: Path, *, output_complete: bool
+) -> None:
     events: list[str] = []
+
+    def not_started(request_id: bytes) -> SignedTargetExecutionResult:
+        return _result(
+            route, request_id, kind=TargetOutcomeKind.NOT_STARTED, code=None
+        )
+
     runtime, route, _factory, stdout, stderr = _live_runtime(
         tmp_path,
         events=events,
         request_ids=lambda: b"a" * 16,
-        result_factory=lambda request_id: _result(
-            route, request_id, kind=TargetOutcomeKind.NOT_STARTED, code=None
+        result_factory=not_started,
+        completion_factory=lambda _request_id, _result: OutputCompletion(
+            output_complete, None if output_complete else "output channel lost"
         ),
     )
 
@@ -900,6 +910,7 @@ def test_signed_not_started_is_confirmed_nonexecution(tmp_path: Path) -> None:
 
     assert result.command_exit_status is None
     assert result.client_exit_status == 69
+    assert result.output_complete is output_complete
 
 
 @pytest.mark.parametrize(
