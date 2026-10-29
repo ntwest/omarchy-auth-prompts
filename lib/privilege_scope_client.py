@@ -1,0 +1,346 @@
+"""Fail-closed client for the held phase-one interactive-scope exchange.
+
+The root broker remains the authority boundary.  This client only keeps one
+verified local socket, transports bounded packets, and owns its received pidfd.
+"""
+
+from __future__ import annotations
+
+import os
+import socket
+import struct
+from enum import Enum, auto
+from pathlib import Path
+from typing import TYPE_CHECKING, Final, Never, Self, final
+
+from privilege_local_channel import (
+    MAX_PACKET_BYTES,
+    BrokerSocketEndpoint,
+    LocalBrokerChannelError,
+    open_verified_broker_socket,
+)
+from privilege_scope_launch import (
+    InteractiveScopeProtocolError,
+    InteractiveScopeRefusal,
+    decode_interactive_exit,
+    decode_interactive_launch_prepared,
+    decode_interactive_release,
+    encode_interactive_acknowledgement,
+    encode_interactive_exit_query,
+    encode_interactive_launch,
+)
+from privilege_ssh import LocalRuntimeInspector
+
+if TYPE_CHECKING:
+    from privilege_scope_launch import (
+        InteractiveExitRecord,
+        InteractiveLaunchPrepared,
+        InteractiveLaunchRequest,
+    )
+
+_REQUEST_TIMEOUT_SECONDS: Final = 5.0
+_RECEIVED_DESCRIPTOR_LIMIT: Final = 8
+_DESCRIPTOR_BYTES: Final = struct.calcsize("i")
+
+
+class InteractiveScopeUnknownOutcome(InteractiveScopeProtocolError):
+    """The client cannot prove the held scope's release or exit state."""
+
+
+class _SessionState(Enum):
+    HELD = auto()
+    RELEASED = auto()
+    CLOSED = auto()
+
+
+def _received_descriptors(ancillary: list[tuple[int, int, bytes]]) -> tuple[list[int], bool]:
+    descriptors: list[int] = []
+    valid = True
+    for level, control_type, payload in ancillary:
+        if level != socket.SOL_SOCKET or control_type != socket.SCM_RIGHTS:
+            valid = False
+            continue
+        if len(payload) % _DESCRIPTOR_BYTES:
+            valid = False
+        usable = len(payload) - (len(payload) % _DESCRIPTOR_BYTES)
+        descriptors.extend(
+            value[0] for value in struct.iter_unpack("i", payload[:usable])
+        )
+    return descriptors, valid
+
+
+def _close_descriptors(descriptors: list[int]) -> None:
+    close_error: OSError | None = None
+    for descriptor in descriptors:
+        try:
+            os.close(descriptor)
+        except OSError as error:
+            close_error = error
+    if close_error is not None:
+        raise InteractiveScopeUnknownOutcome(
+            "interactive scope received descriptor could not be closed"
+        ) from close_error
+
+
+def _unknown(label: str, error: BaseException) -> InteractiveScopeUnknownOutcome:
+    return InteractiveScopeUnknownOutcome(f"interactive scope {label} is unknown")
+
+
+def _receive_packet(
+    client: socket.socket, *, label: str
+) -> tuple[bytes, list[int], bool, int]:
+    try:
+        packet, ancillary, flags, _address = client.recvmsg(
+            MAX_PACKET_BYTES,
+            socket.CMSG_SPACE(_RECEIVED_DESCRIPTOR_LIMIT * _DESCRIPTOR_BYTES),
+            socket.MSG_CMSG_CLOEXEC,
+        )
+    except OSError as error:
+        raise _unknown(label, error) from error
+    descriptors, ancillary_valid = _received_descriptors(ancillary)
+    return packet, descriptors, ancillary_valid, flags
+
+
+def _reject_packet(
+    descriptors: list[int], *, label: str, error: BaseException | None = None
+) -> Never:
+    try:
+        _close_descriptors(descriptors)
+    except InteractiveScopeUnknownOutcome as close_error:
+        if error is None:
+            raise close_error
+        raise _unknown(label, close_error) from error
+    if error is None:
+        raise InteractiveScopeUnknownOutcome(f"interactive scope {label} is unknown")
+    raise _unknown(label, error) from error
+
+
+def _validate_pidfd(prepared: InteractiveLaunchPrepared, descriptor: int) -> None:
+    try:
+        descriptor_path = Path(f"/proc/self/fd/{descriptor}")
+        if not str(descriptor_path.readlink()).startswith("anon_inode:[pidfd]"):
+            raise ValueError("received descriptor is not a pidfd")
+        with Path(f"/proc/self/fdinfo/{descriptor}").open(encoding="ascii") as stream:
+            contents = stream.read().splitlines()
+    except (OSError, UnicodeDecodeError, ValueError) as error:
+        raise _unknown("preparation", error) from error
+    pid_values = [line[4:] for line in contents if line.startswith("Pid:")]
+    if len(pid_values) != 1 or not pid_values[0].strip().isdigit():
+        raise InteractiveScopeUnknownOutcome(
+            "interactive scope preparation is unknown"
+        )
+    if int(pid_values[0]) != prepared.launcher_pid:
+        raise InteractiveScopeUnknownOutcome(
+            "interactive scope preparation is unknown"
+        )
+    try:
+        observed = LocalRuntimeInspector().inspect_process(prepared.launcher_pid)
+    except LookupError as error:
+        raise _unknown("preparation", error) from error
+    if (
+        observed is None
+        or observed.uid != 1000
+        or observed.pid != prepared.launcher_pid
+        or observed.start_time != prepared.launcher_start_identity
+    ):
+        raise InteractiveScopeUnknownOutcome(
+            "interactive scope preparation is unknown"
+        )
+
+
+def _receive_prepared(
+    client: socket.socket, *, expected_route_id: bytes
+) -> tuple[InteractiveLaunchPrepared, int]:
+    packet, descriptors, ancillary_valid, flags = _receive_packet(
+        client, label="preparation"
+    )
+    if flags & (socket.MSG_TRUNC | socket.MSG_CTRUNC) or not ancillary_valid:
+        _reject_packet(descriptors, label="preparation")
+    try:
+        prepared = decode_interactive_launch_prepared(
+            packet, expected_route_id=expected_route_id
+        )
+    except InteractiveScopeRefusal:
+        if descriptors:
+            _reject_packet(descriptors, label="preparation")
+        raise
+    except InteractiveScopeProtocolError as error:
+        _reject_packet(descriptors, label="preparation", error=error)
+    if len(descriptors) != 1:
+        _reject_packet(descriptors, label="preparation")
+    descriptor = descriptors[0]
+    try:
+        _validate_pidfd(prepared, descriptor)
+    except InteractiveScopeUnknownOutcome as error:
+        _reject_packet(descriptors, label="preparation", error=error)
+    return prepared, descriptor
+
+
+def _receive_control_reply(client: socket.socket, *, label: str) -> bytes:
+    packet, descriptors, ancillary_valid, flags = _receive_packet(client, label=label)
+    if (
+        flags & (socket.MSG_TRUNC | socket.MSG_CTRUNC)
+        or not ancillary_valid
+        or len(descriptors) != 0
+    ):
+        _reject_packet(descriptors, label=label)
+    if not packet:
+        _reject_packet(descriptors, label=label)
+    return packet
+
+
+def _send_packet(client: socket.socket, packet: bytes, *, label: str) -> None:
+    try:
+        sent = client.send(packet)
+    except OSError as error:
+        raise _unknown(label, error) from error
+    if sent != len(packet):
+        raise InteractiveScopeUnknownOutcome(f"interactive scope {label} is unknown")
+
+
+@final
+class InteractiveScopeSession:
+    """One held scope that becomes usable only after its matching ``PILR``."""
+
+    def __init__(
+        self,
+        *,
+        client: socket.socket,
+        pidfd: int,
+        prepared: InteractiveLaunchPrepared,
+    ) -> None:
+        self._client: socket.socket | None = client
+        self._pidfd: int | None = pidfd
+        self._prepared = prepared
+        self._state = _SessionState.HELD
+
+    @property
+    def prepared(self) -> InteractiveLaunchPrepared:
+        """Return immutable packet data; it is not evidence that release occurred."""
+        return self._prepared
+
+    def _checked_client(self, *, action: str, required_state: _SessionState) -> socket.socket:
+        if self._state is not required_state or self._client is None:
+            raise InteractiveScopeProtocolError(
+                f"interactive scope {action} is not available"
+            )
+        return self._client
+
+    def release(self) -> None:
+        """Acknowledge once and accept only the matching successful release confirmation."""
+        client = self._checked_client(action="release", required_state=_SessionState.HELD)
+        try:
+            _send_packet(
+                client,
+                encode_interactive_acknowledgement(self._prepared),
+                label="release",
+            )
+            packet = _receive_control_reply(client, label="release")
+            decode_interactive_release(packet, expected=self._prepared)
+        except InteractiveScopeRefusal:
+            self.close()
+            raise
+        except InteractiveScopeProtocolError as error:
+            self.close()
+            raise _unknown("release", error) from error
+        self._state = _SessionState.RELEASED
+
+    def query_exit(self) -> InteractiveExitRecord:
+        """Return only a native ``PILX`` record bound to this released scope."""
+        client = self._checked_client(action="exit query", required_state=_SessionState.RELEASED)
+        try:
+            _send_packet(
+                client,
+                encode_interactive_exit_query(self._prepared),
+                label="exit query",
+            )
+            packet = _receive_control_reply(client, label="exit")
+            return decode_interactive_exit(packet, expected=self._prepared)
+        except InteractiveScopeRefusal:
+            self.close()
+            raise
+        except InteractiveScopeProtocolError as error:
+            self.close()
+            raise _unknown("exit", error) from error
+
+    def close(self) -> None:
+        """Close only the locally owned socket and pidfd; borrowed stdio stays open."""
+        if self._state is _SessionState.CLOSED:
+            return
+        self._state = _SessionState.CLOSED
+        client, pidfd = self._client, self._pidfd
+        self._client = None
+        self._pidfd = None
+        descriptors: list[int] = [] if pidfd is None else [pidfd]
+        try:
+            _close_descriptors(descriptors)
+        finally:
+            if client is not None:
+                try:
+                    client.close()
+                except OSError as error:
+                    raise _unknown("local close", error) from error
+
+
+@final
+class InteractiveScopeClient:
+    """Production client for the one fixed root-broker endpoint."""
+
+    def __init__(self) -> None:
+        self._endpoint = BrokerSocketEndpoint.production()
+
+    @classmethod
+    def for_test(cls, endpoint: BrokerSocketEndpoint) -> Self:
+        """Build a client for an explicit unprivileged socket fixture only."""
+        client: Self = object.__new__(cls)
+        client._endpoint = endpoint
+        return client
+
+    def prepare(
+        self, request: InteractiveLaunchRequest, *, stdio_fds: tuple[int, ...]
+    ) -> InteractiveScopeSession:
+        """Send one held launch request and retain the verified socket plus pidfd."""
+        expected_count = request.descriptor_count
+        if (
+            len(stdio_fds) != expected_count
+            or len(set(stdio_fds)) != len(stdio_fds)
+            or any(type(descriptor) is not int or descriptor < 0 for descriptor in stdio_fds)
+        ):
+            raise InteractiveScopeProtocolError(
+                "interactive scope stdio descriptors are invalid"
+            )
+        packet = encode_interactive_launch(request)
+        try:
+            client = open_verified_broker_socket(
+                self._endpoint, timeout_seconds=_REQUEST_TIMEOUT_SECONDS
+            )
+        except LocalBrokerChannelError as error:
+            raise _unknown("connection", error) from error
+        try:
+            try:
+                sent = client.sendmsg(
+                    [packet],
+                    [
+                        (
+                            socket.SOL_SOCKET,
+                            socket.SCM_RIGHTS,
+                            struct.pack(f"{len(stdio_fds)}i", *stdio_fds),
+                        )
+                    ],
+                )
+            except OSError as error:
+                raise _unknown("preparation", error) from error
+            if sent != len(packet):
+                raise InteractiveScopeUnknownOutcome(
+                    "interactive scope preparation is unknown"
+                )
+            prepared, pidfd = _receive_prepared(
+                client, expected_route_id=request.route_id
+            )
+        except InteractiveScopeRefusal:
+            client.close()
+            raise
+        except InteractiveScopeProtocolError:
+            client.close()
+            raise
+        return InteractiveScopeSession(client=client, pidfd=pidfd, prepared=prepared)
