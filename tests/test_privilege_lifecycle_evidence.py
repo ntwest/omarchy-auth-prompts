@@ -560,6 +560,84 @@ def test_evidence_read_rejects_a_file_changed_during_read(
         backend.read_evidence_record(path, require_private_parent=False)
 
 
+def test_evidence_read_rejects_an_absent_record(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Treating a missing record as empty would permit an unproved activation state."""
+    module = _module()
+    path = tmp_path / "absent-evidence"
+
+    monkeypatch.setattr(module, "secure_ancestors", _allow_ancestors)
+
+    with pytest.raises(module.LifecycleError, match="unavailable"):
+        module.SystemBackend().read_evidence_record(path, require_private_parent=False)
+
+
+def test_evidence_read_rejects_an_oversized_record(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Reading beyond the 4096-byte evidence limit would make parsing unbounded."""
+    module = _module()
+    path = tmp_path / "oversized-evidence"
+    path.write_bytes(b"x" * 4097)
+    original_lstat = os.lstat
+    original_fstat = os.fstat
+
+    def root_lstat(candidate: Path) -> os.stat_result:
+        details = original_lstat(candidate)
+        return _root_metadata(details) if candidate == path else details
+
+    def root_fstat(descriptor: int) -> os.stat_result:
+        return _root_metadata(original_fstat(descriptor))
+
+    monkeypatch.setattr(module, "secure_ancestors", _allow_ancestors)
+    monkeypatch.setattr(os, "lstat", root_lstat)
+    monkeypatch.setattr(os, "fstat", root_fstat)
+
+    with pytest.raises(module.LifecycleError, match="changed"):
+        module.SystemBackend().read_evidence_record(path, require_private_parent=False)
+
+
+def test_evidence_read_requires_a_0700_transaction_parent(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A group-readable transaction parent would expose durable admission evidence."""
+    module = _module()
+    path = tmp_path / "activation-transaction-v1"
+    path.write_bytes(b"evidence\n")
+    original_lstat = os.lstat
+
+    def transaction_lstat(candidate: Path) -> os.stat_result:
+        details = original_lstat(candidate)
+        if candidate == path:
+            return _root_metadata(details)
+        if candidate == path.parent:
+            return os.stat_result(
+                (
+                    (details.st_mode & ~0o777) | 0o755,
+                    details.st_ino,
+                    details.st_dev,
+                    details.st_nlink,
+                    0,
+                    details.st_gid,
+                    details.st_size,
+                    details.st_atime,
+                    details.st_mtime,
+                    details.st_ctime,
+                )
+            )
+        return details
+
+    monkeypatch.setattr(module, "secure_ancestors", _allow_ancestors)
+    monkeypatch.setattr(os, "lstat", transaction_lstat)
+
+    with pytest.raises(module.LifecycleError, match="transaction parent"):
+        module.SystemBackend().read_evidence_record(path, require_private_parent=True)
+
+
 @pytest.mark.parametrize(
     ("uid", "mode"),
     [
