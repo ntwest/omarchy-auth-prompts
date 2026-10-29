@@ -2025,6 +2025,11 @@ auto Broker::discard_expired(const std::chrono::steady_clock::time_point now) ->
                (entry.second.state == QueuedInteractiveCommand::State::queued ||
                 entry.second.state == QueuedInteractiveCommand::State::prepared);
     });
+    std::erase_if(queued_commands_, [](const auto &entry) {
+        // Unknown remains accounted for until a durable native ledger can settle it.
+        return entry.second.state == QueuedInteractiveCommand::State::terminal &&
+               !pidfd_is_live(entry.second.original_owner_pidfd.get());
+    });
 }
 
 auto Broker::discard_queued_for_route(const RouteId &route_id) noexcept -> void {
@@ -2033,6 +2038,14 @@ auto Broker::discard_queued_for_route(const RouteId &route_id) noexcept -> void 
                (entry.second.state == QueuedInteractiveCommand::State::queued ||
                 entry.second.state == QueuedInteractiveCommand::State::prepared);
     });
+}
+
+auto Broker::queued_owner_is_at_capacity(const UserId owner) const -> bool {
+    const auto queued_for_owner =
+        std::ranges::count_if(queued_commands_, [owner](const auto &entry) {
+            return entry.second.original_owner.uid == owner;
+        });
+    return std::cmp_greater_equal(queued_for_owner, Limits::maximum_pending_jobs_per_uid);
 }
 
 auto Broker::reap_relay_capabilities() -> Result<void> {
@@ -2640,11 +2653,7 @@ auto Broker::enqueue_interactive_command_internal(KernelPeer &peer, const RouteI
         queued_commands_.contains(request_id.value)) {
         return std::unexpected{Error::denied};
     }
-    const auto queued_for_owner =
-        std::ranges::count_if(queued_commands_, [&peer](const auto &entry) {
-            return entry.second.original_owner.uid == peer.process().uid;
-        });
-    if (std::cmp_greater_equal(queued_for_owner, Limits::maximum_pending_jobs_per_uid)) {
+    if (queued_owner_is_at_capacity(peer.process().uid)) {
         return std::unexpected{Error::denied};
     }
     const auto [stored, inserted] = queued_commands_.emplace(
@@ -2720,6 +2729,7 @@ auto Broker::read_queued_interactive_command_internal(KernelPeer &peer, const Ro
         return std::unexpected{Error::denied};
     }
     queued->second.delivered_to = controller->second.peer;
+    queued->second.state = QueuedInteractiveCommand::State::prepared;
     return QueuedInteractiveCommandDispatch{
         .request_id = {.value = queued->first},
         .ticket = queued->second.ticket,

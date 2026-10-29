@@ -2,6 +2,7 @@
 #include "scope.hpp"
 #include "types.hpp"
 
+#include <asm-generic/socket.h>
 #include <expected>
 #include <fcntl.h>
 #include <sys/socket.h>

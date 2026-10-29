@@ -124,6 +124,11 @@ class BrokerTestAccess final {
         }
     }
 
+    static auto queued_owner_is_at_capacity(Broker &broker, const UserId owner) -> bool {
+        const std::scoped_lock guard{broker.mutex_};
+        return broker.queued_owner_is_at_capacity(owner);
+    }
+
     static auto invalidate_queued_owner_pidfd(Broker &broker, const RequestId &request_id) -> void {
         const std::scoped_lock guard{broker.mutex_};
         const auto queued = broker.queued_commands_.find(request_id.value);
@@ -1990,6 +1995,10 @@ auto wait_for_child(const int child) -> void {
     queued_request.value.front() = std::byte{0x52};
     privilege::QueueTicket ticket;
     ticket.value.front() = std::byte{0x53};
+    privilege::RequestId second_request;
+    second_request.value.front() = std::byte{0x54};
+    privilege::QueueTicket second_ticket;
+    second_ticket.value.front() = std::byte{0x55};
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{60};
     const privilege::Scope scope{
         .route_id = route,
@@ -2010,6 +2019,50 @@ auto wait_for_child(const int child) -> void {
                                      controller->peer(), sibling->peer(), queued_request, ticket,
                                      queued_digest, *canonical)
                                : privilege::Result<void>{std::unexpected{privilege::Error::denied}};
+    const auto second_installed =
+        installed.has_value() ? privilege::BrokerTestAccess::install_queued_read_fixture(
+                                    **broker,
+                                    {
+                                        .route = enrolled->route,
+                                        .owner = sibling->peer().process(),
+                                        .deadline = deadline,
+                                        .scope = scope,
+                                    },
+                                    controller->peer(), sibling->peer(), second_request,
+                                    second_ticket, queued_digest, *canonical)
+                              : privilege::Result<void>{std::unexpected{privilege::Error::denied}};
+    std::array<privilege::RequestId, privilege::Limits::maximum_pending_jobs_per_uid>
+        dead_terminal_requests{};
+    bool dead_terminal_records_installed{second_installed.has_value()};
+    for (std::size_t index{};
+         dead_terminal_records_installed && index < dead_terminal_requests.size(); ++index) {
+        const auto marker = static_cast<unsigned char>(0x80U + index);
+        dead_terminal_requests[index].value.front() = std::byte{marker};
+        privilege::QueueTicket dead_terminal_ticket;
+        dead_terminal_ticket.value.front() = std::byte{marker};
+        const auto dead_terminal_installed =
+            privilege::BrokerTestAccess::install_queued_read_fixture(
+                **broker,
+                {
+                    .route = enrolled->route,
+                    .owner = sibling->peer().process(),
+                    .deadline = deadline,
+                    .scope = scope,
+                },
+                controller->peer(), sibling->peer(), dead_terminal_requests[index],
+                dead_terminal_ticket, queued_digest, *canonical);
+        dead_terminal_records_installed = dead_terminal_installed.has_value();
+        privilege::BrokerTestAccess::mark_queued_command_terminal(**broker,
+                                                                  dead_terminal_requests[index]);
+        privilege::BrokerTestAccess::invalidate_queued_owner_pidfd(**broker,
+                                                                   dead_terminal_requests[index]);
+    }
+    const bool capacity_before_dead_terminal_reap =
+        privilege::BrokerTestAccess::queued_owner_is_at_capacity(**broker, 1000U);
+    const auto dead_terminal_reaped = (*broker)->query_queued_interactive_terminal_internal(
+        sibling->peer(), queued_request, ticket, route);
+    const bool capacity_after_dead_terminal_reap =
+        privilege::BrokerTestAccess::queued_owner_is_at_capacity(**broker, 1000U);
     const auto read =
         installed.has_value()
             ? (*broker)->read_queued_interactive_command_internal(controller->peer(), route)
@@ -2020,13 +2073,26 @@ auto wait_for_child(const int child) -> void {
             ? (*broker)->read_queued_interactive_command_internal(sibling->peer(), route)
             : privilege::Result<privilege::QueuedInteractiveCommandDispatch>{
                   std::unexpected{privilege::Error::denied}};
+    const auto second_read =
+        second_installed.has_value()
+            ? (*broker)->read_queued_interactive_command_internal(controller->peer(), route)
+            : privilege::Result<privilege::QueuedInteractiveCommandDispatch>{
+                  std::unexpected{privilege::Error::denied}};
+    const auto exhausted_read =
+        (*broker)->read_queued_interactive_command_internal(controller->peer(), route);
     privilege::BrokerTestAccess::expire_route_lease(**broker, route);
     const auto expired_read =
         (*broker)->read_queued_interactive_command_internal(controller->peer(), route);
     privilege::BrokerTestAccess::remove_route_lease(**broker, route);
     const auto reopened_read =
         (*broker)->read_queued_interactive_command_internal(controller->peer(), route);
-    return check(installed.has_value(), "queued command read fixture installs") &&
+    return check(installed.has_value() && second_installed.has_value() &&
+                     dead_terminal_records_installed,
+                 "queued command read fixtures install") &&
+           check(capacity_before_dead_terminal_reap && dead_terminal_reaped.has_value() &&
+                     dead_terminal_reaped->status == privilege::QueuedCommandStatus::pending &&
+                     !capacity_after_dead_terminal_reap,
+                 "dead terminal records release later queued-command admission capacity") &&
            check(read.has_value() && read->request_id.value == queued_request.value &&
                      read->ticket.value == ticket.value && read->route_id.value == route.value &&
                      read->canonical_invocation == *canonical &&
@@ -2036,6 +2102,11 @@ auto wait_for_child(const int child) -> void {
                      read->mode == privilege::QueuedCommandMode::direct &&
                      read->remaining_lifetime > std::chrono::nanoseconds::zero(),
                  "saved controller reads only immutable queued metadata") &&
+           check(second_read.has_value() && second_read->request_id.value == second_request.value &&
+                     second_read->ticket.value == second_ticket.value,
+                 "same controller reads each queued command only once") &&
+           check(!exhausted_read.has_value() && exhausted_read.error() == privilege::Error::denied,
+                 "controller cannot replay a delivered queued command") &&
            check(!sibling_read.has_value() && sibling_read.error() == privilege::Error::denied,
                  "same-UID sibling cannot read a queued command") &&
            check(!expired_read.has_value() && expired_read.error() == privilege::Error::denied,
