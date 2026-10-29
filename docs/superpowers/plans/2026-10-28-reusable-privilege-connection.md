@@ -1,12 +1,12 @@
 ---
 kind: plan
 status: active
-last_verified: 2026-10-28
+last_verified: 2026-10-29
 ---
 
 # Reusable privilege SSH connection implementation plan
 
-> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [x]`) syntax for tracking.
 
 **Goal:** Authenticate one checked SSH connection as ntw, reuse it across separately approved commands, and expose connect, status and disconnect controls.
 
@@ -67,8 +67,8 @@ last_verified: 2026-10-28
 
 ## Task 3: Verify, review and install the complete feature
 
-- [ ] Run one full `make test` from the controller and the final `make gate`.
-- [ ] Obtain independent Python review of the complete feature. Fix material findings, rerun the affected gate and request focused rechecks.
-- [ ] Commit the reviewed source and install the user release through `install.py install --session-env --ssh-config --no-restart`.
-- [ ] Announce and open one connection, record its checked master identity, then run two separately approved true requests. Require the same master, distinct request IDs, signed and root-confirmed EXITED 0 results, and empty broker route lists after each.
-- [ ] Disconnect explicitly; verify no checked master remains and status does not authenticate. Record the installed state and update the scoped handoff.
+- [x] Run one full `make test` from the controller and the final `make gate`.
+- [x] Obtain independent Python review of the complete feature. Fix material findings, rerun the affected gate and request focused rechecks.
+- [x] Commit the reviewed source and install the user release through `install.py install --session-env --ssh-config --no-restart`.
+- [x] Announce and open one connection, record its checked master identity, then run two separately approved true requests. Require the same master, distinct request IDs, signed and root-confirmed EXITED 0 results, and empty broker route lists after each.
+- [x] Disconnect explicitly; verify no checked master remains and status does not authenticate. Record the installed state and update the scoped handoff.
