@@ -31,6 +31,8 @@ The default connection lifetime is one hour; the maximum is 24 hours. Calling Co
 
 The direct remote `true` test reuses this connection and still opens fresh approval routes for every request. Normal remote dispatch through `privilege-seat` and `pkexec-queued` remains under development. The [implementation plan](docs/superpowers/plans/2026-10-28-reusable-privilege-connection.md) records the connection checks and acceptance tests.
 
+The [parallel delivery plan](docs/plans/2026-10-29-remote-privilege-parallel-delivery.md) assigns the remaining command, shell, UI, recovery and maintenance work.
+
 ## What is here
 
 | Path | What |
