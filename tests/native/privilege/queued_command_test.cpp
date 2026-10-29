@@ -35,9 +35,7 @@ namespace {
     first[1] = -1;
     second[1] = -1;
     const auto retained = privilege::OutputWriterPair::capture(std::move(writers));
-    const bool valid = retained.has_value() && retained->stdout_descriptor() >= 0 &&
-                       retained->stderr_descriptor() >= 0 &&
-                       retained->stdout_descriptor() != retained->stderr_descriptor();
+    const bool valid = retained.has_value() && retained->verify_live().has_value();
     (void)::close(first[0]);
     (void)::close(second[0]);
     return check(valid, "queue retains two distinct writable output writers");

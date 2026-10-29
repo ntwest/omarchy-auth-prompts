@@ -20,8 +20,6 @@ class OutputWriterPair final {
 
     [[nodiscard]] static auto capture(OutputWriterPair writers) -> Result<OutputWriterPair>;
     [[nodiscard]] auto verify_live() const -> Result<void>;
-    [[nodiscard]] auto stdout_descriptor() const noexcept -> int { return stdout_.get(); }
-    [[nodiscard]] auto stderr_descriptor() const noexcept -> int { return stderr_.get(); }
 
   private:
     struct Identity final {
@@ -32,11 +30,15 @@ class OutputWriterPair final {
     OutputWriterPair(ReceivedFd stdout_writer, ReceivedFd stderr_writer, Identity stdout_identity,
                      Identity stderr_identity) noexcept;
     [[nodiscard]] static auto writable_identity(int descriptor) -> Result<Identity>;
+    [[nodiscard]] auto stdout_descriptor() const noexcept -> int { return stdout_.get(); }
+    [[nodiscard]] auto stderr_descriptor() const noexcept -> int { return stderr_.get(); }
 
     ReceivedFd stdout_;
     ReceivedFd stderr_;
     Identity stdout_identity_;
     Identity stderr_identity_;
+
+    friend class Broker;
 };
 
 } // namespace omarchy::privilege
